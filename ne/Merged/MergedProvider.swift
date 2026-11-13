@@ -105,8 +105,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // SDP 是规则兜底：未按任何前缀命中时交给它（未启用则为 nil，包直接丢弃）
         let fallback = engineList.first { $0.name == "sdp" }
         d.register(engineList, fallback: fallback)
-        // 用户规则（直连网段）优先于引擎自带路由
-        d.setRuleTable(Self.buildRuleTable(cfg: cfg))
+        // 用户规则优先于引擎自带路由
+        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: engineList, fallback: fallback))
         dispatcher = d
 
         // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），
@@ -300,29 +300,43 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// 构建用户规则表。
+    /// 构建用户规则。
     ///
-    /// 目前支持一类规则：`directRoutes` 里的网段走 DIRECT。
-    /// 放在独立的前缀树里、由 dispatcher 优先查询，是为了让它能覆盖
-    /// 引擎自带的同名网段——否则某条隧道声明了 10.0.0.0/24 之后，
-    /// 用户就无法把其中一段改成直连。
+    /// 规则按顺序生效、首条命中即决定出站，因此能表达「某段直连、
+    /// 其余走隧道」这类顺序语义——前缀树做不到（它按最长前缀匹配）。
     ///
-    /// 后续扩展域名规则（DOMAIN-SUFFIX / GEOIP / FINAL）时，
-    /// 只需往这张表里加条目，dispatcher 的分发逻辑不用动。
-    private static func buildRuleTable(cfg: [String: Any]) -> RouteTable? {
+    /// 来源有两处：
+    /// - `directRoutes`：简化的直连网段列表（界面上的「直连网段」区块）
+    /// - `rules`：完整规则数组（type / value / outbound），优先级更高
+    ///
+    /// 两者都没有时返回 nil，dispatcher 退回「引擎路由 + 兜底引擎」的行为。
+    private static func buildRuleEngine(cfg: [String: Any],
+                                        engines: [TunnelEngine],
+                                        fallback: TunnelEngine?) -> RuleEngine? {
+        // 1) 完整规则优先
+        if let engine = RuleEngine.build(cfg: cfg,
+                                         engines: engines,
+                                         defaultOutbound: fallback.map { .tunnel($0) }) {
+            return engine
+        }
+
+        // 2) 退回「直连网段」列表
         let direct = (cfg["directRoutes"] as? [String]) ?? []
         guard !direct.isEmpty else { return nil }
-        var entries: [(IPPrefix, Outbound)] = []
+        var rules: [RoutingRule] = []
         for cidr in direct {
             guard let prefix = IPPrefix(cidr: cidr) else {
                 Diag.log("merged", "忽略非法直连网段: \(cidr)")
                 continue
             }
-            entries.append((prefix, .direct))
+            rules.append(RoutingRule(match: .ipCIDR(prefix),
+                                     outbound: .direct,
+                                     source: "IP-CIDR,\(cidr)"))
         }
-        guard !entries.isEmpty else { return nil }
-        Diag.log("merged", "直连规则 \(entries.count) 条: \(direct.joined(separator: ","))")
-        return RouteTable(entries: entries)
+        guard !rules.isEmpty else { return nil }
+        Diag.log("merged", "直连规则 \(rules.count) 条: \(direct.joined(separator: ","))")
+        return RuleEngine(rules: rules,
+                          defaultOutbound: fallback.map { .tunnel($0) })
     }
 
     /// 把运行状态写进共享文件，UI 只读这个来渲染界面。

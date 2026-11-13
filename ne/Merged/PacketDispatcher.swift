@@ -24,8 +24,8 @@ final class PacketDispatcher {
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
     private var fallback: TunnelEngine?
 
-    /// 用户规则（DIRECT / REJECT / 指定隧道）构成的路由表，优先级高于引擎路由
-    private var ruleTable: RouteTable?
+    /// 用户规则引擎（按顺序首条命中），优先级高于引擎自带路由
+    private var ruleEngine: RuleEngine?
     /// 规则未命中时的默认出站
     private var defaultOutbound: Outbound?
 
@@ -88,11 +88,11 @@ final class PacketDispatcher {
         return RouteTable(entries: entries)
     }
 
-    /// 规则路由表：规则的匹配结果（DIRECT / REJECT / 指定隧道）覆盖在
+    /// 用户规则：规则的匹配结果（DIRECT / REJECT / 指定隧道）覆盖在
     /// 引擎自带路由之上。由 MergedProvider 在启动/热更新时注入。
-    func setRuleTable(_ table: RouteTable?) {
+    func setRuleEngine(_ engine: RuleEngine?) {
         lock.lock(); defer { lock.unlock() }
-        ruleTable = table
+        ruleEngine = engine
     }
 
     /// 兜底出站：未命中任何规则时用它。默认交给 SDP 引擎，
@@ -298,7 +298,7 @@ final class PacketDispatcher {
             // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
             // 整批包共用——原来每个包都要加锁并复制一次数组。
             let table = self.lock.withLock { self.table }
-            let rules = self.lock.withLock { self.ruleTable }
+            let rules = self.lock.withLock { self.ruleEngine }
             let fallback = self.lock.withLock { self.fallback }
             let defaultOut = self.lock.withLock { self.defaultOutbound }
             // 序号在本地累加，整批只写回一次锁：
@@ -313,7 +313,7 @@ final class PacketDispatcher {
                 // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
                 // 把其中一段改成直连）。
                 let outbound: Outbound?
-                if let rule = rules?.match(dst) {
+                if let rule = rules?.outbound(for: dst) {
                     outbound = rule
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
