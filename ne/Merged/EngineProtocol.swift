@@ -72,6 +72,19 @@ struct IPPrefix {
     }
 
     /// 源地址（字节 12...15），仅用于诊断日志
+    /// 取目的端口（TCP 或 UDP）。非 TCP/UDP 或包不完整时返回 nil。
+    ///
+    /// IP 头长度是可变的（IHL），所以端口偏移必须按 IHL 算，
+    /// 不能写死 20+2——带选项的 IP 头会让固定偏移读到错误字节。
+    static func destinationPort(of packet: Data) -> UInt16? {
+        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
+        let proto = packet[9]
+        guard proto == 6 || proto == 17 else { return nil }   // TCP / UDP
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard ihl >= 20, packet.count >= ihl + 4 else { return nil }
+        return (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+    }
+
     static func source(of packet: Data) -> UInt32? {
         guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
         return packet.withUnsafeBytes { raw in

@@ -1,5 +1,18 @@
 import Foundation
 
+/// 一次匹配请求带来的全部可用条件。
+///
+/// 域名只有在包的目的地址是假 IP 时才拿得到（反查 FakeIPPool）；
+/// 普通 IP 流量下为 nil，此时域名类规则一律不命中——这符合事实，
+/// 不该拿 IP 去猜域名。
+struct MatchContext {
+    let destination: UInt32
+    /// 目的端口，解析不到时为 nil
+    let port: UInt16?
+    /// 反查得到的域名，小写、无尾点
+    let domain: String?
+}
+
 /// 一条分流规则。
 ///
 /// 与 `RouteTable`（纯前缀树）的区别：RouteTable 只能按目的 IP 匹配，
@@ -15,6 +28,12 @@ struct RoutingRule {
     enum Match {
         /// 目的 IPv4 落在该网段
         case ipCIDR(IPPrefix)
+        /// 域名完全相同
+        case domain(String)
+        /// 域名后缀匹配（`google.com` 命中 `www.google.com`，也命中它自己）
+        case domainSuffix(String)
+        /// 按端口匹配（TCP/UDP 目的端口）
+        case port(UInt16)
         /// 兜底：永远命中（只能出现在最后）
         case final
     }
@@ -24,10 +43,22 @@ struct RoutingRule {
     /// 规则原文，用于日志与界面展示
     let source: String
 
-    func matches(destination: UInt32) -> Bool {
+    func matches(_ ctx: MatchContext) -> Bool {
         switch match {
-        case .ipCIDR(let prefix): return prefix.contains(destination)
-        case .final: return true
+        case .ipCIDR(let prefix):
+            return prefix.contains(ctx.destination)
+        case .domain(let d):
+            guard let host = ctx.domain else { return false }
+            return host == d
+        case .domainSuffix(let suffix):
+            guard let host = ctx.domain else { return false }
+            // 后缀匹配必须落在标签边界上：`evilgoogle.com` 不该命中
+            // `google.com`。所以要求完全相等，或前面紧邻一个点。
+            return host == suffix || host.hasSuffix("." + suffix)
+        case .port(let p):
+            return ctx.port == p
+        case .final:
+            return true
         }
     }
 }
@@ -57,8 +88,8 @@ final class RuleEngine {
     }
 
     /// 按规则顺序匹配出站。没有命中任何规则时返回默认出站。
-    func outbound(for destination: UInt32) -> Outbound? {
-        for (i, rule) in rules.enumerated() where rule.matches(destination: destination) {
+    func outbound(for ctx: MatchContext) -> Outbound? {
+        for (i, rule) in rules.enumerated() where rule.matches(ctx) {
             noteHit(i)
             return rule.outbound
         }
@@ -130,6 +161,27 @@ final class RuleEngine {
                 rules.append(RoutingRule(match: .ipCIDR(prefix),
                                          outbound: outbound,
                                          source: "IP-CIDR,\(value)"))
+            case "domain":
+                guard !value.isEmpty else { continue }
+                rules.append(RoutingRule(match: .domain(value.lowercased()),
+                                         outbound: outbound,
+                                         source: "DOMAIN,\(value)"))
+            case "domain-suffix":
+                guard !value.isEmpty else { continue }
+                // 去掉可能写上的前导点，避免 "..google.com" 这类误配
+                let suffix = value.lowercased().hasPrefix(".")
+                    ? String(value.lowercased().dropFirst()) : value.lowercased()
+                rules.append(RoutingRule(match: .domainSuffix(suffix),
+                                         outbound: outbound,
+                                         source: "DOMAIN-SUFFIX,\(value)"))
+            case "port":
+                guard let port = UInt16(value), port > 0 else {
+                    Diag.log("rule", "忽略规则(非法端口): \(value)")
+                    continue
+                }
+                rules.append(RoutingRule(match: .port(port),
+                                         outbound: outbound,
+                                         source: "PORT,\(value)"))
             case "final":
                 finals.append(RoutingRule(match: .final,
                                           outbound: outbound,

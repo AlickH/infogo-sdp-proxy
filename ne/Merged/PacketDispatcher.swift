@@ -445,7 +445,15 @@ final class PacketDispatcher {
                 // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
                 // 把其中一段改成直连）。
                 let outbound: Outbound?
-                if let rule = rules?.outbound(for: dst) {
+                // 目的地址是假 IP 时反查域名。这是域名规则唯一的信息来源：
+                // 包里没有域名，只有 DNS 阶段建立的「域名 ↔ 假 IP」映射。
+                let hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
+                let ctx = MatchContext(
+                    destination: dst,
+                    port: IPPrefix.destinationPort(of: packet),
+                    domain: hit?.domain
+                )
+                if let rule = rules?.outbound(for: ctx) {
                     outbound = rule
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
