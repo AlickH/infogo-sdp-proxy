@@ -32,6 +32,8 @@ struct RoutingRule {
         case domain(String)
         /// 域名后缀匹配（`google.com` 命中 `www.google.com`，也命中它自己）
         case domainSuffix(String)
+        /// 域名包含该子串（`goog` 命中 `www.google.com`）
+        case domainKeyword(String)
         /// 按端口匹配（TCP/UDP 目的端口）
         case port(UInt16)
         /// 兜底：永远命中（只能出现在最后）
@@ -55,6 +57,12 @@ struct RoutingRule {
             // 后缀匹配必须落在标签边界上：`evilgoogle.com` 不该命中
             // `google.com`。所以要求完全相等，或前面紧邻一个点。
             return host == suffix || host.hasSuffix("." + suffix)
+        case .domainKeyword(let keyword):
+            guard let host = ctx.domain else { return false }
+            // 关键字是**故意**不做边界约束的：它的用途就是模糊匹配
+            // （比如一条 `goog` 覆盖所有 Google 域名）。要精确匹配
+            // 请用 DOMAIN 或 DOMAIN-SUFFIX。
+            return host.contains(keyword)
         case .port(let p):
             return ctx.port == p
         case .final:
@@ -165,10 +173,12 @@ final class RuleEngine {
                 rule = RoutingRule(match: .domainSuffix(v),
                                    outbound: outbound, source: line)
             case .domainKeyword:
-                // 关键字匹配还没有独立的 Match 分支，先按后缀近似处理会
-                // 造成误判，所以显式跳过并记录——不静默变成错误行为。
-                Diag.log("rule", "暂不支持 DOMAIN-KEYWORD，已跳过: \(line)")
-                continue
+                guard !r.value.isEmpty else {
+                    Diag.log("rule", "忽略空关键字: \(line)")
+                    continue
+                }
+                rule = RoutingRule(match: .domainKeyword(r.value.lowercased()),
+                                   outbound: outbound, source: line)
             case .ipCIDR:
                 guard let prefix = IPPrefix(cidr: r.value) else {
                     Diag.log("rule", "忽略非法 CIDR: \(r.value)")

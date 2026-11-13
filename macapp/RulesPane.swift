@@ -184,6 +184,7 @@ struct RuleEditSheet: View {
     private static let types: [(String, String)] = [
         ("DOMAIN", "DOMAIN"),
         ("DOMAIN-SUFFIX", "DOMAIN-SUFFIX"),
+        ("DOMAIN-KEYWORD", "DOMAIN-KEYWORD"),
         ("IP-CIDR", "IP-CIDR"),
         ("PORT", "PORT"),
         ("MATCH", "MATCH（兜底）"),
@@ -242,6 +243,7 @@ struct RuleEditSheet: View {
         switch draft.type {
         case "DOMAIN": return "域名完全相同才命中"
         case "DOMAIN-SUFFIX": return "域名后缀匹配，如 google.com 命中 www.google.com"
+        case "DOMAIN-KEYWORD": return "域名包含该子串即命中，如 goog 命中 www.google.com"
         case "IP-CIDR": return "目的 IP 落在该网段时命中"
         case "PORT": return "目的端口等于该值时命中"
         case "MATCH": return "兜底：其余全部流量都走它，始终排在最后"
@@ -253,6 +255,7 @@ struct RuleEditSheet: View {
         switch draft.type {
         case "DOMAIN": return "www.example.com"
         case "DOMAIN-SUFFIX": return "example.com"
+        case "DOMAIN-KEYWORD": return "goog"
         case "IP-CIDR": return "192.168.1.0/24"
         case "PORT": return "8080"
         default: return ""
