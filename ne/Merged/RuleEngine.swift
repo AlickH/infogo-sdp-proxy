@@ -74,6 +74,15 @@ struct RoutingRule {
 /// 且可以按首次命中提前退出。
 final class RuleEngine {
     private let rules: [RoutingRule]
+    /// FINAL：**所有用户规则都未命中**、且引擎自带路由也没有覆盖时的
+    /// 兜底出站。
+    ///
+    /// 单独存放而不是混进 rules 数组，是因为它的语义层级不同：
+    /// 引擎自带路由（WG 的 allowedIPs、TS 的网段）代表「这条隧道本来
+    /// 就负责这些地址」，不该被 FINAL 抢走。若把 FINAL 当普通规则，
+    /// 它会无条件命中并短路掉引擎路由——实测表现为 WG 的对端地址被判
+    /// 成 DIRECT，包写回 flow 后又被送回 utun，死循环。
+    private let finalRule: RoutingRule?
     /// 没有 final 规则时的默认出站
     private let defaultOutbound: Outbound?
 
@@ -82,12 +91,15 @@ final class RuleEngine {
     private var hits: [Int] = []
 
     init(rules: [RoutingRule], defaultOutbound: Outbound?) {
-        self.rules = rules
+        self.rules = rules.filter { if case .final = $0.match { return false } else { return true } }
+        self.finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
         self.defaultOutbound = defaultOutbound
         self.hits = Array(repeating: 0, count: rules.count)
     }
 
     /// 按规则顺序匹配出站。没有命中任何规则时返回默认出站。
+    /// 只匹配**用户规则**。FINAL 不在这里返回——它要等引擎路由也
+    /// 未命中时才生效，由调用方通过 `finalOutbound` 取。
     func outbound(for ctx: MatchContext) -> Outbound? {
         for (i, rule) in rules.enumerated() where rule.matches(ctx) {
             noteHit(i)
@@ -95,6 +107,11 @@ final class RuleEngine {
         }
         return defaultOutbound
     }
+
+    /// FINAL 规则配置的出站（可能为 nil，表示用户没配）
+    var finalOutbound: Outbound? { finalRule?.outbound }
+
+    var hasFinal: Bool { finalRule != nil }
 
     /// 统计用：只在采样时加锁，避免热路径上付出同步代价。
     private var hitCounter = 0
@@ -191,7 +208,8 @@ final class RuleEngine {
             }
         }
 
-        // final 必须排在最后：它在语义上是「其余所有流量」
+        // FINAL 保持在数组末尾传出去，由 init 单独摘出来——
+        // 它不参与常规匹配，只在引擎路由也未命中时生效。
         rules.append(contentsOf: finals)
         guard !rules.isEmpty else { return nil }
         Diag.log("rule", "规则 \(rules.count) 条: " +

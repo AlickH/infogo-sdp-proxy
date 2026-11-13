@@ -631,17 +631,21 @@ final class PacketDispatcher {
                     port: IPPrefix.destinationPort(of: packet),
                     domain: hit?.domain
                 )
+                // 顺序很重要，三层各有各的职责：
+                //   ① 用户规则（域名/IP/端口）—— 用户显式意图，最高优先
+                //   ② 引擎自带路由 —— 「这条隧道本来就负责这些地址」，
+                //      不能被 FINAL 抢走。WG 的 allowedIPs 属此列
+                //   ③ FINAL —— 其余全部流量
+                //   ④ 都没有 → 直连
                 if let rule = rules?.outbound(for: ctx) {
                     outbound = rule
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
+                } else if let final = rules?.finalOutbound {
+                    outbound = final
                 } else if let d = defaultOut {
-                    // 规则的 FINAL，或 general 里配置的兜底出站
                     outbound = d
                 } else {
-                    // 规则里没有 FINAL。按设计 FINAL 是必需项，此时
-                    // 只能保留系统原有行为（放行），但必须把这个配置
-                    // 缺陷喊出来——静默放行会让人以为规则生效了。
                     if !self.warnedMissingFinal {
                         self.warnedMissingFinal = true
                         Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
