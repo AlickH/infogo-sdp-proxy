@@ -268,7 +268,8 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - 运行时状态轮询（握手/RX/TX）
 
-    private func startPolling() {
+    // 供 AppModel 在启动同步时调用：让状态文字能跟上真实连接状态
+    func startPolling() {
         if pollTimer != nil { return }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }

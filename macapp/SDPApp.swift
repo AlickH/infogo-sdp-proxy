@@ -273,6 +273,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     private func syncWGList() {
         wgStatus = wg.statusText
         wgActive = MergedTunnel.shared.isEnabled("wg")
+        // 启动时 manager 的 statusText 还停在初值「未启用」：它的 refresh()
+        // 只在隧道状态变化或轮询循环里触发，而这两者在刚启动时都不成立。
+        // 这里启动一次轮询（只读缓存的 connection.status + 本地日志，不写 NE），
+        // 状态文字才能真正反映当前连接。
+        if wgActive { wg.startPolling() }
         wgError = wg.error
         wgConfigs = wg.configs
         wgActiveID = wg.activeID
@@ -283,6 +288,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     private func syncTSList() {
         tsStatus = ts.statusText
         tsActive = MergedTunnel.shared.isEnabled("ts")
+        if tsActive { ts.startPolling() }
         tsError = ts.error
         tsConfigs = ts.configs
         tsActiveID = ts.activeID
