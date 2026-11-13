@@ -13,8 +13,8 @@ final class HelperDaemon: @unchecked Sendable {
         // launchd 的 KeepAlive 又会反复拉起，形成重启风暴（实测如此）。
         signal(SIGPIPE, SIG_IGN)
         log("启动 pid=\(ProcessInfo.processInfo.processIdentifier)")
-        vpn.restore()
         startListening()
+        vpn.restore()
         dispatchMain()
     }
 
@@ -93,6 +93,9 @@ final class HelperDaemon: @unchecked Sendable {
             return snapshot()
         case .disconnect:
             vpn.setWanted(false)
+            return snapshot()
+        case .purge:
+            vpn.purgeAll()
             return snapshot()
         case .applyFeatures:
             vpn.applyConfiguration((req.payload ?? [:]).mapValues(\.value))

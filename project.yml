@@ -161,9 +161,10 @@ targets:
         PRODUCT_NAME: SDPHelper
         INFOPLIST_FILE: helper/Info.plist
         CODE_SIGN_ENTITLEMENTS: helper/SDPHelper.entitlements
-        CODE_SIGN_STYLE: Manual
-        CODE_SIGN_IDENTITY: "Developer ID Application"
-        PROVISIONING_PROFILE_SPECIFIER: "SDP Proxy Helper Developer ID v2"
+        # 用 ASC 生成的 Developer ID profile：它的 NE 变体是
+        # packet-tunnel-provider-systemextension，实测该组合下
+        # loadAllFromPreferences 能正常回调。
+        CODE_SIGN_STYLE: Automatic
         ENABLE_HARDENED_RUNTIME: "YES"
         OTHER_LDFLAGS:
           - "-framework NetworkExtension"

@@ -249,7 +249,10 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
         }
 
-        if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
+        // 隔离实验：SDP_NO_NE=1 时一行 NE 代码都不执行
+        if ProcessInfo.processInfo.environment["SDP_NO_NE"] == "1" {
+            NSLog("[iso] 跳过全部 NE 初始化")
+        } else if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
             ne.removeConfigEntirely()
         } else if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
             ne.disableAndRemoveConfig()

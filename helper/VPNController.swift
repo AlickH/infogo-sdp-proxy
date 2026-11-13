@@ -42,6 +42,26 @@ final class VPNController: NSObject, @unchecked Sendable {
         wanted ? start() : stop()
     }
 
+    /// 删除本 App ID 名下的全部 NE 配置（用于清理测试残留）
+    func purgeAll() {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+            let doomed = managers ?? []
+            self?.note("purge: 找到 \(doomed.count) 条配置")
+            let group = DispatchGroup()
+            for m in doomed {
+                group.enter()
+                m.connection.stopVPNTunnel()
+                m.removeFromPreferences { _ in group.leave() }
+            }
+            group.notify(queue: .main) {
+                self?.note("purge: 已删除")
+                self?.manager = nil
+                self?.connected = false
+                self?.statusText = "已清理"
+            }
+        }
+    }
+
     func refreshStateSync() {
         let sem = DispatchSemaphore(value: 0)
         refresh { _ in sem.signal() }
@@ -193,6 +213,7 @@ final class VPNController: NSObject, @unchecked Sendable {
     }
 
     private func refresh(completion: @escaping (NETunnelProviderManager?) -> Void) {
+        note("loadAll 发起")
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, err in
             self?.note("loadAll 回调 managers=\(managers?.count ?? -1) err=\(err?.localizedDescription ?? "nil")")
             let found = managers?.first {

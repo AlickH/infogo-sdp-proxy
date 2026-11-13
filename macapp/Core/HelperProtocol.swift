@@ -13,7 +13,7 @@ enum HelperProtocol {
     static let socketPath = "/Users/Shared/SDPProxy/helper.sock"
 
     struct Request: Codable {
-        enum Command: String, Codable { case status, connect, disconnect, applyFeatures, ping }
+        enum Command: String, Codable { case status, connect, disconnect, applyFeatures, ping, purge }
         var command: Command
         var payload: [String: AnyCodable]?
 
