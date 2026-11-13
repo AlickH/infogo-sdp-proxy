@@ -8,9 +8,13 @@ struct LogsPane: View {
 
     /// 选中的来源；空集表示全部
     @State private var selectedSources: Set<String> = []
-    /// 搜索词由标题栏的系统搜索组件驱动
+    /// 搜索词
     @Binding var search: String
+    /// 搜索框是否展开（由标题栏的搜索图标控制）
+    @Binding var searchOpen: Bool
     @State private var autoScroll = true
+    /// 搜索框展开后自动聚焦
+    @FocusState private var searchFocused: Bool
 
     /// 过滤后的整段文本（缓存）。
     ///
@@ -100,6 +104,14 @@ struct LogsPane: View {
         .onChange(of: store.entries) { _, _ in rebuildText() }
         .onChange(of: selectedSources) { _, _ in rebuildText() }
         .onChange(of: search) { _, _ in rebuildText() }
+        .onChange(of: searchOpen) { _, open in
+            // 展开即聚焦，收起则清空关键字（避免收起后仍在过滤）
+            if open {
+                DispatchQueue.main.async { searchFocused = true }
+            } else {
+                search = ""
+            }
+        }
     }
 
     private var filterBar: some View {
@@ -143,12 +155,38 @@ struct LogsPane: View {
                     .font(.system(size: 9)).foregroundColor(.secondary)
                 Toggle("自动滚动", isOn: $autoScroll)
                     .toggleStyle(.checkbox).font(.system(size: 10))
-                Button {
-                    store.scheduleReload()
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                // 刷新按钮只在标题栏保留一份（页面级主按钮统一进工具栏）
+            }
+
+            // 搜索框：由标题栏的搜索图标展开，收起时整行不占空间
+            if searchOpen {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 10)).foregroundColor(.secondary)
+                    TextField("搜索日志（内容 / tag / 来源）", text: $search)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .focused($searchFocused)
+                    if !search.isEmpty {
+                        Button {
+                            search = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10)).foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Button {
+                        search = ""
+                        searchOpen = false
+                    } label: {
+                        Text("收起").font(.system(size: 10))
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .buttonStyle(.borderless).help("刷新")
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.secondary.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
         }
     }

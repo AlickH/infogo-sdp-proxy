@@ -66,6 +66,9 @@ struct MainWindowView: View {
     /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
     /// 由系统渲染搜索框，页面本身不再自己画。
     @State private var logSearch = ""
+    /// 搜索框是否展开。系统 .searchable 在工具栏上不会自动收起，
+    /// 所以自建一个图标按钮控制展开/收起。
+    @State private var logSearchOpen = false
     /// 节点添加面板
     @State private var showNodeSheet = false
     @State private var newNodeID = ""
@@ -109,15 +112,9 @@ struct MainWindowView: View {
                         //
                         // searchable 只挂在日志页上：挂在根视图会让所有页面
                         // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
-                        LogsPane(model: model, search: $logSearch)
-                            // .automatic 而非 .toolbar：automatic 会按 macOS
-                            // 惯例先渲染成一个搜索图标，点击后才展开输入框；
-                            // .toolbar 是常驻展开的长条，占掉大半标题栏。
-                            .searchable(
-                                text: $logSearch,
-                                placement: .automatic,
-                                prompt: "搜索日志"
-                            )
+                        LogsPane(model: model,
+                                 search: $logSearch,
+                                 searchOpen: $logSearchOpen)
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
                     } else {
@@ -182,6 +179,15 @@ struct MainWindowView: View {
             }
 
         case .logs:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    logSearchOpen.toggle()
+                } label: {
+                    Label("搜索", systemImage: "magnifyingglass")
+                }
+                .help("搜索日志（⌘F）")
+                .keyboardShortcut("f", modifiers: .command)
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     LogStore.shared.scheduleReload()
