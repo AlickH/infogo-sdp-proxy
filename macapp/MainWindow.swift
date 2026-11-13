@@ -6,6 +6,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case overview
     case rules
     case policy
+    case logs
     case sdp
     case wireguard
     case tailscale
@@ -17,6 +18,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .overview: return "概览"
         case .rules: return "规则"
         case .policy: return "策略"
+        case .logs: return "日志"
         case .sdp: return "SDP 代理"
         case .wireguard: return "WireGuard"
         case .tailscale: return "Tailscale"
@@ -28,6 +30,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .rules: return "list.bullet.rectangle"
         case .policy: return "point.3.connected.trianglepath.dotted"
+        case .logs: return "text.alignleft"
         case .sdp: return "shield.lefthalf.filled"
         case .wireguard: return "lock.shield"
         case .tailscale: return "network"
@@ -37,13 +40,13 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 侧边栏分组：nil 表示顶层（不带标题）
     var group: String? {
         switch self {
-        case .overview, .rules, .policy: return nil
+        case .overview, .rules, .policy, .logs: return nil
         case .sdp, .wireguard, .tailscale: return "代理"
         }
     }
 
     /// 顶层入口（按显示顺序）
-    static let topLevel: [MainSection] = [.overview, .rules, .policy]
+    static let topLevel: [MainSection] = [.overview, .rules, .policy, .logs]
     /// 归入「代理」分组的入口
     static let proxied: [MainSection] = [.sdp, .wireguard, .tailscale]
 }
@@ -154,6 +157,16 @@ struct MainWindowView: View {
                 .help("添加分流规则")
             }
 
+        case .logs:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    LogStore.shared.scheduleReload()
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .help("重新读取日志")
+            }
+
         case .policy:
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -218,6 +231,7 @@ struct MainWindowView: View {
         switch selection {
         case .overview: OverviewPane(model: model)
         case .rules: RulesPane(model: model, showEditor: $showRuleEditor)
+        case .logs: LogsPane(model: model)
         case .policy: PolicyPane(model: model,
                                  showSheet: $showNodeSheet,
                                  newNodeID: $newNodeID)

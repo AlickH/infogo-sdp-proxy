@@ -262,6 +262,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedTunnel.shared.syncSharedConfig()
         wgDraft = wg.activeConfig ?? WGConfig()
         tsDraft = ts.activeConfig ?? TSConfig()
+        // 日志页聚合三个来源 + 扩展落盘日志
+        LogStore.shared.attach(engine: engine, wg: wg, ts: ts)
         // WG/TS 的配置列表必须在这里主动拉一次。
         //
         // WGManager/TSManager 在 init 里已经 loadStore() 读好了磁盘配置，

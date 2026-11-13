@@ -53,9 +53,6 @@ struct SDPPane: View {
                 }
             }
 
-            SectionBlock(title: "日志", expanded: $logsExpanded) {
-                LogBox(text: model.logsText)
-            }
         }
     }
 
@@ -228,9 +225,6 @@ struct WireGuardPane: View {
                     .font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
             }
 
-            SectionBlock(title: "日志") {
-                LogBox(text: model.wgLogsText)
-            }
         }
         .sheet(isPresented: $showSheet) {
             WGEditSheet(
@@ -443,9 +437,6 @@ struct TailscalePane: View {
                 Text(model.tsError).font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
             }
 
-            SectionBlock(title: "日志") {
-                LogBox(text: model.tsLogsText)
-            }
         }
         .sheet(isPresented: $showSheet) {
             TSEditSheet(
