@@ -37,6 +37,13 @@ mkdir -p "$(dirname "$OUT")"
 cp -R "$APP" "$OUT"
 xattr -cr "$OUT" 2>/dev/null || true
 
+# xcodebuild 会把 DerivedData 里的产物注册进 LaunchServices。若与其他位置
+# （/Applications、dist/）的同 bundle ID 副本同时存在，UI 每次启动时 pkd 都会
+# 比对版本并 SIGTERM 掉正在运行的 NE 扩展。构建产物不需要被注册，这里注销掉。
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+$LSREG -u "$APP" 2>/dev/null || true
+$LSREG -u "$OUT" 2>/dev/null || true
+
 echo "==> 校验签名"
 codesign --verify --deep --strict --verbose=2 "$OUT"
 codesign -dv --verbose=2 "$OUT" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier" | sed 's/^/    /'

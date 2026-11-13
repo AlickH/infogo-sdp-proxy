@@ -1,22 +1,23 @@
 import Foundation
 
-/// App 与系统扩展共享的令牌文件
-/// 扩展以 root 运行，App Group 容器路径与用户进程不同，
-/// 因此使用双方都可访问的固定路径。
+/// App 与 NE 扩展共享的登录令牌。
+///
+/// 两端都在 App Group 容器里（UI 沙箱与扩展沙箱共用），
+/// 因此直接用容器内的文件，不需要 `/Users/Shared` 这类沙箱外路径。
+/// 旧实现用 `/Users/Shared/SDPProxy`，那是 SystemExtension 以 root 运行
+/// 时代的遗留；现在两端都是普通沙箱进程，走 group container 即可。
 enum SharedToken {
-    static let dir = URL(fileURLWithPath: "/Users/Shared/SDPProxy", isDirectory: true)
-    static let fileURL = dir.appendingPathComponent("token.txt")
+    private static var fileURL: URL? { SharedStore.fileURL("token.txt") }
 
     static func write(_ token: String?) {
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
-                                                 attributes: [.posixPermissions: 0o700])
+        guard let url = fileURL else { return }
         guard let data = (token ?? "").data(using: .utf8) else { return }
-        try? data.write(to: fileURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try? data.write(to: url, options: .atomic)
     }
 
     static func read() -> String? {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard let url = fileURL,
+              let data = try? Data(contentsOf: url),
               let s = String(data: data, encoding: .utf8), !s.isEmpty else { return nil }
         return s
     }

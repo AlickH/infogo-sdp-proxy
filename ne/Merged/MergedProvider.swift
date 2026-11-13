@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import Darwin
 
 /// 合并后的唯一 Provider：一条 packet flow + 分类器 + 三个功能引擎。
 ///
@@ -10,21 +11,49 @@ import NetworkExtension
 final class MergedProvider: NEPacketTunnelProvider {
     private var dispatcher: PacketDispatcher?
     private var engines: [TunnelEngine] = []
-    private var stateTimer: DispatchSourceTimer?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var diagTimer: DispatchSourceTimer?
     /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
     private var lastConfigStamp: Date?
     /// 各引擎自述状态
     private var engineStatus: [String: [String: Any]] = [:]
 
+    /// **进程退出诊断**：扩展被外部终止时，stopTunnel 不一定被调用
+    /// （SIGKILL 直接消失）。装上信号处理器 + atexit，把能捕获的退出原因
+    /// 写进日志，用来区分「系统杀的」还是「自己崩的」。
+    /// SIGKILL 无法捕获——所以**看不到记录本身就说明是 SIGKILL**。
+    nonisolated(unsafe) private static var diagnosticsInstalled = false
+
+    private static func installExitDiagnostics() {
+        guard !diagnosticsInstalled else { return }
+        diagnosticsInstalled = true
+        atexit {
+            Diag.log("lifecycle", "进程 atexit 退出")
+        }
+        for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE] {
+            signal(sig) { signo in
+                Diag.log("lifecycle", "收到信号 \(signo)")
+                // 恢复默认处理并重新投递，让进程正常终止
+                signal(signo, SIG_DFL)
+                raise(signo)
+            }
+        }
+        // 未捕获异常（Swift/ObjC）会在 abort 前走到这里
+        NSSetUncaughtExceptionHandler { ex in
+            Diag.log("lifecycle", "未捕获异常: \(ex.name.rawValue) \(ex.reason ?? "")")
+        }
+    }
+
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
+        Self.installExitDiagnostics()
         // 优先读 UI 写下的共享配置：这样改功能/策略不需要动 VPN 配置，
         // 也就不会触发 NetworkExtension 重建会话。
         let cfg = SharedStore.readConfig()
             ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             ?? [:]
         let features = Set((cfg["features"] as? [String]) ?? ["sdp"])
-        Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ","))")
+        Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
 
         let engineList = buildEngines(features: features)
         guard !engineList.isEmpty else {
@@ -76,19 +105,28 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.register(engineList, fallback: fallback)
         dispatcher = d
 
-        // 每 10 秒采一次各引擎状态，便于定位「连上了但收不到回包」这类问题
-        // 定时把运行状态写进 state.json，同时检查 UI 是否改了 config.json。
-        // 这是 UI 与扩展之间唯一的通信方式：UI 读 state.json 渲染界面，
-        // 扩展读 config.json 应用变更，双方都不碰 NE API。
-        stateTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        stateTimer?.schedule(deadline: .now() + 2, repeating: 2)
-        stateTimer?.setEventHandler { [weak self] in
+        // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），
+        // 1 秒足够——功能开关不是要求毫秒级响应的操作。
+        //
+        // 注意：**没有心跳**。UI 判断隧道状态用 NEVPNStatus，那是系统给的
+        // 实时值，不需要扩展持续写文件自证活着（扩展一死文件就再也不更新，
+        // 靠它判断存活必然失真）。state.json 只为展示引擎细节而写。
+        heartbeatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        heartbeatTimer?.schedule(deadline: .now(), repeating: 1)
+        heartbeatTimer?.setEventHandler { [weak self] in
             guard let self else { return }
-            for e in self.engines { e.logStatus("periodic") }
-            self.publishState()
             self.consumeConfigIfChanged()
         }
-        stateTimer?.resume()
+        heartbeatTimer?.resume()
+
+        diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        diagTimer?.schedule(deadline: .now() + 2, repeating: 2)
+        diagTimer?.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.publishState()
+            for e in self.engines { e.logStatus("periodic") }
+        }
+        diagTimer?.resume()
 
         // Tailscale 登录后才会拿到真实 100.x 地址，那时引擎会回调这里重建设置
         for engine in engineList {
@@ -310,8 +348,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         Diag.log("merged", "停止 reason=\(String(describing: reason))")
-        stateTimer?.cancel()
-        stateTimer = nil
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+        diagTimer?.cancel()
+        diagTimer = nil
         dispatcher?.stop()
         dispatcher = nil
         engines = []

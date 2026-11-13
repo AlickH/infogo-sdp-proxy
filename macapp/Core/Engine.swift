@@ -57,8 +57,9 @@ final class Engine: ObservableObject, @unchecked Sendable {
     }
 
     private var logPath: String {
+        // 日志与配置同目录（App Group 容器内）
         let dir = (cfgPath as NSString).deletingLastPathComponent
-        return (dir.isEmpty ? NSHomeDirectory() + "/.sdp-proxy" : dir) + "/app.log"
+        return (dir.isEmpty ? SharedStore.configPath : dir + "/app.log")
     }
 
     private var logFileBytes = -1

@@ -12,9 +12,20 @@
 	</array>
 	<key>com.apple.developer.team-identifier</key>
 	<string>KLU8GF65GP</string>
+	<!-- App Sandbox：与 AmneziaWG（实测其主 App 带 app-sandbox=true）一致。
+	     沙箱后所有数据必须放 App Group 容器（SharedStore），不能写
+	     ~/.sdp-proxy 或 /tmp。 -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>KLU8GF65GP.com.alick.sdp-proxy</string>
 	</array>
+	<!-- 沙箱下必须显式声明网络权限：client 用于连 SDP 网关，
+	     server 用于本地 SOCKS/HTTP 代理监听 -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
 </dict>
 </plist>

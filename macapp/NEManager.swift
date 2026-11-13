@@ -43,14 +43,10 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func disable() {
-        // 合并后不能 stop 整条隧道——其它功能可能还在用。
-        // 只把本功能从 features 里摘掉并重新下发配置。
+        // 关功能只摘掉 features 并下发配置，不碰 NE——
+        // 隧道生死由 VPN 总开关（MergedVPN）决定。
         MergedTunnel.shared.set("sdp", enabled: false)
-        if MergedTunnel.shared.isEmpty {
-            manager?.connection.stopVPNTunnel()
-        } else {
-            configureAndStart()
-        }
+        MergedVPN.shared.applyFeaturesLive()
         statusText = "已关闭"
         active = false
     }
@@ -99,21 +95,6 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
                 }
             }
             if mgr == nil { completion() }
-        }
-    }
-
-    /// 已保存过配置时，App 启动后自动恢复透明代理
-    func autoStartIfConfigured() {
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
-            guard let self = self,
-                  let mgr = managers?.first(where: {
-                      ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
-                  }) else { return }
-            self.manager = mgr
-            if MergedVPN.shared.wanted && mgr.isEnabled && mgr.connection.status == .disconnected {
-                try? mgr.connection.startVPNTunnel()
-            }
-            self.refreshStatus()
         }
     }
 

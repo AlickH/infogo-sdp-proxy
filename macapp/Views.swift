@@ -639,21 +639,20 @@ struct MenuBarContent: View {
     @ViewBuilder
     private var vpnSwitch: some View {
         HStack(spacing: 8) {
-            Image(systemName: model.vpnConnected ? "network" : "network.slash")
+            // 图标与开关读同一个值（model.vpnOn），不存在不一致的中间态
+            Image(systemName: model.vpnOn ? "network" : "network.slash")
                 .font(.system(size: 13))
-                .foregroundColor(model.vpnConnected ? .green : .secondary)
+                .foregroundColor(model.vpnOn ? .green : .secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text("VPN 连接").font(.system(size: 12, weight: .medium))
-                Text(model.vpnWanted
-                     ? model.vpnStatus
-                     : "已断开 · 下方开关只决定各功能是否参与")
+                Text(model.vpnStatus)
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
             }
             Spacer()
             Toggle("", isOn: Binding(
-                get: { model.vpnWanted },
-                set: { _ in model.toggleVPN() }
+                get: { model.vpnOn },
+                set: { model.setVPNWanted($0) }
             ))
             .labelsHidden()
             .toggleStyle(.switch)
@@ -661,7 +660,7 @@ struct MenuBarContent: View {
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 8)
-        .background(model.vpnConnected
+        .background(model.vpnOn
                     ? Color.green.opacity(0.08)
                     : Color.secondary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 6))

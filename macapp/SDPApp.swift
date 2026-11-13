@@ -133,16 +133,16 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     @Published var tab: PanelTab = .sdp
 
-    // VPN 总开关：与三个功能开关完全解耦
-    @Published var vpnWanted = MergedVPN.shared.wanted
-    @Published var vpnConnected = false
-    @Published var vpnStatus = "未连接"
+    // VPN 状态：**单一来源**，全部读 MergedVPN.on。
+    // 开关按钮、图标、文字必须一致，不能各自持有变量。
+    @Published var vpnOn = MergedVPN.shared.on
+    @Published var vpnStatus = MergedVPN.shared.statusText
 
     private let server: ProxyServer
     private var cancellables = Set<AnyCancellable>()
 
-    let home = NSHomeDirectory()
-    var configPath: String { home + "/.sdp-proxy/config.json" }
+    /// 所有数据都在 App Group 容器内（沙箱下唯一可写位置）
+    var configPath: String { SDPConfig.defaultPath }
 
     init() {
         engine = Engine()
@@ -207,19 +207,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             .store(in: &cancellables)
 
-        // VPN 的 connected 只在真连上时变 true；状态回调走这个通知。
-        NotificationCenter.default.publisher(for: .mergedVPNStatusChanged)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                DispatchQueue.main.async { self?.syncVPNState() }
-            }
-            .store(in: &cancellables)
-
-        // objectWillChange 是「即将变化」，此刻读到的还是旧值，界面会永远慢一拍。
-        // 用 delay 让本轮 runloop 结束后再读，拿到的就是新值。
+        // VPN 状态的唯一传播通道：MergedVPN 的 @Published 变化。
+        // objectWillChange 是「即将变化」，此刻读到的还是旧值，界面会慢一拍。
+        // 用一次主队列调度让本轮 runloop 结束后再读，拿到的就是新值。
         MergedVPN.shared.objectWillChange
             .sink { [weak self] _ in
-                // 下一轮 runloop：@Published 的赋值此时已完成
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.syncVPNState()
@@ -411,23 +403,18 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         return true
     }
 
-    /// VPN 总开关：只管连不连网，不动三个功能各自的启用状态
-    func toggleVPN() {
-        MergedVPN.shared.setWanted(!MergedVPN.shared.wanted)
-    }
-
-    /// 按下发的目标值设置总开关（Toggle 的 set 会给出新值）
+    /// VPN 总开关：唯一入口，值由界面直接给出（Toggle 的 set 提供新值）。
+    /// 不使用「取反当前值」，避免读到陈旧状态后反向操作。
     func setVPNWanted(_ value: Bool) {
-        guard value != MergedVPN.shared.wanted else { return }
         MergedVPN.shared.setWanted(value)
+        syncVPNState()
     }
 
-    /// 从 MergedVPN 拉取最新的总开关/连接状态。
+    /// 从 MergedVPN 拉取最新状态。
     /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
     func syncVPNState() {
         let vpn = MergedVPN.shared
-        if vpnWanted != vpn.wanted { vpnWanted = vpn.wanted }
-        if vpnConnected != vpn.connected { vpnConnected = vpn.connected }
+        if vpnOn != vpn.on { vpnOn = vpn.on }
         if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
     }
 
@@ -607,7 +594,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     // MARK: - 系统代理
 
     private func ensureDirs() {
-        try? FileManager.default.createDirectory(atPath: home + "/.sdp-proxy", withIntermediateDirectories: true)
+        _ = SharedStore.dataDirectory
     }
 
     func uiAddress() -> String {
@@ -634,13 +621,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 主窗口形态：启动时把 App 带到前台，窗口才会显示出来。
         // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        // 启动即呈现主界面（与 Surge 一致）。等 SwiftUI 建立场景后再调用。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            Self.openWindowAction?()
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        NSApp.setActivationPolicy(.accessory)
         let args = CommandLine.arguments
         if args.contains("--merged-setup") {
             MergedTunnel.cleanupLegacyConfigs {

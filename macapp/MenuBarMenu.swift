@@ -12,11 +12,11 @@ struct MenuBarMenu: View {
     let openMainWindow: () -> Void
 
     var body: some View {
-        // 总开关
+        // 总开关：读 model.vpnOn（与主界面同一来源）
         Button {
-            model.toggleVPN()
+            model.setVPNWanted(!model.vpnOn)
         } label: {
-            Text(model.vpnWanted ? "断开 VPN（\(model.vpnStatus)）" : "连接 VPN")
+            Text(model.vpnOn ? "断开 VPN（\(model.vpnStatus)）" : "连接 VPN")
         }
 
         Divider()

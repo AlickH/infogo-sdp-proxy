@@ -664,18 +664,19 @@ struct OverviewPane: View {
     private var vpnSwitchBlock: some View {
         VStack(spacing: 14) {
             ZStack {
+                // 圆形、图标、文字、开关全部读 model.vpnOn（同一个值）
                 Circle()
-                    .fill(model.vpnConnected
+                    .fill(model.vpnOn
                           ? Color.green.opacity(0.14)
                           : Color.secondary.opacity(0.10))
                     .frame(width: 78, height: 78)
-                Image(systemName: model.vpnConnected ? "checkmark.shield.fill" : "shield.slash.fill")
+                Image(systemName: model.vpnOn ? "checkmark.shield.fill" : "shield.slash.fill")
                     .font(.system(size: 34, weight: .medium))
-                    .foregroundColor(model.vpnConnected ? .green : .secondary)
+                    .foregroundColor(model.vpnOn ? .green : .secondary)
             }
 
             VStack(spacing: 4) {
-                Text(model.vpnConnected ? "已连接" : (model.vpnWanted ? model.vpnStatus : "未连接"))
+                Text(model.vpnStatus)
                     .font(.system(size: 17, weight: .semibold))
                 Text("总开关只控制隧道本身；下方卡片决定各功能是否参与这条隧道")
                     .font(.system(size: 11))
@@ -686,7 +687,7 @@ struct OverviewPane: View {
             // 用传入的 newValue 而不是自己取反：取反会和 get 的陈旧值竞争，
             // 表现为点一次没反应、或来回抖。
             Toggle("", isOn: Binding(
-                get: { model.vpnWanted },
+                get: { model.vpnOn },
                 set: { newValue in model.setVPNWanted(newValue) }
             ))
             .labelsHidden()

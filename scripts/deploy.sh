@@ -21,11 +21,34 @@ echo "==> 停掉正在运行的 SDP"
 pkill -f "$DST/Contents/MacOS/SDP" 2>/dev/null || true
 sleep 1
 
+# 关键：注销其它位置的同 bundle ID 副本。
+#
+# 实测根因：LaunchServices 里同时存在多份 com.alick.sdp-proxy
+# （/Applications + build/DerivedData/... + dist/...），UI 每次启动时
+# pkd 会比对这些副本的版本，发现不一致就执行
+#   remove all extension instances: caller = pkd, extension = com.alick.sdp-proxy.tunnel
+# 把正在跑的 NE 扩展 SIGTERM 掉。表现就是「UI 一启动，VPN 断一下重连」。
+# LaunchServices / PlugInKit 一致性。
+#
+# 实测根因（日志证据）：
+#   pkd: could not resolve URL while initializing a bundle record!
+#   pkd: LaunchServices observer: Uninstalled plugins
+#        → remove all extension instances: extension = com.alick.sdp-proxy.tunnel
+#        → Terminated: 15
+# 即：LS 里存在**失效的 bundle 书签**时，pkd 每次 UI 启动都收到「插件已卸载」，
+# 于是杀掉正在运行的 NE 扩展，表现为「UI 一开 VPN 就断一下重连」。
+# 单独用 `-u` 注销记录只会留下更脏的书签，必须整库重建才干净。
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+echo "==> 重建 LaunchServices 数据库（清除失效书签）"
+$LSREG -r -domain local -domain system -domain user 2>/dev/null || true
+killall -9 pkd 2>/dev/null || true
+sleep 1
+
 echo "==> 安装到 $DST"
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
 xattr -cr "$DST"
-/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f "$DST" 2>/dev/null || true
+$LSREG -f "$DST" 2>/dev/null || true
 
 echo "==> 以「总开关=开」启动（App 的 reload() 会重新保存配置并置 isEnabled=true）"
 defaults write com.alick.sdp-proxy "sdp.merged.vpnWanted" -bool true

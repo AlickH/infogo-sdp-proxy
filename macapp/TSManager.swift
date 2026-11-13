@@ -132,8 +132,8 @@ struct TSRuntimeStatus: Decodable {
 /// `@unchecked Sendable`：NE 的 @Sendable 回调需要捕获 self；状态仅在主队列读写。
 final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     static let extensionID = MergedTunnel.extensionID
-    static var configPath: String { NSHomeDirectory() + "/.sdp-proxy/tailscale.json" }
-    static var logPath: String { NSHomeDirectory() + "/.sdp-proxy/tailscale.log" }
+    static var configPath: String { SharedStore.tsConfigPath }
+    static var logPath: String { SharedStore.tsLogPath }
 
     @Published var statusText = "未启用"
     @Published var active = false
@@ -339,11 +339,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     func disable() {
         log("关闭 Tailscale 功能")
         MergedTunnel.shared.set("ts", enabled: false)
-        if MergedTunnel.shared.isEmpty {
-            manager?.connection.stopVPNTunnel()
-        } else {
-            configureAndStart()
-        }
+        // 只写共享配置，不碰 NE：功能开关不决定隧道生死。
+        MergedVPN.shared.applyFeaturesLive()
         active = false
         statusText = "已关闭"
         stopPolling()

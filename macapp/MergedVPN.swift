@@ -2,477 +2,293 @@ import Foundation
 import NetworkExtension
 import Combine
 
-/// 合并后的 **VPN 总开关**。
+/// VPN 总开关。模型：**NE 扩展是主程序，UI 是只读状态的附属**。
 ///
-/// 三隧道合并后只有一条 `NETunnelProviderManager`，所以「连不连网」必须是
-/// 一个独立开关；三个页面里的开关只决定「本功能是否参与这条隧道」
-/// （`MergedTunnel.features`），不再负责启动/停止 VPN。
+/// 铁律：
+/// 1. **只有用户点开关才操作 NE**（startVPNTunnel / stopVPNTunnel）。
+/// 2. `saveToPreferences` 只允许用于首次创建配置；改配置一律写 App Group
+///    的 config.json，由扩展自己读，绝不 save（save 会重建会话杀扩展）。
+/// 3. UI 启动只读状态，不做任何写操作。
+/// 4. UI 退出什么都不做。
 ///
-/// - 总开关开：保存 providerConfiguration → 建立隧道（app extension 由系统按需加载，
-///   **不需要** OSSystemExtensionRequest 激活，也不需要用户在系统设置里批准）
-/// - 总开关关：只 stop 隧道，保留配置和三个功能的启用状态
-/// - 功能开关变化：`applyFeatures()` 在隧道连着时热重连，没连时什么都不做
-/// 所有可变状态（wanted / connected / statusText / manager）都在主队列上读写：
-/// 偏好设置的回调统一 `DispatchQueue.main.async` 回抛，因此 @unchecked Sendable 成立。
+/// 状态来源：**`NEVPNStatus`，没有别的**。
+/// 它就是系统设置面板显示的那个值，由 `NEVPNStatusDidChange` 实时推送：
+/// 扩展活着 → `.connected`；扩展一死 → 立刻变 `.disconnected` 并通知。
+///
+/// 为什么不用 state.json 判断存活（历史错误）：
+/// 那个文件由扩展自己写，扩展一死就没人再更新它，只会永远停在最后一帧。
+/// 拿它判断存活必然得到「已经死了却还显示活着」，或者要靠轮询超时去猜，
+/// 都做不到实时，而且平白多一条数据通道要维护。
+/// 文件只保留一个用途：扩展自述的引擎细节（features/routes）供界面展示，
+/// **不参与「连不连上」的判断**。
 final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     static let shared = MergedVPN()
 
     static let extensionID = "com.alick.sdp-proxy.tunnel"
-    private static let wantedKey = "sdp.merged.vpnWanted"
-    private static let onDemandKey = "sdp.merged.onDemand"
+    private static let autoStartKey = "sdp.merged.vpnWanted"
 
-    /// 是否开启 OnDemand：开启后系统的 VPN 配置会带 Connect 规则，
-    /// 隧道不依赖 UI 存活，UI 启动时也会主动把它拉起来。
-    var onDemandEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: Self.onDemandKey) }
-        set {
-            UserDefaults.standard.set(newValue, forKey: Self.onDemandKey)
-            applyOnDemandSetting()
-        }
-    }
-
-    /// 把 OnDemand 设置写进 VPN 配置。
-    /// 这是唯一会 saveToPreferences 的场景：它会重建会话，所以只在
-    /// 用户显式切换该设置时执行，且结果对用户可见（隧道会短暂重连）。
-    private func applyOnDemandSetting() {
-        refresh { mgr in
-            guard let mgr else { return }
-            mgr.isOnDemandEnabled = self.onDemandEnabled
-            if self.onDemandEnabled {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                mgr.onDemandRules = [rule]
-            } else {
-                mgr.onDemandRules = []
-            }
-            mgr.saveToPreferences { [weak self] err in
-                if let err { self?.note("应用 OnDemand 失败: \(err.localizedDescription)") }
-                else { self?.note("OnDemand 已设为 \(self?.onDemandEnabled == true)") }
-            }
-        }
-    }
-
-    /// 总开关状态（持久化，App 重启后据此自动恢复）
-    @Published private(set) var wanted: Bool
-    /// 隧道是否真的连上（NEVPNStatus）
-    @Published private(set) var connected = false
+    /// **唯一状态源**：隧道是否连着。开关、图标、文字全部读它。
+    /// 直接来自 `NEVPNStatus`，与系统设置面板一致。
+    @Published private(set) var on = false
     @Published private(set) var statusText = "未连接"
 
+    /// 自动启动偏好：UI 启动时若隧道没连，是否自动拉起。
+    private var autoStart: Bool
+
     private var manager: NETunnelProviderManager?
-    private var lastLoggedStatus: NEVPNStatus?
-    private var lastWasConnectedFlag = false
-    /// 自动重连的退避，连上后复位
-    private var reconnectBackoff: TimeInterval = 1
-    private var reconnectScheduled = false
+    private var statusObserver: NSObjectProtocol?
+    /// 状态刷新：**读缓存的 manager.connection.status**，不发任何 NE 请求。
+    ///
+    /// 为什么不能只靠 `NEVPNStatusDidChange`：该系统通知只推给
+    /// 「当前持有该会话」的进程。UI 重启后不是会话持有者，隧道真的
+    /// 连上时收不到 connected 通知，界面会永久停在「正在连接…」
+    /// （实测：scutil 已 Connected，外部进程读 manager.status 已是 3=connected，
+    /// 但本进程收不到事件）。
+    /// `connection.status` 是缓存的实时值，读它不产生新请求、不重建会话，
+    /// 0.5 秒一次的开销可忽略，且与系统设置面板同源。
     private var statusTimer: Timer?
 
     override init() {
-        if UserDefaults.standard.object(forKey: Self.wantedKey) == nil {
-            // 老版本没有总开关：隧道连着就视为「开」，避免升级后开关与现状不符
-            wanted = true
-        } else {
-            wanted = UserDefaults.standard.bool(forKey: Self.wantedKey)
-        }
+        autoStart = UserDefaults.standard.object(forKey: Self.autoStartKey) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Self.autoStartKey)
         super.init()
-        // 从本地快照恢复状态，**不触碰 NetworkExtension**。
-        // 见 VPNStateCache 的说明：启动时调 loadAllFromPreferences 会让
-        // neagent 重建扩展会话，表现就是「UI 一开，VPN 先断开再连上」。
-        connected = VPNStateCache.connected
-        statusText = VPNStateCache.statusText
-        note("init：从本地快照恢复 connected=\(connected) status=\(statusText)")
+        note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
 
-    // MARK: - 对外
+    deinit {
+        if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
+        statusTimer?.invalidate()
+    }
 
-    /// App 启动时调用。
+    // MARK: - 生命周期
+
+    /// UI 启动时调用。
     ///
-    /// 按总开关状态校正隧道：开着就保证在跑，关着就保证停了。
-    /// 关键约束：**不重写 VPN 配置**。扩展在跑就直接复用；配置存在但没连
-    /// 就只调 startVPNTunnel；只有配置完全不存在（首次安装）才创建。
-    /// 一旦 saveToPreferences，NetworkExtension 会重建会话，
-    /// 表现就是「UI 一开，VPN 先断开再连上」。
-    ///
-    /// 状态展示先按本地快照（init 已恢复），随后由轮询用 state.json 校正；
-    /// 扩展若在这期间被系统杀掉（升级后首次启动会触发 bundle 重注册），
-    /// 轮询里的自愈会把它拉回来。
+    /// 必须载入偏好才能拿到 `connection` 对象——`NEVPNStatusDidChange`
+    /// 的即时状态就是从这里读的。载入本身不写任何东西，也不会重建会话。
     func restore() {
-        note("restore() wanted=\(wanted)")
-        startPolling()
-        wanted ? start() : stop()
-    }
-
-    /// 启动状态轮询：**只读 state.json**，不注册 NE 通知、不读 NE 配置。
-    /// 扩展在跑就会持续写这个文件；扩展没跑文件就过期，据此判断是否在线。
-    private func startPolling() {
-        guard statusTimer == nil else { return }
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.pollStateFile()
-        }
-        pollStateFile()
-    }
-
-    /// 从扩展写的 state.json 读取运行状态；扩展没在跑且总开关开着时自愈重连。
-    ///
-    /// 这是唯一的周期性状态源，也是唯一的自愈入口：扩展可能被系统杀掉
-    /// （升级后首次启动 UI 时 lsd 重建 bundle record → neagent 断开插件连接），
-    /// 也可能自己崩溃；NE 通知在 UI 未持有会话时收不到，只能靠这里兜底。
-    private func pollStateFile() {
-        var nowConnected = false
-        if let state = SharedStore.readState(),
-           let updated = state["updatedAt"] as? TimeInterval {
-            // 超过 6 秒没更新视为扩展已停止（扩展每 2 秒写一次）
-            let fresh = Date().timeIntervalSince1970 - updated < 6
-            let running = (state["running"] as? Bool) ?? false
-            nowConnected = running && fresh
-        }
-        let text = nowConnected ? "已连接" : (wanted ? "未连接" : "已断开")
-        if connected != nowConnected || statusText != text {
-            connected = nowConnected
-            statusText = text
-            VPNStateCache.store(connected: nowConnected, status: text)
-            NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
-        }
-        if nowConnected {
-            reconnectBackoff = 1
-            return
-        }
-        guard wanted, !reconnectScheduled else { return }
-        reconnectScheduled = true
-        let backoff = min(reconnectBackoff, 30)
-        DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in
+        note("restore() autoStart=\(autoStart)")
+        loadManager { [weak self] mgr in
             guard let self else { return }
-            self.reconnectScheduled = false
-            // 读缓存 manager 的状态不产生新 NE 请求；connecting/connected
-            // 说明隧道正在建立（startVPNTunnel 已发出、state.json 还没写出来），
-            // 此时再 start() 会把进行中的连接停掉重来。
-            let status = self.manager?.connection.status ?? .invalid
-            guard self.wanted, !self.extensionIsAlive(),
-                  status == .disconnected || status == .invalid else { return }
-            self.note("扩展未在运行，自动重连（退避 \(backoff)s）")
-            self.start()
-            self.reconnectBackoff = min(self.reconnectBackoff * 2, 30)
-        }
-    }
-
-    func setWanted(_ value: Bool) {
-        wanted = value
-        UserDefaults.standard.set(value, forKey: Self.wantedKey)
-        if value { start() } else { stop() }
-    }
-
-    /// 功能开关变化后调用。
-    ///
-    /// **不重连**：隧道本身不需要重建，换成「只把新配置写进系统偏好」，
-    /// 扩展在下次启动隧道时自然读到；当前这条隧道保持不动，避免用户每
-    /// 切一次功能开关就断网一次。
-    ///
-    /// 需要立即生效的场景（比如刚启用某个功能、立刻要用它的网段）由调用方
-    /// 决定是否调用 `reconnectForFeatures()`。
-    func saveFeaturesOnly(completion: (() -> Void)? = nil) {
-        refresh { [weak self] existing in
-            guard let self else { completion?(); return }
-            guard let mgr = existing else { completion?(); return }
-            // 隧道正在跑时**不能**写配置：saveToPreferences 会让
-            // NetworkExtension 重建会话（日志为 Plugin failed），隧道真断一次。
-            // 运行中的状态变化一律走 applyFeaturesLive（provider message）。
-            // 配置持久化只在隧道未连时做——那时重建会话本来就没有代价。
-            let status = mgr.connection.status
-            guard status != .connected && status != .connecting else {
-                self.note("隧道运行中，跳过配置持久化（运行时状态走热更新）")
-                completion?()
+            self.attachStatusObserver()
+            self.startStatusTimer()
+            guard let mgr else {
+                self.note("无 VPN 配置（首次使用），等用户点开关")
+                self.apply(status: .invalid)
                 return
             }
-            let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol)
-                ?? NETunnelProviderProtocol()
-            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
-            mgr.protocolConfiguration = proto
-            // Swift 6：completion 非 Sendable，显式放行（只在主队列回调）
-            nonisolated(unsafe) let done = completion
-            mgr.saveToPreferences { [weak self] error in
-                if let error { self?.note("保存功能配置失败: \(error.localizedDescription)") }
-                else { self?.note("功能配置已持久化（隧道未运行）") }
-                DispatchQueue.main.async { done?() }
+            self.apply(status: mgr.connection.status)
+            guard self.autoStart else { return }
+            guard mgr.connection.status != .connected,
+                  mgr.connection.status != .connecting else {
+                self.note("隧道已在运行，仅显示状态")
+                return
+            }
+            self.note("隧道未运行且已开启自动启动，拉起")
+            self.startTunnel(mgr)
+        }
+    }
+
+    /// 0.5 秒读一次缓存的 connection.status。不发请求、不重建会话。
+    /// 这是在没有「会话持有者」身份时唯一能实时反映状态的办法。
+    private func startStatusTimer() {
+        guard statusTimer == nil else { return }
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, let mgr = self.manager else { return }
+            self.apply(status: mgr.connection.status)
+        }
+    }
+
+    /// 用户点开关：唯一会启动/停止 NE 的入口。
+    func setWanted(_ value: Bool) {
+        guard value != on else {
+            note("setWanted(\(value)) 已是该状态，忽略")
+            return
+        }
+        note("setWanted(\(value))")
+        autoStart = value
+        UserDefaults.standard.set(value, forKey: Self.autoStartKey)
+
+        if value {
+            loadManager { [weak self] existing in
+                guard let self else { return }
+                guard let mgr = existing else {
+                    self.createAndStart()
+                    return
+                }
+                self.startTunnel(mgr)
+            }
+        } else {
+            loadManager { mgr in
+                mgr?.connection.stopVPNTunnel()
             }
         }
     }
 
-    /// 把当前 features 热更新给运行中的扩展——**不碰 VPN 配置，不重建隧道**。
+    // MARK: - 状态（只有 NEVPNStatus 这一条）
+
+    private func attachStatusObserver() {
+        guard statusObserver == nil else { return }
+        statusObserver = NotificationCenter.default.addObserver(
+            forName: .NEVPNStatusDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self else { return }
+            // 不能按对象身份过滤：startVPNTunnel 之后系统会给出新的
+            // connection 实例，`conn === manager.connection` 会永远不成立，
+            // 导致 connected 通知被丢弃、界面卡在「正在连接…」。
+            // 改按键值识别：只接受属于本扩展的 provider 配置。
+            guard let conn = note.object as? NEVPNConnection else { return }
+            // NETunnelProviderSession.manager 是 NEVPNManager，再转成
+            // NETunnelProviderManager 取 providerBundleIdentifier。
+            if let session = conn as? NETunnelProviderSession,
+               let providerMgr = session.manager as? NETunnelProviderManager,
+               let bid = (providerMgr.protocolConfiguration
+                          as? NETunnelProviderProtocol)?.providerBundleIdentifier,
+               bid != Self.extensionID {
+                return
+            }
+            self.apply(status: conn.status)
+        }
+    }
+
+    /// 把 NEVPNStatus 映射到界面状态。**唯一**改变 `on` 的地方。
+    private func apply(status: NEVPNStatus) {
+        let connected: Bool
+        let text: String
+        switch status {
+        case .connected:
+            connected = true; text = "已连接"
+        case .connecting, .reasserting:
+            connected = true; text = "正在连接…"
+        case .disconnecting:
+            connected = false; text = "正在断开…"
+        case .disconnected:
+            connected = false; text = "未连接"
+        case .invalid:
+            connected = false; text = "未配置"
+        @unknown default:
+            connected = false; text = "未知状态"
+        }
+        if on != connected {
+            on = connected
+            note("状态 → on=\(connected) (\(text)) NEVPNStatus=\(status.rawValue)")
+        }
+        if statusText != text { statusText = text }
+    }
+
+    // MARK: - NE 操作
+
+    private func loadManager(completion: @escaping (NETunnelProviderManager?) -> Void) {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+            let found = managers?.first {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == Self.extensionID
+            }
+            nonisolated(unsafe) let unsafeFound = found
+            nonisolated(unsafe) let done = completion
+            DispatchQueue.main.async {
+                self?.manager = unsafeFound
+                done(unsafeFound)
+            }
+        }
+    }
+
+    /// 启动隧道。**不碰配置**，这是隧道不被重建的前提。
+    private func startTunnel(_ mgr: NETunnelProviderManager) {
+        let status = mgr.connection.status
+        if status == .connected || status == .connecting {
+            note("隧道已在运行(status=\(status.rawValue))，不重复启动")
+            apply(status: status)
+            return
+        }
+        do {
+            try mgr.connection.startVPNTunnel()
+            note("已请求启动")
+        } catch {
+            note("启动失败: \(error.localizedDescription)")
+            apply(status: mgr.connection.status)
+        }
+    }
+
+    /// 首次使用：创建 VPN 配置。**只有这里允许 saveToPreferences**。
     ///
-    /// 为什么不能用 saveToPreferences：修改 NEVPNProtocol 会让
-    /// NetworkExtension 重建会话（日志里是 `last stop reason Plugin failed`），
-    /// 隧道会真的断一次。功能开关是纯运行时状态，走 provider message 即可。
-    /// 功能/策略变化：只写共享配置文件，扩展自己会读到并应用。
-    ///
-    /// **完全不碰 NE**：不动 VPN 配置（那会重建会话），也不用
-    /// sendProviderMessage（那是 UI 主动问的模型，且扩展无法主动推送）。
-    /// UI 与扩展之间只有文件这一条通道。
+    /// 必须开启 OnDemand（Connect 规则），与 AmneziaWG 的实际配置一致
+    /// （实测其系统配置为 `OnDemandEnabled: TRUE` + `Action: Connect`）：
+    /// app extension 形态下，扩展会被系统在 UI 进程重建时杀掉（实测其
+    /// neagent 日志同样出现 `died unexpectedly`），OnDemand 让系统立刻把
+    /// 它拉回来，用户无感。不依赖 UI 存活，也不需要 UI 重连。
+    private func createAndStart() {
+        note("首次创建 VPN 配置")
+        let mgr = NETunnelProviderManager()
+        let proto = NETunnelProviderProtocol()
+        proto.providerBundleIdentifier = Self.extensionID
+        proto.serverAddress = "SDP"
+        mgr.protocolConfiguration = proto
+        mgr.localizedDescription = "SDP"
+        mgr.isEnabled = true
+        let rule = NEOnDemandRuleConnect()
+        rule.interfaceTypeMatch = .any
+        mgr.onDemandRules = [rule]
+        mgr.isOnDemandEnabled = true
+        manager = mgr
+        mgr.loadFromPreferences { [weak self] err in
+            guard let self else { return }
+            self.note("新建 manager 预加载 err=\(err?.localizedDescription ?? "nil")")
+            mgr.saveToPreferences { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    note("创建配置失败: \(error.localizedDescription)")
+                    self.apply(status: .invalid)
+                    return
+                }
+                note("配置已创建（含 OnDemand）")
+                self.attachStatusObserver()
+                self.startTunnel(mgr)
+            }
+        }
+    }
+
+    // MARK: - 配置下发
+
+    /// 功能变化只写 App Group 的 config.json，扩展自己读取热应用。
+    /// **完全不碰 NE**。
     func applyFeaturesLive(completion: (() -> Void)? = nil) {
         SharedStore.writeConfig(MergedTunnel.shared.providerConfiguration())
-        note("已写入共享配置，等待扩展读取")
         completion?()
     }
 
-    // MARK: - 连接管理
+    /// 确保已存的 VPN 配置带 OnDemand 规则。
+    ///
+    /// 老版本把 OnDemand 关掉了，需要补一次；只在「规则缺失」时写，
+    /// 因为 saveToPreferences 会重建会话。同理只在缺少规则时才动。
+    func ensureOnDemand() {
+        loadManager { [weak self] mgr in
+            guard let self, let mgr else { return }
+            let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
+            guard !hasRule else { return }
+            self.note("补写 OnDemand 规则（旧配置缺失）")
+            let rule = NEOnDemandRuleConnect()
+            rule.interfaceTypeMatch = .any
+            mgr.onDemandRules = [rule]
+            mgr.isOnDemandEnabled = true
+            mgr.saveToPreferences { [weak self] err in
+                if let err { self?.note("补写 OnDemand 失败: \(err.localizedDescription)") }
+                else { self?.note("OnDemand 规则已写入") }
+            }
+        }
+    }
 
-    // MARK: - 诊断
-
-    /// 供其它 Manager 写同一条日志线，便于对照时间线
+    /// 供其它 Manager 写同一条日志线
     func noteExternal(_ text: String) { note(text) }
 
     private func note(_ text: String) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(text)\n"
-        let path = "/tmp/sdpvpn.log"
+        let path = SharedStore.vpnLogPath
         if let h = FileHandle(forWritingAtPath: path) {
             h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile()
         } else {
             try? Data(line.utf8).write(to: URL(fileURLWithPath: path))
         }
     }
-
-    private func start() {
-        note("start() wanted=\(wanted)")
-        // 启动时如果隧道本来就连着，且配置没变，直接复用，不要停掉重连——
-        // 那会让界面先闪一下「正在断开…」再「正在连接…」，而实际上
-        // VPN 连接是跨 App 重启保留的，本就没有断开过。
-        refresh { [weak self] existing in
-            guard let self else { return }
-            guard let mgr = existing else {
-                // 完全没有配置：首次安装，必须创建一条
-                self.reload(reason: "start-无配置")
-                return
-            }
-            // 以扩展自己写的 state.json 为准，而不是 mgr.connection.status：
-            // 后者在扩展已退出时仍可能报 connected（过期缓存），
-            // 会导致界面显示「已连接」但实际没有隧道。
-            if self.extensionIsAlive() {
-                note("扩展在运行，直接复用")
-                self.manager = mgr
-                self.syncStatus()
-                return
-            }
-            // 配置已存在、只是没连：直接启动，**不重写配置**。
-            // saveToPreferences 会让 NetworkExtension 重建会话。
-            note("配置已存在，直接启动隧道（不重写配置）")
-            self.connect(mgr)
-            return
-        }
-    }
-
-    /// 扩展是否真的在运行：看它是否还在刷新 state.json。
-    /// 判定「新鲜」而不是「存在」，因为扩展退出后文件会留下旧内容。
-    private func extensionIsAlive() -> Bool {
-        guard let state = SharedStore.readState(),
-              let updated = state["updatedAt"] as? TimeInterval,
-              (state["running"] as? Bool) == true else { return false }
-        return Date().timeIntervalSince1970 - updated < 6
-    }
-
-    private func stop() {
-        note("stop() 总开关关闭")
-        refresh { [weak self] mgr in
-            guard let mgr else { return }
-            // 用户关总开关时同时关掉 OnDemand，
-            // 否则系统会按规则立刻把隧道重新拉起来（「关不掉」）。
-            mgr.isOnDemandEnabled = false
-            UserDefaults.standard.set(false, forKey: Self.onDemandKey)
-            mgr.saveToPreferences { [weak self] error in
-                if let error { self?.note("关闭 OnDemand 失败: \(error.localizedDescription)") }
-                mgr.connection.stopVPNTunnel()
-                self?.note("已关闭 OnDemand 并停止隧道")
-            }
-        }
-        syncStatus()
-        statusText = "已断开"
-        VPNStateCache.store(connected: false, status: "未连接")
-    }
-
-    /// 把 MergedTunnel 里最新的 features + 三份配置写进 VPN 配置并启动/重启隧道
-    private func reload(reason: String = "unknown") {
-        note("reload() 触发原因=\(reason)")
-        refresh { [weak self] existing in
-            guard let self else { return }
-            let mgr = existing ?? NETunnelProviderManager()
-            let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol)
-                ?? NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.extensionID
-            proto.serverAddress = "SDP"
-            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
-            mgr.protocolConfiguration = proto
-            mgr.localizedDescription = "SDP"
-            mgr.isEnabled = true
-            // OnDemand 必须保持关闭。
-            //
-            // 实测 nesessionmanager 日志：
-            //   Killing extension, pid 31706
-            //   NESMVPNSession[...] starting on demand from process SDP (86558)
-            // 也就是说，开启 OnDemand 后系统会在 UI 进程出现时**主动**启动
-            // 新会话，并先杀掉正在跑的那个——正是「UI 一开，VPN 先断开再连上」。
-            //
-            // Surge 的配置是 OnDemandEnabled = FALSE（只保留 rules 数组），
-            // 隧道由扩展自己维持，UI 出现不会触发任何重建。
-            // OnDemand 必须关闭。
-            //
-            // 实测 nesessionmanager 日志，启用后每次 UI 进程出现都会：
-            //   Killing extension, pid 88166
-            //   ... starting on demand from process SDP (88240)
-            // 系统按规则主动重建会话，旧扩展被杀掉——这就是「UI 一开就断开重连」。
-            //
-            // Surge 的配置正是 OnDemandEnabled = FALSE（只留下 rules 数组），
-            // 隧道完全由扩展自己维持，UI 出现不触发任何重建。
-            mgr.isOnDemandEnabled = false
-            mgr.onDemandRules = []
-            manager = mgr
-            let isNew = (existing == nil)
-            func doSave() {
-            note("saveToPreferences 调用 isNew=\(isNew)")
-            mgr.saveToPreferences { [weak self] error in
-                guard let self else { return }
-                if let error {
-                    note("saveToPreferences 失败: \(error.localizedDescription)")
-                    statusText = "配置保存失败：\(error.localizedDescription)"
-                    return
-                }
-                VPNStateCache.configured = true
-                note("配置已保存 features=\(MergedTunnel.shared.features.sorted())")
-                mgr.loadFromPreferences { [weak self] loadError in
-                    guard let self else { return }
-                    if let loadError { note("loadFromPreferences 失败: \(loadError.localizedDescription)") }
-                    self.connect(mgr)
-                }
-            }
-            }
-            // 新建的 manager 必须先 loadFromPreferences 才能保存：
-            // 未加载过的实例 saveToPreferences 会静默失败（回调不来）。
-            if isNew {
-                mgr.loadFromPreferences { [weak self] err in
-                    self?.note("新建 manager 预加载 err=\(err?.localizedDescription ?? "nil")")
-                    doSave()
-                }
-            } else {
-                doSave()
-            }
-        }
-    }
-
-    private func connect(_ mgr: NETunnelProviderManager) {
-        let status = mgr.connection.status
-        note("connect() status=\(status.rawValue) wanted=\(wanted) enabled=\(mgr.isEnabled)")
-        // 从 loadFromPreferences 拿回来的实例，isEnabled 可能被系统重置
-        // （其它 VPN 配置启用时会禁用本配置，文档：setting this property
-        // will disable VPN configurations of other apps）。
-        // 不重新确认就 startVPNTunnel 会直接报 NEVPNErrorDomain error 2
-        // (ConfigurationDisabled)。
-        if !mgr.isEnabled {
-            mgr.isEnabled = true
-            mgr.saveToPreferences { [weak self] err in
-                if let err { self?.note("重新启用配置失败: \(err.localizedDescription)") }
-                self?.connect(mgr)
-            }
-            return
-        }
-        if status == .connected || status == .connecting {
-            // 隧道还连着：先停，等它**真的**进入 disconnected 再重启。
-            //
-            // 不能像以前那样固定等 0.8 秒——隧道拆除耗时不受控，提前 start
-            // 会撞上 neagent 侧尚未释放的会话，报：
-            //   NEAgentErrorDomain error 1
-            //   "The connection to service ... was invalidated from this process"
-            // 表现是 App 每次重启后隧道都连不上，必须手动等一会再点。
-            mgr.connection.stopVPNTunnel()
-            waitForDisconnectThenStart(attemptsLeft: 25)
-        } else if wanted {
-            do { try mgr.connection.startVPNTunnel(); note("启动成功") }
-            catch { note("启动失败: \(error.localizedDescription)") }
-        }
-        statusText = "正在连接…"
-        syncStatus()
-    }
-
-    /// 轮询等待连接进入 disconnected（每 0.2s，最多 attemptsLeft 次）后启动。
-    /// 中断时只要 wanted 变成 false 就放弃，避免用户关掉开关后又被拉起。
-    private func waitForDisconnectThenStart(attemptsLeft: Int) {
-        guard wanted else { note("等待期间总开关已关闭，放弃启动"); return }
-        // 统一用 self.manager，避免把非 Sendable 的 manager 跨闭包传递
-        guard let mgr = manager else { note("等待时 manager 已释放"); return }
-        let status = mgr.connection.status
-        if status != .disconnecting && status != .connected && status != .connecting {
-            do {
-                try mgr.connection.startVPNTunnel()
-                note("启动成功（已确认拆除，status=\(status.rawValue)）")
-            } catch {
-                note("启动失败: \(error.localizedDescription)")
-            }
-            return
-        }
-        guard attemptsLeft > 0 else {
-            note("等待隧道拆除超时（status=\(status.rawValue)），放弃启动")
-            statusText = "隧道未正常拆除，请重试"
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            self?.waitForDisconnectThenStart(attemptsLeft: attemptsLeft - 1)
-        }
-    }
-
-    private func refresh(completion: ((NETunnelProviderManager?) -> Void)? = nil) {
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
-            let found = managers?.first {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == Self.extensionID
-            }
-            // Swift 6：NETunnelProviderManager 非 Sendable，显式放行跨闭包传递
-            nonisolated(unsafe) let unsafeFound = found
-            nonisolated(unsafe) let done = completion
-            DispatchQueue.main.async {
-                self?.manager = unsafeFound
-                self?.syncStatus()
-                done?(unsafeFound)
-            }
-        }
-    }
-
-    private func syncStatus() {
-        let status = manager?.connection.status ?? .invalid
-        let wasConnected = connected
-        // 「连上了」以扩展是否在刷新 state.json 为准：
-        // NE 的 status 在扩展退出后仍可能是 connected（过期缓存），
-        // 只看它会得到「界面显示已连接、实际没有隧道」。
-        connected = extensionIsAlive()
-        if wanted {
-            switch status {
-            case .connected: statusText = "已连接"
-            case .connecting, .reasserting: statusText = "正在连接…"
-            case .disconnecting: statusText = "正在断开…"
-            case .disconnected, .invalid: statusText = "未连接"
-            @unknown default: statusText = "未知"
-            }
-        }
-        // 只缓存**稳定终态**：connected / disconnected。
-        // 中间态（正在连接、正在断开）写进去会让下次启动误判「意图与缓存不一致」
-        // 从而重启隧道，正是我们要避免的。
-        switch status {
-        case .connected, .disconnected:
-            VPNStateCache.store(connected: connected, status: statusText)
-        default:
-            break
-        }
-        // 状态变化一律落日志，便于确认「隧道何时、因何断开」
-        if lastLoggedStatus != status {
-            lastLoggedStatus = status
-            // 从「已连接」掉下去时标注出来：这是排查「隧道为什么断」的关键点
-            let dropped = (status != .connected && lastWasConnectedFlag)
-            note("状态变化 status=\(status.rawValue) (\(statusText)) wanted=\(wanted)" +
-                 (dropped ? "  ← 从已连接掉线" : ""))
-        }
-        if status == .connected { lastWasConnectedFlag = true }
-        else if status == .disconnected { lastWasConnectedFlag = false }
-        // 只有「是否连上」真的变了才发通知，避免下游再触发一轮读取
-        if wasConnected != connected {
-            NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
-        }
-    }
-}
-
-extension Notification.Name {
-    static let mergedVPNStatusChanged = Notification.Name("sdp.mergedVPNStatusChanged")
 }

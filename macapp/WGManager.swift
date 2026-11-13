@@ -63,7 +63,7 @@ struct WGStore: Codable {
 /// `@unchecked Sendable`：NE 的 @Sendable 回调需要捕获 self；状态仅在主队列读写。
 final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     static let extensionID = MergedTunnel.extensionID
-    static var configPath: String { NSHomeDirectory() + "/.sdp-proxy/wireguard.json" }
+    static var configPath: String { SharedStore.wgConfigPath }
 
     @Published var statusText = "未启用"
     @Published var active = false
@@ -97,7 +97,7 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
         if let o = observer { NotificationCenter.default.removeObserver(o) }
     }
 
-    static var logPath: String { NSHomeDirectory() + "/.sdp-proxy/wireguard.log" }
+    static var logPath: String { SharedStore.wgLogPath }
 
     private func log(_ msg: String) {
         let f = DateFormatter()
@@ -235,13 +235,9 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
         MergedTunnel.shared.set("wg", enabled: false)
         active = false
         statusText = "已关闭"
-        // 只存配置，不重连：切功能开关不应该让整条隧道断一次。
-        // 三个功能都关掉时才真的停掉隧道（没有引擎可跑）。
-        if MergedTunnel.shared.isEmpty {
-            manager?.connection.stopVPNTunnel()
-        } else {
-            MergedVPN.shared.saveFeaturesOnly()
-        }
+        // 只写共享配置，不碰 NE：功能开关不决定隧道生死，那是 VPN 总开关的事。
+        // 扩展读到新的 features 会自己停掉 wg 引擎。
+        MergedVPN.shared.applyFeaturesLive()
     }
 
     // MARK: - 运行时状态轮询（握手/RX/TX）

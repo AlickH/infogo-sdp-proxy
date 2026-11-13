@@ -35,9 +35,8 @@ struct SDPConfig: Codable {
         case directDomains = "direct_domains"
     }
 
-    static var defaultPath: String {
-        NSHomeDirectory() + "/.sdp-proxy/config.json"
-    }
+    /// 配置文件位于 App Group 容器内（沙箱下唯一可写位置）
+    static var defaultPath: String { SharedStore.configPath }
 
     static func load(path: String = SDPConfig.defaultPath) throws -> SDPConfig {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))

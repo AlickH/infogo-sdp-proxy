@@ -7,22 +7,45 @@ import Foundation
 ///   NetworkExtension 重建会话——隧道真的会断一次。
 /// - `sendProviderMessage` 是「UI 主动问」的模型，扩展无法主动推送。
 ///
-/// 这里改成文件：
-/// - `config.json`：UI 写入，扩展启动时/收到通知后读取
-/// - `state.json`：扩展写入运行状态，UI 只读
-///
-/// 这样 UI 与扩展没有任何 NE API 耦合，UI 退出也不影响扩展运行。
+/// 所有落盘数据（配置、日志、各功能设置）都放在 **App Group 容器**里。
+/// 启用沙箱后这是 UI 与扩展同时可写的唯一位置：沙箱进程不能写
+/// `~/.sdp-proxy/` 或 `/tmp/`，只有 group container 两边都能访问。
 enum SharedStore {
-    /// App Group 容器（UI 沙箱与扩展沙箱都能访问）
+    /// App Group 标识。entitlement 里声明的值必须与此完全一致。
+    static let groupID = "KLU8GF65GP.com.alick.sdp-proxy"
+
+    /// App Group 容器根目录（UI 沙箱与扩展沙箱都能访问）。
     static var directory: URL? {
-        guard let base = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy")
-        else { return nil }
-        return base
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: groupID)
     }
 
-    static var configURL: URL? { directory?.appendingPathComponent("config.json") }
-    static var stateURL: URL? { directory?.appendingPathComponent("state.json") }
+    /// 数据子目录：配置、日志、各功能设置都放这里。
+    static var dataDirectory: URL? {
+        guard let dir = directory?.appendingPathComponent("data") else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 给某个文件名生成容器内路径；容器不可用时返回 nil。
+    static func fileURL(_ name: String) -> URL? {
+        dataDirectory?.appendingPathComponent(name)
+    }
+
+    /// 常用数据文件路径（字符串形式，供现有按路径编程的代码使用）
+    static var configPath: String { fileURL("sdp-config.json")?.path ?? "" }
+    static var appLogPath: String { fileURL("app.log")?.path ?? "" }
+    static var wgConfigPath: String { fileURL("wireguard.json")?.path ?? "" }
+    static var wgLogPath: String { fileURL("wireguard.log")?.path ?? "" }
+    static var tsConfigPath: String { fileURL("tailscale.json")?.path ?? "" }
+    static var tsLogPath: String { fileURL("tailscale.log")?.path ?? "" }
+    /// UI 诊断日志（原来是 /tmp/sdpvpn.log，沙箱下不可写）
+    static var vpnLogPath: String { fileURL("vpn.log")?.path ?? "" }
+
+    /// 扩展读取的运行配置（UI 写）
+    static var configURL: URL? { fileURL("ne-config.json") }
+    /// 扩展自述状态（扩展写，UI 只读，仅用于展示引擎细节）
+    static var stateURL: URL? { fileURL("state.json") }
 
     // MARK: - 配置（UI 写，NE 读）
 
@@ -41,17 +64,23 @@ enum SharedStore {
 
     // MARK: - 状态（NE 写，UI 读）
 
+    /// 用原子写：读端永远看到完整 JSON，不会读到写了一半的内容。
     static func writeState(_ payload: [String: Any]) {
         guard let url = stateURL,
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
+    /// 读取扩展写的状态。原子写的 rename 窗口里可能瞬时读失败，重试一次。
     static func readState() -> [String: Any]? {
-        guard let url = stateURL, let data = try? Data(contentsOf: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return obj
+        guard let url = stateURL else { return nil }
+        for _ in 0..<2 {
+            if let data = try? Data(contentsOf: url),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return obj
+            }
+        }
+        return nil
     }
 
     static func clearState() {
