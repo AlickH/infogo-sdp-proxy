@@ -197,34 +197,70 @@ final class DnsProxy {
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
+    /// 向上游发查询。
+    ///
+    /// **并发发给所有上游，取最先返回的那个**。串行重试的问题很实际：
+    /// 列表里第一个是 Tailscale 的 MagicDNS（100.100.100.100），它在
+    /// TS 没连上时不可达，串行逻辑要等满 3 秒超时才试下一个。期间所有
+    /// 依赖解析的连接都卡着——观感就是「开了隧道就断网」。
+    ///
+    /// 并发后最坏情况等于单个上游的超时，而不是 N 倍。
     private func queryUpstream(_ query: Data) -> Data? {
-        for server in upstreams {
-            let fd = socket(AF_INET, SOCK_DGRAM, 0)
-            guard fd >= 0 else { continue }
-            defer { close(fd) }
+        let targets = upstreams
+        guard !targets.isEmpty else { return nil }
 
-            var addr = sockaddr_in()
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = in_port_t(53).bigEndian
-            guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { continue }
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var result: Data?
+        var answered = false
 
-            var tv = timeval(tv_sec: 3, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        for server in targets {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                // 已经有答案就不再发：省一次无用请求
+                lock.lock(); let skip = answered; lock.unlock()
+                if skip { return }
 
-            let sent = withUnsafePointer(to: &addr) { p in
-                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    query.withUnsafeBytes { buf in
-                        sendto(fd, buf.baseAddress, buf.count, 0, sa,
-                               socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
+                guard let data = Self.ask(server: server, query: query) else { return }
+                lock.lock()
+                if !answered { answered = true; result = data }
+                lock.unlock()
+            }
+        }
+        // 最多等 3 秒；到点有谁返回就用谁
+        _ = group.wait(timeout: .now() + 3)
+        lock.lock(); defer { lock.unlock() }
+        return result
+    }
+
+    /// 向单个上游发一次查询（同步、带超时）。
+    private static func ask(server: String, query: Data) -> Data? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(53).bigEndian
+        guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
+
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let sent = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                query.withUnsafeBytes { buf in
+                    sendto(fd, buf.baseAddress, buf.count, 0, sa,
+                           socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            guard sent == query.count else { continue }
-
-            var resp = [UInt8](repeating: 0, count: 4096)
-            let n = recv(fd, &resp, resp.count, 0)
-            if n > 12 { return Data(resp[0..<n]) }
         }
-        return nil
+        guard sent == query.count else { return nil }
+
+        var resp = [UInt8](repeating: 0, count: 4096)
+        let n = recv(fd, &resp, resp.count, 0)
+        guard n > 12 else { return nil }
+        return Data(resp[0..<n])
     }
 }
