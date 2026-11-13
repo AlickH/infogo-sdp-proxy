@@ -76,6 +76,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         refresh { [weak self] existing in
             guard let self else { completion?(); return }
             guard let mgr = existing else { completion?(); return }
+            // 隧道正在跑时**不能**写配置：saveToPreferences 会让
+            // NetworkExtension 重建会话（日志为 Plugin failed），隧道真断一次。
+            // 运行中的状态变化一律走 applyFeaturesLive（provider message）。
+            // 配置持久化只在隧道未连时做——那时重建会话本来就没有代价。
+            let status = mgr.connection.status
+            guard status != .connected && status != .connecting else {
+                self.note("隧道运行中，跳过配置持久化（运行时状态走热更新）")
+                completion?()
+                return
+            }
             let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol)
                 ?? NETunnelProviderProtocol()
             proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
@@ -84,16 +94,45 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             nonisolated(unsafe) let done = completion
             mgr.saveToPreferences { [weak self] error in
                 if let error { self?.note("保存功能配置失败: \(error.localizedDescription)") }
-                else { self?.note("功能配置已更新（未重连）") }
+                else { self?.note("功能配置已持久化（隧道未运行）") }
                 DispatchQueue.main.async { done?() }
             }
         }
     }
 
-    /// 明确要求让新的功能配置立即生效时调用（会重启隧道）
+    /// 把当前 features 热更新给运行中的扩展——**不碰 VPN 配置，不重建隧道**。
+    ///
+    /// 为什么不能用 saveToPreferences：修改 NEVPNProtocol 会让
+    /// NetworkExtension 重建会话（日志里是 `last stop reason Plugin failed`），
+    /// 隧道会真的断一次。功能开关是纯运行时状态，走 provider message 即可。
+    func applyFeaturesLive(completion: (() -> Void)? = nil) {
+        guard wanted, let session = manager?.connection as? NETunnelProviderSession else {
+            completion?()
+            return
+        }
+        let payload = MergedTunnel.shared.providerConfiguration()
+        guard let json = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: json, encoding: .utf8) else {
+            completion?()
+            return
+        }
+        nonisolated(unsafe) let done = completion
+        do {
+            try session.sendProviderMessage(Data(("apply:" + text).utf8)) { [weak self] reply in
+                let replyText = reply.flatMap { String(data: $0, encoding: .utf8) } ?? "(nil)"
+                self?.note("热更新结果: \(replyText)")
+                DispatchQueue.main.async { done?() }
+            }
+        } catch {
+            note("热更新发送失败: \(error.localizedDescription)")
+            completion?()
+        }
+    }
+
+    /// 明确要求重建隧道时调用（如策略表更新这类需要重读全部配置的场景）
     func reconnectForFeatures() {
         guard wanted else { return }
-        reload()
+        reload(reason: "reconnectForFeatures")
     }
 
     // MARK: - 连接管理
@@ -118,20 +157,63 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         refresh { [weak self] existing in
             guard let self else { return }
             guard let mgr = existing, mgr.connection.status == .connected else {
-                self.reload()
+                self.reload(reason: "start-无可用连接")
                 return
             }
             let sameFeatures = Self.savedFeatures(mgr) == MergedTunnel.shared.providerConfiguration()["features"] as? [String]
             if sameFeatures {
-                note("隧道已连接且功能一致，复用现有连接 status=\(mgr.connection.status.rawValue)")
+                note("隧道已连接且功能一致，校验会话存活 status=\(mgr.connection.status.rawValue)")
                 self.manager = mgr
-                self.syncStatus()
+                // 状态是 connected 不代表会话还能用：VPN 会话归属于启动它的进程，
+                // 上一个 App 退出后系统仍显示 Connected，但实际已失效，
+                // 直接复用会在几秒后被系统拆掉（日志为 Plugin failed）。
+                // 这里向扩展发一次 ping 验证链路真的活着。
+                self.probeExtension { alive in
+                    if alive {
+                        self.note("会话校验通过，复用现有连接")
+                        self.syncStatus()
+                    } else {
+                        self.note("会话已失效（扩展无响应），重建隧道")
+                        self.reload(reason: "start-会话失效")
+                    }
+                }
 
             } else {
                 note("隧道已连接但功能有变化，重推配置")
-                self.reload()
+                self.reload(reason: "start-功能变化")
             }
         }
+    }
+
+    /// 向扩展发一次 ping，确认会话真的还能用。
+    ///
+    /// NetworkExtension 的会话属于启动它的进程：上一个 App 退出后，系统仍把
+    /// 状态报成 connected，但实际链路已经断了。直接复用会在几秒后被系统
+    /// 拆掉（nesessionmanager 报 `Plugin failed`），表现就是启动后闪一下断开。
+    /// 只有扩展能回应消息，才说明这条会话归当前进程有效。
+    private func probeExtension(timeout: TimeInterval = 1.5,
+                               completion: @escaping (Bool) -> Void) {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            completion(false)
+            return
+        }
+        // Swift 6：这些闭包跨线程传递，只在主队列读写，显式放行
+        nonisolated(unsafe) let done = completion
+        nonisolated(unsafe) var finished = false
+        nonisolated(unsafe) let finish: (Bool) -> Void = { ok in
+            guard !finished else { return }
+            finished = true
+            DispatchQueue.main.async { done(ok) }
+        }
+        do {
+            try session.sendProviderMessage(Data("ping".utf8)) { reply in
+                finish(reply != nil)
+            }
+        } catch {
+            finish(false)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(false) }
     }
 
     /// 读取已保存配置里的 features，用于判断是否需要重推配置
@@ -149,7 +231,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// 把 MergedTunnel 里最新的 features + 三份配置写进 VPN 配置并启动/重启隧道
-    private func reload() {
+    private func reload(reason: String = "unknown") {
+        note("reload() 触发原因=\(reason)")
         refresh { [weak self] existing in
             guard let self else { return }
             let mgr = existing ?? NETunnelProviderManager()

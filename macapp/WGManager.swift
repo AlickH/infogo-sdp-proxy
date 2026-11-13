@@ -379,78 +379,29 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         log("启动配置: \(cfg.displayName) endpoint=\(cfg.endpoint) mtu=\(cfg.mtu)")
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, err in
-            guard let self = self else { return }
-            if let err = err { self.error = err.localizedDescription; return }
-            let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
-            }) ?? NETunnelProviderManager()
 
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.extensionID
-            proto.serverAddress = cfg.endpoint
-            var providerConfig: [String: Any] = [
-                "privateKey": cfg.privateKey,
-                "addresses": self.splitList(cfg.address),
-                "dns": self.splitList(cfg.dns),
-                "peerPublicKey": cfg.peerPublicKey,
-                "endpoint": cfg.endpoint,
-                "allowedIPs": self.splitList(cfg.allowedIPs),
-                "persistentKeepalive": Int(cfg.keepalive) ?? 25,
-            ]
-            if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
-            // 功能被启用后立刻开始轮询，不等「已连接」——否则首次启动时
-            // 状态永远停在旧值。
-            DispatchQueue.main.async { [weak self] in self?.startPolling() }
-            // 合并后只保存一份 features 配置；WG 自己的参数放在 "wg" 子字典里。
-            // 必须跟随 shared 的当前状态：disable 路径会先清掉 enabled 再调本方法，
-            // 无条件 set(true) 会把刚关掉的功能又打开（关不掉的 bug）。
-            if MergedTunnel.shared.features.contains("wg") {
-                MergedTunnel.shared.set("wg", enabled: true, config: providerConfig)
-            }
-            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
-            mgr.protocolConfiguration = proto
-            mgr.localizedDescription = "SDP"
-            mgr.isEnabled = true
-            if cfg.onDemand {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                mgr.onDemandRules = [rule]
-                mgr.isOnDemandEnabled = true
-            } else {
-                mgr.onDemandRules = []
-                mgr.isOnDemandEnabled = false
-            }
-            mgr.saveToPreferences { error in
-                if let error = error {
-                    self.error = error.localizedDescription
-                    self.statusText = "配置保存失败"
-                    return
-                }
-                mgr.loadFromPreferences { loadError in
-                    if let loadError = loadError {
-                        self.error = loadError.localizedDescription
-                        self.statusText = "配置重载失败"
-                        return
-                    }
-                    // 总开关关着时这里只保存配置，不许偷偷把隧道拉起来
-                    guard MergedVPN.shared.wanted else { self.refresh(); return }
-                    // 隧道已经在跑：配置已保存，不再停掉重连。
-                    // 功能开关（SDP/WG/TS）的启用状态变化不该让用户断网一次。
-                    if mgr.connection.status == .connected || mgr.connection.status == .connecting {
-                        self.statusText = "已连接"
-                    } else {
-                        do {
-                            try mgr.connection.startVPNTunnel()
-                            self.statusText = "正在连接…"
-                        } catch {
-                            self.error = error.localizedDescription
-                            self.statusText = "启动失败"
-                        }
-                    }
-                    self.refresh()
-                }
-            }
+        var providerConfig: [String: Any] = [
+            "privateKey": cfg.privateKey,
+            "addresses": splitList(cfg.address),
+            "dns": splitList(cfg.dns),
+            "peerPublicKey": cfg.peerPublicKey,
+            "endpoint": cfg.endpoint,
+            "allowedIPs": splitList(cfg.allowedIPs),
+            "persistentKeepalive": Int(cfg.keepalive) ?? 25,
+        ]
+        if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
+
+        // disable() 会先清掉 enabled 再调本方法；无条件 set(true) 会把刚关掉的又打开
+        if MergedTunnel.shared.features.contains("wg") {
+            MergedTunnel.shared.set("wg", enabled: true, config: providerConfig)
+        }
+
+        // 走热更新：只把新配置发给运行中的扩展，不动 VPN 配置。
+        // 保存 NEVPNProtocol 会让 NetworkExtension 重建会话（隧道真断一次）。
+        MergedVPN.shared.applyFeaturesLive { [weak self] in
+            guard let self else { return }
+            self.startPolling()
+            self.refresh()
         }
     }
 

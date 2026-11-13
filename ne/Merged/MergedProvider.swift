@@ -108,10 +108,133 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data,
                                    completionHandler: ((Data?) -> Void)? = nil) {
+        // 热更新协议：形如 `apply:<json>`，用于在不重建隧道的前提下
+        // 增删功能引擎。功能开关走这里，而不是改 VPN 配置——
+        // 后者会让 NetworkExtension 重建会话（日志为 Plugin failed），
+        // 表现就是每切一次开关整条隧道断一次。
+        if let text = String(data: messageData, encoding: .utf8),
+           text.hasPrefix(Self.applyPrefix) {
+            let payload = String(text.dropFirst(Self.applyPrefix.count))
+            applyConfiguration(payload) { result in
+                completionHandler?(result.data(using: .utf8))
+            }
+            return
+        }
         guard let d = dispatcher else { completionHandler?(nil); return }
         d.handleMessage(messageData) { reply in
             completionHandler?(reply)
         }
+    }
+
+    private static let applyPrefix = "apply:"
+
+    /// 运行中应用新的 providerConfiguration。
+    ///
+    /// 只做三件事：算新引擎集合 → 换掉旧引擎 → 重新下发网络设置。
+    /// packetFlow 与隧道接口保持不动，所以界面上的 VPN 连接不会闪断。
+    private func applyConfiguration(_ json: String,
+                                    completion: @escaping (String) -> Void) {
+        guard let data = json.data(using: .utf8),
+              let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            completion("error:bad-json")
+            return
+        }
+        let features = Set((cfg["features"] as? [String]) ?? [])
+        guard !features.isEmpty else {
+            completion("error:no-feature")
+            return
+        }
+        guard let d = dispatcher else {
+            completion("error:no-dispatcher")
+            return
+        }
+
+        // 摊平三份配置
+        var built: [String: [String: Any]] = [:]
+        for name in ["sdp", "wg", "ts"] {
+            built[name] = (cfg[name] as? [String: Any]) ?? [:]
+        }
+        let configs = built
+
+        let wanted = Set(features)
+        let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
+
+        // 只新建「新增的」引擎；已有的继续用，不打断它们的会话
+        var next: [TunnelEngine] = []
+        var toStart: [(TunnelEngine, [String: Any])] = []
+        for name in ["sdp", "wg", "ts"] where wanted.contains(name) {
+            if let existing = current[name] {
+                existing.prepare(config: configs[name] ?? [:])
+                next.append(existing)
+            } else {
+                guard let built = makeEngine(name: name) else { continue }
+                built.prepare(config: configs[name] ?? [:])
+                next.append(built)
+                toStart.append((built, configs[name] ?? [:]))
+            }
+        }
+        guard !next.isEmpty else {
+            completion("error:no-engine")
+            return
+        }
+
+        let removed = d.swapEngines(next, fallback: next.first { $0.name == "sdp" })
+        engines = next
+
+        // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
+        for engine in removed {
+            Diag.log("merged", "热更新：停止 \(engine.name)")
+            engine.stop()
+        }
+
+        // 重算外联排除与网络设置
+        let excludes = Self.resolveExcludes(for: next)
+        d.setExtraExcludes(excludes)
+
+        let group = DispatchGroup()
+        for (engine, cfg) in toStart {
+            group.enter()
+            engine.onOutbound { [weak self] packet in
+                self?.writeToFlow(packet)
+            }
+            engine.start(config: cfg) { err in
+                if let err { Diag.log("merged", "热更新：\(engine.name) 启动失败 \(err.localizedDescription)") }
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
+            guard let self else { completion("error:released"); return }
+            let settings = d.buildSettings()
+            self.setTunnelNetworkSettings(settings) { error in
+                if let error {
+                    Diag.log("merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
+                    completion("error:settings")
+                    return
+                }
+                Diag.log("merged", "热更新完成 features=\(wanted.sorted()) 引擎=\(next.map(\.name).joined(separator: ","))")
+                completion("ok:\(next.map(\.name).joined(separator: ","))")
+            }
+        }
+    }
+
+    private func makeEngine(name: String) -> TunnelEngine? {
+        switch name {
+        case "sdp": return SDPEngine()
+        case "wg": return WGEngine()
+        case "ts": return TSEngine(packetFlow: packetFlow)
+        default: return nil
+        }
+    }
+
+    /// 把引擎产出的包写回内核（与 PacketDispatcher 内的回调同一逻辑）
+    private func writeToFlow(_ packet: Data) {
+        let version = (packet.first ?? 0) >> 4
+        flowWrite(packet, isIPv6: version == 6)
+    }
+
+    private func flowWrite(_ packet: Data, isIPv6: Bool) {
+        packetFlow.writePackets([packet], withProtocols: [NSNumber(value: isIPv6 ? 30 : 2)])
     }
 
     override func stopTunnel(with reason: NEProviderStopReason,

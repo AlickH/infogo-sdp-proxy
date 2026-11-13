@@ -146,65 +146,20 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
     func configureAndStart() {
         if configuring { return }
         // 合并后任何功能启用时都需要重配并重发配置；SDP 的 config 已由 enable(config:)
-        // 写入 shared，不依赖实例变量 pendingConfig，否则 App 重启后 disable 重配会被
-        // 门槛挡住、SDP 实际关不掉。
+        // 写入 shared，不依赖实例变量 pendingConfig
         guard !MergedTunnel.shared.features.isEmpty else {
             statusText = "无启用的功能"
             return
         }
         configuring = true
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
-            guard let self = self else { return }
-            defer { self.configuring = false }
-            if let error = error {
-                self.lastError = error.localizedDescription
-                self.statusText = "配置读取失败"
-                return
-            }
-            let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
-            }) ?? NETunnelProviderManager()
-            self.manager = mgr
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.extensionID
-            proto.serverAddress = "127.0.0.1"
-            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
-            mgr.protocolConfiguration = proto
-            mgr.localizedDescription = "SDP"
-            mgr.isEnabled = true
-            mgr.saveToPreferences { error in
-                if let error = error {
-                    self.lastError = error.localizedDescription
-                    self.statusText = "配置保存失败"
-                    return
-                }
-                mgr.loadFromPreferences { loadError in
-                    if let loadError = loadError {
-                        self.lastError = loadError.localizedDescription
-                        self.statusText = "配置重载失败"
-                        return
-                    }
-                    // 总开关关着时这里只保存配置，不许偷偷把隧道拉起来
-                    guard MergedVPN.shared.wanted else { self.refreshStatus(); return }
-                    // 配置变化后必须重启隧道，否则仍在用旧配置
-                    // 隧道已经在跑：配置已保存，不再停掉重连。
-                    // 功能开关（SDP/WG/TS）的启用状态变化不该让用户断网一次。
-                    if mgr.connection.status == .connected || mgr.connection.status == .connecting {
-                        self.statusText = "已连接"
-                    } else {
-                        do {
-                            try mgr.connection.startVPNTunnel()
-                            self.statusText = "正在启动…"
-                        } catch {
-                            self.lastError = error.localizedDescription
-                            self.statusText = "启动失败"
-                        }
-                    }
-                    self.refreshStatus()
-                }
-            }
+        // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
+        MergedVPN.shared.applyFeaturesLive { [weak self] in
+            guard let self else { return }
+            self.configuring = false
+            self.refreshStatus()
         }
     }
+
 }
 
 // 旧 SystemExtension 激活代理已移除：app extension 由系统按需加载

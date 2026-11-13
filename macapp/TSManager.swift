@@ -551,78 +551,31 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         log("启动配置: \(cfg.displayName) control=\(cfg.controlURL) mtu=\(cfg.mtu)")
+
         // authKey 留空 = 交互式登录：连上后拿到 authURL 就自动拉起浏览器
         autoOpenLogin = cfg.authKey.trimmingCharacters(in: .whitespaces).isEmpty
-        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, err in
-            guard let self = self else { return }
-            if let err = err { self.error = err.localizedDescription; return }
-            let mgr = managers?.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
-            }) ?? NETunnelProviderManager()
 
-            let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = Self.extensionID
-            proto.serverAddress = URL(string: cfg.controlURL)?.host ?? cfg.controlURL
-            // 只传扩展真正会读的键。
-            // advertiseRoutes / exitNode / acceptRoutes / shieldIncoming 底层 tsnet
-            // 引擎没有对应能力（tsnet.Server 无 AdvertiseRoutes、无 RouteAll），
-            // 传过去也无人消费，已从界面移除。
-            var providerConfig: [String: Any] = [
-                "controlURL": cfg.controlURL,
-                "authKey": cfg.authKey,
-                "hostname": cfg.hostname,
-                "routes": self.splitList(cfg.routes),
-                "acceptDNS": cfg.acceptDNS,
-            ]
-            if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
-            // 跟随 shared 当前状态：disable 路径先清掉 enabled，无条件 set(true)
-            // 会把刚关掉的 Tailscale 又打开（关不掉的 bug）。
-            if MergedTunnel.shared.features.contains("ts") {
-                MergedTunnel.shared.set("ts", enabled: true, config: providerConfig)
-            }
-            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
-            mgr.protocolConfiguration = proto
-            mgr.localizedDescription = "SDP"
-            mgr.isEnabled = true
-            if cfg.onDemand {
-                let rule = NEOnDemandRuleConnect()
-                rule.interfaceTypeMatch = .any
-                mgr.onDemandRules = [rule]
-                mgr.isOnDemandEnabled = true
-            } else {
-                mgr.onDemandRules = []
-                mgr.isOnDemandEnabled = false
-            }
-            mgr.saveToPreferences { saveError in
-                if let saveError = saveError {
-                    self.error = saveError.localizedDescription
-                    self.statusText = "配置保存失败"
-                    return
-                }
-                mgr.loadFromPreferences { loadError in
-                    if let loadError = loadError {
-                        self.error = loadError.localizedDescription
-                        self.statusText = "配置重载失败"
-                        return
-                    }
-                    // 总开关关着时这里只保存配置，不许偷偷把隧道拉起来
-                    guard MergedVPN.shared.wanted else { self.refresh(); return }
-                    // 隧道已经在跑：配置已保存，不再停掉重连。
-                    // 功能开关（SDP/WG/TS）的启用状态变化不该让用户断网一次。
-                    if mgr.connection.status == .connected || mgr.connection.status == .connecting {
-                        self.statusText = "已连接"
-                    } else {
-                        do {
-                            try mgr.connection.startVPNTunnel()
-                            self.statusText = "正在连接…"
-                        } catch let e {
-                            self.error = e.localizedDescription
-                            self.statusText = "启动失败"
-                        }
-                    }
-                    self.refresh()
-                }
-            }
+        // 只传扩展真正会读的键（advertiseRoutes / exitNode / acceptRoutes
+        // 底层 tsnet 引擎没有对应能力）
+        var providerConfig: [String: Any] = [
+            "controlURL": cfg.controlURL,
+            "authKey": cfg.authKey,
+            "hostname": cfg.hostname,
+            "routes": splitList(cfg.routes),
+            "acceptDNS": cfg.acceptDNS,
+        ]
+        if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
+
+        // disable 路径先清掉 enabled，无条件 set(true) 会把刚关掉的又打开
+        if MergedTunnel.shared.features.contains("ts") {
+            MergedTunnel.shared.set("ts", enabled: true, config: providerConfig)
+        }
+
+        // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
+        MergedVPN.shared.applyFeaturesLive { [weak self] in
+            guard let self else { return }
+            self.startPolling()
+            self.refresh()
         }
     }
 

@@ -42,6 +42,33 @@ final class PacketDispatcher {
 
     init(flow: NEPacketTunnelFlow) { self.flow = flow }
 
+    /// 运行中替换引擎集合（热更新）。
+    ///
+    /// 与 `register` 的区别：这个方法在隧道已经在跑时调用，只换引擎和
+    /// 路由表，不动 packetFlow、不重建接口。被移除的引擎会被 stop()，
+    /// 新加入的引擎由调用方负责 start()。
+    /// 返回被移除的引擎列表，供调用方清理。
+    func swapEngines(_ newEngines: [TunnelEngine],
+                     fallback newFallback: TunnelEngine?) -> [TunnelEngine] {
+        lock.lock()
+        let removed = engines.filter { old in
+            !newEngines.contains { $0.name == old.name }
+        }
+        engines = newEngines
+        fallback = newFallback
+        var entries: [(IPPrefix, TunnelEngine)] = []
+        for engine in newEngines {
+            for cidr in engine.routes {
+                guard let prefix = IPPrefix(cidr: cidr) else { continue }
+                entries.append((prefix, engine))
+            }
+        }
+        entries.sort { $0.0.prefixLength > $1.0.prefixLength }
+        table = entries
+        lock.unlock()
+        return removed
+    }
+
     /// 注册引擎并建立路由表。start() 之前调用。
     func register(_ engines: [TunnelEngine], fallback: TunnelEngine?) {
         lock.lock(); defer { lock.unlock() }
