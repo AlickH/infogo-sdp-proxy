@@ -98,26 +98,17 @@ final class FakeIPPool {
     }
 }
 
-/// DNS 代理：接管系统 DNS，把查询转给上游，同时为域名分配假 IP。
+/// DNS 代理逻辑：处理一个 DNS 查询报文，返回要回给应用的响应。
 ///
-/// 数据流：
-///   App 查 google.com
-///     → 我们收到（UDP:53 @ 198.18.0.2）
-///     → 转发上游（走物理网卡，不能进隧道，否则递归）
-///     → 拿到真实 IP，记进 FakeIPPool
-///     → 返回**假 IP** 给 App
-///   App 发往假 IP 的包
-///     → 分类器反查 → 域名 → 规则匹配
+/// **不是**自己 bind 53 端口——扩展是沙箱进程，绑定特权的 <1024 端口
+/// 会 EACCES（实测 errno=13）。而 198.18.0.2 挂在 utun 上，发往它的
+/// DNS 包会自然进入 packetFlow，由分类器识别后交给这里处理、再把响应
+/// 包写回 flow。这是 packet tunnel 里接管 DNS 的唯一正确路径。
 final class DnsProxy {
     private let pool: FakeIPPool
-    private let queue = DispatchQueue(label: "dns.proxy", qos: .userInitiated)
-    private var socket4: Int32 = -1
-    private var source: DispatchSourceRead?
-    private var running = false
-
-    /// 上游 DNS 地址。优先用配置里的，没有则用系统快照。
-    /// 允许运行时替换（界面上可改）。
+    /// 上游 DNS 地址（配置里的，或系统快照）
     private var upstreams: [String]
+    private let queue = DispatchQueue(label: "dns.proxy", qos: .userInitiated)
 
     init(pool: FakeIPPool, upstreams: [String]) {
         self.pool = pool
@@ -130,142 +121,52 @@ final class DnsProxy {
         Diag.log("dns", "上游改为 \(list.joined(separator: ","))")
     }
 
-    // MARK: - 生命周期
+    /// 处理一个 DNS 查询，结果通过 completion 回传（可能在后台线程）。
+    /// 返回 nil 表示这个查询我们不管，交给调用方按普通流量处理。
+    func handle(query: Data, completion: @escaping (Data?) -> Void) -> Bool {
+        guard let (domain, qtype) = DnsMessage.parseQuestion(query) else { return false }
 
-    func start() {
-        guard !running else { return }
-        guard let fd = bindSocket() else {
-            Diag.log("dns", "绑定 \(FakeIPPool.dnsAddress):53 失败")
-            return
-        }
-        socket4 = fd
-        running = true
-
-        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
-        src.setEventHandler { [weak self] in self?.receiveLoop() }
-        src.resume()
-        source = src
-        Diag.log("dns", "DNS 代理启动 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
-    }
-
-    func stop() {
-        running = false
-        source?.cancel()
-        source = nil
-        if socket4 >= 0 { close(socket4); socket4 = -1 }
-        Diag.log("dns", "DNS 代理停止")
-    }
-
-    /// 绑到 198.18.0.2:53。
-    /// 这个地址此时已由 dispatcher 挂在 utun 上，所以能绑成功。
-    private func bindSocket() -> Int32? {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { return nil }
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(53).bigEndian
-        guard inet_pton(AF_INET, FakeIPPool.dnsAddress, &addr.sin_addr) == 1 else {
-            close(fd); return nil
-        }
-        let rc = withUnsafePointer(to: &addr) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard rc == 0 else { close(fd); return nil }
-
-        // 非阻塞，避免收包时卡住事件队列
-        let flags = fcntl(fd, F_GETFL, 0)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        return fd
-    }
-
-    // MARK: - 收包
-
-    private func receiveLoop() {
-        while running {
-            var buf = [UInt8](repeating: 0, count: 4096)
-            var from = sockaddr_in()
-            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-
-            let n = withUnsafeMutablePointer(to: &from) { fp in
-                fp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    recvfrom(socket4, &buf, buf.count, 0, sa, &fromLen)
-                }
-            }
-            guard n > 0 else { return }
-
-            let query = Data(buf[0..<n])
-            handle(query, from: from)
-        }
-    }
-
-    private func handle(_ query: Data, from: sockaddr_in) {
-        guard let (domain, qtype) = DnsMessage.parseQuestion(query) else {
-            return  // 解析不了就不干预
-        }
-
-        // 只对 A 查询返回假 IP；其它类型（AAAA、MX…）原样转发，
-        // 因为假 IP 只有 IPv4，伪造 AAAA 会导致应用优先走 IPv6 而绕过规则。
+        // 只伪造 A 记录。AAAA 原样转发：伪造 IPv6 会让应用优先走 v6，
+        // 而假 IP 池只有 v4，等于绕过规则。
         let wantsFake = (qtype == 1)
 
-        queryUpstream(query) { [weak self] response in
+        queue.async { [weak self] in
             guard let self else { return }
-            guard let response else {
+            guard let response = self.queryUpstream(query) else {
                 Diag.log("dns", "上游无响应 \(domain)")
+                completion(nil)
                 return
             }
-
             let answers = DnsMessage.parseAnswers(response)
             let realIPs = answers.map(\.ip)
-
             if !realIPs.isEmpty {
                 Diag.log("dns", "\(domain) → \(realIPs.joined(separator: ","))")
             }
-
             if wantsFake, !realIPs.isEmpty {
-                // 先分配（固定该域名的假 IP），再记录真实地址
                 let fake = self.pool.allocate(domain: domain)
                 self.pool.setRealIPs(domain: domain, ips: realIPs)
                 if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
-                    self.reply(fakeResp, to: from)
+                    completion(fakeResp)
                     return
                 }
             }
-            self.reply(response, to: from)
+            completion(response)
         }
+        return true
     }
 
-    private func reply(_ data: Data, to addr: sockaddr_in) {
-        var dest = addr
-        _ = withUnsafePointer(to: &dest) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                data.withUnsafeBytes { buf in
-                    sendto(socket4, buf.baseAddress, buf.count, 0, sa,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
-    }
-
-    // MARK: - 上游
-
-    /// 向配置的上游发查询。走独立 socket——它的流量必须绕开隧道，
-    /// 否则查询会重新进入分类器形成死循环（靠 excludeRoutes 保证）。
-    private func queryUpstream(_ query: Data, completion: @escaping (Data?) -> Void) {
-        let targets = upstreams
-        var done = false
-
-        for server in targets {
+    /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
+    private func queryUpstream(_ query: Data) -> Data? {
+        for server in upstreams {
             let fd = socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else { continue }
+            defer { close(fd) }
+
             var addr = sockaddr_in()
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = in_port_t(53).bigEndian
-            guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else {
-                close(fd); continue
-            }
+            guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { continue }
+
             var tv = timeval(tv_sec: 3, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -277,18 +178,12 @@ final class DnsProxy {
                     }
                 }
             }
-            guard sent == query.count else { close(fd); continue }
+            guard sent == query.count else { continue }
 
             var resp = [UInt8](repeating: 0, count: 4096)
             let n = recv(fd, &resp, resp.count, 0)
-            close(fd)
-
-            if n > 12, !done {
-                done = true
-                completion(Data(resp[0..<n]))
-                return
-            }
+            if n > 12 { return Data(resp[0..<n]) }
         }
-        if !done { completion(nil) }
+        return nil
     }
 }

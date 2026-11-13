@@ -157,6 +157,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
+            // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
+            d.startDNS()
             d.start(configs: configs) { startError in
                 if let startError = startError {
                     Diag.log("merged", "引擎启动失败: \(startError.localizedDescription)")
@@ -317,6 +319,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.appliedFingerprint = fingerprint
+                self.dispatcher?.startDNS()
                 Diag.log("merged", "热更新完成 features=\(wanted.sorted()) 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
             }
@@ -460,6 +463,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        dispatcher?.stopDNS()
         Diag.log("merged", "停止 reason=\(String(describing: reason))")
         heartbeatTimer?.cancel()
         heartbeatTimer = nil

@@ -26,6 +26,14 @@ final class PacketDispatcher {
 
     /// 用户规则引擎（按顺序首条命中），优先级高于引擎自带路由
     private var ruleEngine: RuleEngine?
+
+    /// 假 IP 池与 DNS 代理。域名规则的全部基础。
+    let fakeIPPool = FakeIPPool()
+    private var dnsProxy: DnsProxy?
+    /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
+    private var dnsUpstreams: [String] = []
+    /// DNS 代理地址的整数形式，用于热路径比较
+    private let dnsAddrU32 = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
     /// 规则未命中时的默认出站
     private var defaultOutbound: Outbound?
 
@@ -152,7 +160,12 @@ final class PacketDispatcher {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }
 
-        let addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
+        var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
+        // DNS 代理需要一个能在 utun 上绑定的本机地址。挂成 /32，
+        // 只用于接收 DNS 查询，不参与路由。
+        if !addrs.contains(FakeIPPool.dnsAddress + "/32") {
+            addrs.append(FakeIPPool.dnsAddress + "/32")
+        }
         if !addrs.isEmpty {
             let ipv4 = NEIPv4Settings(addresses: addrs.map { cidrHost($0) },
                                       subnetMasks: addrs.map { cidrMask($0) })
@@ -180,19 +193,49 @@ final class PacketDispatcher {
             settings.ipv4Settings = ipv4
         }
 
-        let dns = list.flatMap(\.dnsServers)
-        if !dns.isEmpty {
-            var unique: [String] = []
-            for s in dns where !unique.contains(s) { unique.append(s) }
-            let d = NEDNSSettings(servers: unique)
-            // 只有 Tailscale 需要分域解析；不带 ~（macOS 上 matchDomains 本身即后缀匹配）
-            let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
-            if !domains.isEmpty { d.matchDomains = domains }
-            settings.dnsSettings = d
-        }
+        // 系统 DNS 指向我们自己的代理：只有查询经过这里，才能建立
+        // 「域名 ↔ 假 IP」映射，域名规则才生效。
+        //
+        // 原来直接把配置里的 DNS（如 8.8.8.8）给系统用——那条路径下
+        // 我们永远看不到查询，也就无法反查域名。
+        let upstream = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
+        lock.lock()
+        dnsUpstreams = upstream.isEmpty ? dnsUpstreams : upstream
+        lock.unlock()
+        let d = NEDNSSettings(servers: [FakeIPPool.dnsAddress])
+        let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
+        if !domains.isEmpty { d.matchDomains = domains }
+        settings.dnsSettings = d
 
         settings.mtu = NSNumber(value: list.map(\.mtu).max() ?? 1280)
         return settings
+    }
+
+    /// 准备 DNS 代理。它不 bind 端口——DNS 包会随 utun 进入 pump()，
+    /// 由那里识别目的地址后交给代理处理。
+    func startDNS() {
+        lock.lock()
+        let upstreams = dnsUpstreams
+        lock.unlock()
+        guard !upstreams.isEmpty else {
+            Diag.log("dns", "无上游 DNS，跳过代理")
+            return
+        }
+        if dnsProxy == nil {
+            dnsProxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
+            Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
+        }
+    }
+
+    func stopDNS() {
+        dnsProxy = nil
+    }
+
+    /// 上游 DNS 变更（界面可改）
+    func setUpstreamDNS(_ list: [String]) {
+        guard !list.isEmpty else { return }
+        lock.lock(); dnsUpstreams = list; lock.unlock()
+        dnsProxy?.setUpstreams(list)
     }
 
     /// 启动所有引擎并开始搬包。
@@ -257,6 +300,81 @@ final class PacketDispatcher {
         for e in list { e.stop() }
     }
 
+    /// 若这个包是发往我们 DNS 地址的查询，就地处理并返回 true。
+    ///
+    /// 注意扩展**不能**自己 bind 53：沙箱进程绑特权端口会 EACCES。
+    /// 正确路径是把 utun 上的 DNS 包接住、解析、再把响应包写回 flow——
+    /// 对应用来说与真实 DNS 服务器无异。
+    private func interceptDNS(_ packet: Data, dst: UInt32) -> Bool {
+        guard dst == dnsAddrU32 else { return false }
+        guard let proxy = lock.withLock({ dnsProxy }) else { return false }
+        // 只处理 UDP，长度至少要覆盖 IP+UDP 头
+        guard packet.count > 28, packet[9] == 17 else { return false }
+
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard packet.count > ihl + 8 else { return false }
+        let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+        guard dstPort == 53 else { return false }
+
+        let payload = packet[(ihl + 8)...]
+        guard !payload.isEmpty else { return false }
+
+        // 异步解析；别的包继续转发，不阻塞数据面
+        proxy.handle(query: Data(payload)) { [weak self] response in
+            guard let self, let response, self.running else { return }
+            if let reply = Self.buildUDPReply(query: packet, payload: response) {
+                self.flow.writePackets([reply], withProtocols: [NSNumber(value: AF_INET)])
+            }
+        }
+        return true
+    }
+
+    /// 把 DNS 响应包成一个回程 UDP 包（交换源/目的地址与端口）。
+    private static func buildUDPReply(query: Data, payload: Data) -> Data? {
+        guard query.count >= 28, query[9] == 17 else { return nil }
+        let ihl = Int(query[0] & 0x0F) * 4
+        guard query.count >= ihl + 8 else { return nil }
+
+        let srcIP = Array(query[12..<16])       // 原源地址 → 新目的地址
+        let dstIP = Array(query[16..<20])       // 原目的地址 → 新源地址
+        let srcPort = Array(query[ihl..<(ihl + 2)])
+        let dstPort = Array(query[(ihl + 2)..<(ihl + 4)])
+
+        let udpLen = 8 + payload.count
+        let totalLen = 20 + udpLen
+
+        var out = [UInt8]()
+        out.reserveCapacity(totalLen)
+        out.append(0x45)                        // IPv4, IHL=5
+        out.append(0x00)
+        out.append(contentsOf: [UInt8(totalLen >> 8), UInt8(totalLen & 0xFF)])
+        out.append(contentsOf: [0x00, 0x00])    // ID
+        out.append(0x00)                        // flags
+        out.append(0x00)
+        out.append(64)                          // TTL
+        out.append(17)                          // UDP
+        out.append(contentsOf: [0x00, 0x00])    // checksum 占位
+        out.append(contentsOf: dstIP)           // 源 = 原目的（我们的 DNS 地址）
+        out.append(contentsOf: srcIP)           // 目的 = 原源
+        // UDP 头
+        out.append(contentsOf: dstPort)
+        out.append(contentsOf: srcPort)
+        out.append(contentsOf: [UInt8(udpLen >> 8), UInt8(udpLen & 0xFF)])
+        out.append(contentsOf: [0x00, 0x00])    // UDP checksum = 0（v4 允许）
+        out.append(contentsOf: payload)
+
+        // IP 头校验和
+        var sum: UInt32 = 0
+        for i in stride(from: 0, to: 20, by: 2) {
+            sum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
+        }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        let cksum = UInt16(~sum & 0xFFFF)
+        out[10] = UInt8(cksum >> 8)
+        out[11] = UInt8(cksum & 0xFF)
+        return Data(out)
+    }
+
     /// 控制消息路由：约定首行是 `wg:` / `ts:` / `sdp:` 前缀
     func handleMessage(_ data: Data, completion: @escaping (Data?) -> Void) {
         let list = lock.withLock { engines }
@@ -307,6 +425,11 @@ final class PacketDispatcher {
             for packet in packets {
                 guard let dst = IPPrefix.destination(of: packet) else { continue }
                 seq &+= 1
+
+                // DNS 查询拦截。系统 DNS 指向 198.18.0.2，发往它的包会
+                // 随 utun 进到这里。必须在规则之前处理：这些包不该被
+                // 当成普通流量分给某个引擎（会绕一圈回到自己）。
+                if self.interceptDNS(packet, dst: dst) { continue }
 
                 // 出站解析顺序：用户规则 → 引擎自带路由 → 默认出站。
                 // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
