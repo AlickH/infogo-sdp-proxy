@@ -62,6 +62,11 @@ targets:
       # 产出带 Aqua / DarkAqua / Tintable 三套外观的 IconImageStack + 兼容用 AppIcon.icns。
       # 切勿把它拍平成 appiconset——那会丢掉亮/暗/透明自适应。
       - path: assets/AppIcon.icon
+      # 显式列出：xcodegen 会把 macapp/Core 下被 helper 引用的文件
+      # 只分配给 helper target，导致 App 侧缺符号
+      - path: macapp/Core/HelperProtocol.swift
+      - path: macapp/Core/HelperClient.swift
+      - path: macapp/Core/HelperInstaller.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy
@@ -84,6 +89,11 @@ targets:
     dependencies:
       - target: SDPNE
         embed: true
+      - target: SDPHelper
+      # helper 作为独立 app bundle 内嵌到 Contents/Library/LoginItems，
+      # 由 LaunchAgent 常驻拉起。
+      - target: SDPHelper
+        embed: false
 
   # ---------------------------------------------------------------------------
   # SDPNE: 透明代理 NetworkExtension app extension（基于 hev 静态库）
@@ -125,3 +135,36 @@ targets:
           - "$(inherited)"
           - "Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
         ENABLE_HARDENED_RUNTIME: "YES"
+
+  # ---------------------------------------------------------------------------
+  # SDPHelper: 常驻后台进程，独占 NETunnelProviderManager 会话
+  #
+  # Apple 的 NE 配置归属于「创建它的 App」，且 UI 进程每次重新附着配置都会让
+  # neagent 重建扩展会话。把会话交给常驻 helper 后，UI 启停只是换客户端。
+  #
+  # 它有独立的 App ID（com.alick.sdp-proxy.helper，由 asc 创建）与
+  # Developer ID profile —— 这是访问 NE 配置的必要条件：
+  # com.apple.developer.networking.networkextension 是 restricted entitlement，
+  # 没有匹配 profile 的进程会被内核直接 SIGKILL。
+  # ---------------------------------------------------------------------------
+  SDPHelper:
+    type: application
+    platform: macOS
+    sources:
+      - path: helper
+      - path: macapp/MergedTunnel.swift
+      - path: macapp/Core/HelperProtocol.swift
+      - path: macapp/Core/SharedToken.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy.helper
+        PRODUCT_NAME: SDPHelper
+        INFOPLIST_FILE: helper/Info.plist
+        CODE_SIGN_ENTITLEMENTS: helper/SDPHelper.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+        PROVISIONING_PROFILE_SPECIFIER: "SDP Proxy Helper Developer ID v2"
+        ENABLE_HARDENED_RUNTIME: "YES"
+        OTHER_LDFLAGS:
+          - "-framework NetworkExtension"
+          - "-framework Foundation"

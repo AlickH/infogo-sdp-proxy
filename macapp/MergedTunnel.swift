@@ -60,6 +60,18 @@ final class MergedTunnel: @unchecked Sendable {
 
     var isEmpty: Bool { features.isEmpty }
 
+    /// 用 helper 下发的完整 providerConfiguration 覆盖本地状态。
+    func replaceConfiguration(_ payload: [String: Any]) {
+        lock.lock(); defer { lock.unlock() }
+        if let f = payload["features"] as? [String] { _features = Set(f) }
+        var next: [String: [String: Any]] = [:]
+        for name in ["sdp", "wg", "ts"] {
+            if let sub = payload[name] as? [String: Any] { next[name] = sub }
+        }
+        _configs = next
+        persistLocked()
+    }
+
     /// 生成扩展侧 MergedProvider 需要的配置
     func providerConfiguration() -> [String: Any] {
         lock.lock(); defer { lock.unlock() }

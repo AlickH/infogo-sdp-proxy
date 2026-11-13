@@ -517,7 +517,3 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 }
-
-extension Notification.Name {
-    static let mergedVPNStatusChanged = Notification.Name("sdp.mergedVPNStatusChanged")
-}
