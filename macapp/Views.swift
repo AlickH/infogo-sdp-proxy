@@ -954,7 +954,7 @@ struct WGTextImportSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(14)
+        .padding(16)
     }
 }
 
@@ -1046,7 +1046,7 @@ struct TSEditSheet: View {
             }
         }
         .frame(width: 420)
-        .padding(4)
+        .padding(16)
     }
 
     private func field(_ label: String, _ value: Binding<String>, placeholder: String = "") -> some View {
