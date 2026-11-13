@@ -207,14 +207,22 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             .store(in: &cancellables)
 
-        MergedVPN.shared.objectWillChange
+        // VPN 的 connected 只在真连上时变 true；状态回调走这个通知。
+        NotificationCenter.default.publisher(for: .mergedVPNStatusChanged)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.syncVPNState() }
+            }
+            .store(in: &cancellables)
+
+        // objectWillChange 是「即将变化」，此刻读到的还是旧值，界面会永远慢一拍。
+        // 用 delay 让本轮 runloop 结束后再读，拿到的就是新值。
+        MergedVPN.shared.objectWillChange
+            .sink { [weak self] _ in
+                // 下一轮 runloop：@Published 的赋值此时已完成
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.vpnWanted = MergedVPN.shared.wanted
-                    self.vpnConnected = MergedVPN.shared.connected
-                    self.vpnStatus = MergedVPN.shared.statusText
+                    self.syncVPNState()
                 }
             }
             .store(in: &cancellables)
@@ -386,6 +394,21 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// VPN 总开关：只管连不连网，不动三个功能各自的启用状态
     func toggleVPN() {
         MergedVPN.shared.setWanted(!MergedVPN.shared.wanted)
+    }
+
+    /// 按下发的目标值设置总开关（Toggle 的 set 会给出新值）
+    func setVPNWanted(_ value: Bool) {
+        guard value != MergedVPN.shared.wanted else { return }
+        MergedVPN.shared.setWanted(value)
+    }
+
+    /// 从 MergedVPN 拉取最新的总开关/连接状态。
+    /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
+    func syncVPNState() {
+        let vpn = MergedVPN.shared
+        if vpnWanted != vpn.wanted { vpnWanted = vpn.wanted }
+        if vpnConnected != vpn.connected { vpnConnected = vpn.connected }
+        if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
     }
 
     /// 页面开关的唯一真相是 MergedTunnel.features，与隧道连没连无关

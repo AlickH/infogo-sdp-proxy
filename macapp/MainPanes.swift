@@ -596,9 +596,11 @@ struct OverviewPane: View {
                     .multilineTextAlignment(.center)
             }
 
+            // 用传入的 newValue 而不是自己取反：取反会和 get 的陈旧值竞争，
+            // 表现为点一次没反应、或来回抖。
             Toggle("", isOn: Binding(
                 get: { model.vpnWanted },
-                set: { _ in model.toggleVPN() }
+                set: { newValue in model.setVPNWanted(newValue) }
             ))
             .labelsHidden()
             .toggleStyle(.switch)

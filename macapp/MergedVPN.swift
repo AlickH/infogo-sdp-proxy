@@ -40,7 +40,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         super.init()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
-        ) { [weak self] _ in self?.refreshStatusFromSystem() }
+        ) { [weak self] _ in self?.scheduleStatusRefresh() }
         refresh()
     }
 
@@ -111,7 +111,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func stop() {
-        note("stop() 总开关关闭")
+        note("stop() 总开关关闭 调用栈=" + Thread.callStackSymbols.prefix(6).joined(separator: " <- "))
         // 可能还没加载过 manager，先加载再停，避免漏掉已存在的连接
         refresh { mgr in mgr?.connection.stopVPNTunnel() }
         syncStatus()
@@ -218,6 +218,29 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 不能只读缓存的 `manager`：隧道由系统托管（宿主退出后仍在跑），
     /// 也可能被系统或其它组件停掉，缓存的 connection 对象会给出过期状态，
     /// 于是界面开关和实际连接对不上。这里每次变更后重新读一次偏好。
+    /// 节流后的状态刷新。
+    ///
+    /// NEVPNStatusDidChange 会在隧道状态每次变化时派发，而
+    /// loadAllFromPreferences 本身又会引发新的通知——直接在通知里同步读偏好
+    /// 会形成回环，主线程被 libsystem_networkextension 的回调占满（实测
+    /// 采样时主线程 100% 停在这个 block 里，界面因此点不动、出转圈光标）。
+    /// 这里把连续通知合并成一次，且限制最短间隔。
+    private var refreshScheduled = false
+    private var lastRefreshAt = Date.distantPast
+
+    private func scheduleStatusRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        let elapsed = Date().timeIntervalSince(lastRefreshAt)
+        let delay = max(0, 0.25 - elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.lastRefreshAt = Date()
+            self.refreshStatusFromSystem()
+        }
+    }
+
     private func refreshStatusFromSystem() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
             guard let self else { return }
@@ -251,8 +274,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             lastLoggedStatus = status
             note("状态变化 status=\(status.rawValue) (\(statusText)) wanted=\(wanted)")
         }
+        // 只有「是否连上」真的变了才发通知，避免下游再触发一轮读取
         if wasConnected != connected {
-            // 三个页面的状态文本也跟着刷新一次
             NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
         }
     }
