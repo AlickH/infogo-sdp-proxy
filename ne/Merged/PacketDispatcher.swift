@@ -425,16 +425,24 @@ final class PacketDispatcher {
             Diag.log("dns", "判定 \(domain)：无规则引擎 → 直连")
             return false
         }
+        // 用假 IP 段里的一个代表地址作为目的地址探测：域名规则只看
+        // domain 字段，IP 规则不会命中 198.18.x.x（没有用户会这么配），
+        // 因此结果等价于「纯按域名判定」。
         let probe = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
         let ctx = MatchContext(destination: probe, port: port, domain: domain)
-        let result = rules.outbound(for: ctx)
-        Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中") ")
+
+        // 与数据面完全相同的判定顺序：用户规则 → MATCH → 引擎路由。
+        //
+        // 少了 MATCH 这一段，配了 `DOMAIN,x.com,SDP` 之外的域名会一律
+        // 判成直连，即使 MATCH 写的是某个代理——文件和实际行为不一致。
+        let result = rules.outbound(for: ctx) ?? rules.finalOutbound
+        Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
         case .tunnel:
             return true
         case .direct, .reject:
-            // REJECT 也不给它假 IP：直接返回真实地址，由数据面按 IP 拦。
-            // 给它假 IP 反而会建立一条到假地址的连接。
+            // REJECT 也不给假 IP：返回真实地址，由数据面按 IP 拦。
+            // 给它假 IP 只会建立一条到假地址的连接，徒增混乱。
             return false
         case nil:
             return false
