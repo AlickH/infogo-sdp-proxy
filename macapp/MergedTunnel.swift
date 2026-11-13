@@ -25,7 +25,6 @@ final class MergedTunnel: @unchecked Sendable {
     /// 完整分流规则（数组，按顺序生效）。格式见 RuleEngine.build 的说明。
     private static let rulesKey = "sdp.merged.rules"
     /// 节点列表（可被规则引用的出站目标）
-    private static let nodesKey = "sdp.merged.nodes"
     /// 通用设置里的「跳过代理」列表（相当于 Surge 的 skip-proxy）：
     /// 命中这些地址/网段的流量永远不走隧道，由物理网卡直连。
     private static let skipProxyKey = "sdp.merged.skipProxy"
@@ -35,7 +34,6 @@ final class MergedTunnel: @unchecked Sendable {
     private var _configs: [String: [String: Any]]
     private var _directRoutes: [String]
     private var _rules: [[String: String]]
-    private var _nodes: [TunnelNode]
     private var _skipProxy: [String]
 
     private init() {
@@ -44,14 +42,6 @@ final class MergedTunnel: @unchecked Sendable {
         _configs = (d.dictionary(forKey: Self.configsKey) as? [String: [String: Any]]) ?? [:]
         _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
-        // 节点列表：老用户没有这个键时，按 features 自动补一份，
-        // 保证规则里写的 "wg" / "ts" 仍然能解析到节点。
-        if let raw = d.data(forKey: Self.nodesKey),
-           let decoded = try? JSONDecoder().decode([TunnelNode].self, from: raw) {
-            _nodes = decoded
-        } else {
-            _nodes = _features.sorted().map { TunnelNode(id: $0, kind: $0) }
-        }
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
     }
 
@@ -61,7 +51,6 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_configs, forKey: Self.configsKey)
         d.set(_directRoutes, forKey: Self.directKey)
         d.set(_rules, forKey: Self.rulesKey)
-        d.set(try? JSONEncoder().encode(_nodes), forKey: Self.nodesKey)
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
@@ -84,7 +73,6 @@ final class MergedTunnel: @unchecked Sendable {
         out["sdp"] = _configs["sdp"] ?? [:]
         out["wg"] = _configs["wg"] ?? [:]
         out["ts"] = _configs["ts"] ?? [:]
-        out["nodes"] = nodePayloadsLocked()
         // 规则与直连网段。之前这里漏了它们——syncSharedConfig 走的正是
         // 这个函数，于是每次启动都把配置文件里的 rules 写成 null，
         // 扩展永远读到「无用户规则」，用户在界面上加的规则全部失效。
@@ -100,38 +88,10 @@ final class MergedTunnel: @unchecked Sendable {
         if enabled {
             _features.insert(name)
             if let config { _configs[name] = config }
-            // 节点列表跟随功能开关：开启时确保有这个节点
-            if !_nodes.contains(where: { $0.id == name }) {
-                _nodes.append(TunnelNode(id: name, kind: name))
-                _nodes.sort { $0.id < $1.id }
-            }
         } else {
             _features.remove(name)
-            _nodes.removeAll { $0.id == name }
         }
         persistLocked()
-    }
-
-    /// 组装下发给扩展的节点列表（调用方需持锁）。
-    ///
-    /// 配置回退规则：**只有该类型只有一个节点时**才回退到 kind 级配置。
-    /// 同类有多个节点时，没有独立配置的节点就是「未配置」——
-    /// 若此时仍回退，wg-home 与 wg-office 会连同一个对端，用户以为
-    /// 配了两个出口、实际只有一条。
-    private func nodePayloadsLocked() -> [[String: Any]] {
-        var kindCount: [String: Int] = [:]
-        for n in _nodes { kindCount[n.kind, default: 0] += 1 }
-
-        return _nodes.map { n -> [String: Any] in
-            var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
-            if let own = _configs[n.id] {
-                d["config"] = own
-            } else if kindCount[n.kind] == 1, let fallback = _configs[n.kind] {
-                // 单节点：沿用 kind 级配置（旧数据迁移路径）
-                d["config"] = fallback
-            }
-            return d
-        }
     }
 
     /// 某类型在配置档案里的所有代理名。
@@ -186,44 +146,6 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         _skipProxy = list
         persistLocked()
-    }
-
-    /// 节点列表（规则可引用的出站目标）
-    var nodes: [TunnelNode] {
-        lock.lock(); defer { lock.unlock() }
-        return _nodes
-    }
-
-    /// 新增节点
-    func addNode(_ node: TunnelNode) {
-        lock.lock(); defer { lock.unlock() }
-        guard !_nodes.contains(where: { $0.id == node.id }) else { return }
-        _nodes.append(node)
-        _nodes.sort { $0.id < $1.id }
-        persistLocked()
-    }
-
-    /// 按 id 删除节点。
-    /// 同时把它从 features 里摘掉（若有），否则冷启动会按 features 又建回来。
-    func removeNode(_ id: String) {
-        lock.lock(); defer { lock.unlock() }
-        _nodes.removeAll { $0.id == id }
-        _features.remove(id)
-        persistLocked()
-    }
-
-    func setNodeEnabled(_ id: String, _ enabled: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        guard let idx = _nodes.firstIndex(where: { $0.id == id }) else { return }
-        _nodes[idx].enabled = enabled
-        if enabled { _features.insert(id) } else { _features.remove(id) }
-        persistLocked()
-    }
-
-    /// 按 id 查节点
-    func node(_ id: String) -> TunnelNode? {
-        lock.lock(); defer { lock.unlock() }
-        return _nodes.first { $0.id == id }
     }
 
     /// 完整分流规则（按顺序生效）
@@ -311,20 +233,3 @@ final class MergedTunnel: @unchecked Sendable {
 /// 为什么现在就要引入这层：规则引擎需要按名字选出站，而「同时启用
 /// 多个 WireGuard 节点」要求同一协议下有多个可区分的实例。把名字从
 /// 功能名解耦出来，后续加多节点只是往列表里多塞几条，规则格式不变。
-struct TunnelNode: Codable, Equatable, Identifiable {
-    /// 规则里引用的名字，全局唯一
-    var id: String
-    /// 协议类型：sdp / wg / ts
-    var kind: String
-    /// 是否参与当前隧道
-    var enabled: Bool
-    /// 展示名
-    var label: String
-
-    init(id: String, kind: String, enabled: Bool = true, label: String = "") {
-        self.id = id
-        self.kind = kind
-        self.enabled = enabled
-        self.label = label.isEmpty ? id : label
-    }
-}

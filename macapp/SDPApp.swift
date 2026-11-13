@@ -519,35 +519,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedVPN.shared.applyFeaturesLive()
     }
 
-    /// 节点列表（供多节点管理界面使用）
-    @Published var nodes: [TunnelNode] = MergedTunnel.shared.nodes
-
-    func reloadNodes() { nodes = MergedTunnel.shared.nodes }
-
-    /// 新增一个节点。同一 kind 可以有多个实例（各自独立句柄）。
-    @discardableResult
-    func addNode(kind: String, id: String) -> Bool {
-        let v = id.trimmingCharacters(in: .whitespaces)
-        guard !v.isEmpty else { return false }
-        guard MergedTunnel.shared.node(v) == nil else { return false }
-        MergedTunnel.shared.addNode(TunnelNode(id: v, kind: kind))
-        reloadNodes()
-        MergedVPN.shared.applyFeaturesLive()
-        return true
-    }
-
-    func removeNode(_ id: String) {
-        MergedTunnel.shared.removeNode(id)
-        reloadNodes()
-        MergedVPN.shared.applyFeaturesLive()
-    }
-
-    func setNodeEnabled(_ id: String, _ enabled: Bool) {
-        MergedTunnel.shared.setNodeEnabled(id, enabled)
-        reloadNodes()
-        MergedVPN.shared.applyFeaturesLive()
-    }
-
     /// 追加一条规则（插在 final 之前）。格式非法或已存在则返回 false。
     @discardableResult
     func addRoutingRule(type: String, value: String, outbound: String) -> Bool {
@@ -656,8 +627,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         neActive = MergedTunnel.shared.isEnabled("sdp")
         wgActive = MergedTunnel.shared.isEnabled("wg")
         tsActive = MergedTunnel.shared.isEnabled("ts")
-        // 功能开关会同步增删节点，界面要跟着刷新
-        reloadNodes()
     }
 
     /// 页面开关：只登记 WireGuard 是否参与这条隧道。
