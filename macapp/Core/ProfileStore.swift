@@ -79,6 +79,44 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 合并后的档案：profile.yaml 的代理字段 + 运行时配置里实际生效的值。
+    ///
+    /// 为什么需要合并：endpoint、密钥、SDP 的 112 条网段这些是由登录流程
+    /// 与各 Manager 写入 ne-config.json 的，不在配置文件里。若配置面板只
+    /// 显示 profile.yaml，用户看到的是空表单，而「实际生效的值」藏在别处，
+    /// 既看不到也无法确认。
+    ///
+    /// 合并方向：运行时值覆盖文件值——它是最新的真实状态。
+    func mergedProfile() -> Profile {
+        var result = profile
+        guard let cfg = SharedStore.readConfig() else { return result }
+
+        for i in result.proxies.indices {
+            let p = result.proxies[i]
+            // 与扩展同样的查找顺序：代理名 → 内部 kind 名
+            let kind = ["wireguard": "wg", "tailscale": "ts", "sdp": "sdp"][p.type.lowercased()]
+                ?? p.type.lowercased()
+            var merged = p.fields
+            for key in [p.name, kind] {
+                guard let runtime = cfg[key] as? [String: Any] else { continue }
+                for (k, v) in runtime { merged[k] = Self.describe(v) }
+                break
+            }
+            result.proxies[i].fields = merged
+        }
+        return result
+    }
+
+    /// 把运行时配置里的值转成配置文件里的写法。
+    /// 数组用逗号连接（`allowedIPs: a, b`），其余照原样。
+    private static func describe(_ v: Any) -> String {
+        if let arr = v as? [String] { return arr.joined(separator: ",") }
+        if let n = v as? Int { return String(n) }
+        if let b = v as? Bool { return b ? "true" : "false" }
+        if let s = v as? String { return s }
+        return ""
+    }
+
     /// 从磁盘重新读（丢弃内存中的值）
     func reload() {
         lock.lock()

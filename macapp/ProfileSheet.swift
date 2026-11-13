@@ -45,7 +45,7 @@ struct ProfileSheet: View {
         }
         .frame(width: 620, height: 620)
         .onAppear {
-            draft = store.profile
+            draft = store.mergedProfile()
             rawText = store.text
             problems = store.validate(rawText)
         }
@@ -193,7 +193,24 @@ struct ProfileSheet: View {
     private func save() {
         let text: String
         if tab == .structured {
-            text = ProfileYAML.serialize(draft)
+            // 只把**用户在表单里改过**的字段写回配置文件。
+            //
+            // draft 是合并了运行时值的副本（endpoint、112 条网段、
+            // 密钥都在里面）。若整个写回，配置文件会被运行时状态灌满，
+            // 之后服务端下发的东西变了、文件里还留着旧值，反而更难排查。
+            // 这些字段本来就该由各自的流程维护。
+            let original = store.profile
+            var out = draft
+            for i in out.proxies.indices {
+                let name = out.proxies[i].name
+                let before = original.proxies.first { $0.name == name }?.fields ?? [:]
+                var fields: [String: String] = [:]
+                for (k, v) in out.proxies[i].fields where before[k] != v {
+                    fields[k] = v
+                }
+                out.proxies[i].fields = fields
+            }
+            text = ProfileYAML.serialize(out)
         } else {
             text = rawText
         }
