@@ -241,17 +241,22 @@ struct WireGuardPane: View {
     }
 
     /// 配置行：只展示高级配置信息，不提供编辑/删除
-    /// 未参与隧道时置灰，避免「功能没开、状态却像在跑」的误导
+    /// WG 是否真在跑：statusText 由 WGManager 根据握手/轮询更新，
+    /// 之前这里显示的是配置名（如「Mac」），看不出连接状态。
+    private var wgRunning: Bool {
+        model.wgStatus == "已连接"
+    }
+
     private var wgStatusColor: Color {
         guard model.wgActive else { return .secondary }
-        return .green
+        if !model.wgError.isEmpty { return .red }
+        return wgRunning ? .green : .secondary
     }
 
     private var wgStatusText: String {
         guard model.wgActive else { return "未启用" }
         if !model.wgError.isEmpty { return model.wgError }
-        let cfg = model.wgConfigs.first { $0.id == model.wgActiveID }
-        return cfg?.displayName ?? "已启用"
+        return model.wgStatus
     }
 
     private func wgRow(_ c: WGConfig) -> some View {
@@ -338,9 +343,23 @@ struct TailscalePane: View {
                             .foregroundColor(tsStatusColor)
                             .lineLimit(1)
                     }
-                    row("本机", model.tsSelfIP)
-                    if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
-                    if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
+                    if model.tsActive {
+                        row("本机", model.tsSelfIP)
+                        if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
+                        if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
+                        if !model.tsPeers.isEmpty { row("节点", "\(model.tsPeers.count) 个") }
+
+                        // 已登录才给登出入口
+                        if model.tsBackendState == "Running" {
+                            Divider()
+                            HStack {
+                                Spacer()
+                                Button("登出 Tailscale") { model.logoutTS() }
+                                    .buttonStyle(.link)
+                                    .font(.system(size: 11))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -436,13 +455,12 @@ struct TailscalePane: View {
         .tint(hasURL ? .blue : .accentColor)
     }
 
-    /// 未参与隧道时置灰，避免误导
-    private var tsStatusColor: Color {
-        guard model.tsActive else { return .secondary }
-        if model.tsNeedsRelocation { return .orange }
-        if model.tsBackendState == "Running" { return .green }
-        if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return .orange }
-        return .primary
+    /// 是否真正在跑：tsnet 的 backendState 是唯一可靠依据。
+    /// 之前状态文案取 `tsStatus`（可能是「已登录」这类管理器自造文案），
+    /// 而颜色只看 `backendState == "Running"`，两者不同源，于是出现
+    /// 「显示已连接但颜色不绿」。
+    private var tsRunning: Bool {
+        model.tsBackendState == "Running"
     }
 
     private var stateText: String {
@@ -450,6 +468,16 @@ struct TailscalePane: View {
         if !model.tsLoginURL.isEmpty { return "等待浏览器完成登录" }
         if !model.tsBackendState.isEmpty { return model.tsBackendState }
         return model.tsStatus
+    }
+
+    /// 未参与隧道时置灰，避免误导
+    private var tsStatusColor: Color {
+        guard model.tsActive else { return .secondary }
+        if model.tsNeedsRelocation { return .orange }
+        if tsRunning { return .green }
+        if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return .orange }
+        // backendState 还没拿到（刚启用、尚未连上）→ 用次要色，不冒充「正常」
+        return .secondary
     }
 
     private func peerRow(_ p: TSPeer) -> some View {
@@ -683,7 +711,9 @@ struct OverviewPane: View {
                 symbol: "lock.shield",
                 active: model.wgActive,
                 status: wgStatus,
-                statusColor: model.wgActive ? .green : .secondary,
+                statusColor: model.wgActive
+                    ? (model.wgStatus == "已连接" ? .green : .secondary)
+                    : .secondary,
                 onToggle: { model.toggleWG() }
             )
             FeatureCard(
@@ -719,8 +749,11 @@ struct OverviewPane: View {
     }
 
     private var wgStatus: String {
+        // 显示真实连接状态，不是配置名：概览卡片要回答「现在通不通」，
+        // 配置名在 WireGuard 页的配置区里已经有了。
         if !model.wgActive { return "未启用" }
-        return model.wgConfigs.first { $0.id == model.wgActiveID }?.displayName ?? "无配置"
+        if !model.wgError.isEmpty { return "配置错误" }
+        return model.wgStatus
     }
 
     private var tsStatus: String {

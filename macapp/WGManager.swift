@@ -249,7 +249,11 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     private func startPolling() {
         if pollTimer != nil { return }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.pollRuntime()
+            guard let self else { return }
+            // 隧道连/断状态由系统决定，只有定时重读才能跟上（refresh 原本只在
+            // 启动时调一次，隧道后来连上也不会更新 statusText）。
+            self.refresh()
+            self.pollRuntime()
         }
         pollRuntime()
     }
@@ -395,6 +399,9 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
                 "persistentKeepalive": Int(cfg.keepalive) ?? 25,
             ]
             if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
+            // 功能被启用后立刻开始轮询，不等「已连接」——否则首次启动时
+            // 状态永远停在旧值。
+            DispatchQueue.main.async { [weak self] in self?.startPolling() }
             // 合并后只保存一份 features 配置；WG 自己的参数放在 "wg" 子字典里。
             // 必须跟随 shared 的当前状态：disable 路径会先清掉 enabled 再调本方法，
             // 无条件 set(true) 会把刚关掉的功能又打开（关不掉的 bug）。

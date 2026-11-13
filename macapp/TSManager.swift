@@ -431,7 +431,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private func startPolling() {
         if pollTimer != nil { return }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.pollRuntime()
+            guard let self else { return }
+            // 隧道连/断由系统决定，只有定时重读才能跟上
+            self.refresh()
+            self.pollRuntime()
         }
         pollRuntime()
     }
