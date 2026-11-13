@@ -78,13 +78,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["sdp"] = _configs["sdp"] ?? [:]
         out["wg"] = _configs["wg"] ?? [:]
         out["ts"] = _configs["ts"] ?? [:]
-        out["nodes"] = _nodes.map { n -> [String: Any] in
-            var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
-            // 节点自己的配置优先；没有则回退到同类配置（兼容只有一个节点的场景）
-            if let own = _configs[n.id] { d["config"] = own }
-            else if let fallback = _configs[n.kind] { d["config"] = fallback }
-            return d
-        }
+        out["nodes"] = nodePayloadsLocked()
         return out
     }
 
@@ -104,6 +98,28 @@ final class MergedTunnel: @unchecked Sendable {
             _nodes.removeAll { $0.id == name }
         }
         persistLocked()
+    }
+
+    /// 组装下发给扩展的节点列表（调用方需持锁）。
+    ///
+    /// 配置回退规则：**只有该类型只有一个节点时**才回退到 kind 级配置。
+    /// 同类有多个节点时，没有独立配置的节点就是「未配置」——
+    /// 若此时仍回退，wg-home 与 wg-office 会连同一个对端，用户以为
+    /// 配了两个出口、实际只有一条。
+    private func nodePayloadsLocked() -> [[String: Any]] {
+        var kindCount: [String: Int] = [:]
+        for n in _nodes { kindCount[n.kind, default: 0] += 1 }
+
+        return _nodes.map { n -> [String: Any] in
+            var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
+            if let own = _configs[n.id] {
+                d["config"] = own
+            } else if kindCount[n.kind] == 1, let fallback = _configs[n.kind] {
+                // 单节点：沿用 kind 级配置（旧数据迁移路径）
+                d["config"] = fallback
+            }
+            return d
+        }
     }
 
     /// 只写某个节点的配置，不动 features / 节点列表。
@@ -213,12 +229,7 @@ final class MergedTunnel: @unchecked Sendable {
             "sdp": _configs["sdp"] ?? [:],
             "wg": _configs["wg"] ?? [:],
             "ts": _configs["ts"] ?? [:],
-            "nodes": _nodes.map { n -> [String: Any] in
-                var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
-                if let own = _configs[n.id] { d["config"] = own }
-                else if let fallback = _configs[n.kind] { d["config"] = fallback }
-                return d
-            },
+            "nodes": nodePayloadsLocked(),
             // 命中这些网段的流量走 DIRECT（不经过任何隧道）。
             // 与 excludedRoutes 的区别：后者是把网段整体推给内核、
             // 作用于所有流量；这里是规则级别的，后续可挂到具体节点。
