@@ -492,7 +492,9 @@ struct TailscalePane: View {
     private var stateText: String {
         if model.tsNeedsRelocation { return "扩展安装失败" }
         if !model.tsLoginURL.isEmpty { return "等待浏览器完成登录" }
-        if !model.tsBackendState.isEmpty { return model.tsBackendState }
+        if !model.tsBackendState.isEmpty {
+            return TSBackendState.localized(model.tsBackendState)
+        }
         return model.tsStatus
     }
 
@@ -822,7 +824,9 @@ struct OverviewPane: View {
     private var tsStatus: String {
         if model.tsNeedsRelocation { return "需移到「应用程序」" }
         if !model.tsLoginURL.isEmpty { return "等待浏览器授权" }
-        if !model.tsBackendState.isEmpty { return model.tsBackendState }
+        if !model.tsBackendState.isEmpty {
+            return TSBackendState.localized(model.tsBackendState)
+        }
         return model.tsActive ? (model.tsSelfIP == "-" ? "已启用" : model.tsSelfIP) : "未启用"
     }
 

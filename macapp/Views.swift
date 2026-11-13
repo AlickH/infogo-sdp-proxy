@@ -211,7 +211,10 @@ struct MenuBarContent: View {
             return "未连接"
         case .tailscale:
             if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return "待登录" }
-            if model.tsActive { return model.tsBackendState.isEmpty ? "已连接" : model.tsBackendState }
+            if model.tsActive {
+                return model.tsBackendState.isEmpty
+                    ? "已连接" : TSBackendState.localized(model.tsBackendState)
+            }
             if model.tsConfigs.isEmpty { return "无配置" }
             return "未连接"
         case .sdp:
@@ -541,7 +544,9 @@ struct MenuBarContent: View {
     private var tsStateText: String {
         if model.tsNeedsRelocation { return "扩展安装失败" }
         if !model.tsLoginURL.isEmpty { return "等待浏览器完成登录" }
-        if !model.tsBackendState.isEmpty { return model.tsBackendState }
+        if !model.tsBackendState.isEmpty {
+            return TSBackendState.localized(model.tsBackendState)
+        }
         return model.tsStatus
     }
 

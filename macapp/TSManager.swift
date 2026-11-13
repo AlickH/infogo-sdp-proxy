@@ -593,3 +593,19 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             .filter { !$0.isEmpty }
     }
 }
+
+/// tsnet 的 backendState 是引擎原始枚举值（Running / NeedsLogin / ...），
+/// 直接显示会出现「Running」这种英文。统一在这里映射成中文，
+/// 避免各视图各写一份、漏掉一处就冒出英文。
+enum TSBackendState {
+    static func localized(_ state: String) -> String {
+        switch state {
+        case "Running": return "已连接"
+        case "NeedsLogin": return "需要登录"
+        case "Starting": return "正在启动"
+        case "Stopped": return "已停止"
+        case "NoState": return "未就绪"
+        default: return state
+        }
+    }
+}
