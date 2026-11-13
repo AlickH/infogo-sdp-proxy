@@ -504,6 +504,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func saveTSDraft() {
         ts.upsert(tsDraft)
+        // 改的是当前参与隧道的那条配置时，要把新参数下发给扩展，
+        // 否则隧道里跑的仍是旧的 Control URL / 网段。
+        if MergedTunnel.shared.isEnabled("ts") { ts.configureAndStart() }
     }
 
     func newTSConfigDraft() {
@@ -521,6 +524,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func deleteActiveTS() {
         ts.removeActive()
+        tsDraft = ts.activeConfig ?? TSConfig()
+    }
+
+    /// 按 id 删除某条 Tailscale 配置
+    func deleteTS(_ id: UUID) {
+        ts.remove(id)
         tsDraft = ts.activeConfig ?? TSConfig()
     }
 

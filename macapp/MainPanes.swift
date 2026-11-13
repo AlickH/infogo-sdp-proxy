@@ -534,6 +534,24 @@ struct TailscalePane: View {
                     .foregroundColor(selected ? .accentColor : .secondary)
                 Text(c.displayName).font(.system(size: 12, weight: .medium))
                 Spacer()
+                // 编辑：把该条读进草稿再弹表单
+                Button {
+                    model.editTSDraft(c.id)
+                    showSheet = true
+                } label: {
+                    Image(systemName: "pencil").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("编辑配置")
+
+                // 删除：删的若是在用中的那条，会同步把隧道里那份配置摘掉
+                Button {
+                    model.deleteTS(c.id)
+                } label: {
+                    Image(systemName: "trash").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("删除配置")
             }
             VStack(alignment: .leading, spacing: 3) {
                 if !c.controlURL.isEmpty { infoLine("Control URL", c.controlURL) }
@@ -541,6 +559,7 @@ struct TailscalePane: View {
                 if !c.routes.isEmpty { infoLine("捕获网段", c.routes) }
                 if !c.mtu.isEmpty { infoLine("MTU", c.mtu) }
                 infoLine("MagicDNS", c.acceptDNS ? "启用" : "关闭")
+                infoLine("登录方式", c.loginMode)
             }
         }
         .padding(.vertical, 6)

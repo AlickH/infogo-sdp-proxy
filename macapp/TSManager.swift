@@ -223,11 +223,15 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - 配置存储
 
     func loadStore() {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.configPath)) else { return }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.configPath)) else {
+            log("未找到配置文件: \(Self.configPath)")
+            return
+        }
         let dec = JSONDecoder()
         if let store = try? dec.decode(TSStore.self, from: data) {
             configs = store.configs
             activeID = store.activeID
+            log("已加载 \(configs.count) 条配置")
         } else if let old = try? dec.decode(TSConfig.self, from: data) {
             // 兼容旧的单配置格式
             configs = [old]
@@ -265,9 +269,32 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func removeActive() {
         guard let id = activeID else { return }
+        remove(id)
+    }
+
+    /// 按 id 删除配置。
+    /// 删掉的正是当前在用的那条时，要把它的配置从隧道里摘掉并下发，
+    /// 否则扩展还在用一份已经从界面消失的配置。
+    func remove(_ id: UUID) {
+        guard let doomed = configs.first(where: { $0.id == id }) else { return }
+        log("删除配置: \(doomed.displayName)")
+        let wasActive = (activeID == id)
         configs.removeAll { $0.id == id }
-        activeID = configs.first?.id
-        persist()
+        if wasActive {
+            activeID = configs.first?.id
+            persist()
+            if let c = activeConfig, c.valid {
+                configureAndStart()
+            } else {
+                MergedTunnel.shared.set("ts", enabled: false)
+                MergedVPN.shared.applyFeaturesLive()
+                active = false
+                statusText = "未启用"
+                clearRuntime()
+            }
+        } else {
+            persist()
+        }
     }
 
     // MARK: - 连接
