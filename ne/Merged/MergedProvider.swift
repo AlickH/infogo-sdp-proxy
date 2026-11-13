@@ -237,30 +237,40 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
 
-        // 摊平三份配置
+        // 摊平三份配置（同 kind 的多个节点共用该 kind 的配置）
         var built: [String: [String: Any]] = [:]
         for name in ["sdp", "wg", "ts"] {
             built[name] = (cfg[name] as? [String: Any]) ?? [:]
         }
         let configs = built
 
-        let wanted = Set(features)
+        // 按节点列表决定要哪些引擎，与冷启动的 buildEngines 保持同一套语义。
+        // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
+        // 否则热更新会漏掉第二个同类型节点。
+        let nodeSpecs = Self.resolveNodes(features: features,
+                                          nodes: (cfg["nodes"] as? [[String: Any]]) ?? [])
+        let wanted = Set(nodeSpecs.map(\.id))
         let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
 
         // 只新建「新增的」引擎；已有的继续用，不打断它们的会话
         var next: [TunnelEngine] = []
         var toStart: [(TunnelEngine, [String: Any])] = []
-        for name in ["sdp", "wg", "ts"] where wanted.contains(name) {
-            if let existing = current[name] {
-                existing.prepare(config: configs[name] ?? [:])
+        var kindCount: [String: Int] = [:]
+        for spec in nodeSpecs {
+            let index = kindCount[spec.kind, default: 0]
+            kindCount[spec.kind] = index + 1
+            let kindConfig = configs[spec.kind] ?? [:]
+            if let existing = current[spec.id] {
+                existing.prepare(config: kindConfig)
                 next.append(existing)
             } else {
-                guard let built = makeEngine(name: name) else { continue }
-                built.prepare(config: configs[name] ?? [:])
+                guard let built = makeEngine(id: spec.id, kind: spec.kind, index: index) else { continue }
+                built.prepare(config: kindConfig)
                 next.append(built)
-                toStart.append((built, configs[name] ?? [:]))
+                toStart.append((built, kindConfig))
             }
         }
+        _ = wanted
         guard !next.isEmpty else {
             completion("error:no-engine")
             return
@@ -388,13 +398,37 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func makeEngine(name: String) -> TunnelEngine? {
-        switch name {
-        case "sdp": return SDPEngine()
-        case "wg": return WGEngine()
-        case "ts": return TSEngine(packetFlow: packetFlow)
-        default: return nil
+    /// 按节点规格创建引擎。index 是该 kind 内的序号：
+    /// 0 用默认句柄（与旧行为一致），之后每个各分配一个新句柄。
+    private func makeEngine(id: String, kind: String, index: Int) -> TunnelEngine? {
+        switch kind {
+        case "sdp":
+            return index == 0 ? SDPEngine() : nil   // hev 只能跑一份
+        case "wg":
+            let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
+            return WGEngine(name: id, handle: handle)
+        case "ts":
+            let handle = index == 0 ? 0 : TsbridgeNewDevice()
+            return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
+        default:
+            return nil
         }
+    }
+
+    /// 把 features / nodes 归一化成节点规格列表。
+    /// 冷启动与热更新共用，保证两条路径行为一致。
+    private static func resolveNodes(features: Set<String>,
+                                     nodes: [[String: Any]]) -> [(id: String, kind: String)] {
+        var out: [(id: String, kind: String)] = []
+        for item in nodes {
+            let id = (item["id"] as? String) ?? ""
+            let kind = (item["kind"] as? String) ?? ""
+            let enabled = (item["enabled"] as? Bool) ?? true
+            guard enabled, !id.isEmpty, !kind.isEmpty else { continue }
+            out.append((id, kind))
+        }
+        if out.isEmpty { for f in features.sorted() { out.append((f, f)) } }
+        return out
     }
 
     /// 把引擎产出的包写回内核（与 PacketDispatcher 内的回调同一逻辑）
@@ -480,38 +514,14 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 现有配置无需迁移。
     private func buildEngines(features: Set<String>,
                               nodes: [[String: Any]]) -> [TunnelEngine] {
-        // 解析节点；老配置没有 nodes 时按 features 合成
-        var effective: [(id: String, kind: String)] = []
-        for item in nodes {
-            let id = (item["id"] as? String) ?? ""
-            let kind = (item["kind"] as? String) ?? ""
-            let enabled = (item["enabled"] as? Bool) ?? true
-            guard enabled, !id.isEmpty, !kind.isEmpty else { continue }
-            effective.append((id, kind))
-        }
-        if effective.isEmpty {
-            for f in features.sorted() { effective.append((f, f)) }
-        }
-
-        // 同一 kind 的第一个节点用句柄 0（保持与旧行为完全一致），
-        // 后续同类型节点各分配一个新句柄。
+        let specs = Self.resolveNodes(features: features, nodes: nodes)
         var kindCount: [String: Int] = [:]
         var list: [TunnelEngine] = []
-        for node in effective {
-            let index = kindCount[node.kind, default: 0]
-            kindCount[node.kind] = index + 1
-            switch node.kind {
-            case "sdp":
-                // SDP 是单一引擎：hev 只能跑一份，多节点无意义
-                if index == 0 { list.append(SDPEngine()) }
-            case "wg":
-                let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
-                list.append(WGEngine(name: node.id, handle: handle))
-            case "ts":
-                let handle = index == 0 ? 0 : TsbridgeNewDevice()
-                list.append(TSEngine(name: node.id, handle: handle, packetFlow: packetFlow))
-            default:
-                break
+        for spec in specs {
+            let index = kindCount[spec.kind, default: 0]
+            kindCount[spec.kind] = index + 1
+            if let e = makeEngine(id: spec.id, kind: spec.kind, index: index) {
+                list.append(e)
             }
         }
         return list

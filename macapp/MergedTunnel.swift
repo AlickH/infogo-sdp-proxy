@@ -66,6 +66,7 @@ final class MergedTunnel: @unchecked Sendable {
     private func providerConfigurationLocked() -> [String: Any] {
         var out: [String: Any] = ["features": _features.sorted()]
         for (k, v) in _configs { out[k] = v }
+        out["nodes"] = _nodes.map { ["id": $0.id, "kind": $0.kind, "enabled": $0.enabled] }
         return out
     }
 
@@ -164,6 +165,9 @@ final class MergedTunnel: @unchecked Sendable {
             // 完整规则（按顺序生效）。有它时扩展优先用规则引擎，
             // directRoutes 退化为简写形式。
             "rules": _rules,
+            // 节点列表：扩展据此为每个节点创建独立的引擎实例，
+            // 同一 kind 可以有多个（多节点并行）。
+            "nodes": _nodes.map { ["id": $0.id, "kind": $0.kind, "enabled": $0.enabled] },
         ]
     }
 
