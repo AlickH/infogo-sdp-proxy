@@ -285,11 +285,11 @@ final class PacketDispatcher {
             // 直连的域名必须拿真实 IP：假 IP 只对「用户态重建连接」的
             // 出口可行，DIRECT 的回程由内核直接收发、我们改不到源地址，
             // 应用会因回包来源不符而 RST。
-            proxy.shouldProxy = { [weak self] domain, port in
-                guard let self else { return false }
+            proxy.decide = { [weak self] domain, port in
+                guard let self else { return .pass }
                 // skip-proxy 优先：它是显式的「永远直连」清单
-                if self.isSkipped(domain) { return false }
-                return self.decideProxy(domain: domain, port: port)
+                if self.isSkipped(domain) { return .pass }
+                return self.decideDNS(domain: domain, port: port)
             }
             // 熔断：上游连续失败时把 DNS 退回系统设置，让用户至少能上网。
             //
@@ -454,10 +454,10 @@ final class PacketDispatcher {
     /// 用假 IP 段里一个「代表地址」当目的地址交给规则引擎——域名规则
     /// 只看 domain 字段，IP 规则不会命中 198.18.x.x（没有用户会这么配），
     /// 因此结果等价于「按域名判定」。
-    private func decideProxy(domain: String, port: UInt16?) -> Bool {
+    private func decideDNS(domain: String, port: UInt16?) -> DnsProxy.Decision {
         guard let rules = lock.withLock({ ruleEngine }) else {
             Diag.log("dns", "判定 \(domain)：无规则引擎 → 直连")
-            return false
+            return .pass
         }
         // 用假 IP 段里的一个代表地址作为目的地址探测：域名规则只看
         // domain 字段，IP 规则不会命中 198.18.x.x（没有用户会这么配），
@@ -473,13 +473,18 @@ final class PacketDispatcher {
         Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
         case .tunnel:
-            return true
-        case .direct, .reject:
-            // REJECT 也不给假 IP：返回真实地址，由数据面按 IP 拦。
-            // 给它假 IP 只会建立一条到假地址的连接，徒增混乱。
-            return false
+            return .proxy
+        case .reject:
+            // 拦截：回 0.0.0.0，应用立刻连不上。
+            // 给真实 IP 再在数据面拦是补救，连接已经建立起来了。
+            return .reject
+        case .direct:
+            // 直连：返回真实地址，完全不进隧道。
+            // 给假 IP 会因回程改不到源地址而 RST（DIRECT 的回程由内核
+            // 直接收发，不经过我们）。
+            return .pass
         case nil:
-            return false
+            return .pass
         }
     }
 
@@ -730,7 +735,14 @@ final class PacketDispatcher {
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
                 switch outbound {
                 case .reject:
-                    // 丢弃即可。回 RST 需要篡改 TCP 状态机，留待后续。
+                    // 回 RST / ICMP 而不是静默丢弃。
+                    //
+                    // 只丢包时客户端会一直重试到自己超时（十几秒），
+                    // 界面卡着不动、用户以为死机。明确的拒绝能立刻断开，
+                    // 与「目标不可达」的行为一致。
+                    if let reply = RejectResponder.response(for: outgoing) {
+                        self.writeToFlow(reply)
+                    }
                     continue
                 case .direct:
                     // 直连 = 写回 flow，由内核按路由表交给物理网卡。

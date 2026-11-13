@@ -143,7 +143,17 @@ final class DnsProxy {
     /// 出口可行（SDP / TS / WG）。DIRECT 的回程由内核直接收发，我们
     /// 改不到源地址，应用会因为「回包来源与自己连的地址不符」而 RST。
     /// 所以直连的域名必须返回真实 IP，让它根本不进隧道。
-    var shouldProxy: ((_ domain: String, _ port: UInt16?) -> Bool)?
+    /// DNS 阶段的处置决定
+    enum Decision {
+        /// 分配假 IP，走隧道
+        case proxy
+        /// 返回 0.0.0.0，应用直接连不上
+        case reject
+        /// 返回真实 IP，由数据面按 IP 规则处理
+        case pass
+    }
+
+    var decide: ((_ domain: String, _ port: UInt16?) -> Decision)?
 
     /// 连续失败次数达到这个值就熔断。
     /// 取值偏小：宁可误熔断（退回系统 DNS，用户还能上网），
@@ -200,7 +210,13 @@ final class DnsProxy {
         // 是否伪造还要看规则：直连的域名返回真实 IP，让它完全不进隧道。
         // 端口在 DNS 阶段拿不到（DNS 不携带端口），按 nil 判定——规则里
         // 带 PORT 条件的会被跳过，由分类器在数据面再判一次。
-        let wantsFake = (qtype == 1) && (shouldProxy?(domain, nil) ?? false)
+        // 三态决策：走隧道（分配假 IP）、拦截（回 0.0.0.0）、放行（真实 IP）。
+        //
+        // 拦截必须在 DNS 层做：如果把真实 IP 交给应用，数据面再按 IP 拦
+        // 就已经晚了一步——连接会先建立起来，回 RST 只能算补救。直接给
+        // 0.0.0.0 让应用连不上，是最干脆的拒绝。
+        let decision = decide?(domain, nil) ?? .pass
+        let wantsFake = (qtype == 1) && (decision == .proxy)
 
         // 单次查询的硬超时。
         //
@@ -231,6 +247,13 @@ final class DnsProxy {
                 return
             }
             self.noteResult(success: true, domain: domain)
+            if decision == .reject {
+                if let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
+                    Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
+                    completion(null)
+                    return
+                }
+            }
             let answers = DnsMessage.parseAnswers(response)
             let realIPs = answers.map(\.ip)
             if !realIPs.isEmpty {
