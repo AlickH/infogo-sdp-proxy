@@ -14,7 +14,16 @@ import Darwin
 ///   deliver(packet) → 加 4 字节 AF 头 → bridgeFD → hev
 ///   hev → bridgeFD → 去掉 AF 头 → 修正校验和 → onOutbound 回调
 final class SDPEngine: TunnelEngine, @unchecked Sendable {
-    let name = "sdp"
+    /// 引擎名 = 配置文件里该代理的 name。规则引用的就是这个名字。
+    ///
+    /// 不能写死 "sdp"：配置里可以叫 SDP / 公司代理 / 任何名字，
+    /// 写死会让 `configs[engine.name]` 查不到自己的配置——实测表现是
+    /// SDP 的 112 条企业网段全部丢失，一个包都不进隧道。
+    let name: String
+
+    init(name: String = "sdp") {
+        self.name = name
+    }
 
     private(set) var routes: [String] = []
     private(set) var excludeRoutes: [String] = []

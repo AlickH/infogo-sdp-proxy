@@ -78,7 +78,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         var configs: [String: [String: Any]] = [:]
         for spec in nodeSpecs { configs[spec.id] = spec.config }
         for engine in engineList {
-            engine.prepare(config: configs[engine.name] ?? [:])
+            let c = configs[engine.name] ?? [:]
+            Diag.log("merged", "引擎 \(engine.name) 配置键: \(c.keys.sorted().joined(separator: ","))")
+            engine.prepare(config: c)
         }
         Diag.log("merged", "路由规划 " +
                  engineList.map { "\($0.name)=\($0.routes.count)/排除\($0.excludeRoutes.count)" }
@@ -384,7 +386,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
             Diag.log("rule", "配置里的代理: \(names)")
         }
-        return RuleEngine.build(ruleLines: profile.rules, resolvePolicy: resolve)
+        return RuleEngine.build(ruleLines: profile.rules, engines: engines, resolvePolicy: resolve)
     }
 
     /// 读 App Group 容器里的 profile.yaml。
@@ -440,7 +442,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     private func makeEngine(id: String, kind: String, index: Int) -> TunnelEngine? {
         switch kind {
         case "sdp":
-            return index == 0 ? SDPEngine() : nil   // hev 只能跑一份
+            return index == 0 ? SDPEngine(name: id) : nil   // hev 只能跑一份
         case "wg":
             let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
             return WGEngine(name: id, handle: handle)
@@ -470,10 +472,11 @@ final class MergedProvider: NEPacketTunnelProvider {
     private static func resolveNodes(profile: Profile, cfg: [String: Any]) -> [NodeSpec] {
         var out: [NodeSpec] = []
         for proxy in profile.proxies {
-            let kind = proxy.type.lowercased()
-            // 只支持这三种；未识别的类型显式跳过并记录，
-            // 不静默当成某种默认类型
-            guard ["sdp", "wireguard", "tailscale"].contains(kind) else {
+            // 配置文件用的是 Clash 的类型名（wireguard / tailscale），
+            // 内部引擎按短名注册（wg / ts）。这一步转换不能省——
+            // 少了它引擎匹配不上，表现是「配了三个代理只建出一个」。
+            let kind = Self.engineKind(forType: proxy.type)
+            guard let kind else {
                 Diag.log("merged", "跳过不支持的代理类型「\(proxy.type)」: \(proxy.name)")
                 continue
             }
@@ -486,7 +489,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 往配置文件里抄 112 条企业网段。
             var config = Self.engineConfig(kind: kind, fields: proxy.fields)
             // 运行时配置按「kind 名」和「代理名」两个键找，取先命中的
-            for key in [proxy.name, kind] {
+            for key in [proxy.name, kind, proxy.type.lowercased()] {
                 if let runtime = cfg[key] as? [String: Any] {
                     for (k, v) in runtime { config[k] = v }
                     break
@@ -494,7 +497,21 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             out.append(NodeSpec(id: proxy.name, kind: kind, config: config))
         }
+        Diag.log("merged", "节点规格: " + out.map { "\($0.id)/\($0.kind)" }.joined(separator: " "))
         return out
+    }
+
+    /// Clash 的类型名 → 内部引擎 kind。
+    ///
+    /// 对外的配置文件跟 Clash 一致（wireguard / tailscale），内部引擎
+    /// 按短名区分（wg / ts）。映射表集中在这里，加新类型只改这一处。
+    private static func engineKind(forType type: String) -> String? {
+        switch type.lowercased() {
+        case "sdp": return "sdp"
+        case "wireguard", "wg": return "wg"
+        case "tailscale", "ts": return "ts"
+        default: return nil
+        }
     }
 
     /// 把 YAML 里的人类写法转成引擎期望的类型。
@@ -516,7 +533,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         var out: [String: Any] = [:]
         switch kind {
-        case "wireguard":
+        case "wg":
             if let v = fields["privateKey"] { out["privateKey"] = v }
             if let v = fields["peerPublicKey"] { out["peerPublicKey"] = v }
             if let v = fields["endpoint"] { out["endpoint"] = v }
@@ -525,7 +542,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("keepalive") { out["persistentKeepalive"] = v }
-        case "tailscale":
+        case "ts":
             if let v = fields["controlURL"] { out["controlURL"] = v }
             if let v = fields["hostname"] { out["hostname"] = v }
             if let v = fields["authKey"] { out["authKey"] = v }

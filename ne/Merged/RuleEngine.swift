@@ -139,6 +139,7 @@ final class RuleEngine {
     ///
     /// 规则按书写顺序生效，首条命中即决定出站。`MATCH` 是兜底。
     static func build(ruleLines: [String],
+                      engines: [TunnelEngine],
                       resolvePolicy: (String) -> Outbound?) -> RuleEngine? {
         var rules: [RoutingRule] = []
         var finalRule: RoutingRule?
@@ -189,10 +190,26 @@ final class RuleEngine {
             rules.append(rule)
         }
 
-        guard !rules.isEmpty || finalRule != nil else { return nil }
-        let all = rules + (finalRule.map { [$0] } ?? [])
-        Diag.log("rule", "规则 \(all.count) 条: " +
-                 all.map(\.source).joined(separator: " | "))
+        // 引擎自带路由排在用户规则之后、MATCH 之前。
+        //
+        // 它们的含义是「这条隧道负责哪些网段」（SDP 的企业内网、WG 的
+        // allowedIPs、TS 的 CGNAT 段）。少了这一段，那 112 条企业网段
+        // 就完全没人认领——包会一路落到 MATCH 被判直连，隧道等于白连。
+        var engineRules: [RoutingRule] = []
+        for engine in engines {
+            for cidr in engine.routes {
+                guard let prefix = IPPrefix(cidr: cidr) else { continue }
+                engineRules.append(RoutingRule(match: .ipCIDR(prefix),
+                                               outbound: .tunnel(engine),
+                                               source: "\(engine.name):\(cidr)"))
+            }
+        }
+
+        let all = rules + engineRules + (finalRule.map { [$0] } ?? [])
+        guard !all.isEmpty else { return nil }
+        Diag.log("rule", "规则 \(all.count) 条（用户 \(rules.count) / 引擎 \(engineRules.count)）: " +
+                 all.prefix(12).map(\.source).joined(separator: " | ")
+                 + (all.count > 12 ? " …" : ""))
         return RuleEngine(rules: all, defaultOutbound: nil)
     }
 
