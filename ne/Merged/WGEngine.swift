@@ -8,7 +8,16 @@ import Tsbridge
 /// 和 `packetFlow` 的持有——这两件事在合并后由 `PacketDispatcher` 统一负责，
 /// 这里只保留「吃裸包 / 吐裸包」。
 final class WGEngine: TunnelEngine {
-    let name = "wg"
+    /// 引擎名。默认 "wg"（单节点行为不变）；多节点时由节点 id 决定，
+    /// 规则里就可用该名字指名这条隧道。
+    let name: String
+    /// Go 侧实例句柄。0 = 默认实例，与旧的无参 API 行为一致。
+    private let handle: Int32
+
+    init(name: String = "wg", handle: Int32 = 0) {
+        self.name = name
+        self.handle = handle
+    }
 
     private(set) var routes: [String] = []
     /// WireGuard 自己的内网地址（协议层面必须，用于对端回包匹配），
@@ -81,7 +90,7 @@ final class WGEngine: TunnelEngine {
         if keepalive > 0 { uapi += "persistent_keepalive_interval=\(keepalive)\n" }
 
         var startErr: NSError?
-        guard TsbridgeWgStart(uapi, &startErr) else {
+        guard TsbridgeWgStartOn(handle, uapi, &startErr) else {
             completion(startErr ?? WGEngineError.invalidConfig)
             return
         }
@@ -102,7 +111,7 @@ final class WGEngine: TunnelEngine {
             Diag.log("wg", "读循环开始运行")
             var got = 0
             while !self.stopped {
-                guard let pkt = TsbridgeWgReadOutboundPacket() else {
+                guard let pkt = TsbridgeWgReadOutboundPacketOn(handle) else {
                     if self.stopped { break }
                     Diag.log("wg", "readOutbound 返回 nil（未停止），继续等待")
                     Thread.sleep(forTimeInterval: 0.02)
@@ -128,7 +137,7 @@ final class WGEngine: TunnelEngine {
     /// `last_handshake_time_sec=0` 说明握手从未成功；`rx_bytes` 一直是 0
     /// 说明对端的加密包一个都没收到（多半是 endpoint 的出向/回向被路由劫走）。
     func logStatus(_ reason: String) {
-        let uapi = TsbridgeWgStatus()
+        let uapi = TsbridgeWgStatusOn(handle)
         guard !uapi.isEmpty else {
             Diag.log("wg", "status(\(reason)) 设备未启动")
             return
@@ -178,14 +187,14 @@ final class WGEngine: TunnelEngine {
     func stop() {
         stopped = true
         var err: NSError?
-        if !TsbridgeWgStop(&err) {
+        if !TsbridgeWgStopOn(handle, &err) {
             Diag.log("wg", "stop 失败: \(err?.localizedDescription ?? "unknown")")
         }
     }
 
     func deliver(_ packet: Data) {
         var err: NSError?
-        let ok = TsbridgeWgDeliverInboundPacket(packet, &err)
+        let ok = TsbridgeWgDeliverInboundPacketOn(handle, packet, &err)
         // 计数器只在需要打日志时才递增并取锁。
         // 原来每个包都要 lock/unlock 一次，纯粹为了算一个日志序号——
         // 大流量下这是白白付出的同步开销。
