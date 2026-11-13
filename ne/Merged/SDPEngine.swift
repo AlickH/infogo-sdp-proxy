@@ -38,6 +38,32 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
     }
     private var store = RuleStore()
 
+    /// 目标地址 → 域名提示。
+    ///
+    /// 假 IP 方案下，应用发的包只有假 IP；分类器反查出域名后改写成真实
+    /// IP 才交给引擎，域名就此丢掉。而 resid 规则是按域名写的，光有 IP
+    /// 查不到（日志表现为 `no route ... resid=`）。
+    ///
+    /// 所以分类器投递时把域名一起带进来，这里按「真实IP:端口」记住，
+    /// SOCKS 层拿到连接时先查一次，查不到再退回嗅探 SNI。
+    private var domainHints: [String: String] = [:]
+    private let hintLock = NSLock()
+
+    private func noteHint(host: String, port: UInt16, domain: String?) {
+        guard let domain, !domain.isEmpty else { return }
+        hintLock.lock(); defer { hintLock.unlock() }
+        domainHints["\(host):\(port)"] = domain
+        // 简单容量控制：超过 512 条就清掉一半，避免无限增长
+        if domainHints.count > 512 {
+            for k in domainHints.keys.prefix(256) { domainHints.removeValue(forKey: k) }
+        }
+    }
+
+    private func hint(host: String, port: UInt16) -> String? {
+        hintLock.lock(); defer { hintLock.unlock() }
+        return domainHints["\(host):\(port)"]
+    }
+
     private var hevFD: Int32 = -1
     private var bridgeFD: Int32 = -1
     private var socksListener: NWListener?
@@ -172,8 +198,12 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
     }
 
     /// OS → hev：裸 IP 包前加 4 字节 AF 头后写入 socketpair
-    func deliver(_ packet: Data) {
+    func deliver(_ packet: Data, domain: String?) {
         guard running, bridgeFD >= 0 else { return }
+        if let domain, let dst = IPPrefix.destination(of: packet),
+           let port = IPPrefix.destinationPort(of: packet) {
+            noteHint(host: IPPrefix.string(dst), port: port, domain: domain)
+        }
         let version = (packet.first ?? 0) >> 4
         let af: UInt32 = version == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         var out = Data()
@@ -243,8 +273,12 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
                 peek.append(more)
                 sni = Self.parseSNI(peek) ?? Self.parseHTTPHost(peek)
             }
-            let target = sni ?? host
-            log("socks \(host):\(port) sni=\(sni ?? "-")")
+            // 优先用分类器带来的域名：假 IP 场景下 SNI 可能不含原始域名
+            // （比如应用直连 IP 时不发 SNI），但 DNS 阶段我们已经知道它
+            // 要访问谁，那个信息比嗅探可靠得多。
+            let hinted = hint(host: host, port: port)
+            let target = hinted ?? sni ?? host
+            log("socks \(host):\(port) sni=\(sni ?? "-") 域名=\(hinted ?? "-")")
 
             let resid = store.resid(host: target, port: port)
             let liveToken = SharedToken.read() ?? token

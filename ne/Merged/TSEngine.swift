@@ -111,7 +111,7 @@ final class TSEngine: TunnelEngine {
 
     func stop() { runtime.stop {} }
 
-    func deliver(_ packet: Data) {
+    func deliver(_ packet: Data, domain: String?) {
         runtime.deliver(packet)
         // 与 WG 一致：计数器不再为日志专门加锁，采样也放宽
         deliverSeq &+= 1

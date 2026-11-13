@@ -587,12 +587,12 @@ final class PacketDispatcher {
                             setKernelSource(engine.name, kernelSrc)
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
-                            engine.deliver(fixed)
+                            engine.deliver(fixed, domain: hit?.domain)
                         } else {
-                            engine.deliver(outgoing)
+                            engine.deliver(outgoing, domain: hit?.domain)
                         }
                     } else {
-                        engine.deliver(outgoing)
+                        engine.deliver(outgoing, domain: hit?.domain)
                     }
                 }
             }

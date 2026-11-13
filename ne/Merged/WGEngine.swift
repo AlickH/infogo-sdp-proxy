@@ -192,7 +192,7 @@ final class WGEngine: TunnelEngine {
         }
     }
 
-    func deliver(_ packet: Data) {
+    func deliver(_ packet: Data, domain: String?) {
         var err: NSError?
         let ok = TsbridgeWgDeliverInboundPacketOn(handle, packet, &err)
         // 计数器只在需要打日志时才递增并取锁。

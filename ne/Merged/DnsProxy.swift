@@ -21,8 +21,9 @@ final class FakeIPPool {
     /// 假 IP → (域名, 真实 IP)。真实 IP 可能为空（还没拿到上游响应）
     private var byFakeIP: [String: (domain: String, realIPs: [String], expires: Date)] = [:]
 
-    /// 下一个可用地址的第三个八位组与第四个八位组
-    private var counter: UInt32 = 0
+    /// 分配游标。用「下一个未占用」而非自增计数：扩容与回收后
+    /// 不会因为归零而把仍在用的地址分给别人。
+    private var cursor: UInt32 = 0
 
     /// 地址有效期。上游 TTL 通常更长，但假 IP 只需覆盖「应用到建连」
     /// 这段窗口；过期回收可避免表无限增长。
@@ -31,23 +32,49 @@ final class FakeIPPool {
     // MARK: - 分配
 
     /// 为域名分配（或复用）假 IP。
+    ///
+    /// 分配策略是「找第一个未被占用的地址」，而不是自增计数。
+    /// 自增计数在扩展重启后会归零，把仍在用的地址重新分给别的域名；
+    /// 此时应用侧的 DNS 缓存还记着旧映射，连过去就落到错误目标上。
     func allocate(domain: String) -> String {
         let key = domain.lowercased()
         lock.lock(); defer { lock.unlock() }
 
         if let existing = byDomain[key] { return existing }
 
-        // 0.3 ~ 0.255，避开 .0（网络地址）、.1（网关占位）、.2（DNS 自己）
-        let base: UInt32 = 0x0300   // 198.18.3.0 起，留出低位给特殊用途
-        let ipU32 = base + counter
-        counter &+= 1
-        let b2 = (ipU32 >> 8) & 0xFF
-        let b3 = ipU32 & 0xFF
-        let ip = "198.18.\(b2).\(b3)"
+        // 从 198.18.3.0 起，避开 .0（网络地址）、.1（网关占位）、
+        // .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
+        let base: UInt32 = 0x0300
+        let capacity: UInt32 = 0x10000 - base
+        var ip: String?
+        for i in 0..<capacity {
+            let idx = (cursor &+ i) % capacity
+            let ipU32 = base &+ idx
+            let candidate = "198.18.\((ipU32 >> 8) & 0xFF).\(ipU32 & 0xFF)"
+            if byFakeIP[candidate] == nil {
+                cursor = (idx &+ 1) % capacity
+                ip = candidate
+                break
+            }
+        }
+        var assigned: String
+        if let picked = ip {
+            assigned = picked
+        } else {
+            // 池满：回收最旧的一条。真实使用中几乎不可能发生
+            // （65536 个地址），但宁可有确定行为也不要返回空。
+            let oldest = byFakeIP.min { $0.value.expires < $1.value.expires }
+            if let (oldIP, entry) = oldest {
+                byFakeIP.removeValue(forKey: oldIP)
+                byDomain.removeValue(forKey: entry.domain)
+            }
+            let ipU32 = base
+            assigned = "198.18.\((ipU32 >> 8) & 0xFF).\(ipU32 & 0xFF)"
+        }
 
-        byDomain[key] = ip
-        byFakeIP[ip] = (key, [], Date().addingTimeInterval(ttl))
-        return ip
+        byDomain[key] = assigned
+        byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
+        return assigned
     }
 
     /// 记录假 IP 对应的真实 IP（拿到上游响应后调用）。

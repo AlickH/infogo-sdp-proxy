@@ -164,7 +164,12 @@ protocol TunnelEngine: AnyObject {
     func stop()
 
     /// OS → 引擎
-    func deliver(_ packet: Data)
+    ///
+    /// - Parameter domain: 该包对应的域名提示（来自假 IP 反查）。终结型
+    ///   引擎可以直接用它决定去向，不必再自己嗅探 SNI——假 IP 场景下
+    ///   包里的地址已被换掉，SNI 未必还含原始域名（curl 直连 IP 就不发
+    ///   SNI）。透传型引擎忽略此参数。
+    func deliver(_ packet: Data, domain: String?)
 
     /// 注册「引擎 → OS」的回调（只会注册一次）
     func onOutbound(_ handler: @escaping (Data) -> Void)
