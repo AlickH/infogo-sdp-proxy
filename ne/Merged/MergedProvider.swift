@@ -120,6 +120,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 原先兜底给 SDP，语义是「未命中全部交给企业网关」——只在企业
         // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
         // 全塞给只能访问内网的引擎，结果就是整机断网。
+        d.setSkipProxy(skipProxy)
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
@@ -293,6 +294,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
 
+        d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
         engines = next
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时

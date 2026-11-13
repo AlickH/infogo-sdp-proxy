@@ -31,6 +31,8 @@ final class PacketDispatcher {
     private var dnsProxy: DnsProxy?
     /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
     private var dnsUpstreams: [String] = []
+    /// 跳过代理的域名/网段（来自通用设置）。域名项用于 DNS 阶段判定。
+    private var skipProxy: [String] = []
     /// DNS 代理地址的整数形式，用于热路径比较
     private let dnsAddrU32 = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
     /// 规则未命中时的默认出站
@@ -127,6 +129,12 @@ final class PacketDispatcher {
     }
 
     /// 注入引擎外联目标的排除网段（必须在 buildSettings() 之前调用）
+    /// 注入跳过代理列表。域名项用于 DNS 阶段判定，CIDR 项用于路由排除。
+    func setSkipProxy(_ list: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        skipProxy = list
+    }
+
     func setExtraExcludes(_ cidrs: [String]) {
         lock.lock(); defer { lock.unlock() }
         extraExcludes = cidrs
@@ -160,9 +168,18 @@ final class PacketDispatcher {
         //
         // 为什么要排除：我们自己向上解析时，查询若又进了 utun 会被
         // interceptDNS 再抓一次，形成死循环（表现为「上游无响应」）。
-        let upstream = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
+        // 上游 DNS 优先级：
+        //   1. 引擎配置里的（WG/TS 声明的，用户明确指定过）
+        //   2. 系统原始 DNS（进程启动时快照的）
+        //   3. 公共 DNS 作为最后手段
+        //
+        // 必须有确定的结果：上游为空就不能接管系统 DNS，否则整机断网。
+        let declared = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
+        var upstream = declared
+        if upstream.isEmpty { upstream = SystemDNS.snapshot() }
+        if upstream.isEmpty { upstream = ["223.5.5.5", "8.8.8.8"] }
         lock.lock()
-        if !upstream.isEmpty { dnsUpstreams = upstream }
+        dnsUpstreams = upstream
         for ip in dnsUpstreams where !extraExcludes.contains(ip + "/32") {
             extraExcludes.append(ip + "/32")
         }
@@ -217,19 +234,30 @@ final class PacketDispatcher {
         // 原来直接把配置里的 DNS（如 8.8.8.8）给系统用——那条路径下
         // 我们永远看不到查询，也就无法反查域名。
         let d = NEDNSSettings(servers: [FakeIPPool.dnsAddress])
-        // **暂时不接管全部 DNS**。
-        //
-        // matchDomains 里放空字符串会让所有查询走我们（Apple 文档：
+        // 空字符串 = 默认域名，所有查询先走我们（Apple 文档 matchDomains:
         // "If matchDomains contains the empty string it becomes the
-        // default domain"）。但只有「假 IP 的流量能正确转发出去」时
-        // 才允许切换到那个状态——否则数据面没通、系统 DNS 又被我们
-        // 独占，整机断网。实测就是如此。
+        // default domain"）。这是建立「域名 ↔ 假 IP」映射的前提。
         //
-        // 等假 IP 反查 + 地址还原 + 各引擎转发全部验证通过后，再打开：
-        //   domains.append("")
-        let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
-        if !domains.isEmpty { d.matchDomains = domains }
-        settings.dnsSettings = d
+        // 安全性由两道闸保证，缺一不可：
+        //   1. decideProxy —— 只有确定要走隧道的域名才分配假 IP；
+        //      直连的域名返回真实地址，完全不进隧道（DIRECT 的回程由
+        //      内核直接收发，我们改不到源地址，给假 IP 必然 RST）。
+        //   2. 兜底为 DIRECT —— 规则没命中时放行，而不是塞给某个引擎。
+        //
+        // 早期版本缺这两道闸就接管全部 DNS，导致整机断网，教训记在此处。
+        // **只有确认代理能工作才接管 DNS**。
+        //
+        // 上游为空时绝不接管：系统会把所有查询发到这个地址，而没人应答
+        // → 整机解析失败、彻底断网。这是必须前置检查的条件，不是事后
+        // 兜底（事后已经没有救回来的机会）。
+        if dnsUpstreams.isEmpty {
+            Diag.log("dns", "无上游 DNS，保持系统 DNS 不变（不接管）")
+        } else {
+            var domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
+            domains.append("")
+            d.matchDomains = domains
+            settings.dnsSettings = d
+        }
 
         settings.mtu = NSNumber(value: list.map(\.mtu).max() ?? 1280)
         return settings
@@ -246,7 +274,19 @@ final class PacketDispatcher {
             return
         }
         if dnsProxy == nil {
-            dnsProxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
+            let proxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
+            // 判定这个域名要不要走隧道。判 true 才给它分配假 IP。
+            //
+            // 直连的域名必须拿真实 IP：假 IP 只对「用户态重建连接」的
+            // 出口可行，DIRECT 的回程由内核直接收发、我们改不到源地址，
+            // 应用会因回包来源不符而 RST。
+            proxy.shouldProxy = { [weak self] domain, port in
+                guard let self else { return false }
+                // skip-proxy 优先：它是显式的「永远直连」清单
+                if self.isSkipped(domain) { return false }
+                return self.decideProxy(domain: domain, port: port)
+            }
+            dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
             // 并且反查能拿回来。系统 DNS 未接管时，这是唯一能验证链路的路径。
@@ -348,6 +388,52 @@ final class PacketDispatcher {
         running = false
         let list = lock.withLock { engines }
         for e in list { e.stop() }
+    }
+
+    /// 域名是否命中 skip-proxy 列表。
+    /// 列表项可以是精确域名、后缀（`.corp`）或 CIDR（对域名查询不适用）。
+    private func isSkipped(_ domain: String) -> Bool {
+        let host = domain.lowercased()
+        lock.lock()
+        let list = skipProxy
+        lock.unlock()
+        for entry in list {
+            // 只按域名判断：CIDR 项留给数据面的路由排除处理
+            if entry.contains("/") { continue }
+            let e = entry.lowercased()
+            if e.hasPrefix(".") {
+                if host.hasSuffix(e) { return true }
+            } else if host == e || host.hasSuffix("." + e) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 规则判定：这个域名该不该走隧道。
+    ///
+    /// 用假 IP 段里一个「代表地址」当目的地址交给规则引擎——域名规则
+    /// 只看 domain 字段，IP 规则不会命中 198.18.x.x（没有用户会这么配），
+    /// 因此结果等价于「按域名判定」。
+    private func decideProxy(domain: String, port: UInt16?) -> Bool {
+        guard let rules = lock.withLock({ ruleEngine }) else {
+            Diag.log("dns", "判定 \(domain)：无规则引擎 → 直连")
+            return false
+        }
+        let probe = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
+        let ctx = MatchContext(destination: probe, port: port, domain: domain)
+        let result = rules.outbound(for: ctx)
+        Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中") ")
+        switch result {
+        case .tunnel:
+            return true
+        case .direct, .reject:
+            // REJECT 也不给它假 IP：直接返回真实地址，由数据面按 IP 拦。
+            // 给它假 IP 反而会建立一条到假地址的连接。
+            return false
+        case nil:
+            return false
+        }
     }
 
     /// 构造一个 A 查询报文（仅测试用）

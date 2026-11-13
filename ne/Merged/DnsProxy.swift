@@ -137,6 +137,14 @@ final class DnsProxy {
     private var upstreams: [String]
     private let queue = DispatchQueue(label: "dns.proxy", qos: .userInitiated)
 
+    /// 判定「这个域名该不该走隧道」。返回 true 才分配假 IP。
+    ///
+    /// 为什么必须在 DNS 阶段判定：假 IP 只对「在用户态重建连接」的
+    /// 出口可行（SDP / TS / WG）。DIRECT 的回程由内核直接收发，我们
+    /// 改不到源地址，应用会因为「回包来源与自己连的地址不符」而 RST。
+    /// 所以直连的域名必须返回真实 IP，让它根本不进隧道。
+    var shouldProxy: ((_ domain: String, _ port: UInt16?) -> Bool)?
+
     init(pool: FakeIPPool, upstreams: [String]) {
         self.pool = pool
         self.upstreams = upstreams
@@ -155,7 +163,11 @@ final class DnsProxy {
 
         // 只伪造 A 记录。AAAA 原样转发：伪造 IPv6 会让应用优先走 v6，
         // 而假 IP 池只有 v4，等于绕过规则。
-        let wantsFake = (qtype == 1)
+        //
+        // 是否伪造还要看规则：直连的域名返回真实 IP，让它完全不进隧道。
+        // 端口在 DNS 阶段拿不到（DNS 不携带端口），按 nil 判定——规则里
+        // 带 PORT 条件的会被跳过，由分类器在数据面再判一次。
+        let wantsFake = (qtype == 1) && (shouldProxy?(domain, nil) ?? false)
 
         queue.async { [weak self] in
             guard let self else { return }
