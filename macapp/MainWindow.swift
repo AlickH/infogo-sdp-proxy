@@ -63,6 +63,9 @@ struct MainWindowView: View {
     @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     @State private var showRuleEditor = false
+    /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
+    /// 由系统渲染搜索框，页面本身不再自己画。
+    @State private var logSearch = ""
     /// 节点添加面板
     @State private var showNodeSheet = false
     @State private var newNodeID = ""
@@ -92,24 +95,40 @@ struct MainWindowView: View {
             // 概览页需要撑满可视高度（开关居中、卡片贴底），其余页面自然高度。
             // 外层 GeometryReader 拿到的就是内容区真实可视尺寸，比估算屏幕高度可靠。
             GeometryReader { outer in
-                ScrollView {
-                    Group {
-                        if selection == .overview {
-                            OverviewPane(model: model)
-                                .frame(width: outer.size.width - 48,
-                                       height: outer.size.height - 32)
-                        } else {
+                Group {
+                    if selection == .overview {
+                        // 概览页自己撑满，开关居中、卡片贴底
+                        OverviewPane(model: model)
+                            .frame(width: outer.size.width - 48,
+                                   height: outer.size.height - 32)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
+                    } else if selection == .logs {
+                        // 日志页自己管滚动：套在外层 ScrollView 里的话，
+                        // 日志框会跟着页面一起滚，筛选栏与搜索框也会被推走。
+                        LogsPane(model: model, search: $logSearch)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 16)
+                    } else {
+                        ScrollView {
                             detail
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 16)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 16)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
             .toolbarTitleDisplayMode(.inlineLarge)
+            // 系统搜索组件：放在标题行右侧，⌘F 也能呼出
+            .searchable(
+                text: $logSearch,
+                placement: .toolbar,
+                prompt: "搜索日志"
+            )
             .toolbar { toolbarContent }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
@@ -231,7 +250,8 @@ struct MainWindowView: View {
         switch selection {
         case .overview: OverviewPane(model: model)
         case .rules: RulesPane(model: model, showEditor: $showRuleEditor)
-        case .logs: LogsPane(model: model)
+        // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
+        case .logs: EmptyView()
         case .policy: PolicyPane(model: model,
                                  showSheet: $showNodeSheet,
                                  newNodeID: $newNodeID)

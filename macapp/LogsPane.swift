@@ -8,7 +8,8 @@ struct LogsPane: View {
 
     /// 选中的来源；空集表示全部
     @State private var selectedSources: Set<String> = []
-    @State private var search = ""
+    /// 搜索词由标题栏的系统搜索组件驱动
+    @Binding var search: String
     @State private var autoScroll = true
 
     /// 过滤后的整段文本（缓存）。
@@ -149,26 +150,6 @@ struct LogsPane: View {
                 }
                 .buttonStyle(.borderless).help("刷新")
             }
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 10)).foregroundColor(.secondary)
-                TextField("搜索日志（内容 / tag / 来源）", text: $search)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                if !search.isEmpty {
-                    Button {
-                        search = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10)).foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .padding(.horizontal, 8).padding(.vertical, 5)
-            .background(Color.secondary.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
         }
     }
 
