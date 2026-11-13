@@ -6,8 +6,6 @@ import AppKit
 /// SDP 页：复用 menubar 面板里的登录流程（二维码 / 认证中 / 掉线 / 已登录）
 struct SDPPane: View {
     @ObservedObject var model: AppModel
-    /// 资源列表的展开状态由主窗口标题栏的按钮控制
-    @Binding var showResources: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -30,35 +28,29 @@ struct SDPPane: View {
 
             loginFlow
 
-            if showResources && !model.resources.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("可用资源 \(model.resources.count)")
-                    Card {
-                        VStack(spacing: 0) {
-                            ForEach(model.resources) { r in
-                                HStack(spacing: 10) {
-                                    Text(r.domain)
-                                        .font(.system(size: 11, design: .monospaced))
-                                    Spacer()
-                                    Text(r.ports.isEmpty ? "全部端口" : r.ports)
-                                        .font(.system(size: 10)).foregroundColor(.secondary)
-                                    Text("resid \(r.resid)")
-                                        .font(.system(size: 10)).foregroundColor(.secondary)
-                                        .frame(width: 72, alignment: .trailing)
-                                }
-                                .padding(.vertical, 5)
-                                if r.id != model.resources.last?.id { Divider() }
+            if !model.resources.isEmpty {
+                SectionBlock(title: "可用资源 \(model.resources.count)") {
+                    VStack(spacing: 0) {
+                        ForEach(model.resources) { r in
+                            HStack(spacing: 10) {
+                                Text(r.domain)
+                                    .font(.system(size: 11, design: .monospaced))
+                                Spacer()
+                                Text(r.ports.isEmpty ? "全部端口" : r.ports)
+                                    .font(.system(size: 10)).foregroundColor(.secondary)
+                                Text("resid \(r.resid)")
+                                    .font(.system(size: 10)).foregroundColor(.secondary)
+                                    .frame(width: 72, alignment: .trailing)
                             }
+                            .padding(.vertical, 5)
+                            if r.id != model.resources.last?.id { Divider() }
                         }
                     }
                 }
             }
 
-            if !model.logsText.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("日志")
-                    LogBox(text: model.logsText)
-                }
+            SectionBlock(title: "日志") {
+                LogBox(text: model.logsText)
             }
         }
     }
@@ -198,20 +190,16 @@ struct WireGuardPane: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("配置")
-
-                Card {
-                    if model.wgConfigs.isEmpty {
-                        Text("暂无配置")
-                            .font(.system(size: 11)).foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(model.wgConfigs) { c in
-                                wgRow(c)
-                                if c.id != model.wgConfigs.last?.id { Divider() }
-                            }
+            SectionBlock(title: "配置") {
+                if model.wgConfigs.isEmpty {
+                    Text("暂无配置")
+                        .font(.system(size: 11)).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(model.wgConfigs) { c in
+                            wgRow(c)
+                            if c.id != model.wgConfigs.last?.id { Divider() }
                         }
                     }
                 }
@@ -222,11 +210,8 @@ struct WireGuardPane: View {
                     .font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
             }
 
-            if !model.wgLogsText.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("日志")
-                    LogBox(text: model.wgLogsText)
-                }
+            SectionBlock(title: "日志") {
+                LogBox(text: model.wgLogsText)
             }
         }
         .sheet(isPresented: $showSheet) {
@@ -238,35 +223,42 @@ struct WireGuardPane: View {
         }
     }
 
+    /// 配置行：只展示高级配置信息，不提供编辑/删除
     private func wgRow(_ c: WGConfig) -> some View {
         let selected = c.id == model.wgActiveID
-        return HStack(spacing: 8) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 12))
-                .foregroundColor(selected ? .accentColor : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(c.displayName).font(.system(size: 12))
-                if !c.endpoint.isEmpty {
-                    Text(c.endpoint)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12))
+                    .foregroundColor(selected ? .accentColor : .secondary)
+                Text(c.displayName).font(.system(size: 12, weight: .medium))
+                Spacer()
             }
-            Spacer()
-            Button("编辑") {
-                model.editWGDraft(c.id)
-                showSheet = true
+            VStack(alignment: .leading, spacing: 3) {
+                if !c.endpoint.isEmpty { infoLine("对端", c.endpoint) }
+                if !c.address.isEmpty { infoLine("内网地址", c.address) }
+                if !c.allowedIPs.isEmpty { infoLine("允许网段", c.allowedIPs) }
+                if !c.dns.isEmpty { infoLine("DNS", c.dns) }
+                if !c.mtu.isEmpty { infoLine("MTU", c.mtu) }
             }
-            .buttonStyle(.link).font(.system(size: 11))
-            Button("删除") {
-                model.selectWG(c.id)
-                model.deleteActiveWG()
-            }
-            .buttonStyle(.link).font(.system(size: 11))
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture { model.selectWG(c.id) }
+    }
+
+    private func infoLine(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(k)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .frame(width: 64, alignment: .leading)
+            Text(v)
+                .font(.system(size: 10, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
     }
 
     /// 导入 .conf：页面右上角和页内都调用它
@@ -338,32 +330,26 @@ struct TailscalePane: View {
             }
 
             if !model.tsPeers.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("节点 \(model.tsPeers.count)")
-                    Card {
-                        VStack(spacing: 0) {
-                            ForEach(model.tsPeers) { p in
-                                peerRow(p)
-                                if p.id != model.tsPeers.last?.id { Divider() }
-                            }
+                SectionBlock(title: "节点 \(model.tsPeers.count)") {
+                    VStack(spacing: 0) {
+                        ForEach(model.tsPeers) { p in
+                            peerRow(p)
+                            if p.id != model.tsPeers.last?.id { Divider() }
                         }
                     }
                 }
             }
 
-            VStack(alignment: .leading, spacing: 8) {
-                sectionTitle("配置")
-                Card {
-                    if model.tsConfigs.isEmpty {
-                        Text("暂无配置")
-                            .font(.system(size: 11)).foregroundColor(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        VStack(spacing: 0) {
-                            ForEach(model.tsConfigs) { c in
-                                tsRow(c)
-                                if c.id != model.tsConfigs.last?.id { Divider() }
-                            }
+            SectionBlock(title: "配置") {
+                if model.tsConfigs.isEmpty {
+                    Text("暂无配置")
+                        .font(.system(size: 11)).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(model.tsConfigs) { c in
+                            tsRow(c)
+                            if c.id != model.tsConfigs.last?.id { Divider() }
                         }
                     }
                 }
@@ -373,11 +359,8 @@ struct TailscalePane: View {
                 Text(model.tsError).font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
             }
 
-            if !model.tsLogsText.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("日志")
-                    LogBox(text: model.tsLogsText)
-                }
+            SectionBlock(title: "日志") {
+                LogBox(text: model.tsLogsText)
             }
         }
         .sheet(isPresented: $showSheet) {
@@ -439,35 +422,42 @@ struct TailscalePane: View {
         .padding(.vertical, 5)
     }
 
+    /// 配置行：只展示高级配置信息，不提供编辑/删除
     private func tsRow(_ c: TSConfig) -> some View {
         let selected = c.id == model.tsActiveID
-        return HStack(spacing: 8) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 12))
-                .foregroundColor(selected ? .accentColor : .secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(c.displayName).font(.system(size: 12))
-                if !c.controlURL.isEmpty {
-                    Text(c.controlURL)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12))
+                    .foregroundColor(selected ? .accentColor : .secondary)
+                Text(c.displayName).font(.system(size: 12, weight: .medium))
+                Spacer()
             }
-            Spacer()
-            Button("编辑") {
-                model.editTSDraft(c.id)
-                showSheet = true
+            VStack(alignment: .leading, spacing: 3) {
+                if !c.controlURL.isEmpty { infoLine("Control URL", c.controlURL) }
+                if !c.hostname.isEmpty { infoLine("设备名", c.hostname) }
+                if !c.routes.isEmpty { infoLine("捕获网段", c.routes) }
+                if !c.mtu.isEmpty { infoLine("MTU", c.mtu) }
+                infoLine("MagicDNS", c.acceptDNS ? "启用" : "关闭")
             }
-            .buttonStyle(.link).font(.system(size: 11))
-            Button("删除") {
-                model.selectTS(c.id)
-                model.deleteActiveTS()
-            }
-            .buttonStyle(.link).font(.system(size: 11))
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture { model.selectTS(c.id) }
+    }
+
+    private func infoLine(_ k: String, _ v: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(k)
+                .font(.system(size: 10))
+                .foregroundColor(.secondary)
+                .frame(width: 84, alignment: .leading)
+            Text(v)
+                .font(.system(size: 10, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
     }
 }
 
@@ -479,6 +469,19 @@ func sectionTitle(_ text: String) -> some View {
         .foregroundColor(.secondary)
 }
 
+/// 带标题的区块：标题在外，内容包在统一的圆角矩形里
+struct SectionBlock<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            sectionTitle(title)
+            Card { content() }
+        }
+    }
+}
+
 /// 主窗口里成组的白色卡片容器
 struct Card<Content: View>: View {
     @ViewBuilder var content: () -> Content
@@ -487,8 +490,14 @@ struct Card<Content: View>: View {
         content()
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
     }
 }
 
