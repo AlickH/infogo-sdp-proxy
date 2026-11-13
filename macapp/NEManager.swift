@@ -56,6 +56,31 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// 停止并禁用已保存的透明代理配置（用于紧急恢复网络）
+    /// 彻底删除 VPN 配置。配置里的 OnDemand / providerConfiguration 一旦写错
+    /// 就会一直残留，改了代码也不生效，必须能整条删掉再重建。
+    func removeConfigEntirely() {
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            let doomed = (managers ?? []).filter {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == Self.extensionID
+            }
+            let group = DispatchGroup()
+            for m in doomed {
+                group.enter()
+                m.connection.stopVPNTunnel()
+                m.removeFromPreferences { error in
+                    MergedVPN.shared.noteExternal(
+                        "删除配置: \(error?.localizedDescription ?? "ok")")
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                if !doomed.isEmpty { VPNStateCache.configured = false }
+                MergedVPN.shared.noteExternal("已删除 \(doomed.count) 条 VPN 配置")
+            }
+        }
+    }
+
     func disableAndRemoveConfig(completion: @escaping () -> Void = {}) {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
             guard let self = self else { completion(); return }

@@ -249,18 +249,21 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
         }
 
-        if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
+        if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
+            ne.removeConfigEntirely()
+        } else if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
             ne.disableAndRemoveConfig()
         } else {
-            ne.refreshStatus()
-            // 只有总开关开着才恢复连接；功能开关不再负责拉起隧道
+            // 启动时**不读 NE**：按文档，loadAllFromPreferences 会让 neagent
+            // 建立到扩展的新连接，把正在跑的会话顶掉重建（UI 一开 VPN 就闪断）。
+            // 状态由本地快照提供；只有意图与快照不一致时 restore() 才动 NE。
             MergedVPN.shared.restore()
         }
         syncFeatureFlags()
-        wg.refresh()
         wgDraft = wg.activeConfig ?? WGConfig()
-        ts.refresh()
         tsDraft = ts.activeConfig ?? TSConfig()
+        // WG/TS 的状态同样依赖 loadAllFromPreferences，启动阶段不调用，
+        // 等用户真的操作它们时再取（那时必然会建立本进程的 NE 会话）。
     }
 
     func syncWGLogs() {
