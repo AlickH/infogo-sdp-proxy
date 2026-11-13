@@ -625,7 +625,7 @@ final class PacketDispatcher {
     /// 我们据此建立「域名 ↔ 假 IP」映射，域名规则才能生效。但这条链路
     /// 上任何一环出错（上游不可达、假 IP 还原失败、回程 NAT 缺失）都会
     /// 让整机解析失败。因此它不是默认行为，而是需要显式启用的能力。
-    static let takeoverDNS = false
+    static let takeoverDNS = true
 
     private static let logSampleFirst: UInt64 = 12
     private static let logSampleEvery: UInt64 = 2000
