@@ -64,7 +64,6 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 自动重连的退避，连上后复位
     private var reconnectBackoff: TimeInterval = 1
     private var reconnectScheduled = false
-    private var observer: NSObjectProtocol?
     private var statusTimer: Timer?
 
     override init() {
@@ -81,41 +80,30 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         connected = VPNStateCache.connected
         statusText = VPNStateCache.statusText
         note("init：从本地快照恢复 connected=\(connected) status=\(statusText)")
-        // 观察者只在 NE 会话真正建立后才需要（那时本进程已经是它的主人）
     }
-
-    deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
 
     // MARK: - 对外
 
     /// App 启动时调用。
     ///
-    /// 文档规定 `loadAllFromPreferences` 读取的是「本 App 创建的配置」，
-    /// 且调用会让 neagent 建立到扩展的新连接。因此启动时**不做任何 NE 操作**：
-    /// - 用户想连（wanted）且快照显示已连 → 直接沿用，界面按缓存展示
-    /// - 用户想连但快照显示未连 → 需要建立，这时才去访问 NE
-    /// - 用户不想连而快照显示已连 → 需要断开，这时才去访问 NE
+    /// 按总开关状态校正隧道：开着就保证在跑，关着就保证停了。
+    /// 关键约束：**不重写 VPN 配置**。扩展在跑就直接复用；配置存在但没连
+    /// 就只调 startVPNTunnel；只有配置完全不存在（首次安装）才创建。
+    /// 一旦 saveToPreferences，NetworkExtension 会重建会话，
+    /// 表现就是「UI 一开，VPN 先断开再连上」。
     ///
-    /// 换句话说：只有「缓存状态与用户意图不一致」时才动 NE。
+    /// 状态展示先按本地快照（init 已恢复），随后由轮询用 state.json 校正；
+    /// 扩展若在这期间被系统杀掉（升级后首次启动会触发 bundle 重注册），
+    /// 轮询里的自愈会把它拉回来。
     func restore() {
-        // UI 启动时按总开关状态校正隧道：开着就保证在跑，关着就保证停了。
-        //
-        // 关键约束：**不重写 VPN 配置**。已连接就直接复用；配置存在但没连
-        // 就只调 startVPNTunnel。只有配置完全不存在（首次安装）才创建。
-        // 一旦 saveToPreferences，NetworkExtension 会重建会话，
-        // 表现就是「UI 一开，VPN 先断开再连上」。
         note("restore() wanted=\(wanted)")
-        attachObserverIfNeeded()
-        // 总开关开着就必须保证隧道在跑；关着就必须保证它停了。
-        // 这里不写配置（配置已存在时只 startVPNTunnel），所以不会重建会话。
+        startPolling()
         wanted ? start() : stop()
-        return
-        VPNStateCache.store(connected: connected, status: statusText)
     }
 
     /// 启动状态轮询：**只读 state.json**，不注册 NE 通知、不读 NE 配置。
     /// 扩展在跑就会持续写这个文件；扩展没跑文件就过期，据此判断是否在线。
-    private func attachObserverIfNeeded() {
+    private func startPolling() {
         guard statusTimer == nil else { return }
         statusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.pollStateFile()
@@ -123,29 +111,46 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         pollStateFile()
     }
 
-    /// 从扩展写的 state.json 读取运行状态
+    /// 从扩展写的 state.json 读取运行状态；扩展没在跑且总开关开着时自愈重连。
+    ///
+    /// 这是唯一的周期性状态源，也是唯一的自愈入口：扩展可能被系统杀掉
+    /// （升级后首次启动 UI 时 lsd 重建 bundle record → neagent 断开插件连接），
+    /// 也可能自己崩溃；NE 通知在 UI 未持有会话时收不到，只能靠这里兜底。
     private func pollStateFile() {
-        guard let state = SharedStore.readState(),
-              let updated = state["updatedAt"] as? TimeInterval else {
-            if connected {
-                note("state.json 缺失或无效，判定扩展未运行")
-                connected = false
-                statusText = wanted ? "未连接" : "已断开"
-                VPNStateCache.store(connected: false, status: statusText)
-                NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
-            }
-            return
+        var nowConnected = false
+        if let state = SharedStore.readState(),
+           let updated = state["updatedAt"] as? TimeInterval {
+            // 超过 6 秒没更新视为扩展已停止（扩展每 2 秒写一次）
+            let fresh = Date().timeIntervalSince1970 - updated < 6
+            let running = (state["running"] as? Bool) ?? false
+            nowConnected = running && fresh
         }
-        // 超过 6 秒没更新视为扩展已停止（扩展每 2 秒写一次）
-        let fresh = Date().timeIntervalSince1970 - updated < 6
-        let running = (state["running"] as? Bool) ?? false
-        let nowConnected = running && fresh
         let text = nowConnected ? "已连接" : (wanted ? "未连接" : "已断开")
         if connected != nowConnected || statusText != text {
             connected = nowConnected
             statusText = text
             VPNStateCache.store(connected: nowConnected, status: text)
             NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
+        }
+        if nowConnected {
+            reconnectBackoff = 1
+            return
+        }
+        guard wanted, !reconnectScheduled else { return }
+        reconnectScheduled = true
+        let backoff = min(reconnectBackoff, 30)
+        DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in
+            guard let self else { return }
+            self.reconnectScheduled = false
+            // 读缓存 manager 的状态不产生新 NE 请求；connecting/connected
+            // 说明隧道正在建立（startVPNTunnel 已发出、state.json 还没写出来），
+            // 此时再 start() 会把进行中的连接停掉重来。
+            let status = self.manager?.connection.status ?? .invalid
+            guard self.wanted, !self.extensionIsAlive(),
+                  status == .disconnected || status == .invalid else { return }
+            self.note("扩展未在运行，自动重连（退避 \(backoff)s）")
+            self.start()
+            self.reconnectBackoff = min(self.reconnectBackoff * 2, 30)
         }
     }
 
@@ -260,12 +265,6 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
               let updated = state["updatedAt"] as? TimeInterval,
               (state["running"] as? Bool) == true else { return false }
         return Date().timeIntervalSince1970 - updated < 6
-    }
-
-    /// 读取已保存配置里的 features，用于判断是否需要重推配置
-    private static func savedFeatures(_ mgr: NETunnelProviderManager) -> [String]? {
-        let cfg = (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        return cfg?["features"] as? [String]
     }
 
     private func stop() {
@@ -432,48 +431,6 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 状态以系统当前值为准。
-    ///
-    /// 不能只读缓存的 `manager`：隧道由系统托管（宿主退出后仍在跑），
-    /// 也可能被系统或其它组件停掉，缓存的 connection 对象会给出过期状态，
-    /// 于是界面开关和实际连接对不上。这里每次变更后重新读一次偏好。
-    /// 节流后的状态刷新。
-    ///
-    /// NEVPNStatusDidChange 会在隧道状态每次变化时派发，而
-    /// loadAllFromPreferences 本身又会引发新的通知——直接在通知里同步读偏好
-    /// 会形成回环，主线程被 libsystem_networkextension 的回调占满（实测
-    /// 采样时主线程 100% 停在这个 block 里，界面因此点不动、出转圈光标）。
-    /// 这里把连续通知合并成一次，且限制最短间隔。
-    private var refreshScheduled = false
-    private var lastRefreshAt = Date.distantPast
-
-    private func scheduleStatusRefresh() {
-        guard !refreshScheduled else { return }
-        refreshScheduled = true
-        let elapsed = Date().timeIntervalSince(lastRefreshAt)
-        let delay = max(0, 0.25 - elapsed)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.refreshScheduled = false
-            self.lastRefreshAt = Date()
-            self.refreshStatusFromSystem()
-        }
-    }
-
-    /// 通知回调里**只读缓存对象的状态**，不再发 loadAllFromPreferences。
-    ///
-    /// 这是本次问题的根因：`NEVPNStatusDidChange` 每次都触发一次
-    /// `loadAllFromPreferences`，而后者本身会让 neagent 建立新的 Extension
-    /// request。于是每次 App 启动、每次状态回调，都在向 neagent 重新「申请」
-    /// 会话，系统据此把正在跑的扩展杀掉换成新的
-    /// （实测日志：`Killing extension, pid ...` + `starting on demand from process SDP`）。
-    ///
-    /// `manager.connection.status` 是同一份配置的实时状态，读取它不会产生新请求。
-    /// 初始状态在 startTunnel 之后由 connect() 持有 manager 时就已就绪。
-    private func refreshStatusFromSystem() {
-        syncStatus()
-    }
-
     private func syncStatus() {
         let status = manager?.connection.status ?? .invalid
         let wasConnected = connected
@@ -509,24 +466,6 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         if status == .connected { lastWasConnectedFlag = true }
         else if status == .disconnected { lastWasConnectedFlag = false }
-
-        // 自愈：总开关开着、但隧道自己掉了（扩展失败/系统回收）时自动拉起来。
-        // 加退避，避免扩展反复失败时疯狂重试。
-        if wanted, status == .disconnected, !reconnectScheduled {
-            reconnectScheduled = true
-            let backoff = min(reconnectBackoff, 30)
-            DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in
-                guard let self else { return }
-                self.reconnectScheduled = false
-                let now = self.manager?.connection.status ?? .invalid
-                guard self.wanted, now == .disconnected else { return }
-                self.note("检测到隧道已断开，自动重连（退避 \(backoff)s）")
-                do { try self.manager?.connection.startVPNTunnel() }
-                catch { self.note("自动重连失败: \(error.localizedDescription)") }
-                self.reconnectBackoff = min(self.reconnectBackoff * 2, 30)
-            }
-        }
-        if status == .connected { reconnectBackoff = 1 }
         // 只有「是否连上」真的变了才发通知，避免下游再触发一轮读取
         if wasConnected != connected {
             NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)
