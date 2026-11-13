@@ -125,13 +125,17 @@ final class TSEngine: TunnelEngine {
 
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 
+    /// 最近一次状态查询得到的 backendState
+    private var lastBackendState: String?
+    private let healthLock = NSLock()
+
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         let cmd = String(data: message, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch cmd {
         case "status":
             let data = runtime.statusJSON()
-            Self.logStatus(data)
+            self.logStatus(data)
             completion(data)
         case "logout": runtime.logout(); completion(Data("ok".utf8))
         case "login": runtime.loginInteractive(); completion(Data("ok".utf8))
@@ -142,7 +146,7 @@ final class TSEngine: TunnelEngine {
 
     /// 把 tsnet 的收发字节与每个 peer 的中转/直连情况落到诊断日志。
     /// App 每 2s 轮询一次 status，正好当采样点。
-    private static func logStatus(_ data: Data?) {
+    private func logStatus(_ data: Data?) {
         guard let data = data,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             Diag.log("ts-status", "无法解析 status")
@@ -160,6 +164,15 @@ final class TSEngine: TunnelEngine {
             return "\(ip)/\(online)/\(direct)\(relay.isEmpty ? "" : ":\(relay)")"
         }.joined(separator: " ")
         Diag.log("ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
+        healthLock.lock(); lastBackendState = state; healthLock.unlock()
+    }
+
+    /// fallback 用：backendState 为 Running 才算可用。
+    /// 登录中 / 需要登录 / 已停止都不可用——那种状态下转发必然失败。
+    func health() -> Bool? {
+        healthLock.lock(); defer { healthLock.unlock() }
+        guard let s = lastBackendState else { return nil }
+        return s == "Running"
     }
 
     private static func statusDict() -> [String: Any] {

@@ -171,6 +171,18 @@ protocol TunnelEngine: AnyObject {
     ///   SNI）。透传型引擎忽略此参数。
     func deliver(_ packet: Data, domain: String?)
 
+    /// 引擎当前是否处于「能转发流量」的状态。
+    ///
+    /// 供策略组的 fallback 使用。判定依据是各协议自己的可靠信号，
+    /// 而不是「最近有没有流量」这种猜测：
+    ///   - WireGuard：最近一次握手是否仍在有效期内
+    ///   - Tailscale：backendState 是否为 Running
+    ///   - SDP：hev 是否在运行
+    ///
+    /// 返回 nil 表示该引擎无法判断（调用方按可用处理，不因为探测不到
+    /// 就把流量判死）。
+    func health() -> Bool?
+
     /// 注册「引擎 → OS」的回调（只会注册一次）
     func onOutbound(_ handler: @escaping (Data) -> Void)
 
@@ -190,6 +202,7 @@ protocol TunnelEngine: AnyObject {
 }
 
 extension TunnelEngine {
+    func health() -> Bool? { nil }
     var excludeRoutes: [String] { [] }
     var outboundTargets: [String] { [] }
     /// 默认按「透传原始包」处理：需要分类器改写源地址才算正确

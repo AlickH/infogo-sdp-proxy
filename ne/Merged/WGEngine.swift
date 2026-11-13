@@ -136,6 +136,17 @@ final class WGEngine: TunnelEngine {
     /// 把 wireguard-go 的运行时配置（UAPI）里的关键指标打进诊断日志。
     /// `last_handshake_time_sec=0` 说明握手从未成功；`rx_bytes` 一直是 0
     /// 说明对端的加密包一个都没收到（多半是 endpoint 的出向/回向被路由劫走）。
+    /// 最近一次状态检查得出的健康结论。由 logStatus 更新，
+    /// health() 只读——避免状态查询本身再去碰 wireguard-go。
+    private var lastHealthy: Bool?
+    private let healthLock = NSLock()
+
+    /// fallback 用：握手仍在有效期内即视为可用。
+    func health() -> Bool? {
+        healthLock.lock(); defer { healthLock.unlock() }
+        return lastHealthy
+    }
+
     func logStatus(_ reason: String) {
         let uapi = TsbridgeWgStatusOn(handle)
         guard !uapi.isEmpty else {
@@ -170,6 +181,11 @@ final class WGEngine: TunnelEngine {
             state = "握手有效 \(age)s 前"
         }
         Diag.log("wg", "\(state) endpoint=\(endpoint) rx=\(rx) tx=\(tx)")
+
+        // 记下健康结论供 fallback 使用。判据与上面一致：
+        // 从未握手、或握手超过 180 秒，都算不可用。
+        let healthy = (handshake != 0 && age <= 180)
+        healthLock.lock(); lastHealthy = healthy; healthLock.unlock()
 
         // wireguard-go 自己的日志（握手失败原因、解密错误等）原本只写 stderr，
         // 在 NE 环境里完全不可见——这正是之前「看不出隧道内部怎么处理流量」的原因。

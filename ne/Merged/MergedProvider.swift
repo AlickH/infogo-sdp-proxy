@@ -408,13 +408,35 @@ final class MergedProvider: NEPacketTunnelProvider {
                    let e = byName[picked.lowercased()] {
                     return .tunnel(e)
                 }
-                // 没选过（或选中的成员已被删除）时取第一个可用成员。
-                // url-test / fallback 需要探测延迟，暂未实现，同样退化为
-                // 取第一个——行为确定，且日志里能看出用的是哪个。
+                // fallback：按配置顺序取第一个**健康**的成员。
+                //
+                // 「健康」用各协议自己的可靠信号判断（WG 看握手是否在
+                // 有效期内、TS 看 backendState 是否 Running、SDP 看数据面
+                // 是否就绪），而不是「最近有没有流量」这类猜测。
+                //
+                // health() 返回 nil 表示该引擎判断不了——按可用处理，
+                // 不因为探测不到就把流量判死。
+                if g.type.lowercased() == "fallback" {
+                    for member in g.proxies {
+                        guard let e = byName[member.lowercased()] else { continue }
+                        if e.health() != false {
+                            Diag.log("rule", "fallback「\(g.name)」→「\(member)」")
+                            return .tunnel(e)
+                        }
+                        Diag.log("rule", "fallback「\(g.name)」跳过不健康的「\(member)」")
+                    }
+                    Diag.log("rule", "fallback「\(g.name)」没有健康成员")
+                    return nil
+                }
+
+                // select 未选过、或 url-test（需要延迟探测，尚未实现）
+                // 都取第一个能建起的成员。行为确定，日志里能看出用的是谁。
                 for member in g.proxies {
                     if let e = byName[member.lowercased()] {
                         if g.type.lowercased() == "select" {
                             Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                        } else if g.type.lowercased() == "url-test" {
+                            Diag.log("rule", "url-test「\(g.name)」延迟探测未实现，暂用「\(member)」")
                         }
                         return .tunnel(e)
                     }

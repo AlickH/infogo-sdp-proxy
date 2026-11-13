@@ -142,6 +142,14 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
 
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 
+    /// fallback 用：hev 在运行即视为可用。
+    ///
+    /// SDP 有独立的登录态，但「隧道能不能转发」与登录态是两回事——
+    /// 这里只判断数据面是否就绪，登录问题由规则/上层处理。
+    func health() -> Bool? {
+        return running && bridgeFD >= 0
+    }
+
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         let cmd = String(data: message, encoding: .utf8) ?? ""
         completion(cmd == "ping" ? Data("pong".utf8) : nil)
