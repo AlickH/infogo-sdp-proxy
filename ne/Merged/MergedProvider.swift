@@ -98,14 +98,29 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 注意解析只在启动时做一次并缓存：隧道起来之后系统 DNS 可能已被别的
         // VPN（假 IP 模式）接管，那时再解析会得到 198.18.x 这类不可路由的地址，
         // 反而把正确的排除项覆盖掉。
-        let extraExcludes = Self.resolveExcludes(for: engineList)
+        // 用户配置的「跳过代理」列表 + 引擎外联目标，两类都要排除出隧道。
+        //
+        // skipProxy 相当于 Surge 的 skip-proxy：命中它的流量必须走物理
+        // 网卡。这既是功能（访问本地设备、内网服务），也是**兜底安全阀**：
+        // 万一规则都没命中，用户至少能靠它保住关键连通性。
+        let skipProxy = (cfg["skipProxy"] as? [String]) ?? []
+        var extraExcludes = Self.resolveExcludes(for: engineList)
+        for cidr in skipProxy where !extraExcludes.contains(cidr) {
+            extraExcludes.append(cidr)
+        }
+        if !skipProxy.isEmpty {
+            Diag.log("merged", "skip-proxy " + skipProxy.joined(separator: " "))
+        }
         Diag.log("merged", "外联排除 " + (extraExcludes.isEmpty ? "无" : extraExcludes.joined(separator: " ")))
 
         let d = PacketDispatcher(flow: packetFlow)
         d.setExtraExcludes(extraExcludes)
-        // SDP 是规则兜底：未按任何前缀命中时交给它（未启用则为 nil，包直接丢弃）
-        let fallback = engineList.first { $0.name == "sdp" }
-        d.register(engineList, fallback: fallback)
+        // 不再有「兜底引擎」：未命中任何规则或路由时一律直连。
+        //
+        // 原先兜底给 SDP，语义是「未命中全部交给企业网关」——只在企业
+        // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
+        // 全塞给只能访问内网的引擎，结果就是整机断网。
+        d.register(engineList)
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
         // 完全不同的行为（后者会丢弃所有未命中流量），日志里必须能区分。
@@ -278,8 +293,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
 
-        let hotFallback = next.first { $0.name == "sdp" }
-        let removed = d.swapEngines(next, fallback: hotFallback)
+        let removed = d.swapEngines(next)
         engines = next
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
@@ -293,7 +307,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
 
         // 重算外联排除与网络设置
-        let excludes = Self.resolveExcludes(for: next)
+        var excludes = Self.resolveExcludes(for: next)
+        for cidr in ((cfg["skipProxy"] as? [String]) ?? []) where !excludes.contains(cidr) {
+            excludes.append(cidr)
+        }
         d.setExtraExcludes(excludes)
 
         let group = DispatchGroup()

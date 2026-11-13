@@ -487,6 +487,26 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         return list
     }
 
+    /// 跳过代理的地址列表（通用设置）
+    @Published var skipProxy: [String] = MergedTunnel.shared.skipProxy
+
+    func addSkipProxy(_ cidr: String) {
+        var list = MergedTunnel.shared.skipProxy
+        guard !list.contains(cidr) else { return }
+        list.append(cidr)
+        MergedTunnel.shared.setSkipProxy(list)
+        skipProxy = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
+    func removeSkipProxy(_ cidr: String) {
+        var list = MergedTunnel.shared.skipProxy
+        list.removeAll { $0 == cidr }
+        MergedTunnel.shared.setSkipProxy(list)
+        skipProxy = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     /// 节点列表（供多节点管理界面使用）
     @Published var nodes: [TunnelNode] = MergedTunnel.shared.nodes
 

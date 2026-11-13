@@ -63,6 +63,8 @@ struct MainWindowView: View {
     @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     @State private var showRuleEditor = false
+    /// 通用设置面板（跳过代理列表）
+    @State private var showGeneralSettings = false
     /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
     /// 由系统渲染搜索框，页面本身不再自己画。
     @State private var logSearch = ""
@@ -145,6 +147,9 @@ struct MainWindowView: View {
             .navigationTitle(selection.title)
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
+            .sheet(isPresented: $showGeneralSettings) {
+                GeneralSettingsSheet(model: model)
+            }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
                     text: $wgImportText,
@@ -166,6 +171,14 @@ struct MainWindowView: View {
     private var toolbarContent: some ToolbarContent {
         switch selection {
         case .overview:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showGeneralSettings = true
+                } label: {
+                    Label("通用设置", systemImage: "gearshape")
+                }
+                .help("跳过代理列表等全局设置")
+            }
             // 按需连接放在概览页右上角：它是隧道级别的全局设置，
             // 与页面中央的总开关同属一类，不该散落在各功能页里。
             ToolbarItem(placement: .primaryAction) {

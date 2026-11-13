@@ -26,6 +26,9 @@ final class MergedTunnel: @unchecked Sendable {
     private static let rulesKey = "sdp.merged.rules"
     /// 节点列表（可被规则引用的出站目标）
     private static let nodesKey = "sdp.merged.nodes"
+    /// 通用设置里的「跳过代理」列表（相当于 Surge 的 skip-proxy）：
+    /// 命中这些地址/网段的流量永远不走隧道，由物理网卡直连。
+    private static let skipProxyKey = "sdp.merged.skipProxy"
 
     private let lock = NSLock()
     private var _features: Set<String>
@@ -33,6 +36,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _directRoutes: [String]
     private var _rules: [[String: String]]
     private var _nodes: [TunnelNode]
+    private var _skipProxy: [String]
 
     private init() {
         let d = UserDefaults.standard
@@ -48,6 +52,7 @@ final class MergedTunnel: @unchecked Sendable {
         } else {
             _nodes = _features.sorted().map { TunnelNode(id: $0, kind: $0) }
         }
+        _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
     }
 
     private func persistLocked() {
@@ -57,6 +62,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_directRoutes, forKey: Self.directKey)
         d.set(_rules, forKey: Self.rulesKey)
         d.set(try? JSONEncoder().encode(_nodes), forKey: Self.nodesKey)
+        d.set(_skipProxy, forKey: Self.skipProxyKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfig(providerConfigurationLocked())
@@ -84,6 +90,7 @@ final class MergedTunnel: @unchecked Sendable {
         // 扩展永远读到「无用户规则」，用户在界面上加的规则全部失效。
         out["rules"] = _rules
         out["directRoutes"] = _directRoutes
+        out["skipProxy"] = _skipProxy
         return out
     }
 
@@ -157,6 +164,18 @@ final class MergedTunnel: @unchecked Sendable {
     var directRoutes: [String] {
         lock.lock(); defer { lock.unlock() }
         return _directRoutes
+    }
+
+    /// 跳过代理的地址/网段（相当于 Surge 的 skip-proxy）
+    var skipProxy: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _skipProxy
+    }
+
+    func setSkipProxy(_ list: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        _skipProxy = list
+        persistLocked()
     }
 
     /// 节点列表（规则可引用的出站目标）

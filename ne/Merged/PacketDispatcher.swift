@@ -22,7 +22,6 @@ final class PacketDispatcher {
     private var running = false
 
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
-    private var fallback: TunnelEngine?
 
     /// 用户规则引擎（按顺序首条命中），优先级高于引擎自带路由
     private var ruleEngine: RuleEngine?
@@ -64,24 +63,21 @@ final class PacketDispatcher {
     /// 路由表，不动 packetFlow、不重建接口。被移除的引擎会被 stop()，
     /// 新加入的引擎由调用方负责 start()。
     /// 返回被移除的引擎列表，供调用方清理。
-    func swapEngines(_ newEngines: [TunnelEngine],
-                     fallback newFallback: TunnelEngine?) -> [TunnelEngine] {
+    func swapEngines(_ newEngines: [TunnelEngine]) -> [TunnelEngine] {
         lock.lock()
         let removed = engines.filter { old in
             !newEngines.contains { $0.name == old.name }
         }
         engines = newEngines
-        fallback = newFallback
         table = Self.makeTable(newEngines)
         lock.unlock()
         return removed
     }
 
     /// 注册引擎并建立路由表。start() 之前调用。
-    func register(_ engines: [TunnelEngine], fallback: TunnelEngine?) {
+    func register(_ engines: [TunnelEngine]) {
         lock.lock(); defer { lock.unlock() }
         self.engines = engines
-        self.fallback = fallback
         self.table = Self.makeTable(engines)
     }
 
@@ -103,8 +99,7 @@ final class PacketDispatcher {
         ruleEngine = engine
     }
 
-    /// 兜底出站：未命中任何规则时用它。默认交给 SDP 引擎，
-    /// 与引入规则之前的行为一致。
+    /// 规则的兜底出站（FINAL）。为 nil 时未命中流量一律 DIRECT。
     func setDefaultOutbound(_ outbound: Outbound?) {
         lock.lock(); defer { lock.unlock() }
         defaultOutbound = outbound
@@ -502,7 +497,6 @@ final class PacketDispatcher {
             // 整批包共用——原来每个包都要加锁并复制一次数组。
             let table = self.lock.withLock { self.table }
             let rules = self.lock.withLock { self.ruleEngine }
-            let fallback = self.lock.withLock { self.fallback }
             let defaultOut = self.lock.withLock { self.defaultOutbound }
             // 序号在本地累加，整批只写回一次锁：
             // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
@@ -534,11 +528,18 @@ final class PacketDispatcher {
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
                 } else if let d = defaultOut {
+                    // 规则的 FINAL，或 general 里配置的兜底出站
                     outbound = d
-                } else if let f = fallback {
-                    outbound = .tunnel(f)
                 } else {
-                    outbound = nil
+                    // 什么都没命中就直连。
+                    //
+                    // 原先这里兜底给 SDP 引擎，语义是「未命中一律交给
+                    // 企业网关」——只在企业内网场景成立。一旦接管全部
+                    // DNS，互联网所有流量都会「未命中」，全塞给一个只能
+                    // 访问内网的引擎，结果就是整机断网。
+                    //
+                    // 兜底必须是最不具破坏性的选项：放它走。
+                    outbound = .direct
                 }
 
                 if hit != nil || self.shouldLogPacket(seq) {
