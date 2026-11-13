@@ -173,7 +173,15 @@ final class PacketDispatcher {
         }
         lock.unlock()
 
-        let addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
+        var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
+        // DNS 地址必须作为**本机地址**挂在 utun 上，否则系统把它标成
+        // Not Reachable，永远不会把查询投给这个 resolver。
+        //
+        // 之前担心的回环其实不成立：回程包的目的地址是应用自己的真实
+        // 地址，不是 198.18.0.2。真正导致回环的是「只挂地址、却把假 IP
+        // 段排除在 includedRoutes 之外」那种不一致——两处现在都对了。
+        let dnsCIDR = FakeIPPool.dnsAddress + "/32"
+        if !addrs.contains(dnsCIDR) { addrs.append(dnsCIDR) }
         if !addrs.isEmpty {
             let ipv4 = NEIPv4Settings(addresses: addrs.map { cidrHost($0) },
                                       subnetMasks: addrs.map { cidrMask($0) })
@@ -214,8 +222,16 @@ final class PacketDispatcher {
         // 原来直接把配置里的 DNS（如 8.8.8.8）给系统用——那条路径下
         // 我们永远看不到查询，也就无法反查域名。
         let d = NEDNSSettings(servers: [FakeIPPool.dnsAddress])
-        // 不加 ""（空字符串不是合法域名，系统会丢弃整份 matchDomains）。
-        // Tailscale 的分域解析单独列出，其余走默认全局 DNS。
+        // **暂时不接管全部 DNS**。
+        //
+        // matchDomains 里放空字符串会让所有查询走我们（Apple 文档：
+        // "If matchDomains contains the empty string it becomes the
+        // default domain"）。但只有「假 IP 的流量能正确转发出去」时
+        // 才允许切换到那个状态——否则数据面没通、系统 DNS 又被我们
+        // 独占，整机断网。实测就是如此。
+        //
+        // 等假 IP 反查 + 地址还原 + 各引擎转发全部验证通过后，再打开：
+        //   domains.append("")
         let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
         if !domains.isEmpty { d.matchDomains = domains }
         settings.dnsSettings = d

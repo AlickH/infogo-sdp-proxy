@@ -146,9 +146,11 @@ final class DnsProxy {
                 let fake = self.pool.allocate(domain: domain)
                 self.pool.setRealIPs(domain: domain, ips: realIPs)
                 if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
+                    Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
                     completion(fakeResp)
                     return
                 }
+                Diag.log("dns", "\(domain) 改写失败，回原始响应")
             }
             completion(response)
         }
