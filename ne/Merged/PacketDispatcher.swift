@@ -250,7 +250,12 @@ final class PacketDispatcher {
         // 上游为空时绝不接管：系统会把所有查询发到这个地址，而没人应答
         // → 整机解析失败、彻底断网。这是必须前置检查的条件，不是事后
         // 兜底（事后已经没有救回来的机会）。
-        if dnsUpstreams.isEmpty {
+        // 默认**不接管**：接管 DNS 需要整套数据面正确（假 IP 反查、
+        // 地址还原、各引擎转发、回程 NAT），任何一环出错都会整机断网。
+        // 该能力由一个显式开关控制，默认关闭，确认链路无误后再打开。
+        if !Self.takeoverDNS {
+            Diag.log("dns", "DNS 接管未启用，使用引擎自带的 DNS 设置")
+        } else if dnsUpstreams.isEmpty {
             Diag.log("dns", "无上游 DNS，保持系统 DNS 不变（不接管）")
         } else {
             var domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
@@ -572,6 +577,14 @@ final class PacketDispatcher {
     /// 原来 `engine?.name != "sdp"` 会让**所有 WG/TS 的包**逐条落盘：
     /// 每条都要新建 ISO8601 格式化器、开/关一次文件句柄，大流量下这块
     /// 开销比转发本身还高。诊断改用「首次若干条 + 千分之一采样」。
+    /// DNS 接管开关。默认关闭。
+    ///
+    /// 打开后系统全部 DNS 查询都会经过本进程（matchDomains 含空字符串），
+    /// 我们据此建立「域名 ↔ 假 IP」映射，域名规则才能生效。但这条链路
+    /// 上任何一环出错（上游不可达、假 IP 还原失败、回程 NAT 缺失）都会
+    /// 让整机解析失败。因此它不是默认行为，而是需要显式启用的能力。
+    static let takeoverDNS = false
+
     private static let logSampleFirst: UInt64 = 12
     private static let logSampleEvery: UInt64 = 2000
 
