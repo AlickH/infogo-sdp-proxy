@@ -454,25 +454,34 @@ final class PacketDispatcher {
     /// 正确路径是把 utun 上的 DNS 包接住、解析、再把响应包写回 flow——
     /// 对应用来说与真实 DNS 服务器无异。
     private func interceptDNS(_ packet: Data, dst: UInt32) -> Bool {
-        // 只要目的地址落在假 IP 段的 DNS 地址上就接住。不再依赖本机
-        // 地址（那是回环根源）：靠 includedRoutes 把流量引进来。
+        // 凡是发往 DNS 地址的包，**一律**在这里处理掉，绝不返回 false
+        // 让它们继续流转。
+        //
+        // 原因：198.18.0.2 在 includedRoutes 里，任何被放行后走 DIRECT
+        // 的包都会被写回 flow、又被内核送回 utun，形成无限循环（CPU
+        // 打满、隧道卡死）。TCP DNS、非 53 端口、畸形包都属此列——
+        // 它们不该有第二种归宿，直接丢弃最安全（应用会自己重试）。
         guard dst == dnsAddrU32 else { return false }
-        guard let proxy = lock.withLock({ dnsProxy }) else { return false }
-        // 只处理 UDP，长度至少要覆盖 IP+UDP 头
-        guard packet.count > 28, packet[9] == 17 else { return false }
+
+        guard let proxy = lock.withLock({ dnsProxy }),
+              packet.count > 28, packet[9] == 17 else { return true }
 
         let ihl = Int(packet[0] & 0x0F) * 4
-        guard packet.count > ihl + 8 else { return false }
+        guard packet.count > ihl + 8 else { return true }
         let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-        guard dstPort == 53 else { return false }
+        guard dstPort == 53 else { return true }
 
         let payload = packet[(ihl + 8)...]
-        guard !payload.isEmpty else { return false }
+        guard !payload.isEmpty else { return true }
 
         // 异步解析；别的包继续转发，不阻塞数据面
         proxy.handle(query: Data(payload)) { [weak self] response in
-            guard let self, let response, self.running else { return }
-            if let reply = Self.buildUDPReply(query: packet, payload: response) {
+            guard let self, self.running else { return }
+            // 上游失败时必须回一个 SERVFAIL，不能什么都不发：
+            // 应用会一直等自己那套超时（十几秒），期间所有连接卡住不动。
+            let body = response ?? DnsMessage.servfail(query: Data(payload))
+            guard let body else { return }
+            if let reply = Self.buildUDPReply(query: packet, payload: body) {
                 self.flow.writePackets([reply], withProtocols: [NSNumber(value: AF_INET)])
             }
         }
@@ -617,14 +626,14 @@ final class PacketDispatcher {
                     // 规则的 FINAL，或 general 里配置的兜底出站
                     outbound = d
                 } else {
-                    // 什么都没命中就直连。
-                    //
-                    // 原先这里兜底给 SDP 引擎，语义是「未命中一律交给
-                    // 企业网关」——只在企业内网场景成立。一旦接管全部
-                    // DNS，互联网所有流量都会「未命中」，全塞给一个只能
-                    // 访问内网的引擎，结果就是整机断网。
-                    //
-                    // 兜底必须是最不具破坏性的选项：放它走。
+                    // 规则里没有 FINAL。按设计 FINAL 是必需项，此时
+                    // 只能保留系统原有行为（放行），但必须把这个配置
+                    // 缺陷喊出来——静默放行会让人以为规则生效了。
+                    if !self.warnedMissingFinal {
+                        self.warnedMissingFinal = true
+                        Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
+                                + "请在「规则」页设置「其余流量」的出栈策略。")
+                    }
                     outbound = .direct
                 }
 
@@ -641,15 +650,24 @@ final class PacketDispatcher {
                 //
                 // 只还原「目的地址」，源地址不动：应用以为自己在连假 IP，
                 // 回程时我们还要把源地址改回假 IP（由 noteFakeNAT 记录）。
+                // 假 IP 必须无条件还原成真实地址再发出去。
+                //
+                // 假 IP 段在 includedRoutes 里：任何带着假 IP 被写回 flow
+                // 的包都会被内核立刻送回 utun，形成无限循环。所以这里
+                // 不存在「还原失败就原样发」这个选项——还原不了就丢弃。
                 var outgoing = packet
-                var faked: [String] = []
-                if let hit, let firstReal = hit.realIPs.first,
-                   let restored = SourceRewriter.rewrite(packet, destination: firstReal) {
+                if let hit {
+                    guard let firstReal = hit.realIPs.first,
+                          let restored = SourceRewriter.rewrite(packet, destination: firstReal) else {
+                        // DNS 响应还没解析完（或该域名上游无 A 记录）就来
+                        // 了连接：没有真实地址可用。丢弃比死循环好。
+                        Diag.log("fake", "假IP \(IPPrefix.string(dst)) 无真实地址，丢弃（域名=\(hit.domain)）")
+                        continue
+                    }
                     outgoing = restored
                     // 记住「真实IP → 假IP」，回程把源地址改回去，
                     // 否则应用不认识这个回包来源，内核会发 RST。
-                    for real in hit.realIPs { faked.append(real) }
-                    self.noteFakeNAT(realIPs: faked, fakeIP: IPPrefix.string(dst))
+                    self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst))
                 }
 
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
@@ -658,9 +676,11 @@ final class PacketDispatcher {
                     // 丢弃即可。回 RST 需要篡改 TCP 状态机，留待后续。
                     continue
                 case .direct:
-                    // 直连 = 原样写回 flow。内核收到后按路由表把它交给
-                    // 物理网卡；因为该目的地址不在 includedRoutes 里，
-                    // 不会被再次吸回 utun。
+                    // 直连 = 写回 flow，由内核按路由表交给物理网卡。
+                    //
+                    // 前提是目的地址已经**不在** includedRoutes 里。
+                    // 假 IP 走到这里说明还原已经成功（上面保证了这点），
+                    // 目的是真实地址，不会回环。
                     self.writeToFlow(outgoing)
                     continue
                 case .tunnel(let engine):
@@ -722,6 +742,8 @@ final class PacketDispatcher {
         }
     }
 
+    /// 只警告一次，避免每个包都写日志
+    private var warnedMissingFinal = false
     private var inboundSeq: UInt64 = 0
     private var outboundSeq: UInt64 = 0
 

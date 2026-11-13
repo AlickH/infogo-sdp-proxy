@@ -121,6 +121,29 @@ enum DnsMessage {
         return Data(out)
     }
 
+    /// 构造一个 SERVFAIL 响应（上游查不到 / 超时时用）。
+    ///
+    /// 必须回一个明确的失败，而不是不发包：应用侧的超时通常在十几秒
+    /// 量级，期间所有依赖解析的连接都会卡住，观感就是「网断了」。
+    /// SERVFAIL 让应用立刻知道这次失败、可以立即重试或走备用。
+    static func servfail(query: Data) -> Data? {
+        guard query.count >= 12 else { return nil }
+        var out = Array(query[0..<12])
+        out[2] |= 0x80                        // QR = 1
+        out[3] = (out[3] & 0xF0) | 0x02       // RCODE = 2 (SERVFAIL)
+        out[6] = 0; out[7] = 0                // ANCOUNT
+        out[8] = 0; out[9] = 0                // NSCOUNT
+        out[10] = 0; out[11] = 0              // ARCOUNT
+
+        // 保留问题区
+        var offset = 12
+        guard readName(query, &offset) != nil, offset + 4 <= query.count else {
+            return Data(out)
+        }
+        out.append(contentsOf: query[12..<(offset + 4)])
+        return Data(out)
+    }
+
     // MARK: - 工具
 
     /// 读取（可能带压缩指针的）域名。
