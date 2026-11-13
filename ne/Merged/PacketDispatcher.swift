@@ -108,6 +108,24 @@ final class PacketDispatcher {
     }
 
     /// 把所有启用引擎的路由/地址/DNS 合并成一份网络设置。
+    /// 网络设置的「内容指纹」：地址 / 包含路由 / 排除路由 / DNS / MTU。
+    ///
+    /// 用途：`setTunnelNetworkSettings` 会重建整条隧道的网络栈，正在跑的
+    /// 其它引擎（如 WG 的数据面）也会被波及。只在内容真的变了才值得重建，
+    /// 否则一次 TS 登录拿地址就会让用户感觉「WG 也跟着重启了」。
+    func settingsFingerprint() -> String {
+        let list = lock.withLock { engines }
+        var parts: [String] = []
+        parts.append("a:" + list.flatMap(\.addresses).sorted().joined(separator: ","))
+        parts.append("r:" + list.flatMap(\.routes).sorted().joined(separator: ","))
+        let merged = list.flatMap(\.excludeRoutes) + lock.withLock { extraExcludes }
+        parts.append("x:" + merged.sorted().joined(separator: ","))
+        parts.append("d:" + list.flatMap(\.dnsServers).joined(separator: ","))
+        parts.append("m:" + list.map(\.dnsMatchDomain).filter { !$0.isEmpty }.joined(separator: ","))
+        parts.append("t:" + String(list.map(\.mtu).max() ?? 1280))
+        return parts.joined(separator: "|")
+    }
+
     func buildSettings(tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }

@@ -55,6 +55,13 @@ final class TSEngine: TunnelEngine {
             guard let self = self else { done(nil); return }
             self.prepare(config: self.lastConfig)
             Diag.log("ts", "地址变更 -> 本机地址 \(self.localAddresses.joined(separator: ",")) routes=\(self.routes.joined(separator: ","))")
+            // 把新地址/路由交给 MergedProvider 统一重算并下发。
+            //
+            // 不看传进来的 settings：那是 TSBridgeRuntime 自己按它理解的字段
+            // 拼的，与 dispatcher 合并全部引擎后的结果不一致；直接用它下发会
+            // 覆盖掉 SDP/WG 的路由，且 provider 记录的指纹与实际生效的不符，
+            // 之后的重算会被误判为"无变化"而不生效——表现就是 TS 要重启
+            // 整条 VPN 才拿到真实地址。
             self.networkChange?()
             done(nil)
         }

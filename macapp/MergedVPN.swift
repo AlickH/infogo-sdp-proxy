@@ -90,6 +90,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.apply(status: mgr.connection.status)
+            // 把「按需连接」的用户设置同步进配置（不一致时才 save）。
+            // 之前这个方法定义了却没人调用，导致界面上的开关是摆设、
+            // 系统里的 OnDemandEnabled 永远是 FALSE。
+            self.applyOnDemandSetting(to: mgr)
             guard self.autoStart else { return }
             guard mgr.connection.status != .connected,
                   mgr.connection.status != .connecting else {
@@ -266,21 +270,15 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         completion?()
     }
 
-    /// 确保已存的 VPN 配置带 OnDemand 规则。
-    ///
-    /// 把「按需连接」设置写进 VPN 配置。
-    /// 只在当前配置与用户设置不一致时才 save——saveToPreferences 会重建会话。
-    func ensureOnDemand() {
-        loadManager { [weak self] mgr in
-            guard let self, let mgr else { return }
-            let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
-            guard hasRule != self.onDemand else { return }
-            self.note("同步 OnDemand：当前=\(hasRule) 目标=\(self.onDemand)")
-            Self.applyOnDemandRule(to: mgr, enabled: self.onDemand)
-            mgr.saveToPreferences { [weak self] err in
-                if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
-                else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
-            }
+    /// 把当前 onDemand 设置写进已加载的 manager（不一致才 save）。
+    private func applyOnDemandSetting(to mgr: NETunnelProviderManager) {
+        let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
+        guard hasRule != onDemand else { return }
+        note("同步 OnDemand：当前=\(hasRule) 目标=\(onDemand)")
+        Self.applyOnDemandRule(to: mgr, enabled: onDemand)
+        mgr.saveToPreferences { [weak self] err in
+            if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
+            else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
         }
     }
 

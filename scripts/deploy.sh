@@ -55,11 +55,31 @@ defaults write com.alick.sdp-proxy "sdp.merged.vpnWanted" -bool true
 rm -f /tmp/sdpvpn.log
 open -a "$DST"
 
+# 扩展进程不随 UI 重启而更新：bundle 换掉后，正在跑的旧扩展会继续用旧代码，
+# 必须显式停掉一次隧道让它重新拉起，否则测的还是上一版。
+echo "==> 重载 NE 扩展（确保加载新二进制）"
+if pgrep -x SDPNE >/dev/null 2>&1; then
+    scutil --nc stop "SDP 2" >/dev/null 2>&1 || true
+    # 等旧进程退出
+    for i in $(seq 1 10); do
+        pgrep -x SDPNE >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    pgrep -x SDPNE >/dev/null 2>&1 && { pkill -x SDPNE 2>/dev/null || true; sleep 1; }
+    echo "    旧扩展已停止"
+else
+    echo "    无运行中的扩展"
+fi
+
 echo "==> 等待隧道建立"
-for i in $(seq 1 20); do
+for i in $(seq 1 25); do
     if scutil --nc list 2>/dev/null | grep -q "com.alick.sdp-proxy.*Connected"; then
         echo "    已连接（第 ${i} 次检查）"
         break
+    fi
+    # 隧道被停掉时，UI 的 OnDemand / 自动重启会把它拉起；若没有则手动触发
+    if [ "$i" = "6" ]; then
+        scutil --nc start "SDP 2" >/dev/null 2>&1 || true
     fi
     sleep 1
 done

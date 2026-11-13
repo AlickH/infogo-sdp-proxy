@@ -17,6 +17,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var lastConfigStamp: Date?
     /// 各引擎自述状态
     private var engineStatus: [String: [String: Any]] = [:]
+    /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
+    private var appliedFingerprint: String?
 
     /// **进程退出诊断**：扩展被外部终止时，stopTunnel 不一定被调用
     /// （SIGKILL 直接消失）。装上信号处理器 + atexit，把能捕获的退出原因
@@ -137,6 +139,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         // 必须先建立虚拟网卡，再启动引擎的读写循环
         let settings = d.buildSettings()
+        let fingerprint = d.settingsFingerprint()
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self = self else { return }
             if let error = error {
@@ -144,6 +147,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 completionHandler(error)
                 return
             }
+            self.appliedFingerprint = fingerprint
             d.start(configs: configs) { startError in
                 if let startError = startError {
                     Diag.log("merged", "引擎启动失败: \(startError.localizedDescription)")
@@ -280,12 +284,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self else { completion("error:released"); return }
             let settings = d.buildSettings()
+            let fingerprint = d.settingsFingerprint()
             self.setTunnelNetworkSettings(settings) { error in
                 if let error {
                     Diag.log("merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
                     completion("error:settings")
                     return
                 }
+                self.appliedFingerprint = fingerprint
                 Diag.log("merged", "热更新完成 features=\(wanted.sorted()) 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
             }
@@ -385,11 +391,19 @@ final class MergedProvider: NEPacketTunnelProvider {
         for engine in list {
             engine.prepare(config: configs[engine.name] ?? [:])
         }
-        let settings = d.buildSettings()
-        setTunnelNetworkSettings(settings) { error in
+        // 内容没变就不要重建：setTunnelNetworkSettings 会重置整条隧道的网络栈，
+        // 正在传数据的其它引擎（WG）也会被打断，用户看到的就是「WG 也跟着重启」。
+        // TS 登录成功会回调这里，但登录只改自己的地址/路由，不该波及别人。
+        let fingerprint = d.settingsFingerprint()
+        guard fingerprint != appliedFingerprint else {
+            Diag.log("merged", "网络设置无变化，跳过重建")
+            return
+        }
+        setTunnelNetworkSettings(d.buildSettings()) { [weak self] error in
             if let error = error {
                 Diag.log("merged", "更新网络设置失败: \(error.localizedDescription)")
             } else {
+                self?.appliedFingerprint = fingerprint
                 Diag.log("merged", "网络设置已更新 " +
                          list.map { "\($0.name)=\($0.addresses.count)地址/\($0.routes.count)路由" }
                              .joined(separator: " "))
