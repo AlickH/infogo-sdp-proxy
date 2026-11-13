@@ -291,6 +291,16 @@ final class PacketDispatcher {
                 if self.isSkipped(domain) { return false }
                 return self.decideProxy(domain: domain, port: port)
             }
+            // 熔断：上游连续失败时把 DNS 退回系统设置，让用户至少能上网。
+            //
+            // 这是「不依赖本模块正确性」的兜底——DNS 接管一旦出问题，
+            // 整机所有解析都会失败，而那时用户连诊断都做不了。宁可放弃
+            // 域名规则，也不能让网络不可用。
+            proxy.onCircuitBreak = { [weak self] reason in
+                guard let self else { return }
+                Diag.log("dns", "熔断触发：\(reason)")
+                self.breakDNS(reason: reason)
+            }
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -394,6 +404,30 @@ final class PacketDispatcher {
         let list = lock.withLock { engines }
         for e in list { e.stop() }
     }
+
+    /// 熔断：放弃 DNS 接管，恢复系统 DNS。
+    ///
+    /// 做法是清掉 dnsProxy 并把网络设置重新下发一次（不带 dnsSettings
+    /// 的 matchDomains=[""]）。这样系统回到用引擎自带的 DNS，
+    /// 域名规则失效但网络可用。
+    private func breakDNS(reason: String) {
+        lock.lock()
+        let hadProxy = dnsProxy != nil
+        dnsProxy = nil
+        lock.unlock()
+        guard hadProxy else { return }
+
+        Diag.log("dns", "已停止 DNS 代理，正在恢复系统 DNS")
+        // 重新下发网络设置：buildSettings 会因为 dnsUpstreams 存在而
+        // 仍然接管，所以先把上游清空——它同时是「不接管」的判据。
+        lock.lock()
+        dnsUpstreams = []
+        lock.unlock()
+        onSettingsDirty?("DNS 熔断：\(reason)")
+    }
+
+    /// 请求重新下发网络设置（由 MergedProvider 注入）
+    var onSettingsDirty: ((String) -> Void)?
 
     /// 域名是否命中 skip-proxy 列表。
     /// 列表项可以是精确域名、后缀（`.corp`）或 CIDR（对域名查询不适用）。

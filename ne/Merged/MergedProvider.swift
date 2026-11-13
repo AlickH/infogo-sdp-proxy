@@ -117,6 +117,13 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         let d = PacketDispatcher(flow: packetFlow)
         d.setExtraExcludes(extraExcludes)
+        // DNS 熔断后需要重新下发网络设置，才能让系统 DNS 失效我们、
+        // 回到引擎自带的那份。这里注入一个「重下发」的入口。
+        d.onSettingsDirty = { [weak self] reason in
+            guard let self else { return }
+            Diag.log("merged", "重新下发网络设置：\(reason)")
+            self.reapplySettings()
+        }
         // 不再有「兜底引擎」：未命中任何规则或路由时一律直连。
         //
         // 原先兜底给 SDP，语义是「未命中全部交给企业网关」——只在企业
@@ -417,6 +424,26 @@ final class MergedProvider: NEPacketTunnelProvider {
             return Profile()
         }
         return ProfileYAML.parse(text)
+    }
+
+    /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。
+    ///
+    /// 必须清掉 appliedFingerprint，否则 setTunnelNetworkSettings 的
+    /// 跳过逻辑会认为「设置没变」而不执行。
+    private func reapplySettings() {
+        guard let d = dispatcher else { return }
+        appliedFingerprint = nil
+        let settings = d.buildSettings()
+        let fingerprint = d.settingsFingerprint()
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                Diag.log("merged", "重下发失败: \(error.localizedDescription)")
+                return
+            }
+            self.appliedFingerprint = fingerprint
+            Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
+        }
     }
 
     /// 把运行状态写进共享文件，UI 只读这个来渲染界面。

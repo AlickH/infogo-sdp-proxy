@@ -135,7 +135,7 @@ final class DnsProxy {
     private let pool: FakeIPPool
     /// 上游 DNS 地址（配置里的，或系统快照）
     private var upstreams: [String]
-    private let queue = DispatchQueue(label: "dns.proxy", qos: .userInitiated)
+    private let workQueue = DispatchQueue(label: "dns.proxy", qos: .userInitiated, attributes: .concurrent)
 
     /// 判定「这个域名该不该走隧道」。返回 true 才分配假 IP。
     ///
@@ -144,6 +144,39 @@ final class DnsProxy {
     /// 改不到源地址，应用会因为「回包来源与自己连的地址不符」而 RST。
     /// 所以直连的域名必须返回真实 IP，让它根本不进隧道。
     var shouldProxy: ((_ domain: String, _ port: UInt16?) -> Bool)?
+
+    /// 连续失败次数达到这个值就熔断。
+    /// 取值偏小：宁可误熔断（退回系统 DNS，用户还能上网），
+    /// 也不要让整机解析长时间不可用。
+    private static let failureThreshold = 5
+
+    /// 连续上游失败计数
+    private var consecutiveFailures = 0
+    private let failureLock = NSLock()
+
+    /// 熔断回调：由 PacketDispatcher 注入，用于把 DNS 退回系统设置。
+    /// 触发后本对象应被视为不可用，调用方负责重建。
+    var onCircuitBreak: ((_ reason: String) -> Void)?
+
+    /// 记录一次成功/失败，必要时熔断。
+    private func noteResult(success: Bool, domain: String) {
+        failureLock.lock()
+        if success {
+            consecutiveFailures = 0
+            failureLock.unlock()
+            return
+        }
+        consecutiveFailures += 1
+        let n = consecutiveFailures
+        failureLock.unlock()
+
+        if n >= Self.failureThreshold {
+            // 只触发一次：把计数清零，避免反复回调
+            failureLock.lock(); consecutiveFailures = 0; failureLock.unlock()
+            Diag.log("dns", "连续 \(n) 次上游失败，熔断：退回系统 DNS")
+            onCircuitBreak?("连续 \(n) 次上游失败（最后域名 \(domain)）")
+        }
+    }
 
     init(pool: FakeIPPool, upstreams: [String]) {
         self.pool = pool
@@ -169,13 +202,35 @@ final class DnsProxy {
         // 带 PORT 条件的会被跳过，由分类器在数据面再判一次。
         let wantsFake = (qtype == 1) && (shouldProxy?(domain, nil) ?? false)
 
-        queue.async { [weak self] in
+        // 单次查询的硬超时。
+        //
+        // 由 queryUpstream 用一次性令牌保证只回调一次：上游可能并发返回
+        // 多个结果，超时后也可能有迟到者。没有这个令牌，completion 会被
+        // 调用多次，或者干脆一次都不调用（应用侧干等十几秒）。
+        let once = Once()
+
+        // 兜底计时器：无论上游发生什么，2 秒后必有结果回给应用。
+        // 回 nil 让调用方构造 SERVFAIL —— 明确失败远好过无限等待。
+        let timer = DispatchWorkItem { [weak self] in
+            guard once.claim() else { return }
+            Diag.log("dns", "查询超时 \(domain)")
+            self?.noteResult(success: false, domain: domain)
+            completion(nil)
+        }
+        workQueue.asyncAfter(deadline: .now() + 2, execute: timer)
+
+        queryUpstream(query, domain: domain) { [weak self] response in
             guard let self else { return }
-            guard let response = self.queryUpstream(query) else {
+            guard once.claim() else { return }
+            timer.cancel()
+
+            guard let response else {
                 Diag.log("dns", "上游无响应 \(domain)")
+                self.noteResult(success: false, domain: domain)
                 completion(nil)
                 return
             }
+            self.noteResult(success: true, domain: domain)
             let answers = DnsMessage.parseAnswers(response)
             let realIPs = answers.map(\.ip)
             if !realIPs.isEmpty {
@@ -197,44 +252,36 @@ final class DnsProxy {
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
-    /// 向上游发查询。
+    /// 向上游发查询，**完全异步**。
     ///
-    /// **并发发给所有上游，取最先返回的那个**。串行重试的问题很实际：
-    /// 列表里第一个是 Tailscale 的 MagicDNS（100.100.100.100），它在
-    /// TS 没连上时不可达，串行逻辑要等满 3 秒超时才试下一个。期间所有
-    /// 依赖解析的连接都卡着——观感就是「开了隧道就断网」。
+    /// 上一版用 DispatchGroup.wait 在串行队列里阻塞等结果——队列被占住，
+    /// 迟到的回复回调要排到它后面，于是永远等不到。表现就是接管 DNS
+    /// 之后全系统解析超时。
     ///
-    /// 并发后最坏情况等于单个上游的超时，而不是 N 倍。
-    private func queryUpstream(_ query: Data) -> Data? {
+    /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
+    /// 用过的令牌保证只回调一次。
+    private func queryUpstream(_ query: Data, domain: String,
+                               completion: @escaping (Data?) -> Void) {
         let targets = upstreams
-        guard !targets.isEmpty else { return nil }
+        guard !targets.isEmpty else { completion(nil); return }
 
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var result: Data?
-        var answered = false
-
+        let once = Once()
         for server in targets {
-            group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
-                defer { group.leave() }
-                // 已经有答案就不再发：省一次无用请求
-                lock.lock(); let skip = answered; lock.unlock()
-                if skip { return }
-
                 guard let data = Self.ask(server: server, query: query) else { return }
-                lock.lock()
-                if !answered { answered = true; result = data }
-                lock.unlock()
+                guard once.claim() else { return }
+                completion(data)
+                _ = domain
             }
         }
-        // 最多等 3 秒；到点有谁返回就用谁
-        _ = group.wait(timeout: .now() + 3)
-        lock.lock(); defer { lock.unlock() }
-        return result
+        // 所有上游都失败时也要回调一次，否则调用方只能等超时计时器
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            guard once.claim() else { return }
+            completion(nil)
+        }
     }
 
-    /// 向单个上游发一次查询（同步、带超时）。
+    /// 向单个上游发一次查询（同步、带 socket 超时）。
     private static func ask(server: String, query: Data) -> Data? {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
@@ -245,7 +292,7 @@ final class DnsProxy {
         addr.sin_port = in_port_t(53).bigEndian
         guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
 
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let sent = withUnsafePointer(to: &addr) { p in
@@ -262,5 +309,23 @@ final class DnsProxy {
         let n = recv(fd, &resp, resp.count, 0)
         guard n > 12 else { return nil }
         return Data(resp[0..<n])
+    }
+}
+
+/// 一次性令牌：保证 completion 只被调用一次。
+///
+/// DNS 查询会遇到「多个上游并发返回」和「超时后仍有迟到者」两种情况，
+/// 没有这个令牌，completion 可能被调用多次（写回重复包）或一次都不
+/// 被调用（应用干等）。两者都是必须避免的。
+final class Once {
+    private var done = false
+    private let lock = NSLock()
+
+    /// 抢占执行权；返回 true 表示本次调用是第一个，应该继续执行。
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
