@@ -247,24 +247,15 @@ final class MergedTunnel: @unchecked Sendable {
 
     /// 生成扩展侧 MergedProvider 需要的配置
     func providerConfiguration() -> [String: Any] {
+        // 与 providerConfigurationLocked 共用同一份实现：两处各写一套时
+        // 加字段极易漏改一边，或像这里一度写出重复键
+        // （"nodes" 出现两次 → Swift 直接 fatalError: duplicate keys，
+        //  App 启动即崩溃）。
+        //
+        // 这里必须先取锁——但 locked 版本假定调用方已持锁，所以不能
+        // 直接在外面再加一次（NSLock 不可重入，会死锁）。
         lock.lock(); defer { lock.unlock() }
-        return [
-            "features": _features.sorted(),
-            "sdp": _configs["sdp"] ?? [:],
-            "wg": _configs["wg"] ?? [:],
-            "ts": _configs["ts"] ?? [:],
-            "nodes": nodePayloadsLocked(),
-            // 命中这些网段的流量走 DIRECT（不经过任何隧道）。
-            // 与 excludedRoutes 的区别：后者是把网段整体推给内核、
-            // 作用于所有流量；这里是规则级别的，后续可挂到具体节点。
-            "directRoutes": _directRoutes,
-            // 完整规则（按顺序生效）。有它时扩展优先用规则引擎，
-            // directRoutes 退化为简写形式。
-            "rules": _rules,
-            // 节点列表：扩展据此为每个节点创建独立的引擎实例，
-            // 同一 kind 可以有多个（多节点并行）。
-            "nodes": _nodes.map { ["id": $0.id, "kind": $0.kind, "enabled": $0.enabled] },
-        ]
+        return providerConfigurationLocked()
     }
 
     /// 迁移：删掉旧架构里 .wg / .ts 两条 VPN 配置。
