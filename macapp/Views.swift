@@ -1066,3 +1066,38 @@ struct TSEditSheet: View {
     }
 }
 
+
+/// 面板顶栏：✕ / 标题 / ✓。规则、节点、配置等面板共用，保证形制一致。
+@ViewBuilder
+func sheetHeader(_ title: String,
+                 onCancel: @escaping () -> Void,
+                 onConfirm: @escaping () -> Void) -> some View {
+    VStack(spacing: 0) {
+        HStack {
+            Button(action: onCancel) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.secondary.opacity(0.15))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.borderless)
+
+            Spacer()
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+
+            Button(action: onConfirm) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Color.accentColor)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        Divider()
+    }
+}

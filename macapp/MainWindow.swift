@@ -62,7 +62,6 @@ struct MainWindowView: View {
     @State private var wgImportText = ""
     @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
-    @State private var showRuleEditor = false
     /// 配置面板（代理详情 + 规则）
     @State private var showProfile = false
     /// 通用设置面板（跳过代理列表）
@@ -210,7 +209,7 @@ struct MainWindowView: View {
             // 避免按钮在页面里到处飘。
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    showRuleEditor = true
+                    NotificationCenter.default.post(name: .ruleAdd, object: nil)
                 } label: {
                     Label("添加规则", systemImage: "plus")
                 }
@@ -284,7 +283,7 @@ struct MainWindowView: View {
     private var detail: some View {
         switch selection {
         case .overview: OverviewPane(model: model)
-        case .rules: RulesPane(model: model, showEditor: $showRuleEditor)
+        case .rules: RulesPane(model: model)
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
         case .policy: PolicyPane(model: model)

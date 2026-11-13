@@ -212,3 +212,8 @@ extension Notification.Name {
     /// 配置页的「重新载入」按钮
     static let profileReload = Notification.Name("sdp.profile.reload")
 }
+
+extension Notification.Name {
+    /// 规则页标题栏的「添加规则」
+    static let ruleAdd = Notification.Name("sdp.rule.add")
+}
