@@ -14,9 +14,6 @@ struct WGConfig: Codable, Equatable, Identifiable {
     var allowedIPs = "0.0.0.0/0"
     var keepalive = "25"
     var mtu = "1420"
-    /// 已废弃：按需连接现在是 VPN 总开关的全局设置（MergedVPN.onDemand）。
-    /// 保留字段只为兼容旧的配置文件解码，不再参与任何逻辑。
-    var onDemand = false
 
     init() {}
 
@@ -32,7 +29,6 @@ struct WGConfig: Codable, Equatable, Identifiable {
         allowedIPs = try c.decodeIfPresent(String.self, forKey: .allowedIPs) ?? "0.0.0.0/0"
         keepalive = try c.decodeIfPresent(String.self, forKey: .keepalive) ?? "25"
         mtu = try c.decodeIfPresent(String.self, forKey: .mtu) ?? "1420"
-        onDemand = try c.decodeIfPresent(Bool.self, forKey: .onDemand) ?? false
     }
 
     var publicKey: String? {

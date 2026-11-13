@@ -20,24 +20,11 @@ struct TSConfig: Codable, Equatable, Identifiable {
     var routes = "100.64.0.0/10"
     var acceptDNS = true
     var mtu = "1280"
-    /// 已废弃：按需连接现在是 VPN 总开关的全局设置（MergedVPN.onDemand）。
-    /// 保留字段只为兼容旧的配置文件解码，不再参与任何逻辑。
-    var onDemand = false
-
-    // 以下三项底层 tsnet 引擎不支持，保留字段只为兼容旧配置文件的反序列化，
-    // 界面上已不再展示：advertiseRoutes（广播子网）、exitNode、shieldIncoming。
-    // acceptRoutes 也无意义——tsnet 会自动接受对端广播的子网路由。
-    var advertiseRoutes = ""
-    var exitNode = ""
-    var acceptRoutes = true
-    var shieldIncoming = false
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, controlURL, authKey, hostname, routes
-        case advertiseRoutes, exitNode, acceptDNS, acceptRoutes
-        case shieldIncoming, mtu, onDemand
+        case id, name, controlURL, authKey, hostname, routes, acceptDNS, mtu
     }
 
     init(from decoder: Decoder) throws {
@@ -48,13 +35,8 @@ struct TSConfig: Codable, Equatable, Identifiable {
         authKey = try c.decodeIfPresent(String.self, forKey: .authKey) ?? ""
         hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
         routes = try c.decodeIfPresent(String.self, forKey: .routes) ?? "100.64.0.0/10"
-        advertiseRoutes = try c.decodeIfPresent(String.self, forKey: .advertiseRoutes) ?? ""
-        exitNode = try c.decodeIfPresent(String.self, forKey: .exitNode) ?? ""
         acceptDNS = try c.decodeIfPresent(Bool.self, forKey: .acceptDNS) ?? true
-        acceptRoutes = try c.decodeIfPresent(Bool.self, forKey: .acceptRoutes) ?? true
-        shieldIncoming = try c.decodeIfPresent(Bool.self, forKey: .shieldIncoming) ?? false
         mtu = try c.decodeIfPresent(String.self, forKey: .mtu) ?? "1280"
-        onDemand = try c.decodeIfPresent(Bool.self, forKey: .onDemand) ?? false
     }
 
     var displayName: String {
@@ -554,8 +536,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // authKey 留空 = 交互式登录：连上后拿到 authURL 就自动拉起浏览器
         autoOpenLogin = cfg.authKey.trimmingCharacters(in: .whitespaces).isEmpty
 
-        // 只传扩展真正会读的键（advertiseRoutes / exitNode / acceptRoutes
-        // 底层 tsnet 引擎没有对应能力）
+        // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
             "controlURL": cfg.controlURL,
             "authKey": cfg.authKey,
