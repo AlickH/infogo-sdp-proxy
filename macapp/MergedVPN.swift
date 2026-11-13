@@ -28,6 +28,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     private var manager: NETunnelProviderManager?
     private var lastLoggedStatus: NEVPNStatus?
+    private var lastWasConnectedFlag = false
+    /// 自动重连的退避，连上后复位
+    private var reconnectBackoff: TimeInterval = 1
+    private var reconnectScheduled = false
     private var observer: NSObjectProtocol?
 
     override init() {
@@ -137,7 +141,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func stop() {
-        note("stop() 总开关关闭 调用栈=" + Thread.callStackSymbols.prefix(6).joined(separator: " <- "))
+        note("stop() 总开关关闭")
         // 可能还没加载过 manager，先加载再停，避免漏掉已存在的连接
         refresh { mgr in mgr?.connection.stopVPNTunnel() }
         syncStatus()
@@ -298,8 +302,31 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 状态变化一律落日志，便于确认「隧道何时、因何断开」
         if lastLoggedStatus != status {
             lastLoggedStatus = status
-            note("状态变化 status=\(status.rawValue) (\(statusText)) wanted=\(wanted)")
+            // 从「已连接」掉下去时标注出来：这是排查「隧道为什么断」的关键点
+            let dropped = (status != .connected && lastWasConnectedFlag)
+            note("状态变化 status=\(status.rawValue) (\(statusText)) wanted=\(wanted)" +
+                 (dropped ? "  ← 从已连接掉线" : ""))
         }
+        if status == .connected { lastWasConnectedFlag = true }
+        else if status == .disconnected { lastWasConnectedFlag = false }
+
+        // 自愈：总开关开着、但隧道自己掉了（扩展失败/系统回收）时自动拉起来。
+        // 加退避，避免扩展反复失败时疯狂重试。
+        if wanted, status == .disconnected, !reconnectScheduled {
+            reconnectScheduled = true
+            let backoff = min(reconnectBackoff, 30)
+            DispatchQueue.main.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                guard let self else { return }
+                self.reconnectScheduled = false
+                let now = self.manager?.connection.status ?? .invalid
+                guard self.wanted, now == .disconnected else { return }
+                self.note("检测到隧道已断开，自动重连（退避 \(backoff)s）")
+                do { try self.manager?.connection.startVPNTunnel() }
+                catch { self.note("自动重连失败: \(error.localizedDescription)") }
+                self.reconnectBackoff = min(self.reconnectBackoff * 2, 30)
+            }
+        }
+        if status == .connected { reconnectBackoff = 1 }
         // 只有「是否连上」真的变了才发通知，避免下游再触发一轮读取
         if wasConnected != connected {
             NotificationCenter.default.post(name: .mergedVPNStatusChanged, object: nil)

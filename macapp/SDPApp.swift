@@ -292,7 +292,16 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     private var lastSyncedState = ""
     private var lastToken = ""
-    private var lastNEConfigKey = ""
+    /// 上次已下发给扩展的策略指纹。
+    ///
+    /// **必须持久化**：之前只是内存变量，App 每次重启都从 "" 开始，
+    /// 于是「策略表变了」永远成立，启动后必然触发一次重连——表现就是
+    /// 刚启动时 VPN 先断开再连上。
+    private static let lastNEConfigKeyKey = "sdp.neConfigKey"
+    private var lastNEConfigKey: String {
+        get { UserDefaults.standard.string(forKey: Self.lastNEConfigKeyKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: Self.lastNEConfigKeyKey) }
+    }
 
     func syncFromEngine() {
         let previous = lastSyncedState
@@ -314,11 +323,17 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         if engine.state == "connected", !neDisabledByEnv, snapshotRules.count > 10, configKey != lastNEConfigKey {
             // 策略表加载完成后才刷新扩展配置，避免用内置规则（错误 resid）启动。
             // 只更新配置，不擅自改功能开关，也不重新激活扩展。
+            let isFirstApply = lastNEConfigKey.isEmpty
             lastNEConfigKey = configKey
             if MergedTunnel.shared.isEnabled("sdp") {
                 MergedTunnel.shared.set("sdp", enabled: true, config: buildNEConfig())
-                // 策略表变了，规则必须立即生效，这里明确要求重连一次
-                MergedVPN.shared.reconnectForFeatures()
+                // 已经下发过策略、且内容确实变了，才要求重连让新规则生效；
+                // 首次下发（App 刚装/刚升级）只保存配置，隧道不用重建。
+                if isFirstApply {
+                    MergedVPN.shared.saveFeaturesOnly()
+                } else {
+                    MergedVPN.shared.reconnectForFeatures()
+                }
             }
         }
         if engine.state != "connected" {
