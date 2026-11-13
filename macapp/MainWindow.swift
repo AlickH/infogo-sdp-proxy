@@ -112,9 +112,22 @@ struct MainWindowView: View {
                         //
                         // searchable 只挂在日志页上：挂在根视图会让所有页面
                         // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
-                        LogsPane(model: model,
-                                 search: $logSearch,
-                                 searchOpen: $logSearchOpen)
+                        LogsPane(model: model, search: $logSearch)
+                            // 系统搜索组件（macOS 14+）：isPresented 控制
+                            // 展开/收起——未展开时工具栏只显示搜索图标，
+                            // 点击图标后系统自己接管展开与聚焦。
+                            .searchable(
+                                text: $logSearch,
+                                isPresented: $logSearchOpen,
+                                placement: .toolbar,
+                                prompt: "搜索日志"
+                            )
+                            // 收起搜索或离开日志页时清空关键字：
+                            // 否则框虽然收起了，过滤还在悄悄生效。
+                            .onChange(of: logSearchOpen) { _, open in
+                                if !open { logSearch = "" }
+                            }
+                            .onDisappear { logSearch = ""; logSearchOpen = false }
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
                     } else {
@@ -179,15 +192,6 @@ struct MainWindowView: View {
             }
 
         case .logs:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    logSearchOpen.toggle()
-                } label: {
-                    Label("搜索", systemImage: "magnifyingglass")
-                }
-                .help("搜索日志（⌘F）")
-                .keyboardShortcut("f", modifiers: .command)
-            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     LogStore.shared.scheduleReload()
