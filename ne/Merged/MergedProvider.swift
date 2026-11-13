@@ -58,8 +58,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         let features = Set((cfg["features"] as? [String]) ?? ["sdp"])
         Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
 
-        let nodes = (cfg["nodes"] as? [[String: Any]]) ?? []
-        let nodeSpecs = Self.resolveNodes(features: features, nodes: nodes, cfg: cfg)
+        let profile = Self.loadProfile()
+        let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
         let engineList = buildEngines(nodeSpecs)
         guard !engineList.isEmpty else {
             completionHandler(MergedProviderError.noFeature)
@@ -264,9 +264,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 按节点列表决定要哪些引擎，与冷启动的 buildEngines 保持同一套语义。
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
         // 否则热更新会漏掉第二个同类型节点。
-        let nodeSpecs = Self.resolveNodes(features: features,
-                                          nodes: (cfg["nodes"] as? [[String: Any]]) ?? [],
-                                          cfg: cfg)
+        let nodeSpecs = Self.resolveNodes(profile: Self.loadProfile(), cfg: cfg)
         let wanted = Set(nodeSpecs.map(\.id))
         let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
 
@@ -368,17 +366,24 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。
         // 这一段把「规则只写名字」和「实际投递给谁」解耦：以后加新的
         // 代理类型或多节点，只要名字能查到引擎，规则格式不用变。
-        let byName = Dictionary(engines.map { ($0.name, $0) },
-                                uniquingKeysWith: { a, _ in a })
+        // 名字匹配**不区分大小写**：配置文件里写 SDP / WG / TS 更自然，
+        // 而引擎内部名是小写的。这个差异曾让规则被静默跳过——日志里
+        // 只剩 MATCH，用户以为规则写对了却没生效。
+        var byName: [String: TunnelEngine] = [:]
+        for e in engines { byName[e.name.lowercased()] = e }
         func resolve(_ policy: String) -> Outbound? {
-            let name = policy.trimmingCharacters(in: .whitespaces)
-            if name.uppercased() == "DIRECT" { return .direct }
-            if name.uppercased() == "REJECT" { return .reject }
+            let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "direct" { return .direct }
+            if name == "reject" { return .reject }
             if let e = byName[name] { return .tunnel(e) }
             return nil
         }
 
         guard !profile.rules.isEmpty else { return nil }
+        if !profile.proxies.isEmpty {
+            let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
+            Diag.log("rule", "配置里的代理: \(names)")
+        }
         return RuleEngine.build(ruleLines: profile.rules, resolvePolicy: resolve)
     }
 
@@ -454,28 +459,85 @@ final class MergedProvider: NEPacketTunnelProvider {
         let config: [String: Any]
     }
 
-    /// 把 features / nodes 归一化成节点规格列表。
-    /// 冷启动与热更新共用，保证两条路径行为一致。
+    /// 从配置档案的 proxies 生成节点规格。
     ///
-    /// 配置从 `nodes[i].config` 取：同一 kind 的多个节点各用各的。
-    /// 没有 config 时退回顶层 `cfg[kind]`——兼容只有一个节点的旧配置。
-    private static func resolveNodes(features: Set<String>,
-                                     nodes: [[String: Any]],
-                                     cfg: [String: Any]) -> [NodeSpec] {
+    /// **proxies 是唯一真相源**：配了几个代理就建几个引擎，代理名既是
+    /// 引擎名也是规则里引用的名字。不存在另一套 nodes 需要同步——
+    /// 那正是「规则引用 TS、引擎却叫 ts」这类问题的来源。
+    ///
+    /// 每个代理的字段（privateKey / endpoint / allowedIPs …）原样
+    /// 作为该引擎的配置传下去。
+    private static func resolveNodes(profile: Profile, cfg: [String: Any]) -> [NodeSpec] {
         var out: [NodeSpec] = []
-        for item in nodes {
-            let id = (item["id"] as? String) ?? ""
-            let kind = (item["kind"] as? String) ?? ""
-            let enabled = (item["enabled"] as? Bool) ?? true
-            guard enabled, !id.isEmpty, !kind.isEmpty else { continue }
-            let own = (item["config"] as? [String: Any])
-            let fallback = (cfg[kind] as? [String: Any]) ?? [:]
-            out.append(NodeSpec(id: id, kind: kind, config: own ?? fallback))
-        }
-        if out.isEmpty {
-            for f in features.sorted() {
-                out.append(NodeSpec(id: f, kind: f, config: (cfg[f] as? [String: Any]) ?? [:]))
+        for proxy in profile.proxies {
+            let kind = proxy.type.lowercased()
+            // 只支持这三种；未识别的类型显式跳过并记录，
+            // 不静默当成某种默认类型
+            guard ["sdp", "wireguard", "tailscale"].contains(kind) else {
+                Diag.log("merged", "跳过不支持的代理类型「\(proxy.type)」: \(proxy.name)")
+                continue
             }
+
+            // 配置来源有两类，职责不同：
+            //   - profile.yaml：用户写的静态字段（endpoint、密钥…）
+            //   - 登录流程写入的运行时配置（SDP 的 routes / token / rules，
+            //     WG 的 endpoint 解析结果等），存在 ne-config.json 里
+            // 运行时配置优先：它是最新的真实状态，用户不该也不需要
+            // 往配置文件里抄 112 条企业网段。
+            var config = Self.engineConfig(kind: kind, fields: proxy.fields)
+            // 运行时配置按「kind 名」和「代理名」两个键找，取先命中的
+            for key in [proxy.name, kind] {
+                if let runtime = cfg[key] as? [String: Any] {
+                    for (k, v) in runtime { config[k] = v }
+                    break
+                }
+            }
+            out.append(NodeSpec(id: proxy.name, kind: kind, config: config))
+        }
+        return out
+    }
+
+    /// 把 YAML 里的人类写法转成引擎期望的类型。
+    ///
+    /// 配置文件里 `allowedIPs: 10.0.0.0/24, 10.1.0.0/16` 比 YAML 列表
+    /// 好写得多，而引擎要的是 `[String]`。这里按字段类型做转换，
+    /// 顺带补上引擎用到的默认值。
+    private static func engineConfig(kind: String, fields: [String: String]) -> [String: Any] {
+        func list(_ key: String) -> [String] {
+            guard let raw = fields[key] else { return [] }
+            return raw.split(separator: ",")
+                      .map { $0.trimmingCharacters(in: .whitespaces) }
+                      .filter { !$0.isEmpty }
+        }
+        func int(_ key: String) -> Int? {
+            guard let raw = fields[key] else { return nil }
+            return Int(raw.trimmingCharacters(in: .whitespaces))
+        }
+
+        var out: [String: Any] = [:]
+        switch kind {
+        case "wireguard":
+            if let v = fields["privateKey"] { out["privateKey"] = v }
+            if let v = fields["peerPublicKey"] { out["peerPublicKey"] = v }
+            if let v = fields["endpoint"] { out["endpoint"] = v }
+            out["allowedIPs"] = list("allowedIPs")
+            out["addresses"] = list("address")
+            out["dns"] = list("dns")
+            if let v = int("mtu") { out["mtu"] = v }
+            if let v = int("keepalive") { out["persistentKeepalive"] = v }
+        case "tailscale":
+            if let v = fields["controlURL"] { out["controlURL"] = v }
+            if let v = fields["hostname"] { out["hostname"] = v }
+            if let v = fields["authKey"] { out["authKey"] = v }
+            out["routes"] = list("routes")
+            if let v = int("mtu") { out["mtu"] = v }
+        case "sdp":
+            // SDP 的网关/令牌由登录流程维护，配置文件里通常留空；
+            // 用户显式写了就用用户的。
+            if let v = fields["gateway"] { out["gateways"] = list("gateway") }
+            if let v = fields["token"] { out["token"] = v }
+        default:
+            break
         }
         return out
     }
