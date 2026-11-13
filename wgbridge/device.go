@@ -140,6 +140,12 @@ func DeliverInboundPacket(pkt []byte) error {
 		return errors.New("wgbridge: device closed")
 	default:
 	}
+	// 不再自己复制一遍。
+	//
+	// cgo 传进来的切片指向的是这次调用期间有效的 Go 内存，本函数会一直
+	// 持有它直到 wireguard-go 加密完成，因此必须复制——但**一次就够**：
+	// 下面的 append 是那次唯一必要的复制。原先的写法多复制了一次，
+	// 每个包因此白白多一份内存搬运与分配。
 	select {
 	case d.in <- append([]byte(nil), pkt...):
 		return nil

@@ -108,19 +108,15 @@ final class TSEngine: TunnelEngine {
 
     func deliver(_ packet: Data) {
         runtime.deliver(packet)
-        let seq = bumpDeliver()
-        if seq <= 12 || seq % 200 == 0 {
-            Diag.log("ts", "deliver #\(seq) \(packet.count)B")
+        // 与 WG 一致：计数器不再为日志专门加锁，采样也放宽
+        deliverSeq &+= 1
+        if deliverSeq <= 12 || deliverSeq % 2000 == 0 {
+            Diag.log("ts", "deliver #\(deliverSeq) \(packet.count)B")
         }
     }
 
-    private let seqLock = NSLock()
+    /// 单写者（dispatcher 回调）访问，无需加锁
     private var deliverSeq = 0
-    private func bumpDeliver() -> Int {
-        seqLock.lock(); defer { seqLock.unlock() }
-        deliverSeq += 1
-        return deliverSeq
-    }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 

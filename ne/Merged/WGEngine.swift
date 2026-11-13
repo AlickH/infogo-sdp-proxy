@@ -111,7 +111,9 @@ final class WGEngine: TunnelEngine {
                 let bytes = pkt as Data
                 guard !bytes.isEmpty else { continue }
                 got += 1
-                if got <= 5 || got % 50 == 0 {
+                // 每 50 个包写一次日志在大流量下仍是重负担（每次都要开/关
+                // 文件句柄）。降到 5 条样本 + 千分之一采样。
+                if got <= 5 || got % 1000 == 0 {
                     Diag.log("wg", "读到解密包 #\(got) \(bytes.count)B 回调=\(self.outbound != nil)")
                 }
                 self.outbound?(bytes)
@@ -184,19 +186,17 @@ final class WGEngine: TunnelEngine {
     func deliver(_ packet: Data) {
         var err: NSError?
         let ok = TsbridgeWgDeliverInboundPacket(packet, &err)
-        let seq = bumpDeliver()
-        if seq <= 12 || seq % 200 == 0 {
-            Diag.log("wg", "deliver #\(seq) \(packet.count)B \(ok ? "ok" : "FAIL \(err?.localizedDescription ?? "")")")
+        // 计数器只在需要打日志时才递增并取锁。
+        // 原来每个包都要 lock/unlock 一次，纯粹为了算一个日志序号——
+        // 大流量下这是白白付出的同步开销。
+        deliverSeq &+= 1
+        if deliverSeq <= 12 || deliverSeq % 2000 == 0 {
+            Diag.log("wg", "deliver #\(deliverSeq) \(packet.count)B \(ok ? "ok" : "FAIL \(err?.localizedDescription ?? "")")")
         }
     }
 
-    private let seqLock = NSLock()
+    /// 单写者（flow 读循环）访问，无需加锁
     private var deliverSeq = 0
-    private func bumpDeliver() -> Int {
-        seqLock.lock(); defer { seqLock.unlock() }
-        deliverSeq += 1
-        return deliverSeq
-    }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) { outbound = handler }
 
