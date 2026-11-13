@@ -167,13 +167,7 @@ struct MenuBarContent: View {
             .help("打开主窗口")
         }
         .padding(3)
-        .background {
-            if #available(macOS 26.0, *) {
-                Capsule().fill(.clear)
-            } else {
-                Capsule().fill(Color.primary.opacity(0.07))
-            }
-        }
+        .background { Capsule().fill(.clear) }
         .modifier(GlassTabBackground())
         .frame(maxWidth: .infinity)
     }
@@ -197,23 +191,11 @@ struct MenuBarContent: View {
 
     @ViewBuilder
     private func symbolIcon(_ name: String, active: Bool) -> some View {
-        if #available(macOS 15.0, *) {
-            Image(systemName: name)
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 24, height: 24)
-                .symbolEffect(.pulse, options: .repeating, isActive: active)
-                .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer), options: .nonRepeating))
-        } else if #available(macOS 14.0, *) {
-            Image(systemName: name)
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 24, height: 24)
-                .symbolEffect(.pulse, options: .repeating, isActive: active)
-                .contentTransition(.symbolEffect(.replace))
-        } else {
-            Image(systemName: name)
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 24, height: 24)
-        }
+        Image(systemName: name)
+            .font(.system(size: 18, weight: .semibold))
+            .frame(width: 24, height: 24)
+            .symbolEffect(.pulse, options: .repeating, isActive: active)
+            .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer), options: .nonRepeating))
     }
 
     private var headerBadgeText: String {
@@ -247,13 +229,7 @@ struct MenuBarContent: View {
 
     @ViewBuilder
     private func glassCircle<V: View>(_ content: V) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular.interactive(), in: .circle)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
-        }
+        content.glassEffect(.regular.interactive(), in: .circle)
     }
 
     private func iconButton(_ symbol: String, help: String, visible: Bool, active: Bool = false, action: @escaping () -> Void) -> some View {
@@ -820,23 +796,11 @@ struct PanelStatusIcon: View {
     }
 
     var body: some View {
-        if #available(macOS 15.0, *) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(.primary)
-                .symbolEffect(.pulse, options: .repeating, isActive: connected)
-                .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer), options: .nonRepeating))
-        } else if #available(macOS 14.0, *) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(.primary)
-                .symbolEffect(.pulse, options: .repeating, isActive: connected)
-                .contentTransition(.symbolEffect(.replace))
-        } else {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundColor(.primary)
-        }
+        Image(systemName: symbol)
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundColor(.primary)
+            .symbolEffect(.pulse, options: .repeating, isActive: connected)
+            .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer), options: .nonRepeating))
     }
 }
 
@@ -878,11 +842,7 @@ struct ExpandablePane<Content: View>: View {
 struct GlassTabBackground: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: .capsule)
-        } else {
-            content
-        }
+        content.glassEffect(.regular, in: .capsule)
     }
 }
 

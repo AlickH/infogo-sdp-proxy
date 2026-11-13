@@ -21,7 +21,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
+	<string>26.0</string>
 	<!-- 主窗口形态：需要 Dock 图标与菜单栏，不再是纯菜单栏应用 -->
 	<key>LSUIElement</key>
 	<false/>

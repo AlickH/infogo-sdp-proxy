@@ -6,6 +6,8 @@ import AppKit
 /// SDP 页：复用 menubar 面板里的登录流程（二维码 / 认证中 / 掉线 / 已登录）
 struct SDPPane: View {
     @ObservedObject var model: AppModel
+    /// 资源列表的展开状态由主窗口标题栏的按钮控制
+    @Binding var showResources: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -27,6 +29,30 @@ struct SDPPane: View {
             statusCard
 
             loginFlow
+
+            if showResources && !model.resources.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("可用资源 \(model.resources.count)")
+                    Card {
+                        VStack(spacing: 0) {
+                            ForEach(model.resources) { r in
+                                HStack(spacing: 10) {
+                                    Text(r.domain)
+                                        .font(.system(size: 11, design: .monospaced))
+                                    Spacer()
+                                    Text(r.ports.isEmpty ? "全部端口" : r.ports)
+                                        .font(.system(size: 10)).foregroundColor(.secondary)
+                                    Text("resid \(r.resid)")
+                                        .font(.system(size: 10)).foregroundColor(.secondary)
+                                        .frame(width: 72, alignment: .trailing)
+                                }
+                                .padding(.vertical, 5)
+                                if r.id != model.resources.last?.id { Divider() }
+                            }
+                        }
+                    }
+                }
+            }
 
             if !model.logsText.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -153,7 +179,7 @@ struct SDPPane: View {
 
 struct WireGuardPane: View {
     @ObservedObject var model: AppModel
-    @State private var showSheet = false
+    @Binding var showSheet: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -173,17 +199,7 @@ struct WireGuardPane: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    sectionTitle("配置")
-                    Spacer()
-                    Button("导入 .conf") { importPanel() }
-                        .buttonStyle(.link).font(.system(size: 11))
-                    Button("新建") {
-                        model.wgDraft = WGConfig()
-                        showSheet = true
-                    }
-                    .buttonStyle(.link).font(.system(size: 11))
-                }
+                sectionTitle("配置")
 
                 Card {
                     if model.wgConfigs.isEmpty {
@@ -253,7 +269,8 @@ struct WireGuardPane: View {
         .onTapGesture { model.selectWG(c.id) }
     }
 
-    private func importPanel() {
+    /// 导入 .conf：页面右上角和页内都调用它
+    static func importPanel(_ model: AppModel) {
         let panel = NSOpenPanel()
         panel.allowedFileTypes = ["conf", "txt"]
         panel.allowsMultipleSelection = false
@@ -270,7 +287,7 @@ struct WireGuardPane: View {
 
 struct TailscalePane: View {
     @ObservedObject var model: AppModel
-    @State private var showSheet = false
+    @Binding var showSheet: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -335,15 +352,7 @@ struct TailscalePane: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    sectionTitle("配置")
-                    Spacer()
-                    Button("新建") {
-                        model.tsDraft = TSConfig()
-                        showSheet = true
-                    }
-                    .buttonStyle(.link).font(.system(size: 11))
-                }
+                sectionTitle("配置")
                 Card {
                     if model.tsConfigs.isEmpty {
                         Text("暂无配置")

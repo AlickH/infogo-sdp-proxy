@@ -9,7 +9,7 @@ options:
   bundleIdPrefix: com.alick.sdp-proxy
   createIntermediateGroups: true
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "26.0"
   # app extension 形态：用 Automatic 签名，让 Xcode 自动挑/生成带
   # packet-tunnel-provider 能力的 Developer ID profile（手动指定旧 profile
   # 只授权 -systemextension 变体，会把这个 entitlement 在签名时剥掉）。
@@ -21,7 +21,7 @@ settings:
     # Swift 6 语言模式默认启用 complete 严格并发；SWIFT_STRICT_CONCURRENCY=minimal
     # 无法压住区域隔离（RBI）检查，故源码已按 Swift 6 规范修正（ResumeOnce / @unchecked Sendable）。
     SWIFT_STRICT_CONCURRENCY: minimal
-    MACOSX_DEPLOYMENT_TARGET: "13.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
     DEVELOPMENT_TEAM: KLU8GF65GP
     CODE_SIGN_STYLE: Automatic
     # 第三方静态库（hev / lwip / yaml）只有 arm64 切片，且目标机器均为 Apple Silicon，
