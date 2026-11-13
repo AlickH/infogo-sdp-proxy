@@ -78,6 +78,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 只有在确实建立了 NE 会话之后才注册状态观察者
     private func attachObserverIfNeeded() {
+        // 实验：暂时不注册观察者，验证它是否是 NE 重建的触发点
+        if ProcessInfo.processInfo.environment["SDP_EXP_NOOBS"] == "1" { return }
         guard observer == nil else { return }
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
@@ -179,7 +181,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func start() {
-        note("start() wanted=\(wanted)")
+        note("start() wanted=\(wanted) 栈=" + Thread.callStackSymbols.prefix(6)
+            .map { $0.components(separatedBy: " ").dropFirst(1).joined(separator: " ") }
+            .joined(separator: " <- "))
         // 启动时如果隧道本来就连着，且配置没变，直接复用，不要停掉重连——
         // 那会让界面先闪一下「正在断开…」再「正在连接…」，而实际上
         // VPN 连接是跨 App 重启保留的，本就没有断开过。
@@ -294,10 +298,17 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             //
             // Surge 的配置是 OnDemandEnabled = FALSE（只保留 rules 数组），
             // 隧道由扩展自己维持，UI 出现不会触发任何重建。
+            // OnDemand 必须关闭。
+            //
+            // 实测 nesessionmanager 日志，启用后每次 UI 进程出现都会：
+            //   Killing extension, pid 88166
+            //   ... starting on demand from process SDP (88240)
+            // 系统按规则主动重建会话，旧扩展被杀掉——这就是「UI 一开就断开重连」。
+            //
+            // Surge 的配置正是 OnDemandEnabled = FALSE（只留下 rules 数组），
+            // 隧道完全由扩展自己维持，UI 出现不触发任何重建。
             mgr.isOnDemandEnabled = false
-            let rule = NEOnDemandRuleConnect()
-            rule.interfaceTypeMatch = .any
-            mgr.onDemandRules = [rule]
+            mgr.onDemandRules = []
             manager = mgr
             let isNew = (existing == nil)
             func doSave() {
