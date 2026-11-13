@@ -62,11 +62,29 @@ final class MergedTunnel: @unchecked Sendable {
         SharedStore.writeConfig(providerConfigurationLocked())
     }
 
-    /// 在已持锁的前提下组装 providerConfiguration
+    /// 在已持锁的前提下组装 providerConfiguration。
+    ///
+    /// 每个节点带上自己的配置：`nodes[i].config`。扩展按节点建引擎时
+    /// 直接取这一份，不再按 kind 共用——否则 wg-home 与 wg-office 会拿
+    /// 同一份配置去连同一个对端，多节点等于没做。
+    ///
+    /// 同时保留旧的顶层 `sdp` / `wg` / `ts` 三份配置：老版本配置文件与
+    /// 现有 Manager 仍按 kind 读写，留着重启后的迁移路径更平滑。
     private func providerConfigurationLocked() -> [String: Any] {
         var out: [String: Any] = ["features": _features.sorted()]
-        for (k, v) in _configs { out[k] = v }
-        out["nodes"] = _nodes.map { ["id": $0.id, "kind": $0.kind, "enabled": $0.enabled] }
+        for (k, v) in _configs where k != "sdp" && k != "wg" && k != "ts" {
+            out[k] = v
+        }
+        out["sdp"] = _configs["sdp"] ?? [:]
+        out["wg"] = _configs["wg"] ?? [:]
+        out["ts"] = _configs["ts"] ?? [:]
+        out["nodes"] = _nodes.map { n -> [String: Any] in
+            var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
+            // 节点自己的配置优先；没有则回退到同类配置（兼容只有一个节点的场景）
+            if let own = _configs[n.id] { d["config"] = own }
+            else if let fallback = _configs[n.kind] { d["config"] = fallback }
+            return d
+        }
         return out
     }
 
@@ -85,6 +103,17 @@ final class MergedTunnel: @unchecked Sendable {
             _features.remove(name)
             _nodes.removeAll { $0.id == name }
         }
+        persistLocked()
+    }
+
+    /// 只写某个节点的配置，不动 features / 节点列表。
+    ///
+    /// 与 `set(_:enabled:config:)` 的区别：那个是「开关功能」的语义，
+    /// 会把 name 塞进 features。节点配置更新（比如改了 WG 的对端）
+    /// 不该改变功能开关状态，也不该把节点 id 当成功能名写进 features。
+    func setNodeConfig(_ id: String, config: [String: Any]) {
+        lock.lock(); defer { lock.unlock() }
+        _configs[id] = config
         persistLocked()
     }
 
@@ -184,6 +213,12 @@ final class MergedTunnel: @unchecked Sendable {
             "sdp": _configs["sdp"] ?? [:],
             "wg": _configs["wg"] ?? [:],
             "ts": _configs["ts"] ?? [:],
+            "nodes": _nodes.map { n -> [String: Any] in
+                var d: [String: Any] = ["id": n.id, "kind": n.kind, "enabled": n.enabled]
+                if let own = _configs[n.id] { d["config"] = own }
+                else if let fallback = _configs[n.kind] { d["config"] = fallback }
+                return d
+            },
             // 命中这些网段的流量走 DIRECT（不经过任何隧道）。
             // 与 excludedRoutes 的区别：后者是把网段整体推给内核、
             // 作用于所有流量；这里是规则级别的，后续可挂到具体节点。

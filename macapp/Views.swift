@@ -963,6 +963,35 @@ struct WGTextImportSheet: View {
     }
 }
 
+/// 「所属节点」选择：这份配置由哪个节点使用。
+///
+/// 空值表示未绑定，按 kind 的默认节点处理（单节点场景）。
+/// 两个编辑表单（WG / TS）共用，逻辑完全一样。
+struct NodePickerRow: View {
+    @Binding var nodeID: String
+    let kind: String
+
+    private var nodes: [TunnelNode] {
+        MergedTunnel.shared.nodes.filter { $0.kind == kind }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text("所属节点").font(.system(size: 10)).foregroundColor(.secondary)
+                .frame(width: 70, alignment: .leading)
+            Picker("", selection: $nodeID) {
+                Text("默认（\(kind)）").tag("")
+                ForEach(nodes) { n in
+                    Text(n.id).tag(n.id)
+                }
+            }
+            .labelsHidden()
+            .font(.system(size: 10))
+            Spacer()
+        }
+    }
+}
+
 struct WGEditSheet: View {
     @Binding var draft: WGConfig
     var onSave: () -> Void
@@ -972,6 +1001,7 @@ struct WGEditSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Text("WireGuard 配置").font(.system(size: 13, weight: .semibold))
             field("显示名称", $draft.name, placeholder: "列表里展示的名字")
+            NodePickerRow(nodeID: $draft.nodeID, kind: "wg")
             field("私钥", $draft.privateKey)
             HStack(spacing: 6) {
                 Text("公钥").font(.system(size: 10)).foregroundColor(.secondary)
@@ -1028,6 +1058,7 @@ struct TSEditSheet: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             field("Control URL", $draft.controlURL, placeholder: "https://controlplane.tailscale.com")
+            NodePickerRow(nodeID: $draft.nodeID, kind: "ts")
             field("设备名", $draft.hostname, placeholder: "留空则用系统主机名")
             field("Auth Key", $draft.authKey, placeholder: "留空则交互式登录（tskey-...）")
             field("捕获路由", $draft.routes, placeholder: "100.64.0.0/10")

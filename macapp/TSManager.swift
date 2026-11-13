@@ -20,11 +20,13 @@ struct TSConfig: Codable, Equatable, Identifiable {
     var routes = "100.64.0.0/10"
     var acceptDNS = true
     var mtu = "1280"
+    /// 这条配置归属的节点 id。空表示未绑定（旧数据），按 kind 处理。
+    var nodeID = ""
 
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case id, name, controlURL, authKey, hostname, routes, acceptDNS, mtu
+        case id, name, controlURL, authKey, hostname, routes, acceptDNS, mtu, nodeID
     }
 
     init(from decoder: Decoder) throws {
@@ -37,6 +39,7 @@ struct TSConfig: Codable, Equatable, Identifiable {
         routes = try c.decodeIfPresent(String.self, forKey: .routes) ?? "100.64.0.0/10"
         acceptDNS = try c.decodeIfPresent(Bool.self, forKey: .acceptDNS) ?? true
         mtu = try c.decodeIfPresent(String.self, forKey: .mtu) ?? "1280"
+        nodeID = try c.decodeIfPresent(String.self, forKey: .nodeID) ?? ""
     }
 
     var displayName: String {
@@ -574,10 +577,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
-        // disable 路径先清掉 enabled，无条件 set(true) 会把刚关掉的又打开
-        if MergedTunnel.shared.features.contains("ts") {
-            MergedTunnel.shared.set("ts", enabled: true, config: providerConfig)
-        }
+        // 配置属于哪个节点就写到哪个节点名下（同 kind 多节点各用各的）
+        let nodeId = cfg.nodeID.isEmpty ? "ts" : cfg.nodeID
+        MergedTunnel.shared.setNodeConfig(nodeId, config: providerConfig)
+        MergedTunnel.shared.setNodeConfig("ts", config: providerConfig)
 
         // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
         MergedVPN.shared.applyFeaturesLive { [weak self] in

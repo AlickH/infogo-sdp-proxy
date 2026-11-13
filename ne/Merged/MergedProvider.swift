@@ -59,7 +59,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
 
         let nodes = (cfg["nodes"] as? [[String: Any]]) ?? []
-        let engineList = buildEngines(features: features, nodes: nodes)
+        let nodeSpecs = Self.resolveNodes(features: features, nodes: nodes, cfg: cfg)
+        let engineList = buildEngines(nodeSpecs)
         guard !engineList.isEmpty else {
             completionHandler(MergedProviderError.noFeature)
             return
@@ -73,11 +74,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 「空 includedRoutes」当成「接管全部 IPv4 流量」，会装上默认路由，
         // 连 SDP 自己的网关地址（本该在 excludeRoutes 里）也一起吸进隧道，
         // 结果就是隧道显示已连接、三路流量全部出不去。
-        var built: [String: [String: Any]] = [:]
-        for name in ["sdp", "wg", "ts"] {
-            built[name] = (cfg[name] as? [String: Any]) ?? [:]
-        }
-        let configs = built
+        // 每个引擎的配置来自它自己的节点规格（同一 kind 的多个节点各用各的）
+        var configs: [String: [String: Any]] = [:]
+        for spec in nodeSpecs { configs[spec.id] = spec.config }
         for engine in engineList {
             engine.prepare(config: configs[engine.name] ?? [:])
         }
@@ -248,7 +247,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
         // 否则热更新会漏掉第二个同类型节点。
         let nodeSpecs = Self.resolveNodes(features: features,
-                                          nodes: (cfg["nodes"] as? [[String: Any]]) ?? [])
+                                          nodes: (cfg["nodes"] as? [[String: Any]]) ?? [],
+                                          cfg: cfg)
         let wanted = Set(nodeSpecs.map(\.id))
         let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
 
@@ -259,15 +259,15 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in nodeSpecs {
             let index = kindCount[spec.kind, default: 0]
             kindCount[spec.kind] = index + 1
-            let kindConfig = configs[spec.kind] ?? [:]
+            let nodeConfig = spec.config
             if let existing = current[spec.id] {
-                existing.prepare(config: kindConfig)
+                existing.prepare(config: nodeConfig)
                 next.append(existing)
             } else {
                 guard let built = makeEngine(id: spec.id, kind: spec.kind, index: index) else { continue }
-                built.prepare(config: kindConfig)
+                built.prepare(config: nodeConfig)
                 next.append(built)
-                toStart.append((built, kindConfig))
+                toStart.append((built, nodeConfig))
             }
         }
         _ = wanted
@@ -415,19 +415,36 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// 节点规格：id / 类型 / 该节点自己的配置。
+    struct NodeSpec {
+        let id: String
+        let kind: String
+        let config: [String: Any]
+    }
+
     /// 把 features / nodes 归一化成节点规格列表。
     /// 冷启动与热更新共用，保证两条路径行为一致。
+    ///
+    /// 配置从 `nodes[i].config` 取：同一 kind 的多个节点各用各的。
+    /// 没有 config 时退回顶层 `cfg[kind]`——兼容只有一个节点的旧配置。
     private static func resolveNodes(features: Set<String>,
-                                     nodes: [[String: Any]]) -> [(id: String, kind: String)] {
-        var out: [(id: String, kind: String)] = []
+                                     nodes: [[String: Any]],
+                                     cfg: [String: Any]) -> [NodeSpec] {
+        var out: [NodeSpec] = []
         for item in nodes {
             let id = (item["id"] as? String) ?? ""
             let kind = (item["kind"] as? String) ?? ""
             let enabled = (item["enabled"] as? Bool) ?? true
             guard enabled, !id.isEmpty, !kind.isEmpty else { continue }
-            out.append((id, kind))
+            let own = (item["config"] as? [String: Any])
+            let fallback = (cfg[kind] as? [String: Any]) ?? [:]
+            out.append(NodeSpec(id: id, kind: kind, config: own ?? fallback))
         }
-        if out.isEmpty { for f in features.sorted() { out.append((f, f)) } }
+        if out.isEmpty {
+            for f in features.sorted() {
+                out.append(NodeSpec(id: f, kind: f, config: (cfg[f] as? [String: Any]) ?? [:]))
+            }
+        }
         return out
     }
 
@@ -512,9 +529,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     ///
     /// 没有 nodes 字段时退回旧的 features 语义（一功能一节点、id 等于 kind），
     /// 现有配置无需迁移。
-    private func buildEngines(features: Set<String>,
-                              nodes: [[String: Any]]) -> [TunnelEngine] {
-        let specs = Self.resolveNodes(features: features, nodes: nodes)
+    private func buildEngines(_ specs: [NodeSpec]) -> [TunnelEngine] {
         var kindCount: [String: Int] = [:]
         var list: [TunnelEngine] = []
         for spec in specs {
