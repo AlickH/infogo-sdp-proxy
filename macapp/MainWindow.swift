@@ -105,8 +105,19 @@ struct MainWindowView: View {
                             .padding(.vertical, 16)
                     } else if selection == .logs {
                         // 日志页自己管滚动：套在外层 ScrollView 里的话，
-                        // 日志框会跟着页面一起滚，筛选栏与搜索框也会被推走。
+                        // 日志框会跟着页面一起滚，筛选栏也会被推走。
+                        //
+                        // searchable 只挂在日志页上：挂在根视图会让所有页面
+                        // 的标题栏都出现搜索框（日志搜索对其它页没有意义）。
                         LogsPane(model: model, search: $logSearch)
+                            // .automatic 而非 .toolbar：automatic 会按 macOS
+                            // 惯例先渲染成一个搜索图标，点击后才展开输入框；
+                            // .toolbar 是常驻展开的长条，占掉大半标题栏。
+                            .searchable(
+                                text: $logSearch,
+                                placement: .automatic,
+                                prompt: "搜索日志"
+                            )
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
                     } else {
@@ -123,12 +134,6 @@ struct MainWindowView: View {
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
             .toolbarTitleDisplayMode(.inlineLarge)
-            // 系统搜索组件：放在标题行右侧，⌘F 也能呼出
-            .searchable(
-                text: $logSearch,
-                placement: .toolbar,
-                prompt: "搜索日志"
-            )
             .toolbar { toolbarContent }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
