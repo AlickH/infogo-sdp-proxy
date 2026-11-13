@@ -34,6 +34,8 @@ struct RoutingRule {
         case domainSuffix(String)
         /// 域名包含该子串（`goog` 命中 `www.google.com`）
         case domainKeyword(String)
+        /// IP 属于该国家（如 "CN"）
+        case geoip(String)
         /// 按端口匹配（TCP/UDP 目的端口）
         case port(UInt16)
         /// 兜底：永远命中（只能出现在最后）
@@ -63,6 +65,11 @@ struct RoutingRule {
             // （比如一条 `goog` 覆盖所有 Google 域名）。要精确匹配
             // 请用 DOMAIN 或 DOMAIN-SUFFIX。
             return host.contains(keyword)
+        case .geoip(let code):
+            // GEOIP 只能对真实 IP 判定。假 IP 属于 198.18.0.0/16，
+            // 拿它查国家没有意义——那会一律落到「不属于任何国家」，
+            // 让 GEOIP 规则静默失效。这里直接用目的地址判断。
+            return GeoIPStore.shared.contains(code, ip: ctx.destination)
         case .port(let p):
             return ctx.port == p
         case .final:
@@ -163,43 +170,15 @@ final class RuleEngine {
                 continue
             }
 
-            let rule: RoutingRule
-            switch r.kind {
-            case .domain:
-                rule = RoutingRule(match: .domain(r.value.lowercased()),
-                                   outbound: outbound, source: line)
-            case .domainSuffix:
-                let v = r.value.lowercased().hasPrefix(".")
-                    ? String(r.value.lowercased().dropFirst()) : r.value.lowercased()
-                rule = RoutingRule(match: .domainSuffix(v),
-                                   outbound: outbound, source: line)
-            case .domainKeyword:
-                guard !r.value.isEmpty else {
-                    Diag.log("rule", "忽略空关键字: \(line)")
-                    continue
-                }
-                rule = RoutingRule(match: .domainKeyword(r.value.lowercased()),
-                                   outbound: outbound, source: line)
-            case .ipCIDR:
-                guard let prefix = IPPrefix(cidr: r.value) else {
-                    Diag.log("rule", "忽略非法 CIDR: \(r.value)")
-                    continue
-                }
-                rule = RoutingRule(match: .ipCIDR(prefix),
-                                   outbound: outbound, source: line)
-            case .port:
-                guard let port = UInt16(r.value), port > 0 else {
-                    Diag.log("rule", "忽略非法端口: \(r.value)")
-                    continue
-                }
-                rule = RoutingRule(match: .port(port), outbound: outbound, source: line)
-            case .ruleSet:
-                // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个。
-                //
-                // VALUE 有两种写法，都支持：
-                //   Surge  RULE-SET,https://x/list.txt,SDP
-                //   Clash  RULE-SET,apple,SDP      （名称在 rule-providers 里定义）
-                let entries = ruleSetEntries(for: r.value, providers: providers)
+            // MATCH 是兜底：单独存放，不参与常规匹配
+            if r.kind == .match {
+                finalRule = RoutingRule(match: .final, outbound: outbound, source: line)
+                continue
+            }
+
+            // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个
+            if r.kind == .ruleSet {
+                let entries = RuleSetLoader.load(source: providers[r.value] ?? r.value)
                 if entries.isEmpty {
                     Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
                     continue
@@ -207,19 +186,24 @@ final class RuleEngine {
                 var expanded = 0
                 for entry in entries {
                     guard let sub = ProfileRule.parse(entry + "," + r.policy) else { continue }
-                    if let rule = makeRule(sub, outbound: outbound, source: "\(entry),\(r.policy)") {
+                    if let rule = makeRule(sub, outbound: outbound,
+                                           source: "\(entry),\(r.policy)") {
                         rules.append(rule)
                         expanded += 1
                     }
                 }
                 Diag.log("rule", "规则集「\(r.value)」展开 \(expanded) 条 → \(r.policy)")
                 continue
-            case .match:
-                // MATCH 是兜底：记下来，不参与常规匹配
-                finalRule = RoutingRule(match: .final, outbound: outbound, source: line)
-                continue
             }
-            rules.append(rule)
+
+            // 单条解析与规则集展开共用 makeRule，避免两处逻辑分叉
+            // ——之前两条路径各写一套 switch，加类型时必须同时改两处，
+            // 漏一处该类型就静默失效。
+            if let rule = makeRule(r, outbound: outbound, source: line) {
+                rules.append(rule)
+            } else {
+                Diag.log("rule", "忽略无效规则: \(line)")
+            }
         }
 
         // 引擎自带路由排在用户规则之后、MATCH 之前。
@@ -267,6 +251,10 @@ final class RuleEngine {
         case .port:
             guard let port = UInt16(r.value), port > 0 else { return nil }
             return RoutingRule(match: .port(port), outbound: outbound, source: source)
+        case .geoip:
+            let code = r.value.uppercased()
+            guard !code.isEmpty else { return nil }
+            return RoutingRule(match: .geoip(code), outbound: outbound, source: source)
         case .ruleSet, .match:
             return nil
         }

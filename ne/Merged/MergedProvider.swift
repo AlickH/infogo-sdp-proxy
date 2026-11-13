@@ -371,6 +371,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 优先级藏在代码里，用户既看不到实际生效的规则，也无法预测
         // 改一处会影响什么。
         let profile = loadProfile()
+        // 初始化 GEOIP 数据：内置 CN 段 + 配置里的自定义源
+        GeoIPStore.shared.prepare(custom: profile.geoipSources)
 
         // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。
         // 这一段把「规则只写名字」和「实际投递给谁」解耦：以后加新的

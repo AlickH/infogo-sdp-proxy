@@ -25,6 +25,8 @@ struct Profile: Equatable {
     /// Clash 的 rule-providers 声明：名称 → 来源。
     /// Surge 风格直接写在规则里的 `RULE-SET,URL,策略` 不需要这一项。
     var ruleProviders: [String: String] = [:]
+    /// GEOIP 自定义数据源：国家代码 → URL，覆盖内置数据
+    var geoipSources: [String: String] = [:]
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
     var rules: [String] = []
@@ -102,6 +104,8 @@ struct ProfileRule: Equatable {
         case domainKeyword = "DOMAIN-KEYWORD"
         case ipCIDR = "IP-CIDR"
         case port = "PORT"
+        /// IP 所属国家，如 GEOIP,CN,DIRECT
+        case geoip = "GEOIP"
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。
         case ruleSet = "RULE-SET"
