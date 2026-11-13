@@ -253,6 +253,25 @@ final class PacketDispatcher {
         if dnsProxy == nil {
             dnsProxy = DnsProxy(pool: fakeIPPool, upstreams: upstreams)
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
+            // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
+            // 并且反查能拿回来。系统 DNS 未接管时，这是唯一能验证链路的路径。
+            if let proxy = dnsProxy {
+                let q = Self.buildQuery("bip.cscec5b.com.cn")
+                _ = proxy.handle(query: q) { [weak self] resp in
+                    guard let self, let resp else {
+                        Diag.log("dns", "自检失败：无响应")
+                        return
+                    }
+                    let ips = DnsMessage.parseAnswers(resp).map(\.ip)
+                    Diag.log("dns", "自检解析 = \(ips.joined(separator: ","))")
+                    guard let fake = ips.first else { return }
+                    if let back = self.fakeIPPool.lookup(fakeIP: fake) {
+                        Diag.log("dns", "自检反查 \(fake) → \(back.domain) 真实=\(back.realIPs.joined(separator: ","))")
+                    } else {
+                        Diag.log("dns", "自检反查 \(fake) 失败（表中无此地址）")
+                    }
+                }
+            }
         }
     }
 
@@ -336,6 +355,18 @@ final class PacketDispatcher {
         for e in list { e.stop() }
     }
 
+    /// 构造一个 A 查询报文（仅测试用）
+    static func buildQuery(_ domain: String) -> Data {
+        var d = Data([0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00])
+        for label in domain.split(separator: ".") {
+            d.append(UInt8(label.count))
+            d.append(contentsOf: Array(label.utf8))
+        }
+        d.append(0)
+        d.append(contentsOf: [0x00,0x01, 0x00,0x01])
+        return d
+    }
+
     /// 若这个包是发往我们 DNS 地址的查询，就地处理并返回 true。
     ///
     /// 注意扩展**不能**自己 bind 53：沙箱进程绑特权端口会 EACCES。
@@ -415,6 +446,22 @@ final class PacketDispatcher {
 
     /// 控制消息路由：约定首行是 `wg:` / `ts:` / `sdp:` 前缀
     func handleMessage(_ data: Data, completion: @escaping (Data?) -> Void) {
+        // 临时测试入口：`dns:<域名>` 主动走一次解析，返回分配的假 IP。
+        // 用于在系统 DNS 未接管的情况下验证假 IP 链路。
+        if let text = String(data: data, encoding: .utf8), text.hasPrefix("dns:") {
+            let domain = String(text.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            guard !domain.isEmpty, let proxy = lock.withLock({ dnsProxy }) else {
+                completion("no-proxy".data(using: .utf8)); return
+            }
+            let q = Self.buildQuery(domain)
+            _ = proxy.handle(query: q) { resp in
+                guard let resp else { completion(nil); return }
+                let answers = DnsMessage.parseAnswers(resp)
+                let text = answers.map(\.ip).joined(separator: ",")
+                completion(text.data(using: .utf8))
+            }
+            return
+        }
         let list = lock.withLock { engines }
         guard let text = String(data: data, encoding: .utf8),
               let target = list.first(where: { text.hasPrefix($0.name + ":") }),
@@ -494,9 +541,9 @@ final class PacketDispatcher {
                     outbound = nil
                 }
 
-                if self.shouldLogPacket(seq) {
+                if hit != nil || self.shouldLogPacket(seq) {
                     let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
-                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃")")
+                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
                 }
 
                 guard let outbound else { continue }
