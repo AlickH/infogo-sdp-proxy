@@ -113,6 +113,9 @@ func WgStatusOn(handle int32) string {
 
 func WgVersion() string { return wgVersion }
 
+// WgNewDevice 创建一个独立的 WireGuard 实例并返回句柄（>=1）。
+func WgNewDevice() int32 { return wgNewDevice() }
+
 // wgResolveEndpoints 把 UAPI 里 `endpoint=域名:端口` 的域名预先解析成 IP。
 //
 // wireguard-go 的 StdNetBind.ParseEndpoint 内部是 netip.ParseAddrPort，

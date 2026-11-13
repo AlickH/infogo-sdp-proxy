@@ -1,6 +1,7 @@
 import Foundation
 import NetworkExtension
 import Darwin
+import Tsbridge
 
 /// 合并后的唯一 Provider：一条 packet flow + 分类器 + 三个功能引擎。
 ///
@@ -57,7 +58,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         let features = Set((cfg["features"] as? [String]) ?? ["sdp"])
         Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
 
-        let engineList = buildEngines(features: features)
+        let nodes = (cfg["nodes"] as? [[String: Any]]) ?? []
+        let engineList = buildEngines(features: features, nodes: nodes)
         guard !engineList.isEmpty else {
             completionHandler(MergedProviderError.noFeature)
             return
@@ -467,16 +469,50 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     // MARK: - 构建
 
-    private func buildEngines(features: Set<String>) -> [TunnelEngine] {
+    /// 按节点列表创建引擎。
+    ///
+    /// 节点由 UI 侧下发（`providerConfiguration["nodes"]`），每项形如
+    /// `{"id":"wg-home","kind":"wg","enabled":true}`。同一 kind 可以有多个
+    /// 节点——这正是多节点并行运行的基础：每个节点拿到自己的 Go 实例
+    /// 句柄与独立设备，互不干扰。
+    ///
+    /// 没有 nodes 字段时退回旧的 features 语义（一功能一节点、id 等于 kind），
+    /// 现有配置无需迁移。
+    private func buildEngines(features: Set<String>,
+                              nodes: [[String: Any]]) -> [TunnelEngine] {
+        // 解析节点；老配置没有 nodes 时按 features 合成
+        var effective: [(id: String, kind: String)] = []
+        for item in nodes {
+            let id = (item["id"] as? String) ?? ""
+            let kind = (item["kind"] as? String) ?? ""
+            let enabled = (item["enabled"] as? Bool) ?? true
+            guard enabled, !id.isEmpty, !kind.isEmpty else { continue }
+            effective.append((id, kind))
+        }
+        if effective.isEmpty {
+            for f in features.sorted() { effective.append((f, f)) }
+        }
+
+        // 同一 kind 的第一个节点用句柄 0（保持与旧行为完全一致），
+        // 后续同类型节点各分配一个新句柄。
+        var kindCount: [String: Int] = [:]
         var list: [TunnelEngine] = []
-        if features.contains("sdp") {
-            list.append(SDPEngine())
-        }
-        if features.contains("wg") {
-            list.append(WGEngine())
-        }
-        if features.contains("ts") {
-            list.append(TSEngine(packetFlow: packetFlow))
+        for node in effective {
+            let index = kindCount[node.kind, default: 0]
+            kindCount[node.kind] = index + 1
+            switch node.kind {
+            case "sdp":
+                // SDP 是单一引擎：hev 只能跑一份，多节点无意义
+                if index == 0 { list.append(SDPEngine()) }
+            case "wg":
+                let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
+                list.append(WGEngine(name: node.id, handle: handle))
+            case "ts":
+                let handle = index == 0 ? 0 : TsbridgeNewDevice()
+                list.append(TSEngine(name: node.id, handle: handle, packetFlow: packetFlow))
+            default:
+                break
+            }
         }
         return list
     }

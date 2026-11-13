@@ -23,6 +23,8 @@ final class TSBridgeRuntime: TailscaleRuntime {
     /// true = 独立扩展模式，自己驱动 packetFlow；
     /// false = 合并模式，包由 PacketDispatcher 通过 deliver()/setOutboundHandler() 搬运。
     private let ownsFlow: Bool
+    /// Go 侧实例句柄：0 = 默认实例，其它值对应独立节点
+    private let handle: Int32
     private var outboundHandler: ((Data) -> Void)?
     private let lock = NSLock()
     private var _stopped = false
@@ -44,7 +46,8 @@ final class TSBridgeRuntime: TailscaleRuntime {
     /// 正在提交真实设置（避免每 2s 的 status 轮询重复提交）
     private var upgrading = false
 
-    init(packetFlow: NEPacketTunnelFlow, ownsFlow: Bool = true) {
+    init(packetFlow: NEPacketTunnelFlow, handle: Int32 = 0, ownsFlow: Bool = true) {
+        self.handle = handle
         self.flow = packetFlow
         self.ownsFlow = ownsFlow
     }
@@ -79,7 +82,7 @@ final class TSBridgeRuntime: TailscaleRuntime {
         }
         // gobind 生成的是 C 函数，NSError** 不导入成 Swift throws，需显式传 NSErrorPointer。
         var startErr: NSError?
-        guard TsbridgeStart(json, &startErr) else {
+        guard TsbridgeDeviceStart(handle, json, &startErr) else {
             completion(startErr ?? TSBridgeError.invalidConfig)
             return
         }
@@ -227,25 +230,25 @@ final class TSBridgeRuntime: TailscaleRuntime {
     func statusJSON() -> Data? {
         // 登录完成后控制面才有 100.x 地址，这里顺带把占位隧道升级为真实设置
         upgradeSettingsIfReady()
-        return TsbridgeStatus().data(using: .utf8)
+        return TsbridgeDeviceStatus(handle).data(using: .utf8)
     }
 
     func logout() {
         var err: NSError?
-        if !TsbridgeLogout(&err) { Self.logBridgeError("logout", err) }
+        if !TsbridgeLogoutOn(handle, &err) { Self.logBridgeError("logout", err) }
     }
 
     func stop(completion: @escaping () -> Void) {
         stopped = true
         var err: NSError?
-        if !TsbridgeStop(&err) { Self.logBridgeError("stop", err) }
+        if !TsbridgeDeviceStop(handle, &err) { Self.logBridgeError("stop", err) }
         completion()
     }
 
     /// 交互式登录（控制面随后会在 Status 里给出 authURL）
     func loginInteractive() {
         var err: NSError?
-        if !TsbridgeLoginInteractive(&err) { Self.logBridgeError("login", err) }
+        if !TsbridgeLoginInteractiveOn(handle, &err) { Self.logBridgeError("login", err) }
     }
 
     private static func logBridgeError(_ op: String, _ err: NSError?) {

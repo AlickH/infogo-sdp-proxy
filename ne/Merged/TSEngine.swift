@@ -11,7 +11,10 @@ import Tsbridge
 /// 因此不再需要「先建占位隧道再升级真实地址」；状态目录里已有登录态，
 /// `addresses` 直接从 TsbridgeStatus() 读真实 100.x 地址。
 final class TSEngine: TunnelEngine {
-    let name = "ts"
+    /// 引擎名。默认 "ts"（单节点行为不变）；多节点时由节点 id 决定。
+    let name: String
+    /// Go 侧实例句柄。0 = 默认实例。
+    private let handle: Int32
 
     private(set) var routes: [String] = []
     /// Tailscale 自己的 100.x 地址（tsnet 内部使用），不挂到 utun 上。
@@ -71,8 +74,10 @@ final class TSEngine: TunnelEngine {
         networkChange = handler
     }
 
-    init(packetFlow: NEPacketTunnelFlow) {
-        self.runtime = TSBridgeRuntime(packetFlow: packetFlow, ownsFlow: false)
+    init(name: String = "ts", handle: Int32 = 0, packetFlow: NEPacketTunnelFlow) {
+        self.name = name
+        self.handle = handle
+        self.runtime = TSBridgeRuntime(packetFlow: packetFlow, handle: handle, ownsFlow: false)
     }
 
     /// 只算路由 / 地址 / DNS / MTU，供 dispatcher 在建设置前调用。
