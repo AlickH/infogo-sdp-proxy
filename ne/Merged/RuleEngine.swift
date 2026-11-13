@@ -146,7 +146,6 @@ final class RuleEngine {
                       engines: [TunnelEngine],
                       defaultOutbound: Outbound?) -> RuleEngine? {
         let raw = (cfg["rules"] as? [[String: Any]]) ?? []
-        guard !raw.isEmpty else { return nil }
 
         let byName = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
         var rules: [RoutingRule] = []
@@ -208,12 +207,31 @@ final class RuleEngine {
             }
         }
 
-        // FINAL 保持在数组末尾传出去，由 init 单独摘出来——
-        // 它不参与常规匹配，只在引擎路由也未命中时生效。
+        // FINAL 追加在末尾，由 init 单独摘出来。
         rules.append(contentsOf: finals)
-        guard !rules.isEmpty else { return nil }
-        Diag.log("rule", "规则 \(rules.count) 条: " +
-                 rules.map(\.source).joined(separator: " | "))
-        return RuleEngine(rules: rules, defaultOutbound: defaultOutbound)
+
+        // 引擎自带路由也进同一张表，排在用户规则**之后**：
+        // 用户显式写下的规则优先，没写到的地方由「这条隧道负责哪些
+        // 网段」兜住。两套系统合并成一张有序列表后，就不存在
+        // 「谁抢先命中」的隐性顺序问题。
+        var engineRules: [RoutingRule] = []
+        for engine in engines {
+            for cidr in engine.routes {
+                guard let prefix = IPPrefix(cidr: cidr) else { continue }
+                engineRules.append(RoutingRule(match: .ipCIDR(prefix),
+                                               outbound: .tunnel(engine),
+                                               source: "\(engine.name):\(cidr)"))
+            }
+        }
+
+        // 顺序：用户规则 → 引擎路由 → FINAL
+        let finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
+        let userRules = rules.filter { if case .final = $0.match { return false } else { return true } }
+        let merged = userRules + engineRules + (finalRule.map { [$0] } ?? [])
+
+        guard !merged.isEmpty else { return nil }
+        Diag.log("rule", "规则 \(merged.count) 条（用户 \(userRules.count) / 引擎 \(engineRules.count)）: " +
+                 merged.map(\.source).joined(separator: " | "))
+        return RuleEngine(rules: merged, defaultOutbound: defaultOutbound)
     }
 }

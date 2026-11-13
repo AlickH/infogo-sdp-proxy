@@ -631,18 +631,16 @@ final class PacketDispatcher {
                     port: IPPrefix.destinationPort(of: packet),
                     domain: hit?.domain
                 )
-                // 顺序很重要，三层各有各的职责：
-                //   ① 用户规则（域名/IP/端口）—— 用户显式意图，最高优先
-                //   ② 引擎自带路由 —— 「这条隧道本来就负责这些地址」，
-                //      不能被 FINAL 抢走。WG 的 allowedIPs 属此列
-                //   ③ FINAL —— 其余全部流量
-                //   ④ 都没有 → 直连
+                // 只有一张表：用户规则 + 引擎自带路由 + FINAL 都在里面，
+                // 按顺序排列、首条命中。规则引擎为空时退回引擎路由表。
+                //
+                // 这样就不存在「两套系统谁先命中」的隐性顺序问题了。
                 if let rule = rules?.outbound(for: ctx) {
                     outbound = rule
-                } else if let engine = table?.match(dst)?.engine {
-                    outbound = .tunnel(engine)
                 } else if let final = rules?.finalOutbound {
                     outbound = final
+                } else if let engine = table?.match(dst)?.engine {
+                    outbound = .tunnel(engine)
                 } else if let d = defaultOut {
                     outbound = d
                 } else {
