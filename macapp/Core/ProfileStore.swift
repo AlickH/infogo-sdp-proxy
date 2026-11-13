@@ -30,13 +30,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         SharedStore.fileURL("profile.yaml")?.path ?? ""
     }
 
-    /// 用户可直接打开的那份（在 App 支持目录，可用 Finder 访问）
+    /// 用户可直接打开的那份。
+    ///
+    /// **与容器内的是同一个文件**（App Group 容器路径本身就可以在
+    /// Finder 里访问）。早先想再存一份到 Application Support，但那是
+    /// App 沙箱内的路径，扩展读不到——两份文件不同步正是「规则改了
+    /// 不生效」的根源。
     static var userVisibleURL: URL? {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory,
-                                                  in: .userDomainMask).first else { return nil }
-        let dir = base.appendingPathComponent("SDPProxy", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("profile.yaml")
+        SharedStore.fileURL("profile.yaml")
     }
 
     // MARK: - 读写
@@ -67,7 +68,23 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             profile = defaults
             persist(s)
         }
-        NSLog("[profile] 载入：代理 %d / 规则 %d", profile.proxies.count, profile.rules.count)
+        // 诊断：把这个结果写进容器日志，方便确认 load 到底跑没跑
+        if let url = SharedStore.fileURL("profile-debug.log") {
+            let msg = "load: loaded=\(loaded) proxies=\(profile.proxies.count) rules=\(profile.rules.count) containerPath=\(Self.containerPath) userVisible=\(Self.userVisibleURL?.path ?? "nil")\n"
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile(); h.write(Data(msg.utf8)); try? h.close()
+            } else {
+                try? msg.write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    /// 从磁盘重新读（丢弃内存中的值）
+    func reload() {
+        lock.lock()
+        loaded = false
+        lock.unlock()
+        load()
     }
 
     /// 用一段新的 YAML 文本替换当前档案。
@@ -116,16 +133,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     // MARK: - 持久化
 
     private func persist(_ content: String) {
-        if !Self.containerPath.isEmpty {
-            try? content.write(toFile: Self.containerPath, atomically: true, encoding: .utf8)
-        }
-        if let url = Self.userVisibleURL {
-            try? content.write(to: url, atomically: true, encoding: .utf8)
-        }
+        // 只有一份文件。两份会在「哪份是权威」上产生歧义，
+        // 而且沙箱内那份扩展根本读不到。
+        guard let url = Self.userVisibleURL else { return }
+        try? content.write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: - 默认档案
 
+    /// 首次运行时写入的默认档案。
+    ///
+    /// 只包含「让三条隧道各自的网段能通」的最小规则集——这些值
+    /// 来自各引擎的配置（WG 的 allowedIPs、TS 的 CGNAT 段），
+    /// 写出来是为了让用户**看见**它们也是一条条规则，可以改、可以删。
+    ///
+    /// 不预置任何企业内网规则：那些属于 SDP 服务端下发的内容。
     static func defaultProfile() -> Profile {
         var p = Profile()
         p.proxies = [
@@ -134,9 +156,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             .init(name: "TS", type: "tailscale"),
         ]
         p.rules = [
+            // Tailscale 的 CGNAT 段固定，先写出来
+            "IP-CIDR,100.64.0.0/10,TS",
+            // WireGuard 的 allowedIPs 由用户配置决定，默认常见值
+            "IP-CIDR,10.0.0.0/24,WG",
+            // 其余一律直连：不经隧道，不会因规则缺失而断网
             "MATCH,DIRECT",
         ]
         return p
     }
 
+}
+
+extension Notification.Name {
+    /// 配置页的「保存」按钮
+    static let profileSave = Notification.Name("sdp.profile.save")
+    /// 配置页的「重新载入」按钮
+    static let profileReload = Notification.Name("sdp.profile.reload")
 }

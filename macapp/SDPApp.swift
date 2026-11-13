@@ -490,6 +490,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         return list
     }
 
+    /// 配置档案变更后，让扩展热应用新规则（不重建隧道）
+    func applyProfileChange() {
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     /// 跳过代理的地址列表（通用设置）
     @Published var skipProxy: [String] = MergedTunnel.shared.skipProxy
 

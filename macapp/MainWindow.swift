@@ -63,6 +63,8 @@ struct MainWindowView: View {
     @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     @State private var showRuleEditor = false
+    /// 配置面板（代理详情 + 规则）
+    @State private var showProfile = false
     /// 通用设置面板（跳过代理列表）
     @State private var showGeneralSettings = false
     /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
@@ -149,6 +151,9 @@ struct MainWindowView: View {
             .toolbar { toolbarContent }
             .sheet(isPresented: $showGeneralSettings) {
                 GeneralSettingsSheet(model: model)
+            }
+            .sheet(isPresented: $showProfile) {
+                ProfileSheet(model: model)
             }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(

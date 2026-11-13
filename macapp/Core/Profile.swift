@@ -33,6 +33,50 @@ struct Profile: Equatable {
         /// 原始字段，各类型自己解释
         var fields: [String: String] = [:]
         var id: String { name }
+
+        /// 该类型有哪些字段、分别叫什么、是不是敏感值。
+        /// 界面据此渲染，新增类型只要在这里补一行。
+        static func schema(for type: String) -> [Field] {
+            switch type.lowercased() {
+            case "wireguard":
+                return [
+                    .init("privateKey", "私钥", secret: true),
+                    .init("address", "内网地址", hint: "10.0.0.3/32"),
+                    .init("peerPublicKey", "对端公钥"),
+                    .init("endpoint", "对端地址", hint: "host:port"),
+                    .init("allowedIPs", "允许网段", hint: "10.0.0.0/24"),
+                    .init("dns", "DNS", hint: "8.8.8.8"),
+                    .init("keepalive", "保活秒数", hint: "25"),
+                    .init("mtu", "MTU", hint: "1420"),
+                ]
+            case "tailscale":
+                return [
+                    .init("controlURL", "控制服务器", hint: "https://controlplane.tailscale.com"),
+                    .init("hostname", "设备名"),
+                    .init("authKey", "Auth Key", secret: true),
+                    .init("routes", "接受网段", hint: "100.64.0.0/10"),
+                    .init("mtu", "MTU", hint: "1280"),
+                ]
+            case "sdp":
+                return [
+                    .init("gateway", "网关", hint: "host:port"),
+                    .init("token", "令牌", secret: true),
+                ]
+            default:
+                return []
+            }
+        }
+
+        struct Field: Identifiable {
+            let key: String
+            let label: String
+            var hint: String = ""
+            var secret: Bool = false
+            var id: String { key }
+            init(_ key: String, _ label: String, hint: String = "", secret: Bool = false) {
+                self.key = key; self.label = label; self.hint = hint; self.secret = secret
+            }
+        }
     }
 
     struct ProxyGroup: Equatable, Identifiable {
