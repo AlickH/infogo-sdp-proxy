@@ -178,6 +178,14 @@ struct MainWindowView: View {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    showProfile = true
+                } label: {
+                    Label("配置", systemImage: "slider.horizontal.3")
+                }
+                .help("代理详情与分流规则")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
                     showGeneralSettings = true
                 } label: {
                     Label("通用设置", systemImage: "gearshape")
@@ -220,15 +228,9 @@ struct MainWindowView: View {
             }
 
         case .policy:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    newNodeID = ""
-                    showNodeSheet = true
-                } label: {
-                    Label("添加节点", systemImage: "plus")
-                }
-                .help("添加 WireGuard / Tailscale 节点")
-            }
+            // 策略组由配置文件定义（proxy-groups），页面只读展示；
+            // 新增/修改走「配置」面板，避免两处入口。
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
 
         case .sdp:
             ToolbarItem(placement: .primaryAction) {
@@ -285,9 +287,7 @@ struct MainWindowView: View {
         case .rules: RulesPane(model: model, showEditor: $showRuleEditor)
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
-        case .policy: PolicyPane(model: model,
-                                 showSheet: $showNodeSheet,
-                                 newNodeID: $newNodeID)
+        case .policy: PolicyPane(model: model)
         case .sdp: SDPPane(model: model)
         case .wireguard: WireGuardPane(model: model, showSheet: $showWGSheet)
         case .tailscale: TailscalePane(model: model, showSheet: $showTSSheet)

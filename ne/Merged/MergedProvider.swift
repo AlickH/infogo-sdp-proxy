@@ -373,11 +373,27 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 只剩 MATCH，用户以为规则写对了却没生效。
         var byName: [String: TunnelEngine] = [:]
         for e in engines { byName[e.name.lowercased()] = e }
+        // 策略组：规则可以引用组名，由组决定实际走哪个成员。
+        var groups: [String: Profile.ProxyGroup] = [:]
+        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+
         func resolve(_ policy: String) -> Outbound? {
             let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
             if name == "direct" { return .direct }
             if name == "reject" { return .reject }
             if let e = byName[name] { return .tunnel(e) }
+            // 组名 → 组内第一个可用成员。
+            //
+            // select 类型本应由用户手选，但当前没有选择状态的存储位置，
+            // 先按「第一个可用成员」处理；url-test / fallback 需要探测
+            // 延迟，也留待后续。三种类型现在都退化为「取第一个能建起的
+            // 成员」，行为确定、不会静默失败。
+            if let g = groups[name] {
+                for member in g.proxies {
+                    if let e = byName[member.lowercased()] { return .tunnel(e) }
+                }
+                Diag.log("rule", "策略组「\(g.name)」没有可用成员")
+            }
             return nil
         }
 

@@ -1,167 +1,80 @@
 import SwiftUI
 
-/// 策略页：节点与节点分组。
+/// 策略页：策略组（proxy-groups）。
 ///
-/// 「策略」对应 Surge 里的 Policy Group——把若干节点打包成一个组，
-/// 规则里可以引用组名而不是单个节点，从而在不改规则的前提下切换出口。
+/// 一个组包含若干代理，规则引用组名而不是单个代理。这样切换出口
+/// 只改组内的选择，不用改规则。
 ///
-/// 当前实现的最小闭环：节点列表（可启停、增删）+ 分组。
-/// 分组本身还没有路由语义（规则引用组名要等引擎支持按组展开），
-/// 但先把数据与界面立起来，后续接入时规则格式不变。
+/// 数据直接读写配置档案——组是配置的一部分，与代理、规则同源，
+/// 不存在另一套需要同步的节点列表。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
-    /// 由标题栏的「添加节点」按下时置 true
-    @Binding var showSheet: Bool
-    /// 节点名输入框的内容由窗口层持有，工具栏与面板共用
-    @Binding var newNodeID: String
-
-    @State private var newKind = "wg"
-    @State private var error = ""
+    @ObservedObject var store = ProfileStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
-            SectionBlock(title: "节点") {
-                if model.nodes.isEmpty {
-                    Text("暂无节点")
-                        .font(.system(size: 11)).foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(model.nodes) { n in
-                            nodeRow(n)
-                            if n.id != model.nodes.last?.id { Divider() }
-                        }
-                    }
+            if store.profile.proxyGroups.isEmpty {
+                emptyState
+            } else {
+                ForEach(Array(store.profile.proxyGroups.enumerated()), id: \.element.id) { idx, group in
+                    groupCard(index: idx, group: group)
                 }
             }
-
-        }
-        .sheet(isPresented: $showSheet) {
-            NodeAddSheet(
-                kind: $newKind,
-                nodeID: $newNodeID,
-                error: $error,
-                onCancel: { showSheet = false },
-                onAdd: {
-                    if addNode() { showSheet = false }
-                }
-            )
         }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("策略").font(.system(size: 15, weight: .semibold))
-            Text("管理参与隧道的节点；规则可指名到具体节点")
+            Text("策略组").font(.system(size: 15, weight: .semibold))
+            Text("规则可以引用组名；切换出口只需改组内成员，不用改规则")
                 .font(.system(size: 11)).foregroundColor(.secondary)
         }
     }
 
-    private func nodeRow(_ n: TunnelNode) -> some View {
-        let builtin = ["sdp", "wg", "ts"].contains(n.id)
-        return HStack(spacing: 10) {
-            Toggle("", isOn: Binding(
-                get: { n.enabled },
-                set: { model.setNodeEnabled(n.id, $0) }
-            ))
-            .labelsHidden().toggleStyle(.checkbox).controlSize(.mini)
+    private var emptyState: some View {
+        VStack(spacing: 8) {
+            Text("还没有策略组")
+                .font(.system(size: 12)).foregroundColor(.secondary)
+            Text("在「配置」里用 proxy-groups 添加，例如：")
+                .font(.system(size: 10)).foregroundColor(.secondary)
+            Text("""
+            proxy-groups:
+              - name: 自动
+                type: select
+                proxies: [wg-home, wg-office]
+            """)
+            .font(.system(size: 10, design: .monospaced))
+            .padding(8)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-            Text(n.id)
-                .font(.system(size: 12, design: .monospaced))
-
-            Text(kindLabel(n.kind))
-                .font(.system(size: 9)).foregroundColor(.secondary)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-
-            if builtin {
-                Text("内置")
+    private func groupCard(index: Int, group: Profile.ProxyGroup) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(group.name).font(.system(size: 12, weight: .medium))
+                Text(group.type)
                     .font(.system(size: 9)).foregroundColor(.secondary)
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                Spacer()
             }
-
-            Spacer()
-
-            if !builtin {
-                Button {
-                    model.removeNode(n.id)
-                } label: {
-                    Image(systemName: "trash").font(.system(size: 11))
-                }
-                .buttonStyle(.borderless).help("移除节点")
+            if group.proxies.isEmpty {
+                Text("没有成员").font(.system(size: 10)).foregroundColor(.secondary)
+            } else {
+                Text(group.proxies.joined(separator: " → "))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
             }
         }
-        .padding(.vertical, 6)
-    }
-
-    private func kindLabel(_ kind: String) -> String {
-        switch kind {
-        case "sdp": return "SDP"
-        case "wg": return "WireGuard"
-        case "ts": return "Tailscale"
-        default: return kind
-        }
-    }
-
-    @discardableResult
-    private func addNode() -> Bool {
-        let v = newNodeID.trimmingCharacters(in: .whitespaces)
-        guard !v.isEmpty else {
-            error = "节点名不能为空"
-            return false
-        }
-        if model.addNode(kind: newKind, id: v) {
-            newNodeID = ""
-            error = ""
-            return true
-        }
-        error = "节点名已存在"
-        return false
-    }
-}
-
-/// 添加节点面板：与规则编辑面板同样的形制（系统 Form + 顶栏）
-struct NodeAddSheet: View {
-    @Binding var kind: String
-    @Binding var nodeID: String
-    @Binding var error: String
-    var onCancel: () -> Void
-    var onAdd: () -> Void
-
-    var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader("添加节点", onCancel: onCancel, onConfirm: onAdd)
-
-            Form {
-                Section {
-                    Picker("协议", selection: $kind) {
-                        Text("WireGuard").tag("wg")
-                        Text("Tailscale").tag("ts")
-                    }
-                }
-
-                Section {
-                    TextField("节点名", text: $nodeID, prompt: Text("如 wg-home"))
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit { onAdd() }
-                } footer: {
-                    Text("同一协议可以有多个节点，各自独立运行；规则里按节点名指名。")
-                        .foregroundStyle(.secondary)
-                }
-
-                if !error.isEmpty {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .font(.system(size: 11))
-                    }
-                }
-            }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-        }
-        .frame(width: 440, height: 340)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 }

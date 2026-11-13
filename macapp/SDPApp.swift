@@ -482,10 +482,14 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     ///
     /// 取节点列表而不是固定的三个功能名：多节点后同一个协议可以有多个
     /// 实例（wg / wg-home / wg-office…），规则必须能指名到具体节点。
+    /// 规则可选的出站：配置档案里的代理名 + 两个保留名。
+    ///
+    /// 取 profile.proxies 而不是旧 nodes——后者是与配置文件并行的另一套
+    /// 定义，两边不同步时规则会引用到不存在的名字。
     var outboundChoices: [String] {
-        var list = ["direct", "reject"]
-        for n in MergedTunnel.shared.nodes where n.enabled {
-            list.append(n.id)
+        var list = ["DIRECT", "REJECT"]
+        for p in ProfileStore.shared.profile.proxies {
+            list.append(p.name)
         }
         return list
     }
