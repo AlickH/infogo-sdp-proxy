@@ -759,23 +759,6 @@ struct OverviewPane: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.large)
-
-            // 按需连接：全局设置，原先分散在 WG / TS 各自的配置表单里。
-            // 两者最终都作用于同一条合并隧道，按功能各配一份没有意义。
-            Toggle(isOn: Binding(
-                get: { model.vpnOnDemand },
-                set: { newValue in model.setVPNonDemand(newValue) }
-            )) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("按需连接").font(.system(size: 11))
-                    Text("联网时由系统自动建立隧道；关闭后需手动开启")
-                        .font(.system(size: 9))
-                        .foregroundColor(.secondary)
-                }
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity)
     }

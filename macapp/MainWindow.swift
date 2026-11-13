@@ -95,11 +95,17 @@ struct MainWindowView: View {
     private var toolbarContent: some ToolbarContent {
         switch selection {
         case .overview:
+            // 按需连接放在概览页右上角：它是隧道级别的全局设置，
+            // 与页面中央的总开关同属一类，不该散落在各功能页里。
             ToolbarItem(placement: .primaryAction) {
-                Button { model.quit() } label: {
-                    Label("退出", systemImage: "power")
+                Toggle(isOn: Binding(
+                    get: { model.vpnOnDemand },
+                    set: { model.setVPNonDemand($0) }
+                )) {
+                    Label("按需连接", systemImage: "bolt.horizontal.circle")
                 }
-                .help("退出")
+                .toggleStyle(.button)
+                .help("按需连接：联网时由系统自动建立隧道")
             }
 
         case .sdp:
