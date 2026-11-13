@@ -256,8 +256,44 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         syncFeatureFlags()
         wgDraft = wg.activeConfig ?? WGConfig()
         tsDraft = ts.activeConfig ?? TSConfig()
-        // WG/TS 的状态同样依赖 loadAllFromPreferences，启动阶段不调用，
-        // 等用户真的操作它们时再取（那时必然会建立本进程的 NE 会话）。
+        // WG/TS 的配置列表必须在这里主动拉一次。
+        //
+        // WGManager/TSManager 在 init 里已经 loadStore() 读好了磁盘配置，
+        // 但这边只订阅了它们的 objectWillChange —— 启动后没有状态变化，
+        // 订阅就不会触发，界面拿到的 wgConfigs/tsConfigs 一直是空数组，
+        // 表现为「重启后配置列表不见了，切一下通道开关才出现」
+        // （切开关会调 configureAndStart，触发 objectWillChange 才补上）。
+        //
+        // 注意只同步本地已加载的数据，不触碰 NetworkExtension。
+        syncWGList()
+        syncTSList()
+    }
+
+    /// 从 WGManager 同步配置列表与状态（不触发任何 NE 请求）
+    private func syncWGList() {
+        wgStatus = wg.statusText
+        wgActive = MergedTunnel.shared.isEnabled("wg")
+        wgError = wg.error
+        wgConfigs = wg.configs
+        wgActiveID = wg.activeID
+        wgLogsText = wg.logs.joined(separator: "\n")
+    }
+
+    /// 从 TSManager 同步配置列表与状态（不触发任何 NE 请求）
+    private func syncTSList() {
+        tsStatus = ts.statusText
+        tsActive = MergedTunnel.shared.isEnabled("ts")
+        tsError = ts.error
+        tsConfigs = ts.configs
+        tsActiveID = ts.activeID
+        tsLogsText = ts.logs.joined(separator: "\n")
+        tsBackendState = ts.backendState
+        tsSelfIP = ts.selfIP
+        tsTailnet = ts.tailnet
+        tsLoginURL = ts.loginURL
+        tsPeers = ts.peers
+        tsTrafficText = ts.trafficText
+        tsNeedsRelocation = ts.needsRelocation
     }
 
     func syncWGLogs() {

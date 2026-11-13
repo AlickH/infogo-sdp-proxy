@@ -135,11 +135,15 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - 配置存储
 
     func loadStore() {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.configPath)) else { return }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: Self.configPath)) else {
+            log("未找到配置文件: \(Self.configPath)")
+            return
+        }
         let dec = JSONDecoder()
         if let store = try? dec.decode(WGStore.self, from: data) {
             configs = store.configs
             activeID = store.activeID
+            log("已加载 \(configs.count) 条配置")
         } else if let old = try? dec.decode(WGConfig.self, from: data) {
             // 兼容旧的单配置格式
             var cfg = old
