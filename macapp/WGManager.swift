@@ -417,16 +417,12 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
-        // 配置属于哪个节点就写到哪个节点名下。
-        //
-        // 之前一律写 "wg"，导致同一 kind 的多个节点共用一份配置——
-        // wg-home 与 wg-office 会连同一个对端，多节点等于没做。
-        // nodeID 为空时退回 "wg"（旧数据、单节点场景）。
-        let nodeId = cfg.nodeID.isEmpty ? "wg" : cfg.nodeID
-        // 节点自己那份：setNodeConfig 只写配置，不改 features/节点列表
-        MergedTunnel.shared.setNodeConfig(nodeId, config: providerConfig)
-        // kind 级别也留一份：顶层的 wg 键仍有消费者（旧路径与调试）
-        MergedTunnel.shared.setNodeConfig("wg", config: providerConfig)
+        // 运行时配置的键必须与配置文件里该代理的**名字**一致——
+        // 扩展是按 proxy.name 去查的。之前一律写 "wg"，而配置里可能
+        // 叫 WG / wg-home，查不到就退化成空配置，隧道建不起来。
+        for name in MergedTunnel.shared.proxyNames(ofType: "wireguard") {
+            MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
+        }
         // 功能开关本身由 toggleWG / enable 负责，这里不重复动 features
 
         // 走热更新：只把新配置发给运行中的扩展，不动 VPN 配置。

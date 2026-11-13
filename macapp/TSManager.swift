@@ -577,10 +577,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
-        // 配置属于哪个节点就写到哪个节点名下（同 kind 多节点各用各的）
-        let nodeId = cfg.nodeID.isEmpty ? "ts" : cfg.nodeID
-        MergedTunnel.shared.setNodeConfig(nodeId, config: providerConfig)
-        MergedTunnel.shared.setNodeConfig("ts", config: providerConfig)
+        // 键必须与配置文件里该代理的名字一致（扩展按 proxy.name 查）
+        for name in MergedTunnel.shared.proxyNames(ofType: "tailscale") {
+            MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
+        }
 
         // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
         MergedVPN.shared.applyFeaturesLive { [weak self] in

@@ -134,6 +134,16 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 某类型在配置档案里的所有代理名。
+    ///
+    /// 运行时配置（登录态、密钥解析结果）要按这些名字存放，扩展才能
+    /// 按 proxy.name 查到自己的那份。类型名用 Clash 的写法。
+    func proxyNames(ofType type: String) -> [String] {
+        ProfileStore.shared.profile.proxies
+            .filter { $0.type.lowercased() == type.lowercased() }
+            .map(\.name)
+    }
+
     /// 只写某个节点的配置，不动 features / 节点列表。
     ///
     /// 与 `set(_:enabled:config:)` 的区别：那个是「开关功能」的语义，
