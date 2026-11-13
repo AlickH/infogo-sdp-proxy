@@ -473,13 +473,45 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
     /// 完整分流规则（按顺序生效）
     @Published var routingRules: [[String: String]] = MergedTunnel.shared.routingRules
-    /// 规则编辑器里「出站」可选的目标
+    /// 规则编辑器里「出站」可选的目标。
+    ///
+    /// 取节点列表而不是固定的三个功能名：多节点后同一个协议可以有多个
+    /// 实例（wg / wg-home / wg-office…），规则必须能指名到具体节点。
     var outboundChoices: [String] {
         var list = ["direct", "reject"]
-        if MergedTunnel.shared.isEnabled("sdp") { list.append("sdp") }
-        if MergedTunnel.shared.isEnabled("wg") { list.append("wg") }
-        if MergedTunnel.shared.isEnabled("ts") { list.append("ts") }
+        for n in MergedTunnel.shared.nodes where n.enabled {
+            list.append(n.id)
+        }
         return list
+    }
+
+    /// 节点列表（供多节点管理界面使用）
+    @Published var nodes: [TunnelNode] = MergedTunnel.shared.nodes
+
+    func reloadNodes() { nodes = MergedTunnel.shared.nodes }
+
+    /// 新增一个节点。同一 kind 可以有多个实例（各自独立句柄）。
+    @discardableResult
+    func addNode(kind: String, id: String) -> Bool {
+        let v = id.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return false }
+        guard MergedTunnel.shared.node(v) == nil else { return false }
+        MergedTunnel.shared.addNode(TunnelNode(id: v, kind: kind))
+        reloadNodes()
+        MergedVPN.shared.applyFeaturesLive()
+        return true
+    }
+
+    func removeNode(_ id: String) {
+        MergedTunnel.shared.removeNode(id)
+        reloadNodes()
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
+    func setNodeEnabled(_ id: String, _ enabled: Bool) {
+        MergedTunnel.shared.setNodeEnabled(id, enabled)
+        reloadNodes()
+        MergedVPN.shared.applyFeaturesLive()
     }
 
     /// 追加一条规则（插在 final 之前）。格式非法或已存在则返回 false。
@@ -575,6 +607,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         neActive = MergedTunnel.shared.isEnabled("sdp")
         wgActive = MergedTunnel.shared.isEnabled("wg")
         tsActive = MergedTunnel.shared.isEnabled("ts")
+        // 功能开关会同步增删节点，界面要跟着刷新
+        reloadNodes()
     }
 
     /// 页面开关：只登记 WireGuard 是否参与这条隧道。

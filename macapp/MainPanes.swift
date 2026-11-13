@@ -720,6 +720,8 @@ struct OverviewPane: View {
             // 开关区块吃掉剩余空间并居中（上下左右都居中）
             vpnSwitchBlock
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            nodesBlock
+                .fixedSize(horizontal: false, vertical: true)
             rulesBlock
                 .fixedSize(horizontal: false, vertical: true)
             // 卡片固定在页面底部，保持自然高度（不参与剩余空间分配）
@@ -737,6 +739,110 @@ struct OverviewPane: View {
     @State private var newRuleValue = ""
     @State private var newRuleOutbound = "direct"
     @State private var ruleError = ""
+
+    /// 节点管理：同一协议可以有多个实例（wg / wg-home / wg-office…），
+    /// 每个实例有独立的 Go 侧句柄与设备，规则可指名到具体节点。
+    @State private var newNodeKind = "wg"
+    @State private var newNodeID = ""
+    @State private var nodeError = ""
+
+    private var nodesBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+                Text("节点").font(.system(size: 11, weight: .medium))
+                Text("同一协议可多实例，规则按节点名指名")
+                    .font(.system(size: 9)).foregroundColor(.secondary)
+                Spacer()
+            }
+
+            if model.nodes.isEmpty {
+                Text("暂无节点")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+            } else {
+                ForEach(model.nodes) { n in
+                    HStack(spacing: 6) {
+                        Toggle("", isOn: Binding(
+                            get: { n.enabled },
+                            set: { model.setNodeEnabled(n.id, $0) }
+                        ))
+                        .labelsHidden().toggleStyle(.checkbox).controlSize(.mini)
+
+                        Text(n.id)
+                            .font(.system(size: 10, design: .monospaced))
+                        Text(kindLabel(n.kind))
+                            .font(.system(size: 9)).foregroundColor(.secondary)
+                            .padding(.horizontal, 4).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                        Spacer()
+                        // 内置三节点是功能开关的宿主，删掉会连功能一起没了
+                        if !["sdp", "wg", "ts"].contains(n.id) {
+                            Button {
+                                model.removeNode(n.id)
+                            } label: {
+                                Image(systemName: "minus.circle").font(.system(size: 10))
+                            }
+                            .buttonStyle(.borderless)
+                            .help("移除节点")
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Picker("", selection: $newNodeKind) {
+                    Text("WireGuard").tag("wg")
+                    Text("Tailscale").tag("ts")
+                }
+                .labelsHidden().frame(width: 100).font(.system(size: 10))
+
+                TextField("节点名，如 wg-home", text: $newNodeID)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 10, design: .monospaced))
+                    .onSubmit { addNode() }
+                Button("添加") { addNode() }
+                    .font(.system(size: 10))
+                    .disabled(newNodeID.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            if !nodeError.isEmpty {
+                Text(nodeError).font(.system(size: 9)).foregroundColor(.red)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.secondary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1)
+        )
+        .padding(.horizontal, 24)
+        .padding(.bottom, 8)
+    }
+
+    private func kindLabel(_ kind: String) -> String {
+        switch kind {
+        case "sdp": return "SDP"
+        case "wg": return "WireGuard"
+        case "ts": return "Tailscale"
+        default: return kind
+        }
+    }
+
+    private func addNode() {
+        let v = newNodeID.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return }
+        if model.addNode(kind: newNodeKind, id: v) {
+            newNodeID = ""
+            nodeError = ""
+        } else {
+            nodeError = "节点名已存在或为空"
+        }
+    }
 
     private var rulesBlock: some View {
         VStack(alignment: .leading, spacing: 6) {

@@ -115,6 +115,32 @@ final class MergedTunnel: @unchecked Sendable {
         return _nodes
     }
 
+    /// 新增节点
+    func addNode(_ node: TunnelNode) {
+        lock.lock(); defer { lock.unlock() }
+        guard !_nodes.contains(where: { $0.id == node.id }) else { return }
+        _nodes.append(node)
+        _nodes.sort { $0.id < $1.id }
+        persistLocked()
+    }
+
+    /// 按 id 删除节点。
+    /// 同时把它从 features 里摘掉（若有），否则冷启动会按 features 又建回来。
+    func removeNode(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        _nodes.removeAll { $0.id == id }
+        _features.remove(id)
+        persistLocked()
+    }
+
+    func setNodeEnabled(_ id: String, _ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard let idx = _nodes.firstIndex(where: { $0.id == id }) else { return }
+        _nodes[idx].enabled = enabled
+        if enabled { _features.insert(id) } else { _features.remove(id) }
+        persistLocked()
+    }
+
     /// 按 id 查节点
     func node(_ id: String) -> TunnelNode? {
         lock.lock(); defer { lock.unlock() }
