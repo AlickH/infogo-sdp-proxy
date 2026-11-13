@@ -42,6 +42,17 @@ struct QRWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ wv: WKWebView, context: Context) {
+        // 禁用 WebView 自身的滚动与回弹：官方登录页在小视口里本来就能滚，
+        // 嵌进固定大小的框后用户一划二维码就跑了。
+        // 必须在视图已进入层级后设置，makeNSView 阶段 enclosingScrollView 还是 nil。
+        if let sv = wv.enclosingScrollView {
+            sv.hasHorizontalScroller = false
+            sv.hasVerticalScroller = false
+            sv.horizontalScrollElasticity = .none
+            sv.verticalScrollElasticity = .none
+            sv.drawsBackground = false
+        }
+
         guard !url.isEmpty, context.coordinator.loadedURL != url else { return }
         context.coordinator.loadedURL = url
         context.coordinator.onLoaded = onLoaded
@@ -66,6 +77,12 @@ struct QRWebView: NSViewRepresentable {
           var panel = document.querySelector('.loginPanel');
           if (panel) { panel.style.marginTop = '-120px'; }
           document.documentElement.style.background = '#ffffff';
+          // 锁死页面滚动：官方页在小视口里可滚，嵌进固定大小的框后
+          // 用户一划就会把二维码拖出可视区。
+          var css = document.createElement('style');
+          css.textContent = 'html,body{overflow:hidden !important;' +
+            'overscroll-behavior:none !important;touch-action:none !important;}';
+          document.head.appendChild(css);
         })();
         """
 
