@@ -18,8 +18,9 @@ import (
 )
 
 var (
-	wgMu      sync.Mutex
-	wgDev     *device.Device
+	wgMu sync.Mutex
+	// 按句柄索引的 wireguard-go 设备。句柄 0 = 默认实例（旧 API 用它）。
+	wgDevs    = map[int32]*device.Device{}
 	wgVersion = "0.0.2"
 )
 
@@ -33,17 +34,25 @@ var (
 //	allowed_ip=10.0.0.0/24
 //	endpoint=host:port
 //	persistent_keepalive_interval=25
-func WgStart(uapi string) error {
+func WgStart(uapi string) error { return WgStartOn(0, uapi) }
+
+// WgStartOn 用 UAPI 配置启动指定句柄的 WireGuard 设备。
+func WgStartOn(handle int32, uapi string) error {
 	wgMu.Lock()
 	defer wgMu.Unlock()
 
-	if wgDev != nil {
-		wgDev.Close()
-		wgDev = nil
+	if old := wgDevs[handle]; old != nil {
+		old.Close()
+		delete(wgDevs, handle)
 	}
-	wgResetDevice()
+	if handle == 0 {
+		wgResetDevice()
+	}
 
-	d := wgGetDevice()
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return fmt.Errorf("tsbridge/wg: no such device %d", handle)
+	}
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) { wgLogf("[wg] "+format, args...) },
 		Errorf:   func(format string, args ...any) { wgLogf("[wg] ERROR "+format, args...) },
@@ -53,35 +62,44 @@ func WgStart(uapi string) error {
 	if err != nil {
 		return err
 	}
-	wgDev = device.NewDevice(d, conn.NewStdNetBind(), logger)
-	if err := wgDev.IpcSet(resolved); err != nil {
-		wgDev.Close()
-		wgDev = nil
+	newDev := device.NewDevice(d, conn.NewStdNetBind(), logger)
+	if err := newDev.IpcSet(resolved); err != nil {
+		newDev.Close()
 		return fmt.Errorf("tsbridge/wg: IpcSet 失败: %w", err)
 	}
-	wgDev.Up()
-	wgLogf("[wg] 设备已启动")
+	newDev.Up()
+	wgDevs[handle] = newDev
+	wgLogf("[wg] 设备已启动 handle=%d", handle)
 	return nil
 }
 
 // WgStop 关闭设备并丢弃内存队列。
-func WgStop() error {
+func WgStop() error { return WgStopOn(0) }
+
+// WgStopOn 关闭指定句柄的设备。
+func WgStopOn(handle int32) error {
 	wgMu.Lock()
 	defer wgMu.Unlock()
-	if wgDev != nil {
-		wgDev.Close()
-		wgDev = nil
+	if d := wgDevs[handle]; d != nil {
+		d.Close()
+		delete(wgDevs, handle)
 	}
-	wgResetDevice()
-	wgLogf("[wg] 设备已停止")
+	if handle == 0 {
+		wgResetDevice()
+	}
+	wgReleaseDevice(handle)
+	wgLogf("[wg] 设备已停止 handle=%d", handle)
 	return nil
 }
 
 // WgStatus 返回 wireguard-go 的运行时配置（UAPI 格式）。
 // 其中 last_handshake_time_sec / rx_bytes / tx_bytes 可用于判断连通性。
-func WgStatus() string {
+func WgStatus() string { return WgStatusOn(0) }
+
+// WgStatusOn 返回指定句柄设备的运行时配置。
+func WgStatusOn(handle int32) string {
 	wgMu.Lock()
-	d := wgDev
+	d := wgDevs[handle]
 	wgMu.Unlock()
 	if d == nil {
 		return ""

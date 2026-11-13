@@ -14,6 +14,7 @@ package tsbridge
 import (
 	"sync/atomic"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -44,6 +45,12 @@ var (
 	wgGlobalDev *wgPacketDevice
 )
 
+// 多实例：句柄 0 = 默认实例（旧无参 API 用它），其它句柄对应独立节点。
+var (
+	wgDevices = map[int32]*wgPacketDevice{}
+	wgNextID  int32 = 1
+)
+
 func wgGetDevice() *wgPacketDevice {
 	wgDeviceMu.Lock()
 	defer wgDeviceMu.Unlock()
@@ -57,6 +64,41 @@ func wgResetDevice() {
 	wgDeviceMu.Lock()
 	defer wgDeviceMu.Unlock()
 	wgGlobalDev = nil
+}
+
+// wgNewDevice 创建独立实例并返回句柄。
+func wgNewDevice() int32 {
+	wgDeviceMu.Lock()
+	defer wgDeviceMu.Unlock()
+	id := wgNextID
+	wgNextID++
+	wgDevices[id] = newWgPacketDevice()
+	return id
+}
+
+// wgDeviceFor 按句柄取设备；句柄 0 表示默认实例。
+func wgDeviceFor(handle int32) *wgPacketDevice {
+	if handle == 0 {
+		return wgGetDevice()
+	}
+	wgDeviceMu.Lock()
+	defer wgDeviceMu.Unlock()
+	return wgDevices[handle]
+}
+
+// wgReleaseDevice 销毁并关闭指定句柄的设备。
+func wgReleaseDevice(handle int32) {
+	if handle == 0 {
+		wgResetDevice()
+		return
+	}
+	wgDeviceMu.Lock()
+	d := wgDevices[handle]
+	delete(wgDevices, handle)
+	wgDeviceMu.Unlock()
+	if d != nil {
+		_ = d.Close()
+	}
 }
 
 func newWgPacketDevice() *wgPacketDevice {
@@ -139,8 +181,14 @@ func (d *wgPacketDevice) Close() error {
 // ---- 导出的数据面 API ----
 
 // WgDeliverInboundPacket 把分类器交过来的裸 IP 包放进「待加密」队列。
-func WgDeliverInboundPacket(pkt []byte) error {
-	d := wgGetDevice()
+func WgDeliverInboundPacket(pkt []byte) error { return WgDeliverInboundPacketOn(0, pkt) }
+
+// WgDeliverInboundPacketOn 把裸 IP 包交给指定句柄的设备加密。
+func WgDeliverInboundPacketOn(handle int32, pkt []byte) error {
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return fmt.Errorf("tsbridge/wg: no such device %d", handle)
+	}
 	select {
 	case <-d.closed:
 		return errors.New("sdbridge: device closed")
@@ -167,8 +215,14 @@ func WgDecryptedCount() int64 { return wgOutCount.Load() }
 func WgDroppedCount() int64 { return wgOutDropped.Load() }
 
 // WgReadOutboundPacket 阻塞取出一个已解密的裸 IP 包；设备关闭后返回 nil。
-func WgReadOutboundPacket() []byte {
-	d := wgGetDevice()
+func WgReadOutboundPacket() []byte { return WgReadOutboundPacketOn(0) }
+
+// WgReadOutboundPacketOn 阻塞取出指定句柄设备的一个已解密包。
+func WgReadOutboundPacketOn(handle int32) []byte {
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return nil
+	}
 	select {
 	case <-d.closed:
 		return nil
