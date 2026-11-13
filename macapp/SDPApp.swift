@@ -551,6 +551,21 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedVPN.shared.applyFeaturesLive()
     }
 
+    /// 插入或更新规则。index == nil 表示新增（插在 final 之前）。
+    func upsertRoutingRule(_ rule: [String: String], at index: Int?) {
+        var list = MergedTunnel.shared.routingRules
+        if let i = index, list.indices.contains(i) {
+            list[i] = rule
+        } else if let idx = list.firstIndex(where: { $0["type"] == "final" }) {
+            list.insert(rule, at: idx)
+        } else {
+            list.append(rule)
+        }
+        MergedTunnel.shared.setRoutingRules(list)
+        routingRules = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     func removeRoutingRule(at index: Int) {
         var list = MergedTunnel.shared.routingRules
         guard list.indices.contains(index) else { return }

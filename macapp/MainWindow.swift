@@ -4,6 +4,8 @@ import AppKit
 /// 主窗口的侧边栏条目。
 enum MainSection: String, CaseIterable, Identifiable {
     case overview
+    case rules
+    case policy
     case sdp
     case wireguard
     case tailscale
@@ -13,6 +15,8 @@ enum MainSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .overview: return "概览"
+        case .rules: return "规则"
+        case .policy: return "策略"
         case .sdp: return "SDP 代理"
         case .wireguard: return "WireGuard"
         case .tailscale: return "Tailscale"
@@ -22,11 +26,26 @@ enum MainSection: String, CaseIterable, Identifiable {
     var symbol: String {
         switch self {
         case .overview: return "gauge.with.dots.needle.33percent"
+        case .rules: return "list.bullet.rectangle"
+        case .policy: return "point.3.connected.trianglepath.dotted"
         case .sdp: return "shield.lefthalf.filled"
         case .wireguard: return "lock.shield"
         case .tailscale: return "network"
         }
     }
+
+    /// 侧边栏分组：nil 表示顶层（不带标题）
+    var group: String? {
+        switch self {
+        case .overview, .rules, .policy: return nil
+        case .sdp, .wireguard, .tailscale: return "代理"
+        }
+    }
+
+    /// 顶层入口（按显示顺序）
+    static let topLevel: [MainSection] = [.overview, .rules, .policy]
+    /// 归入「代理」分组的入口
+    static let proxied: [MainSection] = [.sdp, .wireguard, .tailscale]
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -42,9 +61,19 @@ struct MainWindowView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(MainSection.allCases, selection: $selection) { section in
-                Label(section.title, systemImage: section.symbol)
-                    .tag(section)
+            List(selection: $selection) {
+                ForEach(MainSection.topLevel) { section in
+                    Label(section.title, systemImage: section.symbol)
+                        .tag(section)
+                }
+                // 三个协议实现放进同一个分组：它们是同一条隧道的参与者，
+                // 不是三条独立的隧道，平铺在顶层会让人误以为各管各的。
+                Section("代理") {
+                    ForEach(MainSection.proxied) { section in
+                        Label(section.title, systemImage: section.symbol)
+                            .tag(section)
+                    }
+                }
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
             .listStyle(.sidebar)
@@ -108,6 +137,14 @@ struct MainWindowView: View {
                 .help("按需连接：联网时由系统自动建立隧道")
             }
 
+        case .rules:
+            // 规则页的「添加」放在页面 header 里（与参考图一致），
+            // 工具栏留空避免重复入口。
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
+
+        case .policy:
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
+
         case .sdp:
             ToolbarItem(placement: .primaryAction) {
                 Button { model.relogin() } label: {
@@ -160,6 +197,8 @@ struct MainWindowView: View {
     private var detail: some View {
         switch selection {
         case .overview: OverviewPane(model: model)
+        case .rules: RulesPane(model: model)
+        case .policy: PolicyPane(model: model)
         case .sdp: SDPPane(model: model)
         case .wireguard: WireGuardPane(model: model, showSheet: $showWGSheet)
         case .tailscale: TailscalePane(model: model, showSheet: $showTSSheet)
