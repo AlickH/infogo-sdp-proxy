@@ -11,51 +11,62 @@ struct LogsPane: View {
     @State private var search = ""
     @State private var autoScroll = true
 
-    /// 过滤结果缓存。
+    /// 过滤后的整段文本（缓存）。
     ///
-    /// 原先是个计算属性，在 body 里被引用 5 次，每引用一次就重新过滤
-    /// 一遍全部日志；日志上千行时，光这一次渲染就要扫几千个字符串。
-    /// 改成 @State 后只在「数据变了」或「筛选条件变了」时重算一次。
-    @State private var filtered: [LogEntry] = []
+    /// 只保存一个字符串而不是 [LogEntry] 数组：界面只渲染一个 Text，
+    /// 不需要保留逐行的模型对象，省掉大量小对象的创建与比对。
+    @State private var renderedText = ""
+    @State private var matchCount = 0
 
-    private func refilter() {
+    private func rebuildText() {
         let q = search.trimmingCharacters(in: .whitespaces)
         let srcs = selectedSources
-        filtered = store.entries.filter { e in
-            if !srcs.isEmpty && !srcs.contains(e.source) { return false }
-            if q.isEmpty { return true }
-            return e.text.localizedCaseInsensitiveContains(q)
-                || e.tag.localizedCaseInsensitiveContains(q)
-                || e.displaySource.localizedCaseInsensitiveContains(q)
+        var lines: [String] = []
+        lines.reserveCapacity(store.entries.count)
+        var matched = 0
+        for e in store.entries {
+            if !srcs.isEmpty && !srcs.contains(e.source) { continue }
+            if !q.isEmpty {
+                let hit = e.text.localizedCaseInsensitiveContains(q)
+                    || e.tag.localizedCaseInsensitiveContains(q)
+                    || e.displaySource.localizedCaseInsensitiveContains(q)
+                if !hit { continue }
+            }
+            matched += 1
+            lines.append(line(e))
         }
+        matchCount = matched
+        renderedText = lines.isEmpty
+            ? (store.entries.isEmpty ? "（暂无日志）"
+               : (q.isEmpty ? "（无日志）" : "没有匹配的日志"))
+            : lines.joined(separator: "\n")
     }
 
     var body: some View {
         VStack(spacing: 10) {
             filterBar
 
+            // 用一个 Text 显示整段日志，而不是每行一个视图。
+            //
+            // 原先用 LazyVStack + 每行一个 Text（还带 .textSelection），
+            // 视图数量随行数线性增长，滚动时一帧要布局上百个可选文本视图，
+            // 于是「一滚一顿」。原来各页的 LogBox 就是单个 Text +
+            // textSelection，长文本由系统内部做布局，滚动很顺。
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        if filtered.isEmpty {
-                            Text(search.isEmpty ? "暂无日志" : "没有匹配的日志")
-                                .font(.system(size: 11)).foregroundColor(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.top, 8)
-                        } else {
-                            ForEach(filtered) { e in
-                                logRow(e).id(e.id)
-                            }
-                        }
-                    }
-                    .padding(10)
+                    Text(renderedText)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .id("logtail")
                 }
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .onChange(of: filtered.count) { _, _ in
-                    guard autoScroll, let last = filtered.last else { return }
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                .onChange(of: renderedText) { _, _ in
+                    guard autoScroll else { return }
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo("logtail", anchor: .bottom)
                     }
                 }
             }
@@ -63,12 +74,12 @@ struct LogsPane: View {
         .onAppear {
             // 只有日志页可见时才允许 LogStore 读文件、解析
             LogStore.shared.isVisible = true
-            refilter()
+            rebuildText()
         }
         .onDisappear { LogStore.shared.isVisible = false }
-        .onChange(of: store.entries) { _, _ in refilter() }
-        .onChange(of: selectedSources) { _, _ in refilter() }
-        .onChange(of: search) { _, _ in refilter() }
+        .onChange(of: store.entries) { _, _ in rebuildText() }
+        .onChange(of: selectedSources) { _, _ in rebuildText() }
+        .onChange(of: search) { _, _ in rebuildText() }
     }
 
     private var filterBar: some View {
@@ -108,6 +119,8 @@ struct LogsPane: View {
 
                 Spacer()
 
+                Text("\(matchCount) 行")
+                    .font(.system(size: 9)).foregroundColor(.secondary)
                 Toggle("自动滚动", isOn: $autoScroll)
                     .toggleStyle(.checkbox).font(.system(size: 10))
                 Button {

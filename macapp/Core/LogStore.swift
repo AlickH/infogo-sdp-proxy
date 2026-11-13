@@ -92,40 +92,53 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     func reload() {
         guard isVisible else { return }
 
-        // 三份内存日志的行数 + 文件大小都没变时，没必要重建整个数组：
-        // 重建会给每行生成新的 UUID，等于让 SwiftUI 全量重绘。
-        let counts: [String: Int] = [
-            "sdp": engineRef?.logs.count ?? 0,
-            "wg": wgRef?.logs.count ?? 0,
-            "ts": tsRef?.logs.count ?? 0,
-            "ne": Self.extensionLogSize(),
-        ]
-        guard counts != lastCounts else { return }
-        lastCounts = counts
-
-        var out: [LogEntry] = []
-
-        // 扩展日志：信息最全，放最前（最新优先由界面处理）
-        for line in Self.readExtensionLog() {
-            out.append(Self.parseExtensionLine(line))
-        }
-
-        // 三份 Manager 日志：`HH:mm:ss 文本`
-        for (src, lines) in [
+        // 在主线程取一份内存日志快照：三个 Manager 的 logs 数组都是
+        // 主线程写的，不能拿到后台去读。
+        let snapshot: [(String, [String])] = [
             ("sdp", engineRef?.logs ?? []),
             ("wg", wgRef?.logs ?? []),
             ("ts", tsRef?.logs ?? []),
-        ] {
-            for line in lines {
-                out.append(Self.parseManagerLine(line, source: src))
+        ]
+        let counts: [String: Int] = [
+            "sdp": snapshot[0].1.count,
+            "wg": snapshot[1].1.count,
+            "ts": snapshot[2].1.count,
+            "ne": Self.extensionLogSize(),
+        ]
+        // 行数与文件大小都没变时不必重建：重建等于让界面全量重绘。
+        guard counts != lastCounts else { return }
+        lastCounts = counts
+
+        // 读文件 + 解析放到后台：日志文件几十 MB，同步读会在点击 tab
+        // 的那一帧里卡住主线程（实测卡 1–2 秒）。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            var out: [LogEntry] = []
+
+            // 扩展日志：信息最全，带 [tag]
+            for line in Self.readExtensionLog() {
+                out.append(Self.parseExtensionLine(line))
             }
+            for (src, lines) in snapshot {
+                for line in lines {
+                    out.append(Self.parseManagerLine(line, source: src))
+                }
+            }
+            self.publish(out)
         }
-        // 内容完全一致时不赋值：@Published 的 setter 会无条件通知，
-        // 哪怕新旧数组相等也会触发界面重算。
-        if out.count != entries.count || !out.enumerated().allSatisfy({ i, e in
-            entries[i].raw == e.raw && entries[i].source == e.source
-        }) {
-            entries = out
+    }
+
+    private func publish(_ out: [LogEntry]) {
+        // 回主线程赋值：@Published 必须在主线程更新。
+        // 另做一次内容比对——内容一致时不赋值，否则 SwiftUI 会白重绘一轮。
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.isVisible else { return }
+            let same = out.count == self.entries.count
+                && out.enumerated().allSatisfy { i, e in
+                    self.entries[i].raw == e.raw && self.entries[i].source == e.source
+                }
+            if !same { self.entries = out }
         }
     }
 
