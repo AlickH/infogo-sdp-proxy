@@ -161,6 +161,9 @@ struct SDPPane: View {
     }
 
     private var badgeColor: Color {
+        // 未参与这条隧道时，状态不反映任何真实运转情况，统一置灰，
+        // 避免「功能没开、状态却绿着」的误导。
+        guard model.neActive else { return .secondary }
         switch model.state {
         case "connected": return .green
         case "scanning", "checking": return .blue
@@ -190,6 +193,17 @@ struct WireGuardPane: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                }
+            }
+
+            Card {
+                HStack {
+                    Text("状态").font(.system(size: 12)).foregroundColor(.secondary)
+                    Spacer()
+                    Text(wgStatusText)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundColor(wgStatusColor)
+                        .lineLimit(1)
                 }
             }
 
@@ -227,6 +241,19 @@ struct WireGuardPane: View {
     }
 
     /// 配置行：只展示高级配置信息，不提供编辑/删除
+    /// 未参与隧道时置灰，避免「功能没开、状态却像在跑」的误导
+    private var wgStatusColor: Color {
+        guard model.wgActive else { return .secondary }
+        return .green
+    }
+
+    private var wgStatusText: String {
+        guard model.wgActive else { return "未启用" }
+        if !model.wgError.isEmpty { return model.wgError }
+        let cfg = model.wgConfigs.first { $0.id == model.wgActiveID }
+        return cfg?.displayName ?? "已启用"
+    }
+
     private func wgRow(_ c: WGConfig) -> some View {
         let selected = c.id == model.wgActiveID
         return VStack(alignment: .leading, spacing: 6) {
@@ -303,7 +330,14 @@ struct TailscalePane: View {
 
             Card {
                 VStack(alignment: .leading, spacing: 10) {
-                    row("状态", stateText)
+                    HStack {
+                        Text("状态").font(.system(size: 12)).foregroundColor(.secondary)
+                        Spacer()
+                        Text(stateText)
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundColor(tsStatusColor)
+                            .lineLimit(1)
+                    }
                     row("本机", model.tsSelfIP)
                     if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
                     if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
@@ -327,8 +361,10 @@ struct TailscalePane: View {
                             .buttonStyle(.borderedProminent)
                     }
                 }
-            } else if model.tsBackendState == "NeedsLogin"
-                        || !model.tsLoginURL.isEmpty || !model.tsActive {
+            } else if model.tsActive
+                        && (model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty) {
+                // 只在「参与这条隧道」时才有登录入口：
+                // 功能没启用时不该出现登录按钮（点了也不会有意义）。
                 loginButton
             }
 
@@ -398,6 +434,15 @@ struct TailscalePane: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.regular)
         .tint(hasURL ? .blue : .accentColor)
+    }
+
+    /// 未参与隧道时置灰，避免误导
+    private var tsStatusColor: Color {
+        guard model.tsActive else { return .secondary }
+        if model.tsNeedsRelocation { return .orange }
+        if model.tsBackendState == "Running" { return .green }
+        if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return .orange }
+        return .primary
     }
 
     private var stateText: String {
