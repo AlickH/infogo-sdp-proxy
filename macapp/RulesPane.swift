@@ -220,119 +220,63 @@ struct RuleEditSheet: View {
     private var isFinal: Bool { draft.type == "final" }
 
     var body: some View {
+        // 用系统 Form 的 grouped 样式：分组行、右对齐控件、行间分隔线
+        // 全部由系统绘制，与 macOS 的偏好设置面板一致。
         VStack(spacing: 0) {
-            // 顶部：关闭 / 标题 / 保存（与参考图一致）
-            HStack {
-                Button {
-                    onCancel()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 26, height: 26)
-                        .background(Color.secondary.opacity(0.15))
-                        .clipShape(Circle())
+            sheetHeader("规则", onCancel: onCancel, onConfirm: save)
+
+            Form {
+                Section {
+                    Toggle("启用", isOn: $draft.enabled)
+
+                    Picker("类型", selection: $draft.type) {
+                        ForEach(Self.types, id: \.0) { t in
+                            Text(t.1).tag(t.0)
+                        }
+                    }
+                } footer: {
+                    Text(typeHint).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.borderless)
-                Spacer()
-                Text("规则").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Button {
-                    save()
-                } label: {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 26, height: 26)
-                        .background(Color.accentColor)
-                        .clipShape(Circle())
+
+                if !isFinal {
+                    Section {
+                        TextField("值", text: $draft.value, prompt: Text(valuePlaceholder))
+                            .font(.system(size: 12, design: .monospaced))
+                            .onSubmit { save() }
+                    }
                 }
-                .buttonStyle(.borderless)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
 
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // 启用
-                    row {
-                        Text("启用").font(.system(size: 12))
-                        Spacer()
-                        Toggle("", isOn: $draft.enabled)
-                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                if !isFinal {
+                    Section {
+                        Toggle("扩展匹配", isOn: $draft.extendedMatching)
+                    } footer: {
+                        Text("同时匹配 HTTPS 的 SNI 与 HTTP 的 Host。当前引擎只做 IP 层匹配，该选项暂不生效。")
+                            .foregroundStyle(.secondary)
                     }
+                }
 
-                    // 类型
-                    VStack(alignment: .leading, spacing: 4) {
-                        row {
-                            Text("类型").font(.system(size: 12))
-                            Spacer()
-                            Picker("", selection: $draft.type) {
-                                ForEach(Self.types, id: \.0) { t in
-                                    Text(t.1).tag(t.0)
-                                }
-                            }
-                            .labelsHidden().frame(width: 130).font(.system(size: 11))
-                        }
-                        Text(typeHint).font(.system(size: 10)).foregroundColor(.secondary)
-                    }
-
-                    // 值
-                    if !isFinal {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("值").font(.system(size: 10, weight: .medium))
-                                .foregroundColor(.secondary)
-                            TextField(valuePlaceholder, text: $draft.value)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11, design: .monospaced))
-                                .onSubmit { save() }
+                Section {
+                    Picker("策略", selection: $draft.outbound) {
+                        ForEach(outboundChoices, id: \.self) { o in
+                            Text(label(o)).tag(o)
                         }
                     }
 
-                    // 扩展匹配（预留）
-                    if !isFinal {
-                        VStack(alignment: .leading, spacing: 4) {
-                            row {
-                                Text("扩展匹配").font(.system(size: 12))
-                                Spacer()
-                                Toggle("", isOn: $draft.extendedMatching)
-                                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                            }
-                            Text("同时匹配 HTTPS 的 SNI 与 HTTP 的 Host。当前引擎只做 IP 层匹配，该选项暂不生效。")
-                                .font(.system(size: 9)).foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
+                    TextField("备注", text: $draft.comment, prompt: Text("可选"))
+                }
 
-                    // 策略
-                    row {
-                        Text("策略").font(.system(size: 12))
-                        Spacer()
-                        Picker("", selection: $draft.outbound) {
-                            ForEach(outboundChoices, id: \.self) { o in
-                                Text(label(o)).tag(o)
-                            }
-                        }
-                        .labelsHidden().frame(width: 150).font(.system(size: 11))
-                    }
-
-                    // 备注
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("备注").font(.system(size: 10, weight: .medium))
-                            .foregroundColor(.secondary)
-                        TextField("可选", text: $draft.comment)
-                            .textFieldStyle(.roundedBorder)
+                if !error.isEmpty {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
                             .font(.system(size: 11))
                     }
-
-                    if !error.isEmpty {
-                        Text(error).font(.system(size: 10)).foregroundColor(.red)
-                    }
                 }
-                .padding(14)
             }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
         }
-        .frame(width: 440, height: 460)
+        .frame(width: 460, height: 520)
     }
 
     private var typeHint: String {
@@ -358,12 +302,6 @@ struct RuleEditSheet: View {
         }
     }
 
-    @ViewBuilder
-    private func row<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        HStack(spacing: 8) { content() }
-            .padding(.vertical, 2)
-    }
-
     private func save() {
         if !isFinal {
             let v = draft.value.trimmingCharacters(in: .whitespaces)
@@ -386,5 +324,40 @@ struct RuleEditSheet: View {
         let parts = s.split(separator: "/")
         guard parts.count == 2, let len = Int(parts[1]), (0...32).contains(len) else { return false }
         return PublicDNS.isIPv4(String(parts[0]))
+    }
+}
+
+/// 面板顶栏：✕ / 标题 / ✓。规则与节点两个面板共用，保证形制一致。
+@ViewBuilder
+func sheetHeader(_ title: String,
+                 onCancel: @escaping () -> Void,
+                 onConfirm: @escaping () -> Void) -> some View {
+    VStack(spacing: 0) {
+        HStack {
+            Button(action: onCancel) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 28)
+                    .background(Color.secondary.opacity(0.15))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.borderless)
+
+            Spacer()
+            Text(title).font(.system(size: 13, weight: .semibold))
+            Spacer()
+
+            Button(action: onConfirm) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Color.accentColor)
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        Divider()
     }
 }

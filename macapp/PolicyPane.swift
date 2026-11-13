@@ -122,7 +122,7 @@ struct PolicyPane: View {
     }
 }
 
-/// 添加节点面板：与规则编辑面板同样的形制（✕ / 标题 / ✓）
+/// 添加节点面板：与规则编辑面板同样的形制（系统 Form + 顶栏）
 struct NodeAddSheet: View {
     @Binding var kind: String
     @Binding var nodeID: String
@@ -132,62 +132,36 @@ struct NodeAddSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button { onCancel() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 26, height: 26)
-                        .background(Color.secondary.opacity(0.15))
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.borderless)
-                Spacer()
-                Text("添加节点").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                Button { onAdd() } label: {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
-                        .frame(width: 26, height: 26)
-                        .background(Color.accentColor)
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.borderless)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            sheetHeader("添加节点", onCancel: onCancel, onConfirm: onAdd)
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    Text("协议").font(.system(size: 12))
-                    Spacer()
-                    Picker("", selection: $kind) {
+            Form {
+                Section {
+                    Picker("协议", selection: $kind) {
                         Text("WireGuard").tag("wg")
                         Text("Tailscale").tag("ts")
                     }
-                    .labelsHidden().frame(width: 140).font(.system(size: 11))
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("节点名").font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.secondary)
-                    TextField("如 wg-home", text: $nodeID)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, design: .monospaced))
+                Section {
+                    TextField("节点名", text: $nodeID, prompt: Text("如 wg-home"))
+                        .font(.system(size: 12, design: .monospaced))
                         .onSubmit { onAdd() }
+                } footer: {
                     Text("同一协议可以有多个节点，各自独立运行；规则里按节点名指名。")
-                        .font(.system(size: 9)).foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(.secondary)
                 }
 
                 if !error.isEmpty {
-                    Text(error).font(.system(size: 10)).foregroundColor(.red)
+                    Section {
+                        Label(error, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.system(size: 11))
+                    }
                 }
-                Spacer()
             }
-            .padding(14)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
         }
-        .frame(width: 420, height: 260)
+        .frame(width: 440, height: 340)
     }
 }
