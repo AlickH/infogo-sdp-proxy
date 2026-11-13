@@ -108,7 +108,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
         // 完全不同的行为（后者会丢弃所有未命中流量），日志里必须能区分。
-        let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList, fallback: fallback)
+        let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList)
         if ruleEngine == nil {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
@@ -270,7 +270,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
         // 表现就是改了规则不生效、必须重启隧道。
-        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, fallback: hotFallback))
+        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next))
 
         // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
         for engine in removed {
@@ -322,12 +322,15 @@ final class MergedProvider: NEPacketTunnelProvider {
     ///
     /// 两者都没有时返回 nil，dispatcher 退回「引擎路由 + 兜底引擎」的行为。
     private static func buildRuleEngine(cfg: [String: Any],
-                                        engines: [TunnelEngine],
-                                        fallback: TunnelEngine?) -> RuleEngine? {
-        // 1) 完整规则优先
-        if let engine = RuleEngine.build(cfg: cfg,
-                                         engines: engines,
-                                         defaultOutbound: fallback.map { .tunnel($0) }) {
+                                        engines: [TunnelEngine]) -> RuleEngine? {
+        // 1) 完整规则优先。
+        //
+        // 这里**不传 defaultOutbound**：兜底必须由 dispatcher 按
+        // 「引擎自带路由 → 默认出站 → 兜底引擎」的顺序决定。
+        // 若把 fallback 塞进 RuleEngine 的默认出站，`outbound(for:)` 在
+        // 规则未命中时会直接返回它，抢在引擎路由之前——所有本该交给
+        // WG/TS 的包都会被塞给 SDP（实测：发往 10.0.0.2 的包被标成 -> sdp）。
+        if let engine = RuleEngine.build(cfg: cfg, engines: engines, defaultOutbound: nil) {
             return engine
         }
 
@@ -346,8 +349,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         guard !rules.isEmpty else { return nil }
         Diag.log("merged", "直连规则 \(rules.count) 条: \(direct.joined(separator: ","))")
-        return RuleEngine(rules: rules,
-                          defaultOutbound: fallback.map { .tunnel($0) })
+        return RuleEngine(rules: rules, defaultOutbound: nil)
     }
 
     /// 把运行状态写进共享文件，UI 只读这个来渲染界面。

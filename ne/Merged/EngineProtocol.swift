@@ -17,13 +17,34 @@ struct IPPrefix {
               let prefix = parts.count > 1 ? Int(parts[1]) : 32,
               (0...32).contains(prefix),
               let addr = Self.parseIP(String(host)) else { return nil }
-        // addr 与 destination(of:) 都是「网络字节序的 4 字节按本机字节序读成 UInt32」，
-        // 所以掩码也要字节交换，否则按位与会落在错误的字节上。
-        let hostBits: UInt32 = prefix == 0 ? 0 : UInt32.max << (32 - prefix)
-        let m = hostBits.byteSwapped
+        // 掩码必须按**字节**构造，不能简单地 `UInt32.max << (32 - prefix)`
+        // 然后 `byteSwapped`：
+        //
+        // `s_addr` 里点分地址的第一个八位组在**最低**字节（10.0.0.2 →
+        // 0x0200000A），所以「前缀 p 位」= 从低字节开始、每字节内从**高位**
+        // 往下数。`byteSwapped` 只对 8 的整数倍前缀碰巧正确；
+        // /10、/12、/16 之类的非字节对齐前缀会算出错误的掩码，
+        // 曾导致 100.118.141.29 匹配不上 100.64.0.0/10，
+        // 于是所有 TS 节点的流量都落到兜底引擎、整条功能不通。
+        let m = Self.mask(forPrefix: prefix)
         self.address = addr & m
         self.mask = m
         self.prefixLength = prefix
+    }
+
+    /// 按 s_addr 的字节布局构造前缀掩码。
+    static func mask(forPrefix p: Int) -> UInt32 {
+        guard p > 0 else { return 0 }
+        var m: UInt32 = 0
+        var remaining = p
+        for byteIdx in 0..<4 {
+            if remaining <= 0 { break }
+            let take = min(8, remaining)
+            let byteMask = UInt32(0xFF << (8 - take)) & 0xFF
+            m |= byteMask << (8 * byteIdx)
+            remaining -= take
+        }
+        return m
     }
 
     func contains(_ ip: UInt32) -> Bool { (ip & mask) == address }
@@ -216,16 +237,24 @@ final class RouteTable {
 
     /// 按最长前缀匹配选引擎。
     ///
-    /// IPPrefix.address 是「网络字节序按本机字节序读成 UInt32」，
-    /// 与 destination(of:) 的取值方式一致，所以这里可以直接按位从高位取。
+    /// **位序是关键**，必须与 `IPPrefix.mask(forPrefix:)` 的构造方式一致：
+    /// `s_addr` 把点分地址的第一个八位组放在**最低**字节（10.0.0.2 →
+    /// 0x0200000A），因此第 n 个「地址位」对应的 UInt32 位是：
+    ///   字节序号 = n / 8（0 = 第一个八位组），字节内位序从**高位**起。
+    /// 也就是 `bitIndex = byteIdx*8 + (7 - bitInByte)`。
+    ///
+    /// 曾用过 `(dst >> depth) & 1`（字节内从低位起），也用过从第 31 位
+    /// 往下取，两种都与掩码对不上，让 10.0.0.2 / 100.x 匹配不到各自网段，
+    /// 所有包都落到兜底的 SDP 引擎上——表现为 WG 和 TS 同时"连不上"。
     func match(_ dst: UInt32) -> Outbound? {
         var node: Node? = root
         var best: Outbound?
         var depth = 0
         while let n = node, depth < 32 {
             if let o = n.outbound { best = o }        // 记录沿途最深的命中
-            // 取第 depth 位（从最高位起）
-            let bit = (dst >> (31 - depth)) & 1
+            let byteIdx = depth / 8
+            let bitInByte = depth % 8
+            let bit = (dst >> (byteIdx * 8 + (7 - bitInByte))) & 1
             node = bit == 1 ? n.child1 : n.child0
             depth += 1
         }
@@ -237,7 +266,9 @@ final class RouteTable {
     private func insert(prefix: IPPrefix, outbound: Outbound) {
         var node = root
         for depth in 0..<prefix.prefixLength {
-            let bit = (prefix.address >> (31 - depth)) & 1
+            let byteIdx = depth / 8
+            let bitInByte = depth % 8
+            let bit = (prefix.address >> (byteIdx * 8 + (7 - bitInByte))) & 1
             if bit == 1 {
                 if node.child1 == nil { node.child1 = Node() }
                 node = node.child1!
