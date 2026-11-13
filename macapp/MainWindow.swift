@@ -27,16 +27,6 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .tailscale: return "network"
         }
     }
-
-    /// 页面标题下方的一句话说明
-    var subtitle: String {
-        switch self {
-        case .overview: return "总开关与三个功能的启用状态"
-        case .sdp: return "透明代理：接管内网网段，按规则转发"
-        case .wireguard: return "三层隧道：对端按明文包源地址回包"
-        case .tailscale: return "tsnet 用户态数据面：支持 DERP 中继与直连"
-        }
-    }
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -57,16 +47,26 @@ struct MainWindowView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
             .listStyle(.sidebar)
         } detail: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // 副标题放在标题栏下方，作为内容区的第一行
-                    Text(selection.subtitle)
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                    detail
+            // 所有页面都放进同一个 ScrollView：滚动时标题栏才会呈现
+            // 系统的透明/毛玻璃效果。概览页用 GeometryReader 撑到可视高度，
+            // 好让开关居中、卡片贴底。
+            // 概览页需要撑满可视高度（开关居中、卡片贴底），其余页面自然高度。
+            // 外层 GeometryReader 拿到的就是内容区真实可视尺寸，比估算屏幕高度可靠。
+            GeometryReader { outer in
+                ScrollView {
+                    Group {
+                        if selection == .overview {
+                            OverviewPane(model: model)
+                                .frame(width: outer.size.width - 48,
+                                       height: outer.size.height - 32)
+                        } else {
+                            detail
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(24)
             }
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
@@ -76,6 +76,7 @@ struct MainWindowView: View {
         .frame(minWidth: 760, minHeight: 560)
     }
 
+    /// 概览页内容：不放在 ScrollView 里，才能让开关居中、卡片贴底
     /// 每页专属的右上角按钮：直接放进系统工具栏
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {

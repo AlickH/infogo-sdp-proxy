@@ -6,6 +6,8 @@ import AppKit
 /// SDP 页：复用 menubar 面板里的登录流程（二维码 / 认证中 / 掉线 / 已登录）
 struct SDPPane: View {
     @ObservedObject var model: AppModel
+    @State private var resourcesExpanded = true
+    @State private var logsExpanded = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -29,7 +31,8 @@ struct SDPPane: View {
             loginFlow
 
             if !model.resources.isEmpty {
-                SectionBlock(title: "可用资源 \(model.resources.count)") {
+                SectionBlock(title: "可用资源 \(model.resources.count)",
+                             expanded: $resourcesExpanded) {
                     VStack(spacing: 0) {
                         ForEach(model.resources) { r in
                             HStack(spacing: 10) {
@@ -49,7 +52,7 @@ struct SDPPane: View {
                 }
             }
 
-            SectionBlock(title: "日志") {
+            SectionBlock(title: "日志", expanded: $logsExpanded) {
                 LogBox(text: model.logsText)
             }
         }
@@ -470,17 +473,42 @@ func sectionTitle(_ text: String) -> some View {
 }
 
 /// 带标题的区块：标题在外，内容包在统一的圆角矩形里
+/// 带标题的区块，可选折叠：标题右侧显示展开/收起按钮。
 struct SectionBlock<Content: View>: View {
     let title: String
+    /// 传 nil 表示这一块不可折叠（始终展开）
+    var expanded: Binding<Bool>?
     @ViewBuilder var content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sectionTitle(title)
-            Card { content() }
+            HStack(spacing: 6) {
+                sectionTitle(title)
+                Spacer()
+                if let expanded {
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            expanded.wrappedValue.toggle()
+                        }
+                    } label: {
+                        Image(systemName: expanded.wrappedValue
+                              ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(expanded.wrappedValue ? "收起" : "展开")
+                }
+            }
+            if expanded?.wrappedValue ?? true {
+                Card { content() }
+            }
         }
     }
 }
+
 
 /// 主窗口里成组的白色卡片容器
 struct Card<Content: View>: View {
@@ -534,12 +562,16 @@ struct OverviewPane: View {
     @ObservedObject var model: AppModel
 
     var body: some View {
-        VStack(spacing: 30) {
+        VStack(spacing: 0) {
+            // 开关区块吃掉剩余空间并居中（上下左右都居中）
             vpnSwitchBlock
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // 卡片固定在页面底部，保持自然高度（不参与剩余空间分配）
             featureCards
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .bottom)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var vpnSwitchBlock: some View {
@@ -683,7 +715,7 @@ struct FeatureCard: View {
             }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, minHeight: 134, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
