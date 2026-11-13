@@ -233,13 +233,15 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     func disable() {
         log("关闭 WireGuard 功能")
         MergedTunnel.shared.set("wg", enabled: false)
+        active = false
+        statusText = "已关闭"
+        // 只存配置，不重连：切功能开关不应该让整条隧道断一次。
+        // 三个功能都关掉时才真的停掉隧道（没有引擎可跑）。
         if MergedTunnel.shared.isEmpty {
             manager?.connection.stopVPNTunnel()
         } else {
-            configureAndStart()
+            MergedVPN.shared.saveFeaturesOnly()
         }
-        active = false
-        statusText = "已关闭"
     }
 
     // MARK: - 运行时状态轮询（握手/RX/TX）
@@ -426,14 +428,10 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
                     }
                     // 总开关关着时这里只保存配置，不许偷偷把隧道拉起来
                     guard MergedVPN.shared.wanted else { self.refresh(); return }
+                    // 隧道已经在跑：配置已保存，不再停掉重连。
+                    // 功能开关（SDP/WG/TS）的启用状态变化不该让用户断网一次。
                     if mgr.connection.status == .connected || mgr.connection.status == .connecting {
-                        mgr.connection.stopVPNTunnel()
-                        // Swift 6：manager 非 Sendable，显式放行跨闭包传递
-                        nonisolated(unsafe) let manager = mgr
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                            do { try manager.connection.startVPNTunnel(); self.statusText = "正在连接…" }
-                            catch { self.error = error.localizedDescription; self.statusText = "启动失败" }
-                        }
+                        self.statusText = "已连接"
                     } else {
                         do {
                             try mgr.connection.startVPNTunnel()

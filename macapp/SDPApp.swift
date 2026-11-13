@@ -317,7 +317,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             lastNEConfigKey = configKey
             if MergedTunnel.shared.isEnabled("sdp") {
                 MergedTunnel.shared.set("sdp", enabled: true, config: buildNEConfig())
-                MergedVPN.shared.applyFeatures()
+                // 策略表变了，规则必须立即生效，这里明确要求重连一次
+                MergedVPN.shared.reconnectForFeatures()
             }
         }
         if engine.state != "connected" {

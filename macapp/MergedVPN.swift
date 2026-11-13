@@ -60,8 +60,34 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         if value { start() } else { stop() }
     }
 
-    /// 功能开关变化后调用：连着就重推配置，没连就等下次 start() 自然带上
-    func applyFeatures() {
+    /// 功能开关变化后调用。
+    ///
+    /// **不重连**：隧道本身不需要重建，换成「只把新配置写进系统偏好」，
+    /// 扩展在下次启动隧道时自然读到；当前这条隧道保持不动，避免用户每
+    /// 切一次功能开关就断网一次。
+    ///
+    /// 需要立即生效的场景（比如刚启用某个功能、立刻要用它的网段）由调用方
+    /// 决定是否调用 `reconnectForFeatures()`。
+    func saveFeaturesOnly(completion: (() -> Void)? = nil) {
+        refresh { [weak self] existing in
+            guard let self else { completion?(); return }
+            guard let mgr = existing else { completion?(); return }
+            let proto = (mgr.protocolConfiguration as? NETunnelProviderProtocol)
+                ?? NETunnelProviderProtocol()
+            proto.providerConfiguration = MergedTunnel.shared.providerConfiguration()
+            mgr.protocolConfiguration = proto
+            // Swift 6：completion 非 Sendable，显式放行（只在主队列回调）
+            nonisolated(unsafe) let done = completion
+            mgr.saveToPreferences { [weak self] error in
+                if let error { self?.note("保存功能配置失败: \(error.localizedDescription)") }
+                else { self?.note("功能配置已更新（未重连）") }
+                DispatchQueue.main.async { done?() }
+            }
+        }
+    }
+
+    /// 明确要求让新的功能配置立即生效时调用（会重启隧道）
+    func reconnectForFeatures() {
         guard wanted else { return }
         reload()
     }

@@ -512,7 +512,21 @@ struct SectionBlock<Content: View>: View {
 
 /// 主窗口里成组的白色卡片容器
 struct Card<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ViewBuilder var content: () -> Content
+
+    /// 亮色模式下 controlBackgroundColor 接近纯白，和窗口底色糊在一起，
+    /// 所以显式压灰一档；暗色模式保持不变（本来就与背景有区分）。
+    private var fill: Color {
+        colorScheme == .light
+            ? Color(nsColor: .windowBackgroundColor).opacity(0.55)
+            : Color(nsColor: .controlBackgroundColor)
+    }
+
+    /// 描边：亮色下需要更明显才能看出边界
+    private var borderColor: Color {
+        Color.primary.opacity(colorScheme == .light ? 0.10 : 0.06)
+    }
 
     var body: some View {
         content()
@@ -520,11 +534,11 @@ struct Card<Content: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .fill(fill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    .strokeBorder(borderColor, lineWidth: 1)
             )
     }
 }
@@ -680,6 +694,7 @@ struct OverviewPane: View {
 }
 
 struct FeatureCard: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let symbol: String
     let active: Bool
@@ -718,10 +733,20 @@ struct FeatureCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(
+        .background(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+                .fill(colorScheme == .light
+                      ? Color(nsColor: .windowBackgroundColor).opacity(0.55)
+                      : Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            // 未启用时也要有可见边框：之前用 clear，关掉开关卡片就像消失了
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    active ? Color.accentColor.opacity(0.45)
+                           : Color.primary.opacity(colorScheme == .light ? 0.10 : 0.06),
+                    lineWidth: 1
+                )
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
