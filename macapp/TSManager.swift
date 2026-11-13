@@ -20,6 +20,8 @@ struct TSConfig: Codable, Equatable, Identifiable {
     var routes = "100.64.0.0/10"
     var acceptDNS = true
     var mtu = "1280"
+    /// 已废弃：按需连接现在是 VPN 总开关的全局设置（MergedVPN.onDemand）。
+    /// 保留字段只为兼容旧的配置文件解码，不再参与任何逻辑。
     var onDemand = false
 
     // 以下三项底层 tsnet 引擎不支持，保留字段只为兼容旧配置文件的反序列化，

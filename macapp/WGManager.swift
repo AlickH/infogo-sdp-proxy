@@ -14,6 +14,8 @@ struct WGConfig: Codable, Equatable, Identifiable {
     var allowedIPs = "0.0.0.0/0"
     var keepalive = "25"
     var mtu = "1420"
+    /// 已废弃：按需连接现在是 VPN 总开关的全局设置（MergedVPN.onDemand）。
+    /// 保留字段只为兼容旧的配置文件解码，不再参与任何逻辑。
     var onDemand = false
 
     init() {}

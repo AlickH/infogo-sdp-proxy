@@ -985,9 +985,6 @@ struct WGEditSheet: View {
             field("AllowedIPs", $draft.allowedIPs, placeholder: "0.0.0.0/0")
             field("Keepalive", $draft.keepalive, placeholder: "25")
             field("MTU", $draft.mtu, placeholder: "1420")
-            Toggle("按需连接（On-Demand，Ethernet / Wi-Fi 自动连接）", isOn: $draft.onDemand)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 10))
             HStack {
                 Spacer()
                 Button("取消") { onCancel() }
@@ -1031,7 +1028,6 @@ struct TSEditSheet: View {
             field("MTU", $draft.mtu, placeholder: "1280")
             Group {
                 Toggle("使用 MagicDNS", isOn: $draft.acceptDNS)
-                Toggle("按需连接（On-Demand，Ethernet / Wi-Fi 自动连接）", isOn: $draft.onDemand)
             }
             .toggleStyle(.checkbox)
             .font(.system(size: 10))

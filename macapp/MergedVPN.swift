@@ -35,6 +35,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 自动启动偏好：UI 启动时若隧道没连，是否自动拉起。
     private var autoStart: Bool
 
+    /// **VPN 总开关的「按需连接」**：是否让系统在联网时自动建立隧道。
+    ///
+    /// 这是全局设置，原先分散在 WireGuard / Tailscale 各自配置表单里，
+    /// 但两者最终都作用于同一条合并隧道，按功能各配一份没有意义。
+    /// 现在统一提到这里，直接写进 VPN 配置的 OnDemand 规则。
+    private static let onDemandKey = "sdp.merged.onDemand"
+    @Published private(set) var onDemand: Bool
+
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     /// 状态刷新：**读缓存的 manager.connection.status**，不发任何 NE 请求。
@@ -52,6 +60,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         autoStart = UserDefaults.standard.object(forKey: Self.autoStartKey) == nil
             ? true
             : UserDefaults.standard.bool(forKey: Self.autoStartKey)
+        onDemand = UserDefaults.standard.object(forKey: Self.onDemandKey) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Self.onDemandKey)
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -227,10 +238,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         mgr.protocolConfiguration = proto
         mgr.localizedDescription = "SDP"
         mgr.isEnabled = true
-        let rule = NEOnDemandRuleConnect()
-        rule.interfaceTypeMatch = .any
-        mgr.onDemandRules = [rule]
-        mgr.isOnDemandEnabled = true
+        Self.applyOnDemandRule(to: mgr, enabled: onDemand)
         manager = mgr
         mgr.loadFromPreferences { [weak self] err in
             guard let self else { return }
@@ -260,23 +268,48 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 确保已存的 VPN 配置带 OnDemand 规则。
     ///
-    /// 老版本把 OnDemand 关掉了，需要补一次；只在「规则缺失」时写，
-    /// 因为 saveToPreferences 会重建会话。同理只在缺少规则时才动。
+    /// 把「按需连接」设置写进 VPN 配置。
+    /// 只在当前配置与用户设置不一致时才 save——saveToPreferences 会重建会话。
     func ensureOnDemand() {
         loadManager { [weak self] mgr in
             guard let self, let mgr else { return }
             let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
-            guard !hasRule else { return }
-            self.note("补写 OnDemand 规则（旧配置缺失）")
+            guard hasRule != self.onDemand else { return }
+            self.note("同步 OnDemand：当前=\(hasRule) 目标=\(self.onDemand)")
+            Self.applyOnDemandRule(to: mgr, enabled: self.onDemand)
+            mgr.saveToPreferences { [weak self] err in
+                if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
+                else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
+            }
+        }
+    }
+
+    /// 用户切换「按需连接」。改变后需要重建会话才能生效。
+    func setOnDemand(_ value: Bool) {
+        guard value != onDemand else { return }
+        note("setOnDemand(\(value))")
+        onDemand = value
+        UserDefaults.standard.set(value, forKey: Self.onDemandKey)
+        loadManager { [weak self] mgr in
+            guard let self, let mgr else { return }
+            Self.applyOnDemandRule(to: mgr, enabled: value)
+            mgr.saveToPreferences { [weak self] err in
+                if let err { self?.note("应用 OnDemand 失败: \(err.localizedDescription)") }
+                else { self?.note("OnDemand 已设为 \(value)") }
+            }
+        }
+    }
+
+    /// 把 OnDemand 规则写进 manager（不 save，调用方决定何时保存）。
+    private static func applyOnDemandRule(to mgr: NETunnelProviderManager, enabled: Bool) {
+        if enabled {
             let rule = NEOnDemandRuleConnect()
             rule.interfaceTypeMatch = .any
             mgr.onDemandRules = [rule]
-            mgr.isOnDemandEnabled = true
-            mgr.saveToPreferences { [weak self] err in
-                if let err { self?.note("补写 OnDemand 失败: \(err.localizedDescription)") }
-                else { self?.note("OnDemand 规则已写入") }
-            }
+        } else {
+            mgr.onDemandRules = []
         }
+        mgr.isOnDemandEnabled = enabled
     }
 
     /// 供其它 Manager 写同一条日志线

@@ -136,6 +136,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     // VPN 状态：**单一来源**，全部读 MergedVPN.on。
     // 开关按钮、图标、文字必须一致，不能各自持有变量。
     @Published var vpnOn = MergedVPN.shared.on
+    /// VPN 总开关的「按需连接」（全局，非按功能配置）
+    @Published var vpnOnDemand = MergedVPN.shared.onDemand
     @Published var vpnStatus = MergedVPN.shared.statusText
 
     private let server: ProxyServer
@@ -421,9 +423,16 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     /// 从 MergedVPN 拉取最新状态。
     /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
+    /// 总开关的「按需连接」
+    func setVPNonDemand(_ value: Bool) {
+        MergedVPN.shared.setOnDemand(value)
+        syncVPNState()
+    }
+
     func syncVPNState() {
         let vpn = MergedVPN.shared
         if vpnOn != vpn.on { vpnOn = vpn.on }
+        if vpnOnDemand != vpn.onDemand { vpnOnDemand = vpn.onDemand }
         if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
     }
 
