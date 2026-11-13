@@ -427,7 +427,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
             Diag.log("rule", "配置里的代理: \(names)")
         }
-        return RuleEngine.build(ruleLines: profile.rules, engines: engines, resolvePolicy: resolve)
+        return RuleEngine.build(ruleLines: profile.rules, engines: engines,
+                                providers: profile.ruleProviders, resolvePolicy: resolve)
     }
 
     /// 读 App Group 容器里的 profile.yaml。

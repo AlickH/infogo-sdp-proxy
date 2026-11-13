@@ -1,0 +1,137 @@
+import Foundation
+
+/// 规则集（rule-set）：把一长串规则放在外部文件或 URL 里，主配置只引用它。
+///
+/// 兼容两种来源：
+/// - **Surge**：`RULE-SET,https://x/list.txt,策略`，文件是纯文本，
+///   每行 `TYPE,VALUE`（不含策略）
+/// - **Clash**：`rule-providers:` 里定义名称与 URL，规则写
+///   `RULE-SET,名称,策略`；文件是 YAML 的 `payload:` 或纯文本
+///
+/// 两者解析后都归一到「一组不带策略的规则行」，由引用处补上策略。
+struct RuleSet: Equatable {
+    /// 来源标识：http(s) URL 或本地绝对路径
+    let source: String
+    /// 解析出的规则行，形如 `DOMAIN-SUFFIX,example.com`
+    var entries: [String] = []
+    /// 本地缓存路径（下载后存放的位置）
+    var cachePath: String?
+
+    /// 缓存有效期。规则集通常每天更新一次，6 小时足够新。
+    static let cacheTTL: TimeInterval = 6 * 3600
+}
+
+/// 规则集的解析与缓存。
+enum RuleSetLoader {
+
+    /// 缓存目录
+    static var cacheDirectory: URL? {
+        guard let base = SharedStore.dataDirectory else { return nil }
+        let dir = base.appendingPathComponent("rulesets", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 把来源标识映射成缓存文件名（URL 不能直接当文件名）
+    static func cacheFile(for source: String) -> URL? {
+        guard let dir = cacheDirectory else { return nil }
+        // 用稳定的哈希：同一 URL 每次落到同一文件
+        var hash: UInt64 = 1469598103934665603
+        for b in source.utf8 {
+            hash ^= UInt64(b)
+            hash = hash &* 1099511628211
+        }
+        return dir.appendingPathComponent(String(hash, radix: 16) + ".txt")
+    }
+
+    /// 读规则集内容：优先用未过期的缓存，否则下载。
+    ///
+    /// 下载失败时**回退到旧缓存**（哪怕已过期）——规则集是外部资源，
+    /// 网络一时不通不该让整份配置失效。
+    static func load(source: String) -> [String] {
+        if let file = cacheFile(for: source),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let modified = attrs[.modificationDate] as? Date {
+            let fresh = Date().timeIntervalSince(modified) < RuleSet.cacheTTL
+            if fresh, let text = try? String(contentsOf: file, encoding: .utf8) {
+                return parse(text)
+            }
+        }
+
+        let text = fetch(source)
+        if let text {
+            if let file = cacheFile(for: source) {
+                try? text.write(to: file, atomically: true, encoding: .utf8)
+            }
+            return parse(text)
+        }
+
+        // 下载失败 → 用旧缓存（即使过期）
+        if let file = cacheFile(for: source),
+           let text = try? String(contentsOf: file, encoding: .utf8) {
+            NSLog("[ruleset] %@", "下载失败，使用过期缓存：\(source)")
+            return parse(text)
+        }
+        NSLog("[ruleset] %@", "无法加载且无缓存：\(source)")
+        return []
+    }
+
+    private static func fetch(_ source: String) -> String? {
+        if source.hasPrefix("http://") || source.hasPrefix("https://") {
+            guard let url = URL(string: source) else { return nil }
+            var result: String?
+            let sem = DispatchSemaphore(value: 0)
+            let task = URLSession.shared.dataTask(with: url) { data, _, error in
+                defer { sem.signal() }
+                guard error == nil, let data, let s = String(data: data, encoding: .utf8) else { return }
+                result = s
+            }
+            task.resume()
+            _ = sem.wait(timeout: .now() + 15)
+            return result
+        }
+        // 本地路径
+        return try? String(contentsOfFile: source, encoding: .utf8)
+    }
+
+    /// 解析规则集文本。同时接受两种格式：
+    /// - Surge `.list`：纯文本，每行 `TYPE,VALUE`
+    /// - Clash YAML：`payload:` 下的列表项
+    static func parse(_ text: String) -> [String] {
+        var out: [String] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+
+            // YAML 列表项
+            if line.hasPrefix("- ") { line = String(line.dropFirst(2)) }
+            else if line == "-" { continue }
+
+            // 去引号
+            if line.count >= 2,
+               (line.hasPrefix("\"") && line.hasSuffix("\"")) ||
+               (line.hasPrefix("'") && line.hasSuffix("'")) {
+                line = String(line.dropFirst().dropLast())
+            }
+
+            // 注释与元数据行
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//")
+                || line.hasPrefix(";") { continue }
+            // Clash 的 payload: 头
+            if line.hasPrefix("payload:") { continue }
+
+            // Surge 的 DOMAIN-SET 里是裸域名，没有类型前缀；这种格式由
+            // 调用方按 RULE-SET 的上下文处理，这里只接受带类型前缀的行。
+            let parts = line.split(separator: ",", omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { continue }
+            let type = parts[0].trimmingCharacters(in: .whitespaces).uppercased()
+            guard ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD",
+                   "IP-CIDR", "IP-CIDR6", "PORT", "DST-PORT"].contains(type) else {
+                continue
+            }
+            let value = parts[1].trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            out.append("\(type),\(value)")
+        }
+        return out
+    }
+}

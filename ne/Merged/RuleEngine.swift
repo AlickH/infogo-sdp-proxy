@@ -148,6 +148,7 @@ final class RuleEngine {
     /// 规则按书写顺序生效，首条命中即决定出站。`MATCH` 是兜底。
     static func build(ruleLines: [String],
                       engines: [TunnelEngine],
+                      providers: [String: String] = [:],
                       resolvePolicy: (String) -> Outbound?) -> RuleEngine? {
         var rules: [RoutingRule] = []
         var finalRule: RoutingRule?
@@ -192,6 +193,27 @@ final class RuleEngine {
                     continue
                 }
                 rule = RoutingRule(match: .port(port), outbound: outbound, source: line)
+            case .ruleSet:
+                // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个。
+                //
+                // VALUE 有两种写法，都支持：
+                //   Surge  RULE-SET,https://x/list.txt,SDP
+                //   Clash  RULE-SET,apple,SDP      （名称在 rule-providers 里定义）
+                let entries = ruleSetEntries(for: r.value, providers: providers)
+                if entries.isEmpty {
+                    Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
+                    continue
+                }
+                var expanded = 0
+                for entry in entries {
+                    guard let sub = ProfileRule.parse(entry + "," + r.policy) else { continue }
+                    if let rule = makeRule(sub, outbound: outbound, source: "\(entry),\(r.policy)") {
+                        rules.append(rule)
+                        expanded += 1
+                    }
+                }
+                Diag.log("rule", "规则集「\(r.value)」展开 \(expanded) 条 → \(r.policy)")
+                continue
             case .match:
                 // MATCH 是兜底：记下来，不参与常规匹配
                 finalRule = RoutingRule(match: .final, outbound: outbound, source: line)
@@ -221,6 +243,40 @@ final class RuleEngine {
                  all.prefix(12).map(\.source).joined(separator: " | ")
                  + (all.count > 12 ? " …" : ""))
         return RuleEngine(rules: all, defaultOutbound: nil)
+    }
+
+    /// 把一条解析好的规则转成 RoutingRule。
+    /// 单条解析与规则集展开共用，避免两处逻辑分叉。
+    private static func makeRule(_ r: ProfileRule, outbound: Outbound,
+                                 source: String) -> RoutingRule? {
+        switch r.kind {
+        case .domain:
+            return RoutingRule(match: .domain(r.value.lowercased()),
+                               outbound: outbound, source: source)
+        case .domainSuffix:
+            let v = r.value.lowercased().hasPrefix(".")
+                ? String(r.value.lowercased().dropFirst()) : r.value.lowercased()
+            return RoutingRule(match: .domainSuffix(v), outbound: outbound, source: source)
+        case .domainKeyword:
+            guard !r.value.isEmpty else { return nil }
+            return RoutingRule(match: .domainKeyword(r.value.lowercased()),
+                               outbound: outbound, source: source)
+        case .ipCIDR:
+            guard let prefix = IPPrefix(cidr: r.value) else { return nil }
+            return RoutingRule(match: .ipCIDR(prefix), outbound: outbound, source: source)
+        case .port:
+            guard let port = UInt16(r.value), port > 0 else { return nil }
+            return RoutingRule(match: .port(port), outbound: outbound, source: source)
+        case .ruleSet, .match:
+            return nil
+        }
+    }
+
+    /// 取规则集内容。VALUE 是 URL 就直接用，是名称就查 rule-providers。
+    private static func ruleSetEntries(for value: String,
+                                       providers: [String: String]) -> [String] {
+        let source = providers[value] ?? value
+        return RuleSetLoader.load(source: source)
     }
 
     // MARK: - 从配置构建

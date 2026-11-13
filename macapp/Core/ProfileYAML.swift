@@ -16,6 +16,8 @@ enum ProfileYAML {
         var current: [String: Any] = [:]   // 当前正在收集的映射项
         var currentList: [String] = []     // 当前正在收集的字符串列表
         var currentKey = ""
+        var providerName = ""
+        var providerIndent = Int.max
 
         func flush() {
             if !current.isEmpty {
@@ -60,6 +62,34 @@ enum ProfileYAML {
                     // 允许 `-` 单独一行表示空项，直接跳过
                     continue
                 }
+            case "rule-providers", "rule_providers":
+                // 形如：
+                //   rule-providers:
+                //     apple:
+                //       type: http
+                //       behavior: classical
+                //       url: "https://..."
+                // 缩进按**相对层级**判断，不写死空格数：本地配置常见
+                // 2 空格，YAML 也允许 4 空格。写死会在另一种缩进风格下
+                // 整个块都解析不出来。
+                if let colon = trimmed.firstIndex(of: ":") {
+                    let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                    let rest = String(trimmed[trimmed.index(after: colon)...])
+                        .trimmingCharacters(in: .whitespaces)
+
+                    if rest.isEmpty {
+                        // `corp:` —— 新的一层：如果 providerName 已经有值，
+                        // 说明这是 provider 内部的子块（type/behavior），忽略；
+                        // 否则它就是 provider 名字。
+                        if indent <= providerIndent {
+                            providerName = key
+                            providerIndent = indent
+                        }
+                    } else if key == "url", !providerName.isEmpty {
+                        profile.ruleProviders[providerName] = unquote(rest)
+                    }
+                }
+
             case "proxies", "proxy-groups", "proxy_groups":
                 if trimmed.hasPrefix("- ") {
                     flush()
