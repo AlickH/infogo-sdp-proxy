@@ -58,6 +58,11 @@ struct MainWindowView: View {
     @State private var showWGTextImport = false
     @State private var wgImportText = ""
     @State private var showTSSheet = false
+    /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
+    @State private var showRuleEditor = false
+    /// 节点添加面板
+    @State private var showNodeSheet = false
+    @State private var newNodeID = ""
 
     var body: some View {
         NavigationSplitView {
@@ -138,12 +143,27 @@ struct MainWindowView: View {
             }
 
         case .rules:
-            // 规则页的「添加」放在页面 header 里（与参考图一致），
-            // 工具栏留空避免重复入口。
-            ToolbarItem(placement: .primaryAction) { EmptyView() }
+            // 页面级主按钮统一放标题栏：与「导入 / 新建」等其它页面一致，
+            // 避免按钮在页面里到处飘。
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showRuleEditor = true
+                } label: {
+                    Label("添加规则", systemImage: "plus")
+                }
+                .help("添加分流规则")
+            }
 
         case .policy:
-            ToolbarItem(placement: .primaryAction) { EmptyView() }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    newNodeID = ""
+                    showNodeSheet = true
+                } label: {
+                    Label("添加节点", systemImage: "plus")
+                }
+                .help("添加 WireGuard / Tailscale 节点")
+            }
 
         case .sdp:
             ToolbarItem(placement: .primaryAction) {
@@ -197,8 +217,10 @@ struct MainWindowView: View {
     private var detail: some View {
         switch selection {
         case .overview: OverviewPane(model: model)
-        case .rules: RulesPane(model: model)
-        case .policy: PolicyPane(model: model)
+        case .rules: RulesPane(model: model, showEditor: $showRuleEditor)
+        case .policy: PolicyPane(model: model,
+                                 showSheet: $showNodeSheet,
+                                 newNodeID: $newNodeID)
         case .sdp: SDPPane(model: model)
         case .wireguard: WireGuardPane(model: model, showSheet: $showWGSheet)
         case .tailscale: TailscalePane(model: model, showSheet: $showTSSheet)

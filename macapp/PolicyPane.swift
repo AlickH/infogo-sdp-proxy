@@ -10,9 +10,12 @@ import SwiftUI
 /// 但先把数据与界面立起来，后续接入时规则格式不变。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
+    /// 由标题栏的「添加节点」按下时置 true
+    @Binding var showSheet: Bool
+    /// 节点名输入框的内容由窗口层持有，工具栏与面板共用
+    @Binding var newNodeID: String
 
     @State private var newKind = "wg"
-    @State private var newNodeID = ""
     @State private var error = ""
 
     var body: some View {
@@ -34,30 +37,17 @@ struct PolicyPane: View {
                 }
             }
 
-            SectionBlock(title: "添加节点") {
-                HStack(spacing: 8) {
-                    Picker("", selection: $newKind) {
-                        Text("WireGuard").tag("wg")
-                        Text("Tailscale").tag("ts")
-                    }
-                    .labelsHidden().frame(width: 120).font(.system(size: 11))
-
-                    TextField("节点名，如 wg-home", text: $newNodeID)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, design: .monospaced))
-                        .onSubmit { addNode() }
-
-                    Button("添加") { addNode() }
-                        .disabled(newNodeID.trimmingCharacters(in: .whitespaces).isEmpty)
+        }
+        .sheet(isPresented: $showSheet) {
+            NodeAddSheet(
+                kind: $newKind,
+                nodeID: $newNodeID,
+                error: $error,
+                onCancel: { showSheet = false },
+                onAdd: {
+                    if addNode() { showSheet = false }
                 }
-                if !error.isEmpty {
-                    Text(error).font(.system(size: 10)).foregroundColor(.red)
-                        .padding(.top, 4)
-                }
-                Text("同一协议可以有多个节点，各自独立运行；规则里按节点名指名。")
-                    .font(.system(size: 9)).foregroundColor(.secondary)
-                    .padding(.top, 4)
-            }
+            )
         }
     }
 
@@ -115,14 +105,89 @@ struct PolicyPane: View {
         }
     }
 
-    private func addNode() {
+    @discardableResult
+    private func addNode() -> Bool {
         let v = newNodeID.trimmingCharacters(in: .whitespaces)
-        guard !v.isEmpty else { return }
+        guard !v.isEmpty else {
+            error = "节点名不能为空"
+            return false
+        }
         if model.addNode(kind: newKind, id: v) {
             newNodeID = ""
             error = ""
-        } else {
-            error = "节点名已存在或为空"
+            return true
         }
+        error = "节点名已存在"
+        return false
+    }
+}
+
+/// 添加节点面板：与规则编辑面板同样的形制（✕ / 标题 / ✓）
+struct NodeAddSheet: View {
+    @Binding var kind: String
+    @Binding var nodeID: String
+    @Binding var error: String
+    var onCancel: () -> Void
+    var onAdd: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { onCancel() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 26, height: 26)
+                        .background(Color.secondary.opacity(0.15))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Text("添加节点").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Button { onAdd() } label: {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 26)
+                        .background(Color.accentColor)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("协议").font(.system(size: 12))
+                    Spacer()
+                    Picker("", selection: $kind) {
+                        Text("WireGuard").tag("wg")
+                        Text("Tailscale").tag("ts")
+                    }
+                    .labelsHidden().frame(width: 140).font(.system(size: 11))
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("节点名").font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                    TextField("如 wg-home", text: $nodeID)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                        .onSubmit { onAdd() }
+                    Text("同一协议可以有多个节点，各自独立运行；规则里按节点名指名。")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !error.isEmpty {
+                    Text(error).font(.system(size: 10)).foregroundColor(.red)
+                }
+                Spacer()
+            }
+            .padding(14)
+        }
+        .frame(width: 420, height: 260)
     }
 }

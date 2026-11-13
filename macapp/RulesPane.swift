@@ -7,6 +7,8 @@ import SwiftUI
 /// 规则按顺序生效、首条命中，因此列表上的顺序即优先级。
 struct RulesPane: View {
     @ObservedObject var model: AppModel
+    /// 由标题栏的「添加规则」按下时置 true，这里据此弹出编辑面板。
+    @Binding var showEditor: Bool
 
     @State private var editing: RuleDraft?
 
@@ -50,6 +52,12 @@ struct RulesPane: View {
                 }
             }
         }
+        .onChange(of: showEditor) { _, pressed in
+            guard pressed else { return }
+            editing = RuleDraft.newRule(
+                defaultOutbound: model.outboundChoices.first { $0 != "direct" && $0 != "reject" } ?? "direct")
+            showEditor = false
+        }
         .sheet(item: $editing) { draft in
             RuleEditSheet(
                 draft: draft,
@@ -64,19 +72,10 @@ struct RulesPane: View {
     }
 
     private var header: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("分流规则").font(.system(size: 15, weight: .semibold))
-                Text("按顺序匹配，首条命中决定流量走哪条隧道")
-                    .font(.system(size: 11)).foregroundColor(.secondary)
-            }
-            Spacer()
-            Button {
-                editing = RuleDraft.newRule(defaultOutbound: model.outboundChoices.first { $0 != "direct" && $0 != "reject" } ?? "direct")
-            } label: {
-                Label("添加规则", systemImage: "plus")
-            }
-            .controlSize(.regular)
+        VStack(alignment: .leading, spacing: 2) {
+            Text("分流规则").font(.system(size: 15, weight: .semibold))
+            Text("按顺序匹配，首条命中决定流量走哪条隧道")
+                .font(.system(size: 11)).foregroundColor(.secondary)
         }
     }
 
