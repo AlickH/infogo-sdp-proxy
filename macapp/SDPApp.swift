@@ -260,6 +260,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 扩展只读那个文件，文件若残留旧内容（如上一轮的 FINAL→reject），
         // 扩展就会按旧规则跑——曾因此让 WG/TS 的流量全被丢弃。
         MergedTunnel.shared.syncSharedConfig()
+        // 配置档案：规则与代理的唯一来源。先于扩展启动载入，
+        // 保证容器里的 profile.yaml 已是最新。
+        ProfileStore.shared.load()
         wgDraft = wg.activeConfig ?? WGConfig()
         tsDraft = ts.activeConfig ?? TSConfig()
         // 日志页聚合三个来源 + 扩展落盘日志

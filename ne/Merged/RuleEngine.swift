@@ -129,6 +129,73 @@ final class RuleEngine {
         }.joined(separator: " ")
     }
 
+    // MARK: - 从配置档案构建
+
+    /// 从配置档案的规则列表构建。
+    ///
+    /// 规则形如 `DOMAIN-SUFFIX,google.com,SDP`，第三段是**策略名**：
+    /// 代理名、策略组名，或 DIRECT / REJECT。策略名到实际出站的映射
+    /// 由调用方给出——这样加新的代理类型不用改这里。
+    ///
+    /// 规则按书写顺序生效，首条命中即决定出站。`MATCH` 是兜底。
+    static func build(ruleLines: [String],
+                      resolvePolicy: (String) -> Outbound?) -> RuleEngine? {
+        var rules: [RoutingRule] = []
+        var finalRule: RoutingRule?
+
+        for line in ruleLines {
+            guard let r = ProfileRule.parse(line) else {
+                Diag.log("rule", "忽略无法解析的规则: \(line)")
+                continue
+            }
+            guard let outbound = resolvePolicy(r.policy) else {
+                Diag.log("rule", "忽略规则(未知策略 \(r.policy)): \(line)")
+                continue
+            }
+
+            let rule: RoutingRule
+            switch r.kind {
+            case .domain:
+                rule = RoutingRule(match: .domain(r.value.lowercased()),
+                                   outbound: outbound, source: line)
+            case .domainSuffix:
+                let v = r.value.lowercased().hasPrefix(".")
+                    ? String(r.value.lowercased().dropFirst()) : r.value.lowercased()
+                rule = RoutingRule(match: .domainSuffix(v),
+                                   outbound: outbound, source: line)
+            case .domainKeyword:
+                // 关键字匹配还没有独立的 Match 分支，先按后缀近似处理会
+                // 造成误判，所以显式跳过并记录——不静默变成错误行为。
+                Diag.log("rule", "暂不支持 DOMAIN-KEYWORD，已跳过: \(line)")
+                continue
+            case .ipCIDR:
+                guard let prefix = IPPrefix(cidr: r.value) else {
+                    Diag.log("rule", "忽略非法 CIDR: \(r.value)")
+                    continue
+                }
+                rule = RoutingRule(match: .ipCIDR(prefix),
+                                   outbound: outbound, source: line)
+            case .port:
+                guard let port = UInt16(r.value), port > 0 else {
+                    Diag.log("rule", "忽略非法端口: \(r.value)")
+                    continue
+                }
+                rule = RoutingRule(match: .port(port), outbound: outbound, source: line)
+            case .match:
+                // MATCH 是兜底：记下来，不参与常规匹配
+                finalRule = RoutingRule(match: .final, outbound: outbound, source: line)
+                continue
+            }
+            rules.append(rule)
+        }
+
+        guard !rules.isEmpty || finalRule != nil else { return nil }
+        let all = rules + (finalRule.map { [$0] } ?? [])
+        Diag.log("rule", "规则 \(all.count) 条: " +
+                 all.map(\.source).joined(separator: " | "))
+        return RuleEngine(rules: all, defaultOutbound: nil)
+    }
+
     // MARK: - 从配置构建
 
     /// 从 `providerConfiguration["rules"]` 构建规则表。

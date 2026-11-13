@@ -1,0 +1,86 @@
+import Foundation
+
+/// 一份配置档案（profile），兼容 Clash 的 YAML 格式。
+///
+/// 三个顶层块与 Clash 一致：
+/// ```yaml
+/// proxies:      # 代理节点
+///   - name: wg-home
+///     type: wireguard
+/// proxy-groups: # 策略组
+///   - name: 自动
+///     type: url-test
+///     proxies: [wg-home, wg-office]
+/// rules:        # 分流规则，从上到下首条命中
+///   - DOMAIN-SUFFIX,google.com,SDP
+///   - IP-CIDR,10.0.0.0/8,DIRECT
+///   - MATCH,DIRECT
+/// ```
+///
+/// 规则与代理都只是数据——不存在「引擎路由」这种从配置推导出来的
+/// 隐式概念。要哪些网段走哪条隧道，就在 rules 里写出来。
+struct Profile: Equatable {
+    var proxies: [Proxy] = []
+    var proxyGroups: [ProxyGroup] = []
+    /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
+    /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
+    var rules: [String] = []
+
+    struct Proxy: Equatable, Identifiable {
+        var name: String
+        /// clash 的类型名；我们支持的：sdp / wireguard / tailscale
+        var type: String
+        /// 原始字段，各类型自己解释
+        var fields: [String: String] = [:]
+        var id: String { name }
+    }
+
+    struct ProxyGroup: Equatable, Identifiable {
+        var name: String
+        /// select / url-test / fallback
+        var type: String
+        var proxies: [String] = []
+        var id: String { name }
+    }
+}
+
+// MARK: - 规则
+
+/// 一条解析后的规则。策略是**名字**，可能是代理名、策略组名、
+/// 或 DIRECT / REJECT——具体指向谁由运行时按名字解析。
+struct ProfileRule: Equatable {
+    enum Kind: String {
+        case domain = "DOMAIN"
+        case domainSuffix = "DOMAIN-SUFFIX"
+        case domainKeyword = "DOMAIN-KEYWORD"
+        case ipCIDR = "IP-CIDR"
+        case port = "PORT"
+        case match = "MATCH"
+    }
+
+    let kind: Kind
+    /// 域名 / CIDR / 端口；MATCH 为空
+    let value: String
+    /// 策略名：代理名、策略组名、DIRECT 或 REJECT
+    let policy: String
+    /// clash 的 no-resolve 选项，当前不影响行为（我们本来就不预解析）
+    let noResolve: Bool
+
+    /// 解析一行规则。格式非法返回 nil。
+    static func parse(_ line: String) -> ProfileRule? {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
+        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+                     .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let first = parts.first,
+              let kind = Kind(rawValue: first.uppercased()) else { return nil }
+
+        if kind == .match {
+            guard parts.count >= 2 else { return nil }
+            return ProfileRule(kind: .match, value: "", policy: parts[1], noResolve: false)
+        }
+        guard parts.count >= 3 else { return nil }
+        let noResolve = parts.count >= 4 && parts[3].lowercased() == "no-resolve"
+        return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve)
+    }
+}

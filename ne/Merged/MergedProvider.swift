@@ -354,36 +354,46 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// - `directRoutes`：简化的直连网段列表（界面上的「直连网段」区块）
     /// - `rules`：完整规则数组（type / value / outbound），优先级更高
     ///
-    /// 两者都没有时返回 nil，dispatcher 退回「引擎路由 + 兜底引擎」的行为。
+    /// 两者都没有时返回 nil，dispatcher 退回引擎路由。
     private static func buildRuleEngine(cfg: [String: Any],
                                         engines: [TunnelEngine]) -> RuleEngine? {
-        // 1) 完整规则优先。
+        // **规则只有一个来源：profile.yaml**。
         //
-        // 这里**不传 defaultOutbound**：兜底必须由 dispatcher 按
-        // 「引擎自带路由 → 默认出站 → 兜底引擎」的顺序决定。
-        // 若把 fallback 塞进 RuleEngine 的默认出站，`outbound(for:)` 在
-        // 规则未命中时会直接返回它，抢在引擎路由之前——所有本该交给
-        // WG/TS 的包都会被塞给 SDP（实测：发往 10.0.0.2 的包被标成 -> sdp）。
-        if let engine = RuleEngine.build(cfg: cfg, engines: engines, defaultOutbound: nil) {
-            return engine
+        // 规则是用户数据，写在配置文件里、用户可读可改。原先还有
+        // cfg["rules"] 字典数组和 directRoutes 两个旁路，三者合并的
+        // 优先级藏在代码里，用户既看不到实际生效的规则，也无法预测
+        // 改一处会影响什么。
+        let profile = loadProfile()
+
+        // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。
+        // 这一段把「规则只写名字」和「实际投递给谁」解耦：以后加新的
+        // 代理类型或多节点，只要名字能查到引擎，规则格式不用变。
+        let byName = Dictionary(engines.map { ($0.name, $0) },
+                                uniquingKeysWith: { a, _ in a })
+        func resolve(_ policy: String) -> Outbound? {
+            let name = policy.trimmingCharacters(in: .whitespaces)
+            if name.uppercased() == "DIRECT" { return .direct }
+            if name.uppercased() == "REJECT" { return .reject }
+            if let e = byName[name] { return .tunnel(e) }
+            return nil
         }
 
-        // 2) 退回「直连网段」列表
-        let direct = (cfg["directRoutes"] as? [String]) ?? []
-        guard !direct.isEmpty else { return nil }
-        var rules: [RoutingRule] = []
-        for cidr in direct {
-            guard let prefix = IPPrefix(cidr: cidr) else {
-                Diag.log("merged", "忽略非法直连网段: \(cidr)")
-                continue
-            }
-            rules.append(RoutingRule(match: .ipCIDR(prefix),
-                                     outbound: .direct,
-                                     source: "IP-CIDR,\(cidr)"))
+        guard !profile.rules.isEmpty else { return nil }
+        return RuleEngine.build(ruleLines: profile.rules, resolvePolicy: resolve)
+    }
+
+    /// 读 App Group 容器里的 profile.yaml。
+    /// 读不到时返回空档案（调用方据此退回引擎路由）。
+    private static func loadProfile() -> Profile {
+        guard let base = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: SharedStore.groupID) else {
+            return Profile()
         }
-        guard !rules.isEmpty else { return nil }
-        Diag.log("merged", "直连规则 \(rules.count) 条: \(direct.joined(separator: ","))")
-        return RuleEngine(rules: rules, defaultOutbound: nil)
+        let url = base.appendingPathComponent("data/profile.yaml")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return Profile()
+        }
+        return ProfileYAML.parse(text)
     }
 
     /// 把运行状态写进共享文件，UI 只读这个来渲染界面。
