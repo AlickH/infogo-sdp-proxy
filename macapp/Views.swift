@@ -4,6 +4,14 @@ import WebKit
 
 struct MenuBarContent: View {
     @ObservedObject var model: AppModel
+    /// 打开主窗口（Window(id: "main") 对应的场景）
+    @Environment(\.openWindow) private var openWindow
+
+    private func openMainWindow() {
+        openWindow(id: "main")
+        // 主窗口在后台时，点按钮要把它带到前台
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -122,7 +130,7 @@ struct MenuBarContent: View {
     }
 
     private var tabBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 6) {
             ForEach(PanelTab.allCases, id: \.self) { t in
                 Button {
                     withAnimation(.snappy(duration: 0.16)) { model.tab = t }
@@ -143,6 +151,20 @@ struct MenuBarContent: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Spacer(minLength: 4)
+
+            Button {
+                openMainWindow()
+            } label: {
+                Image(systemName: "macwindow")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+            .help("打开主窗口")
         }
         .padding(3)
         .background {

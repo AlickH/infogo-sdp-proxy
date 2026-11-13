@@ -1,0 +1,676 @@
+import SwiftUI
+import AppKit
+
+// MARK: - SDP 代理
+
+/// SDP 页：复用 menubar 面板里的登录流程（二维码 / 认证中 / 掉线 / 已登录）
+struct SDPPane: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Card {
+                HStack {
+                    Label("参与这条隧道", systemImage: "shield.lefthalf.filled")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.neActive },
+                        set: { _ in model.toggleNE() }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+
+            statusCard
+
+            loginFlow
+
+            if !model.logsText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("日志")
+                    LogBox(text: model.logsText)
+                }
+            }
+        }
+    }
+
+    private var statusCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                row("状态", badgeText, badgeColor)
+                if model.state == "connected" {
+                    Divider()
+                    row("账号", model.username.isEmpty ? "-" : model.username, .primary)
+                    row("会话", model.sessionOK ? "正常" : "异常", model.sessionOK ? .green : .red)
+                }
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String, _ color: Color) -> some View {
+        HStack {
+            Text(k).font(.system(size: 12)).foregroundColor(.secondary)
+            Spacer()
+            Text(v).font(.system(size: 12, weight: .medium)).foregroundColor(color)
+        }
+    }
+
+    /// 与 menubar 里 content 完全一致的登录流程
+    @ViewBuilder
+    private var loginFlow: some View {
+        switch model.state {
+        case "connected":
+            EmptyView()
+        case "scanning":
+            VStack(spacing: 10) {
+                QRContainer(url: model.qrURL, onScanned: model.onScanned)
+                    .frame(width: 300, height: 352)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+                errorBanner
+            }
+            .frame(maxWidth: .infinity)
+        case "checking":
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在认证…").font(.system(size: 12))
+                }
+                errorBanner
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        case "offline":
+            Card {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 26)).foregroundColor(.orange)
+                    Text("连接已断开").font(.system(size: 14, weight: .medium))
+                    Text("会话已过期，需要重新扫码登录").font(.system(size: 11)).foregroundColor(.secondary)
+                    Button("重新登录") { model.relogin() }
+                        .buttonStyle(.borderedProminent)
+                    errorBanner
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+        default:
+            Card {
+                VStack(spacing: 10) {
+                    Text("需要登录").font(.system(size: 14, weight: .medium))
+                    Text("用「中建通」扫描二维码即可登录").font(.system(size: 11)).foregroundColor(.secondary)
+                    HStack(spacing: 10) {
+                        Button("生成二维码") { model.refreshQR() }
+                            .buttonStyle(.borderedProminent)
+                        Button("重新登录") { model.relogin() }
+                    }
+                    errorBanner
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var errorBanner: some View {
+        if !model.loginError.isEmpty {
+            HStack(alignment: .top, spacing: 5) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 10)).foregroundColor(.red)
+                Text(model.loginError)
+                    .font(.system(size: 10)).foregroundColor(.red)
+                    .lineLimit(3).textSelection(.enabled)
+            }
+        }
+    }
+
+    private var badgeText: String {
+        switch model.state {
+        case "connected": return "已连接"
+        case "scanning": return "等待扫码"
+        case "checking": return "验证中"
+        case "offline": return "已掉线"
+        default: return "未登录"
+        }
+    }
+
+    private var badgeColor: Color {
+        switch model.state {
+        case "connected": return .green
+        case "scanning", "checking": return .blue
+        case "offline": return .red
+        default: return .secondary
+        }
+    }
+}
+
+// MARK: - WireGuard
+
+struct WireGuardPane: View {
+    @ObservedObject var model: AppModel
+    @State private var showSheet = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Card {
+                HStack {
+                    Label("参与这条隧道", systemImage: "lock.shield")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.wgActive },
+                        set: { _ in model.toggleWG() }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    sectionTitle("配置")
+                    Spacer()
+                    Button("导入 .conf") { importPanel() }
+                        .buttonStyle(.link).font(.system(size: 11))
+                    Button("新建") {
+                        model.wgDraft = WGConfig()
+                        showSheet = true
+                    }
+                    .buttonStyle(.link).font(.system(size: 11))
+                }
+
+                Card {
+                    if model.wgConfigs.isEmpty {
+                        Text("暂无配置")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(model.wgConfigs) { c in
+                                wgRow(c)
+                                if c.id != model.wgConfigs.last?.id { Divider() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !model.wgError.isEmpty {
+                Text(model.wgError)
+                    .font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
+            }
+
+            if !model.wgLogsText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("日志")
+                    LogBox(text: model.wgLogsText)
+                }
+            }
+        }
+        .sheet(isPresented: $showSheet) {
+            WGEditSheet(
+                draft: $model.wgDraft,
+                onSave: { model.saveWGDraft(); showSheet = false },
+                onCancel: { showSheet = false }
+            )
+        }
+    }
+
+    private func wgRow(_ c: WGConfig) -> some View {
+        let selected = c.id == model.wgActiveID
+        return HStack(spacing: 8) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 12))
+                .foregroundColor(selected ? .accentColor : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(c.displayName).font(.system(size: 12))
+                if !c.endpoint.isEmpty {
+                    Text(c.endpoint)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Button("编辑") {
+                model.editWGDraft(c.id)
+                showSheet = true
+            }
+            .buttonStyle(.link).font(.system(size: 11))
+            Button("删除") {
+                model.selectWG(c.id)
+                model.deleteActiveWG()
+            }
+            .buttonStyle(.link).font(.system(size: 11))
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectWG(c.id) }
+    }
+
+    private func importPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedFileTypes = ["conf", "txt"]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url,
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        if !model.importWG(text: text, name: url.deletingPathExtension().lastPathComponent) {
+            model.wgError = "配置文件解析失败（缺少 PrivateKey / PublicKey / Endpoint）"
+        }
+    }
+}
+
+// MARK: - Tailscale
+
+struct TailscalePane: View {
+    @ObservedObject var model: AppModel
+    @State private var showSheet = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Card {
+                HStack {
+                    Label("参与这条隧道", systemImage: "network")
+                        .font(.system(size: 12))
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { model.tsActive },
+                        set: { _ in model.toggleTS() }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+
+            Card {
+                VStack(alignment: .leading, spacing: 10) {
+                    row("状态", stateText)
+                    row("本机", model.tsSelfIP)
+                    if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
+                    if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
+                }
+            }
+
+            // 与 menubar 一致：需要重定位 → 提示；否则给登录按钮
+            if model.tsNeedsRelocation {
+                Card {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12)).foregroundColor(.red)
+                            Text("App 不在「应用程序」文件夹，系统扩展无法激活")
+                                .font(.system(size: 12, weight: .medium)).foregroundColor(.red)
+                        }
+                        if !model.tsError.isEmpty {
+                            Text(model.tsError).font(.system(size: 11)).foregroundColor(.secondary)
+                        }
+                        Button("移动到「应用程序」") { model.relocateTS() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            } else if model.tsBackendState == "NeedsLogin"
+                        || !model.tsLoginURL.isEmpty || !model.tsActive {
+                loginButton
+            }
+
+            if !model.tsPeers.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("节点 \(model.tsPeers.count)")
+                    Card {
+                        VStack(spacing: 0) {
+                            ForEach(model.tsPeers) { p in
+                                peerRow(p)
+                                if p.id != model.tsPeers.last?.id { Divider() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    sectionTitle("配置")
+                    Spacer()
+                    Button("新建") {
+                        model.tsDraft = TSConfig()
+                        showSheet = true
+                    }
+                    .buttonStyle(.link).font(.system(size: 11))
+                }
+                Card {
+                    if model.tsConfigs.isEmpty {
+                        Text("暂无配置")
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(model.tsConfigs) { c in
+                                tsRow(c)
+                                if c.id != model.tsConfigs.last?.id { Divider() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !model.tsError.isEmpty && !model.tsNeedsRelocation {
+                Text(model.tsError).font(.system(size: 11)).foregroundColor(.red).lineLimit(3)
+            }
+
+            if !model.tsLogsText.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    sectionTitle("日志")
+                    LogBox(text: model.tsLogsText)
+                }
+            }
+        }
+        .sheet(isPresented: $showSheet) {
+            TSEditSheet(
+                draft: $model.tsDraft,
+                onSave: { model.saveTSDraft(); showSheet = false },
+                onCancel: { showSheet = false }
+            )
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k).font(.system(size: 12)).foregroundColor(.secondary)
+            Spacer()
+            Text(v).font(.system(size: 12, design: .monospaced)).lineLimit(1)
+        }
+    }
+
+    private var loginButton: some View {
+        let hasURL = !model.tsLoginURL.isEmpty
+        return Button {
+            if hasURL { model.openTSLogin() } else { model.loginTS() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: hasURL ? "safari.fill" : "person.badge.key.fill")
+                Text(hasURL ? "在浏览器中完成授权" : "登录 Tailscale")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.regular)
+        .tint(hasURL ? .blue : .accentColor)
+    }
+
+    private var stateText: String {
+        if model.tsNeedsRelocation { return "扩展安装失败" }
+        if !model.tsLoginURL.isEmpty { return "等待浏览器完成登录" }
+        if !model.tsBackendState.isEmpty { return model.tsBackendState }
+        return model.tsStatus
+    }
+
+    private func peerRow(_ p: TSPeer) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: p.online ? "circle.fill" : "circle")
+                .font(.system(size: 7))
+                .foregroundColor(p.online ? .green : .secondary)
+            Text(p.name.isEmpty ? p.ip : p.name)
+                .font(.system(size: 11)).lineLimit(1)
+            Text(p.ip)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundColor(.secondary).lineLimit(1)
+            Spacer()
+            Text(p.direct ? "直连" : (p.online ? "中继" : "离线"))
+                .font(.system(size: 10))
+                .foregroundColor(p.direct ? .green : .secondary)
+        }
+        .padding(.vertical, 5)
+    }
+
+    private func tsRow(_ c: TSConfig) -> some View {
+        let selected = c.id == model.tsActiveID
+        return HStack(spacing: 8) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 12))
+                .foregroundColor(selected ? .accentColor : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(c.displayName).font(.system(size: 12))
+                if !c.controlURL.isEmpty {
+                    Text(c.controlURL)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                }
+            }
+            Spacer()
+            Button("编辑") {
+                model.editTSDraft(c.id)
+                showSheet = true
+            }
+            .buttonStyle(.link).font(.system(size: 11))
+            Button("删除") {
+                model.selectTS(c.id)
+                model.deleteActiveTS()
+            }
+            .buttonStyle(.link).font(.system(size: 11))
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onTapGesture { model.selectTS(c.id) }
+    }
+}
+
+// MARK: - 通用组件
+
+func sectionTitle(_ text: String) -> some View {
+    Text(text)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundColor(.secondary)
+}
+
+/// 主窗口里成组的白色卡片容器
+struct Card<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+struct LogBox: View {
+    let text: String
+
+    var body: some View {
+        ScrollView {
+            Text(text.isEmpty ? "（暂无日志）" : text)
+                .font(.system(size: 10.5, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+        }
+        .frame(height: 180)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+extension Bundle {
+    var shortVersion: String {
+        infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    }
+    var buildVersion: String {
+        infoDictionary?["CFBundleVersion"] as? String ?? "?"
+    }
+}
+
+// MARK: - 概览
+
+/// 概览页：上部居中放 VPN 总开关，下部用卡片并列展示三个功能。
+struct OverviewPane: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        VStack(spacing: 30) {
+            vpnSwitchBlock
+            featureCards
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 8)
+    }
+
+    private var vpnSwitchBlock: some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(model.vpnConnected
+                          ? Color.green.opacity(0.14)
+                          : Color.secondary.opacity(0.10))
+                    .frame(width: 78, height: 78)
+                Image(systemName: model.vpnConnected ? "checkmark.shield.fill" : "shield.slash.fill")
+                    .font(.system(size: 34, weight: .medium))
+                    .foregroundColor(model.vpnConnected ? .green : .secondary)
+            }
+
+            VStack(spacing: 4) {
+                Text(model.vpnConnected ? "已连接" : (model.vpnWanted ? model.vpnStatus : "未连接"))
+                    .font(.system(size: 17, weight: .semibold))
+                Text("总开关只控制隧道本身；下方卡片决定各功能是否参与这条隧道")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            Toggle("", isOn: Binding(
+                get: { model.vpnWanted },
+                set: { _ in model.toggleVPN() }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.large)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var featureCards: some View {
+        HStack(alignment: .top, spacing: 14) {
+            FeatureCard(
+                title: "SDP 代理",
+                symbol: "shield.lefthalf.filled",
+                active: model.neActive,
+                status: sdpStatus,
+                statusColor: sdpStatusColor,
+                onToggle: { model.toggleNE() }
+            )
+            FeatureCard(
+                title: "WireGuard",
+                symbol: "lock.shield",
+                active: model.wgActive,
+                status: wgStatus,
+                statusColor: model.wgActive ? .green : .secondary,
+                onToggle: { model.toggleWG() }
+            )
+            FeatureCard(
+                title: "Tailscale",
+                symbol: "network",
+                active: model.tsActive,
+                status: tsStatus,
+                statusColor: tsStatusColor,
+                onToggle: { model.toggleTS() }
+            )
+        }
+    }
+
+    private var sdpStatus: String {
+        switch model.state {
+        // username 是登录凭据里的用户标识（形如 -10232068），对用户没有意义，
+        // 概览卡片只显示状态；真实账号信息在 SDP 页里以「账号」呈现。
+        case "connected": return "已登录"
+        case "scanning": return "等待扫码"
+        case "checking": return "认证中"
+        case "offline": return "已掉线"
+        default: return "未登录"
+        }
+    }
+
+    private var sdpStatusColor: Color {
+        switch model.state {
+        case "connected": return .green
+        case "offline": return .red
+        case "scanning", "checking": return .blue
+        default: return .secondary
+        }
+    }
+
+    private var wgStatus: String {
+        if !model.wgActive { return "未启用" }
+        return model.wgConfigs.first { $0.id == model.wgActiveID }?.displayName ?? "无配置"
+    }
+
+    private var tsStatus: String {
+        if model.tsNeedsRelocation { return "需移到「应用程序」" }
+        if !model.tsLoginURL.isEmpty { return "等待浏览器授权" }
+        if !model.tsBackendState.isEmpty { return model.tsBackendState }
+        return model.tsActive ? (model.tsSelfIP == "-" ? "已启用" : model.tsSelfIP) : "未启用"
+    }
+
+    private var tsStatusColor: Color {
+        if model.tsNeedsRelocation { return .orange }
+        if model.tsBackendState == "Running" { return .green }
+        if !model.tsLoginURL.isEmpty || model.tsBackendState == "NeedsLogin" { return .orange }
+        return model.tsActive ? .green : .secondary
+    }
+}
+
+struct FeatureCard: View {
+    let title: String
+    let symbol: String
+    let active: Bool
+    let status: String
+    let statusColor: Color
+    let onToggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(active ? .accentColor : .secondary)
+                Text(title).font(.system(size: 13, weight: .semibold))
+                Spacer()
+            }
+
+            Text(status)
+                .font(.system(size: 11))
+                .foregroundColor(statusColor)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Text(active ? "参与这条隧道" : "未参与")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Toggle("", isOn: Binding(get: { active }, set: { _ in onToggle() }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 134, alignment: .topLeading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}

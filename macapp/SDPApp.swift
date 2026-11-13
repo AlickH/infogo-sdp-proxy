@@ -10,13 +10,44 @@ struct SDPApp: App {
     @NSApplicationDelegateAdaptor(SDPAppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel()
 
+    /// 启动时打开主窗口。SwiftUI 的 `Window(id:)` 场景不会自动创建，
+    /// 必须显式 `openWindow`；放在 label 的 onAppear 里是最早能拿到环境的时机。
+    @Environment(\.openWindow) private var openWindow
+
     var body: some Scene {
+        mainWindow
+        menuBar
+    }
+
+    @SceneBuilder
+    private var mainWindow: some Scene {
+        // 主窗口：带侧边栏的完整界面（Surge 那种形态）
+        // 用 WindowGroup 而非 Window：WindowGroup 在 App 启动时会自动创建
+        // 首个窗口；Window 需要显式 openWindow，而启动阶段拿不到那个环境值。
+        Window("SDP 代理", id: "main") {
+            MainWindowView(model: model)
+        }
+        .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+
+    @SceneBuilder
+    private var menuBar: some Scene {
+        // menubar：系统原生下拉菜单（与 Surge 一致）。
+        // 详细设置都在主窗口里，这里只保留最常用的开关。
         MenuBarExtra {
-            MenuBarContent(model: model)
+            MenuBarMenu(model: model, openMainWindow: { openWindow(id: "main") })
         } label: {
             MenuBarIcon(connected: model.state == "connected")
+                .onAppear {
+                    // menubar 的 label 一定会在启动时渲染，是注入 opener 的
+                    // 最早时机。Window 场景不会自动创建，必须靠它显式打开。
+                    SDPAppDelegate.openWindowAction = { openWindow(id: "main") }
+                }
         }
-        .menuBarExtraStyle(.window)
+        .menuBarExtraStyle(.menu)
     }
 }
 
@@ -549,9 +580,24 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 // MARK: - 应用退出清理
 
 final class SDPAppDelegate: NSObject, NSApplicationDelegate {
+    /// 由 SwiftUI 层注入：打开主窗口的动作。
+    /// `Window` 场景不会随 App 启动自动创建，必须显式调用它。
+    /// 只在主队列读写（注入在 onAppear，调用在启动回调），与文件里其它
+    /// UI 全局状态一致，故显式放行 Swift 6 的静态可变状态检查。
+    nonisolated(unsafe) static var openWindowAction: (() -> Void)?
+
     /// 支持 `--ts-login` 启动参数：启动后直接走一遍「一键登录 Tailscale」，
     /// 方便脚本化安装/排障（等价于在面板里点一次「登录 Tailscale」）。
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 主窗口形态：启动时把 App 带到前台，窗口才会显示出来。
+        // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        // 启动即呈现主界面（与 Surge 一致）。等 SwiftUI 建立场景后再调用。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            Self.openWindowAction?()
+            NSApp.activate(ignoringOtherApps: true)
+        }
         let args = CommandLine.arguments
         if args.contains("--merged-setup") {
             MergedTunnel.cleanupLegacyConfigs {
