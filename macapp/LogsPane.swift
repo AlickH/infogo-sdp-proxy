@@ -11,12 +11,19 @@ struct LogsPane: View {
     @State private var search = ""
     @State private var autoScroll = true
 
-    private var filtered: [LogEntry] {
+    /// 过滤结果缓存。
+    ///
+    /// 原先是个计算属性，在 body 里被引用 5 次，每引用一次就重新过滤
+    /// 一遍全部日志；日志上千行时，光这一次渲染就要扫几千个字符串。
+    /// 改成 @State 后只在「数据变了」或「筛选条件变了」时重算一次。
+    @State private var filtered: [LogEntry] = []
+
+    private func refilter() {
         let q = search.trimmingCharacters(in: .whitespaces)
-        return store.entries.filter { e in
-            if !selectedSources.isEmpty && !selectedSources.contains(e.source) { return false }
+        let srcs = selectedSources
+        filtered = store.entries.filter { e in
+            if !srcs.isEmpty && !srcs.contains(e.source) { return false }
             if q.isEmpty { return true }
-            // 正文、tag、来源名都参与匹配，便于「搜 wg」也能命中
             return e.text.localizedCaseInsensitiveContains(q)
                 || e.tag.localizedCaseInsensitiveContains(q)
                 || e.displaySource.localizedCaseInsensitiveContains(q)
@@ -53,6 +60,15 @@ struct LogsPane: View {
                 }
             }
         }
+        .onAppear {
+            // 只有日志页可见时才允许 LogStore 读文件、解析
+            LogStore.shared.isVisible = true
+            refilter()
+        }
+        .onDisappear { LogStore.shared.isVisible = false }
+        .onChange(of: store.entries) { _, _ in refilter() }
+        .onChange(of: selectedSources) { _, _ in refilter() }
+        .onChange(of: search) { _, _ in refilter() }
     }
 
     private var filterBar: some View {
@@ -124,29 +140,25 @@ struct LogsPane: View {
         }
     }
 
+    /// 单行日志。
+    ///
+    /// 原先一行里放了 3 个 Text（来源 / tag / 正文）外加各自的内边距与
+    /// 背景，上百行时视图数量很可观。这里合成一个 Text：前缀用等宽
+    /// 字符拼好，整体只保留一个可选择文本的视图。
     private func logRow(_ e: LogEntry) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text(e.displaySource)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundColor(color(e.source))
-                .frame(width: 62, alignment: .leading)
+        Text(line(e))
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundColor(.primary.opacity(0.9))
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 0.5)
+    }
 
-            if !e.tag.isEmpty {
-                Text(e.tag)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 4).padding(.vertical, 0.5)
-                    .background(Color.secondary.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
-            }
-
-            Text(e.text)
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundColor(.primary.opacity(0.9))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 1)
+    private func line(_ e: LogEntry) -> String {
+        let src = e.displaySource.padding(toLength: 9, withPad: " ", startingAt: 0)
+        if e.tag.isEmpty { return src + " " + e.text }
+        let tag = e.tag.padding(toLength: 10, withPad: " ", startingAt: 0)
+        return src + " " + tag + " " + e.text
     }
 
     private func label(_ src: String) -> String {

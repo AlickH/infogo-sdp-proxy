@@ -49,6 +49,19 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     private weak var wgRef: WGManager?
     private weak var tsRef: TSManager?
 
+    /// 日志页是否可见。不可见时完全不读文件、不解析——
+    /// 原先任何来源变化（引擎每秒都在动）都会触发一次「读 3000 行 +
+    /// 解析 + 重建 UUID + 刷新界面」，即使日志页根本没打开。
+    var isVisible = false {
+        didSet {
+            guard isVisible != oldValue else { return }
+            if isVisible { reload() }
+        }
+    }
+
+    /// 上次统计到的各来源行数，用来判断是否真的需要重建
+    private var lastCounts: [String: Int] = [:]
+
     private init() {}
 
     /// 供 AppModel 在初始化时接上三个 Manager
@@ -67,6 +80,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     }
 
     func scheduleReload() {
+        guard isVisible else { return }
         guard !reloadScheduled else { return }
         reloadScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -76,6 +90,19 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     }
 
     func reload() {
+        guard isVisible else { return }
+
+        // 三份内存日志的行数 + 文件大小都没变时，没必要重建整个数组：
+        // 重建会给每行生成新的 UUID，等于让 SwiftUI 全量重绘。
+        let counts: [String: Int] = [
+            "sdp": engineRef?.logs.count ?? 0,
+            "wg": wgRef?.logs.count ?? 0,
+            "ts": tsRef?.logs.count ?? 0,
+            "ne": Self.extensionLogSize(),
+        ]
+        guard counts != lastCounts else { return }
+        lastCounts = counts
+
         var out: [LogEntry] = []
 
         // 扩展日志：信息最全，放最前（最新优先由界面处理）
@@ -93,7 +120,13 @@ final class LogStore: ObservableObject, @unchecked Sendable {
                 out.append(Self.parseManagerLine(line, source: src))
             }
         }
-        entries = out
+        // 内容完全一致时不赋值：@Published 的 setter 会无条件通知，
+        // 哪怕新旧数组相等也会触发界面重算。
+        if out.count != entries.count || !out.enumerated().allSatisfy({ i, e in
+            entries[i].raw == e.raw && entries[i].source == e.source
+        }) {
+            entries = out
+        }
     }
 
     // MARK: - 解析
@@ -130,8 +163,17 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     // MARK: - 扩展日志文件
 
+    /// 扩展日志文件的字节数，用于判断是否需要重读。
+    static func extensionLogSize() -> Int {
+        guard let base = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return 0 }
+        let path = base.appendingPathComponent("sdpne.log").path
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        return (attrs?[.size] as? Int) ?? 0
+    }
+
     /// 读扩展落盘的日志尾部。整份可能有几 MB，只取末尾若干行。
-    static func readExtensionLog(tailLines: Int = 3000) -> [String] {
+    static func readExtensionLog(tailLines: Int = 500) -> [String] {
         guard let base = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return [] }
         let path = base.appendingPathComponent("sdpne.log").path
