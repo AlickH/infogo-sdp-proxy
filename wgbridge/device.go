@@ -38,9 +38,20 @@ type packetDevice struct {
 	once   sync.Once
 }
 
+// 多实例支持。
+//
+// 原先只有一个全局 device，意味着同一时刻只能跑一个 WireGuard 节点。
+// 改成「句柄 → 设备」的注册表后，可以同时存在多个独立实例，
+// Swift 侧每次操作都带上自己的句柄。
+//
+// 句柄 0 保留给「默认实例」，`getDevice()` 走的仍是它，
+// 因此旧的无参 API（DeliverInboundPacket / ReadOutboundPacket）
+// 行为完全不变，现有代码不需要改。
 var (
 	deviceMu  sync.Mutex
 	globalDev *packetDevice
+	devices   = map[int32]*packetDevice{}
+	nextID    int32 = 1
 )
 
 func getDevice() *packetDevice {
@@ -56,6 +67,41 @@ func resetDevice() {
 	deviceMu.Lock()
 	defer deviceMu.Unlock()
 	globalDev = nil
+}
+
+// NewDevice 创建一个独立实例并返回句柄（>= 1）。
+func NewDevice() int32 {
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	id := nextID
+	nextID++
+	devices[id] = newPacketDevice()
+	return id
+}
+
+// deviceFor 按句柄取实例；句柄 0 表示默认实例。
+func deviceFor(handle int32) *packetDevice {
+	if handle == 0 {
+		return getDevice()
+	}
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	return devices[handle]
+}
+
+// ReleaseDevice 销毁实例，并让所有阻塞中的读操作立即返回。
+func ReleaseDevice(handle int32) {
+	if handle == 0 {
+		resetDevice()
+		return
+	}
+	deviceMu.Lock()
+	d := devices[handle]
+	delete(devices, handle)
+	deviceMu.Unlock()
+	if d != nil {
+		_ = d.Close()
+	}
 }
 
 func newPacketDevice() *packetDevice {
@@ -131,10 +177,19 @@ func (d *packetDevice) Close() error {
 }
 
 // ---- 导出的数据面 API ----
+//
+// 每个函数都有两个版本：旧的无参版操作默认实例（句柄 0），
+// 新的带 handle 版操作指定实例。Swift 侧多节点时用后者。
 
-// DeliverInboundPacket 把分类器交过来的裸 IP 包放进「待加密」队列。
-func DeliverInboundPacket(pkt []byte) error {
-	d := getDevice()
+// DeliverInboundPacket 把分类器交过来的裸 IP 包放进「待加密」队列（默认实例）。
+func DeliverInboundPacket(pkt []byte) error { return DeviceDeliverInboundPacket(0, pkt) }
+
+// DeviceDeliverInboundPacket 同上，操作指定句柄的实例。
+func DeviceDeliverInboundPacket(handle int32, pkt []byte) error {
+	d := deviceFor(handle)
+	if d == nil {
+		return errors.New("wgbridge: no such device")
+	}
 	select {
 	case <-d.closed:
 		return errors.New("wgbridge: device closed")
@@ -156,9 +211,15 @@ func DeliverInboundPacket(pkt []byte) error {
 	}
 }
 
-// ReadOutboundPacket 阻塞取出一个已解密的裸 IP 包；设备关闭后返回 nil。
-func ReadOutboundPacket() []byte {
-	d := getDevice()
+// ReadOutboundPacket 阻塞取出一个已解密的裸 IP 包（默认实例）；设备关闭后返回 nil。
+func ReadOutboundPacket() []byte { return DeviceReadOutboundPacket(0) }
+
+// DeviceReadOutboundPacket 同上，操作指定句柄的实例。
+func DeviceReadOutboundPacket(handle int32) []byte {
+	d := deviceFor(handle)
+	if d == nil {
+		return nil
+	}
 	select {
 	case <-d.closed:
 		return nil
