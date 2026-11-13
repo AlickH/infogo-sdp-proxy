@@ -20,21 +20,26 @@ final class MergedTunnel: @unchecked Sendable {
 
     private static let featuresKey = "sdp.merged.features"
     private static let configsKey = "sdp.merged.configs"
+    /// 用户指定的直连网段：命中这些网段的流量不进任何隧道，直接走物理网卡。
+    private static let directKey = "sdp.merged.directRoutes"
 
     private let lock = NSLock()
     private var _features: Set<String>
     private var _configs: [String: [String: Any]]
+    private var _directRoutes: [String]
 
     private init() {
         let d = UserDefaults.standard
         _features = Set(d.stringArray(forKey: Self.featuresKey) ?? [])
         _configs = (d.dictionary(forKey: Self.configsKey) as? [String: [String: Any]]) ?? [:]
+        _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
     }
 
     private func persistLocked() {
         let d = UserDefaults.standard
         d.set(_features.sorted(), forKey: Self.featuresKey)
         d.set(_configs, forKey: Self.configsKey)
+        d.set(_directRoutes, forKey: Self.directKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfig(providerConfigurationLocked())
@@ -59,6 +64,18 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
+    /// 用户配置的直连网段（CIDR）
+    var directRoutes: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _directRoutes
+    }
+
+    func setDirectRoutes(_ list: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        _directRoutes = list
+        persistLocked()
+    }
+
     var features: Set<String> {
         lock.lock(); defer { lock.unlock() }
         return _features
@@ -78,6 +95,10 @@ final class MergedTunnel: @unchecked Sendable {
             "sdp": _configs["sdp"] ?? [:],
             "wg": _configs["wg"] ?? [:],
             "ts": _configs["ts"] ?? [:],
+            // 命中这些网段的流量走 DIRECT（不经过任何隧道）。
+            // 与 excludedRoutes 的区别：后者是把网段整体推给内核、
+            // 作用于所有流量；这里是规则级别的，后续可挂到具体节点。
+            "directRoutes": _directRoutes,
         ]
     }
 

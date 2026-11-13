@@ -159,3 +159,93 @@ extension TunnelEngine {
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {}
     func logStatus(_ reason: String) {}
 }
+
+// MARK: - 出站抽象
+
+/// 一条流量的最终去向。
+///
+/// 之前路由表直接存 `TunnelEngine`，只有「交给某个隧道」一种可能。
+/// 引入 Outbound 之后，同一个匹配结果可以表示三种意图：
+/// - `.tunnel`  交给隧道引擎（SDP / WireGuard / Tailscale …）
+/// - `.direct`  直连：包原样写回 packetFlow，内核按物理网卡发出去
+/// - `.reject`  拒绝：直接丢弃（后续可扩展成回 TCP RST）
+///
+/// 这是 Surge 式分流的基石：没有 DIRECT，所有未命中路由的流量要么被
+/// 兜底吸进某条隧道、要么只能靠 `excludedRoutes` 推给内核，
+/// 而后者作用于整个网段、无法按规则细分。
+enum Outbound {
+    case tunnel(TunnelEngine)
+    case direct
+    case reject
+
+    var displayName: String {
+        switch self {
+        case .tunnel(let e): return e.name
+        case .direct: return "DIRECT"
+        case .reject: return "REJECT"
+        }
+    }
+
+    /// 直连/拒绝不参与「合并网络设置」：它们不声明地址、路由和 DNS。
+    var engine: TunnelEngine? {
+        if case .tunnel(let e) = self { return e }
+        return nil
+    }
+}
+
+/// IPv4 前缀路由表（radix trie）。
+///
+/// 为什么不用数组做线性 `first(where:)`：原来的实现每个包都要遍历整张表
+/// （节点多时上百项），是热路径上最明显的一处开销。前缀树把查找代价压到
+/// 最深 32 次单步跳转，与表大小几乎无关。
+///
+/// 只做 IPv4：当前所有隧道声明的路由全是 IPv4，与 IPPrefix 的约定一致。
+final class RouteTable {
+    private final class Node {
+        var child0: Node?
+        var child1: Node?
+        /// 该节点（若作为前缀终点）对应的出站
+        var outbound: Outbound?
+    }
+
+    private let root = Node()
+
+    init(entries: [(IPPrefix, Outbound)]) {
+        for (prefix, outbound) in entries { insert(prefix: prefix, outbound: outbound) }
+    }
+
+    /// 按最长前缀匹配选引擎。
+    ///
+    /// IPPrefix.address 是「网络字节序按本机字节序读成 UInt32」，
+    /// 与 destination(of:) 的取值方式一致，所以这里可以直接按位从高位取。
+    func match(_ dst: UInt32) -> Outbound? {
+        var node: Node? = root
+        var best: Outbound?
+        var depth = 0
+        while let n = node, depth < 32 {
+            if let o = n.outbound { best = o }        // 记录沿途最深的命中
+            // 取第 depth 位（从最高位起）
+            let bit = (dst >> (31 - depth)) & 1
+            node = bit == 1 ? n.child1 : n.child0
+            depth += 1
+        }
+        // depth == 32 时还要检查最后一个节点的终结标记（/32 主机路由）
+        if let o = node?.outbound { best = o }
+        return best
+    }
+
+    private func insert(prefix: IPPrefix, outbound: Outbound) {
+        var node = root
+        for depth in 0..<prefix.prefixLength {
+            let bit = (prefix.address >> (31 - depth)) & 1
+            if bit == 1 {
+                if node.child1 == nil { node.child1 = Node() }
+                node = node.child1!
+            } else {
+                if node.child0 == nil { node.child0 = Node() }
+                node = node.child0!
+            }
+        }
+        node.outbound = outbound
+    }
+}

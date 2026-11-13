@@ -15,11 +15,19 @@ final class PacketDispatcher {
     private let flow: NEPacketTunnelFlow
     private let lock = NSLock()
     private var engines: [TunnelEngine] = []
-    private var table: [(IPPrefix, TunnelEngine)] = []
+    /// 路由表：radix trie，查找代价与表大小无关。
+    /// 用 @unchecked 包装是因为它在 register/swap 时整体替换、之后只读，
+    /// 读取方拿到的是一致的快照引用。
+    private var table: RouteTable?
     private var running = false
 
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
     private var fallback: TunnelEngine?
+
+    /// 用户规则（DIRECT / REJECT / 指定隧道）构成的路由表，优先级高于引擎路由
+    private var ruleTable: RouteTable?
+    /// 规则未命中时的默认出站
+    private var defaultOutbound: Outbound?
 
     /// 额外排除出隧道的网段。
     ///
@@ -56,15 +64,7 @@ final class PacketDispatcher {
         }
         engines = newEngines
         fallback = newFallback
-        var entries: [(IPPrefix, TunnelEngine)] = []
-        for engine in newEngines {
-            for cidr in engine.routes {
-                guard let prefix = IPPrefix(cidr: cidr) else { continue }
-                entries.append((prefix, engine))
-            }
-        }
-        entries.sort { $0.0.prefixLength > $1.0.prefixLength }
-        table = entries
+        table = Self.makeTable(newEngines)
         lock.unlock()
         return removed
     }
@@ -74,16 +74,32 @@ final class PacketDispatcher {
         lock.lock(); defer { lock.unlock() }
         self.engines = engines
         self.fallback = fallback
-        var entries: [(IPPrefix, TunnelEngine)] = []
+        self.table = Self.makeTable(engines)
+    }
+
+    private static func makeTable(_ engines: [TunnelEngine]) -> RouteTable {
+        var entries: [(IPPrefix, Outbound)] = []
         for engine in engines {
             for cidr in engine.routes {
                 guard let prefix = IPPrefix(cidr: cidr) else { continue }
-                entries.append((prefix, engine))
+                entries.append((prefix, .tunnel(engine)))
             }
         }
-        // 最长前缀优先，保证 /32 的主机路由能盖过 /10 的段路由
-        entries.sort { $0.0.prefixLength > $1.0.prefixLength }
-        self.table = entries
+        return RouteTable(entries: entries)
+    }
+
+    /// 规则路由表：规则的匹配结果（DIRECT / REJECT / 指定隧道）覆盖在
+    /// 引擎自带路由之上。由 MergedProvider 在启动/热更新时注入。
+    func setRuleTable(_ table: RouteTable?) {
+        lock.lock(); defer { lock.unlock() }
+        ruleTable = table
+    }
+
+    /// 兜底出站：未命中任何规则时用它。默认交给 SDP 引擎，
+    /// 与引入规则之前的行为一致。
+    func setDefaultOutbound(_ outbound: Outbound?) {
+        lock.lock(); defer { lock.unlock() }
+        defaultOutbound = outbound
     }
 
     /// 各引擎最近一次出向时，**内核实际选择**的源地址（如 198.19.0.1）。
@@ -92,7 +108,13 @@ final class PacketDispatcher {
     /// 连接的那个地址，还原成别的值会被判定为「不属于任何连接」并回 RST。
     private var kernelSources: [String: String] = [:]
 
+    /// 记录内核为某引擎选用的源地址。
+    ///
+    /// 同一个引擎的源地址在一次会话里几乎不变（单 utun 只有一个隧道地址），
+    /// 但这个方法原先在**每个包**上都会加锁写入。先用无锁读挡掉重复写入，
+    /// 只有真的变了才去拿锁。
     private func setKernelSource(_ engine: String, _ addr: String) {
+        if kernelSources[engine] == addr { return }
         lock.lock(); defer { lock.unlock() }
         kernelSources[engine] = addr
     }
@@ -184,7 +206,7 @@ final class PacketDispatcher {
                 guard let self = self else { return }
                 self.counters.async(flags: .barrier) { self.outboundCount += 1 }
                 let seq = self.bumpOutbound()
-                if seq <= 12 || seq % 200 == 0 {
+                if seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0 {
                     Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
                 }
                 // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
@@ -252,46 +274,111 @@ final class PacketDispatcher {
 
     // MARK: - 搬运
 
+    /// 每个包最多记一条采样日志（每 N 个包），避免热路径上频繁写盘。
+    ///
+    /// 原来 `engine?.name != "sdp"` 会让**所有 WG/TS 的包**逐条落盘：
+    /// 每条都要新建 ISO8601 格式化器、开/关一次文件句柄，大流量下这块
+    /// 开销比转发本身还高。诊断改用「首次若干条 + 千分之一采样」。
+    private static let logSampleFirst: UInt64 = 12
+    private static let logSampleEvery: UInt64 = 2000
+
+    private func shouldLogPacket(_ seq: UInt64) -> Bool {
+        seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0
+    }
+
     private func pump() {
         guard running else { return }
         flow.readPackets { [weak self] packets, _ in
             guard let self = self, self.running else { return }
-            self.counters.async(flags: .barrier) { self.inboundCount += UInt64(packets.count) }
+            if !packets.isEmpty {
+                self.counters.async(flags: .barrier) {
+                    self.inboundCount += UInt64(packets.count)
+                }
+            }
+            // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
+            // 整批包共用——原来每个包都要加锁并复制一次数组。
+            let table = self.lock.withLock { self.table }
+            let rules = self.lock.withLock { self.ruleTable }
+            let fallback = self.lock.withLock { self.fallback }
+            let defaultOut = self.lock.withLock { self.defaultOutbound }
+            // 序号在本地累加，整批只写回一次锁：
+            // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
+            var seq = self.inboundSeq
             for packet in packets {
                 guard let dst = IPPrefix.destination(of: packet) else { continue }
-                let entries = self.lock.withLock { self.table }
-                let engine = entries.first(where: { $0.0.contains(dst) })?.1 ?? self.fallback
-                let seq = self.bumpInbound()
-                // 采样会掩盖问题：把改写前后的源地址都记下来，
-                // 并让 wg/ts 的包始终可见（它们的量小，正是排查重点）。
-                if seq <= 12 || seq % 200 == 0 || engine?.name != "sdp" {
-                    let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
-                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(engine?.name ?? "无引擎,丢弃")")
+                seq &+= 1
+
+                // 出站解析顺序：用户规则 → 引擎自带路由 → 默认出站。
+                // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
+                // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
+                // 把其中一段改成直连）。
+                let outbound: Outbound?
+                if let rule = rules?.match(dst) {
+                    outbound = rule
+                } else if let engine = table?.match(dst)?.engine {
+                    outbound = .tunnel(engine)
+                } else if let d = defaultOut {
+                    outbound = d
+                } else if let f = fallback {
+                    outbound = .tunnel(f)
+                } else {
+                    outbound = nil
                 }
-                guard let engine else { continue }
-                // 不做源地址改写。
-                //
-                // 单 utun 上只保留隧道自己的地址（SDP 的 198.19.0.1），内核选源
-                // 没有别的候选，天然一致；WG/TS 的真实地址由各自引擎在用户态
-                // 使用，不需要内核知道。回包写回 flow 时目的地址正是内核当初
-                // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
-                //   OS → 引擎：源 198.19.0.1 → 10.0.0.3（对端才认）
-                //   引擎 → OS：目的 10.0.0.3 → 198.19.0.1（内核才认，否则回 RST）
-                // 终结型引擎（SDP/TS）不改，它们在用户态重建连接，源地址不参与决策。
-                if let tunnelAddr = engine.tunnelSourceAddress {
-                    if let kernelSrc = IPPrefix.source(of: packet).map(IPPrefix.string) {
-                        setKernelSource(engine.name, kernelSrc)
-                    }
-                    if let fixed = SourceRewriter.rewrite(packet, source: tunnelAddr) {
-                        engine.deliver(fixed)
+
+                if self.shouldLogPacket(seq) {
+                    let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
+                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃")")
+                }
+
+                guard let outbound else { continue }
+
+                // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
+                switch outbound {
+                case .reject:
+                    // 丢弃即可。回 RST 需要篡改 TCP 状态机，留待后续。
+                    continue
+                case .direct:
+                    // 直连 = 原样写回 flow。内核收到后按路由表把它交给
+                    // 物理网卡；因为该目的地址不在 includedRoutes 里，
+                    // 不会被再次吸回 utun。
+                    self.writeToFlow(packet)
+                    continue
+                case .tunnel(let engine):
+                    // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
+                    //   OS → 引擎：源 198.19.0.1 → 10.0.0.3（对端才认）
+                    //   引擎 → OS：目的 10.0.0.3 → 198.19.0.1（内核才认，否则回 RST）
+                    // 终结型引擎（SDP/TS）不改，它们在用户态重建连接，
+                    // 源地址不参与对端回包决策。
+                    if let tunnelAddr = engine.tunnelSourceAddress {
+                        if let kernelSrc = IPPrefix.source(of: packet).map(IPPrefix.string) {
+                            setKernelSource(engine.name, kernelSrc)
+                        }
+                        if let fixed = SourceRewriter.rewrite(packet, source: tunnelAddr) {
+                            engine.deliver(fixed)
+                        } else {
+                            engine.deliver(packet)
+                        }
                     } else {
                         engine.deliver(packet)
                     }
-                } else {
-                    engine.deliver(packet)
                 }
             }
+            self.lock.lock()
+            if seq > self.inboundSeq { self.inboundSeq = seq }
+            self.lock.unlock()
             self.pump()
+        }
+    }
+
+    /// 把一个包原样写回 packetFlow。
+    ///
+    /// DIRECT 出站用它：包不进任何引擎，直接交给内核按物理网卡发送。
+    private func writeToFlow(_ packet: Data) {
+        let version = (packet.first ?? 0) >> 4
+        let af: NSNumber = version == 6 ? 30 : 2
+        let ok = flow.writePackets([packet], withProtocols: [af])
+        if !ok {
+            Diag.log("direct", "写回被拒 \(packet.count)B")
         }
     }
 
