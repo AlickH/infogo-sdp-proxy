@@ -18,11 +18,16 @@ struct LogsPane: View {
     @State private var renderedText = ""
     @State private var matchCount = 0
 
+    /// 一次最多渲染多少行。
+    ///
+    /// 单个 Text 渲染上千行时，文本布局本身就很重（滚动要重新排版），
+    /// 所以只显示最新的若干行；数据仍在内存里，搜索也作用于全量。
+    private static let maxRenderLines = 300
+
     private func rebuildText() {
         let q = search.trimmingCharacters(in: .whitespaces)
         let srcs = selectedSources
         var lines: [String] = []
-        lines.reserveCapacity(store.entries.count)
         var matched = 0
         for e in store.entries {
             if !srcs.isEmpty && !srcs.contains(e.source) { continue }
@@ -36,10 +41,19 @@ struct LogsPane: View {
             lines.append(line(e))
         }
         matchCount = matched
+
+        // 只渲染尾部若干行（最新的在最后）
+        let shown = lines.count > Self.maxRenderLines
+            ? Array(lines.suffix(Self.maxRenderLines)) : lines
+        var text = shown.joined(separator: "\n")
+        if lines.count > Self.maxRenderLines {
+            text = "……（仅显示最新 \(Self.maxRenderLines) 行，共 \(matched) 行；"
+                 + "用搜索定位更早的内容）\n" + text
+        }
         renderedText = lines.isEmpty
             ? (store.entries.isEmpty ? "（暂无日志）"
                : (q.isEmpty ? "（无日志）" : "没有匹配的日志"))
-            : lines.joined(separator: "\n")
+            : text
     }
 
     var body: some View {
@@ -61,6 +75,10 @@ struct LogsPane: View {
                         .padding(10)
                         .id("logtail")
                 }
+                // 固定高度并吃掉剩余空间：日志在框内滚动，页面本身不动。
+                // 之前没给高度约束，Text 有多长就撑多高，于是变成整页滚动，
+                // 块还会随日志增长无限变长。
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .onChange(of: renderedText) { _, _ in
@@ -71,6 +89,7 @@ struct LogsPane: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             // 只有日志页可见时才允许 LogStore 读文件、解析
             LogStore.shared.isVisible = true

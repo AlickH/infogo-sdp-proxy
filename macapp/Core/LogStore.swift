@@ -186,7 +186,7 @@ final class LogStore: ObservableObject, @unchecked Sendable {
     }
 
     /// 读扩展落盘的日志尾部。整份可能有几 MB，只取末尾若干行。
-    static func readExtensionLog(tailLines: Int = 500) -> [String] {
+    static func readExtensionLog(tailLines: Int = 200) -> [String] {
         guard let base = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return [] }
         let path = base.appendingPathComponent("sdpne.log").path
