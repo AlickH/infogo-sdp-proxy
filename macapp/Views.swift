@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import WebKit
+import UniformTypeIdentifiers
 
 struct MenuBarContent: View {
     @ObservedObject var model: AppModel
@@ -86,6 +87,10 @@ struct MenuBarContent: View {
                 if model.tab == .wireguard {
                     iconButton("square.and.arrow.down", help: "导入 .conf 配置文件", visible: true) {
                         importWGPanel()
+                    }
+                    iconButton("doc.on.clipboard", help: "从文本粘贴导入（wg-quick 格式）", visible: true) {
+                        wgImportText = ""
+                        showWGTextImport = true
                     }
                     iconButton("plus", help: "新建配置", visible: true) {
                         model.newWGConfigDraft()
@@ -376,6 +381,8 @@ struct MenuBarContent: View {
     // MARK: - WireGuard 标签页
 
     @State private var showWGSheet = false
+    @State private var showWGTextImport = false
+    @State private var wgImportText = ""
     @State private var showTSSheet = false
     @State private var showResources = false
     @State private var showLogsPane = false
@@ -402,6 +409,17 @@ struct MenuBarContent: View {
                 Text(model.wgError).font(.system(size: 10)).foregroundColor(.red).lineLimit(2)
             }
 
+        }
+        .sheet(isPresented: $showWGTextImport) {
+            WGTextImportSheet(
+                text: $wgImportText,
+                onImport: { raw in
+                    let ok = model.importWG(text: raw, name: "粘贴导入")
+                    if ok { showWGTextImport = false }
+                    return ok
+                },
+                onCancel: { showWGTextImport = false }
+            )
         }
         .sheet(isPresented: $showWGSheet) {
             WGEditSheet(
@@ -458,11 +476,19 @@ struct MenuBarContent: View {
 
     private func importWGPanel() {
         let panel = NSOpenPanel()
-        panel.allowedFileTypes = ["conf", "txt"]
+        // allowedFileTypes 在 macOS 12 起废弃，用 allowedContentTypes
+        panel.allowedContentTypes = [.init(filenameExtension: "conf"),
+                                     .init(filenameExtension: "txt")].compactMap { $0 }
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // 读取失败必须明说：沙箱下缺少 files.user-selected entitlement 时，
+        // 面板能选中但读不出内容，静默 return 就表现为「按钮没反应」。
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            model.wgError = "无法读取文件：\(url.lastPathComponent)"
+            return
+        }
         if !model.importWG(text: text, name: url.deletingPathExtension().lastPathComponent) {
             model.wgError = "配置文件解析失败（缺少 PrivateKey / PublicKey / Endpoint）"
         }
@@ -846,6 +872,91 @@ struct GlassTabBackground: ViewModifier {
 }
 
 // MARK: - WireGuard 配置编辑 Sheet
+
+/// 从文本粘贴导入 WireGuard 配置（标准 wg-quick 格式）。
+///
+/// 直接粘贴 `.conf` 的全文即可，不要求用户先去存成文件再走 NSOpenPanel。
+/// 解析复用 WGManager.parseWgQuickConfig —— 它认的就是这个格式：
+///   [Interface] PrivateKey / Address / DNS / MTU
+///   [Peer]      PublicKey / AllowedIPs / Endpoint / PersistentKeepalive
+struct WGTextImportSheet: View {
+    @Binding var text: String
+    /// 返回 true 表示导入成功（调用方关闭面板）
+    var onImport: (String) -> Bool
+    var onCancel: () -> Void
+
+    @State private var error = ""
+
+    private static let placeholder = """
+    [Interface]
+    PrivateKey = ...
+    Address = 10.0.0.3/32
+    DNS = 8.8.8.8
+    MTU = 1280
+
+    [Peer]
+    PublicKey = ...
+    AllowedIPs = 10.0.0.0/24
+    Endpoint = example.com:44444
+    PersistentKeepalive = 25
+    """
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("从文本导入").font(.system(size: 13, weight: .semibold))
+            Text("粘贴 wg-quick 配置全文（[Interface] / [Peer] 两段）")
+                .font(.system(size: 10)).foregroundColor(.secondary)
+
+            TextEditor(text: $text)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(width: 460, height: 240)
+                .overlay(
+                    Group {
+                        if text.isEmpty {
+                            Text(Self.placeholder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary.opacity(0.6))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                        }
+                    },
+                    alignment: .topLeading
+                )
+                .overlay(RoundedRectangle(cornerRadius: 6)
+                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+
+            if !error.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 10)).foregroundColor(.red)
+                    Text(error).font(.system(size: 10)).foregroundColor(.red)
+                        .lineLimit(2)
+                }
+            }
+
+            HStack {
+                Button("从剪贴板粘贴") {
+                    if let s = NSPasteboard.general.string(forType: .string) { text = s }
+                }
+                .buttonStyle(.borderless)
+                Spacer()
+                Button("取消") { onCancel() }
+                Button("导入") {
+                    let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else {
+                        error = "内容为空"
+                        return
+                    }
+                    if !onImport(raw) {
+                        error = "解析失败：需要 PrivateKey / PublicKey / Endpoint 三项"
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(14)
+    }
+}
 
 struct WGEditSheet: View {
     @Binding var draft: WGConfig

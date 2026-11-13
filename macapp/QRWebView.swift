@@ -98,20 +98,53 @@ struct QRWebView: NSViewRepresentable {
             DispatchQueue.main.async { self.onLoaded?() }
         }
 
-        /// 扫码后页面会跳到 redirect_uri：必须放行请求（服务端靠它记录扫码），
-        /// 但收到响应后取消渲染，避免面板里出现原始页面。
+        /// 扫码后页面会跳到 redirect_uri（服务端靠这次请求记录扫码）。
+        /// 该地址返回的是登录信息的原始 JSON，**绝不能让它渲染到二维码框里**。
+        private static func isLoginRedirect(_ url: URL) -> Bool {
+            let s = url.absoluteString
+            return s.contains("/wework/user")
+                || s.contains("wework%2Fuser")
+                || s.contains("access/1.0/linux/json")
+        }
+
+        /// 把每一次导航都记下来。原本靠日志才能知道扫码后到底跳到哪个地址——
+        /// 拦截条件写错（路径/编码形态不符）时，JSON 就会直接显示在框里。
+        private func logNav(_ tag: String, _ url: URL?) {
+            let line = "[QR] \(tag) \(url?.absoluteString ?? "nil")\n"
+            guard let base = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: SharedStore.groupID) else { return }
+            let path = base.appendingPathComponent("data/qr-nav.log").path
+            if let h = FileHandle(forWritingAtPath: path) {
+                h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile()
+            } else {
+                try? Data(line.utf8).write(to: URL(fileURLWithPath: path))
+            }
+        }
+
+        /// 在 action 阶段拦截：请求不发出去，页面保持二维码不动。
+        /// （扫码记录由 Engine 轮询 `check` 接口完成，不依赖这次跳转。）
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let u = navigationAction.request.url
+            logNav("action", u)
+            if let u, Self.isLoginRedirect(u) {
+                logNav("action → 拦截", u)
+                decisionHandler(.cancel)
+                DispatchQueue.main.async { self.onScanned?() }
+                return
+            }
             decisionHandler(.allow)
         }
 
+        /// 兜底：若跳转以重定向形式在响应阶段到达，同样拦下。
         func webView(_ webView: WKWebView,
                      decidePolicyFor navigationResponse: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            if let u = navigationResponse.response.url,
-               u.host?.contains("sdp.cscec5b.com.cn") == true,
-               u.path.contains("/wework/user") {
+            let u = navigationResponse.response.url
+            logNav("response", u)
+            if let u, Self.isLoginRedirect(u) {
+                logNav("response → 拦截", u)
                 decisionHandler(.cancel)
                 DispatchQueue.main.async { self.onScanned?() }
                 return

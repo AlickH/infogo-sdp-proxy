@@ -157,9 +157,9 @@ final class Engine: ObservableObject, @unchecked Sendable {
             log("[界面] 登录二维码已生成")
             return url
         } catch {
-            loginError = "\(error)"
+            loginError = Self.readable(error)
             state = "login_required"
-            log("[界面] 登录失败: \(error)")
+            log("[界面] 登录失败: \(Self.readable(error))")
             return nil
         }
     }
@@ -314,10 +314,28 @@ final class Engine: ObservableObject, @unchecked Sendable {
             startTimers()
             return true
         } catch {
-            loginError = "认证异常: \(error)"
+            loginError = "认证异常: \(Self.readable(error))"
             log("[登录] \(loginError)")
             return false
         }
+    }
+
+    /// 把错误转成一句人能看懂的话。
+    ///
+    /// 不能直接用 `"\(error)"`：底层错误里常带服务端返回的整个 JSON 正文
+    /// （形如 `{errCode:0, errMsg:..., data:{...}}`），整段丢进界面会变成
+    /// 一屏乱码般的 JSON，用户完全无法理解，也遮住了本来该显示的二维码。
+    static func readable(_ error: Error) -> String {
+        // 我们自己的错误类型都有可读描述，优先用它
+        if let e = error as? HTTPError { return e.description }
+        if let e = error as? GatewayError { return e.description }
+        let text = error.localizedDescription
+        // 兜底：正文过长时截断，避免把整段 JSON 顶到界面上
+        let limit = 120
+        if text.count > limit {
+            return String(text.prefix(limit)) + "…"
+        }
+        return text
     }
 
     // MARK: - 会话 / 策略
