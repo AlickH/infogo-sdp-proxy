@@ -714,17 +714,96 @@ extension Bundle {
 struct OverviewPane: View {
     @ObservedObject var model: AppModel
 
+    @State private var newRoute = ""
+    @State private var routeError = ""
+
     var body: some View {
         VStack(spacing: 0) {
             // 开关区块吃掉剩余空间并居中（上下左右都居中）
             vpnSwitchBlock
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            directRoutesBlock
+                .fixedSize(horizontal: false, vertical: true)
             // 卡片固定在页面底部，保持自然高度（不参与剩余空间分配）
             featureCards
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .bottom)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 直连网段：命中这些网段的流量不走隧道，直接由物理网卡发出。
+    ///
+    /// 与「排除路由」的区别：排除路由是把网段整体推给内核、作用于所有流量；
+    /// 这里是规则级别的出站选择，后续可以细化到「某网段走某条隧道」。
+    private var directRoutesBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.turn.up.right")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+                Text("直连网段").font(.system(size: 11, weight: .medium))
+                Text("命中这些网段不进隧道")
+                    .font(.system(size: 9)).foregroundColor(.secondary)
+                Spacer()
+            }
+
+            if model.directRoutes.isEmpty {
+                Text("暂无直连网段，所有流量按隧道路由走")
+                    .font(.system(size: 10)).foregroundColor(.secondary)
+            } else {
+                ForEach(model.directRoutes, id: \.self) { cidr in
+                    HStack(spacing: 6) {
+                        Text(cidr)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            model.removeDirectRoute(cidr)
+                        } label: {
+                            Image(systemName: "minus.circle").font(.system(size: 10))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("移除")
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("例如 192.168.1.0/24", text: $newRoute)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 10, design: .monospaced))
+                    .onSubmit { addRoute() }
+                Button("添加") { addRoute() }
+                    .font(.system(size: 10))
+                    .disabled(newRoute.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+
+            if !routeError.isEmpty {
+                Text(routeError).font(.system(size: 9)).foregroundColor(.red)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.secondary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1)
+        )
+        .padding(.horizontal, 24)
+        .padding(.bottom, 12)
+    }
+
+    private func addRoute() {
+        let v = newRoute.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return }
+        if model.addDirectRoute(v) {
+            newRoute = ""
+            routeError = ""
+        } else {
+            routeError = "格式无效或已存在（需要 IPv4 CIDR，如 192.168.1.0/24）"
+        }
     }
 
     private var vpnSwitchBlock: some View {

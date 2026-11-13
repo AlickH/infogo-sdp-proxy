@@ -138,6 +138,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var vpnOn = MergedVPN.shared.on
     /// VPN 总开关的「按需连接」（全局，非按功能配置）
     @Published var vpnOnDemand = MergedVPN.shared.onDemand
+    /// 直连网段（CIDR）：命中这些网段的流量不进隧道，直接走物理网卡
+    @Published var directRoutes: [String] = MergedTunnel.shared.directRoutes
     @Published var vpnStatus = MergedVPN.shared.statusText
 
     private let server: ProxyServer
@@ -465,6 +467,35 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     /// 从 MergedVPN 拉取最新状态。
     /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
+    /// 追加一条直连网段。已存在或格式非法则不添加。
+    /// 返回是否成功，供界面提示。
+    @discardableResult
+    func addDirectRoute(_ cidr: String) -> Bool {
+        let v = cidr.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return false }
+        // 只接受 IPv4 CIDR：热路径的分类器只解析 IPv4
+        let parts = v.split(separator: "/")
+        guard parts.count == 2,
+              let len = Int(parts[1]), (0...32).contains(len),
+              PublicDNS.isIPv4(String(parts[0])) else { return false }
+        var list = MergedTunnel.shared.directRoutes
+        guard !list.contains(v) else { return false }
+        list.append(v)
+        MergedTunnel.shared.setDirectRoutes(list)
+        directRoutes = list
+        // 规则变化只写共享配置，由扩展自己热应用
+        MergedVPN.shared.applyFeaturesLive()
+        return true
+    }
+
+    func removeDirectRoute(_ cidr: String) {
+        var list = MergedTunnel.shared.directRoutes
+        list.removeAll { $0 == cidr }
+        MergedTunnel.shared.setDirectRoutes(list)
+        directRoutes = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     /// 总开关的「按需连接」
     func setVPNonDemand(_ value: Bool) {
         MergedVPN.shared.setOnDemand(value)
