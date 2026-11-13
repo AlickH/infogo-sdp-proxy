@@ -384,6 +384,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         var groups: [String: Profile.ProxyGroup] = [:]
         for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
 
+        // 用户为 select 组选定的成员。键为小写组名。
+        let selections = (cfg["selections"] as? [String: String]) ?? [:]
+
         func resolve(_ policy: String) -> Outbound? {
             let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
             if name == "direct" { return .direct }
@@ -396,8 +399,23 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 延迟，也留待后续。三种类型现在都退化为「取第一个能建起的
             // 成员」，行为确定、不会静默失败。
             if let g = groups[name] {
+                // select 类型：用户在界面上选定的成员优先。
+                // 选择存在配置文件的 selection 字段里（不引入新文件）。
+                if g.type.lowercased() == "select",
+                   let picked = selections[g.name.lowercased()],
+                   let e = byName[picked.lowercased()] {
+                    return .tunnel(e)
+                }
+                // 没选过（或选中的成员已被删除）时取第一个可用成员。
+                // url-test / fallback 需要探测延迟，暂未实现，同样退化为
+                // 取第一个——行为确定，且日志里能看出用的是哪个。
                 for member in g.proxies {
-                    if let e = byName[member.lowercased()] { return .tunnel(e) }
+                    if let e = byName[member.lowercased()] {
+                        if g.type.lowercased() == "select" {
+                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                        }
+                        return .tunnel(e)
+                    }
                 }
                 Diag.log("rule", "策略组「\(g.name)」没有可用成员")
             }

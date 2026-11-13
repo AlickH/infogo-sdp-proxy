@@ -28,6 +28,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 通用设置里的「跳过代理」列表（相当于 Surge 的 skip-proxy）：
     /// 命中这些地址/网段的流量永远不走隧道，由物理网卡直连。
     private static let skipProxyKey = "sdp.merged.skipProxy"
+    /// 策略组的手动选择（组名 → 成员名）
+    private static let selectionsKey = "sdp.merged.selections"
 
     private let lock = NSLock()
     private var _features: Set<String>
@@ -35,6 +37,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _directRoutes: [String]
     private var _rules: [[String: String]]
     private var _skipProxy: [String]
+    private var _selections: [String: String]
 
     private init() {
         let d = UserDefaults.standard
@@ -43,6 +46,7 @@ final class MergedTunnel: @unchecked Sendable {
         _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
+        _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
     }
 
     private func persistLocked() {
@@ -52,6 +56,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_directRoutes, forKey: Self.directKey)
         d.set(_rules, forKey: Self.rulesKey)
         d.set(_skipProxy, forKey: Self.skipProxyKey)
+        d.set(_selections, forKey: Self.selectionsKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfig(providerConfigurationLocked())
@@ -79,6 +84,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["rules"] = _rules
         out["directRoutes"] = _directRoutes
         out["skipProxy"] = _skipProxy
+        out["selections"] = _selections
         return out
     }
 
@@ -134,6 +140,24 @@ final class MergedTunnel: @unchecked Sendable {
     var directRoutes: [String] {
         lock.lock(); defer { lock.unlock() }
         return _directRoutes
+    }
+
+    /// 策略组的选择结果（组名 → 成员名）
+    func selection(for group: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return _selections[group]
+    }
+
+    func setSelection(group: String, member: String?) {
+        lock.lock(); defer { lock.unlock() }
+        if let member { _selections[group] = member }
+        else { _selections.removeValue(forKey: group) }
+        persistLocked()
+    }
+
+    var selections: [String: String] {
+        lock.lock(); defer { lock.unlock() }
+        return _selections
     }
 
     /// 跳过代理的地址/网段（相当于 Surge 的 skip-proxy）

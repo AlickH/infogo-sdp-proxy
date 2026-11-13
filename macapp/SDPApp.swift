@@ -492,6 +492,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         return list
     }
 
+    /// 设置策略组的手动选择
+    func setGroupSelection(_ group: String, _ member: String) {
+        MergedTunnel.shared.setSelection(group: group, member: member)
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     /// 配置档案变更后，让扩展热应用新规则（不重建隧道）
     func applyProfileChange() {
         MergedVPN.shared.applyFeaturesLive()

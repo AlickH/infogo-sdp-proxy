@@ -66,10 +66,30 @@ struct PolicyPane: View {
             }
             if group.proxies.isEmpty {
                 Text("没有成员").font(.system(size: 10)).foregroundColor(.secondary)
+            } else if group.type.lowercased() == "select" {
+                // select 组由用户手选；没选过时显示第一个成员作为实际生效值
+                HStack(spacing: 8) {
+                    Text("当前出口").font(.system(size: 10)).foregroundColor(.secondary)
+                    Picker("", selection: Binding(
+                        get: { MergedTunnel.shared.selection(for: group.name)
+                               ?? group.proxies.first ?? "" },
+                        set: { model.setGroupSelection(group.name, $0) }
+                    )) {
+                        ForEach(group.proxies, id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .labelsHidden().frame(width: 160).font(.system(size: 11))
+                    Spacer()
+                }
             } else {
+                // url-test / fallback 需要探测延迟，暂未实现，
+                // 实际行为是取第一个可用成员
                 Text(group.proxies.joined(separator: " → "))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
+                Text("（延迟探测未实现，当前取第一个可用成员）")
+                    .font(.system(size: 9)).foregroundColor(.secondary)
             }
         }
         .padding(10)
