@@ -11,10 +11,18 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var dispatcher: PacketDispatcher?
     private var engines: [TunnelEngine] = []
     private var stateTimer: DispatchSourceTimer?
+    /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
+    private var lastConfigStamp: Date?
+    /// 各引擎自述状态
+    private var engineStatus: [String: [String: Any]] = [:]
 
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
-        let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
+        // 优先读 UI 写下的共享配置：这样改功能/策略不需要动 VPN 配置，
+        // 也就不会触发 NetworkExtension 重建会话。
+        let cfg = SharedStore.readConfig()
+            ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+            ?? [:]
         let features = Set((cfg["features"] as? [String]) ?? ["sdp"])
         Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ","))")
 
@@ -69,11 +77,16 @@ final class MergedProvider: NEPacketTunnelProvider {
         dispatcher = d
 
         // 每 10 秒采一次各引擎状态，便于定位「连上了但收不到回包」这类问题
+        // 定时把运行状态写进 state.json，同时检查 UI 是否改了 config.json。
+        // 这是 UI 与扩展之间唯一的通信方式：UI 读 state.json 渲染界面，
+        // 扩展读 config.json 应用变更，双方都不碰 NE API。
         stateTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        stateTimer?.schedule(deadline: .now() + 10, repeating: 10)
+        stateTimer?.schedule(deadline: .now() + 2, repeating: 2)
         stateTimer?.setEventHandler { [weak self] in
-            guard let list = self?.engines else { return }
-            for e in list { e.logStatus("periodic") }
+            guard let self else { return }
+            for e in self.engines { e.logStatus("periodic") }
+            self.publishState()
+            self.consumeConfigIfChanged()
         }
         stateTimer?.resume()
 
@@ -120,6 +133,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             return
         }
+        // UI 通过这个通道读隧道自述状态，不必去碰 NETunnelProviderManager。
+        if let text = String(data: messageData, encoding: .utf8),
+           text == Self.statusCommand {
+            let json = statusJSON()
+            completionHandler?(Data(json.utf8))
+            return
+        }
         guard let d = dispatcher else { completionHandler?(nil); return }
         d.handleMessage(messageData) { reply in
             completionHandler?(reply)
@@ -127,6 +147,22 @@ final class MergedProvider: NEPacketTunnelProvider {
     }
 
     private static let applyPrefix = "apply:"
+    private static let statusCommand = "tunnel-status"
+
+    /// 隧道自述状态：UI 只读这个，不访问 NetworkExtension。
+    private func statusJSON() -> String {
+        let names = engines.map(\.name).sorted()
+        let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        let features = (cfg?["features"] as? [String]) ?? []
+        let dict: [String: Any] = [
+            "running": true,
+            "engines": names,
+            "features": features,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
+    }
 
     /// 运行中应用新的 providerConfiguration。
     ///
@@ -215,6 +251,40 @@ final class MergedProvider: NEPacketTunnelProvider {
                 Diag.log("merged", "热更新完成 features=\(wanted.sorted()) 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
             }
+        }
+    }
+
+    /// 把运行状态写进共享文件，UI 只读这个来渲染界面。
+    private func publishState() {
+        var enginesInfo: [[String: Any]] = []
+        for e in engines {
+            enginesInfo.append([
+                "name": e.name,
+                "routes": e.routes.count,
+            ])
+        }
+        let payload: [String: Any] = [
+            "running": true,
+            "updatedAt": Date().timeIntervalSince1970,
+            "engines": enginesInfo,
+            "features": engines.map(\.name).sorted(),
+        ]
+        SharedStore.writeState(payload)
+    }
+
+    /// 检查 UI 是否改过 config.json；变了就在运行中应用，不重建隧道。
+    private func consumeConfigIfChanged() {
+        guard let url = SharedStore.configURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let stamp = attrs[.modificationDate] as? Date else { return }
+        if let last = lastConfigStamp, stamp <= last { return }
+        lastConfigStamp = stamp
+        guard let cfg = SharedStore.readConfig() else { return }
+        guard let json = try? JSONSerialization.data(withJSONObject: cfg),
+              let text = String(data: json, encoding: .utf8) else { return }
+        Diag.log("merged", "检测到 config.json 变更，热应用")
+        applyConfiguration(text) { result in
+            Diag.log("merged", "热应用结果 \(result)")
         }
     }
 

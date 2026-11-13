@@ -249,10 +249,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
         }
 
-        // 隔离实验：SDP_NO_NE=1 时一行 NE 代码都不执行
-        if ProcessInfo.processInfo.environment["SDP_NO_NE"] == "1" {
-            NSLog("[iso] 跳过全部 NE 初始化")
-        } else if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
+        if ProcessInfo.processInfo.environment["SDP_RESET_VPN"] == "1" {
             ne.removeConfigEntirely()
         } else if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
             ne.disableAndRemoveConfig()
@@ -333,12 +330,13 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             lastNEConfigKey = configKey
             if MergedTunnel.shared.isEnabled("sdp") {
                 MergedTunnel.shared.set("sdp", enabled: true, config: buildNEConfig())
-                // 已经下发过策略、且内容确实变了，才要求重连让新规则生效；
-                // 首次下发（App 刚装/刚升级）只保存配置，隧道不用重建。
-                if isFirstApply {
-                    MergedVPN.shared.saveFeaturesOnly()
-                } else {
-                    MergedVPN.shared.reconnectForFeatures()
+                // 策略表变化属于「运行时状态」，走 provider message 热更新，
+                // **绝不写 NE 配置**——saveToPreferences 会让 NetworkExtension
+                // 重建会话，表现就是 UI 一启动 VPN 就断开重连一次。
+                // 首次下发与后续更新都走同一条路，不需要区分。
+                _ = isFirstApply
+                if ProcessInfo.processInfo.environment["SDP_NO_APPLY"] != "1" {
+                    MergedVPN.shared.applyFeaturesLive()
                 }
             }
         }

@@ -35,6 +35,16 @@ final class MergedTunnel: @unchecked Sendable {
         let d = UserDefaults.standard
         d.set(_features.sorted(), forKey: Self.featuresKey)
         d.set(_configs, forKey: Self.configsKey)
+        // 同时写共享文件：扩展读它来应用配置。
+        // 扩展是沙箱进程，读不到本进程的 UserDefaults。
+        SharedStore.writeConfig(providerConfigurationLocked())
+    }
+
+    /// 在已持锁的前提下组装 providerConfiguration
+    private func providerConfigurationLocked() -> [String: Any] {
+        var out: [String: Any] = ["features": _features.sorted()]
+        for (k, v) in _configs { out[k] = v }
+        return out
     }
 
     /// 开关某个功能；传 config 时同时更新该功能自己的配置
@@ -59,18 +69,6 @@ final class MergedTunnel: @unchecked Sendable {
     func isEnabled(_ name: String) -> Bool { features.contains(name) }
 
     var isEmpty: Bool { features.isEmpty }
-
-    /// 用 helper 下发的完整 providerConfiguration 覆盖本地状态。
-    func replaceConfiguration(_ payload: [String: Any]) {
-        lock.lock(); defer { lock.unlock() }
-        if let f = payload["features"] as? [String] { _features = Set(f) }
-        var next: [String: [String: Any]] = [:]
-        for name in ["sdp", "wg", "ts"] {
-            if let sub = payload[name] as? [String: Any] { next[name] = sub }
-        }
-        _configs = next
-        persistLocked()
-    }
 
     /// 生成扩展侧 MergedProvider 需要的配置
     func providerConfiguration() -> [String: Any] {
