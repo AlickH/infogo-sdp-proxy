@@ -36,6 +36,8 @@ struct MainWindowView: View {
     /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
     /// 「编辑」都要能弹出同一个表单。
     @State private var showWGSheet = false
+    @State private var showWGTextImport = false
+    @State private var wgImportText = ""
     @State private var showTSSheet = false
 
     var body: some View {
@@ -72,6 +74,17 @@ struct MainWindowView: View {
             .navigationTitle(selection.title)
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
+            .sheet(isPresented: $showWGTextImport) {
+                WGTextImportSheet(
+                    text: $wgImportText,
+                    onImport: { raw in
+                        let ok = model.importWG(text: raw, name: "粘贴导入")
+                        if ok { showWGTextImport = false }
+                        return ok
+                    },
+                    onCancel: { showWGTextImport = false }
+                )
+            }
         }
         .frame(minWidth: 760, minHeight: 560)
     }
@@ -103,6 +116,15 @@ struct MainWindowView: View {
                     Label("导入", systemImage: "square.and.arrow.down")
                 }
                 .help("导入 .conf 配置文件")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    wgImportText = ""
+                    showWGTextImport = true
+                } label: {
+                    Label("文本导入", systemImage: "doc.on.clipboard")
+                }
+                .help("从文本粘贴导入（wg-quick 格式）")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {

@@ -376,6 +376,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func saveWGDraft() {
         wg.upsert(wgDraft)
+        // 改的是当前参与隧道的那条配置时，要把新参数下发给扩展，
+        // 否则隧道里跑的仍是旧的对端/密钥。
+        if MergedTunnel.shared.isEnabled("wg") { wg.configureAndStart() }
     }
 
     func newWGConfigDraft() {
@@ -393,6 +396,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func deleteActiveWG() {
         wg.removeActive()
+        wgDraft = wg.activeConfig ?? WGConfig()
+    }
+
+    /// 按 id 删除某条 WireGuard 配置
+    func deleteWG(_ id: UUID) {
+        wg.remove(id)
         wgDraft = wg.activeConfig ?? WGConfig()
     }
 

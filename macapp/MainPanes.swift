@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - SDP 代理
 
@@ -240,7 +241,6 @@ struct WireGuardPane: View {
         }
     }
 
-    /// 配置行：只展示高级配置信息，不提供编辑/删除
     /// WG 是否真在跑：statusText 由 WGManager 根据握手/轮询更新，
     /// 之前这里显示的是配置名（如「Mac」），看不出连接状态。
     private var wgRunning: Bool {
@@ -268,6 +268,24 @@ struct WireGuardPane: View {
                     .foregroundColor(selected ? .accentColor : .secondary)
                 Text(c.displayName).font(.system(size: 12, weight: .medium))
                 Spacer()
+                // 编辑：把该条读进草稿再弹表单
+                Button {
+                    model.editWGDraft(c.id)
+                    showSheet = true
+                } label: {
+                    Image(systemName: "pencil").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("编辑配置")
+
+                // 删除：删的若是在用中的那条，会同步把隧道里那份配置摘掉
+                Button {
+                    model.deleteWG(c.id)
+                } label: {
+                    Image(systemName: "trash").font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .help("删除配置")
             }
             VStack(alignment: .leading, spacing: 3) {
                 if !c.endpoint.isEmpty { infoLine("对端", c.endpoint) }
@@ -299,11 +317,19 @@ struct WireGuardPane: View {
     /// 导入 .conf：页面右上角和页内都调用它
     static func importPanel(_ model: AppModel) {
         let panel = NSOpenPanel()
-        panel.allowedFileTypes = ["conf", "txt"]
+        // allowedFileTypes 在 macOS 12 起废弃，用 allowedContentTypes
+        panel.allowedContentTypes = [UTType(filenameExtension: "conf"),
+                                     UTType(filenameExtension: "txt")].compactMap { $0 }
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        // 沙箱下缺少 files.user-selected entitlement 时，面板能选中但读不出内容；
+        // 静默 return 会表现为「按钮没反应」，必须明说。
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            model.wgError = "无法读取文件：\(url.lastPathComponent)"
+            return
+        }
         if !model.importWG(text: text, name: url.deletingPathExtension().lastPathComponent) {
             model.wgError = "配置文件解析失败（缺少 PrivateKey / PublicKey / Endpoint）"
         }

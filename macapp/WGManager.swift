@@ -181,9 +181,33 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func removeActive() {
         guard let id = activeID else { return }
+        remove(id)
+    }
+
+    /// 按 id 删除配置。
+    /// 删掉的正是当前在用的那条时，要把它的配置从隧道里摘掉并下发，
+    /// 否则扩展还在用一份已经从界面消失的配置。
+    func remove(_ id: UUID) {
+        guard let doomed = configs.first(where: { $0.id == id }) else { return }
+        log("删除配置: \(doomed.displayName)")
+        let wasActive = (activeID == id)
         configs.removeAll { $0.id == id }
-        activeID = configs.first?.id
-        persist()
+        if wasActive {
+            activeID = configs.first?.id
+            persist()
+            if let c = activeConfig, c.valid {
+                // 还有别的配置：换成它
+                configureAndStart()
+            } else {
+                // 没配置可用了：停掉 wg 功能，别让扩展继续跑一份失效配置
+                MergedTunnel.shared.set("wg", enabled: false)
+                MergedVPN.shared.applyFeaturesLive()
+                active = false
+                statusText = "未启用"
+            }
+        } else {
+            persist()
+        }
     }
 
     // MARK: - 导入
