@@ -57,9 +57,14 @@ type peer struct {
 }
 
 var (
-	mu     sync.Mutex
-	server *tsnet.Server
+	mu sync.Mutex
+	// 按句柄索引的 tsnet 实例。句柄 0 = 默认实例（旧 API 仍操作它），
+	// 其它句柄对应独立节点，各自有自己的 stateDir 与设备。
+	servers = map[int32]*tsnet.Server{}
 )
+
+// serverFor 取指定句柄的实例（调用方需持有 mu）
+func serverFor(handle int32) *tsnet.Server { return servers[handle] }
 
 func emptyStatus() runtimeStatus {
 	return runtimeStatus{
@@ -84,10 +89,13 @@ func Version() string {
 
 // Start 启动 tsnet 节点。configJSON 是 config 的 JSON 编码，空串表示全部用默认值。
 // 对应 TailscaleRuntime.start。
-func Start(configJSON string) error {
+func Start(configJSON string) error { return DeviceStart(0, configJSON) }
+
+// DeviceStart 启动指定句柄的 tsnet 节点。
+func DeviceStart(handle int32, configJSON string) error {
 	mu.Lock()
 	defer mu.Unlock()
-	if server != nil {
+	if serverFor(handle) != nil {
 		return nil
 	}
 	var c config
@@ -106,33 +114,43 @@ func Start(configJSON string) error {
 		ControlURL: c.ControlURL,
 		Dir:        c.StateDir,
 		Ephemeral:  c.Ephemeral,
-		Tun:        getDevice(),
+		Tun:        deviceFor(handle),
 	}
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("tsbridge: tsnet start: %w", err)
 	}
-	server = s
+	servers[handle] = s
 	return nil
 }
 
 // Stop 关闭节点，对应 TailscaleRuntime.stop。
-func Stop() error {
+func Stop() error { return DeviceStop(0) }
+
+// DeviceStop 关闭指定句柄的节点。
+func DeviceStop(handle int32) error {
 	mu.Lock()
 	defer mu.Unlock()
-	if server == nil {
+	s := serverFor(handle)
+	if s == nil {
 		return nil
 	}
-	err := server.Close()
-	server = nil
+	err := s.Close()
+	delete(servers, handle)
 	// 设备关闭后 channel 不可复用，下次 Start 需要一套新的
-	resetDevice()
+	if handle == 0 {
+		resetDevice()
+	}
+	ReleaseDevice(handle)
 	return err
 }
 
 // Status 返回运行时状态 JSON，对应 TailscaleRuntime.statusJSON。
-func Status() string {
+func Status() string { return DeviceStatus(0) }
+
+// DeviceStatus 返回指定句柄的运行时状态 JSON。
+func DeviceStatus(handle int32) string {
 	mu.Lock()
-	s := server
+	s := serverFor(handle)
 	mu.Unlock()
 	st := emptyStatus()
 	if s == nil {
@@ -175,14 +193,34 @@ func LoginInteractive() error {
 	return lc.StartLoginInteractive(ctx)
 }
 
-func currentClient() (*local.Client, error) {
+func currentClient() (*local.Client, error) { return clientFor(0) }
+
+// clientFor 取指定句柄的本地客户端。
+func clientFor(handle int32) (*local.Client, error) {
 	mu.Lock()
-	s := server
+	s := serverFor(handle)
 	mu.Unlock()
 	if s == nil {
 		return nil, fmt.Errorf("tsbridge: not started")
 	}
 	return s.LocalClient()
+}
+
+// LogoutOn / LoginInteractiveOn 供多节点使用
+func LogoutOn(handle int32) error {
+	lc, err := clientFor(handle)
+	if err != nil { return err }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return lc.Logout(ctx)
+}
+
+func LoginInteractiveOn(handle int32) error {
+	lc, err := clientFor(handle)
+	if err != nil { return err }
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return lc.StartLoginInteractive(ctx)
 }
 
 func convert(raw *ipnstate.Status) runtimeStatus {

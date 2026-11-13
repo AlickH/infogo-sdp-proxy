@@ -41,9 +41,13 @@ type packetTunnelDevice struct {
 	once   sync.Once
 }
 
+// 多实例支持：句柄 → 设备。句柄 0 是默认实例，旧的无参 API 仍用它，
+// 因此现有行为不变；其它句柄对应独立节点。
 var (
 	deviceMu  sync.Mutex
 	globalDev *packetTunnelDevice
+	devices   = map[int32]*packetTunnelDevice{}
+	nextID    int32 = 1
 )
 
 func getDevice() *packetTunnelDevice {
@@ -60,6 +64,41 @@ func resetDevice() {
 	deviceMu.Lock()
 	defer deviceMu.Unlock()
 	globalDev = nil
+}
+
+// NewDevice 创建独立实例并返回句柄。
+func NewDevice() int32 {
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	id := nextID
+	nextID++
+	devices[id] = newPacketTunnelDevice()
+	return id
+}
+
+// deviceFor 按句柄取设备；句柄 0 表示默认实例。
+func deviceFor(handle int32) *packetTunnelDevice {
+	if handle == 0 {
+		return getDevice()
+	}
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	return devices[handle]
+}
+
+// ReleaseDevice 销毁并关闭指定句柄的设备。
+func ReleaseDevice(handle int32) {
+	if handle == 0 {
+		resetDevice()
+		return
+	}
+	deviceMu.Lock()
+	d := devices[handle]
+	delete(devices, handle)
+	deviceMu.Unlock()
+	if d != nil {
+		_ = d.Close()
+	}
 }
 
 func newPacketTunnelDevice() *packetTunnelDevice {
