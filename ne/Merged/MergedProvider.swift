@@ -105,8 +105,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         // SDP 是规则兜底：未按任何前缀命中时交给它（未启用则为 nil，包直接丢弃）
         let fallback = engineList.first { $0.name == "sdp" }
         d.register(engineList, fallback: fallback)
-        // 用户规则优先于引擎自带路由
-        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: engineList, fallback: fallback))
+        // 用户规则优先于引擎自带路由。
+        // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
+        // 完全不同的行为（后者会丢弃所有未命中流量），日志里必须能区分。
+        let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList, fallback: fallback)
+        if ruleEngine == nil {
+            Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
+        }
+        d.setRuleEngine(ruleEngine)
         dispatcher = d
 
         // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），

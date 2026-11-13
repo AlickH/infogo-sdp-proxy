@@ -256,6 +256,10 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             MergedVPN.shared.restore()
         }
         syncFeatureFlags()
+        // 把共享配置文件对齐到内存里的真实配置。
+        // 扩展只读那个文件，文件若残留旧内容（如上一轮的 FINAL→reject），
+        // 扩展就会按旧规则跑——曾因此让 WG/TS 的流量全被丢弃。
+        MergedTunnel.shared.syncSharedConfig()
         wgDraft = wg.activeConfig ?? WGConfig()
         tsDraft = ts.activeConfig ?? TSConfig()
         // WG/TS 的配置列表必须在这里主动拉一次。

@@ -69,6 +69,21 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
+    /// 启动时把共享配置文件与 UserDefaults 对齐。
+    ///
+    /// 为什么需要：`ne-config.json` 是**派生数据**，只有 `set()` 或
+    /// `applyFeaturesLive()` 被调用时才会重写。如果配置是在 App 未运行时
+    /// 被改的（命令行 defaults、或上次退出前最后一步没来得及写），
+    /// 文件里就会留着与 UserDefaults 不一致的旧内容——扩展读的是文件，
+    /// 于是按旧规则跑。曾出现过配置文件残留 `FINAL → reject`，
+    /// 导致 WG/TS 的流量全被丢弃、看起来像功能失效。
+    ///
+    /// 启动时无条件按内存状态重写一次，让文件永远反映真实配置。
+    func syncSharedConfig() {
+        lock.lock(); defer { lock.unlock() }
+        SharedStore.writeConfig(providerConfigurationLocked())
+    }
+
     /// 用户配置的直连网段（CIDR）
     var directRoutes: [String] {
         lock.lock(); defer { lock.unlock() }
