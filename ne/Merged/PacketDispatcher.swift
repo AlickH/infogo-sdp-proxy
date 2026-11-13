@@ -160,6 +160,19 @@ final class PacketDispatcher {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }
 
+        // 先把上游 DNS 登记并排除出隧道，再构造路由——顺序不能反：
+        // 排除路由在下面一次性生成，之后追加不会生效。
+        //
+        // 为什么要排除：我们自己向上解析时，查询若又进了 utun 会被
+        // interceptDNS 再抓一次，形成死循环（表现为「上游无响应」）。
+        let upstream = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
+        lock.lock()
+        if !upstream.isEmpty { dnsUpstreams = upstream }
+        for ip in dnsUpstreams where !extraExcludes.contains(ip + "/32") {
+            extraExcludes.append(ip + "/32")
+        }
+        lock.unlock()
+
         var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
         // DNS 代理需要一个能在 utun 上绑定的本机地址。挂成 /32，
         // 只用于接收 DNS 查询，不参与路由。
@@ -198,10 +211,6 @@ final class PacketDispatcher {
         //
         // 原来直接把配置里的 DNS（如 8.8.8.8）给系统用——那条路径下
         // 我们永远看不到查询，也就无法反查域名。
-        let upstream = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
-        lock.lock()
-        dnsUpstreams = upstream.isEmpty ? dnsUpstreams : upstream
-        lock.unlock()
         let d = NEDNSSettings(servers: [FakeIPPool.dnsAddress])
         let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
         if !domains.isEmpty { d.matchDomains = domains }
