@@ -258,8 +258,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
 
-        let removed = d.swapEngines(next, fallback: next.first { $0.name == "sdp" })
+        let hotFallback = next.first { $0.name == "sdp" }
+        let removed = d.swapEngines(next, fallback: hotFallback)
         engines = next
+        // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
+        // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
+        // 表现就是改了规则不生效、必须重启隧道。
+        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, fallback: hotFallback))
 
         // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
         for engine in removed {

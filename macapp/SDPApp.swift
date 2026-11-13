@@ -467,6 +467,63 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     /// 从 MergedVPN 拉取最新状态。
     /// 注意：调用时机必须晚于 @Published 的赋值，否则读到旧值。
+    /// 完整分流规则（按顺序生效）
+    @Published var routingRules: [[String: String]] = MergedTunnel.shared.routingRules
+    /// 规则编辑器里「出站」可选的目标
+    var outboundChoices: [String] {
+        var list = ["direct", "reject"]
+        if MergedTunnel.shared.isEnabled("sdp") { list.append("sdp") }
+        if MergedTunnel.shared.isEnabled("wg") { list.append("wg") }
+        if MergedTunnel.shared.isEnabled("ts") { list.append("ts") }
+        return list
+    }
+
+    /// 追加一条规则（插在 final 之前）。格式非法或已存在则返回 false。
+    @discardableResult
+    func addRoutingRule(type: String, value: String, outbound: String) -> Bool {
+        var list = MergedTunnel.shared.routingRules
+        let v = value.trimmingCharacters(in: .whitespaces)
+        if type == "ip-cidr" {
+            let parts = v.split(separator: "/")
+            guard parts.count == 2,
+                  let len = Int(parts[1]), (0...32).contains(len),
+                  PublicDNS.isIPv4(String(parts[0])) else { return false }
+        }
+        let rule = ["type": type, "value": v, "outbound": outbound]
+        guard !list.contains(where: { $0 == rule }) else { return false }
+        // final 必须保持在最后
+        if let idx = list.firstIndex(where: { $0["type"] == "final" }) {
+            list.insert(rule, at: idx)
+        } else {
+            list.append(rule)
+        }
+        MergedTunnel.shared.setRoutingRules(list)
+        routingRules = list
+        MergedVPN.shared.applyFeaturesLive()
+        return true
+    }
+
+    /// 设置 / 清除兜底规则（final）
+    func setFinalRule(outbound: String?) {
+        var list = MergedTunnel.shared.routingRules
+        list.removeAll { $0["type"] == "final" }
+        if let outbound {
+            list.append(["type": "final", "value": "", "outbound": outbound])
+        }
+        MergedTunnel.shared.setRoutingRules(list)
+        routingRules = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
+    func removeRoutingRule(at index: Int) {
+        var list = MergedTunnel.shared.routingRules
+        guard list.indices.contains(index) else { return }
+        list.remove(at: index)
+        MergedTunnel.shared.setRoutingRules(list)
+        routingRules = list
+        MergedVPN.shared.applyFeaturesLive()
+    }
+
     /// 追加一条直连网段。已存在或格式非法则不添加。
     /// 返回是否成功，供界面提示。
     @discardableResult
