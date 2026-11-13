@@ -79,6 +79,11 @@ final class MergedTunnel: @unchecked Sendable {
         out["wg"] = _configs["wg"] ?? [:]
         out["ts"] = _configs["ts"] ?? [:]
         out["nodes"] = nodePayloadsLocked()
+        // 规则与直连网段。之前这里漏了它们——syncSharedConfig 走的正是
+        // 这个函数，于是每次启动都把配置文件里的 rules 写成 null，
+        // 扩展永远读到「无用户规则」，用户在界面上加的规则全部失效。
+        out["rules"] = _rules
+        out["directRoutes"] = _directRoutes
         return out
     }
 

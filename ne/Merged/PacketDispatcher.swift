@@ -173,12 +173,7 @@ final class PacketDispatcher {
         }
         lock.unlock()
 
-        var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
-        // DNS 代理需要一个能在 utun 上绑定的本机地址。挂成 /32，
-        // 只用于接收 DNS 查询，不参与路由。
-        if !addrs.contains(FakeIPPool.dnsAddress + "/32") {
-            addrs.append(FakeIPPool.dnsAddress + "/32")
-        }
+        let addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
         if !addrs.isEmpty {
             let ipv4 = NEIPv4Settings(addresses: addrs.map { cidrHost($0) },
                                       subnetMasks: addrs.map { cidrMask($0) })
@@ -189,6 +184,13 @@ final class PacketDispatcher {
                                               subnetMask: cidrMask(cidr)))
                 }
             }
+            // 假 IP 段必须整段进隧道：应用发往 198.18.x.x 的包要能被
+            // 分类器接住，才能反查域名。DNS 地址 198.18.0.2 也在这段里，
+            // 因此它的查询同样会进来——这正是我们要的。
+            // 之前只把 DNS 地址挂成本机 /32 地址、没加这段路由，
+            // 结果 DNS 回程写回 flow 后又被送回 utun，形成回环。
+            routes.append(NEIPv4Route(destinationAddress: "198.18.0.0",
+                                      subnetMask: "255.255.0.0"))
             ipv4.includedRoutes = routes
             let declared = list.flatMap(\.excludeRoutes)
             let merged = declared + lock.withLock { extraExcludes }
@@ -212,6 +214,8 @@ final class PacketDispatcher {
         // 原来直接把配置里的 DNS（如 8.8.8.8）给系统用——那条路径下
         // 我们永远看不到查询，也就无法反查域名。
         let d = NEDNSSettings(servers: [FakeIPPool.dnsAddress])
+        // 不加 ""（空字符串不是合法域名，系统会丢弃整份 matchDomains）。
+        // Tailscale 的分域解析单独列出，其余走默认全局 DNS。
         let domains = list.map(\.dnsMatchDomain).filter { !$0.isEmpty }
         if !domains.isEmpty { d.matchDomains = domains }
         settings.dnsSettings = d
@@ -262,11 +266,18 @@ final class PacketDispatcher {
                     Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
                 }
                 // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
-                let restored: Data
+                var restored: Data
                 if let kernelSrc = self.kernelSource(for: name) {
                     restored = SourceRewriter.rewrite(packet, destination: kernelSrc) ?? packet
                 } else {
                     restored = packet
+                }
+                // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
+                // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
+                if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
+                   let fake = self.fakeNATLookup(realIP: src),
+                   let fixed = SourceRewriter.rewrite(restored, source: fake) {
+                    restored = fixed
                 }
                 let version = (restored.first ?? 0) >> 4
                 let af: NSNumber = version == 6 ? 30 : 2
@@ -315,6 +326,8 @@ final class PacketDispatcher {
     /// 正确路径是把 utun 上的 DNS 包接住、解析、再把响应包写回 flow——
     /// 对应用来说与真实 DNS 服务器无异。
     private func interceptDNS(_ packet: Data, dst: UInt32) -> Bool {
+        // 只要目的地址落在假 IP 段的 DNS 地址上就接住。不再依赖本机
+        // 地址（那是回环根源）：靠 includedRoutes 把流量引进来。
         guard dst == dnsAddrU32 else { return false }
         guard let proxy = lock.withLock({ dnsProxy }) else { return false }
         // 只处理 UDP，长度至少要覆盖 IP+UDP 头
@@ -472,6 +485,23 @@ final class PacketDispatcher {
 
                 guard let outbound else { continue }
 
+                // 假 IP 还原：包里是 198.18.x.x，那是我们自己分配的假地址，
+                // 真实网络里不存在。必须在交给任何出口之前换回真实 IP，
+                // 否则对端收到的是一个不存在的目的地，包直接丢弃。
+                //
+                // 只还原「目的地址」，源地址不动：应用以为自己在连假 IP，
+                // 回程时我们还要把源地址改回假 IP（由 noteFakeNAT 记录）。
+                var outgoing = packet
+                var faked: [String] = []
+                if let hit, let firstReal = hit.realIPs.first,
+                   let restored = SourceRewriter.rewrite(packet, destination: firstReal) {
+                    outgoing = restored
+                    // 记住「真实IP → 假IP」，回程把源地址改回去，
+                    // 否则应用不认识这个回包来源，内核会发 RST。
+                    for real in hit.realIPs { faked.append(real) }
+                    self.noteFakeNAT(realIPs: faked, fakeIP: IPPrefix.string(dst))
+                }
+
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
                 switch outbound {
                 case .reject:
@@ -481,7 +511,7 @@ final class PacketDispatcher {
                     // 直连 = 原样写回 flow。内核收到后按路由表把它交给
                     // 物理网卡；因为该目的地址不在 includedRoutes 里，
                     // 不会被再次吸回 utun。
-                    self.writeToFlow(packet)
+                    self.writeToFlow(outgoing)
                     continue
                 case .tunnel(let engine):
                     // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
@@ -493,13 +523,13 @@ final class PacketDispatcher {
                         if let kernelSrc = IPPrefix.source(of: packet).map(IPPrefix.string) {
                             setKernelSource(engine.name, kernelSrc)
                         }
-                        if let fixed = SourceRewriter.rewrite(packet, source: tunnelAddr) {
+                        if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
                             engine.deliver(fixed)
                         } else {
-                            engine.deliver(packet)
+                            engine.deliver(outgoing)
                         }
                     } else {
-                        engine.deliver(packet)
+                        engine.deliver(outgoing)
                     }
                 }
             }
@@ -513,6 +543,26 @@ final class PacketDispatcher {
     /// 把一个包原样写回 packetFlow。
     ///
     /// DIRECT 出站用它：包不进任何引擎，直接交给内核按物理网卡发送。
+    // MARK: - 假 IP 回程 NAT
+
+    /// 真实IP → 假IP 的反向映射。
+    ///
+    /// 去程把假 IP 换成真实 IP 才能连出去，回程就必须再换回来：
+    /// 应用只认识它 DNS 拿到的那个假地址。表按真实 IP 索引，
+    /// 因为回程包里只有真实 IP。
+    private var fakeNAT: [String: String] = [:]
+
+    private func noteFakeNAT(realIPs: [String], fakeIP: String) {
+        guard !realIPs.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        for real in realIPs { fakeNAT[real] = fakeIP }
+    }
+
+    private func fakeNATLookup(realIP: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return fakeNAT[realIP]
+    }
+
     private func writeToFlow(_ packet: Data) {
         let version = (packet.first ?? 0) >> 4
         let af: NSNumber = version == 6 ? 30 : 2
