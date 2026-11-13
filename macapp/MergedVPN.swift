@@ -27,6 +27,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var statusText = "未连接"
 
     private var manager: NETunnelProviderManager?
+    private var lastLoggedStatus: NEVPNStatus?
     private var observer: NSObjectProtocol?
 
     override init() {
@@ -39,7 +40,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         super.init()
         observer = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange, object: nil, queue: .main
-        ) { [weak self] _ in self?.syncStatus() }
+        ) { [weak self] _ in self?.refreshStatusFromSystem() }
         refresh()
     }
 
@@ -81,7 +82,32 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     private func start() {
         note("start() wanted=\(wanted)")
-        reload()
+        // 启动时如果隧道本来就连着，且配置没变，直接复用，不要停掉重连——
+        // 那会让界面先闪一下「正在断开…」再「正在连接…」，而实际上
+        // VPN 连接是跨 App 重启保留的，本就没有断开过。
+        refresh { [weak self] existing in
+            guard let self else { return }
+            guard let mgr = existing, mgr.connection.status == .connected else {
+                self.reload()
+                return
+            }
+            let sameFeatures = Self.savedFeatures(mgr) == MergedTunnel.shared.providerConfiguration()["features"] as? [String]
+            if sameFeatures {
+                note("隧道已连接且功能一致，复用现有连接 status=\(mgr.connection.status.rawValue)")
+                self.manager = mgr
+                self.syncStatus()
+
+            } else {
+                note("隧道已连接但功能有变化，重推配置")
+                self.reload()
+            }
+        }
+    }
+
+    /// 读取已保存配置里的 features，用于判断是否需要重推配置
+    private static func savedFeatures(_ mgr: NETunnelProviderManager) -> [String]? {
+        let cfg = (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
+        return cfg?["features"] as? [String]
     }
 
     private func stop() {
@@ -187,6 +213,26 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 状态以系统当前值为准。
+    ///
+    /// 不能只读缓存的 `manager`：隧道由系统托管（宿主退出后仍在跑），
+    /// 也可能被系统或其它组件停掉，缓存的 connection 对象会给出过期状态，
+    /// 于是界面开关和实际连接对不上。这里每次变更后重新读一次偏好。
+    private func refreshStatusFromSystem() {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+            guard let self else { return }
+            let found = managers?.first {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == Self.extensionID
+            }
+            nonisolated(unsafe) let unsafeFound = found
+            DispatchQueue.main.async {
+                if let unsafeFound { self.manager = unsafeFound }
+                self.syncStatus()
+            }
+        }
+    }
+
     private func syncStatus() {
         let status = manager?.connection.status ?? .invalid
         let wasConnected = connected
@@ -199,6 +245,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             case .disconnected, .invalid: statusText = "未连接"
             @unknown default: statusText = "未知"
             }
+        }
+        // 状态变化一律落日志，便于确认「隧道何时、因何断开」
+        if lastLoggedStatus != status {
+            lastLoggedStatus = status
+            note("状态变化 status=\(status.rawValue) (\(statusText)) wanted=\(wanted)")
         }
         if wasConnected != connected {
             // 三个页面的状态文本也跟着刷新一次
