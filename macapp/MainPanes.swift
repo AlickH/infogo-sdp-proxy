@@ -515,9 +515,28 @@ struct TailscalePane: View {
                 .foregroundColor(p.online ? .green : .secondary)
             Text(p.name.isEmpty ? p.ip : p.name)
                 .font(.system(size: 11)).lineLimit(1)
+            if !p.os.isEmpty {
+                Text(p.os)
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+            }
             Text(p.ip)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundColor(.secondary).lineLimit(1)
+                .textSelection(.enabled)
+            // 一键复制节点 IP：手抄 100.x 地址很容易错
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(p.ip, forType: .string)
+            } label: {
+                Image(systemName: "doc.on.doc").font(.system(size: 9))
+            }
+            .buttonStyle(.borderless)
+            .help("复制 IP：\(p.ip)")
+            .disabled(p.ip.isEmpty)
             Spacer()
             Text(p.direct ? "直连" : (p.online ? "中继" : "离线"))
                 .font(.system(size: 10))

@@ -1023,11 +1023,12 @@ struct TSEditSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Tailscale 高级设置").font(.system(size: 13, weight: .semibold))
-            Text("以下都是网页控制台改不了的本地项。设备名、MagicDNS 总开关、路由审批请到 tailscale.com/admin 操作。")
+            Text("以下都是网页控制台改不了的本地项。MagicDNS 总开关、路由审批请到 tailscale.com/admin 操作；设备名在这里改会作为该设备的名称注册到 tailnet。")
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             field("Control URL", $draft.controlURL, placeholder: "https://controlplane.tailscale.com")
+            field("设备名", $draft.hostname, placeholder: "留空则用系统主机名")
             field("Auth Key", $draft.authKey, placeholder: "留空则交互式登录（tskey-...）")
             field("捕获路由", $draft.routes, placeholder: "100.64.0.0/10")
             field("MTU", $draft.mtu, placeholder: "1280")
