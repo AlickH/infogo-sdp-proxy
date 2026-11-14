@@ -64,6 +64,7 @@ struct EasyTierSelfTest {
 
         await engineA.stop()
         await engineB.stop()
+
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }
