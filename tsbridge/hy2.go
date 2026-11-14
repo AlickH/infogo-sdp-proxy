@@ -31,7 +31,10 @@ type hy2Config struct {
 	Auth         string
 	SNI          string
 	Insecure     bool
+	ObfsType     string
 	ObfsPassword string
+	GeckoMin     int
+	GeckoMax     int
 	UpBps        uint64
 	DownBps      uint64
 }
@@ -43,7 +46,10 @@ type hy2Proxy struct {
 }
 
 type hy2ConnFactory struct {
-	psk []byte
+	kind   string
+	psk    []byte
+	minPkt int
+	maxPkt int
 }
 
 func (f *hy2ConnFactory) New(addr net.Addr) (net.PacketConn, error) {
@@ -51,15 +57,28 @@ func (f *hy2ConnFactory) New(addr net.Addr) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(f.psk) == 0 {
+	switch f.kind {
+	case "salamander":
+		wrapped, err := obfs.WrapPacketConnSalamander(conn, f.psk)
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return wrapped, nil
+	case "gecko":
+		wrapped, err := obfs.WrapPacketConnGecko(conn, obfs.GeckoOptions{
+			Password:      f.psk,
+			MinPacketSize: f.minPkt,
+			MaxPacketSize: f.maxPkt,
+		})
+		if err != nil {
+			conn.Close()
+			return nil, err
+		}
+		return wrapped, nil
+	default:
 		return conn, nil
 	}
-	wrapped, err := obfs.WrapPacketConnSalamander(conn, f.psk)
-	if err != nil {
-		conn.Close()
-		return nil, err
-	}
-	return wrapped, nil
 }
 
 var (
@@ -221,7 +240,14 @@ func (p *hy2Proxy) ensureClient() (client.Client, error) {
 		},
 	}
 	if p.cfg.ObfsPassword != "" {
-		cfg.ConnFactory = &hy2ConnFactory{psk: []byte(p.cfg.ObfsPassword)}
+		kind := p.cfg.ObfsType
+		if kind == "" {
+			kind = "salamander"
+		}
+		cfg.ConnFactory = &hy2ConnFactory{
+			kind: kind, psk: []byte(p.cfg.ObfsPassword),
+			minPkt: p.cfg.GeckoMin, maxPkt: p.cfg.GeckoMax,
+		}
 	}
 	c, info, err := client.NewClient(cfg)
 	if err != nil {
@@ -239,7 +265,10 @@ func parseHy2Config(m map[string]any) (hy2Config, error) {
 		Auth:         firstString(m, "password", "auth"),
 		SNI:          stringField(m, "sni"),
 		Insecure:     boolField(m, "skip-cert-verify", "insecure"),
+		ObfsType:     strings.ToLower(stringField(m, "obfs")),
 		ObfsPassword: stringField(m, "obfs-password"),
+		GeckoMin:     intField(m, "obfs-min-packet-size"),
+		GeckoMax:     intField(m, "obfs-max-packet-size"),
 		UpBps:        bandwidthField(m, "up"),
 		DownBps:      bandwidthField(m, "down"),
 	}
@@ -252,12 +281,13 @@ func parseHy2Config(m map[string]any) (hy2Config, error) {
 	if cfg.SNI == "" {
 		cfg.SNI = cfg.Server
 	}
-	obfsType := strings.ToLower(stringField(m, "obfs"))
-	if obfsType != "" && obfsType != "salamander" {
-		return cfg, fmt.Errorf("不支持的 hysteria2 混淆: %s", obfsType)
+	switch cfg.ObfsType {
+	case "", "salamander", "gecko":
+	default:
+		return cfg, fmt.Errorf("不支持的 hysteria2 混淆: %s", cfg.ObfsType)
 	}
-	if obfsType == "salamander" && cfg.ObfsPassword == "" {
-		return cfg, fmt.Errorf("hysteria2 salamander 缺少 obfs-password")
+	if cfg.ObfsType != "" && cfg.ObfsPassword == "" {
+		return cfg, fmt.Errorf("hysteria2 %s 缺少 obfs-password", cfg.ObfsType)
 	}
 	return cfg, nil
 }
