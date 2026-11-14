@@ -351,6 +351,16 @@ struct Profile: Equatable {
                     .init("obfs-param", "混淆参数"),
                 ]
 
+            case "zerotier":
+                return [
+                    .init("network", "网络 ID", hint: "16 位十六进制"),
+                    .init("identity-secret", "身份密钥", secret: true),
+                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
+                    .init("mtu", "MTU", hint: "1280"),
+                    .init("primary-port", "主端口"),
+                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
+                ]
+
             case "tuic":
                 return [
                     .init("server", "服务器"),
@@ -383,6 +393,16 @@ struct Profile: Equatable {
                     .init("obfs", "混淆", hint: "plain"),
                     .init("protocol-param", "协议参数"),
                     .init("obfs-param", "混淆参数"),
+                ]
+
+            case "zerotier":
+                return [
+                    .init("network", "网络 ID", hint: "16 位十六进制"),
+                    .init("identity-secret", "身份密钥", secret: true),
+                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
+                    .init("mtu", "MTU", hint: "1280"),
+                    .init("primary-port", "主端口"),
+                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
                 ]
 
             case "tuic":
@@ -455,6 +475,7 @@ struct Profile: Equatable {
             ("VPN 协议", [
                 ("wireguard", "WireGuard"),
                 ("tailscale", "Tailscale"),
+                ("zerotier", "ZeroTier"),
                 ("sdp", "SDP"),
             ]),
         ]

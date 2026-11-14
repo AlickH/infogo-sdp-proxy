@@ -6,7 +6,7 @@
 // virtual Ethernet network and layer-3 IP packets (ARP/NDP included). The
 // Swift side only has to move raw IP packets between NEPacketTunnelFlow and
 // this bridge, exactly like the Tailscale bridge.
-package zerotier
+package tsbridge
 
 import (
 	"context"
@@ -25,12 +25,12 @@ import (
 )
 
 const (
-	configTimeout      = 15 * time.Second
-	packetQueueSize    = 256
-	statusPollInterval = 100 * time.Millisecond
+	ztConfigTimeout      = 15 * time.Second
+	ztPacketQueueSize    = 256
+	ztStatusPollInterval = 100 * time.Millisecond
 )
 
-type config struct {
+type ztConfig struct {
 	Network          string `json:"network"`
 	StateDir         string `json:"stateDir"`
 	IdentitySecret   string `json:"identitySecret,omitempty"`
@@ -40,8 +40,8 @@ type config struct {
 	TCPFallbackRelay string `json:"tcpFallbackRelay,omitempty"`
 }
 
-type runner struct {
-	config    config
+type ztRunner struct {
+	config    ztConfig
 	networkID uint64
 	store     *zerotier.FileStore
 	wire      *zttransport.Transport
@@ -64,24 +64,24 @@ type runner struct {
 }
 
 var (
-	mu      sync.Mutex
-	current *runner
+	ztMu      sync.Mutex
+	ztCurrent *ztRunner
 )
 
 // Start creates the node, joins the configured network and waits (bounded) for
 // the controller to assign addresses. configJSON fields: network, stateDir,
 // identitySecret, planetPath, primaryPort, tcpFallback, tcpFallbackRelay.
-func Start(configJSON string) error {
-	var cfg config
+func ZerotierStart(configJSON string) error {
+	var cfg ztConfig
 	if err := json.Unmarshal([]byte(configJSON), &cfg); err != nil {
 		return fmt.Errorf("invalid ZeroTier config: %w", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if current != nil {
+	ztMu.Lock()
+	defer ztMu.Unlock()
+	if ztCurrent != nil {
 		return errors.New("ZeroTier is already running")
 	}
-	r, err := newRunner(cfg)
+	r, err := newZTRunner(cfg)
 	if err != nil {
 		return err
 	}
@@ -89,16 +89,16 @@ func Start(configJSON string) error {
 		r.close()
 		return err
 	}
-	current = r
+	ztCurrent = r
 	return nil
 }
 
 // Stop tears the node down. ReadOutboundPacket unblocks and returns nil.
-func Stop() error {
-	mu.Lock()
-	r := current
-	current = nil
-	mu.Unlock()
+func ZerotierStop() error {
+	ztMu.Lock()
+	r := ztCurrent
+	ztCurrent = nil
+	ztMu.Unlock()
 	if r != nil {
 		r.close()
 	}
@@ -106,10 +106,10 @@ func Stop() error {
 }
 
 // Status returns a JSON snapshot; running=false when stopped.
-func Status() string {
-	mu.Lock()
-	r := current
-	mu.Unlock()
+func ZerotierStatus() string {
+	ztMu.Lock()
+	r := ztCurrent
+	ztMu.Unlock()
 	if r == nil {
 		return `{"running":false}`
 	}
@@ -118,10 +118,10 @@ func Status() string {
 
 // DeliverInboundPacket hands one raw IP packet to the ZeroTier IP link
 // (the direction NE packet flow -> ZeroTier).
-func DeliverInboundPacket(packet []byte) error {
-	mu.Lock()
-	r := current
-	mu.Unlock()
+func ZerotierDeliverInboundPacket(packet []byte) error {
+	ztMu.Lock()
+	r := ztCurrent
+	ztMu.Unlock()
 	if r == nil {
 		return errors.New("ZeroTier is not running")
 	}
@@ -130,17 +130,17 @@ func DeliverInboundPacket(packet []byte) error {
 
 // ReadOutboundPacket blocks until one raw IP packet arrives from ZeroTier
 // (the direction ZeroTier -> NE packet flow). It returns nil after Stop.
-func ReadOutboundPacket() []byte {
-	mu.Lock()
-	r := current
-	mu.Unlock()
+func ZerotierReadOutboundPacket() []byte {
+	ztMu.Lock()
+	r := ztCurrent
+	ztMu.Unlock()
 	if r == nil {
 		return nil
 	}
 	return r.read()
 }
 
-func newRunner(cfg config) (*runner, error) {
+func newZTRunner(cfg ztConfig) (*ztRunner, error) {
 	networkID, err := zerotier.ParseNetworkID(cfg.Network)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ZeroTier network ID: %w", err)
@@ -158,7 +158,7 @@ func newRunner(cfg config) (*runner, error) {
 		}
 		_ = os.Remove(filepath.Join(cfg.StateDir, "identity.public"))
 	}
-	store, err := zerotier.NewFileStore(directoryFS{directory: cfg.StateDir})
+	store, err := zerotier.NewFileStore(ztDirectoryFS{directory: cfg.StateDir})
 	if err != nil {
 		return nil, err
 	}
@@ -195,14 +195,14 @@ func newRunner(cfg config) (*runner, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &runner{
+	r := &ztRunner{
 		config:    cfg,
 		networkID: networkID,
 		store:     store,
 		wire:      wire,
 		ctx:       ctx,
 		cancel:    cancel,
-		packets:   make(chan []byte, packetQueueSize),
+		packets:   make(chan []byte, ztPacketQueueSize),
 		closed:    make(chan struct{}),
 	}
 	node, err := zerotier.NewNode(zerotier.NodeConfig{
@@ -231,7 +231,7 @@ func newRunner(cfg config) (*runner, error) {
 	return r, nil
 }
 
-func (r *runner) start() error {
+func (r *ztRunner) start() error {
 	if err := r.wire.Start(r.ctx, r.node); err != nil {
 		return fmt.Errorf("start ZeroTier transport: %w", err)
 	}
@@ -242,7 +242,7 @@ func (r *runner) start() error {
 	}
 
 	// Wait bounded for the controller config so Start() has a useful result.
-	deadline := time.Now().Add(configTimeout)
+	deadline := time.Now().Add(ztConfigTimeout)
 	for time.Now().Before(deadline) {
 		if network, ok := r.node.Network(r.networkID); ok {
 			switch network.Status {
@@ -261,14 +261,14 @@ func (r *runner) start() error {
 		select {
 		case <-r.ctx.Done():
 			return r.ctx.Err()
-		case <-time.After(statusPollInterval):
+		case <-time.After(ztStatusPollInterval):
 		}
 	}
 	// Network may still come up; the status snapshot reports progress.
 	return nil
 }
 
-func (r *runner) close() {
+func (r *ztRunner) close() {
 	r.closeOnce.Do(func() {
 		r.cancel()
 		_ = r.wire.Close()
@@ -279,7 +279,7 @@ func (r *runner) close() {
 	})
 }
 
-func (r *runner) onFrame(frame zerotier.Frame) {
+func (r *ztRunner) onFrame(frame zerotier.Frame) {
 	r.linkMu.RLock()
 	link := r.link
 	r.linkMu.RUnlock()
@@ -303,7 +303,7 @@ func (r *runner) onFrame(frame zerotier.Frame) {
 	}
 }
 
-func (r *runner) onNetworkConfig(networkConfig zerotier.NetworkConfigData) {
+func (r *ztRunner) onNetworkConfig(networkConfig zerotier.NetworkConfigData) {
 	if err := r.link.ApplyNetworkConfig(networkConfig); err != nil {
 		r.setLastError(fmt.Sprintf("ZeroTier network config: %v", err))
 		return
@@ -313,19 +313,19 @@ func (r *runner) onNetworkConfig(networkConfig zerotier.NetworkConfigData) {
 	r.stateMu.Unlock()
 }
 
-func (r *runner) onEvent(event zerotier.Event) {
+func (r *ztRunner) onEvent(event zerotier.Event) {
 	r.stateMu.Lock()
 	r.lastEvent = fmt.Sprint(event)
 	r.stateMu.Unlock()
 }
 
-func (r *runner) setLastError(message string) {
+func (r *ztRunner) setLastError(message string) {
 	r.stateMu.Lock()
 	r.lastError = message
 	r.stateMu.Unlock()
 }
 
-func (r *runner) deliver(packet []byte) error {
+func (r *ztRunner) deliver(packet []byte) error {
 	r.linkMu.RLock()
 	link := r.link
 	r.linkMu.RUnlock()
@@ -335,7 +335,7 @@ func (r *runner) deliver(packet []byte) error {
 	return link.WritePacket(packet)
 }
 
-func (r *runner) read() []byte {
+func (r *ztRunner) read() []byte {
 	select {
 	case packet := <-r.packets:
 		return packet
@@ -344,7 +344,7 @@ func (r *runner) read() []byte {
 	}
 }
 
-func (r *runner) statusJSON() string {
+func (r *ztRunner) statusJSON() string {
 	r.stateMu.RLock()
 	networkConfig := r.lastConfig
 	lastError := r.lastError
@@ -393,16 +393,16 @@ func (r *runner) statusJSON() string {
 	return string(data)
 }
 
-// directoryFS adapts a directory to zerotier-go's StateFS.
-type directoryFS struct {
+// ztDirectoryFS adapts a directory to zerotier-go's StateFS.
+type ztDirectoryFS struct {
 	directory string
 }
 
-func (f directoryFS) Open(name string) (fs.File, error) {
+func (f ztDirectoryFS) Open(name string) (fs.File, error) {
 	return os.Open(filepath.Join(f.directory, filepath.FromSlash(name)))
 }
 
-func (f directoryFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
+func (f ztDirectoryFS) WriteFile(name string, data []byte, perm fs.FileMode) error {
 	path := filepath.Join(f.directory, filepath.FromSlash(name))
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -410,7 +410,7 @@ func (f directoryFS) WriteFile(name string, data []byte, perm fs.FileMode) error
 	return os.WriteFile(path, data, perm)
 }
 
-func (f directoryFS) Remove(name string) error {
+func (f ztDirectoryFS) Remove(name string) error {
 	err := os.Remove(filepath.Join(f.directory, filepath.FromSlash(name)))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

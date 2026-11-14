@@ -23,6 +23,7 @@
 | WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
 | gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
 | TUIC v5（QUIC TCP，连接复用） | `ne/Proxy/TUICDialer.swift` | 与 sing-box 互通，200MB 8.5 MB/s（sing-box 客户端同路径 7.9） |
+| ZeroTier（MPL Go 引擎 + iplink） | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | Go 桥 ad-hoc 网络拿到地址、Stop 解除读阻塞；NE/App 构建通过；真实网络端到端待验证 |
 | ShadowsocksR（origin + plain，aes-128/192/256-cfb） | `ne/Proxy/SSRDialer.swift` | 本地测试服务器 + mihomo 客户端互通，50MB 554 MB/s（回环） |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
@@ -111,7 +112,7 @@
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
-| 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + xcframework 已完成；MergedProvider 路由待接 |
+| 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
 | 11 | easytier | Rust / Go 核均 **LGPL-3.0** | 待许可决策（App Store 需商业许可/开源/独立进程/clean-room） |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
 | 10 | **删除 mihomo** | 全部替换完成后 | 未开始 |
@@ -369,15 +370,22 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   App）；mihomo 用的是 `github.com/metacubex/zerotier-go`——**纯 Go 翻译、
   MPL-2.0**。它的 `iplink` 把 ZeroTier 的 L2 虚拟以太网适配成三层 IP 包
   （ARP/NDP/邻居缓存都在里面），正好对应 tsbridge 的 `tun.Device`。
-  - `ztbridge/`：Go 桥，导出 `ZerotierStart / Stop / Status /
-    DeliverInboundPacket / ReadOutboundPacket`；`gomobile bind` 出
-    `Vendor/Zerotier.xcframework`（约 24MB）。
-  - 数据面：NE 的 `packetFlow.readPackets` → `DeliverInboundPacket`；
-    `ReadOutboundPacket` → `packetFlow.writePackets`。
-  - 已用控制器无关的 ad-hoc 网络 `ff00160050000000` 验证：节点成功拿到
-    `fcaf:...` 地址，Stop 能解除阻塞的读。
-  - **还没做**：MergedProvider 里按 ZeroTier 的 managed routes 分流、把
-    settings 里的 includedRoutes/DNS 下发、菜单/配置 UI。现在 App 仍走
+  - Go 桥在 `tsbridge/zerotier.go`，导出 `TsbridgeZerotierStart / Stop /
+    Status / DeliverInboundPacket / ReadOutboundPacket`。**不能另建一个
+    `Zerotier.xcframework`**：两个 gomobile Go 静态库会重复定义
+    `_crosscall2`、`_IncGoRef`、`__cgo_topofstack` 等 Go runtime 符号，链接直接
+    失败。所以 ZeroTier 和 Tailscale 合进同一个 `Tsbridge.framework`。
+  - 数据面：NE 的 `packetFlow.readPackets` → `TsbridgeZerotierDeliverInboundPacket`；
+    `TsbridgeZerotierReadOutboundPacket` → `packetFlow.writePackets`。
+  - 引擎 `ne/Merged/ZeroTierEngine.swift`：透传型三层引擎（和 WG 一样做双向源
+    地址改写），managed routes 启动后才到，`refreshFromStatus()` 会重新
+    `prepare` 并触发 `networkChange`；`MergedProvider.reapplySettings` 里新增
+    `dispatcher.refreshRoutes()`，否则 includedRoutes 已把网段吸进隧道、分类器
+    却还没有对应路由。
+  - 已用控制器无关的 ad-hoc 网络 `ff00160050000000` 验证 Go 桥：节点成功拿到
+    `fcaf:...` 地址，Stop 能解除阻塞的读；NE/App 构建通过。
+  - **还没做**：真实 ZeroTier 网络（需要 controller/network ID）的端到端验证、
+    状态 UI、DNS 下发。配置里 `type: zerotier` 的节点现在会走原生引擎，不再走
     mihomo 的 zerotier 出站。
 - **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**；mihomo 用的是
   `easytier-go`。闭源 App Store 基本没有合规用法（LGPL 要求可重链接/替换，
@@ -503,8 +511,7 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. ZeroTier 接入 MergedProvider（managed routes / settings / 配置 UI），
-   然后删掉 mihomo 的 zerotier 出站
+1. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 2. EasyTier 许可方案（商业许可 / 开源 / 独立进程 / clean-room）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque

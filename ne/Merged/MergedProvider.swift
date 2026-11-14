@@ -697,6 +697,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "ts":
             let handle = index == 0 ? 0 : TsbridgeNewDevice()
             return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
+        case "zt":
+            // Go 桥是单例，与 TS 不同：只允许一个 ZeroTier 网络同时运行
+            return index == 0 ? ZeroTierEngine(name: id) : nil
         default:
             // 流式代理不使用这里——它们由**一个**共享引擎承载，
             // 见 streamEngine 与 registerStreamProxies。
@@ -810,6 +813,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "sdp": return "sdp"
         case "wireguard", "wg": return "wg"
         case "tailscale", "ts": return "ts"
+        case "zerotier", "zt": return "zt"
         // 流式代理：类型名直接透传给 mihomo 的 adapter。
         // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
         // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
@@ -894,6 +898,20 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let v = fields["authKey"] { out["authKey"] = v }
             out["routes"] = list("routes")
             if let v = int("mtu") { out["mtu"] = v }
+        case "zt":
+            if let v = fields["network"] { out["network"] = v }
+            if let v = fields["identity-secret"] ?? fields["identitySecret"] {
+                out["identitySecret"] = v
+            }
+            if let v = fields["state-dir"] ?? fields["stateDir"] { out["stateDir"] = v }
+            if let v = fields["planet"] ?? fields["planetPath"] { out["planetPath"] = v }
+            out["routes"] = list("routes")
+            out["dns"] = list("dns")
+            if let v = int("mtu") { out["mtu"] = v }
+            if let v = int("primary-port") ?? int("primaryPort") { out["primaryPort"] = v }
+            if let raw = fields["tcp-fallback"] ?? fields["tcpFallback"] {
+                out["tcpFallback"] = raw.lowercased() == "true" || raw == "1"
+            }
         case "sdp":
             // SDP 的网关/令牌由登录流程维护，配置文件里通常留空；
             // 用户显式写了就用用户的。
@@ -956,6 +974,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         for engine in list {
             engine.prepare(config: configs[engine.name] ?? [:])
         }
+        // 路由也可能在运行中变化（ZeroTier 的 managed routes）
+        d.refreshRoutes()
         // 内容没变就不要重建：setTunnelNetworkSettings 会重置整条隧道的网络栈，
         // 正在传数据的其它引擎（WG）也会被打断，用户看到的就是「WG 也跟着重启」。
         // TS 登录成功会回调这里，但登录只改自己的地址/路由，不该波及别人。

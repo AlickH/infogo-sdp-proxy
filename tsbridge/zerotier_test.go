@@ -1,4 +1,4 @@
-package zerotier
+package tsbridge
 
 import (
 	"encoding/json"
@@ -10,27 +10,27 @@ import (
 func TestAdHocLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	cfg := fmt.Sprintf(`{"network":"ff00160050000000","stateDir":%q}`, dir)
-	if err := Start(cfg); err != nil {
+	if err := ZerotierStart(cfg); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	defer Stop()
+	defer ZerotierStop()
 
 	var status map[string]any
-	if err := json.Unmarshal([]byte(Status()), &status); err != nil {
-		t.Fatalf("status json: %v (%s)", err, Status())
+	if err := json.Unmarshal([]byte(ZerotierStatus()), &status); err != nil {
+		t.Fatalf("status json: %v (%s)", err, ZerotierStatus())
 	}
 	if status["running"] != true {
 		t.Fatalf("running = %v", status["running"])
 	}
 	assigned, _ := status["assigned"].([]any)
 	if len(assigned) == 0 {
-		t.Fatalf("no assigned address: %s", Status())
+		t.Fatalf("no assigned address: %s", ZerotierStatus())
 	}
-	t.Logf("status: %s", Status())
+	t.Logf("status: %s", ZerotierStatus())
 
 	reader := make(chan []byte, 1)
-	go func() { reader <- ReadOutboundPacket() }()
-	Stop()
+	go func() { reader <- ZerotierReadOutboundPacket() }()
+	ZerotierStop()
 	select {
 	case packet := <-reader:
 		if packet != nil {
@@ -42,8 +42,8 @@ func TestAdHocLifecycle(t *testing.T) {
 }
 
 func TestBadConfig(t *testing.T) {
-	if err := Start(`{"network":"nope","stateDir":"/tmp/x"}`); err == nil {
-		Stop()
+	if err := ZerotierStart(`{"network":"nope","stateDir":"/tmp/x"}`); err == nil {
+		ZerotierStop()
 		t.Fatal("expected invalid network error")
 	}
 }

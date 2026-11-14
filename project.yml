@@ -98,6 +98,8 @@ targets:
       - path: Tools/TSBridgeRuntime.swift
       # Tailscale 引擎的桥接契约（TailscaleRuntime / TSTunnelSettings / 消息路由）
       - path: ne/TailscaleRuntime.swift
+      # ZeroTier 引擎的 Swift 封装（Zerotier.xcframework + 裸 IP 包）
+      - path: ne/ZeroTierRuntime.swift
       # 合并用的一次性入口：MergedProvider + 分类器 + 三个引擎适配层
       - path: ne/Merged
       # 原生代理实现（Dialer 抽象 + 各协议 + 事件驱动转发）
@@ -130,10 +132,9 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
         HEADER_SEARCH_PATHS: ["ne", "third_party/hev/lib"]
         LIBRARY_SEARCH_PATHS: ["third_party/hev/lib"]
-        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework Zerotier"]
+        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge"]
         # 统一 Go 桥接框架（tsnet + wireguard-go 同包，共享一份 cgo 运行时）
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"
           - "Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
-          - "Vendor/Zerotier.xcframework/macos-arm64_x86_64"
         ENABLE_HARDENED_RUNTIME: "YES"

@@ -1,8 +1,9 @@
 #!/bin/bash
-# 用 gomobile 把 tsbridge/ 里的 Tailscale Go 桥接包编译成 macOS xcframework。
+# 用 gomobile 把 tsbridge/ 里的 Tailscale + ZeroTier Go 桥接包编译成 macOS xcframework。
 #
-# 产物内含 tailscale.com/tsnet 的控制面 + userspace 数据面，导出
-# TsbridgeStart / Stop / Status / Logout / LoginInteractive / Version。
+# 产物内含 tailscale.com/tsnet 与 ZeroTier Go 引擎（MPL-2.0），导出
+# Tsbridge*（Tailscale）与 TsbridgeZerotier*（ZeroTier）两组 API。
+# 不能拆成两个 framework：两个 Go 静态库会重复定义 Go runtime 符号。
 # 前置：go install golang.org/x/mobile/cmd/gomobile@latest && gomobile init
 set -euo pipefail
 cd "$(dirname "$0")/.."

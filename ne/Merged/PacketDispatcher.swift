@@ -83,6 +83,14 @@ final class PacketDispatcher {
         self.table = Self.makeTable(engines)
     }
 
+    /// 引擎的 routes 可能在运行中才确定（ZeroTier 的 managed routes 要等
+    /// 控制面下发）。重新 prepare 之后必须重建路由表，否则 includedRoutes
+    /// 已经把这些网段吸进隧道，分类器却还不知道该交给谁。
+    func refreshRoutes() {
+        lock.lock(); defer { lock.unlock() }
+        table = Self.makeTable(engines)
+    }
+
     private static func makeTable(_ engines: [TunnelEngine]) -> RouteTable {
         var entries: [(IPPrefix, Outbound)] = []
         for engine in engines {

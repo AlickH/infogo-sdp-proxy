@@ -1,5 +1,5 @@
 import Foundation
-import Zerotier
+import Tsbridge
 
 /// ZeroTier 引擎的 Swift 封装。
 ///
@@ -36,7 +36,7 @@ final class ZeroTierRuntime {
             self.lock.unlock()
 
             var error: NSError?
-            if ZerotierStart(json, &error) {
+            if TsbridgeZerotierStart(json, &error) {
                 self.lock.lock()
                 self.running = true
                 self.lock.unlock()
@@ -51,7 +51,7 @@ final class ZeroTierRuntime {
     /// 本机 → ZeroTier 的裸 IP 包。
     func deliverInboundPacket(_ packet: Data) -> Error? {
         var error: NSError?
-        if ZerotierDeliverInboundPacket(packet, &error) {
+        if TsbridgeZerotierDeliverInboundPacket(packet, &error) {
             return nil
         }
         return error ?? ZeroTierError.notRunning
@@ -59,7 +59,7 @@ final class ZeroTierRuntime {
 
     /// 运行时状态 JSON（network / assigned / routes / mtu / peers / online）。
     func statusJSON() -> Data? {
-        ZerotierStatus().data(using: .utf8)
+        TsbridgeZerotierStatus().data(using: .utf8)
     }
 
     func stop() {
@@ -67,7 +67,7 @@ final class ZeroTierRuntime {
         running = false
         lock.unlock()
         var error: NSError?
-        _ = ZerotierStop(&error)
+        _ = TsbridgeZerotierStop(&error)
     }
 
     private func startPump() {
@@ -85,7 +85,7 @@ final class ZeroTierRuntime {
                 let alive = self.running
                 self.lock.unlock()
                 if !alive { break }
-                guard let packet = ZerotierReadOutboundPacket() as Data? else { break }
+                guard let packet = TsbridgeZerotierReadOutboundPacket() as Data? else { break }
                 self.lock.lock()
                 let handler = self.packetHandler
                 self.lock.unlock()
