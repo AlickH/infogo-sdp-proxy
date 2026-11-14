@@ -9,9 +9,6 @@ import AppKit
 struct YAMLEditor: NSViewRepresentable {
     @Binding var text: String
     var isEditable: Bool = true
-    /// 顶部留给悬浮标题栏的高度：内容从这里开始，向上滚动时会从标题栏
-    /// 下面滑过（配合标题栏的半透明材质形成「滚动遮罩」）。
-    var topInset: CGFloat = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -20,14 +17,14 @@ struct YAMLEditor: NSViewRepresentable {
         guard let tv = scroll.documentView as? NSTextView else { return scroll }
 
         tv.isEditable = isEditable
-        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
+        tv.textContainerInset = NSSize(width: 4, height: 8)
         tv.isRichText = false
         tv.allowsUndo = true
         tv.font = Self.font
         tv.textColor = .labelColor
         tv.backgroundColor = .textBackgroundColor
         tv.drawsBackground = true
-        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
+        tv.textContainerInset = NSSize(width: 4, height: 8)
         // 关闭自动替换：YAML 里的引号、破折号被「智能」替换会直接写坏配置
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
@@ -39,26 +36,11 @@ struct YAMLEditor: NSViewRepresentable {
         // 行号标尺
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
-        scroll.verticalRulerView = LineNumberRuler(textView: tv, topBand: topInset)
+        scroll.verticalRulerView = LineNumberRuler(textView: tv)
         scroll.hasHorizontalRuler = false
 
         context.coordinator.textView = tv
         context.coordinator.scrollView = scroll
-
-        // 量真实几何：编辑器有没有伸到标题栏底下（决定遮罩有没有内容可模糊）
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            guard let base = SharedStore.fileURL("snapshot")?.deletingLastPathComponent().path else { return }
-            let host = scroll.superview
-            let content = scroll.window?.contentView
-            let line = "scroll=\(scroll.frame) super=\(host?.frame ?? .zero) content=\(content?.frame ?? .zero) inset=\(tv.textContainerInset) topInset=\(self.topInset)\n"
-            let path = base + "/geometry.log"
-            if let h = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
-                h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
-            } else {
-                try? line.write(toFile: path, atomically: true, encoding: .utf8)
-            }
-        }
-        context.coordinator.highlight(tv)
 
         // 滚动时行号要跟着重绘
         scroll.contentView.postsBoundsChangedNotifications = true

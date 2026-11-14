@@ -60,8 +60,7 @@ final class SnapshotTour: ObservableObject {
         running = true
         try? FileManager.default.createDirectory(atPath: Self.outDir,
                                                  withIntermediateDirectories: true)
-        SnapshotMode.on = true
-        log("开始巡览（玻璃换成纯色）")
+        log("开始巡览")
 
         // (延迟, 动作, 要截的名字)；动作与截图分开排，给 SwiftUI 一次
         // 重新布局的机会，否则截到的是上一页
@@ -98,7 +97,6 @@ final class SnapshotTour: ObservableObject {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + t) {
-            SnapshotMode.on = false
             self.running = false
             self.log("巡览完成，输出目录 \(Self.outDir)")
         }
