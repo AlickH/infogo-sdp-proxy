@@ -52,6 +52,15 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.modern = Shadowsocks2022Method(name: methodName)
     }
 
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        // 2022 的 UDP 是另一套会话/包 ID 格式，暂不接；经典 AEAD 已覆盖。
+        guard let classic, modern == nil,
+              !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        return ShadowsocksUDPTransport(server: server, port: self.port,
+                                       password: password, method: classic, queue: queue)
+    }
+
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {

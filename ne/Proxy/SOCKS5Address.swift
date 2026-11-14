@@ -1,7 +1,41 @@
+import Foundation
 import Network
 
 /// SOCKS5 地址编码（ATYP + ADDR + PORT），socks5 / trojan / anytls 共用。
 enum SOCKS5Address {
+    /// 解析 ATYP+ADDR+PORT，返回地址、端口和剩余载荷（SS/Trojan UDP 用）。
+    static func decode(_ data: Data) -> (host: String, port: UInt16, payload: Data)? {
+        let bytes = [UInt8](data)
+        guard let first = bytes.first else { return nil }
+        var offset = 1
+        let host: String
+        switch first {
+        case 0x01:
+            guard bytes.count >= 1 + 4 + 2 else { return nil }
+            host = "\(bytes[1]).\(bytes[2]).\(bytes[3]).\(bytes[4])"
+            offset = 5
+        case 0x03:
+            guard bytes.count >= 2 else { return nil }
+            let length = Int(bytes[1])
+            guard bytes.count >= 2 + length + 2 else { return nil }
+            host = String(decoding: bytes[2..<(2 + length)], as: UTF8.self)
+            offset = 2 + length
+        case 0x04:
+            guard bytes.count >= 1 + 16 + 2 else { return nil }
+            let groups = stride(from: 1, to: 17, by: 2).map {
+                String(format: "%02x%02x", bytes[$0], bytes[$0 + 1])
+            }
+            host = groups.joined(separator: ":")
+            offset = 17
+        default:
+            return nil
+        }
+        guard bytes.count >= offset + 2 else { return nil }
+        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+        offset += 2
+        return (host, port, Data(bytes[offset...]))
+    }
+
     static func encode(host: String, port: UInt16) -> [UInt8]? {
         var out: [UInt8]
         if let v4 = IPv4Address(host) {
