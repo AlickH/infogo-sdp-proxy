@@ -572,7 +572,10 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   Read 时惰性读取。v1-v3 走 shadowaead 流（v1 ChaCha20-Poly1305，v2/v3
   AES-128-GCM，salt + 长度/载荷块），同样支持；v6 的流量整形与 v1-v3 的
   http/tls obfs 不接，`SnellNew` 会明确拒绝带 obfs 的配置并回退 mihomo
-  （不做「忽略 obfs 硬连」的错误行为）。
+  （不做「忽略 obfs 硬连」的错误行为）。**v6 只接 `mode=unshaped`**：
+  复用 v4 的记录层、初始 padding=0（PSK 长度 12–255）；v6 默认的
+  PSK 派生 profile 与 unsafe-raw 回退 mihomo。本机 mihomo v1.19.34
+  `version=6, mode=unshaped` 验证 HTTP 200（PASS）。
 - `StreamProxyEngine` 对 `type=snell` 优先 `TsbridgeSnellNew`，成功不建
   mihomo 实例；dial/test/stop 接上；菜单加入 Snell（`goNative` 集合）。
 - 验证：本机 mihomo v1.19.34 Snell 服务端，`version=1/2/3/4` 四种配置下

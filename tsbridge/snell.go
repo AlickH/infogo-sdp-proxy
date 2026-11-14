@@ -35,6 +35,7 @@ type snellConfig struct {
 	Port    int
 	PSK     string
 	Version int
+	Mode    string
 }
 
 type snellProxy struct {
@@ -58,6 +59,7 @@ func SnellNew(configJSON string) (int32, error) {
 		Port:    intField(mapping, "port"),
 		PSK:     firstString(mapping, "psk", "password"),
 		Version: intField(mapping, "version"),
+		Mode:    strings.ToLower(stringField(mapping, "mode")),
 	}
 	if cfg.Server == "" || cfg.Port <= 0 || cfg.Port > 65535 {
 		return -1, fmt.Errorf("snell 服务器地址无效")
@@ -71,8 +73,11 @@ func SnellNew(configJSON string) (int32, error) {
 	if cfg.Version == 0 {
 		cfg.Version = 4
 	}
-	if cfg.Version < 1 || cfg.Version > 4 {
-		return -1, fmt.Errorf("snell 只支持 version=1..4，收到 %d", cfg.Version)
+	if cfg.Version < 1 || cfg.Version > 6 {
+		return -1, fmt.Errorf("snell 只支持 version=1..6，收到 %d", cfg.Version)
+	}
+	if cfg.Version == 6 && cfg.Mode != "unshaped" {
+		return -1, fmt.Errorf("snell v6 原生只支持 mode=unshaped，收到 %q", cfg.Mode)
 	}
 	snellMu.Lock()
 	id := snellNext
@@ -104,9 +109,12 @@ func SnellDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	}
 	var conn net.Conn
 	var err error
-	if p.cfg.Version >= 4 {
+	if p.cfg.Version == 6 {
 		conn, err = dialSnellV4(p.cfg.Server, strconv.Itoa(p.cfg.Port),
-			[]byte(p.cfg.PSK), host, uint16(port), timeout)
+			[]byte(p.cfg.PSK), host, uint16(port), timeout, 0)
+	} else if p.cfg.Version >= 4 {
+		conn, err = dialSnellV4(p.cfg.Server, strconv.Itoa(p.cfg.Port),
+			[]byte(p.cfg.PSK), host, uint16(port), timeout, 0x100)
 	} else {
 		conn, err = dialSnellLegacy(p.cfg.Server, strconv.Itoa(p.cfg.Port),
 			[]byte(p.cfg.PSK), p.cfg.Version, host, uint16(port), timeout)
@@ -150,7 +158,8 @@ type snellV4Conn struct {
 }
 
 func dialSnellV4(server, serverPort string, psk []byte,
-	host string, port uint16, timeout time.Duration) (*snellV4Conn, error) {
+	host string, port uint16, timeout time.Duration,
+	initialPadding int) (*snellV4Conn, error) {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(server, serverPort), timeout)
 	if err != nil {
 		return nil, err
@@ -169,7 +178,10 @@ func dialSnellV4(server, serverPort string, psk []byte,
 	request := []byte{1, 1, 0, byte(len(host))} // version, connect, clientID len=0, host len
 	request = append(request, host...)
 	request = append(request, byte(port>>8), byte(port))
-	padding := 0x100 + int(salt[0])
+	padding := initialPadding
+	if padding == 0x100 {
+		padding += int(salt[0])
+	}
 	if err := snellWriteFrame(conn, aead, nonce, salt, request, padding); err != nil {
 		conn.Close()
 		return nil, err

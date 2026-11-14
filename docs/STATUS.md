@@ -146,7 +146,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | HY2 端口跳跃 | `ports` + `hop-interval`（≥5，默认 30）走 udphop；VPS Linux Hysteria 22000-22010 + Go 客户端 baidu `HTTP/1.1 200` PASS |
 | SS2022 UDP | SIP022：AES-ECB 头 + BLAKE3 会话子密钥 + AEAD；本机 sing-box SS2022 + UDP echo，`pong:hello-ss2022-udp` PASS（AES 单 PSK） |
 | Snell v1–v4 | 自写 Go：v4 帧/padding + v1–v3 shadowaead；本机 mihomo Snell v1/v2/v3/v4 四种配置 Go 都拿到 HTTP 200；v4 Swift E2E PASS；engine/菜单接入 |
-| Snell 单测 | v4 帧（salt/header/padding/载荷）与 v1–v3 长度/载荷块 + zero chunk；版本 1–4 配置、非法版本/缺 psk/带 obfs 明确拒绝 |
+| Snell 单测 | v4 帧（salt/header/padding/载荷）与 v1–v3 长度/载荷块 + zero chunk；版本 1–5、v6 unshaped 配置、非法版本/缺 psk/带 obfs 明确拒绝 |
+| Snell v6 | `version=6, mode=unshaped` 复用 v4 记录层（padding=0，PSK 12–255）；本机 mihomo v6 unshaped + HTTP 目标 200 PASS；默认 shaped/unsafe-raw 回退 |
 | 许可证审计 | `docs/LICENSE-AUDIT.md` + `scripts/audit-licenses.sh`；full mihomo 119 包 / lite 0 包；strings full 44,024 / lite 0；许可证/NOTICE 齐全 |
 | lite Release App | `scripts/build-app-lite.sh`：SDP 2.9MB / SDPNE 53MB / mihomo strings 0；full Release SDPNE 84MB / 8707；`docs/SHIPPING.md` 验证清单 |
 | 路由表自检 | `scripts/run-route-table-selftest.sh`：mask/前缀、最长前缀、/0、/32、stream policy、TCP/UDP/带选项端口 23 项全过 |

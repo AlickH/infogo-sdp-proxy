@@ -6,7 +6,7 @@ import (
 )
 
 func TestSnellNewVersions(t *testing.T) {
-	for v := 1; v <= 4; v++ {
+	for v := 1; v <= 5; v++ {
 		h, err := SnellNew(`{"server":"127.0.0.1","port":443,"psk":"p","version":` +
 			string(rune('0'+v)) + `}`)
 		if err != nil {
@@ -14,8 +14,14 @@ func TestSnellNewVersions(t *testing.T) {
 		}
 		SnellClose(h)
 	}
-	if _, err := SnellNew(`{"server":"127.0.0.1","port":443,"psk":"p","version":5}`); err == nil {
-		t.Fatal("version 5 should fail")
+	if _, err := SnellNew(`{"server":"127.0.0.1","port":443,"psk":"p","version":7}`); err == nil {
+		t.Fatal("version 7 should fail")
+	}
+	if _, err := SnellNew(`{"server":"127.0.0.1","port":443,"psk":"p","version":6,"mode":"unshaped"}`); err != nil {
+		t.Fatalf("v6 unshaped should work: %v", err)
+	}
+	if _, err := SnellNew(`{"server":"127.0.0.1","port":443,"psk":"p","version":6}`); err == nil {
+		t.Fatal("v6 default should fail (unshaped only)")
 	}
 	if _, err := SnellNew(`{"server":"127.0.0.1","port":443,"version":4}`); err == nil {
 		t.Fatal("missing psk should fail")

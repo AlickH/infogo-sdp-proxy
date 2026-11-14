@@ -335,8 +335,9 @@ struct Profile: Equatable {
                     .init("server", "服务器"),
                     .init("port", "端口", hint: "443"),
                     .init("psk", "PSK", secret: true),
-                    .init("version", "版本", hint: "1–4（原生 plain）；v6/obfs 走 Go"),
-                    .init("obfs", "混淆", hint: "tls / http"),
+                    .init("version", "版本", hint: "1–6；v6 需 mode=unshaped"),
+                    .init("mode", "v6 模式", hint: "unshaped（默认/v6 shaped 走 Go）"),
+                    .init("obfs", "混淆", hint: "tls / http（原生不支持）"),
                 ]
 
             case "ssr":
