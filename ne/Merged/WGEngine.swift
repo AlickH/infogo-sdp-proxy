@@ -90,6 +90,13 @@ final class WGEngine: TunnelEngine {
         // UAPI：密钥 hex；**不能有空行**（IpcSetOperation 把空行当终止解析）；
         // endpoint 域名由 Tsbridge 的 wgResolveEndpoints 负责解析成 IP。
         var uapi = "private_key=\(privateHex)\nlisten_port=0\n"
+        // AmneziaWG 混淆参数（可选）。amneziawg-go 的 device 认这些键；
+        // 标准 WireGuard 服务端不会下发它们，没配就不写。
+        if let awg = config["amnezia"] as? [String: String] {
+            for key in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
+                if let v = awg[key], !v.isEmpty { uapi += "\(key)=\(v)\n" }
+            }
+        }
 
         // UAPI 的 peer 段：每个 peer 从 `public_key=` 开始，后跟它自己的
         // allowed_ip / endpoint / preshared_key。引擎本身支持多 peer，

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	awgdevice "github.com/metacubex/amneziawg-go/device"
 	"github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
 )
@@ -18,12 +19,12 @@ var (
 	mu sync.Mutex
 	// 按句柄索引的 wireguard-go 设备。句柄 0 = 默认实例，
 	// 保持旧的无参 API 行为不变；其它句柄对应独立节点。
-	devs    = map[int32]*device.Device{}
+	devs    = map[int32]*awgdevice.Device{}
 	version = "0.0.1"
 )
 
 // devFor 取指定句柄的设备（调用方需持有 mu）
-func devFor(handle int32) *device.Device { return devs[handle] }
+func devFor(handle int32) *awgdevice.Device { return devs[handle] }
 
 // Start 用 UAPI 配置启动 WireGuard 设备。
 //
@@ -68,8 +69,13 @@ func DeviceStart(handle int32, uapi string) error {
 	if err != nil {
 		return err
 	}
-	// workers 传 0 表示让 wireguard-go 按 CPU 数自动决定
-	newDev := device.NewDevice(d, conn.NewStdNetBind(), logger, 0)
+	// 用 amneziawg-go 的 device：它建在同一个 wireguard-go 之上，
+	// 接口完全一致，但 UAPI 多了 AmneziaWG 的混淆参数
+	// （jc / jmin / jmax / s1 / s2 / h1..h4）。不带这些参数时行为与
+	// 标准 WireGuard 相同。
+	//
+	// workers 传 0 表示按 CPU 数自动决定。
+	newDev := awgdevice.NewDevice(d, conn.NewStdNetBind(), logger, 0)
 	if err := newDev.IpcSet(uapi); err != nil {
 		newDev.Close()
 		return fmt.Errorf("wgbridge: IpcSet 失败: %w", err)

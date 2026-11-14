@@ -784,7 +784,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 运行时配置优先：它是最新的真实状态，用户不该也不需要
             // 往配置文件里抄 112 条企业网段。
             var config = Self.engineConfig(kind: kind, fields: proxy.fields,
-                                           mapLists: proxy.mapLists)
+                                           maps: proxy.maps, mapLists: proxy.mapLists)
             // 运行时配置按「kind 名」和「代理名」两个键找，取先命中的
             for key in [proxy.name, kind, proxy.type.lowercased()] {
                 if let runtime = cfg[key] as? [String: Any] {
@@ -829,6 +829,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 好写得多，而引擎要的是 `[String]`。这里按字段类型做转换，
     /// 顺带补上引擎用到的默认值。
     private static func engineConfig(kind: String, fields: [String: String],
+                                     maps: [String: [String: String]] = [:],
                                      mapLists: [String: [[String: String]]] = [:]) -> [String: Any] {
         func list(_ key: String) -> [String] {
             guard let raw = fields[key] else { return [] }
@@ -873,6 +874,11 @@ final class MergedProvider: NEPacketTunnelProvider {
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("keepalive") { out["persistentKeepalive"] = v }
+            // AmneziaWG 混淆参数：Clash 写法是
+            //   amnezia-wg-option: { jc: 5, jmin: 500, jmax: 1000, ... }
+            if let awg = maps["amnezia-wg-option"], !awg.isEmpty {
+                out["amnezia"] = awg
+            }
         case "ts":
             if let v = fields["controlURL"] { out["controlURL"] = v }
             if let v = fields["hostname"] { out["hostname"] = v }
