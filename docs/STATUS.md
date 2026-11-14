@@ -158,6 +158,9 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | lite 重新构建 | 2026-11-15 用最新代码重建：含 EasyTier UDP `isComplete` 修复、Snell v6 unshaped；framework 构建后恢复 full 348MB |
 | lite 签名/安装 | Developer ID Application（KLU8GF65GP）+ hardened runtime 签名；已安装 `/Applications/SDP.app`（53MB NE / 0 mihomo），旧版备份；公证被 App Store Connect 团队协议阻塞，待 Account Holder 接受 |
 | 路由表自检 | `scripts/run-route-table-selftest.sh`：mask/前缀、最长前缀、/0、/32、stream policy、TCP/UDP/带选项端口 23 项全过 |
+| NE 能力/签名 | **发现**：Developer ID profile 的 NE entitlement 是 `packet-tunnel-provider-systemextension`，appex 需要 `packet-tunnel-provider`；`neagent` Provider validation failed。Development 构建的 profile 正确，old app 起隧道 OK。修复需 ASC 协议生效后改 App ID 能力/profile |
+| directRoutes | `MergedProvider` 之前只消费 skipProxy，界面 directRoutes 被忽略；已修（初始+热更新都并入 excludedRoutes） |
+| lite Tailscale | lite 从 `no_tailscale,nomihomo` 改为 `nomihomo`：App features 里有 ts，lite 不能砍 Tailscale；仍无 mihomo |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |

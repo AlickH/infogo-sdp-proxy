@@ -22,6 +22,13 @@ NOTARIZE=0 ./scripts/sign-app-lite.sh
 - 证书：`Developer ID Application: Ning Huang (KLU8GF65GP)`；hardened runtime + timestamp。
 - 2026-11-15 已签名并安装到 `/Applications/SDP.app`（旧版备份在 `/Applications/SDP.app.bak-*`）；lite NE mihomo strings 0。
 - **公证/App Store API 当前被阻塞**：App Store Connect 团队协议未接受或已过期，Account Holder 需在 https://appstoreconnect.apple.com/agreements 接受；之后重跑脚本或上传。
+- **Developer ID 导出的 NE entitlement 错误**：`xcodebuild -exportArchive` 的
+  Developer ID profile 给的是 `packet-tunnel-provider-systemextension`（App ID
+  的 System Extension 能力），而 appex 是 app extension，必须是
+  `packet-tunnel-provider`；`neagent` 会报 Provider validation failed。
+  Development 签名（Xcode Run）的 profile 是对的。修复需要改 App ID 的
+  Network Extension 能力/Developer ID profile，这要 ASC API（被团队协议阻塞）
+  或 Xcode/门户手工改。当前本机回退到 Development 构建可正常起 NE。
 
 > 2026-11-15 重新构建：已包含 EasyTier 真实 UDP 修复（`isComplete`）、
 > Snell v6 unshaped、路由表自检。lite NE 53MB / mihomo strings 0；
