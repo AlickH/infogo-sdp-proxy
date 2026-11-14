@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `f94e405`（`fix(easytier): 回滚 PeerManager 握手改动，保留 UDPTransport 修复`）。
+> 截至提交 `19e4f0d`（`test(zerotier): ZeroTierEngine 的 mock transport 自检（23 项）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `f94e405` |
+| 最新提交 | `19e4f0d` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `19e4f0d` | ZeroTierEngine mock transport 自检（23 项） |
 | `f94e405` | EasyTier：保留 UDPTransport 修复，回滚不稳定的 PeerManager 握手改动 |
 | `e1e3ba2` | EasyTier 真实 UDP 探测 + 传输修复（WIP：peer 可见，session 未建立） |
 | `413a7f3` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6，8/8） |
