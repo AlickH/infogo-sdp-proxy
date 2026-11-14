@@ -155,6 +155,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 许可证审计 | `docs/LICENSE-AUDIT.md` + `scripts/audit-licenses.sh`；full mihomo 119 包 / lite 0 包；strings full 44,024 / lite 0；许可证/NOTICE 齐全 |
 | lite Release App | `scripts/build-app-lite.sh`：SDP 2.9MB / SDPNE 53MB / mihomo strings 0；full Release SDPNE 84MB / 8707；`docs/SHIPPING.md` 验证清单 |
 | lite 重新构建 | 2026-11-15 用最新代码重建：含 EasyTier UDP `isComplete` 修复、Snell v6 unshaped；framework 构建后恢复 full 348MB |
+| lite 签名/安装 | Developer ID Application（KLU8GF65GP）+ hardened runtime 签名；已安装 `/Applications/SDP.app`（53MB NE / 0 mihomo），旧版备份；公证被 App Store Connect 团队协议阻塞，待 Account Holder 接受 |
 | 路由表自检 | `scripts/run-route-table-selftest.sh`：mask/前缀、最长前缀、/0、/32、stream policy、TCP/UDP/带选项端口 23 项全过 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |

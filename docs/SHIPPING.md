@@ -10,6 +10,19 @@
 lite 脚本会临时把 `Vendor/Tsbridge.xcframework` 换成 nomihomo 版本，构建完自动恢复 full。
 产物：`build/lite/SDP.app`（未签名，2.9MB App + 53MB NE）。
 
+### 签名 / 公证 / 安装
+
+```bash
+# 完整：Developer ID 签名 -> asc 公证 -> staple -> 安装
+./scripts/sign-app-lite.sh
+# 团队协议未生效、只做本地安装：
+NOTARIZE=0 ./scripts/sign-app-lite.sh
+```
+
+- 证书：`Developer ID Application: Ning Huang (KLU8GF65GP)`；hardened runtime + timestamp。
+- 2026-11-15 已签名并安装到 `/Applications/SDP.app`（旧版备份在 `/Applications/SDP.app.bak-*`）；lite NE mihomo strings 0。
+- **公证/App Store API 当前被阻塞**：App Store Connect 团队协议未接受或已过期，Account Holder 需在 https://appstoreconnect.apple.com/agreements 接受；之后重跑脚本或上传。
+
 > 2026-11-15 重新构建：已包含 EasyTier 真实 UDP 修复（`isComplete`）、
 > Snell v6 unshaped、路由表自检。lite NE 53MB / mihomo strings 0；
 > full Release NE 84MB / 8707。
