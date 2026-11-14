@@ -114,7 +114,7 @@ final class DialerRegistry: @unchecked Sendable {
     static func catalogMismatch() -> String? {
         let listed = Set(NativeProxyTypes.all.map { $0.type })
         let real = Set(byType.keys)
-        let onlyUI = listed.subtracting(real).sorted()
+        let onlyUI = listed.subtracting(NativeProxyTypes.goNative).subtracting(real).sorted()
         // 别名（例如 socks）不必出现在菜单里：一个实现只要有一个类型
         // 在菜单中就够，多出来的别名不算不一致。
         let uncovered = implementations

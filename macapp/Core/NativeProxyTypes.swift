@@ -40,7 +40,13 @@ enum NativeProxyTypes {
               hint: "填 server / port / uuid，可选 tls / sni"),
         .init(type: "vmess", title: "VMess",
               hint: "填 server / port / uuid，cipher 默认 auto"),
+        .init(type: "hysteria2", title: "Hysteria 2",
+              hint: "QUIC：填 server / port / password；obfs=salamander 时填 obfs-password"),
     ]
+
+    /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。
+    /// 它们仍出现在菜单里，但 catalogMismatch 不能把它们当成「仅菜单」。
+    static let goNative: Set<String> = ["hysteria2"]
 
     static func entry(for type: String) -> Entry? {
         all.first { $0.type == type.lowercased() }

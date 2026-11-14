@@ -1,0 +1,305 @@
+package tsbridge
+
+// Hysteria2 原生实现。
+//
+// 用官方 apernet/hysteria 的 Go 客户端库（MIT），而不是 mihomo：
+//   - 支持 QUIC / 0-RTT / Brutal（库内）/ Salamander 混淆；
+//   - 与 Tailscale/ZeroTier 共用同一个 Go runtime；
+//   - mihomo 仍然保留给尚未迁移的协议，但 hysteria2 不再走它。
+//
+// 生命周期：Hy2New 只解析/保存配置；首次 Hy2Dial/Hy2Test 才建立 QUIC
+// 连接（认证），失败会重连一次。连接句柄复用 proxies.go 里的 conns 表，
+// 因此 Swift 侧可以直接用 TsbridgeProxyRelay 搬运数据。
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/apernet/hysteria/core/v2/client"
+	"github.com/apernet/hysteria/extras/v2/obfs"
+)
+
+type hy2Config struct {
+	Server       string
+	Port         int
+	Auth         string
+	SNI          string
+	Insecure     bool
+	ObfsPassword string
+}
+
+type hy2Proxy struct {
+	mu     sync.Mutex
+	cfg    hy2Config
+	client client.Client
+}
+
+type hy2ConnFactory struct {
+	psk []byte
+}
+
+func (f *hy2ConnFactory) New(addr net.Addr) (net.PacketConn, error) {
+	conn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(f.psk) == 0 {
+		return conn, nil
+	}
+	wrapped, err := obfs.WrapPacketConnSalamander(conn, f.psk)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return wrapped, nil
+}
+
+var (
+	hy2Mu      sync.Mutex
+	hy2Proxies = map[int32]*hy2Proxy{}
+	hy2Next    int32 = 1
+)
+
+// Hy2New 解析 hysteria2 配置并返回句柄；不会发起网络连接。
+func Hy2New(configJSON string) (int32, error) {
+	var mapping map[string]any
+	if err := json.Unmarshal([]byte(configJSON), &mapping); err != nil {
+		return -1, fmt.Errorf("配置解析失败: %w", err)
+	}
+	cfg, err := parseHy2Config(mapping)
+	if err != nil {
+		return -1, err
+	}
+
+	hy2Mu.Lock()
+	id := hy2Next
+	hy2Next++
+	hy2Proxies[id] = &hy2Proxy{cfg: cfg}
+	hy2Mu.Unlock()
+	wgLogf("[hy2] 创建 handle=%d server=%s:%d obfs=%v", id, cfg.Server, cfg.Port, cfg.ObfsPassword != "")
+	return id, nil
+}
+
+// Hy2Close 关闭句柄及其 QUIC 连接。
+func Hy2Close(handle int32) {
+	hy2Mu.Lock()
+	p := hy2Proxies[handle]
+	delete(hy2Proxies, handle)
+	hy2Mu.Unlock()
+	if p != nil {
+		p.reset()
+	}
+}
+
+// Hy2Dial 通过 hysteria2 建立到 host:port 的 TCP 连接，返回 conn 句柄。
+// 失败返回 -1（与 ProxyDial 一致，Swift 侧用返回值判断）。
+func Hy2Dial(handle int32, host string, port int32, timeoutMS int32) int32 {
+	p := lookupHy2(handle)
+	if p == nil {
+		wgLogf("[hy2] 句柄 %d 不存在", handle)
+		return -1
+	}
+	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan struct{})
+	ch := make(chan dialResult, 1)
+	go func() {
+		conn, err := p.dial(target)
+		select {
+		case ch <- dialResult{conn: conn, err: err}:
+		case <-done:
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+
+	var result dialResult
+	select {
+	case result = <-ch:
+	case <-time.After(timeout):
+		close(done)
+		wgLogf("[hy2] 连接 %s 超时", target)
+		return -1
+	}
+	close(done)
+	if result.err != nil {
+		wgLogf("[hy2] 连接 %s 失败: %v", target, result.err)
+		return -1
+	}
+
+	connMu.Lock()
+	id := connNext
+	connNext++
+	conns[id] = result.conn
+	connClosed[id] = false
+	connMu.Unlock()
+	wgLogf("[hy2] 连接 %s handle=%d conn=%d", target, handle, id)
+	return id
+}
+
+// Hy2Test 通过 hysteria2 连接目标并返回耗时（毫秒）；失败返回 -1。
+func Hy2Test(handle int32, host string, port int32, timeoutMS int32) int64 {
+	start := time.Now()
+	id := Hy2Dial(handle, host, port, timeoutMS)
+	if id < 0 {
+		return -1
+	}
+	ConnClose(id)
+	return time.Since(start).Milliseconds()
+}
+
+func lookupHy2(handle int32) *hy2Proxy {
+	hy2Mu.Lock()
+	defer hy2Mu.Unlock()
+	return hy2Proxies[handle]
+}
+
+func (p *hy2Proxy) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.client != nil {
+		_ = p.client.Close()
+		p.client = nil
+	}
+}
+
+func (p *hy2Proxy) dial(target string) (net.Conn, error) {
+	c, err := p.ensureClient()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := c.TCP(target)
+	if err != nil {
+		// 连接可能已失效（服务器重启/NAT 超时）：重连一次。
+		p.reset()
+		c, err = p.ensureClient()
+		if err != nil {
+			return nil, err
+		}
+		conn, err = c.TCP(target)
+	}
+	return conn, err
+}
+
+func (p *hy2Proxy) ensureClient() (client.Client, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.client != nil {
+		return p.client, nil
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(p.cfg.Server, strconv.Itoa(p.cfg.Port)))
+	if err != nil {
+		return nil, fmt.Errorf("服务器地址无效: %w", err)
+	}
+	cfg := &client.Config{
+		ServerAddr: addr,
+		Auth:       p.cfg.Auth,
+		TLSConfig: client.TLSConfig{
+			ServerName:         p.cfg.SNI,
+			InsecureSkipVerify: p.cfg.Insecure,
+		},
+	}
+	if p.cfg.ObfsPassword != "" {
+		cfg.ConnFactory = &hy2ConnFactory{psk: []byte(p.cfg.ObfsPassword)}
+	}
+	c, info, err := client.NewClient(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("hysteria2 连接失败: %w", err)
+	}
+	p.client = c
+	wgLogf("[hy2] 已连接 %s:%d udp=%v", p.cfg.Server, p.cfg.Port, info.UDPEnabled)
+	return c, nil
+}
+
+func parseHy2Config(m map[string]any) (hy2Config, error) {
+	cfg := hy2Config{
+		Server:       stringField(m, "server"),
+		Port:         intField(m, "port"),
+		Auth:         firstString(m, "password", "auth"),
+		SNI:          stringField(m, "sni"),
+		Insecure:     boolField(m, "skip-cert-verify", "insecure"),
+		ObfsPassword: stringField(m, "obfs-password"),
+	}
+	if cfg.Server == "" {
+		return cfg, fmt.Errorf("hysteria2 缺少 server")
+	}
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return cfg, fmt.Errorf("hysteria2 端口无效")
+	}
+	if cfg.SNI == "" {
+		cfg.SNI = cfg.Server
+	}
+	obfsType := strings.ToLower(stringField(m, "obfs"))
+	if obfsType != "" && obfsType != "salamander" {
+		return cfg, fmt.Errorf("不支持的 hysteria2 混淆: %s", obfsType)
+	}
+	if obfsType == "salamander" && cfg.ObfsPassword == "" {
+		return cfg, fmt.Errorf("hysteria2 salamander 缺少 obfs-password")
+	}
+	return cfg, nil
+}
+
+func stringField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok {
+				return strings.TrimSpace(s)
+			}
+			if v != nil {
+				return strings.TrimSpace(fmt.Sprint(v))
+			}
+		}
+	}
+	return ""
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	return stringField(m, keys...)
+}
+
+func intField(m map[string]any, key string) int {
+	v, ok := m[key]
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case string:
+		i, _ := strconv.Atoi(strings.TrimSpace(n))
+		return i
+	}
+	return 0
+}
+
+func boolField(m map[string]any, keys ...string) bool {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok {
+			continue
+		}
+		switch b := v.(type) {
+		case bool:
+			return b
+		case string:
+			return strings.EqualFold(strings.TrimSpace(b), "true") || b == "1"
+		}
+	}
+	return false
+}

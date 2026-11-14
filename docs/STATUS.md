@@ -173,7 +173,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
 | 2 | vless 的 `flow: xtls-rprx-vision` 与 REALITY 没有原生实现（走 Go） | 🟡 已决策留 Go |
 | 3 | vmess 的 `alterId > 0`（旧头）与 `aes-128-cfb`（旧加密）未实现（走 Go） | 🟡 |
-| 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
+| 4 | Hysteria2 已用官方 MIT Go 库接入 `tsbridge/hy2.go`；TCP（QUIC/Salamander）原生，UDP 待 engine | 🟢 TCP 完成 |
 | 5 | TUIC 的 UDP（Packet/datagram）与 `sni != server` 节点走 Go（TCP 已原生） | 🟡 部分原生 |
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |

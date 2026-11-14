@@ -107,7 +107,7 @@
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
-| 5 | hysteria2 | Go（Brutal / Salamander / 0-RTT 不可得） | 保持 Go |
+| 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
@@ -130,9 +130,12 @@
 
 ### HY2 / TUIC / REALITY 的决策
 
-- **Hysteria2：暂保持 Go，但结论可被 4.23 改写。** 系统 API 给不了 Brutal /
-  Salamander / 0-RTT；不过 BoringSSL + ngtcp2 能提供 QUIC/0-RTT/datagram，
-  Brutal 与 Salamander 仍要自己写。等 4.23 的 C 库 spike 落地后重新评估。
+- **Hysteria2：已改走官方 MIT Go 客户端库（`apernet/hysteria`），不再经过
+  mihomo。** `tsbridge/hy2.go` 直接调官方库，QUIC/0-RTT/Brutal 都在库里，
+  Salamander 用 `extras/obfs`；Swift 的 `StreamProxyEngine` 对
+  `hysteria2` 建 `Hy2New` 句柄、拨号走 `Hy2Dial`、延迟走 `Hy2Test`，菜单已加。
+  仍缺：UDP（当前 engine 只做 TCP）、gecko 混淆 / 端口跳跃 / 显式带宽配置
+  （这些变体暂时回退 mihomo）。C 栈（4.23）留给 REALITY/MASQUE。
 - **REALITY：暂保持 Go，但结论可被 4.23 改写。** 系统 TLS 不能自定义
   ClientHello；BoringSSL 可以（Surge 的指纹伪装就是这条）。需要自己实现
   REALITY 的握手/证书校验，是数月级工程，先等 C 库 spike。
@@ -191,12 +194,13 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 
 ### 4.8 GPL 现状
 
-`metacubex/mihomo` 是 **GPLv3**，目前静态链接进 `SDPNE.appex`。
+`metacubex/mihomo` 是 **GPLv3**，目前仍静态链接进 `SDPNE.appex`（`tsbridge/proxies.go`）。
 
-- 仅自用/内部使用：不触发
-- 公开分发二进制：整个 App 需按 GPLv3 开源
-
-迁移完成前，分发前必须先解决。
+- Hysteria2 已改走 `tsbridge/hy2.go`（官方 MIT 库），不再创建 mihomo 实例；
+- 但 snell / mieru / sudoku / shadowquic / openvpn / masque / REALITY 等
+  以及 HY2 的 gecko/端口跳跃变体仍回退 mihomo；GPL 问题仍在，迁移完成前
+  公开分发必须先解决。
+- 仅自用/内部使用：不触发；公开分发二进制：整个 App 需按 GPLv3 开源。
 
 ### 4.9 部分模块没有 LICENSE 文件
 
@@ -468,6 +472,21 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 
 ---
 
+### 4.25 Hysteria2 的接线（官方 MIT Go 库）
+
+- `tsbridge/hy2.go`：`Hy2New` 只解析/保存配置，首次 `Hy2Dial`/`Hy2Test`
+  才建 QUIC 连接（认证），失败重连一次；连接句柄复用 `proxies.go` 的
+  `conns` 表，Swift 的 `TsbridgeProxyRelay` 可直接搬运数据。
+- 支持 `password`/`auth`、`sni`、`skip-cert-verify`、`obfs=salamander` +
+  `obfs-password`；不支持的变体（gecko、端口跳跃）会让 `Hy2New` 失败并
+  回退 mihomo，避免静默降级。
+- `StreamProxyEngine.register` 对 `hysteria2` 先走 `TsbridgeHy2New`，
+  成功就不创建 mihomo 实例；`probeAll` 用 `TsbridgeHy2Test`。
+- 本地官方 hysteria 2.13.0 服务端验证：无混淆与 Salamander 两种配置下
+  `GET /generate_204` 都返回 204；框架/NE/App 构建通过。
+- 仍缺 UDP（`StreamProxyEngine` 只处理 TCP；HY2 的 UDPMessage/datagram
+  未接），以及 gecko/端口跳跃/显式带宽配置。mihomo 仍为其他协议保留。
+
 ## 五、参考实现
 
 | 协议 | 参考 | 许可 | 说明 |
@@ -479,7 +498,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 | VMess（sing 实现） | `SagerNet/sing-vmess` | 只读 | 只读行为，代码自写 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
-| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 完整客户端，好接 |
+| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP；UDP 待接） |
 | QUIC | `quic-go/quic-go` | MIT | TUIC 可基于它自写 |
 | WireGuard | `golang.zx2c4.com/wireguard` | MIT | 现状 |
 | WireGuard（含 Amnezia） | `metacubex/amneziawg-go` | MIT | 现状 |
