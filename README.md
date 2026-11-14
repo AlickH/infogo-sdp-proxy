@@ -350,6 +350,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与策略名注册表（原生协议替换 mihomo 的入口） |
 | `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
 | `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,TUIC,SSR,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（TUIC 走 `NetworkConnection<QUIC>`；SSR 目前是 origin/plain + aes-cfb；VMess 加密在 `VMessCrypto.swift`，传输层在 `TransportLayer.swift` / `WebSocket.swift` / `GRPCTransport.swift`） |
+| `ztbridge/`、`ne/ZeroTierRuntime.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包），Go 桥导出 Start/Stop/Status/DeliverInboundPacket/ReadOutboundPacket；**尚未接入 MergedProvider 的路由** |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
 | `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
 | `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |
@@ -358,6 +359,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/SDP.app`（App + SDPNE 一起签名） |
 | `scripts/notarize.sh` | ZIP → `asc` 公证 → staple → Gatekeeper 校验 |
 | `scripts/build-tsbridge.sh` | 用 gomobile 把 Tailscale daemon 编译成 `Tsbridge.xcframework` |
+| `scripts/build-ztbridge.sh` | 用 gomobile 把 ZeroTier Go 引擎（MPL-2.0）编译成 `Zerotier.xcframework` |
 | `assets/SDP-Info.plist` | App 的 Info.plist |
 | `tsbridge/bridge.go` | Go 桥接包：`tailscale.com/tsnet` → gobind 兼容的极简 API |
 | `tsbridge/packetdevice.go` | `tun.Device` 实现，注入 `tsnet.Server.Tun`，双向搬运裸 IP 包 |
@@ -402,6 +404,9 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
    ```bash
    ./scripts/build-tsbridge.sh
    # 默认产物 /tmp/Tsbridge.xcframework（约 104MB，arm64 + x86_64 静态库）
+
+   ./scripts/build-ztbridge.sh
+   # 产物 Vendor/Zerotier.xcframework（约 24MB，MPL-2.0 的 zerotier-go）
    ```
 
    `tsbridge/` 是独立 Go module，把 `tailscale.com/tsnet` 封装成 gobind 兼容的极简 API：`TsbridgeStart / Stop / Status / Logout / LoginInteractive / Version`（状态 JSON）与 `TsbridgeDeliverInboundPacket / ReadOutboundPacket`（裸 IP 包搬运）。直接 `gomobile bind tailscale.com/tsnet` 会因多返回值方法等复杂类型报错甚至 panic，所以必须走这层封装。`packetdevice.go` 实现 `tun.Device` 并注入 `tsnet.Server.Tun`。生成的头文件在 `Tsbridge.framework/Headers/Tsbridge.objc.h`。

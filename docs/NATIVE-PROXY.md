@@ -110,7 +110,9 @@
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
-| 9 | ssr / sudoku / shadowquic / zerotier / easytier / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
+| 9 | ssr / sudoku / shadowquic / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
+| 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + xcframework 已完成；MergedProvider 路由待接 |
+| 11 | easytier | Rust / Go 核均 **LGPL-3.0** | 待许可决策（App Store 需商业许可/开源/独立进程/clean-room） |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
 | 10 | **删除 mihomo** | 全部替换完成后 | 未开始 |
 
@@ -361,7 +363,29 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - `SSRStream.start` 的发送回调里必须**强持有 self**，否则 stream 在
   `start` 返回时就释放，completion 永远不回调（这个 bug 第一次跑就是超时）。
 
-### 4.22 抓协议 bug 的方法
+### 4.22 ZeroTier / EasyTier（mesh VPN，不是代理协议）
+
+- **ZeroTier**：上游是 C++（`node/` MPL-2.0，libzt 是 BSL-1.1 不能用于闭源商业
+  App）；mihomo 用的是 `github.com/metacubex/zerotier-go`——**纯 Go 翻译、
+  MPL-2.0**。它的 `iplink` 把 ZeroTier 的 L2 虚拟以太网适配成三层 IP 包
+  （ARP/NDP/邻居缓存都在里面），正好对应 tsbridge 的 `tun.Device`。
+  - `ztbridge/`：Go 桥，导出 `ZerotierStart / Stop / Status /
+    DeliverInboundPacket / ReadOutboundPacket`；`gomobile bind` 出
+    `Vendor/Zerotier.xcframework`（约 24MB）。
+  - 数据面：NE 的 `packetFlow.readPackets` → `DeliverInboundPacket`；
+    `ReadOutboundPacket` → `packetFlow.writePackets`。
+  - 已用控制器无关的 ad-hoc 网络 `ff00160050000000` 验证：节点成功拿到
+    `fcaf:...` 地址，Stop 能解除阻塞的读。
+  - **还没做**：MergedProvider 里按 ZeroTier 的 managed routes 分流、把
+    settings 里的 includedRoutes/DNS 下发、菜单/配置 UI。现在 App 仍走
+    mihomo 的 zerotier 出站。
+- **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**；mihomo 用的是
+  `easytier-go`。闭源 App Store 基本没有合规用法（LGPL 要求可重链接/替换，
+  App Store 签名不允许），只能商业/双许可、开源 App、独立 helper 或
+  clean-room 重写。技术面还有一层：它的 iOS 集成是 socket/端口转发，
+  `macos-ne` 模式才吃 raw TUN fd；不是 tsnet 那种现成的 `tun.Device`。
+
+### 4.23 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -479,10 +503,13 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-2. 长尾协议：snell / mieru / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-3. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
-4. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
+1. ZeroTier 接入 MergedProvider（managed routes / settings / 配置 UI），
+   然后删掉 mihomo 的 zerotier 出站
+2. EasyTier 许可方案（商业许可 / 开源 / 独立进程 / clean-room）
+3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
+4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
+5. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
+6. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
    现在删会直接砍掉 HY2 / REALITY / TUIC UDP / SSR auth 组合 / 长尾协议，
    违反「协议不精简」。

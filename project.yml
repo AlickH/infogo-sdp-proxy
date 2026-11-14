@@ -130,9 +130,10 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
         HEADER_SEARCH_PATHS: ["ne", "third_party/hev/lib"]
         LIBRARY_SEARCH_PATHS: ["third_party/hev/lib"]
-        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge"]
+        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework Zerotier"]
         # 统一 Go 桥接框架（tsnet + wireguard-go 同包，共享一份 cgo 运行时）
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"
           - "Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
+          - "Vendor/Zerotier.xcframework/macos-arm64_x86_64"
         ENABLE_HARDENED_RUNTIME: "YES"

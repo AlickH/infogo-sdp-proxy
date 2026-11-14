@@ -1,0 +1,9 @@
+This product includes the ZeroTier Go node engine from
+github.com/metacubex/zerotier-go (commit 13fa6f45da5f3a3753e93bebd6b32583f1b3f59d),
+licensed under the Mozilla Public License 2.0 (see zerotier-go-LICENSE).
+
+Source: https://github.com/metacubex/zerotier-go
+
+The SDP bridge in ztbridge/ is separate code and links the library unmodified.
+ZeroTier is a trademark of ZeroTier, Inc.; this product is not affiliated with
+or endorsed by ZeroTier, Inc.
