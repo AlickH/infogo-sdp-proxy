@@ -164,6 +164,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 否则这一轮重建用的是上一轮的健康结论。
             for e in self.engines { e.logStatus("periodic") }
             self.refreshRuleTable()
+            self.dispatcher?.sweepFakeIPs()
         }
         diagTimer?.resume()
 

@@ -334,6 +334,17 @@ final class PacketDispatcher {
         dnsProxy = nil
     }
 
+    /// 回收过期的假 IP 映射。由诊断定时器周期性调用——
+    /// 否则这张表只增不减，扩展长期运行会越占越多。
+    func sweepFakeIPs() {
+        let before = fakeIPPool.count
+        fakeIPPool.evictExpired()
+        let after = fakeIPPool.count
+        if before != after {
+            Diag.log("dns", "假 IP 表回收 \(before - after) 条，剩 \(after)")
+        }
+    }
+
     /// 上游 DNS 变更（界面可改）
     func setUpstreamDNS(_ list: [String]) {
         guard !list.isEmpty else { return }
@@ -794,16 +805,31 @@ final class PacketDispatcher {
     /// 去程把假 IP 换成真实 IP 才能连出去，回程就必须再换回来：
     /// 应用只认识它 DNS 拿到的那个假地址。表按真实 IP 索引，
     /// 因为回程包里只有真实 IP。
+    ///
+    /// **用独立锁**：这张表在热路径上（每个假 IP 包的去程与回程都要访问），
+    /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
     private var fakeNAT: [String: String] = [:]
+    private let fakeNATLock = NSLock()
+
+    /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
+    /// 顶到几千条；不设上限会一直增长到进程结束。
+    private static let fakeNATLimit = 8192
 
     private func noteFakeNAT(realIPs: [String], fakeIP: String) {
         guard !realIPs.isEmpty else { return }
-        lock.lock(); defer { lock.unlock() }
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        // 满了就整体清空。这条映射只用于「把回程源地址改回应用认识的
+        // 假 IP」，丢失的后果是新连接的回程被内核 RST——应用会重试，
+        // 功能可用。比起无限增长，这个代价可以接受。
+        if fakeNAT.count > Self.fakeNATLimit {
+            fakeNAT.removeAll(keepingCapacity: true)
+            Diag.log("fake", "回程 NAT 表已满，清空重建")
+        }
         for real in realIPs { fakeNAT[real] = fakeIP }
     }
 
     private func fakeNATLookup(realIP: String) -> String? {
-        lock.lock(); defer { lock.unlock() }
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         return fakeNAT[realIP]
     }
 
