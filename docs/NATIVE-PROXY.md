@@ -517,11 +517,30 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   优先走 `TsbridgeXrayNew`，成功就不建 mihomo 实例；dial/probe/stop 全部接上。
 - 本地验证：Xray 26.11.9 作 REALITY 服务端（VLESS + Vision），客户端经
   Swift `TsbridgeXrayNew/Dial` 访问 `1.1.1.1:80` 拿到 `HTTP/1.1 301`（PASS）。
-  需要 `-lresolv`（Xray 的 cgo resolver）；Tsbridge 框架约 348MB（
-  `main/distro/all`；后续可裁到只需要的 vless/reality 包）。
+  需要 `-lresolv`（Xray 的 cgo resolver）。Xray 组件已裁到最小集
+  （`app/dispatcher`、`proxyman`、`logger`、`router`、`proxy/vless/outbound`、
+  `transport/internet/{tcp,reality}`、`main/json`），不再用 `main/distro/all`；
+  框架仍约 347MB——体积主要来自 mihomo/Tailscale/Go runtime，真正减重要等
+  mihomo 移除。
 - 许可：Xray-core MPL-2.0，允许静态链接；`Vendor/Xray-core-LICENSE` +
   `NOTICE` 记录版本与源码地址。MPL 只要求 MPL 覆盖文件的源码可获取，不要求
   本 App 开源；比 mihomo GPL 干净，但 mihomo 仍为 snell 等协议保留。
+
+### 4.27 订阅覆盖快照
+
+对 App 的 provider 配置做了一次类型统计（脱敏）：
+
+| 类型 | 数量 | 原生路径 |
+|---|---|---|
+| vless | 60 | REALITY + Vision → Xray-core；非 REALITY → Swift VLESS |
+| trojan | 58 | 纯 TCP + TLS → Swift Trojan |
+| hysteria2 | 35 | Go 官方库（TCP + UDP + 带宽） |
+| anytls | 7 | Swift AnyTLS |
+| ss | 2 | Swift Shadowsocks |
+
+也就是说用户当前订阅里的**所有代理节点类型**都已走原生实现（TCP；
+trojan/ss/anytls 的 UDP 仍未接）。mihomo 仍链接在产物里，但只为
+snell/mieru/sudoku/shadowquic/openvpn/masque 等**未迁移的长尾**保留。
 
 ## 五、参考实现
 

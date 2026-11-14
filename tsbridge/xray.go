@@ -20,7 +20,6 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	_ "github.com/xtls/xray-core/main/json"
 )
 
