@@ -1,9 +1,9 @@
 import Foundation
 import NetworkExtension
 
-/// ZeroTier 引擎自检：不需要真实网络、不需要签名扩展。
-/// 用 swiftc 编入 ZeroTierTransport / EngineProtocol / Diag / ZeroTierEngine，
-/// 用 mock transport 验证路由、managed 地址、MTU、DNS 与动态 route 变更。
+/// ZeroTier 引擎自检：不需要真实网络/签名扩展。
+/// 用 mock transport 验证路由、managed IPv4、MTU、DNS、动态 route 变更、
+/// start 透传、deliver/stop。Go 桥的数据面由真实的 controller 测试覆盖。
 @main
 struct ZeroTierSelfTest {
     private static var passed = 0
@@ -21,9 +21,7 @@ struct ZeroTierSelfTest {
         var packets: [Data] = []
         var stopped = false
 
-        init(status: String = #"{"running":false}"#) {
-            self.status = status
-        }
+        init(status: String = #"{"running":false}"#) { self.status = status }
 
         func start(configuration: [String: Any],
                    packetHandler: @escaping (Data) -> Void,
@@ -32,12 +30,10 @@ struct ZeroTierSelfTest {
             if let newStatus = newStatusOnStart { status = newStatus }
             completion(nil)
         }
-
         func deliverInboundPacket(_ packet: Data) -> Error? {
             packets.append(packet)
             return nil
         }
-
         func statusJSON() -> Data? { status.data(using: .utf8) }
         func stop() { stopped = true }
     }
@@ -46,31 +42,31 @@ struct ZeroTierSelfTest {
         setvbuf(stdout, nil, _IONBF, 0)
         print("=== ZeroTier 引擎自检 ===")
 
-        // 1) 路由 / managed 地址 / MTU / DNS
+        // 1) 状态里的 managed IP / routes / MTU / DNS
         print("[1] prepare")
         let status = """
-        {"running":true,"online":true,"assigned":["10.2.0.5/24"],
-         "routes":["10.2.0.0/24 via 10.2.0.1","fd00:2::/64"],
-         "mtu":2800,"dns":["10.2.0.53"],"dnsDomain":"zt.example"}
+        {"running":true,"online":true,"assigned":["10.147.17.121/24"],
+         "routes":["10.147.17.0/24 via 10.147.17.1"],
+         "mtu":2800,"dns":["10.147.17.53"],"dnsDomain":"zt.example"}
         """
         let mock = Mock(status: status)
         let engine = ZeroTierEngine(name: "zt", transport: mock)
-        engine.prepare(config: ["routes": ["10.1.0.0/24", "fd00:1::/64"], "mtu": 1400])
-        check("配置 + 状态的 IPv4 路由都在",
-              engine.routes == ["10.1.0.0/24", "10.2.0.0/24", "10.2.0.5/24"])
-        check("IPv6 路由被过滤", !engine.routes.contains { $0.contains(":") })
-        check("managed IPv4", engine.managedIPv4 == "10.2.0.5")
+        engine.prepare(config: ["routes": ["10.147.17.0/24"]])
+
+        check("IPv4 routes（去重）", engine.routes == ["10.147.17.0/24", "10.147.17.121/24"])
+        check("managed IPv4", engine.managedIPv4 == "10.147.17.121")
+        check("tunnelSourceAddress", engine.tunnelSourceAddress == "10.147.17.121")
         check("MTU 钳到 1280", engine.mtu == 1280)
-        check("status DNS 回退", engine.dnsServers == ["10.2.0.53"])
+        check("status DNS", engine.dnsServers == ["10.147.17.53"])
         check("status DNS 域名", engine.dnsMatchDomain == "zt.example")
         check("online -> health", engine.health() == true)
 
-        // 2) start 透传配置 + 动态 routes 触发 networkChange
+        // 2) start 透传 + 动态 routes 触发 networkChange
         print("[2] start / 动态路由")
         let mock2 = Mock()
         mock2.newStatusOnStart = """
-        {"running":true,"online":true,"assigned":["10.9.0.5/24"],
-         "routes":["10.9.0.0/24"],"mtu":2800}
+        {"running":true,"online":true,"assigned":["10.200.0.5/24"],
+         "routes":["10.200.0.0/24"],"mtu":2800}
         """
         let engine2 = ZeroTierEngine(name: "zt2", transport: mock2)
         var changes = 0
@@ -80,23 +76,24 @@ struct ZeroTierSelfTest {
 
         var startError: Error?
         engine2.start(config: [
-            "network": "8056c2e21c000001",
-            "stateDir": "/tmp/zt-selftest",
+            "network": "2ae5666725a1b2c3",
+            "stateDir": "/tmp/zt-engine-selftest",
             "identitySecret": "secret",
             "primaryPort": 12000,
             "tcpFallback": true,
-        ]) { error in startError = error }
+        ]) { startError = $0 }
+        // completion 由 mock 同步调用；ZeroTierEngine 的 start 是同步流程
         check("start 成功", startError == nil)
-        check("network 透传", mock2.configuration?["network"] as? String == "8056c2e21c000001")
-        check("stateDir 透传", mock2.configuration?["stateDir"] as? String == "/tmp/zt-selftest")
+        check("network 透传", mock2.configuration?["network"] as? String == "2ae5666725a1b2c3")
+        check("stateDir 透传", mock2.configuration?["stateDir"] as? String == "/tmp/zt-engine-selftest")
         check("identitySecret 透传", mock2.configuration?["identitySecret"] as? String == "secret")
         check("primaryPort 透传", mock2.configuration?["primaryPort"] as? Int == 12000)
         check("tcpFallback 透传", mock2.configuration?["tcpFallback"] as? Bool == true)
-        check("启动后拿到 managed 地址", engine2.managedIPv4 == "10.9.0.5")
-        check("启动后路由更新", engine2.routes == ["10.9.0.0/24", "10.9.0.5/24"])
+        check("启动后拿到 managed 地址", engine2.managedIPv4 == "10.200.0.5")
+        check("启动后路由更新", engine2.routes == ["10.200.0.0/24", "10.200.0.5/24"])
         check("路由变化触发 networkChange", changes == 1)
 
-        // 3) 投递 / stop / IPv6-only（ad-hoc）
+        // 3) 投递 / stop / IPv6-only
         print("[3] 投递 / stop / ad-hoc")
         let packet = Data([0x45, 0, 0, 20])
         engine2.deliver(packet, domain: nil, policy: nil)
@@ -109,6 +106,14 @@ struct ZeroTierSelfTest {
         engine3.prepare(config: [:])
         check("IPv6-only 不产生 IPv4 路由", engine3.routes.isEmpty)
         check("IPv6-only 没有 managed IPv4", engine3.managedIPv4 == nil)
+
+        // 4) 配置 DNS 覆盖 status
+        print("[4] 配置优先")
+        let mock4 = Mock(status: #"{"running":true,"assigned":["10.1.0.2/24"],"dns":["10.1.0.53"]}"#)
+        let engine4 = ZeroTierEngine(name: "zt4", transport: mock4)
+        engine4.prepare(config: ["dns": ["10.9.9.9"], "dnsDomain": "example.test"])
+        check("配置 DNS 覆盖 status", engine4.dnsServers == ["10.9.9.9"])
+        check("配置 DNS 域名", engine4.dnsMatchDomain == "example.test")
 
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)

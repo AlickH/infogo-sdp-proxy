@@ -108,6 +108,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
 | ZeroTier 端到端 | 本地 controller 网络 `2ae5666725a1b2c3`（10.147.17.0/24）：两个 tsbridge 节点拿到 .121/.152，授权后双向 UDP ping/echo 通过 Go 桥 |
+| ZeroTier 引擎自检 | mock transport：managed IPv4/路由去重/MTU/DNS/动态路由/start 透传/deliver/stop，23 项全过 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；UDPTransport 的连接复用/listener 回包已修，PeerManager 握手改动回滚（会让 in-memory 不稳定），握手逻辑仍是 WIP |

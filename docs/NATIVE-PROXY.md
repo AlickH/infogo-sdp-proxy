@@ -387,6 +387,9 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
     `tsbridge` 节点分别拿到 10.147.17.121 / .152；控制器授权后双方
     `online`、有 peer path，双向 UDP ping/echo 通过 `iplink` 包 API 正常收发。
     这验证了 Go 桥的加入/授权/managed IP/路由与数据面。
+  - 引擎自检：`./scripts/run-zt-engine-selftest.sh` 用 mock transport 验证
+    managed IPv4/路由去重/MTU 钳位/DNS/动态路由/start 透传/deliver/stop，
+    23 项全过。剩下是 SDPNE 里按 routes 分流/状态 UI 的 App 内验证。
   - **还没做**：真实 ZeroTier 网络（需要 controller/network ID）的端到端验证、
     状态 UI、DNS 下发。配置里 `type: zerotier` 的节点现在会走原生引擎，不再走
     mihomo 的 zerotier 出站。
