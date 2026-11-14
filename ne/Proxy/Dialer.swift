@@ -89,6 +89,7 @@ final class DialerRegistry: @unchecked Sendable {
         HTTPProxyDialer.self,
         TrojanDialer.self,
         AnyTLSDialer.self,
+        ShadowsocksDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {

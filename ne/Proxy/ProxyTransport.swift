@@ -26,6 +26,19 @@ struct ProxyTLS {
 }
 
 /// 建链与握手阶段的共享工具。
+/// Network.framework 在对端正常关闭时，有时把「没有更多数据」报成
+/// `NWError.posix(ENOMSG)` 而不是 `isComplete = true`。只有 TLS 连接会稳定
+/// 给出 close_notify；明文 TCP（ss/socks5/http）上这个误报很常见。
+func isPeerClosed(_ error: Error?) -> Bool {
+    // ENODATA（96，"No message available on STREAM"）是 Network.framework 对
+    // 明文 TCP 被对端正常关闭时的常见报法；TLS 连接一般给 isComplete。
+    func closed(_ code: POSIXErrorCode) -> Bool { code == .ENODATA || code == .ENOMSG }
+    if let nw = error as? NWError, case .posix(let code) = nw { return closed(code) }
+    // Network.framework 有时直接把 POSIXError 传出来
+    if let p = error as? POSIXError { return closed(p.code) }
+    return false
+}
+
 enum ProxyTransport {
     /// 建一条到代理服务器的连接，TCP 就绪（TLS 则握手完成）后回调。
     static func connect(server: String, port: UInt16, tls: ProxyTLS?, queue: DispatchQueue,
@@ -168,6 +181,10 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
         }
         conn.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) {
             data, _, isDone, err in
+            if isPeerClosed(err) {
+                completion(data, true, nil)
+                return
+            }
             completion(data, isDone, err.map { DialerError.transport("\($0)") })
         }
     }

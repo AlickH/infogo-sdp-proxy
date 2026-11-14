@@ -26,6 +26,11 @@ var maxBytes = 1024 * 1024
 /// 拨号完成后延迟这么久再发请求（排查服务端对「头和数据分开到达」的时序敏感性）
 var delayMs = 0
 
+func fail(_ msg: String) -> Never {
+    print("FAIL \(msg)")
+    exit(1)
+}
+
 var args = Array(CommandLine.arguments.dropFirst())
 func next(_ flag: String) -> String {
     guard !args.isEmpty else { fatalError("\(flag) 缺值") }
@@ -59,16 +64,10 @@ _ = server
 
 guard DialerRegistry.shared.register(policy: "probe", type: type, config: fields),
       let dialer = DialerRegistry.shared.dialer(for: "probe") else {
-    fatalError("没有 \(type) 的原生实现")
+    fail("没有 \(type) 的原生实现（或该节点的配置暂不支持）")
 }
 
 let queue = DispatchQueue(label: "probe")
-let done = DispatchSemaphore(value: 0)
-
-func fail(_ msg: String) -> Never {
-    print("FAIL \(msg)")
-    exit(1)
-}
 
 nonisolated(unsafe) var totalBytes = 0
 nonisolated(unsafe) var headerSeen = false
