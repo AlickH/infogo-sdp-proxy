@@ -193,7 +193,6 @@ struct ProviderNodesSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader(name, onCancel: { dismiss() }, onConfirm: { dismiss() })
             Form {
                 Section {
                     if nodes.isEmpty {
@@ -240,6 +239,7 @@ struct ProviderNodesSheet: View {
             }
             .formStyle(.grouped)
         }
+        .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() })
         .frame(width: 560, height: 620)
         .onAppear(perform: load)
     }
@@ -278,8 +278,6 @@ struct ProviderEditSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader("编辑订阅「\(name)」",
-                        onCancel: { dismiss() }, onConfirm: { dismiss() })
             Form {
                 Section {
                     TextField("订阅链接", text: $url)
@@ -309,6 +307,7 @@ struct ProviderEditSheet: View {
             }
             .formStyle(.grouped)
         }
+        .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() })
         .frame(width: 560, height: 420)
         .onAppear {
             guard let p = ProfileStore.shared.profile.proxyProviders[name] else { return }

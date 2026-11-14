@@ -195,7 +195,6 @@ struct RuleEditSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader("规则", onCancel: onCancel, onConfirm: save)
 
             Form {
                 Section {

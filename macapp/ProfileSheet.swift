@@ -27,55 +27,39 @@ struct ProfileSheet: View {
 
     private var editable: Bool { entry?.editableAsText ?? true }
 
-    /// 悬浮标题栏占用的高度（含问题提示行），内容据此内缩
-    private var headerHeight: CGFloat {
-        52 + (problems.isEmpty ? 0 : 22)
-    }
 
     var body: some View {
-        // 标题栏悬浮在编辑器之上：内容向上滚动时会从它下面滑过，
-        // 配合半透明材质就是 macOS 那个「滚动遮罩」效果。
-        // 用 VStack 上下分栏的话，内容永远滑不到标题栏下面，没有这层遮罩。
-        ZStack(alignment: .top) {
-            YAMLEditor(text: $text, isEditable: editable, topInset: headerHeight)
-                .onChange(of: text) { _, _ in problems = store.validate(text) }
-
-            VStack(spacing: 0) {
-                sheetHeader(titleText, onCancel: { dismiss() }, onConfirm: { save() }) {
-                    if entry?.mode == .subscription {
-                        glassCircleButton("arrow.clockwise",
-                                          help: fetching ? "更新中…" : "更新订阅") {
-                            refresh()
-                        }
-                        .disabled(fetching)
-                    }
+        // macOS 的 sheet 没有标题栏：内容铺满，按钮交给系统放底部
+        // （`.toolbar` 在 sheet 上由系统渲染到底部）。
+        VStack(spacing: 0) {
+            if !problems.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(problems.first ?? "").lineLimit(1)
+                    Spacer()
                 }
-                .background {
-                    if SnapshotMode.on {
-                        // 出图模式：材质由窗口服务器合成，进程内渲染拿不到
-                        Color(nsColor: .windowBackgroundColor)
-                    } else {
-                        VisualEffectBackground(material: .headerView)
-                    }
-                }
-
-                if !problems.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                        Text(problems.first ?? "").lineLimit(1)
-                        Spacer()
-                    }
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 16).padding(.vertical, 4)
-                    .background {
-                        if SnapshotMode.on { Color(nsColor: .windowBackgroundColor) }
-                        else { VisualEffectBackground(material: .headerView) }
-                    }
-                }
-                Spacer(minLength: 0)
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                Divider()
             }
+
+            YAMLEditor(text: $text, isEditable: editable)
+                .onChange(of: text) { _, _ in problems = store.validate(text) }
         }
+        .sheetChrome(confirmTitle: editable ? "保存" : "完成",
+                     onCancel: { dismiss() },
+                     onConfirm: { save() },
+                     actions: {
+            if entry?.mode == .subscription {
+                Button {
+                    refresh()
+                } label: {
+                    Label(fetching ? "更新中…" : "更新订阅", systemImage: "arrow.clockwise")
+                }
+                .disabled(fetching)
+            }
+        })
         .frame(width: 780, height: 620)
         .onAppear {
             text = store.exportText(id) ?? ""

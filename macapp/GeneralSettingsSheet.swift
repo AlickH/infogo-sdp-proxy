@@ -13,7 +13,6 @@ struct GeneralSettingsSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader("通用设置", onCancel: { dismiss() }, onConfirm: { dismiss() })
 
             Form {
                 Section {
@@ -59,6 +58,7 @@ struct GeneralSettingsSheet: View {
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
         }
+        .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() })
         .frame(width: 480, height: 420)
     }
 

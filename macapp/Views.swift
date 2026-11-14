@@ -958,7 +958,6 @@ struct WGEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sheetHeader("WireGuard 配置", onCancel: onCancel, onConfirm: onSave)
             field("显示名称", $draft.name, placeholder: "列表里展示的名字")
             field("私钥", $draft.privateKey)
             HStack(spacing: 6) {
@@ -979,6 +978,7 @@ struct WGEditSheet: View {
             field("Keepalive", $draft.keepalive, placeholder: "25")
             field("MTU", $draft.mtu, placeholder: "1420")
         }
+        .sheetChrome(confirmTitle: "保存", onCancel: onCancel, onConfirm: onSave)
         .padding(16)
         .frame(width: 440)
     }
@@ -1003,7 +1003,6 @@ struct TSEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            sheetHeader("Tailscale 高级设置", onCancel: onCancel, onConfirm: onSave)
             Text("以下都是网页控制台改不了的本地项。MagicDNS 总开关、路由审批请到 tailscale.com/admin 操作；设备名在这里改会作为该设备的名称注册到 tailnet。")
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
@@ -1028,6 +1027,7 @@ struct TSEditSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
         }
+        .sheetChrome(confirmTitle: "保存", onCancel: onCancel, onConfirm: onSave)
         .frame(width: 420)
         .padding(16)
     }
@@ -1044,28 +1044,40 @@ struct TSEditSheet: View {
 }
 
 
-/// 系统材质背景。
-///
-/// `NSVisualEffectView` 是 AppKit 里工具栏/标题栏用的那个材质组件。
-/// SwiftUI 的 `.ultraThinMaterial` 在 sheet 里背后是白底，模糊出来还是白，
-/// 看起来就是实色；`.withinWindow` 模糊的是**同窗口内它背后的内容**，
-/// 所以内容滑到标题栏下面时才会真的被模糊——这才是要的遮罩效果。
-struct VisualEffectBackground: NSViewRepresentable {
-    var material: NSVisualEffectView.Material = .headerView
-    var blending: NSVisualEffectView.BlendingMode = .withinWindow
+// MARK: - Sheet 按钮布局
+//
+// macOS 的 sheet 没有标题栏，系统惯例是：内容铺满整块 sheet，按钮放底部。
+// 这里统一用 `.toolbar` 承载——在 sheet 上它由系统渲染到底部，样式、间距、
+// 回车键行为都是系统的，不用自己画。
+//
+//   取消  `.cancellationAction`（左侧）
+//   确认  `.confirmationAction`（右侧，回车触发）
+//   其它  `.primaryAction`，多个时用 `Menu` 收起来
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let v = NSVisualEffectView()
-        v.material = material
-        v.blendingMode = blending
-        v.state = .active
-        return v
-    }
-
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {
-        v.material = material
-        v.blendingMode = blending
-        v.state = .active
+extension View {
+    /// 给 sheet 内容套上系统底部按钮。不传 `onConfirm` 就只有取消。
+    ///
+    /// 用不透明返回类型 + 单一函数，不用泛型重载：带默认值的泛型形参在
+    /// 调用处推不出类型，而可选闭包又允许「返回 View 的闭包被当成 Void」
+    /// 这一隐式转换，两个重载会互相歧义。
+    func sheetChrome(confirmTitle: String = "完成",
+                     onCancel: @escaping () -> Void,
+                     onConfirm: (() -> Void)? = nil,
+                     @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
+        NavigationStack {
+            self.toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                if let onConfirm {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(confirmTitle, action: onConfirm)
+                            .keyboardShortcut(.defaultAction)
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) { actions() }
+            }
+        }
     }
 }
 

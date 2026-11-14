@@ -37,6 +37,14 @@ final class SnapshotTour: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                // 只打开编辑器、不进快照模式：用于检查真实材质
+                let editorOnly = Self.containerDir + "/editor.request"
+                if FileManager.default.fileExists(atPath: editorOnly) {
+                    try? FileManager.default.removeItem(atPath: editorOnly)
+                    self.section = .settings
+                    self.showProfileEditor = true
+                    return
+                }
                 guard FileManager.default.fileExists(atPath: Self.triggerPath) else { return }
                 try? FileManager.default.removeItem(atPath: Self.triggerPath)
                 self.run()

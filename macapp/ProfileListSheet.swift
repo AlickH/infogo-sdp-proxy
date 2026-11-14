@@ -22,19 +22,33 @@ struct ProfileListSheet: View {
     @State private var editingID: String?
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Form {
-                Section {
-                    ForEach(store.entries) { e in
-                        row(e)
-                    }
-                } footer: {
-                    Text("单击切换为当前配置。右键更多操作。")
+        Form {
+            Section {
+                ForEach(store.entries) { e in
+                    row(e)
                 }
+            } footer: {
+                Text("单击切换为当前配置。右键更多操作。")
             }
-            .formStyle(.grouped)
         }
+        .formStyle(.grouped)
+        .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() },
+                     actions: {
+            Menu {
+                Button("新建配置", systemImage: "plus") {
+                    newName = ""; showNew = true
+                }
+                Button("订阅配置", systemImage: "link") {
+                    newName = ""; newURL = ""; showSubscribe = true
+                }
+                Divider()
+                Button("导入配置", systemImage: "square.and.arrow.down") {
+                    importFile()
+                }
+            } label: {
+                Label("添加", systemImage: "plus")
+            }
+        })
         .frame(width: 560, height: 480)        .sheet(isPresented: $showRename) { renameSheet }
         .sheet(isPresented: $showNew) { newSheet }
         .sheet(isPresented: $showSubscribe) { subscribeSheet }
@@ -54,38 +68,6 @@ struct ProfileListSheet: View {
 
     /// 标题栏：左关闭 / 中标题 / 右上角一个「+」菜单。
     /// 三个入口收进菜单——摊平成一排按钮既占地方，也不像系统做法。
-    private var header: some View {
-        // 注意：必须显式写 onConfirm: nil 并用具名 trailing 参数。
-        // 用尾随闭包写法时，Swift 会把闭包绑到 onConfirm（单表达式闭包
-        // 可隐式丢弃返回值转成 Void），于是渲染出对号而不是「+」菜单。
-        sheetHeader("配置列表",
-                    onCancel: { dismiss() },
-                    onConfirm: nil,
-                    trailing: {
-                        glassCircleMenu("plus", help: "添加配置") {
-                            Button {
-                                newName = ""; showNew = true
-                            } label: {
-                                Label("新建配置", systemImage: "plus")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            Button {
-                                newName = ""; newURL = ""; showSubscribe = true
-                            } label: {
-                                Label("订阅配置", systemImage: "link")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                            Divider()
-                            Button {
-                                importFile()
-                            } label: {
-                                Label("导入配置", systemImage: "square.and.arrow.down")
-                                    .labelStyle(.titleAndIcon)
-                            }
-                        }
-                    })
-    }
-
     // MARK: - 行
 
     private func row(_ e: ProfileEntry) -> some View {
@@ -161,75 +143,72 @@ struct ProfileListSheet: View {
     // MARK: - 重命名
 
     private var renameSheet: some View {
-        VStack(spacing: 0) {
-            sheetHeader("重命名配置", onCancel: { showRename = false },
-                        onConfirm: {
-                            if let id = renaming {
-                                store.renameProfile(id, to: renameText)
-                            }
-                            showRename = false
-                        })
-            Form {
-                TextField("名称", text: $renameText)
-                    .font(.system(size: 12))
-            }
-            .formStyle(.grouped)
+        Form {
+            TextField("名称", text: $renameText)
+                .font(.system(size: 12))
         }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "保存",
+                     onCancel: { showRename = false },
+                     onConfirm: {
+                         if let id = renaming {
+                             store.renameProfile(id, to: renameText)
+                         }
+                         showRename = false
+                     })
         .frame(width: 420, height: 200)
     }
 
     // MARK: - 新建
 
     private var newSheet: some View {
-        VStack(spacing: 0) {
-            sheetHeader("新建配置", onCancel: { showNew = false },
-                        onConfirm: {
-                            let name = newName.isEmpty ? "新配置" : newName
-                            if let e = store.createProfile(name: name) {
-                                if store.switchTo(e.id) { model.applyProfileChange() }
-                                // 建完直接进编辑器：新建的配置下一步必然要写字
-                                editingID = e.id
-                            }
-                            showNew = false
-                        })
-            Form {
-                TextField("名称", text: $newName)
-                    .font(.system(size: 12))
-            }
-            .formStyle(.grouped)
+        Form {
+            TextField("名称", text: $newName)
+                .font(.system(size: 12))
         }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "创建",
+                     onCancel: { showNew = false },
+                     onConfirm: {
+                         let name = newName.isEmpty ? "新配置" : newName
+                         if let e = store.createProfile(name: name) {
+                             if store.switchTo(e.id) { model.applyProfileChange() }
+                             // 建完直接进编辑器：新建的配置下一步必然要写字
+                             editingID = e.id
+                         }
+                         showNew = false
+                     })
         .frame(width: 420, height: 200)
     }
 
     // MARK: - 订阅
 
     private var subscribeSheet: some View {
-        VStack(spacing: 0) {
-            sheetHeader("订阅配置", onCancel: { showSubscribe = false },
-                        onConfirm: {
-                            let name = newName.isEmpty ? "订阅配置" : newName
-                            if let e = store.createProfile(name: name, mode: .subscription,
-                                                           url: newURL) {
-                                if store.switchTo(e.id) { model.applyProfileChange() }
-                                // 立刻拉一次：空配置没有任何意义
-                                store.fetchSubscription(id: e.id) { _ in
-                                    DispatchQueue.main.async { model.applyProfileChange() }
-                                }
-                            }
-                            showSubscribe = false
-                        })
-            Form {
-                Section {
-                    TextField("名称", text: $newName).font(.system(size: 12))
-                    TextField("订阅链接", text: $newURL)
-                        .font(.system(size: 11, design: .monospaced))
-                } footer: {
-                    Text("订阅配置由远端维护，不能直接用文本编辑；要改动请先「创建副本」。")
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                }
+        Form {
+            Section {
+                TextField("名称", text: $newName).font(.system(size: 12))
+                TextField("订阅链接", text: $newURL)
+                    .font(.system(size: 11, design: .monospaced))
+            } footer: {
+                Text("订阅配置由远端维护，不能直接用文本编辑；要改动请先「创建副本」。")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            .formStyle(.grouped)
         }
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "创建",
+                     onCancel: { showSubscribe = false },
+                     onConfirm: {
+                         let name = newName.isEmpty ? "订阅配置" : newName
+                         if let e = store.createProfile(name: name, mode: .subscription,
+                                                        url: newURL) {
+                             if store.switchTo(e.id) { model.applyProfileChange() }
+                             // 立刻拉一次：空配置没有任何意义
+                             store.fetchSubscription(id: e.id) { _ in
+                                 DispatchQueue.main.async { model.applyProfileChange() }
+                             }
+                         }
+                         showSubscribe = false
+                     })
         .frame(width: 480, height: 260)
     }
 

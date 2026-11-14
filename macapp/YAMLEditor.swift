@@ -44,6 +44,20 @@ struct YAMLEditor: NSViewRepresentable {
 
         context.coordinator.textView = tv
         context.coordinator.scrollView = scroll
+
+        // 量真实几何：编辑器有没有伸到标题栏底下（决定遮罩有没有内容可模糊）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            guard let base = SharedStore.fileURL("snapshot")?.deletingLastPathComponent().path else { return }
+            let host = scroll.superview
+            let content = scroll.window?.contentView
+            let line = "scroll=\(scroll.frame) super=\(host?.frame ?? .zero) content=\(content?.frame ?? .zero) inset=\(tv.textContainerInset) topInset=\(self.topInset)\n"
+            let path = base + "/geometry.log"
+            if let h = try? FileHandle(forWritingTo: URL(fileURLWithPath: path)) {
+                h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+            } else {
+                try? line.write(toFile: path, atomically: true, encoding: .utf8)
+            }
+        }
         context.coordinator.highlight(tv)
 
         // 滚动时行号要跟着重绘
