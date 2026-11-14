@@ -8,14 +8,14 @@ import AppKit
 struct SettingsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @State private var showProfiles = false
+    @EnvironmentObject private var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
 
     var body: some View {
         Form {
             Section {
                 Button {
-                    showProfiles = true
+                    nav.push(.list)
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "doc.on.doc")
@@ -41,12 +41,9 @@ struct SettingsPane: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $showProfiles) {
-            ProfileListSheet(model: model)
-        }
         // 调试快照：由 SnapshotTour 打开配置列表
         .onReceive(tour.$showProfileList) { want in
-            showProfiles = want
+            if want { nav.push(.list) }
         }
     }
 

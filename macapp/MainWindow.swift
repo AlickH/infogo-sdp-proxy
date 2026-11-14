@@ -46,6 +46,7 @@ enum MainSection: String, CaseIterable, Identifiable {
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
     @State private var selection: MainSection = .overview
+    @StateObject private var nav = Navigation()
     @ObservedObject private var tour = SnapshotTour.shared
     /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
     /// 「编辑」都要能弹出同一个表单。
@@ -55,7 +56,6 @@ struct MainWindowView: View {
     @State private var showTSSheet = false
     /// 规则页的编辑面板状态提升到窗口层：工具栏按钮要能打开它
     /// 配置面板（代理详情 + 规则）
-    @State private var showProfile = false
     /// 通用设置面板（跳过代理列表）
     @State private var showGeneralSettings = false
     /// 日志页的搜索词。提到窗口层是因为 .searchable 挂在标题栏上，
@@ -79,6 +79,7 @@ struct MainWindowView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
             .listStyle(.sidebar)
         } detail: {
+            NavigationStack(path: $nav.path) {
             // 所有页面都放进同一个 ScrollView：滚动时标题栏才会呈现
             // 系统的透明/毛玻璃效果。概览页用 GeometryReader 撑到可视高度，
             // 好让开关居中、卡片贴底。
@@ -138,20 +139,25 @@ struct MainWindowView: View {
             }
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
+            .navigationDestination(for: ProfileRoute.self) { route in
+                switch route {
+                case .list:
+                    ProfileListView(model: model)
+                case .editor(let id):
+                    ProfileEditorPage(entryID: id, model: model)
+                }
+            }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
             .sheet(isPresented: $showGeneralSettings) {
                 GeneralSettingsSheet(model: model)
-            }
-            .sheet(isPresented: $showProfile) {
-                ProfileSheet(model: model)
             }
             // 调试快照：由 SnapshotTour 驱动页面切换与 sheet 开合
             .onReceive(tour.$section) { target in
                 if let target { selection = target }
             }
             .onReceive(tour.$showProfileEditor) { want in
-                if want { showProfile = true } else if showProfile { showProfile = false }
+                if want { nav.push(.editor(ProfileStore.shared.activeID)) }
             }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
@@ -164,6 +170,8 @@ struct MainWindowView: View {
                     onCancel: { showWGTextImport = false }
                 )
             }
+            }
+            .environmentObject(nav)
         }
         .frame(minWidth: 760, minHeight: 560)
     }
@@ -176,7 +184,7 @@ struct MainWindowView: View {
         case .overview:
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    showProfile = true
+                    nav.push(.editor(ProfileStore.shared.activeID))
                 } label: {
                     Label("配置", systemImage: "slider.horizontal.3")
                 }

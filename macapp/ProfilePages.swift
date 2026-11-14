@@ -1,16 +1,31 @@
 import SwiftUI
 import AppKit
 
-/// 配置列表：多份配置档案的切换与管理。
+/// 主窗口内的二级页面。
 ///
-/// 交互对齐「系统设置」：
-/// - 单击某行切换为当前配置
-/// - 右键：重命名 / 在文本模式中编辑 / 创建副本 / 导出
-/// - 右上角：新建 / 订阅 / 导入
-struct ProfileListSheet: View {
+/// 之前配置列表和编辑器都是 sheet。macOS 的 sheet 没有标题栏，按钮只能塞
+/// 到底部；而 push 进 `NavigationStack` 之后，标题、返回按钮、工具栏都由
+/// 系统窗口提供——也就是带液态玻璃的那套，不用自己画。
+enum ProfileRoute: Hashable {
+    case list
+    case editor(String)
+}
+
+/// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。
+@MainActor
+final class Navigation: ObservableObject {
+    @Published var path = NavigationPath()
+
+    func push(_ route: ProfileRoute) { path.append(route) }
+    func popToRoot() { path = NavigationPath() }
+}
+
+// MARK: - 配置列表
+
+struct ProfileListView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var nav: Navigation
 
     @State private var renaming: String?
     @State private var renameText = ""
@@ -19,7 +34,6 @@ struct ProfileListSheet: View {
     @State private var showSubscribe = false
     @State private var newName = ""
     @State private var newURL = ""
-    @State private var editingID: String?
 
     var body: some View {
         Form {
@@ -32,49 +46,34 @@ struct ProfileListSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(onCancel: { dismiss() }, onConfirm: { dismiss() },
-                     actions: {
-            Menu {
-                Button("新建配置", systemImage: "plus") {
-                    newName = ""; showNew = true
+        .navigationTitle("配置列表")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button("新建配置", systemImage: "plus") {
+                        newName = ""; showNew = true
+                    }
+                    Button("订阅配置", systemImage: "link") {
+                        newName = ""; newURL = ""; showSubscribe = true
+                    }
+                    Divider()
+                    Button("导入配置", systemImage: "square.and.arrow.down") {
+                        importFile()
+                    }
+                } label: {
+                    Label("添加", systemImage: "plus")
                 }
-                Button("订阅配置", systemImage: "link") {
-                    newName = ""; newURL = ""; showSubscribe = true
-                }
-                Divider()
-                Button("导入配置", systemImage: "square.and.arrow.down") {
-                    importFile()
-                }
-            } label: {
-                Label("添加", systemImage: "plus")
             }
-        })
-        .frame(width: 560, height: 480)        .sheet(isPresented: $showRename) { renameSheet }
+        }
+        .sheet(isPresented: $showRename) { renameSheet }
         .sheet(isPresented: $showNew) { newSheet }
         .sheet(isPresented: $showSubscribe) { subscribeSheet }
-        .sheet(item: Binding(
-            get: { editingID.map(NameBox.init) },
-            set: { editingID = $0?.name }
-        )) { box in
-            // 复用已有的配置面板：订阅配置 / 最终配置 两页 YAML
-            ProfileSheet(model: model, entryID: box.name)
-        }
     }
-
-    private struct NameBox: Identifiable {
-        let name: String
-        var id: String { name }
-    }
-
-    /// 标题栏：左关闭 / 中标题 / 右上角一个「+」菜单。
-    /// 三个入口收进菜单——摊平成一排按钮既占地方，也不像系统做法。
-    // MARK: - 行
 
     private func row(_ e: ProfileEntry) -> some View {
         Button {
-            if store.switchTo(e.id) {
-                model.applyProfileChange()
-            }
+            if store.switchTo(e.id) { model.applyProfileChange() }
+            nav.push(.editor(e.id))
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: e.id == store.activeID
@@ -93,23 +92,22 @@ struct ProfileListSheet: View {
                         .background(Color.secondary.opacity(0.12))
                         .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
             .padding(.vertical, 2)
         }
         .buttonStyle(.plain)
         .contextMenu {
-            // 用带 systemImage 的 Button 重载：Label 在 contextMenu 里
-            // 会被降级成纯文本，菜单项前面的图标会丢。
             Button("重命名", systemImage: "pencil") {
-                renaming = e.id
-                renameText = e.name
-                showRename = true
+                renaming = e.id; renameText = e.name; showRename = true
             }
-            // 订阅配置每次更新都会被远端覆盖，改了也白改，所以只能查看
+            // 订阅配置每次更新都会被远端覆盖，改了也白改
             Button(e.editableAsText ? "文本模式编辑" : "文本模式查看",
                    systemImage: e.editableAsText ? "square.and.pencil" : "eye") {
-                editingID = e.id
+                nav.push(.editor(e.id))
             }
             Button("创建副本", systemImage: "doc.on.doc") {
                 _ = store.duplicateProfile(e.id)
@@ -140,12 +138,11 @@ struct ProfileListSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    // MARK: - 重命名
+    // MARK: 小 sheet（命名/新建/订阅仍用 sheet，都是一两个字段）
 
     private var renameSheet: some View {
         Form {
-            TextField("名称", text: $renameText)
-                .font(.system(size: 12))
+            TextField("名称", text: $renameText).font(.system(size: 12))
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "保存",
@@ -159,12 +156,9 @@ struct ProfileListSheet: View {
         .frame(width: 420, height: 200)
     }
 
-    // MARK: - 新建
-
     private var newSheet: some View {
         Form {
-            TextField("名称", text: $newName)
-                .font(.system(size: 12))
+            TextField("名称", text: $newName).font(.system(size: 12))
         }
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "创建",
@@ -173,15 +167,14 @@ struct ProfileListSheet: View {
                          let name = newName.isEmpty ? "新配置" : newName
                          if let e = store.createProfile(name: name) {
                              if store.switchTo(e.id) { model.applyProfileChange() }
-                             // 建完直接进编辑器：新建的配置下一步必然要写字
-                             editingID = e.id
+                             showNew = false
+                             nav.push(.editor(e.id))
+                         } else {
+                             showNew = false
                          }
-                         showNew = false
                      })
         .frame(width: 420, height: 200)
     }
-
-    // MARK: - 订阅
 
     private var subscribeSheet: some View {
         Form {
@@ -201,18 +194,19 @@ struct ProfileListSheet: View {
                          let name = newName.isEmpty ? "订阅配置" : newName
                          if let e = store.createProfile(name: name, mode: .subscription,
                                                         url: newURL) {
-                             if store.switchTo(e.id) { model.applyProfileChange() }
-                             // 立刻拉一次：空配置没有任何意义
+                             store.switchTo(e.id)
+                             model.applyProfileChange()
+                             showSubscribe = false
+                             nav.push(.editor(e.id))
                              store.fetchSubscription(id: e.id) { _ in
                                  DispatchQueue.main.async { model.applyProfileChange() }
                              }
+                         } else {
+                             showSubscribe = false
                          }
-                         showSubscribe = false
                      })
         .frame(width: 480, height: 260)
     }
-
-    // MARK: - 导入 / 导出
 
     private func importFile() {
         let panel = NSOpenPanel()
@@ -223,7 +217,9 @@ struct ProfileListSheet: View {
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
         let name = url.deletingPathExtension().lastPathComponent
         if let e = store.importProfile(text: raw, name: name) {
-            if store.switchTo(e.id) { model.applyProfileChange() }
+            store.switchTo(e.id)
+            model.applyProfileChange()
+            nav.push(.editor(e.id))
         }
     }
 
@@ -234,5 +230,78 @@ struct ProfileListSheet: View {
         panel.allowedContentTypes = [.yaml]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - 配置编辑
+
+struct ProfileEditorPage: View {
+    let entryID: String
+    @ObservedObject var model: AppModel
+    @ObservedObject var store = ProfileStore.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var text = ""
+    @State private var problems: [String] = []
+    @State private var fetching = false
+
+    private var entry: ProfileEntry? { store.entries.first { $0.id == entryID } }
+    private var editable: Bool { entry?.editableAsText ?? true }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !problems.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(problems.first ?? "").lineLimit(1)
+                    Spacer()
+                }
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                Divider()
+            }
+            YAMLEditor(text: $text, isEditable: editable)
+                .onChange(of: text) { _, _ in problems = store.validate(text) }
+        }
+        .navigationTitle(entry?.name ?? "配置")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("保存") { save() }
+                    .disabled(!editable)
+                    .keyboardShortcut("s", modifiers: .command)
+            }
+            if entry?.mode == .subscription {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        refresh()
+                    } label: {
+                        Label(fetching ? "更新中…" : "更新订阅",
+                              systemImage: "arrow.clockwise")
+                    }
+                    .disabled(fetching)
+                }
+            }
+        }
+        .onAppear {
+            text = store.exportText(entryID) ?? ""
+            problems = store.validate(text)
+        }
+    }
+
+    private func save() {
+        guard editable else { return }
+        _ = store.replace(text: text, profileID: entryID)
+        if entryID == store.activeID { model.applyProfileChange() }
+    }
+
+    private func refresh() {
+        fetching = true
+        store.fetchSubscription(id: entryID) { _ in
+            fetching = false
+            text = store.exportText(entryID) ?? text
+            problems = store.validate(text)
+            if entryID == store.activeID { model.applyProfileChange() }
+        }
     }
 }
