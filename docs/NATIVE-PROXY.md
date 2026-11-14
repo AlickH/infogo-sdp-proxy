@@ -16,7 +16,7 @@
 | SOCKS5 原生实现（RFC1928/1929，含 TLS 变体） | `ne/Proxy/SOCKS5Dialer.swift` | 真实节点带认证 25.0 MB/s |
 | HTTP / HTTPS 代理（CONNECT + Basic） | `ne/Proxy/HTTPProxyDialer.swift` | 真实节点 25.0 / 20.8 MB/s |
 | Trojan（TLS + SHA224） | `ne/Proxy/TrojanDialer.swift` | 与 sing-box 互通，27.2 MB/s |
-| AnyTLS（单流 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s |
+| AnyTLS（多路复用 + 空闲会话复用 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s；复用后拨号 0.1ms |
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305；单用户 + EIH 多用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
@@ -210,9 +210,16 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
 - trojan 的 `network: ws / grpc` 是另一套传输封装，目前没有原生实现：`TrojanDialer.supports` 返回 false，节点继续走 Go。**不要用「直接连 TCP」糊弄**，那只会失败得更晚。
 - anytls 的密码/填充与传输无关，只有 TLS 一层，系统 TLS 够用。
 
-### 4.13 AnyTLS 的取舍
+### 4.13 AnyTLS 的会话复用
 
-当前实现**一条 TLS 只跑一条流**，不做会话复用（anytls-go / sing-anytls 会复用空闲会话）。协议完全兼容，代价是每条连接都要重新握手（多一个 RTT）。以后若连接密集再补复用。
+一条 TLS 会话现在承载多条流（sid 从 1 递增），每个节点维护一个会话池：
+
+- 新连接优先复用仍可接受流的存活会话（每会话上限 8 条并发流），
+  没有才新建 TLS。实测同一会话内连续 4 次连接：首条 73ms（握手），
+  后续 0.1–2ms；服务端日志是 1 条 TLS 连接 + 4 条流。
+- 流结束时只发 FIN、从 sid 表摘除，会话继续留着复用。
+- 空闲会话 60 秒后由 30 秒一次的清扫关闭，避免并发高峰后永久挂着一批 TLS。
+- 同时发起的多条连接会各自新建会话（与 anytls-go 一致），之后的新连接会复用。
 
 填充规则实现了官方默认 scheme（`stop=8`，前 8 个记录按规则补 waste 帧），服务器下发新规则时会更新；`padding-md5` 声明的是默认规则（与 anytls-go 的 md5 一致）。
 
@@ -434,10 +441,9 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. AnyTLS 会话复用（连接密集时减少握手 RTT）
-2. TUIC 原生（`NWProtocolQUIC`，可做但工作量大；见第三节决策）
-3. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-4. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
-5. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
+1. TUIC 原生（`NWProtocolQUIC`，可做但工作量大；见第三节决策）
+2. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+3. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
+4. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
    现在删会直接砍掉 HY2 / REALITY / TUIC / 长尾协议，违反「协议不精简」。
