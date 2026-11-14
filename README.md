@@ -347,6 +347,9 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
 | `ne/Merged/TSEngine.swift` | Tailscale 引擎：`TSBridgeRuntime(ownsFlow: false)` + `Tsbridge` framework |
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |
+| `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与策略名注册表（原生协议替换 mihomo 的入口） |
+| `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
+| `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,Shadowsocks}Dialer.swift` | 已迁移到原生的流式代理协议 |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
 | `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
 | `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |
@@ -361,6 +364,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `tsbridge/packetdevice_test.go` | 数据面契约单测（含 `-race`） |
 | `Tools/TSBridgeRuntime.swift` | 调用 `Tsbridge` framework 的 `TailscaleRuntime` 实现 |
 | `Tools/TSTunnelSelfTest.swift` | 宿主层端到端自检（40 项，无需签名/引擎/扩展上下文） |
+| `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 原生转发基准（不经 NE） |
+| `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 真实节点协议验证（不经 NE） |
 
 App 侧只通过 `sendProviderMessage` 与扩展通信，不走 HTTP；三个功能共用一条隧道，
 消息用 `<engine>:` 前缀寻址：
