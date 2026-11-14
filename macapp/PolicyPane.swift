@@ -83,13 +83,16 @@ struct PolicyPane: View {
                     Spacer()
                 }
             } else {
-                // url-test / fallback 需要探测延迟，暂未实现，
-                // 实际行为是取第一个可用成员
                 Text(group.proxies.joined(separator: " → "))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.secondary)
-                Text("（延迟探测未实现，当前取第一个可用成员）")
-                    .font(.system(size: 9)).foregroundColor(.secondary)
+                if group.type.lowercased() == "fallback" {
+                    Text("（按顺序取第一个健康的成员）")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                } else if group.type.lowercased() == "url-test" {
+                    Text("（按隧道活跃度排序；不是真实延迟——WireGuard 无法主动测 RTT）")
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                }
             }
         }
         .padding(10)

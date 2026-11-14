@@ -183,6 +183,17 @@ protocol TunnelEngine: AnyObject {
     /// 就把流量判死）。
     func health() -> Bool?
 
+    /// 引擎的「新鲜度」评分：数值越小越活跃，nil 表示判断不了。
+    ///
+    /// 用于 url-test 组的排序。**这不是真实延迟**——WireGuard 工作在
+    /// IP 层、没有拨号接口，无法主动测 RTT。这里用的是各协议自己的
+    /// 活跃信号（WG 的握手距今时间、TS 的 peer 在线数），只能回答
+    /// 「哪条隧道最近更活跃」，不能回答「哪条更快」。
+    ///
+    /// 之所以还是做：比「无条件取第一个」有信息量，且不会误导——
+    /// 界面上明确标注它排的是活跃度而非延迟。
+    func freshness() -> Double?
+
     /// 注册「引擎 → OS」的回调（只会注册一次）
     func onOutbound(_ handler: @escaping (Data) -> Void)
 
@@ -203,6 +214,7 @@ protocol TunnelEngine: AnyObject {
 
 extension TunnelEngine {
     func health() -> Bool? { nil }
+    func freshness() -> Double? { nil }
     var excludeRoutes: [String] { [] }
     var outboundTargets: [String] { [] }
     /// 默认按「透传原始包」处理：需要分类器改写源地址才算正确

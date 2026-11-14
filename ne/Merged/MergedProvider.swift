@@ -432,14 +432,28 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return nil
                 }
 
-                // select 未选过、或 url-test（需要延迟探测，尚未实现）
-                // 都取第一个能建起的成员。行为确定，日志里能看出用的是谁。
+                // url-test：按引擎的活跃度排序取最活跃的。
+                //
+                // 这不是真实延迟——WG 在 IP 层没有拨号接口，测不了 RTT。
+                // 用的是各协议自己的活跃信号，只能回答「谁最近更活跃」。
+                // 界面上明确标注了这一点，不假装它是延迟。
+                if g.type.lowercased() == "url-test" {
+                    var candidates: [(TunnelEngine, Double)] = []
+                    for member in g.proxies {
+                        guard let e = byName[member.lowercased()] else { continue }
+                        if let f = e.freshness() { candidates.append((e, f)) }
+                    }
+                    if let best = candidates.min(by: { $0.1 < $1.1 }) {
+                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」活跃度 \(Int(best.1))s")
+                        return .tunnel(best.0)
+                    }
+                }
+
+                // select 未选过时取第一个能建起的成员
                 for member in g.proxies {
                     if let e = byName[member.lowercased()] {
                         if g.type.lowercased() == "select" {
                             Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
-                        } else if g.type.lowercased() == "url-test" {
-                            Diag.log("rule", "url-test「\(g.name)」延迟探测未实现，暂用「\(member)」")
                         }
                         return .tunnel(e)
                     }
@@ -510,6 +524,14 @@ final class MergedProvider: NEPacketTunnelProvider {
                         if e.health() != false { return .tunnel(e) }
                     }
                     return nil
+                }
+                if g.type.lowercased() == "url-test" {
+                    var candidates: [(TunnelEngine, Double)] = []
+                    for member in g.proxies {
+                        guard let e = byName[member.lowercased()] else { continue }
+                        if let f = e.freshness() { candidates.append((e, f)) }
+                    }
+                    if let best = candidates.min(by: { $0.1 < $1.1 }) { return .tunnel(best.0) }
                 }
                 for member in g.proxies {
                     if let e = byName[member.lowercased()] { return .tunnel(e) }
