@@ -183,14 +183,18 @@ protocol TunnelEngine: AnyObject {
     /// 就把流量判死）。
     func health() -> Bool?
 
-    /// 主动测一次延迟（秒）。nil 表示该引擎不支持或暂时测不了。
+    /// 主动测一次延迟（秒），由引擎自己实现。
     ///
-    /// Surge 对 WireGuard 的做法（见其 WireGuard 文档的 "Native RTT
-    /// probe"）：强制触发一次握手，以第一个返回有效 WireGuard 包的
-    /// 对端为准，报告握手往返时间。Surge 自己也注明这个结果只代表
-    /// 「对端可达性 + 握手 RTT」，不代表路由/DNS/出网正常。
+    /// **为什么必须各引擎自己测**：从外部测不通——探测包会被引擎按网段
+    /// 丢弃、WireGuard 会话有效期内不重握手、对端不保证开 ICMP、终结型
+    /// 引擎在用户态重建连接、看不到应用发出的原始握手。
     ///
-    /// 我们照这个语义实现：发一个包触发握手，测握手完成耗时。
+    /// 各引擎测的量不同：
+    ///   - Tailscale：tsnet 拨号到目标地址的耗时
+    ///   - WireGuard：握手往返
+    /// 所以**只能同类型之间比较**，跨类型比「谁更快」没有意义。
+    ///
+    /// - Parameter completion: 秒；nil 表示这次测不了（不代表节点挂了）
     func probeLatency(completion: @escaping (Double?) -> Void)
 
     /// 引擎的「新鲜度」评分：数值越小越活跃，nil 表示判断不了。

@@ -82,6 +82,43 @@ func encode(st runtimeStatus) string {
 	return string(b)
 }
 
+// ProbeLatency 通过指定句柄的 tsnet 拨号，测一次往返耗时（毫秒）。
+//
+// 返回 -1 表示测不了（未启动 / 拨号失败）。
+// 测的是"从本机经 Tailscale 到目标地址建立 TCP 连接"的耗时——
+// 这是 tsnet 唯一能给出的延迟语义，与 WireGuard 的握手 RTT 不是一回事，
+// 因此调用方只应在同类型节点之间比较。
+func ProbeLatency(handle int32, address string, timeoutMS int32) int64 {
+	mu.Lock()
+	s := serverFor(handle)
+	mu.Unlock()
+	if s == nil {
+		return -1
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Dial 要求 host:port。调用方传的往往是裸 IP（peer 地址），
+	// 这里补一个常见端口——拨号只测建连耗时，端口是什么不影响结果。
+	target := address
+	if !strings.Contains(target, ":") {
+		target = target + ":80"
+	}
+
+	start := time.Now()
+	conn, err := s.Dial(ctx, "tcp", target)
+	if err != nil {
+		return -1
+	}
+	elapsed := time.Since(start)
+	_ = conn.Close()
+	return elapsed.Milliseconds()
+}
+
 // Version 返回桥接层版本，便于 Swift 侧确认 framework 已链接。
 func Version() string {
 	return "tsbridge/0.1.0 (tailscale.com v1.104.5)"

@@ -340,27 +340,27 @@ final class PacketDispatcher {
         dnsProxy = nil
     }
 
-    /// 让每个支持主动探测的引擎测一次延迟。
-    /// 由诊断定时器低频调用（探测本身要触发握手，不适合高频）。
+    /// 让每个支持探测的引擎测一次延迟。
+    ///
+    /// SDP 不参与——它是内部服务，且它自己就是「要不要走」的判定者，
+    /// 测它的延迟没有调度意义。
     func probeLatencies() {
         let list = lock.withLock { engines }
         for engine in list {
+            // SDP 跳过
+            guard engine.name.lowercased() != "sdp" else { continue }
             let healthy = engine.health()
             guard healthy != false else {
-                Diag.log("probe", "\(engine.name) 不健康，跳过")
+                Diag.log("latency", "\(engine.name) 状态不健康，跳过")
                 continue
             }
-            guard LatencyCache.shared.beginProbe(engine.name) else {
-                Diag.log("probe", "\(engine.name) 上次探测未结束，跳过")
-                continue
-            }
-            Diag.log("probe", "\(engine.name) 开始探测")
+            Diag.log("latency", "\(engine.name) 开始探测")
             engine.probeLatency { value in
-                LatencyCache.shared.finishProbe(engine.name, rtt: value)
+                LatencyStore.shared.report(engine: engine.name, rtt: value)
                 if let v = value {
-                    Diag.log("probe", "\(engine.name) 握手 RTT \(Int(v * 1000))ms")
+                    Diag.log("latency", "\(engine.name) \(Int(v * 1000))ms")
                 } else {
-                    Diag.log("probe", "\(engine.name) 不支持或未测到")
+                    Diag.log("latency", "\(engine.name) 这次测不了")
                 }
             }
         }
@@ -816,6 +816,9 @@ final class PacketDispatcher {
                             engine.deliver(outgoing, domain: hit?.domain)
                         }
                     } else {
+                        // 终结型引擎（SDP / TS）：它们收到的包不经过原始
+                        // TCP 握手——因此 RTT 只能从**回程的 SYN-ACK**
+                        // 反推不可行，这里不做登记。
                         engine.deliver(outgoing, domain: hit?.domain)
                     }
                 }

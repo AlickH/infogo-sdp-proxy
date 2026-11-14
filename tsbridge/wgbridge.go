@@ -8,6 +8,8 @@ package tsbridge
 
 import (
 	"fmt"
+	"time"
+	"strconv"
 	"log"
 	"net"
 	"strings"
@@ -112,6 +114,82 @@ func WgStatusOn(handle int32) string {
 }
 
 func WgVersion() string { return wgVersion }
+
+// WgProbeHandshake 触发一次握手并测量往返耗时（毫秒）。
+//
+// 返回 -1 表示测不了（设备未启动 / 超时内没握上手）。
+//
+// 原理：WireGuard 的握手是唯一带明确往返的协议动作。做法是
+//   1. 记下当前 last_handshake_time
+//   2. 往隧道里塞一个包——有数据待发时 wireguard-go 会发起握手
+//   3. 轮询 last_handshake_time，一变化就说明握手完成
+//
+// 局限（与 Surge 的 Native RTT probe 相同）：只代表对端可达性与
+// 握手往返，不代表路由、DNS、出网是否正常。
+//
+// 注意：会话仍在有效期内时 WireGuard **不会**重握手（约 180 秒才换
+// 密钥），此时本函数测不到新值，返回 -1。调用方应把它当作"暂时测不了"
+// 而不是"节点挂了"。
+func WgProbeHandshake(handle int32, timeoutMS int32) int64 {
+	before := wgHandshakeNano(handle)
+	if before < 0 {
+		return -1
+	}
+
+	// 塞一个包促使 wireguard-go 发起握手。包内容无关紧要——
+	// 只要有数据排队，它就会走握手流程。
+	wgKick(handle)
+
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	start := time.Now()
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		now := wgHandshakeNano(handle)
+		if now > before {
+			return time.Since(start).Milliseconds()
+		}
+	}
+	return -1
+}
+
+// wgHandshakeNano 取最近一次握手的时间戳（纳秒）。-1 表示设备不存在。
+func wgHandshakeNano(handle int32) int64 {
+	status := WgStatusOn(handle)
+	for _, line := range strings.Split(status, "\n") {
+		if !strings.HasPrefix(line, "last_handshake_time_sec=") {
+			continue
+		}
+		sec, err := strconv.ParseInt(strings.TrimPrefix(line, "last_handshake_time_sec="), 10, 64)
+		if err != nil || sec == 0 {
+			return 0
+		}
+		return sec * 1_000_000_000
+	}
+	return -1
+}
+
+// wgKick 往设备里塞一个最小包，促使它发起握手。
+func wgKick(handle int32) {
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return
+	}
+	// 0.0.0.0 目的地址的包不会被真正路由出去，但足以让
+	// wireguard-go 判定"有数据待发"从而触发握手。
+	pkt := make([]byte, 20)
+	pkt[0] = 0x45              // IPv4
+	pkt[2], pkt[3] = 0, 20     // total length
+	pkt[8] = 64                // TTL
+	pkt[9] = 1                 // ICMP
+	select {
+	case d.in <- pkt:
+	default:
+	}
+}
 
 // WgNewDevice 创建一个独立的 WireGuard 实例并返回句柄（>=1）。
 func WgNewDevice() int32 { return wgNewDevice() }

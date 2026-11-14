@@ -165,11 +165,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
             // 否则这一轮重建用的是上一轮的健康结论。
             for e in self.engines { e.logStatus("periodic") }
+            // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）。
+            // 探测本身有成本（TS 要拨号、WG 要等握手），不适合高频。
+            self.probeTick += 1
+            if self.probeTick % 15 == 0 { self.dispatcher?.probeLatencies() }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
             // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
-            self.probeTick += 1
-            if self.probeTick % 15 == 0 { self.dispatcher?.probeLatencies() }
         }
         diagTimer?.resume()
 
@@ -451,7 +453,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     var others: [(TunnelEngine, Double)] = []
                     for member in g.proxies {
                         guard let e = byName[member.lowercased()] else { continue }
-                        if let rtt = LatencyCache.shared.latency(for: e.name) {
+                        if let rtt = LatencyStore.shared.latency(for: e.name) {
                             measured.append((e, rtt))
                         } else if let f = e.freshness() {
                             others.append((e, f))
@@ -549,7 +551,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     var measured: [(TunnelEngine, Double)] = []
                     for member in g.proxies {
                         guard let e = byName[member.lowercased()] else { continue }
-                        if let rtt = LatencyCache.shared.latency(for: e.name) {
+                        if let rtt = LatencyStore.shared.latency(for: e.name) {
                             measured.append((e, rtt))
                         }
                     }

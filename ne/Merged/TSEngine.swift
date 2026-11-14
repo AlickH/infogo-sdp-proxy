@@ -127,6 +127,8 @@ final class TSEngine: TunnelEngine {
 
     /// 最近一次状态查询得到的 backendState
     private var lastBackendState: String?
+    /// 最近一次状态里的在线 peer 地址（探测时用作目标）
+    private var lastPeerIPs: [String] = []
     private let healthLock = NSLock()
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
@@ -164,14 +166,62 @@ final class TSEngine: TunnelEngine {
             return "\(ip)/\(online)/\(direct)\(relay.isEmpty ? "" : ":\(relay)")"
         }.joined(separator: " ")
         Diag.log("ts-status", "\(state) rx=\(rx) tx=\(tx) peers=\(peers.count) \(summary)")
-        healthLock.lock(); lastBackendState = state; healthLock.unlock()
+        healthLock.lock()
+        lastBackendState = state
+        // 只收在线的 peer，离线的拨过去只会超时
+        lastPeerIPs = peers.filter { ($0["online"] as? Bool) == true }
+            .compactMap { $0["ip"] as? String }
+        healthLock.unlock()
     }
 
-    /// fallback 用：backendState 为 Running 才算可用。
+    /// 主动测延迟：通过 tsnet 拨号到目标地址，测建连耗时。
+    ///
+    /// 目标取本机在 tailnet 里的一个对端地址；没有可用目标时返回 nil。
+    func probeLatency(completion: @escaping (Double?) -> Void) {
+        // 只有 backendState 为 Running 时拨号才有意义
+        guard health() == true else { completion(nil); return }
+        guard let target = probeTarget() else {
+            healthLock.lock()
+            let n = lastPeerIPs.count
+            healthLock.unlock()
+            Diag.log("latency", "TS 无可用探测目标（在线 peer \(n) 个）")
+            completion(nil); return
+        }
+
+        let h = handle
+        DispatchQueue.global(qos: .utility).async {
+            let ms = TsbridgeProbeLatency(h, target, 3000)
+            completion(ms < 0 ? nil : Double(ms) / 1000.0)
+        }
+    }
+
+    /// 探测目标：从已知 peers 里选一个在线的 100.x 地址。
+    private func probeTarget() -> String? {
+        healthLock.lock()
+        let peers = lastPeerIPs
+        healthLock.unlock()
+        return peers.first
+    }
+
+    /// backendState 为 Running 才算可用。
     /// 登录中 / 需要登录 / 已停止都不可用——那种状态下转发必然失败。
+    ///
+    /// 没有任何状态记录时**主动查一次**：lastBackendState 原本只在收到
+    /// 控制消息时更新，而扩展内部从不主动发这类消息，于是第一次调用
+    /// 永远返回 nil——探测和 fallback 都被误判成「判断不了」。
     func health() -> Bool? {
-        healthLock.lock(); defer { healthLock.unlock() }
-        guard let s = lastBackendState else { return nil }
+        healthLock.lock()
+        let known = lastBackendState
+        healthLock.unlock()
+        if let known { return known == "Running" }
+
+        // 主动查一次并缓存
+        guard let data = runtime.statusJSON() else { return nil }
+        logStatus(data)
+        healthLock.lock()
+        let s = lastBackendState
+        healthLock.unlock()
+        guard let s else { return nil }
         return s == "Running"
     }
 
