@@ -43,7 +43,7 @@ enum NativeProxyTypes {
         .init(type: "hysteria2", title: "Hysteria 2",
               hint: "QUIC：填 server / port / password；obfs=salamander 时填 obfs-password"),
         .init(type: "snell", title: "Snell",
-              hint: "填 server / port / psk；目前只支持 version=4 的 plain"),
+              hint: "填 server / port / psk；原生支持 version=1–4 的 plain"),
     ]
 
     /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。

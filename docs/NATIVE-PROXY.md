@@ -569,12 +569,13 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - `tsbridge/snell.go`：v4 的 salt/帧/ padding/Argon2id(PSK,salt,3,8,1,32)[:16]
   + AES-128-GCM；请求头 `[1][1][0][hostLen][host][port]`；首帧带 0x100–0x200
   初始 padding；客户端先发请求头，随后发数据，服务端的 salt/命令在首次
-  Read 时惰性读取。只支持 version=4 的 plain（v1-v3 的 obfs、v6 的流量
-  整形不接，遇到会回退 mihomo）。
+  Read 时惰性读取。v1-v3 走 shadowaead 流（v1 ChaCha20-Poly1305，v2/v3
+  AES-128-GCM，salt + 长度/载荷块），同样支持；v6 的流量整形与 v1-v3 的
+  http/tls obfs 不接，遇到回退 mihomo。
 - `StreamProxyEngine` 对 `type=snell` 优先 `TsbridgeSnellNew`，成功不建
   mihomo 实例；dial/test/stop 接上；菜单加入 Snell（`goNative` 集合）。
-- 验证：本机 mihomo v1.19.34 Snell v4 服务端 + HTTP 目标，Go 桥与 Swift
-  `TsbridgeSnellNew/Dial` 都拿到 `HTTP/1.0 200`（PASS）。
+- 验证：本机 mihomo v1.19.34 Snell 服务端，`version=1/2/3/4` 四种配置下
+  Go 桥都拿到 `HTTP/1.0 200`；v4 的 Swift `TsbridgeSnellNew/Dial` 也 PASS。
 - lite 构建也包含 Snell v4（自写 Go，无 GPL）。
 
 ### 4.29 订阅覆盖快照
