@@ -27,30 +27,46 @@ struct ProfileSheet: View {
 
     private var editable: Bool { entry?.editableAsText ?? true }
 
+    /// 悬浮标题栏占用的高度（含问题提示行），内容据此内缩
+    private var headerHeight: CGFloat {
+        52 + (problems.isEmpty ? 0 : 22)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader(titleText, onCancel: { dismiss() }, onConfirm: { save() }) {
-                if entry?.mode == .subscription {
-                    glassCircleButton("arrow.clockwise", help: fetching ? "更新中…" : "更新订阅") {
-                        refresh()
-                    }
-                    .disabled(fetching)
-                }
-            }
-
-            if !problems.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text(problems.first ?? "").lineLimit(1)
-                    Spacer()
-                }
-                .font(.system(size: 10))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 16).padding(.vertical, 4)
-            }
-
-            YAMLEditor(text: $text, isEditable: editable)
+        // 标题栏悬浮在编辑器之上：内容向上滚动时会从它下面滑过，
+        // 配合半透明材质就是 macOS 那个「滚动遮罩」效果。
+        // 用 VStack 上下分栏的话，内容永远滑不到标题栏下面，没有这层遮罩。
+        ZStack(alignment: .top) {
+            YAMLEditor(text: $text, isEditable: editable, topInset: headerHeight)
                 .onChange(of: text) { _, _ in problems = store.validate(text) }
+
+            VStack(spacing: 0) {
+                sheetHeader(titleText, onCancel: { dismiss() }, onConfirm: { save() }) {
+                    if entry?.mode == .subscription {
+                        glassCircleButton("arrow.clockwise",
+                                          help: fetching ? "更新中…" : "更新订阅") {
+                            refresh()
+                        }
+                        .disabled(fetching)
+                    }
+                }
+                .background(SnapshotMode.on
+                            ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
+                            : AnyShapeStyle(.ultraThinMaterial))
+
+                if !problems.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                        Text(problems.first ?? "").lineLimit(1)
+                        Spacer()
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 16).padding(.vertical, 4)
+                    .background(.ultraThinMaterial)
+                }
+                Spacer(minLength: 0)
+            }
         }
         .frame(width: 780, height: 620)
         .onAppear {

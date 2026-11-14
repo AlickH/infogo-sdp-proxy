@@ -80,8 +80,7 @@ final class SnapshotTour: ObservableObject {
         steps.append((t, { SnapshotTour.shared.showProfileEditor = true }, nil))
         t += 1.0
         steps.append((t, {}, "profile-editor"))
-        t += 0.4
-        steps.append((t, { SnapshotTour.shared.showProfileEditor = false }, nil))
+        // 结尾不关编辑器：留着手动滚动、截滚动遮罩
         t += 0.5
 
         for (delay, action, name) in steps {

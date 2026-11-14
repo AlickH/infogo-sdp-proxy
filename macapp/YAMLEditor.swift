@@ -9,6 +9,9 @@ import AppKit
 struct YAMLEditor: NSViewRepresentable {
     @Binding var text: String
     var isEditable: Bool = true
+    /// 顶部留给悬浮标题栏的高度：内容从这里开始，向上滚动时会从标题栏
+    /// 下面滑过（配合标题栏的半透明材质形成「滚动遮罩」）。
+    var topInset: CGFloat = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -17,13 +20,14 @@ struct YAMLEditor: NSViewRepresentable {
         guard let tv = scroll.documentView as? NSTextView else { return scroll }
 
         tv.isEditable = isEditable
+        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
         tv.isRichText = false
         tv.allowsUndo = true
         tv.font = Self.font
         tv.textColor = .labelColor
         tv.backgroundColor = .textBackgroundColor
         tv.drawsBackground = true
-        tv.textContainerInset = NSSize(width: 4, height: 8)
+        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
         // 关闭自动替换：YAML 里的引号、破折号被「智能」替换会直接写坏配置
         tv.isAutomaticQuoteSubstitutionEnabled = false
         tv.isAutomaticDashSubstitutionEnabled = false
@@ -35,7 +39,7 @@ struct YAMLEditor: NSViewRepresentable {
         // 行号标尺
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
-        scroll.verticalRulerView = LineNumberRuler(textView: tv)
+        scroll.verticalRulerView = LineNumberRuler(textView: tv, topBand: topInset)
         scroll.hasHorizontalRuler = false
 
         context.coordinator.textView = tv
@@ -226,9 +230,13 @@ struct YAMLEditor: NSViewRepresentable {
 /// 按文本布局逐行取行首 y 坐标；只画可见区间，长文件也不会卡。
 final class LineNumberRuler: NSRulerView {
     private weak var textView: NSTextView?
+    /// 顶部被悬浮标题栏遮住的高度：这段里不画行号，否则滚动时
+    /// 行号会从句柄栏底下透出来，看着像浮在标题行上。
+    var topBand: CGFloat = 0
 
-    init(textView: NSTextView) {
+    init(textView: NSTextView, topBand: CGFloat = 0) {
         self.textView = textView
+        self.topBand = topBand
         super.init(scrollView: textView.enclosingScrollView, orientation: .verticalRuler)
         clientView = textView
         ruleThickness = 44
@@ -246,7 +254,15 @@ final class LineNumberRuler: NSRulerView {
     /// 区域（表现为行号区的竖线伸进标题行）。这里只画我们自己的内容，
     /// 完全跳过 super。
     override func draw(_ rect: NSRect) {
+        // 必须自己裁剪：父类的绘制带裁剪，绕过 super 之后就没有了。
+        // 否则向上滚动时，可见区之外的行号会画到标尺外——表现为行号
+        // 浮到标题行上面。
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: NSRect(x: bounds.minX, y: bounds.minY + topBand,
+                                  width: bounds.width,
+                                  height: max(bounds.height - topBand, 0))).addClip()
         drawHashMarksAndLabels(in: rect)
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
@@ -282,7 +298,7 @@ final class LineNumberRuler: NSRulerView {
             let inText = NSPoint(x: 0, y: fragment.minY + tv.textContainerOrigin.y)
             let y = tv.convert(inText, to: self).y
 
-            if y >= -24 && y <= bounds.height + 24 {
+            if y >= 0 && y <= bounds.height - 10 {
                 let s = "\(line)" as NSString
                 let size = s.size(withAttributes: attrs)
                 s.draw(at: NSPoint(x: ruleThickness - size.width - 8,

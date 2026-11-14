@@ -1149,6 +1149,11 @@ func sheetHeader<Trailing: View>(_ title: String,
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+        // 用系统的 bar 材质做标题栏底色——这就是工具栏/标题栏在
+        // macOS 上的标准半透明材质，不要自己调颜色去凑。
+        // 出图模式下退化成纯色，否则进程内渲染拿不到材质，整行会消失。
+        .background(SnapshotMode.on ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
+                                    : AnyShapeStyle(.bar))
         Divider()
     }
 }
