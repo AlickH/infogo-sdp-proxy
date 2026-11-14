@@ -112,7 +112,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
 | ZeroTier 端到端 | 本地 controller 网络 `2ae5666725a1b2c3`（10.147.17.0/24）：两个 tsbridge 节点拿到 .121/.152，授权后双向 UDP ping/echo 通过 Go 桥 |
 | ZeroTier 引擎自检 | mock transport：managed IPv4/路由去重/MTU/DNS/动态路由/start 透传/deliver/stop，23 项全过 |
-| 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；探针同时链接并跑通 SHA-256、三库版本 |
+| 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
+| 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |

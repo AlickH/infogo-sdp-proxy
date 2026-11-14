@@ -369,6 +369,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/EasyTierSelfTest.swift`、`scripts/run-easytier-selftest.sh` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6） |
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/TransportLibsProbe.c`、`scripts/build-transport-libs.sh` | BoringSSL + ngtcp2 + nghttp3 + nghttp2 的 macOS arm64 静态库构建/链接探针 |
+| `scripts/package-transport-libs.sh`、`Tools/TransportLibsSwiftProbe.swift` | 把上述静态库打包成 `Vendor/SDPTransport.xcframework`（static framework），Swift `import SDPTransport` 探针 |
 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 原生转发基准（不经 NE） |
 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 真实节点协议验证（不经 NE） |
 | `Tools/Blake3Check` | BLAKE3 对官方向量的自检（ss2022 用） |
