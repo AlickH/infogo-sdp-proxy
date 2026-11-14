@@ -397,8 +397,10 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - 数据面：dispatcher 把源地址改写成内核的虚拟 IPv4；内核 `outboundPackets`
     回到 dispatcher 再还原。路由来自配置 + 启动后的 `running_info`
     （proxy CIDR / 虚拟网段）；MagicDNS 用 100.100.100.101 + zone。
-  - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、双设备互通还没
-    全部打勾；真实网络端到端要补验证后才能算完成。
+  - 自检：`./scripts/run-easytier-selftest.sh` 用 in-memory transport 起两个
+    `MeshEngine`，握手/会话建立/IPv4/IPv6 加密包转发 8 项全过。
+  - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、真实 UDP/双设备
+    互通还没全部打勾；真实网络端到端要补验证后才能算完成。
 
 ### 4.23 抓协议 bug 的方法
 
