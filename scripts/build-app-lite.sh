@@ -20,7 +20,7 @@ trap cleanup EXIT
 
 echo "== 构建 lite Tsbridge framework"
 GOPROXY="${GOPROXY:-https://goproxy.cn,direct}" \
-TSBRIDGE_TAGS="no_tailscale,nomihomo" \
+TSBRIDGE_TAGS="nomihomo" \
 TSBRIDGE_XCFWK="$LITE" \
     "$ROOT/scripts/build-tsbridge.sh"
 

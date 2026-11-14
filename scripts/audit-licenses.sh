@@ -7,7 +7,7 @@ fail=0
 cd tsbridge
 export GOFLAGS=-mod=mod GOSUMDB=off
 full=$(go list -deps ./... 2>/dev/null | grep -c "metacubex/mihomo" || true)
-lite=$(go list -deps -tags "no_tailscale nomihomo" ./... 2>/dev/null | grep -c "metacubex/mihomo" || true)
+lite=$(go list -deps -tags "nomihomo" ./... 2>/dev/null | grep -c "metacubex/mihomo" || true)
 echo "full 构建的 mihomo 包数: $full"
 echo "lite 构建的 mihomo 包数: $lite"
 if [ "$lite" -ne 0 ]; then echo "FAIL lite 仍包含 mihomo"; fail=1; fi

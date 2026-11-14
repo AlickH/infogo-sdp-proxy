@@ -125,12 +125,18 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 网卡。这既是功能（访问本地设备、内网服务），也是**兜底安全阀**：
         // 万一规则都没命中，用户至少能靠它保住关键连通性。
         let skipProxy = (cfg["skipProxy"] as? [String]) ?? []
+        // 「直连路由」和 skip-proxy 一样，必须进 excludedRoutes 才能走物理网卡。
+        // 之前只读了 skipProxy，界面上的 directRoutes 实际被 NE 忽略了。
+        let directRoutes = (cfg["directRoutes"] as? [String]) ?? []
         var extraExcludes = Self.resolveExcludes(for: engineList)
-        for cidr in skipProxy where !extraExcludes.contains(cidr) {
+        for cidr in skipProxy + directRoutes where !extraExcludes.contains(cidr) {
             extraExcludes.append(cidr)
         }
         if !skipProxy.isEmpty {
             Diag.log("merged", "skip-proxy " + skipProxy.joined(separator: " "))
+        }
+        if !directRoutes.isEmpty {
+            Diag.log("merged", "直连路由 " + directRoutes.joined(separator: " "))
         }
         Diag.log("merged", "外联排除 " + (extraExcludes.isEmpty ? "无" : extraExcludes.joined(separator: " ")))
 
@@ -350,7 +356,8 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         // 重算外联排除与网络设置
         var excludes = Self.resolveExcludes(for: next)
-        for cidr in ((cfg["skipProxy"] as? [String]) ?? []) where !excludes.contains(cidr) {
+        let directRoutes = (cfg["directRoutes"] as? [String]) ?? []
+        for cidr in ((cfg["skipProxy"] as? [String]) ?? []) + directRoutes where !excludes.contains(cidr) {
             excludes.append(cidr)
         }
         d.setExtraExcludes(excludes)

@@ -21,7 +21,7 @@ trap cleanup EXIT
 
 echo "== 1/4 构建 lite framework 并临时替换"
 GOPROXY="${GOPROXY:-https://goproxy.cn,direct}" \
-TSBRIDGE_TAGS="no_tailscale,nomihomo" \
+TSBRIDGE_TAGS="nomihomo" \
 TSBRIDGE_XCFWK="$LITE" "$ROOT/scripts/build-tsbridge.sh" >/dev/null
 mv "$FULL" "$BACKUP_FWK"
 cp -R "$LITE" "$FULL"
