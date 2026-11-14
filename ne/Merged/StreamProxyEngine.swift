@@ -104,6 +104,13 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.lock()
         proxyHandles[policy] = handle
         handleLock.unlock()
+
+        // 同时登记原生实现（若有）。两条路径并存：拨号优先原生，
+        // 延迟探测等仍走 Go，互不影响；某个协议没有原生实现时行为不变。
+        if DialerRegistry.shared.register(policy: policy, type: type,
+                                          config: config, maps: maps) {
+            Diag.log("proxy", "上游 \(policy) 有原生实现，拨号走 Swift")
+        }
         Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
         return true
     }
@@ -379,6 +386,10 @@ final class StreamProxyEngine: TunnelEngine {
 
     private func DiagLog(_ s: String) { Diag.log("proxy", "\(name) \(s)") }
 
+    /// 原生转发的串行队列。所有 fd 事件与 NWConnection 回调都在这里，
+    /// 不额外占线程（事件驱动），也不会和 hev 的线程抢资源。
+    static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
+
     // MARK: - 接收 hev 交出的 SOCKS5 连接
 
     private func acceptLoop(port: UInt16) {
@@ -459,6 +470,33 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
         DiagLog("上游「\(h?.policy ?? "?")」→ \(target):\(port)")
+
+        // 原生实现优先：不经过 Go 的拨号与转发，整条连接都在 Swift 里。
+        if let native = DialerRegistry.shared.dialer(for: h?.policy) {
+            let engineName = name
+            let log: @Sendable (String) -> Void = { m in
+                Diag.log("proxy", "\(engineName) \(m)")
+            }
+            native.connect(host: target, port: port, queue: Self.relayQueue) { result in
+                switch result {
+                case .success(let conn):
+                    _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    // dup 一份交给转发：本函数的 defer 会关原始 fd，
+                    // dup 出来的这个让 socket 继续存活。
+                    let relayFD = dup(client)
+                    guard relayFD >= 0 else { conn.cancel(); return }
+                    let relay = NativeRelay(fd: relayFD, conn: conn,
+                                            queue: Self.relayQueue)
+                    NativeRelay.retain(relay)
+                    relay.start()
+                case .failure(let e):
+                    log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
+                    _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                }
+            }
+            return
+        }
+
         let connHandle = TsbridgeProxyDial(upstream, target, Int32(port), 8000)
         guard connHandle > 0 else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)

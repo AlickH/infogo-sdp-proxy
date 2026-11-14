@@ -100,6 +100,8 @@ targets:
       - path: ne/TailscaleRuntime.swift
       # 合并用的一次性入口：MergedProvider + 分类器 + 三个引擎适配层
       - path: ne/Merged
+      # 原生代理实现（Dialer 抽象 + 各协议 + 事件驱动转发）
+      - path: ne/Proxy
       - path: ne/Resources
         buildPhase: resources
       - path: macapp/Core/Profile.swift
