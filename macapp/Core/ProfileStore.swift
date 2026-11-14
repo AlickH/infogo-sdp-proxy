@@ -15,6 +15,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 当前档案
     @Published private(set) var profile = Profile()
+    /// 展开订阅后的配置：proxies 含订阅节点，策略组的 use 已展开成成员。
+    ///
+    /// UI 显示与规则里的策略选择都必须用它——原始 profile 的组是空的
+    /// （成员在 proxy-providers 里），选不到、也显示不出来。
+    @Published private(set) var effective = Profile()
     /// 原始 YAML 文本（界面文本框直接编辑它）
     @Published private(set) var text = ""
 
@@ -59,6 +64,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             text = raw
             profile = ProfileYAML.parse(raw)
+            rebuildEffective()
         } else {
             // 首次运行：写入默认档案。默认内容只是「能跑通」的最小集，
             // 不预置任何企业内网规则——那些属于用户数据。
@@ -66,6 +72,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             let s = ProfileYAML.serialize(defaults)
             text = s
             profile = defaults
+            rebuildEffective()
             persist(s)
         }
         // 诊断：把这个结果写进容器日志，方便确认 load 到底跑没跑
@@ -91,8 +98,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     ///
     /// 引擎构建与节点列表展示都应该用这个，而不是原始 profile——否则
     /// 订阅里的节点完全看不到，指向它们的规则会因空组而失效。
-    func effectiveProfile() -> Profile {
-        profile.expanded { _, url in
+    func effectiveProfile() -> Profile { effective }
+
+    /// 重算展开视图。配置变更或订阅刷新后调用。
+    private func rebuildEffective() {
+        effective = profile.expanded { _, url in
             ProxyProviderLoader.cached(url: url)
         }
     }
@@ -124,6 +134,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             guard refreshedProviders > 0 || refreshedSets > 0 else { return }
             NSLog("[provider] %@", "已刷新 \(refreshedProviders) 个订阅源、\(refreshedSets) 个规则集")
             DispatchQueue.main.async {
+                self.rebuildEffective()
                 NotificationCenter.default.post(name: .providerRefreshed, object: nil)
             }
         }
@@ -175,6 +186,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock()
         text = newText
         profile = parsed
+        rebuildEffective()
         persist(newText)
         lock.unlock()
         return !parsed.rules.isEmpty

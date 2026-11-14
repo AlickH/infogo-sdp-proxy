@@ -488,11 +488,17 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     ///
     /// 取 profile.proxies 而不是旧 nodes——后者是与配置文件并行的另一套
     /// 定义，两边不同步时规则会引用到不存在的名字。
+    /// 规则里能引用的策略名。
+    ///
+    /// 顺序：DIRECT / REJECT → 策略组 → 代理。
+    /// **策略组必须在内**：真实配置的分流几乎都指向组（PROXY / 自动 / US），
+    /// 只列代理的话用户在规则里根本选不到组。
+    /// 用展开后的配置：订阅节点与组员在原始 profile 里是空的。
     var outboundChoices: [String] {
+        let p = ProfileStore.shared.effectiveProfile()
         var list = ["DIRECT", "REJECT"]
-        for p in ProfileStore.shared.profile.proxies {
-            list.append(p.name)
-        }
+        list.append(contentsOf: p.proxyGroups.map(\.name))
+        list.append(contentsOf: p.proxies.map(\.name))
         return list
     }
 

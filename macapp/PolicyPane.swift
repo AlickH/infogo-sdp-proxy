@@ -15,10 +15,10 @@ struct PolicyPane: View {
         VStack(alignment: .leading, spacing: 14) {
             header
 
-            if store.profile.proxyGroups.isEmpty {
+            if store.effective.proxyGroups.isEmpty {
                 emptyState
             } else {
-                ForEach(Array(store.profile.proxyGroups.enumerated()), id: \.element.id) { idx, group in
+                ForEach(Array(store.effective.proxyGroups.enumerated()), id: \.element.id) { idx, group in
                     groupCard(index: idx, group: group)
                 }
             }
