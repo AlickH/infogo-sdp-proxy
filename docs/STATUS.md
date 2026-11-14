@@ -119,6 +119,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
+| 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |
@@ -190,7 +191,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. 原生延迟探测的运行时验证（App 内/真机）；Hysteria2 UDP（QUIC datagram）与 engine 的 UDP 数据面；gecko/端口跳跃/带宽配置
+1. Hysteria2 UDP（QUIC datagram）与 engine 的 UDP 数据面；gecko/端口跳跃/带宽配置
 2. 传输库 C 栈接 REALITY / MASQUE（TUIC UDP 其次）
 2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
