@@ -441,10 +441,17 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
     版本只能做 TCP 的短板；
   - **Snell**：Argon2 用 libargon2，不必在 Swift 里手写；
   - **SSH**（若迁移）：libssh2 是 BSD，可评估。
-- 代价：BoringSSL 没有稳定 ABI、体积大、构建复杂（CMake/Ninja 出
-  xcframework），ngtcp2/nghttp3 API 也不小；协议语义、状态机、连接复用
-  仍然是自己的。安全更新要自己跟。**先做一次 BoringSSL + ngtcp2 +
-  nghttp3 的 macOS arm64 静态库/xcframework 构建 spike，再决定优先级。**
+- **spike 已完成**：`./scripts/build-transport-libs.sh` 用固定版本
+  （BoringSSL 0.20261105.0、ngtcp2 v1.26.0、nghttp3 v1.19.0、nghttp2 v1.71.0）
+  在 macOS arm64 上编出 6 个静态库（libcrypto 17MB、libssl 15MB、
+  libngtcp2、libngtcp2_crypto_boringssl、libnghttp3、libnghttp2），并用
+  `Tools/TransportLibsProbe.c` 同时链接、跑通 BoringSSL SHA-256 与三者版本号：
+  `ngtcp2 1.26.0 / nghttp3 1.19.0 / nghttp2 1.71.0`。产物在
+  `build/transportlibs`（不提交）。
+- 代价：BoringSSL 没有稳定 ABI、体积大、构建复杂（现在脚本化），
+  ngtcp2/nghttp3 API 也不小；协议语义、状态机、连接复用仍然是自己的。
+  安全更新要自己跟。下一步是把这些静态库包成 xcframework/C module，
+  再挑一个 QUIC 协议（MASQUE / HY2 / TUIC UDP / REALITY）做接入。
 - 性能上不要把“Swift vs C”当主要变量：本仓库的转发层已经 ~0.8–1.7GB/s，
   真实 WAN 只有 ~25MB/s；瓶颈在系统调用/内存分配/cache，不在派发。
   Swift 继续写状态机，热路径用 struct/unsafe buffer/final，密码学用
