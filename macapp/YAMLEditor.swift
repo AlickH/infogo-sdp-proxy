@@ -90,42 +90,137 @@ struct YAMLEditor: NSViewRepresentable {
             (scrollView?.verticalRulerView as? LineNumberRuler)?.needsDisplay = true
         }
 
-        /// 逐行扫描着色。
+        /// 逐行分类着色。
         ///
-        /// 用正则而不是完整 YAML 解析器：编辑器要的是「看起来清楚」，
-        /// 不是语义正确。整份文档解析在输入过程中会卡，正则足够。
+        /// 不用「正则扫全文」的做法：像 `[^:]*:` 这种模式里 `[^:]` 包含
+        /// 换行符，会一口气跨过好几行，把值也染成键色。改成按行拆分，
+        /// 每行只认「缩进 + 可选的 `- ` + 键 + 值」这一种结构，键和值
+        /// 分别上色，值再按类型细分。
         func highlight(_ tv: NSTextView) {
-            let text = tv.string
-            let full = NSRange(location: 0, length: (text as NSString).length)
+            let ns = tv.string as NSString
+            let full = NSRange(location: 0, length: ns.length)
             let storage = tv.textStorage!
 
             storage.beginEditing()
             storage.setAttributes([.font: YAMLEditor.font, .foregroundColor: NSColor.labelColor],
                                   range: full)
 
-            func apply(_ pattern: String, _ color: NSColor) {
-                guard let re = try? NSRegularExpression(pattern: pattern,
-                                                        options: [.anchorsMatchLines]) else { return }
-                for m in re.matches(in: text, range: full) {
-                    storage.addAttribute(.foregroundColor, value: color, range: m.range)
-                }
+            var index = 0
+            while index < ns.length {
+                let lineRange = ns.lineRange(for: NSRange(location: index, length: 0))
+                colorize(line: ns.substring(with: lineRange), at: lineRange.location,
+                         storage: storage, ns: ns)
+                index = lineRange.location + lineRange.length
             }
-
-            // 顺序有意义：后应用的覆盖前面的
-            apply(#"^\s*-\s"#, .systemTeal)                     // 列表项
-            apply(#"^\s*#.*$"#, .secondaryLabelColor)           // 整行注释
-            apply(#"[^:\s][^:]*:"#, .systemBlue)                // 键
-            apply(#""[^"]*""#, .systemGreen)                    // 字符串
-            apply(#"'[^']*'"#, .systemGreen)
-            apply(#"\b(true|false|null|yes|no)\b"#, .systemPurple)
-            apply(#"\b\d+(\.\d+)?\b"#, .systemOrange)           // 数字
-            apply(#"\s#.*$"#, .secondaryLabelColor)             // 行尾注释
 
             storage.endEditing()
         }
+
+        /// 单行着色。返回时 storage 只在这一行内加过属性。
+        private func colorize(line raw: String, at base: Int,
+                              storage: NSTextStorage, ns: NSString) {
+            let line = raw.hasSuffix("\n") ? String(raw.dropLast()) : raw
+            guard !line.isEmpty else { return }
+
+            func paint(_ range: NSRange, _ color: NSColor) {
+                guard range.length > 0,
+                      range.location + range.length <= ns.length else { return }
+                storage.addAttribute(.foregroundColor, value: color,
+                                     range: NSRange(location: base + range.location,
+                                                    length: range.length))
+            }
+
+            let nsLine = line as NSString
+            var cursor = 0
+
+            // 1. 缩进
+            while cursor < nsLine.length,
+                  nsLine.character(at: cursor) == 0x20 { cursor += 1 }
+
+            // 2. 整行注释
+            if cursor < nsLine.length, nsLine.character(at: cursor) == 0x23 { // '#'
+                paint(NSRange(location: cursor, length: nsLine.length - cursor),
+                      .secondaryLabelColor)
+                return
+            }
+
+            // 3. 列表标记 "- "
+            if cursor + 1 < nsLine.length,
+               nsLine.character(at: cursor) == 0x2D,        // '-'
+               nsLine.character(at: cursor + 1) == 0x20 {   // ' '
+                paint(NSRange(location: cursor, length: 1), .secondaryLabelColor)
+                cursor += 2
+            }
+
+            let rest = nsLine.substring(from: cursor)
+
+            // 4. 键：匹配 `key:`（键不含空格，值可以紧跟）
+            var keyLength = 0
+            if let colon = rest.firstIndex(of: ":") {
+                let key = String(rest[rest.startIndex..<colon])
+                let after = rest.index(after: colon)
+                let tail = String(rest[after...])
+                // 键不能含逗号/花括号，且冒号后面必须是空或空格——
+                // 否则那是值里的冒号（例如 `endpoint: host:444`）
+                if !key.isEmpty, !key.contains(","), !key.contains("{"),
+                   !key.contains("["), tail.isEmpty || tail.hasPrefix(" ") {
+                    keyLength = key.count
+                    paint(NSRange(location: cursor, length: keyLength + 1), .systemBlue)
+                    cursor += keyLength + 1
+                    while cursor < nsLine.length,
+                          nsLine.character(at: cursor) == 0x20 { cursor += 1 }
+                }
+            }
+            _ = keyLength
+
+            guard cursor < nsLine.length else { return }
+
+            // 5. 值：先摘掉行尾注释（引号内的 # 不算）
+            let valueStart = cursor
+            var inSingle = false, inDouble = false
+            var commentStart = -1
+            var i = cursor
+            while i < nsLine.length {
+                let c = nsLine.character(at: i)
+                if c == 0x22 && !inSingle { inDouble.toggle() }
+                else if c == 0x27 && !inDouble { inSingle.toggle() }
+                else if c == 0x23 && !inSingle && !inDouble,
+                        i > valueStart, nsLine.character(at: i - 1) == 0x20 {
+                    commentStart = i
+                    break
+                }
+                i += 1
+            }
+            let valueEnd = commentStart >= 0 ? commentStart : nsLine.length
+            let value = nsLine.substring(with: NSRange(location: valueStart,
+                                                       length: valueEnd - valueStart))
+                .trimmingCharacters(in: .whitespaces)
+            let valueRange = NSRange(location: valueStart, length: valueEnd - valueStart)
+
+            let lower = value.lowercased()
+            let color: NSColor
+            if value.hasPrefix("\"") || value.hasPrefix("'") {
+                color = .systemGreen                      // 字符串
+            } else if ["true", "false", "yes", "no", "null", "~"].contains(lower) {
+                color = .systemPurple                     // 布尔 / 空值
+            } else if !value.isEmpty,
+                      value.range(of: #"^-?\d+(\.\d+)?$"#, options: .regularExpression) != nil {
+                color = .systemOrange                     // 数字
+            } else if value.hasPrefix("{") || value.hasPrefix("[") {
+                color = .systemTeal                       // 流式集合
+            } else {
+                color = .systemGreen                      // 裸标量
+            }
+            paint(valueRange, color)
+
+            if commentStart >= 0 {
+                paint(NSRange(location: commentStart, length: nsLine.length - commentStart),
+                      .secondaryLabelColor)
+            }
+        }
+
     }
 }
-
 /// 行号标尺。
 ///
 /// 按文本布局逐行取行首 y 坐标；只画可见区间，长文件也不会卡。
