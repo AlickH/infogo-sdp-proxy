@@ -1,11 +1,7 @@
 # 项目状态快照
 
-> 截至提交 `b51983f`（`docs: 原生代理迁移的计划与现状`）。
+> 截至提交 `b4a58bf`（`feat(proxy): 原生 HTTP/HTTPS、Trojan、AnyTLS，真实节点验证`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
-
-**注意**：工作区里 `Tools/RelayBench/`、`scripts/run-relay-bench.sh` 以及
-`ne/Proxy/NativeRelay.swift`、`ne/Merged/StreamProxyEngine.swift` 的改动
-来自另一个 agent 的并行工作，**不在本文的完成范围内**。
 
 ---
 
@@ -41,12 +37,11 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `b51983f` |
+| 最新提交 | `b4a58bf` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
-| 系统外观 | Dark |
-| 系统 DNS | 被 Tailscale App 占用（`resolver #1 = 100.100.100.100`），影响流式代理端到端测试 |
-| 工作区 | 有另一个 agent 的未提交改动，与本快照无关 |
+| 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
+| 工作区 | 干净 |
 
 ---
 
@@ -54,10 +49,13 @@
 
 | 提交 | 内容 |
 |---|---|
+| `b4a58bf` | 原生 HTTP/HTTPS、Trojan、AnyTLS + 真实节点探针；节点级能力检查（trojan ws 仍走 Go） |
+| `6c7c587` | 修复原生转发吞吐与半关闭；`Tools/RelayBench` + `scripts/run-relay-bench.sh` |
+| `c742339` | 项目状态快照 `docs/STATUS.md` |
+| `b51983f` | 迁移计划文档 `docs/NATIVE-PROXY.md` |
 | `38a42a1` | 原生 SOCKS5 拨号器 + 事件驱动转发（`Dialer` 抽象、`SOCKS5Dialer`、`NativeRelay`、接入 `StreamProxyEngine`） |
 | `edbcae6` | 代理页「+」菜单 + 参数表单 |
 | `4d843df` | 表单按 Surge 分段（名称 / 服务器信息 / 选项），布尔项用开关 |
-| `b51983f` | 迁移计划文档 `docs/NATIVE-PROXY.md` |
 | `e6aaeea` | 只排除 mihomo 里重复的 tailscale 出站（`no_tailscale`） |
 | `95a7c3c` | 删除未被链接的 `wgbridge` 死模块 |
 | `a3851ef` | AmneziaWG + WARP reserved 做进**真正生效**的 tsbridge |
@@ -75,12 +73,16 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 
 | 验证项 | 结果 |
 |---|---|
+| 原生转发（本机回环） | 下行 ~1.1GB/s、上行 ~1.7GB/s；半关闭用例通过 |
+| 原生协议（真实 WAN，200MB） | socks5 25.0 / http 25.0 / https 20.8 / trojan 27.2 / anytls 24.0 MB/s |
+| socks5 认证 | 正确密码通过；错误密码明确报「认证失败」 |
+| 菜单与实现一致性 | `catalogMismatch()` 通过（6 个菜单类型、允许 `socks` 别名） |
+| SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
 | 订阅拉取 | 成功，33092 字节完整配置 |
 | WG 多 peer 解析 | `WG2[wireguard]{peersx2}`；序列化往返 `2→2` |
 | WG（metacubex + amnezia）真实握手 | `握手有效`，`ping 10.0.0.2` 2/2，48ms |
 | WARP reserved | 日志 `reserved bind 已启用: 12,34,56`，对标准服务端握手失败（预期，证明字节被改写） |
 | 配置驱动卡片 | 删掉配置里的 TS 节点后，Tailscale 卡片消失 |
-| 原生 SOCKS5 | 独立 harness：握手全通、HTTP 200、5MB 可传完 |
 | 崩溃修复 | `EnvironmentObject` 闪退后无新增崩溃报告 |
 | 内存 | 扩展 RSS 47.2MB（1 节点）/ 51.0MB（101 节点） |
 
@@ -88,17 +90,18 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 # 只更新 UI，不碰隧道
 SKIP_BUILD=1 ./scripts/deploy-ui.sh
 
+# 原生转发基准（不经 NE）
+./scripts/run-relay-bench.sh --size 128
+
+# 真实节点协议验证（不经 NE）
+./scripts/run-proxy-probe.sh --type trojan --server 1.2.3.4 --port 443 \
+  --password xxx --sni a.example.com --skip-cert-verify true \
+  --url http://www.gstatic.com/generate_204
+
 # 真实隧道测试（先写临时配置，不含 100.64/10）
 scutil --nc stop "SDP 2"
 scutil --nc start "SDP 2"
 netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
-
-# 原生拨号器独立验证（不经 NE）
-swiftc -o /tmp/t \
-  ne/Proxy/Dialer.swift \
-  ne/Proxy/SOCKS5Dialer.swift \
-  ne/Proxy/NativeRelay.swift \
-  main.swift
 ```
 
 ---
@@ -114,7 +117,8 @@ swiftc -o /tmp/t \
 | WireGuardKit | 扫 fd 找真 utun（`WireGuardAdapter.swift:62`），与内存 tun 架构冲突；无 Amnezia；wireguard-go 是 2023 版 |
 | 选择性调用 mihomo 构造函数减体积 | 与「协议不精简」冲突；且最终 App 只有 61MB，体积不是问题 |
 | 引入 Anywhere 源码 | GPLv3，会让整个项目开源 |
-| `EnvironmentObject` 传导航栈 | `navigationDestination` 里拿不到，点击即崩 |
+| 用裸 socket 重写转发 | 转发层已 ~1GB/s，远高于线路；TLS 又必须用系统实现 |
+| 拿旧数字（128KB/s）定优先级 | 旧数字测于「重新泵 fd」补丁之前；修好后从未复测，导致误判为转发层天花板 |
 
 ---
 
@@ -122,21 +126,22 @@ swiftc -o /tmp/t \
 
 | # | 问题 | 严重度 |
 |---|---|---|
-| 1 | **原生转发吞吐 ~128KB/s，基线 230MB/s** | 🔴 阻塞一切 |
-| 2 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
-| 3 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
-| 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
-| 5 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 6 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
-| 7 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
+| 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
+| 2 | trojan 的 `network: ws / grpc` 变体没有原生实现（节点自动走 Go） | 🟡 |
+| 3 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
+| 4 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
+| 5 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
+| 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
+| 7 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
+| 8 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
 
 ## 八、下一步
 
-1. **修转发吞吐**（唯一硬阻塞）——用「绕开代理直连」的对照，判断问题在转发还是测试环境
-2. 吞吐达标后按顺序推进原生协议：**trojan → anytls → http(s) → ss/ss2022**
-3. 每完成一个：加进 `NativeProxyTypes.all`、跑真实节点、更新 `docs/NATIVE-PROXY.md` 状态表
+1. 阶段 2：**ss → ss2022**（CryptoKit，协议简单、用户量大）
+2. 阶段 3：vmess / vless（先无 REALITY）
+3. 补 trojan 的 ws / grpc（或明确长期留给 Go）
 4. 再决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
 5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
 
@@ -147,10 +152,13 @@ swiftc -o /tmp/t \
 | 文件 | 为什么 |
 |---|---|
 | `docs/NATIVE-PROXY.md` | 迁移计划、可行性边界、坑、已否决方案 |
-| `ne/Proxy/Dialer.swift` | 协议与注册表；`catalogMismatch()` 一致性校验 |
+| `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 协议、注册表、`catalogMismatch()`、`supports(config:)` |
+| `ne/Proxy/ProxyTransport.swift` | TLS 参数、建链、读辅助、`NWConnectionStream` |
 | `ne/Proxy/SOCKS5Dialer.swift` | 第一个实现，后续协议照此形状 |
-| `ne/Proxy/NativeRelay.swift` | 转发核心（**有另一 agent 的未提交改动，需重读**） |
-| `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`）（**有未提交改动**） |
+| `ne/Proxy/HTTPProxyDialer.swift`、`TrojanDialer.swift`、`AnyTLSDialer.swift` | 已迁移的协议 |
+| `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
+| `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
+| `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
 | `macapp/ProxyEditSheet.swift` | 参数表单（分段、开关、placeholder） |
 | `macapp/Core/NativeProxyTypes.swift` | 「+」菜单清单，需与实现保持一致 |
 | `macapp/Core/Profile.swift` | `schema(for:)` / `requiredKeys` / `booleanKeys` / `serverInfoKeys` |

@@ -12,35 +12,66 @@
 
 | 项 | 位置 | 验证 |
 |---|---|---|
-| `Dialer` 抽象 + 策略名注册表 | `ne/Proxy/Dialer.swift` | 构建通过 |
-| SOCKS5 原生实现（RFC1928/1929） | `ne/Proxy/SOCKS5Dialer.swift` | 独立 harness 握手通过 |
-| 事件驱动转发（fd ↔ NWConnection） | `ne/Proxy/NativeRelay.swift` | HTTP 200、5MB 传输成功 |
-| 与 Go 路径并存（拨号优先原生） | `StreamProxyEngine` | 日志可见「有原生实现，拨号走 Swift」 |
-| 代理页「+」菜单 + 参数表单 | `MainWindow` / `ProxyEditSheet` | 截图确认 |
+| `Dialer` 抽象 + `ProxyStream` + 策略名注册表 | `ne/Proxy/Dialer.swift` | 构建通过 |
+| SOCKS5 原生实现（RFC1928/1929，含 TLS 变体） | `ne/Proxy/SOCKS5Dialer.swift` | 真实节点带认证 25.0 MB/s |
+| HTTP / HTTPS 代理（CONNECT + Basic） | `ne/Proxy/HTTPProxyDialer.swift` | 真实节点 25.0 / 20.8 MB/s |
+| Trojan（TLS + SHA224） | `ne/Proxy/TrojanDialer.swift` | 与 sing-box 互通，27.2 MB/s |
+| AnyTLS（单流 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s |
+| 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
+| 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
+| 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 五个协议实过 200MB |
+| 代理页「+」菜单 + 参数表单 | `MainWindow` / `ProxyEditSheet` / `NativeProxyTypes` | 截图确认 |
 | 许可审计（13 个 GPL 模块全来自 mihomo） | 一次性脚本 | 已确认 |
 
 ---
 
-## 二、必须先解决的阻塞项
+## 二、转发吞吐（已解决）
 
-### 2.1 转发吞吐不达标（**最高优先级**）
+上一版把 ~128KB/s 当成转发层的天花板，据此定的「先修吞吐」。本轮用可重复
+的基准重测，结论是：**当前代码的转发层不是瓶颈**，旧数字来自修复前的代码。
 
-| 路径 | 实测 |
+### 2.1 当前实测
+
+`./scripts/run-relay-bench.sh --size 128`（本机回环，链路与线上同形）：
+
+| 方向 | 吞吐 |
 |---|---|
-| `curl --socks5` 直连同一代理 | 230 MB/s |
-| 原生转发 | **~128 KB/s** |
+| fd → 上游（上传） | ~1.7–1.8 GB/s |
+| 上游 → fd（下载） | ~0.9–1.1 GB/s |
+| 半关闭（发完 FIN 再读响应） | 通过（128MB + 回显校验） |
 
-差约 1800 倍。功能正确（HTTP 200、5MB 可传完），但**这个状态不能替换 Go 转发**。
+真实 WAN（阿里云上海 VPS 做对端，200MB 文件，线路约 200Mbps）：
 
-已排除：socketpair 缓冲区太小（调大无效）。
+| 协议 | 吞吐 |
+|---|---|
+| socks5（带认证） | 25.0 MB/s |
+| http | 25.0 MB/s |
+| https（TLS 到代理） | 20.8 MB/s |
+| trojan | 27.2 MB/s |
+| anytls | 24.0 MB/s |
 
-下一步排查方向：
+都在同一条线路的上限附近，协议本身的开销可以忽略。
 
-- 用「绕开代理、NWConnection 直连本地 HTTP」的对照，判断是转发本身还是测试环境
-- 检查 `pumpConnToFD` 的 EAGAIN → `DispatchSourceWrite` 路径是否在丢事件
-- 检查 `receive` 的暂停/恢复（背压）是否存在「暂停后没人唤醒」的死角
+### 2.2 修掉的四个真问题
 
-参考：Go 侧 `TsbridgeProxyRelay` 一次接过 fd，之后全在 goroutine 里搬运，无跨界开销——原生实现必须达到同一量级才有意义。
+1. **send 一次只有一个在途**。原来每发 32KB 就等完成回调再发下一块，
+   吞吐上限退化为「块大小 / 完成回调耗时」。改成按字节预算（384KB）
+   允许多个 send 在途，块大小 64KB。
+2. **send 完成后没有重新泵 fd**。`DispatchSourceRead` 只在有新数据到达时
+   回调；读到高水位停下后如果只 flush 不读，已经缓冲在 socket 里的数据
+   和 EOF 就永远没人处理（半关闭的 FIN 发不出去、传输周期性卡顿）。
+   **EOF 之后也必须继续 flush 积压**，否则最后一段数据永远发不完。
+3. **半关闭写法错误**。`send(nil, .defaultMessage, isComplete: true)` 的
+   完成回调正常返回，但对端永远读不到 EOF；必须用 `.finalMessage`。
+4. **fd 所有权错误**。`handleSocks` 的 `defer` 会在异步拨号完成前关掉
+   客户端 fd，回调里再 `dup` 拿到的是已回收的 fd 号（SOCKS 成功应答也
+   发不出去）。改成拨号前先 `dup`，成功/失败都用副本。
+
+### 2.3 关于旧的 128KB/s
+
+那个数字是「重新泵 fd」补丁之前测的：同上补丁的提交信息里写着
+「实测 5MB 只跑到 127KB/s」，修复就在同一提交里，但之后没有复测，
+文档把旧数字当成了现状。
 
 ---
 
@@ -50,8 +81,8 @@
 
 | 阶段 | 协议 | 路径 | 状态 |
 |---|---|---|---|
-| 0 | socks5 | 原生 Swift | ✅ 已实现（吞吐待修） |
-| 1 | http / http(s)、trojan、anytls | 原生 Swift + `Network.framework` TLS | 未开始 |
+| 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
+| 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
 | 2 | ss、ss2022 | 原生 Swift + CryptoKit | 未开始 |
 | 3 | vmess、vless（无 reality） | 原生 Swift（或 v2ray-core MIT 辅助） | 未开始 |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
@@ -79,17 +110,23 @@
 
 ### 4.1 转发必须事件驱动
 
-`NativeRelay` 用 `DispatchSourceRead/Write` + `receive` 回调，**每条连接零常驻线程**。
+`NativeRelay` 用 `DispatchSourceRead/Write` + `ProxyStream` 回调，**每条连接零常驻线程**。
 
 之前用阻塞队列拷贝时，每条连接占 2~3 个线程，一个页面开十几条连接就耗尽全局队列，实测表现为「大站超时、小站正常」。**不要退回阻塞模型。**
 
 ### 4.2 读到高水位后必须主动续读
 
-`DispatchSourceRead` 只在**新数据到达**时回调；已经缓冲在 socket 里的数据不会自己唤醒它。曾经因此周期性卡顿——发完一批后要主动再泵一次。
+`DispatchSourceRead` 只在**新数据到达**时回调；已经缓冲在 socket 里的数据不会自己唤醒它。所以：
+
+- send 完成回调里要重新 `pumpFDToConn`（既读 socket，也 flush 积压）；
+- fd 读到 EOF 后，仍要 flush `toConn` 里剩下的数据，才能发 FIN；
+- `receive` 侧因为总是重新挂 `receive`，没有这个问题；暂停后恢复见 `pumpConnToFD`。
 
 ### 4.3 菜单清单与实现必须一致
 
 `NativeProxyTypes.all`（App target，给菜单用）与 `DialerRegistry.implementations`（扩展，真实实现）分开维护。不一致会导致「菜单能选但拨号仍走 Go」。启动时有 `catalogMismatch()` 校验并写日志。
+
+规则：**每个实现至少有一个类型出现在菜单里**，多出来的别名（`socks`）允许。节点级变体由 `ProxyDialer.supports(config:)` 判断：返回 false 时该节点继续走 Go（例如 trojan 的 `network: ws`），注册时写日志，避免「以为走了原生」的误判。
 
 ### 4.4 布尔字段不要写 false
 
@@ -97,9 +134,10 @@
 
 ### 4.5 测试环境的 DNS 冲突
 
-如果同时开着 Tailscale App 它会把系统 DNS 抢走（`resolver #1 = 100.100.100.100`），我们的假 IP 解析收不到查询，**流式代理的端到端测试跑不通**。
+- 同时开着 Tailscale App 时，它会把系统 DNS 抢走（`resolver #1 = 100.100.100.100`），我们的假 IP 解析收不到查询，**流式代理的端到端测试跑不通**。
+- 开着 Surge 时，域名会解析到 `198.18.x.x` 假 IP。此时**不要用域名探测真实节点**——连接会打到 Surge 的假地址；用公共 DNS 解析出真实 IP，再配合 `--sni` 探测。
 
-不要为了测试去停 Tailscale——那是远程通路。改用独立 harness（直接调 `SOCKS5Dialer`，不经 NE）。
+不要为了测试去停 Tailscale——那是远程通路。改用独立 harness（直接调拨号器，不经 NE）。
 
 ### 4.6 真实隧道测试会断远程
 
@@ -126,6 +164,30 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 
 首次审计时 509 个模块无 LICENSE（法律上等同于不可用），绝大多数是 mihomo 的间接依赖。**每删除一批依赖，重跑一次审计**，确保剩下的每个模块都有明确许可。
 
+### 4.10 半关闭只能写 `.finalMessage`
+
+`NWConnection.send(content: nil, contentContext: .defaultMessage, isComplete: true)` 的完成回调会正常返回 `nil`，但对端**永远收不到 FIN**（实测对端 `read` 一直阻塞）。只有 `contentContext: .finalMessage` + `isComplete: true` 才会发 FIN。
+
+TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，上游还要把响应发回来；上游 EOF → 把积压写完再 `shutdown(fd, SHUT_WR)`。两个方向都结束才 close。
+
+### 4.11 异步拨号不要「dup 后立刻 close」
+
+`handleSocks` 是异步拨号，函数返回时回调还没执行。原 fd 必须用 `dup` 提前复制出来交给回调；回调里再 `dup` 只能拿到已经回收的 fd 号，后果是关掉别的连接的 socket。
+
+另外：accept 出来的 socket 要设 `SO_NOSIGPIPE`，否则 hev 先关连接时 `send` 触发 SIGPIPE 会直接杀掉扩展进程。
+
+### 4.12 TLS 的边界与 trojan 变体
+
+- 系统 TLS 只能设 SNI / ALPN / 证书校验，不能定制 ClientHello（fingerprint、REALITY）。
+- trojan 的 `network: ws / grpc` 是另一套传输封装，目前没有原生实现：`TrojanDialer.supports` 返回 false，节点继续走 Go。**不要用「直接连 TCP」糊弄**，那只会失败得更晚。
+- anytls 的密码/填充与传输无关，只有 TLS 一层，系统 TLS 够用。
+
+### 4.13 AnyTLS 的取舍
+
+当前实现**一条 TLS 只跑一条流**，不做会话复用（anytls-go / sing-anytls 会复用空闲会话）。协议完全兼容，代价是每条连接都要重新握手（多一个 RTT）。以后若连接密集再补复用。
+
+填充规则实现了官方默认scheme（`stop=8`，前 8 个记录按规则补 waste 帧），服务器下发新规则时会更新；`padding-md5` 声明的是默认规则。
+
 ---
 
 ## 五、参考实现
@@ -142,9 +204,10 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 | Tailscale | `tailscale.com`（tsnet） | BSD-3-Clause | 现状，无替代 |
 | TUIC | `EAimTY/tuic` | **GPLv3** | ❌ 不可用，需自写 |
 | Trojan | `p4gefau1t/trojan-go` | **GPLv3** | ❌ 不可用，自写（协议简单） |
-| AnyTLS | `anytls/anytls-go` | **无 LICENSE** | ❌ 不可用，自写 |
+| AnyTLS | `anytls/anytls-go` | **无 LICENSE** | ❌ 不可用；只读了**线上格式**，实现是自写的 |
 | mieru | `enfein/mieru` | **GPLv3** | ❌ 需照规范另写 |
 | 全部协议 | `NodePassProject/Anywhere` | **GPLv3** | ⚠️ 只可读架构思想，**不可抄代码**（会传染） |
+| 测试对端 | `SagerNet/sing-box` | **GPLv3** | 只在测试服务器上跑，**不链接进产物** |
 
 ---
 
@@ -157,28 +220,71 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 | 把 wg/ts 交给 mihomo | mihomo 的是「按连接出站」，我们要的是「整条隧道参与系统路由」 |
 | 引入 Anywhere 代码 | GPLv3，会使整个项目开源 |
 | 全 Swift 自研 TLS/QUIC | 可行（Anywhere 证明了），但是数年工程量且要自己扛安全维护 |
+| 用裸 socket 替换 NWConnection | 实测转发层 ~1GB/s 已远高于线路；TLS 又必须用系统实现，换掉只会多一套代码 |
 
 ---
 
 ## 七、验证方式
 
-1. **独立 harness**（不依赖 NE）
-   ```bash
-   # 本地起 SOCKS5 + HTTP，直接调 SOCKS5Dialer + NativeRelay
-   ```
-   已有临时版本，建议整理成仓库内的测试目标。
+### 7.1 转发基准（本机，不经 NE）
 
-2. **真实隧道**：临时配置 + 不含 100.64/10，见 4.6
+```bash
+./scripts/run-relay-bench.sh --size 128          # 下 / 上 / 半关闭
+./scripts/run-relay-bench.sh --size 512 --direction down
+```
 
-3. **许可审计**：遍历 `go list -m all`，按 LICENSE 首段分类，确认零 GPL
+链路与线上同形：回环 TCP ⇄ `NativeRelay` ⇄ `NWConnection` ⇄ 本地 SOCKS5 ⇄ 目标。
+只测转发机制；真实速度取决于线路与代理服务器。
 
-4. **构建后必查**：`scutil --nc list` 与 `netstat -rn | grep 100.64`，确认没劫持远程通路
+### 7.2 协议探针（真实节点，不经 NE）
+
+```bash
+./scripts/run-proxy-probe.sh \
+  --type trojan --server 1.2.3.4 --port 443 \
+  --password xxx --sni a.example.com --skip-cert-verify true \
+  --url http://www.gstatic.com/generate_204
+```
+
+- 参数名与 Clash 节点字段一致（`--password / --sni / --skip-cert-verify / --username` …）。
+- `--url` 用 http 目标：探针本身不做 TLS 到目标（那需要另一层客户端 TLS）。
+- `--max-bytes 0` 一直读到 EOF，用于大文件测速。
+- 退出码：0 收到 HTTP 响应；1 拨号/读取失败。
+
+测试对端可以用 sing-box（只装在测试服务器上）：
+
+```jsonc
+// trojan / anytls / socks 三个 inbound，自签证书
+"inbounds": [
+  { "type": "trojan", "listen_port": 14443, "users": [{ "password": "testpass123" }],
+    "tls": { "enabled": true, "certificate_path": "/tmp/cert.pem", "key_path": "/tmp/key.pem" } },
+  { "type": "anytls", "listen_port": 14444, "users": [{ "password": "testpass123" }],
+    "tls": { "enabled": true, "certificate_path": "/tmp/cert.pem", "key_path": "/tmp/key.pem" } },
+  { "type": "socks",  "listen_port": 14446, "users": [{ "username": "u1", "password": "p1" }] }
+]
+```
+
+HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测速时用线程版
+`http.server` 供 200MB 文件）。
+
+### 7.3 真实隧道
+
+临时配置 + 不含 100.64/10，见 4.6。
+
+### 7.4 许可审计
+
+遍历 `go list -m all`，按 LICENSE 首段分类，确认零 GPL。
+
+### 7.5 构建后必查
+
+`scutil --nc list` 与 `netstat -rn | grep 100.64`，确认没劫持远程通路。
 
 ---
 
 ## 八、下一步
 
-1. 修转发吞吐（阻塞一切）
-2. 抽 `NativeRelay` 的公共测试，做成可重复的基准（记录 MB/s）
-3. 按第三节阶段 1 推进：trojan → anytls → http
-4. 每完成一个协议：加进 `NativeProxyTypes` + 跑真实节点验证 + 更新本文档状态表
+1. 按第三节推进阶段 2：ss → ss2022（CryptoKit）
+2. 阶段 3：vmess / vless（先无 REALITY；必要时用 v2ray-core 的 MIT 代码做辅助）
+3. 补 trojan 的 ws / grpc 传输（或明确长期留给 Go）
+4. AnyTLS 会话复用（连接密集时减少握手 RTT）
+5. 每完成一个协议：加进 `NativeProxyTypes` + 跑 `run-proxy-probe.sh` + 更新本文档状态表
+6. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
