@@ -44,22 +44,6 @@ enum WebSocket {
         }
     }
 
-    /// 按 `network` 决定是否在连接上再叠一层 WebSocket。
-    static func wrapIfNeeded(conn: NWConnection, config: [String: String],
-                             maps: [String: [String: String]], server: String,
-                             sni: String, queue: DispatchQueue,
-                             completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "ws" else {
-            completion(.success(NWConnectionStream(conn)))
-            return
-        }
-        let options = WebSocketOptions.make(config: config, maps: maps,
-                                            server: server, sni: sni)
-        open(conn: conn, path: options.path, host: options.host,
-             queue: queue, completion: completion)
-    }
-
     static func validateHandshake(head: Data, key: String) throws {
         guard let text = String(data: head, encoding: .isoLatin1) else {
             throw DialerError.transport("websocket 响应不是文本")

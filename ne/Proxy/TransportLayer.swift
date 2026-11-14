@@ -1,0 +1,28 @@
+import Foundation
+import Network
+
+/// 传输层选择：纯 TCP/TLS、WebSocket 或 gRPC。
+///
+/// 三种协议复用同一层——trojan / vless / vmess 的 `network` 字段决定用哪个。
+enum TransportLayer {
+    static func wrap(conn: NWConnection, config: [String: String],
+                     maps: [String: [String: String]], server: String, sni: String,
+                     scheme: String, queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let network = (config["network"] ?? "tcp").lowercased()
+        switch network {
+        case "ws":
+            let options = WebSocketOptions.make(config: config, maps: maps,
+                                                server: server, sni: sni)
+            WebSocket.open(conn: conn, path: options.path, host: options.host,
+                           queue: queue, completion: completion)
+        case "grpc":
+            let options = GRPCOptions.make(config: config, maps: maps)
+            GRPCStream.open(conn: conn, service: options.service,
+                            host: sni.isEmpty ? server : sni, scheme: scheme,
+                            queue: queue, completion: completion)
+        default:
+            completion(.success(NWConnectionStream(conn)))
+        }
+    }
+}

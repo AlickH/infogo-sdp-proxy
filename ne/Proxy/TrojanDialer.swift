@@ -20,7 +20,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        return network == "tcp" || network.isEmpty || network == "ws"
+        return network == "tcp" || network.isEmpty || network == "ws" || network == "grpc"
     }
 
     private let name: String
@@ -53,8 +53,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("trojan 需要 password")))
             return
         }
-        // 只支持 TLS 直连与 ws over TLS；grpc 是另一套封装，不能假装支持。
-        guard network == "tcp" || network.isEmpty || network == "ws" else {
+        // 只支持 TLS 直连、ws / grpc；其它是另一套封装，不能假装支持。
+        guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
             completion(.failure(DialerError.badConfig("trojan 暂不支持 network=\(network)")))
             return
         }
@@ -71,15 +71,17 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         header += [0x0D, 0x0A]
         let requestHeader = Data(header)
 
-        let tls = ProxyTLS.from(config: config, server: server)
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        var tls = ProxyTLS.from(config: config, server: server)
+        if network == "grpc" { tls.alpn = ["h2"] }
+        let tlsOptions = tls
+        ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                WebSocket.wrapIfNeeded(conn: conn, config: self.config, maps: self.maps,
-                                       server: self.server, sni: tls.serverName,
-                                       queue: queue) { wrapped in
+                TransportLayer.wrap(conn: conn, config: self.config, maps: self.maps,
+                                    server: self.server, sni: tlsOptions.serverName,
+                                    scheme: "https", queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let e):
                         completion(.failure(e))

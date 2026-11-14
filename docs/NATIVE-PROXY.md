@@ -21,10 +21,11 @@
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305；单用户 + EIH 多用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
 | WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
+| gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
-| 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 五个协议实过 200MB |
+| 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 全部原生协议实过 200MB |
 | 代理页「+」菜单 + 参数表单 | `MainWindow` / `ProxyEditSheet` / `NativeProxyTypes` | 截图确认 |
 | 许可审计（13 个 GPL 模块全来自 mihomo） | 一次性脚本 | 已确认 |
 
@@ -61,6 +62,9 @@
 | vless (wss) | 27.2 MB/s |
 | trojan (wss) | 20.4 MB/s |
 | vmess (wss) | 19.4 MB/s |
+| vmess (gRPC) | 18.6 MB/s |
+| vless (gRPC) | 18.9 MB/s |
+| trojan (gRPC + TLS) | 18.2 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -94,12 +98,12 @@
 | 阶段 | 协议 | 路径 | 状态 |
 |---|---|---|---|
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
-| 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
+| 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 tcp / ws / grpc） |
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
-| 3 | vless / vmess（TCP / TLS / WS） | 原生 Swift + `Network.framework` TLS | ✅（grpc、vless flow/REALITY、vmess alterId>0 走 Go） |
-| 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
-| 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
-| 6 | vless + REALITY | Go（uTLS BSD-3） | 待决策 |
+| 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
+| 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 待决策（可做，工作量大） |
+| 5 | hysteria2 | Go（Brutal / Salamander / 0-RTT 不可得） | 保持 Go |
+| 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
@@ -115,6 +119,18 @@
 | 自定义拥塞控制（Brutal） | ❌ 16 个 setter 全是流控/超时 | 做不到 |
 | QUIC 0-RTT | ❌ 无 API | 拿不到 |
 | 包级混淆（Salamander） | ❌ 无原始 UDP 钩子 | 做不到 |
+
+### HY2 / TUIC / REALITY 的决策
+
+- **Hysteria2：保持 Go。** 它的体验来自 Brutal 拥塞控制、Salamander 混淆与
+  QUIC 0-RTT，这三样系统 API 都给不了。做一个"去掉这些特性"的原生版等于
+  协议降级，违反「协议不精简」；等 Apple 开放相关 API 再评估。
+- **REALITY：保持 Go。** 需要自定义 ClientHello（浏览器指纹 + 特定扩展顺序），
+  系统 TLS 只能设置版本/套件/ALPN/SNI。自写 TLS 或引入 BoringSSL/uTLS 是数月级
+  工程且要自己扛安全维护；uTLS（BSD-3）作为 Go 侧依赖继续用。
+- **TUIC：暂缓，可做。** `NWProtocolQUIC` 能提供 QUIC 流，TUIC 的认证/流复用
+  可以在其上实现；但 UDP relay、0-RTT、拥塞控制细节需要单独验证，排在长尾协议
+  之前但不阻塞当前发布。
 
 ---
 
@@ -283,7 +299,24 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - `network: ws` 已支持；`grpc` 仍是另一套 HTTP/2 封装，节点继续走 Go。
   ws 的 early-data（把首个载荷塞进 URL）没做，不影响互通。
 
-### 4.19 抓协议 bug 的方法
+### 4.19 gRPC 传输层
+
+- 手写 HTTP/2：preface + SETTINGS + WINDOW_UPDATE + HEADERS(stream 1) + DATA。
+  HPACK 只写**literal without indexing**（不 Huffman 编码）；响应头整块跳过，
+  所以不需要 HPACK 解码表。
+- gRPC 消息体不是裸字节，而是 protobuf `Hunk{ data }`：
+  `0x0A + varint(len) + bytes`，外面再套 5 字节 gRPC 头（压缩位 + u32 长度）。
+  第一次实现漏了这层，服务端报 `unknown version: 100`（把 protobuf 标签当成了
+  VLESS 版本号）。
+- 流控：连接窗口先 WINDOW_UPDATE 到 ~8MB；每收一帧 DATA 就按长度回
+  WINDOW_UPDATE；服务端 SETTINGS 的 INITIAL_WINDOW_SIZE 按**增量**调整发送窗口。
+- 帧解析必须用「原始字节缓冲 + 循环取完整帧」，不要用精确读取的链式回调拼帧：
+  后者在 SETTINGS/HEADERS 混合到达时会错位（本次实测把下一帧头读成了
+  `type=16`）。
+- service 名取自 `grpc-opts.grpc-service-name` / `grpc-service-name`，
+  默认 `GunService`；path 固定 `/<service>/Tun`。TLS 时强制 ALPN `h2`。
+
+### 4.20 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -376,7 +409,9 @@ swiftc -O ne/Proxy/Blake3.swift Tools/Blake3Check/main.swift -o build/blake3chec
   { "type": "vmess", "listen_port": 14471, "users": [{ "uuid": "<uuid>", "alterId": 0 }], "tls": { /* 同上 */ } },
   // ws：transport 加 path，TLS 可选
   { "type": "vmess", "listen_port": 14480, "users": [{ "uuid": "<uuid>", "alterId": 0 }],
-    "transport": { "type": "ws", "path": "/ws" } }
+    "transport": { "type": "ws", "path": "/ws" } },
+  { "type": "vmess", "listen_port": 14490, "users": [{ "uuid": "<uuid>", "alterId": 0 }],
+    "transport": { "type": "grpc", "service_name": "GunService" } }
 ]
 ```
 
@@ -399,7 +434,10 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. vless / trojan / vmess 的 `grpc` 传输（或明确长期留给 Go）
-2. AnyTLS 会话复用（连接密集时减少握手 RTT）
-4. 决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
-5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
+1. AnyTLS 会话复用（连接密集时减少握手 RTT）
+2. TUIC 原生（`NWProtocolQUIC`，可做但工作量大；见第三节决策）
+3. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+4. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
+5. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
+   App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
+   现在删会直接砍掉 HY2 / REALITY / TUIC / 长尾协议，违反「协议不精简」。

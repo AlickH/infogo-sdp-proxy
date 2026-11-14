@@ -25,7 +25,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty || network == "ws" else { return false }
+        guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
+            return false
+        }
         guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId == 0 else { return false }
@@ -136,15 +138,18 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         wire.append(encryptedHeader)
         let handshake = wire
 
-        let tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
+        if (config["network"] ?? "").lowercased() == "grpc" { tls?.alpn = ["h2"] }
+        let tlsOptions = tls
+        ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                WebSocket.wrapIfNeeded(conn: conn, config: self.config, maps: self.maps,
-                                       server: self.server, sni: tls?.serverName ?? "",
-                                       queue: queue) { wrapped in
+                TransportLayer.wrap(conn: conn, config: self.config, maps: self.maps,
+                                    server: self.server, sni: tlsOptions?.serverName ?? "",
+                                    scheme: tlsOptions == nil ? "http" : "https",
+                                    queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let e):
                         completion(.failure(e))
