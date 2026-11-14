@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `e1e3ba2`（`fix(easytier): 真实 UDP bootstrap 的传输/握手修复（WIP）`）。
+> 截至提交 `f94e405`（`fix(easytier): 回滚 PeerManager 握手改动，保留 UDPTransport 修复`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `e1e3ba2` |
+| 最新提交 | `f94e405` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,7 +49,8 @@
 
 | 提交 | 内容 |
 |---|---|
-| `e1e3ba2` | EasyTier 真实 UDP 探测 + 传输/握手修复（WIP：peer 可见，session 未建立） |
+| `f94e405` | EasyTier：保留 UDPTransport 修复，回滚不稳定的 PeerManager 握手改动 |
+| `e1e3ba2` | EasyTier 真实 UDP 探测 + 传输修复（WIP：peer 可见，session 未建立） |
 | `413a7f3` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6，8/8） |
 | `01d1fe8` | EasyTier 改用 Spotier 的 MIT 纯 Swift 内核 + EasyTierEngine（不再链接 LGPL） |
 | `92e5a51` | ZeroTier 并入 Tsbridge framework + ZeroTierEngine（动态 managed routes） |
@@ -108,7 +109,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
-| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；已修连接复用/listener 回包/占位 peer/不覆盖 session，握手逻辑仍是 WIP |
+| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；UDPTransport 的连接复用/listener 回包已修，PeerManager 握手改动回滚（会让 in-memory 不稳定），握手逻辑仍是 WIP |
+| EasyTier 稳定性 | in-memory 自检连续 3 次 8/8 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
