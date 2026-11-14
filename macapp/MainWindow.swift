@@ -256,7 +256,11 @@ struct MainWindowView: View {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     ForEach(NativeProxyTypes.all, id: \.type) { e in
-                        Button(e.title) { newProxyType = e.type }
+                        Button(e.title) {
+                            // 菜单还在关闭动画里时立刻弹 sheet 会被吞掉，
+                            // 放到下一个 runloop 再设
+                            DispatchQueue.main.async { newProxyType = e.type }
+                        }
                     }
                 } label: {
                     Label("添加代理", systemImage: "plus")

@@ -192,6 +192,25 @@ struct Profile: Equatable {
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
         /// 界面据此渲染，新增类型只要在这里补一行。
+        /// 「服务器信息」段的字段：连到代理本身需要的参数。
+        /// 其余字段归到「选项」段（行为开关、传输细节）。
+        static let serverInfoKeys: Set<String> = [
+            "server", "port", "username", "password", "uuid", "cipher",
+            "psk", "public-key", "privateKey", "peerPublicKey", "endpoint",
+            "address", "allowedIPs", "gateway", "token", "authKey",
+            "hostname", "controlURL", "sni", "servername", "obfs",
+            "obfs-password", "auth", "up", "down",
+        ]
+
+        /// 布尔字段：表单里渲染成开关，而不是让用户手打 true / false。
+        ///
+        /// 这些键在 Clash 里语义统一（开/关），跨类型含义相同，所以不再
+        /// 按类型分别声明。
+        static let booleanKeys: Set<String> = [
+            "udp", "tls", "skip-cert-verify", "reality", "xudp", "mux",
+            "tfo", "disable-sni", "client-fingerprint-enabled",
+        ]
+
         /// 该类型下哪些字段是必填的。
         ///
         /// 单独列而不是塞进 `Field`：schema 要给几十种类型各写一遍，
