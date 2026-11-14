@@ -23,17 +23,21 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     private let port: UInt16
     private let password: String
     private let config: [String: String]
-    private lazy var client = AnyTLSClient(server: server, port: port,
-                                           password: password,
-                                           config: config)
+    /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
+    private let client: AnyTLSClient
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
-        self.server = config["server"] ?? ""
-        self.port = UInt16(config["port"] ?? "") ?? 0
-        self.password = config["password"] ?? ""
+        let server = config["server"] ?? ""
+        let port = UInt16(config["port"] ?? "") ?? 0
+        let password = config["password"] ?? ""
+        self.server = server
+        self.port = port
+        self.password = password
+        self.client = AnyTLSClient(server: server, port: port,
+                                   password: password, config: config)
     }
 
     func connect(host: String, port targetPort: UInt16,
