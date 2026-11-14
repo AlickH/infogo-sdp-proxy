@@ -541,11 +541,17 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - `TrojanDialer` 新增 UDP associate（CMD 0x03），`TrojanUDPTransport`
   按 `[ATYP+ADDR+PORT][len][CRLF][payload]` 收发；帧逻辑抽到
   `TrojanUDPFrame.swift`（纯函数）。
-- `StreamProxyEngine.deliver`：有 HY2 句柄或原生 dialer 的 UDP 包走
-  `deliverUDP`（HY2 → `HyUDPConn`；Trojan → UDP associate；其它原生协议
-  暂没有 transport，会打日志丢弃，不再进 hev）。
-- 验证：帧自检 16/16；本机 sing-box 1.14.4 trojan（TLS + UDP）+
-  UDP echo，Swift 实测 `pong:hello-trojan-udp`（PASS）。
+- `StreamProxyEngine.deliver`：有 HY2 / Xray / 原生 dialer 的 UDP 包走
+  `deliverUDP`（HY2 → `HyUDPConn`；Xray → `core.Dial(Network_UDP)`；
+  Trojan → UDP associate；其它原生协议暂没有 transport，会打日志丢弃，
+  不再进 hev）。
+- **VLESS REALITY UDP**：`tsbridge/xray.go` 的 `XrayUDPDial` 用
+  `core.Dial(Network_UDP)` 得到已绑定目标的 `net.Conn`；Swift
+  `GoXrayUDPTransport` 把阻塞 Read/Write 接进 UDPFlow。本机 Xray
+  26.11.9 REALITY + Vision 服务端，Swift 发 DNS 查询到 1.1.1.1:53，
+  收到 61 字节、ID 匹配的响应（PASS）。
+- 验证：Trojan 帧 16/16；本机 sing-box 1.14.4 trojan（TLS + UDP）+
+  UDP echo，Swift `pong:hello-trojan-udp`（PASS）。
 
 ### 4.28 订阅覆盖快照
 
@@ -553,7 +559,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 
 | 类型 | 数量 | 原生路径 |
 |---|---|---|
-| vless | 60 | REALITY + Vision → Xray-core；非 REALITY → Swift VLESS |
+| vless | 60 | REALITY + Vision → Xray-core（TCP + UDP）；非 REALITY → Swift VLESS |
 | trojan | 58 | 纯 TCP + TLS → Swift Trojan（TCP + UDP associate） |
 | hysteria2 | 35 | Go 官方库（TCP + UDP + 带宽） |
 | anytls | 7 | Swift AnyTLS |

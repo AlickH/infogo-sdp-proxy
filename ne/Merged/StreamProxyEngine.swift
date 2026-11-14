@@ -290,7 +290,8 @@ final class StreamProxyEngine: TunnelEngine {
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
         if let policy, let udp = UDPPacket.parse(packet),
-           hy2Handle(for: policy) > 0 || DialerRegistry.shared.dialer(for: policy) != nil {
+           hy2Handle(for: policy) > 0 || xrayHandle(for: policy) > 0
+             || DialerRegistry.shared.dialer(for: policy) != nil {
             deliverUDP(udp, domain: domain, policy: policy)
             return
         }
@@ -543,9 +544,14 @@ final class StreamProxyEngine: TunnelEngine {
         }
 
         let hy2 = hy2Handle(for: policy)
+        let xray = xrayHandle(for: policy)
         let transport: UDPFlowTransport?
         if hy2 > 0 {
             transport = GoHy2UDPTransport(proxyHandle: hy2)
+        } else if xray > 0 {
+            transport = GoXrayUDPTransport(proxyHandle: xray,
+                                           targetHost: targetHost,
+                                           targetPort: udp.destinationPort)
         } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
             transport = dialer.udpTransport(host: targetHost,
                                             port: udp.destinationPort,

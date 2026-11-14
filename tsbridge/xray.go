@@ -147,6 +147,73 @@ func XrayDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	return id
 }
 
+// XrayUDPDial 通过 VLESS REALITY 建一个到 host:port 的 UDP 连接，返回 conn 句柄。
+// Xray 的 core.Dial 在 Network_UDP 下返回一个已绑定目标的 UDP 连接，
+// Write/Read 是载荷本身（地址由 dest 固定），正好对上 UDPFlow 的 transport。
+func XrayUDPDial(handle int32, host string, port int32, timeoutMS int32) int32 {
+	xrayMu.Lock()
+	p := xrays[handle]
+	xrayMu.Unlock()
+	if p == nil {
+		wgLogf("[xray] 句柄 %d 不存在", handle)
+		return -1
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	dest := xnet.Destination{
+		Network: xnet.Network_UDP,
+		Address: xnet.ParseAddress(host),
+		Port:    xnet.Port(port),
+	}
+	type dialResult struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan struct{})
+	ch := make(chan dialResult, 1)
+	go func() {
+		instance, err := p.ensureInstance()
+		if err != nil {
+			select {
+			case ch <- dialResult{err: err}:
+			case <-done:
+			}
+			return
+		}
+		conn, err := core.Dial(context.Background(), instance, dest)
+		select {
+		case ch <- dialResult{conn: conn, err: err}:
+		case <-done:
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+	var result dialResult
+	select {
+	case result = <-ch:
+	case <-time.After(timeout):
+		close(done)
+		wgLogf("[xray] UDP 连接 %s:%d 超时", host, port)
+		return -1
+	}
+	close(done)
+	if result.err != nil {
+		wgLogf("[xray] UDP 连接 %s:%d 失败: %v", host, port, result.err)
+		return -1
+	}
+	connMu.Lock()
+	id := connNext
+	connNext++
+	conns[id] = result.conn
+	connClosed[id] = false
+	connMu.Unlock()
+	wgLogf("[xray] UDP 连接 %s:%d handle=%d conn=%d", host, port, handle, id)
+	return id
+}
+
 // XrayTest 通过 REALITY 连接目标并返回耗时（毫秒）；失败返回 -1。
 func XrayTest(handle int32, host string, port int32, timeoutMS int32) int64 {
 	start := time.Now()
