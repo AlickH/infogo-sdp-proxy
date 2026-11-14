@@ -7,9 +7,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case rules
     case policy
     case logs
-    case sdp
-    case wireguard
-    case tailscale
+    case proxies
 
     var id: String { rawValue }
 
@@ -19,9 +17,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return "规则"
         case .policy: return "策略"
         case .logs: return "日志"
-        case .sdp: return "SDP 代理"
-        case .wireguard: return "WireGuard"
-        case .tailscale: return "Tailscale"
+        case .proxies: return "代理"
         }
     }
 
@@ -31,24 +27,16 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return "list.bullet.rectangle"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .logs: return "text.alignleft"
-        case .sdp: return "shield.lefthalf.filled"
-        case .wireguard: return "lock.shield"
-        case .tailscale: return "network"
-        }
-    }
-
-    /// 侧边栏分组：nil 表示顶层（不带标题）
-    var group: String? {
-        switch self {
-        case .overview, .rules, .policy, .logs: return nil
-        case .sdp, .wireguard, .tailscale: return "代理"
+        case .proxies: return "server.rack"
         }
     }
 
     /// 顶层入口（按显示顺序）
-    static let topLevel: [MainSection] = [.overview, .rules, .policy, .logs]
-    /// 归入「代理」分组的入口
-    static let proxied: [MainSection] = [.sdp, .wireguard, .tailscale]
+    ///
+    /// 「代理」只有一个入口。之前是 SDP / WireGuard / Tailscale 三条硬编码
+    /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
+    /// 这三个，而它们在该配置里根本不存在。
+    static let topLevel: [MainSection] = [.overview, .rules, .policy, .proxies, .logs]
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -82,14 +70,6 @@ struct MainWindowView: View {
                 ForEach(MainSection.topLevel) { section in
                     Label(section.title, systemImage: section.symbol)
                         .tag(section)
-                }
-                // 三个协议实现放进同一个分组：它们是同一条隧道的参与者，
-                // 不是三条独立的隧道，平铺在顶层会让人误以为各管各的。
-                Section("代理") {
-                    ForEach(MainSection.proxied) { section in
-                        Label(section.title, systemImage: section.symbol)
-                            .tag(section)
-                    }
                 }
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
@@ -133,6 +113,10 @@ struct MainWindowView: View {
                             .onDisappear { logSearch = ""; logSearchOpen = false }
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
+                    } else if selection == .proxies {
+                        // 代理页用 Form(.grouped)：它自己管滚动与背景。
+                        // 套在外层 ScrollView 里会没有固有高度、内容区空白。
+                        detail
                     } else {
                         ScrollView {
                             detail
@@ -143,6 +127,7 @@ struct MainWindowView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
             }
             // 标题栏只显示主标题（当前页名），按钮由系统工具栏承载
             .navigationTitle(selection.title)
@@ -231,51 +216,10 @@ struct MainWindowView: View {
             // 新增/修改走「配置」面板，避免两处入口。
             ToolbarItem(placement: .primaryAction) { EmptyView() }
 
-        case .sdp:
-            ToolbarItem(placement: .primaryAction) {
-                Button { model.relogin() } label: {
-                    Label("重新登录", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .help("重新登录")
-            }
-
-        case .wireguard:
-            ToolbarItem(placement: .primaryAction) {
-                Button { WireGuardPane.importPanel(model) } label: {
-                    Label("导入", systemImage: "square.and.arrow.down")
-                }
-                .help("导入 .conf 配置文件")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    wgImportText = ""
-                    showWGTextImport = true
-                } label: {
-                    Label("文本导入", systemImage: "doc.on.clipboard")
-                }
-                .help("从文本粘贴导入（wg-quick 格式）")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    model.newWGConfigDraft()
-                    showWGSheet = true
-                } label: {
-                    Label("新建", systemImage: "plus")
-                }
-                .help("新建配置")
-            }
-
-        case .tailscale:
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    if let id = model.tsActiveID { model.editTSDraft(id) }
-                    else { model.newTSConfigDraft() }
-                    showTSSheet = true
-                } label: {
-                    Label("高级设置", systemImage: "gearshape")
-                }
-                .help("高级设置")
-            }
+        case .proxies:
+            // 代理页的所有操作（新增节点、导入配置）都在页内完成，
+            // 工具栏不再按协议分叉——合并成一个 tab 后没有必要。
+            ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }
 
@@ -287,9 +231,7 @@ struct MainWindowView: View {
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
         case .policy: PolicyPane(model: model)
-        case .sdp: SDPPane(model: model)
-        case .wireguard: WireGuardPane(model: model, showSheet: $showWGSheet)
-        case .tailscale: TailscalePane(model: model, showSheet: $showTSSheet)
+        case .proxies: ProxiesPane(model: model)
         }
     }
 }
