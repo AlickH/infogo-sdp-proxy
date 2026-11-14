@@ -25,7 +25,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         let password = config["password"] ?? ""
         guard !password.isEmpty else { return false }
         if let modern = Shadowsocks2022Method(name: name) {
-            return modern.decodePSK(password) != nil
+            guard let psks = modern.decodePSKs(password) else { return false }
+            if psks.count > 1 && !modern.supportsMultiUser { return false }
+            return true
         }
         return ShadowsocksMethod(name: name) != nil
     }
@@ -71,13 +73,14 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                     return
                 }
                 if let modern = self.modern {
-                    guard let psk = modern.decodePSK(self.password) else {
+                    guard let psks = modern.decodePSKs(self.password),
+                          psks.count == 1 || modern.supportsMultiUser else {
                         conn.cancel()
                         completion(.failure(DialerError.badConfig(
-                            "ss2022 的 password 必须是 \(modern.keyLength) 字节的 base64 PSK")))
+                            "ss2022 的 password 必须是 \(modern.keyLength) 字节的 base64 PSK（多用户用冒号分隔）")))
                         return
                     }
-                    let stream = Shadowsocks2022Stream(conn: conn, psk: psk,
+                    let stream = Shadowsocks2022Stream(conn: conn, psks: psks,
                                                        method: modern, target: addr,
                                                        queue: queue)
                     stream.start { err in

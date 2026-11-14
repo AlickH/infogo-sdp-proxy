@@ -1,4 +1,3 @@
-import CommonCrypto
 import CryptoKit
 import Foundation
 
@@ -187,25 +186,9 @@ enum VMessCrypto {
     }
 
     static func aesECBEncryptBlock(key: Data, block: Data) -> Data? {
-        guard block.count == 16, key.count == 16 else { return nil }
-        var out = Data(count: 16)
-        let outCount = out.count
-        var moved = 0
-        let status = out.withUnsafeMutableBytes { outPtr in
-            block.withUnsafeBytes { inPtr in
-                key.withUnsafeBytes { keyPtr in
-                    CCCrypt(CCOperation(kCCEncrypt),
-                            CCAlgorithm(kCCAlgorithmAES),
-                            CCOptions(kCCOptionECBMode),
-                            keyPtr.baseAddress, key.count, nil,
-                            inPtr.baseAddress, block.count,
-                            outPtr.baseAddress, outCount,
-                            &moved)
-                }
-            }
-        }
-        return status == kCCSuccess ? out : nil
+        AESECB.encryptBlock(key: key, block: block)
     }
+
 }
 
 /// 请求头里声明、数据层实际使用的加密方式。

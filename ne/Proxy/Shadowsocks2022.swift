@@ -16,9 +16,14 @@ import Network
 ///
 /// **与经典 SS 的差别**：PSK 是 base64 的固定长度密钥（不是口令）、多两个头块、
 /// 载荷上限 0xFFFF（不是 0x3FFF）、时间戳 ±30 秒内有效。
-/// 只做 TCP；UDP 与多用户身份头（EIH）不做。
+/// 只做 TCP；UDP 不做。
+///
+/// 多用户（SIP023 EIH）：`password` 支持冒号分隔的 PSK 列表，最后一个是用户 PSK，
+/// 前面的是身份 PSK。salt 之后先写若干 16 字节身份头，再走用户 PSK 的 AEAD。
+/// 只有 AES 方式支持 EIH（ChaCha 的多用户交给 Go）。
 final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private static let context = "shadowsocks 2022 session subkey"
+    private static let identityContext = "shadowsocks 2022 identity subkey"
     private static let maxPayload = 0xFFFF
     private static let maxPadding = 900
     private static let timestampTolerance: Int64 = 30
@@ -26,7 +31,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection
     private let queue: DispatchQueue
     private let method: Shadowsocks2022Method
-    private let psk: Data
+    /// 最后一个是用密钥，前面的都是身份密钥
+    private let psks: [Data]
     private let target: [UInt8]
     private let requestSalt: Data
 
@@ -49,16 +55,17 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, psk: Data, method: Shadowsocks2022Method,
+    init(conn: NWConnection, psks: [Data], method: Shadowsocks2022Method,
          target: [UInt8], queue: DispatchQueue) {
         self.conn = conn
         self.queue = queue
         self.method = method
-        self.psk = psk
+        self.psks = psks
         self.target = target
         // 请求流自己的 salt；响应头会回显它，用来把响应映射到这条请求
         self.requestSalt = SSRandom.bytes(method.keyLength)
-        self.sendKey = SymmetricKey(data: psk)
+        // start() 会用 salt 派生的子密钥覆盖，这里只是占位
+        self.sendKey = SymmetricKey(data: psks.last ?? Data(repeating: 0, count: 32))
     }
 
     // MARK: - 建链
@@ -66,7 +73,12 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     func start(completion: @escaping @Sendable (Error?) -> Void) {
         guard !started else { return }
         started = true
-        let subkey = Self.deriveSubkey(psk: psk, salt: requestSalt, length: method.keyLength)
+        guard let userPSK = psks.last else {
+            completion(DialerError.badConfig("ss2022 缺少 PSK"))
+            return
+        }
+        let subkey = Self.deriveSubkey(psk: userPSK, salt: requestSalt,
+                                       length: method.keyLength)
         sendKey = subkey
         sendNonce = SSNonce()
 
@@ -82,6 +94,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         appendUInt16(&fixed, UInt16(variable.count))
 
         var first = requestSalt
+        guard let identityHeaders = identityHeaders(salt: requestSalt) else {
+            completion(DialerError.transport("ss2022 身份头加密失败"))
+            return
+        }
+        first.append(identityHeaders)
         do {
             first.append(try method.cipher.seal(key: sendKey,
                                                 nonce: sendNonce.next(), plaintext: fixed))
@@ -101,6 +118,28 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             completion(nil)
             self.queue.async { self.pump() }
         })
+    }
+
+    /// SIP023：每个身份层 = AES-ECB(identity_subkey, first16(hash(下一层 PSK)))。
+    /// identity_subkey = BLAKE3 derive_key("shadowsocks 2022 identity subkey",
+    /// identityPSK + salt)。
+    private func identityHeaders(salt: Data) -> Data? {
+        guard psks.count > 1 else { return Data() }
+        var out = Data()
+        for i in 0..<(psks.count - 1) {
+            var material = psks[i]
+            material.append(salt)
+            let subkey = Blake3.deriveKey(context: Self.identityContext,
+                                          material: Array(material))
+            let key = Data(subkey.prefix(method.keyLength))
+            let nextHash = Blake3.hash(Array(psks[i + 1]))
+            guard let block = AESECB.encryptBlock(key: key,
+                                                  block: Data(nextHash.prefix(16))) else {
+                return nil
+            }
+            out.append(block)
+        }
+        return out
     }
 
     // MARK: - ProxyStream
@@ -248,9 +287,14 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 self.fail(e)
             case .success(.none):
                 self.reading = false
-                self.fail(DialerError.transport("ss2022 服务器没有发送 salt"))
+                self.fail(DialerError.transport("ss2022 服务器在响应前关闭（PSK / 身份头不匹配）"))
             case .success(.some(let salt)):
-                self.recvKey = Self.deriveSubkey(psk: self.psk, salt: salt,
+                guard let userPSK = self.psks.last else {
+                    self.reading = false
+                    self.fail(DialerError.badConfig("ss2022 缺少 PSK"))
+                    return
+                }
+                self.recvKey = Self.deriveSubkey(psk: userPSK, salt: salt,
                                                  length: self.method.keyLength)
                 self.recvNonce = SSNonce()
                 let plainLength = 1 + 8 + saltLength + 2
@@ -387,13 +431,28 @@ enum Shadowsocks2022Method {
         }
     }
 
-    /// Clash 里 `password` 是 base64 的 PSK；补齐被省掉的 `=` 再解码。
-    func decodePSK(_ text: String) -> Data? {
-        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty else { return nil }
-        let remainder = s.count % 4
-        if remainder != 0 { s += String(repeating: "=", count: 4 - remainder) }
-        guard let data = Data(base64Encoded: s), data.count == keyLength else { return nil }
-        return data
+    /// EIH 只对 AES 方式成立；ChaCha 多用户交给 Go。
+    var supportsMultiUser: Bool {
+        switch self {
+        case .chacha20poly1305: return false
+        case .aes128gcm, .aes256gcm: return true
+        }
+    }
+
+    /// Clash 里 `password` 是 base64 PSK；多用户用冒号分隔（最后一个是用户 PSK）。
+    /// 补齐被省掉的 `=` 再解码。
+    func decodePSKs(_ text: String) -> [Data]? {
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return nil }
+        var out: [Data] = []
+        for part in parts {
+            var s = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !s.isEmpty else { return nil }
+            let remainder = s.count % 4
+            if remainder != 0 { s += String(repeating: "=", count: 4 - remainder) }
+            guard let data = Data(base64Encoded: s), data.count == keyLength else { return nil }
+            out.append(data)
+        }
+        return out
     }
 }

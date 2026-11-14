@@ -18,7 +18,7 @@
 | Trojan（TLS + SHA224） | `ne/Proxy/TrojanDialer.swift` | 与 sing-box 互通，27.2 MB/s |
 | AnyTLS（单流 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s |
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
-| Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305，单用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
+| Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305；单用户 + EIH 多用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
 | WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
@@ -95,7 +95,7 @@
 |---|---|---|---|
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
-| 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户；2022 多用户 EIH 走 Go） |
+| 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
 | 3 | vless / vmess（TCP / TLS / WS） | 原生 Swift + `Network.framework` TLS | ✅（grpc、vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
 | 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
@@ -227,8 +227,16 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
    2B 长度），不是「头 + 再一个长度块」。客户端要校验时间戳 ±30s 和回显
    的请求 salt。
 
-多用户（identity headers / EIH）没做：`decodePSK` 只接受与 key 等长的
-单用户 PSK，其它配置继续走 Go。BLAKE3 的实现与官方向量校验在
+多用户（SIP023 EIH）已支持：`password` 是冒号分隔的 PSK 列表，**最后一个是
+用户 PSK**，前面的是身份 PSK。salt 之后依次写 16 字节身份头：
+
+```
+identity_subkey = BLAKE3 derive_key("shadowsocks 2022 identity subkey", identityPSK + salt)
+header = AES-ECB(identity_subkey, first16(BLAKE3(下一层 PSK)))
+```
+
+EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置由
+`supports()` 拒绝、走 Go。BLAKE3 的实现与官方向量校验在
 `ne/Proxy/Blake3.swift` / `Tools/Blake3Check`。
 
 ### 4.16 VLESS 的地址格式与变体边界
@@ -392,7 +400,6 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 ## 八、下一步
 
 1. vless / trojan / vmess 的 `grpc` 传输（或明确长期留给 Go）
-2. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
-3. AnyTLS 会话复用（连接密集时减少握手 RTT）
+2. AnyTLS 会话复用（连接密集时减少握手 RTT）
 4. 决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
 5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
