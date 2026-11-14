@@ -18,7 +18,8 @@ import Network
 final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ss", "shadowsocks"] }
 
-    static func supports(config: [String: String]) -> Bool {
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
         guard config["plugin"]?.isEmpty != false else { return false }
         let name = config["cipher"] ?? config["method"] ?? ""
         let password = config["password"] ?? ""

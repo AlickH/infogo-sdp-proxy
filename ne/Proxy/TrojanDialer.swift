@@ -17,7 +17,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["trojan"] }
 
     /// ws / grpc 是另一套传输封装，目前没有原生实现，交给 Go。
-    static func supports(config: [String: String]) -> Bool {
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
         return network == "tcp" || network.isEmpty
     }

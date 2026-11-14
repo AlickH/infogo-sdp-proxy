@@ -19,6 +19,7 @@
 | AnyTLS（单流 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s |
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305，单用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
+| VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
 | 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 五个协议实过 200MB |
@@ -53,6 +54,7 @@
 | anytls | 24.0 MB/s |
 | ss (aes-128-gcm) | 23.3 MB/s |
 | ss2022 (aes-256-gcm) | 24.8 MB/s |
+| vless (TLS) | 21.7 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -88,7 +90,8 @@
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户；2022 多用户 EIH 走 Go） |
-| 3 | vmess、vless（无 reality） | 原生 Swift（或 v2ray-core MIT 辅助） | 未开始 |
+| 3 | vless（TCP / TLS） | 原生 Swift + `Network.framework` TLS | ✅（ws/grpc/flow/REALITY 走 Go） |
+| 3b | vmess | 原生 Swift（或 v2ray-core MIT 辅助） | 未开始 |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
 | 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 待决策 |
@@ -223,7 +226,18 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
 单用户 PSK，其它配置继续走 Go。BLAKE3 的实现与官方向量校验在
 `ne/Proxy/Blake3.swift` / `Tools/Blake3Check`。
 
-### 4.16 抓协议 bug 的方法
+### 4.16 VLESS 的地址格式与变体边界
+
+- **先端口后地址**：VLESS 请求是 `ver | uuid | addons 长度 | addons | cmd |
+  port(2B) | atyp | addr`，与 SOCKS5 的「地址 + 端口」顺序相反。
+- **地址族编号不同**：VLESS 是 1=IPv4、2=域名、3=IPv6（SOCKS5 是 1/3/4）。
+- 响应以 `ver(0) | addons 长度 | addons` 开头，剥掉之后才是裸 TCP；
+  头可能和首批数据一起到达，所以延迟到第一次 receive 再读。
+- `flow: xtls-rprx-vision` 需要 XTLS（定制 TLS 记录层），`network: ws/grpc`
+  是另一套传输封装，`reality-opts` 需要可控 ClientHello——这三类都
+  `supports()` 拒绝、继续走 Go，不要用「去掉 flow 直接连」糊弄。
+
+### 4.17 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -238,6 +252,7 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
 | Shadowsocks | `shadowsocks/go-shadowsocks2` | Apache-2.0 | 可直接用；SIP004 帧格式 |
 | Shadowsocks 2022 | [SIP022](https://github.com/shadowsocks/shadowsocks-org/blob/main/docs/doc/sip022.md) | 规范文档 | 本实现按规范写，未抄实现代码 |
 | BLAKE3 | [BLAKE3 reference](https://github.com/BLAKE3-team/BLAKE3) | CC0 / Apache-2.0 | 只读规范与测试向量 |
+| VLESS | [Xray-core 协议文档](https://github.com/XTLS/Xray-core) | MPL-2.0 | 只读线上格式 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
 | Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 完整客户端，好接 |
@@ -307,7 +322,9 @@ swiftc -O ne/Proxy/Blake3.swift Tools/Blake3Check/main.swift -o build/blake3chec
     "tls": { "enabled": true, "certificate_path": "/tmp/cert.pem", "key_path": "/tmp/key.pem" } },
   { "type": "socks",  "listen_port": 14446, "users": [{ "username": "u1", "password": "p1" }] },
   { "type": "shadowsocks", "listen_port": 14447, "method": "aes-128-gcm", "password": "sspass123" },
-  { "type": "shadowsocks", "listen_port": 14450, "method": "2022-blake3-aes-256-gcm", "password": "<base64 32 字节 PSK>" }
+  { "type": "shadowsocks", "listen_port": 14450, "method": "2022-blake3-aes-256-gcm", "password": "<base64 32 字节 PSK>" },
+  { "type": "vless", "listen_port": 14460, "users": [{ "uuid": "<uuid>" }] },
+  { "type": "vless", "listen_port": 14461, "users": [{ "uuid": "<uuid>" }], "tls": { /* 同上 */ } }
 ]
 ```
 
@@ -330,9 +347,9 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. 阶段 3：vmess / vless（先无 REALITY；必要时用 v2ray-core 的 MIT 代码做辅助）
+1. 阶段 3：vmess（AEAD 头；必要时用 v2ray-core 的 MIT 代码做辅助）
 2. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
-3. 补 trojan 的 ws / grpc 传输（或明确长期留给 Go）
+3. vless 的 ws / grpc、trojan 的 ws / grpc（或明确长期留给 Go）
 4. AnyTLS 会话复用（连接密集时减少握手 RTT）
 5. 每完成一个协议：加进 `NativeProxyTypes` + 跑 `run-proxy-probe.sh` + 更新本文档状态表
 6. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计

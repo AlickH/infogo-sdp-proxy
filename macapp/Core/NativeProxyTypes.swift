@@ -32,6 +32,8 @@ enum NativeProxyTypes {
               hint: "填 server / port / password，通常配 sni"),
         .init(type: "ss", title: "Shadowsocks",
               hint: "填 server / port / cipher / password（经典 AEAD 或 2022）"),
+        .init(type: "vless", title: "VLESS",
+              hint: "填 server / port / uuid，可选 tls / sni"),
     ]
 
     static func entry(for type: String) -> Entry? {

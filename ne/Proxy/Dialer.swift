@@ -38,7 +38,9 @@ protocol ProxyDialer: AnyObject {
     ///
     /// 返回 false 时该节点继续走 Go——这不是兜底，而是「这个变体还没迁移」
     /// （例如 trojan 的 network: ws）。用不支持的配置去拨号只会失败得更晚。
-    static func supports(config: [String: String]) -> Bool
+    /// maps 放嵌套选项（reality-opts / ws-opts / grpc-opts）。
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool
 
     init(name: String, config: [String: String], maps: [String: [String: String]])
 
@@ -52,7 +54,8 @@ protocol ProxyDialer: AnyObject {
 }
 
 extension ProxyDialer {
-    static func supports(config: [String: String]) -> Bool { true }
+    static func supports(config: [String: String],
+                          maps: [String: [String: String]]) -> Bool { true }
 }
 
 enum DialerError: LocalizedError {
@@ -90,6 +93,7 @@ final class DialerRegistry: @unchecked Sendable {
         TrojanDialer.self,
         AnyTLSDialer.self,
         ShadowsocksDialer.self,
+        VLESSDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
@@ -132,7 +136,7 @@ final class DialerRegistry: @unchecked Sendable {
         // 同一份实现的两个变体）。字段里没有 type，这里补进去。
         var cfg = config
         cfg["type"] = type.lowercased()
-        guard impl.supports(config: cfg) else { return false }
+        guard impl.supports(config: cfg, maps: maps) else { return false }
         let d = impl.init(name: policy, config: cfg, maps: maps)
         lock.lock(); dialers[policy] = d; lock.unlock()
         return true
