@@ -163,7 +163,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ `BandwidthConfig`；`tsbridge/hy2_test.go` 单测通过；订阅节点 1000/5000 Mbps 现在走 Brutal |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
-| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |
+| EasyTier 真实 UDP | **已打通**：UDPTransport 的 `isComplete` 修复（UDP 每包 true，不是连接关闭）后，双向会话/peer/路由/IPv4 包 8/8；WAN/NAT/relay/双设备待验证 |
 | EasyTier 稳定性 | in-memory 自检连续 3 次 8/8 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
@@ -224,7 +224,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
-| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8，真实 UDP 单向 session 仍未打通（B→A 可，A→B 不行），状态 UI 也待补 | 🟠 WIP |
+| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8 + **真实 UDP 8/8**；WAN/NAT/双设备与状态 UI 待补 | 🟢 本地 UDP 完成 |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 

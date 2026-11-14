@@ -423,12 +423,15 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - 自检：`./scripts/run-easytier-selftest.sh` 用 in-memory transport 起两个
     `MeshEngine`，握手/会话建立/IPv4/IPv6 加密包转发 8 项全过。
   - **真实 UDP 探测**（两个 MeshEngine 各开 UDP listener，B 往 A 的 bootstrap）：
-    双方 peer 能互相发现；修了 UDPTransport 的「每次 send 新建连接并立即
-    cancel、响应打到已关闭端口」问题（现在按远端 endpoint 复用连接，从
-    listener 侧连接回包）。另外给 PeerManager 加了「sessionOffer 先到就建
-    占位 peer」的修复。当前状态：单向 bootstrap 下 **B→A 的 session 能建立，
-    A→B 仍不能**；in-memory 数据面保持 8/8。真实 UDP 的握手状态机仍是
-    Spotier Swift 内核的 WIP。
+    双方 peer 能互相发现；修了 UDPTransport 的三处问题：
+    1. 每次 send 新建连接并立即 cancel、响应打到已关闭端口（改为按远端
+       endpoint 复用连接）；
+    2. 从 listener 侧连接回包（源端口才是监听端口）；
+    3. **UDP 的 `isComplete` 每个 datagram 都是 true，不是 TCP 的「连接关闭」**；
+       之前的 receive 循环在第一个包后就停止，导致后续 hello/answer 全丢。
+    修完后**真实 UDP 双向会话/路由/IPv4 加密包都通过**（8/8，
+    `./scripts/run-easytier-udp-selftest.sh`）。
+  - 仍待验证：真实 WAN/NAT、relay/hole-punch、双设备；状态 UI。
   - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、真实 UDP/双设备
     互通还没全部打勾；真实网络端到端要补验证后才能算完成。
 

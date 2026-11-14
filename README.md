@@ -376,6 +376,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/TSBridgeRuntime.swift` | 调用 `Tsbridge` framework 的 `TailscaleRuntime` 实现 |
 | `Tools/TSTunnelSelfTest.swift` | 宿主层端到端自检（40 项，无需签名/引擎/扩展上下文） |
 | `Tools/EasyTierSelfTest.swift`、`scripts/run-easytier-selftest.sh` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6） |
+| `Tools/EasyTierUDPSelfTest.swift`、`scripts/run-easytier-udp-selftest.sh` | EasyTier 真实 UDP 自检（UDP listener/bootstrap/双向会话/路由/IPv4 包，8 项） |
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/NativeProbeSelfTest.swift`、`Tools/SOCKS5TestServer.py`、`scripts/run-native-probe-selftest.sh` | 原生延迟探测的运行时自检（本地 SOCKS5 服务端 + `DialerRegistry.probe`） |
 | `Tools/RouteTableSelfTest.swift`、`scripts/run-route-table-selftest.sh` | 路由表/IPPrefix 自检：最长前缀、/0、/32、stream policy、IHL 端口解析（23 项） |
@@ -486,6 +487,13 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 ```bash
 ./scripts/run-zt-engine-selftest.sh
 # mock transport：managed IP/路由/MTU/DNS/动态路由/start 透传/deliver/stop
+```
+
+### EasyTier 真实 UDP 自检（无需签名）
+
+```bash
+./scripts/run-easytier-udp-selftest.sh
+# 两个 MeshEngine 各开 UDP listener；双向会话/路由/IPv4 包 8 项
 ```
 
 ### EasyTier Swift 内核自检（无需网络/签名）

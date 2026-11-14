@@ -129,7 +129,9 @@ final class UDPTransport: Transport, @unchecked Sendable {
                     remoteEndpoint: remoteEndpoint
                 ))
             }
-            if isComplete { return }
+            // UDP 的每个 datagram 都是 isComplete = true；不能把它当成
+            // 连接关闭（TCP 语义）。这里必须继续 re-arm，否则只会读到第一个包。
+            _ = isComplete
             self.receive(on: connection, inbound: inbound)
         }
     }
