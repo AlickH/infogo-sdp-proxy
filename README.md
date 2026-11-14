@@ -378,6 +378,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/EasyTierSelfTest.swift`、`scripts/run-easytier-selftest.sh` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6） |
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/NativeProbeSelfTest.swift`、`Tools/SOCKS5TestServer.py`、`scripts/run-native-probe-selftest.sh` | 原生延迟探测的运行时自检（本地 SOCKS5 服务端 + `DialerRegistry.probe`） |
+| `Tools/RouteTableSelfTest.swift`、`scripts/run-route-table-selftest.sh` | 路由表/IPPrefix 自检：最长前缀、/0、/32、stream policy、IHL 端口解析（23 项） |
 | `Tools/TransportLibsProbe.c`、`scripts/build-transport-libs.sh` | BoringSSL + ngtcp2 + nghttp3 + nghttp2 的 macOS arm64 静态库构建/链接探针 |
 | `scripts/package-transport-libs.sh`、`Tools/TransportLibsSwiftProbe.swift` | 把上述静态库打包成 `Vendor/SDPTransport.xcframework`（static framework），Swift `import SDPTransport` 探针 |
 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 原生转发基准（不经 NE） |
@@ -451,6 +452,13 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 > 运行时仍未上真机验证**：WG / TS 的内存隧道与 SDP 的 socketpair 管道共用同一条
 > `NEPacketTunnelNetworkSettings` 后是否冲突、开关单独启停是否互不影响，都需要装到
 > `/Applications` 后实测。任一路由未命中时包会落到 SDP 兜底（未启用则丢弃），不会静默串流。
+
+### 路由表自检（无需网络/签名）
+
+```bash
+./scripts/run-route-table-selftest.sh
+# 23 项：mask/前缀、最长前缀、/0、/32、stream policy、TCP/UDP/带选项端口
+```
 
 ### Trojan UDP 自检
 
