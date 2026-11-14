@@ -382,8 +382,11 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
     `prepare` 并触发 `networkChange`；`MergedProvider.reapplySettings` 里新增
     `dispatcher.refreshRoutes()`，否则 includedRoutes 已把网段吸进隧道、分类器
     却还没有对应路由。
-  - 已用控制器无关的 ad-hoc 网络 `ff00160050000000` 验证 Go 桥：节点成功拿到
-    `fcaf:...` 地址，Stop 能解除阻塞的读；NE/App 构建通过。
+  - **端到端已验证**（本地 controller，测试后已移除）：VPS 上跑 ZeroTier 官方
+    controller，建网络 `2ae5666725a1b2c3`（10.147.17.0/24），Mac 上两个
+    `tsbridge` 节点分别拿到 10.147.17.121 / .152；控制器授权后双方
+    `online`、有 peer path，双向 UDP ping/echo 通过 `iplink` 包 API 正常收发。
+    这验证了 Go 桥的加入/授权/managed IP/路由与数据面。
   - **还没做**：真实 ZeroTier 网络（需要 controller/network ID）的端到端验证、
     状态 UI、DNS 下发。配置里 `type: zerotier` 的节点现在会走原生引擎，不再走
     mihomo 的 zerotier 出站。

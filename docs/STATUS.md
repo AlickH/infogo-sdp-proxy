@@ -107,6 +107,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | SSR supports | tls obfs / auth_aes128_md5 / chacha / aes-128 / 默认值六种组合全部符合预期 |
 | ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
+| ZeroTier 端到端 | 本地 controller 网络 `2ae5666725a1b2c3`（10.147.17.0/24）：两个 tsbridge 节点拿到 .121/.152，授权后双向 UDP ping/echo 通过 Go 桥 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；UDPTransport 的连接复用/listener 回包已修，PeerManager 握手改动回滚（会让 in-memory 不稳定），握手逻辑仍是 WIP |
@@ -168,7 +169,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
 | 5 | TUIC 的 UDP（Packet/datagram）与 `sni != server` 节点走 Go（TCP 已原生） | 🟡 部分原生 |
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 7 | ZeroTier 引擎已接入 MergedProvider，但真实网络端到端、状态 UI、DNS 尚未验证 | 🟡 待验证 |
+| 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
 | 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 数据面 8/8，但真实 UDP session 握手仍未完成（内核 WIP），状态 UI 也待补 | 🟠 WIP |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
