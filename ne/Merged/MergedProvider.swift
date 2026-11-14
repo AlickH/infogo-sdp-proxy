@@ -61,6 +61,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
 
         let profile = Self.loadProfile()
+        if let mismatch = DialerRegistry.catalogMismatch() {
+            Diag.log("proxy", mismatch)
+        }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
         var built = buildEngines(nodeSpecs)
         if let stream = registerStreamProxies(profile: profile, cfg: cfg) {

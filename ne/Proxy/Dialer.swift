@@ -58,6 +58,19 @@ final class DialerRegistry: @unchecked Sendable {
         return m
     }()
 
+    /// 界面的菜单清单与真实实现是否一致。
+    ///
+    /// 两边是分开维护的（界面在 App target，实现在扩展），不一致会导致
+    /// 「菜单里能选但没有原生实现」或反过来。启动时比一次，写日志暴露。
+    static func catalogMismatch() -> String? {
+        let real = Set(byType.keys)
+        let listed = Set(NativeProxyTypes.all.map { $0.type })
+        if real == listed { return nil }
+        let onlyUI = listed.subtracting(real).sorted()
+        let onlyImpl = real.subtracting(listed).sorted()
+        return "菜单与实现不一致：仅菜单\(onlyUI) 仅实现\(onlyImpl)"
+    }
+
     /// 判断某协议是否已有原生实现（供注册阶段决定走哪边）
     static func supports(type: String) -> Bool {
         byType[type.lowercased()] != nil

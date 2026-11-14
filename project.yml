@@ -105,6 +105,7 @@ targets:
       - path: ne/Resources
         buildPhase: resources
       - path: macapp/Core/Profile.swift
+      - path: macapp/Core/NativeProxyTypes.swift
       - path: ne/Merged/GeoIP.swift
       - path: macapp/Core/RuleSet.swift
       - path: macapp/Core/ProxyProviderLoader.swift

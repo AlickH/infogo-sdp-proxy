@@ -46,6 +46,8 @@ enum MainSection: String, CaseIterable, Identifiable {
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
     @State private var selection: MainSection = .overview
+    /// 正在新建的代理类型（nil 表示不显示表单）
+    @State private var newProxyType: String?
     @StateObject private var nav = Navigation()
     @ObservedObject private var tour = SnapshotTour.shared
     /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
@@ -149,6 +151,12 @@ struct MainWindowView: View {
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
+            .sheet(item: Binding(
+                get: { newProxyType.map(ProxyTypeBox.init) },
+                set: { newProxyType = $0?.type }
+            )) { box in
+                ProxyEditSheet(type: box.type)
+            }
             .sheet(isPresented: $showGeneralSettings) {
                 GeneralSettingsSheet(model: model)
             }
@@ -173,6 +181,11 @@ struct MainWindowView: View {
             }
         }
         .frame(minWidth: 760, minHeight: 560)
+    }
+
+    private struct ProxyTypeBox: Identifiable {
+        let type: String
+        var id: String { type }
     }
 
     /// 概览页内容：不放在 ScrollView 里，才能让开关居中、卡片贴底
@@ -237,8 +250,22 @@ struct MainWindowView: View {
             // 新增/修改走「配置」面板，避免两处入口。
             ToolbarItem(placement: .primaryAction) { EmptyView() }
 
-        case .proxies, .settings:
-            // 两页的操作都在页内完成，工具栏不额外分叉
+        case .proxies:
+            // 「+」：新建节点。菜单项来自「已迁移到原生实现」的类型清单，
+            // 迁移一个协议就多一个选项，没有原生实现的类型不出现在这里。
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    ForEach(NativeProxyTypes.all, id: \.type) { e in
+                        Button(e.title) { newProxyType = e.type }
+                    }
+                } label: {
+                    Label("添加代理", systemImage: "plus")
+                }
+                .menuIndicator(.hidden)
+                .help("添加代理节点")
+            }
+
+        case .settings:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }

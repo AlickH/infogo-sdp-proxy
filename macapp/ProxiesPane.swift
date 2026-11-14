@@ -12,6 +12,7 @@ struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
+    @State private var editingProxy: String?
     @State private var viewingProvider: String?
     @State private var editingProvider: String?
 
@@ -25,10 +26,15 @@ struct ProxiesPane: View {
                 // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
                 // 属于各自的订阅源，挂在下面的「代理组」里，不该混进这里。
                 ForEach(store.profile.proxies) { p in
-                    row(title: p.name,
-                        subtitle: proxySubtitle(p),
-                        trailing: p.type,
-                        icon: icon(for: p.type))
+                    Button {
+                        editingProxy = p.name
+                    } label: {
+                        row(title: p.name,
+                            subtitle: proxySubtitle(p),
+                            trailing: p.type,
+                            icon: icon(for: p.type))
+                    }
+                    .buttonStyle(.plain)
                 }
             } header: {
                 Text("代理")
@@ -64,6 +70,14 @@ struct ProxiesPane: View {
         }
         .formStyle(.grouped)
         .sheet(item: Binding(
+            get: { editingProxy.map(ProxyEditBox.init) },
+            set: { editingProxy = $0?.name }
+        )) { box in
+            ProxyEditSheet(type: store.profile.proxies
+                            .first { $0.name == box.name }?.type ?? "",
+                           existingName: box.name)
+        }
+        .sheet(item: Binding(
             get: { viewingProvider.map(NameBox.init) },
             set: { viewingProvider = $0?.name }
         )) { box in
@@ -78,6 +92,11 @@ struct ProxiesPane: View {
     }
 
     /// sheet(item:) 需要一个 Identifiable，String 不满足
+    private struct ProxyEditBox: Identifiable {
+        let name: String
+        var id: String { name }
+    }
+
     private struct NameBox: Identifiable {
         let name: String
         var id: String { name }

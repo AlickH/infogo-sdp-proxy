@@ -192,6 +192,24 @@ struct Profile: Equatable {
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
         /// 界面据此渲染，新增类型只要在这里补一行。
+        /// 该类型下哪些字段是必填的。
+        ///
+        /// 单独列而不是塞进 `Field`：schema 要给几十种类型各写一遍，
+        /// 必填是少数几个关键字段，集中在这里一眼能看全。
+        static func requiredKeys(for type: String) -> Set<String> {
+            switch type.lowercased() {
+            case "wireguard":
+                return ["privateKey", "address", "peerPublicKey", "endpoint"]
+            case "sdp":
+                return ["gateway", "token"]
+            case "tailscale":
+                return []
+            default:
+                // 流式代理：至少要有服务器和端口
+                return ["server", "port"]
+            }
+        }
+
         static func schema(for type: String) -> [Field] {
             switch type.lowercased() {
             case "wireguard":
