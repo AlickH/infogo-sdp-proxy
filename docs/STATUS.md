@@ -140,6 +140,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | VLESS REALITY UDP | `XrayUDPDial`（core.Dial Network_UDP）+ `GoXrayUDPTransport`；本机 Xray REALITY+Vision 服务端，DNS 查询 61 字节响应 PASS；订阅 vless 60 节点 TCP+UDP |
 | SS UDP | 经典 AEAD SIP004；本机 sing-box SS（aes-128-gcm）+ UDP echo，Swift `pong:hello-ss-udp` PASS；订阅 ss 2 节点 TCP+UDP（2022 UDP 未接） |
 | HY2 Gecko | `obfs=gecko` + 可选 min/max；本机 Hysteria 2.13.0 gecko 服务端，`GET /generate_204` → 204（PASS） |
+| HY2 端口跳跃 | `ports` + `hop-interval`（≥5，默认 30）走 udphop；VPS Linux Hysteria 22000-22010 + Go 客户端 baidu `HTTP/1.1 200` PASS |
 | SS2022 UDP | SIP022：AES-ECB 头 + BLAKE3 会话子密钥 + AEAD；本机 sing-box SS2022 + UDP echo，`pong:hello-ss2022-udp` PASS（AES 单 PSK） |
 | Snell v1–v4 | 自写 Go：v4 帧/padding + v1–v3 shadowaead；本机 mihomo Snell v1/v2/v3/v4 四种配置 Go 都拿到 HTTP 200；v4 Swift E2E PASS；engine/菜单接入 |
 | Snell 单测 | v4 帧（salt/header/padding/载荷）与 v1–v3 长度/载荷块 + zero chunk；版本 1–4 配置、非法版本/缺 psk/带 obfs 明确拒绝 |

@@ -397,8 +397,10 @@ struct Profile: Equatable {
                     .init("port", "端口", hint: "443"),
                     .init("password", "密码", secret: true),
                     .init("sni", "SNI"),
-                    .init("obfs", "混淆", hint: "salamander"),
+                    .init("obfs", "混淆", hint: "salamander / gecko"),
                     .init("obfs-password", "混淆密码", secret: true),
+                    .init("ports", "端口跳跃", hint: "20000-30000,443（可选）"),
+                    .init("hop-interval", "跳跃间隔", hint: "秒，最小 5，默认 30"),
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 

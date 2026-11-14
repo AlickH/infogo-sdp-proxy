@@ -23,6 +23,7 @@ import (
 
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/apernet/hysteria/extras/v2/obfs"
+	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 )
 
 type hy2Config struct {
@@ -37,6 +38,8 @@ type hy2Config struct {
 	GeckoMax     int
 	UpBps        uint64
 	DownBps      uint64
+	Ports        string
+	HopSeconds   int
 }
 
 type hy2Proxy struct {
@@ -50,10 +53,21 @@ type hy2ConnFactory struct {
 	psk    []byte
 	minPkt int
 	maxPkt int
+	hop    *udphop.UDPHopAddr
+	hopMin time.Duration
+	hopMax time.Duration
 }
 
 func (f *hy2ConnFactory) New(addr net.Addr) (net.PacketConn, error) {
-	conn, err := net.ListenUDP("udp", nil)
+	var conn net.PacketConn
+	var err error
+	if f.hop != nil {
+		conn, err = udphop.NewUDPHopPacketConn(f.hop,
+			udphop.HopIntervalConfig{Min: f.hopMin, Max: f.hopMax},
+			func() (net.PacketConn, error) { return net.ListenUDP("udp", nil) })
+	} else {
+		conn, err = net.ListenUDP("udp", nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -223,12 +237,26 @@ func (p *hy2Proxy) ensureClient() (client.Client, error) {
 	if p.client != nil {
 		return p.client, nil
 	}
-	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(p.cfg.Server, strconv.Itoa(p.cfg.Port)))
-	if err != nil {
-		return nil, fmt.Errorf("服务器地址无效: %w", err)
+	var serverAddr net.Addr
+	var hopAddr *udphop.UDPHopAddr
+	if p.cfg.Ports != "" {
+		var err error
+		hopAddr, err = udphop.ResolveUDPHopAddr(
+			net.JoinHostPort(p.cfg.Server, p.cfg.Ports))
+		if err != nil {
+			return nil, fmt.Errorf("端口跳跃地址无效: %w", err)
+		}
+		serverAddr = hopAddr
+	} else {
+		addr, err := net.ResolveUDPAddr("udp",
+			net.JoinHostPort(p.cfg.Server, strconv.Itoa(p.cfg.Port)))
+		if err != nil {
+			return nil, fmt.Errorf("服务器地址无效: %w", err)
+		}
+		serverAddr = addr
 	}
 	cfg := &client.Config{
-		ServerAddr: addr,
+		ServerAddr: serverAddr,
 		Auth:       p.cfg.Auth,
 		TLSConfig: client.TLSConfig{
 			ServerName:         p.cfg.SNI,
@@ -239,15 +267,25 @@ func (p *hy2Proxy) ensureClient() (client.Client, error) {
 			MaxRx: p.cfg.DownBps,
 		},
 	}
-	if p.cfg.ObfsPassword != "" {
+	if p.cfg.ObfsPassword != "" || hopAddr != nil {
 		kind := p.cfg.ObfsType
-		if kind == "" {
+		if kind == "" && p.cfg.ObfsPassword != "" {
 			kind = "salamander"
 		}
-		cfg.ConnFactory = &hy2ConnFactory{
+		hopSeconds := p.cfg.HopSeconds
+		if hopSeconds <= 0 {
+			hopSeconds = 30
+		}
+		factory := &hy2ConnFactory{
 			kind: kind, psk: []byte(p.cfg.ObfsPassword),
 			minPkt: p.cfg.GeckoMin, maxPkt: p.cfg.GeckoMax,
+			hop: hopAddr,
 		}
+		if hopAddr != nil {
+			factory.hopMin = time.Duration(hopSeconds) * time.Second
+			factory.hopMax = factory.hopMin
+		}
+		cfg.ConnFactory = factory
 	}
 	c, info, err := client.NewClient(cfg)
 	if err != nil {
@@ -271,6 +309,8 @@ func parseHy2Config(m map[string]any) (hy2Config, error) {
 		GeckoMax:     intField(m, "obfs-max-packet-size"),
 		UpBps:        bandwidthField(m, "up"),
 		DownBps:      bandwidthField(m, "down"),
+		Ports:        stringField(m, "ports"),
+		HopSeconds:   intField(m, "hop-interval"),
 	}
 	if cfg.Server == "" {
 		return cfg, fmt.Errorf("hysteria2 缺少 server")
