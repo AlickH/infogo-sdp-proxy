@@ -344,7 +344,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + `features` 开关 |
 | `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
 | `ne/Merged/SDPEngine.swift` | SDP 引擎：socketpair + hev（lwIP + SOCKS5）代理管道 |
-| `ne/Merged/WGEngine.swift` | WireGuard 引擎：wgbridge 内存隧道（`TsbridgeWg*`） |
+| `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
 | `ne/Merged/TSEngine.swift` | Tailscale 引擎：`TSBridgeRuntime(ownsFlow: false)` + `Tsbridge` framework |
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
