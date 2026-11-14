@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `92e5a51`（`feat(zerotier): 并入 Tsbridge framework，接入 MergedProvider 引擎`）。
+> 截至提交 `01d1fe8`（`feat(easytier): vendored MIT Swift core (Spotier) + EasyTierEngine`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `92e5a51` |
+| 最新提交 | `01d1fe8` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `01d1fe8` | EasyTier 改用 Spotier 的 MIT 纯 Swift 内核 + EasyTierEngine（不再链接 LGPL） |
 | `92e5a51` | ZeroTier 并入 Tsbridge framework + ZeroTierEngine（动态 managed routes） |
 | `bb7dcf3` | ZeroTier Go 桥（MPL-2.0 zerotier-go + iplink）+ Swift runtime |
 | `8db841e` | 原生 ShadowsocksR（origin/plain + aes-128/192/256-cfb） |
@@ -103,6 +104,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | SSR supports | tls obfs / auth_aes128_md5 / chacha / aes-128 / 默认值六种组合全部符合预期 |
 | ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
+| EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过；真实双机互通待验证 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
@@ -162,7 +164,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier 引擎已接入 MergedProvider，但真实网络端到端、状态 UI、DNS 尚未验证 | 🟡 待验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
-| 9 | EasyTier（Rust 核 / easytier-go 均 LGPL-3.0）未决；闭源 App Store 需商业许可/开源/独立进程/clean-room | 🟠 许可决策 |
+| 9 | EasyTier 改用 MIT Swift 内核（Spotier），但该内核仍是 WIP；真实双机互通/状态 UI 待补 | 🟡 待验证 |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
@@ -170,8 +172,8 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
-2. EasyTier 许可方案（商业许可 / 开源 / 独立进程 / clean-room）
+1. EasyTier 内核收尾 + 真实双机端到端（Spotier 验收清单里未打勾的项）
+2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
 5. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
@@ -196,6 +198,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/TUICDialer.swift` | TUIC v5（NetworkConnection<QUIC>、TLS exporter、连接复用） |
 | `ne/Proxy/SSRDialer.swift` | SSR（EVP_BytesToKey、CFB128、origin/plain） |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier（MPL zerotier-go + iplink、并入 Tsbridge、动态 managed routes） |
+| `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier（MIT 纯 Swift mesh 内核，vendored 自 Spotier） |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
