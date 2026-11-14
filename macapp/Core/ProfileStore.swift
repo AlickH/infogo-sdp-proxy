@@ -23,6 +23,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 原始 YAML 文本（界面文本框直接编辑它）
     @Published private(set) var text = ""
 
+    /// 全部配置档案
+    @Published private(set) var entries: [ProfileEntry] = []
+    /// 当前生效的档案 id
+    @Published private(set) var activeID = ""
+
     private let lock = NSLock()
     private var loaded = false
 
@@ -51,6 +56,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !loaded else { return }
         loaded = true
+
+        // 先建目录：老版本只有单个 profile.yaml，这里把它收编成 default
+        let idx = ProfileCatalog.migrateIfNeeded()
+        entries = idx.entries
+        activeID = idx.activeID
+        if let s = ProfileCatalog.read(idx.activeID) {
+            ProfileCatalog.activate(idx.activeID)
+            apply(raw: s)
+            return
+        }
 
         // 优先读用户可见位置（用户可能手工编辑过），没有再读容器内
         var raw: String?
@@ -102,6 +117,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 供页面在订阅更新后主动重算
     func rebuildEffectivePublic() { rebuildEffective() }
+
+    /// 用一段 YAML 更新内存状态（不改磁盘目录）
+    private func apply(raw: String) {
+        text = raw
+        profile = ProfileYAML.parse(raw)
+        rebuildEffective()
+    }
 
     /// 重算展开视图。配置变更或订阅刷新后调用。
     private func rebuildEffective() {
@@ -230,10 +252,121 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     // MARK: - 持久化
 
     private func persist(_ content: String) {
-        // 只有一份文件。两份会在「哪份是权威」上产生歧义，
-        // 而且沙箱内那份扩展根本读不到。
+        // 同时写两处：
+        //   profiles/<activeID>.yaml —— 该档案自己的内容
+        //   profile.yaml             —— 当前生效，扩展读这个
+        // 两者必须同步，否则「编辑了但没生效」。
+        if !activeID.isEmpty {
+            ProfileCatalog.write(activeID, text: content)
+            touchEntry(activeID)
+        }
         guard let url = Self.userVisibleURL else { return }
         try? content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// 更新档案的修改时间并落盘目录
+    private func touchEntry(_ id: String) {
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].updatedAt = Date()
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+    }
+
+    // MARK: - 配置档案管理
+
+    /// 切换到另一份配置。先落盘当前内容，再读入目标并同步到生效文件。
+    @discardableResult
+    func switchTo(_ id: String) -> Bool {
+        guard id != activeID, entries.contains(where: { $0.id == id }) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        ProfileCatalog.write(activeID, text: text)
+        guard let raw = ProfileCatalog.read(id) else { return false }
+        activeID = id
+        ProfileCatalog.activate(id)
+        apply(raw: raw)
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        return true
+    }
+
+    /// 新建一份配置。`mode` 为订阅时传 url，内容先放空模板等拉取。
+    @discardableResult
+    func createProfile(name: String, mode: ProfileEntry.Mode = .text,
+                       url: String = "", content: String? = nil) -> ProfileEntry? {
+        lock.lock(); defer { lock.unlock() }
+        let id = ProfileCatalog.newID(basedOn: name, existing: entries)
+        let body = content ?? (mode == .subscription ? "proxies:\nrules:\n  - MATCH,DIRECT\n"
+                                                     : ProfileCatalog.blankTemplate)
+        guard ProfileCatalog.write(id, text: body) else { return nil }
+        let entry = ProfileEntry(id: id, name: name, mode: mode, url: url, updatedAt: Date())
+        entries.append(entry)
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+        return entry
+    }
+
+    @discardableResult
+    func duplicateProfile(_ id: String) -> ProfileEntry? {
+        guard let e = entries.first(where: { $0.id == id }),
+              let body = ProfileCatalog.read(id) else { return nil }
+        return createProfile(name: e.name + " 副本", mode: e.mode, url: e.url, content: body)
+    }
+
+    func renameProfile(_ id: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        lock.lock(); defer { lock.unlock() }
+        entries[i].name = trimmed
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+    }
+
+    /// 删除。删掉当前生效的那份时自动切到剩下第一条；全删光则重建默认。
+    func deleteProfile(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        entries.removeAll { $0.id == id }
+        ProfileCatalog.remove(id)
+        if entries.isEmpty {
+            let entry = ProfileEntry(id: "default", name: "默认配置", mode: .text,
+                                     url: "", updatedAt: Date())
+            ProfileCatalog.write("default", text: ProfileCatalog.blankTemplate)
+            entries = [entry]
+            activeID = "default"
+            ProfileCatalog.activate("default")
+            apply(raw: ProfileCatalog.blankTemplate)
+        } else if activeID == id {
+            activeID = entries[0].id
+            if let raw = ProfileCatalog.read(activeID) {
+                ProfileCatalog.activate(activeID)
+                apply(raw: raw)
+            }
+        }
+        ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
+    }
+
+    /// 导入：整份 YAML 文本成为一份新配置
+    @discardableResult
+    func importProfile(text raw: String, name: String) -> ProfileEntry? {
+        createProfile(name: name, mode: .text, content: raw)
+    }
+
+    /// 写入指定配置。若它就是当前生效的，同时更新生效文件与内存状态。
+    @discardableResult
+    func replace(text newText: String, profileID id: String) -> Bool {
+        let parsed = ProfileYAML.parse(newText)
+        lock.lock(); defer { lock.unlock() }
+        ProfileCatalog.write(id, text: newText)
+        touchEntry(id)
+        guard id == activeID else { return !parsed.rules.isEmpty }
+        text = newText
+        profile = parsed
+        rebuildEffective()
+        if let url = Self.userVisibleURL {
+            try? newText.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return !parsed.rules.isEmpty
+    }
+
+    /// 导出：写到临时目录，交给调用方弹保存面板
+    func exportText(_ id: String) -> String? {
+        if id == activeID { return text }
+        return ProfileCatalog.read(id)
     }
 
     // MARK: - 默认档案

@@ -12,17 +12,25 @@ struct PolicyPane: View {
     @ObservedObject var store = ProfileStore.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-
-            if store.effective.proxyGroups.isEmpty {
-                emptyState
-            } else {
-                ForEach(Array(store.effective.proxyGroups.enumerated()), id: \.element.id) { idx, group in
-                    groupCard(index: idx, group: group)
+        // 与代理/规则/设置页同一套容器：Form(.grouped)
+        Form {
+            Section {
+                if store.effective.proxyGroups.isEmpty {
+                    Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(store.effective.proxyGroups.enumerated()),
+                            id: \.element.id) { idx, group in
+                        groupCard(index: idx, group: group)
+                    }
                 }
+            } header: {
+                Text("策略组")
+            } footer: {
+                Text("规则引用组名；切换出口只改组成员选择，不用改规则。")
             }
         }
+        .formStyle(.grouped)
     }
 
     private var header: some View {

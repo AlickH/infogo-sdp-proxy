@@ -8,6 +8,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case policy
     case logs
     case proxies
+    case settings
 
     var id: String { rawValue }
 
@@ -18,6 +19,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .policy: return "策略"
         case .logs: return "日志"
         case .proxies: return "代理"
+        case .settings: return "设置"
         }
     }
 
@@ -28,6 +30,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .logs: return "text.alignleft"
         case .proxies: return "server.rack"
+        case .settings: return "gearshape"
         }
     }
 
@@ -36,7 +39,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 「代理」只有一个入口。之前是 SDP / WireGuard / Tailscale 三条硬编码
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
-    static let topLevel: [MainSection] = [.overview, .rules, .policy, .proxies, .logs]
+    static let topLevel: [MainSection] = [.overview, .rules, .policy, .proxies, .logs, .settings]
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -113,9 +116,12 @@ struct MainWindowView: View {
                             .onDisappear { logSearch = ""; logSearchOpen = false }
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
-                    } else if selection == .proxies {
-                        // 代理页用 Form(.grouped)：它自己管滚动与背景。
-                        // 套在外层 ScrollView 里会没有固有高度、内容区空白。
+                    } else if selection == .proxies || selection == .rules
+                                || selection == .policy || selection == .settings {
+                        // 这四页都是 Form(.grouped)：自己管滚动、背景与
+                        // 内边距。套在外层 ScrollView 里会没有固有高度，
+                        // 内容区整个空白；再加 24/16 的 padding 也会和
+                        // Form 自带的内边距叠加，各页边距不一致。
                         detail
                     } else {
                         ScrollView {
@@ -216,9 +222,8 @@ struct MainWindowView: View {
             // 新增/修改走「配置」面板，避免两处入口。
             ToolbarItem(placement: .primaryAction) { EmptyView() }
 
-        case .proxies:
-            // 代理页的所有操作（新增节点、导入配置）都在页内完成，
-            // 工具栏不再按协议分叉——合并成一个 tab 后没有必要。
+        case .proxies, .settings:
+            // 两页的操作都在页内完成，工具栏不额外分叉
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }
@@ -232,6 +237,7 @@ struct MainWindowView: View {
         case .logs: EmptyView()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)
+        case .settings: SettingsPane(model: model)
         }
     }
 }

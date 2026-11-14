@@ -1069,33 +1069,40 @@ struct TSEditSheet: View {
 
 /// 面板顶栏：✕ / 标题 / ✓。规则、节点、配置等面板共用，保证形制一致。
 @ViewBuilder
-func sheetHeader(_ title: String,
-                 onCancel: @escaping () -> Void,
-                 onConfirm: @escaping () -> Void) -> some View {
-    VStack(spacing: 0) {
-        HStack {
-            Button(action: onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 28)
-                    .background(Color.secondary.opacity(0.15))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.borderless)
+/// 圆形液态玻璃按钮：系统在 macOS 26 上的按钮材质。
+/// 圆角、高光、按下反馈全由系统给，不要自己画底色和描边。
+func glassCircleButton(_ symbol: String, help: String,
+                       tint: Color? = nil,
+                       action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: symbol)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(tint ?? .primary)
+            .frame(width: 30, height: 30)
+            .glassEffect(.regular.interactive(), in: .circle)
+    }
+    .buttonStyle(.plain)
+    .help(help)
+}
 
+/// sheet 的标准标题栏：左关闭、中标题、右确认。
+///
+/// `trailing` 用来在确认按钮左侧插入额外操作（同样用
+/// `glassCircleButton` 生成，保持一致的尺寸与材质）。
+func sheetHeader<Trailing: View>(_ title: String,
+                                 onCancel: @escaping () -> Void,
+                                 onConfirm: @escaping () -> Void,
+                                 @ViewBuilder trailing: () -> Trailing = { EmptyView() })
+    -> some View {
+    VStack(spacing: 0) {
+        HStack(spacing: 8) {
+            glassCircleButton("xmark", help: "取消", action: onCancel)
             Spacer()
             Text(title).font(.system(size: 13, weight: .semibold))
             Spacer()
-
-            Button(action: onConfirm) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 28, height: 28)
-                    .background(Color.accentColor)
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.borderless)
+            trailing()
+            glassCircleButton("checkmark", help: "完成",
+                              tint: .accentColor, action: onConfirm)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         Divider()

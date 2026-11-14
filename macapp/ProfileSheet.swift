@@ -10,6 +10,8 @@ import SwiftUI
 struct ProfileSheet: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
+    /// 要编辑的配置 id；nil 表示当前生效的那份
+    var entryID: String? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var tab = Tab.subscription
@@ -50,7 +52,7 @@ struct ProfileSheet: View {
         }
         .frame(width: 620, height: 620)
         .onAppear {
-            rawText = store.text
+            rawText = store.exportText(entryID ?? store.activeID) ?? store.text
             problems = store.validate(rawText)
         }
     }
@@ -132,7 +134,8 @@ struct ProfileSheet: View {
     private func save() {
         // 「最终配置」是只读的派生结果，不回写
         guard tab == .subscription else { dismiss(); return }
-        guard store.replace(text: rawText) else { return }
+        let ok = store.replace(text: rawText, profileID: entryID ?? store.activeID)
+        guard ok else { return }
         model.applyProfileChange()
         dismiss()
     }

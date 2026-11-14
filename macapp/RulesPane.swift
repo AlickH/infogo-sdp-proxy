@@ -13,24 +13,25 @@ struct RulesPane: View {
     private var rules: [String] { store.profile.rules }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-
-            SectionBlock(title: "分流规则") {
+        // 与代理/设置页同一套：Form(.grouped)。灰底白卡、内边距、圆角、
+        // 亮暗适配全部由系统给，不用手写 SectionBlock 的边距去凑。
+        Form {
+            Section {
                 if rules.isEmpty {
                     Text("暂无规则，所有流量按引擎路由走")
                         .font(.system(size: 11)).foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
-                            ruleRow(idx: idx, line: line)
-                            if idx != rules.count - 1 { Divider() }
-                        }
+                    ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
+                        ruleRow(idx: idx, line: line)
                     }
                 }
+            } header: {
+                Text("分流规则")
+            } footer: {
+                Text("按顺序匹配，首条命中。MATCH 是兜底。")
             }
         }
+        .formStyle(.grouped)
         .onReceive(NotificationCenter.default.publisher(for: .ruleAdd)) { _ in
             var d = RuleDraft()
             d.type = "DOMAIN-SUFFIX"
