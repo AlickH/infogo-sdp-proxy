@@ -351,6 +351,25 @@ struct Profile: Equatable {
                     .init("obfs-param", "混淆参数"),
                 ]
 
+            case "easytier":
+                return [
+                    .init("network-name", "网络名称"),
+                    .init("network-secret", "网络密钥", secret: true),
+                    .init("instance-name", "实例名"),
+                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
+                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
+                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
+                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
+                    .init("advertised-routes", "宣告路由"),
+                    .init("exit-nodes", "出口节点"),
+                    .init("mtu", "MTU", hint: "1380"),
+                    .init("magic-dns", "MagicDNS", hint: "true / false"),
+                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
+                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
+                    .init("p2p-only", "仅 P2P", hint: "true / false"),
+                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
+                ]
+
             case "zerotier":
                 return [
                     .init("network", "网络 ID", hint: "16 位十六进制"),
@@ -393,6 +412,25 @@ struct Profile: Equatable {
                     .init("obfs", "混淆", hint: "plain"),
                     .init("protocol-param", "协议参数"),
                     .init("obfs-param", "混淆参数"),
+                ]
+
+            case "easytier":
+                return [
+                    .init("network-name", "网络名称"),
+                    .init("network-secret", "网络密钥", secret: true),
+                    .init("instance-name", "实例名"),
+                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
+                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
+                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
+                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
+                    .init("advertised-routes", "宣告路由"),
+                    .init("exit-nodes", "出口节点"),
+                    .init("mtu", "MTU", hint: "1380"),
+                    .init("magic-dns", "MagicDNS", hint: "true / false"),
+                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
+                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
+                    .init("p2p-only", "仅 P2P", hint: "true / false"),
+                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
                 ]
 
             case "zerotier":
@@ -476,6 +514,7 @@ struct Profile: Equatable {
                 ("wireguard", "WireGuard"),
                 ("tailscale", "Tailscale"),
                 ("zerotier", "ZeroTier"),
+                ("easytier", "EasyTier"),
                 ("sdp", "SDP"),
             ]),
         ]

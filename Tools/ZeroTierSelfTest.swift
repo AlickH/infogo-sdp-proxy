@@ -1,0 +1,116 @@
+import Foundation
+import NetworkExtension
+
+/// ZeroTier 引擎自检：不需要真实网络、不需要签名扩展。
+/// 用 swiftc 编入 ZeroTierTransport / EngineProtocol / Diag / ZeroTierEngine，
+/// 用 mock transport 验证路由、managed 地址、MTU、DNS 与动态 route 变更。
+@main
+struct ZeroTierSelfTest {
+    private static var passed = 0
+    private static var failed = 0
+
+    private static func check(_ name: String, _ ok: Bool) {
+        if ok { passed += 1; print("  PASS  \(name)") }
+        else { failed += 1; print("  FAIL  \(name)") }
+    }
+
+    final class Mock: ZeroTierTransport {
+        var status: String
+        var newStatusOnStart: String?
+        var configuration: [String: Any]?
+        var packets: [Data] = []
+        var stopped = false
+
+        init(status: String = #"{"running":false}"#) {
+            self.status = status
+        }
+
+        func start(configuration: [String: Any],
+                   packetHandler: @escaping (Data) -> Void,
+                   completion: @escaping (Error?) -> Void) {
+            self.configuration = configuration
+            if let newStatus = newStatusOnStart { status = newStatus }
+            completion(nil)
+        }
+
+        func deliverInboundPacket(_ packet: Data) -> Error? {
+            packets.append(packet)
+            return nil
+        }
+
+        func statusJSON() -> Data? { status.data(using: .utf8) }
+        func stop() { stopped = true }
+    }
+
+    static func main() {
+        setvbuf(stdout, nil, _IONBF, 0)
+        print("=== ZeroTier 引擎自检 ===")
+
+        // 1) 路由 / managed 地址 / MTU / DNS
+        print("[1] prepare")
+        let status = """
+        {"running":true,"online":true,"assigned":["10.2.0.5/24"],
+         "routes":["10.2.0.0/24 via 10.2.0.1","fd00:2::/64"],
+         "mtu":2800,"dns":["10.2.0.53"],"dnsDomain":"zt.example"}
+        """
+        let mock = Mock(status: status)
+        let engine = ZeroTierEngine(name: "zt", transport: mock)
+        engine.prepare(config: ["routes": ["10.1.0.0/24", "fd00:1::/64"], "mtu": 1400])
+        check("配置 + 状态的 IPv4 路由都在",
+              engine.routes == ["10.1.0.0/24", "10.2.0.0/24", "10.2.0.5/24"])
+        check("IPv6 路由被过滤", !engine.routes.contains { $0.contains(":") })
+        check("managed IPv4", engine.managedIPv4 == "10.2.0.5")
+        check("MTU 钳到 1280", engine.mtu == 1280)
+        check("status DNS 回退", engine.dnsServers == ["10.2.0.53"])
+        check("status DNS 域名", engine.dnsMatchDomain == "zt.example")
+        check("online -> health", engine.health() == true)
+
+        // 2) start 透传配置 + 动态 routes 触发 networkChange
+        print("[2] start / 动态路由")
+        let mock2 = Mock()
+        mock2.newStatusOnStart = """
+        {"running":true,"online":true,"assigned":["10.9.0.5/24"],
+         "routes":["10.9.0.0/24"],"mtu":2800}
+        """
+        let engine2 = ZeroTierEngine(name: "zt2", transport: mock2)
+        var changes = 0
+        engine2.setNetworkChangeHandler { changes += 1 }
+        engine2.prepare(config: [:])
+        check("启动前没有路由", engine2.routes.isEmpty)
+
+        var startError: Error?
+        engine2.start(config: [
+            "network": "8056c2e21c000001",
+            "stateDir": "/tmp/zt-selftest",
+            "identitySecret": "secret",
+            "primaryPort": 12000,
+            "tcpFallback": true,
+        ]) { error in startError = error }
+        check("start 成功", startError == nil)
+        check("network 透传", mock2.configuration?["network"] as? String == "8056c2e21c000001")
+        check("stateDir 透传", mock2.configuration?["stateDir"] as? String == "/tmp/zt-selftest")
+        check("identitySecret 透传", mock2.configuration?["identitySecret"] as? String == "secret")
+        check("primaryPort 透传", mock2.configuration?["primaryPort"] as? Int == 12000)
+        check("tcpFallback 透传", mock2.configuration?["tcpFallback"] as? Bool == true)
+        check("启动后拿到 managed 地址", engine2.managedIPv4 == "10.9.0.5")
+        check("启动后路由更新", engine2.routes == ["10.9.0.0/24", "10.9.0.5/24"])
+        check("路由变化触发 networkChange", changes == 1)
+
+        // 3) 投递 / stop / IPv6-only（ad-hoc）
+        print("[3] 投递 / stop / ad-hoc")
+        let packet = Data([0x45, 0, 0, 20])
+        engine2.deliver(packet, domain: nil, policy: nil)
+        check("deliver 转给 transport", mock2.packets == [packet])
+        engine2.stop()
+        check("stop 转给 transport", mock2.stopped)
+
+        let mock3 = Mock(status: #"{"running":true,"assigned":["fcaf:16:1::1/40"],"routes":[]}"#)
+        let engine3 = ZeroTierEngine(name: "zt3", transport: mock3)
+        engine3.prepare(config: [:])
+        check("IPv6-only 不产生 IPv4 路由", engine3.routes.isEmpty)
+        check("IPv6-only 没有 managed IPv4", engine3.managedIPv4 == nil)
+
+        print("通过 \(passed) 项，失败 \(failed) 项")
+        exit(failed == 0 ? 0 : 1)
+    }
+}

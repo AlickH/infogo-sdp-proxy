@@ -113,7 +113,7 @@
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
 | 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
-| 11 | easytier | Rust / Go 核均 **LGPL-3.0** | 待许可决策（App Store 需商业许可/开源/独立进程/clean-room） |
+| 11 | easytier | **MIT 的纯 Swift 内核**（Spotier） | ✅ 引擎已接；真实网络/双机验证待做 |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
 | 10 | **删除 mihomo** | 全部替换完成后 | 未开始 |
 
@@ -387,11 +387,18 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **还没做**：真实 ZeroTier 网络（需要 controller/network ID）的端到端验证、
     状态 UI、DNS 下发。配置里 `type: zerotier` 的节点现在会走原生引擎，不再走
     mihomo 的 zerotier 出站。
-- **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**；mihomo 用的是
-  `easytier-go`。闭源 App Store 基本没有合规用法（LGPL 要求可重链接/替换，
-  App Store 签名不允许），只能商业/双许可、开源 App、独立 helper 或
-  clean-room 重写。技术面还有一层：它的 iOS 集成是 socket/端口转发，
-  `macos-ne` 模式才吃 raw TUN fd；不是 tsnet 那种现成的 `tun.Device`。
+- **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**，闭源 App Store
+  没有干净用法。现在改走 **Spotier 的纯 Swift 内核**（`AlickH/Swiftier`
+  的 `network-extension` 分支，MIT）：vendored 到 `Vendor/SpotierCore`，
+  由 `ne/Merged/EasyTierEngine.swift` 接进单 utun，不再链接 LGPL 的
+  Rust/Go EasyTier。这样静态链接进闭源 App 也没有 copyleft 问题。
+  - 本地改动：`RouteTable` 改名 `MeshRouteTable` 避免与 dispatcher 冲突；
+    为 Swift 6 语言模式给可变类加 `@unchecked Sendable`（上游是 Swift 5.9）。
+  - 数据面：dispatcher 把源地址改写成内核的虚拟 IPv4；内核 `outboundPackets`
+    回到 dispatcher 再还原。路由来自配置 + 启动后的 `running_info`
+    （proxy CIDR / 虚拟网段）；MagicDNS 用 100.100.100.101 + zone。
+  - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、双设备互通还没
+    全部打勾；真实网络端到端要补验证后才能算完成。
 
 ### 4.23 抓协议 bug 的方法
 
@@ -511,8 +518,9 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
-2. EasyTier 许可方案（商业许可 / 开源 / 独立进程 / clean-room）
+1. 用真实 ZeroTier / EasyTier 网络做双机端到端验证（ZeroTier 需要
+   controller/network ID）；补 EasyTier 状态 UI
+2. EasyTier 内核收尾（Spotier 验收清单里未打勾的项）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
 5. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）

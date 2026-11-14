@@ -368,6 +368,10 @@ func (r *ztRunner) statusJSON() string {
 	if mtu == 0 {
 		mtu = int(zerotier.DefaultNetworkMTU)
 	}
+	dns := make([]string, 0, len(networkConfig.DNSServers))
+	for _, server := range networkConfig.DNSServers {
+		dns = append(dns, server.String())
+	}
 	networkText := fmt.Sprintf("%016x", r.networkID)
 	nodeText := r.node.Address().String()
 	online := r.node.Online()
@@ -378,9 +382,11 @@ func (r *ztRunner) statusJSON() string {
 		"network":  networkText,
 		"node":     nodeText,
 		"online":   online,
-		"assigned": assigned,
-		"routes":   routes,
-		"mtu":      mtu,
+		"assigned":  assigned,
+		"routes":    routes,
+		"mtu":       mtu,
+		"dns":       dns,
+		"dnsDomain": networkConfig.DNSDomain,
 		"peers":    peers,
 		"dropped":  dropped,
 		"lastEvent": lastEvent,

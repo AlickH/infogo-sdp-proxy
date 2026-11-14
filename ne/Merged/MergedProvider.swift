@@ -700,6 +700,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "zt":
             // Go 桥是单例，与 TS 不同：只允许一个 ZeroTier 网络同时运行
             return index == 0 ? ZeroTierEngine(name: id) : nil
+        case "et":
+            return EasyTierEngine(name: id)
         default:
             // 流式代理不使用这里——它们由**一个**共享引擎承载，
             // 见 streamEngine 与 registerStreamProxies。
@@ -814,6 +816,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "wireguard", "wg": return "wg"
         case "tailscale", "ts": return "ts"
         case "zerotier", "zt": return "zt"
+        case "easytier", "et": return "et"
         // 流式代理：类型名直接透传给 mihomo 的 adapter。
         // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
         // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
@@ -898,6 +901,36 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let v = fields["authKey"] { out["authKey"] = v }
             out["routes"] = list("routes")
             if let v = int("mtu") { out["mtu"] = v }
+        case "et":
+            if let v = fields["network-name"] ?? fields["networkName"] { out["networkName"] = v }
+            if let v = fields["network-secret"] ?? fields["networkSecret"] {
+                out["networkSecret"] = v
+            }
+            if let v = fields["instance-name"] ?? fields["instanceName"] { out["instanceName"] = v }
+            if let v = fields["virtual-ipv4"] ?? fields["virtualIPv4"] { out["virtualIPv4"] = v }
+            if let v = fields["virtual-ipv6"] ?? fields["virtualIPv6"] { out["virtualIPv6"] = v }
+            out["peers"] = list("peers")
+            out["listeners"] = list("listeners")
+            out["mappedListeners"] = list("mapped-listeners")
+            out["routes"] = list("routes")
+            out["advertisedRoutes"] = list("advertised-routes")
+            out["exitNodes"] = list("exit-nodes")
+            if let v = int("mtu") { out["mtu"] = v }
+            if let raw = fields["magic-dns-zone"] ?? fields["magicDNSZone"] {
+                out["magicDNSZone"] = raw
+            }
+            for (key, camel, hyphen) in [
+                ("enable-exit-node", "enableExitNode", "enable-exit-node"),
+                ("disable-p2p", "disableP2P", "disable-p2p"),
+                ("p2p-only", "p2pOnly", "p2p-only"),
+                ("disable-udp-hole-punching", "disableUDPHolePunching", "disable-udp-hole-punching"),
+                ("magic-dns", "magicDNS", "magic-dns"),
+            ] {
+                if let raw = fields[hyphen] ?? fields[camel] {
+                    out[camel] = raw.lowercased() == "true" || raw == "1"
+                }
+                _ = key
+            }
         case "zt":
             if let v = fields["network"] { out["network"] = v }
             if let v = fields["identity-secret"] ?? fields["identitySecret"] {

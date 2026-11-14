@@ -4,14 +4,14 @@ import Tsbridge
 /// ZeroTier 引擎的 Swift 封装。
 ///
 /// 底层是 MPL-2.0 的 `github.com/metacubex/zerotier-go`（纯 Go 的 ZeroTier One
-/// 节点引擎），经 `Zerotier.xcframework` 链接进扩展。数据面只搬裸 IP 包：
+/// 节点引擎），并入 `Tsbridge.framework` 链接进扩展。数据面只搬裸 IP 包：
 ///
 ///   - `readOutboundPacket`（阻塞）→ NE 的 `packetFlow.writePackets`
 ///   - `deliverInboundPacket` ← NE 的 `packetFlow.readPackets`
 ///
 /// ZeroTier 的虚拟网络是 L2；Go 侧的 `iplink` 已经处理 ARP/NDP，并把它适配成
 /// 三层 IP 包，所以这里不需要再实现任何协议细节。
-final class ZeroTierRuntime {
+final class ZeroTierRuntime: ZeroTierTransport {
     private let lock = NSLock()
     private let startQueue = DispatchQueue(label: "zerotier.start")
     private var running = false
@@ -109,5 +109,13 @@ enum ZeroTierError: LocalizedError {
         case .startFailed: return "ZeroTier 启动失败"
         case .notRunning: return "ZeroTier 没有运行"
         }
+    }
+}
+
+
+extension ZeroTierEngine {
+    /// 生产环境的默认构造：注入真实的 Go 桥。
+    convenience init(name: String) {
+        self.init(name: name, transport: ZeroTierRuntime())
     }
 }

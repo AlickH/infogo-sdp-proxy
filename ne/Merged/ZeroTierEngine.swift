@@ -15,7 +15,7 @@ import NetworkExtension
 /// MergedProvider 重建设置，把真实网段写进 includedRoutes。
 final class ZeroTierEngine: TunnelEngine {
     let name: String
-    private let runtime = ZeroTierRuntime()
+    private let transport: ZeroTierTransport
 
     private(set) var routes: [String] = []
     /// ZeroTier 的 managed 地址由协议内部使用，不挂到 utun 上（与 TS 相同）。
@@ -35,8 +35,9 @@ final class ZeroTierEngine: TunnelEngine {
     private let lock = NSLock()
     private var delivered = 0
 
-    init(name: String) {
+    init(name: String, transport: ZeroTierTransport) {
         self.name = name
+        self.transport = transport
     }
 
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {
@@ -67,8 +68,11 @@ final class ZeroTierEngine: TunnelEngine {
         }
         routes = merged.sorted()
 
-        dnsServers = (config["dns"] as? [String])?.filter { !$0.contains(":") } ?? []
-        dnsMatchDomain = config["dnsDomain"] as? String ?? ""
+        let configuredDNS = (config["dns"] as? [String])?.filter { !$0.contains(":") } ?? []
+        let statusDNS = (status["dns"] as? [String])?.filter { !$0.contains(":") } ?? []
+        dnsServers = configuredDNS.isEmpty ? statusDNS : configuredDNS
+        dnsMatchDomain = (config["dnsDomain"] as? String)
+            ?? (status["dnsDomain"] as? String) ?? ""
         if let value = config["mtu"] as? Int, value >= 576 {
             mtu = min(value, 1280)
         } else if let value = status["mtu"] as? Int, value >= 576 {
@@ -105,7 +109,7 @@ final class ZeroTierEngine: TunnelEngine {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
 
-        runtime.start(configuration: bridge, packetHandler: { [weak self] packet in
+        transport.start(configuration: bridge, packetHandler: { [weak self] packet in
             self?.outbound?(packet)
         }, completion: { [weak self] error in
             guard let self else { completion(error); return }
@@ -127,11 +131,11 @@ final class ZeroTierEngine: TunnelEngine {
     }
 
     func stop() {
-        runtime.stop()
+        transport.stop()
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
-        if let error = runtime.deliverInboundPacket(packet) {
+        if let error = transport.deliverInboundPacket(packet) {
             delivered &+= 1
             if delivered <= 8 || delivered % 500 == 0 {
                 Diag.log("zerotier", "投递失败 #\(delivered): \(error.localizedDescription)")
@@ -161,20 +165,20 @@ final class ZeroTierEngine: TunnelEngine {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch command {
         case "status":
-            completion(runtime.statusJSON())
+            completion(transport.statusJSON())
         default:
             completion(nil)
         }
     }
 
     func logStatus(_ reason: String) {
-        guard let data = runtime.statusJSON(),
+        guard let data = transport.statusJSON(),
               let text = String(data: data, encoding: .utf8) else { return }
         Diag.log("zerotier", "\(reason) \(text)")
     }
 
     private func statusDict() -> [String: Any] {
-        guard let data = runtime.statusJSON(),
+        guard let data = transport.statusJSON(),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }

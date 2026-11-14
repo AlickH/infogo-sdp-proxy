@@ -98,12 +98,14 @@ targets:
       - path: Tools/TSBridgeRuntime.swift
       # Tailscale 引擎的桥接契约（TailscaleRuntime / TSTunnelSettings / 消息路由）
       - path: ne/TailscaleRuntime.swift
-      # ZeroTier 引擎的 Swift 封装（Zerotier.xcframework + 裸 IP 包）
+      # ZeroTier 引擎的 Swift 封装（Tsbridge framework + 裸 IP 包）
+      - path: ne/ZeroTierTransport.swift
       - path: ne/ZeroTierRuntime.swift
       # 合并用的一次性入口：MergedProvider + 分类器 + 三个引擎适配层
       - path: ne/Merged
       # 原生代理实现（Dialer 抽象 + 各协议 + 事件驱动转发）
       - path: ne/Proxy
+      - path: Vendor/SpotierCore
       - path: ne/Resources
         buildPhase: resources
       - path: macapp/Core/Profile.swift
