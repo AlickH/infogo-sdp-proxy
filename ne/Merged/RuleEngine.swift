@@ -187,7 +187,7 @@ final class RuleEngine {
 
             // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个
             if r.kind == .ruleSet {
-                let entries = RuleSetLoader.load(source: providers[r.value] ?? r.value)
+                let entries = RuleSetLoader.cached(source: providers[r.value] ?? r.value)
                 if entries.isEmpty {
                     Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
                     continue

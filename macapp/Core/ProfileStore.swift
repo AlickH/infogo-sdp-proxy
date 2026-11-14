@@ -87,6 +87,48 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 既看不到也无法确认。
     ///
     /// 合并方向：运行时值覆盖文件值——它是最新的真实状态。
+    /// 展开 proxy-providers 后的配置：节点来自远端订阅，组的 use 已展开。
+    ///
+    /// 引擎构建与节点列表展示都应该用这个，而不是原始 profile——否则
+    /// 订阅里的节点完全看不到，指向它们的规则会因空组而失效。
+    func effectiveProfile() -> Profile {
+        profile.expanded { _, url in
+            ProxyProviderLoader.cached(url: url)
+        }
+    }
+
+    /// 拉取所有订阅源并写缓存。由 App 在载入/保存配置后调用。
+    ///
+    /// 放在 App 而不是扩展里是因为：扩展启动时隧道还没起来，我们自己的
+    /// DNS 接管正在初始化，此时拉订阅会全部超时（实测 4 个源全返回 0）。
+    func refreshProviders() {
+        let providers = profile.proxyProviders
+        let ruleSets = profile.ruleProviders
+        guard !providers.isEmpty || !ruleSets.isEmpty else { return }
+
+        DispatchQueue.global(qos: .utility).async {
+            var refreshedProviders = 0
+            for (name, url) in providers.sorted(by: { $0.key < $1.key })
+            where ProxyProviderLoader.isStale(url: url) {
+                _ = ProxyProviderLoader.refresh(name: name, url: url)
+                refreshedProviders += 1
+            }
+
+            var refreshedSets = 0
+            for (_, url) in ruleSets.sorted(by: { $0.key < $1.key })
+            where RuleSetLoader.isStale(source: url) {
+                _ = RuleSetLoader.load(source: url)
+                refreshedSets += 1
+            }
+
+            guard refreshedProviders > 0 || refreshedSets > 0 else { return }
+            NSLog("[provider] %@", "已刷新 \(refreshedProviders) 个订阅源、\(refreshedSets) 个规则集")
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .providerRefreshed, object: nil)
+            }
+        }
+    }
+
     func mergedProfile() -> Profile {
         var result = profile
         guard let cfg = SharedStore.readConfig() else { return result }
@@ -211,6 +253,8 @@ extension Notification.Name {
     static let profileSave = Notification.Name("sdp.profile.save")
     /// 配置页的「重新载入」按钮
     static let profileReload = Notification.Name("sdp.profile.reload")
+    /// 订阅源刷新完成
+    static let providerRefreshed = Notification.Name("sdp.provider.refreshed")
 }
 
 extension Notification.Name {

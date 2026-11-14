@@ -25,11 +25,63 @@ struct Profile: Equatable {
     /// Clash 的 rule-providers 声明：名称 → 来源。
     /// Surge 风格直接写在规则里的 `RULE-SET,URL,策略` 不需要这一项。
     var ruleProviders: [String: String] = [:]
+    /// Clash 的 proxy-providers 声明：名称 → 订阅 URL。
+    ///
+    /// 用途是「把一组节点从远端订阅展开成 proxies」。组里写
+    /// `use: [名称]` 就引用这里的来源，运行时拉取并展开。
+    var proxyProviders: [String: String] = [:]
     /// GEOIP 自定义数据源：国家代码 → URL，覆盖内置数据
     var geoipSources: [String: String] = [:]
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
     var rules: [String] = []
+
+    /// 展开 proxy-providers：把远端订阅里的节点并入 proxies，
+    /// 并把组的 `use:` 展开成具体的成员名。
+    ///
+    /// 只在**运行时**做这件事，不写回配置文件。订阅内容随时会变，
+    /// 固化进本地配置后节点失效了也看不出来。
+    ///
+    /// - Parameter loader: (provider 名称, URL) → 节点列表。抽成闭包是为了
+    ///   让调用方决定来源（生产用 ProxyProviderLoader，测试可注入固定值）。
+    func expanded(loader: (String, String) -> [Proxy]) -> Profile {
+        guard !proxyProviders.isEmpty || proxyGroups.contains(where: { !$0.use.isEmpty })
+        else { return self }
+
+        var out = self
+        // 已存在的名字不覆盖：用户显式写的节点优先
+        var existing = Set(out.proxies.map(\.name))
+        var byProvider: [String: [String]] = [:]
+
+        for (providerName, url) in proxyProviders.sorted(by: { $0.key < $1.key }) {
+            var names: [String] = []
+            for node in loader(providerName, url) {
+                // 同名节点加后缀区分，避免两个订阅撞名后互相覆盖
+                var name = node.name
+                var n = 1
+                while existing.contains(name) {
+                    n += 1
+                    name = "\(node.name) (\(n))"
+                }
+                existing.insert(name)
+                var copy = node
+                copy.name = name
+                out.proxies.append(copy)
+                names.append(name)
+            }
+            byProvider[providerName] = names
+        }
+
+        for i in out.proxyGroups.indices {
+            guard !out.proxyGroups[i].use.isEmpty else { continue }
+            var members = out.proxyGroups[i].proxies
+            for providerName in out.proxyGroups[i].use {
+                members.append(contentsOf: byProvider[providerName] ?? [])
+            }
+            out.proxyGroups[i].proxies = members
+        }
+        return out
+    }
 
     struct Proxy: Equatable, Identifiable {
         var name: String
@@ -244,10 +296,20 @@ struct Profile: Equatable {
 
     struct ProxyGroup: Equatable, Identifiable {
         var name: String
-        /// select / url-test / fallback
+        /// select / url-test / fallback / smart
         var type: String
+        /// 直接写出的成员名
         var proxies: [String] = []
+        /// 引用 proxy-providers 的名称，运行时展开成具体节点
+        var use: [String] = []
         var id: String { name }
+
+        /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，
+        /// 归到 url-test 处理。不另造一套。
+        var isAutoSelect: Bool {
+            let t = type.lowercased()
+            return t == "url-test" || t == "smart"
+        }
     }
 }
 
@@ -284,8 +346,11 @@ struct ProfileRule: Equatable {
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
         let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
                      .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard let first = parts.first,
-              let kind = Kind(rawValue: first.uppercased()) else { return nil }
+        guard let first = parts.first else { return nil }
+        // DST-PORT 与 PORT 同义，两种写法都出现在真实配置里，统一成 PORT。
+        // 归一化放在解析入口，避免在匹配侧为了等价类型多写一套分支。
+        let rawKind = first.uppercased() == "DST-PORT" ? "PORT" : first.uppercased()
+        guard let kind = Kind(rawValue: rawKind) else { return nil }
 
         if kind == .match {
             guard parts.count >= 2 else { return nil }

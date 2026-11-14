@@ -69,6 +69,9 @@ final class StreamProxyEngine: TunnelEngine {
     private var bridgeSource: DispatchSourceRead?
     private var socksPort: UInt16 = 0
     private var running = false
+    /// hev 是否已经启动过（懒启动的一次性标记）
+    private var hevStarting = false
+    private let hevLock = NSLock()
 
     init(name: String, proxyType: String, config: [String: String]) {
         self.name = name
@@ -168,16 +171,15 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
         proxyHandle = handle
-        // Go 侧的代理日志在 NE 环境里看不到，交给它诊断文件的路径
-        // 必须用 Diag 自己的路径：它写的是容器根目录下的 sdpne.log，
-        // SharedStore.fileURL 指向 data/ 子目录，日志会落到没人看的地方。
         if let path = Diag.path {
             TsbridgeSetLogPath(path)
         }
-        let detected = TsbridgeProxyType(handle)
-        Diag.log("proxy", "\(name) 已创建 type=\(detected) handle=\(handle)")
+        Diag.log("proxy", "\(name) 已就绪 type=\(TsbridgeProxyType(handle))")
 
-        startHevBridge()
+        // **不在这里建 hev**。订阅里动辄上百个节点，每建一个 hev 就是一套
+        // lwIP 栈 + 一个线程 + 一个监听端口，上百个直接把扩展压死（实测
+        // 163 个节点时隧道起不来）。hev 推迟到第一次真的有流量过来时再建，
+        // 见 ensureHevStarted()。
         completion(nil)
     }
 
@@ -198,6 +200,7 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func deliver(_ packet: Data, domain: String?) {
+        ensureHevStarted()
         guard running, bridgeFD >= 0 else { return }
         noteHint(packet: packet, domain: domain)
         var out = Data()
@@ -248,6 +251,14 @@ final class StreamProxyEngine: TunnelEngine {
         let host = rawConfig["test-host"] ?? "www.apple.com"
         let port = Int(rawConfig["test-port"] ?? "443") ?? 443
         return (host, port)
+    }
+
+    /// 首次投递时才建立 hev（lwIP 栈 + SOCKS 监听）。
+    private func ensureHevStarted() {
+        hevLock.lock(); defer { hevLock.unlock() }
+        guard !hevStarting, !running else { return }
+        hevStarting = true
+        startHevBridge()
     }
 
     // MARK: - hev 桥接

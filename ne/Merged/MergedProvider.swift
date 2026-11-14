@@ -450,7 +450,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 //   - WG 构造 TCP SYN 塞进隧道，测回包往返
                 //   - TS 通过 tsnet 拨号到 peer，测建连耗时
                 //   - SDP 不参与（内部服务，测它没有调度意义）
-                if g.type.lowercased() == "url-test" {
+                if g.isAutoSelect {   // url-test / smart
                     // 优先用主动探测得到的握手 RTT（Surge 的 Native RTT
                     // 语义：只代表对端可达性与握手往返，不代表出网正常）。
                     // 没测到的成员退回活跃度排序，并标注清楚。
@@ -508,9 +508,20 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         let url = base.appendingPathComponent("data/profile.yaml")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            Diag.log("merged", "读取 profile.yaml 失败: \(url.path)")
             return Profile()
         }
-        return ProfileYAML.parse(text)
+        let raw = ProfileYAML.parse(text)
+        // 统一在这里展开 proxy-providers。所有消费方（引擎构建、规则解析、
+        // 策略组）都必须看到展开后的节点，否则组会是空的、指向它的规则全部
+        // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。
+        let p = raw.expanded { _, url in ProxyProviderLoader.cached(url: url) }
+        let withUse = raw.proxyGroups.filter { !$0.use.isEmpty }.count
+        Diag.log("merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
+                 + " / 订阅源 \(raw.proxyProviders.count)"
+                 + " / 组 \(p.proxyGroups.count)（\(withUse) 个引用订阅源）"
+                 + " / 规则 \(p.rules.count)")
+        return p
     }
 
     /// 重建规则表，让策略组的选择跟随引擎健康状态变化。
@@ -552,7 +563,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     }
                     return nil
                 }
-                if g.type.lowercased() == "url-test" {
+                if g.isAutoSelect {   // url-test / smart
                     var measured: [(TunnelEngine, Double)] = []
                     for member in g.proxies {
                         guard let e = byName[member.lowercased()] else { continue }
@@ -671,7 +682,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     ///
     /// 每个代理的字段（privateKey / endpoint / allowedIPs …）原样
     /// 作为该引擎的配置传下去。
-    private static func resolveNodes(profile: Profile, cfg: [String: Any]) -> [NodeSpec] {
+    private static func resolveNodes(profile rawProfile: Profile, cfg: [String: Any]) -> [NodeSpec] {
+        // 传进来的 profile 已由 loadProfile() 展开，这里直接用
+        let profile = rawProfile
         var out: [NodeSpec] = []
         for proxy in profile.proxies {
             // 配置文件用的是 Clash 的类型名（wireguard / tailscale），

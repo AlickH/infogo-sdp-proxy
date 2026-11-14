@@ -105,6 +105,7 @@ targets:
       - path: macapp/Core/Profile.swift
       - path: ne/Merged/GeoIP.swift
       - path: macapp/Core/RuleSet.swift
+      - path: macapp/Core/ProxyProviderLoader.swift
       - path: macapp/Core/ProfileYAML.swift
       - path: macapp/Core/RuleStore.swift
       - path: macapp/Core/RuleText.swift

@@ -263,6 +263,10 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 配置档案：规则与代理的唯一来源。先于扩展启动载入，
         // 保证容器里的 profile.yaml 已是最新。
         ProfileStore.shared.load()
+        // 订阅源（proxy-providers）由 App 负责拉取并缓存：扩展启动时隧道
+        // 还没就绪、DNS 接管正在初始化，那时拉订阅会全部超时。缓存就绪后
+        // 扩展只读缓存，启动也快。
+        ProfileStore.shared.refreshProviders()
         wgDraft = wg.activeConfig ?? WGConfig()
         tsDraft = ts.activeConfig ?? TSConfig()
         // 日志页聚合三个来源 + 扩展落盘日志

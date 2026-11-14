@@ -48,6 +48,29 @@ enum RuleSetLoader {
     ///
     /// 下载失败时**回退到旧缓存**（哪怕已过期）——规则集是外部资源，
     /// 网络一时不通不该让整份配置失效。
+    /// **只读缓存**，不发网络请求。扩展侧用这个。
+    ///
+    /// 原先 load() 在缓存过期时会同步下载，而引擎构建阶段串行处理 8 个
+    /// 规则集，每个最长等 15 秒——足够把隧道启动拖到系统超时并杀掉。
+    /// 拉取改由 App 在启动时统一做（那时网络是可靠的）。
+    static func cached(source: String) -> [String] {
+        guard let file = cacheFile(for: source),
+              let text = try? String(contentsOf: file, encoding: .utf8) else {
+            return []
+        }
+        return parse(text)
+    }
+
+    /// 缓存是否过期
+    static func isStale(source: String) -> Bool {
+        guard let file = cacheFile(for: source),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let modified = attrs[.modificationDate] as? Date else {
+            return true
+        }
+        return Date().timeIntervalSince(modified) >= RuleSet.cacheTTL
+    }
+
     static func load(source: String) -> [String] {
         if let file = cacheFile(for: source),
            let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),

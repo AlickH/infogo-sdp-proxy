@@ -17,6 +17,10 @@ enum ProfileYAML {
         var currentList: [String] = []     // 当前正在收集的字符串列表
         var currentKey = ""
         var providerName = ""
+        /// provider 直接子层级的缩进，用于排除 health-check 等嵌套子块里的同名字段
+        var providerFieldIndent: Int? = nil
+        /// proxies / proxy-groups 段里条目的缩进层级，用于区分条目与列表值
+        var itemIndent: Int? = nil
         var providerIndent = Int.max
 
         func flush() {
@@ -43,6 +47,8 @@ enum ProfileYAML {
             if indent == 0, trimmed.hasSuffix(":") {
                 flush()
                 section = String(trimmed.dropLast()).lowercased()
+                // 每个顶层段的条目缩进可能不同，进入新段时重新探测
+                itemIndent = nil
                 continue
             }
             if indent == 0, let colon = trimmed.firstIndex(of: ":") {
@@ -84,17 +90,85 @@ enum ProfileYAML {
                         if indent <= providerIndent {
                             providerName = key
                             providerIndent = indent
+                            providerFieldIndent = nil
                         }
-                    } else if key == "url", !providerName.isEmpty {
-                        profile.ruleProviders[providerName] = unquote(rest)
+                    } else if !providerName.isEmpty {
+                        // 只认 provider 的**直接子层级**字段。
+                        //
+                        // health-check 子块里也有一个 url，嵌套更深：
+                        //   kuiben:
+                        //     url: https://订阅地址      ← 要这个
+                        //     health-check:
+                        //       url: http://...204        ← 不能要这个
+                        // 之前不区分层级，后出现的覆盖了前者，四个订阅源全部
+                        // 指向了健康检查地址，拉回来的内容当然一个节点都没有。
+                        let fieldIndent = indent
+                        if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
+                            providerFieldIndent = fieldIndent
+                        }
+                        if key == "url", fieldIndent == providerFieldIndent {
+                            profile.ruleProviders[providerName] = unquote(rest)
+                        }
+                    }
+                }
+
+            case "proxy-providers", "proxy_providers":
+                // 形如：
+                //   proxy-providers:
+                //     kuiben:
+                //       type: http
+                //       url: "https://..."
+                // 与 rule-providers 同样是两级缩进，用相对层级判定。
+                if let colon = trimmed.firstIndex(of: ":") {
+                    let key = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                    let rest = String(trimmed[trimmed.index(after: colon)...])
+                        .trimmingCharacters(in: .whitespaces)
+
+                    if rest.isEmpty {
+                        if indent <= providerIndent {
+                            providerName = key
+                            providerIndent = indent
+                            providerFieldIndent = nil
+                        }
+                    } else if !providerName.isEmpty {
+                        // 同上：只认直接子层级的 url，跳过 health-check 里的
+                        let fieldIndent = indent
+                        if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
+                            providerFieldIndent = fieldIndent
+                        }
+                        if key == "url", fieldIndent == providerFieldIndent {
+                            profile.proxyProviders[providerName] = unquote(rest)
+                        }
                     }
                 }
 
             case "proxies", "proxy-groups", "proxy_groups":
-                if trimmed.hasPrefix("- ") {
+                // 区分「新条目」和「条目的列表值」。
+                //
+                // 两者都以 `- ` 开头，只能靠缩进判断：
+                //   proxy-groups:
+                //     - name: PROXY        ← indent 2，新条目
+                //       use:               ← 字段名
+                //         - kuiben         ← indent 6，列表值
+                //
+                // 之前只看 `- ` 前缀，把 kuiben/snow/... 全部当成了新组，
+                // 于是 6 个组被解析成 18 个，而且 use 字段永远为空。
+                let isListValue = trimmed.hasPrefix("- ") && !currentKey.isEmpty
+                    && itemIndent != nil && indent > itemIndent!
+                if isListValue {
+                    currentList.append(unquote(String(trimmed.dropFirst(2))))
+                } else if trimmed.hasPrefix("- "),
+                          itemIndent == nil || indent <= itemIndent! {
+                    if itemIndent == nil { itemIndent = indent }
                     flush()
                     let rest = String(trimmed.dropFirst(2))
-                    if let colon = rest.firstIndex(of: ":") {
+                    if rest.hasPrefix("{") {
+                        // 行内映射：`- { name: x, server: 1.2.3.4, port: 443 }`
+                        // 机场订阅几乎都这么写，节点多、写得紧凑。
+                        // 不支持的话整项会因为没有 name 被丢弃，表现为
+                        // 「订阅拉下来了但一个节点都没有」。
+                        current = parseFlowMap(rest)
+                    } else if let colon = rest.firstIndex(of: ":") {
                         let k = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
                         let v = String(rest[rest.index(after: colon)...])
                             .trimmingCharacters(in: .whitespaces)
@@ -118,8 +192,6 @@ enum ProfileYAML {
                     } else {
                         current[k] = unquote(v)
                     }
-                } else if indent >= 4, trimmed.hasPrefix("- "), !currentKey.isEmpty {
-                    currentList.append(unquote(String(trimmed.dropFirst(2))))
                 }
             default:
                 continue
@@ -149,7 +221,9 @@ enum ProfileYAML {
             guard let name = item["name"] as? String, !name.isEmpty else { return }
             let type = (item["type"] as? String) ?? "select"
             let list = (item["proxies"] as? [String]) ?? []
-            profile.proxyGroups.append(.init(name: name, type: type, proxies: list))
+            let use = (item["use"] as? [String]) ?? []
+            profile.proxyGroups.append(.init(name: name, type: type,
+                                             proxies: list, use: use))
         default:
             break
         }
@@ -157,14 +231,51 @@ enum ProfileYAML {
 
     private static func appendList(_ list: [String], key: String,
                                    to profile: inout Profile, section: String) {
-        guard key == "proxies", !list.isEmpty else { return }
-        let last = profile.proxies.count - 1
-        guard last >= 0 else { return }
-        // 形如 `proxies:` 后跟列表的策略组字段
-        if section == "proxy-groups" || section == "proxy_groups" {
-            let groupLast = profile.proxyGroups.count - 1
-            if groupLast >= 0 { profile.proxyGroups[groupLast].proxies = list }
+        guard !list.isEmpty else { return }
+        guard section == "proxy-groups" || section == "proxy_groups" else { return }
+        let groupLast = profile.proxyGroups.count - 1
+        guard groupLast >= 0 else { return }
+        // 形如 `proxies:` / `use:` 后跟块列表的策略组字段
+        switch key {
+        case "proxies": profile.proxyGroups[groupLast].proxies = list
+        case "use":     profile.proxyGroups[groupLast].use = list
+        default:        break
         }
+    }
+
+    /// 解析 YAML 的行内映射：`{ name: 'a', server: 1.2.3.4, port: 443 }`
+    ///
+    /// 按引号外的逗号切分——名称里常含逗号与中文冒号（'剩余流量：3.11 TB'），
+    /// 简单 split(",") 会切坏。
+    static func parseFlowMap(_ s: String) -> [String: String] {
+        var body = s.trimmingCharacters(in: .whitespaces)
+        if body.hasPrefix("{") { body.removeFirst() }
+        if body.hasSuffix("}") { body.removeLast() }
+
+        var parts: [String] = []
+        var buf = ""
+        var inSingle = false
+        var inDouble = false
+        for ch in body {
+            if ch == "'" && !inDouble { inSingle.toggle(); buf.append(ch); continue }
+            if ch == "\"" && !inSingle { inDouble.toggle(); buf.append(ch); continue }
+            if ch == "," && !inSingle && !inDouble {
+                parts.append(buf); buf = ""
+                continue
+            }
+            buf.append(ch)
+        }
+        if !buf.isEmpty { parts.append(buf) }
+
+        var out: [String: String] = [:]
+        for part in parts {
+            guard let colon = part.firstIndex(of: ":") else { continue }
+            let k = part[..<colon].trimmingCharacters(in: .whitespaces)
+            let v = part[part.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            out[k] = unquote(v)
+        }
+        return out
     }
 
     private static func unquote(_ s: String) -> String {
@@ -196,6 +307,33 @@ enum ProfileYAML {
             out.append("  - name: \(g.name)")
             out.append("    type: \(g.type)")
             out.append("    proxies: [\(g.proxies.joined(separator: ", "))]")
+            if !g.use.isEmpty {
+                out.append("    use: [\(g.use.joined(separator: ", "))]")
+            }
+        }
+
+        // 两个 providers 段都必须输出。
+        //
+        // 之前漏掉了规则集声明：用户只要在配置面板点一次保存，rule-providers
+        // 整段就被抹掉，之后所有 RULE-SET 规则失效，而且没有任何提示。
+        // 那是最难排查的一类问题——配置文件看起来还在，规则却全没了。
+        if !profile.ruleProviders.isEmpty {
+            out.append("rule-providers:")
+            for name in profile.ruleProviders.keys.sorted() {
+                guard let url = profile.ruleProviders[name] else { continue }
+                out.append("  \(name):")
+                out.append("    type: http")
+                out.append("    url: \"\(url)\"")
+            }
+        }
+        if !profile.proxyProviders.isEmpty {
+            out.append("proxy-providers:")
+            for name in profile.proxyProviders.keys.sorted() {
+                guard let url = profile.proxyProviders[name] else { continue }
+                out.append("  \(name):")
+                out.append("    type: http")
+                out.append("    url: \"\(url)\"")
+            }
         }
 
         out.append("rules:")

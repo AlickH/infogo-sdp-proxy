@@ -89,7 +89,7 @@ struct PolicyPane: View {
                 if group.type.lowercased() == "fallback" {
                     Text("（按顺序取第一个健康的成员）")
                         .font(.system(size: 9)).foregroundColor(.secondary)
-                } else if group.type.lowercased() == "url-test" {
+                } else if group.isAutoSelect {   // url-test / smart
                     Text("（按实测延迟排序；未测到时用隧道活跃度）")
                         .font(.system(size: 9)).foregroundColor(.secondary)
                 }
