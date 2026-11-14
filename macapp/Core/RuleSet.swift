@@ -53,12 +53,32 @@ enum RuleSetLoader {
     /// 原先 load() 在缓存过期时会同步下载，而引擎构建阶段串行处理 8 个
     /// 规则集，每个最长等 15 秒——足够把隧道启动拖到系统超时并杀掉。
     /// 拉取改由 App 在启动时统一做（那时网络是可靠的）。
+    /// 解析结果缓存，按文件修改时间失效。
+    ///
+    /// 规则表每 2 秒重建一次，每次都重新读 8 个规则集文件再解析——展开后
+    /// 动辄上万条规则，不缓存会把 CPU 打满（实测导致扩展被看门狗杀掉）。
+    nonisolated(unsafe) private static var parseCache: [String: (mtime: Date, rules: [String])] = [:]
+    private static let cacheLock = NSLock()
+
     static func cached(source: String) -> [String] {
-        guard let file = cacheFile(for: source),
-              let text = try? String(contentsOf: file, encoding: .utf8) else {
-            return []
+        guard let file = cacheFile(for: source) else { return [] }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              let mtime = attrs[.modificationDate] as? Date else { return [] }
+
+        cacheLock.lock()
+        if let hit = parseCache[source], hit.mtime == mtime {
+            cacheLock.unlock()
+            return hit.rules
         }
-        return parse(text)
+        cacheLock.unlock()
+
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        let rules = parse(text)
+
+        cacheLock.lock()
+        parseCache[source] = (mtime, rules)
+        cacheLock.unlock()
+        return rules
     }
 
     /// 缓存是否过期

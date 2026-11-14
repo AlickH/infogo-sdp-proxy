@@ -23,15 +23,26 @@ enum ProfileYAML {
         var itemIndent: Int? = nil
         var providerIndent = Int.max
 
+        /// 把正在收集的列表挂到当前条目上。
+        ///
+        /// **不能等 flush 时再挂**：原先遇到 `use:`（值为空、后跟块列表）
+        /// 就先 flush 了整个条目，于是 `use:` 之后的 `exclude-filter`、
+        /// `uselightgbm` 等字段全部落到一个新的空条目里，随后被丢弃。
+        /// 实测表现是机场订阅的 exclude-filter 不生效，auto 组选中了
+        /// 「剩余流量：3.11 TB」这类不可拨号的假节点。
+        func flushList() {
+            if !currentList.isEmpty, !currentKey.isEmpty {
+                current[currentKey] = currentList
+            }
+            currentList = []
+            currentKey = ""
+        }
+
         func flush() {
+            flushList()
             if !current.isEmpty {
                 append(item: current, to: &profile, section: section)
                 current = [:]
-            }
-            if !currentList.isEmpty {
-                appendList(currentList, key: currentKey, to: &profile, section: section)
-                currentList = []
-                currentKey = ""
             }
         }
 
@@ -181,8 +192,9 @@ enum ProfileYAML {
                     let v = String(trimmed[trimmed.index(after: colon)...])
                         .trimmingCharacters(in: .whitespaces)
                     if v.isEmpty {
-                        // 后面跟的是列表（如 proxies:）
-                        flush()
+                        // 后面跟的是块列表（如 proxies: / use:）。
+                        // 只记录 key，条目继续收集，等真正换条目时再提交。
+                        flushList()
                         currentKey = k
                     } else if v.hasPrefix("[") {
                         // 行内列表 [a, b]
@@ -190,6 +202,7 @@ enum ProfileYAML {
                         current[k] = inner.split(separator: ",")
                             .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
                     } else {
+                        flushList()
                         current[k] = unquote(v)
                     }
                 }
@@ -222,8 +235,11 @@ enum ProfileYAML {
             let type = (item["type"] as? String) ?? "select"
             let list = (item["proxies"] as? [String]) ?? []
             let use = (item["use"] as? [String]) ?? []
+            let filter = (item["filter"] as? String) ?? ""
+            let exclude = (item["exclude-filter"] as? String) ?? ""
             profile.proxyGroups.append(.init(name: name, type: type,
-                                             proxies: list, use: use))
+                                             proxies: list, use: use,
+                                             filter: filter, excludeFilter: exclude))
         default:
             break
         }

@@ -520,7 +520,7 @@ final class PacketDispatcher {
         let result = rules.outbound(for: ctx) ?? rules.finalOutbound
         Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
-        case .tunnel:
+        case .tunnel, .stream:
             return .proxy
         case .reject:
             // 拦截：回 0.0.0.0，应用立刻连不上。
@@ -800,26 +800,27 @@ final class PacketDispatcher {
                     // 目的是真实地址，不会回环。
                     self.writeToFlow(outgoing)
                     continue
-                case .tunnel(let engine):
+                case .tunnel(let engine), .stream(let engine, _):
                     // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
                     //   OS → 引擎：源 198.19.0.1 → 10.0.0.3（对端才认）
                     //   引擎 → OS：目的 10.0.0.3 → 198.19.0.1（内核才认，否则回 RST）
-                    // 终结型引擎（SDP/TS）不改，它们在用户态重建连接，
+                    // 终结型引擎（SDP/TS/流式代理）不改，它们在用户态重建连接，
                     // 源地址不参与对端回包决策。
+                    //
+                    // policy 随包一起下发：流式代理引擎内部承载着很多上游配置，
+                    // 需要知道这一条连接该用哪个。
+                    let policyName = outbound.policyName
                     if let tunnelAddr = engine.tunnelSourceAddress {
                         if let kernelSrc = IPPrefix.source(of: packet).map(IPPrefix.string) {
                             setKernelSource(engine.name, kernelSrc)
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
-                            engine.deliver(fixed, domain: hit?.domain)
+                            engine.deliver(fixed, domain: hit?.domain, policy: policyName)
                         } else {
-                            engine.deliver(outgoing, domain: hit?.domain)
+                            engine.deliver(outgoing, domain: hit?.domain, policy: policyName)
                         }
                     } else {
-                        // 终结型引擎（SDP / TS）：它们收到的包不经过原始
-                        // TCP 握手——因此 RTT 只能从**回程的 SYN-ACK**
-                        // 反推不可行，这里不做登记。
-                        engine.deliver(outgoing, domain: hit?.domain)
+                        engine.deliver(outgoing, domain: hit?.domain, policy: policyName)
                     }
                 }
             }

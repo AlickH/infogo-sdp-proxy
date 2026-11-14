@@ -13,10 +13,6 @@ import Tsbridge
 /// 双向搬运」。新增一种协议不需要改这个文件，只改配置里的 type。
 final class StreamProxyEngine: TunnelEngine {
     let name: String
-    /// mihomo 里的协议类型名（http / socks5 / trojan / vmess …）
-    private let proxyType: String
-    /// 传给 mihomo 的完整配置（含 server / port / password 等）
-    private let rawConfig: [String: String]
 
     private(set) var routes: [String] = []
     private(set) var excludeRoutes: [String] = []
@@ -31,7 +27,12 @@ final class StreamProxyEngine: TunnelEngine {
     var terminatesFlows: Bool { true }
     var tunnelSourceAddress: String? { nil }
 
-    private var proxyHandle: Int32 = -1
+    /// 策略名 → mihomo 代理句柄。
+    ///
+    /// 一个引擎承载订阅里的全部上游：hev 的 lwIP 每进程只能跑一个实例，
+    /// 一节点一引擎会在 netif_add 里断言崩溃（实测导入 163 节点时）。
+    private var proxyHandles: [String: Int32] = [:]
+    private let handleLock = NSLock()
     private var outbound: ((Data) -> Void)?
     private let lock = NSLock()
     private var _stopped = false
@@ -47,19 +48,28 @@ final class StreamProxyEngine: TunnelEngine {
     /// **需要域名**——交给代理去解析才能拿到就近的 CDN 节点，也能让代理端
     /// 做基于域名的策略。所以投递时把域名记下来，SOCKS 层按
     /// 「真实IP:端口」查回。
-    private var domainHints: [String: String] = [:]
+    /// 目标地址 → (域名, 策略名)。
+    ///
+    /// 策略名是必须的：这个引擎承载着订阅里的全部上游，SOCKS 层拿到连接时
+    /// 只有目标地址，得靠它才知道该用哪个上游拨号。
+    private struct Hint {
+        let domain: String?
+        let policy: String?
+    }
+    private var domainHints: [String: Hint] = [:]
     private let hintLock = NSLock()
 
-    private func noteHint(host: String, port: UInt16, domain: String?) {
-        guard let domain, !domain.isEmpty else { return }
+    private func noteHint(host: String, port: UInt16,
+                          domain: String?, policy: String?) {
+        guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
-        domainHints["\(host):\(port)"] = domain
-        if domainHints.count > 512 {
-            for k in domainHints.keys.prefix(256) { domainHints.removeValue(forKey: k) }
+        domainHints["\(host):\(port)"] = Hint(domain: domain, policy: policy)
+        if domainHints.count > 1024 {
+            for k in domainHints.keys.prefix(512) { domainHints.removeValue(forKey: k) }
         }
     }
 
-    private func hint(host: String, port: UInt16) -> String? {
+    private func hint(host: String, port: UInt16) -> Hint? {
         hintLock.lock(); defer { hintLock.unlock() }
         return domainHints["\(host):\(port)"]
     }
@@ -73,10 +83,65 @@ final class StreamProxyEngine: TunnelEngine {
     private var hevStarting = false
     private let hevLock = NSLock()
 
-    init(name: String, proxyType: String, config: [String: String]) {
+    init(name: String) {
         self.name = name
-        self.proxyType = proxyType.lowercased()
-        self.rawConfig = config
+    }
+
+    /// 注册一个上游代理。返回是否成功。
+    @discardableResult
+    func register(policy: String, type: String, config: [String: String]) -> Bool {
+        let json = Self.makeJSON(type: type, config: config)
+        guard !json.isEmpty else { return false }
+
+        var handle: Int32 = -1
+        var err: NSError?
+        guard TsbridgeProxyNew(json, &handle, &err), handle > 0 else {
+            Diag.log("proxy", "上游 \(policy) 创建失败: \(err?.localizedDescription ?? type)")
+            return false
+        }
+        if let path = Diag.path { TsbridgeSetLogPath(path) }
+        handleLock.lock()
+        proxyHandles[policy] = handle
+        handleLock.unlock()
+        Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
+        return true
+    }
+
+    /// 构造 mihomo 需要的 JSON。抽出来是为了 register 与延迟探测共用。
+    static func makeJSON(type: String, config: [String: String]) -> String {
+        let resolved = resolveType(type.lowercased())
+        var mapping: [String: Any] = ["name": type, "type": resolved.type]
+        for (k, v) in resolved.extra { mapping[k] = v }
+        for (k, v) in config where !v.isEmpty {
+            if arrayFields.contains(k) {
+                let items = v.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if !items.isEmpty { mapping[k] = items }
+            } else if booleanFields.contains(k) {
+                switch v.lowercased() {
+                case "true", "yes", "1":  mapping[k] = true
+                case "false", "no", "0":  mapping[k] = false
+                default: break
+                }
+            } else {
+                mapping[k] = v
+            }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: mapping) else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func handle(for policy: String?) -> Int32 {
+        handleLock.lock(); defer { handleLock.unlock() }
+        if let policy, let h = proxyHandles[policy] { return h }
+        return proxyHandles.values.first ?? -1
+    }
+
+    /// 已注册的策略名（供延迟探测遍历）
+    var registeredPolicies: [String] {
+        handleLock.lock(); defer { handleLock.unlock() }
+        return Array(proxyHandles.keys)
     }
 
     /// 只算路由/地址，不起数据面。分类器建设置前调用。
@@ -124,62 +189,8 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
-        let resolved = Self.resolveType(proxyType)
-        // 构造 mihomo 需要的 JSON 配置
-        var mapping: [String: Any] = [
-            "name": name,
-            "type": resolved.type,
-        ]
-        for (k, v) in resolved.extra { mapping[k] = v }
-        // 数字字段原样透传：mihomo 的 decoder 开了 WeaklyTypedInput，
-        // 配置里写成字符串的 "443" 会被正确解析成数字。
-        //
-        // **但布尔字段不行**：WeaklyTypedInput 只处理数字，"true" 字符串
-        // 会让 decoder 报 `expected type 'bool', got unconvertible type
-        // 'string'`。配置文件里这些字段本来就是布尔值，是我们的中间表示
-        // （[String: String]）把它们压成了字符串，所以在边界上还原回去。
-        for (k, v) in rawConfig where !v.isEmpty {
-            if Self.arrayFields.contains(k) {
-                // 数组字段：配置写成逗号分隔的字符串（alpn: h3,spdy/3.1）
-                let items = v.split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                if !items.isEmpty { mapping[k] = items }
-            } else if Self.booleanFields.contains(k) {
-                switch v.lowercased() {
-                case "true", "yes", "1":  mapping[k] = true
-                case "false", "no", "0":  mapping[k] = false
-                default: break        // 留空或写错就当作未设置
-                }
-            } else {
-                mapping[k] = v
-            }
-        }
-
-        guard let data = try? JSONSerialization.data(withJSONObject: mapping),
-              let json = String(data: data, encoding: .utf8) else {
-            completion(NSError(domain: "StreamProxy", code: 1,
-                               userInfo: [NSLocalizedDescriptionKey: "配置序列化失败"]))
-            return
-        }
-
-        var handle: Int32 = -1
-        var err: NSError?
-        guard TsbridgeProxyNew(json, &handle, &err), handle > 0 else {
-            completion(err ?? NSError(domain: "StreamProxy", code: 2,
-                                      userInfo: [NSLocalizedDescriptionKey: "协议不支持: \(proxyType)"]))
-            return
-        }
-        proxyHandle = handle
-        if let path = Diag.path {
-            TsbridgeSetLogPath(path)
-        }
-        Diag.log("proxy", "\(name) 已就绪 type=\(TsbridgeProxyType(handle))")
-
-        // **不在这里建 hev**。订阅里动辄上百个节点，每建一个 hev 就是一套
-        // lwIP 栈 + 一个线程 + 一个监听端口，上百个直接把扩展压死（实测
-        // 163 个节点时隧道起不来）。hev 推迟到第一次真的有流量过来时再建，
-        // 见 ensureHevStarted()。
+        // 上游代理在 register() 阶段就已建好，这里不需要再建。
+        // hev 也推迟到第一次有流量时（见 ensureHevStarted）。
         completion(nil)
     }
 
@@ -190,19 +201,20 @@ final class StreamProxyEngine: TunnelEngine {
         running = false
         bridgeSource?.cancel()
         bridgeSource = nil
-        if proxyHandle > 0 {
-            TsbridgeProxyClose(proxyHandle)
-            proxyHandle = -1
-        }
+        handleLock.lock()
+        let handles = proxyHandles
+        proxyHandles.removeAll()
+        handleLock.unlock()
+        for (_, h) in handles where h > 0 { TsbridgeProxyClose(h) }
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
         if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
         Diag.log("proxy", "\(name) stopped")
     }
 
-    func deliver(_ packet: Data, domain: String?) {
+    func deliver(_ packet: Data, domain: String?, policy: String?) {
         ensureHevStarted()
         guard running, bridgeFD >= 0 else { return }
-        noteHint(packet: packet, domain: domain)
+        noteHint(packet: packet, domain: domain, policy: policy)
         var out = Data()
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
@@ -218,11 +230,10 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 从 IP 包的目的地址与端口登记域名提示
-    private func noteHint(packet: Data, domain: String?) {
-        guard let domain, !domain.isEmpty else { return }
+    private func noteHint(packet: Data, domain: String?, policy: String?) {
         guard let dst = IPPrefix.destination(of: packet) else { return }
         guard let port = IPPrefix.destinationPort(of: packet) else { return }
-        noteHint(host: IPPrefix.string(dst), port: port, domain: domain)
+        noteHint(host: IPPrefix.string(dst), port: port, domain: domain, policy: policy)
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -230,30 +241,51 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
-        completion(proxyHandle > 0 ? Data("ok".utf8) : nil)
+        completion(registeredPolicies.isEmpty ? nil : Data("ok".utf8))
     }
 
-    func health() -> Bool? { running && proxyHandle > 0 }
+    func health() -> Bool? { !registeredPolicies.isEmpty }
 
-    /// 延迟探测：直接测「通过代理拨号到目标」的耗时。
-    /// 目标取配置里的 test-host，默认用第一个 outboundTarget。
-    func probeLatency(completion: @escaping (Double?) -> Void) {
-        guard proxyHandle > 0 else { completion(nil); return }
-        guard let target = probeTarget() else { completion(nil); return }
-        let h = proxyHandle
+    /// 延迟探测：遍历所有已注册上游，各测一次拨号耗时。
+    ///
+    /// 结果写进 LatencyStore，键是**策略名**（不是引擎名）——一个引擎承载
+    /// 多个上游，按引擎名记会把所有节点混成一个数字。
+    func probeAll(completion: (() -> Void)? = nil) {
+        handleLock.lock()
+        let snapshot = proxyHandles
+        handleLock.unlock()
+        guard !snapshot.isEmpty else { completion?(); return }
+
+        let target = probeTarget()
         DispatchQueue.global(qos: .utility).async {
-            let ms = TsbridgeProxyTest(h, target.host, Int32(target.port), 5000)
-            completion(ms < 0 ? nil : Double(ms) / 1000.0)
+            for (policy, handle) in snapshot {
+                let ms = TsbridgeProxyTest(handle, target.host, Int32(target.port), 5000)
+                LatencyStore.shared.report(engine: policy,
+                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
+            }
+            completion?()
         }
     }
 
-    private func probeTarget() -> (host: String, port: Int)? {
-        let host = rawConfig["test-host"] ?? "www.apple.com"
-        let port = Int(rawConfig["test-port"] ?? "443") ?? 443
-        return (host, port)
+    /// 探测目标：优先用配置里的 test-host，否则用公网 443。
+    /// 流式代理是「按 host:port 建连」，可以直接访问公网目标。
+    private func probeTarget() -> (host: String, port: Int) {
+        for policy in registeredPolicies {
+            if let h = probeTargets[policy] { return h }
+        }
+        return ("www.apple.com", 443)
+    }
+
+    /// 每个上游自己的探测目标（来自其配置的 test-host / test-port）
+    private var probeTargets: [String: (host: String, port: Int)] = [:]
+
+    func setProbeTarget(policy: String, host: String, port: Int) {
+        handleLock.lock(); defer { handleLock.unlock() }
+        probeTargets[policy] = (host, port)
     }
 
     /// 首次投递时才建立 hev（lwIP 栈 + SOCKS 监听）。
+    /// 订阅里动辄上百个上游，启动阶段逐个建 hev 会耗尽资源。
     private func ensureHevStarted() {
         hevLock.lock(); defer { hevLock.unlock() }
         guard !hevStarting, !running else { return }
@@ -411,10 +443,18 @@ final class StreamProxyEngine: TunnelEngine {
         guard let p = readExactly(2) else { return }
         let port = UInt16(p[0]) << 8 | UInt16(p[1])
 
-        //  用代理拨号。优先用分类器给的域名——交给代理去解析才能拿到
-        //  就近节点，也让代理端能按域名做策略。没有提示时退回 IP。
-        let target = hint(host: host, port: port) ?? host
-        let connHandle = TsbridgeProxyDial(proxyHandle, target, Int32(port), 8000)
+        //  用哪个上游由随包下发的策略名决定；域名优先于 IP——交给代理
+        //  去解析才能拿到就近节点，也让代理端能按域名做策略。
+        let h = hint(host: host, port: port)
+        let target = h?.domain ?? host
+        let upstream = handle(for: h?.policy)
+        guard upstream > 0 else {
+            _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
+            return
+        }
+        DiagLog("上游「\(h?.policy ?? "?")」→ \(target):\(port)")
+        let connHandle = TsbridgeProxyDial(upstream, target, Int32(port), 8000)
         guard connHandle > 0 else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("拨号失败 \(target):\(port)")

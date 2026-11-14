@@ -215,7 +215,7 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
     }
 
     /// OS → hev：裸 IP 包前加 4 字节 AF 头后写入 socketpair
-    func deliver(_ packet: Data, domain: String?) {
+    func deliver(_ packet: Data, domain: String?, policy: String?) {
         guard running, bridgeFD >= 0 else { return }
         if let domain, let dst = IPPrefix.destination(of: packet),
            let port = IPPrefix.destinationPort(of: packet) {

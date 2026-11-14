@@ -62,7 +62,11 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         let profile = Self.loadProfile()
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
-        let engineList = buildEngines(nodeSpecs)
+        var built = buildEngines(nodeSpecs)
+        if let stream = registerStreamProxies(profile: profile, cfg: cfg) {
+            built.append(stream)
+        }
+        let engineList = built
         guard !engineList.isEmpty else {
             completionHandler(MergedProviderError.noFeature)
             return
@@ -136,7 +140,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
         // 完全不同的行为（后者会丢弃所有未命中流量），日志里必须能区分。
-        let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList)
+        let ruleEngine = Self.buildRuleEngine(cfg: cfg, engines: engineList, stream: streamEngine)
         if ruleEngine == nil {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
@@ -173,6 +177,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 采到样本。失败不清零，所以频繁重试不会有副作用。
             self.probeTick += 1
             if self.probeTick % 10 == 0 { self.dispatcher?.probeLatencies() }
+            // 流式上游在这一层探测：它们共用一个引擎，延迟按策略名记
+            if self.probeTick % 20 == 0 { self.streamEngine?.probeAll() }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
             // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
@@ -322,7 +328,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
         // 表现就是改了规则不生效、必须重启隧道。
-        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next))
+        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, stream: streamEngine))
 
         // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
         for engine in removed {
@@ -377,8 +383,116 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// - `rules`：完整规则数组（type / value / outbound），优先级更高
     ///
     /// 两者都没有时返回 nil，dispatcher 退回引擎路由。
+    /// 唯一的「策略名 → 出站」解析实现。
+    ///
+    /// 冷启动和每 2 秒的规则表重建必须用同一份。原先各写一套，重建那份
+    /// 不认识流式上游，结果启动时正确的规则表在 2 秒后被覆盖成
+    /// 「PROXY 组解析不出来、相关规则全丢弃」——日志里表现为规则数骤减
+    /// 加上大量「未知策略 PROXY」。
+    static func makeResolver(profile: Profile,
+                             engines: [TunnelEngine],
+                             selections: [String: String],
+                             stream: StreamProxyEngine?) -> (String) -> Outbound? {
+        var byName: [String: TunnelEngine] = [:]
+        for e in engines { byName[e.name.lowercased()] = e }
+
+        var groups: [String: Profile.ProxyGroup] = [:]
+        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+
+        // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
+        let streamNames = Set(profile.proxies.filter { isStreamType($0.type) }.map(\.name))
+
+        return { policy in
+            let raw = policy.trimmingCharacters(in: .whitespaces)
+            let name = raw.lowercased()
+            if name == "direct" { return .direct }
+            if name == "reject" { return .reject }
+            if let e = byName[name] { return .tunnel(e) }
+            if streamNames.contains(raw), let st = stream {
+                return .stream(st, policy: raw)
+            }
+            guard let g = groups[name] else { return nil }
+
+            // select：用户选定的成员优先
+            if g.type.lowercased() == "select",
+               let picked = selections[g.name.lowercased()] {
+                if let e = byName[picked.lowercased()] { return .tunnel(e) }
+                if streamNames.contains(picked), let st = stream {
+                    return .stream(st, policy: picked)
+                }
+            }
+
+            // fallback：按顺序取第一个健康的。流式上游没有 health()，
+            // 用「测到过延迟」作为可用判据。
+            if g.type.lowercased() == "fallback" {
+                for member in g.proxies {
+                    if let e = byName[member.lowercased()] {
+                        if e.health() != false { return .tunnel(e) }
+                    } else if streamNames.contains(member), let st = stream,
+                              LatencyStore.shared.latency(for: member) != nil {
+                        return .stream(st, policy: member)
+                    }
+                }
+                Diag.log("rule", "fallback「\(g.name)」没有健康成员")
+                return nil
+            }
+
+            // url-test / smart：选延迟最低的。隧道引擎与流式上游可以比，
+            // 因为两者的延迟都是「拨号到同一目标」的耗时。
+            if g.isAutoSelect {
+                var tunnelBest: (TunnelEngine, Double)?
+                var streamBest: (String, Double)?
+                for member in g.proxies {
+                    if let e = byName[member.lowercased()] {
+                        if let rtt = LatencyStore.shared.latency(for: e.name) {
+                            if tunnelBest == nil || rtt < tunnelBest!.1 { tunnelBest = (e, rtt) }
+                        }
+                    } else if streamNames.contains(member),
+                              let rtt = LatencyStore.shared.latency(for: member) {
+                        if streamBest == nil || rtt < streamBest!.1 { streamBest = (member, rtt) }
+                    }
+                }
+                if let sb = streamBest, let tb = tunnelBest {
+                    if sb.1 < tb.1, let st = stream {
+                        Diag.log("rule", "url-test「\(g.name)」→「\(sb.0)」RTT \(Int(sb.1 * 1000))ms")
+                        return .stream(st, policy: sb.0)
+                    }
+                    Diag.log("rule", "url-test「\(g.name)」→「\(tb.0.name)」RTT \(Int(tb.1 * 1000))ms")
+                    return .tunnel(tb.0)
+                }
+                if let tb = tunnelBest {
+                    Diag.log("rule", "url-test「\(g.name)」→「\(tb.0.name)」RTT \(Int(tb.1 * 1000))ms")
+                    return .tunnel(tb.0)
+                }
+                if let sb = streamBest, let st = stream {
+                    Diag.log("rule", "url-test「\(g.name)」→「\(sb.0)」RTT \(Int(sb.1 * 1000))ms")
+                    return .stream(st, policy: sb.0)
+                }
+            }
+
+            // 还没有延迟数据时按顺序取第一个能用的
+            for member in g.proxies {
+                if let e = byName[member.lowercased()] {
+                    if g.type.lowercased() == "select" {
+                        Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                    }
+                    return .tunnel(e)
+                }
+                if streamNames.contains(member), let st = stream {
+                    if g.type.lowercased() == "select" {
+                        Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                    }
+                    return .stream(st, policy: member)
+                }
+            }
+            Diag.log("rule", "策略组「\(g.name)」没有可用成员")
+            return nil
+        }
+    }
+
     private static func buildRuleEngine(cfg: [String: Any],
-                                        engines: [TunnelEngine]) -> RuleEngine? {
+                                        engines: [TunnelEngine],
+                                        stream: StreamProxyEngine? = nil) -> RuleEngine? {
         // **规则只有一个来源：profile.yaml**。
         //
         // 规则是用户数据，写在配置文件里、用户可读可改。原先还有
@@ -404,91 +518,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 用户为 select 组选定的成员。键为小写组名。
         let selections = (cfg["selections"] as? [String: String]) ?? [:]
 
-        func resolve(_ policy: String) -> Outbound? {
-            let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
-            if name == "direct" { return .direct }
-            if name == "reject" { return .reject }
-            if let e = byName[name] { return .tunnel(e) }
-            // 组名 → 组内第一个可用成员。
-            //
-            // select 类型本应由用户手选，但当前没有选择状态的存储位置，
-            // 先按「第一个可用成员」处理；url-test / fallback 需要探测
-            // 延迟，也留待后续。三种类型现在都退化为「取第一个能建起的
-            // 成员」，行为确定、不会静默失败。
-            if let g = groups[name] {
-                // select 类型：用户在界面上选定的成员优先。
-                // 选择存在配置文件的 selection 字段里（不引入新文件）。
-                if g.type.lowercased() == "select",
-                   let picked = selections[g.name.lowercased()],
-                   let e = byName[picked.lowercased()] {
-                    return .tunnel(e)
-                }
-                // fallback：按配置顺序取第一个**健康**的成员。
-                //
-                // 「健康」用各协议自己的可靠信号判断（WG 看握手是否在
-                // 有效期内、TS 看 backendState 是否 Running、SDP 看数据面
-                // 是否就绪），而不是「最近有没有流量」这类猜测。
-                //
-                // health() 返回 nil 表示该引擎判断不了——按可用处理，
-                // 不因为探测不到就把流量判死。
-                if g.type.lowercased() == "fallback" {
-                    for member in g.proxies {
-                        guard let e = byName[member.lowercased()] else { continue }
-                        if e.health() != false {
-                            Diag.log("rule", "fallback「\(g.name)」→「\(member)」")
-                            return .tunnel(e)
-                        }
-                        Diag.log("rule", "fallback「\(g.name)」跳过不健康的「\(member)」")
-                    }
-                    Diag.log("rule", "fallback「\(g.name)」没有健康成员")
-                    return nil
-                }
-
-                // url-test：优先用实测延迟，没测到的按活跃度兜底。
-                //
-                // 实测延迟由各引擎自己上报：
-                //   - WG 构造 TCP SYN 塞进隧道，测回包往返
-                //   - TS 通过 tsnet 拨号到 peer，测建连耗时
-                //   - SDP 不参与（内部服务，测它没有调度意义）
-                if g.isAutoSelect {   // url-test / smart
-                    // 优先用主动探测得到的握手 RTT（Surge 的 Native RTT
-                    // 语义：只代表对端可达性与握手往返，不代表出网正常）。
-                    // 没测到的成员退回活跃度排序，并标注清楚。
-                    var measured: [(TunnelEngine, Double)] = []
-                    var others: [(TunnelEngine, Double)] = []
-                    for member in g.proxies {
-                        guard let e = byName[member.lowercased()] else { continue }
-                        if let rtt = LatencyStore.shared.latency(for: e.name) {
-                            measured.append((e, rtt))
-                        } else if let f = e.freshness() {
-                            others.append((e, f))
-                        }
-                    }
-                    if let best = measured.min(by: { $0.1 < $1.1 }) {
-                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」"
-                                 + "RTT \(Int(best.1 * 1000))ms")
-                        return .tunnel(best.0)
-                    }
-                    if let best = others.min(by: { $0.1 < $1.1 }) {
-                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」"
-                                 + "（未测到 RTT，按活跃度）")
-                        return .tunnel(best.0)
-                    }
-                }
-
-                // select 未选过时取第一个能建起的成员
-                for member in g.proxies {
-                    if let e = byName[member.lowercased()] {
-                        if g.type.lowercased() == "select" {
-                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
-                        }
-                        return .tunnel(e)
-                    }
-                }
-                Diag.log("rule", "策略组「\(g.name)」没有可用成员")
-            }
-            return nil
-        }
+        let resolve = Self.makeResolver(profile: profile, engines: engines,
+                                        selections: (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:],
+                                        stream: stream)
 
         guard !profile.rules.isEmpty else { return nil }
         if !profile.proxies.isEmpty {
@@ -501,12 +533,31 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 读 App Group 容器里的 profile.yaml。
     /// 读不到时返回空档案（调用方据此退回引擎路由）。
+    /// 最近一次解析结果，按 profile.yaml 的修改时间缓存。
+    ///
+    /// 规则表每 2 秒重建一次，每次都会读配置。展开订阅后一次解析要读
+    /// 4 个缓存文件（合计 660KB）再展开 163 个节点——不缓存的话每秒
+    /// 几十 MB 的解析工作。
+    nonisolated(unsafe) private static var profileCache: (mtime: Date, profile: Profile)?
+    private static let profileCacheLock = NSLock()
+
     private static func loadProfile() -> Profile {
         guard let base = FileManager.default.containerURL(
                 forSecurityApplicationGroupIdentifier: SharedStore.groupID) else {
             return Profile()
         }
         let url = base.appendingPathComponent("data/profile.yaml")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return Profile()
+        }
+        profileCacheLock.lock()
+        if let hit = profileCache, hit.mtime == mtime {
+            profileCacheLock.unlock()
+            return hit.profile
+        }
+        profileCacheLock.unlock()
+
         guard let text = try? String(contentsOf: url, encoding: .utf8) else {
             Diag.log("merged", "读取 profile.yaml 失败: \(url.path)")
             return Profile()
@@ -517,6 +568,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。
         let p = raw.expanded { _, url in ProxyProviderLoader.cached(url: url) }
         let withUse = raw.proxyGroups.filter { !$0.use.isEmpty }.count
+        profileCacheLock.lock()
+        profileCache = (mtime, p)
+        profileCacheLock.unlock()
         Diag.log("merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
                  + " / 订阅源 \(raw.proxyProviders.count)"
                  + " / 组 \(p.proxyGroups.count)（\(withUse) 个引用订阅源）"
@@ -545,41 +599,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 组选择随配置下发（ne-config.json 的 selections 字段）
         let selections = (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:]
 
-        func resolve(_ policy: String) -> Outbound? {
-            let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
-            if name == "direct" { return .direct }
-            if name == "reject" { return .reject }
-            if let e = byName[name] { return .tunnel(e) }
-            if let g = groups[name] {
-                if g.type.lowercased() == "select",
-                   let picked = selections[g.name.lowercased()],
-                   let e = byName[picked.lowercased()] {
-                    return .tunnel(e)
-                }
-                if g.type.lowercased() == "fallback" {
-                    for member in g.proxies {
-                        guard let e = byName[member.lowercased()] else { continue }
-                        if e.health() != false { return .tunnel(e) }
-                    }
-                    return nil
-                }
-                if g.isAutoSelect {   // url-test / smart
-                    var measured: [(TunnelEngine, Double)] = []
-                    for member in g.proxies {
-                        guard let e = byName[member.lowercased()] else { continue }
-                        if let rtt = LatencyStore.shared.latency(for: e.name) {
-                            measured.append((e, rtt))
-                        }
-                    }
-                    if let best = measured.min(by: { $0.1 < $1.1 }) { return .tunnel(best.0) }
-                }
-                for member in g.proxies {
-                    if let e = byName[member.lowercased()] { return .tunnel(e) }
-                }
-            }
-            return nil
-        }
-
+        let resolve = Self.makeResolver(profile: profile, engines: engineList,
+                                        selections: selections, stream: streamEngine)
         guard let rebuilt = RuleEngine.build(ruleLines: profile.rules, engines: engineList,
                                              providers: profile.ruleProviders,
                                              resolvePolicy: resolve) else { return }
@@ -659,10 +680,54 @@ final class MergedProvider: NEPacketTunnelProvider {
             let handle = index == 0 ? 0 : TsbridgeNewDevice()
             return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
         default:
-            // 其余类型都走流式代理：具体协议交给 mihomo 的 adapter，
-            // 这里只把 type 与配置透传过去。新增协议不需要改这个 switch。
-            return StreamProxyEngine(name: id, proxyType: kind, config: fields)
+            // 流式代理不使用这里——它们由**一个**共享引擎承载，
+            // 见 streamEngine 与 registerStreamProxies。
+            return nil
         }
+    }
+
+    /// 共享的流式代理引擎。
+    ///
+    /// hev 的 lwIP 每进程只能跑一个实例（第二个会在 netif_add 断言崩溃），
+    /// 所以订阅里的上百个节点必须共用一个引擎，由随包下发的策略名区分
+    /// 该用哪个上游。
+    private var streamEngine: StreamProxyEngine?
+
+    /// 把所有流式代理注册到共享引擎上。返回该引擎（没有流式代理时为 nil）。
+    private func registerStreamProxies(profile: Profile,
+                                       cfg: [String: Any]) -> StreamProxyEngine? {
+        let streamNodes = profile.proxies.filter { Self.engineKind(forType: $0.type) != nil
+            && Self.isStreamType($0.type) }
+        guard !streamNodes.isEmpty else { return nil }
+
+        // 名字必须不可能与配置里的策略名撞。之前叫 "proxy"，而机场订阅里
+        // 常见的组名就是 PROXY——resolve 先按引擎名查，于是规则里的 PROXY
+        // 组被解析成了这个引擎本身，组逻辑全被绕过。
+        let engine = streamEngine ?? StreamProxyEngine(name: "__stream__")
+        streamEngine = engine
+        var added = 0
+        for proxy in streamNodes {
+            var fields = proxy.fields
+            if let runtime = cfg[proxy.name.lowercased()] as? [String: Any] {
+                for (k, v) in runtime { fields[k] = String(describing: v) }
+            }
+            if engine.register(policy: proxy.name, type: proxy.type, config: fields) {
+                added += 1
+                if let h = fields["test-host"], let p = Int(fields["test-port"] ?? "443") {
+                    engine.setProbeTarget(policy: proxy.name, host: h, port: p)
+                }
+            }
+        }
+        Diag.log("merged", "流式代理引擎注册 \(added)/\(streamNodes.count) 个上游")
+        return added > 0 ? engine : nil
+    }
+
+    /// 是否流式代理类型（相对 sdp / wg / ts 三类隧道而言）
+    static func isStreamType(_ type: String) -> Bool {
+        let t = type.lowercased()
+        if t == "sdp" || t == "wireguard" || t == "wg"
+            || t == "tailscale" || t == "ts" { return false }
+        return engineKind(forType: type) != nil
     }
 
     /// 节点规格：id / 类型 / 该节点自己的配置。

@@ -73,10 +73,31 @@ struct Profile: Equatable {
         }
 
         for i in out.proxyGroups.indices {
-            guard !out.proxyGroups[i].use.isEmpty else { continue }
-            var members = out.proxyGroups[i].proxies
-            for providerName in out.proxyGroups[i].use {
+            let group = out.proxyGroups[i]
+            guard !group.use.isEmpty else { continue }
+            var members = group.proxies
+            for providerName in group.use {
                 members.append(contentsOf: byProvider[providerName] ?? [])
+            }
+
+            // 应用 filter / exclude-filter。
+            //
+            // 机场会在订阅里塞「剩余流量：3.11 TB」「套餐到期：长期有效」
+            // 这类假节点，它们不可拨号。不排除的话 auto 组会选中它们，
+            // 表现是「节点都在、但代理全不通」——实测就是这样卡住的。
+            if !group.excludeFilter.isEmpty,
+               let re = try? NSRegularExpression(pattern: group.excludeFilter) {
+                members = members.filter { name in
+                    let range = NSRange(name.startIndex..., in: name)
+                    return re.firstMatch(in: name, range: range) == nil
+                }
+            }
+            if !group.filter.isEmpty,
+               let re = try? NSRegularExpression(pattern: group.filter) {
+                members = members.filter { name in
+                    let range = NSRange(name.startIndex..., in: name)
+                    return re.firstMatch(in: name, range: range) != nil
+                }
             }
             out.proxyGroups[i].proxies = members
         }
@@ -302,6 +323,14 @@ struct Profile: Equatable {
         var proxies: [String] = []
         /// 引用 proxy-providers 的名称，运行时展开成具体节点
         var use: [String] = []
+        /// 只要匹配这个正则的成员（mihomo 的 filter）
+        var filter: String = ""
+        /// 排除匹配这个正则的成员（mihomo 的 exclude-filter）
+        ///
+        /// 机场会在订阅里塞「剩余流量：3.11 TB」「套餐到期：长期有效」这类
+        /// 假节点，它们不可拨号。不排除的话 url-test/fallback 可能选中它们，
+        /// 表现是「节点都在，但代理全不通」。
+        var excludeFilter: String = ""
         var id: String { name }
 
         /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，

@@ -176,7 +176,7 @@ final class WGEngine: TunnelEngine {
             completion(nil); return
         }
         Diag.log("latency", "WG 发出 SYN \(source) → \(target)")
-        deliver(pkt, domain: nil)
+        deliver(pkt, domain: nil, policy: nil)
         // 回包由读循环里的 WGProbe.handleReply 处理并写入 LatencyStore。
         // 这里不等结果——等也是空等，探测是异步的。
         completion(nil)
@@ -288,7 +288,7 @@ final class WGEngine: TunnelEngine {
         }
     }
 
-    func deliver(_ packet: Data, domain: String?) {
+    func deliver(_ packet: Data, domain: String?, policy: String?) {
         var err: NSError?
         let ok = TsbridgeWgDeliverInboundPacketOn(handle, packet, &err)
         // 计数器只在需要打日志时才递增并取锁。

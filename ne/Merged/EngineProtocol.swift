@@ -169,7 +169,10 @@ protocol TunnelEngine: AnyObject {
     ///   引擎可以直接用它决定去向，不必再自己嗅探 SNI——假 IP 场景下
     ///   包里的地址已被换掉，SNI 未必还含原始域名（curl 直连 IP 就不发
     ///   SNI）。透传型引擎忽略此参数。
-    func deliver(_ packet: Data, domain: String?)
+    /// - Parameter policy: 该包命中的策略名（代理或组的名字）。终结型引擎
+    ///   需要它来决定「这一条连接该走哪个上游」——一个流式引擎可以承载
+    ///   很多个代理配置（hev 每进程只能跑一个实例，无法一节点一引擎）。
+    func deliver(_ packet: Data, domain: String?, policy: String?)
 
     /// 引擎当前是否处于「能转发流量」的状态。
     ///
@@ -254,12 +257,19 @@ extension TunnelEngine {
 /// 而后者作用于整个网段、无法按规则细分。
 enum Outbound {
     case tunnel(TunnelEngine)
+    /// 流式代理：由一个共享引擎承载，policy 指明具体用哪个上游。
+    ///
+    /// 为什么不给每个代理一个引擎：hev 的 lwIP 每进程只能跑一个实例，
+    /// 第二个 startHevBridge 会在 netif_add 里断言崩溃。订阅动辄上百节点，
+    /// 一节点一引擎从根上不成立。
+    case stream(TunnelEngine, policy: String)
     case direct
     case reject
 
     var displayName: String {
         switch self {
         case .tunnel(let e): return e.name
+        case .stream(_, let p): return p
         case .direct: return "DIRECT"
         case .reject: return "REJECT"
         }
@@ -267,7 +277,16 @@ enum Outbound {
 
     /// 直连/拒绝不参与「合并网络设置」：它们不声明地址、路由和 DNS。
     var engine: TunnelEngine? {
-        if case .tunnel(let e) = self { return e }
+        switch self {
+        case .tunnel(let e): return e
+        case .stream(let e, _): return e
+        default: return nil
+        }
+    }
+
+    /// 投递时要传给引擎的策略名（流式代理需要，隧道引擎不需要）
+    var policyName: String? {
+        if case .stream(_, let p) = self { return p }
         return nil
     }
 }
