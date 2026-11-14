@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `9be0473`（`feat(proxy): 原生 Shadowsocks（经典 AEAD），真实节点验证`）。
+> 截至提交 `d9b697d`（`feat(proxy): 原生 VLESS（TCP / TLS），补齐阶段 3 的一半`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `9be0473` |
+| 最新提交 | `d9b697d` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,8 @@
 
 | 提交 | 内容 |
 |---|---|
+| `d9b697d` | 原生 VLESS（TCP / TLS）；能力检查支持嵌套选项（reality/ws/grpc 走 Go） |
+| `94b440f` | 原生 Shadowsocks 2022（单用户）+ BLAKE3（官方向量校验） |
 | `9be0473` | 原生 Shadowsocks 经典 AEAD（3 种 cipher）；`ENODATA` 按对端关闭处理 |
 | `b4a58bf` | 原生 HTTP/HTTPS、Trojan、AnyTLS + 真实节点探针；节点级能力检查（trojan ws 仍走 Go） |
 | `6c7c587` | 修复原生转发吞吐与半关闭；`Tools/RelayBench` + `scripts/run-relay-bench.sh` |
@@ -75,9 +77,12 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 验证项 | 结果 |
 |---|---|
 | 原生转发（本机回环） | 下行 ~1.1GB/s、上行 ~1.7GB/s；半关闭用例通过 |
-| 原生协议（真实 WAN，200MB） | socks5 25.0 / http 25.0 / https 20.8 / trojan 27.2 / anytls 24.0 / ss 23.3 MB/s |
+| 原生协议（真实 WAN，200MB） | socks5 25.0 / http 25.0 / https 20.8 / trojan 27.2 / anytls 24.0 / ss 23.3 / ss2022 24.8 / vless 21.7 MB/s |
 | socks5 认证 | 正确密码通过；错误密码明确报「认证失败」 |
-| 菜单与实现一致性 | `catalogMismatch()` 通过（7 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
+| ss2022（3 种 method） | 2022-aes-128/256-gcm、2022-chacha20 均打通；错误 PSK 明确失败 |
+| BLAKE3 | `Tools/Blake3Check` 对官方 12 个长度 + SS2022 16/32 字节子密钥向量全过 |
+| vless | 明文 / TLS 均打通；network=ws、flow=xtls-rprx-vision 被拒绝 |
+| 菜单与实现一致性 | `catalogMismatch()` 通过（8 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
 | 订阅拉取 | 成功，33092 字节完整配置 |
 | WG 多 peer 解析 | `WG2[wireguard]{peersx2}`；序列化往返 `2→2` |
@@ -128,25 +133,24 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | # | 问题 | 严重度 |
 |---|---|---|
 | 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
-| 2 | trojan 的 `network: ws / grpc` 变体没有原生实现（节点自动走 Go） | 🟡 |
-| 3 | ss2022 未做（需要 BLAKE3，CryptoKit 没有） | 🟡 下一步 |
-| 4 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
-| 5 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
-| 6 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
-| 7 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 8 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
-| 9 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
+| 2 | vmess 未迁移（AEAD 头；比 vless 复杂） | 🟡 下一步 |
+| 3 | trojan / vless 的 `network: ws / grpc`、vless 的 flow/REALITY 没有原生实现（节点自动走 Go） | 🟡 |
+| 4 | ss2022 多用户（EIH / identity headers）未做（走 Go） | 🟡 |
+| 5 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
+| 6 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
+| 7 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
+| 8 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
+| 9 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
+| 10 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
 
 ## 八、下一步
 
-1. **ss2022**：先选一个 permissive 许可的 BLAKE3 实现，再做
-   `2022-blake3-aes-256-gcm`（含多用户 PSK）
-2. 阶段 3：vmess / vless（先无 REALITY）
-3. 补 trojan 的 ws / grpc（或明确长期留给 Go）
-4. 再决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
-5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
+1. **vmess**（AEAD 头；这是阶段 3 剩下的一半）
+2. ss2022 多用户（EIH），以及 vless/trojan 的 ws / grpc（或明确长期留给 Go）
+3. 再决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
+4. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
 
 ---
 
@@ -158,7 +162,8 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 协议、注册表、`catalogMismatch()`、`supports(config:)` |
 | `ne/Proxy/ProxyTransport.swift` | TLS 参数、建链、读辅助、`NWConnectionStream` |
 | `ne/Proxy/SOCKS5Dialer.swift` | 第一个实现，后续协议照此形状 |
-| `ne/Proxy/HTTPProxyDialer.swift`、`TrojanDialer.swift`、`AnyTLSDialer.swift`、`ShadowsocksDialer.swift` | 已迁移的协议 |
+| `ne/Proxy/HTTPProxyDialer.swift`、`TrojanDialer.swift`、`AnyTLSDialer.swift`、`ShadowsocksDialer.swift`、`Shadowsocks2022.swift`、`VLESSDialer.swift` | 已迁移的协议 |
+| `ne/Proxy/Blake3.swift`、`Tools/Blake3Check` | ss2022 的密钥派生与官方向量自检 |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
