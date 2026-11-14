@@ -554,9 +554,15 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   UDP echo，Swift `pong:hello-trojan-udp`（PASS）。
 - **SS UDP（经典 AEAD）**：`ShadowsocksUDPTransport` 按 SIP004
   `[salt][AEAD(ATYP+ADDR+PORT+payload)]`、nonce 固定 12 字节 0；
-  `ShadowsocksDialer.udpTransport` 只对经典 AEAD 返回（2022 UDP 是另一套
-  会话/包 ID 格式，暂未接）。本机 sing-box 1.14.4 SS（aes-128-gcm）+ UDP
-  echo，Swift `pong:hello-ss-udp`（PASS）。
+  `ShadowsocksDialer.udpTransport` 对经典 AEAD 与 2022 AES 返回。本机
+  sing-box 1.14.4 SS（aes-128-gcm）+ UDP echo，Swift
+  `pong:hello-ss-udp`（PASS）。
+- **SS2022 UDP**：`Shadowsocks2022UDPTransport` 按 SIP022
+  `[AES-ECB(sessionID|packetID)][AEAD(主头+载荷)]`；会话子密钥 =
+  BLAKE3(PSK + sessionID)，nonce = 明文 separate header[4..16]；主头含
+  type/timestamp/padding/SOCKS 地址。只接 AES 单 PSK（ChaCha 的 XChaCha
+  构造与多用户 EIH 未接）。本机 sing-box SS2022（2022-blake3-aes-128-gcm）
+  + UDP echo，Swift `pong:hello-ss2022-udp`（PASS）。
 
 ### 4.28 订阅覆盖快照
 
@@ -568,7 +574,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 | trojan | 58 | 纯 TCP + TLS → Swift Trojan（TCP + UDP associate） |
 | hysteria2 | 35 | Go 官方库（TCP + UDP + 带宽） |
 | anytls | 7 | Swift AnyTLS |
-| ss | 2 | Swift Shadowsocks（TCP + 经典 AEAD UDP） |
+| ss | 2 | Swift Shadowsocks（TCP + 经典/2022 AES UDP） |
 
 也就是说用户当前订阅里的**所有代理节点类型**都已走原生实现（TCP；
 trojan/ss/anytls 的 UDP 仍未接）。mihomo 仍链接在产物里，但只为

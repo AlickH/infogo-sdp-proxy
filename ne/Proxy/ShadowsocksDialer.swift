@@ -54,9 +54,15 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        // 2022 的 UDP 是另一套会话/包 ID 格式，暂不接；经典 AEAD 已覆盖。
-        guard let classic, modern == nil,
-              !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        if let modern {
+            // 只接 AES 的 2022 UDP（ChaCha 是 XChaCha 的另一套构造）与单用户 PSK。
+            guard case .aesGCM = modern.cipher,
+                  let psks = modern.decodePSKs(password), psks.count == 1 else { return nil }
+            return Shadowsocks2022UDPTransport(server: server, port: self.port,
+                                               psk: psks[0], method: modern, queue: queue)
+        }
+        guard let classic else { return nil }
         return ShadowsocksUDPTransport(server: server, port: self.port,
                                        password: password, method: classic, queue: queue)
     }
