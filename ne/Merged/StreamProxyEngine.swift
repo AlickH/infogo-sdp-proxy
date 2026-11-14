@@ -40,6 +40,30 @@ final class StreamProxyEngine: TunnelEngine {
         return _stopped
     }
 
+    /// 目标地址 → 域名提示。
+    ///
+    /// 假 IP 方案下应用连的是假地址，分类器查回真实 IP 与域名后把包改成
+    /// 真实 IP 再投递，域名就此丢掉。而流式代理（尤其 HTTP/SOCKS5）
+    /// **需要域名**——交给代理去解析才能拿到就近的 CDN 节点，也能让代理端
+    /// 做基于域名的策略。所以投递时把域名记下来，SOCKS 层按
+    /// 「真实IP:端口」查回。
+    private var domainHints: [String: String] = [:]
+    private let hintLock = NSLock()
+
+    private func noteHint(host: String, port: UInt16, domain: String?) {
+        guard let domain, !domain.isEmpty else { return }
+        hintLock.lock(); defer { hintLock.unlock() }
+        domainHints["\(host):\(port)"] = domain
+        if domainHints.count > 512 {
+            for k in domainHints.keys.prefix(256) { domainHints.removeValue(forKey: k) }
+        }
+    }
+
+    private func hint(host: String, port: UInt16) -> String? {
+        hintLock.lock(); defer { hintLock.unlock() }
+        return domainHints["\(host):\(port)"]
+    }
+
     private var hevFD: Int32 = -1
     private var bridgeFD: Int32 = -1
     private var bridgeSource: DispatchSourceRead?
@@ -130,6 +154,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     func deliver(_ packet: Data, domain: String?) {
         guard running, hevFD >= 0 else { return }
+        noteHint(packet: packet, domain: domain)
         var out = Data()
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
@@ -138,6 +163,14 @@ final class StreamProxyEngine: TunnelEngine {
         out.withUnsafeBytes { buf in
             _ = send(hevFD, buf.baseAddress, buf.count, 0)
         }
+    }
+
+    /// 从 IP 包的目的地址与端口登记域名提示
+    private func noteHint(packet: Data, domain: String?) {
+        guard let domain, !domain.isEmpty else { return }
+        guard let dst = IPPrefix.destination(of: packet) else { return }
+        guard let port = IPPrefix.destinationPort(of: packet) else { return }
+        noteHint(host: IPPrefix.string(dst), port: port, domain: domain)
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -318,8 +351,10 @@ final class StreamProxyEngine: TunnelEngine {
         guard let p = readExactly(2) else { return }
         let port = UInt16(p[0]) << 8 | UInt16(p[1])
 
-        //  用代理拨号
-        let connHandle = TsbridgeProxyDial(proxyHandle, host, Int32(port), 8000)
+        //  用代理拨号。优先用分类器给的域名——交给代理去解析才能拿到
+        //  就近节点，也让代理端能按域名做策略。没有提示时退回 IP。
+        let target = hint(host: host, port: port) ?? host
+        let connHandle = TsbridgeProxyDial(proxyHandle, target, Int32(port), 8000)
         guard connHandle > 0 else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("拨号失败 \(host):\(port)")
