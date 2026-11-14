@@ -29,9 +29,9 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 
 - `go list -deps ./...`（full）包含 **119** 个 `metacubex/mihomo` 包；
   `go list -deps -tags 'no_tailscale nomihomo'` 为 **0**。
-- full framework 348MB / SDPNE 86.6MB；lite framework 220MB / SDPNE 55.0MB。
-- `strings` full framework 中 `metacubex/mihomo` 命中 **44,024** 次；
-  lite 为 **0**。
+- full framework 348MB / SDPNE Release 84MB；lite framework 221MB / SDPNE Release 53MB。
+- `strings` full framework 中 `metacubex/mihomo` 命中 **44,024** 次，lite 为 **0**；
+  full SDPNE Release 命中 8,707 次，lite SDPNE 为 **0**。
 - 许可证文本：`Vendor/Xray-core-LICENSE`、`Vendor/zerotier-go-LICENSE`、
   `Vendor/Hysteria-LICENSE`、`Vendor/Tailscale-LICENSE`、
   `Vendor/BoringSSL-LICENSE`、`Vendor/ngtcp2-LICENSE`、

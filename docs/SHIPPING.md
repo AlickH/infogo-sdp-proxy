@@ -1,0 +1,47 @@
+# 发行与真机验证
+
+## 1. 选择构建
+
+| 构建 | 命令 | mihomo/GPL | 适用 |
+|---|---|---|---|
+| **lite（推荐发行）** | `./scripts/build-app-lite.sh` | 不含 | App Store / 闭源分发；订阅里的原生协议全部可用 |
+| full（默认） | `xcodegen generate && xcodebuild ... -target SDP` | 含 GPLv3 | 内部使用；长尾协议回退；公开分发需 GPLv3 合规 |
+
+lite 脚本会临时把 `Vendor/Tsbridge.xcframework` 换成 nomihomo 版本，构建完自动恢复 full。
+产物：`build/lite/SDP.app`（未签名，2.9MB App + 53MB NE）。
+
+lite 下不可用（会明确报错/不注册）：mieru、sudoku、shadowquic、openvpn、masque、
+Snell 的 http/tls obfs 与 v6、HY2 以外的 mihomo-only 变体。
+
+## 2. 签名 / 分发
+
+- 用自己的 Developer ID / App Store 证书签名 `SDP.app` 与内嵌的 `SDPNE.appex`；
+- 附带 `Vendor/*LICENSE` 与 `*NOTICE*`（MPL/MIT/BSD 义务）；
+- 不要提交 full 构建到 App Store（mihomo GPLv3）。
+
+## 3. 真机验证清单（必须做）
+
+环境：**关闭 Surge 的增强模式/系统代理接管**，避免与 SDP 隧道冲突；安装签名后的 App。
+
+1. 导入订阅，确认节点类型：vless(REALITY)、trojan、hysteria2、anytls、ss。
+2. 启动隧道；在规则/全局模式下分别选中一个节点。
+3. 每种类型至少测一次 **TCP**：打开 `https://www.apple.com`、`https://www.google.com`（按网络）。
+4. **UDP**：
+   - vless REALITY：访问 HTTP/3 站点或 `dig @1.1.1.1 example.com`（走隧道 DNS）；
+   - HY2：同上；
+   - trojan/ss：同上（SS 2022 仅 AES 单 PSK）。
+5. 延迟：节点列表刷新，确认原生/Xray/Snell/HY2 的 RTT 都有值。
+6. 日志：`~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/sdpne.log`
+   查 `[proxy]`/`[hy2]`/`[xray]`/`[snell]` 是否有失败。
+7. 半关闭 / 大文件：下载一个 >50MB 文件，确认不中断。
+8. lite 专属：选一个 mieru/sudoku 等长尾节点应明确失败，不应静默直连。
+9. 切回 Surge 前先停 SDP 隧道，避免双 TUN 抢路由。
+
+## 4. 已自动化验证的部分
+
+- 协议层：Go/Swift 自检（`scripts/run-*-selftest.sh`）、REALITY/HY2/Snell/Trojan/SS UDP 端到端；
+- 引擎层：`StreamProxyEngine` 注册/拨号/回退、ZeroTier/EasyTier 引擎自检；
+- 构建：full/lite 的 SDPNE/SDP 构建、lite 无 mihomo（`scripts/audit-licenses.sh`）。
+
+NE 内的 hev + 分类器 + 系统扩展上下文无法在这台开发机上自动化（不能起 SDP 隧道），
+所以第 3 节必须在真机上走一遍。

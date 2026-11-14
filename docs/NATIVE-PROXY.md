@@ -211,7 +211,7 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 - **已有 GPL-free lite 构建**：`TSBRIDGE_TAGS="no_tailscale,nomihomo"` 时
   `tsbridge/proxies.go` 被 `//go:build !nomihomo` 排除，`proxies_stub.go`
   让未迁移协议显式报错；mihomo 不进入二进制。lite framework 220MB、
-  SDPNE 55MB（full 347MB / 86.6MB）。订阅里的原生节点（vless REALITY、
+  SDPNE Release 53MB（full 348MB / 84MB）。订阅里的原生节点（vless REALITY、
   trojan、HY2、anytls、ss）在 lite 下全部可用；长尾协议不可用。
   要发 App Store 可先用 lite，长尾迁移完再把 full 做成默认。
 
