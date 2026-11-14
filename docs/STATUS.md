@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `5f14ab3`（`feat(snell): 支持 v1-v3（shadowaead 流）`）。
+> 截至提交 `f2b3142`（`test(snell): 帧/版本单测；拒绝 obfs 配置`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `5f14ab3` |
+| 最新提交 | `f2b3142` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `f2b3142` | Snell 帧/版本单测；obfs 配置明确拒绝并回退 |
 | `5f14ab3` | Snell v1–v3（shadowaead）+ v4；四种版本 Go 都拿到 HTTP 200 |
 | `d30c9a1` | Snell v4 自写 Go 实现 + 引擎/菜单；Go/Swift 都拿到 HTTP 200 |
 | `28430e5` | Shadowsocks 2022 UDP（SIP022，AES 单 PSK）；sing-box 端到端 PASS |
