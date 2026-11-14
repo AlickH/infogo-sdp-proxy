@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `a67f756`（`build: BoringSSL+ngtcp2+nghttp3+nghttp2 的 macOS arm64 静态库 spike`）。
+> 截至提交 `12e450c`（`build: 把传输库打包成 SDPTransport.xcframework，Swift import 验证`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `a67f756` |
+| 最新提交 | `12e450c` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `12e450c` | 传输库打包 SDPTransport.xcframework；Swift import 探针 + NE 链接通过 |
 | `a67f756` | BoringSSL+ngtcp2+nghttp3+nghttp2 静态库构建 spike（探针跑通） |
 | `d70b959` | EasyTier 保留占位 peer 修复；in-memory 连续 3 次 8/8 |
 | `19e4f0d` | ZeroTierEngine mock transport 自检（23 项） |
