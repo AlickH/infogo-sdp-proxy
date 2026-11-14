@@ -12,6 +12,7 @@ for _ in $(seq 1 20); do
 done
 if ! swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/*.swift \
+    ne/Merged/UDPFlow.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/NativeProbeSelfTest.swift \
     -framework NetworkExtension -framework Network \

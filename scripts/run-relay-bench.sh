@@ -20,6 +20,7 @@ mkdir -p "$(dirname "$BIN")"
 
 swiftc -O -swift-version 5 \
     ne/Proxy/*.swift \
+    ne/Merged/UDPFlow.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/RelayBench/main.swift \
     -o "$BIN"
