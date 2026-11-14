@@ -1,0 +1,352 @@
+import Foundation
+import Network
+import Tsbridge
+
+/// 流式代理引擎：HTTP / SOCKS5 / Trojan / VMess / SS / Hysteria2 ……
+///
+/// **与 WG/TS 的本质区别**：那些是「按网段转发 IP 包」的隧道，这些是
+/// 「按 host:port 建立连接」的代理。所以两者必须是两种引擎形态：
+///   - 透传型（WG/TS）：分类器把裸 IP 包交给引擎
+///   - 终结型（本类）：hev 的 lwIP 把 TCP 流重组出来，再交给代理协议拨号
+///
+/// 具体协议由 mihomo 的 adapter 实现——我们只管「把流接进来、用代理拨出去、
+/// 双向搬运」。新增一种协议不需要改这个文件，只改配置里的 type。
+final class StreamProxyEngine: TunnelEngine {
+    let name: String
+    /// mihomo 里的协议类型名（http / socks5 / trojan / vmess …）
+    private let proxyType: String
+    /// 传给 mihomo 的完整配置（含 server / port / password 等）
+    private let rawConfig: [String: String]
+
+    private(set) var routes: [String] = []
+    private(set) var excludeRoutes: [String] = []
+    /// 终结型引擎的地址由 hev 的 lwIP 提供，与 SDP 一致
+    private(set) var addresses: [String] = ["198.19.0.1/24"]
+    private(set) var dnsServers: [String] = []
+    let dnsMatchDomain = ""
+    private(set) var mtu = 1500
+    private(set) var outboundTargets: [String] = []
+
+    /// 终结型：不需要分类器改写源地址
+    var terminatesFlows: Bool { true }
+    var tunnelSourceAddress: String? { nil }
+
+    private var proxyHandle: Int32 = -1
+    private var outbound: ((Data) -> Void)?
+    private let lock = NSLock()
+    private var _stopped = false
+    private var stopped: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _stopped
+    }
+
+    private var hevFD: Int32 = -1
+    private var bridgeFD: Int32 = -1
+    private var bridgeSource: DispatchSourceRead?
+    private var socksPort: UInt16 = 0
+    private var running = false
+
+    init(name: String, proxyType: String, config: [String: String]) {
+        self.name = name
+        self.proxyType = proxyType.lowercased()
+        self.rawConfig = config
+    }
+
+    /// 只算路由/地址，不起数据面。分类器建设置前调用。
+    func prepare(config: [String: Any]) {
+        // 流式代理没有「网段」概念，路由由规则里的 IP-CIDR 决定。
+        // 它只在规则明确指向它时才被使用。
+        routes = []
+        excludeRoutes = []
+        if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
+    }
+
+    func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
+        // 构造 mihomo 需要的 JSON 配置
+        var mapping: [String: Any] = [
+            "name": name,
+            "type": proxyType,
+        ]
+        for (k, v) in rawConfig where !v.isEmpty {
+            switch k {
+            case "port":
+                if let n = Int(v) { mapping[k] = n } else { mapping[k] = v }
+            default:
+                mapping[k] = v
+            }
+        }
+
+        guard let data = try? JSONSerialization.data(withJSONObject: mapping),
+              let json = String(data: data, encoding: .utf8) else {
+            completion(NSError(domain: "StreamProxy", code: 1,
+                               userInfo: [NSLocalizedDescriptionKey: "配置序列化失败"]))
+            return
+        }
+
+        var handle: Int32 = -1
+        var err: NSError?
+        guard TsbridgeProxyNew(json, &handle, &err), handle > 0 else {
+            completion(err ?? NSError(domain: "StreamProxy", code: 2,
+                                      userInfo: [NSLocalizedDescriptionKey: "协议不支持: \(proxyType)"]))
+            return
+        }
+        proxyHandle = handle
+        let detected = TsbridgeProxyType(handle)
+        Diag.log("proxy", "\(name) 已创建 type=\(detected) handle=\(handle)")
+
+        startHevBridge()
+        completion(nil)
+    }
+
+    func stop() {
+        lock.lock()
+        _stopped = true
+        lock.unlock()
+        running = false
+        bridgeSource?.cancel()
+        bridgeSource = nil
+        if proxyHandle > 0 {
+            TsbridgeProxyClose(proxyHandle)
+            proxyHandle = -1
+        }
+        if hevFD >= 0 { close(hevFD); hevFD = -1 }
+        if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
+        Diag.log("proxy", "\(name) stopped")
+    }
+
+    func deliver(_ packet: Data, domain: String?) {
+        guard running, hevFD >= 0 else { return }
+        var out = Data()
+        var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
+        type = type.bigEndian
+        withUnsafeBytes(of: &type) { out.append(contentsOf: $0) }
+        out.append(packet)
+        out.withUnsafeBytes { buf in
+            _ = send(hevFD, buf.baseAddress, buf.count, 0)
+        }
+    }
+
+    func onOutbound(_ handler: @escaping (Data) -> Void) {
+        outbound = handler
+    }
+
+    func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
+        completion(proxyHandle > 0 ? Data("ok".utf8) : nil)
+    }
+
+    func health() -> Bool? { running && proxyHandle > 0 }
+
+    /// 延迟探测：直接测「通过代理拨号到目标」的耗时。
+    /// 目标取配置里的 test-host，默认用第一个 outboundTarget。
+    func probeLatency(completion: @escaping (Double?) -> Void) {
+        guard proxyHandle > 0 else { completion(nil); return }
+        guard let target = probeTarget() else { completion(nil); return }
+        let h = proxyHandle
+        DispatchQueue.global(qos: .utility).async {
+            let ms = TsbridgeProxyTest(h, target.host, Int32(target.port), 5000)
+            completion(ms < 0 ? nil : Double(ms) / 1000.0)
+        }
+    }
+
+    private func probeTarget() -> (host: String, port: Int)? {
+        let host = rawConfig["test-host"] ?? "www.apple.com"
+        let port = Int(rawConfig["test-port"] ?? "443") ?? 443
+        return (host, port)
+    }
+
+    // MARK: - hev 桥接
+
+    /// 与 SDP 相同的结构：hev 的 lwIP 终结 TCP，把流以 SOCKS5 形式交出来。
+    private func startHevBridge() {
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &fds) == 0 else {
+            Diag.log("proxy", "socketpair 失败")
+            return
+        }
+        hevFD = fds[0]
+        bridgeFD = fds[1]
+        let hevFDValue = fds[0]
+        var sz: Int32 = 4 * 1024 * 1024
+        for fd in fds {
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, socklen_t(MemoryLayout<Int32>.size))
+        }
+
+        // 每个流式引擎用独立端口，避免多实例冲突
+        socksPort = Self.nextPort()
+        let listening = socksPort
+
+        let yaml = """
+        tunnel:
+          name: utun0
+          mtu: \(mtu)
+          ipv4: 198.19.0.1
+          ipv6: 'fc00::1'
+          icmp: 'off'
+        socks5:
+          port: \(listening)
+          address: 127.0.0.1
+          udp: 'udp'
+        misc:
+          log-level: warn
+          tcp-buffer-size: 8192
+        """
+        let yamlBytes = Array(yaml.utf8)
+        running = true
+        Diag.log("proxy", "\(name) hev starting port=\(listening)")
+
+        let thread = Thread { [weak self] in
+            let rc = yamlBytes.withUnsafeBufferPointer { buf in
+                hev_socks5_tunnel_main_from_str(buf.baseAddress, UInt32(buf.count), hevFDValue)
+            }
+            self?.DiagLog("hev exited rc=\(rc)")
+        }
+        thread.name = "hev-\(name)"
+        thread.start()
+
+        // hev → OS：把解密后的包交回分派器
+        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: .global())
+        source.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            while true {
+                var buf = [UInt8](repeating: 0, count: 65536)
+                let n = recv(self.bridgeFD, &buf, buf.count, MSG_DONTWAIT)
+                guard n > 4 else { break }
+                let pkt = Data(buf[4..<n])
+                self.outbound?(pkt)
+            }
+        }
+        source.resume()
+        bridgeSource = source
+
+        // 等 hev 的 SOCKS 端口就绪后开始接管连接
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.acceptLoop(port: listening)
+        }
+    }
+
+    nonisolated(unsafe) private static var portCursor: UInt16 = 12000
+    private static let portLock = NSLock()
+    private static func nextPort() -> UInt16 {
+        portLock.lock(); defer { portLock.unlock() }
+        portCursor = portCursor >= 12900 ? 12000 : portCursor + 1
+        return portCursor
+    }
+
+    private func DiagLog(_ s: String) { Diag.log("proxy", "\(name) \(s)") }
+
+    // MARK: - 接收 hev 交出的 SOCKS5 连接
+
+    private func acceptLoop(port: UInt16) {
+        while running {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1 else {
+                close(fd); return
+            }
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            let rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard rc == 0, listen(fd, 64) == 0 else { close(fd); return }
+
+            DiagLog("SOCKS 监听 \(port)")
+            while running {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { continue }
+                DispatchQueue.global().async { [weak self] in
+                    self?.handleSocks(client)
+                }
+            }
+            close(fd)
+        }
+    }
+
+    /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
+    private func handleSocks(_ client: Int32) {
+        defer { close(client) }
+
+        func readExactly(_ n: Int) -> Data? {
+            var out = Data()
+            while out.count < n {
+                var buf = [UInt8](repeating: 0, count: n - out.count)
+                let got = recv(client, &buf, buf.count, 0)
+                guard got > 0 else { return nil }
+                out.append(contentsOf: buf[0..<got])
+            }
+            return out
+        }
+
+        //  greeting: VER NMETHODS METHODS...
+        guard let g = readExactly(2), g[0] == 0x05 else { return }
+        guard let _ = readExactly(Int(g[1])) else { return }
+        _ = send(client, [0x05, 0x00] as [UInt8], 2, 0)
+
+        //  request: VER CMD RSV ATYP DST.ADDR DST.PORT
+        guard let req = readExactly(4) else { return }
+        var host = ""
+        switch req[3] {
+        case 0x01:
+            guard let ip = readExactly(4) else { return }
+            host = "\(ip[0]).\(ip[1]).\(ip[2]).\(ip[3])"
+        case 0x03:
+            guard let l = readExactly(1), let d = readExactly(Int(l[0])) else { return }
+            host = String(data: d, encoding: .utf8) ?? ""
+        default:
+            return
+        }
+        guard let p = readExactly(2) else { return }
+        let port = UInt16(p[0]) << 8 | UInt16(p[1])
+
+        //  用代理拨号
+        let connHandle = TsbridgeProxyDial(proxyHandle, host, Int32(port), 8000)
+        guard connHandle > 0 else {
+            _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            DiagLog("拨号失败 \(host):\(port)")
+            return
+        }
+        defer { TsbridgeConnClose(connHandle) }
+
+        _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+
+        //  双向搬运
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            defer { group.leave() }
+            var buf = [UInt8](repeating: 0, count: 16384)
+            while true {
+                let n = recv(client, &buf, buf.count, 0)
+                guard n > 0 else { return }
+                let written = TsbridgeConnWrite(connHandle, Data(buf[0..<n]))
+                if written < 0 { return }
+            }
+        }
+        group.enter()
+        DispatchQueue.global().async {
+            defer { group.leave() }
+            while true {
+                guard let data = TsbridgeConnRead(connHandle, 16384), !data.isEmpty else {
+                    Thread.sleep(forTimeInterval: 0.005)
+                    continue
+                }
+                let ok = data.withUnsafeBytes { buf -> Bool in
+                    send(client, buf.baseAddress, data.count, 0) > 0
+                }
+                if !ok { return }
+            }
+        }
+        _ = group.wait(timeout: .now() + 300)
+    }
+}
+
+/// 让 Diag.log 在这类里可用
+private extension StreamProxyEngine {
+    func log(_ s: String) { Diag.log("proxy", s) }
+}

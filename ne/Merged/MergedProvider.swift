@@ -304,7 +304,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 existing.prepare(config: nodeConfig)
                 next.append(existing)
             } else {
-                guard let built = makeEngine(id: spec.id, kind: spec.kind, index: index) else { continue }
+                guard let built = makeEngine(id: spec.id, kind: spec.kind, index: index, fields: spec.fields) else { continue }
                 built.prepare(config: nodeConfig)
                 next.append(built)
                 toStart.append((built, nodeConfig))
@@ -636,7 +636,8 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 按节点规格创建引擎。index 是该 kind 内的序号：
     /// 0 用默认句柄（与旧行为一致），之后每个各分配一个新句柄。
-    private func makeEngine(id: String, kind: String, index: Int) -> TunnelEngine? {
+    private func makeEngine(id: String, kind: String, index: Int,
+                            fields: [String: String] = [:]) -> TunnelEngine? {
         switch kind {
         case "sdp":
             return index == 0 ? SDPEngine(name: id) : nil   // hev 只能跑一份
@@ -647,7 +648,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             let handle = index == 0 ? 0 : TsbridgeNewDevice()
             return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
         default:
-            return nil
+            // 其余类型都走流式代理：具体协议交给 mihomo 的 adapter，
+            // 这里只把 type 与配置透传过去。新增协议不需要改这个 switch。
+            return StreamProxyEngine(name: id, proxyType: kind, config: fields)
         }
     }
 
@@ -656,6 +659,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         let id: String
         let kind: String
         let config: [String: Any]
+        /// 配置文件里的原始字段，流式代理需要（server/port/password…）
+        let fields: [String: String]
     }
 
     /// 从配置档案的 proxies 生成节点规格。
@@ -692,7 +697,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     break
                 }
             }
-            out.append(NodeSpec(id: proxy.name, kind: kind, config: config))
+            out.append(NodeSpec(id: proxy.name, kind: kind, config: config, fields: proxy.fields))
         }
         Diag.log("merged", "节点规格: " + out.map { "\($0.id)/\($0.kind)" }.joined(separator: " "))
         return out
@@ -707,6 +712,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "sdp": return "sdp"
         case "wireguard", "wg": return "wg"
         case "tailscale", "ts": return "ts"
+        // 流式代理：类型名直接透传给 mihomo 的 adapter。
+        // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
+        // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
+        case "http", "https", "socks5", "socks5-tls", "http2-connect",
+             "trojan", "vmess", "vless", "ss", "shadowsocks", "ssr",
+             "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",
+             "masque", "trusttunnel", "shadowquic", "shadowtls", "mieru":
+            return type.lowercased()
         default: return nil
         }
     }
@@ -844,7 +857,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in specs {
             let index = kindCount[spec.kind, default: 0]
             kindCount[spec.kind] = index + 1
-            if let e = makeEngine(id: spec.id, kind: spec.kind, index: index) {
+            if let e = makeEngine(id: spec.id, kind: spec.kind, index: index, fields: spec.fields) {
                 list.append(e)
             }
         }
