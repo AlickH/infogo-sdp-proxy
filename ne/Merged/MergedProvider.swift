@@ -578,6 +578,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。
         let p = raw.expanded { _, url in ProxyProviderLoader.cached(url: url) }
         let withUse = raw.proxyGroups.filter { !$0.use.isEmpty }.count
+        // 组展开结果只在配置变化时打一次，便于核对「订阅 + 本地追加」
+        for g in p.proxyGroups {
+            let fromProviders = g.use.compactMap { p.proxyProviders[$0]?.append }.flatMap { $0 }
+            Diag.log("merged", "组「\(g.name)」成员 \(g.proxies.count) 个"
+                     + (fromProviders.isEmpty ? "" : "，本机追加：\(fromProviders.joined(separator: ","))"))
+        }
         profileCacheLock.lock()
         profileCache = (mtime, p)
         profileCacheLock.unlock()

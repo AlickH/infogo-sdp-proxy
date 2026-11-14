@@ -42,6 +42,12 @@ struct Profile: Equatable {
         var excludeFilter: String = ""
         /// 更新间隔（秒），与 Clash 的 interval 一致
         var interval: Int = 3600
+        /// 追加到该订阅节点列表末尾的**本机节点名**。
+        ///
+        /// mihomo 的 strategy group 支持 `proxies` 与 `use` 并存（成员相加），
+        /// 但订阅本身没有这个能力。这里把它补上：订阅 = 远端节点 + 本地追加，
+        /// 合起来才是最终生效的列表。
+        var append: [String] = []
         var id: String { name }
     }
     /// GEOIP 自定义数据源：国家代码 → URL，覆盖内置数据
@@ -87,6 +93,12 @@ struct Profile: Equatable {
                 copy.name = name
                 out.proxies.append(copy)
                 names.append(name)
+            }
+            // 追加本机节点：它们已在 out.proxies 里，这里只把名字加进成员表，
+            // 不会再复制一份节点。
+            for localName in provider.append
+            where out.proxies.contains(where: { $0.name == localName }) {
+                names.append(localName)
             }
             byProvider[providerName] = names
         }

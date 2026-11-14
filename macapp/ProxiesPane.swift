@@ -175,40 +175,91 @@ struct ProxiesPane: View {
 
 // MARK: - 订阅里的节点
 
-/// 一个订阅源的节点列表。标题就是订阅名，不显示链接。
+/// 一个订阅源的最终节点列表。
+///
+/// 列表 = 订阅远端节点 + 本机追加节点。追加是「取用这份订阅，再叠上
+/// 自己的节点」，最终生效的就是合并后的这一份。
 struct ProviderNodesSheet: View {
     let name: String
     @Environment(\.dismiss) private var dismiss
+
     @State private var nodes: [Profile.Proxy] = []
+    @State private var localProxies: [Profile.Proxy] = []
+    @State private var appended: Set<String> = []
+
+    private var provider: Profile.ProxyProvider? {
+        ProfileStore.shared.profile.proxyProviders[name]
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             sheetHeader(name, onCancel: { dismiss() }, onConfirm: { dismiss() })
-            List {
-                ForEach(nodes) { n in
-                    HStack(spacing: 8) {
-                        Text(n.name).font(.system(size: 11))
-                        Spacer()
-                        Text(n.type).font(.system(size: 9)).foregroundStyle(.secondary)
+            Form {
+                Section {
+                    if nodes.isEmpty {
+                        Text("缓存里没有节点，右键订阅「立即更新」重新拉取。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
                     }
+                    ForEach(nodes) { n in
+                        HStack(spacing: 8) {
+                            Text(n.name).font(.system(size: 11))
+                            Spacer()
+                            Text(n.type).font(.system(size: 9)).foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("订阅节点（\(nodes.count)）")
+                }
+
+                Section {
+                    if localProxies.isEmpty {
+                        Text("还没有本机节点。先在配置里添加节点，再来这里追加。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    ForEach(localProxies) { p in
+                        Toggle(isOn: Binding(
+                            get: { appended.contains(p.name) },
+                            set: { on in
+                                if on { appended.insert(p.name) }
+                                else { appended.remove(p.name) }
+                                save()
+                            }
+                        )) {
+                            HStack(spacing: 6) {
+                                Text(p.name).font(.system(size: 11))
+                                Text(p.type)
+                                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("本机节点（追加到列表末尾）")
+                } footer: {
+                    Text("勾选的节点会成为这个订阅的成员，与远端节点一起参与策略组选择。")
                 }
             }
-            .listStyle(.inset)
-            if nodes.isEmpty {
-                Text("缓存里没有节点，右键「立即更新」重新拉取。")
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .padding(.bottom, 12)
-            }
+            .formStyle(.grouped)
         }
-        .frame(width: 520, height: 560)
+        .frame(width: 560, height: 620)
         .onAppear(perform: load)
     }
 
     private func load() {
-        guard let p = ProfileStore.shared.profile.proxyProviders[name] else { return }
+        let store = ProfileStore.shared
+        localProxies = store.profile.proxies
+        guard let p = store.profile.proxyProviders[name] else { return }
         nodes = Profile.applyFilters(ProxyProviderLoader.cached(url: p.url),
-                                     filter: p.filter,
-                                     excludeFilter: p.excludeFilter)
+                                     filter: p.filter, excludeFilter: p.excludeFilter)
+        appended = Set(p.append)
+    }
+
+    private func save() {
+        var profile = ProfileStore.shared.profile
+        guard var p = profile.proxyProviders[name] else { return }
+        // 保持显式顺序：按本机节点在配置里的先后，而不是 Set 的随机序
+        p.append = localProxies.map(\.name).filter { appended.contains($0) }
+        profile.proxyProviders[name] = p
+        _ = ProfileStore.shared.replace(text: ProfileYAML.serialize(profile))
     }
 }
 

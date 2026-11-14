@@ -155,6 +155,12 @@ enum ProfileYAML {
                             case "filter":         entry.filter = unquote(rest)
                             case "exclude-filter": entry.excludeFilter = unquote(rest)
                             case "interval":       entry.interval = Int(unquote(rest)) ?? entry.interval
+                            case "append":
+                                let inner = rest.trimmingCharacters(
+                                    in: CharacterSet(charactersIn: "[]"))
+                                entry.append = inner.split(separator: ",")
+                                    .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
+                                    .filter { !$0.isEmpty }
                             default: break
                             }
                             profile.proxyProviders[providerName] = entry
@@ -384,6 +390,9 @@ enum ProfileYAML {
                 if !p.filter.isEmpty { out.append("    filter: \"\(p.filter)\"") }
                 if !p.excludeFilter.isEmpty {
                     out.append("    exclude-filter: \"\(p.excludeFilter)\"")
+                }
+                if !p.append.isEmpty {
+                    out.append("    append: [\(p.append.joined(separator: ", "))]")
                 }
             }
         }
