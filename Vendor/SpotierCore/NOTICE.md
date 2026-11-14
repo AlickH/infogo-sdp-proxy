@@ -14,7 +14,7 @@ Local changes for the SDPNE integration:
   (and its stop/async-lock path was adjusted for Swift 6).
 
 The in-memory two-engine data path is verified (8/8, repeated). Real UDP bootstrap
-still does not complete the session handshake (peers are discovered, but the
-session never becomes established). A placeholder-peer/hello-ordering change in
-PeerManager was tried and reverted because it destabilized the in-memory data
-path; the handshake remains WIP in the Swift core.
+is partially improved: a placeholder peer is created when a sessionOffer arrives
+before the hello, so both sides discover each other; in the one-way bootstrap one
+direction establishes a session (B->A) but the other (A->B) still does not. The
+handshake remains WIP in the Swift core.
