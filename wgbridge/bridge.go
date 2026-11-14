@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -65,6 +66,10 @@ func DeviceStart(handle int32, uapi string) error {
 		},
 	}
 
+	// WARP 的 reserved：从 UAPI 里摘出来（wireguard-go 的 IpcSet 不认识
+	// 这个键，留在里面会直接报错），交给自定义 bind 改写握手包头。
+	uapi, reserved, hasReserved := extractReserved(uapi)
+
 	uapi, err := resolveEndpoints(uapi)
 	if err != nil {
 		return err
@@ -75,7 +80,14 @@ func DeviceStart(handle int32, uapi string) error {
 	// 标准 WireGuard 相同。
 	//
 	// workers 传 0 表示按 CPU 数自动决定。
-	newDev := awgdevice.NewDevice(d, conn.NewStdNetBind(), logger, 0)
+	var bind conn.Bind = conn.NewStdNetBind()
+	if hasReserved {
+		// 只有显式配了 reserved 才包装：标准 WireGuard 服务端要求这三位
+		// 恒为 0，改写会让它拒绝握手。
+		logf("[wg] reserved bind 已启用: %d,%d,%d", reserved[0], reserved[1], reserved[2])
+		bind = &reservedBind{Bind: bind, reserved: reserved}
+	}
+	newDev := awgdevice.NewDevice(d, bind, logger, 0)
 	if err := newDev.IpcSet(uapi); err != nil {
 		newDev.Close()
 		return fmt.Errorf("wgbridge: IpcSet 失败: %w", err)
@@ -179,4 +191,64 @@ func Version() string {
 // 所以不做 Swift 侧注入；需要更细的日志时由 Swift 层自己记录。
 func logf(format string, args ...any) {
 	log.Printf("[wgbridge] "+format, args...)
+}
+
+// ---- WARP reserved ----
+
+// reservedBind 改写每个出站包的 1..3 字节。
+//
+// WireGuard 报文头是 4 字节小端类型字段，协议规定后三字节恒为 0。
+// Cloudflare WARP 把这三字节挪作客户端标识，边缘据此识别是哪个 WARP
+// 注册；不带上就会被拒握手。标准服务端则要求它们为 0，所以只在用户
+// 显式配了 reserved 时才启用。
+type reservedBind struct {
+	conn.Bind
+	reserved [3]byte
+}
+
+func (b *reservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	for _, pkt := range bufs {
+		if len(pkt) > 3 {
+			pkt[1] = b.reserved[0]
+			pkt[2] = b.reserved[1]
+			pkt[3] = b.reserved[2]
+		}
+	}
+	return b.Bind.Send(bufs, ep)
+}
+
+// extractReserved 从 UAPI 文本里摘出 `reserved=1,2,3` 这一行。
+func extractReserved(uapi string) (string, [3]byte, bool) {
+	var zero [3]byte
+	var kept []string
+	var out [3]byte
+	found := false
+	for _, line := range strings.Split(uapi, "\n") {
+		if !strings.HasPrefix(line, "reserved=") {
+			kept = append(kept, line)
+			continue
+		}
+		raw := strings.TrimPrefix(line, "reserved=")
+		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' })
+		if len(parts) != 3 {
+			continue
+		}
+		ok := true
+		for i, p := range parts {
+			n, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil || n < 0 || n > 255 {
+				ok = false
+				break
+			}
+			out[i] = byte(n)
+		}
+		if ok {
+			found = true
+		}
+	}
+	_ = zero
+	if !found {
+		return uapi, zero, false
+	}
+	return strings.Join(kept, "\n"), out, true
 }

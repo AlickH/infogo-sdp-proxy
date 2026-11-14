@@ -90,6 +90,12 @@ final class WGEngine: TunnelEngine {
         // UAPI：密钥 hex；**不能有空行**（IpcSetOperation 把空行当终止解析）；
         // endpoint 域名由 Tsbridge 的 wgResolveEndpoints 负责解析成 IP。
         var uapi = "private_key=\(privateHex)\nlisten_port=0\n"
+        // WARP 的 reserved（可选）。bridge 会把它从 UAPI 里摘出来，
+        // 交给自定义 bind 改写握手包头，不会传给 wireguard-go。
+        if let r = config["reserved"] as? [Int], r.count == 3 {
+            uapi += "reserved=\(r[0]),\(r[1]),\(r[2])\n"
+        }
+
         // AmneziaWG 混淆参数（可选）。amneziawg-go 的 device 认这些键；
         // 标准 WireGuard 服务端不会下发它们，没配就不写。
         if let awg = config["amnezia"] as? [String: String] {

@@ -15,14 +15,15 @@ import (
 	"strings"
 	"sync"
 
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
+	awgdevice "github.com/metacubex/amneziawg-go/device"
+	"github.com/metacubex/wireguard-go/conn"
+	"github.com/metacubex/wireguard-go/device"
 )
 
 var (
 	wgMu sync.Mutex
 	// 按句柄索引的 wireguard-go 设备。句柄 0 = 默认实例（旧 API 用它）。
-	wgDevs    = map[int32]*device.Device{}
+	wgDevs    = map[int32]*awgdevice.Device{}
 	wgVersion = "0.0.2"
 )
 
@@ -60,11 +61,24 @@ func WgStartOn(handle int32, uapi string) error {
 		Errorf:   func(format string, args ...any) { wgLogf("[wg] ERROR "+format, args...) },
 	}
 
+	// WARP 的 reserved 从 UAPI 里摘出来，交给自定义 bind 改写握手包头。
+	uapi, reserved, hasReserved := wgExtractReserved(uapi)
+
 	resolved, err := wgResolveEndpoints(uapi)
 	if err != nil {
 		return err
 	}
-	newDev := device.NewDevice(d, conn.NewStdNetBind(), logger)
+
+	// 用 amneziawg-go 的 device：建在同一个 wireguard-go 之上，接口一致，
+	// 但 UAPI 多了 AmneziaWG 的混淆参数（jc/jmin/jmax/s1/s2/h1..h4）。
+	// 不配这些参数时行为与标准 WireGuard 相同。
+	var bind conn.Bind = conn.NewStdNetBind()
+	if hasReserved {
+		// 标准服务端要求这三位恒为 0，只在显式配了 reserved 时才改写
+		wgLogf("[wg] reserved bind 已启用: %d,%d,%d", reserved[0], reserved[1], reserved[2])
+		bind = &wgReservedBind{Bind: bind, reserved: reserved}
+	}
+	newDev := awgdevice.NewDevice(d, bind, logger, 0)
 	if err := newDev.IpcSet(resolved); err != nil {
 		newDev.Close()
 		return fmt.Errorf("tsbridge/wg: IpcSet 失败: %w", err)
@@ -303,4 +317,64 @@ func WgDrainLog() string {
 	out := strings.Join(wgLogLines, "\n")
 	wgLogLines = wgLogLines[:0]
 	return out
+}
+
+// ---- WARP reserved ----
+
+// wgReservedBind 改写每个出站包的 1..3 字节。
+//
+// WireGuard 报文头是 4 字节小端类型字段，协议规定后三字节恒为 0。
+// Cloudflare WARP 把这三字节挪作客户端标识，边缘据此识别是哪个 WARP
+// 注册；不带上就会被拒握手。标准服务端则要求它们为 0，所以只在用户
+// 显式配了 reserved 时才启用。
+type wgReservedBind struct {
+	conn.Bind
+	reserved [3]byte
+}
+
+func (b *wgReservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	for _, pkt := range bufs {
+		if len(pkt) > 3 {
+			pkt[1] = b.reserved[0]
+			pkt[2] = b.reserved[1]
+			pkt[3] = b.reserved[2]
+		}
+	}
+	return b.Bind.Send(bufs, ep)
+}
+
+// wgExtractReserved 从 UAPI 文本里摘出 `reserved=1,2,3` 这一行。
+// wireguard-go 的 IpcSet 不认识这个键，留在里面会直接报错。
+func wgExtractReserved(uapi string) (string, [3]byte, bool) {
+	var zero [3]byte
+	var kept []string
+	var out [3]byte
+	found := false
+	for _, line := range strings.Split(uapi, "\n") {
+		if !strings.HasPrefix(line, "reserved=") {
+			kept = append(kept, line)
+			continue
+		}
+		raw := strings.TrimPrefix(line, "reserved=")
+		parts := strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' })
+		if len(parts) != 3 {
+			continue
+		}
+		ok := true
+		for i, p := range parts {
+			n, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil || n < 0 || n > 255 {
+				ok = false
+				break
+			}
+			out[i] = byte(n)
+		}
+		if ok {
+			found = true
+		}
+	}
+	if !found {
+		return uapi, zero, false
+	}
+	return strings.Join(kept, "\n"), out, true
 }

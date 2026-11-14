@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/metacubex/wireguard-go/tun"
 )
 
 func ipv4Packet(payload byte) []byte {
@@ -35,16 +35,21 @@ func TestInboundDeliverAndRead(t *testing.T) {
 		t.Fatalf("DeliverInboundPacket 失败: %v", err)
 	}
 
-	buf := make([]byte, 1500)
+	// 批量接口：一次可以要多个包，这里只给一个位置
+	bufs := [][]byte{make([]byte, 1500)}
+	sizes := make([]int, 1)
 	const offset = 16
-	n, err := getDevice().Read(buf, offset)
+	n, err := getDevice().Read(bufs, sizes, offset)
 	if err != nil {
 		t.Fatalf("Read 失败: %v", err)
 	}
-	if n != len(pkt) {
-		t.Fatalf("长度不符: got %d want %d", n, len(pkt))
+	if n != 1 {
+		t.Fatalf("应返回 1 个包，得到 %d", n)
 	}
-	if !bytes.Equal(buf[offset:offset+n], pkt) {
+	if sizes[0] != len(pkt) {
+		t.Fatalf("长度不符: got %d want %d", sizes[0], len(pkt))
+	}
+	if !bytes.Equal(bufs[0][offset:offset+sizes[0]], pkt) {
 		t.Fatalf("内容不符")
 	}
 }
@@ -52,7 +57,7 @@ func TestInboundDeliverAndRead(t *testing.T) {
 func TestOutboundWriteAndRead(t *testing.T) {
 	resetDevice()
 	pkt := ipv4Packet(0x22)
-	if _, err := getDevice().Write(pkt, 0); err != nil {
+	if _, err := getDevice().Write([][]byte{pkt}, 0); err != nil {
 		t.Fatalf("Write 失败: %v", err)
 	}
 	got := ReadOutboundPacket()
@@ -66,7 +71,7 @@ func TestCloseUnblocks(t *testing.T) {
 	d := getDevice()
 	done := make(chan struct{})
 	go func() {
-		_, _ = d.Read(make([]byte, 1500), 0)
+		_, _ = d.Read([][]byte{make([]byte, 1500)}, []int{0}, 0)
 		close(done)
 	}()
 	time.Sleep(50 * time.Millisecond)

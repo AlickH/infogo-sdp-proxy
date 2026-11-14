@@ -9,7 +9,7 @@ package tsbridge
 //     就必须能像 hev / tsnet 那样，用内存队列把裸 IP 包喂给引擎。
 //
 // 参考：同仓库 tsbridge/packetdevice.go（tsnet 版本，接口是 Tailscale 的 fork），
-// 这里用的是上游 golang.zx2c4.com/wireguard，wgTun.Device 的 Read 签名不同。
+// 这里用 metacubex/wireguard-go 的 tun（批量接口），与 tsbridge 里 tsnet 那套分开。
 
 import (
 	"sync/atomic"
@@ -19,7 +19,7 @@ import (
 	"os"
 	"sync"
 
-	wgTun "golang.zx2c4.com/wireguard/tun"
+	wgTun "github.com/metacubex/wireguard-go/tun"
 )
 
 const (

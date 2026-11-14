@@ -874,6 +874,12 @@ final class MergedProvider: NEPacketTunnelProvider {
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("keepalive") { out["persistentKeepalive"] = v }
+            // WARP 的 reserved：三个字节，Clash 写法是 `reserved: [1, 2, 3]`
+            if let raw = fields["reserved"], !raw.isEmpty {
+                let parts = raw.split(whereSeparator: { $0 == "," || $0 == " " })
+                    .compactMap { Int($0) }.filter { (0...255).contains($0) }
+                if parts.count == 3 { out["reserved"] = parts }
+            }
             // AmneziaWG 混淆参数：Clash 写法是
             //   amnezia-wg-option: { jc: 5, jmin: 500, jmax: 1000, ... }
             if let awg = maps["amnezia-wg-option"], !awg.isEmpty {
