@@ -32,6 +32,8 @@ type hy2Config struct {
 	SNI          string
 	Insecure     bool
 	ObfsPassword string
+	UpBps        uint64
+	DownBps      uint64
 }
 
 type hy2Proxy struct {
@@ -213,6 +215,10 @@ func (p *hy2Proxy) ensureClient() (client.Client, error) {
 			ServerName:         p.cfg.SNI,
 			InsecureSkipVerify: p.cfg.Insecure,
 		},
+		BandwidthConfig: client.BandwidthConfig{
+			MaxTx: p.cfg.UpBps,
+			MaxRx: p.cfg.DownBps,
+		},
 	}
 	if p.cfg.ObfsPassword != "" {
 		cfg.ConnFactory = &hy2ConnFactory{psk: []byte(p.cfg.ObfsPassword)}
@@ -234,6 +240,8 @@ func parseHy2Config(m map[string]any) (hy2Config, error) {
 		SNI:          stringField(m, "sni"),
 		Insecure:     boolField(m, "skip-cert-verify", "insecure"),
 		ObfsPassword: stringField(m, "obfs-password"),
+		UpBps:        bandwidthField(m, "up"),
+		DownBps:      bandwidthField(m, "down"),
 	}
 	if cfg.Server == "" {
 		return cfg, fmt.Errorf("hysteria2 缺少 server")
@@ -287,6 +295,69 @@ func intField(m map[string]any, key string) int {
 		return i
 	}
 	return 0
+}
+
+// bandwidthField 把 mihomo 的 up/down（Mbps 数值）或官方写法（"100 Mbps" /
+// "12.5 MB/s"）换算成 bytes/s。无值/无法解析返回 0（交给库内 CC）。
+func bandwidthField(m map[string]any, key string) uint64 {
+	v, ok := m[key]
+	if !ok {
+		return 0
+	}
+	switch n := v.(type) {
+	case float64:
+		if n <= 0 {
+			return 0
+		}
+		return uint64(n * 125000) // Mbps -> bytes/s
+	case int:
+		if n <= 0 {
+			return 0
+		}
+		return uint64(n) * 125000
+	case string:
+		return parseBandwidthString(strings.TrimSpace(n))
+	}
+	return 0
+}
+
+func parseBandwidthString(raw string) uint64 {
+	if raw == "" {
+		return 0
+	}
+	fields := strings.Fields(strings.ToLower(raw))
+	if len(fields) == 0 {
+		return 0
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	unit := ""
+	if len(fields) > 1 {
+		unit = fields[1]
+	}
+	// 纯数字沿用 mihomo 的 Mbps 语义；带单位按比特/字节换算。
+	switch {
+	case unit == "":
+		return uint64(value * 125000)
+	case strings.HasPrefix(unit, "mb/s") || unit == "mB/s":
+		return uint64(value * 1_000_000)
+	case strings.HasPrefix(unit, "kb/s"):
+		return uint64(value * 1_000)
+	case strings.HasPrefix(unit, "gb/s"):
+		return uint64(value * 1_000_000_000)
+	case strings.HasPrefix(unit, "mbps") || strings.HasPrefix(unit, "mbit"):
+		return uint64(value * 125000)
+	case strings.HasPrefix(unit, "kbps") || strings.HasPrefix(unit, "kbit"):
+		return uint64(value * 125)
+	case strings.HasPrefix(unit, "gbps") || strings.HasPrefix(unit, "gbit"):
+		return uint64(value * 125_000_000)
+	case strings.HasPrefix(unit, "bps") || strings.HasPrefix(unit, "bit"):
+		return uint64(value / 8)
+	default:
+		return uint64(value * 125000)
+	}
 }
 
 func boolField(m map[string]any, keys ...string) bool {

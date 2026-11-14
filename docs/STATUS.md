@@ -127,6 +127,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | HY2 UDP 桥 | `Hy2UDPNew/Send/Read/Close`（官方 `HyUDPConn`）；本机 HY2 + UDP echo 实测 `pong:hello-udp` |
 | HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `Hy2UDPFlow`（每 flow 一个 `HyUDPConn`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9；SDPNE/SDP 构建通过 |
 | HY2 UDP Swift E2E | `Tools/Hy2UDPEndToEndTest.swift`：本机 hysteria + UDP echo，Swift → HyUDPConn → echo，回复 `pong:hello-e2e`，5-tuple/校验和正确（PASS） |
+| HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ `BandwidthConfig`；`tsbridge/hy2_test.go` 单测通过；订阅节点 1000/5000 Mbps 现在走 Brutal |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |
@@ -198,7 +199,8 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. App 内真实隧道的 HY2 UDP 端到端验证；gecko/端口跳跃/带宽配置
+1. **VLESS REALITY + xtls-rprx-vision**（订阅里绝大多数 vless 节点，目前仍走 mihomo；最高优先级）
+2. App 内真实隧道的 HY2 UDP 端到端验证；gecko/端口跳跃
 2. 传输库 C 栈接 REALITY / MASQUE（TUIC UDP 其次）
 2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
