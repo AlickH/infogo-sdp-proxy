@@ -1083,6 +1083,10 @@ func glassCircleButton(_ symbol: String, help: String,
     return Button(action: action) {
         Image(systemName: symbol)
             .font(.system(size: 12, weight: .semibold))
+            // 有色材质上的图标必须是白的：玻璃底已经染了色，
+            // 图标再用 labelColor 就成了「深色图案压在彩色玻璃上」，
+            // 对比度和系统按钮完全不是一回事。
+            .foregroundStyle(tint == nil ? Color.primary : Color.white)
             .frame(width: 30, height: 30)
             .glassEffect(style, in: .circle)
     }

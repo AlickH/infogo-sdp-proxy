@@ -55,14 +55,20 @@ struct ProfileListSheet: View {
     /// 标题栏：左关闭 / 中标题 / 右上角一个「+」菜单。
     /// 三个入口收进菜单——摊平成一排按钮既占地方，也不像系统做法。
     private var header: some View {
-        sheetHeader("配置列表", onCancel: { dismiss() }) {
-            glassCircleMenu("plus", help: "添加配置") {
-                Button("新建配置") { newName = ""; showNew = true }
-                Button("订阅配置") { newName = ""; newURL = ""; showSubscribe = true }
-                Divider()
-                Button("导入配置…") { importFile() }
-            }
-        }
+        // 注意：必须显式写 onConfirm: nil 并用具名 trailing 参数。
+        // 用尾随闭包写法时，Swift 会把闭包绑到 onConfirm（单表达式闭包
+        // 可隐式丢弃返回值转成 Void），于是渲染出对号而不是「+」菜单。
+        sheetHeader("配置列表",
+                    onCancel: { dismiss() },
+                    onConfirm: nil,
+                    trailing: {
+                        glassCircleMenu("plus", help: "添加配置") {
+                            Button("新建配置") { newName = ""; showNew = true }
+                            Button("订阅配置") { newName = ""; newURL = ""; showSubscribe = true }
+                            Divider()
+                            Button("导入配置…") { importFile() }
+                        }
+                    })
     }
 
     // MARK: - 行
@@ -108,6 +114,13 @@ struct ProfileListSheet: View {
             .disabled(!e.editableAsText)
             Button("创建副本") {
                 _ = store.duplicateProfile(e.id)
+            }
+            if e.mode == .subscription {
+                Button("更新订阅") {
+                    store.fetchSubscription(id: e.id) { _ in
+                        DispatchQueue.main.async { model.applyProfileChange() }
+                    }
+                }
             }
             Divider()
             Button("导出配置…") { export(e) }
@@ -157,6 +170,8 @@ struct ProfileListSheet: View {
                             let name = newName.isEmpty ? "新配置" : newName
                             if let e = store.createProfile(name: name) {
                                 if store.switchTo(e.id) { model.applyProfileChange() }
+                                // 建完直接进编辑器：新建的配置下一步必然要写字
+                                editingID = e.id
                             }
                             showNew = false
                         })
@@ -179,6 +194,10 @@ struct ProfileListSheet: View {
                             if let e = store.createProfile(name: name, mode: .subscription,
                                                            url: newURL) {
                                 if store.switchTo(e.id) { model.applyProfileChange() }
+                                // 立刻拉一次：空配置没有任何意义
+                                store.fetchSubscription(id: e.id) { _ in
+                                    DispatchQueue.main.async { model.applyProfileChange() }
+                                }
                             }
                             showSubscribe = false
                         })

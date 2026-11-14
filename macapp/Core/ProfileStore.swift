@@ -64,8 +64,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if let s = ProfileCatalog.read(idx.activeID) {
             ProfileCatalog.activate(idx.activeID)
             apply(raw: s)
+            maybeAutoRefreshSubscription()
             return
         }
+        // 当前 id 没有内容文件（比如刚建的订阅配置）：照常读生效文件
+        // 兜底，最后统一触发一次订阅拉取。
 
         // 优先读用户可见位置（用户可能手工编辑过），没有再读容器内
         var raw: String?
@@ -90,6 +93,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             rebuildEffective()
             persist(s)
         }
+        // 订阅配置按更新周期自动拉取。放在这里而不是某个分支里：
+        // 内容文件可能还不存在（刚建的订阅），走哪条路径都要触发。
+        maybeAutoRefreshSubscription()
+
         // 诊断：把这个结果写进容器日志，方便确认 load 到底跑没跑
         if let url = SharedStore.fileURL("profile-debug.log") {
             let msg = "load: loaded=\(loaded) proxies=\(profile.proxies.count) rules=\(profile.rules.count) containerPath=\(Self.containerPath) userVisible=\(Self.userVisibleURL?.path ?? "nil")\n"
@@ -361,6 +368,77 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             try? newText.write(to: url, atomically: true, encoding: .utf8)
         }
         return !parsed.rules.isEmpty
+    }
+
+    /// 启动时：当前配置是订阅且已过期，就在后台更新一次
+    private func maybeAutoRefreshSubscription() {
+        guard let e = entries.first(where: { $0.id == activeID }),
+              e.mode == .subscription else { return }
+        let age = Date().timeIntervalSince(e.updatedAt)
+        // updatedAt 由 JSONEncoder 以 2001 为基准编码，解码回来是正确时间
+        guard age > 3600 else { return }
+        NSLog("[profile] %@", "订阅「\(e.name)」已 \(Int(age / 60)) 分钟未更新，后台拉取")
+        fetchSubscription(id: e.id, completion: nil)
+    }
+
+    // MARK: - 订阅
+
+    /// 拉取订阅并落盘。完成回调在主线程。
+    ///
+    /// 订阅返回的是整份 Clash 配置（proxies / proxy-groups / rules 等），
+    /// 直接作为这份配置的内容——不需要解析后再拼装。
+    func fetchSubscription(id: String, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        guard let e = entries.first(where: { $0.id == id }),
+              e.mode == .subscription else {
+            if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
+            return
+        }
+        guard let url = URL(string: e.url.trimmingCharacters(in: .whitespaces)),
+              !e.url.isEmpty else {
+            NSLog("[profile] %@", "订阅 \(id) 没有地址")
+            if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
+            return
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 25
+        // 机场订阅普遍按 UA 区分返回内容，非 Clash UA 可能拿到网页或空
+        req.setValue("clash.meta", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { data, _, error in
+            guard error == nil, let data,
+                  let raw = String(data: data, encoding: .utf8),
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                NSLog("[profile] %@", "订阅 \(id) 拉取失败: \(error?.localizedDescription ?? "空内容")")
+                if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
+                return
+            }
+            let parsed = ProfileYAML.parse(raw)
+            guard !parsed.proxies.isEmpty || !parsed.rules.isEmpty else {
+                NSLog("[profile] %@", "订阅 \(id) 内容不是有效配置（无 proxies / rules）")
+                if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
+                return
+            }
+
+            self.lock.lock()
+            ProfileCatalog.write(id, text: raw)
+            self.touchEntry(id)
+            if id == self.activeID {
+                if let dst = ProfileCatalog.activeFile {
+                    try? raw.write(to: dst, atomically: true, encoding: .utf8)
+                }
+                self.apply(raw: raw)
+            }
+            self.lock.unlock()
+
+            NSLog("[profile] %@", "订阅 \(id) 已更新：\(parsed.proxies.count) 个节点")
+            if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(true) } } }
+        }.resume()
+    }
+
+    /// 订阅的地址（供 UI 显示/编辑）
+    func subscriptionURL(_ id: String) -> String? {
+        entries.first { $0.id == id }.flatMap { $0.mode == .subscription ? $0.url : nil }
     }
 
     /// 导出：写到临时目录，交给调用方弹保存面板
