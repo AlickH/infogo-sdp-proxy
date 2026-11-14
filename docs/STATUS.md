@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `8c139c3`（`feat(proxy): 原生 TUIC v5（QUIC TCP，连接复用）`）。
+> 截至提交 `8db841e`（`feat(proxy): 原生 ShadowsocksR（origin/plain + aes-cfb）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `8c139c3` |
+| 最新提交 | `8db841e` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `8db841e` | 原生 ShadowsocksR（origin/plain + aes-128/192/256-cfb） |
 | `8c139c3` | 原生 TUIC v5（QUIC TCP、连接复用、datagram 心跳） |
 | `d86e3bf` | AnyTLS 会话池改为 init 时创建（lazy 不是线程安全的） |
 | `7649847` | AnyTLS 会话复用（一条 TLS 多流、空闲 60s 回收） |
@@ -96,8 +97,10 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | AnyTLS 复用 | 同一会话连续 4 次连接：首条 73ms、后续 0.1–2ms；服务端 1 TLS + 4 流；6 条并发全部成功 |
 | TUIC v5 | 200MB 8.5 MB/s（同路径 sing-box 客户端 7.9）；同一 QUIC 连接连续 4 条 TCP 流、4 条并发共用一条；supports 六种组合全对 |
 | TUIC 关键坑 | 不开 `maxDatagramFrameSize` 时服务端心跳失败，长下载在 ~80MB 报 `NWError 57`；开启后稳定 |
+| SSR | 自写测试服务器先由 mihomo 的 ssr 出站拉通（200 OK），再由原生客户端拉通；50MB 回环 554 MB/s；aes-128/192/256-cfb 各测一次 |
+| SSR supports | tls obfs / auth_aes128_md5 / chacha / aes-128 / 默认值六种组合全部符合预期 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
-| 菜单与实现一致性 | `catalogMismatch()` 通过（10 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
+| 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
 | 订阅拉取 | 成功，33092 字节完整配置 |
 | WG 多 peer 解析 | `WG2[wireguard]{peersx2}`；序列化往返 `2→2` |
@@ -153,16 +156,19 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
 | 5 | TUIC 的 UDP（Packet/datagram）与 `sni != server` 节点走 Go（TCP 已原生） | 🟡 部分原生 |
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 7 | 长尾协议（snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
-| 8 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
+| 7 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
+| 8 | 长尾协议（snell / mieru / sudoku / shadowquic / zerotier / easytier / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
+| 9 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
 
 ## 八、下一步
 
-1. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-2. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
-   HY2 / REALITY / TUIC UDP / 长尾协议，违反「协议不精简」。届时重跑许可审计。
+1. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
+2. 长尾协议：snell / mieru / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+3. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
+   HY2 / REALITY / TUIC UDP / SSR auth 组合 / 长尾协议，违反「协议不精简」。
+   届时重跑许可审计。
 
 ---
 
@@ -180,6 +186,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/WebSocket.swift` | ws 握手、掩码帧、ping/pong/close |
 | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | gRPC（HTTP/2 + protobuf Hunk）与传输层选择 |
 | `ne/Proxy/TUICDialer.swift` | TUIC v5（NetworkConnection<QUIC>、TLS exporter、连接复用） |
+| `ne/Proxy/SSRDialer.swift` | SSR（EVP_BytesToKey、CFB128、origin/plain） |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
