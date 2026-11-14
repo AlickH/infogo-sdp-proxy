@@ -126,13 +126,14 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | VLESS REALITY | `tsbridge/xray.go`（Xray-core MPL）；懒启动；最小组件集；本地 Xray 26.11.9 REALITY+Vision 服务端，Swift E2E 拿到 `HTTP/1.1 301`；SDPNE/SDP 构建通过 |
 | 订阅覆盖 | vless 60（REALITY→Xray）、trojan 58、hysteria2 35、anytls 7、ss 2 全部走原生（TCP）；mihomo 仅为未迁移长尾保留 |
 | GPL-free lite | `nomihomo` 构建：mihomo 不进入二进制；framework 220MB / SDPNE 55MB（full 347MB / 86.6MB）；REALITY E2E 通过；SDPNE/SDP 构建通过 |
+| Trojan UDP | 通用 `UDPFlow` + `udpTransport`；Trojan UDP associate；帧自检 16/16；本机 sing-box + UDP echo 端到端 PASS |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
 | HY2 UDP 桥 | `Hy2UDPNew/Send/Read/Close`（官方 `HyUDPConn`）；本机 HY2 + UDP echo 实测 `pong:hello-udp` |
-| HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `Hy2UDPFlow`（每 flow 一个 `HyUDPConn`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9；SDPNE/SDP 构建通过 |
+| HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `UDPFlow`（每 flow 一个 `HyUDPConn`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9；SDPNE/SDP 构建通过 |
 | HY2 UDP Swift E2E | `Tools/Hy2UDPEndToEndTest.swift`：本机 hysteria + UDP echo，Swift → HyUDPConn → echo，回复 `pong:hello-e2e`，5-tuple/校验和正确（PASS） |
 | HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ `BandwidthConfig`；`tsbridge/hy2_test.go` 单测通过；订阅节点 1000/5000 Mbps 现在走 Brutal |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |

@@ -503,7 +503,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   `Hy2UDPRead` 返回 JSON（base64 payload + addr），因为 gomobile 只稳定支持
   「单返回值 + error」。
 - **engine 的 UDP 数据面已接**：`StreamProxyEngine.deliver` 对 IPv4/UDP
-  （非分片）按 `policy|src:port|dst:port` 建 `Hy2UDPFlow`，每个 flow 一个
+  （非分片）按 `policy|src:port|dst:port` 建 `UDPFlow`，每个 flow 一个
   `HyUDPConn`；响应由 Go 读循环回注成 IPv4/UDP 包（校验和已算），60s 空闲
   清扫。纯 Swift flow 自检 9/9（`./scripts/run-hy2-udp-flow-selftest.sh`）；
   Go 桥的 UDP 也已在上一轮用本机 hysteria + UDP echo 验证。
@@ -532,14 +532,29 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   `NOTICE` 记录版本与源码地址。MPL 只要求 MPL 覆盖文件的源码可获取，不要求
   本 App 开源；比 mihomo GPL 干净，但 mihomo 仍为 snell 等协议保留。
 
-### 4.27 订阅覆盖快照
+### 4.27 Trojan UDP 与通用 UDP flow
+
+- `ne/Merged/UDPFlow.swift`：原 HY2 专用 flow 泛化为通用 5-tuple flow
+  （transport 协议 + 响应 IPv4/UDP 构造 + 校验和 + 60s 清扫）。
+- `ProxyDialer.udpTransport(host:port:queue:)`：原生协议按需提供 UDP
+  transport；Trojan 已实现。
+- `TrojanDialer` 新增 UDP associate（CMD 0x03），`TrojanUDPTransport`
+  按 `[ATYP+ADDR+PORT][len][CRLF][payload]` 收发；帧逻辑抽到
+  `TrojanUDPFrame.swift`（纯函数）。
+- `StreamProxyEngine.deliver`：有 HY2 句柄或原生 dialer 的 UDP 包走
+  `deliverUDP`（HY2 → `HyUDPConn`；Trojan → UDP associate；其它原生协议
+  暂没有 transport，会打日志丢弃，不再进 hev）。
+- 验证：帧自检 16/16；本机 sing-box 1.14.4 trojan（TLS + UDP）+
+  UDP echo，Swift 实测 `pong:hello-trojan-udp`（PASS）。
+
+### 4.28 订阅覆盖快照
 
 对 App 的 provider 配置做了一次类型统计（脱敏）：
 
 | 类型 | 数量 | 原生路径 |
 |---|---|---|
 | vless | 60 | REALITY + Vision → Xray-core；非 REALITY → Swift VLESS |
-| trojan | 58 | 纯 TCP + TLS → Swift Trojan |
+| trojan | 58 | 纯 TCP + TLS → Swift Trojan（TCP + UDP associate） |
 | hysteria2 | 35 | Go 官方库（TCP + UDP + 带宽） |
 | anytls | 7 | Swift AnyTLS |
 | ss | 2 | Swift Shadowsocks |

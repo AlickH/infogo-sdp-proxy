@@ -352,8 +352,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,TUIC,SSR,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（TUIC 走 `NetworkConnection<QUIC>`；SSR 目前是 origin/plain + aes-cfb；VMess 加密在 `VMessCrypto.swift`，传输层在 `TransportLayer.swift` / `WebSocket.swift` / `GRPCTransport.swift`） |
 | `tsbridge/xray.go` | VLESS REALITY + `xtls-rprx-vision` 原生 Go 桥：Xray-core（MPL-2.0）的 outbound，`XrayNew/XrayDial/XrayTest/XrayClose`；实例首次拨号才启动 |
 | `tsbridge/hy2.go` | Hysteria2 原生 Go 桥：官方 `apernet/hysteria`（MIT）的 QUIC 客户端，支持 auth / Salamander / 带宽（up/down）/ TCP / UDP（QUIC datagram）；`Hy2New / Hy2Dial / Hy2Test / Hy2UDPNew / Hy2UDPSend / Hy2UDPRead / Hy2UDPClose` |
-| `ne/Merged/Hy2UDPFlow.swift`、`ne/Merged/GoHy2UDPTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
-| `Tools/Hy2UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
+| `ne/Merged/UDPFlow.swift`、`ne/Merged/GoUDPFlowTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
+| `Tools/UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
 | `Tools/Hy2UDPEndToEndTest.swift` | HY2 UDP Swift 端到端自检：官方本地 hysteria + UDP echo，走 Go 桥的 `HyUDPConn`（需本地服务端） |
 | `Tools/XrayRealityEndToEndTest.swift` | VLESS REALITY + Vision 的 Swift 端到端自检（需本机 Xray REALITY 服务端） |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
@@ -448,6 +448,13 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 > 运行时仍未上真机验证**：WG / TS 的内存隧道与 SDP 的 socketpair 管道共用同一条
 > `NEPacketTunnelNetworkSettings` 后是否冲突、开关单独启停是否互不影响，都需要装到
 > `/Applications` 后实测。任一路由未命中时包会落到 SDP 兜底（未启用则丢弃），不会静默串流。
+
+### Trojan UDP 自检
+
+```bash
+./scripts/run-trojan-udp-frame-selftest.sh   # 帧逻辑 16 项
+# 端到端需要本地 sing-box trojan（UDP）+ UDP echo，见 Tools/TrojanUDPEndToEndTest.swift
+```
 
 ### HY2 UDP Flow 自检（无需网络/签名）
 

@@ -38,9 +38,11 @@ final class StreamProxyEngine: TunnelEngine {
     private var xrayHandles: [String: Int32] = [:]
     private let handleLock = NSLock()
     /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
-    private var hy2UDPFlows: [String: Hy2UDPFlow] = [:]
+    private var hy2UDPFlows: [String: UDPFlow] = [:]
     private let udpLock = NSLock()
     private var udpSweep: DispatchSourceTimer?
+    private static let udpTransportQueue = DispatchQueue(
+        label: "sdp.udp.transport", qos: .utility)
     private var outbound: ((Data) -> Void)?
     private let lock = NSLock()
     private var _stopped = false
@@ -286,8 +288,9 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
-        // HY2 的 UDP：直接按 5-tuple 映射到 HyUDPConn，不经过 hev。
-        if let policy, hy2Handle(for: policy) > 0, let udp = UDPPacket.parse(packet) {
+        // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
+        if let policy, let udp = UDPPacket.parse(packet),
+           hy2Handle(for: policy) > 0 || DialerRegistry.shared.dialer(for: policy) != nil {
             deliverUDP(udp, domain: domain, policy: policy)
             return
         }
@@ -526,41 +529,63 @@ final class StreamProxyEngine: TunnelEngine {
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
     private func deliverUDP(_ udp: UDPPacket.Parsed, domain: String?,
                             policy: String) {
-        let hy2 = hy2Handle(for: policy)
-        guard hy2 > 0 else { return }
         let source = udp.source.map(String.init).joined(separator: ".")
         let destination = udp.destination.map(String.init).joined(separator: ".")
         let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
         let targetHost = domain ?? destination
 
         udpLock.lock()
-        var flow = hy2UDPFlows[key]
-        if flow == nil {
-            guard let transport = GoHy2UDPTransport(proxyHandle: hy2),
-                  let created = Hy2UDPFlow(
-                    key: key, transport: transport, targetHost: targetHost,
-                    targetPort: udp.destinationPort, targetIP: udp.destination,
-                    clientIP: udp.source, clientPort: udp.sourcePort,
-                    outbound: { [weak self] reply in self?.outbound?(reply) }
-                  ) else {
-                udpLock.unlock()
-                Diag.log("proxy", "HY2 UDP 会话创建失败 \(targetHost):\(udp.destinationPort)")
-                return
-            }
-            created.onClose = { [weak self] in
-                self?.udpLock.lock()
-                self?.hy2UDPFlows.removeValue(forKey: key)
-                self?.udpLock.unlock()
-            }
-            hy2UDPFlows[key] = created
-            flow = created
-            created.start()
-        }
+        let existing = hy2UDPFlows[key]
         udpLock.unlock()
+        if let existing {
+            _ = existing.send(udp.payload)
+            return
+        }
 
-        if let error = flow?.send(udp.payload) {
-            Diag.log("proxy", "HY2 UDP 发送失败 \(key): \(error.localizedDescription)")
-            flow?.close()
+        let hy2 = hy2Handle(for: policy)
+        let transport: UDPFlowTransport?
+        if hy2 > 0 {
+            transport = GoHy2UDPTransport(proxyHandle: hy2)
+        } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
+            transport = dialer.udpTransport(host: targetHost,
+                                            port: udp.destinationPort,
+                                            queue: Self.udpTransportQueue)
+        } else {
+            transport = nil
+        }
+        guard let transport else {
+            Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(udp.destinationPort)")
+            return
+        }
+        guard let created = UDPFlow(
+            key: key, transport: transport, targetHost: targetHost,
+            targetPort: udp.destinationPort, targetIP: udp.destination,
+            clientIP: udp.source, clientPort: udp.sourcePort,
+            outbound: { [weak self] reply in self?.outbound?(reply) }
+        ) else {
+            transport.close()
+            return
+        }
+
+        udpLock.lock()
+        if let raced = hy2UDPFlows[key] {
+            udpLock.unlock()
+            transport.close()
+            _ = raced.send(udp.payload)
+            return
+        }
+        created.onClose = { [weak self] in
+            self?.udpLock.lock()
+            self?.hy2UDPFlows.removeValue(forKey: key)
+            self?.udpLock.unlock()
+        }
+        hy2UDPFlows[key] = created
+        udpLock.unlock()
+        created.start()
+
+        if let error = created.send(udp.payload) {
+            Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
+            created.close()
         }
     }
 
@@ -576,7 +601,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     private func sweepUDPFlows() {
         let now = Date()
-        var stale: [Hy2UDPFlow] = []
+        var stale: [UDPFlow] = []
         udpLock.lock()
         for (key, flow) in hy2UDPFlows
         where now.timeIntervalSince(flow.lastActivity) > 60 {

@@ -2,7 +2,7 @@ import Foundation
 import Tsbridge
 
 /// HY2 UDP 端到端自检：官方本地 hysteria 服务端 + UDP echo，
-/// 走 Go 桥创建 HyUDPConn，再用 Hy2UDPFlow 发/收回程 IP 包。
+/// 走 Go 桥创建 HyUDPConn，再用 UDPFlow 发/收回程 IP 包。
 @main
 struct Hy2UDPEndToEndTest {
     final class Box: @unchecked Sendable {
@@ -30,7 +30,7 @@ struct Hy2UDPEndToEndTest {
 
         let box = Box()
         let got = DispatchSemaphore(value: 0)
-        guard let flow = Hy2UDPFlow(
+        guard let flow = UDPFlow(
             key: "e2e", transport: transport,
             targetHost: "127.0.0.1", targetPort: 14535,
             targetIP: [127, 0, 0, 1], clientIP: [10, 0, 0, 2], clientPort: 12345,

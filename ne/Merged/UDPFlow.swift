@@ -1,7 +1,7 @@
 import Foundation
 
 /// Hysteria2 UDP 会话的抽象；生产实现走 Go 桥，自检用 mock。
-protocol Hy2UDPTransport: AnyObject {
+protocol UDPFlowTransport: AnyObject {
     func send(_ payload: Data, host: String, port: UInt16) -> Error?
     /// 阻塞读取一个响应；连接关闭/失败返回 nil。
     func receive() -> (payload: Data, address: String)?
@@ -97,11 +97,11 @@ enum UDPPacket {
 }
 
 /// 一个 Hysteria2 UDP 5-tuple 会话：客户端 src → 目标 dst。
-final class Hy2UDPFlow: @unchecked Sendable {
+final class UDPFlow: @unchecked Sendable {
     let key: String
     var onClose: (() -> Void)?
 
-    private let transport: Hy2UDPTransport
+    private let transport: UDPFlowTransport
     private let targetHost: String
     private let targetPort: UInt16
     private let targetIP: [UInt8]
@@ -118,7 +118,7 @@ final class Hy2UDPFlow: @unchecked Sendable {
         return _lastActivity
     }
 
-    init?(key: String, transport: Hy2UDPTransport, targetHost: String,
+    init?(key: String, transport: UDPFlowTransport, targetHost: String,
           targetPort: UInt16, targetIP: [UInt8], clientIP: [UInt8],
           clientPort: UInt16, outbound: @escaping (Data) -> Void) {
         guard targetIP.count == 4, clientIP.count == 4 else { return nil }

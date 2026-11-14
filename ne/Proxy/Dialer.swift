@@ -51,11 +51,19 @@ protocol ProxyDialer: AnyObject {
     func connect(host: String, port: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+
+    /// 可选：为 UDP flow 提供 transport（Trojan 的 UDP associate 等）。
+    /// 默认没有；有 UDP 的协议在自己的文件里实现。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport?
 }
 
 extension ProxyDialer {
     static func supports(config: [String: String],
                           maps: [String: [String: String]]) -> Bool { true }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
 
 enum DialerError: LocalizedError {

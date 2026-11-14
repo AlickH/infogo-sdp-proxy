@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
-  ne/Merged/Hy2UDPFlow.swift \
-  Tools/Hy2UDPFlowSelfTest.swift \
+  ne/Merged/UDPFlow.swift \
+  Tools/UDPFlowSelfTest.swift \
   -o build/hy2-udp-flow-selftest
 ./build/hy2-udp-flow-selftest

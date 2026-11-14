@@ -3,7 +3,7 @@ import Foundation
 /// 纯 Swift 的 HY2 UDP flow 自检：mock transport，验证
 /// 发送/接收循环、响应 IPv4/UDP 包构造、校验和、close 回调。
 @main
-struct Hy2UDPFlowSelfTest {
+struct UDPFlowSelfTest {
     private static var passed = 0
     private static var failed = 0
 
@@ -12,7 +12,7 @@ struct Hy2UDPFlowSelfTest {
         else { failed += 1; print("  FAIL  \(name)") }
     }
 
-    final class MockTransport: Hy2UDPTransport, @unchecked Sendable {
+    final class MockTransport: UDPFlowTransport, @unchecked Sendable {
         private let lock = NSLock()
         private let sem = DispatchSemaphore(value: 0)
         private var replies: [(Data, String)] = []
@@ -58,7 +58,7 @@ struct Hy2UDPFlowSelfTest {
         let mock = MockTransport()
         let box = Box()
         let received = DispatchSemaphore(value: 0)
-        guard let flow = Hy2UDPFlow(
+        guard let flow = UDPFlow(
             key: "test", transport: mock, targetHost: "example.com",
             targetPort: 53, targetIP: [93, 184, 216, 34],
             clientIP: [10, 0, 0, 2], clientPort: 12345,

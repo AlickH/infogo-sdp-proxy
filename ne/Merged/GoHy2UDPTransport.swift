@@ -3,7 +3,7 @@ import Tsbridge
 
 /// 生产用的 HY2 UDP transport：包在 Go 桥的 HyUDPConn 上。
 /// 读返回 JSON（base64 payload + addr），与 `Hy2UDPRead` 对应。
-final class GoHy2UDPTransport: Hy2UDPTransport, @unchecked Sendable {
+final class GoHy2UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let udp: Int32
 
     init?(proxyHandle: Int32) {

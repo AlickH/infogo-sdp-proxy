@@ -45,6 +45,54 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
+            completion(.failure(DialerError.badConfig("目标地址过长")))
+            return
+        }
+        var header = passwordHeader()
+        header.append(0x01)              // CMD = CONNECT
+        header.append(contentsOf: addr)   // ATYP + ADDR + PORT
+        header.append(contentsOf: [0x0D, 0x0A])
+        openStream(header: Data(header), queue: queue, completion: completion)
+    }
+
+    /// UDP associate：Trojan 的 UDP 包复用这条流，包内自带目标地址。
+    private func openUDPAssociate(queue: DispatchQueue,
+                                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        var header = passwordHeader()
+        header.append(0x03)              // CMD = UDP ASSOCIATE
+        header.append(contentsOf: [0x01, 0, 0, 0, 0, 0, 0]) // 0.0.0.0:0
+        header.append(contentsOf: [0x0D, 0x0A])
+        openStream(header: Data(header), queue: queue, completion: completion)
+    }
+
+    private final class StreamBox: @unchecked Sendable {
+        var stream: ProxyStream?
+    }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        let box = StreamBox()
+        openUDPAssociate(queue: queue) { result in
+            if case .success(let stream) = result { box.stream = stream }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 5) == .success, let stream = box.stream else {
+            return nil
+        }
+        return TrojanUDPTransport(stream: stream, queue: queue)
+    }
+
+    private func passwordHeader() -> [UInt8] {
+        var header = Array(Self.sha224Hex(password).utf8)
+        header.append(contentsOf: [0x0D, 0x0A])
+        return header
+    }
+
+    private func openStream(header: Data, queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("trojan 需要 server 与 port")))
             return
@@ -53,23 +101,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("trojan 需要 password")))
             return
         }
-        // 只支持 TLS 直连、ws / grpc；其它是另一套封装，不能假装支持。
         guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
             completion(.failure(DialerError.badConfig("trojan 暂不支持 network=\(network)")))
             return
         }
-        guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
-            completion(.failure(DialerError.badConfig("目标地址过长")))
-            return
-        }
-
-        var header: [UInt8] = []
-        header += Array(Self.sha224Hex(password).utf8)
-        header += [0x0D, 0x0A]          // 密码行结束
-        header.append(0x01)              // CMD = CONNECT
-        header += addr                    // ATYP + ADDR + PORT
-        header += [0x0D, 0x0A]
-        let requestHeader = Data(header)
 
         var tls = ProxyTLS.from(config: config, server: server)
         if network == "grpc" { tls.alpn = ["h2"] }
@@ -86,7 +121,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                     case .failure(let e):
                         completion(.failure(e))
                     case .success(let inner):
-                        inner.send(requestHeader) { err in
+                        inner.send(header) { err in
                             if let err { completion(.failure(err)); return }
                             completion(.success(inner))
                         }
