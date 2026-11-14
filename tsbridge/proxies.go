@@ -30,9 +30,10 @@ var (
 	proxies   = map[int32]C.Proxy{}
 	proxyNext int32 = 1
 
-	connMu   sync.Mutex
-	conns    = map[int32]net.Conn{}
-	connNext int32 = 1
+	connMu     sync.Mutex
+	conns      = map[int32]net.Conn{}
+	connClosed = map[int32]bool{}
+	connNext   int32 = 1
 )
 
 // ProxyNew 按配置创建一个代理实例，返回句柄。
@@ -122,6 +123,7 @@ func ProxyDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	id := connNext
 	connNext++
 	conns[id] = conn
+	connClosed[id] = false
 	connMu.Unlock()
 	return id
 }
@@ -140,8 +142,31 @@ func ConnRead(connHandle int32, n int32) []byte {
 	if read > 0 {
 		return buf[:read]
 	}
-	_ = err
+	// 区分「读超时」和「连接已断」。超时返回 nil 让调用方继续等；
+	// 断开则记下状态，调用方据此退出循环——否则回程转发会无限空转，
+	// 每条连接泄漏一个线程直到超时。
+	if err != nil && !isTimeout(err) {
+		connMu.Lock()
+		connClosed[connHandle] = true
+		connMu.Unlock()
+	}
 	return nil
+}
+
+// ConnClosed 报告连接是否已经断开（读出错 / 对端关闭）
+func ConnClosed(connHandle int32) bool {
+	connMu.Lock()
+	closed := connClosed[connHandle]
+	connMu.Unlock()
+	return closed
+}
+
+func isTimeout(err error) bool {
+	type timeout interface{ Timeout() bool }
+	if t, ok := err.(timeout); ok {
+		return t.Timeout()
+	}
+	return false
 }
 
 // ConnWrite 往连接写数据，返回写入字节数
@@ -165,6 +190,7 @@ func ConnClose(connHandle int32) {
 	connMu.Lock()
 	c := conns[connHandle]
 	delete(conns, connHandle)
+	delete(connClosed, connHandle)
 	connMu.Unlock()
 	if c != nil {
 		_ = c.Close()

@@ -85,6 +85,21 @@ final class StreamProxyEngine: TunnelEngine {
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
     }
 
+    /// mihomo 里声明为 bool 的选项名。
+    ///
+    /// 取自 adapter/outbound/*.go 中带 `proxy:"..."` 标签的 bool 字段。
+    /// 需要在这里列举而不是「凡是 true/false 字符串就当布尔」：后者会
+    /// 把密码恰为 "true" 这类情况误转。
+    private static let booleanFields: Set<String> = [
+        "udp", "tls", "skip-cert-verify", "tfo", "fast-open",
+        "udp-over-tcp", "udp-over-stream", "disable-sni", "reduce-rtt",
+        "global-padding", "authenticated-length", "disable-mtu-discovery",
+        "remote-dns-resolve", "mux", "xudp", "zero-rtt", "congestion",
+        "disable", "enable", "enabled", "no-grpc-header", "only-tcp",
+        "padding", "reuse", "disable-cookies", "health-check",
+        "low-bandwidth", "mptcp", "v2ray-http-upgrade",
+    ]
+
     /// 用户写的类型名 → mihomo 的类型名 + 隐式字段。
     ///
     /// 配置文件沿用 Surge 的写法（`https`、`socks5-tls` 是独立类型），
@@ -107,11 +122,23 @@ final class StreamProxyEngine: TunnelEngine {
             "type": resolved.type,
         ]
         for (k, v) in resolved.extra { mapping[k] = v }
-        // 字段原样透传。mihomo 的 decoder 开了 WeaklyTypedInput，
-        // 配置里写成字符串的数字（port: "443"）会被正确解析，
-        // 不需要在这里做类型转换——那只会多一层需要维护的映射。
+        // 数字字段原样透传：mihomo 的 decoder 开了 WeaklyTypedInput，
+        // 配置里写成字符串的 "443" 会被正确解析成数字。
+        //
+        // **但布尔字段不行**：WeaklyTypedInput 只处理数字，"true" 字符串
+        // 会让 decoder 报 `expected type 'bool', got unconvertible type
+        // 'string'`。配置文件里这些字段本来就是布尔值，是我们的中间表示
+        // （[String: String]）把它们压成了字符串，所以在边界上还原回去。
         for (k, v) in rawConfig where !v.isEmpty {
-            mapping[k] = v
+            if Self.booleanFields.contains(k) {
+                switch v.lowercased() {
+                case "true", "yes", "1":  mapping[k] = true
+                case "false", "no", "0":  mapping[k] = false
+                default: break        // 留空或写错就当作未设置
+                }
+            } else {
+                mapping[k] = v
+            }
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: mapping),
@@ -153,15 +180,19 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     func deliver(_ packet: Data, domain: String?) {
-        guard running, hevFD >= 0 else { return }
+        guard running, bridgeFD >= 0 else { return }
         noteHint(packet: packet, domain: domain)
         var out = Data()
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
         withUnsafeBytes(of: &type) { out.append(contentsOf: $0) }
         out.append(packet)
+        // **必须发到 bridgeFD**：socketpair 是双向的，数据发到一端、从另一端
+        // 可读。hev 拿的是 hevFD，所以它读得到的是我们发到 bridgeFD 的数据。
+        // 发到 hevFD 只会被我们自己那一端收到，hev 永远收不到——表现为
+        // 流量进了引擎却毫无反应。
         out.withUnsafeBytes { buf in
-            _ = send(hevFD, buf.baseAddress, buf.count, 0)
+            _ = send(bridgeFD, buf.baseAddress, buf.count, MSG_DONTWAIT)
         }
     }
 
@@ -381,6 +412,9 @@ final class StreamProxyEngine: TunnelEngine {
         DispatchQueue.global().async {
             defer { group.leave() }
             while true {
+                // 连接已断就退出。没有这个判断时，上游关闭后这里会一直
+                // 空转，每条连接泄漏一个线程直到外层 300 秒超时。
+                if TsbridgeConnClosed(connHandle) { return }
                 guard let data = TsbridgeConnRead(connHandle, 16384), !data.isEmpty else {
                     Thread.sleep(forTimeInterval: 0.005)
                     continue
