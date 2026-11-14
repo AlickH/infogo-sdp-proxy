@@ -1,0 +1,399 @@
+import CryptoKit
+import Foundation
+import Network
+
+/// Shadowsocks 2022（SIP022）。
+///
+/// TCP 请求流：
+///
+///     salt（16/32B）
+///     AEAD( 1B type=0 | 8B 时间戳 | 2B 下一个 chunk 的明文长度 )          ← 固定头
+///     AEAD( ATYP+地址+端口 | 2B 填充长度 | 填充 )                        ← 变长头
+///     [AEAD(2B 长度) + AEAD(载荷)] × N
+///
+/// 响应流只有固定头（type=1 | 时间戳 | 请求 salt | 2B 长度），它同时充当第一个长度块。
+/// 子密钥 = BLAKE3 derive_key("shadowsocks 2022 session subkey", PSK + salt)。
+///
+/// **与经典 SS 的差别**：PSK 是 base64 的固定长度密钥（不是口令）、多两个头块、
+/// 载荷上限 0xFFFF（不是 0x3FFF）、时间戳 ±30 秒内有效。
+/// 只做 TCP；UDP 与多用户身份头（EIH）不做。
+final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
+    private static let context = "shadowsocks 2022 session subkey"
+    private static let maxPayload = 0xFFFF
+    private static let maxPadding = 900
+    private static let timestampTolerance: Int64 = 30
+
+    private let conn: NWConnection
+    private let queue: DispatchQueue
+    private let method: Shadowsocks2022Method
+    private let psk: Data
+    private let target: [UInt8]
+    private let requestSalt: Data
+
+    private var sendKey: SymmetricKey
+    private var recvKey: SymmetricKey?
+    private var sendNonce = SSNonce()
+    private var recvNonce = SSNonce()
+
+    private var inbound = Data()
+    private var eof = false
+    private var failure: Error?
+    private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
+    private var pendingMaximum = 0
+
+    private var reading = false
+    private var closed = false
+    private var started = false
+
+    private static let highWatermark = 256 * 1024
+
+    var onFailure: ((Error) -> Void)?
+
+    init(conn: NWConnection, psk: Data, method: Shadowsocks2022Method,
+         target: [UInt8], queue: DispatchQueue) {
+        self.conn = conn
+        self.queue = queue
+        self.method = method
+        self.psk = psk
+        self.target = target
+        // 请求流自己的 salt；响应头会回显它，用来把响应映射到这条请求
+        self.requestSalt = SSRandom.bytes(method.keyLength)
+        self.sendKey = SymmetricKey(data: psk)
+    }
+
+    // MARK: - 建链
+
+    func start(completion: @escaping @Sendable (Error?) -> Void) {
+        guard !started else { return }
+        started = true
+        let subkey = Self.deriveSubkey(psk: psk, salt: requestSalt, length: method.keyLength)
+        sendKey = subkey
+        sendNonce = SSNonce()
+
+        // 变长头：地址 + 填充。规范要求「填充或首个载荷至少有一个」，
+        // 我们建立连接时还没有载荷，所以总是带随机填充。
+        var variable = Data(target)
+        let paddingLength = Int.random(in: 1...Self.maxPadding)
+        appendUInt16(&variable, UInt16(paddingLength))
+        variable.append(SSRandom.bytes(paddingLength))
+
+        var fixed = Data([0x00])                       // HeaderTypeClientStream
+        appendUInt64(&fixed, UInt64(Date().timeIntervalSince1970))
+        appendUInt16(&fixed, UInt16(variable.count))
+
+        var first = requestSalt
+        do {
+            first.append(try method.cipher.seal(key: sendKey,
+                                                nonce: sendNonce.next(), plaintext: fixed))
+            first.append(try method.cipher.seal(key: sendKey,
+                                                nonce: sendNonce.next(), plaintext: variable))
+        } catch {
+            completion(DialerError.transport("ss2022 头加密失败：\(error)"))
+            return
+        }
+        // 规范要求 salt + 两个头块必须一次写出去，避免包长泄露协议特征
+        conn.send(content: first, completion: .contentProcessed { [weak self] err in
+            guard let self else { return }
+            if let err {
+                completion(DialerError.transport("ss2022 头发送失败：\(err)"))
+                return
+            }
+            completion(nil)
+            self.queue.async { self.pump() }
+        })
+    }
+
+    // MARK: - ProxyStream
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        if let failure { completion(failure); return }
+        if closed || eof { completion(DialerError.transport("流已关闭")); return }
+        guard !data.isEmpty else { completion(nil); return }
+
+        var out = Data()
+        var rest = data
+        do {
+            while !rest.isEmpty {
+                let n = min(rest.count, Self.maxPayload)
+                let payload = Data(rest.prefix(n))
+                rest.removeFirst(n)
+                var length = Data()
+                appendUInt16(&length, UInt16(n))
+                out.append(try method.cipher.seal(key: sendKey,
+                                                  nonce: sendNonce.next(), plaintext: length))
+                out.append(try method.cipher.seal(key: sendKey,
+                                                  nonce: sendNonce.next(), plaintext: payload))
+            }
+        } catch {
+            completion(DialerError.transport("ss2022 加密失败：\(error)"))
+            return
+        }
+        conn.send(content: out, completion: .contentProcessed { err in
+            completion(err.map { DialerError.transport("ss2022 发送失败：\($0)") })
+        })
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if let failure { completion(nil, false, failure); return }
+        if !inbound.isEmpty {
+            let n = min(inbound.count, maximumLength)
+            let chunk = Data(inbound.prefix(n))
+            inbound.removeFirst(n)
+            completion(chunk, false, nil)
+            pump()
+            return
+        }
+        if eof {
+            completion(nil, true, nil)
+            return
+        }
+        pendingReceive = completion
+        pendingMaximum = maximumLength
+        pump()
+    }
+
+    func finishSend() {
+        guard !closed else { return }
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                  completion: .contentProcessed { _ in })
+    }
+
+    func cancel() {
+        closed = true
+        conn.cancel()
+    }
+
+    // MARK: - 收帧
+
+    private enum State {
+        case responseHeader
+        case length
+        case payload(Int)
+    }
+    private var state: State = .responseHeader
+
+    private func pump() {
+        guard !reading, !closed, failure == nil, !eof else { return }
+        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        reading = true
+        switch state {
+        case .responseHeader:
+            readResponseHeader()
+        case .length:
+            let n = 2 + method.cipher.tagLength
+            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
+                guard let self else { return }
+                self.reading = false
+                switch result {
+                case .failure(let e):
+                    self.fail(e)
+                case .success(.none):
+                    self.eof = true
+                    self.deliver()
+                case .success(.some(let sealed)):
+                    do {
+                        let plain = try self.open(sealed)
+                        guard plain.count == 2 else {
+                            throw DialerError.transport("ss2022 长度字段长度错误")
+                        }
+                        let length = Int(plain[plain.startIndex]) << 8
+                            | Int(plain[plain.startIndex + 1])
+                        self.state = .payload(length)
+                        self.pump()
+                    } catch {
+                        self.fail(error)
+                    }
+                }
+            }
+        case .payload(let n):
+            if n == 0 {
+                state = .length
+                reading = false
+                pump()
+                return
+            }
+            let sealedLen = n + method.cipher.tagLength
+            StreamRead.exactly(conn, sealedLen, queue: queue) { [weak self] result in
+                guard let self else { return }
+                self.reading = false
+                switch result {
+                case .failure(let e):
+                    self.fail(e)
+                case .success(.none):
+                    self.eof = true
+                    self.deliver()
+                case .success(.some(let sealed)):
+                    do {
+                        self.inbound.append(try self.open(sealed))
+                        self.state = .length
+                        self.deliver()
+                        self.pump()
+                    } catch {
+                        self.fail(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 响应流：salt + 固定头（同时是第一个长度块）。
+    private func readResponseHeader() {
+        let saltLength = method.keyLength
+        StreamRead.exactly(conn, saltLength, queue: queue) { [weak self] saltResult in
+            guard let self else { return }
+            switch saltResult {
+            case .failure(let e):
+                self.reading = false
+                self.fail(e)
+            case .success(.none):
+                self.reading = false
+                self.fail(DialerError.transport("ss2022 服务器没有发送 salt"))
+            case .success(.some(let salt)):
+                self.recvKey = Self.deriveSubkey(psk: self.psk, salt: salt,
+                                                 length: self.method.keyLength)
+                self.recvNonce = SSNonce()
+                let plainLength = 1 + 8 + saltLength + 2
+                StreamRead.exactly(self.conn, plainLength + self.method.cipher.tagLength,
+                                   queue: self.queue) { result in
+                    self.reading = false
+                    switch result {
+                    case .failure(let e):
+                        self.fail(e)
+                    case .success(.none):
+                        self.fail(DialerError.transport("ss2022 响应头不完整"))
+                    case .success(.some(let sealed)):
+                        do {
+                            let plain = try self.open(sealed)
+                            try self.validateResponseHeader(plain)
+                            let idx = plain.startIndex
+                            let lengthOffset = idx + 1 + 8 + saltLength
+                            let length = Int(plain[lengthOffset]) << 8
+                                | Int(plain[lengthOffset + 1])
+                            self.state = .payload(length)
+                            self.pump()
+                        } catch {
+                            self.fail(error)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func validateResponseHeader(_ plain: Data) throws {
+        let idx = plain.startIndex
+        let saltLength = method.keyLength
+        guard plain.count == 1 + 8 + saltLength + 2 else {
+            throw DialerError.transport("ss2022 响应头长度错误")
+        }
+        guard plain[idx] == 0x01 else {
+            throw DialerError.transport("ss2022 响应头类型错误：\(plain[idx])")
+        }
+        var timestamp: UInt64 = 0
+        for i in 0..<8 {
+            timestamp = timestamp << 8 | UInt64(plain[idx + 1 + i])
+        }
+        let now = Int64(Date().timeIntervalSince1970)
+        if abs(now - Int64(bitPattern: timestamp)) > Self.timestampTolerance {
+            throw DialerError.transport("ss2022 时间戳偏差过大（检查本机时间）")
+        }
+        let echoed = plain[(idx + 9)..<(idx + 9 + saltLength)]
+        guard Data(echoed) == requestSalt else {
+            throw DialerError.transport("ss2022 响应回显的 salt 不匹配")
+        }
+    }
+
+    private func open(_ sealed: Data) throws -> Data {
+        guard let key = recvKey else {
+            throw DialerError.transport("ss2022 缺少接收密钥")
+        }
+        return try method.cipher.open(key: key, nonce: recvNonce.next(), sealed: sealed)
+    }
+
+    private func deliver() {
+        guard let completion = pendingReceive else { return }
+        if !inbound.isEmpty {
+            let n = min(inbound.count, max(1, pendingMaximum))
+            let chunk = Data(inbound.prefix(n))
+            inbound.removeFirst(n)
+            pendingReceive = nil
+            completion(chunk, false, nil)
+        } else if eof {
+            pendingReceive = nil
+            completion(nil, true, nil)
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard failure == nil, !closed else { return }
+        failure = error
+        let pending = pendingReceive
+        pendingReceive = nil
+        pendingMaximum = 0
+        pending?(nil, false, error)
+        onFailure?(error)
+    }
+
+    // MARK: - 密钥
+
+    static func deriveSubkey(psk: Data, salt: Data, length: Int) -> SymmetricKey {
+        var material = psk
+        material.append(salt)
+        let key = Blake3.deriveKey(context: context, material: Array(material))
+        // BLAKE3 的输出是 XOF；AES-128 只取前 16 字节（不是拿 32 字节当 AES-256 用）
+        return SymmetricKey(data: key.prefix(length))
+    }
+}
+
+private func appendUInt16(_ data: inout Data, _ value: UInt16) {
+    data.append(UInt8(value >> 8))
+    data.append(UInt8(value & 0xff))
+}
+
+private func appendUInt64(_ data: inout Data, _ value: UInt64) {
+    for shift in stride(from: 56, through: 0, by: -8) {
+        data.append(UInt8((value >> UInt64(shift)) & 0xff))
+    }
+}
+
+/// SS2022 的加密方式（SIP022 必选两种 AES + 可选 ChaCha）。
+enum Shadowsocks2022Method {
+    case aes128gcm
+    case aes256gcm
+    case chacha20poly1305
+
+    init?(name: String) {
+        switch name.lowercased() {
+        case "2022-blake3-aes-128-gcm": self = .aes128gcm
+        case "2022-blake3-aes-256-gcm": self = .aes256gcm
+        case "2022-blake3-chacha20-poly1305": self = .chacha20poly1305
+        default: return nil
+        }
+    }
+
+    var keyLength: Int {
+        switch self {
+        case .aes128gcm: return 16
+        case .aes256gcm, .chacha20poly1305: return 32
+        }
+    }
+
+    var cipher: SSAeadCipher {
+        switch self {
+        case .aes128gcm: return .aesGCM(keyLength: 16)
+        case .aes256gcm: return .aesGCM(keyLength: 32)
+        case .chacha20poly1305: return .chacha20poly1305
+        }
+    }
+
+    /// Clash 里 `password` 是 base64 的 PSK；补齐被省掉的 `=` 再解码。
+    func decodePSK(_ text: String) -> Data? {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let remainder = s.count % 4
+        if remainder != 0 { s += String(repeating: "=", count: 4 - remainder) }
+        guard let data = Data(base64Encoded: s), data.count == keyLength else { return nil }
+        return data
+    }
+}

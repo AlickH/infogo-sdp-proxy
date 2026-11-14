@@ -1,7 +1,6 @@
 import CryptoKit
 import Foundation
 import Network
-import Security
 
 /// Shadowsocks（经典 AEAD，SIP004）。
 ///
@@ -21,16 +20,21 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     static func supports(config: [String: String]) -> Bool {
         guard config["plugin"]?.isEmpty != false else { return false }
-        guard let method = config["cipher"] ?? config["method"],
-              ShadowsocksMethod(name: method) != nil else { return false }
-        return !(config["password"] ?? "").isEmpty
+        let name = config["cipher"] ?? config["method"] ?? ""
+        let password = config["password"] ?? ""
+        guard !password.isEmpty else { return false }
+        if let modern = Shadowsocks2022Method(name: name) {
+            return modern.decodePSK(password) != nil
+        }
+        return ShadowsocksMethod(name: name) != nil
     }
 
     private let name: String
     private let server: String
     private let port: UInt16
     private let password: String
-    private let method: ShadowsocksMethod
+    private let classic: ShadowsocksMethod?
+    private let modern: Shadowsocks2022Method?
     private let config: [String: String]
 
     init(name: String, config: [String: String],
@@ -40,8 +44,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.password = config["password"] ?? ""
-        self.method = ShadowsocksMethod(name: config["cipher"] ?? config["method"] ?? "")
-            ?? .aes128gcm
+        let methodName = config["cipher"] ?? config["method"] ?? ""
+        self.classic = ShadowsocksMethod(name: methodName)
+        self.modern = Shadowsocks2022Method(name: methodName)
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -64,8 +69,29 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                     completion(.failure(DialerError.badConfig("目标地址过长")))
                     return
                 }
+                if let modern = self.modern {
+                    guard let psk = modern.decodePSK(self.password) else {
+                        conn.cancel()
+                        completion(.failure(DialerError.badConfig(
+                            "ss2022 的 password 必须是 \(modern.keyLength) 字节的 base64 PSK")))
+                        return
+                    }
+                    let stream = Shadowsocks2022Stream(conn: conn, psk: psk,
+                                                       method: modern, target: addr,
+                                                       queue: queue)
+                    stream.start { err in
+                        if let err { completion(.failure(err)) }
+                        else { completion(.success(stream)) }
+                    }
+                    return
+                }
+                guard let classic = self.classic else {
+                    conn.cancel()
+                    completion(.failure(DialerError.badConfig("不支持的 ss 加密方式")))
+                    return
+                }
                 let stream = ShadowsocksStream(conn: conn, password: self.password,
-                                               method: self.method, target: addr,
+                                               method: classic, target: addr,
                                                queue: queue)
                 stream.start { err in
                     if let err { completion(.failure(err)) }
@@ -76,7 +102,44 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     }
 }
 
-/// 支持的加密方式。名字与 mihomo / Clash 的 `cipher` 字段一致。
+/// AEAD 加解密（经典 SS 与 2022 共用）。
+enum SSAeadCipher {
+    case aesGCM(keyLength: Int)
+    case chacha20poly1305
+
+    var tagLength: Int { 16 }
+
+    func seal(key: SymmetricKey, nonce: Data, plaintext: Data) throws -> Data {
+        switch self {
+        case .aesGCM:
+            let box = try AES.GCM.seal(plaintext, using: key, nonce: AES.GCM.Nonce(data: nonce))
+            return box.ciphertext + box.tag
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.seal(plaintext, using: key, nonce: ChaChaPoly.Nonce(data: nonce))
+            return box.ciphertext + box.tag
+        }
+    }
+
+    func open(key: SymmetricKey, nonce: Data, sealed: Data) throws -> Data {
+        guard sealed.count >= tagLength else {
+            throw DialerError.transport("ss 密文长度不足")
+        }
+        let body = sealed.prefix(sealed.count - tagLength)
+        let tag = sealed.suffix(tagLength)
+        switch self {
+        case .aesGCM:
+            let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce),
+                                            ciphertext: body, tag: tag)
+            return try AES.GCM.open(box, using: key)
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: nonce),
+                                               ciphertext: body, tag: tag)
+            return try ChaChaPoly.open(box, using: key)
+        }
+    }
+}
+
+/// 经典 ShadowCrypt（SIP004）的加密方式。名字与 mihomo / Clash 的 `cipher` 字段一致。
 enum ShadowsocksMethod {
     case aes128gcm
     case aes192gcm
@@ -101,35 +164,24 @@ enum ShadowsocksMethod {
         }
     }
 
-    var tagLength: Int { 16 }
-
-    func seal(key: SymmetricKey, nonce: Data, plaintext: Data) throws -> Data {
+    var cipher: SSAeadCipher {
         switch self {
-        case .aes128gcm, .aes192gcm, .aes256gcm:
-            let box = try AES.GCM.seal(plaintext, using: key, nonce: AES.GCM.Nonce(data: nonce))
-            return box.ciphertext + box.tag
-        case .chacha20ietfPoly1305:
-            let box = try ChaChaPoly.seal(plaintext, using: key, nonce: ChaChaPoly.Nonce(data: nonce))
-            return box.ciphertext + box.tag
+        case .aes128gcm: return .aesGCM(keyLength: 16)
+        case .aes192gcm: return .aesGCM(keyLength: 24)
+        case .aes256gcm: return .aesGCM(keyLength: 32)
+        case .chacha20ietfPoly1305: return .chacha20poly1305
         }
     }
+}
 
-    func open(key: SymmetricKey, nonce: Data, sealed: Data) throws -> Data {
-        guard sealed.count >= tagLength else {
-            throw DialerError.transport("ss 密文长度不足")
-        }
-        let body = sealed.prefix(sealed.count - tagLength)
-        let tag = sealed.suffix(tagLength)
-        switch self {
-        case .aes128gcm, .aes192gcm, .aes256gcm:
-            let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: nonce),
-                                            ciphertext: body, tag: tag)
-            return try AES.GCM.open(box, using: key)
-        case .chacha20ietfPoly1305:
-            let box = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: nonce),
-                                               ciphertext: body, tag: tag)
-            return try ChaChaPoly.open(box, using: key)
-        }
+/// 加密安全随机字节（salt / 填充）。SystemRandomNumberGenerator 底层是
+/// arc4random_buf，本身就是 CSPRNG，省掉 SecRandom 的失败分支。
+enum SSRandom {
+    static func bytes(_ n: Int) -> Data {
+        var rng = SystemRandomNumberGenerator()
+        var out = Data(capacity: n)
+        for _ in 0..<n { out.append(UInt8.random(in: .min ... .max, using: &rng)) }
+        return out
     }
 }
 
@@ -181,12 +233,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         guard !started else { return }
         started = true
         // 客户端 salt：随机，长度等于 key 长度
-        var salt = Data(count: method.keyLength)
-        salt.withUnsafeMutableBytes { buf in
-            if let base = buf.baseAddress {
-                _ = SecRandomCopyBytes(kSecRandomDefault, buf.count, base)
-            }
-        }
+        let salt = SSRandom.bytes(method.keyLength)
         let subkey = Self.subkey(master: masterKey, salt: salt, length: method.keyLength)
         sendKey = subkey
         sendNonce = SSNonce()
@@ -195,9 +242,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         var first = salt
         do {
             let length = Data([UInt8(target.count >> 8), UInt8(target.count & 0xff)])
-            first.append(try method.seal(key: sendKey, nonce: sendNonce.next(),
+            first.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
                                          plaintext: length))
-            first.append(try method.seal(key: sendKey, nonce: sendNonce.next(),
+            first.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
                                          plaintext: Data(target)))
         } catch {
             completion(DialerError.transport("ss 首帧加密失败：\(error)"))
@@ -229,9 +276,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 let payload = Data(rest.prefix(n))
                 rest.removeFirst(n)
                 let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
-                out.append(try method.seal(key: sendKey, nonce: sendNonce.next(),
+                out.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
                                            plaintext: length))
-                out.append(try method.seal(key: sendKey, nonce: sendNonce.next(),
+                out.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
                                            plaintext: payload))
             }
         } catch {
@@ -290,7 +337,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         switch state {
         case .salt:
             let n = method.keyLength
-            readExactlyOrEOF(n) { [weak self] result in
+            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -307,8 +354,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
             }
         case .length:
-            let n = 2 + method.tagLength
-            readExactlyOrEOF(n) { [weak self] result in
+            let n = 2 + method.cipher.tagLength
+            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -322,7 +369,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                         guard let key = self.recvKey else {
                             throw DialerError.transport("ss 缺少接收密钥")
                         }
-                        let plain = try self.method.open(key: key,
+                        let plain = try self.method.cipher.open(key: key,
                                                          nonce: self.recvNonce.next(),
                                                          sealed: sealed)
                         guard plain.count == 2 else {
@@ -341,8 +388,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
             }
         case .payload(let n):
-            let sealedLen = n + method.tagLength
-            readExactlyOrEOF(sealedLen) { [weak self] result in
+            let sealedLen = n + method.cipher.tagLength
+            StreamRead.exactly(conn, sealedLen, queue: queue) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -356,7 +403,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                         guard let key = self.recvKey else {
                             throw DialerError.transport("ss 缺少接收密钥")
                         }
-                        let plain = try self.method.open(key: key,
+                        let plain = try self.method.cipher.open(key: key,
                                                          nonce: self.recvNonce.next(),
                                                          sealed: sealed)
                         self.inbound.append(plain)
@@ -392,45 +439,6 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         pendingReceive = nil
         pending?(nil, false, error)
         onFailure?(error)
-    }
-
-    /// 读满 n 字节；连接在对端 FIN 处正常结束（一字节都没读到）时返回 .none。
-    private func readExactlyOrEOF(_ n: Int,
-                                  completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
-        var buffer = Data()
-        func step() {
-            let want = n - buffer.count
-            conn.receive(minimumIncompleteLength: want, maximumLength: want) {
-                [weak self] data, _, isDone, err in
-                guard let self else { return }
-                if let err {
-                    // 对端正常关闭：帧边界上没读到任何字节就是 EOF
-                    if buffer.isEmpty && isPeerClosed(err) {
-                        completion(.success(nil))
-                    } else {
-                        completion(.failure(DialerError.transport("\(err)")))
-                    }
-                    return
-                }
-                if let data, !data.isEmpty {
-                    buffer.append(data)
-                    if buffer.count >= n {
-                        completion(.success(buffer))
-                    } else {
-                        step()
-                    }
-                } else if isDone {
-                    if buffer.isEmpty {
-                        completion(.success(nil))
-                    } else {
-                        completion(.failure(DialerError.transport("ss 帧被截断")))
-                    }
-                } else {
-                    self.queue.async { step() }
-                }
-            }
-        }
-        step()
     }
 
     // MARK: - 密钥派生

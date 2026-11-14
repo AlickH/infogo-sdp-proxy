@@ -144,6 +144,48 @@ enum ProxyTransport {
     }
 }
 
+/// 帧格式协议共用的精确读取。
+enum StreamRead {
+    /// 读满 n 字节。对端在帧边界（一字节都没读到）正常关闭时返回 `.success(nil)`；
+    /// 读到一半被截断则报错。
+    static func exactly(_ conn: NWConnection, _ n: Int, queue: DispatchQueue,
+                        completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+        guard n > 0 else { completion(.success(Data())); return }
+        var buffer = Data()
+        func step() {
+            let want = n - buffer.count
+            conn.receive(minimumIncompleteLength: want, maximumLength: want) {
+                data, _, isDone, err in
+                if let err {
+                    if buffer.isEmpty && isPeerClosed(err) {
+                        completion(.success(nil))
+                    } else {
+                        completion(.failure(DialerError.transport("\(err)")))
+                    }
+                    return
+                }
+                if let data, !data.isEmpty {
+                    buffer.append(data)
+                    if buffer.count >= n {
+                        completion(.success(buffer))
+                    } else {
+                        step()
+                    }
+                } else if isDone {
+                    if buffer.isEmpty {
+                        completion(.success(nil))
+                    } else {
+                        completion(.failure(DialerError.transport("帧被截断")))
+                    }
+                } else {
+                    queue.async { step() }
+                }
+            }
+        }
+        step()
+    }
+}
+
 /// 把一条 NWConnection 包装成 ProxyStream。
 final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection

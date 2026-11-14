@@ -296,7 +296,7 @@ struct Profile: Equatable {
                 return [
                     .init("server", "服务器"),
                     .init("port", "端口", hint: "8388"),
-                    .init("cipher", "加密方式", hint: "aes-128-gcm"),
+                    .init("cipher", "加密方式", hint: "aes-128-gcm / 2022-blake3-aes-256-gcm"),
                     .init("password", "密码", secret: true),
                     .init("udp", "支持 UDP", hint: "true / false"),
                 ]

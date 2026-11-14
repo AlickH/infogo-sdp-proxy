@@ -18,6 +18,7 @@
 | Trojan（TLS + SHA224） | `ne/Proxy/TrojanDialer.swift` | 与 sing-box 互通，27.2 MB/s |
 | AnyTLS（单流 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s |
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
+| Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305，单用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
 | 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 五个协议实过 200MB |
@@ -51,6 +52,7 @@
 | trojan | 27.2 MB/s |
 | anytls | 24.0 MB/s |
 | ss (aes-128-gcm) | 23.3 MB/s |
+| ss2022 (aes-256-gcm) | 24.8 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -85,8 +87,7 @@
 |---|---|---|---|
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
-| 2 | ss | 原生 Swift + CryptoKit | ✅（经典 AEAD；2022-* 未做，缺 BLAKE3） |
-| 2b | ss2022 | 原生 Swift（需引入 BLAKE3） | 未开始 |
+| 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户；2022 多用户 EIH 走 Go） |
 | 3 | vmess、vless（无 reality） | 原生 Swift（或 v2ray-core MIT 辅助） | 未开始 |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
 | 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
@@ -191,7 +192,7 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
 
 填充规则实现了官方默认 scheme（`stop=8`，前 8 个记录按规则补 waste 帧），服务器下发新规则时会更新；`padding-md5` 声明的是默认规则（与 anytls-go 的 md5 一致）。
 
-### 4.14 Shadowsocks 的两个易错点
+### 4.14 Shadowsocks 经典 AEAD 的两个易错点
 
 1. **首帧载荷必须是目标地址**。salt 之后的第一段明文不是用户数据，而是
    SOCKS5 格式的 `ATYP + ADDR + PORT`；漏了它服务器会报
@@ -201,10 +202,28 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
    on STREAM"）而不是 `isComplete = true`。在帧边界上（没读到半帧）应视为
    干净 EOF；帧中途出现才算截断。`isPeerClosed()` 统一处理。
 
-2022-* 需要 BLAKE3，CryptoKit 没有；plugin / obfs 是另一套封装。
-这些节点由 `ShadowsocksDialer.supports(config:)` 拒绝，继续走 Go。
+plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒绝，
+继续走 Go。
 
-### 4.15 抓协议 bug 的方法
+### 4.15 Shadowsocks 2022 的四个易错点
+
+1. **BLAKE3 的 derive_key 不是「普通 hash 当 key 的 keyed hash」**。两者 flag
+   不同（DERIVE_KEY_CONTEXT / DERIVE_KEY_MATERIAL），结果也不同。必须按
+   reference_impl 的两个阶段实现，并用官方 test_vectors.json 校验。
+2. **AES-128 的会话密钥要截到 16 字节**。BLAKE3 输出是 32 字节 XOF；
+   直接拿 32 字节去初始化 AES.GCM 会变成 AES-256，对端必然 `message
+   authentication failed`。
+3. **请求流 salt + 固定头 + 变长头必须一次 write**（SIP022 的检测防护），
+   且固定头里要写清变长头的明文长度；变长头必须带非零填充或首个载荷。
+4. **响应流的固定头同时是第一个长度块**（type=1 | 时间戳 | 请求 salt |
+   2B 长度），不是「头 + 再一个长度块」。客户端要校验时间戳 ±30s 和回显
+   的请求 salt。
+
+多用户（identity headers / EIH）没做：`decodePSK` 只接受与 key 等长的
+单用户 PSK，其它配置继续走 Go。BLAKE3 的实现与官方向量校验在
+`ne/Proxy/Blake3.swift` / `Tools/Blake3Check`。
+
+### 4.16 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -217,6 +236,8 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
 | 协议 | 参考 | 许可 | 说明 |
 |---|---|---|---|
 | Shadowsocks | `shadowsocks/go-shadowsocks2` | Apache-2.0 | 可直接用；SIP004 帧格式 |
+| Shadowsocks 2022 | [SIP022](https://github.com/shadowsocks/shadowsocks-org/blob/main/docs/doc/sip022.md) | 规范文档 | 本实现按规范写，未抄实现代码 |
+| BLAKE3 | [BLAKE3 reference](https://github.com/BLAKE3-team/BLAKE3) | CC0 / Apache-2.0 | 只读规范与测试向量 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
 | Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 完整客户端，好接 |
@@ -253,6 +274,9 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
 ```bash
 ./scripts/run-relay-bench.sh --size 128          # 下 / 上 / 半关闭
 ./scripts/run-relay-bench.sh --size 512 --direction down
+
+# BLAKE3（ss2022 的密钥派生）对官方测试向量
+swiftc -O ne/Proxy/Blake3.swift Tools/Blake3Check/main.swift -o build/blake3check && ./build/blake3check
 ```
 
 链路与线上同形：回环 TCP ⇄ `NativeRelay` ⇄ `NWConnection` ⇄ 本地 SOCKS5 ⇄ 目标。
@@ -282,7 +306,8 @@ TCP 语义：客户端读侧 EOF → 发 FIN，但**不要拆整条连接**，�
   { "type": "anytls", "listen_port": 14444, "users": [{ "password": "testpass123" }],
     "tls": { "enabled": true, "certificate_path": "/tmp/cert.pem", "key_path": "/tmp/key.pem" } },
   { "type": "socks",  "listen_port": 14446, "users": [{ "username": "u1", "password": "p1" }] },
-  { "type": "shadowsocks", "listen_port": 14447, "method": "aes-128-gcm", "password": "sspass123" }
+  { "type": "shadowsocks", "listen_port": 14447, "method": "aes-128-gcm", "password": "sspass123" },
+  { "type": "shadowsocks", "listen_port": 14450, "method": "2022-blake3-aes-256-gcm", "password": "<base64 32 字节 PSK>" }
 ]
 ```
 
@@ -305,9 +330,8 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. ss2022：先引入一个 permissive 许可的 BLAKE3 实现（CryptoKit 没有），再做
-   `2022-blake3-aes-256-gcm`，并处理多用户 PSK
-2. 阶段 3：vmess / vless（先无 REALITY；必要时用 v2ray-core 的 MIT 代码做辅助）
+1. 阶段 3：vmess / vless（先无 REALITY；必要时用 v2ray-core 的 MIT 代码做辅助）
+2. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
 3. 补 trojan 的 ws / grpc 传输（或明确长期留给 Go）
 4. AnyTLS 会话复用（连接密集时减少握手 RTT）
 5. 每完成一个协议：加进 `NativeProxyTypes` + 跑 `run-proxy-probe.sh` + 更新本文档状态表
