@@ -211,6 +211,11 @@ enum ProfileYAML {
                         // 只记录 key，条目继续收集，等真正换条目时再提交。
                         flushList()
                         currentKey = k
+                    } else if v.hasPrefix("["), v.contains("{") {
+                        // map 列表：`peers: [{public-key: x}, {public-key: y}]`
+                        // mihomo 的 wireguard 多 peer 就是这么写的。
+                        flushList()
+                        current[k] = parseFlowMapList(v)
                     } else if v.hasPrefix("[") {
                         // 行内列表 [a, b]
                         let inner = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -242,6 +247,7 @@ enum ProfileYAML {
             let type = (item["type"] as? String) ?? ""
             var fields: [String: String] = [:]
             var maps: [String: [String: String]] = [:]
+            var mapLists: [String: [[String: String]]] = [:]
             for (k, v) in item {
                 if let s = v as? String {
                     fields[k] = s
@@ -252,10 +258,19 @@ enum ProfileYAML {
                         if let ns = nv as? String { sub[nk] = ns }
                     }
                     if !sub.isEmpty { maps[k] = sub }
+                } else if let list = v as? [[String: Any]] {
+                    // map 列表（如 wireguard 的多个 peers）
+                    let sub = list.map { m -> [String: String] in
+                        var out: [String: String] = [:]
+                        for (nk, nv) in m { if let ns = nv as? String { out[nk] = ns } }
+                        return out
+                    }.filter { !$0.isEmpty }
+                    if !sub.isEmpty { mapLists[k] = sub }
                 }
             }
             profile.proxies.append(.init(name: name, type: type,
-                                         fields: fields, maps: maps))
+                                         fields: fields, maps: maps,
+                                         mapLists: mapLists))
         case "proxy-groups", "proxy_groups":
             guard let name = item["name"] as? String, !name.isEmpty else { return }
             let type = (item["type"] as? String) ?? "select"
@@ -289,6 +304,42 @@ enum ProfileYAML {
     ///
     /// 按引号外的逗号切分——名称里常含逗号与中文冒号（'剩余流量：3.11 TB'），
     /// 简单 split(",") 会切坏。
+    /// 解析行内的 map 列表：`[{a: 1}, {b: 2}]`
+    ///
+    /// 按顶层逗号切分——括号内的逗号是 map 自己的分隔符，不能切。
+    static func parseFlowMapList(_ s: String) -> [[String: Any]] {
+        var body = s.trimmingCharacters(in: .whitespaces)
+        if body.hasPrefix("[") { body.removeFirst() }
+        if body.hasSuffix("]") { body.removeLast() }
+
+        var items: [String] = []
+        var depth = 0
+        var cur = ""
+        for ch in body {
+            switch ch {
+            case "{", "[":
+                depth += 1
+                cur.append(ch)
+            case "}", "]":
+                depth -= 1
+                cur.append(ch)
+            case "," where depth == 0:
+                items.append(cur)
+                cur = ""
+            default:
+                cur.append(ch)
+            }
+        }
+        if !cur.trimmingCharacters(in: .whitespaces).isEmpty { items.append(cur) }
+
+        return items.compactMap { raw -> [String: Any]? in
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty else { return nil }
+            let m = parseFlowMap(t)
+            return m.isEmpty ? nil : m
+        }
+    }
+
     static func parseFlowMap(_ s: String) -> [String: Any] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("{") { body.removeFirst() }
@@ -352,6 +403,14 @@ enum ProfileYAML {
                 let inner = sub.sorted(by: { $0.key < $1.key })
                     .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
                 out.append("    \(k): { \(inner) }")
+            }
+            // map 列表同样用行内写法
+            for (k, list) in p.mapLists.sorted(by: { $0.key < $1.key }) {
+                let items = list.map { sub in
+                    "{ " + sub.sorted(by: { $0.key < $1.key })
+                        .map { "\($0.key): \($0.value)" }.joined(separator: ", ") + " }"
+                }.joined(separator: ", ")
+                out.append("    \(k): [\(items)]")
             }
         }
 

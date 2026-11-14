@@ -783,7 +783,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             //     WG 的 endpoint 解析结果等），存在 ne-config.json 里
             // 运行时配置优先：它是最新的真实状态，用户不该也不需要
             // 往配置文件里抄 112 条企业网段。
-            var config = Self.engineConfig(kind: kind, fields: proxy.fields)
+            var config = Self.engineConfig(kind: kind, fields: proxy.fields,
+                                           mapLists: proxy.mapLists)
             // 运行时配置按「kind 名」和「代理名」两个键找，取先命中的
             for key in [proxy.name, kind, proxy.type.lowercased()] {
                 if let runtime = cfg[key] as? [String: Any] {
@@ -827,7 +828,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 配置文件里 `allowedIPs: 10.0.0.0/24, 10.1.0.0/16` 比 YAML 列表
     /// 好写得多，而引擎要的是 `[String]`。这里按字段类型做转换，
     /// 顺带补上引擎用到的默认值。
-    private static func engineConfig(kind: String, fields: [String: String]) -> [String: Any] {
+    private static func engineConfig(kind: String, fields: [String: String],
+                                     mapLists: [String: [[String: String]]] = [:]) -> [String: Any] {
         func list(_ key: String) -> [String] {
             guard let raw = fields[key] else { return [] }
             return raw.split(separator: ",")
@@ -843,6 +845,27 @@ final class MergedProvider: NEPacketTunnelProvider {
         switch kind {
         case "wg":
             if let v = fields["privateKey"] { out["privateKey"] = v }
+            // 多 peer：`peers: [{public-key: x, endpoint: a:1, allowed-ips: ...}]`
+            // 每项字段名沿用 wg-quick 的连字符写法，和 mihomo 一致。
+            if let peers = mapLists["peers"], !peers.isEmpty {
+                out["peers"] = peers.map { p -> [String: Any] in
+                    var item: [String: Any] = [:]
+                    if let v = p["public-key"] ?? p["publicKey"] { item["publicKey"] = v }
+                    if let v = p["preshared-key"] ?? p["presharedKey"] { item["presharedKey"] = v }
+                    if let v = p["endpoint"] { item["endpoint"] = v }
+                    if let raw = p["allowed-ips"] ?? p["allowedIPs"] {
+                        item["allowedIPs"] = raw.split(separator: ",")
+                            .map { $0.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty }
+                    }
+                    if let raw = p["keepalive"] ?? p["persistent-keepalive"],
+                       let n = Int(raw.trimmingCharacters(in: .whitespaces)) {
+                        item["keepalive"] = n
+                    }
+                    return item
+                }.filter { ($0["publicKey"] as? String)?.isEmpty == false }
+            }
+            // 单 peer 的老写法继续支持（等价于只有一个 peer）
             if let v = fields["peerPublicKey"] { out["peerPublicKey"] = v }
             if let v = fields["endpoint"] { out["endpoint"] = v }
             out["allowedIPs"] = list("allowedIPs")

@@ -70,9 +70,15 @@ final class WGEngine: TunnelEngine {
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
         prepare(config: config)
         guard let privateKeyB64 = config["privateKey"] as? String,
-              let peerKeyB64 = config["peerPublicKey"] as? String,
-              let privateHex = Self.hex(fromBase64: privateKeyB64),
-              let peerHex = Self.hex(fromBase64: peerKeyB64) else {
+              let privateHex = Self.hex(fromBase64: privateKeyB64) else {
+            completion(WGEngineError.invalidConfig)
+            return
+        }
+        // 单 peer（peerPublicKey）与多 peer（peers[]）二选一
+        let peerKeyB64 = (config["peerPublicKey"] as? String) ?? ""
+        let peerHex = Self.hex(fromBase64: peerKeyB64) ?? ""
+        let peers = (config["peers"] as? [[String: Any]]) ?? []
+        guard !peerHex.isEmpty || !peers.isEmpty else {
             completion(WGEngineError.invalidConfig)
             return
         }
@@ -84,10 +90,36 @@ final class WGEngine: TunnelEngine {
         // UAPI：密钥 hex；**不能有空行**（IpcSetOperation 把空行当终止解析）；
         // endpoint 域名由 Tsbridge 的 wgResolveEndpoints 负责解析成 IP。
         var uapi = "private_key=\(privateHex)\nlisten_port=0\n"
-        uapi += "public_key=\(peerHex)\n"
-        for cidr in allowed { uapi += "allowed_ip=\(cidr)\n" }
-        if !endpoint.isEmpty { uapi += "endpoint=\(endpoint)\n" }
-        if keepalive > 0 { uapi += "persistent_keepalive_interval=\(keepalive)\n" }
+
+        // UAPI 的 peer 段：每个 peer 从 `public_key=` 开始，后跟它自己的
+        // allowed_ip / endpoint / preshared_key。引擎本身支持多 peer，
+        // 早先只拼一个是因为上层配置只暴露了一个。
+        if !peers.isEmpty {
+            for p in peers {
+                guard let pk = p["publicKey"] as? String,
+                      let hex = Self.hex(fromBase64: pk) else { continue }
+                uapi += "public_key=\(hex)\n"
+                if let psk = p["presharedKey"] as? String,
+                   let pskHex = Self.hex(fromBase64: psk) {
+                    uapi += "preshared_key=\(pskHex)\n"
+                }
+                let ips = (p["allowedIPs"] as? [String]) ?? []
+                for cidr in ips.isEmpty ? allowed : ips {
+                    uapi += "allowed_ip=\(cidr)\n"
+                }
+                if let ep = p["endpoint"] as? String, !ep.isEmpty {
+                    uapi += "endpoint=\(ep)\n"
+                }
+                if let ka = p["keepalive"] as? Int, ka > 0 {
+                    uapi += "persistent_keepalive_interval=\(ka)\n"
+                }
+            }
+        } else {
+            uapi += "public_key=\(peerHex)\n"
+            for cidr in allowed { uapi += "allowed_ip=\(cidr)\n" }
+            if !endpoint.isEmpty { uapi += "endpoint=\(endpoint)\n" }
+            if keepalive > 0 { uapi += "persistent_keepalive_interval=\(keepalive)\n" }
+        }
 
         var startErr: NSError?
         guard TsbridgeWgStartOn(handle, uapi, &startErr) else {

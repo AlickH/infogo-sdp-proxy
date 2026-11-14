@@ -65,6 +65,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             ProfileCatalog.activate(idx.activeID)
             apply(raw: s)
             maybeAutoRefreshSubscription()
+            logLoadDiagnostics()
             return
         }
         // 当前 id 没有内容文件（比如刚建的订阅配置）：照常读生效文件
@@ -97,15 +98,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 内容文件可能还不存在（刚建的订阅），走哪条路径都要触发。
         maybeAutoRefreshSubscription()
 
-        // 诊断：把这个结果写进容器日志，方便确认 load 到底跑没跑
-        if let url = SharedStore.fileURL("profile-debug.log") {
-            let msg = "load: loaded=\(loaded) proxies=\(profile.proxies.count) rules=\(profile.rules.count) containerPath=\(Self.containerPath) userVisible=\(Self.userVisibleURL?.path ?? "nil")\n"
-            if let h = try? FileHandle(forWritingTo: url) {
-                h.seekToEndOfFile(); h.write(Data(msg.utf8)); try? h.close()
-            } else {
-                try? msg.write(to: url, atomically: true, encoding: .utf8)
-            }
-        }
+        logLoadDiagnostics()
     }
 
     /// 合并后的档案：profile.yaml 的代理字段 + 运行时配置里实际生效的值。
@@ -124,6 +117,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 供页面在订阅更新后主动重算
     func rebuildEffectivePublic() { rebuildEffective() }
+
+    /// 诊断：把解析结果写进容器日志，方便确认 load 到底跑没跑
+    private func logLoadDiagnostics() {
+        guard let url = SharedStore.fileURL("profile-debug.log") else { return }
+        let msg = "load: proxies=\(profile.proxies.count) rules=\(profile.rules.count)\n"
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(Data(msg.utf8)); try? h.close()
+        } else {
+            try? msg.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
 
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
     private func apply(raw: String) {

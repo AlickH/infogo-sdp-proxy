@@ -181,6 +181,13 @@ struct Profile: Equatable {
         /// 塞不进 [String: String]。带 reality 的 VLESS 节点全靠它，
         /// 丢了就注册失败——实测 163 个节点里有 60 个因此失败。
         var maps: [String: [String: String]] = [:]
+        /// 由若干 map 组成的列表，如 WireGuard 的多个 peer：
+        ///
+        ///     peers: [{ public-key: x, endpoint: a:1 }, { public-key: y, ... }]
+        ///
+        /// 用行内流式写法：块式（每项单独几行）在手写解析器里要再开一层
+        /// 缩进状态，风险高；流式写法 mihomo 同样能解析。
+        var mapLists: [String: [[String: String]]] = [:]
         var id: String { name }
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
