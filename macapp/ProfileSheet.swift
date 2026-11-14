@@ -50,9 +50,14 @@ struct ProfileSheet: View {
                         .disabled(fetching)
                     }
                 }
-                .background(SnapshotMode.on
-                            ? AnyShapeStyle(Color(nsColor: .windowBackgroundColor))
-                            : AnyShapeStyle(.ultraThinMaterial))
+                .background {
+                    if SnapshotMode.on {
+                        // 出图模式：材质由窗口服务器合成，进程内渲染拿不到
+                        Color(nsColor: .windowBackgroundColor)
+                    } else {
+                        VisualEffectBackground(material: .headerView)
+                    }
+                }
 
                 if !problems.isEmpty {
                     HStack(spacing: 4) {
@@ -63,7 +68,10 @@ struct ProfileSheet: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 16).padding(.vertical, 4)
-                    .background(.ultraThinMaterial)
+                    .background {
+                        if SnapshotMode.on { Color(nsColor: .windowBackgroundColor) }
+                        else { VisualEffectBackground(material: .headerView) }
+                    }
                 }
                 Spacer(minLength: 0)
             }

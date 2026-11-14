@@ -1044,6 +1044,31 @@ struct TSEditSheet: View {
 }
 
 
+/// 系统材质背景。
+///
+/// `NSVisualEffectView` 是 AppKit 里工具栏/标题栏用的那个材质组件。
+/// SwiftUI 的 `.ultraThinMaterial` 在 sheet 里背后是白底，模糊出来还是白，
+/// 看起来就是实色；`.withinWindow` 模糊的是**同窗口内它背后的内容**，
+/// 所以内容滑到标题栏下面时才会真的被模糊——这才是要的遮罩效果。
+struct VisualEffectBackground: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .headerView
+    var blending: NSVisualEffectView.BlendingMode = .withinWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material
+        v.blendingMode = blending
+        v.state = .active
+        return v
+    }
+
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {
+        v.material = material
+        v.blendingMode = blending
+        v.state = .active
+    }
+}
+
 /// 面板顶栏：✕ / 标题 / ✓。规则、节点、配置等面板共用，保证形制一致。
 @ViewBuilder
 // MARK: - Sheet 标题栏规范
