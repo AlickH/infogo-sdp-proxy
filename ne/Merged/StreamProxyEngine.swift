@@ -156,6 +156,12 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
         proxyHandle = handle
+        // Go 侧的代理日志在 NE 环境里看不到，交给它诊断文件的路径
+        // 必须用 Diag 自己的路径：它写的是容器根目录下的 sdpne.log，
+        // SharedStore.fileURL 指向 data/ 子目录，日志会落到没人看的地方。
+        if let path = Diag.path {
+            TsbridgeSetLogPath(path)
+        }
         let detected = TsbridgeProxyType(handle)
         Diag.log("proxy", "\(name) 已创建 type=\(detected) handle=\(handle)")
 
@@ -396,37 +402,13 @@ final class StreamProxyEngine: TunnelEngine {
 
         _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
 
-        //  双向搬运
+        //  双向搬运交给 Go。
         //
-        //  上行读到 EOF（客户端关闭）时必须关掉上游，否则下行会一直阻塞在
-        //  读上，整个连接挂到超时才释放。
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            defer { group.leave() }
-            var buf = [UInt8](repeating: 0, count: 16384)
-            while true {
-                let n = recv(client, &buf, buf.count, 0)
-                guard n > 0 else { break }
-                if TsbridgeConnWrite(connHandle, Data(buf[0..<n])) < 0 { break }
-            }
-            TsbridgeConnClose(connHandle)
-        }
-        group.enter()
-        DispatchQueue.global().async {
-            defer { group.leave() }
-            while true {
-                // 阻塞读：有数据或连接关闭时才返回
-                guard let data = TsbridgeConnRead(connHandle, 16384), !data.isEmpty else {
-                    return
-                }
-                let ok = data.withUnsafeBytes { raw -> Bool in
-                    send(client, raw.baseAddress, data.count, 0) > 0
-                }
-                if !ok { return }
-            }
-        }
-        _ = group.wait(timeout: .now() + 300)
+        //  这里不能自己起两个 DispatchQueue 做阻塞拷贝：每条连接占 2~3 个
+        //  线程，而全局队列的线程数有上限。一个页面同时开十几条连接就会
+        //  耗尽线程池，后续连接全部卡住——实测表现为大站超时、小站正常。
+        //  Go 的 goroutine 只要几 KB，同一链路承载上千连接没有压力。
+        TsbridgeProxyRelay(connHandle, client)
     }
 }
 

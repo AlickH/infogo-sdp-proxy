@@ -16,9 +16,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net"
+	"os"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/metacubex/mihomo/adapter"
@@ -108,8 +112,12 @@ func ProxyDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	if timeout <= 0 {
 		timeout = 5000 * time.Millisecond
 	}
-	// ctx 活到连接关闭为止，不在 Dial 返回后取消（见 connCancel 的说明）。
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// ctx 活到连接关闭为止，且**不带 deadline**。
+	//
+	// 之前用 WithTimeout：即使持有了 cancel，deadline 一到 mihomo 仍会把
+	// 连接关掉——超过 8 秒的连接（大文件、长连接）会在中途被斩断。
+	// 拨号本身的时间由下面的独立超时控制。
+	ctx, cancel := context.WithCancel(context.Background())
 
 	meta := &C.Metadata{
 		NetWork: C.TCP,
@@ -218,3 +226,113 @@ func ProxyTest(handle int32, host string, port int32, timeoutMS int32) int64 {
 
 // SuppressUnused 避免 strconv 在裁剪时被判定为未使用
 var _ = strconv.Itoa
+
+
+// ProxyRelay 在 Go 侧完成客户端与该连接之间的双向搬运，阻塞到两个方向都结束。
+//
+// **为什么放在 Go 而不是 Swift**：Swift 侧用 DispatchQueue + 阻塞 recv 时，
+// 每条连接要占 2~3 个线程（上行、下行、外层），而全局队列的线程数是有上限的。
+// 一个页面同时开十几条连接就会把线程池耗光，后续连接全部卡住——实测表现为
+// 大站（apple/baidu）超时、小站（ipinfo/example）正常。
+//
+// goroutine 的代价是几 KB，同一条链路承载上千连接没有压力，所以把搬运
+// 交给 Go，Swift 只负责 SOCKS 握手与拨号。
+//
+// 所有权：clientFD 仍由调用方（Swift）关闭；这里 dup 一份自己用，
+// 避免两边都关同一个 fd。
+func ProxyRelay(connHandle int32, clientFD int32) {
+	connMu.Lock()
+	upstream := conns[connHandle]
+	connMu.Unlock()
+	if upstream == nil {
+		plogf("relay 上游句柄 %d 不存在", connHandle)
+		return
+	}
+
+	dupFD, err := syscall.Dup(int(clientFD))
+	if err != nil {
+		plogf("relay dup 失败 fd=%d err=%v", clientFD, err)
+		return
+	}
+	f := os.NewFile(uintptr(dupFD), "socks-client")
+	client, err := net.FileConn(f)
+	_ = f.Close() // FileConn 会再 dup 一次，这里的副本用完就关
+	if err != nil {
+		plogf("relay FileConn 失败 err=%v", err)
+		return
+	}
+	defer client.Close()
+
+	done := make(chan struct{}, 2)
+
+	// 客户端 → 上游
+	go func() {
+		n, err := io.Copy(upstream, client)
+		if err != nil {
+			plogf("relay 上行为止 %d 字节 err=%v", n, err)
+		}
+		// 客户端方向结束：关闭上游写侧，让对端感知 EOF
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = upstream.Close()
+		}
+		done <- struct{}{}
+	}()
+
+	// 上游 → 客户端
+	go func() {
+		n, err := io.Copy(client, upstream)
+		if err != nil {
+			plogf("relay 下行为止 %d 字节 err=%v", n, err)
+		}
+		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = client.Close()
+		}
+		done <- struct{}{}
+	}()
+
+	<-done
+	<-done
+}
+
+// 日志文件：Go 侧的日志在 NE 环境里看不到（stderr 不进扩展的诊断文件），
+// 排查代理问题时完全瞎眼。这里开一个文件句柄，供代理相关代码直接写。
+var (
+	logMu   sync.Mutex
+	logFile *os.File
+)
+
+// SetLogPath 指定写日志的文件。重复调用会切换文件。
+func SetLogPath(path string) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	if logFile != nil {
+		_ = logFile.Close()
+		logFile = nil
+	}
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	logFile = f
+}
+
+// plogf 写一行代理日志。没有配置路径时退到标准 log（开发时可见）。
+func plogf(format string, args ...any) {
+	line := fmt.Sprintf("%s [proxy] %s\n",
+		time.Now().UTC().Format("2006-01-02T15:04:05Z"), fmt.Sprintf(format, args...))
+
+	logMu.Lock()
+	defer logMu.Unlock()
+	if logFile != nil {
+		_, _ = logFile.WriteString(line)
+		return
+	}
+	log.Print(line)
+}
