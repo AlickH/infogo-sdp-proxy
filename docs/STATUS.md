@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `e8664f2`（`feat(proxy): gRPC 传输层，trojan / vless / vmess 支持 network=grpc`）。
+> 截至提交 `7649847`（`feat(proxy): AnyTLS 会话复用（一条 TLS 多流 + 空闲回收）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `e8664f2` |
+| 最新提交 | `7649847` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `7649847` | AnyTLS 会话复用（一条 TLS 多流、空闲 60s 回收） |
 | `e8664f2` | gRPC 传输层（HTTP/2 + protobuf Hunk）；三个协议支持 `network: grpc` |
 | `5ff307e` | SS2022 多用户（SIP023 EIH）+ 共享 AES-ECB |
 | `a5c04a8` | WebSocket 传输层；trojan/vless/vmess 支持 `network: ws` |
@@ -90,6 +91,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ws 传输 | vmess / vless / trojan 的 ws 与 wss 全部打通；错误 path 明确报 404；200MB：vless wss 27.2、trojan wss 20.4、vmess wss 19.4 MB/s |
 | ss2022 多用户 | `iPSK:uPSK1` / `iPSK:uPSK2` 均通过；只给 uPSK 或反序被拒绝；单用户回归通过 |
 | gRPC 传输 | vmess / vless / trojan 的 gRPC（明文 + TLS、自定义 service）全部通过；200MB：vless 18.9、vmess 18.6、trojan 18.2 MB/s |
+| AnyTLS 复用 | 同一会话连续 4 次连接：首条 73ms、后续 0.1–2ms；服务端 1 TLS + 4 流；6 条并发全部成功 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（9 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
@@ -144,21 +146,19 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
 | 2 | vless 的 `flow: xtls-rprx-vision` 与 REALITY 没有原生实现（走 Go） | 🟡 已决策留 Go |
 | 3 | vmess 的 `alterId > 0`（旧头）与 `aes-128-cfb`（旧加密）未实现（走 Go） | 🟡 |
-| 4 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
-| 5 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
-| 6 | TUIC 可原生但尚未实现（NWProtocolQUIC，工作量与 0-RTT/UDP relay 细节待评估） | 🟡 暂缓 |
-| 8 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 9 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
-| 10 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
+| 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
+| 5 | TUIC 可原生但尚未实现（NWProtocolQUIC，工作量与 0-RTT/UDP relay 细节待评估） | 🟡 暂缓 |
+| 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
+| 7 | 长尾协议（snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
+| 8 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
 
 ## 八、下一步
 
-1. AnyTLS 会话复用（性能项）
-2. TUIC 原生（NWProtocolQUIC，可做但工作量大）
-3. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-4. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
+1. TUIC 原生（NWProtocolQUIC，可做但工作量大）
+2. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+3. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
    HY2 / REALITY / TUIC / 长尾协议，违反「协议不精简」。届时重跑许可审计。
 
 ---
