@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `a04a2ad`（`build: 用最新代码重建 lite/full Release；更新发行说明`）。
+> 截至提交 `8c3f637`（`feat(tuic): v5 UDP native datagram + 自检脚本`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `a04a2ad` |
+| 最新提交 | `8c3f637` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -50,7 +50,7 @@
 | 提交 | 内容 |
 |---|---|
 | `a04a2ad` | lite/full Release 最新重建（含 EasyTier UDP/Snell v6） |
-| `TBD` | TUIC v5 UDP native datagram（代码 + 自检脚本；QUIC 待 Surge off 验证） |
+| `8c3f637` | TUIC v5 UDP native datagram（代码 + 自检；QUIC 待 Surge off 验证） |
 | `b71c928` | EasyTier 真实 UDP 修复（isComplete）双向会话/包 8/8 |
 | `70df9b1` | Snell v6 unshaped（v4 记录层，padding=0）；HTTP 200 PASS |
 | `c338f38` | RouteTable/IPPrefix 自检 23 项（最长前缀/IHL 端口/stream policy） |
