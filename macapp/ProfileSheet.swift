@@ -12,19 +12,16 @@ struct ProfileSheet: View {
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var tab = Tab.structured
-    /// 编辑用的副本：**只含配置文件的原始字段**，不含运行时值。
-    /// 保存时直接序列化它——不需要再和什么对比。
-    @State private var draft = Profile()
-    /// 显示用的合并视图：字段值可能来自运行时（endpoint、密钥等）。
-    /// 只读，用于告诉用户「实际生效的是什么」。
-    @State private var merged = Profile()
+    @State private var tab = Tab.subscription
     @State private var rawText = ""
     @State private var problems: [String] = []
 
+    /// 两个 tab 都是 YAML 源文件样式：
+    /// - 订阅配置：配置文件原文，可编辑
+    /// - 最终配置：叠加订阅节点与本地追加后的结果，只读
     private enum Tab: String, CaseIterable {
-        case structured = "表单"
-        case raw = "YAML"
+        case subscription = "订阅配置"
+        case effective = "最终配置"
     }
 
     var body: some View {
@@ -42,20 +39,17 @@ struct ProfileSheet: View {
                 problemsBanner
             }
 
-            if tab == .structured {
-                structuredView
-            } else {
-                rawView
+            switch tab {
+            case .subscription:
+                // 可编辑：它就是配置文件本身
+                sourceEditor
+            case .effective:
+                // 只读：订阅展开 + 本地追加之后的最终结果
+                effectiveView
             }
         }
         .frame(width: 620, height: 620)
         .onAppear {
-            // draft 只放配置文件里的内容；merged 负责展示实际生效值。
-            // 混在一起的后果很实际：运行时注入的 privateKey 在保存时
-            // 会被当成「用户新填的字段」写进配置文件，把服务端下发的
-            // 值固化下来，之后轮换密钥就失效了。
-            draft = store.profile
-            merged = store.mergedProfile()
             rawText = store.text
             problems = store.validate(rawText)
         }
@@ -106,138 +100,10 @@ struct ProfileSheet: View {
         .padding(.horizontal, 16).padding(.bottom, 8)
     }
 
-    // MARK: - 结构化
-
-    private var structuredView: some View {
-        Form {
-            Section {
-                ForEach($draft.proxies) { $proxy in
-                    proxyCard($proxy)
-                }
-                // 新增入口。类型按协议族分组，与 Profile.Proxy.typeGroups
-                // 一致；那里也是 MergedProvider.engineKind 的展示镜像。
-                Menu {
-                    ForEach(Profile.Proxy.typeGroups, id: \.0) { group in
-                        Section(group.0) {
-                            ForEach(group.1, id: \.0) { item in
-                                Button(item.1) { addProxy(type: item.0, label: item.1) }
-                            }
-                        }
-                    }
-                } label: {
-                    Label("添加代理", systemImage: "plus")
-                }
-            } header: {
-                Text("代理")
-            } footer: {
-                Text("每个代理对应一个出口。规则里用名字引用。")
-                    .foregroundStyle(.secondary)
-            }
-
-            Section {
-                ForEach(Array(draft.rules.enumerated()), id: \.offset) { idx, rule in
-                    HStack(spacing: 8) {
-                        Text("\(idx + 1).")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .frame(width: 20, alignment: .trailing)
-                        TextField("", text: Binding(
-                            get: { rule },
-                            set: { draft.rules[idx] = $0 }
-                        ))
-                        .font(.system(size: 11, design: .monospaced))
-                        .textFieldStyle(.plain)
-                        Button {
-                            draft.rules.remove(at: idx)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                }
-                Button {
-                    draft.rules.insert("DOMAIN-SUFFIX,example.com,DIRECT", at: 0)
-                } label: {
-                    Label("添加规则", systemImage: "plus")
-                }
-            } header: {
-                Text("规则")
-            } footer: {
-                Text("按顺序匹配，首条命中。格式：TYPE,值,策略。MATCH 是兜底。")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
-    }
-
-    /// 新增一个代理。名字自动取成不重复的，用户改字段即可。
-    private func addProxy(type: String, label: String) {
-        var base = label
-        var n = 1
-        while draft.proxies.contains(where: { $0.name == base }) {
-            n += 1
-            base = "\(label) \(n)"
-        }
-        // 预填常用默认值，减少手工输入。端口按协议给常见值。
-        var fields: [String: String] = [:]
-        switch type {
-        case "socks5", "socks5-tls": fields["port"] = "1080"
-        case "http":                 fields["port"] = "8080"
-        case "https", "trojan", "vmess", "vless", "tuic",
-             "hysteria", "hysteria2", "anytls", "masque": fields["port"] = "443"
-        case "ss", "shadowsocks":    fields["port"] = "8388"
-        case "ssh":                  fields["port"] = "22"
-        default:                     break
-        }
-        draft.proxies.append(Profile.Proxy(name: base, type: type, fields: fields))
-    }
-
-    private func proxyCard(_ proxy: Binding<Profile.Proxy>) -> some View {
-        let schema = Profile.Proxy.schema(for: proxy.wrappedValue.type)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(proxy.wrappedValue.name)
-                    .font(.system(size: 12, weight: .medium))
-                Text(proxy.wrappedValue.type)
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Color.secondary.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                Spacer()
-                Button {
-                    draft.proxies.removeAll { $0.id == proxy.wrappedValue.id }
-                } label: {
-                    Image(systemName: "minus.circle")
-                }
-                .buttonStyle(.borderless)
-                .help("删除这个代理")
-            }
-            ForEach(schema) { field in
-                let runtimeValue = merged.proxies
-                    .first { $0.name == proxy.wrappedValue.name }?
-                    .fields[field.key] ?? ""
-                HStack(spacing: 8) {
-                    Text(field.label)
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                        .frame(width: 72, alignment: .leading)
-                    // 显示：用户填过就用用户的，否则显示运行时值（灰字提示）。
-                    // 编辑：写入 draft，只有用户真的改了才会进配置文件。
-                    TextField(runtimeValue.isEmpty ? field.hint : runtimeValue,
-                              text: Binding(
-                        get: { proxy.wrappedValue.fields[field.key] ?? "" },
-                        set: { proxy.wrappedValue.fields[field.key] = $0 }
-                    ))
-                    .font(.system(size: 11, design: .monospaced))
-                    .textFieldStyle(.roundedBorder)
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
     // MARK: - YAML
 
-    private var rawView: some View {
+    /// 订阅配置：可编辑的源文件
+    private var sourceEditor: some View {
         TextEditor(text: $rawText)
             .font(.system(size: 11, design: .monospaced))
             .scrollContentBackground(.hidden)
@@ -246,19 +112,27 @@ struct ProfileSheet: View {
             .onChange(of: rawText) { _, _ in problems = store.validate(rawText) }
     }
 
+    /// 最终配置：订阅展开 + 本地追加后的结果，只读。
+    /// 直接给 YAML 文本——用户想看的是「最终生效的配置长什么样」，
+    /// 而不是再一层结构化渲染。
+    private var effectiveView: some View {
+        ScrollView {
+            Text(ProfileYAML.serialize(store.effective))
+                .font(.system(size: 11, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .padding(.horizontal, 16)
+    }
+
     // MARK: - 保存
 
     private func save() {
-        let text: String
-        if tab == .structured {
-            // draft 从一开始就只含配置文件的内容，直接序列化即可。
-            // 不再需要「与原始值对比」——那个做法无法区分「原本没有这个
-            // 字段」和「用户新填了它」，会把运行时注入的值一并写进文件。
-            text = ProfileYAML.serialize(draft)
-        } else {
-            text = rawText
-        }
-        store.replace(text: text)
+        // 「最终配置」是只读的派生结果，不回写
+        guard tab == .subscription else { dismiss(); return }
+        guard store.replace(text: rawText) else { return }
         model.applyProfileChange()
         dismiss()
     }
