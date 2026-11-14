@@ -25,7 +25,9 @@ final class Navigation: ObservableObject {
 struct ProfileListView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @EnvironmentObject private var nav: Navigation
+    /// 显式传入：`navigationDestination` 里拿不到外层挂的
+    /// EnvironmentObject（实测会崩在 `EnvironmentObject.error()`）
+    @ObservedObject var nav: Navigation
 
     @State private var renaming: String?
     @State private var renameText = ""

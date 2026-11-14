@@ -142,7 +142,7 @@ struct MainWindowView: View {
             .navigationDestination(for: ProfileRoute.self) { route in
                 switch route {
                 case .list:
-                    ProfileListView(model: model)
+                    ProfileListView(model: model, nav: nav)
                 case .editor(let id):
                     ProfileEditorPage(entryID: id, model: model)
                 }
@@ -171,7 +171,6 @@ struct MainWindowView: View {
                 )
             }
             }
-            .environmentObject(nav)
         }
         .frame(minWidth: 760, minHeight: 560)
     }
@@ -253,7 +252,7 @@ struct MainWindowView: View {
         case .logs: EmptyView()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)
-        case .settings: SettingsPane(model: model)
+        case .settings: SettingsPane(model: model, nav: nav)
         }
     }
 }

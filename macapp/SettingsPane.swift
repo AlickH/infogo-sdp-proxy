@@ -8,7 +8,7 @@ import AppKit
 struct SettingsPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
-    @EnvironmentObject private var nav: Navigation
+    @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
 
     var body: some View {
