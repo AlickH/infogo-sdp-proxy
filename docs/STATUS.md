@@ -125,6 +125,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
 | HY2 UDP 桥 | `Hy2UDPNew/Send/Read/Close`（官方 `HyUDPConn`）；本机 HY2 + UDP echo 实测 `pong:hello-udp` |
 | HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `Hy2UDPFlow`（每 flow 一个 `HyUDPConn`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9；SDPNE/SDP 构建通过 |
+| HY2 UDP Swift E2E | `Tools/Hy2UDPEndToEndTest.swift`：本机 hysteria + UDP echo，Swift → HyUDPConn → echo，回复 `pong:hello-e2e`，5-tuple/校验和正确（PASS） |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |

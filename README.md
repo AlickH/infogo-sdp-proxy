@@ -353,6 +353,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `tsbridge/hy2.go` | Hysteria2 原生 Go 桥：官方 `apernet/hysteria`（MIT）的 QUIC 客户端，支持 auth / Salamander / TCP / UDP（QUIC datagram）；`Hy2New / Hy2Dial / Hy2Test / Hy2UDPNew / Hy2UDPSend / Hy2UDPRead / Hy2UDPClose` |
 | `ne/Merged/Hy2UDPFlow.swift`、`ne/Merged/GoHy2UDPTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
 | `Tools/Hy2UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
+| `Tools/Hy2UDPEndToEndTest.swift` | HY2 UDP Swift 端到端自检：官方本地 hysteria + UDP echo，走 Go 桥的 `HyUDPConn`（需本地服务端） |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
 | `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；不链接 LGPL 的 Rust/Go EasyTier |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
