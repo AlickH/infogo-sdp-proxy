@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `85282eb`（`feat(hy2): engine 的 UDP 数据面（5-tuple → HyUDPConn + 回注）`）。
+> 截至提交 `8cc16ee`（`test(hy2): Swift → HyUDPConn → UDP echo 的端到端自检`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `85282eb` |
+| 最新提交 | `8cc16ee` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `8cc16ee` | HY2 UDP Swift 端到端自检（Go 桥 + flow + UDP echo） |
 | `85282eb` | HY2 engine UDP：5-tuple → HyUDPConn、响应回注、60s 清扫 |
 | `cb71f40` | HY2 UDP 桥（QUIC datagram）+ 本机 echo 验证 |
 | `cb79569` | 原生延迟探测运行时自检（本地 SOCKS5，实测 9.7ms） |
