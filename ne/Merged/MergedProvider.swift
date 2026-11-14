@@ -160,7 +160,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
             self.publishState()
+            // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
+            // 否则这一轮重建用的是上一轮的健康结论。
             for e in self.engines { e.logStatus("periodic") }
+            self.refreshRuleTable()
         }
         diagTimer?.resume()
 
@@ -467,6 +470,63 @@ final class MergedProvider: NEPacketTunnelProvider {
             return Profile()
         }
         return ProfileYAML.parse(text)
+    }
+
+    /// 重建规则表，让策略组的选择跟随引擎健康状态变化。
+    ///
+    /// 规则表原本是启动时构建的静态快照：fallback 组在那一刻选定成员，
+    /// 之后某个成员挂了也不会切换——「故障切换」名不副实。
+    ///
+    /// 重建代价很低（规则百来条，RULE-SET 有缓存不会重复下载），
+    /// 2 秒一次对 CPU 毫无压力。只在结论**确实变了**时才替换，
+    /// 避免无谓的锁竞争。
+    private func refreshRuleTable() {
+        guard let d = dispatcher else { return }
+        let profile = Self.loadProfile()
+        let engineList = engines
+        guard !engineList.isEmpty else { return }
+
+        var byName: [String: TunnelEngine] = [:]
+        for e in engineList { byName[e.name.lowercased()] = e }
+        var groups: [String: Profile.ProxyGroup] = [:]
+        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+        // 组选择随配置下发（ne-config.json 的 selections 字段）
+        let selections = (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:]
+
+        func resolve(_ policy: String) -> Outbound? {
+            let name = policy.trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "direct" { return .direct }
+            if name == "reject" { return .reject }
+            if let e = byName[name] { return .tunnel(e) }
+            if let g = groups[name] {
+                if g.type.lowercased() == "select",
+                   let picked = selections[g.name.lowercased()],
+                   let e = byName[picked.lowercased()] {
+                    return .tunnel(e)
+                }
+                if g.type.lowercased() == "fallback" {
+                    for member in g.proxies {
+                        guard let e = byName[member.lowercased()] else { continue }
+                        if e.health() != false { return .tunnel(e) }
+                    }
+                    return nil
+                }
+                for member in g.proxies {
+                    if let e = byName[member.lowercased()] { return .tunnel(e) }
+                }
+            }
+            return nil
+        }
+
+        guard let rebuilt = RuleEngine.build(ruleLines: profile.rules, engines: engineList,
+                                             providers: profile.ruleProviders,
+                                             resolvePolicy: resolve) else { return }
+        // 与当前生效的规则表比较，变了才替换
+        let signature = rebuilt.signature()
+        if signature != d.currentRuleSignature() {
+            Diag.log("rule", "规则表更新（组选择变化）")
+            d.setRuleEngine(rebuilt)
+        }
     }
 
     /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。

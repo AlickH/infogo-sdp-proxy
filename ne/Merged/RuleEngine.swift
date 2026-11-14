@@ -128,6 +128,15 @@ final class RuleEngine {
 
     var hasFinal: Bool { finalRule != nil }
 
+    /// 规则表的稳定指纹：用于判断重建结果是否与当前生效的一致。
+    /// 只取「规则内容 → 出站」的映射，命中计数不参与。
+    func signature() -> String {
+        var parts: [String] = []
+        for r in rules { parts.append("\(r.source)=>\(r.outbound.displayName)") }
+        if let f = finalRule { parts.append("FINAL=>\(f.outbound.displayName)") }
+        return parts.joined(separator: "|")
+    }
+
     /// 统计用：只在采样时加锁，避免热路径上付出同步代价。
     private var hitCounter = 0
     private func noteHit(_ index: Int) {

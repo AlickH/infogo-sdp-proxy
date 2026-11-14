@@ -94,6 +94,11 @@ final class PacketDispatcher {
         return RouteTable(entries: entries)
     }
 
+    /// 当前规则表的指纹，供判断重建结果是否真的变了
+    func currentRuleSignature() -> String? {
+        lock.withLock { ruleEngine?.signature() }
+    }
+
     /// 用户规则：规则的匹配结果（DIRECT / REJECT / 指定隧道）覆盖在
     /// 引擎自带路由之上。由 MergedProvider 在启动/热更新时注入。
     func setRuleEngine(_ engine: RuleEngine?) {

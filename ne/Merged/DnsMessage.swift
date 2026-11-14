@@ -144,6 +144,18 @@ enum DnsMessage {
         return Data(out)
     }
 
+    /// 构造一个 A 查询报文
+    static func buildQuery(_ domain: String) -> Data {
+        var d = Data([0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00])
+        for label in domain.split(separator: ".") {
+            d.append(UInt8(label.count))
+            d.append(contentsOf: Array(label.utf8))
+        }
+        d.append(0)
+        d.append(contentsOf: [0x00,0x01, 0x00,0x01])
+        return d
+    }
+
     // MARK: - 工具
 
     /// 读取（可能带压缩指针的）域名。

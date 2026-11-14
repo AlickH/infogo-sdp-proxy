@@ -275,6 +275,46 @@ final class DnsProxy {
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
+    /// 探测哪些上游当前可用。
+    ///
+    /// 背景：Tailscale 的 MagicDNS（100.100.100.100）只在 TS 隧道连通时
+    /// 可用。TS 没启用时它是个黑洞——并发查询虽不会被它拖住，但它每次
+    /// 都占用一个 socket 和 2 秒超时，白白消耗资源。
+    ///
+    /// 结果缓存 60 秒，避免每次查询都探测。
+    private var usableUpstreams: [String]?
+    private var upstreamsCheckedAt: Date?
+
+    private func activeUpstreams() -> [String] {
+        if let cached = usableUpstreams, let at = upstreamsCheckedAt,
+           Date().timeIntervalSince(at) < 60 {
+            return cached.isEmpty ? upstreams : cached
+        }
+        var good: [String] = []
+        for server in upstreams {
+            // 用一次轻量查询探测（1 秒超时即可，不必等满）
+            if let probe = Self.ask(server: server, query: Self.probeQuery(), timeout: 1) {
+                _ = probe
+                good.append(server)
+            }
+        }
+        usableUpstreams = good
+        upstreamsCheckedAt = Date()
+        if good.isEmpty {
+            Diag.log("dns", "上游全部不可达，暂用原列表")
+            return upstreams
+        }
+        if good.count != upstreams.count {
+            Diag.log("dns", "可用上游: \(good.joined(separator: ","))")
+        }
+        return good
+    }
+
+    /// 探测用查询报文：查一个必定存在的域名
+    private static func probeQuery() -> Data {
+        DnsMessage.buildQuery("www.apple.com")
+    }
+
     /// 向上游发查询，**完全异步**。
     ///
     /// 上一版用 DispatchGroup.wait 在串行队列里阻塞等结果——队列被占住，
@@ -285,7 +325,7 @@ final class DnsProxy {
     /// 用过的令牌保证只回调一次。
     private func queryUpstream(_ query: Data, domain: String,
                                completion: @escaping (Data?) -> Void) {
-        let targets = upstreams
+        let targets = activeUpstreams()
         guard !targets.isEmpty else { completion(nil); return }
 
         let once = Once()
@@ -305,7 +345,7 @@ final class DnsProxy {
     }
 
     /// 向单个上游发一次查询（同步、带 socket 超时）。
-    private static func ask(server: String, query: Data) -> Data? {
+    private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
@@ -315,7 +355,7 @@ final class DnsProxy {
         addr.sin_port = in_port_t(53).bigEndian
         guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
 
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let sent = withUnsafePointer(to: &addr) { p in
