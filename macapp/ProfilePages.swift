@@ -44,7 +44,7 @@ struct ProfileListView: View {
                     row(e)
                 }
             } footer: {
-                Text("单击切换为当前配置。右键更多操作。")
+                Text("点击左侧圆点切换为当前配置；点击其它位置进入编辑。右键更多操作。")
             }
         }
         .formStyle(.grouped)
@@ -72,41 +72,53 @@ struct ProfileListView: View {
         .sheet(isPresented: $showSubscribe) { subscribeSheet }
     }
 
+    /// 一行两个可点区域，职责分开：
+    ///   左侧勾  → 切换为当前配置（不改导航）
+    ///   其它位置 → 进入编辑页
+    /// 合成一个按钮的话，一次点击既切换又跳转，用户分不清自己触发了哪个。
     private func row(_ e: ProfileEntry) -> some View {
-        Button {
-            if store.switchTo(e.id) { model.applyProfileChange() }
-            nav.push(.editor(e.id))
-        } label: {
-            HStack(spacing: 10) {
+        HStack(spacing: 10) {
+            Button {
+                if store.switchTo(e.id) { model.applyProfileChange() }
+            } label: {
                 Image(systemName: e.id == store.activeID
                       ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(e.id == store.activeID ? Color.accentColor : .secondary)
                     .frame(width: 18)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(e.name).font(.system(size: 12))
-                    Text(subtitle(e))
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if e.mode == .subscription {
-                    Text("订阅").font(.system(size: 9))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                    .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
-            .padding(.vertical, 2)
+            .buttonStyle(.plain)
+            .help(e.id == store.activeID ? "当前生效" : "切换为当前配置")
+
+            Button {
+                nav.push(.editor(e.id))
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(e.name).font(.system(size: 12))
+                        Text(subtitle(e))
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if e.mode == .subscription {
+                        Text("订阅").font(.system(size: 9))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 2)
         .contextMenu {
             Button("重命名", systemImage: "pencil") {
                 renaming = e.id; renameText = e.name; showRename = true
             }
-            // 订阅配置每次更新都会被远端覆盖，改了也白改
             Button(e.editableAsText ? "文本模式编辑" : "文本模式查看",
                    systemImage: e.editableAsText ? "square.and.pencil" : "eye") {
                 nav.push(.editor(e.id))
