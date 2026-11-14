@@ -19,6 +19,11 @@ struct SDPApp: App {
         menuBar
     }
 
+    init() {
+        // 调试快照：锁屏时 screencapture 只能拿到锁屏，需要进程内渲染
+        SnapshotTour.shared.start()
+    }
+
     @SceneBuilder
     private var mainWindow: some Scene {
         // 主窗口：带侧边栏的完整界面（Surge 那种形态）

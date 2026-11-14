@@ -46,6 +46,7 @@ enum MainSection: String, CaseIterable, Identifiable {
 struct MainWindowView: View {
     @ObservedObject var model: AppModel
     @State private var selection: MainSection = .overview
+    @ObservedObject private var tour = SnapshotTour.shared
     /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
     /// 「编辑」都要能弹出同一个表单。
     @State private var showWGSheet = false
@@ -144,6 +145,13 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $showProfile) {
                 ProfileSheet(model: model)
+            }
+            // 调试快照：由 SnapshotTour 驱动页面切换与 sheet 开合
+            .onReceive(tour.$section) { target in
+                if let target { selection = target }
+            }
+            .onReceive(tour.$showProfileEditor) { want in
+                if want { showProfile = true } else if showProfile { showProfile = false }
             }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
