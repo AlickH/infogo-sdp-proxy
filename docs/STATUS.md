@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `cbb9154`（`feat(hy2): 端口跳跃（udphop）`）。
+> 截至提交 `52ddc19`（`build: GPL-free lite Release App 构建 + 发行/真机验证清单`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `cbb9154` |
+| 最新提交 | `52ddc19` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `52ddc19` | GPL-free lite Release App（NE 53MB / 0 mihomo）+ 发行/真机验证清单 |
 | `cbb9154` | HY2 端口跳跃（udphop）；VPS range 服务端 + baidu 200 PASS |
 | `05b4d67` | 许可证审计；lite 0 个 mihomo 包，full 119；NOTICE/许可补齐 |
 | `f2b3142` | Snell 帧/版本单测；obfs 配置明确拒绝并回退 |
@@ -146,6 +147,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | Snell v1–v4 | 自写 Go：v4 帧/padding + v1–v3 shadowaead；本机 mihomo Snell v1/v2/v3/v4 四种配置 Go 都拿到 HTTP 200；v4 Swift E2E PASS；engine/菜单接入 |
 | Snell 单测 | v4 帧（salt/header/padding/载荷）与 v1–v3 长度/载荷块 + zero chunk；版本 1–4 配置、非法版本/缺 psk/带 obfs 明确拒绝 |
 | 许可证审计 | `docs/LICENSE-AUDIT.md` + `scripts/audit-licenses.sh`；full mihomo 119 包 / lite 0 包；strings full 44,024 / lite 0；许可证/NOTICE 齐全 |
+| lite Release App | `scripts/build-app-lite.sh`：SDP 2.9MB / SDPNE 53MB / mihomo strings 0；full Release SDPNE 84MB / 8707；`docs/SHIPPING.md` 验证清单 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |
