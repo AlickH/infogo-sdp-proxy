@@ -35,6 +35,10 @@ final class StreamProxyEngine: TunnelEngine {
     /// Hysteria2 走官方 Go 客户端库（MIT），不经过 mihomo。
     private var hy2Handles: [String: Int32] = [:]
     private let handleLock = NSLock()
+    /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
+    private var hy2UDPFlows: [String: Hy2UDPFlow] = [:]
+    private let udpLock = NSLock()
+    private var udpSweep: DispatchSourceTimer?
     private var outbound: ((Data) -> Void)?
     private let lock = NSLock()
     private var _stopped = false
@@ -234,6 +238,7 @@ final class StreamProxyEngine: TunnelEngine {
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
         // 上游代理在 register() 阶段就已建好，这里不需要再建。
         // hev 也推迟到第一次有流量时（见 ensureHevStarted）。
+        ensureUDPSweep()
         completion(nil)
     }
 
@@ -255,12 +260,24 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.unlock()
         for (_, h) in hy2s where h > 0 { TsbridgeHy2Close(h) }
         DialerRegistry.shared.removeAll()
+        udpSweep?.cancel()
+        udpSweep = nil
+        udpLock.lock()
+        let flows = Array(hy2UDPFlows.values)
+        hy2UDPFlows.removeAll()
+        udpLock.unlock()
+        for flow in flows { flow.close() }
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
         if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
         Diag.log("proxy", "\(name) stopped")
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
+        // HY2 的 UDP：直接按 5-tuple 映射到 HyUDPConn，不经过 hev。
+        if let policy, hy2Handle(for: policy) > 0, let udp = UDPPacket.parse(packet) {
+            deliverUDP(udp, domain: domain, policy: policy)
+            return
+        }
         ensureHevStarted()
         guard running, bridgeFD >= 0 else { return }
         noteHint(packet: packet, domain: domain, policy: policy)
@@ -487,6 +504,69 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
+    private func deliverUDP(_ udp: UDPPacket.Parsed, domain: String?,
+                            policy: String) {
+        let hy2 = hy2Handle(for: policy)
+        guard hy2 > 0 else { return }
+        let source = udp.source.map(String.init).joined(separator: ".")
+        let destination = udp.destination.map(String.init).joined(separator: ".")
+        let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
+        let targetHost = domain ?? destination
+
+        udpLock.lock()
+        var flow = hy2UDPFlows[key]
+        if flow == nil {
+            guard let transport = GoHy2UDPTransport(proxyHandle: hy2),
+                  let created = Hy2UDPFlow(
+                    key: key, transport: transport, targetHost: targetHost,
+                    targetPort: udp.destinationPort, targetIP: udp.destination,
+                    clientIP: udp.source, clientPort: udp.sourcePort,
+                    outbound: { [weak self] reply in self?.outbound?(reply) }
+                  ) else {
+                udpLock.unlock()
+                Diag.log("proxy", "HY2 UDP 会话创建失败 \(targetHost):\(udp.destinationPort)")
+                return
+            }
+            created.onClose = { [weak self] in
+                self?.udpLock.lock()
+                self?.hy2UDPFlows.removeValue(forKey: key)
+                self?.udpLock.unlock()
+            }
+            hy2UDPFlows[key] = created
+            flow = created
+            created.start()
+        }
+        udpLock.unlock()
+
+        if let error = flow?.send(udp.payload) {
+            Diag.log("proxy", "HY2 UDP 发送失败 \(key): \(error.localizedDescription)")
+            flow?.close()
+        }
+    }
+
+    private func ensureUDPSweep() {
+        guard udpSweep == nil else { return }
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue(label: "hy2.udp.sweep"))
+        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.setEventHandler { [weak self] in self?.sweepUDPFlows() }
+        timer.resume()
+        udpSweep = timer
+    }
+
+    private func sweepUDPFlows() {
+        let now = Date()
+        var stale: [Hy2UDPFlow] = []
+        udpLock.lock()
+        for (key, flow) in hy2UDPFlows
+        where now.timeIntervalSince(flow.lastActivity) > 60 {
+            stale.append(flow)
+            hy2UDPFlows.removeValue(forKey: key)
+        }
+        udpLock.unlock()
+        for flow in stale { flow.close() }
+    }
+
     private func handleSocks(_ client: Int32) {
         defer { close(client) }
 

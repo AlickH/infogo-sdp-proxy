@@ -493,9 +493,13 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   UDP echo 实测：发 `hello-udp` 收到 `pong:hello-udp`（`addr=127.0.0.1:14535`）。
   `Hy2UDPRead` 返回 JSON（base64 payload + addr），因为 gomobile 只稳定支持
   「单返回值 + error」。
-- 仍缺 engine 的 UDP 数据面：`StreamProxyEngine` 目前只处理 TCP，UDP 包还
-  没有按 5-tuple 映射到 `HyUDPConn` 并回注；gecko/端口跳跃/带宽配置也未接。
-  mihomo 仍为其他协议保留。
+- **engine 的 UDP 数据面已接**：`StreamProxyEngine.deliver` 对 IPv4/UDP
+  （非分片）按 `policy|src:port|dst:port` 建 `Hy2UDPFlow`，每个 flow 一个
+  `HyUDPConn`；响应由 Go 读循环回注成 IPv4/UDP 包（校验和已算），60s 空闲
+  清扫。纯 Swift flow 自检 9/9（`./scripts/run-hy2-udp-flow-selftest.sh`）；
+  Go 桥的 UDP 也已在上一轮用本机 hysteria + UDP echo 验证。
+- 仍缺：App 内真实隧道的 UDP 端到端验证（当前环境不启动 SDP 隧道）、
+  gecko/端口跳跃/带宽配置。mihomo 仍为其他协议保留。
 
 ## 五、参考实现
 

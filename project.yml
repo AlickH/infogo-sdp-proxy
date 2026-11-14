@@ -133,8 +133,9 @@ targets:
         CODE_SIGN_ENTITLEMENTS: ne/SDPNE.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
         HEADER_SEARCH_PATHS:
+          - "ne"
+          - "third_party/hev/lib"
           - "Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers"
-        HEADER_SEARCH_PATHS: ["ne", "third_party/hev/lib"]
         LIBRARY_SEARCH_PATHS: ["third_party/hev/lib"]
         OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework SDPTransport", "-lc++"]
         # 统一 Go 桥接框架（tsnet + wireguard-go 同包，共享一份 cgo 运行时）
