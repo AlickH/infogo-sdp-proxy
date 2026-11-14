@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `a3865f6`（`feat(hy2): 原生 Hysteria2 TCP（官方 MIT Go 库）+ 引擎/菜单接入`）。
+> 截至提交 `6d3be95`（`refactor(proxy): 原生类型不再创建 mihomo 实例，延迟探测走原生`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `a3865f6` |
+| 最新提交 | `6d3be95` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `6d3be95` | 原生类型不再创建 mihomo 实例；延迟探测走原生 |
 | `a3865f6` | Hysteria2 原生 TCP（官方 MIT Go 库）+ Salamander；引擎/菜单接入 |
 | `12e450c` | 传输库打包 SDPTransport.xcframework；Swift import 探针 + NE 链接通过 |
 | `a67f756` | BoringSSL+ngtcp2+nghttp3+nghttp2 静态库构建 spike（探针跑通） |
