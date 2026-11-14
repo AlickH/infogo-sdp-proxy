@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `0d25113`（`feat(xray): VLESS REALITY UDP（core.Dial Network_UDP）+ 引擎接入`）。
+> 截至提交 `756a0ae`（`feat(ss): Shadowsocks 经典 AEAD UDP（SIP004）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `0d25113` |
+| 最新提交 | `756a0ae` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `756a0ae` | Shadowsocks 经典 AEAD UDP（SIP004）；sing-box 端到端 PASS |
 | `0d25113` | VLESS REALITY UDP（Xray Network_UDP）+ 引擎接入；DNS E2E PASS |
 | `47cc858` | 修正 UDP flow/native probe/bench 编译路径 |
 | `de204c0` | Trojan UDP associate + 通用 UDP flow；sing-box 端到端 PASS |
