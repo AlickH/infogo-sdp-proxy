@@ -151,6 +151,38 @@ final class DialerRegistry: @unchecked Sendable {
         return dialers[policy]
     }
 
+    func policies() -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(dialers.keys)
+    }
+
+    /// 用原生拨号器测一次「连到 target」的耗时；没有该策略返回 false。
+    /// 5 秒超时，超时/失败回调 nil。
+    @discardableResult
+    func probe(policy: String, host: String, port: UInt16,
+               timeout: TimeInterval = 5,
+               completion: @escaping @Sendable (Double?) -> Void) -> Bool {
+        guard let dialer = dialer(for: policy) else { return false }
+        let start = DispatchTime.now()
+        let once = OnceFlag()
+        let queue = DispatchQueue.global(qos: .utility)
+        queue.asyncAfter(deadline: .now() + timeout) {
+            if once.fire() { completion(nil) }
+        }
+        dialer.connect(host: host, port: port, queue: queue) { result in
+            guard once.fire() else { return }
+            switch result {
+            case .success(let stream):
+                stream.cancel()
+                let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+                completion(Double(ns) / 1_000_000)
+            case .failure:
+                completion(nil)
+            }
+        }
+        return true
+    }
+
     func removeAll() {
         lock.lock(); dialers.removeAll(); lock.unlock()
     }

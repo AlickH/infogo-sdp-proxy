@@ -197,6 +197,8 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 `metacubex/mihomo` 是 **GPLv3**，目前仍静态链接进 `SDPNE.appex`（`tsbridge/proxies.go`）。
 
 - Hysteria2 已改走 `tsbridge/hy2.go`（官方 MIT 库），不再创建 mihomo 实例；
+- 11 种原生类型的 `register` 现在**优先原生**：支持就不建 mihomo 实例，
+  延迟探测也走原生（`DialerRegistry.probe`），只有未迁移的变体才回退；
 - 但 snell / mieru / sudoku / shadowquic / openvpn / masque / REALITY 等
   以及 HY2 的 gecko/端口跳跃变体仍回退 mihomo；GPL 问题仍在，迁移完成前
   公开分发必须先解决。

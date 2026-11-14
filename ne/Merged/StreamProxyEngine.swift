@@ -112,6 +112,19 @@ final class StreamProxyEngine: TunnelEngine {
             Diag.log("proxy", "上游 \(policy) Hysteria2 原生失败，回退 Go: \(hy2Err?.localizedDescription ?? type)")
         }
 
+        // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
+        if DialerRegistry.shared.register(policy: policy, type: type,
+                                          config: config, maps: maps) {
+            if let path = Diag.path { TsbridgeSetLogPath(path) }
+            Diag.log("proxy", "上游 \(policy) 就绪 原生 \(type)")
+            return true
+        }
+        if DialerRegistry.supports(type: type) {
+            // 类型有原生实现，但这个节点的变体还没迁移（例如 trojan 的 ws），
+            // 继续走 Go。写日志是为了避免「以为走了原生」的误判。
+            Diag.log("proxy", "上游 \(policy) 的原生实现不支持该配置，仍走 Go")
+        }
+
         var handle: Int32 = -1
         var err: NSError?
         guard TsbridgeProxyNew(json, &handle, &err), handle > 0 else {
@@ -122,17 +135,6 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.lock()
         proxyHandles[policy] = handle
         handleLock.unlock()
-
-        // 同时登记原生实现（若有）。两条路径并存：拨号优先原生，
-        // 延迟探测等仍走 Go，互不影响；某个协议没有原生实现时行为不变。
-        if DialerRegistry.shared.register(policy: policy, type: type,
-                                          config: config, maps: maps) {
-            Diag.log("proxy", "上游 \(policy) 有原生实现，拨号走 Swift")
-        } else if DialerRegistry.supports(type: type) {
-            // 类型有原生实现，但这个节点的变体还没迁移（例如 trojan 的 ws），
-            // 继续走 Go。写日志是为了避免「以为走了原生」的误判。
-            Diag.log("proxy", "上游 \(policy) 的原生实现不支持该配置，仍走 Go")
-        }
         Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
         return true
     }
@@ -182,6 +184,7 @@ final class StreamProxyEngine: TunnelEngine {
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
         return Array(proxyHandles.keys) + Array(hy2Handles.keys)
+            + DialerRegistry.shared.policies()
     }
 
     /// 只算路由/地址，不起数据面。分类器建设置前调用。
@@ -251,6 +254,7 @@ final class StreamProxyEngine: TunnelEngine {
         hy2Handles.removeAll()
         handleLock.unlock()
         for (_, h) in hy2s where h > 0 { TsbridgeHy2Close(h) }
+        DialerRegistry.shared.removeAll()
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
         if bridgeFD >= 0 { close(bridgeFD); bridgeFD = -1 }
         Diag.log("proxy", "\(name) stopped")
@@ -299,8 +303,11 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.lock()
         let snapshot = proxyHandles
         let hy2Snapshot = hy2Handles
+        let nativePolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
-        guard !snapshot.isEmpty || !hy2Snapshot.isEmpty else { completion?(); return }
+        guard !snapshot.isEmpty || !hy2Snapshot.isEmpty || !nativePolicies.isEmpty else {
+            completion?(); return
+        }
 
         let target = probeTarget()
         DispatchQueue.global(qos: .utility).async {
@@ -314,6 +321,19 @@ final class StreamProxyEngine: TunnelEngine {
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
+            let group = DispatchGroup()
+            for policy in nativePolicies {
+                group.enter()
+                let started = DialerRegistry.shared.probe(
+                    policy: policy, host: target.host, port: UInt16(target.port)
+                ) { ms in
+                    LatencyStore.shared.report(engine: policy,
+                                               rtt: ms.map { $0 / 1000.0 })
+                    group.leave()
+                }
+                if !started { group.leave() }
+            }
+            group.wait()
             completion?()
         }
     }
@@ -508,7 +528,8 @@ final class StreamProxyEngine: TunnelEngine {
         let target = h?.domain ?? host
         let upstream = handle(for: h?.policy)
         let hy2 = hy2Handle(for: h?.policy)
-        guard upstream > 0 || hy2 > 0 else {
+        let native = DialerRegistry.shared.dialer(for: h?.policy)
+        guard upstream > 0 || hy2 > 0 || native != nil else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
@@ -516,7 +537,7 @@ final class StreamProxyEngine: TunnelEngine {
         DiagLog("上游「\(h?.policy ?? "?")」→ \(target):\(port)")
 
         // 原生实现优先：不经过 Go 的拨号与转发，整条连接都在 Swift 里。
-        if let native = DialerRegistry.shared.dialer(for: h?.policy) {
+        if let native {
             // **必须在这里先 dup**：拨号是异步的，本函数返回时 defer 会关掉
             // client；等到回调里再 dup，拿到的是一个已经回收的 fd 号。
             // 成功回复也走这个副本，否则 hev 永远收不到 SOCKS 应答。
