@@ -94,6 +94,7 @@ final class DialerRegistry: @unchecked Sendable {
         AnyTLSDialer.self,
         TUICDialer.self,
         ShadowsocksDialer.self,
+        SSRDialer.self,
         VLESSDialer.self,
         VMessDialer.self,
     ]

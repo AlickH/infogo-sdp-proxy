@@ -23,6 +23,7 @@
 | WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
 | gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
 | TUIC v5（QUIC TCP，连接复用） | `ne/Proxy/TUICDialer.swift` | 与 sing-box 互通，200MB 8.5 MB/s（sing-box 客户端同路径 7.9） |
+| ShadowsocksR（origin + plain，aes-128/192/256-cfb） | `ne/Proxy/SSRDialer.swift` | 本地测试服务器 + mihomo 客户端互通，50MB 554 MB/s（回环） |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
@@ -67,6 +68,7 @@
 | vless (gRPC) | 18.9 MB/s |
 | trojan (gRPC + TLS) | 18.2 MB/s |
 | tuic（TCP，QUIC） | 8.5 MB/s |
+| ssr（origin/plain，aes-256-cfb，**回环**） | 554 MB/s（非 WAN，仅验证协议） |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -108,6 +110,7 @@
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
+| 9 | ssr / sudoku / shadowquic / zerotier / easytier / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
 | 10 | **删除 mihomo** | 全部替换完成后 | 未开始 |
 
@@ -344,7 +347,21 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - 客户端每 10 秒发一次 Heartbeat datagram（`[0x05][0x04]`）。
 - SNI 限制见上文决策；`supports()` 对 `sni != server` 返回 false。
 
-### 4.21 抓协议 bug 的方法
+### 4.21 ShadowsocksR
+
+- 范围：`cipher` = aes-128/192/256-cfb、`protocol` = origin、`obfs` = plain。
+  auth_* / obfs_* 组合由 `supports()` 拒绝，继续走 Go。
+- 密钥派生：OpenSSL `EVP_BytesToKey`（MD5 迭代，无 salt）；CFB 是 CFB128。
+  两者都用 `openssl enc -aes-256-cfb` 做过逐字节校验。
+- 线上：客户端 16 字节 IV + CFB(目标地址 + 数据)；服务端 16 字节 IV + CFB(数据)；
+  地址是 SOCKS5 的 ATYP+ADDR+PORT。
+- 一个 Swift 写的小测试服务器（只做 origin/plain）跑在 127.0.0.1，先用
+  **mihomo 的 ssr 出站**拉通（独立实现验证服务器），再用本客户端拉通；
+  cfx 的 CFB 与 OpenSSL 一致。测试服务器不入库、不链接进 App。
+- `SSRStream.start` 的发送回调里必须**强持有 self**，否则 stream 在
+  `start` 返回时就释放，completion 永远不回调（这个 bug 第一次跑就是超时）。
+
+### 4.22 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -462,8 +479,10 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-2. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
-3. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
+1. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
+2. 长尾协议：snell / mieru / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+3. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
+4. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
-   现在删会直接砍掉 HY2 / REALITY / TUIC UDP / 长尾协议，违反「协议不精简」。
+   现在删会直接砍掉 HY2 / REALITY / TUIC UDP / SSR auth 组合 / 长尾协议，
+   违反「协议不精简」。

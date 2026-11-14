@@ -339,6 +339,18 @@ struct Profile: Equatable {
                     .init("obfs", "混淆", hint: "tls / http"),
                 ]
 
+            case "ssr":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("cipher", "加密", hint: "aes-256-cfb"),
+                    .init("password", "密码", secret: true),
+                    .init("protocol", "协议插件", hint: "origin"),
+                    .init("obfs", "混淆", hint: "plain"),
+                    .init("protocol-param", "协议参数"),
+                    .init("obfs-param", "混淆参数"),
+                ]
+
             case "tuic":
                 return [
                     .init("server", "服务器"),
@@ -359,6 +371,18 @@ struct Profile: Equatable {
                     .init("obfs", "混淆", hint: "salamander"),
                     .init("obfs-password", "混淆密码", secret: true),
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            case "ssr":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("cipher", "加密", hint: "aes-256-cfb"),
+                    .init("password", "密码", secret: true),
+                    .init("protocol", "协议插件", hint: "origin"),
+                    .init("obfs", "混淆", hint: "plain"),
+                    .init("protocol-param", "协议参数"),
+                    .init("obfs-param", "混淆参数"),
                 ]
 
             case "tuic":

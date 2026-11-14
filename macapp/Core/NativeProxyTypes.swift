@@ -34,6 +34,8 @@ enum NativeProxyTypes {
               hint: "QUIC：填 server / port / uuid / password"),
         .init(type: "ss", title: "Shadowsocks",
               hint: "填 server / port / cipher / password（经典 AEAD 或 2022）"),
+        .init(type: "ssr", title: "ShadowsocksR",
+              hint: "填 server / port / cipher / password；protocol=origin、obfs=plain 走原生"),
         .init(type: "vless", title: "VLESS",
               hint: "填 server / port / uuid，可选 tls / sni"),
         .init(type: "vmess", title: "VMess",
