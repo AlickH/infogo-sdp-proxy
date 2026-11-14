@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `19e4f0d`（`test(zerotier): ZeroTierEngine 的 mock transport 自检（23 项）`）。
+> 截至提交 `d70b959`（`fix(easytier): 保留 sessionOffer 占位 peer 修复；in-memory 稳定 8/8`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `19e4f0d` |
+| 最新提交 | `d70b959` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `d70b959` | EasyTier 保留占位 peer 修复；in-memory 连续 3 次 8/8 |
 | `19e4f0d` | ZeroTierEngine mock transport 自检（23 项） |
 | `f94e405` | EasyTier：保留 UDPTransport 修复，回滚不稳定的 PeerManager 握手改动 |
 | `e1e3ba2` | EasyTier 真实 UDP 探测 + 传输修复（WIP：peer 可见，session 未建立） |
@@ -112,7 +113,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 引擎自检 | mock transport：managed IPv4/路由去重/MTU/DNS/动态路由/start 透传/deliver/stop，23 项全过 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
-| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；UDPTransport 的连接复用/listener 回包已修，PeerManager 握手改动回滚（会让 in-memory 不稳定），握手逻辑仍是 WIP |
+| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |
 | EasyTier 稳定性 | in-memory 自检连续 3 次 8/8 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
@@ -173,7 +174,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
-| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 数据面 8/8，但真实 UDP session 握手仍未完成（内核 WIP），状态 UI 也待补 | 🟠 WIP |
+| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8，真实 UDP 单向 session 仍未打通（B→A 可，A→B 不行），状态 UI 也待补 | 🟠 WIP |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
