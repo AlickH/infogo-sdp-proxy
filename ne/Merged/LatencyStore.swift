@@ -37,16 +37,18 @@ final class LatencyStore: @unchecked Sendable {
         return s.rtt
     }
 
-    /// 引擎上报一次延迟测量结果。失败时传 nil，会清除旧样本——
-    /// 与「保留旧值」相比，这里选择清掉：引擎主动报告失败说明当前
-    /// 确实不通，不该继续用过期数字误导选择。
+    /// 引擎上报一次延迟测量结果。
+    ///
+    /// **失败时保留旧样本**（直到它自然过期），不清零。理由与 Surge 的
+    /// url-test 一致：测速本来就是定时重试、允许单次失败的事。WireGuard
+    /// 在会话有效期内根本不重握手，大部分探测都会「这次测不到」——
+    /// 若每次都清零，那个数字会一直在有和没有之间跳，比不显示更糟。
+    ///
+    /// 真正「节点挂了」由 health() 判断，不由测速失败推断。
     func report(engine: String, rtt: Double?) {
+        guard let rtt else { return }
         lock.lock(); defer { lock.unlock() }
-        if let rtt {
-            samples[engine] = Sample(rtt: rtt, at: Date())
-        } else {
-            samples.removeValue(forKey: engine)
-        }
+        samples[engine] = Sample(rtt: rtt, at: Date())
     }
 
     /// 引擎被移除时清掉它的样本

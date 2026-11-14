@@ -102,21 +102,31 @@ func ProbeLatency(handle int32, address string, timeoutMS int32) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	// Dial 要求 host:port。调用方传的往往是裸 IP（peer 地址），
-	// 这里补一个常见端口——拨号只测建连耗时，端口是什么不影响结果。
-	target := address
-	if !strings.Contains(target, ":") {
-		target = target + ":80"
+	// Dial 要求 host:port。调用方传的往往是裸 IP（peer 地址）。
+	//
+	// 裸 IP 时依次试几个常见端口：对端不一定开 80，但大概率开了
+	// 其中某一个。全都失败才返回 -1——这是"测不了"，不是"节点慢"。
+	// 拨号只测建连耗时，用哪个端口不影响结果。
+	tryPorts := []string{"443", "80", "22", "53", "8080"}
+	if strings.Contains(address, ":") {
+		tryPorts = []string{""}
 	}
 
-	start := time.Now()
-	conn, err := s.Dial(ctx, "tcp", target)
-	if err != nil {
-		return -1
+	for _, port := range tryPorts {
+		target := address
+		if port != "" {
+			target = address + ":" + port
+		}
+		start := time.Now()
+		conn, err := s.Dial(ctx, "tcp", target)
+		if err != nil {
+			continue
+		}
+		elapsed := time.Since(start)
+		_ = conn.Close()
+		return elapsed.Milliseconds()
 	}
-	elapsed := time.Since(start)
-	_ = conn.Close()
-	return elapsed.Milliseconds()
+	return -1
 }
 
 // Version 返回桥接层版本，便于 Swift 侧确认 framework 已链接。

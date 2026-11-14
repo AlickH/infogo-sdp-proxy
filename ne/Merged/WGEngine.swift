@@ -119,6 +119,8 @@ final class WGEngine: TunnelEngine {
                 }
                 let bytes = pkt as Data
                 guard !bytes.isEmpty else { continue }
+                // 探测回包：记下 RTT 后吞掉，不写回应用
+                if WGProbe.shared.handleReply(bytes, engine: self.name) { continue }
                 got += 1
                 // 每 50 个包写一次日志在大流量下仍是重负担（每次都要开/关
                 // 文件句柄）。降到 5 条样本 + 千分之一采样。
@@ -149,21 +151,71 @@ final class WGEngine: TunnelEngine {
         return lastHealthy
     }
 
-    /// 主动测延迟：触发一次握手，测它的往返耗时。
+    /// 主动测延迟：构造一个 TCP SYN 发进隧道，测回包往返。
     ///
-    /// 由 Go 侧的 WgProbeHandshake 完成——它记下当前握手时间戳、
-    /// 塞包促使 wireguard-go 发起握手、再轮询时间戳变化。
+    /// **为什么这条路能行**：任何有 IP 栈的主机都会回应发往关闭端口的
+    /// SYN（回 RST）。因此只要隧道链路是通的，就一定能拿到回包——
+    /// 不需要对端跑任何特定服务，也不需要强制重新握手。
     ///
-    /// **注意**：会话仍在有效期内时 WireGuard 不会重握手（约 180 秒
-    /// 才换密钥），此时测不到新值。返回 nil 表示「这次测不了」，
-    /// 不代表节点挂了。
+    /// 之前试过但走不通的路：往公网发包（被 allowedIPs 丢弃）、
+    /// 塞包触发握手（会话有效期内不触发）、ICMP（对端未必开）、
+    /// 重放/重建 peer（wireguard-go 的内部状态机不接受外部强制）。
     func probeLatency(completion: @escaping (Double?) -> Void) {
-        guard health() != false else { completion(nil); return }
-        let h = handle
-        DispatchQueue.global(qos: .utility).async {
-            let ms = TsbridgeWgProbeHandshake(h, 3000)
-            completion(ms < 0 ? nil : Double(ms) / 1000.0)
+        guard health() != false else {
+            Diag.log("latency", "WG health 不可用")
+            completion(nil); return
         }
+        guard let (target, source) = probeAddresses() else {
+            Diag.log("latency", "WG 算不出探测地址 local=\(localAddresses) routes=\(routes)")
+            completion(nil); return
+        }
+        guard let pkt = WGProbe.shared.makeProbe(engine: name,
+                                                 target: target,
+                                                 source: source) else {
+            Diag.log("latency", "WG 构造探测包失败 \(target) ← \(source)")
+            completion(nil); return
+        }
+        Diag.log("latency", "WG 发出 SYN \(source) → \(target)")
+        deliver(pkt, domain: nil)
+        // 回包由读循环里的 WGProbe.handleReply 处理并写入 LatencyStore。
+        // 这里不等结果——等也是空等，探测是异步的。
+        completion(nil)
+    }
+
+    /// 探测用的 (目标, 源) 地址：都在本隧道的 allowedIPs 内。
+    ///
+    /// 源地址必须是本机在该隧道的地址，否则 wireguard-go 会丢掉这个包。
+    private func probeAddresses() -> (target: String, source: String)? {
+        guard let cidr = localAddresses.first(where: { !$0.contains(":") }) else {
+            Diag.log("latency", "probe: 无可用 localAddress")
+            return nil
+        }
+        let src = cidr.split(separator: "/").first.map(String.init) ?? cidr
+        guard let range = routes.first else {
+            Diag.log("latency", "probe: routes 为空")
+            return nil
+        }
+        guard let prefix = IPPrefix(cidr: range) else {
+            Diag.log("latency", "probe: IPPrefix 解析失败 \(range)")
+            return nil
+        }
+
+        // 目标取网段内除本机外的某个地址。
+        //
+        // **不能对 address 直接加 1**：s_addr 的第一个八位组在最低字节，
+        // 所以 10.0.0.0 存的是 0x0000000A，加 1 得到 0x0000000B —— 那是
+        // 11.0.0.0，不是 10.0.0.1。必须先把「最后一个八位组」加 1 再换回来。
+        let lastOctet = prefix.address >> 24          // 最后一个八位组在最高字节
+        var candidate = prefix.address &+ (1 << 24)
+        if lastOctet >= 254 { candidate = prefix.address }
+        if IPPrefix.string(candidate) == src {
+            candidate = prefix.address &+ (2 << 24)
+        }
+        guard prefix.contains(candidate) else {
+            Diag.log("latency", "probe: 候选 \(IPPrefix.string(candidate)) 不在 \(range) 内")
+            return nil
+        }
+        return (IPPrefix.string(candidate), src)
     }
 
     /// url-test 排序用：握手距今的秒数（越小越活跃）。

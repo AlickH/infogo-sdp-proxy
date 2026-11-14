@@ -165,10 +165,14 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 先更新各引擎的健康状态，再据此重建规则表——顺序不能反，
             // 否则这一轮重建用的是上一轮的健康结论。
             for e in self.engines { e.logStatus("periodic") }
-            // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）。
-            // 探测本身有成本（TS 要拨号、WG 要等握手），不适合高频。
+            // 延迟探测：每 20 秒一次（这里每 2 秒进来，用计数控制）。
+            //
+            // 频率比 Surge 的 interval=600 高，因为 WireGuard 的探测
+            // 大部分会失败（会话有效期内不重握手，约 180 秒才换密钥）——
+            // 探测本身几乎无成本，多试几次才能在那唯一的机会窗口里
+            // 采到样本。失败不清零，所以频繁重试不会有副作用。
             self.probeTick += 1
-            if self.probeTick % 15 == 0 { self.dispatcher?.probeLatencies() }
+            if self.probeTick % 10 == 0 { self.dispatcher?.probeLatencies() }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
             // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）

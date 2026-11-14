@@ -138,7 +138,9 @@ func WgProbeHandshake(handle int32, timeoutMS int32) int64 {
 
 	// 塞一个包促使 wireguard-go 发起握手。包内容无关紧要——
 	// 只要有数据排队，它就会走握手流程。
-	wgKick(handle)
+	if !wgKick(handle) {
+		return -1
+	}
 
 	timeout := time.Duration(timeoutMS) * time.Millisecond
 	if timeout <= 0 {
@@ -172,23 +174,55 @@ func wgHandshakeNano(handle int32) int64 {
 	return -1
 }
 
-// wgKick 往设备里塞一个最小包，促使它发起握手。
-func wgKick(handle int32) {
-	d := wgDeviceFor(handle)
+// wgKick 促使 wireguard-go 发起一次新的握手。
+//
+// **为什么前面几种做法都不行**：
+//   - 塞数据包：只在「当前没有有效会话」时才握手，会话有效期内无效
+//   - 重放整份 UAPI：peer 已存在时 peer.created 为 false，
+//     handlePostConfig 里的 SendKeepalive 不会执行
+//
+// **做法**：用 UAPI 的 `remove=true` 把 peer 删掉，再重新添加。
+// 这样 peer.created 变成 true，handlePostConfig 会依次执行
+// peer.Start() 与 SendKeepalive()——保活包走握手流程，新握手由此触发。
+// 这正是 Surge 文档里 "forces a handshake" 的实际含义。
+//
+// 代价：peer 的会话被重置。所以只在探测时做，频率由上层控制（20 秒
+// 一次太频繁，实际由 LatencyStore 的过期时间决定是否值得探测）。
+func wgKick(handle int32) bool {
+	wgMu.Lock()
+	d := wgDevs[handle]
+	wgMu.Unlock()
 	if d == nil {
-		return
+		return false
 	}
-	// 0.0.0.0 目的地址的包不会被真正路由出去，但足以让
-	// wireguard-go 判定"有数据待发"从而触发握手。
-	pkt := make([]byte, 20)
-	pkt[0] = 0x45              // IPv4
-	pkt[2], pkt[3] = 0, 20     // total length
-	pkt[8] = 64                // TTL
-	pkt[9] = 1                 // ICMP
-	select {
-	case d.in <- pkt:
-	default:
+	uapi, err := d.IpcGet()
+	if err != nil || uapi == "" {
+		return false
 	}
+
+	// 从配置里取出 public_key，构造两条最小指令：
+	//   1) 选中该 peer 并删除
+	//   2) 重新设置 public_key，使 peer 被重建
+	var pubKey string
+	for _, line := range strings.Split(uapi, "\n") {
+		if strings.HasPrefix(line, "public_key=") {
+			pubKey = strings.TrimSpace(strings.TrimPrefix(line, "public_key="))
+			break
+		}
+	}
+	if pubKey == "" {
+		return false
+	}
+
+	// 删除：remove=true 作用于「当前选中的 peer」
+	if err := d.IpcSet("public_key=" + pubKey + "\nremove=true\n\n"); err != nil {
+		return false
+	}
+	// 重建：把原配置重新灌进去（其中包含 public_key 与 endpoint 等）
+	if err := d.IpcSet(uapi); err != nil {
+		return false
+	}
+	return true
 }
 
 // WgNewDevice 创建一个独立的 WireGuard 实例并返回句柄（>=1）。
