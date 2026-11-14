@@ -13,7 +13,12 @@ struct ProfileSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var tab = Tab.structured
+    /// 编辑用的副本：**只含配置文件的原始字段**，不含运行时值。
+    /// 保存时直接序列化它——不需要再和什么对比。
     @State private var draft = Profile()
+    /// 显示用的合并视图：字段值可能来自运行时（endpoint、密钥等）。
+    /// 只读，用于告诉用户「实际生效的是什么」。
+    @State private var merged = Profile()
     @State private var rawText = ""
     @State private var problems: [String] = []
 
@@ -45,7 +50,12 @@ struct ProfileSheet: View {
         }
         .frame(width: 620, height: 620)
         .onAppear {
-            draft = store.mergedProfile()
+            // draft 只放配置文件里的内容；merged 负责展示实际生效值。
+            // 混在一起的后果很实际：运行时注入的 privateKey 在保存时
+            // 会被当成「用户新填的字段」写进配置文件，把服务端下发的
+            // 值固化下来，之后轮换密钥就失效了。
+            draft = store.profile
+            merged = store.mergedProfile()
             rawText = store.text
             problems = store.validate(rawText)
         }
@@ -161,11 +171,17 @@ struct ProfileSheet: View {
                 Spacer()
             }
             ForEach(schema) { field in
+                let runtimeValue = merged.proxies
+                    .first { $0.name == proxy.wrappedValue.name }?
+                    .fields[field.key] ?? ""
                 HStack(spacing: 8) {
                     Text(field.label)
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .frame(width: 72, alignment: .leading)
-                    TextField(field.hint, text: Binding(
+                    // 显示：用户填过就用用户的，否则显示运行时值（灰字提示）。
+                    // 编辑：写入 draft，只有用户真的改了才会进配置文件。
+                    TextField(runtimeValue.isEmpty ? field.hint : runtimeValue,
+                              text: Binding(
                         get: { proxy.wrappedValue.fields[field.key] ?? "" },
                         set: { proxy.wrappedValue.fields[field.key] = $0 }
                     ))
@@ -193,24 +209,10 @@ struct ProfileSheet: View {
     private func save() {
         let text: String
         if tab == .structured {
-            // 只把**用户在表单里改过**的字段写回配置文件。
-            //
-            // draft 是合并了运行时值的副本（endpoint、112 条网段、
-            // 密钥都在里面）。若整个写回，配置文件会被运行时状态灌满，
-            // 之后服务端下发的东西变了、文件里还留着旧值，反而更难排查。
-            // 这些字段本来就该由各自的流程维护。
-            let original = store.profile
-            var out = draft
-            for i in out.proxies.indices {
-                let name = out.proxies[i].name
-                let before = original.proxies.first { $0.name == name }?.fields ?? [:]
-                var fields: [String: String] = [:]
-                for (k, v) in out.proxies[i].fields where before[k] != v {
-                    fields[k] = v
-                }
-                out.proxies[i].fields = fields
-            }
-            text = ProfileYAML.serialize(out)
+            // draft 从一开始就只含配置文件的内容，直接序列化即可。
+            // 不再需要「与原始值对比」——那个做法无法区分「原本没有这个
+            // 字段」和「用户新填了它」，会把运行时注入的值一并写进文件。
+            text = ProfileYAML.serialize(draft)
         } else {
             text = rawText
         }
