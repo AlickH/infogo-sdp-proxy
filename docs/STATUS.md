@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `8cc16ee`（`test(hy2): Swift → HyUDPConn → UDP echo 的端到端自检`）。
+> 截至提交 `cddb84e`（`feat(hy2): up/down 带宽解析（Brutal）；记录 REALITY 优先级`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `8cc16ee` |
+| 最新提交 | `cddb84e` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `cddb84e` | HY2 up/down 带宽（Brutal）+ 单测；REALITY 列为下一优先级 |
 | `8cc16ee` | HY2 UDP Swift 端到端自检（Go 桥 + flow + UDP echo） |
 | `85282eb` | HY2 engine UDP：5-tuple → HyUDPConn、响应回注、60s 清扫 |
 | `cb71f40` | HY2 UDP 桥（QUIC datagram）+ 本机 echo 验证 |
