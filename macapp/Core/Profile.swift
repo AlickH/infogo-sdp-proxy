@@ -33,7 +33,9 @@ struct Profile: Equatable {
 
     struct Proxy: Equatable, Identifiable {
         var name: String
-        /// clash 的类型名；我们支持的：sdp / wireguard / tailscale
+        /// clash 的类型名。隧道类（sdp/wireguard/tailscale）与流式代理类
+        /// （http/socks5/trojan/vmess…）都走这个字段，具体由
+        /// MergedProvider.engineKind 决定用哪种引擎。
         var type: String
         /// 原始字段，各类型自己解释
         var fields: [String: String] = [:]
@@ -67,10 +69,166 @@ struct Profile: Equatable {
                     .init("gateway", "网关", hint: "host:port"),
                     .init("token", "令牌", secret: true),
                 ]
+
+            // 以下为流式代理，字段直接对应 mihomo 的选项名（见
+            // adapter/outbound/*.go 里的 proxy 标签），因此不需要中间映射。
+            case "http", "https":
+                var f: [Field] = [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "8080"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                ]
+                if type.lowercased() == "https" { f.append(.init("sni", "SNI")) }
+                f.append(.init("skip-cert-verify", "跳过证书校验", hint: "true / false"))
+                return f
+
+            case "socks5", "socks5-tls":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "1080"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                    .init("udp", "支持 UDP", hint: "true / false"),
+                ]
+
+            case "trojan":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("password", "密码", secret: true),
+                    .init("sni", "SNI"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            case "ss", "shadowsocks":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "8388"),
+                    .init("cipher", "加密方式", hint: "aes-128-gcm"),
+                    .init("password", "密码", secret: true),
+                    .init("udp", "支持 UDP", hint: "true / false"),
+                ]
+
+            case "vmess":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("uuid", "UUID"),
+                    .init("alterId", "alterId", hint: "0"),
+                    .init("cipher", "加密方式", hint: "auto"),
+                    .init("tls", "启用 TLS", hint: "true / false"),
+                    .init("network", "传输", hint: "ws / grpc / h2"),
+                    .init("ws-path", "WS 路径", hint: "/"),
+                    .init("sni", "SNI"),
+                ]
+
+            case "vless":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("uuid", "UUID"),
+                    .init("flow", "flow", hint: "xtls-rprx-vision"),
+                    .init("tls", "启用 TLS", hint: "true / false"),
+                    .init("network", "传输", hint: "ws / grpc / tcp"),
+                    .init("ws-path", "WS 路径", hint: "/"),
+                    .init("sni", "SNI"),
+                ]
+
+            case "snell":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("psk", "PSK", secret: true),
+                    .init("version", "版本", hint: "2"),
+                    .init("obfs", "混淆", hint: "tls / http"),
+                ]
+
+            case "tuic":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("uuid", "UUID"),
+                    .init("password", "密码", secret: true),
+                    .init("sni", "SNI"),
+                    .init("alpn", "ALPN", hint: "h3"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            case "hysteria2", "hysteria":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("password", "密码", secret: true),
+                    .init("sni", "SNI"),
+                    .init("obfs", "混淆", hint: "salamander"),
+                    .init("obfs-password", "混淆密码", secret: true),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            case "anytls":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("password", "密码", secret: true),
+                    .init("sni", "SNI"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            case "ssh":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "22"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                    .init("private-key", "私钥", secret: true),
+                ]
+
+            case "masque":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("private-key", "私钥", secret: true),
+                    .init("public-key", "公钥"),
+                    .init("ip", "本地地址", hint: "10.0.0.3/32"),
+                    .init("sni", "SNI"),
+                    .init("mtu", "MTU", hint: "1280"),
+                ]
+
             default:
                 return []
             }
         }
+
+        /// 界面上可选的代理类型。与 MergedProvider.engineKind 支持的
+        /// 类型列表保持一致——那边是权威，这里只是展示用的分组。
+        static let typeGroups: [(String, [(String, String)])] = [
+            ("标准代理协议", [
+                ("http", "HTTP"),
+                ("https", "HTTPS"),
+                ("socks5", "SOCKS5"),
+                ("socks5-tls", "SOCKS5-TLS"),
+                ("ssh", "SSH"),
+                ("masque", "MASQUE"),
+            ]),
+            ("社区代理协议", [
+                ("ss", "Shadowsocks"),
+                ("ssr", "ShadowsocksR"),
+                ("vmess", "VMess"),
+                ("vless", "VLESS"),
+                ("trojan", "Trojan"),
+                ("snell", "Snell"),
+                ("tuic", "TUIC v5"),
+                ("hysteria", "Hysteria"),
+                ("hysteria2", "Hysteria 2"),
+                ("anytls", "AnyTLS"),
+            ]),
+            ("VPN 协议", [
+                ("wireguard", "WireGuard"),
+                ("tailscale", "Tailscale"),
+                ("sdp", "SDP"),
+            ]),
+        ]
 
         struct Field: Identifiable {
             let key: String

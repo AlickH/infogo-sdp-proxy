@@ -114,6 +114,19 @@ struct ProfileSheet: View {
                 ForEach($draft.proxies) { $proxy in
                     proxyCard($proxy)
                 }
+                // 新增入口。类型按协议族分组，与 Profile.Proxy.typeGroups
+                // 一致；那里也是 MergedProvider.engineKind 的展示镜像。
+                Menu {
+                    ForEach(Profile.Proxy.typeGroups, id: \.0) { group in
+                        Section(group.0) {
+                            ForEach(group.1, id: \.0) { item in
+                                Button(item.1) { addProxy(type: item.0, label: item.1) }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("添加代理", systemImage: "plus")
+                }
             } header: {
                 Text("代理")
             } footer: {
@@ -157,6 +170,28 @@ struct ProfileSheet: View {
         .scrollContentBackground(.hidden)
     }
 
+    /// 新增一个代理。名字自动取成不重复的，用户改字段即可。
+    private func addProxy(type: String, label: String) {
+        var base = label
+        var n = 1
+        while draft.proxies.contains(where: { $0.name == base }) {
+            n += 1
+            base = "\(label) \(n)"
+        }
+        // 预填常用默认值，减少手工输入。端口按协议给常见值。
+        var fields: [String: String] = [:]
+        switch type {
+        case "socks5", "socks5-tls": fields["port"] = "1080"
+        case "http":                 fields["port"] = "8080"
+        case "https", "trojan", "vmess", "vless", "tuic",
+             "hysteria", "hysteria2", "anytls", "masque": fields["port"] = "443"
+        case "ss", "shadowsocks":    fields["port"] = "8388"
+        case "ssh":                  fields["port"] = "22"
+        default:                     break
+        }
+        draft.proxies.append(Profile.Proxy(name: base, type: type, fields: fields))
+    }
+
     private func proxyCard(_ proxy: Binding<Profile.Proxy>) -> some View {
         let schema = Profile.Proxy.schema(for: proxy.wrappedValue.type)
         return VStack(alignment: .leading, spacing: 6) {
@@ -169,6 +204,13 @@ struct ProfileSheet: View {
                     .background(Color.secondary.opacity(0.12))
                     .clipShape(RoundedRectangle(cornerRadius: 3))
                 Spacer()
+                Button {
+                    draft.proxies.removeAll { $0.id == proxy.wrappedValue.id }
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("删除这个代理")
             }
             ForEach(schema) { field in
                 let runtimeValue = merged.proxies
