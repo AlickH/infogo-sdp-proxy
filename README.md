@@ -351,6 +351,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
 | `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,TUIC,SSR,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（TUIC 走 `NetworkConnection<QUIC>`；SSR 目前是 origin/plain + aes-cfb；VMess 加密在 `VMessCrypto.swift`，传输层在 `TransportLayer.swift` / `WebSocket.swift` / `GRPCTransport.swift`） |
 | `tsbridge/xray.go` | VLESS REALITY + `xtls-rprx-vision` 原生 Go 桥：Xray-core（MPL-2.0）的 outbound，`XrayNew/XrayDial/XrayTest/XrayClose`；实例首次拨号才启动 |
+| `tsbridge/snell.go` | Snell v4 的自写 Go 实现（Argon2id + AES-GCM + salt/帧/padding）；`SnellNew/SnellDial/SnellTest/SnellClose` |
 | `tsbridge/hy2.go` | Hysteria2 原生 Go 桥：官方 `apernet/hysteria`（MIT）的 QUIC 客户端，支持 auth / Salamander / Gecko / 带宽（up/down）/ TCP / UDP（QUIC datagram）；`Hy2New / Hy2Dial / Hy2Test / Hy2UDPNew / Hy2UDPSend / Hy2UDPRead / Hy2UDPClose` |
 | `ne/Merged/UDPFlow.swift`、`ne/Merged/GoUDPFlowTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
 | `Tools/UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |

@@ -137,6 +137,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | SS UDP | 经典 AEAD SIP004；本机 sing-box SS（aes-128-gcm）+ UDP echo，Swift `pong:hello-ss-udp` PASS；订阅 ss 2 节点 TCP+UDP（2022 UDP 未接） |
 | HY2 Gecko | `obfs=gecko` + 可选 min/max；本机 Hysteria 2.13.0 gecko 服务端，`GET /generate_204` → 204（PASS） |
 | SS2022 UDP | SIP022：AES-ECB 头 + BLAKE3 会话子密钥 + AEAD；本机 sing-box SS2022 + UDP echo，`pong:hello-ss2022-udp` PASS（AES 单 PSK） |
+| Snell v4 | 自写 Go：salt/帧/padding + Argon2id + AES-128-GCM；本机 mihomo Snell v4 + HTTP 目标，Go/Swift 都拿到 HTTP 200；engine/菜单接入 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |

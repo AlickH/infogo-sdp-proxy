@@ -36,6 +36,8 @@ final class StreamProxyEngine: TunnelEngine {
     private var hy2Handles: [String: Int32] = [:]
     /// VLESS REALITY + xtls-rprx-vision 走 Xray-core（MPL）的 Go 实例。
     private var xrayHandles: [String: Int32] = [:]
+    /// Snell v4 的 Go 实现（自写，不经过 mihomo）。
+    private var snellHandles: [String: Int32] = [:]
     private let handleLock = NSLock()
     /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
     private var hy2UDPFlows: [String: UDPFlow] = [:]
@@ -194,11 +196,18 @@ final class StreamProxyEngine: TunnelEngine {
         return xrayHandles.values.first ?? -1
     }
 
+    private func snellHandle(for policy: String?) -> Int32 {
+        handleLock.lock(); defer { handleLock.unlock() }
+        if let policy, let h = snellHandles[policy] { return h }
+        return snellHandles.values.first ?? -1
+    }
+
     /// 已注册的策略名（供延迟探测遍历）
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
         return Array(proxyHandles.keys) + Array(hy2Handles.keys)
-            + Array(xrayHandles.keys) + DialerRegistry.shared.policies()
+            + Array(xrayHandles.keys) + Array(snellHandles.keys)
+            + DialerRegistry.shared.policies()
     }
 
     /// 只算路由/地址，不起数据面。分类器建设置前调用。
@@ -274,6 +283,11 @@ final class StreamProxyEngine: TunnelEngine {
         xrayHandles.removeAll()
         handleLock.unlock()
         for (_, h) in xrays where h > 0 { TsbridgeXrayClose(h) }
+        handleLock.lock()
+        let snells = snellHandles
+        snellHandles.removeAll()
+        handleLock.unlock()
+        for (_, h) in snells where h > 0 { TsbridgeSnellClose(h) }
         DialerRegistry.shared.removeAll()
         udpSweep?.cancel()
         udpSweep = nil
@@ -338,10 +352,12 @@ final class StreamProxyEngine: TunnelEngine {
         let snapshot = proxyHandles
         let hy2Snapshot = hy2Handles
         let xraySnapshot = xrayHandles
+        let snellSnapshot = snellHandles
         let nativePolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
         guard !snapshot.isEmpty || !hy2Snapshot.isEmpty
-                || !xraySnapshot.isEmpty || !nativePolicies.isEmpty else {
+                || !xraySnapshot.isEmpty || !snellSnapshot.isEmpty
+                || !nativePolicies.isEmpty else {
             completion?(); return
         }
 
@@ -359,6 +375,11 @@ final class StreamProxyEngine: TunnelEngine {
             }
             for (policy, handle) in xraySnapshot {
                 let ms = TsbridgeXrayTest(handle, target.host, Int32(target.port), 5000)
+                LatencyStore.shared.report(engine: policy,
+                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
+            }
+            for (policy, handle) in snellSnapshot {
+                let ms = TsbridgeSnellTest(handle, target.host, Int32(target.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
@@ -661,7 +682,8 @@ final class StreamProxyEngine: TunnelEngine {
         let hy2 = hy2Handle(for: h?.policy)
         let native = DialerRegistry.shared.dialer(for: h?.policy)
         let xray = xrayHandle(for: h?.policy)
-        guard upstream > 0 || hy2 > 0 || xray > 0 || native != nil else {
+        let snell = snellHandle(for: h?.policy)
+        guard upstream > 0 || hy2 > 0 || xray > 0 || snell > 0 || native != nil else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
@@ -707,6 +729,20 @@ final class StreamProxyEngine: TunnelEngine {
                 return
             }
             DiagLog("已连接 (REALITY) \(target):\(port)")
+            defer { TsbridgeConnClose(connHandle) }
+            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            TsbridgeProxyRelay(connHandle, client)
+            return
+        }
+
+        if snell > 0 {
+            let connHandle = TsbridgeSnellDial(snell, target, Int32(port), 8000)
+            guard connHandle > 0 else {
+                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                DiagLog("Snell 拨号失败 \(target):\(port)")
+                return
+            }
+            DiagLog("已连接 (Snell) \(target):\(port)")
             defer { TsbridgeConnClose(connHandle) }
             _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             TsbridgeProxyRelay(connHandle, client)
