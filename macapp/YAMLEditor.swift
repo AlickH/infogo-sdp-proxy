@@ -9,6 +9,9 @@ import AppKit
 struct YAMLEditor: NSViewRepresentable {
     @Binding var text: String
     var isEditable: Bool = true
+    /// 顶部留白：编辑器铺到标题栏下面时，正文从标题栏下方开始。
+    /// 滚动后内容会滑到标题栏下面，由系统标题栏材质模糊——不用自己做遮罩。
+    var topInset: CGFloat = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -17,7 +20,8 @@ struct YAMLEditor: NSViewRepresentable {
         guard let tv = scroll.documentView as? NSTextView else { return scroll }
 
         tv.isEditable = isEditable
-        tv.textContainerInset = NSSize(width: 4, height: 8)
+        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
+        tv.textContainerInset = NSSize(width: 4, height: 8 + topInset)
         tv.isRichText = false
         tv.allowsUndo = true
         tv.font = Self.font
@@ -36,7 +40,7 @@ struct YAMLEditor: NSViewRepresentable {
         // 行号标尺
         scroll.hasVerticalRuler = true
         scroll.rulersVisible = true
-        scroll.verticalRulerView = LineNumberRuler(textView: tv)
+        scroll.verticalRulerView = LineNumberRuler(textView: tv, topBand: topInset)
         scroll.hasHorizontalRuler = false
 
         context.coordinator.textView = tv

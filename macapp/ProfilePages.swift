@@ -263,15 +263,24 @@ struct ProfileEditorPage: View {
                 .padding(.horizontal, 16).padding(.vertical, 6)
                 Divider()
             }
-            YAMLEditor(text: $text, isEditable: editable)
+            YAMLEditor(text: $text, isEditable: editable, topInset: 44)
                 .onChange(of: text) { _, _ in problems = store.validate(text) }
+                // 铺到标题栏下面：滚动时内容从系统标题栏底下滑过，
+                // 由窗口标题栏的材质去模糊，这才是系统效果
+                .ignoresSafeArea(edges: .top)
         }
         .navigationTitle(entry?.name ?? "配置")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("保存") { save() }
-                    .disabled(!editable)
-                    .keyboardShortcut("s", modifiers: .command)
+                // 工具栏用图标而不是文字：和系统工具栏里其它按钮一致
+                Button {
+                    save()
+                } label: {
+                    Image(systemName: "checkmark")
+                }
+                .help("保存")
+                .disabled(!editable)
+                .keyboardShortcut("s", modifiers: .command)
             }
             if entry?.mode == .subscription {
                 ToolbarItem(placement: .primaryAction) {
