@@ -130,12 +130,12 @@
 
 ### HY2 / TUIC / REALITY 的决策
 
-- **Hysteria2：保持 Go。** 它的体验来自 Brutal 拥塞控制、Salamander 混淆与
-  QUIC 0-RTT，这三样系统 API 都给不了。做一个"去掉这些特性"的原生版等于
-  协议降级，违反「协议不精简」；等 Apple 开放相关 API 再评估。
-- **REALITY：保持 Go。** 需要自定义 ClientHello（浏览器指纹 + 特定扩展顺序），
-  系统 TLS 只能设置版本/套件/ALPN/SNI。自写 TLS 或引入 BoringSSL/uTLS 是数月级
-  工程且要自己扛安全维护；uTLS（BSD-3）作为 Go 侧依赖继续用。
+- **Hysteria2：暂保持 Go，但结论可被 4.23 改写。** 系统 API 给不了 Brutal /
+  Salamander / 0-RTT；不过 BoringSSL + ngtcp2 能提供 QUIC/0-RTT/datagram，
+  Brutal 与 Salamander 仍要自己写。等 4.23 的 C 库 spike 落地后重新评估。
+- **REALITY：暂保持 Go，但结论可被 4.23 改写。** 系统 TLS 不能自定义
+  ClientHello；BoringSSL 可以（Surge 的指纹伪装就是这条）。需要自己实现
+  REALITY 的握手/证书校验，是数月级工程，先等 C 库 spike。
 - **TUIC：TCP 已原生。** macOS 26 的 `NetworkConnection<QUIC>` 能开双向/单向流
   和 datagram，认证（TLS exporter）、Connect、流复用都已实现并用 sing-box 验证。
   两个边界：原生转发层本来就没有 UDP，TUIC 的 Packet / datagram 仍走 Go；
@@ -415,7 +415,45 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、真实 UDP/双设备
     互通还没全部打勾；真实网络端到端要补验证后才能算完成。
 
-### 4.23 抓协议 bug 的方法
+### 4.23 传输轮子：用宽松许可的 C 库，而不是全部手写或默认回 Go
+
+对 Surge 5.23 的 NE 二进制做过一次只读核对（`strings`/符号，不涉及反编译）：
+
+- TLS / 密码学：**BoringSSL**（静态）；QUIC：**ngtcp2**；HTTP/3+QPACK：
+  **nghttp3**；HTTP/2+HPACK：**nghttp2**；部分工具：**libsodium**。
+- 协议语义、连接复用、分流、指纹、诊断是 Surge 自己的 ObjC 状态机；
+  Tailscale/WireGuard 的 Noise/disco/DERP 也是自研，**没有 Go runtime**。
+- 这些 C 库的许可证都允许闭源静态链接：BoringSSL（OpenSSL/SSLeay）、
+  ngtcp2 / nghttp3 / nghttp2（MIT）、libsodium（ISC）；另外 libargon2
+  （CC0/Apache）、libssh2（BSD）也属于同一类。Attribution/notice 即可，
+  不会像 mihomo（GPLv3）或 EasyTier（LGPL）那样影响 App Store。
+
+对我们的直接启发（**不是**“把 Swift 重写成 C”）：
+
+- 之前把 HY2 / REALITY 判为“只能留 Go”，主要理由是系统 TLS/QUIC 不暴露
+  自定义 ClientHello、0-RTT、拥塞控制和 QUIC datagram。用 BoringSSL +
+  ngtcp2 这些限制就不存在了：
+  - **Hysteria2**：ngtcp2 提供 QUIC/0-RTT/datagram，Brutal 拥塞控制与
+    Salamander 混淆仍要自己写；
+  - **REALITY / 指纹伪装**：BoringSSL 可直接控制 ClientHello；
+  - **MASQUE**：nghttp3/ngtcp2 可做 CONNECT-UDP + capsule（RFC 9298）；
+  - **TUIC UDP**：ngtcp2 datagram/0-RTT 可以补上当前 Network.framework
+    版本只能做 TCP 的短板；
+  - **Snell**：Argon2 用 libargon2，不必在 Swift 里手写；
+  - **SSH**（若迁移）：libssh2 是 BSD，可评估。
+- 代价：BoringSSL 没有稳定 ABI、体积大、构建复杂（CMake/Ninja 出
+  xcframework），ngtcp2/nghttp3 API 也不小；协议语义、状态机、连接复用
+  仍然是自己的。安全更新要自己跟。**先做一次 BoringSSL + ngtcp2 +
+  nghttp3 的 macOS arm64 静态库/xcframework 构建 spike，再决定优先级。**
+- 性能上不要把“Swift vs C”当主要变量：本仓库的转发层已经 ~0.8–1.7GB/s，
+  真实 WAN 只有 ~25MB/s；瓶颈在系统调用/内存分配/cache，不在派发。
+  Swift 继续写状态机，热路径用 struct/unsafe buffer/final，密码学用
+  CryptoKit/CommonCrypto 或 BoringSSL；Go 桥只保留 Tailscale/ZeroTier
+  这两个已有成熟实现的（同一个 Go runtime）。
+- 注意前提：HY2/TUIC UDP/MASQUE 都需要 NE 有一条**可用的 UDP 数据面**；
+  当前原生转发层主要做 TCP，这块要一起补，C 库只解决传输线格式。
+
+### 4.24 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
