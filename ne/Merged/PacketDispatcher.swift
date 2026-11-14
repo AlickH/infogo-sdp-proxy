@@ -182,6 +182,12 @@ final class PacketDispatcher {
         let declared = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
         var upstream = declared
         if upstream.isEmpty { upstream = SystemDNS.snapshot() }
+        // 补一个国内公共 DNS 作为备用。
+        //
+        // 上游只配置一个（如 8.8.8.8）时，它偶尔响应慢就足以让整机解析
+        // 卡顿——并发查询只有在一方先回来时才有意义，单上游没有冗余。
+        // 223.5.5.5 是国内可达性最稳的公共 DNS 之一。
+        if !upstream.contains("223.5.5.5") { upstream.append("223.5.5.5") }
         if upstream.isEmpty { upstream = ["223.5.5.5", "8.8.8.8"] }
         lock.lock()
         dnsUpstreams = upstream
