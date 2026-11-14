@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `413a7f3`（`test(easytier): 两个本地 MeshEngine 的 IPv4/IPv6 转发自检`）。
+> 截至提交 `e1e3ba2`（`fix(easytier): 真实 UDP bootstrap 的传输/握手修复（WIP）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `413a7f3` |
+| 最新提交 | `e1e3ba2` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `e1e3ba2` | EasyTier 真实 UDP 探测 + 传输/握手修复（WIP：peer 可见，session 未建立） |
 | `413a7f3` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6，8/8） |
 | `01d1fe8` | EasyTier 改用 Spotier 的 MIT 纯 Swift 内核 + EasyTierEngine（不再链接 LGPL） |
 | `92e5a51` | ZeroTier 并入 Tsbridge framework + ZeroTierEngine（动态 managed routes） |
@@ -106,7 +107,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
-| EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过；真实 UDP/双设备待验证 |
+| EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
+| EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现，但 session 握手 5s 内未建立；已修连接复用/listener 回包/占位 peer/不覆盖 session，握手逻辑仍是 WIP |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
@@ -166,7 +168,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier 引擎已接入 MergedProvider，但真实网络端到端、状态 UI、DNS 尚未验证 | 🟡 待验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
-| 9 | EasyTier 改用 MIT Swift 内核（Spotier），但该内核仍是 WIP；真实双机互通/状态 UI 待补 | 🟡 待验证 |
+| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 数据面 8/8，但真实 UDP session 握手仍未完成（内核 WIP），状态 UI 也待补 | 🟠 WIP |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
@@ -174,7 +176,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. EasyTier 内核收尾 + 真实双机端到端（Spotier 验收清单里未打勾的项）
+1. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
