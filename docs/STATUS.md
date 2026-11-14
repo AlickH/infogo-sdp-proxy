@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `417e9cc`（`perf(xray): 最小组件集；记录订阅覆盖快照`）。
+> 截至提交 `1990988`（`build: nomihomo lite 构建（GPL-free，SDPNE -33MB）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `417e9cc` |
+| 最新提交 | `1990988` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `1990988` | nomihomo lite 构建（GPL-free，framework 220MB / SDPNE 55MB） |
 | `417e9cc` | Xray 最小组件集；订阅所有节点类型均走原生（TCP） |
 | `b122b33` | VLESS REALITY + Vision 原生 Go（Xray-core MPL）；本地 E2E |
 | `cddb84e` | HY2 up/down 带宽（Brutal）+ 单测；REALITY 列为下一优先级 |
