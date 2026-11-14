@@ -51,7 +51,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
             return
         }
-        guard let address = VLESSAddress.encode(host: host, port: targetPort) else {
+        guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
@@ -75,8 +75,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     }
 }
 
-/// VLESS 的地址编码：**端口在前**；atyp 1=IPv4、2=域名、3=IPv6。
-enum VLESSAddress {
+/// VMess / VLESS 共用的地址编码：**端口在前**；atyp 1=IPv4、2=域名、3=IPv6。
+enum V2RayAddress {
     static func encode(host: String, port: UInt16) -> [UInt8]? {
         var out: [UInt8] = [UInt8(port >> 8), UInt8(port & 0xff)]
         if let v4 = IPv4Address(host) {

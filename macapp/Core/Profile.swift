@@ -312,6 +312,7 @@ struct Profile: Equatable {
                     .init("network", "传输", hint: "ws / grpc / h2"),
                     .init("ws-path", "WS 路径", hint: "/"),
                     .init("sni", "SNI"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
             case "vless":

@@ -20,6 +20,7 @@
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305，单用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
+| VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
 | 真实节点探针 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 五个协议实过 200MB |
@@ -55,6 +56,7 @@
 | ss (aes-128-gcm) | 23.3 MB/s |
 | ss2022 (aes-256-gcm) | 24.8 MB/s |
 | vless (TLS) | 21.7 MB/s |
+| vmess (TLS, aes-128-gcm) | 25.8 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -90,8 +92,7 @@
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户；2022 多用户 EIH 走 Go） |
-| 3 | vless（TCP / TLS） | 原生 Swift + `Network.framework` TLS | ✅（ws/grpc/flow/REALITY 走 Go） |
-| 3b | vmess | 原生 Swift（或 v2ray-core MIT 辅助） | 未开始 |
+| 3 | vless / vmess（TCP / TLS） | 原生 Swift + `Network.framework` TLS | ✅（ws/grpc、vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
 | 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 待决策 |
@@ -237,7 +238,26 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
   是另一套传输封装，`reality-opts` 需要可控 ClientHello——这三类都
   `supports()` 拒绝、继续走 Go，不要用「去掉 flow 直接连」糊弄。
 
-### 4.17 抓协议 bug 的方法
+### 4.17 VMess 的实现边界
+
+- **请求头（AEAD）**：`authID(16) | AEAD(头长度) | connectionNonce(8) | AEAD(头)`；
+  authID = AES-ECB(timestamp | random | crc32)，头里的长度/内容都用
+  AES-GCM 加密且 **AAD = authID**。
+- **KDF 是嵌套 HMAC**：`HMAC("VMess AEAD KDF", salt, path…)` 逐层以「上一层的
+  HMAC 当哈希函数」，最后用 cmdKey 当消息。不能写成普通 HKDF/HMAC。
+- **数据帧**：`u16(明文长度+16) | AEAD(明文)`；记录 nonce 是把 nonce 的前
+  2 字节替换成 u16 计数器。`security: none` 时没有任何分块，头之后就是裸字节。
+- **option 只发 ChunkStream（0x01）**，不发可选的 ChunkMasking / GlobalPadding /
+  AuthenticatedLength——它们是混淆项，不发服务器也会按客户端声明的 option 处理。
+  代价是 2 字节分块长度是明文（分块大小仍受 15000 限制）。
+- `auto` 在 arm64 上等同 `aes-128-gcm`（与 Xray/sing 的 AutoSecurityType 一致）。
+- 一个 Swift 坑：`VMessSecurity?` 里的 `.none` 会被编译器当成 `Optional.none`，
+  `return .none` 实际返回 nil，节点被误判为不支持。必须写 `VMessSecurity.none`。
+
+未实现：`alterId > 0` 的旧头、`aes-128-cfb` 旧加密、`network: ws/grpc`，
+这些节点继续走 Go。
+
+### 4.18 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -252,7 +272,8 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
 | Shadowsocks | `shadowsocks/go-shadowsocks2` | Apache-2.0 | 可直接用；SIP004 帧格式 |
 | Shadowsocks 2022 | [SIP022](https://github.com/shadowsocks/shadowsocks-org/blob/main/docs/doc/sip022.md) | 规范文档 | 本实现按规范写，未抄实现代码 |
 | BLAKE3 | [BLAKE3 reference](https://github.com/BLAKE3-team/BLAKE3) | CC0 / Apache-2.0 | 只读规范与测试向量 |
-| VLESS | [Xray-core 协议文档](https://github.com/XTLS/Xray-core) | MPL-2.0 | 只读线上格式 |
+| VLESS / VMess | [Xray-core 协议文档](https://github.com/XTLS/Xray-core) | MPL-2.0 | 只读线上格式 |
+| VMess（sing 实现） | `SagerNet/sing-vmess` | 只读 | 只读行为，代码自写 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
 | Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 完整客户端，好接 |
@@ -324,7 +345,9 @@ swiftc -O ne/Proxy/Blake3.swift Tools/Blake3Check/main.swift -o build/blake3chec
   { "type": "shadowsocks", "listen_port": 14447, "method": "aes-128-gcm", "password": "sspass123" },
   { "type": "shadowsocks", "listen_port": 14450, "method": "2022-blake3-aes-256-gcm", "password": "<base64 32 字节 PSK>" },
   { "type": "vless", "listen_port": 14460, "users": [{ "uuid": "<uuid>" }] },
-  { "type": "vless", "listen_port": 14461, "users": [{ "uuid": "<uuid>" }], "tls": { /* 同上 */ } }
+  { "type": "vless", "listen_port": 14461, "users": [{ "uuid": "<uuid>" }], "tls": { /* 同上 */ } },
+  { "type": "vmess", "listen_port": 14470, "users": [{ "uuid": "<uuid>", "alterId": 0 }] },
+  { "type": "vmess", "listen_port": 14471, "users": [{ "uuid": "<uuid>", "alterId": 0 }], "tls": { /* 同上 */ } }
 ]
 ```
 
@@ -347,9 +370,8 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. 阶段 3：vmess（AEAD 头；必要时用 v2ray-core 的 MIT 代码做辅助）
-2. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
-3. vless 的 ws / grpc、trojan 的 ws / grpc（或明确长期留给 Go）
-4. AnyTLS 会话复用（连接密集时减少握手 RTT）
-5. 每完成一个协议：加进 `NativeProxyTypes` + 跑 `run-proxy-probe.sh` + 更新本文档状态表
-6. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
+1. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
+2. vless / trojan / vmess 的 ws / grpc 传输（或明确长期留给 Go）
+3. AnyTLS 会话复用（连接密集时减少握手 RTT）
+4. 决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
+5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计

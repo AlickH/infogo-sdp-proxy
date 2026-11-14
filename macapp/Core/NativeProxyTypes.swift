@@ -34,6 +34,8 @@ enum NativeProxyTypes {
               hint: "填 server / port / cipher / password（经典 AEAD 或 2022）"),
         .init(type: "vless", title: "VLESS",
               hint: "填 server / port / uuid，可选 tls / sni"),
+        .init(type: "vmess", title: "VMess",
+              hint: "填 server / port / uuid，cipher 默认 auto"),
     ]
 
     static func entry(for type: String) -> Entry? {

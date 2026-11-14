@@ -94,6 +94,7 @@ final class DialerRegistry: @unchecked Sendable {
         AnyTLSDialer.self,
         ShadowsocksDialer.self,
         VLESSDialer.self,
+        VMessDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
