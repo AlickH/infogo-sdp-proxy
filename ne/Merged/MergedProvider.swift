@@ -715,10 +715,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 流式代理：类型名直接透传给 mihomo 的 adapter。
         // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
         // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
-        case "http", "https", "socks5", "socks5-tls", "http2-connect",
-             "trojan", "vmess", "vless", "ss", "shadowsocks", "ssr",
+        // 只列 mihomo adapter 真正支持的类型名。
+        // `https` / `socks5-tls` / `shadowsocks` 是用户写法，由
+        // StreamProxyEngine.resolveType 翻译成 http+tls / socks5+tls / ss。
+        // 不在这里放 mihomo 不认识的类型——那样只会构造失败。
+        case "http", "https", "socks5", "socks5-tls", "shadowsocks",
+             "trojan", "vmess", "vless", "ss", "ssr",
              "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",
-             "masque", "trusttunnel", "shadowquic", "shadowtls", "mieru":
+             "masque", "trusttunnel", "shadowquic", "mieru", "openvpn":
             return type.lowercased()
         default: return nil
         }

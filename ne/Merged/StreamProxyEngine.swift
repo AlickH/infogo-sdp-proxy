@@ -61,19 +61,33 @@ final class StreamProxyEngine: TunnelEngine {
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
     }
 
+    /// 用户写的类型名 → mihomo 的类型名 + 隐式字段。
+    ///
+    /// 配置文件沿用 Surge 的写法（`https`、`socks5-tls` 是独立类型），
+    /// 但 mihomo 里它们是 `http` / `socks5` 加上 `tls: true`。
+    /// `shadowsocks` 的正式类型名是 `ss`。翻译只做这一层，不引入兜底。
+    private static func resolveType(_ type: String) -> (type: String, extra: [String: Any]) {
+        switch type {
+        case "https":       return ("http", ["tls": true])
+        case "socks5-tls":  return ("socks5", ["tls": true])
+        case "shadowsocks": return ("ss", [:])
+        default:            return (type, [:])
+        }
+    }
+
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
+        let resolved = Self.resolveType(proxyType)
         // 构造 mihomo 需要的 JSON 配置
         var mapping: [String: Any] = [
             "name": name,
-            "type": proxyType,
+            "type": resolved.type,
         ]
+        for (k, v) in resolved.extra { mapping[k] = v }
+        // 字段原样透传。mihomo 的 decoder 开了 WeaklyTypedInput，
+        // 配置里写成字符串的数字（port: "443"）会被正确解析，
+        // 不需要在这里做类型转换——那只会多一层需要维护的映射。
         for (k, v) in rawConfig where !v.isEmpty {
-            switch k {
-            case "port":
-                if let n = Int(v) { mapping[k] = n } else { mapping[k] = v }
-            default:
-                mapping[k] = v
-            }
+            mapping[k] = v
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: mapping),
