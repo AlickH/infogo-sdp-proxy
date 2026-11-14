@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `7649847`（`feat(proxy): AnyTLS 会话复用（一条 TLS 多流 + 空闲回收）`）。
+> 截至提交 `d86e3bf`（`fix(anytls): 会话池在 init 里创建，避免 lazy 初始化的并发竞争`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `7649847` |
+| 最新提交 | `d86e3bf` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `d86e3bf` | AnyTLS 会话池改为 init 时创建（lazy 不是线程安全的） |
 | `7649847` | AnyTLS 会话复用（一条 TLS 多流、空闲 60s 回收） |
 | `e8664f2` | gRPC 传输层（HTTP/2 + protobuf Hunk）；三个协议支持 `network: grpc` |
 | `5ff307e` | SS2022 多用户（SIP023 EIH）+ 共享 AES-ECB |
