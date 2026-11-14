@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `bb7dcf3`（`feat(zerotier): MPL-2.0 的 ZeroTier Go 桥 + xcframework`）。
+> 截至提交 `92e5a51`（`feat(zerotier): 并入 Tsbridge framework，接入 MergedProvider 引擎`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `bb7dcf3` |
+| 最新提交 | `92e5a51` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,7 +49,8 @@
 
 | 提交 | 内容 |
 |---|---|
-| `bb7dcf3` | ZeroTier Go 桥（MPL-2.0 zerotier-go + iplink）+ xcframework + Swift runtime |
+| `92e5a51` | ZeroTier 并入 Tsbridge framework + ZeroTierEngine（动态 managed routes） |
+| `bb7dcf3` | ZeroTier Go 桥（MPL-2.0 zerotier-go + iplink）+ Swift runtime |
 | `8db841e` | 原生 ShadowsocksR（origin/plain + aes-128/192/256-cfb） |
 | `8c139c3` | 原生 TUIC v5（QUIC TCP、连接复用、datagram 心跳） |
 | `d86e3bf` | AnyTLS 会话池改为 init 时创建（lazy 不是线程安全的） |
@@ -100,7 +101,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | TUIC 关键坑 | 不开 `maxDatagramFrameSize` 时服务端心跳失败，长下载在 ~80MB 报 `NWError 57`；开启后稳定 |
 | SSR | 自写测试服务器先由 mihomo 的 ssr 出站拉通（200 OK），再由原生客户端拉通；50MB 回环 554 MB/s；aes-128/192/256-cfb 各测一次 |
 | SSR supports | tls obfs / auth_aes128_md5 / chacha / aes-128 / 默认值六种组合全部符合预期 |
-| ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞；SDPNE 链接 Zerotier.framework 构建通过 |
+| ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
+| ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
@@ -158,7 +160,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 4 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
 | 5 | TUIC 的 UDP（Packet/datagram）与 `sni != server` 节点走 Go（TCP 已原生） | 🟡 部分原生 |
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 7 | ZeroTier 桥已就绪，但尚未接入 MergedProvider 的路由/settings/UI（仍走 mihomo 的 zerotier 出站） | 🟡 待接 |
+| 7 | ZeroTier 引擎已接入 MergedProvider，但真实网络端到端、状态 UI、DNS 尚未验证 | 🟡 待验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
 | 9 | EasyTier（Rust 核 / easytier-go 均 LGPL-3.0）未决；闭源 App Store 需商业许可/开源/独立进程/clean-room | 🟠 许可决策 |
 | 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
@@ -168,8 +170,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. ZeroTier 接入 MergedProvider（managed routes / settings / 配置 UI），
-   然后删掉 mihomo 的 zerotier 出站
+1. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 2. EasyTier 许可方案（商业许可 / 开源 / 独立进程 / clean-room）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
@@ -194,7 +195,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | gRPC（HTTP/2 + protobuf Hunk）与传输层选择 |
 | `ne/Proxy/TUICDialer.swift` | TUIC v5（NetworkConnection<QUIC>、TLS exporter、连接复用） |
 | `ne/Proxy/SSRDialer.swift` | SSR（EVP_BytesToKey、CFB128、origin/plain） |
-| `ztbridge/`、`scripts/build-ztbridge.sh`、`ne/ZeroTierRuntime.swift` | ZeroTier（MPL zerotier-go + iplink、gomobile xcframework、裸 IP 包桥） |
+| `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier（MPL zerotier-go + iplink、并入 Tsbridge、动态 managed routes） |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
