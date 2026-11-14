@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `b71c928`（`fix(easytier): UDP isComplete 不是连接关闭；真实 UDP 双向自检 8/8`）。
+> 截至提交 `26610a7`（`docs: 状态快照更新到 EasyTier 真实 UDP`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `b71c928` |
+| 最新提交 | `26610a7` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -152,6 +152,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | Snell v6 | `version=6, mode=unshaped` 复用 v4 记录层（padding=0，PSK 12–255）；本机 mihomo v6 unshaped + HTTP 目标 200 PASS；默认 shaped/unsafe-raw 回退 |
 | 许可证审计 | `docs/LICENSE-AUDIT.md` + `scripts/audit-licenses.sh`；full mihomo 119 包 / lite 0 包；strings full 44,024 / lite 0；许可证/NOTICE 齐全 |
 | lite Release App | `scripts/build-app-lite.sh`：SDP 2.9MB / SDPNE 53MB / mihomo strings 0；full Release SDPNE 84MB / 8707；`docs/SHIPPING.md` 验证清单 |
+| lite 重新构建 | 2026-11-15 用最新代码重建：含 EasyTier UDP `isComplete` 修复、Snell v6 unshaped；framework 构建后恢复 full 348MB |
 | 路由表自检 | `scripts/run-route-table-selftest.sh`：mask/前缀、最长前缀、/0、/32、stream policy、TCP/UDP/带选项端口 23 项全过 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |

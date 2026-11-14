@@ -10,6 +10,10 @@
 lite 脚本会临时把 `Vendor/Tsbridge.xcframework` 换成 nomihomo 版本，构建完自动恢复 full。
 产物：`build/lite/SDP.app`（未签名，2.9MB App + 53MB NE）。
 
+> 2026-11-15 重新构建：已包含 EasyTier 真实 UDP 修复（`isComplete`）、
+> Snell v6 unshaped、路由表自检。lite NE 53MB / mihomo strings 0；
+> full Release NE 84MB / 8707。
+
 lite 下不可用（会明确报错/不注册）：mieru、sudoku、shadowquic、openvpn、masque、
 Snell 的 http/tls obfs 与 v6、HY2 以外的 mihomo-only 变体。
 
