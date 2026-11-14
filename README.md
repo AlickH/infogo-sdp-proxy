@@ -377,6 +377,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/TSTunnelSelfTest.swift` | 宿主层端到端自检（40 项，无需签名/引擎/扩展上下文） |
 | `Tools/EasyTierSelfTest.swift`、`scripts/run-easytier-selftest.sh` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6） |
 | `Tools/EasyTierUDPSelfTest.swift`、`scripts/run-easytier-udp-selftest.sh` | EasyTier 真实 UDP 自检（UDP listener/bootstrap/双向会话/路由/IPv4 包，8 项） |
+| `Tools/TUICUDPSelfTest.swift`、`scripts/run-tuic-udp-selftest.sh` | TUIC v5 UDP（Packet/datagram）自检；需要 sing-box，且 Network.framework QUIC 在 Surge 下会失败 |
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/NativeProbeSelfTest.swift`、`Tools/SOCKS5TestServer.py`、`scripts/run-native-probe-selftest.sh` | 原生延迟探测的运行时自检（本地 SOCKS5 服务端 + `DialerRegistry.probe`） |
 | `Tools/RouteTableSelfTest.swift`、`scripts/run-route-table-selftest.sh` | 路由表/IPPrefix 自检：最长前缀、/0、/32、stream policy、IHL 端口解析（23 项） |
