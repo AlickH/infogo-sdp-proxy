@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `05b4d67`（`docs(license): 许可证审计；补 Hysteria/Tailscale/传输库许可与复核脚本`）。
+> 截至提交 `cbb9154`（`feat(hy2): 端口跳跃（udphop）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `05b4d67` |
+| 最新提交 | `cbb9154` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `cbb9154` | HY2 端口跳跃（udphop）；VPS range 服务端 + baidu 200 PASS |
 | `05b4d67` | 许可证审计；lite 0 个 mihomo 包，full 119；NOTICE/许可补齐 |
 | `f2b3142` | Snell 帧/版本单测；obfs 配置明确拒绝并回退 |
 | `5f14ab3` | Snell v1–v3（shadowaead）+ v4；四种版本 Go 都拿到 HTTP 200 |
