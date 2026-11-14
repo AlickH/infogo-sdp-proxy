@@ -1,3 +1,5 @@
+//go:build !nomihomo
+
 package tsbridge
 
 // 协议类型表的权威测试。

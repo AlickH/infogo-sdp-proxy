@@ -124,6 +124,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 引擎自检 | mock transport：managed IPv4/路由去重/MTU/DNS/动态路由/start 透传/deliver/stop，23 项全过 |
 | VLESS REALITY | `tsbridge/xray.go`（Xray-core MPL）；懒启动；最小组件集；本地 Xray 26.11.9 REALITY+Vision 服务端，Swift E2E 拿到 `HTTP/1.1 301`；SDPNE/SDP 构建通过 |
 | 订阅覆盖 | vless 60（REALITY→Xray）、trojan 58、hysteria2 35、anytls 7、ss 2 全部走原生（TCP）；mihomo 仅为未迁移长尾保留 |
+| GPL-free lite | `nomihomo` 构建：mihomo 不进入二进制；framework 220MB / SDPNE 55MB（full 347MB / 86.6MB）；REALITY E2E 通过；SDPNE/SDP 构建通过 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |

@@ -414,9 +414,16 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 
    ```bash
    ./scripts/build-tsbridge.sh
-   # 默认产物 /tmp/Tsbridge.xcframework（约 234MB，arm64 + x86_64 静态库）
-   # 同一个 Go runtime 里同时包含 Tailscale 和 ZeroTier（两个独立 Go 静态库
-   # 会产生 _crosscall2 / _IncGoRef 等重复符号，所以必须合成一个 framework）
+   # 默认产物 /tmp/Tsbridge.xcframework（约 347MB，arm64 + x86_64 静态库）
+   # 同一个 Go runtime 里同时包含 Tailscale、ZeroTier、HY2、Xray REALITY
+   # （两个独立 Go 静态库会产生 _crosscall2 / _IncGoRef 等重复符号，
+   # 所以必须合成一个 framework）
+
+   # GPL-free lite 构建（不含 mihomo；原生协议可用，长尾协议会明确报错）：
+   GOPROXY=https://goproxy.cn,direct TSBRIDGE_TAGS="no_tailscale,nomihomo" \
+     TSBRIDGE_XCFWK=/tmp/lite/Tsbridge.xcframework ./scripts/build-tsbridge.sh
+   # 注意产物 basename 必须是 Tsbridge.xcframework，Swift module 才叫 Tsbridge。
+   # lite: framework 220MB / SDPNE 55MB；full: 347MB / 86.6MB。
    ```
 
    `tsbridge/` 是独立 Go module，把 `tailscale.com/tsnet` 封装成 gobind 兼容的极简 API：`TsbridgeStart / Stop / Status / Logout / LoginInteractive / Version`（状态 JSON）与 `TsbridgeDeliverInboundPacket / ReadOutboundPacket`（裸 IP 包搬运）。直接 `gomobile bind tailscale.com/tsnet` 会因多返回值方法等复杂类型报错甚至 panic，所以必须走这层封装。`packetdevice.go` 实现 `tun.Device` 并注入 `tsnet.Server.Tun`。生成的头文件在 `Tsbridge.framework/Headers/Tsbridge.objc.h`。

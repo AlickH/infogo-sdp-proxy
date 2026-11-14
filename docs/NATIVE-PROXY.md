@@ -208,6 +208,12 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
   以及 HY2 的 gecko/端口跳跃变体仍回退 mihomo；GPL 问题仍在，迁移完成前
   公开分发必须先解决。
 - 仅自用/内部使用：不触发；公开分发二进制：整个 App 需按 GPLv3 开源。
+- **已有 GPL-free lite 构建**：`TSBRIDGE_TAGS="no_tailscale,nomihomo"` 时
+  `tsbridge/proxies.go` 被 `//go:build !nomihomo` 排除，`proxies_stub.go`
+  让未迁移协议显式报错；mihomo 不进入二进制。lite framework 220MB、
+  SDPNE 55MB（full 347MB / 86.6MB）。订阅里的原生节点（vless REALITY、
+  trojan、HY2、anytls、ss）在 lite 下全部可用；长尾协议不可用。
+  要发 App Store 可先用 lite，长尾迁移完再把 full 做成默认。
 
 ### 4.9 部分模块没有 LICENSE 文件
 
