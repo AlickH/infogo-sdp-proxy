@@ -65,6 +65,9 @@ func SnellNew(configJSON string) (int32, error) {
 	if cfg.PSK == "" {
 		return -1, fmt.Errorf("snell 缺少 psk")
 	}
+	if obfs := strings.ToLower(stringField(mapping, "obfs")); obfs != "" {
+		return -1, fmt.Errorf("snell 原生不支持 obfs=%s，回退 Go", obfs)
+	}
 	if cfg.Version == 0 {
 		cfg.Version = 4
 	}
@@ -333,6 +336,10 @@ type snellLegacyConn struct {
 	readBuf    []byte
 }
 
+func snellLegacyKey(psk, salt []byte, keyLen int) []byte {
+	return argon2.IDKey(psk, salt, 3, 8, 1, 32)[:keyLen]
+}
+
 func snellLegacyAEAD(key []byte, version int) (cipher.AEAD, error) {
 	if version == 1 {
 		return chacha20poly1305.New(key)
@@ -359,7 +366,7 @@ func dialSnellLegacy(server, serverPort string, psk []byte, version int,
 		conn.Close()
 		return nil, err
 	}
-	key := argon2.IDKey(psk, salt, 3, 8, 1, 32)[:keyLen]
+	key := snellLegacyKey(psk, salt, keyLen)
 	aead, err := snellLegacyAEAD(key, version)
 	if err != nil {
 		conn.Close()
