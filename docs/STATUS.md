@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `01d1fe8`（`feat(easytier): vendored MIT Swift core (Spotier) + EasyTierEngine`）。
+> 截至提交 `413a7f3`（`test(easytier): 两个本地 MeshEngine 的 IPv4/IPv6 转发自检`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `01d1fe8` |
+| 最新提交 | `413a7f3` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `413a7f3` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6，8/8） |
 | `01d1fe8` | EasyTier 改用 Spotier 的 MIT 纯 Swift 内核 + EasyTierEngine（不再链接 LGPL） |
 | `92e5a51` | ZeroTier 并入 Tsbridge framework + ZeroTierEngine（动态 managed routes） |
 | `bb7dcf3` | ZeroTier Go 桥（MPL-2.0 zerotier-go + iplink）+ Swift runtime |
@@ -104,7 +105,8 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | SSR supports | tls obfs / auth_aes128_md5 / chacha / aes-128 / 默认值六种组合全部符合预期 |
 | ZeroTier 桥 | `go test` 在 ad-hoc 网络 `ff00160050000000` 拿到 `fcaf:...` 地址；Stop 解除 ReadOutboundPacket 阻塞 |
 | ZeroTier 引擎 | 并入 Tsbridge（两个 Go 静态库会重复 _crosscall2 等符号）；SDPNE / SDP 构建通过；managed routes 变化时 dispatcher.refreshRoutes 重建路由表 |
-| EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过；真实双机互通待验证 |
+| EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
+| EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过；真实 UDP/双设备待验证 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
