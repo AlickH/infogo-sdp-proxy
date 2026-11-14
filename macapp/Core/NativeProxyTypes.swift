@@ -30,6 +30,8 @@ enum NativeProxyTypes {
               hint: "填 server / port / password，通常配 sni"),
         .init(type: "anytls", title: "AnyTLS",
               hint: "填 server / port / password，通常配 sni"),
+        .init(type: "tuic", title: "TUIC v5",
+              hint: "QUIC：填 server / port / uuid / password"),
         .init(type: "ss", title: "Shadowsocks",
               hint: "填 server / port / cipher / password（经典 AEAD 或 2022）"),
         .init(type: "vless", title: "VLESS",

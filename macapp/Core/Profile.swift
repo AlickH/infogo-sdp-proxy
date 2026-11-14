@@ -361,6 +361,16 @@ struct Profile: Equatable {
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
+            case "tuic":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("uuid", "UUID"),
+                    .init("password", "密码", secret: true),
+                    .init("alpn", "ALPN", hint: "h3"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
             case "anytls":
                 return [
                     .init("server", "服务器"),

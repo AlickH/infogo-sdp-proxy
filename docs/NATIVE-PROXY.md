@@ -22,6 +22,7 @@
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
 | WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
 | gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
+| TUIC v5（QUIC TCP，连接复用） | `ne/Proxy/TUICDialer.swift` | 与 sing-box 互通，200MB 8.5 MB/s（sing-box 客户端同路径 7.9） |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
@@ -65,6 +66,7 @@
 | vmess (gRPC) | 18.6 MB/s |
 | vless (gRPC) | 18.9 MB/s |
 | trojan (gRPC + TLS) | 18.2 MB/s |
+| tuic（TCP，QUIC） | 8.5 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -101,7 +103,7 @@
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 tcp / ws / grpc） |
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
-| 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 待决策（可做，工作量大） |
+| 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 | Go（Brutal / Salamander / 0-RTT 不可得） | 保持 Go |
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
@@ -128,9 +130,11 @@
 - **REALITY：保持 Go。** 需要自定义 ClientHello（浏览器指纹 + 特定扩展顺序），
   系统 TLS 只能设置版本/套件/ALPN/SNI。自写 TLS 或引入 BoringSSL/uTLS 是数月级
   工程且要自己扛安全维护；uTLS（BSD-3）作为 Go 侧依赖继续用。
-- **TUIC：暂缓，可做。** `NWProtocolQUIC` 能提供 QUIC 流，TUIC 的认证/流复用
-  可以在其上实现；但 UDP relay、0-RTT、拥塞控制细节需要单独验证，排在长尾协议
-  之前但不阻塞当前发布。
+- **TUIC：TCP 已原生。** macOS 26 的 `NetworkConnection<QUIC>` 能开双向/单向流
+  和 datagram，认证（TLS exporter）、Connect、流复用都已实现并用 sing-box 验证。
+  两个边界：原生转发层本来就没有 UDP，TUIC 的 Packet / datagram 仍走 Go；
+  新 API 的 SNI 固定取 endpoint host，`sni != server` 的节点（多为 CDN 靠 SNI
+  选证书）由 `supports()` 拒绝、继续走 Go。
 
 ---
 
@@ -323,7 +327,24 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - service 名取自 `grpc-opts.grpc-service-name` / `grpc-service-name`，
   默认 `GunService`；path 固定 `/<service>/Tun`。TLS 时强制 ALPN `h2`。
 
-### 4.20 抓协议 bug 的方法
+### 4.20 TUIC v5
+
+- 用 macOS 26 的新并发 API：`NetworkConnection<QUIC>` + `openStream` +
+  `conn.datagrams`，不是老的 `NWConnection`（老 API 没有 QUIC 多流/datagram）。
+- 认证 token：`sec_protocol_metadata_create_secret_with_context`，
+  label = uuid 的 16 字节原始值（不是 36 字符字符串），context = 原始口令，32 字节。
+- **必须开 `maxDatagramFrameSize`**：TUIC 服务端的心跳走 QUIC datagram，客户端
+  不宣告 datagram 支持时服务端会报 `send heartbeat: datagram support disabled`
+  并关掉整条连接。200MB 下载表现为跑到 ~80MB 时 `NWError 57`。
+- 默认 QUIC 窗口偏小，显式调大 `initialMaxData`（64MB）、
+  `initialMaxStreamDataBidirectionalLocal`（16MB）；仍只有 ~8.5 MB/s，
+  同路径 sing-box 客户端 7.9 MB/s，说明瓶颈在服务端/线路的 QUIC，不在本实现。
+- 一个节点一条 QUIC 连接：认证一次，后续所有 TCP 连接复用；并发 connect 用
+  Task 缓存串行化建连，否则同时发起时会各建一条。
+- 客户端每 10 秒发一次 Heartbeat datagram（`[0x05][0x04]`）。
+- SNI 限制见上文决策；`supports()` 对 `sni != server` 返回 false。
+
+### 4.21 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -441,9 +462,8 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. TUIC 原生（`NWProtocolQUIC`，可做但工作量大；见第三节决策）
-2. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
-3. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
-4. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
+1. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+2. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
+3. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
-   现在删会直接砍掉 HY2 / REALITY / TUIC / 长尾协议，违反「协议不精简」。
+   现在删会直接砍掉 HY2 / REALITY / TUIC UDP / 长尾协议，违反「协议不精简」。

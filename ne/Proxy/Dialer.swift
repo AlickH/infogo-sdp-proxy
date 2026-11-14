@@ -92,6 +92,7 @@ final class DialerRegistry: @unchecked Sendable {
         HTTPProxyDialer.self,
         TrojanDialer.self,
         AnyTLSDialer.self,
+        TUICDialer.self,
         ShadowsocksDialer.self,
         VLESSDialer.self,
         VMessDialer.self,
