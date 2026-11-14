@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `12e450c`（`build: 把传输库打包成 SDPTransport.xcframework，Swift import 验证`）。
+> 截至提交 `a3865f6`（`feat(hy2): 原生 Hysteria2 TCP（官方 MIT Go 库）+ 引擎/菜单接入`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `12e450c` |
+| 最新提交 | `a3865f6` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `a3865f6` | Hysteria2 原生 TCP（官方 MIT Go 库）+ Salamander；引擎/菜单接入 |
 | `12e450c` | 传输库打包 SDPTransport.xcframework；Swift import 探针 + NE 链接通过 |
 | `a67f756` | BoringSSL+ngtcp2+nghttp3+nghttp2 静态库构建 spike（探针跑通） |
 | `d70b959` | EasyTier 保留占位 peer 修复；in-memory 连续 3 次 8/8 |
@@ -115,6 +116,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | ZeroTier 引擎自检 | mock transport：managed IPv4/路由去重/MTU/DNS/动态路由/start 透传/deliver/stop，23 项全过 |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
+| Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 两个 MeshEngine 各开 UDP listener：peer 能互相发现；单向 bootstrap 下 B→A session 建立、A→B 仍未建立；UDPTransport 连接复用/listener 回包 + 占位 peer 修复保留，握手仍是 WIP |
@@ -186,7 +188,8 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. 传输库打包成 xcframework/C module，挑一个 QUIC 协议接入（MASQUE / HY2 / TUIC UDP / REALITY）
+1. Hysteria2 UDP（QUIC datagram）与 engine 的 UDP 数据面；gecko/端口跳跃/带宽配置
+2. 传输库 C 栈接 REALITY / MASQUE（TUIC UDP 其次）
 2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
