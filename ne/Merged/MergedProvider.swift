@@ -711,7 +711,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let runtime = cfg[proxy.name.lowercased()] as? [String: Any] {
                 for (k, v) in runtime { fields[k] = String(describing: v) }
             }
-            if engine.register(policy: proxy.name, type: proxy.type, config: fields) {
+            if engine.register(policy: proxy.name, type: proxy.type,
+                               config: fields, maps: proxy.maps) {
                 added += 1
                 if let h = fields["test-host"], let p = Int(fields["test-port"] ?? "443") {
                     engine.setProbeTarget(policy: proxy.name, host: h, port: p)

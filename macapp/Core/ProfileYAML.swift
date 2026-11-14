@@ -226,10 +226,21 @@ enum ProfileYAML {
             guard let name = item["name"] as? String, !name.isEmpty else { return }
             let type = (item["type"] as? String) ?? ""
             var fields: [String: String] = [:]
+            var maps: [String: [String: String]] = [:]
             for (k, v) in item {
-                if let s = v as? String { fields[k] = s }
+                if let s = v as? String {
+                    fields[k] = s
+                } else if let nested = v as? [String: Any] {
+                    // 嵌套 map：值里偶尔还有 null，转成字符串时跳过
+                    var sub: [String: String] = [:]
+                    for (nk, nv) in nested {
+                        if let ns = nv as? String { sub[nk] = ns }
+                    }
+                    if !sub.isEmpty { maps[k] = sub }
+                }
             }
-            profile.proxies.append(.init(name: name, type: type, fields: fields))
+            profile.proxies.append(.init(name: name, type: type,
+                                         fields: fields, maps: maps))
         case "proxy-groups", "proxy_groups":
             guard let name = item["name"] as? String, !name.isEmpty else { return }
             let type = (item["type"] as? String) ?? "select"
@@ -263,7 +274,7 @@ enum ProfileYAML {
     ///
     /// 按引号外的逗号切分——名称里常含逗号与中文冒号（'剩余流量：3.11 TB'），
     /// 简单 split(",") 会切坏。
-    static func parseFlowMap(_ s: String) -> [String: String] {
+    static func parseFlowMap(_ s: String) -> [String: Any] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("{") { body.removeFirst() }
         if body.hasSuffix("}") { body.removeLast() }
@@ -283,13 +294,18 @@ enum ProfileYAML {
         }
         if !buf.isEmpty { parts.append(buf) }
 
-        var out: [String: String] = [:]
+        var out: [String: Any] = [:]
         for part in parts {
             guard let colon = part.firstIndex(of: ":") else { continue }
             let k = part[..<colon].trimmingCharacters(in: .whitespaces)
             let v = part[part.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !k.isEmpty else { continue }
-            out[k] = unquote(v)
+            if v.hasPrefix("{") {
+                // 嵌套 map：reality-opts / ws-opts / grpc-opts 长这样
+                out[k] = parseFlowMap(v)
+            } else {
+                out[k] = unquote(v)
+            }
         }
         return out
     }
@@ -315,6 +331,12 @@ enum ProfileYAML {
             for (k, v) in p.fields.sorted(by: { $0.key < $1.key })
             where k != "name" && k != "type" {
                 out.append("    \(k): \(v)")
+            }
+            // 嵌套 map 用行内写法输出，与订阅里的原样一致
+            for (k, sub) in p.maps.sorted(by: { $0.key < $1.key }) {
+                let inner = sub.sorted(by: { $0.key < $1.key })
+                    .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
+                out.append("    \(k): { \(inner) }")
             }
         }
 

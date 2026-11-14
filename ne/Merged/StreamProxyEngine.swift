@@ -89,8 +89,9 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 注册一个上游代理。返回是否成功。
     @discardableResult
-    func register(policy: String, type: String, config: [String: String]) -> Bool {
-        let json = Self.makeJSON(type: type, config: config)
+    func register(policy: String, type: String, config: [String: String],
+                  maps: [String: [String: String]] = [:]) -> Bool {
+        let json = Self.makeJSON(type: type, config: config, maps: maps)
         guard !json.isEmpty else { return false }
 
         var handle: Int32 = -1
@@ -108,10 +109,14 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 构造 mihomo 需要的 JSON。抽出来是为了 register 与延迟探测共用。
-    static func makeJSON(type: String, config: [String: String]) -> String {
+    static func makeJSON(type: String, config: [String: String],
+                         maps: [String: [String: String]] = [:]) -> String {
         let resolved = resolveType(type.lowercased())
         var mapping: [String: Any] = ["name": type, "type": resolved.type]
         for (k, v) in resolved.extra { mapping[k] = v }
+        // 嵌套 map（reality-opts / ws-opts / grpc-opts）原样传下去，
+        // mihomo 的 decoder 期望的是对象而不是字符串
+        for (k, v) in maps { mapping[k] = v }
         for (k, v) in config where !v.isEmpty {
             if arrayFields.contains(k) {
                 let items = v.split(separator: ",")

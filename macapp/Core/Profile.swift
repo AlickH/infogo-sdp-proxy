@@ -112,6 +112,12 @@ struct Profile: Equatable {
         var type: String
         /// 原始字段，各类型自己解释
         var fields: [String: String] = [:]
+        /// 嵌套字段，如 reality-opts / ws-opts / grpc-opts。
+        ///
+        /// 订阅里这些是内联 map（`reality-opts: { public-key: x }`），
+        /// 塞不进 [String: String]。带 reality 的 VLESS 节点全靠它，
+        /// 丢了就注册失败——实测 163 个节点里有 60 个因此失败。
+        var maps: [String: [String: String]] = [:]
         var id: String { name }
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
