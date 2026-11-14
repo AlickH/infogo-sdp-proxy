@@ -85,7 +85,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in nodeSpecs { configs[spec.id] = spec.config }
         for engine in engineList {
             let c = configs[engine.name] ?? [:]
-            Diag.log("merged", "引擎 \(engine.name) 配置键: \(c.keys.sorted().joined(separator: ","))")
+            // 只打非敏感值，便于核对配置来源
+            func brief(_ v: Any) -> String {
+                if let a = v as? [String] { return "[" + a.joined(separator: ",") + "]" }
+                if let a = v as? [Any] { return "[" + a.map { "\($0)" }.joined(separator: ",") + "]" }
+                return "\(v)"
+            }
+            let safe = c.filter { $0.key != "privateKey" && $0.key != "token" && $0.key != "authKey" }
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\(brief($0.value))" }
+                .joined(separator: " ")
+            Diag.log("merged", "引擎 \(engine.name) 配置: \(safe)")
             engine.prepare(config: c)
         }
         Diag.log("merged", "路由规划 " +
