@@ -147,8 +147,17 @@ enum ProfileYAML {
                         if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
                             providerFieldIndent = fieldIndent
                         }
-                        if key == "url", fieldIndent == providerFieldIndent {
-                            profile.proxyProviders[providerName] = unquote(rest)
+                        if fieldIndent == providerFieldIndent {
+                            var entry = profile.proxyProviders[providerName]
+                                ?? Profile.ProxyProvider(name: providerName, url: "")
+                            switch key {
+                            case "url":            entry.url = unquote(rest)
+                            case "filter":         entry.filter = unquote(rest)
+                            case "exclude-filter": entry.excludeFilter = unquote(rest)
+                            case "interval":       entry.interval = Int(unquote(rest)) ?? entry.interval
+                            default: break
+                            }
+                            profile.proxyProviders[providerName] = entry
                         }
                     }
                 }
@@ -367,10 +376,15 @@ enum ProfileYAML {
         if !profile.proxyProviders.isEmpty {
             out.append("proxy-providers:")
             for name in profile.proxyProviders.keys.sorted() {
-                guard let url = profile.proxyProviders[name] else { continue }
+                guard let p = profile.proxyProviders[name] else { continue }
                 out.append("  \(name):")
                 out.append("    type: http")
-                out.append("    url: \"\(url)\"")
+                out.append("    url: \"\(p.url)\"")
+                out.append("    interval: \(p.interval)")
+                if !p.filter.isEmpty { out.append("    filter: \"\(p.filter)\"") }
+                if !p.excludeFilter.isEmpty {
+                    out.append("    exclude-filter: \"\(p.excludeFilter)\"")
+                }
             }
         }
 

@@ -1,106 +1,86 @@
 import SwiftUI
 
-/// 代理页：一个列表，两类内容。
+/// 代理页：两类内容，代理在上、代理组在下。
 ///
-/// - **代理组**：订阅源（proxy-providers）与自编排的策略组
 /// - **代理**：自己在配置里写的单个节点
+/// - **代理组**：订阅源（proxy-providers）。点进去是该订阅的节点列表，
+///   标题用订阅名，不暴露链接；右键可以改链接、过滤规则、更新周期。
 ///
-/// 订阅里的几百个节点不在这里平铺——它们挂在各自的订阅源下，点开才展开。
-/// 平铺的话列表会长到没法用，而且机场节点用户基本不会逐个去改。
+/// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
+/// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
-    /// 正在查看/编辑的对象
-    @State private var editing: EditTarget?
-
-    private enum EditTarget: Identifiable {
-        case subscription(String, String)          // 名称, URL
-        case group(String)                         // 组名
-        case proxy(String)                         // 代理名
-        var id: String {
-            switch self {
-            case .subscription(let n, _): return "sub:\(n)"
-            case .group(let n): return "group:\(n)"
-            case .proxy(let n): return "proxy:\(n)"
-            }
-        }
-    }
+    @State private var viewingProvider: String?
+    @State private var editingProvider: String?
 
     var body: some View {
-        // 用 Form + .formStyle(.grouped)：这就是 macOS「系统设置」的组件，
-        // 自带灰底白卡的层次与亮暗适配。手写 background/listRowBackground
-        // 只会和系统色打架——之前正是这么写才在亮色下糊成一片。
         Form {
             Section {
-                if subscriptions.isEmpty {
-                    Text("没有订阅源。在配置文件的 proxy-providers 里声明，或用配置面板导入。")
+                if store.profile.proxies.isEmpty {
+                    Text("还没有节点。用配置面板添加，或在配置文件里写 proxies。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
-                ForEach(subscriptions, id: \.name) { sub in
-                    Button {
-                        editing = .subscription(sub.name, sub.url)
-                    } label: {
-                        row(title: sub.name,
-                            subtitle: sub.url,
-                            trailing: "\(sub.count) 个节点",
-                            icon: "arrow.down.circle")
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ForEach(store.effective.proxyGroups) { g in
-                    Button {
-                        editing = .group(g.name)
-                    } label: {
-                        row(title: g.name,
-                            subtitle: groupSubtitle(g),
-                            trailing: "\(g.proxies.count) 个成员",
-                            icon: "point.3.connected.trianglepath.dotted")
-                    }
-                    .buttonStyle(.plain)
-                }
-            } header: {
-                Text("代理组")
-            } footer: {
-                Text("订阅源是远端节点列表；策略组决定规则引用时走哪个成员。")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-            }
-
-            Section {
-                if store.effective.proxies.isEmpty {
-                    Text("还没有节点。用配置面板添加，或配置文件里写 proxies。")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                ForEach(store.effective.proxies) { p in
-                    Button {
-                        editing = .proxy(p.name)
-                    } label: {
-                        row(title: p.name,
-                            subtitle: proxySubtitle(p),
-                            trailing: p.type,
-                            icon: icon(for: p.type))
-                    }
-                    .buttonStyle(.plain)
+                // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
+                // 属于各自的订阅源，挂在下面的「代理组」里，不该混进这里。
+                ForEach(store.profile.proxies) { p in
+                    row(title: p.name,
+                        subtitle: proxySubtitle(p),
+                        trailing: p.type,
+                        icon: icon(for: p.type))
                 }
             } header: {
                 Text("代理")
             } footer: {
-                Text("每个节点是一个出口。规则里直接写节点名也可以。")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                Text("每个节点是一个出口。规则里可以直接写节点名。")
+            }
+
+            Section {
+                if providers.isEmpty {
+                    Text("没有订阅。在配置文件里声明 proxy-providers，或用配置面板导入。")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                ForEach(providers, id: \.name) { p in
+                    Button {
+                        viewingProvider = p.name
+                    } label: {
+                        row(title: p.name,
+                            subtitle: providerSubtitle(p),
+                            trailing: "\(p.count) 个节点",
+                            icon: "arrow.down.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("编辑订阅…") { editingProvider = p.name }
+                        Button("立即更新") { refresh(p.name) }
+                    }
+                }
+            } header: {
+                Text("代理组")
+            } footer: {
+                Text("订阅源是远端节点列表。右键可以修改链接、过滤规则与更新周期。")
             }
         }
         .formStyle(.grouped)
-        .sheet(item: $editing) { target in
-            switch target {
-            case .subscription(let name, let url):
-                SubscriptionSheet(name: name, url: url)
-            case .group(let name):
-                GroupSheet(model: model, name: name)
-            case .proxy(let name):
-                ProxyDetailSheet(model: model, name: name)
-            }
+        .sheet(item: Binding(
+            get: { viewingProvider.map(NameBox.init) },
+            set: { viewingProvider = $0?.name }
+        )) { box in
+            ProviderNodesSheet(name: box.name)
         }
+        .sheet(item: Binding(
+            get: { editingProvider.map(NameBox.init) },
+            set: { editingProvider = $0?.name }
+        )) { box in
+            ProviderEditSheet(name: box.name)
+        }
+    }
+
+    /// sheet(item:) 需要一个 Identifiable，String 不满足
+    private struct NameBox: Identifiable {
+        let name: String
+        var id: String { name }
     }
 
     // MARK: - 行
@@ -123,9 +103,7 @@ struct ProxiesPane: View {
                 }
             }
             Spacer()
-            Text(trailing)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+            Text(trailing).font(.system(size: 10)).foregroundStyle(.secondary)
             Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(.tertiary)
@@ -136,31 +114,35 @@ struct ProxiesPane: View {
 
     // MARK: - 数据
 
-    private struct Subscription {
+    private struct ProviderRow {
         let name: String
         let url: String
+        let filter: String
+        let excludeFilter: String
+        let interval: Int
         let count: Int
     }
 
-    private var subscriptions: [Subscription] {
-        store.profile.proxyProviders
-            .sorted { $0.key < $1.key }
-            .map { name, url in
-                Subscription(name: name, url: url,
-                             count: ProxyProviderLoader.cached(url: url).count)
-            }
+    private var providers: [ProviderRow] {
+        store.profile.proxyProviders.sorted { $0.key < $1.key }.map { name, p in
+            let nodes = Profile.applyFilters(ProxyProviderLoader.cached(url: p.url),
+                                             filter: p.filter,
+                                             excludeFilter: p.excludeFilter)
+            return ProviderRow(name: name, url: p.url, filter: p.filter,
+                               excludeFilter: p.excludeFilter,
+                               interval: p.interval, count: nodes.count)
+        }
     }
 
-    private func groupSubtitle(_ g: Profile.ProxyGroup) -> String {
-        var parts = [g.type]
-        if !g.use.isEmpty { parts.append("订阅 " + g.use.joined(separator: "、")) }
-        if !g.filter.isEmpty { parts.append("保留 /\(g.filter)/") }
-        if !g.excludeFilter.isEmpty { parts.append("排除 /\(g.excludeFilter)/") }
+    /// 副标题只显示过滤信息，不显示链接——链接在右键的编辑里
+    private func providerSubtitle(_ p: ProviderRow) -> String {
+        var parts: [String] = ["每 \(p.interval / 60) 分钟更新"]
+        if !p.filter.isEmpty { parts.append("保留 /\(p.filter)/") }
+        if !p.excludeFilter.isEmpty { parts.append("排除 /\(p.excludeFilter)/") }
         return parts.joined(separator: " · ")
     }
 
     private func proxySubtitle(_ p: Profile.Proxy) -> String {
-        // 隧道类显示关键连接信息，流式代理显示 server:port
         if let server = p.fields["server"], let port = p.fields["port"] {
             return "\(server):\(port)"
         }
@@ -178,227 +160,123 @@ struct ProxiesPane: View {
         default: return "globe"
         }
     }
+
+    private func refresh(_ name: String) {
+        guard let p = store.profile.proxyProviders[name] else { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = ProxyProviderLoader.refresh(name: name, url: p.url,
+                                            filter: p.filter, excludeFilter: p.excludeFilter)
+            DispatchQueue.main.async {
+                store.rebuildEffectivePublic()
+            }
+        }
+    }
 }
 
-// MARK: - 订阅源详情
+// MARK: - 订阅里的节点
 
-/// 订阅源：显示地址与展开后的节点，可手动刷新。
-struct SubscriptionSheet: View {
+/// 一个订阅源的节点列表。标题就是订阅名，不显示链接。
+struct ProviderNodesSheet: View {
     let name: String
-    let url: String
     @Environment(\.dismiss) private var dismiss
     @State private var nodes: [Profile.Proxy] = []
-    @State private var refreshing = false
 
     var body: some View {
         VStack(spacing: 0) {
-            sheetHeader("订阅源", onCancel: { dismiss() }, onConfirm: { dismiss() })
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    labeled("名称", name)
-                    labeled("地址", url)
-                    Divider()
-                    Text("节点（\(nodes.count)）")
-                        .font(.system(size: 11, weight: .medium))
-                    if nodes.isEmpty {
-                        Text("缓存里没有节点。点下方「刷新」重新拉取。")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
-                    }
-                    ForEach(nodes) { n in
-                        HStack {
-                            Text(n.name).font(.system(size: 11))
-                            Spacer()
-                            Text(n.type)
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Button {
-                        refreshing = true
-                        DispatchQueue.global(qos: .utility).async {
-                            let fresh = ProxyProviderLoader.refresh(name: name, url: url)
-                            DispatchQueue.main.async {
-                                nodes = fresh
-                                refreshing = false
-                            }
-                        }
-                    } label: {
-                        Label(refreshing ? "拉取中…" : "刷新", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(refreshing)
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .frame(width: 520, height: 520)
-        .onAppear { nodes = ProxyProviderLoader.cached(url: url) }
-    }
-
-    private func labeled(_ l: String, _ v: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(l).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(v).font(.system(size: 11, design: .monospaced))
-                .textSelection(.enabled)
-        }
-    }
-}
-
-// MARK: - 策略组详情
-
-/// 策略组：列出成员，select 组可以直接切换出口。
-struct GroupSheet: View {
-    @ObservedObject var model: AppModel
-    let name: String
-    @Environment(\.dismiss) private var dismiss
-
-    private var group: Profile.ProxyGroup? {
-        ProfileStore.shared.effective.proxyGroups.first { $0.name == name }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader("策略组", onCancel: { dismiss() }, onConfirm: { dismiss() })
-            if let g = group {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 8) {
-                            Text(g.name).font(.system(size: 13, weight: .medium))
-                            Text(g.type)
-                                .font(.system(size: 9))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.12))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        }
-                        if g.type.lowercased() == "select" {
-                            Picker("当前出口", selection: Binding(
-                                get: { MergedTunnel.shared.selection(for: g.name)
-                                       ?? g.proxies.first ?? "" },
-                                set: { model.setGroupSelection(g.name, $0) }
-                            )) {
-                                ForEach(g.proxies, id: \.self) { Text($0).tag($0) }
-                            }
-                        } else {
-                            Text(g.isAutoSelect ? "自动选择延迟最低的成员"
-                                                : "按顺序取第一个可用成员")
-                                .font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
-                        Divider()
-                        Text("成员（\(g.proxies.count)）")
-                            .font(.system(size: 11, weight: .medium))
-                        ForEach(Array(g.proxies.enumerated()), id: \.offset) { i, m in
-                            HStack(spacing: 6) {
-                                Text("\(i + 1).")
-                                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                                    .frame(width: 22, alignment: .trailing)
-                                Text(m).font(.system(size: 11))
-                                Spacer()
-                            }
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else {
-                Text("这个组已不存在").padding(16)
-            }
-        }
-        .frame(width: 520, height: 520)
-    }
-}
-
-// MARK: - 单个代理
-
-/// 单个节点：隧道类复用原有专属配置页，其余类型用通用字段表单。
-struct ProxyDetailSheet: View {
-    @ObservedObject var model: AppModel
-    let name: String
-    @Environment(\.dismiss) private var dismiss
-
-    private var proxy: Profile.Proxy? {
-        ProfileStore.shared.effective.proxies.first { $0.name == name }
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            sheetHeader("代理", onCancel: { dismiss() }, onConfirm: { dismiss() })
-            if let p = proxy {
-                switch p.type.lowercased() {
-                case "sdp":                  SDPPane(model: model)
-                case "wireguard", "wg":      WireGuardPane(model: model, showSheet: .constant(false))
-                case "tailscale", "ts":      TailscalePane(model: model, showSheet: .constant(false))
-                default:                     GenericProxyEditor(proxy: p)
-                }
-            } else {
-                Text("这个代理已不存在").padding(16)
-            }
-        }
-        .frame(width: 620, height: 600)
-    }
-}
-
-/// 流式代理的通用字段编辑。字段来自 Profile.Proxy.schema(for:)，
-/// 所以新增协议只要补 schema，这里不用动。
-struct GenericProxyEditor: View {
-    let proxy: Profile.Proxy
-    @State private var draft: [String: String] = [:]
-    @State private var saved = false
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        let schema = Profile.Proxy.schema(for: proxy.type)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text(proxy.name).font(.system(size: 13, weight: .medium))
-                    Text(proxy.type)
-                        .font(.system(size: 9))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                    Spacer()
-                }
-                ForEach(schema) { field in
+            sheetHeader(name, onCancel: { dismiss() }, onConfirm: { dismiss() })
+            List {
+                ForEach(nodes) { n in
                     HStack(spacing: 8) {
-                        Text(field.label)
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                            .frame(width: 90, alignment: .leading)
-                        TextField(field.hint,
-                                  text: Binding(
-                                    get: { draft[field.key] ?? proxy.fields[field.key] ?? "" },
-                                    set: { draft[field.key] = $0 }
-                                  ))
-                        .font(.system(size: 11, design: .monospaced))
-                        .textFieldStyle(.roundedBorder)
+                        Text(n.name).font(.system(size: 11))
+                        Spacer()
+                        Text(n.type).font(.system(size: 9)).foregroundStyle(.secondary)
                     }
                 }
-                HStack {
-                    Spacer()
-                    Button("保存") { save() }
-                        .disabled(draft.isEmpty)
-                    if saved {
-                        Text("已保存，重启隧道后生效")
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.top, 6)
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .listStyle(.inset)
+            if nodes.isEmpty {
+                Text("缓存里没有节点，右键「立即更新」重新拉取。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .padding(.bottom, 12)
+            }
+        }
+        .frame(width: 520, height: 560)
+        .onAppear(perform: load)
+    }
+
+    private func load() {
+        guard let p = ProfileStore.shared.profile.proxyProviders[name] else { return }
+        nodes = Profile.applyFilters(ProxyProviderLoader.cached(url: p.url),
+                                     filter: p.filter,
+                                     excludeFilter: p.excludeFilter)
+    }
+}
+
+// MARK: - 编辑订阅
+
+/// 订阅源的链接、过滤规则、更新周期。
+struct ProviderEditSheet: View {
+    let name: String
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var url = ""
+    @State private var filter = ""
+    @State private var excludeFilter = ""
+    @State private var intervalMinutes = 60
+    @State private var saved = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            sheetHeader("编辑订阅「\(name)」",
+                        onCancel: { dismiss() }, onConfirm: { dismiss() })
+            Form {
+                Section {
+                    TextField("订阅链接", text: $url)
+                        .font(.system(size: 11, design: .monospaced))
+                    TextField("只保留匹配的节点（正则，可留空）", text: $filter)
+                        .font(.system(size: 11, design: .monospaced))
+                    TextField("排除匹配的节点（正则）", text: $excludeFilter)
+                        .font(.system(size: 11, design: .monospaced))
+                    HStack {
+                        Text("更新周期")
+                        Spacer()
+                        TextField("", value: $intervalMinutes, format: .number)
+                            .frame(width: 60)
+                            .multilineTextAlignment(.trailing)
+                        Text("分钟").foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("过滤用的是正则，机场常塞「剩余流量」这类假节点，排除掉可以避免自动组选中它们。")
+                }
+                Section {
+                    Button("保存") { save() }
+                    if saved {
+                        Text("已保存。重新连接隧道后生效。")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .frame(width: 560, height: 420)
+        .onAppear {
+            guard let p = ProfileStore.shared.profile.proxyProviders[name] else { return }
+            url = p.url
+            filter = p.filter
+            excludeFilter = p.excludeFilter
+            intervalMinutes = max(1, p.interval / 60)
         }
     }
 
     private func save() {
-        var text = ProfileStore.shared.text
-        var profile = ProfileYAML.parse(text)
-        guard let i = profile.proxies.firstIndex(where: { $0.name == proxy.name }) else { return }
-        for (k, v) in draft {
-            if v.isEmpty { profile.proxies[i].fields.removeValue(forKey: k) }
-            else { profile.proxies[i].fields[k] = v }
-        }
-        text = ProfileYAML.serialize(profile)
-        _ = ProfileStore.shared.replace(text: text)
-        draft = [:]
+        var profile = ProfileStore.shared.profile
+        guard var p = profile.proxyProviders[name] else { return }
+        p.url = url.trimmingCharacters(in: .whitespaces)
+        p.filter = filter
+        p.excludeFilter = excludeFilter
+        p.interval = max(60, intervalMinutes * 60)
+        profile.proxyProviders[name] = p
+        _ = ProfileStore.shared.replace(text: ProfileYAML.serialize(profile))
         saved = true
     }
 }

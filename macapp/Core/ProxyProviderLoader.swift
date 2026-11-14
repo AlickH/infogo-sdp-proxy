@@ -44,17 +44,19 @@ enum ProxyProviderLoader {
     }
 
     /// 缓存是否过期（App 用它决定要不要刷新）
-    static func isStale(url: String) -> Bool {
+    static func isStale(url: String, interval: Int = 0) -> Bool {
         guard let file = cacheFile(for: url),
               let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let modified = attrs[.modificationDate] as? Date else {
             return true
         }
-        return Date().timeIntervalSince(modified) >= RuleSet.cacheTTL
+        let ttl = interval > 0 ? TimeInterval(interval) : RuleSet.cacheTTL
+        return Date().timeIntervalSince(modified) >= ttl
     }
 
     /// **拉取并写缓存**。App 侧用这个。
-    static func refresh(name: String, url: String) -> [Profile.Proxy] {
+    static func refresh(name: String, url: String,
+                        filter: String = "", excludeFilter: String = "") -> [Profile.Proxy] {
         guard let text = fetch(url) else {
             NSLog("[provider] %@", "拉取失败 \(name): \(url)")
             // 失败就用旧缓存，总比没有强
@@ -63,7 +65,8 @@ enum ProxyProviderLoader {
         if let file = cacheFile(for: url) {
             try? text.write(to: file, atomically: true, encoding: .utf8)
         }
-        return parse(name: name, text: text)
+        return Profile.applyFilters(parse(name: name, text: text),
+                                    filter: filter, excludeFilter: excludeFilter)
     }
 
     private static func fetch(_ url: String) -> String? {

@@ -100,6 +100,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 订阅里的节点完全看不到，指向它们的规则会因空组而失效。
     func effectiveProfile() -> Profile { effective }
 
+    /// 供页面在订阅更新后主动重算
+    func rebuildEffectivePublic() { rebuildEffective() }
+
     /// 重算展开视图。配置变更或订阅刷新后调用。
     private func rebuildEffective() {
         effective = profile.expanded { _, url in
@@ -118,9 +121,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
         DispatchQueue.global(qos: .utility).async {
             var refreshedProviders = 0
-            for (name, url) in providers.sorted(by: { $0.key < $1.key })
-            where ProxyProviderLoader.isStale(url: url) {
-                _ = ProxyProviderLoader.refresh(name: name, url: url)
+            for (name, provider) in providers.sorted(by: { $0.key < $1.key })
+            where ProxyProviderLoader.isStale(url: provider.url, interval: provider.interval) {
+                _ = ProxyProviderLoader.refresh(name: name, url: provider.url,
+                                                 filter: provider.filter,
+                                                 excludeFilter: provider.excludeFilter)
                 refreshedProviders += 1
             }
 

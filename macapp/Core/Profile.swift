@@ -25,11 +25,25 @@ struct Profile: Equatable {
     /// Clash 的 rule-providers 声明：名称 → 来源。
     /// Surge 风格直接写在规则里的 `RULE-SET,URL,策略` 不需要这一项。
     var ruleProviders: [String: String] = [:]
-    /// Clash 的 proxy-providers 声明：名称 → 订阅 URL。
+    /// Clash 的 proxy-providers 声明：名称 → 订阅源。
     ///
     /// 用途是「把一组节点从远端订阅展开成 proxies」。组里写
     /// `use: [名称]` 就引用这里的来源，运行时拉取并展开。
-    var proxyProviders: [String: String] = [:]
+    var proxyProviders: [String: ProxyProvider] = [:]
+
+    /// 一个订阅源。除地址外还带自己的过滤与更新周期——机场订阅里
+    /// 常混着「剩余流量」这类假节点，靠 filter 挡掉。
+    struct ProxyProvider: Equatable, Identifiable {
+        var name: String
+        var url: String
+        /// 只保留匹配该正则的节点
+        var filter: String = ""
+        /// 排除匹配该正则的节点
+        var excludeFilter: String = ""
+        /// 更新间隔（秒），与 Clash 的 interval 一致
+        var interval: Int = 3600
+        var id: String { name }
+    }
     /// GEOIP 自定义数据源：国家代码 → URL，覆盖内置数据
     var geoipSources: [String: String] = [:]
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
@@ -53,9 +67,14 @@ struct Profile: Equatable {
         var existing = Set(out.proxies.map(\.name))
         var byProvider: [String: [String]] = [:]
 
-        for (providerName, url) in proxyProviders.sorted(by: { $0.key < $1.key }) {
+        for (providerName, provider) in proxyProviders.sorted(by: { $0.key < $1.key }) {
             var names: [String] = []
-            for node in loader(providerName, url) {
+            var nodes = loader(providerName, provider.url)
+            // 订阅源自己的 filter / exclude-filter：机场会把「剩余流量」这类
+            // 假节点塞进订阅，它们不可拨号，必须在这里就挡掉。
+            nodes = Self.applyFilters(nodes, filter: provider.filter,
+                                      excludeFilter: provider.excludeFilter)
+            for node in nodes {
                 // 同名节点加后缀区分，避免两个订阅撞名后互相覆盖
                 var name = node.name
                 var n = 1
@@ -100,6 +119,24 @@ struct Profile: Equatable {
                 }
             }
             out.proxyGroups[i].proxies = members
+        }
+        return out
+    }
+
+    /// 按正则过滤节点列表。组与订阅源共用同一套语义。
+    static func applyFilters(_ nodes: [Proxy], filter: String,
+                             excludeFilter: String) -> [Proxy] {
+        var out = nodes
+        if !excludeFilter.isEmpty,
+           let re = try? NSRegularExpression(pattern: excludeFilter) {
+            out = out.filter { n in
+                re.firstMatch(in: n.name, range: NSRange(n.name.startIndex..., in: n.name)) == nil
+            }
+        }
+        if !filter.isEmpty, let re = try? NSRegularExpression(pattern: filter) {
+            out = out.filter { n in
+                re.firstMatch(in: n.name, range: NSRange(n.name.startIndex..., in: n.name)) != nil
+            }
         }
         return out
     }
