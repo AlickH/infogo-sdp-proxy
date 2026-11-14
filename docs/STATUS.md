@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `a5c04a8`（`feat(proxy): WebSocket 传输层，trojan / vless / vmess 支持 network=ws`）。
+> 截至提交 `e8664f2`（`feat(proxy): gRPC 传输层，trojan / vless / vmess 支持 network=grpc`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `a5c04a8` |
+| 最新提交 | `e8664f2` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,8 @@
 
 | 提交 | 内容 |
 |---|---|
+| `e8664f2` | gRPC 传输层（HTTP/2 + protobuf Hunk）；三个协议支持 `network: grpc` |
+| `5ff307e` | SS2022 多用户（SIP023 EIH）+ 共享 AES-ECB |
 | `a5c04a8` | WebSocket 传输层；trojan/vless/vmess 支持 `network: ws` |
 | `8944d1a` | 原生 VMess（AEAD 头；auto/aes-128-gcm/chacha20-poly1305/none） |
 | `d9b697d` | 原生 VLESS（TCP / TLS）；能力检查支持嵌套选项（reality/ws/grpc 走 Go） |
@@ -86,6 +88,9 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | vless | 明文 / TLS 均打通；network=ws、flow=xtls-rprx-vision 被拒绝 |
 | vmess | auto/chacha20/none 三种 security 都打通（明文 + TLS）；aes-128-cfb、alterId>0 被拒绝 |
 | ws 传输 | vmess / vless / trojan 的 ws 与 wss 全部打通；错误 path 明确报 404；200MB：vless wss 27.2、trojan wss 20.4、vmess wss 19.4 MB/s |
+| ss2022 多用户 | `iPSK:uPSK1` / `iPSK:uPSK2` 均通过；只给 uPSK 或反序被拒绝；单用户回归通过 |
+| gRPC 传输 | vmess / vless / trojan 的 gRPC（明文 + TLS、自定义 service）全部通过；200MB：vless 18.9、vmess 18.6、trojan 18.2 MB/s |
+| 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（9 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
 | 订阅拉取 | 成功，33092 字节完整配置 |
@@ -137,12 +142,11 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | # | 问题 | 严重度 |
 |---|---|---|
 | 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
-| 2 | trojan / vless / vmess 的 `network: grpc`、vless 的 flow/REALITY 没有原生实现（节点自动走 Go） | 🟡 |
+| 2 | vless 的 `flow: xtls-rprx-vision` 与 REALITY 没有原生实现（走 Go） | 🟡 已决策留 Go |
 | 3 | vmess 的 `alterId > 0`（旧头）与 `aes-128-cfb`（旧加密）未实现（走 Go） | 🟡 |
-| 4 | ss2022 多用户（EIH / identity headers）未做（走 Go） | 🟡 |
-| 5 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
-| 6 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
-| 7 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
+| 4 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
+| 5 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 已决策留 Go |
+| 6 | TUIC 可原生但尚未实现（NWProtocolQUIC，工作量与 0-RTT/UDP relay 细节待评估） | 🟡 暂缓 |
 | 8 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 9 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
 | 10 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
@@ -151,10 +155,11 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 
 ## 八、下一步
 
-1. vless / trojan / vmess 的 `grpc` 传输（或明确长期留给 Go）
-2. ss2022 多用户（EIH）
-3. 再决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
-4. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计
+1. AnyTLS 会话复用（性能项）
+2. TUIC 原生（NWProtocolQUIC，可做但工作量大）
+3. 长尾协议：snell / mieru / ssr / sudoku / shadowquic / zerotier / easytier / openvpn / masque
+4. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
+   HY2 / REALITY / TUIC / 长尾协议，违反「协议不精简」。届时重跑许可审计。
 
 ---
 
@@ -170,6 +175,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/Blake3.swift`、`Tools/Blake3Check` | ss2022 的密钥派生与官方向量自检 |
 | `ne/Proxy/VMessCrypto.swift` | VMess 的 KDF / AuthID / 头与数据 AEAD |
 | `ne/Proxy/WebSocket.swift` | ws 握手、掩码帧、ping/pong/close |
+| `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | gRPC（HTTP/2 + protobuf Hunk）与传输层选择 |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
