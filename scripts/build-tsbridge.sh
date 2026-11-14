@@ -51,7 +51,16 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 rm -rf "$OUT"
 echo "编译 Tsbridge: target=$TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
-gomobile bind -target="$TARGET" -o "$OUT" tsbridge
+# 构建标签：只关掉**与我们重复**的那个出站。
+#
+#   no_tailscale  mihomo 自带的 tailscale 出站。我们有自己的 tsnet
+#                 （tsbridge），配置里的 tailscale 类型在引擎分流阶段就被
+#                 我们接管，永远不会走到 mihomo 这条。属于重复实现。
+#
+# zerotier / easytier / mieru / openvpn 这些是**独有的能力**，不砍。
+TAGS="${MIHOMO_TAGS:-no_tailscale}"
+echo "构建标签: $TAGS"
+gomobile bind -target="$TARGET" -tags="$TAGS" -o "$OUT" tsbridge
 
 echo "已生成: $OUT"
 du -sh "$OUT"
