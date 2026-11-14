@@ -16,11 +16,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"errors"
 	"io"
 	"log"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -268,7 +270,7 @@ func ProxyRelay(connHandle int32, clientFD int32) {
 	// 客户端 → 上游
 	go func() {
 		n, err := io.Copy(upstream, client)
-		if err != nil {
+		if err != nil && !isNormalClose(err) {
 			plogf("relay 上行为止 %d 字节 err=%v", n, err)
 		}
 		// 客户端方向结束：关闭上游写侧，让对端感知 EOF
@@ -283,7 +285,7 @@ func ProxyRelay(connHandle int32, clientFD int32) {
 	// 上游 → 客户端
 	go func() {
 		n, err := io.Copy(client, upstream)
-		if err != nil {
+		if err != nil && !isNormalClose(err) {
 			plogf("relay 下行为止 %d 字节 err=%v", n, err)
 		}
 		if cw, ok := client.(interface{ CloseWrite() error }); ok {
@@ -335,4 +337,27 @@ func plogf(format string, args ...any) {
 		return
 	}
 	log.Print(line)
+}
+
+// isNormalClose 判断错误是否只是「连接正常关闭」。
+//
+// QUIC 协议的流在正常结束时返回 "stream N canceled by local with error
+// code 0"，TCP 侧则是 "use of closed network connection"。这些都不是故障，
+// 记下来只会淹没真正的错误。
+func isNormalClose(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	msg := err.Error()
+	for _, pat := range []string{
+		"canceled by local",
+		"use of closed network connection",
+		"connection reset by peer",
+		"broken pipe",
+	} {
+		if strings.Contains(msg, pat) {
+			return true
+		}
+	}
+	return false
 }

@@ -90,6 +90,12 @@ final class StreamProxyEngine: TunnelEngine {
     /// 取自 adapter/outbound/*.go 中带 `proxy:"..."` 标签的 bool 字段。
     /// 需要在这里列举而不是「凡是 true/false 字符串就当布尔」：后者会
     /// 把密码恰为 "true" 这类情况误转。
+    /// mihomo 里声明为切片（[]string / []T）的选项名。
+    /// 配置文件的字段值只有字符串，所以用逗号分隔来表达数组。
+    private static let arrayFields: Set<String> = [
+        "alpn",
+    ]
+
     private static let booleanFields: Set<String> = [
         "udp", "tls", "skip-cert-verify", "tfo", "fast-open",
         "udp-over-tcp", "udp-over-stream", "disable-sni", "reduce-rtt",
@@ -130,7 +136,13 @@ final class StreamProxyEngine: TunnelEngine {
         // 'string'`。配置文件里这些字段本来就是布尔值，是我们的中间表示
         // （[String: String]）把它们压成了字符串，所以在边界上还原回去。
         for (k, v) in rawConfig where !v.isEmpty {
-            if Self.booleanFields.contains(k) {
+            if Self.arrayFields.contains(k) {
+                // 数组字段：配置写成逗号分隔的字符串（alpn: h3,spdy/3.1）
+                let items = v.split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+                if !items.isEmpty { mapping[k] = items }
+            } else if Self.booleanFields.contains(k) {
                 switch v.lowercased() {
                 case "true", "yes", "1":  mapping[k] = true
                 case "false", "no", "0":  mapping[k] = false

@@ -15,6 +15,17 @@ cd "$(dirname "$0")/.."
 SRC="${SRC:-build/DerivedData/Build/Products/Release/SDP.app}"
 DST="${DST:-/Applications/SDP.app}"
 
+# 先编译再部署。这个脚本原先只拷贝已有产物，改了代码忘了 xcodebuild
+# 就会把旧二进制装上去——表现是「改动没生效」，而日志里完全看不出来，
+# 只能靠对比二进制内容才发现。默认总是重新编译，除非显式 SKIP_BUILD=1。
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    echo "==> 编译（SKIP_BUILD=1 可跳过）"
+    xcodebuild build -project SDP.xcodeproj -scheme SDP \
+        -configuration Release -derivedDataPath build/DerivedData \
+        > /tmp/sdp-build.log 2>&1 \
+        || { echo "编译失败，详见 /tmp/sdp-build.log" >&2; tail -20 /tmp/sdp-build.log >&2; exit 1; }
+fi
+
 [ -d "$SRC" ] || { echo "构建产物不存在: $SRC" >&2; exit 1; }
 
 echo "==> 停掉正在运行的 SDP"
