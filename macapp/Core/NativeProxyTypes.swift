@@ -20,6 +20,16 @@ enum NativeProxyTypes {
     static let all: [Entry] = [
         .init(type: "socks5", title: "SOCKS5",
               hint: "填 server / port，可选 username / password"),
+        .init(type: "socks5-tls", title: "SOCKS5 over TLS",
+              hint: "填 server / port，可选 username / password / sni"),
+        .init(type: "http", title: "HTTP 代理",
+              hint: "填 server / port，可选 username / password"),
+        .init(type: "https", title: "HTTPS 代理",
+              hint: "TLS 连到代理服务器，再 CONNECT 目标"),
+        .init(type: "trojan", title: "Trojan",
+              hint: "填 server / port / password，通常配 sni"),
+        .init(type: "anytls", title: "AnyTLS",
+              hint: "填 server / port / password，通常配 sni"),
     ]
 
     static func entry(for type: String) -> Entry? {

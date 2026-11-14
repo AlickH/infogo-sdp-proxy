@@ -270,13 +270,18 @@ struct Profile: Equatable {
                 return f
 
             case "socks5", "socks5-tls":
-                return [
+                var f: [Field] = [
                     .init("server", "服务器"),
                     .init("port", "端口", hint: "1080"),
                     .init("username", "用户名"),
                     .init("password", "密码", secret: true),
                     .init("udp", "支持 UDP", hint: "true / false"),
                 ]
+                if type.lowercased() == "socks5-tls" {
+                    f.append(.init("sni", "SNI"))
+                    f.append(.init("skip-cert-verify", "跳过证书校验", hint: "true / false"))
+                }
+                return f
 
             case "trojan":
                 return [

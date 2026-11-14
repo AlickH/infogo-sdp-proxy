@@ -11,7 +11,7 @@ import Network
 /// 拨号回调里拿到一个已经回收的 fd 号（然后关掉别的连接的 socket）。
 final class NativeRelay: @unchecked Sendable {
     private let fd: Int32
-    private let conn: NWConnection
+    private let stream: ProxyStream
     private let queue: DispatchQueue
 
     private var readSource: DispatchSourceRead?
@@ -46,9 +46,9 @@ final class NativeRelay: @unchecked Sendable {
 
     private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk)
 
-    init(fd: Int32, conn: NWConnection, queue: DispatchQueue) {
+    init(fd: Int32, stream: ProxyStream, queue: DispatchQueue) {
         self.fd = fd
-        self.conn = conn
+        self.stream = stream
         self.queue = queue
     }
 
@@ -66,13 +66,9 @@ final class NativeRelay: @unchecked Sendable {
         readSource = rs
         rs.resume()
 
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.close()
-            default:
-                break
-            }
+        // 连接层自己的失败（没有 pending receive 时也要能收到）
+        stream.onFailure = { [weak self] _ in
+            self?.queue.async { self?.close() }
         }
         receive()
     }
@@ -114,7 +110,7 @@ final class NativeRelay: @unchecked Sendable {
             let payload = Data(toConn.prefix(n))
             toConn.removeFirst(n)
             inFlightBytes += n
-            conn.send(content: payload, completion: .contentProcessed { [weak self] err in
+            stream.send(payload) { [weak self] err in
                 guard let self else { return }
                 self.queue.async {
                     self.inFlightBytes -= n
@@ -129,7 +125,7 @@ final class NativeRelay: @unchecked Sendable {
                     self.pumpFDToConn()
                     self.maybeFinishSendSide()
                 }
-            })
+            }
         }
         maybeFinishSendSide()
     }
@@ -138,21 +134,15 @@ final class NativeRelay: @unchecked Sendable {
         guard fdEOF, toConn.isEmpty, inFlightBytes == 0,
               !sendSideFinished, !closed else { return }
         sendSideFinished = true
-        // 必须是 .finalMessage：用 .defaultMessage + isComplete 只会把消息标记为
-        // 完成，不会发 TCP FIN（实测对端永远读不到 EOF）。这是 Network.framework
-        // 里唯一能表达「半关闭」的组合。
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { [weak self] _ in
-            self?.queue.async { self?.maybeClose() }
-        })
+        stream.finishSend()
+        queue.async { self.maybeClose() }
     }
 
     // MARK: - conn → fd
 
     private func receive() {
         guard !closed, !receivePaused, !connEOF else { return }
-        conn.receive(minimumIncompleteLength: 1,
-                     maximumLength: Self.chunk) { [weak self] data, _, isDone, err in
+        stream.receive(maximumLength: Self.chunk) { [weak self] data, isDone, err in
             guard let self else { return }
             self.queue.async {
                 guard !self.closed else { return }
@@ -263,7 +253,7 @@ final class NativeRelay: @unchecked Sendable {
         readSource?.cancel()
         readSource = nil
         disableWriteSource()
-        conn.cancel()
+        stream.cancel()
         // 事件处理一律早退（closed 已置位），这里延后到队列尾部关闭 fd，
         // 避免把已经排队的事件处理器正在用的 fd 号提前回收。
         queue.async { Darwin.close(self.fd) }

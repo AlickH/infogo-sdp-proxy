@@ -19,9 +19,7 @@ BIN="${OUT:-build/relaybench}"
 mkdir -p "$(dirname "$BIN")"
 
 swiftc -O -swift-version 5 \
-    ne/Proxy/Dialer.swift \
-    ne/Proxy/SOCKS5Dialer.swift \
-    ne/Proxy/NativeRelay.swift \
+    ne/Proxy/*.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/RelayBench/main.swift \
     -o "$BIN"

@@ -110,6 +110,10 @@ final class StreamProxyEngine: TunnelEngine {
         if DialerRegistry.shared.register(policy: policy, type: type,
                                           config: config, maps: maps) {
             Diag.log("proxy", "上游 \(policy) 有原生实现，拨号走 Swift")
+        } else if DialerRegistry.supports(type: type) {
+            // 类型有原生实现，但这个节点的变体还没迁移（例如 trojan 的 ws），
+            // 继续走 Go。写日志是为了避免「以为走了原生」的误判。
+            Diag.log("proxy", "上游 \(policy) 的原生实现不支持该配置，仍走 Go")
         }
         Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
         return true
@@ -491,9 +495,9 @@ final class StreamProxyEngine: TunnelEngine {
             }
             native.connect(host: target, port: port, queue: Self.relayQueue) { result in
                 switch result {
-                case .success(let conn):
+                case .success(let stream):
                     _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                    let relay = NativeRelay(fd: relayFD, conn: conn,
+                    let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: Self.relayQueue)
                     NativeRelay.retain(relay)
                     relay.start()

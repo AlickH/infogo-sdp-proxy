@@ -1,6 +1,27 @@
 import Foundation
 import Network
 
+/// 拨号得到的字节流。
+///
+/// 简单协议（socks5 / http / trojan）就是一条 NWConnection；多路复用协议
+/// （anytls，将来 vmess / vless）要在连接里做帧封装，对转发层暴露的仍然是
+/// 「按字节收发 + 半关闭」。
+///
+/// 约定：
+/// - `send` 由调用方串行调用，帧必须按调用顺序发出（NWConnection 本身保序）。
+/// - 同时只有一个 `receive` 在途。
+/// - `receive` 的 isDone 表示对端不会再发数据（半关闭），不是「整条连接已废」。
+protocol ProxyStream: AnyObject {
+    func send(_ data: Data, completion: @escaping (Error?) -> Void)
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void)
+    /// 关闭写侧（对端收到 EOF），读侧仍然可用。
+    func finishSend()
+    func cancel()
+    /// 连接层自己的失败（没有 pending receive 时也能通知到转发层）。
+    var onFailure: ((Error) -> Void)? { get set }
+}
+
 /// 原生代理拨号器。
 ///
 /// 与 Go 侧（mihomo adapter）并存：策略名查到有原生实现就走这里，没有就走 Go。
@@ -13,6 +34,12 @@ protocol ProxyDialer: AnyObject {
     /// 该实现负责的 Clash 类型名（小写）
     static var types: [String] { get }
 
+    /// 原生实现是否覆盖这个节点的配置。
+    ///
+    /// 返回 false 时该节点继续走 Go——这不是兜底，而是「这个变体还没迁移」
+    /// （例如 trojan 的 network: ws）。用不支持的配置去拨号只会失败得更晚。
+    static func supports(config: [String: String]) -> Bool
+
     init(name: String, config: [String: String], maps: [String: [String: String]])
 
     /// 通过代理连接到 host:port。回调在传入的 queue 上。
@@ -21,7 +48,11 @@ protocol ProxyDialer: AnyObject {
     /// 也让代理端能按域名做策略（与 Go 侧的处理一致）。
     func connect(host: String, port: UInt16,
                  queue: DispatchQueue,
-                 completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void)
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+}
+
+extension ProxyDialer {
+    static func supports(config: [String: String]) -> Bool { true }
 }
 
 enum DialerError: LocalizedError {
@@ -38,6 +69,13 @@ enum DialerError: LocalizedError {
     }
 }
 
+extension Dictionary where Key == String, Value == String {
+    /// 配置里的布尔值。界面的开关只写 "true" 或留空（见 ProxyEditSheet）。
+    func bool(_ key: String) -> Bool {
+        ["true", "1", "yes"].contains((self[key] ?? "").lowercased())
+    }
+}
+
 /// 策略名 → 原生拨号器。
 final class DialerRegistry: @unchecked Sendable {
     static let shared = DialerRegistry()
@@ -48,6 +86,9 @@ final class DialerRegistry: @unchecked Sendable {
     /// 已注册的实现。新增协议在这里补一行。
     private static let implementations: [ProxyDialer.Type] = [
         SOCKS5Dialer.self,
+        HTTPProxyDialer.self,
+        TrojanDialer.self,
+        AnyTLSDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
@@ -63,12 +104,17 @@ final class DialerRegistry: @unchecked Sendable {
     /// 两边是分开维护的（界面在 App target，实现在扩展），不一致会导致
     /// 「菜单里能选但没有原生实现」或反过来。启动时比一次，写日志暴露。
     static func catalogMismatch() -> String? {
-        let real = Set(byType.keys)
         let listed = Set(NativeProxyTypes.all.map { $0.type })
-        if real == listed { return nil }
+        let real = Set(byType.keys)
         let onlyUI = listed.subtracting(real).sorted()
-        let onlyImpl = real.subtracting(listed).sorted()
-        return "菜单与实现不一致：仅菜单\(onlyUI) 仅实现\(onlyImpl)"
+        // 别名（例如 socks）不必出现在菜单里：一个实现只要有一个类型
+        // 在菜单中就够，多出来的别名不算不一致。
+        let uncovered = implementations
+            .filter { impl in !impl.types.contains { listed.contains($0) } }
+            .flatMap { $0.types }
+            .sorted()
+        if onlyUI.isEmpty && uncovered.isEmpty { return nil }
+        return "菜单与实现不一致：仅菜单\(onlyUI) 未被菜单覆盖的实现\(uncovered)"
     }
 
     /// 判断某协议是否已有原生实现（供注册阶段决定走哪边）
@@ -81,7 +127,12 @@ final class DialerRegistry: @unchecked Sendable {
                   config: [String: String],
                   maps: [String: [String: String]] = [:]) -> Bool {
         guard let impl = Self.byType[type.lowercased()] else { return false }
-        let d = impl.init(name: policy, config: config, maps: maps)
+        // 类型本身也是实现需要的输入（http / https、socks5 / socks5-tls 是
+        // 同一份实现的两个变体）。字段里没有 type，这里补进去。
+        var cfg = config
+        cfg["type"] = type.lowercased()
+        guard impl.supports(config: cfg) else { return false }
+        let d = impl.init(name: policy, config: cfg, maps: maps)
         lock.lock(); dialers[policy] = d; lock.unlock()
         return true
     }
@@ -94,5 +145,17 @@ final class DialerRegistry: @unchecked Sendable {
 
     func removeAll() {
         lock.lock(); dialers.removeAll(); lock.unlock()
+    }
+}
+
+/// 只让第一次调用生效（跨线程）
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func fire() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
     }
 }

@@ -276,8 +276,8 @@ func establish(socksPort: UInt16, targetPort: UInt16) -> (NativeRelay, Int32) {
     nonisolated(unsafe) var failure: Error?
     dialer.connect(host: "127.0.0.1", port: targetPort, queue: queue) { result in
         switch result {
-        case .success(let conn):
-            let r = NativeRelay(fd: relayFD, conn: conn, queue: queue)
+        case .success(let stream):
+            let r = NativeRelay(fd: relayFD, stream: stream, queue: queue)
             NativeRelay.retain(r)
             r.start()
             relay = r
