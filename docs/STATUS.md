@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `cddb84e`（`feat(hy2): up/down 带宽解析（Brutal）；记录 REALITY 优先级`）。
+> 截至提交 `b122b33`（`feat(reality): VLESS REALITY + xtls-rprx-vision 原生 Go（Xray-core MPL）`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `cddb84e` |
+| 最新提交 | `b122b33` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `b122b33` | VLESS REALITY + Vision 原生 Go（Xray-core MPL）；本地 E2E |
 | `cddb84e` | HY2 up/down 带宽（Brutal）+ 单测；REALITY 列为下一优先级 |
 | `8cc16ee` | HY2 UDP Swift 端到端自检（Go 桥 + flow + UDP echo） |
 | `85282eb` | HY2 engine UDP：5-tuple → HyUDPConn、响应回注、60s 清扫 |
