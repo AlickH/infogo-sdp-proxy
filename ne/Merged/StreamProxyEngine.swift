@@ -34,6 +34,8 @@ final class StreamProxyEngine: TunnelEngine {
     private var proxyHandles: [String: Int32] = [:]
     /// Hysteria2 走官方 Go 客户端库（MIT），不经过 mihomo。
     private var hy2Handles: [String: Int32] = [:]
+    /// VLESS REALITY + xtls-rprx-vision 走 Xray-core（MPL）的 Go 实例。
+    private var xrayHandles: [String: Int32] = [:]
     private let handleLock = NSLock()
     /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
     private var hy2UDPFlows: [String: Hy2UDPFlow] = [:]
@@ -184,11 +186,17 @@ final class StreamProxyEngine: TunnelEngine {
         return hy2Handles.values.first ?? -1
     }
 
+    private func xrayHandle(for policy: String?) -> Int32 {
+        handleLock.lock(); defer { handleLock.unlock() }
+        if let policy, let h = xrayHandles[policy] { return h }
+        return xrayHandles.values.first ?? -1
+    }
+
     /// 已注册的策略名（供延迟探测遍历）
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
         return Array(proxyHandles.keys) + Array(hy2Handles.keys)
-            + DialerRegistry.shared.policies()
+            + Array(xrayHandles.keys) + DialerRegistry.shared.policies()
     }
 
     /// 只算路由/地址，不起数据面。分类器建设置前调用。
@@ -259,6 +267,11 @@ final class StreamProxyEngine: TunnelEngine {
         hy2Handles.removeAll()
         handleLock.unlock()
         for (_, h) in hy2s where h > 0 { TsbridgeHy2Close(h) }
+        handleLock.lock()
+        let xrays = xrayHandles
+        xrayHandles.removeAll()
+        handleLock.unlock()
+        for (_, h) in xrays where h > 0 { TsbridgeXrayClose(h) }
         DialerRegistry.shared.removeAll()
         udpSweep?.cancel()
         udpSweep = nil
@@ -320,9 +333,11 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.lock()
         let snapshot = proxyHandles
         let hy2Snapshot = hy2Handles
+        let xraySnapshot = xrayHandles
         let nativePolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
-        guard !snapshot.isEmpty || !hy2Snapshot.isEmpty || !nativePolicies.isEmpty else {
+        guard !snapshot.isEmpty || !hy2Snapshot.isEmpty
+                || !xraySnapshot.isEmpty || !nativePolicies.isEmpty else {
             completion?(); return
         }
 
@@ -335,6 +350,11 @@ final class StreamProxyEngine: TunnelEngine {
             }
             for (policy, handle) in hy2Snapshot {
                 let ms = TsbridgeHy2Test(handle, target.host, Int32(target.port), 5000)
+                LatencyStore.shared.report(engine: policy,
+                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
+            }
+            for (policy, handle) in xraySnapshot {
+                let ms = TsbridgeXrayTest(handle, target.host, Int32(target.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
@@ -609,7 +629,8 @@ final class StreamProxyEngine: TunnelEngine {
         let upstream = handle(for: h?.policy)
         let hy2 = hy2Handle(for: h?.policy)
         let native = DialerRegistry.shared.dialer(for: h?.policy)
-        guard upstream > 0 || hy2 > 0 || native != nil else {
+        let xray = xrayHandle(for: h?.policy)
+        guard upstream > 0 || hy2 > 0 || xray > 0 || native != nil else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
@@ -644,6 +665,20 @@ final class StreamProxyEngine: TunnelEngine {
                     close(relayFD)
                 }
             }
+            return
+        }
+
+        if xray > 0 {
+            let connHandle = TsbridgeXrayDial(xray, target, Int32(port), 8000)
+            guard connHandle > 0 else {
+                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                DiagLog("REALITY 拨号失败 \(target):\(port)")
+                return
+            }
+            DiagLog("已连接 (REALITY) \(target):\(port)")
+            defer { TsbridgeConnClose(connHandle) }
+            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            TsbridgeProxyRelay(connHandle, client)
             return
         }
 

@@ -108,7 +108,7 @@
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
-| 6 | vless + REALITY | Go（uTLS BSD-3） | 保持 Go |
+| 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
 | 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
@@ -136,9 +136,10 @@
   `hysteria2` 建 `Hy2New` 句柄、拨号走 `Hy2Dial`、延迟走 `Hy2Test`，菜单已加。
   仍缺：UDP（当前 engine 只做 TCP）、gecko 混淆 / 端口跳跃 / 显式带宽配置
   （这些变体暂时回退 mihomo）。C 栈（4.23）留给 REALITY/MASQUE。
-- **REALITY：暂保持 Go，但结论可被 4.23 改写。** 系统 TLS 不能自定义
-  ClientHello；BoringSSL 可以（Surge 的指纹伪装就是这条）。需要自己实现
-  REALITY 的握手/证书校验，是数月级工程，先等 C 库 spike。
+- **REALITY：已用 Xray-core（MPL-2.0）原生 Go 接入**，见 4.26。VLESS +
+  REALITY + `xtls-rprx-vision` 由 `tsbridge/xray.go` 启动一个只含 outbound
+  的 Xray 实例，`core.Dial` 得到 `net.Conn`；不再经过 mihomo。`vless` 菜单
+  已存在，引擎按 `reality-opts` 自动分流。
 - **TUIC：TCP 已原生。** macOS 26 的 `NetworkConnection<QUIC>` 能开双向/单向流
   和 datagram，认证（TLS exporter）、Connect、流复用都已实现并用 sing-box 验证。
   两个边界：原生转发层本来就没有 UDP，TUIC 的 Packet / datagram 仍走 Go；
@@ -197,6 +198,8 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 `metacubex/mihomo` 是 **GPLv3**，目前仍静态链接进 `SDPNE.appex`（`tsbridge/proxies.go`）。
 
 - Hysteria2 已改走 `tsbridge/hy2.go`（官方 MIT 库），不再创建 mihomo 实例；
+- VLESS REALITY 已改走 `tsbridge/xray.go`（Xray-core，MPL-2.0），不再创建
+  mihomo 实例；订阅里绝大多数 vless 节点是 REALITY + Vision；
 - 11 种原生类型的 `register` 现在**优先原生**：支持就不建 mihomo 实例，
   延迟探测也走原生（`DialerRegistry.probe`），只有未迁移的变体才回退；
   原生延迟已用本地 SOCKS5 服务端运行时验证（`./scripts/run-native-probe-selftest.sh`，
@@ -501,6 +504,25 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - 仍缺：App 内真实隧道的 UDP 端到端验证（当前环境不启动 SDP 隧道）、
   gecko/端口跳跃/带宽配置。mihomo 仍为其他协议保留。
 
+### 4.26 VLESS REALITY + xtls-rprx-vision（Xray-core MPL）
+
+- `tsbridge/xray.go`：把 Clash 的 `vless + reality-opts` 配置翻译成 Xray 的
+  outbound JSON（`network: tcp`、`security: reality`、`flow` 原样、
+  `serverName`、`publicKey`/`shortId`、`fingerprint: chrome`）。**实例懒启动**：
+  `XrayNew` 只存配置，首次 `XrayDial` 才 `core.StartInstance`，避免订阅里几十个
+  VLESS 节点在注册阶段各起一个实例。
+- `core.Dial` 直接返回 `net.Conn`，复用 `conns` 表；Swift 的
+  `TsbridgeProxyRelay` 搬运数据。`XrayTest` 用于延迟探测。
+- Swift `StreamProxyEngine` 对 `type == vless && maps[reality-opts] != nil`
+  优先走 `TsbridgeXrayNew`，成功就不建 mihomo 实例；dial/probe/stop 全部接上。
+- 本地验证：Xray 26.11.9 作 REALITY 服务端（VLESS + Vision），客户端经
+  Swift `TsbridgeXrayNew/Dial` 访问 `1.1.1.1:80` 拿到 `HTTP/1.1 301`（PASS）。
+  需要 `-lresolv`（Xray 的 cgo resolver）；Tsbridge 框架约 348MB（
+  `main/distro/all`；后续可裁到只需要的 vless/reality 包）。
+- 许可：Xray-core MPL-2.0，允许静态链接；`Vendor/Xray-core-LICENSE` +
+  `NOTICE` 记录版本与源码地址。MPL 只要求 MPL 覆盖文件的源码可获取，不要求
+  本 App 开源；比 mihomo GPL 干净，但 mihomo 仍为 snell 等协议保留。
+
 ## 五、参考实现
 
 | 协议 | 参考 | 许可 | 说明 |
@@ -512,7 +534,8 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 | VMess（sing 实现） | `SagerNet/sing-vmess` | 只读 | 只读行为，代码自写 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
-| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP；UDP 待接） |
+| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP/UDP） |
+| VLESS REALITY | `XTLS/Xray-core` | MPL-2.0 | 已用于 `tsbridge/xray.go`（REALITY + Vision） |
 | QUIC | `quic-go/quic-go` | MIT | TUIC 可基于它自写 |
 | WireGuard | `golang.zx2c4.com/wireguard` | MIT | 现状 |
 | WireGuard（含 Amnezia） | `metacubex/amneziawg-go` | MIT | 现状 |

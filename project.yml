@@ -137,7 +137,7 @@ targets:
           - "third_party/hev/lib"
           - "Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers"
         LIBRARY_SEARCH_PATHS: ["third_party/hev/lib"]
-        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework SDPTransport", "-lc++"]
+        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework SDPTransport", "-lc++", "-lresolv"]
         # 统一 Go 桥接框架（tsnet + wireguard-go 同包，共享一份 cgo 运行时）
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"

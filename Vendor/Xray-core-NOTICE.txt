@@ -1,0 +1,11 @@
+Xray-core
+=========
+
+This product includes Xray-core (https://github.com/XTLS/Xray-core),
+licensed under the Mozilla Public License 2.0 (see Xray-core-LICENSE).
+
+- Go module: github.com/xtls/xray-core v1.260327.0
+- Used unmodified as a library by the tsbridge Go framework.
+- Purpose: VLESS REALITY + xtls-rprx-vision outbound for the native
+  stream-proxy engine.
+- Source code for the MPL-covered files is available at the URL above.
