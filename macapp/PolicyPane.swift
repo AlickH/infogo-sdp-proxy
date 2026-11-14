@@ -90,7 +90,7 @@ struct PolicyPane: View {
                     Text("（按顺序取第一个健康的成员）")
                         .font(.system(size: 9)).foregroundColor(.secondary)
                 } else if group.type.lowercased() == "url-test" {
-                    Text("（按隧道活跃度排序；不是真实延迟——WireGuard 无法主动测 RTT）")
+                    Text("（按实测延迟排序；未测到时用隧道活跃度）")
                         .font(.system(size: 9)).foregroundColor(.secondary)
                 }
             }

@@ -444,11 +444,12 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return nil
                 }
 
-                // url-test：按引擎的活跃度排序取最活跃的。
+                // url-test：优先用实测延迟，没测到的按活跃度兜底。
                 //
-                // 这不是真实延迟——WG 在 IP 层没有拨号接口，测不了 RTT。
-                // 用的是各协议自己的活跃信号，只能回答「谁最近更活跃」。
-                // 界面上明确标注了这一点，不假装它是延迟。
+                // 实测延迟由各引擎自己上报：
+                //   - WG 构造 TCP SYN 塞进隧道，测回包往返
+                //   - TS 通过 tsnet 拨号到 peer，测建连耗时
+                //   - SDP 不参与（内部服务，测它没有调度意义）
                 if g.type.lowercased() == "url-test" {
                     // 优先用主动探测得到的握手 RTT（Surge 的 Native RTT
                     // 语义：只代表对端可达性与握手往返，不代表出网正常）。
