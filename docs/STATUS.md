@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `28430e5`（`feat(ss2022): SIP022 UDP（AES 单 PSK）`）。
+> 截至提交 `d30c9a1`（`feat(snell): 自写 Snell v4（Go）+ 引擎/菜单接入`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `28430e5` |
+| 最新提交 | `d30c9a1` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `d30c9a1` | Snell v4 自写 Go 实现 + 引擎/菜单；Go/Swift 都拿到 HTTP 200 |
 | `28430e5` | Shadowsocks 2022 UDP（SIP022，AES 单 PSK）；sing-box 端到端 PASS |
 | `f8b1111` | Hysteria2 Gecko 混淆（本机 204 PASS） |
 | `756a0ae` | Shadowsocks 经典 AEAD UDP（SIP004）；sing-box 端到端 PASS |
