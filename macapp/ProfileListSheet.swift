@@ -52,20 +52,15 @@ struct ProfileListSheet: View {
         var id: String { name }
     }
 
-    /// 标题栏：左关闭 / 中标题 / 右上角三个操作。
-    /// 全部走 sheetHeader + glassCircleButton，与其它 sheet 一致。
+    /// 标题栏：左关闭 / 中标题 / 右上角一个「+」菜单。
+    /// 三个入口收进菜单——摊平成一排按钮既占地方，也不像系统做法。
     private var header: some View {
-        sheetHeader("配置列表",
-                    onCancel: { dismiss() },
-                    onConfirm: { dismiss() }) {
-            glassCircleButton("plus", help: "新建配置") {
-                newName = ""; showNew = true
-            }
-            glassCircleButton("link", help: "订阅配置") {
-                newName = ""; newURL = ""; showSubscribe = true
-            }
-            glassCircleButton("square.and.arrow.down", help: "导入配置") {
-                importFile()
+        sheetHeader("配置列表", onCancel: { dismiss() }) {
+            glassCircleMenu("plus", help: "添加配置") {
+                Button("新建配置") { newName = ""; showNew = true }
+                Button("订阅配置") { newName = ""; newURL = ""; showSubscribe = true }
+                Divider()
+                Button("导入配置…") { importFile() }
             }
         }
     }

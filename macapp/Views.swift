@@ -1071,17 +1071,39 @@ struct TSEditSheet: View {
 @ViewBuilder
 /// 圆形液态玻璃按钮：系统在 macOS 26 上的按钮材质。
 /// 圆角、高光、按下反馈全由系统给，不要自己画底色和描边。
+///
+/// `tint` 作用在**玻璃材质本身**（`.regular.tint(...)`），不是给图标
+/// 上色——只染文字会让按钮看起来像「彩色图标 + 无色底板」，
+/// 与系统按钮不是一回事。
 func glassCircleButton(_ symbol: String, help: String,
                        tint: Color? = nil,
                        action: @escaping () -> Void) -> some View {
-    Button(action: action) {
+    let style: Glass = tint.map { Glass.regular.tint($0).interactive() }
+        ?? Glass.regular.interactive()
+    return Button(action: action) {
         Image(systemName: symbol)
             .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(tint ?? .primary)
+            .frame(width: 30, height: 30)
+            .glassEffect(style, in: .circle)
+    }
+    .buttonStyle(.plain)
+    .help(help)
+}
+
+/// 圆形液态玻璃的「+」菜单：点开是系统菜单，收起时就是一个圆按钮。
+func glassCircleMenu<Content: View>(_ symbol: String, help: String,
+                                    @ViewBuilder content: () -> Content) -> some View {
+    Menu {
+        content()
+    } label: {
+        Image(systemName: symbol)
+            .font(.system(size: 12, weight: .semibold))
             .frame(width: 30, height: 30)
             .glassEffect(.regular.interactive(), in: .circle)
     }
+    .menuStyle(.button)
     .buttonStyle(.plain)
+    .menuIndicator(.hidden)
     .help(help)
 }
 
@@ -1091,18 +1113,21 @@ func glassCircleButton(_ symbol: String, help: String,
 /// `glassCircleButton` 生成，保持一致的尺寸与材质）。
 func sheetHeader<Trailing: View>(_ title: String,
                                  onCancel: @escaping () -> Void,
-                                 onConfirm: @escaping () -> Void,
+                                 onConfirm: (() -> Void)? = nil,
                                  @ViewBuilder trailing: () -> Trailing = { EmptyView() })
     -> some View {
     VStack(spacing: 0) {
         HStack(spacing: 8) {
-            glassCircleButton("xmark", help: "取消", action: onCancel)
+            // 左上角是「关闭这个页面」，不是「取消编辑」——文案用关闭
+            glassCircleButton("xmark", help: "关闭", action: onCancel)
             Spacer()
             Text(title).font(.system(size: 13, weight: .semibold))
             Spacer()
             trailing()
-            glassCircleButton("checkmark", help: "完成",
-                              tint: .accentColor, action: onConfirm)
+            if let onConfirm {
+                glassCircleButton("checkmark", help: "完成",
+                                  tint: .accentColor, action: onConfirm)
+            }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         Divider()
