@@ -589,6 +589,75 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     /// 页面开关：只登记 WireGuard 是否参与这条隧道。
     /// 总开关关着时不会连网；开着时由 configureAndStart 热重连应用新配置。
+    // MARK: - 按 kind 统一访问引擎状态/开关
+    //
+    // 概览卡片改为由配置里的节点驱动后，界面不再直接调 toggleWG/toggleTS，
+    // 而是按 kind 走这里。这样配置里没有某类节点时，对应卡片自然不出现。
+
+    /// 配置里出现了哪些隧道类型（去重、保持配置文件中的顺序）
+    var tunnelKindsInProfile: [String] {
+        var seen = Set<String>()
+        return ProfileStore.shared.profile.proxies.compactMap { p in
+            guard let k = Profile.engineKind(forType: p.type),
+                  seen.insert(k).inserted else { return nil }
+            return k
+        }
+    }
+
+    /// 某类型在配置里的节点名（卡片标题、日志标签都用它）
+    static func engineNodeNames(for kind: String) -> [String] {
+        ProfileStore.shared.profile.proxies
+            .filter { Profile.engineKind(forType: $0.type) == kind }
+            .map(\.name)
+    }
+
+    static func kindTitle(_ kind: String) -> String {
+        switch kind {
+        case "sdp": return "SDP 代理"
+        case "wg": return "WireGuard"
+        case "ts": return "Tailscale"
+        default: return kind
+        }
+    }
+
+    static func kindSymbol(_ kind: String) -> String {
+        switch kind {
+        case "sdp": return "shield.lefthalf.filled"
+        case "wg": return "lock.shield"
+        case "ts": return "network"
+        default: return "globe"
+        }
+    }
+
+    func isEngineOn(_ kind: String) -> Bool {
+        MergedTunnel.shared.isEnabled(kind)
+    }
+
+    func engineStatus(_ kind: String) -> String {
+        switch kind {
+        case "sdp":
+            switch state {
+            case "connected": return "已登录"
+            case "scanning": return "等待扫码"
+            case "checking": return "认证中"
+            case "offline": return "已掉线"
+            default: return "未登录"
+            }
+        case "wg": return wgStatus
+        case "ts": return tsStatus
+        default: return ""
+        }
+    }
+
+    func toggleEngine(_ kind: String) {
+        switch kind {
+        case "sdp": toggleNE()
+        case "wg": toggleWG()
+        case "ts": toggleTS()
+        default: break
+        }
+    }
+
     func toggleWG() {
         if MergedTunnel.shared.isEnabled("wg") {
             wg.disable()

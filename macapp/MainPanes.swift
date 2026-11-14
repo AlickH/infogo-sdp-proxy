@@ -763,34 +763,45 @@ struct OverviewPane: View {
         .frame(maxWidth: .infinity)
     }
 
+    /// 由配置驱动：配置里有哪些隧道类型的节点，就显示哪些卡片。
+    ///
+    /// 早先这里写死三张卡（SDP / WireGuard / Tailscale），配置里删掉对应
+    /// 节点后卡片还在、开关还能点——界面和配置对不上。
     private var featureCards: some View {
         HStack(alignment: .top, spacing: 14) {
-            FeatureCard(
-                title: "SDP 代理",
-                symbol: "shield.lefthalf.filled",
-                active: model.neActive,
-                status: sdpStatus,
-                statusColor: sdpStatusColor,
-                onToggle: { model.toggleNE() }
-            )
-            FeatureCard(
-                title: "WireGuard",
-                symbol: "lock.shield",
-                active: model.wgActive,
-                status: wgStatus,
-                statusColor: model.wgActive
-                    ? (model.wgStatus == "已连接" ? .green : .secondary)
-                    : .secondary,
-                onToggle: { model.toggleWG() }
-            )
-            FeatureCard(
-                title: "Tailscale",
-                symbol: "network",
-                active: model.tsActive,
-                status: tsStatus,
-                statusColor: tsStatusColor,
-                onToggle: { model.toggleTS() }
-            )
+            ForEach(model.tunnelKindsInProfile, id: \.self) { kind in
+                FeatureCard(
+                    title: AppModel.kindTitle(kind),
+                    symbol: AppModel.kindSymbol(kind),
+                    active: model.isEngineOn(kind),
+                    status: model.engineStatus(kind),
+                    statusColor: statusColor(for: kind),
+                    onToggle: { model.toggleEngine(kind) }
+                )
+            }
+            if model.tunnelKindsInProfile.isEmpty {
+                Text("配置里还没有隧道节点。在「代理」页或配置文件里添加 SDP / WireGuard / Tailscale 节点后，这里会出现对应的开关。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 12)
+            }
+        }
+    }
+
+    private func statusColor(for kind: String) -> Color {
+        guard model.isEngineOn(kind) else { return .secondary }
+        switch kind {
+        case "wg": return model.wgStatus == "已连接" ? .green : .secondary
+        case "ts": return model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty
+            ? .orange : .green
+        default:
+            switch model.state {
+            case "connected": return .green
+            case "scanning", "checking": return .orange
+            case "offline": return .red
+            default: return .secondary
+            }
         }
     }
 

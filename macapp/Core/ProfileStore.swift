@@ -457,20 +457,14 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     ///
     /// 不预置任何企业内网规则：那些属于 SDP 服务端下发的内容。
     static func defaultProfile() -> Profile {
+        // 不预置任何节点：节点是用户数据，由配置文件决定有什么。
+        // 早先这里写死了 SDP / WG / TS 三个节点和两条网段规则，等于把
+        // 「用哪几条隧道」编码进了程序——配置里删掉它们，界面照样显示。
+        //
+        // 只留 MATCH,DIRECT：保证任何时候都有一条兜底规则，不会因为
+        // 规则缺失把流量丢进不存在的出口。
         var p = Profile()
-        p.proxies = [
-            .init(name: "SDP", type: "sdp"),
-            .init(name: "WG", type: "wireguard"),
-            .init(name: "TS", type: "tailscale"),
-        ]
-        p.rules = [
-            // Tailscale 的 CGNAT 段固定，先写出来
-            "IP-CIDR,100.64.0.0/10,TS",
-            // WireGuard 的 allowedIPs 由用户配置决定，默认常见值
-            "IP-CIDR,10.0.0.0/24,WG",
-            // 其余一律直连：不经隧道，不会因规则缺失而断网
-            "MATCH,DIRECT",
-        ]
+        p.rules = ["MATCH,DIRECT"]
         return p
     }
 

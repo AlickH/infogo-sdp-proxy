@@ -285,10 +285,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
         let features = Set((cfg["features"] as? [String]) ?? [])
-        guard !features.isEmpty else {
-            completion("error:no-feature")
-            return
-        }
+        // 不再要求 features 非空：引擎由节点列表（resolveNodes）决定，
+        // features 只是 App 传下来的「哪些隧道类型被用户打开」的提示。
+        // 配置里全是流式代理时它天然为空，早先会因此直接报 no-feature。
         guard let d = dispatcher else {
             completion("error:no-dispatcher")
             return

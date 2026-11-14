@@ -171,16 +171,17 @@ struct LogsPane: View {
         return src + " " + tag + " " + e.text
     }
 
+    /// 引擎标签取自配置里该类型的节点名：配置里叫「WG」就显示 WG，
+    /// 没有该类节点时退回类型名。早先这里写死 SDP/WireGuard/Tailscale，
+    /// 用户改了节点名日志里还是旧名。
     private func label(_ src: String) -> String {
-        switch src {
-        case "sdp": return "SDP"
-        case "wg": return "WireGuard"
-        case "ts": return "Tailscale"
-        case "ne": return "扩展"
-        default: return src
-        }
+        if src == "ne" { return "扩展" }
+        let names = AppModel.engineNodeNames(for: src)
+        if !names.isEmpty { return names.joined(separator: "/") }
+        return AppModel.kindTitle(src)
     }
 
+    /// 颜色按类型稳定分配，不依赖具体节点名
     private func color(_ src: String) -> Color {
         switch src {
         case "sdp": return .blue

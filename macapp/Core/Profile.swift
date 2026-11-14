@@ -135,6 +135,20 @@ struct Profile: Equatable {
         return out
     }
 
+    /// 代理类型 → 引擎 kind（隧道类才有 kind；流式代理返回 nil）。
+    ///
+    /// 与扩展侧 `MergedProvider.engineKind(forType:)` 同一套映射。放在这里
+    /// 是为了让 App 侧（概览卡片、日志配色）也能按配置里的节点决定显示什么，
+    /// 而不是把 sdp/wg/ts 写死在界面里。
+    static func engineKind(forType type: String) -> String? {
+        switch type.lowercased() {
+        case "sdp": return "sdp"
+        case "wireguard", "wg": return "wg"
+        case "tailscale", "ts": return "ts"
+        default: return nil
+        }
+    }
+
     /// 按正则过滤节点列表。组与订阅源共用同一套语义。
     static func applyFilters(_ nodes: [Proxy], filter: String,
                              excludeFilter: String) -> [Proxy] {
