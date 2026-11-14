@@ -388,14 +388,18 @@ final class StreamProxyEngine: TunnelEngine {
         let connHandle = TsbridgeProxyDial(proxyHandle, target, Int32(port), 8000)
         guard connHandle > 0 else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            DiagLog("拨号失败 \(host):\(port)")
+            DiagLog("拨号失败 \(target):\(port)")
             return
         }
+        DiagLog("已连接 \(target):\(port)")
         defer { TsbridgeConnClose(connHandle) }
 
         _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
 
         //  双向搬运
+        //
+        //  上行读到 EOF（客户端关闭）时必须关掉上游，否则下行会一直阻塞在
+        //  读上，整个连接挂到超时才释放。
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async {
@@ -403,24 +407,21 @@ final class StreamProxyEngine: TunnelEngine {
             var buf = [UInt8](repeating: 0, count: 16384)
             while true {
                 let n = recv(client, &buf, buf.count, 0)
-                guard n > 0 else { return }
-                let written = TsbridgeConnWrite(connHandle, Data(buf[0..<n]))
-                if written < 0 { return }
+                guard n > 0 else { break }
+                if TsbridgeConnWrite(connHandle, Data(buf[0..<n])) < 0 { break }
             }
+            TsbridgeConnClose(connHandle)
         }
         group.enter()
         DispatchQueue.global().async {
             defer { group.leave() }
             while true {
-                // 连接已断就退出。没有这个判断时，上游关闭后这里会一直
-                // 空转，每条连接泄漏一个线程直到外层 300 秒超时。
-                if TsbridgeConnClosed(connHandle) { return }
+                // 阻塞读：有数据或连接关闭时才返回
                 guard let data = TsbridgeConnRead(connHandle, 16384), !data.isEmpty else {
-                    Thread.sleep(forTimeInterval: 0.005)
-                    continue
+                    return
                 }
-                let ok = data.withUnsafeBytes { buf -> Bool in
-                    send(client, buf.baseAddress, data.count, 0) > 0
+                let ok = data.withUnsafeBytes { raw -> Bool in
+                    send(client, raw.baseAddress, data.count, 0) > 0
                 }
                 if !ok { return }
             }

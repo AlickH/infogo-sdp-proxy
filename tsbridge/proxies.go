@@ -33,6 +33,10 @@ var (
 	connMu     sync.Mutex
 	conns      = map[int32]net.Conn{}
 	connClosed = map[int32]bool{}
+	// 每条连接持有自己的 context cancel。**不能在 Dial 返回后立即 cancel**：
+	// mihomo 通过 SetupContextForConn 把 ctx 取消和 conn.Close 绑定，
+	// 一旦 ctx 被取消，连接就被关掉——表现为只有上行、没有下行。
+	connCancel = map[int32]context.CancelFunc{}
 	connNext   int32 = 1
 )
 
@@ -104,8 +108,8 @@ func ProxyDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	if timeout <= 0 {
 		timeout = 5000 * time.Millisecond
 	}
+	// ctx 活到连接关闭为止，不在 Dial 返回后取消（见 connCancel 的说明）。
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 
 	meta := &C.Metadata{
 		NetWork: C.TCP,
@@ -124,6 +128,7 @@ func ProxyDial(handle int32, host string, port int32, timeoutMS int32) int32 {
 	connNext++
 	conns[id] = conn
 	connClosed[id] = false
+	connCancel[id] = cancel
 	connMu.Unlock()
 	return id
 }
@@ -137,15 +142,18 @@ func ConnRead(connHandle int32, n int32) []byte {
 		return nil
 	}
 	buf := make([]byte, n)
-	_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	// **阻塞读，不设超时**。
+	//
+	// 之前设 50ms 读超时轮询，对 TLS 连接是错的：一次读超时可能发生在
+	// 一个 TLS 记录的中间，连接状态会就此损坏，后续的真实数据再也读不到。
+	// 实测表现是「服务端已 accepted、上行发出去了，回程永远没有」。
+	//
+	// 阻塞读在数据到达或连接关闭时自然返回，不需要轮询。
 	read, err := c.Read(buf)
 	if read > 0 {
 		return buf[:read]
 	}
-	// 区分「读超时」和「连接已断」。超时返回 nil 让调用方继续等；
-	// 断开则记下状态，调用方据此退出循环——否则回程转发会无限空转，
-	// 每条连接泄漏一个线程直到超时。
-	if err != nil && !isTimeout(err) {
+	if err != nil {
 		connMu.Lock()
 		connClosed[connHandle] = true
 		connMu.Unlock()
@@ -161,13 +169,6 @@ func ConnClosed(connHandle int32) bool {
 	return closed
 }
 
-func isTimeout(err error) bool {
-	type timeout interface{ Timeout() bool }
-	if t, ok := err.(timeout); ok {
-		return t.Timeout()
-	}
-	return false
-}
 
 // ConnWrite 往连接写数据，返回写入字节数
 func ConnWrite(connHandle int32, data []byte) int32 {
@@ -189,11 +190,16 @@ func ConnWrite(connHandle int32, data []byte) int32 {
 func ConnClose(connHandle int32) {
 	connMu.Lock()
 	c := conns[connHandle]
+	cancel := connCancel[connHandle]
 	delete(conns, connHandle)
 	delete(connClosed, connHandle)
+	delete(connCancel, connHandle)
 	connMu.Unlock()
 	if c != nil {
 		_ = c.Close()
+	}
+	if cancel != nil {
+		cancel()
 	}
 }
 
