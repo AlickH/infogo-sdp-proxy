@@ -1,0 +1,8 @@
+Tailscale
+=========
+
+This product includes Tailscale (tailscale.com v1.104.5,
+https://github.com/tailscale/tailscale), licensed under the BSD 3-Clause
+License (see Tailscale-LICENSE).
+
+- Used unmodified via the tsnet package by the tsbridge Go framework.

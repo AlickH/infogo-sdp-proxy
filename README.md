@@ -366,7 +366,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `macapp/{NEManager,WGManager,TSManager}.swift` | 三个功能各自的配置 / 状态 / 日志 / 安装 |
 | `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/SDP.app`（App + SDPNE 一起签名） |
 | `scripts/notarize.sh` | ZIP → `asc` 公证 → staple → Gatekeeper 校验 |
-| `scripts/build-tsbridge.sh` | 用 gomobile 把 Tailscale daemon 编译成 `Tsbridge.xcframework` |
+| `scripts/build-tsbridge.sh` | 用 gomobile 编译 `Tsbridge.xcframework`（full/lite，支持 `TSBRIDGE_TAGS`） |
+| `scripts/audit-licenses.sh`、`docs/LICENSE-AUDIT.md` | 许可证审计：lite 不含 mihomo（0 个包）、full 119 个包；许可证/NOTICE 齐全性检查 |
 | `assets/SDP-Info.plist` | App 的 Info.plist |
 | `tsbridge/bridge.go` | Go 桥接包：`tailscale.com/tsnet` → gobind 兼容的极简 API |
 | `tsbridge/packetdevice.go` | `tun.Device` 实现，注入 `tsnet.Server.Tun`，双向搬运裸 IP 包 |

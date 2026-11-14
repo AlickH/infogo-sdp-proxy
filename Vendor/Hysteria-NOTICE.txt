@@ -1,0 +1,12 @@
+Hysteria
+========
+
+This product includes the Hysteria 2 client library
+(https://github.com/apernet/hysteria), licensed under the MIT License
+(see Hysteria-LICENSE).
+
+- Go modules: github.com/apernet/hysteria/core/v2 and
+  github.com/apernet/hysteria/extras/v2, v2.13.0.
+- Used unmodified as a library by the tsbridge Go framework
+  (tsbridge/hy2.go): QUIC transport, authentication, Salamander/Gecko
+  obfuscation, Brutal bandwidth and UDP.

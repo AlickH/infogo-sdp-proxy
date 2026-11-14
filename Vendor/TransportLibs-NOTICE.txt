@@ -1,0 +1,16 @@
+SDPTransport (BoringSSL + ngtcp2 + nghttp3 + nghttp2)
+=====================================================
+
+This product statically links the following C libraries into
+Vendor/SDPTransport.xcframework (built by scripts/build-transport-libs.sh):
+
+- BoringSSL 0.20261105.0 — OpenSSL/SSLeay license (BoringSSL-LICENSE)
+  https://github.com/google/boringssl
+- ngtcp2 v1.26.0 — MIT (ngtcp2-LICENSE)
+  https://github.com/ngtcp2/ngtcp2
+- nghttp3 v1.19.0 — MIT (nghttp3-LICENSE)
+  https://github.com/ngtcp2/nghttp3
+- nghttp2 v1.71.0 — MIT (nghttp2-LICENSE)
+  https://github.com/nghttp2/nghttp2
+
+The libraries are unmodified. Source for each is available at the URLs above.
