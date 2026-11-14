@@ -289,6 +289,8 @@ struct Profile: Equatable {
                     .init("port", "端口", hint: "443"),
                     .init("password", "密码", secret: true),
                     .init("sni", "SNI"),
+                    .init("network", "传输", hint: "tcp / ws"),
+                    .init("ws-path", "WS 路径", hint: "/"),
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 

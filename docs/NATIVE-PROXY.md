@@ -20,6 +20,7 @@
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305，单用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
 | VLESS（TCP / TLS，无 mux / REALITY） | `ne/Proxy/VLESSDialer.swift` | 与 sing-box 互通，21.7 MB/s |
+| WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
@@ -57,6 +58,9 @@
 | ss2022 (aes-256-gcm) | 24.8 MB/s |
 | vless (TLS) | 21.7 MB/s |
 | vmess (TLS, aes-128-gcm) | 25.8 MB/s |
+| vless (wss) | 27.2 MB/s |
+| trojan (wss) | 20.4 MB/s |
+| vmess (wss) | 19.4 MB/s |
 
 都在同一条线路的上限附近，协议本身的开销可以忽略。
 
@@ -92,7 +96,7 @@
 | 0 | socks5 / socks5-tls | 原生 Swift | ✅ |
 | 1 | http / https、trojan、anytls | 原生 Swift + `Network.framework` TLS | ✅（trojan 的 ws/grpc 变体仍走 Go） |
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户；2022 多用户 EIH 走 Go） |
-| 3 | vless / vmess（TCP / TLS） | 原生 Swift + `Network.framework` TLS | ✅（ws/grpc、vless flow/REALITY、vmess alterId>0 走 Go） |
+| 3 | vless / vmess（TCP / TLS / WS） | 原生 Swift + `Network.framework` TLS | ✅（grpc、vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NWProtocolQUIC` | 未开始 |
 | 5 | hysteria2 | 原生基础版（**有损**）或保留 Go | 待决策 |
 | 6 | vless + REALITY | Go（uTLS BSD-3） | 待决策 |
@@ -257,7 +261,21 @@ plugin / obfs 是另一套封装，由 `ShadowsocksDialer.supports(config:)` 拒
 未实现：`alterId > 0` 的旧头、`aes-128-cfb` 旧加密、`network: ws/grpc`，
 这些节点继续走 Go。
 
-### 4.18 抓协议 bug 的方法
+### 4.18 WebSocket 传输层
+
+- 握手必须校验 `101` 与 `Sec-WebSocket-Accept`（`base64(SHA1(key + GUID))`），
+  否则错端口/中间盒也可能返回看似成功的响应。
+- 客户端帧必须加掩码，服务器帧不加；控制帧处理 ping（回 pong）/pong/close。
+  sing-box 的服务端会**丢弃非 binary 帧**，所以数据帧固定用 opcode 2。
+- 一个 Swift 生命周期坑：`StreamRead.exactly(stream:)` 的累加器原来用
+  `[weak self]` 捕获，`exactly()` 返回后累加器立刻被释放，回调拿到 nil，
+  表现为「WS 帧已经到了，但协议层永远收不到数据」。异步辅助对象必须强持有。
+- path / Host 的取值顺序：`maps["ws-opts"]["path"]` → 配置 `ws-path` → `/`；
+  Host = `ws-host` → SNI → 服务器地址。
+- `network: ws` 已支持；`grpc` 仍是另一套 HTTP/2 封装，节点继续走 Go。
+  ws 的 early-data（把首个载荷塞进 URL）没做，不影响互通。
+
+### 4.19 抓协议 bug 的方法
 
 先用 `run-proxy-probe.sh` 对**最严格的对端**跑一遍：Python 的 `http.server`
 会按 RFC 拒绝空请求行，gstatic/example.com 会宽容地忽略它——同一段错误代码
@@ -347,7 +365,10 @@ swiftc -O ne/Proxy/Blake3.swift Tools/Blake3Check/main.swift -o build/blake3chec
   { "type": "vless", "listen_port": 14460, "users": [{ "uuid": "<uuid>" }] },
   { "type": "vless", "listen_port": 14461, "users": [{ "uuid": "<uuid>" }], "tls": { /* 同上 */ } },
   { "type": "vmess", "listen_port": 14470, "users": [{ "uuid": "<uuid>", "alterId": 0 }] },
-  { "type": "vmess", "listen_port": 14471, "users": [{ "uuid": "<uuid>", "alterId": 0 }], "tls": { /* 同上 */ } }
+  { "type": "vmess", "listen_port": 14471, "users": [{ "uuid": "<uuid>", "alterId": 0 }], "tls": { /* 同上 */ } },
+  // ws：transport 加 path，TLS 可选
+  { "type": "vmess", "listen_port": 14480, "users": [{ "uuid": "<uuid>", "alterId": 0 }],
+    "transport": { "type": "ws", "path": "/ws" } }
 ]
 ```
 
@@ -370,8 +391,8 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
 
 ## 八、下一步
 
-1. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
-2. vless / trojan / vmess 的 ws / grpc 传输（或明确长期留给 Go）
+1. vless / trojan / vmess 的 `grpc` 传输（或明确长期留给 Go）
+2. ss2022 多用户（EIH / identity headers）——目前这类节点继续走 Go
 3. AnyTLS 会话复用（连接密集时减少握手 RTT）
 4. 决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
 5. 全部替换完成后从 `go.mod` 删除 mihomo，并重跑许可审计

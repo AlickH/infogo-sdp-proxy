@@ -349,7 +349,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |
 | `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与策略名注册表（原生协议替换 mihomo 的入口） |
 | `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
-| `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（VMess 的加密在 `VMessCrypto.swift`） |
+| `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（VMess 的加密在 `VMessCrypto.swift`，ws 在 `WebSocket.swift`） |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
 | `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
 | `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |

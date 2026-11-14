@@ -186,6 +186,66 @@ enum StreamRead {
     }
 }
 
+extension StreamRead {
+    /// 从任意 ProxyStream 精确读 n 字节（WebSocket 叠在 TCP/TLS 之上时用）。
+    static func exactly(stream: ProxyStream, _ n: Int,
+                        completion: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+        guard n > 0 else { completion(.success(Data())); return }
+        let reader = ExactlyReader(stream: stream, need: n, completion: completion)
+        reader.step()
+    }
+}
+
+/// 精确读取的累加器（放类里是为了避免跨 @Sendable 闭包捕获可变局部变量）。
+private final class ExactlyReader: @unchecked Sendable {
+    private let stream: ProxyStream
+    private let need: Int
+    private let completion: (Result<Data?, Error>) -> Void
+    private var buffer = Data()
+    private var finished = false
+
+    init(stream: ProxyStream, need: Int,
+         completion: @escaping (Result<Data?, Error>) -> Void) {
+        self.stream = stream
+        self.need = need
+        self.completion = completion
+    }
+
+    func step() {
+        guard !finished else { return }
+        if buffer.count >= need {
+            finished = true
+            completion(.success(buffer))
+            return
+        }
+        // 必须强持有：exactly() 返回后局部变量就没了，weak 捕获会让回调拿到 nil，
+        // 表现为「数据到了但永远没人处理」。
+        stream.receive(maximumLength: need - buffer.count) { data, isDone, err in
+            guard !self.finished else { return }
+            if let err {
+                self.finished = true
+                self.completion(.failure(DialerError.transport("\(err)")))
+                return
+            }
+            if let data, !data.isEmpty {
+                self.buffer.append(data)
+                self.step()
+                return
+            }
+            if isDone {
+                self.finished = true
+                if self.buffer.isEmpty {
+                    self.completion(.success(nil))
+                } else {
+                    self.completion(.failure(DialerError.transport("帧被截断")))
+                }
+                return
+            }
+            self.step()
+        }
+    }
+}
+
 /// 把一条 NWConnection 包装成 ProxyStream。
 final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection

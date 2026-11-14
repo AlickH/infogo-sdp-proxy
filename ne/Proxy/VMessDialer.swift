@@ -25,7 +25,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty else { return false }
+        guard network == "tcp" || network.isEmpty || network == "ws" else { return false }
         guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId == 0 else { return false }
@@ -51,11 +51,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let uuid: String
     private let security: VMessSecurity
     private let config: [String: String]
+    private let maps: [String: [String: String]]
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.uuid = config["uuid"] ?? ""
@@ -140,12 +142,21 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                let stream = VMessStream(conn: conn, requestKey: requestKey,
-                                         requestNonce: requestNonce,
-                                         security: self.security, queue: queue)
-                stream.start(handshake: handshake) { err in
-                    if let err { completion(.failure(err)) }
-                    else { completion(.success(stream)) }
+                WebSocket.wrapIfNeeded(conn: conn, config: self.config, maps: self.maps,
+                                       server: self.server, sni: tls?.serverName ?? "",
+                                       queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        completion(.failure(e))
+                    case .success(let inner):
+                        let stream = VMessStream(inner: inner, requestKey: requestKey,
+                                                 requestNonce: requestNonce,
+                                                 security: self.security)
+                        stream.start(handshake: handshake) { err in
+                            if let err { completion(.failure(err)) }
+                            else { completion(.success(stream)) }
+                        }
+                    }
                 }
             }
         }
@@ -153,9 +164,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 }
 
 /// VMess 的字节流：请求头一次写出，响应头延迟到第一次 receive 再读。
+///
+/// inner 是下层传输：非 ws 时是 NWConnectionStream，ws 时是 WebSocketStream。
 final class VMessStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
-    private let queue: DispatchQueue
+    private let inner: ProxyStream
     private let requestKey: Data
     private let requestNonce: Data
     private let security: VMessSecurity
@@ -173,18 +185,19 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     private var reading = false
     private var responseHeaderRead = false
-    private var closed = false
     private var started = false
 
     private static let highWatermark = 256 * 1024
     private static let maxChunk = 15000
 
-    var onFailure: ((Error) -> Void)?
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
 
-    init(conn: NWConnection, requestKey: Data, requestNonce: Data,
-         security: VMessSecurity, queue: DispatchQueue) {
-        self.conn = conn
-        self.queue = queue
+    init(inner: ProxyStream, requestKey: Data, requestNonce: Data,
+         security: VMessSecurity) {
+        self.inner = inner
         self.requestKey = requestKey
         self.requestNonce = requestNonce
         self.security = security
@@ -198,28 +211,26 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     func start(handshake: Data, completion: @escaping @Sendable (Error?) -> Void) {
         guard !started else { return }
         started = true
-        conn.send(content: handshake, completion: .contentProcessed { [weak self] err in
+        inner.send(handshake) { [weak self] err in
             guard let self else { return }
             if let err {
                 completion(DialerError.transport("vmess 请求头发送失败：\(err)"))
                 return
             }
             completion(nil)
-            self.queue.async { self.pump() }
-        })
+            self.pump()
+        }
     }
 
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         if let failure { completion(failure); return }
-        if closed || eof { completion(DialerError.transport("流已关闭")); return }
+        if eof { completion(DialerError.transport("流已关闭")); return }
         guard !data.isEmpty else { completion(nil); return }
 
         if security == .none {
-            conn.send(content: data, completion: .contentProcessed { err in
-                completion(err.map { DialerError.transport("vmess 发送失败：\($0)") })
-            })
+            inner.send(data, completion: completion)
             return
         }
         var out = Data()
@@ -240,9 +251,9 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             completion(DialerError.transport("vmess 加密失败：\(error)"))
             return
         }
-        conn.send(content: out, completion: .contentProcessed { err in
+        inner.send(out) { err in
             completion(err.map { DialerError.transport("vmess 发送失败：\($0)") })
-        })
+        }
     }
 
     func receive(maximumLength: Int,
@@ -266,20 +277,17 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     func finishSend() {
-        guard !closed else { return }
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        inner.finishSend()
     }
 
     func cancel() {
-        closed = true
-        conn.cancel()
+        inner.cancel()
     }
 
     // MARK: - 收
 
     private func pump() {
-        guard !reading, !closed, failure == nil, !eof else { return }
+        guard !reading, failure == nil, !eof else { return }
         if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
         reading = true
         if !responseHeaderRead {
@@ -291,7 +299,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     /// 响应头：加密的 (2 字节长度 + 16) + 加密的头（长度 + 16）。
     private func readResponseHeader() {
-        StreamRead.exactly(conn, 2 + 16, queue: queue) { [weak self] result in
+        StreamRead.exactly(stream: inner, 2 + 16) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
@@ -319,7 +327,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     guard headerLength > 0, headerLength <= 4096 else {
                         throw DialerError.transport("vmess 响应头长度非法：\(headerLength)")
                     }
-                    StreamRead.exactly(self.conn, headerLength + 16, queue: self.queue) { second in
+                    StreamRead.exactly(stream: self.inner, headerLength + 16) { second in
                         switch second {
                         case .failure(let e):
                             self.reading = false
@@ -359,31 +367,20 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     private func readData() {
         if security == .none {
             reading = false
-            conn.receive(minimumIncompleteLength: 1, maximumLength: pendingMaximum) {
-                [weak self] data, _, isDone, err in
+            inner.receive(maximumLength: pendingMaximum) { [weak self] data, isDone, err in
                 guard let self else { return }
-                if isPeerClosed(err) {
-                    self.queue.async {
-                        self.eof = true
-                        self.deliver()
-                    }
+                if let err {
+                    self.fail(err)
                     return
                 }
-                self.queue.async {
-                    guard !self.closed else { return }
-                    if let err {
-                        self.fail(DialerError.transport("\(err)"))
-                        return
-                    }
-                    if let data, !data.isEmpty { self.inbound.append(data) }
-                    if isDone { self.eof = true }
-                    self.deliver()
-                    if !self.eof { self.pump() }
-                }
+                if let data, !data.isEmpty { self.inbound.append(data) }
+                if isDone { self.eof = true }
+                self.deliver()
+                if !self.eof { self.pump() }
             }
             return
         }
-        StreamRead.exactly(conn, 2, queue: queue) { [weak self] result in
+        StreamRead.exactly(stream: inner, 2) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
@@ -401,7 +398,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     self.fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
                     return
                 }
-                StreamRead.exactly(self.conn, length, queue: self.queue) { second in
+                StreamRead.exactly(stream: self.inner, length) { second in
                     switch second {
                     case .failure(let e):
                         self.reading = false
@@ -447,7 +444,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     private func fail(_ error: Error) {
-        guard failure == nil, !closed else { return }
+        guard failure == nil else { return }
         failure = error
         let pending = pendingReceive
         pendingReceive = nil

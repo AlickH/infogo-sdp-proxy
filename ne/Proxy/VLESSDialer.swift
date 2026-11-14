@@ -17,7 +17,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty else { return false }
+        guard network == "tcp" || network.isEmpty || network == "ws" else { return false }
         guard (config["flow"] ?? "").isEmpty else { return false }
         guard maps["reality-opts"] == nil, !config.bool("reality") else { return false }
         guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
@@ -30,11 +30,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let port: UInt16
     private let uuid: String
     private let config: [String: String]
+    private let maps: [String: [String: String]]
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.uuid = config["uuid"] ?? ""
@@ -55,20 +57,31 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
+        var header: [UInt8] = [0x00]          // VLESS 版本
+        header += uuidBytes
+        header.append(0x00)                   // addons 长度
+        header.append(0x01)                   // 命令：TCP
+        header += address                     // 端口 + 地址族 + 地址
+        let requestHeader = Data(header)
+
         let tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
         ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                var header: [UInt8] = [0x00]          // VLESS 版本
-                header += uuidBytes
-                header.append(0x00)                   // addons 长度
-                header.append(0x01)                   // 命令：TCP
-                header += address                     // 端口 + 地址族 + 地址
-                ProxyTransport.send(conn, Data(header)) { err in
-                    if let err { completion(.failure(err)); return }
-                    completion(.success(VLESSStream(conn: conn, queue: queue)))
+                WebSocket.wrapIfNeeded(conn: conn, config: self.config, maps: self.maps,
+                                       server: self.server, sni: tls?.serverName ?? "",
+                                       queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        completion(.failure(e))
+                    case .success(let inner):
+                        inner.send(requestHeader) { err in
+                            if let err { completion(.failure(err)); return }
+                            completion(.success(VLESSStream(inner: inner)))
+                        }
+                    }
                 }
             }
         }
@@ -126,39 +139,30 @@ private final class VLESSReceiveBox: @unchecked Sendable {
 
 /// VLESS 的字节流：第一条响应前有两个字节的头（版本 + addons 长度），
 /// 剥掉之后就是裸 TCP。头是延迟读的——有的服务器会把响应头和首批数据一起发。
+///
+/// inner 是下层传输：非 ws 时是 NWConnectionStream，ws 时是 WebSocketStream。
 final class VLESSStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
-    private let queue: DispatchQueue
-
+    private let inner: ProxyStream
     private var responseHeaderRead = false
     private var readingHeader = false
-    private var closed = false
 
-    var onFailure: ((Error) -> Void)?
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
 
-    init(conn: NWConnection, queue: DispatchQueue) {
-        self.conn = conn
-        self.queue = queue
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed(let e):
-                self?.onFailure?(DialerError.transport("\(e)"))
-            case .cancelled:
-                self?.onFailure?(DialerError.transport("连接被取消"))
-            default:
-                break
-            }
-        }
+    init(inner: ProxyStream) {
+        self.inner = inner
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        ProxyTransport.send(conn, data, completion: completion)
+        inner.send(data, completion: completion)
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         if responseHeaderRead {
-            readBody(maximumLength: maximumLength, completion: completion)
+            inner.receive(maximumLength: maximumLength, completion: completion)
             return
         }
         if readingHeader {
@@ -167,7 +171,7 @@ final class VLESSStream: ProxyStream, @unchecked Sendable {
         }
         readingHeader = true
         let box = VLESSReceiveBox(completion)
-        StreamRead.exactly(conn, 2, queue: queue) { [weak self] result in
+        StreamRead.exactly(stream: inner, 2) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
@@ -186,7 +190,7 @@ final class VLESSStream: ProxyStream, @unchecked Sendable {
                                    DialerError.transport("vless 响应版本错误：\(version)"))
                     return
                 }
-                StreamRead.exactly(self.conn, addonsLength, queue: self.queue) { second in
+                StreamRead.exactly(stream: self.inner, addonsLength) { second in
                     self.readingHeader = false
                     switch second {
                     case .failure(let e):
@@ -196,33 +200,19 @@ final class VLESSStream: ProxyStream, @unchecked Sendable {
                         box.completion(nil, true, nil)
                     case .success(.some):
                         self.responseHeaderRead = true
-                        self.readBody(maximumLength: maximumLength,
-                                      completion: box.completion)
+                        self.inner.receive(maximumLength: maximumLength,
+                                           completion: box.completion)
                     }
                 }
             }
         }
     }
 
-    private func readBody(maximumLength: Int,
-                          completion: @escaping (Data?, Bool, Error?) -> Void) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) {
-            data, _, isDone, err in
-            if isPeerClosed(err) {
-                completion(data, true, nil)
-                return
-            }
-            completion(data, isDone, err.map { DialerError.transport("\($0)") })
-        }
-    }
-
     func finishSend() {
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        inner.finishSend()
     }
 
     func cancel() {
-        closed = true
-        conn.cancel()
+        inner.cancel()
     }
 }

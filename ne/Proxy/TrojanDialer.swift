@@ -20,7 +20,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        return network == "tcp" || network.isEmpty
+        return network == "tcp" || network.isEmpty || network == "ws"
     }
 
     private let name: String
@@ -29,11 +29,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let password: String
     private let network: String
     private let config: [String: String]
+    private let maps: [String: [String: String]]
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.password = config["password"] ?? ""
@@ -51,8 +53,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("trojan 需要 password")))
             return
         }
-        // 目前只支持 TLS 直连。ws / grpc 是另一套封装，不能假装支持。
-        guard network == "tcp" || network.isEmpty else {
+        // 只支持 TLS 直连与 ws over TLS；grpc 是另一套封装，不能假装支持。
+        guard network == "tcp" || network.isEmpty || network == "ws" else {
             completion(.failure(DialerError.badConfig("trojan 暂不支持 network=\(network)")))
             return
         }
@@ -61,21 +63,32 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
+        var header: [UInt8] = []
+        header += Array(Self.sha224Hex(password).utf8)
+        header += [0x0D, 0x0A]          // 密码行结束
+        header.append(0x01)              // CMD = CONNECT
+        header += addr                    // ATYP + ADDR + PORT
+        header += [0x0D, 0x0A]
+        let requestHeader = Data(header)
+
         let tls = ProxyTLS.from(config: config, server: server)
         ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                var header: [UInt8] = []
-                header += Array(Self.sha224Hex(self.password).utf8)
-                header += [0x0D, 0x0A]          // 密码行结束
-                header.append(0x01)              // CMD = CONNECT
-                header += addr                    // ATYP + ADDR + PORT
-                header += [0x0D, 0x0A]
-                ProxyTransport.send(conn, Data(header)) { err in
-                    if let err { completion(.failure(err)); return }
-                    completion(.success(NWConnectionStream(conn)))
+                WebSocket.wrapIfNeeded(conn: conn, config: self.config, maps: self.maps,
+                                       server: self.server, sni: tls.serverName,
+                                       queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        completion(.failure(e))
+                    case .success(let inner):
+                        inner.send(requestHeader) { err in
+                            if let err { completion(.failure(err)); return }
+                            completion(.success(inner))
+                        }
+                    }
                 }
             }
         }
