@@ -63,10 +63,25 @@ struct ProfileListSheet: View {
                     onConfirm: nil,
                     trailing: {
                         glassCircleMenu("plus", help: "添加配置") {
-                            Button("新建配置") { newName = ""; showNew = true }
-                            Button("订阅配置") { newName = ""; newURL = ""; showSubscribe = true }
+                            Button {
+                                newName = ""; showNew = true
+                            } label: {
+                                Label("新建配置", systemImage: "plus")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                            Button {
+                                newName = ""; newURL = ""; showSubscribe = true
+                            } label: {
+                                Label("订阅配置", systemImage: "link")
+                                    .labelStyle(.titleAndIcon)
+                            }
                             Divider()
-                            Button("导入配置…") { importFile() }
+                            Button {
+                                importFile()
+                            } label: {
+                                Label("导入配置", systemImage: "square.and.arrow.down")
+                                    .labelStyle(.titleAndIcon)
+                            }
                         }
                     })
     }
@@ -102,29 +117,31 @@ struct ProfileListSheet: View {
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button("重命名…") {
+            // 用带 systemImage 的 Button 重载：Label 在 contextMenu 里
+            // 会被降级成纯文本，菜单项前面的图标会丢。
+            Button("重命名", systemImage: "pencil") {
                 renaming = e.id
                 renameText = e.name
                 showRename = true
             }
-            Button("在文本模式中编辑") {
+            // 订阅配置每次更新都会被远端覆盖，改了也白改，所以只能查看
+            Button(e.editableAsText ? "文本模式编辑" : "文本模式查看",
+                   systemImage: e.editableAsText ? "square.and.pencil" : "eye") {
                 editingID = e.id
             }
-            // 订阅配置每次更新都会被覆盖，文本编辑没有意义
-            .disabled(!e.editableAsText)
-            Button("创建副本") {
+            Button("创建副本", systemImage: "doc.on.doc") {
                 _ = store.duplicateProfile(e.id)
             }
             if e.mode == .subscription {
-                Button("更新订阅") {
+                Button("更新订阅", systemImage: "arrow.clockwise") {
                     store.fetchSubscription(id: e.id) { _ in
                         DispatchQueue.main.async { model.applyProfileChange() }
                     }
                 }
             }
             Divider()
-            Button("导出配置…") { export(e) }
-            Button("删除", role: .destructive) {
+            Button("导出配置", systemImage: "square.and.arrow.up") { export(e) }
+            Button("删除", systemImage: "trash", role: .destructive) {
                 store.deleteProfile(e.id)
                 model.applyProfileChange()
             }

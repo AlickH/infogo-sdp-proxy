@@ -945,18 +945,6 @@ struct WGTextImportSheet: View {
                 }
                 .buttonStyle(.borderless)
                 Spacer()
-                Button("取消") { onCancel() }
-                Button("导入") {
-                    let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !raw.isEmpty else {
-                        error = "内容为空"
-                        return
-                    }
-                    if !onImport(raw) {
-                        error = "解析失败：需要 PrivateKey / PublicKey / Endpoint 三项"
-                    }
-                }
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(16)
@@ -970,7 +958,7 @@ struct WGEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("WireGuard 配置").font(.system(size: 13, weight: .semibold))
+            sheetHeader("WireGuard 配置", onCancel: onCancel, onConfirm: onSave)
             field("显示名称", $draft.name, placeholder: "列表里展示的名字")
             field("私钥", $draft.privateKey)
             HStack(spacing: 6) {
@@ -990,13 +978,6 @@ struct WGEditSheet: View {
             field("AllowedIPs", $draft.allowedIPs, placeholder: "0.0.0.0/0")
             field("Keepalive", $draft.keepalive, placeholder: "25")
             field("MTU", $draft.mtu, placeholder: "1420")
-            HStack {
-                Spacer()
-                Button("取消") { onCancel() }
-                Button("保存") { onSave() }
-                    .keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
         }
         .padding(16)
         .frame(width: 440)
@@ -1022,7 +1003,7 @@ struct TSEditSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Tailscale 高级设置").font(.system(size: 13, weight: .semibold))
+            sheetHeader("Tailscale 高级设置", onCancel: onCancel, onConfirm: onSave)
             Text("以下都是网页控制台改不了的本地项。MagicDNS 总开关、路由审批请到 tailscale.com/admin 操作；设备名在这里改会作为该设备的名称注册到 tailnet。")
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
@@ -1045,11 +1026,7 @@ struct TSEditSheet: View {
                 .font(.system(size: 9))
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button("取消") { onCancel() }
-                Button("保存") { onSave() }
-            }
+
         }
         .frame(width: 420)
         .padding(16)
@@ -1069,32 +1046,49 @@ struct TSEditSheet: View {
 
 /// 面板顶栏：✕ / 标题 / ✓。规则、节点、配置等面板共用，保证形制一致。
 @ViewBuilder
-/// 圆形液态玻璃按钮：系统在 macOS 26 上的按钮材质。
-/// 圆角、高光、按下反馈全由系统给，不要自己画底色和描边。
+// MARK: - Sheet 标题栏规范
+//
+// 所有 sheet 必须用 `sheetHeader` + `glassCircleButton` / `glassCircleMenu`，
+// 不允许各写各的头部。规范如下：
+//
+//   布局    左：关闭按钮   中：标题（13pt semibold）   右：操作按钮，右对齐
+//   按钮    30×30 正圆，系统玻璃材质 `.glassEffect(.regular.interactive(), in: .circle)`
+//   图标    12pt semibold，居中
+//   主操作  用 `prominent: true`（强调色玻璃 + 白色图标），如「完成」
+//   间距    按钮之间 8pt，标题栏内边距 水平 14 / 垂直 10，底部一条分隔线
+//   语义    左上角叉是「关闭页面」，不是「取消编辑」，help 文案写「关闭」
+//
+// 系统没有提供的东西：macOS 的 sheet 没有标题栏，sheet 上的 `.toolbar`
+// 会被系统渲染到底部，所以这一行只能自己排；`.buttonStyle(.glass)` 固定是
+// 圆角矩形，`.buttonBorderShape(.circle)` 对它不生效，做不出正圆。因此用
+// 玻璃材质 API + 自定义圆形，材质与反馈仍由系统提供。
+
+/// 圆形玻璃按钮（规范见上）。
+/// macOS 的 sheet 没有系统标题栏（`.toolbar` 会被渲染到 sheet 底部），
+/// 所以标题栏这一行本来就只能自己排。按钮外观用系统的玻璃材质 API
+/// `.glassEffect(.regular, in: .circle)`——材质、高光、按下反馈由系统给，
+/// 只有形状参数由我们指定。
 ///
-/// `tint` 作用在**玻璃材质本身**（`.regular.tint(...)`），不是给图标
-/// 上色——只染文字会让按钮看起来像「彩色图标 + 无色底板」，
-/// 与系统按钮不是一回事。
+/// `.buttonStyle(.glass)` 是另一种系统样式，但它固定渲染成圆角矩形，
+/// `.buttonBorderShape(.circle)` 对它不生效，做不出标题栏要的正圆。
 func glassCircleButton(_ symbol: String, help: String,
-                       tint: Color? = nil,
+                       prominent: Bool = false,
                        action: @escaping () -> Void) -> some View {
-    let style: Glass = tint.map { Glass.regular.tint($0).interactive() }
-        ?? Glass.regular.interactive()
-    return Button(action: action) {
+    Button(action: action) {
         Image(systemName: symbol)
             .font(.system(size: 12, weight: .semibold))
-            // 有色材质上的图标必须是白的：玻璃底已经染了色，
-            // 图标再用 labelColor 就成了「深色图案压在彩色玻璃上」，
-            // 对比度和系统按钮完全不是一回事。
-            .foregroundStyle(tint == nil ? Color.primary : Color.white)
+            .foregroundStyle(prominent ? Color.white : Color.primary)
             .frame(width: 30, height: 30)
-            .glassEffect(style, in: .circle)
+            .glassEffect(prominent
+                         ? .regular.tint(Color.accentColor).interactive()
+                         : .regular.interactive(),
+                         in: .circle)
     }
     .buttonStyle(.plain)
     .help(help)
 }
 
-/// 圆形液态玻璃的「+」菜单：点开是系统菜单，收起时就是一个圆按钮。
+/// 按钮 + 菜单一体：`Menu` 就是系统那个组件。
 func glassCircleMenu<Content: View>(_ symbol: String, help: String,
                                     @ViewBuilder content: () -> Content) -> some View {
     Menu {
@@ -1130,7 +1124,7 @@ func sheetHeader<Trailing: View>(_ title: String,
             trailing()
             if let onConfirm {
                 glassCircleButton("checkmark", help: "完成",
-                                  tint: .accentColor, action: onConfirm)
+                                  prominent: true, action: onConfirm)
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)

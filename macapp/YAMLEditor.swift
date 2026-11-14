@@ -141,44 +141,48 @@ final class LineNumberRuler: NSRulerView {
 
     required init(coder: NSCoder) { fatalError("init(coder:) 未实现") }
 
+    /// 标尺用翻转坐标系，绘制方向与文本一致
+    override var isFlipped: Bool { true }
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
         guard let tv = textView,
-              let layout = tv.layoutManager,
-              let container = tv.textContainer,
-              let scroll = scrollView else { return }
+              let layout = tv.layoutManager else { return }
 
         NSColor.controlBackgroundColor.setFill()
         bounds.fill()
 
-        // 分隔线
         NSColor.separatorColor.setFill()
         NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height).fill()
 
-        let visible = scroll.contentView.bounds
-        let inset = tv.textContainerInset
         let text = tv.string as NSString
-
-        // 行首位置：按 \n 切，逐行算 y。副作用是每帧 O(行数)，
-        // 几十 KB 的配置完全够用；真正的大文件要改成增量缓存。
-        var line = 1
-        var location = 0
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
 
+        var line = 1
+        var location = 0
+
         while location <= text.length {
             let lineRange = text.lineRange(for: NSRange(location: location, length: 0))
             let glyphRange = layout.glyphRange(forCharacterRange: lineRange,
                                                actualCharacterRange: nil)
-            let lineRect = layout.lineFragmentRect(forGlyphAt: max(glyphRange.location, 0),
-                                                   effectiveRange: nil)
-            let y = lineRect.minY + inset.height - visible.minY
+            let fragment = layout.lineFragmentRect(
+                forGlyphAt: min(glyphRange.location, max(layout.numberOfGlyphs - 1, 0)),
+                effectiveRange: nil)
 
-            if y >= -20 && y <= visible.height + 20 {
+            // 关键：从文本视图坐标转到标尺坐标。
+            // 自己拿 contentView.bounds.minY 去减会错位——标尺和文本视图
+            // 的原点、翻转都不同，必须让 AppKit 换算。
+            let inText = NSPoint(x: 0, y: fragment.minY + tv.textContainerOrigin.y)
+            let y = tv.convert(inText, to: self).y
+
+            if y >= -24 && y <= bounds.height + 24 {
                 let s = "\(line)" as NSString
                 let size = s.size(withAttributes: attrs)
-                s.draw(at: NSPoint(x: ruleThickness - size.width - 8, y: y), withAttributes: attrs)
+                s.draw(at: NSPoint(x: ruleThickness - size.width - 8,
+                                   y: y + (fragment.height - size.height) / 2),
+                       withAttributes: attrs)
             }
 
             if lineRange.length == 0 { break }
