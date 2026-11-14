@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `6d3be95`（`refactor(proxy): 原生类型不再创建 mihomo 实例，延迟探测走原生`）。
+> 截至提交 `cb79569`（`test(proxy): 原生延迟探测的运行时自检`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `6d3be95` |
+| 最新提交 | `cb79569` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `cb79569` | 原生延迟探测运行时自检（本地 SOCKS5，实测 9.7ms） |
 | `6d3be95` | 原生类型不再创建 mihomo 实例；延迟探测走原生 |
 | `a3865f6` | Hysteria2 原生 TCP（官方 MIT Go 库）+ Salamander；引擎/菜单接入 |
 | `12e450c` | 传输库打包 SDPTransport.xcframework；Swift import 探针 + NE 链接通过 |
