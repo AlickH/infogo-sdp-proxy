@@ -12,6 +12,7 @@ package tsbridge
 // 因此 Swift 侧可以直接用 TsbridgeProxyRelay 搬运数据。
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -302,4 +303,81 @@ func boolField(m map[string]any, keys ...string) bool {
 		}
 	}
 	return false
+}
+
+// MARK: - UDP（QUIC datagram）
+
+var (
+	hy2UDPMu   sync.Mutex
+	hy2UDPs    = map[int32]client.HyUDPConn{}
+	hy2UDPNext int32 = 1
+)
+
+// Hy2UDPNew 为句柄创建一个 Hysteria2 UDP 会话（QUIC datagram）。
+func Hy2UDPNew(handle int32) (int32, error) {
+	p := lookupHy2(handle)
+	if p == nil {
+		return -1, fmt.Errorf("hysteria2 句柄 %d 不存在", handle)
+	}
+	c, err := p.ensureClient()
+	if err != nil {
+		return -1, err
+	}
+	conn, err := c.UDP()
+	if err != nil {
+		return -1, fmt.Errorf("hysteria2 UDP 会话失败: %w", err)
+	}
+	hy2UDPMu.Lock()
+	id := hy2UDPNext
+	hy2UDPNext++
+	hy2UDPs[id] = conn
+	hy2UDPMu.Unlock()
+	wgLogf("[hy2] UDP 会话 handle=%d udp=%d", handle, id)
+	return id, nil
+}
+
+// Hy2UDPSend 发送一个 UDP 载荷到 host:port。
+func Hy2UDPSend(udp int32, host string, port int32, payload []byte) error {
+	hy2UDPMu.Lock()
+	conn := hy2UDPs[udp]
+	hy2UDPMu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("hysteria2 UDP 会话 %d 不存在", udp)
+	}
+	return conn.Send(payload, net.JoinHostPort(host, strconv.Itoa(int(port))))
+}
+
+// Hy2UDPRead 阻塞读取一个 UDP 响应；返回 JSON：
+// {"data":"<base64>","addr":"host:port"}（失败返回空串）。
+// 用 JSON 是因为 gomobile 只稳定支持「单返回值 + error」。
+func Hy2UDPRead(udp int32) (string, error) {
+	hy2UDPMu.Lock()
+	conn := hy2UDPs[udp]
+	hy2UDPMu.Unlock()
+	if conn == nil {
+		return "", fmt.Errorf("hysteria2 UDP 会话 %d 不存在", udp)
+	}
+	payload, addr, err := conn.Receive()
+	if err != nil {
+		return "", err
+	}
+	out, err := json.Marshal(map[string]string{
+		"data": base64.StdEncoding.EncodeToString(payload),
+		"addr": addr,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// Hy2UDPClose 关闭一个 UDP 会话。
+func Hy2UDPClose(udp int32) {
+	hy2UDPMu.Lock()
+	conn := hy2UDPs[udp]
+	delete(hy2UDPs, udp)
+	hy2UDPMu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }

@@ -488,8 +488,14 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   成功就不创建 mihomo 实例；`probeAll` 用 `TsbridgeHy2Test`。
 - 本地官方 hysteria 2.13.0 服务端验证：无混淆与 Salamander 两种配置下
   `GET /generate_204` 都返回 204；框架/NE/App 构建通过。
-- 仍缺 UDP（`StreamProxyEngine` 只处理 TCP；HY2 的 UDPMessage/datagram
-  未接），以及 gecko/端口跳跃/显式带宽配置。mihomo 仍为其他协议保留。
+- **UDP 桥已实现并验证**：`Hy2UDPNew` / `Hy2UDPSend` / `Hy2UDPRead` /
+  `Hy2UDPClose` 用官方库的 `HyUDPConn`（QUIC datagram）；本机 HY2 服务端 +
+  UDP echo 实测：发 `hello-udp` 收到 `pong:hello-udp`（`addr=127.0.0.1:14535`）。
+  `Hy2UDPRead` 返回 JSON（base64 payload + addr），因为 gomobile 只稳定支持
+  「单返回值 + error」。
+- 仍缺 engine 的 UDP 数据面：`StreamProxyEngine` 目前只处理 TCP，UDP 包还
+  没有按 5-tuple 映射到 `HyUDPConn` 并回注；gecko/端口跳跃/带宽配置也未接。
+  mihomo 仍为其他协议保留。
 
 ## 五、参考实现
 
