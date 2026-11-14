@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `c338f38`（`test(routing): RouteTable/IPPrefix 自检（23 项）`）。
+> 截至提交 `70df9b1`（`feat(snell): v6 unshaped`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `c338f38` |
+| 最新提交 | `70df9b1` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `70df9b1` | Snell v6 unshaped（v4 记录层，padding=0）；HTTP 200 PASS |
 | `c338f38` | RouteTable/IPPrefix 自检 23 项（最长前缀/IHL 端口/stream policy） |
 | `52ddc19` | GPL-free lite Release App（NE 53MB / 0 mihomo）+ 发行/真机验证清单 |
 | `cbb9154` | HY2 端口跳跃（udphop）；VPS range 服务端 + baidu 200 PASS |
