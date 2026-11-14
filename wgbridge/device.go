@@ -9,7 +9,7 @@ package wgbridge
 //     就必须能像 hev / tsnet 那样，用内存队列把裸 IP 包喂给引擎。
 //
 // 参考：同仓库 tsbridge/packetdevice.go（tsnet 版本，接口是 Tailscale 的 fork），
-// 这里用的是上游 golang.zx2c4.com/wireguard，tun.Device 的 Read 签名不同。
+// 这里用的是上游 github.com/metacubex/wireguard-go，tun.Device 的 Read 签名不同。
 
 import (
 	"errors"
@@ -17,7 +17,7 @@ import (
 	"os"
 	"sync"
 
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/metacubex/wireguard-go/tun"
 )
 
 const (
@@ -116,48 +116,62 @@ func newPacketDevice() *packetDevice {
 	return d
 }
 
-// Read 阻塞等待 Swift 投递的一个裸 IP 包（待加密）。
-// 注意：该版本 wireguard-go 的 tun.Device 是单包接口（Read([]byte, int)）。
-func (d *packetDevice) Read(buf []byte, offset int) (int, error) {
+// Read 阻塞等待 Swift 投递的裸 IP 包（待加密）。
+//
+// metacubex 的 wireguard-go 用**批量接口**：一次可以要多个包。
+// 这里仍按单包生产：拿到第一个就返回 n=1，剩余位置留给后续调用。
+func (d *packetDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	// 先做一次非阻塞检查：Close 后 in 可能仍可写，select 会随机选中写入分支
 	select {
 	case <-d.closed:
 		return 0, io.EOF
 	default:
 	}
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+
 	var pkt []byte
 	select {
 	case <-d.closed:
 		return 0, io.EOF
 	case pkt = <-d.in:
 	}
-	n := copy(buf[offset:], pkt)
+
+	n := copy(bufs[0][offset:], pkt)
 	if n < len(pkt) {
 		return 0, errors.New("wgbridge: read buffer too small")
 	}
-	return n, nil
+	sizes[0] = n
+	return 1, nil
 }
 
 // Write 由 wireguard-go 的接收协程调用，必须线程安全。
-func (d *packetDevice) Write(buf []byte, offset int) (int, error) {
+//
+// 批量接口：bufs 里可能有多个已解密的包，逐个投给 Swift 侧。
+// 队列满时丢弃单包，绝不阻塞 wireguard-go 的接收协程。
+func (d *packetDevice) Write(bufs [][]byte, offset int) (int, error) {
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
+
 	select {
 	case <-d.closed:
 		return 0, io.EOF
 	default:
 	}
-	pkt := append([]byte(nil), buf[offset:]...)
-	if len(pkt) == 0 {
-		return 0, nil
+
+	written := 0
+	for _, buf := range bufs {
+		pkt := append([]byte(nil), buf[offset:]...)
+		if len(pkt) == 0 { continue }
+		select {
+		case d.out <- pkt:
+			written++
+		default:
+			// 丢包
+		}
 	}
-	select {
-	case d.out <- pkt:
-		return len(pkt), nil
-	default:
-		// 队列满：丢弃单包，不阻塞 wireguard-go 的接收协程
-		return 0, nil
-	}
+	return written, nil
 }
 
 func (d *packetDevice) File() *os.File           { return nil }
@@ -165,8 +179,9 @@ func (d *packetDevice) MTU() (int, error)        { return tunnelMTU, nil }
 func (d *packetDevice) Name() (string, error)    { return "sdp-wireguard", nil }
 func (d *packetDevice) Events() <-chan tun.Event { return d.events }
 
-// Flush 在批量写之后被调用；内存队列是即写即入，无需额外动作。
-func (d *packetDevice) Flush() error { return nil }
+// BatchSize 是 wireguard-go 建议的单次批量上限。内存队列逐包消费，
+// 给个适中值即可，过大会让单次阻塞等待更久。
+func (d *packetDevice) BatchSize() int { return 32 }
 
 func (d *packetDevice) Close() error {
 	d.once.Do(func() {

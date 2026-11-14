@@ -10,8 +10,8 @@ import (
 	"strings"
 	"sync"
 
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
+	"github.com/metacubex/wireguard-go/conn"
+	"github.com/metacubex/wireguard-go/device"
 )
 
 var (
@@ -68,7 +68,8 @@ func DeviceStart(handle int32, uapi string) error {
 	if err != nil {
 		return err
 	}
-	newDev := device.NewDevice(d, conn.NewStdNetBind(), logger)
+	// workers 传 0 表示让 wireguard-go 按 CPU 数自动决定
+	newDev := device.NewDevice(d, conn.NewStdNetBind(), logger, 0)
 	if err := newDev.IpcSet(uapi); err != nil {
 		newDev.Close()
 		return fmt.Errorf("wgbridge: IpcSet 失败: %w", err)

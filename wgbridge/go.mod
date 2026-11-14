@@ -2,7 +2,10 @@ module wgbridge
 
 go 1.26.0
 
-require golang.zx2c4.com/wireguard v0.0.0-20230209153558-1e2c3e5a3c14
+require (
+	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
+	golang.zx2c4.com/wireguard v0.0.0-20230209153558-1e2c3e5a3c14
+)
 
 require (
 	golang.org/x/crypto v0.58.0 // indirect
