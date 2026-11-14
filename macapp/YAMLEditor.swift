@@ -239,6 +239,16 @@ final class LineNumberRuler: NSRulerView {
     /// 标尺用翻转坐标系，绘制方向与文本一致
     override var isFlipped: Bool { true }
 
+    /// 不走 `NSRulerView` 的默认绘制。
+    ///
+    /// 实测：父类 `draw(_:)` 会自己画一条边框/标记线，而且那条线不受
+    /// `drawHashMarksAndLabels` 控制、还会越过标尺自身的 frame 画到标题栏
+    /// 区域（表现为行号区的竖线伸进标题行）。这里只画我们自己的内容，
+    /// 完全跳过 super。
+    override func draw(_ rect: NSRect) {
+        drawHashMarksAndLabels(in: rect)
+    }
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
         guard let tv = textView,
               let layout = tv.layoutManager else { return }

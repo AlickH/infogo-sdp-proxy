@@ -1075,14 +1075,25 @@ func glassCircleButton(_ symbol: String, help: String,
                        prominent: Bool = false,
                        action: @escaping () -> Void) -> some View {
     Button(action: action) {
-        Image(systemName: symbol)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(prominent ? Color.white : Color.primary)
-            .frame(width: 30, height: 30)
-            .glassEffect(prominent
-                         ? .regular.tint(Color.accentColor).interactive()
-                         : .regular.interactive(),
-                         in: .circle)
+        if SnapshotMode.on {
+            // 出图专用：玻璃材质由窗口服务器合成，进程内渲染拿不到，
+            // 连所在的整行都会被跳过。换成纯色圆，形状和位置仍然真实。
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(prominent ? Color.white : Color.primary)
+                .frame(width: 30, height: 30)
+                .background(prominent ? Color.accentColor : Color.secondary.opacity(0.18))
+                .clipShape(Circle())
+        } else {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(prominent ? Color.white : Color.primary)
+                .frame(width: 30, height: 30)
+                .glassEffect(prominent
+                             ? .regular.tint(Color.accentColor).interactive()
+                             : .regular.interactive(),
+                             in: .circle)
+        }
     }
     .buttonStyle(.plain)
     .help(help)
@@ -1094,10 +1105,20 @@ func glassCircleMenu<Content: View>(_ symbol: String, help: String,
     Menu {
         content()
     } label: {
-        Image(systemName: symbol)
-            .font(.system(size: 12, weight: .semibold))
-            .frame(width: 30, height: 30)
-            .glassEffect(.regular.interactive(), in: .circle)
+        Group {
+            if SnapshotMode.on {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.18))
+                    .clipShape(Circle())
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 30, height: 30)
+                    .glassEffect(.regular.interactive(), in: .circle)
+            }
+        }
     }
     .menuStyle(.button)
     .buttonStyle(.plain)
