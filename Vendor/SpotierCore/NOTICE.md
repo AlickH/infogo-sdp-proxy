@@ -10,10 +10,11 @@ Local changes for the SDPNE integration:
   PeerManager, SessionCrypto, HolePunchCoordinator) because SDPNE compiles in
   Swift 6 language mode; the upstream package targets Swift 5.9;
 - UDPTransport keeps one NWConnection per remote endpoint and replies from the
-  listener-side connection, so bootstrap replies come from the listening port;
-- PeerManager creates a placeholder peer when a sessionOffer arrives before the
-  hello, and does not overwrite an in-progress session when a late hello arrives.
+  listener-side connection, so bootstrap replies come from the listening port
+  (and its stop/async-lock path was adjusted for Swift 6).
 
-These are WIP fixes for real UDP bootstrap; the in-memory two-engine data path
-is verified, but the real UDP handshake still does not complete (session test
-times out) and needs further work in the Swift core.
+The in-memory two-engine data path is verified (8/8, repeated). Real UDP bootstrap
+still does not complete the session handshake (peers are discovered, but the
+session never becomes established). A placeholder-peer/hello-ordering change in
+PeerManager was tried and reverted because it destabilized the in-memory data
+path; the handshake remains WIP in the Swift core.

@@ -53,7 +53,6 @@ final class PeerManager: @unchecked Sendable {
             return try receiveSessionOffer(
                 publicKey,
                 from: inbound.frame.sender,
-                endpoint: inbound.remoteEndpoint,
                 now: now
             )
         case .sessionAnswer(let publicKey):
@@ -132,7 +131,7 @@ final class PeerManager: @unchecked Sendable {
         peerStore.upsert(peer)
 
         var responses = [CoreFrame]()
-        if sessions[peerID] == nil {
+        if sessions[peerID]?.health != .established {
             sessions[peerID] = PeerSession(
                 peerID: peerID,
                 handshakeState: HandshakeState(
@@ -155,23 +154,8 @@ final class PeerManager: @unchecked Sendable {
     private func receiveSessionOffer(
         _ publicKey: Data,
         from peerID: PeerID,
-        endpoint: TransportEndpoint,
         now: Date
     ) throws -> [CoreFrame] {
-        // 单向 bootstrap 时，对端的 sessionOffer 可能先于它的 hello 到达；
-        // 先建一个占位 peer，handshake 才能继续，hello 随后补齐地址/主机名。
-        if peerStore.peer(id: peerID) == nil {
-            peerStore.upsert(Peer(
-                id: peerID,
-                hostname: "",
-                virtualIPv4: nil,
-                virtualIPv6: nil,
-                publicKey: publicKey,
-                knownEndpoints: [endpoint],
-                version: "",
-                lastSeen: now
-            ))
-        }
         peerStore.updatePeer(id: peerID) { peer in
             peer.publicKey = publicKey
             peer.lastSeen = now
