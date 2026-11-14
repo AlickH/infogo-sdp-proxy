@@ -183,6 +183,16 @@ protocol TunnelEngine: AnyObject {
     /// 就把流量判死）。
     func health() -> Bool?
 
+    /// 主动测一次延迟（秒）。nil 表示该引擎不支持或暂时测不了。
+    ///
+    /// Surge 对 WireGuard 的做法（见其 WireGuard 文档的 "Native RTT
+    /// probe"）：强制触发一次握手，以第一个返回有效 WireGuard 包的
+    /// 对端为准，报告握手往返时间。Surge 自己也注明这个结果只代表
+    /// 「对端可达性 + 握手 RTT」，不代表路由/DNS/出网正常。
+    ///
+    /// 我们照这个语义实现：发一个包触发握手，测握手完成耗时。
+    func probeLatency(completion: @escaping (Double?) -> Void)
+
     /// 引擎的「新鲜度」评分：数值越小越活跃，nil 表示判断不了。
     ///
     /// 用于 url-test 组的排序。**这不是真实延迟**——WireGuard 工作在
@@ -214,6 +224,7 @@ protocol TunnelEngine: AnyObject {
 
 extension TunnelEngine {
     func health() -> Bool? { nil }
+    func probeLatency(completion: @escaping (Double?) -> Void) { completion(nil) }
     func freshness() -> Double? { nil }
     var excludeRoutes: [String] { [] }
     var outboundTargets: [String] { [] }

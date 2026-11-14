@@ -340,6 +340,32 @@ final class PacketDispatcher {
         dnsProxy = nil
     }
 
+    /// 让每个支持主动探测的引擎测一次延迟。
+    /// 由诊断定时器低频调用（探测本身要触发握手，不适合高频）。
+    func probeLatencies() {
+        let list = lock.withLock { engines }
+        for engine in list {
+            let healthy = engine.health()
+            guard healthy != false else {
+                Diag.log("probe", "\(engine.name) 不健康，跳过")
+                continue
+            }
+            guard LatencyCache.shared.beginProbe(engine.name) else {
+                Diag.log("probe", "\(engine.name) 上次探测未结束，跳过")
+                continue
+            }
+            Diag.log("probe", "\(engine.name) 开始探测")
+            engine.probeLatency { value in
+                LatencyCache.shared.finishProbe(engine.name, rtt: value)
+                if let v = value {
+                    Diag.log("probe", "\(engine.name) 握手 RTT \(Int(v * 1000))ms")
+                } else {
+                    Diag.log("probe", "\(engine.name) 不支持或未测到")
+                }
+            }
+        }
+    }
+
     /// 回收过期的假 IP 映射。由诊断定时器周期性调用——
     /// 否则这张表只增不减，扩展长期运行会越占越多。
     func sweepFakeIPs() {

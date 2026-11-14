@@ -149,6 +149,109 @@ final class WGEngine: TunnelEngine {
         return lastHealthy
     }
 
+    /// 主动探测延迟：往隧道内的对端发一个包，测回包耗时。
+    ///
+    /// 与 Surge 的 Native RTT probe 同一思路，但利用的是「隧道本来就有
+    /// 回包」这件事，而不是强制重新握手——WireGuard 在会话有效期内
+    /// **不会**重新握手（约 180 秒才换密钥），强制握手做不到。
+    ///
+    /// 判据：探测前后 rx 字节数是否增长。增长说明对端确实回了东西，
+    /// 耗时即为可用延迟；不增长说明对端没回（可能只是没服务监听），
+    /// 此时不报延迟，不假装测到了。
+    func probeLatency(completion: @escaping (Double?) -> Void) {
+        guard let target = probeTarget(), let pkt = Self.buildProbePacket(to: target) else {
+            completion(nil); return
+        }
+        let baseline = currentRxBytes()
+        let start = Date()
+        deliver(pkt, domain: nil)
+
+        pollRx(baseline: baseline, start: start, attempt: 0, completion: completion)
+    }
+
+    /// 探测目标：隧道网段内的对端。
+    ///
+    /// 不能简单取「第一个地址」——那往往是网关占位（.1），真正能回包的
+    /// 对端通常在 .2 或别处。这里按 WG 的常见布局取 .2；
+    /// 取不到就让调用方回退（不报延迟，而不是报个错的）。
+    private func probeTarget() -> String? {
+        guard let cidr = routes.first, let prefix = IPPrefix(cidr: cidr) else { return nil }
+        // 本机地址之外，同网段最可能的对端是 .2
+        let candidate = prefix.address &+ 2
+        guard prefix.contains(candidate) else { return nil }
+        return IPPrefix.string(candidate)
+    }
+
+    /// 轮询 rx 是否增长。每 100ms 查一次，最多 2 秒。
+    private func pollRx(baseline: Int, start: Date, attempt: Int,
+                        completion: @escaping (Double?) -> Void) {
+        guard !stopped, attempt < 20 else { completion(nil); return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, !self.stopped else { completion(nil); return }
+            if self.currentRxBytes() > baseline {
+                completion(Date().timeIntervalSince(start))
+                return
+            }
+            self.pollRx(baseline: baseline, start: start,
+                        attempt: attempt + 1, completion: completion)
+        }
+    }
+
+    /// 从 UAPI 里取累计接收字节数。
+    private func currentRxBytes() -> Int {
+        let uapi = TsbridgeWgStatusOn(handle) ?? ""
+        for line in uapi.split(separator: "\n") where line.hasPrefix("rx_bytes=") {
+            return Int(line.dropFirst("rx_bytes=".count)) ?? 0
+        }
+        return 0
+    }
+
+    /// 构造一个发往隧道内地址的探测包（UDP，最小长度）。
+    private static func buildProbePacket(to ip: String) -> Data? {
+        var addr = in_addr()
+        guard ip.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        let dst = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+
+        var src = in_addr()
+        guard "10.0.0.3".withCString({ inet_pton(AF_INET, $0, &src) }) == 1 else { return nil }
+        let srcBytes = withUnsafeBytes(of: src.s_addr) { Array($0) }
+
+        // 用 ICMP Echo（ping）：这是对端最可能响应的协议。
+        // UDP 53 只有对端正好跑着 DNS 服务才会回，命中率太低。
+        var icmp: [UInt8] = [8, 0, 0x00, 0x00]      // type=echo request
+        icmp.append(contentsOf: [0x00, 0x01, 0x00, 0x01])   // id, seq
+        icmp.append(contentsOf: [UInt8](repeating: 0xAB, count: 8))  // 填充
+
+        // ICMP 校验和
+        var icmpSum: UInt32 = 0
+        for i in stride(from: 0, to: icmp.count, by: 2) {
+            icmpSum += UInt32(icmp[i]) << 8 | UInt32(icmp[i + 1])
+        }
+        while icmpSum >> 16 != 0 { icmpSum = (icmpSum & 0xFFFF) + (icmpSum >> 16) }
+        let icmpCk = UInt16(~icmpSum & 0xFFFF)
+        icmp[2] = UInt8(icmpCk >> 8)
+        icmp[3] = UInt8(icmpCk & 0xFF)
+
+        let totalLen = 20 + icmp.count
+        var out: [UInt8] = [0x45, 0x00,
+                            UInt8(totalLen >> 8), UInt8(totalLen & 0xFF),
+                            0x00, 0x00, 0x00, 0x00,
+                            64, 1, 0x00, 0x00]      // proto = ICMP
+        out.append(contentsOf: srcBytes)
+        out.append(contentsOf: dst)
+        out.append(contentsOf: icmp)
+
+        var sum: UInt32 = 0
+        for i in stride(from: 0, to: 20, by: 2) {
+            sum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
+        }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        let ck = UInt16(~sum & 0xFFFF)
+        out[10] = UInt8(ck >> 8)
+        out[11] = UInt8(ck & 0xFF)
+        return Data(out)
+    }
+
     /// url-test 排序用：握手距今的秒数（越小越活跃）。
     func freshness() -> Double? {
         healthLock.lock(); defer { healthLock.unlock() }

@@ -20,6 +20,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var engineStatus: [String: [String: Any]] = [:]
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
     private var appliedFingerprint: String?
+    /// 诊断定时器计数，用于控制探测频率
+    private var probeTick = 0
 
     /// **进程退出诊断**：扩展被外部终止时，stopTunnel 不一定被调用
     /// （SIGKILL 直接消失）。装上信号处理器 + atexit，把能捕获的退出原因
@@ -165,6 +167,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             for e in self.engines { e.logStatus("periodic") }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
+            // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
+            self.probeTick += 1
+            if self.probeTick % 15 == 0 { self.dispatcher?.probeLatencies() }
         }
         diagTimer?.resume()
 
@@ -439,20 +444,27 @@ final class MergedProvider: NEPacketTunnelProvider {
                 // 用的是各协议自己的活跃信号，只能回答「谁最近更活跃」。
                 // 界面上明确标注了这一点，不假装它是延迟。
                 if g.type.lowercased() == "url-test" {
-                    // 按引擎自报的活跃度排序。
-                    //
-                    // 曾尝试从数据面发探测包测真实 RTT，但走不通：
-                    // 探测目标必须落在该引擎负责的网段内（WG 只转发
-                    // allowedIPs、TS 只转发自己的段），而网段内通常只有
-                    // 对端主机，不保证运行可响应的服务。包发不出去，
-                    // 测到的只能是超时。
-                    var candidates: [(TunnelEngine, Double)] = []
+                    // 优先用主动探测得到的握手 RTT（Surge 的 Native RTT
+                    // 语义：只代表对端可达性与握手往返，不代表出网正常）。
+                    // 没测到的成员退回活跃度排序，并标注清楚。
+                    var measured: [(TunnelEngine, Double)] = []
+                    var others: [(TunnelEngine, Double)] = []
                     for member in g.proxies {
                         guard let e = byName[member.lowercased()] else { continue }
-                        if let f = e.freshness() { candidates.append((e, f)) }
+                        if let rtt = LatencyCache.shared.latency(for: e.name) {
+                            measured.append((e, rtt))
+                        } else if let f = e.freshness() {
+                            others.append((e, f))
+                        }
                     }
-                    if let best = candidates.min(by: { $0.1 < $1.1 }) {
-                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」活跃度 \(Int(best.1))s")
+                    if let best = measured.min(by: { $0.1 < $1.1 }) {
+                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」"
+                                 + "RTT \(Int(best.1 * 1000))ms")
+                        return .tunnel(best.0)
+                    }
+                    if let best = others.min(by: { $0.1 < $1.1 }) {
+                        Diag.log("rule", "url-test「\(g.name)」→「\(best.0.name)」"
+                                 + "（未测到 RTT，按活跃度）")
                         return .tunnel(best.0)
                     }
                 }
@@ -534,12 +546,14 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return nil
                 }
                 if g.type.lowercased() == "url-test" {
-                    var candidates: [(TunnelEngine, Double)] = []
+                    var measured: [(TunnelEngine, Double)] = []
                     for member in g.proxies {
                         guard let e = byName[member.lowercased()] else { continue }
-                        if let f = e.freshness() { candidates.append((e, f)) }
+                        if let rtt = LatencyCache.shared.latency(for: e.name) {
+                            measured.append((e, rtt))
+                        }
                     }
-                    if let best = candidates.min(by: { $0.1 < $1.1 }) { return .tunnel(best.0) }
+                    if let best = measured.min(by: { $0.1 < $1.1 }) { return .tunnel(best.0) }
                 }
                 for member in g.proxies {
                     if let e = byName[member.lowercased()] { return .tunnel(e) }
