@@ -1,6 +1,6 @@
 # 项目状态快照
 
-> 截至提交 `b4a58bf`（`feat(proxy): 原生 HTTP/HTTPS、Trojan、AnyTLS，真实节点验证`）。
+> 截至提交 `9be0473`（`feat(proxy): 原生 Shadowsocks（经典 AEAD），真实节点验证`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
@@ -37,7 +37,7 @@
 
 | 项 | 状态 |
 |---|---|
-| 最新提交 | `b4a58bf` |
+| 最新提交 | `9be0473` |
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
@@ -49,6 +49,7 @@
 
 | 提交 | 内容 |
 |---|---|
+| `9be0473` | 原生 Shadowsocks 经典 AEAD（3 种 cipher）；`ENODATA` 按对端关闭处理 |
 | `b4a58bf` | 原生 HTTP/HTTPS、Trojan、AnyTLS + 真实节点探针；节点级能力检查（trojan ws 仍走 Go） |
 | `6c7c587` | 修复原生转发吞吐与半关闭；`Tools/RelayBench` + `scripts/run-relay-bench.sh` |
 | `c742339` | 项目状态快照 `docs/STATUS.md` |
@@ -74,9 +75,9 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 验证项 | 结果 |
 |---|---|
 | 原生转发（本机回环） | 下行 ~1.1GB/s、上行 ~1.7GB/s；半关闭用例通过 |
-| 原生协议（真实 WAN，200MB） | socks5 25.0 / http 25.0 / https 20.8 / trojan 27.2 / anytls 24.0 MB/s |
+| 原生协议（真实 WAN，200MB） | socks5 25.0 / http 25.0 / https 20.8 / trojan 27.2 / anytls 24.0 / ss 23.3 MB/s |
 | socks5 认证 | 正确密码通过；错误密码明确报「认证失败」 |
-| 菜单与实现一致性 | `catalogMismatch()` 通过（6 个菜单类型、允许 `socks` 别名） |
+| 菜单与实现一致性 | `catalogMismatch()` 通过（7 个菜单类型、允许 `socks`/`shadowsocks` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
 | 订阅拉取 | 成功，33092 字节完整配置 |
 | WG 多 peer 解析 | `WG2[wireguard]{peersx2}`；序列化往返 `2→2` |
@@ -128,18 +129,20 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 |---|---|---|
 | 1 | mihomo 仍是 GPLv3 且被静态链接 | 🟠 分发前必须解决 |
 | 2 | trojan 的 `network: ws / grpc` 变体没有原生实现（节点自动走 Go） | 🟡 |
-| 3 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
-| 4 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
-| 5 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
-| 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
-| 7 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
-| 8 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
+| 3 | ss2022 未做（需要 BLAKE3，CryptoKit 没有） | 🟡 下一步 |
+| 4 | AnyTLS 未做会话复用（每条连接一次握手） | 🟡 性能项 |
+| 5 | REALITY 需要可控 ClientHello，系统 TLS 给不了 | 🟡 计划留 Go（uTLS BSD-3） |
+| 6 | Hysteria2 的 Brutal / Salamander / QUIC 0-RTT 系统 API 做不到 | 🟡 降级或留 Go |
+| 7 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
+| 8 | snell / mieru / sudoku / masque 无 permissive 实现 | 🟡 需逆向或自写 |
+| 9 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
 
 ## 八、下一步
 
-1. 阶段 2：**ss → ss2022**（CryptoKit，协议简单、用户量大）
+1. **ss2022**：先选一个 permissive 许可的 BLAKE3 实现，再做
+   `2022-blake3-aes-256-gcm`（含多用户 PSK）
 2. 阶段 3：vmess / vless（先无 REALITY）
 3. 补 trojan 的 ws / grpc（或明确长期留给 Go）
 4. 再决定 HY2 / TUIC / REALITY 是原生（降级）还是留 Go
@@ -155,7 +158,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 协议、注册表、`catalogMismatch()`、`supports(config:)` |
 | `ne/Proxy/ProxyTransport.swift` | TLS 参数、建链、读辅助、`NWConnectionStream` |
 | `ne/Proxy/SOCKS5Dialer.swift` | 第一个实现，后续协议照此形状 |
-| `ne/Proxy/HTTPProxyDialer.swift`、`TrojanDialer.swift`、`AnyTLSDialer.swift` | 已迁移的协议 |
+| `ne/Proxy/HTTPProxyDialer.swift`、`TrojanDialer.swift`、`AnyTLSDialer.swift`、`ShadowsocksDialer.swift` | 已迁移的协议 |
 | `ne/Proxy/NativeRelay.swift` | 转发核心（事件驱动、半关闭、背压） |
 | `ne/Merged/StreamProxyEngine.swift` | 原生/Go 分流点（注册、`handleSocks`） |
 | `Tools/RelayBench`、`Tools/ProxyProbe` | 两个验证工具 |
