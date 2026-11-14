@@ -1,12 +1,14 @@
 import Foundation
 import Network
 
-/// 原生转发：字节在「hev 的客户端 fd」和「NWConnection」之间双向搬运。
+/// 原生转发：字节在「hev 交出的客户端 fd」和「上游 NWConnection」之间双向搬运。
 ///
-/// **必须事件驱动。** 之前 Go 版接手前，这里如果用阻塞队列拷贝，每条连接要占
-/// 2~3 个线程，十几条连接就耗尽全局队列——实测表现为大站超时、小站正常。
-/// 现在用 `DispatchSourceRead/Write` + `NWConnection` 回调，
-/// 每条连接零常驻线程。
+/// **必须事件驱动。** 早先用阻塞队列拷贝时，每条连接要占 2–3 个线程，十几条连接
+/// 就耗尽全局队列——实测表现为大站超时、小站正常。现在每条连接零常驻线程。
+///
+/// **fd 的所有权**：构造时移交，由本对象关闭。调用方不要「dup 之后立刻 close
+/// 原 fd」——`handleSocks` 是异步拨号的，它返回时拨号还没完成，那样做会在
+/// 拨号回调里拿到一个已经回收的 fd 号（然后关掉别的连接的 socket）。
 final class NativeRelay: @unchecked Sendable {
     private let fd: Int32
     private let conn: NWConnection
@@ -15,19 +17,34 @@ final class NativeRelay: @unchecked Sendable {
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
 
-    /// fd → conn 待发送
+    /// fd → conn 待发送（已读进用户态、还没交给 Network.framework）
     private var toConn = Data()
-    /// conn → fd 待写入
+    /// conn → fd 待写入（已经从 Network.framework 收到、还没写进 fd）
     private var toFD = Data()
 
-    private var sendInFlight = false
-    private var fdWriteBlocked = false
+    /// 已经交给 Network.framework、还没收到完成回调的字节数。
+    ///
+    /// 必须允许多个 send 同时在途：一个 chunk 发完再发下一个，吞吐上限会退化成
+    /// `chunk / 单次完成回调耗时`，在真实网络（几十毫秒 RTT）上只有几百 KB/s。
+    /// 这里用字节预算把在途量钉住，既流水线化又不失控。
+    private var inFlightBytes = 0
+
+    private var fdEOF = false             // 客户端（hev）关了写侧
+    private var connEOF = false           // 上游关了写侧
+    private var sendSideFinished = false  // 已经对上游发过 FIN
+    private var fdWriteShutdown = false   // 已经对 fd 关过写侧
+
     private var receivePaused = false
     private var closed = false
 
-    /// 单个方向最多缓存这么多，超过就暂停读取，形成背压
+    /// 单个方向最多缓冲这么多再对端施压（背压）
     private static let highWatermark = 256 * 1024
-    private static let chunk = 32 * 1024
+    /// 在途 send 的字节上限（≈ 高延迟链路的一个 BDP，内存有界）
+    private static let maxInFlight = 384 * 1024
+    /// 每次读写 / receive 的块大小
+    private static let chunk = 64 * 1024
+
+    private var readBuf = [UInt8](repeating: 0, count: NativeRelay.chunk)
 
     init(fd: Int32, conn: NWConnection, queue: DispatchQueue) {
         self.fd = fd
@@ -38,11 +55,14 @@ final class NativeRelay: @unchecked Sendable {
     func start() {
         // 非阻塞，读写都靠事件驱动
         let flags = fcntl(fd, F_GETFL, 0)
-        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        // hev 侧是回环 TCP：下行小包若撞上 Nagle + 延迟 ACK，会周期性卡 40ms
+        var one: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one,
+                   socklen_t(MemoryLayout<Int32>.size))
 
         let rs = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         rs.setEventHandler { [weak self] in self?.pumpFDToConn() }
-        rs.setCancelHandler { [weak self] in self?.teardownFD() }
         readSource = rs
         rs.resume()
 
@@ -61,79 +81,96 @@ final class NativeRelay: @unchecked Sendable {
 
     private func pumpFDToConn() {
         guard !closed else { return }
-        while !fdWriteBlocked && toConn.count < Self.highWatermark {
-            var buf = [UInt8](repeating: 0, count: Self.chunk)
-            let n = read(fd, &buf, buf.count)
-            if n > 0 {
-                toConn.append(contentsOf: buf[0..<n])
-                if n < buf.count { break }   // 读空了
-            } else if n == 0 {
-                // 对端关闭：把已读的发完再收尾
-                flushToConn(thenCloseWrite: true)
-                return
-            } else {
-                if errno == EAGAIN || errno == EWOULDBLOCK { break }
-                close()
-                return
-            }
-        }
-        flushToConn(thenCloseWrite: false)
-    }
-
-    private var closeWriteAfterFlush = false
-
-    private func flushToConn(thenCloseWrite: Bool) {
-        if thenCloseWrite { closeWriteAfterFlush = true }
-        guard !sendInFlight, !toConn.isEmpty, !closed else {
-            if closeWriteAfterFlush && toConn.isEmpty && !closed {
-                conn.cancel()
-                close()
-            }
-            return
-        }
-        let n = min(toConn.count, Self.chunk)
-        let slice = toConn.prefix(n)
-        toConn.removeFirst(n)
-        sendInFlight = true
-
-        conn.send(content: Data(slice), completion: .contentProcessed { [weak self] err in
-            guard let self else { return }
-            self.queue.async {
-                self.sendInFlight = false
-                if err != nil { self.close(); return }
-                if self.toConn.isEmpty && self.closeWriteAfterFlush {
-                    self.close()
+        if !fdEOF {
+            while toConn.count < Self.highWatermark {
+                let n = readBuf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                if n > 0 {
+                    toConn.append(contentsOf: readBuf[0..<n])
+                    if n < readBuf.count { break }   // 读空了
+                } else if n == 0 {
+                    fdEOF = true
+                    readSource?.cancel()
+                    readSource = nil
+                    break
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else {
+                    close()
                     return
                 }
-                // 发完继续：既要发剩下的积压，也要**重新读 fd**。
-                // 之前只调 flushToConn，读到高水位停下后没有任何东西
-                // 再触发读源——DispatchSourceRead 只在「有新数据到达」时
-                // 回调，已经缓冲在 socket 里的数据不会自己唤醒它，
-                // 于是传输周期性卡顿（实测 5MB 只跑到 127KB/s）。
-                self.pumpFDToConn()
             }
+        }
+        // EOF 之后仍要走这里：socket 读完了，但积压还没交给上游。
+        flushToConn()
+    }
+
+    /// 把积压交给上游。允许多个 send 同时在途，总量受 `maxInFlight` 约束。
+    /// fd 已读到 EOF 且积压发完后，对上游发 FIN（半关闭），并不立刻拆整条连接——
+    /// 上游还要把响应发回来。
+    private func flushToConn() {
+        guard !closed else { return }
+        while !toConn.isEmpty, inFlightBytes < Self.maxInFlight {
+            let n = min(toConn.count, Self.chunk)
+            let payload = Data(toConn.prefix(n))
+            toConn.removeFirst(n)
+            inFlightBytes += n
+            conn.send(content: payload, completion: .contentProcessed { [weak self] err in
+                guard let self else { return }
+                self.queue.async {
+                    self.inFlightBytes -= n
+                    if err != nil {
+                        self.close()
+                        return
+                    }
+                    // **必须重新泵 fd**：DispatchSourceRead 只在「有新数据到达」时
+                    // 回调，已经缓冲在 socket 里的数据（以及 FIN）不会自己唤醒它。
+                    // 只调 flushToConn 的话，读到高水位停下后就再也没人读了——
+                    // 表现为传输周期性卡顿、半关闭永远发不出去。
+                    self.pumpFDToConn()
+                    self.maybeFinishSendSide()
+                }
+            })
+        }
+        maybeFinishSendSide()
+    }
+
+    private func maybeFinishSendSide() {
+        guard fdEOF, toConn.isEmpty, inFlightBytes == 0,
+              !sendSideFinished, !closed else { return }
+        sendSideFinished = true
+        // 必须是 .finalMessage：用 .defaultMessage + isComplete 只会把消息标记为
+        // 完成，不会发 TCP FIN（实测对端永远读不到 EOF）。这是 Network.framework
+        // 里唯一能表达「半关闭」的组合。
+        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                  completion: .contentProcessed { [weak self] _ in
+            self?.queue.async { self?.maybeClose() }
         })
     }
 
     // MARK: - conn → fd
 
     private func receive() {
-        guard !closed, !receivePaused else { return }
+        guard !closed, !receivePaused, !connEOF else { return }
         conn.receive(minimumIncompleteLength: 1,
                      maximumLength: Self.chunk) { [weak self] data, _, isDone, err in
             guard let self else { return }
             self.queue.async {
-                if err != nil { self.close(); return }
-                if let data, !data.isEmpty {
-                    self.toFD.append(data)
-                    self.pumpConnToFD()
-                }
-                if isDone {
+                guard !self.closed else { return }
+                if err != nil {
                     self.close()
                     return
                 }
-                // 背压：积压过多就暂停接收，等 fd 写空再恢复
-                if self.toFD.count >= Self.highWatermark {
+                if let data, !data.isEmpty {
+                    self.toFD.append(data)
+                }
+                if isDone { self.connEOF = true }
+                self.pumpConnToFD()
+                if self.connEOF {
+                    // 上游不再发了：积压写完再对 fd 关写侧，让 hev 收到 EOF。
+                    // 反方向（客户端还在上传）继续跑。
+                    self.finishFDWriteIfDrained()
+                    self.maybeClose()
+                } else if self.toFD.count >= Self.highWatermark {
                     self.receivePaused = true
                 } else {
                     self.receive()
@@ -159,16 +196,25 @@ final class NativeRelay: @unchecked Sendable {
                 return
             }
         }
-        // 写空了：如果之前因为积压暂停过接收，恢复
-        if receivePaused && toFD.count < Self.highWatermark / 2 {
+        if receivePaused && !connEOF && toFD.count < Self.highWatermark / 2 {
             receivePaused = false
             receive()
         }
-        if toFD.isEmpty { disableWriteSource() }
+        if toFD.isEmpty {
+            disableWriteSource()
+            finishFDWriteIfDrained()
+            maybeClose()
+        }
+    }
+
+    private func finishFDWriteIfDrained() {
+        guard connEOF, toFD.isEmpty, !fdWriteShutdown, !closed else { return }
+        fdWriteShutdown = true
+        shutdown(fd, SHUT_WR)
     }
 
     private func enableWriteSource() {
-        guard writeSource == nil else { return }
+        guard writeSource == nil, !closed else { return }
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
         ws.setEventHandler { [weak self] in
             guard let self else { return }
@@ -202,6 +248,14 @@ final class NativeRelay: @unchecked Sendable {
         activeLock.unlock()
     }
 
+    /// 两个方向都已收尾且缓冲清空才真正拆除。
+    private func maybeClose() {
+        guard fdEOF, connEOF, toFD.isEmpty, toConn.isEmpty, inFlightBytes == 0 else {
+            return
+        }
+        close()
+    }
+
     func close() {
         guard !closed else { return }
         closed = true
@@ -210,21 +264,8 @@ final class NativeRelay: @unchecked Sendable {
         readSource = nil
         disableWriteSource()
         conn.cancel()
-        // fd 由 cancelHandler 统一关闭
-    }
-
-    private func teardownFD() {
-        // 只关一次；重复 close 会把别的 fd 关掉
-        Self.closeOnce(fd)
-    }
-
-    nonisolated(unsafe) private static var closedFDs = Set<Int32>()
-    private static let closedLock = NSLock()
-
-    private static func closeOnce(_ fd: Int32) {
-        closedLock.lock()
-        let first = closedFDs.insert(fd).inserted
-        closedLock.unlock()
-        if first { Darwin.close(fd) }
+        // 事件处理一律早退（closed 已置位），这里延后到队列尾部关闭 fd，
+        // 避免把已经排队的事件处理器正在用的 fd 号提前回收。
+        queue.async { Darwin.close(self.fd) }
     }
 }

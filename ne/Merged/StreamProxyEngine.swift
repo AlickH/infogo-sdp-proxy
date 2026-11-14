@@ -415,6 +415,10 @@ final class StreamProxyEngine: TunnelEngine {
             while running {
                 let client = accept(fd, nil, nil)
                 guard client >= 0 else { continue }
+                // 对端先关时 send 会触发 SIGPIPE，默认动作是终止进程（NE 直接消失）
+                var one: Int32 = 1
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one,
+                           socklen_t(MemoryLayout<Int32>.size))
                 DispatchQueue.global().async { [weak self] in
                     self?.handleSocks(client)
                 }
@@ -473,6 +477,14 @@ final class StreamProxyEngine: TunnelEngine {
 
         // 原生实现优先：不经过 Go 的拨号与转发，整条连接都在 Swift 里。
         if let native = DialerRegistry.shared.dialer(for: h?.policy) {
+            // **必须在这里先 dup**：拨号是异步的，本函数返回时 defer 会关掉
+            // client；等到回调里再 dup，拿到的是一个已经回收的 fd 号。
+            // 成功回复也走这个副本，否则 hev 永远收不到 SOCKS 应答。
+            let relayFD = dup(client)
+            guard relayFD >= 0 else {
+                DiagLog("dup 失败 fd=\(client) errno=\(errno)")
+                return
+            }
             let engineName = name
             let log: @Sendable (String) -> Void = { m in
                 Diag.log("proxy", "\(engineName) \(m)")
@@ -480,18 +492,15 @@ final class StreamProxyEngine: TunnelEngine {
             native.connect(host: target, port: port, queue: Self.relayQueue) { result in
                 switch result {
                 case .success(let conn):
-                    _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                    // dup 一份交给转发：本函数的 defer 会关原始 fd，
-                    // dup 出来的这个让 socket 继续存活。
-                    let relayFD = dup(client)
-                    guard relayFD >= 0 else { conn.cancel(); return }
+                    _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     let relay = NativeRelay(fd: relayFD, conn: conn,
                                             queue: Self.relayQueue)
                     NativeRelay.retain(relay)
                     relay.start()
                 case .failure(let e):
                     log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
-                    _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    close(relayFD)
                 }
             }
             return
