@@ -174,9 +174,35 @@ struct SDPAuthSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             if hasNode {
-                // 直接复用 SDP 页的登录完成界面（状态/账号/会话/可用资源）
-                SDPPane(model: app)
-                    .frame(maxWidth: .infinity)
+                Form {
+                    Section("状态") {
+                        LabeledContent("状态", value: stateText)
+                        LabeledContent("账号", value: app.username.isEmpty ? "-" : app.username)
+                        LabeledContent("会话", value: app.sessionOK ? "正常" : "异常")
+                    }
+                    Section("可用资源 \(app.resources.count)") {
+                        ForEach(app.resources) { r in
+                            HStack(spacing: 10) {
+                                Text(r.domain)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 8)
+                                Text(r.ports.isEmpty ? "全部端口" : r.ports)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("resid \(r.resid)")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(width: 72, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(maxWidth: .infinity)
             } else if app.engine.token != nil && app.state != "scanning" {
                 Text("已登录 SDP").font(.headline)
                 Text(app.engine.cfg.serverName).font(.caption).foregroundStyle(.secondary)
@@ -207,6 +233,16 @@ struct SDPAuthSheet: View {
                      onConfirm: { if hasNode { app.relogin() } else { create() } })
         .onAppear {
             if app.engine.token == nil { app.relogin() }
+        }
+    }
+
+    private var stateText: String {
+        switch app.state {
+        case "connected": return "已连接"
+        case "scanning": return "等待扫码"
+        case "checking": return "认证中"
+        case "offline": return "已断开"
+        default: return "未登录"
         }
     }
 
