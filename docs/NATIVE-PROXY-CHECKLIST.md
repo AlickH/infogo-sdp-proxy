@@ -41,7 +41,7 @@
 - [x] shadowquic：UDP — 验证：本机 Go JLS 服务端新增 UDP 关联（控制流「地址+u16 id」、单向流 `u16 len+payload`，下行按 id 分发），原生客户端 CommandAssociateStream 32/1200/8192B 回显一致，同服务端 TCP 64KB 回归通过（`scripts/run-shadowquic-udp-selftest.sh`，2026-11-15）；提交 738d754
 - [x] shadowquic：keep-alive — 验证：`keep-alive-interval`（毫秒）交给 ngtcp2 `ngtcp2_conn_set_keep_alive_timeout`，UDP 中继统计 3s 空闲窗口内客户端 QUIC 数据报：关闭时 1 个、500ms 时 7 个（约 6 次 PING + ACK），且空闲后 UDP 回显仍正常（`scripts/run-shadowquic-udp-selftest.sh`，2026-11-15）；提交 9f59fc6
 - [ ] shadowquic：0-RTT — 未完成：需要 BoringSSL 客户端 session cache + NewSessionTicket 持久化、ngtcp2 0-RTT 密钥安装与 transport params 缓存/`ngtcp2_conn_decode_and_set_0rtt_transport_params`、以及 JLS 在 early data 阶段的认证与拒绝回退。现有 ShadowQUICC.mm 每次新建 SSL_CTX/SSL 且无会话缓存，改动量远超 1–2 天。
-- [ ] masque：h2 的 CONNECT-UDP
+- [x] masque：h2 的 CONNECT-UDP — 验证：本机 hyper-h2 参考服务端（初始 SETTINGS 声明 ENABLE_CONNECT_PROTOCOL）上，同一 h2 连接两条并发 CONNECT-UDP 流，32/1200/8192B 真实 UDP 中继回显一致；Swift MASQUEDialer.udpTransport 走 h2 同样 32/1200/8192B；服务端不开扩展 CONNECT 时客户端明确拒绝；同服务端 CONNECT-IP 与 HTTP/3 全形态回归通过（`scripts/run-masque-h2-selftest.sh`、`scripts/run-masque-selftest.sh`，2026-11-15）；提交 fe5b0e1
 - [ ] masque：IPv6 路由安装
 
 ## 中难度（3–7 天/项）
