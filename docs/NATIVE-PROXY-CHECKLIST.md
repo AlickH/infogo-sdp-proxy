@@ -53,7 +53,7 @@
 - [x] ssr：auth_sha1_v4 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（protocol=auth_sha1_v4、aes-256-cfb、plain）64/8192/65536B 回显一致；入库参考服务端 `Tools/SSRServer/ssr_server.py` 与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 覆盖 origin/auth_sha1_v4 × aes-128/192/256-cfb 与 64/1200/8192/65536B（2026-11-15）；提交 4482456
 - [x] ssr：auth_aes128_md5 / auth_aes128_sha1 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（aes-256-cfb、plain）两种 protocol 各 64/1200/8192/65536B 回显一致；入库参考服务端与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 另覆盖 aes-128/192/256-cfb 与 uid:password 多用户形态（2026-11-15）；提交 04bae73
 - [x] ssr：tls1.2_ticket_auth — 验证：原生客户端对**上游 Python SSR 3.4.0**（shadowsocks/server.py）origin / auth_sha1_v4 / auth_aes128_md5 × tls1.2_ticket_auth（含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，服务端由 SSR_UPSTREAM_DIR 指向上游 checkout，2026-11-15）；SDPNE Release 构建通过；提交 f421d49
-- [ ] ssr：http_simple / http_post / random_head
+- [x] ssr：http_simple / http_post / random_head — 验证：原生客户端对**上游 Python SSR 3.4.0**：origin / auth_sha1_v4 × http_simple / http_post / random_head（http_simple、random_head 另含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，2026-11-15）；SDPNE Release 构建通过；提交 ca5fc48
 - [ ] vmess：alterId>0
 - [ ] vmess：ws/grpc 细节对齐
 - [ ] hysteria2：发送侧 Brutal
