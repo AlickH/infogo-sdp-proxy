@@ -529,25 +529,22 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
         self.startCompletions.append(completion)
         guard !self.starting else { return }
         self.starting = true
+        let transport: MASQUETransport
         if self.network == "h2" {
-            // h2 的 Swift 客户端在下一个提交接入；这里明确失败而不是
-            // 静默把 h2 节点当成 h3。
-            self.starting = false
-            let error = masqueError(.config, "network: h2 尚未迁移到 Swift 客户端")
-            self.failure = error
-            self.setDead()
-            let completions = self.startCompletions
-            self.startCompletions.removeAll()
-            completion(error)
-            for callback in completions { callback(error) }
-            return
+            transport = MASQUEH2Transport(
+                host: self.host, port: self.port, sni: self.sni,
+                privateKeyDER: self.privateKeyDER,
+                certificateDER: self.certificateDER,
+                pinnedKeyDER: self.pinnedKeyDER,
+                skipVerify: self.skipVerify)
+        } else {
+            transport = MASQUEH3Transport(
+                host: self.host, port: self.port, sni: self.sni,
+                privateKeyDER: self.privateKeyDER,
+                certificateDER: self.certificateDER,
+                pinnedKeyDER: self.pinnedKeyDER,
+                skipVerify: self.skipVerify)
         }
-        let transport: MASQUETransport = MASQUEH3Transport(
-            host: self.host, port: self.port, sni: self.sni,
-            privateKeyDER: self.privateKeyDER,
-            certificateDER: self.certificateDER,
-            pinnedKeyDER: self.pinnedKeyDER,
-            skipVerify: self.skipVerify)
         self.transport = transport
         transport.onFailure = { [weak self] error in
             guard let self else { return }
