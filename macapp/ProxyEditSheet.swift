@@ -235,7 +235,7 @@ struct SDPAuthSheet: View {
                 Text(error).foregroundStyle(.red).font(.system(size: 11))
             }
         }
-        .frame(width: 360, height: 420)
+        .frame(width: 480, height: 460)
         .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
                      onCancel: { dismiss() },
                      onConfirm: { if hasNode { app.relogin() } else { create() } })
