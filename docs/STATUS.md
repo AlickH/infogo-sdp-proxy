@@ -166,7 +166,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | Hysteria2 | **原生 ObjC++**（`HysteriaQUICC.mm`，ngtcp2 + nghttp3 + BoringSSL）；本机 hysteria 2.14.0：plain/salamander/gecko/gecko+端口跳跃，TCP 小包 + 1MB + UDP，跨跳跃点后同一 QUIC 连接再拨仍通；Brutal 下行经 Hysteria-CC-RX 由服务端发送，上行 BBR v2 |
 | Hysteria v1 | **原生 ObjC++**（同一 QUIC 栈）；本机 app/v1.3.5 服务端验证认证 + TCP 1MB + UDP、XPlus、wechat（无/+obfs）、端口跳跃（8s 一跳，跳后同连接再拨 1MB，服务端可见源端口变化）；faketcp 官方 macOS 构建不存在，配置明确报错；`tsbridge/hy1.go` 已删除 |
 | SSH | `ne/Proxy/SSHClient.mm`（libssh2 1.11.1，BSD-3-Clause，静态编译）；本机 OpenSSH sshd 非 root 实例验证私钥认证（含 passphrase）、direct-tcpip 1MB 回显 + 半关闭、host-key pin 正/负向；密码认证代码已接但本机未验证 |
-| MASQUE h2 | `MASQUEC.mm` 原生 HTTP/2 CONNECT-IP（nghttp2）；hyper-h2 自检服务端验证 ALPN h2 / cf-connect-ip / 地址路由 / IP capsule 回显 / MASQUEEngine L3 |
+| MASQUE h2 | Swift HTTP/2 客户端（`HTTP2Client.swift`）的 CONNECT-IP；hyper-h2 自检服务端验证 ALPN h2 / cf-connect-ip / 地址路由 / IP capsule 回显 / MASQUEEngine L3 |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
 | HY2 UDP | 原生 `Hysteria2UDPSession`（QUIC DATAGRAM + udpMessage 分片/重组）；本机 HY2 + UDP echo 实测 `hello-udp` 回显 |

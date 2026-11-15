@@ -851,8 +851,8 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 `MASQUEDialer.supports()` 仍只接受 `h3-l4proxy`：`network: h2`（以及空
 值）是 CONNECT-IP L3，由 `MASQUEEngine` 接管，不能被 L4 拨号器抢走。
 `MASQUEDialer` 自身在 `network: h2` 时只提供 CONNECT-UDP
-（`udpTransport`），TCP 会明确报错；这条路径与 C 层 `MASQUEC.mm` 的
-h2 CONNECT-UDP 能力一起由自检覆盖。
+（`udpTransport`），TCP 会明确报错；这条路径与 Swift HTTP/2 客户端的
+CONNECT-UDP 能力一起由自检覆盖。
 
 **CONNECT-IP 的线格式**（RFC 9484）：
 - IP 包本身**不是 capsule**：§6 规定用 HTTP Datagram，
@@ -870,15 +870,23 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
   展开成前缀后进 `includedRoutes`；`PacketDispatcher` 用独立的 IPv6
   radix trie 按目的地址分流，回程按族用 `SourceRewriter.rewriteIPv6`
   还原目的地址（TCP/UDP/ICMPv6 校验和按 IPv6 伪首部重算）。
-- IP 包大小按 ngtcp2 的 `path max tx udp payload` 算（扣掉 QSID/Context ID/
-  AEAD）。合并隧道的 utun MTU 取所有引擎的最大值（常见 1500），而
-  CONNECT-IP 内层只能装下约 1135～1387B；`MASQUEEngine` 在发送前做 IPv4
-  分片，避免大包被 QUIC DATAGRAM 丢弃。
+- IP 包大小按 SwiftQUIC 的 DATAGRAM 载荷上限算（QUIC 包上限 1200 字节，
+  扣掉 QSID / Context ID / 帧头后约 1098B）。合并隧道的 utun MTU 取所有
+  引擎的最大值（常见 1500），而 CONNECT-IP 内层只能装下约 1098B；
+  `MASQUEEngine` 在发送前做 IPv4 分片，避免大包被 QUIC DATAGRAM 丢弃。
 
 - 文件：
-  - `ne/Proxy/MASQUEC.h/.mm`：ngtcp2 + nghttp3 + BoringSSL 的 HTTP/3
-    客户端；SETTINGS、control/QPACK 流、CONNECT、CONNECT-UDP、
-    CONNECT-IP、capsule 编解码、H3 datagram（QPACK 由 nghttp3 负责）；
+  - `ne/Proxy/SwiftQUIC/QUICH3.swift`：HTTP/3 客户端（控制流/SETTINGS/
+    GOAWAY、请求流 HEADERS+DATA、H3 datagram），构建在 SwiftQUIC 之上；
+  - `ne/Proxy/SwiftQUIC/QUICH3QPACK.swift` + `QUICHuffman.swift`：QPACK
+    静态表 + literal 编解码，Huffman 只解不压；
+  - `ne/Proxy/HTTP2Client.swift` + `HTTP2TLS.h/.mm`：`network: h2` 的最小
+    HTTP/2 客户端（HPACK、扩展 CONNECT）与 BoringSSL TCP+TLS；
+  - `ne/Proxy/MASQUECore.swift`、`MASQUETransport.swift`：
+    CONNECT / CONNECT-UDP / CONNECT-IP 状态机、capsule 编解码、
+    h3/h2 传输适配；
+  - `ne/Proxy/MASQUEC.h/.mm`：与 C 层自检兼容的 ObjC 包装（只转发到
+    Swift 核心）；MASQUE 相关文件里不再有 ngtcp2 / nghttp3 / nghttp2 调用；
   - `ne/Proxy/MASQUEDialer.swift`：L4 `ProxyDialer` + `MASQUEUDPTransport`；
   - `ne/Merged/MASQUEEngine.swift`：CONNECT-IP L3 引擎（`deliver` 封 IP 包、
     `onOutbound` 解包、动态地址/路由、health / freshness / probeLatency）；
@@ -891,7 +899,8 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
     CONNECT）；`Tools/MASQUEH2SelfTest`、`Tools/MASQUEH2UDPSelfTest`、
     `scripts/run-masque-h2-selftest.sh` 覆盖 HTTP/2 两种形态。
   - `scripts/run-masque-selftest.sh` 一键跑全部 HTTP/3 形态。
-- 认证：`private-key` 是 base64 SEC1 EC 私钥，C 层现场生成自签客户端证书；
+- 认证：`private-key` 是 base64 SEC1 EC 私钥，Swift 核心用 BoringSSL
+  现场生成自签客户端证书；
   `public-key` 是 base64 PKIX 公钥，握手完成后与对端叶子证书公钥比较
   （与 mihomo 的 WARP pin 行为一致）。`skip-cert-verify` 仅用于自测。
 - 已支持配置：`server` / `port` / `private-key` / `public-key` / `sni` /
@@ -914,14 +923,16 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
     NEIPv6Settings 的地址/前缀/路由（`scripts/run-route-table-selftest.sh`
     覆盖，含 ::1 排除与「无 v6 地址不建设置」）；
   - 合并 MTU 场景：向引擎投递 3000B IPv4 包，按路径上限分成 3 片
-    （1132/1132/776），逐片回显后重组校验通过；
+    （1092/1092/856），逐片回显后重组校验通过；
   - h2 CONNECT-UDP：同一 h2 连接上两条并发流，32/1200/8192B 真实 UDP
     中继回显；服务端不开 `SETTINGS_ENABLE_CONNECT_PROTOCOL` 时客户端
     明确拒绝；h2 CONNECT-IP 与 HTTP/3 全形态回归同脚本通过；
   - 客户端证书公钥被服务端确认，服务端公钥 pin 正/负向都验证；
   - `python3 Tools/MASQUEServer/vectors.py` 校验 varint/H3 帧/capsule 的
     离线线格式。
-- 未验证 / 已知边界：真实 Cloudflare WARP 账号
+- 未验证 / 已知边界：H3 只实现静态 QPACK 表（不做动态表/PUSH/优先级/
+  WebTransport）；`network: h2` 只承载 CONNECT-UDP/CONNECT-IP（没有 L4
+  TCP）；MASQUE 未接 0-RTT（每次完整 QUIC 握手）；真实 Cloudflare WARP 账号
   （`consumer-masque.cloudflareclient.com` /
   `consumer-masque-proxy.cloudflareclient.com`）未实测；IPv6 只做了
   「设置汇编 + 引擎双向回显 + 前缀匹配」层面的验证，没有启动 VPN 在

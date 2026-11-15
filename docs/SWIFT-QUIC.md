@@ -10,7 +10,9 @@ Hysteria2 切到本栈（默认），旧实现保留为按配置回退：
 
 ShadowQuic 也已切到本栈：QUIC 传输用 SwiftQUICConnection，JLS 用自写的
 TLS 1.3 握手提供者（`QUICJLSHandshakeProvider`），不再有 ngtcp2 调用。
-MASQUE / Hysteria v1 仍走 ngtcp2，尚未迁移。
+MASQUE 同样已切到本栈，并补齐了 HTTP/3 客户端（`QUICH3.swift`）与
+`network: h2` 的 HTTP/2 客户端（`HTTP2Client.swift`），MASQUE 相关代码里
+不再有 ngtcp2 / nghttp3 / nghttp2 调用。Hysteria v1 仍走 ngtcp2。
 
 ## 目录
 
@@ -29,6 +31,9 @@ ne/Proxy/SwiftQUIC/
   QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog
   QUICDatagram.swift          RFC 9221 DATAGRAM 端点（与流分离）
   QUICStream.swift            ProxyStream 兼容的双向流句柄
+  QUICHuffman.swift           HPACK/QPACK 共用的 Huffman 解码 + 前缀整数
+  QUICH3QPACK.swift           QPACK 静态表 + literal 编解码
+  QUICH3.swift                HTTP/3：控制流、SETTINGS、请求流、DATAGRAM
 Tools/SwiftQUICSelfTest.swift 自检客户端
 Tools/SwiftQUICEchoServer/    aioquic 回显服务端（流 + DATAGRAM）+ UDP 丢包代理
 scripts/run-swift-quic-selftest.sh
@@ -515,6 +520,45 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
 ```
 
+## HTTP/3 客户端（MASQUE）
+
+`QUICH3.swift` 直接构建在 `SwiftQUICConnection` 之上，不改 QUIC 层：
+
+- 连接建立后打开三条客户端单向流：control（0x00，首帧 SETTINGS）、
+  QPACK encoder（0x02）、QPACK decoder（0x03）；
+- 读取服务端 control 流（type 0x00）的 SETTINGS / GOAWAY（通过
+  `onPeerStream` 交付的服务端单向流），SETTINGS 到达前不开请求；
+- QPACK 只支持静态表与 literal（indexed / name reference / literal name），
+  不做动态表（SETTINGS 里 `QPACK_MAX_TABLE_CAPACITY=0`），Huffman 只解不压；
+- 请求流：HEADERS + DATA（分块直出，不等整帧）；响应头解析 `:status`
+  与 `capsule-protocol`；
+- `SETTINGS_H3_DATAGRAM=1` 协商后支持 HTTP Datagram：载荷 =
+  Quarter Stream ID(varint) + 应用数据；单帧上限 1200 字节（RFC 9297 的
+  H3 datagram 不能分片），CONNECT-UDP 超限时退回 capsule；
+- 不实现 PUSH、优先级、WebTransport、动态 QPACK 表。
+
+MASQUE 侧（`ne/Proxy/MASQUECore.swift`、`MASQUETransport.swift`）：
+
+- CONNECT（TCP）、CONNECT-UDP（RFC 9298）、CONNECT-IP（RFC 9484）都在
+  请求流上实现，capsule / 地址 / 路由状态机与传输无关；
+- 客户端证书（EC 自签）与 SPKI pin 走 `Configuration` 的
+  `clientPrivateKeyDER` / `clientCertificateChainDER` /
+  `pinnedServerPublicKeyDER`；证书由 `HTTP2TLS.mm` 的 BoringSSL 代码生成；
+- QUIC keep-alive 用 `Configuration.keepAliveInterval = 20`（与旧 ngtcp2
+  栈的 `keep_alive_timeout` 一致），避免空闲 CONNECT-IP 隧道被 NAT/空闲
+  计时器回收；
+- `network: h2` 是独立的最小 HTTP/2 客户端（`HTTP2Client.swift`）：
+  HPACK 静态表 + literal（解码含动态表与 Huffman）、HEADERS/CONTINUATION/
+  DATA/WINDOW_UPDATE/SETTINGS/PING/RST_STREAM/GOAWAY、RFC 8441 扩展
+  CONNECT（`:protocol=connect-udp`）与 Cloudflare 的
+  `cf-connect-proto: cf-connect-ip`。TLS 由 `HTTP2TLS.mm`（BoringSSL）
+  在 TCP 上完成，客户端证书与 pin 语义和 H3 相同。
+
+验证：`scripts/run-masque-selftest.sh`（aioquic）与
+`scripts/run-masque-h2-selftest.sh`（hyper-h2）全部 PASS，覆盖 CONNECT
+1MB、CONNECT-UDP 100B/2000B/32B/20000B、CONNECT-IP v4/v6 与地址/路由、
+h2 双流 CONNECT-UDP 32/1200/8192B、负向 pin 与未开扩展 CONNECT。
+
 ## 未实现 / 已知边界（阶段 2+）
 
 - **0-RTT 的其他边界**：DATAGRAM 不在 0-RTT 阶段发送（握手完成后才允许
@@ -529,16 +573,16 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
   `takePeerUnidirectionalStream()` 交付（`d72cc33`），并按 MAX_STREAMS
   回收配额；TUIC 与 Hysteria2 不消费服务端发起的流，ShadowQuic 用
   `onPeerStream` 分发 UDP 下行流。
-- **HTTP/3**：只有 Hysteria2 认证用的最小客户端 H3（HEADERS 帧 +
-  QPACK 静态表 + Huffman 解码），不处理服务端 SETTINGS/控制流、不做
-  dynamic table、不发 DATA；MASQUE 的完整 H3（CONNECT/CONNECT-UDP、
-  双向 H3 流）仍走 nghttp3/ngtcp2。
+- **HTTP/3**：MASQUE 用的完整 H3 客户端已落地（控制流/SETTINGS/GOAWAY、
+  QPACK 静态表、请求流 HEADERS+DATA、H3 datagram）；不做 PUSH、优先级、
+  动态 QPACK 表与 WebTransport。Hysteria2 认证仍用独立的极简 H3
+  （`Hysteria2H3.swift`）。
 - **服务端模式**：只实现客户端。
 - **stateless reset / preferred address / NEW_TOKEN 使用**：未实现；
   RETIRE_CONNECTION_ID 与 NEW_CONNECTION_ID 已实现。
 - **证书校验的线上验证**：代码用 SecTrust 校验链与主机名，但自检用自签
-  证书走 `insecure`；尚未对公网 CA 证书做自动化验证。刚加入的客户端证书与
-  SPKI pin 只有接口与编译验证，MASQUE 的正/负用例由 `sq-h3-masque` 覆盖。
+  证书走 `insecure`；尚未对公网 CA 证书做自动化验证。MASQUE 的客户端
+  证书与 SPKI pin 已由 aioquic 自检做正/负向验证（含 pin 不匹配必须拒绝）。
 - **JLS 的边界**：只做 1-RTT（AES-128-GCM-SHA256 + X25519），没有 0-RTT、
   HelloRetryRequest、客户端证书与会话恢复；这些路径都会在握手前明确报错。
 - **多路径**：CID 池已实现，迁移时新旧路径短暂并存；没有同时使用多条
@@ -549,8 +593,9 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 
 ## 后续切换建议
 
-1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
-   节点跑 1 KB/64 KB/大流量回归。
-2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
-3. 阶段 2 已完成。后续可评估 stateless reset、preferred address、
-   NEW_TOKEN 与 h3 层，再切换 MASQUE 拨号器。
+1. Hysteria v1 是最后一个仍依赖 ngtcp2 的拨号器，可复用
+   `QUICHandshakeProvider` + Swift 的 HTTP/3（Hysteria v1 认证是 h1 变体，
+   需要单独实现）；
+2. 评估 stateless reset、preferred address、NEW_TOKEN；
+3. MASQUE 的 h3/h2 已脱离 ngtcp2/nghttp3/nghttp2，`Vendor/SDPTransport`
+   里的这三个库目前只剩 Hysteria v1 使用，迁移后可整体移除。
