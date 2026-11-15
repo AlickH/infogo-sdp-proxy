@@ -12,6 +12,7 @@
 | 层 | 官方实现 | Swift 实现 |
 | --- | --- | --- |
 | TCP 隧道帧 | `FramedReader`：4 字节小端长度 + ZCPacket，`max_packet_size=2000` | `ETTCPSocket.readPacket/writePacket` |
+| UDP 隧道帧 | 8 字节 header（`conn_id u32 LE, msg_type u8, padding u8, len u16 LE`）+ ZCPacket；`Syn`/`Sack` 建连，`Data` 承载；单包上限 2000 | `ETUDPSocket` / `ETUDPListener` |
 | ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
 | 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
 | 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
@@ -41,6 +42,7 @@
 Vendor/SpotierCore/EasyTierWire/
   ETWireProtocol.swift       SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
   ETTCPSocket.swift          TCP 连接/监听、帧读写（2000 字节上限）
+  ETUDPSocket.swift          UDP 连接/监听、Syn/Sack 建连、按 conn_id 解复用
   ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
   ETNoise.swift              Noise_XX 状态机（snow 兼容）+ HMAC/HKDF 原语
   ETSecureHandshake.swift    secure mode 的 Noise 消息与 secret proof 校验
@@ -76,6 +78,18 @@ Swift 节点都以 `secureMode: true` 启动，B 连官方、A 同时连官方�
 断言 A/B 之间的双向 ICMP/UDP、官方 `route` 里的 `DIRECT`，以及错误
 network secret / 空 secret 被拒绝。
 
+UDP 传输用另一个脚本验证（官方只开 `udp://` 监听）：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-udp-interop.sh
+```
+
+脚本起本机 UDP:9999 与 TCP:9998 服务；官方节点只监听
+`udp://127.0.0.1:21230` 并导出 `127.0.0.1/32`；Swift B 用 `udp://` 连官方并
+监听 `udp://0.0.0.0:23013`，Swift A 用 `udp://` 连官方与 B。A 向 B 发
+ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + 数据）
+访问 `127.0.0.1:9998`。
+
 已实测结果（2026-11-15，官方 2.6.4-8428a89d）：
 
 - 官方 `easytier-cli peer` 能看到两个 Swift 节点，`route` 里有
@@ -88,6 +102,11 @@ network secret / 空 secret 被拒绝。
 - **访问官方节点侧服务也已验证**：官方节点用 `-n 127.0.0.1/32` 导出子网代理，
   Swift 节点把目的为 `127.0.0.1:9999` 的 UDP 包发给官方节点，官方节点 NAT 到
   主机 loopback 上的 UDP echo，回包从 `10.144.144.1` 回到 Swift 节点。
+- **UDP 传输已实测**：官方节点只监听 `udp://127.0.0.1:21230`，两个 Swift
+  节点通过 `udp://` 接入（`easytier-cli peer` 的 tunnel 列显示 `udp`），
+  A/B 之间还建立了直连 UDP 隧道；双向 ICMP、UDP:9999 服务、以及经官方
+  子网代理的 TCP:9998 服务（裸 TCP 握手 + 数据）都通，官方 `route` 显示
+  `DIRECT`。
 - **secure mode 已实测**：官方 `--secure-mode` 节点与两个 Swift Secure 节点
   完成 Noise_XX（官方侧 `new peer connection added`，Swift 侧打印 Noise 静态
   公钥），A/B 直连链路上的双向 ICMP 与 UDP 服务都通；官方 `easytier-cli route`
@@ -104,11 +123,16 @@ network secret / 空 secret 被拒绝。
   `RelayHandshake`（Noise_IK）建立端到端 relay session；本实现只对“直连 peer”
   的 session 加解密。两个 Swift 节点经官方节点中继且无直连链路时，数据面
   在 secure mode 下不会互通（路由/RPC 仍正常）；有直连链路时走直连。
-- **UDP/WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP。监听地址里的 `udp://`
-  目前只在同端口开 TCP（日志会提示）。
-- **NAT 打洞 / P2P 直连**：没有候选交换与打洞；两个节点都通过官方节点中继。
-  （TCP 直连是支持的：把对端 `tcp://` 地址配进 `peers` 即可，但需要能直连到对端
-  的 TCP listener。）
+- **WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP 与 UDP。
+- UDP 与官方一致，不做应用层分片；单包上限 2000 字节。MTU 1380 时
+  IP 包 + EasyTier/隧道头仍在限制内。
+- **NAT 打洞 / P2P 直连**：未实现。官方 v2.6.4 的链路是
+  `peer_center`（`PeerCenterRpc.ReportPeers` / `GetGlobalPeerMap` 交换
+  listeners、mapped-listeners 候选）→ `connector/udp_hole_punch`（STUN 探测
+  NAT 类型、`UdpHolePunchRpc` 协调打洞、`new_hole_punch_packet` 保活）→
+  打洞成功后建立普通 peer conn 并按 OSPF cost 提升为直连。当前只能经官方
+  节点中继，或把对端 `tcp://`/`udp://` 地址显式配进 `peers`（需要能直连到
+  对端监听端口）。
 - **子网代理内核 NAT / 出口节点 / PeerCenter / IPv6 / 多网络实例**：未实现。
 - `running_info` 只输出 App 需要的字段（虚拟 IP、routes、peers.latency），不是
   官方完整字段集。

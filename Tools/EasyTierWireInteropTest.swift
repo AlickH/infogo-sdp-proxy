@@ -160,6 +160,147 @@ struct EasyTierWireInteropTest {
         return bytes.count >= 28 && bytes[9] == 17
     }
 
+    static func tcpSegment(
+        source: String,
+        destination: String,
+        sourcePort: UInt16,
+        destinationPort: UInt16,
+        sequence: UInt32,
+        acknowledgment: UInt32,
+        flags: UInt8,
+        payload: [UInt8]
+    ) -> Data? {
+        guard let sourceBytes = ipv4Bytes(source), let destinationBytes = ipv4Bytes(destination) else {
+            return nil
+        }
+        let tcpLength = 20 + payload.count
+        var tcp: [UInt8] = [
+            UInt8((sourcePort >> 8) & 0xFF), UInt8(sourcePort & 0xFF),
+            UInt8((destinationPort >> 8) & 0xFF), UInt8(destinationPort & 0xFF),
+            UInt8((sequence >> 24) & 0xFF), UInt8((sequence >> 16) & 0xFF),
+            UInt8((sequence >> 8) & 0xFF), UInt8(sequence & 0xFF),
+            UInt8((acknowledgment >> 24) & 0xFF), UInt8((acknowledgment >> 16) & 0xFF),
+            UInt8((acknowledgment >> 8) & 0xFF), UInt8(acknowledgment & 0xFF),
+            0x50, flags, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00,
+        ]
+        tcp.append(contentsOf: payload)
+        var pseudo: [UInt8] = sourceBytes + destinationBytes + [
+            0, 6,
+            UInt8((tcpLength >> 8) & 0xFF), UInt8(tcpLength & 0xFF),
+        ]
+        pseudo.append(contentsOf: tcp)
+        let csum = checksum(pseudo)
+        tcp[16] = UInt8((csum >> 8) & 0xFF)
+        tcp[17] = UInt8(csum & 0xFF)
+        return makeIPv4(source: source, destination: destination, protocolNumber: 6,
+                        payload: tcp, identifier: UInt16.random(in: 1...UInt16.max))
+    }
+
+    struct TCPInfo {
+        var source: String
+        var destination: String
+        var sourcePort: UInt16
+        var destinationPort: UInt16
+        var sequence: UInt32
+        var acknowledgment: UInt32
+        var flags: UInt8
+        var payload: [UInt8]
+    }
+
+    static func tcpInfo(_ packet: Data) -> TCPInfo? {
+        let bytes = [UInt8](packet)
+        guard bytes.count >= 40, bytes[9] == 6 else { return nil }
+        let ipHeaderLength = Int(bytes[0] & 0x0F) * 4
+        guard bytes.count >= ipHeaderLength + 20 else { return nil }
+        let tcpOffset = ipHeaderLength
+        let tcpHeaderLength = Int(bytes[tcpOffset + 12] >> 4) * 4
+        guard bytes.count >= tcpOffset + tcpHeaderLength else { return nil }
+        let sequence = (UInt32(bytes[tcpOffset + 4]) << 24)
+            | (UInt32(bytes[tcpOffset + 5]) << 16)
+            | (UInt32(bytes[tcpOffset + 6]) << 8)
+            | UInt32(bytes[tcpOffset + 7])
+        let acknowledgment = (UInt32(bytes[tcpOffset + 8]) << 24)
+            | (UInt32(bytes[tcpOffset + 9]) << 16)
+            | (UInt32(bytes[tcpOffset + 10]) << 8)
+            | UInt32(bytes[tcpOffset + 11])
+        return TCPInfo(
+            source: ipv4String(bytes[12..<16]),
+            destination: ipv4String(bytes[16..<20]),
+            sourcePort: UInt16(bytes[tcpOffset]) << 8 | UInt16(bytes[tcpOffset + 1]),
+            destinationPort: UInt16(bytes[tcpOffset + 2]) << 8 | UInt16(bytes[tcpOffset + 3]),
+            sequence: sequence,
+            acknowledgment: acknowledgment,
+            flags: bytes[tcpOffset + 13],
+            payload: Array(bytes[(tcpOffset + tcpHeaderLength)...])
+        )
+    }
+
+    final class TCPProbeState: @unchecked Sendable {
+        let host: String
+        let port: UInt16
+        let sourcePort: UInt16 = 43000
+        private let lock = NSLock()
+        private var initialSequence: UInt32 = 0
+        private var serverSequence: UInt32 = 0
+        private var synAcknowledged = false
+        private var replies = 0
+        private var sentPayload = false
+
+        init(host: String, port: UInt16) {
+            self.host = host
+            self.port = port
+        }
+
+        var sequence: UInt32 {
+            lock.lock(); defer { lock.unlock() }
+            return initialSequence
+        }
+
+        func start() -> UInt32 {
+            lock.lock(); defer { lock.unlock() }
+            initialSequence = UInt32.random(in: 1...UInt32.max)
+            return initialSequence
+        }
+
+        var hasSynAck: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return synAcknowledged
+        }
+
+        var replyCount: Int {
+            lock.lock(); defer { lock.unlock() }
+            return replies
+        }
+
+        /// 返回 true 表示这是本探针关心的包。
+        func handle(_ info: TCPInfo) -> Bool {
+            guard info.source == host, info.sourcePort == port,
+                  info.destinationPort == sourcePort else {
+                return false
+            }
+            lock.lock()
+            if info.flags & 0x12 == 0x12, !synAcknowledged {
+                serverSequence = info.sequence
+                synAcknowledged = true
+                lock.unlock()
+                return true
+            }
+            if !info.payload.isEmpty, synAcknowledged {
+                serverSequence = info.sequence &+ UInt32(info.payload.count)
+                replies += 1
+                lock.unlock()
+                return true
+            }
+            lock.unlock()
+            return true
+        }
+
+        var acknowledgment: UInt32 {
+            lock.lock(); defer { lock.unlock() }
+            return serverSequence &+ 1
+        }
+    }
+
     static func main() async {
         setvbuf(stdout, nil, _IONBF, 0)
         let arguments = CommandLine.arguments
@@ -171,11 +312,24 @@ struct EasyTierWireInteropTest {
         let secret = arguments[2]
         let myIPv4 = arguments[3]
         let peer = arguments[4]
-        let listenPort = UInt16(arguments[5]) ?? 0
+        // 第 5 个参数可以是端口（默认 TCP），也可以是完整监听 URL
+        // （例如 `udp://0.0.0.0:23003`），便于验证 UDP 传输。
+        let listenArgument = arguments[5]
+        let listeners = listenArgument.contains("://")
+            ? [listenArgument]
+            : ["tcp://0.0.0.0:\(UInt16(listenArgument) ?? 0)"]
         let target = arguments.count > 6 && !arguments[6].isEmpty ? arguments[6] : nil
         let seconds = arguments.count > 7 ? (Double(arguments[7]) ?? 20) : 20
         let secureMode = arguments.count > 8
             && ["1", "true", "secure"].contains(arguments[8].lowercased())
+        // 可选第 9 个参数：`host:port`，用裸 TCP 握手验证网内 TCP 服务。
+        var tcpProbe: TCPProbeState?
+        if arguments.count > 9, !arguments[9].isEmpty {
+            let parts = arguments[9].split(separator: ":", maxSplits: 1).map(String.init)
+            if parts.count == 2, let port = UInt16(parts[1]) {
+                tcpProbe = TCPProbeState(host: parts[0], port: port)
+            }
+        }
 
         let configuration = MeshEngineConfiguration(
             networkName: network,
@@ -183,7 +337,7 @@ struct EasyTierWireInteropTest {
             instanceName: "wire-\(myIPv4)",
             virtualIPv4: "\(myIPv4)/24",
             peers: peer.split(separator: ",").map(String.init),
-            listeners: ["tcp://0.0.0.0:\(listenPort)"],
+            listeners: listeners,
             mtu: 1380,
             secureMode: secureMode
         )
@@ -218,6 +372,40 @@ struct EasyTierWireInteropTest {
                         stateLock.unlock()
                         print("[interop] UDP service reply from \(ipv4String(bytes[12..<16])):\(destinationPort) \(packet.data.count)B")
                     }
+                } else if let probe = tcpProbe,
+                          let info = tcpInfo(packet.data), probe.handle(info) {
+                    if info.flags & 0x12 == 0x12 {
+                        print("[interop] TCP SYN-ACK from \(info.source):\(info.sourcePort)")
+                        if let ack = tcpSegment(
+                            source: myIPv4, destination: info.source,
+                            sourcePort: probe.sourcePort, destinationPort: probe.port,
+                            sequence: probe.sequence &+ 1,
+                            acknowledgment: probe.acknowledgment,
+                            flags: 0x10, payload: []
+                        ) {
+                            try? await engine.receivePacket(PacketTunnelPacket(data: ack, protocolFamily: AF_INET))
+                        }
+                        if let data = tcpSegment(
+                            source: myIPv4, destination: info.source,
+                            sourcePort: probe.sourcePort, destinationPort: probe.port,
+                            sequence: probe.sequence &+ 1,
+                            acknowledgment: probe.acknowledgment,
+                            flags: 0x18, payload: Array("spoter-tcp-probe".utf8)
+                        ) {
+                            try? await engine.receivePacket(PacketTunnelPacket(data: data, protocolFamily: AF_INET))
+                        }
+                    } else if !info.payload.isEmpty {
+                        print("[interop] TCP service reply from \(info.source):\(info.sourcePort) \(info.payload.count)B")
+                        if let ack = tcpSegment(
+                            source: myIPv4, destination: info.source,
+                            sourcePort: probe.sourcePort, destinationPort: probe.port,
+                            sequence: probe.sequence &+ 2,
+                            acknowledgment: probe.acknowledgment,
+                            flags: 0x10, payload: []
+                        ) {
+                            try? await engine.receivePacket(PacketTunnelPacket(data: ack, protocolFamily: AF_INET))
+                        }
+                    }
                 } else if let reply = icmpEchoReply(to: packet.data) {
                     let origin = ipv4String([UInt8](packet.data)[12..<16])
                     try? await engine.receivePacket(PacketTunnelPacket(data: reply, protocolFamily: AF_INET))
@@ -237,6 +425,21 @@ struct EasyTierWireInteropTest {
         let deadline = Date().addingTimeInterval(seconds)
         var sequence: UInt16 = 0
         var iterations = 0
+        if let probe = tcpProbe {
+            let isn = probe.start()
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            while Date() < deadline && !probe.hasSynAck {
+                if let syn = tcpSegment(
+                    source: myIPv4, destination: probe.host,
+                    sourcePort: probe.sourcePort, destinationPort: probe.port,
+                    sequence: isn, acknowledgment: 0, flags: 0x02, payload: []
+                ) {
+                    try? await engine.receivePacket(PacketTunnelPacket(data: syn, protocolFamily: AF_INET))
+                    print("[interop] sent TCP SYN -> \(probe.host):\(probe.port)")
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
         while Date() < deadline {
             if let target, let request = icmpEchoRequest(
                 source: myIPv4,
@@ -269,7 +472,8 @@ struct EasyTierWireInteropTest {
         let receivedReplies = replies
         let receivedUDP = udpReplies
         stateLock.unlock()
-        print("[interop] results: sent=\(sent) replies=\(receivedReplies) udpReplies=\(receivedUDP)")
+        let tcpReplies = tcpProbe?.replyCount ?? 0
+        print("[interop] results: sent=\(sent) replies=\(receivedReplies) udpReplies=\(receivedUDP) tcpReplies=\(tcpReplies)")
         if let data = engine.runningInfoData(), let text = String(data: data, encoding: .utf8) {
             print("[interop] running_info: \(text)")
         }
@@ -279,6 +483,10 @@ struct EasyTierWireInteropTest {
         }
         if let target, receivedUDP == 0 {
             print("[interop] FAIL: no UDP service reply from \(target)")
+            exit(1)
+        }
+        if tcpProbe != nil, tcpReplies == 0 {
+            print("[interop] FAIL: no TCP service reply")
             exit(1)
         }
         print("[interop] OK")

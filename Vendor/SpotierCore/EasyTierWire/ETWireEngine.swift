@@ -80,6 +80,7 @@ final class ETWireEngine: @unchecked Sendable {
     private var advertisedRoutes: [String] = []
     private var exitNodes: [String] = []
     private var listenerSockets: [ETTCPSocket] = []
+    private var udpListeners: [ETUDPListener] = []
     private var tickTimer: DispatchSourceTimer?
     private var dialTimer: DispatchSourceTimer?
     private var pendingDials: Set<String> = []
@@ -158,13 +159,14 @@ final class ETWireEngine: @unchecked Sendable {
     }
 
     func stop() async {
-        let (currentLinks, currentListeners) = stopInternal()
+        let (currentLinks, currentListeners, currentUDPListeners) = stopInternal()
         for link in currentLinks { link.close() }
         for socket in currentListeners { socket.close() }
+        for listener in currentUDPListeners { listener.close() }
     }
 
     /// 同步收尾，避免在 async 上下文里直接用 NSLock（Swift 6 会报错）。
-    private func stopInternal() -> ([ETPeerLink], [ETTCPSocket]) {
+    private func stopInternal() -> ([ETPeerLink], [ETTCPSocket], [ETUDPListener]) {
         status = .stopped
         tickTimer?.cancel()
         tickTimer = nil
@@ -178,7 +180,9 @@ final class ETWireEngine: @unchecked Sendable {
         announcedPeers.removeAll()
         let currentListeners = listenerSockets
         listenerSockets.removeAll()
-        return (currentLinks, currentListeners)
+        let currentUDPListeners = udpListeners
+        udpListeners.removeAll()
+        return (currentLinks, currentListeners, currentUDPListeners)
     }
 
     // MARK: - 对外查询
@@ -223,8 +227,8 @@ final class ETWireEngine: @unchecked Sendable {
                     "is_client": link.isClient,
                     "features": [],
                     "tunnel": [
-                        "tunnel_type": "tcp",
-                        "local_addr": ["url": "tcp://0.0.0.0:0"],
+                        "tunnel_type": link.tunnelType,
+                        "local_addr": ["url": "\(link.tunnelType)://0.0.0.0:0"],
                         "remote_addr": ["url": link.remoteDescription],
                     ],
                     "stats": [
@@ -632,28 +636,44 @@ final class ETWireEngine: @unchecked Sendable {
 
     private func startListeners(_ listeners: [String]) {
         for raw in listeners {
-            guard let (host, port) = Self.parseEndpoint(raw, defaultScheme: "tcp") else {
+            guard let endpoint = Self.parseEndpoint(raw, defaultScheme: "tcp") else {
                 log("忽略无法解析的监听地址 \(raw)")
                 continue
             }
-            if raw.lowercased().hasPrefix("udp://") {
-                // 目前没有 UDP 传输；在官方默认端口上补一个 TCP 监听，便于
-                // 对端以 TCP 接入（官方默认 tcp/udp 同端口）。
-                log("监听 \(raw) 需要 UDP 传输，当前实现只开同端口 TCP")
-            }
-            do {
-                let socket = try ETTCPSocket.listen(host: host, port: port)
-                stateLock.lock()
-                listenerSockets.append(socket)
-                stateLock.unlock()
-                let thread = Thread { [weak self] in
-                    self?.acceptLoop(socket)
+            switch endpoint.scheme {
+            case "tcp":
+                do {
+                    let socket = try ETTCPSocket.listen(host: endpoint.host, port: endpoint.port)
+                    stateLock.lock()
+                    listenerSockets.append(socket)
+                    stateLock.unlock()
+                    let thread = Thread { [weak self] in
+                        self?.acceptLoop(socket)
+                    }
+                    thread.name = "et-wire-accept-\(endpoint.port)"
+                    thread.start()
+                    log("监听 tcp://\(endpoint.host):\(endpoint.port)")
+                } catch {
+                    log("监听 \(raw) 失败：\(error.localizedDescription)")
                 }
-                thread.name = "et-wire-accept-\(port)"
-                thread.start()
-                log("监听 tcp://\(host):\(port)")
-            } catch {
-                log("监听 \(raw) 失败：\(error.localizedDescription)")
+            case "udp":
+                do {
+                    let listener = try ETUDPListener(host: endpoint.host, port: endpoint.port)
+                    stateLock.lock()
+                    udpListeners.append(listener)
+                    stateLock.unlock()
+                    listener.start()
+                    let thread = Thread { [weak self] in
+                        self?.acceptUDPLoop(listener)
+                    }
+                    thread.name = "et-udp-accept-\(endpoint.port)"
+                    thread.start()
+                    log("监听 udp://\(endpoint.host):\(endpoint.port)")
+                } catch {
+                    log("监听 \(raw) 失败：\(error.localizedDescription)")
+                }
+            default:
+                log("暂不支持的监听传输：\(raw)")
             }
         }
     }
@@ -677,6 +697,30 @@ final class ETWireEngine: @unchecked Sendable {
         }
     }
 
+    private func acceptUDPLoop(_ listener: ETUDPListener) {
+        while status == .running {
+            do {
+                let connection = try listener.accept()
+                do {
+                    let link = try ETPeerLink.accept(
+                        engine: self,
+                        tunnel: connection,
+                        remoteDescription: connection.remoteDescription
+                    )
+                    addLink(link)
+                } catch {
+                    log("UDP 入站握手失败：\(error.localizedDescription)")
+                    connection.close()
+                }
+            } catch {
+                if status == .running {
+                    log("UDP accept 结束：\(error.localizedDescription)")
+                }
+                return
+            }
+        }
+    }
+
     private func startDialTimer() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         timer.schedule(deadline: .now() + 3, repeating: 3)
@@ -690,10 +734,10 @@ final class ETWireEngine: @unchecked Sendable {
     private func dialConfiguredPeers() {
         guard case .running = status, let configuration else { return }
         for raw in configuration.peers {
-            guard let (host, port) = Self.parseEndpoint(raw, defaultScheme: "tcp") else { continue }
-            let key = "\(host):\(port)"
+            guard let endpoint = Self.parseEndpoint(raw, defaultScheme: "tcp") else { continue }
+            let key = "\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)"
             stateLock.lock()
-            let alreadyConnected = links.values.contains { $0.remoteDescription.contains(key) }
+            let alreadyConnected = links.values.contains { $0.remoteDescription == key }
             let dialing = pendingDials.contains(key)
             if !alreadyConnected && !dialing {
                 pendingDials.insert(key)
@@ -704,7 +748,24 @@ final class ETWireEngine: @unchecked Sendable {
             DispatchQueue.global().async { [weak self] in
                 guard let self else { return }
                 do {
-                    let link = try ETPeerLink.connect(engine: self, host: host, port: port)
+                    let link: ETPeerLink
+                    if endpoint.scheme == "udp" {
+                        let connection = try ETUDPConnection.connect(
+                            host: endpoint.host,
+                            port: endpoint.port
+                        )
+                        link = try ETPeerLink.connect(
+                            engine: self,
+                            tunnel: connection,
+                            remoteDescription: connection.remoteDescription
+                        )
+                    } else {
+                        link = try ETPeerLink.connect(
+                            engine: self,
+                            host: endpoint.host,
+                            port: endpoint.port
+                        )
+                    }
                     self.stateLock.lock()
                     self.pendingDials.remove(key)
                     self.stateLock.unlock()
@@ -824,18 +885,22 @@ final class ETWireEngine: @unchecked Sendable {
         return "\(text)/32"
     }
 
-    private static func parseEndpoint(_ raw: String, defaultScheme: String) -> (String, UInt16)? {
+    private static func parseEndpoint(
+        _ raw: String,
+        defaultScheme: String
+    ) -> (scheme: String, host: String, port: UInt16)? {
         var text = raw.trimmingCharacters(in: .whitespaces)
         if !text.contains("://") {
             text = "\(defaultScheme)://\(text)"
         }
         guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
               let host = url.host,
               let port = url.port,
               (1...65535).contains(port) else {
             return nil
         }
-        return (host, UInt16(port))
+        return (scheme, host, UInt16(port))
     }
 
     private static func cidr(_ cidr: String, contains address: String) -> Bool {
