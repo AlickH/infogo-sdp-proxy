@@ -54,7 +54,7 @@
 - [x] ssr：auth_aes128_md5 / auth_aes128_sha1 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（aes-256-cfb、plain）两种 protocol 各 64/1200/8192/65536B 回显一致；入库参考服务端与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 另覆盖 aes-128/192/256-cfb 与 uid:password 多用户形态（2026-11-15）；提交 04bae73
 - [x] ssr：tls1.2_ticket_auth — 验证：原生客户端对**上游 Python SSR 3.4.0**（shadowsocks/server.py）origin / auth_sha1_v4 / auth_aes128_md5 × tls1.2_ticket_auth（含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，服务端由 SSR_UPSTREAM_DIR 指向上游 checkout，2026-11-15）；SDPNE Release 构建通过；提交 f421d49
 - [x] ssr：http_simple / http_post / random_head — 验证：原生客户端对**上游 Python SSR 3.4.0**：origin / auth_sha1_v4 × http_simple / http_post / random_head（http_simple、random_head 另含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，2026-11-15）；SDPNE Release 构建通过；提交 ca5fc48
-- [ ] vmess：alterId>0
+- [x] vmess：alterId>0 — 验证：旧认证头（HMAC-MD5 alterKey + AES-128-CFB 请求头、4 字节旧响应头、MD5 派生响应数据密钥）与 Go sing-vmess 生成的固定向量逐字节一致；`scripts/run-vmess-selftest.sh` 用 mihomo v1.19.34 vmess inbound（users.alterId=8）+ 本机 TCP echo，alterId=8 × auto(aes-128-gcm)/chacha20-poly1305/none 各 64/1200/8192/65536B 回显一致，alterId=0 × auto/aes-128-gcm 回归通过（2026-11-15）；注：`aes-128-cfb` 旧数据层仍未实现，supports() 拒绝；SDPNE Release 构建通过；提交 dce10cb
 - [ ] vmess：ws/grpc 细节对齐
 - [ ] hysteria2：发送侧 Brutal
 - [ ] hysteria v1：XPlus / wechat / faketcp / 端口跳跃
