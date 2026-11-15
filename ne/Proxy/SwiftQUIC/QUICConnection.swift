@@ -221,6 +221,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var sentPackets: [QUICPacketSpace: [UInt64: QUICSentPacket]] = [.initial: [:],
                                                                              .handshake: [:],
                                                                              .application: [:]]
+    /// 每个包号空间最老的未确认包号。包号按发送顺序单调递增、发送时刻也随包号
+    /// 单调不减，所以「最老的未确认包」就是仍存在的最小包号，定时器只要看它。
+    private var oldestSentNumber: [QUICPacketSpace: UInt64] = [:]
 
     private var smoothedRTT = 0.1
     private var rttVariance = 0.05
@@ -955,6 +958,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
         }
         sentPackets[.application] = [:]
+        oldestSentNumber[.application] = nil
         bytesInFlight = max(0, bytesInFlight - releasedBytes)
         ackStates[.application] = QUICAckState()
         guard let tls else { return }
@@ -1003,6 +1007,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         ackStates = [.initial: QUICAckState(), .handshake: QUICAckState(),
                      .application: QUICAckState()]
         sentPackets = [.initial: [:], .handshake: [:], .application: [:]]
+        oldestSentNumber = [:]
         bytesInFlight = 0
         pendingLossCount = 0
         pendingLossBytes = 0
@@ -1420,7 +1425,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             updateRTT(sample: now - packet.time, ackDelay: ack.ackDelay, space: space)
         }
         for (number, packet) in ackedPackets {
-            sentPackets[space]?.removeValue(forKey: number)
+            _ = removeSentPacket(number, space: space)
             ackedBytes += packet.size
             bytesInFlight -= packet.size
             acknowledge(frames: packet.frames)
@@ -1495,7 +1500,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func markLost(_ packet: QUICSentPacket, space: QUICPacketSpace) {
-        guard sentPackets[space]?.removeValue(forKey: packet.number) != nil else { return }
+        guard removeSentPacket(packet.number, space: space) != nil else { return }
         bytesInFlight -= packet.size
         stats.packetsLost += 1
         stats.bytesInFlight = bytesInFlight
@@ -1529,6 +1534,31 @@ final class SwiftQUICConnection: @unchecked Sendable {
             "space": "\(space)",
             "trigger": "loss_detection",
         ])
+    }
+
+    /// 删除一个在途包；如果它正好是最老包，把游标推进到下一个仍存在的包号。
+    private func removeSentPacket(_ number: UInt64,
+                                  space: QUICPacketSpace) -> QUICSentPacket? {
+        guard let packet = sentPackets[space]?.removeValue(forKey: number) else {
+            return nil
+        }
+        advanceOldestSentNumber(space: space)
+        return packet
+    }
+
+    /// 最小包号游标只前进不后退：每个包号最多被检查一次，总代价 O(发出包数)。
+    private func advanceOldestSentNumber(space: QUICPacketSpace) {
+        guard let oldest = oldestSentNumber[space] else { return }
+        var candidate = oldest
+        while sentPackets[space]?[candidate] == nil {
+            guard let largest = largestSentPacketNumber[space],
+                  candidate < largest else {
+                oldestSentNumber[space] = nil
+                return
+            }
+            candidate += 1
+        }
+        oldestSentNumber[space] = candidate
     }
 
     private func flushCongestionLoss(now: Double) {
@@ -2155,6 +2185,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             if !hasCrypto && ackStates[space]?.pending != true {
                 self.initialKeys = nil
                 sentPackets[.initial] = [:]
+                oldestSentNumber[.initial] = nil
                 ackStates[.initial] = QUICAckState()
                 cryptoStreams[.initial] = nil
                 return
@@ -2190,6 +2221,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if discardInitialKeys {
             self.initialKeys = nil
             sentPackets[.initial] = [:]
+            oldestSentNumber[.initial] = nil
             ackStates[.initial] = QUICAckState()
             cryptoStreams[.initial] = nil
         }
@@ -2199,6 +2231,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if discardHandshakeKeys {
             handshakeKeys = QUICKeySet()
             sentPackets[.handshake] = [:]
+            oldestSentNumber[.handshake] = nil
             ackStates[.handshake] = QUICAckState()
             cryptoStreams[.handshake] = nil
             return
@@ -2352,6 +2385,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 number: number, time: SwiftQUICConnection.now(),
                 size: packet.count, frames: frames,
                 keyPhase: space == .application ? applicationWritePhase : nil)
+            if oldestSentNumber[space] == nil { oldestSentNumber[space] = number }
             bytesInFlight += packet.count
             stats.bytesInFlight = bytesInFlight
             updatePTO()
@@ -2524,11 +2558,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func scheduleTimer() {
         let now = SwiftQUICConnection.now()
         var deadline = idleDeadline
+        // 同一个包号空间里所有未确认包共用 lossDetectionDelay/ptoDuration，
+        // 所以最早的截止时间只取决于最老的未确认包，不必扫描全部在途包。
+        let lossDelay = lossDetectionDelay()
+        let pto = ptoDuration
         for space in QUICPacketSpace.allCases {
-            for (_, packet) in sentPackets[space] ?? [:] {
-                deadline = min(deadline, packet.time + lossDetectionDelay())
-                deadline = min(deadline, packet.time + ptoDuration)
-            }
+            guard let oldest = oldestSentNumber[space],
+                  let packet = sentPackets[space]?[oldest] else { continue }
+            deadline = min(deadline, packet.time + lossDelay)
+            deadline = min(deadline, packet.time + pto)
         }
         let pacingDeadline = congestionControl.nextSendTime(now: now)
         if pacingDeadline > now {
@@ -2577,12 +2615,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         // 时间阈值丢包由 ACK 驱动（handleAck）。没有 ACK 时只走 PTO，
         // 避免把“对端还没回 ACK”误判成丢包。
         for space in QUICPacketSpace.allCases {
-            var ptoDeadline = Double.infinity
-            for (_, packet) in sentPackets[space] ?? [:] {
-                ptoDeadline = min(ptoDeadline, packet.time + ptoDuration)
-            }
-            let inFlight = !(sentPackets[space]?.isEmpty ?? true)
-            if inFlight, now >= ptoDeadline {
+            guard let oldest = oldestSentNumber[space],
+                  let packet = sentPackets[space]?[oldest] else { continue }
+            if now >= packet.time + ptoDuration {
                 handlePTO(space: space)
             }
         }
