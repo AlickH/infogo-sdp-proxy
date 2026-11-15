@@ -17,8 +17,8 @@ import Network
 ///
 /// 已实现：
 ///   - cipher：aes-128/192/256-cfb（CFB128，与 OpenSSL EVP 一致）
-///   - protocol：origin、auth_sha1_v4
-///   - obfs：plain
+///   - protocol：origin、auth_sha1_v4、auth_aes128_md5/sha1
+///   - obfs：plain、tls1.2_ticket_auth（含 _compatible 别名）
 /// 其它组合由 `supports()` 拒绝，继续走 Go（mihomo）——不静默降级。
 ///
 /// ── 线上格式（origin + plain）────────────────────────────────────────────
@@ -649,6 +649,11 @@ enum SSRWire {
               UInt8((value >> 16) & 0xFF), UInt8((value >> 24) & 0xFF)])
     }
 
+    static func be32(_ value: UInt32) -> Data {
+        Data([UInt8((value >> 24) & 0xFF), UInt8((value >> 16) & 0xFF),
+              UInt8((value >> 8) & 0xFF), UInt8(value & 0xFF)])
+    }
+
     static func be16(_ data: Data, _ offset: Int) -> UInt16 {
         guard offset + 1 < data.count else { return 0 }
         return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
@@ -744,44 +749,275 @@ enum SSRWire {
 
 enum SSRObfsKind {
     case plain
+    case tls12TicketAuth
 
     static func named(_ name: String) -> SSRObfsKind? {
         switch name {
         case "", "plain": return .plain
+        case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible":
+            return .tls12TicketAuth
         default: return nil
         }
     }
 
-    var overhead: Int {
-        switch self {
-        case .plain: return 0
-        }
-    }
-
     func make(param: String, host: String, port: UInt16, key: Data,
-              ivLength: Int) -> SSRObfsClient {
+              ivLength: Int, headLength: Int) -> SSRObfsClient {
         switch self {
         case .plain:
             return SSRPlainObfs()
+        case .tls12TicketAuth:
+            return SSRTLS12TicketAuthObfs(key: key, param: param, host: host)
         }
     }
 }
 
 protocol SSRObfsClient: AnyObject {
-    var overhead: Int { get }
     /// 加密后的字节 → 线上字节（握手阶段可能只产出手握手数据）。
     func encode(_ data: Data) -> Data
-    /// 线上字节 → 加密后的字节。
-    func decode(_ data: Data) -> Data
+    /// 线上字节 → 加密后的字节。obfs 层无法解析时必须抛错，不能静默放行。
+    func decode(_ data: Data) throws -> Data
     /// 握手完成后才可以发送的、之前暂存的数据。
     func takePending() -> Data
 }
 
+enum SSRObfsError: LocalizedError {
+    case malformed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .malformed(let what): return "SSR obfs 数据非法：\(what)"
+        }
+    }
+}
+
 final class SSRPlainObfs: SSRObfsClient {
-    let overhead = 0
     func encode(_ data: Data) -> Data { data }
-    func decode(_ data: Data) -> Data { data }
+    func decode(_ data: Data) throws -> Data { data }
     func takePending() -> Data { Data() }
+}
+
+/// tls1.2_ticket_auth。
+///
+/// 在加密流外面套一层「像 TLS 1.2 握手 + 应用数据」的壳（与上游
+/// obfs_tls.py 的客户端方向逐字节对齐）：
+///
+///   ClientHello：
+///     16 0301 len | 0100 len | 0303 | 4B UTC + 18B 随机 +
+///     HMAC-SHA1(key+clientID, 前 22B)[:10] | 20 clientID(32B) |
+///     密码套件 | 扩展（SNI / session ticket / 各种固定项）
+///   收到 ServerHello 后补：ChangeCipherSpec + Finished + 之前暂存的记录，
+///     Finished 末尾带 HMAC-SHA1(key+clientID, 前面全部)[:10]
+///   握手完成后：每条应用数据包成 17 0303 len 记录（>2048 时随机切分）
+///
+/// 目标地址/首段数据在握手完成前只能暂存（此时发送对方不会接受），这是
+/// 与 http_simple 那类「首包直接带数据」的 obfs 最大的区别。
+final class SSRTLS12TicketAuthObfs: SSRObfsClient {
+    private static let version = Data([0x03, 0x03])
+    private let key: Data
+    private let sniHost: String
+    private let clientID: Data = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+    private var status = 0            // 0 未发 hello，1 已发 hello，8 握手完成
+    private var sendBuffer = Data()
+    private var recvBuffer = Data()
+    private var pending = Data()
+
+    init(key: Data, param: String, host: String) {
+        self.key = key
+        var name = param.isEmpty ? host : param
+        // 上游：主机名以数字结尾（多半是 IP）就不发 SNI。
+        if let last = name.last, last.isNumber { name = "" }
+        let hosts = name.split(separator: ",").map(String.init)
+        self.sniHost = hosts.randomElement() ?? ""
+    }
+
+    func encode(_ data: Data) -> Data {
+        if status == 8 { return Self.wrapRecords(data) }
+        if !data.isEmpty {
+            sendBuffer.append(Self.record(data))
+        }
+        if status == 0 {
+            status = 1
+            return clientHello()
+        }
+        return Data()
+    }
+
+    func decode(_ data: Data) throws -> Data {
+        if status == 8 {
+                recvBuffer.append(data)
+            return try takeAppData()
+        }
+        recvBuffer.append(data)
+        guard let (handshakeEnd, finishedMACStart) = handshakeBoundary(recvBuffer) else {
+            return Data()
+        }
+        guard recvBuffer.count >= handshakeEnd else { return Data() }
+        let handshake = recvBuffer.prefix(handshakeEnd)
+        let macKey = key + clientID
+        let mac = Data(HMAC<Insecure.SHA1>.authenticationCode(
+            for: handshake.prefix(finishedMACStart), using: SymmetricKey(data: macKey)))
+        guard Data(handshake[finishedMACStart..<handshakeEnd]) == mac.prefix(10) else {
+            throw SSRObfsError.malformed("tls Finished 校验失败")
+        }
+        recvBuffer = Data(recvBuffer.dropFirst(handshakeEnd))
+        status = 8
+        // 握手完成：补发 CCS + Finished + 之前暂存的应用记录。
+        var tail = Data([0x14]) + Self.version + Data([0x00, 0x01, 0x01])
+        var finished = Data([0x16]) + Self.version + Data([0x00, 0x20])
+        finished.append(Self.randomBytes(22))
+        tail.append(finished)
+        let finishedMAC = HMAC<Insecure.SHA1>.authenticationCode(
+            for: tail, using: SymmetricKey(data: macKey))
+        tail.append(contentsOf: finishedMAC.prefix(10))
+        tail.append(sendBuffer)
+        sendBuffer = Data()
+        pending = tail
+        return try takeAppData()
+    }
+
+    func takePending() -> Data {
+        let out = pending
+        pending = Data()
+        return out
+    }
+
+    // MARK: 组包
+
+    private func clientHello() -> Data {
+        var body = Self.version
+        body.append(packAuthData())
+        body.append(0x20)
+        body.append(clientID)
+        body.append(Self.hex("001cc02bc02fcca9cca8cc14cc13c00ac014c009c013009c0035002f000a0100"))
+        var ext = Self.hex("ff01000100")
+        ext.append(sni(sniHost))
+        ext.append(Data([0x00, 0x17, 0x00, 0x00]))
+        let ticket = Self.randomBytes((Int(Self.random16() % 17) + 8) * 16)
+        ext.append(Data([0x00, 0x23]))
+        ext.append(SSRWire.be16(UInt16(ticket.count)))
+        ext.append(ticket)
+        ext.append(Self.hex("000d001600140601060305010503040104030301030302010203"))
+        ext.append(Self.hex("000500050100000000"))
+        ext.append(Self.hex("00120000"))
+        ext.append(Self.hex("75500000"))
+        ext.append(Self.hex("000b00020100"))
+        ext.append(Self.hex("000a0006000400170018"))
+        body.append(SSRWire.be16(UInt16(ext.count)))
+        body.append(ext)
+        var handshake = Data([0x01, 0x00])
+        handshake.append(SSRWire.be16(UInt16(body.count)))
+        handshake.append(body)
+        var record = Data([0x16, 0x03, 0x01])
+        record.append(SSRWire.be16(UInt16(handshake.count)))
+        record.append(handshake)
+        return record
+    }
+
+    private func packAuthData() -> Data {
+        var data = SSRWire.be32(UInt32(truncatingIfNeeded:
+            Int(Date().timeIntervalSince1970)))
+        data.append(Self.randomBytes(18))
+        let mac = HMAC<Insecure.SHA1>.authenticationCode(
+            for: data, using: SymmetricKey(data: key + clientID))
+        data.append(contentsOf: mac.prefix(10))
+        return data
+    }
+
+    private func sni(_ host: String) -> Data {
+        let name = Data(host.utf8)
+        var data = Data([0x00])
+        data.append(SSRWire.be16(UInt16(name.count)))
+        data.append(name)
+        var out = Data([0x00, 0x00])
+        out.append(SSRWire.be16(UInt16(data.count + 2)))
+        out.append(SSRWire.be16(UInt16(data.count)))
+        out.append(data)
+        return out
+    }
+
+    private static func record(_ data: Data) -> Data {
+        var out = Data([0x17])
+        out.append(version)
+        out.append(SSRWire.be16(UInt16(data.count)))
+        out.append(data)
+        return out
+    }
+
+    private static func wrapRecords(_ data: Data) -> Data {
+        var out = Data()
+        var rest = data
+        while rest.count > 2048 {
+            let size = min(Int(random16() % 4096) + 100, rest.count)
+            out.append(record(Data(rest.prefix(size))))
+            rest = rest.dropFirst(size)
+        }
+        if !rest.isEmpty { out.append(record(Data(rest))) }
+        return out
+    }
+
+    /// 握手长度：ServerHello（可能夹着 NewSessionTicket）→ CCS → Finished → 10B MAC。
+    /// 返回 (握手总长, Finished 记录之后 MAC 的起始偏移)；数据不够时返回 nil。
+    private func handshakeBoundary(_ buffer: Data) -> (Int, Int)? {
+        var pos = 0
+        guard buffer.count >= 5, buffer[0] == 0x16 else { return nil }
+        while true {
+            guard buffer.count >= pos + 5 else { return nil }
+            let type = buffer[pos]
+            let length = Int(SSRWire.be16(buffer, pos + 3))
+            let end = pos + 5 + length
+            guard end <= 65536 else { return nil }
+            if type == 0x14 {                       // ChangeCipherSpec
+                guard buffer.count >= end + 5 else { return nil }
+                guard buffer[end] == 0x16 else {
+                    return nil
+                }
+                // 服务端的 Finished 记录把 10 字节 HMAC 算在记录长度里；
+                // 客户端的 Finished 记录则把 MAC 放在记录之后（见 encode 方向）。
+                let finishedLength = Int(SSRWire.be16(buffer, end + 3))
+                guard finishedLength > 10 else { return nil }
+                let recordEnd = end + 5 + finishedLength
+                return (recordEnd, recordEnd - 10)
+            }
+            guard end > pos else { return nil }
+            pos = end
+            if pos > 65536 { return nil }
+        }
+    }
+
+    private func takeAppData() throws -> Data {
+        var out = Data()
+        while recvBuffer.count >= 5 {
+            guard recvBuffer[recvBuffer.startIndex] == 0x17 else {
+                throw SSRObfsError.malformed("期望 0x17 应用数据记录")
+            }
+            let length = Int(SSRWire.be16(recvBuffer, recvBuffer.startIndex + 3))
+            guard length > 0 else { throw SSRObfsError.malformed("空记录") }
+            if recvBuffer.count < 5 + length { break }
+            let start = recvBuffer.startIndex + 5
+            out.append(contentsOf: recvBuffer[start..<(start + length)])
+            recvBuffer = Data(recvBuffer.dropFirst(5 + length))
+        }
+        return out
+    }
+
+    private static func hex(_ text: String) -> Data {
+        var out = Data()
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(index, offsetBy: 2)
+            out.append(UInt8(text[index..<next], radix: 16)!)
+            index = next
+        }
+        return out
+    }
+
+    private static func randomBytes(_ count: Int) -> Data {
+        Data((0..<max(0, count)).map { _ in UInt8.random(in: 0...255) })
+    }
+
+    private static func random16() -> UInt16 {
+        UInt16.random(in: 0...UInt16.max)
+    }
 }
 
 // MARK: - 流
@@ -885,7 +1121,8 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         self.obfs = config.obfsKind.make(param: config.obfsParam,
                                          host: config.obfsHost,
                                          port: config.obfsPort,
-                                         key: key, ivLength: 16)
+                                         key: key, ivLength: 16,
+                                         headLength: config.target.count)
         // completion 返回前没有别人保留 stream，所以闭包里强持有 self。
         sendThroughLayers(config.target) { error in
             if let error {
@@ -985,13 +1222,18 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
                 return
             }
             if let data, !data.isEmpty, let obfs = self.obfs {
-                let decoded = obfs.decode(data)
-                if !decoded.isEmpty { self.processCiphertext(decoded) }
-                let pending = obfs.takePending()
-                if !pending.isEmpty {
-                    self.sendWire(pending) { [weak self] error in
-                        if let error { self?.fail(error) }
+                do {
+                    let decoded = try obfs.decode(data)
+                    if !decoded.isEmpty { self.processCiphertext(decoded) }
+                    let pending = obfs.takePending()
+                    if !pending.isEmpty {
+                        self.sendWire(pending) { [weak self] error in
+                            if let error { self?.fail(error) }
+                        }
                     }
+                } catch {
+                    self.fail(error)
+                    return
                 }
                 self.deliver()
             }

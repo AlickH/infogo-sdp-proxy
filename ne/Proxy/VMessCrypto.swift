@@ -26,6 +26,21 @@ enum VMessCrypto {
         return Data(Insecure.MD5.hash(data: data))
     }
 
+    /// alterId > 0 的旧认证标识密钥：
+    /// MD5(uuid || "16167dc8-16b6-4e6d-b8bb-65dd68113a81")。
+    static func alterKey(uuid: [UInt8]) -> Data {
+        var data = Data(uuid)
+        data.append(Data("16167dc8-16b6-4e6d-b8bb-65dd68113a81".utf8))
+        return Data(Insecure.MD5.hash(data: data))
+    }
+
+    /// 旧请求头的 AES-128-CFB IV = MD5(timestamp(BE64) × 4)。
+    static func legacyHeaderIV(timestamp: UInt64) -> Data {
+        var data = Data()
+        for _ in 0..<4 { appendUInt64BE(&data, timestamp) }
+        return Data(Insecure.MD5.hash(data: data))
+    }
+
     /// 16 字节 AuthID：timestamp(8 BE) | random(4) | crc32(前 12 字节)
     /// 再用 AES-128-ECB 加密。
     static func authID(key: Data) -> Data? {
