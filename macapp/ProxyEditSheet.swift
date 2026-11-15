@@ -174,14 +174,16 @@ struct SDPAuthSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             if app.state == "scanning" || app.state == "checking" {
-                VStack(spacing: 16) {
-                    if !app.qrURL.isEmpty {
+                VStack(spacing: 12) {
+                    if app.state == "checking" {
+                        ProgressView()
+                        Text("认证中…").font(.caption)
+                    } else if !app.qrURL.isEmpty {
                         QRContainer(url: app.qrURL, onScanned: {})
                     } else {
                         ProgressView()
+                        Text("正在获取二维码…").font(.caption)
                     }
-                    Text(app.state == "checking" ? "认证中…" : "用 SDP App 扫码登录")
-                        .font(.caption)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if hasNode {
@@ -233,13 +235,18 @@ struct SDPAuthSheet: View {
                 Text(error).foregroundStyle(.red).font(.system(size: 11))
             }
         }
-        .frame(width: hasNode ? 620 : 360, height: hasNode ? 640 : 500)
+        .frame(width: hasNode && !isScanning ? 620 : 360,
+               height: hasNode && !isScanning ? 640 : (isScanning ? 420 : 500))
         .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
                      onCancel: { dismiss() },
                      onConfirm: { if hasNode { app.relogin() } else { create() } })
         .onAppear {
             if app.engine.token == nil { app.relogin() }
         }
+    }
+
+    private var isScanning: Bool {
+        app.state == "scanning" || app.state == "checking"
     }
 
     private var stateText: String {
