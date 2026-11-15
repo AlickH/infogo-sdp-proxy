@@ -173,7 +173,21 @@ struct SDPAuthSheet: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            if hasNode {
+            if app.state == "scanning" || app.state == "checking" {
+                if !app.qrURL.isEmpty {
+                    QRContainer(url: app.qrURL, onScanned: {})
+                } else {
+                    ProgressView()
+                }
+                Text(app.state == "checking" ? "认证中…" : "用 SDP App 扫码登录")
+                    .font(.caption)
+                if !app.qrURL.isEmpty {
+                    HStack {
+                        Button("刷新二维码") { app.refreshQR() }
+                        Button("重新登录") { app.relogin() }
+                    }
+                }
+            } else if hasNode {
                 Form {
                     Section("状态") {
                         LabeledContent("状态", value: stateText)
