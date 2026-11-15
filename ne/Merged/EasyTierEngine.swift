@@ -115,6 +115,20 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         })
     }
 
+    /// ET 的延迟用内核 `running_info` 里各 peer 连接的 `latency_us`
+    /// （即 EasyTier 自己的路径延迟）。和 WG/TS 一样，只有内核知道这个数。
+    func probeLatency(completion: @escaping (Double?) -> Void) {
+        guard let data = engine.runningInfoData(),
+              let snapshot = try? JSONDecoder().decode(RunningInfoSnapshot.self, from: data),
+              let us = snapshot.peers
+                  .flatMap({ $0.connections })
+                  .compactMap({ $0.stats?.latencyUs })
+                  .filter({ $0 > 0 })
+                  .min()
+        else { completion(nil); return }
+        completion(Double(us) / 1_000_000)
+    }
+
     func stop() {
         inbound?.finish()
         inbound = nil
