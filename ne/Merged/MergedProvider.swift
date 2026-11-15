@@ -452,7 +452,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // fallback：按顺序取第一个健康的。流式上游没有 health()，
             // 用「测到过延迟」作为可用判据。
             if g.type.lowercased() == "fallback" {
-                for member in g.proxies {
+                for member in g.proxies where !LatencyStore.shared.isFailing(member) {
                     if let e = byName[member.lowercased()] {
                         if e.health() != false { return .tunnel(e) }
                     } else if streamNames.contains(member), let st = stream,
@@ -469,7 +469,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             if g.isAutoSelect {
                 var tunnelBest: (TunnelEngine, Double)?
                 var streamBest: (String, Double)?
-                for member in g.proxies {
+                for member in g.proxies where !LatencyStore.shared.isFailing(member) {
                     if let e = byName[member.lowercased()] {
                         if let rtt = LatencyStore.shared.latency(for: e.name) {
                             if tunnelBest == nil || rtt < tunnelBest!.1 { tunnelBest = (e, rtt) }
@@ -497,20 +497,30 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
             }
 
-            // 还没有延迟数据时按顺序取第一个能用的
-            for member in g.proxies {
-                if let e = byName[member.lowercased()] {
-                    if g.type.lowercased() == "select" {
-                        Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+            // 还没有延迟数据时按顺序取第一个能用的；先跳过失败冷却中的成员，
+            // 全部都在冷却里时再退回第一个（否则一次失败就会让整组不可用）。
+            func firstUsable(skippingFailing: Bool) -> Outbound? {
+                for member in g.proxies {
+                    if skippingFailing, LatencyStore.shared.isFailing(member) { continue }
+                    if let e = byName[member.lowercased()] {
+                        if g.type.lowercased() == "select" {
+                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                        }
+                        return .tunnel(e)
                     }
-                    return .tunnel(e)
-                }
-                if streamNames.contains(member), let st = stream {
-                    if g.type.lowercased() == "select" {
-                        Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                    if streamNames.contains(member), let st = stream {
+                        if g.type.lowercased() == "select" {
+                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
+                        }
+                        return .stream(st, policy: member)
                     }
-                    return .stream(st, policy: member)
                 }
+                return nil
+            }
+            if let picked = firstUsable(skippingFailing: true) { return picked }
+            if let picked = firstUsable(skippingFailing: false) {
+                Diag.log("rule", "策略组「\(g.name)」所有成员都在失败冷却中，退回第一个")
+                return picked
             }
             Diag.log("rule", "策略组「\(g.name)」没有可用成员")
             return nil

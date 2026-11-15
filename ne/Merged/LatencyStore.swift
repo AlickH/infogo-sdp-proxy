@@ -22,7 +22,13 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     private var samples: [String: Sample] = [:]
+    /// 最近一次拨号失败的节点与时间。自动选择组要跳过这些成员，
+    /// 否则冷启动选中一个挂掉的节点后，后续请求会一直撞同一个。
+    private var failures: [String: Date] = [:]
     private let lock = NSLock()
+
+    /// 失败标记的有效期：网络恢复后应尽快让节点重新参与选择。
+    static let failureInterval: TimeInterval = 45
 
     /// 样本超过这个时间就不再可信（网络状况会变）
     static let staleInterval: TimeInterval = 120
@@ -49,11 +55,34 @@ final class LatencyStore: @unchecked Sendable {
         guard let rtt else { return }
         lock.lock(); defer { lock.unlock() }
         samples[engine] = Sample(rtt: rtt, at: Date())
+        failures.removeValue(forKey: engine)
+    }
+
+    /// 拨号失败时记一笔，供自动选择组跳过。
+    func recordFailure(_ engine: String) {
+        guard !engine.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        failures[engine] = Date()
+    }
+
+    /// 拨号成功时清掉失败标记（真实流量通了，比测速更有说服力）。
+    func recordSuccess(_ engine: String) {
+        guard !engine.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        failures.removeValue(forKey: engine)
+    }
+
+    /// 该节点是否在失败冷却期内。
+    func isFailing(_ engine: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let at = failures[engine] else { return false }
+        return Date().timeIntervalSince(at) < Self.failureInterval
     }
 
     /// 引擎被移除时清掉它的样本
     func forget(engine: String) {
         lock.lock(); defer { lock.unlock() }
         samples.removeValue(forKey: engine)
+        failures.removeValue(forKey: engine)
     }
 }

@@ -658,6 +658,7 @@ final class StreamProxyEngine: TunnelEngine {
             DirectEgress.dial(host: directHost, port: port, queue: Self.relayQueue) { result in
                 switch result {
                 case .success(let stream):
+                    LatencyStore.shared.recordSuccess(h?.policy ?? "")
                     _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: Self.relayQueue)
@@ -704,6 +705,7 @@ final class StreamProxyEngine: TunnelEngine {
                     NativeRelay.retain(relay)
                     relay.start()
                 case .failure(let e):
+                    LatencyStore.shared.recordFailure(h?.policy ?? "")
                     log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
                     _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     close(relayFD)
@@ -716,6 +718,7 @@ final class StreamProxyEngine: TunnelEngine {
         let connHandle = TsbridgeProxyDial(upstream, target, Int32(port), 8000)
         guard connHandle > 0 else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            LatencyStore.shared.recordFailure(h?.policy ?? "")
             DiagLog("拨号失败 \(target):\(port)")
             return
         }
