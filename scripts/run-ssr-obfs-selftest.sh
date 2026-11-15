@@ -109,8 +109,9 @@ print(json.dumps({
     "forbidden_ip": "255.255.255.255/32", "verbose": 1,
 }))
 PYCFG
-    ( cd "$UPSTREAM" && "$PY" shadowsocks/server.py -c "$OLDPWD/$cfg" ) \
-        > "$log" 2>&1 &
+    # server.py 自己会 chdir 到源码目录，不要套子 shell：否则 kill 只杀
+    # 子 shell，Python 服务端会残留在后台。
+    "$PY" "$UPSTREAM/shadowsocks/server.py" -c "$PWD/$cfg" > "$log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 200); do
         grep -q "server start" "$log" 2>/dev/null && break
