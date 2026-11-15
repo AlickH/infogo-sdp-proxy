@@ -14,6 +14,13 @@ import Tsbridge
 final class StreamProxyEngine: TunnelEngine {
     let name: String
 
+    /// 直连出口的保留策略名。
+    ///
+    /// DIRECT 不是「写回 flow」——那在单 utun 架构里发不出去（见 DirectEgress）。
+    /// 它和代理出口一样，是一条要终结连接的出口，因此复用本引擎的 hev，
+    /// 用一个不可能与用户策略重名的内部名字区分。
+    static let directPolicy = "__direct__"
+
     private(set) var routes: [String] = []
     private(set) var excludeRoutes: [String] = []
     /// 终结型引擎的地址由 hev 的 lwIP 提供，与 SDP 一致
@@ -99,6 +106,15 @@ final class StreamProxyEngine: TunnelEngine {
                   maps: [String: [String: String]] = [:]) -> Bool {
         let json = Self.makeJSON(type: type, config: config, maps: maps)
         guard !json.isEmpty else { return false }
+
+        // 记下代理服务器地址：它由 NE 自己拨号，必须排除出隧道。
+        // 否则节点声明 0.0.0.0/0（全隧道）时，拨号连接会被自己的 utun
+        // 吸回来。排除项由 MergedProvider.resolveExcludes 解析成 /32。
+        if let server = config["server"], !server.isEmpty {
+            let port = config["port"] ?? ""
+            let target = port.isEmpty ? server : "\(server):\(port)"
+            if !outboundTargets.contains(target) { outboundTargets.append(target) }
+        }
 
         // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
         if DialerRegistry.shared.register(policy: policy, type: type,
@@ -214,7 +230,12 @@ final class StreamProxyEngine: TunnelEngine {
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
         // 上游代理在 register() 阶段就已建好，这里不需要再建。
-        // hev 也推迟到第一次有流量时（见 ensureHevStarted）。
+        //
+        // hev 在这里就启动，不要等第一个包：DIRECT 也走这条引擎，
+        // 而 hev 的 SOCKS 监听比 lwIP 晚约 0.3 秒就绪。等到第一个 SYN
+        // 才启动的话，lwIP 会在监听器还没起来时就去连它，收到
+        // ECONNREFUSED 后直接回 RST——表现为「隧道刚起时第一连接必失败」。
+        ensureHevStarted()
         ensureUDPSweep()
         completion(nil)
     }
@@ -246,8 +267,9 @@ final class StreamProxyEngine: TunnelEngine {
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
+        // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
-           DialerRegistry.shared.dialer(for: policy) != nil {
+           policy == Self.directPolicy || DialerRegistry.shared.dialer(for: policy) != nil {
             deliverUDP(udp, domain: domain, policy: policy)
             return
         }
@@ -476,7 +498,9 @@ final class StreamProxyEngine: TunnelEngine {
         let source = udp.source.map(String.init).joined(separator: ".")
         let destination = udp.destination.map(String.init).joined(separator: ".")
         let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
-        let targetHost = domain ?? destination
+        // 直连必须用包里的目的 IP：域名会被系统解析器再查一次，
+        // 而系统解析器此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
+        let targetHost = policy == Self.directPolicy ? destination : (domain ?? destination)
 
         udpLock.lock()
         let existing = udpFlows[key]
@@ -487,7 +511,9 @@ final class StreamProxyEngine: TunnelEngine {
         }
 
         let transport: UDPFlowTransport?
-        if let dialer = DialerRegistry.shared.dialer(for: policy) {
+        if policy == Self.directPolicy {
+            transport = DirectUDPTransport(host: destination, port: udp.destinationPort)
+        } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
             transport = dialer.udpTransport(host: targetHost,
                                             port: udp.destinationPort,
                                             queue: Self.udpTransportQueue)
@@ -592,6 +618,40 @@ final class StreamProxyEngine: TunnelEngine {
         //  去解析才能拿到就近节点，也让代理端能按域名做策略。
         let h = hint(host: host, port: port)
         let target = h?.domain ?? host
+
+        // DIRECT：在用户态终结后直接用绑定物理网卡的 socket 拨号。
+        // 用包里的目的地址（host）而不是域名：域名要走系统解析器，
+        // 而系统解析器指向我们自己的 DNS 代理，会再绕回 utun。
+        if h?.policy == Self.directPolicy {
+            // 异步拨号回调捕获的是值；host 是 var，必须先取成常量。
+            let directHost = host
+            DiagLog("DIRECT → \(directHost):\(port)")
+            let relayFD = dup(client)
+            guard relayFD >= 0 else {
+                DiagLog("dup 失败 fd=\(client) errno=\(errno)")
+                return
+            }
+            let engineName = name
+            let log: @Sendable (String) -> Void = { m in
+                Diag.log("direct", "\(engineName) \(m)")
+            }
+            DirectEgress.dial(host: directHost, port: port, queue: Self.relayQueue) { result in
+                switch result {
+                case .success(let stream):
+                    _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    let relay = NativeRelay(fd: relayFD, stream: stream,
+                                            queue: Self.relayQueue)
+                    NativeRelay.retain(relay)
+                    relay.start()
+                case .failure(let e):
+                    log("直连失败 \(directHost):\(port) \(e.localizedDescription)")
+                    _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    close(relayFD)
+                }
+            }
+            return
+        }
+
         let upstream = handle(for: h?.policy)
         let native = DialerRegistry.shared.dialer(for: h?.policy)
         guard upstream > 0 || native != nil else {

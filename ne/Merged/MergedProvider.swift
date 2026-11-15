@@ -52,6 +52,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
         Self.installExitDiagnostics()
+        // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
+        // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
+        PhysicalPath.shared.start()
         // 优先读 UI 写下的共享配置：这样改功能/策略不需要动 VPN 配置，
         // 也就不会触发 NetworkExtension 重建会话。
         let cfg = SharedStore.readConfig()
@@ -164,6 +167,11 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
         d.setRuleEngine(ruleEngine)
+        // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
+        // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
+        // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
+        // 让目的地址根本不进隧道（见 buildSettings）。
+        d.setDirectEngine(streamEngine)
         dispatcher = d
 
         // 配置变更检查：config.json 变了就热应用。不能高频扫（无谓 IO），

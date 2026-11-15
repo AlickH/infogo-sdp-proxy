@@ -229,6 +229,11 @@ final class DnsProxy {
         // 0.0.0.0 让应用连不上，是最干脆的拒绝。
         let decision = decide?(domain, nil) ?? .pass
         let wantsFake = (qtype == 1) && (decision == .proxy)
+        // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
+        // 标记，应用连过去只会进我们自己的 utun，而 DIRECT 无法从隧道里
+        // 发出去（这正是「直连超时」的根因）。上游若返回假 IP 段地址
+        // （典型：上游本身是另一套 fake-IP DNS），这条应答不能用。
+        let rejectFakeAnswers = (decision == .pass)
 
         // 单次查询的硬超时。
         //
@@ -247,7 +252,7 @@ final class DnsProxy {
         }
         workQueue.asyncAfter(deadline: .now() + 2, execute: timer)
 
-        queryUpstream(query, domain: domain) { [weak self] response in
+        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers) { [weak self] response in
             guard let self else { return }
             guard once.claim() else { return }
             timer.cancel()
@@ -336,6 +341,7 @@ final class DnsProxy {
     /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
     /// 用过的令牌保证只回调一次。
     private func queryUpstream(_ query: Data, domain: String,
+                               rejectFakeAnswers: Bool,
                                completion: @escaping (Data?) -> Void) {
         let targets = activeUpstreams()
         guard !targets.isEmpty else { completion(nil); return }
@@ -344,6 +350,10 @@ final class DnsProxy {
         for server in targets {
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let data = Self.ask(server: server, query: query) else { return }
+                if rejectFakeAnswers, Self.containsFakeAddress(data) {
+                    Diag.log("dns", "上游 \(server) 对 \(domain) 返回假 IP 段地址，丢弃")
+                    return
+                }
                 guard once.claim() else { return }
                 completion(data)
                 _ = domain
@@ -356,11 +366,23 @@ final class DnsProxy {
         }
     }
 
+    /// 应答里是否含本机假 IP 池的地址（198.18.0.0/16）。
+    private static func containsFakeAddress(_ response: Data) -> Bool {
+        DnsMessage.parseAnswers(response).contains {
+            $0.ip.hasPrefix(FakeIPPool.networkPrefix)
+        }
+    }
+
     /// 向单个上游发一次查询（同步、带 socket 超时）。
     private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+
+        // 上游查询必须从物理网卡出去。虽然 buildSettings 已经把每个上游
+        // 加进 excludedRoutes，但接口绑定是更强的保证：即使隧道将来接管
+        // 了默认路由，这条查询也不会被自己的 utun 吸回来。
+        PhysicalPath.bind(fd)
 
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)

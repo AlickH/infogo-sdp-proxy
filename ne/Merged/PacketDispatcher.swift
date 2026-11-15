@@ -41,6 +41,14 @@ final class PacketDispatcher {
     /// 规则未命中时的默认出站
     private var defaultOutbound: Outbound?
 
+    /// DIRECT 的出口引擎。
+    ///
+    /// 单 utun 架构里「把包写回 packetFlow」不是出口：写回去的包是隧道
+    /// 入站包，内核不会转发；目的地址又在 includedRoutes 里，选路只会再选回
+    /// utun。所以 DIRECT 必须由引擎终结连接后再拨号（见 DirectEgress）。
+    /// 这里持有共享的流式代理引擎——它已经有 hev（用户态 TCP 栈）。
+    private weak var directEngine: TunnelEngine?
+
     /// 额外排除出隧道的网段。
     ///
     /// 由 `MergedProvider` 注入：三个引擎自己外联目标的解析结果（SDP 网关、
@@ -135,6 +143,12 @@ final class PacketDispatcher {
     func setDefaultOutbound(_ outbound: Outbound?) {
         lock.lock(); defer { lock.unlock() }
         defaultOutbound = outbound
+    }
+
+    /// 注入 DIRECT 出口引擎（必须在引擎启动前调用）
+    func setDirectEngine(_ engine: TunnelEngine?) {
+        lock.lock(); defer { lock.unlock() }
+        directEngine = engine
     }
 
     /// 各引擎最近一次出向时，**内核实际选择**的源地址（如 198.19.0.1）。
@@ -785,6 +799,7 @@ final class PacketDispatcher {
             let table6 = self.lock.withLock { self.table6 }
             let rules = self.lock.withLock { self.ruleEngine }
             let defaultOut = self.lock.withLock { self.defaultOutbound }
+            let directEngine = self.lock.withLock { self.directEngine }
             // 序号在本地累加，整批只写回一次锁：
             // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
             var seq = self.inboundSeq
@@ -927,12 +942,18 @@ final class PacketDispatcher {
                     }
                     continue
                 case .direct:
-                    // 直连 = 写回 flow，由内核按路由表交给物理网卡。
+                    // DIRECT = 终结连接后从物理网卡拨号。
                     //
-                    // 前提是目的地址已经**不在** includedRoutes 里。
-                    // 假 IP 走到这里说明还原已经成功（上面保证了这点），
-                    // 目的是真实地址，不会回环。
-                    self.writeToFlow(outgoing)
+                    // 不能写回 flow：写回的是「隧道入站包」，内核不转发；
+                    // 而且目的地址在 includedRoutes 里，选路只会再回到 utun。
+                    // 交给引擎后，hev 会重建 TCP/UDP 流，DirectEgress 用
+                    // requiredInterface 绑物理网卡拨出去。
+                    guard let directEngine else {
+                        Diag.log("direct", "无直连出口，丢弃 #\(seq) -> \(IPPrefix.string(dst))")
+                        continue
+                    }
+                    directEngine.deliver(outgoing, domain: hit?.domain,
+                                         policy: StreamProxyEngine.directPolicy)
                     continue
                 case .tunnel(let engine), .stream(let engine, _):
                     // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
@@ -967,7 +988,8 @@ final class PacketDispatcher {
 
     /// 把一个包原样写回 packetFlow。
     ///
-    /// DIRECT 出站用它：包不进任何引擎，直接交给内核按物理网卡发送。
+    /// 只用于 REJECT 的回应（RST/ICMP）：那本来就是「从隧道回到应用」的包。
+    /// DIRECT 不能走这里——写回的包内核不会转发（见 setDirectEngine）。
     // MARK: - 假 IP 回程 NAT
 
     /// 真实IP → 假IP 的反向映射。

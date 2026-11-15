@@ -1,0 +1,249 @@
+import Foundation
+import Network
+import Darwin
+import SystemConfiguration
+
+/// 物理网卡。
+///
+/// 合并模式的 utun 一旦接管网段（配置里最常见的 198.18.0.0/16，或节点自己
+/// 声明的 0.0.0.0/0），NE 进程自己发起的连接就**不能按普通路由表走**：
+/// 那样包会被自己的 utun 吸回来，再进一次 `pump`，形成回环。
+///
+/// 因此「直连出口」和「DNS 上游」都必须显式绑定物理网卡：
+/// - POSIX socket 用 `IP_BOUND_IF`（按接口索引）
+/// - NWConnection 用 `NWParameters.requiredInterface`（按 NWInterface）
+///
+/// 接口的确定分两步：
+/// 1. `SystemConfiguration` 的 `State:/Network/Global/IPv4` 给出主接口名
+///    （隧道不是网络服务，主接口仍是 en0/en1 这类物理口）；
+/// 2. `NWPathMonitor` 把名字映射成 `NWInterface`（Network.framework 只允许
+///    从 path 里拿到这个对象）。
+final class PhysicalPath: @unchecked Sendable {
+    static let shared = PhysicalPath()
+
+    private let lock = NSLock()
+    private var _interface: NWInterface?
+    private var _name = ""
+    private var _index: UInt32 = 0
+    private var started = false
+
+    private let monitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "sdp.physical-path")
+    private let firstPath = DispatchSemaphore(value: 0)
+
+    /// 直连出口用的接口对象；未就绪时为 nil。
+    var interface: NWInterface? {
+        lock.lock(); defer { lock.unlock() }
+        return _interface
+    }
+
+    var name: String {
+        lock.lock(); defer { lock.unlock() }
+        return _name
+    }
+
+    /// 接口索引，供 `IP_BOUND_IF` 使用；0 表示未知。
+    var index: UInt32 {
+        lock.lock(); defer { lock.unlock() }
+        return _index
+    }
+
+    /// 在建立隧道之前调用一次。会同步等第一份 path，确保后续拨号有接口可用。
+    func start() {
+        lock.lock()
+        if started { lock.unlock(); return }
+        started = true
+        // 主接口名可以同步拿到，DNS 的 IP_BOUND_IF 只需要索引。
+        let primary = Self.primaryInterfaceName()
+        if let primary {
+            _name = primary
+            _index = if_nametoindex(primary)
+        }
+        lock.unlock()
+
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let chosen = path.availableInterfaces.first { iface in
+                guard let primary else { return false }
+                return iface.name == primary
+            } ?? path.availableInterfaces.first {
+                $0.type == .wiredEthernet || $0.type == .wifi || $0.type == .cellular
+            }
+            guard let chosen else {
+                Diag.log("direct", "路径上没有物理网卡: "
+                         + path.availableInterfaces.map { "\($0.name)(\($0.type))" }
+                            .joined(separator: ","))
+                return
+            }
+            self.lock.lock()
+            self._interface = chosen
+            self._name = chosen.name
+            self._index = if_nametoindex(chosen.name)
+            self.lock.unlock()
+            self.firstPath.signal()
+        }
+        monitor.start(queue: monitorQueue)
+
+        // 最多等 3 秒：启动阶段没有流量，等它比第一批直连包被丢弃划算。
+        _ = firstPath.wait(timeout: .now() + 3)
+        if let interface {
+            Diag.log("direct", "物理出口 \(interface.name) index=\(index) type=\(interface.type)")
+        } else {
+            Diag.log("direct", "物理出口未就绪（NWPathMonitor 没有给出物理网卡）")
+        }
+    }
+
+    private static func primaryInterfaceName() -> String? {
+        guard let store = SCDynamicStoreCreate(nil, "sdp.physical-path" as CFString, nil, nil),
+              let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString)
+                        as? [String: Any],
+              let name = value["PrimaryInterface"] as? String,
+              !name.isEmpty else { return nil }
+        // 主接口是隧道时不能拿来当直连出口；交给 NWPathMonitor 选物理口。
+        let tunnelPrefixes = ["utun", "ipsec", "ppp", "tun", "tap"]
+        if tunnelPrefixes.contains(where: { name.hasPrefix($0) }) { return nil }
+        return name
+    }
+
+    /// 把 POSIX socket 绑到物理网卡。绑定失败说明接口索引无效，
+    /// 这种时候**不能静默继续**——继续的话连接会命中隧道。
+    @discardableResult
+    static func bind(_ fd: Int32) -> Bool {
+        let index = shared.index
+        guard index != 0 else { return false }
+        var ifIndex = Int32(bitPattern: index)
+        return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex,
+                          socklen_t(MemoryLayout<Int32>.size)) == 0
+    }
+}
+
+/// DIRECT 出站的真正实现：在用户态终结连接，再用绑定物理网卡的 socket 拨号。
+///
+/// 原来 `.direct` 的处理是把包原样 `writePackets` 写回 flow，指望内核按路由
+/// 表发出去。这是行不通的：写回 flow 的包是「从隧道进来的入站包」，内核
+/// 不会转发它；而且只要目的地址落在 includedRoutes 里（198.18.0.0/16 或
+/// 节点声明的默认路由），内核再选路时又会选回 utun。实测表现为连接超时、
+/// 一个包都出不去。
+///
+/// 正确语义：DIRECT 是一条出口，和代理出口并列——由 hev 终结 TCP/UDP 流，
+/// 再由这里直接拨号，**socket 绑定物理网卡**。这样无论隧道接管了哪些
+/// 网段，直连流量都从物理口出去。
+enum DirectEgress {
+    /// 拨号超时（秒）。直连没有代理握手，正常几百毫秒内就绪。
+    static let timeout: TimeInterval = 8
+
+    static func dial(host: String, port: UInt16, queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let interface = PhysicalPath.shared.interface,
+              let nwPort = NWEndpoint.Port(rawValue: port) else {
+            completion(.failure(DialerError.transport(
+                "直连出口不可用（物理网卡未就绪）\(host):\(port)")))
+            return
+        }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.requiredInterface = interface
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+
+        let settled = OnceFlag()
+        // 回调可能在任意线程，completion 只允许一次；conn 由 NWConnectionStream 持有。
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                if settled.fire() {
+                    completion(.success(NWConnectionStream(conn)))
+                }
+            case .failed(let error):
+                if settled.fire() {
+                    completion(.failure(error))
+                }
+            case .cancelled:
+                if settled.fire() {
+                    completion(.failure(DialerError.transport("直连被取消 \(host):\(port)")))
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + timeout) {
+            if settled.fire() {
+                conn.cancel()
+                completion(.failure(DialerError.transport("直连 \(host):\(port) 超时")))
+            }
+        }
+    }
+}
+
+/// DIRECT 的 UDP 出口。
+///
+/// 与 TCP 同一个道理：先绑物理网卡，再 `connect` 到目标。`UDPFlow` 会为
+/// 每个 5-tuple 建一个实例，读循环跑在独立队列上，这里用阻塞读 + 超时。
+final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+
+    init?(host: String, port: UInt16) {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        guard PhysicalPath.bind(fd) else {
+            Diag.log("direct", "UDP 出口绑定物理网卡失败 errno=\(errno)")
+            Darwin.close(fd)
+            return nil
+        }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+            Darwin.close(fd)
+            return nil
+        }
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                   socklen_t(MemoryLayout<timeval>.size))
+        self.fd = fd
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        guard !isClosed else { return nil }
+        let n = payload.withUnsafeBytes { buf in
+            Darwin.send(fd, buf.baseAddress, buf.count, 0)
+        }
+        guard n == payload.count else {
+            return POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return nil
+    }
+
+    /// 阻塞读一次；超时/失败返回 nil，`UDPFlow` 据此结束会话。
+    func receive() -> (payload: Data, address: String)? {
+        var buf = [UInt8](repeating: 0, count: 65535)
+        let n = recv(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        return (Data(buf[0..<n]), "")
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        Darwin.close(fd)
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+}

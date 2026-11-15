@@ -17,9 +17,12 @@ enum EndpointResolver {
     static func resolveHosts(_ targets: [String]) -> [String] {
         var out: [String] = []
         var seen = Set<String>()
+        // 同一台服务器常被订阅里的几十个节点共用（同 host、不同端口）。
+        // 按 host 去重，避免对同一个名字重复 getaddrinfo。
+        var seenHosts = Set<String>()
         for raw in targets {
             let host = hostPart(raw)
-            guard !host.isEmpty else { continue }
+            guard !host.isEmpty, seenHosts.insert(host).inserted else { continue }
             for ip in resolve(host) where seen.insert(ip).inserted {
                 out.append(ip)
             }
