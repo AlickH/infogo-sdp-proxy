@@ -56,6 +56,8 @@ enum NativeProxyTypes {
               hint: "填 networkName / networkSecret；可选 peers"),
         .init(type: "sudoku", title: "Sudoku",
               hint: "填 server / port / key；可选 aead-method / padding"),
+        .init(type: "mieru", title: "Mieru",
+              hint: "填 server / port / username / password；transport=TCP"),
     ]
 
     /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。

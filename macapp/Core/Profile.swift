@@ -354,6 +354,30 @@ struct Profile: Equatable {
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
+            case "sudoku":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("key", "Key", secret: true),
+                    .init("aead-method", "AEAD", hint: "chacha20-poly1305 / aes-128-gcm / none"),
+                    .init("table-type", "表类型", hint: "prefer_entropy / prefer_ascii / up_*_down_*"),
+                    .init("padding-min", "Padding 最小", hint: "10"),
+                    .init("padding-max", "Padding 最大", hint: "30"),
+                    .init("enable-pure-downlink", "纯 Sudoku 下行", hint: "true / false"),
+                    .init("http-mask", "HTTP 伪装头", hint: "true / false"),
+                    .init("custom-table", "自定义表", hint: "xpxvvpvv（可选）"),
+                ]
+
+            case "mieru":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("port-range", "端口范围", hint: "可选，如 2012-2022"),
+                    .init("transport", "传输", hint: "TCP"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                ]
+
             case "snell":
                 return [
                     .init("server", "服务器"),
@@ -536,6 +560,8 @@ struct Profile: Equatable {
                 ("hysteria", "Hysteria"),
                 ("hysteria2", "Hysteria 2"),
                 ("anytls", "AnyTLS"),
+                ("sudoku", "Sudoku"),
+                ("mieru", "Mieru"),
             ]),
             ("VPN 协议", [
                 ("wireguard", "WireGuard"),
