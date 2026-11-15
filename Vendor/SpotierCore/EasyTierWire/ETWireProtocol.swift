@@ -53,6 +53,12 @@ extension Data {
         append(UInt8((value >> 24) & 0xFF))
     }
 
+    mutating func etAppendLE64(_ value: UInt64) {
+        for shift in stride(from: 0, through: 56, by: 8) {
+            append(UInt8((value >> UInt64(shift)) & 0xFF))
+        }
+    }
+
     func etReadLE32(at offset: Int) -> UInt32 {
         let index = startIndex + offset
         return UInt32(self[index])

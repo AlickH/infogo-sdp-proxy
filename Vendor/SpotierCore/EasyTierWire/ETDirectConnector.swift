@@ -144,6 +144,26 @@ enum ETDirectConnector {
                 ) {
                     return true
                 }
+            case "wg":
+                var hosts: [String] = []
+                if host == "0.0.0.0" || host == "::" {
+                    if let publicHost { hosts.append(publicHost) }
+                    hosts.append(contentsOf: interfaceHosts)
+                } else {
+                    hosts.append(host)
+                }
+                var seenWG = Set<String>()
+                hosts = hosts.filter { seenWG.insert($0).inserted }
+                for candidate in hosts {
+                    if await connectWGLink(
+                        engine: engine,
+                        peerID: peerID,
+                        host: candidate,
+                        port: UInt16(port)
+                    ) {
+                        return true
+                    }
+                }
             default:
                 engine.log("P2P：暂不支持 \(listener) 的直连")
             }
@@ -257,6 +277,47 @@ enum ETDirectConnector {
             return true
         } catch {
             engine.log("P2P：TCP 直连 tcp://\(host):\(port) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func connectWGLink(
+        engine: ETWireEngine,
+        peerID: UInt32,
+        host: String,
+        port: UInt16
+    ) async -> Bool {
+        do {
+            let link = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<ETPeerLink, Error>) in
+                DispatchQueue.global().async {
+                    do {
+                        let tunnel = try ETWGTunnel.connect(
+                            host: host,
+                            port: port,
+                            networkName: engine.networkName,
+                            networkSecret: engine.networkSecret,
+                            log: { engine.log($0) }
+                        )
+                        continuation.resume(returning: try ETPeerLink.connect(
+                            engine: engine,
+                            tunnel: tunnel,
+                            remoteDescription: tunnel.remoteDescription
+                        ))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            engine.addDirectLink(link)
+            engine.log("P2P：wg 直连成功 peer=\(peerID) via wg://\(host):\(port)")
+            return true
+        } catch {
+            engine.log("P2P：wg 直连 wg://\(host):\(port) 失败：\(error.localizedDescription)")
             return false
         }
     }

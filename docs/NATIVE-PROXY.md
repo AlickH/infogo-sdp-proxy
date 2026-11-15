@@ -482,11 +482,13 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **子网代理 / 出口节点使用路径**：`advertised-routes` 随路由通告传播，
     命中后发给提供者；未命中且不在本网段的流量按 `exit-nodes` 走出口节点
     （数据帧带 exit 标记，对端必须 `enable-exit-node` 才接收）。
-  - **传输**：TCP / UDP / WebSocket（ws、wss）/ QUIC 四类链路已实现并可混用，
-    发送按「该地址从哪条链路收到过」回包，未知地址按 scheme 建链。QUIC 官方是
-    `quinn-plaintext`（非 TLS QUIC），本项目用 SwiftQUIC 的 plaintext 模式对齐。
-    **WireGuard（`wg://`）**：官方 EasyTier 已支持（WireGuard listener / VPN
-    portal，默认端口 11013），本项目的 `et-wg` 是独立实现、进行中。
+  - **传输**：TCP / UDP / WebSocket（ws、wss）/ QUIC / WireGuard（`wg://`）
+    五类链路已实现并可混用，发送按「该地址从哪条链路收到过」回包，未知地址按
+    scheme 建链。QUIC 官方是 `quinn-plaintext`（非 TLS QUIC），本项目用
+    SwiftQUIC 的 plaintext 模式对齐。WireGuard 实现的是官方
+    `tunnel/wireguard.rs` 的内部模式（Noise IK + 假 IPv4 头 + ZCPacket），
+    已用官方 2.6.4 双向验证；官方的 WireGuard VPN portal（`--vpn-portal`，
+    外部 WireGuard 客户端模式）未实现。
     **faketcp**：官方 transport，按平台用 BPF（Linux/macOS）/ WinDivert，本项目未实现。
     **KCP**：不是 peer transport，官方用 `--enable-kcp-proxy` 把虚拟网内 TCP 流
     代理成 KCP（对端不支持时回退 TCP）；`--disable-kcp-input` 是禁止其他节点经

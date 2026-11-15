@@ -39,13 +39,13 @@ private func etUDPHeader(connID: UInt32, type: ETUDPPacketType, length: UInt16) 
     return data
 }
 
-private func etUDPSocketAddressLength(_ storage: sockaddr_storage) -> socklen_t {
+func etUDPSocketAddressLength(_ storage: sockaddr_storage) -> socklen_t {
     storage.ss_family == AF_INET6
         ? socklen_t(MemoryLayout<sockaddr_in6>.size)
         : socklen_t(MemoryLayout<sockaddr_in>.size)
 }
 
-private func etUDPSocketAddressString(_ storage: sockaddr_storage) -> String {
+func etUDPSocketAddressString(_ storage: sockaddr_storage) -> String {
     var address = storage
     var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
     var service = [CChar](repeating: 0, count: Int(NI_MAXSERV))
@@ -66,7 +66,7 @@ private func etUDPSocketAddressString(_ storage: sockaddr_storage) -> String {
     return hostText.contains(":") ? "[\(hostText)]:\(serviceText)" : "\(hostText):\(serviceText)"
 }
 
-private func etUDPSend(
+func etUDPSend(
     descriptor: Int32,
     data: Data,
     address: sockaddr_storage
@@ -81,7 +81,7 @@ private func etUDPSend(
     return sent == data.count
 }
 
-private func etUDPResolve(host: String, port: UInt16, passive: Bool) throws -> sockaddr_storage {
+func etUDPResolve(host: String, port: UInt16, passive: Bool) throws -> sockaddr_storage {
     var hints = addrinfo()
     hints.ai_family = AF_UNSPEC
     hints.ai_socktype = SOCK_DGRAM
@@ -111,7 +111,7 @@ private func etUDPResolve(host: String, port: UInt16, passive: Bool) throws -> s
     return storage
 }
 
-private func etUDPOpenSocket(address: sockaddr_storage) throws -> Int32 {
+func etUDPOpenSocket(address: sockaddr_storage) throws -> Int32 {
     let descriptor = socket(Int32(address.ss_family), SOCK_DGRAM, IPPROTO_UDP)
     guard descriptor >= 0 else {
         throw ETWireError.socketFailure("创建 UDP socket 失败：\(String(cString: strerror(errno)))")
@@ -128,7 +128,7 @@ private func etUDPOpenSocket(address: sockaddr_storage) throws -> Int32 {
 
 /// 阻塞队列：TCP 的 readPacket 直接阻塞在 socket 上，UDP 需要按 conn_id 从
 /// 共享 socket 解复用后交给各自连接，因此用队列模拟“按连接读”。
-private final class ETUDPPacketQueue {
+final class ETUDPPacketQueue {
     private let condition = NSCondition()
     private var items: [Data] = []
     private var closed = false

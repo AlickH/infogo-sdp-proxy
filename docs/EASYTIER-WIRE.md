@@ -15,6 +15,8 @@
 | UDP 隧道帧 | 8 字节 header（`conn_id u32 LE, msg_type u8, padding u8, len u16 LE`）+ ZCPacket；`Syn`/`Sack` 建连，`Data` 承载；单包上限 2000 | `ETUDPSocket` / `ETUDPListener` |
 | WebSocket 隧道帧 | `tunnel/websocket.rs`：HTTP/1.1 Upgrade，之后每条**二进制消息承载整个 ZCPacket**（16 字节 peer header + payload，无 4 字节长度前缀）；`wss://` 用 rustls，服务端每次启动生成自签 localhost 证书，客户端跳过证书校验 | `ETWebSocketTunnel`、`ETWebSocketListener`；`wss://` 的 TLS 在 `ETTLSStream`（Network.framework，现场生成自签 P-256 证书，SNI 固定 `localhost`） |
 | QUIC 隧道帧 | `tunnel/quic.rs`：`quinn-plaintext 0.3.0`（不是 TLS QUIC），一条双向流上复用 TCP 的 4 字节小端长度帧；无 ALPN，CRYPTO 里是裸 transport parameters，载荷不加密、包尾 8 字节 SeaHash tag、无头保护 | `ETQUICTunnel`、`ETQUICListener`，底层是 `SwiftQUICConnection(plaintext: true)` / `QUICPlaintextServer`（见 `docs/SWIFT-QUIC.md`） |
+| WireGuard 隧道帧 | `tunnel/wireguard.rs` 的内部模式（`WgType::InternalUse`）：WireGuard 数据报里是 **20 字节假 IPv4 头 + 完整 ZCPacket**；IPv4 头的 `total_len` 等于实际 buffer 长度（legacy AES-GCM 的 28 字节 AEAD 尾也计入），TTL=64、proto=0、地址全 0；接收侧按 IPv4 总长度截断再剥 20 字节 | `ETWGTunnel` 的 `wrapIPPacket` / `unwrapIPPacket` |
+| `wg://` 握手与数据面 | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`（boringtun-easytier 0.6.1）：双方静态密钥都来自 `generate_digest_from_str(network_name, network_secret)`，因此 my/peer 密钥是同一对；psk 为空（全 0）；initiation/response 148/92 字节，`mac1` 是 keyed BLAKE2s-128，`mac2` 全 0；transport `type=4`、`receiver index u32 LE \| counter u64 LE \| ChaCha20-Poly1305`，nonce=`0u32 \| counter u64 LE` | `ETBLAKE2s`（RFC 7693 + HMAC）、`ETWGHandshake`、`ETWGSession`（`ETWireGuard.swift`） |
 | ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
 | 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
 | 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
@@ -62,6 +64,9 @@ Vendor/SpotierCore/EasyTierWire/
   ETTCPSocket.swift          TCP 连接/监听、帧读写（2000 字节上限）
   ETWebSocket.swift          ws/wss：HTTP Upgrade + RFC 6455 二进制帧承载 ZCPacket
   ETQUICTransport.swift      quic://：SwiftQUIC plaintext QUIC + 4 字节 LE 帧
+  ETWireGuard.swift           wg:// 的 Noise IK 握手、transport AEAD、重放窗口与计时器
+  ETBLAKE2s.swift            BLAKE2s-256 / HMAC-BLAKE2s / keyed BLAKE2s-128（WireGuard mac1）
+  ETWGTunnel.swift           wg:// 监听器/拨号，假 IPv4 头，按远端地址解复用隧道
   ETTLSStream.swift          wss 的 TLS 字节流（Network.framework）+ 自签证书身份
   ETUDPSocket.swift          UDP 连接/监听、Syn/Sack 建连、按 conn_id 解复用
   ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
@@ -153,6 +158,26 @@ ICMP/UDP:9999 通；再让 Swift 监听 `quic://0.0.0.0:23025`、官方用
 `-p quic://127.0.0.1:23025` 接入，断言官方日志 `tunnel_type: "quic"` 且经官方
 子网代理的 UDP 服务可用。
 
+WireGuard 传输用另一个脚本验证（三个场景）：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-wg-interop.sh
+```
+
+脚本跑三个场景：
+
+1. 官方 `-l wg://127.0.0.1:21270` 监听、两个 Swift 节点以 `wg://` 接入
+   （都不监听），断言官方 `easytier-cli peer` 的 tunnel 列是 `wg`、A 的
+   ICMP 与 UDP:9999 服务往返正常。
+2. Swift 监听 `wg://0.0.0.0:23020`、官方用
+   `--no-listener -p wg://127.0.0.1:23020` 接入，断言官方日志
+   `tunnel_type: "wg"` 且 Swift 侧经官方子网代理的 UDP 服务可用。
+3. 官方只监听 TCP 作 relay，Swift B 监听 `wg://0.0.0.0:23030`，A 只连
+   relay；断言 A 通过 `DirectConnectorRpc` 拿到 B 的
+   `wg://0.0.0.0:23030`、展开为实际地址后建立直连，日志为
+   `P2P：wg 直连成功 peer=... via wg://...` 与
+   `已切到直连（cost=1，后续数据不再经 relay）`。
+
 secure mode 的 relay 数据面（两个 Swift 节点都不监听、强制经官方节点中继）
 用另一个脚本验证：
 
@@ -234,6 +259,19 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   Swift 监听 `quic://0.0.0.0:23025`、官方 `-p quic://127.0.0.1:23025`
   接入时，官方日志 `tunnel_type: "quic"`，Swift 侧 `链路建立 ... (inbound)`，
   经官方子网代理的 UDP 回包 `udpReplies=2`；服务端 Handshake 包零重传。
+- **WireGuard 已实测**（`run-easytier-wire-wg-interop.sh`，2026-11-16，官方
+  2.6.4-8428a89d）：官方 `-l wg://127.0.0.1:21270` 时两个 Swift 节点以
+  `wg://` 接入，`easytier-cli peer` 的 tunnel 列两行都是 `wg`，官方日志每条
+  `PeerConnInfo` 的 `tunnel_type: "wg"`；A 的
+  `results: sent=8 replies=7 udpReplies=4`，官方 `route` 对两个 Swift 节点
+  显示 `DIRECT`。反过来 Swift 监听 `wg://0.0.0.0:23020`、官方
+  `--no-listener -p wg://127.0.0.1:23020` 接入时，Swift 侧
+  `链路建立 peer=... wg://...` 并收到经官方子网代理的 UDP 回包
+  （`udpReplies=2`）。另测了官方只监听 TCP、Swift B 监听 `wg://` 的 P2P
+  场景（脚本第三个场景）：A 通过 `DirectConnectorRpc` 拿到 B 的
+  `wg://0.0.0.0:23030`，展开为 `wg://127.0.0.1:23030` 后建立直连并打印
+  `P2P：wg 直连成功 ... 已切到直连`，后续 ICMP/UDP 不再经官方 relay。
+
 - **P2P 直连与 UDP 打洞已实测**（`run-easytier-wire-p2p-interop.sh`，
   2026-11-15，官方 2.6.4-8428a89d）：
   - DirectConnector 场景（双方监听 `udp://`）：官方 `route` 对两个 Swift 节点
@@ -270,7 +308,7 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 | `udp://` | ✅ | ✅ | 已与官方互通（Syn/Sack 建连、按 conn_id 解复用） |
 | `ws://` / `wss://` | ✅ | ✅ | 已与官方互通；wss 用 Network.framework TLS，服务端现场自签 P-256 证书（与官方 rustls + rcgen 行为一致） |
 | `quic://` | ✅ | ✅ | 官方用 `quinn-plaintext`，不是 TLS QUIC；本项目用 SwiftQUIC 的 plaintext 模式对齐（见下） |
-| `wg://` | 🚧 `et-wg` 进行中 | ✅ | **官方 EasyTier 已支持 WG**：它是 WireGuard listener / VPN portal（默认端口 11013）。本项目的 `et-wg` 是独立的 WireGuard 兼容传输实现，两者分开标注，避免误读成「EasyTier 不支持 WG」 |
+| `wg://` | ✅ | ✅ | 已与官方 v2.6.4 双向互通（`run-easytier-wire-wg-interop.sh`）：官方监听 + Swift 接入、Swift 监听 + 官方 `-p`、以及 P2P 直连都验证过。实现的是官方 `tunnel/wireguard.rs` 的内部模式（Noise IK + 假 IPv4 头 + ZCPacket）；官方的 WireGuard **VPN portal**（`--vpn-portal`，外部客户端模式）没有实现 |
 | `faketcp` | ❌ 未实现 | ✅ 官方 transport | 官方按平台提供 BPF（Linux / macOS）与 WinDivert（Windows）后端；依赖原始套接字/BPF 权限，跨平台兼容性与实际可用性需按版本与系统验证，macOS 存在已报告的 faketcp 连接问题。本项目未实现，配置里遇到时明确报错 |
 | KCP | — | ❌ 非 transport | 官方通过 `--enable-kcp-proxy` 把虚拟网内的 **TCP 流**代理成 KCP，以改善高丢包 UDP 网络下的 TCP 表现；对端不支持时回退 TCP。它不是 `tcp://`/`udp://` 那样的 peer/listener URL transport，因此本项目不把它列为待实现 transport。`--disable-kcp-input` 是禁止其他节点经 KCP proxy 向本节点发送 TCP 流，不是禁用本节点发起 |
 - **QUIC 传输已实现**（`quic://`，`ETQUICTransport.swift` + SwiftQUIC
