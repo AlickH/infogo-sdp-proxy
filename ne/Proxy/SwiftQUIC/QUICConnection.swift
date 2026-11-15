@@ -1903,9 +1903,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let contiguous = stream.acked.nextMissing(from: stream.sendBaseOffset)
         guard contiguous > stream.sendBaseOffset else { return }
         let drop = Int(contiguous - stream.sendBaseOffset)
-        guard drop <= stream.sendData.count else { return }
-        stream.sendData.removeFirst(drop)
+        guard drop <= stream.sendData.count - stream.sendDataStart else { return }
+        stream.sendDataStart += drop
         stream.sendBaseOffset = contiguous
+        // 已确认前缀只推进游标，不立刻搬运。`removeFirst` 每次 ACK 都要把
+        // 整个未确认缓冲向前搬一遍（8 MiB 流上≈每包搬数 MB），实测占
+        // 处理 ACK 的绝大部分 CPU。攒到 64 KB 且超过剩余缓冲一半时再一次性
+        // 压缩，均摊到每个字节仍是 O(1)，内存上界不变。
+        guard stream.sendDataStart >= 64 * 1024,
+              stream.sendDataStart * 2 >= stream.sendData.count else { return }
+        stream.sendData.removeFirst(stream.sendDataStart)
+        stream.sendDataStart = 0
     }
 
     private func peerMaxStreamDataForLocalStream(unidirectional: Bool) -> UInt64 {
@@ -2423,8 +2431,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let available = stream.sendEndOffset - stream.sentOffset
             let count = Int(min(allowed, available))
             let offset = stream.sentOffset
-            let index = Int(offset - stream.sendBaseOffset)
-            guard index >= 0, index + count <= stream.sendData.count else { continue }
+            let relative = Int(offset - stream.sendBaseOffset)
+            let index = stream.sendDataStart + relative
+            guard relative >= 0, index + count <= stream.sendData.count else { continue }
             let data = Array(stream.sendData[index..<index + count])
             stream.sentOffset += UInt64(count)
             var fin = false
@@ -2461,9 +2470,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             } else {
                 stream.retransmit[0] = cursor..<end
             }
-            let index = Int(start - stream.sendBaseOffset)
+            let relative = Int(start - stream.sendBaseOffset)
+            let index = stream.sendDataStart + relative
             let count = Int(cursor - start)
-            guard index >= 0, index + count <= stream.sendData.count else { continue }
+            guard relative >= 0, index + count <= stream.sendData.count else { continue }
             var fin = false
             if stream.finQueued && cursor == stream.sendEndOffset && !stream.finSent {
                 stream.finSent = true
@@ -2960,9 +2970,12 @@ final class QUICStreamState: @unchecked Sendable {
 
     let id: UInt64
     var sendData: [UInt8] = []
+    /// sendData 中第一个仍然有效的字节下标。已确认前缀只推进它，不搬运内存。
+    var sendDataStart: Int = 0
+    /// sendData[sendDataStart] 对应的流偏移。
     var sendBaseOffset: UInt64 = 0
     var sentOffset: UInt64 = 0
-    var sendEndOffset: UInt64 { sendBaseOffset + UInt64(sendData.count) }
+    var sendEndOffset: UInt64 { sendBaseOffset + UInt64(sendData.count - sendDataStart) }
     var acked = QUICRangeSet()
     var retransmit: [Range<UInt64>] = []
     var finQueued = false
