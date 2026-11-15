@@ -22,13 +22,10 @@ final class ETPeerLink: @unchecked Sendable {
     private let secureSession: ETSecureSession?
     private weak var engine: ETWireEngine?
     private let sendLock = NSLock()
-    private let pendingLock = NSLock()
-    private var pendingRPC: [Int64: (Result<Data, Error>) -> Void] = [:]
 
     private(set) var closed = false
     private var readStarted = false
 
-    private var transactionID: Int64 = Int64.random(in: 1..<Int64.max)
     var latencyMicroseconds: Int = 0
     var rxBytes = 0
     var txBytes = 0
@@ -391,102 +388,30 @@ final class ETPeerLink: @unchecked Sendable {
 
     // MARK: - RPC
 
-    func rpcCall(
-        descriptor: ETProto.RpcDescriptor,
-        request: Data,
-        timeout: TimeInterval = 5,
-        completion: @escaping (Result<Data, Error>) -> Void
-    ) {
-        transactionID &+= 1
-        let tid = transactionID
-        let body = ETProto.RpcRequest(request: request, timeoutMilliseconds: Int32(timeout * 1000)).encode()
-        let packet = ETProto.RpcPacket(
-            from: engine?.localPeerID ?? 0,
-            to: remotePeerID,
-            transactionID: tid,
-            descriptor: descriptor,
-            body: body,
-            isRequest: true,
-            totalPieces: 0,
-            pieceIndex: 0,
-            compressionAlgo: ETProto.compressionNone,
-            acceptedCompression: ETProto.compressionNone
-        )
-        pendingLock.lock()
-        pendingRPC[tid] = completion
-        pendingLock.unlock()
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
-            guard let self else { return }
-            self.pendingLock.lock()
-            let pending = self.pendingRPC.removeValue(forKey: tid)
-            self.pendingLock.unlock()
-            pending?(.failure(ETWireError.timeout))
-        }
-        do {
-            try sendRPC(packet)
-        } catch {
-            pendingLock.lock()
-            pendingRPC.removeValue(forKey: tid)
-            pendingLock.unlock()
-            completion(.failure(error))
-        }
-    }
-
-    private func handleRPCResponse(_ payload: Data) {
-        guard let rpc = try? ETProto.RpcPacket.decode(payload) else { return }
-        pendingLock.lock()
-        let completion = pendingRPC.removeValue(forKey: rpc.transactionID)
-        pendingLock.unlock()
-        guard let completion else { return }
-        guard let response = try? ETProto.RpcResponse.decode(rpc.body) else {
-            completion(.failure(ETWireError.malformedPacket("RPC 响应格式错误")))
-            return
-        }
-        if let description = response.errorDescription {
-            engine?.log("RPC 错误 tid=\(rpc.transactionID) \(description)")
-        }
-        completion(.success(response.response))
-    }
-
+    /// 把这条链路上收到的 RPC 请求交给引擎统一分发。请求的 `from` 用
+    /// RpcPacket 里的源 peer id（经 relay 转发时不是这条链路的对端），
+    /// 响应也由引擎按路由发回，所以链路层不再保存任何 RPC 状态。
     private func handleRPCRequest(_ payload: Data) {
         guard let rpc = try? ETProto.RpcPacket.decode(payload),
               let descriptor = rpc.descriptor,
               let engine else { return }
         guard let request = try? ETProto.RpcRequest.decode(rpc.body) else { return }
         engine.handleRPCRequest(
-            from: remotePeerID,
+            from: rpc.from,
             transactionID: rpc.transactionID,
             descriptor: descriptor,
             request: request.request
-        ) { [weak self] response in
-            guard let self else { return }
-            let packet = ETProto.RpcPacket(
-                from: engine.localPeerID,
-                to: self.remotePeerID,
-                transactionID: rpc.transactionID,
-                descriptor: descriptor,
-                body: ETProto.RpcResponse(response: response).encode(),
-                isRequest: false,
-                totalPieces: 0,
-                pieceIndex: 0,
-                compressionAlgo: ETProto.compressionNone,
-                acceptedCompression: ETProto.compressionNone
-            )
-            try? self.sendRPCResponse(packet)
-        }
+        )
+    }
+
+    private func handleRPCResponse(_ payload: Data) {
+        engine?.handleRPCResponse(payload)
     }
 
     func close() {
         guard !closed else { return }
         closed = true
         tunnel.close()
-        pendingLock.lock()
-        let pending = pendingRPC
-        pendingRPC.removeAll()
-        pendingLock.unlock()
-        for (_, completion) in pending {
-            completion(.failure(ETWireError.connectionClosed))
-        }
     }
 }
 

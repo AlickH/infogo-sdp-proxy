@@ -12,6 +12,33 @@ final class ETTCPSocket: @unchecked Sendable {
     private let writeLock = NSLock()
     private var closed = false
 
+    /// 监听端口 0 时真实绑定的端口，GetIpList 要交换它。
+    var localPort: UInt16 {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let status = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(descriptor, $0, &length)
+            }
+        }
+        guard status == 0 else { return 0 }
+        if address.ss_family == AF_INET {
+            return withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin_port)
+                }
+            }
+        }
+        if address.ss_family == AF_INET6 {
+            return withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin6_port)
+                }
+            }
+        }
+        return 0
+    }
+
     init(descriptor: Int32) {
         self.descriptor = descriptor
         var noSigPipe: Int32 = 1

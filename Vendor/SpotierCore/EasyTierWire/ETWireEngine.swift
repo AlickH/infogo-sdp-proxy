@@ -9,10 +9,13 @@ import Foundation
 ///   - 网络级 AES-GCM 数据面
 ///   - OSPF 式路由同步（`OspfRouteRpc/SyncRouteInfo` + `RpcPacket`）
 ///   - 数据包按最终 `to_peer_id` 寻址，中间节点按路由表转发（中继）
+///   - P2P：STUN 探测 NAT 类型 → `DirectConnectorRpc` 交换候选地址直连，
+///     失败再走 `UdpHolePunchRpc` 打洞；成功后 OSPF cost 置 1，数据切到直连
+///   - `PeerCenterRpc` 上报/拉取直连 peer 延迟（官方 v2.6.4 的 peer center
+///     只交换延迟，不交换地址）
 ///
-/// 未实现：secure mode（Noise_XX）、UDP/WS/QUIC 传输、NAT 打洞、子网代理的
-/// 内核 NAT、出口节点、PeerCenter。TCP 直连 + 经官方节点中继已经可以完成
-/// 加入网络 / 路由 / ICMP / 访问网内服务。
+/// 未实现：WS/KCP/QUIC/WireGuard 传输、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、
+/// 子网代理的内核 NAT、出口节点。
 final class ETWireEngine: @unchecked Sendable {
     enum Status: Equatable {
         case stopped
@@ -31,6 +34,7 @@ final class ETWireEngine: @unchecked Sendable {
         var peerRouteID: UInt64
         var cost: UInt32
         var agentVersion: String
+        var udpNATType: UInt32
         var lastSeen: Date
     }
 
@@ -89,6 +93,29 @@ final class ETWireEngine: @unchecked Sendable {
     private var lastError: String?
     private var startedAt = Date()
 
+    // RPC：所有服务共用一套 transaction 表，响应可能从任意一条链路回来
+    // （经 relay 转发的请求尤其如此）。
+    private let rpcLock = NSLock()
+    private var pendingRPC: [Int64: (Result<Data, Error>) -> Void] = [:]
+    private var rpcTransactionID: Int64 = Int64.random(in: 1..<Int64.max)
+
+    /// 本机 UDP NAT 探测结果（异步更新；为空表示尚未探测 / 未配置 STUN）。
+    private(set) var natInfo: NATDetectionResult?
+    private var natTask: Task<Void, Never>?
+    /// 实际在跑的监听 URL（端口 0 会被替换成真实端口），供 GetIpList 交换。
+    private(set) var runningListenerURLs: [String] = []
+
+    private(set) var holePunchServer: ETUDPHolePunchServer?
+    private(set) var peerCenter: ETPeerCenter?
+
+    private struct P2PState {
+        var nextAttempt = Date()
+        var backoffIndex = 0
+        var inFlight = false
+        var lastError = ""
+    }
+    private var p2pStates: [UInt32: P2PState] = [:]
+
     init(deviceSeed: Data) {
         var hasher = SHA256()
         hasher.update(data: deviceSeed)
@@ -141,11 +168,18 @@ final class ETWireEngine: @unchecked Sendable {
         startedAt = Date()
         events.removeAll()
         lastError = nil
+        p2pStates.removeAll()
+        natInfo = nil
+        withStateLock { runningListenerURLs.removeAll() }
         resetRoutesForStart()
 
         seedSelfRoute()
         status = .running
         startListeners(configuration.listeners)
+        holePunchServer = ETUDPHolePunchServer(engine: self)
+        peerCenter = ETPeerCenter(engine: self)
+        peerCenter?.start()
+        startNATDetection()
         startDialTimer()
         startTickTimer()
 
@@ -172,6 +206,12 @@ final class ETWireEngine: @unchecked Sendable {
         tickTimer = nil
         dialTimer?.cancel()
         dialTimer = nil
+        natTask?.cancel()
+        natTask = nil
+        holePunchServer?.stop()
+        holePunchServer = nil
+        peerCenter?.stop()
+        peerCenter = nil
         stateLock.lock()
         defer { stateLock.unlock() }
         let currentLinks = Array(links.values)
@@ -342,17 +382,28 @@ final class ETWireEngine: @unchecked Sendable {
             directPeers.remove(link.remotePeerID)
             announcedPeers[link.remotePeerID] = nil
         }
+        p2pStates[link.remotePeerID] = nil
         stateLock.unlock()
         log("链路断开 peer=\(link.remotePeerID)")
         routesChanged?()
     }
 
-    private func addLink(_ link: ETPeerLink) {
+    func addLink(_ link: ETPeerLink) {
         stateLock.lock()
+        if let existing = links[link.remotePeerID], !existing.closed {
+            // 双方同时发起直连时会各建一条；保留已建立的那条，避免链路抖动。
+            stateLock.unlock()
+            link.close()
+            log("已有到 peer=\(link.remotePeerID) 的链路，忽略重复的 \(link.remoteDescription)")
+            return
+        }
         let previous = links[link.remotePeerID]
         links[link.remotePeerID] = link
         directPeers.insert(link.remotePeerID)
-        if routes[link.remotePeerID] == nil {
+        p2pStates[link.remotePeerID] = nil
+        if routes[link.remotePeerID] != nil {
+            routes[link.remotePeerID]?.cost = 1
+        } else {
             routes[link.remotePeerID] = RouteInfo(
                 peerID: link.remotePeerID,
                 instanceID: .zero,
@@ -364,6 +415,7 @@ final class ETWireEngine: @unchecked Sendable {
                 peerRouteID: 0,
                 cost: 1,
                 agentVersion: "",
+                udpNATType: 0,
                 lastSeen: Date()
             )
         }
@@ -373,32 +425,168 @@ final class ETWireEngine: @unchecked Sendable {
         routesChanged?()
         // 立即同步一次路由，让对端尽快知道我们。
         sendSync(to: link, force: true)
+        // 新链路建立后，路由信息里该 peer 的 cost 要立刻变成直连的 1。
+        sendSyncToAll(force: true, excluding: link.remotePeerID)
     }
 
     func handleRPCRequest(
         from peerID: UInt32,
         transactionID: Int64,
         descriptor: ETProto.RpcDescriptor,
-        request: Data,
-        completion: @escaping (Data) -> Void
+        request: Data
     ) {
-        guard descriptor.domain == networkName,
-              descriptor.protoName == "OspfRouteRpc",
-              descriptor.serviceName == "OspfRouteRpc",
-              descriptor.methodIndex == 1 else {
-            // PeerCenter 等可选服务不响应；对端会超时但不影响路由。
+        let respond: (Data, ETProto.RPCError?) -> Void = { [weak self] response, error in
+            self?.sendRPCResponse(
+                to: peerID,
+                transactionID: transactionID,
+                descriptor: descriptor,
+                response: response,
+                error: error?.encode()
+            )
+        }
+        guard descriptor.domain == networkName else {
+            respond(Data(), .invalidService(descriptor.serviceName))
             return
         }
+        switch (descriptor.protoName, descriptor.methodIndex) {
+        case ("OspfRouteRpc", 1):
+            handleSyncRouteRequest(from: peerID, request: request, respond: respond)
+        case ("DirectConnectorRpc", 1):
+            respond(ETDirectConnector.ipList(engine: self).encode(), nil)
+        case ("DirectConnectorRpc", 2):
+            guard let req = try? ETProto.SendUdpHolePunchPacketRequest.decode(request) else {
+                respond(Data(), .execute("SendUdpHolePunchPacketRequest 解析失败"))
+                return
+            }
+            do {
+                try ETDirectConnector.sendUdpHolePunchPacket(engine: self, request: req)
+                respond(Data(), nil)
+            } catch {
+                respond(Data(), .execute(error.localizedDescription))
+            }
+        case ("UdpHolePunchRpc", 1):
+            guard let server = holePunchServer else {
+                respond(Data(), .execute("UDP 打洞服务未启动"))
+                return
+            }
+            guard let req = try? ETProto.SelectPunchListenerRequest.decode(request) else {
+                respond(Data(), .execute("SelectPunchListenerRequest 解析失败"))
+                return
+            }
+            Task { [weak self] in
+                do {
+                    let response = try await server.selectPunchListener(
+                        forceNew: req.forceNew,
+                        preferPortMapping: req.preferPortMapping
+                    )
+                    self?.sendRPCResponse(
+                        to: peerID,
+                        transactionID: transactionID,
+                        descriptor: descriptor,
+                        response: response.encode(),
+                        error: nil
+                    )
+                } catch {
+                    self?.sendRPCResponse(
+                        to: peerID,
+                        transactionID: transactionID,
+                        descriptor: descriptor,
+                        response: Data(),
+                        error: ETProto.RPCError.execute(error.localizedDescription).encode()
+                    )
+                }
+            }
+        case ("UdpHolePunchRpc", 2):
+            guard let server = holePunchServer,
+                  let req = try? ETProto.SendPunchPacketConeRequest.decode(request) else {
+                respond(Data(), .execute("SendPunchPacketCone 请求无效"))
+                return
+            }
+            Task {
+                do {
+                    try await server.sendPunchPacketCone(req)
+                    respond(Data(), nil)
+                } catch {
+                    respond(Data(), .execute(error.localizedDescription))
+                }
+            }
+        case ("UdpHolePunchRpc", 3):
+            guard let server = holePunchServer,
+                  let req = try? ETProto.SendPunchPacketHardSymRequest.decode(request) else {
+                respond(Data(), .execute("SendPunchPacketHardSym 请求无效"))
+                return
+            }
+            Task {
+                do {
+                    let response = try await server.sendPunchPacketHardSym(req)
+                    respond(response.encode(), nil)
+                } catch {
+                    respond(Data(), .execute(error.localizedDescription))
+                }
+            }
+        case ("UdpHolePunchRpc", 4):
+            guard let server = holePunchServer,
+                  let req = try? ETProto.SendPunchPacketEasySymRequest.decode(request) else {
+                respond(Data(), .execute("SendPunchPacketEasySym 请求无效"))
+                return
+            }
+            Task {
+                do {
+                    try await server.sendPunchPacketEasySym(req)
+                    respond(Data(), nil)
+                } catch {
+                    respond(Data(), .execute(error.localizedDescription))
+                }
+            }
+        case ("UdpHolePunchRpc", 5):
+            guard let server = holePunchServer,
+                  let req = try? ETProto.SendPunchPacketBothEasySymRequest.decode(request) else {
+                respond(Data(), .execute("SendPunchPacketBothEasySym 请求无效"))
+                return
+            }
+            Task {
+                do {
+                    let response = try await server.sendPunchPacketBothEasySym(req)
+                    respond(response.encode(), nil)
+                } catch {
+                    respond(Data(), .execute(error.localizedDescription))
+                }
+            }
+        case ("PeerCenterRpc", 1):
+            guard let center = peerCenter,
+                  let req = try? ETProto.ReportPeersRequest.decode(request) else {
+                respond(Data(), .invalidService(descriptor.serviceName))
+                return
+            }
+            center.handleReportPeers(req)
+            respond(Data(), nil)
+        case ("PeerCenterRpc", 2):
+            guard let center = peerCenter,
+                  let req = try? ETProto.GetGlobalPeerMapRequest.decode(request) else {
+                respond(Data(), .invalidService(descriptor.serviceName))
+                return
+            }
+            respond(center.handleGetGlobalPeerMap(req).encode(), nil)
+        default:
+            // 官方对 InvalidService 会 blacklist 1 小时；明确回错误比超时更好。
+            respond(Data(), .invalidService(descriptor.serviceName))
+        }
+    }
+
+    private func handleSyncRouteRequest(
+        from peerID: UInt32,
+        request: Data,
+        respond: (Data, ETProto.RPCError?) -> Void
+    ) {
         var changed = false
         do {
             let syncRequest = try ETProto.SyncRouteRequest.decode(request)
             changed = applyPeerInfos(syncRequest.peerInfos, from: peerID)
-            if syncRequest.isInitiator, let link = links[peerID] {
+            if syncRequest.isInitiator, links[peerID] != nil {
                 stateLock.lock()
                 announcedPeers[peerID, default: []].formUnion(peerIDSet(syncRequest.peerInfos))
                 announcedPeers[peerID, default: []].insert(syncRequest.myPeerID)
                 stateLock.unlock()
-                _ = link
             }
         } catch {
             log("SyncRouteInfo 解析失败：\(error.localizedDescription) len=\(request.count)")
@@ -407,10 +595,111 @@ final class ETWireEngine: @unchecked Sendable {
             isInitiator: false,
             sessionID: sessionID
         ).encode()
-        completion(response)
+        respond(response, nil)
         if changed {
             sendSyncToAll(force: false, excluding: peerID)
         }
+    }
+
+    // MARK: - RPC 调用
+
+    /// 向任意 peer 发 RPC：直连就用直连链路，否则交给下一跳（relay）转发。
+    /// 响应按 transaction id 在引擎层收口，因此路由切换不影响进行中的调用。
+    func rpcCall(
+        to peerID: UInt32,
+        descriptor: ETProto.RpcDescriptor,
+        request: Data,
+        timeout: TimeInterval = 5,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) {
+        guard peerID != localPeerID else {
+            completion(.failure(ETWireError.socketFailure("不能向自己发 RPC")))
+            return
+        }
+        guard let link = nextHopLink(for: peerID) else {
+            completion(.failure(ETWireError.socketFailure("没有到 peer \(peerID) 的链路")))
+            return
+        }
+        rpcLock.lock()
+        rpcTransactionID &+= 1
+        let tid = rpcTransactionID
+        pendingRPC[tid] = completion
+        rpcLock.unlock()
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self else { return }
+            self.rpcLock.lock()
+            let pending = self.pendingRPC.removeValue(forKey: tid)
+            self.rpcLock.unlock()
+            pending?(.failure(ETWireError.timeout))
+        }
+        let body = ETProto.RpcRequest(
+            request: request,
+            timeoutMilliseconds: Int32(timeout * 1000)
+        ).encode()
+        let packet = ETProto.RpcPacket(
+            from: localPeerID,
+            to: peerID,
+            transactionID: tid,
+            descriptor: descriptor,
+            body: body,
+            isRequest: true,
+            totalPieces: 0,
+            pieceIndex: 0,
+            compressionAlgo: ETProto.compressionNone,
+            acceptedCompression: ETProto.compressionNone
+        )
+        do {
+            try link.sendRPC(packet)
+        } catch {
+            rpcLock.lock()
+            pendingRPC.removeValue(forKey: tid)
+            rpcLock.unlock()
+            completion(.failure(error))
+        }
+    }
+
+    private func sendRPCResponse(
+        to peerID: UInt32,
+        transactionID: Int64,
+        descriptor: ETProto.RpcDescriptor,
+        response: Data,
+        error: Data?
+    ) {
+        guard peerID != localPeerID else { return }
+        guard let link = nextHopLink(for: peerID) else {
+            log("RPC 响应无链路可达 peer=\(peerID)")
+            return
+        }
+        let packet = ETProto.RpcPacket(
+            from: localPeerID,
+            to: peerID,
+            transactionID: transactionID,
+            descriptor: descriptor,
+            body: ETProto.RpcResponse(response: response, error: error).encode(),
+            isRequest: false,
+            totalPieces: 0,
+            pieceIndex: 0,
+            compressionAlgo: ETProto.compressionNone,
+            acceptedCompression: ETProto.compressionNone
+        )
+        try? link.sendRPCResponse(packet)
+    }
+
+    func handleRPCResponse(_ payload: Data) {
+        guard let rpc = try? ETProto.RpcPacket.decode(payload) else { return }
+        rpcLock.lock()
+        let completion = pendingRPC.removeValue(forKey: rpc.transactionID)
+        rpcLock.unlock()
+        guard let completion else { return }
+        guard let response = try? ETProto.RpcResponse.decode(rpc.body) else {
+            completion(.failure(ETWireError.malformedPacket("RPC 响应格式错误")))
+            return
+        }
+        if let description = response.errorDescription {
+            completion(.failure(ETWireError.socketFailure("RPC 错误：\(description)")))
+            return
+        }
+        completion(.success(response.response))
     }
 
     private func applyPeerInfos(_ infos: [ETProto.RoutePeerInfo], from peerID: UInt32) -> Bool {
@@ -438,8 +727,11 @@ final class ETWireEngine: @unchecked Sendable {
                 hostname: info.hostname,
                 version: info.version,
                 peerRouteID: info.peerRouteID,
-                cost: info.cost,
+                // 已经有直连链路时，OSPF 的 cost 必须是直连的 1，
+                // 不能被 relay 通告的 cost 覆盖。
+                cost: directPeers.contains(info.peerID) ? 1 : info.cost,
                 agentVersion: info.easytierVersion,
+                udpNATType: info.udpNATType,
                 lastSeen: Date()
             )
             if existing != route {
@@ -480,6 +772,7 @@ final class ETWireEngine: @unchecked Sendable {
             peerRouteID: peerRouteID,
             cost: 0,
             agentVersion: "2.6.4-wire",
+            udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
             lastSeen: Date()
         )
         stateLock.lock()
@@ -495,7 +788,7 @@ final class ETWireEngine: @unchecked Sendable {
             ipv4: ETProto.IPv4Inet(address: localIPv4, networkLength: virtualIPv4NetworkLength),
             proxyCIDRs: advertisedRoutes,
             hostname: hostname,
-            udpNATType: 0,
+            udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
             version: selfRouteVersion,
             easytierVersion: "2.6.4-wire",
             featureFlag: 0,
@@ -538,7 +831,7 @@ final class ETWireEngine: @unchecked Sendable {
                 ipv4: peer.ipv4.map { ETProto.IPv4Inet(address: $0, networkLength: peer.networkLength) },
                 proxyCIDRs: peer.proxyCIDRs,
                 hostname: peer.hostname,
-                udpNATType: 0,
+                udpNATType: peer.udpNATType,
                 version: peer.version,
                 easytierVersion: peer.agentVersion,
                 featureFlag: 0,
@@ -554,7 +847,7 @@ final class ETWireEngine: @unchecked Sendable {
             connections: connBitmap()
         ).encode()
         let descriptor = ETProto.ospfDescriptor(networkName: networkName)
-        link.rpcCall(descriptor: descriptor, request: request, timeout: 4) { _ in }
+        rpcCall(to: link.remotePeerID, descriptor: descriptor, request: request, timeout: 4) { _ in }
     }
 
     private func sendSyncToAll(force: Bool, excluding: UInt32? = nil) {
@@ -652,7 +945,10 @@ final class ETWireEngine: @unchecked Sendable {
                     }
                     thread.name = "et-wire-accept-\(endpoint.port)"
                     thread.start()
-                    log("监听 tcp://\(endpoint.host):\(endpoint.port)")
+                    stateLock.lock()
+                    runningListenerURLs.append("tcp://\(endpoint.host):\(socket.localPort)")
+                    stateLock.unlock()
+                    log("监听 tcp://\(endpoint.host):\(socket.localPort)")
                 } catch {
                     log("监听 \(raw) 失败：\(error.localizedDescription)")
                 }
@@ -668,7 +964,10 @@ final class ETWireEngine: @unchecked Sendable {
                     }
                     thread.name = "et-udp-accept-\(endpoint.port)"
                     thread.start()
-                    log("监听 udp://\(endpoint.host):\(endpoint.port)")
+                    stateLock.lock()
+                    runningListenerURLs.append("udp://\(endpoint.host):\(listener.localPort)")
+                    stateLock.unlock()
+                    log("监听 udp://\(endpoint.host):\(listener.localPort)")
                 } catch {
                     log("监听 \(raw) 失败：\(error.localizedDescription)")
                 }
@@ -799,6 +1098,10 @@ final class ETWireEngine: @unchecked Sendable {
         for link in currentLinks {
             link.sendPing()
         }
+        if tickCount % 5 == 0 {
+            scheduleP2P()
+        }
+        peerCenter?.tick()
         // OSPF 同步：每 2 秒一次；路由变化时另有立即同步。
         if tickCount % 2 == 0 {
             // 定期 bump 自己的 route version，刷新对端的 last_update，
@@ -824,6 +1127,188 @@ final class ETWireEngine: @unchecked Sendable {
             routes.removeValue(forKey: route.peerID)
         }
         stateLock.unlock()
+    }
+
+    // MARK: - NAT / P2P
+
+    func startNATDetection() {
+        guard let configuration, !configuration.stunServers.isEmpty else {
+            log("未配置 STUN 服务器，跳过 NAT 类型探测（打洞将不可用）")
+            return
+        }
+        let servers = configuration.stunServers.compactMap { try? TransportEndpoint(urlString: $0) }
+        guard !servers.isEmpty else {
+            log("STUN 服务器地址都无法解析：\(configuration.stunServers)")
+            return
+        }
+        natTask?.cancel()
+        natTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let socket = try UDPSocket(port: 0)
+                    let detector = NATDetector(localPort: socket.localPort)
+                    let result = await detector.detect(
+                        socket: socket,
+                        servers: Array(servers.prefix(2)),
+                        extraServer: servers.count > 2 ? servers[2] : nil
+                    )
+                    socket.closeSocket()
+                    guard !Task.isCancelled else { return }
+                    self.applyNATResult(result)
+                } catch {
+                    self.log("NAT 探测失败：\(error.localizedDescription)")
+                }
+                try? await Task.sleep(nanoseconds: 600_000_000_000)
+            }
+        }
+    }
+
+    private func applyNATResult(_ result: NATDetectionResult) {
+        stateLock.lock()
+        natInfo = result
+        selfRouteVersion &+= 1
+        routes[localPeerID]?.udpNATType = UInt32(result.type.rawValue)
+        routes[localPeerID]?.version = selfRouteVersion
+        stateLock.unlock()
+        log(
+            "NAT 探测完成 type=\(result.type.label) mapped="
+                + (result.mappedEndpoints.map(\.description).joined(separator: ","))
+                + " publicIPs=\(result.publicIPs.joined(separator: ","))"
+        )
+        sendSyncToAll(force: true)
+    }
+
+    /// 自己的 UDP NAT 类型；未探测时与官方一样按 Unknown 处理。
+    var myNATType: UdpNATType { natInfo?.type ?? .unknown }
+
+    /// 路由表里该 peer 通告的 UDP NAT 类型。
+    func natType(for peerID: UInt32) -> UdpNATType {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let raw = routes[peerID]?.udpNATType, raw != 0 else { return .unknown }
+        return UdpNATType(rawValue: UInt8(truncatingIfNeeded: raw)) ?? .unknown
+    }
+
+    func hasDirectLink(_ peerID: UInt32) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return links[peerID] != nil
+    }
+
+    func directPeerIDs() -> [UInt32] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return Array(links.keys)
+    }
+
+    func peerLatencyMs(_ peerID: UInt32) -> Int32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let link = links[peerID] else { return 0 }
+        return Int32(max(1, link.latencyMicroseconds / 1000))
+    }
+
+    /// 所有已知 peer（不含自己）的路由类型快照，供打洞逻辑使用。
+    func routedPeers() -> [(peerID: UInt32, natType: UdpNATType)] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return routes.values
+            .filter { $0.peerID != localPeerID && $0.version > 0 }
+            .map { ($0.peerID, UdpNATType(rawValue: UInt8(truncatingIfNeeded: $0.udpNATType)) ?? .unknown) }
+    }
+
+    func addDirectLink(_ link: ETPeerLink) {
+        addLink(link)
+    }
+
+    var configuredMappedListeners: [String] { configuration?.mappedListeners ?? [] }
+
+    func udpListenerPorts() -> [UInt16] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return udpListeners.map(\.localPort)
+    }
+
+    func configuredSTUNServers() -> [TransportEndpoint] {
+        (configuration?.stunServers ?? []).compactMap { try? TransportEndpoint(urlString: $0) }
+    }
+
+    func listenerURLs() -> [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return runningListenerURLs
+    }
+
+    func configureP2PBackoff(peerID: UInt32, delay: TimeInterval, error: String) {
+        stateLock.lock()
+        var state = p2pStates[peerID] ?? P2PState()
+        state.inFlight = false
+        state.backoffIndex += 1
+        state.nextAttempt = Date().addingTimeInterval(delay)
+        state.lastError = error
+        p2pStates[peerID] = state
+        stateLock.unlock()
+    }
+
+    private func scheduleP2P() {
+        guard let configuration, !configuration.disableP2P else { return }
+        stateLock.lock()
+        let now = Date()
+        var targets: [UInt32] = []
+        for route in routes.values where route.peerID != localPeerID && route.version > 0 {
+            if links[route.peerID] != nil { continue }
+            if let state = p2pStates[route.peerID], state.inFlight || state.nextAttempt > now {
+                continue
+            }
+            var state = p2pStates[route.peerID] ?? P2PState()
+            state.inFlight = true
+            p2pStates[route.peerID] = state
+            targets.append(route.peerID)
+        }
+        stateLock.unlock()
+        for peerID in targets {
+            Task { [weak self] in
+                await self?.attemptP2P(peerID: peerID)
+            }
+        }
+    }
+
+    /// 异步代码不能直接调用 `NSLock.lock()`（Swift 6 标注）；统一走同步包装。
+    private func withStateLock<T>(_ body: () -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body()
+    }
+
+    private func attemptP2P(peerID: UInt32) async {
+        log("P2P：尝试与 peer=\(peerID) 建立直连（当前经 relay）")
+        let directConnected = await ETDirectConnector.attempt(engine: self, peerID: peerID)
+        var punched = false
+        if !directConnected,
+           let configuration,
+           !configuration.disableUDPHolePunching {
+            punched = await ETUDPHolePunchClient.attempt(engine: self, peerID: peerID)
+        }
+        let connected = withStateLock { links[peerID] != nil }
+        if connected {
+            log("P2P：peer=\(peerID) 已切到直连（cost=1，后续数据不再经 relay）")
+            return
+        }
+        let backoff: [TimeInterval] = [5, 15, 30, 60, 120]
+        let index = withStateLock {
+            min(p2pStates[peerID]?.backoffIndex ?? 0, backoff.count - 1)
+        }
+        let delay = backoff[index]
+        configureP2PBackoff(
+            peerID: peerID,
+            delay: delay,
+            error: directConnected || punched ? "直连未完成" : "直连与 UDP 打洞均失败"
+        )
+        log(
+            "P2P：peer=\(peerID) 直连/\(punched ? "打洞成功但链路未建立" : "打洞失败")，"
+                + "回退中继转发；\(Int(delay))s 后重试"
+        )
     }
 
     // MARK: - 日志/工具

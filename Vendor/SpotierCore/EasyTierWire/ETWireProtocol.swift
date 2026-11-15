@@ -890,9 +890,17 @@ enum ETProto {
         var response: Data
         var error: Data?
 
+        init(response: Data, error: Data? = nil) {
+            self.response = response
+            self.error = error
+        }
+
         func encode() -> Data {
             var writer = PBWriter()
             writer.field(1, bytes: response)
+            if let error {
+                writer.field(2, bytes: error)
+            }
             return writer.data
         }
 
@@ -929,6 +937,552 @@ enum ETProto {
             protoName: "OspfRouteRpc",
             serviceName: "OspfRouteRpc",
             methodIndex: 1
+        )
+
+    }
+
+    /// 官方 `common.SocketAddr`：`oneof ip { Ipv4Addr ipv4 = 1; Ipv6Addr ipv6 = 2; }`
+    /// 加 `uint32 port = 3`。只实现 IPv4（与官方 IPv4 打洞路径一致）。
+    struct SocketAddr: Equatable {
+        var host: String
+        var port: UInt16
+
+        var endpoint: TransportEndpoint {
+            TransportEndpoint(scheme: "udp", host: host, port: port)
+        }
+
+        init(endpoint: TransportEndpoint) {
+            host = endpoint.host
+            port = endpoint.port
+        }
+
+        init(host: String, port: UInt16) {
+            self.host = host
+            self.port = port
+        }
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.message(1) { address in
+                address.field(1, varint: UInt64(ETIPv4.value(host) ?? 0))
+            }
+            writer.field(3, varint: UInt64(port))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SocketAddr? {
+            let fields = try PBReader.parse(data)
+            guard let port = PBReader.varint(fields, 3) else { return nil }
+            if let raw = PBReader.bytes(fields, 1),
+               let inner = try? PBReader.parse(raw),
+               let value = PBReader.varint(inner, 1) {
+                return SocketAddr(
+                    host: ETIPv4.string(UInt32(truncatingIfNeeded: value)),
+                    port: UInt16(truncatingIfNeeded: port)
+                )
+            }
+            if let raw = PBReader.bytes(fields, 2),
+               let inner = try? PBReader.parse(raw) {
+                // IPv6 打洞未实现；解析出地址只为让调用方给出明确错误。
+                let parts = (1...4).map { PBReader.varint(inner, $0) ?? 0 }
+                var bytes: [UInt8] = []
+                for part in parts {
+                    let value = UInt32(truncatingIfNeeded: part)
+                    bytes.append(contentsOf: withUnsafeBytes(of: value.bigEndian) { Array($0) })
+                }
+                let host = (0..<8).map { index in
+                    String(UInt16(bytes[index * 2]) << 8 | UInt16(bytes[index * 2 + 1]),
+                           radix: 16)
+                }.joined(separator: ":")
+                return SocketAddr(host: host, port: UInt16(truncatingIfNeeded: port))
+            }
+            return nil
+        }
+    }
+
+    struct GetIpListResponse {
+        var publicIPv4: UInt32?
+        var interfaceIPv4s: [UInt32]
+        var listeners: [String]
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let publicIPv4 {
+                writer.message(1) { address in
+                    address.field(1, varint: UInt64(publicIPv4))
+                }
+            }
+            for address in interfaceIPv4s {
+                writer.message(2) { item in
+                    item.field(1, varint: UInt64(address))
+                }
+            }
+            for listener in listeners {
+                writer.message(5) { url in
+                    url.field(1, string: listener)
+                }
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> GetIpListResponse {
+            let fields = try PBReader.parse(data)
+            var publicIPv4: UInt32?
+            if let raw = PBReader.bytes(fields, 1),
+               let inner = try? PBReader.parse(raw),
+               let value = PBReader.varint(inner, 1) {
+                publicIPv4 = UInt32(truncatingIfNeeded: value)
+            }
+            let interfaces = PBReader.all(fields, 2).compactMap { raw -> UInt32? in
+                guard let inner = try? PBReader.parse(raw) else { return nil }
+                return UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+            }
+            let listeners = PBReader.all(fields, 5).compactMap { raw -> String? in
+                guard let inner = try? PBReader.parse(raw) else { return nil }
+                return PBReader.string(inner, 1)
+            }
+            return GetIpListResponse(
+                publicIPv4: publicIPv4,
+                interfaceIPv4s: interfaces,
+                listeners: listeners
+            )
+        }
+    }
+
+    struct SendUdpHolePunchPacketRequest {
+        var connectorAddr: SocketAddr
+        var listenerPort: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, bytes: connectorAddr.encode())
+            writer.field(2, varint: UInt64(listenerPort))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendUdpHolePunchPacketRequest? {
+            let fields = try PBReader.parse(data)
+            guard let raw = PBReader.bytes(fields, 1),
+                  let connectorAddr = try SocketAddr.decode(raw) else { return nil }
+            return SendUdpHolePunchPacketRequest(
+                connectorAddr: connectorAddr,
+                listenerPort: UInt32(truncatingIfNeeded: PBReader.varint(fields, 2) ?? 0)
+            )
+        }
+    }
+
+    struct SelectPunchListenerRequest {
+        var forceNew: Bool
+        var preferPortMapping: Bool
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: forceNew ? 1 : 0)
+            writer.field(2, varint: preferPortMapping ? 1 : 0)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SelectPunchListenerRequest {
+            let fields = try PBReader.parse(data)
+            return SelectPunchListenerRequest(
+                forceNew: (PBReader.varint(fields, 1) ?? 0) != 0,
+                preferPortMapping: (PBReader.varint(fields, 2) ?? 0) != 0
+            )
+        }
+    }
+
+    struct SelectPunchListenerResponse {
+        var listenerMappedAddr: SocketAddr?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let listenerMappedAddr {
+                writer.field(1, bytes: listenerMappedAddr.encode())
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SelectPunchListenerResponse {
+            let fields = try PBReader.parse(data)
+            let address = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            return SelectPunchListenerResponse(listenerMappedAddr: address)
+        }
+    }
+
+    struct SendPunchPacketConeRequest {
+        var listenerMappedAddr: SocketAddr?
+        var destAddr: SocketAddr?
+        var transactionID: UInt32
+        var packetCountPerBatch: UInt32
+        var packetBatchCount: UInt32
+        var packetIntervalMs: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let listenerMappedAddr {
+                writer.field(1, bytes: listenerMappedAddr.encode())
+            }
+            if let destAddr {
+                writer.field(2, bytes: destAddr.encode())
+            }
+            writer.field(3, varint: UInt64(transactionID))
+            writer.field(4, varint: UInt64(packetCountPerBatch))
+            writer.field(5, varint: UInt64(packetBatchCount))
+            writer.field(6, varint: UInt64(packetIntervalMs))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketConeRequest {
+            let fields = try PBReader.parse(data)
+            let listener = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            let dest = try PBReader.bytes(fields, 2).flatMap { try SocketAddr.decode($0) }
+            return SendPunchPacketConeRequest(
+                listenerMappedAddr: listener,
+                destAddr: dest,
+                transactionID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0),
+                packetCountPerBatch: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0),
+                packetBatchCount: UInt32(truncatingIfNeeded: PBReader.varint(fields, 5) ?? 0),
+                packetIntervalMs: UInt32(truncatingIfNeeded: PBReader.varint(fields, 6) ?? 0)
+            )
+        }
+    }
+
+    struct SendPunchPacketHardSymRequest {
+        var listenerMappedAddr: SocketAddr?
+        var publicIPs: [UInt32]
+        var transactionID: UInt32
+        var portIndex: UInt32
+        var round: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let listenerMappedAddr {
+                writer.field(1, bytes: listenerMappedAddr.encode())
+            }
+            for address in publicIPs {
+                writer.message(2) { item in
+                    item.field(1, varint: UInt64(address))
+                }
+            }
+            writer.field(3, varint: UInt64(transactionID))
+            writer.field(4, varint: UInt64(portIndex))
+            writer.field(5, varint: UInt64(round))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketHardSymRequest {
+            let fields = try PBReader.parse(data)
+            let listener = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            let addresses = PBReader.all(fields, 2).compactMap { raw -> UInt32? in
+                guard let inner = try? PBReader.parse(raw) else { return nil }
+                return UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+            }
+            return SendPunchPacketHardSymRequest(
+                listenerMappedAddr: listener,
+                publicIPs: addresses,
+                transactionID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0),
+                portIndex: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0),
+                round: UInt32(truncatingIfNeeded: PBReader.varint(fields, 5) ?? 0)
+            )
+        }
+    }
+
+    struct SendPunchPacketHardSymResponse {
+        var nextPortIndex: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(nextPortIndex))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketHardSymResponse {
+            let fields = try PBReader.parse(data)
+            return SendPunchPacketHardSymResponse(
+                nextPortIndex: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0)
+            )
+        }
+    }
+
+    struct SendPunchPacketEasySymRequest {
+        var listenerMappedAddr: SocketAddr?
+        var publicIPs: [UInt32]
+        var transactionID: UInt32
+        var basePortNum: UInt32
+        var maxPortNum: UInt32
+        var isIncremental: Bool
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if let listenerMappedAddr {
+                writer.field(1, bytes: listenerMappedAddr.encode())
+            }
+            for address in publicIPs {
+                writer.message(2) { item in
+                    item.field(1, varint: UInt64(address))
+                }
+            }
+            writer.field(3, varint: UInt64(transactionID))
+            writer.field(4, varint: UInt64(basePortNum))
+            writer.field(5, varint: UInt64(maxPortNum))
+            writer.field(6, varint: isIncremental ? 1 : 0)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketEasySymRequest {
+            let fields = try PBReader.parse(data)
+            let listener = try PBReader.bytes(fields, 1).flatMap { try SocketAddr.decode($0) }
+            let addresses = PBReader.all(fields, 2).compactMap { raw -> UInt32? in
+                guard let inner = try? PBReader.parse(raw) else { return nil }
+                return UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+            }
+            return SendPunchPacketEasySymRequest(
+                listenerMappedAddr: listener,
+                publicIPs: addresses,
+                transactionID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0),
+                basePortNum: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0),
+                maxPortNum: UInt32(truncatingIfNeeded: PBReader.varint(fields, 5) ?? 0),
+                isIncremental: (PBReader.varint(fields, 6) ?? 0) != 0
+            )
+        }
+    }
+
+    struct SendPunchPacketBothEasySymRequest {
+        var socketCount: UInt32
+        var publicIP: UInt32?
+        var transactionID: UInt32
+        var dstPortNum: UInt32
+        var waitTimeMs: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(socketCount))
+            if let publicIP {
+                writer.message(2) { item in
+                    item.field(1, varint: UInt64(publicIP))
+                }
+            }
+            writer.field(3, varint: UInt64(transactionID))
+            writer.field(4, varint: UInt64(dstPortNum))
+            writer.field(5, varint: UInt64(waitTimeMs))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketBothEasySymRequest {
+            let fields = try PBReader.parse(data)
+            var publicIP: UInt32?
+            if let raw = PBReader.bytes(fields, 2),
+               let inner = try? PBReader.parse(raw),
+               let value = PBReader.varint(inner, 1) {
+                publicIP = UInt32(truncatingIfNeeded: value)
+            }
+            return SendPunchPacketBothEasySymRequest(
+                socketCount: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0),
+                publicIP: publicIP,
+                transactionID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0),
+                dstPortNum: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0),
+                waitTimeMs: UInt32(truncatingIfNeeded: PBReader.varint(fields, 5) ?? 0)
+            )
+        }
+    }
+
+    struct SendPunchPacketBothEasySymResponse {
+        var isBusy: Bool
+        var baseMappedAddr: SocketAddr?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: isBusy ? 1 : 0)
+            if let baseMappedAddr {
+                writer.field(2, bytes: baseMappedAddr.encode())
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SendPunchPacketBothEasySymResponse {
+            let fields = try PBReader.parse(data)
+            let address = try PBReader.bytes(fields, 2).flatMap { try SocketAddr.decode($0) }
+            return SendPunchPacketBothEasySymResponse(
+                isBusy: (PBReader.varint(fields, 1) ?? 0) != 0,
+                baseMappedAddr: address
+            )
+        }
+    }
+
+    /// `PeerInfoForGlobalMap` 的 map 编码：`map<uint32, DirectConnectedPeerInfo>`
+    /// 在 protobuf 里是 repeated message，每个 entry 是 `{ key = 1, value = 2 }`。
+    struct DirectPeerLatency {
+        var peerID: UInt32
+        var latencyMs: Int32
+    }
+
+    struct PeerInfoForGlobalMap {
+        var directPeers: [DirectPeerLatency]
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            for peer in directPeers {
+                writer.message(1) { entry in
+                    entry.field(1, varint: UInt64(peer.peerID))
+                    entry.message(2) { info in
+                        info.field(1, varint: UInt64(bitPattern: Int64(peer.latencyMs)))
+                    }
+                }
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> PeerInfoForGlobalMap {
+            let fields = try PBReader.parse(data)
+            var peers: [DirectPeerLatency] = []
+            for raw in PBReader.all(fields, 1) {
+                guard let entry = try? PBReader.parse(raw),
+                      let peerID = PBReader.varint(entry, 1) else { continue }
+                var latency: Int32 = 0
+                if let valueRaw = PBReader.bytes(entry, 2),
+                   let value = try? PBReader.parse(valueRaw),
+                   let rawLatency = PBReader.varint(value, 1) {
+                    latency = Int32(truncatingIfNeeded: rawLatency)
+                }
+                peers.append(DirectPeerLatency(
+                    peerID: UInt32(truncatingIfNeeded: peerID),
+                    latencyMs: latency
+                ))
+            }
+            return PeerInfoForGlobalMap(directPeers: peers)
+        }
+    }
+
+    struct ReportPeersRequest {
+        var myPeerID: UInt32
+        var peerInfos: PeerInfoForGlobalMap
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(myPeerID))
+            writer.field(2, bytes: peerInfos.encode())
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> ReportPeersRequest {
+            let fields = try PBReader.parse(data)
+            let infos = try PBReader.bytes(fields, 2).map { try PeerInfoForGlobalMap.decode($0) }
+            return ReportPeersRequest(
+                myPeerID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0),
+                peerInfos: infos ?? PeerInfoForGlobalMap(directPeers: [])
+            )
+        }
+    }
+
+    struct GetGlobalPeerMapRequest {
+        var digest: UInt64
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: digest)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> GetGlobalPeerMapRequest {
+            let fields = try PBReader.parse(data)
+            return GetGlobalPeerMapRequest(digest: PBReader.varint(fields, 1) ?? 0)
+        }
+    }
+
+    struct GlobalPeerMapEntry {
+        var peerID: UInt32
+        var info: PeerInfoForGlobalMap
+    }
+
+    struct GetGlobalPeerMapResponse {
+        var entries: [GlobalPeerMapEntry]
+        var digest: UInt64?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            for entry in entries {
+                writer.message(1) { item in
+                    item.field(1, varint: UInt64(entry.peerID))
+                    item.field(2, bytes: entry.info.encode())
+                }
+            }
+            if let digest {
+                writer.field(2, varint: digest)
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> GetGlobalPeerMapResponse {
+            let fields = try PBReader.parse(data)
+            var entries: [GlobalPeerMapEntry] = []
+            for raw in PBReader.all(fields, 1) {
+                guard let item = try? PBReader.parse(raw),
+                      let peerID = PBReader.varint(item, 1) else { continue }
+                let info = try PBReader.bytes(item, 2).map { try PeerInfoForGlobalMap.decode($0) }
+                    ?? PeerInfoForGlobalMap(directPeers: [])
+                entries.append(GlobalPeerMapEntry(
+                    peerID: UInt32(truncatingIfNeeded: peerID),
+                    info: info
+                ))
+            }
+            return GetGlobalPeerMapResponse(
+                entries: entries,
+                digest: PBReader.varint(fields, 2)
+            )
+        }
+    }
+
+    /// 官方 `error.Error`：oneof 的每个分支都是一个 message，`invalid_service`
+    /// 的分支号是 3，内部 `service_name` 字段号 1。
+    enum RPCError {
+        case invalidService(String)
+        case execute(String)
+        case other(String)
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            switch self {
+            case .invalidService(let name):
+                writer.message(3) { item in
+                    item.field(1, string: name)
+                }
+            case .execute(let detail):
+                writer.message(6) { item in
+                    item.field(1, string: detail)
+                }
+            case .other(let detail):
+                writer.message(1) { item in
+                    item.field(1, string: detail)
+                }
+            }
+            return writer.data
+        }
+    }
+
+    static func directConnectorDescriptor(networkName: String, method: UInt32) -> RpcDescriptor {
+        RpcDescriptor(
+            domain: networkName,
+            protoName: "DirectConnectorRpc",
+            serviceName: "DirectConnectorRpc",
+            methodIndex: method
+        )
+    }
+
+    static func udpPunchDescriptor(networkName: String, method: UInt32) -> RpcDescriptor {
+        RpcDescriptor(
+            domain: networkName,
+            protoName: "UdpHolePunchRpc",
+            serviceName: "UdpHolePunchRpc",
+            methodIndex: method
+        )
+    }
+
+    static func peerCenterDescriptor(networkName: String, method: UInt32) -> RpcDescriptor {
+        RpcDescriptor(
+            domain: networkName,
+            protoName: "PeerCenterRpc",
+            serviceName: "PeerCenterRpc",
+            methodIndex: method
         )
     }
 

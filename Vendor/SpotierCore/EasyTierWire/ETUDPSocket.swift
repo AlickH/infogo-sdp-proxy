@@ -16,6 +16,8 @@ private enum ETUDPPacketType: UInt8 {
     case syn = 1
     case sack = 2
     case data = 3
+    case holePunch = 5
+    case v4HolePunch = 6
 }
 
 private let etUDPHeaderSize = 8
@@ -344,6 +346,8 @@ final class ETUDPConnection: ETWireTunnel, @unchecked Sendable {
 final class ETUDPListener: @unchecked Sendable {
     private let descriptor: Int32
     private let localDescription: String
+    /// 端口 0 时真实绑定的端口，GetIpList 要交换它。
+    let localPort: UInt16
     private let stateLock = NSLock()
     private var connections: [ETUDPPeerKey: ETUDPConnection] = [:]
     private var closed = false
@@ -352,22 +356,39 @@ final class ETUDPListener: @unchecked Sendable {
 
     init(host: String, port: UInt16) throws {
         let address = try etUDPResolve(host: host, port: port, passive: true)
-        descriptor = try etUDPOpenSocket(address: address)
+        let fd = try etUDPOpenSocket(address: address)
+        descriptor = fd
         localDescription = "udp://\(host):\(port)"
         var reuse: Int32 = 1
-        setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse,
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
                    socklen_t(MemoryLayout<Int32>.size))
         var bindAddress = address
         let status = withUnsafePointer(to: &bindAddress) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(descriptor, $0, etUDPSocketAddressLength(address))
+                bind(fd, $0, etUDPSocketAddressLength(address))
             }
         }
         guard status == 0 else {
-            Darwin.close(descriptor)
+            Darwin.close(fd)
             throw ETWireError.socketFailure(
                 "UDP 监听 \(host):\(port) 失败：\(String(cString: strerror(errno)))"
             )
+        }
+        var bound = sockaddr_storage()
+        var boundLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let nameStatus = withUnsafeMutablePointer(to: &bound) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &boundLength)
+            }
+        }
+        if nameStatus == 0, bound.ss_family == AF_INET {
+            localPort = withUnsafePointer(to: &bound) { pointer in
+                pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                    UInt16(bigEndian: $0.pointee.sin_port)
+                }
+            }
+        } else {
+            localPort = port
         }
     }
 
@@ -461,6 +482,21 @@ final class ETUDPListener: @unchecked Sendable {
                 let connection = connections[key]
                 stateLock.unlock()
                 connection?.enqueue(payload)
+
+            case ETUDPPacketType.v4HolePunch.rawValue:
+                // 官方直连连接器从 loopback 发来 V4HolePunch：要求本监听端口
+                // 向 body 里的地址发一个打洞包，从而打开本机的 NAT 映射。
+                guard etUDPSocketAddressString(sender).hasPrefix("127.0.0.1:"),
+                      payload.count == 6 else { continue }
+                let targetHost = [UInt8](payload.prefix(4)).map(String.init)
+                    .joined(separator: ".")
+                let targetPort = payload.etReadLE16(at: 4)
+                let target = try? etUDPResolve(host: targetHost, port: targetPort, passive: false)
+                if let target {
+                    var holePunch = etUDPHeader(connID: 1, type: .holePunch, length: 32)
+                    holePunch.append(Data((0..<32).map { _ in UInt8.random(in: 0...255) }))
+                    _ = etUDPSend(descriptor: descriptor, data: holePunch, address: target)
+                }
 
             default:
                 break

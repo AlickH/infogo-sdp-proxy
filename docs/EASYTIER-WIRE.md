@@ -26,6 +26,13 @@
 | secure mode 握手 | `Noise_XX_25519_ChaChaPoly_SHA256`，prologue `easytier-peerconn-noise`；`PeerConnNoiseMsg1/2/3`（wire 类型 13/14/15，不加密） | `ETNoiseXXHandshake`、`ETSecureHandshake` |
 | secure mode 鉴权 | `role_hint=1`（同名网络）+ `secret_proof_32 = HMAC-SHA256(network_secret, "easytier secret proof" + handshake_hash)`；msg3 带 `network_secret_digest` | `ETHMAC.secretProof`、`ETSecureHandshake` |
 | secure mode 数据面 | `PeerSession` / `SecureDatagramSession`：HKDF-SHA256 按 epoch/方向派生流量密钥，AEAD 尾 `ciphertext \|\| tag \|\| nonce`，nonce=`epoch(BE32) \|\| seq(BE64)`，256 位重放窗口 | `ETSecureSession` |
+| NAT 类型探测 | STUN Binding（RFC 5389）+ 三种 `CHANGE-REQUEST` 组合，按官方 `nat_type_udp` 规则分类；`StunInfo` 写进 `RoutePeerInfo.udp_nat_type` | `NATDetector`（复用）、`ETWireEngine.startNATDetection` |
+| 地址候选交换 | `DirectConnectorRpc.GetIpList`：`public_ipv4`、`interface_ipv4s`、`listeners`（内网监听 + mapped-listeners） | `ETDirectConnector.ipList` |
+| 直连拨号 | 对端 listeners 逐个拨号，UDP 优先；UDP 先请对端从 listener 端口回打一个洞包再 `Syn/Sack` | `ETDirectConnector.attempt` |
+| peer center | `PeerCenterRpc.ReportPeers` / `GetGlobalPeerMap`；v2.6.4 只交换“直连 peer 的延迟”，不交换监听地址 | `ETPeerCenter` |
+| UDP 打洞协调 | `UdpHolePunchRpc`：`SelectPunchListener`、`SendPunchPacketCone`、`SendPunchPacketHardSym`、`SendPunchPacketEasySym`、`SendPunchPacketBothEasySym`（方法号 1–5） | `ETUDPHolePunchServer/Client` |
+| 打洞包 | UDP tunnel header：`conn_id=tid u32`、`msg_type`（`HolePunch=5`、`V4HolePunch=6`）、`len=16`，body 16 字节随机；listener 收到 `V4HolePunch`（仅 loopback）时从该端口向 body 中的 `ipv4+port(LE16)` 回 `HolePunch` | `ETUDPFrame.makeHolePunch`、`ETUDPSocket`/`ETUDPTransport` |
+| 直连提升 | 打洞/拨号成功后建普通 peer conn，OSPF route cost 置 1，数据按 `next_hop_peer_id == peer` 直接发送 | `ETWireEngine.addLink`、`applyPeerInfos` |
 
 两个容易踩的坑（已在代码里注释）：
 
@@ -35,6 +42,13 @@
 2. **`RoutePeerInfo.ipv4_addr` 是 `common.Ipv4Addr`（只有 `addr` 字段）**，
    不是 `Ipv4Inet`；前缀长度在 `RoutePeerInfo.network_length`。按 Ipv4Inet
    编码会让官方 prost 返回 `ProstDecodeError`。
+3. **`PeerCenterRpc` 在 v2.6.4 里只传直连延迟**。`PeerInfoForGlobalMap` 的
+   `direct_peers` 只有 `latency_ms`；监听地址/映射地址分别通过
+   `DirectConnectorRpc.GetIpList` 与 `UdpHolePunchRpc.SelectPunchListener`
+   交换。本实现按这个真实语义对齐，没有把候选地址塞进 peer center。
+4. **RPC 方法号从 1 开始**。官方代码生成器把 `method_index` 设为
+   `idx + 1`；`UdpHolePunchRpc.SelectPunchListener` 是 1，`GetIpList` 是 1，
+   `ReportPeers` 是 1（不是 0）。
 
 ## 2. 实现结构
 
@@ -47,7 +61,11 @@ Vendor/SpotierCore/EasyTierWire/
   ETNoise.swift              Noise_XX 状态机（snow 兼容）+ HMAC/HKDF 原语
   ETSecureHandshake.swift    secure mode 的 Noise 消息与 secret proof 校验
   ETSecureSession.swift      peer session 数据面 AEAD、epoch、重放窗口
-  ETWireEngine.swift         节点：路由表、OSPF 同步、数据转发、running_info、MagicDNS
+  ETUDPSession.swift         共享 UDPSocket 上的 UDP 隧道解复用（打洞复用同一端口）
+  ETDirectConnector.swift    DirectConnectorRpc 服务端 + 候选地址直连拨号
+  ETUDPHolePunch.swift       UdpHolePunchRpc 服务端/客户端、打洞包、对称 NAT 多端口
+  ETPeerCenter.swift         PeerCenterRpc 客户端周期任务 + center 服务端
+  ETWireEngine.swift         节点：路由表、OSPF 同步、数据转发、NAT、P2P 调度、running_info
 ```
 
 `ne/Merged/EasyTierEngine.swift` 仍然实现 `TunnelEngine`，只是内核从
@@ -66,6 +84,31 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
 3. 起两个 Swift 节点（`10.144.144.2`、`10.144.144.3`），都 TCP 连官方节点；
 4. A 向 B 发 ICMP Echo，并向 B 的 `UDP:9999` 服务发数据报；B 在用户态回包；
 5. 断言 A 收到 ICMP 与 UDP 回包，并打印官方 `easytier-cli route`。
+
+P2P 直连 / NAT 打洞用专门的脚本验证（官方 relay + 两个 Swift 节点）：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-p2p-interop.sh
+```
+
+脚本内含一个最小 STUN 服务器（`scripts/easytier-stun-server.py`，两个本地
+端口模拟两个 STUN server），跑三个场景：
+
+1. **DirectConnector 场景**：两个 Swift 节点都监听 `udp://`。A 通过 relay
+   向 B 发 `GetIpList`，拿到 `udp://0.0.0.0:<port>` 后展开为实际地址并拨号，
+   建立直连 UDP peer link；官方 `route` 显示 DIRECT，`peer-center` 能看到两个
+   Swift 节点互为 direct。
+2. **UDP 打洞场景**：两个 Swift 节点都**不监听**。`GetIpList` 没有候选，于是
+   走 `UdpHolePunchRpc`：A 请 B `SelectPunchListener`（B 现场创建打洞 socket
+   并用 STUN 得到 `mapped=ip:port`）→ A 从新 socket 向 B 的 mapped 地址发
+   `HolePunch` 并请 B `SendPunchPacketCone` 回打 → A 收到打洞包后从**同一个
+   socket** 发 `Syn` → B 的打洞监听 accept，直连建立。
+3. **回退场景**：双方都不监听、也不配 STUN，打洞不可用；断言日志明确写出
+   `未配置 STUN` / `回退中继转发`，且 ICMP 仍经 relay 互通。
+
+每个场景在直连建立后杀掉官方 relay 进程，两个节点的 ICMP 仍继续互通
+（日志里的 `repliesAfterRelayDown`），证明数据面已经切到 P2P 而不是继续走中继。
+打洞/直连失败时引擎会打印 `P2P：... 回退中继转发；Ns 后重试`，不会静默退回。
 
 secure mode（Noise_XX）用另一个脚本验证：
 
@@ -113,6 +156,21 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   对两个 Swift 节点显示 `DIRECT`。错误 secret 时 Swift 侧报
   `服务端 network secret proof 校验失败`，空 secret 报
   `secure mode 需要 network secret`，均未建立连接。
+- **P2P 直连与 UDP 打洞已实测**（`run-easytier-wire-p2p-interop.sh`，
+  2026-11-15，官方 2.6.4-8428a89d）：
+  - DirectConnector 场景（双方监听 `udp://`）：官方 `route` 对两个 Swift 节点
+    显示 `DIRECT`，`easytier-cli peer-center` 显示三个节点两两 direct；直连
+    建立后杀掉官方 relay，A/B 的 ICMP 仍持续，`repliesAfterRelayDown` 均为
+    107。
+  - 打洞场景（双方都不监听）：日志先出现
+    `没有可用的 listener（对端未监听）`，随后 `创建打洞监听
+    mapped=127.0.0.1:<port>`、`UDP 打洞（cone↔cone）成功`，`peer-center`
+    同样显示 A↔B direct；杀 relay 后 `repliesAfterRelayDown` 均为 111。
+  - 回退场景（无 listener、无 STUN）：日志出现
+    `未配置 STUN，跳过 UDP 打洞`、`回退中继转发；5s 后重试`，数据仍经 relay
+    互通（replies=48），证明失败路径不静默且保持可用。
+  - 连接建立前后的路由代价：直连链路 cost=1；`running_info` 的
+    `next_hop_peer_id` 指向对端本身（不再指向 relay）。
 
 ## 4. 未实现 / 未验证
 
@@ -126,14 +184,22 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 - **WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP 与 UDP。
 - UDP 与官方一致，不做应用层分片；单包上限 2000 字节。MTU 1380 时
   IP 包 + EasyTier/隧道头仍在限制内。
-- **NAT 打洞 / P2P 直连**：未实现。官方 v2.6.4 的链路是
-  `peer_center`（`PeerCenterRpc.ReportPeers` / `GetGlobalPeerMap` 交换
-  listeners、mapped-listeners 候选）→ `connector/udp_hole_punch`（STUN 探测
-  NAT 类型、`UdpHolePunchRpc` 协调打洞、`new_hole_punch_packet` 保活）→
-  打洞成功后建立普通 peer conn 并按 OSPF cost 提升为直连。当前只能经官方
-  节点中继，或把对端 `tcp://`/`udp://` 地址显式配进 `peers`（需要能直连到
-  对端监听端口）。
-- **子网代理内核 NAT / 出口节点 / PeerCenter / IPv6 / 多网络实例**：未实现。
+- **P2P 的边界**：
+  - `DirectConnectorRpc` / `UdpHolePunchRpc` / `PeerCenterRpc` 的 wire 已按
+    v2.6.4 对齐，失败会打印日志并回退中继；
+  - **TCP 打洞（`tcp_hole_punch.rs` / `TcpHolePunchRpc`）未实现**，只做 TCP
+    直连（对端 listener 可达时）；
+  - **UPnP/NAT-PMP 端口映射未实现**：打洞 listener 的 mapped 地址一律由
+    STUN 得到；没有 UPnP 时官方会退回 STUN，本实现行为一致；
+  - **IPv6 打洞未实现**（`V6HolePunch`、public IPv6 候选都跳过）；
+  - **对称 NAT 的 birthday attack 只做了实现级对齐，未在真实对称 NAT 下端到
+    端验证**：`SendPunchPacketHardSym` / `SendPunchPacketEasySym` /
+    `SendPunchPacketBothEasySym` 的报文、端口预测、84/25 端口簇都按官方实现，
+    但本机没有可用的真实 NAT 环境，端到端只验证了 cone↔cone；
+  - 官方 `--disable-udp-hole-punching` 等开关只映射了 `disableP2P` /
+    `disableUDPHolePunching`，`lazy-p2p` / `need-p2p` 的流量触发策略未实现
+    （有路由就会尝试直连）。
+- **子网代理内核 NAT / 出口节点 / IPv6 / 多网络实例**：未实现。
 - `running_info` 只输出 App 需要的字段（虚拟 IP、routes、peers.latency），不是
   官方完整字段集。
 - App 内的 `xcodebuild ... -allowProvisioningUpdates` 需要 Xcode 已登录开发者
