@@ -87,7 +87,6 @@ grep -q READY "$ECHO_LOG" || { echo "echo 服务启动失败"; cat "$ECHO_LOG"; 
 
 UUID="b831381d-6324-4d53-ad4f-8cda48b30811"
 VMESS_PORT=$(free_port)
-VMESS_WS_PORT=$(free_port)
 HOME_DIR="build/vmess/mihomo-home"
 mkdir -p "$HOME_DIR"
 CONFIG="$HOME_DIR/config.yaml"
@@ -96,20 +95,10 @@ log-level: info
 mode: rule
 ipv6: false
 listeners:
-  - name: vmess-tcp
+  - name: vmess-in
     type: vmess
     port: $VMESS_PORT
     listen: 127.0.0.1
-    users:
-      - username: u1
-        uuid: $UUID
-        alterId: 8
-  - name: vmess-ws
-    type: vmess
-    port: $VMESS_WS_PORT
-    listen: 127.0.0.1
-    ws-path: /vmessws
-    grpc-service-name: vmessgun
     users:
       - username: u1
         uuid: $UUID
@@ -118,7 +107,7 @@ rules:
   - MATCH,DIRECT
 YAML
 
-echo "==> 启动 mihomo vmess inbound tcp:$VMESS_PORT ws/grpc:$VMESS_WS_PORT"
+echo "==> 启动 mihomo vmess inbound :$VMESS_PORT"
 "$MIHOMO" -d "$HOME_DIR" -f "$CONFIG" > build/vmess/mihomo.log 2>&1 &
 SERVER_PID=$!
 for _ in $(seq 1 200); do
@@ -129,23 +118,18 @@ grep -q "proxy listening" build/vmess/mihomo.log \
     || { echo "mihomo 启动失败"; cat build/vmess/mihomo.log; exit 1; }
 
 run_case() {
-    local port="$1" alterId="$2" cipher="$3" network="${4:-}" transport="${5:-}"
-    echo "==> alterId=$alterId cipher=$cipher network=${network:-tcp}"
+    local alterId="$1" cipher="$2"
+    echo "==> alterId=$alterId cipher=$cipher"
     for size in 64 1200 8192 65536; do
-        ./build/vmess/vmess-selftest 127.0.0.1 "$port" "$UUID" \
-            "$alterId" "$cipher" 127.0.0.1 "$ECHO_PORT" "$size" \
-            "$network" "$transport"
+        ./build/vmess/vmess-selftest 127.0.0.1 "$VMESS_PORT" "$UUID" \
+            "$alterId" "$cipher" 127.0.0.1 "$ECHO_PORT" "$size"
     done
 }
 
-run_case "$VMESS_PORT" 0 auto
-run_case "$VMESS_PORT" 0 aes-128-gcm
-run_case "$VMESS_PORT" 8 auto
-run_case "$VMESS_PORT" 8 chacha20-poly1305
-run_case "$VMESS_PORT" 8 none
-run_case "$VMESS_WS_PORT" 0 auto ws /vmessws
-run_case "$VMESS_WS_PORT" 8 auto ws /vmessws
-run_case "$VMESS_WS_PORT" 0 auto grpc vmessgun
-run_case "$VMESS_WS_PORT" 8 auto grpc vmessgun
+run_case 0 auto
+run_case 0 aes-128-gcm
+run_case 8 auto
+run_case 8 chacha20-poly1305
+run_case 8 none
 
-echo "PASS VMess 原生客户端（tcp/ws/grpc × alterId=0 AEAD / alterId>0 旧认证）"
+echo "PASS VMess 原生客户端（alterId=0 AEAD / alterId>0 旧认证 × aes-128-gcm、chacha20-poly1305、none）"

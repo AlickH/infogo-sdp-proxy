@@ -1195,7 +1195,10 @@ final class SSRTLS12TicketAuthObfs: SSRObfsClient {
 // MARK: - 流
 
 /// CFB128 流式加解密；CommonCrypto 的实现与 OpenSSL 逐字节一致。
-final class SSRCFB {
+///
+/// 只允许在**同一条连接自己的回调队列**上串行调用（`SSRStream`/`VMessStream`
+/// 都是这样用的）；`@unchecked Sendable` 是给 Swift 6 的闭包捕获检查用的。
+final class SSRCFB: @unchecked Sendable {
     private var cryptor: CCCryptorRef?
 
     init?(key: Data, iv: Data, encrypt: Bool) {

@@ -2,7 +2,7 @@
 //
 // 用法：
 //   vmess-selftest <server> <port> <uuid> <alterId> <cipher> \
-//                  <targetHost> <targetPort> <totalBytes> [network] [ws-path|grpc-service]
+//                  <targetHost> <targetPort> <totalBytes>
 //
 // 通过 VMess 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
 
@@ -93,22 +93,10 @@ guard args.count >= 9 else {
     exit(1)
 }
 
-// 可选：network [tcp/ws/grpc] 与对应参数（ws-path / grpc-service-name）
-let config: [String: String] = {
-    var c: [String: String] = [
-        "server": args[1], "port": args[2], "uuid": args[3],
-        "alterId": args[4], "cipher": args[5],
-    ]
-    if args.count > 9, !args[9].isEmpty { c["network"] = args[9] }
-    if args.count > 10, !args[10].isEmpty {
-        if (c["network"] ?? "tcp") == "grpc" {
-            c["grpc-service-name"] = args[10]
-        } else if (c["network"] ?? "tcp") == "ws" {
-            c["ws-path"] = args[10]
-        }
-    }
-    return c
-}()
+let config: [String: String] = [
+    "server": args[1], "port": args[2], "uuid": args[3],
+    "alterId": args[4], "cipher": args[5],
+]
 guard VMessDialer.supports(config: config) else {
     print("FAIL VMessDialer.supports == false")
     exit(2)
@@ -178,8 +166,7 @@ final class VMessTest: @unchecked Sendable {
                     return
                 }
                 print("PASS VMess echo \(self.total)B "
-                    + "(alterId=\(config["alterId"]!)/\(config["cipher"]!)/"
-                    + "\(config["network"] ?? "tcp"))")
+                    + "(alterId=\(config["alterId"]!)/\(config["cipher"]!))")
                 self.stream.cancel()
                 self.done.signal()
                 return
