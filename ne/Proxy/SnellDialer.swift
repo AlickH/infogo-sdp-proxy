@@ -26,6 +26,9 @@ private enum SnellLog {
 /// v2 用 cmd=5（ConnectV2），其余用 cmd=1。服务端首帧首字节 0 表示成功，
 /// 非 0 为错误码/消息。
 ///
+/// UDP（CommandUDP）走同一条 TCP 连接的 AEAD 记录：每个记录就是一个
+/// 数据报（见文件末尾的 SnellUDPTransport）。v1/v2 没有 UDP 命令，v3+ 才有。
+///
 /// 不实现的变体（obfs=tls/http、v6 shaped）由 `SnellDialer.supports` 明确
 /// 拒绝并记录错误，不静默降级。
 enum SnellError: LocalizedError {
@@ -162,6 +165,10 @@ final class SnellConnection: @unchecked Sendable {
     private var saltSent = false
     private var sendSalt = Data()
     private var firstResponse = true
+    /// UDP-over-TCP 模式：读循环把每个记录当成一个数据报交给 datagramHandler，
+    /// 不拼接成字节流（Snell 的 UDP 帧边界就是一个 AEAD 记录）。
+    private let datagramMode: Bool
+    private let datagramHandler: ((Data) -> Void)?
 
     var onFailure: ((Error) -> Void)? {
         get {
@@ -180,13 +187,38 @@ final class SnellConnection: @unchecked Sendable {
         }
     }
 
-    private init(config: SnellConfig, conn: NWConnection) {
+    private init(config: SnellConfig, conn: NWConnection, datagramMode: Bool = false,
+                 datagramHandler: ((Data) -> Void)? = nil) {
         self.config = config
         self.conn = conn
+        self.datagramMode = datagramMode
+        self.datagramHandler = datagramHandler
     }
 
     static func connect(config: SnellConfig, host: String, port: UInt16,
                         timeout: TimeInterval) throws -> SnellConnection {
+        let conn = try openTCP(config: config, timeout: timeout)
+        let connection = SnellConnection(config: config, conn: conn)
+        try connection.sendRequest(host: host, port: port)
+        connection.startReadLoop()
+        return connection
+    }
+
+    /// 建立一条 UDP-over-TCP（CommandUDP）会话。服务端先回 ResponseReady（1 字节 0）。
+    static func connectUDP(config: SnellConfig, timeout: TimeInterval,
+                           onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
+        guard config.version >= 3 else {
+            throw SnellError.config("Snell UDP 需要 version >= 3")
+        }
+        let conn = try openTCP(config: config, timeout: timeout)
+        let connection = SnellConnection(config: config, conn: conn, datagramMode: true,
+                                         datagramHandler: onDatagram)
+        try connection.sendUDPRequest()
+        connection.startReadLoop()
+        return connection
+    }
+
+    private static func openTCP(config: SnellConfig, timeout: TimeInterval) throws -> NWConnection {
         guard let nwPort = NWEndpoint.Port(rawValue: config.port) else {
             throw SnellError.config("端口无效")
         }
@@ -196,14 +228,11 @@ final class SnellConnection: @unchecked Sendable {
         }
         let conn = NWConnection(host: NWEndpoint.Host(config.server),
                                 port: nwPort, using: params)
-        let connection = SnellConnection(config: config, conn: conn)
-        try connection.start(timeout: timeout)
-        try connection.sendRequest(host: host, port: port)
-        connection.startReadLoop()
-        return connection
+        try waitReady(conn: conn, timeout: timeout)
+        return conn
     }
 
-    private func start(timeout: TimeInterval) throws {
+    private static func waitReady(conn: NWConnection, timeout: TimeInterval) throws {
         let semaphore = DispatchSemaphore(value: 0)
         let settled = SnellBox(false)
         let startError = SnellBox<Error?>(nil)
@@ -226,7 +255,7 @@ final class SnellConnection: @unchecked Sendable {
             }
             if first { semaphore.signal() }
         }
-        conn.start(queue: connQueue)
+        conn.start(queue: DispatchQueue(label: "com.alick.sdp.snell.start"))
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             conn.cancel()
             throw SnellError.transport("TCP 连接超时")
@@ -277,6 +306,47 @@ final class SnellConnection: @unchecked Sendable {
         }
         try sendRaw(frame)
         saltSent = true
+    }
+
+    /// UDP 会话的请求头：version=1 / cmd=UDP(6) / clientID 长度 0。
+    private func sendUDPRequest() throws {
+        let salt = snellRandomBytes(16)
+        let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
+        sendSalt = salt
+        sendAEAD = aead
+        let request = Data([1, 6, 0])
+        let frame: Data
+        if config.legacy {
+            frame = salt + (try legacySealed(request))
+        } else {
+            let padding = config.initialPadding > 0
+                ? config.initialPadding + Int(salt.first ?? 0) : 0
+            frame = try v4Frame(payload: request, padding: padding, includeSalt: true)
+        }
+        try sendRaw(frame)
+        saltSent = true
+    }
+
+    /// 发一个 UDP 数据报（一个 AEAD 记录）。载荷上限由 0x3fff 的单帧限制决定。
+    func sendDatagram(_ payload: Data, completion: @escaping (Error?) -> Void) {
+        sendQueue.async { [self] in
+            do {
+                guard !closed else { throw SnellError.eof }
+                guard payload.count <= 0x3fff else {
+                    throw SnellError.protocolError("Snell UDP 载荷超过单帧上限")
+                }
+                let frame: Data
+                if config.legacy {
+                    frame = try legacySealed(payload)
+                } else {
+                    frame = try v4Frame(payload: payload, padding: 0, includeSalt: false)
+                }
+                try sendRaw(frame)
+                completion(nil)
+            } catch {
+                completion(error)
+            }
+        }
     }
 
     // MARK: 发送
@@ -477,7 +547,11 @@ final class SnellConnection: @unchecked Sendable {
             }
             let payload = try aead.open(rest, nonce: recvNonce)
             snellIncrementNonce(&recvNonce)
-            try deliverIncoming(payload)
+            if datagramMode {
+                deliverDatagram(payload)
+            } else {
+                try deliverIncoming(payload)
+            }
         }
     }
 
@@ -501,8 +575,17 @@ final class SnellConnection: @unchecked Sendable {
             let payloadCipher = try receiveExactly(length + 16)
             let payload = try aead.open(payloadCipher, nonce: recvNonce)
             snellIncrementNonce(&recvNonce)
-            try deliverIncoming(payload)
+            if datagramMode {
+                deliverDatagram(payload)
+            } else {
+                try deliverIncoming(payload)
+            }
         }
+    }
+
+    /// UDP 模式下每个记录就是服务端的一帧（含 ResponseReady）。
+    private func deliverDatagram(_ payload: Data) {
+        datagramHandler?(payload)
     }
 
     /// 首帧首字节是服务端的命令（0=成功），从数据里去掉。
@@ -635,6 +718,181 @@ final class SnellBox<T>: @unchecked Sendable {
     }
 }
 
+// MARK: - UDP-over-TCP（CommandUDP）
+
+/// Snell 的 UDP 帧格式（与 icpz/open-snell 的 handleUDPRequest 对齐）：
+///
+///     请求：[0x01][hlen][host][port][payload]（hlen=0 时后跟 0x04/0x06 + IP）
+///     响应：[0x04|0x06][IP][port][payload]（只回 IP，域名响应服务端不生成）
+///
+/// 地址格式是 Snell 自己的一套，不是 SOCKS5。
+enum SnellUDPFrame {
+    static func encode(host: String, port: UInt16, payload: Data) -> Data? {
+        var out = Data([0x01])
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            out.append(contentsOf: [0x00, 0x04])
+            withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
+        } else if inet_pton(AF_INET6, host, &v6) == 1 {
+            out.append(contentsOf: [0x00, 0x06])
+            withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
+        } else {
+            let bytes = Array(host.utf8)
+            guard !bytes.isEmpty, bytes.count <= 255 else { return nil }
+            out.append(UInt8(bytes.count))
+            out.append(contentsOf: bytes)
+        }
+        out.append(UInt8(port >> 8))
+        out.append(UInt8(port & 0xff))
+        out.append(payload)
+        // Snell 单帧上限 0x3fff（UDP 数据报不能跨帧）
+        guard out.count <= 0x3fff else { return nil }
+        return out
+    }
+
+    static func decode(_ frame: Data) -> (payload: Data, address: String)? {
+        guard let first = frame.first, frame.count >= 3 else { return nil }
+        var offset: Int
+        var host: String
+        switch first {
+        case 4:
+            guard frame.count >= 1 + 4 + 2 else { return nil }
+            var addr = in_addr()
+            let bytes = [UInt8](frame[1..<5])
+            withUnsafeMutableBytes(of: &addr) { raw in
+                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            host = String(cString: buf)
+            offset = 5
+        case 6:
+            guard frame.count >= 1 + 16 + 2 else { return nil }
+            var addr = in6_addr()
+            let bytes = [UInt8](frame[1..<17])
+            withUnsafeMutableBytes(of: &addr) { raw in
+                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
+                return nil
+            }
+            host = String(cString: buf)
+            offset = 17
+        default:
+            return nil
+        }
+        let port = UInt16(frame[offset]) << 8 | UInt16(frame[offset + 1])
+        offset += 2
+        let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        return (Data(frame[offset...]), address)
+    }
+}
+
+/// 把一条 Snell UDP-over-TCP（CommandUDP）会话包装成 UDPFlowTransport。
+final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let connection: SnellConnection
+    private let lock = NSCondition()
+    private var replies: [(payload: Data, address: String)] = []
+    private var failure: Error?
+    private var closed = false
+
+    private init(connection: SnellConnection) {
+        self.connection = connection
+        connection.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    static func make(config: SnellConfig, timeout: TimeInterval) -> SnellUDPTransport? {
+        let box = TransportBox()
+        do {
+            let connection = try SnellConnection.connectUDP(
+                config: config, timeout: timeout
+            ) { frame in
+                box.transport?.handle(frame)
+            }
+            let transport = SnellUDPTransport(connection: connection)
+            box.transport = transport
+            return transport
+        } catch {
+            SnellLog.log("snell UDP 会话失败：\(error)")
+            return nil
+        }
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        if isClosed { return nil }
+        guard let frame = SnellUDPFrame.encode(host: host, port: port, payload: payload) else {
+            return DialerError.badConfig("snell UDP 目标地址或载荷过大")
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        let result = SnellBox<Error?>(nil)
+        connection.sendDatagram(frame) { error in
+            result.value = error
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + 10) == .timedOut {
+            return DialerError.transport("snell UDP 发送超时")
+        }
+        return result.value
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        lock.lock()
+        while replies.isEmpty && failure == nil && !closed {
+            lock.wait()
+        }
+        if replies.isEmpty {
+            lock.unlock()
+            return nil
+        }
+        let reply = replies.removeFirst()
+        lock.unlock()
+        return reply
+    }
+
+    func close() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        closed = true
+        lock.broadcast()
+        lock.unlock()
+        connection.cancel()
+    }
+
+    private func handle(_ frame: Data) {
+        // 会话建立时服务端先回 ResponseReady（单字节 0）
+        if frame.count == 1 && frame.first == 0 { return }
+        guard let reply = SnellUDPFrame.decode(frame) else { return }
+        lock.lock()
+        replies.append(reply)
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        failure = error
+        closed = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    private final class TransportBox: @unchecked Sendable {
+        weak var transport: SnellUDPTransport?
+    }
+}
+
 // MARK: - Dialer / ProxyStream
 
 final class SnellDialer: ProxyDialer, @unchecked Sendable {
@@ -692,6 +950,13 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         if version == 6 && !(12...255).contains(
             (config["psk"] ?? config["password"] ?? "").utf8.count) { return false }
         return true
+    }
+
+    /// UDP：v3+ 才支持 CommandUDP。每条 UDP 5-tuple 会话一条 TCP 连接。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard let config, config.version >= 3 else { return nil }
+        return SnellUDPTransport.make(config: config, timeout: 10)
     }
 
     func connect(host: String, port: UInt16,
