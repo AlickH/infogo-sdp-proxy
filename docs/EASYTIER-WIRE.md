@@ -261,7 +261,10 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   Create + 新 root key），因此两端**同时互拨**、且同时在两条链路上完成握手时，
   后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
   已验证的场景（单向拨号、经中继）不受影响。
-- **KCP/WireGuard 传输**：未实现。
+- **WireGuard 传输**：未实现（官方 `wg://`）。
+- **KCP 不是传输**：官方 v2.6.x 的 `IpScheme` 只有 tcp/udp/wg/quic/ws/wss/faketcp，没有
+  `kcp://`；KCP 只作为网关代理存在（`--enable-kcp-proxy`，`KcpSrc`/`KcpDst` + `kcp-sys`），
+  不是 tunnel，无法按 transport 对齐。
 - **QUIC 传输已实现**（`quic://`，`ETQUICTransport.swift` + SwiftQUIC
   `Configuration.plaintext`）。官方 v2.6.4 的 `easytier/Cargo.toml` 用
   `quinn-plaintext = 0.3.0`（feature `quic`），`tunnel/quic.rs` 里服务端/

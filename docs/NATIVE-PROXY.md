@@ -484,7 +484,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
     （数据帧带 exit 标记，对端必须 `enable-exit-node` 才接收）。
   - **传输**：UDP（POSIX socket，同一端口任意收发）、TCP/TLS、WebSocket（ws/wss）
     三类链路可混用；发送按「该地址从哪条链路收到过」回包，未知地址按 scheme
-    建链。QUIC / KCP / WireGuard 三种上游传输**未实现**（都需要独立的可靠性/
+    建链。QUIC 已实现；WireGuard 传输未实现（KCP 在官方 2.6.x 里不是传输，只有网关代理）（都需要独立的可靠性/
     握手层，代码量与验证成本大；UDP+TCP+WS 已覆盖「UDP 被墙」的降级路径）。
   - **MagicDNS**：A/AAAA/PTR/SOA，TTL=1，多 zone（一网络一 zone，各引擎只答
     自己的 zone），zone 内未知名字返回 NXDOMAIN、zone 外不答复；接入 DNS
