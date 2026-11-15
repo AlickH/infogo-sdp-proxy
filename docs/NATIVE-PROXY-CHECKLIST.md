@@ -31,7 +31,7 @@
 - [x] trojan：h2 / quic 等 `network` 变体 — 验证：sing-box 1.13.0 trojan inbound（transport=http / quic）+ 本机 TCP echo，tcp/ws/grpc/h2/quic 五种 network 均 64KB 回显一致（`scripts/run-trojan-transport-selftest.sh`，2026-11-15）
 - [x] ss/ss2022：ChaCha 多用户 — 验证：按 SIP022/023 自写参考服务端（身份头 AES-256-ECB + ChaCha20-Poly1305 会话），chacha/aes-128/aes-256 三种方式各带 2 层身份头、96KB 回显一致（`scripts/run-ss2022-multiuser-selftest.sh`，2026-11-15）
 - [x] snell：UDP-over-TCP（CommandUDP） — 验证：open-snell（v3）与 opensnell（v4/v5）真实服务端 + 本机 UDP echo，32/1200/8192B 回显一致（`scripts/run-snell-udp-selftest.sh`，2026-11-15）
-- [ ] snell：v1–3 http/tls obfs
+- [x] snell：v1–3 http/tls obfs — 验证：open-snell 服务端（obfs=http / tls）+ 本机 TCP echo，v1/v2/v3 × http/tls 各 64B 与 1MB 回显一致，plain 与 v4/v5/v6 回归通过（`scripts/run-snell-native-selftest.sh`，2026-11-15）
 - [ ] sudoku：HTTP 隧道模式（stream/poll/ws）
 - [ ] sudoku：multiplex
 - [ ] sudoku：64 字节拆分私钥（edwards25519 标量乘）

@@ -81,7 +81,7 @@ wait_for_log() {
 }
 
 run_versions() {
-    local label="$1" server="$2" versions="$3" psk="$4" mode="${5:-}"
+    local label="$1" server="$2" versions="$3" psk="$4" mode="${5:-}" obfs="${6:-off}"
     local port config log
     port=$(free_tcp_port)
     config="$D/$label.conf"
@@ -108,7 +108,7 @@ EOF
 [snell-server]
 listen = 127.0.0.1:$port
 psk = $psk
-obfs = off
+obfs = $obfs
 EOF
         "$server" -c "$config" > "$log" 2>&1 &
     fi
@@ -120,9 +120,9 @@ EOF
     fi
 
     for version in $versions; do
-        echo "==> snell v${version}（${label} server=${port}）"
+        echo "==> snell v${version}（${label} server=${port} obfs=${obfs}）"
         SNELL_PORT="$port" SNELL_PSK="$psk" SNELL_VERSION="$version" \
-        SNELL_MODE="$mode" "$D/probe"
+        SNELL_MODE="$mode" SNELL_OBFS="$obfs" "$D/probe"
     done
 
     kill "$SERVER_PID" 2>/dev/null || true
@@ -135,6 +135,12 @@ if [ ! -x "$OPEN_SNELL_SERVER" ] || [ ! -x "$OPENSNELL_SERVER" ]; then
     exit 1
 fi
 
+if [ "${SNELL_SKIP_OBFS:-0}" = "1" ]; then
+    echo "SKIP snell v1-v3 obfs（SNELL_SKIP_OBFS=1）"
+else
+    run_versions "v1-v3-http" "$OPEN_SNELL_SERVER" "1 2 3" "testpass" "" "http"
+    run_versions "v1-v3-tls"  "$OPEN_SNELL_SERVER" "1 2 3" "testpass" "" "tls"
+fi
 run_versions "v1-v3" "$OPEN_SNELL_SERVER" "1 2 3" "testpass"
 run_versions "v4-v5" "$OPENSNELL_SERVER" "4 5" "testpass"
 
@@ -146,5 +152,5 @@ else
     echo "SKIP snell v6（缺少 mihomo：$MIHOMO；可设 SNELL_SKIP_V6=1 消除提示）"
 fi
 
-echo "SKIP snell UDP-over-TCP（CommandUDP）：本实现只覆盖 TCP 代理，未声称支持"
-echo "PASS Snell（v1-v5 plain + v6 unshaped）"
+echo "Snell UDP-over-TCP 由 scripts/run-snell-udp-selftest.sh 覆盖"
+echo "PASS Snell（v1-v3 plain/http/tls obfs + v4-v5 + v6 unshaped）"

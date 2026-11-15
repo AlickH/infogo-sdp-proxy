@@ -5,18 +5,20 @@ import CryptoKit
 ///
 /// 环境变量：
 ///   SNELL_SERVER SNELL_PORT SNELL_PSK SNELL_VERSION SNELL_MODE
+///   SNELL_OBFS SNELL_OBFS_HOST（v1–v3 的 simple-obfs：http / tls）
 ///
 /// 覆盖：请求头、Argon2id 密钥派生、v1 ChaCha20-Poly1305 / v2-v5 AES-128-GCM
 /// 的帧收发、半关闭、64B 与 1MB 回显。SNELL_MODE 只对 v6 有意义（unshaped）。
 ///
-/// Snell 的 UDP-over-TCP（CommandUDP）不在本实现范围内，脚本会明确标注
-/// 未覆盖，而不是假装通过。
+/// UDP-over-TCP（CommandUDP）由 `run-snell-udp-selftest.sh` 单独覆盖。
 
 let server = selftestEnv("SNELL_SERVER", "127.0.0.1")
 let port = UInt16(selftestEnv("SNELL_PORT")) ?? 0
 let psk = selftestEnv("SNELL_PSK", "testpass")
 let version = Int(selftestEnv("SNELL_VERSION", "4")) ?? 4
 let mode = selftestEnv("SNELL_MODE")
+let obfs = selftestEnv("SNELL_OBFS")
+let obfsHost = selftestEnv("SNELL_OBFS_HOST", "bing.com")
 
 nonisolated(unsafe) var dialer: SnellDialer!
 nonisolated(unsafe) var echo: EchoServers!
@@ -74,9 +76,13 @@ struct SnellNativeSelfTest {
             "psk": psk, "version": String(version),
         ]
         if !mode.isEmpty { config["mode"] = mode }
+        if !obfs.isEmpty {
+            config["obfs"] = obfs
+            config["obfs-host"] = obfsHost
+        }
         dialer = SnellDialer(name: "selftest", config: config)
 
-        print("=== snell v\(version)\(mode.isEmpty ? "" : " mode=\(mode)") "
+        print("=== snell v\(version)\(mode.isEmpty ? "" : " mode=\(mode)")\(obfs.isEmpty ? "" : " obfs=\(obfs)") "
               + "TCP echo=\(echo.tcpPort) ===")
         roundTrip("TCP 小包", size: 64)
         roundTrip("TCP 1MB", size: 1024 * 1024)

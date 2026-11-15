@@ -29,8 +29,8 @@ private enum SnellLog {
 /// UDP（CommandUDP）走同一条 TCP 连接的 AEAD 记录：每个记录就是一个
 /// 数据报（见文件末尾的 SnellUDPTransport）。v1/v2 没有 UDP 命令，v3+ 才有。
 ///
-/// 不实现的变体（obfs=tls/http、v6 shaped）由 `SnellDialer.supports` 明确
-/// 拒绝并记录错误，不静默降级。
+/// v1–v3 的 simple-obfs（http / tls）在 SnellObfs 里实现；v6 shaped 及其它
+/// 未实现的变体由 `SnellDialer.supports` 明确拒绝并记录错误，不静默降级。
 enum SnellError: LocalizedError {
     case config(String)
     case transport(String)
@@ -52,12 +52,18 @@ struct SnellConfig {
     let port: UInt16
     let psk: [UInt8]
     let version: Int
+    /// v1–v3 的 simple-obfs："" / "http" / "tls"
+    let obfs: String
+    let obfsHost: String
 
-    init(server: String, port: UInt16, psk: [UInt8], version: Int) {
+    init(server: String, port: UInt16, psk: [UInt8], version: Int,
+         obfs: String = "", obfsHost: String = "bing.com") {
         self.server = server
         self.port = port
         self.psk = psk
         self.version = version
+        self.obfs = obfs
+        self.obfsHost = obfsHost
     }
 
     var legacy: Bool { version < 4 }
@@ -138,6 +144,239 @@ private func snellSwapPadding(_ padding: inout Data, _ payloadCipher: inout Data
     }
 }
 
+// MARK: - simple-obfs（v1–v3 的 http / tls）
+
+/// Snell v1–v3 的混淆层（simple-obfs，与 open-snell 的 components/simple-obfs 对齐）。
+///
+/// - http：首次写入包成一个 `GET http://host/` 请求（Body 就是首块数据），
+///   之后是裸字节；首次读取先吃掉服务端的 HTTP 101 响应头。
+/// - tls：首次写入是一个假 ClientHello，首块数据塞在 session ticket 扩展里；
+///   之后每块写成 `17 03 03 len` 记录。首次读取跳过服务端 105 字节假
+///   ServerHello，之后每条记录去掉 5 字节头。
+private final class SnellObfs {
+    enum Mode { case http, tls }
+
+    private let conn: NWConnection
+    private let mode: Mode
+    private let host: String
+    private let port: UInt16
+    private var firstWrite = true
+    private var firstRead = true
+    private var inbound = Data()
+    private var firstResponseHeader = Data()
+
+    init(mode: Mode, host: String, port: UInt16, conn: NWConnection) {
+        self.mode = mode
+        self.host = host
+        self.port = port
+        self.conn = conn
+    }
+
+    func write(_ data: Data) throws {
+        if firstWrite {
+            firstWrite = false
+            switch mode {
+            case .http: try writeRaw(httpRequest(body: data))
+            case .tls: try writeRaw(tlsClientHello(data: data))
+            }
+            return
+        }
+        switch mode {
+        case .http:
+            try writeRaw(data)
+        case .tls:
+            var offset = 0
+            while offset < data.count {
+                let end = min(data.count, offset + 16 * 1024)
+                var record = Data([0x17, 0x03, 0x03])
+                let length = UInt16(end - offset)
+                record.append(UInt8(length >> 8))
+                record.append(UInt8(length & 0xff))
+                record.append(data.subdata(in: offset..<end))
+                try writeRaw(record)
+                offset = end
+            }
+        }
+    }
+
+    func read(max: Int) throws -> Data {
+        while inbound.isEmpty {
+            if firstRead {
+                firstRead = false
+                try readFirstResponse()
+            } else {
+                try readNextRecord()
+            }
+        }
+        let take = min(max, inbound.count)
+        let out = Data(inbound.prefix(take))
+        inbound.removeFirst(take)
+        return out
+    }
+
+    private func readFirstResponse() throws {
+        switch mode {
+        case .http:
+            while true {
+                let chunk = try readRaw(max: 4096)
+                firstResponseHeader.append(chunk)
+                if let range = firstResponseHeader.range(of: Data("\r\n\r\n".utf8)) {
+                    inbound.append(firstResponseHeader.suffix(from: range.upperBound))
+                    return
+                }
+                if firstResponseHeader.count > 64 * 1024 {
+                    throw SnellError.protocolError("obfs http 响应头过长")
+                }
+            }
+        case .tls:
+            _ = try readExactlyRaw(105)          // 假 ServerHello
+            let length = try readLengthPrefix()
+            inbound.append(try readExactlyRaw(length))
+        }
+    }
+
+    private func readNextRecord() throws {
+        switch mode {
+        case .http:
+            inbound.append(try readRaw(max: 64 * 1024))
+        case .tls:
+            let header = try readExactlyRaw(3)
+            guard header.count == 3, header[header.startIndex] == 0x17,
+                  header[header.startIndex + 1] == 0x03 else {
+                throw SnellError.protocolError("obfs tls 记录头无效")
+            }
+            let length = try readLengthPrefix()
+            inbound.append(try readExactlyRaw(length))
+        }
+    }
+
+    private func readLengthPrefix() throws -> Int {
+        let data = try readExactlyRaw(2)
+        return Int(data[data.startIndex]) << 8 | Int(data[data.startIndex + 1])
+    }
+
+    private func httpRequest(body: Data) -> Data {
+        let key = snellRandomBytes(16).base64EncodedString()
+        var out = Data()
+        out.append(contentsOf: "GET http://\(host)/ HTTP/1.1\r\n".utf8)
+        out.append(contentsOf: "Host: \(host):\(port)\r\n".utf8)
+        out.append(contentsOf: "User-Agent: curl/7.\(Int.random(in: 0...53)).\(Int.random(in: 0...1))\r\n".utf8)
+        out.append(contentsOf: "Upgrade: websocket\r\n".utf8)
+        out.append(contentsOf: "Connection: Upgrade\r\n".utf8)
+        out.append(contentsOf: "Sec-WebSocket-Key: \(key)\r\n".utf8)
+        out.append(contentsOf: "Content-Length: \(body.count)\r\n".utf8)
+        out.append(contentsOf: "\r\n".utf8)
+        out.append(body)
+        return out
+    }
+
+    /// 与 open-snell 的 makeClientHelloMsg 字节一致（首块数据放在
+    /// session ticket 扩展；服务端按固定偏移跳过前面的 ClientHello）。
+    private func tlsClientHello(data: Data) -> Data {
+        let random = snellRandomBytes(28)
+        let sessionID = snellRandomBytes(32)
+        let serverName = Array(host.utf8)
+        var out = Data()
+        out.append(contentsOf: [22, 0x03, 0x01])
+        let recordLength = 212 + data.count + serverName.count
+        out.append(UInt8((recordLength >> 8) & 0xff))
+        out.append(UInt8(recordLength & 0xff))
+        out.append(contentsOf: [1, 0])
+        let handshakeLength = 208 + data.count + serverName.count
+        out.append(UInt8((handshakeLength >> 8) & 0xff))
+        out.append(UInt8(handshakeLength & 0xff))
+        out.append(contentsOf: [0x03, 0x03])
+        var timestamp = UInt32(Date().timeIntervalSince1970).bigEndian
+        withUnsafeBytes(of: &timestamp) { out.append(contentsOf: $0) }
+        out.append(random)
+        out.append(32)
+        out.append(sessionID)
+        out.append(contentsOf: [0x00, 0x38])
+        out.append(contentsOf: [
+            0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b,
+            0xc0, 0x2f, 0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27,
+            0x00, 0x67, 0xc0, 0x0a, 0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33,
+            0x00, 0x9d, 0x00, 0x9c, 0x00, 0x3d, 0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+        ])
+        out.append(contentsOf: [0x01, 0x00])
+        let extensionsLength = 79 + data.count + serverName.count
+        out.append(UInt8((extensionsLength >> 8) & 0xff))
+        out.append(UInt8(extensionsLength & 0xff))
+        out.append(contentsOf: [0x00, 0x23])
+        out.append(UInt8((data.count >> 8) & 0xff))
+        out.append(UInt8(data.count & 0xff))
+        out.append(data)
+        out.append(contentsOf: [0x00, 0x00])
+        let sniLength = serverName.count + 5
+        out.append(UInt8((sniLength >> 8) & 0xff))
+        out.append(UInt8(sniLength & 0xff))
+        let listLength = serverName.count + 3
+        out.append(UInt8((listLength >> 8) & 0xff))
+        out.append(UInt8(listLength & 0xff))
+        out.append(0)
+        out.append(UInt8((serverName.count >> 8) & 0xff))
+        out.append(UInt8(serverName.count & 0xff))
+        out.append(contentsOf: serverName)
+        out.append(contentsOf: [0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02])
+        out.append(contentsOf: [0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08,
+                                0x00, 0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18])
+        out.append(contentsOf: [0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e])
+        out.append(contentsOf: [
+            0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x05, 0x01, 0x05, 0x02, 0x05, 0x03, 0x04, 0x01,
+            0x04, 0x02, 0x04, 0x03, 0x03, 0x01, 0x03, 0x02, 0x03, 0x03, 0x02, 0x01, 0x02, 0x02,
+            0x02, 0x03,
+        ])
+        out.append(contentsOf: [0x00, 0x16, 0x00, 0x00])
+        out.append(contentsOf: [0x00, 0x17, 0x00, 0x00])
+        return out
+    }
+
+    // MARK: 原始收发
+
+    private func writeRaw(_ data: Data) throws {
+        guard !data.isEmpty else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SnellBox<Error?>(nil)
+        conn.send(content: data, completion: .contentProcessed { error in
+            box.value = error
+            semaphore.signal()
+        })
+        if semaphore.wait(timeout: .now() + 30) == .timedOut {
+            throw SnellError.transport("obfs 发送超时")
+        }
+        if let error = box.value {
+            throw SnellError.transport(error.localizedDescription)
+        }
+    }
+
+    private func readRaw(max: Int) throws -> Data {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
+        conn.receive(minimumIncompleteLength: 1, maximumLength: max) { data, _, complete, error in
+            box.value = (data, complete, error)
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + 60) == .timedOut {
+            throw SnellError.transport("obfs 接收超时")
+        }
+        let (data, complete, error) = box.value
+        if let error { throw SnellError.transport(error.localizedDescription) }
+        if let data, !data.isEmpty { return data }
+        if complete { throw SnellError.eof }
+        return Data()
+    }
+
+    private func readExactlyRaw(_ count: Int) throws -> Data {
+        var out = Data()
+        while out.count < count {
+            let chunk = try readRaw(max: count - out.count)
+            if chunk.isEmpty { continue }
+            out.append(chunk)
+        }
+        return out
+    }
+}
+
 // MARK: - 连接
 
 /// 一条 Snell TCP 连接：负责请求头、加解密帧和收发缓冲。
@@ -169,6 +408,7 @@ final class SnellConnection: @unchecked Sendable {
     /// 不拼接成字节流（Snell 的 UDP 帧边界就是一个 AEAD 记录）。
     private let datagramMode: Bool
     private let datagramHandler: ((Data) -> Void)?
+    private let obfs: SnellObfs?
 
     var onFailure: ((Error) -> Void)? {
         get {
@@ -193,6 +433,15 @@ final class SnellConnection: @unchecked Sendable {
         self.conn = conn
         self.datagramMode = datagramMode
         self.datagramHandler = datagramHandler
+        if config.obfs == "http" {
+            self.obfs = SnellObfs(mode: .http, host: config.obfsHost,
+                                  port: config.port, conn: conn)
+        } else if config.obfs == "tls" {
+            self.obfs = SnellObfs(mode: .tls, host: config.obfsHost,
+                                  port: config.port, conn: conn)
+        } else {
+            self.obfs = nil
+        }
     }
 
     static func connect(config: SnellConfig, host: String, port: UInt16,
@@ -353,6 +602,10 @@ final class SnellConnection: @unchecked Sendable {
 
     private func sendRaw(_ data: Data) throws {
         guard !data.isEmpty else { return }
+        if let obfs {
+            try obfs.write(data)
+            return
+        }
         let semaphore = DispatchSemaphore(value: 0)
         let box = SnellBox<Error?>(nil)
         conn.send(content: data, completion: .contentProcessed { error in
@@ -486,6 +739,14 @@ final class SnellConnection: @unchecked Sendable {
 
     private func receiveExactly(_ count: Int) throws -> Data {
         var out = Data()
+        if let obfs {
+            while out.count < count {
+                let chunk = try obfs.read(max: count - out.count)
+                if chunk.isEmpty { throw SnellError.eof }
+                out.append(chunk)
+            }
+            return out
+        }
         while out.count < count {
             let semaphore = DispatchSemaphore(value: 0)
             let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
@@ -908,7 +1169,13 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         let psk = config["psk"] ?? config["password"] ?? ""
         let version = Int(config["version"] ?? "") ?? 4
         let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        let obfs = (config["obfs"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        let obfsOptions = maps["obfs-opts"] ?? [:]
+        var obfs = (config["obfs"] ?? obfsOptions["mode"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if obfs == "none" || obfs == "off" { obfs = "" }
+        var obfsHost = (config["obfs-host"] ?? obfsOptions["host"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if obfsHost.isEmpty { obfsHost = "bing.com" }
 
         var error: String?
         if server.isEmpty || port == 0 {
@@ -917,8 +1184,10 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             error = "snell 需要 psk"
         } else if !(1...6).contains(version) {
             error = "snell 只支持 version=1..6，收到 \(version)"
-        } else if !obfs.isEmpty {
+        } else if !["", "http", "tls"].contains(obfs) {
             error = "snell 原生不支持 obfs=\(obfs)"
+        } else if version == 6 && !obfs.isEmpty {
+            error = "snell v6 不支持 simple-obfs"
         } else if version == 6 && mode != "unshaped" {
             error = "snell v6 原生只支持 mode=unshaped，收到 \(mode.isEmpty ? "default" : mode)"
         } else if version == 6 && !(12...255).contains(psk.utf8.count) {
@@ -931,7 +1200,8 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         } else {
             self.configError = nil
             self.config = SnellConfig(server: server, port: port,
-                                      psk: Array(psk.utf8), version: version)
+                                      psk: Array(psk.utf8), version: version,
+                                      obfs: obfs, obfsHost: obfsHost)
         }
     }
 
@@ -944,7 +1214,12 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
               !(config["psk"] ?? config["password"] ?? "").isEmpty else { return false }
         let version = Int(config["version"] ?? "") ?? 4
         guard (1...6).contains(version) else { return false }
-        if !(config["obfs"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        let obfsOptions = maps["obfs-opts"] ?? [:]
+        var obfs = (config["obfs"] ?? obfsOptions["mode"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if obfs == "none" || obfs == "off" { obfs = "" }
+        guard ["", "http", "tls"].contains(obfs) else { return false }
+        if version == 6 && !obfs.isEmpty { return false }
         let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         if version == 6 && mode != "unshaped" { return false }
         if version == 6 && !(12...255).contains(
