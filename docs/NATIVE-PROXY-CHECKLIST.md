@@ -68,7 +68,7 @@
 ## 后续（KCP 相关）
 
 - [ ] EasyTier KCP 代理（`enable_kcp_proxy` / `disable_kcp_input` / `disable_relay_kcp`）：把虚拟网内 TCP 流转成 KCP，经任意 peer transport 传输，对端不支持时回退 TCP — 进行中
-- [ ] Shadowsocks + kcptun 兼容层：复用同一份 Swift KCP 核心，按 kcptun 的头部与可选 crypt 对齐（高丢包线路下保 SS 吞吐）
+- [x] Shadowsocks + kcptun 兼容层 — 验证：复用 `ETKCP` ARQ 核心，按 kcp-go/kcptun 线上格式实现 UDP 层（PBKDF2-SHA1(key, "kcp-go", 4096, 32)、nonce+CRC32 包头、AES-CFB 变体与 none/null）、smux v2（SYN/PSH/FIN/UPD/NOP + 流控）与 snappy framed 压缩；KCP 参数 fast3（nodelay=1 interval=10 resend=2 nc=1）、mtu 1350（扣除 crypt 包头）。`scripts/run-kcptun-selftest.sh` 用本机 kcptun 服务端（编译自 xtaci/kcptun a958ca5，`--datashard 0 --parityshard 0 --smuxver 2`）+ sing-box ss 服务端 + echo：aes/aes-128/aes-192/none × 64B/64KB/1MB 回显一致。10% UDP 丢包代理下 1MB 仍完成：无丢包中位 122ms、10% 丢包中位 364ms；同机直连 ss 中位 7ms 仅作基线——TCP 路径无法用 UDP 代理注入同等丢包，不是同条件对比。负向：错误 key、对端不是 kcptun 都按 6s 握手超时明确报错；crypt=salsa20 在配置阶段报错。未实现：FEC（要求服务端 `--datashard 0 --parityshard 0`）、smuxver=1、ss2022 叠 kcptun（经典 AEAD 才支持）；压缩按 kcptun 默认开启，只有订阅的 plugin-opts.nocomp 能关。Release 构建通过（CODE_SIGNING_ALLOWED=NO，`CONFIGURATION_BUILD_DIR=build/kcptun`）。2026-11-16；提交 1869f4e
 
 ## 高难度（架构级）
 
