@@ -59,7 +59,7 @@ echo "编译 Tsbridge: target=$TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
 #                 我们接管，永远不会走到 mihomo 这条。属于重复实现。
 #
 # zerotier / easytier / mieru / openvpn 这些是**独有的能力**，不砍。
-TAGS="${TSBRIDGE_TAGS:-${MIHOMO_TAGS:-no_tailscale}}"
+TAGS="${TSBRIDGE_TAGS:-nomihomo}"
 echo "构建标签: $TAGS"
 gomobile bind -target="$TARGET" -tags="$TAGS" -o "$OUT" tsbridge
 
