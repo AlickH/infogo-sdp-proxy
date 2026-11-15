@@ -65,7 +65,9 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
   `10.144.144.2/24`、`10.144.144.3/24`，next hop 为 `DIRECT`；
 - Swift A 发出的 ICMP 与 UDP 数据报经官方节点转发到 B，B 的回包再经官方节点
   回到 A（**双向**，官方节点在数据路径上）；
-- 两个 Swift 节点都能从官方节点的 OSPF 同步里学到对方的虚拟 IP。
+- 两个 Swift 节点都能从官方节点的 OSPF 同步里学到对方的虚拟 IP；
+- **TCP 直连也已验证**：A 额外 dial B 的 TCP listener，B 侧出现 inbound
+  链接，A 的路由表优先走直连（不经官方节点）。
 
 ## 4. 未实现 / 未验证
 

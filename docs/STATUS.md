@@ -177,7 +177,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 双向会话/peer/路由/IPv4 包 8/8（UDPTransport 改为 POSIX socket） |
 | EasyTier 客户端能力 | NAT 类型探测（7 类，本机 STUN/NAT 模拟器验证）/ 打洞（退避重试、直连提升、停中继仍通）/ 多跳中继 / advertised-routes 与子网代理 / 出口节点 / MagicDNS（A/AAAA/PTR/SOA/多 zone，dig 验证）/ UDP+TCP+WS 多传输 → `run-easytier-client-suite.sh` 21/21、`run-easytier-core-unit.sh` 27/27 |
-| EasyTier 未覆盖 | QUIC/KCP/WG 传输未实现；真实 WAN 穿透成功率、双设备、与官方 Rust 节点的线级互通（协议不同）待验证 |
+| EasyTier 未覆盖 | 官方 v2.6.4 wire（TCP/握手/网络 AES-GCM/OSPF/中继）已互通并本机实测（`docs/EASYTIER-WIRE.md`）；secure mode（Noise）、QUIC/KCP/WG 传输、NAT 打洞、子网代理 NAT、出口节点待实现；真实 WAN/双设备待验证 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |

@@ -477,7 +477,13 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
       模拟器 + `dig`，21 项——NAT 七种分类、中继+子网代理、出口节点正反例、
       打洞成功后杀掉中继仍通、UDP/TCP/WS 混合互通、MagicDNS 全记录类型与多 zone。
   - 仍待验证：真实 WAN 下的 NAT 穿透成功率（本机模拟器只验证分类与策略）、
-    双设备/真机、状态 UI、与官方 Rust 节点的线级互通（协议不同，做不到）。
+    双设备/真机、状态 UI。
+  - **2026-11-15 更新：线级互通已实现。** 新增
+    `Vendor/SpotierCore/EasyTierWire/`，按官方 v2.6.4 wire 重写帧/握手/
+    网络级 AES-GCM/RPC/OSPF，TCP 直连与经官方节点中继都已本机实测；
+    详见 `docs/EASYTIER-WIRE.md` 和 `scripts/run-easytier-wire-interop.sh`。
+    secure mode（Noise_XX）、UDP/WS/QUIC、NAT 打洞、子网代理 NAT、
+    出口节点仍未实现。
 ### 4.23 传输轮子：用宽松许可的 C 库，而不是全部手写或默认回 Go
 
 对 Surge 5.23 的 NE 二进制做过一次只读核对（`strings`/符号，不涉及反编译）：
