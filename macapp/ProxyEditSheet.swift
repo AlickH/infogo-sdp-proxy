@@ -238,9 +238,13 @@ struct SDPAuthSheet: View {
             }
         }
         .frame(width: 480, height: 460)
-        .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
+        .sheetChrome(confirmTitle: isScanning ? "刷新" : (hasNode ? "重新登录" : "创建"),
                      onCancel: { dismiss() },
-                     onConfirm: { if hasNode { app.relogin() } else { create() } })
+                     onConfirm: {
+                         if isScanning { app.refreshQR() }
+                         else if hasNode { app.relogin() }
+                         else { create() }
+                     })
         .onAppear {
             if app.engine.token == nil { app.relogin() }
         }
