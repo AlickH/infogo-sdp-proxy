@@ -1,0 +1,84 @@
+# EasyTier 线级互通（Swift 实现）
+
+`Vendor/SpotierCore` 原来是一套**自有线协议**（`spotier.v2.*` 域名派生、32 字节
+帧头、自定义控制消息），与官方 EasyTier 节点不能互通。本文记录把它替换为
+**官方 EasyTier v2.6.x 线协议** 的实现、验证方法与边界。
+
+目标对端：官方 **v2.6.4**（GitHub 最新 release，`easytier-core 2.6.4-8428a89d`）。
+源码对照：`github.com/EasyTier/EasyTier` 标签 `v2.6.4`。
+
+## 1. 对齐的 wire 细节
+
+| 层 | 官方实现 | Swift 实现 |
+| --- | --- | --- |
+| TCP 隧道帧 | `FramedReader`：4 字节小端长度 + ZCPacket，`max_packet_size=2000` | `ETTCPSocket.readPacket/writePacket` |
+| ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
+| 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
+| 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
+| 网络密钥 | Rust `DefaultHasher`（SipHash-1-3，key=0）派生 32B digest 与 16B AES key | `ETSipHash13`、`ETNetworkSecrets` |
+| 数据面加密 | `PeerManager` 层 AES-128-GCM：`ciphertext || tag(16) || nonce(12)`，无 AAD，flags bit0=ENCRYPTED | `ETNetworkCrypto` |
+| 心跳 | `Ping=4`（小端 seq 8B）/ `Pong=5`，**不加密**，在 PeerConn 层回包 | `ETPeerLink.sendPing/handle` |
+| RPC | `RpcPacket{from,to,transaction_id,descriptor,body,is_request,...}` + `RpcRequest/RpcResponse` | `ETProto.RpcPacket` 等 |
+| OSPF | `OspfRouteRpc/SyncRouteInfo`，descriptor：domain=network name、`proto_name=service_name="OspfRouteRpc"`、method 1 | `ETWireEngine.handleRPCRequest/sendSync` |
+| 路由信息 | `RoutePeerInfo{peer_id, inst_id, ipv4_addr(Ipv4Addr), proxy_cidrs, hostname, version, network_length, peer_route_id, ...}` | `ETProto.RoutePeerInfo` |
+| 连接拓扑 | `RouteConnBitmap{peer_ids: [PeerIdVersion], bitmap}`（bit 序 `row*n+col`） | `ETWireEngine.connBitmap` |
+
+两个容易踩的坑（已在代码里注释）：
+
+1. **`PeerManagerHeader.len` 不是线上 payload 长度**。官方的 AES-GCM 加密会在
+   payload 末尾追加 28 字节 tag+nonce，但不会更新 `len`；所以收包必须以
+   **TCP 帧长度** 为准取 payload，否则解密必然 `InvalidTag`。
+2. **`RoutePeerInfo.ipv4_addr` 是 `common.Ipv4Addr`（只有 `addr` 字段）**，
+   不是 `Ipv4Inet`；前缀长度在 `RoutePeerInfo.network_length`。按 Ipv4Inet
+   编码会让官方 prost 返回 `ProstDecodeError`。
+
+## 2. 实现结构
+
+```
+Vendor/SpotierCore/EasyTierWire/
+  ETWireProtocol.swift   SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
+  ETTCPSocket.swift      TCP 连接/监听、帧读写（2000 字节上限）
+  ETPeerLink.swift       握手、Ping/Pong、加密收发、RPC 客户端/服务端
+  ETWireEngine.swift     节点：路由表、OSPF 同步、数据转发、running_info、MagicDNS
+```
+
+`ne/Merged/EasyTierEngine.swift` 仍然实现 `TunnelEngine`，只是内核从
+`MeshEngine`（自有协议）换成了 `ETWireEngine`；`Profile.Proxy.schema` 未改动。
+
+## 3. 验证（不启动 SDP 的 VPN/NE）
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
+```
+
+脚本做的事：
+
+1. `swiftc` 编译 `Vendor/SpotierCore` + `Tools/EasyTierWireInteropTest.swift`；
+2. 起官方节点：`easytier-core --no-tun -i 10.144.144.1/24 --network-name wire-interop --network-secret wire-secret -l tcp://0.0.0.0:11220`；
+3. 起两个 Swift 节点（`10.144.144.2`、`10.144.144.3`），都 TCP 连官方节点；
+4. A 向 B 发 ICMP Echo，并向 B 的 `UDP:9999` 服务发数据报；B 在用户态回包；
+5. 断言 A 收到 ICMP 与 UDP 回包，并打印官方 `easytier-cli route`。
+
+已实测结果（2026-11-15，官方 2.6.4-8428a89d）：
+
+- 官方 `easytier-cli peer` 能看到两个 Swift 节点，`route` 里有
+  `10.144.144.2/24`、`10.144.144.3/24`，next hop 为 `DIRECT`；
+- Swift A 发出的 ICMP 与 UDP 数据报经官方节点转发到 B，B 的回包再经官方节点
+  回到 A（**双向**，官方节点在数据路径上）；
+- 两个 Swift 节点都能从官方节点的 OSPF 同步里学到对方的虚拟 IP。
+
+## 4. 未实现 / 未验证
+
+- **secure mode（Noise_XX 握手）**：未实现。官方 2.6.4 默认关闭 secure mode
+  （legacy handshake + 网络级 AES-GCM）；如果对端用 `--secure-mode` / credential
+  启动，本实现会握手失败。
+- **UDP/WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP。监听地址里的 `udp://`
+  目前只在同端口开 TCP（日志会提示）。
+- **NAT 打洞 / P2P 直连**：没有候选交换与打洞；两个节点都通过官方节点中继。
+  （TCP 直连是支持的：把对端 `tcp://` 地址配进 `peers` 即可，但需要能直连到对端
+  的 TCP listener。）
+- **子网代理内核 NAT / 出口节点 / PeerCenter / IPv6 / 多网络实例**：未实现。
+- `running_info` 只输出 App 需要的字段（虚拟 IP、routes、peers.latency），不是
+  官方完整字段集。
+- App 内的 `xcodebuild ... -allowProvisioningUpdates` 需要 Xcode 已登录开发者
+  账号；本机沙箱没有账号时会停在签名阶段（详见交付说明）。

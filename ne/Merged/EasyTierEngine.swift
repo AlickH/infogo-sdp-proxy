@@ -21,7 +21,7 @@ import NetworkExtension
 final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     let name: String
     private let deviceSeed: Data
-    private let engine: MeshEngine
+    private let engine: ETWireEngine
 
     private(set) var routes: [String] = []
     /// EasyTier 的虚拟地址由内核使用，不挂到 utun 上（和 TS 相同）。
@@ -70,7 +70,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         self.name = name
         let seed = Self.loadOrCreateDeviceSeed()
         self.deviceSeed = seed
-        self.engine = MeshEngine(deviceSeed: seed)
+        self.engine = ETWireEngine(deviceSeed: seed)
     }
 
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {
@@ -124,12 +124,19 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
                 await self.engine.receivePacket(Self.packet(from: packet))
             }
         })
-        let outboundStream = engine.outboundPackets
-        tasks.append(Task { [weak self] in
-            for await packet in outboundStream {
-                self?.outbound?(packet.data)
+        engine.outboundHandler = { [weak self] data in
+            self?.outbound?(data)
+        }
+        engine.routesChanged = { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                let previous = self.routes
+                self.refreshFromRunningInfo()
+                if self.routes != previous {
+                    self.networkChange?()
+                }
             }
-        })
+        }
         tasks.append(Task { [weak self] in
             guard let self else { return }
             do {

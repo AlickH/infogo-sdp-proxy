@@ -1,0 +1,932 @@
+import CryptoKit
+import Foundation
+
+/// EasyTier v2.6.x 线协议的 Swift 实现（与官方 `easytier-core` 2.6.4 互通）。
+///
+/// 与 `Vendor/SpotierCore` 原有协议无关：这里逐字节对齐官方 Rust 实现，
+/// 包括：
+///   - TCP 隧道帧：4 字节小端长度 + 16 字节 `PeerManagerHeader` + payload
+///   - 握手：`HandshakeRequest` protobuf，magic `0xd1e1a5e1`，version 1
+///   - 网络密钥：Rust `DefaultHasher`（SipHash-1-3，key=0）派生的 32 字节
+///     network secret digest 与 16 字节 AES-GCM 密钥
+///   - 数据面：AES-128-GCM 就地加密，`ciphertext || tag || nonce(12)`，
+///     nonce = 随机 12 字节（官方 `PeerManager` 层，与 Noise 会话无关）
+///   - 控制面：`RpcPacket` + `RpcRequest/RpcResponse`，用于 OSPF 路由同步
+///
+/// 官方在默认配置（未开启 secure mode）下走"legacy handshake + 网络级
+/// AES-GCM"，也就是上面这一套；secure mode（Noise_XX）尚未实现。
+
+// MARK: - 错误
+
+enum ETWireError: Error, Equatable, LocalizedError {
+    case connectionClosed
+    case timeout
+    case malformedPacket(String)
+    case handshakeRejected(String)
+    case socketFailure(String)
+    case notRunning
+
+    var errorDescription: String? {
+        switch self {
+        case .connectionClosed: return "EasyTier 连接已关闭"
+        case .timeout: return "EasyTier 连接超时"
+        case .malformedPacket(let detail): return "EasyTier 报文格式错误：\(detail)"
+        case .handshakeRejected(let detail): return "EasyTier 握手被拒绝：\(detail)"
+        case .socketFailure(let detail): return "EasyTier socket 错误：\(detail)"
+        case .notRunning: return "EasyTier 引擎未运行"
+        }
+    }
+}
+
+// MARK: - 小端二进制
+
+extension Data {
+    mutating func etAppendLE16(_ value: UInt16) {
+        append(UInt8(value & 0xFF))
+        append(UInt8((value >> 8) & 0xFF))
+    }
+
+    mutating func etAppendLE32(_ value: UInt32) {
+        append(UInt8(value & 0xFF))
+        append(UInt8((value >> 8) & 0xFF))
+        append(UInt8((value >> 16) & 0xFF))
+        append(UInt8((value >> 24) & 0xFF))
+    }
+
+    func etReadLE32(at offset: Int) -> UInt32 {
+        let index = startIndex + offset
+        return UInt32(self[index])
+            | (UInt32(self[index + 1]) << 8)
+            | (UInt32(self[index + 2]) << 16)
+            | (UInt32(self[index + 3]) << 24)
+    }
+
+    func etReadUInt32BE(at offset: Int) -> UInt32 {
+        let index = startIndex + offset
+        return (UInt32(self[index]) << 24)
+            | (UInt32(self[index + 1]) << 16)
+            | (UInt32(self[index + 2]) << 8)
+            | UInt32(self[index + 3])
+    }
+}
+
+// MARK: - SipHash-1-3（与 Rust std DefaultHasher 一致）
+
+/// Rust `std::collections::hash_map::DefaultHasher` 是 SipHash-1-3、
+/// 密钥全 0。EasyTier 用它派生 network secret digest 与数据面密钥，
+/// 所以必须逐位一致。
+struct ETSipHash13 {
+    private var v0: UInt64 = 0x736f6d6570736575
+    private var v1: UInt64 = 0x646f72616e646f6d
+    private var v2: UInt64 = 0x6c7967656e657261
+    private var v3: UInt64 = 0x7465646279746573
+    private var tail: [UInt8] = []
+    private var length: UInt64 = 0
+
+    private static func rotl(_ x: UInt64, _ b: UInt64) -> UInt64 {
+        (x << b) | (x >> (64 - b))
+    }
+
+    private static func round(_ state: inout (UInt64, UInt64, UInt64, UInt64)) {
+        state.0 = state.0 &+ state.1
+        state.1 = rotl(state.1, 13)
+        state.1 ^= state.0
+        state.0 = rotl(state.0, 32)
+        state.2 = state.2 &+ state.3
+        state.3 = rotl(state.3, 16)
+        state.3 ^= state.2
+        state.0 = state.0 &+ state.3
+        state.3 = rotl(state.3, 21)
+        state.3 ^= state.0
+        state.2 = state.2 &+ state.1
+        state.1 = rotl(state.1, 17)
+        state.1 ^= state.2
+        state.2 = rotl(state.2, 32)
+    }
+
+    private static func littleEndianUInt64(_ bytes: ArraySlice<UInt8>) -> UInt64 {
+        var value: UInt64 = 0
+        for (index, byte) in bytes.enumerated() {
+            value |= UInt64(byte) << (8 * UInt64(index))
+        }
+        return value
+    }
+
+    mutating func write(_ data: Data) {
+        write(Array(data))
+    }
+
+    mutating func write(_ bytes: [UInt8]) {
+        length &+= UInt64(bytes.count)
+        tail.append(contentsOf: bytes)
+        var offset = 0
+        while tail.count - offset >= 8 {
+            let m = Self.littleEndianUInt64(tail[offset..<(offset + 8)])
+            v3 ^= m
+            var state = (v0, v1, v2, v3)
+            Self.round(&state)
+            (v0, v1, v2, v3) = state
+            v0 ^= m
+            offset += 8
+        }
+        if offset > 0 {
+            tail.removeFirst(offset)
+        }
+    }
+
+    /// Rust 的 `finish(&self)` 不改变状态；后续 `write` 从原状态继续。
+    func finish() -> UInt64 {
+        var state = (v0, v1, v2, v3)
+        var block: UInt64 = length << 56
+        for (index, byte) in tail.enumerated() {
+            block |= UInt64(byte) << (8 * UInt64(index))
+        }
+        state.3 ^= block
+        Self.round(&state)
+        state.0 ^= block
+        state.2 ^= 0xFF
+        Self.round(&state)
+        Self.round(&state)
+        Self.round(&state)
+        return state.0 ^ state.1 ^ state.2 ^ state.3
+    }
+}
+
+private func be64(_ value: UInt64) -> Data {
+    var data = Data()
+    data.append(UInt8((value >> 56) & 0xFF))
+    data.append(UInt8((value >> 48) & 0xFF))
+    data.append(UInt8((value >> 40) & 0xFF))
+    data.append(UInt8((value >> 32) & 0xFF))
+    data.append(UInt8((value >> 24) & 0xFF))
+    data.append(UInt8((value >> 16) & 0xFF))
+    data.append(UInt8((value >> 8) & 0xFF))
+    data.append(UInt8(value & 0xFF))
+    return data
+}
+
+enum ETNetworkSecrets {
+    /// 官方 `generate_digest_from_str`：name/secret 依次写入同一个
+    /// DefaultHasher，每 8 字节一拍，且把已生成的前缀再喂回去。
+    static func digest(networkName: String, networkSecret: String) -> Data {
+        var hasher = ETSipHash13()
+        hasher.write(Data(networkName.utf8))
+        hasher.write(Data(networkSecret.utf8))
+        var output = Data()
+        for _ in 0..<4 {
+            output.append(be64(hasher.finish()))
+            hasher.write(output)
+        }
+        return output
+    }
+
+    /// 官方 `GlobalCtx::get_128_key`：只用 network secret。
+    static func key128(networkSecret: String) -> Data {
+        var hasher = ETSipHash13()
+        hasher.write(Data(networkSecret.utf8))
+        var key = be64(hasher.finish())
+        hasher.write(key)
+        key.append(be64(hasher.finish()))
+        hasher.write(key)
+        return key
+    }
+}
+
+// MARK: - 网络级 AES-GCM
+
+/// 官方 `PeerManager` 层的数据面加密（`--disable-encryption=false`，默认）。
+final class ETNetworkCrypto {
+    private let key: SymmetricKey
+
+    init(networkSecret: String) {
+        key = SymmetricKey(data: ETNetworkSecrets.key128(networkSecret: networkSecret))
+    }
+
+    /// `ciphertext || tag(16) || nonce(12)`，与官方 `StandardAeadTail` 一致。
+    func encrypt(_ plaintext: Data) -> Data {
+        let nonceBytes = Data((0..<12).map { _ in UInt8.random(in: 0...255) })
+        guard let nonce = try? AES.GCM.Nonce(data: nonceBytes),
+              let sealed = try? AES.GCM.seal(plaintext, using: key, nonce: nonce) else {
+            return plaintext
+        }
+        var output = sealed.ciphertext
+        output.append(sealed.tag)
+        output.append(nonceBytes)
+        return output
+    }
+
+    func decrypt(_ ciphertext: Data) throws -> Data {
+        guard ciphertext.count >= 28 else {
+            throw ETWireError.malformedPacket("AEAD 载荷过短")
+        }
+        let textEnd = ciphertext.count - 12
+        let tagStart = textEnd - 16
+        let cipher = ciphertext.subdata(in: 0..<tagStart)
+        let tag = ciphertext.subdata(in: tagStart..<textEnd)
+        let nonceBytes = ciphertext.subdata(in: textEnd..<ciphertext.count)
+        do {
+            let nonce = try AES.GCM.Nonce(data: nonceBytes)
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: cipher, tag: tag)
+            return try AES.GCM.open(box, using: key)
+        } catch {
+            throw ETWireError.malformedPacket("AEAD 解密失败")
+        }
+    }
+}
+
+// MARK: - PeerManagerHeader
+
+enum ETPacketType: UInt8 {
+    case data = 1
+    case handshake = 2
+    case ping = 4
+    case pong = 5
+    case rpcRequest = 8
+    case rpcResponse = 9
+}
+
+struct ETPeerHeader: Equatable {
+    static let size = 16
+    static let encryptedFlag: UInt8 = 0b0000_0001
+
+    var from: UInt32
+    var to: UInt32
+    var type: UInt8
+    var flags: UInt8
+    var forwardCounter: UInt8
+    var reserved: UInt8
+    var length: UInt32
+
+    var isEncrypted: Bool { flags & Self.encryptedFlag != 0 }
+
+    init(
+        from: UInt32,
+        to: UInt32,
+        type: UInt8,
+        flags: UInt8 = 0,
+        forwardCounter: UInt8 = 0,
+        reserved: UInt8 = 0,
+        length: UInt32 = 0
+    ) {
+        self.from = from
+        self.to = to
+        self.type = type
+        self.flags = flags
+        self.forwardCounter = forwardCounter
+        self.reserved = reserved
+        self.length = length
+    }
+
+    func encode() -> Data {
+        var data = Data()
+        data.reserveCapacity(Self.size)
+        data.etAppendLE32(from)
+        data.etAppendLE32(to)
+        data.append(type)
+        data.append(flags)
+        data.append(forwardCounter)
+        data.append(reserved)
+        data.etAppendLE32(length)
+        return data
+    }
+
+    static func decode(_ data: Data) throws -> ETPeerHeader {
+        guard data.count >= size else {
+            throw ETWireError.malformedPacket("PeerManagerHeader 截断")
+        }
+        return ETPeerHeader(
+            from: data.etReadLE32(at: 0),
+            to: data.etReadLE32(at: 4),
+            type: data[data.startIndex + 8],
+            flags: data[data.startIndex + 9],
+            forwardCounter: data[data.startIndex + 10],
+            reserved: data[data.startIndex + 11],
+            length: data.etReadLE32(at: 12)
+        )
+    }
+}
+
+struct ETPacket {
+    var header: ETPeerHeader
+    var payload: Data
+
+    func encode() -> Data {
+        var output = header.encode()
+        output.append(payload)
+        return output
+    }
+
+    /// 以 **TCP 帧长度** 为准取 payload。
+    ///
+    /// 官方 `PeerManagerHeader.len` 是加密前的长度：AES-GCM 会在 payload
+    /// 尾部追加 tag+nonce（28 字节）但不更新该字段，所以按 `header.length`
+    /// 截取会把 AEAD 尾截掉，导致解密失败。
+    static func decode(_ data: Data) throws -> ETPacket {
+        let header = try ETPeerHeader.decode(data)
+        guard data.count >= ETPeerHeader.size else {
+            throw ETWireError.malformedPacket("payload 截断")
+        }
+        let start = data.startIndex + ETPeerHeader.size
+        let payload = data.subdata(in: start..<data.endIndex)
+        return ETPacket(header: header, payload: payload)
+    }
+}
+
+// MARK: - protobuf
+
+enum PBValue: Equatable {
+    case varint(UInt64)
+    case bytes(Data)
+}
+
+struct PBField: Equatable {
+    var number: Int
+    var value: PBValue
+}
+
+struct PBWriter {
+    private(set) var data = Data()
+
+    mutating func varint(_ value: UInt64) {
+        var v = value
+        while true {
+            let byte = UInt8(v & 0x7F)
+            v >>= 7
+            if v == 0 {
+                data.append(byte)
+                return
+            }
+            data.append(byte | 0x80)
+        }
+    }
+
+    mutating func field(_ number: Int, varint value: UInt64) {
+        varint(UInt64(number) << 3)
+        varint(value)
+    }
+
+    mutating func field(_ number: Int, bytes: Data) {
+        varint((UInt64(number) << 3) | 2)
+        varint(UInt64(bytes.count))
+        data.append(bytes)
+    }
+
+    mutating func field(_ number: Int, string: String) {
+        field(number, bytes: Data(string.utf8))
+    }
+
+    mutating func message(_ number: Int, _ body: (inout PBWriter) -> Void) {
+        var nested = PBWriter()
+        body(&nested)
+        field(number, bytes: nested.data)
+    }
+}
+
+enum PBReader {
+    static func parse(_ data: Data) throws -> [PBField] {
+        var fields: [PBField] = []
+        var index = data.startIndex
+        let end = data.endIndex
+        while index < end {
+            let (key, next) = try readVarint(data, index)
+            index = next
+            let number = Int(key >> 3)
+            let wireType = key & 0x7
+            switch wireType {
+            case 0:
+                let (value, after) = try readVarint(data, index)
+                index = after
+                fields.append(PBField(number: number, value: .varint(value)))
+            case 2:
+                let (length, afterLength) = try readVarint(data, index)
+                index = afterLength
+                guard UInt64(end - index) >= length else {
+                    throw ETWireError.malformedPacket("protobuf 长度字段越界")
+                }
+                let payload = data.subdata(in: index..<(index + Int(length)))
+                index += Int(length)
+                fields.append(PBField(number: number, value: .bytes(payload)))
+            case 5:
+                guard end - index >= 4 else {
+                    throw ETWireError.malformedPacket("protobuf fixed32 越界")
+                }
+                var value: UInt64 = 0
+                for offset in 0..<4 {
+                    value |= UInt64(data[index + offset]) << (8 * UInt64(offset))
+                }
+                index += 4
+                fields.append(PBField(number: number, value: .varint(value)))
+            case 1:
+                guard end - index >= 8 else {
+                    throw ETWireError.malformedPacket("protobuf fixed64 越界")
+                }
+                var value: UInt64 = 0
+                for offset in 0..<8 {
+                    value |= UInt64(data[index + offset]) << (8 * UInt64(offset))
+                }
+                index += 8
+                fields.append(PBField(number: number, value: .varint(value)))
+            default:
+                throw ETWireError.malformedPacket("protobuf 不支持的 wire type \(wireType)")
+            }
+        }
+        return fields
+    }
+
+    static func value(_ fields: [PBField], _ number: Int) -> PBValue? {
+        fields.last { $0.number == number }?.value
+    }
+
+    static func varint(_ fields: [PBField], _ number: Int) -> UInt64? {
+        if case .varint(let value)? = value(fields, number) { return value }
+        return nil
+    }
+
+    static func bytes(_ fields: [PBField], _ number: Int) -> Data? {
+        if case .bytes(let value)? = value(fields, number) { return value }
+        return nil
+    }
+
+    static func string(_ fields: [PBField], _ number: Int) -> String? {
+        bytes(fields, number).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    static func all(_ fields: [PBField], _ number: Int) -> [Data] {
+        fields.compactMap { field -> Data? in
+            guard field.number == number, case .bytes(let value) = field.value else { return nil }
+            return value
+        }
+    }
+
+    private static func readVarint(_ data: Data, _ index: Data.Index) throws -> (UInt64, Data.Index) {
+        var value: UInt64 = 0
+        var shift: UInt64 = 0
+        var cursor = index
+        while cursor < data.endIndex {
+            let byte = data[cursor]
+            value |= UInt64(byte & 0x7F) << shift
+            cursor += 1
+            if byte & 0x80 == 0 {
+                return (value, cursor)
+            }
+            shift += 7
+            if shift >= 64 {
+                throw ETWireError.malformedPacket("protobuf varint 溢出")
+            }
+        }
+        throw ETWireError.malformedPacket("protobuf varint 截断")
+    }
+}
+
+// MARK: - IPv4 工具
+
+enum ETIPv4 {
+    static func value(_ address: String) -> UInt32? {
+        let parts = address.split(separator: ".")
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for part in parts {
+            guard let number = UInt32(part), number <= 255 else { return nil }
+            value = (value << 8) | number
+        }
+        return value
+    }
+
+    static func string(_ value: UInt32) -> String {
+        "\((value >> 24) & 0xFF).\((value >> 16) & 0xFF).\((value >> 8) & 0xFF).\(value & 0xFF)"
+    }
+}
+
+// MARK: - 官方消息
+
+enum ETProto {
+    static let magic: UInt32 = 0xD1E1A5E1
+    static let protocolVersion: UInt32 = 1
+
+    struct HandshakeRequest: Equatable {
+        var myPeerID: UInt32
+        var networkName: String
+        var networkSecretDigest: Data
+        var version: UInt32 = ETProto.protocolVersion
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(ETProto.magic))
+            writer.field(2, varint: UInt64(myPeerID))
+            writer.field(3, varint: UInt64(version))
+            writer.field(5, string: networkName)
+            writer.field(6, bytes: networkSecretDigest)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> HandshakeRequest {
+            let fields = try PBReader.parse(data)
+            guard let magic = PBReader.varint(fields, 1), magic == UInt64(ETProto.magic) else {
+                throw ETWireError.handshakeRejected("magic 不匹配")
+            }
+            guard let peerID = PBReader.varint(fields, 2), peerID <= UInt64(UInt32.max) else {
+                throw ETWireError.handshakeRejected("缺少 peer id")
+            }
+            guard let name = PBReader.string(fields, 5) else {
+                throw ETWireError.handshakeRejected("缺少 network name")
+            }
+            return HandshakeRequest(
+                myPeerID: UInt32(peerID),
+                networkName: name,
+                networkSecretDigest: PBReader.bytes(fields, 6) ?? Data(),
+                version: UInt32(PBReader.varint(fields, 3) ?? 1)
+            )
+        }
+    }
+
+    struct IPv4Inet {
+        var address: String
+        var networkLength: Int
+
+        /// `RoutePeerInfo.ipv4_addr` 是 `common.Ipv4Addr`（只有 addr 字段），
+        /// 网络前缀长度在 `RoutePeerInfo.network_length`，不是嵌套的 Ipv4Inet。
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(ETIPv4.value(address) ?? 0))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> IPv4Inet? {
+            let fields = try PBReader.parse(data)
+            guard let value = PBReader.varint(fields, 1) else { return nil }
+            return IPv4Inet(
+                address: ETIPv4.string(UInt32(truncatingIfNeeded: value)),
+                networkLength: 24
+            )
+        }
+    }
+
+    struct RoutePeerInfo {
+        var peerID: UInt32
+        var instanceID: UUIDParts
+        var cost: UInt32
+        var ipv4: IPv4Inet?
+        var proxyCIDRs: [String]
+        var hostname: String
+        var udpNATType: UInt32
+        var version: UInt32
+        var easytierVersion: String
+        var featureFlag: UInt32
+        var peerRouteID: UInt64
+        var networkLength: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(peerID))
+            writer.field(2, bytes: instanceID.encode())
+            writer.field(3, varint: UInt64(cost))
+            if let ipv4 {
+                writer.field(4, bytes: ipv4.encode())
+            }
+            for cidr in proxyCIDRs {
+                writer.field(5, string: cidr)
+            }
+            writer.field(6, string: hostname)
+            writer.field(7, varint: UInt64(udpNATType))
+            writer.message(8) { timestamp in
+                let now = UInt64(Date().timeIntervalSince1970)
+                timestamp.field(1, varint: now)
+            }
+            writer.field(9, varint: UInt64(version))
+            writer.field(10, string: easytierVersion)
+            writer.message(11) { flag in
+                // 全 false：不支持 conn-list sync / KCP / QUIC。
+                _ = flag
+            }
+            writer.field(12, varint: peerRouteID)
+            writer.field(13, varint: UInt64(networkLength))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> RoutePeerInfo {
+            let fields = try PBReader.parse(data)
+            let peerID = UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0)
+            let instanceID = PBReader.bytes(fields, 2).flatMap(UUIDParts.init(data:)) ?? UUIDParts.zero
+            let cost = UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0)
+            var ipv4 = try PBReader.bytes(fields, 4).flatMap { try IPv4Inet.decode($0) }
+            if var parsed = ipv4,
+               let length = PBReader.varint(fields, 13) {
+                parsed.networkLength = Int(length)
+                ipv4 = parsed
+            }
+            let proxies = PBReader.all(fields, 5).map { String(decoding: $0, as: UTF8.self) }
+            let hostname = PBReader.string(fields, 6) ?? ""
+            let udpNAT = UInt32(truncatingIfNeeded: PBReader.varint(fields, 7) ?? 0)
+            let version = UInt32(truncatingIfNeeded: PBReader.varint(fields, 9) ?? 0)
+            let agentVersion = PBReader.string(fields, 10) ?? ""
+            var featureFlag: UInt32 = 0
+            if let raw = PBReader.bytes(fields, 11), let inner = try? PBReader.parse(raw) {
+                featureFlag = UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+            }
+            let routeID = PBReader.varint(fields, 12) ?? 0
+            let networkLength = UInt32(truncatingIfNeeded: PBReader.varint(fields, 13) ?? 24)
+            return RoutePeerInfo(
+                peerID: peerID,
+                instanceID: instanceID,
+                cost: cost,
+                ipv4: ipv4,
+                proxyCIDRs: proxies,
+                hostname: hostname,
+                udpNATType: udpNAT,
+                version: version,
+                easytierVersion: agentVersion,
+                featureFlag: featureFlag,
+                peerRouteID: routeID,
+                networkLength: networkLength
+            )
+        }
+    }
+
+    struct UUIDParts: Equatable {
+        var part1: UInt32
+        var part2: UInt32
+        var part3: UInt32
+        var part4: UInt32
+
+        static let zero = UUIDParts(part1: 0, part2: 0, part3: 0, part4: 0)
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(part1))
+            writer.field(2, varint: UInt64(part2))
+            writer.field(3, varint: UInt64(part3))
+            writer.field(4, varint: UInt64(part4))
+            return writer.data
+        }
+
+        init(part1: UInt32, part2: UInt32, part3: UInt32, part4: UInt32) {
+            self.part1 = part1
+            self.part2 = part2
+            self.part3 = part3
+            self.part4 = part4
+        }
+
+        init?(data: Data) {
+            guard let fields = try? PBReader.parse(data) else { return nil }
+            self.init(
+                part1: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0),
+                part2: UInt32(truncatingIfNeeded: PBReader.varint(fields, 2) ?? 0),
+                part3: UInt32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 0),
+                part4: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0)
+            )
+        }
+    }
+
+    struct ConnBitmap {
+        struct Entry {
+            var peerID: UInt32
+            var version: UInt32
+        }
+
+        var entries: [Entry]
+        var bitmap: Data
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            for entry in entries {
+                writer.message(1) { item in
+                    item.field(1, varint: UInt64(entry.peerID))
+                    item.field(2, varint: UInt64(entry.version))
+                }
+            }
+            writer.field(2, bytes: bitmap)
+            return writer.data
+        }
+    }
+
+    struct SyncRouteRequest {
+        var myPeerID: UInt32
+        var mySessionID: UInt64
+        var isInitiator: Bool
+        var peerInfos: [RoutePeerInfo]
+        var connections: ConnBitmap?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(myPeerID))
+            writer.field(2, varint: mySessionID)
+            writer.field(3, varint: isInitiator ? 1 : 0)
+            if !peerInfos.isEmpty {
+                writer.message(4) { infos in
+                    for info in peerInfos {
+                        infos.field(1, bytes: info.encode())
+                    }
+                }
+            }
+            if let connections {
+                writer.field(5, bytes: connections.encode())
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SyncRouteRequest {
+            let fields = try PBReader.parse(data)
+            var infos: [RoutePeerInfo] = []
+            if let raw = PBReader.bytes(fields, 4) {
+                let inner = try PBReader.parse(raw)
+                for item in PBReader.all(inner, 1) {
+                    infos.append(try RoutePeerInfo.decode(item))
+                }
+            }
+            var connections: ConnBitmap?
+            if let raw = PBReader.bytes(fields, 5) {
+                let inner = try PBReader.parse(raw)
+                var entries: [ConnBitmap.Entry] = []
+                for item in PBReader.all(inner, 1) {
+                    if let sub = try? PBReader.parse(item) {
+                        entries.append(ConnBitmap.Entry(
+                            peerID: UInt32(truncatingIfNeeded: PBReader.varint(sub, 1) ?? 0),
+                            version: UInt32(truncatingIfNeeded: PBReader.varint(sub, 2) ?? 0)
+                        ))
+                    }
+                }
+                connections = ConnBitmap(entries: entries, bitmap: PBReader.bytes(inner, 2) ?? Data())
+            }
+            return SyncRouteRequest(
+                myPeerID: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0),
+                mySessionID: PBReader.varint(fields, 2) ?? 0,
+                isInitiator: (PBReader.varint(fields, 3) ?? 0) != 0,
+                peerInfos: infos,
+                connections: connections
+            )
+        }
+    }
+
+    struct SyncRouteResponse {
+        var isInitiator: Bool
+        var sessionID: UInt64
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: isInitiator ? 1 : 0)
+            writer.field(2, varint: sessionID)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> SyncRouteResponse {
+            let fields = try PBReader.parse(data)
+            return SyncRouteResponse(
+                isInitiator: (PBReader.varint(fields, 1) ?? 0) != 0,
+                sessionID: PBReader.varint(fields, 2) ?? 0
+            )
+        }
+    }
+
+    struct RpcDescriptor {
+        var domain: String
+        var protoName: String
+        var serviceName: String
+        var methodIndex: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, string: domain)
+            writer.field(2, string: protoName)
+            writer.field(3, string: serviceName)
+            writer.field(4, varint: UInt64(methodIndex))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> RpcDescriptor {
+            let fields = try PBReader.parse(data)
+            return RpcDescriptor(
+                domain: PBReader.string(fields, 1) ?? "",
+                protoName: PBReader.string(fields, 2) ?? "",
+                serviceName: PBReader.string(fields, 3) ?? "",
+                methodIndex: UInt32(truncatingIfNeeded: PBReader.varint(fields, 4) ?? 0)
+            )
+        }
+    }
+
+    struct RpcPacket {
+        var from: UInt32
+        var to: UInt32
+        var transactionID: Int64
+        var descriptor: RpcDescriptor?
+        var body: Data
+        var isRequest: Bool
+        var totalPieces: UInt32
+        var pieceIndex: UInt32
+        var compressionAlgo: UInt32
+        var acceptedCompression: UInt32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, varint: UInt64(from))
+            writer.field(2, varint: UInt64(to))
+            writer.field(3, varint: UInt64(bitPattern: transactionID))
+            if let descriptor {
+                writer.field(4, bytes: descriptor.encode())
+            }
+            writer.field(5, bytes: body)
+            writer.field(6, varint: isRequest ? 1 : 0)
+            if totalPieces != 0 || pieceIndex != 0 {
+                writer.field(7, varint: UInt64(totalPieces))
+                writer.field(8, varint: UInt64(pieceIndex))
+            }
+            if compressionAlgo != 0 || acceptedCompression != 0 {
+                writer.message(10) { info in
+                    info.field(1, varint: UInt64(compressionAlgo))
+                    info.field(2, varint: UInt64(acceptedCompression))
+                }
+            }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> RpcPacket {
+            let fields = try PBReader.parse(data)
+            let descriptor = try PBReader.bytes(fields, 4).map { try RpcDescriptor.decode($0) }
+            var algo: UInt32 = 0
+            var accepted: UInt32 = 0
+            if let raw = PBReader.bytes(fields, 10), let inner = try? PBReader.parse(raw) {
+                algo = UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+                accepted = UInt32(truncatingIfNeeded: PBReader.varint(inner, 2) ?? 0)
+            }
+            return RpcPacket(
+                from: UInt32(truncatingIfNeeded: PBReader.varint(fields, 1) ?? 0),
+                to: UInt32(truncatingIfNeeded: PBReader.varint(fields, 2) ?? 0),
+                transactionID: Int64(bitPattern: PBReader.varint(fields, 3) ?? 0),
+                descriptor: descriptor,
+                body: PBReader.bytes(fields, 5) ?? Data(),
+                isRequest: (PBReader.varint(fields, 6) ?? 1) != 0,
+                totalPieces: UInt32(truncatingIfNeeded: PBReader.varint(fields, 7) ?? 0),
+                pieceIndex: UInt32(truncatingIfNeeded: PBReader.varint(fields, 8) ?? 0),
+                compressionAlgo: algo,
+                acceptedCompression: accepted
+            )
+        }
+    }
+
+    struct RpcRequest {
+        var request: Data
+        var timeoutMilliseconds: Int32
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(2, bytes: request)
+            writer.field(3, varint: UInt64(bitPattern: Int64(timeoutMilliseconds)))
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> RpcRequest {
+            let fields = try PBReader.parse(data)
+            return RpcRequest(
+                request: PBReader.bytes(fields, 2) ?? Data(),
+                timeoutMilliseconds: Int32(truncatingIfNeeded: PBReader.varint(fields, 3) ?? 3000)
+            )
+        }
+    }
+
+    struct RpcResponse {
+        var response: Data
+        var error: Data?
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            writer.field(1, bytes: response)
+            return writer.data
+        }
+
+        static func decode(_ data: Data) throws -> RpcResponse {
+            let fields = try PBReader.parse(data)
+            let error = PBReader.bytes(fields, 2)
+            return RpcResponse(response: PBReader.bytes(fields, 1) ?? Data(), error: error)
+        }
+
+        var errorDescription: String? {
+            guard let error, let fields = try? PBReader.parse(error) else { return nil }
+            let kindNames = [
+                1: "other", 2: "invalid-method", 3: "invalid-service",
+                4: "prost-decode", 5: "prost-encode", 6: "execute",
+                7: "malformat", 8: "timeout",
+            ]
+            for field in fields {
+                if case .bytes(let inner) = field.value,
+                   let sub = try? PBReader.parse(inner) {
+                    let detail = PBReader.string(sub, 1) ?? ""
+                    let name = kindNames[field.number] ?? "kind-\(field.number)"
+                    return detail.isEmpty ? name : "\(name): \(detail)"
+                }
+            }
+            return "unknown"
+        }
+    }
+
+    /// 官方 `OspfRouteRpc` 的 descriptor 常量：domain 是 network name，
+    /// `proto_name` 与 `service_name` 都是 `OspfRouteRpc`（不是包名）。
+    static func ospfDescriptor(networkName: String) -> RpcDescriptor {
+        RpcDescriptor(
+            domain: networkName,
+            protoName: "OspfRouteRpc",
+            serviceName: "OspfRouteRpc",
+            methodIndex: 1
+        )
+    }
+
+    static let compressionNone: UInt32 = 1
+}
