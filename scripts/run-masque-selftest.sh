@@ -50,41 +50,67 @@ PY
 
 build_client() {
     FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-    clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-        -Ine/Proxy -I"$FW/Headers" \
-        -c ne/Proxy/MASQUEC.mm -o build/MASQUEC.o
-    clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-        -Ine/Proxy -I"$FW/Headers" \
-        -Wno-arc-retain-cycles \
-        Tools/MASQUESelfTest/main.mm build/MASQUEC.o \
-        -F"$(dirname "$FW")" -framework SDPTransport -framework Foundation -lc++ \
-        -Wl,-rpath,"$(dirname "$FW")" -o build/masque-selftest
-    clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-        -Ine/Proxy -I"$FW/Headers" \
-        -Wno-arc-retain-cycles \
-        Tools/MASQUEIPSelfTest/main.mm build/MASQUEC.o \
-        -F"$(dirname "$FW")" -framework SDPTransport -framework Foundation -lc++ \
-        -Wl,-rpath,"$(dirname "$FW")" -o build/masque-ip-selftest
+    FWDIR="$(dirname "$FW")"
+    D="build/masque"
+    mkdir -p "$D"
+    CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
+              -Ine/Proxy -Ine/Proxy/SwiftQUIC -I"$FW/Headers")
+    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
+        -o "$D/QUICTLSBridge.o"
+    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/HTTP2TLS.mm -o "$D/HTTP2TLS.o"
+    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/MASQUEC.mm -o "$D/MASQUEC.o"
+    clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
+        -c Tools/MASQUESelfTest/main.mm -o "$D/masque-main.o"
+    clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
+        -c Tools/MASQUEIPSelfTest/main.mm -o "$D/masque-ip-main.o"
+
+    # 协议实现全在 Swift（SwiftQUIC + H3 + h2 + MASQUE 核心）。
+    STACK=(
+        ne/Proxy/SwiftQUIC/QUICVarint.swift
+        ne/Proxy/SwiftQUIC/QUICCrypto.swift
+        ne/Proxy/SwiftQUIC/QUICCongestionControl.swift
+        ne/Proxy/SwiftQUIC/QUICDatagram.swift
+        ne/Proxy/SwiftQUIC/QUICSessionCache.swift
+        ne/Proxy/SwiftQUIC/QUICPacket.swift
+        ne/Proxy/SwiftQUIC/QUICFrames.swift
+        ne/Proxy/SwiftQUIC/QUICTransportParameters.swift
+        ne/Proxy/SwiftQUIC/QUICHandshake.swift
+        ne/Proxy/SwiftQUIC/QUICConnection.swift
+        ne/Proxy/SwiftQUIC/QUICStream.swift
+        ne/Proxy/SwiftQUIC/QUICHuffman.swift
+        ne/Proxy/SwiftQUIC/QUICH3QPACK.swift
+        ne/Proxy/SwiftQUIC/QUICH3.swift
+        ne/Proxy/MASQUELog.swift
+    ne/Proxy/HTTP2Client.swift
+        ne/Proxy/MASQUETransport.swift
+        ne/Proxy/MASQUECore.swift
+    )
+    link_swift() {
+        local out="$1"; shift
+        swiftc -swift-version 6 -O -suppress-warnings \
+            -Xfrontend -strict-concurrency=minimal \
+            -import-objc-header Tools/MASQUEBridge.h \
+            -I ne/Proxy -I ne/Proxy/SwiftQUIC -Ine -I"$FW/Headers" \
+            -F"$FWDIR" "$@" \
+            "$D/MASQUEC.o" "$D/QUICTLSBridge.o" "$D/HTTP2TLS.o" \
+            -framework SDPTransport -framework Foundation -framework Network \
+            -framework Security -lc++ \
+            -Xlinker -rpath -Xlinker "$FWDIR" -o "$out"
+    }
+
+    echo "==> 编译 C 层 + Swift 栈（H3 / h2 都在 Swift）"
+    link_swift "$D/masque-selftest" ne/Proxy/ProxyStream.swift "${STACK[@]}" \
+        "$D/masque-main.o"
+    link_swift "$D/masque-ip-selftest" ne/Proxy/ProxyStream.swift "${STACK[@]}" \
+        "$D/masque-ip-main.o"
     # Swift 层：直接编译真实的 MASQUEDialer.swift（协议桩在自检文件里）。
-    swiftc -swift-version 6 -O -suppress-warnings \
-        -Xfrontend -strict-concurrency=minimal \
-        -import-objc-header Tools/MASQUESwiftSelfTest/Bridge.h \
-        -I ne/Proxy -I"$FW/Headers" -F"$(dirname "$FW")" \
-        -framework SDPTransport -framework Foundation \
-        Tools/MASQUESwiftSelfTest/main.swift ne/Proxy/MASQUEDialer.swift \
-        build/MASQUEC.o -lc++ \
-        -Xlinker -rpath -Xlinker "$(dirname "$FW")" \
-        -o build/masque-swift-selftest
+    link_swift "$D/masque-swift-selftest" Tools/MASQUESwiftSelfTest/main.swift \
+        ne/Proxy/MASQUEDialer.swift "${STACK[@]}"
     # CONNECT-IP 引擎：真实 MASQUEEngine.swift + EngineProtocol.swift + Diag.swift。
-    swiftc -swift-version 6 -O -suppress-warnings \
-        -Xfrontend -strict-concurrency=minimal \
-        -import-objc-header Tools/MASQUEEngineSelfTest/Bridge.h \
-        -I ne/Proxy -I ne/Merged -I"$FW/Headers" -F"$(dirname "$FW")" \
-        -framework SDPTransport -framework Foundation -framework NetworkExtension \
-        ne/Merged/EngineProtocol.swift ne/Merged/Diag.swift ne/Merged/MASQUEEngine.swift \
-        Tools/MASQUEEngineSelfTest/main.swift build/MASQUEC.o -lc++ \
-        -Xlinker -rpath -Xlinker "$(dirname "$FW")" \
-        -o build/masque-engine-selftest
+    link_swift "$D/masque-engine-selftest" ne/Merged/EngineProtocol.swift \
+        ne/Merged/Diag.swift ne/Merged/MASQUEEngine.swift \
+        Tools/MASQUEEngineSelfTest/main.swift ne/Proxy/ProxyStream.swift \
+        "${STACK[@]}"
 }
 
 run_case() {
@@ -94,7 +120,7 @@ run_case() {
     quic_port=$(free_port udp)
     tcp_port=$(free_port tcp)
     udp_port=$(free_port udp)
-    log="build/masque-selftest-server-$label.log"
+    log="build/masque/masque-selftest-server-$label.log"
 
     local extra=()
     if [ "$no_datagram" = "1" ]; then extra+=(--no-datagram); fi
@@ -120,7 +146,7 @@ run_case() {
     fi
 
     echo "==> $label: quic=$quic_port tcp=$tcp_port udp=$udp_port datagram=$([ "$no_datagram" = 1 ] && echo no || echo yes)"
-    ./build/masque-selftest 127.0.0.1 "$quic_port" localhost \
+    ./build/masque/masque-selftest 127.0.0.1 "$quic_port" localhost \
         "$server_pub" "$CLIENT_PRIV" 127.0.0.1 "$tcp_port" \
         127.0.0.1 "$udp_port" 1048576
 
@@ -146,27 +172,27 @@ print(base64.b64encode(key.public_key().public_bytes(
     serialization.PublicFormat.SubjectPublicKeyInfo)).decode())
 PY2
 )
-        if ./build/masque-selftest 127.0.0.1 "$quic_port" localhost \
+        if ./build/masque/masque-selftest 127.0.0.1 "$quic_port" localhost \
             "$wrong_pub" "$CLIENT_PRIV" 127.0.0.1 "$tcp_port" \
-            127.0.0.1 "$udp_port" 1024 > build/masque-pin-negative.log 2>&1; then
-            echo "FAIL pin mismatch was accepted"; cat build/masque-pin-negative.log
+            127.0.0.1 "$udp_port" 1024 > build/masque/masque-pin-negative.log 2>&1; then
+            echo "FAIL pin mismatch was accepted"; cat build/masque/masque-pin-negative.log
             return 1
         fi
-        grep -q "不匹配\|握手" build/masque-pin-negative.log || {
+        grep -q "不匹配\|握手" build/masque/masque-pin-negative.log || {
             echo "pin mismatch failed for an unexpected reason"
-            cat build/masque-pin-negative.log
+            cat build/masque/masque-pin-negative.log
             return 1
         }
         echo "PASS pin mismatch rejected"
 
         echo "==> $label: Swift MASQUEDialer + MASQUEUDPTransport"
-        ./build/masque-swift-selftest 127.0.0.1 "$quic_port" "$server_pub" \
+        ./build/masque/masque-swift-selftest 127.0.0.1 "$quic_port" "$server_pub" \
             "$CLIENT_PRIV" "$tcp_port" "$udp_port" 262144
 
         echo "==> $label: CONNECT-IP (C) + MASQUEEngine (Swift L3)"
-        ./build/masque-ip-selftest 127.0.0.1 "$quic_port" "$server_pub" \
+        ./build/masque/masque-ip-selftest 127.0.0.1 "$quic_port" "$server_pub" \
             "$CLIENT_PRIV" "https://cloudflareaccess.com"
-        ./build/masque-engine-selftest 127.0.0.1 "$quic_port" "$server_pub" \
+        ./build/masque/masque-engine-selftest 127.0.0.1 "$quic_port" "$server_pub" \
             "$CLIENT_PRIV" "https://cloudflareaccess.com"
         grep -q "CLIENT_ROUTE_ADVERTISEMENT" "$log" || {
             echo "client route advertisement missing"; cat "$log"; return 1;

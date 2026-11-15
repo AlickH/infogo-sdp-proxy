@@ -1,10 +1,14 @@
 #import <Foundation/Foundation.h>
+#import "MASQUEErrors.h"
 
-/// MASQUE（HTTP/3）原生客户端。
+/// MASQUE（HTTP/3 / HTTP/2）原生客户端。
 ///
 /// ── 实现的形态 ────────────────────────────────────────────────────────────
 ///
-/// 本模块是一个 HTTP/3 客户端（ngtcp2 + nghttp3 + BoringSSL），提供两种数据面：
+/// 协议实现全部在 Swift：HTTP/3（`SwiftQUIC/QUICH3.swift`，构建在
+/// SwiftQUIC 之上）+ QPACK，或 `network: h2` 的最小 HTTP/2 客户端
+/// （`HTTP2Client.swift`）；TLS 由 BoringSSL 完成。本头文件是给 ObjC /
+/// C++ 调用方的兼容接口。提供两种数据面：
 ///
 /// 1. **TCP over HTTP/3 CONNECT（L4 模式）**：与 mihomo `network: h3-l4proxy`
 ///    完全一致——在 QUIC 上开一条双向流，发送普通 CONNECT（`:method=CONNECT`
@@ -30,39 +34,14 @@
 ///
 /// ── 线程模型 ──────────────────────────────────────────────────────────────
 ///
-/// 所有 C 回调都在内部私有串行队列上执行。ObjC 方法可以从任意线程调用，
-/// 内部会切到该队列；completion / handler 也都在该队列上执行，Swift 侧
-/// 需要再切回自己的队列。
+/// 所有回调都在内部串行队列上执行（每个连接一个）。ObjC 方法可以从任意
+/// 线程调用，内部会切到该队列；completion / handler 也都在该队列上执行，
+/// Swift 侧需要再切回自己的队列。
 NS_ASSUME_NONNULL_BEGIN
 
 @class MASQUEStream;
 @class MASQUEUDPFlow;
 @class MASQUEIPFlow;
-
-FOUNDATION_EXPORT NSErrorDomain const MASQUEErrorDomain;
-
-typedef NS_ENUM(NSInteger, MASQUEErrorCode) {
-    /// 配置/参数非法（server、端口、密钥等）
-    MASQUEErrorConfig = 1,
-    /// 代理服务器域名解析失败
-    MASQUEErrorResolve,
-    /// UDP socket 创建/连接失败
-    MASQUEErrorSocket,
-    /// QUIC/TLS 握手超时
-    MASQUEErrorHandshakeTimeout,
-    /// QUIC/TLS 握手失败（含公钥 pin、ALPN 不匹配）
-    MASQUEErrorHandshake,
-    /// 连接被对端或本端关闭
-    MASQUEErrorConnectionClosed,
-    /// 流被取消
-    MASQUEErrorCanceled,
-    /// 服务端重置了流
-    MASQUEErrorStreamReset,
-    /// 协议错误（HTTP/3、QPACK、capsule 格式等）
-    MASQUEErrorProtocol,
-    /// CONNECT 被服务端拒绝（非 2xx）
-    MASQUEErrorHTTPStatus,
-};
 
 typedef void (^MASQUECompletion)(NSError * _Nullable error);
 typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
@@ -133,7 +112,7 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// 一条 HTTP/3 CONNECT 隧道（TCP 字节流），对应 ProxyStream。
 @interface MASQUEStream : NSObject
 
-/// 串行调用；completion 在数据被 ngtcp2 接收（进入发送缓冲）后执行。
+/// 串行调用；completion 在数据进入发送缓冲后执行。
 - (void)sendData:(NSData *)data completion:(MASQUECompletion)completion;
 
 /// 同一时刻只能有一个在途 receive；eof 表示对端 EOF（半关闭）。

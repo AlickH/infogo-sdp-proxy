@@ -12,6 +12,10 @@
 #import "Proxy/RealityTLS.h"
 // OpenVPN 控制通道的 TLS（BoringSSL + memory BIO，ObjC++ 实现）
 #import "Merged/OpenVPNTLS.h"
-// SwiftQUIC：Swift 自实现 QUIC 传输层 + BoringSSL TLS 桥（阶段 1，尚未接入拨号）
+// SwiftQUIC：Swift 自实现 QUIC 传输层 + BoringSSL TLS 桥
 #import "Proxy/SwiftQUIC/QUICTLSBridge.h"
+// MASQUE 的 Swift 核心协议（HTTP/3 / h2 实现都在 Swift）
+#import "Proxy/MASQUECore.h"
+// HTTP/2 的 TCP + TLS（BoringSSL），也给 HTTP/3 生成客户端自签证书
+#import "Proxy/HTTP2TLS.h"
 #endif
