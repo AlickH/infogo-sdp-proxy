@@ -1,0 +1,832 @@
+import Foundation
+import Network
+
+/// Hysteria2 原生客户端（SwiftQUIC 版）。
+///
+/// 与 HysteriaQUICC.mm 的 ngtcp2 实现同协议、不同传输栈：
+///
+///   1. QUIC/TLS1.3（ALPN h3，SNI 独立配置）；
+///   2. 最小 HTTP/3 认证：控制单向流（SETTINGS）+ `POST https://hysteria/auth`，
+///      请求头 `hysteria-auth` / `hysteria-cc-rx` / `hysteria-padding`，
+///      响应 233 表示通过，并带 `hysteria-udp` / `hysteria-cc-rx`；
+///   3. TCP：每条连接一条双向流，首帧 TCPRequest（varint 0x401 + 地址 +
+///      padding），服务端回 TCPResponse 后是裸字节；
+///   4. UDP：QUIC DATAGRAM 上的 udpMessage（sessionID/packetID/fragID/
+///      fragCount/地址/数据），大包分片；
+///   5. 发送侧拥塞控制：配置 up 时用 SwiftQUIC 的 Brutal（固定速率），
+///      down 只通过 Hysteria-CC-RX 告诉服务端下行速率；
+///   6. salamander/gecko 混淆在包连接层完成（`QUICPacketTransform`，
+///      复用 HysteriaQUICC.mm 里已经验证过的实现），端口跳跃用
+///      `migrateToNewPath(port:)` 换一条到新服务端端口的 QUIC 路径。
+///
+/// 线程：内部串行队列；对外回调在该队列上执行，拨号器再切回引擎队列。
+/// `receive()` 是阻塞调用，不能从内部回调里调用。
+final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
+    private let server: String
+    private let port: UInt16
+    private let sni: String
+    private let insecure: Bool
+    private let auth: String
+    private let downBps: UInt64
+    private let upBps: UInt64
+    private let obfsType: String
+    private let obfsPassword: String
+    private let geckoMin: Int
+    private let geckoMax: Int
+    private let hopPorts: [UInt16]
+    private let hopSeconds: Double
+
+    private let queue: DispatchQueue = {
+        let queue = DispatchQueue(label: "com.alick.sdp.hysteria2.swift")
+        queue.setSpecific(key: Hysteria2SwiftClient.queueKey, value: 1)
+        return queue
+    }()
+    private static let queueKey = DispatchSpecificKey<UInt8>()
+    private let stateLock = NSLock()
+    private var stateUsable = true
+    private var stateUDPEnabled = false
+
+    private var connection: SwiftQUICConnection?
+    private var datagrams: SwiftQUICDatagramTransport?
+    private var controlStream: SwiftQUICStream?
+    private var authStream: SwiftQUICStream?
+    private var authReader = Hysteria2H3.ResponseReader()
+    private var started = false
+    private var ready = false
+    private var failure: Error?
+    private var cancelled = false
+    private var currentPort: UInt16
+    private var migrating = false
+    private var hopTimer: DispatchSourceTimer?
+
+    private var pendingStreams: [(host: String, port: UInt16,
+                                  completion: (any Hysteria2StreamHandle?, Error?) -> Void)] = []
+    private var pendingUDP: [(any Hysteria2UDPHandle?, Error?) -> Void] = []
+    private var sessions: [UInt32: Hysteria2SwiftUDPSession] = [:]
+    private var nextSessionID: UInt32
+
+    init(server: String, port: UInt16, sni: String, insecure: Bool, auth: String,
+         downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
+         geckoMin: Int, geckoMax: Int, ports: [UInt16], hopSeconds: Double) {
+        self.server = server
+        self.port = port
+        self.sni = sni
+        self.insecure = insecure
+        self.auth = auth
+        self.downBps = downBps
+        self.upBps = upBps
+        self.obfsType = obfsType
+        self.obfsPassword = obfsPassword
+        self.geckoMin = geckoMin
+        self.geckoMax = geckoMax
+        self.hopPorts = ports
+        self.hopSeconds = hopSeconds
+        self.currentPort = port
+        var id = UInt32.random(in: 1...UInt32.max)
+        if id == 0 { id = 1 }
+        self.nextSessionID = id
+    }
+
+    // MARK: - 公共接口
+
+    var udpEnabled: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return stateUDPEnabled
+    }
+
+    var usable: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return stateUsable
+    }
+
+    func openStream(toHost host: String, port targetPort: UInt16,
+                    completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
+        queue.async {
+            self.startIfNeeded()
+            if let failure = self.failure {
+                completion(nil, failure)
+                return
+            }
+            if self.ready {
+                self.openStreamNow(host: host, port: targetPort, completion: completion)
+            } else {
+                self.pendingStreams.append((host, targetPort, completion))
+            }
+        }
+    }
+
+    func createUDPSession(completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void) {
+        queue.async {
+            self.startIfNeeded()
+            if let failure = self.failure {
+                completion(nil, failure)
+                return
+            }
+            if self.ready {
+                self.createUDPSessionNow(completion)
+            } else {
+                self.pendingUDP.append(completion)
+            }
+        }
+    }
+
+    func cancel() {
+        queue.async { self.shutdown() }
+    }
+
+    // MARK: - 连接与认证
+
+    private func startIfNeeded() {
+        if started || cancelled { return }
+        started = true
+        var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
+        config.serverName = sni.isEmpty ? nil : sni
+        config.insecure = insecure
+        config.initialMaxData = 32 * 1024 * 1024
+        config.initialMaxStreamData = 16 * 1024 * 1024
+        config.maxDatagramSize = 1400
+        config.idleTimeout = 30
+        if upBps > 0 {
+            config.congestionControl = .brutal
+            config.brutalTXRate = upBps * 8
+            config.brutalRXRate = downBps * 8
+        }
+        if !obfsType.isEmpty {
+            // 复用 HysteriaQUICC.mm 里与官方服务端互通过的分片/混淆实现。
+            if let codec = HQObfsCodec(type: obfsType, password: obfsPassword,
+                                       minPacket: geckoMin, maxPacket: geckoMax) {
+                config.packetTransform = Hysteria2PacketTransform(codec: codec)
+            } else {
+                fail(DialerError.badConfig("hysteria2 不支持的 obfs=\(obfsType)"))
+                return
+            }
+        }
+        if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
+           !qlog.isEmpty {
+            config.qlogPath = qlog
+        }
+        let connection = SwiftQUICConnection(host: server, port: port,
+                                             configuration: config, queue: queue)
+        self.connection = connection
+        connection.onStateChange = { [weak self] state in
+            guard let self else { return }
+            if case .closed = state {
+                self.queue.async {
+                    if !self.cancelled, self.failure == nil {
+                        self.fail(DialerError.transport("QUIC 连接已关闭"))
+                    }
+                }
+            }
+        }
+        connection.start { result in
+            switch result {
+            case .success:
+                self.beginAuthentication()
+            case .failure(let error):
+                self.fail(DialerError.transport("QUIC 握手失败：\(error)"))
+            }
+        }
+    }
+
+    private func beginAuthentication() {
+        guard let connection else {
+            fail(DialerError.transport("QUIC 连接已释放"))
+            return
+        }
+        let datagrams = connection.openDatagramTransport()
+        self.datagrams = datagrams
+        startDatagramLoop()
+        // HTTP/3 控制流：type 0x00 + SETTINGS（空的，表示 QPACK 动态表容量 0）。
+        // 控制流是 critical stream，不能 FIN。
+        let control = connection.openUnidirectionalStream()
+        controlStream = control
+        control.send(Hysteria2H3.controlStreamPrefix()) { error in
+            if let error {
+                self.fail(DialerError.transport("HTTP/3 控制流失败：\(error)"))
+            }
+        }
+
+        let stream = connection.openStream()
+        authStream = stream
+        let padding = Hysteria2SwiftClient.randomPadding(minimum: 256, maximum: 2048)
+        let block = Hysteria2QPACK.authRequest(auth: auth, ccRx: downBps,
+                                               padding: padding)
+        stream.send(Hysteria2H3.headersFrame(block)) { error in
+            if let error {
+                self.fail(DialerError.transport("HTTP/3 认证请求发送失败：\(error)"))
+            }
+        }
+        stream.finishSend()
+        readAuthResponse()
+    }
+
+    private func readAuthResponse() {
+        guard let authStream else { return }
+        authStream.receive(maximumLength: 8192) { data, eof, error in
+            if let error {
+                self.fail(DialerError.transport("HTTP/3 认证响应失败：\(error)"))
+                return
+            }
+            if let data {
+                do {
+                    if let fields = try self.authReader.feed(data) {
+                        self.finishAuthentication(fields)
+                        return
+                    }
+                } catch {
+                    self.fail(DialerError.transport("HTTP/3 认证响应解析失败：\(error)"))
+                    return
+                }
+            }
+            if eof {
+                self.fail(DialerError.transport("HTTP/3 认证响应在完成之前结束"))
+            } else {
+                self.readAuthResponse()
+            }
+        }
+    }
+
+    private func finishAuthentication(_ fields: [(String, String)]) {
+        var status = 0
+        var udp = false
+        var serverRx: UInt64 = 0
+        for (name, value) in fields {
+            switch name.lowercased() {
+            case ":status":
+                status = Int(value) ?? 0
+            case "hysteria-udp":
+                udp = value == "true" || value == "1"
+            case "hysteria-cc-rx":
+                if value != "auto" { serverRx = UInt64(value) ?? 0 }
+            default:
+                break
+            }
+        }
+        guard status == 233 else {
+            fail(DialerError.rejected("Hysteria2 认证被拒绝（HTTP \(status)）"))
+            return
+        }
+        Hysteria2SwiftLog.log("认证通过 udp=\(udp) server_rx=\(serverRx) "
+                              + "tx=\(upBps * 8)bps cc=\(upBps > 0 ? "brutal" : "newreno")")
+        stateLock.lock()
+        stateUDPEnabled = udp
+        stateLock.unlock()
+        ready = true
+        authStream = nil
+        startHopTimer()
+        let streams = pendingStreams
+        pendingStreams.removeAll()
+        for item in streams {
+            openStreamNow(host: item.host, port: item.port, completion: item.completion)
+        }
+        let udpRequests = pendingUDP
+        pendingUDP.removeAll()
+        for completion in udpRequests { createUDPSessionNow(completion) }
+    }
+
+    private func openStreamNow(host: String, port targetPort: UInt16,
+                               completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
+        guard let connection else {
+            completion(nil, DialerError.transport("QUIC 连接已释放"))
+            return
+        }
+        let raw = connection.openStream()
+        let handle = Hysteria2SwiftStreamHandle(raw: raw, queue: queue)
+        handle.begin(host: host, port: targetPort, completion: completion)
+    }
+
+    private func createUDPSessionNow(_ completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void) {
+        stateLock.lock()
+        let udp = stateUDPEnabled
+        stateLock.unlock()
+        guard udp else {
+            completion(nil, DialerError.rejected("服务端未启用 Hysteria2 UDP"))
+            return
+        }
+        var id = nextSessionID
+        while sessions[id] != nil { id = id &+ 1 }
+        nextSessionID = id &+ 1
+        let session = Hysteria2SwiftUDPSession(client: self, sessionID: id)
+        sessions[id] = session
+        completion(session, nil)
+    }
+
+    fileprivate func removeSession(_ id: UInt32) {
+        queue.async { self.sessions.removeValue(forKey: id) }
+    }
+
+    // MARK: - 失败 / 关闭
+
+    private func fail(_ error: Error) {
+        if DispatchQueue.getSpecific(key: Hysteria2SwiftClient.queueKey) == nil {
+            queue.async { self.fail(error) }
+            return
+        }
+        if failure == nil { failure = error }
+        stateLock.lock()
+        stateUsable = false
+        stateUDPEnabled = false
+        stateLock.unlock()
+        ready = false
+        hopTimer?.cancel()
+        hopTimer = nil
+        let streams = pendingStreams
+        pendingStreams.removeAll()
+        for item in streams { item.completion(nil, error) }
+        let udpRequests = pendingUDP
+        pendingUDP.removeAll()
+        for completion in udpRequests { completion(nil, error) }
+        for session in sessions.values { session.closeFromClient() }
+        sessions.removeAll()
+        connection?.close()
+        Hysteria2SwiftLog.log("失败 \(error)")
+    }
+
+    private func shutdown() {
+        guard !cancelled else { return }
+        cancelled = true
+        stateLock.lock()
+        stateUsable = false
+        stateUDPEnabled = false
+        stateLock.unlock()
+        hopTimer?.cancel()
+        hopTimer = nil
+        for session in sessions.values { session.closeFromClient() }
+        sessions.removeAll()
+        let error = DialerError.transport("Hysteria2 客户端已关闭")
+        let streams = pendingStreams
+        pendingStreams.removeAll()
+        for item in streams { item.completion(nil, error) }
+        let udpRequests = pendingUDP
+        pendingUDP.removeAll()
+        for completion in udpRequests { completion(nil, error) }
+        connection?.close()
+        connection = nil
+    }
+
+    // MARK: - UDP DATAGRAM
+
+    private func startDatagramLoop() {
+        guard let datagrams else { return }
+        datagrams.receive { data, error in
+            self.queue.async {
+                if let error {
+                    Hysteria2SwiftLog.log("DATAGRAM 接收结束 \(error)")
+                    return
+                }
+                if let data { self.handleDatagram(data) }
+                self.startDatagramLoop()
+            }
+        }
+    }
+
+    private func handleDatagram(_ data: Data) {
+        var offset = 0
+        guard let sessionID = readU32(data, &offset),
+              let packetID = readU16(data, &offset),
+              let fragID = readU8(data, &offset),
+              let fragCount = readU8(data, &offset),
+              let addrLength = readVarint(data, &offset),
+              addrLength <= 2048,
+              offset + Int(addrLength) < data.count else { return }
+        let address = String(data: data[offset..<offset + Int(addrLength)],
+                             encoding: .utf8) ?? ""
+        offset += Int(addrLength)
+        let payload = data.subdata(in: offset..<data.count)
+        guard let session = sessions[sessionID] else { return }
+        session.deliver(packetID: packetID, fragID: fragID, fragCount: fragCount,
+                        address: address, payload: payload)
+    }
+
+    fileprivate func sendUDP(_ payload: Data, host: String, port: UInt16,
+                             sessionID: UInt32,
+                             completion: @escaping (Error?) -> Void) {
+        queue.async {
+            guard let datagrams = self.datagrams else {
+                completion(DialerError.transport("QUIC DATAGRAM 未就绪"))
+                return
+            }
+            let limit = min(1200, datagrams.maxDatagramSize)
+            guard limit > 0 else {
+                completion(DialerError.transport("服务端未启用 QUIC DATAGRAM"))
+                return
+            }
+            let address = Hysteria2SwiftClient.address(host, port)
+            let headerSize = 8 + QUICVarint.length(UInt64(address.utf8.count))
+                + address.utf8.count
+            guard headerSize + 1 <= limit else {
+                completion(DialerError.badConfig("UDP 目标地址过长"))
+                return
+            }
+            let maxPayload = limit - headerSize
+            let fragments = max(1, (payload.count + maxPayload - 1) / maxPayload)
+            guard fragments <= 255 else {
+                completion(DialerError.transport("UDP 载荷过大"))
+                return
+            }
+            let packetID = UInt16.random(in: 1...UInt16.max)
+            let errorLock = NSLock()
+            var firstError: Error?
+            let group = DispatchGroup()
+            for index in 0..<fragments {
+                let start = index * maxPayload
+                let end = min(payload.count, start + maxPayload)
+                var message = Data()
+                Hysteria2SwiftClient.appendU32(sessionID, to: &message)
+                Hysteria2SwiftClient.appendU16(packetID, to: &message)
+                message.append(UInt8(index))
+                message.append(UInt8(fragments))
+                message.append(contentsOf: QUICVarint.encode(UInt64(address.utf8.count)))
+                message.append(contentsOf: Array(address.utf8))
+                message.append(payload.subdata(in: start..<end))
+                group.enter()
+                datagrams.send(message) { error in
+                    if let error {
+                        errorLock.lock()
+                        if firstError == nil { firstError = error }
+                        errorLock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            group.notify(queue: self.queue) {
+                errorLock.lock()
+                let error = firstError
+                errorLock.unlock()
+                completion(error)
+            }
+        }
+    }
+
+    // MARK: - 端口跳跃
+
+    private func startHopTimer() {
+        guard hopPorts.count > 1, hopSeconds > 0 else { return }
+        hopTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + hopSeconds, repeating: hopSeconds)
+        timer.setEventHandler { [weak self] in self?.performHop() }
+        timer.resume()
+        hopTimer = timer
+    }
+
+    private func performHop() {
+        guard let connection, ready, !migrating else { return }
+        let candidates = hopPorts.filter { $0 != currentPort }
+        guard let target = candidates.randomElement() else { return }
+        migrating = true
+        connection.migrateToNewPath(port: target, timeout: 5) { result in
+            self.queue.async {
+                self.migrating = false
+                switch result {
+                case .success:
+                    self.currentPort = target
+                    Hysteria2SwiftLog.log("端口跳跃成功 \(self.currentPort)")
+                case .failure(let error):
+                    Hysteria2SwiftLog.log("端口跳跃失败 \(target)：\(error)")
+                }
+            }
+        }
+    }
+
+    // MARK: - 小工具
+
+    static func address(_ host: String, _ port: UInt16) -> String {
+        let formatted = host.contains(":") ? "[\(host)]" : host
+        return "\(formatted):\(port)"
+    }
+
+    static func randomPadding(minimum: Int, maximum: Int) -> String {
+        let characters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        let count = Int.random(in: minimum..<max(maximum, minimum + 1))
+        return String((0..<count).map { _ in characters.randomElement()! })
+    }
+
+    static func appendU16(_ value: UInt16, to data: inout Data) {
+        data.append(UInt8(value >> 8))
+        data.append(UInt8(value & 0xff))
+    }
+
+    static func appendU32(_ value: UInt32, to data: inout Data) {
+        data.append(UInt8(value >> 24))
+        data.append(UInt8((value >> 16) & 0xff))
+        data.append(UInt8((value >> 8) & 0xff))
+        data.append(UInt8(value & 0xff))
+    }
+
+    private func readU8(_ data: Data, _ offset: inout Int) -> UInt8? {
+        guard offset < data.count else { return nil }
+        defer { offset += 1 }
+        return data[offset]
+    }
+
+    private func readU16(_ data: Data, _ offset: inout Int) -> UInt16? {
+        guard offset + 2 <= data.count else { return nil }
+        defer { offset += 2 }
+        return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+    }
+
+    private func readU32(_ data: Data, _ offset: inout Int) -> UInt32? {
+        guard offset + 4 <= data.count else { return nil }
+        defer { offset += 4 }
+        return UInt32(data[offset]) << 24 | UInt32(data[offset + 1]) << 16
+            | UInt32(data[offset + 2]) << 8 | UInt32(data[offset + 3])
+    }
+
+    private func readVarint(_ data: Data, _ offset: inout Int) -> UInt64? {
+        guard offset < data.count else { return nil }
+        let first = data[offset]
+        let length = 1 << Int(first >> 6)
+        guard offset + length <= data.count else { return nil }
+        var value = UInt64(first & 0x3f)
+        for index in 1..<length {
+            value = value << 8 | UInt64(data[offset + index])
+        }
+        offset += length
+        return value
+    }
+}
+
+enum Hysteria2SwiftLog {
+    static func log(_ message: String) { Diag.log("hysteria", "swift: \(message)") }
+}
+
+/// Hysteria2 的包连接层混淆（salamander/gecko），直接复用 C++ 实现。
+final class Hysteria2PacketTransform: QUICPacketTransform, @unchecked Sendable {
+    private let codec: HQObfsCodec
+
+    init(codec: HQObfsCodec) { self.codec = codec }
+
+    func encode(_ packet: Data) -> [Data] {
+        codec.wrapOutgoing(packet)
+    }
+
+    func decode(_ packet: Data) -> Data? {
+        codec.unwrapIncoming(packet)
+    }
+}
+
+/// 一条 Hysteria2 TCP 流：先写 TCPRequest、读 TCPResponse，之后是裸字节。
+final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendable {
+    private let raw: SwiftQUICStream
+    private let queue: DispatchQueue
+    private var openCompletion: ((any Hysteria2StreamHandle?, Error?) -> Void)?
+    private var responseBuffer = Data()
+    private var pendingPayload = Data()
+    private var opened = false
+    private var failed = false
+    private var failure: Error?
+    private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
+    private var pendingReceiveMax = 0
+
+    var failureHandler: ((Error) -> Void)?
+
+    init(raw: SwiftQUICStream, queue: DispatchQueue) {
+        self.raw = raw
+        self.queue = queue
+        raw.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.queue.async { self.fail(error) }
+        }
+    }
+
+    func begin(host: String, port: UInt16,
+               completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
+        openCompletion = completion
+        let address = Hysteria2SwiftClient.address(host, port)
+        var request = Data(QUICVarint.encode(0x401))
+        request.append(contentsOf: QUICVarint.encode(UInt64(address.utf8.count)))
+        request.append(contentsOf: Array(address.utf8))
+        let padding = Hysteria2SwiftClient.randomPadding(minimum: 64, maximum: 512)
+        request.append(contentsOf: QUICVarint.encode(UInt64(padding.utf8.count)))
+        request.append(contentsOf: Array(padding.utf8))
+        raw.send(request) { error in
+            if let error {
+                self.queue.async { self.fail(DialerError.transport("TCPRequest 发送失败：\(error)")) }
+                return
+            }
+            self.readResponse()
+        }
+    }
+
+    private func readResponse() {
+        raw.receive(maximumLength: 4096) { data, eof, error in
+            self.queue.async {
+                if let error {
+                    self.fail(DialerError.transport("TCPResponse 读取失败：\(error)"))
+                    return
+                }
+                if let data { self.responseBuffer.append(data) }
+                if self.parseResponse() { return }
+                if eof {
+                    self.fail(DialerError.transport("TCPResponse 在完成之前结束"))
+                } else {
+                    self.readResponse()
+                }
+            }
+        }
+    }
+
+    /// 返回 true 表示响应已完整解析（成功或失败都会走 openCompletion）。
+    private func parseResponse() -> Bool {
+        guard responseBuffer.count >= 1 else { return false }
+        let status = responseBuffer[0]
+        var offset = 1
+        guard let messageLength = readVarint(responseBuffer, &offset) else { return false }
+        guard messageLength <= 2048 else {
+            fail(DialerError.transport("TCPResponse 消息过长"))
+            return true
+        }
+        guard responseBuffer.count >= offset + Int(messageLength) else { return false }
+        let message = String(data: responseBuffer[offset..<offset + Int(messageLength)],
+                             encoding: .utf8) ?? ""
+        offset += Int(messageLength)
+        guard let paddingLength = readVarint(responseBuffer, &offset) else { return false }
+        guard paddingLength <= 4096 else {
+            fail(DialerError.transport("TCPResponse padding 过长"))
+            return true
+        }
+        guard responseBuffer.count >= offset + Int(paddingLength) else { return false }
+        offset += Int(paddingLength)
+        if status != 0 {
+            fail(DialerError.rejected("Hysteria2 服务端拒绝：\(message)"))
+            return true
+        }
+        pendingPayload = responseBuffer.subdata(in: offset..<responseBuffer.count)
+        responseBuffer = Data()
+        opened = true
+        let completion = openCompletion
+        openCompletion = nil
+        completion?(self, nil)
+        if let pending = pendingReceive {
+            pendingReceive = nil
+            deliverPending(maximumLength: pendingReceiveMax, completion: pending)
+        }
+        return true
+    }
+
+    private func deliverPending(maximumLength: Int,
+                                completion: @escaping (Data?, Bool, Error?) -> Void) {
+        guard !pendingPayload.isEmpty else {
+            completion(nil, false, nil)
+            return
+        }
+        let take = min(maximumLength, pendingPayload.count)
+        let data = pendingPayload.subdata(in: 0..<take)
+        pendingPayload = pendingPayload.subdata(in: take..<pendingPayload.count)
+        completion(data, false, nil)
+    }
+
+    private func fail(_ error: Error) {
+        guard !failed else { return }
+        failed = true
+        failure = error
+        let completion = openCompletion
+        openCompletion = nil
+        completion?(nil, error)
+        if let pending = pendingReceive {
+            pendingReceive = nil
+            pending(nil, true, error)
+        }
+        failureHandler?(error)
+    }
+
+    private func readVarint(_ data: Data, _ offset: inout Int) -> UInt64? {
+        guard offset < data.count else { return nil }
+        let first = data[offset]
+        let length = 1 << Int(first >> 6)
+        guard offset + length <= data.count else { return nil }
+        var value = UInt64(first & 0x3f)
+        for index in 1..<length {
+            value = value << 8 | UInt64(data[offset + index])
+        }
+        offset += length
+        return value
+    }
+
+    // MARK: Hysteria2StreamHandle
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        queue.async {
+            if let failure = self.failure {
+                completion(failure)
+                return
+            }
+            self.raw.send(data, completion: completion)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        queue.async {
+            if let failure = self.failure {
+                completion(nil, true, failure)
+                return
+            }
+            guard self.opened else {
+                // 还没拿到 TCPResponse：先排队，parseResponse 完成后投递。
+                self.pendingReceive = completion
+                self.pendingReceiveMax = maximumLength
+                return
+            }
+            if !self.pendingPayload.isEmpty {
+                self.deliverPending(maximumLength: maximumLength, completion: completion)
+                return
+            }
+            self.raw.receive(maximumLength: maximumLength) { data, eof, error in
+                completion(data, eof, error)
+            }
+        }
+    }
+
+    func finishSend() { raw.finishSend() }
+    func cancel() { raw.cancel() }
+}
+
+/// Hysteria2 UDP 会话：从客户端 DATAGRAM 循环收消息，按 sessionID 分发。
+final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
+    let sessionID: UInt32
+    private weak var client: Hysteria2SwiftClient?
+    private let lock = NSCondition()
+    private var queue: [(payload: Data, address: String)] = []
+    private var closed = false
+    private var defrag: [UInt16: (count: UInt8, parts: [UInt8: Data])] = [:]
+
+    init(client: Hysteria2SwiftClient, sessionID: UInt32) {
+        self.client = client
+        self.sessionID = sessionID
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16,
+              completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        let isClosed = closed
+        lock.unlock()
+        if isClosed {
+            completion(DialerError.transport("Hysteria2 UDP 会话已关闭"))
+            return
+        }
+        guard let client else {
+            completion(DialerError.transport("Hysteria2 UDP 客户端已释放"))
+            return
+        }
+        client.sendUDP(payload, host: host, port: port, sessionID: sessionID,
+                       completion: completion)
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        while queue.isEmpty && !closed { lock.wait() }
+        if queue.isEmpty { return nil }
+        return queue.removeFirst()
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.broadcast()
+        lock.unlock()
+        client?.removeSession(sessionID)
+    }
+
+    func closeFromClient() {
+        lock.lock()
+        closed = true
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    func deliver(packetID: UInt16, fragID: UInt8, fragCount: UInt8,
+                 address: String, payload: Data) {
+        if fragCount <= 1 {
+            enqueue(payload, address)
+            return
+        }
+        guard fragID < fragCount else { return }
+        var entry = defrag[packetID] ?? (fragCount, [:])
+        entry.parts[fragID] = payload
+        if entry.parts.count >= Int(fragCount) {
+            var joined = Data()
+            for index in 0..<fragCount {
+                guard let part = entry.parts[index] else { return }
+                joined.append(part)
+            }
+            defrag.removeValue(forKey: packetID)
+            enqueue(joined, address)
+        } else {
+            defrag[packetID] = entry
+        }
+    }
+
+    private func enqueue(_ payload: Data, _ address: String) {
+        lock.lock()
+        if !closed {
+            if queue.count >= 1024 { queue.removeFirst() }
+            queue.append((payload, address))
+            lock.broadcast()
+        }
+        lock.unlock()
+    }
+}

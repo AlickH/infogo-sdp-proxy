@@ -3054,6 +3054,50 @@ void HQClientImpl::onHopTimer() {
 
 // ── ObjC 包装：HQStream ───────────────────────────────────────────────────
 
+// MARK: - 包连接层混淆的 ObjC 包装（SwiftQUIC 用）
+
+@implementation HQObfsCodec {
+    HQObfs _obfs;
+}
+
+- (instancetype)initWithType:(NSString *)type
+                    password:(NSString *)password
+                   minPacket:(NSInteger)minPacket
+                   maxPacket:(NSInteger)maxPacket {
+    self = [super init];
+    if (self == nil) { return nil; }
+    HQObfs::Kind kind = HQObfs::Kind::Salamander;
+    if ([type isEqualToString:@"gecko"]) {
+        kind = HQObfs::Kind::Gecko;
+    } else if (![type isEqualToString:@"salamander"]) {
+        return nil;
+    }
+    _obfs.configure(kind, std::string(password.UTF8String ?: ""),
+                    (int)minPacket, (int)maxPacket);
+    return self;
+}
+
+- (NSArray<NSData *> *)wrapOutgoing:(NSData *)packet {
+    std::vector<std::vector<uint8_t>> packets;
+    _obfs.wrapOutgoing((const uint8_t *)packet.bytes, packet.length, packets);
+    NSMutableArray<NSData *> *result = [NSMutableArray arrayWithCapacity:packets.size()];
+    for (auto &p : packets) {
+        [result addObject:[NSData dataWithBytes:p.data() length:p.size()]];
+    }
+    return result;
+}
+
+- (NSData *)unwrapIncoming:(NSData *)packet {
+    std::vector<uint8_t> out;
+    if (!_obfs.unwrapIncoming((const uint8_t *)packet.bytes, packet.length, out) ||
+        out.empty()) {
+        return nil;
+    }
+    return [NSData dataWithBytes:out.data() length:out.size()];
+}
+
+@end
+
 @implementation HQStream
 
 - (instancetype)initWithImpl:(std::shared_ptr<HQStreamImpl>)impl {

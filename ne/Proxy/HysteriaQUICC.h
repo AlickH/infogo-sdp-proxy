@@ -152,6 +152,22 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
 
 @end
 
+// MARK: - 包连接层混淆（给 SwiftQUIC 的 QUICPacketTransform 复用）
+
+/// Hysteria2 的 salamander / gecko。作用在完整 UDP 包上，QUIC 层无感知：
+/// 发送时 wrapOutgoing 可能把一个 QUIC 包拆成多个线上包（gecko），
+/// 接收时 unwrapIncoming 每次吃一个线上包，分片未齐时返回 nil。
+@interface HQObfsCodec : NSObject
+/// type: "salamander" / "gecko"；password 为 obfs-password。
+- (nullable instancetype)initWithType:(NSString *)type
+                            password:(NSString *)password
+                           minPacket:(NSInteger)minPacket
+                           maxPacket:(NSInteger)maxPacket NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+- (NSArray<NSData *> *)wrapOutgoing:(NSData *)packet;
+- (nullable NSData *)unwrapIncoming:(NSData *)packet;
+@end
+
 @interface Hysteria1UDPSession : NSObject
 - (void)sendData:(NSData *)data host:(NSString *)host port:(uint16_t)port
       completion:(HQCompletion)completion;

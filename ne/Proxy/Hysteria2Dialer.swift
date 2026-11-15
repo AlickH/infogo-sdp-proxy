@@ -32,10 +32,11 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let geckoMax: Int
     private let ports: [NSNumber]
     private let hopSeconds: Double
+    private let quicStack: String
     private let configError: String?
 
     private let lock = NSLock()
-    private var client: Hysteria2Client?
+    private var client: (any Hysteria2ClientBackend)?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -51,6 +52,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         let downBps = Hysteria2Dialer.bandwidth(config["down"])
         let upBps = Hysteria2Dialer.bandwidth(config["up"])
         let hopSeconds = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
+        let quicStack = (Hysteria2Dialer.trimmed(config["quic-stack"])).lowercased()
 
         var error: String?
         var parsedPorts: [UInt16] = []
@@ -61,6 +63,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             error = "hysteria2 不支持 obfs=\(obfs)"
         } else if !obfs.isEmpty && obfsPassword.isEmpty {
             error = "hysteria2 obfs=\(obfs) 需要 obfs-password"
+        } else if !["", "swift", "ngtcp2"].contains(quicStack) {
+            error = "hysteria2 不支持的 quic-stack=\(quicStack)"
         } else if geckoMin < 0 || geckoMax < 0 || geckoMin > geckoMax
                     || geckoMax > 2048 {
             error = "hysteria2 gecko 包长无效 min=\(geckoMin) max=\(geckoMax)"
@@ -89,6 +93,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.geckoMax = geckoMax
         self.ports = parsedPorts.map { NSNumber(value: $0) }
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
+        self.quicStack = quicStack.isEmpty ? "swift" : quicStack
         self.configError = error
     }
 
@@ -131,7 +136,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil else { return nil }
         let client = preparedClient()
-        var session: Hysteria2UDPSession?
+        var session: (any Hysteria2UDPHandle)?
         let semaphore = DispatchSemaphore(value: 0)
         client.createUDPSession { created, error in
             if let error {
@@ -152,21 +157,31 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         return Hysteria2UDPTransport(session: session)
     }
 
-    private func preparedClient() -> Hysteria2Client {
+    private func preparedClient() -> any Hysteria2ClientBackend {
         lock.lock()
         defer { lock.unlock() }
         if let client, client.usable { return client }
-        let fresh = Hysteria2Client(
-            server: server, port: port, sni: sni, insecure: insecure,
-            auth: auth, downBps: downBps, upBps: upBps,
-            obfsType: obfsType, obfsPassword: obfsPassword,
-            geckoMin: geckoMin, geckoMax: geckoMax,
-            ports: ports, hopSeconds: hopSeconds)
+        let fresh: any Hysteria2ClientBackend
+        if quicStack == "ngtcp2" {
+            fresh = Hysteria2NGTCP2Client(Hysteria2Client(
+                server: server, port: port, sni: sni, insecure: insecure,
+                auth: auth, downBps: downBps, upBps: upBps,
+                obfsType: obfsType, obfsPassword: obfsPassword,
+                geckoMin: geckoMin, geckoMax: geckoMax,
+                ports: ports, hopSeconds: hopSeconds))
+        } else {
+            fresh = Hysteria2SwiftClient(
+                server: server, port: port, sni: sni, insecure: insecure,
+                auth: auth, downBps: downBps, upBps: upBps,
+                obfsType: obfsType, obfsPassword: obfsPassword,
+                geckoMin: geckoMin, geckoMax: geckoMax,
+                ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds)
+        }
         client = fresh
         return fresh
     }
 
-    private func discard(_ old: Hysteria2Client) {
+    private func discard(_ old: any Hysteria2ClientBackend) {
         lock.lock()
         if client === old { client = nil }
         lock.unlock()
@@ -245,9 +260,109 @@ extension Hysteria2Client: @unchecked Sendable {}
 extension Hysteria2UDPSession: @unchecked Sendable {}
 extension HQStream: @unchecked Sendable {}
 
-/// 把 HQStream 适配成 ProxyStream。
-final class Hysteria2ProxyStream: ProxyStream, @unchecked Sendable {
+// MARK: - 两种 QUIC 栈的公共接口
+
+/// Hysteria2 客户端后端：SwiftQUIC（默认）或 ngtcp2（quic-stack=ngtcp2）。
+protocol Hysteria2ClientBackend: AnyObject, Sendable {
+    var udpEnabled: Bool { get }
+    var usable: Bool { get }
+    func openStream(toHost host: String, port: UInt16,
+                    completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void)
+    func createUDPSession(completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void)
+    func cancel()
+}
+
+/// 一条已完成 TCPRequest/TCPResponse 的 Hysteria2 双向流。
+protocol Hysteria2StreamHandle: AnyObject, Sendable {
+    var failureHandler: ((Error) -> Void)? { get set }
+    func send(_ data: Data, completion: @escaping (Error?) -> Void)
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void)
+    func finishSend()
+    func cancel()
+}
+
+/// 一个 Hysteria2 UDP 会话（DATAGRAM 的 sessionID）。
+protocol Hysteria2UDPHandle: AnyObject, Sendable {
+    func send(_ payload: Data, host: String, port: UInt16,
+              completion: @escaping (Error?) -> Void)
+    func receive() -> (payload: Data, address: String)?
+    func close()
+}
+
+// MARK: - ngtcp2 后端（保留旧路径）
+
+final class Hysteria2NGTCP2Client: Hysteria2ClientBackend, @unchecked Sendable {
+    private let client: Hysteria2Client
+
+    init(_ client: Hysteria2Client) { self.client = client }
+
+    var udpEnabled: Bool { client.udpEnabled }
+    var usable: Bool { client.usable }
+
+    func openStream(toHost host: String, port: UInt16,
+                    completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
+        client.openStream(toHost: host, port: port) { stream, error in
+            guard let stream else { completion(nil, error); return }
+            completion(Hysteria2ObjCStreamHandle(stream), nil)
+        }
+    }
+
+    func createUDPSession(completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void) {
+        client.createUDPSession { session, error in
+            guard let session else { completion(nil, error); return }
+            completion(Hysteria2ObjCUDPHandle(session), nil)
+        }
+    }
+
+    func cancel() { client.cancel() }
+}
+
+final class Hysteria2ObjCStreamHandle: Hysteria2StreamHandle, @unchecked Sendable {
     private let stream: HQStream
+
+    init(_ stream: HQStream) { self.stream = stream }
+
+    var failureHandler: ((Error) -> Void)? {
+        get { nil }
+        set { stream.failureHandler = newValue }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receiveMaximumLength(UInt(maximumLength), completion: completion)
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
+final class Hysteria2ObjCUDPHandle: Hysteria2UDPHandle, @unchecked Sendable {
+    private let session: Hysteria2UDPSession
+
+    init(_ session: Hysteria2UDPSession) { self.session = session }
+
+    func send(_ payload: Data, host: String, port: UInt16,
+              completion: @escaping (Error?) -> Void) {
+        session.send(payload, host: host, port: port, completion: completion)
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        var address: NSString?
+        guard let data = session.receiveBlocking(address: &address) else { return nil }
+        return (data, (address as String?) ?? "")
+    }
+
+    func close() { session.close() }
+}
+
+/// 把 Hysteria2 流适配成 ProxyStream。
+final class Hysteria2ProxyStream: ProxyStream, @unchecked Sendable {
+    private let stream: any Hysteria2StreamHandle
     private let queue: DispatchQueue
 
     var onFailure: ((Error) -> Void)? {
@@ -260,7 +375,7 @@ final class Hysteria2ProxyStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    init(stream: HQStream, queue: DispatchQueue) {
+    init(stream: any Hysteria2StreamHandle, queue: DispatchQueue) {
         self.stream = stream
         self.queue = queue
     }
@@ -273,7 +388,7 @@ final class Hysteria2ProxyStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        stream.receiveMaximumLength( UInt(maximumLength)) { [queue] data, eof, error in
+        stream.receive(maximumLength: maximumLength) { [queue] data, eof, error in
             queue.async { completion(data, eof, error) }
         }
     }
@@ -284,11 +399,11 @@ final class Hysteria2ProxyStream: ProxyStream, @unchecked Sendable {
 
 /// Hysteria2 UDP 会话 → 引擎的 UDPFlowTransport。
 final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
-    private let session: Hysteria2UDPSession
+    private let session: any Hysteria2UDPHandle
     private let lock = NSLock()
     private var closed = false
 
-    init(session: Hysteria2UDPSession) {
+    init(session: any Hysteria2UDPHandle) {
         self.session = session
     }
 
@@ -310,9 +425,7 @@ final class Hysteria2UDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     func receive() -> (payload: Data, address: String)? {
-        var address: NSString?
-        guard let data = session.receiveBlocking(address: &address) else { return nil }
-        return (data, (address as String?) ?? "")
+        session.receive()
     }
 
     func close() {

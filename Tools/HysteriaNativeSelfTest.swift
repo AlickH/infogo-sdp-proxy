@@ -97,6 +97,8 @@ struct HysteriaNativeSelfTest {
             let up = selftestEnv("HY_UP")
             if !down.isEmpty { config["down"] = down }
             if !up.isEmpty { config["up"] = up }
+            let stack = selftestEnv("HY_QUIC_STACK")
+            if !stack.isEmpty { config["quic-stack"] = stack }
             dialer = Hysteria2Dialer(name: "selftest", config: config)
         } else {
             config["auth-str"] = auth
