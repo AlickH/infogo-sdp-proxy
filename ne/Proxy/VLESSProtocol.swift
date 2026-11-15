@@ -7,6 +7,10 @@ import Network
 ///
 ///     ver(1)=0 | uuid(16) | addons 长度(1) | addons | cmd(1)=1 | port(2) | atyp(1) | addr
 ///
+/// cmd=3（mux）是唯一的例外：服务端按命令把目标固定成 v1.mux.cool，
+/// **不再读地址**。此时多写的地址字节会被当成第一个 mux 帧的长度
+/// （实测服务端报 `invalid metalen 9527`），所以 mux 头必须省略地址。
+///
 /// addons 是 protobuf：`flow` 是字段 1（string）。vision 时
 /// `0a 10 "xtls-rprx-vision"`（18 字节），长度写 0x12。
 ///
@@ -26,6 +30,16 @@ enum VLESSAddons {
 }
 
 enum VLESSRequest {
+    /// mux（cmd=3）的请求头：**不带端口/地址**（见文件头）。
+    static func encodeMux(uuid: [UInt8], addons: [UInt8]) -> [UInt8]? {
+        guard uuid.count == 16 else { return nil }
+        var out: [UInt8] = [0x00]
+        out += uuid
+        out += addons
+        out.append(0x03)
+        return out
+    }
+
     /// 组装请求头。command 1=TCP；addons 是已编码的 protobuf（含长度前缀）。
     static func encode(uuid: [UInt8], command: UInt8, host: String, port: UInt16,
                        addons: [UInt8]) -> [UInt8]? {
@@ -59,6 +73,36 @@ enum V2RayAddress {
             out += domain
         }
         return out
+    }
+
+    /// 从 `index` 处解一个 atyp+地址（端口在调用方之前已读）。
+    /// 返回主机文本与消耗的字节数；IPv6 用 inet_ntop 的规范写法。
+    static func decode(_ bytes: [UInt8], at index: Int) -> (host: String, consumed: Int)? {
+        guard index < bytes.count else { return nil }
+        let start = index + 1
+        switch bytes[index] {
+        case 0x01:
+            guard bytes.count >= start + 4 else { return nil }
+            let host = bytes[start..<(start + 4)].map(String.init).joined(separator: ".")
+            return (host, 5)
+        case 0x02:
+            guard bytes.count >= start + 1 else { return nil }
+            let length = Int(bytes[start])
+            guard bytes.count >= start + 1 + length else { return nil }
+            let host = String(decoding: bytes[(start + 1)..<(start + 1 + length)], as: UTF8.self)
+            return (host, 2 + length)
+        case 0x03:
+            guard bytes.count >= start + 16 else { return nil }
+            var address = in6_addr()
+            withUnsafeMutableBytes(of: &address) { out in
+                out.copyBytes(from: bytes[start..<(start + 16)])
+            }
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &address, &buffer, socklen_t(INET6_ADDRSTRLEN))
+            return (String(cString: buffer), 17)
+        default:
+            return nil
+        }
     }
 }
 

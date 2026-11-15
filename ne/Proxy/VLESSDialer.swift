@@ -7,13 +7,47 @@ import Network
 ///   2. **REALITY**（自写 TLS 1.3 + REALITY 认证，见 RealityTLS.mm）
 ///   3. REALITY + `flow: xtls-rprx-vision`（见 RealityVision.swift）
 ///
-/// 请求头与响应头见 VLESSProtocol.swift。
+/// 请求头与响应头见 VLESSProtocol.swift；mux.cool 见 VLESSMux.swift。
 ///
-/// UDP：本实现只有 TCP 命令。VLESS 的 UDP 需要 mux（XUDP）或 REALITY+vision
-/// 的 mux 形态，没有实现，因此 `udpTransport` 返回 nil（引擎会明确打日志丢弃，
-/// 不会静默走上别的路径）。
+/// ── mux.cool ──────────────────────────────────────────────────────────────
+///
+/// `mux: true` 时不再每条目标连接拨一次上游，而是按「服务器 / 用户 / flow /
+/// 传输」复用一条 VLESS cmd=mux 连接，逻辑流是 mux 帧里的 session。
+/// 连接池见 `VLESSMuxPool`：并发上限由 `mux-concurrency`（默认 8）控制，
+/// 满了再建第二条；除最后一条流 60 秒后关闭，空闲连接自动退出。
+///
+/// **与 vision 互斥**：`flow: xtls-rprx-vision` 的 Direct 是「识别内层 TLS 后
+/// 停掉外层 TLS 直接搬字节」，而 mux 的载荷是帧、不是 TLS，两者不能叠在
+/// 一起。`supports()` 对 mux + vision 返回 false（节点继续走 Go，保持现有
+/// vision 行为）；直接构造时 `connect` 会明确报配置错误。
+///
 final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vless"] }
+
+    struct MuxConfig {
+        var enabled = false
+        /// 每条上游连接上同时存在的逻辑流上限；0 表示不限制（与 xray 一致）。
+        var concurrency = 8
+        /// 配置文本非法时的说明。
+        var error: String?
+    }
+
+    /// `mux: true` / `mux-concurrency: 8`，也接受订阅里 Xray JSON 风格的
+    /// 嵌套写法 `mux: {enabled: true, concurrency: 8}`（会进 maps["mux"]）。
+    static func muxConfig(config: [String: String],
+                          maps: [String: [String: String]]) -> MuxConfig {
+        let nested = maps["mux"]
+        let enabled = nested.map { $0.bool("enabled") } ?? config.bool("mux")
+        guard enabled else { return MuxConfig() }
+        let text = (nested?["concurrency"] ?? config["mux-concurrency"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return MuxConfig(enabled: true) }
+        guard let concurrency = Int(text) else {
+            return MuxConfig(enabled: true,
+                             error: "mux-concurrency 不是整数：\(text)")
+        }
+        return MuxConfig(enabled: true, concurrency: concurrency)
+    }
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
@@ -22,17 +56,21 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
+        let flow = (config["flow"] ?? "").lowercased()
+        // mux 与 vision 的 Direct 互斥：mux 帧不是内层 TLS，不能进 Direct 路径。
+        if muxConfig(config: config, maps: maps).enabled, flow == "xtls-rprx-vision" {
+            return false
+        }
         if realityConfig(config: config, maps: maps) != nil {
             // REALITY 只做 TCP：ws/grpc 的 REALITY 不在原生范围
             guard network == "tcp" || network.isEmpty else { return false }
             guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
             guard maps["reality-opts"] != nil || config.bool("reality") else { return false }
-            let flow = (config["flow"] ?? "").lowercased()
             guard flow.isEmpty || flow == "xtls-rprx-vision" else { return false }
             return true
         }
         // 非 REALITY：保持原来的范围（无 flow、无 reality-opts）
-        guard (config["flow"] ?? "").isEmpty else { return false }
+        guard flow.isEmpty else { return false }
         guard maps["reality-opts"] == nil, !config.bool("reality") else { return false }
         return true
     }
@@ -68,6 +106,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let maps: [String: [String: String]]
     private let reality: RealityConfig?
     private let flow: String
+    private let muxEnabled: Bool
+    private let muxConcurrency: Int
+    private let muxConfigError: String?
+
+    private let muxPoolLock = NSLock()
+    private var muxPoolStorage: VLESSMuxPool?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -78,8 +122,38 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         self.port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
         self.uuid = config["uuid"] ?? ""
         self.reality = Self.realityConfig(config: config, maps: maps)
-        self.flow = (config["flow"] ?? "").lowercased()
+        let flow = (config["flow"] ?? "").lowercased()
+        self.flow = flow
+        let mux = Self.muxConfig(config: config, maps: maps)
+        self.muxEnabled = mux.enabled
+        self.muxConcurrency = mux.concurrency
+        if mux.enabled, flow == "xtls-rprx-vision" {
+            self.muxConfigError = "mux 与 flow=xtls-rprx-vision 互斥（vision 的 Direct 切换要识别内层 TLS）"
+        } else {
+            self.muxConfigError = mux.error
+        }
     }
+
+    /// 会话池按需创建：只有真正要拨 mux 时才建，避免给不用 mux 的节点留线程/队列。
+    private var muxPool: VLESSMuxPool? {
+        guard muxEnabled, muxConfigError == nil else { return nil }
+        muxPoolLock.lock()
+        defer { muxPoolLock.unlock() }
+        if let muxPoolStorage { return muxPoolStorage }
+        let pool = VLESSMuxPool(maxConcurrency: muxConcurrency, idleTimeout: 60) {
+            [weak self] queue, completion in
+            guard let self else {
+                completion(.failure(DialerError.transport("vless dialer 已释放")))
+                return
+            }
+            self.openMuxConnection(queue: queue, completion: completion)
+        }
+        muxPoolStorage = pool
+        return pool
+    }
+
+    /// mux 会话池计数（自检/诊断用）。
+    var muxStats: VLESSMuxPool.Stats? { muxPool?.stats() }
 
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
@@ -88,26 +162,61 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("vless 需要 server 与 port")))
             return
         }
-        guard let uuidBytes = VLESSUUID.bytes(uuid) else {
+        guard VLESSUUID.bytes(uuid) != nil else {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
             return
         }
-        let addons: [UInt8]
-        if reality != nil, flow == "xtls-rprx-vision" {
-            addons = VLESSAddons.vision
-        } else if flow.isEmpty {
-            addons = VLESSAddons.none
-        } else {
+        guard flow.isEmpty || flow == "xtls-rprx-vision" else {
             completion(.failure(DialerError.badConfig(
                 "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision）")))
             return
         }
-        guard let header = VLESSRequest.encode(uuid: uuidBytes, command: 0x01,
-                                              host: host, port: targetPort,
+        if muxEnabled {
+            if let muxConfigError {
+                completion(.failure(DialerError.badConfig(muxConfigError)))
+                return
+            }
+            guard let pool = muxPool else {
+                completion(.failure(DialerError.badConfig("mux 会话池不可用")))
+                return
+            }
+            pool.openStream(host: host, port: targetPort, queue: queue,
+                            completion: completion)
+            return
+        }
+        let addons = flow == "xtls-rprx-vision" ? VLESSAddons.vision : VLESSAddons.none
+        guard let header = VLESSRequest.encode(uuid: VLESSUUID.bytes(uuid) ?? [],
+                                              command: 0x01, host: host, port: targetPort,
                                               addons: addons) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
+        openConnection(header: header, queue: queue, completion: completion)
+    }
+
+    /// mux 连接：VLESS 请求头用 cmd=0x03，**不带地址**——Xray 服务端对 mux
+    /// 命令按固定目标 v1.mux.cool 分发，多写的地址字节会被当成 mux 帧头。
+    private func openMuxConnection(queue: DispatchQueue,
+                                   completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !server.isEmpty, port > 0 else {
+            completion(.failure(DialerError.badConfig("vless 需要 server 与 port")))
+            return
+        }
+        guard let uuidBytes = VLESSUUID.bytes(uuid) else {
+            completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        guard let header = VLESSRequest.encodeMux(uuid: uuidBytes,
+                                                 addons: VLESSAddons.none) else {
+            completion(.failure(DialerError.badConfig("mux 请求头编码失败")))
+            return
+        }
+        openConnection(header: header, queue: queue, completion: completion)
+    }
+
+    /// 拨一条 VLESS 连接、发请求头，返回其上的字节流（响应头由 VLESSStream 剥）。
+    private func openConnection(header: [UInt8], queue: DispatchQueue,
+                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         if let reality {
             connectReality(reality: reality, header: header, queue: queue,
                            completion: completion)
