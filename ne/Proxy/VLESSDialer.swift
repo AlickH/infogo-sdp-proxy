@@ -7,7 +7,7 @@ import Network
 ///   2. **REALITY**（自写 TLS 1.3 + REALITY 认证，见 RealityTLS.mm）
 ///   3. REALITY + `flow: xtls-rprx-vision`（见 RealityVision.swift）
 ///
-/// 请求头与响应头见 VLESSProtocol.swift；mux.cool 见 VLESSMux.swift。
+/// 请求头与响应头见 VLESSProtocol.swift；mux.cool 与 XUDP 见 VLESSMux.swift。
 ///
 /// ── mux.cool ──────────────────────────────────────────────────────────────
 ///
@@ -21,6 +21,13 @@ import Network
 /// 一起。`supports()` 对 mux + vision 返回 false（节点继续走 Go，保持现有
 /// vision 行为）；直接构造时 `connect` 会明确报配置错误。
 ///
+/// ── XUDP ──────────────────────────────────────────────────────────────────
+///
+/// `xudp: true` 时 UDP 走 mux 的 XUDP 关联（`VLESSXUDPTransport`）：首包以
+/// New + UDP 目标 + 8 字节 GlobalID 打开关联，后续包是 Keep 帧；服务端按
+/// GlobalID 做 NAT 复用。mux 也开着时挂在同一条复用连接上，否则为这个
+/// 关联单独拨一条 mux 连接（与 mihomo/xray 的 xudp 用法一致）。
+/// XUDP 没有实现时的老路径不变：没有 xudp 的节点 UDP 仍然丢弃（引擎会打日志）。
 final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vless"] }
 
@@ -108,6 +115,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let flow: String
     private let muxEnabled: Bool
     private let muxConcurrency: Int
+    private let xudpEnabled: Bool
     private let muxConfigError: String?
 
     private let muxPoolLock = NSLock()
@@ -127,6 +135,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let mux = Self.muxConfig(config: config, maps: maps)
         self.muxEnabled = mux.enabled
         self.muxConcurrency = mux.concurrency
+        self.xudpEnabled = config.bool("xudp")
         if mux.enabled, flow == "xtls-rprx-vision" {
             self.muxConfigError = "mux 与 flow=xtls-rprx-vision 互斥（vision 的 Direct 切换要识别内层 TLS）"
         } else {
@@ -192,6 +201,53 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         openConnection(header: header, queue: queue, completion: completion)
+    }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard xudpEnabled, !server.isEmpty, port > 0 else { return nil }
+        guard muxConfigError == nil else { return nil }
+        // vision 链路不走 mux（见类注释），没有别的 UDP 形态。
+        guard flow.isEmpty else { return nil }
+        guard VLESSUUID.bytes(uuid) != nil else { return nil }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = TransportBox()
+        if let pool = muxPool {
+            pool.openXUDP(host: host, port: port, queue: queue) { result in
+                if case .success(let transport) = result { box.transport = transport }
+                semaphore.signal()
+            }
+        } else {
+            // 只开了 xudp、没开 mux：这条 UDP 关联独占一条 mux 连接。
+            let muxQueue = DispatchQueue(label: "vless.xudp")
+            openMuxConnection(queue: muxQueue) { [box] result in
+                switch result {
+                case .success(let inner):
+                    let session = VLESSMuxSession(inner: inner, queue: muxQueue,
+                                                  maxConcurrency: 1, idleTimeout: 60)
+                    session.start()
+                    if let transport = session.openXUDP(host: host, port: port,
+                                                        ownsSession: true) {
+                        box.transport = transport
+                    } else {
+                        inner.cancel()
+                    }
+                case .failure:
+                    break
+                }
+                semaphore.signal()
+            }
+        }
+        guard semaphore.wait(timeout: .now() + 8) == .success,
+              let transport = box.transport else {
+            return nil
+        }
+        return transport
+    }
+
+    private final class TransportBox: @unchecked Sendable {
+        var transport: UDPFlowTransport?
     }
 
     /// mux 连接：VLESS 请求头用 cmd=0x03，**不带地址**——Xray 服务端对 mux

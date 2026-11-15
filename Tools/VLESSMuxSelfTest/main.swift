@@ -2,11 +2,13 @@ import Foundation
 
 setvbuf(stdout, nil, _IONBF, 0)
 
-/// VLESS mux.cool 自检（本机 Xray 服务端 + 本机 TCP 回显）。
+/// VLESS mux.cool / XUDP 自检（本机 Xray 服务端 + 本机 TCP/UDP 回显）。
 ///
 /// 用法：
 ///   vless-mux-selftest stream <port> <uuid> <targetHost> <targetPort>
 ///                             <mux-concurrency> <streams> <expectCreated> [tls]
+///   vless-mux-selftest xudp   <port> <uuid> <targetHost> <tcpTargetPort>
+///                             <udpTargetPort> [dedicated]
 ///   vless-mux-selftest plain  <port> <uuid> <targetHost> <targetPort>
 ///                             <network> <bytes> [wsPath|grpcService]
 ///
@@ -14,8 +16,9 @@ setvbuf(stdout, nil, _IONBF, 0)
 ///   VLESS_SELFTEST_REALITY_PUBKEY / VLESS_SELFTEST_REALITY_SHORTID / VLESS_SELFTEST_SNI
 ///
 /// stream：并发开 <streams> 条逻辑流，各 64KB 回显，校验串行复用（上游连接数）。
-/// plain：非 mux 回归（network = tcp / ws / grpc，后缀 -tls 走系统 TLS），
-///        单流 <bytes> 回显。
+/// xudp：先挂一条 TCP 流证明共享，再走 32/1200/8192B 的 XUDP 回显；
+///       dedicated 表示只开 xudp、不开 mux（每条 UDP 关联独占一条 mux 连接）。
+/// plain：非 mux 回归（network = tcp / ws / grpc），单流 <bytes> 回显。
 
 private final class Box<T>: @unchecked Sendable {
     var value: T?
@@ -118,6 +121,21 @@ private func echo(_ stream: ProxyStream, _ data: Data, label: String,
     return received
 }
 
+/// XUDP transport 的 receive 是阻塞的，放到后台线程等。
+private func receiveUDP(_ transport: UDPFlowTransport, label: String) -> Data? {
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<Data>()
+    DispatchQueue.global().async {
+        box.value = transport.receive()?.payload
+        sem.signal()
+    }
+    guard sem.wait(timeout: .now() + 15) == .success else {
+        print("FAIL \(label) 等待 UDP 响应超时")
+        return nil
+    }
+    return box.value
+}
+
 private func makeDialer(port: String, uuid: String, extra: [String: String]) -> VLESSDialer {
     var config = ["server": "127.0.0.1", "port": port, "uuid": uuid, "network": "tcp"]
     config.merge(extra) { _, new in new }
@@ -204,6 +222,90 @@ private func runStream(port: String, uuid: String, targetHost: String,
           + "上游连接 \(after.connectionsCreated) 条，空闲后复用同一连接")
 }
 
+// MARK: - xudp
+
+private func runXUDP(port: String, uuid: String, host: String,
+                     tcpPort: UInt16, udpPort: UInt16, dedicated: Bool) {
+    var extra = ["xudp": "true"]
+    if !dedicated { extra["mux"] = "true" }
+    let dialer = makeDialer(port: port, uuid: uuid, extra: extra)
+    let callbackQueue = DispatchQueue(label: "vless.mux.selftest.callback")
+
+    // 共享模式：先挂一条 TCP 流，XUDP 关联必须挂到同一条上游连接上。
+    var tcpStream: ProxyStream?
+    if !dedicated {
+        let stream = connect(dialer, host: host, port: tcpPort, queue: callbackQueue)
+        let data = payload(size: 4096, seed: 0x33)
+        guard let reply = echo(stream, data, label: "XUDP 预热 TCP 流",
+                               queue: callbackQueue), reply == data else {
+            fail("XUDP 预热 TCP 流回显不一致")
+        }
+        tcpStream = stream
+    }
+    defer { tcpStream?.cancel() }
+
+    guard let transport = dialer.udpTransport(host: host, port: udpPort,
+                                              queue: callbackQueue) else {
+        fail("udpTransport 返回 nil")
+    }
+    defer { transport.close() }
+    for size in [32, 1200, 8192] {
+        let data = payload(size: size, seed: UInt8(size & 0xff))
+        if let error = transport.send(data, host: host, port: udpPort) {
+            fail("XUDP \(size)B 发送失败：\(error.localizedDescription)")
+        }
+        guard let reply = receiveUDP(transport, label: "XUDP \(size)B") else {
+            fail("XUDP \(size)B 没有收到回显")
+        }
+        guard reply == data else {
+            fail("XUDP \(size)B 回显不一致（\(reply.count)B）")
+        }
+    }
+    print("PASS XUDP \(dedicated ? "（xudp 单独）" : "（mux 共享）") 32/1200/8192B 回显一致")
+
+    if !dedicated {
+        guard let stats = dialer.muxStats, stats.connectionsCreated == 1 else {
+            fail("XUDP 没有与 TCP 流共享同一条 mux 连接：\(String(describing: dialer.muxStats))")
+        }
+    }
+
+    // 引擎路径：UDPFlow 按 5-tuple 收包，回程要能拼出正确的 IPv4/UDP 包。
+    guard let flowTransport = dialer.udpTransport(host: host, port: udpPort,
+                                                  queue: callbackQueue) else {
+        fail("UDPFlow 用的 udpTransport 返回 nil")
+    }
+    let outbound = Box<Data>()
+    let semaphore = DispatchSemaphore(value: 0)
+    guard let flow = UDPFlow(
+        key: "xudp-selftest", transport: flowTransport,
+        targetHost: host, targetPort: udpPort,
+        targetIP: [127, 0, 0, 1], clientIP: [10, 0, 0, 2], clientPort: 40404,
+        outbound: { packet in
+            outbound.value = packet
+            semaphore.signal()
+        }
+    ) else {
+        fail("UDPFlow 构造失败")
+    }
+    flow.start()
+    let data = payload(size: 64, seed: 0x77)
+    if let error = flow.send(data) {
+        fail("UDPFlow send：\(error.localizedDescription)")
+    }
+    guard semaphore.wait(timeout: .now() + 15) == .success,
+          let packet = outbound.value,
+          let parsed = UDPPacket.parse(packet) else {
+        fail("UDPFlow 没有收到可解析的回程 IP 包")
+    }
+    guard parsed.source == [127, 0, 0, 1], parsed.sourcePort == udpPort,
+          parsed.destination == [10, 0, 0, 2], parsed.destinationPort == 40404,
+          parsed.payload == data else {
+        fail("UDPFlow 回程包地址/载荷不对")
+    }
+    flow.close()
+    print("PASS XUDP 经 UDPFlow（引擎 UDP 关联路径）回程 IPv4/UDP 包正确")
+}
+
 // MARK: - plain（非 mux 回归）
 
 private func runPlain(port: String, uuid: String, host: String, targetPort: UInt16,
@@ -241,7 +343,7 @@ private func runPlain(port: String, uuid: String, host: String, targetPort: UInt
 
 private let args = CommandLine.arguments
 guard args.count >= 2 else {
-    fail("用法：vless-mux-selftest stream|plain ...")
+    fail("用法：vless-mux-selftest stream|xudp|plain ...")
 }
 
 switch args[1] {
@@ -257,6 +359,15 @@ case "stream":
               targetPort: targetPort, concurrency: concurrency,
               streams: streams, expectCreated: expectCreated,
               tls: args.count == 10 && args[9] == "tls")
+case "xudp":
+    guard args.count >= 7,
+          let tcpPort = UInt16(args[5]),
+          let udpPort = UInt16(args[6]) else {
+        fail("xudp 参数不足")
+    }
+    runXUDP(port: args[2], uuid: args[3], host: args[4],
+            tcpPort: tcpPort, udpPort: udpPort,
+            dedicated: args.count >= 8 && args[7] == "dedicated")
 case "plain":
     guard args.count >= 8,
           let targetPort = UInt16(args[5]),

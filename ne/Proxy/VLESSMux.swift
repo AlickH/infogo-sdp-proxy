@@ -1,13 +1,15 @@
 import Foundation
 import Network
+import Security
 
 /// mux.cool：Xray 的 VLESS/VMess 多路复用帧，以及建立在它上面的
-/// 会话池（多个逻辑 TCP 流共享一条上游连接）。
+/// 会话池（多个逻辑 TCP 流共享一条上游连接）和 XUDP（UDP 关联）。
 ///
 /// ── 帧格式（以 xtls/xray-core `common/mux/frame.go` 为准）─────────────────
 ///
 ///     metaLen(u16) | sessionID(u16) | status(1) | option(1)
-///                  | [network(1) | port(u16) | atyp(1) | addr]   // New
+///                  | [network(1) | port(u16) | atyp(1) | addr]   // 见下
+///                  | [globalID(8)]                                // XUDP 的 New
 ///     [payloadLen(u16) | payload]                                 // option & 0x01
 ///
 /// status 0x01=New、0x02=Keep、0x03=End、0x04=KeepAlive。
@@ -17,8 +19,14 @@ import Network
 /// 那个格式现在的 Xray 服务端已经不再解析；这里按现行 xray-core 实现，
 /// 才能和 Xray / mihomo 互通。
 ///
-/// 目标地址在 New 帧里（建立逻辑流）；解码也接受 Keep 帧带目标的形态
-/// （服务端回程的 UDP 包会这样写，当前 TCP 流用不到）。
+/// 目标地址只在两种帧里出现：
+///   - New：建立逻辑流；
+///   - Keep + network=UDP：XUDP 的每包目标覆盖。Xray 服务端在回程的 UDP
+///     响应里会带上每包的源地址，所以解码必须能处理它；发送方向我们每个
+///     XUDP 关联只对应一个固定目标（见 `VLESSXUDPTransport`），不带。
+///
+/// GlobalID 只在 XUDP 的 New 帧里出现（8 字节，全 0 表示不走 XUDP 缓存）。
+/// 服务端用它把不同 mux 会话里的 UDP 包归并到同一个 NAT 关联。
 ///
 /// ── 线程模型 ──────────────────────────────────────────────────────────────
 ///
@@ -47,7 +55,10 @@ enum VLESSMuxFrame {
         var status: Status
         var option: UInt8 = 0
         var network: UInt8? = nil
+        /// New 的目标，或 XUDP 的每包目标覆盖
         var target: (host: String, port: UInt16)? = nil
+        /// XUDP 的 New 帧在目标地址之后带 8 字节
+        var globalID: [UInt8]? = nil
     }
 
     /// 元数据字节（不含前面 2 字节的长度字段）。
@@ -63,6 +74,10 @@ enum VLESSMuxFrame {
             }
             out.append(network)
             out += address
+        }
+        if let globalID = meta.globalID {
+            guard globalID.count == 8 else { return nil }
+            out += globalID
         }
         guard out.count <= 512 else { return nil }
         return out
@@ -130,12 +145,15 @@ enum VLESSMuxFrame {
             index += address.consumed
             meta.network = network
             meta.target = (address.host, port)
+            if status == .new, network == networkUDP, bytes.count >= index + 8 {
+                meta.globalID = Array(bytes[index..<(index + 8)])
+            }
         }
         return meta
     }
 }
 
-/// mux 会话里的一个消费者：一条逻辑 TCP 流。
+/// mux 会话里的一个消费者：逻辑 TCP 流或 XUDP 关联。
 /// 方法都在会话队列上调用。
 protocol VLESSMuxConsumer: AnyObject {
     func deliverMuxPayload(_ payload: Data, dest: String?)
@@ -216,6 +234,31 @@ final class VLESSMuxSession: @unchecked Sendable {
         cancelIdle()
         write(frame, completion: nil)
         return stream
+    }
+
+    /// 建立一个 XUDP 关联。New 帧要等第一个 UDP 包才发（New 必须捎带首包）。
+    func openXUDP(host: String, port: UInt16,
+                  ownsSession: Bool = false) -> VLESSXUDPTransport? {
+        guard hasCapacity(), let id = allocateSessionID() else { return nil }
+        guard let globalID = Self.randomGlobalID() else { return nil }
+        let transport = VLESSXUDPTransport(session: self, sessionID: id,
+                                           globalID: globalID,
+                                           targetHost: host, targetPort: port,
+                                           ownsSession: ownsSession)
+        consumers[id] = transport
+        activeStreams += 1
+        cancelIdle()
+        return transport
+    }
+
+    /// XUDP 关联用：服务端按 GlobalID 归并 NAT 映射，必须非全 0。
+    private static func randomGlobalID() -> [UInt8]? {
+        var bytes = [UInt8](repeating: 0, count: 8)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            return nil
+        }
+        if bytes.allSatisfy({ $0 == 0 }) { bytes[7] = 1 }
+        return bytes
     }
 
     private func allocateSessionID() -> UInt16? {
@@ -438,7 +481,7 @@ final class VLESSMuxSession: @unchecked Sendable {
         idleTimer = nil
     }
 
-    /// 主动关闭（池子摘除用）。
+    /// 主动关闭（池子摘除 / XUDP 专用连接用）。
     func close() {
         queue.async { self.fail(DialerError.transport("mux 会话已关闭")) }
     }
@@ -633,6 +676,122 @@ final class VLESSMuxStream: ProxyStream, VLESSMuxConsumer, @unchecked Sendable {
     }
 }
 
+/// XUDP：把一条 mux 会话上的 UDP 关联适配成引擎的 `UDPFlowTransport`。
+///
+/// 帧序列：首包 `New + UDP 目标 + GlobalID + payload`，之后每包一个
+/// `Keep + payload`。目标由引擎按 5-tuple 固定，所以后续包不再重复目标
+/// （服务端把目标绑定在 New 建立的关联上，与 xray 的 xudp 写入器一致）。
+/// 回程是服务端发来的 Keep 帧，载荷即响应数据。
+final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked Sendable {
+    private let session: VLESSMuxSession
+    private let sessionID: UInt16
+    private let globalID: [UInt8]
+    private let targetHost: String
+    private let targetPort: UInt16
+    /// xudp 单独使用（mux 未开）时，这条会话只服务这个关联，关闭时一起拆掉。
+    private let ownsSession: Bool
+
+    private let lock = NSLock()
+    private var replies: [(payload: Data, address: String)] = []
+    private let semaphore = DispatchSemaphore(value: 0)
+
+    // 以下只在 session.queue 上访问
+    private var started = false
+    private var closed = false
+
+    private var fallbackAddress: String {
+        targetHost.contains(":") ? "[\(targetHost)]:\(targetPort)"
+                                 : "\(targetHost):\(targetPort)"
+    }
+
+    init(session: VLESSMuxSession, sessionID: UInt16, globalID: [UInt8],
+         targetHost: String, targetPort: UInt16, ownsSession: Bool) {
+        self.session = session
+        self.sessionID = sessionID
+        self.globalID = globalID
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.ownsSession = ownsSession
+    }
+
+    // MARK: - UDPFlowTransport
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        guard payload.count <= VLESSMuxFrame.maxPayload else {
+            return DialerError.transport(
+                "XUDP 单包 \(payload.count)B 超过 mux 上限 \(VLESSMuxFrame.maxPayload)B")
+        }
+        let hostText = host.isEmpty ? targetHost : host
+        let portValue = port == 0 ? targetPort : port
+        guard V2RayAddress.encode(host: hostText, port: portValue) != nil else {
+            return DialerError.badConfig("XUDP 目标地址过长")
+        }
+        session.queue.async {
+            guard !self.closed else { return }
+            let frame: Data?
+            if self.started {
+                frame = VLESSMuxFrame.frame(
+                    VLESSMuxFrame.Metadata(sessionID: self.sessionID, status: .keep,
+                                           option: VLESSMuxFrame.optionData),
+                    payload: payload)
+            } else {
+                self.started = true
+                frame = VLESSMuxFrame.frame(
+                    VLESSMuxFrame.Metadata(sessionID: self.sessionID, status: .new,
+                                           option: VLESSMuxFrame.optionData,
+                                           network: VLESSMuxFrame.networkUDP,
+                                           target: (hostText, portValue),
+                                           globalID: self.globalID),
+                    payload: payload)
+            }
+            guard let frame else { return }
+            self.session.write(frame, completion: nil)
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        guard !replies.isEmpty else { return nil }
+        return replies.removeFirst()
+    }
+
+    func close() {
+        session.queue.async {
+            guard !self.closed else { return }
+            self.closed = true
+            if self.started {
+                self.session.sendEnd(sessionID: self.sessionID)
+            }
+            self.session.removeConsumer(self.sessionID)
+            if self.ownsSession { self.session.close() }
+            self.semaphore.signal()
+        }
+    }
+
+    // MARK: - VLESSMuxConsumer（会话队列）
+
+    func deliverMuxPayload(_ payload: Data, dest: String?) {
+        guard !closed else { return }
+        lock.lock()
+        replies.append((payload, dest ?? fallbackAddress))
+        lock.unlock()
+        semaphore.signal()
+    }
+
+    func deliverMuxEOF() {
+        closed = true
+        semaphore.signal()
+    }
+
+    func deliverMuxError(_ error: Error) {
+        closed = true
+        semaphore.signal()
+    }
+}
+
 /// 一条 mux 上游连接的池子：多个逻辑流共享连接，满了再建一条。
 ///
 /// 键就是拨号器自己的配置（服务器 / 用户 / flow / 传输），所以每个
@@ -648,10 +807,12 @@ final class VLESSMuxPool: @unchecked Sendable {
 
     private enum Opened {
         case stream(VLESSMuxStream)
+        case xudp(VLESSXUDPTransport)
     }
 
     private enum Kind {
         case stream
+        case xudp
     }
 
     private struct Waiter {
@@ -698,6 +859,22 @@ final class VLESSMuxPool: @unchecked Sendable {
             switch result {
             case .success(.stream(let stream)):
                 completion(.success(stream))
+            case .success(.xudp):
+                completion(.failure(DialerError.transport("mux 会话返回了错误的流类型")))
+            case .failure(let error):
+                completion(.failure(error))
+            }
+        }
+    }
+
+    func openXUDP(host: String, port: UInt16, queue callerQueue: DispatchQueue,
+                  completion: @escaping @Sendable (Result<VLESSXUDPTransport, Error>) -> Void) {
+        enqueue(.xudp, host: host, port: port, callerQueue: callerQueue) { result in
+            switch result {
+            case .success(.xudp(let transport)):
+                completion(.success(transport))
+            case .success(.stream):
+                completion(.failure(DialerError.transport("mux 会话返回了错误的流类型")))
             case .failure(let error):
                 completion(.failure(error))
             }
@@ -764,6 +941,8 @@ final class VLESSMuxPool: @unchecked Sendable {
         switch kind {
         case .stream:
             return session.openStream(host: host, port: port).map(Opened.stream)
+        case .xudp:
+            return session.openXUDP(host: host, port: port).map(Opened.xudp)
         }
     }
 

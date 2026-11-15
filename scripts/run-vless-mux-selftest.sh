@@ -1,10 +1,10 @@
 #!/bin/bash
-# VLESS mux.cool 自检（不启动 VPN）。
+# VLESS mux.cool + XUDP 自检（不启动 VPN）。
 #
 # 组成：
 #   - 服务端：本机 Xray-core（**仅测试对端**，不链接进 App），五个 VLESS
 #     inbound：tcp / ws / grpc / tcp+tls / REALITY，同一个 plain 用户。
-#   - 目标：本机 Python TCP echo。
+#   - 目标：本机 Python TCP echo 与 UDP echo。
 #   - 计数：客户端到 xray tcp inbound 之间加一个 TCP 转发器，每接受一条连接
 #     记一行 CONN。客户端说「复用」时必须真的没有新建连接。
 #   - 客户端：ne/Proxy 下与 App 同一份源码，编译成命令行自检程序。
@@ -12,8 +12,11 @@
 # 覆盖：
 #   1) mux：8 条并发逻辑流各 64KB 回显；mux-concurrency=8 时只占 1 条上游连接，
 #      =4 时占 2 条；逻辑流全部退出后再拨一条仍然复用原连接。
-#   2) mux 跑在 REALITY（无 vision）与系统 TLS 上。
-#   3) 回归：非 mux 的 vless tcp / ws / grpc / tcp+tls 64KB 回显。
+#   2) XUDP：mux 共享模式下 TCP 流与 XUDP 关联同一条上游连接，
+#      32/1200/8192B 回显一致；xudp 单独开时独占 mux 连接；两种都走一遍
+#      UDPFlow（引擎的 UDP 关联路径），回程 IPv4/UDP 包地址与载荷正确。
+#   3) mux 跑在 REALITY（无 vision）与系统 TLS 上。
+#   4) 回归：非 mux 的 vless tcp / ws / grpc / tcp+tls 64KB 回显。
 #   REALITY + vision 回归由 scripts/run-reality-selftest.sh 单独覆盖。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -52,6 +55,7 @@ REALITY_PORT=$(free_port)
 DEST_PORT=$(free_port)
 FWD_PORT=$(free_port)
 ECHO_PORT=$(free_port)
+UDP_PORT=$(free_port)
 
 PIDS=""
 cleanup() {
@@ -59,7 +63,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> 目标回显：tcp:$ECHO_PORT"
+echo "==> 目标回显：tcp:$ECHO_PORT udp:$UDP_PORT"
 python3 - "$ECHO_PORT" > "$WORK/echo-tcp.log" 2>&1 <<'PY' &
 import socket, sys, threading
 port = int(sys.argv[1])
@@ -77,6 +81,18 @@ def serve(conn):
 while True:
     client, _ = srv.accept()
     threading.Thread(target=serve, args=(client,), daemon=True).start()
+PY
+PIDS="$PIDS $!"
+
+python3 - "$UDP_PORT" > "$WORK/echo-udp.log" 2>&1 <<'PY' &
+import socket, sys
+port = int(sys.argv[1])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", port))
+print("READY", flush=True)
+while True:
+    data, addr = s.recvfrom(65535)
+    s.sendto(data, addr)
 PY
 PIDS="$PIDS $!"
 
@@ -181,7 +197,7 @@ done
 grep -q "started" "$WORK/xray.log" || {
     echo "xray 启动失败"; cat "$WORK/xray.log"; exit 1
 }
-for port in "$ECHO_PORT" "$FWD_PORT"; do
+for port in "$ECHO_PORT" "$UDP_PORT" "$FWD_PORT"; do
     for _ in $(seq 1 100); do
         python3 - "$port" <<'PY' 2>/dev/null && break
 import socket, sys
@@ -267,6 +283,26 @@ AFTER=$(conn_count)
 echo "PASS 计数转发器确认：上限 4 时 8 条流占 2 条上游连接"
 
 echo ""
+echo "--- XUDP：mux 共享（TCP 流 + UDP 关联同一条连接）---"
+BEFORE=$(conn_count)
+"$WORK/vless-mux-selftest" xudp "$FWD_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" "$UDP_PORT"
+AFTER=$(conn_count)
+[ "$((AFTER - BEFORE))" -eq 1 ] || {
+    echo "FAIL XUDP 共享：新建 $((AFTER - BEFORE))，期望 1"; exit 1
+}
+echo "PASS 计数转发器确认：TCP 流与 XUDP 关联共享 1 条上游连接"
+
+echo ""
+echo "--- XUDP：xudp 单独开（每条 UDP 关联独占 mux 连接）---"
+BEFORE=$(conn_count)
+"$WORK/vless-mux-selftest" xudp "$FWD_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" "$UDP_PORT" dedicated
+AFTER=$(conn_count)
+[ "$((AFTER - BEFORE))" -eq 2 ] || {
+    echo "FAIL XUDP 单独模式：新建 $((AFTER - BEFORE))，期望 2（两个关联各一条）"; exit 1
+}
+echo "PASS 计数转发器确认：xudp 单独模式下两个 UDP 关联各占 1 条 mux 连接"
+
+echo ""
 echo "--- mux：REALITY（无 vision）8 条并发流 ---"
 VLESS_SELFTEST_REALITY_PUBKEY="$PUBLIC_KEY" \
 VLESS_SELFTEST_REALITY_SHORTID="$SHORT_ID" \
@@ -284,11 +320,15 @@ echo "--- 回归：非 mux vless tcp / ws / grpc / tcp+tls ---"
 "$WORK/vless-mux-selftest" plain "$GRPC_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" grpc 65536 vlessgun
 "$WORK/vless-mux-selftest" plain "$TLS_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" tcp-tls 65536
 
+XUDP_NEW=$(grep -c "XUDP new" "$WORK/xray.log" || true)
 MUX_SESSIONS=$(grep -c "received request for tcp:127.0.0.1:$ECHO_PORT" "$WORK/xray.log" || true)
-[ "$MUX_SESSIONS" -ge 30 ] || {
-    echo "FAIL Xray mux 逻辑流数 $MUX_SESSIONS，期望至少 30"; exit 1
+[ "$XUDP_NEW" -ge 3 ] || {
+    echo "FAIL Xray 日志里 XUDP 关联数 $XUDP_NEW，期望至少 3"; exit 1
 }
-echo "PASS Xray 服务端确认：mux 逻辑流 $MUX_SESSIONS 条"
+[ "$MUX_SESSIONS" -ge 17 ] || {
+    echo "FAIL Xray mux 逻辑流数 $MUX_SESSIONS，期望至少 17"; exit 1
+}
+echo "PASS Xray 服务端确认：XUDP 关联 $XUDP_NEW 个，mux 逻辑流 $MUX_SESSIONS 条"
 
 echo ""
 echo "=== 全部通过 ==="

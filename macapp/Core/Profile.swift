@@ -382,6 +382,7 @@ struct Profile: Equatable {
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                     .init("mux", "mux 多路复用", hint: "true / false；与 vision 互斥"),
                     .init("mux-concurrency", "mux 并发上限", hint: "每条上游连接，默认 8；0 不限制"),
+                    .init("xudp", "XUDP", hint: "true：UDP 走 mux/XUDP 关联"),
                 ]
 
             case "sudoku":

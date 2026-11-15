@@ -642,12 +642,63 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   3. vision **Direct 双向切换**（伪造内层 TLS 1.3 ServerHello 触发）1MB 回显
      PASS，且日志确认上行发出 / 下行收到 `cmd=2`；
   4. REALITY + VLESS（无 flow）1MB 回显 PASS。
-- 边界：**UDP 不支持**（vision 不支持 UDP，VLESS 的 UDP 需要 mux/XUDP，
-  没有实现）；`udpTransport` 返回 nil，引擎会明确打日志丢弃。REALITY 的
-  ws/grpc 变体不在原生范围，`VLESSDialer.supports` 返回 false。
+- 边界：REALITY + vision **没有 UDP**（vision 不支持 UDP）；`flow:
+  xtls-rprx-vision` 且没开 `xudp` 时 `udpTransport` 返回 nil，引擎会明确
+  打日志丢弃。REALITY 的 ws/grpc 变体不在原生范围，`VLESSDialer.supports`
+  返回 false。
 - 修过的坑：ClientHello 里两个 GREASE **扩展**必须是不同值——xray/xtls-reality
   会拒绝重复扩展（`decode_error`），同一个值时有 1/16 的连接握手失败（实测
   稳定复现后才定位到）。
+
+### 4.26.1 VLESS mux.cool 与 XUDP
+
+- `ne/Proxy/VLESSMux.swift`：帧格式以 xtls/xray-core 的
+  `common/mux/frame.go` 为准（**不是** v2ray 1.x 的 Version/Command 旧帧头）：
+
+      metaLen(u16) | sessionID(u16) | status(1) | option(1)
+                   | [network(1) | port(u16) | atyp(1) | addr]  // New / UDP Keep
+                   | [globalID(8)]                               // XUDP New
+      [payloadLen(u16) | payload]                                // option & 1
+
+  status 1/2/3/4 = New/Keep/End/KeepAlive。请求头是 VLESS cmd=3，并且
+  **不带地址**——Xray 服务端对 mux 命令固定按 `v1.mux.cool` 分发，多写的
+  地址字节会被当成第一个 mux 帧的长度（实测服务端报 `invalid metalen`）。
+- 会话池（`VLESSMuxPool`）：池的键就是拨号器配置（服务器 / 用户 / flow /
+  传输），多个 `ProxyStream` 共享一条 cmd=mux 连接。`mux-concurrency`
+  （默认 8）是每条连接上的逻辑流上限，满了再拨一条；所有流退出后 60 秒
+  关闭空闲连接；底层断开时该连接上的流全部收到错误，下一次拨号自动建
+  新连接。`mux` 也接受订阅里 Xray JSON 风格的嵌套写法
+  `mux: {enabled: true, concurrency: 8}`。
+- 半关闭：mux.cool 的 End 是**整个逻辑流结束**（与 xray 一致），没有真正的
+  半关闭。客户端写侧 EOF 会发 End，服务端随即关掉目标连接；依赖
+  「先关写侧、对端再回响应」的协议不要开 mux。
+- XUDP：`xudp: true` 时 UDP 走 mux 上的 UDP 关联。首包是
+  `New + UDP 目标 + 8 字节 GlobalID + payload`，之后每包一个 `Keep +
+  payload`（目标固定，不重复）；服务端按 GlobalID 归并 NAT 映射，回程是
+  服务端的 Keep 帧（带每包源地址，解码时忽略）。mux 也开着时挂在同一条
+  复用连接上；只开 `xudp` 时每个关联独占一条 mux 连接（与 mihomo/xray 的
+  xudp 用法一致）。`UDPFlowTransport` 接口不变，引擎的 UDP 5-tuple 路径
+  （`UDPFlow`）无改动。
+- **与 vision 互斥**：vision 的 Direct 要识别内层 TLS 后停掉外层 TLS，
+  而 mux 的载荷是帧、不是 TLS。`mux: true` + `flow: xtls-rprx-vision` 时
+  `supports()` 返回 false（节点继续走 Go，现有 vision 行为不变）；直接
+  构造 dialer 时 `connect` 报明确的配置错误。mux 与 REALITY（无 vision）、
+  系统 TLS 可以组合。
+- 验证：`scripts/run-vless-mux-selftest.sh`（不启动 VPN）：
+  1. `mux-concurrency=8` 时 8 条并发逻辑流各 64KB 回显一致，客户端计数
+     与中间计数转发器都确认只建了 1 条上游 TCP 连接；逻辑流全部退出后
+     再拨一条仍复用原连接。`=4` 时 8 条流占 2 条连接。
+  2. XUDP 32/1200/8192B 回显一致；mux 共享模式下与一条 TCP 流共用
+     1 条上游连接；xudp 单独模式下两个关联各占 1 条连接；同一批还走
+     一遍 `UDPFlow`，回程 IPv4/UDP 包的地址与载荷正确。Xray 日志里能看到
+     `XUDP new`（本轮 4 个关联）。
+  3. mux 跑在 REALITY（无 vision）与系统 TLS 上各 8 条并发流 64KB 回显。
+  4. 回归：非 mux 的 vless tcp / ws / grpc / tcp+tls 64KB 回显；REALITY +
+     vision 由 `scripts/run-reality-selftest.sh` 全量回归（AuthKey 向量 +
+     vision Direct 双向切换 + 1MB 回显）。
+- 未单独验证：mux 过 ws/grpc 传输（本轮只测了 tcp / tls / REALITY）、
+  XUDP 过 ws/grpc/REALITY、空闲超时到点拆除（60 秒，未做计时 E2E）、
+  大于 8192 字节的 UDP 包（mux 单帧上限，发送时会明确报错）。
 
 ### 4.27 Trojan UDP 与通用 UDP flow
 
