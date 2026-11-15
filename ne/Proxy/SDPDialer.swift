@@ -2153,6 +2153,7 @@ enum MieruProtocol {
     static func isSession(_ p: UInt8) -> Bool { p >= 2 && p <= 5 }
     static func isDataAck(_ p: UInt8) -> Bool { p >= 6 && p <= 11 }
     static func isAck(_ p: UInt8) -> Bool { p == 8 || p == 9 }
+    static func isLowEntropy(_ p: UInt8) -> Bool { p == 10 || p == 11 }
 }
 
 struct MieruMetadata {
@@ -2174,9 +2175,12 @@ struct MieruMetadata {
     static func data(protocol p: UInt8, sessionID: UInt32, seq: UInt32,
                      unAckSeq: UInt32, windowSize: UInt16, fragment: UInt8,
                      prefixLen: UInt8, payloadLen: UInt16,
-                     suffixLen: UInt8) -> MieruMetadata {
+                     suffixLen: UInt8, lowEntropyMode: UInt8 = 0,
+                     lowEntropyMask: UInt32 = 0, extractedPayloadLen: UInt16 = 0,
+                     lowEntropyRotation: UInt8 = 0) -> MieruMetadata {
         var m = MieruMetadata()
         m.data[0] = p
+        m.data[1] = lowEntropyMode
         bePut(&m.data, 2, UInt32(Date().timeIntervalSince1970 / 60))
         bePut(&m.data, 6, sessionID)
         bePut(&m.data, 10, seq)
@@ -2186,6 +2190,9 @@ struct MieruMetadata {
         m.data[21] = prefixLen
         bePut(&m.data, 22, payloadLen)
         m.data[24] = suffixLen
+        bePut(&m.data, 25, lowEntropyMask)
+        bePut(&m.data, 29, extractedPayloadLen)
+        m.data[31] = lowEntropyRotation
         return m
     }
 
@@ -2198,7 +2205,10 @@ struct MieruMetadata {
     var prefixLen: UInt8 { data[21] }
     var suffixLen: UInt8 { data[24] }
     var dataPayloadLen: UInt16 { UInt16(data[22]) << 8 | UInt16(data[23]) }
-
+    var lowEntropyMode: UInt8 { data[1] }
+    var lowEntropyMask: UInt32 { beGet(m: data, 25) }
+    var extractedPayloadLen: UInt16 { UInt16(data[29]) << 8 | UInt16(data[30]) }
+    var lowEntropyRotation: UInt8 { data[31] }
 }
 
 private func bePut<T: FixedWidthInteger>(_ m: inout [UInt8], _ off: Int, _ v: T) {
@@ -2223,6 +2233,7 @@ struct MieruClientConfig {
     var port: UInt16
     var username: String
     var password: String
+    var lowEntropy: MieruLowEntropy.Config? = nil
 }
 
 fileprivate struct MieruSegment {
@@ -2238,33 +2249,62 @@ final class MieruSession: @unchecked Sendable {
     private var sendCipher: MieruCipher
     private var recvCipher: MieruCipher
     let sessionID: UInt32
+    /// traffic-pattern 显式启用 low-entropy 时，上行数据段按该模式编码。
+    let lowEntropy: MieruLowEntropy.Config?
     private var sendSeq: UInt32
     private var closed = false
     private var recvStarted = false
     fileprivate(set) var readBuffer = Data()
 
-    init(tcp: ByteTCP, key: Data, username: String, sessionID: UInt32) {
+    init(tcp: ByteTCP, key: Data, username: String, sessionID: UInt32,
+         lowEntropy: MieruLowEntropy.Config? = nil) {
         self.tcp = tcp
         self.sendCipher = MieruCipher(key: key, userName: username)
         self.recvCipher = MieruCipher(key: key, userName: username)
         self.sessionID = sessionID
+        self.lowEntropy = lowEntropy
         self.sendSeq = 1
     }
 
     func writeApp(_ data: Data) throws {
         var offset = 0
+        // low-entropy 会放大载荷（mode 32 翻倍），chunk 取 16KB 保证编码后 < 65535。
+        let maxChunk = lowEntropy == nil ? 32 * 1024 : 16 * 1024
         while offset < data.count {
-            let n = min(32 * 1024, data.count - offset)
+            let n = min(maxChunk, data.count - offset)
             let chunk = data.subdata(in: offset..<(offset + n))
-            let meta = MieruMetadata.data(protocol: MieruProtocol.dataClientToServer,
-                                          sessionID: sessionID, seq: sendSeq,
-                                          unAckSeq: 0, windowSize: 256, fragment: 0,
-                                          prefixLen: 0, payloadLen: UInt16(n), suffixLen: 0)
-            sendSeq &+= 1
-            var out = sendCipher.encrypt(Data(meta.data))
-            out.append(sendCipher.encrypt(chunk))
-            try tcp.send(out)
             offset += n
+            if let lowEntropy {
+                // metadata 与 payload 是两次独立的 AEAD，顺序必须与线上一致：
+                // 先加密 metadata（nonce 在前），再加密 payload。
+                let mask = MieruLowEntropy.randomHalfMask(lowEntropy.mode)
+                let encodedLen = MieruLowEntropy.encodedLength(for: n, mode: lowEntropy.mode)
+                let meta = MieruMetadata.data(
+                    protocol: MieruProtocol.dataClientToServerLowEntropy,
+                    sessionID: sessionID, seq: sendSeq, unAckSeq: 0, windowSize: 256,
+                    fragment: 0, prefixLen: 0, payloadLen: UInt16(encodedLen), suffixLen: 0,
+                    lowEntropyMode: lowEntropy.mode.rawValue, lowEntropyMask: mask,
+                    extractedPayloadLen: UInt16(n), lowEntropyRotation: lowEntropy.rotation)
+                sendSeq &+= 1
+                var out = sendCipher.encrypt(Data(meta.data))
+                let sealed = sendCipher.encrypt(chunk)
+                let body = sealed.prefix(n)
+                let tag = sealed.suffix(16)
+                let encoded = MieruLowEntropy.encode([UInt8](body), mode: lowEntropy.mode,
+                                                     halfMask: mask, rotation: lowEntropy.rotation)
+                out.append(contentsOf: encoded)
+                out.append(tag)
+                try tcp.send(out)
+            } else {
+                let meta = MieruMetadata.data(protocol: MieruProtocol.dataClientToServer,
+                                              sessionID: sessionID, seq: sendSeq,
+                                              unAckSeq: 0, windowSize: 256, fragment: 0,
+                                              prefixLen: 0, payloadLen: UInt16(n), suffixLen: 0)
+                sendSeq &+= 1
+                var out = sendCipher.encrypt(Data(meta.data))
+                out.append(sendCipher.encrypt(chunk))
+                try tcp.send(out)
+            }
         }
     }
 
@@ -2296,7 +2336,13 @@ final class MieruSession: @unchecked Sendable {
             case MieruProtocol.ackServerToClient:
                 continue
             case MieruProtocol.dataServerToClientLowEntropy:
-                throw MieruError.message("low entropy downlink is not supported")
+                if !seg.payload.isEmpty {
+                    readBuffer.append(seg.payload)
+                    let n = min(max, readBuffer.count)
+                    let out = readBuffer.prefix(n)
+                    readBuffer.removeFirst(n)
+                    return out
+                }
             default:
                 continue
             }
@@ -2348,10 +2394,29 @@ final class MieruSession: @unchecked Sendable {
             let payloadLen = Int(meta.dataPayloadLen)
             if payloadLen > 0 {
                 let cipherText = try tcp.readExactly(payloadLen + 16)
-                guard let plain = recvCipher.decrypt(cipherText) else {
-                    throw MieruError.message("payload decrypt failed")
+                if MieruProtocol.isLowEntropy(meta.protocolType) {
+                    guard let mode = MieruLowEntropy.Mode(rawValue: meta.lowEntropyMode) else {
+                        throw MieruError.message("unknown low entropy mode \(meta.lowEntropyMode)")
+                    }
+                    let extractedLen = Int(meta.extractedPayloadLen)
+                    guard let body = MieruLowEntropy.decode([UInt8](cipherText.prefix(payloadLen)),
+                                                            extractedLen: extractedLen, mode: mode,
+                                                            halfMask: meta.lowEntropyMask,
+                                                            rotation: meta.lowEntropyRotation) else {
+                        throw MieruError.message("low entropy payload decode failed")
+                    }
+                    var reconstructed = Data(body)
+                    reconstructed.append(cipherText.suffix(16))
+                    guard let plain = recvCipher.decrypt(reconstructed) else {
+                        throw MieruError.message("payload decrypt failed")
+                    }
+                    payload = plain
+                } else {
+                    guard let plain = recvCipher.decrypt(cipherText) else {
+                        throw MieruError.message("payload decrypt failed")
+                    }
+                    payload = plain
                 }
-                payload = plain
             }
             let suffix = Int(meta.suffixLen)
             if suffix > 0 { _ = try tcp.readExactly(suffix) }
@@ -2404,7 +2469,7 @@ enum MieruClient {
         let key = deriveKey(username: cfg.username, password: cfg.password)
         let sessionID = UInt32.random(in: 1..<UInt32.max)
         let session = MieruSession(tcp: tcp, key: key, username: cfg.username,
-                                   sessionID: sessionID)
+                                   sessionID: sessionID, lowEntropy: cfg.lowEntropy)
 
         var request = Data([5, command, 0])
         request.append(socks5Address(host: targetHost, port: targetPort))
@@ -2516,8 +2581,8 @@ enum MieruClient {
 /// 客户端只需处理 openSessionRequest/Response 与 data 段。
 ///
 /// 支持 TCP 与 UDP（UDP 走 SOCKS5 UDP ASSOCIATE + packet-over-stream）；
-/// low-entropy 混淆由 `supports()` 拒绝，节点继续走 Go。multiplexing 由每条
-/// 目标连接一条 session 实现，行为等价。
+/// `traffic-pattern` 显式启用 low-entropy 时上行/下行都走 8 字节 chunk 编码。
+/// multiplexing 由每条目标连接一条 session 实现，行为等价。
 final class MieruDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["mieru"] }
 
@@ -2531,6 +2596,8 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         let username = (config["username"] ?? "").trimmingCharacters(in: .whitespaces)
         let password = config["password"] ?? ""
         let transport = (config["transport"] ?? "TCP").trimmingCharacters(in: .whitespaces).lowercased()
+        let trafficPattern = (config["traffic-pattern"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let fixedPort = UInt16(config["port"] ?? "")
         let range = MieruDialer.parsePortRange(config["port-range"] ?? "")
 
@@ -2542,6 +2609,9 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
             error = "mieru 需要 username 与 password"
         } else if !transport.isEmpty && transport != "tcp" {
             error = "mieru 原生实现只支持 TCP 传输"
+        } else if !trafficPattern.isEmpty
+                    && !MieruLowEntropy.isValidTrafficPattern(trafficPattern) {
+            error = "mieru 的 traffic-pattern 不是合法的 base64 protobuf"
         } else if let fixedPort, fixedPort > 0 {
             chosenPort = fixedPort
         } else if let range {
@@ -2556,8 +2626,10 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
             portRange = nil
         } else {
             configError = nil
-            clientConfig = MieruClientConfig(server: server, port: chosenPort,
-                                             username: username, password: password)
+            clientConfig = MieruClientConfig(
+                server: server, port: chosenPort, username: username, password: password,
+                lowEntropy: trafficPattern.isEmpty
+                    ? nil : MieruLowEntropy.parse(trafficPattern: trafficPattern))
             portRange = (fixedPort != nil && fixedPort! > 0) ? nil : range
         }
     }
@@ -2570,6 +2642,10 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
               !(config["password"] ?? "").isEmpty else { return false }
         let transport = (config["transport"] ?? "TCP").trimmingCharacters(in: .whitespaces).lowercased()
         guard transport.isEmpty || transport == "tcp" else { return false }
+        let trafficPattern = (config["traffic-pattern"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trafficPattern.isEmpty
+                || MieruLowEntropy.isValidTrafficPattern(trafficPattern) else { return false }
         if let port = UInt16(config["port"] ?? ""), port > 0 { return true }
         return parsePortRange(config["port-range"] ?? "") != nil
     }

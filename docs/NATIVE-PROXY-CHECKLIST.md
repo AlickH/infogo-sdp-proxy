@@ -36,7 +36,7 @@
 - [x] sudoku：multiplex — 验证：mihomo v1.19.34 sudoku inbound + 本机 TCP echo，HTTP stream 隧道与裸 TCP 各一轮，两条逻辑流交错 200000B/7000B 回显一致；裸 TCP 下两条流只占 1 条服务端连接（`scripts/run-sudoku-httpmask-selftest.sh`，2026-11-15）；提交 __COMMIT8__
 - [x] sudoku：64 字节拆分私钥（edwards25519 标量乘） — 验证：与独立 Python 参考实现 18 组向量（r=0/1、r=k=L-1、sum=L-1 等边界）逐字节一致；mihomo v1.19.34 服务端配派生公钥、客户端配 r||k 拆分私钥，stream 隧道 64/1200/8192/65536B 回显一致（`scripts/run-sudoku-httpmask-selftest.sh`，2026-11-15）。注：上游格式是 r||k 两个 canonical scalar（不是 seed||pub），BoringSSL Ed25519 API 只接受 seed，故按 5×51 位域做标量加+基点乘；提交 __COMMIT9__
 - [x] mieru：UDP — 验证：mihomo v1.19.34 mieru inbound（TCP 传输）+ 本机 UDP echo，SOCKS5 UDP ASSOCIATE + packet-over-stream 帧 32/1200/8192B 回显一致且源地址正确；同连接 TCP 路径 64KB 回归通过（`scripts/run-mieru-udp-selftest.sh`，2026-11-15）；提交 __COMMIT10__
-- [ ] mieru：low-entropy
+- [x] mieru：low-entropy — 验证：与独立 Python 参考实现 28 组向量（4 种 mode × 7 种 rotation，含左/右旋）编码/解码逐字节一致；mihomo v1.19.34 mieru inbound + 客户端 `traffic-pattern`，服务端/客户端 mode 与 rotation 不同（32/48 rot3、56/32 rotLeft1、40/56 rot240）时 TCP 64KB 与 UDP 32/1200/8192B 回显均一致（`scripts/run-mieru-udp-selftest.sh`，2026-11-15）；提交 __COMMIT11__
 - [ ] mieru：traffic-pattern 发送侧
 - [ ] shadowquic：UDP
 - [ ] shadowquic：keep-alive
