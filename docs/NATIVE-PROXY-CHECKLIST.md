@@ -65,6 +65,11 @@
 - [x] openvpn：comp-lzo — 验证：官方 OpenVPN 2.7.9 服务端 + `--dev-node unix:` userspace tun（不 root/不 utun、不启 VPN），comp-lzo adaptive 下 UDP/TCP 各 64/512/1200B ICMP 回显一致；LZO1X 与系统 liblzo2（OpenVPN 链接的同一实现）双向互验 19 组向量（swift 压缩→liblzo2 解压、liblzo2 压缩→swift 解压，含 M1/M2/M3/M4、长度扩展、1–12200B 边界）；1200B 可压缩包压缩后 ~296B，服务端日志 `LZO decompress 296 -> 1228` 证明压缩帧被官方服务端解压，回显正确。下载方向用「官方 2.7.9 源码仅恢复 2.6 发送压缩」的测试构建补测：服务端 `LZO compress 1228 -> 318`、客户端解压后回显一致（官方 2.7 起发送侧只发 stub 帧）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 8d9f604
 - [x] openvpn：IPv6 — 验证：官方 OpenVPN 2.7.9 服务端配 `server-ipv6 2001:db8:0:123::/64` + `push "route-ipv6 2001:db8:99::/48"`，UDP/TCP 两种传输下 PUSH_REPLY 的 `ifconfig-ipv6`/`route-ipv6`/`tun-ipv6` 都被解析：engine addresses 得到 `2001:db8:0:123::1000/64`，routes 含推送的 `2001:db8:99::/48` 与隧道子网 `2001:db8:0:123::/64`；`makeIPv6Settings` 据此生成 `NEIPv6Settings`（addresses=`2001:db8:0:123::1000`，routes=上述两条）；ICMPv6 echo 64/512/1200B 经服务端真实回显一致（用户态 tun 替身，不 root/不启 VPN；真实 utun 安装未实测）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 39e07ce
 
+## 后续（KCP 相关）
+
+- [ ] EasyTier KCP 代理（`enable_kcp_proxy` / `disable_kcp_input` / `disable_relay_kcp`）：把虚拟网内 TCP 流转成 KCP，经任意 peer transport 传输，对端不支持时回退 TCP — 进行中
+- [ ] Shadowsocks + kcptun 兼容层：复用同一份 Swift KCP 核心，按 kcptun 的头部与可选 crypt 对齐（高丢包线路下保 SS 吞吐）
+
 ## 高难度（架构级）
 
 - [x] shadowquic：JLS 在 Swift 侧实现、QUIC 脱离 ngtcp2 — 验证：`QUICHandshakeProvider` 抽象出可替换握手，默认 BoringSSL；`QUICJLSHandshakeProvider` 在 Swift 里自写 TLS 1.3 1-RTT（ClientHello.random = AES-256-GCM(SHA256(password||authData), SHA256(username||authData), seed16)，ServerHello 反向认证），证书链用 BoringSSL X509 解析 + SecTrust 校验、CertificateVerify 用 EVP 验签；`ShadowQUICC.mm/.h` 删除，ShadowQuic 改走 `SwiftQUICConnection`。本机 Go JLS 服务端 `CONN jls=2 user="alice"`，TCP 64KB/1MB 与 UDP 32/1200/8192B 回显一致，错误口令被 JLS 拒绝，keep-alive 0 vs 7 包（`scripts/run-shadowquic-selftest.sh`、`run-shadowquic-udp-selftest.sh`，2026-11-15）；`grep ngtcp2 ne/Proxy/ShadowQUIC*` 无匹配。提交 d72cc33 / f7af29e / a7fefd6
