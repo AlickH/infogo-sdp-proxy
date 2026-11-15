@@ -119,7 +119,9 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// auth 是已解码的认证字节（base64 或明文）。
 /// alpn 为空时用 "hysteria"。
 ///
-/// obfsType: nil/"" = 不混淆；"xplus" = 16 字节 salt + SHA256 XOR。
+/// obfsType: nil/"" = 不混淆；"xplus" = 16 字节 salt + SHA256 XOR；
+/// "wechat" = 13 字节 wechat 视频通话头（obfsPassword 非空时头之后再做
+/// XPlus）。
 - (instancetype)initWithServer:(NSString *)server
                           port:(uint16_t)port
                            sni:(nullable NSString *)sni

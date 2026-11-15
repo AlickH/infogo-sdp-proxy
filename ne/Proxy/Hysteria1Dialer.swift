@@ -10,10 +10,12 @@ private enum HysteriaLog {
 /// v1 与 v2 是不同协议：
 ///   - 控制流做 version=3 认证 + 速率协商（up/down 必填）；
 ///   - 每条 TCP 一条 QUIC 双向流；UDP 先开关联流拿 sessionID，载荷走
-///     QUIC DATAGRAM。
+///     QUIC DATAGRAM；
+///   - 混淆按官方 app/v1.3.5：`obfs` 是 XPlus 的密码（16 字节 salt +
+///     SHA256 XOR）；`protocol: wechat`（或 wechat-video）在载荷前加 13
+///     字节视频通话头，配 `obfs` 时头之后再做 XPlus；
 ///
-/// 混淆按官方 app/v1.3.5：`obfs` 是 XPlus 的密码（16 字节 salt +
-/// SHA256 XOR）。wechat / faketcp / 端口跳跃尚未实现，配置里出现就报错。
+/// faketcp 与端口跳跃尚未实现，配置里出现就明确报错。
 final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["hysteria"] }
 
@@ -68,14 +70,28 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
 
-        if server.isEmpty { error = "hysteria 需要 server" }
-        else if port == 0 { error = "hysteria 需要 port" }
-        else if authString.isEmpty { error = "hysteria 需要 auth 或 auth-str" }
-        else if !protocolName.isEmpty && protocolName != "udp" {
-            error = "hysteria 原生只支持 protocol=udp，收到 \(protocolName)"
-        } else if !ports.isEmpty {
+        // v1 的 obfs 是一个密码（不是类型），作用在 protocol 选定的包连接上：
+        // udp → XPlus；wechat → 13 字节头 + XPlus。
+        var obfsType = ""
+        if error == nil {
+            switch protocolName {
+            case "", "udp":
+                obfsType = obfs.isEmpty ? "" : "xplus"
+            case "wechat", "wechat-video":
+                obfsType = "wechat"
+            default:
+                error = "hysteria v1 不支持 protocol=\(protocolName)"
+                    + "（可选 udp / wechat / wechat-video）"
+            }
+        }
+
+        if error == nil && !ports.isEmpty {
             error = "hysteria 原生不支持端口跳跃（ports=\(ports)）"
-        } else if up == 0 || down == 0 {
+        }
+        if error == nil && server.isEmpty { error = "hysteria 需要 server" }
+        if error == nil && port == 0 { error = "hysteria 需要 port" }
+        if error == nil && authString.isEmpty { error = "hysteria 需要 auth 或 auth-str" }
+        if error == nil && (up == 0 || down == 0) {
             error = "hysteria 需要 up/down（例如 \"100 Mbps\"）"
         }
 
@@ -89,8 +105,7 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         self.alpn = alpn
         self.fastOpen = fastOpen
         self.disableMTU = disableMTU
-        self.obfsType = (protocolName.isEmpty || protocolName == "udp") && !obfs.isEmpty
-            ? "xplus" : ""
+        self.obfsType = obfsType
         self.obfsPassword = obfs
         self.configError = error
     }
@@ -103,11 +118,7 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
               !Hysteria2Dialer.first(config, ["auth-str", "auth"]).isEmpty else {
             return false
         }
-        // 未实现的变体不接管，留给调用方看到「无原生实现」的日志。
-        let protocolName = Hysteria2Dialer.first(config, ["protocol", "obfs-protocol"])
-            .lowercased()
-        if !protocolName.isEmpty && protocolName != "udp" { return false }
-        if !Hysteria2Dialer.first(config, ["ports"]).isEmpty { return false }
+        // 结构性问题（例如 faketcp）由本实现接管后明确报错，不回退到 Go。
         return true
     }
 
@@ -194,6 +205,7 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         }
         return 0
     }
+
 }
 
 extension Hysteria1Client: @unchecked Sendable {}

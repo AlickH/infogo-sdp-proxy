@@ -32,16 +32,20 @@
 //       载荷走 DATAGRAM，udpMessage =
 //         u32 sessionID | u16 hostLen | host | u16 port | u16 msgID |
 //         u8 fragID | u8 fragCount | u16 dataLen | data
-//     - 混淆（core/pktconns/obfs）：XPlus（obfs 密码），
-//         out = salt(16) || (payload XOR SHA256(PSK||salt))。
+//     - 混淆（core/pktconns/obfs、core/pktconns/wechat）：
+//         XPlus（obfs 密码）：out = salt(16) || (payload XOR
+//           SHA256(PSK||salt))；
+//         wechat / wechat-video（protocol）：13 字节视频通话头
+//           a1 08 | u32 sn | 00 10 11 18 30 22 30，配 obfs 密码时头之后
+//           再做 XPlus。
 //
 // ── 已知边界（明确实现/不实现）──────────────────────────────────────────
 //
 // * Brutal 拥塞控制：ngtcp2 只提供 Reno/CUBIC/BBR v2，没有 Brutal。HY2 的
 //   下行由服务端按 Hysteria-CC-RX 用 Brutal 发送，本端只需及时 ACK；上行
 //   用 BBR v2。配置里的 up 值不做发送端 Brutal 限速（HQLog 会记录）。
-// * HY2 的 salamander/gecko 与端口跳跃、v1 的 XPlus 已实现；v1 的
-//   wechat / faketcp / 端口跳跃尚未实现，配置在 Swift 层明确报错。
+// * HY2 的 salamander/gecko 与端口跳跃、v1 的 XPlus/wechat 已实现；
+//   v1 的 faketcp / 端口跳跃尚未实现，配置在 Swift 层明确报错。
 //
 // 线程：所有 ngtcp2/nghttp3 调用都在内部串行队列。ObjC 方法可从任意线程
 // 调用；回调（completion / failureHandler）在该队列执行。
@@ -255,14 +259,17 @@ static void hq_set_sockaddr_port(sockaddr_storage &addr, uint16_t port) {
 // ── 混淆 ──────────────────────────────────────────────────────────────────
 
 struct HQObfs {
-    /// Salamander/Gecko 是 HY2 的混淆；XPlus 是 v1 的
-    /// （core/pktconns/obfs）。
-    enum class Kind { None, Salamander, Gecko, XPlus };
+    /// Salamander/Gecko 是 HY2 的混淆；XPlus/WeChat 是 v1 的
+    /// （core/pktconns/obfs、core/pktconns/wechat）。
+    enum class Kind { None, Salamander, Gecko, XPlus, WeChat };
     Kind kind = Kind::None;
     std::vector<uint8_t> psk;
     int minPacket = 512;
     int maxPacket = 1200;
     uint8_t nextMessageID = 0;
+    /// wechat 头的 32 位序号：随机起点，每个包 +1（v1 源码 sn 从
+    /// rand.Uint32()&0xFFFF 开始，按包自增）。
+    uint32_t wechatSN = 0;
 
     struct GeoEntry {
         std::vector<std::vector<uint8_t>> chunks;
@@ -281,6 +288,9 @@ struct HQObfs {
         if (maxPkt <= 0) { maxPkt = 1200; }
         minPacket = minPkt;
         maxPacket = maxPkt;
+        if (kind == Kind::WeChat) {
+            wechatSN = hq_random_uint32() & 0xFFFF;
+        }
     }
 
     /// v1 XPlus：out = salt(16) || (payload XOR SHA256(PSK || salt))。
@@ -310,6 +320,44 @@ struct HQObfs {
             out[i - 16] = data[i] ^ key[(i - 16) % SHA256_DIGEST_LENGTH];
         }
         return true;
+    }
+
+    /// v1 wechat：13 字节视频通话头 + 可选 XPlus。
+    /// 头 = a1 08 | u32 sn(大端) | 00 10 11 18 30 22 30。
+    std::vector<uint8_t> wechatWrap(const uint8_t *data, size_t len) {
+        std::vector<uint8_t> out(13);
+        out[0] = 0xa1;
+        out[1] = 0x08;
+        uint32_t sn = wechatSN++;
+        out[2] = (uint8_t)(sn >> 24);
+        out[3] = (uint8_t)(sn >> 16);
+        out[4] = (uint8_t)(sn >> 8);
+        out[5] = (uint8_t)sn;
+        out[6] = 0x00;
+        out[7] = 0x10;
+        out[8] = 0x11;
+        out[9] = 0x18;
+        out[10] = 0x30;
+        out[11] = 0x22;
+        out[12] = 0x30;
+        if (psk.empty()) {
+            out.insert(out.end(), data, data + len);
+        } else {
+            auto body = xplusWrap(data, len);
+            out.insert(out.end(), body.begin(), body.end());
+        }
+        return out;
+    }
+
+    bool wechatUnwrap(const uint8_t *data, size_t len,
+                      std::vector<uint8_t> &out) const {
+        /// 服务端丢弃 <= 13 字节的包（wechat/obfs.go ReadFrom）。
+        if (len <= 13) { return false; }
+        if (psk.empty()) {
+            out.assign(data + 13, data + len);
+            return true;
+        }
+        return xplusUnwrap(data + 13, len - 13, out);
     }
 
     std::vector<uint8_t> salamanderWrap(const uint8_t *data, size_t len) const {
@@ -347,6 +395,10 @@ struct HQObfs {
         }
         if (kind == Kind::XPlus) {
             packets.push_back(xplusWrap(data, len));
+            return;
+        }
+        if (kind == Kind::WeChat) {
+            packets.push_back(wechatWrap(data, len));
             return;
         }
         if (kind == Kind::Salamander || (data[0] & 0x80) == 0) {
@@ -396,6 +448,9 @@ struct HQObfs {
         }
         if (kind == Kind::XPlus) {
             return xplusUnwrap(data, len, out);
+        }
+        if (kind == Kind::WeChat) {
+            return wechatUnwrap(data, len, out);
         }
         std::vector<uint8_t> plain;
         if (!salamanderUnwrap(data, len, plain) || plain.empty()) {
@@ -3306,6 +3361,10 @@ void HQClientImpl::onHopTimer() {
     std::string obfsName = obfsType.lowercaseString.UTF8String ?: "";
     if (obfsName == "xplus") {
         impl->obfs.configure(HQObfs::Kind::XPlus,
+                             obfsPassword.UTF8String ?: "", 0, 0);
+    }
+    else if (obfsName == "wechat") {
+        impl->obfs.configure(HQObfs::Kind::WeChat,
                              obfsPassword.UTF8String ?: "", 0, 0);
     }
     const uint8_t *bytes = (const uint8_t *)auth.bytes;
