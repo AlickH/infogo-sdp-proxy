@@ -302,6 +302,13 @@ final class ETKCPConnection: @unchecked Sendable {
         return closed
     }
 
+    /// KCP 累计重传段数（含快速重传），用于诊断/验收统计。
+    var retransmissions: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return kcp.retransmitted
+    }
+
     /// 发送方向的数据已全部送达对端（或连接已关闭）。目的侧拷贝完成后
     /// 必须等这个标志再关连接，否则 KCP FIN 还没发出就被硬关掉了。
     var isSendFinished: Bool {
@@ -708,6 +715,13 @@ final class ETKCPEndpoint: @unchecked Sendable {
         }
         condition.unlock()
         return nil
+    }
+
+    /// 当前活跃会话的 KCP 累计重传数（验收统计用）。
+    var activeRetransmissions: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return connections.values.reduce(0) { $0 + $1.retransmissions }
     }
 
     func connData(for connID: ETKCPConnID) -> Data? {

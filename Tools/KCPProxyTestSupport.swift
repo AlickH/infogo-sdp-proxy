@@ -25,11 +25,13 @@ final class SyntheticTCPClient: @unchecked Sendable {
     private var remoteWindow: UInt16 = 65535
     private var connected = false
     private var receivedBytes: [UInt8] = []
+    private var receivedOutOfOrder: [UInt32: [UInt8]] = [:]
     private var pending: [UInt8] = []
     private var outstanding: [(seq: UInt32, data: [UInt8], sentAt: Date)] = []
     private var remoteClosed = false
     private var localClosed = false
     private var closed = false
+    private var retransmitCount = 0
 
     init(local: Endpoint, remote: Endpoint, send: @escaping (Data) -> Void) {
         self.local = local
@@ -65,6 +67,18 @@ final class SyntheticTCPClient: @unchecked Sendable {
         return pending.count
     }
 
+    var unackedByteCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return outstanding.reduce(0) { $0 + $1.data.count }
+    }
+
+    var retransmissions: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return retransmitCount
+    }
+
     func begin() {
         let syn = ETKCPIPv4TCP.build(
             src: local.ip,
@@ -76,7 +90,7 @@ final class SyntheticTCPClient: @unchecked Sendable {
             flags: ETKCPTCPFlags.syn,
             window: 65535,
             payload: Data(),
-            mss: 1360
+            mss: 1200
         )
         sendPacket(syn)
     }
@@ -103,6 +117,7 @@ final class SyntheticTCPClient: @unchecked Sendable {
         for index in outstanding.indices where now.timeIntervalSince(outstanding[index].sentAt) > 0.5 {
             let item = outstanding[index]
             outstanding[index].sentAt = now
+            retransmitCount += 1
             outbound.append(ETKCPIPv4TCP.build(
                 src: local.ip,
                 dst: remote.ip,
@@ -120,7 +135,7 @@ final class SyntheticTCPClient: @unchecked Sendable {
         while !pending.isEmpty {
             let allowed = Int32(bitPattern: windowEnd &- sendNxt)
             if allowed <= 0 { break }
-            let size = min(pending.count, min(Int(allowed), 1360))
+            let size = min(pending.count, min(Int(allowed), 1200))
             let chunk = Array(pending[0..<size])
             pending.removeFirst(size)
             let seq = sendNxt
@@ -217,15 +232,24 @@ final class SyntheticTCPClient: @unchecked Sendable {
         }
         if !segment.payload.isEmpty {
             let count = segment.payload.count
+            let payload = [UInt8](segment.payload)
             if segment.seq == rcvNxt {
-                receivedBytes.append(contentsOf: segment.payload)
+                receivedBytes.append(contentsOf: payload)
                 rcvNxt &+= UInt32(count)
+                // 补齐乱序缓存（TCP 重组；抖动/丢包下必需）。
+                while let buffered = receivedOutOfOrder.removeValue(forKey: rcvNxt) {
+                    receivedBytes.append(contentsOf: buffered)
+                    rcvNxt &+= UInt32(buffered.count)
+                }
             } else if Int32(bitPattern: segment.seq &- rcvNxt) < 0 {
                 let overlap = Int(rcvNxt &- segment.seq)
                 if overlap < count {
-                    receivedBytes.append(contentsOf: [UInt8](segment.payload)[overlap..<count])
-                    rcvNxt &+= UInt32(count - overlap)
+                    let suffix = Array(payload[overlap..<count])
+                    receivedBytes.append(contentsOf: suffix)
+                    rcvNxt &+= UInt32(suffix.count)
                 }
+            } else {
+                receivedOutOfOrder[segment.seq] = payload
             }
             outbound.append(ETKCPIPv4TCP.build(
                 src: local.ip,
@@ -336,5 +360,230 @@ final class LocalTCPEchoServer {
     func stop() {
         running = false
         Darwin.close(descriptor)
+    }
+}
+
+/// 用户态 TCP 服务端：用于「KCP 代理关闭」时目标节点仍能终结普通 TCP 流，
+/// 从而和 KCP 开启路径做同条件对比。行为与 `SyntheticTCPClient` 对称：
+/// 处理 SYN/数据/FIN，回显大写后的字节，按窗口发送并超时重传。
+final class SyntheticTCPEchoServer: @unchecked Sendable {
+    private struct Key: Hashable {
+        var ip: UInt32
+        var port: UInt16
+    }
+
+    private struct Session {
+        var serverPort: UInt16
+        var serverISN: UInt32
+        var serverSeq: UInt32
+        var serverUna: UInt32
+        var clientNext: UInt32
+        var clientWindow: UInt16
+        var pending: [UInt8] = []
+        var outOfOrder: [UInt32: [UInt8]] = [:]
+        var outstanding: [(seq: UInt32, data: [UInt8], sentAt: Date)] = []
+        var remoteClosed = false
+        var finSent = false
+    }
+
+    let virtualIP: UInt32
+    private let lock = NSLock()
+    private var sessions: [Key: Session] = [:]
+    private var sendPacket: (Data) -> Void = { _ in }
+    private(set) var bytesReceived = 0
+    private(set) var bytesSent = 0
+    private(set) var retransmissions = 0
+    private(set) var dataSegments = 0
+    private(set) var outOfOrderDrops = 0
+    private(set) var synCount = 0
+    private(set) var debugPending = 0
+    private(set) var debugWindow = 0
+    private(set) var debugInflight = 0
+
+    init(virtualIP: UInt32) {
+        self.virtualIP = virtualIP
+    }
+
+    func setSender(_ sender: @escaping (Data) -> Void) {
+        sendPacket = sender
+    }
+
+    func receive(_ packet: Data) {
+        guard let parsed = ETKCPIPv4TCP.parse(packet) else { return }
+        guard parsed.dst == virtualIP else { return }
+        let segment = parsed.segment
+        let key = Key(ip: parsed.src, port: segment.srcPort)
+        var outbound: [Data] = []
+        lock.lock()
+        if segment.flags & ETKCPTCPFlags.rst != 0 {
+            sessions.removeValue(forKey: key)
+            lock.unlock()
+            return
+        }
+        if segment.flags & ETKCPTCPFlags.syn != 0, segment.flags & ETKCPTCPFlags.ack == 0 {
+            synCount += 1
+            let isn = UInt32.random(in: 1...UInt32.max)
+            if let existing = sessions[key] {
+                // 重复 SYN：重发 SYN-ACK
+                outbound.append(ETKCPIPv4TCP.build(
+                    src: virtualIP, dst: key.ip,
+                    srcPort: segment.dstPort, dstPort: key.port,
+                    seq: existing.serverISN,
+                    ack: existing.clientNext,
+                    flags: ETKCPTCPFlags.syn | ETKCPTCPFlags.ack,
+                    window: 65535, payload: Data(), mss: 1200
+                ))
+            } else {
+                let session = Session(
+                    serverPort: segment.dstPort,
+                    serverISN: isn,
+                    serverSeq: isn &+ 1,
+                    serverUna: isn,
+                    clientNext: segment.seq &+ 1,
+                    clientWindow: segment.window
+                )
+                sessions[key] = session
+                outbound.append(ETKCPIPv4TCP.build(
+                    src: virtualIP, dst: key.ip,
+                    srcPort: segment.dstPort, dstPort: key.port,
+                    seq: isn,
+                    ack: segment.seq &+ 1,
+                    flags: ETKCPTCPFlags.syn | ETKCPTCPFlags.ack,
+                    window: 65535, payload: Data(), mss: 1200
+                ))
+            }
+            lock.unlock()
+            for packet in outbound { sendPacket(packet) }
+            return
+        }
+        guard var session = sessions[key] else {
+            lock.unlock()
+            return
+        }
+        if segment.flags & ETKCPTCPFlags.ack != 0 {
+            session.clientWindow = segment.window
+            let ack = segment.ack
+            if Int32(bitPattern: ack &- session.serverUna) > 0,
+               Int32(bitPattern: session.serverSeq &- ack) >= 0 {
+                session.serverUna = ack
+                session.outstanding.removeAll {
+                    Int32(bitPattern: ack &- ($0.seq &+ UInt32($0.data.count))) >= 0
+                }
+            }
+        }
+        if !segment.payload.isEmpty {
+            dataSegments += 1
+            let payload = [UInt8](segment.payload)
+            let count = payload.count
+            func echo(_ bytes: [UInt8]) {
+                let echoed = bytes.map { byte -> UInt8 in
+                    (byte >= 0x61 && byte <= 0x7A) ? byte - 0x20 : byte
+                }
+                session.pending.append(contentsOf: echoed)
+                bytesReceived += bytes.count
+            }
+            if segment.seq == session.clientNext {
+                echo(payload)
+                session.clientNext &+= UInt32(count)
+                while let buffered = session.outOfOrder.removeValue(forKey: session.clientNext) {
+                    echo(buffered)
+                    session.clientNext &+= UInt32(buffered.count)
+                }
+            } else if Int32(bitPattern: segment.seq &- session.clientNext) < 0 {
+                let overlap = Int(session.clientNext &- segment.seq)
+                if overlap < count {
+                    echo(Array(payload[overlap..<count]))
+                    session.clientNext &+= UInt32(count - overlap)
+                    while let buffered = session.outOfOrder.removeValue(
+                        forKey: session.clientNext
+                    ) {
+                        echo(buffered)
+                        session.clientNext &+= UInt32(buffered.count)
+                    }
+                }
+            } else {
+                outOfOrderDrops += 1
+                session.outOfOrder[segment.seq] = payload
+            }
+            outbound.append(ETKCPIPv4TCP.build(
+                src: virtualIP, dst: key.ip,
+                srcPort: segment.dstPort, dstPort: key.port,
+                seq: session.serverSeq,
+                ack: session.clientNext,
+                flags: ETKCPTCPFlags.ack,
+                window: 65535, payload: Data()
+            ))
+        }
+        if segment.flags & ETKCPTCPFlags.fin != 0 {
+            if segment.seq &+ UInt32(segment.payload.count) == session.clientNext {
+                session.clientNext &+= 1
+            }
+            session.remoteClosed = true
+        }
+        sessions[key] = session
+        lock.unlock()
+        for packet in outbound { sendPacket(packet) }
+    }
+
+    /// 周期调用：按窗口发送 pending 数据并重传。
+    func tick() {
+        var outbound: [Data] = []
+        lock.lock()
+        for (key, var session) in sessions {
+            let now = Date()
+            for index in session.outstanding.indices
+            where now.timeIntervalSince(session.outstanding[index].sentAt) > 0.5 {
+                let item = session.outstanding[index]
+                session.outstanding[index].sentAt = now
+                retransmissions += 1
+                outbound.append(ETKCPIPv4TCP.build(
+                    src: virtualIP, dst: key.ip,
+                    srcPort: session.serverPort, dstPort: key.port,
+                    seq: item.seq,
+                    ack: session.clientNext,
+                    flags: ETKCPTCPFlags.ack | ETKCPTCPFlags.psh,
+                    window: 65535, payload: Data(item.data)
+                ))
+            }
+            while !session.pending.isEmpty {
+                let windowEnd = session.serverUna &+ UInt32(session.clientWindow)
+                if Int32(bitPattern: windowEnd &- session.serverSeq) <= 0 { break }
+                let size = min(session.pending.count, 1200)
+                let chunk = Array(session.pending[0..<size])
+                session.pending.removeFirst(size)
+                let seq = session.serverSeq
+                session.serverSeq &+= UInt32(size)
+                session.outstanding.append((seq, chunk, now))
+                bytesSent += size
+                outbound.append(ETKCPIPv4TCP.build(
+                    src: virtualIP, dst: key.ip,
+                    srcPort: session.serverPort, dstPort: key.port,
+                    seq: seq,
+                    ack: session.clientNext,
+                    flags: ETKCPTCPFlags.ack | ETKCPTCPFlags.psh,
+                    window: 65535, payload: Data(chunk)
+                ))
+            }
+            if session.remoteClosed, session.pending.isEmpty,
+               session.outstanding.isEmpty, !session.finSent {
+                session.finSent = true
+                let seq = session.serverSeq
+                session.serverSeq &+= 1
+                outbound.append(ETKCPIPv4TCP.build(
+                    src: virtualIP, dst: key.ip,
+                    srcPort: session.serverPort, dstPort: key.port,
+                    seq: seq,
+                    ack: session.clientNext,
+                    flags: ETKCPTCPFlags.fin | ETKCPTCPFlags.ack,
+                    window: 65535, payload: Data()
+                ))
+            }
+            sessions[key] = session
+            debugPending = session.pending.count
+            debugWindow = Int(session.clientWindow)
+            debugInflight = Int(Int32(bitPattern: session.serverSeq &- session.serverUna))
+        }
+        lock.unlock()
+        for packet in outbound { sendPacket(packet) }
     }
 }

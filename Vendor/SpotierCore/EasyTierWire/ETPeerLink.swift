@@ -353,6 +353,12 @@ final class ETPeerLink: @unchecked Sendable {
         try sendEncrypted(type: ETPacketType.data.rawValue, to: destination, payload: ipPacket)
     }
 
+    /// 代理类数据包（如 KCP 的 KcpSrc/KcpDst）：与 data 一样按会话/网络密钥
+    /// 加密，但对端按 `type` 分派到代理而不是 TUN。
+    func sendPayload(type: UInt8, to destination: UInt32, payload: Data) throws {
+        try sendEncrypted(type: type, to: destination, payload: payload)
+    }
+
     func sendRPC(_ rpc: ETProto.RpcPacket) throws {
         try sendEncrypted(type: ETPacketType.rpcRequest.rawValue, to: rpc.to, payload: rpc.encode())
     }

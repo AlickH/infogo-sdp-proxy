@@ -382,6 +382,11 @@ final class ETWireEngine: @unchecked Sendable {
     // MARK: - 收包
 
     func receivePacket(_ packet: PacketTunnelPacket) async {
+        receivePacketSync(packet)
+    }
+
+    /// 同步版本：测试工具/CLI 需要按顺序注入 IP 包，不能引入 Task 调度。
+    func receivePacketSync(_ packet: PacketTunnelPacket) {
         let data = packet.data
         guard data.count >= 20, (data[data.startIndex] >> 4) == 4 else {
             // 目前只支持 IPv4；IPv6 路由/对端管理尚未实现。
@@ -1052,7 +1057,7 @@ final class ETWireEngine: @unchecked Sendable {
         payload: Data
     ) {
         if destinationPeerID != localPeerID {
-            sendEncryptedPayload(type: type, to: destinationPeerID, payload: payload)
+            sendKCPPayload(type: type, to: destinationPeerID, payload: payload)
             return
         }
         guard let kcpProxy else {
@@ -1105,7 +1110,7 @@ final class ETWireEngine: @unchecked Sendable {
             self.outboundHandler?(data)
         }
         proxy.sendKCPPacket = { [weak self] type, peerID, payload in
-            self?.sendEncryptedPayload(type: type, to: peerID, payload: payload)
+            self?.sendKCPPayload(type: type, to: peerID, payload: payload)
         }
         proxy.routePeer = { [weak self] ip in
             self?.routePeerID(forIPv4: Self.ipv4String(ip))
@@ -1120,6 +1125,28 @@ final class ETWireEngine: @unchecked Sendable {
                 + "disableInput=\(configuration.disableKCPInput) "
                 + "disableRelay=\(configuration.disableRelayKCP)"
         )
+    }
+
+    /// 发送 KCP 代理包（KcpSrc/KcpDst）：按当前模式（legacy 网络密钥 /
+    /// secure session）加密后发往下一跳。
+    func sendKCPPayload(type: UInt8, to peerID: UInt32, payload: Data) {
+        guard let link = nextHopLink(for: peerID) else {
+            log("KCP 代理：没有到 peer \(peerID) 的链路")
+            return
+        }
+        do {
+            try link.sendPayload(type: type, to: peerID, payload: payload)
+        } catch {
+            log("KCP 代理：发送 type=\(type) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// KCP 代理运行统计（验收用）：活跃流数 / KCP 重传数 / 是否启用源代理。
+    func kcpProxyStatistics() -> (flows: Int, retransmissions: Int, enabled: Bool) {
+        guard let kcpProxy, let source = kcpProxy.source else {
+            return (0, 0, false)
+        }
+        return (source.flowCount, source.retransmissions, true)
     }
 
     /// 官方 `check_allow_kcp_to_dst`：目的 peer 声明 `kcp_input`，且下一跳

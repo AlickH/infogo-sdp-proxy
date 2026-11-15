@@ -407,7 +407,7 @@ final class ETKCPProxyFlow: @unchecked Sendable {
 
     /// 接收窗口：没有窗口缩放，16 位上限 64KB。
     static let receiveWindow: UInt16 = 65535
-    static let mssValue: UInt16 = 1360
+    static let mssValue: UInt16 = 1200
 
     init(
         key: Key,
@@ -973,6 +973,16 @@ final class ETKCPProxySource: @unchecked Sendable {
         log("KCP 代理：新建流 \(flow.description) peer=\(dstPeerID)")
         return true
     }
+
+    /// 当前活跃的 KCP 代理流数量（>0 表示 SYN 被 KCP 接管，否则走普通 TCP）。
+    var flowCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return flows.count
+    }
+
+    /// 活跃会话的 KCP 累计重传数。
+    var retransmissions: Int { endpoint.activeRetransmissions }
 
     // MARK: 内部
 
