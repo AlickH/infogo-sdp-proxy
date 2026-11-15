@@ -60,6 +60,8 @@ enum NativeProxyTypes {
               hint: "填 server / port / key；可选 aead-method / padding"),
         .init(type: "mieru", title: "Mieru",
               hint: "填 server / port / username / password；transport=TCP"),
+        .init(type: "shadowquic", title: "ShadowQuic",
+              hint: "QUIC + JLS：填 server / port / username / password"),
     ]
 
     /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria2/snell）与

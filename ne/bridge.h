@@ -2,4 +2,6 @@
 #define SDPNE_BRIDGE_H
 // 让 swiftc 在混合编译时能看到 hev 的 C 函数声明
 #include "hev_shim.h"
+// ShadowQuic 原生客户端（QUIC + JLS，ObjC++ 实现）
+#import "Proxy/ShadowQUICC.h"
 #endif

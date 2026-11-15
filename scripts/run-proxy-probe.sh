@@ -17,10 +17,14 @@ cd "$(dirname "$0")/.."
 BIN="${OUT:-build/proxyprobe}"
 mkdir -p "$(dirname "$BIN")"
 
+./scripts/build-shadowquic-obj.sh
 swiftc -O -swift-version 5 \
-    ne/Proxy/*.swift \
+    ne/Proxy/*.swift build/ShadowQUICC.o \
     macapp/Core/NativeProxyTypes.swift \
     Tools/ProxyProbe/main.swift \
+    -import-objc-header ne/bridge.h \
+    -F "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" -framework SDPTransport -lc++ \
+    -Xlinker -rpath -Xlinker "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" \
     -o "$BIN"
 
 exec "$BIN" "$@"

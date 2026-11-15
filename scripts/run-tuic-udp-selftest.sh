@@ -42,8 +42,12 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 mkdir -p build
+./scripts/build-shadowquic-obj.sh
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/*.swift ne/Merged/UDPFlow.swift macapp/Core/NativeProxyTypes.swift Tools/TUICUDPSelfTest.swift \
+    ne/Proxy/*.swift ne/Merged/UDPFlow.swift macapp/Core/NativeProxyTypes.swift Tools/TUICUDPSelfTest.swift build/ShadowQUICC.o \
+    -import-objc-header ne/bridge.h \
     -framework NetworkExtension -framework Network \
+    -F "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" -framework SDPTransport -lc++ \
+    -Xlinker -rpath -Xlinker "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" \
     -o build/tuic-udp-selftest
 TUIC_TEST_UUID="$UUID" ./build/tuic-udp-selftest

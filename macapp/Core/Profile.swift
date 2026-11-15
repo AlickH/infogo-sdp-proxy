@@ -382,6 +382,17 @@ struct Profile: Equatable {
                     .init("password", "密码", secret: true),
                 ]
 
+            case "shadowquic":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                    .init("sni", "SNI", hint: "默认同 server"),
+                    .init("alpn", "ALPN", hint: "默认 h3，可逗号分隔"),
+                    .init("zero-rtt", "0-RTT", hint: "true 时走 Go（原生未实现）"),
+                ]
+
             case "snell":
                 return [
                     .init("server", "服务器"),
