@@ -371,6 +371,8 @@ public:
 
     std::unordered_map<int64_t, std::shared_ptr<SQStreamImpl>> streams;
     std::vector<int64_t> closedStreamIDs;
+    /// 服务端发起的单向流（UDP 下行）到达时回调。
+    void (^uniStreamHandler)(ShadowQuicStream *stream) = nil;
 
     struct OpenRequest {
         std::string host;
@@ -378,6 +380,8 @@ public:
         void (^completion)(ShadowQuicStream *, NSError *);
     };
     std::vector<OpenRequest> openRequests;
+    /// 握手完成后执行的一次性动作（UDP associate/uni 流）。
+    std::vector<void (^)(void)> readyBlocks;
 
     SQClientImpl(std::string hostValue, uint16_t portValue, std::string sniValue,
                  std::string alpnValue, std::string usernameValue,
@@ -414,6 +418,12 @@ public:
                     void (^completion)(ShadowQuicStream *, NSError *));
     void openBidi(std::string targetHost, uint16_t targetPort,
                   void (^completion)(ShadowQuicStream *, NSError *));
+    /// 用已编码的「command + 地址」请求开一条双向流。
+    void openBidiRequest(std::vector<uint8_t> request,
+                         void (^completion)(ShadowQuicStream *, NSError *));
+    void openAssociate(void (^completion)(ShadowQuicStream *, NSError *));
+    void openUni(void (^completion)(ShadowQuicStream *, NSError *));
+    void whenReady(void (^block)(void));
     void processOpenRequests(void);
     static bool encodeRequest(const std::string &host, uint16_t port,
                               std::vector<uint8_t> &out);
@@ -653,7 +663,24 @@ int sq_recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t streamID,
     (void)streamUserData;
     auto *impl = (SQClientImpl *)userData;
     auto it = impl->streams.find(streamID);
-    if (it == impl->streams.end()) { return 0; }
+    if (it == impl->streams.end()) {
+        // 对端发起的单向流（ShadowQuic UDP 下行）：首次收到数据时建流并
+        // 交给注册的回调。stream ID 的 bit 1 表示单向流。
+        if (ngtcp2_conn_is_local_stream(conn, streamID) || (streamID & 0x2) == 0) {
+            return 0;
+        }
+        auto stream = std::make_shared<SQStreamImpl>();
+        stream->clientWeak = impl->weak_from_this();
+        stream->id = streamID;
+        impl->streams[streamID] = stream;
+        SQCLog(@"rx new uni stream id=%lld", (long long)streamID);
+        auto handler = impl->uniStreamHandler;
+        if (handler) {
+            ShadowQuicStream *wrapper = [[ShadowQuicStream alloc] initWithImpl:stream];
+            dispatch_async(impl->queue, ^{ handler(wrapper); });
+        }
+        it = impl->streams.find(streamID);
+    }
     SQStreamImpl *stream = it->second.get();
     if (datalen > 0) {
         stream->rx.insert(stream->rx.end(), data, data + datalen);
@@ -964,7 +991,7 @@ bool SQClientImpl::createConn(void) {
     params.initial_max_stream_data_uni = 4 * 1024 * 1024;
     params.initial_max_data = 8 * 1024 * 1024;
     params.initial_max_streams_bidi = 16;
-    params.initial_max_streams_uni = 8;
+    params.initial_max_streams_uni = 64;
     params.max_idle_timeout = 30 * NGTCP2_SECONDS;
     params.active_connection_id_limit = 4;
 
@@ -995,6 +1022,9 @@ void SQClientImpl::openStream(std::string targetHost, uint16_t targetPort,
 
 void SQClientImpl::processOpenRequests(void) {
     if (!ready || failed || shuttingDown) { return; }
+    std::vector<void (^)(void)> blocks;
+    blocks.swap(readyBlocks);
+    for (auto &block : blocks) { block(); }
     std::vector<OpenRequest> pending;
     pending.swap(openRequests);
     for (auto &request : pending) {
@@ -1002,15 +1032,57 @@ void SQClientImpl::processOpenRequests(void) {
     }
 }
 
+void SQClientImpl::whenReady(void (^block)(void)) {
+    if (ready && !failed && !shuttingDown) {
+        block();
+        return;
+    }
+    readyBlocks.push_back([block copy]);
+    start();
+}
+
 void SQClientImpl::openBidi(std::string targetHost, uint16_t targetPort,
                             void (^completion)(ShadowQuicStream *, NSError *)) {
+    std::vector<uint8_t> request;
+    if (!encodeRequest(targetHost, targetPort, request)) {
+        completion(nil, SQCError(SQCErrorProtocol, @"目标地址无法编码"));
+        return;
+    }
+    openBidiRequest(std::move(request), completion);
+}
+
+void SQClientImpl::openAssociate(void (^completion)(ShadowQuicStream *, NSError *)) {
+    // command=0x04 (CommandAssociateStream) + 0.0.0.0:0
+    std::vector<uint8_t> request = {0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    openBidiRequest(std::move(request), completion);
+}
+
+void SQClientImpl::openUni(void (^completion)(ShadowQuicStream *, NSError *)) {
     if (!conn || failed || shuttingDown) {
         completion(nil, failure ?: SQCError(SQCErrorConnectionClosed, @"连接已关闭"));
         return;
     }
-    std::vector<uint8_t> request;
-    if (!encodeRequest(targetHost, targetPort, request)) {
-        completion(nil, SQCError(SQCErrorProtocol, @"目标地址无法编码"));
+    auto stream = std::make_shared<SQStreamImpl>();
+    stream->clientWeak = weak_from_this();
+    int64_t streamID = -1;
+    int rv = ngtcp2_conn_open_uni_stream(conn, &streamID, stream.get());
+    SQCLog(@"open_uni_stream id=%lld rv=%d", (long long)streamID, rv);
+    if (rv != 0) {
+        completion(nil, SQCError(SQCErrorProtocol,
+                                 [NSString stringWithFormat:@"open_uni_stream: %s",
+                                                            ngtcp2_strerror(rv)]));
+        return;
+    }
+    stream->id = streamID;
+    streams[streamID] = stream;
+    ShadowQuicStream *wrapper = [[ShadowQuicStream alloc] initWithImpl:stream];
+    completion(wrapper, nil);
+}
+
+void SQClientImpl::openBidiRequest(std::vector<uint8_t> request,
+                                   void (^completion)(ShadowQuicStream *, NSError *)) {
+    if (!conn || failed || shuttingDown) {
+        completion(nil, failure ?: SQCError(SQCErrorConnectionClosed, @"连接已关闭"));
         return;
     }
     auto stream = std::make_shared<SQStreamImpl>();
@@ -1074,6 +1146,7 @@ void SQClientImpl::fail(SQCErrorCode code, NSString *message) {
     for (auto &request : pending) {
         request.completion(nil, failure);
     }
+    readyBlocks.clear();
     for (auto &entry : streams) {
         entry.second->deliverFailure(failure);
     }
@@ -1092,6 +1165,7 @@ void SQClientImpl::shutdown(void) {
         request.completion(nil, canceled);
     }
     openRequests.clear();
+    readyBlocks.clear();
     if (conn && !failed) {
         uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
         ngtcp2_path outPath = path;
@@ -1398,6 +1472,40 @@ void SQClientImpl::streamClosed(int64_t streamID, bool reset, NSError *error) {
     std::string targetHost = host.UTF8String ?: "";
     dispatch_async(impl->queue, ^{
         impl->openStream(targetHost, port, completion);
+    });
+}
+
+- (void)openAssociation:(void (^)(ShadowQuicStream *, NSError *))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, SQCError(SQCErrorConnectionClosed, @"连接已释放"));
+        return;
+    }
+    dispatch_async(impl->queue, ^{
+        impl->whenReady(^{
+            impl->openAssociate(completion);
+        });
+    });
+}
+
+- (void)openUniStream:(void (^)(ShadowQuicStream *, NSError *))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, SQCError(SQCErrorConnectionClosed, @"连接已释放"));
+        return;
+    }
+    dispatch_async(impl->queue, ^{
+        impl->whenReady(^{
+            impl->openUni(completion);
+        });
+    });
+}
+
+- (void)setUniStreamHandler:(void (^)(ShadowQuicStream *))handler {
+    auto impl = _impl;
+    if (!impl) { return; }
+    dispatch_async(impl->queue, ^{
+        impl->uniStreamHandler = handler;
     });
 }
 

@@ -6,7 +6,8 @@ import Foundation
 /// 握手完成前会把请求排队），每条 TCP 流对应一条 QUIC 流。连接失效
 /// （usable == false）时下一次拨号自动重建。
 ///
-/// 协议：流首字节 0x01 + SOCKS5 地址，由 C 层（ShadowQUICC.mm）写入。
+/// 协议：TCP 是流首字节 0x01 + SOCKS5 地址；UDP 走 0x04 关联（控制流
+/// 「地址 + id」映射，数据用单向流）。两者都由 C 层（ShadowQUICC.mm）承载。
 /// JLS 认证也在 C 层完成；这里不做 TLS 证书校验（JLS 认证取代证书链）。
 final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["shadowquic"] }
@@ -21,6 +22,12 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
 
     private let lock = NSLock()
     private var connection: ShadowQuicConnection?
+
+    /// UDP 关联的 id 与传输对象。id 在一条 QUIC 连接内全局唯一。
+    private var nextUDPID: UInt16 = 0
+    private var udpRegistry: [UInt16: (conn: ShadowQuicConnection,
+                                       transport: ShadowQUICUDPTransport)] = [:]
+    private var uniHandlerConnection: ShadowQuicConnection?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -88,6 +95,85 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             SDPDialerLog.log("shadowquic ok \(host):\(targetPort) server=\(self?.server ?? "?"):\(self?.port ?? 0)")
             queue.async { completion(.success(stream)) }
         }
+    }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil else { return nil }
+        let conn = preparedConnection()
+        installUniHandler(for: conn)
+        lock.lock()
+        nextUDPID &+= 1
+        if nextUDPID == 0 { nextUDPID = 1 }
+        let id = nextUDPID
+        lock.unlock()
+        guard let transport = ShadowQUICUDPTransport.make(
+            conn: conn, id: id, host: host, port: port,
+            onClose: { [weak self] in self?.removeUDP(id: id) }) else {
+            return nil
+        }
+        lock.lock()
+        udpRegistry[id] = (conn, transport)
+        lock.unlock()
+        SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port)")
+        _ = queue
+        return transport
+    }
+
+    private func removeUDP(id: UInt16) {
+        lock.lock()
+        udpRegistry.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    /// 服务端为 UDP 目标新开的单向流：首 2 字节是 id，按 id 交给对应传输。
+    private func installUniHandler(for conn: ShadowQuicConnection) {
+        lock.lock()
+        if uniHandlerConnection === conn {
+            lock.unlock()
+            return
+        }
+        uniHandlerConnection = conn
+        lock.unlock()
+        conn.setUniStreamHandler { [weak self] stream in
+            guard let self else {
+                stream.cancel()
+                return
+            }
+            self.routeUniStream(conn: conn, stream: stream)
+        }
+    }
+
+    private func routeUniStream(conn: ShadowQuicConnection, stream: ShadowQuicStream) {
+        let buffer = NSMutableData()
+        func readMore() {
+            stream.receiveMaximumLength(UInt(2 - buffer.length)) { [weak self] data, eof, error in
+                guard let self else {
+                    stream.cancel()
+                    return
+                }
+                if let data, !data.isEmpty { buffer.append(data) }
+                if buffer.length < 2 {
+                    if eof || error != nil {
+                        stream.cancel()
+                        return
+                    }
+                    readMore()
+                    return
+                }
+                let bytes = [UInt8](buffer as Data)
+                let id = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+                self.lock.lock()
+                let entry = self.udpRegistry[id]
+                self.lock.unlock()
+                if let entry, entry.conn === conn {
+                    entry.transport.attachIncoming(stream)
+                } else {
+                    stream.cancel()
+                }
+            }
+        }
+        readMore()
     }
 
     private func preparedConnection() -> ShadowQuicConnection {

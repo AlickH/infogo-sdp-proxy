@@ -38,7 +38,7 @@
 - [x] mieru：UDP — 验证：mihomo v1.19.34 mieru inbound（TCP 传输）+ 本机 UDP echo，SOCKS5 UDP ASSOCIATE + packet-over-stream 帧 32/1200/8192B 回显一致且源地址正确；同连接 TCP 路径 64KB 回归通过（`scripts/run-mieru-udp-selftest.sh`，2026-11-15）；提交 __COMMIT10__
 - [x] mieru：low-entropy — 验证：与独立 Python 参考实现 28 组向量（4 种 mode × 7 种 rotation，含左/右旋）编码/解码逐字节一致；mihomo v1.19.34 mieru inbound + 客户端 `traffic-pattern`，服务端/客户端 mode 与 rotation 不同（32/48 rot3、56/32 rotLeft1、40/56 rot240）时 TCP 64KB 与 UDP 32/1200/8192B 回显均一致（`scripts/run-mieru-udp-selftest.sh`，2026-11-15）；提交 __COMMIT11__
 - [x] mieru：traffic-pattern 发送侧 — 验证：解析 `padding.maxMiddlePaddingLen/maxEndPaddingLen` 后逐数据段生成 ASCII 风格填充（长度在 [min(max,24), max]），自检断言长度不超上限且实际写出的 prefix/suffix 符合配置；mihomo v1.19.34 mieru inbound 配 padding{64,128}（含 low-entropy 叠加）时 TCP 64KB 与 UDP 32/1200/8192B 回显一致（`scripts/run-mieru-udp-selftest.sh`，2026-11-15）；提交 __COMMIT12__
-- [ ] shadowquic：UDP
+- [x] shadowquic：UDP — 验证：本机 Go JLS 服务端新增 UDP 关联（控制流「地址+u16 id」、单向流 `u16 len+payload`，下行按 id 分发），原生客户端 CommandAssociateStream 32/1200/8192B 回显一致，同服务端 TCP 64KB 回归通过（`scripts/run-shadowquic-udp-selftest.sh`，2026-11-15）；提交 __COMMIT13__
 - [ ] shadowquic：keep-alive
 - [ ] shadowquic：0-RTT
 - [ ] masque：h2 的 CONNECT-UDP

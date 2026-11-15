@@ -1,0 +1,140 @@
+import Foundation
+
+/// ShadowQuic UDP（CommandAssociateStream）自检：本机 Go JLS 服务端 +
+/// 内置 UDP echo。同时回归 TCP connect 路径。
+@main
+struct ShadowQUICUDPTest {
+    static func main() {
+        setvbuf(stdout, nil, _IONBF, 0)
+        let env = ProcessInfo.processInfo.environment
+        guard let portText = env["SQ_PORT"], let port = UInt16(portText),
+              let udpText = env["SQ_UDP_TARGET_PORT"], let udpPort = UInt16(udpText),
+              let tcpText = env["SQ_TCP_TARGET_PORT"], let tcpPort = UInt16(tcpText),
+              let user = env["SQ_USER"], let password = env["SQ_PASS"] else {
+            print("FAIL 缺少 SQ_PORT / SQ_UDP_TARGET_PORT / SQ_TCP_TARGET_PORT / SQ_USER / SQ_PASS")
+            exit(1)
+        }
+        let config: [String: String] = [
+            "server": "127.0.0.1", "port": portText,
+            "username": user, "password": password,
+        ]
+        guard ShadowQUICDialer.supports(config: config, maps: [:]) else {
+            print("FAIL shadowquic supports() 拒绝了配置")
+            exit(1)
+        }
+        let dialer = ShadowQUICDialer(name: "shadowquic-udp-selftest", config: config)
+
+        // TCP 回归：同一服务端的 CommandConnect 路径。
+        if let error = tcpRegression(port: port, targetPort: tcpPort,
+                                     user: user, password: password) {
+            print("FAIL shadowquic TCP 回归: \(error)")
+            exit(1)
+        }
+        print("PASS shadowquic TCP 回归 65536B 回显一致")
+
+        guard let transport = dialer.udpTransport(host: "127.0.0.1", port: udpPort,
+                                                  queue: .global()) else {
+            print("FAIL shadowquic UDP transport 创建失败")
+            exit(1)
+        }
+        for size in [32, 1200, 8192] {
+            var payload = Data()
+            var seed = UInt8(size & 0xFF)
+            for _ in 0..<size {
+                payload.append(seed)
+                seed = seed &* 17 &+ 3
+            }
+            if let error = transport.send(payload, host: "127.0.0.1", port: udpPort) {
+                print("FAIL shadowquic UDP \(size)B 发送失败: \(error)")
+                exit(1)
+            }
+            guard let reply = transport.receive() else {
+                print("FAIL shadowquic UDP \(size)B 未收到回显")
+                exit(1)
+            }
+            guard reply.payload == payload else {
+                print("FAIL shadowquic UDP \(size)B 回显不一致（\(reply.payload.count)B）")
+                exit(1)
+            }
+            guard reply.address == "127.0.0.1:\(udpPort)" else {
+                print("FAIL shadowquic UDP 目标地址错误: \(reply.address)")
+                exit(1)
+            }
+        }
+        transport.close()
+        print("PASS shadowquic UDP 32/1200/8192B 回显一致（CommandAssociateStream）")
+        exit(0)
+    }
+
+    private static func tcpRegression(port: UInt16, targetPort: UInt16,
+                                      user: String, password: String) -> Error? {
+        let conn = ShadowQuicConnection(host: "127.0.0.1", port: port, sni: nil, alpn: nil,
+                                        username: user, password: password)
+        let openSem = DispatchSemaphore(value: 0)
+        let openBox = SQProbeBox<(ShadowQuicStream?, Error?)>((nil, nil))
+        conn.openStream(toHost: "127.0.0.1", port: targetPort) { stream, error in
+            openBox.set((stream, error))
+            openSem.signal()
+        }
+        if openSem.wait(timeout: .now() + 20) == .timedOut {
+            return NSError(domain: "sq", code: 1, userInfo: [NSLocalizedDescriptionKey: "打开 TCP 流超时"])
+        }
+        let (stream, openError) = openBox.get
+        if let openError { return openError }
+        guard let stream else { return NSError(domain: "sq", code: 2) }
+
+        var payload = Data()
+        for i in 0..<65536 { payload.append(UInt8(i & 0xFF)) }
+        let sendSem = DispatchSemaphore(value: 0)
+        let sendBox = SQProbeBox<Error?>(nil)
+        stream.send(payload) { error in
+            sendBox.set(error)
+            sendSem.signal()
+        }
+        if sendSem.wait(timeout: .now() + 20) == .timedOut {
+            return NSError(domain: "sq", code: 3, userInfo: [NSLocalizedDescriptionKey: "TCP 发送超时"])
+        }
+        if let error = sendBox.get { return error }
+
+        var received = Data()
+        while received.count < payload.count {
+            let sem = DispatchSemaphore(value: 0)
+            let box = SQProbeBox<(Data?, Bool, Error?)>((nil, false, nil))
+            stream.receiveMaximumLength(UInt(payload.count - received.count)) { data, eof, error in
+                box.set((data, eof, error))
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 20) == .timedOut {
+                return NSError(domain: "sq", code: 4, userInfo: [NSLocalizedDescriptionKey: "TCP 接收超时"])
+            }
+            let (data, eof, error) = box.get
+            if let error { return error }
+            if let data { received.append(data) }
+            if eof && (data == nil || data!.isEmpty) {
+                return NSError(domain: "sq", code: 5, userInfo: [NSLocalizedDescriptionKey: "TCP 对端提前关闭"])
+            }
+        }
+        guard received == payload else {
+            return NSError(domain: "sq", code: 6, userInfo: [NSLocalizedDescriptionKey: "TCP 回显不一致"])
+        }
+        stream.finishSend()
+        stream.cancel()
+        return nil
+    }
+}
+
+private final class SQProbeBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) { self.value = value }
+
+    var get: T {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: T) {
+        lock.lock(); value = newValue; lock.unlock()
+    }
+}

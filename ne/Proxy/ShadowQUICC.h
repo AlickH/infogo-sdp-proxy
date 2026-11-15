@@ -61,6 +61,18 @@ typedef void (^SQCReadCompletion)(NSData * _Nullable data, BOOL eof,
               completion:(void (^)(ShadowQuicStream * _Nullable stream,
                                    NSError * _Nullable error))completion;
 
+/// 打开 UDP ASSOCIATE 的控制流（command=0x04 + 0.0.0.0:0）。
+/// 建好后由 Swift 侧在这条流上写「目标地址 + u16 id」。
+- (void)openAssociation:(void (^)(ShadowQuicStream * _Nullable control,
+                                  NSError * _Nullable error))completion;
+
+/// 打开一条客户端→服务端的单向流，用于 UDP 数据（首 2 字节是目标 id）。
+- (void)openUniStream:(void (^)(ShadowQuicStream * _Nullable stream,
+                                NSError * _Nullable error))completion;
+
+/// 服务端发起的单向流（每条 UDP 目标一条）。在内部队列上执行。
+- (void)setUniStreamHandler:(void (^ _Nullable)(ShadowQuicStream *stream))handler;
+
 /// 是否还能开新流（握手完成、连接未失效）。
 @property (nonatomic, readonly) BOOL usable;
 
