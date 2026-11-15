@@ -350,13 +350,15 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与策略名注册表（原生协议替换 mihomo 的入口） |
 | `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
 | `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,TUIC,SSR,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（TUIC 走 `NetworkConnection<QUIC>`；SSR 目前是 origin/plain + aes-cfb；VMess 加密在 `VMessCrypto.swift`，传输层在 `TransportLayer.swift` / `WebSocket.swift` / `GRPCTransport.swift`） |
-| `tsbridge/xray.go` | VLESS REALITY + `xtls-rprx-vision` 原生 Go 桥：Xray-core（MPL-2.0）的 outbound，`XrayNew/XrayDial/XrayTest/XrayClose`；实例首次拨号才启动 |
+| `ne/Proxy/RealityTLS.{h,mm}` | VLESS REALITY 的外层传输：**自写 TLS 1.3 客户端**（Chrome 形态 ClientHello + REALITY session_id 认证 + 临时证书 pin + CertificateVerify/Finished 校验）；BoringSSL 只做 X25519/HKDF/AES-GCM/X509/Ed25519 原语 |
+| `ne/Proxy/RealityVision.swift` | `xtls-rprx-vision` 的封帧/解帧、内层 TLS 识别、Direct 双向切换（绕过外层 TLS 走裸 TCP） |
+| `ne/Proxy/VLESSProtocol.swift` | VLESS 请求头/响应头、addons（flow）编码、`VLESSStream` |
 | `tsbridge/snell.go` | Snell v4 的自写 Go 实现（Argon2id + AES-GCM + salt/帧/padding）；`SnellNew/SnellDial/SnellTest/SnellClose` |
 | `tsbridge/hy2.go` | Hysteria2 原生 Go 桥：官方 `apernet/hysteria`（MIT）的 QUIC 客户端，支持 auth / Salamander / Gecko / 带宽（up/down）/ TCP / UDP（QUIC datagram）；`Hy2New / Hy2Dial / Hy2Test / Hy2UDPNew / Hy2UDPSend / Hy2UDPRead / Hy2UDPClose` |
 | `ne/Merged/UDPFlow.swift`、`ne/Merged/GoUDPFlowTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
 | `Tools/UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
 | `Tools/Hy2UDPEndToEndTest.swift` | HY2 UDP Swift 端到端自检：官方本地 hysteria + UDP echo，走 Go 桥的 `HyUDPConn`（需本地服务端） |
-| `Tools/XrayRealityEndToEndTest.swift` | VLESS REALITY + Vision 的 Swift 端到端自检（需本机 Xray REALITY 服务端） |
+| `scripts/run-reality-selftest.sh`、`Tools/RealitySelfTest/`、`Tools/RealityServer/`、`Tools/XrayServer/` | 原生 REALITY/vision 自检：本机 Xray-core **仅作服务端**（单独编译、不链接进 App），覆盖 REALITY 握手 + AuthKey 逐字节向量 + 1MB 回显 + vision Direct 双向切换 |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
 | `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；不链接 LGPL 的 Rust/Go EasyTier |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
@@ -422,8 +424,8 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 
    ```bash
    ./scripts/build-tsbridge.sh
-   # 默认产物 /tmp/Tsbridge.xcframework（约 347MB，arm64 + x86_64 静态库）
-   # 同一个 Go runtime 里同时包含 Tailscale、ZeroTier、HY2、Xray REALITY
+   # 默认产物 /tmp/Tsbridge.xcframework（nomihomo，约 124MB，arm64 + x86_64 静态库）
+   # 同一个 Go runtime 里同时包含 Tailscale、ZeroTier、HY2、Snell
    # （两个独立 Go 静态库会产生 _crosscall2 / _IncGoRef 等重复符号，
    # 所以必须合成一个 framework）
 

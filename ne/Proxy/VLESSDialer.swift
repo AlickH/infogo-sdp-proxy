@@ -1,16 +1,17 @@
 import Foundation
 import Network
 
-/// VLESS 客户端（TCP 命令，无 mux / 无 REALITY）。
+/// VLESS 客户端：TCP 命令，支持三种外层形态
 ///
-/// 请求（注意：VLESS 是**先端口后地址**，地址族编号也和 SOCKS5 不同）：
+///   1. 纯 TCP / 系统 TLS / WebSocket / gRPC（Network.framework）
+///   2. **REALITY**（自写 TLS 1.3 + REALITY 认证，见 RealityTLS.mm）
+///   3. REALITY + `flow: xtls-rprx-vision`（见 RealityVision.swift）
 ///
-///     ver(1)=0 | uuid(16) | addons 长度(1) | addons | cmd(1)=1 | port(2) | atyp(1) | addr
+/// 请求头与响应头见 VLESSProtocol.swift。
 ///
-/// 响应：`ver(1)=0 | addons 长度(1) | addons | payload…`
-///
-/// 未实现、明确交给 Go 的变体：`network: ws/grpc`、`flow: xtls-rprx-vision`
-/// （XTLS 需要定制 TLS 记录层）、`reality-opts`（系统 TLS 给不了可控 ClientHello）。
+/// UDP：本实现只有 TCP 命令。VLESS 的 UDP 需要 mux（XUDP）或 REALITY+vision
+/// 的 mux 形态，没有实现，因此 `udpTransport` 返回 nil（引擎会明确打日志丢弃，
+/// 不会静默走上别的路径）。
 final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vless"] }
 
@@ -20,11 +21,43 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
             return false
         }
+        guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
+        if realityConfig(config: config, maps: maps) != nil {
+            // REALITY 只做 TCP：ws/grpc 的 REALITY 不在原生范围
+            guard network == "tcp" || network.isEmpty else { return false }
+            guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
+            guard maps["reality-opts"] != nil || config.bool("reality") else { return false }
+            let flow = (config["flow"] ?? "").lowercased()
+            guard flow.isEmpty || flow == "xtls-rprx-vision" else { return false }
+            return true
+        }
+        // 非 REALITY：保持原来的范围（无 flow、无 reality-opts）
         guard (config["flow"] ?? "").isEmpty else { return false }
         guard maps["reality-opts"] == nil, !config.bool("reality") else { return false }
-        guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
-        guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         return true
+    }
+
+    /// 解析 REALITY 配置；不是 REALITY 节点时返回 nil。
+    static func realityConfig(config: [String: String],
+                              maps: [String: [String: String]]) -> RealityConfig? {
+        guard let reality = maps["reality-opts"], !reality.isEmpty else { return nil }
+        let publicKeyText = reality["public-key"] ?? reality["publicKey"] ?? ""
+        guard let publicKey = base64URLDecode(publicKeyText), publicKey.count == 32 else {
+            return nil
+        }
+        let shortIdText = reality["short-id"] ?? reality["shortId"] ?? ""
+        let shortId = hexDecode(shortIdText) ?? []
+        guard shortId.count <= 8 else { return nil }
+        let serverName = (config["servername"] ?? config["sni"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        return RealityConfig(publicKey: publicKey, shortId: shortId,
+                             serverName: serverName)
+    }
+
+    struct RealityConfig {
+        let publicKey: [UInt8]
+        let shortId: [UInt8]
+        let serverName: String
     }
 
     private let name: String
@@ -33,15 +66,19 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let uuid: String
     private let config: [String: String]
     private let maps: [String: [String: String]]
+    private let reality: RealityConfig?
+    private let flow: String
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
         self.maps = maps
-        self.server = config["server"] ?? ""
-        self.port = UInt16(config["port"] ?? "") ?? 0
+        self.server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
+        self.port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
         self.uuid = config["uuid"] ?? ""
+        self.reality = Self.realityConfig(config: config, maps: maps)
+        self.flow = (config["flow"] ?? "").lowercased()
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -55,17 +92,83 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
             return
         }
-        guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
+        let addons: [UInt8]
+        if reality != nil, flow == "xtls-rprx-vision" {
+            addons = VLESSAddons.vision
+        } else if flow.isEmpty {
+            addons = VLESSAddons.none
+        } else {
+            completion(.failure(DialerError.badConfig(
+                "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision）")))
+            return
+        }
+        guard let header = VLESSRequest.encode(uuid: uuidBytes, command: 0x01,
+                                              host: host, port: targetPort,
+                                              addons: addons) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
-        var header: [UInt8] = [0x00]          // VLESS 版本
-        header += uuidBytes
-        header.append(0x00)                   // addons 长度
-        header.append(0x01)                   // 命令：TCP
-        header += address                     // 端口 + 地址族 + 地址
-        let requestHeader = Data(header)
+        if let reality {
+            connectReality(reality: reality, header: header, queue: queue,
+                           completion: completion)
+            return
+        }
+        connectLegacy(header: Data(header), queue: queue, completion: completion)
+    }
 
+    /// REALITY：自写 TLS 1.3 外层 + （可选）vision 封帧。
+    private func connectReality(reality: RealityConfig, header: [UInt8],
+                                queue: DispatchQueue,
+                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let sni = reality.serverName.isEmpty ? server : reality.serverName
+        var alpn = (config["alpn"] ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if alpn.isEmpty { alpn = ["h2", "http/1.1"] }
+        let stream = RealityTLSStream(host: server, port: port, sni: sni,
+                                      publicKey: Data(reality.publicKey),
+                                      shortId: Data(reality.shortId),
+                                      alpn: alpn)
+        let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
+        let uuidBytes = VLESSUUID.bytes(uuid) ?? []
+        let vision = (flow == "xtls-rprx-vision")
+        // VLESS 响应头在 vision 解帧之前，所以顺序是：TLS → 剥响应头 → vision
+        let stripped = VLESSStream(inner: adapter)
+        let body: ProxyStream
+        var visionLayer: RealityVision?
+        if vision {
+            let layer = RealityVision(inner: stripped, switcher: stream,
+                                      uuid: uuidBytes, queue: queue)
+            visionLayer = layer
+            body = layer
+        } else {
+            body = stripped
+        }
+        // 请求头必须在握手完成后先发（RealityTLSStream 内部会把握手前的发送排队）
+        stream.sendBytes(Data(header)) { error in
+            if let error {
+                stream.cancel()
+                queue.async { completion(.failure(error)) }
+                return
+            }
+            if let visionLayer {
+                visionLayer.sendPrelude { error in
+                    if let error {
+                        stream.cancel()
+                        queue.async { completion(.failure(error)) }
+                        return
+                    }
+                    queue.async { completion(.success(body)) }
+                }
+            } else {
+                queue.async { completion(.success(body)) }
+            }
+        }
+    }
+
+    /// 非 REALITY 的老路径：Network.framework TLS + 可选的 ws/grpc 封装。
+    private func connectLegacy(header: Data, queue: DispatchQueue,
+                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
         if (config["network"] ?? "").lowercased() == "grpc" { tls?.alpn = ["h2"] }
         let tlsOptions = tls
@@ -82,7 +185,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                     case .failure(let e):
                         completion(.failure(e))
                     case .success(let inner):
-                        inner.send(requestHeader) { err in
+                        inner.send(header) { err in
                             if let err { completion(.failure(err)); return }
                             completion(.success(VLESSStream(inner: inner)))
                         }
@@ -91,133 +194,31 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             }
         }
     }
-}
 
-/// VMess / VLESS 共用的地址编码：**端口在前**；atyp 1=IPv4、2=域名、3=IPv6。
-enum V2RayAddress {
-    static func encode(host: String, port: UInt16) -> [UInt8]? {
-        var out: [UInt8] = [UInt8(port >> 8), UInt8(port & 0xff)]
-        if let v4 = IPv4Address(host) {
-            out.append(0x01)
-            out += [UInt8](v4.rawValue)
-        } else if let v6 = IPv6Address(host) {
-            out.append(0x03)
-            out += [UInt8](v6.rawValue)
-        } else {
-            let domain = Array(host.utf8)
-            guard domain.count <= 255 else { return nil }
-            out.append(0x02)
-            out.append(UInt8(domain.count))
-            out += domain
-        }
-        return out
+    // MARK: - 配置解码
+
+    static func base64URLDecode(_ text: String) -> [UInt8]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var s = trimmed
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while s.count % 4 != 0 { s += "=" }
+        guard let data = Data(base64Encoded: s) else { return nil }
+        return [UInt8](data)
     }
-}
 
-enum VLESSUUID {
-    /// 接受带 `-` 的 36 字符写法与 32 位十六进制。
-    static func bytes(_ text: String) -> [UInt8]? {
-        let hex = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "-", with: "")
-            .lowercased()
-        guard hex.count == 32 else { return nil }
+    static func hexDecode(_ text: String) -> [UInt8]? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count % 2 == 0 else { return nil }
         var out: [UInt8] = []
-        var i = hex.startIndex
-        while i < hex.endIndex {
-            let j = hex.index(i, offsetBy: 2)
-            guard let byte = UInt8(hex[i..<j], radix: 16) else { return nil }
+        var i = t.startIndex
+        while i < t.endIndex {
+            let j = t.index(i, offsetBy: 2)
+            guard let byte = UInt8(t[i..<j], radix: 16) else { return nil }
             out.append(byte)
             i = j
         }
         return out
-    }
-}
-
-/// 把非 Sendable 的 completion 跨进 StreamRead 的 @Sendable 闭包。
-/// 只为通过编译期检查；实际回调都发生在同一个串行队列上。
-private final class VLESSReceiveBox: @unchecked Sendable {
-    let completion: (Data?, Bool, Error?) -> Void
-    init(_ completion: @escaping (Data?, Bool, Error?) -> Void) {
-        self.completion = completion
-    }
-}
-
-/// VLESS 的字节流：第一条响应前有两个字节的头（版本 + addons 长度），
-/// 剥掉之后就是裸 TCP。头是延迟读的——有的服务器会把响应头和首批数据一起发。
-///
-/// inner 是下层传输：非 ws 时是 NWConnectionStream，ws 时是 WebSocketStream。
-final class VLESSStream: ProxyStream, @unchecked Sendable {
-    private let inner: ProxyStream
-    private var responseHeaderRead = false
-    private var readingHeader = false
-
-    var onFailure: ((Error) -> Void)? {
-        get { inner.onFailure }
-        set { inner.onFailure = newValue }
-    }
-
-    init(inner: ProxyStream) {
-        self.inner = inner
-    }
-
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        inner.send(data, completion: completion)
-    }
-
-    func receive(maximumLength: Int,
-                 completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if responseHeaderRead {
-            inner.receive(maximumLength: maximumLength, completion: completion)
-            return
-        }
-        if readingHeader {
-            completion(nil, false, DialerError.transport("vless 并发读取"))
-            return
-        }
-        readingHeader = true
-        let box = VLESSReceiveBox(completion)
-        StreamRead.exactly(stream: inner, 2) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let e):
-                self.readingHeader = false
-                box.completion(nil, false, e)
-            case .success(.none):
-                self.readingHeader = false
-                self.responseHeaderRead = true
-                box.completion(nil, true, nil)
-            case .success(.some(let head)):
-                let version = head[head.startIndex]
-                let addonsLength = Int(head[head.startIndex + 1])
-                guard version == 0x00 else {
-                    self.readingHeader = false
-                    box.completion(nil, false,
-                                   DialerError.transport("vless 响应版本错误：\(version)"))
-                    return
-                }
-                StreamRead.exactly(stream: self.inner, addonsLength) { second in
-                    self.readingHeader = false
-                    switch second {
-                    case .failure(let e):
-                        box.completion(nil, false, e)
-                    case .success(.none):
-                        self.responseHeaderRead = true
-                        box.completion(nil, true, nil)
-                    case .success(.some):
-                        self.responseHeaderRead = true
-                        self.inner.receive(maximumLength: maximumLength,
-                                           completion: box.completion)
-                    }
-                }
-            }
-        }
-    }
-
-    func finishSend() {
-        inner.finishSend()
-    }
-
-    func cancel() {
-        inner.cancel()
     }
 }

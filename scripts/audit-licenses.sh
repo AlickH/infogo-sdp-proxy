@@ -14,7 +14,6 @@ if [ "$lite" -ne 0 ]; then echo "FAIL lite 仍包含 mihomo"; fail=1; fi
 cd ..
 
 for f in \
-  Xray-core-LICENSE Xray-core-NOTICE.txt \
   zerotier-go-LICENSE Zerotier-NOTICE.txt \
   Hysteria-LICENSE Hysteria-NOTICE.txt \
   Tailscale-LICENSE Tailscale-NOTICE.txt \

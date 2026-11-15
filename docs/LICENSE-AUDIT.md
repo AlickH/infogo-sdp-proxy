@@ -1,7 +1,7 @@
 # 许可证审计（2026-11-15）
 
 范围：App + SDPNE + `tsbridge` Go framework + `SDPTransport` 静态库 +
-Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链接进产物**。
+Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链接进产物**（Xray 现在只作为 REALITY 自检的服务端，`Tools/XrayServer` 单独编译）。
 
 ## 两种构建
 
@@ -14,7 +14,6 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 
 | 组件 | 版本 | 许可证 | 构建 | 说明 |
 |---|---|---|---|---|
-| Xray-core | v1.260327.0 | MPL-2.0 | lite+full | VLESS REALITY + Vision；源码可获取即可满足 MPL |
 | zerotier-go | 20260813 | MPL-2.0 | lite+full | ZeroTier 引擎 |
 | Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | lite+full | Tailscale 引擎 |
 | Hysteria core/extras | v2.13.0 | MIT | lite+full | HY2 TCP/UDP/混淆/带宽 |
@@ -22,7 +21,8 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 | libssh2 | 1.11.1 | BSD-3-Clause | lite+full | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
 | golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Snell 的 argon2 密钥派生与 chacha20poly1305（SSH 已不再使用 x/crypto/ssh） |
 | nghttp2（客户端会话） | v1.71.0 | MIT | SDPTransport | MASQUE `network: h2` |
-| quic-go / utls | 传递依赖 | MIT / BSD-3 | lite+full | Xray/Hysteria 的 QUIC/TLS |
+| quic-go | 传递依赖 | MIT | lite+full | Hysteria 的 QUIC |
+| utls | 传递依赖 | BSD-3 | lite+full | 仅 **测试工具**（Xray-core 测试服务端）使用，不链接进 App |
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |
 | ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SDPTransport | 静态库 |
 | SpotierCore | vendored | MIT | lite+full | EasyTier Swift 内核 |
@@ -33,20 +33,20 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 
 - `go list -deps ./...`（full）包含 **119** 个 `metacubex/mihomo` 包；
   `go list -deps -tags 'no_tailscale nomihomo'` 为 **0**。
-- full framework 348MB / SDPNE Release 84MB；lite framework 221MB / SDPNE Release 53MB。
+- lite（nomihomo）framework **124MB** / SDPNE Release **36MB**（移除 Xray-core 后实测）；full（含 mihomo）未重新测量。
 - `strings` full framework 中 `metacubex/mihomo` 命中 **44,024** 次，lite 为 **0**；
   full SDPNE Release 命中 8,707 次，lite SDPNE 为 **0**。
-- 许可证文本：`Vendor/Xray-core-LICENSE`、`Vendor/zerotier-go-LICENSE`、
+- 许可证文本：`Vendor/zerotier-go-LICENSE`、
   `Vendor/Hysteria-LICENSE`、`Vendor/Tailscale-LICENSE`、
   `Vendor/BoringSSL-LICENSE`、`Vendor/ngtcp2-LICENSE`、
   `Vendor/nghttp3-LICENSE`、`Vendor/nghttp2-LICENSE`；
   `Vendor/SpotierCore/LICENSE`。
-- NOTICE：`Xray-core-NOTICE.txt`、`Zerotier-NOTICE.txt`、
+- NOTICE：`Zerotier-NOTICE.txt`、
   `Hysteria-NOTICE.txt`、`Tailscale-NOTICE.txt`、`TransportLibs-NOTICE.txt`。
 
 ## 义务
 
-- **MPL-2.0**（Xray、zerotier-go）：允许静态链接进闭源 App；需保留 NOTICE，
+- **MPL-2.0**（zerotier-go）：允许静态链接进闭源 App；需保留 NOTICE，
   并让 MPL 覆盖文件的源码可获取（上游 URL 即可，未修改）。不要求 App 开源。
 - **MIT / BSD / OpenSSL**：保留版权与许可文本即可。
 - **GPLv3（mihomo，仅 full）**：公开分发 full 二进制需要整个 App 按 GPLv3

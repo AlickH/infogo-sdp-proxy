@@ -1,0 +1,476 @@
+import Foundation
+
+/// xtls-rprx-vision 的封帧 / 解帧（VLESS 的 `flow: xtls-rprx-vision`）。
+///
+/// ── 线上格式（以 xray-core proxy/proxy.go 的 VisionWriter/VisionReader 为准）──
+///
+/// 上行（客户端→服务端）业务字节在 VLESS 请求头之后，先是一个 16 字节 UUID，
+/// 然后是一串「块」：
+///
+///     cmd(1) | contentLen(2) | paddingLen(2) | content | padding(全 0)
+///
+///   cmd 0x00 = Continue（后面还有块）
+///   cmd 0x01 = End     （后续字节不再封帧；**仍然走外层 TLS**）
+///   cmd 0x02 = Direct  （后续字节不再封帧，并且**绕过外层 TLS 直接进 TCP**）
+///
+/// 下行同理（服务端也会在第一个块前写 16 字节 UUID）。
+///
+/// ── 为什么 Direct 要绕过外层 TLS ─────────────────────────────────────────
+///
+/// 这是 XTLS 的 splice 思路：内层本身就是 TLS 1.3，再套一层外层 TLS 是双份
+/// 加密。检测到内层 TLS 1.3 后，双方在交接点同时停掉外层 TLS，直接在 TCP 上
+/// 搬内层 TLS 记录。所以：
+///
+///   - 发 Direct 之后必须调用 switcher.switchToRawWrite()
+///   - 收到 Direct 之后必须调用 inner.switchToRawReadAndTakeLeftover()，并把
+///     返回的剩余字节接在当前缓冲之后（顺序敏感）
+///
+/// 交接点的字节边界由两端的记录层决定：外层 TLS 的最后一条记录正好在 Direct
+/// 块结束处，因此「已解密未读走」和「已读入未解密」的字节都要原样接上。
+///
+/// ── 状态机 ────────────────────────────────────────────────────────────────
+///
+/// 与 xray 一致：用 `XtlsFilterTls` 旁路识别内层 TLS，`NumberOfPacketToFilter`
+/// 前 8 个块用来判断；内层是 TLS 1.3 时 EnableXtls=true，才允许 Direct。
+/// 非 TLS 载荷（例如明文回显）在约 8 个块后发 End，回到不封帧状态。
+///
+/// 线程模型：所有状态都在内部串行队列上；`send`/`receive` 可从任意线程调用。
+final class RealityVision: @unchecked Sendable {
+    // xray 的默认 testseed：{900, 500, 900, 256}
+    private static let longPaddingThreshold = 900
+    private static let longPaddingRandom = 500
+    private static let longPaddingBase = 900
+    private static let shortPaddingRandom = 256
+    /// xray 的 buf.Size 是 8192，扣掉 21 字节块头与边框余量。
+    private static let maxChunk = 8171
+    static let debug = ProcessInfo.processInfo.environment["RV_DEBUG"] != nil
+
+    /// VLESS 响应头已经在更内层剥掉（VLESSStream），这里拿到的是 vision 业务流。
+    private let inner: ProxyStream
+    /// vision Direct 切换要落在外层 TLS 上（绕过 TLS 直接读写 TCP）。
+    private let switcher: RealityTLSStream
+    private let userUUID: [UInt8]
+    private let queue: DispatchQueue
+
+    /// 双向共享的流量状态（与 xray 的 TrafficState 对应）
+    private var numberOfPacketToFilter = 8
+    private var isTLS = false
+    private var isTLS12orAbove = false
+    private var enableXtls = false
+    private var remainingServerHello = -1
+    private var cipher: UInt16 = 0
+
+    // 写侧
+    private var isPadding = true
+    private var writeFramingEnded = false
+    private var writeRaw = false
+    private var uuidPending: [UInt8]?
+    private var writeFailure: Error?
+
+    // 读侧
+    private var readRaw = false
+    private var readFramingEnded = false
+    private var uuidChecked = false
+    private var frame: [UInt8] = []
+    private var ready: [UInt8] = []
+    private var innerEOF = false
+    private var pendingRead: ((Data?, Bool, Error?) -> Void)?
+    private var pendingMax = 0
+    private var reading = false
+    private var readFailure: Error?
+
+    var onFailure: ((Error) -> Void)?
+
+    init(inner: ProxyStream, switcher: RealityTLSStream, uuid: [UInt8],
+         queue: DispatchQueue) {
+        self.inner = inner
+        self.switcher = switcher
+        self.userUUID = uuid
+        self.queue = queue
+        self.uuidPending = uuid
+        // 连接层失败（没有在途 receive 时也要能通知到转发层）
+        inner.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                guard self.readFailure == nil else { return }
+                self.failRead(error)
+            }
+        }
+    }
+
+    // MARK: - 发送
+
+    /// 请求头之后立刻发一个「空内容 + 长 padding」的块：它带出 16 字节 UUID，
+    /// 同时把 VLESS 请求头的长度特征藏进 padding（xray 的 sentinel 块）。
+    func sendPrelude(completion: @escaping (Error?) -> Void) {
+        queue.async {
+            guard self.writeFailure == nil else {
+                completion(self.writeFailure)
+                return
+            }
+            guard !self.writeFramingEnded, !self.writeRaw else {
+                completion(nil)
+                return
+            }
+            let pad = Self.longPaddingBase + Int.random(in: 0..<Self.longPaddingRandom)
+            let block = self.padBlock(content: [], command: 0x00, padding: pad)
+            self.inner.send(block, completion: completion)
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        queue.async {
+            if let error = self.writeFailure {
+                completion(error)
+                return
+            }
+            if self.writeRaw {
+                self.inner.send(data, completion: completion)
+                return
+            }
+            if self.writeFramingEnded {
+                self.inner.send(data, completion: completion)
+                return
+            }
+            let (out, switchToRaw) = self.frameOutbound([UInt8](data))
+            self.inner.send(out, completion: completion)
+            // **必须在 Direct 块写出去之后**再切裸 TCP：块本身仍要走外层 TLS，
+            // 切换点就是这条写入的末尾（与 xray 的 WriteMultiBuffer 批次一致）。
+            if switchToRaw {
+                self.switcher.switchToRawWrite()
+            }
+        }
+    }
+
+    func finishSend() {
+        queue.async { self.inner.finishSend() }
+    }
+
+    func cancel() {
+        queue.async { self.inner.cancel() }
+    }
+
+    // MARK: - 写侧封帧
+
+    private func frameOutbound(_ data: [UInt8]) -> (Data, Bool) {
+        var out: [UInt8] = []
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + Self.maxChunk, data.count)
+            let chunk = Array(data[offset..<end])
+            offset = end
+            let isLast = offset >= data.count
+
+            filterTLS(chunk)
+            // xray：longPadding = trafficState.IsTLS；内容不足 900 字节才补长 padding
+            let longPadding = isTLS
+            var padding: Int
+            if longPadding, chunk.count < Self.longPaddingThreshold {
+                padding = Int.random(in: 0..<Self.longPaddingRandom) + Self.longPaddingBase - chunk.count
+            } else {
+                padding = Int.random(in: 0..<Self.shortPaddingRandom)
+            }
+            var command: UInt8 = 0x00
+            var stopPadding = false
+            if isTLS, chunk.count >= 6, chunk[0] == 0x17, chunk[1] == 0x03, chunk[2] == 0x03,
+               isCompleteRecord(chunk) {
+                if isLast {
+                    command = enableXtls ? 0x02 : 0x01
+                }
+                stopPadding = isLast
+            } else if !isTLS12orAbove, numberOfPacketToFilter <= 1 {
+                command = 0x01
+                stopPadding = true
+            }
+
+            if Self.debug {
+                print("[vision] tx block cmd=\(command) content=\(chunk.count) padding=\(padding) isLast=\(isLast) isTLS=\(isTLS) enableXtls=\(enableXtls)")
+            }
+            out += [UInt8](padBlock(content: chunk, command: command, padding: padding))
+
+            if stopPadding {
+                isPadding = false
+                if command == 0x02 {
+                    writeRaw = true
+                } else {
+                    writeFramingEnded = true
+                }
+                if offset < data.count {
+                    out += Array(data[offset...])
+                }
+                break
+            }
+        }
+        return (Data(out), writeRaw)
+    }
+
+    private func padBlock(content: [UInt8], command: UInt8, padding: Int) -> Data {
+        var out: [UInt8] = []
+        if let uuid = uuidPending {
+            out += Array(uuid.prefix(16))
+            uuidPending = nil
+        }
+        let contentLen = content.count
+        let pad = max(0, padding)
+        out.append(command)
+        out.append(UInt8((contentLen >> 8) & 0xff))
+        out.append(UInt8(contentLen & 0xff))
+        out.append(UInt8((pad >> 8) & 0xff))
+        out.append(UInt8(pad & 0xff))
+        out += content
+        out += [UInt8](repeating: 0, count: pad)
+        return Data(out)
+    }
+
+    // MARK: - 接收
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        queue.async {
+            if self.pendingRead != nil {
+                completion(nil, true, DialerError.transport("reality vision 并发读取"))
+                return
+            }
+            if let error = self.readFailure {
+                completion(nil, true, error)
+                return
+            }
+            self.pendingRead = completion
+            self.pendingMax = maximumLength
+            self.pumpRead()
+        }
+    }
+
+    private func pumpRead() {
+        guard let completion = pendingRead else { return }
+        if !ready.isEmpty {
+            let take = min(ready.count, pendingMax)
+            let chunk = Array(ready.prefix(take))
+            ready.removeFirst(take)
+            pendingRead = nil
+            pendingMax = 0
+            completion(Data(chunk), ready.isEmpty && innerEOF, nil)
+            return
+        }
+        if let error = readFailure {
+            pendingRead = nil
+            pendingMax = 0
+            completion(nil, true, error)
+            return
+        }
+        if innerEOF {
+            pendingRead = nil
+            pendingMax = 0
+            completion(nil, true, nil)
+            return
+        }
+        if reading { return }
+        reading = true
+        let want = max(pendingMax, 65536)
+        inner.receive(maximumLength: want) { [weak self] data, eof, error in
+            guard let self else { return }
+            self.queue.async {
+                self.reading = false
+                if let error {
+                    self.failRead(error)
+                    return
+                }
+                if let data, !data.isEmpty { self.frame += [UInt8](data) }
+                if eof { self.innerEOF = true }
+                self.parseInbound()
+                self.pumpRead()
+            }
+        }
+    }
+
+    private func failRead(_ error: Error) {
+        readFailure = error
+        if let completion = pendingRead {
+            pendingRead = nil
+            pendingMax = 0
+            completion(nil, true, error)
+        }
+        if let handler = onFailure {
+            onFailure = nil
+            handler(error)
+        }
+        inner.cancel()
+    }
+
+    private func parseInbound() {
+        if readRaw || readFramingEnded {
+            if !frame.isEmpty {
+                ready += frame
+                frame = []
+            }
+            return
+        }
+        if !uuidChecked {
+            guard frame.count >= 16 else { return }
+            if Array(frame.prefix(16)) != Array(userUUID.prefix(16)) {
+                let got = frame.prefix(32).map { String(format: "%02x", $0) }.joined()
+                let want = userUUID.map { String(format: "%02x", $0) }.joined()
+                failRead(DialerError.transport("reality vision 下行 UUID 不匹配 got=\(got) want=\(want)"))
+                return
+            }
+            frame.removeFirst(16)
+            uuidChecked = true
+        }
+        while frame.count >= 5 {
+            let command = frame[0]
+            let contentLen = Int(frame[1]) << 8 | Int(frame[2])
+            let paddingLen = Int(frame[3]) << 8 | Int(frame[4])
+            let total = 5 + contentLen + paddingLen
+            guard frame.count >= total else { return }
+            let content = Array(frame[5..<(5 + contentLen)])
+            if Self.debug {
+                print("[vision] rx block cmd=\(command) content=\(contentLen) padding=\(paddingLen)")
+            }
+            frame.removeFirst(total)
+            filterTLS(content)
+            if !content.isEmpty { ready += content }
+            if command == 0x01 || command == 0x02 {
+                if Self.debug {
+                    print("[vision] downlink framing ends cmd=\(command)（\(command == 2 ? "切到裸 TCP" : "仍在外层 TLS")）")
+                }
+                readFramingEnded = true
+                if command == 0x02 {
+                    readRaw = true
+                    // 先接上已经收到的裸字节，再接外层 TLS 里剩余的字节
+                    if !frame.isEmpty {
+                        ready += frame
+                        frame = []
+                    }
+                    ready += [UInt8](switcher.switchToRawReadAndTakeLeftover())
+                } else if !frame.isEmpty {
+                    ready += frame
+                    frame = []
+                }
+                return
+            }
+        }
+    }
+
+    // MARK: - 内层 TLS 识别（xray proxy.XtlsFilterTls 的移植）
+
+    private static let tlsClientHelloPrefix: [UInt8] = [0x16, 0x03]
+    private static let tlsServerHelloPrefix: [UInt8] = [0x16, 0x03, 0x03]
+    private static let tls13SupportedVersions: [UInt8] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]
+
+    private func filterTLS(_ data: [UInt8]) {
+        guard numberOfPacketToFilter > 0 else { return }
+        numberOfPacketToFilter -= 1
+        if data.count >= 6 {
+            let start = Array(data[0..<6])
+            if Array(start.prefix(3)) == Self.tlsServerHelloPrefix, start[5] == 0x02 {
+                remainingServerHello = (Int(start[3]) << 8 | Int(start[4])) + 5
+                isTLS12orAbove = true
+                isTLS = true
+                if data.count >= 79, remainingServerHello >= 79 {
+                    let sessionIdLen = Int(data[43])
+                    let cipherOffset = 43 + sessionIdLen + 1
+                    if cipherOffset + 1 < data.count {
+                        cipher = UInt16(data[cipherOffset]) << 8 | UInt16(data[cipherOffset + 1])
+                    }
+                }
+            } else if Array(start.prefix(2)) == Self.tlsClientHelloPrefix, start[5] == 0x01 {
+                isTLS = true
+            }
+        }
+        if remainingServerHello > 0 {
+            let end = min(remainingServerHello, data.count)
+            remainingServerHello -= data.count
+            if contains(data, Self.tls13SupportedVersions, limit: end) {
+                // TLS_AES_128_CCM_8_SHA256 不支持 direct
+                if cipher != 0x1305 { enableXtls = true }
+                numberOfPacketToFilter = 0
+                return
+            } else if remainingServerHello <= 0 {
+                numberOfPacketToFilter = 0
+                return
+            }
+        }
+        if numberOfPacketToFilter <= 0 { numberOfPacketToFilter = 0 }
+    }
+
+    private func contains(_ haystack: [UInt8], _ needle: [UInt8], limit: Int) -> Bool {
+        let count = min(limit, haystack.count)
+        guard count >= needle.count else { return false }
+        var i = 0
+        while i + needle.count <= count {
+            if Array(haystack[i..<(i + needle.count)]) == needle { return true }
+            i += 1
+        }
+        return false
+    }
+
+    /// xray proxy.IsCompleteRecord：整段必须是完整的 TLS 应用数据记录。
+    private func isCompleteRecord(_ data: [UInt8]) -> Bool {
+        var headerLen = 5
+        var recordLen = 0
+        var i = 0
+        while i < data.count {
+            if headerLen > 0 {
+                let byte = data[i]
+                i += 1
+                switch headerLen {
+                case 5: if byte != 0x17 { return false }
+                case 4: if byte != 0x03 { return false }
+                case 3: if byte != 0x03 { return false }
+                case 2: recordLen = Int(byte) << 8
+                case 1: recordLen |= Int(byte)
+                default: break
+                }
+                headerLen -= 1
+            } else if recordLen > 0 {
+                let remaining = data.count - i
+                if remaining < recordLen { return false }
+                i += recordLen
+                recordLen = 0
+                headerLen = 5
+            } else {
+                return false
+            }
+        }
+        return headerLen == 5 && recordLen == 0
+    }
+}
+
+/// 把 ObjC++ 的 REALITY TLS 流适配成 ProxyStream（没有 vision 时直接用）。
+final class RealityTLSProxyStream: ProxyStream, @unchecked Sendable {
+    private let stream: RealityTLSStream
+    private let queue: DispatchQueue
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            guard onFailure != nil else { return }
+            stream.failureHandler = { [weak self] error in
+                guard let self else { return }
+                self.queue.async { self.onFailure?(error) }
+            }
+        }
+    }
+
+    init(stream: RealityTLSStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.sendBytes(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receiveMaximumLength(UInt(maximumLength)) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
+extension RealityVision: ProxyStream {}

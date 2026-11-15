@@ -8,4 +8,6 @@
 #import "Proxy/MASQUEC.h"
 // SSH 原生客户端（libssh2，ObjC++ 实现）
 #import "Proxy/SSHClient.h"
+// VLESS REALITY 的外层传输（自写 TLS 1.3 + REALITY 认证，ObjC++ 实现）
+#import "Proxy/RealityTLS.h"
 #endif
