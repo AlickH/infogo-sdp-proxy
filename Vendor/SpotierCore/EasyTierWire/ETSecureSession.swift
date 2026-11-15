@@ -117,10 +117,10 @@ final class ETSecureSession {
     private static let maxEpochAhead: UInt32 = 3
 
     private let lock = NSLock()
-    private let rootKey: Data
+    private var rootKey: Data
     private(set) var generation: UInt32
-    private let sendAlgorithm: String
-    private let recvAlgorithm: String
+    private(set) var sendAlgorithm: String
+    private(set) var recvAlgorithm: String
 
     private var sendEpoch: UInt32
     private var sendSequences: [UInt64] = [0, 0]
@@ -143,7 +143,62 @@ final class ETSecureSession {
     }
 
     static func randomRootKey() -> Data {
-        Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+        var bytes = [UInt8](repeating: 0, count: 32)
+        for index in 0..<bytes.count {
+            bytes[index] = UInt8.random(in: 0...255)
+        }
+        return Data(bytes)
+    }
+
+    /// 当前 root key（relay handshake 的 Join/Sync 需要）。
+    func currentRootKey() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return rootKey
+    }
+
+    /// 官方 `SecureDatagramSession::next_sync_epoch`：send_epoch 与所有接收
+    /// slot 的 epoch 最大值再 +1。
+    func nextSyncEpoch() -> UInt32 {
+        lock.lock()
+        defer { lock.unlock() }
+        var maxEpoch = sendEpoch
+        for slot in receiveSlots {
+            maxEpoch = max(maxEpoch, slot.epoch)
+        }
+        return maxEpoch &+ 1
+    }
+
+    /// 官方 `sync_root_key`：换 root key / generation / 起始 epoch，重置发送
+    /// 序号。`preserveGrace` 且 root key 未变时保留旧接收窗口（对应官方 5 秒
+    /// 的 rx grace）。
+    func syncRootKey(
+        rootKey: Data,
+        generation: UInt32,
+        initialEpoch: UInt32,
+        preserveGrace: Bool
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let sameRootKey = self.rootKey == rootKey
+        self.rootKey = rootKey
+        self.generation = generation
+        sendEpoch = initialEpoch
+        sendSequences = [0, 0]
+        sendPacketsInEpoch = 0
+        sendEpochStartedAt = Date()
+        if !(preserveGrace && sameRootKey) {
+            receiveSlots.removeAll()
+        }
+    }
+
+    /// 官方 `check_encrypt_algo_same`。
+    func checkAlgorithms(send: String, recv: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sendAlgorithm == send, recvAlgorithm == recv else {
+            throw ETSecureSessionError.unsupportedAlgorithm("对端算法 \(send)/\(recv) 与本地不一致")
+        }
     }
 
     func encrypt(_ plaintext: Data, sender: UInt32, receiver: UInt32) throws -> Data {

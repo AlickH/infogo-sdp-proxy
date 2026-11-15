@@ -36,6 +36,8 @@ final class ETWireEngine: @unchecked Sendable {
         var agentVersion: String
         var udpNATType: UInt32
         var lastSeen: Date
+        /// secure mode 的对端 Noise 静态公钥（relay handshake 用）。
+        var noiseStaticPublicKey: Data = Data()
     }
 
     // MARK: - 公开状态
@@ -108,6 +110,8 @@ final class ETWireEngine: @unchecked Sendable {
 
     private(set) var holePunchServer: ETUDPHolePunchServer?
     private(set) var peerCenter: ETPeerCenter?
+    /// secure mode 的 relay 数据面（端到端 session / Noise_IK）。
+    let relayPeerMap = ETRelayPeerMap()
 
     private struct P2PState {
         var nextAttempt = Date()
@@ -129,6 +133,7 @@ final class ETWireEngine: @unchecked Sendable {
         let stream = AsyncStream<PacketTunnelPacket>.makeStream()
         outboundPackets = stream.stream
         outboundContinuation = stream.continuation
+        relayPeerMap.attach(engine: self)
     }
 
     // MARK: - 生命周期
@@ -175,6 +180,7 @@ final class ETWireEngine: @unchecked Sendable {
         resetRoutesForStart()
 
         seedSelfRoute()
+        relayPeerMap.reset()
         status = .running
         startListeners(configuration.listeners)
         holePunchServer = ETUDPHolePunchServer(engine: self)
@@ -213,6 +219,7 @@ final class ETWireEngine: @unchecked Sendable {
         holePunchServer = nil
         peerCenter?.stop()
         peerCenter = nil
+        relayPeerMap.close()
         stateLock.lock()
         defer { stateLock.unlock() }
         let currentLinks = Array(links.values)
@@ -736,7 +743,8 @@ final class ETWireEngine: @unchecked Sendable {
                 cost: directPeers.contains(info.peerID) ? 1 : info.cost,
                 agentVersion: info.easytierVersion,
                 udpNATType: info.udpNATType,
-                lastSeen: Date()
+                lastSeen: Date(),
+                noiseStaticPublicKey: info.noiseStaticPublicKey
             )
             if existing != route {
                 routes[info.peerID] = route
@@ -777,7 +785,8 @@ final class ETWireEngine: @unchecked Sendable {
             cost: 0,
             agentVersion: "2.6.4-wire",
             udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
-            lastSeen: Date()
+            lastSeen: Date(),
+            noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data()
         )
         stateLock.lock()
         routes[localPeerID] = selfInfo
@@ -797,7 +806,8 @@ final class ETWireEngine: @unchecked Sendable {
             easytierVersion: "2.6.4-wire",
             featureFlag: 0,
             peerRouteID: peerRouteID,
-            networkLength: UInt32(virtualIPv4NetworkLength)
+            networkLength: UInt32(virtualIPv4NetworkLength),
+            noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data()
         )
     }
 
@@ -840,7 +850,8 @@ final class ETWireEngine: @unchecked Sendable {
                 easytierVersion: peer.agentVersion,
                 featureFlag: 0,
                 peerRouteID: peer.peerRouteID,
-                networkLength: UInt32(peer.networkLength)
+                networkLength: UInt32(peer.networkLength),
+                noiseStaticPublicKey: peer.noiseStaticPublicKey
             ))
         }
         let request = ETProto.SyncRouteRequest(
@@ -903,6 +914,98 @@ final class ETWireEngine: @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    // MARK: - secure mode：session 与 relay 数据面
+
+    /// peer 在 secure mode 下公布的 Noise 静态公钥（来自 OSPF route info）。
+    func staticPublicKey(for peerID: UInt32) -> Data? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let route = routes[peerID], route.noiseStaticPublicKey.count == 32 else {
+            return nil
+        }
+        return route.noiseStaticPublicKey
+    }
+
+    func registerSecureSession(_ session: ETSecureSession, for peerID: UInt32) {
+        relayPeerMap.sessions.insert(session, for: peerID)
+    }
+
+    /// 发送侧加密：直连 peer 用链路握手建立的 session，其它 peer 用端到端
+    /// relay session。返回 nil 表示 relay 握手进行中、数据已缓冲（官方行为）。
+    func sealSecure(_ payload: Data, type: UInt8, to peerID: UInt32) -> Data? {
+        relayPeerMap.seal(payload: payload, type: type, to: peerID)
+    }
+
+    /// 接收侧解密：secure mode 的数据/RPC 包一律按来源 peer id 查 session。
+    func openSecure(_ packet: ETPacket) -> Data? {
+        relayPeerMap.open(packet)
+    }
+
+    func handleRelayHandshakePacket(_ packet: ETPacket) {
+        relayPeerMap.handle(packet)
+    }
+
+    func relaySessionEstablished(peerID: UInt32, session: ETSecureSession) {
+        relayPeerMap.flush(peerID: peerID, session: session)
+    }
+
+    /// 发 RelayHandshake / RelayHandshakeAck：包本身不加密，按 `to_peer_id`
+    /// 交给下一跳；中间节点只转发。
+    func sendRelayControl(_ payload: Data, type: ETPacketType, to peerID: UInt32) throws {
+        let packet = ETPacket(
+            header: ETPeerHeader(
+                from: localPeerID,
+                to: peerID,
+                type: type.rawValue,
+                length: UInt32(payload.count)
+            ),
+            payload: payload
+        )
+        try sendViaNextHop(packet)
+    }
+
+    /// 发已经加密好的载荷（relay session 建立后补发缓冲数据时用）。
+    func sendEncryptedPayload(type: UInt8, to peerID: UInt32, payload: Data) {
+        let packet = ETPacket(
+            header: ETPeerHeader(
+                from: localPeerID,
+                to: peerID,
+                type: type,
+                flags: ETPeerHeader.encryptedFlag,
+                length: UInt32(payload.count)
+            ),
+            payload: payload
+        )
+        do {
+            try sendViaNextHop(packet)
+        } catch {
+            log("补发 relay 数据失败 peer=\(peerID)：\(error.localizedDescription)")
+        }
+    }
+
+    /// 中继转发：secure mode 下中间节点不解密，只按 `to_peer_id` 换下一跳。
+    func forwardPacket(_ packet: ETPacket) {
+        guard packet.header.forwardCounter < 8 else {
+            log("转发次数超限，丢弃 type=\(packet.header.type) to=\(packet.header.to)")
+            return
+        }
+        var header = packet.header
+        header.forwardCounter &+= 1
+        let forwarded = ETPacket(header: header, payload: packet.payload)
+        do {
+            try sendViaNextHop(forwarded)
+        } catch {
+            log("转发 peer=\(packet.header.to) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func sendViaNextHop(_ packet: ETPacket) throws {
+        guard let link = nextHopLink(for: packet.header.to) else {
+            throw ETWireError.socketFailure("没有到 peer \(packet.header.to) 的链路")
+        }
+        try link.sendPacket(packet)
     }
 
     // MARK: - 数据面

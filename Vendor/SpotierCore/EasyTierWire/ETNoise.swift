@@ -155,6 +155,16 @@ enum ETNoiseProtocol {
     static let prologue = Data("easytier-peerconn-noise".utf8)
 }
 
+/// secure mode 的 relay 握手（官方 `relay_peer_map.rs`）。
+///
+/// Noise_IK 的 pre-message 是 responder 的静态公钥：initiator 必须先拥有
+/// 对端静态公钥（OSPF 的 `RoutePeerInfo.noise_static_pubkey`），responder
+/// 在读到 msg1 后校验 initiator 的静态公钥确实来自 route info。
+enum ETNoiseRelayProtocol {
+    static let name = "Noise_IK_25519_ChaChaPoly_SHA256"
+    static let prologue = Data("easytier-relay-noise".utf8)
+}
+
 /// Noise_XX 握手状态机（只实现官方用到的 XX 模式）。
 final class ETNoiseXXHandshake {
     enum Role {
@@ -297,6 +307,206 @@ final class ETNoiseXXHandshake {
     private func encryptAndHash(_ plaintext: Data) throws -> Data {
         guard var cipher else {
             // snow 在还没有 key 时也会把明文 payload 混进 handshake hash。
+            mixHash(plaintext)
+            return plaintext
+        }
+        let output = try cipher.encrypt(plaintext, aad: handshakeHash)
+        self.cipher = cipher
+        mixHash(output)
+        return output
+    }
+
+    private func decryptAndHash(_ ciphertext: Data) throws -> Data {
+        let plaintext: Data
+        if var cipher {
+            plaintext = try cipher.decrypt(ciphertext, aad: handshakeHash)
+            self.cipher = cipher
+        } else {
+            plaintext = ciphertext
+        }
+        mixHash(ciphertext)
+        return plaintext
+    }
+
+    private func dh(
+        _ privateKey: Curve25519.KeyAgreement.PrivateKey,
+        _ publicKeyData: Data
+    ) throws -> Data {
+        do {
+            let publicKey = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKeyData)
+            let secret = try privateKey.sharedSecretFromKeyAgreement(with: publicKey)
+            return secret.withUnsafeBytes { Data($0) }
+        } catch {
+            throw ETNoiseError.cryptoFailure("X25519: \(error)")
+        }
+    }
+
+    private func take(_ data: Data, offset: inout Int, count: Int) throws -> Data {
+        guard data.count - offset >= count else {
+            throw ETNoiseError.malformedMessage("需要 \(count) 字节，剩余 \(data.count - offset)")
+        }
+        let value = data.subdata(in: offset..<(offset + count))
+        offset += count
+        return value
+    }
+}
+
+
+/// Noise_IK 握手（官方 relay 数据面）。只做 EasyTier 用到的两段消息：
+///
+///   <- s
+///   -> e, es, s, ss
+///   <- e, ee, se
+///
+/// 与 `ETNoiseXXHandshake` 共用同一套 snow 兼容原语（私有 CipherState）。
+final class ETNoiseIKHandshake {
+    enum Role {
+        case initiator
+        case responder
+    }
+
+    private let role: Role
+    private let localStaticPrivate: Curve25519.KeyAgreement.PrivateKey
+    private let localStaticPublic: Data
+    /// 预置静态公钥：initiator 是对端、responder 是自己；两者都被 mixHash。
+    private let preMessageStatic: Data
+    private var remoteStaticPublicKey: Data?
+
+    private var ephemeralPrivate: Curve25519.KeyAgreement.PrivateKey?
+    private var remoteEphemeralPublic: Data?
+
+    private var handshakeHash: Data
+    private var chainingKey: Data
+    private var cipher: ETNoiseCipherState?
+    private var messageIndex = 0
+
+    var hash: Data { handshakeHash }
+    var remoteStaticPublic: Data? { remoteStaticPublicKey }
+
+    init?(
+        role: Role,
+        keyPair: ETNoiseKeyPair,
+        remoteStaticPublicKey: Data? = nil,
+        prologue: Data = ETNoiseRelayProtocol.prologue
+    ) {
+        switch role {
+        case .initiator:
+            guard let remoteStaticPublicKey, remoteStaticPublicKey.count == 32 else {
+                return nil
+            }
+            preMessageStatic = remoteStaticPublicKey
+        case .responder:
+            preMessageStatic = keyPair.publicKeyData
+        }
+        self.role = role
+        self.localStaticPrivate = keyPair.privateKey
+        self.localStaticPublic = keyPair.publicKeyData
+        self.remoteStaticPublicKey = role == .initiator ? remoteStaticPublicKey : nil
+
+        var initial = Data(ETNoiseRelayProtocol.name.utf8)
+        if initial.count > 32 {
+            initial = Data(SHA256.hash(data: initial))
+        } else if initial.count < 32 {
+            initial.append(Data(repeating: 0, count: 32 - initial.count))
+        }
+        handshakeHash = initial
+        chainingKey = initial
+        mixHash(prologue)
+        // Noise 的 pre-message 静态公钥参与 handshake hash。
+        mixHash(preMessageStatic)
+    }
+
+    func writeMessage(payload: Data) throws -> Data {
+        var message = Data()
+        switch (role, messageIndex) {
+        case (.initiator, 0):
+            let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+            ephemeralPrivate = ephemeral
+            let publicKey = ephemeral.publicKey.rawRepresentation
+            message.append(publicKey)
+            mixHash(publicKey)
+            mixKey(try dh(ephemeral, preMessageStatic)) // es
+            message.append(try encryptAndHash(localStaticPublic)) // s
+            mixKey(try dh(localStaticPrivate, preMessageStatic)) // ss
+            message.append(try encryptAndHash(payload))
+
+        case (.responder, 1):
+            guard let remoteEphemeralPublic else {
+                throw ETNoiseError.unexpectedMessage("responder 未收到 initiator ephemeral")
+            }
+            let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+            ephemeralPrivate = ephemeral
+            let publicKey = ephemeral.publicKey.rawRepresentation
+            message.append(publicKey)
+            mixHash(publicKey)
+            mixKey(try dh(ephemeral, remoteEphemeralPublic)) // ee
+            guard let remoteStatic = remoteStaticPublicKey else {
+                throw ETNoiseError.unexpectedMessage("responder 未收到 initiator static")
+            }
+            mixKey(try dh(ephemeral, remoteStatic)) // se
+            message.append(try encryptAndHash(payload))
+
+        default:
+            throw ETNoiseError.unexpectedMessage("IK write role=\(role) index=\(messageIndex)")
+        }
+        messageIndex += 1
+        return message
+    }
+
+    func readMessage(_ message: Data) throws -> Data {
+        var offset = 0
+        switch (role, messageIndex) {
+        case (.responder, 0):
+            let publicKey = try take(message, offset: &offset, count: 32)
+            remoteEphemeralPublic = publicKey
+            mixHash(publicKey)
+            mixKey(try dh(localStaticPrivate, publicKey)) // es
+            let remoteStatic = try decryptAndHash(
+                try take(message, offset: &offset, count: 48)
+            )
+            remoteStaticPublicKey = remoteStatic
+            mixKey(try dh(localStaticPrivate, remoteStatic)) // ss
+            let payload = try decryptAndHash(message.subdata(in: offset..<message.count))
+            messageIndex += 1
+            return payload
+
+        case (.initiator, 1):
+            let publicKey = try take(message, offset: &offset, count: 32)
+            remoteEphemeralPublic = publicKey
+            mixHash(publicKey)
+            guard let ephemeralPrivate else {
+                throw ETNoiseError.unexpectedMessage("IK initiator 缺少 ephemeral")
+            }
+            mixKey(try dh(ephemeralPrivate, publicKey)) // ee
+            mixKey(try dh(localStaticPrivate, publicKey)) // se
+            let payload = try decryptAndHash(message.subdata(in: offset..<message.count))
+            messageIndex += 1
+            return payload
+
+        default:
+            throw ETNoiseError.unexpectedMessage("IK read role=\(role) index=\(messageIndex)")
+        }
+    }
+
+    // MARK: - 原语（与 XX 相同）
+
+    private func mixHash(_ data: Data) {
+        var input = handshakeHash
+        input.append(data)
+        handshakeHash = Data(SHA256.hash(data: input))
+    }
+
+    private func mixKey(_ inputKeyMaterial: Data) {
+        let (newChainingKey, key) = ETHMAC.noiseMixKey(
+            chainingKey: chainingKey,
+            inputKeyMaterial: inputKeyMaterial
+        )
+        chainingKey = newChainingKey
+        cipher = ETNoiseCipherState(key: key)
+    }
+
+    private func encryptAndHash(_ plaintext: Data) throws -> Data {
+        guard var cipher else {
             mixHash(plaintext)
             return plaintext
         }

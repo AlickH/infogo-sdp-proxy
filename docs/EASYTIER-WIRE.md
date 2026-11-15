@@ -27,6 +27,8 @@
 | secure mode 握手 | `Noise_XX_25519_ChaChaPoly_SHA256`，prologue `easytier-peerconn-noise`；`PeerConnNoiseMsg1/2/3`（wire 类型 13/14/15，不加密） | `ETNoiseXXHandshake`、`ETSecureHandshake` |
 | secure mode 鉴权 | `role_hint=1`（同名网络）+ `secret_proof_32 = HMAC-SHA256(network_secret, "easytier secret proof" + handshake_hash)`；msg3 带 `network_secret_digest` | `ETHMAC.secretProof`、`ETSecureHandshake` |
 | secure mode 数据面 | `PeerSession` / `SecureDatagramSession`：HKDF-SHA256 按 epoch/方向派生流量密钥，AEAD 尾 `ciphertext \|\| tag \|\| nonce`，nonce=`epoch(BE32) \|\| seq(BE64)`，256 位重放窗口 | `ETSecureSession` |
+| secure mode relay 握手 | `relay_peer_map.rs`：`RelayHandshake=20` / `RelayHandshakeAck=21`（不加密），`Noise_IK_25519_ChaChaPoly_SHA256`，prologue `easytier-relay-noise`，内层 `RelayNoiseMsg1/2Pb`；会话按 peer 共享（Join/Sync/Create + root key/generation/epoch），中继只按 `to_peer_id` 转发密文 | `ETNoiseIKHandshake`、`ETSecureSessionStore`、`ETRelayPeerMap` |
+| relay 静态公钥 | `RoutePeerInfo.noise_static_pubkey`（field 18），OSPF 同步随路由带到所有节点 | `ETProto.RoutePeerInfo.noiseStaticPublicKey` |
 | NAT 类型探测 | STUN Binding（RFC 5389）+ 三种 `CHANGE-REQUEST` 组合，按官方 `nat_type_udp` 规则分类；`StunInfo` 写进 `RoutePeerInfo.udp_nat_type` | `NATDetector`（复用）、`ETWireEngine.startNATDetection` |
 | 地址候选交换 | `DirectConnectorRpc.GetIpList`：`public_ipv4`、`interface_ipv4s`、`listeners`（内网监听 + mapped-listeners） | `ETDirectConnector.ipList` |
 | 直连拨号 | 对端 listeners 逐个拨号，UDP 优先；UDP 先请对端从 listener 端口回打一个洞包再 `Syn/Sack` | `ETDirectConnector.attempt` |
@@ -61,8 +63,9 @@ Vendor/SpotierCore/EasyTierWire/
   ETTLSStream.swift          wss 的 TLS 字节流（Network.framework）+ 自签证书身份
   ETUDPSocket.swift          UDP 连接/监听、Syn/Sack 建连、按 conn_id 解复用
   ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
-  ETNoise.swift              Noise_XX 状态机（snow 兼容）+ HMAC/HKDF 原语
+  ETNoise.swift              Noise_XX / Noise_IK 状态机（snow 兼容）+ HMAC/HKDF 原语
   ETSecureHandshake.swift    secure mode 的 Noise 消息与 secret proof 校验
+  ETRelayHandshake.swift     secure mode 的 relay 数据面：Noise_IK 握手、会话表、缓冲、密文转发
   ETSecureSession.swift      peer session 数据面 AEAD、epoch、重放窗口
   ETUDPSession.swift         共享 UDPSocket 上的 UDP 隧道解复用（打洞复用同一端口）
   ETDirectConnector.swift    DirectConnectorRpc 服务端 + 候选地址直连拨号
@@ -136,6 +139,18 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-ws-interop.sh
 子网代理的 UDP 服务可访问；再以 `wss://` 重跑官方监听 + Swift 双向接入
 （官方自签证书 + Swift 现场生成的自签证书互认）。
 
+secure mode 的 relay 数据面（两个 Swift 节点都不监听、强制经官方节点中继）
+用另一个脚本验证：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-relay-interop.sh
+```
+
+脚本起官方 `--secure-mode` 节点监听 `tcp://127.0.0.1:21250`，两个 Swift 节点
+都以 secure mode 接入并**不监听**（listener 传 `-`）。A 向 B 发 ICMP/UDP 时
+A 先和 B 做 `RelayHandshake`（Noise_IK），握手期间的数据包会缓冲，会话建立
+后补发；官方节点只按 `to_peer_id` 转发密文。
+
 UDP 传输用另一个脚本验证（官方只开 `udp://` 监听）：
 
 ```bash
@@ -165,6 +180,23 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   A/B 之间还建立了直连 UDP 隧道；双向 ICMP、UDP:9999 服务、以及经官方
   子网代理的 TCP:9998 服务（裸 TCP 握手 + 数据）都通，官方 `route` 显示
   `DIRECT`。
+- **WebSocket 已实测**（`run-easytier-wire-ws-interop.sh`，2026-11-15，官方
+  2.6.4-8428a89d）：官方 `-l ws://127.0.0.1:21240` 时两个 Swift 节点以
+  `ws://` 接入（`easytier-cli peer` 的 tunnel 列显示 `ws`），A 还直连 B 的
+  `ws://` 监听；ICMP 与 UDP:9999 服务往返正常。反过来 Swift 监听
+  `ws://0.0.0.0:23024`、官方 `-p ws://...` 接入时，官方侧日志
+  `tunnel_type: "ws"` 且经官方子网代理的 UDP 服务可用。`wss://` 同样双向
+  验证：官方 `-l wss://127.0.0.1:21242`（rustls 自签证书）与 Swift 现场
+  生成的自签证书互认，A/B 的 `tunnel=wss` 且 ICMP/UDP 正常。
+- **secure mode 的 relay 数据面已实测**
+  （`run-easytier-wire-relay-interop.sh`，2026-11-15，官方 2.6.4-8428a89d）：
+  官方节点 `--secure-mode` 监听 TCP 作中继，两个 Swift 节点都以 secure mode
+  接入且**不监听**（B 日志 `没有可用的 listener（对端未监听）`，证明没有
+  直连）。A 侧先出现 `relay 会话建立 peer=... action=create generation=1`，
+  握手期间缓冲了 2 个数据包并 `relay 会话建立后发送缓冲数据包`；B 侧出现
+  `relay 会话应答 peer=...(action=create)`；随后双向 ICMP 与 UDP:9999 服务
+  全部通（results: sent=10 replies=9 udpReplies=5），P2P 尝试失败后持续
+  回退中继。
 - **secure mode 已实测**：官方 `--secure-mode` 节点与两个 Swift Secure 节点
   完成 Noise_XX（官方侧 `new peer connection added`，Swift 侧打印 Noise 静态
   公钥），A/B 直连链路上的双向 ICMP 与 UDP 服务都通；官方 `easytier-cli route`
@@ -192,16 +224,21 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 - **secure mode 的 credential / 共享节点**：只实现“同 network name + network
   secret”的 Admin↔Admin 路径；无 network secret、靠信任公钥列表鉴权的
   Credential/SharedNode、静态公钥 pin（`peer_public_key`）未实现。
-- **secure mode 的 relay 数据面**：官方在 secure mode 下经中继发数据还会先做
-  `RelayHandshake`（Noise_IK）建立端到端 relay session；本实现只对“直连 peer”
-  的 session 加解密。两个 Swift 节点经官方节点中继且无直连链路时，数据面
-  在 secure mode 下不会互通（路由/RPC 仍正常）；有直连链路时走直连。
+- **secure mode 的会话 Join/Sync 只部分覆盖**：relay handshake 完整实现了
+  官方 `upsert_responder_session` / `apply_initiator_action` 的 Join/Sync/Create
+  语义；但 PeerConn 的 Noise_XX 直连握手仍沿用简化路径（server 总是回
+  Create + 新 root key），因此两端**同时互拨**、且同时在两条链路上完成握手时，
+  后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
+  已验证的场景（单向拨号、经中继）不受影响。
 - **KCP/QUIC/WireGuard 传输**：只实现 TCP/UDP/WebSocket。
   - **QUIC 未实现（协议不兼容）**：官方 v2.6.4 的 `quic://` 用
     `quinn-plaintext`（无 TLS、无 ALPN、8 字节 SeaHash 校验、无头保护），
     与 `SwiftQUIC` 的 TLS 1.3 QUIC 栈不是同一种线上协议，不能在
     `SwiftQUICConnection` 上直接复用；需要单独实现 plaintext QUIC 状态机
     （或给 SwiftQUIC 加 plaintext 模式）后才能对接。
+- **relay 的失败/重试边界**：握手 3 次、每次 5 秒超时，失败后丢弃缓冲包；
+  双向同时发起时按 peer id 决胜（较小者当 initiator）。会话不做过期清理
+  （官方 30 秒 evict idle），长期运行会一直复用同一 session。
 - UDP 与官方一致，不做应用层分片；单包上限 2000 字节。MTU 1380 时
   IP 包 + EasyTier/隧道头仍在限制内。
 - **P2P 的边界**：

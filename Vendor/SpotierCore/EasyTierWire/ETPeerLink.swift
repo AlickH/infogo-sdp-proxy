@@ -51,6 +51,11 @@ final class ETPeerLink: @unchecked Sendable {
         self.engine = engine
         self.secureSession = secureSession
         self.remoteStaticPublicKey = remoteStaticPublicKey
+        if let secureSession {
+            // 直连链路的 session 与 relay 的端到端 session 共用同一张表
+            // （官方 PeerSessionStore 也只有一个 session/peer）。
+            engine.registerSecureSession(secureSession, for: remotePeerID)
+        }
     }
 
     var isSecureMode: Bool { secureSession != nil }
@@ -265,6 +270,7 @@ final class ETPeerLink: @unchecked Sendable {
     }
 
     private func handle(_ packet: ETPacket) {
+        guard let engine else { return }
         switch packet.header.type {
         case ETPacketType.ping.rawValue:
             // 官方在 PeerConn 层直接回 Pong，载荷原样带回，不加密。
@@ -284,41 +290,42 @@ final class ETPeerLink: @unchecked Sendable {
              ETPacketType.noiseHandshake2.rawValue,
              ETPacketType.noiseHandshake3.rawValue:
             break
+        case ETPacketType.relayHandshake.rawValue,
+             ETPacketType.relayHandshakeAck.rawValue:
+            engine.handleRelayHandshakePacket(packet)
         case ETPacketType.data.rawValue:
-            guard let payload = decryptIfNeeded(packet) else { return }
-            engine?.receiveDataPacket(from: packet.header.from, to: packet.header.to, payload: payload)
+            guard let payload = decodeInbound(packet, engine: engine) else { return }
+            engine.receiveDataPacket(from: packet.header.from, to: packet.header.to, payload: payload)
         case ETPacketType.rpcRequest.rawValue:
-            guard let payload = decryptIfNeeded(packet) else { return }
+            guard let payload = decodeInbound(packet, engine: engine) else { return }
             handleRPCRequest(payload)
         case ETPacketType.rpcResponse.rawValue:
-            guard let payload = decryptIfNeeded(packet) else { return }
+            guard let payload = decodeInbound(packet, engine: engine) else { return }
             handleRPCResponse(payload)
         default:
             break
         }
     }
 
-    private func decryptIfNeeded(_ packet: ETPacket) -> Data? {
-        if let secureSession {
-            guard packet.header.isEncrypted else { return packet.payload }
-            do {
-                return try secureSession.decrypt(
-                    packet.payload,
-                    sender: packet.header.from,
-                    receiver: packet.header.to
-                )
-            } catch {
-                engine?.log(
-                    "secure session 解密失败 type=\(packet.header.type) len=\(packet.payload.count)：\(error.localizedDescription)"
-                )
+    /// 收包解密的统一入口：
+    ///   - secure mode：目标不是自己就按 `to_peer_id` 原样转发（中继节点不可
+    ///     解密），目标是自己则用**按来源 peer id 索引**的 session 解密——直连
+    ///     链路和端到端 relay 会话走的是同一张表；
+    ///   - legacy：每一跳都用网络级 AES-GCM 解/重加密。
+    private func decodeInbound(_ packet: ETPacket, engine: ETWireEngine) -> Data? {
+        if engine.secureModeEnabled {
+            if packet.header.to != engine.localPeerID {
+                engine.forwardPacket(packet)
                 return nil
             }
+            guard packet.header.isEncrypted else { return packet.payload }
+            return engine.openSecure(packet)
         }
         guard packet.header.isEncrypted else { return packet.payload }
         do {
-            return try engine?.crypto.decrypt(packet.payload)
+            return try engine.crypto.decrypt(packet.payload)
         } catch {
-            engine?.log("AEAD 解密失败 type=\(packet.header.type) flags=\(packet.header.flags) len=\(packet.payload.count)")
+            engine.log("AEAD 解密失败 type=\(packet.header.type) flags=\(packet.header.flags) len=\(packet.payload.count)")
             return nil
         }
     }
@@ -348,22 +355,37 @@ final class ETPeerLink: @unchecked Sendable {
 
     private func sendEncrypted(type: UInt8, to: UInt32, payload: Data) throws {
         guard let engine else { throw ETWireError.notRunning }
-        let ciphertext: Data
-        if let secureSession {
-            ciphertext = try secureSession.encrypt(
-                payload,
-                sender: engine.localPeerID,
-                receiver: to
+        if engine.secureModeEnabled {
+            guard let ciphertext = engine.sealSecure(payload, type: type, to: to) else {
+                // relay 会话建立中：数据已缓冲，等 RelayHandshake 完成后补发。
+                return
+            }
+            try sendRaw(
+                type: type,
+                to: to,
+                payload: ciphertext,
+                flags: ETPeerHeader.encryptedFlag
             )
-        } else {
-            ciphertext = engine.crypto.encrypt(payload)
+            return
         }
+        let ciphertext = engine.crypto.encrypt(payload)
         try sendRaw(
             type: type,
             to: to,
             payload: ciphertext,
             flags: ETPeerHeader.encryptedFlag
         )
+    }
+
+    /// 原样写一个 ZCPacket：relay 转发与 RelayHandshake 不加密、不改 payload。
+    func sendPacket(_ packet: ETPacket) throws {
+        guard !closed else { throw ETWireError.connectionClosed }
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        guard !closed else { throw ETWireError.connectionClosed }
+        try tunnel.writePacket(packet)
+        txBytes += Int(packet.header.length) + ETPeerHeader.size
+        txPackets += 1
     }
 
     private func sendRaw(type: UInt8, to: UInt32, payload: Data, flags: UInt8) throws {

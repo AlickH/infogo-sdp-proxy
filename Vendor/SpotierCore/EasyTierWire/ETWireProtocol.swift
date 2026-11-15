@@ -247,6 +247,9 @@ enum ETPacketType: UInt8 {
     case noiseHandshake1 = 13
     case noiseHandshake2 = 14
     case noiseHandshake3 = 15
+    /// secure mode 的端到端 relay 握手（Noise_IK），不加密。
+    case relayHandshake = 20
+    case relayHandshakeAck = 21
 }
 
 struct ETPeerHeader: Equatable {
@@ -578,6 +581,9 @@ enum ETProto {
         var featureFlag: UInt32
         var peerRouteID: UInt64
         var networkLength: UInt32
+        /// secure mode 的 Noise 静态公钥（官方 `RoutePeerInfo.noise_static_pubkey`，
+        /// field 18）。直连与 relay 的 Noise_IK 都靠它拿到对端静态公钥。
+        var noiseStaticPublicKey: Data = Data()
 
         func encode() -> Data {
             var writer = PBWriter()
@@ -604,6 +610,9 @@ enum ETProto {
             }
             writer.field(12, varint: peerRouteID)
             writer.field(13, varint: UInt64(networkLength))
+            if !noiseStaticPublicKey.isEmpty {
+                writer.field(18, bytes: noiseStaticPublicKey)
+            }
             return writer.data
         }
 
@@ -629,6 +638,7 @@ enum ETProto {
             }
             let routeID = PBReader.varint(fields, 12) ?? 0
             let networkLength = UInt32(truncatingIfNeeded: PBReader.varint(fields, 13) ?? 24)
+            let noiseStaticPublicKey = PBReader.bytes(fields, 18) ?? Data()
             return RoutePeerInfo(
                 peerID: peerID,
                 instanceID: instanceID,
@@ -641,7 +651,8 @@ enum ETProto {
                 easytierVersion: agentVersion,
                 featureFlag: featureFlag,
                 peerRouteID: routeID,
-                networkLength: networkLength
+                networkLength: networkLength,
+                noiseStaticPublicKey: noiseStaticPublicKey
             )
         }
     }

@@ -315,9 +315,15 @@ struct EasyTierWireInteropTest {
         // 第 5 个参数可以是端口（默认 TCP），也可以是完整监听 URL
         // （例如 `udp://0.0.0.0:23003`），便于验证 UDP 传输。
         let listenArgument = arguments[5]
-        let listeners = listenArgument.contains("://")
-            ? [listenArgument]
-            : ["tcp://0.0.0.0:\(UInt16(listenArgument) ?? 0)"]
+        // "-" / "none"：不监听，用于强制走中继的 secure relay 场景。
+        let listeners: [String]
+        if ["-", "none", "off"].contains(listenArgument.lowercased()) {
+            listeners = []
+        } else if listenArgument.contains("://") {
+            listeners = [listenArgument]
+        } else {
+            listeners = ["tcp://0.0.0.0:\(UInt16(listenArgument) ?? 0)"]
+        }
         let target = arguments.count > 6 && !arguments[6].isEmpty ? arguments[6] : nil
         let seconds = arguments.count > 7 ? (Double(arguments[7]) ?? 20) : 20
         let secureMode = arguments.count > 8
