@@ -46,7 +46,7 @@
 
 ## 已知缺陷（需修）
 
-- [ ] **IPv6 的 DIRECT 仍是 `writeToFlow`**：`PacketDispatcher` 的 IPv4 `.direct` 已改走 `DirectEgress`/`__direct__` 引擎，IPv6 分支还是写回入站 flow，内核不转发 → IPv6 直连流量丢失。需要让 hev 的 v6 目标（TCP/UDP）走 `DirectEgress` 绑物理网卡拨出。
+- [x] **IPv6 的 DIRECT 仍是 `writeToFlow`** — 验证：v6 `.direct` 改交给 `__direct__` 流式引擎（无出口时明确记日志丢弃）；`UDPPacket` 扩 IPv6 解析/构造/校验和（RFC 8200 伪首部，扩展头明确拒绝），`IPv6Prefix.destinationPort`，`DirectEgress` 按族选 `IPV6_BOUND_IF` 并给链路本地目标补 scope，hev 的 SOCKS5 ATYP=IPv6 与 v6 hint 生效。`scripts/run-ipv6-direct-selftest.sh` 不启 VPN：用 NEPacketTunnelFlow 替身当 utun，驱动真实 dispatcher→StreamProxyEngine(hev)→DirectEgress→本机 en0 链路本地 IPv6 echo，TCP 61B/UDP 回显一致、回程校验和正确、日志 `__stream__ DIRECT → fe80::…`；同链路 IPv4 TCP/UDP 直连回归通过。同一自检在旧代码（v6 `writeToFlow`）下收不到 SYN-ACK，能捕获该缺陷；`run-hy2-udp-flow-selftest.sh` 新增 IPv6 参考向量（Python 实现）与 v6 回程，`run-route-table-selftest.sh` 45 项通过，SDPNE Release 构建通过（2026-11-15）；提交 694e09c
 
 ## 中难度（3–7 天/项）
 
