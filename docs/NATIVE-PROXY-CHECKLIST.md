@@ -65,7 +65,7 @@
 
 ## 高难度（架构级）
 
-- [ ] openvpn：TLS 1.3（控制通道 TLS 换 BoringSSL + 自定义 BIO）
+- [x] openvpn：TLS 1.3（控制通道 TLS 换 BoringSSL + 自定义 BIO） — 验证：控制通道 TLS 由 SecureTransport 换成 BoringSSL `SSL_CTX`/`SSL` + 两个 memory BIO，TLS 记录仍封装在原 `P_CONTROL` 可靠通道里；`tls-version-min` 支持 1.0–1.3（默认 1.2）、上限 1.3，客户端证书/私钥直接由 PEM 载入，`ca` / `remote-cert-tls server|client`（KU+EKU）/ `verify-x509-name` 的 subject、name、name-prefix 均生效。官方 OpenVPN 2.7.9 服务端 + `--dev-node unix:` userspace tun（不 root/不启 VPN）：服务端/客户端都 `tls-version-min 1.3` 时 UDP/TCP 各 64/512/1200B ICMP 回显一致，客户端日志 `TLS version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384`，服务端 `Control Channel: TLSv1.3, cipher TLSv1.3 TLS_AES_256_GCM_SHA384`；服务端 `tls-version-max 1.2` 时回退 `TLSv1.2`（`ECDHE-RSA-AES256-GCM-SHA384`）全档 PASS，只写 `tls-version-min 1.2` 的原有服务端配置也仍 PASS；客户端 `tls-version-min 1.3` 对 1.2-only 服务端按预期握手失败。`remote-cert-tls server`、`verify-x509-name`（name / subject）正负用例与 CA 负向均符合预期；`tls-auth` / `tls-crypt` / `tls-crypt-v2` 在 TLS 1.3 下 PASS；`reneg-sec 5` 触发 3 个 TLS 1.3 会话后数据回显仍正确；客户端握手后主动发 TLS 1.3 KeyUpdate，后续 PUSH/数据面正常（`OVPN_TLS_SELFTEST_KEY_UPDATE_SENT` 标记确认路径执行）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 44b0bd2
 - [ ] vless REALITY：ws/grpc 与 REALITY 组合
 - [ ] shadowquic：Brutal 自定义拥塞控制
 
