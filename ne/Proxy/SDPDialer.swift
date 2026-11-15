@@ -1236,17 +1236,25 @@ private final class SudokuBox<T>: @unchecked Sendable {
     }
 }
 
-final class ByteTCP: @unchecked Sendable {
+final class ByteTCP: SudokuByteStream, @unchecked Sendable {
     private let conn: NWConnection
     private let ioQueue = DispatchQueue(label: "sudoku.tcp")
     private var buffer = Data()
     private var bufferOffset = 0
 
-    init(host: String, port: UInt16) throws {
+    init(host: String, port: UInt16, tls: Bool = false, serverName: String? = nil) throws {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw SudokuCoreError.message("invalid port \(port)")
         }
-        let params = NWParameters.tcp
+        let params: NWParameters
+        if tls {
+            let tlsOptions = NWProtocolTLS.Options()
+            let proto = tlsOptions.securityProtocolOptions
+            if let serverName { sec_protocol_options_set_tls_server_name(proto, serverName) }
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
         if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOptions.noDelay = true
         }
@@ -1378,7 +1386,7 @@ extension SudokuPureDecoder: SudokuWireDecoder {}
 extension SudokuPackedDecoder: SudokuWireDecoder {}
 
 final class SudokuSession: @unchecked Sendable {
-    let tcp: ByteTCP
+    let transport: SudokuByteStream
     let record: SudokuRecordLayer
     var encoder: SudokuPureEncoder
     let decoder: SudokuWireDecoder
@@ -1390,9 +1398,9 @@ final class SudokuSession: @unchecked Sendable {
     private var app: [UInt8] = []
     private var appOffset = 0
 
-    init(tcp: ByteTCP, record: SudokuRecordLayer, encoder: SudokuPureEncoder,
-         decoder: SudokuWireDecoder) {
-        self.tcp = tcp
+    init(transport: SudokuByteStream, record: SudokuRecordLayer,
+         encoder: SudokuPureEncoder, decoder: SudokuWireDecoder) {
+        self.transport = transport
         self.record = record
         self.encoder = encoder
         self.decoder = decoder
@@ -1403,7 +1411,7 @@ final class SudokuSession: @unchecked Sendable {
         guard !data.isEmpty else { return }
         let framed = try record.frame(Data(data))
         for chunk in encoder.encodeChunks([UInt8](framed)) {
-            try tcp.send(Data(chunk))
+            try transport.send(Data(chunk))
         }
     }
 
@@ -1412,7 +1420,7 @@ final class SudokuSession: @unchecked Sendable {
         guard max > 0 else { return [] }
         while decoded.count - decodedOffset == 0 {
             if raw.count - rawOffset == 0 {
-                guard let chunk = try tcp.readSome(max: 32 * 1024), !chunk.isEmpty else {
+                guard let chunk = try transport.readSome(max: 32 * 1024), !chunk.isEmpty else {
                     throw SudokuCoreError.eof
                 }
                 raw = [UInt8](chunk)
@@ -1547,7 +1555,7 @@ struct SudokuClientConfig {
     var paddingMin: Int
     var paddingMax: Int
     var pureDownlink: Bool
-    var httpMask: Bool
+    var mask: SudokuHTTPMaskConfig
 }
 
 enum SudokuClient {
@@ -1558,14 +1566,9 @@ enum SudokuClient {
         }
         guard !cfg.key.isEmpty else { throw SudokuCoreError.message("key is required") }
 
-        let tcp = try ByteTCP(host: cfg.server, port: cfg.port)
-        try tcp.start(timeout: timeout)
-
-        if cfg.httpMask {
-            try tcp.send(httpMaskHeader(host: "\(cfg.server):\(cfg.port)"))
-        }
-
         let seed = SudokuCrypto.clientSeed(cfg.key)
+        let transport = try openTransport(cfg, seed: seed, timeout: timeout)
+
         let table = try SudokuTable.table(key: seed, mode: cfg.tableType,
                                           customPattern: cfg.customTable)
         let keys = SudokuCrypto.pskDirectionalBases(seed: seed)
@@ -1579,7 +1582,8 @@ enum SudokuClient {
         let decoder: SudokuWireDecoder = cfg.pureDownlink
             ? SudokuPureDecoder(table: downlinkTable)
             : SudokuPackedDecoder(table: downlinkTable)
-        let session = SudokuSession(tcp: tcp, record: record, encoder: encoder, decoder: decoder)
+        let session = SudokuSession(transport: transport, record: record,
+                                    encoder: encoder, decoder: decoder)
 
         let ephemeral = SudokuCrypto.x25519()
         let nonce = sudokuRandomData(16)
@@ -1625,6 +1629,30 @@ enum SudokuClient {
         return session
     }
 
+    /// 按 http-mask-mode 选择底层字节通道：直连 TCP、HTTP split 隧道或 WebSocket。
+    private static func openTransport(_ cfg: SudokuClientConfig, seed: String,
+                                      timeout: TimeInterval) throws -> SudokuByteStream {
+        if cfg.mask.enabled && cfg.mask.mode.usesHTTPTunnel {
+            let opts = SudokuTunnelOptions(
+                host: cfg.server, port: cfg.port, tls: cfg.mask.tls,
+                hostHeader: sudokuCanonicalHost(cfg.mask.host.isEmpty ? cfg.server : cfg.mask.host,
+                                                port: cfg.port, tls: cfg.mask.tls),
+                pathRoot: cfg.mask.pathRoot, mode: cfg.mask.mode,
+                authKey: seed, timeout: timeout)
+            if cfg.mask.mode == .ws {
+                return try SudokuWSConn.dial(opts)
+            }
+            return try SudokuTunnelConn.dial(opts)
+        }
+        let tcp = try ByteTCP(host: cfg.server, port: cfg.port)
+        try tcp.start(timeout: timeout)
+        if cfg.mask.enabled {
+            try tcp.send(httpMaskHeader(host: sudokuCanonicalHost(cfg.server, port: cfg.port,
+                                                                  tls: false)))
+        }
+        return tcp
+    }
+
     private static func httpMaskHeader(host: String) -> Data {
         let paths = ["/api/v1/upload", "/data/sync", "/uploads/raw", "/api/report",
                      "/feed/update", "/v2/events", "/v1/telemetry", "/session",
@@ -1667,10 +1695,18 @@ func sudokuRandomData(_ n: Int) -> Data {
 /// 布局；`enable-pure-downlink`（默认 true）让下行也用同一套纯 Sudoku 编码，
 /// 否则下行是 packed 位打包格式。
 ///
-/// 只做 TCP：HTTP 隧道模式（stream/poll/ws/auto）与会话复用（multiplex=on）
-/// 是另一套封装，`supports()` 返回 false，节点继续走 Go。
+/// HTTP 伪装支持 legacy（假的 HTTP 头后转原始流）与隧道模式
+/// （stream/poll/auto/ws）。session 复用（multiplex=on）尚未原生实现，
+/// `supports()` 返回 false，节点继续走 Go。
 final class SudokuDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["sudoku"] }
+
+    /// multiplex=auto 只有 HTTPMask 底层连接复用（每个目标仍是一条 Sudoku 会话），
+    /// 不影响单连接语义；multiplex=on 需要会话复用，尚未原生实现。
+    static func multiplexSupported(_ raw: String) -> Bool {
+        let mode = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        return mode.isEmpty || mode == "off" || mode == "auto"
+    }
 
     private let clientConfig: SudokuClientConfig?
     private let configError: String?
@@ -1686,7 +1722,7 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         let paddingMax = Int(config["padding-max"] ?? "") ?? 30
         let pureDownlink: Bool = config["enable-pure-downlink"] == nil
             ? true : config.bool("enable-pure-downlink")
-        let httpMask: Bool = config["http-mask"] == nil ? true : config.bool("http-mask")
+        let mask = SudokuHTTPMaskConfig(config: config, maps: maps)
 
         var error: String?
         if server.isEmpty || port == 0 {
@@ -1701,6 +1737,13 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
             error = "sudoku 的 padding 必须在 0...100 且 max >= min"
         } else if let bytes = sudokuHexData(key), bytes.count == 64 {
             error = "sudoku 的 64 字节拆分私钥尚未原生支持"
+        } else if !mask.validPathRoot {
+            error = "sudoku 的 http-mask-path-root 必须是单个 [A-Za-z0-9_-] 路径段"
+        } else if !mask.host.isEmpty,
+                  mask.host.lowercased() != server.lowercased() {
+            error = "sudoku 的 http-mask-host 与 server 不同时需要独立的 TLS SNI，暂不支持"
+        } else if !SudokuDialer.multiplexSupported(mask.multiplex) {
+            error = "sudoku 的 multiplex=\(mask.multiplex) 尚未原生支持"
         } else {
             error = nil
         }
@@ -1715,7 +1758,7 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
                 aeadMethod: aead, tableType: tableType,
                 customTable: config["custom-table"] ?? "",
                 paddingMin: paddingMin, paddingMax: paddingMax,
-                pureDownlink: pureDownlink, httpMask: httpMask)
+                pureDownlink: pureDownlink, mask: mask)
         }
     }
 
@@ -1737,14 +1780,12 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         guard paddingMin >= 0, paddingMin <= 100,
               paddingMax >= paddingMin, paddingMax <= 100 else { return false }
 
-        let maskMode = (config["http-mask-mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        guard maskMode.isEmpty || maskMode == "legacy" else { return false }
-        let multiplex = (config["multiplex"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
-        guard multiplex.isEmpty || multiplex == "off" || multiplex == "auto" else { return false }
-        if let legacy = config["http-mask-multiplex"], !legacy.isEmpty {
-            let normalized = legacy.trimmingCharacters(in: .whitespaces).lowercased()
-            guard normalized == "off" || normalized == "auto" else { return false }
+        let mask = SudokuHTTPMaskConfig(config: config, maps: maps)
+        guard mask.validPathRoot else { return false }
+        guard mask.host.isEmpty || mask.host.lowercased() == server.lowercased() else {
+            return false
         }
+        guard SudokuDialer.multiplexSupported(mask.multiplex) else { return false }
 
         if let bytes = sudokuHexData(config["key"] ?? ""), bytes.count == 64 {
             return false
@@ -1837,11 +1878,11 @@ final class SudokuProxyStream: ProxyStream, @unchecked Sendable {
     }
 
     func finishSend() {
-        session.tcp.finishSend()
+        session.transport.finishSend()
     }
 
     func cancel() {
-        session.tcp.cancel()
+        session.transport.cancel()
     }
 }
 enum MieruError: LocalizedError {

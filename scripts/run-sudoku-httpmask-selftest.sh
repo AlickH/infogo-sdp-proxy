@@ -1,0 +1,124 @@
+#!/bin/bash
+# Sudoku HTTP 伪装隧道自检：真实 mihomo sudoku inbound + 本机 TCP echo。
+#
+# 覆盖 legacy（假 HTTP 头）与 stream / poll / ws 三种隧道模式，以及
+# path-root 与纯数独下行（enable-pure-downlink）变体。
+#
+# 依赖 build/servers/mihomo/mihomo；可用 MIHOMO=... 指定别的二进制。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+D="$ROOT/build/sudoku-httpmask-selftest"
+MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
+KEY="sudoku-selftest-key-0001"
+
+mkdir -p "$D/mihomo-home"
+
+free_tcp_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+[ -x "$MIHOMO" ] || { echo "缺少 mihomo：$MIHOMO" >&2; exit 1; }
+
+echo "==> 编译 Sudoku 探针"
+swiftc -O -swift-version 5 -parse-as-library \
+    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    Tools/SudokuSelfTestSupport.swift \
+    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift \
+    Tools/SudokuSelfTest.swift \
+    -framework Foundation -framework Network -framework Security -framework CryptoKit \
+    -o "$D/probe"
+
+ECHO_PORT="$(free_tcp_port)"
+cat > "$D/tcp_echo.py" <<PY
+import socket, threading
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", $ECHO_PORT))
+s.listen(64)
+print("ready", flush=True)
+def handle(c):
+    try:
+        while True:
+            data = c.recv(65536)
+            if not data: break
+            c.sendall(data)
+    except OSError:
+        pass
+    finally:
+        c.close()
+while True:
+    c, _ = s.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PY
+python3 "$D/tcp_echo.py" > "$D/tcp_echo.log" 2>&1 &
+ECHO_PID=$!
+SERVER_PID=""
+cleanup() {
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+    [ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+for _ in $(seq 1 100); do grep -q ready "$D/tcp_echo.log" 2>/dev/null && break; sleep 0.05; done
+
+run_mode() {
+    local label="$1" mode="$2" pathroot="$3" pure="$4"
+    local port="$5" config="$D/$label.yaml" log="$D/$label.log"
+    cat > "$config" <<EOF
+log-level: info
+mode: rule
+listeners:
+  - name: sudoku-in
+    type: sudoku
+    listen: 127.0.0.1
+    port: $port
+    key: "$KEY"
+    aead-method: chacha20-poly1305
+    padding-min: 2
+    padding-max: 7
+    table-type: prefer_entropy
+    enable-pure-downlink: $([ "$pure" = "1" ] && echo true || echo false)
+    httpmask:
+      mode: $mode
+$([ -n "$pathroot" ] && echo "      path-root: \"$pathroot\"")
+rules:
+  - MATCH,DIRECT
+EOF
+    "$MIHOMO" -d "$D/mihomo-home" -f "$config" > "$log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 300); do
+        grep -q "Sudoku\[sudoku-in\] inbound listening" "$log" 2>/dev/null && break
+        sleep 0.05
+    done
+    if ! grep -q "Sudoku\[sudoku-in\] inbound listening" "$log" 2>/dev/null; then
+        echo "mihomo 启动失败（${label}）" >&2; cat "$log" >&2; exit 1
+    fi
+    echo "==> sudoku ${label}（mode=$mode path-root=${pathroot:-none} pure=$pure port=${port}）"
+    SUDOKU_PORT="$port" SUDOKU_TARGET_PORT="$ECHO_PORT" SUDOKU_KEY="$KEY" \
+    SUDOKU_MODE="$mode" SUDOKU_PATH_ROOT="$pathroot" SUDOKU_PURE="$pure" \
+        "$D/probe"
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+}
+
+run_mode "legacy" "legacy" "" 0 "$(free_tcp_port)"
+run_mode "stream" "stream" "" 0 "$(free_tcp_port)"
+run_mode "poll" "poll" "" 0 "$(free_tcp_port)"
+run_mode "ws" "ws" "" 0 "$(free_tcp_port)"
+run_mode "stream-pathroot" "stream" "aabbcc" 0 "$(free_tcp_port)"
+run_mode "stream-pure" "stream" "" 1 "$(free_tcp_port)"
+
+# mihomo 的 sudoku inbound 不终止 TLS（TLS 一般由 CDN/反代提供），所以 HTTPS/WSS
+# 只能验证传输层：用同一份 ByteTCP 对真实 CA 证书的站点做一次 TLS + HTTP 探测。
+if [ "${SUDOKU_SKIP_TLS_CHECK:-0}" != "1" ]; then
+    SUDOKU_TLS_CHECK=1 SUDOKU_PORT=1 SUDOKU_TARGET_PORT=1 SUDOKU_KEY=x "$D/probe"
+fi
+
+echo "PASS sudoku HTTP tunnel：legacy/stream/poll/ws + path-root + pure-downlink"
