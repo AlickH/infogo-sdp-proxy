@@ -44,6 +44,10 @@
 - [x] masque：h2 的 CONNECT-UDP — 验证：本机 hyper-h2 参考服务端（初始 SETTINGS 声明 ENABLE_CONNECT_PROTOCOL）上，同一 h2 连接两条并发 CONNECT-UDP 流，32/1200/8192B 真实 UDP 中继回显一致；Swift MASQUEDialer.udpTransport 走 h2 同样 32/1200/8192B；服务端不开扩展 CONNECT 时客户端明确拒绝；同服务端 CONNECT-IP 与 HTTP/3 全形态回归通过（`scripts/run-masque-h2-selftest.sh`、`scripts/run-masque-selftest.sh`，2026-11-15）；提交 fe5b0e1
 - [x] masque：IPv6 路由安装 — 验证：参考服务端 ADDRESS_ASSIGN 2606:4700:4700::2/128 + ROUTE_ADVERTISEMENT 2001:db8:100::/112 后，C 层配置与 IPv6 包回显（HTTP/3 与 h2）、MASQUEEngine.tunnelSourceAddress6 与 IPv6 deliver→onOutbound 回显均通过；NEIPv6Settings 的地址/前缀/路由（含 ::1 排除、无 v6 地址不建）由 makeIPv6Settings 自检覆盖；IPv6 地址改写与 UDP/扩展头 UDP/ICMPv6/TCP 校验和逐字节向量一致（`scripts/run-route-table-selftest.sh`、`run-masque-selftest.sh`、`run-masque-h2-selftest.sh`，2026-11-15）；按要求未启动 VPN，ifconfig utun/ping6 未实测；提交 e58a25d
 
+## 已知缺陷（需修）
+
+- [ ] **IPv6 的 DIRECT 仍是 `writeToFlow`**：`PacketDispatcher` 的 IPv4 `.direct` 已改走 `DirectEgress`/`__direct__` 引擎，IPv6 分支还是写回入站 flow，内核不转发 → IPv6 直连流量丢失。需要让 hev 的 v6 目标（TCP/UDP）走 `DirectEgress` 绑物理网卡拨出。
+
 ## 中难度（3–7 天/项）
 
 - [x] ssr：auth_sha1_v4 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（protocol=auth_sha1_v4、aes-256-cfb、plain）64/8192/65536B 回显一致；入库参考服务端 `Tools/SSRServer/ssr_server.py` 与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 覆盖 origin/auth_sha1_v4 × aes-128/192/256-cfb 与 64/1200/8192/65536B（2026-11-15）；提交 4482456
