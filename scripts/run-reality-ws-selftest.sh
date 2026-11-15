@@ -38,7 +38,6 @@ s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.clos
 PY
 }
 
-XRAY_BIN="${XRAY_BIN:-$ROOT/build/xray}"
 REALITY_SERVER="${REALITY_SERVER:-$ROOT/build/reality-server}"
 echo "==> 编译 REALITY 测试组件（仅测试对端）"
 (cd Tools/RealityServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
