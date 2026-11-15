@@ -1,0 +1,81 @@
+#!/bin/bash
+# SS2022 多用户（SIP023 EIH）自检：ChaCha20-Poly1305。
+#
+# sing-box / mihomo 的服务器只实现 AES 方式的多用户（sing-shadowsocks 的
+# MultiService 明确拒绝 ChaCha），所以 ChaCha 的 EIH 只能用按 SIP022/023
+# 自写的参考服务端验证：身份头链用 AES-256-ECB、会话用 ChaCha20-Poly1305。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+D="$ROOT/build/ss2022-eih-selftest"
+mkdir -p "$D"
+
+METHOD="${SS2022_METHOD:-2022-blake3-chacha20-poly1305}"
+KEY_BYTES=32
+if [ "$METHOD" = "2022-blake3-aes-128-gcm" ]; then KEY_BYTES=16; fi
+
+free_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+PORT="$(free_port)"
+PSKS="$(python3 - "$KEY_BYTES" <<'PY'
+import base64, os, sys
+n = int(sys.argv[1])
+print(":".join(base64.b64encode(os.urandom(n)).decode() for _ in range(3)))
+PY
+)"
+
+SERVER_PID=""
+cleanup() {
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+echo "==> 启动 SS2022 参考服务端（${METHOD}，2 层身份头 + 1 个用户）"
+python3 scripts/ss2022_eih_reference_server.py "$PORT" "$METHOD" "$PSKS" > "$D/server.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 100); do
+    grep -q "ready" "$D/server.log" 2>/dev/null && break
+    sleep 0.05
+done
+grep -q "ready" "$D/server.log" || { echo "参考服务端启动失败"; cat "$D/server.log"; exit 1; }
+
+echo "==> 编译 SS2022 EIH 探针"
+cat > "$D/ProbeStub.swift" <<'EOF'
+import Foundation
+protocol ProxyDialer: AnyObject {
+    static var types: [String] { get }
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool
+    init(name: String, config: [String: String], maps: [String: [String: String]])
+    func connect(host: String, port: UInt16, queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport?
+}
+extension ProxyDialer {
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool { true }
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? { nil }
+}
+EOF
+swiftc -O -swift-version 5 -parse-as-library \
+    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
+    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "$D/ProbeStub.swift" \
+    ne/Proxy/SOCKS5Address.swift ne/Proxy/AESECB.swift ne/Proxy/Blake3.swift \
+    ne/Proxy/ShadowsocksDialer.swift ne/Proxy/Shadowsocks2022.swift \
+    ne/Proxy/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks2022UDPTransport.swift \
+    Tools/SS2022MultiUserSelfTest.swift \
+    -framework Foundation -framework Network -framework Security -framework CryptoKit \
+    -o "$D/probe"
+
+SS2022_PSKS="$PSKS" SS2022_PORT="$PORT" SS2022_METHOD="$METHOD" "$D/probe"

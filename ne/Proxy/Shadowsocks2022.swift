@@ -20,7 +20,9 @@ import Network
 ///
 /// 多用户（SIP023 EIH）：`password` 支持冒号分隔的 PSK 列表，最后一个是用户 PSK，
 /// 前面的是身份 PSK。salt 之后先写若干 16 字节身份头，再走用户 PSK 的 AEAD。
-/// 只有 AES 方式支持 EIH（ChaCha 的多用户交给 Go）。
+/// 身份头固定用 AES 块加密、密钥长度取本方式的 keyLength：AES-128 方式是
+/// AES-128-ECB，AES-256 / ChaCha 方式是 AES-256-ECB（SIP023 只要求「AES block
+/// cipher」，不限定方式）。
 final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private static let context = "shadowsocks 2022 session subkey"
     private static let identityContext = "shadowsocks 2022 identity subkey"
@@ -428,14 +430,6 @@ enum Shadowsocks2022Method {
         case .aes128gcm: return .aesGCM(keyLength: 16)
         case .aes256gcm: return .aesGCM(keyLength: 32)
         case .chacha20poly1305: return .chacha20poly1305
-        }
-    }
-
-    /// EIH 只对 AES 方式成立；ChaCha 多用户交给 Go。
-    var supportsMultiUser: Bool {
-        switch self {
-        case .chacha20poly1305: return false
-        case .aes128gcm, .aes256gcm: return true
         }
     }
 
