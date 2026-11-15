@@ -61,7 +61,7 @@
 - [ ] vless：mux / XUDP
 - [ ] vless：REALITY 的 ws/grpc
 - [x] openvpn：comp-lzo — 验证：官方 OpenVPN 2.7.9 服务端 + `--dev-node unix:` userspace tun（不 root/不 utun、不启 VPN），comp-lzo adaptive 下 UDP/TCP 各 64/512/1200B ICMP 回显一致；LZO1X 与系统 liblzo2（OpenVPN 链接的同一实现）双向互验 19 组向量（swift 压缩→liblzo2 解压、liblzo2 压缩→swift 解压，含 M1/M2/M3/M4、长度扩展、1–12200B 边界）；1200B 可压缩包压缩后 ~296B，服务端日志 `LZO decompress 296 -> 1228` 证明压缩帧被官方服务端解压，回显正确。下载方向用「官方 2.7.9 源码仅恢复 2.6 发送压缩」的测试构建补测：服务端 `LZO compress 1228 -> 318`、客户端解压后回显一致（官方 2.7 起发送侧只发 stub 帧）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 8d9f604
-- [ ] openvpn：IPv6
+- [x] openvpn：IPv6 — 验证：官方 OpenVPN 2.7.9 服务端配 `server-ipv6 2001:db8:0:123::/64` + `push "route-ipv6 2001:db8:99::/48"`，UDP/TCP 两种传输下 PUSH_REPLY 的 `ifconfig-ipv6`/`route-ipv6`/`tun-ipv6` 都被解析：engine addresses 得到 `2001:db8:0:123::1000/64`，routes 含推送的 `2001:db8:99::/48` 与隧道子网 `2001:db8:0:123::/64`；`makeIPv6Settings` 据此生成 `NEIPv6Settings`（addresses=`2001:db8:0:123::1000`，routes=上述两条）；ICMPv6 echo 64/512/1200B 经服务端真实回显一致（用户态 tun 替身，不 root/不启 VPN；真实 utun 安装未实测）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 39e07ce
 
 ## 高难度（架构级）
 
