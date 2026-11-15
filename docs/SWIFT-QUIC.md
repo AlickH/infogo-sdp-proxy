@@ -664,9 +664,9 @@ h2 双流 CONNECT-UDP 32/1200/8192B、负向 pin 与未开扩展 CONNECT。
   HelloRetryRequest、客户端证书与会话恢复；这些路径都会在握手前明确报错。
 - **多路径**：CID 池已实现，迁移时新旧路径短暂并存；没有同时使用多条
   路径传输（ECMP / multipath QUIC）。
-- 依赖：BoringSSL 来自 `Vendor/SDPTransport.xcframework`。新栈不再调用
-  ngtcp2/nghttp3，但仍链接该 framework 以取得 BoringSSL 符号；后续可把
-  BoringSSL 单独打包，彻底去掉这个预编译依赖。
+- 依赖：只有 BoringSSL，来自 `Vendor/SDPTransport.xcframework`。该框架已
+  用 `TRANSPORT_LIBS=boringssl` 重打，只含 libssl.a + libcrypto.a 与
+  `openssl/` 头，不再包含 ngtcp2/nghttp3/nghttp2。
 
 ## 后续切换建议
 
@@ -674,5 +674,5 @@ h2 双流 CONNECT-UDP 32/1200/8192B、负向 pin 与未开扩展 CONNECT。
    与端口跳跃都在 Swift 侧，`HysteriaQUICC.mm` 只剩包连接层 obfs；
 2. 评估 stateless reset、preferred address、NEW_TOKEN；
 3. MASQUE 的 h3/h2 与 Hysteria2 / Hysteria v1 都已脱离 ngtcp2/nghttp3；
-   `Vendor/SDPTransport` 目前只为 BoringSSL 链接保留这些静态库，后续可
-   整体移除。
+   `Vendor/SDPTransport` 已只保留 BoringSSL，ngtcp2/nghttp3/nghttp2 的
+   静态库与头文件都已从框架移除。

@@ -389,8 +389,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/NativeProbeSelfTest.swift`、`Tools/SOCKS5TestServer.py`、`scripts/run-native-probe-selftest.sh` | 原生延迟探测的运行时自检（本地 SOCKS5 服务端 + `DialerRegistry.probe`） |
 | `Tools/RouteTableSelfTest.swift`、`scripts/run-route-table-selftest.sh` | 路由表/IPPrefix 自检：最长前缀、/0、/32、stream policy、IHL 端口解析（23 项） |
-| `Tools/TransportLibsProbe.c`、`scripts/build-transport-libs.sh` | BoringSSL + ngtcp2 + nghttp3 + nghttp2 的 macOS arm64 静态库构建/链接探针 |
-| `scripts/package-transport-libs.sh`、`Tools/TransportLibsSwiftProbe.swift` | 把上述静态库打包成 `Vendor/SDPTransport.xcframework`（static framework），Swift `import SDPTransport` 探针 |
+| `Tools/TransportLibsProbe.c`、`scripts/build-transport-libs.sh` | macOS arm64 传输库构建/链接探针；`TRANSPORT_LIBS=boringssl` 只编 BoringSSL，默认全量（BoringSSL + ngtcp2 + nghttp3 + nghttp2） |
+| `scripts/package-transport-libs.sh`、`Tools/TransportLibsSwiftProbe.swift` | 把静态库打包成 `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport` 探针；`TRANSPORT_LIBS=boringssl` 只打包 libssl/libcrypto 与 `openssl/` 头 |
 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 原生转发基准（不经 NE） |
 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 真实节点协议验证（不经 NE） |
 | `Tools/Blake3Check` | BLAKE3 对官方向量的自检（ss2022 用） |
@@ -441,13 +441,18 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
    ```
 
    编译 SSH 出站用的 libssh2（需要先有 `Vendor/SDPTransport.xcframework`；
-   macOS 本身不提供 libssh2）：
+   macOS 本身不提供 libssh2）。QUIC / HTTP3 / HTTP2 迁到 SwiftQUIC 后
+   App 只需要 BoringSSL，用 `TRANSPORT_LIBS=boringssl` 只 clone/build
+   BoringSSL、只打包 libssl.a + libcrypto.a 与 `openssl/` 头：
 
    ```bash
-   ./scripts/build-transport-libs.sh
-   ./scripts/package-transport-libs.sh
+   TRANSPORT_LIBS=boringssl ./scripts/build-transport-libs.sh
+   TRANSPORT_LIBS=boringssl ./scripts/package-transport-libs.sh
    ./scripts/build-libssh2.sh
    ```
+
+   省略 `TRANSPORT_LIBS` 时两个脚本保持全量行为（同时构建/打包
+   ngtcp2、nghttp3、nghttp2），用于需要旧 QUIC 栈时的对照验证。
 
    `tsbridge/` 是独立 Go module，把 `tailscale.com/tsnet` 封装成 gobind 兼容的极简 API：`TsbridgeStart / Stop / Status / Logout / LoginInteractive / Version`（状态 JSON）与 `TsbridgeDeliverInboundPacket / ReadOutboundPacket`（裸 IP 包搬运）。直接 `gomobile bind tailscale.com/tsnet` 会因多返回值方法等复杂类型报错甚至 panic，所以必须走这层封装。`packetdevice.go` 实现 `tun.Device` 并注入 `tsnet.Server.Tun`。生成的头文件在 `Tsbridge.framework/Headers/Tsbridge.objc.h`。
 

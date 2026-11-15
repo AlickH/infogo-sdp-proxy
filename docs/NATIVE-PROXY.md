@@ -534,15 +534,22 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **SSH**：已迁移到 libssh2（BSD-3-Clause，静态链接，BoringSSL 后端）。
 - **spike 已完成**：`./scripts/build-transport-libs.sh` 用固定版本
   （BoringSSL 0.20261105.0、ngtcp2 v1.26.0、nghttp3 v1.19.0、nghttp2 v1.71.0）
-  在 macOS arm64 上编出 6 个静态库（libcrypto 17MB、libssl 15MB、
-  libngtcp2、libngtcp2_crypto_boringssl、libnghttp3、libnghttp2），并用
-  `Tools/TransportLibsProbe.c` 同时链接、跑通 BoringSSL SHA-256 与三者版本号：
-  `ngtcp2 1.26.0 / nghttp3 1.19.0 / nghttp2 1.71.0`。产物在
+  在 macOS arm64 上编出 6 个静态库并链接探针跑通（全量模式仍用
+  `Tools/TransportLibsProbe.c` 打印三者版本号）。产物在
   `build/transportlibs`（不提交）。
-- 代价：BoringSSL 没有稳定 ABI、体积大、构建复杂（现在脚本化），
-  ngtcp2/nghttp3 API 也不小；协议语义、状态机、连接复用仍然是自己的。
-  安全更新要自己跟。下一步是把这些静态库包成 xcframework/C module，
-  再挑一个 QUIC 协议（MASQUE / HY2 / TUIC UDP / REALITY）做接入。
+- **现状（SwiftQUIC 迁移后）**：QUIC / HTTP/3 / HTTP/2 都已由 Swift 实现，
+  App 只剩 **BoringSSL** 一个 C 依赖，`Vendor/SDPTransport.xcframework`
+  也只打包 libssl.a + libcrypto.a，`Headers/` 只有 `openssl/`。重建只需：
+
+  ```bash
+  TRANSPORT_LIBS=boringssl ./scripts/build-transport-libs.sh
+  TRANSPORT_LIBS=boringssl ./scripts/package-transport-libs.sh
+  ```
+
+  `TRANSPORT_LIBS` 默认仍是全量；`boringssl` 模式不 clone/build
+  ngtcp2/nghttp3/nghttp2，探针也只链接 libssl/libcrypto。
+- 代价：BoringSSL 没有稳定 ABI、体积大、构建复杂（现在脚本化）；
+  协议语义、状态机、连接复用仍然是自己的。安全更新要自己跟。
 - 性能上不要把“Swift vs C”当主要变量：本仓库的转发层已经 ~0.8–1.7GB/s，
   真实 WAN 只有 ~25MB/s；瓶颈在系统调用/内存分配/cache，不在派发。
   Swift 继续写状态机，热路径用 struct/unsafe buffer/final，密码学用
@@ -811,14 +818,13 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   密钥协商）以及一个 IP/TCP/UDP 栈，并把路由接进 MergedProvider 的单一
   utun；这不是 `ProxyDialer` 能承载的形态。当前仍走 mihomo。
 - **ShadowQuic**：应用层协议很简单（QUIC 双向流首字节 command + SOCKS5
-  地址，`0x05` 认证），但传输层必须支持 JLS（定制 TLS ClientHello 扩展）
-  与它指定的 QUIC 版本；`Network.framework` 无法定制 ClientHello。
-  `Vendor/SDPTransport` 已带 ngtcp2 + BoringSSL + nghttp3，但要在 Swift 里
-  接完整的 ngtcp2 状态机、JLS 扩展与 Brutal 拥塞控制，工作量远超一个
-  dialer；当前仍走 mihomo。
+  地址，`0x05` 认证），难点在 JLS（定制 TLS ClientHello 扩展）与指定的
+  QUIC 版本。已用 SwiftQUIC + 自写 TLS 1.3 握手（`QUICJLSHandshakeProvider`）
+  原生实现，不再需要 ngtcp2；验证见 `scripts/run-shadowquic-selftest.sh`。
 - **MASQUE**：CONNECT-UDP（RFC 9298）/ CONNECT-IP（RFC 9484）需要
-  HTTP/3 + QPACK + capsule。现已用 SDPTransport 的 ngtcp2/nghttp3 原生实现：
-  L4 CONNECT、CONNECT-UDP、CONNECT-IP L3 引擎；详见 4.30。
+  HTTP/3 + QPACK + capsule。现已用 SwiftQUIC + 自写 HTTP/3 客户端
+  （`QUICH3.swift`）原生实现：L4 CONNECT、CONNECT-UDP、CONNECT-IP L3 引擎；
+  详见 4.30。`Vendor/SDPTransport` 不再提供 ngtcp2/nghttp3。
 
 ### 4.29 订阅覆盖快照
 
@@ -1003,7 +1009,7 @@ CONNECT-UDP 能力一起由自检覆盖。
 | Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 只读线上格式（core/internal/protocol、extras/obfs、udphop）；客户端自写 Swift（QUIC 层）+ ObjC++（obfs） |
 | Hysteria v1 协议 | `apernet/hysteria` app/v1.3.5 | MIT | 只读 `core/cs/protocol.go` 与 `core/pktconns/{obfs,wechat,udp}` 线上格式；客户端自写 Swift（QUIC 层）+ ObjC++（包连接层 obfs） |
 | SSH | [libssh2](https://www.libssh2.org/) 1.11.1 | BSD-3-Clause | 已用于 `ne/Proxy/SSHClient.mm`（`scripts/build-libssh2.sh` 静态编译，BoringSSL 后端） |
-| HTTP/2 | `nghttp2` | MIT | MASQUE `network: h2` 的客户端会话（`SDPTransport` 已包含） |
+| HTTP/2 | `nghttp2` | MIT | 仅作参考；`network: h2` 已改用自写 `HTTP2Client.swift`，不再链接 |
 | VLESS REALITY | `XTLS/Xray-core` | MPL-2.0 | **只剩测试服务端**（`Tools/XrayServer`，`scripts/run-reality-selftest.sh`）；客户端已原生 |
 | QUIC | `quic-go/quic-go` | MIT | TUIC 可基于它自写 |
 | WireGuard | `golang.zx2c4.com/wireguard` | MIT | 现状 |

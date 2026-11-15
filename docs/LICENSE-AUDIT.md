@@ -19,10 +19,10 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 | Hysteria 协议 | 按 app/v2.14.0、app/v1.3.5 | MIT | 不再链接 | 只读线上格式（core/internal/protocol、extras/obfs、cs/protocol.go）；客户端自写 ObjC++，go.mod 已无 apernet/hysteria |
 | libssh2 | 1.11.1 | BSD-3-Clause | lite+full | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
 | golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Tailscale 等的传递依赖；Snell 的 Argon2id/ChaCha20 已改为 Swift（BLAKE2b + CryptoKit） |
-| nghttp2（客户端会话） | v1.71.0 | MIT | SDPTransport | MASQUE `network: h2` |
+| nghttp2（客户端会话） | v1.71.0 | MIT | 已不再链接 | MASQUE `network: h2` 改用自写 `HTTP2Client.swift` |
 | utls | 传递依赖 | BSD-3 | lite+full | 仅 **测试工具**（Xray-core 测试服务端）使用，不链接进 App |
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |
-| ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SDPTransport | 静态库 |
+| ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | 已不再链接 | SwiftQUIC 迁移后只剩许可证文本，不再编入 SDPTransport |
 | SpotierCore | vendored | MIT | lite+full | EasyTier Swift 内核 |
 | mihomo | v1.19.34 | **GPLv3** | **仅 full** | 长尾协议回退 |
 | Go stdlib | 1.27.x | BSD-3 | lite+full | |
