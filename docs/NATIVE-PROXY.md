@@ -223,9 +223,9 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
   延迟探测也走原生（`DialerRegistry.probe`），只有未迁移的变体才回退；
   原生延迟已用本地 SOCKS5 服务端运行时验证（`./scripts/run-native-probe-selftest.sh`，
   实测约 9.7ms）；
-- 但 snell / mieru / sudoku / shadowquic / openvpn / masque / REALITY 等
-  以及 HY2 的 gecko/端口跳跃变体仍回退 mihomo；GPL 问题仍在，迁移完成前
-  公开分发必须先解决。
+- 但 snell / shadowquic / openvpn / masque / REALITY 等以及 HY2 的
+  gecko/端口跳跃变体仍回退 mihomo（mieru / sudoku 已在 4.28.1 / 4.28.2
+  迁移为原生）；GPL 问题仍在，迁移完成前公开分发必须先解决。
 - 仅自用/内部使用：不触发；公开分发二进制：整个 App 需按 GPLv3 开源。
 - **已有 GPL-free lite 构建**：`TSBRIDGE_TAGS="no_tailscale,nomihomo"` 时
   `tsbridge/proxies.go` 被 `//go:build !nomihomo` 排除，`proxies_stub.go`
