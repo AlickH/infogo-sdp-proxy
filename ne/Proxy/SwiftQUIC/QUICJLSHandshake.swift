@@ -1,0 +1,657 @@
+import CryptoKit
+import Foundation
+
+/// ShadowQUIC 的 JLS 握手：自写的 TLS 1.3 客户端（QUIC 形态，无记录层）。
+///
+/// 为什么不用 BoringSSL 的 SSL 状态机：JLS 要求把 ClientHello.random 整体替换
+/// 成一段派生值，而 BoringSSL 既不暴露也不允许注入 ClientHello.random。这里
+/// 自己构造 ClientHello、自己做 TLS 1.3 密钥调度，BoringSSL 只提供密码学原语
+/// （X25519、HKDF、AES-GCM、X509 验签/证书链），与 `metacubex/jls-tls` 的
+/// `jls.go` 逐字节对齐：
+///
+///     authData = ClientHello（含 4 字节握手头）random 32 字节清零
+///     nonce    = SHA256(username || authData)
+///     key      = SHA256(password || authData)
+///     seed     = 原始 random 的前 16 字节
+///     random   = AES-256-GCM-Seal(key, nonce, seed) = 16B 密文 + 16B tag
+///
+/// 服务端用同样的方式替换 ServerHello.random；客户端解密成功才算 JLS 认证
+/// 通过（通过后与 Go 客户端一致，跳过证书链校验，但仍校验 CertificateVerify）。
+///
+/// 只实现 1-RTT：TLS_AES_128_GCM_SHA256、X25519、无客户端证书、无会话恢复。
+/// 0-RTT / HelloRetryRequest / 客户端证书都会在握手前明确报错，不静默降级。
+final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
+    private enum State {
+        case idle
+        case waitServerHello
+        case waitServerFlight
+        case waitFinished
+        case complete
+        case failed
+    }
+
+    private struct Configuration {
+        let serverName: String?
+        let alpn: [String]
+        let insecure: Bool
+        let transportParams: Data
+        let pinnedServerPublicKey: Data?
+    }
+
+    private let configuration: Configuration
+    private let username: Data
+    private let password: Data
+
+    private var state: State = .idle
+    private var buffer: [UInt8] = []
+    private var transcript = Data()
+    private var privateKey = Data()
+    private var publicKey = Data()
+    private var clientHello = Data()
+
+    private var handshakeSecret = Data()
+    private var masterSecret = Data()
+    private var clientHandshakeTrafficSecret = Data()
+    private var serverHandshakeTrafficSecret = Data()
+    private var transcriptAfterServerFinished = Data()
+    private var peerTransportParameters = Data()
+    private var peerCertificateChain: [Data] = []
+    var negotiatedALPN = ""
+    private var jlsAuthenticated = false
+
+
+    var handshakeDataHandler: ((Int, Data) -> Void)?
+    var flushHandler: (() -> Void)?
+    var alertHandler: ((Int, UInt8) -> Void)?
+    var sessionHandler: ((Data) -> Void)?
+    var earlyDataRejectedHandler: (() -> Void)?
+    var secretsHandler: ((Int, Data?, Data?, UInt16) -> Void)?
+
+    init(parameters: QUICHandshakeParameters, username: String,
+         password: String) throws {
+        guard !username.isEmpty, !password.isEmpty else {
+            throw QUICJLSError.configuration("JLS 需要非空的 username/password")
+        }
+        guard parameters.session == nil else {
+            throw QUICJLSError.configuration("JLS 握手尚未实现会话恢复/0-RTT")
+        }
+        guard parameters.clientCertificateChainDER.isEmpty,
+              parameters.clientPrivateKeyDER == nil else {
+            throw QUICJLSError.configuration("JLS 握手不支持客户端证书")
+        }
+        guard !parameters.alpn.isEmpty else {
+            throw QUICJLSError.configuration("ALPN 不能为空")
+        }
+        configuration = Configuration(
+            serverName: parameters.serverName,
+            alpn: parameters.alpn,
+            insecure: parameters.insecure,
+            transportParams: parameters.transportParams,
+            pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER)
+        self.username = Data(username.utf8)
+        self.password = Data(password.utf8)
+    }
+
+    var isHandshakeComplete: Bool { state == .complete }
+    var peerTransportParams: Data { peerTransportParameters }
+    var cipherID: UInt16 { 0x1301 }
+
+    var sessionBlob: Data? { nil }
+    var isSessionReused: Bool { false }
+    var isEarlyDataCapableSession: Bool { false }
+    var isEarlyDataOffered: Bool { false }
+    var isEarlyDataAccepted: Bool { false }
+    var isEarlyDataRejected: Bool { false }
+
+    // MARK: - 握手驱动
+
+    func start() throws {
+        guard state == .idle else {
+            throw QUICJLSError.protocolViolation("JLS 握手已经启动")
+        }
+        privateKey = Data(QUICRandomBytes(32))
+        guard privateKey.count == 32,
+              let publicKey = QUICX25519PublicFromPrivate(privateKey) else {
+            throw QUICJLSError.crypto("X25519 密钥生成失败")
+        }
+        self.publicKey = publicKey
+        clientHello = try buildClientHello()
+        transcript.append(clientHello)
+        state = .waitServerHello
+        handshakeDataHandler?(0, clientHello)
+    }
+
+    func provideHandshakeData(_ data: Data, level: Int) throws {
+        guard state != .failed else {
+            throw QUICJLSError.protocolViolation("JLS 握手已经失败")
+        }
+        switch level {
+        case 0:
+            if state == .complete { return }
+            guard state == .waitServerHello else {
+                throw QUICJLSError.protocolViolation("Initial 阶段收到额外的 CRYPTO 数据")
+            }
+            try consume(data, level: 0)
+        case 2:
+            if state == .complete { return }
+            guard state == .waitServerFlight || state == .waitFinished else {
+                throw QUICJLSError.protocolViolation("Handshake 阶段收到意外的 CRYPTO 数据")
+            }
+            try consume(data, level: 2)
+        case 3:
+            // post-handshake：NewSessionTicket / KeyUpdate。1-RTT 不支持恢复，
+            // 只消费不处理；KeyUpdate 在 QUIC 里由连接层自己的机制负责。
+            try consumePostHandshake(data)
+        default:
+            throw QUICJLSError.protocolViolation("未知加密级别 \(level)")
+        }
+    }
+
+    func processPostHandshake() throws {}
+
+    func resetEarlyDataReject() throws {
+        throw QUICJLSError.protocolViolation("JLS 没有 0-RTT 可回退")
+    }
+
+    func exportKeyingMaterial(label: Data, context: Data, length: Int) -> Data? {
+        guard state == .complete, length > 0 else { return nil }
+        let exporterSecret = Data(Self.deriveSecret(
+            secret: masterSecret, label: "exp master",
+            transcriptHash: transcriptAfterServerFinished))
+        // RFC 8446 §7.5：RFC 5705 exporter 的 label 不再加 "tls13 " 前缀。
+        let contextHash = Data(SHA256.hash(data: context))
+        guard let derived = QUICHKDFExpand(
+            QUICHash(rawValue: QUICHashFunction.sha256.rawValue)!, exporterSecret, Self.exporterInfo(label: label,
+                                                       context: contextHash,
+                                                       length: length),
+            UInt(length)) else { return nil }
+        return derived
+    }
+
+    // MARK: - 消息分帧
+
+    private func consume(_ data: Data, level: Int) throws {
+        buffer.append(contentsOf: data)
+        // QUIC 里允许出现 1 字节的兼容 CCS，直接忽略。
+        if buffer.first == 0x14 {
+            buffer.removeFirst()
+        }
+        while buffer.count >= 4 {
+            let length = Int(buffer[1]) << 16 | Int(buffer[2]) << 8 | Int(buffer[3])
+            let total = 4 + length
+            guard total <= 64 * 1024 else {
+                throw QUICJLSError.protocolViolation("握手消息过大（\(total) 字节）")
+            }
+            guard buffer.count >= total else { return }
+            let raw = Data(buffer[0..<total])
+            buffer.removeFirst(total)
+            if level == 0 {
+                try handleServerHello(raw)
+            } else {
+                try handleHandshakeMessage(raw)
+            }
+        }
+    }
+
+    private func consumePostHandshake(_ data: Data) throws {
+        var offset = 0
+        let bytes = [UInt8](data)
+        while bytes.count - offset >= 4 {
+            let length = Int(bytes[offset + 1]) << 16
+                | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
+            guard length >= 0, offset + 4 + length <= bytes.count else { return }
+            offset += 4 + length
+        }
+    }
+
+    private func handleServerHello(_ raw: Data) throws {
+        var reader = TLSReader([UInt8](raw))
+        guard try reader.u8() == 2 else {
+            throw QUICJLSError.protocolViolation("服务端第一条消息不是 ServerHello")
+        }
+        _ = try reader.u24()
+        let body = try reader.remaining()
+        var hello = TLSReader(body)
+        _ = try hello.u16()  // legacy_version
+        let random = try hello.bytes(32)
+        if Data(random) == Self.helloRetryRequestRandom {
+            throw QUICJLSError.protocolViolation("服务端要求 HelloRetryRequest（JLS 只提供 X25519）")
+        }
+        let sessionID = try hello.bytes(Int(try hello.u8()))
+        _ = sessionID
+        let cipherSuite = try hello.u16()
+        guard cipherSuite == 0x1301 else {
+            throw QUICJLSError.protocolViolation(
+                "服务端选择了不支持的 cipher suite 0x\(String(cipherSuite, radix: 16))")
+        }
+        guard try hello.u8() == 0 else {
+            throw QUICJLSError.protocolViolation("服务端选择了非零压缩方法")
+        }
+        let extensions = try hello.extensions()
+        guard extensions[0x002b]?.first?.count == 2,
+              extensions[0x002b]?.first?.first == 0x03,
+              extensions[0x002b]?.first?.last == 0x04 else {
+            throw QUICJLSError.protocolViolation("服务端没有选择 TLS 1.3")
+        }
+        guard let keyShare = extensions[0x0033]?.first else {
+            throw QUICJLSError.protocolViolation("ServerHello 缺少 key_share")
+        }
+        var share = TLSReader(keyShare)
+        guard try share.u16() == 0x001d else {
+            throw QUICJLSError.protocolViolation("服务端没有选择 X25519（JLS 不支持其他组）")
+        }
+        let peerKey = try share.bytes(Int(try share.u16()))
+        guard peerKey.count == 32 else {
+            throw QUICJLSError.protocolViolation("X25519 公钥长度不是 32")
+        }
+
+        // JLS：ServerHello.random 必须能被 username/password 派生的 key 解开。
+        var authData = [UInt8](raw)
+        let randomOffset = 4 + 2
+        for index in randomOffset..<(randomOffset + 32) { authData[index] = 0 }
+        let nonce = SHA256.hash(data: username + Data(authData))
+        let key = SHA256.hash(data: password + Data(authData))
+        let fakeRandom = Data(random)
+        let opened = QUICGCMOpen(Data(key), Data(nonce), fakeRandom)
+        // 与 Go 客户端一致：JLS 失败不立即断开，落到「普通证书链校验」；
+        // JLS 成功时证书链是伪装证书，跳过链校验（CertificateVerify 仍校验）。
+        jlsAuthenticated = opened?.count == 16
+
+        guard let sharedSecret = QUICX25519SharedSecret(privateKey, Data(peerKey)) else {
+            throw QUICJLSError.crypto("X25519 共享密钥计算失败")
+        }
+        transcript.append(raw)
+        deriveHandshakeSecrets(sharedSecret: sharedSecret)
+        secretsHandler?(2, serverHandshakeTrafficSecret,
+                        clientHandshakeTrafficSecret, 0x1301)
+        state = .waitServerFlight
+    }
+
+    private func handleHandshakeMessage(_ raw: Data) throws {
+        let type = raw[raw.startIndex]
+        switch type {
+        case 8:  // EncryptedExtensions
+            var reader = TLSReader(Array(raw.dropFirst(4)))
+            let extensions = try reader.extensions()
+            if let alpn = extensions[0x0010]?.first, !alpn.isEmpty {
+                var list = TLSReader(alpn)
+                let listLength = Int(try list.u16())
+                var names: [String] = []
+                var consumed = 0
+                while consumed < listLength, !list.isAtEnd {
+                    let nameLength = Int(try list.u8())
+                    let name = try list.bytes(nameLength)
+                    consumed += 1 + nameLength
+                    if let text = String(bytes: name, encoding: .utf8) {
+                        names.append(text)
+                    }
+                }
+                guard let selected = names.first,
+                      configuration.alpn.contains(selected) else {
+                    throw QUICJLSError.protocolViolation(
+                        "服务端选择了未提供的 ALPN：\(names.joined(separator: ","))")
+                }
+                negotiatedALPN = selected
+            }
+            if let parameters = extensions[0x0039]?.first {
+                peerTransportParameters = Data(parameters)
+            }
+            transcript.append(raw)
+        case 11:  // Certificate
+            var reader = TLSReader(Array(raw.dropFirst(4)))
+            _ = try reader.bytes(Int(try reader.u8()))
+            let list = try reader.bytes(Int(try reader.u24()))
+            var chainReader = TLSReader(list)
+            var chain: [Data] = []
+            while !chainReader.isAtEnd {
+                let der = try chainReader.bytes(Int(try chainReader.u24()))
+                let extensionsLength = Int(try chainReader.u16())
+                _ = try chainReader.bytes(extensionsLength)
+                chain.append(Data(der))
+            }
+            guard !chain.isEmpty else {
+                throw QUICJLSError.protocolViolation("服务端证书链为空")
+            }
+            peerCertificateChain = chain
+            if let pinned = configuration.pinnedServerPublicKey, !pinned.isEmpty {
+                guard let spki = QUICX509SubjectPublicKeyInfo(chain[0]),
+                      spki == pinned else {
+                    throw QUICJLSError.authentication("服务端公钥 pin 不匹配")
+                }
+            }
+            if !configuration.insecure, !jlsAuthenticated {
+                var error: NSError?
+                let ok = QUICVerifyCertificateChain(
+                    chain, configuration.serverName, &error)
+                guard ok else {
+                    throw QUICJLSError.authentication(
+                        error?.localizedDescription ?? "服务端证书链校验失败")
+                }
+            }
+            transcript.append(raw)
+        case 13:
+            throw QUICJLSError.protocolViolation("JLS 握手不支持客户端证书请求")
+        case 15:  // CertificateVerify
+            guard !peerCertificateChain.isEmpty else {
+                throw QUICJLSError.protocolViolation("收到 CertificateVerify 但没有证书")
+            }
+            var reader = TLSReader(Array(raw.dropFirst(4)))
+            let algorithm = try reader.u16()
+            let signature = try reader.bytes(Int(try reader.u16()))
+            let hash = SHA256.hash(data: transcript)
+            var content = Data(repeating: 0x20, count: 64)
+            content.append(Data("TLS 1.3, server CertificateVerify".utf8))
+            content.append(0)
+            content.append(Data(hash))
+            var error: NSError?
+            guard QUICVerifyCertificateSignature(
+                peerCertificateChain[0], Data(signature), content,
+                algorithm, &error) else {
+                throw QUICJLSError.authentication(
+                    error?.localizedDescription ?? "CertificateVerify 签名校验失败")
+            }
+            transcript.append(raw)
+        case 20:  // Finished
+            let hash = SHA256.hash(data: transcript)
+            let finishedKey = Self.expandLabel(
+                secret: serverHandshakeTrafficSecret, label: "finished",
+                context: Data(), length: 32)
+            let expected = Data(HMAC<SHA256>.authenticationCode(
+                for: Data(hash), using: SymmetricKey(data: Data(finishedKey))))
+            let received = Data(raw.dropFirst(4))
+            guard received.count == expected.count,
+                  Self.constantTimeEqual(received, expected) else {
+                throw QUICJLSError.authentication("服务端 Finished 校验失败")
+            }
+            transcript.append(raw)
+            transcriptAfterServerFinished = Data(SHA256.hash(data: transcript))
+            deriveApplicationSecrets()
+            emitClientFinished()
+            state = .complete
+        default:
+            throw QUICJLSError.protocolViolation("收到未实现的握手消息类型 \(type)")
+        }
+    }
+
+    // MARK: - TLS 1.3 密钥调度
+
+    private func deriveHandshakeSecrets(sharedSecret: Data) {
+        let zeros = [UInt8](repeating: 0, count: 32)
+        let earlySecret = QUICHKDF.extract(salt: [], ikm: zeros, hash: .sha256)
+        // Derive-Secret(., "derived", "") 的 context 是空 transcript 的哈希，
+        // 不是空字节（RFC 8446 §7.1）。
+        let emptyHash = Data(SHA256.hash(data: Data()))
+        let derived = Self.expandLabel(secret: Data(earlySecret), label: "derived",
+                                       context: emptyHash, length: 32)
+        handshakeSecret = Data(QUICHKDF.extract(
+            salt: derived, ikm: [UInt8](sharedSecret), hash: .sha256))
+        let transcriptHash = Data(SHA256.hash(data: transcript))
+        clientHandshakeTrafficSecret = Data(Self.deriveSecret(
+            secret: handshakeSecret, label: "c hs traffic",
+            transcriptHash: transcriptHash))
+        serverHandshakeTrafficSecret = Data(Self.deriveSecret(
+            secret: handshakeSecret, label: "s hs traffic",
+            transcriptHash: transcriptHash))
+        let derived2 = Self.expandLabel(secret: handshakeSecret, label: "derived",
+                                        context: emptyHash, length: 32)
+        masterSecret = Data(QUICHKDF.extract(
+            salt: derived2, ikm: zeros, hash: .sha256))
+    }
+
+    private func deriveApplicationSecrets() {
+        let transcriptHash = transcriptAfterServerFinished
+        let clientSecret = Self.deriveSecret(secret: masterSecret,
+                                             label: "c ap traffic",
+                                             transcriptHash: transcriptHash)
+        let serverSecret = Self.deriveSecret(secret: masterSecret,
+                                             label: "s ap traffic",
+                                             transcriptHash: transcriptHash)
+        secretsHandler?(3, Data(serverSecret), Data(clientSecret), 0x1301)
+    }
+
+    private func emitClientFinished() {
+        let finishedKey = Self.expandLabel(secret: clientHandshakeTrafficSecret,
+                                           label: "finished", context: Data(),
+                                           length: 32)
+        let hash = transcriptAfterServerFinished
+        let verifyData = Data(HMAC<SHA256>.authenticationCode(
+            for: hash, using: SymmetricKey(data: Data(finishedKey))))
+        var message: [UInt8] = [20, 0, 0, UInt8(verifyData.count)]
+        message.append(contentsOf: verifyData)
+        handshakeDataHandler?(2, Data(message))
+    }
+
+    private static func expandLabel(secret: Data, label: String,
+                                    context: Data, length: Int) -> [UInt8] {
+        QUICHKDF.expandLabel(secret: [UInt8](secret), label: label,
+                             context: [UInt8](context), length: length,
+                             hash: .sha256)
+    }
+
+    private static func deriveSecret(secret: Data, label: String,
+                                     transcriptHash: Data) -> [UInt8] {
+        expandLabel(secret: secret, label: label,
+                    context: transcriptHash, length: 32)
+    }
+
+    private static func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+        guard a.count == b.count else { return false }
+        var difference: UInt8 = 0
+        for index in 0..<a.count { difference |= a[index] ^ b[index] }
+        return difference == 0
+    }
+
+    // MARK: - ClientHello
+
+    private func buildClientHello() throws -> Data {
+        let sessionID = [UInt8](QUICRandomBytes(32))
+        let random = [UInt8](QUICRandomBytes(32))
+        let seed = Data(random.prefix(16))
+
+        var extensions: [UInt8] = []
+        if let name = configuration.serverName, !name.isEmpty,
+           !Self.isIPLiteral(name) {
+            let encoded = Array(name.utf8)
+            var entry: [UInt8] = [0]  // host_name
+            entry += Self.u16(UInt16(encoded.count))
+            entry += encoded
+            // ServerName 扩展体 = server_name_list 的 u16 长度 + 列表项。
+            let body = Self.u16(UInt16(entry.count)) + entry
+            extensions += Self.tlsExtension(0x0000, body)
+        }
+        // supported_groups: x25519
+        extensions += Self.tlsExtension(0x000a, [0x00, 0x02, 0x00, 0x1d])
+        // signature_algorithms：覆盖 ECDSA/RSA-PSS/Ed25519，与 BoringSSL 能验的集合一致。
+        let algorithms: [UInt16] = [0x0403, 0x0503, 0x0603, 0x0804, 0x0805,
+                                    0x0806, 0x0807, 0x0808]
+        var algorithmBody = Self.u16(UInt16(algorithms.count * 2))
+        for algorithm in algorithms {
+            algorithmBody += Self.u16(algorithm)
+        }
+        extensions += Self.tlsExtension(0x000d, algorithmBody)
+        // ALPN
+        var alpnBody: [UInt8] = []
+        for name in configuration.alpn {
+            let encoded = Array(name.utf8)
+            guard encoded.count > 0, encoded.count < 256 else {
+                throw QUICJLSError.configuration("ALPN 名称非法")
+            }
+            alpnBody.append(UInt8(encoded.count))
+            alpnBody.append(contentsOf: encoded)
+        }
+        extensions += Self.tlsExtension(0x0010,
+                                        Self.u16(UInt16(alpnBody.count)) + alpnBody)
+        // key_share: client_shares 里只有 x25519 一项
+        var share: [UInt8] = [0x00, 0x1d]
+        share += Self.u16(UInt16(publicKey.count))
+        share.append(contentsOf: publicKey)
+        extensions += Self.tlsExtension(0x0033,
+                                        Self.u16(UInt16(share.count)) + share)
+        // psk_key_exchange_modes: psk_dhe_ke
+        extensions += Self.tlsExtension(0x002d, [0x01, 0x01])
+        // quic_transport_parameters
+        extensions += Self.tlsExtension(0x0039, [UInt8](configuration.transportParams))
+        // supported_versions: TLS 1.3
+        extensions += Self.tlsExtension(0x002b, [0x02, 0x03, 0x04])
+
+        var body: [UInt8] = [0x03, 0x03]
+        body += [UInt8](repeating: 0, count: 32)  // random 先清零，JLS 用零版本算 authData
+        body.append(UInt8(sessionID.count))
+        body += sessionID
+        body += Self.u16(2)  // cipher_suites 向量长度
+        body += Self.u16(0x1301)  // TLS_AES_128_GCM_SHA256
+        body += [0x01, 0x00]  // null compression
+        body += Self.u16(UInt16(extensions.count))
+        body += extensions
+
+        var hello: [UInt8] = [0x01]
+        hello += Self.u24(UInt32(body.count))
+        hello += body
+        let authData = Data(hello)
+
+        // JLS v3 会避开 TLS downgrade canary / HRR random 后缀。
+        var fakeRandom: Data
+        var currentSeed = seed
+        while true {
+            let nonce = SHA256.hash(data: username + authData)
+            let key = SHA256.hash(data: password + authData)
+            guard let sealed = QUICGCMSeal(Data(key), Data(nonce),
+                                           currentSeed),
+                  sealed.count == 32 else {
+                throw QUICJLSError.crypto("JLS fake random 生成失败")
+            }
+            fakeRandom = sealed
+            if !Self.hasForbiddenRandomSuffix(fakeRandom) { break }
+            currentSeed = Data(QUICRandomBytes(16))
+        }
+        hello.replaceSubrange(6..<38, with: [UInt8](fakeRandom))
+        return Data(hello)
+    }
+
+    private static func hasForbiddenRandomSuffix(_ random: Data) -> Bool {
+        guard random.count >= 8 else { return false }
+        let suffix = Data(random.suffix(8))
+        let tls12 = Data([0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01])
+        let tls11 = Data([0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x00])
+        let hrr = Data([0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c])
+        return suffix == tls12 || suffix == tls11 || suffix == hrr
+    }
+
+    private static func isIPLiteral(_ text: String) -> Bool {
+        var address = in_addr()
+        if inet_pton(AF_INET, text, &address) == 1 { return true }
+        var address6 = in6_addr()
+        return inet_pton(AF_INET6, text, &address6) == 1
+    }
+
+    private static let helloRetryRequestRandom = Data([
+        0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+        0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+        0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+        0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+    ])
+
+    private static func u16(_ value: UInt16) -> [UInt8] {
+        [UInt8(value >> 8), UInt8(value & 0xff)]
+    }
+
+    private static func u24(_ value: UInt32) -> [UInt8] {
+        [UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff),
+         UInt8(value & 0xff)]
+    }
+
+    /// RFC 8446 §7.1 的 HkdfLabel，但 label 使用调用方给的原始字节
+    /// （exporter 与握手阶段的标签规则不同）。
+    private static func exporterInfo(label: Data, context: Data,
+                                     length: Int) -> Data {
+        var info: [UInt8] = [UInt8((length >> 8) & 0xff), UInt8(length & 0xff)]
+        info.append(UInt8(label.count))
+        info.append(contentsOf: label)
+        info.append(UInt8(context.count))
+        info.append(contentsOf: context)
+        return Data(info)
+    }
+
+    private static func tlsExtension(_ type: UInt16, _ body: [UInt8]) -> [UInt8] {
+        var result = u16(type)
+        result += u16(UInt16(body.count))
+        result += body
+        return result
+    }
+}
+
+enum QUICJLSError: LocalizedError {
+    case configuration(String)
+    case protocolViolation(String)
+    case authentication(String)
+    case crypto(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .configuration(let message): return "JLS 配置错误：\(message)"
+        case .protocolViolation(let message): return "JLS 协议错误：\(message)"
+        case .authentication(let message): return "JLS 认证失败：\(message)"
+        case .crypto(let message): return "JLS 密码学错误：\(message)"
+        }
+    }
+}
+
+/// 解析 TLS 扩展块：type -> [body]，同一类型可能出现多次。
+private struct TLSReader {
+    private let bytes: [UInt8]
+    private var offset = 0
+
+    init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+    var isAtEnd: Bool { offset >= bytes.count }
+
+    mutating func u8() throws -> UInt8 {
+        guard offset < bytes.count else {
+            throw QUICJLSError.protocolViolation("握手消息越界")
+        }
+        defer { offset += 1 }
+        return bytes[offset]
+    }
+
+    mutating func u16() throws -> UInt16 {
+        guard offset + 2 <= bytes.count else {
+            throw QUICJLSError.protocolViolation("握手消息越界")
+        }
+        defer { offset += 2 }
+        return UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+    }
+
+    mutating func u24() throws -> UInt32 {
+        guard offset + 3 <= bytes.count else {
+            throw QUICJLSError.protocolViolation("握手消息越界")
+        }
+        defer { offset += 3 }
+        return UInt32(bytes[offset]) << 16
+            | UInt32(bytes[offset + 1]) << 8 | UInt32(bytes[offset + 2])
+    }
+
+    mutating func bytes(_ count: Int) throws -> [UInt8] {
+        guard count >= 0, offset + count <= bytes.count else {
+            throw QUICJLSError.protocolViolation("握手消息越界")
+        }
+        defer { offset += count }
+        return Array(bytes[offset..<(offset + count)])
+    }
+
+    mutating func remaining() throws -> [UInt8] {
+        try bytes(bytes.count - offset)
+    }
+
+    mutating func extensions() throws -> [UInt16: [[UInt8]]] {
+        let length = Int(try u16())
+        let block = try bytes(length)
+        var reader = TLSReader(block)
+        var result: [UInt16: [[UInt8]]] = [:]
+        while !reader.isAtEnd {
+            let type = try reader.u16()
+            let body = try reader.bytes(Int(try reader.u16()))
+            result[type, default: []].append(body)
+        }
+        return result
+    }
+}
