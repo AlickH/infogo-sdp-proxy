@@ -312,8 +312,10 @@ connection.rotateConnectionID()                            // 主动换一个对
 
 本机回环下 SwiftQUIC 的 1MB 吞吐约 4.3–5.7 MiB/s（与阶段 1 自检的 NewReno
 吞吐一致）；QUIC 握手/认证首次连接约 10–20ms。SNI 的设置路径由
-`SSL_set_tlsext_host_name` 保证，sing-box 不校验 SNI，因此没有做线上
-SNI 观测。
+`SSL_set_tlsext_host_name` 保证，`scripts/run-swift-quic-selftest.sh` 用
+aioquic 服务端（host=127.0.0.1、serverName=localhost）在服务端日志观测到
+`SNI localhost`，线上证明 ClientHello 真的带了配置的 SNI（与 TUIC/Hysteria2
+走同一条 SwiftQUIC TLS 路径）。
 
 ### Hysteria2
 
