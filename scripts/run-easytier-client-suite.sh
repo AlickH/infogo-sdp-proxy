@@ -23,20 +23,10 @@ fail() { echo "  FAIL  $*"; FAIL=$((FAIL+1)); }
 pass() { echo "  PASS  $*"; PASS=$((PASS+1)); }
 check() { if [ "$1" = "1" ]; then pass "$2"; else fail "$2"; fi; }
 
-core_sources() {
-  find Vendor/SpotierCore -name '*.swift'
-}
-
-echo "== 编译内核与测试工具（swiftc -O）"
-swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
-  Tools/EasyTierNetTest.swift \
-  -framework NetworkExtension -framework Network -o "$BUILD/net-test" || exit 1
-swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
-  Tools/EasyTierNATSelfTest.swift \
-  -framework NetworkExtension -framework Network -o "$BUILD/nat-test" || exit 1
-swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
-  Tools/EasyTierCoreUnitTest.swift \
-  -framework NetworkExtension -framework Network -o "$BUILD/unit-test" || exit 1
+echo "== 编译内核与测试工具"
+scripts/build-easytier-wire-tool.sh "$BUILD/net-test" Tools/EasyTierNetTest.swift || exit 1
+scripts/build-easytier-wire-tool.sh "$BUILD/nat-test" Tools/EasyTierNATSelfTest.swift || exit 1
+scripts/build-easytier-wire-tool.sh "$BUILD/unit-test" Tools/EasyTierCoreUnitTest.swift || exit 1
 
 wait_all() { for pid in "$@"; do wait "$pid"; done; }
 
@@ -71,7 +61,7 @@ run_nat() {
   fi
   python3 Tools/easytier_stun_sim.py "$mode" "$NAT_IPS" >/tmp/easytier-suite/sim-$mode.log 2>&1 &
   local pid=$!
-  sleep 0.4
+  sleep 1.0
   if ! grep -q READY /tmp/easytier-suite/sim-$mode.log 2>/dev/null; then
     fail "NAT 模拟器 $mode 未能启动"
     kill $pid 2>/dev/null; wait $pid 2>/dev/null; return
@@ -100,12 +90,12 @@ BASE=24000
 "$BUILD/net-test" node --name R --listen $BASE --ip 10.30.0.3/24 --no-punch --no-stun \
   --seconds 16 --result /tmp/easytier-suite/rl-r.json >/tmp/easytier-suite/rl-r.log 2>&1 &
 P1=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name B --listen $((BASE+1)) --peer udp://127.0.0.1:$BASE \
   --ip 10.30.0.2/24 --advertise 192.168.77.0/24 --echo --no-punch --no-stun \
   --seconds 16 --result /tmp/easytier-suite/rl-b.json >/tmp/easytier-suite/rl-b.log 2>&1 &
 P2=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name A --listen $((BASE+2)) --peer udp://127.0.0.1:$BASE \
   --ip 10.30.0.1/24 --no-punch --no-stun --probe --target 192.168.77.10 \
   --probe-source 10.30.0.1 --probe-delay 6 --probe-count 2 \
@@ -133,11 +123,11 @@ rm -f /tmp/easytier-suite/ex-*.json
 BASE=24100
 "$BUILD/net-test" node --name R --listen $BASE --ip 10.31.0.3/24 --no-punch --no-stun \
   --seconds 15 --result /tmp/easytier-suite/ex-r.json >/dev/null 2>&1 & P1=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name B --listen $((BASE+1)) --peer udp://127.0.0.1:$BASE \
   --ip 10.31.0.2/24 --exit-node --echo --no-punch --no-stun \
   --seconds 15 --result /tmp/easytier-suite/ex-b.json >/dev/null 2>&1 & P2=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name A --listen $((BASE+2)) --peer udp://127.0.0.1:$BASE \
   --ip 10.31.0.1/24 --no-punch --no-stun --exit-nodes 10.31.0.2 \
   --probe --target 203.0.113.7 --probe-source 10.31.0.1 --probe-delay 6 --probe-count 2 \
@@ -154,11 +144,11 @@ rm -f /tmp/easytier-suite/exn-*.json
 BASE=24120
 "$BUILD/net-test" node --name R --listen $BASE --ip 10.31.0.3/24 --no-punch --no-stun \
   --seconds 14 --result /tmp/easytier-suite/exn-r.json >/dev/null 2>&1 & P1=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name B --listen $((BASE+1)) --peer udp://127.0.0.1:$BASE \
   --ip 10.31.0.2/24 --echo --no-punch --no-stun \
   --seconds 14 --result /tmp/easytier-suite/exn-b.json >/dev/null 2>&1 & P2=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name A --listen $((BASE+2)) --peer udp://127.0.0.1:$BASE \
   --ip 10.31.0.1/24 --no-punch --no-stun --exit-nodes 10.31.0.2 \
   --probe --target 203.0.113.7 --probe-source 10.31.0.1 --probe-delay 6 --probe-count 2 \
@@ -177,11 +167,11 @@ rm -f /tmp/easytier-suite/ph-*.json
 BASE=24200
 "$BUILD/net-test" node --name R --listen $BASE --ip 10.32.0.3/24 --no-stun \
   --seconds 18 --result /tmp/easytier-suite/ph-r.json >/dev/null 2>&1 & RPID=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name B --listen $((BASE+1)) --peer udp://127.0.0.1:$BASE \
   --ip 10.32.0.2/24 --echo --no-stun \
   --seconds 18 --result /tmp/easytier-suite/ph-b.json >/dev/null 2>&1 & P2=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name A --listen $((BASE+2)) --peer udp://127.0.0.1:$BASE \
   --ip 10.32.0.1/24 --no-stun --probe --target 10.32.0.2 --probe-source 10.32.0.1 \
   --probe-delay 11 --probe-count 2 --seconds 18 \
@@ -256,7 +246,7 @@ BASE=24400
 "$BUILD/net-test" node --name A --listen $BASE --ip 10.34.0.1/24 --ip6 fd00::1 \
   --magic-dns --dns-zone et.net --dns-port 5300 --no-stun --no-punch \
   --seconds 16 --result /tmp/easytier-suite/dns-a.json >/dev/null 2>&1 & P1=$!
-sleep 0.4
+sleep 1.0
 "$BUILD/net-test" node --name B --listen $((BASE+1)) --peer udp://127.0.0.1:$BASE \
   --ip 10.34.0.2/24 --ip6 fd00::2 --magic-dns --dns-zone corp.net --dns-port 5301 \
   --no-stun --no-punch --seconds 16 --result /tmp/easytier-suite/dns-b.json >/dev/null 2>&1 & P2=$!

@@ -73,6 +73,8 @@ swiftc -O -swift-version 5 -parse-as-library \
     "$D/ProbeStub.swift" \
     ne/Proxy/SOCKS5Address.swift ne/Proxy/AESECB.swift ne/Proxy/Blake3.swift \
     ne/Proxy/ShadowsocksDialer.swift ne/Proxy/Shadowsocks2022.swift \
+    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/KCPTun/*.swift \
     ne/Proxy/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks2022UDPTransport.swift \
     Tools/SS2022MultiUserSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \

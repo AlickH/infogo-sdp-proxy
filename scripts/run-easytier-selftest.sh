@@ -4,9 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-swiftc -O -swift-version 5 -parse-as-library \
-  $(find Vendor/SpotierCore -name '*.swift') \
-  Tools/EasyTierSelfTest.swift \
-  -framework NetworkExtension -framework Network \
-  -o build/easytier-selftest
+scripts/build-easytier-wire-tool.sh build/easytier-selftest Tools/EasyTierSelfTest.swift
 ./build/easytier-selftest

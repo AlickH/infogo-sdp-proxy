@@ -34,6 +34,8 @@ swiftc -O -swift-version 5 -parse-as-library \
     Tools/SudokuSelfTestSupport.swift \
     ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
     ne/Proxy/SudokuEd25519.swift \
+    ne/Proxy/MieruLowEntropy.swift ne/Proxy/MieruTrafficPattern.swift \
+    ne/Proxy/MieruUDPTransport.swift \
     Tools/SudokuSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"

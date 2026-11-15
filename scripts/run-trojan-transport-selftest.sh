@@ -75,6 +75,8 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/SOCKS5Address.swift ne/Proxy/WebSocket.swift \
     ne/Proxy/Blake3.swift ne/Proxy/AESECB.swift ne/Proxy/VMessCrypto.swift \
     ne/Proxy/ShadowsocksDialer.swift ne/Proxy/Shadowsocks2022.swift \
+    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
+    ne/Proxy/KCPTun/*.swift \
     ne/Proxy/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/GRPCTransport.swift ne/Proxy/TransportLayer.swift \
     ne/Proxy/TrojanUDPFrame.swift ne/Proxy/TrojanUDPTransport.swift \
