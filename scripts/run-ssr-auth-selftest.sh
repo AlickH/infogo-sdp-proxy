@@ -84,24 +84,26 @@ done
 grep -q READY "$ECHO_LOG" || { echo "echo 服务启动失败"; cat "$ECHO_LOG"; exit 1; }
 
 run_case() {
-    local cipher="$1" protocol="$2" obfs="$3"
+    local cipher="$1" protocol="$2" obfs="$3" param="${4:-}"
     local port log
     port=$(free_port)
-    log="build/ssr/server-$protocol-$obfs-$cipher.log"
+    log="build/ssr/server-$protocol-$obfs-$cipher${param:+-user}.log"
+    local extra=()
+    if [ -n "$param" ]; then extra+=(--protocol-param "$param"); fi
     "$PY" Tools/SSRServer/ssr_server.py \
         --host 127.0.0.1 --port "$port" --password testpass \
         --method "$cipher" --protocol "$protocol" --obfs "$obfs" \
-        > "$log" 2>&1 &
+        ${extra[@]+"${extra[@]}"} > "$log" 2>&1 &
     SERVER_PID=$!
     for _ in $(seq 1 100); do
         grep -q READY "$log" 2>/dev/null && break
         sleep 0.05
     done
     grep -q READY "$log" || { echo "SSR 服务端启动失败"; cat "$log"; exit 1; }
-    echo "==> $protocol / $obfs / $cipher"
+    echo "==> $protocol / $obfs / $cipher ${param:+(user $param)}"
     for size in 64 1200 8192 65536; do
         ./build/ssr/ssr-selftest 127.0.0.1 "$port" testpass "$cipher" \
-            "$protocol" "$obfs" 127.0.0.1 "$ECHO_PORT" "$size"
+            "$protocol" "$obfs" 127.0.0.1 "$ECHO_PORT" "$size" "$param"
     done
     grep -q "CONNECT" "$log" || { echo "服务端没有建立目标连接"; cat "$log"; exit 1; }
     kill "$SERVER_PID" 2>/dev/null || true
@@ -113,5 +115,10 @@ run_case aes-256-cfb origin plain
 run_case aes-256-cfb auth_sha1_v4 plain
 run_case aes-128-cfb auth_sha1_v4 plain
 run_case aes-192-cfb auth_sha1_v4 plain
+run_case aes-256-cfb auth_aes128_md5 plain
+run_case aes-256-cfb auth_aes128_sha1 plain
+# 多用户形态：uid:password（userKey = hash(password)）。
+run_case aes-256-cfb auth_aes128_md5 plain "1000:userpass"
+run_case aes-256-cfb auth_aes128_sha1 plain "2000:userpass"
 
-echo "PASS SSR 原生客户端（origin / auth_sha1_v4）"
+echo "PASS SSR 原生客户端（origin / auth_sha1_v4 / auth_aes128_*）"

@@ -21,6 +21,7 @@ http_post / random_head / tls1.2_ticket_auth）。
 """
 
 import argparse
+import base64
 import binascii
 import hashlib
 import hmac
@@ -51,6 +52,14 @@ def evp_bytes_to_key(password: bytes, length: int) -> bytes:
         previous = hashlib.md5(previous + password).digest()
         out += previous
     return out[:length]
+
+
+def aes128_cbc_block(key: bytes, data: bytes, encrypt: bool,
+                     iv: bytes = b"\x00" * 16) -> bytes:
+    """AES-128-CBC 单块（无 padding），auth_aes128 的 16 字节头部加解密。"""
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    ctx = cipher.encryptor() if encrypt else cipher.decryptor()
+    return ctx.update(data) + ctx.finalize()
 
 
 class StreamCipher:
@@ -210,11 +219,173 @@ class AuthSHA1V4Protocol:
         self.recv_iv = iv
 
 
-def pick_protocol(name: str, key: bytes):
+import math
+
+
+def trapezoid_random_float(d: float) -> float:
+    if d == 0:
+        return random.random()
+    s = random.random()
+    a = 1 - d
+    return (math.sqrt(a * a + 4 * d * s) - a) / (2 * d)
+
+
+def trapezoid_random_int(max_val: int, d: float) -> int:
+    if max_val <= 0:
+        return 0
+    return min(max_val - 1, int(trapezoid_random_float(d) * max_val))
+
+
+def aes128_rnd_data_len(buf_size: int, full_size: int) -> int:
+    """auth_aes128 的填充策略（与上游 rnd_data_len 同构）。"""
+    if full_size >= 32 * 1024 - 9:
+        return 0
+    rev_len = 1460 - buf_size - 9
+    if rev_len == 0:
+        return 0
+    if rev_len < 0:
+        if rev_len > -1460:
+            return trapezoid_random_int(rev_len + 1460, -0.3)
+        return random.randint(0, 31)
+    if buf_size > 900:
+        return random.randint(0, rev_len - 1) if rev_len > 1 else 0
+    return trapezoid_random_int(rev_len, -0.3)
+
+
+def aes128_random_field(length: int) -> bytes:
+    data = os.urandom(length)
+    if length < 128:
+        return bytes([length + 1]) + data
+    return b"\xff" + struct.pack("<H", length + 3) + data
+
+
+class AuthAES128Protocol:
+    """auth_aes128_md5 / auth_aes128_sha1 的服务端方向。"""
+
+    unit_len = 8100
+
+    def __init__(self, key: bytes, hash_name: str, param: str = ""):
+        self.key = key
+        if hash_name == "md5":
+            self.salt = b"auth_aes128_md5"
+            self.hashfunc = hashlib.md5
+        else:
+            self.salt = b"auth_aes128_sha1"
+            self.hashfunc = hashlib.sha1
+        self.users = {}
+        if param and ":" in param:
+            uid_text, password = param.split(":", 1)
+            try:
+                self.users[struct.pack("<I", int(uid_text))] = password
+            except ValueError:
+                pass
+        self.recv_buf = b""
+        self.has_recv_header = False
+        self.user_key = key
+        self.recv_id = 1
+        self.pack_id = 1
+        self.recv_iv = b""
+
+    def set_recv_iv(self, iv: bytes) -> None:
+        self.recv_iv = iv
+
+    def mac_key(self) -> bytes:
+        return self.recv_iv + self.key
+
+    def client_to_server(self, data: bytes) -> bytes:
+        self.recv_buf += data
+        out = b""
+        if not self.has_recv_header:
+            buf = self.recv_buf
+            if len(buf) < 7:
+                return b""
+            mac_key = self.mac_key()
+            check = hmac.new(mac_key, buf[:1], self.hashfunc).digest()[:6]
+            if check != buf[1:7]:
+                raise ValueError("auth_aes128 check_head hmac mismatch")
+            if len(buf) < 31:
+                return b""
+            if hmac.new(mac_key, buf[7:27],
+                        self.hashfunc).digest()[:4] != buf[27:31]:
+                raise ValueError("auth_aes128 auth hmac mismatch")
+            uid = buf[7:11]
+            if uid in self.users:
+                self.user_key = self.hashfunc(
+                    self.users[uid].encode()).digest()
+            elif self.users:
+                raise ValueError("auth_aes128 unknown uid")
+            else:
+                self.user_key = self.key
+            header_key = evp_bytes_to_key(
+                base64.b64encode(self.user_key) + self.salt, 16)
+            head = aes128_cbc_block(header_key, buf[11:27], encrypt=False)
+            length, rnd_len = struct.unpack("<HH", head[12:16])
+            if len(buf) < length:
+                return b""
+            if hmac.new(self.user_key, buf[:length - 4],
+                        self.hashfunc).digest()[:4] != buf[length - 4:length]:
+                raise ValueError("auth_aes128 checksum mismatch")
+            out += buf[31 + rnd_len:length - 4]
+            self.recv_buf = buf[length:]
+            self.has_recv_header = True
+
+        buf = self.recv_buf
+        while len(buf) > 4:
+            if len(buf) < 4:
+                break
+            mac_key = self.user_key + struct.pack("<I", self.recv_id)
+            if hmac.new(mac_key, buf[:2],
+                        self.hashfunc).digest()[:2] != buf[2:4]:
+                raise ValueError("auth_aes128 data mac mismatch")
+            length = struct.unpack("<H", buf[:2])[0]
+            if length >= 8192 or length < 7:
+                raise ValueError("auth_aes128 data length invalid")
+            if len(buf) < length:
+                break
+            if hmac.new(mac_key, buf[:length - 4],
+                        self.hashfunc).digest()[:4] != buf[length - 4:length]:
+                raise ValueError("auth_aes128 data checksum mismatch")
+            self.recv_id = (self.recv_id + 1) & 0xFFFFFFFF
+            head = buf[4]
+            pos = head + 4 if head < 255 else struct.unpack(
+                "<H", buf[5:7])[0] + 4
+            out += buf[pos:length - 4]
+            buf = buf[length:]
+        self.recv_buf = buf
+        return out
+
+    def server_to_client(self, data: bytes) -> bytes:
+        out = b""
+        full_size = len(data)
+        while len(data) > self.unit_len:
+            out += self.pack_data(data[:self.unit_len], full_size)
+            data = data[self.unit_len:]
+        if data:
+            out += self.pack_data(data, full_size)
+        return out
+
+    def pack_data(self, payload: bytes, full_size: int) -> bytes:
+        rnd_len = aes128_rnd_data_len(len(payload), full_size)
+        body = aes128_random_field(rnd_len) + payload
+        data_len = len(body) + 8
+        mac_key = self.user_key + struct.pack("<I", self.pack_id)
+        mac = hmac.new(mac_key, struct.pack("<H", data_len),
+                       self.hashfunc).digest()[:2]
+        frame = struct.pack("<H", data_len) + mac + body
+        frame += hmac.new(mac_key, frame, self.hashfunc).digest()[:4]
+        self.pack_id = (self.pack_id + 1) & 0xFFFFFFFF
+        return frame
+
+
+def pick_protocol(name: str, key: bytes, param: str = ""):
     if name in ("origin", ""):
         return OriginProtocol(key)
     if name == "auth_sha1_v4":
         return AuthSHA1V4Protocol(key)
+    if name == "auth_aes128_md5":
+        return AuthAES128Protocol(key, "md5", param)
+    if name == "auth_aes128_sha1":
+        return AuthAES128Protocol(key, "sha1", param)
     raise ValueError("不支持的 protocol: %s" % name)
 
 
@@ -249,7 +420,8 @@ class Session(threading.Thread):
         self.peer = peer
         self.options = options
         self.key = evp_bytes_to_key(options.password.encode(), options.key_length)
-        self.protocol = pick_protocol(options.protocol, self.key)
+        self.protocol = pick_protocol(options.protocol, self.key,
+                                      options.protocol_param)
         self.obfs = pick_obfs(options.obfs, options.host, options.port,
                               self.key, options.obfs_param)
 

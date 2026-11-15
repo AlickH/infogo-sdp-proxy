@@ -180,7 +180,11 @@ struct SSRAuthIdentity {
 /// EVP_BytesToKey（MD5，无 salt，一次迭代），和 OpenSSL 一致。
 enum SSRKey {
     static func derive(password: String, length: Int) -> Data {
-        let pw = Data(password.utf8)
+        derive(password: Data(password.utf8), length: length)
+    }
+
+    static func derive(password: Data, length: Int) -> Data {
+        let pw = password
         var out = Data()
         var previous = Data()
         while out.count < length {
@@ -199,21 +203,32 @@ enum SSRKey {
 enum SSRProtocolKind {
     case origin
     case authSHA1V4
+    case authAES128MD5
+    case authAES128SHA1
 
     static func named(_ name: String) -> SSRProtocolKind? {
         switch name {
         case "", "origin": return .origin
         case "auth_sha1_v4": return .authSHA1V4
+        case "auth_aes128_md5": return .authAES128MD5
+        case "auth_aes128_sha1": return .authAES128SHA1
         default: return nil
         }
     }
 
-    func make(key: Data, iv: Data, auth: SSRAuthIdentity) -> SSRProtocolClient {
+    func make(key: Data, iv: Data, auth: SSRAuthIdentity,
+              param: String) -> SSRProtocolClient {
         switch self {
         case .origin:
             return SSROriginProtocol()
         case .authSHA1V4:
             return SSRAuthSHA1V4(key: key, iv: iv, auth: auth)
+        case .authAES128MD5:
+            return SSRAuthAES128(key: key, iv: iv, auth: auth, param: param,
+                                 hash: .md5)
+        case .authAES128SHA1:
+            return SSRAuthAES128(key: key, iv: iv, auth: auth, param: param,
+                                 hash: .sha1)
         }
     }
 }
@@ -367,10 +382,266 @@ final class SSRAuthSHA1V4: SSRProtocolClient {
     }
 }
 
+/// auth_aes128_md5 / auth_aes128_sha1 用到的哈希（帧 MAC 与用户密钥）。
+enum SSRHash {
+    case md5
+    case sha1
+
+    var salt: Data {
+        switch self {
+        case .md5: return Data("auth_aes128_md5".utf8)
+        case .sha1: return Data("auth_aes128_sha1".utf8)
+        }
+    }
+
+    func digest(_ data: Data) -> Data {
+        switch self {
+        case .md5: return Data(Insecure.MD5.hash(data: data))
+        case .sha1: return Data(Insecure.SHA1.hash(data: data))
+        }
+    }
+
+    func hmac(_ key: Data, _ data: Data) -> Data {
+        switch self {
+        case .md5:
+            return Data(HMAC<Insecure.MD5>.authenticationCode(
+                for: data, using: SymmetricKey(data: key)))
+        case .sha1:
+            return Data(HMAC<Insecure.SHA1>.authenticationCode(
+                for: data, using: SymmetricKey(data: key)))
+        }
+    }
+}
+
+/// AES-128-CBC 单块（无 padding），auth_aes128 的 16 字节头部加密。
+enum SSRAES128CBC {
+    static func process(_ data: Data, key: Data, iv: Data = Data(count: 16),
+                        encrypt: Bool) -> Data? {
+        guard key.count == 16, iv.count == 16, data.count % 16 == 0 else {
+            return nil
+        }
+        let operation = encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt)
+        var reference: CCCryptorRef?
+        let status = key.withUnsafeBytes { keyBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreateWithMode(operation, CCMode(kCCModeCBC),
+                                        CCAlgorithm(kCCAlgorithmAES),
+                                        CCPadding(ccNoPadding),
+                                        ivBytes.baseAddress, keyBytes.baseAddress,
+                                        key.count, nil, 0, 0, 0, &reference)
+            }
+        }
+        guard status == kCCSuccess, let reference else { return nil }
+        defer { CCCryptorRelease(reference) }
+        var out = Data(count: data.count)
+        let capacity = out.count
+        var moved = 0
+        let result = out.withUnsafeMutableBytes { outBytes in
+            data.withUnsafeBytes { inBytes in
+                CCCryptorUpdate(reference, inBytes.baseAddress, data.count,
+                                outBytes.baseAddress, capacity, &moved)
+            }
+        }
+        guard result == kCCSuccess, moved == data.count else { return nil }
+        return out
+    }
+}
+
+/// auth_aes128_md5 / auth_aes128_sha1。
+///
+/// 首帧：
+///     7B  check_head = rand(1) + HMAC(macKey, rand)[:6]
+///     4B  uid
+///     16B AES-128-CBC(16B 头)       头 = timestamp + clientID + connectionID
+///                                     + LE16(帧长) + LE16(随机长度)
+///     4B  HMAC(macKey, uid+密文)[:4]
+///     随机长度字节
+///     首段明文（含目标地址）
+///     4B  HMAC(userKey, 前面全部)[:4]
+///
+/// 数据帧：
+///     LE16 帧长 | 2B HMAC(userKey+LE32(packID), 帧长)[:2]
+///     | 随机长度字段 | 数据 | 4B HMAC(userKey+LE32(packID), 帧[:-4])[:4]
+///
+/// protocol-param 形如 "uid:password" 时进入多用户模式：uid 是 LE32，
+/// userKey = hash(password)；否则 uid 随机、userKey = 流加密密钥
+/// （与上游单用户服务端一致）。
+final class SSRAuthAES128: SSRProtocolClient {
+    private static let unitLength = 8100
+    private static let tcpMSS = 1460
+    private static let bufferSize = 32 * 1024 - 9
+
+    private let key: Data
+    private let iv: Data
+    private let auth: SSRAuthIdentity
+    private let hash: SSRHash
+    private let userKey: Data
+    private let uid: Data
+    private let headerKey: Data
+    private var packID: UInt32 = 1
+    private var recvID: UInt32 = 1
+    private var buffer = Data()
+    private var sentHeader = false
+
+    init(key: Data, iv: Data, auth: SSRAuthIdentity, param: String,
+         hash: SSRHash) {
+        self.key = key
+        self.iv = iv
+        self.auth = auth
+        self.hash = hash
+        var userKey = key
+        var uid = Data((0..<4).map { _ in UInt8.random(in: 0...255) })
+        let parts = param.split(separator: ":", maxSplits: 1)
+        if parts.count == 2, let numeric = UInt32(parts[0]) {
+            uid = SSRWire.le32(numeric)
+            userKey = hash.digest(Data(parts[1].utf8))
+        }
+        self.userKey = userKey
+        self.uid = uid
+        // 上游用 base64(user_key) 的 **ASCII 字符** 拼 salt 再走 EVP_BytesToKey，
+        // 不是把 base64 解码回原始字节。
+        let password = Data(userKey.base64EncodedString().utf8) + hash.salt
+        self.headerKey = SSRKey.derive(password: password, length: 16)
+    }
+
+    func preEncrypt(_ data: Data) -> Data {
+        var out = Data()
+        var rest = data
+        if !sentHeader {
+            let headSize = SSRWire.headSize(rest, defaultValue: 30)
+            let dataLength = min(rest.count, headSize + Int.random(in: 0...31))
+            out.append(packAuthData(Data(rest.prefix(dataLength))))
+            rest = Data(rest.dropFirst(dataLength))
+            sentHeader = true
+        }
+        let fullSize = data.count
+        while rest.count > Self.unitLength {
+            out.append(packData(Data(rest.prefix(Self.unitLength)),
+                                fullSize: fullSize))
+            rest = Data(rest.dropFirst(Self.unitLength))
+        }
+        if !rest.isEmpty {
+            out.append(packData(rest, fullSize: fullSize))
+        }
+        return out
+    }
+
+    func postDecrypt(_ data: Data) throws -> Data {
+        buffer.append(data)
+        var out = Data()
+        var pos = buffer.startIndex
+        let end = buffer.endIndex
+        while end - pos > 4 {
+            let length = Int(SSRWire.le16(buffer, pos))
+            if length >= 8192 || length < 7 {
+                throw SSRProtocolError.invalidLength(length)
+            }
+            if end - pos < length { break }
+            let macKey = userKey + SSRWire.le32(recvID)
+            let mac = hash.hmac(macKey, Data(buffer[pos..<(pos + 2)]))
+            if Data(buffer[(pos + 2)..<(pos + 4)]) != mac.prefix(2) {
+                throw SSRProtocolError.crcMismatch
+            }
+            let bodyEnd = pos + length - 4
+            let tag = hash.hmac(macKey, Data(buffer[pos..<bodyEnd]))
+            if Data(buffer[bodyEnd..<(pos + length)]) != tag.prefix(4) {
+                throw SSRProtocolError.checksumMismatch
+            }
+            recvID &+= 1
+            let head = Int(buffer[pos + 4])
+            let payloadStart = head < 255 ? head + 4
+                : Int(SSRWire.le16(buffer, pos + 5)) + 4
+            if payloadStart > length - 4 { throw SSRProtocolError.invalidLength(length) }
+            out.append(contentsOf: buffer[(pos + payloadStart)..<bodyEnd])
+            pos += length
+        }
+        if pos > buffer.startIndex { buffer = Data(buffer[pos...]) }
+        return out
+    }
+
+    // MARK: 帧编码
+
+    private func packData(_ payload: Data, fullSize: Int) -> Data {
+        let paddingLength = randomPaddingLength(payloadSize: payload.count,
+                                                fullSize: fullSize)
+        let padding = SSRWire.randomFieldBytesLE(paddingLength)
+        var frame = Data()
+        let dataLength = padding.count + payload.count + 8
+        let lengthBytes = SSRWire.le16(UInt16(dataLength))
+        let macKey = userKey + SSRWire.le32(packID)
+        let mac = hash.hmac(macKey, lengthBytes)
+        frame.append(lengthBytes)
+        frame.append(contentsOf: mac.prefix(2))
+        frame.append(padding)
+        frame.append(payload)
+        frame.append(contentsOf: hash.hmac(macKey, frame).prefix(4))
+        packID &+= 1
+        return frame
+    }
+
+    private func packAuthData(_ first: Data) -> Data {
+        let paddingLength = Int.random(in: 0..<(first.count > 400 ? 512 : 1024))
+        let dataLength = 35 + first.count + paddingLength
+        let macKey = iv + key
+        let time = UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970))
+        var header = Data()
+        header.append(SSRWire.le32(time))
+        header.append(auth.clientID)
+        header.append(SSRWire.le32(auth.connectionID))
+        header.append(SSRWire.le16(UInt16(dataLength)))
+        header.append(SSRWire.le16(UInt16(paddingLength)))
+        guard let encrypted = SSRAES128CBC.process(header, key: headerKey,
+                                                   encrypt: true) else {
+            // 16 字节定长块不会走到这里；真发生说明密钥配置非法。
+            return Data()
+        }
+        var authBlock = uid
+        authBlock.append(encrypted)
+        authBlock.append(contentsOf: hash.hmac(macKey, authBlock).prefix(4))
+
+        let randomByte = Data([UInt8.random(in: 0...255)])
+        var frame = randomByte
+        frame.append(contentsOf: hash.hmac(macKey, randomByte).prefix(6))
+        frame.append(authBlock)
+        frame.append(Data((0..<paddingLength).map { _ in UInt8.random(in: 0...255) }))
+        frame.append(first)
+        frame.append(contentsOf: hash.hmac(userKey, frame).prefix(4))
+        return frame
+    }
+
+    /// 与上游 rnd_data_len 相同的「让帧接近 TCP MSS」的填充策略。
+    private func randomPaddingLength(payloadSize: Int, fullSize: Int) -> Int {
+        if fullSize >= Self.bufferSize { return 0 }
+        let remaining = Self.tcpMSS - payloadSize - 9
+        if remaining == 0 { return 0 }
+        if remaining < 0 {
+            if remaining > -Self.tcpMSS {
+                return trapezoidRandomInt(remaining + Self.tcpMSS, d: -0.3)
+            }
+            return Int.random(in: 0..<32)
+        }
+        if payloadSize > 900 { return Int.random(in: 0..<remaining) }
+        return trapezoidRandomInt(remaining, d: -0.3)
+    }
+
+    private func trapezoidRandomInt(_ maxValue: Int, d: Double) -> Int {
+        guard maxValue > 0 else { return 0 }
+        if d == 0 { return Int(Double.random(in: 0..<1) * Double(maxValue)) }
+        let s = Double.random(in: 0..<1)
+        let a = 1 - d
+        let value = (sqrt(a * a + 4 * d * s) - a) / (2 * d)
+        return min(maxValue - 1, max(0, Int(value * Double(maxValue))))
+    }
+}
+
 /// SSR 协议层的公共字节工具。
 enum SSRWire {
     static func be16(_ value: UInt16) -> Data {
         Data([UInt8(value >> 8), UInt8(value & 0xFF)])
+    }
+
+    static func le16(_ value: UInt16) -> Data {
+        Data([UInt8(value & 0xFF), UInt8(value >> 8)])
     }
 
     static func le32(_ value: UInt32) -> Data {
@@ -381,6 +652,11 @@ enum SSRWire {
     static func be16(_ data: Data, _ offset: Int) -> UInt16 {
         guard offset + 1 < data.count else { return 0 }
         return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+    }
+
+    static func le16(_ data: Data, _ offset: Int) -> UInt16 {
+        guard offset + 1 < data.count else { return 0 }
+        return UInt16(data[offset]) | UInt16(data[offset + 1]) << 8
     }
 
     static func le32(_ data: Data, _ offset: Int) -> UInt32 {
@@ -422,6 +698,20 @@ enum SSRWire {
     /// 随机长度字段本身（前缀 + 随机字节），长度由 size 规则选取。
     static func randomField(_ size: Int) -> Data {
         randomFieldBytes(randomFieldLength(size))
+    }
+
+    /// auth_aes128 的长随机字段用 **LE16**（auth_sha1_v4 是 BE16）。
+    static func randomFieldBytesLE(_ length: Int) -> Data {
+        let padding = Data((0..<length).map { _ in UInt8.random(in: 0...255) })
+        if length < 128 {
+            var out = Data([UInt8(length + 1)])
+            out.append(padding)
+            return out
+        }
+        var out = Data([0xFF])
+        out.append(le16(UInt16(length + 3)))
+        out.append(padding)
+        return out
     }
 
     /// 指定随机字节数的长度字段（auth 头要先算总长再生成，必须复用同一个数）。
@@ -590,7 +880,8 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         }
         self.encryptor = encryptor
         self.protocolLayer = config.protocolKind.make(key: key, iv: writeIV,
-                                                      auth: config.auth)
+                                                      auth: config.auth,
+                                                      param: config.protocolParam)
         self.obfs = config.obfsKind.make(param: config.obfsParam,
                                          host: config.obfsHost,
                                          port: config.obfsPort,

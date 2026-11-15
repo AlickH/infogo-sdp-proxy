@@ -2,7 +2,7 @@
 //
 // 用法：
 //   ssr-selftest <server> <port> <password> <cipher> <protocol> <obfs> \
-//                <targetHost> <targetPort> <totalBytes>
+//                <targetHost> <targetPort> <totalBytes> [protocolParam]
 //
 // 编译真实的 ne/Proxy/SSRDialer.swift + ProxyStream/ProxyTransport，
 // 通过 SSR 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
@@ -43,14 +43,19 @@ guard args.count >= 10 else {
     exit(1)
 }
 
-let base: [String: String] = [
-    "server": args[1],
-    "port": args[2],
-    "password": args[3],
-    "cipher": args[4],
-    "protocol": args[5],
-    "obfs": args[6],
-]
+let protocolParam = (args.count > 10 && !args[10].isEmpty) ? args[10] : nil
+let base: [String: String] = {
+    var dict: [String: String] = [
+        "server": args[1],
+        "port": args[2],
+        "password": args[3],
+        "cipher": args[4],
+        "protocol": args[5],
+        "obfs": args[6],
+    ]
+    if let protocolParam { dict["protocol-param"] = protocolParam }
+    return dict
+}()
 guard SSRDialer.supports(config: base) else {
     print("FAIL SSRDialer.supports == false")
     exit(2)
