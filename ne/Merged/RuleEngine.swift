@@ -164,7 +164,7 @@ final class RuleEngine {
     /// 规则按书写顺序生效，首条命中即决定出站。`MATCH` 是兜底。
     static func build(ruleLines: [String],
                       engines: [TunnelEngine],
-                      providers: [String: String] = [:],
+                      providers: [String: RuleProvider] = [:],
                       resolvePolicy: (String) -> Outbound?) -> RuleEngine? {
         var rules: [RoutingRule] = []
         var finalRule: RoutingRule?
@@ -187,7 +187,9 @@ final class RuleEngine {
 
             // 规则集：把外部列表展开成普通规则，策略取引用处写的那一个
             if r.kind == .ruleSet {
-                let entries = RuleSetLoader.cached(source: providers[r.value] ?? r.value)
+                let p = providers[r.value]
+                let entries = RuleSetLoader.cached(source: p?.url ?? r.value,
+                                                   behavior: p?.behavior ?? "classical")
                 if entries.isEmpty {
                     Diag.log("rule", "规则集「\(r.value)」为空或加载失败: \(line)")
                     continue
@@ -271,9 +273,10 @@ final class RuleEngine {
 
     /// 取规则集内容。VALUE 是 URL 就直接用，是名称就查 rule-providers。
     private static func ruleSetEntries(for value: String,
-                                       providers: [String: String]) -> [String] {
-        let source = providers[value] ?? value
-        return RuleSetLoader.load(source: source)
+                                       providers: [String: RuleProvider]) -> [String] {
+        let p = providers[value]
+        let source = p?.url ?? value
+        return RuleSetLoader.load(source: source, behavior: p?.behavior ?? "classical")
     }
 
     // MARK: - 从配置构建

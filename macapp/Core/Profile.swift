@@ -19,12 +19,20 @@ import Foundation
 ///
 /// 规则与代理都只是数据——不存在「引擎路由」这种从配置推导出来的
 /// 隐式概念。要哪些网段走哪条隧道，就在 rules 里写出来。
+/// 规则集声明。`behavior` 决定 payload 是 `TYPE,VALUE`（classical）
+/// 还是裸域名（domain）/裸 CIDR（ipcidr），不保留它就无法解析后两种。
+struct RuleProvider: Equatable {
+    var url: String
+    var behavior: String = "classical"
+    var interval: Int = 86400
+}
+
 struct Profile: Equatable {
     var proxies: [Proxy] = []
     var proxyGroups: [ProxyGroup] = []
     /// Clash 的 rule-providers 声明：名称 → 来源。
     /// Surge 风格直接写在规则里的 `RULE-SET,URL,策略` 不需要这一项。
-    var ruleProviders: [String: String] = [:]
+    var ruleProviders: [String: RuleProvider] = [:]
     /// Clash 的 proxy-providers 声明：名称 → 订阅源。
     ///
     /// 用途是「把一组节点从远端订阅展开成 proxies」。组里写

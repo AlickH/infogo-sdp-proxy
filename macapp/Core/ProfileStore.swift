@@ -178,9 +178,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             }
 
             var refreshedSets = 0
-            for (_, url) in ruleSets.sorted(by: { $0.key < $1.key })
-            where RuleSetLoader.isStale(source: url) {
-                _ = RuleSetLoader.load(source: url)
+            for (_, p) in ruleSets.sorted(by: { $0.key < $1.key })
+            where RuleSetLoader.isStale(source: p.url) {
+                _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
                 refreshedSets += 1
             }
 

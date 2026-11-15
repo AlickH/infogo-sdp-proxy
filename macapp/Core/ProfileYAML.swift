@@ -117,8 +117,16 @@ enum ProfileYAML {
                         if providerFieldIndent == nil || fieldIndent < providerFieldIndent! {
                             providerFieldIndent = fieldIndent
                         }
-                        if key == "url", fieldIndent == providerFieldIndent {
-                            profile.ruleProviders[providerName] = unquote(rest)
+                        if fieldIndent == providerFieldIndent {
+                            var p = profile.ruleProviders[providerName]
+                                ?? RuleProvider(url: "")
+                            switch key {
+                            case "url": p.url = unquote(rest)
+                            case "behavior": p.behavior = unquote(rest)
+                            case "interval": p.interval = Int(unquote(rest)) ?? p.interval
+                            default: break
+                            }
+                            profile.ruleProviders[providerName] = p
                         }
                     }
                 }
@@ -432,10 +440,12 @@ enum ProfileYAML {
         if !profile.ruleProviders.isEmpty {
             out.append("rule-providers:")
             for name in profile.ruleProviders.keys.sorted() {
-                guard let url = profile.ruleProviders[name] else { continue }
+                guard let p = profile.ruleProviders[name] else { continue }
                 out.append("  \(name):")
                 out.append("    type: http")
-                out.append("    url: \"\(url)\"")
+                out.append("    behavior: \(p.behavior)")
+                out.append("    url: \"\(p.url)\"")
+                out.append("    interval: \(p.interval)")
             }
         }
         if !profile.proxyProviders.isEmpty {

@@ -60,7 +60,7 @@ enum RuleSetLoader {
     nonisolated(unsafe) private static var parseCache: [String: (mtime: Date, rules: [String])] = [:]
     private static let cacheLock = NSLock()
 
-    static func cached(source: String) -> [String] {
+    static func cached(source: String, behavior: String = "classical") -> [String] {
         guard let file = cacheFile(for: source) else { return [] }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
               let mtime = attrs[.modificationDate] as? Date else { return [] }
@@ -73,7 +73,7 @@ enum RuleSetLoader {
         cacheLock.unlock()
 
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
-        let rules = parse(text)
+        let rules = parse(text, behavior: behavior)
 
         cacheLock.lock()
         parseCache[source] = (mtime, rules)
@@ -91,13 +91,13 @@ enum RuleSetLoader {
         return Date().timeIntervalSince(modified) >= RuleSet.cacheTTL
     }
 
-    static func load(source: String) -> [String] {
+    static func load(source: String, behavior: String = "classical") -> [String] {
         if let file = cacheFile(for: source),
            let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
            let modified = attrs[.modificationDate] as? Date {
             let fresh = Date().timeIntervalSince(modified) < RuleSet.cacheTTL
             if fresh, let text = try? String(contentsOf: file, encoding: .utf8) {
-                return parse(text)
+                return parse(text, behavior: behavior)
             }
         }
 
@@ -106,14 +106,14 @@ enum RuleSetLoader {
             if let file = cacheFile(for: source) {
                 try? text.write(to: file, atomically: true, encoding: .utf8)
             }
-            return parse(text)
+            return parse(text, behavior: behavior)
         }
 
         // 下载失败 → 用旧缓存（即使过期）
         if let file = cacheFile(for: source),
            let text = try? String(contentsOf: file, encoding: .utf8) {
             NSLog("[ruleset] %@", "下载失败，使用过期缓存：\(source)")
-            return parse(text)
+            return parse(text, behavior: behavior)
         }
         NSLog("[ruleset] %@", "无法加载且无缓存：\(source)")
         return []
@@ -140,7 +140,7 @@ enum RuleSetLoader {
     /// 解析规则集文本。同时接受两种格式：
     /// - Surge `.list`：纯文本，每行 `TYPE,VALUE`
     /// - Clash YAML：`payload:` 下的列表项
-    static func parse(_ text: String) -> [String] {
+    static func parse(_ text: String, behavior: String = "classical") -> [String] {
         var out: [String] = []
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
             var line = raw.trimmingCharacters(in: .whitespaces)
@@ -162,8 +162,21 @@ enum RuleSetLoader {
             // Clash 的 payload: 头
             if line.hasPrefix("payload:") { continue }
 
-            // Surge 的 DOMAIN-SET 里是裸域名，没有类型前缀；这种格式由
-            // 调用方按 RULE-SET 的上下文处理，这里只接受带类型前缀的行。
+            // domain/ipcidr 行为是裸值（Clash payload），没有类型前缀。
+            let mode = behavior.lowercased()
+            if mode == "domain" {
+                var v = line
+                if v.hasPrefix("+.") { v = String(v.dropFirst(2)) }
+                if v.isEmpty { continue }
+                out.append("DOMAIN-SUFFIX,\(v)")
+                continue
+            }
+            if mode == "ipcidr" {
+                if line.isEmpty { continue }
+                out.append(line.contains(":") ? "IP-CIDR6,\(line)" : "IP-CIDR,\(line)")
+                continue
+            }
+
             let parts = line.split(separator: ",", omittingEmptySubsequences: false)
             guard parts.count >= 2 else { continue }
             let type = parts[0].trimmingCharacters(in: .whitespaces).uppercased()
