@@ -174,14 +174,9 @@ struct SDPAuthSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             if hasNode {
-                Text("SDP 已登录").font(.headline)
-                Text(app.engine.cfg.serverName)
-                    .font(.caption).foregroundStyle(.secondary)
-                if app.engine.token?.isEmpty == false {
-                    Text("认证已完成").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text("尚未完成认证，点「重新登录」扫码").font(.caption)
-                }
+                // 直接复用 SDP 页的登录完成界面（状态/账号/会话/可用资源）
+                SDPPane(model: app)
+                    .frame(width: 460)
             } else if app.engine.token != nil && app.state != "scanning" {
                 Text("已登录 SDP").font(.headline)
                 Text(app.engine.cfg.serverName).font(.caption).foregroundStyle(.secondary)
