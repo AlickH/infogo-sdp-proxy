@@ -18,6 +18,8 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let alpn: String
     private let username: String
     private let password: String
+    /// 空闲 keep-alive（PING）间隔，毫秒；0 关闭。
+    private let keepAliveMillis: UInt64
     private let configError: String?
 
     private let lock = NSLock()
@@ -38,6 +40,8 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let sni = (config["sni"] ?? config["servername"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         let alpn = (config["alpn"] ?? "").trimmingCharacters(in: .whitespaces)
+        let keepAlive = UInt64((config["keep-alive-interval"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 0
 
         var error: String?
         if server.isEmpty {
@@ -54,6 +58,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         self.alpn = alpn
         self.username = username
         self.password = password
+        self.keepAliveMillis = keepAlive
         self.configError = error
     }
 
@@ -183,6 +188,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let fresh = ShadowQuicConnection(host: server, port: port,
                                          sni: sni, alpn: alpn,
                                          username: username, password: password)
+        if keepAliveMillis > 0 {
+            fresh.setKeepAliveInterval(keepAliveMillis)
+        }
         connection = fresh
         return fresh
     }

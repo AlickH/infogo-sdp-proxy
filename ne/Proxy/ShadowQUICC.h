@@ -73,6 +73,9 @@ typedef void (^SQCReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// 服务端发起的单向流（每条 UDP 目标一条）。在内部队列上执行。
 - (void)setUniStreamHandler:(void (^ _Nullable)(ShadowQuicStream *stream))handler;
 
+/// 空闲 keep-alive 间隔（毫秒）；0 关闭。QUIC PING 由 ngtcp2 定时发送。
+- (void)setKeepAliveInterval:(uint64_t)milliseconds;
+
 /// 是否还能开新流（握手完成、连接未失效）。
 @property (nonatomic, readonly) BOOL usable;
 

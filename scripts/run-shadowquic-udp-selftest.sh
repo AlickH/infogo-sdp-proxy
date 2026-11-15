@@ -32,6 +32,7 @@ PY
 QUIC_PORT="$(free_udp_port)"
 UDP_ECHO_PORT="$(free_udp_port)"
 TCP_ECHO_PORT="$(free_tcp_port)"
+RELAY_PORT="$(free_udp_port)"
 
 echo "==> 编译 ShadowQuic 服务端与 ObjC 客户端"
 (cd Tools/ShadowQUICServer && go build -o "$D/server" .)
@@ -57,23 +58,89 @@ swiftc -O -swift-version 5 -parse-as-library \
     -udp-echo "127.0.0.1:$UDP_ECHO_PORT" -user alice -pass s3cret \
     > "$D/server.log" 2>&1 &
 SERVER_PID=$!
-cleanup() { [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true; }
+
+# UDP 中继：统计客户端在空闲窗口内发出的 QUIC 数据报（明文不可见，但
+# keep-alive PING 会以周期性 UDP 包出现）。
+RELAY_LOG="$D/relay.log"
+rm -f "$RELAY_LOG"
+cat > "$D/relay.py" <<'RELAY_PY'
+import select, socket, sys, time
+listen = int(sys.argv[1])
+target = ("127.0.0.1", int(sys.argv[2]))
+log = open(sys.argv[3], "a", buffering=1)
+cs = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+cs.bind(("127.0.0.1", listen))
+ss = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+ss.bind(("127.0.0.1", 0))
+client = None
+print("ready", flush=True)
+while True:
+    r, _, _ = select.select([cs, ss], [], [], 1.0)
+    if cs in r:
+        data, addr = cs.recvfrom(65535)
+        client = addr
+        ss.sendto(data, target)
+        log.write("%.6f client %d\n" % (time.time(), len(data)))
+    if ss in r:
+        data, _ = ss.recvfrom(65535)
+        if client:
+            cs.sendto(data, client)
+            log.write("%.6f server %d\n" % (time.time(), len(data)))
+RELAY_PY
+python3 "$D/relay.py" "$RELAY_PORT" "$QUIC_PORT" "$RELAY_LOG" > "$D/relay.out" 2>&1 &
+RELAY_PID=$!
+cleanup() {
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+    [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null || true
+}
 trap cleanup EXIT
 for _ in $(seq 1 200); do
     grep -q READY "$D/server.log" 2>/dev/null && break
     sleep 0.05
 done
 grep -q READY "$D/server.log" || { echo "服务端启动失败" >&2; cat "$D/server.log" >&2; exit 1; }
+for _ in $(seq 1 100); do
+    grep -q ready "$D/relay.out" 2>/dev/null && break
+    sleep 0.05
+done
+grep -q ready "$D/relay.out" || { echo "中继启动失败" >&2; cat "$D/relay.out" >&2; exit 1; }
 
-echo "==> shadowquic UDP（quic=$QUIC_PORT udp=$UDP_ECHO_PORT tcp=${TCP_ECHO_PORT}）"
-SQ_PORT="$QUIC_PORT" SQ_UDP_TARGET_PORT="$UDP_ECHO_PORT" \
-SQ_TCP_TARGET_PORT="$TCP_ECHO_PORT" SQ_USER=alice SQ_PASS=s3cret \
-    "$D/probe"
+run_probe() {
+    local label="$1" keepalive="$2"
+    local out="$D/$label.probe.log"
+    echo "==> shadowquic ${label}（quic=$RELAY_PORT udp=$UDP_ECHO_PORT tcp=${TCP_ECHO_PORT}）"
+    SQ_PORT="$RELAY_PORT" SQ_UDP_TARGET_PORT="$UDP_ECHO_PORT" \
+    SQ_TCP_TARGET_PORT="$TCP_ECHO_PORT" SQ_USER=alice SQ_PASS=s3cret \
+    SQ_KEEP_ALIVE_MS="$keepalive" SQ_IDLE_MS=3000 "$D/probe" | tee "$out"
+    if ! grep -q "UDPSTREAM" "$D/server.log"; then
+        echo "FAIL 服务端没有收到 UDP 关联流" >&2
+        tail -20 "$D/server.log" >&2
+        exit 1
+    fi
+}
 
-if ! grep -q "UDPSTREAM" "$D/server.log"; then
-    echo "FAIL 服务端没有收到 UDP 关联流" >&2
-    tail -20 "$D/server.log" >&2
+idle_packets() {
+    local out="$1"
+    local begin end
+    begin=$(awk '/IDLE_BEGIN/{print $2}' "$out")
+    end=$(awk '/IDLE_END/{print $2}' "$out")
+    [ -n "$begin" ] && [ -n "$end" ] || { echo 0; return; }
+    awk -v b="$begin" -v e="$end" '$2=="client" && $1>=b && $1<=e' "$RELAY_LOG" | wc -l | tr -d ' '
+}
+
+run_probe "keepalive-off" "0"
+OFF_COUNT=$(idle_packets "$D/keepalive-off.probe.log")
+run_probe "keepalive-500ms" "500"
+ON_COUNT=$(idle_packets "$D/keepalive-500ms.probe.log")
+
+echo "空闲 3s 内客户端 UDP 包：keepalive-off=$OFF_COUNT keepalive-500ms=${ON_COUNT}"
+if [ "$OFF_COUNT" -gt 1 ]; then
+    echo "FAIL 关闭 keep-alive 时不应有周期性发包（${OFF_COUNT}）" >&2
+    exit 1
+fi
+if [ "$ON_COUNT" -lt 3 ]; then
+    echo "FAIL keep-alive=500ms 时 3s 内应至少 3 个包（实际 ${ON_COUNT}）" >&2
     exit 1
 fi
 grep -E "CONN|STREAM|UDPMAP|UDPSTREAM" "$D/server.log" | head -8
-echo "PASS shadowquic UDP associate + TCP 回归"
+echo "PASS shadowquic UDP associate + keep-alive + TCP 回归"

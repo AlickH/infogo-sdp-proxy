@@ -14,10 +14,12 @@ struct ShadowQUICUDPTest {
             print("FAIL 缺少 SQ_PORT / SQ_UDP_TARGET_PORT / SQ_TCP_TARGET_PORT / SQ_USER / SQ_PASS")
             exit(1)
         }
-        let config: [String: String] = [
+        let keepAlive = (env["SQ_KEEP_ALIVE_MS"] ?? "").trimmingCharacters(in: .whitespaces)
+        var config: [String: String] = [
             "server": "127.0.0.1", "port": portText,
             "username": user, "password": password,
         ]
+        if !keepAlive.isEmpty { config["keep-alive-interval"] = keepAlive }
         guard ShadowQUICDialer.supports(config: config, maps: [:]) else {
             print("FAIL shadowquic supports() 拒绝了配置")
             exit(1)
@@ -32,11 +34,31 @@ struct ShadowQUICUDPTest {
         }
         print("PASS shadowquic TCP 回归 65536B 回显一致")
 
+        // 等 TCP 回显的尾部 ACK 落完，避免混进 keep-alive 的统计窗口。
+        Thread.sleep(forTimeInterval: 0.4)
+
         guard let transport = dialer.udpTransport(host: "127.0.0.1", port: udpPort,
                                                   queue: .global()) else {
             print("FAIL shadowquic UDP transport 创建失败")
             exit(1)
         }
+        // 先打一轮，让 QUIC 握手/关联建立完成，再进入空闲窗口。
+        let warmup = Data(repeating: 0x5A, count: 64)
+        if let error = transport.send(warmup, host: "127.0.0.1", port: udpPort) {
+            print("FAIL shadowquic UDP 预热发送失败: \(error)")
+            exit(1)
+        }
+        guard let warmupReply = transport.receive(), warmupReply.payload == warmup else {
+            print("FAIL shadowquic UDP 预热回显失败")
+            exit(1)
+        }
+
+        if let idleMs = UInt64(env["SQ_IDLE_MS"] ?? ""), idleMs > 0 {
+            print("IDLE_BEGIN \(Date().timeIntervalSince1970)")
+            Thread.sleep(forTimeInterval: Double(idleMs) / 1000.0)
+            print("IDLE_END \(Date().timeIntervalSince1970)")
+        }
+
         for size in [32, 1200, 8192] {
             var payload = Data()
             var seed = UInt8(size & 0xFF)

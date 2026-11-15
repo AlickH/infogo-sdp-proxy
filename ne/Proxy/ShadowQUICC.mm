@@ -382,6 +382,8 @@ public:
     std::vector<OpenRequest> openRequests;
     /// 握手完成后执行的一次性动作（UDP associate/uni 流）。
     std::vector<void (^)(void)> readyBlocks;
+    /// 空闲 keep-alive 间隔（毫秒），0 关闭。
+    uint64_t keepAliveMillis = 0;
 
     SQClientImpl(std::string hostValue, uint16_t portValue, std::string sniValue,
                  std::string alpnValue, std::string usernameValue,
@@ -424,6 +426,7 @@ public:
     void openAssociate(void (^completion)(ShadowQuicStream *, NSError *));
     void openUni(void (^completion)(ShadowQuicStream *, NSError *));
     void whenReady(void (^block)(void));
+    void setKeepAlive(uint64_t milliseconds);
     void processOpenRequests(void);
     static bool encodeRequest(const std::string &host, uint16_t port,
                               std::vector<uint8_t> &out);
@@ -1003,7 +1006,18 @@ bool SQClientImpl::createConn(void) {
                                         ngtcp2_strerror(rv)]);
         return false;
     }
+    if (keepAliveMillis > 0) {
+        ngtcp2_conn_set_keep_alive_timeout(conn, keepAliveMillis * NGTCP2_MILLISECONDS);
+    }
     return true;
+}
+
+void SQClientImpl::setKeepAlive(uint64_t milliseconds) {
+    keepAliveMillis = milliseconds;
+    if (conn && !failed) {
+        ngtcp2_conn_set_keep_alive_timeout(conn, milliseconds * NGTCP2_MILLISECONDS);
+        armTimer();
+    }
 }
 
 void SQClientImpl::openStream(std::string targetHost, uint16_t targetPort,
@@ -1506,6 +1520,14 @@ void SQClientImpl::streamClosed(int64_t streamID, bool reset, NSError *error) {
     if (!impl) { return; }
     dispatch_async(impl->queue, ^{
         impl->uniStreamHandler = handler;
+    });
+}
+
+- (void)setKeepAliveInterval:(uint64_t)milliseconds {
+    auto impl = _impl;
+    if (!impl) { return; }
+    dispatch_async(impl->queue, ^{
+        impl->setKeepAlive(milliseconds);
     });
 }
 
