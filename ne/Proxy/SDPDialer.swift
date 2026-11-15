@@ -2233,7 +2233,7 @@ struct MieruClientConfig {
     var port: UInt16
     var username: String
     var password: String
-    var lowEntropy: MieruLowEntropy.Config? = nil
+    var trafficPattern: MieruTrafficPattern? = nil
 }
 
 fileprivate struct MieruSegment {
@@ -2251,18 +2251,25 @@ final class MieruSession: @unchecked Sendable {
     let sessionID: UInt32
     /// traffic-pattern 显式启用 low-entropy 时，上行数据段按该模式编码。
     let lowEntropy: MieruLowEntropy.Config?
+    /// 发送侧填充上限（prefix = middle，suffix = end）。
+    private let maxMiddlePaddingLen: Int
+    private let maxEndPaddingLen: Int
+    /// 供自检断言最近一次写出的填充长度。
+    private(set) var lastWrittenPadding: (prefix: Int, suffix: Int) = (0, 0)
     private var sendSeq: UInt32
     private var closed = false
     private var recvStarted = false
     fileprivate(set) var readBuffer = Data()
 
     init(tcp: ByteTCP, key: Data, username: String, sessionID: UInt32,
-         lowEntropy: MieruLowEntropy.Config? = nil) {
+         trafficPattern: MieruTrafficPattern? = nil) {
         self.tcp = tcp
         self.sendCipher = MieruCipher(key: key, userName: username)
         self.recvCipher = MieruCipher(key: key, userName: username)
         self.sessionID = sessionID
-        self.lowEntropy = lowEntropy
+        self.lowEntropy = trafficPattern?.lowEntropy
+        self.maxMiddlePaddingLen = trafficPattern?.maxMiddlePaddingLen ?? 0
+        self.maxEndPaddingLen = trafficPattern?.maxEndPaddingLen ?? 0
         self.sendSeq = 1
     }
 
@@ -2274,6 +2281,11 @@ final class MieruSession: @unchecked Sendable {
             let n = min(maxChunk, data.count - offset)
             let chunk = data.subdata(in: offset..<(offset + n))
             offset += n
+            // prefix/suffix 填充由 traffic-pattern 的 padding 上限决定；不加密，
+            // 对端按 metadata 的长度字段跳过。
+            let prefix = MieruTrafficPattern.makePadding(maxLen: maxMiddlePaddingLen)
+            let suffix = MieruTrafficPattern.makePadding(maxLen: maxEndPaddingLen)
+            lastWrittenPadding = (prefix.count, suffix.count)
             if let lowEntropy {
                 // metadata 与 payload 是两次独立的 AEAD，顺序必须与线上一致：
                 // 先加密 metadata（nonce 在前），再加密 payload。
@@ -2282,11 +2294,13 @@ final class MieruSession: @unchecked Sendable {
                 let meta = MieruMetadata.data(
                     protocol: MieruProtocol.dataClientToServerLowEntropy,
                     sessionID: sessionID, seq: sendSeq, unAckSeq: 0, windowSize: 256,
-                    fragment: 0, prefixLen: 0, payloadLen: UInt16(encodedLen), suffixLen: 0,
+                    fragment: 0, prefixLen: UInt8(prefix.count), payloadLen: UInt16(encodedLen),
+                    suffixLen: UInt8(suffix.count),
                     lowEntropyMode: lowEntropy.mode.rawValue, lowEntropyMask: mask,
                     extractedPayloadLen: UInt16(n), lowEntropyRotation: lowEntropy.rotation)
                 sendSeq &+= 1
                 var out = sendCipher.encrypt(Data(meta.data))
+                out.append(contentsOf: prefix)
                 let sealed = sendCipher.encrypt(chunk)
                 let body = sealed.prefix(n)
                 let tag = sealed.suffix(16)
@@ -2294,15 +2308,20 @@ final class MieruSession: @unchecked Sendable {
                                                      halfMask: mask, rotation: lowEntropy.rotation)
                 out.append(contentsOf: encoded)
                 out.append(tag)
+                out.append(contentsOf: suffix)
                 try tcp.send(out)
             } else {
                 let meta = MieruMetadata.data(protocol: MieruProtocol.dataClientToServer,
                                               sessionID: sessionID, seq: sendSeq,
                                               unAckSeq: 0, windowSize: 256, fragment: 0,
-                                              prefixLen: 0, payloadLen: UInt16(n), suffixLen: 0)
+                                              prefixLen: UInt8(prefix.count),
+                                              payloadLen: UInt16(n),
+                                              suffixLen: UInt8(suffix.count))
                 sendSeq &+= 1
                 var out = sendCipher.encrypt(Data(meta.data))
+                out.append(contentsOf: prefix)
                 out.append(sendCipher.encrypt(chunk))
+                out.append(contentsOf: suffix)
                 try tcp.send(out)
             }
         }
@@ -2469,7 +2488,7 @@ enum MieruClient {
         let key = deriveKey(username: cfg.username, password: cfg.password)
         let sessionID = UInt32.random(in: 1..<UInt32.max)
         let session = MieruSession(tcp: tcp, key: key, username: cfg.username,
-                                   sessionID: sessionID, lowEntropy: cfg.lowEntropy)
+                                   sessionID: sessionID, trafficPattern: cfg.trafficPattern)
 
         var request = Data([5, command, 0])
         request.append(socks5Address(host: targetHost, port: targetPort))
@@ -2610,7 +2629,7 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         } else if !transport.isEmpty && transport != "tcp" {
             error = "mieru 原生实现只支持 TCP 传输"
         } else if !trafficPattern.isEmpty
-                    && !MieruLowEntropy.isValidTrafficPattern(trafficPattern) {
+                    && !MieruTrafficPattern.isValid(trafficPattern) {
             error = "mieru 的 traffic-pattern 不是合法的 base64 protobuf"
         } else if let fixedPort, fixedPort > 0 {
             chosenPort = fixedPort
@@ -2628,8 +2647,8 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
             configError = nil
             clientConfig = MieruClientConfig(
                 server: server, port: chosenPort, username: username, password: password,
-                lowEntropy: trafficPattern.isEmpty
-                    ? nil : MieruLowEntropy.parse(trafficPattern: trafficPattern))
+                trafficPattern: trafficPattern.isEmpty
+                    ? nil : MieruTrafficPattern.parse(trafficPattern))
             portRange = (fixedPort != nil && fixedPort! > 0) ? nil : range
         }
     }
@@ -2645,7 +2664,7 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         let trafficPattern = (config["traffic-pattern"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard trafficPattern.isEmpty
-                || MieruLowEntropy.isValidTrafficPattern(trafficPattern) else { return false }
+                || MieruTrafficPattern.isValid(trafficPattern) else { return false }
         if let port = UInt16(config["port"] ?? ""), port > 0 { return true }
         return parsePortRange(config["port-range"] ?? "") != nil
     }

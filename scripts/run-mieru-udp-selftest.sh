@@ -40,6 +40,7 @@ swiftc -O -swift-version 5 -parse-as-library \
     Tools/SudokuSelfTestSupport.swift \
     ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
     ne/Proxy/SudokuEd25519.swift ne/Proxy/MieruLowEntropy.swift \
+    ne/Proxy/MieruTrafficPattern.swift \
     ne/Proxy/MieruUDPTransport.swift \
     Tools/MieruUDPSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
@@ -139,5 +140,7 @@ run_phase "plain" "" ""
 run_phase "le-32-48-rot3" "MgQIARAA" "MgQIAxAD"
 run_phase "le-56-32-rotleft1" "MgQIBBAA" "MgQIARAQ"
 run_phase "le-40-56-rot240" "MgQIAhAA" "MgUIBBDwAQ=="
+run_phase "padding-le" "KgUIQBCAATIECAMQAw==" "KgUIQBCAATIECAMQAw=="
+run_phase "padding-plain" "KgUIQBCAAQ==" "KgUIQBCAAQ=="
 
 echo "PASS mieru UDP + TCP 回归（plain 与 low-entropy）"

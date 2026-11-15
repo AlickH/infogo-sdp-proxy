@@ -44,6 +44,31 @@ struct MieruUDPSelfTest {
             print("PASS mieru low-entropy \(checked) 组向量与参考实现一致")
             exit(0)
         }
+        // traffic-pattern 解析 + 填充生成的单元检查。
+        let samplePattern = "KgUIQBCAATIECAMQAw=="  // padding{64,128} + lowEntropy{48,rot3}
+        guard let parsedSample = MieruTrafficPattern.parse(samplePattern),
+              parsedSample.maxMiddlePaddingLen == 64,
+              parsedSample.maxEndPaddingLen == 128,
+              parsedSample.lowEntropy?.mode == .bits48,
+              parsedSample.lowEntropy?.rotation == 3 else {
+            print("FAIL traffic-pattern 解析结果错误")
+            exit(1)
+        }
+        for maxLen in [0, 1, 24, 64, 255] {
+            for _ in 0..<40 {
+                let padding = MieruTrafficPattern.makePadding(maxLen: maxLen)
+                guard padding.count <= maxLen else {
+                    print("FAIL 填充长度 \(padding.count) 超过上限 \(maxLen)")
+                    exit(1)
+                }
+                if maxLen > 0 && padding.isEmpty {
+                    print("FAIL maxLen=\(maxLen) 时不应出现空填充")
+                    exit(1)
+                }
+            }
+        }
+        print("PASS mieru traffic-pattern 解析与填充生成")
+
         guard let portText = env["MIERU_PORT"], let port = UInt16(portText),
               let udpText = env["MIERU_UDP_TARGET_PORT"], let udpPort = UInt16(udpText),
               let tcpText = env["MIERU_TCP_TARGET_PORT"], let tcpPort = UInt16(tcpText),
@@ -61,10 +86,16 @@ struct MieruUDPSelfTest {
             "transport": "TCP",
         ]
         if !trafficPattern.isEmpty { config["traffic-pattern"] = trafficPattern }
-        let lowEntropy = trafficPattern.isEmpty
-            ? nil : MieruLowEntropy.parse(trafficPattern: trafficPattern)
-        let label = lowEntropy == nil
-            ? "plain" : "lowEntropy mode=\(lowEntropy!.mode.rawValue) rot=\(lowEntropy!.rotation)"
+        let pattern = trafficPattern.isEmpty ? nil : MieruTrafficPattern.parse(trafficPattern)
+        let lowEntropy = pattern?.lowEntropy
+        var labelParts: [String] = []
+        if let lowEntropy {
+            labelParts.append("lowEntropy mode=\(lowEntropy.mode.rawValue) rot=\(lowEntropy.rotation)")
+        }
+        if let pattern, pattern.maxMiddlePaddingLen > 0 || pattern.maxEndPaddingLen > 0 {
+            labelParts.append("padding=\(pattern.maxMiddlePaddingLen)/\(pattern.maxEndPaddingLen)")
+        }
+        let label = labelParts.isEmpty ? "plain" : labelParts.joined(separator: " ")
         guard MieruDialer.supports(config: config, maps: [:]) else {
             print("FAIL mieru supports() 拒绝了配置")
             exit(1)
@@ -107,7 +138,7 @@ struct MieruUDPSelfTest {
         do {
             let session = try MieruClient.connect(
                 MieruClientConfig(server: "127.0.0.1", port: port, username: user,
-                                  password: password, lowEntropy: lowEntropy),
+                                  password: password, trafficPattern: pattern),
                 targetHost: "127.0.0.1", targetPort: tcpPort, timeout: 15)
             var payload = Data()
             for i in 0..<65536 { payload.append(UInt8(i & 0xFF)) }
@@ -123,6 +154,15 @@ struct MieruUDPSelfTest {
             guard received == payload else {
                 print("FAIL mieru TCP 回归回显不一致")
                 exit(1)
+            }
+            if let pattern, pattern.maxEndPaddingLen > 0 || pattern.maxMiddlePaddingLen > 0 {
+                let written = session.lastWrittenPadding
+                guard written.prefix <= pattern.maxMiddlePaddingLen,
+                      written.suffix <= pattern.maxEndPaddingLen,
+                      written.suffix > 0 else {
+                    print("FAIL 填充未按 traffic-pattern 发出：\(written) 上限 \(pattern.maxMiddlePaddingLen)/\(pattern.maxEndPaddingLen)")
+                    exit(1)
+                }
             }
             print("PASS mieru TCP 回归 \(label) 65536B 回显一致")
         } catch {
