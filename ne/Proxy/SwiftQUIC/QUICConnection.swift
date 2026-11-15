@@ -2483,19 +2483,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func retransmitStreamChunk(stream: QUICStreamState,
                                        maxBytes: Int) -> StreamChunk? {
         while let range = stream.retransmit.first {
-            var start = range.lowerBound
             let end = range.upperBound
-            while start < end && stream.acked.contains(start) { start += 1 }
+            // 跳过已确认前缀、并在下一个已确认位置截断：都按区间边界跳，
+            // 不再逐字节调用 contains（丢包恢复时这是最热的循环之一）。
+            let start = stream.acked.nextMissing(from: range.lowerBound)
             if start >= end {
                 stream.retransmit.removeFirst()
                 continue
             }
-            var cursor = start
-            while cursor < end, !stream.acked.contains(cursor),
-                  cursor - start < UInt64(maxBytes) {
-                cursor += 1
-            }
-            if cursor == start {
+            let cursor = min(end, stream.acked.nextAcked(from: start),
+                             start + UInt64(maxBytes))
+            if cursor <= start {
                 stream.retransmit.removeFirst()
                 continue
             }

@@ -232,6 +232,15 @@ struct QUICRangeSet {
         return false
     }
 
+    /// 第一个 >= offset 且已被覆盖的位置；没有任何区间覆盖时返回 UInt64.max。
+    func nextAcked(from offset: UInt64) -> UInt64 {
+        for range in ranges {
+            if offset < range.lowerBound { return range.lowerBound }
+            if offset < range.upperBound { return offset }
+        }
+        return UInt64.max
+    }
+
     /// 从 offset 起第一个未被覆盖的位置。
     func nextMissing(from offset: UInt64) -> UInt64 {
         var cursor = offset
