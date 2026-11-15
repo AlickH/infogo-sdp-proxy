@@ -180,6 +180,7 @@ struct SDPAuthSheet: View {
                         Text("认证中…").font(.caption)
                     } else if !app.qrURL.isEmpty {
                         QRContainer(url: app.qrURL, onScanned: {})
+                            .frame(width: 300, height: 352)
                     } else {
                         ProgressView()
                         Text("正在获取二维码…").font(.caption)
@@ -223,6 +224,7 @@ struct SDPAuthSheet: View {
                     .keyboardShortcut(.defaultAction)
             } else if !app.qrURL.isEmpty {
                 QRContainer(url: app.qrURL, onScanned: {})
+                    .frame(width: 300, height: 352)
                 Text("用 SDP App 扫码登录").font(.caption)
             } else {
                 ProgressView()
