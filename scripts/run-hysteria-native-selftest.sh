@@ -5,7 +5,8 @@
 #   hy2 plain / salamander / gecko / gecko+端口跳跃：TCP 小包 + 1MB 回显、
 #   UDP 回显，跳跃后同一 QUIC 连接再拨一次；
 #   hy1：认证/速率协商、TCP 小包 + 1MB、UDP（DATAGRAM）；XPlus（obfs
-#   密码）、wechat / wechat+obfs 头、端口跳跃（8s 一跳、跳后同连接再拨）。
+#   密码）、wechat / wechat+obfs 头、端口跳跃（8s 一跳、跳后同连接再拨）、
+#   faketcp 明确报错。
 #
 # 服务端二进制：
 #   HYSTERIA2=/path/to/hysteria2     默认 build/servers/hysteria2
@@ -291,4 +292,11 @@ run_hy1 "wechat-xplus" "wechat" "wechat-xplus" 0 0 0
 # 跳跃后再用同一条 QUIC 连接拨一次，验证迁移后仍可用。
 run_hy1 "hop-xplus" "udp" "xplus" 1 8 10
 
-echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 xplus/wechat/wechat+xplus/hop-xplus）"
+# faketcp：官方 macOS 构建不存在该传输，必须明确报错（不启服务端）。
+echo "==> hy1 faketcp 应明确报错"
+HQ_DEBUG=${HQ_DEBUG:-} \
+HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT=1 HY_AUTH=hy1-selftest \
+HY1_PROTOCOL=faketcp HY_EXPECT_ERROR="faketcp" \
+    "$D/probe"
+
+echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 xplus/wechat/wechat+xplus/hop-xplus/faketcp-error）"

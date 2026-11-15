@@ -7,10 +7,11 @@ import CryptoKit
 ///   HY_KIND=hy2|hy1
 ///   HY_SERVER HY_PORT HY_AUTH HY_SNI HY_INSECURE
 ///   HY_OBFS HY_OBFS_PASSWORD HY_PORTS HY_HOP HY_HOLD
-///   HY1_UP HY1_DOWN HY1_ALPN HY1_PROTOCOL
+///   HY1_UP HY1_DOWN HY1_ALPN HY1_PROTOCOL HY_EXPECT_ERROR
 ///
 /// hy1 里 HY_OBFS 是 v1 的 obfs 密码（XPlus），HY1_PROTOCOL 是
-/// udp/wechat/wechat-video。
+/// udp/wechat/wechat-video。HY_EXPECT_ERROR 非空时只断言拨号失败且错误
+/// 信息包含该子串（用于 faketcp 的明确报错）。
 ///
 /// 覆盖：TCP 小包 + 1MB 回显、UDP 回显、跨端口跳跃后的再次拨号。
 /// 不启动 VPN，仅使用本机回显服务。
@@ -111,6 +112,29 @@ struct HysteriaNativeSelfTest {
                 config["hop-interval"] = String(Int(hop))
             }
             dialer = Hysteria1Dialer(name: "selftest", config: config)
+        }
+
+        let expectError = selftestEnv("HY_EXPECT_ERROR")
+        if !expectError.isEmpty {
+            let box = LockedBox<Result<ProxyStream, Error>>()
+            let semaphore = DispatchSemaphore(value: 0)
+            dialer.connect(host: "127.0.0.1", port: 9, queue: queue) { result in
+                box.set(result)
+                semaphore.signal()
+            }
+            guard semaphore.wait(timeout: .now() + 10) == .success,
+                  let result = box.value else {
+                selftestFail("期望配置错误，但拨号没有返回")
+            }
+            guard case .failure(let error) = result else {
+                selftestFail("期望配置错误，但拨号成功了")
+            }
+            let text = String(describing: error)
+            guard text.contains(expectError) else {
+                selftestFail("错误信息不含「\(expectError)」: \(text)")
+            }
+            print("PASS 配置错误明确报出: \(text)")
+            exit(0)
         }
 
         roundTrip("TCP 小包", size: 64)

@@ -83,6 +83,9 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
                 obfsType = obfs.isEmpty ? "" : "xplus"
             case "wechat", "wechat-video":
                 obfsType = "wechat"
+            case "faketcp":
+                error = "hysteria v1 的 faketcp 传输在官方 macOS 构建里不存在"
+                    + "（core/pktconns/faketcp/tcp_stub.go 对 !linux 返回 not supported）"
             default:
                 error = "hysteria v1 不支持 protocol=\(protocolName)"
                     + "（可选 udp / wechat / wechat-video）"
