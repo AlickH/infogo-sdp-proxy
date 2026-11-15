@@ -60,7 +60,7 @@
 - [ ] hysteria v1：XPlus / wechat / faketcp / 端口跳跃
 - [ ] vless：mux / XUDP
 - [ ] vless：REALITY 的 ws/grpc
-- [ ] openvpn：comp-lzo
+- [x] openvpn：comp-lzo — 验证：官方 OpenVPN 2.7.9 服务端 + `--dev-node unix:` userspace tun（不 root/不 utun、不启 VPN），comp-lzo adaptive 下 UDP/TCP 各 64/512/1200B ICMP 回显一致；LZO1X 与系统 liblzo2（OpenVPN 链接的同一实现）双向互验 19 组向量（swift 压缩→liblzo2 解压、liblzo2 压缩→swift 解压，含 M1/M2/M3/M4、长度扩展、1–12200B 边界）；1200B 可压缩包压缩后 ~296B，服务端日志 `LZO decompress 296 -> 1228` 证明压缩帧被官方服务端解压，回显正确。下载方向用「官方 2.7.9 源码仅恢复 2.6 发送压缩」的测试构建补测：服务端 `LZO compress 1228 -> 318`、客户端解压后回显一致（官方 2.7 起发送侧只发 stub 帧）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 8d9f604
 - [ ] openvpn：IPv6
 
 ## 高难度（架构级）
