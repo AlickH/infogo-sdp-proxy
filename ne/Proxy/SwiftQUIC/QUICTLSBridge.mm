@@ -17,6 +17,7 @@
 #include <openssl/cipher.h>
 #include <openssl/err.h>
 #include <openssl/hkdf.h>
+#include <openssl/mem.h>
 #include <openssl/pool.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -180,6 +181,8 @@ static int QUICCbFlushFlight(SSL *ssl);
 
 static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t alert);
 
+static int QUICCbNewSession(SSL *ssl, SSL_SESSION *session);
+
 static const SSL_QUIC_METHOD kQUICMethods = {
     QUICCbSetReadSecret,
     QUICCbSetWriteSecret,
@@ -199,6 +202,10 @@ static const SSL_QUIC_METHOD kQUICMethods = {
     uint16_t _cipherID;
     NSMutableDictionary<NSNumber *, NSData *> *_readSecrets;
     NSMutableDictionary<NSNumber *, NSData *> *_writeSecrets;
+    NSData *_sessionBlob;
+    BOOL _earlyDataCapableSession;
+    BOOL _earlyDataOffered;
+    BOOL _earlyDataRejected;
 }
 
 - (enum ssl_verify_result_t)verifyPeer:(SSL *)ssl outAlert:(uint8_t *)outAlert;
@@ -206,6 +213,7 @@ static const SSL_QUIC_METHOD kQUICMethods = {
 - (void)noteWriteSecret:(NSData *)secret level:(NSInteger)level cipherID:(uint16_t)cipherID;
 - (void)notifySecretsForLevel:(NSInteger)level;
 - (void)noteAlert:(uint8_t)alert;
+- (void)noteNewSession:(SSL_SESSION *)session;
 - (BOOL)failWithError:(NSError **)error message:(NSString *)message;
 - (BOOL)checkHandshakeResult:(int)result error:(NSError **)error;
 
@@ -262,6 +270,15 @@ static int QUICCbFlushFlight(SSL *ssl) {
     return 1;
 }
 
+static int QUICCbNewSession(SSL *ssl, SSL_SESSION *session) {
+    QUICTLSClient *client = QUICClientFromSSL(ssl);
+    if (client != nil) {
+        [client noteNewSession:session];
+    }
+    // 返回 0 表示回调不接管所有权，SSL_SESSION 仍由 BoringSSL 管理。
+    return 0;
+}
+
 static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t alert) {
     QUICTLSClient *client = QUICClientFromSSL(ssl);
     if (client == nil) { return 0; }
@@ -277,6 +294,8 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
                               alpn:(NSArray<NSString *> *)alpn
                           insecure:(BOOL)insecure
                    transportParams:(NSData *)transportParams
+                           session:(NSData *)session
+                  enableEarlyData:(BOOL)enableEarlyData
                              error:(NSError **)error {
     self = [super init];
     if (self == nil) { return nil; }
@@ -300,6 +319,10 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     } else {
         SSL_CTX_set_custom_verify(_ctx, SSL_VERIFY_PEER, QUICCbVerify);
     }
+    // 客户端会话缓存只用来接收 NewSessionTicket（由 sessionHandler 接管
+    // 持久化），不依赖 BoringSSL 自己的内存缓存。
+    SSL_CTX_set_session_cache_mode(_ctx, SSL_SESS_CACHE_CLIENT);
+    SSL_CTX_sess_set_new_cb(_ctx, QUICCbNewSession);
 
     _ssl = SSL_new(_ctx);
     if (_ssl == NULL) {
@@ -313,6 +336,25 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         return nil;
     }
     SSL_set_quic_use_legacy_codepoint(_ssl, 0);
+
+    if (session.length > 0) {
+        SSL_SESSION *cached = SSL_SESSION_from_bytes(
+            (const uint8_t *)session.bytes, session.length, _ctx);
+        if (cached == NULL) {
+            [self failWithError:error message:@"SSL_SESSION_from_bytes 失败"];
+            return nil;
+        }
+        _earlyDataCapableSession = SSL_SESSION_early_data_capable(cached) == 1;
+        if (SSL_set_session(_ssl, cached) != 1) {
+            SSL_SESSION_free(cached);
+            [self failWithError:error message:@"SSL_set_session 失败"];
+            return nil;
+        }
+        SSL_SESSION_free(cached);
+        if (enableEarlyData) {
+            SSL_set_early_data_enabled(_ssl, 1);
+        }
+    }
 
     if (_serverName.length > 0) {
         if (SSL_set_tlsext_host_name(_ssl, _serverName.UTF8String) != 1) {
@@ -407,8 +449,24 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
 
 - (void)noteWriteSecret:(NSData *)secret level:(NSInteger)level cipherID:(uint16_t)cipherID {
     _writeSecrets[@(level)] = secret;
+    if (level == 1) { _earlyDataOffered = YES; }
     if (cipherID != 0) { _cipherID = cipherID; }
     [self notifySecretsForLevel:level];
+}
+
+- (void)noteNewSession:(SSL_SESSION *)session {
+    if (_sessionBlob == nil) {
+        uint8_t *bytes = NULL;
+        size_t length = 0;
+        if (SSL_SESSION_to_bytes(session, &bytes, &length) == 1 && bytes != NULL) {
+            _sessionBlob = [NSData dataWithBytes:bytes length:length];
+            OPENSSL_free(bytes);
+        }
+    }
+    QUICSessionBlock block = self.sessionHandler;
+    if (block != nil && _sessionBlob != nil) {
+        block(_sessionBlob);
+    }
 }
 
 - (void)noteAlert:(uint8_t)alert {
@@ -425,7 +483,13 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
 }
 
 - (BOOL)checkHandshakeResult:(int)result error:(NSError **)error {
-    if (result == 1 || SSL_is_init_finished(_ssl)) {
+    // 0-RTT 时 SSL_do_handshake 会在客户端被允许发 early data 后提前返回 1，
+    // 此时握手并未完成，不能把 _handshakeComplete 置为 YES。
+    if (result == 1) {
+        if (SSL_is_init_finished(_ssl)) { _handshakeComplete = YES; }
+        return YES;
+    }
+    if (SSL_is_init_finished(_ssl)) {
         _handshakeComplete = YES;
         return YES;
     }
@@ -434,8 +498,13 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         case SSL_ERROR_WANT_READ:
         case SSL_ERROR_WANT_WRITE:
             return YES;
-        case SSL_ERROR_EARLY_DATA_REJECTED:
-            return [self failWithError:error message:@"服务端拒绝了 0-RTT 数据"];
+        case SSL_ERROR_EARLY_DATA_REJECTED: {
+            // 不是致命错误：Swift 层会丢弃 0-RTT 数据，重置后继续握手。
+            _earlyDataRejected = YES;
+            QUICEarlyDataRejectedBlock block = self.earlyDataRejectedHandler;
+            if (block != nil) { block(); }
+            return YES;
+        }
         case SSL_ERROR_SSL:
         case SSL_ERROR_SYSCALL:
         default: {
@@ -453,7 +522,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         if (error != NULL) { *error = QUICTLError(@"TLS 已关闭"); }
         return NO;
     }
-    if (_handshakeComplete) { return YES; }
+    if (self.isHandshakeComplete) { return YES; }
     ERR_clear_error();
     int result = SSL_do_handshake(_ssl);
     return [self checkHandshakeResult:result error:error];
@@ -469,7 +538,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
                               (const uint8_t *)data.bytes, data.length) != 1) {
         return [self failWithError:error message:@"SSL_provide_quic_data 失败"];
     }
-    if (!_handshakeComplete) { return [self startWithError:error]; }
+    if (!self.isHandshakeComplete) { return [self startWithError:error]; }
     return [self processPostHandshake:error];
 }
 
@@ -507,5 +576,22 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     const SSL_CIPHER *cipher = SSL_get_current_cipher(_ssl);
     return cipher != NULL ? SSL_CIPHER_get_protocol_id(cipher) : 0;
 }
+
+- (BOOL)resetEarlyDataReject:(NSError **)error {
+    if (!_earlyDataRejected) {
+        if (error != NULL) { *error = QUICTLError(@"没有待重置的 0-RTT 拒绝"); }
+        return NO;
+    }
+    SSL_reset_early_data_reject(_ssl);
+    _earlyDataRejected = NO;
+    return YES;
+}
+
+- (NSData *)sessionBlob { return _sessionBlob; }
+- (BOOL)isSessionReused { return SSL_session_reused(_ssl) == 1; }
+- (BOOL)isEarlyDataCapableSession { return _earlyDataCapableSession; }
+- (BOOL)isEarlyDataOffered { return _earlyDataOffered; }
+- (BOOL)isEarlyDataAccepted { return SSL_early_data_accepted(_ssl) == 1; }
+- (BOOL)isEarlyDataRejected { return _earlyDataRejected; }
 
 @end

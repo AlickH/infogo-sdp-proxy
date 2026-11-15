@@ -60,6 +60,8 @@ typedef void (^QUICSecretsBlock)(NSInteger level, NSData * _Nullable readSecret,
 typedef void (^QUICHandshakeDataBlock)(NSInteger level, NSData *data);
 typedef void (^QUICFlushBlock)(void);
 typedef void (^QUICAlertBlock)(NSInteger level, uint8_t alert);
+typedef void (^QUICSessionBlock)(NSData *sessionBlob);
+typedef void (^QUICEarlyDataRejectedBlock)(void);
 
 /// 一条 QUIC 客户端 TLS 握手。
 ///
@@ -69,10 +71,14 @@ typedef void (^QUICAlertBlock)(NSInteger level, uint8_t alert);
 @interface QUICTLSClient : NSObject
 
 /// serverName 为 nil 时不发 SNI；alpn 不能为空。insecure 为 YES 时跳过证书校验。
+/// session 是上一次连接通过 sessionHandler 拿到的 SSL_SESSION 序列化数据；
+/// 传 nil 表示完整握手。enableEarlyData 为 YES 时会尝试 0-RTT。
 - (nullable instancetype)initWithServerName:(nullable NSString *)serverName
                                        alpn:(NSArray<NSString *> *)alpn
                                    insecure:(BOOL)insecure
                             transportParams:(NSData *)transportParams
+                                    session:(nullable NSData *)session
+                           enableEarlyData:(BOOL)enableEarlyData
                                       error:(NSError **)error;
 
 /// set_read_secret/set_write_secret 回调。某一侧尚未派生时传 nil。
@@ -83,6 +89,11 @@ typedef void (^QUICAlertBlock)(NSInteger level, uint8_t alert);
 @property (nonatomic, copy, nullable) QUICFlushBlock flushHandler;
 /// send_alert：TLS alert。level 是出错所在级别。
 @property (nonatomic, copy, nullable) QUICAlertBlock alertHandler;
+/// NewSessionTicket（post-handshake CRYPTO）到达时回调，参数可直接持久化。
+@property (nonatomic, copy, nullable) QUICSessionBlock sessionHandler;
+/// 服务端拒绝 0-RTT。Swift 层此时应丢弃 0-RTT 包与发送状态，
+/// 调用 resetEarlyDataReject: 后继续握手。
+@property (nonatomic, copy, nullable) QUICEarlyDataRejectedBlock earlyDataRejectedHandler;
 
 /// 驱动 handshake。YES 表示没有致命错误（WANT_READ 也是 YES）。
 - (BOOL)startWithError:(NSError **)error;
@@ -93,10 +104,22 @@ typedef void (^QUICAlertBlock)(NSInteger level, uint8_t alert);
 /// 握手完成后处理 post-handshake 消息（NewSessionTicket 等）。
 - (BOOL)processPostHandshake:(NSError **)error;
 
+/// 0-RTT 被服务端拒绝后重置 TLS 状态，让握手继续完成。
+- (BOOL)resetEarlyDataReject:(NSError **)error;
+
 @property (nonatomic, readonly, getter=isHandshakeComplete) BOOL handshakeComplete;
 @property (nonatomic, readonly) NSData *peerTransportParams;
 @property (nonatomic, readonly) NSString *negotiatedALPN;
 @property (nonatomic, readonly) uint16_t cipherID;
+/// 最近一次 NewSessionTicket 的序列化结果；没有则为 nil。
+@property (nonatomic, readonly, nullable) NSData *sessionBlob;
+@property (nonatomic, readonly, getter=isSessionReused) BOOL sessionReused;
+/// 传入的 session 是否支持 0-RTT。
+@property (nonatomic, readonly, getter=isEarlyDataCapableSession) BOOL earlyDataCapableSession;
+/// 本次握手是否真的提供了 0-RTT 密钥。
+@property (nonatomic, readonly, getter=isEarlyDataOffered) BOOL earlyDataOffered;
+@property (nonatomic, readonly, getter=isEarlyDataAccepted) BOOL earlyDataAccepted;
+@property (nonatomic, readonly, getter=isEarlyDataRejected) BOOL earlyDataRejected;
 
 @end
 

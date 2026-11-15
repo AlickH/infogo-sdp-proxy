@@ -15,6 +15,7 @@ import asyncio
 import json
 import signal
 import sys
+from dataclasses import replace
 
 from aioquic.asyncio import serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
@@ -24,6 +25,8 @@ from aioquic.quic.logger import QuicLogger
 
 
 VERBOSE = False
+TICKETS = {}
+REJECT_EARLY_DATA = False
 
 
 class EchoProtocol(QuicConnectionProtocol):
@@ -41,6 +44,24 @@ class EchoProtocol(QuicConnectionProtocol):
             self.transmit()
             return
         super().quic_event_received(event)
+
+
+def ticket_handler(ticket) -> None:
+    TICKETS[ticket.ticket] = ticket
+    print(f"TICKET stored bytes={len(ticket.ticket)} "
+          f"max_early_data={ticket.max_early_data_size}", flush=True)
+
+
+def ticket_fetcher(ticket_bytes: bytes):
+    ticket = TICKETS.get(ticket_bytes)
+    if ticket is None:
+        print("TICKET miss", flush=True)
+        return None
+    print(f"TICKET hit bytes={len(ticket_bytes)}", flush=True)
+    if REJECT_EARLY_DATA:
+        # 仍然恢复会话，但把 0-RTT 能力去掉：客户端会收到 early data reject。
+        return replace(ticket, max_early_data_size=None)
+    return ticket
 
 
 async def echo_stream(reader: asyncio.StreamReader,
@@ -77,14 +98,17 @@ async def main() -> int:
     parser.add_argument("--key", required=True)
     parser.add_argument("--alpn", default="echo")
     parser.add_argument("--retry", action="store_true")
+    parser.add_argument("--reject-early-data", action="store_true",
+                        help="恢复会话但拒绝 0-RTT")
     parser.add_argument("--max-data", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-stream-data", type=int, default=4 * 1024 * 1024)
     parser.add_argument("--idle-timeout", type=float, default=30.0)
     parser.add_argument("--qlog")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-    global VERBOSE
+    global VERBOSE, REJECT_EARLY_DATA
     VERBOSE = args.verbose
+    REJECT_EARLY_DATA = args.reject_early_data
 
     logger = QuicLogger() if args.qlog else None
     configuration = QuicConfiguration(
@@ -104,6 +128,8 @@ async def main() -> int:
         configuration=configuration,
         retry=args.retry,
         create_protocol=EchoProtocol,
+        session_ticket_fetcher=ticket_fetcher,
+        session_ticket_handler=ticket_handler,
         stream_handler=stream_handler,
     )
     print("READY", flush=True)

@@ -87,6 +87,12 @@ struct QUICStats {
     var congestionControl = ""
     var pacingRate: Double = 0
     var ackRate: Double = 1
+    var sessionResumed = false
+    var earlyDataOffered = false
+    var earlyDataAccepted = false
+    var earlyDataRejected = false
+    var earlyDataBytesSent = 0
+    var sessionTicketsReceived = 0
 }
 
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
@@ -120,6 +126,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var brutalTXRate: UInt64 = 0
         /// Brutal 接收速率（bit/s，服务端→客户端）。只用于配置对称性。
         var brutalRXRate: UInt64 = 0
+        /// 会话恢复缓存。设置后启用 TLS session ticket 缓存；有可用 ticket
+        /// 且 enableEarlyData 为 true 时尝试 0-RTT。
+        var sessionCache: QUICSessionCache?
+        var enableEarlyData: Bool = true
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -153,6 +163,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var initialKeys: (read: QUICPacketProtection, write: QUICPacketProtection)?
     private var handshakeKeys = QUICKeySet()
     private var applicationKeys = QUICKeySet()
+    private var earlyDataKeys = QUICKeySet()
     private var discardInitialKeys = false
     private var discardHandshakeKeys = false
     private var peerTransportParameters: QUICPeerTransportParameters?
@@ -200,6 +211,18 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var localMaxStreamData: UInt64 = 0
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
+
+    // 0-RTT / 会话恢复
+    private struct SessionCacheKey {
+        let host: String
+        let port: UInt16
+        let alpn: String
+        let serverName: String?
+    }
+    private var sessionCacheKey: SessionCacheKey?
+    private var resumptionSession: Data?
+    private var earlyPeerTransportParameters: QUICPeerTransportParameters?
+    private var pendingEarlyDataRejection = false
 
     // DATAGRAM（RFC 9221）：不重传、不参与流控。
     private var pendingDatagrams: [[UInt8]] = []
@@ -249,6 +272,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.startTime = SwiftQUICConnection.now()
             self.qlog?.event("connectivity:connection_started",
                              ["host": self.host, "port": Int(self.port)])
+            // 连接级状态（含缓存 0-RTT 的 flow control limits）必须在
+            // start() 同步完成：调用方紧接着 openStream 时窗口已经可用。
+            self.prepareForHandshake()
             self.startTransport()
         }
     }
@@ -386,18 +412,25 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // MARK: - 握手启动
 
-    private func beginHandshake() {
+    /// UDP 就绪前就要确定的状态：CID、flow control 窗口、缓存的对端
+    /// transport parameters、拥塞控制。这样 start() 之后立刻 openStream +
+    /// send 的 0-RTT 数据有正确的发送窗口。
+    private func prepareForHandshake() {
         sourceConnectionID = randomConnectionID()
         originalDestinationConnectionID = randomConnectionID()
         destinationConnectionID = originalDestinationConnectionID
         localMaxData = configuration.initialMaxData
         localMaxStreamData = configuration.initialMaxStreamData
         congestionControl = makeCongestionControl()
+        prepareSessionResumption()
         cryptoStreams = Dictionary(uniqueKeysWithValues: QUICEncryptionLevel.allCases.map {
             ($0, QUICCryptoStream())
         })
         resetPacketState()
         deriveInitialKeys()
+    }
+
+    private func beginHandshake() {
         idleDeadline = SwiftQUICConnection.now() + configuration.handshakeTimeout
         guard startTLS() else { return }
         scheduleTimer()
@@ -424,6 +457,120 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stats.congestionControl = congestionControl.name
         stats.pacingRate = congestionControl.pacingRate
         stats.ackRate = congestionControl.ackRate
+    }
+
+    // MARK: - 0-RTT / 会话恢复
+
+    private func prepareSessionResumption() {
+        guard let cache = configuration.sessionCache else { return }
+        let alpn = configuration.alpn.first ?? ""
+        let key = SessionCacheKey(host: host, port: port, alpn: alpn,
+                                  serverName: configuration.serverName)
+        sessionCacheKey = key
+        guard let entry = cache.entry(host: key.host, port: key.port,
+                                      alpn: key.alpn, serverName: key.serverName)
+        else { return }
+        resumptionSession = entry.session
+        guard let cached = try? QUICPeerTransportParameters.parse(
+            [UInt8](entry.peerTransportParameters)) else {
+            qlog?.event("connectivity:session_resumption_uncached_params", [:])
+            return
+        }
+        earlyPeerTransportParameters = cached
+        // 0-RTT 在握手完成前就要按缓存的 limits 发包。
+        peerTransportParameters = cached
+        peerMaxData = cached.initialMaxData
+        peerMaxStreamsBidi = cached.initialMaxStreamsBidi
+        maxAckDelay = Double(cached.maxAckDelay) / 1000
+        qlog?.event("connectivity:session_resumption_loaded", [
+            "session_bytes": entry.session.count,
+            "transport_params_bytes": entry.peerTransportParameters.count,
+            "age_seconds": entry.age,
+        ])
+    }
+
+    private func handleSessionTicket(_ blob: Data) {
+        stats.sessionTicketsReceived += 1
+        qlog?.event("connectivity:session_ticket", ["bytes": blob.count])
+        guard let cache = configuration.sessionCache,
+              let key = sessionCacheKey,
+              let transportParams = tls?.peerTransportParams else { return }
+        let entry = QUICSessionCacheEntry(
+            session: blob,
+            peerTransportParameters: transportParams,
+            savedAt: Date())
+        cache.store(entry, host: key.host, port: key.port, alpn: key.alpn,
+                    serverName: key.serverName)
+    }
+
+    /// 服务端拒绝 0-RTT：丢弃已发的 0-RTT 包，把流数据排回重传队列，
+    /// 重置 TLS 后按 1-RTT 继续握手并重发。
+    private func handleEarlyDataRejection() {
+        stats.earlyDataRejected = true
+        earlyDataKeys = QUICKeySet()
+        qlog?.event("connectivity:early_data_rejected", [:])
+        var releasedBytes = 0
+        for (_, packet) in sentPackets[.application] ?? [:] {
+            releasedBytes += packet.size
+            for frame in packet.frames {
+                switch frame {
+                case .stream(let id, let offset, let length, let fin):
+                    guard let stream = streams[id] else { continue }
+                    if fin { stream.finSent = false }
+                    if length > 0 {
+                        stream.retransmit.append(
+                            offset..<(offset + UInt64(length)))
+                    }
+                case .control:
+                    flowControlDirty = true
+                case .datagram:
+                    stats.datagramsDropped += 1
+                case .crypto, .ping:
+                    break
+                }
+            }
+        }
+        sentPackets[.application] = [:]
+        bytesInFlight = max(0, bytesInFlight - releasedBytes)
+        ackStates[.application] = QUICAckState()
+        guard let tls else { return }
+        do {
+            try tls.resetEarlyDataReject()
+            try tls.start()
+        } catch {
+            fail(.tls("0-RTT 回退失败：\(error)"))
+            return
+        }
+        if tls.isHandshakeComplete {
+            finishHandshakeIfNeeded()
+        } else {
+            sendPending()
+        }
+    }
+
+    /// RFC 9000 §7.4.1：接受 0-RTT 时，服务端不能把缓存里的 limits 调低。
+    private func verifyCachedTransportParameters(
+        _ parameters: QUICPeerTransportParameters) -> Bool {
+        guard stats.earlyDataAccepted,
+              let cached = earlyPeerTransportParameters else { return true }
+        let violations: [String] = [
+            parameters.initialMaxData < cached.initialMaxData
+                ? "initial_max_data" : nil,
+            parameters.initialMaxStreamDataBidiRemote
+                < cached.initialMaxStreamDataBidiRemote
+                ? "initial_max_stream_data_bidi_remote" : nil,
+            parameters.initialMaxStreamsBidi < cached.initialMaxStreamsBidi
+                ? "initial_max_streams_bidi" : nil,
+            parameters.activeConnectionIDLimit < cached.activeConnectionIDLimit
+                ? "active_connection_id_limit" : nil,
+        ].compactMap { $0 }
+        guard violations.isEmpty else {
+            fail(.protocolViolation(
+                "接受 0-RTT 却降低了缓存的 transport limits：\(violations.joined(separator: ", "))"),
+                 code: .protocolViolation)
+            return false
+        }
+        return true
     }
 
     private func resetPacketState() {
@@ -461,10 +608,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 serverName: configuration.serverName,
                 alpn: configuration.alpn,
                 insecure: configuration.insecure,
-                transportParams: Data(parameters.encoded()))
+                transportParams: Data(parameters.encoded()),
+                session: resumptionSession,
+                enableEarlyData: resumptionSession != nil
+                    && configuration.enableEarlyData)
             tls = client
             client.handshakeDataHandler = { [weak self] level, data in
                 self?.appendHandshakeData(level: level, data: data)
+            }
+            client.sessionHandler = { [weak self] blob in
+                self?.handleSessionTicket(blob)
+            }
+            client.earlyDataRejectedHandler = { [weak self] in
+                self?.pendingEarlyDataRejection = true
             }
             client.flushHandler = {}
             client.alertHandler = { [weak self] level, alert in
@@ -479,6 +635,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             fail(.tls("\(error)"))
             return false
         }
+        if tls?.isEarlyDataOffered == true {
+            stats.earlyDataOffered = true
+            qlog?.event("connectivity:early_data_offered", [:])
+        }
         sendPending()
         return true
     }
@@ -491,7 +651,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func installSecrets(level: Int, read: Data?, write: Data?,
                                 cipherID: UInt16) {
         guard let encryptionLevel = QUICEncryptionLevel(rawValue: level),
-              encryptionLevel == .handshake || encryptionLevel == .application else {
+              encryptionLevel == .earlyData || encryptionLevel == .handshake
+                || encryptionLevel == .application else {
             return  // Initial 密钥由 QUIC 层自己从 DCID 派生
         }
         guard let suite = QUICCipherSuite.from(cipherID: cipherID) else {
@@ -499,6 +660,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
             return
         }
         stats.cipherSuite = cipherID
+        if encryptionLevel == .earlyData {
+            // 客户端只发送 0-RTT，不接收。
+            if let write, !write.isEmpty {
+                earlyDataKeys.write = QUICPacketProtection(
+                    secret: [UInt8](write), suite: suite)
+            }
+            qlog?.event("connectivity:early_data_keys", ["has_write": write != nil])
+            return
+        }
+        if encryptionLevel == .handshake {
+            // 收到 ServerHello（Handshake 读密钥）后客户端不能再发 0-RTT。
+            earlyDataKeys = QUICKeySet()
+        }
         var keys = encryptionLevel == .handshake ? handshakeKeys : applicationKeys
         if let read, !read.isEmpty {
             keys.read = QUICPacketProtection(secret: [UInt8](read), suite: suite)
@@ -908,7 +1082,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             fail(.tls("\(error)"))
             return
         }
-        if tls.isHandshakeComplete {
+        if pendingEarlyDataRejection {
+            pendingEarlyDataRejection = false
+            handleEarlyDataRejection()
+        } else if tls.isHandshakeComplete {
             finishHandshakeIfNeeded()
         }
     }
@@ -928,10 +1105,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
             fail(.protocolViolation("\(error)"), code: .transportParameterError)
             return
         }
+        guard verifyCachedTransportParameters(parameters) else { return }
         peerTransportParameters = parameters
         peerMaxData = parameters.initialMaxData
         peerMaxStreamsBidi = parameters.initialMaxStreamsBidi
         peerMaxDatagramFrameSize = parameters.maxDatagramFrameSize
+        stats.sessionResumed = tls.isSessionReused
+        stats.earlyDataAccepted = tls.isEarlyDataAccepted
+        earlyDataKeys = QUICKeySet()
         maxAckDelay = Double(parameters.maxAckDelay) / 1000
         stats.peerMaxData = peerMaxData
         stats.peerMaxStreamsBidi = peerMaxStreamsBidi
@@ -950,6 +1131,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             "duration_ms": stats.handshakeDuration * 1000,
             "alpn": stats.negotiatedALPN,
             "cipher": stats.cipherSuite,
+            "session_resumed": stats.sessionResumed,
+            "early_data_accepted": stats.earlyDataAccepted,
+            "early_data_rejected": stats.earlyDataRejected,
         ])
         let completion = startCompletion
         startCompletion = nil
@@ -1008,6 +1192,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             return
         }
         guard end <= stream.recvLimit else {
+            log("stream \(id) end=\(end) recvLimit=\(stream.recvLimit) offset=\(offset) count=\(data.count) localMaxStreamData=\(localMaxStreamData)")
             fail(.protocolViolation("流数据超过接收窗口"), code: .flowControlError)
             return
         }
@@ -1257,7 +1442,51 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if connectedOnce {
             sendApplicationIfNeeded()
         } else {
+            sendEarlyDataIfNeeded()
             sendAckOnlyIfNeeded(space: .application)
+        }
+    }
+
+    /// 用 0-RTT 密钥把已排队的流数据发出去。0-RTT 与 1-RTT 共用
+    /// application 包号空间；丢包重传会自然落到 1-RTT 路径。
+    private func sendEarlyDataIfNeeded() {
+        guard !connectedOnce, let write = earlyDataKeys.write else { return }
+        let space = QUICPacketSpace.application
+        // 0-RTT 包在建握手密钥之前发出，DCID 仍是客户端随机选的 ODCID。
+        let destination = destinationConnectionID
+        let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
+        while true {
+            var writer = QUICWriter()
+            var sentFrames: [QUICSentFrame] = []
+            while writer.count < payloadLimit {
+                if bytesInFlight > 0,
+                   bytesInFlight + writer.count + 100
+                    > congestionControl.congestionWindow,
+                   !sentFrames.isEmpty {
+                    break
+                }
+                guard let chunk = nextStreamChunk(
+                    maxBytes: payloadLimit - writer.count) else {
+                    break
+                }
+                QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
+                                 fin: chunk.fin, data: chunk.data)
+                    .append(to: &writer)
+                sentFrames.append(.stream(id: chunk.streamID, offset: chunk.offset,
+                                          length: chunk.data.count, fin: chunk.fin))
+                stats.earlyDataBytesSent += chunk.data.count
+            }
+            if writer.count == 0 { break }
+            let number = nextPacketNumber[space] ?? 0
+            nextPacketNumber[space] = number + 1
+            let bytes = QUICPacketCodec.buildLong(
+                type: .zeroRTT,
+                destinationConnectionID: destination,
+                sourceConnectionID: sourceConnectionID, token: [],
+                packetNumber: number, frames: writer.bytes, keys: write)
+            recordAndSend(packet: bytes, space: space, number: number,
+                          frames: sentFrames, ackEliciting: true)
+            if sentFrames.isEmpty { break }
         }
     }
 
@@ -1722,6 +1951,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         serverConnectionID = nil
         handshakeKeys = QUICKeySet()
         applicationKeys = QUICKeySet()
+        earlyDataKeys = QUICKeySet()
+        pendingEarlyDataRejection = false
         discardInitialKeys = false
         tls = nil
         deriveInitialKeys()
@@ -1746,6 +1977,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         cryptoReceivedPending.removeAll()
         handshakeKeys = QUICKeySet()
         applicationKeys = QUICKeySet()
+        earlyDataKeys = QUICKeySet()
+        pendingEarlyDataRejection = false
         serverConnectionID = nil
         tls = nil
         deriveInitialKeys()

@@ -15,6 +15,8 @@ import Foundation
 ///   QUIC_TEST_BENCH=1        只跑吞吐基准
 ///   QUIC_TEST_BENCH_BYTES    基准字节数，默认 2 MiB
 ///   QUIC_TEST_REQUIRE_LOSS=1 基准要求出现丢包（丢包注入下验证固定速率）
+///   QUIC_TEST_EARLY=accept|reject  跑 0-RTT / 会话恢复自检
+///   QUIC_TEST_EARLY_CACHE_DIR      会话缓存落盘目录（验证 App Group 式持久化）
 @main
 struct SwiftQUICSelfTest {
     static func main() async {
@@ -34,6 +36,23 @@ struct SwiftQUICSelfTest {
         }
         let host = env["QUIC_TEST_HOST"] ?? "127.0.0.1"
         let alpn = env["QUIC_TEST_ALPN"] ?? "echo"
+
+        if let mode = env["QUIC_TEST_EARLY"], !mode.isEmpty {
+            do {
+                let cacheDirectory = env["QUIC_TEST_EARLY_CACHE_DIR"].map {
+                    URL(fileURLWithPath: $0)
+                }
+                try await withTimeout(seconds: 60) {
+                    try await runEarlyDataTest(
+                        host: host, port: port, alpn: alpn, mode: mode,
+                        cacheDirectory: cacheDirectory)
+                }
+                exit(0)
+            } catch {
+                print("FAIL \(error)")
+                exit(1)
+            }
+        }
 
         var configuration = SwiftQUICConnection.Configuration(alpn: [alpn])
         configuration.serverName = env["QUIC_TEST_SNI"]
@@ -91,9 +110,11 @@ struct SwiftQUICSelfTest {
                      stats.bytesInFlight, stats.negotiatedALPN, stats.cipherSuite) +
               "datagrams_sent=\(stats.datagramsSent) " +
               "datagrams_received=\(stats.datagramsReceived) " +
-              String(format: "cc=%@ pacing=%.2fMiB/s ack_rate=%.2f",
+              String(format: "cc=%@ pacing=%.2fMiB/s ack_rate=%.2f ",
                      stats.congestionControl, stats.pacingRate / 1024 / 1024,
-                     stats.ackRate))
+                     stats.ackRate) +
+              "resumed=\(stats.sessionResumed ? 1 : 0) " +
+              "tickets=\(stats.sessionTicketsReceived)")
         connection.close()
         print("PASS SwiftQUIC 1-RTT 双向流回显 1KB/64KB")
         exit(0)
@@ -134,6 +155,120 @@ struct SwiftQUICSelfTest {
             }
         }
         print("PASS 流 \(stream.id) 回显 \(byteCount) 字节一致")
+    }
+
+    /// 0-RTT / 会话恢复：第一条连接拿 ticket，第二条连接用缓存的
+    /// SSL_SESSION + transport parameters 在握手完成前发数据。
+    private static func runEarlyDataTest(host: String, port: UInt16,
+                                         alpn: String, mode: String,
+                                         cacheDirectory: URL?) async throws {
+        let cache = QUICSessionCache(directory: cacheDirectory)
+
+        var firstConfig = SwiftQUICConnection.Configuration(alpn: [alpn])
+        firstConfig.serverName = "localhost"
+        firstConfig.insecure = true
+        firstConfig.idleTimeout = 20
+        firstConfig.sessionCache = cache
+        let first = SwiftQUICConnection(host: host, port: port,
+                                        configuration: firstConfig)
+        do {
+            try await connect(first)
+            print("PASS 首次完整握手（准备 session ticket）")
+            try await runEchoTest(connection: first, streamIndex: 0,
+                                  byteCount: 1024)
+            var waited = 0.0
+            while first.statistics().sessionTicketsReceived == 0, waited < 5 {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                waited += 0.05
+            }
+            let tickets = first.statistics().sessionTicketsReceived
+            guard tickets > 0 else {
+                throw QUICError.connection("没有收到 NewSessionTicket")
+            }
+            print("PASS 收到 NewSessionTicket（\(tickets) 张）")
+        } catch {
+            first.close()
+            throw error
+        }
+        first.close()
+
+        // 配置了目录时换一个全新 cache 实例，验证 ticket 真的落盘并可读。
+        let secondCache: QUICSessionCache
+        if let cacheDirectory {
+            secondCache = QUICSessionCache(directory: cacheDirectory)
+            guard secondCache.entry(host: host, port: port, alpn: alpn,
+                                    serverName: "localhost") != nil else {
+                throw QUICError.connection("session ticket 没有落盘或读不回来")
+            }
+            print("PASS session ticket 落盘后可重新加载")
+        } else {
+            secondCache = cache
+        }
+
+        var secondConfig = SwiftQUICConnection.Configuration(alpn: [alpn])
+        secondConfig.serverName = "localhost"
+        secondConfig.insecure = true
+        secondConfig.idleTimeout = 20
+        secondConfig.sessionCache = secondCache
+        secondConfig.enableEarlyData = true
+        let second = SwiftQUICConnection(host: host, port: port,
+                                         configuration: secondConfig)
+        do {
+            // 先同步调用 start（只投递到连接队列），再 openStream；连接队列
+            // 的 FIFO 保证 beginHandshake 已执行，0-RTT 密钥已就绪。
+            let waiter = HandshakeWaiter()
+            second.start { result in waiter.finish(result) }
+            let stream = second.openStream()
+            let payload = pattern(count: 8192, seed: 0xEE)
+            try await sendAll(stream, payload)
+            stream.finishSend()
+            try await withTimeout(seconds: 20) { try await waiter.wait() }
+            print("PASS 恢复连接的握手完成")
+
+            var received = Data()
+            while received.count < payload.count {
+                let (chunk, eof, error) = try await receiveSome(
+                    stream, maximumLength: min(64 * 1024,
+                                               payload.count - received.count))
+                if let error { throw error }
+                if let chunk { received.append(chunk) }
+                if eof { break }
+            }
+            guard received == payload else {
+                throw QUICError.connection(
+                    "0-RTT 回显不一致：发送 \(payload.count) 字节，收到 \(received.count) 字节")
+            }
+
+            let stats = second.statistics()
+            guard stats.sessionResumed else {
+                throw QUICError.connection("第二次握手没有恢复 TLS session")
+            }
+            guard stats.earlyDataOffered else {
+                throw QUICError.connection("TLS 没有提供 0-RTT 密钥")
+            }
+            guard stats.earlyDataBytesSent > 0 else {
+                throw QUICError.connection("没有在 0-RTT 阶段发出数据")
+            }
+            if mode == "accept" {
+                guard stats.earlyDataAccepted, !stats.earlyDataRejected else {
+                    throw QUICError.connection("期望 0-RTT 被接受，实际被拒绝")
+                }
+            } else {
+                guard stats.earlyDataRejected, !stats.earlyDataAccepted else {
+                    throw QUICError.connection("期望 0-RTT 被拒绝，实际被接受")
+                }
+            }
+            print(String(
+                format: "PASS 0-RTT %@：resumed=1 offered=1 early_bytes=%d "
+                    + "accepted=%@ rejected=%@，数据回显一致",
+                mode, stats.earlyDataBytesSent,
+                stats.earlyDataAccepted ? "1" : "0",
+                stats.earlyDataRejected ? "1" : "0"))
+        } catch {
+            second.close()
+            throw error
+        }
+        second.close()
     }
 
     /// 固定字节数的回显吞吐基准。Brutal 下额外断言吞吐接近配置速率
@@ -343,6 +478,40 @@ struct SwiftQUICSelfTest {
             bytes[index] = UInt8((state >> 24) & 0xff)
         }
         return Data(bytes)
+    }
+
+    /// 等待 start 的 completion，同时允许在等待前先发 0-RTT 数据。
+    private final class HandshakeWaiter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<Void, Error>?
+        private var continuation: CheckedContinuation<Void, Error>?
+
+        func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            if let continuation {
+                self.continuation = nil
+                lock.unlock()
+                continuation.resume(with: result)
+            } else {
+                self.result = result
+                lock.unlock()
+            }
+        }
+
+        func wait() async throws {
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if let result {
+                    self.result = nil
+                    lock.unlock()
+                    continuation.resume(with: result)
+                } else {
+                    self.continuation = continuation
+                    lock.unlock()
+                }
+            }
+        }
     }
 
     private static func checkInitialKeys() -> Bool {

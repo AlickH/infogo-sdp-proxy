@@ -59,6 +59,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \
     ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift \
     ne/Proxy/SwiftQUIC/QUICPacket.swift \
     ne/Proxy/SwiftQUIC/QUICFrames.swift \
     ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
@@ -72,8 +73,10 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
 
 SERVER_PID=""
 PROXY_PID=""
+REJECT_PID=""
 cleanup() {
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
+    [ -n "$REJECT_PID" ] && kill "$REJECT_PID" 2>/dev/null || true
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -208,5 +211,36 @@ if [ "${LOSS:-0}" = "1" ]; then
 else
     run_bench newreno 0 QUIC_TEST_CC=newreno
     run_bench brutal "$BRUTAL_TX" QUIC_TEST_CC=brutal QUIC_TEST_TX_RATE="$BRUTAL_TX"
+fi
+# 0-RTT / 会话恢复：accept 用主服务端（会签发 ticket），reject 另起一个
+# 恢复会话但拒绝 0-RTT 的服务端。
+if [ "${EARLY:-1}" = "1" ]; then
+    run_early() {
+        local mode="$1"
+        local test_port="$2"
+        local cache_dir="$D/session-cache-$mode"
+        rm -rf "$cache_dir"
+        echo "==> 0-RTT $mode"
+        QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$test_port" \
+        QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+        QUIC_TEST_EARLY="$mode" QUIC_TEST_EARLY_CACHE_DIR="$cache_dir" \
+            "$D/probe"
+    }
+    run_early accept "$TEST_PORT"
+
+    REJECT_PORT=$(free_udp_port)
+    "$PY" Tools/SwiftQUICEchoServer/echo_server.py \
+        --host 127.0.0.1 --port "$REJECT_PORT" \
+        --cert "$D/cert.pem" --key "$D/key.pem" --reject-early-data \
+        > "$D/server-reject.log" 2>&1 &
+    REJECT_PID=$!
+    for _ in $(seq 1 100); do
+        grep -q READY "$D/server-reject.log" 2>/dev/null && break
+        sleep 0.05
+    done
+    if ! grep -q READY "$D/server-reject.log" 2>/dev/null; then
+        echo "aioquic reject 服务端启动失败"; cat "$D/server-reject.log"; exit 1
+    fi
+    run_early reject "$REJECT_PORT"
 fi
 echo "==> OK"

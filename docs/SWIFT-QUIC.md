@@ -5,7 +5,7 @@
 仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
 
 阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
-→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前两项已完成，
+→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前三项已完成，
 其余留在文末「未实现 / 已知边界」。
 
 ## 目录
@@ -15,6 +15,7 @@ ne/Proxy/SwiftQUIC/
   QUICVarint.swift            varint、读写游标、区间集合
   QUICCrypto.swift            HKDF-Expand-Label、Initial 密钥、AEAD、头保护
   QUICCongestionControl.swift NewReno / Brutal 可插拔拥塞控制 + pacing
+  QUICSessionCache.swift      TLS session ticket + transport params 缓存
   QUICPacket.swift            长/短包头、包号编解码、头保护、AEAD 保护
   QUICFrames.swift            QUIC v1 帧编解码
   QUICTransportParameters.swift  transport parameters 编解码与校验
@@ -179,6 +180,37 @@ config.brutalRXRate = 100_000_000    // bit/s，服务端发往客户端（对�
   对称性，发送侧不使用；
 - 统计与 qlog 增加 `cc` / `pacing_rate` / `ack_rate`。
 
+### 0-RTT 与会话恢复
+
+```swift
+var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
+// 内存池；传 directory 时落盘（App Group 容器或沙盒受保护目录）
+let cache = QUICSessionCache(directory: appGroupURL)
+config.sessionCache = cache
+config.enableEarlyData = true
+```
+
+- BoringSSL 侧：`SSL_CTX_sess_set_new_cb` 收 NewSessionTicket，
+  `SSL_SESSION_to_bytes` 序列化后交给缓存；下次 `SSL_SESSION_from_bytes`
+  + `SSL_set_session`，并调用 `SSL_set_early_data_enabled`。
+  （这一版 BoringSSL 没有 `SSL_set_quic_early_data_enabled`，QUIC 模式
+  使用通用的 `SSL_set_early_data_enabled`；Key Phase 与 0-RTT 密钥仍由
+  QUIC 层从 traffic secret 派生。）
+- 缓存按 `host|port|alpn|SNI` 索引，同时保存 ticket 与**签发时的服务端
+  transport parameters**；0-RTT 发包用缓存 TP 做流控，因为真实 TP 要到
+  EncryptedExtensions 才到。
+- 0-RTT 数据走 CRYPTO level 1 的写密钥，QUIC 层用 0-RTT 长头包发送；
+  收到 ServerHello（安装 Handshake 读密钥）后立即停止 0-RTT，剩余数据
+  等 1-RTT 密钥。
+- 服务端拒绝 0-RTT 时：丢弃已发的 0-RTT 包、清空 application ACK 状态、
+  把 STREAM 区间排回重传队列，调用 `SSL_reset_early_data_reject` 后
+  继续握手，同一连接内以 1-RTT 重发，不断连。
+- 服务端接受 0-RTT 时按 RFC 9000 §7.4.1 校验新 TP 没有降低缓存的
+  `initial_max_data` / `initial_max_stream_data_bidi_remote` /
+  `initial_max_streams_bidi` / `active_connection_id_limit`。
+- 安全边界：0-RTT 数据可被重放，调用方只能放幂等请求（例如 Hysteria2
+  的 UDP 需要自己保证）；API 不替调用方判断。
+
 ### 与现有 ngtcp2 栈的对应关系
 
 | ngtcp2 / 现有封装 | SwiftQUIC |
@@ -225,7 +257,16 @@ config.brutalRXRate = 100_000_000    // bit/s，服务端发往客户端（对�
      （ackRate 补偿到 0.90），并确认出现丢包/PTO；应用层回显完成时间会
      被 aioquic 服务端自己的 NewReno 恢复拖慢，因此固定速率以 qlog 的
      `SENDRATE`（客户端实际发送流数据的速率）为准。
-7. 丢包恢复：
+7. 0-RTT / 会话恢复（`EARLY=1`，默认开启）：
+   - 第一条连接收到 NewSessionTicket（aioquic 服务端日志
+     `TICKET stored ... max_early_data=4294967295`）；
+   - 缓存条目写入 App Group 式目录，用新的 `QUICSessionCache` 实例可读回；
+   - 第二条连接 `SSL_session_reused=1`，在握手完成前用 0-RTT 发出 8192
+     字节，服务端回显逐字节一致；`early_bytes=8192 accepted=1`；
+   - 服务端恢复会话但拒绝 0-RTT（`--reject-early-data`，
+     `TICKET hit` 后去掉 max_early_data）时，客户端 `early_rejected=1`，
+     同一连接回退到 1-RTT 重发，8192 字节回显仍一致。
+8. 丢包恢复：
    - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
    - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
      仍逐字节一致。
@@ -266,10 +307,9 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 
 ## 未实现 / 已知边界（阶段 2+）
 
-- **0-RTT / session resumption**：BoringSSL 已能处理
-  NewSessionTicket（post-handshake CRYPTO 会喂给
-  `SSL_process_quic_post_handshake`），但没有 session ticket 存储、
-  没有 0-RTT 密钥/发送路径。
+- **0-RTT 的其他边界**：DATAGRAM 不在 0-RTT 阶段发送（握手完成后才允许
+  调用 `openDatagramTransport().send`）；ticket 过期/服务端不认 ticket 时
+  退回完整握手（未单独造测试场景）。
 - **连接迁移**：没有路径验证、没有 CID 轮换、没有 `NEW_CONNECTION_ID`
   切换；`PATH_CHALLENGE` 只做应答。服务端给的新 CID 只记入 qlog。
 - **ECN / PMTU 发现**：拥塞控制已可插拔并有 Brutal pacing，但没有 ECN、
@@ -297,5 +337,4 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
    节点跑 1 KB/64 KB/大流量回归。
 2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
-3. 继续阶段 2：0-RTT ticket 缓存、Key Update、连接迁移（CID +
-   PATH_CHALLENGE）。
+3. 继续阶段 2：Key Update、连接迁移（CID + PATH_CHALLENGE）。
