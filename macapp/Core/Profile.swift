@@ -800,3 +800,19 @@ struct ProfileRule: Equatable {
         return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve)
     }
 }
+
+
+extension Profile {
+    /// 机场常把「剩余流量：3.11 TB」「套餐到期：长期有效」这类**信息节点**
+    /// 塞进 `proxies` 或策略组里。它们没有可拨号的服务器地址，auto 组一旦
+    /// 选中就会表现为「节点都在、但代理全不通」。
+    ///
+    /// 订阅自己的 `exclude-filter` 能挡掉大部分，但很多机场不写；这里给一层
+    /// 兜底：按名字特征识别，只在自动选择（url-test/fallback/smart）时跳过。
+    static func isInfoNode(_ name: String) -> Bool {
+        let n = name.lowercased()
+        let keys = ["剩余流量", "套餐到期", "到期时间", "过期时间", "官网", "重置",
+                    "流量重置", "expire", "traffic", "reset"]
+        return keys.contains { n.contains($0) }
+    }
+}

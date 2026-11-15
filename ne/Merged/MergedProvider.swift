@@ -452,7 +452,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             // fallback：按顺序取第一个健康的。流式上游没有 health()，
             // 用「测到过延迟」作为可用判据。
             if g.type.lowercased() == "fallback" {
-                for member in g.proxies where !LatencyStore.shared.isFailing(member) {
+                for member in g.proxies where !LatencyStore.shared.isFailing(member)
+                    && !Profile.isInfoNode(member) {
                     if let e = byName[member.lowercased()] {
                         if e.health() != false { return .tunnel(e) }
                     } else if streamNames.contains(member), let st = stream,
@@ -469,7 +470,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             if g.isAutoSelect {
                 var tunnelBest: (TunnelEngine, Double)?
                 var streamBest: (String, Double)?
-                for member in g.proxies where !LatencyStore.shared.isFailing(member) {
+                for member in g.proxies where !LatencyStore.shared.isFailing(member)
+                    && !Profile.isInfoNode(member) {
                     if let e = byName[member.lowercased()] {
                         if let rtt = LatencyStore.shared.latency(for: e.name) {
                             if tunnelBest == nil || rtt < tunnelBest!.1 { tunnelBest = (e, rtt) }
@@ -501,6 +503,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 全部都在冷却里时再退回第一个（否则一次失败就会让整组不可用）。
             func firstUsable(skippingFailing: Bool) -> Outbound? {
                 for member in g.proxies {
+                    if Profile.isInfoNode(member) { continue }
                     if skippingFailing, LatencyStore.shared.isFailing(member) { continue }
                     if let e = byName[member.lowercased()] {
                         if g.type.lowercased() == "select" {

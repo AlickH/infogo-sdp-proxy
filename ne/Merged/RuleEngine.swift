@@ -43,9 +43,21 @@ struct RoutingRule {
     }
 
     let match: Match
+    /// 构建时解析出的出站。**策略组会变化**，所以命中后还要用 policy
+    /// 重新解析一次；这里保留构建时结果作为兜底（解析失败时用它）。
     let outbound: Outbound
     /// 规则原文，用于日志与界面展示
     let source: String
+    /// 第三段写的策略名。DIRECT/REJECT 不需要重解析；策略组需要在每次
+    /// 命中时重新解析，才能让成员状态、故障冷却立刻生效。
+    let policy: String?
+
+    init(match: Match, outbound: Outbound, source: String, policy: String? = nil) {
+        self.match = match
+        self.outbound = outbound
+        self.source = source
+        self.policy = policy
+    }
 
     func matches(_ ctx: MatchContext) -> Bool {
         switch match {
@@ -101,15 +113,45 @@ final class RuleEngine {
     /// 没有 final 规则时的默认出站
     private let defaultOutbound: Outbound?
 
+    /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
+    private let resolvePolicy: (String) -> Outbound?
+    /// 解析结果短缓存：包级热路径上不必每包都遍历策略组。
+    private let resolveLock = NSLock()
+    private var resolveCache: [String: (Outbound, Date)] = [:]
+    private static let resolveCacheTTL: TimeInterval = 3
+
     /// 命中次数统计（诊断用，仅记录前若干条规则）
     private let hitLock = NSLock()
     private var hits: [Int] = []
 
-    init(rules: [RoutingRule], defaultOutbound: Outbound?) {
+    init(rules: [RoutingRule], defaultOutbound: Outbound?,
+         resolvePolicy: @escaping (String) -> Outbound? = { _ in nil }) {
         self.rules = rules.filter { if case .final = $0.match { return false } else { return true } }
         self.finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
         self.defaultOutbound = defaultOutbound
+        self.resolvePolicy = resolvePolicy
         self.hits = Array(repeating: 0, count: rules.count)
+    }
+
+    /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
+    private func resolved(_ rule: RoutingRule) -> Outbound {
+        guard let policy = rule.policy else { return rule.outbound }
+        let key = policy.lowercased()
+        if key == "direct" || key == "reject" { return rule.outbound }
+
+        resolveLock.lock()
+        if let c = resolveCache[key],
+           Date().timeIntervalSince(c.1) < Self.resolveCacheTTL {
+            resolveLock.unlock()
+            return c.0
+        }
+        resolveLock.unlock()
+
+        let out = resolvePolicy(policy) ?? rule.outbound
+        resolveLock.lock()
+        resolveCache[key] = (out, Date())
+        resolveLock.unlock()
+        return out
     }
 
     /// 按规则顺序匹配出站。没有命中任何规则时返回默认出站。
@@ -118,13 +160,13 @@ final class RuleEngine {
     func outbound(for ctx: MatchContext) -> Outbound? {
         for (i, rule) in rules.enumerated() where rule.matches(ctx) {
             noteHit(i)
-            return rule.outbound
+            return resolved(rule)
         }
         return defaultOutbound
     }
 
     /// FINAL 规则配置的出站（可能为 nil，表示用户没配）
-    var finalOutbound: Outbound? { finalRule?.outbound }
+    var finalOutbound: Outbound? { finalRule.map { resolved($0) } }
 
     var hasFinal: Bool { finalRule != nil }
 
@@ -181,7 +223,8 @@ final class RuleEngine {
 
             // MATCH 是兜底：单独存放，不参与常规匹配
             if r.kind == .match {
-                finalRule = RoutingRule(match: .final, outbound: outbound, source: line)
+                finalRule = RoutingRule(match: .final, outbound: outbound,
+                                        source: line, policy: r.policy)
                 continue
             }
 
@@ -197,7 +240,7 @@ final class RuleEngine {
                 var expanded = 0
                 for entry in entries {
                     guard let sub = ProfileRule.parse(entry + "," + r.policy) else { continue }
-                    if let rule = makeRule(sub, outbound: outbound,
+                    if let rule = makeRule(sub, outbound: outbound, policy: r.policy,
                                            source: "\(entry),\(r.policy)") {
                         rules.append(rule)
                         expanded += 1
@@ -210,7 +253,7 @@ final class RuleEngine {
             // 单条解析与规则集展开共用 makeRule，避免两处逻辑分叉
             // ——之前两条路径各写一套 switch，加类型时必须同时改两处，
             // 漏一处该类型就静默失效。
-            if let rule = makeRule(r, outbound: outbound, source: line) {
+            if let rule = makeRule(r, outbound: outbound, policy: r.policy, source: line) {
                 rules.append(rule)
             } else {
                 Diag.log("rule", "忽略无效规则: \(line)")
@@ -243,29 +286,30 @@ final class RuleEngine {
     /// 把一条解析好的规则转成 RoutingRule。
     /// 单条解析与规则集展开共用，避免两处逻辑分叉。
     private static func makeRule(_ r: ProfileRule, outbound: Outbound,
+                                 policy: String? = nil,
                                  source: String) -> RoutingRule? {
         switch r.kind {
         case .domain:
             return RoutingRule(match: .domain(r.value.lowercased()),
-                               outbound: outbound, source: source)
+                               outbound: outbound, source: source, policy: policy)
         case .domainSuffix:
             let v = r.value.lowercased().hasPrefix(".")
                 ? String(r.value.lowercased().dropFirst()) : r.value.lowercased()
-            return RoutingRule(match: .domainSuffix(v), outbound: outbound, source: source)
+            return RoutingRule(match: .domainSuffix(v), outbound: outbound, source: source, policy: policy)
         case .domainKeyword:
             guard !r.value.isEmpty else { return nil }
             return RoutingRule(match: .domainKeyword(r.value.lowercased()),
-                               outbound: outbound, source: source)
+                               outbound: outbound, source: source, policy: policy)
         case .ipCIDR:
             guard let prefix = IPPrefix(cidr: r.value) else { return nil }
-            return RoutingRule(match: .ipCIDR(prefix), outbound: outbound, source: source)
+            return RoutingRule(match: .ipCIDR(prefix), outbound: outbound, source: source, policy: policy)
         case .port:
             guard let port = UInt16(r.value), port > 0 else { return nil }
-            return RoutingRule(match: .port(port), outbound: outbound, source: source)
+            return RoutingRule(match: .port(port), outbound: outbound, source: source, policy: policy)
         case .geoip:
             let code = r.value.uppercased()
             guard !code.isEmpty else { return nil }
-            return RoutingRule(match: .geoip(code), outbound: outbound, source: source)
+            return RoutingRule(match: .geoip(code), outbound: outbound, source: source, policy: policy)
         case .ruleSet, .match:
             return nil
         }
