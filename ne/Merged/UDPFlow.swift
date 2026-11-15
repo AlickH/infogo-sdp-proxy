@@ -1,6 +1,6 @@
 import Foundation
 
-/// Hysteria2 UDP 会话的抽象；生产实现走 Go 桥，自检用 mock。
+/// Hysteria2 UDP 会话的抽象；生产实现是 `Hysteria2UDPTransport`，自检用 mock。
 protocol UDPFlowTransport: AnyObject {
     func send(_ payload: Data, host: String, port: UInt16) -> Error?
     /// 阻塞读取一个响应；连接关闭/失败返回 nil。

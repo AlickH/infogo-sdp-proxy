@@ -79,6 +79,9 @@ struct EasyTierNetTest {
         if let tcpPort = options.int("tcp-listen") {
             listeners.append("tcp://127.0.0.1:\(tcpPort)")
         }
+        if let wsPort = options.int("ws-listen") {
+            listeners.append("ws://127.0.0.1:\(wsPort)")
+        }
         var exitNodes: [String] = []
         if let value = options.value("exit-nodes") {
             exitNodes = value.split(separator: ",").map(String.init)

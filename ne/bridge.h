@@ -4,6 +4,8 @@
 #include "hev_shim.h"
 // ShadowQuic 原生客户端（QUIC + JLS，ObjC++ 实现）
 #import "Proxy/ShadowQUICC.h"
+// Hysteria2 / Hysteria v1 原生客户端（QUIC + HTTP/3 认证，ObjC++ 实现）
+#import "Proxy/HysteriaQUICC.h"
 // MASQUE 原生客户端（HTTP/3 CONNECT / CONNECT-UDP，ObjC++ 实现）
 #import "Proxy/MASQUEC.h"
 // SSH 原生客户端（libssh2，ObjC++ 实现）

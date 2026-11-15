@@ -16,12 +16,10 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 |---|---|---|---|---|
 | zerotier-go | 20260813 | MPL-2.0 | lite+full | ZeroTier 引擎 |
 | Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | lite+full | Tailscale 引擎 |
-| Hysteria core/extras | v2.13.0 | MIT | lite+full | HY2 TCP/UDP/混淆/带宽 |
-| Hysteria v1 协议 | 按 app/v1.3.5 | MIT | lite+full | `tsbridge/hy1.go` 重写（v1 官方库的 quic-go v0.34 在 Go 1.21+ 编不过） |
+| Hysteria 协议 | 按 app/v2.14.0、app/v1.3.5 | MIT | 不再链接 | 只读线上格式（core/internal/protocol、extras/obfs、cs/protocol.go）；客户端自写 ObjC++，go.mod 已无 apernet/hysteria |
 | libssh2 | 1.11.1 | BSD-3-Clause | lite+full | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
-| golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Snell 的 argon2 密钥派生与 chacha20poly1305（SSH 已不再使用 x/crypto/ssh） |
+| golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Tailscale 等的传递依赖；Snell 的 Argon2id/ChaCha20 已改为 Swift（BLAKE2b + CryptoKit） |
 | nghttp2（客户端会话） | v1.71.0 | MIT | SDPTransport | MASQUE `network: h2` |
-| quic-go | 传递依赖 | MIT | lite+full | Hysteria 的 QUIC |
 | utls | 传递依赖 | BSD-3 | lite+full | 仅 **测试工具**（Xray-core 测试服务端）使用，不链接进 App |
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |
 | ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SDPTransport | 静态库 |

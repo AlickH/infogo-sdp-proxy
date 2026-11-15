@@ -34,8 +34,21 @@ swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
 swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
   Tools/EasyTierNATSelfTest.swift \
   -framework NetworkExtension -framework Network -o "$BUILD/nat-test" || exit 1
+swiftc -O -swift-version 5 -parse-as-library $(core_sources) \
+  Tools/EasyTierCoreUnitTest.swift \
+  -framework NetworkExtension -framework Network -o "$BUILD/unit-test" || exit 1
 
 wait_all() { for pid in "$@"; do wait "$pid"; done; }
+
+# 纯逻辑单元自检（路由语义 / MagicDNS / 协议编解码）
+"$BUILD/unit-test" >/tmp/easytier-suite/unit.log 2>&1
+UNIT_OUT=$(grep -E "通过 [0-9]+ 项" /tmp/easytier-suite/unit.log | tail -1)
+if echo "$UNIT_OUT" | grep -q "失败 0 项"; then
+  pass "内核单元自检（$UNIT_OUT）"
+else
+  fail "内核单元自检：${UNIT_OUT:-无输出}"
+  grep FAIL /tmp/easytier-suite/unit.log | head -10
+fi
 
 # ---------------------------------------------------------------- 1. NAT 类型
 echo "== 1. NAT 类型探测（本机 STUN + NAT 模拟器）"
@@ -211,6 +224,30 @@ arx=[p for p in a.get('received',[]) if p.get('src')=='10.33.0.2']
 brx=[p for p in b.get('received',[]) if p.get('src')=='10.33.0.1']
 print('OK' if len(arx)>=2 and len(brx)>=2 else 'BAD a=%d b=%d' % (len(arx), len(brx)))")
 [ "$MT" = "OK" ] && pass "A(UDP) ↔ R ↔ B(TCP) 数据互通" || fail "多传输：$MT"
+
+rm -f /tmp/easytier-suite/ws-*.json
+BASE=24340
+"$BUILD/net-test" node --name R --listen $BASE --ip 10.35.0.3/24 --no-punch --no-stun \
+  --ws-listen $((BASE+50)) --seconds 16 \
+  --result /tmp/easytier-suite/ws-r.json >/dev/null 2>&1 & P1=$!
+sleep 0.6
+"$BUILD/net-test" node --name B --listen $((BASE+1)) --peer ws://127.0.0.1:$((BASE+50)) \
+  --ip 10.35.0.2/24 --echo --no-punch --no-stun --seconds 16 \
+  --result /tmp/easytier-suite/ws-b.json >/dev/null 2>&1 & P2=$!
+sleep 0.6
+"$BUILD/net-test" node --name A --listen $((BASE+2)) --peer udp://127.0.0.1:$BASE \
+  --ip 10.35.0.1/24 --no-punch --no-stun --probe --target 10.35.0.2 \
+  --probe-source 10.35.0.1 --probe-delay 6 --probe-count 2 --seconds 16 \
+  --result /tmp/easytier-suite/ws-a.json >/dev/null 2>&1 & P3=$!
+wait_all $P1 $P2 $P3
+WS=$(python3 -c "
+import json
+a=json.load(open('/tmp/easytier-suite/ws-a.json'))
+b=json.load(open('/tmp/easytier-suite/ws-b.json'))
+arx=[p for p in a.get('received',[]) if p.get('src')=='10.35.0.2']
+brx=[p for p in b.get('received',[]) if p.get('src')=='10.35.0.1']
+print('OK' if len(arx)>=2 and len(brx)>=2 else 'BAD a=%d b=%d' % (len(arx), len(brx)))")
+[ "$WS" = "OK" ] && pass "A(UDP) ↔ R ↔ B(WebSocket) 数据互通" || fail "WebSocket 传输：$WS"
 
 # -------------------------------------------------------------- 6. MagicDNS
 echo "== 6. MagicDNS（dig）"

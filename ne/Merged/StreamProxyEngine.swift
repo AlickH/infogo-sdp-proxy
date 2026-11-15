@@ -32,15 +32,9 @@ final class StreamProxyEngine: TunnelEngine {
     /// 一个引擎承载订阅里的全部上游：hev 的 lwIP 每进程只能跑一个实例，
     /// 一节点一引擎会在 netif_add 里断言崩溃（实测导入 163 节点时）。
     private var proxyHandles: [String: Int32] = [:]
-    /// Hysteria2 走官方 Go 客户端库（MIT），不经过 mihomo。
-    private var hy2Handles: [String: Int32] = [:]
-    /// Snell v4 的 Go 实现（自写，不经过 mihomo）。
-    private var snellHandles: [String: Int32] = [:]
-    /// Hysteria v1 的 Go 实现（v1 协议 + 现代 quic-go）。
-    private var hy1Handles: [String: Int32] = [:]
     private let handleLock = NSLock()
-    /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
-    private var hy2UDPFlows: [String: UDPFlow] = [:]
+    /// UDP 5-tuple 会话：key = policy|src:port|dst:port
+    private var udpFlows: [String: UDPFlow] = [:]
     private let udpLock = NSLock()
     private var udpSweep: DispatchSourceTimer?
     private static let udpTransportQueue = DispatchQueue(
@@ -106,37 +100,6 @@ final class StreamProxyEngine: TunnelEngine {
         let json = Self.makeJSON(type: type, config: config, maps: maps)
         guard !json.isEmpty else { return false }
 
-        // Hysteria2：官方 Go 客户端库（MIT），不再创建 mihomo 实例。
-        // 配置不合法（例如未知 obfs）时才回退 Go，避免静默降级。
-        if type.lowercased() == "hysteria2" {
-            var hy2: Int32 = -1
-            var hy2Err: NSError?
-            if TsbridgeHy2New(json, &hy2, &hy2Err), hy2 > 0 {
-                if let path = Diag.path { TsbridgeSetLogPath(path) }
-                handleLock.lock()
-                hy2Handles[policy] = hy2
-                handleLock.unlock()
-                Diag.log("proxy", "上游 \(policy) 使用原生 Hysteria2")
-                return true
-            }
-            Diag.log("proxy", "上游 \(policy) Hysteria2 原生失败，回退 Go: \(hy2Err?.localizedDescription ?? type)")
-        }
-
-        // Hysteria v1：与 hysteria2 不同协议，走自写客户端（现代 quic-go）。
-        if type.lowercased() == "hysteria" {
-            var hy1: Int32 = -1
-            var hy1Err: NSError?
-            if TsbridgeHy1New(json, &hy1, &hy1Err), hy1 > 0 {
-                if let path = Diag.path { TsbridgeSetLogPath(path) }
-                handleLock.lock()
-                hy1Handles[policy] = hy1
-                handleLock.unlock()
-                Diag.log("proxy", "上游 \(policy) 使用原生 Hysteria v1")
-                return true
-            }
-            Diag.log("proxy", "上游 \(policy) Hysteria v1 原生失败，回退 Go: \(hy1Err?.localizedDescription ?? type)")
-        }
-
         // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
         if DialerRegistry.shared.register(policy: policy, type: type,
                                           config: config, maps: maps) {
@@ -199,31 +162,10 @@ final class StreamProxyEngine: TunnelEngine {
         return proxyHandles.values.first ?? -1
     }
 
-    private func hy2Handle(for policy: String?) -> Int32 {
-        handleLock.lock(); defer { handleLock.unlock() }
-        if let policy, let h = hy2Handles[policy] { return h }
-        return hy2Handles.values.first ?? -1
-    }
-
-    private func snellHandle(for policy: String?) -> Int32 {
-        handleLock.lock(); defer { handleLock.unlock() }
-        if let policy, let h = snellHandles[policy] { return h }
-        return snellHandles.values.first ?? -1
-    }
-
-    private func hy1Handle(for policy: String?) -> Int32 {
-        handleLock.lock(); defer { handleLock.unlock() }
-        if let policy, let h = hy1Handles[policy] { return h }
-        return hy1Handles.values.first ?? -1
-    }
-
     /// 已注册的策略名（供延迟探测遍历）
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
-        return Array(proxyHandles.keys) + Array(hy2Handles.keys)
-            + Array(snellHandles.keys)
-            + Array(hy1Handles.keys)
-            + DialerRegistry.shared.policies()
+        return Array(proxyHandles.keys) + DialerRegistry.shared.policies()
     }
 
     /// 只算路由/地址，不起数据面。分类器建设置前调用。
@@ -289,27 +231,12 @@ final class StreamProxyEngine: TunnelEngine {
         proxyHandles.removeAll()
         handleLock.unlock()
         for (_, h) in handles where h > 0 { TsbridgeProxyClose(h) }
-        handleLock.lock()
-        let hy2s = hy2Handles
-        hy2Handles.removeAll()
-        handleLock.unlock()
-        for (_, h) in hy2s where h > 0 { TsbridgeHy2Close(h) }
-        handleLock.lock()
-        let snells = snellHandles
-        snellHandles.removeAll()
-        handleLock.unlock()
-        for (_, h) in snells where h > 0 { TsbridgeSnellClose(h) }
-        handleLock.lock()
-        let hy1s = hy1Handles
-        hy1Handles.removeAll()
-        handleLock.unlock()
-        for (_, h) in hy1s where h > 0 { TsbridgeHy1Close(h) }
         DialerRegistry.shared.removeAll()
         udpSweep?.cancel()
         udpSweep = nil
         udpLock.lock()
-        let flows = Array(hy2UDPFlows.values)
-        hy2UDPFlows.removeAll()
+        let flows = Array(udpFlows.values)
+        udpFlows.removeAll()
         udpLock.unlock()
         for flow in flows { flow.close() }
         if hevFD >= 0 { close(hevFD); hevFD = -1 }
@@ -320,8 +247,7 @@ final class StreamProxyEngine: TunnelEngine {
     func deliver(_ packet: Data, domain: String?, policy: String?) {
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
         if let policy, let udp = UDPPacket.parse(packet),
-           hy2Handle(for: policy) > 0 || hy1Handle(for: policy) > 0
-             || DialerRegistry.shared.dialer(for: policy) != nil {
+           DialerRegistry.shared.dialer(for: policy) != nil {
             deliverUDP(udp, domain: domain, policy: policy)
             return
         }
@@ -366,15 +292,9 @@ final class StreamProxyEngine: TunnelEngine {
     func probeAll(completion: (() -> Void)? = nil) {
         handleLock.lock()
         let snapshot = proxyHandles
-        let hy2Snapshot = hy2Handles
-        let snellSnapshot = snellHandles
-        let hy1Snapshot = hy1Handles
         let nativePolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
-        guard !snapshot.isEmpty || !hy2Snapshot.isEmpty
-                || !snellSnapshot.isEmpty
-                || !hy1Snapshot.isEmpty
-                || !nativePolicies.isEmpty else {
+        guard !snapshot.isEmpty || !nativePolicies.isEmpty else {
             completion?(); return
         }
 
@@ -382,21 +302,6 @@ final class StreamProxyEngine: TunnelEngine {
         DispatchQueue.global(qos: .utility).async {
             for (policy, handle) in snapshot {
                 let ms = TsbridgeProxyTest(handle, target.host, Int32(target.port), 5000)
-                LatencyStore.shared.report(engine: policy,
-                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
-            }
-            for (policy, handle) in hy2Snapshot {
-                let ms = TsbridgeHy2Test(handle, target.host, Int32(target.port), 5000)
-                LatencyStore.shared.report(engine: policy,
-                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
-            }
-            for (policy, handle) in snellSnapshot {
-                let ms = TsbridgeSnellTest(handle, target.host, Int32(target.port), 5000)
-                LatencyStore.shared.report(engine: policy,
-                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
-            }
-            for (policy, handle) in hy1Snapshot {
-                let ms = TsbridgeHy1Test(handle, target.host, Int32(target.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
@@ -574,21 +479,15 @@ final class StreamProxyEngine: TunnelEngine {
         let targetHost = domain ?? destination
 
         udpLock.lock()
-        let existing = hy2UDPFlows[key]
+        let existing = udpFlows[key]
         udpLock.unlock()
         if let existing {
             _ = existing.send(udp.payload)
             return
         }
 
-        let hy2 = hy2Handle(for: policy)
-        let hy1 = hy1Handle(for: policy)
         let transport: UDPFlowTransport?
-        if hy2 > 0 {
-            transport = GoHy2UDPTransport(proxyHandle: hy2)
-        } else if hy1 > 0 {
-            transport = GoHy1UDPTransport(proxyHandle: hy1)
-        } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
+        if let dialer = DialerRegistry.shared.dialer(for: policy) {
             transport = dialer.udpTransport(host: targetHost,
                                             port: udp.destinationPort,
                                             queue: Self.udpTransportQueue)
@@ -610,7 +509,7 @@ final class StreamProxyEngine: TunnelEngine {
         }
 
         udpLock.lock()
-        if let raced = hy2UDPFlows[key] {
+        if let raced = udpFlows[key] {
             udpLock.unlock()
             transport.close()
             _ = raced.send(udp.payload)
@@ -618,10 +517,10 @@ final class StreamProxyEngine: TunnelEngine {
         }
         created.onClose = { [weak self] in
             self?.udpLock.lock()
-            self?.hy2UDPFlows.removeValue(forKey: key)
+            self?.udpFlows.removeValue(forKey: key)
             self?.udpLock.unlock()
         }
-        hy2UDPFlows[key] = created
+        udpFlows[key] = created
         udpLock.unlock()
         created.start()
 
@@ -645,10 +544,10 @@ final class StreamProxyEngine: TunnelEngine {
         let now = Date()
         var stale: [UDPFlow] = []
         udpLock.lock()
-        for (key, flow) in hy2UDPFlows
+        for (key, flow) in udpFlows
         where now.timeIntervalSince(flow.lastActivity) > 60 {
             stale.append(flow)
-            hy2UDPFlows.removeValue(forKey: key)
+            udpFlows.removeValue(forKey: key)
         }
         udpLock.unlock()
         for flow in stale { flow.close() }
@@ -694,12 +593,8 @@ final class StreamProxyEngine: TunnelEngine {
         let h = hint(host: host, port: port)
         let target = h?.domain ?? host
         let upstream = handle(for: h?.policy)
-        let hy2 = hy2Handle(for: h?.policy)
         let native = DialerRegistry.shared.dialer(for: h?.policy)
-        let snell = snellHandle(for: h?.policy)
-        let hy1 = hy1Handle(for: h?.policy)
-        guard upstream > 0 || hy2 > 0 || snell > 0
-                || hy1 > 0 || native != nil else {
+        guard upstream > 0 || native != nil else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
@@ -737,48 +632,6 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
 
-
-        if snell > 0 {
-            let connHandle = TsbridgeSnellDial(snell, target, Int32(port), 8000)
-            guard connHandle > 0 else {
-                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                DiagLog("Snell 拨号失败 \(target):\(port)")
-                return
-            }
-            DiagLog("已连接 (Snell) \(target):\(port)")
-            defer { TsbridgeConnClose(connHandle) }
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            TsbridgeProxyRelay(connHandle, client)
-            return
-        }
-
-        if hy1 > 0 {
-            let connHandle = TsbridgeHy1Dial(hy1, target, Int32(port), 8000)
-            guard connHandle > 0 else {
-                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                DiagLog("Hysteria v1 拨号失败 \(target):\(port)")
-                return
-            }
-            DiagLog("已连接 (Hysteria v1) \(target):\(port)")
-            defer { TsbridgeConnClose(connHandle) }
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            TsbridgeProxyRelay(connHandle, client)
-            return
-        }
-
-        if hy2 > 0 {
-            let connHandle = TsbridgeHy2Dial(hy2, target, Int32(port), 8000)
-            guard connHandle > 0 else {
-                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                DiagLog("Hysteria2 拨号失败 \(target):\(port)")
-                return
-            }
-            DiagLog("已连接 (Hysteria2) \(target):\(port)")
-            defer { TsbridgeConnClose(connHandle) }
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            TsbridgeProxyRelay(connHandle, client)
-            return
-        }
 
         let connHandle = TsbridgeProxyDial(upstream, target, Int32(port), 8000)
         guard connHandle > 0 else {

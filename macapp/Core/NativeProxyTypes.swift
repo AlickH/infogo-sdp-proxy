@@ -72,12 +72,11 @@ enum NativeProxyTypes {
                   + "h3-l4proxy 走 L4 TCP"),
     ]
 
-    /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria/hysteria2/
-    /// snell）与 L3 隧道引擎（wireguard/tailscale/zerotier/easytier/
-    /// openvpn）。它们仍出现在菜单里，但 catalogMismatch 不能把它们当成
-    /// 「仅菜单」。
+    /// 不是 Swift `ProxyDialer` 的类型：L3 隧道引擎（wireguard/tailscale/
+    /// zerotier/easytier/openvpn）。它们仍出现在菜单里，但 catalogMismatch
+    /// 不能把它们当成「仅菜单」。hysteria/hysteria2/snell 已经是原生
+    /// ProxyDialer，不再列在这里。
     static let goNative: Set<String> = [
-        "hysteria", "hysteria2", "snell",
         "wireguard", "tailscale", "zerotier", "easytier", "openvpn",
     ]
 

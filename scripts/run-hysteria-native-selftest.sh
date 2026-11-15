@@ -1,0 +1,251 @@
+#!/bin/bash
+# Hysteria2 / Hysteria v1 原生客户端自检（真实服务端，不启动 VPN）。
+#
+# 覆盖：
+#   hy2 plain / salamander / gecko / gecko+端口跳跃：TCP 小包 + 1MB 回显、
+#   UDP 回显，跳跃后同一 QUIC 连接再拨一次；
+#   hy1：认证/速率协商、TCP 小包 + 1MB、UDP（DATAGRAM）。
+#
+# 服务端二进制：
+#   HYSTERIA2=/path/to/hysteria2     默认 build/servers/hysteria2
+#   HYSTERIA_V1=/path/to/hysteria    默认 build/servers/hysteria-v1
+# 缺失 v1 时脚本会从 build/servers/hysteria-v1-src 编译（需要 Go 1.20 工具链）。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ROOT="$PWD"
+D="$ROOT/build/hysteria-selftest"
+mkdir -p "$D"
+
+HYSTERIA2="${HYSTERIA2:-$ROOT/build/servers/hysteria2}"
+HYSTERIA_V1="${HYSTERIA_V1:-$ROOT/build/servers/hysteria-v1}"
+FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
+FWDIR="$(dirname "$FW")"
+
+if [ ! -x "$HYSTERIA2" ]; then
+    echo "缺少 hysteria2 服务端：$HYSTERIA2（可设 HYSTERIA2=...）" >&2
+    exit 1
+fi
+if [ ! -f "$FW/SDPTransport" ]; then
+    echo "缺少 SDPTransport：$FW" >&2
+    exit 1
+fi
+
+free_udp_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+free_udp_range() {
+    python3 - "$1" <<'PY'
+import socket, sys
+count = int(sys.argv[1])
+# 让出服务端端口附近，避免冲突。
+for base in range(20000, 45000, count):
+    socks = []
+    ok = True
+    for offset in range(count):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.bind(("127.0.0.1", base + offset))
+            socks.append(s)
+        except OSError:
+            ok = False
+            s.close()
+            break
+    for s in socks:
+        s.close()
+    if ok:
+        print(base)
+        break
+PY
+}
+
+if [ ! -f "$D/cert.pem" ]; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -keyout "$D/key.pem" -out "$D/cert.pem" \
+        -days 2 -subj "/CN=localhost" >/dev/null 2>&1
+fi
+
+# ── 编译探针（C 层 + Swift 拨号器 + 测试主程序）────────────────────────
+echo "==> 编译 Hysteria 原生探针"
+FW_HEADERS="$FW/Headers"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -Ine/Proxy -I"$FW_HEADERS" \
+    -c ne/Proxy/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
+
+cat > "$D/bridge.h" <<'EOF'
+#import "HysteriaQUICC.h"
+EOF
+
+cat > "$D/ProbeStub.swift" <<'EOF'
+import Foundation
+protocol ProxyDialer: AnyObject {
+    static var types: [String] { get }
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool
+    init(name: String, config: [String: String], maps: [String: [String: String]])
+    func connect(host: String, port: UInt16, queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport?
+}
+extension ProxyDialer {
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool { true }
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? { nil }
+}
+EOF
+
+xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
+    -import-objc-header "$D/bridge.h" \
+    -I ne/Proxy -I "$FW_HEADERS" \
+    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "$D/ProbeStub.swift" \
+    ne/Proxy/Hysteria2Dialer.swift ne/Proxy/Hysteria1Dialer.swift \
+    Tools/NativeSelfTestSupport.swift Tools/HysteriaNativeSelfTest.swift \
+    "$D/HysteriaQUICC.o" \
+    -F "$FWDIR" -framework SDPTransport -framework Foundation \
+    -framework Network -framework CryptoKit -framework Security -lc++ \
+    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+
+SERVER_PID=""
+RELAY_PID=""
+cleanup() {
+    [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null || true
+    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+wait_for_log() {
+    local file="$1" needle="$2"
+    for _ in $(seq 1 300); do
+        grep -q "$needle" "$file" 2>/dev/null && return 0
+        sleep 0.05
+    done
+    echo "服务端启动失败（等不到 $needle）"; cat "$file"; return 1
+}
+
+run_hy2() {
+    local label="$1" obfs="$2" obfs_password="$3" geo_min="$4" geo_max="$5"
+    local ports="$6" hop="$7" hold="$8"
+    local server_port
+    server_port=$(free_udp_port)
+    local config="$D/hy2-$label.yaml"
+    local log="$D/hy2-$label.log"
+
+    {
+        echo "listen: 127.0.0.1:$server_port"
+        echo "tls:"
+        echo "  cert: $D/cert.pem"
+        echo "  key: $D/key.pem"
+        if [ -n "$obfs" ]; then
+            echo "obfs:"
+            echo "  type: $obfs"
+            echo "  $obfs:"
+            echo "    password: $obfs_password"
+            if [ "$obfs" = "gecko" ]; then
+                [ "$geo_min" != "0" ] && echo "    min-packet-size: $geo_min"
+                [ "$geo_max" != "0" ] && echo "    max-packet-size: $geo_max"
+            fi
+        fi
+        echo "auth:"
+        echo "  type: password"
+        echo "  password: hy2-selftest"
+        # 配上下行带宽，让服务端用 Brutal 发送；客户端下行按
+        # Hysteria-CC-RX 声明 100 Mbps，上行是 BBR v2（Brutal 发送端未实现）。
+        echo "bandwidth:"
+        echo "  up: 100 mbps"
+        echo "  down: 100 mbps"
+    } > "$config"
+
+    "$HYSTERIA2" server -c "$config" > "$log" 2>&1 &
+    SERVER_PID=$!
+    wait_for_log "$log" "server up and running"
+
+    local probe_port="$server_port"
+    local relay_base=""
+    if [ -n "$ports" ]; then
+        relay_base=$(free_udp_range 3)
+        if [ -z "$relay_base" ]; then echo "找不到端口跳跃端口段"; exit 1; fi
+        ports="$relay_base-$((relay_base + 2))"
+        python3 Tools/Hy2PortRelay/udp_port_relay.py \
+            --listen-ports "$ports" --target "127.0.0.1:$server_port" \
+            > "$D/relay-$label.log" 2>&1 &
+        RELAY_PID=$!
+        wait_for_log "$D/relay-$label.log" "READY"
+    fi
+
+    echo "==> hy2 $label server=$server_port${ports:+ hops=$ports}"
+    HQ_DEBUG=${HQ_DEBUG:-} \
+    HY_KIND=hy2 HY_SERVER=127.0.0.1 HY_PORT="$probe_port" \
+    HY_AUTH=hy2-selftest HY_SNI=localhost HY_INSECURE=1 \
+    HY_OBFS="$obfs" HY_OBFS_PASSWORD="$obfs_password" \
+    HY_PORTS="$ports" HY_HOP="$hop" HY_HOLD="$hold" \
+    HY_DOWN="100 Mbps" HY_UP="100 Mbps" \
+        "$D/probe"
+
+    grep -E "client connected|authentication" "$log" | tail -3 || true
+
+    if [ -n "$RELAY_PID" ]; then
+        kill "$RELAY_PID" 2>/dev/null || true
+        wait "$RELAY_PID" 2>/dev/null || true
+    fi
+    RELAY_PID=""
+    kill "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+    sleep 0.2
+}
+
+if [ "${HY_SKIP_HY2:-0}" != "1" ]; then
+    run_hy2 "plain" "" "" 0 0 "" 0 0
+    run_hy2 "salamander" "salamander" "sal-selftest" 0 0 "" 0 0
+    run_hy2 "gecko" "gecko" "gecko-selftest" 512 1200 "" 0 0
+    run_hy2 "gecko-hop" "gecko" "gecko-selftest" 512 1200 "x" 5 12
+fi
+
+# ── Hysteria v1 ──────────────────────────────────────────────────────────
+if [ ! -x "$HYSTERIA_V1" ]; then
+    SRC="$ROOT/build/servers/hysteria-v1-src"
+    if [ ! -d "$SRC" ]; then
+        echo "缺少 hysteria v1 源码；跳过 v1（可设 HYSTERIA_V1=...）" >&2
+        exit 0
+    fi
+    echo "==> 编译 hysteria v1 服务端（Go 1.20 工具链）"
+    # 不要设 GOSUMDB=off：Go 1.20 工具链本身要从模块代理下载并校验，
+    # 关掉校验数据库会让工具链下载直接失败。源码模块已有 go.sum。
+    ( cd "$SRC/app/cmd" && GOWORK=off GOTOOLCHAIN=go1.20.14 \
+        go build -o "$HYSTERIA_V1" . )
+fi
+
+V1_PORT=$(free_udp_port)
+V1_LOG="$D/hy1.log"
+cat > "$D/hy1.json" <<EOF
+{
+  "listen": "127.0.0.1:$V1_PORT",
+  "protocol": "udp",
+  "cert": "$D/cert.pem",
+  "key": "$D/key.pem",
+  "up_mbps": 100,
+  "down_mbps": 100,
+  "auth": { "mode": "password", "config": { "password": "hy1-selftest" } }
+}
+EOF
+"$HYSTERIA_V1" server -c "$D/hy1.json" > "$V1_LOG" 2>&1 &
+SERVER_PID=$!
+wait_for_log "$V1_LOG" "Server up and running"
+
+echo "==> hy1 server=$V1_PORT"
+HQ_DEBUG=${HQ_DEBUG:-} \
+HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT="$V1_PORT" \
+HY_AUTH=hy1-selftest HY_SNI=localhost HY_INSECURE=1 \
+HY1_UP="100 Mbps" HY1_DOWN="100 Mbps" \
+    "$D/probe"
+
+grep -E "Client connected|Authentication" "$V1_LOG" | tail -3 || true
+echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1）"

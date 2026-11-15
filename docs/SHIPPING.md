@@ -56,7 +56,7 @@ Snell 的 http/tls obfs 与 v6、HY2 以外的 mihomo-only 变体。
    - trojan/ss：同上（SS 2022 仅 AES 单 PSK）。
 5. 延迟：节点列表刷新，确认原生/Xray/Snell/HY2 的 RTT 都有值。
 6. 日志：`~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/sdpne.log`
-   查 `[proxy]`/`[hy2]`/`[xray]`/`[snell]` 是否有失败。
+   查 `[proxy]`/`[xray]` 以及 `[hysteria]`/`[snell]`（原生拨号器日志）是否有失败。
 7. 半关闭 / 大文件：下载一个 >50MB 文件，确认不中断。
 8. lite 专属：选一个 mieru/sudoku 等长尾节点应明确失败，不应静默直连。
 9. 切回 Surge 前先停 SDP 隧道，避免双 TUN 抢路由。
