@@ -34,22 +34,29 @@ struct SDPPane: View {
             if !model.resources.isEmpty {
                 SectionBlock(title: "可用资源 \(model.resources.count)",
                              expanded: $resourcesExpanded) {
-                    VStack(spacing: 0) {
-                        ForEach(model.resources) { r in
-                            HStack(spacing: 10) {
-                                Text(r.domain)
-                                    .font(.system(size: 11, design: .monospaced))
-                                Spacer()
-                                Text(r.ports.isEmpty ? "全部端口" : r.ports)
-                                    .font(.system(size: 10)).foregroundColor(.secondary)
-                                Text("resid \(r.resid)")
-                                    .font(.system(size: 10)).foregroundColor(.secondary)
-                                    .frame(width: 72, alignment: .trailing)
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(model.resources) { r in
+                                HStack(spacing: 10) {
+                                    Text(r.domain)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 8)
+                                    Text(r.ports.isEmpty ? "全部端口" : r.ports)
+                                        .font(.system(size: 10)).foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    Text("resid \(r.resid)")
+                                        .font(.system(size: 10)).foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .frame(width: 72, alignment: .trailing)
+                                }
+                                .padding(.vertical, 5)
+                                if r.id != model.resources.last?.id { Divider() }
                             }
-                            .padding(.vertical, 5)
-                            if r.id != model.resources.last?.id { Divider() }
                         }
                     }
+                    .frame(maxHeight: 240)
                 }
             }
 

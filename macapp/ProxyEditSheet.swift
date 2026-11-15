@@ -176,7 +176,7 @@ struct SDPAuthSheet: View {
             if hasNode {
                 // 直接复用 SDP 页的登录完成界面（状态/账号/会话/可用资源）
                 SDPPane(model: app)
-                    .frame(width: 460)
+                    .frame(maxWidth: .infinity)
             } else if app.engine.token != nil && app.state != "scanning" {
                 Text("已登录 SDP").font(.headline)
                 Text(app.engine.cfg.serverName).font(.caption).foregroundStyle(.secondary)
@@ -201,7 +201,7 @@ struct SDPAuthSheet: View {
                 Text(error).foregroundStyle(.red).font(.system(size: 11))
             }
         }
-        .frame(width: 360, height: 500)
+        .frame(width: hasNode ? 620 : 360, height: hasNode ? 640 : 500)
         .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
                      onCancel: { dismiss() },
                      onConfirm: { if hasNode { app.relogin() } else { create() } })
