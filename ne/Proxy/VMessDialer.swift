@@ -46,6 +46,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         // （v2ray-http-upgrade、early data）继续走 Go，不静默忽略。
         if config.bool("v2ray-http-upgrade") { return false }
         guard (config["max-early-data"] ?? "").isEmpty else { return false }
+        // 订阅里这些在 ws-opts 里（平铺 map）。
+        if let ws = maps["ws-opts"] {
+            if ws["v2ray-http-upgrade"]?.lowercased() == "true" { return false }
+            if !(ws["max-early-data"] ?? "").isEmpty { return false }
+            if !(ws["early-data-header-name"] ?? "").isEmpty { return false }
+        }
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId >= 0, alterId <= 65535 else { return false }
         guard Self.security(named: config["cipher"] ?? "auto") != nil else { return false }
