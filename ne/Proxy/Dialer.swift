@@ -109,6 +109,7 @@ final class DialerRegistry: @unchecked Sendable {
         SudokuDialer.self,
         MieruDialer.self,
         ShadowQUICDialer.self,
+        MASQUEDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {

@@ -676,6 +676,54 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 trojan/ss/anytls 的 UDP 仍未接）。mihomo 仍链接在产物里，但只为
 snell/mieru/sudoku/shadowquic/openvpn/masque 等**未迁移的长尾**保留。
 
+### 4.30 MASQUE（原生 L4 CONNECT + CONNECT-UDP；CONNECT-IP L3 仍走 Go）
+
+**形态先说清楚**：RFC 9298 的 CONNECT-UDP **只能承载 UDP**，没有把 TCP
+放进去。要承载 TCP 目标，标准手段只有两种：
+
+1. HTTP/3 普通 CONNECT（`:method=CONNECT` + `:authority=目标`），2xx 后
+   请求流就是裸 TCP 字节管道。mihomo 的 `network: h3-l4proxy` 与
+   Cloudflare `consumer-masque-proxy` 就是这种 L4 端点；
+2. CONNECT-IP（RFC 9484）+ 用户态 IP 栈（mihomo 默认的 MASQUE 形态）。
+
+本轮实现的是 **1 + CONNECT-UDP**：`MASQUEDialer` 的 TCP 走 HTTP/3 CONNECT，
+`udpTransport` 走 RFC 9298（H3 datagram 优先，超过 1200 字节的载荷走
+DATAGRAM capsule）。默认 `masque`（`network` 为空）是 CONNECT-IP L3，
+需要把隧道接进单一 utun 并配一个用户态 TCP 栈，不在本轮范围，继续走 Go；
+`MASQUEDialer.supports()` 对它会返回 false，日志里能看到「原生实现不支持
+该配置，仍走 Go」。
+
+- 文件：
+  - `ne/Proxy/MASQUEC.h/.mm`：ngtcp2 + nghttp3 + BoringSSL 的 HTTP/3
+    客户端（SETTINGS、control/QPACK 流、CONNECT、CONNECT-UDP、
+    capsule 编解码、H3 datagram、QPACK 由 nghttp3 负责）；
+  - `ne/Proxy/MASQUEDialer.swift`：`ProxyDialer` + `MASQUEProxyStream` +
+    `MASQUEUDPTransport`（TCP 复用一条 HTTP/3 连接，UDP 每目标一条请求流）；
+  - `Tools/MASQUEServer/masque_server.py`：aioquic 自检服务端（CONNECT /
+    CONNECT-UDP + TCP/UDP 回显 + 客户端证书校验）；
+  - `Tools/MASQUESelfTest/main.mm`、`Tools/MASQUESwiftSelfTest/main.swift`：
+    C 层与 Swift 层自检；`scripts/run-masque-selftest.sh` 一键跑两种承载。
+- 认证：`private-key` 是 base64 SEC1 EC 私钥，C 层现场生成自签客户端证书；
+  `public-key` 是 base64 PKIX 公钥，握手完成后与对端叶子证书公钥比较
+  （与 mihomo 的 WARP pin 行为一致）。`skip-cert-verify` 仅用于自测。
+- 已支持配置：`server` / `port` / `private-key` / `public-key` / `sni` /
+  `skip-cert-verify` / `network: h3-l4proxy` / `udp: true`。
+- 仍走 Go：`network` 为空（CONNECT-IP L3）、`remote-dns-resolve`、`dns`、
+  `congestion-controller`、`cwnd`、`bbr-profile`（未实现就不静默忽略）。
+- 验证（本机 aioquic 服务端）：
+  `MASQUE_PYTHON=build/masque-venv/bin/python ./scripts/run-masque-selftest.sh`
+  - HTTP/3 CONNECT：1MB TCP 回显 + FIN/EOF；
+  - CONNECT-UDP：H3 datagram 与 capsule 两种承载（100B / 2000B / 32B /
+    20000B，其中 20000B 覆盖 4 字节 varint）；
+  - 客户端证书公钥被服务端确认，服务端公钥 pin 生效；
+  - Swift 层 `MASQUEDialer` + `MASQUEUDPTransport` 256KB TCP 回显 + UDP 回显；
+  - `python3 Tools/MASQUEServer/vectors.py` 校验 varint/H3 帧/capsule 的
+    离线线格式。
+- 未验证：真实 Cloudflare WARP 账号（`consumer-masque.cloudflareclient.com`
+  / `consumer-masque-proxy.cloudflareclient.com`）；`h3-l4proxy` 端点是否
+  接受 CONNECT-UDP 取决于服务端（mihomo 明确说 L4 模式不支持 UDP，本实现
+  会按 RFC 9298 尝试，失败时该 UDP 流报错而不是静默改道）。
+
 ## 五、参考实现
 
 | 协议 | 参考 | 许可 | 说明 |

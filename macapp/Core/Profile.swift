@@ -205,7 +205,7 @@ struct Profile: Equatable {
         /// 其余字段归到「选项」段（行为开关、传输细节）。
         static let serverInfoKeys: Set<String> = [
             "server", "port", "username", "password", "uuid", "cipher",
-            "psk", "public-key", "privateKey", "peerPublicKey", "endpoint",
+            "psk", "private-key", "public-key", "privateKey", "peerPublicKey", "endpoint",
             "address", "allowedIPs", "gateway", "token", "authKey",
             "hostname", "controlURL", "sni", "servername", "obfs",
             "obfs-password", "auth", "up", "down",
@@ -569,10 +569,17 @@ struct Profile: Equatable {
                     .init("server", "服务器"),
                     .init("port", "端口", hint: "443"),
                     .init("private-key", "私钥", secret: true),
-                    .init("public-key", "公钥"),
-                    .init("ip", "本地地址", hint: "10.0.0.3/32"),
+                    .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin"),
+                    .init("network", "模式",
+                          hint: "h3-l4proxy：原生 TCP；留空=CONNECT-IP（走 Go）"),
+                    .init("udp", "支持 UDP", hint: "true：原生 CONNECT-UDP"),
                     .init("sni", "SNI"),
+                    .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32（走 Go）"),
+                    .init("ipv6", "IPv6 地址", hint: "CONNECT-IP L3（走 Go）"),
+                    .init("uri", "CONNECT-IP URI",
+                          hint: "L3：https://cloudflareaccess.com（走 Go）"),
                     .init("mtu", "MTU", hint: "1280"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
             default:

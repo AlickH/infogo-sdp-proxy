@@ -104,6 +104,9 @@ targets:
       # 合并用的一次性入口：MergedProvider + 分类器 + 三个引擎适配层
       - path: ne/Merged
       # 原生代理实现（Dialer 抽象 + 各协议 + 事件驱动转发）
+      # 目录整体纳入 target；新增 .swift/.mm 不需要在这里逐个列，
+      # 但已有的 SDP.xcodeproj 是显式文件列表，新文件必须同步 pbxproj
+      # （不要跑 xcodegen 覆盖现有构建设置）。
       - path: ne/Proxy
       - path: Vendor/SpotierCore
       - path: ne/Resources

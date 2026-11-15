@@ -1,0 +1,2390 @@
+// MASQUE（HTTP/3）原生客户端：ngtcp2 传输 + nghttp3 HTTP/3 + BoringSSL (TLS 1.3)。
+//
+// ── 协议事实 ──────────────────────────────────────────────────────────────
+//
+// 1. HTTP/3（RFC 9114）：QUIC 握手完成后客户端必须先开三条单向流分别承载
+//    control stream（类型 0x00，首帧 SETTINGS）、QPACK encoder（0x02）和
+//    QPACK decoder（0x03）。三条流由 nghttp3 管理，本文件只负责在 1-RTT
+//    密钥装好后创建它们并绑定。
+//
+// 2. TCP-over-HTTP/3 CONNECT（mihomo `network: h3-l4proxy`）：
+//
+//        :method    = CONNECT
+//        :authority = 目标 host:port
+//
+//    普通 CONNECT 不带 :scheme/:path/:protocol（RFC 9114 §4.4）；2xx 之后
+//    请求流就是一条裸 TCP 字节管道，双向随便写。这是 Cloudflare
+//    consumer-masque-proxy 的用法，也是 mihomo L4Client 的用法。
+//
+// 3. CONNECT-UDP（RFC 9298）：
+//
+//        :method    = CONNECT
+//        :protocol  = connect-udp
+//        :scheme    = https
+//        :authority = MASQUE 服务端
+//        :path      = /.well-known/masque/udp/<target_host>/<target_port>/
+//        capsule-protocol: ?1
+//
+//    2xx 且响应带 `capsule-protocol: ?1` 后：
+//      - capsule 模式：请求流 body 是 capsule 序列，DATAGRAM capsule
+//        （type 0x00）的载荷就是 UDP 载荷（无 context ID 的 URI 模板）。
+//      - datagram 模式：双方 SETTINGS 都开 H3_DATAGRAM(0x33) 后，可以用
+//        QUIC DATAGRAM 承载，载荷 = Quarter Stream ID(varint) + UDP 载荷。
+//
+//    需要澄清一个常见误解：**RFC 9298 只能承载 UDP**，没有 TCP。要承载
+//    TCP 目标，标准手段是上面的 L4 CONNECT，或者 CONNECT-IP（RFC 9484）
+//    + 用户态 IP 栈。本模块实现了前两者（CONNECT 与 CONNECT-UDP）。
+//
+// 4. QPACK（RFC 9204）由 nghttp3 完整实现（encoder/decoder 流、动态表、
+//    blocked streams），本文件不重复造。
+//
+// ── 认证（与 mihomo masque 一致）─────────────────────────────────────────
+//
+// `private-key` 是 base64 DER（x509.ParseECPrivateKey 的 SEC1 格式），
+// 这里用它现生成一张自签 ECDSA 证书作为 TLS 客户端证书。`public-key`
+// 是 base64 DER 的 PKIX 公钥，握手完成后与对端叶子证书公钥比较——
+// WARP 的 MASQUE 端点会用客户端证书公钥识别账号，并用这个 pin 代替
+// 证书链校验（SNI 通常不是 endpoint 域名，证书链本来也不可信）。
+//
+// ── 线程 ─────────────────────────────────────────────────────────────────
+//
+// 所有 ngtcp2/nghttp3 调用都在内部串行队列上；completion/handler 也在
+// 该队列上执行。Swift 侧负责切回自己的队列（与 ShadowQUICC 相同）。
+// 上层的回调一律延迟到 ngtcp2 回调之外（drainStreams）执行，避免在
+// ngtcp2 仍持有栈帧时重入 send/flush。
+
+#import "MASQUEC.h"
+
+#include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
+#include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#include <nghttp3/nghttp3.h>
+
+#include <openssl/ec.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+NSErrorDomain const MASQUEErrorDomain = @"MASQUEErrorDomain";
+
+static NSError *MASQUEError(MASQUEErrorCode code, NSString *message) {
+    return [NSError errorWithDomain:MASQUEErrorDomain
+                               code:code
+                           userInfo:@{NSLocalizedDescriptionKey: message ?: @"masque"}];
+}
+
+static void MASQUELog(NSString *format, ...) {
+    static const BOOL enabled = getenv("MASQUE_DEBUG") != nullptr;
+    if (!enabled) { return; }
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[masque] %@", message);
+}
+
+static uint64_t mq_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static bool mq_is_ip_literal(const std::string &host) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    return inet_pton(AF_INET, host.c_str(), &v4) == 1 ||
+           inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+}
+
+static bool mq_is_ipv6_literal(const std::string &host) {
+    struct in6_addr v6;
+    return inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+}
+
+/// RFC 9000 变长整数。成功返回 true，consumed 是读掉的字节数。
+static bool mq_read_varint(const uint8_t *data, size_t len,
+                           uint64_t &value, size_t &consumed) {
+    if (len < 1) { return false; }
+    // RFC 9000 §16：2 位前缀 00/01/10/11 分别表示 1/2/4/8 字节。
+    size_t n = (size_t)1 << (data[0] >> 6);
+    if (len < n) { return false; }
+    value = (uint64_t)(data[0] & 0x3f);
+    for (size_t i = 1; i < n; i++) { value = (value << 8) | data[i]; }
+    consumed = n;
+    return true;
+}
+
+static void mq_append_varint(std::vector<uint8_t> &out, uint64_t value) {
+    if (value < 0x40) {
+        out.push_back((uint8_t)value);
+    } else if (value < 0x4000) {
+        out.push_back((uint8_t)(0x40 | (value >> 8)));
+        out.push_back((uint8_t)(value & 0xff));
+    } else if (value < 0x40000000) {
+        out.push_back((uint8_t)(0x80 | (value >> 24)));
+        out.push_back((uint8_t)((value >> 16) & 0xff));
+        out.push_back((uint8_t)((value >> 8) & 0xff));
+        out.push_back((uint8_t)(value & 0xff));
+    } else {
+        out.push_back((uint8_t)(0xc0 | ((value >> 56) & 0x3f)));
+        out.push_back((uint8_t)((value >> 48) & 0xff));
+        out.push_back((uint8_t)((value >> 40) & 0xff));
+        out.push_back((uint8_t)((value >> 32) & 0xff));
+        out.push_back((uint8_t)((value >> 24) & 0xff));
+        out.push_back((uint8_t)((value >> 16) & 0xff));
+        out.push_back((uint8_t)((value >> 8) & 0xff));
+        out.push_back((uint8_t)(value & 0xff));
+    }
+}
+
+/// 把 host:port 格式化成 URI authority / CONNECT :authority。
+/// IPv6 需要方括号，否则 "::1:443" 无法区分地址与端口。
+static std::string mq_authority(const std::string &host, uint16_t port,
+                               bool alwaysPort) {
+    std::string out = mq_is_ipv6_literal(host) ? "[" + host + "]" : host;
+    if (alwaysPort || port != 443) {
+        out += ":";
+        out += std::to_string((unsigned)port);
+    }
+    return out;
+}
+
+class MQClientImpl;
+
+enum class MQStreamKind : uint8_t {
+    TCP,   // HTTP/3 CONNECT，裸 TCP 字节流
+    UDP,   // CONNECT-UDP，capsule / H3 datagram
+};
+
+struct MQSendRequest {
+    uint64_t end = 0;
+    MASQUECompletion completion = nil;
+};
+
+/// 一条 HTTP/3 请求流的状态。
+///
+/// 发送侧：chunks 保存已入队但可能还没交给 QUIC 的字节。nghttp3 的
+/// read_data 回调每次返回新数据，`txHanded` 随返回长度前进（这些数据
+/// 由 nghttp3 持有引用，直到 acked_stream_data 通知才能释放）；
+/// `txAcked` 是 nghttp3 通知已确认的应用数据字节数，到这里的 chunk 才能
+/// free。发送 completion 在 txAcked 越过请求末尾时回调。
+///
+/// 接收侧：rx / capsuleBuffer 是还未交给上层的数据；TCP 在 pendingRead
+/// 时投递，UDP 先做 capsule 解包再投递。投递都延迟到 ngtcp2 回调之外
+/// （drainStreams）。
+struct MQStreamImpl;
+
+struct MQStreamImpl {
+    std::weak_ptr<MQClientImpl> clientWeak;
+    int64_t sid = -1;
+    MQStreamKind kind = MQStreamKind::TCP;
+    bool closed = false;
+    bool detached = false;
+
+    // ── 请求/响应状态 ──
+    bool ready = false;
+    bool readyPending = false;
+    bool failurePending = false;
+    bool failureNotified = false;
+    int httpStatus = 0;
+    bool sawCapsuleProtocol = false;
+    bool httpResponseEnded = false;
+    NSError *pendingFailure = nil;
+    NSError *closeSendError = nil;
+    void (^openCompletion)(id _Nullable, NSError * _Nullable) = nil;
+
+    // ── 发送 ──
+    struct TxChunk {
+        uint8_t *data = nullptr;
+        size_t len = 0;
+        uint64_t start = 0;
+    };
+    std::deque<TxChunk> chunks;
+    uint64_t txLen = 0;
+    uint64_t txHanded = 0;   // 已交给 nghttp3 的应用数据字节数
+    uint64_t txDelivered = 0;// 已确认被 QUIC 接受（或已 ack）的应用数据字节数
+    uint64_t txAcked = 0;    // nghttp3 通知已确认的应用数据字节数
+    bool finRequested = false;
+    std::vector<MQSendRequest> sends;
+
+    // ── 接收 ──
+    std::vector<uint8_t> rx;
+    size_t rxStart = 0;
+    bool rxEof = false;
+    bool rxFailed = false;
+    NSError *rxError = nil;
+    MASQUEReadCompletion pendingRead = nil;
+    NSUInteger pendingReadMax = 0;
+
+    // ── CONNECT-UDP ──
+    std::vector<uint8_t> capsuleBuffer;      // 响应 body 的 capsule 字节
+    std::deque<NSData *> pendingInbound;     // 已到达、handler 还没装好的载荷
+    bool useDatagrams = false;               // 对端支持时启用
+    void (^receiveHandler)(NSData *) = nil;
+    void (^failureHandler)(NSError *) = nil;
+
+    ~MQStreamImpl();
+
+    size_t rxAvailable() const { return rx.size() - rxStart; }
+    void compactRx();
+    bool appendTx(const uint8_t *data, size_t len);
+    void queueSend(NSData *data, MASQUECompletion completion);
+    void completeSends(NSError *error, bool onlyAcked);
+    void freeAckedChunks();
+    void dropPendingRead(NSError *error);
+    void drainRead();
+    void deliverFailure(NSError *error);
+    void processCapsules();
+    void deliverInbound();
+    void extendFlowControl(size_t count);
+    bool failed() const { return failureNotified || detached; }
+};
+
+MQStreamImpl::~MQStreamImpl() {
+    for (auto &chunk : chunks) { free(chunk.data); }
+}
+
+void MQStreamImpl::compactRx() {
+    if (rxStart == 0) { return; }
+    if (rxStart == rx.size()) {
+        rx.clear();
+        rxStart = 0;
+        return;
+    }
+    // 只在读指针超过一半且至少 64KB 时搬一次，避免每读一小段就 memmove。
+    if (rxStart >= 65536 && rxStart * 2 >= rx.size()) {
+        rx.erase(rx.begin(), rx.begin() + (ptrdiff_t)rxStart);
+        rxStart = 0;
+    }
+}
+
+bool MQStreamImpl::appendTx(const uint8_t *data, size_t len) {
+    if (len == 0) { return true; }
+    uint8_t *copy = (uint8_t *)malloc(len);
+    if (!copy) { return false; }
+    memcpy(copy, data, len);
+    TxChunk chunk;
+    chunk.data = copy;
+    chunk.len = len;
+    chunk.start = txLen;
+    chunks.push_back(chunk);
+    txLen += len;
+    return true;
+}
+
+void MQStreamImpl::queueSend(NSData *data, MASQUECompletion completion) {
+    if (detached || closed) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已关闭")); }
+        return;
+    }
+    if (data.length == 0) {
+        if (completion) { completion(nil); }
+        return;
+    }
+    if (!appendTx((const uint8_t *)data.bytes, data.length)) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorConnectionClosed, @"发送缓冲分配失败"));
+        }
+        return;
+    }
+    MQSendRequest request;
+    request.end = txLen;
+    request.completion = completion;
+    sends.push_back(request);
+}
+
+/// onlyAcked=true 时只完成已确认（txAcked）的请求；失败路径用 false 全部完成。
+void MQStreamImpl::completeSends(NSError *error, bool onlyAcked) {
+    std::vector<MQSendRequest> completed;
+    for (auto it = sends.begin(); it != sends.end();) {
+        if (error || !onlyAcked || it->end <= txDelivered) {
+            completed.push_back(std::move(*it));
+            it = sends.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto &request : completed) {
+        if (request.completion) { request.completion(error); }
+    }
+}
+
+void MQStreamImpl::freeAckedChunks() {
+    while (!chunks.empty()) {
+        TxChunk &chunk = chunks.front();
+        if (chunk.start + chunk.len > txAcked) { break; }
+        free(chunk.data);
+        chunks.pop_front();
+    }
+}
+
+void MQStreamImpl::dropPendingRead(NSError *error) {
+    MASQUEReadCompletion block = pendingRead;
+    pendingRead = nil;
+    pendingReadMax = 0;
+    if (block) { block(nil, YES, error); }
+}
+
+void MQStreamImpl::drainRead() {
+    if (!pendingRead) { return; }
+    size_t available = rxAvailable();
+    if (available > 0) {
+        size_t take = std::min(available, (size_t)pendingReadMax);
+        if (take == 0) { return; }
+        NSData *data = [NSData dataWithBytes:rx.data() + rxStart length:take];
+        MASQUEReadCompletion block = pendingRead;
+        pendingRead = nil;
+        pendingReadMax = 0;
+        rxStart += take;
+        bool eof = rxAvailable() == 0 && rxEof;
+        compactRx();
+        extendFlowControl(take);
+        block(data.length > 0 ? data : nil, eof, nil);
+        return;
+    }
+    if (rxFailed) {
+        MASQUEReadCompletion block = pendingRead;
+        NSError *error = rxError ?: MASQUEError(MASQUEErrorStreamReset, @"流已重置");
+        pendingRead = nil;
+        pendingReadMax = 0;
+        block(nil, YES, error);
+        return;
+    }
+    if (rxEof) {
+        MASQUEReadCompletion block = pendingRead;
+        pendingRead = nil;
+        pendingReadMax = 0;
+        block(nil, YES, nil);
+    }
+}
+
+/// 连接/流失败时通知上层：open 阶段失败只回调 openCompletion，否则走
+/// failureHandler（没有在途 receive 时也必须通知，否则转发层会永远等）。
+void MQStreamImpl::deliverFailure(NSError *error) {
+    if (failureNotified) { return; }
+    failureNotified = true;
+    rxFailed = true;
+    rxEof = true;
+    rxError = error;
+    bool hadPendingRead = pendingRead != nil;
+    if (hadPendingRead) { dropPendingRead(error); }
+    completeSends(error, false);
+    if (openCompletion) {
+        void (^block)(id, NSError *) = openCompletion;
+        openCompletion = nil;
+        block(nil, error);
+        return;
+    }
+    if (kind == MQStreamKind::UDP) {
+        if (failureHandler) {
+            void (^handler)(NSError *) = failureHandler;
+            failureHandler = nil;
+            handler(error);
+        }
+        return;
+    }
+    if (!hadPendingRead && failureHandler) {
+        void (^handler)(NSError *) = failureHandler;
+        failureHandler = nil;
+        handler(error);
+    }
+}
+
+/// 解析响应 body 里的 capsule。RFC 9297：type varint + length varint + payload。
+/// 没有 context ID 的 CONNECT-UDP，DATAGRAM(0x00) 的 payload 就是 UDP 载荷。
+void MQStreamImpl::processCapsules() {
+    size_t pos = 0;
+    std::vector<uint8_t> &buf = capsuleBuffer;
+    while (pos < buf.size()) {
+        uint64_t type = 0, length = 0;
+        size_t consumed = 0;
+        if (!mq_read_varint(buf.data() + pos, buf.size() - pos, type, consumed)) {
+            break;
+        }
+        size_t header = pos + consumed;
+        if (!mq_read_varint(buf.data() + header, buf.size() - header, length, consumed)) {
+            break;
+        }
+        header += consumed;
+        if (length > (1u << 20)) {
+            deliverFailure(MASQUEError(MASQUEErrorProtocol, @"capsule 长度非法"));
+            capsuleBuffer.clear();
+            return;
+        }
+        if (buf.size() - header < (size_t)length) { break; }
+        if (type == 0x00) {
+            NSData *payload = [NSData dataWithBytes:buf.data() + header
+                                             length:(NSUInteger)length];
+            if (receiveHandler) {
+                receiveHandler(payload);
+            } else {
+                if (pendingInbound.size() < 1024) { pendingInbound.push_back(payload); }
+            }
+        }
+        // 其它 capsule 类型按 RFC 9297 忽略。
+        pos = header + (size_t)length;
+    }
+    if (pos > 0) {
+        buf.erase(buf.begin(), buf.begin() + (ptrdiff_t)pos);
+        extendFlowControl(pos);
+    }
+}
+
+void MQStreamImpl::deliverInbound() {
+    while (!pendingInbound.empty() && receiveHandler) {
+        NSData *payload = pendingInbound.front();
+        pendingInbound.pop_front();
+        receiveHandler(payload);
+    }
+}
+
+@interface MASQUEStream () {
+    std::shared_ptr<MQStreamImpl> _impl;
+    MASQUECompletion _failureHandler;
+}
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl;
+@end
+
+@interface MASQUEUDPFlow () {
+    std::shared_ptr<MQStreamImpl> _impl;
+    void (^_receiveHandler)(NSData *);
+    MASQUECompletion _failureHandler;
+}
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl;
+@end
+
+@interface MASQUEConnection () {
+    std::shared_ptr<MQClientImpl> _impl;
+}
+@end
+
+class MQClientImpl : public std::enable_shared_from_this<MQClientImpl> {
+public:
+    std::string host;
+    uint16_t port = 0;
+    std::string sni;
+    std::string privateKeyB64;
+    std::string publicKeyB64;
+    bool skipCertVerify = false;
+
+    dispatch_queue_t queue = nullptr;
+    int fd = -1;
+    ngtcp2_conn *conn = nullptr;
+    nghttp3_conn *h3 = nullptr;
+    SSL_CTX *sslCtx = nullptr;
+    SSL *ssl = nullptr;
+    EVP_PKEY *clientKey = nullptr;
+    X509 *clientCert = nullptr;
+    EVP_PKEY *pinnedKey = nullptr;
+    ngtcp2_crypto_conn_ref connRef = {};
+    struct sockaddr_storage localAddr = {};
+    struct sockaddr_storage remoteAddr = {};
+    socklen_t localAddrLen = 0;
+    socklen_t remoteAddrLen = 0;
+    ngtcp2_path path = {};
+
+    dispatch_source_t readSource = nullptr;
+    dispatch_source_t timer = nullptr;
+
+    bool started = false;
+    bool ready = false;
+    bool h3Ready = false;
+    bool failed = false;
+    bool shuttingDown = false;
+    bool peerH3Datagram = false;
+    bool canSendDatagrams = false;
+    std::atomic<bool> dead{false};
+    NSError *failure = nil;
+    NSError *callbackFailure = nil;
+    uint64_t dgramID = 0;
+    std::string serverAuthority;
+
+    std::unordered_map<int64_t, std::shared_ptr<MQStreamImpl>> streams;
+    std::vector<int64_t> closedStreamIDs;
+
+    struct OpenRequest {
+        MQStreamKind kind;
+        std::string host;
+        uint16_t port;
+        void (^completion)(id _Nullable, NSError * _Nullable);
+    };
+    std::vector<OpenRequest> openRequests;
+
+    /// 待发送的 H3 datagram（按入队顺序）。
+    struct PendingDatagram {
+        std::weak_ptr<MQStreamImpl> stream;
+        std::vector<uint8_t> payload;
+    };
+    std::deque<PendingDatagram> datagramQueue;
+
+    MQClientImpl(std::string hostValue, uint16_t portValue, std::string sniValue,
+                 std::string privateKey, std::string publicKey, bool skipVerify)
+        : host(std::move(hostValue)),
+          port(portValue),
+          sni(std::move(sniValue)),
+          privateKeyB64(std::move(privateKey)),
+          publicKeyB64(std::move(publicKey)),
+          skipCertVerify(skipVerify) {
+        serverAuthority = mq_authority(host, port, false);
+        queue = dispatch_queue_create("com.alick.sdp.masque", DISPATCH_QUEUE_SERIAL);
+    }
+
+    ~MQClientImpl() { teardown(); }
+
+    void start();
+    void setupTransport();
+    bool createConn();
+    bool setupHTTP3();
+
+    void open(MQStreamKind kind, std::string targetHost, uint16_t targetPort,
+              void (^completion)(id, NSError *));
+    void processOpenRequests();
+    bool createRequest(MQStreamKind kind, const std::string &targetHost,
+                       uint16_t targetPort, std::shared_ptr<MQStreamImpl> &outStream,
+                       NSError **outError);
+
+    void fail(NSError *error);
+    void shutdown();
+    void teardown();
+
+    NSError *errorForReadFailure(int rv);
+    void rawSend(const uint8_t *data, size_t len);
+    void onReadable();
+    void onTimer();
+    void armTimer();
+    void flush();
+    void drainStreams();
+    void streamClosed(int64_t streamID, bool reset, uint64_t appErrorCode);
+    void detachStream(MQStreamImpl *stream);
+
+    void sendStreamData(std::shared_ptr<MQStreamImpl> stream, NSData *data,
+                        MASQUECompletion completion);
+    void finishStream(std::shared_ptr<MQStreamImpl> stream);
+    void sendUDPPayload(std::shared_ptr<MQStreamImpl> stream, NSData *payload,
+                        MASQUECompletion completion);
+    void enqueueDatagram(std::shared_ptr<MQStreamImpl> stream,
+                         const uint8_t *payload, size_t len);
+    void enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
+                                 const uint8_t *payload, size_t len,
+                                 MASQUECompletion completion);
+    bool writeDatagrams();
+    bool writeControl();
+
+    void markReady(MQStreamImpl *stream);
+    void markHTTPFailure(MQStreamImpl *stream, NSError *error);
+    std::shared_ptr<MQStreamImpl> streamFor(int64_t streamID);
+};
+
+void MQStreamImpl::extendFlowControl(size_t count) {
+    if (count == 0) { return; }
+    auto client = clientWeak.lock();
+    if (client && client->conn && !client->failed) {
+        ngtcp2_conn_extend_max_stream_offset(client->conn, sid, count);
+        ngtcp2_conn_extend_max_offset(client->conn, count);
+    }
+}
+
+// ── ngtcp2 回调 ───────────────────────────────────────────────────────────
+
+namespace {
+
+int mq_recv_rx_key_cb(ngtcp2_conn *conn, ngtcp2_encryption_level level,
+                      void *userData) {
+    (void)conn;
+    if (level != NGTCP2_ENCRYPTION_LEVEL_1RTT) { return 0; }
+    auto *impl = (MQClientImpl *)userData;
+    if (impl->h3Ready) { return 0; }
+    if (!impl->setupHTTP3()) { return NGTCP2_ERR_CALLBACK_FAILURE; }
+    return 0;
+}
+
+int mq_handshake_completed_cb(ngtcp2_conn *conn, void *userData) {
+    (void)conn;
+    auto *impl = (MQClientImpl *)userData;
+    if (impl->failed) { return NGTCP2_ERR_CALLBACK_FAILURE; }
+
+    // HTTP/3 必须协商到 h3；协商不到说明对端不是 HTTP/3 服务端，或者
+    // 中间设备改写了 ALPN，继续下去只会在 nghttp3 里报错。
+    const uint8_t *proto = nullptr;
+    unsigned int protoLen = 0;
+    SSL_get0_alpn_selected(impl->ssl, &proto, &protoLen);
+    if (!proto || protoLen != 2 || memcmp(proto, "h3", 2) != 0) {
+        impl->callbackFailure = MASQUEError(MASQUEErrorHandshake,
+                                            @"服务端没有协商 h3 ALPN");
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+
+    if (impl->pinnedKey && !impl->skipCertVerify) {
+        X509 *peer = SSL_get_peer_certificate(impl->ssl);
+        if (!peer) {
+            impl->callbackFailure = MASQUEError(MASQUEErrorHandshake,
+                                                @"服务端没有提供证书");
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+        EVP_PKEY *key = X509_get_pubkey(peer);
+        bool match = key && EVP_PKEY_eq(key, impl->pinnedKey) == 1;
+        if (key) { EVP_PKEY_free(key); }
+        X509_free(peer);
+        if (!match) {
+            impl->callbackFailure = MASQUEError(
+                MASQUEErrorHandshake, @"服务端证书公钥与 public-key 不匹配");
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+
+    // 对端 transport parameter 的 max_datagram_frame_size 决定能不能发
+    // QUIC DATAGRAM；H3 还要看 SETTINGS（在 nghttp3 的 recv_settings2 里）。
+    const ngtcp2_transport_params *tp =
+        ngtcp2_conn_get_remote_transport_params2(impl->conn);
+    impl->canSendDatagrams = tp && tp->max_datagram_frame_size > 0;
+    impl->ready = true;
+    MASQUELog(@"QUIC+TLS handshake completed");
+    return 0;
+}
+
+int mq_recv_stream_data_cb(ngtcp2_conn *conn, uint32_t flags, int64_t streamID,
+                           uint64_t offset, const uint8_t *data, size_t datalen,
+                           void *userData, void *streamUserData) {
+    (void)offset;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    if (!impl->h3) { return 0; }
+    nghttp3_ssize nconsumed = nghttp3_conn_read_stream2(
+        impl->h3, streamID, data, datalen,
+        (flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0, mq_now());
+    if (nconsumed < 0) {
+        impl->callbackFailure = MASQUEError(
+            MASQUEErrorProtocol,
+            [NSString stringWithFormat:@"HTTP/3 解析失败: %s",
+                                       nghttp3_strerror((int)nconsumed)]);
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    if (nconsumed > 0) {
+        ngtcp2_conn_extend_max_stream_offset(conn, streamID, (uint64_t)nconsumed);
+        ngtcp2_conn_extend_max_offset(conn, (uint64_t)nconsumed);
+    }
+    return 0;
+}
+
+int mq_acked_stream_data_cb(ngtcp2_conn *conn, int64_t streamID, uint64_t offset,
+                            uint64_t datalen, void *userData, void *streamUserData) {
+    (void)conn;
+    (void)offset;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    if (!impl->h3) { return 0; }
+    int rv = nghttp3_conn_add_ack_offset(impl->h3, streamID, datalen);
+    if (rv != 0) {
+        impl->callbackFailure = MASQUEError(
+            MASQUEErrorProtocol,
+            [NSString stringWithFormat:@"nghttp3 add_ack_offset: %s",
+                                       nghttp3_strerror(rv)]);
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+int mq_extend_max_stream_data_cb(ngtcp2_conn *conn, int64_t streamID,
+                                 uint64_t maxData, void *userData,
+                                 void *streamUserData) {
+    (void)conn;
+    (void)maxData;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    if (impl->h3 && streamID >= 0) {
+        if (nghttp3_conn_unblock_stream(impl->h3, streamID) != 0) {
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+    return 0;
+}
+
+int mq_stream_close_cb(ngtcp2_conn *conn, uint32_t flags, int64_t streamID,
+                       uint64_t rxAppErrorCode, uint64_t txAppErrorCode,
+                       void *userData, void *streamUserData) {
+    (void)conn;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    if (impl->h3) {
+        uint32_t h3flags = NGHTTP3_STREAM_CLOSE_FLAG_NONE;
+        if (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) {
+            h3flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
+        }
+        if (flags & NGTCP2_STREAM_CLOSE2_FLAG_TX_APP_ERROR_CODE_SET) {
+            h3flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
+        }
+        int rv = nghttp3_conn_close_stream2(impl->h3, h3flags, streamID,
+                                            rxAppErrorCode, txAppErrorCode);
+        if (rv != 0 && rv != NGHTTP3_ERR_STREAM_NOT_FOUND) {
+            impl->callbackFailure = MASQUEError(
+                MASQUEErrorProtocol,
+                [NSString stringWithFormat:@"nghttp3 close_stream: %s",
+                                           nghttp3_strerror(rv)]);
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+    bool reset = (flags & NGTCP2_STREAM_CLOSE2_FLAG_RX_APP_ERROR_CODE_SET) != 0 &&
+                 rxAppErrorCode != 0;
+    impl->streamClosed(streamID, reset, rxAppErrorCode);
+    return 0;
+}
+
+int mq_stream_reset_cb(ngtcp2_conn *conn, int64_t streamID, uint64_t finalSize,
+                       uint64_t appErrorCode, void *userData, void *streamUserData) {
+    (void)conn;
+    (void)finalSize;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    if (impl->h3) { nghttp3_conn_shutdown_stream_read(impl->h3, streamID); }
+    auto stream = impl->streamFor(streamID);
+    if (stream) {
+        impl->markHTTPFailure(
+            stream.get(),
+            MASQUEError(MASQUEErrorStreamReset,
+                        [NSString stringWithFormat:@"服务端 reset 流 (code=%llu)",
+                                                   (unsigned long long)appErrorCode]));
+    }
+    return 0;
+}
+
+int mq_stream_stop_sending_cb(ngtcp2_conn *conn, int64_t streamID,
+                              uint64_t appErrorCode, void *userData,
+                              void *streamUserData) {
+    (void)conn;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)userData;
+    auto stream = impl->streamFor(streamID);
+    if (stream) {
+        impl->markHTTPFailure(
+            stream.get(),
+            MASQUEError(MASQUEErrorStreamReset,
+                        [NSString stringWithFormat:@"服务端 STOP_SENDING (code=%llu)",
+                                                   (unsigned long long)appErrorCode]));
+    }
+    return 0;
+}
+
+int mq_recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data,
+                        size_t datalen, void *userData) {
+    (void)conn;
+    (void)flags;
+    auto *impl = (MQClientImpl *)userData;
+    uint64_t qsid = 0;
+    size_t consumed = 0;
+    if (!mq_read_varint(data, datalen, qsid, consumed)) { return 0; }
+    auto stream = impl->streamFor((int64_t)(qsid * 4));
+    if (!stream || stream->kind != MQStreamKind::UDP) { return 0; }
+    size_t payloadLen = datalen - consumed;
+    if (payloadLen == 0) { return 0; }
+    NSData *payload = [NSData dataWithBytes:data + consumed length:payloadLen];
+    if (stream->pendingInbound.size() < 1024) {
+        stream->pendingInbound.push_back(payload);
+    }
+    return 0;
+}
+
+void mq_rand_cb(uint8_t *dest, size_t destlen, const ngtcp2_rand_ctx *randCtx) {
+    (void)randCtx;
+    RAND_bytes(dest, (int)destlen);
+}
+
+int mq_new_cid_cb(ngtcp2_conn *conn, ngtcp2_cid *cid,
+                  ngtcp2_stateless_reset_token *token, size_t cidlen,
+                  void *userData) {
+    (void)conn;
+    (void)userData;
+    if (cidlen == 0 || cidlen > sizeof(cid->data)) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    cid->datalen = cidlen;
+    if (RAND_bytes(cid->data, (int)cidlen) != 1) { return NGTCP2_ERR_CALLBACK_FAILURE; }
+    if (RAND_bytes(token->data, (int)sizeof(token->data)) != 1) {
+        return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
+    return 0;
+}
+
+// ── nghttp3 回调 ─────────────────────────────────────────────────────────
+
+nghttp3_ssize mq_read_data_cb(nghttp3_conn *h3, int64_t streamID,
+                              nghttp3_vec *vec, size_t veccnt, uint32_t *pflags,
+                              void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return NGHTTP3_ERR_CALLBACK_FAILURE; }
+
+    if (stream->detached || stream->closed) {
+        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+        return 0;
+    }
+
+    // 从 txHanded 开始给新数据；nghttp3 会持有这些 buffer 的引用直到
+    // acked_stream_data，期间不能释放，也不能重复给同一段。
+    size_t out = 0;
+    uint64_t pos = stream->txHanded;
+    uint64_t handed = 0;
+    for (auto &chunk : stream->chunks) {
+        uint64_t end = chunk.start + chunk.len;
+        if (end <= pos) { continue; }
+        size_t offset = pos > chunk.start ? (size_t)(pos - chunk.start) : 0;
+        vec[out].base = chunk.data + offset;
+        vec[out].len = chunk.len - offset;
+        handed += vec[out].len;
+        pos = end;
+        ++out;
+        if (out == veccnt) { break; }
+    }
+    if (out > 0) {
+        stream->txHanded += handed;
+        return (nghttp3_ssize)out;
+    }
+    if (stream->finRequested && stream->txHanded >= stream->txLen) {
+        MASQUELog(@"read_data EOF stream=%lld", (long long)streamID);
+        *pflags |= NGHTTP3_DATA_FLAG_EOF;
+        return 0;
+    }
+    return NGHTTP3_ERR_WOULDBLOCK;
+}
+
+int mq_h3_acked_stream_data(nghttp3_conn *h3, int64_t streamID, uint64_t datalen,
+                            void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return 0; }
+    stream->txAcked += datalen;
+    if (stream->txDelivered < stream->txAcked) {
+        stream->txDelivered = stream->txAcked;
+    }
+    stream->freeAckedChunks();
+    stream->completeSends(nil, true);
+    return 0;
+}
+
+int mq_h3_recv_data(nghttp3_conn *h3, int64_t streamID, const uint8_t *data,
+                    size_t datalen, void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return 0; }
+    if (stream->kind == MQStreamKind::UDP) {
+        stream->capsuleBuffer.insert(stream->capsuleBuffer.end(), data, data + datalen);
+    } else {
+        stream->rx.insert(stream->rx.end(), data, data + datalen);
+    }
+    return 0;
+}
+
+int mq_h3_deferred_consume(nghttp3_conn *h3, int64_t streamID, size_t nconsumed,
+                           void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    if (impl->conn) {
+        ngtcp2_conn_extend_max_stream_offset(impl->conn, streamID, nconsumed);
+        ngtcp2_conn_extend_max_offset(impl->conn, nconsumed);
+    }
+    return 0;
+}
+
+int mq_h3_begin_headers(nghttp3_conn *h3, int64_t streamID, void *connUserData,
+                        void *streamUserData) {
+    (void)h3;
+    (void)streamID;
+    (void)connUserData;
+    (void)streamUserData;
+    return 0;
+}
+
+int mq_h3_recv_header(nghttp3_conn *h3, int64_t streamID, int32_t token,
+                      nghttp3_rcbuf *name, nghttp3_rcbuf *value, uint8_t flags,
+                      void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)flags;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return 0; }
+
+    nghttp3_vec nameBuf = nghttp3_rcbuf_get_buf(name);
+    nghttp3_vec valueBuf = nghttp3_rcbuf_get_buf(value);
+
+    if (token == NGHTTP3_QPACK_TOKEN__STATUS) {
+        std::string text((const char *)valueBuf.base, valueBuf.len);
+        stream->httpStatus = atoi(text.c_str());
+        return 0;
+    }
+    if (nameBuf.len == 16 && memcmp(nameBuf.base, "capsule-protocol", 16) == 0) {
+        stream->sawCapsuleProtocol =
+            valueBuf.len == 2 && valueBuf.base[0] == '?' && valueBuf.base[1] == '1';
+    }
+    return 0;
+}
+
+int mq_h3_end_headers(nghttp3_conn *h3, int64_t streamID, int fin,
+                      void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return 0; }
+    if (fin) {
+        stream->httpResponseEnded = true;
+        stream->rxEof = true;
+    }
+    if (stream->httpStatus == 0) {
+        impl->markHTTPFailure(stream.get(),
+                              MASQUEError(MASQUEErrorProtocol, @"响应缺少 :status"));
+        return 0;
+    }
+    if (stream->httpStatus >= 100 && stream->httpStatus < 200) {
+        // 信息性响应（1xx）不是最终结果，继续等下一个 HEADERS。
+        stream->httpStatus = 0;
+        return 0;
+    }
+    if (stream->httpStatus >= 200 && stream->httpStatus <= 299) {
+        if (stream->kind == MQStreamKind::UDP && !stream->sawCapsuleProtocol) {
+            impl->markHTTPFailure(
+                stream.get(),
+                MASQUEError(MASQUEErrorProtocol,
+                            @"CONNECT-UDP 响应缺少 capsule-protocol: ?1"));
+            return 0;
+        }
+        impl->markReady(stream.get());
+        return 0;
+    }
+    impl->markHTTPFailure(
+        stream.get(),
+        [NSError errorWithDomain:MASQUEErrorDomain
+                            code:MASQUEErrorHTTPStatus
+                        userInfo:@{
+                            NSLocalizedDescriptionKey:
+                                [NSString stringWithFormat:@"CONNECT 被拒绝 (HTTP %d)",
+                                                           stream->httpStatus]
+                        }]);
+    return 0;
+}
+
+int mq_h3_end_stream(nghttp3_conn *h3, int64_t streamID, void *connUserData,
+                     void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    auto stream = impl->streamFor(streamID);
+    if (!stream) { return 0; }
+    stream->httpResponseEnded = true;
+    stream->rxEof = true;
+    if (!stream->ready && !stream->failurePending) {
+        impl->markHTTPFailure(
+            stream.get(),
+            MASQUEError(MASQUEErrorProtocol, @"响应在 CONNECT 建立之前结束"));
+    }
+    return 0;
+}
+
+int mq_h3_stop_sending(nghttp3_conn *h3, int64_t streamID, uint64_t appErrorCode,
+                       void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    if (impl->conn) {
+        ngtcp2_conn_shutdown_stream_write(impl->conn, 0, streamID, appErrorCode);
+    }
+    return 0;
+}
+
+int mq_h3_reset_stream(nghttp3_conn *h3, int64_t streamID, uint64_t appErrorCode,
+                       void *connUserData, void *streamUserData) {
+    (void)h3;
+    (void)streamUserData;
+    auto *impl = (MQClientImpl *)connUserData;
+    if (impl->conn) {
+        ngtcp2_conn_shutdown_stream_write(impl->conn, 0, streamID, appErrorCode);
+    }
+    return 0;
+}
+
+int mq_h3_recv_settings(nghttp3_conn *h3, const nghttp3_proto_settings *settings,
+                        void *connUserData) {
+    (void)h3;
+    auto *impl = (MQClientImpl *)connUserData;
+    impl->peerH3Datagram = settings->h3_datagram != 0;
+    MASQUELog(@"对端 SETTINGS: connect=%d h3_datagram=%d",
+              (int)settings->enable_connect_protocol, (int)settings->h3_datagram);
+    return 0;
+}
+
+void mq_h3_rand(uint8_t *dest, size_t destlen) {
+    RAND_bytes(dest, (int)destlen);
+}
+
+}  // namespace
+
+// ── MQClientImpl 实现 ─────────────────────────────────────────────────────
+
+std::shared_ptr<MQStreamImpl> MQClientImpl::streamFor(int64_t streamID) {
+    auto it = streams.find(streamID);
+    if (it == streams.end()) { return nullptr; }
+    return it->second;
+}
+
+void MQClientImpl::start() {
+    if (started) { return; }
+    started = true;
+    auto weak = weak_from_this();
+    dispatch_queue_t q = queue;
+    std::string hostCopy = host;
+    uint16_t portCopy = port;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        struct addrinfo hints = {};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_DGRAM;
+        hints.ai_protocol = IPPROTO_UDP;
+        char service[16];
+        snprintf(service, sizeof(service), "%u", (unsigned)portCopy);
+        struct addrinfo *res = nullptr;
+        int gai = getaddrinfo(hostCopy.c_str(), service, &hints, &res);
+        if (gai != 0 || res == nullptr) {
+            int saved = gai;
+            dispatch_async(q, ^{
+                auto self = weak.lock();
+                if (!self) { return; }
+                self->fail(MASQUEError(
+                    MASQUEErrorResolve,
+                    [NSString stringWithFormat:@"解析 %s 失败: %s", self->host.c_str(),
+                                               gai_strerror(saved)]));
+            });
+            if (res) { freeaddrinfo(res); }
+            return;
+        }
+        int foundFD = -1;
+        struct sockaddr_storage foundAddr = {};
+        socklen_t foundLen = 0;
+        int lastErrno = 0;
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            int candidate = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+            if (candidate < 0) {
+                lastErrno = errno;
+                continue;
+            }
+            if (connect(candidate, ai->ai_addr, ai->ai_addrlen) != 0) {
+                lastErrno = errno;
+                close(candidate);
+                continue;
+            }
+            foundFD = candidate;
+            memcpy(&foundAddr, ai->ai_addr, ai->ai_addrlen);
+            foundLen = (socklen_t)ai->ai_addrlen;
+            break;
+        }
+        freeaddrinfo(res);
+        dispatch_async(q, ^{
+            auto self = weak.lock();
+            if (!self) {
+                if (foundFD >= 0) { close(foundFD); }
+                return;
+            }
+            if (self->shuttingDown || self->failed) {
+                if (foundFD >= 0) { close(foundFD); }
+                return;
+            }
+            if (foundFD < 0) {
+                self->fail(MASQUEError(
+                    MASQUEErrorSocket,
+                    [NSString stringWithFormat:@"连接 %s:%u 失败: %s", self->host.c_str(),
+                                               (unsigned)self->port, strerror(lastErrno)]));
+                return;
+            }
+            self->fd = foundFD;
+            memcpy(&self->remoteAddr, &foundAddr, foundLen);
+            self->remoteAddrLen = foundLen;
+            self->setupTransport();
+        });
+    });
+}
+
+void MQClientImpl::setupTransport() {
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rcvbuf = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    struct sockaddr_storage ss = {};
+    socklen_t sl = sizeof(ss);
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        fail(MASQUEError(MASQUEErrorSocket, @"读取本地 UDP 地址失败"));
+        return;
+    }
+    memcpy(&localAddr, &ss, sl);
+    localAddrLen = sl;
+
+    sslCtx = SSL_CTX_new(TLS_client_method());
+    if (!sslCtx) {
+        fail(MASQUEError(MASQUEErrorHandshake, @"SSL_CTX_new 失败"));
+        return;
+    }
+    if (ngtcp2_crypto_boringssl_configure_client_context(sslCtx) != 0) {
+        fail(MASQUEError(MASQUEErrorHandshake, @"配置 BoringSSL QUIC 失败"));
+        return;
+    }
+
+    // 证书策略：显式 pin（WARP）> 跳过校验（测试）> 系统信任链。
+    if (skipCertVerify) {
+        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_NONE, nullptr);
+    } else if (!publicKeyB64.empty()) {
+        // pin 在握手完成时做，这里先关掉链校验（endpoint 证书本来就不是
+        // 可信链，mihomo 也是同一个逻辑）。
+        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_NONE, nullptr);
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(publicKeyB64.c_str())
+                                                          options:0];
+        if (!data) {
+            fail(MASQUEError(MASQUEErrorConfig, @"public-key 不是合法 base64"));
+            return;
+        }
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        pinnedKey = d2i_PUBKEY(nullptr, &p, (long)data.length);
+        if (!pinnedKey) {
+            fail(MASQUEError(MASQUEErrorConfig, @"public-key 不是 PKIX DER 公钥"));
+            return;
+        }
+    } else {
+        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_default_verify_paths(sslCtx);
+    }
+
+    if (!privateKeyB64.empty()) {
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(privateKeyB64.c_str())
+                                                          options:0];
+        if (!data) {
+            fail(MASQUEError(MASQUEErrorConfig, @"private-key 不是合法 base64"));
+            return;
+        }
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        clientKey = d2i_AutoPrivateKey(nullptr, &p, (long)data.length);
+        if (!clientKey) {
+            ERR_clear_error();
+            p = (const uint8_t *)data.bytes;
+            EC_KEY *ec = d2i_ECPrivateKey(nullptr, &p, (long)data.length);
+            if (ec) {
+                clientKey = EVP_PKEY_new();
+                if (!clientKey || EVP_PKEY_assign_EC_KEY(clientKey, ec) != 1) {
+                    if (clientKey) { EVP_PKEY_free(clientKey); clientKey = nullptr; }
+                    EC_KEY_free(ec);
+                }
+            }
+        }
+        if (!clientKey) {
+            fail(MASQUEError(MASQUEErrorConfig, @"private-key 不是 SEC1/PKCS8 EC 私钥"));
+            return;
+        }
+
+        // 自签证书：WARP 只关心证书里的公钥，mihomo 也是现生成一张
+        // 证书。这里加一个 CN 只为调试时能认出来。
+        clientCert = X509_new();
+        if (!clientCert) {
+            fail(MASQUEError(MASQUEErrorHandshake, @"X509_new 失败"));
+            return;
+        }
+        ASN1_INTEGER_set(X509_get_serialNumber(clientCert), 1);
+        X509_set_version(clientCert, 2);
+        X509_gmtime_adj(X509_getm_notBefore(clientCert), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(clientCert), 86400);
+        X509_set_pubkey(clientCert, clientKey);
+        X509_NAME *name = X509_get_subject_name(clientCert);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"masque", -1, -1, 0);
+        X509_set_issuer_name(clientCert, name);
+        if (X509_sign(clientCert, clientKey, EVP_sha256()) <= 0) {
+            fail(MASQUEError(MASQUEErrorHandshake, @"生成客户端证书失败"));
+            return;
+        }
+        if (SSL_CTX_use_certificate(sslCtx, clientCert) != 1 ||
+            SSL_CTX_use_PrivateKey(sslCtx, clientKey) != 1) {
+            fail(MASQUEError(MASQUEErrorHandshake, @"装载客户端证书失败"));
+            return;
+        }
+    }
+
+    static const unsigned char kALPN[] = {2, 'h', '3'};
+    if (SSL_CTX_set_alpn_protos(sslCtx, kALPN, sizeof(kALPN)) != 0) {
+        fail(MASQUEError(MASQUEErrorHandshake, @"设置 ALPN 失败"));
+        return;
+    }
+
+    ssl = SSL_new(sslCtx);
+    if (!ssl) {
+        fail(MASQUEError(MASQUEErrorHandshake, @"SSL_new 失败"));
+        return;
+    }
+    SSL_set_app_data(ssl, &connRef);
+    SSL_set_connect_state(ssl);
+    if (!sni.empty() && !mq_is_ip_literal(sni)) {
+        SSL_set_tlsext_host_name(ssl, sni.c_str());
+    }
+
+    connRef.get_conn = [](ngtcp2_crypto_conn_ref *ref) -> ngtcp2_conn * {
+        auto *impl = (MQClientImpl *)ref->user_data;
+        return impl ? impl->conn : nullptr;
+    };
+    connRef.user_data = this;
+
+    if (!createConn()) { return; }
+    ngtcp2_conn_set_tls_native_handle(conn, ssl);
+    ngtcp2_conn_set_keep_alive_timeout(conn, 20 * NGTCP2_SECONDS);
+
+    auto weak = weak_from_this();
+    readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, queue);
+    if (!readSource) {
+        fail(MASQUEError(MASQUEErrorSocket, @"创建读事件源失败"));
+        return;
+    }
+    dispatch_source_set_event_handler(readSource, ^{
+        auto self = weak.lock();
+        if (!self) { return; }
+        self->onReadable();
+    });
+    dispatch_resume(readSource);
+
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    if (!timer) {
+        fail(MASQUEError(MASQUEErrorSocket, @"创建定时器失败"));
+        return;
+    }
+    dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    dispatch_source_set_event_handler(timer, ^{
+        auto self = weak.lock();
+        if (!self) { return; }
+        self->onTimer();
+    });
+    dispatch_resume(timer);
+
+    flush();
+    armTimer();
+}
+
+bool MQClientImpl::createConn() {
+    ngtcp2_cid dcid;
+    ngtcp2_cid scid;
+    dcid.datalen = 8;
+    scid.datalen = 8;
+    if (RAND_bytes(dcid.data, (int)dcid.datalen) != 1 ||
+        RAND_bytes(scid.data, (int)scid.datalen) != 1) {
+        fail(MASQUEError(MASQUEErrorHandshake, @"生成 connection ID 失败"));
+        return false;
+    }
+
+    path.local.addr = (struct sockaddr *)&localAddr;
+    path.local.addrlen = localAddrLen;
+    path.remote.addr = (struct sockaddr *)&remoteAddr;
+    path.remote.addrlen = remoteAddrLen;
+    path.user_data = nullptr;
+
+    ngtcp2_callbacks callbacks = {};
+    callbacks.client_initial = ngtcp2_crypto_client_initial_cb;
+    callbacks.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
+    callbacks.handshake_completed = mq_handshake_completed_cb;
+    callbacks.encrypt = ngtcp2_crypto_encrypt_cb;
+    callbacks.decrypt = ngtcp2_crypto_decrypt_cb;
+    callbacks.hp_mask = ngtcp2_crypto_hp_mask_cb;
+    callbacks.recv_stream_data = mq_recv_stream_data_cb;
+    callbacks.acked_stream_data_offset = mq_acked_stream_data_cb;
+    callbacks.stream_close2 = mq_stream_close_cb;
+    callbacks.stream_reset = mq_stream_reset_cb;
+    callbacks.stream_stop_sending = mq_stream_stop_sending_cb;
+    callbacks.extend_max_stream_data = mq_extend_max_stream_data_cb;
+    callbacks.rand = mq_rand_cb;
+    callbacks.get_new_connection_id2 = mq_new_cid_cb;
+    callbacks.update_key = ngtcp2_crypto_update_key_cb;
+    callbacks.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
+    callbacks.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
+    callbacks.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
+    callbacks.recv_retry = ngtcp2_crypto_recv_retry_cb;
+    callbacks.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
+    callbacks.recv_rx_key = mq_recv_rx_key_cb;
+    callbacks.recv_datagram = mq_recv_datagram_cb;
+
+    ngtcp2_settings settings;
+    ngtcp2_settings_default(&settings);
+    settings.initial_ts = mq_now();
+    settings.handshake_timeout = 10 * NGTCP2_SECONDS;
+    // 不做 PMTUD；1252 能装进常见 1280 MTU（WARP 的隧道 MTU），
+    // 又比 NGTCP2_MAX_UDP_PAYLOAD_SIZE(1452) 保守，避免路径分片。
+    settings.max_tx_udp_payload_size = 1252;
+    settings.no_pmtud = 1;
+
+    ngtcp2_transport_params params;
+    ngtcp2_transport_params_default(&params);
+    params.initial_max_stream_data_bidi_local = 4 * 1024 * 1024;
+    params.initial_max_stream_data_bidi_remote = 4 * 1024 * 1024;
+    params.initial_max_stream_data_uni = 1024 * 1024;
+    params.initial_max_data = 16 * 1024 * 1024;
+    params.initial_max_streams_bidi = 64;
+    params.initial_max_streams_uni = 16;
+    params.max_idle_timeout = 60 * NGTCP2_SECONDS;
+    params.active_connection_id_limit = 4;
+    params.max_datagram_frame_size = 65535;
+
+    int rv = ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
+                                    &callbacks, &settings, &params, nullptr, this);
+    if (rv != 0) {
+        fail(MASQUEError(MASQUEErrorHandshake,
+                         [NSString stringWithFormat:@"ngtcp2_conn_client_new: %s",
+                                                    ngtcp2_strerror(rv)]));
+        return false;
+    }
+    return true;
+}
+
+bool MQClientImpl::setupHTTP3() {
+    if (h3Ready) { return true; }
+    if (!conn) { return false; }
+    if (ngtcp2_conn_get_streams_uni_left2(conn) < 3) {
+        callbackFailure = MASQUEError(MASQUEErrorHandshake,
+                                      @"服务端 uni 流配额不足 3 条，无法承载 HTTP/3");
+        return false;
+    }
+
+    nghttp3_callbacks callbacks = {};
+    callbacks.acked_stream_data = mq_h3_acked_stream_data;
+    callbacks.recv_data = mq_h3_recv_data;
+    callbacks.deferred_consume = mq_h3_deferred_consume;
+    callbacks.begin_headers = mq_h3_begin_headers;
+    callbacks.recv_header = mq_h3_recv_header;
+    callbacks.end_headers = mq_h3_end_headers;
+    callbacks.end_stream = mq_h3_end_stream;
+    callbacks.stop_sending = mq_h3_stop_sending;
+    callbacks.reset_stream = mq_h3_reset_stream;
+    callbacks.rand = mq_h3_rand;
+    callbacks.recv_settings2 = mq_h3_recv_settings;
+
+    nghttp3_settings settings;
+    nghttp3_settings_default(&settings);
+    settings.max_field_section_size = 64 * 1024;
+    settings.qpack_max_dtable_capacity = 4096;
+    settings.qpack_blocked_streams = 100;
+    settings.enable_connect_protocol = 1;
+    settings.h3_datagram = 1;
+
+    int rv = nghttp3_conn_client_new(&h3, &callbacks, &settings,
+                                     nghttp3_mem_default(), this);
+    if (rv != 0) {
+        callbackFailure = MASQUEError(
+            MASQUEErrorProtocol,
+            [NSString stringWithFormat:@"nghttp3_conn_client_new: %s",
+                                       nghttp3_strerror(rv)]);
+        return false;
+    }
+
+    int64_t ctrl = -1, enc = -1, dec = -1;
+    rv = ngtcp2_conn_open_uni_stream(conn, &ctrl, nullptr);
+    if (rv == 0) { rv = nghttp3_conn_bind_control_stream(h3, ctrl); }
+    if (rv == 0) { rv = ngtcp2_conn_open_uni_stream(conn, &enc, nullptr); }
+    if (rv == 0) { rv = ngtcp2_conn_open_uni_stream(conn, &dec, nullptr); }
+    if (rv == 0) { rv = nghttp3_conn_bind_qpack_streams(h3, enc, dec); }
+    if (rv != 0) {
+        callbackFailure = MASQUEError(
+            MASQUEErrorProtocol,
+            [NSString stringWithFormat:@"初始化 HTTP/3 流失败: %s", nghttp3_strerror(rv)]);
+        return false;
+    }
+
+    h3Ready = true;
+    MASQUELog(@"HTTP/3 就绪 control=%lld enc=%lld dec=%lld",
+              (long long)ctrl, (long long)enc, (long long)dec);
+    return true;
+}
+
+void MQClientImpl::open(MQStreamKind kind, std::string targetHost,
+                        uint16_t targetPort, void (^completion)(id, NSError *)) {
+    if (failed || shuttingDown || dead.load()) {
+        completion(nil, failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        return;
+    }
+    if (!ready || !h3Ready) {
+        OpenRequest request;
+        request.kind = kind;
+        request.host = std::move(targetHost);
+        request.port = targetPort;
+        request.completion = completion;
+        openRequests.push_back(request);
+        start();
+        return;
+    }
+    processOpenRequests();
+    std::shared_ptr<MQStreamImpl> stream;
+    NSError *error = nil;
+    if (!createRequest(kind, targetHost, targetPort, stream, &error)) {
+        completion(nil, error ?: MASQUEError(MASQUEErrorProtocol, @"创建请求失败"));
+        return;
+    }
+    stream->openCompletion = completion;
+    flush();
+}
+
+void MQClientImpl::processOpenRequests() {
+    if (!ready || !h3Ready || failed || shuttingDown) { return; }
+    std::vector<OpenRequest> pending;
+    pending.swap(openRequests);
+    for (auto &request : pending) {
+        std::shared_ptr<MQStreamImpl> stream;
+        NSError *error = nil;
+        if (!createRequest(request.kind, request.host, request.port, stream, &error)) {
+            request.completion(nil, error ?: MASQUEError(MASQUEErrorProtocol,
+                                                         @"创建请求失败"));
+            continue;
+        }
+        stream->openCompletion = request.completion;
+    }
+    if (!pending.empty()) { flush(); }
+}
+
+bool MQClientImpl::createRequest(MQStreamKind kind, const std::string &targetHost,
+                                 uint16_t targetPort,
+                                 std::shared_ptr<MQStreamImpl> &outStream,
+                                 NSError **outError) {
+    if (!conn || !h3 || failed) {
+        if (outError) {
+            *outError = failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭");
+        }
+        return false;
+    }
+    if (targetHost.empty()) {
+        if (outError) { *outError = MASQUEError(MASQUEErrorConfig, @"目标地址为空"); }
+        return false;
+    }
+
+    std::vector<uint8_t> path;
+    std::string authority;
+    if (kind == MQStreamKind::UDP) {
+        std::string hostPart = mq_is_ipv6_literal(targetHost) ? "[" + targetHost + "]"
+                                                              : targetHost;
+        std::string p = "/.well-known/masque/udp/" + hostPart + "/" +
+                        std::to_string((unsigned)targetPort) + "/";
+        path.assign(p.begin(), p.end());
+        authority = serverAuthority;
+    } else {
+        authority = mq_authority(targetHost, targetPort, true);
+    }
+
+    int64_t streamID = -1;
+    int rv = ngtcp2_conn_open_bidi_stream(conn, &streamID, nullptr);
+    if (rv != 0) {
+        if (outError) {
+            *outError = MASQUEError(
+                MASQUEErrorProtocol,
+                [NSString stringWithFormat:@"open_bidi_stream: %s", ngtcp2_strerror(rv)]);
+        }
+        return false;
+    }
+
+    auto stream = std::make_shared<MQStreamImpl>();
+    stream->clientWeak = weak_from_this();
+    stream->sid = streamID;
+    stream->kind = kind;
+    streams[streamID] = stream;
+
+    std::vector<std::string> names;
+    std::vector<std::string> values;
+    auto add = [&](const char *name, const std::string &value) {
+        names.push_back(name);
+        values.push_back(value);
+    };
+    add(":method", "CONNECT");
+    if (kind == MQStreamKind::UDP) {
+        add(":protocol", "connect-udp");
+        add(":scheme", "https");
+        add(":authority", authority);
+        add(":path", std::string(path.begin(), path.end()));
+        add("capsule-protocol", "?1");
+    } else {
+        add(":authority", authority);
+    }
+
+    std::vector<nghttp3_nv> nva;
+    nva.reserve(names.size());
+    for (size_t i = 0; i < names.size(); i++) {
+        nghttp3_nv nv;
+        nv.name = (const uint8_t *)names[i].data();
+        nv.value = (const uint8_t *)values[i].data();
+        nv.namelen = names[i].size();
+        nv.valuelen = values[i].size();
+        nv.flags = NGHTTP3_NV_FLAG_NONE;
+        nva.push_back(nv);
+    }
+
+    nghttp3_data_reader reader;
+    reader.read_data = mq_read_data_cb;
+
+    rv = nghttp3_conn_submit_request(h3, streamID, nva.data(), nva.size(),
+                                     &reader, stream.get());
+    if (rv != 0) {
+        streams.erase(streamID);
+        ngtcp2_conn_shutdown_stream(conn, 0, streamID, NGHTTP3_H3_REQUEST_CANCELLED);
+        if (outError) {
+            *outError = MASQUEError(
+                MASQUEErrorProtocol,
+                [NSString stringWithFormat:@"提交 CONNECT 请求失败: %s",
+                                           nghttp3_strerror(rv)]);
+        }
+        return false;
+    }
+    outStream = stream;
+    return true;
+}
+
+void MQClientImpl::fail(NSError *error) {
+    if (failed) { return; }
+    failed = true;
+    dead.store(true);
+    failure = error ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已失败");
+    MASQUELog(@"连接失败: %@", failure.localizedDescription);
+
+    std::vector<OpenRequest> pending;
+    pending.swap(openRequests);
+    for (auto &request : pending) { request.completion(nil, failure); }
+
+    std::vector<std::shared_ptr<MQStreamImpl>> snapshot;
+    snapshot.reserve(streams.size());
+    for (auto &entry : streams) { snapshot.push_back(entry.second); }
+    for (auto &stream : snapshot) { stream->deliverFailure(failure); }
+
+    datagramQueue.clear();
+    teardown();
+}
+
+void MQClientImpl::shutdown() {
+    if (shuttingDown) { return; }
+    shuttingDown = true;
+    dead.store(true);
+    NSError *canceled = MASQUEError(MASQUEErrorCanceled, @"连接已取消");
+
+    for (auto &request : openRequests) { request.completion(nil, canceled); }
+    openRequests.clear();
+
+    std::vector<std::shared_ptr<MQStreamImpl>> snapshot;
+    snapshot.reserve(streams.size());
+    for (auto &entry : streams) { snapshot.push_back(entry.second); }
+    for (auto &stream : snapshot) { stream->deliverFailure(canceled); }
+    datagramQueue.clear();
+
+    if (conn && !failed) {
+        uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+        ngtcp2_path outPath = path;
+        ngtcp2_pkt_info pi = {};
+        ngtcp2_ccerr ccerr;
+        ngtcp2_ccerr_default(&ccerr);
+        ngtcp2_ssize n = ngtcp2_conn_write_connection_close(
+            conn, &outPath, &pi, buf, sizeof(buf), &ccerr, mq_now());
+        if (n > 0) { rawSend(buf, (size_t)n); }
+    }
+    teardown();
+}
+
+void MQClientImpl::teardown() {
+    if (timer) {
+        dispatch_source_cancel(timer);
+        timer = nullptr;
+    }
+    if (readSource) {
+        dispatch_source_cancel(readSource);
+        readSource = nullptr;
+    }
+    if (h3) {
+        nghttp3_conn_del(h3);
+        h3 = nullptr;
+    }
+    h3Ready = false;
+    // 先删 ngtcp2 连接：它的重传队列还引用流里 chunk 的数据指针，
+    // 必须先把连接拆掉，再释放流。
+    if (conn) {
+        ngtcp2_conn_del(conn);
+        conn = nullptr;
+    }
+    streams.clear();
+    closedStreamIDs.clear();
+    datagramQueue.clear();
+    if (ssl) {
+        SSL_free(ssl);
+        ssl = nullptr;
+    }
+    if (sslCtx) {
+        SSL_CTX_free(sslCtx);
+        sslCtx = nullptr;
+    }
+    if (clientCert) { X509_free(clientCert); clientCert = nullptr; }
+    if (clientKey) { EVP_PKEY_free(clientKey); clientKey = nullptr; }
+    if (pinnedKey) { EVP_PKEY_free(pinnedKey); pinnedKey = nullptr; }
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+void MQClientImpl::rawSend(const uint8_t *data, size_t len) {
+    if (fd < 0) { return; }
+    ssize_t n = send(fd, data, len, 0);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS) {
+        fail(MASQUEError(MASQUEErrorConnectionClosed,
+                         [NSString stringWithFormat:@"UDP 发送失败: %s", strerror(errno)]));
+    }
+}
+
+NSError *MQClientImpl::errorForReadFailure(int rv) {
+    if (failed) { return failure; }
+    if (rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
+        return MASQUEError(MASQUEErrorHandshakeTimeout, @"QUIC 握手超时");
+    }
+    if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_DRAINING ||
+        rv == NGTCP2_ERR_CLOSING) {
+        return MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭");
+    }
+    if (!ready) {
+        return MASQUEError(
+            MASQUEErrorHandshake,
+            [NSString stringWithFormat:@"QUIC 握手失败: %s", ngtcp2_strerror(rv)]);
+    }
+    return MASQUEError(
+        MASQUEErrorConnectionClosed,
+        [NSString stringWithFormat:@"QUIC 连接错误: %s", ngtcp2_strerror(rv)]);
+}
+
+void MQClientImpl::onReadable() {
+    if (!conn || failed) { return; }
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { break; }
+            fail(MASQUEError(MASQUEErrorConnectionClosed,
+                             [NSString stringWithFormat:@"UDP 接收失败: %s",
+                                                        strerror(errno)]));
+            return;
+        }
+        if (n == 0) { continue; }
+        ngtcp2_path inPath = path;
+        int rv = ngtcp2_conn_read_pkt(conn, &inPath, nullptr, buf, (size_t)n, mq_now());
+        if (rv != 0) {
+            fail(callbackFailure ?: this->errorForReadFailure(rv));
+            return;
+        }
+        if (callbackFailure) {
+            fail(callbackFailure);
+            return;
+        }
+    }
+    drainStreams();
+    processOpenRequests();
+    flush();
+    armTimer();
+}
+
+void MQClientImpl::onTimer() {
+    if (!conn || failed) { return; }
+    int rv = ngtcp2_conn_handle_expiry(conn, mq_now());
+    if (rv != 0) {
+        NSError *error = callbackFailure;
+        if (!error) {
+            if (rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
+                error = MASQUEError(MASQUEErrorHandshakeTimeout, @"QUIC 握手超时");
+            } else if (rv == NGTCP2_ERR_IDLE_CLOSE) {
+                error = MASQUEError(MASQUEErrorConnectionClosed, @"连接空闲超时");
+            } else {
+                error = MASQUEError(
+                    MASQUEErrorConnectionClosed,
+                    [NSString stringWithFormat:@"QUIC 连接超时: %s", ngtcp2_strerror(rv)]);
+            }
+        }
+        fail(error);
+        return;
+    }
+    drainStreams();
+    processOpenRequests();
+    flush();
+    armTimer();
+}
+
+void MQClientImpl::armTimer() {
+    if (!timer || !conn || failed) { return; }
+    ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry(conn);
+    if (expiry == UINT64_MAX) {
+        dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        return;
+    }
+    uint64_t now = mq_now();
+    uint64_t delta = expiry > now ? expiry - now : 0;
+    if (delta > 1000000000ull) { delta = 1000000000ull; }
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)delta),
+                              DISPATCH_TIME_FOREVER, 0);
+}
+
+void MQClientImpl::flush() {
+    if (!conn || failed) { return; }
+    uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+
+    for (int round = 0; round < 64 && !failed; round++) {
+        bool progress = false;
+
+        if (h3) {
+            for (int burst = 0; burst < 16; burst++) {
+                int64_t streamID = -1;
+                int fin = 0;
+                nghttp3_vec vec[8];
+                nghttp3_ssize sveccnt =
+                    nghttp3_conn_writev_stream(h3, &streamID, &fin, vec, 8);
+                if (sveccnt < 0) {
+                    fail(MASQUEError(
+                        MASQUEErrorProtocol,
+                        [NSString stringWithFormat:@"nghttp3_writev_stream: %s",
+                                                   nghttp3_strerror((int)sveccnt)]));
+                    return;
+                }
+                size_t vcnt = (size_t)sveccnt;
+                uint32_t flags = NGTCP2_WRITE_STREAM_FLAG_NONE;
+                if (fin) {
+                    flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+                    MASQUELog(@"writev fin stream=%lld", (long long)streamID);
+                }
+                ngtcp2_ssize pdatalen = -1;
+                ngtcp2_path outPath = path;
+                ngtcp2_pkt_info pi = {};
+                ngtcp2_ssize n = ngtcp2_conn_writev_stream(
+                    conn, &outPath, &pi, buf, sizeof(buf), &pdatalen, flags,
+                    streamID, (const ngtcp2_vec *)vec, vcnt, mq_now());
+                if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+                    nghttp3_conn_block_stream(h3, streamID);
+                    progress = true;
+                    continue;
+                }
+                if (n == NGTCP2_ERR_STREAM_SHUT_WR) {
+                    nghttp3_conn_shutdown_stream_write(h3, streamID);
+                    progress = true;
+                    continue;
+                }
+                if (n < 0) {
+                    fail(MASQUEError(
+                        MASQUEErrorConnectionClosed,
+                        [NSString stringWithFormat:@"写 QUIC 流失败: %s",
+                                                   ngtcp2_strerror((int)n)]));
+                    return;
+                }
+                if (n == 0) { break; }
+                rawSend(buf, (size_t)n);
+                if (failed) { return; }
+                if (pdatalen >= 0 && streamID >= 0) {
+                    int rv = nghttp3_conn_add_write_offset(h3, streamID,
+                                                           (size_t)pdatalen);
+                    if (rv != 0) {
+                        fail(MASQUEError(
+                            MASQUEErrorProtocol,
+                            [NSString stringWithFormat:@"nghttp3 add_write_offset: %s",
+                                                       nghttp3_strerror(rv)]));
+                        return;
+                    }
+                    auto stream = streamFor(streamID);
+                    if (stream && nghttp3_conn_is_stream_flushed(h3, streamID)) {
+                        if (stream->txDelivered < stream->txHanded) {
+                            stream->txDelivered = stream->txHanded;
+                        }
+                        stream->completeSends(nil, true);
+                    }
+                }
+                progress = true;
+            }
+        }
+
+        while (!failed && writeDatagrams()) { progress = true; }
+        while (!failed && writeControl()) { progress = true; }
+        if (!progress) { break; }
+    }
+}
+
+bool MQClientImpl::writeDatagrams() {
+    if (datagramQueue.empty() || !conn || failed) { return false; }
+    auto item = std::move(datagramQueue.front());
+    datagramQueue.pop_front();
+    auto stream = item.stream.lock();
+    if (!stream || stream->detached || stream->closed) { return true; }
+
+    std::vector<uint8_t> framed;
+    mq_append_varint(framed, (uint64_t)stream->sid / 4);
+    framed.insert(framed.end(), item.payload.begin(), item.payload.end());
+
+    uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_path outPath = path;
+    ngtcp2_pkt_info pi = {};
+    int accepted = 0;
+    ngtcp2_ssize n = ngtcp2_conn_write_datagram(
+        conn, &outPath, &pi, buf, sizeof(buf), &accepted,
+        NGTCP2_WRITE_DATAGRAM_FLAG_NONE, dgramID++, framed.data(), framed.size(),
+        mq_now());
+    if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) {
+        // 对端没表达 DATAGRAM 支持，或载荷超过 max_datagram_frame_size。
+        // RFC 9298 允许同一流里混用 capsule 与 datagram，改走 capsule。
+        MASQUELog(@"DATAGRAM 不可用（%s），改用 capsule",
+                  ngtcp2_strerror((int)n));
+        if (n == NGTCP2_ERR_INVALID_STATE) { canSendDatagrams = false; }
+        stream->useDatagrams = false;
+        enqueueCapsuleForStream(stream, item.payload.data(), item.payload.size(), nullptr);
+        return true;
+    }
+    if (n < 0) {
+        fail(MASQUEError(MASQUEErrorConnectionClosed,
+                         [NSString stringWithFormat:@"写 QUIC datagram 失败: %s",
+                                                    ngtcp2_strerror((int)n)]));
+        return false;
+    }
+    if (n == 0) {
+        // 拥塞/缓冲不足：放回队头下次再试。
+        datagramQueue.push_front(std::move(item));
+        return false;
+    }
+    rawSend(buf, (size_t)n);
+    if (failed) { return false; }
+    if (accepted == 0) {
+        // 包写出来了但 DATAGRAM 没进去（拥塞/缓冲不足），放回队头并
+        // 结束本轮，避免在 flush 的 while 里空转。UDP 语义允许丢，但
+        // 本机自检会因此不稳定，重试一次更可控。
+        datagramQueue.push_front(std::move(item));
+        return false;
+    }
+    return true;
+}
+
+bool MQClientImpl::writeControl() {
+    if (!conn || failed) { return false; }
+    uint8_t buf[NGTCP2_MAX_UDP_PAYLOAD_SIZE];
+    ngtcp2_path outPath = path;
+    ngtcp2_pkt_info pi = {};
+    ngtcp2_ssize n = ngtcp2_conn_writev_stream(
+        conn, &outPath, &pi, buf, sizeof(buf), nullptr,
+        NGTCP2_WRITE_STREAM_FLAG_NONE, -1, nullptr, 0, mq_now());
+    if (n < 0) {
+        if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) { return false; }
+        fail(MASQUEError(MASQUEErrorConnectionClosed,
+                         [NSString stringWithFormat:@"写控制包失败: %s",
+                                                    ngtcp2_strerror((int)n)]));
+        return false;
+    }
+    if (n == 0) { return false; }
+    rawSend(buf, (size_t)n);
+    return !failed;
+}
+
+void MQClientImpl::markReady(MQStreamImpl *stream) {
+    if (!stream || stream->ready || stream->failurePending || stream->failureNotified) {
+        return;
+    }
+    stream->ready = true;
+    stream->readyPending = true;
+    if (stream->kind == MQStreamKind::UDP) {
+        stream->useDatagrams = peerH3Datagram && canSendDatagrams;
+    }
+}
+
+void MQClientImpl::markHTTPFailure(MQStreamImpl *stream, NSError *error) {
+    if (!stream || stream->failureNotified) { return; }
+    if (stream->ready) {
+        stream->pendingFailure = error;
+        stream->failurePending = true;
+        return;
+    }
+    stream->pendingFailure = error;
+    stream->failurePending = true;
+}
+
+void MQClientImpl::sendStreamData(std::shared_ptr<MQStreamImpl> stream, NSData *data,
+                                  MASQUECompletion completion) {
+    if (!stream) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    if (stream->detached || stream->closed || failed) {
+        if (completion) {
+            completion(failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    if (stream->finRequested) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorProtocol, @"写侧已关闭"));
+        }
+        return;
+    }
+    stream->queueSend(data, completion);
+    if (h3) { nghttp3_conn_resume_stream(h3, stream->sid); }
+    flush();
+}
+
+void MQClientImpl::finishStream(std::shared_ptr<MQStreamImpl> stream) {
+    if (!stream || stream->detached || stream->closed) { return; }
+    stream->finRequested = true;
+    if (h3) { nghttp3_conn_resume_stream(h3, stream->sid); }
+    flush();
+}
+
+void MQClientImpl::sendUDPPayload(std::shared_ptr<MQStreamImpl> stream,
+                                  NSData *payload, MASQUECompletion completion) {
+    if (!stream) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    if (stream->detached || stream->closed || failed) {
+        if (completion) {
+            completion(failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    if (stream->kind != MQStreamKind::UDP) {
+        if (completion) { completion(MASQUEError(MASQUEErrorConfig, @"不是 UDP 流")); }
+        return;
+    }
+    if (stream->useDatagrams && canSendDatagrams && payload.length > 0) {
+        enqueueDatagram(stream, (const uint8_t *)payload.bytes, payload.length);
+        flush();
+        if (completion) { completion(nil); }
+        return;
+    }
+    enqueueCapsuleForStream(stream, (const uint8_t *)payload.bytes, payload.length,
+                            completion);
+    flush();
+}
+
+void MQClientImpl::enqueueDatagram(std::shared_ptr<MQStreamImpl> stream,
+                                   const uint8_t *payload, size_t len) {
+    if (!stream || stream->detached || stream->closed || len == 0) { return; }
+    const ngtcp2_transport_params *tp =
+        conn ? ngtcp2_conn_get_remote_transport_params2(conn) : nullptr;
+    uint64_t maxFrame = tp ? tp->max_datagram_frame_size : 0;
+    uint64_t qsid = (uint64_t)stream->sid / 4;
+    size_t overhead = qsid < 0x40 ? 1 : (qsid < 0x4000 ? 2 : (qsid < 0x40000000 ? 4 : 8));
+    // H3 datagram 不能分片：整个 DATAGRAM frame 必须装进一个 QUIC 包。
+    // MASQUE 的典型路径 MTU 是 1280（WARP），把整帧限制在 1200 以内，
+    // 超过就走 capsule（RFC 9298 允许同一流混用两种承载）。
+    const size_t kMaxFramedDatagram = 1200;
+    if (maxFrame == 0 || len + overhead > (size_t)maxFrame ||
+        len + overhead > kMaxFramedDatagram) {
+        enqueueCapsuleForStream(stream, payload, len, nullptr);
+        return;
+    }
+    if (datagramQueue.size() >= 1024) {
+        // UDP 语义允许丢；队列无限增长会在高速率下吃光内存。
+        return;
+    }
+    PendingDatagram item;
+    item.stream = stream;
+    item.payload.assign(payload, payload + len);
+    datagramQueue.push_back(std::move(item));
+}
+
+void MQClientImpl::enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
+                                           const uint8_t *payload, size_t len,
+                                           MASQUECompletion completion) {
+    if (!stream || stream->detached || stream->closed) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已关闭")); }
+        return;
+    }
+    std::vector<uint8_t> capsule;
+    mq_append_varint(capsule, 0x00);
+    mq_append_varint(capsule, (uint64_t)len);
+    capsule.insert(capsule.end(), payload, payload + len);
+    stream->queueSend([NSData dataWithBytes:capsule.data() length:capsule.size()],
+                      completion);
+    if (h3) { nghttp3_conn_resume_stream(h3, stream->sid); }
+}
+
+void MQClientImpl::drainStreams() {
+    if (failed) { return; }
+    std::vector<std::shared_ptr<MQStreamImpl>> snapshot;
+    snapshot.reserve(streams.size());
+    for (auto &entry : streams) { snapshot.push_back(entry.second); }
+
+    for (auto &stream : snapshot) {
+        if (stream->failurePending && !stream->failureNotified) {
+            stream->failurePending = false;
+            NSError *error = stream->pendingFailure;
+            stream->pendingFailure = nil;
+            if (conn && !failed && !stream->closed) {
+                ngtcp2_conn_shutdown_stream(conn, 0, stream->sid,
+                                            NGHTTP3_H3_REQUEST_CANCELLED);
+            }
+            stream->deliverFailure(error ?: MASQUEError(MASQUEErrorStreamReset,
+                                                        @"流已失败"));
+            continue;
+        }
+        if (stream->readyPending) {
+            stream->readyPending = false;
+            if (stream->openCompletion && !stream->failureNotified) {
+                void (^block)(id, NSError *) = stream->openCompletion;
+                stream->openCompletion = nil;
+                id wrapper = nil;
+                if (stream->kind == MQStreamKind::TCP) {
+                    wrapper = [[MASQUEStream alloc] initWithImpl:stream];
+                } else {
+                    wrapper = [[MASQUEUDPFlow alloc] initWithImpl:stream];
+                }
+                block(wrapper, nil);
+            }
+        }
+        if (stream->closeSendError) {
+            NSError *error = stream->closeSendError;
+            stream->closeSendError = nil;
+            stream->completeSends(error, false);
+        }
+        if (stream->failed()) { continue; }
+        if (stream->kind == MQStreamKind::UDP) {
+            stream->processCapsules();
+            if (!stream->failed()) { stream->deliverInbound(); }
+        } else {
+            stream->drainRead();
+        }
+    }
+
+    if (!closedStreamIDs.empty()) {
+        for (int64_t streamID : closedStreamIDs) { streams.erase(streamID); }
+        closedStreamIDs.clear();
+    }
+}
+
+void MQClientImpl::detachStream(MQStreamImpl *stream) {
+    if (!stream || stream->detached) { return; }
+    stream->detached = true;
+    stream->failureHandler = nil;
+    stream->receiveHandler = nil;
+    stream->dropPendingRead(nil);
+    stream->completeSends(MASQUEError(MASQUEErrorCanceled, @"流已取消"), false);
+    if (conn && !failed && stream->sid >= 0) {
+        ngtcp2_conn_shutdown_stream(conn, 0, stream->sid, NGHTTP3_H3_REQUEST_CANCELLED);
+    }
+    flush();
+}
+
+void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorCode) {
+    auto it = streams.find(streamID);
+    if (it == streams.end()) { return; }
+    auto stream = it->second;
+    stream->closed = true;
+    if (stream->kind == MQStreamKind::UDP) {
+        if (!stream->failureNotified) {
+            stream->failurePending = true;
+            stream->pendingFailure = reset
+                ? MASQUEError(MASQUEErrorStreamReset,
+                              [NSString stringWithFormat:@"服务端 reset 流 (code=%llu)",
+                                                         (unsigned long long)appErrorCode])
+                : MASQUEError(MASQUEErrorConnectionClosed, @"CONNECT-UDP 流已关闭");
+        }
+    } else if (!stream->ready && !stream->failureNotified) {
+        stream->failurePending = true;
+        stream->pendingFailure = MASQUEError(
+            MASQUEErrorConnectionClosed,
+            [NSString stringWithFormat:@"CONNECT 流在响应前关闭 (code=%llu)",
+                                       (unsigned long long)appErrorCode]);
+    } else if (!stream->rxEof) {
+        if (reset) {
+            stream->rxFailed = true;
+            stream->rxError = MASQUEError(
+                MASQUEErrorStreamReset,
+                [NSString stringWithFormat:@"服务端 reset 流 (code=%llu)",
+                                           (unsigned long long)appErrorCode]);
+        }
+        stream->rxEof = true;
+    }
+    // 已经关闭的流不会再有发送完成回调；必须显式收尾，否则转发层
+    // 的在途字节数永远不归零。实际回调推迟到 drainStreams。
+    stream->closeSendError =
+        MASQUEError(MASQUEErrorConnectionClosed, @"流已关闭");
+    closedStreamIDs.push_back(streamID);
+}
+
+// ── ObjC 包装 ─────────────────────────────────────────────────────────────
+
+
+@implementation MASQUEConnection
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify {
+    self = [super init];
+    if (self) {
+        std::string sniValue = sni.UTF8String ?: "";
+        if (sniValue.empty()) {
+            std::string hostValue = host.UTF8String ?: "";
+            if (!mq_is_ip_literal(hostValue)) { sniValue = hostValue; }
+        }
+        _impl = std::make_shared<MQClientImpl>(
+            host.UTF8String ?: "", port, sniValue,
+            privateKey.UTF8String ?: "", publicKey.UTF8String ?: "", skipCertVerify);
+    }
+    return self;
+}
+
+- (BOOL)usable {
+    // 只读原子 dead：failed 是内部队列上的普通 bool，跨线程读会是数据竞争。
+    return _impl && !_impl->dead.load();
+}
+
+- (void)openTCPToHost:(NSString *)host
+                 port:(uint16_t)port
+           completion:(void (^)(MASQUEStream *, NSError *))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, MASQUEError(MASQUEErrorConnectionClosed, @"连接已释放"));
+        return;
+    }
+    std::string target = host.UTF8String ?: "";
+    uint16_t targetPort = port;
+    dispatch_async(impl->queue, ^{
+        impl->open(MQStreamKind::TCP, target, targetPort, completion);
+    });
+}
+
+- (void)openUDPToHost:(NSString *)host
+                 port:(uint16_t)port
+           completion:(void (^)(MASQUEUDPFlow *, NSError *))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, MASQUEError(MASQUEErrorConnectionClosed, @"连接已释放"));
+        return;
+    }
+    std::string target = host.UTF8String ?: "";
+    uint16_t targetPort = port;
+    dispatch_async(impl->queue, ^{
+        impl->open(MQStreamKind::UDP, target, targetPort,
+                   (void (^)(id, NSError *))completion);
+    });
+}
+
+- (void)cancel {
+    auto impl = _impl;
+    if (!impl) { return; }
+    dispatch_async(impl->queue, ^{
+        impl->shutdown();
+    });
+}
+
+- (void)dealloc {
+    auto impl = std::move(_impl);
+    if (impl) {
+        dispatch_async(impl->queue, ^{
+            impl->shutdown();
+        });
+    }
+}
+
+@end
+
+@implementation MASQUEStream
+
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl {
+    self = [super init];
+    if (self) { _impl = std::move(impl); }
+    return self;
+}
+
+- (void)sendData:(NSData *)data completion:(MASQUECompletion)completion {
+    auto impl = _impl;
+    if (!impl) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    auto client = impl->clientWeak.lock();
+    if (!client) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    MASQUECompletion block = completion ? [completion copy] : nil;
+    dispatch_async(client->queue, ^{
+        client->sendStreamData(impl, data, block);
+    });
+}
+
+- (void)receiveMaximumLength:(NSUInteger)length
+                  completion:(MASQUEReadCompletion)completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, YES, MASQUEError(MASQUEErrorCanceled, @"流已取消"));
+        return;
+    }
+    auto client = impl->clientWeak.lock();
+    if (!client) {
+        completion(nil, YES, MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        return;
+    }
+    dispatch_async(client->queue, ^{
+        if (impl->detached) {
+            completion(nil, YES, MASQUEError(MASQUEErrorCanceled, @"流已取消"));
+            return;
+        }
+        if (impl->pendingRead) {
+            completion(nil, YES, MASQUEError(MASQUEErrorProtocol, @"另一个 receive 还在途"));
+            return;
+        }
+        impl->pendingRead = completion;
+        impl->pendingReadMax = length;
+        impl->drainRead();
+    });
+}
+
+- (void)setFailureHandler:(void (^)(NSError *))failureHandler {
+    _failureHandler = [failureHandler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->failureHandler = failureHandler;
+        if (impl->failureNotified && failureHandler) {
+            void (^handler)(NSError *) = failureHandler;
+            impl->failureHandler = nil;
+            handler(impl->rxError ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                                 @"流已关闭"));
+        }
+    });
+}
+
+- (MASQUECompletion)failureHandler {
+    return _failureHandler;
+}
+
+- (void)finishSend {
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->finishStream(impl);
+    });
+}
+
+- (void)cancel {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+- (void)dealloc {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+@end
+
+@implementation MASQUEUDPFlow
+
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl {
+    self = [super init];
+    if (self) { _impl = std::move(impl); }
+    return self;
+}
+
+- (void)sendPayload:(NSData *)payload completion:(MASQUECompletion)completion {
+    auto impl = _impl;
+    if (!impl) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    auto client = impl->clientWeak.lock();
+    if (!client) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    MASQUECompletion block = completion ? [completion copy] : nil;
+    dispatch_async(client->queue, ^{
+        client->sendUDPPayload(impl, payload, block);
+    });
+}
+
+- (void)setReceiveHandler:(void (^)(NSData *))handler {
+    _receiveHandler = [handler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->receiveHandler = handler;
+        if (!impl->failureNotified) { impl->deliverInbound(); }
+    });
+}
+
+- (void (^)(NSData *))receiveHandler {
+    return _receiveHandler;
+}
+
+- (void)setFailureHandler:(void (^)(NSError *))failureHandler {
+    _failureHandler = [failureHandler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->failureHandler = failureHandler;
+        if (impl->failureNotified && failureHandler) {
+            void (^handler)(NSError *) = failureHandler;
+            impl->failureHandler = nil;
+            handler(impl->rxError ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                                 @"流已关闭"));
+        }
+    });
+}
+
+- (MASQUECompletion)failureHandler {
+    return _failureHandler;
+}
+
+- (void)cancel {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+- (void)dealloc {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+@end

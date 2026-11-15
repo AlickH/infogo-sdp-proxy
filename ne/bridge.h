@@ -4,4 +4,6 @@
 #include "hev_shim.h"
 // ShadowQuic 原生客户端（QUIC + JLS，ObjC++ 实现）
 #import "Proxy/ShadowQUICC.h"
+// MASQUE 原生客户端（HTTP/3 CONNECT / CONNECT-UDP，ObjC++ 实现）
+#import "Proxy/MASQUEC.h"
 #endif

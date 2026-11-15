@@ -234,7 +234,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
 | 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8 + **真实 UDP 8/8**；WAN/NAT/双设备与状态 UI 待补 | 🟢 本地 UDP 完成 |
-| 10 | 长尾协议（snell / mieru / sudoku / shadowquic / openvpn / masque）无原生实现 | 🟡 需逆向或自写 |
+| 10 | 长尾协议：snell / mieru / sudoku / shadowquic / openvpn 已原生；masque 的 L4 CONNECT + CONNECT-UDP 已原生，CONNECT-IP L3 走 Go | 🟢 部分 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
@@ -247,7 +247,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
+4. 长尾协议：masque 的 CONNECT-IP L3（其余 snell / mieru / sudoku / shadowquic / openvpn 已原生）
 5. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
    HY2 / REALITY / TUIC UDP / SSR auth 组合 / 长尾协议，违反「协议不精简」。
    届时重跑许可审计。

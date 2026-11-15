@@ -1,0 +1,144 @@
+#import <Foundation/Foundation.h>
+
+/// MASQUE（HTTP/3）原生客户端。
+///
+/// ── 实现的形态 ────────────────────────────────────────────────────────────
+///
+/// 本模块是一个 HTTP/3 客户端（ngtcp2 + nghttp3 + BoringSSL），提供两种数据面：
+///
+/// 1. **TCP over HTTP/3 CONNECT（L4 模式）**：与 mihomo `network: h3-l4proxy`
+///    完全一致——在 QUIC 上开一条双向流，发送普通 CONNECT（`:method=CONNECT`
+///    + `:authority=目标`），2xx 之后请求流就是一条裸 TCP 字节管道。Cloudflare
+///    的 `consumer-masque-proxy.cloudflareclient.com` 就是这种端点。
+///
+/// 2. **UDP over CONNECT-UDP（RFC 9298）**：扩展 CONNECT
+///    （`:protocol=connect-udp`，`:path=/.well-known/masque/udp/<host>/<port>/`）
+///    + `capsule-protocol: ?1`。UDP 载荷既可以用 DATAGRAM capsule
+///    （RFC 9297，type 0x00）承载，也可以用 H3 Datagram 承载；本实现在
+///    对端 SETTINGS 允许时优先用 H3 Datagram，否则用 capsule。
+///
+/// CONNECT-UDP 只能承载 UDP：RFC 9298 没有把 TCP 放进去。要承载 TCP 目标，
+/// 标准做法就是上面的 CONNECT（L4 代理）或 CONNECT-IP + 用户态 IP 栈
+/// （RFC 9484，不在本模块范围）。
+///
+/// ── 认证 ──────────────────────────────────────────────────────────────────
+///
+/// 与 mihomo 的 masque 一致：`private-key` 是 base64 的 SEC1 EC 私钥，用作
+/// TLS 客户端证书（自签、现生成）；`public-key` 是 base64 的 PKIX 服务端
+/// 公钥，握手完成后与对端叶子证书的公钥比较（mihomo 的 WARP 做法）。
+/// `skipCertVerify` 为 true 时两者都不校验，仅用于本地测试。
+///
+/// ── 线程模型 ──────────────────────────────────────────────────────────────
+///
+/// 所有 C 回调都在内部私有串行队列上执行。ObjC 方法可以从任意线程调用，
+/// 内部会切到该队列；completion / handler 也都在该队列上执行，Swift 侧
+/// 需要再切回自己的队列。
+NS_ASSUME_NONNULL_BEGIN
+
+@class MASQUEStream;
+@class MASQUEUDPFlow;
+
+FOUNDATION_EXPORT NSErrorDomain const MASQUEErrorDomain;
+
+typedef NS_ENUM(NSInteger, MASQUEErrorCode) {
+    /// 配置/参数非法（server、端口、密钥等）
+    MASQUEErrorConfig = 1,
+    /// 代理服务器域名解析失败
+    MASQUEErrorResolve,
+    /// UDP socket 创建/连接失败
+    MASQUEErrorSocket,
+    /// QUIC/TLS 握手超时
+    MASQUEErrorHandshakeTimeout,
+    /// QUIC/TLS 握手失败（含公钥 pin、ALPN 不匹配）
+    MASQUEErrorHandshake,
+    /// 连接被对端或本端关闭
+    MASQUEErrorConnectionClosed,
+    /// 流被取消
+    MASQUEErrorCanceled,
+    /// 服务端重置了流
+    MASQUEErrorStreamReset,
+    /// 协议错误（HTTP/3、QPACK、capsule 格式等）
+    MASQUEErrorProtocol,
+    /// CONNECT 被服务端拒绝（非 2xx）
+    MASQUEErrorHTTPStatus,
+};
+
+typedef void (^MASQUECompletion)(NSError * _Nullable error);
+typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
+                                     NSError * _Nullable error);
+
+/// 一条到 MASQUE 服务端的 HTTP/3 连接，可并发开多条请求流。
+@interface MASQUEConnection : NSObject
+
+/// host 是服务端域名或 IP；sni 为空时用 host（IP 字面量不发 SNI）。
+/// privateKey / publicKey 是 base64 DER；都为 nil 且 skipCertVerify=NO 时
+/// 走系统信任链校验（仅自建服务端会遇到）。ALPN 固定 h3。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
+
+/// 是否还能开新流（握手完成、连接未失效）。
+@property (nonatomic, readonly) BOOL usable;
+
+/// 打开一条到 host:port 的 HTTP/3 CONNECT 隧道（TCP 字节流）。
+/// completion 在 HTTP/3 响应到达后执行：2xx 返回 stream，否则返回错误。
+- (void)openTCPToHost:(NSString *)host
+                 port:(uint16_t)port
+           completion:(void (^)(MASQUEStream * _Nullable stream,
+                               NSError * _Nullable error))completion;
+
+/// 打开一条到 host:port 的 CONNECT-UDP 隧道（UDP 数据报）。
+- (void)openUDPToHost:(NSString *)host
+                 port:(uint16_t)port
+           completion:(void (^)(MASQUEUDPFlow * _Nullable flow,
+                               NSError * _Nullable error))completion;
+
+/// 彻底关闭连接，所有在途流收到错误。
+- (void)cancel;
+
+@end
+
+/// 一条 HTTP/3 CONNECT 隧道（TCP 字节流），对应 ProxyStream。
+@interface MASQUEStream : NSObject
+
+/// 串行调用；completion 在数据被 ngtcp2 接收（进入发送缓冲）后执行。
+- (void)sendData:(NSData *)data completion:(MASQUECompletion)completion;
+
+/// 同一时刻只能有一个在途 receive；eof 表示对端 EOF（半关闭）。
+- (void)receiveMaximumLength:(NSUInteger)length
+                  completion:(MASQUEReadCompletion)completion;
+
+/// 关闭写侧（发送 FIN），读侧继续。
+- (void)finishSend;
+
+/// 连接层失败（没有 pending receive 时也能通知到转发层）。
+@property (nonatomic, copy, nullable) void (^failureHandler)(NSError *error);
+
+/// 立即取消：给服务端发 RESET_STREAM/STOP_SENDING，之后不再有回调。
+- (void)cancel;
+
+@end
+
+/// 一条 CONNECT-UDP 隧道。每个目标 host:port 一条请求流。
+@interface MASQUEUDPFlow : NSObject
+
+/// 发送一个 UDP 载荷。未收到 2xx 前会先排队；完成后返回 nil。
+- (void)sendPayload:(NSData *)payload completion:(MASQUECompletion)completion;
+
+/// 收到一个 UDP 载荷时回调（内部队列）。可先设置 handler 再发送，
+/// 也可以在 2xx 之后设置——此前到达的载荷会暂存。
+@property (nonatomic, copy, nullable) void (^receiveHandler)(NSData *payload);
+
+/// 连接层失败；之后不会再有 receiveHandler 回调。
+@property (nonatomic, copy, nullable) void (^failureHandler)(NSError *error);
+
+/// 立即取消请求流。
+- (void)cancel;
+
+@end
+
+NS_ASSUME_NONNULL_END
