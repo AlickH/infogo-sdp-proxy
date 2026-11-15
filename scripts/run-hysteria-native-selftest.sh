@@ -79,9 +79,13 @@ FW_HEADERS="$FW/Headers"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
     -Ine/Proxy -I"$FW_HEADERS" \
     -c ne/Proxy/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -Ine/Proxy/SwiftQUIC -I"$FW_HEADERS" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 
 cat > "$D/bridge.h" <<'EOF'
 #import "HysteriaQUICC.h"
+#import "QUICTLSBridge.h"
 EOF
 
 cat > "$D/ProbeStub.swift" <<'EOF'
@@ -106,12 +110,18 @@ EOF
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy -I "$FW_HEADERS" \
+    -I ne/Proxy -I ne/Proxy/SwiftQUIC -I "$FW_HEADERS" \
     ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
     "$D/ProbeStub.swift" \
     ne/Proxy/Hysteria2Dialer.swift ne/Proxy/Hysteria1Dialer.swift \
+    ne/Proxy/Hysteria2H3.swift ne/Proxy/Hysteria2SwiftClient.swift \
+    ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
+    ne/Proxy/SwiftQUIC/QUICFrames.swift ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/NativeSelfTestSupport.swift Tools/HysteriaNativeSelfTest.swift \
-    "$D/HysteriaQUICC.o" \
+    "$D/HysteriaQUICC.o" "$D/QUICTLSBridge.o" \
     -F "$FWDIR" -framework SDPTransport -framework Foundation \
     -framework Network -framework CryptoKit -framework Security -lc++ \
     -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
@@ -133,9 +143,60 @@ wait_for_log() {
     echo "服务端启动失败（等不到 $needle）"; cat "$file"; return 1
 }
 
+analyze_hy2_send_rate() {
+    local label="$1"
+    local qlog="$D/qlog-hy2-$label.jsonl"
+    [ -f "$qlog" ] || return 0
+    python3 - "$qlog" "$label" <<'PY'
+import json, sys
+qlog, label = sys.argv[1], sys.argv[2]
+times = []
+stream_bytes = 0
+metrics = {}
+for line in open(qlog):
+    event = json.loads(line)
+    if event.get("name") == "transport:packet_sent":
+        size = 0
+        for frame in event["data"].get("frames", []):
+            if frame.startswith("stream("):
+                size += int(frame[7:-1].split(",")[2])
+        if size:
+            times.append(event["time"])
+            stream_bytes += size
+    if event.get("name") == "recovery:metrics_updated":
+        metrics = event["data"]
+# 端口跳跃测试里两次 1MB 上传之间会刻意等待 12s，按「活跃发送时间」
+# （相邻包间隔 < 0.5s 的窗口）算速率，避免把空闲算进去。
+active = 0.0
+for before, after in zip(times, times[1:]):
+    gap = (after - before) / 1000
+    if gap < 0.5:
+        active += gap
+duration = active
+rate = stream_bytes / duration / 1048576 if duration > 0 else 0
+target = 20_000_000 / 8 / 1048576  # 测试统一配 up=20 Mbps
+print("SENDRATE hy2 %s stream_bytes=%d duration=%.3fs rate=%.2fMiB/s "
+      "target=%.2fMiB/s cc=%s pacing=%.2fMiB/s" % (
+          label, stream_bytes, duration, rate, target,
+          metrics.get("cc"), (metrics.get("pacing_rate") or 0) / 1048576))
+if label.endswith("ngtcp2") or "newreno" in label:
+    sys.exit(0)
+if metrics.get("cc") != "brutal":
+    raise SystemExit("FAIL %s 没有使用 Brutal（cc=%s）" % (label, metrics.get("cc")))
+if abs((metrics.get("pacing_rate") or 0) - 2_500_000) > 1000:
+    raise SystemExit("FAIL %s pacing_rate=%s，期望 2500000 B/s" % (
+        label, metrics.get("pacing_rate")))
+if duration > 0 and (rate < 0.7 * target or rate > 1.6 * target):
+    raise SystemExit("FAIL %s SENDRATE %.2fMiB/s 偏离固定速率 %.2fMiB/s" % (
+        label, rate, target))
+PY
+}
+
 run_hy2() {
     local label="$1" obfs="$2" obfs_password="$3" geo_min="$4" geo_max="$5"
     local ports="$6" hop="$7" hold="$8"
+    local stack="${9:-swift}"
+    local up="${10-${HY2_UP:-20 Mbps}}"
     local server_port
     server_port=$(free_udp_port)
     local config="$D/hy2-$label.yaml"
@@ -183,16 +244,19 @@ run_hy2() {
         wait_for_log "$D/relay-$label.log" "READY"
     fi
 
-    echo "==> hy2 $label server=$server_port${ports:+ hops=$ports}"
+    echo "==> hy2 $label stack=$stack server=$server_port${ports:+ hops=$ports}"
+    rm -f "$D/qlog-hy2-$label.jsonl"
     HQ_DEBUG=${HQ_DEBUG:-} \
+    SDP_SWIFT_QUIC_QLOG="$D/qlog-hy2-$label.jsonl" \
     HY_KIND=hy2 HY_SERVER=127.0.0.1 HY_PORT="$probe_port" \
     HY_AUTH=hy2-selftest HY_SNI=localhost HY_INSECURE=1 \
     HY_OBFS="$obfs" HY_OBFS_PASSWORD="$obfs_password" \
     HY_PORTS="$ports" HY_HOP="$hop" HY_HOLD="$hold" \
-    HY_DOWN="100 Mbps" HY_UP="100 Mbps" \
+    HY_DOWN="100 Mbps" HY_UP="$up" HY_QUIC_STACK="$stack" \
         "$D/probe"
 
     grep -E "client connected|authentication" "$log" | tail -3 || true
+    analyze_hy2_send_rate "$label"
 
     if [ -n "$RELAY_PID" ]; then
         kill "$RELAY_PID" 2>/dev/null || true
@@ -206,6 +270,8 @@ run_hy2() {
 
 if [ "${HY_SKIP_HY2:-0}" != "1" ]; then
     run_hy2 "plain" "" "" 0 0 "" 0 0
+    run_hy2 "plain-newreno" "" "" 0 0 "" 0 0 "swift" ""
+    run_hy2 "plain-ngtcp2" "" "" 0 0 "" 0 0 "ngtcp2"
     run_hy2 "salamander" "salamander" "sal-selftest" 0 0 "" 0 0
     run_hy2 "gecko" "gecko" "gecko-selftest" 512 1200 "" 0 0
     run_hy2 "gecko-hop" "gecko" "gecko-selftest" 512 1200 "x" 5 12
