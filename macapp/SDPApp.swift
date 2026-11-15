@@ -863,6 +863,17 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         // 纯菜单栏应用不需要这一步，改成 Window 场景后必须显式激活。
         NSApp.setActivationPolicy(.accessory)
         let args = CommandLine.arguments
+        // 脚本化测试：等价于在面板里把 VPN 总开关打开（首次会创建配置）。
+        if args.contains("--vpn-remove") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                AppModel.shared?.ne.removeConfigEntirely()
+            }
+        }
+        if args.contains("--vpn-on") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                MergedVPN.shared.setWanted(true)
+            }
+        }
         if args.contains("--merged-setup") {
             MergedTunnel.cleanupLegacyConfigs {
                 AppModel.shared?.setupMergedAllFeatures()
