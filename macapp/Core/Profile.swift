@@ -211,7 +211,7 @@ struct Profile: Equatable {
             "psk", "private-key", "public-key", "privateKey", "peerPublicKey", "endpoint",
             "address", "allowedIPs", "gateway", "token", "authKey",
             "hostname", "controlURL", "sni", "servername", "obfs",
-            "obfs-password", "auth", "up", "down",
+            "obfs-password", "auth", "auth-str", "up", "down",
             "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
         ]
 
@@ -242,6 +242,8 @@ struct Profile: Equatable {
                 return ["networkName"]
             case "openvpn":
                 return ["server", "port", "ca"]
+            case "hysteria":
+                return ["server", "port", "up", "down"]
             default:
                 // 流式代理：至少要有服务器和端口
                 return ["server", "port"]
@@ -458,7 +460,7 @@ struct Profile: Equatable {
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
-            case "hysteria2", "hysteria":
+            case "hysteria2":
                 return [
                     .init("server", "服务器"),
                     .init("port", "端口", hint: "443"),
@@ -466,8 +468,25 @@ struct Profile: Equatable {
                     .init("sni", "SNI"),
                     .init("obfs", "混淆", hint: "salamander / gecko"),
                     .init("obfs-password", "混淆密码", secret: true),
+                    .init("obfs-min-packet-size", "Gecko 最小包", hint: "gecko 可选，默认 512"),
+                    .init("obfs-max-packet-size", "Gecko 最大包", hint: "gecko 可选，默认 1200"),
                     .init("ports", "端口跳跃", hint: "20000-30000,443（可选）"),
-                    .init("hop-interval", "跳跃间隔", hint: "秒，最小 5，默认 30"),
+                    .init("hop-interval", "跳跃间隔", hint: "秒，默认 30"),
+                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                ]
+
+            // Hysteria v1：与 v2 不是同一个协议。up/down 是必填的速率
+            // 协商（服务端按它做 Brutal 发送），原样接受 "100 Mbps" 写法。
+            case "hysteria":
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "443"),
+                    .init("auth", "Auth（base64）", secret: true),
+                    .init("auth-str", "Auth（明文）", secret: true),
+                    .init("up", "上行速率", hint: "100 Mbps"),
+                    .init("down", "下行速率", hint: "100 Mbps"),
+                    .init("sni", "SNI"),
+                    .init("alpn", "ALPN", hint: "默认 hysteria，可逗号分隔"),
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
@@ -574,7 +593,7 @@ struct Profile: Equatable {
                     .init("private-key", "私钥", secret: true),
                     .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin"),
                     .init("network", "模式",
-                          hint: "留空=CONNECT-IP L3（原生）；h3-l4proxy=HTTP/3 CONNECT TCP"),
+                          hint: "留空=CONNECT-IP L3（HTTP/3）；h2=CONNECT-IP L3（HTTP/2）；h3-l4proxy=HTTP/3 CONNECT TCP"),
                     .init("udp", "支持 UDP", hint: "true：原生 CONNECT-UDP"),
                     .init("sni", "SNI"),
                     .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32"),

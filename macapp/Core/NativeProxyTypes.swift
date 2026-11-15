@@ -40,8 +40,12 @@ enum NativeProxyTypes {
               hint: "填 server / port / uuid，可选 tls / sni"),
         .init(type: "vmess", title: "VMess",
               hint: "填 server / port / uuid，cipher 默认 auto"),
+        .init(type: "hysteria", title: "Hysteria v1",
+              hint: "QUIC：填 server / port / up / down；auth 为 base64 或 auth-str 明文"),
         .init(type: "hysteria2", title: "Hysteria 2",
-              hint: "QUIC：填 server / port / password；obfs=salamander 时填 obfs-password"),
+              hint: "QUIC：填 server / port / password；可选 obfs=salamander/gecko、ports 端口跳跃"),
+        .init(type: "ssh", title: "SSH",
+              hint: "填 server / port / username，password 或 private-key 二选一"),
         .init(type: "snell", title: "Snell",
               hint: "填 server / port / psk；原生支持 version=1–5 plain 与 v6 unshaped"),
         .init(type: "sdp", title: "SDP",
@@ -63,15 +67,17 @@ enum NativeProxyTypes {
         .init(type: "shadowquic", title: "ShadowQuic",
               hint: "QUIC + JLS：填 server / port / username / password"),
         .init(type: "masque", title: "MASQUE",
-              hint: "HTTP/3：填 server / port / private-key / public-key；"
-                  + "默认走 CONNECT-IP L3（ip/uri），network=h3-l4proxy 走 L4 TCP"),
+              hint: "填 server / port / private-key / public-key；"
+                  + "默认 CONNECT-IP L3（HTTP/3）、network=h2 走 HTTP/2 L3，"
+                  + "h3-l4proxy 走 L4 TCP"),
     ]
 
-    /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria2/snell）与
-    /// L3 隧道引擎（wireguard/tailscale/zerotier/easytier/openvpn）。
-    /// 它们仍出现在菜单里，但 catalogMismatch 不能把它们当成「仅菜单」。
+    /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria/hysteria2/
+    /// snell/ssh）与 L3 隧道引擎（wireguard/tailscale/zerotier/easytier/
+    /// openvpn）。它们仍出现在菜单里，但 catalogMismatch 不能把它们当成
+    /// 「仅菜单」。
     static let goNative: Set<String> = [
-        "hysteria2", "snell",
+        "hysteria", "hysteria2", "snell", "ssh",
         "wireguard", "tailscale", "zerotier", "easytier", "openvpn",
     ]
 

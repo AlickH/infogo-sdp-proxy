@@ -73,13 +73,25 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
 
 /// host 是服务端域名或 IP；sni 为空时用 host（IP 字面量不发 SNI）。
 /// privateKey / publicKey 是 base64 DER；都为 nil 且 skipCertVerify=NO 时
-/// 走系统信任链校验（仅自建服务端会遇到）。ALPN 固定 h3。
+/// 走系统信任链校验（仅自建服务端会遇到）。network 为空时 ALPN 固定 h3。
 - (instancetype)initWithHost:(NSString *)host
                         port:(uint16_t)port
                          sni:(nullable NSString *)sni
                   privateKey:(nullable NSString *)privateKey
                    publicKey:(nullable NSString *)publicKey
-              skipCertVerify:(BOOL)skipCertVerify NS_DESIGNATED_INITIALIZER;
+              skipCertVerify:(BOOL)skipCertVerify;
+
+/// network="h2" 时走 TLS + HTTP/2 的 CONNECT-IP（与 mihomo 的
+/// `network: h2` 一致）：CONNECT + `cf-connect-proto: cf-connect-ip`，
+/// IP 包走请求流的 DATAGRAM capsule。其余值仍走 HTTP/3。
+/// 这个模式只支持 openIP（CONNECT-IP L3），openTCP/openUDP 会返回错误。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify
+                     network:(nullable NSString *)network;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 是否还能开新流（握手完成、连接未失效）。

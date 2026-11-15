@@ -6,6 +6,11 @@ import Foundation
 ///   - `deliver`：utun 收到的 IP 包 → HTTP Datagram（Context ID 0）→ 服务端；
 ///   - 服务端回来的 IP 包 → `onOutbound` → PacketDispatcher 写回同一个 utun。
 ///
+/// 传输层有两种，选择来自节点的 `network`：
+///   - 空（默认）：HTTP/3 + HTTP Datagram（RFC 9484）；
+///   - `h2`：TLS + HTTP/2 的 CONNECT-IP（Cloudflare cf-connect-ip），
+///     IP 包走请求流的 DATAGRAM capsule。mihomo 的 `network: h2` 同义。
+///
 /// 地址和路由来自 CONNECT-IP 的 capsule：
 ///   - ADDRESS_ASSIGN(0x01) → `addresses`（utun 上的本地地址）
 ///   - ROUTE_ADVERTISEMENT(0x03) → `routes`（哪些目标进这条隧道）
@@ -38,6 +43,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         let privateKey: String
         let publicKey: String
         let skipVerify: Bool
+        let network: String
         let uri: String
         let ipv4: String?
         let ipv6: String?
@@ -145,7 +151,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                                     sni: parsed.sni,
                                     privateKey: parsed.privateKey,
                                     publicKey: parsed.publicKey,
-                                    skipCertVerify: parsed.skipVerify)
+                                    skipCertVerify: parsed.skipVerify,
+                                    network: parsed.network)
         lock.lock()
         let oldFlow = flow
         let oldConn = connection
@@ -410,7 +417,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         return Date().timeIntervalSince(lastPacketAt)
     }
 
-    /// CONNECT-IP 没有拨号接口；这里用 QUIC 连接的平滑 RTT 作为路径延迟。
+    /// CONNECT-IP 没有拨号接口；这里用底层连接的 RTT 作为路径延迟：
+    /// HTTP/3 是 QUIC 平滑 RTT，HTTP/2 是 TCP+TLS 握手耗时（一次性采样）。
     /// 它衡量的是到 MASQUE 端点的往返，与 WG 的握手 RTT 同类，不能跨协议比较。
     func probeLatency(completion: @escaping (Double?) -> Void) {
         lock.lock()
@@ -487,6 +495,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
             (text(config["skip-cert-verify"]) ?? "").lowercased())
         let uri = text(config["uri"]).flatMap { $0.isEmpty ? nil : $0 }
             ?? "https://cloudflareaccess.com"
+        // 只有 "h2" 换传输；其余值沿用 mihomo 语义（CONNECT-IP over HTTP/3）。
+        let network = (text(config["network"]) ?? "").lowercased()
         let ipv4 = text(config["ip"]).flatMap { $0.isEmpty ? nil : $0 }
         let ipv6 = text(config["ipv6"]).flatMap { $0.isEmpty ? nil : $0 }
         let configuredMTU = int(config["mtu"]) ?? 1280
@@ -497,7 +507,7 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         return Config(server: server, port: UInt16(port),
                       sni: sni.isEmpty ? server : sni,
                       privateKey: privateKey, publicKey: publicKey,
-                      skipVerify: skip, uri: uri,
+                      skipVerify: skip, network: network, uri: uri,
                       ipv4: ipv4, ipv6: ipv6, mtu: mtu,
                       routes: routes,
                       remoteAddress: "\(server):\(port)")

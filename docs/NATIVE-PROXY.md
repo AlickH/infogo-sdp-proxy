@@ -126,9 +126,10 @@
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
-| 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
+| 5 | hysteria2 / hysteria v1 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`）+ 按 v1 规范重写（`tsbridge/hy1.go`） | ✅ hysteria2：TCP + UDP + Salamander/Gecko + 端口跳跃；✅ v1：TCP + UDP（无 Brutal/端口跳跃，配置了会明确拒绝） |
+| 5b | ssh | **BSD 的 `golang.org/x/crypto/ssh`**（`tsbridge/ssh.go`） | ✅ 私钥/密码认证、direct-tcpip、host-key pin |
 | 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
-| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（真实 WARP 端点待验证） |
+| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（HTTP/3 与 HTTP/2 两种传输；真实 WARP 端点待验证） |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生；sudoku ✅ TCP；shadowquic 需 QUIC+JLS；openvpn 是 L3 隧道不是代理 |
 | 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
@@ -153,8 +154,12 @@
   mihomo。** `tsbridge/hy2.go` 直接调官方库，QUIC/0-RTT/Brutal 都在库里，
   Salamander 用 `extras/obfs`；Swift 的 `StreamProxyEngine` 对
   `hysteria2` 建 `Hy2New` 句柄、拨号走 `Hy2Dial`、延迟走 `Hy2Test`，菜单已加。
-  仍缺：UDP（当前 engine 只做 TCP）、gecko 混淆 / 端口跳跃 / 显式带宽配置
-  （这些变体暂时回退 mihomo）。C 栈（4.23）留给 REALITY/MASQUE。
+  UDP 走 QUIC datagram；Salamander / Gecko 混淆与端口跳跃（`udphop`）都在
+  `tsbridge/hy2.go` 里，用真实 hysteria 2.14.0 服务端验证过。
+  **Hysteria v1 是另一个协议**：官方 v1 库锁死 quic-go v0.34（Go 1.21+
+  编不过），所以 `tsbridge/hy1.go` 按 v1 的线上格式在现代 quic-go 上重写，
+  不实现 Brutal / XPlus / wechat/faketcp / 端口跳跃——这些配置在 `Hy1New`
+  里明确报错，不静默降级。C 栈（4.23）留给 REALITY/MASQUE。
 - **REALITY：已用 Xray-core（MPL-2.0）原生 Go 接入**，见 4.26。VLESS +
   REALITY + `xtls-rprx-vision` 由 `tsbridge/xray.go` 启动一个只含 outbound
   的 Xray 实例，`core.Dial` 得到 `net.Conn`；不再经过 mihomo。`vless` 菜单
@@ -750,6 +755,44 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
   地址/路由会被记录但不会进内核路由表；CONNECT-IP 是透传 L3，没有用户态
   TCP 栈，TCP 由系统内核产生 IP 包（MTU 默认 1280，IPv4 可用）。
 
+### 4.31 SSH / Hysteria v1 / MASQUE h2（补充迁移）
+
+三者都走「Go 桥句柄」或「既有 C 传输」，没有新增 Swift dialer 文件：
+
+- **SSH**（`tsbridge/ssh.go`）：`golang.org/x/crypto/ssh`（BSD）的客户端。
+  一个句柄持有一条 SSH 连接，每条目标连接是它上面的一条 `direct-tcpip`
+  通道（`sshChannelConn` 适配成 `net.Conn`，`CloseWrite` 发 EOF）。
+  支持 password、private-key（含 passphrase）、host-key pin、
+  host-key-algorithms。`StreamProxyEngine` 用 `SSHNew/SSHDial/SSHTest`
+  注册句柄；nomihomo 下不需要 mihomo 的 ssh adapter。
+- **Hysteria v1**（`tsbridge/hy1.go`）：官方 `apernet/hysteria/core` v1.3.5
+  依赖 quic-go v0.34，后者在 Go 1.21+ 直接编译失败（internal/qtls 的版本
+  闸门）。为了不把 hysteria2 的 quic-go 降级，按 v1 的 `cs/protocol.go`
+  重写了客户端：控制流（version 3 + 速率 + auth）、TCP 流
+  （clientRequest/serverResponse）与 UDP（QUIC DATAGRAM 的 udpMessage 帧 +
+  分片重组）。**没有实现** Brutal 拥塞控制（数据面仍可用，客户端发送侧用
+  quic-go 默认 CC）、XPlus 混淆、wechat/faketcp、端口跳跃——`Hy1New`
+  对这些配置返回明确错误。
+- **MASQUE `network: h2`**（`ne/Proxy/MASQUEC.mm`）：mihomo 的 h2 不是 L4，
+  而是 **HTTP/2 上的 CONNECT-IP**（Cloudflare `cf-connect-proto:
+  cf-connect-ip`）。实现放在同一个 C++ 文件里，和 HTTP/3 共用
+  `MQStreamImpl` 的 capsule 状态机与 `MASQUEIPFlow` 包装：TLS 1.2+（ALPN
+  h2）→ `CONNECT` 请求（只带 `:authority`）→ 2xx 后请求流里是
+  `type 0 + length + 完整 IP 包` 的 capsule。地址/路由仍按
+  ADDRESS_ASSIGN/ROUTE_ADVERTISEMENT 解析（服务端不发就用配置里的
+  `ip`/`routes`）。`MASQUEEngine` 只多了一个 `network` 参数；只有
+  `h3-l4proxy` 进流式代理引擎，`h2` 与空值都走 L3。
+  h2 不支持 openTCP/openUDP，调用会明确报错。
+
+验证脚本（都只跑本机服务端，不启动 VPN）：
+
+| 类型 | 脚本 | 覆盖 |
+|---|---|---|
+| ssh | `scripts/run-ssh-selftest.sh` | 系统 `/usr/sbin/sshd` 非 root 实例、私钥认证、direct-tcpip、host-key pin 正/负向 |
+| hysteria v1 | `scripts/run-hy1-selftest.sh` | 本机编译 hysteria app/v1.3.5，认证 + TCP + UDP |
+| hy2 gecko/跳跃 | `scripts/run-hy2-gecko-hop-selftest.sh` | 真实 hysteria2 服务端 + gecko + 端口跳跃（本地 UDP NAT），跨过跳跃点后再拨一次 |
+| masque h2 | `scripts/run-masque-h2-selftest.sh` | hyper-h2 自检服务端：ALPN h2、CONNECT-IP 头、地址/路由、IP capsule 回显、RTT、引擎 L3 |
+
 ## 五、参考实现
 
 | 协议 | 参考 | 许可 | 说明 |
@@ -761,7 +804,10 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 | VMess（sing 实现） | `SagerNet/sing-vmess` | 只读 | 只读行为，代码自写 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
-| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP/UDP） |
+| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP/UDP/Gecko/udphop） |
+| Hysteria v1 协议 | `apernet/hysteria` app/v1.3.5 | MIT | `tsbridge/hy1.go` 按线上格式重写（v1 库依赖的 quic-go v0.34 在 Go 1.21+ 编不过） |
+| SSH | `golang.org/x/crypto/ssh` | BSD-3-Clause | 已用于 `tsbridge/ssh.go` |
+| HTTP/2 | `nghttp2` | MIT | MASQUE `network: h2` 的客户端会话（`SDPTransport` 已包含） |
 | VLESS REALITY | `XTLS/Xray-core` | MPL-2.0 | 已用于 `tsbridge/xray.go`（REALITY + Vision） |
 | QUIC | `quic-go/quic-go` | MIT | TUIC 可基于它自写 |
 | WireGuard | `golang.zx2c4.com/wireguard` | MIT | 现状 |
@@ -865,7 +911,7 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
    controller/network ID）；补 EasyTier 状态 UI
 2. EasyTier 内核收尾（Spotier 验收清单里未打勾的项）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque 均已原生；仅 masque 的 h2、HY2 的 gecko/端口跳跃等变体回退 mihomo
+4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / ssh / hysteria v1 / masque（含 h2）/ HY2 的 gecko/端口跳跃均已原生；剩余回退 mihomo 的是 SSR 的 auth/obfs 组合、TUIC UDP、VMess alterId>0 等变体
 5. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
 6. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。

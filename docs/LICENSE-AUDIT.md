@@ -18,6 +18,9 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 | zerotier-go | 20260813 | MPL-2.0 | lite+full | ZeroTier 引擎 |
 | Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | lite+full | Tailscale 引擎 |
 | Hysteria core/extras | v2.13.0 | MIT | lite+full | HY2 TCP/UDP/混淆/带宽 |
+| Hysteria v1 协议 | 按 app/v1.3.5 | MIT | lite+full | `tsbridge/hy1.go` 重写（v1 官方库的 quic-go v0.34 在 Go 1.21+ 编不过） |
+| x/crypto/ssh | v0.58.0 | BSD-3-Clause | lite+full | SSH 出站 |
+| nghttp2（客户端会话） | v1.71.0 | MIT | SDPTransport | MASQUE `network: h2` |
 | quic-go / utls | 传递依赖 | MIT / BSD-3 | lite+full | Xray/Hysteria 的 QUIC/TLS |
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |
 | ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SDPTransport | 静态库 |

@@ -9,9 +9,9 @@ import Foundation
 ///    与 mihomo 的 `network: h3-l4proxy` 完全一致：一条 HTTP/3 请求流，
 ///    `:method=CONNECT` + `:authority=目标 host:port`，2xx 之后就是裸 TCP
 ///    字节流。Cloudflare 的 `consumer-masque-proxy.cloudflareclient.com`
-///    是这种端点。普通 MASQUE（`network` 为空）走的是 CONNECT-IP
-///    （RFC 9484）+ 用户态 IP 栈，那是 L3 形态，本实现不包含——所以
-///    `supports` 只接受 `h3-l4proxy`，其余配置继续走 Go/mihomo。
+///    是这种端点。普通 MASQUE（`network` 为空或 `h2`）走的是 CONNECT-IP
+///    （RFC 9484）+ 用户态 IP 栈，那是 L3 形态，由 `MASQUEEngine` 接管，
+///    不在本文件——所以 `supports` 只接受 `h3-l4proxy`。
 ///
 /// 2. **UDP 目标：CONNECT-UDP（RFC 9298）**
 ///

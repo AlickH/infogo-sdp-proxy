@@ -772,12 +772,17 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 节点是否走共享的流式代理引擎（L4 masque 也在这里，但它不是 L3）。
     static func isStreamProxy(_ proxy: Profile.Proxy) -> Bool {
         if proxy.type.lowercased() == "masque" {
-            // 非空 network 的 masque 走流式层（h3-l4proxy 原生，h2 走 Go）。
-            // 空 network 是 CONNECT-IP L3，由 makeEngine 建 MASQUEEngine。
-            return !(proxy.fields["network"] ?? "")
-                .trimmingCharacters(in: .whitespaces).isEmpty
+            // 只有 h3-l4proxy 是「按 host:port 建连」的 L4 流式代理。
+            // 空 network（CONNECT-IP over HTTP/3）和 h2（CONNECT-IP over
+            // HTTP/2）都是 L3 隧道，由 makeEngine 建 MASQUEEngine。
+            return masqueNetwork(proxy).lowercased() == "h3-l4proxy"
         }
         return engineKind(forType: proxy.type) != nil && isStreamType(proxy.type)
+    }
+
+    /// masque 节点的 network 选项（去掉空白，保留原大小写给 mihomo 语义）。
+    static func masqueNetwork(_ proxy: Profile.Proxy) -> String {
+        (proxy.fields["network"] ?? "").trimmingCharacters(in: .whitespaces)
     }
 
     /// 节点规格：id / 类型 / 该节点自己的配置。
@@ -808,11 +813,11 @@ final class MergedProvider: NEPacketTunnelProvider {
             let type = proxy.type.lowercased()
             let kind: String?
             if type == "masque" {
-                // network 为空 → CONNECT-IP L3 引擎；非空（h3-l4proxy / h2）
-                // → 交给共享流式代理引擎：h3-l4proxy 原生，h2 由 mihomo 兜底。
-                let network = (proxy.fields["network"] ?? "")
-                    .trimmingCharacters(in: .whitespaces)
-                kind = network.isEmpty ? "masque" : "masque-l4"
+                // mihomo 只把 h3-l4proxy 当 L4 代理；其余 network（空、h2，
+                // 以及未知值）都是 CONNECT-IP L3，区别只在底层传输是
+                // HTTP/3 还是 HTTP/2。
+                kind = Self.masqueNetwork(proxy).lowercased() == "h3-l4proxy"
+                    ? "masque-l4" : "masque"
             } else {
                 kind = Self.engineKind(forType: proxy.type)
             }

@@ -163,7 +163,10 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | lite Tailscale | lite 从 `no_tailscale,nomihomo` 改为 `nomihomo`：App features 里有 ts，lite 不能砍 Tailscale；仍无 mihomo |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
-| Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.13.0：无混淆 + Salamander 两种配置 `GET /generate_204` 均 204；SDPNE/SDP 构建通过；UDP 仍待 engine |
+| Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.14.0：gecko + 端口跳跃（本地 UDP NAT）下 TCP/UDP 端到端通过，跨跳跃点后重拨仍通 |
+| Hysteria v1 | `tsbridge/hy1.go` 按 v1 线上格式重写（官方 v1 库锁 quic-go v0.34，Go 1.21+ 编不过）；本机 app/v1.3.5 服务端验证认证 + TCP + UDP |
+| SSH | `tsbridge/ssh.go`（x/crypto/ssh，BSD）；本机 OpenSSH sshd 非 root 实例验证私钥认证、direct-tcpip、host-key pin 正/负向 |
+| MASQUE h2 | `MASQUEC.mm` 原生 HTTP/2 CONNECT-IP（nghttp2）；hyper-h2 自检服务端验证 ALPN h2 / cf-connect-ip / 地址路由 / IP capsule 回显 / MASQUEEngine L3 |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
 | HY2 UDP 桥 | `Hy2UDPNew/Send/Read/Close`（官方 `HyUDPConn`）；本机 HY2 + UDP echo 实测 `pong:hello-udp` |
@@ -234,7 +237,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
 | 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8 + **真实 UDP 8/8**；WAN/NAT/双设备与状态 UI 待补 | 🟢 本地 UDP 完成 |
-| 10 | 长尾协议：snell / mieru / sudoku / shadowquic / openvpn 已原生；masque 的 L4 CONNECT + CONNECT-UDP + CONNECT-IP L3 已原生（真实 WARP 端点未实测） | 🟢 本地完成 |
+| 10 | 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / ssh / hysteria v1 已原生；masque 的 L4 CONNECT + CONNECT-UDP + CONNECT-IP L3（HTTP/3 与 HTTP/2）已原生（真实 WARP 端点未实测） | 🟢 本地完成 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
 ---
@@ -247,7 +250,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-4. 长尾协议：真实 WARP 端点验证（snell / mieru / sudoku / shadowquic / openvpn / masque 均已原生）
+4. 长尾协议：真实 WARP 端点验证（snell / mieru / sudoku / shadowquic / openvpn / ssh / hysteria v1 / masque 均已原生）
 5. **删除 mihomo 是最后一步**：必须等上面全部原生实现或明确留 Go，否则会砍掉
    HY2 / REALITY / TUIC UDP / SSR auth 组合 / 长尾协议，违反「协议不精简」。
    届时重跑许可审计。

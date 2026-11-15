@@ -58,6 +58,7 @@
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
 #include <ngtcp2/ngtcp2_crypto_boringssl.h>
+#include <nghttp2/nghttp2.h>
 #include <nghttp3/nghttp3.h>
 
 #include <openssl/ec.h>
@@ -76,6 +77,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -364,6 +366,8 @@ static std::vector<uint8_t> mq_build_client_route_advertisement(void) {
 }
 
 class MQClientImpl;
+class MQH2ClientImpl;
+class MQStreamOwner;
 
 enum class MQStreamKind : uint8_t {
     TCP,   // HTTP/3 CONNECT，裸 TCP 字节流
@@ -390,7 +394,7 @@ struct MQSendRequest {
 struct MQStreamImpl;
 
 struct MQStreamImpl {
-    std::weak_ptr<MQClientImpl> clientWeak;
+    std::weak_ptr<MQStreamOwner> clientWeak;
     int64_t sid = -1;
     MQStreamKind kind = MQStreamKind::TCP;
     bool closed = false;
@@ -657,7 +661,17 @@ void MQStreamImpl::processCapsules() {
             }
             // 其它 capsule 类型按 RFC 9297 忽略。
         } else if (kind == MQStreamKind::IP) {
-            if (type == 0x01) {
+            if (type == 0x00) {
+                // HTTP/2 CONNECT-IP（Cloudflare cf-connect-ip）：IP 包走
+                // DATAGRAM capsule，载荷就是完整 IP 包（没有 Context ID）。
+                NSData *packet = [NSData dataWithBytes:buf.data() + header
+                                                length:(NSUInteger)length];
+                if (packetHandler) {
+                    packetHandler(packet);
+                } else if (pendingPackets.size() < 1024) {
+                    pendingPackets.push_back(packet);
+                }
+            } else if (type == 0x01) {
                 std::vector<std::string> addresses;
                 if (!mq_parse_address_assign(buf.data() + header, (size_t)length,
                                              addresses)) {
@@ -751,11 +765,157 @@ void MQStreamImpl::notifyConfiguration() {
 @end
 
 @interface MASQUEConnection () {
-    std::shared_ptr<MQClientImpl> _impl;
+    std::shared_ptr<MQStreamOwner> _impl;
 }
 @end
 
-class MQClientImpl : public std::enable_shared_from_this<MQClientImpl> {
+/// 一条流的「所有者」：底层可以是 QUIC（HTTP/3）或 TCP+TLS（HTTP/2）。
+///
+/// MQStreamImpl 与 ObjC 包装只依赖这套接口，因此 HTTP/3 的 CONNECT /
+/// CONNECT-UDP / CONNECT-IP 与 HTTP/2 的 CONNECT-IP 可以共用同一份
+/// 流状态机（capsule 解析、读写回调、失败通知）。
+class MQStreamOwner {
+public:
+    dispatch_queue_t queue = nullptr;
+    std::atomic<bool> dead{false};
+    /// 内层 IP 包的最大尺寸（CONNECT-IP 用；0 表示未知）。
+    std::atomic<size_t> ipMaxPacketSize{0};
+    virtual ~MQStreamOwner() = default;
+
+    virtual void open(MQStreamKind kind, std::string targetHost, uint16_t targetPort,
+                      void (^completion)(id _Nullable,
+                                         NSError * _Nullable)) = 0;
+    virtual void openIP(std::string scheme, std::string authority, std::string path,
+                        void (^completion)(id _Nullable,
+                                           NSError * _Nullable)) = 0;
+    virtual void getRTTMilliseconds(void (^completion)(double)) = 0;
+    virtual void shutdown() = 0;
+    virtual void detachStream(MQStreamImpl *stream) = 0;
+    virtual void sendStreamData(std::shared_ptr<MQStreamImpl> stream, NSData *data,
+                                MASQUECompletion completion) = 0;
+    virtual void finishStream(std::shared_ptr<MQStreamImpl> stream) = 0;
+    virtual void sendUDPPayload(std::shared_ptr<MQStreamImpl> stream, NSData *payload,
+                                MASQUECompletion completion) = 0;
+    virtual void sendIPPacket(std::shared_ptr<MQStreamImpl> stream, NSData *packet,
+                              MASQUECompletion completion) = 0;
+    /// 流层消费了 count 字节后扩大窗口（QUIC 需要；HTTP/2 在
+    /// on_data_chunk_recv 里直接 consume，因此是空操作）。
+    virtual void extendStreamFlowControl(MQStreamImpl *stream, size_t count) = 0;
+};
+
+/// TLS 客户端材料：pin 公钥、客户端私钥/自签证书。
+///
+/// HTTP/3（ngtcp2）与 HTTP/2 两条传输用同一套认证语义，只是 ALPN 不同。
+struct MQTLSMaterial {
+    EVP_PKEY *clientKey = nullptr;
+    X509 *clientCert = nullptr;
+    EVP_PKEY *pinnedKey = nullptr;
+
+    ~MQTLSMaterial() {
+        if (clientCert) { X509_free(clientCert); }
+        if (clientKey) { EVP_PKEY_free(clientKey); }
+        if (pinnedKey) { EVP_PKEY_free(pinnedKey); }
+    }
+};
+
+/// 配置 SSL_CTX：证书策略（pin > 跳过校验 > 系统信任链）、客户端自签
+/// 证书、ALPN。失败时通过 error 返回原因。
+static bool mq_configure_client_tls(SSL_CTX *ctx, bool skipCertVerify,
+                                    const std::string &privateKeyB64,
+                                    const std::string &publicKeyB64,
+                                    const unsigned char *alpn, size_t alpnLen,
+                                    MQTLSMaterial &material, NSError **error);
+
+static bool mq_configure_client_tls(SSL_CTX *ctx, bool skipCertVerify,
+                                    const std::string &privateKeyB64,
+                                    const std::string &publicKeyB64,
+                                    const unsigned char *alpn, size_t alpnLen,
+                                    MQTLSMaterial &material, NSError **error) {
+    auto failWith = [&](MASQUEErrorCode code, NSString *message) {
+        if (error) { *error = MASQUEError(code, message); }
+        return false;
+    };
+    // 证书策略：显式 pin（WARP）> 跳过校验（测试）> 系统信任链。
+    if (skipCertVerify) {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+    } else if (!publicKeyB64.empty()) {
+        // pin 在握手完成后做，这里先关掉链校验（endpoint 证书本来就不是
+        // 可信链，mihomo 也是同一个逻辑）。
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(publicKeyB64.c_str())
+                                                          options:0];
+        if (!data) {
+            return failWith(MASQUEErrorConfig, @"public-key 不是合法 base64");
+        }
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        material.pinnedKey = d2i_PUBKEY(nullptr, &p, (long)data.length);
+        if (!material.pinnedKey) {
+            return failWith(MASQUEErrorConfig, @"public-key 不是 PKIX DER 公钥");
+        }
+    } else {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_default_verify_paths(ctx);
+    }
+
+    if (!privateKeyB64.empty()) {
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(privateKeyB64.c_str())
+                                                          options:0];
+        if (!data) {
+            return failWith(MASQUEErrorConfig, @"private-key 不是合法 base64");
+        }
+        const uint8_t *p = (const uint8_t *)data.bytes;
+        material.clientKey = d2i_AutoPrivateKey(nullptr, &p, (long)data.length);
+        if (!material.clientKey) {
+            ERR_clear_error();
+            p = (const uint8_t *)data.bytes;
+            EC_KEY *ec = d2i_ECPrivateKey(nullptr, &p, (long)data.length);
+            if (ec) {
+                material.clientKey = EVP_PKEY_new();
+                if (!material.clientKey ||
+                    EVP_PKEY_assign_EC_KEY(material.clientKey, ec) != 1) {
+                    if (material.clientKey) {
+                        EVP_PKEY_free(material.clientKey);
+                        material.clientKey = nullptr;
+                    }
+                    EC_KEY_free(ec);
+                }
+            }
+        }
+        if (!material.clientKey) {
+            return failWith(MASQUEErrorConfig, @"private-key 不是 SEC1/PKCS8 EC 私钥");
+        }
+
+        // 自签证书：WARP 只关心证书里的公钥，mihomo 也是现生成一张
+        // 证书。这里加一个 CN 只为调试时能认出来。
+        material.clientCert = X509_new();
+        if (!material.clientCert) {
+            return failWith(MASQUEErrorHandshake, @"X509_new 失败");
+        }
+        ASN1_INTEGER_set(X509_get_serialNumber(material.clientCert), 1);
+        X509_set_version(material.clientCert, 2);
+        X509_gmtime_adj(X509_getm_notBefore(material.clientCert), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(material.clientCert), 86400);
+        X509_set_pubkey(material.clientCert, material.clientKey);
+        X509_NAME *name = X509_get_subject_name(material.clientCert);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                                   (const unsigned char *)"masque", -1, -1, 0);
+        X509_set_issuer_name(material.clientCert, name);
+        if (X509_sign(material.clientCert, material.clientKey, EVP_sha256()) <= 0) {
+            return failWith(MASQUEErrorHandshake, @"生成客户端证书失败");
+        }
+        if (SSL_CTX_use_certificate(ctx, material.clientCert) != 1 ||
+            SSL_CTX_use_PrivateKey(ctx, material.clientKey) != 1) {
+            return failWith(MASQUEErrorHandshake, @"装载客户端证书失败");
+        }
+    }
+
+    if (SSL_CTX_set_alpn_protos(ctx, alpn, (unsigned int)alpnLen) != 0) {
+        return failWith(MASQUEErrorHandshake, @"设置 ALPN 失败");
+    }
+    return true;
+}
+
+class MQClientImpl : public MQStreamOwner, public std::enable_shared_from_this<MQClientImpl> {
 public:
     std::string host;
     uint16_t port = 0;
@@ -764,15 +924,12 @@ public:
     std::string publicKeyB64;
     bool skipCertVerify = false;
 
-    dispatch_queue_t queue = nullptr;
     int fd = -1;
     ngtcp2_conn *conn = nullptr;
     nghttp3_conn *h3 = nullptr;
     SSL_CTX *sslCtx = nullptr;
     SSL *ssl = nullptr;
-    EVP_PKEY *clientKey = nullptr;
-    X509 *clientCert = nullptr;
-    EVP_PKEY *pinnedKey = nullptr;
+    MQTLSMaterial tls;
     ngtcp2_crypto_conn_ref connRef = {};
     struct sockaddr_storage localAddr = {};
     struct sockaddr_storage remoteAddr = {};
@@ -790,11 +947,9 @@ public:
     bool shuttingDown = false;
     bool peerH3Datagram = false;
     bool canSendDatagrams = false;
-    std::atomic<bool> dead{false};
     NSError *failure = nil;
     NSError *callbackFailure = nil;
     uint64_t dgramID = 0;
-    std::atomic<size_t> ipMaxPacketSize{0};
     std::string serverAuthority;
 
     std::unordered_map<int64_t, std::shared_ptr<MQStreamImpl>> streams;
@@ -838,9 +993,11 @@ public:
     bool setupHTTP3();
 
     void open(MQStreamKind kind, std::string targetHost, uint16_t targetPort,
-              void (^completion)(id, NSError *));
+              void (^completion)(id, NSError *)) override;
     void openIP(std::string scheme, std::string authority, std::string path,
-                void (^completion)(id, NSError *));
+                void (^completion)(id, NSError *)) override;
+    void getRTTMilliseconds(void (^completion)(double)) override;
+    void extendStreamFlowControl(MQStreamImpl *stream, size_t count) override;
     void processOpenRequests();
     bool createRequest(MQStreamKind kind, const std::string &targetHost,
                        uint16_t targetPort, const std::string &scheme,
@@ -849,7 +1006,7 @@ public:
                        NSError **outError);
 
     void fail(NSError *error);
-    void shutdown();
+    void shutdown() override;
     void teardown();
 
     NSError *errorForReadFailure(int rv);
@@ -860,15 +1017,15 @@ public:
     void flush();
     void drainStreams();
     void streamClosed(int64_t streamID, bool reset, uint64_t appErrorCode);
-    void detachStream(MQStreamImpl *stream);
+    void detachStream(MQStreamImpl *stream) override;
 
     void sendStreamData(std::shared_ptr<MQStreamImpl> stream, NSData *data,
-                        MASQUECompletion completion);
-    void finishStream(std::shared_ptr<MQStreamImpl> stream);
+                        MASQUECompletion completion) override;
+    void finishStream(std::shared_ptr<MQStreamImpl> stream) override;
     void sendUDPPayload(std::shared_ptr<MQStreamImpl> stream, NSData *payload,
-                        MASQUECompletion completion);
+                        MASQUECompletion completion) override;
     void sendIPPacket(std::shared_ptr<MQStreamImpl> stream, NSData *packet,
-                      MASQUECompletion completion);
+                      MASQUECompletion completion) override;
     void enqueueDatagram(std::shared_ptr<MQStreamImpl> stream,
                          const uint8_t *payload, size_t len);
     void enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
@@ -889,10 +1046,7 @@ public:
 void MQStreamImpl::extendFlowControl(size_t count) {
     if (count == 0) { return; }
     auto client = clientWeak.lock();
-    if (client && client->conn && !client->failed) {
-        ngtcp2_conn_extend_max_stream_offset(client->conn, sid, count);
-        ngtcp2_conn_extend_max_offset(client->conn, count);
-    }
+    if (client) { client->extendStreamFlowControl(this, count); }
 }
 
 // ── ngtcp2 回调 ───────────────────────────────────────────────────────────
@@ -925,7 +1079,7 @@ int mq_handshake_completed_cb(ngtcp2_conn *conn, void *userData) {
         return NGTCP2_ERR_CALLBACK_FAILURE;
     }
 
-    if (impl->pinnedKey && !impl->skipCertVerify) {
+    if (impl->tls.pinnedKey && !impl->skipCertVerify) {
         X509 *peer = SSL_get_peer_certificate(impl->ssl);
         if (!peer) {
             impl->callbackFailure = MASQUEError(MASQUEErrorHandshake,
@@ -933,7 +1087,7 @@ int mq_handshake_completed_cb(ngtcp2_conn *conn, void *userData) {
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         EVP_PKEY *key = X509_get_pubkey(peer);
-        bool match = key && EVP_PKEY_eq(key, impl->pinnedKey) == 1;
+        bool match = key && EVP_PKEY_eq(key, impl->tls.pinnedKey) == 1;
         if (key) { EVP_PKEY_free(key); }
         X509_free(peer);
         if (!match) {
@@ -1466,87 +1620,12 @@ void MQClientImpl::setupTransport() {
         fail(MASQUEError(MASQUEErrorHandshake, @"配置 BoringSSL QUIC 失败"));
         return;
     }
-
-    // 证书策略：显式 pin（WARP）> 跳过校验（测试）> 系统信任链。
-    if (skipCertVerify) {
-        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_NONE, nullptr);
-    } else if (!publicKeyB64.empty()) {
-        // pin 在握手完成时做，这里先关掉链校验（endpoint 证书本来就不是
-        // 可信链，mihomo 也是同一个逻辑）。
-        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_NONE, nullptr);
-        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(publicKeyB64.c_str())
-                                                          options:0];
-        if (!data) {
-            fail(MASQUEError(MASQUEErrorConfig, @"public-key 不是合法 base64"));
-            return;
-        }
-        const uint8_t *p = (const uint8_t *)data.bytes;
-        pinnedKey = d2i_PUBKEY(nullptr, &p, (long)data.length);
-        if (!pinnedKey) {
-            fail(MASQUEError(MASQUEErrorConfig, @"public-key 不是 PKIX DER 公钥"));
-            return;
-        }
-    } else {
-        SSL_CTX_set_verify(sslCtx, SSL_VERIFY_PEER, nullptr);
-        SSL_CTX_set_default_verify_paths(sslCtx);
-    }
-
-    if (!privateKeyB64.empty()) {
-        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(privateKeyB64.c_str())
-                                                          options:0];
-        if (!data) {
-            fail(MASQUEError(MASQUEErrorConfig, @"private-key 不是合法 base64"));
-            return;
-        }
-        const uint8_t *p = (const uint8_t *)data.bytes;
-        clientKey = d2i_AutoPrivateKey(nullptr, &p, (long)data.length);
-        if (!clientKey) {
-            ERR_clear_error();
-            p = (const uint8_t *)data.bytes;
-            EC_KEY *ec = d2i_ECPrivateKey(nullptr, &p, (long)data.length);
-            if (ec) {
-                clientKey = EVP_PKEY_new();
-                if (!clientKey || EVP_PKEY_assign_EC_KEY(clientKey, ec) != 1) {
-                    if (clientKey) { EVP_PKEY_free(clientKey); clientKey = nullptr; }
-                    EC_KEY_free(ec);
-                }
-            }
-        }
-        if (!clientKey) {
-            fail(MASQUEError(MASQUEErrorConfig, @"private-key 不是 SEC1/PKCS8 EC 私钥"));
-            return;
-        }
-
-        // 自签证书：WARP 只关心证书里的公钥，mihomo 也是现生成一张
-        // 证书。这里加一个 CN 只为调试时能认出来。
-        clientCert = X509_new();
-        if (!clientCert) {
-            fail(MASQUEError(MASQUEErrorHandshake, @"X509_new 失败"));
-            return;
-        }
-        ASN1_INTEGER_set(X509_get_serialNumber(clientCert), 1);
-        X509_set_version(clientCert, 2);
-        X509_gmtime_adj(X509_getm_notBefore(clientCert), -3600);
-        X509_gmtime_adj(X509_getm_notAfter(clientCert), 86400);
-        X509_set_pubkey(clientCert, clientKey);
-        X509_NAME *name = X509_get_subject_name(clientCert);
-        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-                                   (const unsigned char *)"masque", -1, -1, 0);
-        X509_set_issuer_name(clientCert, name);
-        if (X509_sign(clientCert, clientKey, EVP_sha256()) <= 0) {
-            fail(MASQUEError(MASQUEErrorHandshake, @"生成客户端证书失败"));
-            return;
-        }
-        if (SSL_CTX_use_certificate(sslCtx, clientCert) != 1 ||
-            SSL_CTX_use_PrivateKey(sslCtx, clientKey) != 1) {
-            fail(MASQUEError(MASQUEErrorHandshake, @"装载客户端证书失败"));
-            return;
-        }
-    }
-
-    static const unsigned char kALPN[] = {2, 'h', '3'};
-    if (SSL_CTX_set_alpn_protos(sslCtx, kALPN, sizeof(kALPN)) != 0) {
-        fail(MASQUEError(MASQUEErrorHandshake, @"设置 ALPN 失败"));
+    static const unsigned char kH3ALPN[] = {2, 'h', '3'};
+    NSError *tlsError = nil;
+    if (!mq_configure_client_tls(sslCtx, skipCertVerify, privateKeyB64,
+                                 publicKeyB64, kH3ALPN, sizeof(kH3ALPN),
+                                 tls, &tlsError)) {
+        fail(tlsError ?: MASQUEError(MASQUEErrorHandshake, @"TLS 配置失败"));
         return;
     }
 
@@ -2001,13 +2080,26 @@ void MQClientImpl::teardown() {
         SSL_CTX_free(sslCtx);
         sslCtx = nullptr;
     }
-    if (clientCert) { X509_free(clientCert); clientCert = nullptr; }
-    if (clientKey) { EVP_PKEY_free(clientKey); clientKey = nullptr; }
-    if (pinnedKey) { EVP_PKEY_free(pinnedKey); pinnedKey = nullptr; }
     if (fd >= 0) {
         close(fd);
         fd = -1;
     }
+}
+
+void MQClientImpl::getRTTMilliseconds(void (^completion)(double)) {
+    double milliseconds = 0;
+    if (conn && ready) {
+        ngtcp2_conn_info info = {};
+        ngtcp2_conn_get_conn_info2(conn, &info);
+        milliseconds = (double)info.smoothed_rtt / 1000000.0;
+    }
+    if (completion) { completion(milliseconds); }
+}
+
+void MQClientImpl::extendStreamFlowControl(MQStreamImpl *stream, size_t count) {
+    if (!stream || !conn || failed) { return; }
+    ngtcp2_conn_extend_max_stream_offset(conn, stream->sid, count);
+    ngtcp2_conn_extend_max_offset(conn, count);
 }
 
 void MQClientImpl::rawSend(const uint8_t *data, size_t len) {
@@ -2608,6 +2700,905 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
     closedStreamIDs.push_back(streamID);
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// HTTP/2 CONNECT-IP（mihomo `network: h2` 的等价实现）
+// ══════════════════════════════════════════════════════════════════════════
+//
+// 线上格式（对照 mihomo transport/masque/client_h2.go）：
+//
+//   TLS 1.3/1.2 + ALPN h2 → 一条 HTTP/2 请求流：
+//     :method    = CONNECT
+//     :authority = <uri 的 host:port>（默认 cloudflareaccess.com:443）
+//     cf-connect-proto = cf-connect-ip
+//     pq-enabled = false
+//     user-agent = ""
+//
+//   2xx 之后请求流就是双向胶囊管道：每个 capsule 是 QUIC varint 的
+//   type + length + payload；type 0 的 payload 是**完整 IP 包**
+//   （没有 HTTP/3 CONNECT-IP 的 Context ID 前缀）。
+//   服务端若发 ADDRESS_ASSIGN(0x01) / ROUTE_ADVERTISEMENT(0x03)，
+//   这里也解析（mihomo 的 h2 客户端忽略它们，用配置里的静态 ip/routes；
+//   我们两种都支持，有配置就用配置，服务端发了就更新）。
+//
+// 与 HTTP/3 模式共用 MQStreamImpl 的 capsule 状态机与 ObjC 包装，
+// 所以 MASQUEEngine 不需要区分传输。
+
+/// 一次「TCP 连接 + TLS 握手」的结果。跨到内部队列之前只带 C++ 类型，
+/// NSError 在队列上重建（避免 ObjC 对象跨 dispatch 的所有权问题）。
+struct MQH2HandshakeResult {
+    bool ok = false;
+    int fd = -1;
+    SSL_CTX *sslCtx = nullptr;
+    SSL *ssl = nullptr;
+    MQTLSMaterial *material = nullptr;
+    MASQUEErrorCode errorCode = MASQUEErrorHandshake;
+    std::string errorMessage;
+    double milliseconds = 0;
+};
+
+static void mq_h2_connect_blocking(const std::string &host, uint16_t port,
+                                   const std::string &sni,
+                                   const std::string &privateKeyB64,
+                                   const std::string &publicKeyB64,
+                                   bool skipCertVerify,
+                                   MQH2HandshakeResult *result) {
+    auto failWith = [&](MASQUEErrorCode code, const std::string &message) {
+        result->ok = false;
+        result->errorCode = code;
+        result->errorMessage = message;
+    };
+
+    struct addrinfo hints = {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    char service[16];
+    snprintf(service, sizeof(service), "%u", (unsigned)port);
+    struct addrinfo *res = nullptr;
+    int gai = getaddrinfo(host.c_str(), service, &hints, &res);
+    if (gai != 0 || res == nullptr) {
+        if (res) { freeaddrinfo(res); }
+        failWith(MASQUEErrorResolve,
+                 std::string("解析 ") + host + " 失败: " + gai_strerror(gai));
+        return;
+    }
+
+    int foundFD = -1;
+    int lastErrno = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int candidate = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (candidate < 0) {
+            lastErrno = errno;
+            continue;
+        }
+        int one = 1;
+        setsockopt(candidate, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        fcntl(candidate, F_SETFL, fcntl(candidate, F_GETFL, 0) | O_NONBLOCK);
+        int rc = connect(candidate, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno != EINPROGRESS) {
+            lastErrno = errno;
+            close(candidate);
+            continue;
+        }
+        if (rc != 0) {
+            fd_set writeSet;
+            FD_ZERO(&writeSet);
+            FD_SET(candidate, &writeSet);
+            auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
+                deadline - std::chrono::steady_clock::now());
+            struct timeval tv = {};
+            if (remaining.count() <= 0) {
+                lastErrno = ETIMEDOUT;
+                close(candidate);
+                continue;
+            }
+            tv.tv_sec = (time_t)(remaining.count() / 1000000);
+            tv.tv_usec = (suseconds_t)(remaining.count() % 1000000);
+            int ready = select(candidate + 1, nullptr, &writeSet, nullptr, &tv);
+            if (ready <= 0) {
+                lastErrno = ready == 0 ? ETIMEDOUT : errno;
+                close(candidate);
+                continue;
+            }
+            int soError = 0;
+            socklen_t soLen = sizeof(soError);
+            if (getsockopt(candidate, SOL_SOCKET, SO_ERROR, &soError, &soLen) != 0 ||
+                soError != 0) {
+                lastErrno = soError != 0 ? soError : errno;
+                close(candidate);
+                continue;
+            }
+        }
+        foundFD = candidate;
+        break;
+    }
+    freeaddrinfo(res);
+    if (foundFD < 0) {
+        failWith(MASQUEErrorSocket,
+                 std::string("连接 ") + host + ":" + std::to_string(port) +
+                     " 失败: " + strerror(lastErrno));
+        return;
+    }
+    result->fd = foundFD;
+
+    // TLS：握手阶段仍用阻塞 socket（配合 SO_RCVTIMEO/SO_SNDTIMEO），
+    // 握手完成后再切回非阻塞交给 dispatch source。
+    fcntl(foundFD, F_SETFL, fcntl(foundFD, F_GETFL, 0) & ~O_NONBLOCK);
+    struct timeval timeout = {};
+    timeout.tv_sec = 15;
+    setsockopt(foundFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(foundFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) {
+        failWith(MASQUEErrorHandshake, "SSL_CTX_new 失败");
+        return;
+    }
+    result->sslCtx = ctx;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+
+    // 所有权直接交给 result：不能先放进局部 unique_ptr 再取 .get()，
+    // 否则函数返回时材料就被释放，result 里留下悬空指针（实测在
+    // teardown 的 X509_free 里崩溃）。
+    result->material = new MQTLSMaterial();
+    static const unsigned char kH2ALPN[] = {2, 'h', '2'};
+    NSError *tlsError = nil;
+    if (!mq_configure_client_tls(ctx, skipCertVerify, privateKeyB64, publicKeyB64,
+                                 kH2ALPN, sizeof(kH2ALPN), *result->material,
+                                 &tlsError)) {
+        failWith(MASQUEErrorConfig, tlsError.localizedDescription.UTF8String
+                                        ?: "TLS 配置失败");
+        return;
+    }
+
+    SSL *sslConn = SSL_new(ctx);
+    if (!sslConn) {
+        failWith(MASQUEErrorHandshake, "SSL_new 失败");
+        return;
+    }
+    result->ssl = sslConn;
+    SSL_set_connect_state(sslConn);
+    if (!sni.empty() && !mq_is_ip_literal(sni)) {
+        SSL_set_tlsext_host_name(sslConn, sni.c_str());
+    }
+    SSL_set_fd(sslConn, foundFD);
+
+    auto started = std::chrono::steady_clock::now();
+    for (;;) {
+        int rc = SSL_do_handshake(sslConn);
+        if (rc == 1) { break; }
+        int sslError = SSL_get_error(sslConn, rc);
+        if (sslError != SSL_ERROR_WANT_READ && sslError != SSL_ERROR_WANT_WRITE) {
+            unsigned long code = ERR_get_error();
+            char message[256] = {};
+            if (code != 0) { ERR_error_string_n(code, message, sizeof(message)); }
+            failWith(MASQUEErrorHandshake,
+                     std::string("TLS 握手失败: ") +
+                         (message[0] ? message : "对端关闭或证书被拒"));
+            return;
+        }
+    }
+    result->milliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+
+    const unsigned char *proto = nullptr;
+    unsigned int protoLen = 0;
+    SSL_get0_alpn_selected(sslConn, &proto, &protoLen);
+    if (!proto || protoLen != 2 || memcmp(proto, "h2", 2) != 0) {
+        failWith(MASQUEErrorHandshake, "服务端没有协商 h2 ALPN");
+        return;
+    }
+    if (result->material->pinnedKey && !skipCertVerify) {
+        X509 *peer = SSL_get_peer_certificate(sslConn);
+        if (!peer) {
+            failWith(MASQUEErrorHandshake, "服务端没有提供证书");
+            return;
+        }
+        EVP_PKEY *key = X509_get_pubkey(peer);
+        bool match = key && EVP_PKEY_eq(key, result->material->pinnedKey) == 1;
+        if (key) { EVP_PKEY_free(key); }
+        X509_free(peer);
+        if (!match) {
+            failWith(MASQUEErrorHandshake, "服务端证书公钥与 public-key 不匹配");
+            return;
+        }
+    }
+    result->ok = true;
+}
+
+class MQH2ClientImpl : public MQStreamOwner,
+                       public std::enable_shared_from_this<MQH2ClientImpl> {
+public:
+    std::string host;
+    uint16_t port = 0;
+    std::string sni;
+    std::string privateKeyB64;
+    std::string publicKeyB64;
+    bool skipCertVerify = false;
+
+    std::string scheme = "https";
+    std::string authority;
+    std::string requestPath = "/";
+
+    int fd = -1;
+    SSL_CTX *sslCtx = nullptr;
+    SSL *ssl = nullptr;
+    std::unique_ptr<MQTLSMaterial> tlsMaterial;
+    nghttp2_session *session = nullptr;
+    int32_t sid = -1;
+    std::shared_ptr<MQStreamImpl> stream;
+
+    std::deque<std::vector<uint8_t>> sendQueue;
+    size_t sendOffset = 0;
+    std::vector<uint8_t> out;
+    size_t outOffset = 0;
+
+    dispatch_source_t readSource = nullptr;
+    dispatch_source_t writeSource = nullptr;
+    dispatch_source_t pingTimer = nullptr;
+
+    bool started = false;
+    bool ready = false;
+    bool requestSubmitted = false;
+    bool failed = false;
+    bool shuttingDown = false;
+    bool finRequested = false;
+    int httpStatus = 0;
+    NSError *failure = nil;
+    double handshakeMilliseconds = 0;
+
+    MQH2ClientImpl(std::string hostValue, uint16_t portValue, std::string sniValue,
+                   std::string privateKey, std::string publicKey, bool skipVerify)
+        : host(std::move(hostValue)),
+          port(portValue),
+          sni(std::move(sniValue)),
+          privateKeyB64(std::move(privateKey)),
+          publicKeyB64(std::move(publicKey)),
+          skipCertVerify(skipVerify) {
+        queue = dispatch_queue_create("masque.h2", DISPATCH_QUEUE_SERIAL);
+    }
+
+    ~MQH2ClientImpl() override { teardown(); }
+
+    void start();
+    void setupHTTP2();
+    void submitRequest();
+    void onReadable();
+    void flush();
+    void writePending();
+    void ensureWriteSource();
+    void cancelWriteSource();
+    void open(MQStreamKind kind, std::string targetHost, uint16_t targetPort,
+              void (^completion)(id _Nullable, NSError * _Nullable)) override;
+    void openIP(std::string schemeValue, std::string authorityValue,
+                std::string pathValue,
+                void (^completion)(id _Nullable, NSError * _Nullable)) override;
+    void getRTTMilliseconds(void (^completion)(double)) override;
+    void shutdown() override;
+    void detachStream(MQStreamImpl *target) override;
+    void sendStreamData(std::shared_ptr<MQStreamImpl> target, NSData *data,
+                        MASQUECompletion completion) override;
+    void finishStream(std::shared_ptr<MQStreamImpl> target) override;
+    void sendUDPPayload(std::shared_ptr<MQStreamImpl> target, NSData *payload,
+                        MASQUECompletion completion) override;
+    void sendIPPacket(std::shared_ptr<MQStreamImpl> target, NSData *packet,
+                      MASQUECompletion completion) override;
+    void extendStreamFlowControl(MQStreamImpl *target, size_t count) override;
+
+    void fail(NSError *error);
+    void teardown();
+    void markReady();
+    void drainStreams();
+};
+
+// ── nghttp2 回调 ─────────────────────────────────────────────────────────
+
+static ssize_t mq_h2_send_callback(nghttp2_session *session, const uint8_t *data,
+                                   size_t length, int flags, void *userData) {
+    (void)session;
+    (void)flags;
+    auto *impl = (MQH2ClientImpl *)userData;
+    impl->out.insert(impl->out.end(), data, data + length);
+    return (ssize_t)length;
+}
+
+static ssize_t mq_h2_read_callback(nghttp2_session *session, int32_t streamID,
+                                   uint8_t *buf, size_t length,
+                                   uint32_t *dataFlags,
+                                   nghttp2_data_source *source,
+                                   void *userData) {
+    (void)session;
+    (void)streamID;
+    (void)source;
+    auto *impl = (MQH2ClientImpl *)userData;
+    if (!impl || impl->failed) { return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; }
+    if (impl->sendQueue.empty()) {
+        if (impl->finRequested) {
+            *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
+            return 0;
+        }
+        // 没有待发数据：nghttp2 会把这个流标记成 deferred，等
+        // nghttp2_session_resume_data 再回调。返回 0 会被当成「零长度
+        // DATA」反复回调（实测会卡死在 session_send 里）。
+        return NGHTTP2_ERR_DEFERRED;
+    }
+    std::vector<uint8_t> &front = impl->sendQueue.front();
+    size_t available = front.size() - impl->sendOffset;
+    size_t take = std::min(available, length);
+    memcpy(buf, front.data() + impl->sendOffset, take);
+    impl->sendOffset += take;
+    if (impl->sendOffset == front.size()) {
+        impl->sendQueue.pop_front();
+        impl->sendOffset = 0;
+    }
+    if (impl->sendQueue.empty() && impl->finRequested) {
+        *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
+    }
+    return (ssize_t)take;
+}
+
+static int mq_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
+                           const uint8_t *name, size_t nameLength,
+                           const uint8_t *value, size_t valueLength,
+                           uint8_t flags, void *userData) {
+    (void)session;
+    (void)flags;
+    auto *impl = (MQH2ClientImpl *)userData;
+    if (!impl || frame->hd.type != NGHTTP2_HEADERS) { return 0; }
+    if (impl->sid < 0 || frame->hd.stream_id != impl->sid) { return 0; }
+    if (nameLength == 7 && memcmp(name, ":status", 7) == 0) {
+        std::string text((const char *)value, valueLength);
+        impl->httpStatus = atoi(text.c_str());
+    }
+    return 0;
+}
+
+static int mq_h2_on_frame_recv(nghttp2_session *session,
+                               const nghttp2_frame *frame, void *userData) {
+    (void)session;
+    auto *impl = (MQH2ClientImpl *)userData;
+    if (!impl || impl->failed) { return 0; }
+    if (frame->hd.type != NGHTTP2_HEADERS ||
+        frame->headers.cat != NGHTTP2_HCAT_RESPONSE) {
+        return 0;
+    }
+    if (impl->sid < 0 || frame->hd.stream_id != impl->sid) { return 0; }
+    if (impl->httpStatus >= 200 && impl->httpStatus < 300) {
+        impl->markReady();
+    } else if (impl->stream && !impl->stream->failureNotified) {
+        // 回调里不直接通知上层：统一由 onReadable 末尾的 drainStreams 收尾，
+        // 避免在 nghttp2 仍持有栈帧时重入。
+        impl->stream->pendingFailure = MASQUEError(
+            MASQUEErrorHTTPStatus,
+            [NSString stringWithFormat:@"CONNECT 被拒绝: HTTP %d", impl->httpStatus]);
+        impl->stream->failurePending = true;
+    }
+    return 0;
+}
+
+static int mq_h2_on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
+                                    int32_t streamID, const uint8_t *data,
+                                    size_t length, void *userData) {
+    (void)session;
+    (void)flags;
+    auto *impl = (MQH2ClientImpl *)userData;
+    if (!impl || impl->failed || impl->sid != streamID) { return 0; }
+    auto target = impl->stream;
+    if (!target) { return 0; }
+    target->capsuleBuffer.insert(target->capsuleBuffer.end(), data, data + length);
+    // 立刻消费窗口：我们不缓存未交付的数据，处理完 capsule 就释放。
+    nghttp2_session_consume(impl->session, streamID, length);
+    return 0;
+}
+
+static int mq_h2_on_stream_close(nghttp2_session *session, int32_t streamID,
+                                 uint32_t errorCode, void *userData) {
+    (void)session;
+    auto *impl = (MQH2ClientImpl *)userData;
+    if (!impl || impl->sid != streamID) { return 0; }
+    if (impl->stream && !impl->stream->failureNotified) {
+        impl->stream->closed = true;
+        impl->stream->pendingFailure = impl->stream->ready
+            ? MASQUEError(MASQUEErrorConnectionClosed,
+                          errorCode == NGHTTP2_NO_ERROR
+                              ? @"CONNECT-IP 流已关闭"
+                              : [NSString stringWithFormat:@"CONNECT-IP 流被重置 (code=%u)",
+                                                           errorCode])
+            : MASQUEError(MASQUEErrorConnectionClosed,
+                          @"CONNECT-IP 流在响应前关闭");
+        impl->stream->failurePending = true;
+    }
+    return 0;
+}
+
+// ── 生命周期 ─────────────────────────────────────────────────────────────
+
+void MQH2ClientImpl::start() {
+    if (started) { return; }
+    started = true;
+    auto weak = weak_from_this();
+    dispatch_queue_t q = queue;
+    std::string hostCopy = host;
+    std::string sniCopy = sni;
+    std::string privateKeyCopy = privateKeyB64;
+    std::string publicKeyCopy = publicKeyB64;
+    bool skipCopy = skipCertVerify;
+    uint16_t portCopy = port;
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        // __block 让内层 dispatch 能接管所有权（unique_ptr 不能进 block 捕获）。
+        __block MQH2HandshakeResult *result = new MQH2HandshakeResult();
+        mq_h2_connect_blocking(hostCopy, portCopy, sniCopy, privateKeyCopy,
+                               publicKeyCopy, skipCopy, result);
+        dispatch_async(q, ^{
+            auto self = weak.lock();
+            if (!self) {
+                if (result->ssl) { SSL_free(result->ssl); }
+                if (result->sslCtx) { SSL_CTX_free(result->sslCtx); }
+                delete result->material;
+                if (result->fd >= 0) { close(result->fd); }
+                delete result;
+                return;
+            }
+            if (self->shuttingDown || self->failed) {
+                if (result->ssl) { SSL_free(result->ssl); }
+                if (result->sslCtx) { SSL_CTX_free(result->sslCtx); }
+                delete result->material;
+                if (result->fd >= 0) { close(result->fd); }
+                delete result;
+                return;
+            }
+            if (!result->ok) {
+                NSError *error = MASQUEError(
+                    result->errorCode, @(result->errorMessage.c_str()));
+                if (result->ssl) { SSL_free(result->ssl); }
+                if (result->sslCtx) { SSL_CTX_free(result->sslCtx); }
+                delete result->material;
+                if (result->fd >= 0) { close(result->fd); }
+                delete result;
+                self->fail(error);
+                return;
+            }
+            self->fd = result->fd;
+            self->ssl = result->ssl;
+            self->sslCtx = result->sslCtx;
+            self->tlsMaterial.reset(result->material);
+            self->handshakeMilliseconds = result->milliseconds;
+            delete result;
+            self->setupHTTP2();
+        });
+    });
+}
+
+void MQH2ClientImpl::setupHTTP2() {
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+
+    nghttp2_session_callbacks *callbacks = nullptr;
+    if (nghttp2_session_callbacks_new(&callbacks) != 0) {
+        fail(MASQUEError(MASQUEErrorProtocol, @"nghttp2 回调初始化失败"));
+        return;
+    }
+    nghttp2_session_callbacks_set_send_callback(callbacks, mq_h2_send_callback);
+    nghttp2_session_callbacks_set_on_header_callback(callbacks, mq_h2_on_header);
+    nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks,
+                                                         mq_h2_on_frame_recv);
+    nghttp2_session_callbacks_set_on_data_chunk_recv_callback(
+        callbacks, mq_h2_on_data_chunk_recv);
+    nghttp2_session_callbacks_set_on_stream_close_callback(callbacks,
+                                                           mq_h2_on_stream_close);
+    int rv = nghttp2_session_client_new(&session, callbacks, this);
+    nghttp2_session_callbacks_del(callbacks);
+    if (rv != 0) {
+        fail(MASQUEError(MASQUEErrorProtocol,
+                         [NSString stringWithFormat:@"nghttp2 会话创建失败: %s",
+                                                    nghttp2_strerror(rv)]));
+        return;
+    }
+
+    // 请求体是无限长（CONNECT 的裸管道），窗口给足；响应侧不需要大窗口。
+    nghttp2_settings_entry settings[] = {
+        {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 4 * 1024 * 1024},
+        {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1},
+    };
+    nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings,
+                            sizeof(settings) / sizeof(settings[0]));
+    nghttp2_session_set_local_window_size(session, NGHTTP2_FLAG_NONE, 0,
+                                          16 * 1024 * 1024);
+
+    auto weak = weak_from_this();
+    readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, queue);
+    if (!readSource) {
+        fail(MASQUEError(MASQUEErrorSocket, @"创建读事件源失败"));
+        return;
+    }
+    dispatch_source_set_event_handler(readSource, ^{
+        auto self = weak.lock();
+        if (!self) { return; }
+        self->onReadable();
+    });
+    dispatch_resume(readSource);
+
+    pingTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    if (pingTimer) {
+        dispatch_source_set_timer(pingTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, 25ull * NSEC_PER_SEC),
+                                  25ull * NSEC_PER_SEC, 1ull * NSEC_PER_SEC);
+        dispatch_source_set_event_handler(pingTimer, ^{
+            auto self = weak.lock();
+            if (!self || !self->session || self->failed) { return; }
+            nghttp2_submit_ping(self->session, NGHTTP2_FLAG_NONE, nullptr);
+            self->flush();
+        });
+        dispatch_resume(pingTimer);
+    }
+
+    MASQUELog(@"HTTP/2 会话就绪，提交 CONNECT-IP");
+    submitRequest();
+    flush();
+}
+
+void MQH2ClientImpl::submitRequest() {
+    if (requestSubmitted || !session || failed) { return; }
+    requestSubmitted = true;
+
+    // 这些值必须活到 nghttp2_submit_request 返回（它在这之前只是记录
+    // 指针，不拷贝）。写成立即销毁的临时 std::string 会让 header value
+    // 指向已释放内存——实测是服务端 HPACK 解出乱码。
+    const std::string authorityValue = authority;
+    const std::string method = "CONNECT";
+    const std::string connectProto = "cf-connect-ip";
+    const std::string pqEnabled = "false";
+    const std::string userAgent;
+    std::vector<nghttp2_nv> nva;
+    auto add = [&](const char *name, const std::string &value) {
+        nghttp2_nv nv;
+        nv.name = (uint8_t *)name;
+        nv.namelen = strlen(name);
+        nv.value = (uint8_t *)value.data();
+        nv.valuelen = value.size();
+        nv.flags = NGHTTP2_NV_FLAG_NONE;
+        nva.push_back(nv);
+    };
+    // CONNECT 只带 :authority（RFC 7540 §8.3），:scheme/:path 不合法。
+    add(":method", method);
+    add(":authority", authorityValue);
+    add("cf-connect-proto", connectProto);
+    add("pq-enabled", pqEnabled);
+    add("user-agent", userAgent);
+
+    nghttp2_data_provider provider = {};
+    provider.source.ptr = this;
+    provider.read_callback = mq_h2_read_callback;
+    sid = nghttp2_submit_request(session, nullptr, nva.data(), nva.size(),
+                                 &provider, this);
+    if (sid < 0) {
+        fail(MASQUEError(MASQUEErrorProtocol,
+                         [NSString stringWithFormat:@"提交 CONNECT 请求失败: %s",
+                                                    nghttp2_strerror(sid)]));
+        return;
+    }
+    if (stream) { stream->sid = sid; }
+    MASQUELog(@"HTTP/2 CONNECT-IP stream=%d authority=%s", sid,
+              authorityValue.c_str());
+}
+
+// ── I/O ─────────────────────────────────────────────────────────────────
+
+void MQH2ClientImpl::flush() {
+    if (!session || failed || shuttingDown) { return; }
+    int rv = nghttp2_session_send(session);
+    if (rv != 0) {
+        fail(MASQUEError(MASQUEErrorProtocol,
+                         [NSString stringWithFormat:@"nghttp2_session_send: %s",
+                                                    nghttp2_strerror(rv)]));
+        return;
+    }
+    writePending();
+}
+
+void MQH2ClientImpl::writePending() {
+    if (failed || fd < 0) { return; }
+    while (outOffset < out.size()) {
+        size_t remaining = out.size() - outOffset;
+        int written = SSL_write(ssl, out.data() + outOffset, (int)remaining);
+        if (written > 0) {
+            outOffset += (size_t)written;
+            continue;
+        }
+        int sslError = SSL_get_error(ssl, written);
+        if (sslError == SSL_ERROR_WANT_WRITE || sslError == SSL_ERROR_WANT_READ) {
+            ensureWriteSource();
+            return;
+        }
+        MASQUELog(@"SSL_write 失败: %d", sslError);
+        fail(MASQUEError(MASQUEErrorConnectionClosed, @"HTTP/2 写失败"));
+        return;
+    }
+    out.clear();
+    outOffset = 0;
+    cancelWriteSource();
+}
+
+void MQH2ClientImpl::ensureWriteSource() {
+    if (writeSource || fd < 0) { return; }
+    auto weak = weak_from_this();
+    writeSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE,
+                                         (uintptr_t)fd, 0, queue);
+    if (!writeSource) { return; }
+    dispatch_source_set_event_handler(writeSource, ^{
+        auto self = weak.lock();
+        if (!self) { return; }
+        self->writePending();
+    });
+    dispatch_resume(writeSource);
+}
+
+void MQH2ClientImpl::cancelWriteSource() {
+    if (!writeSource) { return; }
+    dispatch_source_cancel(writeSource);
+    writeSource = nullptr;
+}
+
+void MQH2ClientImpl::onReadable() {
+    if (failed || !ssl) { return; }
+    uint8_t buffer[64 * 1024];
+    for (;;) {
+        int n = SSL_read(ssl, buffer, (int)sizeof(buffer));
+        if (n > 0) {
+            size_t consumed = 0;
+            while (consumed < (size_t)n) {
+                ssize_t rv = nghttp2_session_mem_recv(
+                    session, buffer + consumed, (size_t)n - consumed);
+                if (rv < 0) {
+                    fail(MASQUEError(
+                        MASQUEErrorProtocol,
+                        [NSString stringWithFormat:@"HTTP/2 解析失败: %s",
+                                                   nghttp2_strerror((int)rv)]));
+                    return;
+                }
+                if (rv == 0) { break; }
+                consumed += (size_t)rv;
+            }
+            continue;
+        }
+        int sslError = SSL_get_error(ssl, n);
+        if (sslError == SSL_ERROR_WANT_READ || sslError == SSL_ERROR_WANT_WRITE) {
+            break;
+        }
+        if (sslError == SSL_ERROR_ZERO_RETURN) {
+            fail(MASQUEError(MASQUEErrorConnectionClosed, @"HTTP/2 连接被对端关闭"));
+            return;
+        }
+        fail(MASQUEError(MASQUEErrorConnectionClosed, @"HTTP/2 读失败"));
+        return;
+    }
+    flush();
+    drainStreams();
+}
+
+// ── 流接口 ───────────────────────────────────────────────────────────────
+
+void MQH2ClientImpl::open(MQStreamKind kind, std::string targetHost,
+                          uint16_t targetPort,
+                          void (^completion)(id _Nullable, NSError * _Nullable)) {
+    (void)kind;
+    (void)targetHost;
+    (void)targetPort;
+    // h2 只承载 CONNECT-IP：L4 TCP 请用 network=h3-l4proxy。
+    completion(nil, MASQUEError(MASQUEErrorConfig,
+                                @"masque network=h2 只支持 CONNECT-IP（L3）"));
+}
+
+void MQH2ClientImpl::openIP(std::string schemeValue, std::string authorityValue,
+                            std::string pathValue,
+                            void (^completion)(id _Nullable, NSError * _Nullable)) {
+    if (failed || shuttingDown) {
+        completion(nil, failure ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                               @"连接已关闭"));
+        return;
+    }
+    if (requestSubmitted) {
+        // 一个 h2 连接只承载一条 CONNECT-IP 流。
+        completion(nil, MASQUEError(MASQUEErrorProtocol,
+                                    @"h2 连接只支持一条 CONNECT-IP 流"));
+        return;
+    }
+    scheme = schemeValue;
+    authority = authorityValue;
+    requestPath = pathValue;
+    if (!stream) {
+        stream = std::make_shared<MQStreamImpl>();
+        stream->kind = MQStreamKind::IP;
+        stream->clientWeak = weak_from_this();
+    }
+    stream->openCompletion = completion;
+    start();
+}
+
+void MQH2ClientImpl::getRTTMilliseconds(void (^completion)(double)) {
+    if (completion) { completion(handshakeMilliseconds); }
+}
+
+void MQH2ClientImpl::sendIPPacket(std::shared_ptr<MQStreamImpl> target,
+                                  NSData *packet, MASQUECompletion completion) {
+    if (!target || target->detached || failed || !ready) {
+        if (completion) {
+            completion(failure ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                              @"连接未就绪"));
+        }
+        return;
+    }
+    if (packet.length == 0) {
+        if (completion) { completion(nil); }
+        return;
+    }
+    // capsule: type 0 varint + length varint + 完整 IP 包
+    std::vector<uint8_t> frame;
+    mq_append_varint(frame, 0);
+    mq_append_varint(frame, (uint64_t)packet.length);
+    frame.insert(frame.end(), (const uint8_t *)packet.bytes,
+                 (const uint8_t *)packet.bytes + packet.length);
+    if (sendQueue.size() >= 1024) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorProtocol, @"CONNECT-IP 发送队列已满"));
+        }
+        return;
+    }
+    sendQueue.push_back(std::move(frame));
+    if (session && sid >= 0) { nghttp2_session_resume_data(session, sid); }
+    flush();
+    if (completion) { completion(nil); }
+}
+
+void MQH2ClientImpl::sendStreamData(std::shared_ptr<MQStreamImpl> target,
+                                    NSData *data, MASQUECompletion completion) {
+    (void)target;
+    (void)data;
+    if (completion) {
+        completion(MASQUEError(MASQUEErrorConfig, @"h2 模式没有 L4 字节流"));
+    }
+}
+
+void MQH2ClientImpl::finishStream(std::shared_ptr<MQStreamImpl> target) {
+    (void)target;
+    finRequested = true;
+    if (session && sid >= 0) { nghttp2_session_resume_data(session, sid); }
+    flush();
+}
+
+void MQH2ClientImpl::sendUDPPayload(std::shared_ptr<MQStreamImpl> target,
+                                    NSData *payload, MASQUECompletion completion) {
+    (void)target;
+    (void)payload;
+    if (completion) {
+        completion(MASQUEError(MASQUEErrorConfig, @"h2 模式不支持 CONNECT-UDP"));
+    }
+}
+
+void MQH2ClientImpl::extendStreamFlowControl(MQStreamImpl *target, size_t count) {
+    (void)target;
+    (void)count;
+    // on_data_chunk_recv 已经 nghttp2_session_consume，窗口更新由 nghttp2 发。
+}
+
+void MQH2ClientImpl::detachStream(MQStreamImpl *target) {
+    if (!target || target->detached) { return; }
+    target->detached = true;
+    target->failureHandler = nil;
+    target->receiveHandler = nil;
+    target->packetHandler = nil;
+    target->configurationHandler = nil;
+    target->dropPendingRead(nil);
+    target->completeSends(MASQUEError(MASQUEErrorCanceled, @"流已取消"), false);
+    if (session && sid >= 0) {
+        nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_CANCEL);
+        flush();
+    }
+}
+
+void MQH2ClientImpl::markReady() {
+    if (!stream || stream->ready || stream->failureNotified) { return; }
+    ready = true;
+    stream->ready = true;
+    stream->readyPending = true;
+    // h2 没有 QUIC DATAGRAM 的路径限制；内层 MTU 沿用 CONNECT-IP 的 1280。
+    ipMaxPacketSize.store(1280);
+}
+
+/// 把 MQStreamImpl 上排队的回调交给上层（open 完成 / 收包 / 配置更新）。
+/// 与 MQClientImpl::drainStreams 的对应部分一致，但 h2 只有一条流。
+void MQH2ClientImpl::drainStreams() {
+    if (failed || !stream) { return; }
+    auto target = stream;
+    if (target->failurePending && !target->failureNotified) {
+        target->failurePending = false;
+        NSError *error = target->pendingFailure;
+        target->pendingFailure = nil;
+        target->deliverFailure(error ?: MASQUEError(MASQUEErrorStreamReset,
+                                                    @"流已失败"));
+        return;
+    }
+    if (target->readyPending) {
+        target->readyPending = false;
+        if (target->openCompletion && !target->failureNotified) {
+            void (^block)(id, NSError *) = target->openCompletion;
+            target->openCompletion = nil;
+            MASQUEIPFlow *wrapper = [[MASQUEIPFlow alloc] initWithImpl:target];
+            block(wrapper, nil);
+        }
+    }
+    if (target->failed()) { return; }
+    target->processCapsules();
+    if (target->failed()) { return; }
+    target->deliverPackets();
+    if (target->configDirty) { target->notifyConfiguration(); }
+}
+
+void MQH2ClientImpl::fail(NSError *error) {
+    if (failed) { return; }
+    failed = true;
+    dead.store(true);
+    failure = error ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接失败");
+    MASQUELog(@"HTTP/2 连接失败: %@", failure.localizedDescription);
+    if (stream) {
+        stream->deliverFailure(failure);
+    }
+    sendQueue.clear();
+    stream->openCompletion = nil;
+    session = nullptr;
+    // 保留 NSError 的 strong 引用到 teardown；teardown 里释放资源。
+    teardown();
+}
+
+void MQH2ClientImpl::shutdown() {
+    if (shuttingDown) { return; }
+    shuttingDown = true;
+    dead.store(true);
+    NSError *canceled = MASQUEError(MASQUEErrorCanceled, @"连接已取消");
+    if (stream) {
+        stream->deliverFailure(canceled);
+        stream->openCompletion = nil;
+    }
+    teardown();
+}
+
+void MQH2ClientImpl::teardown() {
+    if (pingTimer) {
+        dispatch_source_cancel(pingTimer);
+        pingTimer = nullptr;
+    }
+    if (readSource) {
+        dispatch_source_cancel(readSource);
+        readSource = nullptr;
+    }
+    cancelWriteSource();
+    if (session) {
+        nghttp2_session_del(session);
+        session = nullptr;
+    }
+    stream.reset();
+    sendQueue.clear();
+    out.clear();
+    outOffset = 0;
+    if (ssl) {
+        SSL_free(ssl);
+        ssl = nullptr;
+    }
+    if (sslCtx) {
+        SSL_CTX_free(sslCtx);
+        sslCtx = nullptr;
+    }
+    tlsMaterial.reset();
+    if (fd >= 0) {
+        close(fd);
+        fd = -1;
+    }
+}
+
+// ── ObjC 包装 ────────────────────────────────────────────────────────────
 // ── ObjC 包装 ─────────────────────────────────────────────────────────────
 
 
@@ -2619,6 +3610,17 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
                   privateKey:(nullable NSString *)privateKey
                    publicKey:(nullable NSString *)publicKey
               skipCertVerify:(BOOL)skipCertVerify {
+    return [self initWithHost:host port:port sni:sni privateKey:privateKey
+                   publicKey:publicKey skipCertVerify:skipCertVerify network:nil];
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify
+                     network:(nullable NSString *)network {
     self = [super init];
     if (self) {
         std::string sniValue = sni.UTF8String ?: "";
@@ -2626,9 +3628,18 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
             std::string hostValue = host.UTF8String ?: "";
             if (!mq_is_ip_literal(hostValue)) { sniValue = hostValue; }
         }
-        _impl = std::make_shared<MQClientImpl>(
-            host.UTF8String ?: "", port, sniValue,
-            privateKey.UTF8String ?: "", publicKey.UTF8String ?: "", skipCertVerify);
+        std::string networkValue = network.UTF8String ?: "";
+        if (networkValue == "h2") {
+            _impl = std::make_shared<MQH2ClientImpl>(
+                host.UTF8String ?: "", port, sniValue,
+                privateKey.UTF8String ?: "", publicKey.UTF8String ?: "",
+                skipCertVerify);
+        } else {
+            _impl = std::make_shared<MQClientImpl>(
+                host.UTF8String ?: "", port, sniValue,
+                privateKey.UTF8String ?: "", publicKey.UTF8String ?: "",
+                skipCertVerify);
+        }
     }
     return self;
 }
@@ -2712,13 +3723,7 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
         return;
     }
     dispatch_async(impl->queue, ^{
-        double milliseconds = 0;
-        if (impl->conn && impl->ready) {
-            ngtcp2_conn_info info = {};
-            ngtcp2_conn_get_conn_info2(impl->conn, &info);
-            milliseconds = (double)info.smoothed_rtt / 1000000.0;
-        }
-        completion(milliseconds);
+        impl->getRTTMilliseconds(completion);
     });
 }
 

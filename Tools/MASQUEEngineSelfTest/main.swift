@@ -2,6 +2,8 @@
 //
 // 用法：
 //   masque-engine-selftest <server> <port> <serverPubB64> <clientPrivB64> <uri>
+//                          [network]
+// network 传 "h2" 时验证 HTTP/2 CONNECT-IP 传输（默认 HTTP/3）。
 //
 // 用真实的 ne/Merged/MASQUEEngine.swift + EngineProtocol.swift 编译，验证：
 //   - prepare 的静态地址/路由
@@ -29,6 +31,7 @@ let port = Int(args[2]) ?? 0
 let serverPublicKey = args[3]
 let clientPrivateKey = args[4]
 let uri = args[5]
+let network = args.count > 6 ? args[6] : ""
 
 let config: [String: Any] = [
     "server": server,
@@ -37,6 +40,7 @@ let config: [String: Any] = [
     "public-key": serverPublicKey,
     "sni": "localhost",
     "uri": uri,
+    "network": network,
     "ip": "172.16.0.2/32",
     "mtu": 1280,
 ]
