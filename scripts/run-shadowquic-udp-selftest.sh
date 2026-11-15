@@ -122,12 +122,12 @@ done
 grep -q ready "$D/relay.out" || { echo "中继启动失败" >&2; cat "$D/relay.out" >&2; exit 1; }
 
 run_probe() {
-    local label="$1" keepalive="$2"
+    local label="$1" keepalive="$2" idle="${3:-3000}"
     local out="$D/$label.probe.log"
     echo "==> shadowquic ${label}（quic=$RELAY_PORT udp=$UDP_ECHO_PORT tcp=${TCP_ECHO_PORT}）"
     SQ_PORT="$RELAY_PORT" SQ_UDP_TARGET_PORT="$UDP_ECHO_PORT" \
     SQ_TCP_TARGET_PORT="$TCP_ECHO_PORT" SQ_USER=alice SQ_PASS=s3cret \
-    SQ_KEEP_ALIVE_MS="$keepalive" SQ_IDLE_MS=3000 "$D/probe" | tee "$out"
+    SQ_KEEP_ALIVE_MS="$keepalive" SQ_IDLE_MS="$idle" "$D/probe" | tee "$out"
     if ! grep -q "UDPSTREAM" "$D/server.log"; then
         echo "FAIL 服务端没有收到 UDP 关联流" >&2
         tail -20 "$D/server.log" >&2
@@ -158,5 +158,45 @@ if [ "$ON_COUNT" -lt 3 ]; then
     echo "FAIL keep-alive=500ms 时 3s 内应至少 3 个包（实际 ${ON_COUNT}）" >&2
     exit 1
 fi
+
+# Brutal：up=8 Mbps（1,000,000 B/s），持续 32 × 8192B，用本机 UDP 中继
+# 的收发日志核对实际 pacing 吞吐，而不是只看客户端自报。
+echo "==> shadowquic Brutal UDP 吞吐（up=8 Mbps）"
+SQ_UP="8 Mbps" SQ_DOWN="64 Mbps" SQ_BULK_COUNT=32 \
+    run_probe "brutal-8mbps" "0" "0"
+BULK_LOG="$D/brutal-8mbps.probe.log"
+if ! grep -q "cc=brutal" "$BULK_LOG"; then
+    echo "FAIL Brutal UDP 连接没有使用 cc=brutal" >&2
+    cat "$BULK_LOG" >&2
+    exit 1
+fi
+if ! grep -q "pacing_rate=1000000" "$BULK_LOG"; then
+    echo "FAIL Brutal pacing_rate 不是 1000000 B/s（8 Mbps）" >&2
+    grep UDPSTATS "$BULK_LOG" >&2
+    exit 1
+fi
+BULK_BEGIN=$(awk '/BULK_BEGIN/{print $2}' "$BULK_LOG")
+BULK_END=$(awk '/BULK_END/{print $2}' "$BULK_LOG")
+python3 - "$RELAY_LOG" "$BULK_BEGIN" "$BULK_END" <<'PY'
+import sys
+path, begin, end = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+total = 0
+for line in open(path):
+    parts = line.split()
+    if len(parts) != 3:
+        continue
+    timestamp, side, length = float(parts[0]), parts[1], int(parts[2])
+    if side == "client" and begin <= timestamp <= end:
+        total += length
+seconds = end - begin
+rate = total / seconds if seconds > 0 else 0
+print("中继统计：窗口 %.3fs 客户端字节 %d，速率 %.3f MiB/s（目标 0.95 MiB/s）"
+      % (seconds, total, rate / (1024 * 1024)))
+if seconds < 0.2:
+    sys.exit("FAIL Brutal 窗口 %.3fs 太短，pacing 没有生效" % seconds)
+if not (0.70 <= rate / (1024 * 1024) <= 1.35):
+    sys.exit("FAIL 中继实测 %.3f MiB/s 偏离 8 Mbps 配置" % (rate / (1024 * 1024)))
+PY
+
 grep -E "CONN|STREAM|UDPMAP|UDPSTREAM" "$D/server.log" | head -8
-echo "PASS shadowquic UDP associate + keep-alive + TCP 回归"
+echo "PASS shadowquic UDP associate + keep-alive + Brutal + TCP 回归"

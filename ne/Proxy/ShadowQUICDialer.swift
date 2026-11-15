@@ -20,7 +20,28 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let password: String
     /// 空闲 keep-alive（PING）间隔，毫秒；0 关闭。
     private let keepAliveMillis: UInt64
+    /// Brutal 速率（字节/秒）。up 为 0 表示不启用 Brutal。
+    private let upBps: UInt64
+    private let downBps: UInt64
+    private let congestionControl: QUICCongestionControlKind
+    private let zeroRTT: Bool
     private let configError: String?
+
+    /// TLS session ticket 缓存：App Group 容器内落盘，进程重启后仍可 0-RTT。
+    /// 自检通过 `SDP_SHADOWQUIC_SESSION_DIR` 指定目录；容器不可用时退内存池。
+    private static let sessionCache: QUICSessionCache = {
+        let environment = ProcessInfo.processInfo.environment
+        if let raw = environment["SDP_SHADOWQUIC_SESSION_DIR"], !raw.isEmpty {
+            return QUICSessionCache(directory: URL(fileURLWithPath: raw,
+                                                   isDirectory: true))
+        }
+        if let base = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy") {
+            return QUICSessionCache(directory: base.appendingPathComponent(
+                "data/shadowquic-sessions", isDirectory: true))
+        }
+        return QUICSessionCache.shared
+    }()
 
     private let lock = NSLock()
     private var connection: ShadowQUICConnection?
@@ -42,6 +63,14 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let alpn = (config["alpn"] ?? "").trimmingCharacters(in: .whitespaces)
         let keepAlive = UInt64((config["keep-alive-interval"] ?? "")
             .trimmingCharacters(in: .whitespaces)) ?? 0
+        let zeroRTT = config.bool("zero-rtt")
+        let upRaw = (config["up"] ?? "").trimmingCharacters(in: .whitespaces)
+        let downRaw = (config["down"] ?? "").trimmingCharacters(in: .whitespaces)
+        let up = Self.bandwidth(upRaw)
+        let down = Self.bandwidth(downRaw)
+        let ccRaw = (config["congestion-controller"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let cc = QUICCongestionControlKind(rawValue: ccRaw)
 
         var error: String?
         if server.isEmpty {
@@ -50,6 +79,24 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = "shadowquic 需要 port"
         } else if username.isEmpty || password.isEmpty {
             error = "shadowquic 需要 username 与 password"
+        } else if !ccRaw.isEmpty && cc == nil {
+            error = "shadowquic 不支持 congestion-controller=\(ccRaw)"
+                + "（可选 newreno / brutal）"
+        } else if !upRaw.isEmpty && up == 0 {
+            error = "shadowquic up 速率无效: \(upRaw)"
+        } else if !downRaw.isEmpty && down == 0 {
+            error = "shadowquic down 速率无效: \(downRaw)"
+        } else if cc == .brutal || !upRaw.isEmpty || !downRaw.isEmpty {
+            if up == 0 || down == 0 {
+                error = "shadowquic 启用 brutal 需要 up 与 down（例如 \"20 Mbps\" / \"100 Mbps\"）"
+            } else if cc == .newReno {
+                error = "shadowquic congestion-controller=newreno 与 up/down 冲突"
+            }
+        }
+
+        var congestionControl = cc ?? .newReno
+        if (up > 0 && down > 0) || cc == .brutal {
+            congestionControl = .brutal
         }
 
         self.server = server
@@ -59,6 +106,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         self.username = username
         self.password = password
         self.keepAliveMillis = keepAlive
+        self.upBps = up
+        self.downBps = down
+        self.congestionControl = congestionControl
+        self.zeroRTT = zeroRTT
         self.configError = error
     }
 
@@ -70,12 +121,23 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
               port > 0,
               !(config["username"] ?? "").isEmpty,
               !(config["password"] ?? "").isEmpty else { return false }
-        // 未实现的选项明确交给 Go：不静默忽略用户配置。
+        // 0-RTT 的 JLS 提供者还没实现：先明确交给 Go（实现后移除这一条）。
         if config.bool("zero-rtt") { return false }
-        if let up = config["up"], !up.trimmingCharacters(in: .whitespaces).isEmpty { return false }
-        if let down = config["down"], !down.trimmingCharacters(in: .whitespaces).isEmpty { return false }
-        if let cc = config["congestion-controller"],
-           !cc.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        let upRaw = (config["up"] ?? "").trimmingCharacters(in: .whitespaces)
+        let downRaw = (config["down"] ?? "").trimmingCharacters(in: .whitespaces)
+        let ccRaw = (config["congestion-controller"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if !ccRaw.isEmpty && QUICCongestionControlKind(rawValue: ccRaw) == nil {
+            return false
+        }
+        if !upRaw.isEmpty || !downRaw.isEmpty {
+            let up = bandwidth(upRaw)
+            let down = bandwidth(downRaw)
+            guard up > 0, down > 0 else { return false }
+            if ccRaw == "newreno" { return false }
+        } else if ccRaw == "brutal" {
+            return false
+        }
         return true
     }
 
@@ -187,7 +249,11 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         if let connection, connection.reusable { return connection }
         let fresh = ShadowQUICConnection(host: server, port: port,
                                          sni: sni, alpn: alpn,
-                                         username: username, password: password)
+                                         username: username, password: password,
+                                         upBps: upBps, downBps: downBps,
+                                         congestionControl: congestionControl,
+                                         sessionCache: Self.sessionCache,
+                                         enableEarlyData: zeroRTT)
         if keepAliveMillis > 0 {
             fresh.setKeepAliveInterval(keepAliveMillis)
         }
@@ -199,6 +265,54 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         lock.lock()
         if connection === conn { connection = nil }
         lock.unlock()
+    }
+
+    /// 自检/诊断用：当前连接的 QUIC 统计；未建连时为 nil。
+    func statisticsSnapshot() -> QUICStats? {
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        return conn?.statisticsSnapshot()
+    }
+
+    /// 关闭缓存的连接（自检里用来模拟「换一条新连接」）。
+    func cancel() {
+        lock.lock()
+        let conn = connection
+        connection = nil
+        udpRegistry.removeAll()
+        lock.unlock()
+        conn?.cancel()
+    }
+
+    /// 与 hysteria2 的 `up`/`down` 相同的速率写法：
+    /// 纯数字按 Mbps，或 "100 Mbps" / "12.5 MB/s" / "1 Gbps"。
+    static func bandwidth(_ raw: String) -> UInt64 {
+        let text = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !text.isEmpty else { return 0 }
+        let fields = text.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            .map(String.init)
+        guard let first = fields.first, let value = Double(first), value > 0 else {
+            return 0
+        }
+        let unit = fields.count > 1 ? fields[1] : ""
+        let multiplier: Double
+        switch true {
+        case unit.isEmpty:                 multiplier = 125_000
+        case unit.hasPrefix("mb/s"):       multiplier = 1_000_000
+        case unit.hasPrefix("kb/s"):       multiplier = 1_000
+        case unit.hasPrefix("gb/s"):       multiplier = 1_000_000_000
+        case unit.hasPrefix("mbps"), unit.hasPrefix("mbit"):
+            multiplier = 125_000
+        case unit.hasPrefix("kbps"), unit.hasPrefix("kbit"):
+            multiplier = 125
+        case unit.hasPrefix("gbps"), unit.hasPrefix("gbit"):
+            multiplier = 125_000_000
+        case unit.hasPrefix("bps"), unit.hasPrefix("bit"):
+            multiplier = 1.0 / 8.0
+        default:                           multiplier = 125_000
+        }
+        return UInt64(value * multiplier)
     }
 }
 

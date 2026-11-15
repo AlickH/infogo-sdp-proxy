@@ -82,7 +82,39 @@ grep -q READY "$LOG" || { echo "服务端启动失败" >&2; cat "$LOG" >&2; exit
 echo "==> JLS + TCP 64KB"
 "$D/probe" 127.0.0.1 "$QUIC_PORT" alice s3cret 127.0.0.1 "$ECHO_PORT" 65536
 echo "==> JLS + TCP 1MB"
-"$D/probe" 127.0.0.1 "$QUIC_PORT" alice s3cret 127.0.0.1 "$ECHO_PORT" 1048576
+"$D/probe" 127.0.0.1 "$QUIC_PORT" alice s3cret 127.0.0.1 "$ECHO_PORT" 1048576 \
+    | tee "$D/newreno.log"
+
+echo "==> Brutal（up=20 Mbps / down=100 Mbps）"
+SQ_UP="20 Mbps" SQ_DOWN="100 Mbps" \
+    "$D/probe" 127.0.0.1 "$QUIC_PORT" alice s3cret 127.0.0.1 "$ECHO_PORT" 1048576 \
+    | tee "$D/brutal.log"
+if ! grep -q "cc=brutal" "$D/brutal.log"; then
+    echo "FAIL Brutal 连接没有使用 cc=brutal" >&2
+    cat "$D/brutal.log" >&2
+    exit 1
+fi
+PACING=$(sed -n 's/.*pacing_rate=\([0-9][0-9]*\).*/\1/p' "$D/brutal.log" | head -1)
+BRUTAL_ELAPSED=$(sed -n 's/.*elapsed=\([0-9][0-9.]*\).*/\1/p' "$D/brutal.log" | head -1)
+NEWRENO_ELAPSED=$(sed -n 's/.*elapsed=\([0-9][0-9.]*\).*/\1/p' "$D/newreno.log" | head -1)
+if [ "$PACING" != "2500000" ]; then
+    echo "FAIL brutal pacing_rate=$PACING，期望 2500000 B/s（20 Mbps）" >&2
+    exit 1
+fi
+python3 - "$BRUTAL_ELAPSED" "$NEWRENO_ELAPSED" <<'PY'
+import sys
+brutal, newreno = float(sys.argv[1]), float(sys.argv[2])
+rate = 1048576 / brutal
+print("Brutal 1MB elapsed=%.3fs 实测 %.2f MiB/s（pacing 目标 2.50 MB/s）；"
+      "NewReno 同载荷 %.3fs" % (brutal, rate / 1048576, newreno))
+# 允许握手/尾部 ACK 的固定开销，但必须明显被 20 Mbps pacing 限制住。
+if brutal < 0.35:
+    sys.exit("FAIL Brutal 1MB 用时 %.3fs，低于 20 Mbps 的理论下限（pacing 未生效）" % brutal)
+if brutal > 2.0:
+    sys.exit("FAIL Brutal 1MB 用时 %.3fs，pacing 速率明显低于配置" % brutal)
+if newreno >= brutal:
+    sys.exit("FAIL NewReno（%.3fs）没有快于 Brutal（%.3fs），配置未生效" % (newreno, brutal))
+PY
 
 if ! grep -q 'CONN jls=2 user="alice"' "$LOG"; then
     echo "FAIL 服务端没有把连接标记为 JLS 已认证" >&2

@@ -13,9 +13,22 @@ final class SwiftQUICStream: ProxyStream, @unchecked Sendable {
     private weak var connection: SwiftQUICConnection?
     private let state: QUICStreamState
 
+    /// 失败回调。连接可能在调用方挂上回调之前就已失败（0-RTT 早开流时
+    /// connect 先返回、握手随后失败），所以设置时补发一次已发生的失败。
     var onFailure: ((Error) -> Void)? {
         get { state.onFailure }
-        set { state.onFailure = newValue }
+        set {
+            guard let connection else {
+                state.onFailure = newValue
+                return
+            }
+            connection.queue.async {
+                self.state.onFailure = newValue
+                if let failure = self.state.failure {
+                    newValue?(failure)
+                }
+            }
+        }
     }
 
     init(connection: SwiftQUICConnection, state: QUICStreamState) {

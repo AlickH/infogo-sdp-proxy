@@ -20,6 +20,10 @@ struct ShadowQUICUDPTest {
             "username": user, "password": password,
         ]
         if !keepAlive.isEmpty { config["keep-alive-interval"] = keepAlive }
+        for (key, variable) in [("up", "SQ_UP"), ("down", "SQ_DOWN"),
+                                ("congestion-controller", "SQ_CC")] {
+            if let value = env[variable], !value.isEmpty { config[key] = value }
+        }
         guard ShadowQUICDialer.supports(config: config, maps: [:]) else {
             print("FAIL shadowquic supports() 拒绝了配置")
             exit(1)
@@ -82,6 +86,35 @@ struct ShadowQUICUDPTest {
                 print("FAIL shadowquic UDP 目标地址错误: \(reply.address)")
                 exit(1)
             }
+        }
+
+        // 可选：Brutal 吞吐窗口。同一关联上连续发固定大小载荷，脚本用
+        // BULK_BEGIN..BULK_END 之间的中继日志核对实际 pacing 速率。
+        let bulkCount = Int((env["SQ_BULK_COUNT"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+        if bulkCount > 0 {
+            let bulkPayload = Data(repeating: 0x6B, count: 8192)
+            let begin = Date().timeIntervalSince1970
+            print(String(format: "BULK_BEGIN %.6f count=%d bytes=%d",
+                         begin, bulkCount, bulkCount * bulkPayload.count))
+            for _ in 0..<bulkCount {
+                if let error = transport.send(bulkPayload, host: "127.0.0.1", port: udpPort) {
+                    print("FAIL shadowquic 批量 UDP 发送失败: \(error)")
+                    exit(1)
+                }
+            }
+            for _ in 0..<bulkCount {
+                guard let reply = transport.receive(), reply.payload == bulkPayload else {
+                    print("FAIL shadowquic 批量 UDP 回显失败/不一致")
+                    exit(1)
+                }
+            }
+            let end = Date().timeIntervalSince1970
+            print(String(format: "BULK_END %.6f", end))
+            let stats = dialer.statisticsSnapshot()
+            print(String(format: "UDPSTATS cc=%@ pacing_rate=%.0f bytes=%d seconds=%.3f",
+                         stats?.congestionControl ?? "?",
+                         stats?.pacingRate ?? 0,
+                         bulkCount * bulkPayload.count, end - begin))
         }
         transport.close()
         print("PASS shadowquic UDP 32/1200/8192B 回显一致（CommandAssociateStream）")

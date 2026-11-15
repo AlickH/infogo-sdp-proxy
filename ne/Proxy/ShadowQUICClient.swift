@@ -22,26 +22,47 @@ final class ShadowQUICConnection: @unchecked Sendable {
     }
     private var pending: [PendingOpen] = []
     private var peerStreamHandler: ((SwiftQUICStream) -> Void)?
+    /// 已有可用于 0-RTT 的缓存会话：握手完成前也立即开流，数据走 early data。
+    private let earlyDataEligible: Bool
 
     init(host: String, port: UInt16, sni: String?, alpn: String?,
-         username: String, password: String) {
+         username: String, password: String,
+         upBps: UInt64 = 0, downBps: UInt64 = 0,
+         congestionControl: QUICCongestionControlKind = .newReno,
+         sessionCache: QUICSessionCache? = nil,
+         enableEarlyData: Bool = false) {
         let protocols = (alpn ?? "").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         let serverName = Self.serverName(sni: sni, host: host)
         let usernameValue = username
         let passwordValue = password
+        let serverALPN = protocols.isEmpty ? ["h3"] : protocols
 
-        var configuration = SwiftQUICConnection.Configuration(
-            alpn: protocols.isEmpty ? ["h3"] : protocols)
+        var configuration = SwiftQUICConnection.Configuration(alpn: serverALPN)
         configuration.serverName = serverName
         configuration.handshakeTimeout = 15
         configuration.idleTimeout = 60
+        if congestionControl == .brutal {
+            configuration.congestionControl = .brutal
+            // 配置用字节/秒，SwiftQUIC 内部用 bit/s。
+            configuration.brutalTXRate = upBps * 8
+            configuration.brutalRXRate = downBps * 8
+        }
+        if enableEarlyData, let sessionCache {
+            configuration.sessionCache = sessionCache
+            configuration.enableEarlyData = true
+        }
         configuration.handshakeProvider = { parameters in
             try QUICJLSHandshakeProvider(parameters: parameters,
                                          username: usernameValue,
                                          password: passwordValue)
         }
+
+        // 缓存键必须与 SwiftQUICConnection.prepareSessionResumption 完全一致。
+        earlyDataEligible = enableEarlyData && sessionCache?.entry(
+            host: host, port: port, alpn: serverALPN.first ?? "",
+            serverName: serverName) != nil
 
         connection = SwiftQUICConnection(host: host, port: port,
                                          configuration: configuration)
@@ -115,6 +136,11 @@ final class ShadowQUICConnection: @unchecked Sendable {
         connection.setKeepAliveInterval(Double(milliseconds) / 1000)
     }
 
+    /// 自检/诊断用：QUIC 连接统计（cc、pacing_rate、0-RTT 计数等）。
+    func statisticsSnapshot() -> QUICStats {
+        connection.statistics()
+    }
+
     /// 是否还能开新流（握手完成、连接未失效）。
     var usable: Bool {
         lock.lock()
@@ -168,7 +194,9 @@ final class ShadowQUICConnection: @unchecked Sendable {
                 open.completion(nil, failure)
                 return
             }
-            if self.ready {
+            if self.ready || self.earlyDataEligible {
+                // 有缓存会话时不排队：立即开流，请求头与数据在 0-RTT
+                // 密钥就绪后就能发出；服务端拒绝时 SwiftQUIC 会按 1-RTT 重发。
                 self.lock.unlock()
                 self.start(open)
             } else {
