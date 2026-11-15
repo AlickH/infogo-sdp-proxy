@@ -28,10 +28,10 @@
 
 - [x] tuic：UDP associate — 验证：sing-box 1.13.0 TUIC 服务端（alpn h3）+ 本机 UDP echo 回显 PASS（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）；实现 8c3f637，自检/文档 7c3d6ad
 - [ ] tuic：独立 SNI — 未完成：Network.framework 的 QUIC（macOS 26 新 API）没有设置 TLS server name 的入口，SNI 只能取连接 endpoint 的 host；`securityProtocolOptions` 只在旧的 `NWProtocolQUIC` 上暴露，而那条 API 又不支持多流。要做只能把 TUIC 整体搬到 ngtcp2（ShadowQuic/Hysteria 那套 C 层目前没有 datagram 支持），不是 1–2 天的量。
-- [x] trojan：h2 / quic 等 `network` 变体 — 验证：sing-box 1.13.0 trojan inbound（transport=http / quic）+ 本机 TCP echo，tcp/ws/grpc/h2/quic 五种 network 均 64KB 回显一致（`scripts/run-trojan-transport-selftest.sh`，2026-11-15）；提交 7ab38e4
-- [x] ss/ss2022：ChaCha 多用户 — 验证：按 SIP022/023 自写参考服务端（身份头 AES-256-ECB + ChaCha20-Poly1305 会话），chacha/aes-128/aes-256 三种方式各带 2 层身份头、96KB 回显一致（`scripts/run-ss2022-multiuser-selftest.sh`，2026-11-15）；提交 ff57a70
-- [x] snell：UDP-over-TCP（CommandUDP） — 验证：open-snell（v3）与 opensnell（v4/v5）真实服务端 + 本机 UDP echo，32/1200/8192B 回显一致（`scripts/run-snell-udp-selftest.sh`，2026-11-15）；提交 a5b26dc
-- [x] snell：v1–3 http/tls obfs — 验证：open-snell 服务端（obfs=http / tls）+ 本机 TCP echo，v1/v2/v3 × http/tls 各 64B 与 1MB 回显一致，plain 与 v4/v5/v6 回归通过（`scripts/run-snell-native-selftest.sh`，2026-11-15）；提交 7647d11
+- [x] trojan：h2 / quic 等 `network` 变体 — 验证：sing-box 1.13.0 trojan inbound（transport=http / quic）+ 本机 TCP echo，tcp/ws/grpc/h2/quic 五种 network 均 64KB 回显一致（`scripts/run-trojan-transport-selftest.sh`，2026-11-15）；提交 dd0e348
+- [x] ss/ss2022：ChaCha 多用户 — 验证：按 SIP022/023 自写参考服务端（身份头 AES-256-ECB + ChaCha20-Poly1305 会话），chacha/aes-128/aes-256 三种方式各带 2 层身份头、96KB 回显一致（`scripts/run-ss2022-multiuser-selftest.sh`，2026-11-15）；提交 ea92234
+- [x] snell：UDP-over-TCP（CommandUDP） — 验证：open-snell（v3）与 opensnell（v4/v5）真实服务端 + 本机 UDP echo，32/1200/8192B 回显一致（`scripts/run-snell-udp-selftest.sh`，2026-11-15）；提交 b03ad6f
+- [x] snell：v1–3 http/tls obfs — 验证：open-snell 服务端（obfs=http / tls）+ 本机 TCP echo，v1/v2/v3 × http/tls 各 64B 与 1MB 回显一致，plain 与 v4/v5/v6 回归通过（`scripts/run-snell-native-selftest.sh`，2026-11-15）；提交 ab52ae4
 - [ ] sudoku：HTTP 隧道模式（stream/poll/ws）
 - [ ] sudoku：multiplex
 - [ ] sudoku：64 字节拆分私钥（edwards25519 标量乘）
