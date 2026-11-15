@@ -26,9 +26,13 @@ import Network
 /// （AES-128-CFB，key/IV = MD5(requestKey/requestNonce)），之后才是数据，
 /// 且数据密钥也改用 MD5 派生（AEAD 版是 SHA256 前 16 字节）。
 ///
+/// 传输层：`network: tcp/ws/grpc` 复用 TransportLayer（ws 取 `ws-opts.path` /
+/// `ws-path`，grpc 取 `grpc-opts.grpc-service-name` / `grpc-service-name`，
+/// grpc 的 ALPN 固定 h2）。`v2ray-http-upgrade` 与 early data 没有实现，
+/// `supports()` 明确拒绝——节点继续走 Go，不静默忽略。
+///
 /// 未实现：`aes-128-cfb` 旧数据加密（legacy chunk + FNV 校验）、
-/// chunk masking / global padding / authenticated length 这些可选混淆项、
-/// `network: ws/grpc` 的细节。不支持的在 `supports()` 里拒绝，节点继续走 Go。
+/// chunk masking / global padding / authenticated length 这些可选混淆项。
 final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vmess"] }
 
@@ -38,7 +42,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
             return false
         }
-        guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
+        // ws/grpc 的 path / service 由 TransportLayer 处理；不支持的变体
+        // （v2ray-http-upgrade、early data）继续走 Go，不静默忽略。
+        if config.bool("v2ray-http-upgrade") { return false }
+        guard (config["max-early-data"] ?? "").isEmpty else { return false }
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId >= 0, alterId <= 65535 else { return false }
         guard Self.security(named: config["cipher"] ?? "auto") != nil else { return false }
