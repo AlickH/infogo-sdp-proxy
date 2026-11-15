@@ -1,0 +1,82 @@
+# 原生协议补齐 Checklist
+
+说明：每完成一项把 `- [ ]` 改成 `- [x]`，并在行尾注明验证方式与提交号。
+
+## 已完成（基线）
+
+- [x] socks5 / socks5-tls
+- [x] http / https
+- [x] trojan（tcp/ws/grpc）
+- [x] anytls
+- [x] ss（经典 AEAD）/ ss2022（单用户 + EIH）
+- [x] ssr（origin + plain + aes-cfb）
+- [x] vless（tcp/tls/ws/grpc + REALITY + vision）
+- [x] vmess（AEAD，alterId=0）
+- [x] tuic（TCP）
+- [x] hysteria2（TCP/UDP、salamander/gecko、端口跳跃）
+- [x] hysteria v1（TCP/UDP）
+- [x] snell（v1–5 plain、v6 unshaped）
+- [x] sudoku（obfs/KIP/pure 下行）
+- [x] mieru（TCP）
+- [x] shadowquic（QUIC+JLS，TCP）
+- [x] masque（H3 CONNECT / CONNECT-UDP / CONNECT-IP）
+- [x] openvpn（控制/数据通道、GCM/ChaCha/CBC、rekey、keepalive）
+- [x] ssh（libssh2）
+- [x] sdp
+
+## 低难度（1–2 天/项）
+
+- [ ] tuic：UDP associate
+- [ ] tuic：独立 SNI
+- [ ] trojan：h2 / quic 等 `network` 变体
+- [ ] ss/ss2022：ChaCha 多用户
+- [ ] snell：UDP-over-TCP（CommandUDP）
+- [ ] snell：v1–3 http/tls obfs
+- [ ] sudoku：HTTP 隧道模式（stream/poll/ws）
+- [ ] sudoku：multiplex
+- [ ] sudoku：64 字节拆分私钥（edwards25519 标量乘）
+- [ ] mieru：UDP
+- [ ] mieru：low-entropy
+- [ ] mieru：traffic-pattern 发送侧
+- [ ] shadowquic：UDP
+- [ ] shadowquic：keep-alive
+- [ ] shadowquic：0-RTT
+- [ ] masque：h2 的 CONNECT-UDP
+- [ ] masque：IPv6 路由安装
+
+## 中难度（3–7 天/项）
+
+- [ ] ssr：auth_sha1_v4
+- [ ] ssr：auth_aes128_md5 / auth_aes128_sha1
+- [ ] ssr：tls1.2_ticket_auth
+- [ ] ssr：http_simple / http_post / random_head
+- [ ] vmess：alterId>0
+- [ ] vmess：ws/grpc 细节对齐
+- [ ] hysteria2：发送侧 Brutal
+- [ ] hysteria v1：XPlus / wechat / faketcp / 端口跳跃
+- [ ] vless：mux / XUDP
+- [ ] vless：REALITY 的 ws/grpc
+- [ ] openvpn：comp-lzo
+- [ ] openvpn：IPv6
+
+## 高难度（架构级）
+
+- [ ] openvpn：TLS 1.3（控制通道 TLS 换 BoringSSL + 自定义 BIO）
+- [ ] vless REALITY：ws/grpc 与 REALITY 组合
+- [ ] shadowquic：Brutal 自定义拥塞控制
+
+## 明确不做（客户端不需要）
+
+- [ ] EasyTier RPC portal
+- [ ] EasyTier relay 服务器（只做使用方）
+- [ ] EasyTier 子网代理服务器（只做使用方）
+- [ ] EasyTier 端口转发
+- [ ] EasyTier ACL 管理端
+- [ ] EasyTier 多网络实例（用多个 `type: easytier` 节点替代）
+
+## 验证约定
+
+- 协议 E2E：优先用本机真实服务端（sing-box / mihomo / 官方实现 / 自写参考服务端）
+- 逐字节向量：加密/密钥派生/帧格式先与参考实现对齐，再跑 E2E
+- 不启动 VPN/隧道；只在本机 127.0.0.1 或独立测试 worktree 验证
+- 每项完成必须构建通过（`xcodebuild ... CONFIGURATION_BUILD_DIR="$PWD/build/<item>"`）
