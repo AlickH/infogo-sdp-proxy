@@ -249,6 +249,10 @@ enum ETPacketType: UInt8 {
     case pong = 5
     case rpcRequest = 8
     case rpcResponse = 9
+    /// KCP 代理：源节点 → 目的节点的 KCP 段（官方 `KcpSrc=11`）。
+    case kcpSrc = 11
+    /// KCP 代理：目的节点 → 源节点的 KCP 段（官方 `KcpDst=12`）。
+    case kcpDst = 12
     /// secure mode（Noise_XX）握手包，不参与网络级/session 加密。
     case noiseHandshake1 = 13
     case noiseHandshake2 = 14
@@ -574,6 +578,30 @@ enum ETProto {
         }
     }
 
+    /// 官方 `common.PeerFeatureFlag`（只实现 KCP 相关字段；其余保持 false）。
+    ///
+    /// 源节点在截获 TCP SYN 前查目的 peer 的 `kcp_input`，以及下一跳的
+    /// `no_relay_kcp`；任一不支持就走普通 TCP（回退路径）。
+    struct PeerFeatureFlag: Equatable {
+        var kcpInput = false
+        var noRelayKCP = false
+
+        func encode() -> Data {
+            var writer = PBWriter()
+            if kcpInput { writer.field(3, varint: 1) }
+            if noRelayKCP { writer.field(4, varint: 1) }
+            return writer.data
+        }
+
+        static func decode(_ data: Data) -> PeerFeatureFlag {
+            var flag = PeerFeatureFlag()
+            guard let fields = try? PBReader.parse(data) else { return flag }
+            flag.kcpInput = (PBReader.varint(fields, 3) ?? 0) != 0
+            flag.noRelayKCP = (PBReader.varint(fields, 4) ?? 0) != 0
+            return flag
+        }
+    }
+
     struct RoutePeerInfo {
         var peerID: UInt32
         var instanceID: UUIDParts
@@ -584,7 +612,7 @@ enum ETProto {
         var udpNATType: UInt32
         var version: UInt32
         var easytierVersion: String
-        var featureFlag: UInt32
+        var featureFlag: PeerFeatureFlag
         var peerRouteID: UInt64
         var networkLength: UInt32
         /// secure mode 的 Noise 静态公钥（官方 `RoutePeerInfo.noise_static_pubkey`，
@@ -611,8 +639,8 @@ enum ETProto {
             writer.field(9, varint: UInt64(version))
             writer.field(10, string: easytierVersion)
             writer.message(11) { flag in
-                // 全 false：不支持 conn-list sync / KCP / QUIC。
-                _ = flag
+                if self.featureFlag.kcpInput { flag.field(3, varint: 1) }
+                if self.featureFlag.noRelayKCP { flag.field(4, varint: 1) }
             }
             writer.field(12, varint: peerRouteID)
             writer.field(13, varint: UInt64(networkLength))
@@ -638,9 +666,9 @@ enum ETProto {
             let udpNAT = UInt32(truncatingIfNeeded: PBReader.varint(fields, 7) ?? 0)
             let version = UInt32(truncatingIfNeeded: PBReader.varint(fields, 9) ?? 0)
             let agentVersion = PBReader.string(fields, 10) ?? ""
-            var featureFlag: UInt32 = 0
-            if let raw = PBReader.bytes(fields, 11), let inner = try? PBReader.parse(raw) {
-                featureFlag = UInt32(truncatingIfNeeded: PBReader.varint(inner, 1) ?? 0)
+            var featureFlag = PeerFeatureFlag()
+            if let raw = PBReader.bytes(fields, 11) {
+                featureFlag = PeerFeatureFlag.decode(raw)
             }
             let routeID = PBReader.varint(fields, 12) ?? 0
             let networkLength = UInt32(truncatingIfNeeded: PBReader.varint(fields, 13) ?? 24)

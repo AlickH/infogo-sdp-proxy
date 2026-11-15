@@ -40,6 +40,10 @@ final class ETWireEngine: @unchecked Sendable {
         var lastSeen: Date
         /// secure mode 的对端 Noise 静态公钥（relay handshake 用）。
         var noiseStaticPublicKey: Data = Data()
+        /// 官方 `PeerFeatureFlag.kcp_input`：对端是否接受 KCP 代理输入。
+        var kcpInput = false
+        /// 官方 `PeerFeatureFlag.no_relay_kcp`：对端是否禁止转发别人的 KCP。
+        var noRelayKCP = false
     }
 
     // MARK: - 公开状态
@@ -116,6 +120,8 @@ final class ETWireEngine: @unchecked Sendable {
     private(set) var peerCenter: ETPeerCenter?
     /// secure mode 的 relay 数据面（端到端 session / Noise_IK）。
     let relayPeerMap = ETRelayPeerMap()
+    /// KCP 代理（`--enable-kcp-proxy` / `--disable-kcp-input`）。
+    private var kcpProxy: ETKCPProxy?
 
     private struct P2PState {
         var nextAttempt = Date()
@@ -186,6 +192,7 @@ final class ETWireEngine: @unchecked Sendable {
         seedSelfRoute()
         relayPeerMap.reset()
         status = .running
+        startKCPProxy(configuration)
         startListeners(configuration.listeners)
         holePunchServer = ETUDPHolePunchServer(engine: self)
         peerCenter = ETPeerCenter(engine: self)
@@ -213,6 +220,8 @@ final class ETWireEngine: @unchecked Sendable {
     /// 同步收尾，避免在 async 上下文里直接用 NSLock（Swift 6 会报错）。
     private func stopInternal() -> ([ETPeerLink], [ETTCPSocket], [ETUDPListener]) {
         status = .stopped
+        kcpProxy?.stop()
+        kcpProxy = nil
         tickTimer?.cancel()
         tickTimer = nil
         dialTimer?.cancel()
@@ -378,6 +387,9 @@ final class ETWireEngine: @unchecked Sendable {
             // 目前只支持 IPv4；IPv6 路由/对端管理尚未实现。
             return
         }
+        // KCP 代理：发往对端虚拟 IP 的 TCP SYN 先由代理终结（能力协商
+        // 不通过时返回 false，继续走普通 TCP）。
+        if kcpProxy?.handleOutboundIPPacket(data) == true { return }
         let destination = Self.ipv4String(data.etReadUInt32BE(at: 16))
         guard let destinationPeer = routePeerID(forIPv4: destination),
               destinationPeer != localPeerID else {
@@ -754,7 +766,9 @@ final class ETWireEngine: @unchecked Sendable {
                 agentVersion: info.easytierVersion,
                 udpNATType: info.udpNATType,
                 lastSeen: Date(),
-                noiseStaticPublicKey: info.noiseStaticPublicKey
+                noiseStaticPublicKey: info.noiseStaticPublicKey,
+                kcpInput: info.featureFlag.kcpInput,
+                noRelayKCP: info.featureFlag.noRelayKCP
             )
             if existing != route {
                 routes[info.peerID] = route
@@ -796,7 +810,9 @@ final class ETWireEngine: @unchecked Sendable {
             agentVersion: "2.6.4-wire",
             udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
             lastSeen: Date(),
-            noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data()
+            noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data(),
+            kcpInput: !(configuration?.disableKCPInput ?? false),
+            noRelayKCP: configuration?.disableRelayKCP ?? false
         )
         stateLock.lock()
         routes[localPeerID] = selfInfo
@@ -814,7 +830,10 @@ final class ETWireEngine: @unchecked Sendable {
             udpNATType: UInt32(natInfo?.type.rawValue ?? 0),
             version: selfRouteVersion,
             easytierVersion: "2.6.4-wire",
-            featureFlag: 0,
+            featureFlag: ETProto.PeerFeatureFlag(
+                kcpInput: !(configuration?.disableKCPInput ?? false),
+                noRelayKCP: configuration?.disableRelayKCP ?? false
+            ),
             peerRouteID: peerRouteID,
             networkLength: UInt32(virtualIPv4NetworkLength),
             noiseStaticPublicKey: secureModeEnabled ? secureKeyPair.publicKeyData : Data()
@@ -858,7 +877,10 @@ final class ETWireEngine: @unchecked Sendable {
                 udpNATType: peer.udpNATType,
                 version: peer.version,
                 easytierVersion: peer.agentVersion,
-                featureFlag: 0,
+                featureFlag: ETProto.PeerFeatureFlag(
+                    kcpInput: peer.kcpInput,
+                    noRelayKCP: peer.noRelayKCP
+                ),
                 peerRouteID: peer.peerRouteID,
                 networkLength: UInt32(peer.networkLength),
                 noiseStaticPublicKey: peer.noiseStaticPublicKey
@@ -1020,6 +1042,26 @@ final class ETWireEngine: @unchecked Sendable {
 
     // MARK: - 数据面
 
+    /// KcpSrc(11) / KcpDst(12) 包：目的 peer 是自己就交给 KCP 代理，否则
+    /// 按官方行为继续转发（legacy 每跳重新加密；secure mode 在链路层已原样
+    /// 转发，不会走到这里）。
+    func receiveKCPPacket(
+        type: UInt8,
+        from peerID: UInt32,
+        to destinationPeerID: UInt32,
+        payload: Data
+    ) {
+        if destinationPeerID != localPeerID {
+            sendEncryptedPayload(type: type, to: destinationPeerID, payload: payload)
+            return
+        }
+        guard let kcpProxy else {
+            log("收到 KCP 代理包但未开启 KCP，type=\(type) from=\(peerID)")
+            return
+        }
+        kcpProxy.handlePeerKCPPacket(type: type, payload: payload)
+    }
+
     func receiveDataPacket(from peerID: UInt32, to destinationPeerID: UInt32, payload: Data) {
         guard payload.count >= 20, (payload[payload.startIndex] >> 4) == 4 else { return }
         let destination = Self.ipv4String(payload.etReadUInt32BE(at: 16))
@@ -1040,6 +1082,65 @@ final class ETWireEngine: @unchecked Sendable {
         } catch {
             log("转发失败：\(error.localizedDescription)")
         }
+    }
+
+    // MARK: - KCP 代理
+
+    private func startKCPProxy(_ configuration: MeshEngineConfiguration) {
+        let enableSource = configuration.enableKCPProxy
+        let enableDestination = !configuration.disableKCPInput
+        guard enableSource || enableDestination else { return }
+        let proxy = ETKCPProxy(
+            localPeerID: localPeerID,
+            localVirtualIPv4: localIPv4,
+            enableSource: enableSource,
+            enableDestination: enableDestination,
+            log: { [weak self] message in self?.log(message) }
+        )
+        proxy.deliverLocal = { [weak self] data in
+            guard let self else { return }
+            self.outboundContinuation.yield(
+                PacketTunnelPacket(data: data, protocolFamily: AF_INET)
+            )
+            self.outboundHandler?(data)
+        }
+        proxy.sendKCPPacket = { [weak self] type, peerID, payload in
+            self?.sendEncryptedPayload(type: type, to: peerID, payload: payload)
+        }
+        proxy.routePeer = { [weak self] ip in
+            self?.routePeerID(forIPv4: Self.ipv4String(ip))
+        }
+        proxy.allowsKCPTo = { [weak self] peerID in
+            self?.allowsKCPTo(peerID: peerID) ?? false
+        }
+        proxy.start()
+        kcpProxy = proxy
+        log(
+            "KCP 代理启动 source=\(enableSource) destination=\(enableDestination) "
+                + "disableInput=\(configuration.disableKCPInput) "
+                + "disableRelay=\(configuration.disableRelayKCP)"
+        )
+    }
+
+    /// 官方 `check_allow_kcp_to_dst`：目的 peer 声明 `kcp_input`，且下一跳
+    /// 没声明 `no_relay_kcp`（直连不需要检查中继）。
+    func allowsKCPTo(peerID: UInt32) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let destination = routes[peerID], destination.kcpInput else { return false }
+        if links[peerID] != nil { return true }
+        guard let nextHop = nextHopPeerIDLocked(for: peerID) else { return false }
+        if nextHop == peerID { return true }
+        return !(routes[nextHop]?.noRelayKCP ?? false)
+    }
+
+    /// 已持 stateLock 时使用的 nextHop 查找。
+    private func nextHopPeerIDLocked(for peerID: UInt32) -> UInt32? {
+        if links[peerID] != nil { return peerID }
+        for (linkID, peers) in announcedPeers where links[linkID] != nil {
+            if peers.contains(peerID) { return linkID }
+        }
+        return links.keys.min()
     }
 
     // MARK: - 监听与拨号

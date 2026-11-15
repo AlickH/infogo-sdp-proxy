@@ -296,6 +296,14 @@ final class ETPeerLink: @unchecked Sendable {
         case ETPacketType.data.rawValue:
             guard let payload = decodeInbound(packet, engine: engine) else { return }
             engine.receiveDataPacket(from: packet.header.from, to: packet.header.to, payload: payload)
+        case ETPacketType.kcpSrc.rawValue, ETPacketType.kcpDst.rawValue:
+            guard let payload = decodeInbound(packet, engine: engine) else { return }
+            engine.receiveKCPPacket(
+                type: packet.header.type,
+                from: packet.header.from,
+                to: packet.header.to,
+                payload: payload
+            )
         case ETPacketType.rpcRequest.rawValue:
             guard let payload = decodeInbound(packet, engine: engine) else { return }
             handleRPCRequest(payload)

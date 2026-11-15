@@ -40,6 +40,13 @@ struct MeshEngineConfiguration: Equatable {
     var secureMode: Bool
     /// 固定 secure mode 的 X25519 私钥（base64）；空 = 每次启动随机生成。
     var secureModePrivateKey: String?
+    /// 官方 `--enable-kcp-proxy`：把虚拟网内发往对端虚拟 IP 的 TCP 流
+    /// 终结成本地 TCP，经 KCP 会话传输（对端不支持时回退普通 TCP）。
+    var enableKCPProxy: Bool
+    /// 官方 `--disable-kcp-input`：不接受其他节点经 KCP 代理发来的 TCP 流。
+    var disableKCPInput: Bool
+    /// 官方 `--disable-relay-kcp`：不替其它节点转发 KCP 段。
+    var disableRelayKCP: Bool
 
     init(
         networkName: String,
@@ -61,7 +68,10 @@ struct MeshEngineConfiguration: Equatable {
         magicDNSZone: String = "et.net",
         stunServers: [String] = [],
         secureMode: Bool = false,
-        secureModePrivateKey: String? = nil
+        secureModePrivateKey: String? = nil,
+        enableKCPProxy: Bool = false,
+        disableKCPInput: Bool = false,
+        disableRelayKCP: Bool = false
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -83,6 +93,9 @@ struct MeshEngineConfiguration: Equatable {
         self.stunServers = stunServers
         self.secureMode = secureMode
         self.secureModePrivateKey = secureModePrivateKey
+        self.enableKCPProxy = enableKCPProxy
+        self.disableKCPInput = disableKCPInput
+        self.disableRelayKCP = disableRelayKCP
     }
 
     func validate() throws {
