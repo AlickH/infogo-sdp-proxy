@@ -55,6 +55,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/ProxyStream.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift \
     ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICDatagram.swift \
     ne/Proxy/SwiftQUIC/QUICPacket.swift \
     ne/Proxy/SwiftQUIC/QUICFrames.swift \
     ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
@@ -112,6 +113,7 @@ rm -f "$QLOG"
 echo "==> 连接 127.0.0.1:$TEST_PORT"
 QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$TEST_PORT" \
 QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+QUIC_TEST_DATAGRAM="${DATAGRAM:-1}" \
 QUIC_QLOG="$QLOG" \
     "$D/probe"
 

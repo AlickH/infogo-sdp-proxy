@@ -17,11 +17,30 @@ import signal
 import sys
 
 from aioquic.asyncio import serve
+from aioquic.asyncio.protocol import QuicConnectionProtocol
+from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.logger import QuicLogger
 
 
 VERBOSE = False
+
+
+class EchoProtocol(QuicConnectionProtocol):
+    """在 aioquic 默认协议上加 DATAGRAM 回显。
+
+    RFC 9221 的 DATAGRAM 与流互不影响：服务端把收到的每个 DATAGRAM 原样
+    发回，同时保留 stream_handler 的流回显。
+    """
+
+    def quic_event_received(self, event) -> None:
+        if isinstance(event, events.DatagramFrameReceived):
+            if VERBOSE:
+                print(f"echo datagram {len(event.data)}", file=sys.stderr, flush=True)
+            self._quic.send_datagram_frame(event.data)
+            self.transmit()
+            return
+        super().quic_event_received(event)
 
 
 async def echo_stream(reader: asyncio.StreamReader,
@@ -84,6 +103,7 @@ async def main() -> int:
         args.port,
         configuration=configuration,
         retry=args.retry,
+        create_protocol=EchoProtocol,
         stream_handler=stream_handler,
     )
     print("READY", flush=True)

@@ -81,6 +81,9 @@ struct QUICStats {
     var peerMaxStreamsBidi: UInt64 = 0
     var negotiatedALPN = ""
     var cipherSuite: UInt16 = 0
+    var datagramsSent = 0
+    var datagramsReceived = 0
+    var datagramsDropped = 0
 }
 
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
@@ -187,6 +190,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
 
+    // DATAGRAM（RFC 9221）：不重传、不参与流控。
+    private var pendingDatagrams: [[UInt8]] = []
+    private var datagramStates: [QUICDatagramState] = []
+    /// 对端 transport parameter 里的 max_datagram_frame_size；0 表示不支持。
+    private var peerMaxDatagramFrameSize: UInt64 = 0
+
     // 生命周期
     private var idleDeadline = Double.infinity
     private var timer: DispatchSourceTimer?
@@ -238,6 +247,30 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.qlog?.event("transport:stream_created", ["stream_id": id])
             return SwiftQUICStream(connection: self, state: stream)
         }
+    }
+
+    /// 打开一个 RFC 9221 DATAGRAM 端点。DATAGRAM 与流互不影响。
+    func openDatagramTransport() -> SwiftQUICDatagramTransport {
+        syncOnQueue {
+            let state = QUICDatagramState()
+            self.datagramStates.append(state)
+            self.qlog?.event("transport:datagram_endpoint_opened", [:])
+            return SwiftQUICDatagramTransport(connection: self, state: state)
+        }
+    }
+
+    /// 单个 DATAGRAM 载荷上限：同时受本端 UDP 数据报大小与对端
+    /// `max_datagram_frame_size` 限制。0 表示对端不支持 DATAGRAM。
+    var datagramPayloadLimit: Int {
+        syncOnQueue { self.datagramPayloadLimitOnQueue }
+    }
+
+    private var datagramPayloadLimitOnQueue: Int {
+        guard peerMaxDatagramFrameSize > 0 else { return 0 }
+        // 帧类型(1) + 长度字段(最多 8) + 载荷。
+        let frameLimit = Int(min(peerMaxDatagramFrameSize, 65535)) - 9
+        let packetLimit = configuration.maxDatagramSize - 100
+        return max(0, min(frameLimit, packetLimit))
     }
 
     func close() {
@@ -597,8 +630,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             qlog?.event("transport:new_connection_id",
                         ["sequence": sequence, "retire_prior_to": retire])
         case .retireConnectionID, .newToken, .dataBlocked, .streamDataBlocked,
-             .streamsBlocked, .pathResponse, .datagram:
+             .streamsBlocked, .pathResponse:
             break
+        case .datagram(let data):
+            deliverDatagram(data)
         case .pathChallenge(let data):
             pendingControlFrames.append(.pathResponse(data))
             sendPending()
@@ -683,6 +718,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 stream.acked.insert(offset..<(offset + UInt64(length)))
                 trimAckedStreamData(stream)
                 if fin { stream.finAcked = true }
+            case .datagram:
+                break  // DATAGRAM 不可靠，不记录/重传
             case .ping, .control:
                 break
             }
@@ -708,6 +745,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
             case .control:
                 flowControlDirty = true
+            case .datagram:
+                // 不可靠：丢包后直接丢弃，绝不重传。
+                stats.datagramsDropped += 1
             case .ping:
                 break
             }
@@ -847,6 +887,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         peerTransportParameters = parameters
         peerMaxData = parameters.initialMaxData
         peerMaxStreamsBidi = parameters.initialMaxStreamsBidi
+        peerMaxDatagramFrameSize = parameters.maxDatagramFrameSize
         maxAckDelay = Double(parameters.maxAckDelay) / 1000
         stats.peerMaxData = peerMaxData
         stats.peerMaxStreamsBidi = peerMaxStreamsBidi
@@ -1071,6 +1112,94 @@ final class SwiftQUICConnection: @unchecked Sendable {
         sendPending()
     }
 
+    // MARK: - DATAGRAM
+
+    func datagramSend(state: QUICDatagramState, data: Data,
+                      completion: @escaping (Error?) -> Void) {
+        if state.closed {
+            completion(QUICError.closed("DATAGRAM 端点已关闭"))
+            return
+        }
+        guard connectedOnce else {
+            completion(QUICError.connection("握手完成前不发送 DATAGRAM"))
+            return
+        }
+        let limit = datagramPayloadLimitOnQueue
+        guard limit > 0 else {
+            completion(QUICError.connection("对端没有启用 DATAGRAM（max_datagram_frame_size=0）"))
+            return
+        }
+        guard !data.isEmpty, data.count <= limit else {
+            completion(QUICError.connection(
+                "DATAGRAM 载荷 \(data.count) 字节，超过上限 \(limit)"))
+            return
+        }
+        pendingDatagrams.append([UInt8](data))
+        completion(nil)
+        sendPending()
+    }
+
+    func datagramReceive(state: QUICDatagramState,
+                         completion: @escaping (Data?, Error?) -> Void) {
+        if state.closed {
+            completion(nil, QUICError.closed("DATAGRAM 端点已关闭"))
+            return
+        }
+        if !state.queued.isEmpty {
+            completion(state.queued.removeFirst(), nil)
+            return
+        }
+        guard state.pendingReceive == nil else {
+            completion(nil, QUICError.connection("DATAGRAM receive 已经有一个在途"))
+            return
+        }
+        state.pendingReceive = completion
+    }
+
+    func datagramClose(state: QUICDatagramState) {
+        state.closed = true
+        if let pending = state.pendingReceive {
+            state.pendingReceive = nil
+            pending(nil, QUICError.closed("DATAGRAM 端点已关闭"))
+        }
+        state.queued.removeAll()
+        datagramStates.removeAll { $0 === state }
+    }
+
+    private func deliverDatagram(_ data: [UInt8]) {
+        stats.datagramsReceived += 1
+        qlog?.event("transport:datagram_received", ["size": data.count])
+        let payload = Data(data)
+        for state in datagramStates where !state.closed {
+            if let pending = state.pendingReceive {
+                state.pendingReceive = nil
+                pending(payload, nil)
+                return
+            }
+        }
+        // 没有等待者时缓存最近的数据报；旧数据在拥塞时先丢弃。
+        for state in datagramStates where !state.closed {
+            state.queued.append(payload)
+            if state.queued.count > 64 {
+                state.queued.removeFirst()
+                stats.datagramsDropped += 1
+            }
+            return
+        }
+    }
+
+    private func failDatagramStates(_ error: Error) {
+        pendingDatagrams.removeAll()
+        for state in datagramStates {
+            state.closed = true
+            if let pending = state.pendingReceive {
+                state.pendingReceive = nil
+                pending(nil, error)
+            }
+        }
+        datagramStates.removeAll()
+    }
+
     // MARK: - 发送
 
     private func sendPending() {
@@ -1194,6 +1323,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ackEliciting = true
             }
             let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
+            while let datagram = pendingDatagrams.first {
+                let frameSize = 1 + QUICVarint.length(UInt64(datagram.count))
+                    + datagram.count
+                if writer.count + frameSize > payloadLimit { break }
+                if bytesInFlight > 0,
+                   bytesInFlight + writer.count + frameSize > congestionWindow,
+                   !sentFrames.isEmpty {
+                    break
+                }
+                pendingDatagrams.removeFirst()
+                QUICFrame.datagram(datagram).append(to: &writer)
+                sentFrames.append(.datagram(datagram.count))
+                ackEliciting = true
+                stats.datagramsSent += 1
+            }
             while writer.count < payloadLimit {
                 if bytesInFlight > 0, bytesInFlight + writer.count + 100 > congestionWindow,
                    !sentFrames.isEmpty {
@@ -1562,6 +1706,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             stream.onFailure?(error)
         }
+        failDatagramStates(error)
         transport?.cancel()
         transport = nil
         onStateChange?(.closed)
@@ -1630,6 +1775,7 @@ final class QUICAckState {
 enum QUICSentFrame {
     case crypto(level: QUICEncryptionLevel, offset: UInt64, length: Int)
     case stream(id: UInt64, offset: UInt64, length: Int, fin: Bool)
+    case datagram(Int)
     case ping
     case control
 
@@ -1639,6 +1785,8 @@ enum QUICSentFrame {
             return "crypto(\(level),\(offset),\(length))"
         case .stream(let id, let offset, let length, let fin):
             return "stream(\(id),\(offset),\(length),\(fin))"
+        case .datagram(let length):
+            return "datagram(\(length))"
         case .ping: return "ping"
         case .control: return "control"
         }

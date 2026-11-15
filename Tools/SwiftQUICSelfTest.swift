@@ -47,6 +47,9 @@ struct SwiftQUICSelfTest {
                                   byteCount: 1024)
             try await runEchoTest(connection: connection, streamIndex: 1,
                                   byteCount: 64 * 1024)
+            if env["QUIC_TEST_DATAGRAM"] == "1" {
+                try await runDatagramTest(connection: connection)
+            }
         } catch {
             print("FAIL \(error)")
             connection.close()
@@ -58,9 +61,11 @@ struct SwiftQUICSelfTest {
               "packets_received=\(stats.packetsReceived) " +
               "bytes_sent=\(stats.bytesSent) bytes_received=\(stats.bytesReceived) " +
               "lost=\(stats.packetsLost) pto=\(stats.ptoCount) " +
-              String(format: "srtt=%.1fms cwnd=%d inflight=%d alpns=%@ cipher=0x%04x",
+              String(format: "srtt=%.1fms cwnd=%d inflight=%d alpns=%@ cipher=0x%04x ",
                      stats.smoothedRTT * 1000, stats.congestionWindow,
-                     stats.bytesInFlight, stats.negotiatedALPN, stats.cipherSuite))
+                     stats.bytesInFlight, stats.negotiatedALPN, stats.cipherSuite) +
+              "datagrams_sent=\(stats.datagramsSent) " +
+              "datagrams_received=\(stats.datagramsReceived)")
         connection.close()
         print("PASS SwiftQUIC 1-RTT 双向流回显 1KB/64KB")
         exit(0)
@@ -101,6 +106,116 @@ struct SwiftQUICSelfTest {
             }
         }
         print("PASS 流 \(stream.id) 回显 \(byteCount) 字节一致")
+    }
+
+    /// RFC 9221 DATAGRAM：发送/接收、与流数据分离、max_datagram_frame_size。
+    private static func runDatagramTest(connection: SwiftQUICConnection) async throws {
+        let endpoint = connection.openDatagramTransport()
+        let limit = endpoint.maxDatagramSize
+        guard limit > 0 else {
+            throw QUICError.connection("对端没有协商 max_datagram_frame_size")
+        }
+
+        // 超限的载荷必须被拒绝（服务端 TP 的 max_datagram_frame_size）。
+        do {
+            try await datagramSend(endpoint,
+                                   Data(repeating: 0x41, count: limit + 1))
+            throw QUICError.connection("超过 max_datagram_frame_size 的 DATAGRAM 没有被拒绝")
+        } catch let error as QUICError {
+            if case .connection(let message) = error,
+               message.contains("超过上限") {
+                // 预期
+            } else {
+                throw error
+            }
+        }
+
+        // 与流数据分离：先让一条流的数据在途，同时收发 DATAGRAM。
+        let stream = connection.openStream()
+        let streamPayload = pattern(count: 4096, seed: 0x7c)
+        try await sendAll(stream, streamPayload)
+        stream.finishSend()
+
+        let sizes = [1, 17, 512, 1100]
+        var messages: [Data] = []
+        for (index, size) in sizes.enumerated() {
+            messages.append(pattern(count: min(size, limit), seed: UInt8(index & 0xff)))
+        }
+        for message in messages {
+            try await datagramSend(endpoint, message)
+        }
+        for message in messages {
+            let echoed = try await withTimeout(seconds: 10) {
+                try await datagramReceive(endpoint)
+            }
+            guard echoed == message else {
+                throw QUICError.connection(
+                    "DATAGRAM 回显不一致：发送 \(message.count) 字节，收到 \(echoed.count) 字节")
+            }
+        }
+
+        // 连续多个数据报保持边界与顺序。
+        var burst: [Data] = []
+        for index in 0..<32 {
+            burst.append(pattern(count: 8 + index * 7, seed: UInt8(index & 0xff)))
+        }
+        for message in burst {
+            try await datagramSend(endpoint, message)
+        }
+        for message in burst {
+            let echoed = try await withTimeout(seconds: 10) {
+                try await datagramReceive(endpoint)
+            }
+            guard echoed == message else {
+                throw QUICError.connection("连续 DATAGRAM 回显不一致")
+            }
+        }
+
+        // 流数据没被 DATAGRAM 影响。
+        var received = Data()
+        while received.count < streamPayload.count {
+            let (chunk, eof, error) = try await receiveSome(
+                stream, maximumLength: min(64 * 1024, streamPayload.count - received.count))
+            if let error { throw error }
+            if let chunk { received.append(chunk) }
+            if eof { break }
+        }
+        guard received == streamPayload else {
+            throw QUICError.connection("DATAGRAM 与流并行时流回显不一致")
+        }
+        endpoint.close()
+        print("PASS DATAGRAM 回显（\(messages.count) 条 + \(burst.count) 条连续，"
+              + "上限 \(limit) 字节，与流数据并行）")
+    }
+
+    private static func datagramSend(_ endpoint: SwiftQUICDatagramTransport,
+                                     _ data: Data) async throws {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            endpoint.send(data) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private static func datagramReceive(_ endpoint: SwiftQUICDatagramTransport) async throws
+        -> Data {
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Data, Error>) in
+            endpoint.receive { data, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data {
+                    continuation.resume(returning: data)
+                } else {
+                    continuation.resume(throwing: QUICError.connection("DATAGRAM 为空"))
+                }
+            }
+        }
     }
 
     private static func sendAll(_ stream: SwiftQUICStream, _ data: Data) async throws {

@@ -1,11 +1,12 @@
-# SwiftQUIC（阶段 1）
+# SwiftQUIC（阶段 1 + 阶段 2）
 
 用 **BoringSSL 做 TLS 1.3 握手与加密原语 + Swift 自己实现 QUIC v1 传输层**，
 替代 ngtcp2。当前是并行栈：现有 Hysteria2 / ShadowQuic / MASQUE / TUIC
 仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
 
-本轮只完成阶段 1（1-RTT 握手 + 双向流）。阶段 2（Brutal / 0-RTT / 连接
-迁移）尚未开始。
+阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
+→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。已完成的
+项目写在「已验证范围」，尚未做的留在文末「未实现 / 已知边界」。
 
 ## 目录
 
@@ -18,9 +19,10 @@ ne/Proxy/SwiftQUIC/
   QUICTransportParameters.swift  transport parameters 编解码与校验
   QUICTLSBridge.h/.mm         BoringSSL SSL_set_quic_method 桥 + 原语
   QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog
+  QUICDatagram.swift          RFC 9221 DATAGRAM 端点（与流分离）
   QUICStream.swift            ProxyStream 兼容的双向流句柄
 Tools/SwiftQUICSelfTest.swift 自检客户端
-Tools/SwiftQUICEchoServer/    aioquic 回显服务端 + UDP 丢包代理
+Tools/SwiftQUICEchoServer/    aioquic 回显服务端（流 + DATAGRAM）+ UDP 丢包代理
 scripts/run-swift-quic-selftest.sh
 ```
 
@@ -136,6 +138,24 @@ stream.finishSend()
 - 命名带 `SwiftQUIC` 前缀，避免遮蔽 Network.framework 已有的
   `QUICStream`（`ProxyTransport.swift` / `TUICDialer.swift` 用的是系统类型）。
 
+### DATAGRAM（RFC 9221）
+
+```swift
+let datagrams = connection.openDatagramTransport()
+datagrams.maxDatagramSize          // 对端 max_datagram_frame_size 推出的载荷上限
+datagrams.send(data) { error in ... }
+datagrams.receive { data, error in ... }
+```
+
+- 与流完全分离：独立 API、独立接收队列，不占流 offset、不参与流控；
+- 不可靠：`recovery:packet_lost` 时直接丢弃，不重传；但仍占在途字节、
+  受拥塞窗口限制；
+- 本端在 transport parameters 里发送 `max_datagram_frame_size = 65535`，
+  发送侧按对端 TP 计算上限（`min(对端 TP - 帧头, UDP 载荷上限)`），超限
+  直接返回错误；对端未启用时返回明确错误而不是静默丢弃；
+- 接收端在无等待者时缓存最近 64 条，超出丢弃最旧的；连接关闭时把在途
+  `receive` 以错误唤醒。
+
 ### 与现有 ngtcp2 栈的对应关系
 
 | ngtcp2 / 现有封装 | SwiftQUIC |
@@ -167,9 +187,14 @@ stream.finishSend()
    - 1 KB 回显逐字节一致；
    - 64 KB 回显逐字节一致；
    - `finishSend` 后收到服务端 FIN。
-4. Retry 路径（`RETRY=1`）：服务端返回 Retry，客户端校验完整性标签、
+4. DATAGRAM（RFC 9221）：
+   - 4 条边长 1 / 17 / 512 / 1100 字节的数据报逐字节回显；
+   - 连续 32 条数据报保持消息边界与顺序；
+   - 超过对端 `max_datagram_frame_size` 的载荷被拒绝；
+   - 一条 4 KB 流的回显在途时同时收发 DATAGRAM，流数据仍逐字节一致。
+5. Retry 路径（`RETRY=1`）：服务端返回 Retry，客户端校验完整性标签、
    换 DCID、重建 Initial 密钥后完成握手与同样两条流。
-5. 丢包恢复：
+6. 丢包恢复：
    - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
    - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
      仍逐字节一致。
@@ -219,8 +244,9 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **自定义拥塞控制 / Brutal**：当前是 NewReno，没有 pacing、没有
   ECN、没有 PMTU 发现。阶段 2 的目标接口会在拥塞控制层替换。
 - **密钥更新（Key Update）**：不处理 Key Phase 变化。
-- **DATAGRAM 公共 API**：帧能解析，但还没有 `receiveDatagram` /
-  `sendDatagram` 接口；Hysteria2 的 UDP 需要它。
+- **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
+  分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
+  丢弃计数」的自动化断言。
 - **服务端主动开的流**：只支持客户端发起的双向流（id % 4 == 0）；
   服务端发起的双向/单向流数据会被忽略（按连接级流控计数）。
 - **HTTP/3**：没有 h3 帧层。自检用 ALPN `echo`；接 MASQUE/TUIC 需要
