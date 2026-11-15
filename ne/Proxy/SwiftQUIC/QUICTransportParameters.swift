@@ -36,6 +36,8 @@ struct QUICTransportParameters {
     var activeConnectionIDLimit: UInt64 = 4
     var maxDatagramFrameSize: UInt64 = 65535
     var initialSourceConnectionID: [UInt8] = []
+    /// 只有服务端发送：客户端首个 Initial 的 DCID。
+    var originalDestinationConnectionID: [UInt8]?
 
     /// 客户端要发送的参数。客户端不能发送服务端专属参数（ODCID/RETRY SCID/
     /// stateless reset token/preferred address）。
@@ -48,6 +50,10 @@ struct QUICTransportParameters {
         }
         func varintParameter(_ id: UInt64, _ value: UInt64) {
             parameter(id, QUICVarint.encode(value))
+        }
+        if let originalDestinationConnectionID {
+            parameter(QUICTransportParameterID.originalDestinationConnectionID.rawValue,
+                      originalDestinationConnectionID)
         }
         varintParameter(QUICTransportParameterID.maxIdleTimeout.rawValue, maxIdleTimeout)
         varintParameter(QUICTransportParameterID.maxUDPPayloadSize.rawValue, maxUDPPayloadSize)

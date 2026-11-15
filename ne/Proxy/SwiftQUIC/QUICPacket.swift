@@ -172,6 +172,48 @@ enum QUICPacketCodec {
         -> QUICDecryptedPacket? {
         let bytes = header.bytes
         let pnOffset = header.packetNumberOffset
+        // plaintext（EasyTier quic://）：首字节和包号都是明文，末尾 8 字节是
+        // SeaHash(header+payload)，没有头保护。
+        if keys.isPlaintext {
+            let first = bytes[0]
+            if header.isLong {
+                guard first & 0x0c == 0 else {
+                    throw QUICError.protocolViolation("长头包保留位非 0")
+                }
+            } else {
+                guard first & 0x18 == 0 else {
+                    if expectedKeyPhase != nil { return nil }
+                    throw QUICError.protocolViolation("短头包保留位非 0")
+                }
+                if let expectedKeyPhase, (first >> 2) & 1 != expectedKeyPhase {
+                    return nil
+                }
+            }
+            let keyPhase: UInt8? = header.isLong ? nil : (first >> 2) & 1
+            let pnLength = Int(first & 0x03) + 1
+            guard pnOffset + pnLength <= bytes.count else {
+                throw QUICError.protocolViolation("包号被截断")
+            }
+            var truncated: UInt64 = 0
+            for index in 0..<pnLength {
+                truncated = truncated << 8 | UInt64(bytes[pnOffset + index])
+            }
+            let packetNumber = decodePacketNumber(truncated: truncated, length: pnLength,
+                                                  largestReceived: largestReceived)
+            var aad = Array(bytes[0..<pnOffset])
+            aad.append(contentsOf: bytes[pnOffset..<(pnOffset + pnLength)])
+            let ciphertext = Array(bytes[(pnOffset + pnLength)...])
+            guard let plaintext = keys.open(packetNumber: packetNumber, header: aad,
+                                            ciphertext: ciphertext) else {
+                return nil
+            }
+            return QUICDecryptedPacket(kind: header.kind, packetNumber: packetNumber,
+                                       packetNumberLength: pnLength,
+                                       payload: plaintext, bytes: bytes,
+                                       sourceConnectionID: header.isLong
+                                           ? header.sourceConnectionID : nil,
+                                       keyPhase: keyPhase)
+        }
         let sampleOffset = pnOffset + 4
         guard sampleOffset + 16 <= bytes.count else {
             throw QUICError.protocolViolation("数据包太短，无法取头保护 sample")
@@ -262,7 +304,7 @@ enum QUICPacketCodec {
         var payload = frames
         let packetNumberLength = 4
         func assemble() -> [UInt8] {
-            let lengthValue = UInt64(packetNumberLength + payload.count + keys.suite.tagLength)
+            let lengthValue = UInt64(packetNumberLength + payload.count + keys.tagLength)
             var header = base
             QUICVarint.append(lengthValue, to: &header)
             let pnOffset = header.count
@@ -281,11 +323,21 @@ enum QUICPacketCodec {
         }
 
         guard let padTo else { return assemble() }
-        while true {
-            let packet = assemble()
-            if packet.count >= padTo { return packet }
-            payload.append(contentsOf: repeatElement(0, count: padTo - packet.count))
+        // PADDING 必须让“整个包”恰好等于 padTo：Length 字段是 varint，payload
+        // 跨过 63/16383 边界时头会变长 1 字节，所以不能按包长差直接补零
+        // （否则会得到 1201 字节的 Initial，超过对端 max_udp_payload_size=1200
+        // 的接收缓冲而被截断）。这里按 4 种 varint 长度解出唯一可行值。
+        let unpadded = payload.count
+        for varintLength in [1, 2, 4, 8] {
+            let candidate = padTo - base.count - varintLength
+                - packetNumberLength - keys.tagLength
+            guard candidate >= unpadded else { continue }
+            let lengthValue = UInt64(packetNumberLength + candidate + keys.tagLength)
+            guard QUICVarint.length(lengthValue) == varintLength else { continue }
+            payload.append(contentsOf: repeatElement(0, count: candidate - unpadded))
+            return assemble()
         }
+        return assemble()
     }
 
     static func buildShort(destinationConnectionID: [UInt8], packetNumber: UInt64,
@@ -313,6 +365,7 @@ enum QUICPacketCodec {
                                               pnLength: Int,
                                               keys: QUICPacketProtection,
                                               longHeader: Bool) {
+        guard !keys.isPlaintext else { return }
         let sampleOffset = pnOffset + 4
         guard sampleOffset + 16 <= packet.count else {
             fatalError("QUIC 数据包太短，无法做头保护")

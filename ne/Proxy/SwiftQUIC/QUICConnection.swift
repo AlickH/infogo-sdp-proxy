@@ -121,6 +121,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case closed
     }
 
+    /// 客户端拨号，或服务端接受一条 QUIC 连接（目前只有 plaintext 支持服务端）。
+    enum Role {
+        case client
+        case server
+    }
+
     struct Configuration {
         /// SNI。nil/空表示不发 SNI（例如直接连 IP）。
         var serverName: String?
@@ -159,6 +165,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var pinnedServerPublicKeyDER: Data?
         /// 自定义 TLS 握手。nil 时用 BoringSSL（QUICBoringSSLHandshakeProvider）。
         var handshakeProvider: ((QUICHandshakeParameters) throws -> QUICHandshakeProvider)?
+        /// EasyTier `quic://` 的 plaintext 模式（quinn-plaintext 0.3.0）：
+        /// 不做 TLS 握手，只交换裸 transport parameters；包不加密、不做头保护，
+        /// 包尾 8 字节是 SeaHash(header+payload)。不能与 TLS 相关配置混用。
+        var plaintext: Bool = false
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -171,6 +181,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     let queue: DispatchQueue
 
     private(set) var state: State = .idle
+    private(set) var role: Role = .client
     var onStateChange: ((State) -> Void)?
     /// 对端发起的新流（H3 的服务端控制流/QPACK 流/推送流）。回调在连接队列上
     /// 执行；未设置时流入 `pendingPeerStreams`，由 `takePeerUnidirectionalStream`
@@ -319,9 +330,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     deinit {
         timer?.cancel()
-        activePath?.cancel()
-        previousPath?.cancel()
-        pendingMigration?.path.cancel()
+        // 服务端连接共享监听器的 UDP 路径，不能在这里取消。
+        if role == .client {
+            activePath?.cancel()
+            previousPath?.cancel()
+            pendingMigration?.path.cancel()
+        }
     }
 
     // MARK: - 公开 API
@@ -348,6 +362,56 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.prepareForHandshake()
             self.startTransport()
         }
+    }
+
+    /// 服务端入口（目前只支持 plaintext）。监听器按 DCID 解复用后调用；
+    /// `sourceConnectionID` 由监听器预先生成并登记，后续数据报按它路由。
+    func startServer(originalDestinationConnectionID: [UInt8],
+                     peerSourceConnectionID: [UInt8],
+                     sourceConnectionID: [UInt8],
+                     path: QUICPath,
+                     completion: @escaping (Result<Void, Error>) -> Void) {
+        onQueue {
+            guard case .idle = self.state else {
+                completion(.failure(QUICError.connection("连接已启动过")))
+                return
+            }
+            guard self.configuration.plaintext else {
+                completion(.failure(QUICError.connection("服务端模式只支持 plaintext")))
+                return
+            }
+            self.role = .server
+            self.state = .connecting
+            self.startCompletion = completion
+            self.startTime = SwiftQUICConnection.now()
+            self.qlog?.event("connectivity:connection_started", [
+                "role": "server", "host": self.host, "port": Int(self.port),
+            ])
+            self.serverConnectionID = peerSourceConnectionID
+            self.prepareForHandshake(
+                serverOriginalDestinationCID: originalDestinationConnectionID,
+                serverPeerCID: peerSourceConnectionID,
+                serverSourceCID: sourceConnectionID)
+            self.activePath = path
+            self.beginHandshake()
+        }
+    }
+
+    /// 服务端监听器把属于本连接的数据报投递进来。必须在连接内部队列上执行；
+    /// `path` 是监听器持有的共享 UDP 路径。
+    func handleInboundDatagram(_ bytes: [UInt8], from path: QUICPath) {
+        onQueue {
+            switch self.state {
+            case .idle, .closing, .closed: return
+            default: break
+            }
+            self.receiveDatagram(bytes, from: path)
+        }
+    }
+
+    /// 监听器路由用：这个 CID 是否被本连接认领（含后续 NEW_CONNECTION_ID）。
+    func acceptsConnectionID(_ cid: [UInt8]) -> Bool {
+        syncOnQueue { self.isLocalConnectionID(cid) }
     }
 
     func openStream() -> SwiftQUICStream {
@@ -481,6 +545,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     func migrateToNewPath(port overridePort: UInt16? = nil, timeout: Double = 5,
                           completion: @escaping (Result<Void, Error>) -> Void) {
         onQueue {
+            guard self.role == .client else {
+                completion(.failure(QUICError.connection("服务端连接不支持主动迁移")))
+                return
+            }
             guard self.connectedOnce, let active = self.activePath, active.ready else {
                 completion(.failure(QUICError.connection("连接尚未建立")))
                 return
@@ -637,7 +705,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let packets = configuration.packetTransform?.encode(Data(bytes)) ?? [Data(bytes)]
         for packet in packets where !packet.isEmpty {
             path.connection.send(content: packet,
-                                 completion: .contentProcessed { _ in })
+                                 completion: .contentProcessed { error in
+                if let error {
+                    self.log("udp send failed: \(error)")
+                }
+            })
         }
     }
 
@@ -685,6 +757,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func isLocalConnectionID(_ cid: [UInt8]) -> Bool {
         if cid == sourceConnectionID { return true }
+        // 服务端必须接受客户端首个 Initial 使用的原始 DCID（RFC 9000 §5.2）。
+        if role == .server, cid == originalDestinationConnectionID { return true }
         for local in localConnectionIDs.values where local == cid {
             return true
         }
@@ -831,12 +905,26 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// UDP 就绪前就要确定的状态：CID、flow control 窗口、缓存的对端
     /// transport parameters、拥塞控制。这样 start() 之后立刻 openStream +
     /// send 的 0-RTT 数据有正确的发送窗口。
-    private func prepareForHandshake() {
-        sourceConnectionID = randomConnectionID()
+    private func prepareForHandshake(
+        serverOriginalDestinationCID: [UInt8]? = nil,
+        serverPeerCID: [UInt8]? = nil,
+        serverSourceCID: [UInt8]? = nil
+    ) {
+        if let serverOriginalDestinationCID, let serverPeerCID, let serverSourceCID {
+            sourceConnectionID = serverSourceCID
+            originalDestinationConnectionID = serverOriginalDestinationCID
+            destinationConnectionID = serverPeerCID
+            nextLocalStreamID = 1
+            nextLocalUniStreamID = 3
+        } else {
+            sourceConnectionID = randomConnectionID()
+            originalDestinationConnectionID = randomConnectionID()
+            destinationConnectionID = originalDestinationConnectionID
+            nextLocalStreamID = 0
+            nextLocalUniStreamID = 2
+        }
         localConnectionIDs = [0: sourceConnectionID]
         nextLocalConnectionIDSequence = 1
-        originalDestinationConnectionID = randomConnectionID()
-        destinationConnectionID = originalDestinationConnectionID
         localMaxData = configuration.initialMaxData
         // 本端发起的双向流用 bidi_local，对端发起的双向流用 bidi_remote，
         // 单向流用 uni（RFC 9000 §18.2 的参数作用域）。
@@ -846,7 +934,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         localMaxStreamsBidi = QUICTransportParameters().initialMaxStreamsBidi
         localMaxStreamsUni = QUICTransportParameters().initialMaxStreamsUni
         congestionControl = makeCongestionControl()
-        prepareSessionResumption()
+        if role == .client {
+            prepareSessionResumption()
+        }
         cryptoStreams = Dictionary(uniqueKeysWithValues: QUICEncryptionLevel.allCases.map {
             ($0, QUICCryptoStream())
         })
@@ -861,6 +951,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func randomConnectionID() -> [UInt8] {
+        Self.randomConnectionID()
+    }
+
+    static func randomConnectionID() -> [UInt8] {
         [UInt8](QUICRandomBytes(8))
     }
 
@@ -1009,6 +1103,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func deriveInitialKeys() {
+        if configuration.plaintext {
+            initialKeys = (read: .plaintext(), write: .plaintext())
+            return
+        }
         initialKeys = (QUICInitialKeys.server(dcid: destinationConnectionID),
                        QUICInitialKeys.client(dcid: destinationConnectionID))
     }
@@ -1025,6 +1123,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         parameters.initialMaxStreamDataBidiLocal = configuration.initialMaxStreamData
         parameters.initialMaxStreamDataBidiRemote = configuration.initialMaxStreamData
         parameters.initialMaxStreamDataUni = configuration.initialMaxStreamData
+        if role == .server {
+            // 服务端必须回显客户端首个 Initial 的 DCID（RFC 9000 §7.3）。
+            parameters.originalDestinationConnectionID = originalDestinationConnectionID
+        }
         parameters.initialSourceConnectionID = sourceConnectionID
         localActiveConnectionIDLimit = parameters.activeConnectionIDLimit
 
@@ -1042,7 +1144,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
         do {
             let client: any QUICHandshakeProvider
-            if let factory = configuration.handshakeProvider {
+            if configuration.plaintext {
+                client = QUICPlaintextHandshakeProvider(
+                    role: role == .server ? .server : .client,
+                    transportParams: Data(parameters.encoded()))
+            } else if let factory = configuration.handshakeProvider {
                 client = try factory(handshakeParameters)
             } else {
                 client = try QUICBoringSSLHandshakeProvider(
@@ -1065,6 +1171,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
             client.secretsHandler = { [weak self] level, read, write, cipherID in
                 self?.installSecrets(level: level, read: read, write: write,
                                      cipherID: cipherID)
+            }
+            if configuration.plaintext {
+                // quinn-plaintext 的 initial/handshake/1-RTT 都是同一组明文
+                // 密钥：不加密、不做头保护、包尾 8 字节 SeaHash tag。
+                handshakeKeys = QUICKeySet(read: .plaintext(), write: .plaintext())
+                applicationKeys = QUICKeySet(read: .plaintext(), write: .plaintext())
+                stats.cipherSuite = 0
+                stats.negotiatedALPN = ""
             }
             try client.start()
         } catch {
@@ -1225,6 +1339,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func decryptApplicationPacket(
         header: QUICPacketHeader) -> QUICDecryptedPacket? {
         let largest = ackStates[.application]?.largestReceived
+        // plaintext 的 Key Update 没有密码学意义（quinn-plaintext 的
+        // next_1rtt_keys 只是再给一份同样的明文密钥），但 quinn 仍会在发出
+        // 随机 10..1000 个 1-RTT 包后翻转 Key Phase 位。SeaHash tag 覆盖首字节，
+        // 所以按实际包头校验即可；这里不把 Key Phase 当成密钥选择条件。
+        if let read = applicationKeys.read, read.isPlaintext {
+            return try? QUICPacketCodec.removeProtectionAndDecrypt(
+                header: header, keys: read, largestReceived: largest)
+        }
         var candidates: [(key: QUICPacketProtection, phase: UInt8, isNew: Bool)] = []
         if let read = applicationKeys.read {
             candidates.append((read, applicationReadPhase, false))
@@ -1336,6 +1458,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             case .closed, .closing: return
             default: break
             }
+        }
+        // 服务端要等客户端 ACK 完我们的 Handshake flight 才进入 established，
+        // 与 quinn 一致：否则 HANDSHAKE_DONE 会让客户端在发出 Handshake ACK
+        // 之前丢弃 Handshake 密钥，服务端会永远收不到 ACK 并反复重传。
+        if role == .server, !connectedOnce, space == .handshake,
+           tls?.isHandshakeComplete == true {
+            finishHandshakeIfNeeded()
         }
     }
 
@@ -1636,7 +1765,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if pendingEarlyDataRejection {
             pendingEarlyDataRejection = false
             handleEarlyDataRejection()
-        } else if tls.isHandshakeComplete {
+        } else if tls.isHandshakeComplete, role == .client {
             finishHandshakeIfNeeded()
         }
     }
@@ -1688,7 +1817,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             "session_resumed": stats.sessionResumed,
             "early_data_accepted": stats.earlyDataAccepted,
             "early_data_rejected": stats.earlyDataRejected,
+            "role": role == .server ? "server" : "client",
         ])
+        if role == .server {
+            // 服务端在握手完成后用 1-RTT 发 HANDSHAKE_DONE（RFC 9001 §4.1.2）；
+            // 丢失要重传，所以走可靠控制帧队列。
+            enqueueReliableControl(.handshakeDone)
+        }
         let completion = startCompletion
         startCompletion = nil
         completion?(.success(()))
@@ -1699,24 +1834,35 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func validatePeerTransportParameters(
         _ parameters: QUICPeerTransportParameters) throws {
         guard let initialSource = parameters.initialSourceConnectionID,
-              let serverConnectionID else {
-            throw QUICError.protocolViolation("服务端缺少 initial_source_connection_id")
+              let remoteCID = serverConnectionID else {
+            throw QUICError.protocolViolation("对端缺少 initial_source_connection_id")
         }
-        guard initialSource == serverConnectionID else {
-            throw QUICError.protocolViolation("initial_source_connection_id 与服务端 SCID 不一致")
+        guard initialSource == remoteCID else {
+            throw QUICError.protocolViolation("initial_source_connection_id 与对端 SCID 不一致")
         }
-        guard let original = parameters.originalDestinationConnectionID else {
-            throw QUICError.protocolViolation("服务端缺少 original_destination_connection_id")
-        }
-        guard original == originalDestinationConnectionID else {
-            throw QUICError.protocolViolation("original_destination_connection_id 不一致")
-        }
-        if let retryDestinationConnectionID {
-            guard parameters.retrySourceConnectionID == retryDestinationConnectionID else {
-                throw QUICError.protocolViolation("retry_source_connection_id 不一致")
+        if role == .client {
+            guard let original = parameters.originalDestinationConnectionID else {
+                throw QUICError.protocolViolation("服务端缺少 original_destination_connection_id")
             }
-        } else if parameters.retrySourceConnectionID != nil {
-            throw QUICError.protocolViolation("未发生 Retry 却收到 retry_source_connection_id")
+            guard original == originalDestinationConnectionID else {
+                throw QUICError.protocolViolation("original_destination_connection_id 不一致")
+            }
+            if let retryDestinationConnectionID {
+                guard parameters.retrySourceConnectionID == retryDestinationConnectionID else {
+                    throw QUICError.protocolViolation("retry_source_connection_id 不一致")
+                }
+            } else if parameters.retrySourceConnectionID != nil {
+                throw QUICError.protocolViolation("未发生 Retry 却收到 retry_source_connection_id")
+            }
+        } else {
+            // 客户端不能发送服务端专属参数（RFC 9000 §18.2）。
+            guard parameters.originalDestinationConnectionID == nil else {
+                throw QUICError.protocolViolation(
+                    "客户端发送了 original_destination_connection_id")
+            }
+            guard parameters.retrySourceConnectionID == nil else {
+                throw QUICError.protocolViolation("客户端发送了 retry_source_connection_id")
+            }
         }
     }
 
@@ -1724,8 +1870,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func handleStreamFrame(id: UInt64, offset: UInt64, fin: Bool,
                                    data: [UInt8]) {
+        // 客户端发起的流 id % 2 == 0；服务端视角下它们是对端发起的。
+        let peerInitiated = role == .client ? (id % 2 == 1) : (id % 2 == 0)
         let stream: QUICStreamState
-        if id % 2 == 1 {
+        if peerInitiated {
             guard let created = peerInitiatedStream(id: id) else { return }
             stream = created
         } else {
@@ -1734,7 +1882,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return
             }
             guard !existing.unidirectional else {
-                fail(.protocolViolation("客户端单向流收到 STREAM 数据"),
+                fail(.protocolViolation("单向流收到 STREAM 数据"),
                      code: .frameEncodingError)
                 return
             }
@@ -1780,8 +1928,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if let existing = streams[id] { return existing }
         let bidirectional: Bool
         let index = id / 4
-        switch id % 4 {
-        case 1:
+        // 对端发起的流类型：客户端发起的是 0/2，服务端发起的是 1/3。
+        let kind = id % 4
+        let remoteBidi = role == .client ? 1 : 0
+        let remoteUni = role == .client ? 3 : 2
+        if kind == remoteBidi {
             bidirectional = true
             guard index < localMaxStreamsBidi else {
                 fail(.protocolViolation("对端发起双向流超过 MAX_STREAMS"),
@@ -1789,7 +1940,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return nil
             }
             peerOpenedStreamsBidi = max(peerOpenedStreamsBidi, index + 1)
-        case 3:
+        } else if kind == remoteUni {
             bidirectional = false
             guard index < localMaxStreamsUni else {
                 fail(.protocolViolation("对端发起单向流超过 MAX_STREAMS"),
@@ -1797,7 +1948,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return nil
             }
             peerOpenedStreamsUni = max(peerOpenedStreamsUni, index + 1)
-        default:
+        } else {
             return nil
         }
         let stream = QUICStreamState(id: id, unidirectional: !bidirectional,
@@ -2719,15 +2870,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.onFailure?(error)
         }
         failDatagramStates(error)
-        activePath?.cancel()
-        activePath = nil
-        previousPath?.cancel()
-        previousPath = nil
-        if let migration = pendingMigration {
-            pendingMigration = nil
-            migration.path.cancel()
-            migration.completion(.failure(error))
+        if role == .client {
+            activePath?.cancel()
+            previousPath?.cancel()
+            if let migration = pendingMigration {
+                migration.path.cancel()
+                migration.completion(.failure(error))
+            }
         }
+        activePath = nil
+        previousPath = nil
+        pendingMigration = nil
         onStateChange?(.closed)
     }
 
@@ -2770,21 +2923,29 @@ final class SwiftQUICConnection: @unchecked Sendable {
 /// 新路径验证通过后成为 active，旧路径只保留接收，处理乱序包。
 final class QUICPath: @unchecked Sendable {
     let connection: NWConnection
+    /// 客户端路径拥有这条 NWConnection；服务端路径由监听器按远端 endpoint
+    /// 共享，连接关闭时不能取消它。
+    let ownsTransport: Bool
     var ready = false
     var cancelled = false
 
-    init(connection: NWConnection) {
+    init(connection: NWConnection, ownsTransport: Bool = true) {
         self.connection = connection
+        self.ownsTransport = ownsTransport
     }
 
     func cancel() {
         guard !cancelled else { return }
         cancelled = true
-        connection.cancel()
+        if ownsTransport {
+            connection.cancel()
+        }
     }
 
     deinit {
-        connection.cancel()
+        if ownsTransport {
+            connection.cancel()
+        }
     }
 }
 

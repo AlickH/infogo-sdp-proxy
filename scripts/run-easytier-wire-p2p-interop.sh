@@ -47,14 +47,12 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ ! -x build/easytier-p2p-test ]] \
-  || find Vendor/SpotierCore scripts/easytier-wire-p2p-test.swift \
+  || find Vendor/SpotierCore ne/Proxy/SwiftQUIC \
+       scripts/easytier-wire-p2p-test.swift \
        -newer build/easytier-p2p-test | grep -q .; then
   echo "==> 编译 Swift P2P 验收工具"
-  swiftc -O -swift-version 5 -parse-as-library \
-    $(find Vendor/SpotierCore -name '*.swift') \
-    scripts/easytier-wire-p2p-test.swift \
-    -framework NetworkExtension -framework Network \
-    -o build/easytier-p2p-test
+  scripts/build-easytier-wire-tool.sh build/easytier-p2p-test \
+    scripts/easytier-wire-p2p-test.swift
 fi
 
 echo "==> 起 STUN 服务器（127.0.0.1:34780 / 34781）"

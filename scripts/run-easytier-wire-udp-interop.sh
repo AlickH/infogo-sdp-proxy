@@ -39,11 +39,8 @@ A_IP=10.144.146.2
 B_IP=10.144.146.3
 
 echo "==> 编译 Swift wire 互通工具"
-swiftc -O -swift-version 5 -parse-as-library \
-  $(find Vendor/SpotierCore -name '*.swift') \
-  Tools/EasyTierWireInteropTest.swift \
-  -framework NetworkExtension -framework Network \
-  -o build/easytier-wire-interop
+scripts/build-easytier-wire-tool.sh build/easytier-wire-interop \
+  Tools/EasyTierWireInteropTest.swift
 
 cleanup() {
   [[ -n "${CORE_PID:-}" ]] && kill "$CORE_PID" 2>/dev/null || true

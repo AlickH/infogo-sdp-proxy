@@ -14,6 +14,7 @@
 | TCP 隧道帧 | `FramedReader`：4 字节小端长度 + ZCPacket，`max_packet_size=2000` | `ETTCPSocket.readPacket/writePacket` |
 | UDP 隧道帧 | 8 字节 header（`conn_id u32 LE, msg_type u8, padding u8, len u16 LE`）+ ZCPacket；`Syn`/`Sack` 建连，`Data` 承载；单包上限 2000 | `ETUDPSocket` / `ETUDPListener` |
 | WebSocket 隧道帧 | `tunnel/websocket.rs`：HTTP/1.1 Upgrade，之后每条**二进制消息承载整个 ZCPacket**（16 字节 peer header + payload，无 4 字节长度前缀）；`wss://` 用 rustls，服务端每次启动生成自签 localhost 证书，客户端跳过证书校验 | `ETWebSocketTunnel`、`ETWebSocketListener`；`wss://` 的 TLS 在 `ETTLSStream`（Network.framework，现场生成自签 P-256 证书，SNI 固定 `localhost`） |
+| QUIC 隧道帧 | `tunnel/quic.rs`：`quinn-plaintext 0.3.0`（不是 TLS QUIC），一条双向流上复用 TCP 的 4 字节小端长度帧；无 ALPN，CRYPTO 里是裸 transport parameters，载荷不加密、包尾 8 字节 SeaHash tag、无头保护 | `ETQUICTunnel`、`ETQUICListener`，底层是 `SwiftQUICConnection(plaintext: true)` / `QUICPlaintextServer`（见 `docs/SWIFT-QUIC.md`） |
 | ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
 | 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
 | 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
@@ -60,6 +61,7 @@ Vendor/SpotierCore/EasyTierWire/
   ETWireProtocol.swift       SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
   ETTCPSocket.swift          TCP 连接/监听、帧读写（2000 字节上限）
   ETWebSocket.swift          ws/wss：HTTP Upgrade + RFC 6455 二进制帧承载 ZCPacket
+  ETQUICTransport.swift      quic://：SwiftQUIC plaintext QUIC + 4 字节 LE 帧
   ETTLSStream.swift          wss 的 TLS 字节流（Network.framework）+ 自签证书身份
   ETUDPSocket.swift          UDP 连接/监听、Syn/Sack 建连、按 conn_id 解复用
   ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
@@ -139,6 +141,18 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-ws-interop.sh
 子网代理的 UDP 服务可访问；再以 `wss://` 重跑官方监听 + Swift 双向接入
 （官方自签证书 + Swift 现场生成的自签证书互认）。
 
+QUIC 传输用另一个脚本验证（两个方向）：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-quic-interop.sh
+```
+
+脚本跑两个场景：官方 `-l quic://127.0.0.1:21250` 监听、两个 Swift 节点以
+`quic://` 接入，断言官方 `easytier-cli peer` 的 tunnel 列是 `quic` 且双向
+ICMP/UDP:9999 通；再让 Swift 监听 `quic://0.0.0.0:23025`、官方用
+`-p quic://127.0.0.1:23025` 接入，断言官方日志 `tunnel_type: "quic"` 且经官方
+子网代理的 UDP 服务可用。
+
 secure mode 的 relay 数据面（两个 Swift 节点都不监听、强制经官方节点中继）
 用另一个脚本验证：
 
@@ -213,6 +227,13 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   对两个 Swift 节点显示 `DIRECT`。错误 secret 时 Swift 侧报
   `服务端 network secret proof 校验失败`，空 secret 报
   `secure mode 需要 network secret`，均未建立连接。
+- **QUIC 已实测**（`run-easytier-wire-quic-interop.sh`，2026-11-15，官方
+  2.6.4-8428a89d）：官方 `-l quic://127.0.0.1:21250` 时两个 Swift 节点以
+  `quic://` 接入，`easytier-cli peer` 的 tunnel 列两行都是 `quic`，A 的
+  `results: sent=8 replies=7 udpReplies=4`（ICMP 与 UDP:9999 往返）；反过来
+  Swift 监听 `quic://0.0.0.0:23025`、官方 `-p quic://127.0.0.1:23025`
+  接入时，官方日志 `tunnel_type: "quic"`，Swift 侧 `链路建立 ... (inbound)`，
+  经官方子网代理的 UDP 回包 `udpReplies=2`；服务端 Handshake 包零重传。
 - **P2P 直连与 UDP 打洞已实测**（`run-easytier-wire-p2p-interop.sh`，
   2026-11-15，官方 2.6.4-8428a89d）：
   - DirectConnector 场景（双方监听 `udp://`）：官方 `route` 对两个 Swift 节点
@@ -240,24 +261,30 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   Create + 新 root key），因此两端**同时互拨**、且同时在两条链路上完成握手时，
   后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
   已验证的场景（单向拨号、经中继）不受影响。
-- **KCP/QUIC/WireGuard 传输**：只实现 TCP/UDP/WebSocket。
-  - **QUIC 未实现（官方协议不是 TLS QUIC，`SwiftQUICConnection` 无法复用）**：
-    官方 v2.6.4 的 `easytier/Cargo.toml` 用 `quinn-plaintext = 0.3.0`
-    （feature `quic`），`tunnel/quic.rs` 里服务端/客户端分别是
-    `quinn_plaintext::server_config()` / `client_config()`；整个
-    `easytier/src` 没有任何 ALPN 设置（`grep -rn alpn` 无结果）。也就是说
-    `quic://` 不是 RFC 9001 的 TLS QUIC：
-    - CRYPTO 帧里是**裸 transport parameters**，没有 TLS 握手；
-    - `PacketKey::tag_len() = 8`，tag 是 SeaHash(header+payload) 的 8 字节
-      大端值，载荷不加密；
-    - `HeaderKey::sample_size() = 0`，没有头保护。
-    而 `SwiftQUIC` 的 `QUICPacketProtection` 固定按 RFC 9001 从 traffic
-    secret 派生 AES-GCM key/iv 与 AES-ECB 头保护，`QUICHandshakeProvider`
-    只能提供 TLS secret 与 cipher id，没有 plaintext 包保护/无 TLS 握手的
-    扩展点。因此任务里「用 `SwiftQUICConnection` + 与官方一致的 ALPN」这条
-    路在 v2.6.4 上不成立：要么给 `ne/Proxy/SwiftQUIC/**` 增加 plaintext
-    模式（不在本子任务的改动范围），要么在 EasyTierWire 里单独实现
-    plaintext QUIC 状态机。两条都需要新的工作项，未在本提交里做半成品。
+- **KCP/WireGuard 传输**：未实现。
+- **QUIC 传输已实现**（`quic://`，`ETQUICTransport.swift` + SwiftQUIC
+  `Configuration.plaintext`）。官方 v2.6.4 的 `easytier/Cargo.toml` 用
+  `quinn-plaintext = 0.3.0`（feature `quic`），`tunnel/quic.rs` 里服务端/
+  客户端分别是 `quinn_plaintext::server_config()` / `client_config()`；
+  整个 `easytier/src` 没有 ALPN 设置。所以 `quic://` 不是 RFC 9001 的
+  TLS QUIC：CRYPTO 帧里是**裸 transport parameters**，`PacketKey::tag_len()
+  = 8` 且 tag 是 SeaHash(header+payload)，`HeaderKey::sample_size() = 0`。
+  Swift 侧实现要点（详见 `docs/SWIFT-QUIC.md`）：
+  - `QUICPlaintextHandshakeProvider` 只交换 TP，`QUICPacketProtection.plaintext()`
+    用 SeaHash 8 字节 tag、不做头保护；
+  - quinn 会在随机 10..1000 个 1-RTT 包后翻转 Key Phase，plaintext 接收侧
+    按包头实际字节校验 tag、忽略 Key Phase，否则会把对端翻转后的包全丢掉；
+  - Initial 数据报要精确补齐到 1200（Length varint 跨 63 会多 1 字节；
+    官方 endpoint 的 `max_udp_payload_size(1200)` 会截断 1201 字节的包）；
+  - `QUICPlaintextServer` 单 UDP 端口按 DCID 解复用多条连接；服务端要等
+    客户端 ACK 完 Handshake flight 再发 `HANDSHAKE_DONE`，否则客户端会先
+    丢弃 Handshake 密钥和待发 ACK，服务端永远收不到 ACK。
+  - 边界：未实现 QUIC Retry / 0-RTT / DATAGRAM / 连接迁移（官方 `quic://`
+    也不用这些）；服务端一次只把对端发起的**双向流**交给上层的 EasyTier
+    帧层（`tunnel/quic.rs` 每条连接只用一条 bidi 流）；P2P 的
+    `DirectConnector` 暂不尝试对端的 `quic://` listener（日志明确写
+    `暂不支持 ... 的直连` 并回退中继），官方节点反向拨我们的 `quic://`
+    listener 是支持的。
 - **relay 的失败/重试边界**：握手 3 次、每次 5 秒超时，失败后丢弃缓冲包；
   双向同时发起时按 peer id 决胜（较小者当 initiator）。会话不做过期清理
   （官方 30 秒 evict idle），长期运行会一直复用同一 session。

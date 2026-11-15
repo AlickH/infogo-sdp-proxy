@@ -28,11 +28,8 @@ fi
 BIN=./build/easytier-wire-relay-interop
 
 echo "==> 编译 Swift wire 互通工具"
-swiftc -O -swift-version 5 -parse-as-library \
-  $(find Vendor/SpotierCore -name '*.swift') \
-  Tools/EasyTierWireInteropTest.swift \
-  -framework NetworkExtension -framework Network -framework Security \
-  -o "$BIN"
+scripts/build-easytier-wire-tool.sh "$BIN" \
+  Tools/EasyTierWireInteropTest.swift
 
 PIDS=()
 cleanup() {

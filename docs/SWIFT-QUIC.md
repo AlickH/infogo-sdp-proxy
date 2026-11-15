@@ -28,7 +28,9 @@ ne/Proxy/SwiftQUIC/
   QUICTLSBridge.h/.mm         BoringSSL SSL_set_quic_method 桥 + 原语
   QUICHandshake.swift         可插拔握手协议 + BoringSSL 默认提供者
   QUICJLSHandshake.swift      ShadowQuic JLS：自写 TLS 1.3 客户端（QUIC 形态）
-  QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog
+  QUICPlaintextHandshake.swift EasyTier quic:// 的明文握手（裸 transport params）
+  QUICPlaintextServer.swift   plaintext QUIC 服务端：单 UDP 端口按 DCID 解复用
+  QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog、服务端模式
   QUICDatagram.swift          RFC 9221 DATAGRAM 端点（与流分离）
   QUICStream.swift            ProxyStream 兼容的双向流句柄
   QUICHuffman.swift           HPACK/QPACK 共用的 Huffman 解码 + 前缀整数
@@ -119,6 +121,49 @@ X509/EVP 校验。JLS 未通过时退回普通证书链校验（BoringSSL X509 �
 系统 SecTrust）。只支持 `TLS_AES_128_GCM_SHA256` + X25519 + 1-RTT；
 0-RTT、HelloRetryRequest、客户端证书会明确报错。
 
+## plaintext QUIC（EasyTier `quic://`）
+
+官方 EasyTier v2.6.4 的 `quic://` 传输用 `quinn-plaintext 0.3.0`，不是 RFC 9001
+的 TLS QUIC：没有 ALPN，CRYPTO 帧里是裸 transport parameters，载荷不加密，
+包尾 8 字节是 SeaHash(header+payload) 完整性 tag，且不做头保护。`SwiftQUIC`
+用 `Configuration.plaintext = true` 打开这条模式；默认（TLS）路径不受影响。
+
+```swift
+var config = SwiftQUICConnection.Configuration(alpn: [])
+config.plaintext = true
+let connection = SwiftQUICConnection(host: "127.0.0.1", port: 21250,
+                                     configuration: config)
+```
+
+- **握手**：`QUICPlaintextHandshakeProvider`。客户端在 Initial CRYPTO
+  （level 0）写本端 TP；服务端收到客户端 TP 后，在 Handshake CRYPTO（level 2）
+  写本端 TP；双方解析到对端 TP 即握手完成。服务端 TP 额外带
+  `original_destination_connection_id`，客户端不带（RFC 9000 §18.2）。
+- **包保护**：`QUICPacketProtection.plaintext()`。不加密、`sample_size = 0`
+  （首字节与包号都明文），`tag_len = 8`。Initial/Handshake/1-RTT 共用同一组
+  明文密钥（`PlaintextSession` 的 `initial_keys` / `next_1rtt_keys` 都返回它）。
+- **SeaHash**：`QUICSeaHasher` 按 `seahash 4.1.0` 的流式 `SeaHasher` 逐字节复刻，
+  包括 Rust `Hash for [u8]` 先写 `usize` 长度前缀（小端 8 字节）再写字节的
+  语义，以及 8/16/24/32 字节分块路径。用同一 crate 生成的向量（含
+  `header.hash(); payload.hash()` 的完整 tag）做了逐值校验。
+- **Key Phase**：quinn 在发出随机 10..1000 个 1-RTT 包后会翻转 Key Phase。
+  plaintext 的“密钥更新”没有密码学意义（再给一份相同的明文密钥），所以接收侧
+  按包头实际字节校验 SeaHash，不把 Key Phase 当作密钥选择条件；否则会丢弃
+  对端翻转后的所有包。
+- **Initial 补齐**：`padTo` 按 `Length` 字段的 varint 长度解出唯一可行 padding，
+  保证数据报恰好等于 `maxDatagramSize`（默认 1200）。EasyTier 的
+  `EndpointConfig.max_udp_payload_size(1200)` 会把 quinn 的接收缓冲限制为
+  1200 字节；补齐算法如果不把 varint 从 1 字节涨到 2 字节算进去，会得到
+  1201 字节的 Initial，对端截断后 tag 校验失败、握手永远不完成。
+- **服务端**：`QUICPlaintextServer` 在一个 UDP 端口上按 DCID 解复用多条连接
+  （quinn 的 endpoint 池会复用本地端口，重连后同一四元组上可能有新连接）。
+  服务端连接共享监听器的路径（`QUICPath.ownsTransport = false`），关闭时不能
+  取消它。服务端收到客户端对 Handshake flight 的 ACK 后才进入 established 并
+  发 `HANDSHAKE_DONE`；如果提前发，客户端会先丢弃 Handshake 密钥与待发 ACK，
+  服务端就会一直重传 Handshake 包。
+- 不提供 ALPN、证书、0-RTT、DATAGRAM、连接迁移；EasyTier 的 `quic://`
+  不使用这些能力。
+
 ## 包层与帧层
 
 包层（`QUICPacket.swift`）：
@@ -126,8 +171,10 @@ X509/EVP 校验。JLS 未通过时退回普通证书链校验（BoringSSL X509 �
 - QUIC v1 长包头：Initial / 0-RTT / Handshake / Retry / Version Negotiation；
 - 短包头（1-RTT）；
 - varint 长度字段、4 字节包号（接收端按实际 PN 长度解码）；
-- 头保护：AES-128/256-ECB、ChaCha20；
-- AEAD：AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305；
+- 头保护：AES-128/256-ECB、ChaCha20；plaintext 模式下 `sample_size = 0`
+  （不做头保护，首字节/包号明文）；
+- AEAD：AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305；plaintext 模式下
+  不加密，包尾 8 字节是 SeaHash tag；
 - Retry 完整性标签（固定 key/nonce 的 AES-128-GCM）。
 
 帧层（`QUICFrames.swift`）已实现：

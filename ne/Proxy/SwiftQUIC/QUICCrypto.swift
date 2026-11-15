@@ -68,9 +68,187 @@ enum QUICHKDF {
     }
 }
 
-/// 一个方向（读或写）的包保护状态。QUIC 的 key/iv/hp 都是从 traffic secret
-/// 用 HKDF-Expand-Label 派生出来的。
+/// SeaHash 4.1.0 的流式实现，与 Rust `seahash::SeaHasher` 逐字节一致。
+///
+/// quinn-plaintext 的完整性 tag 是
+/// `tag = SeaHasher(header.hash, payload.hash).finish()`；Rust 的 `Hash for [u8]`
+/// 先写 usize 长度（小端 8 字节）再写字节内容，这里按同样的写序列复刻。
+/// 流式状态机的分块路径（8/16/24/32 字节）必须与 crate 完全一致，否则同一
+/// 段字节用不同 write 次数会得到不同结果。
+struct QUICSeaHasher {
+    private var state: (UInt64, UInt64, UInt64, UInt64)
+    private var written: UInt64 = 0
+    private var tail: UInt64 = 0
+    private var tailLength = 0
+
+    init() {
+        state = (0x16f1_1fe8_9b0d_677c, 0xb480_a793_d8e6_c86c,
+                 0x6fe2_e5aa_f078_ebc9, 0x14f9_94a4_c525_9381)
+    }
+
+    private static func diffuse(_ input: UInt64) -> UInt64 {
+        var x = input &* 0x6eed_0e9d_a4d9_4a4f
+        let a = x >> 32
+        let b = x >> 60
+        x ^= a >> b
+        return x &* 0x6eed_0e9d_a4d9_4a4f
+    }
+
+    private static func readUInt64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8)
+        }
+        return value
+    }
+
+    private static func readPartial(_ bytes: [UInt8], _ offset: Int,
+                                    _ count: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for index in 0..<count {
+            value |= UInt64(bytes[offset + index]) << (UInt64(index) * 8)
+        }
+        return value
+    }
+
+    private static func littleEndianBytes(_ value: UInt64) -> [UInt8] {
+        var result = [UInt8](repeating: 0, count: 8)
+        for index in 0..<8 {
+            result[index] = UInt8((value >> (UInt64(index) * 8)) & 0xff)
+        }
+        return result
+    }
+
+    private mutating func push(_ value: UInt64) {
+        let a = Self.diffuse(state.0 ^ value)
+        state.0 = state.1
+        state.1 = state.2
+        state.2 = state.3
+        state.3 = a
+        written &+= 8
+    }
+
+    mutating func write(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        let copied = min(8 - tailLength, bytes.count)
+        var first = Self.littleEndianBytes(tail)
+        for index in 0..<copied {
+            first[tailLength + index] = bytes[index]
+        }
+        guard copied + tailLength == 8 else {
+            tailLength += copied
+            tail = Self.readUInt64(first, 0)
+            return
+        }
+        push(Self.readUInt64(first, 0))
+        tailLength = 0
+        tail = 0
+
+        var offset = copied
+        let rest = bytes.count - copied
+        let bulkEnd = rest & ~0x1f
+        while offset - copied < bulkEnd {
+            state.0 = Self.diffuse(state.0 ^ Self.readUInt64(bytes, offset))
+            state.1 = Self.diffuse(state.1 ^ Self.readUInt64(bytes, offset + 8))
+            state.2 = Self.diffuse(state.2 ^ Self.readUInt64(bytes, offset + 16))
+            state.3 = Self.diffuse(state.3 ^ Self.readUInt64(bytes, offset + 24))
+            offset += 32
+            written &+= 32
+        }
+        let excessive = bytes.count - offset
+        switch excessive {
+        case 0:
+            break
+        case 1...7:
+            tail = Self.readPartial(bytes, offset, excessive)
+            tailLength = excessive
+        case 8:
+            push(Self.readUInt64(bytes, offset))
+        case 9...15:
+            push(Self.readUInt64(bytes, offset))
+            tail = Self.readPartial(bytes, offset + 8, excessive - 8)
+            tailLength = excessive - 8
+        case 16:
+            let a = Self.diffuse(state.0 ^ Self.readUInt64(bytes, offset))
+            let b = Self.diffuse(state.1 ^ Self.readUInt64(bytes, offset + 8))
+            state.0 = state.2
+            state.1 = state.3
+            state.2 = a
+            state.3 = b
+            written &+= 16
+        case 17...23:
+            let a = Self.diffuse(state.0 ^ Self.readUInt64(bytes, offset))
+            let b = Self.diffuse(state.1 ^ Self.readUInt64(bytes, offset + 8))
+            state.0 = state.2
+            state.1 = state.3
+            state.2 = a
+            state.3 = b
+            tail = Self.readPartial(bytes, offset + 16, excessive - 16)
+            tailLength = excessive - 16
+            written &+= 16
+        case 24:
+            let a = Self.diffuse(state.0 ^ Self.readUInt64(bytes, offset))
+            let b = Self.diffuse(state.1 ^ Self.readUInt64(bytes, offset + 8))
+            let c = Self.diffuse(state.2 ^ Self.readUInt64(bytes, offset + 16))
+            state.0 = state.3
+            state.1 = a
+            state.2 = b
+            state.3 = c
+            written &+= 24
+        default:
+            let a = Self.diffuse(state.0 ^ Self.readUInt64(bytes, offset))
+            let b = Self.diffuse(state.1 ^ Self.readUInt64(bytes, offset + 8))
+            let c = Self.diffuse(state.2 ^ Self.readUInt64(bytes, offset + 16))
+            state.0 = state.3
+            state.1 = a
+            state.2 = b
+            state.3 = c
+            tail = Self.readPartial(bytes, offset + 24, excessive - 24)
+            tailLength = excessive - 24
+            written &+= 24
+        }
+    }
+
+    /// Rust `Hasher::write_usize`：64 位目标上按小端写 8 字节。
+    mutating func writeLength(_ length: Int) {
+        write(Self.littleEndianBytes(UInt64(length)))
+    }
+
+    func finish() -> UInt64 {
+        let a: UInt64
+        if tailLength > 0 {
+            a = Self.diffuse(
+                state.0 ^ Self.readPartial(Self.littleEndianBytes(tail), 0, tailLength))
+        } else {
+            a = state.0
+        }
+        return Self.diffuse(a ^ state.1 ^ state.2 ^ state.3
+            ^ (written &+ UInt64(tailLength)))
+    }
+
+    /// quinn-plaintext 的 8 字节 tag（大端写入包尾）。
+    static func packetTag(header: [UInt8], payload: [UInt8]) -> UInt64 {
+        var hasher = QUICSeaHasher()
+        hasher.writeLength(header.count)
+        hasher.write(header)
+        hasher.writeLength(payload.count)
+        hasher.write(payload)
+        return hasher.finish()
+    }
+}
+
+enum QUICPacketProtectionKind {
+    case tls
+    case plaintext
+}
+
+/// 一个方向（读或写）的包保护状态。
+///
+/// `.tls` 时 key/iv/hp 都从 traffic secret 用 HKDF-Expand-Label 派生；
+/// `.plaintext` 时对应 quinn-plaintext 0.3.0：不加密、不做头保护
+/// （`sample_size=0`），载荷末尾 8 字节是 SeaHash(header+payload)。
 struct QUICPacketProtection {
+    let kind: QUICPacketProtectionKind
     let suite: QUICCipherSuite
     /// RFC 9001 §6 的 traffic secret，用来派生下一个 Key Phase。
     let secret: [UInt8]
@@ -78,32 +256,49 @@ struct QUICPacketProtection {
     let iv: [UInt8]
     let headerKey: [UInt8]
 
+    /// EasyTier `quic://` 的 plaintext 模式。
+    static func plaintext() -> QUICPacketProtection {
+        QUICPacketProtection(kind: .plaintext, secret: [],
+                             suite: .aes128GCM, headerKey: [])
+    }
+
+    var isPlaintext: Bool { kind == .plaintext }
+    /// 包尾完整性 tag 长度：plaintext 是 8，TLS 是 AEAD tag 16。
+    var tagLength: Int { isPlaintext ? 8 : suite.tagLength }
     init(secret: [UInt8], suite: QUICCipherSuite) {
-        self.init(secret: secret, suite: suite,
+        self.init(kind: .tls, secret: secret, suite: suite,
                   headerKey: QUICHKDF.expandLabel(
                     secret: secret, label: "quic hp",
                     context: [], length: suite.keyLength, hash: suite.hash))
     }
 
-    private init(secret: [UInt8], suite: QUICCipherSuite, headerKey: [UInt8]) {
+    private init(kind: QUICPacketProtectionKind, secret: [UInt8],
+                 suite: QUICCipherSuite, headerKey: [UInt8]) {
+        self.kind = kind
         self.suite = suite
         self.secret = secret
         self.headerKey = headerKey
-        self.key = QUICHKDF.expandLabel(secret: secret, label: "quic key",
-                                        context: [], length: suite.keyLength,
-                                        hash: suite.hash)
-        self.iv = QUICHKDF.expandLabel(secret: secret, label: "quic iv",
-                                       context: [], length: 12, hash: suite.hash)
+        if kind == .tls {
+            self.key = QUICHKDF.expandLabel(secret: secret, label: "quic key",
+                                            context: [], length: suite.keyLength,
+                                            hash: suite.hash)
+            self.iv = QUICHKDF.expandLabel(secret: secret, label: "quic iv",
+                                           context: [], length: 12, hash: suite.hash)
+        } else {
+            self.key = []
+            self.iv = []
+        }
     }
 
     /// RFC 9001 §6.1：next_secret = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)。
     /// §6.3 明确 header protection key 在 Key Update 时**不更新**，必须沿用。
     func nextPhase() -> QUICPacketProtection {
+        guard kind == .tls else { return self }
         let nextSecret = QUICHKDF.expandLabel(
             secret: secret, label: "quic ku", context: [],
             length: suite.hash.length, hash: suite.hash)
-        return QUICPacketProtection(secret: nextSecret, suite: suite,
-                                    headerKey: headerKey)
+        return QUICPacketProtection(kind: .tls, secret: nextSecret,
+                                    suite: suite, headerKey: headerKey)
     }
 
     func nonce(for packetNumber: UInt64) -> [UInt8] {
@@ -116,7 +311,17 @@ struct QUICPacketProtection {
         return nonce
     }
 
+    /// 返回「载荷 + 完整性 tag」。plaintext 直接把 tag 追加在明文载荷后；
+    /// TLS 返回 AEAD 密文（含 16 字节 tag）。
     func seal(packetNumber: UInt64, header: [UInt8], payload: [UInt8]) -> [UInt8]? {
+        if isPlaintext {
+            var result = payload
+            let tag = QUICSeaHasher.packetTag(header: header, payload: payload)
+            for shift in stride(from: 56, through: 0, by: -8) {
+                result.append(UInt8((tag >> UInt64(shift)) & 0xff))
+            }
+            return result
+        }
         guard let result = QUICAeadSeal(suite.bridge, Data(key),
                                         Data(nonce(for: packetNumber)),
                                         Data(header), Data(payload)) else {
@@ -125,7 +330,20 @@ struct QUICPacketProtection {
         return [UInt8](result)
     }
 
+    /// 输入「载荷 + tag」，校验后返回明文载荷。plaintext 校验 SeaHash tag。
     func open(packetNumber: UInt64, header: [UInt8], ciphertext: [UInt8]) -> [UInt8]? {
+        if isPlaintext {
+            guard ciphertext.count >= tagLength else { return nil }
+            let payload = Array(ciphertext.dropLast(tagLength))
+            var expected: UInt64 = 0
+            for byte in ciphertext.suffix(tagLength) {
+                expected = expected << 8 | UInt64(byte)
+            }
+            guard QUICSeaHasher.packetTag(header: header, payload: payload) == expected else {
+                return nil
+            }
+            return payload
+        }
         guard let result = QUICAeadOpen(suite.bridge, Data(key),
                                         Data(nonce(for: packetNumber)),
                                         Data(header), Data(ciphertext)) else {
@@ -136,6 +354,7 @@ struct QUICPacketProtection {
 
     /// 头保护掩码（5 字节）。sample 是 pnOffset+4 起的 16 字节密文。
     func headerMask(sample: [UInt8]) -> [UInt8] {
+        precondition(!isPlaintext, "plaintext 模式没有头保护")
         precondition(sample.count >= 16, "头保护 sample 必须 16 字节")
         let block = Array(sample.prefix(16))
         switch suite {

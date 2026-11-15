@@ -14,8 +14,9 @@ import Foundation
 ///   - `PeerCenterRpc` 上报/拉取直连 peer 延迟（官方 v2.6.4 的 peer center
 ///     只交换延迟，不交换地址）
 ///
-/// 未实现：KCP/QUIC/WireGuard 传输（QUIC 与官方 v2.6.4 的 plaintext QUIC
-/// 不兼容）、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、子网代理的内核 NAT、出口节点。
+/// 传输：TCP / UDP / WebSocket(ws,wss) / QUIC（官方 quinn-plaintext 0.3.0）。
+/// 未实现：KCP/WireGuard 传输、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、
+/// 子网代理的内核 NAT、出口节点。
 final class ETWireEngine: @unchecked Sendable {
     enum Status: Equatable {
         case stopped
@@ -88,6 +89,7 @@ final class ETWireEngine: @unchecked Sendable {
     private var listenerSockets: [ETTCPSocket] = []
     private var udpListeners: [ETUDPListener] = []
     private var webSocketListeners: [ETWebSocketListener] = []
+    private var quicListeners: [ETQUICListener] = []
     private var tickTimer: DispatchSourceTimer?
     private var dialTimer: DispatchSourceTimer?
     private var pendingDials: Set<String> = []
@@ -233,6 +235,9 @@ final class ETWireEngine: @unchecked Sendable {
         let currentWebSocketListeners = webSocketListeners
         webSocketListeners.removeAll()
         for listener in currentWebSocketListeners { listener.close() }
+        let currentQUICListeners = quicListeners
+        quicListeners.removeAll()
+        for listener in currentQUICListeners { listener.close() }
         return (currentLinks, currentListeners, currentUDPListeners)
     }
 
@@ -1103,6 +1108,29 @@ final class ETWireEngine: @unchecked Sendable {
                 } catch {
                     log("监听 \(raw) 失败：\(error.localizedDescription)")
                 }
+            case "quic":
+                do {
+                    let listener = try ETQUICListener(
+                        host: endpoint.host,
+                        port: endpoint.port
+                    )
+                    stateLock.lock()
+                    quicListeners.append(listener)
+                    stateLock.unlock()
+                    let thread = Thread { [weak self] in
+                        self?.acceptQUICLoop(listener)
+                    }
+                    thread.name = "et-quic-accept-\(endpoint.port)"
+                    thread.start()
+                    stateLock.lock()
+                    runningListenerURLs.append(
+                        "quic://\(endpoint.host):\(listener.localPort)"
+                    )
+                    stateLock.unlock()
+                    log("监听 quic://\(endpoint.host):\(listener.localPort)")
+                } catch {
+                    log("监听 \(raw) 失败：\(error.localizedDescription)")
+                }
             default:
                 log("暂不支持的监听传输：\(raw)")
             }
@@ -1176,6 +1204,30 @@ final class ETWireEngine: @unchecked Sendable {
         }
     }
 
+    private func acceptQUICLoop(_ listener: ETQUICListener) {
+        while status == .running {
+            do {
+                let tunnel = try listener.accept()
+                do {
+                    let link = try ETPeerLink.accept(
+                        engine: self,
+                        tunnel: tunnel,
+                        remoteDescription: tunnel.remoteDescription
+                    )
+                    addLink(link)
+                } catch {
+                    log("quic 入站握手失败：\(error.localizedDescription)")
+                    tunnel.close()
+                }
+            } catch {
+                if status == .running {
+                    log("quic accept 结束：\(error.localizedDescription)")
+                }
+                return
+            }
+        }
+    }
+
     private func startDialTimer() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         timer.schedule(deadline: .now() + 3, repeating: 3)
@@ -1225,6 +1277,16 @@ final class ETWireEngine: @unchecked Sendable {
                             engine: self,
                             tunnel: connection,
                             remoteDescription: connection.remoteDescription
+                        )
+                    } else if endpoint.scheme == "quic" {
+                        let tunnel = try ETQUICTunnel.connect(
+                            host: endpoint.host,
+                            port: endpoint.port
+                        )
+                        link = try ETPeerLink.connect(
+                            engine: self,
+                            tunnel: tunnel,
+                            remoteDescription: tunnel.remoteDescription
                         )
                     } else {
                         link = try ETPeerLink.connect(
