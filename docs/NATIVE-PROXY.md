@@ -770,7 +770,7 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 | TUIC | `EAimTY/tuic` | **GPLv3** | ❌ 不可用，需自写 |
 | Trojan | `p4gefau1t/trojan-go` | **GPLv3** | ❌ 不可用，自写（协议简单） |
 | AnyTLS | `anytls/anytls-go` | **无 LICENSE** | ❌ 不可用；只读了**线上格式**，实现是自写的 |
-| mieru | `enfein/mieru` | **GPLv3** | ❌ 需照规范另写 |
+| mieru | `enfein/mieru` | **GPLv3** | ✅ 已原生（4.28.2） |
 | 全部协议 | `NodePassProject/Anywhere` | **GPLv3** | ⚠️ 只可读架构思想，**不可抄代码**（会传染） |
 | 测试对端 | `SagerNet/sing-box` | **GPLv3** | 只在测试服务器上跑，**不链接进产物** |
 
@@ -865,7 +865,7 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
    controller/network ID）；补 EasyTier 状态 UI
 2. EasyTier 内核收尾（Spotier 验收清单里未打勾的项）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-4. 长尾协议：snell / mieru / sudoku 已原生；shadowquic（QUIC+JLS）、openvpn（L3+IP 栈）、masque（HTTP/3+UDP 数据面）仍走 mihomo
+4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque 均已原生；仅 masque 的 h2、HY2 的 gecko/端口跳跃等变体回退 mihomo
 5. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
 6. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
