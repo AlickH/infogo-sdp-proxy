@@ -26,7 +26,7 @@
 | ZeroTier（MPL Go 引擎 + iplink） | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | Go 桥 ad-hoc 网络拿到地址、Stop 解除读阻塞；NE/App 构建通过；真实网络端到端待验证 |
 | Sudoku（TCP；ascii/entropy/方向表/自定义表；pure + packed 下行） | `ne/Proxy/SDPDialer.swift` | 与 mihomo v1.19.34 服务端 8 组配置互操作，1MB 回显；App 构建通过 |
 | Mieru（TCP；XChaCha20 / PBKDF2 / 分段 / padding） | `ne/Proxy/SDPDialer.swift` | 与 mita v3.39 本机联调，1MB 回显 104 MB/s；ProxyProbe 159 MB/s |
-| ShadowsocksR（origin + plain，aes-128/192/256-cfb） | `ne/Proxy/SSRDialer.swift` | 本地测试服务器 + mihomo 客户端互通，50MB 554 MB/s（回环） |
+| ShadowsocksR（origin + auth_sha1_v4，aes-128/192/256-cfb，plain） | `ne/Proxy/SSRDialer.swift` | 上游 Python SSR 3.4.0 服务端 + 入库参考服务端双端互通，64/1200/8192/65536B 回显 |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
 | 可重复基准 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 三个用例（下/上/半关闭）全过 |
@@ -392,15 +392,26 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 
 ### 4.21 ShadowsocksR
 
-- 范围：`cipher` = aes-128/192/256-cfb、`protocol` = origin、`obfs` = plain。
-  auth_* / obfs_* 组合由 `supports()` 拒绝，继续走 Go。
+- 范围：`cipher` = aes-128/192/256-cfb、`protocol` = origin / auth_sha1_v4、
+  `obfs` = plain。其余 auth_* / obfs_* 组合由 `supports()` 拒绝，继续走 Go。
+- 分层（与上游一致）：明文 → protocol → 流加密 → obfs → TCP；
+  收方向反过来。protocol 在加密前，obfs 在加密后。
+- auth_sha1_v4：数据帧为
+  `2B BE 帧长 | 2B LE crc32(帧长)&0xffff | 随机长度字段 | 数据 | 4B LE adler32`；
+  客户端第一帧插入 12B `timestamp(LE)+clientID+connectionID(LE)`，CRC 换成
+  `crc32(帧长 + "auth_sha1_v4" + key)`，末尾 10B 是
+  `HMAC-SHA1(写IV+key, 帧[:-10])`。clientID 在同一拨号器内复用，
+  connectionID 单调递增（服务端按它做重放保护）。
 - 密钥派生：OpenSSL `EVP_BytesToKey`（MD5 迭代，无 salt）；CFB 是 CFB128。
   两者都用 `openssl enc -aes-256-cfb` 做过逐字节校验。
-- 线上：客户端 16 字节 IV + CFB(目标地址 + 数据)；服务端 16 字节 IV + CFB(数据)；
-  地址是 SOCKS5 的 ATYP+ADDR+PORT。
-- 一个 Swift 写的小测试服务器（只做 origin/plain）跑在 127.0.0.1，先用
-  **mihomo 的 ssr 出站**拉通（独立实现验证服务器），再用本客户端拉通；
-  cfx 的 CFB 与 OpenSSL 一致。测试服务器不入库、不链接进 App。
+- 线上：客户端 16 字节 IV + CFB(protocol 帧)；服务端 16 字节 IV + CFB(protocol 帧)；
+  首帧明文里是 SOCKS5 的 ATYP+ADDR+PORT。
+- 测试基础设施：`Tools/SSRServer/ssr_server.py` 是按公开格式独立实现的
+  **服务端方向**参考服务端（不是上游代码），`scripts/run-ssr-auth-selftest.sh`
+  用它跑 origin/auth_sha1_v4 × aes-128/192/256-cfb 的 64/1200/8192/65536B
+  回显。参考服务端本身还与**上游 Python SSR 3.4.0 客户端**做过互操作；
+  原生客户端也直接对上游 Python SSR 3.4.0 **服务端**跑通
+  auth_sha1_v4 64/8192/65536B（2026-11-15）。
 - `SSRStream.start` 的发送回调里必须**强持有 self**，否则 stream 在
   `start` 返回时就释放，completion 永远不回调（这个 bug 第一次跑就是超时）。
 

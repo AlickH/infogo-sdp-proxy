@@ -5,19 +5,34 @@ import Network
 
 /// ShadowsocksR（SSR）客户端。
 ///
-/// 目前只做最基础的一组：`cipher` = aes-128/192/256-cfb、
-/// `protocol` = origin、`obfs` = plain。其它 protocol/obfs 组合由
-/// `supports()` 拒绝，继续走 Go（mihomo）。
+/// ── 分层 ─────────────────────────────────────────────────────────────────
 ///
-/// 线上格式：
+/// SSR 在 Shadowsocks 的「IV + 流加密」之外又加了两层，顺序是：
+///
+///     明文 → protocol（本文件 SSROrigin / SSRAuthSHA1V4）→ 流加密
+///          → obfs（SSRPlainObfs）→ TCP
+///
+/// 收方向反过来：TCP → obfs 解码 → 流解密 → protocol 解码 → 明文。
+/// 也就是说 protocol 处理**加密前**的字节，obfs 处理**加密后**的字节。
+///
+/// 已实现：
+///   - cipher：aes-128/192/256-cfb（CFB128，与 OpenSSL EVP 一致）
+///   - protocol：origin、auth_sha1_v4
+///   - obfs：plain
+/// 其它组合由 `supports()` 拒绝，继续走 Go（mihomo）——不静默降级。
+///
+/// ── 线上格式（origin + plain）────────────────────────────────────────────
 ///
 ///     TCP 连接
 ///     客户端：16 字节随机 IV + CFB 加密(目标地址 + 数据)
 ///     服务端：16 字节随机 IV + CFB 加密(数据)
 ///     地址是 SOCKS5 的 ATYP+ADDR+PORT
 ///
-/// 密钥派生与 OpenSSL 的 EVP_BytesToKey 一致（MD5 迭代），
-/// CFB 是 CFB128，和 `openssl enc -aes-256-cfb` 逐字节一致。
+/// auth_sha1_v4 在这之上把明文切成一帧帧（每帧 2+2+随机长度+数据+4 校验），
+/// 第一帧前 12 字节是 timestamp/clientID/connectionID，并用
+/// HMAC-SHA1(写 IV + key) 认证。
+///
+/// 密钥派生与 OpenSSL 的 EVP_BytesToKey 一致（MD5 迭代）。
 final class SSRDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ssr", "shadowsocksr"] }
 
@@ -27,7 +42,17 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
     private let password: String
     private let cipher: String
     private let keyLength: Int
+    private let protocolName: String
+    private let protocolParam: String
+    private let obfsName: String
+    private let obfsParam: String
     private let config: [String: String]
+
+    /// SSR 的 auth_* 协议要求同一客户端在多条连接间复用 clientID，
+    /// connectionID 单调递增（服务端按它做重放保护）。按拨号器共享。
+    private let authLock = NSLock()
+    private var authClientID = Data((0..<4).map { _ in UInt8.random(in: 0...255) })
+    private var authConnectionID: UInt32 = UInt32.random(in: 0...0xFF_FFFF)
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -38,6 +63,12 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         self.password = config["password"] ?? ""
         self.cipher = (config["cipher"] ?? "").lowercased()
         self.keyLength = Self.keyLength(for: cipher)
+        let proto = (config["protocol"] ?? "origin").lowercased()
+        self.protocolName = proto.isEmpty ? "origin" : proto
+        self.protocolParam = config["protocol-param"] ?? config["protocol_param"] ?? ""
+        let obfs = (config["obfs"] ?? "plain").lowercased()
+        self.obfsName = obfs.isEmpty ? "plain" : obfs
+        self.obfsParam = config["obfs-param"] ?? config["obfs_param"] ?? ""
     }
 
     static func keyLength(for cipher: String) -> Int {
@@ -59,7 +90,7 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         }
         let proto = (config["protocol"] ?? "origin").lowercased()
         let obfs = (config["obfs"] ?? "plain").lowercased()
-        return proto == "origin" && obfs == "plain"
+        return SSRProtocolKind.named(proto) != nil && SSRObfsKind.named(obfs) != nil
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -77,21 +108,73 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("ssr 需要 password")))
             return
         }
+        guard let protocolKind = SSRProtocolKind.named(protocolName) else {
+            completion(.failure(DialerError.badConfig(
+                "ssr 暂不支持 protocol=\(protocolName)")))
+            return
+        }
+        guard let obfsKind = SSRObfsKind.named(obfsName) else {
+            completion(.failure(DialerError.badConfig(
+                "ssr 暂不支持 obfs=\(obfsName)")))
+            return
+        }
         guard let address = SOCKS5Address.encode(host: host, port: targetPort) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
         let key = SSRKey.derive(password: password, length: keyLength)
+        let auth = nextAuth()
+        let config = SSRStreamConfig(
+            key: key,
+            target: Data(address),
+            protocolKind: protocolKind,
+            protocolParam: protocolParam,
+            obfsKind: obfsKind,
+            obfsParam: obfsParam,
+            obfsHost: server,
+            obfsPort: port,
+            auth: auth)
         ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                let stream = SSRStream(conn: conn, key: key, target: Data(address), queue: queue)
+                let stream = SSRStream(conn: conn, config: config, queue: queue)
                 stream.start(completion: completion)
             }
         }
     }
+
+    /// 取一份 (clientID, connectionID)：connectionID 每次 +1。
+    private func nextAuth() -> SSRAuthIdentity {
+        authLock.lock()
+        defer { authLock.unlock() }
+        if authConnectionID >= 0xFF00_0000 {
+            authClientID = Data((0..<4).map { _ in UInt8.random(in: 0...255) })
+            authConnectionID = UInt32.random(in: 0...0xFF_FFFF)
+        }
+        authConnectionID &+= 1
+        return SSRAuthIdentity(clientID: authClientID,
+                               connectionID: authConnectionID)
+    }
+}
+
+/// 一条 SSR 连接的 protocol/obfs 组合与密钥。
+struct SSRStreamConfig {
+    let key: Data
+    let target: Data
+    let protocolKind: SSRProtocolKind
+    let protocolParam: String
+    let obfsKind: SSRObfsKind
+    let obfsParam: String
+    let obfsHost: String
+    let obfsPort: UInt16
+    let auth: SSRAuthIdentity
+}
+
+struct SSRAuthIdentity {
+    let clientID: Data
+    let connectionID: UInt32
 }
 
 /// EVP_BytesToKey（MD5，无 salt，一次迭代），和 OpenSSL 一致。
@@ -110,6 +193,308 @@ enum SSRKey {
         return out.prefix(length)
     }
 }
+
+// MARK: - protocol 层（明文 ↔ 协议帧）
+
+enum SSRProtocolKind {
+    case origin
+    case authSHA1V4
+
+    static func named(_ name: String) -> SSRProtocolKind? {
+        switch name {
+        case "", "origin": return .origin
+        case "auth_sha1_v4": return .authSHA1V4
+        default: return nil
+        }
+    }
+
+    func make(key: Data, iv: Data, auth: SSRAuthIdentity) -> SSRProtocolClient {
+        switch self {
+        case .origin:
+            return SSROriginProtocol()
+        case .authSHA1V4:
+            return SSRAuthSHA1V4(key: key, iv: iv, auth: auth)
+        }
+    }
+}
+
+protocol SSRProtocolClient: AnyObject {
+    /// 明文 → 协议帧（之后交给加密层）。
+    func preEncrypt(_ data: Data) -> Data
+    /// 解密后的字节 → 明文。协议错误必须抛出，不能静默放行。
+    func postDecrypt(_ data: Data) throws -> Data
+}
+
+enum SSRProtocolError: LocalizedError {
+    case invalidLength(Int)
+    case crcMismatch
+    case checksumMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidLength(let n): return "SSR 协议帧长度非法：\(n)"
+        case .crcMismatch: return "SSR 协议帧 CRC32 不匹配"
+        case .checksumMismatch: return "SSR 协议帧 adler32 不匹配"
+        }
+    }
+}
+
+/// origin：protocol 层不存在，直接透传。
+final class SSROriginProtocol: SSRProtocolClient {
+    func preEncrypt(_ data: Data) -> Data { data }
+    func postDecrypt(_ data: Data) throws -> Data { data }
+}
+
+/// auth_sha1_v4。
+///
+/// 数据帧（双向）：
+///
+///     2B BE 帧长 | 2B LE crc32(帧长两字节)&0xffff | 随机长度字段 | 数据 | 4B LE adler32
+///
+/// 随机长度字段：<128 用 1 字节 (len+1)；否则 0xFF + 2B BE (len+3)。
+///
+/// 客户端第一帧换成 auth 头：在同样结构里放 12 字节
+/// timestamp(LE) + clientID + connectionID(LE)，校验和从 CRC32 换成
+/// CRC32(packedLen + "auth_sha1_v4" + key)，末尾加
+/// HMAC-SHA1(写IV + key, 帧去掉末尾10字节)[:10]。
+final class SSRAuthSHA1V4: SSRProtocolClient {
+    private static let unitLength = 8100
+    private static let salt = Data("auth_sha1_v4".utf8)
+
+    private let key: Data
+    private let iv: Data
+    private let auth: SSRAuthIdentity
+    private var buffer = Data()
+    private var sentHeader = false
+
+    init(key: Data, iv: Data, auth: SSRAuthIdentity) {
+        self.key = key
+        self.iv = iv
+        self.auth = auth
+    }
+
+    func preEncrypt(_ data: Data) -> Data {
+        var out = Data()
+        var rest = data
+        if !sentHeader {
+            let headSize = SSRWire.headSize(rest, defaultValue: 30)
+            let dataLength = min(rest.count, headSize + Int.random(in: 0...31))
+            out.append(packAuthData(Data(rest.prefix(dataLength))))
+            rest = Data(rest.dropFirst(dataLength))
+            sentHeader = true
+        }
+        while rest.count > Self.unitLength {
+            out.append(packData(Data(rest.prefix(Self.unitLength))))
+            rest = Data(rest.dropFirst(Self.unitLength))
+        }
+        if !rest.isEmpty { out.append(packData(rest)) }
+        return out
+    }
+
+    func postDecrypt(_ data: Data) throws -> Data {
+        buffer.append(data)
+        var out = Data()
+        // Data 的 startIndex 在 removeFirst 之后**不是 0**（Foundation 会
+        // 保留原索引），所以这里一律用绝对索引，最后再把已消费部分整体
+        // 换成一份新的 Data（顺带把 startIndex 归零）。
+        var pos = buffer.startIndex
+        let end = buffer.endIndex
+        while end - pos > 4 {
+            let length = Int(SSRWire.be16(buffer, pos))
+            if length >= 8192 || length < 7 {
+                throw SSRProtocolError.invalidLength(length)
+            }
+            if end - pos < length { break }
+            let crc = UInt16(truncatingIfNeeded:
+                SSRWire.crc32IEEE(Data(buffer[pos..<(pos + 2)])))
+            let expectedCRC = UInt16(buffer[pos + 2]) | UInt16(buffer[pos + 3]) << 8
+            if crc != expectedCRC { throw SSRProtocolError.crcMismatch }
+            let bodyStart = pos
+            let bodyEnd = pos + length - 4
+            if SSRWire.adler32(Data(buffer[bodyStart..<bodyEnd]))
+                != SSRWire.le32(buffer, bodyEnd) {
+                throw SSRProtocolError.checksumMismatch
+            }
+            let head = Int(buffer[pos + 4])
+            let payloadStart = head < 255 ? head + 4
+                : Int(SSRWire.be16(buffer, pos + 5)) + 4
+            if payloadStart > length - 4 { throw SSRProtocolError.invalidLength(length) }
+            out.append(contentsOf: buffer[(pos + payloadStart)..<bodyEnd])
+            pos += length
+        }
+        if pos > buffer.startIndex { buffer = Data(buffer[pos...]) }
+        return out
+    }
+
+    private func packData(_ payload: Data) -> Data {
+        var frame = SSRWire.randomField(payload.count) + payload
+        let dataLength = frame.count + 8
+        let lengthBytes = SSRWire.be16(UInt16(dataLength))
+        let crc = UInt16(truncatingIfNeeded: SSRWire.crc32IEEE(lengthBytes))
+        var out = Data()
+        out.append(lengthBytes)
+        out.append(UInt8(crc & 0xFF))
+        out.append(UInt8(crc >> 8))
+        out.append(frame)
+        out.append(SSRWire.le32(SSRWire.adler32(out)))
+        return out
+    }
+
+    private func packAuthData(_ first: Data) -> Data {
+        let authData = first.count + 12
+        let randLength = SSRWire.randomFieldLength(authData)
+        let prefixLength = randLength < 128 ? 1 : 3
+        let packedLength = 2 + 4 + prefixLength + randLength + authData + 10
+        var crcInput = SSRWire.be16(UInt16(packedLength))
+        crcInput.append(Self.salt)
+        crcInput.append(key)
+        let crc = SSRWire.crc32IEEE(crcInput)
+
+        var frame = Data()
+        frame.append(SSRWire.be16(UInt16(packedLength)))
+        frame.append(SSRWire.le32(crc))
+        frame.append(SSRWire.randomFieldBytes(randLength))
+        let timestamp = UInt32(truncatingIfNeeded:
+            Int(Date().timeIntervalSince1970))
+        frame.append(SSRWire.le32(timestamp))
+        frame.append(auth.clientID)
+        frame.append(SSRWire.le32(auth.connectionID))
+        frame.append(first)
+        let mac = HMAC<Insecure.SHA1>.authenticationCode(
+            for: frame, using: SymmetricKey(data: iv + key))
+        frame.append(contentsOf: mac.prefix(10))
+        return frame
+    }
+}
+
+/// SSR 协议层的公共字节工具。
+enum SSRWire {
+    static func be16(_ value: UInt16) -> Data {
+        Data([UInt8(value >> 8), UInt8(value & 0xFF)])
+    }
+
+    static func le32(_ value: UInt32) -> Data {
+        Data([UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF),
+              UInt8((value >> 16) & 0xFF), UInt8((value >> 24) & 0xFF)])
+    }
+
+    static func be16(_ data: Data, _ offset: Int) -> UInt16 {
+        guard offset + 1 < data.count else { return 0 }
+        return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+    }
+
+    static func le32(_ data: Data, _ offset: Int) -> UInt32 {
+        guard offset + 3 < data.count else { return 0 }
+        return UInt32(data[offset]) | UInt32(data[offset + 1]) << 8
+            | UInt32(data[offset + 2]) << 16 | UInt32(data[offset + 3]) << 24
+    }
+
+    /// CRC32（IEEE，反射多项式 0xEDB88320），与 zlib/Python 的 binascii.crc32
+    /// 一致。SSR 的协议帧用它做完整性前缀。
+    static func crc32IEEE(_ data: Data) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in data {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+
+    static func adler32(_ data: Data) -> UInt32 {
+        var a: UInt32 = 1
+        var b: UInt32 = 0
+        for byte in data {
+            a = (a + UInt32(byte)) % 65521
+            b = (b + a) % 65521
+        }
+        return (b << 16) | a
+    }
+
+    /// 随机长度字段的**长度**（不含前缀），与上游 rnd_data 的选择一致。
+    static func randomFieldLength(_ size: Int) -> Int {
+        if size > 1200 { return 0 }
+        if size > 400 { return Int.random(in: 0..<256) }
+        return Int.random(in: 0..<512)
+    }
+
+    /// 随机长度字段本身（前缀 + 随机字节），长度由 size 规则选取。
+    static func randomField(_ size: Int) -> Data {
+        randomFieldBytes(randomFieldLength(size))
+    }
+
+    /// 指定随机字节数的长度字段（auth 头要先算总长再生成，必须复用同一个数）。
+    static func randomFieldBytes(_ length: Int) -> Data {
+        let padding = Data((0..<length).map { _ in UInt8.random(in: 0...255) })
+        if length < 128 {
+            var out = Data([UInt8(length + 1)])
+            out.append(padding)
+            return out
+        }
+        var out = Data([0xFF])
+        out.append(be16(UInt16(length + 3)))
+        out.append(padding)
+        return out
+    }
+
+    /// 目标地址头长度（SOCKS5 ATYP 决定），与上游 get_head_size 一致。
+    static func headSize(_ data: Data, defaultValue: Int) -> Int {
+        guard data.count >= 2 else { return defaultValue }
+        switch data[0] & 7 {
+        case 1: return 7
+        case 4: return 19
+        case 3: return 4 + Int(data[1])
+        default: return defaultValue
+        }
+    }
+}
+
+// MARK: - obfs 层（加密后的字节 ↔ 线上字节）
+
+enum SSRObfsKind {
+    case plain
+
+    static func named(_ name: String) -> SSRObfsKind? {
+        switch name {
+        case "", "plain": return .plain
+        default: return nil
+        }
+    }
+
+    var overhead: Int {
+        switch self {
+        case .plain: return 0
+        }
+    }
+
+    func make(param: String, host: String, port: UInt16, key: Data,
+              ivLength: Int) -> SSRObfsClient {
+        switch self {
+        case .plain:
+            return SSRPlainObfs()
+        }
+    }
+}
+
+protocol SSRObfsClient: AnyObject {
+    var overhead: Int { get }
+    /// 加密后的字节 → 线上字节（握手阶段可能只产出手握手数据）。
+    func encode(_ data: Data) -> Data
+    /// 线上字节 → 加密后的字节。
+    func decode(_ data: Data) -> Data
+    /// 握手完成后才可以发送的、之前暂存的数据。
+    func takePending() -> Data
+}
+
+final class SSRPlainObfs: SSRObfsClient {
+    let overhead = 0
+    func encode(_ data: Data) -> Data { data }
+    func decode(_ data: Data) -> Data { data }
+    func takePending() -> Data { Data() }
+}
+
+// MARK: - 流
 
 /// CFB128 流式加解密；CommonCrypto 的实现与 OpenSSL 逐字节一致。
 final class SSRCFB {
@@ -157,11 +542,17 @@ final class SSRCFB {
 final class SSRStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection
     private let queue: DispatchQueue
+    private let config: SSRStreamConfig
     private let key: Data
-    private let target: Data
 
     private var encryptor: SSRCFB?
     private var decryptor: SSRCFB?
+    private var protocolLayer: SSRProtocolClient?
+    private var obfs: SSRObfsClient?
+    private var writeIV = Data()
+    private var ivSent = false
+    private var cipherBuffer = Data()
+
     private var inbound = Data()
     private var eof = false
     private var failure: Error?
@@ -174,10 +565,10 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, key: Data, target: Data, queue: DispatchQueue) {
+    init(conn: NWConnection, config: SSRStreamConfig, queue: DispatchQueue) {
         self.conn = conn
-        self.key = key
-        self.target = target
+        self.config = config
+        self.key = config.key
         self.queue = queue
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
@@ -192,22 +583,26 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
     }
 
     func start(completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let iv = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
-        guard let encryptor = SSRCFB(key: key, iv: iv, encrypt: true) else {
+        writeIV = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+        guard let encryptor = SSRCFB(key: key, iv: writeIV, encrypt: true) else {
             completion(.failure(DialerError.transport("ssr 初始化加密失败")))
             return
         }
         self.encryptor = encryptor
-        var first = iv
-        first.append(encryptor.process(target))
-        // 这里必须强持有 self：completion 返回前没有别人保留 stream
-        conn.send(content: first, completion: .contentProcessed { error in
+        self.protocolLayer = config.protocolKind.make(key: key, iv: writeIV,
+                                                      auth: config.auth)
+        self.obfs = config.obfsKind.make(param: config.obfsParam,
+                                         host: config.obfsHost,
+                                         port: config.obfsPort,
+                                         key: key, ivLength: 16)
+        // completion 返回前没有别人保留 stream，所以闭包里强持有 self。
+        sendThroughLayers(config.target) { error in
             if let error {
-                completion(.failure(DialerError.transport("ssr 请求发送失败：\(error)")))
-                return
+                completion(.failure(error))
+            } else {
+                completion(.success(self))
             }
-            completion(.success(self))
-        })
+        }
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
@@ -215,14 +610,13 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
             completion(failure ?? DialerError.transport("ssr 连接已关闭"))
             return
         }
-        guard let encryptor else {
+        guard encryptor != nil else {
             completion(DialerError.transport("ssr 还没开始"))
             return
         }
-        let encrypted = encryptor.process(data)
-        conn.send(content: encrypted, completion: .contentProcessed { error in
+        sendThroughLayers(data) { error in
             completion(error.map { DialerError.transport("ssr 发送失败：\($0)") })
-        })
+        }
     }
 
     func receive(maximumLength: Int,
@@ -256,30 +650,41 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         conn.cancel()
     }
 
+    // MARK: 发送
+
+    private func sendThroughLayers(_ data: Data,
+                                   completion: @escaping (Error?) -> Void) {
+        guard let encryptor, let protocolLayer, let obfs else {
+            completion(DialerError.transport("ssr 层未初始化"))
+            return
+        }
+        let framed = protocolLayer.preEncrypt(data)
+        var encrypted = encryptor.process(framed)
+        if !ivSent {
+            encrypted = writeIV + encrypted
+            ivSent = true
+        }
+        var wire = obfs.encode(encrypted)
+        wire.append(obfs.takePending())
+        sendWire(wire, completion: completion)
+    }
+
+    private func sendWire(_ data: Data, completion: @escaping (Error?) -> Void) {
+        guard !data.isEmpty else {
+            completion(nil)
+            return
+        }
+        conn.send(content: data, completion: .contentProcessed { error in
+            completion(error)
+        })
+    }
+
+    // MARK: 接收
+
     private func pump() {
         guard !closed, failure == nil, !eof, !reading else { return }
         if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
         reading = true
-        if decryptor == nil {
-            StreamRead.exactly(conn, 16, queue: queue) { [weak self] result in
-                guard let self else { return }
-                self.reading = false
-                switch result {
-                case .failure(let error):
-                    self.fail(error)
-                case .success(.none):
-                    self.fail(DialerError.transport("ssr 服务器没有发送 IV"))
-                case .success(.some(let iv)):
-                    guard let decryptor = SSRCFB(key: self.key, iv: iv, encrypt: false) else {
-                        self.fail(DialerError.transport("ssr 初始化解密失败"))
-                        return
-                    }
-                    self.decryptor = decryptor
-                    self.pump()
-                }
-            }
-            return
-        }
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
             [weak self] data, _, isDone, error in
             guard let self else { return }
@@ -288,16 +693,55 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
                 self.fail(error)
                 return
             }
-            if let data, !data.isEmpty, let decryptor = self.decryptor {
-                self.inbound.append(decryptor.process(data))
+            if let data, !data.isEmpty, let obfs = self.obfs {
+                let decoded = obfs.decode(data)
+                if !decoded.isEmpty { self.processCiphertext(decoded) }
+                let pending = obfs.takePending()
+                if !pending.isEmpty {
+                    self.sendWire(pending) { [weak self] error in
+                        if let error { self?.fail(error) }
+                    }
+                }
                 self.deliver()
             }
+            if self.failure != nil { return }
             if isDone {
                 self.eof = true
                 self.deliver()
                 return
             }
             self.pump()
+        }
+    }
+
+    /// 解密后的协议字节 → 明文。首个 16 字节是服务端写 IV（obfs 层之后）。
+    private func processCiphertext(_ data: Data) {
+        if decryptor == nil {
+            cipherBuffer.append(data)
+            guard cipherBuffer.count >= 16 else { return }
+            let iv = Data(cipherBuffer.prefix(16))
+            let rest = Data(cipherBuffer.dropFirst(16))
+            cipherBuffer.removeAll()
+            guard let decryptor = SSRCFB(key: key, iv: iv, encrypt: false) else {
+                fail(DialerError.transport("ssr 初始化解密失败"))
+                return
+            }
+            self.decryptor = decryptor
+            processCleartext(rest)
+            return
+        }
+        processCleartext(data)
+    }
+
+    private func processCleartext(_ data: Data) {
+        guard !data.isEmpty, let decryptor, let protocolLayer else { return }
+        do {
+            let plain = try protocolLayer.postDecrypt(decryptor.process(data))
+            if !plain.isEmpty {
+                inbound.append(plain)
+            }
+        } catch {
+            fail(error)
         }
     }
 
