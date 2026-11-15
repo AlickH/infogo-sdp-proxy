@@ -146,10 +146,17 @@ secure mode 的 relay 数据面（两个 Swift 节点都不监听、强制经官
 EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-relay-interop.sh
 ```
 
-脚本起官方 `--secure-mode` 节点监听 `tcp://127.0.0.1:21250`，两个 Swift 节点
-都以 secure mode 接入并**不监听**（listener 传 `-`）。A 向 B 发 ICMP/UDP 时
-A 先和 B 做 `RelayHandshake`（Noise_IK），握手期间的数据包会缓冲，会话建立
-后补发；官方节点只按 `to_peer_id` 转发密文。
+脚本跑两个场景：
+
+1. 官方 `--secure-mode` 节点监听 `tcp://127.0.0.1:21250`，两个 Swift 节点都
+   以 secure mode 接入并**不监听**（listener 传 `-`）。A 向 B 发 ICMP/UDP 时
+   A 先和 B 做 `RelayHandshake`（Noise_IK），握手期间的数据包会缓冲，会话建立
+   后补发；官方节点只按 `to_peer_id` 转发密文。
+2. 再用一个**官方 secure 节点**（`--no-listener`、`-n 127.0.0.1/32`）作
+   relay 会话的 responder：Swift A 经官方中继向它发 UDP，双方用 Noise_IK
+   建会话，官方节点解密后 NAT 到主机 UDP:9999。这一场景用 snow 的 responder
+   校验了 Swift 的 Noise_IK 是否逐字节兼容（ICMP 不是官方子网代理的服务，
+   脚本只断言 UDP 回包）。
 
 UDP 传输用另一个脚本验证（官方只开 `udp://` 监听）：
 
@@ -196,7 +203,10 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   握手期间缓冲了 2 个数据包并 `relay 会话建立后发送缓冲数据包`；B 侧出现
   `relay 会话应答 peer=...(action=create)`；随后双向 ICMP 与 UDP:9999 服务
   全部通（results: sent=10 replies=9 udpReplies=5），P2P 尝试失败后持续
-  回退中继。
+  回退中继。另用官方 secure 节点作 responder（`--no-listener` 且经官方中继
+  连接），Swift 侧 `relay 会话建立 peer=... action=create` 后连续收到 4 个
+  经官方加密的 UDP 回包（`udpReplies=4`），证明 Noise_IK 与 snow 的
+  responder 逐字节兼容，且两个方向的数据面 AEAD 都对得上。
 - **secure mode 已实测**：官方 `--secure-mode` 节点与两个 Swift Secure 节点
   完成 Noise_XX（官方侧 `new peer connection added`，Swift 侧打印 Noise 静态
   公钥），A/B 直连链路上的双向 ICMP 与 UDP 服务都通；官方 `easytier-cli route`

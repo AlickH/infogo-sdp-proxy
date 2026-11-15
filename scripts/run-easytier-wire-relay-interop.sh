@@ -109,7 +109,58 @@ if ! grep -q "没有可用的 listener（对端未监听）" /tmp/easytier-relay
   echo "FAIL: 预期 A/B 无直连（B 没有报告对端未监听）" >&2
   exit 1
 fi
+kill "$B_PID" "$CORE_PID" 2>/dev/null || true
+sleep 1
+
+echo
+echo "########## 场景 2：Swift 与**官方** secure 节点做端到端 relay 会话 ##########"
+echo "（用 snow 的 responder 校验我们的 Noise_IK 是否逐字节兼容）"
+python3 - <<'PY' >/tmp/easytier-relay-udp-echo.log 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 9999))
+while True:
+    data, addr = s.recvfrom(4096)
+    s.sendto(b"echo:" + data, addr)
+PY
+PIDS+=($!)
+
+"$CORE" --no-tun -i 10.144.159.1/24 \
+  --network-name wire-relay-official --network-secret wire-relay-official-secret \
+  --secure-mode --disable-p2p -l tcp://127.0.0.1:21251 \
+  >/tmp/easytier-relay-official-r.log 2>&1 &
+R_PID=$!
+PIDS+=($R_PID)
+sleep 2
+"$CORE" --no-tun -i 10.144.159.3/24 -n 127.0.0.1/32 \
+  --network-name wire-relay-official --network-secret wire-relay-official-secret \
+  --secure-mode --disable-p2p --no-listener -p tcp://127.0.0.1:21251 \
+  >/tmp/easytier-relay-official-o.log 2>&1 &
+O_PID=$!
+PIDS+=($O_PID)
+sleep 3
+
+# target 选 127.0.0.1：官方拒绝节点会把 UDP 转发到主机上的 echo 服务；ICMP 不是
+# 官方子网代理的服务，工具会以 exit 1 结束，这里只断言 UDP 与 relay 会话。
+set +e
+"$BIN" wire-relay-official wire-relay-official-secret 10.144.159.2 \
+  tcp://127.0.0.1:21251 - 127.0.0.1 16 1 >/tmp/easytier-relay-official-a.log 2>&1
+set -e
+
+grep -E "relay|UDP service reply|results|FAIL|OK" \
+  /tmp/easytier-relay-official-a.log || true
+if ! grep -q "relay 会话建立 peer=" /tmp/easytier-relay-official-a.log; then
+  echo "FAIL: Swift 没有与官方 secure 节点建立端到端 relay 会话" >&2
+  exit 1
+fi
+if ! grep -q "UDP service reply" /tmp/easytier-relay-official-a.log; then
+  echo "FAIL: 官方 secure 节点经 relay 转发/加密的 UDP 回包没有解密成功" >&2
+  exit 1
+fi
+kill "$O_PID" "$R_PID" 2>/dev/null || true
+pkill -f "easytier-relay-udp-echo" 2>/dev/null || true
 
 echo
 echo "PASS: secure mode 下两个不监听的 Swift 节点经官方 easytier-core 中继互通，"
-echo "      端到端 RelayHandshake（Noise_IK）建立 relay session，ICMP/UDP 都可用"
+echo "      端到端 RelayHandshake（Noise_IK）建立 relay session，ICMP/UDP 都可用；"
+echo "      另用官方 secure 节点作 responder 验证了 Noise_IK 与 snow 的逐字节兼容"
