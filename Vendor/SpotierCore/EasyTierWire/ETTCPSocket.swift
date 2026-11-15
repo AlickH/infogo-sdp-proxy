@@ -193,6 +193,23 @@ final class ETTCPSocket: @unchecked Sendable {
         try write(framed)
     }
 
+    /// 阻塞读最多 `maximum` 字节；对端关闭返回空 Data。WebSocket 的 HTTP
+    /// 头/帧解析需要「有多少读多少」，不能像 TCP 隧道帧那样按长度死等。
+    func readSome(maximum: Int) throws -> Data {
+        var buffer = [UInt8](repeating: 0, count: maximum)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { pointer in
+                recv(descriptor, pointer.baseAddress, pointer.count, 0)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw ETWireError.connectionClosed
+            }
+            if count == 0 { return Data() }
+            return Data(buffer.prefix(count))
+        }
+    }
+
     func readExactly(_ count: Int) throws -> Data {
         var buffer = Data()
         buffer.reserveCapacity(count)

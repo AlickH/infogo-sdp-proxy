@@ -13,6 +13,7 @@
 | --- | --- | --- |
 | TCP 隧道帧 | `FramedReader`：4 字节小端长度 + ZCPacket，`max_packet_size=2000` | `ETTCPSocket.readPacket/writePacket` |
 | UDP 隧道帧 | 8 字节 header（`conn_id u32 LE, msg_type u8, padding u8, len u16 LE`）+ ZCPacket；`Syn`/`Sack` 建连，`Data` 承载；单包上限 2000 | `ETUDPSocket` / `ETUDPListener` |
+| WebSocket 隧道帧 | `tunnel/websocket.rs`：HTTP/1.1 Upgrade，之后每条**二进制消息承载整个 ZCPacket**（16 字节 peer header + payload，无 4 字节长度前缀）；`wss://` 用 rustls，服务端每次启动生成自签 localhost 证书，客户端跳过证书校验 | `ETWebSocketTunnel`、`ETWebSocketListener`；`wss://` 的 TLS 在 `ETTLSStream`（Network.framework，现场生成自签 P-256 证书，SNI 固定 `localhost`） |
 | ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
 | 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
 | 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
@@ -56,6 +57,8 @@
 Vendor/SpotierCore/EasyTierWire/
   ETWireProtocol.swift       SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
   ETTCPSocket.swift          TCP 连接/监听、帧读写（2000 字节上限）
+  ETWebSocket.swift          ws/wss：HTTP Upgrade + RFC 6455 二进制帧承载 ZCPacket
+  ETTLSStream.swift          wss 的 TLS 字节流（Network.framework）+ 自签证书身份
   ETUDPSocket.swift          UDP 连接/监听、Syn/Sack 建连、按 conn_id 解复用
   ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
   ETNoise.swift              Noise_XX 状态机（snow 兼容）+ HMAC/HKDF 原语
@@ -121,6 +124,18 @@ Swift 节点都以 `secureMode: true` 启动，B 连官方、A 同时连官方�
 断言 A/B 之间的双向 ICMP/UDP、官方 `route` 里的 `DIRECT`，以及错误
 network secret / 空 secret 被拒绝。
 
+WebSocket 传输用另一个脚本验证（`ws://` 与 `wss://` 都覆盖）：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-ws-interop.sh
+```
+
+脚本跑三个场景：官方 `-l ws://127.0.0.1:21240` 监听、两个 Swift 节点
+（一个再监听 `ws://`）接入，断言 ICMP/UDP 与官方 `tunnel=ws`；Swift 监听
+`ws://`、官方用 `-p ws://` 接入，断言官方日志 `tunnel_type: "ws"` 且经官方
+子网代理的 UDP 服务可访问；再以 `wss://` 重跑官方监听 + Swift 双向接入
+（官方自签证书 + Swift 现场生成的自签证书互认）。
+
 UDP 传输用另一个脚本验证（官方只开 `udp://` 监听）：
 
 ```bash
@@ -181,7 +196,12 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   `RelayHandshake`（Noise_IK）建立端到端 relay session；本实现只对“直连 peer”
   的 session 加解密。两个 Swift 节点经官方节点中继且无直连链路时，数据面
   在 secure mode 下不会互通（路由/RPC 仍正常）；有直连链路时走直连。
-- **WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP 与 UDP。
+- **KCP/QUIC/WireGuard 传输**：只实现 TCP/UDP/WebSocket。
+  - **QUIC 未实现（协议不兼容）**：官方 v2.6.4 的 `quic://` 用
+    `quinn-plaintext`（无 TLS、无 ALPN、8 字节 SeaHash 校验、无头保护），
+    与 `SwiftQUIC` 的 TLS 1.3 QUIC 栈不是同一种线上协议，不能在
+    `SwiftQUICConnection` 上直接复用；需要单独实现 plaintext QUIC 状态机
+    （或给 SwiftQUIC 加 plaintext 模式）后才能对接。
 - UDP 与官方一致，不做应用层分片；单包上限 2000 字节。MTU 1380 时
   IP 包 + EasyTier/隧道头仍在限制内。
 - **P2P 的边界**：

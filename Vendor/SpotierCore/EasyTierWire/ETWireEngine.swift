@@ -85,6 +85,7 @@ final class ETWireEngine: @unchecked Sendable {
     private var exitNodes: [String] = []
     private var listenerSockets: [ETTCPSocket] = []
     private var udpListeners: [ETUDPListener] = []
+    private var webSocketListeners: [ETWebSocketListener] = []
     private var tickTimer: DispatchSourceTimer?
     private var dialTimer: DispatchSourceTimer?
     private var pendingDials: Set<String> = []
@@ -222,6 +223,9 @@ final class ETWireEngine: @unchecked Sendable {
         listenerSockets.removeAll()
         let currentUDPListeners = udpListeners
         udpListeners.removeAll()
+        let currentWebSocketListeners = webSocketListeners
+        webSocketListeners.removeAll()
+        for listener in currentWebSocketListeners { listener.close() }
         return (currentLinks, currentListeners, currentUDPListeners)
     }
 
@@ -952,6 +956,31 @@ final class ETWireEngine: @unchecked Sendable {
                 } catch {
                     log("监听 \(raw) 失败：\(error.localizedDescription)")
                 }
+            case "ws", "wss":
+                do {
+                    let secure = endpoint.scheme == "wss"
+                    let listener = try ETWebSocketListener(
+                        host: endpoint.host,
+                        port: endpoint.port,
+                        secure: secure
+                    )
+                    stateLock.lock()
+                    webSocketListeners.append(listener)
+                    stateLock.unlock()
+                    let thread = Thread { [weak self] in
+                        self?.acceptWebSocketLoop(listener)
+                    }
+                    thread.name = "et-ws-accept-\(endpoint.port)"
+                    thread.start()
+                    stateLock.lock()
+                    runningListenerURLs.append(
+                        "\(endpoint.scheme)://\(endpoint.host):\(listener.localPort)"
+                    )
+                    stateLock.unlock()
+                    log("监听 \(endpoint.scheme)://\(endpoint.host):\(listener.localPort)")
+                } catch {
+                    log("监听 \(raw) 失败：\(error.localizedDescription)")
+                }
             case "udp":
                 do {
                     let listener = try ETUDPListener(host: endpoint.host, port: endpoint.port)
@@ -1020,6 +1049,30 @@ final class ETWireEngine: @unchecked Sendable {
         }
     }
 
+    private func acceptWebSocketLoop(_ listener: ETWebSocketListener) {
+        while status == .running {
+            do {
+                let tunnel = try listener.accept()
+                do {
+                    let link = try ETPeerLink.accept(
+                        engine: self,
+                        tunnel: tunnel,
+                        remoteDescription: tunnel.remoteDescription
+                    )
+                    addLink(link)
+                } catch {
+                    log("\(listener.scheme) 入站握手失败：\(error.localizedDescription)")
+                    tunnel.close()
+                }
+            } catch {
+                if status == .running {
+                    log("\(listener.scheme) accept 结束：\(error.localizedDescription)")
+                }
+                return
+            }
+        }
+    }
+
     private func startDialTimer() {
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
         timer.schedule(deadline: .now() + 3, repeating: 3)
@@ -1048,7 +1101,19 @@ final class ETWireEngine: @unchecked Sendable {
                 guard let self else { return }
                 do {
                     let link: ETPeerLink
-                    if endpoint.scheme == "udp" {
+                    if endpoint.scheme == "ws" || endpoint.scheme == "wss" {
+                        let tunnel = try ETWebSocketTunnel.connect(
+                            host: endpoint.host,
+                            port: endpoint.port,
+                            secure: endpoint.scheme == "wss",
+                            path: endpoint.path
+                        )
+                        link = try ETPeerLink.connect(
+                            engine: self,
+                            tunnel: tunnel,
+                            remoteDescription: tunnel.remoteDescription
+                        )
+                    } else if endpoint.scheme == "udp" {
                         let connection = try ETUDPConnection.connect(
                             host: endpoint.host,
                             port: endpoint.port
@@ -1370,10 +1435,18 @@ final class ETWireEngine: @unchecked Sendable {
         return "\(text)/32"
     }
 
+    struct ETEndpoint {
+        var scheme: String
+        var host: String
+        var port: UInt16
+        /// WebSocket 的 Upgrade 路径；其它传输忽略。
+        var path: String
+    }
+
     private static func parseEndpoint(
         _ raw: String,
         defaultScheme: String
-    ) -> (scheme: String, host: String, port: UInt16)? {
+    ) -> ETEndpoint? {
         var text = raw.trimmingCharacters(in: .whitespaces)
         if !text.contains("://") {
             text = "\(defaultScheme)://\(text)"
@@ -1385,7 +1458,12 @@ final class ETWireEngine: @unchecked Sendable {
               (1...65535).contains(port) else {
             return nil
         }
-        return (scheme, host, UInt16(port))
+        return ETEndpoint(
+            scheme: scheme,
+            host: host,
+            port: UInt16(port),
+            path: url.path.isEmpty ? "/" : url.path
+        )
     }
 
     private static func cidr(_ cidr: String, contains address: String) -> Bool {

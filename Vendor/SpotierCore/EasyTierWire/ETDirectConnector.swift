@@ -133,6 +133,17 @@ enum ETDirectConnector {
                 ) {
                     return true
                 }
+            case "ws", "wss":
+                if await connectWebSocketLink(
+                    engine: engine,
+                    peerID: peerID,
+                    host: host,
+                    port: UInt16(port),
+                    secure: scheme == "wss",
+                    path: url.path.isEmpty ? "/" : url.path
+                ) {
+                    return true
+                }
             default:
                 engine.log("P2P：暂不支持 \(listener) 的直连")
             }
@@ -246,6 +257,49 @@ enum ETDirectConnector {
             return true
         } catch {
             engine.log("P2P：TCP 直连 tcp://\(host):\(port) 失败：\(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private static func connectWebSocketLink(
+        engine: ETWireEngine,
+        peerID: UInt32,
+        host: String,
+        port: UInt16,
+        secure: Bool,
+        path: String
+    ) async -> Bool {
+        let scheme = secure ? "wss" : "ws"
+        do {
+            let link = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<ETPeerLink, Error>) in
+                DispatchQueue.global().async {
+                    do {
+                        let tunnel = try ETWebSocketTunnel.connect(
+                            host: host,
+                            port: port,
+                            secure: secure,
+                            path: path
+                        )
+                        continuation.resume(returning: try ETPeerLink.connect(
+                            engine: engine,
+                            tunnel: tunnel,
+                            remoteDescription: tunnel.remoteDescription
+                        ))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+            guard link.remotePeerID == peerID else {
+                link.close()
+                return false
+            }
+            engine.addDirectLink(link)
+            engine.log("P2P：\(scheme) 直连成功 peer=\(peerID) via \(scheme)://\(host):\(port)")
+            return true
+        } catch {
+            engine.log("P2P：\(scheme) 直连 \(scheme)://\(host):\(port) 失败：\(error.localizedDescription)")
             return false
         }
     }
