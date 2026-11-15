@@ -699,11 +699,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "sdp":
             return nil   // SDP 走进程内 SDPDialer，不再是 hev/L3
         case "wg":
-            let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
-            return WGEngine(name: id, handle: handle)
+            return nil   // WG 走 GoProxyDialer（mihomo wireguard）
         case "ts":
-            let handle = index == 0 ? 0 : TsbridgeNewDevice()
-            return TSEngine(name: id, handle: handle, packetFlow: packetFlow)
+            return nil   // TS 走 GoProxyDialer（mihomo tailscale）
         case "zt":
             // Go 桥是单例，与 TS 不同：只允许一个 ZeroTier 网络同时运行
             return index == 0 ? ZeroTierEngine(name: id) : nil
@@ -756,9 +754,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 是否流式代理类型（相对 sdp / wg / ts 三类隧道而言）
     static func isStreamType(_ type: String) -> Bool {
         let t = type.lowercased()
-        if t == "wireguard" || t == "wg"
-            || t == "tailscale" || t == "ts"
-            || t == "zerotier" || t == "zt"
+        if t == "zerotier" || t == "zt"
             || t == "easytier" || t == "et" { return false }
         return engineKind(forType: type) != nil
     }
