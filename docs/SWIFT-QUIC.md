@@ -121,8 +121,8 @@ random   = AES-256-GCM-Seal(key, nonce(32B), seed(16B))
 ServerHello.random 用同一算法反向解密，成功即 JLS 认证通过；通过后与 Go
 客户端一致跳过伪装证书链校验，但 CertificateVerify 仍用 BoringSSL 的
 X509/EVP 校验。JLS 未通过时退回普通证书链校验（BoringSSL X509 解析 →
-系统 SecTrust）。只支持 `TLS_AES_128_GCM_SHA256` + X25519 + 1-RTT；
-0-RTT、HelloRetryRequest、客户端证书会明确报错。
+系统 SecTrust）。只支持 `TLS_AES_128_GCM_SHA256` + X25519；1-RTT 与
+PSK 会话恢复/0-RTT 都已实现，HelloRetryRequest 与客户端证书仍明确报错。
 
 ## plaintext QUIC（EasyTier `quic://`）
 
@@ -313,6 +313,21 @@ config.enableEarlyData = true
   `initial_max_streams_bidi` / `active_connection_id_limit`。
 - 安全边界：0-RTT 数据可被重放，调用方只能放幂等请求（例如 Hysteria2
   的 UDP 需要自己保证）；API 不替调用方判断。
+- JLS 提供者（ShadowQuic）没有 BoringSSL 的会话对象，PSK 恢复由自写握手
+  完成：
+  - ClientHello 带 `pre_shared_key`（identity 就是上次的 ticket），只有票
+    里带 `max_early_data_size` 且打开了 `zero-rtt` 时才再加 `early_data`；
+  - binder 对「random 已替换成 JLS 派生值、binders 向量截断掉」的整条
+    ClientHello 计算（RFC 8446 §4.2.11.2）；JLS 认证数据按 binders 全 0
+    计算，所以必须先做 random 替换再算 binder；
+  - `client_early_traffic_secret` 用带真实 binder 的 ClientHello transcript
+    派生；密钥在 ClientHello 发出前交给连接层，连接层用它发 0-RTT 包；
+  - NewSessionTicket 由提供者解析，PSK = `Expand-Label(resumption_master_secret,
+    "resumption", ticket_nonce)`；ticket、PSK、ticket_age_add、username、
+    ALPN 打包成不透明 blob 存进同一个 `QUICSessionCache`；
+  - 恢复的握手没有证书链，因此要求 ServerHello.random 通过 JLS 校验；
+  - EE 缺少 `early_data` 时通知连接层按 1-RTT 重发；TLS 握手本身不回退重启
+    （`resetEarlyDataReject()` 只清拒绝标记，`start()` 不重建 ClientHello）。
 
 ### Key Update（RFC 9001 §6）
 
@@ -496,7 +511,11 @@ plain / xplus / wechat / wechat+xplus 的 TCP 64B+1MB 与 UDP echo 全部一致�
   `.brutal`——`up` → `brutalTXRate`、`down` → `brutalRXRate`；
   `congestion-controller` 只接受 `newreno` / `brutal`，其它值（bbr/cubic
   等）由 `supports()` 明确交回 Go，不静默降级；
-- 0-RTT：未实现，`supports()` 对 `zero-rtt: true` 继续回退 Go。
+- 0-RTT：`zero-rtt: true` 打开 JLS 会话恢复。NewSessionTicket 的
+  ticket+PSK 经 `QUICSessionCache` 落盘到 App Group
+  （`shadowquic-sessions/`，自检用 `SDP_SHADOWQUIC_SESSION_DIR`）；下一次
+  连接在握手完成前就开流，CONNECT 请求与数据走 0-RTT 包。服务端拒绝早
+  数据时连接层丢弃 0-RTT 包、把 STREAM 区间排回重传，切到 1-RTT 重发。
 
 验证（`scripts/run-shadowquic-selftest.sh`、`scripts/run-shadowquic-udp-selftest.sh`）：
 
@@ -509,7 +528,14 @@ plain / xplus / wechat / wechat+xplus 的 TCP 64B+1MB 与 UDP echo 全部一致�
 - Brutal：`up=20 Mbps` 时 1MB 上传 `cc=brutal`、`pacing_rate=2500000 B/s`、
   耗时 0.43s（2.31 MiB/s），同载荷 NewReno 0.06s；UDP 中继上
   `up=8 Mbps` 的 32×8192B 连续发送 `pacing_rate=1000000 B/s`，中继日志
-  0.274s 转发 276775B（0.964 MiB/s）。
+  0.274s 转发 276775B（0.964 MiB/s）；
+- 0-RTT（`scripts/run-shadowquic-zerortt-selftest.sh`，Go JLS 服务端
+  `-allow-0rtt` + 固定 `-ticket-key`）：同一客户端进程连两次，第二次
+  `resumed=1 offered=1 accepted=1 rejected=0 early_bytes=8200`，服务端日志
+  `0rtt=true resumed=true`；换一个「同 ticket key、`Allow0RTT=false`」的
+  服务端：`resumed=1 accepted=0 rejected=1`，数据按 1-RTT 重发且回显一致；
+  换 ticket key（PSK 不可用）：`resumed=0 offered=1 rejected=1`，完整握手
+  后回显一致。
 
 ## 已验证范围
 
