@@ -37,8 +37,13 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         }
         if let base = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy") {
-            return QUICSessionCache(directory: base.appendingPathComponent(
-                "data/shadowquic-sessions", isDirectory: true))
+            let directory = base.appendingPathComponent(
+                "shadowquic-sessions", isDirectory: true)
+            // ticket/PSK 是密钥材料，目录按 0700 建。
+            try? FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            return QUICSessionCache(directory: directory)
         }
         return QUICSessionCache.shared
     }()
@@ -121,8 +126,6 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
               port > 0,
               !(config["username"] ?? "").isEmpty,
               !(config["password"] ?? "").isEmpty else { return false }
-        // 0-RTT 的 JLS 提供者还没实现：先明确交给 Go（实现后移除这一条）。
-        if config.bool("zero-rtt") { return false }
         let upRaw = (config["up"] ?? "").trimmingCharacters(in: .whitespaces)
         let downRaw = (config["down"] ?? "").trimmingCharacters(in: .whitespaces)
         let ccRaw = (config["congestion-controller"] ?? "")

@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/pem"
 	"flag"
 	"fmt"
@@ -38,6 +39,10 @@ func main() {
 	udpEchoAddr := flag.String("udp-echo", "", "built-in UDP echo address (empty disables)")
 	username := flag.String("user", "alice", "JLS username")
 	password := flag.String("pass", "s3cret", "JLS password")
+	allow0RTT := flag.Bool("allow-0rtt", false,
+		"accept 0-RTT and issue 0-RTT-capable tickets")
+	ticketKey := flag.String("ticket-key", "",
+		"fixed 32-byte TLS session ticket key as 64 hex chars (survives restart)")
 	flag.Parse()
 	jlsUser = jlstls.JLSUser{Username: *username, Password: *password}
 
@@ -88,6 +93,13 @@ func main() {
 			Users:  []jlstls.JLSUser{jlsUser},
 		},
 	}
+	if *ticketKey != "" {
+		raw, err := hex.DecodeString(*ticketKey)
+		if err != nil || len(raw) != len(tlsConfig.SessionTicketKey) {
+			log.Fatalf("ticket-key 必须是 %d 个 hex 字符", len(tlsConfig.SessionTicketKey)*2)
+		}
+		copy(tlsConfig.SessionTicketKey[:], raw)
+	}
 
 	packetConn, err := net.ListenPacket("udp", *addr)
 	if err != nil {
@@ -95,6 +107,7 @@ func main() {
 	}
 	listener, err := quic.Listen(packetConn, tlsConfig, &quic.Config{
 		MaxIncomingStreams: 1024,
+		Allow0RTT:          *allow0RTT,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -112,9 +125,10 @@ func main() {
 }
 
 func handleConnection(conn *quic.Conn) {
-	state := conn.ConnectionState().TLS
-	fmt.Printf("CONN jls=%d user=%q sni=%q alpn=%q\n",
-		state.JLS.Status, state.JLS.User, state.ServerName, state.NegotiatedProtocol)
+	state := conn.ConnectionState()
+	fmt.Printf("CONN jls=%d user=%q sni=%q alpn=%q 0rtt=%t resumed=%t\n",
+		state.TLS.JLS.Status, state.TLS.JLS.User, state.TLS.ServerName,
+		state.TLS.NegotiatedProtocol, state.Used0RTT, state.TLS.DidResume)
 	os.Stdout.Sync()
 	for {
 		stream, err := conn.AcceptStream(context.Background())
@@ -136,7 +150,8 @@ func handleStream(conn *quic.Conn, stream *quic.Stream) {
 		log.Printf("read addr: %v", err)
 		return
 	}
-	fmt.Printf("STREAM cmd=%#x target=%s\n", command[0], target)
+	fmt.Printf("STREAM cmd=%#x target=%s 0rtt=%t\n", command[0], target,
+		conn.ConnectionState().Used0RTT)
 	os.Stdout.Sync()
 	if command[0] == 0x04 {
 		// CommandAssociateStream：控制流后续是「地址 + u16 id」映射。

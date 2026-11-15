@@ -18,8 +18,13 @@ import Foundation
 /// 服务端用同样的方式替换 ServerHello.random；客户端解密成功才算 JLS 认证
 /// 通过（通过后与 Go 客户端一致，跳过证书链校验，但仍校验 CertificateVerify）。
 ///
-/// 只实现 1-RTT：TLS_AES_128_GCM_SHA256、X25519、无客户端证书、无会话恢复。
-/// 0-RTT / HelloRetryRequest / 客户端证书都会在握手前明确报错，不静默降级。
+/// 只实现 1-RTT 与 PSK 会话恢复（0-RTT）：TLS_AES_128_GCM_SHA256、X25519、
+/// 无客户端证书。HelloRetryRequest / 客户端证书会在握手前明确报错，不静默降级。
+///
+/// 0-RTT：NewSessionTicket 里的 PSK 与 ticket 存进 `QUICSessionCache` 的
+/// 不透明 blob（本文件定义线格式），下一次握手带 pre_shared_key + early_data；
+/// binder 在 JLS 替换 ClientHello.random 之后、对截断掉 binders 向量的整条
+/// 消息计算。服务端拒绝早数据时 EE 不带 early_data，连接层按 1-RTT 重发。
 final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     private enum State {
         case idle
@@ -54,10 +59,22 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     private var clientHandshakeTrafficSecret = Data()
     private var serverHandshakeTrafficSecret = Data()
     private var transcriptAfterServerFinished = Data()
+    private var transcriptAfterClientFinished = Data()
+    private var resumptionMasterSecret = Data()
     private var peerTransportParameters = Data()
     private var peerCertificateChain: [Data] = []
     var negotiatedALPN = ""
     private var jlsAuthenticated = false
+
+    // 0-RTT / 会话恢复
+    private let resumption: JLSSession?
+    private let enableEarlyData: Bool
+    /// 上次 NewSessionTicket 里的 PSK；服务端选中 pre_shared_key 时进入密钥调度。
+    private var usingPSK = false
+    private var earlyDataOffered = false
+    private var earlyDataAccepted = false
+    private var earlyDataRejected = false
+    private var postHandshakeBuffer: [UInt8] = []
 
 
     var handshakeDataHandler: ((Int, Data) -> Void)?
@@ -71,9 +88,6 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
          password: String) throws {
         guard !username.isEmpty, !password.isEmpty else {
             throw QUICJLSError.configuration("JLS 需要非空的 username/password")
-        }
-        guard parameters.session == nil else {
-            throw QUICJLSError.configuration("JLS 握手尚未实现会话恢复/0-RTT")
         }
         guard parameters.clientCertificateChainDER.isEmpty,
               parameters.clientPrivateKeyDER == nil else {
@@ -90,6 +104,21 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER)
         self.username = Data(username.utf8)
         self.password = Data(password.utf8)
+        self.enableEarlyData = parameters.enableEarlyData
+        if let blob = parameters.session {
+            // blob 是 QUICSessionCache 里的不透明数据；身份/ALPN/位数不匹配时
+            // 不复用（例如节点换了 username），而不是拿旧票去试探。
+            if let parsed = JLSSessionBlob(data: blob),
+               parsed.username == username,
+               parsed.alpn == (parameters.alpn.first ?? ""),
+               parsed.cipherSuite == 0x1301 {
+                resumption = parsed.session
+            } else {
+                resumption = nil
+            }
+        } else {
+            resumption = nil
+        }
     }
 
     var isHandshakeComplete: Bool { state == .complete }
@@ -97,17 +126,24 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     var cipherID: UInt16 { 0x1301 }
 
     var sessionBlob: Data? { nil }
-    var isSessionReused: Bool { false }
-    var isEarlyDataCapableSession: Bool { false }
-    var isEarlyDataOffered: Bool { false }
-    var isEarlyDataAccepted: Bool { false }
-    var isEarlyDataRejected: Bool { false }
+    var isSessionReused: Bool { usingPSK }
+    var isEarlyDataCapableSession: Bool { resumption?.earlyData ?? false }
+    var isEarlyDataOffered: Bool { earlyDataOffered }
+    var isEarlyDataAccepted: Bool { earlyDataAccepted }
+    var isEarlyDataRejected: Bool { earlyDataRejected }
 
     // MARK: - 握手驱动
 
     func start() throws {
-        guard state == .idle else {
-            throw QUICJLSError.protocolViolation("JLS 握手已经启动")
+        switch state {
+        case .idle:
+            break
+        case .waitServerHello, .waitServerFlight, .waitFinished, .complete:
+            // 0-RTT 被拒时连接层调用 resetEarlyDataReject() 后重新 start；
+            // 这里不重建 ClientHello，只让现有握手继续（与 BoringSSL 一致）。
+            return
+        case .failed:
+            throw QUICJLSError.protocolViolation("JLS 握手已经失败")
         }
         privateKey = Data(QUICRandomBytes(32))
         guard privateKey.count == 32,
@@ -150,7 +186,12 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     func processPostHandshake() throws {}
 
     func resetEarlyDataReject() throws {
-        throw QUICJLSError.protocolViolation("JLS 没有 0-RTT 可回退")
+        guard earlyDataRejected else {
+            throw QUICJLSError.protocolViolation("JLS 没有待重置的早数据拒绝")
+        }
+        // 握手本身不变（服务端已经在做 1-RTT 握手），只清掉「已通知」状态，
+        // 让连接层重发 0-RTT 数据。与 BoringSSL 的 SSL_reset_early_data_reject 一致。
+        earlyDataRejected = false
     }
 
     func exportKeyingMaterial(label: Data, context: Data, length: Int) -> Data? {
@@ -194,14 +235,55 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
     }
 
     private func consumePostHandshake(_ data: Data) throws {
-        var offset = 0
-        let bytes = [UInt8](data)
-        while bytes.count - offset >= 4 {
-            let length = Int(bytes[offset + 1]) << 16
-                | Int(bytes[offset + 2]) << 8 | Int(bytes[offset + 3])
-            guard length >= 0, offset + 4 + length <= bytes.count else { return }
-            offset += 4 + length
+        postHandshakeBuffer.append(contentsOf: data)
+        while postHandshakeBuffer.count >= 4 {
+            let length = Int(postHandshakeBuffer[1]) << 16
+                | Int(postHandshakeBuffer[2]) << 8 | Int(postHandshakeBuffer[3])
+            let total = 4 + length
+            guard total <= 256 * 1024 else {
+                throw QUICJLSError.protocolViolation(
+                    "post-handshake 消息过大（\(total) 字节）")
+            }
+            guard postHandshakeBuffer.count >= total else { return }
+            let raw = Data(postHandshakeBuffer[0..<total])
+            postHandshakeBuffer.removeFirst(total)
+            if raw[raw.startIndex] == 4 {  // NewSessionTicket
+                try handleNewSessionTicket(raw)
+            }
+            // KeyUpdate 等消息由 QUIC 连接层自己的密钥轮换负责，这里只消费。
         }
+    }
+
+    /// NewSessionTicket（RFC 8446 §4.6.1）。PSK 用 resumption_master_secret
+    /// 和 ticket_nonce 派生；连同 ticket 一起写进不透明缓存 blob。
+    private func handleNewSessionTicket(_ raw: Data) throws {
+        var reader = TLSReader(Array(raw.dropFirst(4)))
+        let lifetime = try reader.u32()
+        let ageAdd = try reader.u32()
+        let nonce = try reader.bytes(Int(try reader.u8()))
+        let ticket = try reader.bytes(Int(try reader.u16()))
+        let extensions = try reader.extensions()
+        var earlyData = false
+        if let ext = extensions[0x002a]?.first {
+            var value = TLSReader(ext)
+            earlyData = try value.u32() > 0
+        }
+        guard lifetime > 0, !ticket.isEmpty,
+              jlsAuthenticated, !resumptionMasterSecret.isEmpty else {
+            return
+        }
+        let psk = Data(Self.expandLabel(
+            secret: resumptionMasterSecret, label: "resumption",
+            context: Data(nonce), length: 32))
+        let session = JLSSession(ticket: Data(ticket), psk: psk, ageAdd: ageAdd,
+                                 receivedAtMillis: UInt64(
+                                    Date().timeIntervalSince1970 * 1000),
+                                 earlyData: earlyData)
+        let blob = JLSSessionBlob(
+            cipherSuite: 0x1301, alpn: configuration.alpn.first ?? "",
+            username: String(decoding: username, as: UTF8.self),
+            session: session)
+        sessionHandler?(blob.encoded())
     }
 
     private func handleServerHello(_ raw: Data) throws {
@@ -233,6 +315,21 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
               extensions[0x002b]?.first?.last == 0x04 else {
             throw QUICJLSError.protocolViolation("服务端没有选择 TLS 1.3")
         }
+        // pre_shared_key = selected_identity(0)；只有 0 个 identity。
+        if let selected = extensions[0x0029]?.first {
+            var psk = TLSReader(selected)
+            let identity = try psk.u16()
+            guard resumption != nil else {
+                throw QUICJLSError.protocolViolation("服务端选择了未提供的 PSK")
+            }
+            guard identity == 0 else {
+                throw QUICJLSError.protocolViolation(
+                    "服务端选择了未知的 PSK identity \(identity)")
+            }
+            usingPSK = true
+        } else {
+            usingPSK = false
+        }
         guard let keyShare = extensions[0x0033]?.first else {
             throw QUICJLSError.protocolViolation("ServerHello 缺少 key_share")
         }
@@ -256,6 +353,10 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         // 与 Go 客户端一致：JLS 失败不立即断开，落到「普通证书链校验」；
         // JLS 成功时证书链是伪装证书，跳过链校验（CertificateVerify 仍校验）。
         jlsAuthenticated = opened?.count == 16
+        // 恢复会话时服务端不发证书链，退无可退：必须由 JLS 证明身份。
+        if usingPSK, !jlsAuthenticated, !configuration.insecure {
+            throw QUICJLSError.authentication("恢复会话的 ServerHello 没有通过 JLS 认证")
+        }
 
         guard let sharedSecret = QUICX25519SharedSecret(privateKey, Data(peerKey)) else {
             throw QUICJLSError.crypto("X25519 共享密钥计算失败")
@@ -295,6 +396,17 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             }
             if let parameters = extensions[0x0039]?.first {
                 peerTransportParameters = Data(parameters)
+            }
+            // early_data（42）只有在服务端接受 0-RTT 时出现。
+            if extensions[0x002a] != nil {
+                guard earlyDataOffered, usingPSK else {
+                    throw QUICJLSError.protocolViolation(
+                        "服务端接受了没有提供的 early data")
+                }
+                earlyDataAccepted = true
+            } else if earlyDataOffered, !earlyDataRejected {
+                earlyDataRejected = true
+                earlyDataRejectedHandler?()
             }
             transcript.append(raw)
         case 11:  // Certificate
@@ -377,7 +489,14 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
 
     private func deriveHandshakeSecrets(sharedSecret: Data) {
         let zeros = [UInt8](repeating: 0, count: 32)
-        let earlySecret = QUICHKDF.extract(salt: [], ikm: zeros, hash: .sha256)
+        // 会话恢复时 Early Secret 的 IKM 是 PSK；否则是 Hash.length 个 0。
+        let ikm: [UInt8]
+        if usingPSK, let psk = resumption?.psk, !psk.isEmpty {
+            ikm = [UInt8](psk)
+        } else {
+            ikm = zeros
+        }
+        let earlySecret = QUICHKDF.extract(salt: [], ikm: ikm, hash: .sha256)
         // Derive-Secret(., "derived", "") 的 context 是空 transcript 的哈希，
         // 不是空字节（RFC 8446 §7.1）。
         let emptyHash = Data(SHA256.hash(data: Data()))
@@ -419,6 +538,13 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         var message: [UInt8] = [20, 0, 0, UInt8(verifyData.count)]
         message.append(contentsOf: verifyData)
         handshakeDataHandler?(2, Data(message))
+        // resumption_master_secret 的 transcript 到客户端 Finished 为止；
+        // 下一个 NewSessionTicket 的 PSK 从它派生。
+        transcript.append(Data(message))
+        transcriptAfterClientFinished = Data(SHA256.hash(data: transcript))
+        resumptionMasterSecret = Data(Self.deriveSecret(
+            secret: masterSecret, label: "res master",
+            transcriptHash: transcriptAfterClientFinished))
     }
 
     private static func expandLabel(secret: Data, label: String,
@@ -494,6 +620,37 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         // supported_versions: TLS 1.3
         extensions += Self.tlsExtension(0x002b, [0x02, 0x03, 0x04])
 
+        // 0-RTT / 会话恢复：early_data（42）必须在 pre_shared_key（41）之前，
+        // pre_shared_key 必须是最后一个扩展。
+        let offeringEarlyData = resumption?.earlyData == true && enableEarlyData
+        if offeringEarlyData {
+            extensions += Self.tlsExtension(0x002a, [])
+        }
+        var binderOffsetFromEnd = 0
+        if let session = resumption {
+            guard session.ticket.count > 0, session.ticket.count <= Int(UInt16.max) else {
+                throw QUICJLSError.configuration("缓存会话的 ticket 长度非法")
+            }
+            let nowMillis = UInt64(Date().timeIntervalSince1970 * 1000)
+            let ageMillis = nowMillis >= session.receivedAtMillis
+                ? nowMillis - session.receivedAtMillis : 0
+            // obfuscated_ticket_age = ticket_age + ticket_age_add (mod 2^32)。
+            let obfuscatedAge = UInt32(truncatingIfNeeded: ageMillis) &+ session.ageAdd
+            var identities: [UInt8] = []
+            identities += Self.u16(UInt16(session.ticket.count))
+            identities += [UInt8](session.ticket)
+            identities += Self.u32(obfuscatedAge)
+            // binder 先占位 32 个 0：JLS 认证数据要先按零值算 fake random。
+            let bindersCount = 2 + 1 + 32
+            var body: [UInt8] = Self.u16(UInt16(identities.count))
+            body += identities
+            body += Self.u16(UInt16(1 + 32))
+            body += [32]
+            body += [UInt8](repeating: 0, count: 32)
+            extensions += Self.tlsExtension(0x0029, body)
+            binderOffsetFromEnd = bindersCount
+        }
+
         var body: [UInt8] = [0x03, 0x03]
         body += [UInt8](repeating: 0, count: 32)  // random 先清零，JLS 用零版本算 authData
         body.append(UInt8(sessionID.count))
@@ -525,6 +682,34 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             currentSeed = Data(QUICRandomBytes(16))
         }
         hello.replaceSubrange(6..<38, with: [UInt8](fakeRandom))
+
+        if let session = resumption {
+            // binder 覆盖「random 已被 JLS 替换后」的整条 ClientHello，但按
+            // RFC 8446 §4.2.11.2 截断 binders 向量（2 + 1 + 32 字节）。
+            let truncated = Data(hello[0..<(hello.count - binderOffsetFromEnd)])
+            let earlySecret = QUICHKDF.extract(salt: [], ikm: [UInt8](session.psk),
+                                               hash: .sha256)
+            let binderKey = Self.deriveSecret(
+                secret: Data(earlySecret), label: "res binder",
+                transcriptHash: Data(SHA256.hash(data: Data())))
+            let finishedKey = Self.expandLabel(secret: Data(binderKey),
+                                               label: "finished",
+                                               context: Data(), length: 32)
+            let binder = Data(HMAC<SHA256>.authenticationCode(
+                for: Data(SHA256.hash(data: truncated)),
+                using: SymmetricKey(data: Data(finishedKey))))
+            hello.replaceSubrange((hello.count - 32)..<hello.count,
+                                  with: [UInt8](binder))
+            if offeringEarlyData {
+                // c e traffic 的 transcript 是带真实 binder 的整条 ClientHello。
+                let transcriptHash = Data(SHA256.hash(data: Data(hello)))
+                let earlyTraffic = Data(Self.deriveSecret(
+                    secret: Data(earlySecret), label: "c e traffic",
+                    transcriptHash: transcriptHash))
+                secretsHandler?(1, nil, earlyTraffic, 0x1301)
+            }
+        }
+        earlyDataOffered = offeringEarlyData
         return Data(hello)
     }
 
@@ -555,6 +740,11 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         [UInt8(value >> 8), UInt8(value & 0xff)]
     }
 
+    private static func u32(_ value: UInt32) -> [UInt8] {
+        [UInt8((value >> 24) & 0xff), UInt8((value >> 16) & 0xff),
+         UInt8((value >> 8) & 0xff), UInt8(value & 0xff)]
+    }
+
     private static func u24(_ value: UInt32) -> [UInt8] {
         [UInt8((value >> 16) & 0xff), UInt8((value >> 8) & 0xff),
          UInt8(value & 0xff)]
@@ -577,6 +767,147 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         result += u16(UInt16(body.count))
         result += body
         return result
+    }
+}
+
+/// 上一次 JLS 会话的复用材料。它整体存进 `QUICSessionCache` 的不透明 blob：
+/// 服务端签发的 ticket + 客户端用 resumption_master_secret 派生的 PSK。
+private struct JLSSession {
+    let ticket: Data
+    let psk: Data
+    let ageAdd: UInt32
+    let receivedAtMillis: UInt64
+    let earlyData: Bool
+}
+
+/// JLS 会话缓存 blob 的线格式（magic 即版本号，没有旧版本需要兼容）。
+///
+///     "JLSQ" | flags(1) | cipher(2) | ageAdd(4) | receivedAtMillis(8)
+///            | username<u16> | alpn<u16> | psk<u8> | ticket<u16>
+///
+/// 身份（username）与 ALPN 一起入 blob：换了节点身份就不复用旧票。
+private struct JLSSessionBlob {
+    static let magic: [UInt8] = [0x4a, 0x4c, 0x53, 0x51]  // "JLSQ"
+
+    let cipherSuite: UInt16
+    let alpn: String
+    let username: String
+    let session: JLSSession
+
+    func encoded() -> Data {
+        var bytes = Self.magic
+        bytes.append(session.earlyData ? 1 : 0)
+        Self.appendU16(cipherSuite, to: &bytes)
+        Self.appendU32(session.ageAdd, to: &bytes)
+        Self.appendU64(session.receivedAtMillis, to: &bytes)
+        Self.appendLengthPrefixed16(Data(username.utf8), to: &bytes)
+        Self.appendLengthPrefixed16(Data(alpn.utf8), to: &bytes)
+        bytes.append(UInt8(clamping: session.psk.count))
+        bytes.append(contentsOf: session.psk)
+        Self.appendLengthPrefixed16(session.ticket, to: &bytes)
+        return Data(bytes)
+    }
+
+    init?(data: Data) {
+        let bytes = [UInt8](data)
+        guard bytes.count > 4, Array(bytes[0..<4]) == Self.magic else { return nil }
+        var offset = 4
+        let flags = bytes[offset]
+        offset += 1
+        guard let cipher = Self.readU16(bytes, &offset),
+              let ageAdd = Self.readU32(bytes, &offset),
+              let receivedAt = Self.readU64(bytes, &offset),
+              let username = Self.readLengthPrefixed16(bytes, &offset),
+              let alpn = Self.readLengthPrefixed16(bytes, &offset),
+              let psk = Self.readLengthPrefixed8(bytes, &offset),
+              let ticket = Self.readLengthPrefixed16(bytes, &offset),
+              offset == bytes.count,
+              psk.count == 32, !ticket.isEmpty,
+              let usernameText = String(bytes: username, encoding: .utf8),
+              let alpnText = String(bytes: alpn, encoding: .utf8) else {
+            return nil
+        }
+        cipherSuite = cipher
+        self.username = usernameText
+        self.alpn = alpnText
+        session = JLSSession(ticket: ticket, psk: psk, ageAdd: ageAdd,
+                             receivedAtMillis: receivedAt,
+                             earlyData: flags & 1 == 1)
+    }
+
+    init(cipherSuite: UInt16, alpn: String, username: String,
+         session: JLSSession) {
+        self.cipherSuite = cipherSuite
+        self.alpn = alpn
+        self.username = username
+        self.session = session
+    }
+
+    // MARK: - 编解码
+
+    private static func appendU16(_ value: UInt16, to bytes: inout [UInt8]) {
+        bytes.append(UInt8(value >> 8))
+        bytes.append(UInt8(value & 0xff))
+    }
+
+    private static func appendU32(_ value: UInt32, to bytes: inout [UInt8]) {
+        bytes.append(UInt8((value >> 24) & 0xff))
+        bytes.append(UInt8((value >> 16) & 0xff))
+        bytes.append(UInt8((value >> 8) & 0xff))
+        bytes.append(UInt8(value & 0xff))
+    }
+
+    private static func appendU64(_ value: UInt64, to bytes: inout [UInt8]) {
+        for shift in stride(from: 56, through: 0, by: -8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    private static func appendLengthPrefixed16(_ value: Data,
+                                               to bytes: inout [UInt8]) {
+        appendU16(UInt16(value.count), to: &bytes)
+        bytes.append(contentsOf: value)
+    }
+
+    private static func readU16(_ bytes: [UInt8], _ offset: inout Int) -> UInt16? {
+        guard offset + 2 <= bytes.count else { return nil }
+        defer { offset += 2 }
+        return UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
+    }
+
+    private static func readU32(_ bytes: [UInt8], _ offset: inout Int) -> UInt32? {
+        guard offset + 4 <= bytes.count else { return nil }
+        defer { offset += 4 }
+        return UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16
+            | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+    }
+
+    private static func readU64(_ bytes: [UInt8], _ offset: inout Int) -> UInt64? {
+        guard offset + 8 <= bytes.count else { return nil }
+        var value: UInt64 = 0
+        for index in 0..<8 {
+            value = value << 8 | UInt64(bytes[offset + index])
+        }
+        offset += 8
+        return value
+    }
+
+    private static func readLengthPrefixed16(_ bytes: [UInt8],
+                                              _ offset: inout Int) -> Data? {
+        guard let length = readU16(bytes, &offset),
+              offset + Int(length) <= bytes.count else { return nil }
+        defer { offset += Int(length) }
+        return Data(bytes[offset..<(offset + Int(length))])
+    }
+
+    private static func readLengthPrefixed8(_ bytes: [UInt8],
+                                             _ offset: inout Int) -> Data? {
+        guard offset < bytes.count else { return nil }
+        let length = Int(bytes[offset])
+        offset += 1
+        guard offset + length <= bytes.count else { return nil }
+        defer { offset += length }
+        return Data(bytes[offset..<(offset + length)])
     }
 }
 
@@ -628,6 +959,16 @@ private struct TLSReader {
         defer { offset += 3 }
         return UInt32(bytes[offset]) << 16
             | UInt32(bytes[offset + 1]) << 8 | UInt32(bytes[offset + 2])
+    }
+
+    mutating func u32() throws -> UInt32 {
+        guard offset + 4 <= bytes.count else {
+            throw QUICJLSError.protocolViolation("握手消息越界")
+        }
+        defer { offset += 4 }
+        return UInt32(bytes[offset]) << 24
+            | UInt32(bytes[offset + 1]) << 16
+            | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
     }
 
     mutating func bytes(_ count: Int) throws -> [UInt8] {
