@@ -2375,8 +2375,23 @@ final class MieruSession: @unchecked Sendable {
 }
 
 enum MieruClient {
+    /// SOCKS5 CONNECT：一条 mieru 会话承载一条 TCP 流。
     static func connect(_ cfg: MieruClientConfig, targetHost: String,
                         targetPort: UInt16, timeout: TimeInterval = 15) throws -> MieruSession {
+        try open(cfg, command: 1, targetHost: targetHost, targetPort: targetPort,
+                 timeout: timeout)
+    }
+
+    /// SOCKS5 UDP ASSOCIATE：会话内用 packet-over-stream 帧承载 UDP 数据报。
+    static func connectUDP(_ cfg: MieruClientConfig, targetHost: String,
+                           targetPort: UInt16, timeout: TimeInterval = 15) throws -> MieruSession {
+        try open(cfg, command: 3, targetHost: targetHost, targetPort: targetPort,
+                 timeout: timeout)
+    }
+
+    private static func open(_ cfg: MieruClientConfig, command: UInt8,
+                             targetHost: String, targetPort: UInt16,
+                             timeout: TimeInterval) throws -> MieruSession {
         guard !cfg.server.isEmpty, cfg.port > 0 else {
             throw MieruError.message("server/port is required")
         }
@@ -2391,8 +2406,8 @@ enum MieruClient {
         let session = MieruSession(tcp: tcp, key: key, username: cfg.username,
                                    sessionID: sessionID)
 
-        var request = Data([5, 1, 0])
-        request.append(mieruSocks5Address(host: targetHost, port: targetPort))
+        var request = Data([5, command, 0])
+        request.append(socks5Address(host: targetHost, port: targetPort))
 
         try session.sendOpenSession(request: request)
 
@@ -2441,7 +2456,7 @@ enum MieruClient {
                                         iterations: 64, keyLen: 32)
     }
 
-    private static func mieruSocks5Address(host: String, port: UInt16) -> Data {
+    static func socks5Address(host: String, port: UInt16) -> Data {
         var out = Data()
         if let v4 = mieruIPv4(host) {
             out.append(1); out.append(contentsOf: v4)
@@ -2500,8 +2515,9 @@ enum MieruClient {
 /// 64 次, 32 字节)。TCP 流本身可靠，所以协议里的 ACK/重传只用于 UDP；
 /// 客户端只需处理 openSessionRequest/Response 与 data 段。
 ///
-/// 只做 TCP：`transport: UDP` 与 low-entropy 混淆由 `supports()` 拒绝，
-/// 节点继续走 Go。multiplexing 由每条目标连接一条 session 实现，行为等价。
+/// 支持 TCP 与 UDP（UDP 走 SOCKS5 UDP ASSOCIATE + packet-over-stream）；
+/// low-entropy 混淆由 `supports()` 拒绝，节点继续走 Go。multiplexing 由每条
+/// 目标连接一条 session 实现，行为等价。
 final class MieruDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["mieru"] }
 
@@ -2571,6 +2587,15 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
             return lo...hi
         }
         return nil
+    }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard var cfg = clientConfig else { return nil }
+        if let portRange {
+            cfg.port = UInt16.random(in: portRange)
+        }
+        return MieruUDPTransport.make(config: cfg, targetHost: host, targetPort: port)
     }
 
     func connect(host: String, port: UInt16,
