@@ -223,6 +223,10 @@ struct Profile: Equatable {
                 return ["gateway", "token"]
             case "tailscale":
                 return []
+            case "zerotier":
+                return ["networkID"]
+            case "easytier":
+                return ["networkName"]
             default:
                 // 流式代理：至少要有服务器和端口
                 return ["server", "port"]
@@ -253,7 +257,19 @@ struct Profile: Equatable {
             case "sdp":
                 return [
                     .init("gateway", "网关", hint: "host:port"),
+                    .init("serverName", "服务器名", hint: "sdp.cscec5b.com.cn"),
                     .init("token", "令牌", secret: true),
+                ]
+            case "zerotier":
+                return [
+                    .init("networkID", "网络 ID", hint: "16 位十六进制"),
+                    .init("identity", "身份", secret: true),
+                ]
+            case "easytier":
+                return [
+                    .init("networkName", "网络名"),
+                    .init("networkSecret", "网络密码", secret: true),
+                    .init("peers", "对端", hint: "tcp://host:port, udp://host:port"),
                 ]
 
             // 以下为流式代理，字段直接对应 mihomo 的选项名（见

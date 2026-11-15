@@ -19,7 +19,7 @@ enum GatewayError: Error, CustomStringConvertible {
 }
 
 /// 已建立的网关隧道（原始 TCP 流）
-final class Tunnel {
+final class Tunnel: @unchecked Sendable {
     let conn: NWConnection
     private let queue = DispatchQueue(label: "sdp.tunnel")
     private var pending: Data = Data()

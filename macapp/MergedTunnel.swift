@@ -93,11 +93,50 @@ final class MergedTunnel: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if enabled {
             _features.insert(name)
-            if let config { _configs[name] = config }
+            if let config {
+                _configs[name] = config
+                if let proxy = Self.localProxy(name: name, config: config) {
+                    ProfileStore.shared.upsertLocalProxy(proxy)
+                }
+            }
         } else {
             _features.remove(name)
         }
         persistLocked()
+    }
+
+    /// SDP / TS / WG 在 profile.proxies 里的本地节点。
+    /// 引擎只从 profile.proxies 建；这三个不能再只存在于 ne-config 的 feature 通道。
+    private static func localProxy(name: String, config: [String: Any]) -> Profile.Proxy? {
+        switch name.lowercased() {
+        case "sdp":
+            // SDP 就是 SDP：原生的 sdp dialer（Gateway.dial），不是 socks5 本地代理。
+            var fields: [String: String] = [:]
+            for (k, v) in config { fields[k] = describe(v) }
+            if fields["gateway"] == nil,
+               let gw = fields["gateways"]?.split(separator: ",").first {
+                fields["gateway"] = String(gw)
+            }
+            return Profile.Proxy(name: "sdp", type: "sdp", fields: fields)
+        case "wg":
+            var fields: [String: String] = [:]
+            for (k, v) in config { fields[k] = describe(v) }
+            return Profile.Proxy(name: "wg", type: "wireguard", fields: fields)
+        case "ts":
+            var fields: [String: String] = [:]
+            for (k, v) in config { fields[k] = describe(v) }
+            return Profile.Proxy(name: "ts", type: "tailscale", fields: fields)
+        default:
+            return nil
+        }
+    }
+
+    private static func describe(_ v: Any) -> String {
+        if let a = v as? [String] { return a.joined(separator: ",") }
+        if let n = v as? Int { return String(n) }
+        if let b = v as? Bool { return b ? "true" : "false" }
+        if let s = v as? String { return s }
+        return ""
     }
 
     /// 某类型在配置档案里的所有代理名。
@@ -118,6 +157,9 @@ final class MergedTunnel: @unchecked Sendable {
     func setNodeConfig(_ id: String, config: [String: Any]) {
         lock.lock(); defer { lock.unlock() }
         _configs[id] = config
+        if let proxy = Self.localProxy(name: id, config: config) {
+            ProfileStore.shared.upsertLocalProxy(proxy)
+        }
         persistLocked()
     }
 

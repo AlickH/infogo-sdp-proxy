@@ -697,7 +697,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                             fields: [String: String] = [:]) -> TunnelEngine? {
         switch kind {
         case "sdp":
-            return index == 0 ? SDPEngine(name: id) : nil   // hev 只能跑一份
+            return nil   // SDP 走进程内 SDPDialer，不再是 hev/L3
         case "wg":
             let handle = index == 0 ? 0 : TsbridgeWgNewDevice()
             return WGEngine(name: id, handle: handle)
@@ -756,8 +756,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 是否流式代理类型（相对 sdp / wg / ts 三类隧道而言）
     static func isStreamType(_ type: String) -> Bool {
         let t = type.lowercased()
-        if t == "sdp" || t == "wireguard" || t == "wg"
-            || t == "tailscale" || t == "ts" { return false }
+        if t == "wireguard" || t == "wg"
+            || t == "tailscale" || t == "ts"
+            || t == "zerotier" || t == "zt"
+            || t == "easytier" || t == "et" { return false }
         return engineKind(forType: type) != nil
     }
 

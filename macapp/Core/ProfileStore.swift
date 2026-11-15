@@ -31,6 +31,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private let lock = NSLock()
     private var loaded = false
 
+    /// App 侧本地节点（SDP / TG / WG 等）。订阅刷新会整份覆盖 profile.yaml，
+    /// 本地节点不能写进订阅内容里，否则下次刷新就丢；所以单独存，加载/刷新时
+    /// 合并进 proxies，再序列化进扩展读的 profile.yaml。
+    private static let localProxiesKey = "sdp.merged.localProxies"
+    private var localProxies: [String: [String: String]] = [:]
+
     private init() {}
 
     // MARK: - 路径
@@ -56,6 +62,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !loaded else { return }
         loaded = true
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.localProxiesKey)
+            as? [String: [String: String]] {
+            localProxies = saved
+        }
 
         // 先建目录：老版本只有单个 profile.yaml，这里把它收编成 default
         let idx = ProfileCatalog.migrateIfNeeded()
@@ -83,7 +93,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             text = raw
             profile = ProfileYAML.parse(raw)
+            mergeLocalProxies()
             rebuildEffective()
+            persistMerged()
         } else {
             // 首次运行：写入默认档案。默认内容只是「能跑通」的最小集，
             // 不预置任何企业内网规则——那些属于用户数据。
@@ -91,6 +103,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             let s = ProfileYAML.serialize(defaults)
             text = s
             profile = defaults
+            mergeLocalProxies()
             rebuildEffective()
             persist(s)
         }
@@ -133,7 +146,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private func apply(raw: String) {
         text = raw
         profile = ProfileYAML.parse(raw)
+        mergeLocalProxies()
         rebuildEffective()
+        persistMerged()
     }
 
     /// 重算展开视图。配置变更或订阅刷新后调用。
@@ -264,15 +279,48 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     private func persist(_ content: String) {
         // 同时写两处：
-        //   profiles/<activeID>.yaml —— 该档案自己的内容
-        //   profile.yaml             —— 当前生效，扩展读这个
-        // 两者必须同步，否则「编辑了但没生效」。
+        //   profiles/<activeID>.yaml —— 该档案自己的内容（订阅原文，不含本地节点）
+        //   profile.yaml             —— 当前生效，扩展读这个（订阅 + 本地节点合并后）
         if !activeID.isEmpty {
             ProfileCatalog.write(activeID, text: content)
             touchEntry(activeID)
         }
+        persistMerged()
+    }
+
+    /// 把「当前 profile + 本地节点」序列化进扩展读的 profile.yaml。
+    /// 扩展不读 UserDefaults，只读这个文件。
+    private func persistMerged() {
         guard let url = Self.userVisibleURL else { return }
-        try? content.write(to: url, atomically: true, encoding: .utf8)
+        let merged = ProfileYAML.serialize(profile)
+        try? merged.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// 把 App 侧本地节点合并进当前 profile（订阅原文 -> 运行配置）。
+    private func mergeLocalProxies() {
+        for (name, stored) in localProxies {
+            guard let type = stored["type"], !type.isEmpty else { continue }
+            var fields = stored
+            fields.removeValue(forKey: "type")
+            let proxy = Profile.Proxy(name: name, type: type, fields: fields)
+            if let i = profile.proxies.firstIndex(where: { $0.name == name }) {
+                profile.proxies[i] = proxy
+            } else {
+                profile.proxies.append(proxy)
+            }
+        }
+    }
+
+    /// 新增/更新一个本地节点（SDP / TS / WG），并立即同步给扩展。
+    func upsertLocalProxy(_ proxy: Profile.Proxy) {
+        lock.lock(); defer { lock.unlock() }
+        var stored = proxy.fields
+        stored["type"] = proxy.type
+        localProxies[proxy.name] = stored
+        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
+        mergeLocalProxies()
+        rebuildEffective()
+        persistMerged()
     }
 
     /// 更新档案的修改时间并落盘目录

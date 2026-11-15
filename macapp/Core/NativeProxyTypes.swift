@@ -44,11 +44,24 @@ enum NativeProxyTypes {
               hint: "QUIC：填 server / port / password；obfs=salamander 时填 obfs-password"),
         .init(type: "snell", title: "Snell",
               hint: "填 server / port / psk；原生支持 version=1–5 plain 与 v6 unshaped"),
+        .init(type: "sdp", title: "SDP",
+              hint: "填 gateway / serverName / token；原生 SDP 网关（TLS + SOCKS5）"),
+        .init(type: "wireguard", title: "WireGuard",
+              hint: "填 privateKey / address / peerPublicKey / endpoint / allowedIPs"),
+        .init(type: "tailscale", title: "Tailscale",
+              hint: "填 authKey；可选 controlURL / hostname"),
+        .init(type: "zerotier", title: "ZeroTier",
+              hint: "填 networkID（16 位十六进制）；可选 identity"),
+        .init(type: "easytier", title: "EasyTier",
+              hint: "填 networkName / networkSecret；可选 peers"),
     ]
 
     /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。
     /// 它们仍出现在菜单里，但 catalogMismatch 不能把它们当成「仅菜单」。
-    static let goNative: Set<String> = ["hysteria2", "snell"]
+    static let goNative: Set<String> = [
+        "hysteria2", "snell",
+        "wireguard", "tailscale", "zerotier", "easytier",
+    ]
 
     static func entry(for type: String) -> Entry? {
         all.first { $0.type == type.lowercased() }
