@@ -95,6 +95,8 @@ struct QUICStats {
     var sessionTicketsReceived = 0
     var keyUpdates = 0
     var keyUpdateReads = 0
+    var pathMigrations = 0
+    var connectionIDRotations = 0
 }
 
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
@@ -148,8 +150,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private(set) var state: State = .idle
     var onStateChange: ((State) -> Void)?
 
-    private var transport: NWConnection?
-    private var transportReady = false
+    private var activePath: QUICPath?
+    private var previousPath: QUICPath?
+    private var pendingMigration: PendingMigration?
     private var tls: QUICTLSClient?
     private var startCompletion: ((Result<Void, Error>) -> Void)?
     private var startTime: Double = 0
@@ -171,6 +174,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var discardInitialKeys = false
     private var discardHandshakeKeys = false
     private var peerTransportParameters: QUICPeerTransportParameters?
+    private var localActiveConnectionIDLimit: UInt64 = 4
+    private var peerConnectionIDs: [UInt64: PeerConnectionID] = [:]
+    private var currentDestinationCIDSequence: UInt64 = 0
+    /// 本端发给对端的 CID 池：sequence -> CID。服务端在每条新路径上需要
+    /// 一个独立的 client CID 才能回 PATH_RESPONSE（RFC 9000 §9.5）。
+    private var localConnectionIDs: [UInt64: [UInt8]] = [:]
+    private var nextLocalConnectionIDSequence: UInt64 = 1
 
     // 包号/ACK/丢失恢复
     private var nextPacketNumber: [QUICPacketSpace: UInt64] = [.initial: 0,
@@ -215,6 +225,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var localMaxStreamData: UInt64 = 0
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
+    private var pendingReliableControls: [QUICFrame] = []
 
     // 0-RTT / 会话恢复
     private struct SessionCacheKey {
@@ -264,7 +275,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     deinit {
         timer?.cancel()
-        transport?.cancel()
+        activePath?.cancel()
+        previousPath?.cancel()
+        pendingMigration?.path.cancel()
     }
 
     // MARK: - 公开 API
@@ -346,6 +359,68 @@ final class SwiftQUICConnection: @unchecked Sendable {
         onQueue { self.performKeyUpdate() }
     }
 
+    /// 切换到对端 NEW_CONNECTION_ID 提供的下一个 CID，并 RETIRE 旧的。
+    @discardableResult
+    func rotateConnectionID() -> Result<UInt64, Error> {
+        syncOnQueue {
+            guard connectedOnce else {
+                return .failure(QUICError.connection("连接尚未建立"))
+            }
+            guard let sequence = peerConnectionIDs.keys.sorted().first else {
+                return .failure(QUICError.connection(
+                    "对端没有提供可用的 NEW_CONNECTION_ID"))
+            }
+            switchDestinationConnectionID(sequence: sequence)
+            sendPending()
+            return .success(sequence)
+        }
+    }
+
+    /// 迁移到新的本地 UDP 路径（新的源端口），用 PATH_CHALLENGE/PATH_RESPONSE
+    /// 验证新路径后切换。服务端设置 disable_active_migration 时直接拒绝。
+    func migrateToNewPath(timeout: Double = 5,
+                          completion: @escaping (Result<Void, Error>) -> Void) {
+        onQueue {
+            guard self.connectedOnce, let active = self.activePath, active.ready else {
+                completion(.failure(QUICError.connection("连接尚未建立")))
+                return
+            }
+            guard self.pendingMigration == nil else {
+                completion(.failure(QUICError.connection("已有迁移在进行")))
+                return
+            }
+            if self.peerTransportParameters?.disableActiveMigration == true {
+                completion(.failure(QUICError.connection(
+                    "服务端设置了 disable_active_migration，拒绝迁移")))
+                return
+            }
+            guard let path = self.makePath() else {
+                completion(.failure(QUICError.connection("无法创建迁移路径")))
+                return
+            }
+            let sequence = self.peerConnectionIDs.keys.sorted().first
+            let cid = sequence.flatMap { self.peerConnectionIDs[$0]?.cid }
+                ?? (self.serverConnectionID ?? self.destinationConnectionID)
+            var challenge = [UInt8](QUICRandomBytes(8))
+            if challenge.count != 8 {
+                challenge = (0..<8).map { _ in UInt8.random(in: 0...255) }
+            }
+            let migration = PendingMigration(
+                path: path, challenge: challenge, connectionID: cid,
+                connectionIDSequence: sequence,
+                previousConnectionIDSequence: self.currentDestinationCIDSequence,
+                deadline: SwiftQUICConnection.now() + timeout,
+                completion: completion)
+            self.pendingMigration = migration
+            self.qlog?.event("connectivity:path_migration_started", [
+                "new_cid_sequence": sequence.map { Int($0) } ?? -1,
+                "timeout": timeout,
+            ])
+            self.start(path: path, isInitial: false)
+            self.scheduleTimer()
+        }
+    }
+
     // MARK: - 队列工具
 
     private func onQueue(_ body: @escaping () -> Void) {
@@ -375,58 +450,269 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // MARK: - UDP transport
 
     private func startTransport() {
-        let parameters = NWParameters.udp
-        parameters.allowLocalEndpointReuse = true
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+        guard let path = makePath() else {
             fail(.connection("端口无效"))
             return
         }
+        activePath = path
+        start(path: path, isInitial: true)
+    }
+
+    private func makePath() -> QUICPath? {
+        let parameters = NWParameters.udp
+        parameters.allowLocalEndpointReuse = true
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            return nil
+        }
         let connection = NWConnection(host: NWEndpoint.Host(host),
                                       port: endpointPort, using: parameters)
-        transport = connection
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        return QUICPath(connection: connection)
+    }
+
+    private func start(path: QUICPath, isInitial: Bool) {
+        path.connection.stateUpdateHandler = { [weak self, weak path] state in
+            guard let self, let path, !path.cancelled else { return }
             switch state {
             case .ready:
-                guard !self.transportReady else { return }
-                self.transportReady = true
+                guard !path.ready else { return }
+                path.ready = true
                 self.log("udp ready")
-                self.beginHandshake()
+                if isInitial {
+                    self.beginHandshake()
+                } else if let migration = self.pendingMigration,
+                          migration.path === path {
+                    self.sendPathChallenge(migration)
+                }
             case .failed(let error):
                 self.log("udp failed: \(error)")
-                self.fail(.connection("UDP 失败：\(error)"))
+                if isInitial {
+                    self.fail(.connection("UDP 失败：\(error)"))
+                } else {
+                    self.abandonMigration(
+                        QUICError.connection("迁移路径 UDP 失败：\(error)"))
+                }
             default:
                 break
             }
         }
-        connection.start(queue: queue)
-        receiveLoop(connection)
+        path.connection.start(queue: queue)
+        receiveLoop(path)
     }
 
-    private func receiveLoop(_ connection: NWConnection) {
-        connection.receiveMessage { [weak self] data, _, _, error in
-            guard let self else { return }
+    private func receiveLoop(_ path: QUICPath) {
+        path.connection.receiveMessage { [weak self, weak path] data, _, _, error in
+            guard let self, let path, !path.cancelled else { return }
             switch self.state {
             case .closed, .closing: return
             default: break
             }
             if let data, !data.isEmpty {
                 self.log("udp received \(data.count)")
-                self.receiveDatagram([UInt8](data))
+                self.receiveDatagram([UInt8](data), from: path)
             }
             if let error {
                 self.log("udp receive error: \(error)")
-                self.fail(.connection("UDP 接收失败：\(error)"))
+                if path === self.activePath {
+                    self.fail(.connection("UDP 接收失败：\(error)"))
+                }
                 return
             }
-            self.receiveLoop(connection)
+            self.receiveLoop(path)
         }
     }
 
-    private func sendDatagram(_ bytes: [UInt8]) {
-        guard let transport, transportReady else { return }
+    private func sendDatagram(_ bytes: [UInt8], on path: QUICPath? = nil) {
+        guard let path = path ?? activePath, path.ready, !path.cancelled else {
+            return
+        }
         stats.bytesSent += bytes.count
-        transport.send(content: Data(bytes), completion: .contentProcessed { _ in })
+        path.connection.send(content: Data(bytes),
+                             completion: .contentProcessed { _ in })
+    }
+
+    // MARK: - 连接 ID 轮换与路径迁移
+
+    private func handleNewConnectionID(sequence: UInt64, retirePriorTo: UInt64,
+                                       cid: [UInt8], token: [UInt8]) {
+        guard !cid.isEmpty, cid.count <= 20 else {
+            fail(.protocolViolation("NEW_CONNECTION_ID 的 CID 长度非法"),
+                 code: .protocolViolation)
+            return
+        }
+        if let existing = peerConnectionIDs[sequence], existing.cid != cid {
+            fail(.protocolViolation("NEW_CONNECTION_ID 序列号重复"),
+                 code: .protocolViolation)
+            return
+        }
+        // 活跃 CID = 当前使用的 1 个 + 已存但未用的；再加这一个。
+        if peerConnectionIDs.count + 2 > Int(localActiveConnectionIDLimit) {
+            fail(.protocolViolation(
+                "对端提供的 CID 超过 active_connection_id_limit"),
+                 code: .connectionIDLimitError)
+            return
+        }
+        peerConnectionIDs[sequence] = PeerConnectionID(cid: cid, resetToken: token)
+        qlog?.event("transport:new_connection_id", [
+            "sequence": sequence, "retire_prior_to": retirePriorTo,
+        ])
+        for old in peerConnectionIDs.keys where old < retirePriorTo {
+            peerConnectionIDs.removeValue(forKey: old)
+            enqueueReliableControl(.retireConnectionID(old))
+            qlog?.event("transport:retire_connection_id",
+                        ["sequence": old, "reason": "retire_prior_to"])
+        }
+        if retirePriorTo > currentDestinationCIDSequence {
+            guard let replacement = peerConnectionIDs.keys.sorted().first else {
+                fail(.protocolViolation("retire_prior_to 之后没有可用 CID"),
+                     code: .connectionIDLimitError)
+                return
+            }
+            switchDestinationConnectionID(sequence: replacement)
+            sendPending()
+        }
+    }
+
+    private func isLocalConnectionID(_ cid: [UInt8]) -> Bool {
+        if cid == sourceConnectionID { return true }
+        for local in localConnectionIDs.values where local == cid {
+            return true
+        }
+        return false
+    }
+
+    private func issueLocalConnectionIDs() {
+        guard connectedOnce else { return }
+        let limit = Int(peerTransportParameters?.activeConnectionIDLimit ?? 2)
+        let target = min(4, max(2, limit))
+        while localConnectionIDs.count < target {
+            let sequence = nextLocalConnectionIDSequence
+            nextLocalConnectionIDSequence += 1
+            var cid = [UInt8](QUICRandomBytes(8))
+            if cid.count != 8 {
+                cid = (0..<8).map { _ in UInt8.random(in: 0...255) }
+            }
+            var token = [UInt8](QUICRandomBytes(16))
+            if token.count != 16 {
+                token = (0..<16).map { _ in UInt8.random(in: 0...255) }
+            }
+            localConnectionIDs[sequence] = cid
+            enqueueReliableControl(.newConnectionID(
+                sequence: sequence, retirePriorTo: 0,
+                connectionID: cid, resetToken: token))
+            qlog?.event("transport:local_connection_id_issued", [
+                "sequence": sequence,
+            ])
+        }
+    }
+
+    private func handleRetireConnectionID(_ sequence: UInt64) {
+        qlog?.event("transport:retire_connection_id_received",
+                    ["sequence": sequence])
+        guard sequence != 0 else { return }
+        localConnectionIDs.removeValue(forKey: sequence)
+        issueLocalConnectionIDs()
+    }
+
+    private func switchDestinationConnectionID(sequence: UInt64) {
+        guard sequence != currentDestinationCIDSequence,
+              let next = peerConnectionIDs.removeValue(forKey: sequence) else {
+            return
+        }
+        let previous = currentDestinationCIDSequence
+        serverConnectionID = next.cid
+        currentDestinationCIDSequence = sequence
+        enqueueReliableControl(.retireConnectionID(previous))
+        stats.connectionIDRotations += 1
+        qlog?.event("transport:connection_id_rotated", [
+            "sequence": sequence, "retired": previous,
+        ])
+    }
+
+    private func sendPathChallenge(_ migration: PendingMigration) {
+        guard connectedOnce, let write = applicationKeys.write else { return }
+        var writer = QUICWriter()
+        QUICFrame.pathChallenge(migration.challenge).append(to: &writer)
+        let number = nextPacketNumber[.application] ?? 0
+        nextPacketNumber[.application] = number + 1
+        let bytes = QUICPacketCodec.buildShort(
+            destinationConnectionID: migration.connectionID,
+            packetNumber: number, frames: writer.bytes, keys: write,
+            keyPhase: applicationWritePhase)
+        // 不用全局可靠控制队列：PATH_CHALLENGE 必须在迁移路径上重发，
+        // 由 handleTimer 负责；放进全局队列会从旧路径发出去。
+        recordAndSend(packet: bytes, space: .application, number: number,
+                      frames: [.control],
+                      ackEliciting: true, on: migration.path)
+        migration.attempts += 1
+        migration.nextChallengeAt = SwiftQUICConnection.now() + 0.5
+        qlog?.event("connectivity:path_challenge_sent", [
+            "new_cid_sequence": migration.connectionIDSequence.map { Int($0) } ?? -1,
+        ])
+        scheduleTimer()
+    }
+
+    private func sendPathResponse(_ data: [UInt8], on path: QUICPath) {
+        guard connectedOnce, let write = applicationKeys.write else { return }
+        var writer = QUICWriter()
+        QUICFrame.pathResponse(data).append(to: &writer)
+        let number = nextPacketNumber[.application] ?? 0
+        nextPacketNumber[.application] = number + 1
+        let bytes = QUICPacketCodec.buildShort(
+            destinationConnectionID: serverConnectionID ?? destinationConnectionID,
+            packetNumber: number, frames: writer.bytes, keys: write,
+            keyPhase: applicationWritePhase)
+        // PATH_RESPONSE 必须走收到 PATH_CHALLENGE 的那条路径。
+        sendDatagram(bytes, on: path)
+        largestSentPacketNumber[.application] = max(
+            largestSentPacketNumber[.application] ?? 0, number)
+        qlog?.event("connectivity:path_response_sent", ["size": bytes.count])
+    }
+
+    private func handlePathResponse(_ data: [UInt8], from path: QUICPath) {
+        guard let migration = pendingMigration,
+              migration.path === path,
+              migration.challenge == data else {
+            log("path response ignored: pending=\(pendingMigration != nil) "
+                + "samePath=\(pendingMigration?.path === path) "
+                + "match=\(pendingMigration?.challenge == data)")
+            return
+        }
+        let oldPath = activePath
+        activePath = migration.path
+        previousPath?.cancel()
+        previousPath = oldPath
+        if let sequence = migration.connectionIDSequence {
+            let previous = currentDestinationCIDSequence
+            serverConnectionID = migration.connectionID
+            currentDestinationCIDSequence = sequence
+            peerConnectionIDs.removeValue(forKey: sequence)
+            enqueueReliableControl(.retireConnectionID(previous))
+            stats.connectionIDRotations += 1
+            qlog?.event("transport:connection_id_rotated", [
+                "sequence": sequence, "retired": previous,
+            ])
+        }
+        pendingMigration = nil
+        stats.pathMigrations += 1
+        // 在新路径上发一个非探测包，触发服务端对客户端新地址的验证。
+        pendingControlFrames.append(.ping)
+        qlog?.event("connectivity:path_migration_completed", [
+            "new_cid_sequence": migration.connectionIDSequence.map { Int($0) } ?? -1,
+        ])
+        migration.completion(.success(()))
+        sendPending()
+        scheduleTimer()
+    }
+
+    private func abandonMigration(_ error: Error) {
+        guard let migration = pendingMigration else { return }
+        pendingMigration = nil
+        migration.path.cancel()
+        qlog?.event("connectivity:path_validation_failed", [
+            "reason": "\(error)",
+        ])
+        migration.completion(.failure(error))
+        scheduleTimer()
     }
 
     // MARK: - 握手启动
@@ -436,6 +722,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// send 的 0-RTT 数据有正确的发送窗口。
     private func prepareForHandshake() {
         sourceConnectionID = randomConnectionID()
+        localConnectionIDs = [0: sourceConnectionID]
+        nextLocalConnectionIDSequence = 1
         originalDestinationConnectionID = randomConnectionID()
         destinationConnectionID = originalDestinationConnectionID
         localMaxData = configuration.initialMaxData
@@ -544,7 +832,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     flowControlDirty = true
                 case .datagram:
                     stats.datagramsDropped += 1
-                case .crypto, .ping:
+                case .crypto, .ping, .reliableControl:
                     break
                 }
             }
@@ -621,6 +909,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         parameters.initialMaxStreamDataBidiRemote = configuration.initialMaxStreamData
         parameters.initialMaxStreamDataUni = configuration.initialMaxStreamData
         parameters.initialSourceConnectionID = sourceConnectionID
+        localActiveConnectionIDLimit = parameters.activeConnectionIDLimit
 
         do {
             let client = try QUICTLSClient(
@@ -716,7 +1005,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // MARK: - 数据报入口
 
-    private func receiveDatagram(_ bytes: [UInt8]) {
+    private func receiveDatagram(_ bytes: [UInt8], from path: QUICPath) {
         guard !bytes.isEmpty else { return }
         switch state {
         case .closed, .closing: return
@@ -754,12 +1043,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
             guard header.version == QUICPacketCodec.version1 else {
                 return  // 不支持的版本，丢弃
             }
-            guard header.destinationConnectionID == sourceConnectionID else {
+            guard isLocalConnectionID(header.destinationConnectionID) else {
                 return  // 不是发给这个连接的包
             }
             if case .short = header.kind {
                 if let decrypted = decryptApplicationPacket(header: header) {
-                    processPacket(decrypted, space: .application)
+                    processPacket(decrypted, space: .application, from: path)
                     if pendingPeerKeyUpdate {
                         pendingPeerKeyUpdate = false
                         performKeyUpdate()
@@ -787,7 +1076,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             do {
                 if let decrypted = try QUICPacketCodec.removeProtectionAndDecrypt(
                     header: header, keys: key, largestReceived: largest) {
-                    processPacket(decrypted, space: space)
+                    processPacket(decrypted, space: space, from: path)
                 } else {
                     log("decrypt failed pn-space=\(space) size=\(header.bytes.count)")
                 }
@@ -883,7 +1172,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         lastKeyUpdateTime = 0
     }
 
-    private func processPacket(_ packet: QUICDecryptedPacket, space: QUICPacketSpace) {
+    private func processPacket(_ packet: QUICDecryptedPacket, space: QUICPacketSpace,
+                               from path: QUICPath) {
         if space == .initial, serverConnectionID == nil,
            let source = packet.sourceConnectionID, !source.isEmpty {
             serverConnectionID = source
@@ -913,7 +1203,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         ])
         guard !isDuplicate else { return }
         for frame in frames {
-            handleFrame(frame, space: space)
+            handleFrame(frame, space: space, from: path)
             switch state {
             case .closed, .closing: return
             default: break
@@ -923,7 +1213,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // MARK: - 帧处理
 
-    private func handleFrame(_ frame: QUICFrame, space: QUICPacketSpace) {
+    private func handleFrame(_ frame: QUICFrame, space: QUICPacketSpace,
+                             from path: QUICPath) {
         switch frame {
         case .padding, .ping:
             break
@@ -954,18 +1245,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 peerMaxStreamsBidi = max(peerMaxStreamsBidi, maximum)
                 stats.peerMaxStreamsBidi = peerMaxStreamsBidi
             }
-        case .newConnectionID(let sequence, let retire, _, _):
-            // 阶段 1 只用服务端在 Initial 里给的 SCID；记录但不切换。
-            qlog?.event("transport:new_connection_id",
-                        ["sequence": sequence, "retire_prior_to": retire])
-        case .retireConnectionID, .newToken, .dataBlocked, .streamDataBlocked,
-             .streamsBlocked, .pathResponse:
+        case .newConnectionID(let sequence, let retire, let cid, let token):
+            handleNewConnectionID(sequence: sequence, retirePriorTo: retire,
+                                  cid: cid, token: token)
+        case .retireConnectionID(let sequence):
+            handleRetireConnectionID(sequence)
+        case .newToken, .dataBlocked, .streamDataBlocked,
+             .streamsBlocked:
             break
+        case .pathResponse(let data):
+            handlePathResponse(data, from: path)
         case .datagram(let data):
             deliverDatagram(data)
         case .pathChallenge(let data):
-            pendingControlFrames.append(.pathResponse(data))
-            sendPending()
+            sendPathResponse(data, on: path)
         case .connectionClose(let code, let frameType, let reason):
             let message = "对端关闭（code=\(code)，frame=\(frameType.map(String.init) ?? "app")，\(reason)）"
             closeWithError(.closed(message), code: .noError, application: false,
@@ -1065,7 +1358,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 if fin { stream.finAcked = true }
             case .datagram:
                 break  // DATAGRAM 不可靠，不记录/重传
-            case .ping, .control:
+            case .ping, .control, .reliableControl:
                 break
             }
         }
@@ -1090,6 +1383,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
             case .control:
                 flowControlDirty = true
+            case .reliableControl(let frame):
+                enqueueReliableControl(frame)
             case .datagram:
                 // 不可靠：丢包后直接丢弃，绝不重传。
                 stats.datagramsDropped += 1
@@ -1249,6 +1544,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stats.handshakeDuration = SwiftQUICConnection.now() - startTime
         state = .connected
         discardInitialKeys = true
+        issueLocalConnectionIDs()
         idleDeadline = SwiftQUICConnection.now() + configuration.idleTimeout
         for stream in streams.values {
             stream.maxStreamData = peerMaxStreamDataForLocalStream()
@@ -1726,9 +2022,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             sendBlockedByPacing = paced
             let window = congestionControl.congestionWindow
             if !paced {
-                while let frame = takePendingControlFrame() {
-                    frame.append(to: &writer)
-                    sentFrames.append(.control)
+                while let control = takePendingControlFrame() {
+                    control.frame.append(to: &writer)
+                    sentFrames.append(control.reliable
+                        ? .reliableControl(control.frame) : .control)
                     ackEliciting = true
                 }
                 while let datagram = pendingDatagrams.first {
@@ -1806,8 +2103,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func recordAndSend(packet: [UInt8], space: QUICPacketSpace, number: UInt64,
-                               frames: [QUICSentFrame], ackEliciting: Bool) {
-        sendDatagram(packet)
+                               frames: [QUICSentFrame], ackEliciting: Bool,
+                               on path: QUICPath? = nil) {
+        sendDatagram(packet, on: path)
         stats.packetsSent += 1
         if space == .application {
             congestionControl.onPacketSent(bytes: packet.count,
@@ -1834,13 +2132,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
         ])
     }
 
-    private func takePendingControlFrame() -> QUICFrame? {
+    private func enqueueReliableControl(_ frame: QUICFrame) {
+        pendingReliableControls.append(frame)
+    }
+
+    private func takePendingControlFrame() -> (frame: QUICFrame, reliable: Bool)? {
+        if !pendingReliableControls.isEmpty {
+            return (pendingReliableControls.removeFirst(), true)
+        }
         if !pendingControlFrames.isEmpty {
-            return pendingControlFrames.removeFirst()
+            return (pendingControlFrames.removeFirst(), false)
         }
         if flowControlDirty {
             flowControlDirty = false
-            return .maxData(localMaxData)
+            return (.maxData(localMaxData), false)
         }
         return nil
     }
@@ -1995,6 +2300,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             deadline = min(deadline,
                            lastKeyUpdateTime + configuration.keyUpdateInterval)
         }
+        if let migration = pendingMigration {
+            deadline = min(deadline, migration.deadline)
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
@@ -2028,6 +2336,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let inFlight = !(sentPackets[space]?.isEmpty ?? true)
             if inFlight, now >= ptoDeadline {
                 handlePTO(space: space)
+            }
+        }
+        if let migration = pendingMigration {
+            if now >= migration.deadline {
+                abandonMigration(QUICError.connection("路径验证超时"))
+            } else if migration.path.ready, migration.attempts < 3,
+                      now >= migration.nextChallengeAt {
+                sendPathChallenge(migration)
             }
         }
         if connectedOnce, handshakeConfirmed,
@@ -2160,8 +2476,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
             stream.onFailure?(error)
         }
         failDatagramStates(error)
-        transport?.cancel()
-        transport = nil
+        activePath?.cancel()
+        activePath = nil
+        previousPath?.cancel()
+        previousPath = nil
+        if let migration = pendingMigration {
+            pendingMigration = nil
+            migration.path.cancel()
+            migration.completion(.failure(error))
+        }
         onStateChange?(.closed)
     }
 
@@ -2195,6 +2518,60 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 padTo: configuration.maxDatagramSize)
             sendDatagram(bytes)
         }
+    }
+}
+
+// MARK: - 路径与连接 ID
+
+/// 一条 UDP 路径（NWConnection）。迁移时会同时存在新旧两条路径：
+/// 新路径验证通过后成为 active，旧路径只保留接收，处理乱序包。
+final class QUICPath: @unchecked Sendable {
+    let connection: NWConnection
+    var ready = false
+    var cancelled = false
+
+    init(connection: NWConnection) {
+        self.connection = connection
+    }
+
+    func cancel() {
+        guard !cancelled else { return }
+        cancelled = true
+        connection.cancel()
+    }
+
+    deinit {
+        connection.cancel()
+    }
+}
+
+struct PeerConnectionID {
+    let cid: [UInt8]
+    let resetToken: [UInt8]
+}
+
+/// 一次进行中的路径迁移。
+final class PendingMigration {
+    let path: QUICPath
+    let challenge: [UInt8]
+    let connectionID: [UInt8]
+    let connectionIDSequence: UInt64?
+    let previousConnectionIDSequence: UInt64
+    let deadline: Double
+    let completion: (Result<Void, Error>) -> Void
+    var nextChallengeAt: Double = 0
+    var attempts = 0
+
+    init(path: QUICPath, challenge: [UInt8], connectionID: [UInt8],
+         connectionIDSequence: UInt64?, previousConnectionIDSequence: UInt64,
+         deadline: Double, completion: @escaping (Result<Void, Error>) -> Void) {
+        self.path = path
+        self.challenge = challenge
+        self.connectionID = connectionID
+        self.connectionIDSequence = connectionIDSequence
+        self.previousConnectionIDSequence = previousConnectionIDSequence
+        self.deadline = deadline
+        self.completion = completion
     }
 }
 
@@ -2232,6 +2609,9 @@ enum QUICSentFrame {
     case datagram(Int)
     case ping
     case control
+    /// 需要可靠传输的控制帧（RETIRE_CONNECTION_ID / PATH_CHALLENGE 等），
+    /// 丢包后原样重排。
+    case reliableControl(QUICFrame)
 
     var description: String {
         switch self {
@@ -2243,6 +2623,7 @@ enum QUICSentFrame {
             return "datagram(\(length))"
         case .ping: return "ping"
         case .control: return "control"
+        case .reliableControl(let frame): return "reliable(\(frame))"
         }
     }
 }

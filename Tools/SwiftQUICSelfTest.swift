@@ -18,6 +18,7 @@ import Foundation
 ///   QUIC_TEST_EARLY=accept|reject  跑 0-RTT / 会话恢复自检
 ///   QUIC_TEST_EARLY_CACHE_DIR      会话缓存落盘目录（验证 App Group 式持久化）
 ///   QUIC_TEST_KEYUPDATE=1          跑 1-RTT Key Update 自检
+///   QUIC_TEST_MIGRATION=allow|deny 跑连接迁移 / disable_active_migration 自检
 @main
 struct SwiftQUICSelfTest {
     static func main() async {
@@ -82,6 +83,8 @@ struct SwiftQUICSelfTest {
 
             if env["QUIC_TEST_KEYUPDATE"] == "1" {
                 try await runKeyUpdateTest(connection: connection)
+            } else if let mode = env["QUIC_TEST_MIGRATION"] {
+                try await runMigrationTest(connection: connection, mode: mode)
             } else if env["QUIC_TEST_BENCH"] == "1" {
                 let bytes = Int(env["QUIC_TEST_BENCH_BYTES"] ?? "") ?? (2 * 1024 * 1024)
                 try await runBenchmark(connection: connection,
@@ -118,7 +121,8 @@ struct SwiftQUICSelfTest {
                      stats.ackRate) +
               "resumed=\(stats.sessionResumed ? 1 : 0) " +
               "tickets=\(stats.sessionTicketsReceived) " +
-              "key_updates=\(stats.keyUpdates) key_reads=\(stats.keyUpdateReads)")
+              "key_updates=\(stats.keyUpdates) key_reads=\(stats.keyUpdateReads) " +
+              "migrations=\(stats.pathMigrations) cid_rotations=\(stats.connectionIDRotations)")
         connection.close()
         print("PASS SwiftQUIC 1-RTT 双向流回显 1KB/64KB")
         exit(0)
@@ -159,6 +163,56 @@ struct SwiftQUICSelfTest {
             }
         }
         print("PASS 流 \(stream.id) 回显 \(byteCount) 字节一致")
+    }
+
+    /// 连接迁移与 CID 轮换。mode=deny 时服务端设置 disable_active_migration，
+    /// 客户端必须拒绝迁移并继续用旧路径。
+    private static func runMigrationTest(connection: SwiftQUICConnection,
+                                         mode: String) async throws {
+        try await runEchoTest(connection: connection, streamIndex: 0,
+                              byteCount: 16 * 1024)
+        if mode == "deny" {
+            let waiter = HandshakeWaiter()
+            connection.migrateToNewPath(timeout: 3) { waiter.finish($0) }
+            do {
+                try await withTimeout(seconds: 8) { try await waiter.wait() }
+                throw QUICError.connection("disable_active_migration 下迁移没有被拒绝")
+            } catch let error as QUICError {
+                guard "\(error)".contains("disable_active_migration") else {
+                    throw error
+                }
+            }
+            try await runEchoTest(connection: connection, streamIndex: 1,
+                                  byteCount: 16 * 1024)
+            print("PASS disable_active_migration：迁移被拒绝，旧路径回显仍一致")
+            return
+        }
+
+        let waiter = HandshakeWaiter()
+        connection.migrateToNewPath(timeout: 5) { waiter.finish($0) }
+        try await withTimeout(seconds: 10) { try await waiter.wait() }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try await runEchoTest(connection: connection, streamIndex: 1,
+                              byteCount: 32 * 1024)
+        let rotation = connection.rotateConnectionID()
+        switch rotation {
+        case .success:
+            break
+        case .failure(let error):
+            throw error
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        try await runEchoTest(connection: connection, streamIndex: 2,
+                              byteCount: 32 * 1024)
+        let stats = connection.statistics()
+        guard stats.pathMigrations >= 1 else {
+            throw QUICError.connection("没有完成路径迁移")
+        }
+        guard stats.connectionIDRotations >= 2 else {
+            throw QUICError.connection("CID 轮换次数不足")
+        }
+        print("PASS 连接迁移：migrations=\(stats.pathMigrations) "
+              + "cid_rotations=\(stats.connectionIDRotations)，迁移前后回显一致")
     }
 
     /// 1-RTT Key Update：客户端主动更新 + 服务端在回显 32 KB 后主动更新。

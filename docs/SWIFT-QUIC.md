@@ -5,8 +5,8 @@
 仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
 
 阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
-→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前四项已完成，
-连接迁移留在文末「未实现 / 已知边界」。
+→ 0-RTT → Key Update → 连接迁移的顺序推进。阶段 2 的五项均已实现并独立
+验证，仍未覆盖的边界写在文末「未实现 / 已知边界」。
 
 ## 目录
 
@@ -112,6 +112,11 @@ transport parameters 校验（客户端侧）：
 - Retry / Version Negotiation：校验后重建 TLS 与 Initial 密钥重试；
 - Key Update：按 RFC 9001 §6 派生下一个 traffic secret 并切换 Key Phase，
   保留上一阶段读密钥处理乱序包；header protection key 不随更新变化；
+- 连接 ID：向对端签发本端 CID（NEW_CONNECTION_ID）、接受对端 CID、
+  RETIRE_CONNECTION_ID 与 `retire_prior_to`，支持主动轮换；
+- 连接迁移：新建本地 UDP 路径 → PATH_CHALLENGE/PATH_RESPONSE 验证 →
+  切到新 CID/新路径 → 服务端反向验证；服务端 disable_active_migration
+  时拒绝迁移；
 - 空闲超时、握手超时、`CONNECTION_CLOSE` 收发；
 - qlog（JSON lines）：`transport:packet_sent/received`、
   `recovery:packet_lost`、`recovery:metrics_updated`、
@@ -234,6 +239,30 @@ connection.initiateKeyUpdate()      // 也可以手动触发
 - qlog：`connectivity:key_update`（direction=read/write）与
   `connectivity:key_update_confirmed`。
 
+### 连接迁移与 CID 轮换
+
+```swift
+connection.migrateToNewPath(timeout: 5) { result in ... }  // 新本地 UDP 路径
+connection.rotateConnectionID()                            // 主动换一个对端 CID
+```
+
+- 客户端在握手完成后向服务端签发 4 个本端 CID（受对端
+  `active_connection_id_limit` 限制）。RFC 9000 §9.5 要求每条路径使用独立
+  CID：没有本端备用 CID 时，aioquic 服务端无法在新路径上回 PATH_RESPONSE，
+  迁移验证会超时；
+- `NEW_CONNECTION_ID` 重复序列号、CID 长度、超出本端
+  `active_connection_id_limit` 都按协议错误处理；`retire_prior_to` 推进时
+  先切换到合法 CID，再 RETIRE 旧序列；
+- 迁移流程：创建新的 NWConnection（系统分配新源端口）→ 用对端
+  NEW_CONNECTION_ID 里的下一个 CID 发 PATH_CHALLENGE（0.5 秒重试，最多
+  3 次）→ 收到匹配的 PATH_RESPONSE 后切换 active 路径、RETIRE 旧 CID、
+  在新路径发 PING 触发服务端验证；旧路径保留接收乱序包；
+- 服务端 TP `disable_active_migration=true` 时 `migrateToNewPath` 立刻
+  返回错误，连接继续使用旧路径；
+- PATH_RESPONSE 与对端 PATH_CHALLENGE 都走收到它的那条路径；
+- qlog：`connectivity:path_migration_started/completed/validation_failed`、
+  `transport:connection_id_rotated`、`transport:local_connection_id_issued`。
+
 ### 与现有 ngtcp2 栈的对应关系
 
 | ngtcp2 / 现有封装 | SwiftQUIC |
@@ -294,7 +323,16 @@ connection.initiateKeyUpdate()      // 也可以手动触发
    - aioquic 服务端在回显 32 KB 后 `request_key_update` 主动更新；
    - 结果 `write=2 read=2`，三段回显逐字节一致；切换到上一阶段/新阶段的
      在途包会按新阶段重传（本次统计 lost=31，全部恢复）。
-9. 丢包恢复：
+9. 连接迁移与 CID 轮换（`MIGRATION=1`，默认开启）：
+   - 客户端从新源端口创建路径，PATH_CHALLENGE/RESPONSE 验证后完成迁移
+     （`migrations=1 cid_rotations=2`），迁移前 16 KB、迁移后 32 KB 回显
+     逐字节一致；
+   - 服务端日志出现 `MIGRATION new client path ('127.0.0.1', ...)`，证明
+     新路径被服务端观察到；
+   - 主动 `rotateConnectionID` 后再回显 32 KB 一致；
+   - 服务端设置 `disable_active_migration` 时迁移被拒绝，旧路径 16 KB
+     回显仍一致。
+10. 丢包恢复：
    - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
    - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
      仍逐字节一致。
@@ -338,8 +376,6 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **0-RTT 的其他边界**：DATAGRAM 不在 0-RTT 阶段发送（握手完成后才允许
   调用 `openDatagramTransport().send`）；ticket 过期/服务端不认 ticket 时
   退回完整握手（未单独造测试场景）。
-- **连接迁移**：没有路径验证、没有 CID 轮换、没有 `NEW_CONNECTION_ID`
-  切换；`PATH_CHALLENGE` 只做应答。服务端给的新 CID 只记入 qlog。
 - **ECN / PMTU 发现**：拥塞控制已可插拔并有 Brutal pacing，但没有 ECN、
   没有 PMTU 发现，UDP 载荷固定按 1200 字节。
 - **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
@@ -350,11 +386,12 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **HTTP/3**：没有 h3 帧层。自检用 ALPN `echo`；接 MASQUE/TUIC 需要
   另行实现或保留 nghttp3。
 - **服务端模式**：只实现客户端。
-- **stateless reset / preferred address / NEW_TOKEN 使用 / RETIRE_CONNECTION_ID
-  处理**：未实现。
+- **stateless reset / preferred address / NEW_TOKEN 使用**：未实现；
+  RETIRE_CONNECTION_ID 与 NEW_CONNECTION_ID 已实现。
 - **证书校验的线上验证**：代码用 SecTrust 校验链与主机名，但自检用自签
   证书走 `insecure`；尚未对公网 CA 证书做自动化验证。
-- **多连接 ID / 多路径**：单 DCID、单路径。
+- **多路径**：CID 池已实现，迁移时新旧路径短暂并存；没有同时使用多条
+  路径传输（ECMP / multipath QUIC）。
 - 依赖：BoringSSL 来自 `Vendor/SDPTransport.xcframework`。新栈不再调用
   ngtcp2/nghttp3，但仍链接该 framework 以取得 BoringSSL 符号；后续可把
   BoringSSL 单独打包，彻底去掉这个预编译依赖。
@@ -364,4 +401,5 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
    节点跑 1 KB/64 KB/大流量回归。
 2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
-3. 继续阶段 2：连接迁移（CID + PATH_CHALLENGE + disable_active_migration）。
+3. 阶段 2 已完成。后续可评估 stateless reset、preferred address、
+   NEW_TOKEN 与 h3 层，再切换 Hysteria2 / ShadowQuic 拨号器。

@@ -21,6 +21,7 @@ from aioquic.asyncio import serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from aioquic.quic.logger import QuicLogger
 
 
@@ -41,6 +42,14 @@ class EchoProtocol(QuicConnectionProtocol):
         super().__init__(*args, **kwargs)
         self._echoed_bytes = 0
         self._key_update_done = False
+        self._addresses = set()
+
+    def datagram_received(self, data, addr) -> None:
+        if addr not in self._addresses:
+            self._addresses.add(addr)
+            if len(self._addresses) > 1:
+                print(f"MIGRATION new client path {addr}", flush=True)
+        super().datagram_received(data, addr)
 
     def quic_event_received(self, event) -> None:
         if isinstance(event, events.DatagramFrameReceived):
@@ -117,6 +126,8 @@ async def main() -> int:
                         help="恢复会话但拒绝 0-RTT")
     parser.add_argument("--key-update-after-bytes", type=int, default=0,
                         help="回显这么多字节后由服务端发起 Key Update")
+    parser.add_argument("--disable-migration", action="store_true",
+                        help="在 transport parameters 里设置 disable_active_migration")
     parser.add_argument("--max-data", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-stream-data", type=int, default=4 * 1024 * 1024)
     parser.add_argument("--idle-timeout", type=float, default=30.0)
@@ -127,6 +138,15 @@ async def main() -> int:
     VERBOSE = args.verbose
     REJECT_EARLY_DATA = args.reject_early_data
     KEY_UPDATE_AFTER_BYTES = args.key_update_after_bytes
+    if args.disable_migration:
+        # aioquic 的 QuicConfiguration 没有暴露这个参数，直接在序列化结果
+        # 末尾补上 0x0c 00（参数顺序无关）。
+        original = QuicConnection._serialize_transport_parameters
+
+        def _with_disable_migration(connection):
+            return original(connection) + b"\x0c\x00"
+
+        QuicConnection._serialize_transport_parameters = _with_disable_migration
 
     logger = QuicLogger() if args.qlog else None
     configuration = QuicConfiguration(

@@ -75,10 +75,14 @@ SERVER_PID=""
 PROXY_PID=""
 REJECT_PID=""
 KEYUPDATE_PID=""
+MIGRATION_PID=""
+DENY_PID=""
 cleanup() {
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
     [ -n "$REJECT_PID" ] && kill "$REJECT_PID" 2>/dev/null || true
     [ -n "$KEYUPDATE_PID" ] && kill "$KEYUPDATE_PID" 2>/dev/null || true
+    [ -n "$MIGRATION_PID" ] && kill "$MIGRATION_PID" 2>/dev/null || true
+    [ -n "$DENY_PID" ] && kill "$DENY_PID" 2>/dev/null || true
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -204,7 +208,9 @@ run_bench() {
     analyze_send_rate "$name" "$target_bps"
 }
 
-if [ "${LOSS:-0}" = "1" ]; then
+if [ "${BENCH:-1}" != "1" ]; then
+    :
+elif [ "${LOSS:-0}" = "1" ]; then
     # 丢包注入下只验证 Brutal：发送速率应保持固定，且必须确实出现丢包。
     BENCH_BYTES="${LOSS_BENCH_BYTES:-1048576}"
     run_bench brutal "$BRUTAL_TX" \
@@ -270,5 +276,46 @@ if [ "${KEYUPDATE:-1}" = "1" ]; then
     grep -q "KEYUPDATE requested" "$D/server-keyupdate.log" || {
         echo "服务端没有发起 Key Update"; cat "$D/server-keyupdate.log"; exit 1
     }
+fi
+
+# 连接迁移：换一个新的本地源端口，PATH_CHALLENGE 验证后切换并用新 CID；
+# 另一个服务端设置 disable_active_migration，客户端必须拒绝迁移。
+start_test_server() {
+    local log="$1"
+    shift
+    "$PY" Tools/SwiftQUICEchoServer/echo_server.py \
+        --host 127.0.0.1 --port "$1" \
+        --cert "$D/cert.pem" --key "$D/key.pem" "${@:2}" \
+        > "$log" 2>&1 &
+    echo $!
+}
+if [ "${MIGRATION:-1}" = "1" ]; then
+    MIG_PORT=$(free_udp_port)
+    MIGRATION_PID=$(start_test_server "$D/server-migration.log" "$MIG_PORT")
+    for _ in $(seq 1 100); do
+        grep -q READY "$D/server-migration.log" 2>/dev/null && break
+        sleep 0.05
+    done
+    echo "==> 连接迁移"
+    QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$MIG_PORT" \
+    QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+    QUIC_TEST_MIGRATION=allow \
+        "$D/probe"
+    grep -q "MIGRATION new client path" "$D/server-migration.log" || {
+        echo "服务端没有观察到新路径"; cat "$D/server-migration.log"; exit 1
+    }
+
+    DENY_PORT=$(free_udp_port)
+    DENY_PID=$(start_test_server "$D/server-deny-migration.log" "$DENY_PORT" \
+        --disable-migration)
+    for _ in $(seq 1 100); do
+        grep -q READY "$D/server-deny-migration.log" 2>/dev/null && break
+        sleep 0.05
+    done
+    echo "==> disable_active_migration"
+    QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$DENY_PORT" \
+    QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+    QUIC_TEST_MIGRATION=deny \
+        "$D/probe"
 fi
 echo "==> OK"
