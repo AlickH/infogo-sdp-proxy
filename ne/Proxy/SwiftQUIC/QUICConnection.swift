@@ -93,6 +93,8 @@ struct QUICStats {
     var earlyDataRejected = false
     var earlyDataBytesSent = 0
     var sessionTicketsReceived = 0
+    var keyUpdates = 0
+    var keyUpdateReads = 0
 }
 
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
@@ -130,6 +132,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         /// 且 enableEarlyData 为 true 时尝试 0-RTT。
         var sessionCache: QUICSessionCache?
         var enableEarlyData: Bool = true
+        /// 握手确认后每隔多少秒自动发起一次 Key Update；0 表示不自动。
+        var keyUpdateInterval: Double = 0
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -223,6 +227,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var resumptionSession: Data?
     private var earlyPeerTransportParameters: QUICPeerTransportParameters?
     private var pendingEarlyDataRejection = false
+
+    // 1-RTT Key Update（RFC 9001 §6）
+    private var applicationReadPhase: UInt8 = 0
+    private var applicationWritePhase: UInt8 = 0
+    private var nextApplicationReadKeys: QUICPacketProtection?
+    private var previousApplicationReadKeys: QUICPacketProtection?
+    private var handshakeConfirmed = false
+    private var keyUpdatePendingAck = false
+    private var pendingPeerKeyUpdate = false
+    private var lastKeyUpdateTime = 0.0
 
     // DATAGRAM（RFC 9221）：不重传、不参与流控。
     private var pendingDatagrams: [[UInt8]] = []
@@ -325,6 +339,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func statistics() -> QUICStats {
         syncOnQueue { self.stats }
+    }
+
+    /// 发起一次 1-RTT Key Update。握手确认前或上一次更新还没被 ACK 时忽略。
+    func initiateKeyUpdate() {
+        onQueue { self.performKeyUpdate() }
     }
 
     // MARK: - 队列工具
@@ -683,7 +702,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if encryptionLevel == .handshake {
             handshakeKeys = keys
         } else {
+            if let read, !read.isEmpty {
+                applicationReadPhase = 0
+                previousApplicationReadKeys = nil
+            }
+            if let write, !write.isEmpty {
+                applicationWritePhase = 0
+            }
             applicationKeys = keys
+            nextApplicationReadKeys = applicationKeys.read?.nextPhase()
         }
     }
 
@@ -730,41 +757,130 @@ final class SwiftQUICConnection: @unchecked Sendable {
             guard header.destinationConnectionID == sourceConnectionID else {
                 return  // 不是发给这个连接的包
             }
+            if case .short = header.kind {
+                if let decrypted = decryptApplicationPacket(header: header) {
+                    processPacket(decrypted, space: .application)
+                    if pendingPeerKeyUpdate {
+                        pendingPeerKeyUpdate = false
+                        performKeyUpdate()
+                    }
+                } else {
+                    log("decrypt failed pn-space=application size=\(header.bytes.count)")
+                }
+                break
+            }
             let space: QUICPacketSpace
-            var keys: QUICPacketProtection?
+            let key: QUICPacketProtection
             switch header.kind {
             case .long(.initial):
                 space = .initial
-                keys = initialKeys?.read
+                guard let read = initialKeys?.read else { return }
+                key = read
             case .long(.handshake):
                 space = .handshake
-                keys = handshakeKeys.read
-            case .short:
-                space = .application
-                keys = applicationKeys.read
+                guard let read = handshakeKeys.read else { return }
+                key = read
             default:
                 return
             }
-            guard let key = keys else { return }
             let largest = ackStates[space]?.largestReceived
-            let decrypted: QUICDecryptedPacket?
             do {
-                decrypted = try QUICPacketCodec.removeProtectionAndDecrypt(
-                    header: header, keys: key, largestReceived: largest)
+                if let decrypted = try QUICPacketCodec.removeProtectionAndDecrypt(
+                    header: header, keys: key, largestReceived: largest) {
+                    processPacket(decrypted, space: space)
+                } else {
+                    log("decrypt failed pn-space=\(space) size=\(header.bytes.count)")
+                }
             } catch {
                 fail(.protocolViolation("\(error)"), code: .frameEncodingError)
                 return
             }
-            if let decrypted {
-                processPacket(decrypted, space: space)
-            } else {
-                log("decrypt failed pn-space=\(space) size=\(header.bytes.count)")
-            }
             offset += header.bytes.count
-            if case .short = header.kind { break }
         }
         sendPending()
         scheduleTimer()
+    }
+
+    // MARK: - Key Update（RFC 9001 §6）
+
+    /// 依次尝试当前、下一、上一阶段的读密钥。用错阶段的头保护密钥会解出
+    /// 随机首字节，失败只代表候选不对，不影响连接。
+    private func decryptApplicationPacket(
+        header: QUICPacketHeader) -> QUICDecryptedPacket? {
+        let largest = ackStates[.application]?.largestReceived
+        var candidates: [(key: QUICPacketProtection, phase: UInt8, isNew: Bool)] = []
+        if let read = applicationKeys.read {
+            candidates.append((read, applicationReadPhase, false))
+        }
+        if let next = nextApplicationReadKeys {
+            candidates.append((next, applicationReadPhase ^ 1, true))
+        }
+        if let previous = previousApplicationReadKeys {
+            candidates.append((previous, applicationReadPhase ^ 1, false))
+        }
+        for candidate in candidates {
+            do {
+                guard let packet = try QUICPacketCodec.removeProtectionAndDecrypt(
+                    header: header, keys: candidate.key,
+                    largestReceived: largest,
+                    expectedKeyPhase: candidate.phase) else { continue }
+                if candidate.isNew {
+                    promoteReadKeys()
+                }
+                return packet
+            } catch {
+                continue
+            }
+        }
+        if !candidates.isEmpty {
+            qlog?.event("transport:packet_dropped", ["reason": "key_phase"])
+        }
+        return nil
+    }
+
+    private func promoteReadKeys() {
+        guard let next = nextApplicationReadKeys else { return }
+        previousApplicationReadKeys = applicationKeys.read
+        applicationKeys.read = next
+        nextApplicationReadKeys = applicationKeys.read?.nextPhase()
+        applicationReadPhase ^= 1
+        stats.keyUpdateReads += 1
+        qlog?.event("connectivity:key_update", [
+            "direction": "read", "phase": Int(applicationReadPhase),
+        ])
+        // aioquic / quic-go 的 Key Update 是双向同步的：对端换了发送阶段后
+        // 也期待我们的发送阶段跟着换，否则它会用新阶段解不开我们的包。
+        if !keyUpdatePendingAck, handshakeConfirmed,
+           applicationKeys.write != nil {
+            pendingPeerKeyUpdate = true
+        }
+    }
+
+    private func performKeyUpdate() {
+        guard connectedOnce, handshakeConfirmed, !keyUpdatePendingAck,
+              let current = applicationKeys.write else { return }
+        applicationKeys.write = current.nextPhase()
+        applicationWritePhase ^= 1
+        keyUpdatePendingAck = true
+        lastKeyUpdateTime = SwiftQUICConnection.now()
+        stats.keyUpdates += 1
+        // 保证新阶段至少有一个 ack-eliciting 包，ACK 回来后才允许再次更新。
+        pendingControlFrames.append(.ping)
+        qlog?.event("connectivity:key_update", [
+            "direction": "write", "phase": Int(applicationWritePhase),
+        ])
+        sendPending()
+    }
+
+    private func resetKeyUpdateState() {
+        applicationReadPhase = 0
+        applicationWritePhase = 0
+        nextApplicationReadKeys = nil
+        previousApplicationReadKeys = nil
+        handshakeConfirmed = false
+        keyUpdatePendingAck = false
+        pendingPeerKeyUpdate = false
+        lastKeyUpdateTime = 0
     }
 
     private func processPacket(_ packet: QUICDecryptedPacket, space: QUICPacketSpace) {
@@ -856,6 +972,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                            sendClose: false)
         case .handshakeDone:
             discardHandshakeKeys = true
+            handshakeConfirmed = true
+            lastKeyUpdateTime = SwiftQUICConnection.now()
             qlog?.event("connectivity:handshake_confirmed", [:])
         }
     }
@@ -887,6 +1005,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if !ackedPackets.isEmpty {
             congestionControl.onPacketsAcked(ackedBytes: ackedBytes,
                                              packets: ackedPackets.count, now: now)
+            if keyUpdatePendingAck,
+               ackedPackets.contains(where: {
+                   $0.1.keyPhase == applicationWritePhase
+               }) {
+                keyUpdatePendingAck = false
+                qlog?.event("connectivity:key_update_confirmed",
+                            ["phase": Int(applicationWritePhase)])
+            }
         }
         if ackedBytes > 0 {
             ptoCount = 0
@@ -1646,7 +1772,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             nextPacketNumber[space] = number + 1
             let bytes = QUICPacketCodec.buildShort(
                 destinationConnectionID: destination, packetNumber: number,
-                frames: writer.bytes, keys: write)
+                frames: writer.bytes, keys: write,
+                keyPhase: applicationWritePhase)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: ackEliciting)
             if sentFrames.isEmpty {
@@ -1668,7 +1795,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         nextPacketNumber[space] = number + 1
         let bytes = QUICPacketCodec.buildShort(
             destinationConnectionID: serverConnectionID ?? destinationConnectionID,
-            packetNumber: number, frames: writer.bytes, keys: write)
+            packetNumber: number, frames: writer.bytes, keys: write,
+            keyPhase: applicationWritePhase)
         sendDatagram(bytes)
         stats.packetsSent += 1
         qlog?.event("transport:packet_sent", [
@@ -1687,10 +1815,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         largestSentPacketNumber[space] = max(largestSentPacketNumber[space] ?? 0, number)
         if ackEliciting {
-            sentPackets[space]?[number] = QUICSentPacket(number: number,
-                                                         time: SwiftQUICConnection.now(),
-                                                         size: packet.count,
-                                                         frames: frames)
+            sentPackets[space]?[number] = QUICSentPacket(
+                number: number, time: SwiftQUICConnection.now(),
+                size: packet.count, frames: frames,
+                keyPhase: space == .application ? applicationWritePhase : nil)
             bytesInFlight += packet.count
             stats.bytesInFlight = bytesInFlight
             updatePTO()
@@ -1862,6 +1990,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if sendBlockedByPacing {
             deadline = min(deadline, max(pacingDeadline, now + 0.001))
         }
+        if connectedOnce, handshakeConfirmed,
+           configuration.keyUpdateInterval > 0, !keyUpdatePendingAck {
+            deadline = min(deadline,
+                           lastKeyUpdateTime + configuration.keyUpdateInterval)
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
@@ -1896,6 +2029,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
             if inFlight, now >= ptoDeadline {
                 handlePTO(space: space)
             }
+        }
+        if connectedOnce, handshakeConfirmed,
+           configuration.keyUpdateInterval > 0, !keyUpdatePendingAck,
+           now - lastKeyUpdateTime >= configuration.keyUpdateInterval {
+            performKeyUpdate()
         }
         sendPending()
         scheduleTimer()
@@ -1953,6 +2091,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         applicationKeys = QUICKeySet()
         earlyDataKeys = QUICKeySet()
         pendingEarlyDataRejection = false
+        resetKeyUpdateState()
         discardInitialKeys = false
         tls = nil
         deriveInitialKeys()
@@ -1979,6 +2118,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         applicationKeys = QUICKeySet()
         earlyDataKeys = QUICKeySet()
         pendingEarlyDataRejection = false
+        resetKeyUpdateState()
         serverConnectionID = nil
         tls = nil
         deriveInitialKeys()
@@ -2036,7 +2176,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let number = nextPacketNumber[.application] ?? 0
             let bytes = QUICPacketCodec.buildShort(
                 destinationConnectionID: serverConnectionID ?? destinationConnectionID,
-                packetNumber: number, frames: writer.bytes, keys: write)
+                packetNumber: number, frames: writer.bytes, keys: write,
+                keyPhase: applicationWritePhase)
             sendDatagram(bytes)
         } else if let write = handshakeKeys.write {
             let number = nextPacketNumber[.handshake] ?? 0
@@ -2111,6 +2252,8 @@ struct QUICSentPacket {
     let time: Double
     let size: Int
     let frames: [QUICSentFrame]
+    /// 1-RTT 包发送时所在的 Key Phase；握手阶段为 nil。
+    let keyPhase: UInt8?
 }
 
 /// 按 offset 重组的接收缓冲（QUIC 数据可能乱序到达）。

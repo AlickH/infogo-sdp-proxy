@@ -74,9 +74,11 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
 SERVER_PID=""
 PROXY_PID=""
 REJECT_PID=""
+KEYUPDATE_PID=""
 cleanup() {
     [ -n "$PROXY_PID" ] && kill "$PROXY_PID" 2>/dev/null || true
     [ -n "$REJECT_PID" ] && kill "$REJECT_PID" 2>/dev/null || true
+    [ -n "$KEYUPDATE_PID" ] && kill "$KEYUPDATE_PID" 2>/dev/null || true
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -242,5 +244,31 @@ if [ "${EARLY:-1}" = "1" ]; then
         echo "aioquic reject 服务端启动失败"; cat "$D/server-reject.log"; exit 1
     fi
     run_early reject "$REJECT_PORT"
+fi
+
+# Key Update：服务端在回显 32 KB 后主动发起一次，客户端再主动发起一次。
+if [ "${KEYUPDATE:-1}" = "1" ]; then
+    KU_PORT=$(free_udp_port)
+    "$PY" Tools/SwiftQUICEchoServer/echo_server.py \
+        --host 127.0.0.1 --port "$KU_PORT" \
+        --cert "$D/cert.pem" --key "$D/key.pem" \
+        --key-update-after-bytes 32768 \
+        > "$D/server-keyupdate.log" 2>&1 &
+    KEYUPDATE_PID=$!
+    for _ in $(seq 1 100); do
+        grep -q READY "$D/server-keyupdate.log" 2>/dev/null && break
+        sleep 0.05
+    done
+    if ! grep -q READY "$D/server-keyupdate.log" 2>/dev/null; then
+        echo "aioquic key update 服务端启动失败"; cat "$D/server-keyupdate.log"; exit 1
+    fi
+    echo "==> Key Update"
+    QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$KU_PORT" \
+    QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+    QUIC_TEST_KEYUPDATE=1 \
+        "$D/probe"
+    grep -q "KEYUPDATE requested" "$D/server-keyupdate.log" || {
+        echo "服务端没有发起 Key Update"; cat "$D/server-keyupdate.log"; exit 1
+    }
 fi
 echo "==> OK"

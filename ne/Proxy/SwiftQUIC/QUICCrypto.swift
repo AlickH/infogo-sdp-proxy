@@ -72,20 +72,38 @@ enum QUICHKDF {
 /// 用 HKDF-Expand-Label 派生出来的。
 struct QUICPacketProtection {
     let suite: QUICCipherSuite
+    /// RFC 9001 §6 的 traffic secret，用来派生下一个 Key Phase。
+    let secret: [UInt8]
     let key: [UInt8]
     let iv: [UInt8]
     let headerKey: [UInt8]
 
     init(secret: [UInt8], suite: QUICCipherSuite) {
+        self.init(secret: secret, suite: suite,
+                  headerKey: QUICHKDF.expandLabel(
+                    secret: secret, label: "quic hp",
+                    context: [], length: suite.keyLength, hash: suite.hash))
+    }
+
+    private init(secret: [UInt8], suite: QUICCipherSuite, headerKey: [UInt8]) {
         self.suite = suite
+        self.secret = secret
+        self.headerKey = headerKey
         self.key = QUICHKDF.expandLabel(secret: secret, label: "quic key",
                                         context: [], length: suite.keyLength,
                                         hash: suite.hash)
         self.iv = QUICHKDF.expandLabel(secret: secret, label: "quic iv",
                                        context: [], length: 12, hash: suite.hash)
-        self.headerKey = QUICHKDF.expandLabel(secret: secret, label: "quic hp",
-                                              context: [], length: suite.keyLength,
-                                              hash: suite.hash)
+    }
+
+    /// RFC 9001 §6.1：next_secret = HKDF-Expand-Label(secret, "quic ku", "", Hash.length)。
+    /// §6.3 明确 header protection key 在 Key Update 时**不更新**，必须沿用。
+    func nextPhase() -> QUICPacketProtection {
+        let nextSecret = QUICHKDF.expandLabel(
+            secret: secret, label: "quic ku", context: [],
+            length: suite.hash.length, hash: suite.hash)
+        return QUICPacketProtection(secret: nextSecret, suite: suite,
+                                    headerKey: headerKey)
     }
 
     func nonce(for packetNumber: UInt64) -> [UInt8] {

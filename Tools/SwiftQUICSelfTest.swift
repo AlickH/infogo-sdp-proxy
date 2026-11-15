@@ -17,6 +17,7 @@ import Foundation
 ///   QUIC_TEST_REQUIRE_LOSS=1 基准要求出现丢包（丢包注入下验证固定速率）
 ///   QUIC_TEST_EARLY=accept|reject  跑 0-RTT / 会话恢复自检
 ///   QUIC_TEST_EARLY_CACHE_DIR      会话缓存落盘目录（验证 App Group 式持久化）
+///   QUIC_TEST_KEYUPDATE=1          跑 1-RTT Key Update 自检
 @main
 struct SwiftQUICSelfTest {
     static func main() async {
@@ -79,7 +80,9 @@ struct SwiftQUICSelfTest {
             }
             print("PASS QUIC 1-RTT 握手（alpn=\(alpn)）")
 
-            if env["QUIC_TEST_BENCH"] == "1" {
+            if env["QUIC_TEST_KEYUPDATE"] == "1" {
+                try await runKeyUpdateTest(connection: connection)
+            } else if env["QUIC_TEST_BENCH"] == "1" {
                 let bytes = Int(env["QUIC_TEST_BENCH_BYTES"] ?? "") ?? (2 * 1024 * 1024)
                 try await runBenchmark(connection: connection,
                                        configuration: configuration,
@@ -114,7 +117,8 @@ struct SwiftQUICSelfTest {
                      stats.congestionControl, stats.pacingRate / 1024 / 1024,
                      stats.ackRate) +
               "resumed=\(stats.sessionResumed ? 1 : 0) " +
-              "tickets=\(stats.sessionTicketsReceived)")
+              "tickets=\(stats.sessionTicketsReceived) " +
+              "key_updates=\(stats.keyUpdates) key_reads=\(stats.keyUpdateReads)")
         connection.close()
         print("PASS SwiftQUIC 1-RTT 双向流回显 1KB/64KB")
         exit(0)
@@ -155,6 +159,30 @@ struct SwiftQUICSelfTest {
             }
         }
         print("PASS 流 \(stream.id) 回显 \(byteCount) 字节一致")
+    }
+
+    /// 1-RTT Key Update：客户端主动更新 + 服务端在回显 32 KB 后主动更新。
+    private static func runKeyUpdateTest(connection: SwiftQUICConnection) async throws {
+        try await runEchoTest(connection: connection, streamIndex: 0,
+                              byteCount: 8 * 1024)
+        connection.initiateKeyUpdate()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        // 这条 64 KB 会跨过服务端的 --key-update-after-bytes 阈值，
+        // 覆盖「对端发起 Key Update，客户端切读密钥并同步写密钥」。
+        try await runEchoTest(connection: connection, streamIndex: 1,
+                              byteCount: 64 * 1024)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try await runEchoTest(connection: connection, streamIndex: 2,
+                              byteCount: 16 * 1024)
+        let stats = connection.statistics()
+        guard stats.keyUpdates >= 1 else {
+            throw QUICError.connection("没有发起过 Key Update")
+        }
+        guard stats.keyUpdateReads >= 1 else {
+            throw QUICError.connection("没有观察到对端的 Key Phase 变化")
+        }
+        print("PASS Key Update：write=\(stats.keyUpdates) "
+              + "read=\(stats.keyUpdateReads)，跨更新回显 8/64/16 KB 一致")
     }
 
     /// 0-RTT / 会话恢复：第一条连接拿 ticket，第二条连接用缓存的

@@ -5,8 +5,8 @@
 仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
 
 阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
-→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前三项已完成，
-其余留在文末「未实现 / 已知边界」。
+→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前四项已完成，
+连接迁移留在文末「未实现 / 已知边界」。
 
 ## 目录
 
@@ -110,6 +110,8 @@ transport parameters 校验（客户端侧）：
 - 双向流：STREAM 数据按 offset 重组，FIN 半关闭，`RESET_STREAM` /
   `STOP_SENDING` 映射为 `ProxyStream` 的失败；
 - Retry / Version Negotiation：校验后重建 TLS 与 Initial 密钥重试；
+- Key Update：按 RFC 9001 §6 派生下一个 traffic secret 并切换 Key Phase，
+  保留上一阶段读密钥处理乱序包；header protection key 不随更新变化；
 - 空闲超时、握手超时、`CONNECTION_CLOSE` 收发；
 - qlog（JSON lines）：`transport:packet_sent/received`、
   `recovery:packet_lost`、`recovery:metrics_updated`、
@@ -211,6 +213,27 @@ config.enableEarlyData = true
 - 安全边界：0-RTT 数据可被重放，调用方只能放幂等请求（例如 Hysteria2
   的 UDP 需要自己保证）；API 不替调用方判断。
 
+### Key Update（RFC 9001 §6）
+
+```swift
+config.keyUpdateInterval = 300      // 可选：握手确认后每 300 秒自动更新
+connection.initiateKeyUpdate()      // 也可以手动触发
+```
+
+- 新 secret = `HKDF-Expand-Label(secret, "quic ku", "", Hash.length)`，再由
+  它派生 key/iv；**header protection key 沿用旧值**（§6.3），密钥轮换只改
+  packet protection；
+- 发送：翻转 Key Phase 位，立刻用新密钥；旧阶段的包不再发送，丢失的按
+  1-RTT/新阶段重传；
+- 接收：依次尝试当前、下一、上一阶段的读密钥（头保护 key 相同，用 Key
+  Phase 位区分），收到新阶段包后提升读密钥并保留上一阶段处理乱序包；
+- 只有握手确认（`HANDSHAKE_DONE`）后、且上一次更新已被 ACK 才允许再次
+  发起；
+- 与 aioquic / quic-go 的「双向同步」行为兼容：收到对端 Key Phase 变化时，
+  如果自己当前阶段还是旧的，会同步发起一次写方向更新；
+- qlog：`connectivity:key_update`（direction=read/write）与
+  `connectivity:key_update_confirmed`。
+
 ### 与现有 ngtcp2 栈的对应关系
 
 | ngtcp2 / 现有封装 | SwiftQUIC |
@@ -266,7 +289,12 @@ config.enableEarlyData = true
    - 服务端恢复会话但拒绝 0-RTT（`--reject-early-data`，
      `TICKET hit` 后去掉 max_early_data）时，客户端 `early_rejected=1`，
      同一连接回退到 1-RTT 重发，8192 字节回显仍一致。
-8. 丢包恢复：
+8. Key Update（`KEYUPDATE=1`，默认开启）：
+   - 客户端主动 `initiateKeyUpdate`，然后继续 8 KB → 64 KB → 16 KB 回显；
+   - aioquic 服务端在回显 32 KB 后 `request_key_update` 主动更新；
+   - 结果 `write=2 read=2`，三段回显逐字节一致；切换到上一阶段/新阶段的
+     在途包会按新阶段重传（本次统计 lost=31，全部恢复）。
+9. 丢包恢复：
    - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
    - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
      仍逐字节一致。
@@ -314,7 +342,6 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
   切换；`PATH_CHALLENGE` 只做应答。服务端给的新 CID 只记入 qlog。
 - **ECN / PMTU 发现**：拥塞控制已可插拔并有 Brutal pacing，但没有 ECN、
   没有 PMTU 发现，UDP 载荷固定按 1200 字节。
-- **密钥更新（Key Update）**：不处理 Key Phase 变化。
 - **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
   分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
   丢弃计数」的自动化断言。
@@ -337,4 +364,4 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
    节点跑 1 KB/64 KB/大流量回归。
 2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
-3. 继续阶段 2：Key Update、连接迁移（CID + PATH_CHALLENGE）。
+3. 继续阶段 2：连接迁移（CID + PATH_CHALLENGE + disable_active_migration）。

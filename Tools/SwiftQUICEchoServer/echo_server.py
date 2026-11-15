@@ -27,14 +27,20 @@ from aioquic.quic.logger import QuicLogger
 VERBOSE = False
 TICKETS = {}
 REJECT_EARLY_DATA = False
+KEY_UPDATE_AFTER_BYTES = 0
 
 
 class EchoProtocol(QuicConnectionProtocol):
-    """在 aioquic 默认协议上加 DATAGRAM 回显。
+    """在 aioquic 默认协议上加 DATAGRAM 回显与 Key Update 触发。
 
     RFC 9221 的 DATAGRAM 与流互不影响：服务端把收到的每个 DATAGRAM 原样
     发回，同时保留 stream_handler 的流回显。
     """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._echoed_bytes = 0
+        self._key_update_done = False
 
     def quic_event_received(self, event) -> None:
         if isinstance(event, events.DatagramFrameReceived):
@@ -43,6 +49,15 @@ class EchoProtocol(QuicConnectionProtocol):
             self._quic.send_datagram_frame(event.data)
             self.transmit()
             return
+        if isinstance(event, events.StreamDataReceived):
+            self._echoed_bytes += len(event.data)
+            if (KEY_UPDATE_AFTER_BYTES > 0 and not self._key_update_done
+                    and self._echoed_bytes >= KEY_UPDATE_AFTER_BYTES):
+                self._key_update_done = True
+                self._quic.request_key_update()
+                self.transmit()
+                print(f"KEYUPDATE requested after {self._echoed_bytes} bytes",
+                      flush=True)
         super().quic_event_received(event)
 
 
@@ -100,15 +115,18 @@ async def main() -> int:
     parser.add_argument("--retry", action="store_true")
     parser.add_argument("--reject-early-data", action="store_true",
                         help="恢复会话但拒绝 0-RTT")
+    parser.add_argument("--key-update-after-bytes", type=int, default=0,
+                        help="回显这么多字节后由服务端发起 Key Update")
     parser.add_argument("--max-data", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--max-stream-data", type=int, default=4 * 1024 * 1024)
     parser.add_argument("--idle-timeout", type=float, default=30.0)
     parser.add_argument("--qlog")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-    global VERBOSE, REJECT_EARLY_DATA
+    global VERBOSE, REJECT_EARLY_DATA, KEY_UPDATE_AFTER_BYTES
     VERBOSE = args.verbose
     REJECT_EARLY_DATA = args.reject_early_data
+    KEY_UPDATE_AFTER_BYTES = args.key_update_after_bytes
 
     logger = QuicLogger() if args.qlog else None
     configuration = QuicConfiguration(

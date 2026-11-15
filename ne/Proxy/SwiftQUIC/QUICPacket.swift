@@ -53,6 +53,8 @@ struct QUICDecryptedPacket {
     let bytes: [UInt8]
     /// 长头包的 SCID；短头包为 nil。
     let sourceConnectionID: [UInt8]?
+    /// 短头包的 Key Phase 位；长头包为 nil。
+    let keyPhase: UInt8?
 }
 
 enum QUICPacketCodec {
@@ -160,9 +162,13 @@ enum QUICPacketCodec {
 
     // MARK: - 去头保护 + 解密
 
+    /// 去头保护并解密。`expectedKeyPhase` 非 nil 时用于 1-RTT Key Update：
+    /// 头保护解出的 Key Phase 位必须与候选密钥的阶段一致，否则返回 nil，
+    /// 让调用方尝试下一个阶段的密钥。
     static func removeProtectionAndDecrypt(header: QUICPacketHeader,
                                            keys: QUICPacketProtection,
-                                           largestReceived: UInt64?) throws
+                                           largestReceived: UInt64?,
+                                           expectedKeyPhase: UInt8? = nil) throws
         -> QUICDecryptedPacket? {
         let bytes = header.bytes
         let pnOffset = header.packetNumberOffset
@@ -180,13 +186,15 @@ enum QUICPacketCodec {
                 throw QUICError.protocolViolation("长头包保留位非 0")
             }
         } else {
+            // 用错阶段的头保护密钥会解出随机比特，视为候选失败而不是协议错误。
             guard first & 0x18 == 0 else {
+                if expectedKeyPhase != nil { return nil }
                 throw QUICError.protocolViolation("短头包保留位非 0")
             }
-            guard first & 0x04 == 0 else {
-                throw QUICError.protocolViolation("不支持 QUIC Key Update")
-            }
+            let keyPhase = (first >> 2) & 1
+            if let expectedKeyPhase, keyPhase != expectedKeyPhase { return nil }
         }
+        let keyPhase: UInt8? = header.isLong ? nil : (first >> 2) & 1
         let pnLength = Int(first & 0x03) + 1
         guard pnOffset + pnLength <= bytes.count else {
             throw QUICError.protocolViolation("包号被截断")
@@ -213,7 +221,8 @@ enum QUICPacketCodec {
                                    packetNumberLength: pnLength,
                                    payload: plaintext, bytes: bytes,
                                    sourceConnectionID: header.isLong
-                                       ? header.sourceConnectionID : nil)
+                                       ? header.sourceConnectionID : nil,
+                                   keyPhase: keyPhase)
     }
 
     static func decodePacketNumber(truncated: UInt64, length: Int,
@@ -280,9 +289,10 @@ enum QUICPacketCodec {
     }
 
     static func buildShort(destinationConnectionID: [UInt8], packetNumber: UInt64,
-                           frames: [UInt8], keys: QUICPacketProtection) -> [UInt8] {
+                           frames: [UInt8], keys: QUICPacketProtection,
+                           keyPhase: UInt8 = 0) -> [UInt8] {
         let packetNumberLength = 4
-        var header: [UInt8] = [0x40 | 0x03]
+        var header: [UInt8] = [0x40 | (keyPhase << 2) | 0x03]
         header.append(contentsOf: destinationConnectionID)
         let pnOffset = header.count
         appendUInt32(UInt32(truncatingIfNeeded: packetNumber), to: &header)
