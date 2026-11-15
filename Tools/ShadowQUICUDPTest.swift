@@ -90,10 +90,10 @@ struct ShadowQUICUDPTest {
 
     private static func tcpRegression(port: UInt16, targetPort: UInt16,
                                       user: String, password: String) -> Error? {
-        let conn = ShadowQuicConnection(host: "127.0.0.1", port: port, sni: nil, alpn: nil,
+        let conn = ShadowQUICConnection(host: "127.0.0.1", port: port, sni: nil, alpn: nil,
                                         username: user, password: password)
         let openSem = DispatchSemaphore(value: 0)
-        let openBox = SQProbeBox<(ShadowQuicStream?, Error?)>((nil, nil))
+        let openBox = SQProbeBox<(SwiftQUICStream?, Error?)>((nil, nil))
         conn.openStream(toHost: "127.0.0.1", port: targetPort) { stream, error in
             openBox.set((stream, error))
             openSem.signal()
@@ -122,7 +122,7 @@ struct ShadowQUICUDPTest {
         while received.count < payload.count {
             let sem = DispatchSemaphore(value: 0)
             let box = SQProbeBox<(Data?, Bool, Error?)>((nil, false, nil))
-            stream.receiveMaximumLength(UInt(payload.count - received.count)) { data, eof, error in
+            stream.receive(maximumLength: payload.count - received.count) { data, eof, error in
                 box.set((data, eof, error))
                 sem.signal()
             }

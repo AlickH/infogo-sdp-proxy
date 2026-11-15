@@ -8,13 +8,13 @@ import Foundation
 ///     服务端 → 客户端：服务端为每个目标新开一条单向流，首 2 字节是 id，
 ///                      之后同样是 u16 len + payload
 ///
-/// 与 mihomo transport/shadowquic 的 udpModeStream 一致。DATAGRAM 模式
-/// 依赖 ngtcp2 的 datagram 收发，当前不在原生实现范围内。
+/// 与 mihomo transport/shadowquic 的 udpModeStream 一致；DATAGRAM 模式
+/// 不在原生实现范围内（服务端默认 stream 模式）。
 final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     let id: UInt16
-    private let conn: ShadowQuicConnection
-    private let control: ShadowQuicStream
-    private let dataStream: ShadowQuicStream
+    private let conn: ShadowQUICConnection
+    private let control: SwiftQUICStream
+    private let dataStream: SwiftQUICStream
     private let targetHost: String
     private let targetPort: UInt16
     private let onClose: () -> Void
@@ -22,12 +22,12 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let state = NSCondition()
     private var replies: [Data] = []
     private var closed = false
-    private var incoming: ShadowQuicStream?
+    private var incoming: SwiftQUICStream?
     private let readQueue = DispatchQueue(label: "shadowquic.udp.read")
     private let sendLock = NSLock()
 
-    private init(conn: ShadowQuicConnection, control: ShadowQuicStream,
-                 dataStream: ShadowQuicStream, id: UInt16,
+    private init(conn: ShadowQUICConnection, control: SwiftQUICStream,
+                 dataStream: SwiftQUICStream, id: UInt16,
                  host: String, port: UInt16, onClose: @escaping () -> Void) {
         self.conn = conn
         self.control = control
@@ -39,7 +39,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     /// 建立关联：控制流 + 上行单向流，并写入目标地址映射与 id 头。
-    static func make(conn: ShadowQuicConnection, id: UInt16, host: String, port: UInt16,
+    static func make(conn: ShadowQUICConnection, id: UInt16, host: String, port: UInt16,
                      onClose: @escaping () -> Void) -> ShadowQUICUDPTransport? {
         guard let control = open(conn, association: true),
               let dataStream = open(conn, association: false) else { return nil }
@@ -63,18 +63,18 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return transport
     }
 
-    private static func open(_ conn: ShadowQuicConnection,
-                             association: Bool) -> ShadowQuicStream? {
+    private static func open(_ conn: ShadowQUICConnection,
+                             association: Bool) -> SwiftQUICStream? {
         let sem = DispatchSemaphore(value: 0)
-        let box = SQBox<(ShadowQuicStream?, Error?)>((nil, nil))
-        let completion: (ShadowQuicStream?, Error?) -> Void = { stream, error in
+        let box = SQBox<(SwiftQUICStream?, Error?)>((nil, nil))
+        let completion: (SwiftQUICStream?, Error?) -> Void = { stream, error in
             box.set((stream, error))
             sem.signal()
         }
         if association {
-            conn.openAssociation(completion)
+            conn.openAssociation(completion: completion)
         } else {
-            conn.openUniStream(completion)
+            conn.openUniStream(completion: completion)
         }
         guard sem.wait(timeout: .now() + 20) == .success else {
             SDPDialerLog.log("shadowquic udp 打开\(association ? "控制流" : "单向流")超时")
@@ -87,7 +87,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return stream
     }
 
-    private static func syncSend(_ stream: ShadowQuicStream, _ data: Data,
+    private static func syncSend(_ stream: SwiftQUICStream, _ data: Data,
                                  timeout: TimeInterval = 15) -> Error? {
         let sem = DispatchSemaphore(value: 0)
         let box = SQBox<Error?>(nil)
@@ -102,10 +102,10 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     private func writeControl(host: String, port: UInt16) -> Bool {
-        guard let address = ShadowQUICUDPTransport.socks5Address(host: host, port: port) else {
+        guard let address = SOCKS5Address.encode(host: host, port: port) else {
             return false
         }
-        var frame = address
+        var frame = Data(address)
         frame.append(UInt8(id >> 8))
         frame.append(UInt8(id & 0xFF))
         if let error = ShadowQUICUDPTransport.syncSend(control, frame) {
@@ -172,7 +172,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     // MARK: 下行
 
     /// 服务端为某个目标新开的单向流；首 2 字节 id 已由拨号器读掉。
-    func attachIncoming(_ stream: ShadowQuicStream) {
+    func attachIncoming(_ stream: SwiftQUICStream) {
         state.lock()
         if closed || incoming != nil {
             state.unlock()
@@ -186,7 +186,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         }
     }
 
-    private func readLoop(_ stream: ShadowQuicStream) {
+    private func readLoop(_ stream: SwiftQUICStream) {
         while true {
             guard let lengthBytes = readExactly(stream, 2) else { break }
             let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
@@ -205,13 +205,13 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         close()
     }
 
-    private func readExactly(_ stream: ShadowQuicStream, _ n: Int) -> Data? {
+    private func readExactly(_ stream: SwiftQUICStream, _ n: Int) -> Data? {
         guard n > 0 else { return Data() }
         var out = Data()
         while out.count < n {
             let sem = DispatchSemaphore(value: 0)
             let box = SQBox<(Data?, Bool, Error?)>((nil, false, nil))
-            stream.receiveMaximumLength(UInt(n - out.count)) { data, eof, error in
+            stream.receive(maximumLength: n - out.count) { data, eof, error in
                 box.set((data, eof, error))
                 sem.signal()
             }
@@ -237,44 +237,6 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         close()
     }
 
-    // MARK: 地址
-
-    static func socks5Address(host: String, port: UInt16) -> Data? {
-        var out = Data()
-        if let v4 = ipv4(host) {
-            out.append(1)
-            out.append(contentsOf: v4)
-        } else if let v6 = ipv6(host) {
-            out.append(4)
-            out.append(contentsOf: v6)
-        } else {
-            let bytes = Array(host.utf8)
-            guard !bytes.isEmpty, bytes.count <= 255 else { return nil }
-            out.append(3)
-            out.append(UInt8(bytes.count))
-            out.append(contentsOf: bytes)
-        }
-        out.append(UInt8(port >> 8))
-        out.append(UInt8(port & 0xFF))
-        return out
-    }
-
-    private static func ipv4(_ s: String) -> [UInt8]? {
-        let parts = s.split(separator: ".")
-        guard parts.count == 4 else { return nil }
-        var out: [UInt8] = []
-        for part in parts {
-            guard let v = UInt8(part) else { return nil }
-            out.append(v)
-        }
-        return out
-    }
-
-    private static func ipv6(_ s: String) -> [UInt8]? {
-        var addr = in6_addr()
-        guard s.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
-        return withUnsafeBytes(of: &addr) { Array($0) }
-    }
 }
 
 /// 自检/回调里跨线程传值用的最小盒子。

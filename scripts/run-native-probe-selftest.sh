@@ -10,9 +10,8 @@ for _ in $(seq 1 20); do
     grep -q ready /tmp/native-probe-server.log 2>/dev/null && break
     sleep 0.1
 done
-./scripts/build-shadowquic-obj.sh
 if ! swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/*.swift build/ShadowQUICC.o \
+    ne/Proxy/*.swift ne/Proxy/SwiftQUIC/*.swift \
     ne/Merged/UDPFlow.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/NativeProbeSelfTest.swift \

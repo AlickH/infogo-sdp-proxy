@@ -17,9 +17,8 @@ cd "$(dirname "$0")/.."
 BIN="${OUT:-build/proxyprobe}"
 mkdir -p "$(dirname "$BIN")"
 
-./scripts/build-shadowquic-obj.sh
 swiftc -O -swift-version 5 \
-    ne/Proxy/*.swift build/ShadowQUICC.o \
+    ne/Proxy/*.swift ne/Proxy/SwiftQUIC/*.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/ProxyProbe/main.swift \
     -import-objc-header ne/bridge.h \

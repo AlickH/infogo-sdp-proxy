@@ -2,8 +2,6 @@
 #define SDPNE_BRIDGE_H
 // 让 swiftc 在混合编译时能看到 hev 的 C 函数声明
 #include "hev_shim.h"
-// ShadowQuic 原生客户端（QUIC + JLS，ObjC++ 实现）
-#import "Proxy/ShadowQUICC.h"
 // Hysteria2 / Hysteria v1 原生客户端（QUIC + HTTP/3 认证，ObjC++ 实现）
 #import "Proxy/HysteriaQUICC.h"
 // MASQUE 原生客户端（HTTP/3 CONNECT / CONNECT-UDP，ObjC++ 实现）

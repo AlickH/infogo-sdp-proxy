@@ -2,13 +2,13 @@ import Foundation
 
 /// ShadowQuic 原生拨号器（QUIC + JLS）。
 ///
-/// 一条 QUIC 连接可以并发开多条双向流；这里按节点缓存连接（`ShadowQuicConnection`
+/// 一条 QUIC 连接可以并发开多条双向流；这里按节点缓存连接（`ShadowQUICConnection`
 /// 握手完成前会把请求排队），每条 TCP 流对应一条 QUIC 流。连接失效
 /// （usable == false）时下一次拨号自动重建。
 ///
 /// 协议：TCP 是流首字节 0x01 + SOCKS5 地址；UDP 走 0x04 关联（控制流
-/// 「地址 + id」映射，数据用单向流）。两者都由 C 层（ShadowQUICC.mm）承载。
-/// JLS 认证也在 C 层完成；这里不做 TLS 证书校验（JLS 认证取代证书链）。
+/// 「地址 + id」映射，数据用单向流）。QUIC 由 SwiftQUIC 承载，JLS 认证由
+/// QUICJLSHandshakeProvider 在握手层完成。
 final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["shadowquic"] }
 
@@ -23,13 +23,13 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let configError: String?
 
     private let lock = NSLock()
-    private var connection: ShadowQuicConnection?
+    private var connection: ShadowQUICConnection?
 
     /// UDP 关联的 id 与传输对象。id 在一条 QUIC 连接内全局唯一。
     private var nextUDPID: UInt16 = 0
-    private var udpRegistry: [UInt16: (conn: ShadowQuicConnection,
+    private var udpRegistry: [UInt16: (conn: ShadowQUICConnection,
                                        transport: ShadowQUICUDPTransport)] = [:]
-    private var uniHandlerConnection: ShadowQuicConnection?
+    private var uniHandlerConnection: ShadowQUICConnection?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -132,7 +132,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     }
 
     /// 服务端为 UDP 目标新开的单向流：首 2 字节是 id，按 id 交给对应传输。
-    private func installUniHandler(for conn: ShadowQuicConnection) {
+    private func installUniHandler(for conn: ShadowQUICConnection) {
         lock.lock()
         if uniHandlerConnection === conn {
             lock.unlock()
@@ -149,10 +149,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    private func routeUniStream(conn: ShadowQuicConnection, stream: ShadowQuicStream) {
+    private func routeUniStream(conn: ShadowQUICConnection, stream: SwiftQUICStream) {
         let buffer = NSMutableData()
         func readMore() {
-            stream.receiveMaximumLength(UInt(2 - buffer.length)) { [weak self] data, eof, error in
+            stream.receive(maximumLength: 2 - buffer.length) { [weak self] data, eof, error in
                 guard let self else {
                     stream.cancel()
                     return
@@ -181,11 +181,11 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         readMore()
     }
 
-    private func preparedConnection() -> ShadowQuicConnection {
+    private func preparedConnection() -> ShadowQUICConnection {
         lock.lock()
         defer { lock.unlock() }
-        if let connection, connection.usable { return connection }
-        let fresh = ShadowQuicConnection(host: server, port: port,
+        if let connection, connection.reusable { return connection }
+        let fresh = ShadowQUICConnection(host: server, port: port,
                                          sni: sni, alpn: alpn,
                                          username: username, password: password)
         if keepAliveMillis > 0 {
@@ -195,31 +195,28 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         return fresh
     }
 
-    private func discard(_ conn: ShadowQuicConnection) {
+    private func discard(_ conn: ShadowQUICConnection) {
         lock.lock()
         if connection === conn { connection = nil }
         lock.unlock()
     }
 }
 
-extension ShadowQuicConnection: @unchecked Sendable {}
-extension ShadowQuicStream: @unchecked Sendable {}
-
 final class ShadowQUICProxyStream: ProxyStream, @unchecked Sendable {
-    private let cStream: ShadowQuicStream
+    private let cStream: SwiftQUICStream
     private let queue: DispatchQueue
 
     var onFailure: ((Error) -> Void)? {
         didSet {
             guard onFailure != nil else { return }
-            cStream.failureHandler = { [weak self] error in
+            cStream.onFailure = { [weak self] error in
                 guard let self else { return }
                 self.queue.async { self.onFailure?(error) }
             }
         }
     }
 
-    init(cStream: ShadowQuicStream, queue: DispatchQueue) {
+    init(cStream: SwiftQUICStream, queue: DispatchQueue) {
         self.cStream = cStream
         self.queue = queue
     }
@@ -232,7 +229,7 @@ final class ShadowQUICProxyStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        cStream.receiveMaximumLength(UInt(maximumLength)) { [queue] data, eof, error in
+        cStream.receive(maximumLength: maximumLength) { [queue] data, eof, error in
             queue.async { completion(data, eof, error) }
         }
     }

@@ -34,23 +34,37 @@ UDP_ECHO_PORT="$(free_udp_port)"
 TCP_ECHO_PORT="$(free_tcp_port)"
 RELAY_PORT="$(free_udp_port)"
 
-echo "==> 编译 ShadowQuic 服务端与 ObjC 客户端"
+echo "==> 编译 ShadowQuic 服务端与 Swift 客户端"
 (cd Tools/ShadowQUICServer && go build -o "$D/server" .)
-./scripts/build-shadowquic-obj.sh >/dev/null
 FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
+FWDIR="$(dirname "$FW")"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
+cat > "$D/bridge.h" <<'H'
+#import "QUICTLSBridge.h"
+H
 swiftc -O -swift-version 5 -parse-as-library \
-    -import-objc-header Tools/ShadowQUICProbe-Bridging.h \
-    -Xcc -Ine/Proxy \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    -import-objc-header "$D/bridge.h" \
+    -I ne/Proxy/SwiftQUIC \
+    ne/Proxy/ProxyStream.swift \
+    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
     ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
     ne/Proxy/SudokuEd25519.swift ne/Proxy/MieruLowEntropy.swift \
     ne/Proxy/MieruTrafficPattern.swift ne/Proxy/MieruUDPTransport.swift \
-    ne/Proxy/ShadowQUICDialer.swift ne/Proxy/ShadowQUICUDPTransport.swift \
-    Tools/ShadowQUICUDPTest.swift \
-    "$ROOT/build/ShadowQUICC.o" \
-    -F "$(dirname "$FW")" -framework SDPTransport -lc++ \
-    -Xlinker -rpath -Xlinker "$(dirname "$FW")" \
+    ne/Proxy/SOCKS5Address.swift \
+    ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
+    ne/Proxy/SwiftQUIC/QUICFrames.swift ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICHandshake.swift ne/Proxy/SwiftQUIC/QUICJLSHandshake.swift \
+    ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
+    ne/Proxy/ShadowQUICClient.swift ne/Proxy/ShadowQUICDialer.swift \
+    ne/Proxy/ShadowQUICUDPTransport.swift \
+    Tools/ShadowQUICUDPTest.swift "$D/QUICTLSBridge.o" \
+    -F "$FWDIR" -framework SDPTransport -lc++ \
+    -Xlinker -rpath -Xlinker "$FWDIR" \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"
 

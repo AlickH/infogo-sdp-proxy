@@ -18,9 +18,8 @@ cd "$(dirname "$0")/.."
 BIN="${OUT:-build/relaybench}"
 mkdir -p "$(dirname "$BIN")"
 
-./scripts/build-shadowquic-obj.sh
 swiftc -O -swift-version 5 \
-    ne/Proxy/*.swift build/ShadowQUICC.o \
+    ne/Proxy/*.swift ne/Proxy/SwiftQUIC/*.swift \
     ne/Merged/UDPFlow.swift \
     macapp/Core/NativeProxyTypes.swift \
     Tools/RelayBench/main.swift \

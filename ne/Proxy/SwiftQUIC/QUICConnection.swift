@@ -296,6 +296,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // 生命周期
     private var idleDeadline = Double.infinity
+    /// 运行时 keep-alive 间隔（秒）；0 表示关闭。允许握手前/后调整。
+    private var keepAliveInterval: Double = 0
     /// 最近一次发出 ack-eliciting 包的时间；keep-alive 用它判断空闲。
     private var lastAckElicitingSentAt = 0.0
     private var timer: DispatchSourceTimer?
@@ -311,6 +313,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         self.configuration = configuration
         self.queue = queue ?? DispatchQueue(label: "swift-quic.connection")
         self.qlog = configuration.qlogPath.flatMap { QUICQLog(path: $0) }
+        self.keepAliveInterval = configuration.keepAliveInterval
         self.queue.setSpecific(key: queueKey, value: 1)
     }
 
@@ -386,6 +389,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 $0.id % 4 == 3
             }) else { return nil }
             return pendingPeerStreams.remove(at: index)
+        }
+    }
+
+    /// 调整空闲 keep-alive 间隔（秒）；0 关闭。握手前后都可以调用。
+    func setKeepAliveInterval(_ seconds: Double) {
+        onQueue {
+            self.keepAliveInterval = max(0, seconds)
+            self.scheduleTimer()
         }
     }
 
@@ -2523,9 +2534,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
             deadline = min(deadline,
                            lastKeyUpdateTime + configuration.keyUpdateInterval)
         }
-        if connectedOnce, configuration.keepAliveInterval > 0 {
+        if connectedOnce, keepAliveInterval > 0 {
             deadline = min(deadline,
-                           lastAckElicitingSentAt + configuration.keepAliveInterval)
+                           lastAckElicitingSentAt + keepAliveInterval)
         }
         if let migration = pendingMigration {
             deadline = min(deadline, migration.deadline)
@@ -2578,8 +2589,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
            now - lastKeyUpdateTime >= configuration.keyUpdateInterval {
             performKeyUpdate()
         }
-        if connectedOnce, configuration.keepAliveInterval > 0,
-           now - lastAckElicitingSentAt >= configuration.keepAliveInterval {
+        if connectedOnce, keepAliveInterval > 0,
+           now - lastAckElicitingSentAt >= keepAliveInterval {
             pendingControlFrames.append(.ping)
             qlog?.event("connectivity:keep_alive", [:])
         }
