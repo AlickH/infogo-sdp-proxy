@@ -279,14 +279,33 @@ struct Profile: Equatable {
                 ]
             case "zerotier":
                 return [
-                    .init("networkID", "网络 ID", hint: "16 位十六进制"),
-                    .init("identity", "身份", secret: true),
+                    .init("network", "网络 ID", hint: "16 位十六进制"),
+                    .init("identity-secret", "身份密钥", secret: true),
+                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
+                    .init("mtu", "MTU", hint: "1280"),
+                    .init("primary-port", "主端口"),
+                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
                 ]
             case "easytier":
                 return [
-                    .init("networkName", "网络名"),
-                    .init("networkSecret", "网络密码", secret: true),
-                    .init("peers", "对端", hint: "tcp://host:port, udp://host:port"),
+                    .init("network-name", "网络名称"),
+                    .init("network-secret", "网络密钥", secret: true),
+                    .init("instance-name", "实例名"),
+                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
+                    .init("virtual-ipv6", "虚拟 IPv6"),
+                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
+                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
+                    .init("mapped-listeners", "映射监听"),
+                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
+                    .init("advertised-routes", "宣告路由"),
+                    .init("exit-nodes", "出口节点"),
+                    .init("enable-exit-node", "启用出口节点", hint: "true / false"),
+                    .init("mtu", "MTU", hint: "1380"),
+                    .init("magic-dns", "MagicDNS", hint: "true / false"),
+                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
+                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
+                    .init("p2p-only", "仅 P2P", hint: "true / false"),
+                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
                 ]
 
             // 以下为流式代理，字段直接对应 mihomo 的选项名（见
@@ -420,34 +439,7 @@ struct Profile: Equatable {
                     .init("obfs-param", "混淆参数"),
                 ]
 
-            case "easytier":
-                return [
-                    .init("network-name", "网络名称"),
-                    .init("network-secret", "网络密钥", secret: true),
-                    .init("instance-name", "实例名"),
-                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
-                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
-                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
-                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
-                    .init("advertised-routes", "宣告路由"),
-                    .init("exit-nodes", "出口节点"),
-                    .init("mtu", "MTU", hint: "1380"),
-                    .init("magic-dns", "MagicDNS", hint: "true / false"),
-                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
-                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
-                    .init("p2p-only", "仅 P2P", hint: "true / false"),
-                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
-                ]
 
-            case "zerotier":
-                return [
-                    .init("network", "网络 ID", hint: "16 位十六进制"),
-                    .init("identity-secret", "身份密钥", secret: true),
-                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
-                    .init("mtu", "MTU", hint: "1280"),
-                    .init("primary-port", "主端口"),
-                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
-                ]
 
             case "tuic":
                 return [
@@ -490,17 +482,6 @@ struct Profile: Equatable {
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
 
-            case "ssr":
-                return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("cipher", "加密", hint: "aes-256-cfb"),
-                    .init("password", "密码", secret: true),
-                    .init("protocol", "协议插件", hint: "origin"),
-                    .init("obfs", "混淆", hint: "plain"),
-                    .init("protocol-param", "协议参数"),
-                    .init("obfs-param", "混淆参数"),
-                ]
 
             case "openvpn":
                 // 字段名与 mihomo 的 OpenVPNOption / client.ovpn 一致。
@@ -529,44 +510,8 @@ struct Profile: Equatable {
                     .init("ping", "保活秒数", hint: "通常由服务端 PUSH"),
                 ]
 
-            case "easytier":
-                return [
-                    .init("network-name", "网络名称"),
-                    .init("network-secret", "网络密钥", secret: true),
-                    .init("instance-name", "实例名"),
-                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
-                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
-                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
-                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
-                    .init("advertised-routes", "宣告路由"),
-                    .init("exit-nodes", "出口节点"),
-                    .init("mtu", "MTU", hint: "1380"),
-                    .init("magic-dns", "MagicDNS", hint: "true / false"),
-                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
-                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
-                    .init("p2p-only", "仅 P2P", hint: "true / false"),
-                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
-                ]
 
-            case "zerotier":
-                return [
-                    .init("network", "网络 ID", hint: "16 位十六进制"),
-                    .init("identity-secret", "身份密钥", secret: true),
-                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
-                    .init("mtu", "MTU", hint: "1280"),
-                    .init("primary-port", "主端口"),
-                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
-                ]
 
-            case "tuic":
-                return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("uuid", "UUID"),
-                    .init("password", "密码", secret: true),
-                    .init("alpn", "ALPN", hint: "h3"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
-                ]
 
             case "anytls":
                 return [
