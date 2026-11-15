@@ -32,14 +32,16 @@
 //       载荷走 DATAGRAM，udpMessage =
 //         u32 sessionID | u16 hostLen | host | u16 port | u16 msgID |
 //         u8 fragID | u8 fragCount | u16 dataLen | data
+//     - 混淆（core/pktconns/obfs）：XPlus（obfs 密码），
+//         out = salt(16) || (payload XOR SHA256(PSK||salt))。
 //
 // ── 已知边界（明确实现/不实现）──────────────────────────────────────────
 //
 // * Brutal 拥塞控制：ngtcp2 只提供 Reno/CUBIC/BBR v2，没有 Brutal。HY2 的
 //   下行由服务端按 Hysteria-CC-RX 用 Brutal 发送，本端只需及时 ACK；上行
 //   用 BBR v2。配置里的 up 值不做发送端 Brutal 限速（HQLog 会记录）。
-// * HY2 的 salamander/gecko 与端口跳跃已实现；v1 的 XPlus/wechat/faketcp
-//   与端口跳跃没有实现，配置在 Swift 层明确报错。
+// * HY2 的 salamander/gecko 与端口跳跃、v1 的 XPlus 已实现；v1 的
+//   wechat / faketcp / 端口跳跃尚未实现，配置在 Swift 层明确报错。
 //
 // 线程：所有 ngtcp2/nghttp3 调用都在内部串行队列。ObjC 方法可从任意线程
 // 调用；回调（completion / failureHandler）在该队列执行。
@@ -56,6 +58,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 
@@ -252,7 +255,9 @@ static void hq_set_sockaddr_port(sockaddr_storage &addr, uint16_t port) {
 // ── 混淆 ──────────────────────────────────────────────────────────────────
 
 struct HQObfs {
-    enum class Kind { None, Salamander, Gecko };
+    /// Salamander/Gecko 是 HY2 的混淆；XPlus 是 v1 的
+    /// （core/pktconns/obfs）。
+    enum class Kind { None, Salamander, Gecko, XPlus };
     Kind kind = Kind::None;
     std::vector<uint8_t> psk;
     int minPacket = 512;
@@ -276,6 +281,35 @@ struct HQObfs {
         if (maxPkt <= 0) { maxPkt = 1200; }
         minPacket = minPkt;
         maxPacket = maxPkt;
+    }
+
+    /// v1 XPlus：out = salt(16) || (payload XOR SHA256(PSK || salt))。
+    /// 每个包一份新 salt，密钥按 32 字节周期重复。
+    std::vector<uint8_t> xplusWrap(const uint8_t *data, size_t len) const {
+        std::vector<uint8_t> out(len + 16);
+        hq_random(out.data(), 16);
+        std::vector<uint8_t> keyInput(psk);
+        keyInput.insert(keyInput.end(), out.begin(), out.begin() + 16);
+        uint8_t key[SHA256_DIGEST_LENGTH];
+        SHA256(keyInput.data(), keyInput.size(), key);
+        for (size_t i = 0; i < len; i++) {
+            out[16 + i] = data[i] ^ key[i % SHA256_DIGEST_LENGTH];
+        }
+        return out;
+    }
+
+    bool xplusUnwrap(const uint8_t *data, size_t len,
+                     std::vector<uint8_t> &out) const {
+        if (len <= 16) { return false; }
+        std::vector<uint8_t> keyInput(psk);
+        keyInput.insert(keyInput.end(), data, data + 16);
+        uint8_t key[SHA256_DIGEST_LENGTH];
+        SHA256(keyInput.data(), keyInput.size(), key);
+        out.resize(len - 16);
+        for (size_t i = 16; i < len; i++) {
+            out[i - 16] = data[i] ^ key[(i - 16) % SHA256_DIGEST_LENGTH];
+        }
+        return true;
     }
 
     std::vector<uint8_t> salamanderWrap(const uint8_t *data, size_t len) const {
@@ -309,6 +343,10 @@ struct HQObfs {
                       std::vector<std::vector<uint8_t>> &packets) {
         if (kind == Kind::None || len == 0) {
             packets.emplace_back(data, data + len);
+            return;
+        }
+        if (kind == Kind::XPlus) {
+            packets.push_back(xplusWrap(data, len));
             return;
         }
         if (kind == Kind::Salamander || (data[0] & 0x80) == 0) {
@@ -355,6 +393,9 @@ struct HQObfs {
         if (kind == Kind::None) {
             out.assign(data, data + len);
             return true;
+        }
+        if (kind == Kind::XPlus) {
+            return xplusUnwrap(data, len, out);
         }
         std::vector<uint8_t> plain;
         if (!salamanderUnwrap(data, len, plain) || plain.empty()) {
@@ -3246,7 +3287,9 @@ void HQClientImpl::onHopTimer() {
                        downBps:(uint64_t)downBps
                           alpn:(NSArray<NSString *> *)alpn
                       fastOpen:(BOOL)fastOpen
-                   disableMTU:(BOOL)disableMTU {
+                    disableMTU:(BOOL)disableMTU
+                      obfsType:(NSString *)obfsType
+                  obfsPassword:(NSString *)obfsPassword {
     self = [super init];
     if (!self) { return nil; }
     auto impl = std::make_shared<HQClientImpl>();
@@ -3260,6 +3303,11 @@ void HQClientImpl::onHopTimer() {
     impl->downBps = downBps;
     impl->fastOpen = fastOpen;
     impl->disableMTU = disableMTU;
+    std::string obfsName = obfsType.lowercaseString.UTF8String ?: "";
+    if (obfsName == "xplus") {
+        impl->obfs.configure(HQObfs::Kind::XPlus,
+                             obfsPassword.UTF8String ?: "", 0, 0);
+    }
     const uint8_t *bytes = (const uint8_t *)auth.bytes;
     impl->authBytes.assign(bytes, bytes + auth.length);
     if (!alpn || alpn.count == 0) {

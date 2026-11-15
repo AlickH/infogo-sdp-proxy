@@ -118,6 +118,8 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
 
 /// auth 是已解码的认证字节（base64 或明文）。
 /// alpn 为空时用 "hysteria"。
+///
+/// obfsType: nil/"" = 不混淆；"xplus" = 16 字节 salt + SHA256 XOR。
 - (instancetype)initWithServer:(NSString *)server
                           port:(uint16_t)port
                            sni:(nullable NSString *)sni
@@ -127,7 +129,9 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
                        downBps:(uint64_t)downBps
                           alpn:(nullable NSArray<NSString *> *)alpn
                       fastOpen:(BOOL)fastOpen
-                   disableMTU:(BOOL)disableMTU NS_DESIGNATED_INITIALIZER;
+                    disableMTU:(BOOL)disableMTU
+                      obfsType:(nullable NSString *)obfsType
+                  obfsPassword:(nullable NSString *)obfsPassword NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 - (void)connectWithCompletion:(HQCompletion)completion;

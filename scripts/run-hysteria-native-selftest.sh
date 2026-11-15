@@ -4,7 +4,7 @@
 # 覆盖：
 #   hy2 plain / salamander / gecko / gecko+端口跳跃：TCP 小包 + 1MB 回显、
 #   UDP 回显，跳跃后同一 QUIC 连接再拨一次；
-#   hy1：认证/速率协商、TCP 小包 + 1MB、UDP（DATAGRAM）。
+#   hy1：认证/速率协商、TCP 小包 + 1MB、UDP（DATAGRAM）、XPlus（obfs 密码）。
 #
 # 服务端二进制：
 #   HYSTERIA2=/path/to/hysteria2     默认 build/servers/hysteria2
@@ -229,6 +229,7 @@ cat > "$D/hy1.json" <<EOF
 {
   "listen": "127.0.0.1:$V1_PORT",
   "protocol": "udp",
+  "obfs": "xplus",
   "cert": "$D/cert.pem",
   "key": "$D/key.pem",
   "up_mbps": 100,
@@ -244,7 +245,7 @@ echo "==> hy1 server=$V1_PORT"
 HQ_DEBUG=${HQ_DEBUG:-} \
 HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT="$V1_PORT" \
 HY_AUTH=hy1-selftest HY_SNI=localhost HY_INSECURE=1 \
-HY1_UP="100 Mbps" HY1_DOWN="100 Mbps" \
+HY1_UP="100 Mbps" HY1_DOWN="100 Mbps" HY_OBFS="xplus" \
     "$D/probe"
 
 grep -E "Client connected|Authentication" "$V1_LOG" | tail -3 || true

@@ -12,9 +12,8 @@ private enum HysteriaLog {
 ///   - 每条 TCP 一条 QUIC 双向流；UDP 先开关联流拿 sessionID，载荷走
 ///     QUIC DATAGRAM。
 ///
-/// 明确不实现（配置里出现就报错，不回退）：
-///   - obfs（XPlus）与 wechat / faketcp 传输；
-///   - 端口跳跃（ports）。
+/// 混淆按官方 app/v1.3.5：`obfs` 是 XPlus 的密码（16 字节 salt +
+/// SHA256 XOR）。wechat / faketcp / 端口跳跃尚未实现，配置里出现就报错。
 final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["hysteria"] }
 
@@ -28,6 +27,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     private let alpn: [String]
     private let fastOpen: Bool
     private let disableMTU: Bool
+    private let obfsType: String
+    private let obfsPassword: String
     private let configError: String?
 
     private let lock = NSLock()
@@ -46,22 +47,12 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         var error: String?
 
         if !encoded.isEmpty && single.isEmpty {
-            guard let decoded = Data(base64Encoded: encoded) else {
+            if let decoded = Data(base64Encoded: encoded) {
+                authData = decoded
+            } else {
                 error = "hysteria auth 不是合法 base64"
-                self.auth = Data()
-                self.upBps = 0
-                self.downBps = 0
-                self.alpn = []
-                self.fastOpen = false
-                self.disableMTU = false
-                self.server = server
-                self.port = port
-                self.sni = sni.isEmpty ? server : sni
-                self.insecure = insecure
-                self.configError = error
-                return
+                authData = Data()
             }
-            authData = decoded
         }
 
         let up = Hysteria1Dialer.bandwidth(config, ["up", "up-speed"])
@@ -82,8 +73,6 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         else if authString.isEmpty { error = "hysteria 需要 auth 或 auth-str" }
         else if !protocolName.isEmpty && protocolName != "udp" {
             error = "hysteria 原生只支持 protocol=udp，收到 \(protocolName)"
-        } else if !obfs.isEmpty {
-            error = "hysteria 原生不支持 obfs=\(obfs)"
         } else if !ports.isEmpty {
             error = "hysteria 原生不支持端口跳跃（ports=\(ports)）"
         } else if up == 0 || down == 0 {
@@ -100,6 +89,9 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         self.alpn = alpn
         self.fastOpen = fastOpen
         self.disableMTU = disableMTU
+        self.obfsType = (protocolName.isEmpty || protocolName == "udp") && !obfs.isEmpty
+            ? "xplus" : ""
+        self.obfsPassword = obfs
         self.configError = error
     }
 
@@ -115,7 +107,6 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         let protocolName = Hysteria2Dialer.first(config, ["protocol", "obfs-protocol"])
             .lowercased()
         if !protocolName.isEmpty && protocolName != "udp" { return false }
-        if !Hysteria2Dialer.trimmed(config["obfs"]).isEmpty { return false }
         if !Hysteria2Dialer.first(config, ["ports"]).isEmpty { return false }
         return true
     }
@@ -176,7 +167,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         let fresh = Hysteria1Client(
             server: server, port: port, sni: sni, insecure: insecure,
             auth: auth, upBps: upBps, downBps: downBps,
-            alpn: alpn, fastOpen: fastOpen, disableMTU: disableMTU)
+            alpn: alpn, fastOpen: fastOpen, disableMTU: disableMTU,
+            obfsType: obfsType, obfsPassword: obfsPassword)
         client = fresh
         return fresh
     }

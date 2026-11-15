@@ -9,7 +9,9 @@ import CryptoKit
 ///   HY_OBFS HY_OBFS_PASSWORD HY_PORTS HY_HOP HY_HOLD
 ///   HY1_UP HY1_DOWN HY1_ALPN
 ///
-/// 覆盖：TCP 小包 + 1MB 回显、UDP 回显、跨端口跳跃后的再次拨号（hy2）。
+/// hy1 里 HY_OBFS 是 v1 的 obfs 密码（XPlus）。
+///
+/// 覆盖：TCP 小包 + 1MB 回显、UDP 回显、跨端口跳跃后的再次拨号。
 /// 不启动 VPN，仅使用本机回显服务。
 
 // MARK: - 主流程
@@ -100,6 +102,7 @@ struct HysteriaNativeSelfTest {
             config["down"] = selftestEnv("HY1_DOWN", "100 Mbps")
             let alpn = selftestEnv("HY1_ALPN")
             if !alpn.isEmpty { config["alpn"] = alpn }
+            if !obfs.isEmpty { config["obfs"] = obfs }
             dialer = Hysteria1Dialer(name: "selftest", config: config)
         }
 
