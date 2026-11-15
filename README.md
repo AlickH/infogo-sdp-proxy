@@ -353,11 +353,11 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/RealityTLS.{h,mm}` | VLESS REALITY 的外层传输：**自写 TLS 1.3 客户端**（Chrome 形态 ClientHello + REALITY session_id 认证 + 临时证书 pin + CertificateVerify/Finished 校验）；BoringSSL 只做 X25519/HKDF/AES-GCM/X509/Ed25519 原语 |
 | `ne/Proxy/RealityVision.swift` | `xtls-rprx-vision` 的封帧/解帧、内层 TLS 识别、Direct 双向切换（绕过外层 TLS 走裸 TCP） |
 | `ne/Proxy/VLESSProtocol.swift` | VLESS 请求头/响应头、addons（flow）编码、`VLESSStream` |
-| `tsbridge/snell.go` | Snell v4 的自写 Go 实现（Argon2id + AES-GCM + salt/帧/padding）；`SnellNew/SnellDial/SnellTest/SnellClose` |
-| `tsbridge/hy2.go` | Hysteria2 原生 Go 桥：官方 `apernet/hysteria`（MIT）的 QUIC 客户端，支持 auth / Salamander / Gecko / 带宽（up/down）/ TCP / UDP（QUIC datagram）；`Hy2New / Hy2Dial / Hy2Test / Hy2UDPNew / Hy2UDPSend / Hy2UDPRead / Hy2UDPClose` |
-| `ne/Merged/UDPFlow.swift`、`ne/Merged/GoUDPFlowTransport.swift` | HY2 UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；Go transport 包 `HyUDPConn` |
+| `ne/Proxy/SnellCrypto.swift`、`ne/Proxy/SnellDialer.swift` | Snell 原生 Swift：v1-v5 plain / v6 unshaped；BLAKE2b + Argon2id、ChaCha20-Poly1305 / AES-128-GCM、v4/v5 帧与 padding |
+| `ne/Proxy/HysteriaQUICC.{h,mm}`、`Hysteria2Dialer.swift`、`Hysteria1Dialer.swift` | Hysteria2 / Hysteria v1 原生客户端：ngtcp2 QUIC + BoringSSL TLS1.3，HY2 用 nghttp3 做 HTTP/3 认证；TCP/UDP（DATAGRAM）、Salamander/Gecko、端口跳跃；v1 控制流/TCP/UDP。不链接 `apernet/hysteria` |
+| `ne/Merged/UDPFlow.swift`、`ne/Proxy/Hysteria2Dialer.swift` | UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；transport 直接包原生 `Hysteria2UDPSession` |
 | `Tools/UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
-| `Tools/Hy2UDPEndToEndTest.swift` | HY2 UDP Swift 端到端自检：官方本地 hysteria + UDP echo，走 Go 桥的 `HyUDPConn`（需本地服务端） |
+| `Tools/HysteriaNativeSelfTest.swift`、`Tools/SnellNativeSelfTest.swift` | 原生拨号器端到端探针：真实 hysteria2/v1、snell 服务端；TCP/UDP + 1MB 回显（脚本见 `scripts/run-*-native-selftest.sh`） |
 | `scripts/run-reality-selftest.sh`、`Tools/RealitySelfTest/`、`Tools/RealityServer/`、`Tools/XrayServer/` | 原生 REALITY/vision 自检：本机 Xray-core **仅作服务端**（单独编译、不链接进 App），覆盖 REALITY 握手 + AuthKey 逐字节向量 + 1MB 回显 + vision Direct 双向切换 |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
 | `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；不链接 LGPL 的 Rust/Go EasyTier |

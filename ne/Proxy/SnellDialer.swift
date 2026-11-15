@@ -1,0 +1,761 @@
+import Foundation
+import Network
+import CryptoKit
+
+private enum SnellLog {
+    static func log(_ s: String) { Diag.log("snell", s) }
+}
+
+/// Snell 原生客户端（v1–v5 plain / v6 unshaped）。
+///
+/// 线上格式（与 mihomo 的 `transport/snell` 对齐）：
+///
+///   v1–v3（shadowaead 流）：
+///     [salt 16][AEAD(u16 长度)][AEAD(payload)]...
+///     v1 ChaCha20-Poly1305（32B key），v2/v3 AES-128-GCM（16B key）
+///
+///   v4/v5/v6-unshaped（AEAD 帧）：
+///     [salt 16][AEAD(header 7B)][padding + AEAD(payload)]...
+///     header = [4][0][0][paddingLen u16be][payloadLen u16be]
+///     AES-128-GCM
+///
+///   key = Argon2id(PSK, salt, t=3, m=8 KiB, p=1, 32)[:keySize]
+///   nonce 是 12 字节小端计数器，每加密一块自增。
+///
+/// 首帧 payload 是请求头 `[1][cmd][0][hostLen][host][port u16be]`：
+/// v2 用 cmd=5（ConnectV2），其余用 cmd=1。服务端首帧首字节 0 表示成功，
+/// 非 0 为错误码/消息。
+///
+/// 不实现的变体（obfs=tls/http、v6 shaped）由 `SnellDialer.supports` 明确
+/// 拒绝并记录错误，不静默降级。
+enum SnellError: LocalizedError {
+    case config(String)
+    case transport(String)
+    case protocolError(String)
+    case eof
+
+    var errorDescription: String? {
+        switch self {
+        case .config(let s): return "snell 配置无效：\(s)"
+        case .transport(let s): return "snell 连接失败：\(s)"
+        case .protocolError(let s): return "snell 协议错误：\(s)"
+        case .eof: return "snell 对端已关闭"
+        }
+    }
+}
+
+struct SnellConfig {
+    let server: String
+    let port: UInt16
+    let psk: [UInt8]
+    let version: Int
+
+    init(server: String, port: UInt16, psk: [UInt8], version: Int) {
+        self.server = server
+        self.port = port
+        self.psk = psk
+        self.version = version
+    }
+
+    var legacy: Bool { version < 4 }
+    var unshaped: Bool { version >= 6 }
+    var keyLength: Int { version == 1 ? 32 : 16 }
+    var initialPadding: Int { unshaped ? 0 : 0x100 }
+}
+
+// MARK: - AEAD 封装
+
+private enum SnellAEAD {
+    case aes(SymmetricKey)
+    case chacha(SymmetricKey)
+
+    static func make(config: SnellConfig, salt: [UInt8]) throws -> SnellAEAD {
+        let keyBytes = try SnellArgon2id.derive(
+            password: config.psk, salt: salt,
+            iterations: 3, memoryKiB: 8, parallelism: 1, length: 32)
+        let key = SymmetricKey(data: Data(keyBytes.prefix(config.keyLength)))
+        if config.version == 1 {
+            return .chacha(key)
+        }
+        return .aes(key)
+    }
+
+    func seal(_ plaintext: Data, nonce: [UInt8]) throws -> Data {
+        switch self {
+        case .aes(let key):
+            let box = try AES.GCM.seal(plaintext, using: key,
+                                       nonce: try AES.GCM.Nonce(data: Data(nonce)))
+            return Data(box.ciphertext) + Data(box.tag)
+        case .chacha(let key):
+            let box = try ChaChaPoly.seal(plaintext, using: key,
+                                          nonce: try ChaChaPoly.Nonce(data: Data(nonce)))
+            return Data(box.ciphertext) + Data(box.tag)
+        }
+    }
+
+    func open(_ ciphertext: Data, nonce: [UInt8]) throws -> Data {
+        guard ciphertext.count >= 16 else {
+            throw SnellError.protocolError("AEAD 块过短")
+        }
+        let body = ciphertext.prefix(ciphertext.count - 16)
+        let tag = ciphertext.suffix(16)
+        switch self {
+        case .aes(let key):
+            let box = try AES.GCM.SealedBox(
+                nonce: try AES.GCM.Nonce(data: Data(nonce)),
+                ciphertext: Data(body), tag: Data(tag))
+            return try AES.GCM.open(box, using: key)
+        case .chacha(let key):
+            let box = try ChaChaPoly.SealedBox(
+                nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
+                ciphertext: Data(body), tag: Data(tag))
+            return try ChaChaPoly.open(box, using: key)
+        }
+    }
+}
+
+private func snellRandomBytes(_ count: Int) -> Data {
+    var bytes = [UInt8](repeating: 0, count: count)
+    let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+    if status != errSecSuccess {
+        // 随机数失败没有安全的替代；用 fatalError 暴露，而不是发可预测的 salt。
+        fatalError("SecRandomCopyBytes failed: \(status)")
+    }
+    return Data(bytes)
+}
+
+private func snellSwapPadding(_ padding: inout Data, _ payloadCipher: inout Data) {
+    let count = min(padding.count, payloadCipher.count)
+    var i = 0
+    while i < count {
+        let tmp = padding[i]
+        padding[i] = payloadCipher[i]
+        payloadCipher[i] = tmp
+        i += 2
+    }
+}
+
+// MARK: - 连接
+
+/// 一条 Snell TCP 连接：负责请求头、加解密帧和收发缓冲。
+/// 对上层暴露 ProxyStream 语义（send/receive/finishSend/cancel）。
+final class SnellConnection: @unchecked Sendable {
+    private let config: SnellConfig
+    private let conn: NWConnection
+    private let connQueue = DispatchQueue(label: "com.alick.sdp.snell.conn")
+    private let readQueue = DispatchQueue(label: "com.alick.sdp.snell.read")
+    private let sendQueue = DispatchQueue(label: "com.alick.sdp.snell.send")
+
+    private let lock = NSLock()
+    private var rx = Data()
+    private var eof = false
+    private var failure: Error?
+    private var pendingRead: ((Data?, Bool, Error?) -> Void)?
+    private var pendingMax = 0
+    private var failureHandler: ((Error) -> Void)?
+    private var closed = false
+
+    private var sendAEAD: SnellAEAD?
+    private var recvAEAD: SnellAEAD?
+    private var sendNonce = [UInt8](repeating: 0, count: 12)
+    private var recvNonce = [UInt8](repeating: 0, count: 12)
+    private var saltSent = false
+    private var sendSalt = Data()
+    private var firstResponse = true
+
+    var onFailure: ((Error) -> Void)? {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return failureHandler
+        }
+        set {
+            lock.lock()
+            failureHandler = newValue
+            let alreadyFailed = failure
+            let deliver = (pendingRead == nil)
+            lock.unlock()
+            if let alreadyFailed, deliver, let newValue {
+                newValue(alreadyFailed)
+            }
+        }
+    }
+
+    private init(config: SnellConfig, conn: NWConnection) {
+        self.config = config
+        self.conn = conn
+    }
+
+    static func connect(config: SnellConfig, host: String, port: UInt16,
+                        timeout: TimeInterval) throws -> SnellConnection {
+        guard let nwPort = NWEndpoint.Port(rawValue: config.port) else {
+            throw SnellError.config("端口无效")
+        }
+        let params = NWParameters.tcp
+        if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+            tcp.noDelay = true
+        }
+        let conn = NWConnection(host: NWEndpoint.Host(config.server),
+                                port: nwPort, using: params)
+        let connection = SnellConnection(config: config, conn: conn)
+        try connection.start(timeout: timeout)
+        try connection.sendRequest(host: host, port: port)
+        connection.startReadLoop()
+        return connection
+    }
+
+    private func start(timeout: TimeInterval) throws {
+        let semaphore = DispatchSemaphore(value: 0)
+        let settled = SnellBox(false)
+        let startError = SnellBox<Error?>(nil)
+        conn.stateUpdateHandler = { state in
+            var first = false
+            switch state {
+            case .ready:
+                first = !settled.value
+                settled.value = true
+            case .failed(let error):
+                first = !settled.value
+                settled.value = true
+                startError.value = error
+            case .cancelled:
+                first = !settled.value
+                settled.value = true
+                startError.value = SnellError.transport("连接被取消")
+            default:
+                break
+            }
+            if first { semaphore.signal() }
+        }
+        conn.start(queue: connQueue)
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            conn.cancel()
+            throw SnellError.transport("TCP 连接超时")
+        }
+        if let error = startError.value {
+            throw SnellError.transport(error.localizedDescription)
+        }
+    }
+
+    /// 写请求头。salt 与首帧一起发，避免两次系统调用之间被 RST。
+    private func sendRequest(host: String, port: UInt16) throws {
+        guard host.utf8.count <= 255 else {
+            throw SnellError.config("目标域名过长")
+        }
+        let salt = snellRandomBytes(16)
+        let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
+        sendSalt = salt
+        sendAEAD = aead
+
+        var request = Data()
+        request.append(1)  // version
+        if config.version == 2 {
+            request.append(5)  // CommandConnectV2
+        } else {
+            request.append(1)  // CommandConnect
+        }
+        request.append(0)  // clientID 长度
+        request.append(UInt8(host.utf8.count))
+        request.append(contentsOf: host.utf8)
+        request.append(UInt8(port >> 8))
+        request.append(UInt8(port & 0xff))
+
+        let frame: Data
+        if config.legacy {
+            if config.version == 1 || config.version == 2 || config.version == 3 {
+                // legacyConn 的 salt 是单独写出的，第一块是请求头。
+                var bytes = Data()
+                bytes.append(salt)
+                bytes.append(try legacySealed(request))
+                frame = bytes
+            } else {
+                frame = Data()
+            }
+        } else {
+            let padding = config.initialPadding > 0
+                ? config.initialPadding + Int(salt.first ?? 0) : 0
+            frame = try v4Frame(payload: request, padding: padding, includeSalt: true)
+        }
+        try sendRaw(frame)
+        saltSent = true
+    }
+
+    // MARK: 发送
+
+    private func sendRaw(_ data: Data) throws {
+        guard !data.isEmpty else { return }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SnellBox<Error?>(nil)
+        conn.send(content: data, completion: .contentProcessed { error in
+            box.value = error
+            semaphore.signal()
+        })
+        if semaphore.wait(timeout: .now() + 30) == .timedOut {
+            throw SnellError.transport("发送超时")
+        }
+        if let error = box.value { throw SnellError.transport(error.localizedDescription) }
+    }
+
+    private func v4Frame(payload: Data, padding: Int, includeSalt: Bool) throws -> Data {
+        guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
+        var header = [UInt8](repeating: 0, count: 7)
+        header[0] = 4
+        header[3] = UInt8((padding >> 8) & 0xff)
+        header[4] = UInt8(padding & 0xff)
+        header[5] = UInt8((payload.count >> 8) & 0xff)
+        header[6] = UInt8(payload.count & 0xff)
+        let headerCipher = try aead.seal(Data(header), nonce: sendNonce)
+        snellIncrementNonce(&sendNonce)
+
+        var payloadCipher = Data()
+        if !payload.isEmpty {
+            payloadCipher = try aead.seal(payload, nonce: sendNonce)
+            snellIncrementNonce(&sendNonce)
+        }
+
+        var body = Data()
+        if includeSalt {
+            body.append(sendSalt)
+        }
+        body.append(headerCipher)
+        if padding > 0 {
+            var pad = snellRandomBytes(padding)
+            snellSwapPadding(&pad, &payloadCipher)
+            body.append(pad)
+        }
+        body.append(payloadCipher)
+        return body
+    }
+
+    private func legacySealed(_ payload: Data) throws -> Data {
+        guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
+        var out = Data()
+        var offset = 0
+        repeat {
+            let take = min(payload.count - offset, 0x3fff)
+            let length = [UInt8((take >> 8) & 0xff), UInt8(take & 0xff)]
+            out.append(try aead.seal(Data(length), nonce: sendNonce))
+            snellIncrementNonce(&sendNonce)
+            if take > 0 {
+                let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
+                out.append(try aead.seal(slice, nonce: sendNonce))
+                snellIncrementNonce(&sendNonce)
+            }
+            offset += take
+            if payload.isEmpty { break }
+        } while offset < payload.count
+        return out
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        let payload = data
+        sendQueue.async { [self] in
+            do {
+                guard !closed else { throw SnellError.eof }
+                if config.legacy {
+                    try sendRaw(legacySealed(payload))
+                } else {
+                    var offset = 0
+                    let chunkLimit = config.unshaped ? 0xffff : 1200
+                    repeat {
+                        let take = min(payload.count - offset, chunkLimit)
+                        let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
+                        try sendRaw(v4Frame(payload: slice, padding: 0, includeSalt: false))
+                        offset += take
+                        if payload.isEmpty { break }
+                    } while offset < payload.count
+                }
+                completion(nil)
+            } catch {
+                completion(error)
+            }
+        }
+    }
+
+    func finishSend() {
+        sendQueue.async { [self] in
+            guard !closed else { return }
+            do {
+                if config.legacy {
+                    // legacy 的零长度块：只加密长度 0。
+                    guard let aead = sendAEAD else { return }
+                    var out = Data()
+                    let zero = [UInt8](repeating: 0, count: 2)
+                    out.append(try aead.seal(Data(zero), nonce: sendNonce))
+                    snellIncrementNonce(&sendNonce)
+                    try sendRaw(out)
+                } else {
+                    try sendRaw(v4Frame(payload: Data(), padding: 0, includeSalt: false))
+                }
+                conn.send(content: nil, contentContext: .finalMessage,
+                          isComplete: true, completion: .contentProcessed { _ in })
+            } catch {
+                fail(error)
+            }
+        }
+    }
+
+    // MARK: 接收
+
+    private func startReadLoop() {
+        readQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                if self.config.legacy {
+                    try self.readLegacyLoop()
+                } else {
+                    try self.readV4Loop()
+                }
+                self.markEOF()
+            } catch SnellError.eof {
+                self.markEOF()
+            } catch {
+                self.fail(error)
+            }
+        }
+    }
+
+    private func receiveExactly(_ count: Int) throws -> Data {
+        var out = Data()
+        while out.count < count {
+            let semaphore = DispatchSemaphore(value: 0)
+            let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
+            conn.receive(minimumIncompleteLength: 1,
+                         maximumLength: count - out.count) { data, _, complete, error in
+                box.value = (data, complete, error)
+                semaphore.signal()
+            }
+            if semaphore.wait(timeout: .now() + 60) == .timedOut {
+                throw SnellError.transport("接收超时")
+            }
+            let (data, complete, error) = box.value
+            if let error { throw SnellError.transport(error.localizedDescription) }
+            if let data, !data.isEmpty {
+                out.append(data)
+                continue
+            }
+            if complete { throw SnellError.eof }
+        }
+        return out
+    }
+
+    private func readV4Loop() throws {
+        let salt = try receiveExactly(16)
+        let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
+        recvAEAD = aead
+        while true {
+            let headerCipher = try receiveExactly(23)
+            let header = try aead.open(headerCipher, nonce: recvNonce)
+            snellIncrementNonce(&recvNonce)
+            guard header.count == 7, header[header.startIndex] == 4 else {
+                throw SnellError.protocolError("v4 帧头无效")
+            }
+            let padding = Int(header[header.startIndex + 3]) << 8
+                | Int(header[header.startIndex + 4])
+            let length = Int(header[header.startIndex + 5]) << 8
+                | Int(header[header.startIndex + 6])
+            if length == 0 {
+                if padding != 0 {
+                    throw SnellError.protocolError("零长度帧带 padding")
+                }
+                return
+            }
+            // v4/v5 的载荷上限是 0x3fff；v6 unshaped 的同一字段放宽到
+            // 0xffff（mihomo 的 v6MaxPayload），且不允许 padding。
+            let maxLength = config.unshaped ? 0xffff : 0x3fff
+            guard padding <= maxLength, length <= maxLength else {
+                throw SnellError.protocolError("v4 帧过大")
+            }
+            if config.unshaped && padding != 0 {
+                throw SnellError.protocolError("v6 unshaped 帧不允许 padding")
+            }
+            var rest = try receiveExactly(padding + length + 16)
+            if padding > 0 {
+                var pad = Data(rest.prefix(padding))
+                var payloadCipher = Data(rest.dropFirst(padding))
+                snellSwapPadding(&pad, &payloadCipher)
+                rest = payloadCipher
+            }
+            let payload = try aead.open(rest, nonce: recvNonce)
+            snellIncrementNonce(&recvNonce)
+            try deliverIncoming(payload)
+        }
+    }
+
+    private func readLegacyLoop() throws {
+        let salt = try receiveExactly(16)
+        let aead = try SnellAEAD.make(config: config, salt: [UInt8](salt))
+        recvAEAD = aead
+        while true {
+            let lengthCipher = try receiveExactly(18)
+            let lengthPlain = try aead.open(lengthCipher, nonce: recvNonce)
+            snellIncrementNonce(&recvNonce)
+            guard lengthPlain.count == 2 else {
+                throw SnellError.protocolError("长度块无效")
+            }
+            let length = Int(lengthPlain[lengthPlain.startIndex]) << 8
+                | Int(lengthPlain[lengthPlain.startIndex + 1])
+            if length == 0 { return }
+            guard length <= 0x3fff else {
+                throw SnellError.protocolError("legacy 帧过大")
+            }
+            let payloadCipher = try receiveExactly(length + 16)
+            let payload = try aead.open(payloadCipher, nonce: recvNonce)
+            snellIncrementNonce(&recvNonce)
+            try deliverIncoming(payload)
+        }
+    }
+
+    /// 首帧首字节是服务端的命令（0=成功），从数据里去掉。
+    private func deliverIncoming(_ payload: Data) throws {
+        var body = payload
+        if firstResponse {
+            firstResponse = false
+            guard let command = body.first, command == 0 else {
+                let code = body.first ?? 0xff
+                throw SnellError.protocolError("服务端返回错误 (code=\(code))")
+            }
+            body = Data(body.dropFirst())
+        }
+        if body.isEmpty { return }
+        lock.lock()
+        rx.append(body)
+        takePendingReadLocked()
+        lock.unlock()
+    }
+
+    // MARK: 读缓冲 / 失败
+
+    private func takePendingReadLocked() {
+        guard let completion = pendingRead else { return }
+        let maximum = pendingMax
+        pendingRead = nil
+        pendingMax = 0
+        if rx.isEmpty {
+            let done = eof
+            let err = failure
+            lock.unlock()
+            completion(nil, done, err)
+            lock.lock()
+            return
+        }
+        let take = min(maximum, rx.count)
+        let data = rx.prefix(take)
+        rx.removeFirst(take)
+        let finished = rx.isEmpty && eof
+        lock.unlock()
+        completion(Data(data), finished, nil)
+        lock.lock()
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if let failure {
+            lock.unlock()
+            completion(nil, true, failure)
+            return
+        }
+        if !rx.isEmpty {
+            let take = min(maximumLength, rx.count)
+            let data = Data(rx.prefix(take))
+            rx.removeFirst(take)
+            let finished = rx.isEmpty && eof
+            lock.unlock()
+            completion(data, finished, nil)
+            return
+        }
+        if eof {
+            lock.unlock()
+            completion(nil, true, nil)
+            return
+        }
+        guard pendingRead == nil else {
+            lock.unlock()
+            completion(nil, true, SnellError.protocolError("另一个 receive 还在途"))
+            return
+        }
+        pendingRead = completion
+        pendingMax = maximumLength
+        lock.unlock()
+    }
+
+    private func markEOF() {
+        lock.lock()
+        eof = true
+        takePendingReadLocked()
+        lock.unlock()
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        if failure != nil {
+            lock.unlock()
+            return
+        }
+        failure = error
+        eof = true
+        let hadPending = pendingRead != nil
+        takePendingReadLocked()
+        let handler = failureHandler
+        lock.unlock()
+        if !hadPending, let handler {
+            handler(error)
+        }
+        conn.cancel()
+    }
+
+    func cancel() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        closed = true
+        let handler = failureHandler
+        failureHandler = nil
+        let hadPending = pendingRead != nil
+        failure = SnellError.eof
+        eof = true
+        takePendingReadLocked()
+        lock.unlock()
+        _ = handler
+        _ = hadPending
+        conn.cancel()
+    }
+}
+
+/// 与 `OnceFlag` 同类的单值盒子，避免捕获 var 的并发警告。
+final class SnellBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: T
+    init(_ value: T) { storage = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return storage }
+        set { lock.lock(); storage = newValue; lock.unlock() }
+    }
+}
+
+// MARK: - Dialer / ProxyStream
+
+final class SnellDialer: ProxyDialer, @unchecked Sendable {
+    static var types: [String] { ["snell"] }
+
+    private let config: SnellConfig?
+    private let configError: String?
+
+    init(name: String, config: [String: String],
+         maps: [String: [String: String]] = [:]) {
+        let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
+        let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+        let psk = config["psk"] ?? config["password"] ?? ""
+        let version = Int(config["version"] ?? "") ?? 4
+        let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        let obfs = (config["obfs"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+
+        var error: String?
+        if server.isEmpty || port == 0 {
+            error = "snell 需要 server 与 port"
+        } else if psk.isEmpty {
+            error = "snell 需要 psk"
+        } else if !(1...6).contains(version) {
+            error = "snell 只支持 version=1..6，收到 \(version)"
+        } else if !obfs.isEmpty {
+            error = "snell 原生不支持 obfs=\(obfs)"
+        } else if version == 6 && mode != "unshaped" {
+            error = "snell v6 原生只支持 mode=unshaped，收到 \(mode.isEmpty ? "default" : mode)"
+        } else if version == 6 && !(12...255).contains(psk.utf8.count) {
+            error = "snell v6 的 psk 长度必须在 12..255 字节，收到 \(psk.utf8.count)"
+        }
+
+        if let error {
+            self.configError = error
+            self.config = nil
+        } else {
+            self.configError = nil
+            self.config = SnellConfig(server: server, port: port,
+                                      psk: Array(psk.utf8), version: version)
+        }
+    }
+
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]] = [:]) -> Bool {
+        let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard !server.isEmpty,
+              let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
+              port > 0,
+              !(config["psk"] ?? config["password"] ?? "").isEmpty else { return false }
+        let version = Int(config["version"] ?? "") ?? 4
+        guard (1...6).contains(version) else { return false }
+        if !(config["obfs"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if version == 6 && mode != "unshaped" { return false }
+        if version == 6 && !(12...255).contains(
+            (config["psk"] ?? config["password"] ?? "").utf8.count) { return false }
+        return true
+    }
+
+    func connect(host: String, port: UInt16,
+                 queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let config else {
+            completion(.failure(SnellError.config(configError ?? "snell 配置无效")))
+            return
+        }
+        let targetHost = host
+        let targetPort = port
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let connection = try SnellConnection.connect(
+                    config: config, host: targetHost, port: targetPort, timeout: 15)
+                let stream = SnellProxyStream(connection: connection, queue: queue)
+                SnellLog.log("snell ok \(targetHost):\(targetPort) v\(config.version)")
+                queue.async { completion(.success(stream)) }
+            } catch {
+                SnellLog.log("snell fail \(targetHost):\(targetPort) err=\(error)")
+                queue.async {
+                    completion(.failure(DialerError.transport("snell: \(error.localizedDescription)")))
+                }
+            }
+        }
+    }
+}
+
+final class SnellProxyStream: ProxyStream, @unchecked Sendable {
+    private let connection: SnellConnection
+    private let queue: DispatchQueue
+    private let recvQueue = DispatchQueue(label: "com.alick.sdp.snell.recv")
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            connection.onFailure = onFailure
+        }
+    }
+
+    init(connection: SnellConnection, queue: DispatchQueue) {
+        self.connection = connection
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        connection.send(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        recvQueue.async { [connection, queue] in
+            connection.receive(maximumLength: maximumLength) { data, eof, error in
+                queue.async { completion(data, eof, error) }
+            }
+        }
+    }
+
+    func finishSend() {
+        connection.finishSend()
+    }
+
+    func cancel() {
+        connection.cancel()
+    }
+}

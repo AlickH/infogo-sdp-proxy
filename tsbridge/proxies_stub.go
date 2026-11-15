@@ -2,8 +2,8 @@
 package tsbridge
 
 // nomihomo 构建：不链接 mihomo（GPLv3），只保留原生协议。
-// 未迁移的协议（snell/mieru/sudoku/shadowquic/openvpn/masque 等）在这个
-// 构建里不可用，ProxyNew 返回明确错误。
+// 未迁移的协议（SSR 的 auth/obfs 组合、VMess alterId>0、TUIC UDP、
+// shadowquic/openvpn/masque 等）在这个构建里不可用，ProxyNew 返回明确错误。
 
 import "fmt"
 
