@@ -134,4 +134,13 @@ run_case auth_sha1_v4 tls1.2_ticket_auth
 run_case auth_aes128_md5 tls1.2_ticket_auth
 run_case origin tls1.2_ticket_auth_compatible
 
-echo "PASS SSR obfs 层（tls1.2_ticket_auth）"
+run_case origin http_simple
+run_case auth_sha1_v4 http_simple
+run_case origin http_simple_compatible
+run_case origin http_post
+run_case auth_sha1_v4 http_post
+run_case origin random_head
+run_case auth_sha1_v4 random_head
+run_case origin random_head_compatible
+
+echo "PASS SSR obfs 层（tls1.2_ticket_auth / http_simple / http_post / random_head）"

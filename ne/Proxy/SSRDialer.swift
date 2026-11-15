@@ -18,7 +18,8 @@ import Network
 /// 已实现：
 ///   - cipher：aes-128/192/256-cfb（CFB128，与 OpenSSL EVP 一致）
 ///   - protocol：origin、auth_sha1_v4、auth_aes128_md5/sha1
-///   - obfs：plain、tls1.2_ticket_auth（含 _compatible 别名）
+///   - obfs：plain、tls1.2_ticket_auth、http_simple、http_post、random_head
+///     （后四者含 _compatible 别名）
 /// 其它组合由 `supports()` 拒绝，继续走 Go（mihomo）——不静默降级。
 ///
 /// ── 线上格式（origin + plain）────────────────────────────────────────────
@@ -750,12 +751,18 @@ enum SSRWire {
 enum SSRObfsKind {
     case plain
     case tls12TicketAuth
+    case httpSimple
+    case httpPost
+    case randomHead
 
     static func named(_ name: String) -> SSRObfsKind? {
         switch name {
         case "", "plain": return .plain
         case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible":
             return .tls12TicketAuth
+        case "http_simple", "http_simple_compatible": return .httpSimple
+        case "http_post", "http_post_compatible": return .httpPost
+        case "random_head", "random_head_compatible": return .randomHead
         default: return nil
         }
     }
@@ -767,6 +774,12 @@ enum SSRObfsKind {
             return SSRPlainObfs()
         case .tls12TicketAuth:
             return SSRTLS12TicketAuthObfs(key: key, param: param, host: host)
+        case .httpSimple, .httpPost:
+            return SSRHTTPObfs(post: self == .httpPost, param: param, host: host,
+                               port: port, ivLength: ivLength,
+                               headLength: headLength)
+        case .randomHead:
+            return SSRRandomHeadObfs()
         }
     }
 }
@@ -794,6 +807,165 @@ final class SSRPlainObfs: SSRObfsClient {
     func encode(_ data: Data) -> Data { data }
     func decode(_ data: Data) throws -> Data { data }
     func takePending() -> Data { Data() }
+}
+
+/// http_simple / http_post。
+///
+/// 把首段（IV + 目标地址 + 首包数据）的百分号十六进制编码塞进
+/// `GET /<hex> HTTP/1.1` 或 `POST /<hex> HTTP/1.1` 的路径里，其余数据
+/// 原样跟在头后面；服务端回包带一段 `HTTP/1.1 200 ...` 头，客户端要剥掉。
+///
+/// 头长度取「IV + 地址头」再加上 0..64 字节的首包数据（与上游一致），
+/// 这样同一份流里前 16 字节 IV 也一并藏进 URL 路径。
+final class SSRHTTPObfs: SSRObfsClient {
+    /// 上游的 UA 池；每次连接随机选一个（指纹的一部分，不参与协议正确性）。
+    private static let userAgents = [
+        "Mozilla/5.0 (Windows NT 6.3; WOW64; rv:40.0) Gecko/20100101 Firefox/40.0",
+        "Mozilla/5.0 (Windows NT 6.3; WOW64; rv:40.0) Gecko/20100101 Firefox/44.0",
+        "Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2228.0 Safari/537.36",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/535.11 (KHTML, like Gecko) Ubuntu/11.10 Chromium/27.0.1453.93 Chrome/27.0.1453.93 Safari/537.36",
+        "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:35.0) Gecko/20100101 Firefox/35.0",
+        "Mozilla/5.0 (compatible; WOW64; MSIE 10.0; Windows NT 6.2)",
+        "Mozilla/5.0 (Windows; U; Windows NT 6.1; en-US) AppleWebKit/533.20.25 (KHTML, like Gecko) Version/5.0.4 Safari/533.20.27",
+        "Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 6.3; Trident/7.0; .NET4.0E; .NET4.0C)",
+        "Mozilla/5.0 (Windows NT 6.3; Trident/7.0; rv:11.0) like Gecko",
+        "Mozilla/5.0 (Linux; Android 4.4; Nexus 5 Build/BuildID) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/30.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (iPad; CPU OS 5_0 like Mac OS X) AppleWebKit/534.46 (KHTML, like Gecko) Version/5.1 Mobile/9A334 Safari/7534.48.3",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 5_0 like Mac OS X) AppleWebKit/534.46 (KHTML, like Gecko) Version/5.1 Mobile/9A334 Safari/7534.48.3",
+    ]
+    private static let headerEnd = Data("\r\n\r\n".utf8)
+
+    private let post: Bool
+    private let param: String
+    private let host: String
+    private let port: UInt16
+    private let ivLength: Int
+    private let headLength: Int
+    private var sentHeader = false
+    private var receivedHeader = false
+    private var recvBuffer = Data()
+
+    init(post: Bool, param: String, host: String, port: UInt16,
+         ivLength: Int, headLength: Int) {
+        self.post = post
+        self.param = param
+        self.host = host
+        self.port = port
+        self.ivLength = ivLength
+        self.headLength = headLength
+    }
+
+    func encode(_ data: Data) -> Data {
+        guard !sentHeader else { return data }
+        let headSize = ivLength + headLength
+        let take: Int
+        if data.count - headSize > 64 {
+            take = min(data.count, headSize + Int.random(in: 0...64))
+        } else {
+            take = data.count
+        }
+        let headData = Data(data.prefix(take))
+        let rest = data.dropFirst(take)
+
+        var hosts = param.isEmpty ? host : param
+        var body: String?
+        if let hash = hosts.firstIndex(of: "#") {
+            body = String(hosts[hosts.index(after: hash)...])
+            hosts = String(hosts[..<hash])
+        }
+        let chosen = hosts.split(separator: ",").map(String.init).randomElement() ?? hosts
+        let portSuffix = port == 80 ? "" : ":\(port)"
+
+        var head = (post ? "POST" : "GET") + " /"
+        head += Self.percentHex(headData)
+        head += " HTTP/1.1\r\nHost: \(chosen)\(portSuffix)\r\n"
+        if let body {
+            // http_simple 把 \n 和真实换行都转成 CRLF；http_post 只转换 \n。
+            head += post ? body.replacingOccurrences(of: "\\n", with: "\r\n")
+                         : body.replacingOccurrences(of: "\n", with: "\r\n")
+            head += "\r\n\r\n"
+        } else if post {
+            head += "User-Agent: \(Self.userAgents.randomElement()!)\r\n"
+            head += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+            head += "Accept-Language: en-US,en;q=0.8\r\nAccept-Encoding: gzip, deflate\r\n"
+            head += "Content-Type: multipart/form-data; boundary=\(Self.boundary())\r\n"
+            head += "DNT: 1\r\nConnection: keep-alive\r\n\r\n"
+        } else {
+            head += "User-Agent: \(Self.userAgents.randomElement()!)\r\n"
+            head += "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n"
+            head += "Accept-Language: en-US,en;q=0.8\r\nAccept-Encoding: gzip, deflate\r\n"
+            head += "DNT: 1\r\nConnection: keep-alive\r\n\r\n"
+        }
+        sentHeader = true
+        var out = Data(head.utf8)
+        out.append(rest)
+        return out
+    }
+
+    func decode(_ data: Data) throws -> Data {
+        guard !receivedHeader else { return data }
+        recvBuffer.append(data)
+        guard let range = recvBuffer.range(of: Self.headerEnd) else { return Data() }
+        receivedHeader = true
+        let out = Data(recvBuffer[range.upperBound...])
+        recvBuffer = Data()
+        return out
+    }
+
+    func takePending() -> Data { Data() }
+
+    private static func percentHex(_ data: Data) -> String {
+        var out = ""
+        out.reserveCapacity(data.count * 3)
+        for byte in data {
+            out += String(format: "%%%02x", byte)
+        }
+        return out
+    }
+
+    private static func boundary() -> String {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        return String((0..<32).map { _ in alphabet.randomElement()! })
+    }
+}
+
+/// random_head。
+///
+/// 首包发一段 4..99 字节随机数 + LE32(0xffffffff - crc32(随机数))，
+/// 使整段（随机数 + CRC）的 crc32 恰为 0xffffffff。服务端回一段随机数，
+/// 客户端丢掉它之后，才把之前暂存的真实数据原样发出去；此后双向都是
+/// 裸字节。作用是让首个数据包看起来像随机噪声。
+final class SSRRandomHeadObfs: SSRObfsClient {
+    private var sentHeader = false
+    private var rawTransSent = false
+    private var rawTransRecv = false
+    private var sendBuffer = Data()
+
+    func encode(_ data: Data) -> Data {
+        if rawTransSent { return data }
+        sendBuffer.append(data)
+        guard !sentHeader else { return Data() }
+        sentHeader = true
+        let count = Int(UInt8.random(in: 0...255)) % 96 + 4
+        let random = Data((0..<count).map { _ in UInt8.random(in: 0...255) })
+        var out = random
+        out.append(SSRWire.le32(0xffff_ffff &- SSRWire.crc32IEEE(random)))
+        return out
+    }
+
+    func decode(_ data: Data) throws -> Data {
+        if rawTransRecv { return data }
+        rawTransRecv = true
+        return Data()            // 服务端的随机头，丢弃
+    }
+
+    func takePending() -> Data {
+        guard rawTransRecv, !rawTransSent else { return Data() }
+        rawTransSent = true
+        let out = sendBuffer
+        sendBuffer = Data()
+        return out
+    }
 }
 
 /// tls1.2_ticket_auth。
