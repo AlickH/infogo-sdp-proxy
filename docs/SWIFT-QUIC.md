@@ -491,6 +491,11 @@ plain / xplus / wechat / wechat+xplus 的 TCP 64B+1MB 与 UDP echo 全部一致�
   通过 `onPeerStream` 按 id 分发；
 - keep-alive：`keep-alive-interval`（毫秒）直接设成 SwiftQUIC 的空闲 PING
   间隔；0 关闭；
+- Brutal：`up`/`down` 成对出现时（`"20 Mbps"` / `"100 Mbps"`，也支持
+  `"12.5 MB/s"`、`"1 Gbps"`，纯数字按 Mbps）映射成 SwiftQUIC 的
+  `.brutal`——`up` → `brutalTXRate`、`down` → `brutalRXRate`；
+  `congestion-controller` 只接受 `newreno` / `brutal`，其它值（bbr/cubic
+  等）由 `supports()` 明确交回 Go，不静默降级；
 - 0-RTT：未实现，`supports()` 对 `zero-rtt: true` 继续回退 Go。
 
 验证（`scripts/run-shadowquic-selftest.sh`、`scripts/run-shadowquic-udp-selftest.sh`）：
@@ -500,7 +505,11 @@ plain / xplus / wechat / wechat+xplus 的 TCP 64B+1MB 与 UDP echo 全部一致�
 - TCP 64KB 与 1MB 回显逐字节一致；
 - UDP 32/1200/8192B 回显逐字节一致，同一连接 TCP 64KB 回归通过；
 - 3 秒空闲窗口内客户端 UDP 数据报：`keep-alive-interval` 关闭时 0 个，
-  500ms 时 7 个（约 6 次 PING + ACK），空闲后回显仍正常。
+  500ms 时 7 个（约 6 次 PING + ACK），空闲后回显仍正常；
+- Brutal：`up=20 Mbps` 时 1MB 上传 `cc=brutal`、`pacing_rate=2500000 B/s`、
+  耗时 0.43s（2.31 MiB/s），同载荷 NewReno 0.06s；UDP 中继上
+  `up=8 Mbps` 的 32×8192B 连续发送 `pacing_rate=1000000 B/s`，中继日志
+  0.274s 转发 276775B（0.964 MiB/s）。
 
 ## 已验证范围
 

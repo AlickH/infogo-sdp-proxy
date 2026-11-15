@@ -820,7 +820,9 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 - **ShadowQuic**：应用层协议很简单（QUIC 双向流首字节 command + SOCKS5
   地址，`0x05` 认证），难点在 JLS（定制 TLS ClientHello 扩展）与指定的
   QUIC 版本。已用 SwiftQUIC + 自写 TLS 1.3 握手（`QUICJLSHandshakeProvider`）
-  原生实现，不再需要 ngtcp2；验证见 `scripts/run-shadowquic-selftest.sh`。
+  原生实现，不再需要 ngtcp2；`up`/`down` 映射到 SwiftQUIC 的 Brutal
+  发送速率（见 `docs/SWIFT-QUIC.md`），验证见
+  `scripts/run-shadowquic-selftest.sh`。
 - **MASQUE**：CONNECT-UDP（RFC 9298）/ CONNECT-IP（RFC 9484）需要
   HTTP/3 + QPACK + capsule。现已用 SwiftQUIC + 自写 HTTP/3 客户端
   （`QUICH3.swift`）原生实现：L4 CONNECT、CONNECT-UDP、CONNECT-IP L3 引擎；
