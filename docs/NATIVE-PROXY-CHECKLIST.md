@@ -47,7 +47,7 @@
 ## 中难度（3–7 天/项）
 
 - [x] ssr：auth_sha1_v4 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（protocol=auth_sha1_v4、aes-256-cfb、plain）64/8192/65536B 回显一致；入库参考服务端 `Tools/SSRServer/ssr_server.py` 与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 覆盖 origin/auth_sha1_v4 × aes-128/192/256-cfb 与 64/1200/8192/65536B（2026-11-15）；提交 4482456
-- [ ] ssr：auth_aes128_md5 / auth_aes128_sha1
+- [x] ssr：auth_aes128_md5 / auth_aes128_sha1 — 验证：原生客户端对**上游 Python SSR 3.4.0 服务端**（aes-256-cfb、plain）两种 protocol 各 64/1200/8192/65536B 回显一致；入库参考服务端与上游 Python SSR 3.4.0 客户端互操作通过；`scripts/run-ssr-auth-selftest.sh` 另覆盖 aes-128/192/256-cfb 与 uid:password 多用户形态（2026-11-15）；提交 04bae73
 - [ ] ssr：tls1.2_ticket_auth
 - [ ] ssr：http_simple / http_post / random_head
 - [ ] vmess：alterId>0
