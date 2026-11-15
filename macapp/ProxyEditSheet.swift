@@ -185,7 +185,7 @@ struct SDPAuthSheet: View {
                         Text("正在获取二维码…").font(.caption)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             } else if hasNode {
                 Form {
                     Section("状态") {
@@ -235,8 +235,7 @@ struct SDPAuthSheet: View {
                 Text(error).foregroundStyle(.red).font(.system(size: 11))
             }
         }
-        .frame(width: hasNode && !isScanning ? 620 : 360,
-               height: hasNode && !isScanning ? 640 : (isScanning ? 420 : 500))
+        .frame(width: 360, height: 420)
         .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
                      onCancel: { dismiss() },
                      onConfirm: { if hasNode { app.relogin() } else { create() } })
