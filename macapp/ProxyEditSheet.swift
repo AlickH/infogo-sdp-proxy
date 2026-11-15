@@ -174,19 +174,16 @@ struct SDPAuthSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             if app.state == "scanning" || app.state == "checking" {
-                if !app.qrURL.isEmpty {
-                    QRContainer(url: app.qrURL, onScanned: {})
-                } else {
-                    ProgressView()
-                }
-                Text(app.state == "checking" ? "认证中…" : "用 SDP App 扫码登录")
-                    .font(.caption)
-                if !app.qrURL.isEmpty {
-                    HStack {
-                        Button("刷新二维码") { app.refreshQR() }
-                        Button("重新登录") { app.relogin() }
+                VStack(spacing: 16) {
+                    if !app.qrURL.isEmpty {
+                        QRContainer(url: app.qrURL, onScanned: {})
+                    } else {
+                        ProgressView()
                     }
+                    Text(app.state == "checking" ? "认证中…" : "用 SDP App 扫码登录")
+                        .font(.caption)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if hasNode {
                 Form {
                     Section("状态") {
@@ -225,14 +222,9 @@ struct SDPAuthSheet: View {
             } else if !app.qrURL.isEmpty {
                 QRContainer(url: app.qrURL, onScanned: {})
                 Text("用 SDP App 扫码登录").font(.caption)
-                HStack {
-                    Button("刷新二维码") { app.refreshQR() }
-                    Button("重新登录") { app.relogin() }
-                }
             } else {
                 ProgressView()
                 Text(app.state).font(.caption)
-                Button("开始扫码") { app.relogin() }
             }
             if !app.loginError.isEmpty {
                 Text(app.loginError).foregroundStyle(.red).font(.system(size: 11))
