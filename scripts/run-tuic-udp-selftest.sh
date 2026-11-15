@@ -1,5 +1,9 @@
 #!/bin/bash
-# TUIC v5 UDP 自检：本地 sing-box TUIC 服务端（native UDP）+ 127.0.0.1 UDP echo。
+# TUIC v5 自检：本地 sing-box TUIC 服务端（native UDP）+ 127.0.0.1 TCP/UDP echo。
+#
+# 两种 QUIC 栈各跑一轮：
+#   swift   —— SwiftQUIC（默认，独立 SNI）
+#   network —— Network.framework 的 QUIC（旧路径，quic-stack=network）
 # 需要 SING_BOX_BIN 指向 sing-box 1.13+（默认 /tmp/sing-box）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -7,6 +11,16 @@ SING_BOX_BIN="${SING_BOX_BIN:-/tmp/sing-box}"
 if [ ! -x "$SING_BOX_BIN" ]; then
     echo "需要 sing-box：SING_BOX_BIN=/path/to/sing-box $0"; exit 2
 fi
+ROOT="$PWD"
+D="$ROOT/build/tuic-selftest"
+FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
+FWDIR="$(dirname "$FW")"
+if [ ! -f "$FW/SDPTransport" ]; then
+    echo "缺少 SDPTransport：$FW" >&2
+    exit 1
+fi
+mkdir -p "$D"
+
 WORK="$(mktemp -d)"
 UUID="$(uuidgen | tr 'A-Z' 'a-z')"
 cleanup() {
@@ -29,11 +43,28 @@ cat > "$WORK/server.json" <<JSON
 }
 JSON
 cat > "$WORK/echo.py" <<'PY'
-import socket
-s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",19999))
+import socket, threading
+def tcp():
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+    s.bind(("127.0.0.1",19999)); s.listen(16)
+    while True:
+        c,_=s.accept()
+        threading.Thread(target=lambda c=c: pump(c),daemon=True).start()
+def pump(c):
+    try:
+        while True:
+            d=c.recv(65536)
+            if not d: break
+            c.sendall(d)
+    finally: c.close()
+def udp():
+    s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("127.0.0.1",19999))
+    while True:
+        d,a=s.recvfrom(65535); s.sendto(d,a)
+threading.Thread(target=tcp,daemon=True).start()
+threading.Thread(target=udp,daemon=True).start()
 print("ready",flush=True)
-while True:
-    d,a=s.recvfrom(65535); s.sendto(d,a)
+threading.Event().wait()
 PY
 python3 "$WORK/echo.py" > "$WORK/echo.log" 2>&1 & ECHO_PID=$!
 "$SING_BOX_BIN" run -c "$WORK/server.json" > "$WORK/sing-box.log" 2>&1 & SB_PID=$!
@@ -41,10 +72,14 @@ for _ in $(seq 1 50); do
     grep -q "started" "$WORK/sing-box.log" 2>/dev/null && break
     sleep 0.1
 done
-mkdir -p build
-# 只编译 TUIC 依赖的文件：Dialer.swift 的注册表会把全部拨号器拉进编译，
-# 那些文件又依赖 App 侧类型（RuleStore/Tunnel），自检不需要它们。
-cat > build/ProbeStub.swift <<'EOF'
+
+# ── 编译探针（SwiftQUIC + 两种 TUIC 栈 + 测试主程序）────────────────────
+echo "==> 编译 TUIC 探针"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
+printf '#import "QUICTLSBridge.h"\n' > "$D/bridge.h"
+cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
     static var types: [String] { get }
@@ -63,11 +98,26 @@ extension ProxyDialer {
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
 EOF
-swiftc -O -swift-version 5 -parse-as-library \
+xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
+    -import-objc-header "$D/bridge.h" \
+    -I ne/Proxy -I ne/Proxy/SwiftQUIC \
     ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
     ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
-    build/ProbeStub.swift ne/Proxy/TUICDialer.swift \
+    "$D/ProbeStub.swift" ne/Proxy/TUICDialer.swift \
+    ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
+    ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
+    ne/Proxy/SwiftQUIC/QUICFrames.swift ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/TUICUDPSelfTest.swift \
-    -framework Network -framework Security \
-    -o build/tuic-udp-selftest
-TUIC_TEST_UUID="$UUID" ./build/tuic-udp-selftest
+    "$D/QUICTLSBridge.o" \
+    -F "$FWDIR" -framework SDPTransport -framework Foundation \
+    -framework Network -framework Security -lc++ \
+    -Xlinker -rpath -Xlinker "$FWDIR" -o "$D/probe"
+
+for stack in swift network; do
+    TUIC_TEST_UUID="$UUID" TUIC_TEST_STACK="$stack" \
+    SDP_SWIFT_QUIC_QLOG="$D/qlog-$stack.jsonl" \
+        "$D/probe"
+done
+echo "PASS TUIC（swift + network）"

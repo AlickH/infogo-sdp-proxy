@@ -99,6 +99,17 @@ struct QUICStats {
     var connectionIDRotations = 0
 }
 
+/// UDP 包连接层的编解码钩子（Hysteria2 的 salamander/gecko）。
+///
+/// QUIC 层只把「已经组好的 UDP 载荷」交给 codec：发送时 encode 返回一个或
+/// 多个线上包（gecko 会把长头包分片），接收时 decode 每次消费一个线上包，
+/// 分片未集齐时返回 nil。codec 的状态（gecko 的 message ID/重组表）只在
+/// 连接内部队列上访问。
+protocol QUICPacketTransform: AnyObject {
+    func encode(_ packet: Data) -> [Data]
+    func decode(_ packet: Data) -> Data?
+}
+
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
 /// 回调也在该队列上执行。
 final class SwiftQUICConnection: @unchecked Sendable {
@@ -136,6 +147,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var enableEarlyData: Bool = true
         /// 握手确认后每隔多少秒自动发起一次 Key Update；0 表示不自动。
         var keyUpdateInterval: Double = 0
+        /// UDP 包连接层编解码（Hysteria2 obfs）。nil 表示直接收发 QUIC 包。
+        var packetTransform: QUICPacketTransform?
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -218,8 +231,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
     // 流
     private var streams: [UInt64: QUICStreamState] = [:]
     private var nextLocalStreamID: UInt64 = 0
+    /// 客户端发起的单向流从 2 开始（id % 4 == 2）。
+    private var nextLocalUniStreamID: UInt64 = 2
     private var peerMaxData: UInt64 = 0
     private var peerMaxStreamsBidi: UInt64 = 0
+    private var peerMaxStreamsUni: UInt64 = 0
     private var localMaxData: UInt64 = 0
     private var receivedDataTotal: UInt64 = 0
     private var localMaxStreamData: UInt64 = 0
@@ -311,11 +327,36 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let id = self.nextLocalStreamID
             self.nextLocalStreamID += 4
             let stream = QUICStreamState(id: id)
-            stream.maxStreamData = self.peerMaxStreamDataForLocalStream()
+            stream.maxStreamData = self.peerMaxStreamDataForLocalStream(unidirectional: false)
             stream.recvLimit = self.localMaxStreamData
             self.streams[id] = stream
             self.qlog?.event("transport:stream_created", ["stream_id": id])
             return SwiftQUICStream(connection: self, state: stream)
+        }
+    }
+
+    /// 打开一条客户端发起的单向流（QUIC id % 4 == 2）。只有发送方向：
+    /// HTTP/3 的 control/QPACK 流与 TUIC 的 Authenticate/Disconnect 用它。
+    func openUnidirectionalStream() -> SwiftQUICStream {
+        syncOnQueue {
+            let id = self.nextLocalUniStreamID
+            self.nextLocalUniStreamID += 4
+            let stream = QUICStreamState(id: id, unidirectional: true)
+            stream.maxStreamData = self.peerMaxStreamDataForLocalStream(unidirectional: true)
+            stream.recvLimit = 0
+            self.streams[id] = stream
+            self.qlog?.event("transport:stream_created", ["stream_id": id,
+                                                          "unidirectional": true])
+            return SwiftQUICStream(connection: self, state: stream)
+        }
+    }
+
+    /// TLS keying material exporter。TUIC v5 的认证 token 用它派生。
+    func exportKeyingMaterial(label: Data, context: Data, length: Int) -> Data? {
+        syncOnQueue { () -> Data? in
+            guard let tls else { return nil }
+            return tls.exportKeyingMaterial(withLabel: label, context: context,
+                                            length: UInt(length))
         }
     }
 
@@ -378,7 +419,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     /// 迁移到新的本地 UDP 路径（新的源端口），用 PATH_CHALLENGE/PATH_RESPONSE
     /// 验证新路径后切换。服务端设置 disable_active_migration 时直接拒绝。
-    func migrateToNewPath(timeout: Double = 5,
+    /// `port` 非空时新路径连到该服务端端口（Hysteria2 端口跳跃）。
+    func migrateToNewPath(port overridePort: UInt16? = nil, timeout: Double = 5,
                           completion: @escaping (Result<Void, Error>) -> Void) {
         onQueue {
             guard self.connectedOnce, let active = self.activePath, active.ready else {
@@ -394,7 +436,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     "服务端设置了 disable_active_migration，拒绝迁移")))
                 return
             }
-            guard let path = self.makePath() else {
+            guard let path = self.makePath(port: overridePort) else {
                 completion(.failure(QUICError.connection("无法创建迁移路径")))
                 return
             }
@@ -415,6 +457,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.qlog?.event("connectivity:path_migration_started", [
                 "new_cid_sequence": sequence.map { Int($0) } ?? -1,
                 "timeout": timeout,
+                "port": Int(overridePort ?? self.port),
             ])
             self.start(path: path, isInitial: false)
             self.scheduleTimer()
@@ -458,10 +501,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         start(path: path, isInitial: true)
     }
 
-    private func makePath() -> QUICPath? {
+    private func makePath(port overridePort: UInt16? = nil) -> QUICPath? {
         let parameters = NWParameters.udp
         parameters.allowLocalEndpointReuse = true
-        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+        guard let endpointPort = NWEndpoint.Port(rawValue: overridePort ?? port) else {
             return nil
         }
         let connection = NWConnection(host: NWEndpoint.Host(host),
@@ -508,7 +551,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             if let data, !data.isEmpty {
                 self.log("udp received \(data.count)")
-                self.receiveDatagram([UInt8](data), from: path)
+                var payload: Data? = data
+                if let codec = self.configuration.packetTransform {
+                    payload = codec.decode(data)
+                }
+                if let payload, !payload.isEmpty {
+                    self.receiveDatagram([UInt8](payload), from: path)
+                }
             }
             if let error {
                 self.log("udp receive error: \(error)")
@@ -526,8 +575,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
             return
         }
         stats.bytesSent += bytes.count
-        path.connection.send(content: Data(bytes),
-                             completion: .contentProcessed { _ in })
+        let packets = configuration.packetTransform?.encode(Data(bytes)) ?? [Data(bytes)]
+        for packet in packets where !packet.isEmpty {
+            path.connection.send(content: packet,
+                                 completion: .contentProcessed { _ in })
+        }
     }
 
     // MARK: - 连接 ID 轮换与路径迁移
@@ -1244,6 +1296,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             if bidirectional {
                 peerMaxStreamsBidi = max(peerMaxStreamsBidi, maximum)
                 stats.peerMaxStreamsBidi = peerMaxStreamsBidi
+            } else {
+                peerMaxStreamsUni = max(peerMaxStreamsUni, maximum)
             }
         case .newConnectionID(let sequence, let retire, let cid, let token):
             handleNewConnectionID(sequence: sequence, retirePriorTo: retire,
@@ -1530,6 +1584,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         peerTransportParameters = parameters
         peerMaxData = parameters.initialMaxData
         peerMaxStreamsBidi = parameters.initialMaxStreamsBidi
+        peerMaxStreamsUni = parameters.initialMaxStreamsUni
         peerMaxDatagramFrameSize = parameters.maxDatagramFrameSize
         stats.sessionResumed = tls.isSessionReused
         stats.earlyDataAccepted = tls.isEarlyDataAccepted
@@ -1547,7 +1602,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         issueLocalConnectionIDs()
         idleDeadline = SwiftQUICConnection.now() + configuration.idleTimeout
         for stream in streams.values {
-            stream.maxStreamData = peerMaxStreamDataForLocalStream()
+            stream.maxStreamData = peerMaxStreamDataForLocalStream(
+                unidirectional: stream.unidirectional)
         }
         qlog?.event("connectivity:handshake_completed", [
             "duration_ms": stats.handshakeDuration * 1000,
@@ -1698,8 +1754,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stream.sendBaseOffset = contiguous
     }
 
-    private func peerMaxStreamDataForLocalStream() -> UInt64 {
-        peerTransportParameters?.initialMaxStreamDataBidiRemote ?? 0
+    private func peerMaxStreamDataForLocalStream(unidirectional: Bool) -> UInt64 {
+        guard let parameters = peerTransportParameters else { return 0 }
+        return unidirectional ? parameters.initialMaxStreamDataUni
+                              : parameters.initialMaxStreamDataBidiRemote
     }
 
     func streamSend(stream: QUICStreamState, data: Data,
@@ -1719,6 +1777,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func streamReceive(stream: QUICStreamState, maximumLength: Int,
                        completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if stream.unidirectional {
+            completion(nil, true, QUICError.connection("单向流没有接收方向"))
+            return
+        }
         if let failure = stream.failure {
             completion(nil, false, failure)
             return
@@ -2728,6 +2790,8 @@ final class QUICStreamState: @unchecked Sendable {
     var maxStreamData: UInt64 = 0
     var sendStopped = false
     var cancelled = false
+    /// 客户端发起的单向流：没有接收方向，receive 直接报错。
+    let unidirectional: Bool
 
     var receiveBuffer = QUICReceiveBuffer()
     var recvLimit: UInt64 = 0
@@ -2736,7 +2800,8 @@ final class QUICStreamState: @unchecked Sendable {
     var failure: Error?
     var onFailure: ((Error) -> Void)?
 
-    init(id: UInt64) {
+    init(id: UInt64, unidirectional: Bool = false) {
         self.id = id
+        self.unidirectional = unidirectional
     }
 }

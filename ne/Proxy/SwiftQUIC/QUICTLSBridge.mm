@@ -587,6 +587,21 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     return YES;
 }
 
+- (NSData *)exportKeyingMaterialWithLabel:(NSData *)label
+                                  context:(NSData *)context
+                                   length:(NSUInteger)length {
+    if (length == 0 || !self.isHandshakeComplete) { return nil; }
+    NSMutableData *out = [NSMutableData dataWithLength:length];
+    int usedContext = (context.length > 0) ? 1 : 0;
+    int ok = SSL_export_keying_material(
+        _ssl, (uint8_t *)out.mutableBytes, (size_t)length,
+        (const char *)label.bytes, (size_t)label.length,
+        context.length > 0 ? (const uint8_t *)context.bytes : NULL,
+        (size_t)context.length, usedContext);
+    if (ok != 1) { return nil; }
+    return out;
+}
+
 - (NSData *)sessionBlob { return _sessionBlob; }
 - (BOOL)isSessionReused { return SSL_session_reused(_ssl) == 1; }
 - (BOOL)isEarlyDataCapableSession { return _earlyDataCapableSession; }

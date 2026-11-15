@@ -107,6 +107,12 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
 /// 0-RTT 被服务端拒绝后重置 TLS 状态，让握手继续完成。
 - (BOOL)resetEarlyDataReject:(NSError **)error;
 
+/// TLS keying material exporter（RFC 5705 / TLS 1.3）。TUIC v5 用它把
+/// UUID 作为 label、口令作为 context 派生 32 字节 token。握手完成前返回 nil。
+- (nullable NSData *)exportKeyingMaterialWithLabel:(NSData *)label
+                                           context:(NSData *)context
+                                            length:(NSUInteger)length;
+
 @property (nonatomic, readonly, getter=isHandshakeComplete) BOOL handshakeComplete;
 @property (nonatomic, readonly) NSData *peerTransportParams;
 @property (nonatomic, readonly) NSString *negotiatedALPN;

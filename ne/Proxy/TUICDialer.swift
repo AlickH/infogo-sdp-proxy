@@ -12,10 +12,15 @@ import Security
 ///       token = TLS Keying Material Exporter(label=uuid 原始 16 字节,
 ///               context=原始口令, 32 字节)
 ///     每条 TCP：[0x05][0x01][地址] 之后就是裸 TCP 数据（双向流）
+///     UDP：QUIC DATAGRAM，Packet 帧带 assoc/pkt/frag 头（见 sendUDP）
 ///     地址：0x00 域名（长度前缀）/ 0x01 IPv4 / 0x02 IPv6 + 端口 u16 BE
 ///
-/// 只做 TCP：本仓库的原生转发层没有 UDP，TUIC 的 Packet / datagram 路径由
-/// mihomo 继续承担。一个 QUIC 连接被同一节点的所有连接复用。
+/// 默认走 SwiftQUIC（`ne/Proxy/SwiftQUIC`）：TLS 握手交给 BoringSSL，
+/// SNI 可以独立于 server 配置，认证 token 用 BoringSSL 的 exporter。
+/// 配置 `quic-stack=network` 时退回 Network.framework 的 QUIC（旧实现，
+/// 用于对比与回退），它无法单独设置 SNI。
+///
+/// 一个 QUIC 连接被同一节点的所有连接复用。
 final class TUICDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["tuic"] }
 
@@ -24,7 +29,7 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
     private let port: UInt16
     private let password: String
     private let config: [String: String]
-    private let core: TUICCore?
+    private let core: (any TUICCoreHandle)?
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -38,26 +43,37 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         self.port = port
         self.password = password
 
+        var error: String?
+        var created: (any TUICCoreHandle)?
         if server.isEmpty || port == 0 {
-            configError = "tuic 需要 server 与 port"
-            core = nil
+            error = "tuic 需要 server 与 port"
         } else if password.isEmpty {
-            configError = "tuic 需要 password"
-            core = nil
+            error = "tuic 需要 password"
         } else if let uuid = TUICAddress.parseUUID(config["uuid"] ?? "") {
             let alpn = (config["alpn"] ?? "h3")
                 .split(separator: ",")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
-            core = TUICCore(host: server, port: port, uuid: uuid,
-                            password: password,
-                            alpn: alpn.isEmpty ? ["h3"] : alpn,
-                            skipVerify: config.bool("skip-cert-verify"))
-            configError = nil
+            let alpnList = alpn.isEmpty ? ["h3"] : alpn
+            let skipVerify = config.bool("skip-cert-verify")
+            let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
+            let stack = (config["quic-stack"] ?? "swift").lowercased()
+            if stack == "network" {
+                created = TUICNetworkCore(host: server, port: port, uuid: uuid,
+                                          password: password, alpn: alpnList,
+                                          skipVerify: skipVerify)
+            } else if stack == "swift" {
+                created = TUICSwiftCore(host: server, port: port, sni: sni, uuid: uuid,
+                                        password: password, alpn: alpnList,
+                                        skipVerify: skipVerify)
+            } else {
+                error = "tuic 不支持的 quic-stack=\(stack)"
+            }
         } else {
-            configError = "tuic 需要合法的 uuid"
-            core = nil
+            error = "tuic 需要合法的 uuid"
         }
+        self.core = created
+        self.configError = error
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -73,9 +89,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         }
         Task {
             do {
-                let stream = try await core.openTCP(address: address)
-                let wrapped = QUICProxyStream(stream: stream, queue: queue)
-                queue.async { completion(.success(wrapped)) }
+                let stream = try await core.openTCP(address: address, queue: queue)
+                queue.async { completion(.success(stream)) }
             } catch {
                 queue.async {
                     completion(.failure(DialerError.transport("tuic: \(error)")))
@@ -100,16 +115,376 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
               TUICAddress.parseUUID(config["uuid"] ?? "") != nil else {
             return false
         }
-        // 新 API 的 SNI 固定取 endpoint host，不能单独指定 SNI；IP + SNI 这类
-        // 节点（CDN 靠 SNI 选证书）继续走 Go，避免握手失败
-        let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
-        if !sni.isEmpty, sni != server { return false }
+        // SNI 由 SwiftQUIC 的 Configuration.serverName 单独设置（IP + SNI 的
+        // CDN 节点也能走原生）；只有 clock-stack=network 的旧实现不支持。
+        let stack = (config["quic-stack"] ?? "swift").lowercased()
+        guard stack == "swift" || stack == "network" else { return false }
+        if stack == "network" {
+            let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
+            if !sni.isEmpty, sni != server { return false }
+        }
         return true
     }
 }
 
+/// 两种 QUIC 栈共用的会话/流接口。
+protocol TUICCoreHandle: TUICUDPBackend {
+    /// 打开一条 TCP 流并把 TUIC Connect 帧写出去。返回的 stream 回调在
+    /// 传入的 queue 上执行。
+    func openTCP(address: Data, queue: DispatchQueue) async throws -> ProxyStream
+    func openUDPFlow() async throws -> TUICUDPFlow
+}
+
+/// UDP 会话的发送/关闭后端（SwiftQUIC 与 Network.framework 共用）。
+protocol TUICUDPBackend: AnyObject, Sendable {
+    func sendUDP(_ payload: Data, host: String, port: UInt16,
+                 assocID: UInt16) async throws
+    func closeUDPFlow(assocID: UInt16) async
+}
+
+// MARK: - SwiftQUIC 实现
+
 /// 一个节点上的 QUIC 连接：认证一次，之后所有 TCP 连接共用。
-actor TUICCore {
+actor TUICSwiftCore: TUICCoreHandle {
+    private let host: String
+    private let port: UInt16
+    private let serverName: String?
+    private let uuid: Data
+    private let password: Data
+    private let alpn: [String]
+    private let skipVerify: Bool
+    private var connection: SwiftQUICConnection?
+    private var authenticated = false
+    /// 并发 connect 只允许一个在建立连接，其他人等它的结果
+    private var creating: Task<SwiftQUICConnection, Error>?
+    private var heartbeat: Task<Void, Never>?
+    private var datagrams: SwiftQUICDatagramTransport?
+    private var datagramTask: Task<Void, Never>?
+    private var usableDatagram = 1100
+    private var udpFlows: [UInt16: TUICUDPFlow] = [:]
+    private var defrag: [UInt32: (total: UInt8, parts: [UInt8: Data])] = [:]
+    private var nextAssoc: UInt16 = 1
+
+    init(host: String, port: UInt16, sni: String, uuid: Data, password: String,
+         alpn: [String], skipVerify: Bool) {
+        self.host = host
+        self.port = port
+        self.serverName = TUICSwiftCore.serverName(server: host, sni: sni)
+        self.uuid = uuid
+        self.password = Data(password.utf8)
+        self.alpn = alpn
+        self.skipVerify = skipVerify
+    }
+
+    /// TUIC 的 SNI 独立于 server：显式 sni 优先；没配时域名用 server、
+    /// IP 字面量不发 SNI（与 TLS 惯例一致）。
+    private static func serverName(server: String, sni: String) -> String? {
+        if !sni.isEmpty { return sni }
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if inet_pton(AF_INET, server, &v4) == 1 { return nil }
+        if inet_pton(AF_INET6, server, &v6) == 1 { return nil }
+        return server
+    }
+
+    func openTCP(address: Data, queue: DispatchQueue) async throws -> ProxyStream {
+        do {
+            return try await openTCPOnce(address: address, queue: queue)
+        } catch {
+            // 连接可能已经断了（服务端空闲超时等）：丢掉重来一次
+            connection?.close()
+            connection = nil
+            authenticated = false
+            return try await openTCPOnce(address: address, queue: queue)
+        }
+    }
+
+    private func openTCPOnce(address: Data,
+                             queue: DispatchQueue) async throws -> ProxyStream {
+        let conn = try await ensure()
+        let stream = conn.openStream()
+        let wrapped = TUICProxyStream(stream: stream, queue: queue)
+        var header = Data([0x05, 0x01])
+        header.append(address)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            stream.send(header) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+        return wrapped
+    }
+
+    // MARK: - UDP（Packet over QUIC datagram）
+
+    func openUDPFlow() async throws -> TUICUDPFlow {
+        _ = try await ensure()
+        var assoc = nextAssoc
+        while udpFlows[assoc] != nil {
+            assoc = assoc &+ 1
+            if assoc == 0 { assoc = 1 }
+        }
+        nextAssoc = assoc &+ 1
+        if nextAssoc == 0 { nextAssoc = 1 }
+        let flow = TUICUDPFlow(backend: self, assocID: assoc)
+        udpFlows[assoc] = flow
+        return flow
+    }
+
+    func sendUDP(_ payload: Data, host: String, port: UInt16,
+                 assocID: UInt16) async throws {
+        guard let datagrams else {
+            throw DialerError.transport("tuic datagram 未就绪")
+        }
+        guard let address = TUICAddress.encode(host: host, port: port) else {
+            throw DialerError.badConfig("tuic UDP 目标地址无效")
+        }
+        let headerSize = 10 + address.count
+        guard usableDatagram > headerSize + 1 else {
+            throw DialerError.transport("tuic datagram 太小")
+        }
+        let maxPayload = usableDatagram - headerSize
+        let total = max(1, (payload.count + maxPayload - 1) / maxPayload)
+        guard total <= 255 else {
+            throw DialerError.transport("tuic UDP 载荷过大")
+        }
+        let pktID = UInt16.random(in: .min ... .max)
+        for i in 0..<total {
+            let start = i * maxPayload
+            let end = min(payload.count, start + maxPayload)
+            let chunk = payload.subdata(in: start..<end)
+            var packet = Data([0x05, 0x02])
+            packet.append(contentsOf: [UInt8(assocID >> 8), UInt8(assocID & 0xff)])
+            packet.append(contentsOf: [UInt8(pktID >> 8), UInt8(pktID & 0xff)])
+            packet.append(UInt8(total))
+            packet.append(UInt8(i))
+            packet.append(contentsOf: [UInt8(chunk.count >> 8), UInt8(chunk.count & 0xff)])
+            packet.append(address)
+            packet.append(chunk)
+            guard packet.count <= usableDatagram else {
+                throw DialerError.transport("tuic UDP 分片过大")
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                datagrams.send(packet) { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume() }
+                }
+            }
+        }
+    }
+
+    func closeUDPFlow(assocID: UInt16) async {
+        udpFlows.removeValue(forKey: assocID)
+        defrag = defrag.filter { ($0.key >> 16) != UInt32(assocID) }
+        do {
+            let conn = try await ensure()
+            let stream = conn.openUnidirectionalStream()
+            stream.send(Data([0x05, 0x03, UInt8(assocID >> 8), UInt8(assocID & 0xff)]),
+                        completion: { _ in })
+            stream.finishSend()
+        } catch {}
+    }
+
+    private func handleDatagram(_ data: Data) {
+        if data == Data([0x05, 0x04]) { return }
+        guard data.count >= 2, data[0] == 0x05, data[1] == 0x02 else { return }
+        var offset = 2
+        guard let assoc = readU16(data, &offset),
+              let pkt = readU16(data, &offset),
+              let total = readU8(data, &offset),
+              let frag = readU8(data, &offset),
+              let size = readU16(data, &offset),
+              let (host, port) = TUICAddress.decode(data, offset: &offset),
+              offset + Int(size) <= data.count else { return }
+        let payload = data.subdata(in: offset..<offset + Int(size))
+        let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        if total <= 1 {
+            deliverUDP(assoc, payload, address)
+            return
+        }
+        let key = UInt32(assoc) << 16 | UInt32(pkt)
+        var entry = defrag[key] ?? (total, [:])
+        entry.parts[frag] = payload
+        if entry.parts.count >= Int(total) {
+            var joined = Data()
+            for i in 0..<total {
+                guard let part = entry.parts[i] else { return }
+                joined.append(part)
+            }
+            defrag.removeValue(forKey: key)
+            deliverUDP(assoc, joined, address)
+        } else {
+            defrag[key] = entry
+        }
+    }
+
+    private func deliverUDP(_ assoc: UInt16, _ payload: Data, _ address: String) {
+        udpFlows[assoc]?.deliver(payload, address: address)
+    }
+
+    private func readU8(_ data: Data, _ offset: inout Int) -> UInt8? {
+        guard offset < data.count else { return nil }
+        defer { offset += 1 }
+        return data[offset]
+    }
+
+    private func readU16(_ data: Data, _ offset: inout Int) -> UInt16? {
+        guard offset + 2 <= data.count else { return nil }
+        defer { offset += 2 }
+        return UInt16(data[offset]) << 8 | UInt16(data[offset + 1])
+    }
+
+    private func ensure() async throws -> SwiftQUICConnection {
+        if let connection, authenticated { return connection }
+        if let creating { return try await creating.value }
+        let task = Task { try await self.createConnection() }
+        creating = task
+        do {
+            let conn = try await task.value
+            connection = conn
+            authenticated = true
+            creating = nil
+            return conn
+        } catch {
+            creating = nil
+            throw error
+        }
+    }
+
+    private func createConnection() async throws -> SwiftQUICConnection {
+        var config = SwiftQUICConnection.Configuration(alpn: alpn)
+        config.serverName = serverName
+        config.insecure = skipVerify
+        config.initialMaxData = 64 * 1024 * 1024
+        config.initialMaxStreamData = 16 * 1024 * 1024
+        config.idleTimeout = 60
+        if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
+           !qlog.isEmpty {
+            config.qlogPath = qlog
+        }
+        let conn = SwiftQUICConnection(host: host, port: port, configuration: config)
+        try await withCheckedThrowingContinuation { continuation in
+            let box = TUICReadyBox(continuation)
+            conn.start { result in box.finish(result) }
+        }
+        guard let token = conn.exportKeyingMaterial(label: uuid, context: password,
+                                                    length: 32), token.count == 32 else {
+            conn.close()
+            throw DialerError.transport("tuic TLS exporter 失败")
+        }
+        let auth = conn.openUnidirectionalStream()
+        var command = Data([0x05, 0x00])
+        command.append(uuid)
+        command.append(token)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            auth.send(command) { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+        auth.finishSend()
+        let datagrams = conn.openDatagramTransport()
+        let limit = datagrams.maxDatagramSize
+        guard limit > 0 else {
+            conn.close()
+            throw DialerError.transport("tuic 服务端未启用 QUIC datagram")
+        }
+        self.datagrams = datagrams
+        usableDatagram = limit
+        datagramTask?.cancel()
+        datagramTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let message = try await withCheckedThrowingContinuation {
+                        (continuation: CheckedContinuation<Data, Error>) in
+                        datagrams.receive { data, error in
+                            if let error { continuation.resume(throwing: error) }
+                            else if let data { continuation.resume(returning: data) }
+                            else { continuation.resume(throwing: DialerError.transport(
+                                "tuic datagram 空消息")) }
+                        }
+                    }
+                    guard let self else { return }
+                    await self.handleDatagram(message)
+                } catch {
+                    return
+                }
+            }
+        }
+        heartbeat?.cancel()
+        heartbeat = Task {
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    datagrams.send(Data([0x05, 0x04])) { _ in continuation.resume() }
+                }
+            }
+        }
+        return conn
+    }
+
+    private final class TUICReadyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        init(_ continuation: CheckedContinuation<Void, Error>) {
+            self.continuation = continuation
+        }
+        func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            let continuation = self.continuation
+            self.continuation = nil
+            lock.unlock()
+            continuation?.resume(with: result)
+        }
+    }
+}
+
+/// 把 SwiftQUICStream 适配成 ProxyStream，并把回调切回引擎队列。
+final class TUICProxyStream: ProxyStream, @unchecked Sendable {
+    private let stream: SwiftQUICStream
+    private let queue: DispatchQueue
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            guard onFailure != nil else { return }
+            stream.onFailure = { [weak self] error in
+                guard let self else { return }
+                self.queue.async { self.onFailure?(error) }
+            }
+        }
+    }
+
+    init(stream: SwiftQUICStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.send(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receive(maximumLength: maximumLength) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
+// MARK: - Network.framework 实现（quic-stack=network，保留旧路径）
+
+/// 一个节点上的 QUIC 连接：认证一次，之后所有 TCP 连接共用。
+actor TUICNetworkCore: TUICCoreHandle {
     private let host: String
     private let port: UInt16
     private let uuid: Data
@@ -118,7 +493,6 @@ actor TUICCore {
     private let skipVerify: Bool
     private var connection: NetworkConnection<QUIC>?
     private var authenticated = false
-    /// 并发 connect 只允许一个在建立连接，其他人等它的结果
     private var creating: Task<NetworkConnection<QUIC>, Error>?
     private var heartbeat: Task<Void, Never>?
     private var datagrams: QUIC.Datagrams<QUICDatagram>?
@@ -138,27 +512,25 @@ actor TUICCore {
         self.skipVerify = skipVerify
     }
 
-    func openTCP(address: Data) async throws -> QUIC.Stream<QUICStream> {
+    func openTCP(address: Data, queue: DispatchQueue) async throws -> ProxyStream {
         do {
-            return try await openTCPOnce(address: address)
+            return try await openTCPOnce(address: address, queue: queue)
         } catch {
-            // 连接可能已经断了（服务端空闲超时等）：丢掉重来一次
             connection = nil
             authenticated = false
-            return try await openTCPOnce(address: address)
+            return try await openTCPOnce(address: address, queue: queue)
         }
     }
 
-    private func openTCPOnce(address: Data) async throws -> QUIC.Stream<QUICStream> {
+    private func openTCPOnce(address: Data,
+                             queue: DispatchQueue) async throws -> ProxyStream {
         let conn = try await ensure()
         let stream = try await conn.openStream(directionality: .bidirectional)
         var header = Data([0x05, 0x01])
         header.append(address)
         try await stream.send(header)
-        return stream
+        return QUICProxyStream(stream: stream, queue: queue)
     }
-
-    // MARK: - UDP（Packet over QUIC datagram）
 
     func openUDPFlow() async throws -> TUICUDPFlow {
         _ = try await ensure()
@@ -169,7 +541,7 @@ actor TUICCore {
         }
         nextAssoc = assoc &+ 1
         if nextAssoc == 0 { nextAssoc = 1 }
-        let flow = TUICUDPFlow(core: self, assocID: assoc)
+        let flow = TUICUDPFlow(backend: self, assocID: assoc)
         udpFlows[assoc] = flow
         return flow
     }
@@ -290,8 +662,6 @@ actor TUICCore {
     }
 
     private func createConnection() async throws -> NetworkConnection<QUIC> {
-        // 必须开 datagram：TUIC 的心跳走 QUIC datagram，服务端发心跳失败会直接
-        // 关掉整条连接（实测 200MB 下载在 80MB 左右断在 "datagram support disabled"）
         var options = QUIC(alpn: alpn)
             .maxDatagramFrameSize(1200)
             .initialMaxData(64 * 1024 * 1024)
@@ -376,13 +746,13 @@ actor TUICCore {
 /// 一条 UDP 会话（assoc ID）的客户端状态：发送走 core，接收由 datagram loop 投递。
 final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
     let assocID: UInt16
-    private weak var core: TUICCore?
+    private weak var backend: (any TUICUDPBackend)?
     private let lock = NSCondition()
     private var queue: [(payload: Data, address: String)] = []
     private var closed = false
 
-    init(core: TUICCore, assocID: UInt16) {
-        self.core = core
+    init(backend: any TUICUDPBackend, assocID: UInt16) {
+        self.backend = backend
         self.assocID = assocID
     }
 
@@ -391,12 +761,13 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
         let isClosed = closed
         lock.unlock()
         if isClosed { return DialerError.transport("tuic UDP 已关闭") }
-        guard let core else { return DialerError.transport("tuic UDP 已释放") }
+        guard let backend else { return DialerError.transport("tuic UDP 已释放") }
         let box = ErrorBox()
         let sem = DispatchSemaphore(value: 0)
         Task {
             do {
-                try await core.sendUDP(payload, host: host, port: port, assocID: assocID)
+                try await backend.sendUDP(payload, host: host, port: port,
+                                          assocID: assocID)
             } catch {
                 box.set(error)
             }
@@ -420,8 +791,8 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
         closed = true
         lock.broadcast()
         lock.unlock()
-        let core = self.core
-        Task { await core?.closeUDPFlow(assocID: assocID) }
+        let backend = self.backend
+        Task { await backend?.closeUDPFlow(assocID: assocID) }
     }
 
     func deliver(_ payload: Data, address: String) {
@@ -441,14 +812,14 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
 
 /// 懒建立 TUIC UDP 会话；引擎可能在创建 transport 后立刻 send。
 final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
-    private let core: TUICCore
+    private let core: any TUICCoreHandle
     private let lock = NSCondition()
     private var flow: TUICUDPFlow?
     private var failure: Error?
     private var opening = false
     private var closed = false
 
-    init(core: TUICCore) { self.core = core }
+    init(core: any TUICCoreHandle) { self.core = core }
 
     private func ensureFlow() -> TUICUDPFlow? {
         lock.lock()
