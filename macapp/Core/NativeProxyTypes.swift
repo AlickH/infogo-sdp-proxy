@@ -60,7 +60,7 @@ enum NativeProxyTypes {
     /// 它们仍出现在菜单里，但 catalogMismatch 不能把它们当成「仅菜单」。
     static let goNative: Set<String> = [
         "hysteria2", "snell",
-        "zerotier", "easytier",
+        "wireguard", "tailscale", "zerotier", "easytier",
     ]
 
     static func entry(for type: String) -> Entry? {

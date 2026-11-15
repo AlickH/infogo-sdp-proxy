@@ -106,7 +106,6 @@ final class DialerRegistry: @unchecked Sendable {
         VLESSDialer.self,
         VMessDialer.self,
         SDPDialer.self,
-        GoProxyDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
