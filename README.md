@@ -355,7 +355,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Proxy/VLESSProtocol.swift` | VLESS 请求头/响应头、addons（flow）编码、`VLESSStream` |
 | `ne/Proxy/VLESSMux.swift` | VLESS 的 mux.cool：帧编解码、逻辑流会话池（并发上限 / 空闲超时 / 失败重连）、XUDP UDP 关联 |
 | `ne/Proxy/SnellCrypto.swift`、`ne/Proxy/SnellDialer.swift` | Snell 原生 Swift：v1-v5 plain / v6 unshaped；BLAKE2b + Argon2id、ChaCha20-Poly1305 / AES-128-GCM、v4/v5 帧与 padding |
-| `ne/Proxy/HysteriaQUICC.{h,mm}`、`Hysteria2Dialer.swift`、`Hysteria1Dialer.swift` | Hysteria2 / Hysteria v1 原生客户端：ngtcp2 QUIC + BoringSSL TLS1.3，HY2 用 nghttp3 做 HTTP/3 认证；TCP/UDP（DATAGRAM）、Salamander/Gecko、端口跳跃；v1 控制流/TCP/UDP。不链接 `apernet/hysteria` |
+| `ne/Proxy/Hysteria2SwiftClient.swift`、`Hysteria1SwiftClient.swift`、`HysteriaQUICC.{h,mm}` | Hysteria2 / Hysteria v1 原生客户端：SwiftQUIC + BoringSSL TLS1.3；HY2 用 Swift 最小 HTTP/3 认证；TCP/UDP（DATAGRAM）、Brutal、Salamander/Gecko、端口跳跃；v1 控制流/TCP/UDP、XPlus/wechat、换 socket 式端口跳跃。`HysteriaQUICC.{h,mm}` 只剩包连接层 obfs codec；不链接 `apernet/hysteria` |
 | `ne/Merged/UDPFlow.swift`、`ne/Proxy/Hysteria2Dialer.swift` | UDP 5-tuple 会话：发送/响应回注、IPv4/UDP 校验和、60s 空闲清理；transport 直接包原生 `Hysteria2UDPSession` |
 | `Tools/UDPFlowSelfTest.swift`、`scripts/run-hy2-udp-flow-selftest.sh` | HY2 UDP flow 纯 Swift 自检（mock transport，9 项） |
 | `Tools/HysteriaNativeSelfTest.swift`、`Tools/SnellNativeSelfTest.swift` | 原生拨号器端到端探针：真实 hysteria2/v1、snell 服务端；TCP/UDP + 1MB 回显（脚本见 `scripts/run-*-native-selftest.sh`） |

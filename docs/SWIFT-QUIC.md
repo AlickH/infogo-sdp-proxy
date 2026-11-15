@@ -2,17 +2,20 @@
 
 用 **BoringSSL 做 TLS 1.3 握手与加密原语 + Swift 自己实现 QUIC v1 传输层**，
 替代 ngtcp2。阶段 1 完成 1-RTT 握手 + 双向流；阶段 2 完成 DATAGRAM →
-拥塞控制（Brutal）→ 0-RTT → Key Update → 连接迁移。阶段 3 把 TUIC v5 与
-Hysteria2 切到本栈（默认），旧实现保留为按配置回退：
+拥塞控制（Brutal）→ 0-RTT → Key Update → 连接迁移。阶段 3 把 TUIC v5、
+Hysteria2、Hysteria v1 与 ShadowQuic 切到本栈：
 
 - TUIC：`quic-stack=swift`（默认）/ `network`（Network.framework 的 QUIC）；
-- Hysteria2：`quic-stack=swift`（默认）/ `ngtcp2`。
+- Hysteria2 / Hysteria v1：只使用 SwiftQUIC；`HysteriaQUICC.mm` 只剩包连接层
+  obfs，ngtcp2 路径已删除；
+- ShadowQuic：QUIC 传输 + 自写 JLS。
 
 ShadowQuic 也已切到本栈：QUIC 传输用 SwiftQUICConnection，JLS 用自写的
 TLS 1.3 握手提供者（`QUICJLSHandshakeProvider`），不再有 ngtcp2 调用。
 MASQUE 同样已切到本栈，并补齐了 HTTP/3 客户端（`QUICH3.swift`）与
 `network: h2` 的 HTTP/2 客户端（`HTTP2Client.swift`），MASQUE 相关代码里
-不再有 ngtcp2 / nghttp3 / nghttp2 调用。Hysteria v1 仍走 ngtcp2。
+不再有 ngtcp2 / nghttp3 / nghttp2 调用。Hysteria2 与 Hysteria v1 也都已
+切到本栈，`ne/Proxy` 里 `ngtcp2_` 引用清零。
 
 ## 目录
 
@@ -442,12 +445,39 @@ aioquic 服务端（host=127.0.0.1、serverName=localhost）在服务端日志�
   2.38 MiB/s；`recovery:metrics_updated` 的 `pacing_rate=2500000 B/s`
   （2.38 MiB/s）、`cc=brutal`；1MB 上传 0.43–0.44s（SENDRATE 2.26–2.30 MiB/s，偏差来自握手后首包与最后的 ACK）；
 - 同配置不配 `up`（NewReno）：qlog 实际发送 7.76–8.62 MiB/s、1MB 0.18s；
-- 旧 ngtcp2 路径（`quic-stack=ngtcp2`，BBR）1MB 0.08s，回归通过；
 - 服务端日志 `client connected ... "tx": 12500000` 对应客户端声明
   `down=100 Mbps` 的服务端下行 Brutal 速率。
 
 Hysteria2 的 1MB 上传稳定在 20 Mbps 附近，是因为 Brutal 按配置速率
 pacing；同样的本机回环用 NewReno 可以到 8.6 MiB/s，说明瓶颈不是协议层。
+
+### Hysteria v1
+
+`Hysteria1SwiftClient` 把 v1 的整个连接层搬到 SwiftQUIC，`HysteriaQUICC.mm`
+只保留 XPlus/wechat 的包连接层 codec：
+
+- 控制流：客户端第一条双向流写 `u8 version=3 | u64 sendBPS | u64 recvBPS |
+  u16 authLen | auth`，读 `u8 ok | u64 sendBPS | u64 recvBPS | u16 msgLen |
+  msg`；ok=0 是认证失败，控制超时 10s；
+- TCP：每条连接一条双向流，写 `u8 UDP=0 | u16 hostLen | host | u16 port`，
+  读 serverResponse 后透传裸字节；`fast-open` 时请求写完就返回，首个
+  receive 再消费 serverResponse；
+- UDP：开双向流写 `u8 UDP=1` 拿 sessionID，载荷走 DATAGRAM 的 udpMessage
+  （sessionID/host/port/msgID/fragID/fragCount/dataLen/数据），超过 1200
+  字节按 msgID 分片；
+- 混淆：`Configuration.packetTransform` 复用 `HysteriaQUICC.mm` 的
+  `HQObfsCodec`（xplus / wechat，wechat+obfs 是头之后再做 XPlus）；
+- 端口跳跃：官方 v1 服务端（apernet/quic-go fork）声明
+  `disable_active_migration`，不能走 PATH_CHALLENGE。SwiftQUIC 新增
+  `switchUDPPath(port:keepPreviousFor:)`：同一连接、同一 packet number
+  空间，只换发送用的 `NWConnection`；旧路径保留一个跳跃周期继续读迟到包；
+- 速率：`up`/`down` 写进 clientHello，发送侧用 SwiftQUIC 的 Brutal
+  （`brutalTXRate = up × 8`），服务端在 serverHello 里回的上限会记日志。
+
+验证：本机官方 hysteria v1.3.5 服务端，`scripts/run-hysteria-native-selftest.sh`：
+plain / xplus / wechat / wechat+xplus 的 TCP 64B+1MB 与 UDP echo 全部一致；
+端口跳跃 8s 一跳、等 10s 后在同一 QUIC 连接上再拨 1MB 一致，服务端日志
+可见源端口从旧 socket 换到新 socket；faketcp 配置明确报错。
 
 ### ShadowQuic
 
@@ -640,9 +670,9 @@ h2 双流 CONNECT-UDP 32/1200/8192B、负向 pin 与未开扩展 CONNECT。
 
 ## 后续切换建议
 
-1. Hysteria v1 是最后一个仍依赖 ngtcp2 的拨号器，可复用
-   `QUICHandshakeProvider` + Swift 的 HTTP/3（Hysteria v1 认证是 h1 变体，
-   需要单独实现）；
+1. （已完成）Hysteria v1 已迁到 SwiftQUIC：控制流/TCP/UDP、XPlus/wechat
+   与端口跳跃都在 Swift 侧，`HysteriaQUICC.mm` 只剩包连接层 obfs；
 2. 评估 stateless reset、preferred address、NEW_TOKEN；
-3. MASQUE 的 h3/h2 已脱离 ngtcp2/nghttp3/nghttp2，`Vendor/SDPTransport`
-   里的这三个库目前只剩 Hysteria v1 使用，迁移后可整体移除。
+3. MASQUE 的 h3/h2 与 Hysteria2 / Hysteria v1 都已脱离 ngtcp2/nghttp3；
+   `Vendor/SDPTransport` 目前只为 BoringSSL 链接保留这些静态库，后续可
+   整体移除。

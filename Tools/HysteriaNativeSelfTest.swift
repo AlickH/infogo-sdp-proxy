@@ -7,7 +7,7 @@ import CryptoKit
 ///   HY_KIND=hy2|hy1
 ///   HY_SERVER HY_PORT HY_AUTH HY_SNI HY_INSECURE
 ///   HY_OBFS HY_OBFS_PASSWORD HY_PORTS HY_HOP HY_HOLD
-///   HY1_UP HY1_DOWN HY1_ALPN HY1_PROTOCOL HY_EXPECT_ERROR
+///   HY1_UP HY1_DOWN HY1_ALPN HY1_PROTOCOL HY1_FAST_OPEN HY_EXPECT_ERROR
 ///
 /// hy1 里 HY_OBFS 是 v1 的 obfs 密码（XPlus），HY1_PROTOCOL 是
 /// udp/wechat/wechat-video。HY_EXPECT_ERROR 非空时只断言拨号失败且错误
@@ -97,8 +97,6 @@ struct HysteriaNativeSelfTest {
             let up = selftestEnv("HY_UP")
             if !down.isEmpty { config["down"] = down }
             if !up.isEmpty { config["up"] = up }
-            let stack = selftestEnv("HY_QUIC_STACK")
-            if !stack.isEmpty { config["quic-stack"] = stack }
             dialer = Hysteria2Dialer(name: "selftest", config: config)
         } else {
             config["auth-str"] = auth
@@ -108,6 +106,7 @@ struct HysteriaNativeSelfTest {
             if !alpn.isEmpty { config["alpn"] = alpn }
             let protocolName = selftestEnv("HY1_PROTOCOL")
             if !protocolName.isEmpty { config["protocol"] = protocolName }
+            if selftestEnv("HY1_FAST_OPEN") == "1" { config["fast-open"] = "true" }
             if !obfs.isEmpty { config["obfs"] = obfs }
             if !ports.isEmpty {
                 config["ports"] = ports

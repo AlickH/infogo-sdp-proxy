@@ -96,7 +96,7 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
     private static let minimumPacingDelay = 0.001
     private static let maximumBurstPackets = 10
 
-    private let bytesPerSecond: Double
+    private var bytesPerSecond: Double
     private let maximumSegmentSize = 1200
     private var smoothedRTT = 0.1
     private var currentAckRate = 1.0
@@ -117,6 +117,11 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
 
     var pacingRate: Double { bytesPerSecond / currentAckRate }
     var ackRate: Double { currentAckRate }
+
+    /// Hysteria v1 控制流协商后调整固定发送速率。只在连接队列上调用。
+    func updateRate(bytesPerSecond: Double) {
+        self.bytesPerSecond = max(1, bytesPerSecond)
+    }
 
     var congestionWindow: Int {
         guard smoothedRTT > 0 else { return 10_240 }

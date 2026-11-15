@@ -5,11 +5,13 @@ private enum HysteriaLog {
     static func log(_ s: String) { Diag.log("hysteria", s) }
 }
 
-/// Hysteria2 原生拨号器（QUIC + HTTP/3 认证，见 HysteriaQUICC.mm）。
+/// Hysteria2 原生拨号器（QUIC + HTTP/3 认证，见 `Hysteria2SwiftClient.swift`）。
 ///
 /// 一条 QUIC 连接可并发开多条双向流；连接在第一次拨号/建 UDP 会话时懒建立，
-/// 认证失败或连接失效后下一次操作会换一条新连接。TCP、UDP、salamander/gecko
-/// 混淆、端口跳跃都在 C 层完成；这里只做配置解析和 ProxyStream/UDPFlow 适配。
+/// 认证失败或连接失效后下一次操作会换一条新连接。QUIC 传输、HTTP/3 认证、
+/// TCP/UDP、端口跳跃都在 SwiftQUIC 上；salamander/gecko 只在包连接层由
+/// `HysteriaQUICC.mm` 的 HQObfsCodec 处理。这里只做配置解析和
+/// ProxyStream/UDPFlow 适配。
 ///
 /// 配置字段沿用 mihomo 的 hysteria2 写法：
 ///   server / port / password(auth) / sni / skip-cert-verify
@@ -32,7 +34,6 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let geckoMax: Int
     private let ports: [NSNumber]
     private let hopSeconds: Double
-    private let quicStack: String
     private let configError: String?
 
     private let lock = NSLock()
@@ -52,7 +53,6 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         let downBps = Hysteria2Dialer.bandwidth(config["down"])
         let upBps = Hysteria2Dialer.bandwidth(config["up"])
         let hopSeconds = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
-        let quicStack = (Hysteria2Dialer.trimmed(config["quic-stack"])).lowercased()
 
         var error: String?
         var parsedPorts: [UInt16] = []
@@ -63,8 +63,6 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             error = "hysteria2 不支持 obfs=\(obfs)"
         } else if !obfs.isEmpty && obfsPassword.isEmpty {
             error = "hysteria2 obfs=\(obfs) 需要 obfs-password"
-        } else if !["", "swift", "ngtcp2"].contains(quicStack) {
-            error = "hysteria2 不支持的 quic-stack=\(quicStack)"
         } else if geckoMin < 0 || geckoMax < 0 || geckoMin > geckoMax
                     || geckoMax > 2048 {
             error = "hysteria2 gecko 包长无效 min=\(geckoMin) max=\(geckoMax)"
@@ -93,7 +91,6 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.geckoMax = geckoMax
         self.ports = parsedPorts.map { NSNumber(value: $0) }
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
-        self.quicStack = quicStack.isEmpty ? "swift" : quicStack
         self.configError = error
     }
 
@@ -161,22 +158,12 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let client, client.usable { return client }
-        let fresh: any Hysteria2ClientBackend
-        if quicStack == "ngtcp2" {
-            fresh = Hysteria2NGTCP2Client(Hysteria2Client(
-                server: server, port: port, sni: sni, insecure: insecure,
-                auth: auth, downBps: downBps, upBps: upBps,
-                obfsType: obfsType, obfsPassword: obfsPassword,
-                geckoMin: geckoMin, geckoMax: geckoMax,
-                ports: ports, hopSeconds: hopSeconds))
-        } else {
-            fresh = Hysteria2SwiftClient(
-                server: server, port: port, sni: sni, insecure: insecure,
-                auth: auth, downBps: downBps, upBps: upBps,
-                obfsType: obfsType, obfsPassword: obfsPassword,
-                geckoMin: geckoMin, geckoMax: geckoMax,
-                ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds)
-        }
+        let fresh = Hysteria2SwiftClient(
+            server: server, port: port, sni: sni, insecure: insecure,
+            auth: auth, downBps: downBps, upBps: upBps,
+            obfsType: obfsType, obfsPassword: obfsPassword,
+            geckoMin: geckoMin, geckoMax: geckoMax,
+            ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds)
         client = fresh
         return fresh
     }
@@ -256,13 +243,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     }
 }
 
-extension Hysteria2Client: @unchecked Sendable {}
-extension Hysteria2UDPSession: @unchecked Sendable {}
-extension HQStream: @unchecked Sendable {}
-
-// MARK: - 两种 QUIC 栈的公共接口
-
-/// Hysteria2 客户端后端：SwiftQUIC（默认）或 ngtcp2（quic-stack=ngtcp2）。
+// MARK: - SwiftQUIC 后端接口
 protocol Hysteria2ClientBackend: AnyObject, Sendable {
     var udpEnabled: Bool { get }
     var usable: Bool { get }
@@ -288,76 +269,6 @@ protocol Hysteria2UDPHandle: AnyObject, Sendable {
               completion: @escaping (Error?) -> Void)
     func receive() -> (payload: Data, address: String)?
     func close()
-}
-
-// MARK: - ngtcp2 后端（保留旧路径）
-
-final class Hysteria2NGTCP2Client: Hysteria2ClientBackend, @unchecked Sendable {
-    private let client: Hysteria2Client
-
-    init(_ client: Hysteria2Client) { self.client = client }
-
-    var udpEnabled: Bool { client.udpEnabled }
-    var usable: Bool { client.usable }
-
-    func openStream(toHost host: String, port: UInt16,
-                    completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
-        client.openStream(toHost: host, port: port) { stream, error in
-            guard let stream else { completion(nil, error); return }
-            completion(Hysteria2ObjCStreamHandle(stream), nil)
-        }
-    }
-
-    func createUDPSession(completion: @escaping (any Hysteria2UDPHandle?, Error?) -> Void) {
-        client.createUDPSession { session, error in
-            guard let session else { completion(nil, error); return }
-            completion(Hysteria2ObjCUDPHandle(session), nil)
-        }
-    }
-
-    func cancel() { client.cancel() }
-}
-
-final class Hysteria2ObjCStreamHandle: Hysteria2StreamHandle, @unchecked Sendable {
-    private let stream: HQStream
-
-    init(_ stream: HQStream) { self.stream = stream }
-
-    var failureHandler: ((Error) -> Void)? {
-        get { nil }
-        set { stream.failureHandler = newValue }
-    }
-
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        stream.send(data, completion: completion)
-    }
-
-    func receive(maximumLength: Int,
-                 completion: @escaping (Data?, Bool, Error?) -> Void) {
-        stream.receiveMaximumLength(UInt(maximumLength), completion: completion)
-    }
-
-    func finishSend() { stream.finishSend() }
-    func cancel() { stream.cancel() }
-}
-
-final class Hysteria2ObjCUDPHandle: Hysteria2UDPHandle, @unchecked Sendable {
-    private let session: Hysteria2UDPSession
-
-    init(_ session: Hysteria2UDPSession) { self.session = session }
-
-    func send(_ payload: Data, host: String, port: UInt16,
-              completion: @escaping (Error?) -> Void) {
-        session.send(payload, host: host, port: port, completion: completion)
-    }
-
-    func receive() -> (payload: Data, address: String)? {
-        var address: NSString?
-        guard let data = session.receiveBlocking(address: &address) else { return nil }
-        return (data, (address as String?) ?? "")
-    }
-
-    func close() { session.close() }
 }
 
 /// 把 Hysteria2 流适配成 ProxyStream。

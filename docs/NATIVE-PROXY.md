@@ -126,7 +126,7 @@
 | 2 | ss / ss2022 | 原生 Swift + CryptoKit / BLAKE3 | ✅（经典 AEAD + 2022 单用户 / EIH 多用户；ChaCha 多用户走 Go） |
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
-| 5 | hysteria2 / hysteria v1 | **原生 ObjC++**（`ne/Proxy/HysteriaQUICC.mm`：ngtcp2 + nghttp3 + BoringSSL） | ✅ hysteria2：HTTP/3 认证 + TCP + UDP + Salamander/Gecko + 端口跳跃；✅ v1：认证 + TCP + UDP + XPlus/wechat 混淆 + 端口跳跃（faketcp 在官方 macOS 构建不存在，配置明确报错；Brutal 发送端没有，上行用 BBR v2） |
+| 5 | hysteria2 / hysteria v1 | **原生 SwiftQUIC**（`Hysteria2SwiftClient.swift` / `Hysteria1SwiftClient.swift`；`HysteriaQUICC.mm` 只剩包连接层 obfs） | ✅ hysteria2：HTTP/3 认证 + TCP + UDP + Salamander/Gecko + 端口跳跃 + Brutal；✅ v1：认证 + TCP + UDP + XPlus/wechat 混淆 + 端口跳跃（faketcp 在官方 macOS 构建不存在，配置明确报错） |
 | 5b | ssh | **BSD 的 libssh2 1.11.1**（`ne/Proxy/SSHClient.mm`，静态编译进 Vendor） | ✅ 私钥认证（含 passphrase）、direct-tcpip、host-key pin；密码认证代码已接，本机非 root sshd 无法验证 |
 | 6 | vless + REALITY / REALITY + `xtls-rprx-vision` / REALITY + ws、grpc | **原生**：自写 TLS 1.3（`ne/Proxy/RealityTLS.mm`，BoringSSL 只做密码学原语）+ vision 封帧（`RealityVision.swift`）+ 复用 ws/grpc 传输层 | ✅ 本机 xray REALITY 服务端 E2E（含逐字节 AuthKey 向量、vision Direct 双向切换）；REALITY+grpc 过 xray、REALITY+ws 过 sing-box；UDP 不支持（明确报错） |
 | 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（HTTP/3 与 HTTP/2 两种传输；真实 WARP 端点待验证） |
@@ -150,12 +150,12 @@
 
 ### HY2 / TUIC / REALITY 的决策
 
-- **Hysteria2 / Hysteria v1：已原生**（`ne/Proxy/HysteriaQUICC.mm`，
-  ngtcp2 + nghttp3 + BoringSSL），不经过 mihomo，也不链接
-  `apernet/hysteria`。HY2 的 HTTP/3 认证、TCP/UDP、Salamander/Gecko、
-  端口跳跃都实现；v1 按 `cs/protocol.go` 实现控制流/TCP/UDP。Brutal
-  发送端没有（ngtcp2 只有 BBR v2），下行仍由服务端按 `Hysteria-CC-RX`
-  发 Brutal。详见 4.25。
+- **Hysteria2 / Hysteria v1：已原生**（`Hysteria2SwiftClient.swift` /
+  `Hysteria1SwiftClient.swift`，SwiftQUIC + BoringSSL TLS1.3），不经过
+  mihomo，也不链接 `apernet/hysteria`。HY2 的 HTTP/3 认证、TCP/UDP、
+  Salamander/Gecko、端口跳跃都实现；v1 按 `cs/protocol.go` 实现控制流/
+  TCP/UDP、XPlus/wechat 与端口跳跃。发送侧 Brutal 由 SwiftQUIC 提供；
+  `HysteriaQUICC.mm` 只剩包连接层混淆（QUIC 无感知）。详见 4.25。
 - **REALITY：已原生实现**，见 4.26。VLESS + REALITY（可带
   `xtls-rprx-vision`）由 `ne/Proxy/VLESSDialer.swift` 直接走
   `RealityTLS.mm`（自写 TLS 1.3 + REALITY 认证）+ `RealityVision.swift`
@@ -217,9 +217,10 @@ iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉—�
 
 `metacubex/mihomo` 是 **GPLv3**，目前仍静态链接进 `SDPNE.appex`（`tsbridge/proxies.go`）。
 
-- Hysteria2 / Hysteria v1 / Snell 已原生化（`HysteriaQUICC.mm` +
-  `Hysteria2Dialer` / `Hysteria1Dialer` / `SnellDialer`），不再创建
-  mihomo 实例，也不链接 `apernet/hysteria`；
+- Hysteria2 / Hysteria v1 / Snell 已原生化（SwiftQUIC 的
+  `Hysteria2SwiftClient` / `Hysteria1SwiftClient` + `SnellDialer`；
+  `HysteriaQUICC.mm` 只剩 obfs codec），不再创建 mihomo 实例，也不链接
+  `apernet/hysteria`；
 - VLESS REALITY 已原生实现（`ne/Proxy/RealityTLS.mm` + `RealityVision.swift`），
   不再创建 mihomo/Xray 实例；订阅里绝大多数 vless 节点是 REALITY + Vision；
 - 11 种原生类型的 `register` 现在**优先原生**：支持就不建 mihomo 实例，
@@ -558,12 +559,12 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 
 ---
 
-### 4.25 Hysteria2 / Hysteria v1（原生 ObjC++，不依赖 apernet/hysteria）
+### 4.25 Hysteria2 / Hysteria v1（原生 SwiftQUIC，不依赖 apernet/hysteria）
 
-- 传输在 `ne/Proxy/HysteriaQUICC.mm`：Vendor/SDPTransport 的 ngtcp2 1.26 +
-  BoringSSL TLS1.3 实现 QUIC 客户端；HY2 认证复用同一框架里的 nghttp3，
-  发 HTTP/3 `POST https://hysteria/auth`（Hysteria-Auth / Hysteria-CC-RX /
-  Hysteria-Padding）。
+- 传输在 SwiftQUIC（`SwiftQUICConnection` + BoringSSL TLS1.3）；HY2 认证用
+  Swift 写的最小 HTTP/3，发 `POST https://hysteria/auth`
+  （Hysteria-Auth / Hysteria-CC-RX / Hysteria-Padding）。`HysteriaQUICC.mm`
+  只剩包连接层 obfs codec，不再包含 QUIC 连接状态机。
 - 证书校验：`skip-cert-verify: false` 时把 macOS 系统根证书
   （`SecTrustCopyAnchorCertificates`）装进 BoringSSL 的 X509_STORE，并用
   `SSL_set1_host` / `X509_VERIFY_PARAM_set1_ip_asc` 做主机名校验；BoringSSL
@@ -572,7 +573,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   TCPResponse），UDP 走 QUIC DATAGRAM 的 udpMessage（客户端分配 sessionID、
   1200 字节分片/重组）；Salamander（BLAKE2b-256(PSK||salt) XOR）与 Gecko
   （长头包随机分片 + padding）都已实现；端口跳跃按定时器换本地 UDP 端口并
-  用 `ngtcp2_conn_initiate_immediate_migration` 做连接迁移。
+  用 `SwiftQUICConnection.migrateToNewPath` 做连接迁移。
   `ne/Proxy/Hysteria2Dialer.swift` 负责配置解析与 ProxyStream / UDPFlow
   适配。
 - **Hysteria v1**：控制流 version=3 + 速率/auth 协商，TCP 用
@@ -582,24 +583,24 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   SHA256(PSK||salt)）；`protocol: wechat` 在载荷前加 13 字节视频通话头
   （a1 08 | u32 sn | 00 10 11 18 30 22 30），配 `obfs` 时头之后再做
   XPlus。端口跳跃按 v1 语义：`ports` 逗号/连字符语法、hop-interval
-  默认 10 秒最小 8 秒；与 HY2 的 ngtcp2 迁移不同，官方 v1 服务端的
-  apernet/quic-go 0.34 fork 声明 disable_active_migration，客户端只换
-  UDP 包连接（旧 socket 保留一拍收迟到包），由服务端的 SetRemoteAddr
-  完成迁移。faketcp 在官方 macOS 构建里不存在（tcp_stub.go 对 !linux
-  返回 not supported），`Hysteria1Dialer` 明确报错。
-- **Brutal 边界**：ngtcp2 只提供 Reno/CUBIC/BBR v2，没有 Brutal 发送端。
-  客户端上行用 BBR v2；下行仍把带宽写进 `Hysteria-CC-RX`，让服务端按
-  Brutal 发送。本机 hysteria2 服务端配 100 Mbps 带宽实测 1MB 下行正常。
-  这不是静默降级：配置里没有「必须 Brutal 否则失败」的开关，日志会记录
-  BBR。
+  默认 10 秒最小 8 秒；与 HY2 的迁移不同，官方 v1 服务端的 apernet/quic-go
+  0.34 fork 声明 disable_active_migration，客户端只换 UDP 包连接
+  （`SwiftQUICConnection.switchUDPPath`，旧 socket 保留一个跳跃周期收迟到
+  包），由服务端的 SetRemoteAddr 完成迁移。faketcp 在官方 macOS 构建里
+  不存在（tcp_stub.go 对 !linux 返回 not supported），`Hysteria1Dialer`
+  明确报错。
+- **Brutal**：SwiftQUIC 自带 Brutal（固定速率 pacing + ackRate 补偿）。
+  Hysteria2 的 `up` 映射成 `brutalTXRate`、`down` 写 `Hysteria-CC-RX`；
+  Hysteria v1 把 up/down 写进控制流，服务端回的上限记日志。没配 `up` 时
+  回退 NewReno（日志可见），不是静默降级。
 - `tsbridge/hy2.go`、`hy1.go`、`snell.go` 已删除；`tsbridge/go.mod` 不再有
   `apernet/hysteria` 与 `apernet/quic-go`。`StreamProxyEngine` 里的
   TsbridgeHy2/Hy1/Snell 分支也删了，全部走 `DialerRegistry`。
 - 验证脚本 `scripts/run-hysteria-native-selftest.sh`（不启动 VPN）：本机
   hysteria2 2.14.0 的 plain / salamander / gecko / gecko+端口跳跃，TCP
-  小包 + 1MB + UDP；本机 hysteria v1.3.5 的认证 + TCP + 1MB + UDP，
-  XPlus、wechat（无 obfs / +obfs）、端口跳跃（8s 一跳，跳后同连接
-  再拨 1MB）、faketcp 明确报错。
+  小包 + 1MB + UDP；本机 hysteria v1.3.5 的 plain / XPlus /
+  wechat（无 obfs / +obfs）/ 端口跳跃（8s 一跳，跳后同连接再拨 1MB，
+  服务端日志可见源端口变化）、faketcp 明确报错。
 
 ### 4.26 VLESS REALITY + xtls-rprx-vision（原生，不引入外部代理核心）
 
@@ -945,7 +946,7 @@ CONNECT-UDP 能力一起由自检覆盖。
 
 ### 4.31 SSH / Hysteria v1 / MASQUE h2（补充迁移）
 
-三者的落地方式不同：SSH 新增了 libssh2 C 客户端 + Swift dialer，Hysteria v1 与 Hysteria2 共用新的 ngtcp2/nghttp3 C++ 栈，MASQUE h2 复用既有 C 传输实现：
+三者的落地方式不同：SSH 新增了 libssh2 C 客户端 + Swift dialer，Hysteria v1 后来整体迁到 SwiftQUIC（`Hysteria1SwiftClient.swift`），MASQUE h2 复用既有 C 传输实现：
 
 - **SSH**（`ne/Proxy/SSHClient.mm` + `SSHDialer.swift`）：libssh2 1.11.1
   （BSD-3-Clause）的 C 客户端，Swift 侧是普通 `ProxyDialer`，不再经过 Go。
@@ -961,11 +962,12 @@ CONNECT-UDP 能力一起由自检覆盖。
   `host-key-algorithms` 通过 `libssh2_session_method_pref` 透传。
   不共享会话是有意的：共享要在单个事件循环里多路复用多条通道，读写窗口
   会互相牵连；独立会话让每条流的失败互不影响，并发几十条连接仍然可控。
-- **Hysteria v1**（`ne/Proxy/HysteriaQUICC.mm`）：按 v1 的 `cs/protocol.go`
-  原生实现控制流（version 3 + 速率 + auth）、TCP 流
+- **Hysteria v1**（`ne/Proxy/Hysteria1SwiftClient.swift`）：按 v1 的
+  `cs/protocol.go` 实现控制流（version 3 + 速率 + auth）、TCP 流
   （clientRequest/serverResponse）与 UDP（QUIC DATAGRAM 的 udpMessage 帧 +
-  分片重组）。**没有实现** Brutal 发送端、XPlus 混淆、wechat/faketcp、
-  端口跳跃——`Hysteria1Dialer` 对这些配置返回明确错误。
+  分片重组），XPlus/wechat 混淆复用包连接层 codec，端口跳跃换底层 UDP
+  socket 而不迁移 QUIC。faketcp 在官方 macOS 构建不存在，`Hysteria1Dialer`
+  明确报错。
 - **MASQUE `network: h2`**（`ne/Proxy/MASQUEC.mm`）：mihomo 的 h2 不是 L4，
   而是 **HTTP/2 上的 CONNECT-IP**（Cloudflare `cf-connect-proto:
   cf-connect-ip`）。实现放在同一个 C++ 文件里，和 HTTP/3 共用
@@ -982,7 +984,7 @@ CONNECT-UDP 能力一起由自检覆盖。
 | 类型 | 脚本 | 覆盖 |
 |---|---|---|
 | ssh | `scripts/run-ssh-selftest.sh` | 系统 `/usr/sbin/sshd` 非 root 实例；Ed25519/RSA/ECDSA 私钥（含 passphrase）、direct-tcpip 1MB 回显 + 半关闭、host-key pin 正/负向、host-key-algorithms 正/负向、cancel 收尾；C 层与 Swift `SSHDialer` 两层都跑 |
-| hysteria2 / v1 | `scripts/run-hysteria-native-selftest.sh` | 本机 hysteria2 2.14.0（plain/salamander/gecko/gecko+端口跳跃）与 hysteria v1.3.5（XPlus、wechat 无/+obfs、端口跳跃、faketcp 报错）；TCP 小包 + 1MB + UDP；跳跃后同一 QUIC 连接再拨 |
+| hysteria2 / v1 | `scripts/run-hysteria-native-selftest.sh` | 本机 hysteria2 2.14.0（plain/salamander/gecko/gecko+端口跳跃）与 hysteria v1.3.5（plain、XPlus、wechat 无/+obfs、端口跳跃、faketcp 报错），两者都走 SwiftQUIC；TCP 小包 + 1MB + UDP；跳跃后同一 QUIC 连接再拨 |
 | snell | `scripts/run-snell-native-selftest.sh` | 本机 open-snell（v1-v3）、opensnell（v4/v5）、mihomo（v6 unshaped）；64B + 1MB |
 | masque h2 | `scripts/run-masque-h2-selftest.sh` | hyper-h2 自检服务端：ALPN h2、CONNECT-IP 头、地址/路由、IP capsule 回显、RTT、引擎 L3 |
 | REALITY / vision | `scripts/run-reality-selftest.sh` | 本机 Xray-core（仅服务端）：REALITY 握手 + AuthKey 逐字节向量 + vision 1MB 回显 + Direct 双向切换 |
@@ -998,8 +1000,8 @@ CONNECT-UDP 能力一起由自检覆盖。
 | VMess（sing 实现） | `SagerNet/sing-vmess` | 只读 | 只读行为，代码自写 |
 | VLESS / VMess | `v2fly/v2ray-core` | MIT | |
 | REALITY | [XTLS/REALITY](https://github.com/XTLS/REALITY) + xray-core `transport/internet/reality/reality.go` | BSD-3-Clause / MPL-2.0 | 只读线上格式（session_id 的 X25519+HKDF+AES-GCM、临时证书 HMAC 校验）；客户端代码自写 |
-| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 只读线上格式（core/internal/protocol、extras/obfs、udphop）；客户端自写 ObjC++ |
-| Hysteria v1 协议 | `apernet/hysteria` app/v1.3.5 | MIT | 只读 `core/cs/protocol.go` 与 `core/pktconns/{obfs,wechat,udp}` 线上格式；客户端自写 ObjC++ |
+| Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 只读线上格式（core/internal/protocol、extras/obfs、udphop）；客户端自写 Swift（QUIC 层）+ ObjC++（obfs） |
+| Hysteria v1 协议 | `apernet/hysteria` app/v1.3.5 | MIT | 只读 `core/cs/protocol.go` 与 `core/pktconns/{obfs,wechat,udp}` 线上格式；客户端自写 Swift（QUIC 层）+ ObjC++（包连接层 obfs） |
 | SSH | [libssh2](https://www.libssh2.org/) 1.11.1 | BSD-3-Clause | 已用于 `ne/Proxy/SSHClient.mm`（`scripts/build-libssh2.sh` 静态编译，BoringSSL 后端） |
 | HTTP/2 | `nghttp2` | MIT | MASQUE `network: h2` 的客户端会话（`SDPTransport` 已包含） |
 | VLESS REALITY | `XTLS/Xray-core` | MPL-2.0 | **只剩测试服务端**（`Tools/XrayServer`，`scripts/run-reality-selftest.sh`）；客户端已原生 |
