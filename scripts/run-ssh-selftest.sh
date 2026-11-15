@@ -95,13 +95,20 @@ xcrun clang++ -fobjc-arc -O2 \
     -o "$D/ssh-probe"
 
 echo "==> 编译 Swift 适配层探针（SSHDialer / SSHProxyStream）"
+# ProxyDialer 可能被拆到 ProxyStream.swift（旧布局）或 Dialer.swift（新布局）。
+# 独立探针不编译 Registries，只在协议不在 ProxyStream.swift 时补一份镜像。
+DIALER_MIRROR_FLAG=""
+if ! grep -q "protocol ProxyDialer" "$ROOT/ne/Proxy/ProxyStream.swift"; then
+    DIALER_MIRROR_FLAG="-D SSH_PROBE_NEEDS_PROXYDIALER"
+fi
 xcrun clang++ -fobjc-arc -O2 \
     -I "$ROOT/ne/Proxy" -I "$ROOT/Vendor/libssh2/include" \
     -c "$ROOT/ne/Proxy/SSHClient.mm" -o "$D/SSHClient.o"
-xcrun swiftc -O -swift-version 6 -strict-concurrency=minimal \
+xcrun swiftc -O -swift-version 6 -strict-concurrency=minimal $DIALER_MIRROR_FLAG \
     -import-objc-header "$ROOT/Tools/SSHProbe-Bridging.h" \
     -I "$ROOT/ne/Proxy" \
     "$ROOT/Tools/SSHStreamProbe.swift" \
+    "$ROOT/Tools/SSHProbeSupport.swift" \
     "$ROOT/ne/Proxy/ProxyStream.swift" \
     "$ROOT/ne/Merged/UDPFlow.swift" \
     "$ROOT/ne/Proxy/SSHDialer.swift" \
