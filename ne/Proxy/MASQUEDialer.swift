@@ -18,8 +18,14 @@ import Foundation
 ///    `udp: true` 时，每个目标 host:port 开一条扩展 CONNECT
 ///    （`:protocol=connect-udp`），UDP 载荷用 H3 datagram 或 DATAGRAM
 ///    capsule 承载。注意 **CONNECT-UDP 只能承载 UDP**，不能作为 TCP 隧道。
-///    mihomo 的 L4 模式明确不支持 UDP；这里按 RFC 9298 尝试，服务端不支持
-///    时该 UDP 流失败（不会静默改成别的路径）。
+///    HTTP/3（h3-l4proxy）与 HTTP/2（`network: h2`）两种传输都支持：
+///    h2 下走 RFC 8441 扩展 CONNECT + DATAGRAM capsule，每个目标一条
+///    请求流。服务端不支持时该 UDP 流明确失败（不会静默改成别的路径）。
+///
+///    `network: h2` 的节点在合并架构里是 CONNECT-IP L3，由
+///    `MASQUEEngine` 接管 TCP/UDP；这里支持 h2 的 CONNECT-UDP 是为了让
+///    同一个 MASQUEConnection 能力完整（也供 L4 用法直接构造），
+///    所以 `supports()` 仍只接受 h3-l4proxy，避免抢走 L3 节点。
 ///
 /// 认证与 mihomo 一致：`private-key`（base64 SEC1 EC 私钥）由 C 层现场
 /// 生成自签客户端证书；`public-key`（base64 PKIX 公钥）pin 服务端证书公钥。
@@ -56,8 +62,9 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
             error = "masque 需要 server"
         } else if port == 0 {
             error = "masque 需要 port"
-        } else if network != "h3-l4proxy" {
-            error = "原生 MASQUE 只实现 h3-l4proxy（TCP over HTTP/3 CONNECT）；"
+        } else if network != "h3-l4proxy" && network != "h2" {
+            error = "原生 MASQUE 的 L4 形态只有 h3-l4proxy（TCP over HTTP/3 "
+                + "CONNECT）；network=h2 只承载 CONNECT-UDP；"
                 + "当前 network=\(network.isEmpty ? "空（CONNECT-IP L3）" : network)"
         } else if privateKey.isEmpty || publicKey.isEmpty {
             error = "masque 需要 private-key 与 public-key"
@@ -107,6 +114,12 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(configError ?? "masque 配置无效")))
             return
         }
+        if network == "h2" {
+            completion(.failure(DialerError.badConfig(
+                "masque network=h2 只承载 CONNECT-UDP；TCP 请用 h3-l4proxy "
+                + "或 CONNECT-IP L3")))
+            return
+        }
         let conn = preparedConnection()
         conn.openTCP(toHost: host, port: targetPort) { [weak self] cStream, error in
             guard let cStream else {
@@ -138,7 +151,8 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         let fresh = MASQUEConnection(host: server, port: port,
                                      sni: sni, privateKey: privateKey,
                                      publicKey: publicKey,
-                                     skipCertVerify: skipCertVerify)
+                                     skipCertVerify: skipCertVerify,
+                                     network: network)
         connection = fresh
         return fresh
     }
@@ -198,7 +212,8 @@ final class MASQUEProxyStream: ProxyStream, @unchecked Sendable {
 
 /// 把一条 CONNECT-UDP 请求流包装成 UDPFlowTransport（每个目标一条流）。
 ///
-/// C 层的 `openUDP` 要等 HTTP/3 2xx 才返回 flow，而 `udpTransport` 是同步
+/// C 层的 `openUDP` 要等 2xx 才返回 flow（HTTP/2 还要先等服务端的
+/// SETTINGS_ENABLE_CONNECT_PROTOCOL），而 `udpTransport` 是同步
 /// 返回的，所以这里在 flow 就绪前缓存最多 256 个载荷；就绪后按顺序补发。
 final class MASQUEUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let maxPending = 256

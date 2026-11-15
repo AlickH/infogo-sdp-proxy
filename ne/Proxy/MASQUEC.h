@@ -81,10 +81,13 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
                    publicKey:(nullable NSString *)publicKey
               skipCertVerify:(BOOL)skipCertVerify;
 
-/// network="h2" 时走 TLS + HTTP/2 的 CONNECT-IP（与 mihomo 的
-/// `network: h2` 一致）：CONNECT + `cf-connect-proto: cf-connect-ip`，
-/// IP 包走请求流的 DATAGRAM capsule。其余值仍走 HTTP/3。
-/// 这个模式只支持 openIP（CONNECT-IP L3），openTCP/openUDP 会返回错误。
+/// network="h2" 时走 TLS + HTTP/2（与 mihomo 的 `network: h2` 一致）：
+/// - CONNECT-IP：CONNECT + `cf-connect-proto: cf-connect-ip`，IP 包走
+///   请求流的 DATAGRAM capsule（一条连接只承载一条流）；
+/// - CONNECT-UDP：RFC 8441 扩展 CONNECT（`:protocol=connect-udp`）+
+///   RFC 9298，每个目标一条流，载荷同样走 DATAGRAM capsule。服务端必须
+///   在 SETTINGS 里开 ENABLE_CONNECT_PROTOCOL，否则 openUDP 明确失败。
+/// 其余值仍走 HTTP/3。这个模式没有 L4 TCP 字节流，openTCP 会返回错误。
 - (instancetype)initWithHost:(NSString *)host
                         port:(uint16_t)port
                          sni:(nullable NSString *)sni
@@ -105,6 +108,9 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
                                NSError * _Nullable error))completion;
 
 /// 打开一条到 host:port 的 CONNECT-UDP 隧道（UDP 数据报）。
+///
+/// HTTP/3 与 HTTP/2 两种传输都支持；h2 下每个目标一条请求流，可以先
+/// 并发开多条。HTTP/3 优先用 H3 Datagram，h2 一律用 DATAGRAM capsule。
 - (void)openUDPToHost:(NSString *)host
                  port:(uint16_t)port
            completion:(void (^)(MASQUEUDPFlow * _Nullable flow,

@@ -80,6 +80,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -2701,27 +2702,42 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// HTTP/2 CONNECT-IP（mihomo `network: h2` 的等价实现）
+// HTTP/2 传输（`network: h2`）：CONNECT-IP + CONNECT-UDP
 // ══════════════════════════════════════════════════════════════════════════
 //
-// 线上格式（对照 mihomo transport/masque/client_h2.go）：
+// TLS 1.2/1.3 + ALPN h2，之后在一条（或多条）HTTP/2 请求流上跑两种语义：
 //
-//   TLS 1.3/1.2 + ALPN h2 → 一条 HTTP/2 请求流：
-//     :method    = CONNECT
-//     :authority = <uri 的 host:port>（默认 cloudflareaccess.com:443）
+// 1. CONNECT-IP（mihomo `network: h2` 的等价实现）：
+//
+//     :method          = CONNECT
+//     :authority       = <uri 的 host:port>（默认 cloudflareaccess.com:443）
 //     cf-connect-proto = cf-connect-ip
-//     pq-enabled = false
-//     user-agent = ""
+//     pq-enabled       = false
+//     user-agent       = ""
 //
 //   2xx 之后请求流就是双向胶囊管道：每个 capsule 是 QUIC varint 的
 //   type + length + payload；type 0 的 payload 是**完整 IP 包**
 //   （没有 HTTP/3 CONNECT-IP 的 Context ID 前缀）。
-//   服务端若发 ADDRESS_ASSIGN(0x01) / ROUTE_ADVERTISEMENT(0x03)，
-//   这里也解析（mihomo 的 h2 客户端忽略它们，用配置里的静态 ip/routes；
-//   我们两种都支持，有配置就用配置，服务端发了就更新）。
+//   服务端若发 ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT，这里也解析。
+//   一条 h2 连接只承载一条 CONNECT-IP 流。
+//
+// 2. CONNECT-UDP（RFC 8441 扩展 CONNECT + RFC 9298）：
+//
+//     :method          = CONNECT
+//     :protocol        = connect-udp
+//     :scheme          = https
+//     :authority       = MASQUE 服务端 authority
+//     :path            = /.well-known/masque/udp/<target_host>/<target_port>/
+//     capsule-protocol = ?1
+//
+//   RFC 8441 §3 要求客户端先收到服务端的
+//   SETTINGS_ENABLE_CONNECT_PROTOCOL=1 才能发带 :protocol 的请求，所以
+//   CONNECT-UDP 的 open 会先排队，等 SETTINGS 到达再提交（服务端没开就
+//   明确失败）。HTTP/2 没有 QUIC DATAGRAM，UDP 载荷一律用 DATAGRAM
+//   capsule（RFC 9297 type 0x00）承载；每个目标一条流，可以并发多条。
 //
 // 与 HTTP/3 模式共用 MQStreamImpl 的 capsule 状态机与 ObjC 包装，
-// 所以 MASQUEEngine 不需要区分传输。
+// 所以 MASQUEEngine / MASQUEUDPTransport 不需要区分传输。
 
 /// 一次「TCP 连接 + TLS 握手」的结果。跨到内部队列之前只带 C++ 类型，
 /// NSError 在队列上重建（避免 ObjC 对象跨 dispatch 的所有权问题）。
@@ -2907,6 +2923,31 @@ static void mq_h2_connect_blocking(const std::string &host, uint16_t port,
     result->ok = true;
 }
 
+/// h2 请求流的发送队列。
+///
+/// nghttp2 的 data provider 每次回调时只给我们「最多一帧」的缓冲，
+/// 队列里放的是已经编码好的 capsule 帧或裸字节。数据被 nghttp2 拷进
+/// DATA 帧后立刻可以丢弃（HTTP/2 没有 QUIC 那种「发送确认」语义）。
+struct MQH2SendState {
+    std::deque<std::vector<uint8_t>> queue;
+    size_t offset = 0;
+    bool finRequested = false;
+};
+
+/// 一条尚未提交的请求。
+///
+/// CONNECT-UDP 不能一建连就提交：RFC 8441 要求客户端先收到服务端的
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL=1`，然后才能发带 `:protocol` 的
+/// 扩展 CONNECT（nghttp2 在提交时也会校验这一点）。所以 UDP 的 open
+/// 先排在这里，等 SETTINGS 到达再决定提交还是明确失败。
+struct MQH2PendingOpen {
+    MQStreamKind kind = MQStreamKind::UDP;
+    std::string host;
+    uint16_t port = 0;
+    std::shared_ptr<MQStreamImpl> stream;
+    std::shared_ptr<MQH2SendState> sender;
+};
+
 class MQH2ClientImpl : public MQStreamOwner,
                        public std::enable_shared_from_this<MQH2ClientImpl> {
 public:
@@ -2917,20 +2958,27 @@ public:
     std::string publicKeyB64;
     bool skipCertVerify = false;
 
+    /// CONNECT-IP 请求的目标（一条 h2 连接只承载一条 CONNECT-IP 流）。
     std::string scheme = "https";
     std::string authority;
     std::string requestPath = "/";
+    std::shared_ptr<MQStreamImpl> ipStream;
 
     int fd = -1;
     SSL_CTX *sslCtx = nullptr;
     SSL *ssl = nullptr;
     std::unique_ptr<MQTLSMaterial> tlsMaterial;
     nghttp2_session *session = nullptr;
-    int32_t sid = -1;
-    std::shared_ptr<MQStreamImpl> stream;
 
-    std::deque<std::vector<uint8_t>> sendQueue;
-    size_t sendOffset = 0;
+    /// 按 nghttp2 流号索引的活动流。CONNECT-UDP 每个目标一条流，
+    /// 同一条连接上可以并发多条（与 HTTP/3 模式一致）。
+    std::map<int32_t, std::shared_ptr<MQStreamImpl>> streams;
+    std::map<int32_t, std::shared_ptr<MQH2SendState>> senders;
+    std::deque<MQH2PendingOpen> pendingOpens;
+    /// nghttp2 回调里不能直接调用上层 completion（会重入 session），
+    /// 失败先记在这里，由 drainStreams 在回调之外投递。
+    std::vector<std::pair<std::shared_ptr<MQStreamImpl>, NSError *>> pendingFailures;
+
     std::vector<uint8_t> out;
     size_t outOffset = 0;
 
@@ -2939,13 +2987,14 @@ public:
     dispatch_source_t pingTimer = nullptr;
 
     bool started = false;
-    bool ready = false;
-    bool requestSubmitted = false;
+    bool http2Ready = false;
+    bool remoteSettingsReceived = false;
+    bool remoteExtendedConnect = false;
     bool failed = false;
     bool shuttingDown = false;
-    bool finRequested = false;
-    int httpStatus = 0;
     NSError *failure = nil;
+    /// 在 nghttp2 回调里发现的连接级错误，等回到队列上再拆连接。
+    NSError *deferredError = nil;
     double handshakeMilliseconds = 0;
 
     MQH2ClientImpl(std::string hostValue, uint16_t portValue, std::string sniValue,
@@ -2963,7 +3012,14 @@ public:
 
     void start();
     void setupHTTP2();
-    void submitRequest();
+    void processPendingOpens();
+    bool submitRequest(std::shared_ptr<MQStreamImpl> target,
+                       std::shared_ptr<MQH2SendState> sender,
+                       const std::string &targetAuthority,
+                       const std::string &targetPath,
+                       bool extendedConnect,
+                       const std::string &protocol);
+    void onRemoteSettings();
     void onReadable();
     void flush();
     void writePending();
@@ -2986,9 +3042,11 @@ public:
                       MASQUECompletion completion) override;
     void extendStreamFlowControl(MQStreamImpl *target, size_t count) override;
 
+    void enqueueDatagram(std::shared_ptr<MQStreamImpl> target, NSData *payload,
+                         MASQUECompletion completion);
+    void markReady(std::shared_ptr<MQStreamImpl> target);
     void fail(NSError *error);
     void teardown();
-    void markReady();
     void drainStreams();
 };
 
@@ -3010,11 +3068,11 @@ static ssize_t mq_h2_read_callback(nghttp2_session *session, int32_t streamID,
                                    void *userData) {
     (void)session;
     (void)streamID;
-    (void)source;
-    auto *impl = (MQH2ClientImpl *)userData;
-    if (!impl || impl->failed) { return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; }
-    if (impl->sendQueue.empty()) {
-        if (impl->finRequested) {
+    (void)userData;
+    auto *sender = (MQH2SendState *)source->ptr;
+    if (!sender) { return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; }
+    if (sender->queue.empty()) {
+        if (sender->finRequested) {
             *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
             return 0;
         }
@@ -3023,16 +3081,16 @@ static ssize_t mq_h2_read_callback(nghttp2_session *session, int32_t streamID,
         // DATA」反复回调（实测会卡死在 session_send 里）。
         return NGHTTP2_ERR_DEFERRED;
     }
-    std::vector<uint8_t> &front = impl->sendQueue.front();
-    size_t available = front.size() - impl->sendOffset;
+    std::vector<uint8_t> &front = sender->queue.front();
+    size_t available = front.size() - sender->offset;
     size_t take = std::min(available, length);
-    memcpy(buf, front.data() + impl->sendOffset, take);
-    impl->sendOffset += take;
-    if (impl->sendOffset == front.size()) {
-        impl->sendQueue.pop_front();
-        impl->sendOffset = 0;
+    memcpy(buf, front.data() + sender->offset, take);
+    sender->offset += take;
+    if (sender->offset == front.size()) {
+        sender->queue.pop_front();
+        sender->offset = 0;
     }
-    if (impl->sendQueue.empty() && impl->finRequested) {
+    if (sender->queue.empty() && sender->finRequested) {
         *dataFlags |= NGHTTP2_DATA_FLAG_EOF;
     }
     return (ssize_t)take;
@@ -3046,10 +3104,15 @@ static int mq_h2_on_header(nghttp2_session *session, const nghttp2_frame *frame,
     (void)flags;
     auto *impl = (MQH2ClientImpl *)userData;
     if (!impl || frame->hd.type != NGHTTP2_HEADERS) { return 0; }
-    if (impl->sid < 0 || frame->hd.stream_id != impl->sid) { return 0; }
+    auto it = impl->streams.find(frame->hd.stream_id);
+    if (it == impl->streams.end()) { return 0; }
+    auto &stream = it->second;
     if (nameLength == 7 && memcmp(name, ":status", 7) == 0) {
         std::string text((const char *)value, valueLength);
-        impl->httpStatus = atoi(text.c_str());
+        stream->httpStatus = atoi(text.c_str());
+    } else if (nameLength == 16 && memcmp(name, "capsule-protocol", 16) == 0) {
+        stream->sawCapsuleProtocol =
+            valueLength == 2 && value[0] == '?' && value[1] == '1';
     }
     return 0;
 }
@@ -3059,21 +3122,48 @@ static int mq_h2_on_frame_recv(nghttp2_session *session,
     (void)session;
     auto *impl = (MQH2ClientImpl *)userData;
     if (!impl || impl->failed) { return 0; }
+    if (frame->hd.type == NGHTTP2_SETTINGS) {
+        impl->onRemoteSettings();
+        return 0;
+    }
     if (frame->hd.type != NGHTTP2_HEADERS ||
         frame->headers.cat != NGHTTP2_HCAT_RESPONSE) {
         return 0;
     }
-    if (impl->sid < 0 || frame->hd.stream_id != impl->sid) { return 0; }
-    if (impl->httpStatus >= 200 && impl->httpStatus < 300) {
-        impl->markReady();
-    } else if (impl->stream && !impl->stream->failureNotified) {
-        // 回调里不直接通知上层：统一由 onReadable 末尾的 drainStreams 收尾，
-        // 避免在 nghttp2 仍持有栈帧时重入。
-        impl->stream->pendingFailure = MASQUEError(
-            MASQUEErrorHTTPStatus,
-            [NSString stringWithFormat:@"CONNECT 被拒绝: HTTP %d", impl->httpStatus]);
-        impl->stream->failurePending = true;
+    auto it = impl->streams.find(frame->hd.stream_id);
+    if (it == impl->streams.end()) { return 0; }
+    auto stream = it->second;
+    if (stream->ready || stream->failureNotified || stream->failurePending) {
+        return 0;
     }
+    if (stream->httpStatus == 0) { return 0; }  // trailers 或还没解析到状态
+    if (stream->httpStatus >= 100 && stream->httpStatus < 200) {
+        // 信息性响应（1xx）不是最终结果，继续等下一个 HEADERS。
+        stream->httpStatus = 0;
+        return 0;
+    }
+    if (stream->httpStatus >= 200 && stream->httpStatus < 300) {
+        // CONNECT-UDP 必须有 capsule-protocol: ?1（RFC 9297 §3.4），
+        // 否则没有承载 UDP 载荷的通道。
+        //
+        // CONNECT-IP 不查：Cloudflare 的 h2 变体（cf-connect-proto:
+        // cf-connect-ip）不加这个头，mihomo 的 h2 客户端也不查；
+        // 它仍用 DATAGRAM capsule，只是没有走 RFC 9297 的协商头。
+        if (stream->kind == MQStreamKind::UDP && !stream->sawCapsuleProtocol) {
+            stream->pendingFailure = MASQUEError(
+                MASQUEErrorProtocol, @"CONNECT-UDP 响应缺少 capsule-protocol: ?1");
+            stream->failurePending = true;
+            return 0;
+        }
+        impl->markReady(stream);
+        return 0;
+    }
+    // 回调里不直接通知上层：统一由 onReadable 末尾的 drainStreams 收尾，
+    // 避免在 nghttp2 仍持有栈帧时重入。
+    stream->pendingFailure = MASQUEError(
+        MASQUEErrorHTTPStatus,
+        [NSString stringWithFormat:@"CONNECT 被拒绝: HTTP %d", stream->httpStatus]);
+    stream->failurePending = true;
     return 0;
 }
 
@@ -3083,9 +3173,10 @@ static int mq_h2_on_data_chunk_recv(nghttp2_session *session, uint8_t flags,
     (void)session;
     (void)flags;
     auto *impl = (MQH2ClientImpl *)userData;
-    if (!impl || impl->failed || impl->sid != streamID) { return 0; }
-    auto target = impl->stream;
-    if (!target) { return 0; }
+    if (!impl || impl->failed) { return 0; }
+    auto it = impl->streams.find(streamID);
+    if (it == impl->streams.end()) { return 0; }
+    auto &target = it->second;
     target->capsuleBuffer.insert(target->capsuleBuffer.end(), data, data + length);
     // 立刻消费窗口：我们不缓存未交付的数据，处理完 capsule 就释放。
     nghttp2_session_consume(impl->session, streamID, length);
@@ -3096,18 +3187,23 @@ static int mq_h2_on_stream_close(nghttp2_session *session, int32_t streamID,
                                  uint32_t errorCode, void *userData) {
     (void)session;
     auto *impl = (MQH2ClientImpl *)userData;
-    if (!impl || impl->sid != streamID) { return 0; }
-    if (impl->stream && !impl->stream->failureNotified) {
-        impl->stream->closed = true;
-        impl->stream->pendingFailure = impl->stream->ready
-            ? MASQUEError(MASQUEErrorConnectionClosed,
-                          errorCode == NGHTTP2_NO_ERROR
-                              ? @"CONNECT-IP 流已关闭"
-                              : [NSString stringWithFormat:@"CONNECT-IP 流被重置 (code=%u)",
-                                                           errorCode])
-            : MASQUEError(MASQUEErrorConnectionClosed,
-                          @"CONNECT-IP 流在响应前关闭");
-        impl->stream->failurePending = true;
+    if (!impl) { return 0; }
+    auto it = impl->streams.find(streamID);
+    if (it == impl->streams.end()) { return 0; }
+    auto stream = it->second;
+    stream->closed = true;
+    auto sender = impl->senders.find(streamID);
+    if (sender != impl->senders.end()) { sender->second->queue.clear(); }
+    if (!stream->failureNotified && !stream->failurePending) {
+        NSString *label = stream->kind == MQStreamKind::IP ? @"CONNECT-IP"
+                                                           : @"CONNECT-UDP";
+        stream->pendingFailure = MASQUEError(
+            MASQUEErrorConnectionClosed,
+            errorCode == NGHTTP2_NO_ERROR
+                ? [NSString stringWithFormat:@"%@ 流已关闭", label]
+                : [NSString stringWithFormat:@"%@ 流被重置 (code=%u)", label,
+                                             errorCode]);
+        stream->failurePending = true;
     }
     return 0;
 }
@@ -3199,9 +3295,10 @@ void MQH2ClientImpl::setupHTTP2() {
     }
 
     // 请求体是无限长（CONNECT 的裸管道），窗口给足；响应侧不需要大窗口。
+    // MAX_CONCURRENT_STREAMS 要容得下同时进行的多个 CONNECT-UDP 目标。
     nghttp2_settings_entry settings[] = {
         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, 4 * 1024 * 1024},
-        {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 1},
+        {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 16},
     };
     nghttp2_submit_settings(session, NGHTTP2_FLAG_NONE, settings,
                             sizeof(settings) / sizeof(settings[0]));
@@ -3235,20 +3332,29 @@ void MQH2ClientImpl::setupHTTP2() {
         dispatch_resume(pingTimer);
     }
 
-    MASQUELog(@"HTTP/2 会话就绪，提交 CONNECT-IP");
-    submitRequest();
+    http2Ready = true;
+    MASQUELog(@"HTTP/2 会话就绪");
+    processPendingOpens();
     flush();
 }
 
-void MQH2ClientImpl::submitRequest() {
-    if (requestSubmitted || !session || failed) { return; }
-    requestSubmitted = true;
+bool MQH2ClientImpl::submitRequest(std::shared_ptr<MQStreamImpl> target,
+                                   std::shared_ptr<MQH2SendState> sender,
+                                   const std::string &targetAuthority,
+                                   const std::string &targetPath,
+                                   bool extendedConnect,
+                                   const std::string &protocol) {
+    if (!session || failed || !target || !sender) { return false; }
 
     // 这些值必须活到 nghttp2_submit_request 返回（它在这之前只是记录
     // 指针，不拷贝）。写成立即销毁的临时 std::string 会让 header value
     // 指向已释放内存——实测是服务端 HPACK 解出乱码。
-    const std::string authorityValue = authority;
     const std::string method = "CONNECT";
+    const std::string schemeValue = "https";
+    const std::string authorityValue = targetAuthority;
+    const std::string pathValue = targetPath;
+    const std::string protocolValue = protocol;
+    const std::string capsuleProtocol = "?1";
     const std::string connectProto = "cf-connect-ip";
     const std::string pqEnabled = "false";
     const std::string userAgent;
@@ -3262,27 +3368,101 @@ void MQH2ClientImpl::submitRequest() {
         nv.flags = NGHTTP2_NV_FLAG_NONE;
         nva.push_back(nv);
     };
-    // CONNECT 只带 :authority（RFC 7540 §8.3），:scheme/:path 不合法。
     add(":method", method);
-    add(":authority", authorityValue);
-    add("cf-connect-proto", connectProto);
-    add("pq-enabled", pqEnabled);
-    add("user-agent", userAgent);
+    if (extendedConnect) {
+        // RFC 8441 扩展 CONNECT：必须带 :protocol/:scheme/:authority/:path。
+        add(":protocol", protocolValue);
+        add(":scheme", schemeValue);
+        add(":authority", authorityValue);
+        add(":path", pathValue);
+        add("capsule-protocol", capsuleProtocol);
+    } else if (target->kind == MQStreamKind::IP) {
+        // Cloudflare cf-connect-ip（普通 CONNECT，只带 :authority）。
+        add(":authority", authorityValue);
+        add("cf-connect-proto", connectProto);
+        add("pq-enabled", pqEnabled);
+        add("user-agent", userAgent);
+    } else {
+        add(":authority", authorityValue);
+    }
 
     nghttp2_data_provider provider = {};
-    provider.source.ptr = this;
+    provider.source.ptr = sender.get();
     provider.read_callback = mq_h2_read_callback;
-    sid = nghttp2_submit_request(session, nullptr, nva.data(), nva.size(),
-                                 &provider, this);
-    if (sid < 0) {
-        fail(MASQUEError(MASQUEErrorProtocol,
-                         [NSString stringWithFormat:@"提交 CONNECT 请求失败: %s",
-                                                    nghttp2_strerror(sid)]));
-        return;
+    int32_t streamID = nghttp2_submit_request(session, nullptr, nva.data(), nva.size(),
+                                              &provider, target.get());
+    if (streamID < 0) {
+        MASQUELog(@"提交请求失败: %s", nghttp2_strerror(streamID));
+        return false;
     }
-    if (stream) { stream->sid = sid; }
-    MASQUELog(@"HTTP/2 CONNECT-IP stream=%d authority=%s", sid,
-              authorityValue.c_str());
+    target->sid = streamID;
+    streams[streamID] = target;
+    senders[streamID] = sender;
+    MASQUELog(@"HTTP/2 %s stream=%d authority=%s path=%s",
+              target->kind == MQStreamKind::IP ? "CONNECT-IP" : "CONNECT-UDP",
+              streamID, authorityValue.c_str(), pathValue.c_str());
+    return true;
+}
+
+void MQH2ClientImpl::processPendingOpens() {
+    if (!http2Ready || failed || shuttingDown) { return; }
+    while (!pendingOpens.empty()) {
+        MQH2PendingOpen pending = std::move(pendingOpens.front());
+        pendingOpens.pop_front();
+        if (!pending.stream || !pending.sender) { continue; }
+
+        if (pending.kind == MQStreamKind::IP) {
+            if (!submitRequest(pending.stream, pending.sender, authority,
+                               requestPath, false, "cf-connect-ip")) {
+                if (!deferredError) {
+                    deferredError = MASQUEError(
+                        MASQUEErrorProtocol, @"提交 CONNECT-IP 请求失败");
+                }
+            }
+            continue;
+        }
+
+        // CONNECT-UDP：RFC 8441 要求先看到服务端的
+        // SETTINGS_ENABLE_CONNECT_PROTOCOL=1；没收到 SETTINGS 之前不能提交，
+        // 收到但没开就明确失败（不能悄悄换成别的形态）。
+        if (!remoteSettingsReceived) {
+            pendingOpens.push_front(std::move(pending));
+            return;
+        }
+        if (!remoteExtendedConnect) {
+            pendingFailures.push_back({pending.stream,
+                MASQUEError(MASQUEErrorProtocol,
+                            @"服务端未启用 RFC 8441 扩展 CONNECT"
+                            @"（SETTINGS_ENABLE_CONNECT_PROTOCOL=0），"
+                            @"无法承载 CONNECT-UDP")});
+            continue;
+        }
+        std::string targetHost = pending.host;
+        std::string hostPart = mq_is_ipv6_literal(targetHost)
+            ? "[" + targetHost + "]" : targetHost;
+        std::string path = "/.well-known/masque/udp/" + hostPart + "/" +
+                           std::to_string((unsigned)pending.port) + "/";
+        // RFC 9298 §3：:authority 是 MASQUE 服务端自己的 authority，
+        // 目标由 :path 表达。
+        if (!submitRequest(pending.stream, pending.sender,
+                           mq_authority(host, port, false), path, true, "connect-udp")) {
+            if (!deferredError) {
+                deferredError = MASQUEError(MASQUEErrorProtocol,
+                                            @"提交 CONNECT-UDP 请求失败");
+            }
+        }
+    }
+}
+
+void MQH2ClientImpl::onRemoteSettings() {
+    if (failed) { return; }
+    remoteSettingsReceived = true;
+    remoteExtendedConnect =
+        nghttp2_session_get_remote_settings(
+            session, NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 0;
+    MASQUELog(@"HTTP/2 服务端 SETTINGS: extended-connect=%d",
+              (int)remoteExtendedConnect);
+    processPendingOpens();
 }
 
 // ── I/O ─────────────────────────────────────────────────────────────────
@@ -3375,6 +3555,14 @@ void MQH2ClientImpl::onReadable() {
         fail(MASQUEError(MASQUEErrorConnectionClosed, @"HTTP/2 读失败"));
         return;
     }
+    // SETTINGS 处理里可能发现请求提交失败；等 mem_recv 返回、nghttp2
+    // 不再持有栈帧之后再拆连接。
+    if (deferredError) {
+        NSError *error = deferredError;
+        deferredError = nil;
+        fail(error);
+        return;
+    }
     flush();
     drainStreams();
 }
@@ -3384,12 +3572,45 @@ void MQH2ClientImpl::onReadable() {
 void MQH2ClientImpl::open(MQStreamKind kind, std::string targetHost,
                           uint16_t targetPort,
                           void (^completion)(id _Nullable, NSError * _Nullable)) {
-    (void)kind;
-    (void)targetHost;
-    (void)targetPort;
-    // h2 只承载 CONNECT-IP：L4 TCP 请用 network=h3-l4proxy。
-    completion(nil, MASQUEError(MASQUEErrorConfig,
-                                @"masque network=h2 只支持 CONNECT-IP（L3）"));
+    if (kind != MQStreamKind::UDP) {
+        completion(nil, MASQUEError(MASQUEErrorConfig,
+                                    @"h2 模式没有 L4 TCP 字节流；"
+                                    @"TCP 请用 network=h3-l4proxy，"
+                                    @"或用 CONNECT-IP L3"));
+        return;
+    }
+    if (failed || shuttingDown) {
+        completion(nil, failure ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                               @"连接已关闭"));
+        return;
+    }
+    if (targetHost.empty()) {
+        completion(nil, MASQUEError(MASQUEErrorConfig, @"UDP 目标地址为空"));
+        return;
+    }
+    auto stream = std::make_shared<MQStreamImpl>();
+    stream->clientWeak = weak_from_this();
+    stream->kind = MQStreamKind::UDP;
+    stream->openCompletion = completion;
+
+    MQH2PendingOpen pending;
+    pending.kind = MQStreamKind::UDP;
+    pending.host = targetHost;
+    pending.port = targetPort;
+    pending.stream = stream;
+    pending.sender = std::make_shared<MQH2SendState>();
+    pendingOpens.push_back(std::move(pending));
+
+    start();
+    processPendingOpens();
+    if (deferredError) {
+        NSError *error = deferredError;
+        deferredError = nil;
+        fail(error);
+        return;
+    }
+    flush();
+    drainStreams();
 }
 
 void MQH2ClientImpl::openIP(std::string schemeValue, std::string authorityValue,
@@ -3400,8 +3621,7 @@ void MQH2ClientImpl::openIP(std::string schemeValue, std::string authorityValue,
                                                @"连接已关闭"));
         return;
     }
-    if (requestSubmitted) {
-        // 一个 h2 连接只承载一条 CONNECT-IP 流。
+    if (ipStream) {
         completion(nil, MASQUEError(MASQUEErrorProtocol,
                                     @"h2 连接只支持一条 CONNECT-IP 流"));
         return;
@@ -3409,48 +3629,83 @@ void MQH2ClientImpl::openIP(std::string schemeValue, std::string authorityValue,
     scheme = schemeValue;
     authority = authorityValue;
     requestPath = pathValue;
-    if (!stream) {
-        stream = std::make_shared<MQStreamImpl>();
-        stream->kind = MQStreamKind::IP;
-        stream->clientWeak = weak_from_this();
-    }
+    auto stream = std::make_shared<MQStreamImpl>();
+    stream->clientWeak = weak_from_this();
+    stream->kind = MQStreamKind::IP;
     stream->openCompletion = completion;
+    ipStream = stream;
+
+    MQH2PendingOpen pending;
+    pending.kind = MQStreamKind::IP;
+    pending.stream = stream;
+    pending.sender = std::make_shared<MQH2SendState>();
+    pendingOpens.push_back(std::move(pending));
+
     start();
+    processPendingOpens();
+    if (deferredError) {
+        NSError *error = deferredError;
+        deferredError = nil;
+        fail(error);
+        return;
+    }
+    flush();
+    drainStreams();
 }
 
 void MQH2ClientImpl::getRTTMilliseconds(void (^completion)(double)) {
     if (completion) { completion(handshakeMilliseconds); }
 }
 
-void MQH2ClientImpl::sendIPPacket(std::shared_ptr<MQStreamImpl> target,
-                                  NSData *packet, MASQUECompletion completion) {
-    if (!target || target->detached || failed || !ready) {
+void MQH2ClientImpl::enqueueDatagram(std::shared_ptr<MQStreamImpl> target,
+                                     NSData *payload,
+                                     MASQUECompletion completion) {
+    if (!target || target->detached || target->closed || failed || !target->ready) {
         if (completion) {
             completion(failure ?: MASQUEError(MASQUEErrorConnectionClosed,
                                               @"连接未就绪"));
         }
         return;
     }
-    if (packet.length == 0) {
+    if (payload.length == 0) {
         if (completion) { completion(nil); }
         return;
     }
-    // capsule: type 0 varint + length varint + 完整 IP 包
-    std::vector<uint8_t> frame;
-    mq_append_varint(frame, 0);
-    mq_append_varint(frame, (uint64_t)packet.length);
-    frame.insert(frame.end(), (const uint8_t *)packet.bytes,
-                 (const uint8_t *)packet.bytes + packet.length);
-    if (sendQueue.size() >= 1024) {
+    auto it = senders.find(target->sid);
+    if (it == senders.end() || !it->second) {
         if (completion) {
-            completion(MASQUEError(MASQUEErrorProtocol, @"CONNECT-IP 发送队列已满"));
+            completion(MASQUEError(MASQUEErrorConnectionClosed, @"流已关闭"));
         }
         return;
     }
-    sendQueue.push_back(std::move(frame));
-    if (session && sid >= 0) { nghttp2_session_resume_data(session, sid); }
+    auto &sender = it->second;
+    if (sender->queue.size() >= 1024) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorProtocol, @"发送队列已满"));
+        }
+        return;
+    }
+    // DATAGRAM capsule（RFC 9297 type 0x00）：CONNECT-UDP 的 UDP 载荷与
+    // CONNECT-IP 的 IP 包都用它承载，没有 HTTP/3 的 Context ID 前缀。
+    std::vector<uint8_t> frame;
+    mq_append_varint(frame, 0);
+    mq_append_varint(frame, (uint64_t)payload.length);
+    frame.insert(frame.end(), (const uint8_t *)payload.bytes,
+                 (const uint8_t *)payload.bytes + payload.length);
+    sender->queue.push_back(std::move(frame));
+    nghttp2_session_resume_data(session, target->sid);
     flush();
     if (completion) { completion(nil); }
+}
+
+void MQH2ClientImpl::sendIPPacket(std::shared_ptr<MQStreamImpl> target,
+                                  NSData *packet, MASQUECompletion completion) {
+    enqueueDatagram(target, packet, completion);
+}
+
+void MQH2ClientImpl::sendUDPPayload(std::shared_ptr<MQStreamImpl> target,
+                                    NSData *payload, MASQUECompletion completion) {
+    enqueueDatagram(target, payload, completion);
 }
 
 void MQH2ClientImpl::sendStreamData(std::shared_ptr<MQStreamImpl> target,
@@ -3463,19 +3718,14 @@ void MQH2ClientImpl::sendStreamData(std::shared_ptr<MQStreamImpl> target,
 }
 
 void MQH2ClientImpl::finishStream(std::shared_ptr<MQStreamImpl> target) {
-    (void)target;
-    finRequested = true;
-    if (session && sid >= 0) { nghttp2_session_resume_data(session, sid); }
-    flush();
-}
-
-void MQH2ClientImpl::sendUDPPayload(std::shared_ptr<MQStreamImpl> target,
-                                    NSData *payload, MASQUECompletion completion) {
-    (void)target;
-    (void)payload;
-    if (completion) {
-        completion(MASQUEError(MASQUEErrorConfig, @"h2 模式不支持 CONNECT-UDP"));
+    if (!target) { return; }
+    auto it = senders.find(target->sid);
+    if (it == senders.end()) { return; }
+    it->second->finRequested = true;
+    if (session && target->sid >= 0) {
+        nghttp2_session_resume_data(session, target->sid);
     }
+    flush();
 }
 
 void MQH2ClientImpl::extendStreamFlowControl(MQStreamImpl *target, size_t count) {
@@ -3493,48 +3743,98 @@ void MQH2ClientImpl::detachStream(MQStreamImpl *target) {
     target->configurationHandler = nil;
     target->dropPendingRead(nil);
     target->completeSends(MASQUEError(MASQUEErrorCanceled, @"流已取消"), false);
-    if (session && sid >= 0) {
-        nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, sid, NGHTTP2_CANCEL);
+    auto it = senders.find(target->sid);
+    if (it != senders.end()) { it->second->queue.clear(); }
+    if (session && target->sid >= 0 && !failed) {
+        nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, target->sid,
+                                  NGHTTP2_CANCEL);
         flush();
     }
 }
 
-void MQH2ClientImpl::markReady() {
-    if (!stream || stream->ready || stream->failureNotified) { return; }
-    ready = true;
-    stream->ready = true;
-    stream->readyPending = true;
-    // h2 没有 QUIC DATAGRAM 的路径限制；内层 MTU 沿用 CONNECT-IP 的 1280。
-    ipMaxPacketSize.store(1280);
+void MQH2ClientImpl::markReady(std::shared_ptr<MQStreamImpl> target) {
+    if (!target || target->ready || target->failureNotified) { return; }
+    target->ready = true;
+    target->readyPending = true;
+    if (target->kind == MQStreamKind::IP) {
+        // h2 没有 QUIC DATAGRAM 的路径限制；内层 MTU 沿用 CONNECT-IP 的 1280。
+        ipMaxPacketSize.store(1280);
+    }
 }
 
 /// 把 MQStreamImpl 上排队的回调交给上层（open 完成 / 收包 / 配置更新）。
-/// 与 MQClientImpl::drainStreams 的对应部分一致，但 h2 只有一条流。
+/// 与 MQClientImpl::drainStreams 的对应部分一致，区别只是 h2 可以有多条流。
 void MQH2ClientImpl::drainStreams() {
-    if (failed || !stream) { return; }
-    auto target = stream;
-    if (target->failurePending && !target->failureNotified) {
-        target->failurePending = false;
-        NSError *error = target->pendingFailure;
-        target->pendingFailure = nil;
-        target->deliverFailure(error ?: MASQUEError(MASQUEErrorStreamReset,
-                                                    @"流已失败"));
-        return;
+    if (failed) { return; }
+    // 先在回调之外投递「提交失败」这类排队的失败。
+    auto failures = std::move(pendingFailures);
+    pendingFailures.clear();
+    for (auto &entry : failures) {
+        auto stream = entry.first;
+        NSError *error = entry.second;
+        if (stream && !stream->failureNotified) { stream->deliverFailure(error); }
     }
-    if (target->readyPending) {
-        target->readyPending = false;
-        if (target->openCompletion && !target->failureNotified) {
-            void (^block)(id, NSError *) = target->openCompletion;
-            target->openCompletion = nil;
-            MASQUEIPFlow *wrapper = [[MASQUEIPFlow alloc] initWithImpl:target];
-            block(wrapper, nil);
+
+    std::vector<std::shared_ptr<MQStreamImpl>> snapshot;
+    snapshot.reserve(streams.size());
+    for (auto &entry : streams) { snapshot.push_back(entry.second); }
+
+    bool needsFlush = false;
+    for (auto &target : snapshot) {
+        if (target->failurePending && !target->failureNotified) {
+            target->failurePending = false;
+            NSError *error = target->pendingFailure;
+            target->pendingFailure = nil;
+            if (session && !failed && !target->closed && target->sid >= 0) {
+                nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, target->sid,
+                                          NGHTTP2_CANCEL);
+                needsFlush = true;
+            }
+            target->deliverFailure(error ?: MASQUEError(MASQUEErrorStreamReset,
+                                                        @"流已失败"));
+            continue;
+        }
+        if (target->readyPending) {
+            target->readyPending = false;
+            if (target->openCompletion && !target->failureNotified) {
+                void (^block)(id, NSError *) = target->openCompletion;
+                target->openCompletion = nil;
+                id wrapper = nil;
+                if (target->kind == MQStreamKind::IP) {
+                    wrapper = [[MASQUEIPFlow alloc] initWithImpl:target];
+                } else if (target->kind == MQStreamKind::UDP) {
+                    wrapper = [[MASQUEUDPFlow alloc] initWithImpl:target];
+                }
+                block(wrapper, nil);
+            }
+        }
+        if (target->failed()) { continue; }
+        if (target->kind == MQStreamKind::UDP) {
+            target->processCapsules();
+            if (!target->failed()) { target->deliverInbound(); }
+        } else if (target->kind == MQStreamKind::IP) {
+            target->processCapsules();
+            if (!target->failed()) {
+                target->deliverPackets();
+                if (target->configDirty) { target->notifyConfiguration(); }
+            }
+        } else {
+            target->drainRead();
         }
     }
-    if (target->failed()) { return; }
-    target->processCapsules();
-    if (target->failed()) { return; }
-    target->deliverPackets();
-    if (target->configDirty) { target->notifyConfiguration(); }
+
+    // 已关闭且已通知过的流可以从索引里摘掉（ObjC 包装仍持有 shared_ptr，
+    // 数据本身不受影响）。不摘会随 UDP 目标数量线性增长。
+    for (auto it = streams.begin(); it != streams.end();) {
+        auto &target = it->second;
+        if (target->closed && target->failureNotified) {
+            senders.erase(it->first);
+            it = streams.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (needsFlush) { flush(); }
 }
 
 void MQH2ClientImpl::fail(NSError *error) {
@@ -3543,12 +3843,12 @@ void MQH2ClientImpl::fail(NSError *error) {
     dead.store(true);
     failure = error ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接失败");
     MASQUELog(@"HTTP/2 连接失败: %@", failure.localizedDescription);
-    if (stream) {
-        stream->deliverFailure(failure);
+    for (auto &entry : streams) { entry.second->deliverFailure(failure); }
+    for (auto &pending : pendingOpens) {
+        if (pending.stream) { pending.stream->deliverFailure(failure); }
     }
-    sendQueue.clear();
-    stream->openCompletion = nil;
-    session = nullptr;
+    pendingOpens.clear();
+    ipStream.reset();
     // 保留 NSError 的 strong 引用到 teardown；teardown 里释放资源。
     teardown();
 }
@@ -3558,10 +3858,11 @@ void MQH2ClientImpl::shutdown() {
     shuttingDown = true;
     dead.store(true);
     NSError *canceled = MASQUEError(MASQUEErrorCanceled, @"连接已取消");
-    if (stream) {
-        stream->deliverFailure(canceled);
-        stream->openCompletion = nil;
+    for (auto &entry : streams) { entry.second->deliverFailure(canceled); }
+    for (auto &pending : pendingOpens) {
+        if (pending.stream) { pending.stream->deliverFailure(canceled); }
     }
+    pendingOpens.clear();
     teardown();
 }
 
@@ -3575,12 +3876,17 @@ void MQH2ClientImpl::teardown() {
         readSource = nullptr;
     }
     cancelWriteSource();
+    // nghttp2 的 data provider 还持有 sender 的裸指针，必须先删 session
+    // 再释放 sender。
     if (session) {
         nghttp2_session_del(session);
         session = nullptr;
     }
-    stream.reset();
-    sendQueue.clear();
+    streams.clear();
+    senders.clear();
+    pendingOpens.clear();
+    pendingFailures.clear();
+    ipStream.reset();
     out.clear();
     outOffset = 0;
     if (ssl) {

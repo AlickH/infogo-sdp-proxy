@@ -7,7 +7,12 @@
 //   - ProxyDialer.connect() → MASQUEProxyStream → HTTP/3 CONNECT TCP 回显
 //   - udpTransport() → MASQUEUDPTransport → CONNECT-UDP 回显
 //
-// 用法与服务端见 scripts/run-masque-selftest.sh。
+// 第 9 个参数可选 network（默认 h3-l4proxy）：传 "h2" 时改测
+// `network: h2` 的 CONNECT-UDP（RFC 8441 扩展 CONNECT），跳过 TCP
+// （h2 只承载 UDP；TCP 由 L3 引擎或 h3-l4proxy 负责）。
+//
+// 用法与服务端见 scripts/run-masque-selftest.sh 与
+// scripts/run-masque-h2-selftest.sh。
 
 import Foundation
 
@@ -166,6 +171,99 @@ let clientPrivateKey = args[4]
 let tcpPort = UInt16(args[5]) ?? 0
 let udpPort = UInt16(args[6]) ?? 0
 let total = Int(args[7]) ?? 0
+let networkArg = args.count > 8 ? args[8].lowercased() : "h3-l4proxy"
+
+/// 跨线程传一个结果字符串（Swift 6 的 @Sendable 闭包不允许捕获可变 var）。
+final class H2ProbeResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var message: String?
+    func set(_ value: String) { lock.lock(); message = value; lock.unlock() }
+    var value: String? { lock.lock(); defer { lock.unlock() }; return message }
+}
+
+/// `network: h2` 的 CONNECT-UDP：UDPFlowTransport 必须真正走到
+/// RFC 8441 扩展 CONNECT；TCP（本传输不承载）必须明确失败。
+func runH2UDPTest() -> Never {
+    let queue = DispatchQueue(label: "masque.swift.selftest.h2")
+    let config: [String: String] = [
+        "server": server,
+        "port": String(port),
+        "private-key": clientPrivateKey,
+        "public-key": serverPublicKey,
+        "network": "h2",
+        "udp": "true",
+    ]
+    // h2 节点在合并架构里是 CONNECT-IP L3，由 MASQUEEngine 接管；
+    // 这里确认 supports() 没有把它从 L3 抢到 L4 拨号器。
+    guard !MASQUEDialer.supports(config: config) else {
+        print("FAIL supports(network=h2) == true（应仍交给 L3 引擎）")
+        exit(2)
+    }
+    let dialer = MASQUEDialer(name: "test-h2", config: config, maps: [:])
+
+    let connectDone = DispatchSemaphore(value: 0)
+    let connectResult = H2ProbeResult()
+    dialer.connect(host: "127.0.0.1", port: udpPort, queue: queue) { result in
+        switch result {
+        case .failure(let error):
+            connectResult.set(error.localizedDescription)
+        case .success(let stream):
+            stream.cancel()
+        }
+        connectDone.signal()
+    }
+    if connectDone.wait(timeout: .now() + 10) == .timedOut {
+        print("FAIL h2 TCP 回调超时")
+        exit(3)
+    }
+    guard let message = connectResult.value else {
+        print("FAIL h2 TCP 不应成功")
+        exit(2)
+    }
+    print("PASS h2 TCP 被明确拒绝: \(message)")
+
+    guard let transport = dialer.udpTransport(host: "127.0.0.1", port: udpPort,
+                                              queue: queue) else {
+        print("FAIL h2 udpTransport == nil")
+        exit(2)
+    }
+    for size in [32, 1200, 8192] {
+        var payload = Data(count: size)
+        payload.withUnsafeMutableBytes { raw in
+            let out = raw.bindMemory(to: UInt8.self)
+            for i in 0..<size { out[i] = UInt8((i + size) % 251) }
+        }
+        if let error = transport.send(payload, host: "127.0.0.1", port: udpPort) {
+            print("FAIL h2 udp send \(size)B: \(error.localizedDescription)")
+            exit(2)
+        }
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            guard let received = transport.receive() else {
+                print("FAIL h2 udp receive \(size)B 返回 nil")
+                exit(2)
+            }
+            guard received.payload == payload else {
+                print("FAIL h2 udp \(size)B 回显不一致"
+                    + "（got \(received.payload.count)B）")
+                exit(2)
+            }
+            print("PASS h2 MASQUEUDPTransport CONNECT-UDP echo \(size)B")
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 20) == .timedOut {
+            print("FAIL h2 udp receive \(size)B 超时")
+            exit(3)
+        }
+    }
+    transport.close()
+    print("PASS masque network=h2 Swift udpTransport")
+    exit(0)
+}
+
+if networkArg == "h2" {
+    runH2UDPTest()
+}
 
 let config: [String: String] = [
     "server": server,

@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""MASQUE HTTP/2 CONNECT-IP 本地自检服务端（hyper-h2）。
+"""MASQUE HTTP/2 本地自检服务端（hyper-h2）。
 
 只用于验证 ne/Proxy/MASQUEC.mm 的 `network=h2` 传输，不是生产服务端：
 
   - TLS 1.2+ + ALPN h2，EC P-256 自签证书（打印 SERVER_PUBKEY，客户端 pin）；
-  - 接受 `CONNECT` + `cf-connect-proto: cf-connect-ip`（Cloudflare WARP
-    的 HTTP/2 CONNECT-IP 形态），2xx 之后请求流就是双向胶囊管道；
-  - 发 ADDRESS_ASSIGN(172.16.0.2/32) 与 ROUTE_ADVERTISEMENT(0/0, ::/0)；
-  - DATA 里的 capsule type 0 = 完整 IP 包，原包回显。
+  - SETTINGS 里开 ENABLE_CONNECT_PROTOCOL（RFC 8441）；
+  - CONNECT-IP：接受 `CONNECT` + `cf-connect-proto: cf-connect-ip`
+    （Cloudflare WARP 的 HTTP/2 CONNECT-IP 形态），2xx 之后请求流就是
+    双向胶囊管道；发 ADDRESS_ASSIGN(172.16.0.2/32) 与
+    ROUTE_ADVERTISEMENT(0/0, ::/0)；DATA 里的 capsule type 0 = 完整 IP 包，
+    原包回显。
+  - CONNECT-UDP：接受扩展 CONNECT（`:protocol=connect-udp`）+
+    `:path=/.well-known/masque/udp/<host>/<port>/`，按路径连到目标 UDP
+    端口做真实中继，capsule type 0 双向承载 UDP 载荷。
 
-依赖：pip install h2。启动后打印 READY / SERVER_PUBKEY，然后等待客户端。
+依赖：pip install h2。启动后打印 READY，然后等待客户端。
 """
 
 import argparse
+import re
 import socket
 import ssl
 import struct
@@ -22,6 +28,7 @@ import threading
 import h2.config
 import h2.connection
 import h2.events
+import h2.settings
 
 
 def varint(value: int) -> bytes:
@@ -65,61 +72,142 @@ ROUTE_ADVERTISEMENT = capsule(
     + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0]))
 
 
+UDP_PATH = re.compile(r"^/\.well-known/masque/udp/(.+)/([0-9]+)/$")
+
+
 class H2Connection:
-    def __init__(self, raw: socket.socket, peer: str):
+    def __init__(self, raw: socket.socket, peer: str, extended_connect: bool):
         self.raw = raw
         self.peer = peer
+        self.extended_connect = extended_connect
         self.conn = h2.connection.H2Connection(
             config=h2.config.H2Configuration(
                 client_side=False, header_encoding="utf-8"))
+        self.lock = threading.Lock()
         self.capsule_buffers: dict[int, bytes] = {}
         self.ip_streams: set[int] = set()
+        self.udp_streams: dict[int, socket.socket] = {}
 
     def transmit(self):
         self.raw.sendall(self.conn.data_to_send())
 
     def run(self):
-        self.conn.initiate_connection()
-        self.transmit()
+        with self.lock:
+            # RFC 8441：服务端在**初始 SETTINGS** 里声明扩展 CONNECT。
+            # hyper-h2 的 local_settings 赋值是「待发送的更新」，要进初始
+            # SETTINGS 只能构造一个带 initial_values 的 Settings 对象。
+            if self.extended_connect:
+                self.conn.local_settings = h2.settings.Settings(
+                    client=False,
+                    initial_values={
+                        h2.settings.SettingCodes.ENABLE_CONNECT_PROTOCOL: 1,
+                    })
+            self.conn.initiate_connection()
+            self.transmit()
         while True:
             data = self.raw.recv(65536)
             if not data:
                 return
-            events = self.conn.receive_data(data)
-            for event in events:
-                self.handle(event)
-            self.transmit()
+            with self.lock:
+                events = self.conn.receive_data(data)
+                for event in events:
+                    self.handle(event)
+                self.transmit()
 
     def handle(self, event):
         if isinstance(event, h2.events.RequestReceived):
-            headers = dict(event.headers)
-            method = headers.get(":method", "")
-            proto = headers.get("cf-connect-proto", "")
-            print(f"CONNECT_HEADERS method={method} authority={headers.get(':authority', '')} "
-                  f"proto={proto} has_protocol={':protocol' in headers}", flush=True)
-            if method == "CONNECT" and proto == "cf-connect-ip":
-                self.conn.send_headers(event.stream_id, [(":status", "200")])
-                self.conn.send_data(
-                    event.stream_id, ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT,
-                    end_stream=False)
-                self.capsule_buffers[event.stream_id] = b""
-                self.ip_streams.add(event.stream_id)
-                print(f"IP_CONNECTED stream={event.stream_id}", flush=True)
-            else:
-                self.conn.send_headers(
-                    event.stream_id,
-                    [(":status", "400"), ("content-length", "0")],
-                    end_stream=True)
-                print(f"CONNECT_REJECTED method={method} proto={proto}", flush=True)
+            self.handle_request(event)
         elif isinstance(event, h2.events.DataReceived):
             self.conn.acknowledge_received_data(
                 event.flow_controlled_length, event.stream_id)
             if event.stream_id in self.ip_streams:
                 self.handle_capsules(event.stream_id, event.data)
+            elif event.stream_id in self.udp_streams:
+                self.handle_capsules(event.stream_id, event.data)
             if event.stream_ended:
-                print(f"IP_FLOW_CLOSED stream={event.stream_id}", flush=True)
+                self.close_stream(event.stream_id)
         elif isinstance(event, h2.events.StreamEnded):
             print(f"STREAM_ENDED stream={event.stream_id}", flush=True)
+
+    def handle_request(self, event):
+        headers = dict(event.headers)
+        method = headers.get(":method", "")
+        proto = headers.get("cf-connect-proto", "")
+        protocol = headers.get(":protocol", "")
+        path = headers.get(":path", "")
+        print(f"CONNECT_HEADERS method={method} authority={headers.get(':authority', '')} "
+              f"path={path} proto={proto} protocol={protocol} "
+              f"has_protocol={':protocol' in headers}", flush=True)
+        if method == "CONNECT" and proto == "cf-connect-ip":
+            self.conn.send_headers(event.stream_id, [(":status", "200")])
+            self.conn.send_data(
+                event.stream_id, ADDRESS_ASSIGN + ROUTE_ADVERTISEMENT,
+                end_stream=False)
+            self.capsule_buffers[event.stream_id] = b""
+            self.ip_streams.add(event.stream_id)
+            print(f"IP_CONNECTED stream={event.stream_id}", flush=True)
+            return
+        if method == "CONNECT" and protocol == "connect-udp":
+            match = UDP_PATH.match(path)
+            if not match:
+                self.reject(event.stream_id, "bad connect-udp path")
+                return
+            host = match.group(1)
+            port = int(match.group(2))
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            try:
+                upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                upstream.connect((host, port))
+            except OSError as error:
+                self.reject(event.stream_id, f"udp target {host}:{port} {error}")
+                return
+            self.conn.send_headers(
+                event.stream_id,
+                [(":status", "200"), ("capsule-protocol", "?1")])
+            self.capsule_buffers[event.stream_id] = b""
+            self.udp_streams[event.stream_id] = upstream
+            threading.Thread(target=self.pump_udp_replies,
+                             args=(event.stream_id, upstream),
+                             daemon=True).start()
+            print(f"UDP_CONNECTED stream={event.stream_id} target={host}:{port}",
+                  flush=True)
+            return
+        self.reject(event.stream_id, "unsupported CONNECT form")
+
+    def reject(self, stream_id: int, reason: str):
+        self.conn.send_headers(
+            stream_id,
+            [(":status", "400"), ("content-length", "0")],
+            end_stream=True)
+        print(f"CONNECT_REJECTED stream={stream_id} {reason}", flush=True)
+
+    def close_stream(self, stream_id: int):
+        upstream = self.udp_streams.pop(stream_id, None)
+        if upstream is not None:
+            upstream.close()
+        if stream_id in self.ip_streams:
+            print(f"IP_FLOW_CLOSED stream={stream_id}", flush=True)
+
+    def pump_udp_replies(self, stream_id: int, upstream: socket.socket):
+        """把目标 UDP 端口的回包写成 DATAGRAM capsule 发回请求流。"""
+        while True:
+            try:
+                payload = upstream.recv(65536)
+            except OSError:
+                return
+            if not payload:
+                return
+            try:
+                with self.lock:
+                    if stream_id not in self.udp_streams:
+                        return
+                    self.conn.send_data(stream_id, capsule(0x00, payload),
+                                        end_stream=False)
+                    self.transmit()
+            except OSError:
+                return
+            print(f"UDP_REPLY {len(payload)}B", flush=True)
 
     def handle_capsules(self, stream_id: int, data: bytes):
         buf = self.capsule_buffers.get(stream_id, b"") + data
@@ -137,9 +225,16 @@ class H2Connection:
             payload = buf[pos:pos + length]
             buf = buf[pos + length:]
             if frame_type == 0x00:
-                print(f"IP_PACKET {len(payload)}B", flush=True)
-                self.conn.send_data(stream_id, capsule(0x00, payload),
-                                    end_stream=False)
+                upstream = self.udp_streams.get(stream_id)
+                if upstream is not None:
+                    upstream.send(payload)
+                    print(f"UDP_PAYLOAD {len(payload)}B", flush=True)
+                elif stream_id in self.ip_streams:
+                    print(f"IP_PACKET {len(payload)}B", flush=True)
+                    self.conn.send_data(stream_id, capsule(0x00, payload),
+                                        end_stream=False)
+                else:
+                    print(f"CAPSULE_NO_TARGET stream={stream_id}", flush=True)
             else:
                 print(f"CLIENT_CAPSULE type={frame_type} {len(payload)}B",
                       flush=True)
@@ -152,6 +247,9 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
+    parser.add_argument("--no-extended-connect", action="store_true",
+                        help="不发 SETTINGS_ENABLE_CONNECT_PROTOCOL，"
+                             "用于验证客户端按 RFC 8441 明确拒绝")
     args = parser.parse_args()
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -189,7 +287,8 @@ def main():
             tls.close()
             continue
 
-        def serve(connection=H2Connection(tls, peer)):
+        def serve(connection=H2Connection(tls, peer,
+                                          not args.no_extended_connect)):
             try:
                 connection.run()
             except Exception as error:  # noqa: BLE001 - 自检服务端只记录

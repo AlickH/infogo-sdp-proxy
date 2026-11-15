@@ -745,14 +745,16 @@ mihomo 的 masque 有两种形态，本仓库按配置里的 `network` 分流：
 |---|---|---|
 | `network: h3-l4proxy` | HTTP/3 普通 CONNECT（`:method=CONNECT` + `:authority=目标`），2xx 后是裸 TCP 字节流 | `MASQUEDialer`（`ProxyDialer`） |
 | `network` 为空 | CONNECT-IP（RFC 9484）L3：一条 HTTP/3 请求流承载 IP 包，地址/路由用 capsule 下发 | `MASQUEEngine`（`TunnelEngine`） |
-| `network: h2` | HTTP/2 版的 CONNECT-IP | 走 Go（未实现 h2 传输） |
-| `udp: true` | CONNECT-UDP（RFC 9298）：H3 datagram 优先，超过 1200B 走 DATAGRAM capsule | `MASQUEUDPTransport` |
+| `network: h2` | HTTP/2 版的 CONNECT-IP（Cloudflare `cf-connect-ip` 形态） | `MASQUEEngine`（`TunnelEngine`） |
+| `udp: true` | CONNECT-UDP（RFC 9298）：H3 优先用 H3 datagram，超过 1200B 走 DATAGRAM capsule；h2 用 RFC 8441 扩展 CONNECT，一律走 DATAGRAM capsule | `MASQUEUDPTransport` |
 
 **RFC 9298 的 CONNECT-UDP 只能承载 UDP**，没有把 TCP 放进去；TCP 目标走
 L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP 包。
-`MASQUEDialer.supports()` 仍只接受 `h3-l4proxy`；`network` 非空但不是
-`h3-l4proxy`（例如 `h2`）会交给共享流式引擎，由 mihomo 兜底。`network`
-为空的默认 masque 由 `MASQUEEngine` 接管，不再回退 Go。
+`MASQUEDialer.supports()` 仍只接受 `h3-l4proxy`：`network: h2`（以及空
+值）是 CONNECT-IP L3，由 `MASQUEEngine` 接管，不能被 L4 拨号器抢走。
+`MASQUEDialer` 自身在 `network: h2` 时只提供 CONNECT-UDP
+（`udpTransport`），TCP 会明确报错；这条路径与 C 层 `MASQUEC.mm` 的
+h2 CONNECT-UDP 能力一起由自检覆盖。
 
 **CONNECT-IP 的线格式**（RFC 9484）：
 - IP 包本身**不是 capsule**：§6 规定用 HTTP Datagram，
@@ -781,7 +783,11 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
     CONNECT-UDP / CONNECT-IP + TCP/UDP/IP 回显 + 客户端证书校验）；
   - `Tools/MASQUESelfTest`、`Tools/MASQUEIPSelfTest`、
     `Tools/MASQUESwiftSelfTest`、`Tools/MASQUEEngineSelfTest`：C / Swift 自检；
-  - `scripts/run-masque-selftest.sh` 一键跑全部形态。
+  - `Tools/MASQUEH2Server/masque_h2_server.py`：hyper-h2 参考服务端
+    （CONNECT-IP + CONNECT-UDP 真实 UDP 中继，初始 SETTINGS 声明扩展
+    CONNECT）；`Tools/MASQUEH2SelfTest`、`Tools/MASQUEH2UDPSelfTest`、
+    `scripts/run-masque-h2-selftest.sh` 覆盖 HTTP/2 两种形态。
+  - `scripts/run-masque-selftest.sh` 一键跑全部 HTTP/3 形态。
 - 认证：`private-key` 是 base64 SEC1 EC 私钥，C 层现场生成自签客户端证书；
   `public-key` 是 base64 PKIX 公钥，握手完成后与对端叶子证书公钥比较
   （与 mihomo 的 WARP pin 行为一致）。`skip-cert-verify` 仅用于自测。
@@ -802,6 +808,9 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
     networkChange 后重新 prepare 不丢服务端配置、probeLatency 均通过；
   - 合并 MTU 场景：向引擎投递 3000B IPv4 包，按路径上限分成 3 片
     （1132/1132/776），逐片回显后重组校验通过；
+  - h2 CONNECT-UDP：同一 h2 连接上两条并发流，32/1200/8192B 真实 UDP
+    中继回显；服务端不开 `SETTINGS_ENABLE_CONNECT_PROTOCOL` 时客户端
+    明确拒绝；h2 CONNECT-IP 与 HTTP/3 全形态回归同脚本通过；
   - 客户端证书公钥被服务端确认，服务端公钥 pin 正/负向都验证；
   - `python3 Tools/MASQUEServer/vectors.py` 校验 varint/H3 帧/capsule 的
     离线线格式。
