@@ -1,0 +1,526 @@
+import Foundation
+
+/// 合并模式下的原生 MASQUE CONNECT-IP（RFC 9484）L3 引擎。
+///
+/// 与 WireGuard / OpenVPN 同类：透传原始 IP 包，不做用户态 TCP 终结。
+///   - `deliver`：utun 收到的 IP 包 → HTTP Datagram（Context ID 0）→ 服务端；
+///   - 服务端回来的 IP 包 → `onOutbound` → PacketDispatcher 写回同一个 utun。
+///
+/// 地址和路由来自 CONNECT-IP 的 capsule：
+///   - ADDRESS_ASSIGN(0x01) → `addresses`（utun 上的本地地址）
+///   - ROUTE_ADVERTISEMENT(0x03) → `routes`（哪些目标进这条隧道）
+/// 两者都要等隧道建立后才知道，所以拿到后通过 `networkChange` 让
+/// MergedProvider 重新下发 utun 设置（与 OpenVPN 的 PUSH_REPLY 相同）。
+///
+/// IP 包本身**不是** capsule：RFC 9484 §6 规定用 HTTP Datagram，
+/// 载荷 = Context ID(varint，IP 包为 0) + 完整 IP 包。
+final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
+    let name: String
+
+    private(set) var routes: [String] = []
+    private(set) var addresses: [String] = []
+    private(set) var dnsServers: [String] = []
+    let dnsMatchDomain = ""
+    private(set) var mtu = 1280
+    private(set) var outboundTargets: [String] = []
+
+    /// 三层透传：源地址由分类器改写成 CONNECT-IP 分配的地址。
+    var terminatesFlows: Bool { false }
+    var tunnelSourceAddress: String? {
+        lock.lock(); defer { lock.unlock() }
+        return Self.sourceAddress(from: addresses)
+    }
+
+    private struct Config {
+        let server: String
+        let port: UInt16
+        let sni: String
+        let privateKey: String
+        let publicKey: String
+        let skipVerify: Bool
+        let uri: String
+        let ipv4: String?
+        let ipv6: String?
+        let mtu: Int
+        let routes: [String]
+        let remoteAddress: String
+    }
+
+    private let lock = NSLock()
+    private var config: Config?
+    private var configError: String?
+    private var connection: MASQUEConnection?
+    private var flow: MASQUEIPFlow?
+    private var running = false
+    private var failedState = false
+    private var outbound: ((Data) -> Void)?
+    private var networkChange: (() -> Void)?
+
+    /// ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT 是「全量替换」语义：
+    /// 最新一次 capsule 就是当前完整列表（空列表 = 全部撤销）。
+    private var hasAddressAssignment = false
+    private var hasRouteAdvertisement = false
+    private var discoveredAddresses: [String] = []
+    private var discoveredRoutes: [String] = []
+
+    private var lastPacketAt: Date?
+    private var rxPackets: UInt64 = 0
+    private var rxBytes: UInt64 = 0
+    private var txPackets: UInt64 = 0
+    private var txBytes: UInt64 = 0
+
+    init(name: String) {
+        self.name = name
+    }
+
+    // MARK: - 生命周期
+
+    /// 只算静态的地址 / 路由 / MTU。服务端下发的值要等 start() 之后，
+    /// 拿到后通过 networkChange 重算并重下发。
+    func prepare(config: [String: Any]) {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            let parsed = try Self.parse(config)
+            self.config = parsed
+            self.configError = nil
+            outboundTargets = [parsed.remoteAddress]
+        } catch {
+            self.config = nil
+            self.configError = error.localizedDescription
+            outboundTargets = []
+        }
+        recomputeLocked()
+    }
+
+    private func recomputeLocked() {
+        guard let config else {
+            routes = []
+            addresses = []
+            dnsServers = []
+            mtu = 1280
+            return
+        }
+        if hasAddressAssignment {
+            addresses = discoveredAddresses
+        } else {
+            addresses = [config.ipv4, config.ipv6].compactMap { $0 }
+        }
+        if hasRouteAdvertisement {
+            routes = discoveredRoutes
+        } else {
+            routes = config.routes
+        }
+        // 本机隧道地址必须有一条回程路由，否则内核会把回包按物理网卡送走
+        // （与 OpenVPN 把 ifconfig 网段补进 routes 的处理同理）。
+        for address in addresses where !address.contains(":") {
+            guard let host = address.split(separator: "/").first.map(String.init),
+                  let ip = IPPrefix.parseIP(host) else { continue }
+            let covered = routes.contains { cidr in
+                IPPrefix(cidr: cidr)?.contains(ip) == true
+            }
+            if !covered { routes.append(address) }
+        }
+        var seen = Set<String>()
+        routes = routes.filter { seen.insert($0).inserted }
+        mtu = config.mtu
+    }
+
+    func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
+        prepare(config: config)
+        lock.lock()
+        let parsed = self.config
+        let error = self.configError
+        lock.unlock()
+        if let error {
+            completion(MASQUEEngineError.config(error))
+            return
+        }
+        guard let parsed else {
+            completion(MASQUEEngineError.config("masque CONNECT-IP 配置为空"))
+            return
+        }
+
+        let conn = MASQUEConnection(host: parsed.server, port: parsed.port,
+                                    sni: parsed.sni,
+                                    privateKey: parsed.privateKey,
+                                    publicKey: parsed.publicKey,
+                                    skipCertVerify: parsed.skipVerify)
+        lock.lock()
+        let oldFlow = flow
+        let oldConn = connection
+        connection = conn
+        running = false
+        failedState = false
+        flow = nil
+        sendErrorCount = 0
+        oversizeIPv6Logged = false
+        lock.unlock()
+        oldFlow?.packetHandler = nil
+        oldFlow?.configurationHandler = nil
+        oldFlow?.failureHandler = nil
+        oldFlow?.cancel()
+        oldConn?.cancel()
+
+        conn.openIP(withURI: parsed.uri) { [weak self] flow, openError in
+            guard let self else {
+                flow?.cancel()
+                return
+            }
+            guard let flow else {
+                self.lock.lock()
+                self.running = false
+                self.failedState = true
+                self.flow = nil
+                self.connection = nil
+                self.lock.unlock()
+                conn.cancel()
+                let message = openError?.localizedDescription ?? "unknown"
+                Diag.log("masque", "\(self.name) CONNECT-IP 建立失败: \(message)")
+                completion(MASQUEEngineError.transport("masque CONNECT-IP: \(message)"))
+                return
+            }
+            self.lock.lock()
+            self.flow = flow
+            self.running = true
+            self.lastPacketAt = nil
+            self.lock.unlock()
+
+            flow.packetHandler = { [weak self] packet in
+                self?.handlePacket(packet)
+            }
+            flow.configurationHandler = { [weak self] addresses, routes,
+                                          addressesAssigned, routesAdvertised in
+                self?.handleConfiguration(addresses: addresses, routes: routes,
+                                          addressesAssigned: addressesAssigned,
+                                          routesAdvertised: routesAdvertised)
+            }
+            flow.failureHandler = { [weak self] failure in
+                self?.handleFailure(failure)
+            }
+            Diag.log("masque", "\(self.name) CONNECT-IP 已建立 uri=\(parsed.uri)")
+            completion(nil)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        let flow = self.flow
+        let conn = self.connection
+        self.flow = nil
+        self.connection = nil
+        running = false
+        failedState = false
+        hasAddressAssignment = false
+        hasRouteAdvertisement = false
+        discoveredAddresses = []
+        discoveredRoutes = []
+        lastPacketAt = nil
+        lock.unlock()
+        flow?.packetHandler = nil
+        flow?.configurationHandler = nil
+        flow?.failureHandler = nil
+        flow?.cancel()
+        conn?.cancel()
+        lock.lock()
+        recomputeLocked()
+        lock.unlock()
+        Diag.log("masque", "\(name) 已停止")
+    }
+
+    // MARK: - 数据面
+
+    func deliver(_ packet: Data, domain: String?, policy: String?) {
+        lock.lock()
+        let flow = self.flow
+        let active = running
+        let mtu = self.mtu
+        let pathLimit = flow.map { Int($0.maxPacketSize) } ?? 1200
+        let innerMTU = max(576, min(mtu, pathLimit))
+        if active {
+            txPackets += 1
+            txBytes += UInt64(packet.count)
+            lastPacketAt = Date()
+        }
+        lock.unlock()
+        guard active, let flow else { return }
+
+        // 合并隧道的 utun MTU 取所有引擎的最大值（常见是 1500），而
+        // CONNECT-IP 的内层 MTU 是 1280。内核按 1500 产生的 IPv4 包必须
+        // 在进隧道前分片，否则会超过 QUIC DATAGRAM 上限被丢掉。
+        if (packet.first ?? 0) >> 4 == 4 && packet.count > innerMTU {
+            let fragments = Self.ipv4Fragments(packet, mtu: innerMTU)
+            if fragments.count > 1 {
+                for fragment in fragments {
+                    flow.sendPacket(fragment) { [weak self] error in
+                        guard let self, let error else { return }
+                        self.logSendError(error)
+                    }
+                }
+                return
+            }
+        } else if (packet.first ?? 0) >> 4 == 6 && packet.count > innerMTU {
+            logOversizeIPv6(packet.count)
+            return
+        }
+        flow.sendPacket(packet) { [weak self] error in
+            guard let self, let error else { return }
+            // 单个包发不出去通常是 MTU/队列问题；限流写日志，避免刷屏。
+            self.logSendError(error)
+        }
+    }
+
+    /// IPv4 分片：保留原 IP 头（含选项），按 mtu 切载荷，重算头校验和。
+    /// 合并隧道 utun MTU 是 1500 时这是 CONNECT-IP 能承载大包的必要处理。
+    static func ipv4Fragments(_ packet: Data, mtu: Int) -> [Data] {
+        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return [packet] }
+        let ihl = Int(packet[0] & 0x0f) * 4
+        guard ihl >= 20, ihl <= packet.count, mtu > ihl else { return [packet] }
+        let maxPayload = ((mtu - ihl) / 8) * 8
+        guard maxPayload >= 8 else { return [packet] }
+        let header = Data(packet[0..<ihl])
+        let payload = Data(packet[ihl...])
+        var fragments: [Data] = []
+        var offset = 0
+        while offset < payload.count {
+            let take = min(maxPayload, payload.count - offset)
+            let last = offset + take >= payload.count
+            var fragment = Data(header)
+            let total = ihl + take
+            fragment[2] = UInt8((total >> 8) & 0xff)
+            fragment[3] = UInt8(total & 0xff)
+            var flagsOffset = UInt16(offset / 8) & 0x1fff
+            if !last { flagsOffset |= 0x2000 }   // MF；DF 清零
+            fragment[6] = UInt8((flagsOffset >> 8) & 0xff)
+            fragment[7] = UInt8(flagsOffset & 0xff)
+            fragment[10] = 0
+            fragment[11] = 0
+            var sum: UInt32 = 0
+            var i = 0
+            while i + 1 < ihl {
+                sum += (UInt32(fragment[i]) << 8) | UInt32(fragment[i + 1])
+                i += 2
+            }
+            if i < ihl { sum += UInt32(fragment[i]) << 8 }
+            while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+            let checksum = ~UInt16(sum & 0xffff)
+            fragment[10] = UInt8(checksum >> 8)
+            fragment[11] = UInt8(checksum & 0xff)
+            fragment.append(payload[offset..<(offset + take)])
+            fragments.append(fragment)
+            offset += take
+        }
+        return fragments.isEmpty ? [packet] : fragments
+    }
+
+    private var oversizeIPv6Logged = false
+    private func logOversizeIPv6(_ size: Int) {
+        lock.lock()
+        let shouldLog = !oversizeIPv6Logged
+        oversizeIPv6Logged = true
+        lock.unlock()
+        if shouldLog {
+            Diag.log("masque", "\(name) IPv6 包 \(size)B 超过 MTU；"
+                + "合并架构未安装 IPv6 路由，丢弃")
+        }
+    }
+
+    func onOutbound(_ handler: @escaping (Data) -> Void) {
+        outbound = handler
+    }
+
+    func setNetworkChangeHandler(_ handler: @escaping () -> Void) {
+        networkChange = handler
+    }
+
+    private func handlePacket(_ packet: Data) {
+        lock.lock()
+        rxPackets += 1
+        rxBytes += UInt64(packet.count)
+        lastPacketAt = Date()
+        let handler = outbound
+        lock.unlock()
+        handler?(packet)
+    }
+
+    private func handleConfiguration(addresses: [String], routes: [String],
+                                     addressesAssigned: Bool,
+                                     routesAdvertised: Bool) {
+        lock.lock()
+        if addressesAssigned {
+            discoveredAddresses = addresses
+            hasAddressAssignment = true
+        }
+        if routesAdvertised {
+            discoveredRoutes = routes
+            hasRouteAdvertisement = true
+        }
+        let oldAddresses = self.addresses
+        let oldRoutes = self.routes
+        recomputeLocked()
+        let changed = oldAddresses != self.addresses || oldRoutes != self.routes
+        let newAddresses = self.addresses
+        let newRoutes = self.routes
+        let change = networkChange
+        lock.unlock()
+
+        Diag.log("masque", "\(name) CONNECT-IP 配置: 地址=\(newAddresses) "
+            + "路由=\(newRoutes.count)条" + (changed ? "（重下发）" : ""))
+        guard changed, let change else { return }
+        // C 回调在自己的串行队列上；重下发网络设置不能阻塞它。
+        DispatchQueue.global(qos: .userInitiated).async { change() }
+    }
+
+    private func handleFailure(_ error: Error) {
+        lock.lock()
+        running = false
+        failedState = true
+        let conn = connection
+        flow = nil
+        connection = nil
+        lock.unlock()
+        conn?.cancel()
+        Diag.log("masque", "\(name) CONNECT-IP 中断: \(error.localizedDescription)")
+    }
+
+    private var sendErrorCount = 0
+    private func logSendError(_ error: Error) {
+        lock.lock()
+        sendErrorCount += 1
+        let count = sendErrorCount
+        lock.unlock()
+        if count <= 5 || count % 100 == 0 {
+            Diag.log("masque", "\(name) CONNECT-IP 发包失败(\(count)): "
+                + error.localizedDescription)
+        }
+    }
+
+    // MARK: - 状态
+
+    func health() -> Bool? {
+        lock.lock(); defer { lock.unlock() }
+        if failedState { return false }
+        guard let connection else { return nil }
+        return running && flow != nil && connection.usable
+    }
+
+    func freshness() -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard let lastPacketAt else { return nil }
+        return Date().timeIntervalSince(lastPacketAt)
+    }
+
+    /// CONNECT-IP 没有拨号接口；这里用 QUIC 连接的平滑 RTT 作为路径延迟。
+    /// 它衡量的是到 MASQUE 端点的往返，与 WG 的握手 RTT 同类，不能跨协议比较。
+    func probeLatency(completion: @escaping (Double?) -> Void) {
+        lock.lock()
+        let conn = connection
+        let active = running
+        lock.unlock()
+        guard active, let conn else {
+            completion(nil)
+            return
+        }
+        conn.getRTTMilliseconds { milliseconds in
+            completion(milliseconds > 0 ? milliseconds / 1000.0 : nil)
+        }
+    }
+
+    func logStatus(_ reason: String) {
+        lock.lock()
+        let active = running
+        let addresses = self.addresses
+        let routes = self.routes
+        let rxPackets = self.rxPackets
+        let txPackets = self.txPackets
+        let rxBytes = self.rxBytes
+        let txBytes = self.txBytes
+        lock.unlock()
+        Diag.log("masque", "\(name) 状态(\(reason))："
+            + (active ? "已连接" : "未连接")
+            + " 地址=\(addresses) 路由=\(routes.count)条"
+            + " rx=\(rxPackets)包/\(rxBytes)B tx=\(txPackets)包/\(txBytes)B")
+    }
+
+    func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
+        completion(nil)
+    }
+
+    // MARK: - 配置
+
+    private static func text(_ value: Any?) -> String? {
+        if let s = value as? String { return s }
+        if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    private static func int(_ value: Any?) -> Int? {
+        if let i = value as? Int { return i }
+        if let n = value as? NSNumber { return n.intValue }
+        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    private static func stringList(_ value: Any?) -> [String] {
+        if let list = value as? [String] { return list.filter { !$0.isEmpty } }
+        if let raw = value as? String {
+            return raw.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        return []
+    }
+
+    private static func parse(_ config: [String: Any]) throws -> Config {
+        guard let server = text(config["server"]), !server.isEmpty else {
+            throw MASQUEEngineError.config("masque 需要 server")
+        }
+        guard let port = int(config["port"]), (1...65535).contains(port) else {
+            throw MASQUEEngineError.config("masque 需要合法 port")
+        }
+        guard let privateKey = text(config["private-key"]), !privateKey.isEmpty,
+              let publicKey = text(config["public-key"]), !publicKey.isEmpty else {
+            throw MASQUEEngineError.config("masque 需要 private-key 与 public-key")
+        }
+        let sni = text(config["sni"]) ?? text(config["servername"]) ?? server
+        let skip = ["true", "1", "yes"].contains(
+            (text(config["skip-cert-verify"]) ?? "").lowercased())
+        let uri = text(config["uri"]).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "https://cloudflareaccess.com"
+        let ipv4 = text(config["ip"]).flatMap { $0.isEmpty ? nil : $0 }
+        let ipv6 = text(config["ipv6"]).flatMap { $0.isEmpty ? nil : $0 }
+        let configuredMTU = int(config["mtu"]) ?? 1280
+        // 内层 IP 包要装进外层 QUIC DATAGRAM；1280 是 mihomo/WARP 的默认值，
+        // 再大就可能超过外层路径 MTU（1252/1452 的包加 QSID/Context ID 开销）。
+        let mtu = min(max(configuredMTU, 576), 1280)
+        let routes = stringList(config["routes"])
+        return Config(server: server, port: UInt16(port),
+                      sni: sni.isEmpty ? server : sni,
+                      privateKey: privateKey, publicKey: publicKey,
+                      skipVerify: skip, uri: uri,
+                      ipv4: ipv4, ipv6: ipv6, mtu: mtu,
+                      routes: routes,
+                      remoteAddress: "\(server):\(port)")
+    }
+
+    private enum MASQUEEngineError: LocalizedError {
+        case config(String)
+        case transport(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .config(let message): return "MASQUE 配置无效：\(message)"
+            case .transport(let message): return "MASQUE 连接失败：\(message)"
+            }
+        }
+    }
+
+    private static func sourceAddress(from addresses: [String]) -> String? {
+        for address in addresses where !address.contains(":") {
+            if let host = address.split(separator: "/").first.map(String.init) {
+                return host
+            }
+        }
+        return nil
+    }
+}

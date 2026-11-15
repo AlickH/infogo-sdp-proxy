@@ -64,7 +64,7 @@ enum NativeProxyTypes {
               hint: "QUIC + JLS：填 server / port / username / password"),
         .init(type: "masque", title: "MASQUE",
               hint: "HTTP/3：填 server / port / private-key / public-key；"
-                  + "network=h3-l4proxy 走原生（TCP）；udp=true 时走 CONNECT-UDP"),
+                  + "默认走 CONNECT-IP L3（ip/uri），network=h3-l4proxy 走 L4 TCP"),
     ]
 
     /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria2/snell）与

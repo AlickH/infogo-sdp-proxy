@@ -37,6 +37,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class MASQUEStream;
 @class MASQUEUDPFlow;
+@class MASQUEIPFlow;
 
 FOUNDATION_EXPORT NSErrorDomain const MASQUEErrorDomain;
 
@@ -97,6 +98,15 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
            completion:(void (^)(MASQUEUDPFlow * _Nullable flow,
                                NSError * _Nullable error))completion;
 
+/// 打开一条 CONNECT-IP 隧道（RFC 9484，L3）。uri 是请求的目标 URI
+/// （mihomo 默认 https://cloudflareaccess.com），决定 :scheme/:authority/:path。
+- (void)openIPWithURI:(NSString *)uri
+           completion:(void (^)(MASQUEIPFlow * _Nullable flow,
+                               NSError * _Nullable error))completion;
+
+/// 当前 QUIC 连接的平滑 RTT（毫秒；未就绪返回 0）。completion 在内部队列执行。
+- (void)getRTTMilliseconds:(void (^)(double milliseconds))completion;
+
 /// 彻底关闭连接，所有在途流收到错误。
 - (void)cancel;
 
@@ -134,6 +144,37 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
 @property (nonatomic, copy, nullable) void (^receiveHandler)(NSData *payload);
 
 /// 连接层失败；之后不会再有 receiveHandler 回调。
+@property (nonatomic, copy, nullable) void (^failureHandler)(NSError *error);
+
+/// 立即取消请求流。
+- (void)cancel;
+
+@end
+
+/// 一条 CONNECT-IP 隧道（RFC 9484）。IP 包用 HTTP Datagram 承载：
+/// Context ID=0(varint) + 完整 IP 包；capsule 只用于地址/路由配置。
+@interface MASQUEIPFlow : NSObject
+
+/// 当前 QUIC 路径能承载的最大 IP 包（字节，已扣掉 QSID/Context ID/AEAD
+/// 开销）。未就绪时返回 1200。引擎按 min(mtu, 这个值) 分片。
+@property (nonatomic, readonly) NSUInteger maxPacketSize;
+
+/// 发送一个完整 IP 包（IPv4 或 IPv6）。
+- (void)sendPacket:(NSData *)packet completion:(MASQUECompletion)completion;
+
+/// 收到一个完整 IP 包（Context ID=0）时回调（内部队列）。
+@property (nonatomic, copy, nullable) void (^packetHandler)(NSData *packet);
+
+/// ADDRESS_ASSIGN / ROUTE_ADVERTISEMENT 更新时回调（内部队列）。
+/// addresses / routes 都是 CIDR 字符串；routes 已把 start/end 区间
+/// 展开成前缀列表（RFC 9484 的 ROUTE_ADVERTISEMENT 是区间表示）。
+/// addressesAssigned / routesAdvertised 表示这次回调里对应字段是否真的收到过
+/// 服务端 capsule：空列表 + NO 表示「还没收到」，空列表 + YES 表示「全部撤销」。
+@property (nonatomic, copy, nullable) void (^configurationHandler)(
+    NSArray<NSString *> *addresses, NSArray<NSString *> *routes,
+    BOOL addressesAssigned, BOOL routesAdvertised);
+
+/// 连接层失败；之后不会再有 packetHandler / configurationHandler 回调。
 @property (nonatomic, copy, nullable) void (^failureHandler)(NSError *error);
 
 /// 立即取消请求流。

@@ -128,7 +128,7 @@
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
 | 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
-| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque 需 HTTP/3 + UDP 数据面 |
+| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（真实 WARP 端点待验证） |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生；sudoku ✅ TCP；shadowquic 需 QUIC+JLS；openvpn 是 L3 隧道不是代理 |
 | 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
@@ -656,9 +656,8 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   接完整的 ngtcp2 状态机、JLS 扩展与 Brutal 拥塞控制，工作量远超一个
   dialer；当前仍走 mihomo。
 - **MASQUE**：CONNECT-UDP（RFC 9298）/ CONNECT-IP（RFC 9484）需要
-  HTTP/3 + QPACK + capsule，并且要有一条 UDP 数据面把目标 UDP 包送进隧道。
-  本仓库转发层目前是 TCP-only；mihomo 的实现也是 L3/L4 隧道 + 用户态栈。
-  当前仍走 mihomo。
+  HTTP/3 + QPACK + capsule。现已用 SDPTransport 的 ngtcp2/nghttp3 原生实现：
+  L4 CONNECT、CONNECT-UDP、CONNECT-IP L3 引擎；详见 4.30。
 
 ### 4.29 订阅覆盖快照
 
@@ -673,56 +672,83 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
 | ss | 2 | Swift Shadowsocks（TCP + 经典/2022 AES UDP） |
 
 也就是说用户当前订阅里的**所有代理节点类型**都已走原生实现（TCP；
-trojan/ss/anytls 的 UDP 仍未接）。mihomo 仍链接在产物里，但只为
-snell/mieru/sudoku/shadowquic/openvpn/masque 等**未迁移的长尾**保留。
+trojan/ss/anytls 的 UDP 仍未接）。mihomo 仍链接在产物里，但只为尚未迁移的
+变体（HY2 UDP、TUIC UDP、SSR auth 组合等）保留。
 
-### 4.30 MASQUE（原生 L4 CONNECT + CONNECT-UDP；CONNECT-IP L3 仍走 Go）
+### 4.30 MASQUE（L4 CONNECT + CONNECT-UDP + CONNECT-IP L3，全部原生）
 
-**形态先说清楚**：RFC 9298 的 CONNECT-UDP **只能承载 UDP**，没有把 TCP
-放进去。要承载 TCP 目标，标准手段只有两种：
+mihomo 的 masque 有两种形态，本仓库按配置里的 `network` 分流：
 
-1. HTTP/3 普通 CONNECT（`:method=CONNECT` + `:authority=目标`），2xx 后
-   请求流就是裸 TCP 字节管道。mihomo 的 `network: h3-l4proxy` 与
-   Cloudflare `consumer-masque-proxy` 就是这种 L4 端点；
-2. CONNECT-IP（RFC 9484）+ 用户态 IP 栈（mihomo 默认的 MASQUE 形态）。
+| 配置 | 形态 | 原生实现 |
+|---|---|---|
+| `network: h3-l4proxy` | HTTP/3 普通 CONNECT（`:method=CONNECT` + `:authority=目标`），2xx 后是裸 TCP 字节流 | `MASQUEDialer`（`ProxyDialer`） |
+| `network` 为空 | CONNECT-IP（RFC 9484）L3：一条 HTTP/3 请求流承载 IP 包，地址/路由用 capsule 下发 | `MASQUEEngine`（`TunnelEngine`） |
+| `network: h2` | HTTP/2 版的 CONNECT-IP | 走 Go（未实现 h2 传输） |
+| `udp: true` | CONNECT-UDP（RFC 9298）：H3 datagram 优先，超过 1200B 走 DATAGRAM capsule | `MASQUEUDPTransport` |
 
-本轮实现的是 **1 + CONNECT-UDP**：`MASQUEDialer` 的 TCP 走 HTTP/3 CONNECT，
-`udpTransport` 走 RFC 9298（H3 datagram 优先，超过 1200 字节的载荷走
-DATAGRAM capsule）。默认 `masque`（`network` 为空）是 CONNECT-IP L3，
-需要把隧道接进单一 utun 并配一个用户态 TCP 栈，不在本轮范围，继续走 Go；
-`MASQUEDialer.supports()` 对它会返回 false，日志里能看到「原生实现不支持
-该配置，仍走 Go」。
+**RFC 9298 的 CONNECT-UDP 只能承载 UDP**，没有把 TCP 放进去；TCP 目标走
+L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP 包。
+`MASQUEDialer.supports()` 仍只接受 `h3-l4proxy`；`network` 非空但不是
+`h3-l4proxy`（例如 `h2`）会交给共享流式引擎，由 mihomo 兜底。`network`
+为空的默认 masque 由 `MASQUEEngine` 接管，不再回退 Go。
+
+**CONNECT-IP 的线格式**（RFC 9484）：
+- IP 包本身**不是 capsule**：§6 规定用 HTTP Datagram，
+  载荷 = `Context ID(varint, IP 包为 0) + 完整 IP 包`；
+- capsule 只用于配置：`0x01 ADDRESS_ASSIGN`（分配地址）、
+  `0x02 ADDRESS_REQUEST`、`0x03 ROUTE_ADVERTISEMENT`（start/end 区间）；
+- 客户端在 2xx 后发一条 `ROUTE_ADVERTISEMENT`（IPv4/IPv6 全部、协议 0），
+  与 mihomo `AdvertiseRoute(0.0.0.0/0, ::/0)` 一致；
+- 收到 `ADDRESS_ASSIGN` → `addresses`，收到 `ROUTE_ADVERTISEMENT` →
+  `routes`（区间在 C 层展开成 CIDR）；两者都是全量替换语义。拿到后
+  `MASQUEEngine` 通过 `setNetworkChangeHandler` 让 MergedProvider 重算
+  并重下发 utun 设置（与 OpenVPN 的 PUSH_REPLY 相同）。
+- IP 包大小按 ngtcp2 的 `path max tx udp payload` 算（扣掉 QSID/Context ID/
+  AEAD）。合并隧道的 utun MTU 取所有引擎的最大值（常见 1500），而
+  CONNECT-IP 内层只能装下约 1135～1387B；`MASQUEEngine` 在发送前做 IPv4
+  分片，避免大包被 QUIC DATAGRAM 丢弃。
 
 - 文件：
   - `ne/Proxy/MASQUEC.h/.mm`：ngtcp2 + nghttp3 + BoringSSL 的 HTTP/3
-    客户端（SETTINGS、control/QPACK 流、CONNECT、CONNECT-UDP、
-    capsule 编解码、H3 datagram、QPACK 由 nghttp3 负责）；
-  - `ne/Proxy/MASQUEDialer.swift`：`ProxyDialer` + `MASQUEProxyStream` +
-    `MASQUEUDPTransport`（TCP 复用一条 HTTP/3 连接，UDP 每目标一条请求流）；
+    客户端；SETTINGS、control/QPACK 流、CONNECT、CONNECT-UDP、
+    CONNECT-IP、capsule 编解码、H3 datagram（QPACK 由 nghttp3 负责）；
+  - `ne/Proxy/MASQUEDialer.swift`：L4 `ProxyDialer` + `MASQUEUDPTransport`；
+  - `ne/Merged/MASQUEEngine.swift`：CONNECT-IP L3 引擎（`deliver` 封 IP 包、
+    `onOutbound` 解包、动态地址/路由、health / freshness / probeLatency）；
   - `Tools/MASQUEServer/masque_server.py`：aioquic 自检服务端（CONNECT /
-    CONNECT-UDP + TCP/UDP 回显 + 客户端证书校验）；
-  - `Tools/MASQUESelfTest/main.mm`、`Tools/MASQUESwiftSelfTest/main.swift`：
-    C 层与 Swift 层自检；`scripts/run-masque-selftest.sh` 一键跑两种承载。
+    CONNECT-UDP / CONNECT-IP + TCP/UDP/IP 回显 + 客户端证书校验）；
+  - `Tools/MASQUESelfTest`、`Tools/MASQUEIPSelfTest`、
+    `Tools/MASQUESwiftSelfTest`、`Tools/MASQUEEngineSelfTest`：C / Swift 自检；
+  - `scripts/run-masque-selftest.sh` 一键跑全部形态。
 - 认证：`private-key` 是 base64 SEC1 EC 私钥，C 层现场生成自签客户端证书；
   `public-key` 是 base64 PKIX 公钥，握手完成后与对端叶子证书公钥比较
   （与 mihomo 的 WARP pin 行为一致）。`skip-cert-verify` 仅用于自测。
 - 已支持配置：`server` / `port` / `private-key` / `public-key` / `sni` /
-  `skip-cert-verify` / `network: h3-l4proxy` / `udp: true`。
-- 仍走 Go：`network` 为空（CONNECT-IP L3）、`remote-dns-resolve`、`dns`、
-  `congestion-controller`、`cwnd`、`bbr-profile`（未实现就不静默忽略）。
+  `skip-cert-verify` / `uri` / `ip` / `ipv6` / `mtu` / `routes` /
+  `network: h3-l4proxy` / `udp: true`。
+- L4 变体仍走 Go：`remote-dns-resolve`、`dns`、`congestion-controller`、
+  `cwnd`、`bbr-profile`（`supports()` 返回 false，不静默忽略）。
+  L3 引擎不使用这些选项：CONNECT-IP 只按服务端下发的地址/路由转发。
 - 验证（本机 aioquic 服务端）：
   `MASQUE_PYTHON=build/masque-venv/bin/python ./scripts/run-masque-selftest.sh`
-  - HTTP/3 CONNECT：1MB TCP 回显 + FIN/EOF；
+  - L4 CONNECT：1MB TCP 回显 + FIN/EOF；
   - CONNECT-UDP：H3 datagram 与 capsule 两种承载（100B / 2000B / 32B /
     20000B，其中 20000B 覆盖 4 字节 varint）；
-  - 客户端证书公钥被服务端确认，服务端公钥 pin 生效；
-  - Swift 层 `MASQUEDialer` + `MASQUEUDPTransport` 256KB TCP 回显 + UDP 回显；
+  - CONNECT-IP：ADDRESS_ASSIGN=172.16.0.2/32、ROUTE_ADVERTISEMENT 得到
+    0.0.0.0/0 与 ::/0，客户端 ROUTE_ADVERTISEMENT 被服务端收到，IP 包
+    （Context ID 0）双向回显；`MASQUEEngine` 的 deliver → onOutbound、
+    networkChange 后重新 prepare 不丢服务端配置、probeLatency 均通过；
+  - 合并 MTU 场景：向引擎投递 3000B IPv4 包，按路径上限分成 3 片
+    （1132/1132/776），逐片回显后重组校验通过；
+  - 客户端证书公钥被服务端确认，服务端公钥 pin 正/负向都验证；
   - `python3 Tools/MASQUEServer/vectors.py` 校验 varint/H3 帧/capsule 的
     离线线格式。
-- 未验证：真实 Cloudflare WARP 账号（`consumer-masque.cloudflareclient.com`
-  / `consumer-masque-proxy.cloudflareclient.com`）；`h3-l4proxy` 端点是否
-  接受 CONNECT-UDP 取决于服务端（mihomo 明确说 L4 模式不支持 UDP，本实现
-  会按 RFC 9298 尝试，失败时该 UDP 流报错而不是静默改道）。
+- 未验证 / 已知边界：真实 Cloudflare WARP 账号
+  （`consumer-masque.cloudflareclient.com` /
+  `consumer-masque-proxy.cloudflareclient.com`）未实测；合并架构的 utun
+  路由目前只安装 IPv4（`buildSettings` 过滤 IPv6），CONNECT-IP 的 IPv6
+  地址/路由会被记录但不会进内核路由表；CONNECT-IP 是透传 L3，没有用户态
+  TCP 栈，TCP 由系统内核产生 IP 包（MTU 默认 1280，IPv4 可用）。
 
 ## 五、参考实现
 

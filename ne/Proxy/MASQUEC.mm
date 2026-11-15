@@ -167,11 +167,208 @@ static std::string mq_authority(const std::string &host, uint16_t port,
     return out;
 }
 
+
+// ── CONNECT-IP capsule 解析 ───────────────────────────────────────────────
+//
+// RFC 9484 里只有三种与 IP 配置有关的 capsule：
+//   0x01 ADDRESS_ASSIGN      （peer → 本端，分配地址）
+//   0x02 ADDRESS_REQUEST     （本端 → peer，请求地址；本实现不发）
+//   0x03 ROUTE_ADVERTISEMENT （双方，声明可路由的 start/end 区间）
+// IP 包本身**不是** capsule：RFC 9484 §6 规定用 HTTP Datagram，
+// 载荷 = Context ID(varint, IP 包为 0) + 完整 IP 包。
+
+struct MQU128 {
+    uint64_t hi = 0;
+    uint64_t lo = 0;
+};
+
+static bool mq_u128_leq(MQU128 a, MQU128 b) {
+    return a.hi < b.hi || (a.hi == b.hi && a.lo <= b.lo);
+}
+
+static MQU128 mq_u128_add(MQU128 a, MQU128 b) {
+    MQU128 out;
+    out.lo = a.lo + b.lo;
+    out.hi = a.hi + b.hi + (out.lo < a.lo ? 1 : 0);
+    return out;
+}
+
+static int mq_u128_trailing_zeros(MQU128 v) {
+    if (v.lo != 0) { return __builtin_ctzll(v.lo); }
+    if (v.hi != 0) { return 64 + __builtin_ctzll(v.hi); }
+    return 128;
+}
+
+static MQU128 mq_u128_from_bytes(const uint8_t *p) {
+    MQU128 out;
+    for (int i = 0; i < 8; i++) { out.hi = (out.hi << 8) | p[i]; }
+    for (int i = 8; i < 16; i++) { out.lo = (out.lo << 8) | p[i]; }
+    return out;
+}
+
+static std::string mq_ipv4_to_string(uint32_t value) {
+    struct in_addr addr;
+    addr.s_addr = htonl(value);
+    char buf[INET_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET, &addr, buf, sizeof(buf));
+    return std::string(buf);
+}
+
+static std::string mq_ipv6_to_string(MQU128 value) {
+    uint8_t bytes[16];
+    for (int i = 0; i < 8; i++) { bytes[i] = (uint8_t)(value.hi >> (56 - i * 8)); }
+    for (int i = 0; i < 8; i++) { bytes[8 + i] = (uint8_t)(value.lo >> (56 - i * 8)); }
+    char buf[INET6_ADDRSTRLEN] = {};
+    inet_ntop(AF_INET6, bytes, buf, sizeof(buf));
+    return std::string(buf);
+}
+
+/// IPv4 [start,end]（host order）→ 前缀列表。覆盖 /0（start=0,end=UINT32_MAX）。
+static bool mq_ipv4_range_prefixes(uint32_t start, uint32_t end,
+                                   std::vector<std::string> &out) {
+    uint64_t s = start;
+    uint64_t e = end;
+    while (s <= e) {
+        int align = (s == 0) ? 32 : __builtin_ctzll(s);
+        int len = 32 - align;
+        uint64_t size = 0;
+        for (;;) {
+            if (len > 32) { return false; }
+            size = 1ull << (32 - len);
+            if (s + size - 1 <= e) { break; }
+            ++len;
+        }
+        out.push_back(mq_ipv4_to_string((uint32_t)s) + "/" + std::to_string(len));
+        if (out.size() > 4096) { return false; }
+        s += size;
+    }
+    return true;
+}
+
+/// IPv6 [start,end] → 前缀列表。128 位区间按最长对齐块逐段展开。
+static bool mq_ipv6_range_prefixes(const uint8_t startBytes[16],
+                                   const uint8_t endBytes[16],
+                                   std::vector<std::string> &out) {
+    MQU128 s = mq_u128_from_bytes(startBytes);
+    MQU128 e = mq_u128_from_bytes(endBytes);
+    if (!mq_u128_leq(s, e)) { return false; }
+    for (;;) {
+        int align = mq_u128_trailing_zeros(s);
+        int len = 128 - align;
+        MQU128 blockEnd;
+        bool fits = false;
+        for (;;) {
+            if (len > 128) { return false; }
+            if (len == 0) {
+                blockEnd = {UINT64_MAX, UINT64_MAX};
+                fits = (s.hi == 0 && s.lo == 0);
+            } else {
+                int bits = 128 - len;  // 1..127
+                MQU128 sizeMinusOne;
+                if (bits >= 64) {
+                    sizeMinusOne.hi = (bits == 64) ? 0 : ((1ull << (bits - 64)) - 1);
+                    sizeMinusOne.lo = UINT64_MAX;
+                } else {
+                    sizeMinusOne.hi = 0;
+                    sizeMinusOne.lo = (1ull << bits) - 1;
+                }
+                blockEnd = mq_u128_add(s, sizeMinusOne);
+                fits = mq_u128_leq(blockEnd, e);
+            }
+            if (fits) { break; }
+            ++len;
+        }
+        out.push_back(mq_ipv6_to_string(s) + "/" + std::to_string(len));
+        if (out.size() > 4096) { return false; }
+        if (len == 0) { break; }  // s=::, e=ffff:...，唯一覆盖全部
+        MQU128 next = mq_u128_add(blockEnd, {0, 1});
+        if (!mq_u128_leq(next, e)) { break; }
+        s = next;
+    }
+    return true;
+}
+
+static bool mq_parse_address_assign(const uint8_t *data, size_t len,
+                                    std::vector<std::string> &out) {
+    size_t pos = 0;
+    while (pos < len) {
+        uint64_t requestID = 0;
+        size_t consumed = 0;
+        if (!mq_read_varint(data + pos, len - pos, requestID, consumed)) {
+            return false;
+        }
+        (void)requestID;
+        pos += consumed;
+        if (pos >= len) { return false; }
+        uint8_t version = data[pos++];
+        size_t addrLen = version == 4 ? 4 : (version == 6 ? 16 : 0);
+        if (addrLen == 0 || pos + addrLen + 1 > len) { return false; }
+        const uint8_t *addr = data + pos;
+        pos += addrLen;
+        uint8_t prefixLen = data[pos++];
+        if (prefixLen > addrLen * 8) { return false; }
+        char buf[INET6_ADDRSTRLEN] = {};
+        if (!inet_ntop(version == 4 ? AF_INET : AF_INET6, addr, buf, sizeof(buf))) {
+            return false;
+        }
+        out.push_back(std::string(buf) + "/" + std::to_string(prefixLen));
+    }
+    return true;
+}
+
+static bool mq_parse_route_advertisement(const uint8_t *data, size_t len,
+                                         std::vector<std::string> &out) {
+    size_t pos = 0;
+    while (pos < len) {
+        if (pos >= len) { return false; }
+        uint8_t version = data[pos++];
+        size_t addrLen = version == 4 ? 4 : (version == 6 ? 16 : 0);
+        if (addrLen == 0 || pos + addrLen * 2 + 1 > len) { return false; }
+        const uint8_t *startBytes = data + pos;
+        pos += addrLen;
+        const uint8_t *endBytes = data + pos;
+        pos += addrLen;
+        uint8_t protocol = data[pos++];
+        (void)protocol;  // 路由表按目标地址分，本实现不按协议拆分
+        if (version == 4) {
+            uint32_t start = ((uint32_t)startBytes[0] << 24) |
+                             ((uint32_t)startBytes[1] << 16) |
+                             ((uint32_t)startBytes[2] << 8) |
+                             (uint32_t)startBytes[3];
+            uint32_t end = ((uint32_t)endBytes[0] << 24) |
+                           ((uint32_t)endBytes[1] << 16) |
+                           ((uint32_t)endBytes[2] << 8) |
+                           (uint32_t)endBytes[3];
+            if (!mq_ipv4_range_prefixes(start, end, out)) { return false; }
+        } else {
+            if (!mq_ipv6_range_prefixes(startBytes, endBytes, out)) { return false; }
+        }
+        if (out.size() > 4096) { return false; }
+    }
+    return true;
+}
+
+/// 客户端声明「我能接收全部 IPv4 + IPv6 目标」的 ROUTE_ADVERTISEMENT 载荷。
+/// 与 mihomo masque 的 AdvertiseRoute(0.0.0.0/0, ::/0) 语义一致。
+static std::vector<uint8_t> mq_build_client_route_advertisement(void) {
+    std::vector<uint8_t> out;
+    out.push_back(4);
+    out.insert(out.end(), {0, 0, 0, 0});
+    out.insert(out.end(), {255, 255, 255, 255});
+    out.push_back(0);
+    out.push_back(6);
+    out.insert(out.end(), 16, 0);
+    out.insert(out.end(), 16, 0xff);
+    out.push_back(0);
+    return out;
+}
+
 class MQClientImpl;
 
 enum class MQStreamKind : uint8_t {
     TCP,   // HTTP/3 CONNECT，裸 TCP 字节流
     UDP,   // CONNECT-UDP，capsule / H3 datagram
+    IP,    // CONNECT-IP（RFC 9484），IP 包走 H3 datagram
 };
 
 struct MQSendRequest {
@@ -236,10 +433,23 @@ struct MQStreamImpl {
 
     // ── CONNECT-UDP ──
     std::vector<uint8_t> capsuleBuffer;      // 响应 body 的 capsule 字节
-    std::deque<NSData *> pendingInbound;     // 已到达、handler 还没装好的载荷
+    std::deque<NSData *> pendingInbound;     // 已到达、handler 还没装好的 UDP 载荷
     bool useDatagrams = false;               // 对端支持时启用
     void (^receiveHandler)(NSData *) = nil;
     void (^failureHandler)(NSError *) = nil;
+
+    // ── CONNECT-IP ──
+    std::deque<NSData *> pendingPackets;     // 已到达、handler 还没装好的 IP 包
+    std::vector<std::string> assignedAddresses; // ADDRESS_ASSIGN 的 CIDR
+    std::vector<std::string> advertisedRoutes;  // ROUTE_ADVERTISEMENT 展开的前缀
+    bool addressAssignReceived = false;
+    bool routeAdvReceived = false;
+    bool configReceived = false;
+    bool configDirty = false;
+    bool routesAdvertised = false;
+    void (^packetHandler)(NSData *) = nil;
+    void (^configurationHandler)(NSArray<NSString *> *, NSArray<NSString *> *,
+                                 BOOL, BOOL) = nil;
 
     ~MQStreamImpl();
 
@@ -254,6 +464,8 @@ struct MQStreamImpl {
     void deliverFailure(NSError *error);
     void processCapsules();
     void deliverInbound();
+    void deliverPackets();
+    void notifyConfiguration();
     void extendFlowControl(size_t count);
     bool failed() const { return failureNotified || detached; }
 };
@@ -393,7 +605,7 @@ void MQStreamImpl::deliverFailure(NSError *error) {
         block(nil, error);
         return;
     }
-    if (kind == MQStreamKind::UDP) {
+    if (kind != MQStreamKind::TCP) {
         if (failureHandler) {
             void (^handler)(NSError *) = failureHandler;
             failureHandler = nil;
@@ -408,8 +620,11 @@ void MQStreamImpl::deliverFailure(NSError *error) {
     }
 }
 
-/// 解析响应 body 里的 capsule。RFC 9297：type varint + length varint + payload。
-/// 没有 context ID 的 CONNECT-UDP，DATAGRAM(0x00) 的 payload 就是 UDP 载荷。
+/// 解析响应 body 里的 capsule。
+///
+/// - CONNECT-UDP：RFC 9297，DATAGRAM(0x00) 的 payload 是 UDP 载荷；
+/// - CONNECT-IP：RFC 9484，0x01 ADDRESS_ASSIGN / 0x03 ROUTE_ADVERTISEMENT
+///   是 IP 配置；IP 包本身走 HTTP Datagram，不在这里。
 void MQStreamImpl::processCapsules() {
     size_t pos = 0;
     std::vector<uint8_t> &buf = capsuleBuffer;
@@ -430,16 +645,47 @@ void MQStreamImpl::processCapsules() {
             return;
         }
         if (buf.size() - header < (size_t)length) { break; }
-        if (type == 0x00) {
-            NSData *payload = [NSData dataWithBytes:buf.data() + header
-                                             length:(NSUInteger)length];
-            if (receiveHandler) {
-                receiveHandler(payload);
-            } else {
-                if (pendingInbound.size() < 1024) { pendingInbound.push_back(payload); }
+        if (kind == MQStreamKind::UDP) {
+            if (type == 0x00) {
+                NSData *payload = [NSData dataWithBytes:buf.data() + header
+                                                 length:(NSUInteger)length];
+                if (receiveHandler) {
+                    receiveHandler(payload);
+                } else if (pendingInbound.size() < 1024) {
+                    pendingInbound.push_back(payload);
+                }
             }
+            // 其它 capsule 类型按 RFC 9297 忽略。
+        } else if (kind == MQStreamKind::IP) {
+            if (type == 0x01) {
+                std::vector<std::string> addresses;
+                if (!mq_parse_address_assign(buf.data() + header, (size_t)length,
+                                             addresses)) {
+                    deliverFailure(MASQUEError(MASQUEErrorProtocol,
+                                               @"ADDRESS_ASSIGN capsule 格式错误"));
+                    capsuleBuffer.clear();
+                    return;
+                }
+                assignedAddresses = std::move(addresses);
+                addressAssignReceived = true;
+                configReceived = true;
+                configDirty = true;
+            } else if (type == 0x03) {
+                std::vector<std::string> routes;
+                if (!mq_parse_route_advertisement(buf.data() + header, (size_t)length,
+                                                  routes)) {
+                    deliverFailure(MASQUEError(MASQUEErrorProtocol,
+                                               @"ROUTE_ADVERTISEMENT capsule 格式错误"));
+                    capsuleBuffer.clear();
+                    return;
+                }
+                advertisedRoutes = std::move(routes);
+                routeAdvReceived = true;
+                configReceived = true;
+                configDirty = true;
+            }
+            // 0x02 ADDRESS_REQUEST 由 peer 发来；VPN 客户端不分配地址，忽略。
         }
-        // 其它 capsule 类型按 RFC 9297 忽略。
         pos = header + (size_t)length;
     }
     if (pos > 0) {
@@ -456,6 +702,29 @@ void MQStreamImpl::deliverInbound() {
     }
 }
 
+void MQStreamImpl::deliverPackets() {
+    while (!pendingPackets.empty() && packetHandler) {
+        NSData *packet = pendingPackets.front();
+        pendingPackets.pop_front();
+        packetHandler(packet);
+    }
+}
+
+void MQStreamImpl::notifyConfiguration() {
+    configDirty = false;
+    if (!configurationHandler || !configReceived) { return; }
+    NSMutableArray<NSString *> *addresses = [NSMutableArray array];
+    for (const auto &value : assignedAddresses) {
+        [addresses addObject:@(value.c_str())];
+    }
+    NSMutableArray<NSString *> *routes = [NSMutableArray array];
+    for (const auto &value : advertisedRoutes) {
+        [routes addObject:@(value.c_str())];
+    }
+    configurationHandler(addresses, routes, addressAssignReceived,
+                         routeAdvReceived);
+}
+
 @interface MASQUEStream () {
     std::shared_ptr<MQStreamImpl> _impl;
     MASQUECompletion _failureHandler;
@@ -466,6 +735,16 @@ void MQStreamImpl::deliverInbound() {
 @interface MASQUEUDPFlow () {
     std::shared_ptr<MQStreamImpl> _impl;
     void (^_receiveHandler)(NSData *);
+    MASQUECompletion _failureHandler;
+}
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl;
+@end
+
+@interface MASQUEIPFlow () {
+    std::shared_ptr<MQStreamImpl> _impl;
+    void (^_packetHandler)(NSData *);
+    void (^_configurationHandler)(NSArray<NSString *> *, NSArray<NSString *> *,
+                                  BOOL, BOOL);
     MASQUECompletion _failureHandler;
 }
 - (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl;
@@ -515,6 +794,7 @@ public:
     NSError *failure = nil;
     NSError *callbackFailure = nil;
     uint64_t dgramID = 0;
+    std::atomic<size_t> ipMaxPacketSize{0};
     std::string serverAuthority;
 
     std::unordered_map<int64_t, std::shared_ptr<MQStreamImpl>> streams;
@@ -524,6 +804,9 @@ public:
         MQStreamKind kind;
         std::string host;
         uint16_t port;
+        std::string scheme;
+        std::string authority;
+        std::string path;
         void (^completion)(id _Nullable, NSError * _Nullable);
     };
     std::vector<OpenRequest> openRequests;
@@ -556,9 +839,13 @@ public:
 
     void open(MQStreamKind kind, std::string targetHost, uint16_t targetPort,
               void (^completion)(id, NSError *));
+    void openIP(std::string scheme, std::string authority, std::string path,
+                void (^completion)(id, NSError *));
     void processOpenRequests();
     bool createRequest(MQStreamKind kind, const std::string &targetHost,
-                       uint16_t targetPort, std::shared_ptr<MQStreamImpl> &outStream,
+                       uint16_t targetPort, const std::string &scheme,
+                       const std::string &authority, const std::string &path,
+                       std::shared_ptr<MQStreamImpl> &outStream,
                        NSError **outError);
 
     void fail(NSError *error);
@@ -580,11 +867,17 @@ public:
     void finishStream(std::shared_ptr<MQStreamImpl> stream);
     void sendUDPPayload(std::shared_ptr<MQStreamImpl> stream, NSData *payload,
                         MASQUECompletion completion);
+    void sendIPPacket(std::shared_ptr<MQStreamImpl> stream, NSData *packet,
+                      MASQUECompletion completion);
     void enqueueDatagram(std::shared_ptr<MQStreamImpl> stream,
                          const uint8_t *payload, size_t len);
     void enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
                                  const uint8_t *payload, size_t len,
                                  MASQUECompletion completion);
+    void enqueueCapsuleFrame(std::shared_ptr<MQStreamImpl> stream, uint64_t type,
+                             const std::vector<uint8_t> &payload,
+                             MASQUECompletion completion);
+    void advertiseIPRoutes(std::shared_ptr<MQStreamImpl> stream);
     bool writeDatagrams();
     bool writeControl();
 
@@ -791,7 +1084,27 @@ int mq_recv_datagram_cb(ngtcp2_conn *conn, uint32_t flags, const uint8_t *data,
     size_t consumed = 0;
     if (!mq_read_varint(data, datalen, qsid, consumed)) { return 0; }
     auto stream = impl->streamFor((int64_t)(qsid * 4));
-    if (!stream || stream->kind != MQStreamKind::UDP) { return 0; }
+    if (!stream) { return 0; }
+    if (stream->kind == MQStreamKind::IP) {
+        // RFC 9484 §6：HTTP Datagram 载荷 = Context ID(varint) + IP 包。
+        // Context ID 0 才表示 IP 载荷；其它 ID 本实现没有注册，按规范丢弃。
+        uint64_t contextID = 0;
+        size_t contextLen = 0;
+        if (!mq_read_varint(data + consumed, datalen - consumed, contextID,
+                            contextLen)) {
+            return 0;
+        }
+        if (contextID != 0) { return 0; }
+        size_t packetLen = datalen - consumed - contextLen;
+        if (packetLen == 0) { return 0; }
+        NSData *packet = [NSData dataWithBytes:data + consumed + contextLen
+                                        length:packetLen];
+        if (stream->pendingPackets.size() < 1024) {
+            stream->pendingPackets.push_back(packet);
+        }
+        return 0;
+    }
+    if (stream->kind != MQStreamKind::UDP) { return 0; }
     size_t payloadLen = datalen - consumed;
     if (payloadLen == 0) { return 0; }
     NSData *payload = [NSData dataWithBytes:data + consumed length:payloadLen];
@@ -891,6 +1204,9 @@ int mq_h3_recv_data(nghttp3_conn *h3, int64_t streamID, const uint8_t *data,
     if (!stream) { return 0; }
     if (stream->kind == MQStreamKind::UDP) {
         stream->capsuleBuffer.insert(stream->capsuleBuffer.end(), data, data + datalen);
+    } else if (stream->kind == MQStreamKind::IP) {
+        MASQUELog(@"CONNECT-IP 收到 body %zu 字节", datalen);
+        stream->capsuleBuffer.insert(stream->capsuleBuffer.end(), data, data + datalen);
     } else {
         stream->rx.insert(stream->rx.end(), data, data + datalen);
     }
@@ -965,11 +1281,13 @@ int mq_h3_end_headers(nghttp3_conn *h3, int64_t streamID, int fin,
         return 0;
     }
     if (stream->httpStatus >= 200 && stream->httpStatus <= 299) {
-        if (stream->kind == MQStreamKind::UDP && !stream->sawCapsuleProtocol) {
+        if (stream->kind != MQStreamKind::TCP && !stream->sawCapsuleProtocol) {
             impl->markHTTPFailure(
                 stream.get(),
                 MASQUEError(MASQUEErrorProtocol,
-                            @"CONNECT-UDP 响应缺少 capsule-protocol: ?1"));
+                            [NSString stringWithFormat:@"%@ 响应缺少 capsule-protocol: ?1",
+                                                       stream->kind == MQStreamKind::IP
+                                                           ? @"CONNECT-IP" : @"CONNECT-UDP"]));
             return 0;
         }
         impl->markReady(stream.get());
@@ -1328,9 +1646,10 @@ bool MQClientImpl::createConn() {
     ngtcp2_settings_default(&settings);
     settings.initial_ts = mq_now();
     settings.handshake_timeout = 10 * NGTCP2_SECONDS;
-    // 不做 PMTUD；1252 能装进常见 1280 MTU（WARP 的隧道 MTU），
-    // 又比 NGTCP2_MAX_UDP_PAYLOAD_SIZE(1452) 保守，避免路径分片。
-    settings.max_tx_udp_payload_size = 1252;
+    // CONNECT-IP 的内层 MTU 是 1280（WARP 默认），外层 QUIC 包还要加
+    // QSID/Context ID/AEAD 等开销，所以按 ngtcp2 允许的最大值发送；
+    // 不做 PMTUD 时假设底层路径是常见的 1500 MTU。
+    settings.max_tx_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
     settings.no_pmtud = 1;
 
     ngtcp2_transport_params params;
@@ -1434,8 +1753,38 @@ void MQClientImpl::open(MQStreamKind kind, std::string targetHost,
     processOpenRequests();
     std::shared_ptr<MQStreamImpl> stream;
     NSError *error = nil;
-    if (!createRequest(kind, targetHost, targetPort, stream, &error)) {
+    if (!createRequest(kind, targetHost, targetPort, "", "", "", stream, &error)) {
         completion(nil, error ?: MASQUEError(MASQUEErrorProtocol, @"创建请求失败"));
+        return;
+    }
+    stream->openCompletion = completion;
+    flush();
+}
+
+void MQClientImpl::openIP(std::string scheme, std::string authority,
+                          std::string path, void (^completion)(id, NSError *)) {
+    if (failed || shuttingDown || dead.load()) {
+        completion(nil, failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        return;
+    }
+    if (!ready || !h3Ready) {
+        OpenRequest request;
+        request.kind = MQStreamKind::IP;
+        request.port = 0;
+        request.scheme = std::move(scheme);
+        request.authority = std::move(authority);
+        request.path = std::move(path);
+        request.completion = completion;
+        openRequests.push_back(request);
+        start();
+        return;
+    }
+    processOpenRequests();
+    std::shared_ptr<MQStreamImpl> stream;
+    NSError *error = nil;
+    if (!createRequest(MQStreamKind::IP, "", 0, scheme, authority, path, stream,
+                       &error)) {
+        completion(nil, error ?: MASQUEError(MASQUEErrorProtocol, @"创建 CONNECT-IP 请求失败"));
         return;
     }
     stream->openCompletion = completion;
@@ -1449,7 +1798,9 @@ void MQClientImpl::processOpenRequests() {
     for (auto &request : pending) {
         std::shared_ptr<MQStreamImpl> stream;
         NSError *error = nil;
-        if (!createRequest(request.kind, request.host, request.port, stream, &error)) {
+        if (!createRequest(request.kind, request.host, request.port,
+                           request.scheme, request.authority, request.path,
+                           stream, &error)) {
             request.completion(nil, error ?: MASQUEError(MASQUEErrorProtocol,
                                                          @"创建请求失败"));
             continue;
@@ -1460,7 +1811,9 @@ void MQClientImpl::processOpenRequests() {
 }
 
 bool MQClientImpl::createRequest(MQStreamKind kind, const std::string &targetHost,
-                                 uint16_t targetPort,
+                                 uint16_t targetPort, const std::string &scheme,
+                                 const std::string &targetAuthority,
+                                 const std::string &targetPath,
                                  std::shared_ptr<MQStreamImpl> &outStream,
                                  NSError **outError) {
     if (!conn || !h3 || failed) {
@@ -1469,8 +1822,15 @@ bool MQClientImpl::createRequest(MQStreamKind kind, const std::string &targetHos
         }
         return false;
     }
-    if (targetHost.empty()) {
+    if (kind != MQStreamKind::IP && targetHost.empty()) {
         if (outError) { *outError = MASQUEError(MASQUEErrorConfig, @"目标地址为空"); }
+        return false;
+    }
+    if (kind == MQStreamKind::IP &&
+        (scheme.empty() || targetAuthority.empty() || targetPath.empty())) {
+        if (outError) {
+            *outError = MASQUEError(MASQUEErrorConfig, @"CONNECT-IP URI 不完整");
+        }
         return false;
     }
 
@@ -1483,6 +1843,9 @@ bool MQClientImpl::createRequest(MQStreamKind kind, const std::string &targetHos
                         std::to_string((unsigned)targetPort) + "/";
         path.assign(p.begin(), p.end());
         authority = serverAuthority;
+    } else if (kind == MQStreamKind::IP) {
+        authority = targetAuthority;
+        path.assign(targetPath.begin(), targetPath.end());
     } else {
         authority = mq_authority(targetHost, targetPort, true);
     }
@@ -1514,6 +1877,12 @@ bool MQClientImpl::createRequest(MQStreamKind kind, const std::string &targetHos
     if (kind == MQStreamKind::UDP) {
         add(":protocol", "connect-udp");
         add(":scheme", "https");
+        add(":authority", authority);
+        add(":path", std::string(path.begin(), path.end()));
+        add("capsule-protocol", "?1");
+    } else if (kind == MQStreamKind::IP) {
+        add(":protocol", "connect-ip");
+        add(":scheme", scheme);
         add(":authority", authority);
         add(":path", std::string(path.begin(), path.end()));
         add("capsule-protocol", "?1");
@@ -1839,10 +2208,22 @@ bool MQClientImpl::writeDatagrams() {
         NGTCP2_WRITE_DATAGRAM_FLAG_NONE, dgramID++, framed.data(), framed.size(),
         mq_now());
     if (n == NGTCP2_ERR_INVALID_STATE || n == NGTCP2_ERR_INVALID_ARGUMENT) {
-        // 对端没表达 DATAGRAM 支持，或载荷超过 max_datagram_frame_size。
-        // RFC 9298 允许同一流里混用 capsule 与 datagram，改走 capsule。
-        MASQUELog(@"DATAGRAM 不可用（%s），改用 capsule",
-                  ngtcp2_strerror((int)n));
+        MASQUELog(@"DATAGRAM 不可用（%s）", ngtcp2_strerror((int)n));
+        if (stream->kind == MQStreamKind::IP) {
+            // CONNECT-IP 的 IP 包没有 capsule 承载（RFC 9484 §6 只定义
+            // HTTP Datagram），只能把这条隧道判失败。
+            if (n == NGTCP2_ERR_INVALID_STATE) { canSendDatagrams = false; }
+            NSError *error = MASQUEError(
+                MASQUEErrorProtocol,
+                @"CONNECT-IP 的 IP 包无法装进 QUIC DATAGRAM");
+            if (conn && !failed) {
+                ngtcp2_conn_shutdown_stream(conn, 0, stream->sid,
+                                            NGHTTP3_H3_REQUEST_CANCELLED);
+            }
+            stream->deliverFailure(error);
+            return false;
+        }
+        // CONNECT-UDP：RFC 9298 允许同一流里混用 capsule 与 datagram。
         if (n == NGTCP2_ERR_INVALID_STATE) { canSendDatagrams = false; }
         stream->useDatagrams = false;
         enqueueCapsuleForStream(stream, item.payload.data(), item.payload.size(), nullptr);
@@ -1899,6 +2280,23 @@ void MQClientImpl::markReady(MQStreamImpl *stream) {
     stream->readyPending = true;
     if (stream->kind == MQStreamKind::UDP) {
         stream->useDatagrams = peerH3Datagram && canSendDatagrams;
+    } else if (stream->kind == MQStreamKind::IP) {
+        // RFC 9484 的 IP 包只能走 HTTP Datagram（Context ID 0）；没有协商
+        // 到 H3 datagram 的服务器无法承载 CONNECT-IP 数据面。
+        if (!peerH3Datagram || !canSendDatagrams) {
+            stream->ready = false;
+            stream->readyPending = false;
+            stream->pendingFailure = MASQUEError(
+                MASQUEErrorProtocol,
+                @"CONNECT-IP 需要服务端开启 HTTP/3 datagram（SETTINGS_H3_DATAGRAM=1）");
+            stream->failurePending = true;
+            return;
+        }
+        stream->useDatagrams = true;
+        size_t pathMax = conn ? ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn) : 0;
+        size_t limit = pathMax > 66 ? pathMax - 65 : 1135;
+        ipMaxPacketSize.store(limit);
+        MASQUELog(@"CONNECT-IP 内层最大 IP 包 %zu 字节 (path=%zu)", limit, pathMax);
     }
 }
 
@@ -1997,20 +2395,99 @@ void MQClientImpl::enqueueDatagram(std::shared_ptr<MQStreamImpl> stream,
     datagramQueue.push_back(std::move(item));
 }
 
-void MQClientImpl::enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
-                                           const uint8_t *payload, size_t len,
-                                           MASQUECompletion completion) {
+void MQClientImpl::enqueueCapsuleFrame(std::shared_ptr<MQStreamImpl> stream,
+                                       uint64_t type,
+                                       const std::vector<uint8_t> &payload,
+                                       MASQUECompletion completion) {
     if (!stream || stream->detached || stream->closed) {
         if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已关闭")); }
         return;
     }
     std::vector<uint8_t> capsule;
-    mq_append_varint(capsule, 0x00);
-    mq_append_varint(capsule, (uint64_t)len);
-    capsule.insert(capsule.end(), payload, payload + len);
+    mq_append_varint(capsule, type);
+    mq_append_varint(capsule, (uint64_t)payload.size());
+    capsule.insert(capsule.end(), payload.begin(), payload.end());
     stream->queueSend([NSData dataWithBytes:capsule.data() length:capsule.size()],
                       completion);
     if (h3) { nghttp3_conn_resume_stream(h3, stream->sid); }
+}
+
+void MQClientImpl::enqueueCapsuleForStream(std::shared_ptr<MQStreamImpl> stream,
+                                           const uint8_t *payload, size_t len,
+                                           MASQUECompletion completion) {
+    std::vector<uint8_t> body(payload, payload + len);
+    enqueueCapsuleFrame(stream, 0x00, body, completion);
+}
+
+void MQClientImpl::advertiseIPRoutes(std::shared_ptr<MQStreamImpl> stream) {
+    if (!stream || stream->routesAdvertised || stream->kind != MQStreamKind::IP) {
+        return;
+    }
+    stream->routesAdvertised = true;
+    // mihomo masque 在 ConnectTunnel 之后 AdvertiseRoute(0.0.0.0/0, ::/0)：
+    // 告诉服务端「这些目标我都能接收」。CAPSULE type 0x03。
+    enqueueCapsuleFrame(stream, 0x03, mq_build_client_route_advertisement(), nil);
+    MASQUELog(@"CONNECT-IP 已发送 ROUTE_ADVERTISEMENT (IPv4/IPv6 all)");
+}
+
+void MQClientImpl::sendIPPacket(std::shared_ptr<MQStreamImpl> stream, NSData *packet,
+                                MASQUECompletion completion) {
+    if (!stream) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    if (stream->detached || stream->closed || failed) {
+        if (completion) {
+            completion(failure ?: MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    if (stream->kind != MQStreamKind::IP) {
+        if (completion) { completion(MASQUEError(MASQUEErrorConfig, @"不是 CONNECT-IP 流")); }
+        return;
+    }
+    if (!stream->useDatagrams || !canSendDatagrams) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorProtocol,
+                                   @"CONNECT-IP 未协商到 HTTP/3 datagram"));
+        }
+        return;
+    }
+    if (packet.length == 0) {
+        if (completion) { completion(nil); }
+        return;
+    }
+
+    std::vector<uint8_t> payload;
+    mq_append_varint(payload, 0);  // Context ID 0 = IP 载荷
+    payload.insert(payload.end(), (const uint8_t *)packet.bytes,
+                   (const uint8_t *)packet.bytes + packet.length);
+
+    size_t pathMax = conn ? ngtcp2_conn_get_path_max_tx_udp_payload_size2(conn) : 0;
+    size_t maxPayload = pathMax > 64 ? pathMax - 64 : 1136;
+    size_t maxPacket = maxPayload > 0 ? maxPayload - 1 : 1135;
+    ipMaxPacketSize.store(maxPacket);
+    if (payload.size() > maxPayload) {
+        if (completion) {
+            completion(MASQUEError(
+                MASQUEErrorProtocol,
+                [NSString stringWithFormat:@"IP 包 %lu 字节超过 QUIC DATAGRAM 上限 %zu",
+                                           (unsigned long)packet.length, maxPacket]));
+        }
+        return;
+    }
+    if (datagramQueue.size() >= 1024) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorProtocol, @"CONNECT-IP 发送队列已满"));
+        }
+        return;
+    }
+    PendingDatagram item;
+    item.stream = stream;
+    item.payload = std::move(payload);
+    datagramQueue.push_back(std::move(item));
+    flush();
+    if (completion) { completion(nil); }
 }
 
 void MQClientImpl::drainStreams() {
@@ -2040,10 +2517,15 @@ void MQClientImpl::drainStreams() {
                 id wrapper = nil;
                 if (stream->kind == MQStreamKind::TCP) {
                     wrapper = [[MASQUEStream alloc] initWithImpl:stream];
+                } else if (stream->kind == MQStreamKind::IP) {
+                    wrapper = [[MASQUEIPFlow alloc] initWithImpl:stream];
                 } else {
                     wrapper = [[MASQUEUDPFlow alloc] initWithImpl:stream];
                 }
                 block(wrapper, nil);
+                if (stream->kind == MQStreamKind::IP) {
+                    advertiseIPRoutes(stream);
+                }
             }
         }
         if (stream->closeSendError) {
@@ -2055,6 +2537,12 @@ void MQClientImpl::drainStreams() {
         if (stream->kind == MQStreamKind::UDP) {
             stream->processCapsules();
             if (!stream->failed()) { stream->deliverInbound(); }
+        } else if (stream->kind == MQStreamKind::IP) {
+            stream->processCapsules();
+            if (!stream->failed()) {
+                stream->deliverPackets();
+                if (stream->configDirty) { stream->notifyConfiguration(); }
+            }
         } else {
             stream->drainRead();
         }
@@ -2071,6 +2559,8 @@ void MQClientImpl::detachStream(MQStreamImpl *stream) {
     stream->detached = true;
     stream->failureHandler = nil;
     stream->receiveHandler = nil;
+    stream->packetHandler = nil;
+    stream->configurationHandler = nil;
     stream->dropPendingRead(nil);
     stream->completeSends(MASQUEError(MASQUEErrorCanceled, @"流已取消"), false);
     if (conn && !failed && stream->sid >= 0) {
@@ -2084,14 +2574,16 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
     if (it == streams.end()) { return; }
     auto stream = it->second;
     stream->closed = true;
-    if (stream->kind == MQStreamKind::UDP) {
+    if (stream->kind != MQStreamKind::TCP) {
         if (!stream->failureNotified) {
             stream->failurePending = true;
             stream->pendingFailure = reset
                 ? MASQUEError(MASQUEErrorStreamReset,
                               [NSString stringWithFormat:@"服务端 reset 流 (code=%llu)",
                                                          (unsigned long long)appErrorCode])
-                : MASQUEError(MASQUEErrorConnectionClosed, @"CONNECT-UDP 流已关闭");
+                : MASQUEError(MASQUEErrorConnectionClosed,
+                              stream->kind == MQStreamKind::IP
+                                  ? @"CONNECT-IP 流已关闭" : @"CONNECT-UDP 流已关闭");
         }
     } else if (!stream->ready && !stream->failureNotified) {
         stream->failurePending = true;
@@ -2174,6 +2666,59 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
     dispatch_async(impl->queue, ^{
         impl->open(MQStreamKind::UDP, target, targetPort,
                    (void (^)(id, NSError *))completion);
+    });
+}
+
+- (void)openIPWithURI:(NSString *)uri
+           completion:(void (^)(MASQUEIPFlow *, NSError *))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(nil, MASQUEError(MASQUEErrorConnectionClosed, @"连接已释放"));
+        return;
+    }
+    NSString *raw = uri.length > 0 ? uri : @"https://cloudflareaccess.com";
+    NSURLComponents *components = [NSURLComponents componentsWithString:raw];
+    if (components.host.length == 0) {
+        completion(nil, MASQUEError(MASQUEErrorConfig,
+                                    @"CONNECT-IP 的 uri 缺少 host"));
+        return;
+    }
+    NSString *scheme = components.scheme.length > 0 ? components.scheme : @"https";
+    if (![scheme.lowercaseString isEqualToString:@"https"]) {
+        completion(nil, MASQUEError(MASQUEErrorConfig,
+                                    @"CONNECT-IP 只支持 https URI"));
+        return;
+    }
+    NSString *host = components.host;
+    uint16_t uriPort = (uint16_t)(components.port ? components.port.unsignedShortValue : 443);
+    NSString *path = components.percentEncodedPath.length > 0
+        ? components.percentEncodedPath : @"/";
+    if (components.percentEncodedQuery.length > 0) {
+        path = [path stringByAppendingFormat:@"?%@", components.percentEncodedQuery];
+    }
+    std::string schemeValue = scheme.lowercaseString.UTF8String ?: "https";
+    std::string authority = mq_authority(host.UTF8String ?: "", uriPort, false);
+    std::string pathValue = path.UTF8String ?: "/";
+    dispatch_async(impl->queue, ^{
+        impl->openIP(schemeValue, authority, pathValue,
+                     (void (^)(id, NSError *))completion);
+    });
+}
+
+- (void)getRTTMilliseconds:(void (^)(double))completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(0);
+        return;
+    }
+    dispatch_async(impl->queue, ^{
+        double milliseconds = 0;
+        if (impl->conn && impl->ready) {
+            ngtcp2_conn_info info = {};
+            ngtcp2_conn_get_conn_info2(impl->conn, &info);
+            milliseconds = (double)info.smoothed_rtt / 1000000.0;
+        }
+        completion(milliseconds);
     });
 }
 
@@ -2359,6 +2904,119 @@ void MQClientImpl::streamClosed(int64_t streamID, bool reset, uint64_t appErrorC
             impl->failureHandler = nil;
             handler(impl->rxError ?: MASQUEError(MASQUEErrorConnectionClosed,
                                                  @"流已关闭"));
+        }
+    });
+}
+
+- (MASQUECompletion)failureHandler {
+    return _failureHandler;
+}
+
+- (void)cancel {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+- (void)dealloc {
+    auto impl = std::move(_impl);
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        client->detachStream(impl.get());
+    });
+}
+
+@end
+
+@implementation MASQUEIPFlow
+
+- (NSUInteger)maxPacketSize {
+    auto impl = _impl;
+    if (!impl) { return 0; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return 0; }
+    size_t value = client->ipMaxPacketSize.load();
+    return value > 0 ? value : 1135;
+}
+
+- (instancetype)initWithImpl:(std::shared_ptr<MQStreamImpl>)impl {
+    self = [super init];
+    if (self) { _impl = std::move(impl); }
+    return self;
+}
+
+- (void)sendPacket:(NSData *)packet completion:(MASQUECompletion)completion {
+    auto impl = _impl;
+    if (!impl) {
+        if (completion) { completion(MASQUEError(MASQUEErrorCanceled, @"流已取消")); }
+        return;
+    }
+    auto client = impl->clientWeak.lock();
+    if (!client) {
+        if (completion) {
+            completion(MASQUEError(MASQUEErrorConnectionClosed, @"连接已关闭"));
+        }
+        return;
+    }
+    MASQUECompletion block = completion ? [completion copy] : nil;
+    dispatch_async(client->queue, ^{
+        client->sendIPPacket(impl, packet, block);
+    });
+}
+
+- (void)setPacketHandler:(void (^)(NSData *))packetHandler {
+    _packetHandler = [packetHandler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->packetHandler = packetHandler;
+        if (!impl->failureNotified) { impl->deliverPackets(); }
+    });
+}
+
+- (void (^)(NSData *))packetHandler {
+    return _packetHandler;
+}
+
+- (void)setConfigurationHandler:(void (^)(NSArray<NSString *> *,
+                                          NSArray<NSString *> *,
+                                          BOOL, BOOL))handler {
+    _configurationHandler = [handler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->configurationHandler = handler;
+        impl->notifyConfiguration();
+    });
+}
+
+- (void (^)(NSArray<NSString *> *, NSArray<NSString *> *, BOOL, BOOL))configurationHandler {
+    return _configurationHandler;
+}
+
+- (void)setFailureHandler:(void (^)(NSError *))failureHandler {
+    _failureHandler = [failureHandler copy];
+    auto impl = _impl;
+    if (!impl) { return; }
+    auto client = impl->clientWeak.lock();
+    if (!client) { return; }
+    dispatch_async(client->queue, ^{
+        impl->failureHandler = failureHandler;
+        if (impl->failureNotified && failureHandler) {
+            void (^handler)(NSError *) = failureHandler;
+            impl->failureHandler = nil;
+            handler(impl->rxError ?: MASQUEError(MASQUEErrorConnectionClosed,
+                                                 @"CONNECT-IP 已关闭"));
         }
     });
 }

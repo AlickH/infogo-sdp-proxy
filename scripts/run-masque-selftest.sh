@@ -59,6 +59,12 @@ build_client() {
         Tools/MASQUESelfTest/main.mm build/MASQUEC.o \
         -F"$(dirname "$FW")" -framework SDPTransport -framework Foundation -lc++ \
         -Wl,-rpath,"$(dirname "$FW")" -o build/masque-selftest
+    clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+        -Ine/Proxy -I"$FW/Headers" \
+        -Wno-arc-retain-cycles \
+        Tools/MASQUEIPSelfTest/main.mm build/MASQUEC.o \
+        -F"$(dirname "$FW")" -framework SDPTransport -framework Foundation -lc++ \
+        -Wl,-rpath,"$(dirname "$FW")" -o build/masque-ip-selftest
     # Swift 层：直接编译真实的 MASQUEDialer.swift（协议桩在自检文件里）。
     swiftc -swift-version 6 -O -suppress-warnings \
         -Xfrontend -strict-concurrency=minimal \
@@ -69,6 +75,16 @@ build_client() {
         build/MASQUEC.o -lc++ \
         -Xlinker -rpath -Xlinker "$(dirname "$FW")" \
         -o build/masque-swift-selftest
+    # CONNECT-IP 引擎：真实 MASQUEEngine.swift + EngineProtocol.swift + Diag.swift。
+    swiftc -swift-version 6 -O -suppress-warnings \
+        -Xfrontend -strict-concurrency=minimal \
+        -import-objc-header Tools/MASQUEEngineSelfTest/Bridge.h \
+        -I ne/Proxy -I ne/Merged -I"$FW/Headers" -F"$(dirname "$FW")" \
+        -framework SDPTransport -framework Foundation -framework NetworkExtension \
+        ne/Merged/EngineProtocol.swift ne/Merged/Diag.swift ne/Merged/MASQUEEngine.swift \
+        Tools/MASQUEEngineSelfTest/main.swift build/MASQUEC.o -lc++ \
+        -Xlinker -rpath -Xlinker "$(dirname "$FW")" \
+        -o build/masque-engine-selftest
 }
 
 run_case() {
@@ -146,9 +162,21 @@ PY2
         echo "==> $label: Swift MASQUEDialer + MASQUEUDPTransport"
         ./build/masque-swift-selftest 127.0.0.1 "$quic_port" "$server_pub" \
             "$CLIENT_PRIV" "$tcp_port" "$udp_port" 262144
+
+        echo "==> $label: CONNECT-IP (C) + MASQUEEngine (Swift L3)"
+        ./build/masque-ip-selftest 127.0.0.1 "$quic_port" "$server_pub" \
+            "$CLIENT_PRIV" "https://cloudflareaccess.com"
+        ./build/masque-engine-selftest 127.0.0.1 "$quic_port" "$server_pub" \
+            "$CLIENT_PRIV" "https://cloudflareaccess.com"
+        grep -q "CLIENT_ROUTE_ADVERTISEMENT" "$log" || {
+            echo "client route advertisement missing"; cat "$log"; return 1;
+        }
+        grep -q "IP_PACKET" "$log" || {
+            echo "CONNECT-IP packet missing"; cat "$log"; return 1;
+        }
     fi
     echo "==> $label server flow log:"
-    grep -E "HANDSHAKE|CLIENT_KEY|TCP_CONNECTED|UDP_CONNECTED|UDP_PAYLOAD|FLOW_CLOSED" "$log" | head -20
+    grep -E "HANDSHAKE|CLIENT_KEY|TCP_CONNECTED|UDP_CONNECTED|UDP_PAYLOAD|FLOW_CLOSED|IP_CONNECTED|IP_PACKET|CLIENT_CAPSULE|CLIENT_ROUTE_ADVERTISEMENT" "$log" | head -30
 
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true

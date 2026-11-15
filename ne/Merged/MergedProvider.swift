@@ -419,7 +419,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
 
         // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
-        let streamNames = Set(profile.proxies.filter { isStreamType($0.type) }.map(\.name))
+        let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
 
         return { policy in
             let raw = policy.trimmingCharacters(in: .whitespaces)
@@ -712,6 +712,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "openvpn":
             // 原生 L3 隧道（TLS 控制通道 + P_DATA_V2 数据通道）
             return OpenVPNEngine(name: id)
+        case "masque":
+            // 原生 CONNECT-IP（RFC 9484）L3 隧道；h3-l4proxy 不走这里。
+            return MASQUEEngine(name: id)
         default:
             // 流式代理不使用这里——它们由**一个**共享引擎承载，
             // 见 streamEngine 与 registerStreamProxies。
@@ -729,8 +732,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 把所有流式代理注册到共享引擎上。返回该引擎（没有流式代理时为 nil）。
     private func registerStreamProxies(profile: Profile,
                                        cfg: [String: Any]) -> StreamProxyEngine? {
-        let streamNodes = profile.proxies.filter { Self.engineKind(forType: $0.type) != nil
-            && Self.isStreamType($0.type) }
+        let streamNodes = profile.proxies.filter { Self.isStreamProxy($0) }
         guard !streamNodes.isEmpty else { return nil }
 
         // 名字必须不可能与配置里的策略名撞。之前叫 "proxy"，而机场订阅里
@@ -756,15 +758,26 @@ final class MergedProvider: NEPacketTunnelProvider {
         return added > 0 ? engine : nil
     }
 
-    /// 是否流式代理类型（相对 sdp / wg / ts 三类隧道而言）
+    /// 是否流式代理类型（相对 sdp / wg / ts / openvpn / masque L3 等隧道而言）
     static func isStreamType(_ type: String) -> Bool {
         let t = type.lowercased()
         if t == "wireguard" || t == "wg"
             || t == "tailscale" || t == "ts"
             || t == "zerotier" || t == "zt"
             || t == "easytier" || t == "et"
-            || t == "openvpn" { return false }
+            || t == "openvpn" || t == "masque" { return false }
         return engineKind(forType: type) != nil
+    }
+
+    /// 节点是否走共享的流式代理引擎（L4 masque 也在这里，但它不是 L3）。
+    static func isStreamProxy(_ proxy: Profile.Proxy) -> Bool {
+        if proxy.type.lowercased() == "masque" {
+            // 非空 network 的 masque 走流式层（h3-l4proxy 原生，h2 走 Go）。
+            // 空 network 是 CONNECT-IP L3，由 makeEngine 建 MASQUEEngine。
+            return !(proxy.fields["network"] ?? "")
+                .trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        return engineKind(forType: proxy.type) != nil && isStreamType(proxy.type)
     }
 
     /// 节点规格：id / 类型 / 该节点自己的配置。
@@ -792,7 +805,17 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 配置文件用的是 Clash 的类型名（wireguard / tailscale），
             // 内部引擎按短名注册（wg / ts）。这一步转换不能省——
             // 少了它引擎匹配不上，表现是「配了三个代理只建出一个」。
-            let kind = Self.engineKind(forType: proxy.type)
+            let type = proxy.type.lowercased()
+            let kind: String?
+            if type == "masque" {
+                // network 为空 → CONNECT-IP L3 引擎；非空（h3-l4proxy / h2）
+                // → 交给共享流式代理引擎：h3-l4proxy 原生，h2 由 mihomo 兜底。
+                let network = (proxy.fields["network"] ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                kind = network.isEmpty ? "masque" : "masque-l4"
+            } else {
+                kind = Self.engineKind(forType: proxy.type)
+            }
             guard let kind else {
                 Diag.log("merged", "跳过不支持的代理类型「\(proxy.type)」: \(proxy.name)")
                 continue
@@ -909,6 +932,14 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let awg = maps["amnezia-wg-option"], !awg.isEmpty {
                 out["amnezia"] = awg
             }
+        case "masque", "masque-l4":
+            for key in ["server", "port", "private-key", "public-key",
+                        "sni", "servername", "uri", "ip", "ipv6",
+                        "network", "skip-cert-verify", "udp"] {
+                if let v = fields[key], !v.isEmpty { out[key] = v }
+            }
+            out["routes"] = list("routes")
+            if let v = int("mtu") { out["mtu"] = v }
         case "ts":
             if let v = fields["controlURL"] { out["controlURL"] = v }
             if let v = fields["hostname"] { out["hostname"] = v }

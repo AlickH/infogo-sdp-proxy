@@ -170,6 +170,9 @@ class MasqueServerProtocol(QuicConnectionProtocol):
         if protocol == "connect-udp":
             self._open_udp_flow(event.stream_id, path)
             return
+        if protocol == "connect-ip":
+            self._open_ip_flow(event.stream_id)
+            return
         if protocol:
             self._respond(event.stream_id, 501)
             return
@@ -253,6 +256,23 @@ class MasqueServerProtocol(QuicConnectionProtocol):
         print(f"UDP_CONNECTED {host}:{port}", flush=True)
         self._respond(stream_id, 200, [(b"capsule-protocol", b"?1")])
 
+    def _open_ip_flow(self, stream_id: int):
+        """CONNECT-IP (RFC 9484)：分配 172.16.0.2/32，宣告 IPv4/IPv6 全路由。"""
+        flow = Flow(stream_id, "ip", "172.16.0.2", 32)
+        self._flows[stream_id] = flow
+        print("IP_CONNECTED assigned=172.16.0.2/32", flush=True)
+        self._respond(stream_id, 200, [(b"capsule-protocol", b"?1")])
+        # ADDRESS_ASSIGN: RequestID=0, IPv4, 172.16.0.2, /32
+        address_assign = (varint(0) + bytes([4]) + bytes([172, 16, 0, 2])
+                          + bytes([32]))
+        # ROUTE_ADVERTISEMENT: IPv4 0.0.0.0-255.255.255.255 proto 0,
+        #                      IPv6 ::-ffff:...:ffff proto 0
+        route = (bytes([4]) + bytes(4) + bytes([255, 255, 255, 255]) + bytes([0])
+                 + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0]))
+        self._http.send_data(stream_id, capsule(0x01, address_assign)
+                             + capsule(0x03, route), end_stream=False)
+        self.transmit()
+
     def _open_udp_socket(self, flow: Flow):
         import socket
         family = socket.AF_INET6 if ":" in flow.target_host else socket.AF_INET
@@ -288,6 +308,28 @@ class MasqueServerProtocol(QuicConnectionProtocol):
             if event.stream_ended:
                 self._client_finish(flow)
             return
+        if flow.kind == "ip":
+            flow.capsule_buffer += event.data
+            while True:
+                first = read_varint(flow.capsule_buffer, 0)
+                if first is None:
+                    break
+                frame_type, pos = first
+                second = read_varint(flow.capsule_buffer, pos)
+                if second is None:
+                    break
+                length, pos = second
+                if len(flow.capsule_buffer) - pos < length:
+                    break
+                payload = flow.capsule_buffer[pos:pos + length]
+                flow.capsule_buffer = flow.capsule_buffer[pos + length:]
+                print(f"CLIENT_CAPSULE type={frame_type} len={len(payload)}",
+                      flush=True)
+                if frame_type == 0x03:
+                    print(f"CLIENT_ROUTE_ADVERTISEMENT {payload.hex()}", flush=True)
+            if event.stream_ended:
+                self._close_flow(flow)
+            return
 
         flow.capsule_buffer += event.data
         while True:
@@ -311,7 +353,37 @@ class MasqueServerProtocol(QuicConnectionProtocol):
 
     def _datagram_received(self, event: DatagramReceived):
         flow = self._flows.get(event.stream_id)
-        if flow is None or flow.kind != "udp":
+        if flow is None:
+            return
+        if flow.kind == "ip":
+            context = read_varint(event.data, 0)
+            if context is None:
+                return
+            context_id, pos = context
+            if context_id != 0:
+                print(f"IP_CONTEXT_UNKNOWN {context_id}", flush=True)
+                return
+            packet = event.data[pos:]
+            if len(packet) < 20:
+                return
+            version = packet[0] >> 4
+            if version == 4:
+                src = ".".join(str(b) for b in packet[12:16])
+                dst = ".".join(str(b) for b in packet[16:20])
+                proto = packet[9]
+            elif version == 6:
+                src = "v6"
+                dst = "v6"
+                proto = packet[6]
+            else:
+                return
+            print(f"IP_PACKET {len(packet)}B v{version} {src} -> {dst} proto={proto}",
+                  flush=True)
+            # 最小 CONNECT-IP 服务端：原包回显
+            self._http.send_datagram(event.stream_id, varint(0) + packet)
+            self.transmit()
+            return
+        if flow.kind != "udp":
             return
         flow.mode = "datagram"
         self._udp_send(flow, event.data, "datagram")
@@ -358,6 +430,9 @@ class MasqueServerProtocol(QuicConnectionProtocol):
         if flow.closed:
             return
         flow.closed = True
+        if flow.kind == "ip":
+            print(f"FLOW_CLOSED ip {flow.stream_id}", flush=True)
+            return
         if flow.tcp_writer is not None:
             try:
                 flow.tcp_writer.write_eof()

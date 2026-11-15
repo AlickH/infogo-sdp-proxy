@@ -148,6 +148,9 @@ struct Profile: Equatable {
     /// 与扩展侧 `MergedProvider.engineKind(forType:)` 同一套映射。放在这里
     /// 是为了让 App 侧（概览卡片、日志配色）也能按配置里的节点决定显示什么，
     /// 而不是把 sdp/wg/ts 写死在界面里。
+    ///
+    /// masque 不在这里：它的 L3/L4 形态由节点的 `network` 决定（扩展侧
+    /// `isStreamProxy` / `resolveNodes` 分流），界面不按 kind 单列卡片。
     static func engineKind(forType type: String) -> String? {
         switch type.lowercased() {
         case "sdp": return "sdp"
@@ -571,13 +574,15 @@ struct Profile: Equatable {
                     .init("private-key", "私钥", secret: true),
                     .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin"),
                     .init("network", "模式",
-                          hint: "h3-l4proxy：原生 TCP；留空=CONNECT-IP（走 Go）"),
+                          hint: "留空=CONNECT-IP L3（原生）；h3-l4proxy=HTTP/3 CONNECT TCP"),
                     .init("udp", "支持 UDP", hint: "true：原生 CONNECT-UDP"),
                     .init("sni", "SNI"),
-                    .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32（走 Go）"),
-                    .init("ipv6", "IPv6 地址", hint: "CONNECT-IP L3（走 Go）"),
+                    .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32"),
+                    .init("ipv6", "IPv6 地址", hint: "CONNECT-IP L3（记录但不装 IPv6 路由）"),
                     .init("uri", "CONNECT-IP URI",
-                          hint: "L3：https://cloudflareaccess.com（走 Go）"),
+                          hint: "L3：https://cloudflareaccess.com"),
+                    .init("routes", "静态路由",
+                          hint: "可选；默认用服务端 ROUTE_ADVERTISEMENT"),
                     .init("mtu", "MTU", hint: "1280"),
                     .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
                 ]
