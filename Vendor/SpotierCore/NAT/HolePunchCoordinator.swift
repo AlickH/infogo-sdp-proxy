@@ -27,7 +27,7 @@ struct PunchAdvertisement: Codable, Equatable {
 }
 
 /// 打洞探测包的内容（会话密钥 AEAD 加密）。
-struct PunchToken {
+struct PunchToken: Equatable {
     enum Kind: UInt8 {
         case request = 0
         case reply = 1

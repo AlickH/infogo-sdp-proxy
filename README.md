@@ -360,7 +360,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/HysteriaNativeSelfTest.swift`、`Tools/SnellNativeSelfTest.swift` | 原生拨号器端到端探针：真实 hysteria2/v1、snell 服务端；TCP/UDP + 1MB 回显（脚本见 `scripts/run-*-native-selftest.sh`） |
 | `scripts/run-reality-selftest.sh`、`Tools/RealitySelfTest/`、`Tools/RealityServer/`、`Tools/XrayServer/` | 原生 REALITY/vision 自检：本机 Xray-core **仅作服务端**（单独编译、不链接进 App），覆盖 REALITY 握手 + AuthKey 逐字节向量 + 1MB 回显 + vision Direct 双向切换 |
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
-| `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；不链接 LGPL 的 Rust/Go EasyTier |
+| `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 客户端引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；NAT 类型探测/打洞/多跳中继/宣告路由/MagicDNS 均为原生实现，不链接 LGPL 的 Rust/Go EasyTier |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
 | `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
 | `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |
@@ -381,6 +381,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/TSTunnelSelfTest.swift` | 宿主层端到端自检（40 项，无需签名/引擎/扩展上下文） |
 | `Tools/EasyTierSelfTest.swift`、`scripts/run-easytier-selftest.sh` | EasyTier Swift 内核自检（两个本地 MeshEngine 互发 IPv4/IPv6） |
 | `Tools/EasyTierUDPSelfTest.swift`、`scripts/run-easytier-udp-selftest.sh` | EasyTier 真实 UDP 自检（UDP listener/bootstrap/双向会话/路由/IPv4 包，8 项） |
+| `Tools/EasyTierCoreUnitTest.swift`、`scripts/run-easytier-core-unit.sh` | EasyTier 内核单元自检（路由语义/水平分割/过期/MagicDNS/打洞与 STUN 编解码，27 项） |
+| `Tools/EasyTierNetTest.swift`、`Tools/easytier_stun_sim.py`、`scripts/run-easytier-client-suite.sh` | EasyTier 客户端联网自检（本机多进程组网 + 本机 STUN/NAT 模拟器 + `dig`）：NAT 七种分类、中继+子网代理、出口节点、打洞后杀中继、UDP/TCP/WS 混合、MagicDNS，21 项 |
 | `Tools/TUICUDPSelfTest.swift`、`scripts/run-tuic-udp-selftest.sh` | TUIC v5 UDP（Packet/datagram）自检；需要 sing-box，且 Network.framework QUIC 在 Surge 下会失败 |
 | `Tools/ZeroTierSelfTest.swift`、`scripts/run-zt-engine-selftest.sh` | ZeroTier 引擎自检（mock transport：路由/managed IP/MTU/DNS/动态路由） |
 | `Tools/NativeProbeSelfTest.swift`、`Tools/SOCKS5TestServer.py`、`scripts/run-native-probe-selftest.sh` | 原生延迟探测的运行时自检（本地 SOCKS5 服务端 + `DialerRegistry.probe`） |
@@ -508,6 +510,15 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 ```bash
 ./scripts/run-easytier-udp-selftest.sh
 # 两个 MeshEngine 各开 UDP listener；双向会话/路由/IPv4 包 8 项
+```
+
+### EasyTier 客户端联网自检（无需签名/不启动 VPN）
+
+```bash
+./scripts/run-easytier-core-unit.sh      # 纯逻辑 27 项
+./scripts/run-easytier-client-suite.sh   # 多进程组网 + NAT 模拟器 + dig，21 项
+# NAT 七种分类 / 中继 + 子网代理 / 出口节点正反例 /
+# 打洞成功后杀掉中继仍通 / UDP+TCP+WS 混合 / MagicDNS A/AAAA/PTR/SOA/多 zone
 ```
 
 ### EasyTier Swift 内核自检（无需网络/签名）

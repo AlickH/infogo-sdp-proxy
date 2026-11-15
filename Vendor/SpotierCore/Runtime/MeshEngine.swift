@@ -43,7 +43,7 @@ final class MeshEngine: @unchecked Sendable {
     private var transports: [any Transport] = []
     private var udpTransport: UDPTransport?
     /// 出站流式链路（tcp/tls），按远端地址复用。
-    private var streamLinks: [String: StreamTransport] = [:]
+    private var streamLinks: [String: any Transport] = [:]
     /// 每个入站帧的来源地址属于哪条链路。TCP 的「接受进来的连接」只能
     /// 从原链路回包，不能在临时端口上重新发起一条连接。
     private var endpointOwners: [TransportEndpoint: TransportID] = [:]
@@ -166,6 +166,12 @@ final class MeshEngine: @unchecked Sendable {
                 startReader(transport, id: TransportID(rawValue: index))
             case "tcp", "tls":
                 let transport = try StreamTransport(listen: listener)
+                try await transport.start()
+                transports.append(transport)
+                streamLinks["\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)"] = transport
+                startReader(transport, id: TransportID(rawValue: index))
+            case "ws", "wss":
+                let transport = try WebSocketTransport(listen: listener)
                 try await transport.start()
                 transports.append(transport)
                 streamLinks["\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)"] = transport
@@ -1005,12 +1011,12 @@ final class MeshEngine: @unchecked Sendable {
             } catch {
                 events.append(.logLine("发送失败 \(endpoint.description)"))
             }
-        case "tcp", "tls":
+        case "tcp", "tls", "ws", "wss":
             do {
                 let transport = try await streamTransport(for: endpoint)
                 try await transport.send(frame, to: endpoint)
             } catch {
-                events.append(.logLine("流式发送失败 \(endpoint.description)"))
+                events.append(.logLine("流式发送失败 \(endpoint.description)：\(error)"))
             }
         default:
             events.append(.logLine("不支持的传输 \(endpoint.scheme)"))
@@ -1019,9 +1025,16 @@ final class MeshEngine: @unchecked Sendable {
 
     /// 按远端地址取（或建立）一条流式链路。TCP/TLS 作为 UDP 不可达时的
     /// 连接路径：握手、路由、数据帧都在同一条链路里复用。
-    private func streamTransport(for endpoint: TransportEndpoint) async throws -> StreamTransport {
+    private func streamTransport(for endpoint: TransportEndpoint) async throws -> any Transport {
         let key = "\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)"
         if let existing = streamLinks[key] { return existing }
+        if endpoint.scheme == "ws" || endpoint.scheme == "wss" {
+            let transport = try WebSocketTransport(connect: key)
+            try await transport.start()
+            transports.append(transport)
+            startReader(transport, id: TransportID(rawValue: transports.count))
+            return transport
+        }
         let transport = try StreamTransport(connect: key)
         try await transport.start()
         streamLinks[key] = transport

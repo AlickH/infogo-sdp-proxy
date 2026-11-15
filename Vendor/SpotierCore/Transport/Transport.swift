@@ -21,4 +21,5 @@ enum TransportError: Error, Equatable {
     case sendFailed
     case malformedRelayFrame
     case connectTimeout
+    case websocketHandshake(String)
 }

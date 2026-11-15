@@ -44,7 +44,7 @@ wait_all() { for pid in "$@"; do wait "$pid"; done; }
 "$BUILD/unit-test" >/tmp/easytier-suite/unit.log 2>&1
 UNIT_OUT=$(grep -E "通过 [0-9]+ 项" /tmp/easytier-suite/unit.log | tail -1)
 if echo "$UNIT_OUT" | grep -q "失败 0 项"; then
-  pass "内核单元自检（$UNIT_OUT）"
+  pass "内核单元自检（${UNIT_OUT}）"
 else
   fail "内核单元自检：${UNIT_OUT:-无输出}"
   grep FAIL /tmp/easytier-suite/unit.log | head -10
@@ -66,7 +66,7 @@ NAT_IPS="$LOOP,$IP2,$IP3"
 run_nat() {
   local mode="$1" expect="$2"
   if [ -z "${IP2:-}" ] || [ -z "${IP3:-}" ]; then
-    fail "NAT 分类 $mode（缺少两个可达的非回环地址）"
+    fail "NAT 分类 ${mode}（缺少两个可达的非回环地址）"
     return
   fi
   python3 Tools/easytier_stun_sim.py "$mode" "$NAT_IPS" >/tmp/easytier-suite/sim-$mode.log 2>&1 &

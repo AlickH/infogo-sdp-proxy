@@ -175,8 +175,9 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ 原生客户端；下行写 `Hysteria-CC-RX`，服务端按 Brutal 发送（本机 100 Mbps 服务端 1MB PASS）；上行 BBR v2 |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
-| EasyTier 真实 UDP | **已打通**：UDPTransport 的 `isComplete` 修复（UDP 每包 true，不是连接关闭）后，双向会话/peer/路由/IPv4 包 8/8；WAN/NAT/relay/双设备待验证 |
-| EasyTier 稳定性 | in-memory 自检连续 3 次 8/8 |
+| EasyTier 真实 UDP | 双向会话/peer/路由/IPv4 包 8/8（UDPTransport 改为 POSIX socket） |
+| EasyTier 客户端能力 | NAT 类型探测（7 类，本机 STUN/NAT 模拟器验证）/ 打洞（退避重试、直连提升、停中继仍通）/ 多跳中继 / advertised-routes 与子网代理 / 出口节点 / MagicDNS（A/AAAA/PTR/SOA/多 zone，dig 验证）/ UDP+TCP+WS 多传输 → `run-easytier-client-suite.sh` 21/21、`run-easytier-core-unit.sh` 27/27 |
+| EasyTier 未覆盖 | QUIC/KCP/WG 传输未实现；真实 WAN 穿透成功率、双设备、与官方 Rust 节点的线级互通（协议不同）待验证 |
 | 最终矩阵 | 19 条链路（socks5 / ss / ss2022 单+多 / trojan tls+wss+grpc / vless plain+tls+ws+wss+grpc / vmess plain+tls+ws+wss+grpc+自定义 service）全过 |
 | 菜单与实现一致性 | `catalogMismatch()` 通过（11 个菜单类型、允许 `socks`/`shadowsocks`/`shadowsocksr` 别名） |
 | SDPNE / SDP 构建 | `BUILD SUCCEEDED`（Debug，`CODE_SIGNING_ALLOWED=NO`） |
@@ -236,7 +237,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 | 6 | `ne-config.json` 的运行时配置仍覆盖配置文件字段（两套来源） | 🟡 未动 |
 | 7 | ZeroTier Go 桥已用真实 controller 网络验证端到端；SDPNE 的 ZeroTierEngine 路由/状态 UI 仍需在 App 内验证 | 🟡 部分验证 |
 | 8 | SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）走 Go | 🟡 部分原生 |
-| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；in-memory 8/8 + **真实 UDP 8/8**；WAN/NAT/双设备与状态 UI 待补 | 🟢 本地 UDP 完成 |
+| 9 | EasyTier 改用 MIT Swift 内核（Spotier）；NAT 探测/打洞/中继/宣告路由/MagicDNS/多传输本机验证 21/21；WAN/双设备/状态 UI 待补 | 🟢 客户端能力完成（本机） |
 | 10 | 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / ssh / hysteria v1 已原生；masque 的 L4 CONNECT + CONNECT-UDP + CONNECT-IP L3（HTTP/3 与 HTTP/2）已原生（真实 WARP 端点未实测） | 🟢 本地完成 |
 | 11 | 审计中 509 个模块无 LICENSE 文件 | 🟡 随 mihomo 消失，需复检 |
 
@@ -247,7 +248,7 @@ netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
 1. **VLESS REALITY + xtls-rprx-vision**（订阅里绝大多数 vless 节点，目前仍走 mihomo；最高优先级）
 2. App 内真实隧道的 HY2 UDP 端到端验证；gecko/端口跳跃
 2. 传输库 C 栈接 REALITY / MASQUE（TUIC UDP 其次）
-2. EasyTier 真实 UDP session 握手收尾 + 双机端到端（Spotier 验收清单里未打勾的项）
+2. EasyTier 真实 WAN/双设备端到端 + 状态 UI（本机多进程与 NAT 模拟器已通过）
 2. 用真实 ZeroTier 网络验证端到端（controller/network ID），补状态 UI/DNS
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
 4. 长尾协议：真实 WARP 端点验证（snell / mieru / sudoku / shadowquic / openvpn / ssh / hysteria v1 / masque 均已原生）

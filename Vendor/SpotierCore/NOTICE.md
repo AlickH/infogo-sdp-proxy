@@ -5,16 +5,30 @@ Local changes for the SDPNE integration:
 
 - the type `RouteTable` was renamed to `MeshRouteTable` to avoid a collision with
   the SDPNE dispatcher's own `RouteTable`;
-- `@unchecked Sendable` was added to the core's mutable classes (MeshEngine,
-  PacketTunnelIO, UDPTransport, RelayTransport, RelayFrameStreamDecoder,
-  PeerManager, SessionCrypto, HolePunchCoordinator) because SDPNE compiles in
-  Swift 6 language mode; the upstream package targets Swift 5.9;
-- UDPTransport keeps one NWConnection per remote endpoint and replies from the
-  listener-side connection, so bootstrap replies come from the listening port
-  (and its stop/async-lock path was adjusted for Swift 6).
+- `@unchecked Sendable` was added to the core's mutable classes because SDPNE
+  compiles in Swift 6 language mode; the upstream package targets Swift 5.9;
+- the protocol was extended for real client connectivity: `peerID` is derived
+  from the public key (verifiable identity), session keys are ordered by peerID
+  (so handshakes can be relayed without role races), and control messages carry
+  punch candidates / punch probes (AEAD with the session key);
+- the transport layer was rewritten on POSIX UDP sockets (`UDPSocket`,
+  `UDPTransport`) so NAT detection and hole punching can use the listener port
+  itself; TCP/TLS and WebSocket links were added (`StreamTransport`,
+  `WebSocketTransport`), replacing the unused `RelayTransport`;
+- NAT detection (`NATDetector`) implements the official EasyTier classification
+  (`NatType`: open-internet / no-pat / full-cone / restricted / port-restricted /
+  symmetric / symmetric-easy-inc/dec) and port prediction;
+- routing is OSPF-style full-table advertisement with split horizon, cost
+  election, route expiry and neighbor-failure cascade (multi-hop relay), and
+  `advertised-routes` / subnet proxy / exit-node client paths;
+- MagicDNS (`MagicDNSResponder`) gained AAAA, PTR, multiple zones, zone-apex SOA
+  and NXDOMAIN handling; `RunningInfoSnapshot` reports NAT/STUN info and the
+  direct/relay transport per peer.
 
-The in-memory two-engine data path is verified (8/8, repeated). Real UDP bootstrap
-is partially improved: a placeholder peer is created when a sessionOffer arrives
-before the hello, so both sides discover each other; in the one-way bootstrap one
-direction establishes a session (B->A) but the other (A->B) still does not. The
-handshake remains WIP in the Swift core.
+Verified locally (no signing, no VPN): `scripts/run-easytier-core-unit.sh`
+(27 checks), `scripts/run-easytier-selftest.sh` (8), `scripts/run-easytier-udp-selftest.sh`
+(8) and `scripts/run-easytier-client-suite.sh` (21: local multi-process mesh,
+local STUN/NAT simulator, dig).
+
+The wire format of this core is its own; it does **not** interoperate with the
+official Rust EasyTier nodes (which are LGPL-3.0 and deliberately not linked).

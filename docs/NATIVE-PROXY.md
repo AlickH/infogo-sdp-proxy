@@ -433,31 +433,51 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **还没做**：真实 ZeroTier 网络（需要 controller/network ID）的端到端验证、
     状态 UI、DNS 下发。配置里 `type: zerotier` 的节点现在会走原生引擎，不再走
     mihomo 的 zerotier 出站。
-- **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**，闭源 App Store
-  没有干净用法。现在改走 **Spotier 的纯 Swift 内核**（`AlickH/Swiftier`
-  的 `network-extension` 分支，MIT）：vendored 到 `Vendor/SpotierCore`，
-  由 `ne/Merged/EasyTierEngine.swift` 接进单 utun，不再链接 LGPL 的
-  Rust/Go EasyTier。这样静态链接进闭源 App 也没有 copyleft 问题。
+- **EasyTier**：上游 Rust 核和 `easytier-go` 都是 **LGPL-3.0**（注：不是 MIT），
+  闭源 App Store 没有干净用法。现在改走 **Spotier 的纯 Swift 内核**
+  （`AlickH/Swiftier` 的 `network-extension` 分支，MIT）：vendored 到
+  `Vendor/SpotierCore`，由 `ne/Merged/EasyTierEngine.swift` 接进单 utun，
+  不再链接 LGPL 的 Rust/Go EasyTier。这样静态链接进闭源 App 也没有
+  copyleft 问题。**代价是它走自己的线协议，不能与官方 Rust 节点互通**——
+  「对齐官方行为」指的是连通性语义（NAT 分类 / 打洞退避 / 路由成本 /
+  zone 规则），不是线格式；要接真实 EasyTier 网络只能链接 LGPL 核。
   - 本地改动：`RouteTable` 改名 `MeshRouteTable` 避免与 dispatcher 冲突；
     为 Swift 6 语言模式给可变类加 `@unchecked Sendable`（上游是 Swift 5.9）。
   - 数据面：dispatcher 把源地址改写成内核的虚拟 IPv4；内核 `outboundPackets`
-    回到 dispatcher 再还原。路由来自配置 + 启动后的 `running_info`
-    （proxy CIDR / 虚拟网段）；MagicDNS 用 100.100.100.101 + zone。
-  - 自检：`./scripts/run-easytier-selftest.sh` 用 in-memory transport 起两个
-    `MeshEngine`，握手/会话建立/IPv4/IPv6 加密包转发 8 项全过。
-  - **真实 UDP 探测**（两个 MeshEngine 各开 UDP listener，B 往 A 的 bootstrap）：
-    双方 peer 能互相发现；修了 UDPTransport 的三处问题：
-    1. 每次 send 新建连接并立即 cancel、响应打到已关闭端口（改为按远端
-       endpoint 复用连接）；
-    2. 从 listener 侧连接回包（源端口才是监听端口）；
-    3. **UDP 的 `isComplete` 每个 datagram 都是 true，不是 TCP 的「连接关闭」**；
-       之前的 receive 循环在第一个包后就停止，导致后续 hello/answer 全丢。
-    修完后**真实 UDP 双向会话/路由/IPv4 加密包都通过**（8/8，
-    `./scripts/run-easytier-udp-selftest.sh`）。
-  - 仍待验证：真实 WAN/NAT、relay/hole-punch、双设备；状态 UI。
-  - **它还是 WIP**：Spotier 的验收清单里 Packet Tunnel 启动、真实 UDP/双设备
-    互通还没全部打勾；真实网络端到端要补验证后才能算完成。
-
+    回到 dispatcher 再还原。路由来自配置 + `running_info`
+    （对端虚拟地址 /32 + proxy CIDR）；MagicDNS 用 100.100.100.101 + zone。
+  - **NAT 类型探测**（对齐官方 `NatType` 枚举与分类规则）：从 listener 端口
+    用 STUN 的三种 CHANGE-REQUEST 组合探测，区分 open-internet / no-pat /
+    full-cone / restricted / port-restricted / symmetric / symmetric-easy-inc /
+    symmetric-easy-dec；对称 NAT 用「额外目的地址的新映射端口」判定端口步长
+    （官方是同一本地端口再绑一个 socket，对 NAT 而言等价）。
+  - **打洞**：会话建立后经控制面交换候选（AEAD 加密，中继无法伪造），按
+    官方退避表 `[1,1,2,4,4,8,8,16,64]s` 连发探测；确认直连后把路由提升为
+    直连，失败则立即走中继、后台继续重试；直连长时间无流量自动降级重打。
+  - **多跳路由/中继使用路径**：OSPF 式全量通告（水平分割、成本择优、过期
+    清理、邻居失效级联删除），数据帧按最终接收者寻址、由下一跳转发；
+    对端会话可经中继建立（握手消息会转发，打洞探测包不转发）。
+  - **子网代理 / 出口节点使用路径**：`advertised-routes` 随路由通告传播，
+    命中后发给提供者；未命中且不在本网段的流量按 `exit-nodes` 走出口节点
+    （数据帧带 exit 标记，对端必须 `enable-exit-node` 才接收）。
+  - **传输**：UDP（POSIX socket，同一端口任意收发）、TCP/TLS、WebSocket（ws/wss）
+    三类链路可混用；发送按「该地址从哪条链路收到过」回包，未知地址按 scheme
+    建链。QUIC / KCP / WireGuard 三种上游传输**未实现**（都需要独立的可靠性/
+    握手层，代码量与验证成本大；UDP+TCP+WS 已覆盖「UDP 被墙」的降级路径）。
+  - **MagicDNS**：A/AAAA/PTR/SOA，TTL=1，多 zone（一网络一 zone，各引擎只答
+    自己的 zone），zone 内未知名字返回 NXDOMAIN、zone 外不答复；接入 DNS
+    接管——DnsProxy 先按 zone 问引擎（命中回真实虚拟地址、不分配假 IP），
+    未全局接管时按 zone 下发系统 DNS（matchDomains 限定，不影响其它解析）。
+  - 自检（全部本机、无需签名/不启动 VPN）：
+    - `./scripts/run-easytier-core-unit.sh`：路由语义 / MagicDNS / 打洞与
+      STUN 编解码，27 项；
+    - `./scripts/run-easytier-selftest.sh`：in-memory 双引擎握手/会话/IPv4/IPv6，8 项；
+    - `./scripts/run-easytier-udp-selftest.sh`：真实 UDP 双向会话/路由，8 项；
+    - `./scripts/run-easytier-client-suite.sh`：本机多进程组网 + 本机 STUN/NAT
+      模拟器 + `dig`，21 项——NAT 七种分类、中继+子网代理、出口节点正反例、
+      打洞成功后杀掉中继仍通、UDP/TCP/WS 混合互通、MagicDNS 全记录类型与多 zone。
+  - 仍待验证：真实 WAN 下的 NAT 穿透成功率（本机模拟器只验证分类与策略）、
+    双设备/真机、状态 UI、与官方 Rust 节点的线级互通（协议不同，做不到）。
 ### 4.23 传输轮子：用宽松许可的 C 库，而不是全部手写或默认回 Go
 
 对 Surge 5.23 的 NE 二进制做过一次只读核对（`strings`/符号，不涉及反编译）：
