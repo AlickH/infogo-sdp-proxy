@@ -261,10 +261,18 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   Create + 新 root key），因此两端**同时互拨**、且同时在两条链路上完成握手时，
   后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
   已验证的场景（单向拨号、经中继）不受影响。
-- **WireGuard 传输**：未实现（官方 `wg://`）。
-- **KCP 不是传输**：官方 v2.6.x 的 `IpScheme` 只有 tcp/udp/wg/quic/ws/wss/faketcp，没有
-  `kcp://`；KCP 只作为网关代理存在（`--enable-kcp-proxy`，`KcpSrc`/`KcpDst` + `kcp-sys`），
-  不是 tunnel，无法按 transport 对齐。
+
+### 传输支持范围
+
+| 传输 / 功能 | 本项目 | 官方 | 说明 |
+| --- | --- | --- | --- |
+| `tcp://` | ✅ | ✅ | 已与官方 v2.6.4 双向互通 |
+| `udp://` | ✅ | ✅ | 已与官方互通（Syn/Sack 建连、按 conn_id 解复用） |
+| `ws://` / `wss://` | ✅ | ✅ | 已与官方互通；wss 用 Network.framework TLS，服务端现场自签 P-256 证书（与官方 rustls + rcgen 行为一致） |
+| `quic://` | ✅ | ✅ | 官方用 `quinn-plaintext`，不是 TLS QUIC；本项目用 SwiftQUIC 的 plaintext 模式对齐（见下） |
+| `wg://` | 🚧 `et-wg` 进行中 | ✅ | **官方 EasyTier 已支持 WG**：它是 WireGuard listener / VPN portal（默认端口 11013）。本项目的 `et-wg` 是独立的 WireGuard 兼容传输实现，两者分开标注，避免误读成「EasyTier 不支持 WG」 |
+| `faketcp` | ❌ 未实现 | ✅ 官方 transport | 官方按平台提供 BPF（Linux / macOS）与 WinDivert（Windows）后端；依赖原始套接字/BPF 权限，跨平台兼容性与实际可用性需按版本与系统验证，macOS 存在已报告的 faketcp 连接问题。本项目未实现，配置里遇到时明确报错 |
+| KCP | — | ❌ 非 transport | 官方通过 `--enable-kcp-proxy` 把虚拟网内的 **TCP 流**代理成 KCP，以改善高丢包 UDP 网络下的 TCP 表现；对端不支持时回退 TCP。它不是 `tcp://`/`udp://` 那样的 peer/listener URL transport，因此本项目不把它列为待实现 transport。`--disable-kcp-input` 是禁止其他节点经 KCP proxy 向本节点发送 TCP 流，不是禁用本节点发起 |
 - **QUIC 传输已实现**（`quic://`，`ETQUICTransport.swift` + SwiftQUIC
   `Configuration.plaintext`）。官方 v2.6.4 的 `easytier/Cargo.toml` 用
   `quinn-plaintext = 0.3.0`（feature `quic`），`tunnel/quic.rs` 里服务端/

@@ -482,10 +482,15 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **子网代理 / 出口节点使用路径**：`advertised-routes` 随路由通告传播，
     命中后发给提供者；未命中且不在本网段的流量按 `exit-nodes` 走出口节点
     （数据帧带 exit 标记，对端必须 `enable-exit-node` 才接收）。
-  - **传输**：UDP（POSIX socket，同一端口任意收发）、TCP/TLS、WebSocket（ws/wss）
-    三类链路可混用；发送按「该地址从哪条链路收到过」回包，未知地址按 scheme
-    建链。QUIC 已实现；WireGuard 传输未实现（KCP 在官方 2.6.x 里不是传输，只有网关代理）（都需要独立的可靠性/
-    握手层，代码量与验证成本大；UDP+TCP+WS 已覆盖「UDP 被墙」的降级路径）。
+  - **传输**：TCP / UDP / WebSocket（ws、wss）/ QUIC 四类链路已实现并可混用，
+    发送按「该地址从哪条链路收到过」回包，未知地址按 scheme 建链。QUIC 官方是
+    `quinn-plaintext`（非 TLS QUIC），本项目用 SwiftQUIC 的 plaintext 模式对齐。
+    **WireGuard（`wg://`）**：官方 EasyTier 已支持（WireGuard listener / VPN
+    portal，默认端口 11013），本项目的 `et-wg` 是独立实现、进行中。
+    **faketcp**：官方 transport，按平台用 BPF（Linux/macOS）/ WinDivert，本项目未实现。
+    **KCP**：不是 peer transport，官方用 `--enable-kcp-proxy` 把虚拟网内 TCP 流
+    代理成 KCP（对端不支持时回退 TCP）；`--disable-kcp-input` 是禁止其他节点经
+    KCP proxy 向本节点发 TCP 流。详见 `docs/EASYTIER-WIRE.md` 的传输支持范围。
   - **MagicDNS**：A/AAAA/PTR/SOA，TTL=1，多 zone（一网络一 zone，各引擎只答
     自己的 zone），zone 内未知名字返回 NXDOMAIN、zone 外不答复；接入 DNS
     接管——DnsProxy 先按 zone 问引擎（命中回真实虚拟地址、不分配假 IP），
