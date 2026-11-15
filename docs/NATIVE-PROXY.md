@@ -34,6 +34,23 @@
 
 ---
 
+## 一.一、许可证约束（为什么是「独立实现」而不是「逆向」）
+
+这些协议全部是开源的，mihomo 里的 adapter 也全部是开源的（GPLv3）。
+不能直接拷贝代码的原因只有一条：**GPLv3 传染**——静态链接后整个 App 受 GPLv3 约束。
+所以每个协议都要按公开规范独立实现（可以读参考实现理解行为，但代码必须自己写）：
+
+| 协议 | 公开来源 | 许可证 |
+|---|---|---|
+| mieru | `enfein/mieru`（含协议规范） | GPLv3 |
+| sudoku | `sudoku` 上游仓库 | GPLv3 |
+| shadowquic | `shadowquic` 上游仓库 | GPLv3 |
+| openvpn | OpenVPN 协议文档/实现 | GPLv2 |
+| masque | RFC 9298（CONNECT-UDP）、RFC 9484（CONNECT-IP） | RFC + 开源实现可参考 |
+| mihomo（兜底） | metacubex/mihomo | GPLv3 |
+
+---
+
 ## 二、转发吞吐（已解决）
 
 上一版把 ~128KB/s 当成转发层的天花板，据此定的「先修吞吐」。本轮用可重复
@@ -109,9 +126,9 @@
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
 | 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
-| 7 | snell、mieru、masque | 需逆向或啃 RFC | 未开始 |
+| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | 未开始 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
-| 9 | ssr / sudoku / shadowquic / openvpn | 原生 / Go | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
+| 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
 | 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
 | 11 | easytier | **MIT 的纯 Swift 内核**（Spotier） | ✅ 引擎已接；真实网络/双机验证待做 |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
