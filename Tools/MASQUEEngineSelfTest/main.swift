@@ -42,6 +42,7 @@ let config: [String: Any] = [
     "uri": uri,
     "network": network,
     "ip": "172.16.0.2/32",
+    "ipv6": "fd00::2/128",
     "mtu": 1280,
 ]
 
@@ -51,6 +52,10 @@ print("PREPARE addresses=\(engine.addresses) routes=\(engine.routes) "
     + "mtu=\(engine.mtu) source=\(engine.tunnelSourceAddress ?? "nil")")
 guard engine.tunnelSourceAddress == "172.16.0.2" else {
     print("FAIL 静态地址没有进入 tunnelSourceAddress")
+    exit(2)
+}
+guard engine.tunnelSourceAddress6 == "fd00::2" else {
+    print("FAIL 静态 IPv6 地址没有进入 tunnelSourceAddress6")
     exit(2)
 }
 
@@ -94,8 +99,10 @@ print("START ok health=\(String(describing: engine.health()))")
 var configured = false
 for _ in 0..<100 {
     if engine.addresses.contains("172.16.0.2/32"),
+       engine.addresses.contains("2606:4700:4700::2/128"),
        engine.routes.contains("0.0.0.0/0"),
-       engine.routes.contains("::/0") {
+       engine.routes.contains("::/0"),
+       engine.routes.contains("2001:db8:100::/112") {
         configured = true
         break
     }
@@ -106,13 +113,22 @@ guard configured else {
     exit(2)
 }
 print("CONFIG addresses=\(engine.addresses) routes=\(engine.routes)")
+guard engine.tunnelSourceAddress6 == "2606:4700:4700::2" else {
+    print("FAIL 服务端下发的 IPv6 地址没有成为 tunnelSourceAddress6: "
+        + "\(engine.tunnelSourceAddress6 ?? "nil")")
+    exit(2)
+}
+// 服务端广告了 ::/0 时本机地址已被覆盖，不需要再补 /128 主机路由；
+// 回填逻辑只在「地址不在任何广告前缀里」时生效（见 MASQUEEngine）。
 if networkChangeDone.wait(timeout: .now() + 10) == .timedOut {
     print("FAIL 没有触发 networkChange")
     exit(2)
 }
 // networkChange 里重新 prepare 之后，服务端下发的值必须还在。
 guard engine.addresses.contains("172.16.0.2/32"),
-      engine.routes.contains("0.0.0.0/0") else {
+      engine.addresses.contains("2606:4700:4700::2/128"),
+      engine.routes.contains("0.0.0.0/0"),
+      engine.routes.contains("2001:db8:100::/112") else {
     print("FAIL prepare 覆盖了 CONNECT-IP 下发值 addresses=\(engine.addresses) "
         + "routes=\(engine.routes)")
     exit(2)
@@ -149,6 +165,49 @@ guard echoed == packet else {
     exit(2)
 }
 print("PASS MASQUEEngine deliver → CONNECT-IP → onOutbound 34B")
+
+// ── IPv6：同一个 CONNECT-IP 流上承载 IPv6 包（Context ID 0 不变，
+//    载荷就是完整 IPv6 包）。
+var v6Done = DispatchSemaphore(value: 0)
+var v6Packet: Data?
+engine.onOutbound { packet in
+    packetLock.lock()
+    v6Packet = packet
+    packetLock.unlock()
+    v6Done.signal()
+}
+var v6 = Data(count: 58)
+v6.withUnsafeMutableBytes { raw in
+    let p = raw.bindMemory(to: UInt8.self)
+    p[0] = 0x60
+    p[4] = 0; p[5] = 18
+    p[6] = 58
+    p[7] = 64
+    let src6: [UInt8] = [0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00,
+                         0, 0, 0, 0, 0, 0, 0, 2]
+    let dst6: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0x01, 0x00, 0, 0,
+                         0, 0, 0, 0, 0, 0, 0, 1]
+    for (i, b) in src6.enumerated() { p[8 + i] = b }
+    for (i, b) in dst6.enumerated() { p[24 + i] = b }
+    p[40] = 128
+    p[44] = 0x12; p[45] = 0x34
+    p[46] = 0; p[47] = 1
+    let marker = Array("ENGINE-V6-TEST".utf8)
+    for (i, b) in marker.enumerated() { p[48 + i] = b }
+}
+engine.deliver(v6, domain: nil, policy: nil)
+if v6Done.wait(timeout: .now() + 20) == .timedOut {
+    print("FAIL IPv6 echo timeout")
+    exit(3)
+}
+packetLock.lock()
+let v6Echo = v6Packet
+packetLock.unlock()
+guard v6Echo == v6 else {
+    print("FAIL IPv6 echo mismatch")
+    exit(2)
+}
+print("PASS MASQUEEngine IPv6 deliver → CONNECT-IP → onOutbound 58B")
 
 // ── IPv4 分片：合并隧道 utun MTU=1500 时，1280 的 CONNECT-IP 内层 MTU
 //    要求大包在引擎里分片。发一个 3000B 的包，服务端逐片回显，重组校验。

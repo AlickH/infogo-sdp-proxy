@@ -126,6 +126,12 @@ protocol TunnelEngine: AnyObject {
     /// 源地址不参与对端回包决策，写了反而会破坏其内部会话。
     var tunnelSourceAddress: String? { get }
 
+    /// IPv6 版的 `tunnelSourceAddress`（CONNECT-IP 只下发 IPv6 地址时用）。
+    ///
+    /// 与 IPv4 分开是因为单 utun 上两个协议族各有一个内核选中的源地址，
+    /// 改写时必须按族匹配，不能拿 v4 地址去改 v6 包。
+    var tunnelSourceAddress6: String? { get }
+
     /// 本引擎是否**自己终结**流量（在用户态重建连接）。
     ///
     /// `true`（SDP：hev/lwIP 终结 TCP 后另起 NWConnection）时内核写的源地址
@@ -252,8 +258,59 @@ extension TunnelEngine {
     /// 默认按「透传原始包」处理：需要分类器改写源地址才算正确
     var terminatesFlows: Bool { false }
     var tunnelSourceAddress: String? { nil }
+    var tunnelSourceAddress6: String? { nil }
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {}
     func logStatus(_ reason: String) {}
+}
+
+// MARK: - utun 的 IPv6 设置
+
+/// 把所有引擎的 IPv6 地址/路由汇编成 `NEIPv6Settings`。
+///
+/// 只有确实存在 IPv6 地址时才返回非 nil：`NEIPv6Settings` 没有地址
+/// 就没有意义，而**空的 includedRoutes 会被系统当成接管全部 IPv6
+/// 流量**（与 IPv4 的坑相同，见 PacketDispatcher.buildSettings）。
+///
+/// 放在这里是为了让「引擎集合 → 网络设置」这段纯逻辑能脱离
+/// NEPacketTunnelFlow / VPN 上下文单独自检（Tools/RouteTableSelfTest）。
+func makeIPv6Settings(engines: [TunnelEngine],
+                      extraExcludes: [String]) -> NEIPv6Settings? {
+    let addresses = engines.flatMap(\.addresses).filter { $0.contains(":") }
+    guard !addresses.isEmpty else { return nil }
+    func host(_ cidr: String) -> String {
+        cidr.split(separator: "/").first.map(String.init) ?? cidr
+    }
+    func prefixLength(_ cidr: String) -> Int {
+        let parts = cidr.split(separator: "/")
+        return parts.count > 1 ? (Int(parts[1]) ?? 128) : 128
+    }
+    let settings = NEIPv6Settings(
+        addresses: addresses.map { host($0) },
+        networkPrefixLengths: addresses.map { NSNumber(value: prefixLength($0)) })
+    var routes: [NEIPv6Route] = []
+    for engine in engines {
+        for cidr in engine.routes where cidr.contains(":") {
+            guard let prefix = IPv6Prefix(cidr: cidr) else { continue }
+            routes.append(NEIPv6Route(
+                destinationAddress: IPv6Prefix.string(prefix.address),
+                networkPrefixLength: NSNumber(value: prefix.prefixLength)))
+        }
+    }
+    settings.includedRoutes = routes
+    // 回环 ::1 不能作为路由目的地：NE 会拒绝整份网络设置。
+    let loopback: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    let excludes = (engines.flatMap(\.excludeRoutes) + extraExcludes).compactMap {
+        cidr -> NEIPv6Route? in
+        guard cidr.contains(":"), let prefix = IPv6Prefix(cidr: cidr) else { return nil }
+        guard !(prefix.prefixLength == 128 && prefix.address == loopback) else {
+            return nil
+        }
+        return NEIPv6Route(
+            destinationAddress: IPv6Prefix.string(prefix.address),
+            networkPrefixLength: NSNumber(value: prefix.prefixLength))
+    }
+    if !excludes.isEmpty { settings.excludedRoutes = excludes }
+    return settings
 }
 
 // MARK: - 出站抽象
@@ -302,6 +359,127 @@ enum Outbound {
     var policyName: String? {
         if case .stream(_, let p) = self { return p }
         return nil
+    }
+}
+
+/// 一个 IPv6 网段（16 字节网络序 + 前缀长度）。
+///
+/// 与 `IPPrefix` 分开而不是泛化成一个 128 位结构：IPv4 热路径上的
+/// 32 位整数比较更快，而 IPv6 只由 CONNECT-IP 的 ROUTE_ADVERTISEMENT
+/// 与 utun 路由使用，量很小。两者都按「网络序字节」比较，避免主机序
+/// 与网络序混淆（IPv4 那份踩过这个坑）。
+struct IPv6Prefix: Equatable {
+    /// 已经按前缀长度把主机位清零的 16 字节地址（网络序）
+    let address: [UInt8]
+    let prefixLength: Int
+
+    init?(cidr: String) {
+        let parts = cidr.split(separator: "/")
+        guard let host = parts.first,
+              let prefix = parts.count > 1 ? Int(parts[1]) : 128,
+              (0...128).contains(prefix),
+              var addr = Self.parseIP(String(host)) else { return nil }
+        Self.mask(&addr, prefix: prefix)
+        self.address = addr
+        self.prefixLength = prefix
+    }
+
+    static func mask(_ addr: inout [UInt8], prefix: Int) {
+        for i in 0..<16 {
+            let bitsBefore = i * 8
+            if bitsBefore >= prefix {
+                addr[i] = 0
+            } else if bitsBefore + 8 > prefix {
+                let keep = prefix - bitsBefore
+                addr[i] &= UInt8(truncatingIfNeeded: 0xFF << (8 - keep))
+            }
+        }
+    }
+
+    func contains(_ ip: [UInt8]) -> Bool {
+        guard ip.count == 16 else { return false }
+        var masked = ip
+        Self.mask(&masked, prefix: prefixLength)
+        return masked == address
+    }
+
+    static func parseIP(_ s: String) -> [UInt8]? {
+        var addr = in6_addr()
+        guard s.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
+        return withUnsafeBytes(of: addr) { Array($0) }
+    }
+
+    static func string(_ bytes: [UInt8]) -> String {
+        guard bytes.count == 16 else { return "?" }
+        var addr = in6_addr()
+        withUnsafeMutableBytes(of: &addr) { raw in
+            raw.copyBytes(from: bytes)
+        }
+        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+        return String(cString: buf)
+    }
+
+    /// 从裸 IPv6 包里取目的地址（字节 24...39）
+    static func destination(of packet: Data) -> [UInt8]? {
+        guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }
+        return Array(packet[24..<40])
+    }
+
+    /// 源地址（字节 8...23），仅用于诊断日志
+    static func source(of packet: Data) -> [UInt8]? {
+        guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }
+        return Array(packet[8..<24])
+    }
+}
+
+/// IPv6 前缀路由表（radix trie，128 层）。
+///
+/// 与 `RouteTable` 相同的语义：最长前缀匹配、只按目的地址分类。
+/// 独立一张表是因为键宽不同；把两者塞进一个泛型树反而让两边都变慢。
+final class RouteTable6 {
+    private final class Node {
+        var child0: Node?
+        var child1: Node?
+        var outbound: Outbound?
+    }
+
+    private let root = Node()
+
+    init(entries: [(IPv6Prefix, Outbound)]) {
+        for (prefix, outbound) in entries { insert(prefix: prefix, outbound: outbound) }
+    }
+
+    func match(_ dst: [UInt8]) -> Outbound? {
+        guard dst.count == 16 else { return nil }
+        var node: Node? = root
+        var best: Outbound?
+        var depth = 0
+        while let n = node, depth < 128 {
+            if let o = n.outbound { best = o }
+            let byte = dst[depth / 8]
+            let bit = (byte >> (7 - depth % 8)) & 1
+            node = bit == 1 ? n.child1 : n.child0
+            depth += 1
+        }
+        if let o = node?.outbound { best = o }
+        return best
+    }
+
+    private func insert(prefix: IPv6Prefix, outbound: Outbound) {
+        var node = root
+        for depth in 0..<prefix.prefixLength {
+            let byte = prefix.address[depth / 8]
+            let bit = (byte >> (7 - depth % 8)) & 1
+            if bit == 1 {
+                if node.child1 == nil { node.child1 = Node() }
+                node = node.child1!
+            } else {
+                if node.child0 == nil { node.child0 = Node() }
+                node = node.child0!
+            }
+        }
+        node.outbound = outbound
     }
 }
 

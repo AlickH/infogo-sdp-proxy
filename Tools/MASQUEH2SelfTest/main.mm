@@ -129,6 +129,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL h2 ROUTE_ADVERTISEMENT 缺少默认路由\n");
             return 2;
         }
+        if (![configAddresses containsObject:@"2606:4700:4700::2/128"]) {
+            fprintf(stderr, "FAIL h2 ADDRESS_ASSIGN 缺少 IPv6 地址\n");
+            return 2;
+        }
+        if (![configRoutes containsObject:@"2001:db8:100::/112"]) {
+            fprintf(stderr, "FAIL h2 ROUTE_ADVERTISEMENT 缺少 IPv6 前缀\n");
+            return 2;
+        }
+        printf("PASS h2 CONNECT-IP IPv6 地址/路由: %s\n",
+               [[configRoutes description] UTF8String]);
 
         // 一个最小 IPv4 包：ICMP 载荷里放标记，服务端原包回显。
         NSMutableData *packet = [NSMutableData dataWithLength:34];
@@ -172,6 +182,54 @@ int main(int argc, char **argv) {
         }
         printf("PASS h2 CONNECT-IP 配置 + IP capsule 回显 %luB\n",
                (unsigned long)echoed.length);
+
+        // 一个最小 IPv6 包（ICMPv6 echo），验证 IPv6 也能走 DATAGRAM capsule。
+        dispatch_semaphore_t v6Done = dispatch_semaphore_create(0);
+        __block NSData *v6Echo = nil;
+        [ipFlow setPacketHandler:^(NSData *v6packet) {
+            [lock lock];
+            v6Echo = v6packet;
+            [lock unlock];
+            dispatch_semaphore_signal(v6Done);
+        }];
+        NSMutableData *v6 = [NSMutableData dataWithLength:58];
+        uint8_t *q = (uint8_t *)v6.mutableBytes;
+        q[0] = 0x60;
+        q[4] = 0; q[5] = 18;          // payload length
+        q[6] = 58;                    // ICMPv6
+        q[7] = 64;                    // hop limit
+        const uint8_t src6[16] = {0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00,
+                                  0, 0, 0, 0, 0, 0, 0, 2};
+        const uint8_t dst6[16] = {0x20, 0x01, 0x0d, 0xb8, 0x01, 0x00, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 1};
+        memcpy(q + 8, src6, 16);
+        memcpy(q + 24, dst6, 16);
+        q[40] = 128;                  // echo request
+        q[44] = 0x12; q[45] = 0x34;   // id
+        q[46] = 0; q[47] = 1;         // seq
+        const char *v6marker = "MASQUE-H2-V6";
+        memcpy(q + 48, v6marker, strlen(v6marker));
+        [ipFlow sendPacket:v6 completion:^(NSError *error) {
+            if (error) {
+                fprintf(stderr, "FAIL h2 IPv6 sendPacket: %s\n",
+                        error.localizedDescription.UTF8String ?: "unknown");
+                dispatch_semaphore_signal(v6Done);
+            }
+        }];
+        if (dispatch_semaphore_wait(v6Done, dispatch_time(DISPATCH_TIME_NOW,
+                                                          20ull * NSEC_PER_SEC)) != 0) {
+            fprintf(stderr, "FAIL h2 IPv6 echo 超时\n");
+            return 3;
+        }
+        [lock lock];
+        NSData *v6Back = v6Echo;
+        [lock unlock];
+        if (![v6Back isEqualToData:v6]) {
+            fprintf(stderr, "FAIL h2 IPv6 echo 不一致 (%lu 字节)\n",
+                    (unsigned long)v6Back.length);
+            return 2;
+        }
+        printf("PASS h2 CONNECT-IP IPv6 包回显 58B\n");
 
         __block double rtt = 0;
         dispatch_semaphore_t rttDone = dispatch_semaphore_create(0);

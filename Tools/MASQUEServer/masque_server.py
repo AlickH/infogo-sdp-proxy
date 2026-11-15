@@ -57,6 +57,12 @@ def capsule(frame_type: int, payload: bytes) -> bytes:
     return varint(frame_type) + varint(len(payload)) + payload
 
 
+# 自检用的 IPv6 分配地址与路由区间（真实 WARP 也同时下发 v4/v6）。
+IPV6_ASSIGNED = bytes.fromhex("2606470047000000" "0000000000000002")
+V6_ROUTE_START = bytes.fromhex("20010db801000000" "0000000000000000")
+V6_ROUTE_END = bytes.fromhex("20010db801000000" "000000000000ffff")
+
+
 def varint(value: int) -> bytes:
     if value < 0x40:
         return bytes([value])
@@ -257,18 +263,24 @@ class MasqueServerProtocol(QuicConnectionProtocol):
         self._respond(stream_id, 200, [(b"capsule-protocol", b"?1")])
 
     def _open_ip_flow(self, stream_id: int):
-        """CONNECT-IP (RFC 9484)：分配 172.16.0.2/32，宣告 IPv4/IPv6 全路由。"""
+        """CONNECT-IP (RFC 9484)：分配 v4+v6 地址，宣告 IPv4/IPv6 路由。"""
         flow = Flow(stream_id, "ip", "172.16.0.2", 32)
         self._flows[stream_id] = flow
-        print("IP_CONNECTED assigned=172.16.0.2/32", flush=True)
+        print("IP_CONNECTED assigned=172.16.0.2/32,2606:4700:4700::2/128",
+              flush=True)
         self._respond(stream_id, 200, [(b"capsule-protocol", b"?1")])
-        # ADDRESS_ASSIGN: RequestID=0, IPv4, 172.16.0.2, /32
+        # ADDRESS_ASSIGN: RequestID=0,
+        #   IPv4 172.16.0.2/32，IPv6 2606:4700:4700::2/128
         address_assign = (varint(0) + bytes([4]) + bytes([172, 16, 0, 2])
-                          + bytes([32]))
-        # ROUTE_ADVERTISEMENT: IPv4 0.0.0.0-255.255.255.255 proto 0,
-        #                      IPv6 ::-ffff:...:ffff proto 0
+                          + bytes([32])
+                          + varint(0) + bytes([6]) + IPV6_ASSIGNED + bytes([128]))
+        # ROUTE_ADVERTISEMENT:
+        #   IPv4 0.0.0.0-255.255.255.255，
+        #   IPv6 ::-ffff:...:ffff，
+        #   IPv6 2001:db8:100::-2001:db8:100::ffff（应展开成 /112）
         route = (bytes([4]) + bytes(4) + bytes([255, 255, 255, 255]) + bytes([0])
-                 + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0]))
+                 + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0])
+                 + bytes([6]) + V6_ROUTE_START + V6_ROUTE_END + bytes([0]))
         self._http.send_data(stream_id, capsule(0x01, address_assign)
                              + capsule(0x03, route), end_stream=False)
         self.transmit()

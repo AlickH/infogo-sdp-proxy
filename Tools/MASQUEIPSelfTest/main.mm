@@ -111,6 +111,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL route advertisement missing default routes\n");
             return 2;
         }
+        if (![addresses containsObject:@"2606:4700:4700::2/128"]) {
+            fprintf(stderr, "FAIL address assignment missing IPv6 address\n");
+            return 2;
+        }
+        if (![routes containsObject:@"2001:db8:100::/112"]) {
+            fprintf(stderr, "FAIL route advertisement missing IPv6 prefix\n");
+            return 2;
+        }
+        printf("PASS connect-ip IPv6 address/route: %s\n",
+               [[routes description] UTF8String]);
 
         // 一个最小 IPv4 包：ICMP echo payload，源地址用刚分配的地址。
         NSMutableData *packet = [NSMutableData dataWithLength:34];
@@ -152,6 +162,53 @@ int main(int argc, char **argv) {
             return 2;
         }
         printf("PASS connect-ip config + IP datagram echo 34B\n");
+
+        dispatch_semaphore_t v6Done = dispatch_semaphore_create(0);
+        __block NSData *v6Echo = nil;
+        [ipFlow setPacketHandler:^(NSData *v6packet) {
+            [gLock lock];
+            v6Echo = v6packet;
+            [gLock unlock];
+            dispatch_semaphore_signal(v6Done);
+        }];
+        NSMutableData *v6 = [NSMutableData dataWithLength:58];
+        uint8_t *q = (uint8_t *)v6.mutableBytes;
+        q[0] = 0x60;
+        q[4] = 0; q[5] = 18;
+        q[6] = 58;
+        q[7] = 64;
+        const uint8_t src6[16] = {0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0x00, 0x00,
+                                  0, 0, 0, 0, 0, 0, 0, 2};
+        const uint8_t dst6[16] = {0x20, 0x01, 0x0d, 0xb8, 0x01, 0x00, 0, 0,
+                                  0, 0, 0, 0, 0, 0, 0, 1};
+        memcpy(q + 8, src6, 16);
+        memcpy(q + 24, dst6, 16);
+        q[40] = 128;
+        q[44] = 0x12; q[45] = 0x34;
+        q[46] = 0; q[47] = 1;
+        const char *v6marker = "MASQUE-IP-V6-TEST";
+        memcpy(q + 48, v6marker, 16);
+        [ipFlow sendPacket:v6 completion:^(NSError *error) {
+            if (error) {
+                fprintf(stderr, "FAIL IPv6 sendPacket: %s\n",
+                        error.localizedDescription.UTF8String ?: "unknown");
+                dispatch_semaphore_signal(v6Done);
+            }
+        }];
+        if (dispatch_semaphore_wait(v6Done, dispatch_time(DISPATCH_TIME_NOW,
+                                                          20ull * NSEC_PER_SEC)) != 0) {
+            fprintf(stderr, "FAIL IPv6 echo timeout\n");
+            return 3;
+        }
+        [gLock lock];
+        NSData *v6Back = v6Echo;
+        [gLock unlock];
+        if (![v6Back isEqualToData:v6]) {
+            fprintf(stderr, "FAIL IPv6 echo mismatch (%lu bytes)\n",
+                    (unsigned long)v6Back.length);
+            return 2;
+        }
+        printf("PASS connect-ip IPv6 datagram echo 58B\n");
 
         __block double rtt = 0;
         dispatch_semaphore_t rttDone = dispatch_semaphore_create(0);

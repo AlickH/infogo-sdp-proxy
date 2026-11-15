@@ -12,10 +12,12 @@ import Foundation
 ///     IP 包走请求流的 DATAGRAM capsule。mihomo 的 `network: h2` 同义。
 ///
 /// 地址和路由来自 CONNECT-IP 的 capsule：
-///   - ADDRESS_ASSIGN(0x01) → `addresses`（utun 上的本地地址）
-///   - ROUTE_ADVERTISEMENT(0x03) → `routes`（哪些目标进这条隧道）
+///   - ADDRESS_ASSIGN(0x01) → `addresses`（utun 上的本地地址，IPv4/IPv6）
+///   - ROUTE_ADVERTISEMENT(0x03) → `routes`（哪些目标进这条隧道；
+///     IPv6 的区间在 C 层展开成前缀）
 /// 两者都要等隧道建立后才知道，所以拿到后通过 `networkChange` 让
 /// MergedProvider 重新下发 utun 设置（与 OpenVPN 的 PUSH_REPLY 相同）。
+/// PacketDispatcher 把 IPv6 地址/路由写进 NEIPv6Settings。
 ///
 /// IP 包本身**不是** capsule：RFC 9484 §6 规定用 HTTP Datagram，
 /// 载荷 = Context ID(varint，IP 包为 0) + 完整 IP 包。
@@ -34,6 +36,10 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     var tunnelSourceAddress: String? {
         lock.lock(); defer { lock.unlock() }
         return Self.sourceAddress(from: addresses)
+    }
+    var tunnelSourceAddress6: String? {
+        lock.lock(); defer { lock.unlock() }
+        return Self.sourceAddress6(from: addresses)
     }
 
     private struct Config {
@@ -119,13 +125,21 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         }
         // 本机隧道地址必须有一条回程路由，否则内核会把回包按物理网卡送走
         // （与 OpenVPN 把 ifconfig 网段补进 routes 的处理同理）。
-        for address in addresses where !address.contains(":") {
-            guard let host = address.split(separator: "/").first.map(String.init),
-                  let ip = IPPrefix.parseIP(host) else { continue }
-            let covered = routes.contains { cidr in
-                IPPrefix(cidr: cidr)?.contains(ip) == true
+        for address in addresses {
+            let host = address.split(separator: "/").first.map(String.init) ?? ""
+            if address.contains(":") {
+                guard let ip = IPv6Prefix.parseIP(host) else { continue }
+                let covered = routes.contains { cidr in
+                    IPv6Prefix(cidr: cidr)?.contains(ip) == true
+                }
+                if !covered { routes.append(address) }
+            } else {
+                guard let ip = IPPrefix.parseIP(host) else { continue }
+                let covered = routes.contains { cidr in
+                    IPPrefix(cidr: cidr)?.contains(ip) == true
+                }
+                if !covered { routes.append(address) }
             }
-            if !covered { routes.append(address) }
         }
         var seen = Set<String>()
         routes = routes.filter { seen.insert($0).inserted }
@@ -327,8 +341,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         oversizeIPv6Logged = true
         lock.unlock()
         if shouldLog {
-            Diag.log("masque", "\(name) IPv6 包 \(size)B 超过 MTU；"
-                + "合并架构未安装 IPv6 路由，丢弃")
+            Diag.log("masque", "\(name) IPv6 包 \(size)B 超过 CONNECT-IP "
+                + "内层 MTU；IPv6 不能在隧道内分片，丢弃")
         }
     }
 
@@ -528,6 +542,16 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
     private static func sourceAddress(from addresses: [String]) -> String? {
         for address in addresses where !address.contains(":") {
             if let host = address.split(separator: "/").first.map(String.init) {
+                return host
+            }
+        }
+        return nil
+    }
+
+    private static func sourceAddress6(from addresses: [String]) -> String? {
+        for address in addresses where address.contains(":") {
+            if let host = address.split(separator: "/").first.map(String.init),
+               IPv6Prefix.parseIP(host) != nil {
                 return host
             }
         }

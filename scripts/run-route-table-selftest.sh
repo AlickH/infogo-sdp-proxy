@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/EngineProtocol.swift \
+  ne/Merged/SourceRewriter.swift \
   Tools/RouteTableSelfTest.swift \
   -framework NetworkExtension \
   -o build/route-table-selftest

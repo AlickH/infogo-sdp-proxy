@@ -62,14 +62,21 @@ def capsule(frame_type: int, payload: bytes) -> bytes:
     return varint(frame_type) + varint(len(payload)) + payload
 
 
-# ADDRESS_ASSIGN: RequestID=0, IPv4, 172.16.0.2, /32
+# ADDRESS_ASSIGN: RequestID=0, IPv4 172.16.0.2/32, IPv6 2606:4700:4700::2/128
+IPV6_ASSIGNED = bytes.fromhex("2606470047000000" "0000000000000002")
 ADDRESS_ASSIGN = capsule(
-    0x01, varint(0) + bytes([4]) + bytes([172, 16, 0, 2]) + bytes([32]))
-# ROUTE_ADVERTISEMENT: IPv4 0/0 - 255.255.255.255, IPv6 :: - ffff:..., proto 0
+    0x01,
+    varint(0) + bytes([4]) + bytes([172, 16, 0, 2]) + bytes([32])
+    + varint(0) + bytes([6]) + IPV6_ASSIGNED + bytes([128]))
+# ROUTE_ADVERTISEMENT: IPv4 0/0 - 255.255.255.255, IPv6 :: - ffff:...,
+#                      IPv6 2001:db8:100:: - 2001:db8:100::ffff, proto 0
+V6_ROUTE_START = bytes.fromhex("20010db801000000" "0000000000000000")
+V6_ROUTE_END = bytes.fromhex("20010db801000000" "000000000000ffff")
 ROUTE_ADVERTISEMENT = capsule(
     0x03,
     bytes([4]) + bytes(4) + bytes([255, 255, 255, 255]) + bytes([0])
-    + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0]))
+    + bytes([6]) + bytes(16) + bytes([0xFF] * 16) + bytes([0])
+    + bytes([6]) + V6_ROUTE_START + V6_ROUTE_END + bytes([0]))
 
 
 UDP_PATH = re.compile(r"^/\.well-known/masque/udp/(.+)/([0-9]+)/$")

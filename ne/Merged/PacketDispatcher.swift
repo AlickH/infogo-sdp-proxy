@@ -19,6 +19,9 @@ final class PacketDispatcher {
     /// 用 @unchecked 包装是因为它在 register/swap 时整体替换、之后只读，
     /// 读取方拿到的是一致的快照引用。
     private var table: RouteTable?
+    /// IPv6 路由表。与 IPv4 分表，查找只按目的地址（规则引擎目前是
+    /// IPv4-only，IPv6 流量按「引擎路由 → FINAL」分流）。
+    private var table6: RouteTable6?
     private var running = false
 
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
@@ -72,6 +75,7 @@ final class PacketDispatcher {
         }
         engines = newEngines
         table = Self.makeTable(newEngines)
+        table6 = Self.makeTable6(newEngines)
         lock.unlock()
         return removed
     }
@@ -81,6 +85,7 @@ final class PacketDispatcher {
         lock.lock(); defer { lock.unlock() }
         self.engines = engines
         self.table = Self.makeTable(engines)
+        self.table6 = Self.makeTable6(engines)
     }
 
     /// 引擎的 routes 可能在运行中才确定（ZeroTier 的 managed routes 要等
@@ -89,6 +94,7 @@ final class PacketDispatcher {
     func refreshRoutes() {
         lock.lock(); defer { lock.unlock() }
         table = Self.makeTable(engines)
+        table6 = Self.makeTable6(engines)
     }
 
     private static func makeTable(_ engines: [TunnelEngine]) -> RouteTable {
@@ -100,6 +106,17 @@ final class PacketDispatcher {
             }
         }
         return RouteTable(entries: entries)
+    }
+
+    private static func makeTable6(_ engines: [TunnelEngine]) -> RouteTable6 {
+        var entries: [(IPv6Prefix, Outbound)] = []
+        for engine in engines {
+            for cidr in engine.routes {
+                guard let prefix = IPv6Prefix(cidr: cidr) else { continue }
+                entries.append((prefix, .tunnel(engine)))
+            }
+        }
+        return RouteTable6(entries: entries)
     }
 
     /// 当前规则表的指纹，供判断重建结果是否真的变了
@@ -125,6 +142,8 @@ final class PacketDispatcher {
     /// 回向必须还原成它，而不是引擎的隧道地址：内核只认得自己当初写进
     /// 连接的那个地址，还原成别的值会被判定为「不属于任何连接」并回 RST。
     private var kernelSources: [String: String] = [:]
+    /// IPv6 版的 kernelSources：两个协议族的源地址互不相同。
+    private var kernelSources6: [String: String] = [:]
 
     /// 记录内核为某引擎选用的源地址。
     ///
@@ -139,6 +158,16 @@ final class PacketDispatcher {
 
     private func kernelSource(for engine: String) -> String? {
         lock.withLock { kernelSources[engine] }
+    }
+
+    private func setKernelSource6(_ engine: String, _ addr: String) {
+        if kernelSources6[engine] == addr { return }
+        lock.lock(); defer { lock.unlock() }
+        kernelSources6[engine] = addr
+    }
+
+    private func kernelSource6(for engine: String) -> String? {
+        lock.withLock { kernelSources6[engine] }
     }
 
     /// 注入引擎外联目标的排除网段（必须在 buildSettings() 之前调用）
@@ -245,6 +274,14 @@ final class PacketDispatcher {
             }
             if !excludes.isEmpty { ipv4.excludedRoutes = excludes }
             settings.ipv4Settings = ipv4
+        }
+
+        // IPv6：地址/前缀来自 CONNECT-IP 的 ADDRESS_ASSIGN，路由来自
+        // ROUTE_ADVERTISEMENT（区间已在 C 层展开成 CIDR）。汇编逻辑放在
+        // EngineProtocol.makeIPv6Settings，便于不启 VPN 单独自检。
+        if let ipv6 = makeIPv6Settings(engines: list,
+                                       extraExcludes: lock.withLock { extraExcludes }) {
+            settings.ipv6Settings = ipv6
         }
 
         // 系统 DNS 指向我们自己的代理：只有查询经过这里，才能建立
@@ -434,20 +471,31 @@ final class PacketDispatcher {
                     Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
                 }
                 // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
+                let version = (packet.first ?? 0) >> 4
                 var restored: Data
-                if let kernelSrc = self.kernelSource(for: name) {
-                    restored = SourceRewriter.rewrite(packet, destination: kernelSrc) ?? packet
+                if version == 6 {
+                    if let kernelSrc = self.kernelSource6(for: name) {
+                        restored = SourceRewriter.rewriteIPv6(packet, destination: kernelSrc)
+                            ?? packet
+                    } else {
+                        restored = packet
+                    }
                 } else {
-                    restored = packet
+                    if let kernelSrc = self.kernelSource(for: name) {
+                        restored = SourceRewriter.rewrite(packet, destination: kernelSrc)
+                            ?? packet
+                    } else {
+                        restored = packet
+                    }
+                    // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
+                    // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
+                    // 假 IP 池是 IPv4-only，所以这段只在 v4 分支。
+                    if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
+                       let fake = self.fakeNATLookup(realIP: src),
+                       let fixed = SourceRewriter.rewrite(restored, source: fake) {
+                        restored = fixed
+                    }
                 }
-                // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
-                // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
-                if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
-                   let fake = self.fakeNATLookup(realIP: src),
-                   let fixed = SourceRewriter.rewrite(restored, source: fake) {
-                    restored = fixed
-                }
-                let version = (restored.first ?? 0) >> 4
                 let af: NSNumber = version == 6 ? 30 : 2
                 // writePackets 会返回 false 表示写回被拒（包被静默丢弃）。
                 // 不检查返回值的话，引擎明明产出了包、系统却一个都没收到，
@@ -734,12 +782,63 @@ final class PacketDispatcher {
             // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
             // 整批包共用——原来每个包都要加锁并复制一次数组。
             let table = self.lock.withLock { self.table }
+            let table6 = self.lock.withLock { self.table6 }
             let rules = self.lock.withLock { self.ruleEngine }
             let defaultOut = self.lock.withLock { self.defaultOutbound }
             // 序号在本地累加，整批只写回一次锁：
             // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
             var seq = self.inboundSeq
             for packet in packets {
+                // ── IPv6 ───────────────────────────────────────────────
+                // IPv6 不参与域名/假 IP（那套是 IPv4-only），分流顺序
+                // 与 IPv4 的「引擎路由 → FINAL」一致，只是没有用户规则：
+                // 规则引擎目前只表达 IPv4 网段。
+                if (packet.first ?? 0) >> 4 == 6 {
+                    guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
+                    seq &+= 1
+                    let outbound6: Outbound?
+                    if let engine = table6?.match(dst6)?.engine {
+                        outbound6 = .tunnel(engine)
+                    } else if let final = rules?.finalOutbound {
+                        outbound6 = final
+                    } else if let d = defaultOut {
+                        outbound6 = d
+                    } else {
+                        outbound6 = .direct
+                    }
+                    if self.shouldLogPacket(seq) {
+                        let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
+                        Diag.log("pump", "#\(seq) \(src) -> "
+                            + "\(IPv6Prefix.string(dst6)) \(packet.count)B -> "
+                            + "\(outbound6?.displayName ?? "无出站,丢弃")")
+                    }
+                    guard let outbound6 else { continue }
+                    switch outbound6 {
+                    case .reject:
+                        // RejectResponder 只构造 IPv4 的 RST/ICMP；
+                        // IPv6 的拒绝暂时只能丢弃（应用按超时处理）。
+                        break
+                    case .direct:
+                        self.writeToFlow(packet)
+                    case .tunnel(let engine), .stream(let engine, _):
+                        let policyName = outbound6.policyName
+                        if let tunnelAddr = engine.tunnelSourceAddress6 {
+                            if let kernelSrc = IPv6Prefix.source(of: packet)
+                                .map(IPv6Prefix.string) {
+                                self.setKernelSource6(engine.name, kernelSrc)
+                            }
+                            if let fixed = SourceRewriter.rewriteIPv6(packet,
+                                                                      source: tunnelAddr) {
+                                engine.deliver(fixed, domain: nil, policy: policyName)
+                            } else {
+                                engine.deliver(packet, domain: nil, policy: policyName)
+                            }
+                        } else {
+                            engine.deliver(packet, domain: nil, policy: policyName)
+                        }
+                    }
+                    continue
+                }
                 guard let dst = IPPrefix.destination(of: packet) else { continue }
                 seq &+= 1
 

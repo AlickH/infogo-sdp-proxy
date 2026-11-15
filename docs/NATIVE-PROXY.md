@@ -767,6 +767,11 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
   `routes`（区间在 C 层展开成 CIDR）；两者都是全量替换语义。拿到后
   `MASQUEEngine` 通过 `setNetworkChangeHandler` 让 MergedProvider 重算
   并重下发 utun 设置（与 OpenVPN 的 PUSH_REPLY 相同）。
+- **IPv6**：`ADDRESS_ASSIGN` 的 IPv6 地址进 `NEIPv6Settings`
+  （address + networkPrefixLength），`ROUTE_ADVERTISEMENT` 的 IPv6 区间
+  展开成前缀后进 `includedRoutes`；`PacketDispatcher` 用独立的 IPv6
+  radix trie 按目的地址分流，回程按族用 `SourceRewriter.rewriteIPv6`
+  还原目的地址（TCP/UDP/ICMPv6 校验和按 IPv6 伪首部重算）。
 - IP 包大小按 ngtcp2 的 `path max tx udp payload` 算（扣掉 QSID/Context ID/
   AEAD）。合并隧道的 utun MTU 取所有引擎的最大值（常见 1500），而
   CONNECT-IP 内层只能装下约 1135～1387B；`MASQUEEngine` 在发送前做 IPv4
@@ -802,10 +807,14 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
   - L4 CONNECT：1MB TCP 回显 + FIN/EOF；
   - CONNECT-UDP：H3 datagram 与 capsule 两种承载（100B / 2000B / 32B /
     20000B，其中 20000B 覆盖 4 字节 varint）；
-  - CONNECT-IP：ADDRESS_ASSIGN=172.16.0.2/32、ROUTE_ADVERTISEMENT 得到
-    0.0.0.0/0 与 ::/0，客户端 ROUTE_ADVERTISEMENT 被服务端收到，IP 包
+  - CONNECT-IP：ADDRESS_ASSIGN=172.16.0.2/32 + 2606:4700:4700::2/128、
+    ROUTE_ADVERTISEMENT 得到 0.0.0.0/0、::/0 与 2001:db8:100::/112，
+    客户端 ROUTE_ADVERTISEMENT 被服务端收到，IPv4 与 IPv6 包
     （Context ID 0）双向回显；`MASQUEEngine` 的 deliver → onOutbound、
-    networkChange 后重新 prepare 不丢服务端配置、probeLatency 均通过；
+    tunnelSourceAddress6、networkChange 后重新 prepare 不丢服务端配置、
+    probeLatency 均通过；`makeIPv6Settings` 把这些值汇编成
+    NEIPv6Settings 的地址/前缀/路由（`scripts/run-route-table-selftest.sh`
+    覆盖，含 ::1 排除与「无 v6 地址不建设置」）；
   - 合并 MTU 场景：向引擎投递 3000B IPv4 包，按路径上限分成 3 片
     （1132/1132/776），逐片回显后重组校验通过；
   - h2 CONNECT-UDP：同一 h2 连接上两条并发流，32/1200/8192B 真实 UDP
@@ -816,10 +825,14 @@ h2 CONNECT-UDP 能力一起由自检覆盖。
     离线线格式。
 - 未验证 / 已知边界：真实 Cloudflare WARP 账号
   （`consumer-masque.cloudflareclient.com` /
-  `consumer-masque-proxy.cloudflareclient.com`）未实测；合并架构的 utun
-  路由目前只安装 IPv4（`buildSettings` 过滤 IPv6），CONNECT-IP 的 IPv6
-  地址/路由会被记录但不会进内核路由表；CONNECT-IP 是透传 L3，没有用户态
-  TCP 栈，TCP 由系统内核产生 IP 包（MTU 默认 1280，IPv4 可用）。
+  `consumer-masque-proxy.cloudflareclient.com`）未实测；IPv6 只做了
+  「设置汇编 + 引擎双向回显 + 前缀匹配」层面的验证，没有启动 VPN 在
+  真实 utun 上跑 `ping6`/`nc -6`（`ifconfig utun` 的地址/路由应由
+  NEIPv6Settings 生效）；合并隧道 utun MTU 取各引擎最大值，而
+  CONNECT-IP 内层只有约 1135～1387B——IPv4 由引擎分片，IPv6 不能在
+  隧道内分片，超过内层 MTU 的 IPv6 包会被丢弃（TCP MSS 需要系统按
+  utun MTU 收敛；mtu 配置偏大时会退化）；CONNECT-IP 是透传 L3，没有
+  用户态 TCP 栈，TCP 由系统内核产生 IP 包。
 
 ### 4.31 SSH / Hysteria v1 / MASQUE h2（补充迁移）
 
