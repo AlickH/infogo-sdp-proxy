@@ -259,7 +259,10 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
                 : Self.stringList(config, "stunServers", "stun-servers"),
             secureMode: Self.bool(config, "secureMode", "secure-mode"),
             secureModePrivateKey: Self.string(config, "secureModePrivateKey",
-                                              "secure-mode-private-key")
+                                              "secure-mode-private-key"),
+            enableKCPProxy: Self.bool(config, "enableKCPProxy", "enable-kcp-proxy"),
+            disableKCPInput: Self.bool(config, "disableKCPInput", "disable-kcp-input"),
+            disableRelayKCP: Self.bool(config, "disableRelayKCP", "disable-relay-kcp")
         )
     }
 

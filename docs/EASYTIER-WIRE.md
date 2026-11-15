@@ -18,7 +18,10 @@
 | WireGuard 隧道帧 | `tunnel/wireguard.rs` 的内部模式（`WgType::InternalUse`）：WireGuard 数据报里是 **20 字节假 IPv4 头 + 完整 ZCPacket**；IPv4 头的 `total_len` 等于实际 buffer 长度（legacy AES-GCM 的 28 字节 AEAD 尾也计入），TTL=64、proto=0、地址全 0；接收侧按 IPv4 总长度截断再剥 20 字节 | `ETWGTunnel` 的 `wrapIPPacket` / `unwrapIPPacket` |
 | `wg://` 握手与数据面 | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`（boringtun-easytier 0.6.1）：双方静态密钥都来自 `generate_digest_from_str(network_name, network_secret)`，因此 my/peer 密钥是同一对；psk 为空（全 0）；initiation/response 148/92 字节，`mac1` 是 keyed BLAKE2s-128，`mac2` 全 0；transport `type=4`、`receiver index u32 LE \| counter u64 LE \| ChaCha20-Poly1305`，nonce=`0u32 \| counter u64 LE` | `ETBLAKE2s`（RFC 7693 + HMAC）、`ETWGHandshake`、`ETWGSession`（`ETWireGuard.swift`） |
 | ZCPacket 头 | 16 字节小端：`from u32, to u32, type u8, flags u8, forward_counter u8, reserved u8, len u32` | `ETPeerHeader` |
-| 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9` | `ETPacketType` |
+| 包类型 | `Data=1, HandShake=2, Ping=4, Pong=5, RpcReq=8, RpcResp=9, KcpSrc=11, KcpDst=12` | `ETPacketType` |
+| KCP 代理包 | `KcpSrc=11`（源→目的）/ `KcpDst=12`（目的→源），载荷 = 14 字节 `KcpPacketHeader`（`conv u32, src_session_id u32, dst_session_id u32, flag u8, rsv u8`）+ KCP 段；`src/dst_session_id` 是双方 peer id，flag 为 SYN/ACK/FIN/DATA/RST/PING/PONG。SYN 的 payload 是 `KcpConnData{src=1, dst=4}`（`common.SocketAddr`） | `ETKCPPacket`、`ETKCPConnFSM`、`ETKCPProxy` |
+| KCP ARQ | `kcp-sys` 内嵌 skywind3000/KCP（子模块 commit `7f98058`），`KcpConfig::new_turbo`：`mtu=1200, sndwnd=1024, rcvwnd=1024, nodelay=1, interval=10`（`kcp_proxy` 的 factory 改成 5）, `resend=2, nc=1`，并固定 `stream=1` | `ETKCP`（逐行移植 `ikcp.c`） |
+| KCP 能力协商 | `RoutePeerInfo.feature_flag`（field 11）的 `PeerFeatureFlag.kcp_input=3` / `no_relay_kcp=4`；源节点只在目的 peer 声明 `kcp_input` 且下一跳未声明 `no_relay_kcp` 时接管 TCP SYN | `ETProto.PeerFeatureFlag`、`ETWireEngine.allowsKCPTo` |
 | 握手 | `HandshakeRequest` protobuf：`magic=0xd1e1a5e1, version=1, my_peer_id, network_name, network_secret_digest` | `ETProto.HandshakeRequest` |
 | 网络密钥 | Rust `DefaultHasher`（SipHash-1-3，key=0）派生 32B digest 与 16B AES key | `ETSipHash13`、`ETNetworkSecrets` |
 | 数据面加密 | `PeerManager` 层 AES-128-GCM：`ciphertext || tag(16) || nonce(12)`，无 AAD，flags bit0=ENCRYPTED | `ETNetworkCrypto` |
@@ -78,7 +81,10 @@ Vendor/SpotierCore/EasyTierWire/
   ETDirectConnector.swift    DirectConnectorRpc 服务端 + 候选地址直连拨号
   ETUDPHolePunch.swift       UdpHolePunchRpc 服务端/客户端、打洞包、对称 NAT 多端口
   ETPeerCenter.swift         PeerCenterRpc 客户端周期任务 + center 服务端
-  ETWireEngine.swift         节点：路由表、OSPF 同步、数据转发、NAT、P2P 调度、running_info
+  ETKCP.swift                KCP ARQ 核心（官方 kcp-sys/ikcp.c 的逐行移植）
+  ETKCPEndpoint.swift        KCP 会话层：14 字节会话头、SYN/SYN-ACK/ACK|DATA FSM、PING/PONG、conv 表
+  ETKCPProxy.swift           KCP 代理：源侧 TCP 终结（SYN-ACK/ACK/窗口/重传/FIN）、目的侧拨真实 TCP、KcpConnData、能力协商
+  ETWireEngine.swift         节点：路由表、OSPF 同步、数据转发、NAT、P2P 调度、KCP 代理接入、running_info
 ```
 
 `ne/Merged/EasyTierEngine.swift` 仍然实现 `TunnelEngine`，只是内核从
@@ -197,6 +203,37 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-relay-interop.s
    校验了 Swift 的 Noise_IK 是否逐字节兼容（ICMP 不是官方子网代理的服务，
    脚本只断言 UDP 回包）。
 
+KCP 代理（官方 `--enable-kcp-proxy` 的 TCP-over-KCP，不是 transport）用另一个
+脚本验证：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-kcp-proxy-interop.sh
+```
+
+脚本覆盖四个场景（不需要 TUN，也不启动 SDP 的 VPN/NE）：
+
+1. **Swift↔Swift**：官方节点只做中继；Swift B 的 KCP 目的侧把
+   `KcpConnData.dst` 映射到本机 `127.0.0.1:<echo>` 并拨真实 TCP；Swift A
+   开启 KCP 代理，向 B 的虚拟 IP 发 120KB TCP 流，回显逐字节一致。
+2. **官方节点作 KCP 目的端**：官方 `--enable-kcp-proxy -n 127.0.0.1/32` 导出
+   本机 TCP 服务，Swift A 的 SYN 被 KCP 代理接管，KCP 流由官方 `kcp-sys`
+   接受、解析 `KcpConnData` 后拨 `127.0.0.1:9998` —— 验证会话头、FSM、
+   KCP 段与 `KcpConnData` 都与官方逐字节互通。
+3. **回退路径**：官方节点加 `--disable-kcp-input`（feature flag
+   `kcp_input=false`），Swift A 侧的 `allowsKCPTo` 判定不支持并打印
+   `目的 peer=... 不支持 KCP，回退 TCP`，TCP 传输仍然完成（`kcpFlows=0`）。
+4. **丢包对比**：官方节点做中继/目的端，A 与官方之间插入
+   `scripts/kcp_lossy_udp.py`（8% 丢包 + 0~10ms 抖动，前 4 秒 warmup 保证
+   peer 链路先握手）。同一笔 120KB TCP 传输分别开/关 A 的 KCP 代理：多次
+   运行中开启 157–379ms、KCP 重传 47–49 次、TCP 层 0 次重传；关闭
+   4167–5664ms、TCP 层 105–111 次重传。两轮目的端相同（官方 TcpProxy），
+   只有 KCP 一个变量。
+
+注意：官方节点的 KCP 源侧（`KcpSrc` 的发送端）需要 TUN 里的本地 TCP 包触发，
+本机没有 root 权限创建 utun，因此「官方开启 KCP、Swift 未开启」的反向回退
+只能用场景 3 的对称逻辑验证（`kcp_input` 的检查代码路径相同）；官方源侧
+`--enable-kcp-proxy` 的行为没有端到端跑过。
+
 UDP 传输用另一个脚本验证（官方只开 `udp://` 监听）：
 
 ```bash
@@ -288,6 +325,15 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   - 连接建立前后的路由代价：直连链路 cost=1；`running_info` 的
     `next_hop_peer_id` 指向对端本身（不再指向 relay）。
 
+- **KCP 代理已实测**（`run-easytier-wire-kcp-proxy-interop.sh`，2026-11-16，
+  官方 2.6.4-8428a89d）：Swift↔Swift 120KB TCP 经 KCP 17ms 完成；官方作
+  KCP 目的端 12ms 完成（KcpSrc/KcpDst 与 kcp-sys 互通）；官方
+  `--disable-kcp-input` 时 Swift 源打印回退日志并回退普通 TCP（2.0s 完成，
+  `kcpFlows=0`）；8% 丢包 + 抖动下 KCP 开启 157–379ms / KCP 重传 47–49 次 /
+  TCP 层 0 次重传，关闭 KCP 时 4167–5664ms / TCP 层 105–111 次重传。Release 构建
+  （`CODE_SIGNING_ALLOWED=NO`，`CONFIGURATION_BUILD_DIR=build/et-kcpproxy`）
+  通过。
+
 ## 4. 未实现 / 未验证
 
 - **secure mode 的 credential / 共享节点**：只实现“同 network name + network
@@ -310,7 +356,7 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
 | `quic://` | ✅ | ✅ | 官方用 `quinn-plaintext`，不是 TLS QUIC；本项目用 SwiftQUIC 的 plaintext 模式对齐（见下） |
 | `wg://` | ✅ | ✅ | 已与官方 v2.6.4 双向互通（`run-easytier-wire-wg-interop.sh`）：官方监听 + Swift 接入、Swift 监听 + 官方 `-p`、以及 P2P 直连都验证过。实现的是官方 `tunnel/wireguard.rs` 的内部模式（Noise IK + 假 IPv4 头 + ZCPacket）；官方的 WireGuard **VPN portal**（`--vpn-portal`，外部客户端模式）没有实现 |
 | `faketcp` | ❌ 未实现 | ✅ 官方 transport | 官方按平台提供 BPF（Linux / macOS）与 WinDivert（Windows）后端；依赖原始套接字/BPF 权限，跨平台兼容性与实际可用性需按版本与系统验证，macOS 存在已报告的 faketcp 连接问题。本项目未实现，配置里遇到时明确报错 |
-| KCP | — | ❌ 非 transport | 官方通过 `--enable-kcp-proxy` 把虚拟网内的 **TCP 流**代理成 KCP，以改善高丢包 UDP 网络下的 TCP 表现；对端不支持时回退 TCP。它不是 `tcp://`/`udp://` 那样的 peer/listener URL transport，因此本项目不把它列为待实现 transport。`--disable-kcp-input` 是禁止其他节点经 KCP proxy 向本节点发送 TCP 流，不是禁用本节点发起 |
+| KCP（代理） | ✅ 已实现 | ✅ 非 transport | 官方通过 `--enable-kcp-proxy` 把虚拟网内的 **TCP 流**代理成 KCP；本项目按 `gateway/kcp_proxy.rs` 实现会话层、源侧 TCP 终结与目的侧拨号（`ETKCP.swift`/`ETKCPEndpoint.swift`/`ETKCPProxy.swift`），已验证与官方 kcp-sys 互通。`--disable-kcp-input` = 拒绝别的节点经 KCP 代理向本节点发 TCP 流（仍可发起），`--disable-relay-kcp` = 不替别人转发 KCP 段。它不是 `tcp://`/`udp://` 那样的 peer/listener transport |
 - **QUIC 传输已实现**（`quic://`，`ETQUICTransport.swift` + SwiftQUIC
   `Configuration.plaintext`）。官方 v2.6.4 的 `easytier/Cargo.toml` 用
   `quinn-plaintext = 0.3.0`（feature `quic`），`tunnel/quic.rs` 里服务端/
@@ -334,6 +380,24 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
     `DirectConnector` 暂不尝试对端的 `quic://` listener（日志明确写
     `暂不支持 ... 的直连` 并回退中继），官方节点反向拨我们的 `quic://`
     listener 是支持的。
+- **KCP 代理的边界**：
+  - 源节点用一个**最小 TCP 终结栈**（20/24 字节头 + MSS 选项，无窗口缩放/
+    SACK/时间戳）代替官方的 smoltcp；MSS 固定 1200（虚拟 MTU 1380）。
+    顺序数据、ACK、窗口、FIN/RST、超时重传已覆盖，但没有拥塞控制、
+    keepalive、URG 等，超大窗口/高 BDP 场景会劣于真实 TCP。
+  - 目的节点只把「目标 == 本机虚拟 IP」映射到 `127.0.0.1`；官方的
+    `CidrSet` 子网映射（代理整个子网到真实地址）未实现，本项目的子网代理
+    仍只做转发。
+  - `no_relay_kcp` 只按 OSPF 路由表判断下一跳；与官方一样，中继节点收到
+    KCP 包时不再二次确认。
+  - KCP 会话 60 秒无包回收、空闲 TCP 流 300 秒回收；官方 30 秒 evict
+    relay session 的语义未对齐（KCP 侧官方也是 60 秒）。
+  - 官方 v2.6.4 的 `kcp-sys` 实际没有使用 `set_kcp_config_factory` 的
+    interval（`KcpConnection::new` 直接 `new_turbo`），所以官方节点用 10ms；
+    本项目按 `kcp_proxy.rs` 的意图用 5ms。interval 只影响本端 flush 节奏，
+    不影响线格式。
+  - 官方源侧 `--enable-kcp-proxy`（需要 TUN 触发）与 Swift 目的端的组合
+    未端到端验证：本机无 root，无法创建 utun。
 - **relay 的失败/重试边界**：握手 3 次、每次 5 秒超时，失败后丢弃缓冲包；
   双向同时发起时按 peer id 决胜（较小者当 initiator）。会话不做过期清理
   （官方 30 秒 evict idle），长期运行会一直复用同一 session。

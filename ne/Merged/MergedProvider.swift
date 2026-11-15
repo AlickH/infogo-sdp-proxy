@@ -983,6 +983,9 @@ final class MergedProvider: NEPacketTunnelProvider {
                 ("p2p-only", "p2pOnly", "p2p-only"),
                 ("disable-udp-hole-punching", "disableUDPHolePunching", "disable-udp-hole-punching"),
                 ("magic-dns", "magicDNS", "magic-dns"),
+                ("enable-kcp-proxy", "enableKCPProxy", "enable-kcp-proxy"),
+                ("disable-kcp-input", "disableKCPInput", "disable-kcp-input"),
+                ("disable-relay-kcp", "disableRelayKCP", "disable-relay-kcp"),
             ] {
                 if let raw = fields[hyphen] ?? fields[camel] {
                     out[camel] = raw.lowercased() == "true" || raw == "1"
