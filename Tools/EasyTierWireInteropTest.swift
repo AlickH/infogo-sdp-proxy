@@ -172,7 +172,7 @@ struct EasyTierWireInteropTest {
         let myIPv4 = arguments[3]
         let peer = arguments[4]
         let listenPort = UInt16(arguments[5]) ?? 0
-        let target = arguments.count > 6 ? arguments[6] : nil
+        let target = arguments.count > 6 && !arguments[6].isEmpty ? arguments[6] : nil
         let seconds = arguments.count > 7 ? (Double(arguments[7]) ?? 20) : 20
 
         let configuration = MeshEngineConfiguration(
@@ -180,7 +180,7 @@ struct EasyTierWireInteropTest {
             networkSecret: secret,
             instanceName: "wire-\(myIPv4)",
             virtualIPv4: "\(myIPv4)/24",
-            peers: [peer],
+            peers: peer.split(separator: ",").map(String.init),
             listeners: ["tcp://0.0.0.0:\(listenPort)"],
             mtu: 1380
         )

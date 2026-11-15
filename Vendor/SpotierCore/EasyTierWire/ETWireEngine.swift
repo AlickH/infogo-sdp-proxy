@@ -131,11 +131,11 @@ final class ETWireEngine: @unchecked Sendable {
         resetRoutesForStart()
 
         seedSelfRoute()
+        status = .running
         startListeners(configuration.listeners)
         startDialTimer()
         startTickTimer()
 
-        status = .running
         log("started peer=\(localPeerID) ip=\(virtualIPv4 ?? "-") name=\(name)")
         // 立刻尝试拨号，后续由 dialTimer 重试。
         dialConfiguredPeers()
