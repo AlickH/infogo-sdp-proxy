@@ -81,8 +81,9 @@ build_client() {
         ne/Proxy/SwiftQUIC/QUICH3QPACK.swift
         ne/Proxy/SwiftQUIC/QUICH3.swift
         ne/Proxy/MASQUELog.swift
-    ne/Proxy/HTTP2Client.swift
+        ne/Proxy/HTTP2Client.swift
         ne/Proxy/MASQUETransport.swift
+        ne/Proxy/MASQUEH2Transport.swift
         ne/Proxy/MASQUECore.swift
     )
     link_swift() {
