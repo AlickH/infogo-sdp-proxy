@@ -197,6 +197,55 @@ enum OVPNCipher: String, CaseIterable {
     }
 }
 
+/// 数据面压缩模式。OpenVPN 的 `comp-lzo` 有三档：
+/// - `no`：只启用压缩帧（`0xFA`/`0x66` 前缀），发送永远不压缩；
+/// - `yes` / `adaptive`：启用压缩帧，发送时能压小就压；
+/// - 未配置：完全不加前缀。
+///
+/// 2.7 起官方服务端不再在发送侧压缩，但客户端仍必须解压旧服务端
+/// （2.6 及更早）发来的 `0x66` 帧，所以两种模式都要实现。
+enum OVPNCompression: String {
+    case none
+    case stub
+    case lzo
+
+    /// 是否给数据面明文加 1 字节压缩帧。
+    var framing: Bool { self != .none }
+    /// 发送时是否尝试 LZO 压缩。
+    var compressesOutput: Bool { self == .lzo }
+
+    /// 解析配置 / PUSH_REPLY 里的值。返回 nil 表示这个值不认识。
+    static func named(_ raw: String) -> OVPNCompression? {
+        let fields = raw.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+            .split(whereSeparator: { $0 == " " })
+            .map(String.init)
+        guard let first = fields.first else { return OVPNCompression.none }
+        // 配置文件里写的是模式本身（`comp-lzo: adaptive`），PUSH_REPLY 里
+        // 是带键的完整项（`comp-lzo adaptive`），两种都要认。
+        switch first {
+        case "yes", "adaptive": return .lzo
+        case "no": return .stub
+        case "comp-lzo":
+            if fields.count == 1 { return .lzo }
+            switch fields[1] {
+            case "yes", "adaptive": return .lzo
+            case "no": return .stub
+            default: return nil
+            }
+        case "compress":
+            if fields.count == 1 { return .stub }
+            switch fields[1] {
+            case "lzo": return .lzo
+            case "stub": return .stub
+            default: return nil
+            }
+        default:
+            return nil
+        }
+    }
+}
+
 enum OVPNAuth: String {
     case md5 = "MD5"
     case sha1 = "SHA1"
@@ -699,6 +748,7 @@ private func ovpnPHash(alg: CCHmacAlgorithm, digestSize: Int, secret: [UInt8], s
 final class OVPNDataChannel: @unchecked Sendable {
     let keyID: UInt8
     let cipher: OVPNCipher
+    let compression: OVPNCompression
     private let peerID: UInt32
     private let header: [UInt8]
     private let auth: OVPNAuth
@@ -720,11 +770,13 @@ final class OVPNDataChannel: @unchecked Sendable {
     private var recvWindow: UInt64 = 0
     private var recvSeen = false
 
-    init(keys: OVPNKeyMaterial, cipher: OVPNCipher, auth: OVPNAuth, peerID: UInt32, keyID: UInt8) throws {
+    init(keys: OVPNKeyMaterial, cipher: OVPNCipher, auth: OVPNAuth, peerID: UInt32, keyID: UInt8,
+         compression: OVPNCompression = .none) throws {
         self.keyID = keyID & OVPN.keyIDMask
         self.cipher = cipher
         self.peerID = peerID
         self.auth = auth
+        self.compression = compression
         if peerID != OVPN.peerIDUnset {
             self.header = [OVPN.opcodeByte(.dataV2, keyID: keyID),
                            UInt8((peerID >> 16) & 0xFF),
@@ -773,10 +825,27 @@ final class OVPNDataChannel: @unchecked Sendable {
             throw OVPNError.crypto("数据通道 packet id 用尽，需要重新握手")
         }
         sendPacketID = packetID
+        let payload = frameForSend(packet)
         if let aead {
-            return try encryptAEAD(aead, packet: packet, packetID: packetID)
+            return try encryptAEAD(aead, packet: payload, packetID: packetID)
         }
-        return try encryptCBC(packet: packet, packetID: packetID)
+        return try encryptCBC(packet: payload, packetID: packetID)
+    }
+
+    /// 明文包 → 压缩帧。keepalive ping 也走这条路径（与 OpenVPN 一致：
+    /// ping 就是一条普通数据通道包），因此解压后仍然能比对 PING_STRING。
+    private func frameForSend(_ packet: [UInt8]) -> [UInt8] {
+        guard compression.framing else { return packet }
+        if compression.compressesOutput {
+            return OVPNLZO.compressFrame(packet)
+        }
+        return [OVPNLZO.noCompressByte] + packet
+    }
+
+    /// 压缩帧 → 明文包。帧格式损坏时抛错（由 OVPNActiveChannels 丢弃该包）。
+    private func unframe(_ payload: [UInt8]) throws -> [UInt8] {
+        guard compression.framing else { return payload }
+        return try OVPNLZO.decompressFrame(payload)
     }
 
     private func encryptAEAD(_ box: OVPNAEADBox, packet: [UInt8], packetID: UInt32) throws -> [UInt8] {
@@ -825,7 +894,7 @@ final class OVPNDataChannel: @unchecked Sendable {
             let nonce = ovpnNonce(implicit: recvImplicitIV, packetID: packetID)
             let plain = try aead.open(ciphertext: ciphertext, tag: tag, nonce: nonce, aad: ad)
             try acceptPacketID(packetID)
-            return plain
+            return try unframe(plain)
         }
 
         guard packet.count >= headerSize + auth.tagSize + OVPN.cbcIVSize + OVPN.cbcIVSize else {
@@ -848,7 +917,7 @@ final class OVPNDataChannel: @unchecked Sendable {
         guard plain.count >= 4 else { throw OVPNError.protocolViolation("CBC 明文缺少 packet id") }
         let packetID = ovpnReadUInt32(plain, 0)
         try acceptPacketID(packetID)
-        return Array(plain[4...])
+        return try unframe(Array(plain[4...]))
     }
 
     private func acceptPacketID(_ packetID: UInt32) throws {
@@ -952,6 +1021,10 @@ struct OVPNPushReply {
     var pingRestart: Int?
     var tunMTU: Int?
     var gateway: String?
+    /// 压缩协商：PUSH_REPLY 可能带 `comp-lzo [mode]` / `compress <alg>`。
+    var compression: OVPNCompression = .none
+    /// 服务端是否显式推送了压缩设置（推送优先于本地配置）。
+    var pushedCompression = false
 
     var hasPushReply: Bool { !raw.isEmpty }
 }
@@ -985,7 +1058,7 @@ func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
             reply.routes.append("\(fields[1])/\(prefix)")
         case "route-gateway":
             if fields.count >= 2 { reply.gateway = fields[1] }
-        case "ifconfig-ipv6", "route-ipv6":
+        case "ifconfig-ipv6", "route-ipv6", "tun-ipv6":
             // 本引擎只处理 IPv4；IPv6 推送忽略（utun 只挂 IPv4 地址）
             continue
         case "dhcp-option":
@@ -1018,6 +1091,16 @@ func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
             if fields.count >= 2 { reply.pingRestart = Int(fields[1]) }
         case "tun-mtu", "mtu":
             if fields.count >= 2 { reply.tunMTU = Int(fields[1]) }
+        case "comp-lzo", "compress":
+            let value = fields.joined(separator: " ")
+            if let compression = OVPNCompression.named(value) {
+                reply.compression = compression
+            } else {
+                // 不认识的压缩算法（lz4 / stub-v2）会让数据面格式完全对不上，
+                // 必须在这里明确失败，不能静默按无压缩处理。
+                throw OVPNError.config("服务端推送了不支持的压缩设置「\(value)」")
+            }
+            reply.pushedCompression = true
         default:
             continue
         }
@@ -1042,6 +1125,10 @@ func ovpnMergePushReply(_ prev: OVPNPushReply?, _ next: OVPNPushReply) -> OVPNPu
     if next.ping != nil { p.ping = next.ping }
     if next.pingRestart != nil { p.pingRestart = next.pingRestart }
     if next.tunMTU != nil { p.tunMTU = next.tunMTU }
+    if next.pushedCompression {
+        p.compression = next.compression
+        p.pushedCompression = true
+    }
     if !next.hasPushReply { p.pushContinuation = next.pushContinuation }
     if next.hasPushReply {
         p.raw = next.raw
@@ -1230,24 +1317,50 @@ extension Data {
 /// 不一致会拒绝握手。格式与 OpenVPN 的 `--tls-client` 客户端一致
 /// （link-mtu 含协议开销，keysize 随 cipher 变化）。
 func ovpnInstallScriptOptionsString(proto: String, cipher: OVPNCipher, auth: OVPNAuth,
-                                    compLZO: Bool) -> String {
+                                    compression: OVPNCompression) -> String {
     let protoName = proto == "tcp" ? "TCPv4_CLIENT" : "UDPv4"
-    let keysize = cipher.keyLength == 32 ? "256" : "128"
-    let linkMTU = compLZO ? "1544" : "1550"
-    let comp = compLZO ? "comp-lzo," : ""
+    let keysize = "\(cipher.keyLength * 8)"
+    let linkMTU = ovpnLinkMTU(cipher: cipher, auth: auth, compression: compression)
+    let comp = compression.framing ? "comp-lzo," : ""
+    // AEAD 下 --auth 不参与数据通道，官方客户端在 OCC 里写的是 [null-digest]。
+    // 照抄可以避免服务端每 10 秒刷一条 "auth is used inconsistently"。
+    let authName = cipher.isAEAD ? "[null-digest]" : auth.rawValue
     return "V4,dev-type tun,link-mtu \(linkMTU),tun-mtu 1500,proto \(protoName),"
-        + "\(comp)cipher \(cipher.rawValue),auth \(auth.rawValue),keysize \(keysize),"
+        + "\(comp)cipher \(cipher.rawValue),auth \(authName),keysize \(keysize),"
         + "key-method 2,tls-client"
+}
+
+/// OCC 里 options string 的 `link-mtu`。
+///
+/// 它是 OpenVPN 的「协议开销」标称值，数值与官方客户端一致才能避免
+/// "link-mtu is used inconsistently" 告警。算法取自官方 mtu.c：
+/// opcode + packet-id + AEAD tag + 隐式 IV + 块大小（AEAD 才加 IV/块），
+/// 压缩帧再 +1。OpenVPN 2.7 的客户端在 AES-256-GCM 下是 1549 / 带压缩 1550。
+func ovpnLinkMTU(cipher: OVPNCipher, auth: OVPNAuth, compression: OVPNCompression) -> Int {
+    var overhead = 1                       // opcode
+    if cipher.isAEAD {
+        overhead += 4                      // packet id
+        overhead += 16                     // AEAD tag
+        overhead += 12                     // 隐式 IV（GCM / ChaCha20-Poly1305）
+        overhead += cipher == .chacha20poly1305 ? 1 : 16   // 加密块大小
+    } else {
+        overhead += 4                      // packet id（CBC 在明文里）
+        overhead += 16                     // IV
+        overhead += auth.tagSize           // HMAC
+        overhead += 16                     // AES 块大小
+    }
+    if compression.framing { overhead += 1 }
+    return 1500 + overhead
 }
 
 /// 客户端在 key-method-2 里声明的对端能力（IV_* 变量）。
 func ovpnInstallScriptPeerInfo(cipher: OVPNCipher, dataCiphers: [OVPNCipher],
-                               compLZO: Bool, extra: [String: String],
+                               compression: OVPNCompression, extra: [String: String],
                                version: String = "2.6.0") -> String {
     var info = "IV_VER=\(version)\n"
     // DATA_V2(1<<1) + REQUEST_PUSH(1<<2) + AUTH_PENDING(1<<4)
     info += "IV_PROTO=22\n"
-    if compLZO { info += "IV_LZO=1\n" }
+    if compression.framing { info += "IV_LZO=1\n" }
     let ciphers = dataCiphers.isEmpty ? [cipher] : dataCiphers
     info += "IV_CIPHERS=" + ciphers.map(\.rawValue).joined(separator: ":") + "\n"
     // 用户自定义项（IV_HWADDR 等）按 key 排序，保证输出确定

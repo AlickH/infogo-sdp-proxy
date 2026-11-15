@@ -31,6 +31,8 @@ struct OVPNClientConfiguration {
     var mtu: Int?
     var ping: Int?
     var pingRestart: Int?
+    /// `comp-lzo` / `compress` 配置（数据面压缩帧）。
+    var compression: OVPNCompression = .none
 
     var remoteAddress: String { "\(host):\(port)" }
 
@@ -89,8 +91,18 @@ struct OVPNClientConfiguration {
         guard let auth = OVPNAuth.named(authName) else {
             throw OVPNError.config("不支持的 auth「\(authName)」")
         }
-        if let comp = str("comp-lzo"), !comp.isEmpty, comp.lowercased() != "no" {
-            throw OVPNError.config("暂不支持 comp-lzo（会让数据通道格式与服务端不一致）")
+        var compression: OVPNCompression = .none
+        if let comp = str("comp-lzo") {
+            guard let parsed = OVPNCompression.named(comp) else {
+                throw OVPNError.config("不支持的 comp-lzo「\(comp)」（只支持 yes / no / adaptive）")
+            }
+            compression = parsed
+        }
+        if let comp = str("compress") {
+            guard let parsed = OVPNCompression.named("compress \(comp)") else {
+                throw OVPNError.config("不支持的 compress「\(comp)」（只支持 lzo / stub）")
+            }
+            if compression == .none { compression = parsed }
         }
 
         let caText = try loadPEM(str("ca"), field: "ca")
@@ -146,7 +158,8 @@ struct OVPNClientConfiguration {
                                        tlsCryptV2: tlsCryptV2, keyDirection: keyDirection,
                                        username: username, password: str("password") ?? "",
                                        routes: routes, addresses: addresses, dns: dns,
-                                       mtu: mtu, ping: ping, pingRestart: pingRestart)
+                                       mtu: mtu, ping: ping, pingRestart: pingRestart,
+                                       compression: compression)
     }
 
     /// 内联 PEM 优先；否则当成文件路径。NE 是沙箱进程，只能读到容器/用户授权路径，
@@ -1351,6 +1364,7 @@ final class OVPNClient: @unchecked Sendable {
     private var stateLocalIP: String?
     private var statePeerID: UInt32 = OVPN.peerIDUnset
     private var stateKeyID: UInt8 = 0
+    private var stateCompression: OVPNCompression = .none
     private var rxPackets = 0
     private var txPackets = 0
     private var rxBytes = 0
@@ -1571,7 +1585,11 @@ final class OVPNClient: @unchecked Sendable {
         if let token = push.authToken { authPass = token }
         let negotiated = try config.negotiateCipher(pushed: push)
         try installDataChannel(keys: keys, push: push, cipher: negotiated, keyID: control.keyID)
-        Diag.log("openvpn", "\(engineName) 握手完成 local=\(push.localIP ?? "?") peerID=\(push.peerID == OVPN.peerIDUnset ? "v1" : "\(push.peerID)") cipher=\(negotiated.rawValue) routes=\(push.routes) dns=\(push.dns)")
+        Diag.log("openvpn", "\(engineName) 握手完成 local=\(push.localIP ?? "?")"
+                 + " peerID=\(push.peerID == OVPN.peerIDUnset ? "v1" : "\(push.peerID)")"
+                 + " cipher=\(negotiated.rawValue)"
+                 + " comp=\(push.pushedCompression ? push.compression.rawValue : config.compression.rawValue)"
+                 + " routes=\(push.routes) dns=\(push.dns)")
 
         stateLock.lock()
         lastError = nil
@@ -1613,10 +1631,11 @@ final class OVPNClient: @unchecked Sendable {
                                isRekey: Bool) throws -> OVPNKeyMaterial {
         let primaryCipher = config.dataCiphers.first ?? config.cipher
         let options = ovpnInstallScriptOptionsString(proto: config.proto, cipher: primaryCipher,
-                                                     auth: config.auth, compLZO: false)
+                                                     auth: config.auth,
+                                                     compression: config.compression)
         let peerInfo = ovpnInstallScriptPeerInfo(cipher: primaryCipher,
                                                  dataCiphers: config.dataCiphers,
-                                                 compLZO: false, extra: [:])
+                                                 compression: config.compression, extra: [:])
         var record = OVPNKeyMethod2Record()
         record.client = try OVPNKeySource.random()
         record.options = options
@@ -1761,10 +1780,16 @@ final class OVPNClient: @unchecked Sendable {
 
     private func installDataChannel(keys: OVPNKeyMaterial, push: OVPNPushReply,
                                     cipher: OVPNCipher, keyID: UInt8) throws {
+        // 服务端推送的压缩设置优先于本地配置（与 OpenVPN 的 push 语义一致）。
+        let compression = push.pushedCompression ? push.compression : config.compression
         let channel = try OVPNDataChannel(keys: keys, cipher: cipher, auth: config.auth,
-                                          peerID: push.peerID, keyID: keyID)
+                                          peerID: push.peerID, keyID: keyID,
+                                          compression: compression)
         channels.install(channel)
         self.push = push
+        stateLock.lock()
+        stateCompression = compression
+        stateLock.unlock()
         self.pingInterval = push.ping ?? config.ping ?? 0
         self.pingRestart = push.pingRestart ?? config.pingRestart ?? 0
         stateLock.lock()
