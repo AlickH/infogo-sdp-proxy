@@ -14,10 +14,39 @@ enum ProfileRoute: Hashable {
 /// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。
 @MainActor
 final class Navigation: ObservableObject {
-    @Published var path = NavigationPath()
+    /// 已进入的二级页面。
+    ///
+    /// 用 `[ProfileRoute]` 而不是 `NavigationPath`：工具栏的返回/前进胶囊
+    /// 要判断当前在第几层，`NavigationPath` 读不出这个信息。
+    @Published var path: [ProfileRoute] = []
+    /// 返回时弹出的页面。重新前进时按后进先出取回。
+    @Published var forward: [ProfileRoute] = []
 
-    func push(_ route: ProfileRoute) { path.append(route) }
-    func popToRoot() { path = NavigationPath() }
+    func push(_ route: ProfileRoute) {
+        // 新的跳转会覆盖旧的前进历史，否则前进会跑到一条已经作废的路径上。
+        forward.removeAll()
+        path.append(route)
+    }
+
+    /// 返回上一级：被弹出的页面记入前进栈。
+    func back() {
+        guard let last = path.popLast() else { return }
+        forward.append(last)
+    }
+
+    /// 重新进入刚返回的页面。
+    func forwardStep() {
+        guard let next = forward.popLast() else { return }
+        path.append(next)
+    }
+
+    /// 离开当前导航语境（切换侧边栏等）时调用：旧的前进历史已经没有意义。
+    func clearForward() { forward.removeAll() }
+
+    func popToRoot() {
+        path = []
+        forward.removeAll()
+    }
 }
 
 // MARK: - 配置列表

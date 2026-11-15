@@ -1081,3 +1081,39 @@ extension View {
     }
 }
 
+/// 工具栏左侧的「返回 / 前进」胶囊。
+///
+/// 参考 Surge：一个胶囊里左右两个箭头，中间一条 1pt 竖线。一级页面时
+/// 返回禁用，没有前进历史时前进禁用；两段各自置灰，胶囊本身保持完整。
+struct NavigationPager: View {
+    let canGoBack: Bool
+    let canGoForward: Bool
+    let onBack: () -> Void
+    let onForward: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            arrow("chevron.left", enabled: canGoBack, action: onBack)
+            Rectangle()
+                .fill(.quaternary)
+                .frame(width: 1, height: 12)
+            arrow("chevron.right", enabled: canGoForward, action: onForward)
+        }
+        .background(Capsule().fill(.quaternary))
+        .help("返回上一页 / 前进到刚返回的页面")
+    }
+
+    private func arrow(_ systemName: String, enabled: Bool,
+                       action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11, weight: .semibold))
+                .frame(width: 30, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.3)
+    }
+}
+
