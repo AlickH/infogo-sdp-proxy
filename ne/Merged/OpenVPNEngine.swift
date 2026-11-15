@@ -34,6 +34,7 @@ struct OVPNClientConfiguration {
     /// `comp-lzo` / `compress` 配置（数据面压缩帧）。
     var compression: OVPNCompression = .none
 
+    /// 控制通道连接用的 proto 名（OCC 里的 proto 字段）。
     var remoteAddress: String { "\(host):\(port)" }
 
     /// 只接受 mihomo adapter 支持的那些 cipher/auth；其余明确报错而不是走到
@@ -1586,10 +1587,13 @@ final class OVPNClient: @unchecked Sendable {
         let negotiated = try config.negotiateCipher(pushed: push)
         try installDataChannel(keys: keys, push: push, cipher: negotiated, keyID: control.keyID)
         Diag.log("openvpn", "\(engineName) 握手完成 local=\(push.localIP ?? "?")"
+                 + "\(push.ipv6Local.map { " local6=\($0)/\(push.ipv6Prefix ?? 64)" } ?? "")"
+                 + "\(push.ipv6Remote.map { " remote6=\($0)" } ?? "")"
+                 + " tun-ipv6=\(push.tunIPv6)"
                  + " peerID=\(push.peerID == OVPN.peerIDUnset ? "v1" : "\(push.peerID)")"
                  + " cipher=\(negotiated.rawValue)"
                  + " comp=\(push.pushedCompression ? push.compression.rawValue : config.compression.rawValue)"
-                 + " routes=\(push.routes) dns=\(push.dns)")
+                 + " routes=\(push.routes) routes6=\(push.ipv6Routes) dns=\(push.dns)")
 
         stateLock.lock()
         lastError = nil
@@ -1925,6 +1929,11 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
         return first.split(separator: "/").first.map(String.init) ?? first
     }
 
+    var tunnelSourceAddress6: String? {
+        guard let first = addresses.first(where: { $0.contains(":") }) else { return nil }
+        return first.split(separator: "/").first.map(String.init) ?? first
+    }
+
     private let stateLock = NSLock()
     private var configuration: OVPNClientConfiguration?
     private var configError: Error?
@@ -1968,20 +1977,24 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
                 if push.redirect {
                     pushed = ["0.0.0.0/1", "128.0.0.0/1"] + pushed
                 }
-                routes = pushed
+                // `route-ipv6` 推送与 IPv4 路由独立：即使服务端没推 IPv4
+                // 路由，IPv6 路由也必须装上。
+                routes = pushed + push.ipv6Routes
             } else {
-                routes = configuration.routes
+                routes = configuration.routes + push.ipv6Routes
             }
-            if !configuration.addresses.isEmpty {
-                addresses = configuration.addresses
-            } else if let ip = push.localIP {
-                addresses = ["\(ip)/\(push.localPrefix ?? 32)"]
-            } else {
-                addresses = []
+            var configured = configuration.addresses
+            if configured.isEmpty, let ip = push.localIP {
+                configured = ["\(ip)/\(push.localPrefix ?? 32)"]
             }
+            if let ip6 = push.ipv6Local {
+                let cidr = "\(ip6)/\(push.ipv6Prefix ?? 64)"
+                if !configured.contains(cidr) { configured.append(cidr) }
+            }
+            addresses = configured
             // 隧道内网段本身也要进分类表：utun 上挂了这个地址后，内核会把
             // 该网段的包直接送进 utun；若分类器不认识它就会判成 DIRECT 再写回
-            // flow，形成回环（与 WG 的 10.0.0.0/24 同理）。
+            // flow，形成回环（与 WG 的 10.0.0.0/24 同理）。IPv6 同理。
             if let ip = push.localIP, let addr = IPPrefix.parseIP(ip) {
                 let covered = routes.contains { cidr in
                     IPPrefix(cidr: cidr)?.contains(addr) == true
@@ -1990,6 +2003,11 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
                    let subnet = IPPrefix(cidr: "\(ip)/\(prefixLength)") {
                     routes.append("\(IPPrefix.string(subnet.address))/\(prefixLength)")
                 }
+            }
+            if let ip6 = push.ipv6Local, let prefixLength = push.ipv6Prefix, prefixLength < 128,
+               let prefix = IPv6Prefix(cidr: "\(ip6)/\(prefixLength)") {
+                let cidr = "\(IPv6Prefix.string(prefix.address))/\(prefixLength)"
+                if !routes.contains(cidr) { routes.append(cidr) }
             }
             dnsServers = configuration.dns.isEmpty ? push.dns : configuration.dns
             let pushedMTU = push.tunMTU ?? configuration.mtu ?? 1500

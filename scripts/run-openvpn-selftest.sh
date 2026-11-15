@@ -5,6 +5,7 @@
 #   - LZO1X 压缩/解压：与系统 liblzo2 双向向量互验
 #     （swift 压缩 → liblzo2 解压；liblzo2 压缩 → swift 解压）
 #   - comp-lzo adaptive：UDP / TCP 下 64/512/1200B ICMP 回显
+#   - IPv6：ifconfig-ipv6 / route-ipv6 / tun-ipv6 解析与 ICMPv6 回显，UDP / TCP
 #
 # 服务端用 `--dev-node unix:<脚本>` 把 tun 交给 userspace 回显程序，
 # 因此不需要 root/utun，也不是「启动 VPN」。
@@ -141,10 +142,10 @@ EOF
     chmod +x "$D/tun-$name.sh"
 }
 
-# run_case <name> <server-proto> <client-proto> <comp-lzo:yes|no> [with-compressor:yes|no]
+# run_case <name> <server-proto> <client-proto> <mode> <comp-lzo:yes|no> <ipv6:yes|no> [with-compressor:yes|no]
 run_case() {
-    local name="$1" server_proto="$2" client_proto="$3" comp="$4"
-    local with_compressor="${5:-no}"
+    local name="$1" server_proto="$2" client_proto="$3" mode="$4" comp="$5" ipv6="$6"
+    local with_compressor="${7:-no}"
     local bin="$OPENVPN"
     if [ "$with_compressor" = "yes" ]; then
         bin="$OPENVPN_WITH_COMPRESSOR"
@@ -187,13 +188,19 @@ EOF
     if [ "$comp" = "yes" ]; then
         echo "comp-lzo adaptive" >> "$conf"
     fi
+    if [ "$ipv6" = "yes" ]; then
+        cat >> "$conf" <<'EOF'
+server-ipv6 2001:db8:0:123::/64
+push "route-ipv6 2001:db8:99::/48"
+EOF
+    fi
 
     local probe_json="$D/probe-$name.json"
-    python3 - "$probe_json" "$D" "$port" "$client_proto" "$comp" <<'PY'
+    python3 - "$probe_json" "$D" "$port" "$client_proto" "$mode" "$comp" <<'PY'
 import json
 import sys
 
-path, d, port, proto, comp = sys.argv[1:6]
+path, d, port, proto, mode, comp = sys.argv[1:7]
 cfg = {
     "server": "127.0.0.1",
     "port": int(port),
@@ -203,18 +210,23 @@ cfg = {
     "ca": f"{d}/ca.crt",
     "cert": f"{d}/client.crt",
     "key": f"{d}/client.key",
-    "mode": "ipv4",
+    "mode": mode,
     "sizes": "64,512,1200",
 }
 if comp == "yes":
     cfg["comp-lzo"] = "adaptive"
-cfg["expect-local4"] = "10.77.0.2"
-cfg["peer4"] = "10.77.0.1"
+if mode == "ipv4":
+    cfg["expect-local4"] = "10.77.0.2"
+    cfg["peer4"] = "10.77.0.1"
+else:
+    cfg["expect-local6"] = "2001:db8:0:123::1000"
+    cfg["expect-route6"] = "2001:db8:99::/48"
+    cfg["peer6"] = "2001:db8:0:123::1"
 open(path, "w").write(json.dumps(cfg, indent=2))
 PY
 
     rm -f "$D/tun-$name.log" "$D/server-$name.log"
-    echo "==> 用例 ${name}（proto=${server_proto} comp-lzo=${comp}）"
+    echo "==> 用例 ${name}（proto=${server_proto} mode=${mode} comp-lzo=${comp}）"
     "$bin" --config "$conf" > "$D/server-$name.log" 2>&1 &
     SERVER_PID=$!
     local waited=0
@@ -252,6 +264,9 @@ PY
         cleanup
         return 1
     fi
+    if [ "$mode" = "ipv6" ] && ! grep -q '2001:db8:0:123::/64' "$D/server-$name.log"; then
+        : # 服务端不打印路由；地址/路由已由探针通过 engine.addresses/routes 断言
+    fi
     if [ "$with_compressor" = "yes" ]; then
         grep -q 'LZO decompress [0-9].* -> ' "$D/server-$name.log" || {
             echo "FAIL ${name}：服务端没有解压我们发去的压缩帧" >&2
@@ -271,10 +286,12 @@ PY
 }
 
 # ── 用例 ────────────────────────────────────────────────────────────────
-run_case comp-lzo-udp udp udp yes no
-run_case comp-lzo-tcp tcp-server tcp yes no
+run_case comp-lzo-udp udp udp ipv4 yes no
+run_case comp-lzo-tcp tcp-server tcp ipv4 yes no
+run_case ipv6-udp udp udp ipv6 no yes
+run_case ipv6-tcp tcp-server tcp ipv6 no yes
 # 官方 2.7 起发送侧不再压缩；用带发送压缩的构建补测「下载方向」解压。
-run_case comp-lzo-download udp udp yes yes
+run_case comp-lzo-download udp udp ipv4 yes no yes
 
 echo
-echo "RESULT PASS：LZO 向量 + comp-lzo（UDP/TCP）全部通过"
+echo "RESULT PASS：LZO 向量 + comp-lzo（UDP/TCP）+ IPv6（UDP/TCP）全部通过"

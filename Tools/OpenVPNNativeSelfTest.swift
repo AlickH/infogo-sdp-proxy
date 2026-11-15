@@ -10,8 +10,8 @@ import Darwin
 ///
 /// 用法：`probe <config.json>`
 /// JSON 是 `OpenVPNEngine.start(config:)` 的配置，外加：
-///   - `mode`: "ipv4"（默认）
-///   - `expect-local4`
+///   - `mode`: "ipv4" / "ipv6"（默认 ipv4）
+///   - `expect-local4` / `expect-local6` / `expect-route6`
 ///   - `sizes`: 逗号分隔的 ICMP 负载长度（默认 64,512,1200）
 @main
 struct OpenVPNNativeSelfTestMain {
@@ -39,11 +39,16 @@ enum OpenVPNNativeSelfTest {
             }
             let mode = (json.removeValue(forKey: "mode") as? String) ?? "ipv4"
             let expectLocal4 = json.removeValue(forKey: "expect-local4") as? String
+            let expectLocal6 = json.removeValue(forKey: "expect-local6") as? String
+            let expectRoute6 = json.removeValue(forKey: "expect-route6") as? String
             let peer4 = json.removeValue(forKey: "peer4") as? String
+            let peer6 = json.removeValue(forKey: "peer6") as? String
             let sizes = ((json.removeValue(forKey: "sizes") as? String) ?? "64,512,1200")
                 .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             try ping(engineConfig: json, mode: mode,
-                     expectLocal4: expectLocal4, peer4: peer4, sizes: sizes)
+                     expectLocal4: expectLocal4, expectLocal6: expectLocal6,
+                     expectRoute6: expectRoute6, peer4: peer4, peer6: peer6,
+                     sizes: sizes)
             return 0
         } catch {
             FileHandle.standardError.write(Data("FAIL \(error)\n".utf8))
@@ -54,7 +59,8 @@ enum OpenVPNNativeSelfTest {
     // MARK: - 握手
 
     private static func ping(engineConfig: [String: Any], mode: String,
-                             expectLocal4: String?, peer4: String?,
+                             expectLocal4: String?, expectLocal6: String?,
+                             expectRoute6: String?, peer4: String?, peer6: String?,
                              sizes: [Int]) throws {
         let engine = OpenVPNEngine(name: "ovpn-selftest")
         let ready = DispatchSemaphore(value: 0)
@@ -72,18 +78,62 @@ enum OpenVPNNativeSelfTest {
         }
 
         print("engine addresses=\(engine.addresses) routes=\(engine.routes)")
-        guard let local4 = engine.tunnelSourceAddress else {
-            throw Failure(description: "没有 IPv4 地址")
-        }
+        let local4 = engine.tunnelSourceAddress
+        let local6 = engine.tunnelSourceAddress6
         if let expectLocal4, local4 != expectLocal4 {
-            throw Failure(description: "本地 IPv4 期望 \(expectLocal4)，实际 \(local4)")
+            throw Failure(description: "本地 IPv4 期望 \(expectLocal4)，实际 \(local4 ?? "nil")")
         }
-        guard mode == "ipv4" else { throw Failure(description: "未知 mode \(mode)") }
-        let target = try peer4 ?? derivePeer4(local4: local4, addresses: engine.addresses)
-        for size in sizes {
-            let request = icmpv4EchoRequest(src: local4, dst: target, payloadSize: size, seq: UInt16(size))
-            try exchange(engine: engine, queue: queue, received: &received,
-                         request: request, expectSeq: UInt16(size), family: 4, size: size)
+        if let expectLocal6 {
+            guard local6 == expectLocal6 else {
+                throw Failure(description: "本地 IPv6 期望 \(expectLocal6)，实际 \(local6 ?? "nil")")
+            }
+            guard engine.addresses.contains(where: { $0.hasPrefix(expectLocal6 + "/") }) else {
+                throw Failure(description: "addresses 里缺少 \(expectLocal6)/prefix：\(engine.addresses)")
+            }
+        }
+        if let expectRoute6 {
+            guard engine.routes.contains(expectRoute6) else {
+                throw Failure(description: "routes 里缺少 \(expectRoute6)：\(engine.routes)")
+            }
+        }
+        if mode == "ipv6" {
+            // 真正下发给 utun 的设置：NEIPv6Settings 里必须有地址和路由。
+            guard let settings = makeIPv6Settings(engines: [engine], extraExcludes: []) else {
+                throw Failure(description: "makeIPv6Settings 没有生成 IPv6 设置")
+            }
+            let routes = (settings.includedRoutes ?? []).map {
+                "\($0.destinationAddress)/\($0.destinationNetworkPrefixLength.intValue)"
+            }
+            print("NEIPv6Settings addresses=\(settings.addresses) routes=\(routes)")
+            guard let expectLocal6, settings.addresses.contains(expectLocal6) else {
+                throw Failure(description: "NEIPv6Settings 缺少地址 \(expectLocal6 ?? "nil")")
+            }
+            if let expectRoute6 {
+                guard routes.contains(expectRoute6) else {
+                    throw Failure(description: "NEIPv6Settings 缺少路由 \(expectRoute6)：\(routes)")
+                }
+            }
+        }
+
+        switch mode {
+        case "ipv4":
+            guard let local4 else { throw Failure(description: "没有 IPv4 地址") }
+            let target = try peer4 ?? derivePeer4(local4: local4, addresses: engine.addresses)
+            for size in sizes {
+                let request = icmpv4EchoRequest(src: local4, dst: target, payloadSize: size, seq: UInt16(size))
+                try exchange(engine: engine, queue: queue, received: &received,
+                             request: request, expectSeq: UInt16(size), family: 4, size: size)
+            }
+        case "ipv6":
+            guard let local6 else { throw Failure(description: "没有 IPv6 地址") }
+            let target = try peer6 ?? derivePeer6(local6: local6, addresses: engine.addresses)
+            for size in sizes {
+                let request = icmpv6EchoRequest(src: local6, dst: target, payloadSize: size, seq: UInt16(size))
+                try exchange(engine: engine, queue: queue, received: &received,
+                             request: request, expectSeq: UInt16(size), family: 6, size: size)
+            }
+        default:
+            throw Failure(description: "未知 mode \(mode)")
         }
         engine.stop()
         print("RESULT PASS mode=\(mode) sizes=\(sizes)")
@@ -100,6 +150,19 @@ enum OpenVPNNativeSelfTest {
         let candidate = (local & prefix.mask) &+ 1
         guard candidate != local else { throw Failure(description: "对端地址与本地相同") }
         return IPPrefix.string(candidate)
+    }
+
+    private static func derivePeer6(local6: String, addresses: [String]) throws -> String {
+        guard let cidr = addresses.first(where: { $0.contains(":") }),
+              let prefix = IPv6Prefix(cidr: cidr) else {
+            throw Failure(description: "无法推导 IPv6 对端地址")
+        }
+        var bytes = prefix.address
+        bytes[15] = bytes[15] &+ 1
+        guard bytes != (IPv6Prefix.parseIP(local6) ?? []) else {
+            throw Failure(description: "IPv6 对端地址与本地相同")
+        }
+        return IPv6Prefix.string(bytes)
     }
 
     // MARK: - 收发
@@ -139,7 +202,8 @@ enum OpenVPNNativeSelfTest {
             guard packet.count >= ihl + 8 else { return false }
             return packet[ihl] == 0 && (UInt16(packet[ihl + 6]) << 8 | UInt16(packet[ihl + 7])) == seq
         }
-        return false
+        guard packet.count >= 48, packet[0] >> 4 == 6, packet[6] == 58 else { return false }
+        return packet[40] == 129 && (UInt16(packet[46]) << 8 | UInt16(packet[47])) == seq
     }
 
     private static func verifyReply(_ reply: [UInt8], request: [UInt8], family: Int, size: Int) throws {
@@ -172,6 +236,21 @@ enum OpenVPNNativeSelfTest {
         out[22] = UInt8(ck >> 8); out[23] = UInt8(ck & 0xFF)
         ck = checksum(out[0...])
         out[10] = UInt8(ck >> 8); out[11] = UInt8(ck & 0xFF)
+        return out
+    }
+
+    static func icmpv6EchoRequest(src: String, dst: String, payloadSize: Int, seq: UInt16) -> [UInt8] {
+        guard let s = IPv6Prefix.parseIP(src), let d = IPv6Prefix.parseIP(dst) else { return [] }
+        let payload = Array((0..<payloadSize).map { UInt8(($0 &* 7 &+ 11) & 0xFF) })
+        let total = 40 + 8 + payload.count
+        var out: [UInt8] = [0x60, 0, 0, 0, UInt8(total >> 8), UInt8(total & 0xFF), 58, 64]
+        out += s + d
+        out += [128, 0, 0, 0, 0x12, 0x34, UInt8(seq >> 8), UInt8(seq & 0xFF)]
+        out += payload
+        var pseudo = s + d
+        pseudo += [0, 0, 0, UInt8(total & 0xFF), 0, 0, 0, 58]
+        let ck = checksum(pseudo + out[40...])
+        out[42] = UInt8(ck >> 8); out[43] = UInt8(ck & 0xFF)
         return out
     }
 

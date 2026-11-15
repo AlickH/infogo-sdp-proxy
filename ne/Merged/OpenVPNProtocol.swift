@@ -1025,6 +1025,12 @@ struct OVPNPushReply {
     var compression: OVPNCompression = .none
     /// 服务端是否显式推送了压缩设置（推送优先于本地配置）。
     var pushedCompression = false
+    // IPv6（`ifconfig-ipv6` / `route-ipv6` / `tun-ipv6`）
+    var ipv6Local: String?
+    var ipv6Prefix: Int?
+    var ipv6Remote: String?
+    var ipv6Routes: [String] = []
+    var tunIPv6 = false
 
     var hasPushReply: Bool { !raw.isEmpty }
 }
@@ -1058,9 +1064,41 @@ func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
             reply.routes.append("\(fields[1])/\(prefix)")
         case "route-gateway":
             if fields.count >= 2 { reply.gateway = fields[1] }
-        case "ifconfig-ipv6", "route-ipv6", "tun-ipv6":
-            // 本引擎只处理 IPv4；IPv6 推送忽略（utun 只挂 IPv4 地址）
-            continue
+        case "ifconfig-ipv6":
+            guard fields.count >= 2 else { continue }
+            let parts = fields[1].split(separator: "/", maxSplits: 1)
+            guard let host = parts.first, ovpnIsIPv6(String(host)) else { continue }
+            reply.ipv6Local = String(host)
+            reply.ipv6Prefix = parts.count > 1 ? Int(parts[1]) ?? 64 : 64
+            if fields.count >= 3, ovpnIsIPv6(fields[2]) { reply.ipv6Remote = fields[2] }
+            reply.tunIPv6 = true
+        case "route-ipv6":
+            guard fields.count >= 2 else { continue }
+            // 可能是 `route-ipv6 2001:db8::/48` 或 `route-ipv6 2001:db8:: 48`
+            let cidr: String
+            if fields[1].contains("/") {
+                cidr = fields[1]
+            } else if fields.count >= 3, let bits = Int(fields[2]) {
+                cidr = "\(fields[1])/\(bits)"
+            } else {
+                cidr = "\(fields[1])/128"
+            }
+            if ovpnIsIPv6(cidr.split(separator: "/").first.map(String.init) ?? "") {
+                reply.ipv6Routes.append(cidr)
+            }
+            reply.tunIPv6 = true
+        case "tun-ipv6":
+            reply.tunIPv6 = true
+        case "comp-lzo", "compress":
+            let value = fields.joined(separator: " ")
+            if let compression = OVPNCompression.named(value) {
+                reply.compression = compression
+            } else {
+                // 不认识的压缩算法（lz4 / stub-v2）会让数据面格式完全对不上，
+                // 必须在这里明确失败，不能静默按无压缩处理。
+                throw OVPNError.config("服务端推送了不支持的压缩设置「\(value)」")
+            }
+            reply.pushedCompression = true
         case "dhcp-option":
             if fields.count >= 3, fields[1].uppercased() == "DNS" {
                 reply.dns.append(fields[2])
@@ -1091,16 +1129,6 @@ func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
             if fields.count >= 2 { reply.pingRestart = Int(fields[1]) }
         case "tun-mtu", "mtu":
             if fields.count >= 2 { reply.tunMTU = Int(fields[1]) }
-        case "comp-lzo", "compress":
-            let value = fields.joined(separator: " ")
-            if let compression = OVPNCompression.named(value) {
-                reply.compression = compression
-            } else {
-                // 不认识的压缩算法（lz4 / stub-v2）会让数据面格式完全对不上，
-                // 必须在这里明确失败，不能静默按无压缩处理。
-                throw OVPNError.config("服务端推送了不支持的压缩设置「\(value)」")
-            }
-            reply.pushedCompression = true
         default:
             continue
         }
@@ -1129,6 +1157,11 @@ func ovpnMergePushReply(_ prev: OVPNPushReply?, _ next: OVPNPushReply) -> OVPNPu
         p.compression = next.compression
         p.pushedCompression = true
     }
+    if p.ipv6Local == nil { p.ipv6Local = next.ipv6Local }
+    if p.ipv6Prefix == nil { p.ipv6Prefix = next.ipv6Prefix }
+    if p.ipv6Remote == nil { p.ipv6Remote = next.ipv6Remote }
+    for r in next.ipv6Routes where !p.ipv6Routes.contains(r) { p.ipv6Routes.append(r) }
+    if next.tunIPv6 { p.tunIPv6 = true }
     if !next.hasPushReply { p.pushContinuation = next.pushContinuation }
     if next.hasPushReply {
         p.raw = next.raw
@@ -1157,6 +1190,11 @@ func ovpnIPv4MaskPrefix(_ mask: String) -> Int? {
         }
     }
     return ones
+}
+
+func ovpnIsIPv6(_ s: String) -> Bool {
+    var addr = in6_addr()
+    return s.withCString { inet_pton(AF_INET6, $0, &addr) } == 1
 }
 
 func ovpnIPv4(_ s: String) -> in_addr? {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenVPN 自检用的 userspace tun：ICMP echo request → echo reply。
+"""OpenVPN 自检用的 userspace tun：ICMP / ICMPv6 echo request → echo reply。
 
 OpenVPN 2.7 的 `--dev-node unix:<program>` 会把 socketpair 的 fd 通过
 环境变量 TUNTAP_SOCKET_FD 交给子进程，子进程读写的是裸 IP 包。这样就能在
@@ -7,7 +7,7 @@ OpenVPN 2.7 的 `--dev-node unix:<program>` 会把 socketpair 的 fd 通过
 会先被官方 OpenVPN 服务端解密/解压，再写进这个「tun」；这里回一个 echo
 reply，再经服务端的（可选 LZO 压缩）数据通道回到客户端。
 
-只做最小工作：IPv4 头 + ICMP echo，不解析分片。
+只做最小工作：IPv4/IPv6 头 + ICMP echo，不解析扩展头/分片。
 """
 import os
 import socket
@@ -44,6 +44,20 @@ def echo_reply(packet: bytes) -> bytes:
         reply[10] = ipck >> 8
         reply[11] = ipck & 0xFF
         return bytes(reply)
+    if version == 6:
+        total = len(packet)
+        src, dst = packet[8:24], packet[24:40]
+        reply = bytearray(packet)
+        reply[8:24] = dst
+        reply[24:40] = src
+        reply[40] = 129         # ICMPv6 echo reply
+        reply[41] = 0
+        reply[42:44] = b"\x00\x00"
+        pseudo = bytes(reply[8:24]) + bytes(reply[24:40]) + bytes([0, 0, 0, total & 0xFF, 0, 0, 0, 58])
+        ck = checksum(pseudo + bytes(reply[40:]))
+        reply[42] = ck >> 8
+        reply[43] = ck & 0xFF
+        return bytes(reply)
     raise ValueError(f"unsupported IP version {version}")
 
 
@@ -67,6 +81,10 @@ def main() -> int:
             ihl = (packet[0] & 0x0F) * 4
             if len(packet) < ihl + 8 or packet[9] != 1 or packet[ihl] != 8:
                 log.write(f"drop v4 len={len(packet)} proto={packet[9]}\n")
+                continue
+        elif version == 6:
+            if len(packet) < 48 or packet[6] != 58 or packet[40] != 128:
+                log.write(f"drop v6 len={len(packet)} next={packet[6] if len(packet) > 6 else -1}\n")
                 continue
         else:
             log.write(f"drop version={version}\n")
