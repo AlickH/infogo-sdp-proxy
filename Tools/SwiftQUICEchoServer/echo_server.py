@@ -17,6 +17,8 @@ import signal
 import sys
 from dataclasses import replace
 
+import aioquic.tls as aioquic_tls
+
 from aioquic.asyncio import serve
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.quic import events
@@ -26,6 +28,20 @@ from aioquic.quic.logger import QuicLogger
 
 
 VERBOSE = False
+
+# 记录 ClientHello 的 SNI（aioquic 只把它解析进 ClientHello，不暴露给协议层）。
+# 自检用 host=127.0.0.1 + 不同 SNI 连接，服务端日志出现 SNI 才证明客户端
+# 真的发送了 Configuration.serverName。
+_pull_server_name = aioquic_tls.pull_server_name
+
+
+def _pull_server_name_logged(buf):
+    name = _pull_server_name(buf)
+    print(f"SNI {name}", flush=True)
+    return name
+
+
+aioquic_tls.pull_server_name = _pull_server_name_logged
 TICKETS = {}
 REJECT_EARLY_DATA = False
 KEY_UPDATE_AFTER_BYTES = 0

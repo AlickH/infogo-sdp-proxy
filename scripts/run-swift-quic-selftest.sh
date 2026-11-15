@@ -132,6 +132,13 @@ QUIC_TEST_DATAGRAM="${DATAGRAM:-$DATAGRAM_DEFAULT}" \
 QUIC_QLOG="$QLOG" \
     "$D/probe"
 
+if ! grep -q "SNI localhost" "$D/server.log"; then
+    echo "FAIL 服务端没有看到 SNI localhost（客户端未发送 serverName）"
+    grep "SNI " "$D/server.log" || true
+    exit 1
+fi
+echo "PASS SNI 线上观测: $(grep "SNI " "$D/server.log" | head -1)"
+
 if [ -f "$QLOG" ]; then
     "$PY" - "$QLOG" <<'PY'
 import json, sys
