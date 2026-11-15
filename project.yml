@@ -141,9 +141,12 @@ targets:
         HEADER_SEARCH_PATHS:
           - "ne"
           - "third_party/hev/lib"
+          - "Vendor/libssh2/include"
           - "Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers"
-        LIBRARY_SEARCH_PATHS: ["third_party/hev/lib"]
-        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-framework SDPTransport", "-lc++", "-lresolv"]
+        LIBRARY_SEARCH_PATHS: ["third_party/hev/lib", "Vendor/libssh2/lib"]
+        # libssh2 必须在 SDPTransport 之前：它是静态库，引用的 BoringSSL 符号
+        # 由后面的 SDPTransport 静态框架解析。
+        OTHER_LDFLAGS: ["-lhev-socks5-tunnel", "-lhev-task-system", "-llwip", "-lyaml", "-framework NetworkExtension", "-framework Network", "-framework Security", "-framework Tsbridge", "-lssh2", "-framework SDPTransport", "-lc++", "-lresolv"]
         # 统一 Go 桥接框架（tsnet + wireguard-go 同包，共享一份 cgo 运行时）
         FRAMEWORK_SEARCH_PATHS:
           - "$(inherited)"

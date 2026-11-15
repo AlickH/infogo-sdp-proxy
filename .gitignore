@@ -4,6 +4,8 @@ build/
 SDP.xcodeproj/
 /infogo-sdp-proxy
 *.xcframework
+# libssh2 由 scripts/build-libssh2.sh 生成（与 xcframework 一样不入库）
+Vendor/libssh2/
 *.exe
 *.zip
 *.app/

@@ -6,4 +6,6 @@
 #import "Proxy/ShadowQUICC.h"
 // MASQUE 原生客户端（HTTP/3 CONNECT / CONNECT-UDP，ObjC++ 实现）
 #import "Proxy/MASQUEC.h"
+// SSH 原生客户端（libssh2，ObjC++ 实现）
+#import "Proxy/SSHClient.h"
 #endif

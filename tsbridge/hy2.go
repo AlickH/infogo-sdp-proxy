@@ -350,6 +350,36 @@ func firstString(m map[string]any, keys ...string) string {
 	return stringField(m, keys...)
 }
 
+// stringListField 读字符串数组；gomobile 传入的 JSON 数组是 []any，
+// 配置文件里也可能写成逗号分隔的字符串。
+func stringListField(m map[string]any, key string) []string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return nil
+	}
+	switch value := v.(type) {
+	case []any:
+		out := make([]string, 0, len(value))
+		for _, item := range value {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		return value
+	case string:
+		var out []string
+		for _, part := range strings.Split(value, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func intField(m map[string]any, key string) int {
 	v, ok := m[key]
 	if !ok {

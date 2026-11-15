@@ -19,7 +19,8 @@ Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链�
 | Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | lite+full | Tailscale 引擎 |
 | Hysteria core/extras | v2.13.0 | MIT | lite+full | HY2 TCP/UDP/混淆/带宽 |
 | Hysteria v1 协议 | 按 app/v1.3.5 | MIT | lite+full | `tsbridge/hy1.go` 重写（v1 官方库的 quic-go v0.34 在 Go 1.21+ 编不过） |
-| x/crypto/ssh | v0.58.0 | BSD-3-Clause | lite+full | SSH 出站 |
+| libssh2 | 1.11.1 | BSD-3-Clause | lite+full | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
+| golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Snell 的 argon2 密钥派生与 chacha20poly1305（SSH 已不再使用 x/crypto/ssh） |
 | nghttp2（客户端会话） | v1.71.0 | MIT | SDPTransport | MASQUE `network: h2` |
 | quic-go / utls | 传递依赖 | MIT / BSD-3 | lite+full | Xray/Hysteria 的 QUIC/TLS |
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |

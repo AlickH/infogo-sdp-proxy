@@ -584,6 +584,9 @@ struct Profile: Equatable {
                     .init("username", "用户名"),
                     .init("password", "密码", secret: true),
                     .init("private-key", "私钥", secret: true),
+                    .init("private-key-passphrase", "私钥口令", secret: true),
+                    .init("host-key", "Host Key",
+                          hint: "服务端公钥（base64 或 ssh-ed25519 AAAA...），多个用逗号分隔；留空则不校验"),
                 ]
 
             case "masque":

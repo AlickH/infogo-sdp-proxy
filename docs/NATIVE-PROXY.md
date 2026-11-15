@@ -127,7 +127,7 @@
 | 3 | vless / vmess（TCP / TLS / WS / gRPC） | 原生 Swift + `Network.framework` TLS | ✅（vless flow/REALITY、vmess alterId>0 走 Go） |
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 / hysteria v1 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`）+ 按 v1 规范重写（`tsbridge/hy1.go`） | ✅ hysteria2：TCP + UDP + Salamander/Gecko + 端口跳跃；✅ v1：TCP + UDP（无 Brutal/端口跳跃，配置了会明确拒绝） |
-| 5b | ssh | **BSD 的 `golang.org/x/crypto/ssh`**（`tsbridge/ssh.go`） | ✅ 私钥/密码认证、direct-tcpip、host-key pin |
+| 5b | ssh | **BSD 的 libssh2 1.11.1**（`ne/Proxy/SSHClient.mm`，静态编译进 Vendor） | ✅ 私钥认证（含 passphrase）、direct-tcpip、host-key pin；密码认证代码已接，本机非 root sshd 无法验证 |
 | 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
 | 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（HTTP/3 与 HTTP/2 两种传输；真实 WARP 端点待验证） |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
@@ -484,7 +484,7 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   - **TUIC UDP**：ngtcp2 datagram/0-RTT 可以补上当前 Network.framework
     版本只能做 TCP 的短板；
   - **Snell**：Argon2 用 libargon2，不必在 Swift 里手写；
-  - **SSH**（若迁移）：libssh2 是 BSD，可评估。
+  - **SSH**：已迁移到 libssh2（BSD-3-Clause，静态链接，BoringSSL 后端）。
 - **spike 已完成**：`./scripts/build-transport-libs.sh` 用固定版本
   （BoringSSL 0.20261105.0、ngtcp2 v1.26.0、nghttp3 v1.19.0、nghttp2 v1.71.0）
   在 macOS arm64 上编出 6 个静态库（libcrypto 17MB、libssl 15MB、
@@ -757,14 +757,22 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 
 ### 4.31 SSH / Hysteria v1 / MASQUE h2（补充迁移）
 
-三者都走「Go 桥句柄」或「既有 C 传输」，没有新增 Swift dialer 文件：
+三者的落地方式不同：SSH 新增了 libssh2 C 客户端 + Swift dialer，Hysteria v1 仍走 Go 桥，MASQUE h2 复用既有 C 传输实现：
 
-- **SSH**（`tsbridge/ssh.go`）：`golang.org/x/crypto/ssh`（BSD）的客户端。
-  一个句柄持有一条 SSH 连接，每条目标连接是它上面的一条 `direct-tcpip`
-  通道（`sshChannelConn` 适配成 `net.Conn`，`CloseWrite` 发 EOF）。
-  支持 password、private-key（含 passphrase）、host-key pin、
-  host-key-algorithms。`StreamProxyEngine` 用 `SSHNew/SSHDial/SSHTest`
-  注册句柄；nomihomo 下不需要 mihomo 的 ssh adapter。
+- **SSH**（`ne/Proxy/SSHClient.mm` + `SSHDialer.swift`）：libssh2 1.11.1
+  （BSD-3-Clause）的 C 客户端，Swift 侧是普通 `ProxyDialer`，不再经过 Go。
+  macOS **不提供** libssh2（SDK 无头文件，`/usr/lib` 与 dyld 共享缓存里
+  也没有），所以由 `scripts/build-libssh2.sh` 从源码静态编译进
+  `Vendor/libssh2`；加密后端复用 `SDPTransport` 里的 BoringSSL。
+  每条 `ProxyStream` 一条独立 SSH 会话：握手 + 密码/私钥认证
+  （`libssh2_userauth_publickey_frommemory`，私钥支持 OpenSSH 新格式和
+  passphrase）→ `libssh2_channel_direct_tcpip_ex` → 一条 `direct-tcpip`
+  通道。`SSHClient` 用专用 I/O 线程 + 非阻塞 libssh2 + poll，把通道适配成
+  「可读/可写/半关闭（send_eof）/取消」；host-key pin 同时接受
+  authorized_keys 行（`ssh-ed25519 AAAA... comment`）和裸 base64，
+  `host-key-algorithms` 通过 `libssh2_session_method_pref` 透传。
+  不共享会话是有意的：共享要在单个事件循环里多路复用多条通道，读写窗口
+  会互相牵连；独立会话让每条流的失败互不影响，并发几十条连接仍然可控。
 - **Hysteria v1**（`tsbridge/hy1.go`）：官方 `apernet/hysteria/core` v1.3.5
   依赖 quic-go v0.34，后者在 Go 1.21+ 直接编译失败（internal/qtls 的版本
   闸门）。为了不把 hysteria2 的 quic-go 降级，按 v1 的 `cs/protocol.go`
@@ -788,7 +796,7 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 
 | 类型 | 脚本 | 覆盖 |
 |---|---|---|
-| ssh | `scripts/run-ssh-selftest.sh` | 系统 `/usr/sbin/sshd` 非 root 实例、私钥认证、direct-tcpip、host-key pin 正/负向 |
+| ssh | `scripts/run-ssh-selftest.sh` | 系统 `/usr/sbin/sshd` 非 root 实例；Ed25519/RSA/ECDSA 私钥（含 passphrase）、direct-tcpip 1MB 回显 + 半关闭、host-key pin 正/负向、host-key-algorithms 正/负向、cancel 收尾；C 层与 Swift `SSHDialer` 两层都跑 |
 | hysteria v1 | `scripts/run-hy1-selftest.sh` | 本机编译 hysteria app/v1.3.5，认证 + TCP + UDP |
 | hy2 gecko/跳跃 | `scripts/run-hy2-gecko-hop-selftest.sh` | 真实 hysteria2 服务端 + gecko + 端口跳跃（本地 UDP NAT），跨过跳跃点后再拨一次 |
 | masque h2 | `scripts/run-masque-h2-selftest.sh` | hyper-h2 自检服务端：ALPN h2、CONNECT-IP 头、地址/路由、IP capsule 回显、RTT、引擎 L3 |
@@ -806,7 +814,7 @@ L4 CONNECT，或者走 CONNECT-IP L3 让系统内核的 TCP 栈直接产生 IP �
 | REALITY | `refraction-networking/utls` | BSD-3-Clause | 提供浏览器指纹；REALITY 客户端逻辑需自己写 |
 | Hysteria2 | `apernet/hysteria` | MIT（文件为 LICENSE.md） | 已用于 `tsbridge/hy2.go`（TCP/UDP/Gecko/udphop） |
 | Hysteria v1 协议 | `apernet/hysteria` app/v1.3.5 | MIT | `tsbridge/hy1.go` 按线上格式重写（v1 库依赖的 quic-go v0.34 在 Go 1.21+ 编不过） |
-| SSH | `golang.org/x/crypto/ssh` | BSD-3-Clause | 已用于 `tsbridge/ssh.go` |
+| SSH | [libssh2](https://www.libssh2.org/) 1.11.1 | BSD-3-Clause | 已用于 `ne/Proxy/SSHClient.mm`（`scripts/build-libssh2.sh` 静态编译，BoringSSL 后端） |
 | HTTP/2 | `nghttp2` | MIT | MASQUE `network: h2` 的客户端会话（`SDPTransport` 已包含） |
 | VLESS REALITY | `XTLS/Xray-core` | MPL-2.0 | 已用于 `tsbridge/xray.go`（REALITY + Vision） |
 | QUIC | `quic-go/quic-go` | MIT | TUIC 可基于它自写 |

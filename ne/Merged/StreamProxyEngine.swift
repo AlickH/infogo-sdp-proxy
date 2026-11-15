@@ -40,8 +40,6 @@ final class StreamProxyEngine: TunnelEngine {
     private var snellHandles: [String: Int32] = [:]
     /// Hysteria v1 的 Go 实现（v1 协议 + 现代 quic-go）。
     private var hy1Handles: [String: Int32] = [:]
-    /// SSH 的 Go 实现（x/crypto/ssh）。
-    private var sshHandles: [String: Int32] = [:]
     private let handleLock = NSLock()
     /// HY2 UDP 5-tuple 会话：key = policy|src:port|dst:port
     private var hy2UDPFlows: [String: UDPFlow] = [:]
@@ -141,21 +139,6 @@ final class StreamProxyEngine: TunnelEngine {
             Diag.log("proxy", "上游 \(policy) Hysteria v1 原生失败，回退 Go: \(hy1Err?.localizedDescription ?? type)")
         }
 
-        // SSH：x/crypto/ssh（BSD）的 direct-tcpip 通道。
-        if type.lowercased() == "ssh" {
-            var ssh: Int32 = -1
-            var sshErr: NSError?
-            if TsbridgeSSHNew(json, &ssh, &sshErr), ssh > 0 {
-                if let path = Diag.path { TsbridgeSetLogPath(path) }
-                handleLock.lock()
-                sshHandles[policy] = ssh
-                handleLock.unlock()
-                Diag.log("proxy", "上游 \(policy) 使用原生 SSH")
-                return true
-            }
-            Diag.log("proxy", "上游 \(policy) SSH 原生失败，回退 Go: \(sshErr?.localizedDescription ?? type)")
-        }
-
         // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
         if DialerRegistry.shared.register(policy: policy, type: type,
                                           config: config, maps: maps) {
@@ -242,18 +225,12 @@ final class StreamProxyEngine: TunnelEngine {
         return hy1Handles.values.first ?? -1
     }
 
-    private func sshHandle(for policy: String?) -> Int32 {
-        handleLock.lock(); defer { handleLock.unlock() }
-        if let policy, let h = sshHandles[policy] { return h }
-        return sshHandles.values.first ?? -1
-    }
-
     /// 已注册的策略名（供延迟探测遍历）
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
         return Array(proxyHandles.keys) + Array(hy2Handles.keys)
             + Array(xrayHandles.keys) + Array(snellHandles.keys)
-            + Array(hy1Handles.keys) + Array(sshHandles.keys)
+            + Array(hy1Handles.keys)
             + DialerRegistry.shared.policies()
     }
 
@@ -340,11 +317,6 @@ final class StreamProxyEngine: TunnelEngine {
         hy1Handles.removeAll()
         handleLock.unlock()
         for (_, h) in hy1s where h > 0 { TsbridgeHy1Close(h) }
-        handleLock.lock()
-        let sshes = sshHandles
-        sshHandles.removeAll()
-        handleLock.unlock()
-        for (_, h) in sshes where h > 0 { TsbridgeSSHClose(h) }
         DialerRegistry.shared.removeAll()
         udpSweep?.cancel()
         udpSweep = nil
@@ -412,12 +384,11 @@ final class StreamProxyEngine: TunnelEngine {
         let xraySnapshot = xrayHandles
         let snellSnapshot = snellHandles
         let hy1Snapshot = hy1Handles
-        let sshSnapshot = sshHandles
         let nativePolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
         guard !snapshot.isEmpty || !hy2Snapshot.isEmpty
                 || !xraySnapshot.isEmpty || !snellSnapshot.isEmpty
-                || !hy1Snapshot.isEmpty || !sshSnapshot.isEmpty
+                || !hy1Snapshot.isEmpty
                 || !nativePolicies.isEmpty else {
             completion?(); return
         }
@@ -446,11 +417,6 @@ final class StreamProxyEngine: TunnelEngine {
             }
             for (policy, handle) in hy1Snapshot {
                 let ms = TsbridgeHy1Test(handle, target.host, Int32(target.port), 5000)
-                LatencyStore.shared.report(engine: policy,
-                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
-            }
-            for (policy, handle) in sshSnapshot {
-                let ms = TsbridgeSSHTest(handle, target.host, Int32(target.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
@@ -758,9 +724,8 @@ final class StreamProxyEngine: TunnelEngine {
         let xray = xrayHandle(for: h?.policy)
         let snell = snellHandle(for: h?.policy)
         let hy1 = hy1Handle(for: h?.policy)
-        let ssh = sshHandle(for: h?.policy)
         guard upstream > 0 || hy2 > 0 || xray > 0 || snell > 0
-                || hy1 > 0 || ssh > 0 || native != nil else {
+                || hy1 > 0 || native != nil else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
@@ -820,20 +785,6 @@ final class StreamProxyEngine: TunnelEngine {
                 return
             }
             DiagLog("已连接 (Snell) \(target):\(port)")
-            defer { TsbridgeConnClose(connHandle) }
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            TsbridgeProxyRelay(connHandle, client)
-            return
-        }
-
-        if ssh > 0 {
-            let connHandle = TsbridgeSSHDial(ssh, target, Int32(port), 8000)
-            guard connHandle > 0 else {
-                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                DiagLog("SSH 拨号失败 \(target):\(port)")
-                return
-            }
-            DiagLog("已连接 (SSH) \(target):\(port)")
             defer { TsbridgeConnClose(connHandle) }
             _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             TsbridgeProxyRelay(connHandle, client)

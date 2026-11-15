@@ -1,0 +1,14 @@
+libssh2 1.11.1
+==============
+
+ne/Proxy/SSHClient.mm uses libssh2 as the SSH client (direct-tcpip channels).
+
+The library is statically linked into the SDPNE app extension; it is built
+from unmodified upstream source by scripts/build-libssh2.sh:
+
+  https://github.com/libssh2/libssh2 (tag libssh2-1.11.1)
+
+Crypto backend: BoringSSL, already shipped in SDPTransport (see
+TransportLibs-NOTICE.txt). No OpenSSL or other crypto library is added.
+
+License: BSD-3-Clause, see libssh2-LICENSE.

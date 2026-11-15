@@ -25,8 +25,6 @@ func TestProxyTypeConstructs(t *testing.T) {
 		{"http", map[string]any{"server": "1.2.3.4", "port": 443, "tls": true}},
 		{"socks5", map[string]any{"server": "1.2.3.4", "port": 1080}},
 		{"socks5", map[string]any{"server": "1.2.3.4", "port": 1080, "tls": true}},
-		{"ssh", map[string]any{"server": "1.2.3.4", "port": 22,
-			"username": "u", "private-key": sshTestKey}},
 		{"masque", map[string]any{"server": "1.2.3.4", "port": 443,
 			"private-key": masqueTestKey, "public-key": masqueTestPub, "ip": "10.0.0.3/32"}},
 
@@ -81,18 +79,8 @@ func TestHTTPSIsNotAType(t *testing.T) {
 	}
 }
 
-// 测试用的密钥材料。ssh 需要合法 OpenSSH 私钥、masque 需要 EC 私钥，
-// 否则构造阶段就会失败——那种失败与「类型名是否正确」无关，会把
-// 真正要测的东西掩盖掉。
-const sshTestKey = `-----BEGIN OPENSSH PRIVATE KEY-----
-b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
-QyNTUxOQAAACB5+nxjo0xbHsh4Ch26sOh7OkoaFo+DIdRjlUvhLeeUaQAAAJgJoWMgCaFj
-IAAAAAtzc2gtZWQyNTUxOQAAACB5+nxjo0xbHsh4Ch26sOh7OkoaFo+DIdRjlUvhLeeUaQ
-AAAEC5CHqJCf0rctlQNtzS6Lsu8L4pphpMn301HqOtjJEPmHn6fGOjTFseyHgKHbqw6Hs6
-ShoWj4Mh1GOVS+Et55RpAAAAEGFsaWNrQEFNYWMubG9jYWwBAgMEBQ==
------END OPENSSH PRIVATE KEY-----
-`
-
+// 测试用的密钥材料。masque 需要 EC 私钥，否则构造阶段就会失败——
+// 那种失败与「类型名是否正确」无关，会把真正要测的东西掩盖掉。
 const masqueTestKey = `MHcCAQEEICLD/7/X4qt23XaZpapZaxznNVUu7OBTtbGO4iysWRzioAoGCCqGSM49AwEHoUQDQgAEeX/su9wfzqMGWAG+b+2WYrhLUyY7WeA62QAIuk3/FhRIv1WVUTLMiwB/xb64pWOry0kTK4N5JzcQcaAvRGkTMA==`
 
 const masqueTestPub = `MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeX/su9wfzqMGWAG+b+2WYrhLUyY7WeA62QAIuk3/FhRIv1WVUTLMiwB/xb64pWOry0kTK4N5JzcQcaAvRGkTMA==`

@@ -19,6 +19,7 @@ for f in \
   Hysteria-LICENSE Hysteria-NOTICE.txt \
   Tailscale-LICENSE Tailscale-NOTICE.txt \
   BoringSSL-LICENSE ngtcp2-LICENSE nghttp3-LICENSE nghttp2-LICENSE \
+  libssh2-LICENSE libssh2-NOTICE.txt \
   TransportLibs-NOTICE.txt \
   SpotierCore/LICENSE; do
   if [ ! -f "Vendor/$f" ]; then echo "FAIL 缺少 Vendor/$f"; fail=1; fi

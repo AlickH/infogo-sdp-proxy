@@ -165,7 +165,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
 | Hysteria2 | `tsbridge/hy2.go` 官方 MIT 库；本机 hysteria 2.14.0：gecko + 端口跳跃（本地 UDP NAT）下 TCP/UDP 端到端通过，跨跳跃点后重拨仍通 |
 | Hysteria v1 | `tsbridge/hy1.go` 按 v1 线上格式重写（官方 v1 库锁 quic-go v0.34，Go 1.21+ 编不过）；本机 app/v1.3.5 服务端验证认证 + TCP + UDP |
-| SSH | `tsbridge/ssh.go`（x/crypto/ssh，BSD）；本机 OpenSSH sshd 非 root 实例验证私钥认证、direct-tcpip、host-key pin 正/负向 |
+| SSH | `ne/Proxy/SSHClient.mm`（libssh2 1.11.1，BSD-3-Clause，静态编译）；本机 OpenSSH sshd 非 root 实例验证私钥认证（含 passphrase）、direct-tcpip 1MB 回显 + 半关闭、host-key pin 正/负向；密码认证代码已接但本机未验证 |
 | MASQUE h2 | `MASQUEC.mm` 原生 HTTP/2 CONNECT-IP（nghttp2）；hyper-h2 自检服务端验证 ALPN h2 / cf-connect-ip / 地址路由 / IP capsule 回显 / MASQUEEngine L3 |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
