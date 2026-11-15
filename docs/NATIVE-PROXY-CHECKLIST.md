@@ -55,7 +55,7 @@
 - [x] ssr：tls1.2_ticket_auth — 验证：原生客户端对**上游 Python SSR 3.4.0**（shadowsocks/server.py）origin / auth_sha1_v4 / auth_aes128_md5 × tls1.2_ticket_auth（含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，服务端由 SSR_UPSTREAM_DIR 指向上游 checkout，2026-11-15）；SDPNE Release 构建通过；提交 f421d49
 - [x] ssr：http_simple / http_post / random_head — 验证：原生客户端对**上游 Python SSR 3.4.0**：origin / auth_sha1_v4 × http_simple / http_post / random_head（http_simple、random_head 另含 `_compatible` 别名）各 64/1200/8192/65536B 回显一致（`scripts/run-ssr-obfs-selftest.sh`，2026-11-15）；SDPNE Release 构建通过；提交 ca5fc48
 - [x] vmess：alterId>0 — 验证：旧认证头（HMAC-MD5 alterKey + AES-128-CFB 请求头、4 字节旧响应头、MD5 派生响应数据密钥）与 Go sing-vmess 生成的固定向量逐字节一致；`scripts/run-vmess-selftest.sh` 用 mihomo v1.19.34 vmess inbound（users.alterId=8）+ 本机 TCP echo，alterId=8 × auto(aes-128-gcm)/chacha20-poly1305/none 各 64/1200/8192/65536B 回显一致，alterId=0 × auto/aes-128-gcm 回归通过（2026-11-15）；注：`aes-128-cfb` 旧数据层仍未实现，supports() 拒绝；SDPNE Release 构建通过；提交 dce10cb
-- [ ] vmess：ws/grpc 细节对齐
+- [x] vmess：ws/grpc 细节对齐 — 验证：`supports()` 不再一见 ws-opts/grpc-opts 就退回 Go；ws 走 `ws-opts.path`/`ws-path`，grpc 走 `grpc-opts.grpc-service-name`/`grpc-service-name`（TLS 下 ALPN=h2）；`v2ray-http-upgrade`/early data 未实现故明确拒绝（继续走 Go）。`scripts/run-vmess-selftest.sh` 用 mihomo v1.19.34 两个 vmess inbound（普通 TCP；ws-path=/vmessws + grpc-service-name=vmessgun）+ 本机 TCP echo：network=tcp/ws/grpc × alterId=0/8 各 64/1200/8192/65536B 回显一致，旧认证握手向量仍通过（2026-11-15）；SDPNE Release 构建通过；提交 a712096
 - [ ] hysteria2：发送侧 Brutal
 - [ ] hysteria v1：XPlus / wechat / faketcp / 端口跳跃
 - [ ] vless：mux / XUDP
