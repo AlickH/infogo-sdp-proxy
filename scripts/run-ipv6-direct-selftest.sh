@@ -1,0 +1,49 @@
+#!/bin/bash
+# IPv6 DIRECT 端到端自检：不启动 VPN，用 NEPacketTunnelFlow 替身当 utun，
+# 驱动真实的 PacketDispatcher → StreamProxyEngine(hev) → DirectEgress 链路，
+# 目标是物理网卡上的 IPv6 链路本地地址（同时回归同一条 IPv4 直连出口）。
+#
+# 需要 os_log 读取权限（本机用户进程自己的日志，不需要 root），
+# 用来断言真正的 `__stream__ DIRECT →` 日志出现。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build
+
+echo "==> 编译"
+swiftc -O -swift-version 5 -parse-as-library \
+  -import-objc-header Tools/hev_test_bridge.h -Xcc -Ine \
+  ne/Merged/EngineProtocol.swift ne/Merged/SourceRewriter.swift \
+  ne/Merged/UDPFlow.swift ne/Merged/DirectEgress.swift \
+  ne/Merged/StreamProxyEngine.swift ne/Merged/PacketDispatcher.swift \
+  ne/Merged/Diag.swift ne/Merged/DnsProxy.swift ne/Merged/DnsMessage.swift \
+  ne/Merged/SystemDNS.swift ne/Merged/RejectResponder.swift \
+  ne/Merged/LatencyStore.swift \
+  ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
+  ne/Proxy/NativeRelay.swift \
+  Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
+  -framework Network -framework NetworkExtension -framework SystemConfiguration \
+  -F Vendor/Tsbridge.xcframework/macos-arm64_x86_64 -framework Tsbridge \
+  -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml \
+  -o build/ipv6-direct-selftest
+
+LOG="$(mktemp -t ipv6-direct-oslog)"
+echo "==> 采集 os_log: ${LOG}"
+log stream --predicate 'subsystem == "com.alick.sdp-proxy.tunnel"' \
+  --style compact > "$LOG" 2>&1 &
+LOG_PID=$!
+cleanup() { kill "$LOG_PID" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+sleep 0.5
+
+echo "==> 运行"
+./build/ipv6-direct-selftest
+
+sleep 0.5
+echo "==> 检查 DIRECT 日志"
+if ! grep -a -q "__stream__ DIRECT →" "$LOG"; then
+  echo "❌ 没有看到 __stream__ DIRECT 拨号日志"
+  grep -a "\[proxy\]" "$LOG" | tail -10 || true
+  exit 1
+fi
+grep -a "__stream__ DIRECT →" "$LOG" | tail -2
+echo "✅ IPv6/IPv4 DIRECT 自检通过"

@@ -292,9 +292,20 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 从 IP 包的目的地址与端口登记域名提示
     private func noteHint(packet: Data, domain: String?, policy: String?) {
-        guard let dst = IPPrefix.destination(of: packet) else { return }
-        guard let port = IPPrefix.destinationPort(of: packet) else { return }
-        noteHint(host: IPPrefix.string(dst), port: port, domain: domain, policy: policy)
+        let host: String
+        let port: UInt16
+        if (packet.first ?? 0) >> 4 == 6 {
+            guard let dst = IPv6Prefix.destination(of: packet),
+                  let p = IPv6Prefix.destinationPort(of: packet) else { return }
+            host = IPv6Prefix.string(dst)
+            port = p
+        } else {
+            guard let dst = IPPrefix.destination(of: packet),
+                  let p = IPPrefix.destinationPort(of: packet) else { return }
+            host = IPPrefix.string(dst)
+            port = p
+        }
+        noteHint(host: host, port: port, domain: domain, policy: policy)
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -495,8 +506,8 @@ final class StreamProxyEngine: TunnelEngine {
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
     private func deliverUDP(_ udp: UDPPacket.Parsed, domain: String?,
                             policy: String) {
-        let source = udp.source.map(String.init).joined(separator: ".")
-        let destination = udp.destination.map(String.init).joined(separator: ".")
+        let source = udp.sourceString
+        let destination = udp.destinationString
         let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
         // 直连必须用包里的目的 IP：域名会被系统解析器再查一次，
         // 而系统解析器此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
@@ -608,6 +619,9 @@ final class StreamProxyEngine: TunnelEngine {
         case 0x03:
             guard let l = readExactly(1), let d = readExactly(Int(l[0])) else { return }
             host = String(data: d, encoding: .utf8) ?? ""
+        case 0x04:
+            guard let ip = readExactly(16) else { return }
+            host = IPv6Prefix.string(Array(ip))
         default:
             return
         }

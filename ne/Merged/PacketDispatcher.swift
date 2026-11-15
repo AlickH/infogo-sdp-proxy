@@ -834,7 +834,15 @@ final class PacketDispatcher {
                         // IPv6 的拒绝暂时只能丢弃（应用按超时处理）。
                         break
                     case .direct:
-                        self.writeToFlow(packet)
+                        // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
+                        // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
+                        guard let directEngine else {
+                            Diag.log("direct", "无直连出口，丢弃 #\(seq) -> "
+                                     + IPv6Prefix.string(dst6))
+                            continue
+                        }
+                        directEngine.deliver(packet, domain: nil,
+                                             policy: StreamProxyEngine.directPolicy)
                     case .tunnel(let engine), .stream(let engine, _):
                         let policyName = outbound6.policyName
                         if let tunnelAddr = engine.tunnelSourceAddress6 {

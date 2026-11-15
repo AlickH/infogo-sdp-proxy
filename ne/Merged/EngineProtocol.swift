@@ -426,6 +426,17 @@ struct IPv6Prefix: Equatable {
         return Array(packet[24..<40])
     }
 
+    /// 从裸 IPv6 包里取目的端口（TCP/UDP）。
+    ///
+    /// 只处理「下一个头就是 TCP/UDP」的包：扩展头会改变端口偏移，
+    /// 这里明确返回 nil，而不是按固定偏移读出一个错误的值。
+    static func destinationPort(of packet: Data) -> UInt16? {
+        guard packet.count >= 44, (packet[0] >> 4) == 6 else { return nil }
+        let proto = packet[6]
+        guard proto == 6 || proto == 17 else { return nil }
+        return (UInt16(packet[42]) << 8) | UInt16(packet[43])
+    }
+
     /// 源地址（字节 8...23），仅用于诊断日志
     static func source(of packet: Data) -> [UInt8]? {
         guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }

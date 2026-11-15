@@ -107,12 +107,17 @@ final class PhysicalPath: @unchecked Sendable {
 
     /// 把 POSIX socket 绑到物理网卡。绑定失败说明接口索引无效，
     /// 这种时候**不能静默继续**——继续的话连接会命中隧道。
+    ///
+    /// 绑定选项必须按协议族选：IPv6 socket 用 `IP_BOUND_IF` 会得到
+    /// `EINVAL`（实测 macOS 27），要走 `IPV6_BOUND_IF`。
     @discardableResult
-    static func bind(_ fd: Int32) -> Bool {
+    static func bind(_ fd: Int32, family: Int32 = AF_INET) -> Bool {
         let index = shared.index
         guard index != 0 else { return false }
         var ifIndex = Int32(bitPattern: index)
-        return setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex,
+        let level = family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP
+        let option = family == AF_INET6 ? IPV6_BOUND_IF : IP_BOUND_IF
+        return setsockopt(fd, level, option, &ifIndex,
                           socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 }
@@ -132,6 +137,27 @@ enum DirectEgress {
     /// 拨号超时（秒）。直连没有代理握手，正常几百毫秒内就绪。
     static let timeout: TimeInterval = 8
 
+    /// 把 IPv6 字面量归一成可拨号的形式。
+    ///
+    /// 链路本地地址（fe80::/10）必须带 scope（%网卡），否则内核不知道从哪个
+    /// 接口发。SOCKS5 的 ATYP=IPv6 只有 16 字节地址、没有 scope 字段，所以
+    /// 直连出口按自己绑定的物理网卡补齐——这是 RFC 4007 要求的语义，也是
+    /// 链路本地直连唯一能工作的方式。
+    static func endpointHost(_ host: String, interface: String) -> String {
+        guard !host.contains("%"), isLinkLocal(host) else { return host }
+        return host + "%" + interface
+    }
+
+    static func isLinkLocal(_ host: String) -> Bool {
+        var addr = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else {
+            return false
+        }
+        return withUnsafeBytes(of: addr) { raw in
+            raw.count == 16 && raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80
+        }
+    }
+
     static func dial(host: String, port: UInt16, queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard let interface = PhysicalPath.shared.interface,
@@ -144,7 +170,8 @@ enum DirectEgress {
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         params.requiredInterface = interface
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        let target = endpointHost(host, interface: interface.name)
+        let conn = NWConnection(host: NWEndpoint.Host(target), port: nwPort, using: params)
 
         let settled = OnceFlag()
         // 回调可能在任意线程，completion 只允许一次；conn 由 NWConnectionStream 持有。
@@ -186,23 +213,41 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var closed = false
 
     init?(host: String, port: UInt16) {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        var addr6 = sockaddr_in6()
+        let v6 = host.withCString { inet_pton(AF_INET6, $0, &addr6.sin6_addr) } == 1
+        let family: Int32 = v6 ? AF_INET6 : AF_INET
+        let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
-        guard PhysicalPath.bind(fd) else {
+        guard PhysicalPath.bind(fd, family: family) else {
             Diag.log("direct", "UDP 出口绑定物理网卡失败 errno=\(errno)")
             Darwin.close(fd)
             return nil
         }
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = port.bigEndian
-        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
-            Darwin.close(fd)
-            return nil
-        }
-        let rc = withUnsafePointer(to: &addr) { p in
-            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let rc: Int32
+        if v6 {
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            // 链路本地地址必须带 scope，否则 connect 会 EINVAL/ENETUNREACH。
+            if DirectEgress.isLinkLocal(host) {
+                addr6.sin6_scope_id = PhysicalPath.shared.index
+            }
+            rc = withUnsafePointer(to: &addr6) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        } else {
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+                Darwin.close(fd)
+                return nil
+            }
+            rc = withUnsafePointer(to: &addr) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
         }
         guard rc == 0 else {
