@@ -24,6 +24,8 @@
 | gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
 | TUIC v5（QUIC TCP，连接复用） | `ne/Proxy/TUICDialer.swift` | 与 sing-box 互通，200MB 8.5 MB/s（sing-box 客户端同路径 7.9） |
 | ZeroTier（MPL Go 引擎 + iplink） | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | Go 桥 ad-hoc 网络拿到地址、Stop 解除读阻塞；NE/App 构建通过；真实网络端到端待验证 |
+| Sudoku（TCP；ascii/entropy/方向表/自定义表；pure + packed 下行） | `ne/Proxy/SDPDialer.swift` | 与 mihomo v1.19.34 服务端 8 组配置互操作，1MB 回显；App 构建通过 |
+| Mieru（TCP；XChaCha20 / PBKDF2 / 分段 / padding） | `ne/Proxy/SDPDialer.swift` | 与 mita v3.39 本机联调，1MB 回显 104 MB/s；ProxyProbe 159 MB/s |
 | ShadowsocksR（origin + plain，aes-128/192/256-cfb） | `ne/Proxy/SSRDialer.swift` | 本地测试服务器 + mihomo 客户端互通，50MB 554 MB/s（回环） |
 | VMess（AEAD 头；auto / aes-128-gcm / chacha20-poly1305 / none） | `VMessDialer.swift` + `VMessCrypto.swift` | 与 sing-box 互通，25.8 MB/s |
 | 事件驱动转发（fd ↔ ProxyStream，含半关闭） | `ne/Proxy/NativeRelay.swift` | 本机下行 ~1.1GB/s、上行 ~1.7GB/s |
@@ -126,9 +128,9 @@
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 | **官方 MIT Go 客户端库**（`tsbridge/hy2.go`） | ✅ TCP 原生（QUIC / Salamander）；UDP 待 engine |
 | 6 | vless + REALITY | **原生 Go（Xray-core MPL-2.0）**，`xtls-rprx-vision` | ✅ 本地 E2E；引擎/菜单已接 |
-| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | 未开始 |
+| 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque 需 HTTP/3 + UDP 数据面 |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
-| 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生（origin+plain+aes-cfb）；其余待做 |
+| 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生；sudoku ✅ TCP；shadowquic 需 QUIC+JLS；openvpn 是 L3 隧道不是代理 |
 | 10 | zerotier | **MPL-2.0 的 Go 引擎**（zerotier-go + iplink） | 桥 + MergedProvider 引擎已接；真实网络/状态 UI 待验证 |
 | 11 | easytier | **MIT 的纯 Swift 内核**（Spotier） | ✅ 引擎已接；真实网络/双机验证待做 |
 | 9 | ssr、sudoku、shadowquic、zerotier、easytier、openvpn | 冷门，最后处理 | 未开始 |
@@ -602,6 +604,62 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   Go 桥都拿到 `HTTP/1.0 200`；v4 的 Swift `TsbridgeSnellNew/Dial` 也 PASS。
 - lite 构建也包含 Snell v4（自写 Go，无 GPL）。
 
+### 4.28.1 Sudoku（原生 Swift，独立实现）
+
+- 范围：TCP + legacy HTTP 伪装头；`table-type` = prefer_ascii / prefer_entropy /
+  up_*_down_*，`custom-table`（xpxvvpvv），`aead-method` =
+  chacha20-poly1305 / aes-128-gcm / none，`padding-min/max`，
+  `enable-pure-downlink` true（纯 Sudoku 下行）与 false（packed 位打包下行）。
+- 关键点：288 个 4x4 数独网格的洗牌必须与 **Go math/rand** 完全一致——
+  Swift 侧实现了 rngSource（607 个 `rngCooked`）、Seed、Uint64、int31n 与
+  Fisher-Yates Shuffle；表、hintSets、EncodeTable 与 mihomo 逐字节一致
+  （对照 Go 生成向量校验 e0/e1/e255/padding/hint）。
+- 线上：KIP 明文 → RecordConn（u16 长度 + epoch/seq 头 + AEAD）→ Sudoku
+  混淆 → TCP。首次方向有随机 epoch/seq，KIP ClientHello/ServerHello 用
+  X25519 + HKDF 派生会话密钥后 rekey。客户端连上后发 `openTCP + SOCKS5 地址`，
+  之后就是目标字节流。
+- 验证：本机 mihomo v1.19.34 的 `ServerHandshake`/`ReadServerSession` 作服务端，
+  8 组配置（entropy/ascii/双向表/自定义表/packed/aes/none/http-mask）各
+ 1MB 回显通过；`ProxyProbe` 走完整 DialerRegistry 拿到 HTTP 200。
+- 不支持而继续走 Go：HTTP 隧道模式（stream/poll/ws/auto）、`multiplex: on`、
+  64 字节拆分私钥（需要 edwards25519 标量乘；客户端通常用 32 字节公钥）。
+
+### 4.28.2 Mieru（原生 Swift，独立实现）
+
+- 范围：`transport: TCP`、`port` / `port-range`、username/password；
+  `multiplexing` 用「每条目标连接一条 session」等价实现，`handshake-mode`
+  对服务端无影响。
+- 线上：XChaCha20-Poly1305（HChaCha20 自写；24 字节 nonce，首次收发带在
+  线上，之后大端 +1），32 字节 metadata + 可选 payload + prefix/suffix
+  padding。密钥 = PBKDF2-SHA256(SHA256(password||0||username),
+  SHA256(BE64(2 分钟时间盐)), 64 次, 32 字节)。
+- TCP 流本身可靠：mihomo 的 ACK/重传只用于 UDP（`inputAck` 对
+  StreamTransport 直接返回），所以客户端只处理 openSessionRequest/Response、
+  dataServerToClient 与 close。SOCKS5 CONNECT 请求作为 open 的 payload
+  搭车（≤1024 字节），服务端用 `PostDialHandshake` 读它。
+- 验证：mita v3.39（本机）用户 u1/p1，1MB 回显 104 MB/s；`ProxyProbe`
+  通过完整 DialerRegistry 拿到 HTTP 200（159 MB/s）。XChaCha/PBKDF2
+  与 Go 向量逐字节一致。
+- 不支持而继续走 Go：`transport: UDP`、low-entropy 混淆。
+
+### 4.28.3 剩余长尾为什么不是「再写一个 dialer」
+
+- **OpenVPN**：mihomo 的 adapter 不是代理拨号器，而是「建立 L3 隧道 + 在
+  隧道里跑一个用户态 IP 栈（gVisor）+ 从隧道里 Dial 目标」。要原生实现，
+  需要 OpenVPN 控制通道（TLS + reliability + tls-auth/tls-crypt + 数据通道
+  密钥协商）以及一个 IP/TCP/UDP 栈，并把路由接进 MergedProvider 的单一
+  utun；这不是 `ProxyDialer` 能承载的形态。当前仍走 mihomo。
+- **ShadowQuic**：应用层协议很简单（QUIC 双向流首字节 command + SOCKS5
+  地址，`0x05` 认证），但传输层必须支持 JLS（定制 TLS ClientHello 扩展）
+  与它指定的 QUIC 版本；`Network.framework` 无法定制 ClientHello。
+  `Vendor/SDPTransport` 已带 ngtcp2 + BoringSSL + nghttp3，但要在 Swift 里
+  接完整的 ngtcp2 状态机、JLS 扩展与 Brutal 拥塞控制，工作量远超一个
+  dialer；当前仍走 mihomo。
+- **MASQUE**：CONNECT-UDP（RFC 9298）/ CONNECT-IP（RFC 9484）需要
+  HTTP/3 + QPACK + capsule，并且要有一条 UDP 数据面把目标 UDP 包送进隧道。
+  本仓库转发层目前是 TCP-only；mihomo 的实现也是 L3/L4 隧道 + 用户态栈。
+  当前仍走 mihomo。
+
 ### 4.29 订阅覆盖快照
 
 对 App 的 provider 配置做了一次类型统计（脱敏）：
@@ -733,7 +791,7 @@ HTTP / HTTPS 代理对端用一个几十行的 Python CONNECT 代理即可（测
    controller/network ID）；补 EasyTier 状态 UI
 2. EasyTier 内核收尾（Spotier 验收清单里未打勾的项）
 3. SSR 的 auth_* / obfs_* 组合（auth_aes128_md5、tls1.2_ticket_auth 等）
-4. 长尾协议：snell / mieru / sudoku / shadowquic / openvpn / masque
+4. 长尾协议：snell / mieru / sudoku 已原生；shadowquic（QUIC+JLS）、openvpn（L3+IP 栈）、masque（HTTP/3+UDP 数据面）仍走 mihomo
 5. HY2 / REALITY 保持 Go 的边界复核（等系统 API 或 uTLS 集成方案）
 6. **删除 mihomo 是最后一步**：必须等上面每一项都原生实现或明确留 Go（此时
    App 才能不依赖 mihomo 提供协议），然后从 `go.mod` 删除并重跑许可审计。
