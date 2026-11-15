@@ -459,9 +459,10 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
   分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
   丢弃计数」的自动化断言。
-- **服务端主动开的流**：只把客户端发起的流（双向 id % 4 == 0、单向
-  id % 4 == 2）暴露给调用方；服务端发起的流数据被忽略（按连接级流控
-  计数）。Hysteria2 认证不需要读服务端 H3 控制流，因此不影响当前接入。
+- **服务端主动开的流**：本栈通过 `onPeerStream` /
+  `takePeerUnidirectionalStream()` 交付（`d72cc33`）；TUIC 与 Hysteria2
+  都不需要读服务端发起的流（Hysteria2 只关心认证请求流的响应），所以
+  两个拨号器没有消费它们。
 - **HTTP/3**：只有 Hysteria2 认证用的最小客户端 H3（HEADERS 帧 +
   QPACK 静态表 + Huffman 解码），不处理服务端 SETTINGS/控制流、不做
   dynamic table、不发 DATA；MASQUE 的完整 H3（CONNECT/CONNECT-UDP、
