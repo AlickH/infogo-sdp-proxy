@@ -5,8 +5,8 @@
 仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
 
 阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
-→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。已完成的
-项目写在「已验证范围」，尚未做的留在文末「未实现 / 已知边界」。
+→ 0-RTT → Key Update → 连接迁移的顺序推进，每项独立验证与提交。前两项已完成，
+其余留在文末「未实现 / 已知边界」。
 
 ## 目录
 
@@ -14,6 +14,7 @@
 ne/Proxy/SwiftQUIC/
   QUICVarint.swift            varint、读写游标、区间集合
   QUICCrypto.swift            HKDF-Expand-Label、Initial 密钥、AEAD、头保护
+  QUICCongestionControl.swift NewReno / Brutal 可插拔拥塞控制 + pacing
   QUICPacket.swift            长/短包头、包号编解码、头保护、AEAD 保护
   QUICFrames.swift            QUIC v1 帧编解码
   QUICTransportParameters.swift  transport parameters 编解码与校验
@@ -101,8 +102,8 @@ transport parameters 校验（客户端侧）：
   `ack_delay_exponent` 与 `max_ack_delay`；
 - 丢包恢复：包阈值 3、时间阈值 9/8 RTT、PTO（指数退避），按 sent packet
   里记录的帧精确重传 CRYPTO/STREAM，控制帧按最新值重发；
-- 拥塞控制：NewReno（初始窗口 12000 字节，慢启动/拥塞避免/减半）；
-  阶段 2 会替换成 Brutal；
+- 拥塞控制：可插拔接口 `QUICCongestionControl`，内置 NewReno 与 Brutal；
+  Brutal 按配置速率做 token bucket pacing，`cwnd = 2 × BDP / ackRate`；
 - 流控：连接级 + 流级收发窗口，接收侧按消费量补发 `MAX_DATA` /
   `MAX_STREAM_DATA`，发送侧受对端窗口限制；
 - 双向流：STREAM 数据按 offset 重组，FIN 半关闭，`RESET_STREAM` /
@@ -156,6 +157,28 @@ datagrams.receive { data, error in ... }
 - 接收端在无等待者时缓存最近 64 条，超出丢弃最旧的；连接关闭时把在途
   `receive` 以错误唤醒。
 
+### 拥塞控制（NewReno / Brutal）
+
+```swift
+var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
+config.congestionControl = .brutal   // 默认 .newReno
+config.brutalTXRate = 20_000_000     // bit/s，客户端发往服务端
+config.brutalRXRate = 100_000_000    // bit/s，服务端发往客户端（对称配置）
+```
+
+- `QUICCongestionControl` 只暴露窗口、pacing 放行时间与 ack/loss/RTT/PTO
+  事件；发送路径不区分算法；
+- NewReno：初始窗口 12000 字节，慢启动/拥塞避免，一次拥塞事件（同一 RTT）
+  只减半一次；PTO 也会减窗；
+- Brutal（Hysteria2 算法）：发送速率固定为 `txRate`，丢包不改变速率与窗口；
+  窗口取 `2 × txRate × smoothedRTT / ackRate`，初始 RTT 未知时用 10240 字节；
+  pacing 是 token bucket（最大突发 `max(4ms × 速率, 10 × MSS)`）；
+  ackRate 用 5 个 1 秒槽位统计 `ack / (ack + loss)`，样本少于 50 个包时
+  视为 1，低于 0.8 时钳到 0.8，实际 pacing 速率 = `txRate / ackRate`；
+- `cc=brutal` 且 `tx` 速率为 0 时连接直接报配置错误；`rx` 速率只用于配置
+  对称性，发送侧不使用；
+- 统计与 qlog 增加 `cc` / `pacing_rate` / `ack_rate`。
+
 ### 与现有 ngtcp2 栈的对应关系
 
 | ngtcp2 / 现有封装 | SwiftQUIC |
@@ -194,7 +217,15 @@ datagrams.receive { data, error in ... }
    - 一条 4 KB 流的回显在途时同时收发 DATAGRAM，流数据仍逐字节一致。
 5. Retry 路径（`RETRY=1`）：服务端返回 Retry，客户端校验完整性标签、
    换 DCID、重建 Initial 密钥后完成握手与同样两条流。
-6. 丢包恢复：
+6. 拥塞控制对比（`./scripts/run-swift-quic-selftest.sh`）：
+   - NewReno 2 MiB 回显约 5.7–7.4 MiB/s（本机回环波动）；
+   - Brutal `tx=20 Mbit/s`（2.38 MiB/s）实测发送速率 2.24–2.28 MiB/s，
+     明显低于 NewReno，证明 pacing 生效且贴近配置速率；
+   - 10% UDP 丢包 + 2ms 延迟下 Brutal 发送速率仍有 2.18–2.52 MiB/s
+     （ackRate 补偿到 0.90），并确认出现丢包/PTO；应用层回显完成时间会
+     被 aioquic 服务端自己的 NewReno 恢复拖慢，因此固定速率以 qlog 的
+     `SENDRATE`（客户端实际发送流数据的速率）为准。
+7. 丢包恢复：
    - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
    - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
      仍逐字节一致。
@@ -241,8 +272,8 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
   没有 0-RTT 密钥/发送路径。
 - **连接迁移**：没有路径验证、没有 CID 轮换、没有 `NEW_CONNECTION_ID`
   切换；`PATH_CHALLENGE` 只做应答。服务端给的新 CID 只记入 qlog。
-- **自定义拥塞控制 / Brutal**：当前是 NewReno，没有 pacing、没有
-  ECN、没有 PMTU 发现。阶段 2 的目标接口会在拥塞控制层替换。
+- **ECN / PMTU 发现**：拥塞控制已可插拔并有 Brutal pacing，但没有 ECN、
+  没有 PMTU 发现，UDP 载荷固定按 1200 字节。
 - **密钥更新（Key Update）**：不处理 Key Phase 变化。
 - **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
   分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
@@ -266,6 +297,5 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
    节点跑 1 KB/64 KB/大流量回归。
 2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
-3. 阶段 2 在 `SwiftQUICConnection` 里把 NewReno 换成可插拔拥塞控制，
-   实现 Brutal 的固定速率发送与 ACK 驱动；再加 0-RTT ticket 缓存和
-   连接迁移（CID + PATH_CHALLENGE）。
+3. 继续阶段 2：0-RTT ticket 缓存、Key Update、连接迁移（CID +
+   PATH_CHALLENGE）。

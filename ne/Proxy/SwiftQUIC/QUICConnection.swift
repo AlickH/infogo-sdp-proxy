@@ -84,6 +84,9 @@ struct QUICStats {
     var datagramsSent = 0
     var datagramsReceived = 0
     var datagramsDropped = 0
+    var congestionControl = ""
+    var pacingRate: Double = 0
+    var ackRate: Double = 1
 }
 
 /// SwiftQUIC 的连接。所有状态都在内部串行队列上；公开方法可从任意线程调用，
@@ -111,6 +114,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         /// 本端接收窗口。
         var initialMaxData: UInt64 = 4 * 1024 * 1024
         var initialMaxStreamData: UInt64 = 1024 * 1024
+        /// 拥塞控制：newreno（默认）/ brutal。
+        var congestionControl: QUICCongestionControlKind = .newReno
+        /// Brutal 发送速率（bit/s，客户端→服务端）。cc=brutal 时必须 > 0。
+        var brutalTXRate: UInt64 = 0
+        /// Brutal 接收速率（bit/s，服务端→客户端）。只用于配置对称性。
+        var brutalRXRate: UInt64 = 0
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -168,11 +177,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var ptoDuration = 0.3
     private var maxAckDelay = 0.025
 
-    // 拥塞控制（NewReno；阶段 2 再换 Brutal）
-    private let maximumSegmentSize = 1200
-    private var congestionWindow = 12000
-    private var slowStartThreshold = Int.max
+    // 拥塞控制（可插拔：NewReno / Brutal）
+    private var congestionControl: QUICCongestionControl = QUICNewRenoCongestionControl()
     private var bytesInFlight = 0
+    private var pendingLossCount = 0
+    private var pendingLossBytes = 0
+    /// 上次发送尝试是否只被 pacing 挡住（用于补一个准确的唤醒定时器）。
+    private var sendBlockedByPacing = false
 
     // CRYPTO 发送/接收
     private var cryptoStreams: [QUICEncryptionLevel: QUICCryptoStream] = [:]
@@ -225,6 +236,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         onQueue {
             guard case .idle = self.state else {
                 completion(.failure(QUICError.connection("连接已启动过")))
+                return
+            }
+            if self.configuration.congestionControl == .brutal,
+               self.configuration.brutalTXRate == 0 {
+                completion(.failure(QUICError.connection(
+                    "cc=brutal 需要非零的 tx 速率（bit/s）")))
                 return
             }
             self.state = .connecting
@@ -375,6 +392,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         destinationConnectionID = originalDestinationConnectionID
         localMaxData = configuration.initialMaxData
         localMaxStreamData = configuration.initialMaxStreamData
+        congestionControl = makeCongestionControl()
         cryptoStreams = Dictionary(uniqueKeysWithValues: QUICEncryptionLevel.allCases.map {
             ($0, QUICCryptoStream())
         })
@@ -389,6 +407,25 @@ final class SwiftQUICConnection: @unchecked Sendable {
         [UInt8](QUICRandomBytes(8))
     }
 
+    private func makeCongestionControl() -> QUICCongestionControl {
+        switch configuration.congestionControl {
+        case .newReno:
+            return QUICNewRenoCongestionControl()
+        case .brutal:
+            // 配置用 bit/s，算法内部用字节/秒。
+            return QUICBrutalCongestionControl(
+                bytesPerSecond: Double(configuration.brutalTXRate) / 8)
+        }
+    }
+
+    private func syncCongestionStats() {
+        stats.bytesInFlight = bytesInFlight
+        stats.congestionWindow = congestionControl.congestionWindow
+        stats.congestionControl = congestionControl.name
+        stats.pacingRate = congestionControl.pacingRate
+        stats.ackRate = congestionControl.ackRate
+    }
+
     private func resetPacketState() {
         nextPacketNumber = [.initial: 0, .handshake: 0, .application: 0]
         largestSentPacketNumber = [:]
@@ -396,6 +433,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                      .application: QUICAckState()]
         sentPackets = [.initial: [:], .handshake: [:], .application: [:]]
         bytesInFlight = 0
+        pendingLossCount = 0
+        pendingLossBytes = 0
     }
 
     private func deriveInitialKeys() {
@@ -671,8 +710,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
             bytesInFlight -= packet.size
             acknowledge(frames: packet.frames)
         }
+        if !ackedPackets.isEmpty {
+            congestionControl.onPacketsAcked(ackedBytes: ackedBytes,
+                                             packets: ackedPackets.count, now: now)
+        }
         if ackedBytes > 0 {
-            growCongestionWindow(ackedBytes: ackedBytes)
             ptoCount = 0
             updatePTO()
         }
@@ -686,17 +728,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
         for (_, packet) in sentPackets[space] ?? [:] where now - packet.time > lossDelay {
             markLost(packet, space: space)
         }
+        flushCongestionLoss(now: now)
         qlog?.event("recovery:metrics_updated", [
             "space": "\(space)",
             "latest_rtt": latestRTT * 1000,
             "smoothed_rtt": smoothedRTT * 1000,
-            "congestion_window": congestionWindow,
+            "congestion_window": congestionControl.congestionWindow,
             "bytes_in_flight": bytesInFlight,
+            "cc": congestionControl.name,
+            "pacing_rate": congestionControl.pacingRate,
+            "ack_rate": congestionControl.ackRate,
         ])
         stats.smoothedRTT = smoothedRTT
         stats.latestRTT = latestRTT
-        stats.congestionWindow = congestionWindow
-        stats.bytesInFlight = bytesInFlight
+        syncCongestionStats()
         scheduleTimer()
     }
 
@@ -752,14 +797,22 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 break
             }
         }
-        slowStartThreshold = max(congestionWindow / 2, 2 * maximumSegmentSize)
-        congestionWindow = max(congestionWindow / 2, 2 * maximumSegmentSize)
-        stats.congestionWindow = congestionWindow
+        pendingLossCount += 1
+        pendingLossBytes += packet.size
         qlog?.event("recovery:packet_lost", [
             "packet_number": packet.number,
             "space": "\(space)",
             "trigger": "loss_detection",
         ])
+    }
+
+    private func flushCongestionLoss(now: Double) {
+        guard pendingLossCount > 0 else { return }
+        let count = pendingLossCount
+        let bytes = pendingLossBytes
+        pendingLossCount = 0
+        pendingLossBytes = 0
+        congestionControl.onPacketsLost(bytes: bytes, packets: count, now: now)
     }
 
     private func lossDetectionDelay() -> Double {
@@ -786,6 +839,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             rttVariance = 0.75 * rttVariance + 0.25 * abs(smoothedRTT - adjusted)
             smoothedRTT = 0.875 * smoothedRTT + 0.125 * adjusted
         }
+        congestionControl.onRTTUpdate(smoothedRTT: smoothedRTT)
         updatePTO()
     }
 
@@ -794,16 +848,6 @@ final class SwiftQUICConnection: @unchecked Sendable {
         ptoDuration = base * pow(2, Double(ptoCount)) + maxAckDelay
         stats.smoothedRTT = smoothedRTT
         stats.latestRTT = latestRTT
-    }
-
-    private func growCongestionWindow(ackedBytes: Int) {
-        if congestionWindow < slowStartThreshold {
-            congestionWindow += ackedBytes
-        } else {
-            congestionWindow += max(1, maximumSegmentSize * ackedBytes / congestionWindow)
-        }
-        congestionWindow = min(congestionWindow, 16 * 1024 * 1024)
-        stats.congestionWindow = congestionWindow
     }
 
     // MARK: - CRYPTO
@@ -893,6 +937,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stats.peerMaxStreamsBidi = peerMaxStreamsBidi
         stats.negotiatedALPN = tls.negotiatedALPN
         stats.cipherSuite = tls.cipherID
+        syncCongestionStats()
         connectedOnce = true
         stats.handshakeDuration = SwiftQUICConnection.now() - startTime
         state = .connected
@@ -1310,49 +1355,64 @@ final class SwiftQUICConnection: @unchecked Sendable {
         guard let write = applicationKeys.write else { return }
         let space = QUICPacketSpace.application
         let destination = serverConnectionID ?? destinationConnectionID
+        let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
         while true {
+            let now = SwiftQUICConnection.now()
             var writer = QUICWriter()
             var sentFrames: [QUICSentFrame] = []
             var ackEliciting = false
             if let ack = ackStates[space]?.frameForSending() {
                 QUICFrame.ack(ack).append(to: &writer)
             }
-            while let frame = takePendingControlFrame() {
-                frame.append(to: &writer)
-                sentFrames.append(.control)
-                ackEliciting = true
-            }
-            let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
-            while let datagram = pendingDatagrams.first {
-                let frameSize = 1 + QUICVarint.length(UInt64(datagram.count))
-                    + datagram.count
-                if writer.count + frameSize > payloadLimit { break }
-                if bytesInFlight > 0,
-                   bytesInFlight + writer.count + frameSize > congestionWindow,
-                   !sentFrames.isEmpty {
-                    break
+            // Brutal 的 pacing 还没到预算时只允许把 ACK 发出去；
+            // 不能提前消费流数据，否则 nextStreamChunk 已推进 offset 却发不出去。
+            let pacingGate = congestionControl.nextSendTime(now: now)
+            let paced = pacingGate > now
+            sendBlockedByPacing = paced
+            let window = congestionControl.congestionWindow
+            if !paced {
+                while let frame = takePendingControlFrame() {
+                    frame.append(to: &writer)
+                    sentFrames.append(.control)
+                    ackEliciting = true
                 }
-                pendingDatagrams.removeFirst()
-                QUICFrame.datagram(datagram).append(to: &writer)
-                sentFrames.append(.datagram(datagram.count))
-                ackEliciting = true
-                stats.datagramsSent += 1
-            }
-            while writer.count < payloadLimit {
-                if bytesInFlight > 0, bytesInFlight + writer.count + 100 > congestionWindow,
-                   !sentFrames.isEmpty {
-                    break
+                while let datagram = pendingDatagrams.first {
+                    let frameSize = 1 + QUICVarint.length(UInt64(datagram.count))
+                        + datagram.count
+                    if writer.count + frameSize > payloadLimit { break }
+                    if bytesInFlight > 0,
+                       bytesInFlight + writer.count + frameSize > window,
+                       !sentFrames.isEmpty {
+                        break
+                    }
+                    pendingDatagrams.removeFirst()
+                    QUICFrame.datagram(datagram).append(to: &writer)
+                    sentFrames.append(.datagram(datagram.count))
+                    ackEliciting = true
+                    stats.datagramsSent += 1
                 }
-                guard let chunk = nextStreamChunk(maxBytes: payloadLimit - writer.count) else {
-                    break
+                while writer.count < payloadLimit {
+                    if bytesInFlight > 0,
+                       bytesInFlight + writer.count + 100 > window,
+                       !sentFrames.isEmpty {
+                        break
+                    }
+                    guard let chunk = nextStreamChunk(
+                        maxBytes: payloadLimit - writer.count) else {
+                        break
+                    }
+                    QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
+                                     fin: chunk.fin, data: chunk.data)
+                        .append(to: &writer)
+                    sentFrames.append(.stream(id: chunk.streamID, offset: chunk.offset,
+                                              length: chunk.data.count, fin: chunk.fin))
+                    ackEliciting = true
                 }
-                QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
-                                 fin: chunk.fin, data: chunk.data).append(to: &writer)
-                sentFrames.append(.stream(id: chunk.streamID, offset: chunk.offset,
-                                          length: chunk.data.count, fin: chunk.fin))
-                ackEliciting = true
             }
-            if writer.count == 0 { break }
+            if writer.count == 0 {
+                if paced { scheduleTimer() }
+                break
+            }
             let number = nextPacketNumber[space] ?? 0
             nextPacketNumber[space] = number + 1
             let bytes = QUICPacketCodec.buildShort(
@@ -1360,8 +1420,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 frames: writer.bytes, keys: write)
             recordAndSend(packet: bytes, space: space, number: number,
                           frames: sentFrames, ackEliciting: ackEliciting)
-            if sentFrames.isEmpty { break }
-            if bytesInFlight >= congestionWindow { break }
+            if sentFrames.isEmpty {
+                // 只有 ACK 的包不携带流数据；如果 pacing 正在限流，必须显式
+                // 安排下一次唤醒，否则剩下的流数据会一直不发。
+                if paced { scheduleTimer() }
+                break
+            }
+            if bytesInFlight >= congestionControl.congestionWindow { break }
         }
     }
 
@@ -1387,6 +1452,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                                frames: [QUICSentFrame], ackEliciting: Bool) {
         sendDatagram(packet)
         stats.packetsSent += 1
+        if space == .application {
+            congestionControl.onPacketSent(bytes: packet.count,
+                                           now: SwiftQUICConnection.now())
+        }
         largestSentPacketNumber[space] = max(largestSentPacketNumber[space] ?? 0, number)
         if ackEliciting {
             sentPackets[space]?[number] = QUICSentPacket(number: number,
@@ -1396,6 +1465,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             bytesInFlight += packet.count
             stats.bytesInFlight = bytesInFlight
             updatePTO()
+            syncCongestionStats()
             scheduleTimer()
         }
         qlog?.event("transport:packet_sent", [
@@ -1417,6 +1487,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         return nil
     }
+
 
     private struct StreamChunk {
         let streamID: UInt64
@@ -1553,6 +1624,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 deadline = min(deadline, packet.time + ptoDuration)
             }
         }
+        let pacingDeadline = congestionControl.nextSendTime(now: now)
+        if pacingDeadline > now {
+            deadline = min(deadline, pacingDeadline)
+        }
+        // pacing 预算可能在两次取时间之间补齐：上次发送只被 pacing 挡住时，
+        // 显式按放行时间（或立即）唤醒，否则会一直睡到 idle 超时。
+        if sendBlockedByPacing {
+            deadline = min(deadline, max(pacingDeadline, now + 0.001))
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
@@ -1596,12 +1676,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         ptoCount += 1
         stats.ptoCount = ptoCount
         updatePTO()
-        slowStartThreshold = max(congestionWindow / 2, 2 * maximumSegmentSize)
-        congestionWindow = max(congestionWindow / 2, 2 * maximumSegmentSize)
         let probes = Array((sentPackets[space] ?? [:]).values)
         for packet in probes {
             markLost(packet, space: space)
         }
+        flushCongestionLoss(now: SwiftQUICConnection.now())
+        congestionControl.onPTO(now: SwiftQUICConnection.now())
         qlog?.event("recovery:loss_timer_expired", [
             "space": "\(space)", "pto_count": ptoCount,
         ])

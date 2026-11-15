@@ -1,6 +1,7 @@
 import Foundation
 
-/// SwiftQUIC 阶段 1 自检：真实 aioquic 服务端上的 1-RTT 握手 + 双向流回显。
+/// SwiftQUIC 自检：真实 aioquic 服务端上的 1-RTT 握手 + 双向流回显 +
+/// DATAGRAM + 拥塞控制吞吐。
 ///
 /// 环境变量：
 ///   QUIC_TEST_HOST   默认 127.0.0.1
@@ -8,6 +9,12 @@ import Foundation
 ///   QUIC_TEST_ALPN   默认 echo
 ///   QUIC_TEST_SNI    默认空（自签证书用 insecure）
 ///   QUIC_QLOG        可选，qlog 输出路径
+///   QUIC_TEST_DATAGRAM=1 跑 DATAGRAM 回显
+///   QUIC_TEST_CC     newreno / brutal（默认 newreno）
+///   QUIC_TEST_TX_RATE / QUIC_TEST_RX_RATE  Brutal 速率（bit/s）
+///   QUIC_TEST_BENCH=1        只跑吞吐基准
+///   QUIC_TEST_BENCH_BYTES    基准字节数，默认 2 MiB
+///   QUIC_TEST_REQUIRE_LOSS=1 基准要求出现丢包（丢包注入下验证固定速率）
 @main
 struct SwiftQUICSelfTest {
     static func main() async {
@@ -34,6 +41,16 @@ struct SwiftQUICSelfTest {
         configuration.idleTimeout = 20
         configuration.handshakeTimeout = 15
         configuration.qlogPath = env["QUIC_QLOG"]
+        if let name = env["QUIC_TEST_CC"],
+           let kind = QUICCongestionControlKind(rawValue: name) {
+            configuration.congestionControl = kind
+        }
+        if let text = env["QUIC_TEST_TX_RATE"], let rate = UInt64(text) {
+            configuration.brutalTXRate = rate
+        }
+        if let text = env["QUIC_TEST_RX_RATE"], let rate = UInt64(text) {
+            configuration.brutalRXRate = rate
+        }
 
         let connection = SwiftQUICConnection(host: host, port: port,
                                         configuration: configuration)
@@ -43,12 +60,20 @@ struct SwiftQUICSelfTest {
             }
             print("PASS QUIC 1-RTT 握手（alpn=\(alpn)）")
 
-            try await runEchoTest(connection: connection, streamIndex: 0,
-                                  byteCount: 1024)
-            try await runEchoTest(connection: connection, streamIndex: 1,
-                                  byteCount: 64 * 1024)
-            if env["QUIC_TEST_DATAGRAM"] == "1" {
-                try await runDatagramTest(connection: connection)
+            if env["QUIC_TEST_BENCH"] == "1" {
+                let bytes = Int(env["QUIC_TEST_BENCH_BYTES"] ?? "") ?? (2 * 1024 * 1024)
+                try await runBenchmark(connection: connection,
+                                       configuration: configuration,
+                                       byteCount: bytes,
+                                       requireLoss: env["QUIC_TEST_REQUIRE_LOSS"] == "1")
+            } else {
+                try await runEchoTest(connection: connection, streamIndex: 0,
+                                      byteCount: 1024)
+                try await runEchoTest(connection: connection, streamIndex: 1,
+                                      byteCount: 64 * 1024)
+                if env["QUIC_TEST_DATAGRAM"] == "1" {
+                    try await runDatagramTest(connection: connection)
+                }
             }
         } catch {
             print("FAIL \(error)")
@@ -65,7 +90,10 @@ struct SwiftQUICSelfTest {
                      stats.smoothedRTT * 1000, stats.congestionWindow,
                      stats.bytesInFlight, stats.negotiatedALPN, stats.cipherSuite) +
               "datagrams_sent=\(stats.datagramsSent) " +
-              "datagrams_received=\(stats.datagramsReceived)")
+              "datagrams_received=\(stats.datagramsReceived) " +
+              String(format: "cc=%@ pacing=%.2fMiB/s ack_rate=%.2f",
+                     stats.congestionControl, stats.pacingRate / 1024 / 1024,
+                     stats.ackRate))
         connection.close()
         print("PASS SwiftQUIC 1-RTT 双向流回显 1KB/64KB")
         exit(0)
@@ -106,6 +134,67 @@ struct SwiftQUICSelfTest {
             }
         }
         print("PASS 流 \(stream.id) 回显 \(byteCount) 字节一致")
+    }
+
+    /// 固定字节数的回显吞吐基准。Brutal 下额外断言吞吐接近配置速率
+    /// （不会因为丢包降速），以及 pacing 真的限制了上限。
+    private static func runBenchmark(connection: SwiftQUICConnection,
+                                     configuration: SwiftQUICConnection.Configuration,
+                                     byteCount: Int,
+                                     requireLoss: Bool) async throws {
+        let stream = connection.openStream()
+        let payload = pattern(count: byteCount, seed: 0x5b)
+        let started = DispatchTime.now().uptimeNanoseconds
+        try await withTimeout(seconds: 120) {
+            try await sendAll(stream, payload)
+            stream.finishSend()
+            var received = Data()
+            while received.count < byteCount {
+                let (chunk, eof, error) = try await receiveSome(
+                    stream, maximumLength: min(64 * 1024, byteCount - received.count))
+                if let error { throw error }
+                if let chunk { received.append(chunk) }
+                if eof { break }
+            }
+            guard received == payload else {
+                throw QUICError.connection(
+                    "基准回显不一致：发送 \(payload.count) 字节，收到 \(received.count) 字节")
+            }
+        }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
+        let stats = connection.statistics()
+        let throughput = Double(byteCount) / max(elapsed, 0.000_001)
+        let target = configuration.congestionControl == .brutal
+            ? Double(configuration.brutalTXRate) / 8 : 0
+        print(String(
+            format: "BENCH cc=%@ bytes=%d seconds=%.3f throughput=%.2fMiB/s "
+                + "target=%.2fMiB/s lost=%d pto=%d srtt=%.1fms cwnd=%d ack_rate=%.2f",
+            stats.congestionControl, byteCount, elapsed,
+            throughput / 1024 / 1024, target / 1024 / 1024,
+            stats.packetsLost, stats.ptoCount, stats.smoothedRTT * 1000,
+            stats.congestionWindow, stats.ackRate))
+        if configuration.congestionControl == .brutal, !requireLoss {
+            guard throughput >= 0.5 * target else {
+                throw QUICError.connection(String(
+                    format: "Brutal 吞吐 %.2fMiB/s 低于固定速率的 50%%",
+                    throughput / 1024 / 1024))
+            }
+            guard throughput <= 2.0 * target else {
+                throw QUICError.connection(String(
+                    format: "Brutal 吞吐 %.2fMiB/s 超过固定速率 2 倍，pacing 未生效",
+                    throughput / 1024 / 1024))
+            }
+        }
+        if requireLoss {
+            // 丢包下应用层吞吐受对端（aioquic NewReno）恢复速度影响，
+            // 固定发送速率由脚本对 qlog 的 SENDRATE 断言验证。
+            guard stats.packetsLost > 0 else {
+                throw QUICError.connection("丢包注入下没有观察到丢包，验证无效")
+            }
+        }
+        print(String(format: "PASS 吞吐 cc=%@ %.2fMiB/s（%d 字节 / %.3f 秒）",
+                     stats.congestionControl, throughput / 1024 / 1024,
+                     byteCount, elapsed))
     }
 
     /// RFC 9221 DATAGRAM：发送/接收、与流数据分离、max_datagram_frame_size。

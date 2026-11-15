@@ -1,9 +1,11 @@
 #!/bin/bash
-# SwiftQUIC 阶段 1 自检：本机 aioquic 回显服务端，真实 QUIC 1-RTT 握手 +
-# 双向流 1KB/64KB 回显。可选 LOSS=1 通过 UDP 丢包代理验证重传。
+# SwiftQUIC 自检：本机 aioquic 回显服务端，真实 QUIC 1-RTT 握手 +
+# 双向流 1KB/64KB + DATAGRAM 回显 + NewReno/Brutal 吞吐对比。
+# 可选 LOSS=1 通过 UDP 丢包代理验证重传与 Brutal 固定速率。
 #
 #   QUIC_PYTHON=/path/to/python3（需装 aioquic，默认 python3）
 #   LOSS=1 DROP=0.05 DELAY=5 ./scripts/run-swift-quic-selftest.sh
+#   BENCH_BYTES=1048576 BRUTAL_TX=50000000 ./scripts/run-swift-quic-selftest.sh
 #
 # 不启动 VPN。
 set -euo pipefail
@@ -55,6 +57,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/ProxyStream.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift \
     ne/Proxy/SwiftQUIC/QUICCrypto.swift \
+    ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \
     ne/Proxy/SwiftQUIC/QUICDatagram.swift \
     ne/Proxy/SwiftQUIC/QUICPacket.swift \
     ne/Proxy/SwiftQUIC/QUICFrames.swift \
@@ -110,10 +113,13 @@ fi
 
 QLOG="$D/qlog.jsonl"
 rm -f "$QLOG"
+# DATAGRAM 不可靠，丢包注入下默认跳过逐字节回显断言。
+DATAGRAM_DEFAULT=1
+if [ "${LOSS:-0}" = "1" ]; then DATAGRAM_DEFAULT=0; fi
 echo "==> 连接 127.0.0.1:$TEST_PORT"
 QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$TEST_PORT" \
 QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
-QUIC_TEST_DATAGRAM="${DATAGRAM:-1}" \
+QUIC_TEST_DATAGRAM="${DATAGRAM:-$DATAGRAM_DEFAULT}" \
 QUIC_QLOG="$QLOG" \
     "$D/probe"
 
@@ -135,5 +141,72 @@ if metrics:
         metrics.get("smoothed_rtt", 0), metrics.get("congestion_window"),
         metrics.get("bytes_in_flight")))
 PY
+fi
+
+# 拥塞控制对比：同一 aioquic 服务端、同一载荷，先 NewReno 再 Brutal。
+# Brutal 默认 20 Mbit/s（2.39 MiB/s）固定速率，明显低于本机回环的
+# NewReno 吞吐，并接近配置速率。
+BENCH_BYTES="${BENCH_BYTES:-2097152}"
+BRUTAL_TX="${BRUTAL_TX:-20000000}"
+# 从 qlog 计算「客户端实际发送流数据的速率」。应用层吞吐在丢包下会被
+# 对端（aioquic NewReno）的恢复速度拖慢，不能用来判断 Brutal 的固定速率。
+analyze_send_rate() {
+    local cc="$1"
+    local target_bps="$2"
+    "$PY" - "$D/qlog-bench-$cc.jsonl" "$cc" "$target_bps" <<'PY'
+import json, sys
+qlog, cc, target_bps = sys.argv[1], sys.argv[2], float(sys.argv[3])
+target = target_bps / 8  # 字节/秒
+first = last = None
+stream_bytes = 0
+for line in open(qlog):
+    event = json.loads(line)
+    if event.get("name") != "transport:packet_sent":
+        continue
+    size = 0
+    for frame in event["data"].get("frames", []):
+        if frame.startswith("stream("):
+            size += int(frame[7:-1].split(",")[2])
+    if size:
+        if first is None:
+            first = event["time"]
+        last = event["time"]
+        stream_bytes += size
+duration = (last - first) / 1000 if first is not None else 0
+rate = stream_bytes / duration if duration > 0 else 0
+print("SENDRATE cc=%s stream_bytes=%d duration=%.3fs rate=%.2fMiB/s target=%.2fMiB/s" % (
+    cc, stream_bytes, duration, rate / 1048576, target / 1048576))
+if cc == "brutal" and target > 0 and duration > 0:
+    if rate < 0.7 * target:
+        raise SystemExit("FAIL Brutal 发送速率 %.2fMiB/s 低于固定速率的 70%%" % (rate / 1048576))
+    if rate > 1.6 * target:
+        raise SystemExit("FAIL Brutal 发送速率 %.2fMiB/s 超过固定速率的 1.6 倍" % (rate / 1048576))
+PY
+}
+run_bench() {
+    local name="$1"
+    local target_bps="$2"
+    shift 2
+    local qlog="$D/qlog-bench-$name.jsonl"
+    rm -f "$qlog"
+    echo "==> 吞吐基准 cc=$name"
+    env "$@" \
+        QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$TEST_PORT" \
+        QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+        QUIC_TEST_BENCH=1 QUIC_TEST_BENCH_BYTES="$BENCH_BYTES" \
+        QUIC_QLOG="$qlog" \
+        "$D/probe"
+    analyze_send_rate "$name" "$target_bps"
+}
+
+if [ "${LOSS:-0}" = "1" ]; then
+    # 丢包注入下只验证 Brutal：发送速率应保持固定，且必须确实出现丢包。
+    BENCH_BYTES="${LOSS_BENCH_BYTES:-1048576}"
+    run_bench brutal "$BRUTAL_TX" \
+        QUIC_TEST_CC=brutal QUIC_TEST_TX_RATE="$BRUTAL_TX" \
+        QUIC_TEST_REQUIRE_LOSS=1
+else
+    run_bench newreno 0 QUIC_TEST_CC=newreno
+    run_bench brutal "$BRUTAL_TX" QUIC_TEST_CC=brutal QUIC_TEST_TX_RATE="$BRUTAL_TX"
 fi
 echo "==> OK"
