@@ -181,6 +181,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var activePath: QUICPath?
     private var previousPath: QUICPath?
     private var pendingMigration: PendingMigration?
+    /// Hysteria v1 端口跳跃：刚被替换掉的 UDP 路径，继续读迟到包。
+    private var staleRebindPath: QUICPath?
+    private var pendingRebind: PendingUDPPathSwitch?
     private var tls: (any QUICHandshakeProvider)?
     private var startCompletion: ((Result<Void, Error>) -> Void)?
     private var startTime: Double = 0
@@ -322,6 +325,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         activePath?.cancel()
         previousPath?.cancel()
         pendingMigration?.path.cancel()
+        pendingRebind?.path.cancel()
+        staleRebindPath?.cancel()
     }
 
     // MARK: - 公开 API
@@ -522,6 +527,56 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
+    /// 换底层 UDP socket 与目标端口，但**不做** QUIC 路径迁移（Hysteria v1
+    /// 端口跳跃）。
+    ///
+    /// v1 官方客户端只换本地 socket 和服务端端口，服务端（apernet/quic-go
+    /// fork）收到新地址后自己 `SetRemoteAddr`；它同时声明了
+    /// `disable_active_migration`，PATH_CHALLENGE 迁移会直接失败。这里保持
+    /// 同一连接、同一 packet number 空间，只把发送切到新 NWConnection，
+    /// 旧路径继续读 `keepPreviousFor` 秒接收服务端认识到新地址之前发往旧
+    /// 端口的包。
+    func switchUDPPath(port overridePort: UInt16? = nil,
+                       keepPreviousFor: Double = 10,
+                       completion: @escaping (Result<Void, Error>) -> Void) {
+        onQueue {
+            guard self.connectedOnce, let active = self.activePath, active.ready else {
+                completion(.failure(QUICError.connection("连接尚未建立")))
+                return
+            }
+            guard self.pendingMigration == nil, self.pendingRebind == nil else {
+                completion(.failure(QUICError.connection("已有路径切换在进行")))
+                return
+            }
+            guard let path = self.makePath(port: overridePort) else {
+                completion(.failure(QUICError.connection("无法创建新的 UDP 路径")))
+                return
+            }
+            let target = overridePort ?? self.port
+            self.pendingRebind = PendingUDPPathSwitch(
+                path: path, port: target, keepPreviousFor: keepPreviousFor,
+                deadline: SwiftQUICConnection.now() + 5, completion: completion)
+            self.qlog?.event("connectivity:udp_path_switch_started", [
+                "port": Int(target),
+            ])
+            self.start(path: path, isInitial: false)
+            self.scheduleTimer()
+        }
+    }
+
+    /// Hysteria v1：控制流协商出服务端可接收速率后，调整 Brutal 的发送
+    /// pacing（bit/s）。非 Brutal 连接上忽略。
+    func updateBrutalTXRate(bitsPerSecond: UInt64) {
+        onQueue {
+            guard let brutal = self.congestionControl as? QUICBrutalCongestionControl else {
+                return
+            }
+            brutal.updateRate(bytesPerSecond: Double(bitsPerSecond) / 8)
+            self.syncCongestionStats()
+            self.sendPending()
+        }
+    }
+
     // MARK: - 队列工具
 
     private func onQueue(_ body: @escaping () -> Void) {
@@ -583,11 +638,18 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 } else if let migration = self.pendingMigration,
                           migration.path === path {
                     self.sendPathChallenge(migration)
+                } else if let rebind = self.pendingRebind, rebind.path === path {
+                    self.completeUDPPathSwitch(rebind)
                 }
             case .failed(let error):
                 self.log("udp failed: \(error)")
                 if isInitial {
                     self.fail(.connection("UDP 失败：\(error)"))
+                } else if let rebind = self.pendingRebind, rebind.path === path {
+                    self.pendingRebind = nil
+                    rebind.path.cancel()
+                    rebind.completion(.failure(
+                        QUICError.connection("新 UDP 路径失败：\(error)")))
                 } else {
                     self.abandonMigration(
                         QUICError.connection("迁移路径 UDP 失败：\(error)"))
@@ -598,6 +660,30 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         path.connection.start(queue: queue)
         receiveLoop(path)
+    }
+
+    private func completeUDPPathSwitch(_ rebind: PendingUDPPathSwitch) {
+        guard pendingRebind?.path === rebind.path else { return }
+        pendingRebind = nil
+        let old = activePath
+        activePath = rebind.path
+        if let old, old !== rebind.path, rebind.keepPreviousFor > 0 {
+            // 只保留上一跳：官方 v1 hop.go 也是在下一次 hop 时关闭 prevConn。
+            staleRebindPath?.cancel()
+            staleRebindPath = old
+            queue.asyncAfter(deadline: .now() + rebind.keepPreviousFor) {
+                [weak self, weak old] in
+                guard let self, let old, old === self.staleRebindPath else { return }
+                old.cancel()
+                self.staleRebindPath = nil
+            }
+        } else if let old, old !== rebind.path {
+            old.cancel()
+        }
+        qlog?.event("connectivity:udp_path_switched", ["port": Int(rebind.port)])
+        rebind.completion(.success(()))
+        sendPending()
+        scheduleTimer()
     }
 
     private func receiveLoop(_ path: QUICPath) {
@@ -2541,6 +2627,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if let migration = pendingMigration {
             deadline = min(deadline, migration.deadline)
         }
+        if let rebind = pendingRebind {
+            deadline = min(deadline, rebind.deadline)
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
@@ -2583,6 +2672,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
                       now >= migration.nextChallengeAt {
                 sendPathChallenge(migration)
             }
+        }
+        if let rebind = pendingRebind, now >= rebind.deadline {
+            pendingRebind = nil
+            rebind.path.cancel()
+            rebind.completion(.failure(QUICError.connection("UDP 路径切换超时")))
         }
         if connectedOnce, handshakeConfirmed,
            configuration.keyUpdateInterval > 0, !keyUpdatePendingAck,
@@ -2728,6 +2822,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             migration.path.cancel()
             migration.completion(.failure(error))
         }
+        if let rebind = pendingRebind {
+            pendingRebind = nil
+            rebind.path.cancel()
+            rebind.completion(.failure(error))
+        }
+        staleRebindPath?.cancel()
+        staleRebindPath = nil
         onStateChange?(.closed)
     }
 
@@ -2813,6 +2914,24 @@ final class PendingMigration {
         self.connectionID = connectionID
         self.connectionIDSequence = connectionIDSequence
         self.previousConnectionIDSequence = previousConnectionIDSequence
+        self.deadline = deadline
+        self.completion = completion
+    }
+}
+
+/// 一次 Hysteria v1 端口跳跃的 UDP 路径切换（不做 QUIC 迁移）。
+final class PendingUDPPathSwitch {
+    let path: QUICPath
+    let port: UInt16
+    let keepPreviousFor: Double
+    let deadline: Double
+    let completion: (Result<Void, Error>) -> Void
+
+    init(path: QUICPath, port: UInt16, keepPreviousFor: Double,
+         deadline: Double, completion: @escaping (Result<Void, Error>) -> Void) {
+        self.path = path
+        self.port = port
+        self.keepPreviousFor = keepPreviousFor
         self.deadline = deadline
         self.completion = completion
     }

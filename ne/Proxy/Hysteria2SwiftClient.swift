@@ -3,7 +3,7 @@ import Network
 
 /// Hysteria2 原生客户端（SwiftQUIC 版）。
 ///
-/// 与 HysteriaQUICC.mm 的 ngtcp2 实现同协议、不同传输栈：
+/// 协议见 apernet/hysteria core/v2；QUIC/TLS 在 SwiftQUIC 上：
 ///
 ///   1. QUIC/TLS1.3（ALPN h3，SNI 独立配置）；
 ///   2. 最小 HTTP/3 认证：控制单向流（SETTINGS）+ `POST https://hysteria/auth`，
@@ -16,7 +16,7 @@ import Network
 ///   5. 发送侧拥塞控制：配置 up 时用 SwiftQUIC 的 Brutal（固定速率），
 ///      down 只通过 Hysteria-CC-RX 告诉服务端下行速率；
 ///   6. salamander/gecko 混淆在包连接层完成（`QUICPacketTransform`，
-///      复用 HysteriaQUICC.mm 里已经验证过的实现），端口跳跃用
+///      复用 HysteriaQUICC.mm 的 HQObfsCodec），端口跳跃用
 ///      `migrateToNewPath(port:)` 换一条到新服务端端口的 QUIC 路径。
 ///
 /// 线程：内部串行队列；对外回调在该队列上执行，拨号器再切回引擎队列。
@@ -152,7 +152,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             config.brutalRXRate = downBps * 8
         }
         if !obfsType.isEmpty {
-            // 复用 HysteriaQUICC.mm 里与官方服务端互通过的分片/混淆实现。
+            // 复用 HysteriaQUICC.mm 的 HQObfsCodec（包连接层）。
             if let codec = HQObfsCodec(type: obfsType, password: obfsPassword,
                                        minPacket: geckoMin, maxPacket: geckoMax) {
                 config.packetTransform = Hysteria2PacketTransform(codec: codec)

@@ -115,6 +115,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     "$D/ProbeStub.swift" \
     ne/Proxy/Hysteria2Dialer.swift ne/Proxy/Hysteria1Dialer.swift \
     ne/Proxy/Hysteria2H3.swift ne/Proxy/Hysteria2SwiftClient.swift \
+    ne/Proxy/Hysteria1SwiftClient.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
     ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
@@ -272,7 +273,6 @@ run_hy2() {
 if [ "${HY_SKIP_HY2:-0}" != "1" ]; then
     run_hy2 "plain" "" "" 0 0 "" 0 0
     run_hy2 "plain-newreno" "" "" 0 0 "" 0 0 "swift" ""
-    run_hy2 "plain-ngtcp2" "" "" 0 0 "" 0 0 "ngtcp2"
     run_hy2 "salamander" "salamander" "sal-selftest" 0 0 "" 0 0
     run_hy2 "gecko" "gecko" "gecko-selftest" 512 1200 "" 0 0
     run_hy2 "gecko-hop" "gecko" "gecko-selftest" 512 1200 "x" 5 12
@@ -292,9 +292,10 @@ if [ ! -x "$HYSTERIA_V1" ]; then
         go build -o "$HYSTERIA_V1" . )
 fi
 
-# run_hy1 <label> <protocol> <obfs 密码> <是否端口跳跃> <hop 秒> <hold 秒>
+# run_hy1 <label> <protocol> <obfs 密码> <是否端口跳跃> <hop 秒> <hold 秒> [fast-open]
 run_hy1() {
     local label="$1" protocol="$2" obfs="$3" hopping="$4" hop="$5" hold="$6"
+    local fastopen="${7:-}"
     local server_port
     server_port=$(free_udp_port)
     local config="$D/hy1-$label.json"
@@ -335,7 +336,7 @@ run_hy1() {
     HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT="$server_port" \
     HY_AUTH=hy1-selftest HY_SNI=localhost HY_INSECURE=1 \
     HY1_UP="100 Mbps" HY1_DOWN="100 Mbps" \
-    HY1_PROTOCOL="$protocol" HY_OBFS="$obfs" \
+    HY1_PROTOCOL="$protocol" HY_OBFS="$obfs" HY1_FAST_OPEN="$fastopen" \
     HY_PORTS="$ports" HY_HOP="$hop" HY_HOLD="$hold" \
         "$D/probe"
 
@@ -351,7 +352,10 @@ run_hy1() {
     sleep 0.2
 }
 
-# XPlus（obfs 密码）与 wechat 头是两套独立的混淆，可以叠加。
+# plain 不配 obfs；XPlus（obfs 密码）与 wechat 头是两套独立的混淆，可以叠加。
+run_hy1 "plain" "udp" "" 0 0 0
+# fast-open：请求写完就返回，首个 receive 再消费 serverResponse。
+run_hy1 "plain-fastopen" "udp" "" 0 0 0 "1"
 run_hy1 "xplus" "udp" "xplus" 0 0 0
 run_hy1 "wechat" "wechat" "" 0 0 0
 run_hy1 "wechat-xplus" "wechat" "wechat-xplus" 0 0 0
@@ -366,4 +370,4 @@ HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT=1 HY_AUTH=hy1-selftest \
 HY1_PROTOCOL=faketcp HY_EXPECT_ERROR="faketcp" \
     "$D/probe"
 
-echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 xplus/wechat/wechat+xplus/hop-xplus/faketcp-error）"
+echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 plain/plain-fastopen/xplus/wechat/wechat+xplus/hop-xplus/faketcp-error）"

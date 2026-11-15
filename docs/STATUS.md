@@ -147,7 +147,7 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | Trojan UDP | 通用 `UDPFlow` + `udpTransport`；Trojan UDP associate；帧自检 16/16；本机 sing-box + UDP echo 端到端 PASS |
 | VLESS REALITY UDP | `XrayUDPDial`（core.Dial Network_UDP）+ `GoXrayUDPTransport`；本机 Xray REALITY+Vision 服务端，DNS 查询 61 字节响应 PASS；订阅 vless 60 节点 TCP+UDP |
 | SS UDP | 经典 AEAD SIP004；本机 sing-box SS（aes-128-gcm）+ UDP echo，Swift `pong:hello-ss-udp` PASS；订阅 ss 2 节点 TCP+UDP（2022 UDP 未接） |
-| HY2 Gecko | 原生 ObjC++：`obfs=gecko` + 可选 min/max；本机 hysteria2 2.14.0 gecko 服务端，TCP 1MB + UDP 回显 PASS |
+| HY2 Gecko | 原生 SwiftQUIC：`obfs=gecko` + 可选 min/max（包连接层 codec）；本机 hysteria2 2.14.0 gecko 服务端，TCP 1MB + UDP 回显 PASS |
 | HY2 端口跳跃 | 原生：`ports` + `hop-interval`（≥5，默认 30），定时换本地 UDP 端口 + ngtcp2 连接迁移；本机 UDP NAT 端口段，跨两次跳跃后同一 QUIC 连接再拨 PASS |
 | SS2022 UDP | SIP022：AES-ECB 头 + BLAKE3 会话子密钥 + AEAD；本机 sing-box SS2022 + UDP echo，`pong:hello-ss2022-udp` PASS（AES 单 PSK） |
 | Snell v1–v5 | **原生 Swift**（`SnellCrypto.swift` + `SnellDialer.swift`）：v1 ChaCha20 / v2–v5 AES-128-GCM、Argon2id 与 Go 向量一致；本机 open-snell（v1/v2/v3）+ opensnell（v4/v5）各跑 64B + 1MB 回显 |
@@ -163,16 +163,16 @@ UI 侧另有：sheet 改为 macOS 默认形态（内容铺满 + 底部系统按�
 | lite Tailscale | lite 从 `no_tailscale,nomihomo` 改为 `nomihomo`：App features 里有 ts，lite 不能砍 Tailscale；仍无 mihomo |
 | 传输库 spike | macOS arm64 静态库：BoringSSL 0.20261105.0、ngtcp2 1.26.0、nghttp3 1.19.0、nghttp2 1.71.0；C/Swift 探针均跑通 |
 | 传输库打包 | `Vendor/SDPTransport.xcframework`（static framework）+ Swift `import SDPTransport`；SDPNE 链接 `-framework SDPTransport` 构建通过 |
-| Hysteria2 | **原生 ObjC++**（`HysteriaQUICC.mm`，ngtcp2 + nghttp3 + BoringSSL）；本机 hysteria 2.14.0：plain/salamander/gecko/gecko+端口跳跃，TCP 小包 + 1MB + UDP，跨跳跃点后同一 QUIC 连接再拨仍通；Brutal 下行经 Hysteria-CC-RX 由服务端发送，上行 BBR v2 |
-| Hysteria v1 | **原生 ObjC++**（同一 QUIC 栈）；本机 app/v1.3.5 服务端验证认证 + TCP 1MB + UDP、XPlus、wechat（无/+obfs）、端口跳跃（8s 一跳，跳后同连接再拨 1MB，服务端可见源端口变化）；faketcp 官方 macOS 构建不存在，配置明确报错；`tsbridge/hy1.go` 已删除 |
+| Hysteria2 | **原生 SwiftQUIC**（`Hysteria2SwiftClient.swift`；obfs 复用 `HysteriaQUICC.mm` 的 HQObfsCodec）；本机 hysteria 2.14.0：plain/salamander/gecko/gecko+端口跳跃，TCP 小包 + 1MB + UDP，跨跳跃点后同一 QUIC 连接再拨仍通；上行 Brutal（SwiftQUIC），下行经 Hysteria-CC-RX 由服务端 Brutal 发送 |
+| Hysteria v1 | **原生 SwiftQUIC**（`Hysteria1SwiftClient.swift`）；本机 app/v1.3.5 服务端验证 plain/XPlus/wechat（无/+obfs）、TCP 1MB + UDP、端口跳跃（8s 一跳，跳后同连接再拨 1MB，服务端可见源端口变化且只有一次 Client connected）；faketcp 官方 macOS 构建不存在，配置明确报错；`HysteriaQUICC.mm` 只剩 obfs codec，`ne/Proxy` 的 ngtcp2 引用清零 |
 | SSH | `ne/Proxy/SSHClient.mm`（libssh2 1.11.1，BSD-3-Clause，静态编译）；本机 OpenSSH sshd 非 root 实例验证私钥认证（含 passphrase）、direct-tcpip 1MB 回显 + 半关闭、host-key pin 正/负向；密码认证代码已接但本机未验证 |
 | MASQUE h2 | Swift HTTP/2 客户端（`HTTP2Client.swift`）的 CONNECT-IP；hyper-h2 自检服务端验证 ALPN h2 / cf-connect-ip / 地址路由 / IP capsule 回显 / MASQUEEngine L3 |
 | 原生类型去 mihomo | `StreamProxyEngine.register` 优先原生，支持的类型不再创建 mihomo 实例；延迟探测走 `DialerRegistry.probe`（5s 超时）；SDPNE/SDP 构建通过 |
 | 原生延迟运行时 | `./scripts/run-native-probe-selftest.sh`：本地 SOCKS5 服务端 + mock 目标，注册 SOCKS5 后 probe 实测约 9.7ms（PASS） |
-| HY2 UDP | 原生 `Hysteria2UDPSession`（QUIC DATAGRAM + udpMessage 分片/重组）；本机 HY2 + UDP echo 实测 `hello-udp` 回显 |
-| HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `UDPFlow`（每 flow 一个原生 `Hysteria2UDPSession`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9 |
+| HY2 UDP | 原生 `Hysteria2SwiftUDPSession`（QUIC DATAGRAM + udpMessage 分片/重组）；本机 HY2 + UDP echo 实测 `hello-udp` 回显 |
+| HY2 engine UDP | `StreamProxyEngine.deliver` 按 5-tuple 建 `UDPFlow`（每 flow 一个原生 `Hysteria2SwiftUDPSession`），响应回注 IPv4/UDP + 校验和，60s 清扫；纯 flow 自检 9/9 |
 | HY2 UDP Swift E2E | `Tools/HysteriaNativeSelfTest.swift`：本机 hysteria2 + UDP echo，原生 transport 回显 PASS |
-| HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ 原生客户端；下行写 `Hysteria-CC-RX`，服务端按 Brutal 发送（本机 100 Mbps 服务端 1MB PASS）；上行 BBR v2 |
+| HY2 带宽 | `up`/`down`（Mbps / 官方单位）→ 原生客户端；下行写 `Hysteria-CC-RX`，服务端按 Brutal 发送（本机 100 Mbps 服务端 1MB PASS）；上行 SwiftQUIC Brutal |
 | EasyTier 引擎 | 纯 Swift 内核（MIT）编入 SDPNE，EasyTierEngine 接入单 utun；SDPNE / SDP 构建通过 |
 | EasyTier 内核自检 | 两个本地 MeshEngine（in-memory transport）：握手/双向会话/IPv4/IPv6 加密包/running_info 共 8 项全过 |
 | EasyTier 真实 UDP | 双向会话/peer/路由/IPv4 包 8/8（UDPTransport 改为 POSIX socket） |
