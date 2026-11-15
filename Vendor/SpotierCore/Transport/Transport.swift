@@ -5,15 +5,13 @@ struct TransportInboundFrame: Equatable {
     var remoteEndpoint: TransportEndpoint
 }
 
-protocol Transport {
+protocol Transport: Sendable {
     var inboundFrames: AsyncStream<TransportInboundFrame> { get }
 
     func start() async throws
     func stop() async
     func send(_ frame: CoreFrame, to endpoint: TransportEndpoint) async throws
 }
-
-protocol RelayBootstrapTransport: Transport {}
 
 enum TransportError: Error, Equatable {
     case listenerUnavailable
@@ -22,4 +20,5 @@ enum TransportError: Error, Equatable {
     case connectionUnavailable
     case sendFailed
     case malformedRelayFrame
+    case connectTimeout
 }

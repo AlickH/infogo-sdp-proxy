@@ -4,16 +4,20 @@ import NetworkExtension
 
 /// 合并模式下的 EasyTier 引擎。
 ///
-/// 内核是 Spotier 的纯 Swift `MeshEngine`（MIT，vendored 在
-/// `Vendor/SpotierCore`）：身份/握手/控制面/UDP 打洞/中继/路由/加密转发都在
-/// 内核里，本类只负责把它接到 SDP 的单 utun：
+/// 内核是 `Vendor/SpotierCore` 的 `MeshEngine`：
+///   - 身份由设备种子派生，peerID 与公钥绑定（可验证，不可冒用）
+///   - 邻居/远端 peer 的会话（X25519 + ChaCha20-Poly1305，握手可被中继转发）
+///   - NAT 类型探测（STUN）+ 打洞（候选交换 / 端口预测 / 退避重试 / 失败退役中继）
+///   - 多跳路由（OSPF 式通告；中继 = 经其它 peer 转发）
+///   - advertised-routes / 子网代理 / 出口节点的使用路径
+///   - MagicDNS（A/AAAA/PTR/SOA，多 zone）
+///
+/// 本类只做两件事：把内核接到 SDP 的单 utun，以及把 `Profile` 的配置
+/// 映射成内核配置。
 ///
 ///   - OS → 内核：dispatcher 先把源地址改写成 EasyTier 的虚拟 IPv4，再
 ///     `receivePacket`
 ///   - 内核 → OS：`outboundPackets` → dispatcher 还原成内核认得的源地址
-///
-/// 路由（proxy CIDR / 虚拟网段）在启动后由 `running_info` 给出；本类会重新
-/// prepare 并触发 networkChange，让 MergedProvider 重建 includedRoutes。
 final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     let name: String
     private let deviceSeed: Data
@@ -30,14 +34,37 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     /// 本节点在 EasyTier 网络里的虚拟 IPv4；dispatcher 用它改写源地址。
     private(set) var virtualIPv4: String?
     var tunnelSourceAddress: String? { virtualIPv4 }
+    /// 透传原始 IP 包，源地址必须由 dispatcher 改写成虚拟地址。
+    var terminatesFlows: Bool { false }
+
+    private var magicDNSEnabled = false
+    var magicDNSZones: [String] {
+        guard magicDNSEnabled else { return [] }
+        let zone = dnsMatchDomain.isEmpty ? MeshEngineConfiguration.defaultMagicDNSZone
+            : dnsMatchDomain
+        return [zone]
+    }
+
+    var magicDNSResolver: String? {
+        magicDNSEnabled ? MeshEngineConfiguration.magicDNSResolver : nil
+    }
 
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
     private var lastConfig: [String: Any] = [:]
+    private var lastKernelConfiguration: MeshEngineConfiguration?
     private var runtimeRoutes: [String] = []
     private var inbound: AsyncStream<Data>.Continuation?
     private var tasks: [Task<Void, Never>] = []
     private var loggedDeliveries = 0
+
+    /// 官方 `default_stun_servers` 里常用的几个。前两个做 NAT 类型的主探测，
+    /// 第三个只用于「额外映射探测」（区分端口步长可预测的对称 NAT）。
+    static let defaultSTUNServers = [
+        "udp://stun.miwifi.com:3478",
+        "udp://stun.nextcloud.com:3478",
+        "udp://stun.l.google.com:19302"
+    ]
 
     init(name: String) {
         self.name = name
@@ -52,28 +79,30 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
 
     func prepare(config: [String: Any]) {
         lastConfig = config
-        virtualIPv4 = Self.hostPart(config["virtualIPv4"] as? String)
-            ?? Self.hostPart(config["virtual-ipv4"] as? String)
-        let configuredRoutes = (config["routes"] as? [String]) ?? []
+        virtualIPv4 = Self.hostPart(Self.string(config, "virtualIPv4", "virtual-ipv4"))
+        magicDNSEnabled = Self.bool(config, "magicDNS", "magic-dns")
+        dnsMatchDomain = Self.string(config, "magicDNSZone", "magic-dns-zone")
+            ?? MeshEngineConfiguration.defaultMagicDNSZone
+        dnsServers = magicDNSEnabled ? [MeshEngineConfiguration.magicDNSResolver] : []
+
         var merged: [String] = []
-        for raw in configuredRoutes + runtimeRoutes {
+        for raw in Self.stringList(config, "routes")
+            + Self.stringList(config, "advertisedRoutes", "advertised-routes")
+            + runtimeRoutes {
             if let cidr = Self.normalizedCIDR(raw), !cidr.contains(":") {
                 merged.append(cidr)
             }
         }
-        if let cidr = Self.normalizedCIDR(config["virtualIPv4"] as? String ?? ""),
+        if let cidr = Self.normalizedCIDR(Self.string(config, "virtualIPv4", "virtual-ipv4") ?? ""),
            !cidr.contains(":") {
             merged.append(cidr)
         }
-        let magicDNS = config["magicDNS"] as? Bool ?? false
-        if magicDNS {
-            merged.append("100.100.100.101/32")
+        if magicDNSEnabled {
+            merged.append("\(MeshEngineConfiguration.magicDNSResolver)/32")
         }
         var seen = Set<String>()
         routes = merged.filter { seen.insert($0).inserted }.sorted()
-        dnsServers = magicDNS ? ["100.100.100.101"] : []
-        dnsMatchDomain = (config["magicDNSZone"] as? String) ?? "et.net"
-        if let value = config["mtu"] as? Int {
+        if let value = Self.int(config, "mtu") {
             mtu = min(max(value, 576), 9000)
         }
     }
@@ -84,6 +113,8 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             completion(EasyTierEngineError.missingConfiguration)
             return
         }
+        lastKernelConfiguration = configuration
+
         let finish = EasyTierCompletion(completion)
         let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
         inbound = continuation
@@ -171,45 +202,58 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         Diag.log("easytier", "\(reason) \(text)")
     }
 
+    /// DNS 接管路径直接问引擎，属于本引擎 zone 的名字就地回答。
+    func resolveMagicDNS(_ dnsQuery: Data) -> Data? {
+        engine.magicDNSAnswer(dnsQuery: dnsQuery)
+    }
+
     // MARK: - 内核配置
 
     private func makeConfiguration(_ config: [String: Any]) -> MeshEngineConfiguration? {
-        let networkName = (config["networkName"] as? String)
-            ?? (config["network-name"] as? String) ?? ""
-        let networkSecret = (config["networkSecret"] as? String)
-            ?? (config["network-secret"] as? String) ?? ""
+        let networkName = Self.string(config, "networkName", "network-name") ?? ""
+        let networkSecret = Self.string(config, "networkSecret", "network-secret") ?? ""
         guard !networkName.isEmpty, !networkSecret.isEmpty else { return nil }
 
-        var virtualIPv4 = (config["virtualIPv4"] as? String) ?? (config["virtual-ipv4"] as? String)
+        var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4")
         if virtualIPv4 == nil {
             virtualIPv4 = Self.defaultVirtualIPv4(seed: networkName + networkSecret,
                                                   deviceSeed: deviceSeed)
         }
-        var listeners = (config["listeners"] as? [String]) ?? []
+        var listeners = Self.stringList(config, "listeners")
         if listeners.isEmpty { listeners = ["udp://0.0.0.0:0"] }
+        for required in listeners where URL(string: required)?.scheme == nil {
+            Diag.log("easytier", "监听地址无效：\(required)")
+            return nil
+        }
 
         return MeshEngineConfiguration(
             networkName: networkName,
             networkSecret: networkSecret,
-            instanceName: (config["instanceName"] as? String) ?? (config["instance-name"] as? String),
+            instanceName: Self.string(config, "instanceName", "instance-name")
+                ?? Self.defaultInstanceName(),
             virtualIPv4: virtualIPv4,
-            virtualIPv6: (config["virtualIPv6"] as? String) ?? (config["virtual-ipv6"] as? String),
-            peers: (config["peers"] as? [String]) ?? [],
+            virtualIPv6: Self.string(config, "virtualIPv6", "virtual-ipv6"),
+            peers: Self.stringList(config, "peers"),
             listeners: listeners,
-            mappedListeners: (config["mappedListeners"] as? [String]) ?? (config["mapped-listeners"] as? [String]) ?? [],
-            advertisedRoutes: (config["advertisedRoutes"] as? [String]) ?? (config["advertised-routes"] as? [String]) ?? [],
-            exitNodes: (config["exitNodes"] as? [String]) ?? (config["exit-nodes"] as? [String]) ?? [],
+            mappedListeners: Self.stringList(config, "mappedListeners", "mapped-listeners"),
+            advertisedRoutes: Self.stringList(config, "advertisedRoutes", "advertised-routes"),
+            exitNodes: Self.stringList(config, "exitNodes", "exit-nodes"),
             enableExitNode: Self.bool(config, "enableExitNode", "enable-exit-node"),
-            mtu: (config["mtu"] as? Int) ?? 1380,
+            mtu: Self.int(config, "mtu") ?? 1380,
             disableP2P: Self.bool(config, "disableP2P", "disable-p2p"),
             p2pOnly: Self.bool(config, "p2pOnly", "p2p-only"),
-            disableUDPHolePunching: Self.bool(config, "disableUDPHolePunching", "disable-udp-hole-punching"),
+            disableUDPHolePunching: Self.bool(config, "disableUDPHolePunching",
+                                              "disable-udp-hole-punching"),
             magicDNS: Self.bool(config, "magicDNS", "magic-dns"),
-            magicDNSZone: (config["magicDNSZone"] as? String) ?? (config["magic-dns-zone"] as? String) ?? "et.net"
+            magicDNSZone: Self.string(config, "magicDNSZone", "magic-dns-zone")
+                ?? MeshEngineConfiguration.defaultMagicDNSZone,
+            stunServers: Self.stringList(config, "stunServers", "stun-servers").isEmpty
+                ? Self.defaultSTUNServers
+                : Self.stringList(config, "stunServers", "stun-servers")
         )
     }
 
-    /// 启动后从 `running_info` 更新虚拟地址与 proxy CIDR。
+    /// 启动后从 `running_info` 更新虚拟地址、路由与 peer 地址。
     private func refreshFromRunningInfo() {
         guard let data = engine.runningInfoData(),
               let snapshot = try? JSONDecoder().decode(RunningInfoSnapshot.self, from: data) else {
@@ -222,6 +266,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             discovered.append("\(address)/\(ipv4.networkLength)")
         }
         for route in snapshot.routes {
+            // 对端虚拟地址要作为 /32 进隧道，MagicDNS 返回的地址才能路由过去
+            // （对端网段和本机不同时尤其重要）。
+            if let ipv4 = route.ipv4Address {
+                discovered.append("\(Self.ipv4String(ipv4.address))/32")
+            }
             for cidr in route.proxyCIDRs where !cidr.contains(":") {
                 if let normalized = Self.normalizedCIDR(cidr) {
                     discovered.append(normalized)
@@ -237,6 +286,40 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private static func packet(from data: Data) -> PacketTunnelPacket {
         let version = (data.first ?? 0) >> 4
         return PacketTunnelPacket(data: data, protocolFamily: version == 6 ? AF_INET6 : AF_INET)
+    }
+
+    private static func string(_ config: [String: Any], _ keys: String...) -> String? {
+        for key in keys {
+            if let value = config[key] as? String, !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func stringList(_ config: [String: Any], _ keys: String...) -> [String] {
+        for key in keys {
+            if let list = config[key] as? [String] {
+                return list.flatMap { splitList($0) }
+            }
+            if let value = config[key] as? String {
+                let split = splitList(value)
+                if !split.isEmpty { return split }
+            }
+        }
+        return []
+    }
+
+    private static func splitList(_ value: String) -> [String] {
+        value.split(whereSeparator: { $0 == "," || $0 == "\n" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func int(_ config: [String: Any], _ key: String) -> Int? {
+        if let value = config[key] as? Int { return value }
+        if let value = config[key] as? String { return Int(value) }
+        return nil
     }
 
     private static func bool(_ config: [String: Any], _ camel: String, _ hyphen: String) -> Bool {
@@ -265,6 +348,15 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             return seed
         }
         return Data((0..<32).map { _ in UInt8.random(in: 0...255) })
+    }
+
+    private static func defaultInstanceName() -> String {
+        let host = Host.current().localizedName ?? ""
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "spotier" }
+        return trimmed
+            .replacingOccurrences(of: " ", with: "-")
+            .lowercased()
     }
 
     private static func hostPart(_ value: String?) -> String? {
@@ -304,7 +396,6 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         }
     }
 }
-
 
 /// Task 的 sending 闭包不能直接捕获非 Sendable 的 completion；用盒子转一手。
 private final class EasyTierCompletion: @unchecked Sendable {

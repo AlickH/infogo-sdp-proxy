@@ -1,169 +1,114 @@
 import Foundation
 
-enum VirtualRouteKind: Equatable {
-    case host
-    case subnetProxy
-}
-
-struct VirtualRoute: Equatable {
-    var destination: String
+/// 一条到 owner peer 的路由。
+///
+/// `nextHopPeerID != ownerPeerID` 就是中继路径：包先发给下一跳，由它转发。
+struct MeshRoute: Equatable {
     var ownerPeerID: PeerID
     var nextHopPeerID: PeerID
     var cost: Int
-    var updatedAt: Date
-    var kind: VirtualRouteKind
-
-    init(
-        destination: String,
-        ownerPeerID: PeerID,
-        nextHopPeerID: PeerID,
-        cost: Int,
-        updatedAt: Date,
-        kind: VirtualRouteKind
-    ) {
-        self.destination = destination
-        self.ownerPeerID = ownerPeerID
-        self.nextHopPeerID = nextHopPeerID
-        self.cost = cost
-        self.updatedAt = updatedAt
-        self.kind = kind
-    }
-}
-
-struct RouteUpdate: Equatable {
-    var peerID: PeerID
-    var ipv4Address: String?
-    var ipv6Address: String?
-    var nextHopPeerID: PeerID
-    var cost: Int
+    /// owner 宣告的虚拟地址（CIDR 原样保留，供 running_info 展示）。
+    var ipv4: String?
+    var ipv6: String?
     var proxyCIDRs: [String]
+    var updatedAt: Date
 
-    init(
-        peerID: PeerID,
-        ipv4Address: String?,
-        ipv6Address: String?,
-        nextHopPeerID: PeerID,
-        cost: Int,
-        proxyCIDRs: [String]
-    ) {
-        self.peerID = peerID
-        self.ipv4Address = ipv4Address
-        self.ipv6Address = ipv6Address
-        self.nextHopPeerID = nextHopPeerID
-        self.cost = cost
-        self.proxyCIDRs = proxyCIDRs
+    var isDirect: Bool { nextHopPeerID == ownerPeerID }
+
+    var hostIPv4: String? { Self.hostPart(ipv4) }
+    var hostIPv6: String? { Self.hostPart(ipv6) }
+
+    static func hostPart(_ cidr: String?) -> String? {
+        guard let cidr, !cidr.isEmpty else { return nil }
+        return cidr.split(separator: "/", maxSplits: 1).first.map(String.init)
     }
 }
 
-extension RouteUpdate {
+/// 路由通告：把自己知道的所有 peer 路由发给邻居。
+///
+/// `cost` 是**发送方到 owner 的距离**；接收方加一。0 表示发送方自己。
+/// 不做增量更新：表规模是 peer 数量级，全量发送比维护增量状态可靠得多。
+struct RouteAdvertisement: Equatable {
+    struct Entry: Equatable {
+        var ownerPeerID: PeerID
+        var cost: Int
+        /// 用于验证 ownerPeerID 与公钥的绑定，并给远端 peer 建立会话。
+        var publicKey: Data
+        var hostname: String
+        var ipv4: String?
+        var ipv6: String?
+        var proxyCIDRs: [String]
+    }
+
+    var entries: [Entry]
+
     func wireData() throws -> Data {
-        var data = Data()
-        try data.appendOptionalString(ipv4Address)
-        try data.appendOptionalString(ipv6Address)
-        guard (0...255).contains(cost), proxyCIDRs.count <= Int(UInt8.max) else {
+        guard entries.count <= Int(UInt16.max) else {
             throw FrameCodecError.malformedPayload
         }
-        data.append(UInt8(cost))
-        data.append(UInt8(proxyCIDRs.count))
-        for cidr in proxyCIDRs {
-            try data.appendString(cidr)
+        var data = Data()
+        data.append(1) // 版本
+        data.appendUInt16(UInt16(entries.count))
+        for entry in entries {
+            data.appendUInt64(entry.ownerPeerID.rawValue)
+            guard (0...255).contains(entry.cost) else {
+                throw FrameCodecError.malformedPayload
+            }
+            data.append(UInt8(entry.cost))
+            data.appendDataField(entry.publicKey)
+            try data.appendString(entry.hostname)
+            try data.appendOptionalString(entry.ipv4)
+            try data.appendOptionalString(entry.ipv6)
+            guard entry.proxyCIDRs.count <= Int(UInt8.max) else {
+                throw FrameCodecError.malformedPayload
+            }
+            data.append(UInt8(entry.proxyCIDRs.count))
+            for cidr in entry.proxyCIDRs {
+                try data.appendString(cidr)
+            }
         }
         return data
     }
 
-    init(wireData: Data, sender: PeerID) throws {
-        var cursor = RouteUpdateCursor(wireData)
-        let ipv4Address = try cursor.readOptionalString()
-        let ipv6Address = try cursor.readOptionalString()
-        let cost = Int(try cursor.readUInt8())
-        let proxyCount = Int(try cursor.readUInt8())
-        var proxyCIDRs: [String] = []
-        for _ in 0..<proxyCount {
-            proxyCIDRs.append(try cursor.readString())
+    init(entries: [Entry]) {
+        self.entries = entries
+    }
+
+    init(wireData: Data) throws {
+        var cursor = DataCursor(wireData)
+        let version = try cursor.readUInt8()
+        guard version == 1 else {
+            throw FrameCodecError.malformedPayload
+        }
+        let count = Int(try cursor.readUInt16())
+        var entries: [Entry] = []
+        entries.reserveCapacity(count)
+        for _ in 0..<count {
+            let owner = PeerID(try cursor.readUInt64())
+            let cost = Int(try cursor.readUInt8())
+            let publicKey = try cursor.readDataField()
+            let hostname = try cursor.readString()
+            let ipv4 = try cursor.readOptionalString()
+            let ipv6 = try cursor.readOptionalString()
+            let cidrCount = Int(try cursor.readUInt8())
+            var cidrs: [String] = []
+            cidrs.reserveCapacity(cidrCount)
+            for _ in 0..<cidrCount {
+                cidrs.append(try cursor.readString())
+            }
+            entries.append(Entry(
+                ownerPeerID: owner,
+                cost: cost,
+                publicKey: publicKey,
+                hostname: hostname,
+                ipv4: ipv4,
+                ipv6: ipv6,
+                proxyCIDRs: cidrs
+            ))
         }
         guard cursor.isAtEnd else {
             throw FrameCodecError.malformedPayload
         }
-
-        self.init(
-            peerID: sender,
-            ipv4Address: ipv4Address,
-            ipv6Address: ipv6Address,
-            nextHopPeerID: sender,
-            cost: cost,
-            proxyCIDRs: proxyCIDRs
-        )
-    }
-}
-
-private extension Data {
-    mutating func appendString(_ value: String) throws {
-        let bytes = Data(value.utf8)
-        guard bytes.count <= Int(UInt16.max) else {
-            throw FrameCodecError.malformedPayload
-        }
-        append(UInt8((bytes.count >> 8) & 0xFF))
-        append(UInt8(bytes.count & 0xFF))
-        append(bytes)
-    }
-
-    mutating func appendOptionalString(_ value: String?) throws {
-        guard let value else {
-            append(0)
-            return
-        }
-        append(1)
-        try appendString(value)
-    }
-}
-
-private struct RouteUpdateCursor {
-    private let data: Data
-    private var offset = 0
-
-    init(_ data: Data) {
-        self.data = data
-    }
-
-    var isAtEnd: Bool {
-        offset == data.count
-    }
-
-    mutating func readUInt8() throws -> UInt8 {
-        guard offset + 1 <= data.count else {
-            throw FrameCodecError.truncatedFrame
-        }
-        defer { offset += 1 }
-        return data[offset]
-    }
-
-    mutating func readString() throws -> String {
-        let length = Int(try readUInt16())
-        guard offset + length <= data.count else {
-            throw FrameCodecError.truncatedFrame
-        }
-        let bytes = data.subdata(in: offset..<(offset + length))
-        offset += length
-        guard let value = String(data: bytes, encoding: .utf8) else {
-            throw FrameCodecError.malformedPayload
-        }
-        return value
-    }
-
-    mutating func readOptionalString() throws -> String? {
-        switch try readUInt8() {
-        case 0:
-            return nil
-        case 1:
-            return try readString()
-        default:
-            throw FrameCodecError.malformedPayload
-        }
-    }
-
-    private mutating func readUInt16() throws -> UInt16 {
-        let high = UInt16(try readUInt8())
-        let low = UInt16(try readUInt8())
-        return (high << 8) | low
+        self.entries = entries
     }
 }

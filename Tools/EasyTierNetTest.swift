@@ -76,6 +76,9 @@ struct EasyTierNetTest {
         if listenPort != 0 {
             listeners = ["udp://127.0.0.1:\(listenPort)"]
         }
+        if let tcpPort = options.int("tcp-listen") {
+            listeners.append("tcp://127.0.0.1:\(tcpPort)")
+        }
         var exitNodes: [String] = []
         if let value = options.value("exit-nodes") {
             exitNodes = value.split(separator: ",").map(String.init)
@@ -130,12 +133,7 @@ struct EasyTierNetTest {
             print("[\(name)] start failed: \(error)")
             exit(1)
         }
-        if let dnsHarness {
-            dnsHarness.start { query in
-                let response = engine.magicDNSAnswer(dnsQuery: query)
-                return response
-            }
-        }
+        dnsHarness?.start(engine: engine)
         print("[\(name)] running ip=\(configuration.virtualIPv4 ?? "?") listen=\(listenPort) zone=\(zone)")
 
         if options.flag("probe") {
@@ -278,38 +276,43 @@ actor Recorder {
 
 /// 把真实 DNS socket 上的查询包装成发往 100.100.100.101:53 的 IP 包喂给内核，
 /// 再把内核产出的响应拆出来发回查询方。这样 `dig` 走的是内核真正的
-/// MagicDNS 处理路径（IP/UDP 头、校验和、zone 判断全部覆盖）。
+/// MagicDNS 处理路径（IP/UDP 头、校验和、resolver 地址判断全部覆盖）。
 final class DNSHarness: @unchecked Sendable {
     private let port: UInt16
     private let sourceAddress: String
     private let harnessPort: UInt16 = 40000
     private var socket: UDPSocket?
-    private var resolver: ((Data) -> Data?)?
     private let lock = NSLock()
     private var pending: [UInt16: TransportEndpoint] = [:]
 
     init(port: UInt16, sourceAddress: String) {
         self.port = port
-        let host = sourceAddress.split(separator: "/").first.map(String.init) ?? "10.20.0.2"
-        self.sourceAddress = host
+        self.sourceAddress = sourceAddress.split(separator: "/").first.map(String.init)
+            ?? "10.20.0.2"
     }
 
-    func start(resolver: @escaping (Data) -> Data?) {
-        self.resolver = resolver
+    func start(engine: MeshEngine) {
         guard let socket = try? UDPSocket(port: port, host: "127.0.0.1") else {
             print("[dns] cannot bind \(port)")
             return
         }
         self.socket = socket
         socket.addHandler { [weak self] datagram in
-            guard let self else { return }
-            let query = datagram.data
-            guard query.count >= 12 else { return }
-            let id = query.readUInt16(at: 0)
+            guard let self, datagram.data.count >= 12 else { return }
+            let id = datagram.data.readUInt16(at: 0)
             self.lock.lock()
             self.pending[id] = datagram.source
             self.lock.unlock()
-            _ = self.resolver?(query)
+            let packet = EasyTierNetTest.ipv4UDP(
+                source: self.sourceAddress,
+                destination: "100.100.100.101",
+                sourcePort: self.harnessPort,
+                destinationPort: 53,
+                payload: datagram.data
+            )
+            Task {
+                await engine.receivePacket(PacketTunnelPacket(data: packet, protocolFamily: AF_INET))
+            }
         }
     }
 
@@ -321,6 +324,7 @@ final class DNSHarness: @unchecked Sendable {
         let sourcePort = packet.readUInt16(at: headerLength)
         let destinationPort = packet.readUInt16(at: headerLength + 2)
         guard sourcePort == 53, destinationPort == harnessPort,
+              packet.ipv4String(at: 12) == "100.100.100.101",
               packet.ipv4String(at: 16) == sourceAddress else {
             return false
         }

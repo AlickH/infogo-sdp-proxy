@@ -272,8 +272,20 @@ final class PacketDispatcher {
         // 默认**不接管**：接管 DNS 需要整套数据面正确（假 IP 反查、
         // 地址还原、各引擎转发、回程 NAT），任何一环出错都会整机断网。
         // 该能力由一个显式开关控制，默认关闭，确认链路无误后再打开。
+        // 没有全局接管时，至少把引擎自己的 MagicDNS zone 交给引擎解析：
+        // 只影响 zone 内的名字，其余查询保持系统 DNS——这是「按域接管」，
+        // 出错面远小于全局接管。
+        let magicZones = list.flatMap(\.magicDNSZones).filter { !$0.isEmpty }
+        let magicResolver = list.compactMap(\.magicDNSResolver).first
         if !Self.takeoverDNS {
-            Diag.log("dns", "DNS 接管未启用，使用引擎自带的 DNS 设置")
+            if let magicResolver, !magicZones.isEmpty {
+                let d = NEDNSSettings(servers: [magicResolver])
+                d.matchDomains = magicZones
+                settings.dnsSettings = d
+                Diag.log("dns", "MagicDNS 按域接管 \(magicZones.joined(separator: ",")) → \(magicResolver)")
+            } else {
+                Diag.log("dns", "DNS 接管未启用，使用引擎自带的 DNS 设置")
+            }
         } else if dnsUpstreams.isEmpty {
             Diag.log("dns", "无上游 DNS，保持系统 DNS 不变（不接管）")
         } else {
@@ -320,6 +332,9 @@ final class PacketDispatcher {
                 Diag.log("dns", "熔断触发：\(reason)")
                 self.breakDNS(reason: reason)
             }
+            proxy.magicAnswer = { [weak self] query in
+                self?.answerMagicDNS(query)
+            }
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -346,6 +361,18 @@ final class PacketDispatcher {
 
     func stopDNS() {
         dnsProxy = nil
+    }
+
+    /// 问所有引擎的 MagicDNS：谁认领这个 zone 谁回答。
+    private func answerMagicDNS(_ query: Data) -> Data? {
+        let list = lock.withLock { engines }
+        for engine in list {
+            guard !engine.magicDNSZones.isEmpty else { continue }
+            if let answer = engine.resolveMagicDNS(query) {
+                return answer
+            }
+        }
+        return nil
     }
 
     /// 让每个支持探测的引擎测一次延迟。

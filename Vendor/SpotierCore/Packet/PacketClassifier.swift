@@ -57,22 +57,3 @@ enum PacketClassifier {
         )
     }
 }
-
-private extension Data {
-    func readUInt16(at offset: Int) -> UInt16 {
-        (UInt16(self[offset]) << 8) | UInt16(self[offset + 1])
-    }
-
-    func ipv4String(at offset: Int) -> String {
-        "\(self[offset]).\(self[offset + 1]).\(self[offset + 2]).\(self[offset + 3])"
-    }
-
-    func ipv6String(at offset: Int) -> String {
-        var groups: [String] = []
-        for index in stride(from: offset, to: offset + 16, by: 2) {
-            let value = (UInt16(self[index]) << 8) | UInt16(self[index + 1])
-            groups.append(String(value, radix: 16))
-        }
-        return groups.joined(separator: ":")
-    }
-}

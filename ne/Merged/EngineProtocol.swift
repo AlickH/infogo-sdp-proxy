@@ -221,6 +221,17 @@ protocol TunnelEngine: AnyObject {
     /// 默认空实现；只有 WG 这种「发出去了但收不到」的引擎需要。
     func logStatus(_ reason: String)
 
+    /// 引擎自己负责解析的 DNS zone（MagicDNS）。
+    /// 默认空：不参与 DNS 接管的按域分流。
+    var magicDNSZones: [String] { get }
+
+    /// 本引擎 MagicDNS 的解析地址（系统 DNS 指向它，查询随隧道进内核处理）。
+    var magicDNSResolver: String? { get }
+
+    /// 直接用 DNS 查询报文问引擎：属于它 zone 的名字返回响应报文，
+    /// 否则返回 nil（调用方继续走上游 DNS）。
+    func resolveMagicDNS(_ dnsQuery: Data) -> Data?
+
     /// 引擎在运行中发现地址 / 路由变化时调用。
     ///
     /// 目前只有 Tailscale 需要：`start()` 时控制面还没下发地址，只能用占位
@@ -230,6 +241,9 @@ protocol TunnelEngine: AnyObject {
 }
 
 extension TunnelEngine {
+    var magicDNSZones: [String] { [] }
+    var magicDNSResolver: String? { nil }
+    func resolveMagicDNS(_ dnsQuery: Data) -> Data? { nil }
     func health() -> Bool? { nil }
     func probeLatency(completion: @escaping (Double?) -> Void) { completion(nil) }
     func freshness() -> Double? { nil }

@@ -1,23 +1,41 @@
 import Foundation
 
+/// 启动一个 mesh 节点需要的全部参数。
+///
+/// 字段与官方 EasyTier 的客户端配置一一对应（`Profile.Proxy.schema` 的
+/// easytier 字段经 `EasyTierEngine` 映射到这里）。
 struct MeshEngineConfiguration: Equatable {
+    /// MagicDNS 的固定解析地址（与官方一致），查询发到这里由内核接住。
+    static let magicDNSResolver = "100.100.100.101"
+    /// DNS 接管时用于匹配本 zone 的默认域名。
+    static let defaultMagicDNSZone = "et.net"
+
     var networkName: String
     var networkSecret: String
     var instanceName: String?
     var virtualIPv4: String?
     var virtualIPv6: String?
+    /// 启动时主动握手的 peer（`udp://host:port` / `tcp://host:port`）。
     var peers: [String]
+    /// UDP 监听（`udp://0.0.0.0:11010`）；空表示不监听。
     var listeners: [String]
+    /// NAT 后对外可达的地址（端口映射/公网地址），优先作为打洞候选。
     var mappedListeners: [String]
+    /// 本机宣告给其他 peer 的网段（advertised-routes）。
     var advertisedRoutes: [String]
+    /// 出口节点地址（虚拟 IP）。
     var exitNodes: [String]
+    /// 是否允许别的 peer 把本机当出口节点。
     var enableExitNode: Bool
     var mtu: Int
     var disableP2P: Bool
+    /// 只走 P2P，不使用出口节点。
     var p2pOnly: Bool
     var disableUDPHolePunching: Bool
     var magicDNS: Bool
     var magicDNSZone: String
+    /// NAT 探测用的 STUN 服务器（`udp://host:port`）。空 = 不探测。
+    var stunServers: [String]
 
     init(
         networkName: String,
@@ -36,7 +54,8 @@ struct MeshEngineConfiguration: Equatable {
         p2pOnly: Bool = false,
         disableUDPHolePunching: Bool = false,
         magicDNS: Bool = false,
-        magicDNSZone: String = "et.net"
+        magicDNSZone: String = "et.net",
+        stunServers: [String] = []
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -55,15 +74,20 @@ struct MeshEngineConfiguration: Equatable {
         self.disableUDPHolePunching = disableUDPHolePunching
         self.magicDNS = magicDNS
         self.magicDNSZone = magicDNSZone
+        self.stunServers = stunServers
     }
 
     func validate() throws {
         guard !networkName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MeshEngineConfigurationError.emptyNetworkName
         }
-
         guard (576...9000).contains(mtu) else {
             throw MeshEngineConfigurationError.invalidMTU(mtu)
+        }
+        if !advertisedRoutes.isEmpty {
+            for cidr in advertisedRoutes where MeshRouteTable.prefixLength(cidr) == nil {
+                throw MeshEngineConfigurationError.invalidAdvertisedRoute(cidr)
+            }
         }
     }
 }
@@ -71,4 +95,5 @@ struct MeshEngineConfiguration: Equatable {
 enum MeshEngineConfigurationError: Error, Equatable {
     case emptyNetworkName
     case invalidMTU(Int)
+    case invalidAdvertisedRoute(String)
 }

@@ -7,6 +7,7 @@ enum FrameCodecError: Error, Equatable {
     case truncatedFrame
     case invalidPayloadLength
     case malformedPayload
+    case payloadTooLarge
 }
 
 enum FrameCodec {
@@ -17,13 +18,18 @@ enum FrameCodec {
         case routeUpdate = 4
         case peerPing = 5
         case peerPong = 6
-        case relayRequest = 7
-        case relayResponse = 8
-        case endpointCandidate = 9
+        case punch = 7
+        case punchCandidates = 8
     }
+
+    /// 单帧上限：一条 UDP datagram 必须放得下，不然 UDP 传输会直接失败。
+    static let maximumFrameLength = 60 * 1024
 
     static func encode(_ frame: CoreFrame) throws -> Data {
         let payload = try encodePayload(frame.payload)
+        guard CoreFrame.headerLength + payload.count <= maximumFrameLength else {
+            throw FrameCodecError.payloadTooLarge
+        }
         var data = Data()
         data.reserveCapacity(CoreFrame.headerLength + payload.count)
 
@@ -106,6 +112,8 @@ enum FrameCodec {
             try data.appendOptionalString(hello.virtualIPv6)
             data.appendDataField(hello.publicKey)
             try data.appendString(hello.version)
+            data.appendUInt16(hello.flags)
+            data.append(hello.natType)
         case .sessionOffer(let payload):
             data.append(ControlType.sessionOffer.rawValue)
             data.appendDataField(payload)
@@ -115,19 +123,18 @@ enum FrameCodec {
         case .routeUpdate(let payload):
             data.append(ControlType.routeUpdate.rawValue)
             data.appendDataField(payload)
-        case .peerPing:
+        case .peerPing(let nonce):
             data.append(ControlType.peerPing.rawValue)
-        case .peerPong:
+            data.appendUInt64(nonce)
+        case .peerPong(let nonce):
             data.append(ControlType.peerPong.rawValue)
-        case .relayRequest(let peerID):
-            data.append(ControlType.relayRequest.rawValue)
-            data.appendUInt64(peerID.rawValue)
-        case .relayResponse(let accepted):
-            data.append(ControlType.relayResponse.rawValue)
-            data.append(accepted ? 1 : 0)
-        case .endpointCandidate(let endpoint):
-            data.append(ControlType.endpointCandidate.rawValue)
-            try data.appendString(endpoint)
+            data.appendUInt64(nonce)
+        case .punch(let payload):
+            data.append(ControlType.punch.rawValue)
+            data.appendDataField(payload)
+        case .punchCandidates(let payload):
+            data.append(ControlType.punchCandidates.rawValue)
+            data.appendDataField(payload)
         }
 
         return data
@@ -148,7 +155,9 @@ enum FrameCodec {
                 virtualIPv4: try cursor.readOptionalString(),
                 virtualIPv6: try cursor.readOptionalString(),
                 publicKey: try cursor.readDataField(),
-                version: try cursor.readString()
+                version: try cursor.readString(),
+                flags: try cursor.readUInt16(),
+                natType: try cursor.readUInt8()
             ))
         case .sessionOffer:
             message = .sessionOffer(try cursor.readDataField())
@@ -157,15 +166,13 @@ enum FrameCodec {
         case .routeUpdate:
             message = .routeUpdate(try cursor.readDataField())
         case .peerPing:
-            message = .peerPing
+            message = .peerPing(try cursor.readUInt64())
         case .peerPong:
-            message = .peerPong
-        case .relayRequest:
-            message = .relayRequest(PeerID(try cursor.readUInt64()))
-        case .relayResponse:
-            message = .relayResponse(try cursor.readBool())
-        case .endpointCandidate:
-            message = .endpointCandidate(try cursor.readString())
+            message = .peerPong(try cursor.readUInt64())
+        case .punch:
+            message = .punch(try cursor.readDataField())
+        case .punchCandidates:
+            message = .punchCandidates(try cursor.readDataField())
         }
 
         guard cursor.isAtEnd else {
@@ -176,7 +183,7 @@ enum FrameCodec {
     }
 }
 
-private struct DataCursor {
+struct DataCursor {
     private let data: Data
     private var offset = 0
 
@@ -256,53 +263,5 @@ private struct DataCursor {
 
     private mutating func readBytes(count: Int) throws -> [UInt8] {
         Array(try readData(count: count))
-    }
-}
-
-private extension Data {
-    mutating func appendUInt16(_ value: UInt16) {
-        append(UInt8((value >> 8) & 0xFF))
-        append(UInt8(value & 0xFF))
-    }
-
-    mutating func appendUInt32(_ value: UInt32) {
-        append(UInt8((value >> 24) & 0xFF))
-        append(UInt8((value >> 16) & 0xFF))
-        append(UInt8((value >> 8) & 0xFF))
-        append(UInt8(value & 0xFF))
-    }
-
-    mutating func appendUInt64(_ value: UInt64) {
-        append(UInt8((value >> 56) & 0xFF))
-        append(UInt8((value >> 48) & 0xFF))
-        append(UInt8((value >> 40) & 0xFF))
-        append(UInt8((value >> 32) & 0xFF))
-        append(UInt8((value >> 24) & 0xFF))
-        append(UInt8((value >> 16) & 0xFF))
-        append(UInt8((value >> 8) & 0xFF))
-        append(UInt8(value & 0xFF))
-    }
-
-    mutating func appendString(_ value: String) throws {
-        let bytes = Data(value.utf8)
-        guard bytes.count <= Int(UInt16.max) else {
-            throw FrameCodecError.malformedPayload
-        }
-        appendUInt16(UInt16(bytes.count))
-        append(bytes)
-    }
-
-    mutating func appendOptionalString(_ value: String?) throws {
-        guard let value else {
-            append(0)
-            return
-        }
-        append(1)
-        try appendString(value)
-    }
-
-    mutating func appendDataField(_ value: Data) {
-        appendUInt32(UInt32(value.count))
-        append(value)
     }
 }

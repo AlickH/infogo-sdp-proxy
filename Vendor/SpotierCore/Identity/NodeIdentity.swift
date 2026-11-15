@@ -2,6 +2,11 @@ import CryptoKit
 import Foundation
 import Security
 
+/// 节点身份。
+///
+/// `peerID` **由公钥派生**（而不是由设备种子直接派生）：拿到一个 peer 的公钥
+/// 就能验证它自称的 peerID。没有这个约束，任何知道网络密钥的人都能冒用别人
+/// 的 peerID——中继转发、跨节点会话建立都会因此失去可信边界。
 struct NodeIdentity: Equatable {
     var peerID: PeerID
     var hostname: String
@@ -21,18 +26,32 @@ struct NodeIdentity: Equatable {
             throw NodeIdentityError.emptyDeviceSeed
         }
 
-        let privateKeySeed = SHA256.hash(data: network.bindingMaterial + deviceSeed + Data("identity-key".utf8))
-        let privateKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(privateKeySeed))
-        let peerIDMaterial = SHA256.hash(data: network.bindingMaterial + deviceSeed + Data("peer-id".utf8))
+        let privateKeySeed = SHA256.hash(
+            data: network.bindingMaterial + deviceSeed + Data("identity-key".utf8)
+        )
+        let privateKey = try Curve25519.KeyAgreement.PrivateKey(
+            rawRepresentation: Data(privateKeySeed)
+        )
+        let publicKey = privateKey.publicKey.rawRepresentation
 
         return NodeIdentity(
-            peerID: PeerID(bytes: Data(peerIDMaterial)),
+            peerID: peerID(forPublicKey: publicKey, network: network),
             hostname: hostname,
             virtualIPv4: virtualIPv4,
             virtualIPv6: virtualIPv6,
-            publicKey: privateKey.publicKey.rawRepresentation,
+            publicKey: publicKey,
             privateKey: privateKey.rawRepresentation
         )
+    }
+
+    /// peerID = SHA256(network binding || public key) 的前 8 字节。
+    static func peerID(forPublicKey publicKey: Data, network: NetworkSecret) -> PeerID {
+        let digest = SHA256.hash(
+            data: Data("spotier.v2.peer-id".utf8)
+                + network.bindingMaterial
+                + publicKey
+        )
+        return PeerID(bytes: Data(digest))
     }
 }
 

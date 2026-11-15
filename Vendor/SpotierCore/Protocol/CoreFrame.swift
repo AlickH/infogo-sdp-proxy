@@ -11,8 +11,9 @@ enum CoreFramePayload: Equatable {
 }
 
 struct CoreFrame: Equatable {
-    static let protocolVersion: UInt8 = 1
+    static let protocolVersion: UInt8 = 2
     static let headerLength = 32
+    /// 数据包由出口节点代发（对端必须开启 enable-exit-node）。
     static let exitNodeFlag: UInt16 = 1 << 0
 
     var type: CoreFrameType

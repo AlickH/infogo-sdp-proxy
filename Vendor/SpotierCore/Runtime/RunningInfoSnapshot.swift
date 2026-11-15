@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+/// `running_info` 快照。
+///
+/// 字段名与官方 EasyTier 的 `RunningInfo` JSON 保持一致（`dev_name` /
+/// `my_node_info` / `routes` / `peers` …），App 侧与 UI 直接消费这份结构。
 struct RunningInfoSnapshot: Codable, Equatable {
     var devName: String
     var myNodeInfo: NodeInfo?
@@ -24,25 +28,39 @@ struct RunningInfoSnapshot: Codable, Equatable {
         configuration: MeshEngineConfiguration?,
         peerStore: PeerStore,
         routeTable: MeshRouteTable,
+        natResult: NATDetectionResult?,
         events: [MeshEngineEvent],
         running: Bool,
         errorMessage: String?,
-        peerTrafficStats: [PeerID: PeerConnectionStats] = [:]
+        peerTrafficStats: [PeerID: PeerConnectionStats] = [:],
+        sessions: [PeerID: PeerSession] = [:]
     ) -> RunningInfoSnapshot {
-        let routeRows = makeRouteRows(peerStore: peerStore, routeTable: routeTable)
-
-        let peerRows = peerStore.peers.map {
+        let routeRows = routeTable.routes.map { route in
+            makeRoute(
+                route,
+                peer: peerStore.peer(id: route.ownerPeerID),
+                stats: peerTrafficStats[route.ownerPeerID],
+                sessions: sessions
+            )
+        }
+        let peerRows = peerStore.peers.map { peer in
             makePeerInfo(
-                peer: $0,
-                localIdentity: localIdentity,
+                peer: peer,
                 configuration: configuration,
-                stats: peerTrafficStats[$0.id] ?? PeerConnectionStats()
+                stats: peerTrafficStats[peer.id] ?? PeerConnectionStats(),
+                session: sessions[peer.id]
             )
         }
 
         return RunningInfoSnapshot(
             devName: localIdentity?.hostname ?? "",
-            myNodeInfo: localIdentity.map { NodeInfo(identity: $0, configuration: configuration) },
+            myNodeInfo: localIdentity.map { identity in
+                NodeInfo(
+                    identity: identity,
+                    configuration: configuration,
+                    natResult: natResult
+                )
+            },
             events: events.map(\.runningInfoText),
             routes: routeRows,
             peers: peerRows,
@@ -61,124 +79,88 @@ struct RunningInfoSnapshot: Codable, Equatable {
         try JSONEncoder().encode(self)
     }
 
-    private static func makeRouteRows(peerStore: PeerStore, routeTable: MeshRouteTable) -> [Route] {
-        var rows: [Route] = []
-
-        for route in routeTable.routes {
-            let peerID = runningInfoPeerID(route.ownerPeerID)
-            let index = rows.firstIndex { $0.peerID == peerID }
-            let existing = index.map { rows[$0] }
-            let row = updatedRouteRow(existing, with: route, peerStore: peerStore)
-            if let index {
-                rows[index] = row
-            } else {
-                rows.append(row)
-            }
-        }
-
-        return rows.sorted { lhs, rhs in
-            switch (lhs.ipv4Address?.address.addr, rhs.ipv4Address?.address.addr) {
-            case let (lhsAddress?, rhsAddress?) where lhsAddress != rhsAddress:
-                return lhsAddress < rhsAddress
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            default:
-                return lhs.peerID < rhs.peerID
-            }
-        }
-    }
-
-    private static func updatedRouteRow(
-        _ row: Route?,
-        with route: VirtualRoute,
-        peerStore: PeerStore
+    private static func makeRoute(
+        _ route: MeshRoute,
+        peer: Peer?,
+        stats: PeerConnectionStats?,
+        sessions: [PeerID: PeerSession]
     ) -> Route {
-        var row = row ?? Route(
+        let transport = sessions[route.ownerPeerID]?.transport
+        return Route(
             peerID: runningInfoPeerID(route.ownerPeerID),
-            ipv4Address: nil,
-            ipv6Address: nil,
+            ipv4Address: route.ipv4.flatMap(IPv4CIDR.init),
+            ipv6Address: route.ipv6.flatMap(IPv6CIDR.init),
             nextHopPeerID: runningInfoPeerID(route.nextHopPeerID),
             cost: route.cost,
-            pathLatency: 0,
-            proxyCIDRs: [],
-            hostname: peerStore.peer(id: route.ownerPeerID)?.hostname ?? "",
+            pathLatency: stats?.latencyUs ?? 0,
+            proxyCIDRs: route.proxyCIDRs,
+            hostname: peer?.hostname ?? "",
             instID: "",
-            version: peerStore.peer(id: route.ownerPeerID)?.version ?? ""
+            version: peer?.version ?? "",
+            nextHopPeerIDLatencyFirst: nil,
+            costLatencyFirst: nil,
+            pathLatencyLatencyFirst: nil,
+            featureFlag: PeerFeatureFlag(
+                isPublicServer: peer?.isPublicServer ?? false,
+                avoidRelayData: !route.isDirect,
+                kcpInput: false,
+                noRelayKCP: false,
+                supportConnectionListSync: false,
+                needP2P: transport != .direct,
+                disableP2P: false
+            )
         )
-
-        switch route.kind {
-        case .host:
-            row.ipv4Address = IPv4CIDR(route.destination) ?? row.ipv4Address
-            row.ipv6Address = IPv6CIDR(route.destination) ?? row.ipv6Address
-        case .subnetProxy:
-            row.proxyCIDRs.append(route.destination)
-        }
-
-        return row
     }
 
     private static func makePeerInfo(
         peer: Peer,
-        localIdentity: NodeIdentity?,
         configuration: MeshEngineConfiguration?,
-        stats: PeerConnectionStats
+        stats: PeerConnectionStats,
+        session: PeerSession?
     ) -> PeerInfo {
-        let endpoint = primaryEndpoint(peer)
-        let tunnel = makeTunnelInfo(endpoint: endpoint, configuration: configuration)
+        let endpoint = peer.preferredEndpoint
+        let tunnel = makeTunnelInfo(
+            endpoint: endpoint,
+            configuration: configuration,
+            direct: peer.directEndpoint != nil
+        )
         let connectionID = connectionUUID(peerID: peer.id, endpoint: endpoint)
-        let directlyConnectedConnectionIDs = tunnel.map { _ in [connectionID] } ?? []
-
         return PeerInfo(
             peerID: runningInfoPeerID(peer.id),
             connections: [
                 PeerConnectionInfo(
                     connectionID: uuidString(connectionID),
-                    localPeerID: localIdentity.map { runningInfoPeerID($0.peerID) } ?? 0,
-                    isClient: true,
+                    localPeerID: 0,
+                    isClient: peer.directEndpoint == nil,
                     peerID: runningInfoPeerID(peer.id),
-                    features: [],
+                    features: session?.transport == .direct ? ["p2p"] : ["relay"],
                     tunnel: tunnel,
                     stats: stats,
                     lossRate: 0,
                     networkName: configuration?.networkName,
-                    isClosed: peer.isStale
+                    isClosed: session?.health == .stale
                 )
             ],
-            defaultConnectionID: tunnel.map { _ in connectionID },
-            directlyConnectedConnectionIDs: directlyConnectedConnectionIDs
+            defaultConnectionID: connectionID,
+            directlyConnectedConnectionIDs: peer.directEndpoint == nil ? [] : [connectionID]
         )
-    }
-
-    private static func primaryEndpoint(_ peer: Peer) -> TransportEndpoint? {
-        peer.knownEndpoints.sorted {
-            if $0.host == $1.host {
-                return $0.port < $1.port
-            }
-            return $0.host < $1.host
-        }.first
     }
 
     private static func makeTunnelInfo(
         endpoint: TransportEndpoint?,
-        configuration: MeshEngineConfiguration?
+        configuration: MeshEngineConfiguration?,
+        direct: Bool
     ) -> TunnelInfo? {
-        guard let endpoint,
-              let listener = udpListener(configuration) else {
-            return nil
-        }
-
-        return TunnelInfo(
-            tunnelType: endpoint.scheme,
-            localAddress: URLString(url: listener),
-            remoteAddress: URLString(url: "\(endpoint.scheme)://\(endpoint.host):\(endpoint.port)")
-        )
-    }
-
-    private static func udpListener(_ configuration: MeshEngineConfiguration?) -> String? {
-        ((configuration?.listeners ?? []) + (configuration?.mappedListeners ?? []))
+        guard let endpoint else { return nil }
+        let listener = (configuration?.mappedListeners ?? [])
             .first { $0.hasPrefix("udp://") }
+            ?? (configuration?.listeners ?? []).first { $0.hasPrefix("udp://") }
+            ?? "udp://0.0.0.0"
+        return TunnelInfo(
+            tunnelType: direct ? "udp" : "relay",
+            localAddress: URLString(url: listener),
+            remoteAddress: URLString(url: "udp://\(endpoint.host):\(endpoint.port)")
+        )
     }
 
     private static func connectionUUID(peerID: PeerID, endpoint: TransportEndpoint?) -> UUIDParts {
@@ -186,7 +168,7 @@ struct RunningInfoSnapshot: Codable, Equatable {
             part1: UInt32(truncatingIfNeeded: peerID.rawValue >> 32),
             part2: UInt32(truncatingIfNeeded: peerID.rawValue),
             part3: UInt32(endpoint?.port ?? 0),
-            part4: 0
+            part4: endpoint.map { UInt32(truncatingIfNeeded: MeshRouteTable.parseIPv4($0.host) ?? 0) } ?? 0
         )
     }
 
@@ -195,7 +177,8 @@ struct RunningInfoSnapshot: Codable, Equatable {
     }
 
     private static func runningInfoPeerID(_ peerID: PeerID) -> Int {
-        Int(UInt32(truncatingIfNeeded: peerID.rawValue))
+        // 官方 peer_id 是 u64，JSON 里用十进制整数；Int 在 64 位平台放得下。
+        Int(bitPattern: UInt(peerID.rawValue))
     }
 }
 
@@ -211,15 +194,25 @@ extension RunningInfoSnapshot {
         var vpnPortalConfig: String?
         var peerID: Int
 
-        init(identity: NodeIdentity, configuration: MeshEngineConfiguration?) {
+        init(
+            identity: NodeIdentity,
+            configuration: MeshEngineConfiguration?,
+            natResult: NATDetectionResult?
+        ) {
             virtualIPv4 = identity.virtualIPv4.flatMap { IPv4CIDR($0) }
             virtualIPv6 = identity.virtualIPv6.flatMap { IPv6CIDR($0) }
             hostname = identity.hostname
-            version = "swift-core"
-            let configuredListeners = (configuration?.listeners ?? []) + (configuration?.mappedListeners ?? [])
+            version = "swift-core/2"
+            let configuredListeners = (configuration?.listeners ?? [])
+                + (configuration?.mappedListeners ?? [])
             let listenerURLs = configuredListeners.map(URLString.init(url:))
-            ips = IPList(listeners: listenerURLs)
-            stunInfo = STUNInfo()
+            ips = IPList(
+                listeners: listenerURLs,
+                publicIPv4: natResult?.mappedEndpoints.first.flatMap {
+                    IPv4Address($0.host)
+                }
+            )
+            stunInfo = natResult.map(STUNInfo.init(result:))
             listeners = listenerURLs
             vpnPortalConfig = nil
             peerID = RunningInfoSnapshot.runningInfoPeerID(identity.peerID)
@@ -242,8 +235,9 @@ extension RunningInfoSnapshot {
         var interfaceIPv6s: [IPv6Address]?
         var listeners: [URLString]?
 
-        init(listeners: [URLString]) {
+        init(listeners: [URLString], publicIPv4: IPv4Address? = nil) {
             self.listeners = listeners
+            self.publicIPv4 = publicIPv4
         }
 
         enum CodingKeys: String, CodingKey {
@@ -289,6 +283,38 @@ extension RunningInfoSnapshot {
             case pathLatencyLatencyFirst = "path_latency_latency_first"
             case featureFlag = "feature_flag"
         }
+
+        init(
+            peerID: Int,
+            ipv4Address: IPv4CIDR?,
+            ipv6Address: IPv6CIDR?,
+            nextHopPeerID: Int,
+            cost: Int,
+            pathLatency: Int,
+            proxyCIDRs: [String],
+            hostname: String,
+            instID: String,
+            version: String,
+            nextHopPeerIDLatencyFirst: UInt? = nil,
+            costLatencyFirst: Int? = nil,
+            pathLatencyLatencyFirst: Int? = nil,
+            featureFlag: PeerFeatureFlag? = nil
+        ) {
+            self.peerID = peerID
+            self.ipv4Address = ipv4Address
+            self.ipv6Address = ipv6Address
+            self.nextHopPeerID = nextHopPeerID
+            self.cost = cost
+            self.pathLatency = pathLatency
+            self.proxyCIDRs = proxyCIDRs
+            self.hostname = hostname
+            self.instID = instID
+            self.version = version
+            self.nextHopPeerIDLatencyFirst = nextHopPeerIDLatencyFirst
+            self.costLatencyFirst = costLatencyFirst
+            self.pathLatencyLatencyFirst = pathLatencyLatencyFirst
+            self.featureFlag = featureFlag
+        }
     }
 
     struct PeerInfo: Codable, Equatable {
@@ -327,6 +353,30 @@ extension RunningInfoSnapshot {
             case networkName = "network_name"
             case isClosed = "is_closed"
         }
+
+        init(
+            connectionID: String,
+            localPeerID: Int,
+            isClient: Bool,
+            peerID: Int,
+            features: [String],
+            tunnel: TunnelInfo?,
+            stats: PeerConnectionStats?,
+            lossRate: Double,
+            networkName: String?,
+            isClosed: Bool?
+        ) {
+            self.connectionID = connectionID
+            self.localPeerID = localPeerID
+            self.isClient = isClient
+            self.peerID = peerID
+            self.features = features
+            self.tunnel = tunnel
+            self.stats = stats
+            self.lossRate = lossRate
+            self.networkName = networkName
+            self.isClosed = isClosed
+        }
     }
 
     struct PeerConnectionStats: Codable, Equatable {
@@ -342,6 +392,17 @@ extension RunningInfoSnapshot {
             case rxPackets = "rx_packets"
             case txPackets = "tx_packets"
             case latencyUs = "latency_us"
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            rxBytes = try container.decodeIfPresent(Int.self, forKey: .rxBytes) ?? 0
+            txBytes = try container.decodeIfPresent(Int.self, forKey: .txBytes) ?? 0
+            rxPackets = try container.decodeIfPresent(Int.self, forKey: .rxPackets) ?? 0
+            txPackets = try container.decodeIfPresent(Int.self, forKey: .txPackets) ?? 0
+            latencyUs = try container.decodeIfPresent(Int.self, forKey: .latencyUs) ?? 0
         }
     }
 
@@ -370,6 +431,17 @@ extension RunningInfoSnapshot {
         var minPort: Int?
         var maxPort: Int?
 
+        init() {}
+
+        init(result: NATDetectionResult) {
+            udpNATType = Int(result.type.rawValue)
+            tcpNATType = 0
+            lastUpdateTime = result.detectedAt.timeIntervalSince1970
+            publicIPs = result.publicIPs
+            minPort = result.minPort.map(Int.init)
+            maxPort = result.maxPort.map(Int.init)
+        }
+
         enum CodingKeys: String, CodingKey {
             case udpNATType = "udp_nat_type"
             case tcpNATType = "tcp_nat_type"
@@ -378,26 +450,44 @@ extension RunningInfoSnapshot {
             case minPort = "min_port"
             case maxPort = "max_port"
         }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            udpNATType = try container.decodeIfPresent(Int.self, forKey: .udpNATType) ?? 0
+            tcpNATType = try container.decodeIfPresent(Int.self, forKey: .tcpNATType) ?? 0
+            lastUpdateTime = try container.decodeIfPresent(TimeInterval.self, forKey: .lastUpdateTime) ?? 0
+            publicIPs = try container.decodeIfPresent([String].self, forKey: .publicIPs) ?? []
+            minPort = try container.decodeIfPresent(Int.self, forKey: .minPort)
+            maxPort = try container.decodeIfPresent(Int.self, forKey: .maxPort)
+        }
     }
 
     struct PeerFeatureFlag: Codable, Equatable {
         var isPublicServer = false
         var avoidRelayData = false
         var kcpInput = false
-        var noRelayKcp = false
+        var noRelayKCP = false
         var supportConnectionListSync = false
+        var needP2P = false
+        var disableP2P = false
 
         enum CodingKeys: String, CodingKey {
             case isPublicServer = "is_public_server"
             case avoidRelayData = "avoid_relay_data"
             case kcpInput = "kcp_input"
-            case noRelayKcp = "no_relay_kcp"
+            case noRelayKCP = "no_relay_kcp"
             case supportConnectionListSync = "support_conn_list_sync"
+            case needP2P = "need_p2p"
+            case disableP2P = "disable_p2p"
         }
     }
 
     struct URLString: Codable, Equatable {
         var url: String
+
+        init(url: String) {
+            self.url = url
+        }
     }
 
     struct UUIDParts: Codable, Equatable {
@@ -415,13 +505,11 @@ extension RunningInfoSnapshot {
             let parts = cidr.split(separator: "/", maxSplits: 1).map(String.init)
             let addressString = parts[0]
             let length = parts.count == 2 ? Int(parts[1]) : 32
-
             guard let address = IPv4Address(addressString),
                   let length,
                   (0...32).contains(length) else {
                 return nil
             }
-
             self.address = address
             networkLength = length
         }
@@ -450,13 +538,11 @@ extension RunningInfoSnapshot {
             let parts = cidr.split(separator: "/", maxSplits: 1).map(String.init)
             let addressString = parts[0]
             let length = parts.count == 2 ? Int(parts[1]) : 128
-
             guard let address = IPv6Address(addressString),
                   let length,
                   (0...128).contains(length) else {
                 return nil
             }
-
             self.address = address
             networkLength = length
         }
@@ -478,7 +564,6 @@ extension RunningInfoSnapshot {
             guard inet_pton(AF_INET6, string, &addr) == 1 else {
                 return nil
             }
-
             let data = withUnsafeBytes(of: addr) { Data($0) }
             part1 = data.readUInt32(at: 0)
             part2 = data.readUInt32(at: 4)
@@ -502,14 +587,5 @@ private extension MeshEngineEvent {
         case .fatalError(let message):
             return "fatal_error: \(message)"
         }
-    }
-}
-
-private extension Data {
-    func readUInt32(at offset: Int) -> UInt32 {
-        (UInt32(self[offset]) << 24)
-            | (UInt32(self[offset + 1]) << 16)
-            | (UInt32(self[offset + 2]) << 8)
-            | UInt32(self[offset + 3])
     }
 }

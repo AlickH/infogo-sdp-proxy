@@ -134,6 +134,11 @@ final class FakeIPPool {
 final class DnsProxy {
     private let pool: FakeIPPool
     /// 上游 DNS 地址（配置里的，或系统快照）
+    /// MagicDNS：由隧道引擎自己回答的 zone。返回 nil 表示不属于任何引擎。
+    /// 命中时返回真实虚拟地址，**不分配假 IP**——否则应用连到假 IP，
+    /// mesh 里的虚拟地址永远用不上。
+    var magicAnswer: ((Data) -> Data?)?
+
     private var upstreams: [String]
     private let workQueue = DispatchQueue(label: "dns.proxy", qos: .userInitiated, attributes: .concurrent)
 
@@ -203,6 +208,13 @@ final class DnsProxy {
     /// 返回 nil 表示这个查询我们不管，交给调用方按普通流量处理。
     func handle(query: Data, completion: @escaping (Data?) -> Void) -> Bool {
         guard let (domain, qtype) = DnsMessage.parseQuestion(query) else { return false }
+
+        // MagicDNS 优先：名字属于某个引擎的 zone 时由引擎回答真实地址。
+        if let magicAnswer, let answer = magicAnswer(query) {
+            Diag.log("dns", "MagicDNS 命中 \(domain)")
+            completion(answer)
+            return true
+        }
 
         // 只伪造 A 记录。AAAA 原样转发：伪造 IPv6 会让应用优先走 v6，
         // 而假 IP 池只有 v4，等于绕过规则。
