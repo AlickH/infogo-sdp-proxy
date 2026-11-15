@@ -3,8 +3,12 @@
 
 只用于验证 ne/Proxy/SSRDialer.swift 的原生实现。按公开协议格式独立实现
 服务端方向：流加密（aes-*-cfb）+ SSR protocol（origin / auth_sha1_v4 /
-auth_aes128_md5 / auth_aes128_sha1）+ obfs（plain / http_simple /
-http_post / random_head / tls1.2_ticket_auth）。
+auth_aes128_md5 / auth_aes128_sha1）+ obfs（目前只有 plain）。
+
+obfs 的服务端方向故意不在这里实现：tls1.2_ticket_auth 与 http_* 的状态机
+（服务端先回握手、再收客户端数据）和普通协议完全不同，自己写一份容易变成
+「两边一起错」。这几种 obfs 改用**上游 Python SSR 3.4.0** 做真实服务端，
+见 scripts/run-ssr-obfs-selftest.sh。
 
 线格式（客户端 → 服务端，TCP）：
 
