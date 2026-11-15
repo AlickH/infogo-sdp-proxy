@@ -13,22 +13,37 @@ import Network
 /// 子密钥 = HKDF-SHA1(masterKey, salt, info="ss-subkey")，
 /// masterKey = EVP_BytesToKey(password)（MD5 链式派生）。
 ///
-/// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有），plugin / obfs 是另一套封装，
-/// 都交给 Go——`supports(config:)` 会拒绝，不会用错算法硬连。
+/// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有）；obfs 等其它 plugin 交给 Go，
+/// `supports(config:)` 会拒绝，不会用错算法硬连。
+///
+/// `plugin: kcptun`（或显式的 `kcptun-server`）时，SS 的 TCP 字节流改走本机
+/// `KCPTunStream`：kcptun 客户端 → kcptun 服务端 → ss 服务端。此时
+/// `server`/`port` 只是节点里的展示地址，真正的 UDP 目标是 `kcptun-server`。
 final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ss", "shadowsocks"] }
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        guard config["plugin"]?.isEmpty != false else { return false }
+        let plugin = (config["plugin"] ?? "").lowercased()
+        if !plugin.isEmpty && plugin != "kcptun" { return false }
         let name = config["cipher"] ?? config["method"] ?? ""
         let password = config["password"] ?? ""
         guard !password.isEmpty else { return false }
         if let modern = Shadowsocks2022Method(name: name) {
             guard modern.decodePSKs(password) != nil else { return false }
-            return true
+        } else if ShadowsocksMethod(name: name) == nil {
+            return false
         }
-        return ShadowsocksMethod(name: name) != nil
+        if KCPTunOptions.isEnabled(config: config) {
+            if KCPTunOptions.isExplicit(config: config) {
+                // 界面字段写错了要让拨号阶段明确报错，而不是悄悄回退到 Go。
+                return true
+            }
+            // 订阅的 plugin-opts：原生实现覆盖不了的变体（FEC / smuxver=1 /
+            // 不支持的 crypt）继续交给 Go。
+            return KCPTunOptions.supportsSubscription(config: config, maps: maps)
+        }
+        return true
     }
 
     private let name: String
@@ -38,21 +53,27 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     private let classic: ShadowsocksMethod?
     private let modern: Shadowsocks2022Method?
     private let config: [String: String]
+    private let maps: [String: [String: String]]
+    private let kcptunEnabled: Bool
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.password = config["password"] ?? ""
         let methodName = config["cipher"] ?? config["method"] ?? ""
         self.classic = ShadowsocksMethod(name: methodName)
         self.modern = Shadowsocks2022Method(name: methodName)
+        self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
     }
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
+        // kcptun 只承载 TCP 流，UDP 不能绕过去直连 ss 服务端。
+        guard !kcptunEnabled else { return nil }
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
         if let modern {
             // 只接 AES 的 2022 UDP（ChaCha 是 XChaCha 的另一套构造）与单用户 PSK。
@@ -69,12 +90,33 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        guard !server.isEmpty, port > 0 else {
-            completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
-            return
-        }
         guard !password.isEmpty else {
             completion(.failure(DialerError.badConfig("ss 需要 password")))
+            return
+        }
+        if kcptunEnabled {
+            let options: KCPTunOptions
+            do {
+                options = try KCPTunOptions.from(config: config, maps: maps)
+            } catch {
+                completion(.failure(error))
+                return
+            }
+            let transport = KCPTunStream(options: options, queue: queue)
+            transport.start { [weak self] error in
+                guard let self else { return }
+                if let error {
+                    completion(.failure(error))
+                    return
+                }
+                self.startShadowsocks(over: transport, host: host, port: targetPort,
+                                      queue: queue, completion: completion)
+            }
+            return
+        }
+
+        guard !server.isEmpty, port > 0 else {
+            completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
             return
         }
         ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
@@ -82,11 +124,12 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
-                    completion(.failure(DialerError.badConfig("目标地址过长")))
-                    return
-                }
                 if let modern = self.modern {
+                    guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
+                        conn.cancel()
+                        completion(.failure(DialerError.badConfig("目标地址过长")))
+                        return
+                    }
                     guard let psks = modern.decodePSKs(self.password) else {
                         conn.cancel()
                         completion(.failure(DialerError.badConfig(
@@ -102,19 +145,38 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                     }
                     return
                 }
-                guard let classic = self.classic else {
-                    conn.cancel()
-                    completion(.failure(DialerError.badConfig("不支持的 ss 加密方式")))
-                    return
-                }
-                let stream = ShadowsocksStream(conn: conn, password: self.password,
-                                               method: classic, target: addr,
-                                               queue: queue)
-                stream.start { err in
-                    if let err { completion(.failure(err)) }
-                    else { completion(.success(stream)) }
-                }
+                self.startShadowsocks(over: NWConnectionStream(conn), host: host,
+                                      port: targetPort, queue: queue,
+                                      completion: completion)
             }
+        }
+    }
+
+    private func startShadowsocks(over transport: ProxyStream, host: String,
+                                  port: UInt16, queue: DispatchQueue,
+                                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let addr = SOCKS5Address.encode(host: host, port: port) else {
+            transport.cancel()
+            completion(.failure(DialerError.badConfig("目标地址过长")))
+            return
+        }
+        guard modern == nil else {
+            // Shadowsocks2022Stream 直接绑在 NWConnection 上；kcptun 路径只接经典 AEAD。
+            transport.cancel()
+            completion(.failure(DialerError.badConfig(
+                "kcptun 传输暂不支持 ss2022（原生只实现经典 AEAD 叠在 kcptun 上）")))
+            return
+        }
+        guard let classic else {
+            transport.cancel()
+            completion(.failure(DialerError.badConfig("不支持的 ss 加密方式")))
+            return
+        }
+        let stream = ShadowsocksStream(transport: transport, password: password,
+                                       method: classic, target: addr, queue: queue)
+        stream.start { err in
+            if let err { completion(.failure(err)) }
+            else { completion(.success(stream)) }
         }
     }
 }
@@ -203,8 +265,12 @@ enum SSRandom {
 }
 
 /// 一条 SS 连接：salt 交换 + 帧编解码 + 字节流接口。
+///
+/// `transport` 通常是 `NWConnectionStream`（直连 ss 服务端），也可以是
+/// `KCPTunStream`（ss over kcptun）。SS 协议只关心「有序字节流」，不关心底下是
+/// TCP 还是 KCP。
 final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
+    private let transport: ProxyStream
     private let queue: DispatchQueue
     private let method: ShadowsocksMethod
     private let masterKey: Data
@@ -232,9 +298,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, password: String, method: ShadowsocksMethod,
+    init(transport: ProxyStream, password: String, method: ShadowsocksMethod,
          target: [UInt8], queue: DispatchQueue) {
-        self.conn = conn
+        self.transport = transport
         self.queue = queue
         self.method = method
         self.target = target
@@ -242,6 +308,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         self.masterKey = master
         // 发送方向的子密钥要等 salt 生成后才能派生，这里先用 master 占位
         self.sendKey = SymmetricKey(data: master)
+        transport.onFailure = { [weak self] error in
+            self?.fail(error)
+        }
     }
 
     // MARK: - 建链
@@ -267,7 +336,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             completion(DialerError.transport("ss 首帧加密失败：\(error)"))
             return
         }
-        conn.send(content: first, completion: .contentProcessed { [weak self] err in
+        transport.send(first) { [weak self] err in
             guard let self else { return }
             if let err {
                 completion(DialerError.transport("ss salt 发送失败：\(err)"))
@@ -275,7 +344,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             }
             completion(nil)
             self.queue.async { self.pump() }
-        })
+        }
     }
 
     // MARK: - ProxyStream
@@ -302,9 +371,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             completion(DialerError.transport("ss 加密失败：\(error)"))
             return
         }
-        conn.send(content: out, completion: .contentProcessed { err in
+        transport.send(out) { err in
             completion(err.map { DialerError.transport("ss 发送失败：\($0)") })
-        })
+        }
     }
 
     func receive(maximumLength: Int,
@@ -329,13 +398,12 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
 
     func finishSend() {
         guard !closed else { return }
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        transport.finishSend()
     }
 
     func cancel() {
         closed = true
-        conn.cancel()
+        transport.cancel()
     }
 
     // MARK: - 收帧
@@ -354,7 +422,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         switch state {
         case .salt:
             let n = method.keyLength
-            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
+            StreamRead.exactly(stream: transport, n) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -372,7 +440,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             }
         case .length:
             let n = 2 + method.cipher.tagLength
-            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
+            StreamRead.exactly(stream: transport, n) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -406,7 +474,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             }
         case .payload(let n):
             let sealedLen = n + method.cipher.tagLength
-            StreamRead.exactly(conn, sealedLen, queue: queue) { [weak self] result in
+            StreamRead.exactly(stream: transport, sealedLen) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
