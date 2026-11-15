@@ -64,7 +64,8 @@ extension ProxyDialer {
 }
 EOF
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
+    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
     build/ProbeStub.swift ne/Proxy/TUICDialer.swift \
     Tools/TUICUDPSelfTest.swift \
     -framework Network -framework Security \
