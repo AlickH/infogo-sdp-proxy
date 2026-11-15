@@ -1,0 +1,249 @@
+import Foundation
+
+/// SwiftQUIC 的错误。传输层错误用 `connection`，对端违反协议用
+/// `protocolViolation`（我们据此发 CONNECTION_CLOSE）。
+enum QUICError: LocalizedError, CustomStringConvertible {
+    case connection(String)
+    case protocolViolation(String)
+    case tls(String)
+    case timeout
+    case closed(String)
+
+    var errorDescription: String? { description }
+
+    var description: String {
+        switch self {
+        case .connection(let message): return message
+        case .protocolViolation(let message): return "QUIC 协议错误：\(message)"
+        case .tls(let message): return "QUIC TLS 错误：\(message)"
+        case .timeout: return "QUIC 连接超时"
+        case .closed(let message): return "QUIC 连接已关闭：\(message)"
+        }
+    }
+}
+
+/// RFC 9000 §20 的传输层错误码（只列本实现会主动发出的）。
+enum QUICTransportError: UInt64 {
+    case noError = 0x00
+    case internalError = 0x01
+    case connectionRefused = 0x02
+    case flowControlError = 0x03
+    case streamLimitError = 0x04
+    case streamStateError = 0x05
+    case finalSizeError = 0x06
+    case frameEncodingError = 0x07
+    case transportParameterError = 0x08
+    case connectionIDLimitError = 0x09
+    case protocolViolation = 0x0a
+    case invalidToken = 0x0b
+    case applicationError = 0x0c
+    case cryptoBufferExceeded = 0x0d
+    case keyUpdateError = 0x0e
+    case aeadLimitReached = 0x0f
+    case noViablePath = 0x10
+}
+
+/// RFC 9000 §16 的 QUIC varint。
+enum QUICVarint {
+    static func length(_ value: UInt64) -> Int {
+        if value < 1 << 6 { return 1 }
+        if value < 1 << 14 { return 2 }
+        if value < 1 << 30 { return 4 }
+        return 8
+    }
+
+    static func append(_ value: UInt64, to bytes: inout [UInt8]) {
+        switch length(value) {
+        case 1:
+            bytes.append(UInt8(value))
+        case 2:
+            bytes.append(UInt8(0x40 | (value >> 8)))
+            bytes.append(UInt8(value & 0xff))
+        case 4:
+            bytes.append(UInt8(0x80 | (value >> 24)))
+            bytes.append(UInt8((value >> 16) & 0xff))
+            bytes.append(UInt8((value >> 8) & 0xff))
+            bytes.append(UInt8(value & 0xff))
+        default:
+            bytes.append(UInt8(0xc0 | (value >> 56)))
+            for shift in stride(from: 48, through: 0, by: -8) {
+                bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+            }
+        }
+    }
+
+    static func encode(_ value: UInt64) -> [UInt8] {
+        var bytes: [UInt8] = []
+        append(value, to: &bytes)
+        return bytes
+    }
+}
+
+/// 顺序读取 QUIC 包/帧的游标。
+struct QUICReader {
+    let bytes: [UInt8]
+    var offset: Int
+
+    init(_ bytes: [UInt8], offset: Int = 0) {
+        self.bytes = bytes
+        self.offset = offset
+    }
+
+    var remaining: Int { bytes.count - offset }
+    var isAtEnd: Bool { offset >= bytes.count }
+
+    mutating func readByte() throws -> UInt8 {
+        guard offset < bytes.count else {
+            throw QUICError.protocolViolation("数据包在字段中间结束")
+        }
+        defer { offset += 1 }
+        return bytes[offset]
+    }
+
+    mutating func readBytes(_ count: Int) throws -> [UInt8] {
+        guard count >= 0, offset + count <= bytes.count else {
+            throw QUICError.protocolViolation("数据包在字段中间结束")
+        }
+        defer { offset += count }
+        return Array(bytes[offset..<offset + count])
+    }
+
+    mutating func readUInt16() throws -> UInt16 {
+        let raw = try readBytes(2)
+        return UInt16(raw[0]) << 8 | UInt16(raw[1])
+    }
+
+    mutating func readUInt32() throws -> UInt32 {
+        let raw = try readBytes(4)
+        return UInt32(raw[0]) << 24 | UInt32(raw[1]) << 16 |
+            UInt32(raw[2]) << 8 | UInt32(raw[3])
+    }
+
+    mutating func readUInt64() throws -> UInt64 {
+        let raw = try readBytes(8)
+        var value: UInt64 = 0
+        for byte in raw { value = value << 8 | UInt64(byte) }
+        return value
+    }
+
+    mutating func readVarint() throws -> UInt64 {
+        let first = try readByte()
+        let length = 1 << Int(first >> 6)
+        var value = UInt64(first & 0x3f)
+        if length > 1 {
+            for _ in 1..<length {
+                value = value << 8 | UInt64(try readByte())
+            }
+        }
+        return value
+    }
+
+    /// 读取一个长度字段并检查它不超过当前包剩余字节数（也容忍调用方
+    /// 传入更小的上限），避免 UInt64→Int 溢出。
+    mutating func readLength(_ limit: Int64) throws -> Int {
+        let raw = try readVarint()
+        guard raw <= UInt64(remaining), raw <= UInt64(limit) else {
+            throw QUICError.protocolViolation("长度字段超出数据包")
+        }
+        return Int(raw)
+    }
+}
+
+/// 顺序写入 QUIC 包/帧。
+struct QUICWriter {
+    private(set) var bytes: [UInt8] = []
+
+    init() {}
+    init(_ bytes: [UInt8]) { self.bytes = bytes }
+
+    var count: Int { bytes.count }
+
+    mutating func append(_ byte: UInt8) { bytes.append(byte) }
+
+    mutating func append(_ data: [UInt8]) { bytes.append(contentsOf: data) }
+
+    mutating func append(_ data: Data) { bytes.append(contentsOf: data) }
+
+    mutating func appendVarint(_ value: UInt64) {
+        QUICVarint.append(value, to: &bytes)
+    }
+
+    mutating func appendUInt16(_ value: UInt16) {
+        bytes.append(UInt8(value >> 8))
+        bytes.append(UInt8(value & 0xff))
+    }
+
+    mutating func appendUInt32(_ value: UInt32) {
+        bytes.append(UInt8(value >> 24))
+        bytes.append(UInt8((value >> 16) & 0xff))
+        bytes.append(UInt8((value >> 8) & 0xff))
+        bytes.append(UInt8(value & 0xff))
+    }
+
+    mutating func appendUInt64(_ value: UInt64) {
+        for shift in stride(from: 56, through: 0, by: -8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    /// 只为把包填充到 1200 字节（PADDING 帧全 0）。
+    mutating func appendPadding(_ count: Int) {
+        guard count > 0 else { return }
+        bytes.append(contentsOf: repeatElement(0, count: count))
+    }
+}
+
+/// 合并后的半开区间集合，用于 ACK 范围、已确认字节、待重传范围。
+struct QUICRangeSet {
+    private(set) var ranges: [Range<UInt64>] = []
+
+    init() {}
+
+    var isEmpty: Bool { ranges.isEmpty }
+
+    mutating func removeAll() { ranges.removeAll() }
+
+    mutating func insert(_ range: Range<UInt64>) {
+        guard !range.isEmpty else { return }
+        var merged = range
+        var result: [Range<UInt64>] = []
+        var placed = false
+        for existing in ranges {
+            if existing.upperBound < merged.lowerBound {
+                result.append(existing)
+            } else if merged.upperBound < existing.lowerBound {
+                if !placed { result.append(merged); placed = true }
+                result.append(existing)
+            } else {
+                let lower = min(existing.lowerBound, merged.lowerBound)
+                let upper = max(existing.upperBound, merged.upperBound)
+                merged = lower..<upper
+            }
+        }
+        if !placed { result.append(merged) }
+        ranges = result
+    }
+
+    func contains(_ value: UInt64) -> Bool {
+        for range in ranges {
+            if value < range.lowerBound { return false }
+            if value < range.upperBound { return true }
+        }
+        return false
+    }
+
+    /// 从 offset 起第一个未被覆盖的位置。
+    func nextMissing(from offset: UInt64) -> UInt64 {
+        var cursor = offset
+        for range in ranges {
+            if cursor < range.lowerBound { return cursor }
+            if cursor < range.upperBound { cursor = range.upperBound }
+        }
+        return cursor
+    }
+
+    /// 降序区间（含首尾），用于 ACK 帧。
+    var descendingInclusive: [(UInt64, UInt64)] {
+        ranges.reversed().map { ($0.lowerBound, $0.upperBound - 1) }
+    }
+}

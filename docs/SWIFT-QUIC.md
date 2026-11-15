@@ -1,0 +1,245 @@
+# SwiftQUIC（阶段 1）
+
+用 **BoringSSL 做 TLS 1.3 握手与加密原语 + Swift 自己实现 QUIC v1 传输层**，
+替代 ngtcp2。当前是并行栈：现有 Hysteria2 / ShadowQuic / MASQUE / TUIC
+仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
+
+本轮只完成阶段 1（1-RTT 握手 + 双向流）。阶段 2（Brutal / 0-RTT / 连接
+迁移）尚未开始。
+
+## 目录
+
+```
+ne/Proxy/SwiftQUIC/
+  QUICVarint.swift            varint、读写游标、区间集合
+  QUICCrypto.swift            HKDF-Expand-Label、Initial 密钥、AEAD、头保护
+  QUICPacket.swift            长/短包头、包号编解码、头保护、AEAD 保护
+  QUICFrames.swift            QUIC v1 帧编解码
+  QUICTransportParameters.swift  transport parameters 编解码与校验
+  QUICTLSBridge.h/.mm         BoringSSL SSL_set_quic_method 桥 + 原语
+  QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog
+  QUICStream.swift            ProxyStream 兼容的双向流句柄
+Tools/SwiftQUICSelfTest.swift 自检客户端
+Tools/SwiftQUICEchoServer/    aioquic 回显服务端 + UDP 丢包代理
+scripts/run-swift-quic-selftest.sh
+```
+
+`ne/bridge.h` 只新增了一行 `#import "Proxy/SwiftQUIC/QUICTLSBridge.h"`，
+让 Swift 目标能调用桥接函数。桥接头本身不包含任何 `<openssl/*.h>`，
+BoringSSL 类型全部留在 `.mm` 内，避免污染现有 Swift/C 代码。
+
+## 握手（BoringSSL QUIC 回调）
+
+`QUICTLSBridge.mm` 用 `SSL_set_quic_method` 注册 BoringSSL 的
+`SSL_QUIC_METHOD`：
+
+| 回调 | 本实现 |
+| --- | --- |
+| `set_read_secret` / `set_write_secret` | 把 traffic secret 与 cipher id 交给 Swift；Swift 用 HKDF 派生 `quic key` / `quic iv` / `quic hp` |
+| `add_handshake_data` | 按加密级别追加到 CRYPTO 发送缓冲 |
+| `flush_flight` | 标记当前 flight 结束（Swift 在每次 TLS 调用返回后统一发包） |
+| `send_alert` | 记录并打日志 |
+
+数据流：
+
+1. 客户端随机生成 SCID / 初始 DCID，按 RFC 9001 §5.2 自己派生 Initial
+   读写密钥（不能等 TLS）。
+2. `SSL_set_quic_transport_params` 写入本端参数（`initial_source_connection_id`
+   等于 SCID），`SSL_do_handshake` 产出 ClientHello。
+3. ClientHello 按 900 字节切成 CRYPTO 帧，分装 Initial 包，每个数据报补齐
+   到 1200 字节。
+4. 收到服务端 Initial 后去头保护、解密、把 CRYPTO 喂给
+   `SSL_provide_quic_data` 再驱动 `SSL_do_handshake`；BoringSSL 在回调里
+   安装 Handshake 密钥。
+5. 收到服务端 Handshake flight 后生成客户端 Finished，安装 1-RTT 密钥，
+   握手完成。
+6. 校验服务端 transport parameters 后进入 connected；收到 `HANDSHAKE_DONE`
+   丢弃 Handshake 密钥。
+
+transport parameters 校验（客户端侧）：
+
+- 必须存在 `original_destination_connection_id`，且等于第一次 Initial 的 DCID；
+- `initial_source_connection_id` 必须等于服务端第一个 Initial 的 SCID；
+- 有 Retry 时 `retry_source_connection_id` 必须等于 Retry 的 SCID；
+- `max_udp_payload_size >= 1200`、`ack_delay_exponent <= 20`、
+  `max_ack_delay < 2^14`、`active_connection_id_limit >= 2`、CID 长度 <= 20；
+- 重复参数按协议错误处理，未知参数忽略。
+
+证书校验走 `SSL_CTX_set_custom_verify`：把 BoringSSL 的整条证书链转成
+`SecCertificate`，用 `SecPolicyCreateSSL` + `SecTrustEvaluateWithError` 校验。
+`insecure: true` 时跳过（自检用自签证书）。
+
+## 包层与帧层
+
+包层（`QUICPacket.swift`）：
+
+- QUIC v1 长包头：Initial / 0-RTT / Handshake / Retry / Version Negotiation；
+- 短包头（1-RTT）；
+- varint 长度字段、4 字节包号（接收端按实际 PN 长度解码）；
+- 头保护：AES-128/256-ECB、ChaCha20；
+- AEAD：AES-128-GCM、AES-256-GCM、ChaCha20-Poly1305；
+- Retry 完整性标签（固定 key/nonce 的 AES-128-GCM）。
+
+帧层（`QUICFrames.swift`）已实现：
+
+`PADDING`、`PING`、`ACK`（含范围）、`RESET_STREAM`、`STOP_SENDING`、
+`CRYPTO`、`NEW_TOKEN`、`STREAM`（OFF/LEN/FIN 全组合）、`MAX_DATA`、
+`MAX_STREAM_DATA`、`MAX_STREAMS`、`DATA_BLOCKED`、`STREAM_DATA_BLOCKED`、
+`STREAMS_BLOCKED`、`NEW_CONNECTION_ID`、`RETIRE_CONNECTION_ID`、
+`PATH_CHALLENGE`、`PATH_RESPONSE`、`CONNECTION_CLOSE`（0x1c/0x1d）、
+`HANDSHAKE_DONE`、`DATAGRAM`（0x30/0x31）。
+
+## 连接层
+
+`SwiftQUICConnection` 在内部串行队列上跑完整状态机：
+
+- 独立包号空间：Initial / Handshake / Application；
+- ACK 立即发送（ACK-only 包不进在途字节数）；ACK 帧按范围压缩；
+- RTT：RFC 9002 的 `latest_rtt` / `smoothed_rtt` / `rttvar`，含
+  `ack_delay_exponent` 与 `max_ack_delay`；
+- 丢包恢复：包阈值 3、时间阈值 9/8 RTT、PTO（指数退避），按 sent packet
+  里记录的帧精确重传 CRYPTO/STREAM，控制帧按最新值重发；
+- 拥塞控制：NewReno（初始窗口 12000 字节，慢启动/拥塞避免/减半）；
+  阶段 2 会替换成 Brutal；
+- 流控：连接级 + 流级收发窗口，接收侧按消费量补发 `MAX_DATA` /
+  `MAX_STREAM_DATA`，发送侧受对端窗口限制；
+- 双向流：STREAM 数据按 offset 重组，FIN 半关闭，`RESET_STREAM` /
+  `STOP_SENDING` 映射为 `ProxyStream` 的失败；
+- Retry / Version Negotiation：校验后重建 TLS 与 Initial 密钥重试；
+- 空闲超时、握手超时、`CONNECTION_CLOSE` 收发；
+- qlog（JSON lines）：`transport:packet_sent/received`、
+  `recovery:packet_lost`、`recovery:metrics_updated`、
+  `recovery:loss_timer_expired`、`connectivity:*`。
+
+## 接口
+
+```swift
+var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
+config.serverName = "example.com"   // 可为 nil（IP）
+config.insecure = false
+config.qlogPath = "/tmp/quic.qlog"
+
+let connection = SwiftQUICConnection(host: "1.2.3.4", port: 443,
+                                     configuration: config)
+connection.start { result in /* 握手完成 / 失败 */ }
+
+let stream = connection.openStream()   // SwiftQUICStream: ProxyStream
+stream.send(data) { error in ... }
+stream.receive(maximumLength: 65536) { data, eof, error in ... }
+stream.finishSend()
+```
+
+- `SwiftQUICStream` 实现 `ProxyStream`，现有转发层可以像使用
+  `QUICProxyStream` 一样使用它；`onFailure` 也会在连接失败时触发。
+- 所有状态和回调都在 `connection.queue` 上执行，与现有原生客户端的
+  “内部串行队列”约定一致。
+- 命名带 `SwiftQUIC` 前缀，避免遮蔽 Network.framework 已有的
+  `QUICStream`（`ProxyTransport.swift` / `TUICDialer.swift` 用的是系统类型）。
+
+### 与现有 ngtcp2 栈的对应关系
+
+| ngtcp2 / 现有封装 | SwiftQUIC |
+| --- | --- |
+| `ngtcp2_conn_client_new` + connect | `SwiftQUICConnection.start` |
+| `ngtcp2_conn_open_bidi_stream` | `openStream()`（返回 `SwiftQUICStream`） |
+| `ngtcp2_conn_writev_stream` | `SwiftQUICStream.send` |
+| `ngtcp2_conn_read_stream` / 回调 | `receive(maximumLength:completion:)` |
+| `ngtcp2_conn_shutdown_stream_write` | `finishSend()` |
+| `ngtcp2_conn_shutdown_stream` | `cancel()` |
+| `ngtcp2_conn_get_conn_stat` | `statistics()` |
+| ngtcp2 + nghttp3 的 h3 层 | 阶段 1 不提供 h3，只提供裸流 |
+
+## 已验证范围
+
+自检环境：macOS arm64，本机 aioquic 回显服务端（`--alpn echo`，非 h3），
+自签 P-256 证书，`insecure = true`。
+
+```
+./scripts/run-swift-quic-selftest.sh
+```
+
+覆盖：
+
+1. RFC 9001 Appendix A 的 Initial 密钥向量（client/server key、iv、hp）。
+2. 真实 QUIC 1-RTT 握手，TLS 1.3，协商到 `TLS_AES_256_GCM_SHA384`
+   （cipher id `0x1302`），ALPN `echo`。
+3. 同一连接上两条客户端发起的双向流：
+   - 1 KB 回显逐字节一致；
+   - 64 KB 回显逐字节一致；
+   - `finishSend` 后收到服务端 FIN。
+4. Retry 路径（`RETRY=1`）：服务端返回 Retry，客户端校验完整性标签、
+   换 DCID、重建 Initial 密钥后完成握手与同样两条流。
+5. 丢包恢复：
+   - `LOSS=1 DROP=0.05`：4 次丢包，全部恢复；
+   - `LOSS=1 DROP=0.10 DELAY=3`：10 次丢包、2 次 PTO，1 KB/64 KB 回显
+     仍逐字节一致。
+
+一次普通运行的统计（`STATS` 行）：
+
+```
+packets_sent=106 packets_received=72 bytes_sent=74013 bytes_received=70293
+lost=0 pto=0 srtt=3.0ms cwnd=83300 inflight=105 alpns=echo cipher=0x1302
+```
+
+10% 丢包运行的一次统计（丢包随机，每次数字不同）：
+
+```
+packets_sent=107 packets_received=92 bytes_sent=85835 bytes_received=71054
+lost=10 pto=2 srtt=7.1ms cwnd=4134 inflight=105 alpns=echo cipher=0x1302
+```
+
+对应 qlog 事件计数：
+
+```
+connectivity:handshake_completed 1
+connectivity:handshake_confirmed 1
+recovery:packet_lost 10
+recovery:loss_timer_expired 2
+transport:packet_sent 107
+transport:packet_received 93
+```
+
+构建：按仓库约定手工维护 pbxproj（未跑 xcodegen），新增源文件已加入
+`SDPNE` target 的 Sources 与 SwiftQUIC group。Release 构建命令：
+
+```
+xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
+  CONFIGURATION_BUILD_DIR="$PWD/build/swift-quic" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+```
+
+## 未实现 / 已知边界（阶段 2+）
+
+- **0-RTT / session resumption**：BoringSSL 已能处理
+  NewSessionTicket（post-handshake CRYPTO 会喂给
+  `SSL_process_quic_post_handshake`），但没有 session ticket 存储、
+  没有 0-RTT 密钥/发送路径。
+- **连接迁移**：没有路径验证、没有 CID 轮换、没有 `NEW_CONNECTION_ID`
+  切换；`PATH_CHALLENGE` 只做应答。服务端给的新 CID 只记入 qlog。
+- **自定义拥塞控制 / Brutal**：当前是 NewReno，没有 pacing、没有
+  ECN、没有 PMTU 发现。阶段 2 的目标接口会在拥塞控制层替换。
+- **密钥更新（Key Update）**：不处理 Key Phase 变化。
+- **DATAGRAM 公共 API**：帧能解析，但还没有 `receiveDatagram` /
+  `sendDatagram` 接口；Hysteria2 的 UDP 需要它。
+- **服务端主动开的流**：只支持客户端发起的双向流（id % 4 == 0）；
+  服务端发起的双向/单向流数据会被忽略（按连接级流控计数）。
+- **HTTP/3**：没有 h3 帧层。自检用 ALPN `echo`；接 MASQUE/TUIC 需要
+  另行实现或保留 nghttp3。
+- **服务端模式**：只实现客户端。
+- **stateless reset / preferred address / NEW_TOKEN 使用 / RETIRE_CONNECTION_ID
+  处理**：未实现。
+- **证书校验的线上验证**：代码用 SecTrust 校验链与主机名，但自检用自签
+  证书走 `insecure`；尚未对公网 CA 证书做自动化验证。
+- **多连接 ID / 多路径**：单 DCID、单路径。
+- 依赖：BoringSSL 来自 `Vendor/SDPTransport.xcframework`。新栈不再调用
+  ngtcp2/nghttp3，但仍链接该 framework 以取得 BoringSSL 符号；后续可把
+  BoringSSL 单独打包，彻底去掉这个预编译依赖。
+
+## 后续切换建议
+
+1. 先让 Hysteria2 / TUIC 的拨号器在编译期可选新栈（配置开关），用真实
+   节点跑 1 KB/64 KB/大流量回归。
+2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
+3. 阶段 2 在 `SwiftQUICConnection` 里把 NewReno 换成可插拔拥塞控制，
+   实现 Brutal 的固定速率发送与 ACK 驱动；再加 0-RTT ticket 缓存和
+   连接迁移（CID + PATH_CHALLENGE）。

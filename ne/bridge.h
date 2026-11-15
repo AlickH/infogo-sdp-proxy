@@ -14,4 +14,6 @@
 #import "Proxy/RealityTLS.h"
 // OpenVPN 控制通道的 TLS（BoringSSL + memory BIO，ObjC++ 实现）
 #import "Merged/OpenVPNTLS.h"
+// SwiftQUIC：Swift 自实现 QUIC 传输层 + BoringSSL TLS 桥（阶段 1，尚未接入拨号）
+#import "Proxy/SwiftQUIC/QUICTLSBridge.h"
 #endif

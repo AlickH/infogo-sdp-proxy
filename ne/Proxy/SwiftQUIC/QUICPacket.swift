@@ -1,0 +1,350 @@
+import Foundation
+
+enum QUICLongPacketType: UInt8 {
+    case initial = 0
+    case zeroRTT = 1
+    case handshake = 2
+    case retry = 3
+
+    var encryptionLevel: Int {
+        switch self {
+        case .initial: return 0
+        case .zeroRTT: return 1
+        case .handshake: return 2
+        case .retry: return 0
+        }
+    }
+}
+
+enum QUICPacketKind {
+    case long(QUICLongPacketType)
+    case short
+    case versionNegotiation
+}
+
+/// 解析后的包头（PN 长度和 PN 值要拆掉头保护才知道）。
+struct QUICPacketHeader {
+    let kind: QUICPacketKind
+    let version: UInt32
+    let destinationConnectionID: [UInt8]
+    let sourceConnectionID: [UInt8]
+    let token: [UInt8]
+    let packetNumberOffset: Int
+    let payloadOffset: Int
+    let bytes: [UInt8]
+
+    var isLong: Bool {
+        if case .short = kind { return false }
+        return true
+    }
+
+    var longType: QUICLongPacketType? {
+        if case .long(let type) = kind { return type }
+        return nil
+    }
+}
+
+/// 去掉头保护并完成 AEAD 解密后的包。
+struct QUICDecryptedPacket {
+    let kind: QUICPacketKind
+    let packetNumber: UInt64
+    let packetNumberLength: Int
+    let payload: [UInt8]
+    let bytes: [UInt8]
+    /// 长头包的 SCID；短头包为 nil。
+    let sourceConnectionID: [UInt8]?
+}
+
+enum QUICPacketCodec {
+    static let version1: UInt32 = 0x00000001
+
+    // MARK: - 解析
+
+    static func parseHeader(datagram: [UInt8], offset: Int,
+                            destinationConnectionIDLength: Int) throws -> QUICPacketHeader {
+        guard offset < datagram.count else {
+            throw QUICError.protocolViolation("空数据报")
+        }
+        let first = datagram[offset]
+        if first & 0x80 == 0 {
+            let dcidLength = destinationConnectionIDLength
+            let pnOffset = offset + 1 + dcidLength
+            guard pnOffset <= datagram.count else {
+                throw QUICError.protocolViolation("短包头被截断")
+            }
+            let dcid = Array(datagram[(offset + 1)..<pnOffset])
+            let bytes = Array(datagram[offset...])
+            return QUICPacketHeader(kind: .short, version: version1,
+                                    destinationConnectionID: dcid,
+                                    sourceConnectionID: [], token: [],
+                                    packetNumberOffset: 1 + dcidLength,
+                                    payloadOffset: bytes.count, bytes: bytes)
+        }
+
+        var cursor = offset + 1
+        guard cursor + 4 <= datagram.count else {
+            throw QUICError.protocolViolation("长包头被截断")
+        }
+        let version = UInt32(datagram[cursor]) << 24 |
+            UInt32(datagram[cursor + 1]) << 16 |
+            UInt32(datagram[cursor + 2]) << 8 |
+            UInt32(datagram[cursor + 3])
+        cursor += 4
+
+        func readLengthByte() throws -> Int {
+            guard cursor < datagram.count else {
+                throw QUICError.protocolViolation("连接 ID 长度缺失")
+            }
+            let length = Int(datagram[cursor])
+            cursor += 1
+            return length
+        }
+
+        let dcidLength = try readLengthByte()
+        guard dcidLength <= 20, cursor + dcidLength <= datagram.count else {
+            throw QUICError.protocolViolation("目标连接 ID 非法")
+        }
+        let dcid = Array(datagram[cursor..<cursor + dcidLength])
+        cursor += dcidLength
+        let scidLength = try readLengthByte()
+        guard scidLength <= 20, cursor + scidLength <= datagram.count else {
+            throw QUICError.protocolViolation("源连接 ID 非法")
+        }
+        let scid = Array(datagram[cursor..<cursor + scidLength])
+        cursor += scidLength
+
+        if version == 0 {
+            let bytes = Array(datagram[offset...])
+            return QUICPacketHeader(kind: .versionNegotiation, version: 0,
+                                    destinationConnectionID: dcid,
+                                    sourceConnectionID: scid, token: [],
+                                    packetNumberOffset: 0, payloadOffset: 0,
+                                    bytes: bytes)
+        }
+
+        let type = QUICLongPacketType(rawValue: (first >> 4) & 0x03) ?? .initial
+        if type == .retry {
+            guard datagram.count - offset >= 16 else {
+                throw QUICError.protocolViolation("Retry 包被截断")
+            }
+            let token = Array(datagram[cursor..<(datagram.count - 16)])
+            let bytes = Array(datagram[offset...])
+            return QUICPacketHeader(kind: .long(.retry), version: version,
+                                    destinationConnectionID: dcid,
+                                    sourceConnectionID: scid, token: token,
+                                    packetNumberOffset: 0,
+                                    payloadOffset: bytes.count - 16, bytes: bytes)
+        }
+
+        var token: [UInt8] = []
+        if type == .initial {
+            var reader = QUICReader(datagram, offset: cursor)
+            let tokenLength = try reader.readLength(2048)
+            token = try reader.readBytes(tokenLength)
+            cursor = reader.offset
+        }
+        var reader = QUICReader(datagram, offset: cursor)
+        let packetLength = try reader.readLength(Int64(datagram.count))
+        let pnOffset = reader.offset
+        let payloadOffset = pnOffset + packetLength
+        guard payloadOffset <= datagram.count else {
+            throw QUICError.protocolViolation("长头包长度超出数据报")
+        }
+        let bytes = Array(datagram[offset..<payloadOffset])
+        return QUICPacketHeader(kind: .long(type), version: version,
+                                destinationConnectionID: dcid,
+                                sourceConnectionID: scid, token: token,
+                                packetNumberOffset: pnOffset - offset,
+                                payloadOffset: bytes.count, bytes: bytes)
+    }
+
+    // MARK: - 去头保护 + 解密
+
+    static func removeProtectionAndDecrypt(header: QUICPacketHeader,
+                                           keys: QUICPacketProtection,
+                                           largestReceived: UInt64?) throws
+        -> QUICDecryptedPacket? {
+        let bytes = header.bytes
+        let pnOffset = header.packetNumberOffset
+        let sampleOffset = pnOffset + 4
+        guard sampleOffset + 16 <= bytes.count else {
+            throw QUICError.protocolViolation("数据包太短，无法取头保护 sample")
+        }
+        let sample = Array(bytes[sampleOffset..<sampleOffset + 16])
+        let mask = keys.headerMask(sample: sample)
+        let firstMask: UInt8 = header.isLong ? 0x0f : 0x1f
+        let first = bytes[0] ^ (mask[0] & firstMask)
+        // v1 的保留位必须为 0；短头包的 Key Phase 变化（密钥更新）阶段 1 不支持。
+        if header.isLong {
+            guard first & 0x0c == 0 else {
+                throw QUICError.protocolViolation("长头包保留位非 0")
+            }
+        } else {
+            guard first & 0x18 == 0 else {
+                throw QUICError.protocolViolation("短头包保留位非 0")
+            }
+            guard first & 0x04 == 0 else {
+                throw QUICError.protocolViolation("不支持 QUIC Key Update")
+            }
+        }
+        let pnLength = Int(first & 0x03) + 1
+        guard pnOffset + pnLength <= bytes.count else {
+            throw QUICError.protocolViolation("包号被截断")
+        }
+        var truncated: UInt64 = 0
+        var plainPacketNumber: [UInt8] = []
+        for index in 0..<pnLength {
+            let plain = bytes[pnOffset + index] ^ mask[1 + index]
+            plainPacketNumber.append(plain)
+            truncated = truncated << 8 | UInt64(plain)
+        }
+        let packetNumber = decodePacketNumber(truncated: truncated, length: pnLength,
+                                              largestReceived: largestReceived)
+
+        var aad = Array(bytes[0..<pnOffset])
+        aad[0] = first
+        aad.append(contentsOf: plainPacketNumber)
+        let ciphertext = Array(bytes[(pnOffset + pnLength)...])
+        guard let plaintext = keys.open(packetNumber: packetNumber, header: aad,
+                                        ciphertext: ciphertext) else {
+            return nil
+        }
+        return QUICDecryptedPacket(kind: header.kind, packetNumber: packetNumber,
+                                   packetNumberLength: pnLength,
+                                   payload: plaintext, bytes: bytes,
+                                   sourceConnectionID: header.isLong
+                                       ? header.sourceConnectionID : nil)
+    }
+
+    static func decodePacketNumber(truncated: UInt64, length: Int,
+                                   largestReceived: UInt64?) -> UInt64 {
+        guard let largest = largestReceived else { return truncated }
+        let expected = largest &+ 1
+        let window = UInt64(1) << (length * 8)
+        let half = window >> 1
+        let mask = window - 1
+        var candidate = (expected & ~mask) | truncated
+        if candidate &+ half <= expected {
+            candidate &+= window
+        } else if candidate > expected &+ half {
+            candidate &-= window
+        }
+        return candidate
+    }
+
+    // MARK: - 构造
+
+    static func buildLong(type: QUICLongPacketType, destinationConnectionID: [UInt8],
+                          sourceConnectionID: [UInt8], token: [UInt8],
+                          packetNumber: UInt64, frames: [UInt8],
+                          keys: QUICPacketProtection, padTo: Int? = nil) -> [UInt8] {
+        var base: [UInt8] = []
+        base.append(0xc0 | (type.rawValue << 4) | 0x03)
+        appendUInt32(version1, to: &base)
+        base.append(UInt8(destinationConnectionID.count))
+        base.append(contentsOf: destinationConnectionID)
+        base.append(UInt8(sourceConnectionID.count))
+        base.append(contentsOf: sourceConnectionID)
+        if type == .initial {
+            QUICVarint.append(UInt64(token.count), to: &base)
+            base.append(contentsOf: token)
+        }
+
+        var payload = frames
+        let packetNumberLength = 4
+        func assemble() -> [UInt8] {
+            let lengthValue = UInt64(packetNumberLength + payload.count + keys.suite.tagLength)
+            var header = base
+            QUICVarint.append(lengthValue, to: &header)
+            let pnOffset = header.count
+            appendUInt32(UInt32(truncatingIfNeeded: packetNumber), to: &header)
+            let aad = header
+            guard let ciphertext = keys.seal(packetNumber: packetNumber, header: aad,
+                                             payload: payload) else {
+                fatalError("QUIC AEAD 加密失败")
+            }
+            var packet = header
+            packet.append(contentsOf: ciphertext)
+            applyHeaderProtection(packet: &packet, pnOffset: pnOffset,
+                                  pnLength: packetNumberLength, keys: keys,
+                                  longHeader: true)
+            return packet
+        }
+
+        guard let padTo else { return assemble() }
+        while true {
+            let packet = assemble()
+            if packet.count >= padTo { return packet }
+            payload.append(contentsOf: repeatElement(0, count: padTo - packet.count))
+        }
+    }
+
+    static func buildShort(destinationConnectionID: [UInt8], packetNumber: UInt64,
+                           frames: [UInt8], keys: QUICPacketProtection) -> [UInt8] {
+        let packetNumberLength = 4
+        var header: [UInt8] = [0x40 | 0x03]
+        header.append(contentsOf: destinationConnectionID)
+        let pnOffset = header.count
+        appendUInt32(UInt32(truncatingIfNeeded: packetNumber), to: &header)
+        let aad = header
+        guard let ciphertext = keys.seal(packetNumber: packetNumber, header: aad,
+                                         payload: frames) else {
+            fatalError("QUIC AEAD 加密失败")
+        }
+        var packet = header
+        packet.append(contentsOf: ciphertext)
+        applyHeaderProtection(packet: &packet, pnOffset: pnOffset,
+                              pnLength: packetNumberLength, keys: keys,
+                              longHeader: false)
+        return packet
+    }
+
+    private static func applyHeaderProtection(packet: inout [UInt8], pnOffset: Int,
+                                              pnLength: Int,
+                                              keys: QUICPacketProtection,
+                                              longHeader: Bool) {
+        let sampleOffset = pnOffset + 4
+        guard sampleOffset + 16 <= packet.count else {
+            fatalError("QUIC 数据包太短，无法做头保护")
+        }
+        let mask = keys.headerMask(sample: Array(packet[sampleOffset..<sampleOffset + 16]))
+        packet[0] ^= mask[0] & (longHeader ? 0x0f : 0x1f)
+        for index in 0..<pnLength {
+            packet[pnOffset + index] ^= mask[1 + index]
+        }
+    }
+
+    static func appendUInt32(_ value: UInt32, to bytes: inout [UInt8]) {
+        bytes.append(UInt8(value >> 24))
+        bytes.append(UInt8((value >> 16) & 0xff))
+        bytes.append(UInt8((value >> 8) & 0xff))
+        bytes.append(UInt8(value & 0xff))
+    }
+
+    static func appendUInt64(_ value: UInt64, to bytes: inout [UInt8]) {
+        for shift in stride(from: 56, through: 0, by: -8) {
+            bytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+        }
+    }
+
+    /// 版本协商包里的版本列表（第一个除外，因为首字段是我们发的版本）。
+    static func offeredVersions(from header: QUICPacketHeader) -> [UInt32] {
+        guard case .versionNegotiation = header.kind else { return [] }
+        var reader = QUICReader(header.bytes)
+        do {
+            _ = try reader.readByte()
+            _ = try reader.readUInt32()
+            let dcidLength = Int(try reader.readByte())
+            _ = try reader.readBytes(dcidLength)
+            let scidLength = Int(try reader.readByte())
+            _ = try reader.readBytes(scidLength)
+            var versions: [UInt32] = []
+            while reader.remaining >= 4 {
+                versions.append(try reader.readUInt32())
+            }
+            return versions
+        } catch {
+            return []
+        }
+    }
+}
