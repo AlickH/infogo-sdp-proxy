@@ -175,6 +175,7 @@ struct ProxiesPane: View {
         switch type.lowercased() {
         case "sdp": return "shield.lefthalf.filled"
         case "wireguard", "wg": return "lock.shield"
+        case "openvpn": return "lock.shield.fill"
         case "tailscale", "ts": return "network"
         default: return "globe"
         }

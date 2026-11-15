@@ -709,6 +709,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             return index == 0 ? ZeroTierEngine(name: id) : nil
         case "et":
             return EasyTierEngine(name: id)
+        case "openvpn":
+            // 原生 L3 隧道（TLS 控制通道 + P_DATA_V2 数据通道）
+            return OpenVPNEngine(name: id)
         default:
             // 流式代理不使用这里——它们由**一个**共享引擎承载，
             // 见 streamEngine 与 registerStreamProxies。
@@ -759,7 +762,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         if t == "wireguard" || t == "wg"
             || t == "tailscale" || t == "ts"
             || t == "zerotier" || t == "zt"
-            || t == "easytier" || t == "et" { return false }
+            || t == "easytier" || t == "et"
+            || t == "openvpn" { return false }
         return engineKind(forType: type) != nil
     }
 
@@ -826,6 +830,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "tailscale", "ts": return "ts"
         case "zerotier", "zt": return "zt"
         case "easytier", "et": return "et"
+        case "openvpn": return "openvpn"
         // 流式代理：类型名直接透传给 mihomo 的 adapter。
         // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
         // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
@@ -836,7 +841,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "http", "https", "socks5", "socks5-tls", "shadowsocks",
              "trojan", "vmess", "vless", "ss", "ssr",
              "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",
-             "masque", "trusttunnel", "shadowquic", "mieru", "openvpn", "sudoku":
+             "masque", "trusttunnel", "shadowquic", "mieru", "sudoku":
             return type.lowercased()
         default: return nil
         }
@@ -959,6 +964,28 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 用户显式写了就用用户的。
             if let v = fields["gateway"] { out["gateways"] = list("gateway") }
             if let v = fields["token"] { out["token"] = v }
+        case "openvpn":
+            // 字段名与 mihomo 的 OpenVPNOption / client.ovpn 保持一致。
+            // ca/cert/key/tls-auth 等既接受内联 PEM，也接受文件路径
+            // （沙箱里只能读容器内路径）；运行时可从 ne-config.json 覆盖。
+            for key in ["server", "proto", "cipher", "auth", "username", "password",
+                        "key-direction", "tls-auth", "tls-crypt", "tls-crypt-v2",
+                        "ca", "cert", "key", "data-ciphers", "data-ciphers-fallback"] {
+                if let v = fields[key], !v.isEmpty { out[key] = v }
+            }
+            // 常见的 camelCase 别名
+            if out["tls-auth"] == nil, let v = fields["tlsAuth"] { out["tls-auth"] = v }
+            if out["tls-crypt"] == nil, let v = fields["tlsCrypt"] { out["tls-crypt"] = v }
+            if out["tls-crypt-v2"] == nil, let v = fields["tlsCryptV2"] { out["tls-crypt-v2"] = v }
+            if out["key-direction"] == nil, let v = fields["keyDirection"] { out["key-direction"] = v }
+            if let v = int("port") { out["port"] = v }
+            if let v = int("mtu") { out["mtu"] = v }
+            if let v = int("ping") { out["ping"] = v }
+            if let v = int("ping-restart") ?? int("pingRestart") { out["ping-restart"] = v }
+            if let v = fields["comp-lzo"] ?? fields["compLZO"] { out["comp-lzo"] = v }
+            out["routes"] = list("routes")
+            out["addresses"] = list("address") + list("addresses")
+            out["dns"] = list("dns")
         default:
             break
         }

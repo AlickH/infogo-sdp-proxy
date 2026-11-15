@@ -153,6 +153,7 @@ struct Profile: Equatable {
         case "sdp": return "sdp"
         case "wireguard", "wg": return "wg"
         case "tailscale", "ts": return "ts"
+        case "openvpn": return "openvpn"
         default: return nil
         }
     }
@@ -208,6 +209,7 @@ struct Profile: Equatable {
             "address", "allowedIPs", "gateway", "token", "authKey",
             "hostname", "controlURL", "sni", "servername", "obfs",
             "obfs-password", "auth", "up", "down",
+            "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
         ]
 
         /// 布尔字段：表单里渲染成开关，而不是让用户手打 true / false。
@@ -235,6 +237,8 @@ struct Profile: Equatable {
                 return ["networkID"]
             case "easytier":
                 return ["networkName"]
+            case "openvpn":
+                return ["server", "port", "ca"]
             default:
                 // 流式代理：至少要有服务器和端口
                 return ["server", "port"]
@@ -465,6 +469,33 @@ struct Profile: Equatable {
                     .init("obfs-param", "混淆参数"),
                 ]
 
+            case "openvpn":
+                // 字段名与 mihomo 的 OpenVPNOption / client.ovpn 一致。
+                // ca/cert/key/tls-* 填内联 PEM 或文件路径（沙箱内需可读）。
+                return [
+                    .init("server", "服务器"),
+                    .init("port", "端口", hint: "1194"),
+                    .init("proto", "协议", hint: "udp / tcp"),
+                    .init("cipher", "数据加密", hint: "AES-256-GCM"),
+                    .init("data-ciphers", "候选加密", hint: "AES-256-GCM:AES-128-GCM"),
+                    .init("data-ciphers-fallback", "回退加密", hint: "AES-128-CBC"),
+                    .init("auth", "HMAC", hint: "SHA256"),
+                    .init("ca", "CA 证书", hint: "内联 PEM 或文件路径", secret: true),
+                    .init("cert", "客户端证书", hint: "内联 PEM 或文件路径", secret: true),
+                    .init("key", "客户端私钥", hint: "内联 PEM 或文件路径", secret: true),
+                    .init("tls-auth", "tls-auth 密钥", hint: "静态密钥文本或文件路径", secret: true),
+                    .init("tls-crypt", "tls-crypt 密钥", hint: "静态密钥文本或文件路径", secret: true),
+                    .init("tls-crypt-v2", "tls-crypt-v2 密钥", hint: "客户端 PEM 或文件路径", secret: true),
+                    .init("key-direction", "key-direction", hint: "1 / 0"),
+                    .init("username", "用户名"),
+                    .init("password", "密码", secret: true),
+                    .init("routes", "路由", hint: "10.8.0.0/24，可逗号分隔"),
+                    .init("address", "内网地址（可选）", hint: "通常由服务端 PUSH"),
+                    .init("dns", "DNS", hint: "服务端未推送时使用"),
+                    .init("mtu", "MTU", hint: "1500"),
+                    .init("ping", "保活秒数", hint: "通常由服务端 PUSH"),
+                ]
+
             case "easytier":
                 return [
                     .init("network-name", "网络名称"),
@@ -568,6 +599,7 @@ struct Profile: Equatable {
                 ("tailscale", "Tailscale"),
                 ("zerotier", "ZeroTier"),
                 ("easytier", "EasyTier"),
+                ("openvpn", "OpenVPN"),
                 ("sdp", "SDP"),
             ]),
         ]

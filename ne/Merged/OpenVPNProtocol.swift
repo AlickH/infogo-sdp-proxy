@@ -1,0 +1,1258 @@
+import Foundation
+import CommonCrypto
+import CryptoKit
+
+// MARK: - 错误
+
+enum OVPNError: LocalizedError {
+    case config(String)
+    case protocolViolation(String)
+    case crypto(String)
+    case tls(String)
+    case authentication(String)
+    case serverTerminated(String)
+    case timeout(String)
+    case closed
+
+    var errorDescription: String? {
+        switch self {
+        case .config(let s): return "OpenVPN 配置无效：\(s)"
+        case .protocolViolation(let s): return "OpenVPN 协议错误：\(s)"
+        case .crypto(let s): return "OpenVPN 加密失败：\(s)"
+        case .tls(let s): return "OpenVPN TLS：\(s)"
+        case .authentication(let s): return "OpenVPN 认证失败：\(s)"
+        case .serverTerminated(let s): return "OpenVPN 服务端终止：\(s)"
+        case .timeout(let s): return "OpenVPN 超时：\(s)"
+        case .closed: return "OpenVPN 已关闭"
+        }
+    }
+}
+
+// MARK: - 常量
+
+enum OVPN {
+    static let keyIDMask: UInt8 = 0x07
+    static let opcodeShift: UInt8 = 3
+    static let sessionIDSize = 8
+    static let reliableAckSize = 8
+    static let controlSendAckMax = 4
+    static let reliableCapacity = 12
+    static let maxTLSControlPayload = 1100
+    static let dataTagSize = 16
+    static let dataIVSize = 12
+    static let cbcIVSize = 16
+    static let replayWindow = 64
+    static let peerIDUnset: UInt32 = 0xFFFFFF
+    static let controlReplayWindow = 64
+    static let staticKeySize = 256
+    static let keySlotSize = 128
+    /// 服务端默认的 lame-duck（旧密钥）过渡窗口
+    static let transitionWindow: TimeInterval = 3600
+    /// 无 peer 证据时把出向密钥切到新 epoch 的最长等待
+    static let authDeferredExpire: TimeInterval = 60
+    /// 数据通道 keepalive ping 的固定载荷（OpenVPN PING_STRING）
+    static let pingPayload: [UInt8] = [
+        0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb,
+        0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
+    ]
+
+    static func opcodeByte(_ opcode: OVPNOpcode, keyID: UInt8) -> UInt8 {
+        (opcode.rawValue << opcodeShift) | (keyID & keyIDMask)
+    }
+
+    static func parseOpcode(_ byte: UInt8) -> (opcode: OVPNOpcode?, keyID: UInt8) {
+        (OVPNOpcode(rawValue: byte >> opcodeShift), byte & keyIDMask)
+    }
+
+    /// OpenVPN 的 key epoch 顺序：0 -> 1 -> ... -> 7 -> 1（0 只用于初始 epoch）
+    static func nextKeyID(_ current: UInt8) -> UInt8 {
+        let next = (current &+ 1) & keyIDMask
+        return next == 0 ? 1 : next
+    }
+}
+
+enum OVPNOpcode: UInt8 {
+    case controlHardResetClientV1 = 1
+    case controlHardResetServerV1 = 2
+    case controlSoftResetV1 = 3
+    case controlV1 = 4
+    case ackV1 = 5
+    case dataV1 = 6
+    case controlHardResetClientV2 = 7
+    case controlHardResetServerV2 = 8
+    case dataV2 = 9
+    case controlHardResetClientV3 = 10
+    case controlWKCV1 = 11
+
+    var isControl: Bool {
+        switch self {
+        case .dataV1, .dataV2: return false
+        default: return true
+        }
+    }
+
+    var hasMessageID: Bool { isControl && self != .ackV1 }
+
+    var name: String {
+        switch self {
+        case .controlHardResetClientV1: return "P_CONTROL_HARD_RESET_CLIENT_V1"
+        case .controlHardResetServerV1: return "P_CONTROL_HARD_RESET_SERVER_V1"
+        case .controlSoftResetV1: return "P_CONTROL_SOFT_RESET_V1"
+        case .controlV1: return "P_CONTROL_V1"
+        case .ackV1: return "P_ACK_V1"
+        case .dataV1: return "P_DATA_V1"
+        case .dataV2: return "P_DATA_V2"
+        case .controlHardResetClientV2: return "P_CONTROL_HARD_RESET_CLIENT_V2"
+        case .controlHardResetServerV2: return "P_CONTROL_HARD_RESET_SERVER_V2"
+        case .controlHardResetClientV3: return "P_CONTROL_HARD_RESET_CLIENT_V3"
+        case .controlWKCV1: return "P_CONTROL_WKC_V1"
+        }
+    }
+}
+
+// MARK: - 字节读写
+
+struct OVPNWriter {
+    var bytes: [UInt8] = []
+
+    mutating func u8(_ v: UInt8) { bytes.append(v) }
+    mutating func u16(_ v: UInt16) { bytes.append(UInt8(v >> 8)); bytes.append(UInt8(v & 0xFF)) }
+    mutating func u32(_ v: UInt32) {
+        bytes.append(UInt8((v >> 24) & 0xFF))
+        bytes.append(UInt8((v >> 16) & 0xFF))
+        bytes.append(UInt8((v >> 8) & 0xFF))
+        bytes.append(UInt8(v & 0xFF))
+    }
+    mutating func append(_ v: [UInt8]) { bytes.append(contentsOf: v) }
+}
+
+struct OVPNReader {
+    let bytes: [UInt8]
+    var offset: Int
+
+    init(_ bytes: [UInt8], offset: Int = 0) {
+        self.bytes = bytes
+        self.offset = offset
+    }
+
+    var remaining: Int { bytes.count - offset }
+
+    mutating func read(_ n: Int) throws -> [UInt8] {
+        guard n >= 0, remaining >= n else {
+            throw OVPNError.protocolViolation("报文被截断（需要 \(n) 字节，剩 \(remaining)）")
+        }
+        let out = Array(bytes[offset..<(offset + n)])
+        offset += n
+        return out
+    }
+
+    mutating func u8() throws -> UInt8 {
+        guard remaining >= 1 else { throw OVPNError.protocolViolation("报文被截断") }
+        let v = bytes[offset]
+        offset += 1
+        return v
+    }
+
+    mutating func u16() throws -> UInt16 {
+        let v = try read(2)
+        return UInt16(v[0]) << 8 | UInt16(v[1])
+    }
+
+    mutating func u32() throws -> UInt32 {
+        let v = try read(4)
+        return UInt32(v[0]) << 24 | UInt32(v[1]) << 16 | UInt32(v[2]) << 8 | UInt32(v[3])
+    }
+}
+
+// MARK: - 数据通道算法
+
+enum OVPNCipher: String, CaseIterable {
+    case aes128gcm = "AES-128-GCM"
+    case aes192gcm = "AES-192-GCM"
+    case aes256gcm = "AES-256-GCM"
+    case aes128cbc = "AES-128-CBC"
+    case aes192cbc = "AES-192-CBC"
+    case aes256cbc = "AES-256-CBC"
+    case chacha20poly1305 = "CHACHA20-POLY1305"
+
+    static func named(_ raw: String) -> OVPNCipher? {
+        let s = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        if s == "AES-CBC" { return .aes128cbc }
+        return OVPNCipher(rawValue: s)
+    }
+
+    var keyLength: Int {
+        switch self {
+        case .aes256gcm, .aes256cbc, .chacha20poly1305: return 32
+        case .aes192gcm, .aes192cbc: return 24
+        default: return 16
+        }
+    }
+
+    var isAEAD: Bool {
+        switch self {
+        case .aes128gcm, .aes192gcm, .aes256gcm, .chacha20poly1305: return true
+        default: return false
+        }
+    }
+}
+
+enum OVPNAuth: String {
+    case md5 = "MD5"
+    case sha1 = "SHA1"
+    case sha256 = "SHA256"
+    case sha384 = "SHA384"
+    case sha512 = "SHA512"
+
+    static func named(_ raw: String) -> OVPNAuth? {
+        var s = raw.trimmingCharacters(in: .whitespaces).uppercased()
+        if s == "" { return .sha256 }
+        if s == "SHA-1" { s = "SHA1" }
+        return OVPNAuth(rawValue: s)
+    }
+
+    var tagSize: Int {
+        switch self {
+        case .md5: return 16
+        case .sha1: return 20
+        case .sha256: return 32
+        case .sha384: return 48
+        case .sha512: return 64
+        }
+    }
+
+    var hmacAlgorithm: CCHmacAlgorithm {
+        switch self {
+        case .md5: return CCHmacAlgorithm(kCCHmacAlgMD5)
+        case .sha1: return CCHmacAlgorithm(kCCHmacAlgSHA1)
+        case .sha256: return CCHmacAlgorithm(kCCHmacAlgSHA256)
+        case .sha384: return CCHmacAlgorithm(kCCHmacAlgSHA384)
+        case .sha512: return CCHmacAlgorithm(kCCHmacAlgSHA512)
+        }
+    }
+}
+
+/// HMAC。OpenVPN 控制通道/数据通道的 MAC 都只用这一种构造。
+func ovpnHMAC(_ auth: OVPNAuth, key: [UInt8], chunks: [[UInt8]]) -> [UInt8] {
+    var ctx = CCHmacContext()
+    key.withUnsafeBytes { raw in
+        CCHmacInit(&ctx, auth.hmacAlgorithm, raw.baseAddress, key.count)
+    }
+    for chunk in chunks where !chunk.isEmpty {
+        chunk.withUnsafeBytes { raw in
+            CCHmacUpdate(&ctx, raw.baseAddress, chunk.count)
+        }
+    }
+    var out = [UInt8](repeating: 0, count: auth.tagSize)
+    out.withUnsafeMutableBytes { raw in
+        CCHmacFinal(&ctx, raw.baseAddress)
+    }
+    return out
+}
+
+func ovpnConstantTimeEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {
+    guard a.count == b.count else { return false }
+    var diff: UInt8 = 0
+    for i in 0..<a.count { diff |= a[i] ^ b[i] }
+    return diff == 0
+}
+
+// MARK: - 控制通道保护（tls-auth / tls-crypt / tls-crypt-v2）
+
+protocol OVPNControlCryptor: AnyObject {
+    func wrap(header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) throws -> [UInt8]
+    func unwrap(_ packet: [UInt8]) throws -> (header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8])
+}
+
+/// --tls-auth：HMAC 覆盖「packet-id + 时间戳 + 头 + 明文」，密钥取自
+/// 静态密钥槽里 HMAC 半区的 digest-size 个字节。
+final class OVPNTLSAuth: OVPNControlCryptor {
+    private let auth: OVPNAuth
+    private let encryptKey: [UInt8]
+    private let decryptKey: [UInt8]
+
+    init(staticKey: [UInt8], keyDirection: String, auth: OVPNAuth) throws {
+        guard staticKey.count == OVPN.staticKeySize else {
+            throw OVPNError.config("tls-auth 静态密钥必须是 256 字节，实际 \(staticKey.count)")
+        }
+        guard ["0", "1", ""].contains(keyDirection) else {
+            throw OVPNError.config("key-direction 只能是 0 / 1 / 留空")
+        }
+        self.auth = auth
+        let key0 = Array(staticKey[0..<OVPN.keySlotSize])
+        let key1 = Array(staticKey[OVPN.keySlotSize..<OVPN.staticKeySize])
+        let encrypt: [UInt8]
+        let decrypt: [UInt8]
+        switch keyDirection {
+        case "1": encrypt = key1; decrypt = key0
+        case "0": encrypt = key0; decrypt = key1
+        default: encrypt = key0; decrypt = key0
+        }
+        let n = auth.tagSize
+        self.encryptKey = Array(encrypt[64..<(64 + n)])
+        self.decryptKey = Array(decrypt[64..<(64 + n)])
+    }
+
+    func wrap(header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) throws -> [UInt8] {
+        guard header.count == OVPN.sessionIDSize + 1 else {
+            throw OVPNError.protocolViolation("控制通道头长度错误")
+        }
+        var pid = [UInt8]()
+        pid.append(contentsOf: ovpnBigEndian(packetID))
+        pid.append(contentsOf: ovpnBigEndian(unixTime))
+        let tag = ovpnHMAC(auth, key: encryptKey, chunks: [pid, header, plaintext])
+        return header + tag + pid + plaintext
+    }
+
+    func unwrap(_ packet: [UInt8]) throws -> (header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) {
+        let headerSize = OVPN.sessionIDSize + 1
+        let minLen = headerSize + auth.tagSize + 8 + 1
+        guard packet.count >= minLen else { throw OVPNError.protocolViolation("tls-auth 报文太短") }
+        let header = Array(packet[0..<headerSize])
+        let tag = Array(packet[headerSize..<(headerSize + auth.tagSize)])
+        let pid = Array(packet[(headerSize + auth.tagSize)..<(headerSize + auth.tagSize + 8)])
+        let plaintext = Array(packet[(headerSize + auth.tagSize + 8)...])
+        let expect = ovpnHMAC(auth, key: decryptKey, chunks: [pid, header, plaintext])
+        guard ovpnConstantTimeEqual(tag, expect) else {
+            throw OVPNError.crypto("tls-auth 校验失败")
+        }
+        let packetID = ovpnReadUInt32(pid, 0)
+        let unixTime = ovpnReadUInt32(pid, 4)
+        return (header, packetID, unixTime, plaintext)
+    }
+}
+
+/// --tls-crypt：HMAC-SHA256 做完整性，AES-256-CTR 用 HMAC tag 的前 16 字节加密。
+final class OVPNTLSCrypt: OVPNControlCryptor {
+    private let encryptCipherKey: [UInt8]
+    private let encryptHMACKey: [UInt8]
+    private let decryptCipherKey: [UInt8]
+    private let decryptHMACKey: [UInt8]
+
+    init(staticKey: [UInt8], client: Bool) throws {
+        guard staticKey.count == OVPN.staticKeySize else {
+            throw OVPNError.config("tls-crypt 静态密钥必须是 256 字节，实际 \(staticKey.count)")
+        }
+        let key0 = Array(staticKey[0..<OVPN.keySlotSize])
+        let key1 = Array(staticKey[OVPN.keySlotSize..<OVPN.staticKeySize])
+        let encrypt = client ? key1 : key0
+        let decrypt = client ? key0 : key1
+        self.encryptCipherKey = Array(encrypt[0..<32])
+        self.encryptHMACKey = Array(encrypt[64..<96])
+        self.decryptCipherKey = Array(decrypt[0..<32])
+        self.decryptHMACKey = Array(decrypt[64..<96])
+    }
+
+    func wrap(header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) throws -> [UInt8] {
+        guard header.count == OVPN.sessionIDSize + 1 else {
+            throw OVPNError.protocolViolation("控制通道头长度错误")
+        }
+        var ad = header
+        ad.append(contentsOf: ovpnBigEndian(packetID))
+        ad.append(contentsOf: ovpnBigEndian(unixTime))
+        let tag = ovpnHMAC(.sha256, key: encryptHMACKey, chunks: [ad, plaintext])
+        let ciphertext = try ovpnAESCTR(key: encryptCipherKey, iv: Array(tag[0..<16]), data: plaintext)
+        return ad + tag + ciphertext
+    }
+
+    func unwrap(_ packet: [UInt8]) throws -> (header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) {
+        let headerSize = OVPN.sessionIDSize + 1
+        let adEnd = headerSize + 8
+        let tagEnd = adEnd + 32
+        guard packet.count >= tagEnd else { throw OVPNError.protocolViolation("tls-crypt 报文太短") }
+        let header = Array(packet[0..<headerSize])
+        let ad = Array(packet[0..<adEnd])
+        let tag = Array(packet[adEnd..<tagEnd])
+        let ciphertext = Array(packet[tagEnd...])
+        let plaintext = try ovpnAESCTR(key: decryptCipherKey, iv: Array(tag[0..<16]), data: ciphertext)
+        let expect = ovpnHMAC(.sha256, key: decryptHMACKey, chunks: [ad, plaintext])
+        guard ovpnConstantTimeEqual(tag, expect) else {
+            throw OVPNError.crypto("tls-crypt 校验失败")
+        }
+        let packetID = ovpnReadUInt32(packet, headerSize)
+        let unixTime = ovpnReadUInt32(packet, headerSize + 4)
+        return (header, packetID, unixTime, plaintext)
+    }
+}
+
+/// --tls-crypt-v2：控制通道加密与 tls-crypt v1 完全相同；差别是首次
+/// hard reset（opcode V3）后面要附加 PEM 里的 wrapped client key。
+final class OVPNTLSCryptV2: OVPNControlCryptor {
+    let crypt: OVPNTLSCrypt
+    let wrappedClientKey: [UInt8]
+
+    init(keyMaterial: [UInt8], wrappedClientKey: [UInt8]) throws {
+        guard keyMaterial.count == 256 else {
+            throw OVPNError.config("tls-crypt-v2 客户端密钥材料必须是 256 字节")
+        }
+        guard !wrappedClientKey.isEmpty else {
+            throw OVPNError.config("tls-crypt-v2 客户端 PEM 里没有 wrapped key")
+        }
+        self.crypt = try OVPNTLSCrypt(staticKey: keyMaterial, client: true)
+        self.wrappedClientKey = wrappedClientKey
+    }
+
+    func wrap(header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) throws -> [UInt8] {
+        try crypt.wrap(header: header, packetID: packetID, unixTime: unixTime, plaintext: plaintext)
+    }
+
+    func unwrap(_ packet: [UInt8]) throws -> (header: [UInt8], packetID: UInt32, unixTime: UInt32, plaintext: [UInt8]) {
+        try crypt.unwrap(packet)
+    }
+}
+
+// MARK: - 控制包编解码
+
+struct OVPNControlPacket {
+    var opcode: OVPNOpcode
+    var keyID: UInt8
+    var localSession: [UInt8]
+    var ackIDs: [UInt32] = []
+    var ackRemoteSession: [UInt8] = []
+    /// 仅用于本地记录：软重置被接受的时间（不参与序列化）
+    var receivedAt: Date?
+
+    var messageID: UInt32 = 0
+    var payload: [UInt8] = []
+
+    func encodePlain() throws -> [UInt8] {
+        guard opcode.isControl else {
+            throw OVPNError.protocolViolation("\(opcode.name) 不是控制包")
+        }
+        guard ackIDs.count <= OVPN.reliableAckSize else {
+            throw OVPNError.protocolViolation("ACK 数量超过 \(OVPN.reliableAckSize)")
+        }
+        var w = OVPNWriter()
+        w.u8(UInt8(ackIDs.count))
+        for id in ackIDs { w.u32(id) }
+        if !ackIDs.isEmpty {
+            var remote = ackRemoteSession
+            if remote.count != OVPN.sessionIDSize { remote = [UInt8](repeating: 0, count: OVPN.sessionIDSize) }
+            w.append(remote)
+        }
+        if opcode.hasMessageID {
+            w.u32(messageID)
+            w.append(payload)
+        }
+        return w.bytes
+    }
+
+    static func decodePlain(opcode: OVPNOpcode, body: [UInt8]) throws -> (ackIDs: [UInt32], ackRemote: [UInt8], messageID: UInt32, payload: [UInt8]) {
+        var r = OVPNReader(body)
+        let ackCount = Int(try r.u8())
+        guard ackCount <= OVPN.reliableAckSize else {
+            throw OVPNError.protocolViolation("ACK 数组超过 \(OVPN.reliableAckSize)")
+        }
+        var acks: [UInt32] = []
+        acks.reserveCapacity(ackCount)
+        for _ in 0..<ackCount { acks.append(try r.u32()) }
+        var remote: [UInt8] = []
+        if ackCount > 0 { remote = try r.read(OVPN.sessionIDSize) }
+        var messageID: UInt32 = 0
+        var payload: [UInt8] = []
+        if opcode.hasMessageID {
+            messageID = try r.u32()
+            payload = r.remaining > 0 ? try r.read(r.remaining) : []
+        } else if r.remaining != 0 {
+            throw OVPNError.protocolViolation("ACK 包带有多余载荷")
+        }
+        return (acks, remote, messageID, payload)
+    }
+
+    func encode(cryptor: OVPNControlCryptor?, packetID: UInt32, unixTime: UInt32) throws -> [UInt8] {
+        let plain = try encodePlain()
+        let header = [OVPN.opcodeByte(opcode, keyID: keyID)] + localSession
+        if let cryptor {
+            return try cryptor.wrap(header: header, packetID: packetID, unixTime: unixTime, plaintext: plain)
+        }
+        return header + plain
+    }
+
+    static func decode(cryptor: OVPNControlCryptor?, packet: [UInt8]) throws -> (packet: OVPNControlPacket, packetID: UInt32, unixTime: UInt32) {
+        let headerSize = OVPN.sessionIDSize + 1
+        var header: [UInt8]
+        var body: [UInt8]
+        var packetID: UInt32 = 0
+        var unixTime: UInt32 = 0
+        if let cryptor {
+            let result = try cryptor.unwrap(packet)
+            header = result.header
+            body = result.plaintext
+            packetID = result.packetID
+            unixTime = result.unixTime
+        } else {
+            guard packet.count > headerSize else { throw OVPNError.protocolViolation("控制包太短") }
+            header = Array(packet[0..<headerSize])
+            body = Array(packet[headerSize...])
+        }
+        guard header.count == headerSize else {
+            throw OVPNError.protocolViolation("控制包头部长度错误")
+        }
+        let (opcode, keyID) = OVPN.parseOpcode(header[0])
+        guard let opcode, opcode.isControl else {
+            throw OVPNError.protocolViolation("不是控制 opcode")
+        }
+        let session = Array(header[1..<headerSize])
+        let decoded = try decodePlain(opcode: opcode, body: body)
+        let packet = OVPNControlPacket(opcode: opcode,
+                                       keyID: keyID,
+                                       localSession: session,
+                                       ackIDs: decoded.ackIDs,
+                                       ackRemoteSession: decoded.ackRemote,
+                                       messageID: decoded.messageID,
+                                       payload: decoded.payload)
+        return (packet, packetID, unixTime)
+    }
+}
+
+// MARK: - 密钥派生（key method 2）
+
+struct OVPNKeySource {
+    var premaster = [UInt8](repeating: 0, count: 48)
+    var random1 = [UInt8](repeating: 0, count: 32)
+    var random2 = [UInt8](repeating: 0, count: 32)
+
+    static func random() throws -> OVPNKeySource {
+        var s = OVPNKeySource()
+        s.premaster = try ovpnRandomBytes(48)
+        s.random1 = try ovpnRandomBytes(32)
+        s.random2 = try ovpnRandomBytes(32)
+        return s
+    }
+}
+
+struct OVPNKeyMaterial {
+    var sendCipherKey: [UInt8]
+    var sendHMACKey: [UInt8]
+    var recvCipherKey: [UInt8]
+    var recvHMACKey: [UInt8]
+}
+
+/// TLS 明文里的 key-method-2 记录。
+struct OVPNKeyMethod2Record {
+    var client = OVPNKeySource()
+    var server = OVPNKeySource()
+    var options = ""
+    var username = ""
+    var password = ""
+    var peerInfo = ""
+
+    func marshalClient() -> [UInt8] {
+        var w = OVPNWriter()
+        w.u32(0)
+        w.u8(2)                        // key method 2
+        w.append(client.premaster)
+        w.append(client.random1)
+        w.append(client.random2)
+        w.append(ovpnString(options))
+        w.append(ovpnString(username))
+        w.append(ovpnString(password))
+        w.append(ovpnString(peerInfo))
+        return w.bytes
+    }
+}
+
+enum OVPNKeyMethodParse {
+    case complete(OVPNKeyMethod2Record, consumed: Int)
+    case incomplete
+    case invalid(String)
+}
+
+func ovpnParseServerKeyMethod2(_ bytes: [UInt8]) -> OVPNKeyMethodParse {
+    guard bytes.count >= 5 + 64 else { return .incomplete }
+    if ovpnReadUInt32(bytes, 0) != 0 { return .invalid("key-method 2 前缀不是 0") }
+    if bytes[4] & 0x0F != 2 { return .invalid("不支持的 key method \(bytes[4])") }
+    var record = OVPNKeyMethod2Record()
+    var offset = 5
+    record.server.random1 = Array(bytes[offset..<(offset + 32)])
+    offset += 32
+    record.server.random2 = Array(bytes[offset..<(offset + 32)])
+    offset += 32
+
+    guard let (options, next) = ovpnReadString(bytes, at: offset) else {
+        return .incomplete
+    }
+    record.options = options
+    offset = next
+
+    // OpenVPN 2.6 会写 username / password / peer-info 三个字符串（即使为空），
+    // 但某些版本在 options 之后直接跟 PUSH_REPLY/AUTH_FAILED。后者说明记录已结束。
+    for index in 0..<3 {
+        if let (value, next) = ovpnReadString(bytes, at: offset) {
+            switch index {
+            case 0: record.username = value
+            case 1: record.password = value
+            default: record.peerInfo = value
+            }
+            offset = next
+        } else if ovpnLooksLikeFollowingControl(Array(bytes[offset...])) {
+            return .complete(record, consumed: offset)
+        } else {
+            return .incomplete
+        }
+    }
+    return .complete(record, consumed: offset)
+}
+
+func ovpnKeyMethod2Complete(_ bytes: [UInt8]) -> Bool {
+    if case .complete = ovpnParseServerKeyMethod2(bytes) { return true }
+    return false
+}
+
+func ovpnLooksLikeFollowingControl(_ bytes: [UInt8]) -> Bool {
+    var b = bytes
+    while b.first == 0 { b.removeFirst() }
+    guard !b.isEmpty else { return false }
+    let prefixes = ["PUSH_REPLY", "AUTH_FAILED", "PUSH_REQUEST", "AUTH_PENDING",
+                    "INFO_PRE", "INFO", "RESTART", "HALT", "EXIT", "CR_RESPONSE"]
+    for prefix in prefixes {
+        let p = Array(prefix.utf8)
+        if b.count >= p.count && Array(b[0..<p.count]) == p { return true }
+    }
+    return false
+}
+
+func ovpnReadString(_ bytes: [UInt8], at offset: Int) -> (String, Int)? {
+    guard offset + 2 <= bytes.count else { return nil }
+    let size = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+    if size == 0 { return ("", offset + 2) }
+    guard offset + 2 + size <= bytes.count else { return nil }
+    var raw = Array(bytes[(offset + 2)..<(offset + 2 + size)])
+    if raw.last == 0 { raw.removeLast() }
+    return (String(decoding: raw, as: UTF8.self), offset + 2 + size)
+}
+
+func ovpnString(_ s: String) -> [UInt8] {
+    guard !s.isEmpty else { return [0, 0] }
+    let body = Array(s.utf8)
+    let length = body.count + 1
+    guard length <= 0xFFFF else { return [0, 0] }
+    return [UInt8(length >> 8), UInt8(length & 0xFF)] + body + [0]
+}
+
+func ovpnDeriveClientKeyMaterial(sources: OVPNKeyMethod2Record,
+                                 clientSession: [UInt8],
+                                 serverSession: [UInt8]) throws -> OVPNKeyMaterial {
+    guard clientSession.count == OVPN.sessionIDSize, serverSession.count == OVPN.sessionIDSize else {
+        throw OVPNError.crypto("session id 长度错误")
+    }
+    let master = ovpnPRF(secret: sources.client.premaster,
+                         label: "OpenVPN master secret",
+                         clientSeed: sources.client.random1,
+                         serverSeed: sources.server.random1,
+                         clientSession: [],
+                         serverSession: [],
+                         outSize: 48)
+    let keyBlock = ovpnPRF(secret: master,
+                           label: "OpenVPN key expansion",
+                           clientSeed: sources.client.random2,
+                           serverSeed: sources.server.random2,
+                           clientSession: clientSession,
+                           serverSession: serverSession,
+                           outSize: 256)
+    let c2s = Array(keyBlock[0..<128])
+    let s2c = Array(keyBlock[128..<256])
+    return OVPNKeyMaterial(sendCipherKey: Array(c2s[0..<64]),
+                           sendHMACKey: Array(c2s[64..<128]),
+                           recvCipherKey: Array(s2c[0..<64]),
+                           recvHMACKey: Array(s2c[64..<128]))
+}
+
+/// OpenVPN 的 TLS 1.0 PRF：MD5 与 SHA1 各算一份再异或。
+func ovpnPRF(secret: [UInt8], label: String, clientSeed: [UInt8], serverSeed: [UInt8],
+             clientSession: [UInt8], serverSession: [UInt8], outSize: Int) -> [UInt8] {
+    var seed = Array(label.utf8)
+    seed.append(contentsOf: clientSeed)
+    seed.append(contentsOf: serverSeed)
+    seed.append(contentsOf: clientSession)
+    seed.append(contentsOf: serverSession)
+
+    let split = (secret.count + 1) / 2
+    let s1 = Array(secret[0..<split])
+    let s2 = Array(secret[(secret.count - split)..<secret.count])
+
+    let md5 = ovpnPHash(alg: CCHmacAlgorithm(kCCHmacAlgMD5), digestSize: 16, secret: s1, seed: seed, size: outSize)
+    let sha1 = ovpnPHash(alg: CCHmacAlgorithm(kCCHmacAlgSHA1), digestSize: 20, secret: s2, seed: seed, size: outSize)
+    return (0..<outSize).map { md5[$0] ^ sha1[$0] }
+}
+
+private func ovpnPHash(alg: CCHmacAlgorithm, digestSize: Int, secret: [UInt8], seed: [UInt8], size: Int) -> [UInt8] {
+    func hmac(_ key: [UInt8], _ data: [UInt8]) -> [UInt8] {
+        var ctx = CCHmacContext()
+        key.withUnsafeBytes { CCHmacInit(&ctx, alg, $0.baseAddress, key.count) }
+        data.withUnsafeBytes { CCHmacUpdate(&ctx, $0.baseAddress, data.count) }
+        var out = [UInt8](repeating: 0, count: digestSize)
+        out.withUnsafeMutableBytes { CCHmacFinal(&ctx, $0.baseAddress) }
+        return out
+    }
+    var out: [UInt8] = []
+    var a = hmac(secret, seed)
+    while out.count < size {
+        out.append(contentsOf: hmac(secret, a + seed))
+        a = hmac(secret, a)
+    }
+    return Array(out.prefix(size))
+}
+
+// MARK: - 数据通道
+
+final class OVPNDataChannel: @unchecked Sendable {
+    let keyID: UInt8
+    let cipher: OVPNCipher
+    private let peerID: UInt32
+    private let header: [UInt8]
+    private let auth: OVPNAuth
+
+    private let aead: OVPNAEADBox?
+    private let cbcSendKey: [UInt8]
+    private let cbcRecvKey: [UInt8]
+    private let sendHMACKey: [UInt8]
+    private let recvHMACKey: [UInt8]
+    private let sendImplicitIV: [UInt8]
+    private let recvImplicitIV: [UInt8]
+
+    private let sendLock = NSLock()
+    private var sendPacketID: UInt32 = 0
+
+    private let recvLock = NSLock()
+    private var recvEvidence = false
+    private var recvHighest: UInt32 = 0
+    private var recvWindow: UInt64 = 0
+    private var recvSeen = false
+
+    init(keys: OVPNKeyMaterial, cipher: OVPNCipher, auth: OVPNAuth, peerID: UInt32, keyID: UInt8) throws {
+        self.keyID = keyID & OVPN.keyIDMask
+        self.cipher = cipher
+        self.peerID = peerID
+        self.auth = auth
+        if peerID != OVPN.peerIDUnset {
+            self.header = [OVPN.opcodeByte(.dataV2, keyID: keyID),
+                           UInt8((peerID >> 16) & 0xFF),
+                           UInt8((peerID >> 8) & 0xFF),
+                           UInt8(peerID & 0xFF)]
+        } else {
+            self.header = [OVPN.opcodeByte(.dataV1, keyID: keyID)]
+        }
+
+        let sendCipher = Array(keys.sendCipherKey.prefix(cipher.keyLength))
+        let recvCipher = Array(keys.recvCipherKey.prefix(cipher.keyLength))
+        if cipher.isAEAD {
+            self.aead = OVPNAEADBox(cipher: cipher, sendKey: sendCipher, recvKey: recvCipher)
+            self.cbcSendKey = []
+            self.cbcRecvKey = []
+            self.sendHMACKey = []
+            self.recvHMACKey = []
+        } else {
+            self.aead = nil
+            self.cbcSendKey = sendCipher
+            self.cbcRecvKey = recvCipher
+            self.sendHMACKey = Array(keys.sendHMACKey.prefix(auth.tagSize))
+            self.recvHMACKey = Array(keys.recvHMACKey.prefix(auth.tagSize))
+        }
+
+        self.sendImplicitIV = [UInt8](repeating: 0, count: 4) + Array(keys.sendHMACKey.prefix(8))
+        self.recvImplicitIV = [UInt8](repeating: 0, count: 4) + Array(keys.recvHMACKey.prefix(8))
+    }
+
+    func markPeerActive() {
+        recvLock.lock(); recvEvidence = true; recvLock.unlock()
+    }
+
+    var peerActive: Bool {
+        recvLock.lock(); defer { recvLock.unlock() }
+        return recvEvidence
+    }
+
+    func encrypt(_ packet: [UInt8]) throws -> [UInt8] {
+        // 加密全程持锁：数据包来自 dispatcher 线程，keepalive ping 来自控制
+        // 线程，两者并发时若只锁计数器会拿到重复的 packet id → nonce 重用。
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let packetID = sendPacketID + 1
+        guard packetID < 0xFF00_0000 else {
+            throw OVPNError.crypto("数据通道 packet id 用尽，需要重新握手")
+        }
+        sendPacketID = packetID
+        if let aead {
+            return try encryptAEAD(aead, packet: packet, packetID: packetID)
+        }
+        return try encryptCBC(packet: packet, packetID: packetID)
+    }
+
+    private func encryptAEAD(_ box: OVPNAEADBox, packet: [UInt8], packetID: UInt32) throws -> [UInt8] {
+        let pidBytes = ovpnBigEndian(packetID)
+        let nonce = ovpnNonce(implicit: sendImplicitIV, packetID: packetID)
+        let ad = header.count == 4 ? header + pidBytes : pidBytes
+        let sealed = try box.seal(packet, nonce: nonce, aad: ad)
+        return header + pidBytes + sealed.tag + sealed.ciphertext
+    }
+
+    private func encryptCBC(packet: [UInt8], packetID: UInt32) throws -> [UInt8] {
+        var plain = ovpnBigEndian(packetID)
+        plain.append(contentsOf: packet)
+        let pad = OVPN.cbcIVSize - (plain.count % OVPN.cbcIVSize)
+        let padding = pad == 0 ? OVPN.cbcIVSize : pad
+        plain.append(contentsOf: [UInt8](repeating: UInt8(padding), count: padding))
+        let iv = try ovpnRandomBytes(OVPN.cbcIVSize)
+        let ciphertext = try ovpnAESCBC(key: cbcSendKey, iv: iv, data: plain, encrypt: true)
+        let tag = ovpnHMAC(auth, key: sendHMACKey, chunks: [iv, ciphertext])
+        return header + tag + iv + ciphertext
+    }
+
+    /// 返回明文 IP 包；失败时抛错。
+    func decrypt(_ packet: [UInt8]) throws -> [UInt8] {
+        guard !packet.isEmpty else { throw OVPNError.protocolViolation("空的数据包") }
+        let (opcode, _) = OVPN.parseOpcode(packet[0])
+        let headerSize: Int
+        switch opcode {
+        case .dataV1: headerSize = 1
+        case .dataV2:
+            guard packet.count >= 4 else { throw OVPNError.protocolViolation("P_DATA_V2 缺少 peer id") }
+            headerSize = 4
+        default:
+            throw OVPNError.protocolViolation("不是数据包：\(opcode?.name ?? "?")")
+        }
+
+        if let aead {
+            guard packet.count >= headerSize + 4 + OVPN.dataTagSize + 1 else {
+                throw OVPNError.protocolViolation("数据包太短")
+            }
+            let pidBytes = Array(packet[headerSize..<(headerSize + 4)])
+            let packetID = ovpnReadUInt32(packet, headerSize)
+            let tag = Array(packet[(headerSize + 4)..<(headerSize + 4 + OVPN.dataTagSize)])
+            let ciphertext = Array(packet[(headerSize + 4 + OVPN.dataTagSize)...])
+            let ad = headerSize == 4 ? Array(packet[0..<4]) + pidBytes : pidBytes
+            let nonce = ovpnNonce(implicit: recvImplicitIV, packetID: packetID)
+            let plain = try aead.open(ciphertext: ciphertext, tag: tag, nonce: nonce, aad: ad)
+            try acceptPacketID(packetID)
+            return plain
+        }
+
+        guard packet.count >= headerSize + auth.tagSize + OVPN.cbcIVSize + OVPN.cbcIVSize else {
+            throw OVPNError.protocolViolation("CBC 数据包太短")
+        }
+        let body = Array(packet[headerSize...])
+        let tag = Array(body[0..<auth.tagSize])
+        let authenticated = Array(body[auth.tagSize...])
+        let expect = ovpnHMAC(auth, key: recvHMACKey, chunks: [authenticated])
+        guard ovpnConstantTimeEqual(tag, expect) else {
+            throw OVPNError.crypto("CBC 数据包 HMAC 校验失败")
+        }
+        let iv = Array(authenticated[0..<OVPN.cbcIVSize])
+        let ciphertext = Array(authenticated[OVPN.cbcIVSize...])
+        guard !ciphertext.isEmpty, ciphertext.count % OVPN.cbcIVSize == 0 else {
+            throw OVPNError.protocolViolation("CBC 密文长度不合法")
+        }
+        let padded = try ovpnAESCBC(key: cbcRecvKey, iv: iv, data: ciphertext, encrypt: false)
+        let plain = try ovpnStripPKCS7(padded)
+        guard plain.count >= 4 else { throw OVPNError.protocolViolation("CBC 明文缺少 packet id") }
+        let packetID = ovpnReadUInt32(plain, 0)
+        try acceptPacketID(packetID)
+        return Array(plain[4...])
+    }
+
+    private func acceptPacketID(_ packetID: UInt32) throws {
+        recvLock.lock(); defer { recvLock.unlock() }
+        if !recvSeen {
+            recvHighest = packetID
+            recvWindow = 1
+            recvSeen = true
+            return
+        }
+        if packetID > recvHighest {
+            let shift = packetID &- recvHighest
+            if shift >= UInt32(OVPN.replayWindow) {
+                recvWindow = 1
+            } else {
+                recvWindow = (recvWindow << UInt64(shift)) | 1
+            }
+            recvHighest = packetID
+            return
+        }
+        let diff = recvHighest &- packetID
+        guard diff < UInt32(OVPN.replayWindow) else {
+            throw OVPNError.crypto("重放的数据包 id \(packetID)")
+        }
+        let mask: UInt64 = 1 << UInt64(diff)
+        guard recvWindow & mask == 0 else {
+            throw OVPNError.crypto("重放的数据包 id \(packetID)")
+        }
+        recvWindow |= mask
+    }
+
+    private func ovpnNonce(implicit: [UInt8], packetID: UInt32) -> [UInt8] {
+        var nonce = implicit
+        let pid = ovpnBigEndian(packetID)
+        for i in 0..<4 { nonce[i] ^= pid[i] }
+        return nonce
+    }
+}
+
+/// CryptoKit 的 AEAD 封装（AES-GCM / ChaCha20-Poly1305）。
+private enum OVPNAEADBox {
+    case aesGCM(send: SymmetricKey, recv: SymmetricKey)
+    case chacha(send: SymmetricKey, recv: SymmetricKey)
+
+    init?(cipher: OVPNCipher, sendKey: [UInt8], recvKey: [UInt8]) {
+        let s = SymmetricKey(data: Data(sendKey))
+        let r = SymmetricKey(data: Data(recvKey))
+        switch cipher {
+        case .aes128gcm, .aes192gcm, .aes256gcm: self = .aesGCM(send: s, recv: r)
+        case .chacha20poly1305: self = .chacha(send: s, recv: r)
+        default: return nil
+        }
+    }
+
+    func seal(_ plaintext: [UInt8], nonce: [UInt8], aad: [UInt8]) throws -> (ciphertext: [UInt8], tag: [UInt8]) {
+        switch self {
+        case .aesGCM(let send, _):
+            let box = try AES.GCM.seal(plaintext, using: send,
+                                       nonce: try AES.GCM.Nonce(data: Data(nonce)),
+                                       authenticating: Data(aad))
+            return (Array(box.ciphertext), Array(box.tag))
+        case .chacha(let send, _):
+            let box = try ChaChaPoly.seal(plaintext, using: send,
+                                          nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
+                                          authenticating: Data(aad))
+            return (Array(box.ciphertext), Array(box.tag))
+        }
+    }
+
+    func open(ciphertext: [UInt8], tag: [UInt8], nonce: [UInt8], aad: [UInt8]) throws -> [UInt8] {
+        switch self {
+        case .aesGCM(_, let recv):
+            let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: Data(nonce)),
+                                            ciphertext: Data(ciphertext), tag: Data(tag))
+            return Array(try AES.GCM.open(box, using: recv, authenticating: Data(aad)))
+        case .chacha(_, let recv):
+            let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
+                                               ciphertext: Data(ciphertext), tag: Data(tag))
+            return Array(try ChaChaPoly.open(box, using: recv, authenticating: Data(aad)))
+        }
+    }
+}
+
+// MARK: - PUSH_REPLY
+
+struct OVPNPushReply {
+    var raw = ""
+    var localIP: String?
+    var localPrefix: Int?
+    var remoteIP: String?
+    var routes: [String] = []
+    var dns: [String] = []
+    var peerID: UInt32 = OVPN.peerIDUnset
+    var redirect = false
+    var dataCiphers: [String] = []
+    var cipher: String?
+    var authToken: String?
+    var authTokenUser: String?
+    var pushContinuation = 0
+    var ping: Int?
+    var pingRestart: Int?
+    var tunMTU: Int?
+    var gateway: String?
+
+    var hasPushReply: Bool { !raw.isEmpty }
+}
+
+func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
+    var text = message
+    while text.hasSuffix("\u{0}") { text.removeLast() }
+    guard text.hasPrefix("PUSH_REPLY") else {
+        throw OVPNError.protocolViolation("不是 PUSH_REPLY：\(text.prefix(32))")
+    }
+    var reply = OVPNPushReply(raw: text)
+    var options = text.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+    if !options.isEmpty, options[0] == "PUSH_REPLY" { options.removeFirst() }
+
+    for option in options {
+        let fields = option.split(whereSeparator: { $0 == " " }).map(String.init)
+        guard let first = fields.first else { continue }
+        switch first {
+        case "ifconfig":
+            guard fields.count >= 3 else { continue }
+            reply.localIP = fields[1]
+            if let mask = ovpnIPv4MaskPrefix(fields[2]) {
+                reply.localPrefix = mask
+            } else {
+                // p2p / net30：第二个地址是对端
+                reply.localPrefix = 32
+                reply.remoteIP = fields[2]
+            }
+        case "route":
+            guard fields.count >= 3, let prefix = ovpnIPv4MaskPrefix(fields[2]) else { continue }
+            reply.routes.append("\(fields[1])/\(prefix)")
+        case "route-gateway":
+            if fields.count >= 2 { reply.gateway = fields[1] }
+        case "ifconfig-ipv6", "route-ipv6":
+            // 本引擎只处理 IPv4；IPv6 推送忽略（utun 只挂 IPv4 地址）
+            continue
+        case "dhcp-option":
+            if fields.count >= 3, fields[1].uppercased() == "DNS" {
+                reply.dns.append(fields[2])
+            }
+        case "peer-id":
+            if fields.count >= 2, let id = UInt32(fields[1]), id <= OVPN.peerIDUnset {
+                reply.peerID = id
+            }
+        case "redirect-gateway":
+            reply.redirect = true
+        case "data-ciphers", "ncp-ciphers":
+            if fields.count >= 2 {
+                reply.dataCiphers.append(contentsOf: fields[1].split(separator: ":").map(String.init))
+            }
+        case "cipher":
+            if fields.count >= 2 { reply.cipher = fields[1] }
+        case "auth-token":
+            if fields.count >= 2 { reply.authToken = fields[1] }
+        case "auth-token-user":
+            if fields.count >= 2, let data = Data(base64Encoded: fields[1]) {
+                reply.authTokenUser = String(decoding: data, as: UTF8.self)
+            }
+        case "push-continuation":
+            if fields.count >= 2 { reply.pushContinuation = Int(fields[1]) ?? 0 }
+        case "ping":
+            if fields.count >= 2 { reply.ping = Int(fields[1]) }
+        case "ping-restart":
+            if fields.count >= 2 { reply.pingRestart = Int(fields[1]) }
+        case "tun-mtu", "mtu":
+            if fields.count >= 2 { reply.tunMTU = Int(fields[1]) }
+        default:
+            continue
+        }
+    }
+    return reply
+}
+
+func ovpnMergePushReply(_ prev: OVPNPushReply?, _ next: OVPNPushReply) -> OVPNPushReply {
+    guard var p = prev else { return next }
+    if p.localIP == nil { p.localIP = next.localIP }
+    if p.localPrefix == nil { p.localPrefix = next.localPrefix }
+    if p.remoteIP == nil { p.remoteIP = next.remoteIP }
+    if p.gateway == nil { p.gateway = next.gateway }
+    for r in next.routes where !p.routes.contains(r) { p.routes.append(r) }
+    for d in next.dns where !p.dns.contains(d) { p.dns.append(d) }
+    for c in next.dataCiphers where !p.dataCiphers.contains(c) { p.dataCiphers.append(c) }
+    if p.peerID == OVPN.peerIDUnset { p.peerID = next.peerID }
+    if p.cipher == nil { p.cipher = next.cipher }
+    if next.redirect { p.redirect = true }
+    if let t = next.authToken { p.authToken = t }
+    if let u = next.authTokenUser { p.authTokenUser = u }
+    if next.ping != nil { p.ping = next.ping }
+    if next.pingRestart != nil { p.pingRestart = next.pingRestart }
+    if next.tunMTU != nil { p.tunMTU = next.tunMTU }
+    if !next.hasPushReply { p.pushContinuation = next.pushContinuation }
+    if next.hasPushReply {
+        p.raw = next.raw
+        p.pushContinuation = next.pushContinuation
+    }
+    return p
+}
+
+/// 把掩码（点分）转前缀长度；不是连续掩码时返回 nil。
+func ovpnIPv4MaskPrefix(_ mask: String) -> Int? {
+    var addr = in_addr()
+    guard mask.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+    let bytes = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+    var ones = 0
+    var sawZero = false
+    for b in bytes {
+        var bit = 7
+        while bit >= 0 {
+            if (b >> UInt8(bit)) & 1 == 1 {
+                if sawZero { return nil }
+                ones += 1
+            } else {
+                sawZero = true
+            }
+            bit -= 1
+        }
+    }
+    return ones
+}
+
+func ovpnIPv4(_ s: String) -> in_addr? {
+    var addr = in_addr()
+    guard s.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+    return addr
+}
+
+// MARK: - 小工具
+
+func ovpnBigEndian(_ v: UInt32) -> [UInt8] {
+    [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+}
+
+func ovpnReadUInt32(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+    UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16 |
+    UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
+}
+
+func ovpnRandomBytes(_ count: Int) throws -> [UInt8] {
+    var out = [UInt8](repeating: 0, count: count)
+    let status = out.withUnsafeMutableBytes { raw -> Int32 in
+        SecRandomCopyBytes(kSecRandomDefault, count, raw.baseAddress!)
+    }
+    guard status == errSecSuccess else { throw OVPNError.crypto("系统随机数失败 \(status)") }
+    return out
+}
+
+func ovpnAESCTR(key: [UInt8], iv: [UInt8], data: [UInt8]) throws -> [UInt8] {
+    guard iv.count == 16 else { throw OVPNError.crypto("AES-CTR IV 必须是 16 字节") }
+    var ref: CCCryptorRef?
+    let status = key.withUnsafeBytes { keyRaw in
+        iv.withUnsafeBytes { ivRaw in
+            CCCryptorCreateWithMode(CCOperation(kCCEncrypt), CCMode(kCCModeCTR),
+                                    CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
+                                    ivRaw.baseAddress, keyRaw.baseAddress, key.count,
+                                    nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &ref)
+        }
+    }
+    guard status == kCCSuccess, let ref else { throw OVPNError.crypto("AES-CTR 初始化失败 \(status)") }
+    defer { CCCryptorRelease(ref) }
+    var out = [UInt8](repeating: 0, count: data.count + 16)
+    var moved = 0
+    let capacity = out.count
+    let rc = data.withUnsafeBytes { inRaw in
+        out.withUnsafeMutableBytes { outRaw in
+            CCCryptorUpdate(ref, inRaw.baseAddress, data.count, outRaw.baseAddress, capacity, &moved)
+        }
+    }
+    guard rc == kCCSuccess else { throw OVPNError.crypto("AES-CTR 运算失败 \(rc)") }
+    return Array(out.prefix(moved))
+}
+
+func ovpnAESCBC(key: [UInt8], iv: [UInt8], data: [UInt8], encrypt: Bool) throws -> [UInt8] {
+    guard iv.count == 16 else { throw OVPNError.crypto("AES-CBC IV 必须是 16 字节") }
+    guard data.count % OVPN.cbcIVSize == 0 else {
+        throw OVPNError.crypto("AES-CBC 输入不是分组对齐的")
+    }
+    var out = [UInt8](repeating: 0, count: data.count + 16)
+    var moved = 0
+    let capacity = out.count
+    let op = encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt)
+    // 不能用 kCCOptionPKCS7Padding：OpenVPN 的 padding 是我们自己按 PKCS#7
+    // 写进明文的，CommonCrypto 再加一层会多出一整块。
+    let status = key.withUnsafeBytes { keyRaw in
+        iv.withUnsafeBytes { ivRaw in
+            data.withUnsafeBytes { inRaw in
+                out.withUnsafeMutableBytes { outRaw in
+                    CCCrypt(op, CCAlgorithm(kCCAlgorithmAES), CCOptions(0),
+                            keyRaw.baseAddress, key.count, ivRaw.baseAddress,
+                            inRaw.baseAddress, data.count,
+                            outRaw.baseAddress, capacity, &moved)
+                }
+            }
+        }
+    }
+    guard status == kCCSuccess else { throw OVPNError.crypto("AES-CBC 运算失败 \(status)") }
+    return Array(out.prefix(moved))
+}
+
+/// 校验并去掉 OpenVPN CBC 的 PKCS#7 padding。
+func ovpnStripPKCS7(_ padded: [UInt8]) throws -> [UInt8] {
+    guard !padded.isEmpty, padded.count % OVPN.cbcIVSize == 0 else {
+        throw OVPNError.protocolViolation("CBC 明文长度不合法")
+    }
+    let padding = Int(padded[padded.count - 1])
+    guard padding > 0, padding <= OVPN.cbcIVSize, padding <= padded.count else {
+        throw OVPNError.protocolViolation("CBC padding 长度不合法")
+    }
+    for byte in padded[(padded.count - padding)...] where Int(byte) != padding {
+        throw OVPNError.protocolViolation("CBC padding 内容不合法")
+    }
+    return Array(padded[0..<(padded.count - padding)])
+}
+
+/// 从 PEM 文本里取指定类型的 DER/内容（用于 tls-crypt-v2 与证书）。
+func ovpnPEMBody(_ text: String, type: String) -> [UInt8]? {
+    let begin = "-----BEGIN \(type)-----"
+    let end = "-----END \(type)-----"
+    guard let start = text.range(of: begin), let finish = text.range(of: end, range: start.upperBound..<text.endIndex) else {
+        return nil
+    }
+    let body = text[start.upperBound..<finish.lowerBound]
+        .components(separatedBy: .whitespacesAndNewlines)
+        .joined()
+    guard let data = Data(base64Encoded: body) else { return nil }
+    return Array(data)
+}
+
+/// 解析 tls-crypt-v2 客户端 PEM：前 256 字节是密钥材料，其余是 wrapped key。
+func ovpnDecodeTLSCryptV2ClientKey(_ text: String) -> (keyMaterial: [UInt8], wrappedKey: [UInt8])? {
+    guard let body = ovpnPEMBody(text, type: "OpenVPN tls-crypt-v2 client key"), body.count > 256 else {
+        return nil
+    }
+    return (Array(body[0..<256]), Array(body[256...]))
+}
+
+/// 解析静态密钥（tls-auth / tls-crypt）：忽略头尾行、注释，十六进制拼接。
+func ovpnDecodeStaticKey(_ text: String) throws -> [UInt8] {
+    var hex = ""
+    for line in text.split(separator: "\n") {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        if trimmed.hasPrefix("-----BEGIN") || trimmed.hasPrefix("-----END") { continue }
+        hex += trimmed
+    }
+    guard let data = Data(hexString: hex) else {
+        throw OVPNError.config("静态密钥不是合法十六进制")
+    }
+    guard data.count == OVPN.staticKeySize else {
+        throw OVPNError.config("静态密钥必须是 256 字节，实际 \(data.count)")
+    }
+    return Array(data)
+}
+
+extension Data {
+    init?(hexString: String) {
+        let s = hexString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count % 2 == 0 else { return nil }
+        var out = [UInt8]()
+        out.reserveCapacity(s.count / 2)
+        var index = s.startIndex
+        while index < s.endIndex {
+            let next = s.index(index, offsetBy: 2)
+            guard let byte = UInt8(s[index..<next], radix: 16) else { return nil }
+            out.append(byte)
+            index = next
+        }
+        self = Data(out)
+    }
+}
+
+// MARK: - key method 2 的 options / peer-info 文本
+
+/// 客户端在 key-method-2 里声明的 options。
+///
+/// 这个字符串不是「随便写写」：服务端会把它和自己算出来的 options 逐项比较，
+/// 不一致会拒绝握手。格式与 OpenVPN 的 `--tls-client` 客户端一致
+/// （link-mtu 含协议开销，keysize 随 cipher 变化）。
+func ovpnInstallScriptOptionsString(proto: String, cipher: OVPNCipher, auth: OVPNAuth,
+                                    compLZO: Bool) -> String {
+    let protoName = proto == "tcp" ? "TCPv4_CLIENT" : "UDPv4"
+    let keysize = cipher.keyLength == 32 ? "256" : "128"
+    let linkMTU = compLZO ? "1544" : "1550"
+    let comp = compLZO ? "comp-lzo," : ""
+    return "V4,dev-type tun,link-mtu \(linkMTU),tun-mtu 1500,proto \(protoName),"
+        + "\(comp)cipher \(cipher.rawValue),auth \(auth.rawValue),keysize \(keysize),"
+        + "key-method 2,tls-client"
+}
+
+/// 客户端在 key-method-2 里声明的对端能力（IV_* 变量）。
+func ovpnInstallScriptPeerInfo(cipher: OVPNCipher, dataCiphers: [OVPNCipher],
+                               compLZO: Bool, extra: [String: String],
+                               version: String = "2.6.0") -> String {
+    var info = "IV_VER=\(version)\n"
+    // DATA_V2(1<<1) + REQUEST_PUSH(1<<2) + AUTH_PENDING(1<<4)
+    info += "IV_PROTO=22\n"
+    if compLZO { info += "IV_LZO=1\n" }
+    let ciphers = dataCiphers.isEmpty ? [cipher] : dataCiphers
+    info += "IV_CIPHERS=" + ciphers.map(\.rawValue).joined(separator: ":") + "\n"
+    // 用户自定义项（IV_HWADDR 等）按 key 排序，保证输出确定
+    for key in extra.keys.sorted() where !["IV_VER", "IV_PROTO", "IV_CIPHERS", "IV_LZO"].contains(key) {
+        info += "\(key)=\(extra[key]!)\n"
+    }
+    return info
+}

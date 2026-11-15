@@ -48,6 +48,8 @@ enum NativeProxyTypes {
               hint: "填 gateway / serverName / token；原生 SDP 网关（TLS + SOCKS5）"),
         .init(type: "wireguard", title: "WireGuard",
               hint: "填 privateKey / address / peerPublicKey / endpoint / allowedIPs"),
+        .init(type: "openvpn", title: "OpenVPN",
+              hint: "填 server / port / ca / cert / key（或 username / password）"),
         .init(type: "tailscale", title: "Tailscale",
               hint: "填 authKey；可选 controlURL / hostname"),
         .init(type: "zerotier", title: "ZeroTier",
@@ -60,11 +62,12 @@ enum NativeProxyTypes {
               hint: "填 server / port / username / password；transport=TCP"),
     ]
 
-    /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。
+    /// 不是 Swift `ProxyDialer` 的类型：Go 桥实现（hysteria2/snell）与
+    /// L3 隧道引擎（wireguard/tailscale/zerotier/easytier/openvpn）。
     /// 它们仍出现在菜单里，但 catalogMismatch 不能把它们当成「仅菜单」。
     static let goNative: Set<String> = [
         "hysteria2", "snell",
-        "wireguard", "tailscale", "zerotier", "easytier",
+        "wireguard", "tailscale", "zerotier", "easytier", "openvpn",
     ]
 
     static func entry(for type: String) -> Entry? {
