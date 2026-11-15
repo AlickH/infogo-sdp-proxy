@@ -63,6 +63,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     ne/Proxy/SwiftQUIC/QUICPacket.swift \
     ne/Proxy/SwiftQUIC/QUICFrames.swift \
     ne/Proxy/SwiftQUIC/QUICTransportParameters.swift \
+    ne/Proxy/SwiftQUIC/QUICHandshake.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift \
     ne/Proxy/SwiftQUIC/QUICStream.swift \
     Tools/SwiftQUICSelfTest.swift \

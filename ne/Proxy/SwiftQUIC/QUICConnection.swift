@@ -147,8 +147,18 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var enableEarlyData: Bool = true
         /// 握手确认后每隔多少秒自动发起一次 Key Update；0 表示不自动。
         var keyUpdateInterval: Double = 0
+        /// 空闲多少秒后发一个 QUIC PING 保持 NAT 映射；0 表示关闭。
+        var keepAliveInterval: Double = 0
         /// UDP 包连接层编解码（Hysteria2 obfs）。nil 表示直接收发 QUIC 包。
         var packetTransform: QUICPacketTransform?
+        /// 客户端证书链（leaf 在前，DER）。空表示不做客户端认证。
+        var clientCertificateChainDER: [Data] = []
+        /// 客户端私钥（SEC1 或 PKCS#8 DER）。
+        var clientPrivateKeyDER: Data?
+        /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后逐字节比对。
+        var pinnedServerPublicKeyDER: Data?
+        /// 自定义 TLS 握手。nil 时用 BoringSSL（QUICBoringSSLHandshakeProvider）。
+        var handshakeProvider: ((QUICHandshakeParameters) throws -> QUICHandshakeProvider)?
 
         init(alpn: [String]) {
             self.alpn = alpn
@@ -162,11 +172,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private(set) var state: State = .idle
     var onStateChange: ((State) -> Void)?
+    /// 对端发起的新流（H3 的服务端控制流/QPACK 流/推送流）。回调在连接队列上
+    /// 执行；未设置时流入 `pendingPeerStreams`，由 `takePeerUnidirectionalStream`
+    /// 拉取。
+    var onPeerStream: ((SwiftQUICStream) -> Void)?
+    private var pendingPeerStreams: [SwiftQUICStream] = []
 
     private var activePath: QUICPath?
     private var previousPath: QUICPath?
     private var pendingMigration: PendingMigration?
-    private var tls: QUICTLSClient?
+    private var tls: (any QUICHandshakeProvider)?
     private var startCompletion: ((Result<Void, Error>) -> Void)?
     private var startTime: Double = 0
     private var connectedOnce = false
@@ -237,8 +252,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var peerMaxStreamsBidi: UInt64 = 0
     private var peerMaxStreamsUni: UInt64 = 0
     private var localMaxData: UInt64 = 0
-    private var receivedDataTotal: UInt64 = 0
     private var localMaxStreamData: UInt64 = 0
+    private var localMaxStreamDataBidiRemote: UInt64 = 0
+    private var localMaxStreamDataUni: UInt64 = 0
+    /// 本端允许对端开多少条流（advertised MAX_STREAMS）。
+    private var localMaxStreamsBidi: UInt64 = 0
+    private var localMaxStreamsUni: UInt64 = 0
+    /// 对端已经开过的流数量（按 ID 索引），用于 STREAM_LIMIT 校验与回收。
+    private var peerOpenedStreamsBidi: UInt64 = 0
+    private var peerOpenedStreamsUni: UInt64 = 0
+    private var receivedDataTotal: UInt64 = 0
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
     private var pendingReliableControls: [QUICFrame] = []
@@ -273,6 +296,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     // 生命周期
     private var idleDeadline = Double.infinity
+    /// 最近一次发出 ack-eliciting 包的时间；keep-alive 用它判断空闲。
+    private var lastAckElicitingSentAt = 0.0
     private var timer: DispatchSourceTimer?
     private let queueKey = DispatchSpecificKey<UInt8>()
     private var stats = QUICStats()
@@ -351,12 +376,34 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
+    /// 取一条对端发起的单向流（服务端 uni 流 id % 4 == 3）。
+    ///
+    /// 没有设置 `onPeerStream` 时，新流在这里排队；设置了回调后队列为空。
+    /// 只能拿到单向流：对端发起的双向流通过 `onPeerStream` 投递（H3 不使用）。
+    func takePeerUnidirectionalStream() -> SwiftQUICStream? {
+        syncOnQueue {
+            guard let index = pendingPeerStreams.firstIndex(where: {
+                $0.id % 4 == 3
+            }) else { return nil }
+            return pendingPeerStreams.remove(at: index)
+        }
+    }
+
+    /// 立即发一个 PING（ack-eliciting）。keepAliveInterval > 0 时会自动发。
+    func sendPing() {
+        onQueue {
+            guard self.connectedOnce else { return }
+            self.pendingControlFrames.append(.ping)
+            self.sendPending()
+        }
+    }
+
     /// TLS keying material exporter。TUIC v5 的认证 token 用它派生。
     func exportKeyingMaterial(label: Data, context: Data, length: Int) -> Data? {
         syncOnQueue { () -> Data? in
             guard let tls else { return nil }
-            return tls.exportKeyingMaterial(withLabel: label, context: context,
-                                            length: UInt(length))
+            return tls.exportKeyingMaterial(label: label, context: context,
+                                            length: length)
         }
     }
 
@@ -556,6 +603,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     payload = codec.decode(data)
                 }
                 if let payload, !payload.isEmpty {
+                    self.noteActivity()
                     self.receiveDatagram([UInt8](payload), from: path)
                 }
             }
@@ -779,7 +827,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
         originalDestinationConnectionID = randomConnectionID()
         destinationConnectionID = originalDestinationConnectionID
         localMaxData = configuration.initialMaxData
+        // 本端发起的双向流用 bidi_local，对端发起的双向流用 bidi_remote，
+        // 单向流用 uni（RFC 9000 §18.2 的参数作用域）。
         localMaxStreamData = configuration.initialMaxStreamData
+        localMaxStreamDataBidiRemote = configuration.initialMaxStreamData
+        localMaxStreamDataUni = configuration.initialMaxStreamData
+        localMaxStreamsBidi = QUICTransportParameters().initialMaxStreamsBidi
+        localMaxStreamsUni = QUICTransportParameters().initialMaxStreamsUni
         congestionControl = makeCongestionControl()
         prepareSessionResumption()
         cryptoStreams = Dictionary(uniqueKeysWithValues: QUICEncryptionLevel.allCases.map {
@@ -963,15 +1017,26 @@ final class SwiftQUICConnection: @unchecked Sendable {
         parameters.initialSourceConnectionID = sourceConnectionID
         localActiveConnectionIDLimit = parameters.activeConnectionIDLimit
 
+        let handshakeParameters = QUICHandshakeParameters(
+            serverName: configuration.serverName,
+            alpn: configuration.alpn,
+            insecure: configuration.insecure,
+            transportParams: Data(parameters.encoded()),
+            session: resumptionSession,
+            enableEarlyData: resumptionSession != nil
+                && configuration.enableEarlyData,
+            clientCertificateChainDER: configuration.clientCertificateChainDER,
+            clientPrivateKeyDER: configuration.clientPrivateKeyDER,
+            pinnedServerPublicKeyDER: configuration.pinnedServerPublicKeyDER)
+
         do {
-            let client = try QUICTLSClient(
-                serverName: configuration.serverName,
-                alpn: configuration.alpn,
-                insecure: configuration.insecure,
-                transportParams: Data(parameters.encoded()),
-                session: resumptionSession,
-                enableEarlyData: resumptionSession != nil
-                    && configuration.enableEarlyData)
+            let client: any QUICHandshakeProvider
+            if let factory = configuration.handshakeProvider {
+                client = try factory(handshakeParameters)
+            } else {
+                client = try QUICBoringSSLHandshakeProvider(
+                    parameters: handshakeParameters)
+            }
             tls = client
             client.handshakeDataHandler = { [weak self] level, data in
                 self?.appendHandshakeData(level: level, data: data)
@@ -1601,9 +1666,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         discardInitialKeys = true
         issueLocalConnectionIDs()
         idleDeadline = SwiftQUICConnection.now() + configuration.idleTimeout
+        lastAckElicitingSentAt = SwiftQUICConnection.now()
         for stream in streams.values {
-            stream.maxStreamData = peerMaxStreamDataForLocalStream(
-                unidirectional: stream.unidirectional)
+            stream.maxStreamData = peerSendLimit(for: stream)
         }
         qlog?.event("connectivity:handshake_completed", [
             "duration_ms": stats.handshakeDuration * 1000,
@@ -1648,17 +1713,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func handleStreamFrame(id: UInt64, offset: UInt64, fin: Bool,
                                    data: [UInt8]) {
-        guard id % 4 == 0 else {
-            // 阶段 1 只支持客户端发起的双向流。服务端主动开流时忽略数据，
-            // 但按连接级流控记入接收量。
-            if id % 4 == 2 {
+        let stream: QUICStreamState
+        if id % 2 == 1 {
+            guard let created = peerInitiatedStream(id: id) else { return }
+            stream = created
+        } else {
+            guard let existing = streams[id] else {
                 accountIgnoredStreamData(length: UInt64(data.count))
+                return
             }
-            return
-        }
-        guard let stream = streams[id] else {
-            accountIgnoredStreamData(length: UInt64(data.count))
-            return
+            guard !existing.unidirectional else {
+                fail(.protocolViolation("客户端单向流收到 STREAM 数据"),
+                     code: .frameEncodingError)
+                return
+            }
+            stream = existing
         }
         let end = offset + UInt64(data.count)
         guard end >= offset else {
@@ -1694,6 +1763,78 @@ final class SwiftQUICConnection: @unchecked Sendable {
         maybeUpdateFlowControl(stream: stream)
     }
 
+    /// 对端发起的流第一次出现时创建状态对象，并通过 `onPeerStream` 投递。
+    /// 流 ID 必须落在此前 advertised 的 MAX_STREAMS 之内。
+    private func peerInitiatedStream(id: UInt64) -> QUICStreamState? {
+        if let existing = streams[id] { return existing }
+        let bidirectional: Bool
+        let index = id / 4
+        switch id % 4 {
+        case 1:
+            bidirectional = true
+            guard index < localMaxStreamsBidi else {
+                fail(.protocolViolation("对端发起双向流超过 MAX_STREAMS"),
+                     code: .streamLimitError)
+                return nil
+            }
+            peerOpenedStreamsBidi = max(peerOpenedStreamsBidi, index + 1)
+        case 3:
+            bidirectional = false
+            guard index < localMaxStreamsUni else {
+                fail(.protocolViolation("对端发起单向流超过 MAX_STREAMS"),
+                     code: .streamLimitError)
+                return nil
+            }
+            peerOpenedStreamsUni = max(peerOpenedStreamsUni, index + 1)
+        default:
+            return nil
+        }
+        let stream = QUICStreamState(id: id, unidirectional: !bidirectional,
+                                     peerInitiated: true)
+        stream.recvLimit = bidirectional ? localMaxStreamDataBidiRemote
+                                         : localMaxStreamDataUni
+        stream.maxStreamData = peerSendLimit(for: stream)
+        streams[id] = stream
+        let handle = SwiftQUICStream(connection: self, state: stream)
+        qlog?.event("transport:stream_created", [
+            "stream_id": id, "peer_initiated": true,
+            "unidirectional": !bidirectional,
+        ])
+        if let onPeerStream {
+            onPeerStream(handle)
+        } else {
+            pendingPeerStreams.append(handle)
+        }
+        return stream
+    }
+
+    /// 关闭一条对端发起的流后回收一个流配额（MAX_STREAMS 是累计上限）。
+    private func recyclePeerStream(_ stream: QUICStreamState) {
+        guard stream.peerInitiated, !stream.peerClosed else { return }
+        stream.peerClosed = true
+        if stream.unidirectional {
+            localMaxStreamsUni += 1
+            pendingControlFrames.append(.maxStreams(bidirectional: false,
+                                                    maximum: localMaxStreamsUni))
+        } else {
+            localMaxStreamsBidi += 1
+            pendingControlFrames.append(.maxStreams(bidirectional: true,
+                                                    maximum: localMaxStreamsBidi))
+        }
+        qlog?.event("transport:stream_closed", [
+            "stream_id": stream.id, "peer_initiated": true,
+        ])
+    }
+
+    private func peerSendLimit(for stream: QUICStreamState) -> UInt64 {
+        guard let parameters = peerTransportParameters else { return 0 }
+        if stream.unidirectional {
+            return parameters.initialMaxStreamDataUni
+        }
+        return stream.peerInitiated ? parameters.initialMaxStreamDataBidiLocal
+                                    : parameters.initialMaxStreamDataBidiRemote
+    }
+
     private func accountIgnoredStreamData(length: UInt64) {
         receivedDataTotal += length
         if receivedDataTotal > localMaxData {
@@ -1704,6 +1845,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func handleResetStream(id: UInt64, finalSize: UInt64) {
         guard let stream = streams[id] else { return }
         stream.failure = QUICError.closed("对端重置了流（final size \(finalSize)）")
+        if stream.peerInitiated { recyclePeerStream(stream) }
         deliverStreamData(stream)
     }
 
@@ -1725,6 +1867,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if stream.receiveBuffer.isFinished {
             stream.pendingReceive = nil
             pending.completion(nil, true, nil)
+            if stream.peerInitiated { recyclePeerStream(stream) }
         }
     }
 
@@ -1762,6 +1905,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func streamSend(stream: QUICStreamState, data: Data,
                     completion: @escaping (Error?) -> Void) {
+        guard stream.canSend else {
+            completion(QUICError.connection("对端发起的单向流没有发送方向"))
+            return
+        }
         if let failure = stream.failure {
             completion(failure)
             return
@@ -1777,7 +1924,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func streamReceive(stream: QUICStreamState, maximumLength: Int,
                        completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if stream.unidirectional {
+        guard stream.canReceive else {
             completion(nil, true, QUICError.connection("单向流没有接收方向"))
             return
         }
@@ -1811,13 +1958,16 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stream.cancelled = true
         let error = QUICError.closed("流已取消")
         stream.failure = error
-        if !stream.finSent {
+        if stream.canSend, !stream.finSent {
             pendingControlFrames.append(.resetStream(streamID: stream.id,
                                                      applicationError: 0,
                                                      finalSize: stream.sentOffset))
+        }
+        if stream.canReceive, !stream.receiveBuffer.isFinished {
             pendingControlFrames.append(.stopSending(streamID: stream.id,
                                                      applicationError: 0))
         }
+        if stream.peerInitiated { recyclePeerStream(stream) }
         if let pending = stream.pendingReceive {
             stream.pendingReceive = nil
             pending.completion(nil, false, error)
@@ -2168,6 +2318,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                                frames: [QUICSentFrame], ackEliciting: Bool,
                                on path: QUICPath? = nil) {
         sendDatagram(packet, on: path)
+        if ackEliciting {
+            lastAckElicitingSentAt = SwiftQUICConnection.now()
+            noteActivity()
+        }
         stats.packetsSent += 1
         if space == .application {
             congestionControl.onPacketSent(bytes: packet.count,
@@ -2192,6 +2346,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             "ack_eliciting": ackEliciting,
             "frames": frames.map { $0.description },
         ])
+    }
+
+    /// 收到/发出包都刷新空闲计时（RFC 9000 §10.1）。握手阶段的截止时间由
+    /// 握手超时单独管理，这里只在连接建立后生效。
+    private func noteActivity() {
+        guard connectedOnce else { return }
+        idleDeadline = SwiftQUICConnection.now() + configuration.idleTimeout
     }
 
     private func enqueueReliableControl(_ frame: QUICFrame) {
@@ -2362,6 +2523,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             deadline = min(deadline,
                            lastKeyUpdateTime + configuration.keyUpdateInterval)
         }
+        if connectedOnce, configuration.keepAliveInterval > 0 {
+            deadline = min(deadline,
+                           lastAckElicitingSentAt + configuration.keepAliveInterval)
+        }
         if let migration = pendingMigration {
             deadline = min(deadline, migration.deadline)
         }
@@ -2412,6 +2577,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
            configuration.keyUpdateInterval > 0, !keyUpdatePendingAck,
            now - lastKeyUpdateTime >= configuration.keyUpdateInterval {
             performKeyUpdate()
+        }
+        if connectedOnce, configuration.keepAliveInterval > 0,
+           now - lastAckElicitingSentAt >= configuration.keepAliveInterval {
+            pendingControlFrames.append(.ping)
+            qlog?.event("connectivity:keep_alive", [:])
         }
         sendPending()
         scheduleTimer()
@@ -2790,8 +2960,17 @@ final class QUICStreamState: @unchecked Sendable {
     var maxStreamData: UInt64 = 0
     var sendStopped = false
     var cancelled = false
-    /// 客户端发起的单向流：没有接收方向，receive 直接报错。
+    /// 流类型是单向流（只有发起方可以发送）。
     let unidirectional: Bool
+    /// 对端发起的流：只有对端可以发送（单向流时）。
+    let peerInitiated: Bool
+    /// 已经回收过 MAX_STREAMS 配额。
+    var peerClosed = false
+
+    /// 本端能否在这个流上发送。
+    var canSend: Bool { !(unidirectional && peerInitiated) }
+    /// 本端能否在这个流上接收。
+    var canReceive: Bool { !(unidirectional && !peerInitiated) }
 
     var receiveBuffer = QUICReceiveBuffer()
     var recvLimit: UInt64 = 0
@@ -2800,8 +2979,10 @@ final class QUICStreamState: @unchecked Sendable {
     var failure: Error?
     var onFailure: ((Error) -> Void)?
 
-    init(id: UInt64, unidirectional: Bool = false) {
+    init(id: UInt64, unidirectional: Bool = false,
+         peerInitiated: Bool = false) {
         self.id = id
         self.unidirectional = unidirectional
+        self.peerInitiated = peerInitiated
     }
 }

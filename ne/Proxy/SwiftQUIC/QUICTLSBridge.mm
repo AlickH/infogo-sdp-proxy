@@ -18,9 +18,13 @@
 #include <openssl/err.h>
 #include <openssl/hkdf.h>
 #include <openssl/mem.h>
+#include <openssl/curve25519.h>
+#include <openssl/evp.h>
 #include <openssl/pool.h>
+#include <openssl/rsa.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #import <Security/Security.h>
 
@@ -160,6 +164,221 @@ NSData *QUICAeadOpen(QUICCipher cipher, NSData *key, NSData *nonce, NSData *aad,
     return out;
 }
 
+NSData *QUICGCMSeal(NSData *key, NSData *nonce, NSData *plaintext) {
+    if (key.length != 32 || nonce.length == 0) { return nil; }
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ctx == NULL) { return nil; }
+    NSMutableData *out = [NSMutableData dataWithLength:plaintext.length + 16];
+    int length = 0;
+    int finalLength = 0;
+    BOOL ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
+                                  (int)nonce.length, NULL) == 1 &&
+              EVP_EncryptInit_ex(ctx, NULL, NULL,
+                                 (const uint8_t *)key.bytes,
+                                 (const uint8_t *)nonce.bytes) == 1 &&
+              EVP_EncryptUpdate(ctx, (uint8_t *)out.mutableBytes, &length,
+                                (const uint8_t *)plaintext.bytes,
+                                (int)plaintext.length) == 1 &&
+              EVP_EncryptFinal_ex(ctx, (uint8_t *)out.mutableBytes + length,
+                                  &finalLength) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16,
+                                  (uint8_t *)out.mutableBytes + plaintext.length) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok || (NSUInteger)(length + finalLength) != plaintext.length) { return nil; }
+    return out;
+}
+
+NSData *QUICGCMOpen(NSData *key, NSData *nonce, NSData *ciphertext) {
+    if (key.length != 32 || nonce.length == 0 || ciphertext.length < 16) { return nil; }
+    NSUInteger plainLength = ciphertext.length - 16;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ctx == NULL) { return nil; }
+    NSMutableData *out = [NSMutableData dataWithLength:plainLength];
+    int length = 0;
+    int finalLength = 0;
+    BOOL ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN,
+                                  (int)nonce.length, NULL) == 1 &&
+              EVP_DecryptInit_ex(ctx, NULL, NULL,
+                                 (const uint8_t *)key.bytes,
+                                 (const uint8_t *)nonce.bytes) == 1 &&
+              EVP_DecryptUpdate(ctx, (uint8_t *)out.mutableBytes, &length,
+                                (const uint8_t *)ciphertext.bytes,
+                                (int)plainLength) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
+                                  (void *)((const uint8_t *)ciphertext.bytes
+                                           + plainLength)) == 1 &&
+              EVP_DecryptFinal_ex(ctx, (uint8_t *)out.mutableBytes + length,
+                                  &finalLength) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok || (NSUInteger)(length + finalLength) != plainLength) { return nil; }
+    return out;
+}
+
+NSData *QUICX25519PublicFromPrivate(NSData *privateKey) {
+    if (privateKey.length != 32) { return nil; }
+    uint8_t publicKey[32];
+    X25519_public_from_private(publicKey, (const uint8_t *)privateKey.bytes);
+    return [NSData dataWithBytes:publicKey length:32];
+}
+
+NSData *QUICX25519SharedSecret(NSData *privateKey, NSData *peerPublicKey) {
+    if (privateKey.length != 32 || peerPublicKey.length != 32) { return nil; }
+    uint8_t secret[32];
+    if (X25519(secret, (const uint8_t *)privateKey.bytes,
+               (const uint8_t *)peerPublicKey.bytes) != 1) {
+        return nil;
+    }
+    uint8_t aggregate = 0;
+    for (size_t i = 0; i < 32; i++) { aggregate |= secret[i]; }
+    if (aggregate == 0) { return nil; }
+    return [NSData dataWithBytes:secret length:32];
+}
+
+static BOOL QUICSignatureAlgorithm(uint16_t algorithm, const EVP_MD **md,
+                                   BOOL *pss) {
+    *pss = NO;
+    switch (algorithm) {
+        case 0x0403: *md = EVP_sha256(); return YES;  // ecdsa_secp256r1_sha256
+        case 0x0503: *md = EVP_sha384(); return YES;  // ecdsa_secp384r1_sha384
+        case 0x0603: *md = EVP_sha512(); return YES;  // ecdsa_secp521r1_sha512
+        case 0x0804: *md = EVP_sha256(); *pss = YES; return YES;
+        case 0x0805: *md = EVP_sha256(); *pss = YES; return YES;
+        case 0x0806: *md = EVP_sha384(); *pss = YES; return YES;
+        case 0x0807: *md = NULL; return YES;  // ed25519
+        case 0x0808: *md = NULL; return YES;  // ed448
+        default: return NO;
+    }
+}
+
+BOOL QUICVerifyCertificateSignature(NSData *certificateDER, NSData *signature,
+                                    NSData *content, uint16_t algorithm,
+                                    NSError **error) {
+    const uint8_t *cursor = (const uint8_t *)certificateDER.bytes;
+    X509 *certificate = d2i_X509(NULL, &cursor, (long)certificateDER.length);
+    if (certificate == NULL) {
+        if (error != NULL) { *error = QUICTLError(@"CertificateVerify：证书解析失败"); }
+        return NO;
+    }
+    EVP_PKEY *key = X509_get_pubkey(certificate);
+    X509_free(certificate);
+    if (key == NULL) {
+        if (error != NULL) { *error = QUICTLError(@"CertificateVerify：无法取出证书公钥"); }
+        return NO;
+    }
+    const EVP_MD *md = NULL;
+    BOOL pss = NO;
+    if (!QUICSignatureAlgorithm(algorithm, &md, &pss)) {
+        EVP_PKEY_free(key);
+        if (error != NULL) {
+            *error = QUICTLError([NSString stringWithFormat:
+                @"CertificateVerify：不支持的签名算法 0x%04x", algorithm]);
+        }
+        return NO;
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (ctx == NULL) {
+        EVP_PKEY_free(key);
+        return NO;
+    }
+    EVP_PKEY_CTX *pkeyContext = NULL;
+    BOOL ok = EVP_DigestVerifyInit(ctx, &pkeyContext, md, NULL, key) == 1;
+    if (ok && pss && pkeyContext != NULL) {
+        ok = EVP_PKEY_CTX_set_rsa_padding(pkeyContext, RSA_PKCS1_PSS_PADDING) == 1 &&
+             EVP_PKEY_CTX_set_rsa_pss_saltlen(pkeyContext,
+                                              RSA_PSS_SALTLEN_DIGEST) == 1;
+    }
+    if (ok) {
+        ok = EVP_DigestVerify(ctx,
+                              (const uint8_t *)signature.bytes, signature.length,
+                              (const uint8_t *)content.bytes, content.length) == 1;
+    }
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(key);
+    if (!ok && error != NULL) {
+        *error = QUICTLError([NSString stringWithFormat:
+            @"CertificateVerify：签名校验失败（算法 0x%04x）", algorithm]);
+    }
+    return ok;
+}
+
+BOOL QUICVerifyCertificateChain(NSArray<NSData *> *derChain, NSString *hostname,
+                                NSError **error) {
+    if (derChain.count == 0) {
+        if (error != NULL) { *error = QUICTLError(@"证书链为空"); }
+        return NO;
+    }
+    // 先用 BoringSSL 的 X509 把每一张证书解析一遍，确保传入 SecTrust 的是
+    // 合法 DER（并统一拒绝畸形链）。
+    for (NSData *der in derChain) {
+        const uint8_t *cursor = (const uint8_t *)der.bytes;
+        X509 *certificate = d2i_X509(NULL, &cursor, (long)der.length);
+        if (certificate == NULL) {
+            if (error != NULL) { *error = QUICTLError(@"证书链包含无法解析的 X509"); }
+            return NO;
+        }
+        X509_free(certificate);
+    }
+    NSMutableArray *certificates = [NSMutableArray array];
+    for (NSData *der in derChain) {
+        CFDataRef data = CFDataCreate(NULL, (const uint8_t *)der.bytes,
+                                      (CFIndex)der.length);
+        if (data == NULL) { return NO; }
+        SecCertificateRef certificate = SecCertificateCreateWithData(NULL, data);
+        CFRelease(data);
+        if (certificate == NULL) {
+            if (error != NULL) { *error = QUICTLError(@"证书链包含无法解析的证书"); }
+            return NO;
+        }
+        [certificates addObject:(__bridge_transfer id)certificate];
+    }
+    SecPolicyRef policy = SecPolicyCreateSSL(true,
+        hostname.length > 0 ? (__bridge CFStringRef)hostname : NULL);
+    if (policy == NULL) { return NO; }
+    SecTrustRef trust = NULL;
+    OSStatus status = SecTrustCreateWithCertificates(
+        (__bridge CFArrayRef)certificates, policy, &trust);
+    CFRelease(policy);
+    if (status != errSecSuccess || trust == NULL) {
+        if (error != NULL) { *error = QUICTLError(@"SecTrustCreateWithCertificates 失败"); }
+        return NO;
+    }
+    CFErrorRef trustError = NULL;
+    BOOL ok = SecTrustEvaluateWithError(trust, &trustError);
+    if (!ok && error != NULL) {
+        NSString *message = @"证书链校验失败";
+        if (trustError != NULL) {
+            CFStringRef description = CFErrorCopyDescription(trustError);
+            if (description != NULL) {
+                message = [NSString stringWithFormat:@"证书链校验失败：%@",
+                           (__bridge NSString *)description];
+                CFRelease(description);
+            }
+        }
+        *error = QUICTLError(message);
+    }
+    if (trustError != NULL) { CFRelease(trustError); }
+    CFRelease(trust);
+    return ok;
+}
+
+NSData *QUICX509SubjectPublicKeyInfo(NSData *certificateDER) {
+    const uint8_t *cursor = (const uint8_t *)certificateDER.bytes;
+    X509 *certificate = d2i_X509(NULL, &cursor, (long)certificateDER.length);
+    if (certificate == NULL) { return nil; }
+    X509_PUBKEY *publicKey = X509_get_X509_PUBKEY(certificate);
+    NSData *result = nil;
+    int length = publicKey != NULL ? i2d_X509_PUBKEY(publicKey, NULL) : -1;
+    if (length > 0) {
+        NSMutableData *encoded = [NSMutableData dataWithLength:(NSUInteger)length];
+        uint8_t *out = (uint8_t *)encoded.mutableBytes;
+        if (i2d_X509_PUBKEY(publicKey, &out) == length) { result = encoded; }
+    }
+    X509_free(certificate);
+    return result;
+}
+
 // MARK: - QUIC TLS 回调
 
 // 注意：BoringSSL 要求 set_write_secret 先于 set_read_secret 到达同一级别
@@ -206,6 +425,8 @@ static const SSL_QUIC_METHOD kQUICMethods = {
     BOOL _earlyDataCapableSession;
     BOOL _earlyDataOffered;
     BOOL _earlyDataRejected;
+    NSData *_pinnedServerPublicKey;
+    BOOL _pinVerified;
 }
 
 - (enum ssl_verify_result_t)verifyPeer:(SSL *)ssl outAlert:(uint8_t *)outAlert;
@@ -216,6 +437,7 @@ static const SSL_QUIC_METHOD kQUICMethods = {
 - (void)noteNewSession:(SSL_SESSION *)session;
 - (BOOL)failWithError:(NSError **)error message:(NSString *)message;
 - (BOOL)checkHandshakeResult:(int)result error:(NSError **)error;
+- (BOOL)verifyPinnedPublicKeyWithError:(NSError **)error;
 
 @end
 
@@ -296,11 +518,15 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
                    transportParams:(NSData *)transportParams
                            session:(NSData *)session
                   enableEarlyData:(BOOL)enableEarlyData
+          clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
+                  clientPrivateKey:(NSData *)clientPrivateKey
+             pinnedServerPublicKey:(NSData *)pinnedServerPublicKey
                              error:(NSError **)error {
     self = [super init];
     if (self == nil) { return nil; }
     _serverName = [serverName copy] ?: @"";
     _insecure = insecure;
+    _pinnedServerPublicKey = [pinnedServerPublicKey copy];
     _readSecrets = [NSMutableDictionary dictionary];
     _writeSecrets = [NSMutableDictionary dictionary];
 
@@ -323,6 +549,45 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     // 持久化），不依赖 BoringSSL 自己的内存缓存。
     SSL_CTX_set_session_cache_mode(_ctx, SSL_SESS_CACHE_CLIENT);
     SSL_CTX_sess_set_new_cb(_ctx, QUICCbNewSession);
+
+    if (clientCertificateChain.count > 0) {
+        if (clientPrivateKey.length == 0) {
+            [self failWithError:error message:@"提供客户端证书时必须同时提供私钥"];
+            return nil;
+        }
+        const uint8_t *cursor = (const uint8_t *)clientCertificateChain.firstObject.bytes;
+        X509 *leaf = d2i_X509(NULL, &cursor, (long)clientCertificateChain.firstObject.length);
+        if (leaf == NULL || SSL_CTX_use_certificate(_ctx, leaf) != 1) {
+            if (leaf != NULL) { X509_free(leaf); }
+            [self failWithError:error message:@"加载客户端 leaf 证书失败"];
+            return nil;
+        }
+        X509_free(leaf);
+        for (NSUInteger i = 1; i < clientCertificateChain.count; i++) {
+            NSData *der = clientCertificateChain[i];
+            const uint8_t *p = (const uint8_t *)der.bytes;
+            X509 *chainCert = d2i_X509(NULL, &p, (long)der.length);
+            if (chainCert == NULL ||
+                SSL_CTX_add_extra_chain_cert(_ctx, chainCert) != 1) {
+                if (chainCert != NULL) { X509_free(chainCert); }
+                [self failWithError:error message:@"加载客户端中间证书失败"];
+                return nil;
+            }
+        }
+        const uint8_t *keyCursor = (const uint8_t *)clientPrivateKey.bytes;
+        EVP_PKEY *key = d2i_AutoPrivateKey(NULL, &keyCursor,
+                                            (long)clientPrivateKey.length);
+        if (key == NULL || SSL_CTX_use_PrivateKey(_ctx, key) != 1) {
+            if (key != NULL) { EVP_PKEY_free(key); }
+            [self failWithError:error message:@"加载客户端私钥失败"];
+            return nil;
+        }
+        EVP_PKEY_free(key);
+        if (SSL_CTX_check_private_key(_ctx) != 1) {
+            [self failWithError:error message:@"客户端证书与私钥不匹配"];
+            return nil;
+        }
+    }
 
     _ssl = SSL_new(_ctx);
     if (_ssl == NULL) {
@@ -486,12 +751,15 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     // 0-RTT 时 SSL_do_handshake 会在客户端被允许发 early data 后提前返回 1，
     // 此时握手并未完成，不能把 _handshakeComplete 置为 YES。
     if (result == 1) {
-        if (SSL_is_init_finished(_ssl)) { _handshakeComplete = YES; }
+        if (SSL_is_init_finished(_ssl)) {
+            _handshakeComplete = YES;
+            return [self verifyPinnedPublicKeyWithError:error];
+        }
         return YES;
     }
     if (SSL_is_init_finished(_ssl)) {
         _handshakeComplete = YES;
-        return YES;
+        return [self verifyPinnedPublicKeyWithError:error];
     }
     int code = SSL_get_error(_ssl, result);
     switch (code) {
@@ -515,6 +783,45 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
             return NO;
         }
     }
+}
+
+- (BOOL)verifyPinnedPublicKeyWithError:(NSError **)error {
+    if (_pinnedServerPublicKey.length == 0 || _pinVerified) { return YES; }
+    const STACK_OF(CRYPTO_BUFFER) *chain = SSL_get0_peer_certificates(_ssl);
+    if (chain == NULL || sk_CRYPTO_BUFFER_num(chain) == 0) {
+        if (error != NULL) { *error = QUICTLError(@"公钥 pin 校验失败：服务端没有证书"); }
+        return NO;
+    }
+    const CRYPTO_BUFFER *buffer = sk_CRYPTO_BUFFER_value(chain, 0);
+    const uint8_t *cursor = CRYPTO_BUFFER_data(buffer);
+    X509 *leaf = d2i_X509(NULL, &cursor, (long)CRYPTO_BUFFER_len(buffer));
+    if (leaf == NULL) {
+        if (error != NULL) { *error = QUICTLError(@"公钥 pin 校验失败：leaf 证书解析失败"); }
+        return NO;
+    }
+    X509_PUBKEY *publicKey = X509_get_X509_PUBKEY(leaf);
+    int encodedLength = publicKey != NULL ? i2d_X509_PUBKEY(publicKey, NULL) : -1;
+    if (encodedLength <= 0) {
+        X509_free(leaf);
+        if (error != NULL) { *error = QUICTLError(@"公钥 pin 校验失败：SPKI 编码失败"); }
+        return NO;
+    }
+    NSMutableData *encoded = [NSMutableData dataWithLength:(NSUInteger)encodedLength];
+    uint8_t *out = (uint8_t *)encoded.mutableBytes;
+    if (i2d_X509_PUBKEY(publicKey, &out) != encodedLength) {
+        X509_free(leaf);
+        if (error != NULL) { *error = QUICTLError(@"公钥 pin 校验失败：SPKI 编码失败"); }
+        return NO;
+    }
+    X509_free(leaf);
+    if (![encoded isEqualToData:_pinnedServerPublicKey]) {
+        if (error != NULL) {
+            *error = QUICTLError(@"服务端公钥 pin 不匹配");
+        }
+        return NO;
+    }
+    _pinVerified = YES;
+    return YES;
 }
 
 - (BOOL)startWithError:(NSError **)error {

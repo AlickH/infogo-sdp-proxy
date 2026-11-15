@@ -55,6 +55,35 @@ FOUNDATION_EXPORT NSData * _Nullable QUICAeadOpen(QUICCipher cipher, NSData *key
                                                   NSData *nonce, NSData *aad,
                                                   NSData *ciphertext);
 
+/// AES-256-GCM，nonce 长度任意（ShadowQUIC JLS 直接拿 32 字节 SHA-256 当 nonce）。
+/// 返回 ciphertext||tag；认证失败返回 nil。
+FOUNDATION_EXPORT NSData * _Nullable QUICGCMSeal(NSData *key, NSData *nonce,
+                                                 NSData *plaintext);
+FOUNDATION_EXPORT NSData * _Nullable QUICGCMOpen(NSData *key, NSData *nonce,
+                                                 NSData *ciphertext);
+
+/// X25519：从 32 字节私钥算公钥；与对端 32 字节公钥算共享密钥。
+FOUNDATION_EXPORT NSData * _Nullable QUICX25519PublicFromPrivate(NSData *privateKey);
+FOUNDATION_EXPORT NSData * _Nullable QUICX25519SharedSecret(NSData *privateKey,
+                                                            NSData *peerPublicKey);
+
+/// 用 leaf 证书的公钥验证 TLS 1.3 CertificateVerify 签名。
+/// algorithm 是 TLS SignatureScheme（0x0403/0x0804/0x0807 等）。
+FOUNDATION_EXPORT BOOL QUICVerifyCertificateSignature(NSData *certificateDER,
+                                                      NSData *signature,
+                                                      NSData *content,
+                                                      uint16_t algorithm,
+                                                      NSError **error);
+
+/// 证书链校验：DER 链先由 BoringSSL X509 解析，路径/信任由系统 SecTrust 判定
+/// （BoringSSL 在 macOS 上没有可用的系统根证书库）。hostname 为 nil 时只校验链。
+FOUNDATION_EXPORT BOOL QUICVerifyCertificateChain(NSArray<NSData *> *derChain,
+                                                  NSString * _Nullable hostname,
+                                                  NSError **error);
+
+/// leaf 证书的 SubjectPublicKeyInfo（DER），用于公钥 pin。
+FOUNDATION_EXPORT NSData * _Nullable QUICX509SubjectPublicKeyInfo(NSData *certificateDER);
+
 typedef void (^QUICSecretsBlock)(NSInteger level, NSData * _Nullable readSecret,
                                  NSData * _Nullable writeSecret, uint16_t cipherID);
 typedef void (^QUICHandshakeDataBlock)(NSInteger level, NSData *data);
@@ -73,12 +102,18 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
 /// serverName 为 nil 时不发 SNI；alpn 不能为空。insecure 为 YES 时跳过证书校验。
 /// session 是上一次连接通过 sessionHandler 拿到的 SSL_SESSION 序列化数据；
 /// 传 nil 表示完整握手。enableEarlyData 为 YES 时会尝试 0-RTT。
+/// clientCertificateChain 是 leaf 在前的 DER 证书链；clientPrivateKey 是
+/// SEC1/PKCS#8 DER 私钥。pinnedServerPublicKey 非空时，握手完成后比对服务端
+/// leaf 证书的 SubjectPublicKeyInfo（DER），不一致按握手失败处理。
 - (nullable instancetype)initWithServerName:(nullable NSString *)serverName
                                        alpn:(NSArray<NSString *> *)alpn
                                    insecure:(BOOL)insecure
                             transportParams:(NSData *)transportParams
                                     session:(nullable NSData *)session
                            enableEarlyData:(BOOL)enableEarlyData
+                   clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
+                           clientPrivateKey:(nullable NSData *)clientPrivateKey
+                      pinnedServerPublicKey:(nullable NSData *)pinnedServerPublicKey
                                       error:(NSError **)error;
 
 /// set_read_secret/set_write_secret 回调。某一侧尚未派生时传 nil。
