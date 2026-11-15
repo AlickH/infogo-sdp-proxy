@@ -28,14 +28,12 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
     private let server: String
     private let port: UInt16
     private let password: String
-    private let config: [String: String]
     private let core: (any TUICCoreHandle)?
     private let configError: String?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
-        self.config = config
         let server = config["server"] ?? ""
         let port = UInt16(config["port"] ?? "") ?? 0
         let password = config["password"] ?? ""
@@ -116,9 +114,9 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         // SNI 由 SwiftQUIC 的 Configuration.serverName 单独设置（IP + SNI 的
-        // CDN 节点也能走原生）；只有 clock-stack=network 的旧实现不支持。
+        // CDN 节点也能走原生）；只有 quic-stack=network 的旧实现不支持。
+        // 未知的 quic-stack 值不在这里静默退回 Go，交给 init 报明确错误。
         let stack = (config["quic-stack"] ?? "swift").lowercased()
-        guard stack == "swift" || stack == "network" else { return false }
         if stack == "network" {
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             if !sni.isEmpty, sni != server { return false }
