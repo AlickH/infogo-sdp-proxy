@@ -911,11 +911,20 @@ enum SudokuCrypto {
         return digest.prefix(8)
     }
 
-    /// ClientAEADSeed：32 字节十六进制按公钥原样保留；其余原样返回。
-    static func clientSeed(_ key: String) -> String {
+    /// ClientAEADSeed：
+    /// - 32 字节十六进制按（压缩点）公钥原样保留；
+    /// - 64 字节十六进制是拆分私钥 r||k，用 edwards25519 恢复公钥；
+    /// - 其余（UUID/口令）原样返回。
+    static func clientSeed(_ key: String) throws -> String {
         let trimmed = key.trimmingCharacters(in: .whitespaces)
         guard let b = sudokuHexData(trimmed) else { return key }
         if b.count == 32 { return trimmed.lowercased() }
+        if b.count == 64 {
+            guard let pub = SudokuEd25519.publicKey(fromSplitKey: trimmed) else {
+                throw SudokuCoreError.message("非法的 64 字节拆分私钥（两半必须 < L）")
+            }
+            return pub
+        }
         return key
     }
 
@@ -1585,7 +1594,7 @@ enum SudokuClient {
         }
         guard !cfg.key.isEmpty else { throw SudokuCoreError.message("key is required") }
 
-        let seed = SudokuCrypto.clientSeed(cfg.key)
+        let seed = try SudokuCrypto.clientSeed(cfg.key)
         let transport = try openTransport(cfg, seed: seed, timeout: timeout)
 
         let table = try SudokuTable.table(key: seed, mode: cfg.tableType,
@@ -1757,8 +1766,9 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
             error = "sudoku 不支持 table-type=\(tableType)"
         } else if paddingMin < 0 || paddingMin > 100 || paddingMax < paddingMin || paddingMax > 100 {
             error = "sudoku 的 padding 必须在 0...100 且 max >= min"
-        } else if let bytes = sudokuHexData(key), bytes.count == 64 {
-            error = "sudoku 的 64 字节拆分私钥尚未原生支持"
+        } else if let bytes = sudokuHexData(key), bytes.count == 64,
+                  !SudokuEd25519.isValidSplitKey(key) {
+            error = "sudoku 的 64 字节拆分私钥不合法（两半必须 < L）"
         } else if !mask.validPathRoot {
             error = "sudoku 的 http-mask-path-root 必须是单个 [A-Za-z0-9_-] 路径段"
         } else if !mask.host.isEmpty,
@@ -1809,7 +1819,8 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         }
         guard SudokuDialer.multiplexSupported(mask.multiplex) else { return false }
 
-        if let bytes = sudokuHexData(config["key"] ?? ""), bytes.count == 64 {
+        if let bytes = sudokuHexData(config["key"] ?? ""), bytes.count == 64,
+           !SudokuEd25519.isValidSplitKey(config["key"] ?? "") {
             return false
         }
 

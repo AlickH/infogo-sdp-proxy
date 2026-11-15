@@ -34,7 +34,7 @@
 - [x] snell：v1–3 http/tls obfs — 验证：open-snell 服务端（obfs=http / tls）+ 本机 TCP echo，v1/v2/v3 × http/tls 各 64B 与 1MB 回显一致，plain 与 v4/v5/v6 回归通过（`scripts/run-snell-native-selftest.sh`，2026-11-15）；提交 ab52ae4
 - [x] sudoku：HTTP 隧道模式（stream/poll/ws） — 验证：mihomo v1.19.34 sudoku inbound + 本机 TCP echo，legacy/stream/poll/ws 三种模式与 path-root、pure-downlink 变体各 64/1200/8192/65536B 回显一致；TLS 传输对 example.com:443 验证系统信任链+SNI（`scripts/run-sudoku-httpmask-selftest.sh`，2026-11-15）；提交 6f31002
 - [x] sudoku：multiplex — 验证：mihomo v1.19.34 sudoku inbound + 本机 TCP echo，HTTP stream 隧道与裸 TCP 各一轮，两条逻辑流交错 200000B/7000B 回显一致；裸 TCP 下两条流只占 1 条服务端连接（`scripts/run-sudoku-httpmask-selftest.sh`，2026-11-15）；提交 __COMMIT8__
-- [ ] sudoku：64 字节拆分私钥（edwards25519 标量乘）
+- [x] sudoku：64 字节拆分私钥（edwards25519 标量乘） — 验证：与独立 Python 参考实现 18 组向量（r=0/1、r=k=L-1、sum=L-1 等边界）逐字节一致；mihomo v1.19.34 服务端配派生公钥、客户端配 r||k 拆分私钥，stream 隧道 64/1200/8192/65536B 回显一致（`scripts/run-sudoku-httpmask-selftest.sh`，2026-11-15）。注：上游格式是 r||k 两个 canonical scalar（不是 seed||pub），BoringSSL Ed25519 API 只接受 seed，故按 5×51 位域做标量加+基点乘；提交 __COMMIT9__
 - [ ] mieru：UDP
 - [ ] mieru：low-entropy
 - [ ] mieru：traffic-pattern 发送侧

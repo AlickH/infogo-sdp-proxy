@@ -10,6 +10,39 @@ struct SudokuSelfTest {
     static func main() {
         setvbuf(stdout, nil, _IONBF, 0)
         let env = ProcessInfo.processInfo.environment
+        if let path = env["SUDOKU_SPLIT_VECTORS"] {
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+                print("FAIL 读不到拆分私钥向量 \(path)")
+                exit(1)
+            }
+            var checked = 0
+            for line in text.split(whereSeparator: { $0 == "\n" }) {
+                let parts = line.split(separator: " ")
+                guard parts.count == 2 else { continue }
+                let split = String(parts[0])
+                let expected = String(parts[1]).lowercased()
+                guard SudokuEd25519.isValidSplitKey(split),
+                      let got = SudokuEd25519.publicKey(fromSplitKey: split) else {
+                    print("FAIL 拆分私钥无法解析: \(split)")
+                    exit(1)
+                }
+                guard got == expected else {
+                    print("FAIL 公钥不一致\n  split=\(split)\n  want=\(expected)\n  got =\(got)")
+                    exit(1)
+                }
+                checked += 1
+            }
+            // r = L 不是 canonical scalar。
+            let orderHex = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+            let bad = orderHex + String(repeating: "0", count: 64)
+            guard !SudokuEd25519.isValidSplitKey(bad),
+                  SudokuEd25519.publicKey(fromSplitKey: bad) == nil else {
+                print("FAIL 非法拆分私钥未被拒绝")
+                exit(1)
+            }
+            print("PASS sudoku 64B 拆分私钥 \(checked) 组向量与参考实现一致")
+            exit(0)
+        }
         guard let portText = env["SUDOKU_PORT"], let port = UInt16(portText),
               let targetText = env["SUDOKU_TARGET_PORT"], let targetPort = UInt16(targetText),
               let key = env["SUDOKU_KEY"] else {

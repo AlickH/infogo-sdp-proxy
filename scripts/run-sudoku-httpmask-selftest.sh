@@ -11,6 +11,8 @@ ROOT="$PWD"
 D="$ROOT/build/sudoku-httpmask-selftest"
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 KEY="sudoku-selftest-key-0001"
+RUN_SERVER_KEY="$KEY"
+RUN_CLIENT_KEY="$KEY"
 
 mkdir -p "$D/mihomo-home"
 
@@ -31,6 +33,7 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
     ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
+    ne/Proxy/SudokuEd25519.swift \
     Tools/SudokuSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"
@@ -89,7 +92,7 @@ listeners:
     type: sudoku
     listen: 127.0.0.1
     port: $port
-    key: "$KEY"
+    key: "$RUN_SERVER_KEY"
     aead-method: chacha20-poly1305
     padding-min: 2
     padding-max: 7
@@ -109,7 +112,7 @@ EOF
         echo "mihomo 启动失败（${label}）" >&2; cat "$log" >&2; exit 1
     fi
     echo "==> sudoku ${label}（mode=$mode path-root=${pathroot:-none} pure=$pure port=${port}）"
-    SUDOKU_PORT="$port" SUDOKU_TARGET_PORT="$ECHO_PORT" SUDOKU_KEY="$KEY" \
+    SUDOKU_PORT="$port" SUDOKU_TARGET_PORT="$ECHO_PORT" SUDOKU_KEY="$RUN_CLIENT_KEY" \
     SUDOKU_MODE="$mode" SUDOKU_PATH_ROOT="$pathroot" SUDOKU_PURE="$pure" \
     SUDOKU_MUX="$mux" \
         "$D/probe"
@@ -138,6 +141,18 @@ run_mode "stream-pathroot" "stream" "aabbcc" 0 "$(free_tcp_port)"
 run_mode "stream-pure" "stream" "" 1 "$(free_tcp_port)"
 run_mode "multiplex" "stream" "" 0 "$(free_tcp_port)" 1
 run_mode "multiplex-raw" "none" "" 0 "$(free_tcp_port)" 1
+
+echo "==> sudoku 64B 拆分私钥向量"
+python3 scripts/sudoku_splitkey_reference.py vectors > "$D/split-vectors.txt"
+SUDOKU_SPLIT_VECTORS="$D/split-vectors.txt" "$D/probe"
+
+echo "==> sudoku 64B 拆分私钥 E2E（服务端用公钥，客户端用 r||k）"
+KEYPAIR=$(python3 scripts/sudoku_splitkey_reference.py keypair)
+RUN_SERVER_KEY=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["public"])' "$KEYPAIR")
+RUN_CLIENT_KEY=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["split"])' "$KEYPAIR")
+run_mode "splitkey" "stream" "" 0 "$(free_tcp_port)"
+RUN_SERVER_KEY="$KEY"
+RUN_CLIENT_KEY="$KEY"
 
 # mihomo 的 sudoku inbound 不终止 TLS（TLS 一般由 CDN/反代提供），所以 HTTPS/WSS
 # 只能验证传输层：用同一份 ByteTCP 对真实 CA 证书的站点做一次 TLS + HTTP 探测。
