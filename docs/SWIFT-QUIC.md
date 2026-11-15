@@ -1,12 +1,14 @@
-# SwiftQUIC（阶段 1 + 阶段 2）
+# SwiftQUIC（阶段 1 + 阶段 2 + 原生拨号器接入）
 
 用 **BoringSSL 做 TLS 1.3 握手与加密原语 + Swift 自己实现 QUIC v1 传输层**，
-替代 ngtcp2。当前是并行栈：现有 Hysteria2 / ShadowQuic / MASQUE / TUIC
-仍走 `Vendor/SDPTransport` 里的 ngtcp2，新栈尚未接入任何拨号器。
+替代 ngtcp2。阶段 1 完成 1-RTT 握手 + 双向流；阶段 2 完成 DATAGRAM →
+拥塞控制（Brutal）→ 0-RTT → Key Update → 连接迁移。阶段 3 把 TUIC v5 与
+Hysteria2 切到本栈（默认），旧实现保留为按配置回退：
 
-阶段 1 完成 1-RTT 握手 + 双向流。阶段 2 按 DATAGRAM → 拥塞控制（Brutal）
-→ 0-RTT → Key Update → 连接迁移的顺序推进。阶段 2 的五项均已实现并独立
-验证，仍未覆盖的边界写在文末「未实现 / 已知边界」。
+- TUIC：`quic-stack=swift`（默认）/ `network`（Network.framework 的 QUIC）；
+- Hysteria2：`quic-stack=swift`（默认）/ `ngtcp2`。
+
+ShadowQuic / MASQUE / Hysteria v1 仍走 ngtcp2，尚未迁移。
 
 ## 目录
 
@@ -276,6 +278,80 @@ connection.rotateConnectionID()                            // 主动换一个对
 | `ngtcp2_conn_get_conn_stat` | `statistics()` |
 | ngtcp2 + nghttp3 的 h3 层 | 阶段 1 不提供 h3，只提供裸流 |
 
+## 接入原生拨号器（阶段 3）
+
+为了让 TUIC/Hysteria2 在不改协议层的前提下复用本栈，新增了四个能力：
+
+| 能力 | 实现 | 用途 |
+| --- | --- | --- |
+| `openUnidirectionalStream()` | 客户端单向流（id % 4 == 2），发送窗口取对端 `initial_max_stream_data_uni` | TUIC 的 Authenticate/Disconnect、HTTP/3 控制流 |
+| `exportKeyingMaterial(label:context:length:)` | BoringSSL `SSL_export_keying_material` | TUIC v5 的 token（label=UUID，context=口令） |
+| `Configuration.packetTransform` | UDP 包连接层 `encode/decode` 钩子 | Hysteria2 的 salamander/gecko（QUIC 无感知） |
+| `migrateToNewPath(port:timeout:completion:)` | 迁移路径可指定服务端端口 | Hysteria2 端口跳跃 |
+
+### TUIC v5
+
+`TUICSwiftCore` 用一条 `SwiftQUICConnection`（ALPN h3）复用给所有 TCP/UDP：
+
+- SNI 走 `Configuration.serverName`（`SSL_set_tlsext_host_name`），与
+  `server` 解耦；`sni` 未配时域名用 server、IP 字面量不发 SNI。旧
+  Network.framework 路径只能在 `sni == server` 时工作；
+- 认证：单向流 `[0x05,0x00][uuid][token]`，token 由 exporter 派生；
+  TCP 仍是双向流上的 `[0x05,0x01][地址]`；
+- UDP associate 走 `SwiftQUICDatagramTransport`，Packet 帧的
+  assoc/pkt/frag 头与旧实现逐字节一致；
+- 10 秒心跳 datagram、断线后同一节点重连一次、连接复用逻辑与旧实现一致。
+
+验证：本机 sing-box 1.13.0 TUIC inbound（TCP + UDP echo，自签证书），
+`scripts/run-tuic-udp-selftest.sh` 对两种栈各跑 TCP 64B/64KB/1MB 与 UDP：
+
+| 栈 | 64B | 64KB | 1MB | UDP |
+| --- | --- | --- | --- | --- |
+| SwiftQUIC | 0.019–0.027s | 0.010–0.012s | 0.18–0.23s | PASS |
+| Network.framework | 0.012–0.013s | 0.002s | 0.011–0.012s | PASS |
+
+本机回环下 SwiftQUIC 的 1MB 吞吐约 4.3–5.7 MiB/s（与阶段 1 自检的 NewReno
+吞吐一致）；QUIC 握手/认证首次连接约 10–20ms。SNI 的设置路径由
+`SSL_set_tlsext_host_name` 保证，sing-box 不校验 SNI，因此没有做线上
+SNI 观测。
+
+### Hysteria2
+
+`Hysteria2SwiftClient` 保留原协议层，只换 QUIC 传输：
+
+- 认证：最小 HTTP/3。控制单向流发 `type=0x00 + SETTINGS`，请求双向流
+  发一个 HEADERS 帧（QPACK 静态表、不做 Huffman）：`:method POST`、
+  `:scheme https`、`:authority hysteria`、`:path /auth`、
+  `hysteria-auth` / `hysteria-cc-rx` / `hysteria-padding`；响应用静态表
+  解码 `:status=233`、`hysteria-udp`、`hysteria-cc-rx`。quic-go 的
+  QPACK 编码器不用动态表，但值一律 Huffman 编码，所以本实现带 RFC 7541
+  Appendix B 的解码表；
+- TCP：每条连接一条双向流，首帧 `0x401 + varint(addrLen) + addr +
+  varint(paddingLen) + padding`，读 TCPResponse 后透传裸字节；
+- UDP：DATAGRAM 上的 udpMessage（sessionID/packetID/fragID/fragCount/
+  地址/数据），超过对端 datagram 上限时按 1191 字节分片；
+- 混淆：`Configuration.packetTransform` 直接复用 `HysteriaQUICC.mm` 的
+  `HQObfsCodec`（salamander/gecko），QUIC 层只看到明文 UDP 包；
+- 端口跳跃：`migrateToNewPath(port:)` 换本地源端口 + 目标端口，用
+  PATH_CHALLENGE/RESPONSE 验证后切换连接；
+- 发送侧 Brutal：`up` → `brutalTXRate = up × 8`（bit/s），`down` 写进
+  `Hysteria-CC-RX` 供服务端下行使用；没有配 `up` 时回退 NewReno。
+
+验证：本机 hysteria2 2.14.0 服务端，`scripts/run-hysteria-native-selftest.sh`：
+
+- plain / salamander / gecko / gecko（min 512, max 1200）+ 端口跳跃
+  （5s 一跳、等 12s 后同连接再拨）：TCP 64B、1MB 与 UDP echo 全部一致；
+- Brutal 固定速率 `up=20 Mbps`：qlog 实际发送 2.24–2.30 MiB/s，目标
+  2.38 MiB/s；`recovery:metrics_updated` 的 `pacing_rate=2500000 B/s`
+  （2.38 MiB/s）、`cc=brutal`；1MB 上传 0.43–0.44s（SENDRATE 2.26–2.30 MiB/s，偏差来自握手后首包与最后的 ACK）；
+- 同配置不配 `up`（NewReno）：qlog 实际发送 7.76–8.62 MiB/s、1MB 0.18s；
+- 旧 ngtcp2 路径（`quic-stack=ngtcp2`，BBR）1MB 0.08s，回归通过；
+- 服务端日志 `client connected ... "tx": 12500000` 对应客户端声明
+  `down=100 Mbps` 的服务端下行 Brutal 速率。
+
+Hysteria2 的 1MB 上传稳定在 20 Mbps 附近，是因为 Brutal 按配置速率
+pacing；同样的本机回环用 NewReno 可以到 8.6 MiB/s，说明瓶颈不是协议层。
+
 ## 已验证范围
 
 自检环境：macOS arm64，本机 aioquic 回显服务端（`--alpn echo`，非 h3），
@@ -381,10 +457,13 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **DATAGRAM 的丢包行为**：只在无丢包的本机回显下验证了收发、边界与流
   分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
   丢弃计数」的自动化断言。
-- **服务端主动开的流**：只支持客户端发起的双向流（id % 4 == 0）；
-  服务端发起的双向/单向流数据会被忽略（按连接级流控计数）。
-- **HTTP/3**：没有 h3 帧层。自检用 ALPN `echo`；接 MASQUE/TUIC 需要
-  另行实现或保留 nghttp3。
+- **服务端主动开的流**：只把客户端发起的流（双向 id % 4 == 0、单向
+  id % 4 == 2）暴露给调用方；服务端发起的流数据被忽略（按连接级流控
+  计数）。Hysteria2 认证不需要读服务端 H3 控制流，因此不影响当前接入。
+- **HTTP/3**：只有 Hysteria2 认证用的最小客户端 H3（HEADERS 帧 +
+  QPACK 静态表 + Huffman 解码），不处理服务端 SETTINGS/控制流、不做
+  dynamic table、不发 DATA；MASQUE 的完整 H3（CONNECT/CONNECT-UDP、
+  双向 H3 流）仍走 nghttp3/ngtcp2。
 - **服务端模式**：只实现客户端。
 - **stateless reset / preferred address / NEW_TOKEN 使用**：未实现；
   RETIRE_CONNECTION_ID 与 NEW_CONNECTION_ID 已实现。
