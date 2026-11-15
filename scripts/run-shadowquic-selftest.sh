@@ -91,8 +91,8 @@ grep -E "CONN|STREAM" "$LOG" | head -5
 
 echo "==> 错误口令必须被 JLS 拒绝"
 if "$D/probe" 127.0.0.1 "$QUIC_PORT" alice wrong-password \
-      127.0.0.1 "$ECHO_PORT" 64; then
+      127.0.0.1 "$ECHO_PORT" 64 > "$D/wrong-password.log" 2>&1; then
     echo "FAIL 错误口令仍然握手成功" >&2
     exit 1
 fi
-echo "PASS shadowquic JLS + TCP 64KB/1MB 回显，错误口令被拒"
+echo "PASS shadowquic JLS + TCP 64KB/1MB 回显，错误口令被拒（预期失败：$(head -1 "$D/wrong-password.log")）"

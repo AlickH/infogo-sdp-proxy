@@ -8,7 +8,9 @@ Hysteria2 切到本栈（默认），旧实现保留为按配置回退：
 - TUIC：`quic-stack=swift`（默认）/ `network`（Network.framework 的 QUIC）；
 - Hysteria2：`quic-stack=swift`（默认）/ `ngtcp2`。
 
-ShadowQuic / MASQUE / Hysteria v1 仍走 ngtcp2，尚未迁移。
+ShadowQuic 也已切到本栈：QUIC 传输用 SwiftQUICConnection，JLS 用自写的
+TLS 1.3 握手提供者（`QUICJLSHandshakeProvider`），不再有 ngtcp2 调用。
+MASQUE / Hysteria v1 仍走 ngtcp2，尚未迁移。
 
 ## 目录
 
@@ -22,6 +24,8 @@ ne/Proxy/SwiftQUIC/
   QUICFrames.swift            QUIC v1 帧编解码
   QUICTransportParameters.swift  transport parameters 编解码与校验
   QUICTLSBridge.h/.mm         BoringSSL SSL_set_quic_method 桥 + 原语
+  QUICHandshake.swift         可插拔握手协议 + BoringSSL 默认提供者
+  QUICJLSHandshake.swift      ShadowQuic JLS：自写 TLS 1.3 客户端（QUIC 形态）
   QUICConnection.swift        UDP 传输、状态机、ACK、丢包恢复、流控、qlog
   QUICDatagram.swift          RFC 9221 DATAGRAM 端点（与流分离）
   QUICStream.swift            ProxyStream 兼容的双向流句柄
@@ -34,7 +38,15 @@ scripts/run-swift-quic-selftest.sh
 让 Swift 目标能调用桥接函数。桥接头本身不包含任何 `<openssl/*.h>`，
 BoringSSL 类型全部留在 `.mm` 内，避免污染现有 Swift/C 代码。
 
-## 握手（BoringSSL QUIC 回调）
+## 握手提供者（QUICHandshakeProvider）
+
+连接层不直接持有 BoringSSL 的 `SSL`，只依赖 `QUICHandshakeProvider`
+（`QUICHandshake.swift`）：提供者产出/消费 CRYPTO 字节，按加密级别交回
+traffic secret、对端 transport parameters、ALPN 和证书信息。默认实现
+`QUICBoringSSLHandshakeProvider` 就是原来的 BoringSSL 路径；配置
+`Configuration.handshakeProvider` 可整体替换 TLS 状态机。
+
+### BoringSSL 提供者（QUIC 回调）
 
 `QUICTLSBridge.mm` 用 `SSL_set_quic_method` 注册 BoringSSL 的
 `SSL_QUIC_METHOD`：
@@ -73,7 +85,34 @@ transport parameters 校验（客户端侧）：
 
 证书校验走 `SSL_CTX_set_custom_verify`：把 BoringSSL 的整条证书链转成
 `SecCertificate`，用 `SecPolicyCreateSSL` + `SecTrustEvaluateWithError` 校验。
-`insecure: true` 时跳过（自检用自签证书）。
+`insecure: true` 时跳过（自检用自签证书）。客户端认证通过
+`Configuration.clientCertificateChainDER` / `clientPrivateKeyDER` 装载
+（`SSL_CTX_use_certificate` / `SSL_CTX_use_PrivateKey`）；非空的
+`pinnedServerPublicKeyDER` 会在握手完成后比对 leaf 证书的 SPKI（DER），
+不一致按握手失败处理。
+
+### JLS 提供者（ShadowQuic）
+
+`QUICJLSHandshakeProvider`（`QUICJLSHandshake.swift`）不经过 BoringSSL 的
+`SSL` 状态机，因为 JLS 必须替换 ClientHello.random，而 BoringSSL 不暴露
+注入点。它按 TLS 1.3 自己构造 ClientHello、做 X25519 + HKDF 密钥调度、
+校验 EncryptedExtensions/Certificate/CertificateVerify/Finished，并把
+traffic secret 按 QUIC 的 0/2/3 级别交回连接层。与 `metacubex/jls-tls`
+的 `pkg/jls` 对齐：
+
+```
+authData = ClientHello（含 4 字节握手头）random 32B 清零
+nonce    = SHA256(username || authData)
+key      = SHA256(password || authData)
+seed     = 原始 random 的前 16 字节
+random   = AES-256-GCM-Seal(key, nonce(32B), seed(16B))
+```
+
+ServerHello.random 用同一算法反向解密，成功即 JLS 认证通过；通过后与 Go
+客户端一致跳过伪装证书链校验，但 CertificateVerify 仍用 BoringSSL 的
+X509/EVP 校验。JLS 未通过时退回普通证书链校验（BoringSSL X509 解析 →
+系统 SecTrust）。只支持 `TLS_AES_128_GCM_SHA256` + X25519 + 1-RTT；
+0-RTT、HelloRetryRequest、客户端证书会明确报错。
 
 ## 包层与帧层
 
@@ -288,6 +327,10 @@ connection.rotateConnectionID()                            // 主动换一个对
 | `exportKeyingMaterial(label:context:length:)` | BoringSSL `SSL_export_keying_material` | TUIC v5 的 token（label=UUID，context=口令） |
 | `Configuration.packetTransform` | UDP 包连接层 `encode/decode` 钩子 | Hysteria2 的 salamander/gecko（QUIC 无感知） |
 | `migrateToNewPath(port:timeout:completion:)` | 迁移路径可指定服务端端口 | Hysteria2 端口跳跃 |
+| `onPeerStream` / `takePeerUnidirectionalStream()` | 对端发起的双向/单向流投递与拉取，含 MAX_STREAMS 回收 | HTTP/3 的服务端控制流、QPACK 流、ShadowQuic UDP 下行流 |
+| `Configuration.clientCertificateChainDER` / `clientPrivateKeyDER` | BoringSSL 客户端证书（SEC1/PKCS8） | MASQUE 的 mTLS |
+| `Configuration.pinnedServerPublicKeyDER` | 握手后比对 leaf SPKI | MASQUE 的服务端公钥 pin |
+| `Configuration.keepAliveInterval` / `setKeepAliveInterval(_:)` | 空闲 PING（按收发活动刷新 idle 计时） | ShadowQuic keep-alive |
 
 ### TUIC v5
 
@@ -353,6 +396,29 @@ aioquic 服务端（host=127.0.0.1、serverName=localhost）在服务端日志�
 
 Hysteria2 的 1MB 上传稳定在 20 Mbps 附近，是因为 Brutal 按配置速率
 pacing；同样的本机回环用 NewReno 可以到 8.6 MiB/s，说明瓶颈不是协议层。
+
+### ShadowQuic
+
+`ShadowQUICDialer` 直接用 `SwiftQUICConnection` + `QUICJLSHandshakeProvider`
+（`ShadowQUICClient.swift`），删除了 `ShadowQUICC.mm` 的 ngtcp2 实现：
+
+- 认证：JLS 的 ClientHello/ServerHello random；证书链只在 JLS 未通过时校验；
+- TCP：双向流首字节 `0x01` + SOCKS5 地址，之后裸 TCP；
+- UDP：`0x04` 控制流写「目标地址 + u16 id」，数据用客户端单向流
+  `u16 id` 头 + 每包 `u16 len + payload`；服务端为每个目标新开的单向流
+  通过 `onPeerStream` 按 id 分发；
+- keep-alive：`keep-alive-interval`（毫秒）直接设成 SwiftQUIC 的空闲 PING
+  间隔；0 关闭；
+- 0-RTT：未实现，`supports()` 对 `zero-rtt: true` 继续回退 Go。
+
+验证（`scripts/run-shadowquic-selftest.sh`、`scripts/run-shadowquic-udp-selftest.sh`）：
+
+- 本机 Go JLS 服务端日志 `CONN jls=2 user="alice"`，确认服务端完成 JLS
+  认证；错误口令的握手被服务端拒绝；
+- TCP 64KB 与 1MB 回显逐字节一致；
+- UDP 32/1200/8192B 回显逐字节一致，同一连接 TCP 64KB 回归通过；
+- 3 秒空闲窗口内客户端 UDP 数据报：`keep-alive-interval` 关闭时 0 个，
+  500ms 时 7 个（约 6 次 PING + ACK），空闲后回显仍正常。
 
 ## 已验证范围
 
@@ -460,9 +526,9 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
   分离；丢包代理下 DATAGRAM 会被丢弃（符合不可靠语义），没有做「丢包率与
   丢弃计数」的自动化断言。
 - **服务端主动开的流**：本栈通过 `onPeerStream` /
-  `takePeerUnidirectionalStream()` 交付（`d72cc33`）；TUIC 与 Hysteria2
-  都不需要读服务端发起的流（Hysteria2 只关心认证请求流的响应），所以
-  两个拨号器没有消费它们。
+  `takePeerUnidirectionalStream()` 交付（`d72cc33`），并按 MAX_STREAMS
+  回收配额；TUIC 与 Hysteria2 不消费服务端发起的流，ShadowQuic 用
+  `onPeerStream` 分发 UDP 下行流。
 - **HTTP/3**：只有 Hysteria2 认证用的最小客户端 H3（HEADERS 帧 +
   QPACK 静态表 + Huffman 解码），不处理服务端 SETTINGS/控制流、不做
   dynamic table、不发 DATA；MASQUE 的完整 H3（CONNECT/CONNECT-UDP、
@@ -471,7 +537,10 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
 - **stateless reset / preferred address / NEW_TOKEN 使用**：未实现；
   RETIRE_CONNECTION_ID 与 NEW_CONNECTION_ID 已实现。
 - **证书校验的线上验证**：代码用 SecTrust 校验链与主机名，但自检用自签
-  证书走 `insecure`；尚未对公网 CA 证书做自动化验证。
+  证书走 `insecure`；尚未对公网 CA 证书做自动化验证。刚加入的客户端证书与
+  SPKI pin 只有接口与编译验证，MASQUE 的正/负用例由 `sq-h3-masque` 覆盖。
+- **JLS 的边界**：只做 1-RTT（AES-128-GCM-SHA256 + X25519），没有 0-RTT、
+  HelloRetryRequest、客户端证书与会话恢复；这些路径都会在握手前明确报错。
 - **多路径**：CID 池已实现，迁移时新旧路径短暂并存；没有同时使用多条
   路径传输（ECMP / multipath QUIC）。
 - 依赖：BoringSSL 来自 `Vendor/SDPTransport.xcframework`。新栈不再调用
@@ -484,4 +553,4 @@ xcodebuild build -project SDP.xcodeproj -scheme SDP -configuration Release \
    节点跑 1 KB/64 KB/大流量回归。
 2. 补齐 DATAGRAM 与 h3 之后再切 MASQUE。
 3. 阶段 2 已完成。后续可评估 stateless reset、preferred address、
-   NEW_TOKEN 与 h3 层，再切换 Hysteria2 / ShadowQuic 拨号器。
+   NEW_TOKEN 与 h3 层，再切换 MASQUE 拨号器。
