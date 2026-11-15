@@ -33,12 +33,6 @@ struct ProxyEditSheet: View {
             } else {
                 Text("SDP 登录不可用").frame(width: 360, height: 200)
             }
-        } else if type.lowercased() == "tailscale" {
-            if let app = AppModel.shared {
-                TSAuthSheet(app: app)
-            } else {
-                Text("Tailscale 登录不可用").frame(width: 360, height: 200)
-            }
         } else {
             formBody
         }
@@ -81,7 +75,11 @@ struct ProxyEditSheet: View {
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "保存",
                      onCancel: { dismiss() },
-                     onConfirm: { save() })
+                     onConfirm: { save() }) {
+            if type.lowercased() == "tailscale", let app = AppModel.shared {
+                Button("Tailscale 登录") { app.loginTS() }
+            }
+        }
         .frame(width: 480, height: 460)
         .onAppear(perform: load)
     }
@@ -218,66 +216,6 @@ struct SDPAuthSheet: View {
         ]
         ProfileStore.shared.upsertLocalProxy(
             Profile.Proxy(name: "sdp", type: "sdp", fields: fields))
-        dismiss()
-    }
-}
-
-
-/// Tailscale 的「添加」同样走登录认证：先拉起交互式登录（AuthURL 打开浏览器），
-/// 登录成功后把 controlURL/hostname/routes/mtu 写成 profile 里的本地 tailscale 节点。
-struct TSAuthSheet: View {
-    @ObservedObject var app: AppModel
-    @Environment(\.dismiss) private var dismiss
-    @State private var error = ""
-
-    private var loggedIn: Bool { app.ts.backendState == "Running" || app.ts.selfIP != "-" }
-
-    var body: some View {
-        VStack(spacing: 12) {
-            Text(app.tsStatus).font(.headline)
-            if loggedIn {
-                Text("Tailscale 已登录：\(app.ts.selfIP)").font(.caption)
-                Button("创建 Tailscale 节点") { create() }
-                    .keyboardShortcut(.defaultAction)
-            } else if !app.tsLoginURL.isEmpty {
-                Text("在浏览器完成 Tailscale 登录").font(.caption)
-                Button("打开登录页") { app.openTSLogin() }
-                Text(app.tsLoginURL).font(.system(size: 10, design: .monospaced))
-                    .textSelection(.enabled)
-                    .lineLimit(3)
-                Button("重新生成登录链接") { app.reloginTS() }
-            } else {
-                ProgressView()
-                Button("开始 Tailscale 登录") { app.loginTS() }
-            }
-            if !app.tsError.isEmpty {
-                Text(app.tsError).foregroundStyle(.red).font(.system(size: 11))
-            }
-            if !error.isEmpty {
-                Text(error).foregroundStyle(.red).font(.system(size: 11))
-            }
-        }
-        .frame(width: 380, height: 420)
-        .sheetChrome(confirmTitle: "创建",
-                     onCancel: { dismiss() },
-                     onConfirm: { create() })
-        .onAppear {
-            if !loggedIn && app.tsLoginURL.isEmpty { app.loginTS() }
-        }
-    }
-
-    private func create() {
-        guard loggedIn else { error = "请先完成 Tailscale 登录"; return }
-        let c = app.ts.activeConfig ?? TSConfig()
-        var fields: [String: String] = [
-            "controlURL": c.controlURL,
-            "routes": c.routes,
-            "mtu": c.mtu,
-        ]
-        if !c.hostname.isEmpty { fields["hostname"] = c.hostname }
-        if !c.authKey.isEmpty { fields["authKey"] = c.authKey }
-        ProfileStore.shared.upsertLocalProxy(
-            Profile.Proxy(name: "tailscale", type: "tailscale", fields: fields))
         dismiss()
     }
 }
