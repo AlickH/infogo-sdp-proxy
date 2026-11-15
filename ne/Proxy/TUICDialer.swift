@@ -74,7 +74,7 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         Task {
             do {
                 let stream = try await core.openTCP(address: address)
-                let wrapped = TUICStream(stream: stream, queue: queue)
+                let wrapped = QUICProxyStream(stream: stream, queue: queue)
                 queue.async { completion(.success(wrapped)) }
             } catch {
                 queue.async {
@@ -352,7 +352,7 @@ actor TUICCore {
 
     private func waitReady(_ conn: NetworkConnection<QUIC>) async throws {
         try await withCheckedThrowingContinuation { continuation in
-            let box = ReadyBox(continuation)
+            let box = QUICReadyBox(continuation)
             conn.onStateUpdate { _, state in box.update(state) }
             _ = conn.start()
         }
@@ -507,187 +507,6 @@ final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 }
 
-/// 等待 QUIC 连接 ready 的桥；超时/失败都抛错。
-private final class ReadyBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Void, Error>?
-
-    init(_ continuation: CheckedContinuation<Void, Error>) {
-        self.continuation = continuation
-        DispatchQueue.global().asyncAfter(deadline: .now() + 15) { [weak self] in
-            self?.finish(.failure(DialerError.transport("tuic 连接超时")))
-        }
-    }
-
-    func update(_ state: NetworkChannel<QUIC>.State) {
-        switch state {
-        case .ready:
-            finish(.success(()))
-        case .failed(let error):
-            finish(.failure(DialerError.transport("tuic 连接失败：\(error)")))
-        case .cancelled:
-            finish(.failure(DialerError.transport("tuic 连接被取消")))
-        default:
-            break
-        }
-    }
-
-    private func finish(_ result: Result<Void, Error>) {
-        lock.lock()
-        let continuation = self.continuation
-        self.continuation = nil
-        lock.unlock()
-        continuation?.resume(with: result)
-    }
-}
-
-/// 一条 TUIC 双向流，对转发层暴露 ProxyStream。
-///
-/// 发送走 AsyncStream 队列（保证顺序），接收用按需拉取（天然背压）：
-/// 只有转发层要数据时才 await QUIC 的 receive。
-final class TUICStream: ProxyStream, @unchecked Sendable {
-    private enum Outgoing: @unchecked Sendable {
-        case data(Data, (Error?) -> Void)
-        case finish
-    }
-
-    private let stream: QUIC.Stream<QUICStream>
-    private let queue: DispatchQueue
-    private let sendStream: AsyncStream<Outgoing>
-    private let sendContinuation: AsyncStream<Outgoing>.Continuation
-
-    private var inbound = Data()
-    private var eof = false
-    private var failure: Error?
-    private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
-    private var pendingMaximum = 0
-    private var pulling = false
-    private var closed = false
-
-    var onFailure: ((Error) -> Void)?
-
-    init(stream: QUIC.Stream<QUICStream>, queue: DispatchQueue) {
-        self.stream = stream
-        self.queue = queue
-        let pair = AsyncStream.makeStream(of: Outgoing.self)
-        sendStream = pair.stream
-        sendContinuation = pair.continuation
-        Task { [weak self] in
-            for await item in pair.stream {
-                guard let self else { return }
-                switch item {
-                case .data(let data, let completion):
-                    do {
-                        try await self.stream.send(data)
-                        self.queue.async { completion(nil) }
-                    } catch {
-                        self.queue.async {
-                            completion(error)
-                            self.fail(error)
-                        }
-                        return
-                    }
-                case .finish:
-                    do {
-                        try await self.stream.send(Data(), endOfStream: true)
-                    } catch {
-                        self.queue.async { self.fail(error) }
-                    }
-                    return
-                }
-            }
-        }
-    }
-
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        guard failure == nil, !closed else {
-            completion(failure ?? DialerError.transport("流已关闭"))
-            return
-        }
-        sendContinuation.yield(.data(data, completion))
-    }
-
-    func receive(maximumLength: Int,
-                 completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            return
-        }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pull()
-    }
-
-    func finishSend() {
-        guard !closed else { return }
-        closed = true
-        sendContinuation.yield(.finish)
-    }
-
-    func cancel() {
-        guard !closed else { return }
-        closed = true
-        sendContinuation.yield(.finish)
-    }
-
-    private func pull() {
-        guard !pulling, !closed, failure == nil, !eof else { return }
-        pulling = true
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let message = try await self.stream.receive(atLeast: 1, atMost: 64 * 1024)
-                let data = message.content
-                let ended = message.metadata.endOfStream
-                self.queue.async {
-                    self.pulling = false
-                    self.inbound.append(data)
-                    if ended { self.eof = true }
-                    self.deliver()
-                }
-            } catch {
-                self.queue.async {
-                    self.pulling = false
-                    self.fail(error)
-                }
-            }
-        }
-    }
-
-    private func deliver() {
-        guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            pendingReceive = nil
-            completion(chunk, false, nil)
-        } else if eof {
-            pendingReceive = nil
-            completion(nil, true, nil)
-        } else {
-            pull()
-        }
-    }
-
-    private func fail(_ error: Error) {
-        guard failure == nil else { return }
-        failure = error
-        sendContinuation.finish()
-        let pending = pendingReceive
-        pendingReceive = nil
-        pending?(nil, false, error)
-        onFailure?(error)
-    }
-}
 
 /// TUIC 的地址编码与 UUID 解析。
 enum TUICAddress {

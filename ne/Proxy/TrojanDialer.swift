@@ -10,17 +10,19 @@ import Network
 ///
 /// CMD 0x01 = CONNECT。服务器不回应握手，首字节即载荷，所以发完头就算连上。
 ///
-/// 未实现：`network: ws/grpc` 的传输层（mihomo 有，这里遇到会明确报错，
-/// 不静默降级）、`client-fingerprint`（系统 TLS 无法定制 ClientHello，
-/// 见 NATIVE-PROXY.md 的可行边界）。
+/// `network` 支持 tcp / ws / grpc / h2 / quic：ws/grpc/h2 走 TransportLayer
+/// 的 TLS 传输层（h2 是 v2ray 的 HTTP/2：ALPN h2、PUT 到 path、裸字节载荷），
+/// quic 是 v2ray 的 QUIC 传输（ALPN h3，每条连接一条双向流）。
+/// `client-fingerprint` 不实现：系统 TLS 无法定制 ClientHello。
 final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["trojan"] }
 
-    /// ws / grpc 是另一套传输封装，目前没有原生实现，交给 Go。
+    /// tcp / ws / grpc / h2 / quic 都有原生传输层；其它 network 交回 Go。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        return network == "tcp" || network.isEmpty || network == "ws" || network == "grpc"
+        return network == "tcp" || network.isEmpty || network == "ws"
+            || network == "grpc" || network == "h2" || network == "quic"
     }
 
     private let name: String
@@ -30,6 +32,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let network: String
     private let config: [String: String]
     private let maps: [String: [String: String]]
+    private let quicCore: QUICTransportCore?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -40,6 +43,17 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.password = config["password"] ?? ""
         self.network = (config["network"] ?? "tcp").lowercased()
+        if self.network == "quic" {
+            let alpn = (config["alpn"] ?? "h3")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            self.quicCore = QUICTransportCore(host: self.server, port: self.port,
+                                              alpn: alpn.isEmpty ? ["h3"] : alpn,
+                                              skipVerify: config.bool("skip-cert-verify"))
+        } else {
+            self.quicCore = nil
+        }
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -101,13 +115,35 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("trojan 需要 password")))
             return
         }
-        guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
+        guard network == "tcp" || network.isEmpty || network == "ws"
+                || network == "grpc" || network == "h2" || network == "quic" else {
             completion(.failure(DialerError.badConfig("trojan 暂不支持 network=\(network)")))
             return
         }
 
+        if network == "quic" {
+            guard let core = quicCore else {
+                completion(.failure(DialerError.badConfig("trojan quic 未初始化")))
+                return
+            }
+            let payload = header
+            Task {
+                do {
+                    let stream = try await core.openStream()
+                    try await stream.send(payload)
+                    let wrapped = QUICProxyStream(stream: stream, queue: queue)
+                    queue.async { completion(.success(wrapped)) }
+                } catch {
+                    queue.async {
+                        completion(.failure(DialerError.transport("trojan quic: \(error)")))
+                    }
+                }
+            }
+            return
+        }
+
         var tls = ProxyTLS.from(config: config, server: server)
-        if network == "grpc" { tls.alpn = ["h2"] }
+        if network == "grpc" || network == "h2" { tls.alpn = ["h2"] }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {

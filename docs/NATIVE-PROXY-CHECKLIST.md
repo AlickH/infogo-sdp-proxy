@@ -28,7 +28,7 @@
 
 - [x] tuic：UDP associate — 验证：sing-box 1.13.0 TUIC 服务端（alpn h3）+ 本机 UDP echo 回显 PASS（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）；提交 8c3f637
 - [ ] tuic：独立 SNI
-- [ ] trojan：h2 / quic 等 `network` 变体
+- [x] trojan：h2 / quic 等 `network` 变体 — 验证：sing-box 1.13.0 trojan inbound（transport=http / quic）+ 本机 TCP echo，tcp/ws/grpc/h2/quic 五种 network 均 64KB 回显一致（`scripts/run-trojan-transport-selftest.sh`，2026-11-15）
 - [ ] ss/ss2022：ChaCha 多用户
 - [ ] snell：UDP-over-TCP（CommandUDP）
 - [ ] snell：v1–3 http/tls obfs

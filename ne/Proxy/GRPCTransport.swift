@@ -1,20 +1,31 @@
 import Foundation
 import Network
 
-/// v2ray 的 gRPC 传输（HTTP/2 + gRPC 消息封装），给 `network: grpc` 用。
+/// v2ray 的 HTTP/2 传输，给 `network: grpc` 与 `network: h2` 用。
 ///
 /// 线上结构：
 ///
 ///     HTTP/2 连接 preface + SETTINGS
-///     HEADERS  stream 1: :method POST | :scheme | :path /<service>/Tun |
-///                        :authority | content-type application/grpc | te trailers
-///     DATA     stream 1: gRPC 消息 = [0x00][u32 长度][载荷]
+///     HEADERS  stream 1: :method | :scheme | :path | :authority | 附加头
+///     DATA     stream 1: 载荷（gRPC 时是 [0x00][u32 长度][protobuf Hunk]）
+///
+/// gRPC 与普通 h2 只差 DATA 的封装：gRPC 每条消息前有 5 字节消息头，h2 直接
+/// 是裸字节。两种都在同一个类里，避免维护两份 HTTP/2 帧状态机。
 ///
 /// 只实现代理需要的这一个流：不做 HPACK 解码（响应头整块跳过），不做 push，
 /// 不做服务端流量控制之外的优化；窗口更新按消费量逐帧回。
-final class GRPCStream: ProxyStream, @unchecked Sendable {
+final class HTTP2Stream: ProxyStream, @unchecked Sendable {
+    /// DATA 帧里的封装方式。
+    enum Framing {
+        /// gRPC：0x00（未压缩）+ u32 长度 + protobuf Hunk{ data }
+        case grpc
+        /// 裸字节（v2ray 的 http/h2 传输）
+        case raw
+    }
+
     private let conn: NWConnection
     private let queue: DispatchQueue
+    private let framing: Framing
     private let streamID: UInt32 = 1
 
     // 发送
@@ -23,7 +34,7 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
         let completion: (Error?) -> Void
     }
     private var sendQueue: [PendingSend] = []
-    private var connWindow = 65535 + GRPCStream.connectionWindowIncrement
+    private var connWindow = 65535 + HTTP2Stream.connectionWindowIncrement
     private var streamWindow = 65535
     private var peerInitialWindow = 65535
     private var maxFrameSize = 16384
@@ -48,9 +59,10 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, queue: DispatchQueue) {
+    init(conn: NWConnection, queue: DispatchQueue, framing: Framing) {
         self.conn = conn
         self.queue = queue
+        self.framing = framing
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed(let e):
@@ -65,20 +77,21 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 握手
 
-    static func open(conn: NWConnection, service: String, host: String, scheme: String,
+    static func open(conn: NWConnection, path: String, host: String, scheme: String,
+                     method: String, headers: [(String, String)], framing: Framing,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let stream = GRPCStream(conn: conn, queue: queue)
-        let path = "/\(service)/Tun"
+        let stream = HTTP2Stream(conn: conn, queue: queue, framing: framing)
         var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         initial.append(frame(type: 0x4, flags: 0, streamID: 0,
                              payload: settingsPayload()))
         initial.append(windowUpdate(streamID: 0, increment: connectionWindowIncrement))
         initial.append(frame(type: 0x1, flags: 0x4, streamID: 1,
-                             payload: headersPayload(path: path, host: host, scheme: scheme)))
+                             payload: headersPayload(path: path, host: host, scheme: scheme,
+                                                     method: method, headers: headers)))
         conn.send(content: initial, completion: .contentProcessed { err in
             if let err {
-                completion(.failure(DialerError.transport("gRPC 握手发送失败：\(err)")))
+                completion(.failure(DialerError.transport("HTTP/2 握手发送失败：\(err)")))
                 return
             }
             completion(.success(stream))
@@ -97,17 +110,18 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
         return payload
     }
 
-    private static func headersPayload(path: String, host: String, scheme: String) -> Data {
+    private static func headersPayload(path: String, host: String, scheme: String,
+                                       method: String,
+                                       headers: [(String, String)]) -> Data {
         var payload = Data()
-        for (name, value) in [
-            (":method", "POST"),
+        var fields: [(String, String)] = [
+            (":method", method),
             (":scheme", scheme),
             (":path", path),
             (":authority", host),
-            ("content-type", "application/grpc"),
-            ("te", "trailers"),
-            ("user-agent", "grpc-swift/1.0"),
-        ] {
+        ]
+        fields.append(contentsOf: headers)
+        for (name, value) in fields {
             // HPACK literal header field without indexing, new name
             payload.append(0x00)
             payload.append(UInt8(name.utf8.count))
@@ -146,14 +160,21 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
             let n = min(head.data.count, Self.maxSendChunk)
             let frameLength = n + 5
             guard connWindow >= frameLength, streamWindow >= frameLength else { break }
-            // gRPC 消息体是 protobuf Hunk{ data: bytes }：0x0A + varint 长度 + 数据
-            var proto = Data([0x0A])
-            Self.appendVarint(&proto, n)
-            proto.append(head.data.prefix(n))
-            var message = Data([0x00])
-            appendUInt32BE(&message, UInt32(proto.count))
-            message.append(proto)
-            let frame = Self.frame(type: 0x0, flags: 0, streamID: streamID, payload: message)
+            let body: Data
+            switch framing {
+            case .grpc:
+                // gRPC 消息体是 protobuf Hunk{ data: bytes }：0x0A + varint 长度 + 数据
+                var proto = Data([0x0A])
+                Self.appendVarint(&proto, n)
+                proto.append(head.data.prefix(n))
+                var message = Data([0x00])
+                appendUInt32BE(&message, UInt32(proto.count))
+                message.append(proto)
+                body = message
+            case .raw:
+                body = Data(head.data.prefix(n))
+            }
+            let frame = Self.frame(type: 0x0, flags: 0, streamID: streamID, payload: body)
             connWindow -= frameLength
             streamWindow -= frameLength
             conn.send(content: frame, completion: .contentProcessed { [weak self] err in
@@ -280,7 +301,13 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
                     body = Data(body.dropFirst().dropLast(padLength))
                 }
             }
-            appendGRPCMessages(body)
+            switch framing {
+            case .grpc:
+                appendGRPCMessages(body)
+            case .raw:
+                inbound.append(body)
+                deliver()
+            }
             if flags & 0x1 != 0 {   // END_STREAM
                 finishReceive()
             }
@@ -424,7 +451,7 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
     }
 
     private func finishReceive() {
-        if !grpcBuffer.isEmpty {
+        if framing == .grpc, !grpcBuffer.isEmpty {
             fail(DialerError.transport("gRPC 消息被截断"))
             return
         }
@@ -494,6 +521,50 @@ final class GRPCStream: ProxyStream, @unchecked Sendable {
         out.append(UInt8(streamID & 0xff))
         out.append(payload)
         return out
+    }
+}
+
+/// gRPC 传输：服务名决定 path `/<service>/Tun`，DATA 用 gRPC 消息封装。
+enum GRPCStream {
+    static func open(conn: NWConnection, service: String, host: String, scheme: String,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        HTTP2Stream.open(conn: conn, path: "/\(service)/Tun", host: host, scheme: scheme,
+                         method: "POST",
+                         headers: [("content-type", "application/grpc"),
+                                   ("te", "trailers"),
+                                   ("user-agent", "grpc-swift/1.0")],
+                         framing: .grpc, queue: queue, completion: completion)
+    }
+}
+
+/// v2ray 的 http（h2）传输：POST/PUT 到 path，DATA 是裸字节。
+enum H2Stream {
+    static func open(conn: NWConnection, path: String, host: String, scheme: String,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        HTTP2Stream.open(conn: conn, path: path, host: host, scheme: scheme,
+                         method: "PUT", headers: [], framing: .raw,
+                         queue: queue, completion: completion)
+    }
+}
+
+struct H2Options {
+    let path: String
+    let host: String
+
+    static func make(config: [String: String], maps: [String: [String: String]],
+                     server: String, sni: String) -> H2Options {
+        let options = maps["h2-opts"] ?? [:]
+        var path = options["path"] ?? config["h2-path"] ?? ""
+        if path.isEmpty { path = "/" }
+        if !path.hasPrefix("/") { path = "/" + path }
+        // h2-opts.host 在 Clash 里是列表，YAML 解析层只保留字符串值；
+        // 没拿到时用 SNI / 服务器名，行为与 v2ray 的 :authority 一致。
+        var host = options["host"] ?? config["h2-host"] ?? ""
+        if host.isEmpty { host = sni }
+        if host.isEmpty { host = server }
+        return H2Options(path: path, host: host)
     }
 }
 
