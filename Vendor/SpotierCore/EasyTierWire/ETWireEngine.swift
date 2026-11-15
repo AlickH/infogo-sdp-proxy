@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// EasyTier v2.6.x 线协议节点（TCP 传输）。
+/// EasyTier v2.6.x 线协议节点（TCP / UDP / WebSocket 传输）。
 ///
 /// 与官方 `easytier-core` 的语义对齐：
 ///   - legacy handshake（magic `0xd1e1a5e1`，version 1）+ network secret digest
@@ -14,8 +14,8 @@ import Foundation
 ///   - `PeerCenterRpc` 上报/拉取直连 peer 延迟（官方 v2.6.4 的 peer center
 ///     只交换延迟，不交换地址）
 ///
-/// 未实现：WS/KCP/QUIC/WireGuard 传输、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、
-/// 子网代理的内核 NAT、出口节点。
+/// 未实现：KCP/QUIC/WireGuard 传输（QUIC 与官方 v2.6.4 的 plaintext QUIC
+/// 不兼容）、TCP 打洞、IPv6 打洞、UPnP/NAT-PMP、子网代理的内核 NAT、出口节点。
 final class ETWireEngine: @unchecked Sendable {
     enum Status: Equatable {
         case stopped

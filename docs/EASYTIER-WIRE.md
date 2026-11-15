@@ -231,11 +231,23 @@ ICMP/UDP，并通过对官方子网代理的裸 TCP 握手（SYN/SYN-ACK/ACK + �
   后完成的链路会覆盖 session，可能出现短暂解密失败，等下一轮握手恢复。
   已验证的场景（单向拨号、经中继）不受影响。
 - **KCP/QUIC/WireGuard 传输**：只实现 TCP/UDP/WebSocket。
-  - **QUIC 未实现（协议不兼容）**：官方 v2.6.4 的 `quic://` 用
-    `quinn-plaintext`（无 TLS、无 ALPN、8 字节 SeaHash 校验、无头保护），
-    与 `SwiftQUIC` 的 TLS 1.3 QUIC 栈不是同一种线上协议，不能在
-    `SwiftQUICConnection` 上直接复用；需要单独实现 plaintext QUIC 状态机
-    （或给 SwiftQUIC 加 plaintext 模式）后才能对接。
+  - **QUIC 未实现（官方协议不是 TLS QUIC，`SwiftQUICConnection` 无法复用）**：
+    官方 v2.6.4 的 `easytier/Cargo.toml` 用 `quinn-plaintext = 0.3.0`
+    （feature `quic`），`tunnel/quic.rs` 里服务端/客户端分别是
+    `quinn_plaintext::server_config()` / `client_config()`；整个
+    `easytier/src` 没有任何 ALPN 设置（`grep -rn alpn` 无结果）。也就是说
+    `quic://` 不是 RFC 9001 的 TLS QUIC：
+    - CRYPTO 帧里是**裸 transport parameters**，没有 TLS 握手；
+    - `PacketKey::tag_len() = 8`，tag 是 SeaHash(header+payload) 的 8 字节
+      大端值，载荷不加密；
+    - `HeaderKey::sample_size() = 0`，没有头保护。
+    而 `SwiftQUIC` 的 `QUICPacketProtection` 固定按 RFC 9001 从 traffic
+    secret 派生 AES-GCM key/iv 与 AES-ECB 头保护，`QUICHandshakeProvider`
+    只能提供 TLS secret 与 cipher id，没有 plaintext 包保护/无 TLS 握手的
+    扩展点。因此任务里「用 `SwiftQUICConnection` + 与官方一致的 ALPN」这条
+    路在 v2.6.4 上不成立：要么给 `ne/Proxy/SwiftQUIC/**` 增加 plaintext
+    模式（不在本子任务的改动范围），要么在 EasyTierWire 里单独实现
+    plaintext QUIC 状态机。两条都需要新的工作项，未在本提交里做半成品。
 - **relay 的失败/重试边界**：握手 3 次、每次 5 秒超时，失败后丢弃缓冲包；
   双向同时发起时按 peer id 决胜（较小者当 initiator）。会话不做过期清理
   （官方 30 秒 evict idle），长期运行会一直复用同一 session。
