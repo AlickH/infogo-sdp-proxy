@@ -40,7 +40,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "==> 起官方节点 $CORE"
-"$CORE" --no-tun -i 10.144.144.1/24 \
+"$CORE" --no-tun -i 10.144.144.1/24 -n 127.0.0.1/32 \
   --network-name wire-interop --network-secret wire-secret \
   -l tcp://0.0.0.0:11220 >/tmp/easytier-wire-official.log 2>&1 &
 CORE_PID=$!
@@ -80,4 +80,30 @@ if [[ $A_STATUS -ne 0 ]]; then
   echo "FAIL: A 节点未拿到 ICMP/UDP 回包（日志 /tmp/easytier-wire-a.log）" >&2
   exit 1
 fi
-echo "PASS: Swift 节点经官方 easytier-core 完成双向 ICMP 与 UDP 服务访问"
+
+# 访问官方节点所在主机的服务：官方节点把 127.0.0.1/32 作为子网代理导出，
+# Swift 节点把目的为 127.0.0.1:9999 的 UDP 包发给官方节点，由它 NAT 到主机
+# loopback 上的 echo 服务。
+echo
+echo "==> 官方节点子网代理：Swift 节点访问 127.0.0.1:9999 的 UDP 服务"
+python3 - <<'PY' >/tmp/easytier-wire-udp-echo.log 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 9999))
+while True:
+    data, addr = s.recvfrom(4096)
+    s.sendto(b"echo:" + data, addr)
+PY
+ECHO_PID=$!
+sleep 1
+set +e
+./build/easytier-wire-interop wire-interop wire-secret 10.144.144.4 \
+  tcp://127.0.0.1:11220 23004 127.0.0.1 10 >/tmp/easytier-wire-proxy.log 2>&1
+set -e
+kill "$ECHO_PID" 2>/dev/null || true
+if ! grep -q "UDP service reply" /tmp/easytier-wire-proxy.log; then
+  echo "FAIL: 经官方节点子网代理访问 127.0.0.1:9999 失败（日志 /tmp/easytier-wire-proxy.log）" >&2
+  exit 1
+fi
+grep -m1 "UDP service reply" /tmp/easytier-wire-proxy.log
+echo "PASS: Swift 节点经官方 easytier-core 完成双向 ICMP、UDP 服务与子网代理访问"

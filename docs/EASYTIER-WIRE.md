@@ -54,7 +54,7 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
 脚本做的事：
 
 1. `swiftc` 编译 `Vendor/SpotierCore` + `Tools/EasyTierWireInteropTest.swift`；
-2. 起官方节点：`easytier-core --no-tun -i 10.144.144.1/24 --network-name wire-interop --network-secret wire-secret -l tcp://0.0.0.0:11220`；
+2. 起官方节点：`easytier-core --no-tun -i 10.144.144.1/24 -n 127.0.0.1/32 --network-name wire-interop --network-secret wire-secret -l tcp://0.0.0.0:11220`；
 3. 起两个 Swift 节点（`10.144.144.2`、`10.144.144.3`），都 TCP 连官方节点；
 4. A 向 B 发 ICMP Echo，并向 B 的 `UDP:9999` 服务发数据报；B 在用户态回包；
 5. 断言 A 收到 ICMP 与 UDP 回包，并打印官方 `easytier-cli route`。
@@ -67,7 +67,10 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
   回到 A（**双向**，官方节点在数据路径上）；
 - 两个 Swift 节点都能从官方节点的 OSPF 同步里学到对方的虚拟 IP；
 - **TCP 直连也已验证**：A 额外 dial B 的 TCP listener，B 侧出现 inbound
-  链接，A 的路由表优先走直连（不经官方节点）。
+  链接，A 的路由表优先走直连（不经官方节点）；
+- **访问官方节点侧服务也已验证**：官方节点用 `-n 127.0.0.1/32` 导出子网代理，
+  Swift 节点把目的为 `127.0.0.1:9999` 的 UDP 包发给官方节点，官方节点 NAT 到
+  主机 loopback 上的 UDP echo，回包从 `10.144.144.1` 回到 Swift 节点。
 
 ## 4. 未实现 / 未验证
 
