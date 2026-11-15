@@ -204,25 +204,16 @@ struct Profile: Equatable {
 
         /// 该类型有哪些字段、分别叫什么、是不是敏感值。
         /// 界面据此渲染，新增类型只要在这里补一行。
-        /// 「服务器信息」段的字段：连到代理本身需要的参数。
-        /// 其余字段归到「选项」段（行为开关、传输细节）。
-        static let serverInfoKeys: Set<String> = [
-            "server", "port", "username", "password", "uuid", "cipher",
-            "psk", "private-key", "public-key", "privateKey", "peerPublicKey", "endpoint",
-            "address", "allowedIPs", "gateway", "token", "authKey",
-            "hostname", "controlURL", "sni", "servername", "obfs",
-            "obfs-password", "auth", "auth-str", "up", "down",
-            "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2",
-        ]
-
-        /// 布尔字段：表单里渲染成开关，而不是让用户手打 true / false。
         ///
-        /// 这些键在 Clash 里语义统一（开/关），跨类型含义相同，所以不再
-        /// 按类型分别声明。
-        static let booleanKeys: Set<String> = [
-            "udp", "tls", "skip-cert-verify", "reality", "xudp", "mux",
-            "tfo", "disable-sni", "client-fingerprint-enabled",
-        ]
+        /// 表单怎么分组、哪些是开关、哪些是下拉，都由 `Field` 自己声明，
+        /// 不在这里另立一份键集合——两份清单迟早对不上。
+
+        /// 没有显式 `section` 的字段归入这一段（表单里最后一张卡片）。
+        static let defaultSection = "选项"
+
+        /// 开关行共用的灰色说明，省得每个协议各写一遍。
+        private static let skipCertHelp = "只在服务端证书不受信任时打开。"
+        private static let udpHelp = "允许通过该节点转发 UDP。"
 
         /// 该类型下哪些字段是必填的。
         ///
@@ -237,9 +228,9 @@ struct Profile: Equatable {
             case "tailscale":
                 return []
             case "zerotier":
-                return ["networkID"]
+                return ["network"]
             case "easytier":
-                return ["networkName"]
+                return ["network-name"]
             case "openvpn":
                 return ["server", "port", "ca"]
             case "hysteria":
@@ -254,307 +245,392 @@ struct Profile: Equatable {
             switch type.lowercased() {
             case "wireguard":
                 return [
-                    .init("privateKey", "私钥", secret: true),
-                    .init("address", "内网地址", hint: "10.0.0.3/32"),
-                    .init("peerPublicKey", "对端公钥"),
-                    .init("endpoint", "对端地址", hint: "host:port"),
-                    .init("allowedIPs", "允许网段", hint: "10.0.0.0/24"),
-                    .init("dns", "DNS", hint: "8.8.8.8"),
-                    .init("keepalive", "保活秒数", hint: "25"),
-                    .init("mtu", "MTU", hint: "1420"),
+                    .init("privateKey", "私钥", secret: true, section: "服务器"),
+                    .init("peerPublicKey", "对端公钥", section: "服务器"),
+                    .init("endpoint", "对端地址", hint: "host:port", section: "服务器"),
+                    .init("address", "内网地址", hint: "10.0.0.3/32", section: "网络"),
+                    .init("allowedIPs", "允许网段", hint: "10.0.0.0/24", section: "网络"),
+                    .init("dns", "DNS", hint: "8.8.8.8", section: "网络"),
+                    .init("mtu", "MTU", hint: "1420", section: "网络"),
+                    .init("keepalive", "保活秒数", hint: "25", section: "选项",
+                          help: "每隔多少秒发一次握手；在 NAT 后面时需要。"),
                 ]
             case "tailscale":
                 return [
-                    .init("controlURL", "控制服务器", hint: "https://controlplane.tailscale.com"),
-                    .init("hostname", "设备名"),
-                    .init("authKey", "Auth Key", secret: true),
-                    .init("routes", "接受网段", hint: "100.64.0.0/10"),
-                    .init("mtu", "MTU", hint: "1280"),
+                    .init("controlURL", "控制服务器",
+                          hint: "https://controlplane.tailscale.com", section: "服务器"),
+                    .init("hostname", "设备名", section: "服务器"),
+                    .init("authKey", "Auth Key", secret: true, section: "服务器"),
+                    .init("mtu", "MTU", hint: "1280", section: "网络"),
+                    .init("routes", "接受网段", hint: "100.64.0.0/10", section: "路由"),
                 ]
             case "sdp":
                 return [
-                    .init("gateway", "网关", hint: "host:port"),
-                    .init("serverName", "服务器名", hint: "sdp.cscec5b.com.cn"),
-                    .init("token", "令牌", secret: true),
+                    .init("gateway", "网关", hint: "host:port", section: "服务器"),
+                    .init("serverName", "服务器名", hint: "sdp.cscec5b.com.cn", section: "服务器"),
+                    .init("token", "令牌", secret: true, section: "服务器"),
                 ]
             case "zerotier":
                 return [
-                    .init("network", "网络 ID", hint: "16 位十六进制"),
-                    .init("identity-secret", "身份密钥", secret: true),
-                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔"),
-                    .init("mtu", "MTU", hint: "1280"),
-                    .init("primary-port", "主端口"),
-                    .init("tcp-fallback", "TCP 回退", hint: "true / false"),
+                    .init("network", "网络 ID", hint: "16 位十六进制", section: "服务器"),
+                    .init("identity-secret", "身份密钥", secret: true, section: "服务器"),
+                    .init("routes", "路由", hint: "10.147.17.0/24，可逗号分隔", section: "路由"),
+                    .init("mtu", "MTU", hint: "1280", section: "选项"),
+                    .init("primary-port", "主端口", hint: "9993", section: "选项"),
+                    .init("tcp-fallback", "TCP 回退", toggle: true, section: "选项",
+                          help: "UDP 不通时改用 TCP 连 Planet 服务器。"),
                 ]
             case "easytier":
                 return [
-                    .init("network-name", "网络名称"),
-                    .init("network-secret", "网络密钥", secret: true),
-                    .init("instance-name", "实例名"),
-                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24"),
-                    .init("virtual-ipv6", "虚拟 IPv6"),
-                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔"),
-                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010"),
-                    .init("mapped-listeners", "映射监听"),
-                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔"),
-                    .init("advertised-routes", "宣告路由"),
-                    .init("exit-nodes", "出口节点"),
-                    .init("enable-exit-node", "启用出口节点", hint: "true / false"),
-                    .init("mtu", "MTU", hint: "1380"),
-                    .init("magic-dns", "MagicDNS", hint: "true / false"),
-                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net"),
-                    .init("disable-p2p", "禁止 P2P", hint: "true / false"),
-                    .init("p2p-only", "仅 P2P", hint: "true / false"),
-                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", hint: "true / false"),
+                    .init("network-name", "网络名称", section: "身份"),
+                    .init("network-secret", "网络密钥", secret: true, section: "身份"),
+                    .init("instance-name", "实例名", section: "身份"),
+                    .init("virtual-ipv4", "虚拟 IPv4", hint: "10.144.0.1/24", section: "网络"),
+                    .init("virtual-ipv6", "虚拟 IPv6", section: "网络"),
+                    .init("mtu", "MTU", hint: "1380", section: "网络"),
+                    .init("magic-dns", "MagicDNS", toggle: true, section: "网络",
+                          help: "用 MagicDNS 给其它节点分配可解析的域名。"),
+                    .init("magic-dns-zone", "MagicDNS 域", hint: "et.net", section: "网络"),
+                    .init("peers", "启动节点", hint: "udp://1.2.3.4:11010，可逗号分隔",
+                          section: "连接"),
+                    .init("listeners", "监听", hint: "udp://0.0.0.0:11010", section: "连接"),
+                    .init("mapped-listeners", "映射监听", section: "连接"),
+                    .init("disable-p2p", "禁止 P2P", toggle: true, section: "连接",
+                          help: "只通过中继转发，不和对端直连。"),
+                    .init("p2p-only", "仅 P2P", toggle: true, section: "连接",
+                          help: "只和对端直连，不使用中继。"),
+                    .init("disable-udp-hole-punching", "禁止 UDP 打洞", toggle: true,
+                          section: "连接", help: "只走中继，不做 NAT 打洞。"),
+                    .init("routes", "路由", hint: "10.144.0.0/24，可逗号分隔", section: "路由"),
+                    .init("advertised-routes", "宣告路由", section: "路由"),
+                    .init("exit-nodes", "出口节点", hint: "节点名/ID，可逗号分隔", section: "路由"),
+                    .init("enable-exit-node", "启用出口节点", toggle: true, section: "路由",
+                          help: "让本机成为出口节点，转发其它节点的公网流量。"),
                 ]
 
             // 以下为流式代理，字段直接对应 mihomo 的选项名（见
             // adapter/outbound/*.go 里的 proxy 标签），因此不需要中间映射。
+            // 下拉选项只列 ne/Proxy 里 supports / 解析分支接受的取值。
             case "http", "https":
                 var f: [Field] = [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "8080"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "8080", section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
                 ]
-                if type.lowercased() == "https" { f.append(.init("sni", "SNI")) }
-                f.append(.init("skip-cert-verify", "跳过证书校验", hint: "true / false"))
+                if type.lowercased() == "https" {
+                    f.append(.init("sni", "SNI", section: "传输"))
+                }
+                f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
+                               section: "传输", help: skipCertHelp))
                 return f
 
             case "socks5", "socks5-tls":
                 var f: [Field] = [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "1080"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
-                    .init("udp", "支持 UDP", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "1080", section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
                 ]
                 if type.lowercased() == "socks5-tls" {
-                    f.append(.init("sni", "SNI"))
-                    f.append(.init("skip-cert-verify", "跳过证书校验", hint: "true / false"))
+                    f.append(.init("sni", "SNI", section: "传输"))
+                    f.append(.init("skip-cert-verify", "跳过证书校验", toggle: true,
+                                   section: "传输", help: skipCertHelp))
                 }
+                f.append(.init("udp", "支持 UDP", toggle: true, section: "选项",
+                               help: udpHelp))
                 return f
 
             case "trojan":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("password", "密码", secret: true),
-                    .init("sni", "SNI"),
-                    .init("network", "传输", hint: "tcp / ws"),
-                    .init("ws-path", "WS 路径", hint: "/"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("network", "传输", section: "传输",
+                          options: ["", "tcp", "ws", "grpc", "h2", "quic"]),
+                    .init("ws-path", "WS 路径", hint: "/", section: "传输"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
                 ]
 
             case "ss", "shadowsocks":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "8388"),
-                    .init("cipher", "加密方式", hint: "aes-128-gcm / 2022-blake3-aes-256-gcm"),
-                    .init("password", "密码", secret: true),
-                    .init("udp", "支持 UDP", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "8388", section: "服务器"),
+                    .init("cipher", "加密方式", section: "服务器",
+                          options: ["aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+                                    "chacha20-ietf-poly1305",
+                                    "2022-blake3-aes-128-gcm",
+                                    "2022-blake3-aes-256-gcm",
+                                    "2022-blake3-chacha20-poly1305"],
+                          help: "2022-* 的密码是服务端给的 base64 PSK。"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("udp", "支持 UDP", toggle: true, section: "选项",
+                          help: udpHelp),
                 ]
 
             case "vmess":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("uuid", "UUID"),
-                    .init("alterId", "alterId", hint: "0"),
-                    .init("cipher", "加密方式", hint: "auto"),
-                    .init("tls", "启用 TLS", hint: "true / false"),
-                    .init("network", "传输", hint: "ws / grpc / h2"),
-                    .init("ws-path", "WS 路径", hint: "/"),
-                    .init("sni", "SNI"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("uuid", "UUID", section: "服务器"),
+                    .init("alterId", "alterId", hint: "0", section: "服务器"),
+                    .init("cipher", "加密方式", section: "服务器",
+                          options: ["", "auto", "aes-128-gcm",
+                                    "chacha20-poly1305", "none"]),
+                    .init("tls", "启用 TLS", toggle: true, section: "传输",
+                          help: "用 TLS 包裹传输，证书域名由 SNI 决定。"),
+                    .init("network", "传输", section: "传输",
+                          options: ["", "tcp", "ws", "grpc"]),
+                    .init("ws-path", "WS 路径", hint: "/", section: "传输"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
                 ]
 
             case "vless":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("uuid", "UUID"),
-                    .init("flow", "flow", hint: "xtls-rprx-vision"),
-                    .init("tls", "启用 TLS", hint: "true / false"),
-                    .init("network", "传输", hint: "ws / grpc / tcp"),
-                    .init("ws-path", "WS 路径", hint: "/"),
-                    .init("sni", "SNI"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
-                    .init("mux", "mux 多路复用", hint: "true / false；与 vision 互斥"),
-                    .init("mux-concurrency", "mux 并发上限", hint: "每条上游连接，默认 8；0 不限制"),
-                    .init("xudp", "XUDP", hint: "true：UDP 走 mux/XUDP 关联"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("uuid", "UUID", section: "服务器"),
+                    .init("tls", "启用 TLS", toggle: true, section: "传输",
+                          help: "用 TLS 包裹传输。"),
+                    .init("flow", "flow", section: "传输",
+                          options: ["", "xtls-rprx-vision"],
+                          help: "XTLS Vision 只对裸 TCP 生效，ws / grpc 上会被拒绝。"),
+                    .init("network", "传输", section: "传输",
+                          options: ["", "tcp", "ws", "grpc"]),
+                    .init("ws-path", "WS 路径", hint: "/", section: "传输"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
+                    .init("mux", "mux 多路复用", toggle: true, section: "选项",
+                          help: "与 flow=xtls-rprx-vision 互斥。"),
+                    .init("mux-concurrency", "mux 并发上限",
+                          hint: "每条上游连接，默认 8；0 不限制", section: "选项"),
+                    .init("xudp", "XUDP", toggle: true, section: "选项",
+                          help: "UDP 走 mux/XUDP 关联。"),
                 ]
 
             case "sudoku":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("key", "Key", secret: true),
-                    .init("aead-method", "AEAD", hint: "chacha20-poly1305 / aes-128-gcm / none"),
-                    .init("table-type", "表类型", hint: "prefer_entropy / prefer_ascii / up_*_down_*"),
-                    .init("padding-min", "Padding 最小", hint: "10"),
-                    .init("padding-max", "Padding 最大", hint: "30"),
-                    .init("enable-pure-downlink", "纯 Sudoku 下行", hint: "true / false"),
-                    .init("http-mask", "HTTP 伪装头", hint: "true / false"),
-                    .init("custom-table", "自定义表", hint: "xpxvvpvv（可选）"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("key", "Key", secret: true, section: "服务器"),
+                    .init("aead-method", "AEAD", section: "传输",
+                          options: ["", "chacha20-poly1305", "aes-128-gcm", "none"]),
+                    .init("table-type", "表类型", section: "传输",
+                          options: ["", "prefer_entropy", "prefer_ascii",
+                                    "up_entropy_down_ascii", "up_ascii_down_entropy"]),
+                    .init("padding-min", "Padding 最小", hint: "10", section: "传输"),
+                    .init("padding-max", "Padding 最大", hint: "30", section: "传输"),
+                    .init("custom-table", "自定义表", hint: "xpxvvpvv（可选）",
+                          section: "传输"),
+                    .init("http-mask", "HTTP 伪装", toggle: true, defaultOn: true,
+                          section: "选项", help: "把流量伪装成 HTTP 请求；服务端默认开启。"),
+                    .init("http-mask-mode", "伪装模式", section: "选项",
+                          options: ["", "legacy", "stream", "poll", "auto", "ws"],
+                          help: "http-mask 的隧道形态。"),
+                    .init("enable-pure-downlink", "纯 Sudoku 下行", toggle: true,
+                          defaultOn: true, section: "选项",
+                          help: "下行也用数独编码；关掉时下行走 packed 编码。"),
                 ]
 
             case "mieru":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("port-range", "端口范围", hint: "可选，如 2012-2022"),
-                    .init("transport", "传输", hint: "TCP"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("port-range", "端口范围", hint: "可选，如 2012-2022",
+                          section: "服务器"),
+                    .init("transport", "传输", hint: "TCP", section: "服务器",
+                          help: "原生实现只支持 TCP。"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
                 ]
 
             case "shadowquic":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
-                    .init("sni", "SNI", hint: "默认同 server"),
-                    .init("alpn", "ALPN", hint: "默认 h3，可逗号分隔"),
-                    .init("zero-rtt", "0-RTT", hint: "true 时走 Go（原生未实现）"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("sni", "SNI", hint: "默认同 server", section: "传输"),
+                    .init("alpn", "ALPN", hint: "默认 h3，可逗号分隔", section: "传输"),
+                    .init("zero-rtt", "0-RTT", toggle: true, section: "选项"),
                 ]
 
             case "snell":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("psk", "PSK", secret: true),
-                    .init("version", "版本", hint: "1–6；v6 需 mode=unshaped"),
-                    .init("mode", "v6 模式", hint: "unshaped（默认/v6 shaped 走 Go）"),
-                    .init("obfs", "混淆", hint: "tls / http（原生不支持）"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("psk", "PSK", secret: true, section: "服务器"),
+                    .init("version", "版本", section: "传输",
+                          options: ["", "1", "2", "3", "4", "5", "6"]),
+                    .init("mode", "v6 模式", section: "传输", options: ["", "unshaped"],
+                          help: "v6 原生只支持 unshaped；其它版本留空。"),
+                    .init("obfs", "混淆", section: "传输", options: ["", "http", "tls"],
+                          help: "simple-obfs，v6 不支持。"),
                 ]
 
             case "ssr":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("cipher", "加密", hint: "aes-256-cfb"),
-                    .init("password", "密码", secret: true),
-                    .init("protocol", "协议插件", hint: "origin"),
-                    .init("obfs", "混淆", hint: "plain"),
-                    .init("protocol-param", "协议参数"),
-                    .init("obfs-param", "混淆参数"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("cipher", "加密", section: "服务器",
+                          options: ["aes-128-cfb", "aes-192-cfb", "aes-256-cfb"]),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("protocol", "协议插件", section: "传输",
+                          options: ["", "origin", "auth_sha1_v4", "auth_aes128_md5",
+                                    "auth_aes128_sha1"]),
+                    .init("protocol-param", "协议参数", section: "传输"),
+                    .init("obfs", "混淆", section: "传输",
+                          options: ["", "plain", "http_simple", "http_post",
+                                    "random_head", "tls1.2_ticket_auth"]),
+                    .init("obfs-param", "混淆参数", section: "传输"),
                 ]
-
-
 
             case "tuic":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("uuid", "UUID"),
-                    .init("password", "密码", secret: true),
-                    .init("sni", "SNI"),
-                    .init("alpn", "ALPN", hint: "h3"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("uuid", "UUID", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "h3", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
                 ]
 
             case "hysteria2":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("password", "密码", secret: true),
-                    .init("sni", "SNI"),
-                    .init("obfs", "混淆", hint: "salamander / gecko"),
-                    .init("obfs-password", "混淆密码", secret: true),
-                    .init("obfs-min-packet-size", "Gecko 最小包", hint: "gecko 可选，默认 512"),
-                    .init("obfs-max-packet-size", "Gecko 最大包", hint: "gecko 可选，默认 1200"),
-                    .init("ports", "端口跳跃", hint: "20000-30000,443（可选）"),
-                    .init("hop-interval", "跳跃间隔", hint: "秒，默认 30"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("obfs", "混淆", section: "传输",
+                          options: ["", "salamander", "gecko"],
+                          help: "salamander / gecko 都要填混淆密码。"),
+                    .init("obfs-password", "混淆密码", secret: true, section: "传输"),
+                    .init("obfs-min-packet-size", "Gecko 最小包",
+                          hint: "gecko 可选，默认 512", section: "传输"),
+                    .init("obfs-max-packet-size", "Gecko 最大包",
+                          hint: "gecko 可选，默认 1200", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
+                    .init("ports", "端口跳跃", hint: "20000-30000,443（可选）", section: "选项"),
+                    .init("hop-interval", "跳跃间隔", hint: "秒，默认 30", section: "选项"),
                 ]
 
             // Hysteria v1：与 v2 不是同一个协议。up/down 是必填的速率
             // 协商（服务端按它做 Brutal 发送），原样接受 "100 Mbps" 写法。
             case "hysteria":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("auth", "Auth（base64）", secret: true),
-                    .init("auth-str", "Auth（明文）", secret: true),
-                    .init("up", "上行速率", hint: "100 Mbps"),
-                    .init("down", "下行速率", hint: "100 Mbps"),
-                    .init("sni", "SNI"),
-                    .init("alpn", "ALPN", hint: "默认 hysteria，可逗号分隔"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("auth", "Auth（base64）", secret: true, section: "服务器"),
+                    .init("auth-str", "Auth（明文）", secret: true, section: "服务器"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("alpn", "ALPN", hint: "默认 hysteria，可逗号分隔", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
+                    .init("up", "上行速率", hint: "100 Mbps", section: "选项"),
+                    .init("down", "下行速率", hint: "100 Mbps", section: "选项"),
                 ]
-
 
             case "openvpn":
                 // 字段名与 mihomo 的 OpenVPNOption / client.ovpn 一致。
                 // ca/cert/key/tls-* 填内联 PEM 或文件路径（沙箱内需可读）。
+                let ciphers = ["", "AES-128-GCM", "AES-192-GCM", "AES-256-GCM",
+                               "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+                               "CHACHA20-POLY1305"]
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "1194"),
-                    .init("proto", "协议", hint: "udp / tcp"),
-                    .init("cipher", "数据加密", hint: "AES-256-GCM"),
-                    .init("data-ciphers", "候选加密", hint: "AES-256-GCM:AES-128-GCM"),
-                    .init("data-ciphers-fallback", "回退加密", hint: "AES-128-CBC"),
-                    .init("auth", "HMAC", hint: "SHA256"),
-                    .init("ca", "CA 证书", hint: "内联 PEM 或文件路径", secret: true),
-                    .init("cert", "客户端证书", hint: "内联 PEM 或文件路径", secret: true),
-                    .init("key", "客户端私钥", hint: "内联 PEM 或文件路径", secret: true),
-                    .init("tls-auth", "tls-auth 密钥", hint: "静态密钥文本或文件路径", secret: true),
-                    .init("tls-crypt", "tls-crypt 密钥", hint: "静态密钥文本或文件路径", secret: true),
-                    .init("tls-crypt-v2", "tls-crypt-v2 密钥", hint: "客户端 PEM 或文件路径", secret: true),
-                    .init("key-direction", "key-direction", hint: "1 / 0"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
-                    .init("routes", "路由", hint: "10.8.0.0/24，可逗号分隔"),
-                    .init("address", "内网地址（可选）", hint: "通常由服务端 PUSH"),
-                    .init("dns", "DNS", hint: "服务端未推送时使用"),
-                    .init("mtu", "MTU", hint: "1500"),
-                    .init("ping", "保活秒数", hint: "通常由服务端 PUSH"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "1194", section: "服务器"),
+                    .init("proto", "协议", section: "服务器",
+                          options: ["", "udp", "tcp"]),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("ca", "CA 证书", hint: "内联 PEM 或文件路径", secret: true,
+                          section: "证书"),
+                    .init("cert", "客户端证书", hint: "内联 PEM 或文件路径", secret: true,
+                          section: "证书"),
+                    .init("key", "客户端私钥", hint: "内联 PEM 或文件路径", secret: true,
+                          section: "证书"),
+                    .init("tls-auth", "tls-auth 密钥", hint: "静态密钥文本或文件路径",
+                          secret: true, section: "证书"),
+                    .init("tls-crypt", "tls-crypt 密钥", hint: "静态密钥文本或文件路径",
+                          secret: true, section: "证书"),
+                    .init("tls-crypt-v2", "tls-crypt-v2 密钥",
+                          hint: "客户端 PEM 或文件路径", secret: true, section: "证书"),
+                    .init("key-direction", "key-direction", hint: "1 / 0", section: "证书"),
+                    .init("cipher", "数据加密", section: "传输", options: ciphers),
+                    .init("data-ciphers", "候选加密",
+                          hint: "AES-256-GCM:AES-128-GCM", section: "传输"),
+                    .init("data-ciphers-fallback", "回退加密", section: "传输",
+                          options: ciphers),
+                    .init("auth", "HMAC", section: "传输",
+                          options: ["", "MD5", "SHA1", "SHA256", "SHA384", "SHA512"]),
+                    .init("tls-version-min", "最低 TLS 版本", section: "传输",
+                          options: ["", "1.0", "1.1", "1.2", "1.3"],
+                          help: "控制通道的最低 TLS 版本，默认 1.2。"),
+                    .init("routes", "路由", hint: "10.8.0.0/24，可逗号分隔", section: "路由"),
+                    .init("address", "内网地址（可选）", hint: "通常由服务端 PUSH",
+                          section: "路由"),
+                    .init("dns", "DNS", hint: "服务端未推送时使用", section: "路由"),
+                    .init("mtu", "MTU", hint: "1500", section: "路由"),
+                    .init("ping", "保活秒数", hint: "通常由服务端 PUSH", section: "路由"),
                 ]
-
-
-
 
             case "anytls":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("password", "密码", secret: true),
-                    .init("sni", "SNI"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
                 ]
 
             case "ssh":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "22"),
-                    .init("username", "用户名"),
-                    .init("password", "密码", secret: true),
-                    .init("private-key", "私钥", secret: true),
-                    .init("private-key-passphrase", "私钥口令", secret: true),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "22", section: "服务器"),
+                    .init("username", "用户名", section: "服务器"),
+                    .init("password", "密码", secret: true, section: "服务器"),
+                    .init("private-key", "私钥", secret: true, section: "密钥"),
+                    .init("private-key-passphrase", "私钥口令", secret: true,
+                          section: "密钥"),
                     .init("host-key", "Host Key",
-                          hint: "服务端公钥（base64 或 ssh-ed25519 AAAA...），多个用逗号分隔；留空则不校验"),
+                          hint: "服务端公钥（base64 或 ssh-ed25519 AAAA...），多个用逗号分隔",
+                          section: "选项", help: "留空则不校验服务端公钥。"),
                 ]
 
             case "masque":
                 return [
-                    .init("server", "服务器"),
-                    .init("port", "端口", hint: "443"),
-                    .init("private-key", "私钥", secret: true),
-                    .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin"),
-                    .init("network", "模式",
-                          hint: "留空=CONNECT-IP L3（HTTP/3）；h2=CONNECT-IP L3（HTTP/2）；h3-l4proxy=HTTP/3 CONNECT TCP"),
-                    .init("udp", "支持 UDP", hint: "true：原生 CONNECT-UDP"),
-                    .init("sni", "SNI"),
-                    .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32"),
-                    .init("ipv6", "IPv6 地址", hint: "CONNECT-IP L3（记录但不装 IPv6 路由）"),
+                    .init("server", "服务器", section: "服务器"),
+                    .init("port", "端口", hint: "443", section: "服务器"),
+                    .init("private-key", "私钥", secret: true, section: "服务器"),
+                    .init("public-key", "服务端公钥", hint: "base64 PKIX，用于 pin",
+                          section: "服务器"),
                     .init("uri", "CONNECT-IP URI",
-                          hint: "L3：https://cloudflareaccess.com"),
+                          hint: "L3：https://cloudflareaccess.com", section: "服务器"),
+                    .init("network", "模式", section: "传输",
+                          options: ["", "h3-l4proxy", "h2"],
+                          help: "留空 = CONNECT-IP L3（HTTP/3）；h2 = CONNECT-IP L3"
+                              + "（HTTP/2）；h3-l4proxy = HTTP/3 CONNECT TCP。"),
+                    .init("sni", "SNI", section: "传输"),
+                    .init("udp", "支持 UDP", toggle: true, section: "传输",
+                          help: "走原生 CONNECT-UDP。"),
+                    .init("skip-cert-verify", "跳过证书校验", toggle: true,
+                          section: "传输", help: skipCertHelp),
+                    .init("ip", "本地地址", hint: "CONNECT-IP L3：10.0.0.3/32",
+                          section: "路由"),
+                    .init("ipv6", "IPv6 地址",
+                          hint: "CONNECT-IP L3（记录但不装 IPv6 路由）", section: "路由"),
                     .init("routes", "静态路由",
-                          hint: "可选；默认用服务端 ROUTE_ADVERTISEMENT"),
-                    .init("mtu", "MTU", hint: "1280"),
-                    .init("skip-cert-verify", "跳过证书校验", hint: "true / false"),
+                          hint: "可选；默认用服务端 ROUTE_ADVERTISEMENT", section: "路由"),
+                    .init("mtu", "MTU", hint: "1280", section: "路由"),
                 ]
 
             default:
@@ -597,14 +673,35 @@ struct Profile: Equatable {
             ]),
         ]
 
+        /// 一个可编辑字段。
+        ///
+        /// 表单怎么做由这里的声明决定：`toggle` 是开关、`options` 是下拉、
+        /// `section` 决定归到哪张卡片、`help` 是控件下方的灰色说明。
         struct Field: Identifiable {
             let key: String
             let label: String
             var hint: String = ""
             var secret: Bool = false
+            /// true 时渲染成开关；开写 "true"，关写空（`defaultOn` 时写 "false"）。
+            var toggle: Bool = false
+            /// 开关默认就是打开的。dialer 对这类字段「不写就是开」，
+            /// 空串无法表达「关」，所以关闭时必须显式写 "false"。
+            var defaultOn: Bool = false
+            /// 分组标题；nil 归入最后的「选项」段。
+            var section: String? = nil
+            /// 控件下方的说明文字。
+            var help: String? = nil
+            /// 非空时渲染成下拉菜单；空串表示默认 / 不设置。
+            var options: [String] = []
             var id: String { key }
-            init(_ key: String, _ label: String, hint: String = "", secret: Bool = false) {
-                self.key = key; self.label = label; self.hint = hint; self.secret = secret
+            init(_ key: String, _ label: String,
+                 hint: String = "", secret: Bool = false,
+                 toggle: Bool = false, defaultOn: Bool = false,
+                 section: String? = nil, options: [String] = [],
+                 help: String? = nil) {
+                self.key = key; self.label = label; self.hint = hint
+                self.secret = secret; self.toggle = toggle; self.defaultOn = defaultOn
+                self.section = section; self.options = options; self.help = help
             }
         }
     }

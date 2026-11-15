@@ -2,9 +2,10 @@ import SwiftUI
 
 /// 代理节点的参数表单。
 ///
-/// 结构参考 Surge：名称 / 代理类型 / 服务器信息 / 选项，四段分开。
-/// 字段由 `Profile.Proxy.schema(for:)` 决定，placeholder 只提示「必填/可选」
-/// 或该字段的格式；布尔项一律用开关，不让用户手打 true / false。
+/// 结构参考 Surge：名称单独一段，其余按 `Field.section` 分卡片（服务器 /
+/// 传输 / 路由 / 选项…），每段标题来自 schema，顺序按首次出现排。
+/// 字段由 `Profile.Proxy.schema(for:)` 决定：布尔项是开关，有 `options`
+/// 的是下拉，其余是文本框；`help` 显示在控件下方。
 struct ProxyEditSheet: View {
     let type: String
     var existingName: String?
@@ -19,11 +20,30 @@ struct ProxyEditSheet: View {
 
     private var schema: [Profile.Proxy.Field] { Profile.Proxy.schema(for: type) }
     private var required: Set<String> { Profile.Proxy.requiredKeys(for: type) }
-    private var serverInfo: [Profile.Proxy.Field] {
-        schema.filter { Profile.Proxy.serverInfoKeys.contains($0.key) }
+    /// 开关字段：保存时把空值删掉，别写一条 "" 覆盖 dialer 的默认值。
+    private var toggleKeys: Set<String> { Set(schema.filter(\.toggle).map(\.key)) }
+
+    private struct FieldSection: Identifiable {
+        let title: String
+        let fields: [Profile.Proxy.Field]
+        var id: String { title }
     }
-    private var options: [Profile.Proxy.Field] {
-        schema.filter { !Profile.Proxy.serverInfoKeys.contains($0.key) }
+
+    /// 按 section 首次出现的顺序分组；没写 section 的归入最后的「选项」。
+    private var sections: [FieldSection] {
+        var titles: [String] = []
+        var buckets: [String: [Profile.Proxy.Field]] = [:]
+        for f in schema {
+            let title = f.section ?? Profile.Proxy.defaultSection
+            if buckets[title] == nil { titles.append(title) }
+            buckets[title, default: []].append(f)
+        }
+        // 兜底段固定在最后，不管它在 schema 里第一次出现在哪。
+        let fallback = Profile.Proxy.defaultSection
+        if let i = titles.firstIndex(of: fallback) {
+            titles.append(titles.remove(at: i))
+        }
+        return titles.map { FieldSection(title: $0, fields: buckets[$0] ?? []) }
     }
 
     var body: some View {
@@ -50,22 +70,13 @@ struct ProxyEditSheet: View {
                 Text("名称")
             }
 
-
-            Section {
-                ForEach(serverInfo) { f in
-                    fieldView(f)
-                }
-            } header: {
-                Text("服务器信息")
-            }
-
-            if !options.isEmpty {
+            ForEach(sections) { section in
                 Section {
-                    ForEach(options) { f in
+                    ForEach(section.fields) { f in
                         fieldView(f)
                     }
                 } header: {
-                    Text("选项")
+                    Text(section.title)
                 }
             }
 
@@ -91,13 +102,47 @@ struct ProxyEditSheet: View {
 
     @ViewBuilder
     private func fieldView(_ f: Profile.Proxy.Field) -> some View {
-        if Profile.Proxy.booleanKeys.contains(f.key) {
-            Toggle(f.label, isOn: boolBinding(f.key))
+        row(f) {
+            if f.toggle {
+                Toggle(f.label, isOn: boolBinding(f))
+                    .font(.system(size: 12))
+                    .toggleStyle(.switch)
+            } else if !f.options.isEmpty {
+                Picker(f.label, selection: binding(f.key)) {
+                    ForEach(pickerOptions(f), id: \.self) { value in
+                        Text(value.isEmpty ? "默认" : value).tag(value)
+                    }
+                }
+                .pickerStyle(.menu)
                 .font(.system(size: 12))
-        } else {
-            TextField(f.label, text: binding(f.key), prompt: Text(placeholder(f)))
-                .font(.system(size: 12, design: .monospaced))
+            } else {
+                TextField(f.label, text: binding(f.key), prompt: Text(placeholder(f)))
+                    .font(.system(size: 12, design: .monospaced))
+            }
         }
+    }
+
+    /// 控件 + 可选的灰色说明。
+    private func row<Content: View>(_ f: Profile.Proxy.Field,
+                                    @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            content()
+            if let help = f.help {
+                Text(help)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// 已有节点的值可能不在下拉列表里（原生不支持的值仍会原样保留在配置里），
+    /// 把它补进选项，避免下拉显示成空白。
+    private func pickerOptions(_ f: Profile.Proxy.Field) -> [String] {
+        let current = fields[f.key] ?? ""
+        if !current.isEmpty, !f.options.contains(current) {
+            return f.options + [current]
+        }
+        return f.options
     }
 
     private func placeholder(_ f: Profile.Proxy.Field) -> String {
@@ -105,9 +150,23 @@ struct ProxyEditSheet: View {
         return required.contains(f.key) ? "必填" : "可选"
     }
 
-    private func boolBinding(_ key: String) -> Binding<Bool> {
-        Binding(get: { (fields[key] ?? "").lowercased() == "true" },
-                set: { fields[key] = $0 ? "true" : "" })
+    /// 与 ne 侧 `bool(_:)` 一致：true / 1 / yes 都算开。
+    private static func isOn(_ raw: String) -> Bool {
+        ["true", "1", "yes"].contains(raw.lowercased())
+    }
+
+    private func boolBinding(_ f: Profile.Proxy.Field) -> Binding<Bool> {
+        Binding(get: {
+            let raw = (fields[f.key] ?? "").trimmingCharacters(in: .whitespaces)
+            return raw.isEmpty ? f.defaultOn : Self.isOn(raw)
+        }, set: { on in
+            // 默认打开的字段：开保持空（走 dialer 默认），关必须显式写 false。
+            if f.defaultOn {
+                fields[f.key] = on ? "" : "false"
+            } else {
+                fields[f.key] = on ? "true" : ""
+            }
+        })
     }
 
     private func binding(_ key: String) -> Binding<String> {
@@ -139,7 +198,7 @@ struct ProxyEditSheet: View {
         var cleaned = fields
         cleaned.removeValue(forKey: "name")
         cleaned.removeValue(forKey: "type")
-        for k in Profile.Proxy.booleanKeys where cleaned[k]?.isEmpty == true {
+        for k in toggleKeys where cleaned[k]?.isEmpty == true {
             cleaned.removeValue(forKey: k)
         }
 
