@@ -115,6 +115,12 @@ final class StreamProxyEngine: TunnelEngine {
             let target = port.isEmpty ? server : "\(server):\(port)"
             if !outboundTargets.contains(target) { outboundTargets.append(target) }
         }
+        // kcptun 的 UDP 端点与 ss 服务器不是同一地址：它同样由 NE 自己拨号，
+        // 不排除出隧道的话，全隧道配置下会被自己的 utun 吸回去。
+        if let kcptun = config["kcptun-server"], !kcptun.isEmpty,
+           !outboundTargets.contains(kcptun) {
+            outboundTargets.append(kcptun)
+        }
 
         // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
         if DialerRegistry.shared.register(policy: policy, type: type,
