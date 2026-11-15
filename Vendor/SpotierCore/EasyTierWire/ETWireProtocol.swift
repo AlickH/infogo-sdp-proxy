@@ -243,6 +243,10 @@ enum ETPacketType: UInt8 {
     case pong = 5
     case rpcRequest = 8
     case rpcResponse = 9
+    /// secure mode（Noise_XX）握手包，不参与网络级/session 加密。
+    case noiseHandshake1 = 13
+    case noiseHandshake2 = 14
+    case noiseHandshake3 = 15
 }
 
 struct ETPeerHeader: Equatable {

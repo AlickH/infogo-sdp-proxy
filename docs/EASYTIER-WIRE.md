@@ -22,6 +22,9 @@
 | OSPF | `OspfRouteRpc/SyncRouteInfo`，descriptor：domain=network name、`proto_name=service_name="OspfRouteRpc"`、method 1 | `ETWireEngine.handleRPCRequest/sendSync` |
 | 路由信息 | `RoutePeerInfo{peer_id, inst_id, ipv4_addr(Ipv4Addr), proxy_cidrs, hostname, version, network_length, peer_route_id, ...}` | `ETProto.RoutePeerInfo` |
 | 连接拓扑 | `RouteConnBitmap{peer_ids: [PeerIdVersion], bitmap}`（bit 序 `row*n+col`） | `ETWireEngine.connBitmap` |
+| secure mode 握手 | `Noise_XX_25519_ChaChaPoly_SHA256`，prologue `easytier-peerconn-noise`；`PeerConnNoiseMsg1/2/3`（wire 类型 13/14/15，不加密） | `ETNoiseXXHandshake`、`ETSecureHandshake` |
+| secure mode 鉴权 | `role_hint=1`（同名网络）+ `secret_proof_32 = HMAC-SHA256(network_secret, "easytier secret proof" + handshake_hash)`；msg3 带 `network_secret_digest` | `ETHMAC.secretProof`、`ETSecureHandshake` |
+| secure mode 数据面 | `PeerSession` / `SecureDatagramSession`：HKDF-SHA256 按 epoch/方向派生流量密钥，AEAD 尾 `ciphertext \|\| tag \|\| nonce`，nonce=`epoch(BE32) \|\| seq(BE64)`，256 位重放窗口 | `ETSecureSession` |
 
 两个容易踩的坑（已在代码里注释）：
 
@@ -36,10 +39,13 @@
 
 ```
 Vendor/SpotierCore/EasyTierWire/
-  ETWireProtocol.swift   SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
-  ETTCPSocket.swift      TCP 连接/监听、帧读写（2000 字节上限）
-  ETPeerLink.swift       握手、Ping/Pong、加密收发、RPC 客户端/服务端
-  ETWireEngine.swift     节点：路由表、OSPF 同步、数据转发、running_info、MagicDNS
+  ETWireProtocol.swift       SipHash、网络密钥、AES-GCM、ZCPacket、protobuf、官方消息
+  ETTCPSocket.swift          TCP 连接/监听、帧读写（2000 字节上限）
+  ETPeerLink.swift           握手（legacy/secure）、Ping/Pong、加密收发、RPC
+  ETNoise.swift              Noise_XX 状态机（snow 兼容）+ HMAC/HKDF 原语
+  ETSecureHandshake.swift    secure mode 的 Noise 消息与 secret proof 校验
+  ETSecureSession.swift      peer session 数据面 AEAD、epoch、重放窗口
+  ETWireEngine.swift         节点：路由表、OSPF 同步、数据转发、running_info、MagicDNS
 ```
 
 `ne/Merged/EasyTierEngine.swift` 仍然实现 `TunnelEngine`，只是内核从
@@ -59,6 +65,17 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
 4. A 向 B 发 ICMP Echo，并向 B 的 `UDP:9999` 服务发数据报；B 在用户态回包；
 5. 断言 A 收到 ICMP 与 UDP 回包，并打印官方 `easytier-cli route`。
 
+secure mode（Noise_XX）用另一个脚本验证：
+
+```bash
+EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-secure-interop.sh
+```
+
+脚本做的事：官方节点加 `--secure-mode` 起在 `tcp://127.0.0.1:21220`；两个
+Swift 节点都以 `secureMode: true` 启动，B 连官方、A 同时连官方与 B；然后
+断言 A/B 之间的双向 ICMP/UDP、官方 `route` 里的 `DIRECT`，以及错误
+network secret / 空 secret 被拒绝。
+
 已实测结果（2026-11-15，官方 2.6.4-8428a89d）：
 
 - 官方 `easytier-cli peer` 能看到两个 Swift 节点，`route` 里有
@@ -71,12 +88,22 @@ EASYTIER_CORE=/path/to/easytier-core ./scripts/run-easytier-wire-interop.sh
 - **访问官方节点侧服务也已验证**：官方节点用 `-n 127.0.0.1/32` 导出子网代理，
   Swift 节点把目的为 `127.0.0.1:9999` 的 UDP 包发给官方节点，官方节点 NAT 到
   主机 loopback 上的 UDP echo，回包从 `10.144.144.1` 回到 Swift 节点。
+- **secure mode 已实测**：官方 `--secure-mode` 节点与两个 Swift Secure 节点
+  完成 Noise_XX（官方侧 `new peer connection added`，Swift 侧打印 Noise 静态
+  公钥），A/B 直连链路上的双向 ICMP 与 UDP 服务都通；官方 `easytier-cli route`
+  对两个 Swift 节点显示 `DIRECT`。错误 secret 时 Swift 侧报
+  `服务端 network secret proof 校验失败`，空 secret 报
+  `secure mode 需要 network secret`，均未建立连接。
 
 ## 4. 未实现 / 未验证
 
-- **secure mode（Noise_XX 握手）**：未实现。官方 2.6.4 默认关闭 secure mode
-  （legacy handshake + 网络级 AES-GCM）；如果对端用 `--secure-mode` / credential
-  启动，本实现会握手失败。
+- **secure mode 的 credential / 共享节点**：只实现“同 network name + network
+  secret”的 Admin↔Admin 路径；无 network secret、靠信任公钥列表鉴权的
+  Credential/SharedNode、静态公钥 pin（`peer_public_key`）未实现。
+- **secure mode 的 relay 数据面**：官方在 secure mode 下经中继发数据还会先做
+  `RelayHandshake`（Noise_IK）建立端到端 relay session；本实现只对“直连 peer”
+  的 session 加解密。两个 Swift 节点经官方节点中继且无直连链路时，数据面
+  在 secure mode 下不会互通（路由/RPC 仍正常）；有直连链路时走直连。
 - **UDP/WebSocket/KCP/QUIC/WireGuard 传输**：只实现 TCP。监听地址里的 `udp://`
   目前只在同端口开 TCP（日志会提示）。
 - **NAT 打洞 / P2P 直连**：没有候选交换与打洞；两个节点都通过官方节点中继。

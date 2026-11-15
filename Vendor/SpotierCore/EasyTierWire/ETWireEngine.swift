@@ -43,6 +43,11 @@ final class ETWireEngine: @unchecked Sendable {
     private(set) var networkSecret = ""
     private(set) var secretDigest = Data()
     private(set) var crypto = ETNetworkCrypto(networkSecret: "")
+    /// 官方 `--secure-mode`：Noise_XX 握手 + peer session 加密。
+    private(set) var secureModeEnabled = false
+    private(set) var secureKeyPair = ETNoiseKeyPair.generate()
+    /// 与官方默认一致；secure session 用它协商收发算法。
+    let encryptionAlgorithm = "aes-gcm"
     private let outboundContinuation: AsyncStream<PacketTunnelPacket>.Continuation
 
     /// 内核 → 上层（utun）的同步回调；EasyTierEngine 用它替代 AsyncStream 消费。
@@ -108,6 +113,13 @@ final class ETWireEngine: @unchecked Sendable {
         networkSecret = secret
         secretDigest = ETNetworkSecrets.digest(networkName: name, networkSecret: secret)
         crypto = ETNetworkCrypto(networkSecret: secret)
+        secureModeEnabled = configuration.secureMode
+        if let privateKey = configuration.secureModePrivateKey,
+           let pair = ETNoiseKeyPair(base64PrivateKey: privateKey) {
+            secureKeyPair = pair
+        } else {
+            secureKeyPair = ETNoiseKeyPair.generate()
+        }
         self.configuration = configuration
         hostname = Self.sanitizeHostname(configuration.instanceName ?? Host.current().localizedName ?? "spoter")
         if let raw = configuration.virtualIPv4 {
@@ -136,7 +148,10 @@ final class ETWireEngine: @unchecked Sendable {
         startDialTimer()
         startTickTimer()
 
-        log("started peer=\(localPeerID) ip=\(virtualIPv4 ?? "-") name=\(name)")
+        log(
+            "started peer=\(localPeerID) ip=\(virtualIPv4 ?? "-") name=\(name) secure=\(secureModeEnabled) "
+                + "noise_pub=\(secureKeyPair.publicKeyData.etHexPrefix())"
+        )
         // 立刻尝试拨号，后续由 dialTimer 重试。
         dialConfiguredPeers()
         sendSyncToAll(force: true)

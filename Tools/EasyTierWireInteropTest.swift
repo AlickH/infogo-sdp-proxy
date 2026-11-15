@@ -164,7 +164,7 @@ struct EasyTierWireInteropTest {
         setvbuf(stdout, nil, _IONBF, 0)
         let arguments = CommandLine.arguments
         guard arguments.count >= 6 else {
-            print("usage: easytier-wire-interop <network> <secret> <my-ipv4> <peer> <listen-port> [target] [seconds]")
+            print("usage: easytier-wire-interop <network> <secret> <my-ipv4> <peer> <listen-port> [target] [seconds] [secure]")
             exit(2)
         }
         let network = arguments[1]
@@ -174,6 +174,8 @@ struct EasyTierWireInteropTest {
         let listenPort = UInt16(arguments[5]) ?? 0
         let target = arguments.count > 6 && !arguments[6].isEmpty ? arguments[6] : nil
         let seconds = arguments.count > 7 ? (Double(arguments[7]) ?? 20) : 20
+        let secureMode = arguments.count > 8
+            && ["1", "true", "secure"].contains(arguments[8].lowercased())
 
         let configuration = MeshEngineConfiguration(
             networkName: network,
@@ -182,7 +184,8 @@ struct EasyTierWireInteropTest {
             virtualIPv4: "\(myIPv4)/24",
             peers: peer.split(separator: ",").map(String.init),
             listeners: ["tcp://0.0.0.0:\(listenPort)"],
-            mtu: 1380
+            mtu: 1380,
+            secureMode: secureMode
         )
 
         let engine = ETWireEngine(deviceSeed: Data((0..<32).map { _ in UInt8.random(in: 0...255) }))

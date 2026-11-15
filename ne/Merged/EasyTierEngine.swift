@@ -256,7 +256,10 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
                 ?? MeshEngineConfiguration.defaultMagicDNSZone,
             stunServers: Self.stringList(config, "stunServers", "stun-servers").isEmpty
                 ? Self.defaultSTUNServers
-                : Self.stringList(config, "stunServers", "stun-servers")
+                : Self.stringList(config, "stunServers", "stun-servers"),
+            secureMode: Self.bool(config, "secureMode", "secure-mode"),
+            secureModePrivateKey: Self.string(config, "secureModePrivateKey",
+                                              "secure-mode-private-key")
         )
     }
 

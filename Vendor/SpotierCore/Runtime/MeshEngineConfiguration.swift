@@ -36,6 +36,10 @@ struct MeshEngineConfiguration: Equatable {
     var magicDNSZone: String
     /// NAT 探测用的 STUN 服务器（`udp://host:port`）。空 = 不探测。
     var stunServers: [String]
+    /// 官方 `--secure-mode`：用 Noise_XX 握手并按 peer session 加密数据面。
+    var secureMode: Bool
+    /// 固定 secure mode 的 X25519 私钥（base64）；空 = 每次启动随机生成。
+    var secureModePrivateKey: String?
 
     init(
         networkName: String,
@@ -55,7 +59,9 @@ struct MeshEngineConfiguration: Equatable {
         disableUDPHolePunching: Bool = false,
         magicDNS: Bool = false,
         magicDNSZone: String = "et.net",
-        stunServers: [String] = []
+        stunServers: [String] = [],
+        secureMode: Bool = false,
+        secureModePrivateKey: String? = nil
     ) {
         self.networkName = networkName
         self.networkSecret = networkSecret
@@ -75,6 +81,8 @@ struct MeshEngineConfiguration: Equatable {
         self.magicDNS = magicDNS
         self.magicDNSZone = magicDNSZone
         self.stunServers = stunServers
+        self.secureMode = secureMode
+        self.secureModePrivateKey = secureModePrivateKey
     }
 
     func validate() throws {

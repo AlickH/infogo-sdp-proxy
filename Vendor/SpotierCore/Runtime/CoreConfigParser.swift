@@ -24,6 +24,7 @@ enum CoreConfigParser {
     static func parse(_ toml: String) throws -> CoreConfigParseResult {
         var topLevel: [String: String] = [:]
         var networkIdentity: [String: String] = [:]
+        var secureMode: [String: String] = [:]
         var flags: [String: String] = [:]
         var peers: [String] = []
         var proxyNetworkCIDRs: [String] = []
@@ -56,6 +57,8 @@ enum CoreConfigParser {
                 topLevel[key] = value
             case "network_identity":
                 networkIdentity[key] = value
+            case "secure_mode":
+                secureMode[key] = value
             case "flags":
                 flags[key] = value
             case "peer":
@@ -108,7 +111,9 @@ enum CoreConfigParser {
             p2pOnly: p2pOnly,
             disableUDPHolePunching: disableUDPHolePunching,
             magicDNS: hints.magicDNS,
-            magicDNSZone: hints.magicDNSZone
+            magicDNSZone: hints.magicDNSZone,
+            secureMode: boolValue(secureMode["enabled"] ?? ""),
+            secureModePrivateKey: secureMode["local_private_key"]
         )
 
         try configuration.validate()
