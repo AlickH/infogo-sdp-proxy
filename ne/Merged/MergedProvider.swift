@@ -1014,7 +1014,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             // （沙箱里只能读容器内路径）；运行时可从 ne-config.json 覆盖。
             for key in ["server", "proto", "cipher", "auth", "username", "password",
                         "key-direction", "tls-auth", "tls-crypt", "tls-crypt-v2",
-                        "ca", "cert", "key", "data-ciphers", "data-ciphers-fallback"] {
+                        "ca", "cert", "key", "data-ciphers", "data-ciphers-fallback",
+                        "tls-version-min", "remote-cert-tls", "verify-x509-name",
+                        "verify-x509-name-type"] {
                 if let v = fields[key], !v.isEmpty { out[key] = v }
             }
             // 常见的 camelCase 别名
@@ -1022,6 +1024,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             if out["tls-crypt"] == nil, let v = fields["tlsCrypt"] { out["tls-crypt"] = v }
             if out["tls-crypt-v2"] == nil, let v = fields["tlsCryptV2"] { out["tls-crypt-v2"] = v }
             if out["key-direction"] == nil, let v = fields["keyDirection"] { out["key-direction"] = v }
+            if out["tls-version-min"] == nil, let v = fields["tlsVersionMin"] { out["tls-version-min"] = v }
+            if out["remote-cert-tls"] == nil, let v = fields["remoteCertTLS"] { out["remote-cert-tls"] = v }
+            if out["verify-x509-name"] == nil, let v = fields["verifyX509Name"] { out["verify-x509-name"] = v }
+            if out["verify-x509-name-type"] == nil, let v = fields["verifyX509NameType"] { out["verify-x509-name-type"] = v }
             if let v = int("port") { out["port"] = v }
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("ping") { out["ping"] = v }

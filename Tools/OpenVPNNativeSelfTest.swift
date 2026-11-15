@@ -41,14 +41,17 @@ enum OpenVPNNativeSelfTest {
             let expectLocal4 = json.removeValue(forKey: "expect-local4") as? String
             let expectLocal6 = json.removeValue(forKey: "expect-local6") as? String
             let expectRoute6 = json.removeValue(forKey: "expect-route6") as? String
+            let expectTLS = json.removeValue(forKey: "expect-tls") as? String
+            let holdSeconds = (json.removeValue(forKey: "hold-seconds") as? Int) ?? 0
             let peer4 = json.removeValue(forKey: "peer4") as? String
             let peer6 = json.removeValue(forKey: "peer6") as? String
             let sizes = ((json.removeValue(forKey: "sizes") as? String) ?? "64,512,1200")
                 .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             try ping(engineConfig: json, mode: mode,
                      expectLocal4: expectLocal4, expectLocal6: expectLocal6,
-                     expectRoute6: expectRoute6, peer4: peer4, peer6: peer6,
-                     sizes: sizes)
+                     expectRoute6: expectRoute6, expectTLS: expectTLS,
+                     peer4: peer4, peer6: peer6, sizes: sizes,
+                     holdSeconds: holdSeconds)
             return 0
         } catch {
             FileHandle.standardError.write(Data("FAIL \(error)\n".utf8))
@@ -60,8 +63,9 @@ enum OpenVPNNativeSelfTest {
 
     private static func ping(engineConfig: [String: Any], mode: String,
                              expectLocal4: String?, expectLocal6: String?,
-                             expectRoute6: String?, peer4: String?, peer6: String?,
-                             sizes: [Int]) throws {
+                             expectRoute6: String?, expectTLS: String?,
+                             peer4: String?, peer6: String?,
+                             sizes: [Int], holdSeconds: Int) throws {
         let engine = OpenVPNEngine(name: "ovpn-selftest")
         let ready = DispatchSemaphore(value: 0)
         let queue = DispatchQueue(label: "ovpn-selftest.out")
@@ -73,10 +77,31 @@ enum OpenVPNNativeSelfTest {
         var startError: Error?
         engine.start(config: engineConfig) { error in startError = error }
         if let startError { throw Failure(description: "start 失败：\(startError)") }
-        guard ready.wait(timeout: .now() + 40) == .success else {
-            throw Failure(description: "40s 内没有完成 OpenVPN 握手")
+        let readyDeadline = Date().addingTimeInterval(40)
+        while ready.wait(timeout: .now() + 0.2) != .success {
+            if Date() >= readyDeadline {
+                throw Failure(description: "40s 内没有完成 OpenVPN 握手")
+            }
+            // 负向用例（证书/版本被拒）不该等满 40s：引擎记录错误后立刻退出。
+            if engine.health() == false {
+                throw Failure(description: "OpenVPN 会话失败：\(engine.currentError ?? "unknown")")
+            }
         }
 
+        let tlsVersion = engine.tlsVersion ?? "?"
+        let tlsCipher = engine.tlsCipher ?? "?"
+        print("TLS version=\(tlsVersion) cipher=\(tlsCipher)")
+        if let expectTLS, tlsVersion != expectTLS {
+            throw Failure(description: "TLS 版本期望 \(expectTLS)，实际 \(tlsVersion)")
+        }
+        if holdSeconds > 0 {
+            print("holding \(holdSeconds)s 以触发服务端重协商 / 后握手消息")
+            sleep(UInt32(holdSeconds))
+            if engine.health() == false {
+                throw Failure(description: "等待期间 OpenVPN 会话失败：\(engine.currentError ?? "unknown")")
+            }
+            print("after hold TLS=\(engine.tlsVersion ?? "?") cipher=\(engine.tlsCipher ?? "?")")
+        }
         print("engine addresses=\(engine.addresses) routes=\(engine.routes)")
         let local4 = engine.tunnelSourceAddress
         let local6 = engine.tunnelSourceAddress6

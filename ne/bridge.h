@@ -12,4 +12,6 @@
 #import "Proxy/SSHClient.h"
 // VLESS REALITY 的外层传输（自写 TLS 1.3 + REALITY 认证，ObjC++ 实现）
 #import "Proxy/RealityTLS.h"
+// OpenVPN 控制通道的 TLS（BoringSSL + memory BIO，ObjC++ 实现）
+#import "Merged/OpenVPNTLS.h"
 #endif

@@ -1,7 +1,6 @@
 import Foundation
 import Network
 import NetworkExtension
-import Security
 import CommonCrypto
 
 // MARK: - 配置
@@ -33,6 +32,13 @@ struct OVPNClientConfiguration {
     var pingRestart: Int?
     /// `comp-lzo` / `compress` 配置（数据面压缩帧）。
     var compression: OVPNCompression = .none
+    /// 控制通道 TLS 的最低版本（OpenVPN 的 `tls-version-min`，默认 1.2）。
+    var tlsVersionMin: String = "1.2"
+    /// OpenVPN 的 `remote-cert-tls server|client`；nil 表示不检查对端证书用途。
+    var remoteCertTLS: String?
+    /// OpenVPN 的 `verify-x509-name`；类型默认 subject。
+    var verifyX509Name: String?
+    var verifyX509NameType: String?
 
     /// 控制通道连接用的 proto 名（OCC 里的 proto 字段）。
     var remoteAddress: String { "\(host):\(port)" }
@@ -106,6 +112,58 @@ struct OVPNClientConfiguration {
             if compression == .none { compression = parsed }
         }
 
+        // tls-version-min 与 OpenVPN 的语法一致：1.0/1.1/1.2/1.3，可带 or-highest。
+        // BoringSSL 支持到 1.3，所以 or-highest 直接落到 1.3。
+        var tlsVersionMin = "1.2"
+        if let raw = str("tls-version-min") ?? str("tlsVersionMin") {
+            let parts = raw.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            guard (1...2).contains(parts.count) else {
+                throw OVPNError.config("tls-version-min 语法应为 <1.0|1.1|1.2|1.3> [or-highest]")
+            }
+            if parts.count == 2, parts[1] != "or-highest" {
+                throw OVPNError.config("tls-version-min 的第二段只能是 or-highest")
+            }
+            if ["1.0", "1.1", "1.2", "1.3"].contains(parts[0]) {
+                tlsVersionMin = parts[0]
+            } else if parts.count == 2 {
+                tlsVersionMin = "1.3"
+            } else {
+                throw OVPNError.config("不支持的 tls-version-min「\(raw)」")
+            }
+        }
+
+        var remoteCertTLS: String?
+        if let raw = str("remote-cert-tls") ?? str("remoteCertTLS") {
+            let value = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard value == "server" || value == "client" else {
+                throw OVPNError.config("remote-cert-tls 只能是 server 或 client")
+            }
+            remoteCertTLS = value
+        }
+
+        var verifyX509Name: String?
+        var verifyX509NameType: String?
+        if let raw = str("verify-x509-name") ?? str("verifyX509Name") {
+            let value = raw.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else {
+                throw OVPNError.config("verify-x509-name 不能为空")
+            }
+            verifyX509Name = value
+        }
+        if let raw = str("verify-x509-name-type") ?? str("verifyX509NameType") {
+            guard verifyX509Name != nil else {
+                throw OVPNError.config("verify-x509-name-type 需要同时配置 verify-x509-name")
+            }
+            let value = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard ["subject", "name", "name-prefix"].contains(value) else {
+                throw OVPNError.config("不支持的 verify-x509-name 类型「\(raw)」")
+            }
+            verifyX509NameType = value
+        } else if verifyX509Name != nil {
+            // OpenVPN 的默认类型是 subject（完整 DN）。
+            verifyX509NameType = "subject"
+        }
+
         let caText = try loadPEM(str("ca"), field: "ca")
         guard !caText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw OVPNError.config("缺少 ca 证书（内联 PEM 或文件路径）")
@@ -160,7 +218,11 @@ struct OVPNClientConfiguration {
                                        username: username, password: str("password") ?? "",
                                        routes: routes, addresses: addresses, dns: dns,
                                        mtu: mtu, ping: ping, pingRestart: pingRestart,
-                                       compression: compression)
+                                       compression: compression,
+                                       tlsVersionMin: tlsVersionMin,
+                                       remoteCertTLS: remoteCertTLS,
+                                       verifyX509Name: verifyX509Name,
+                                       verifyX509NameType: verifyX509NameType)
     }
 
     /// 内联 PEM 优先；否则当成文件路径。NE 是沙箱进程，只能读到容器/用户授权路径，
@@ -800,341 +862,109 @@ final class OVPNControlChannel: @unchecked Sendable {
     func discardTLSInbox() { tlsInbox.removeAll() }
 }
 
-// MARK: - TLS（SecureTransport over 控制通道）
+// MARK: - TLS（BoringSSL over 控制通道）
 
-/// SecureTransport 的读写回调。`SSLConnectionRef` 里放的是未持有引用的 self。
-private let ovpnTLSReadCallback: SSLReadFunc = { connection, data, length in
-    let tls = Unmanaged<OVPNTLSConnection>.fromOpaque(connection).takeUnretainedValue()
-    return tls.handleRead(data, length: length)
-}
+/// 把控制通道接到 BoringSSL 包装层的字节流接口。
+final class OVPNControlTLSIO: NSObject, OVPNTLSIO {
+    private let control: OVPNControlChannel
 
-private let ovpnTLSWriteCallback: SSLWriteFunc = { connection, data, length in
-    let tls = Unmanaged<OVPNTLSConnection>.fromOpaque(connection).takeUnretainedValue()
-    return tls.handleWrite(data, length: length)
+    init(control: OVPNControlChannel) { self.control = control }
+
+    func readTLS(_ max: UInt, deadline: Date) -> Data? {
+        guard let bytes = control.readTLS(max: Int(max), deadline: deadline) else { return nil }
+        return Data(bytes)
+    }
+
+    func writeTLS(_ data: Data) throws {
+        try control.writeTLS([UInt8](data))
+    }
+
+    func isTLSClosed() -> Bool { control.isClosed }
 }
 
 /// 跑在 OpenVPN 控制通道之上的 TLS 客户端。
 ///
-/// 为什么必须用 SecureTransport：OpenVPN 的 TLS 握手不是跑在 TCP 上，而是
-/// 作为可靠控制通道（自定义 ACK/重传）里的字节流。Network.framework 的 TLS
-/// 只能挂在 NWConnection 的 transport 上，无法塞进这条自定义通道。
-/// SecureTransport 的 `SSLSetIOFuncs` 恰好允许把 TLS 的读写接到任意字节流。
+/// 为什么是 BoringSSL + memory BIO：OpenVPN 的 TLS 握手不是跑在 TCP 上，
+/// 而是作为可靠控制通道（自定义 ACK/重传）里的字节流。Network.framework
+/// 的 TLS 只能挂在 NWConnection 上，SecureTransport 又最高只到 TLS 1.2；
+/// BoringSSL 的 memory BIO 允许把 TLS 记录的输入/输出交给任意字节流，
+/// 因此这里直接把 `OVPNControlChannel.readTLS/writeTLS` 接过去。
 ///
-/// 限制：SecureTransport 最高只支持 TLS 1.2（macOS 27 也不支持 1.3）。
+/// `OVPNTLSClient` 负责 SSL_CTX/SSL、证书校验与 BIO；这里只保留 Swift
+/// 侧与现有调用点一致的阻塞接口。TLS 1.3 的 CertificateRequest /
+/// NewSessionTicket / KeyUpdate 都在 BoringSSL 内部处理，不会进入
+/// OpenVPN 的 P_CONTROL 帧分类逻辑。
 final class OVPNTLSConnection: @unchecked Sendable {
-    private let control: OVPNControlChannel
-    private var context: SSLContext?
-    private var deadline = Date.distantFuture
-    private let lock = NSLock()
-    private var closed = false
-    private var failure: Error?
-    /// SecureTransport 的读回调要求「一次填满它要的字节数」，不能像 socket 那样
-    /// 返回短读。凑不满时先把已有的字节留在这里，并通过 errSSLWouldBlock 让
-    /// 上层重试。
-    private var pendingTLSRead: [UInt8] = []
+    private let io: OVPNControlTLSIO
+    private let client: OVPNTLSClient
 
-    init(control: OVPNControlChannel, ca: [SecCertificate], identity: SecIdentity?,
-         certificateChain: [SecCertificate] = []) throws {
-        self.control = control
-        self.ovpnCAAnchors = ca
-        guard let ctx = SSLCreateContext(nil, .clientSide, .streamType) else {
-            throw OVPNError.tls("SSLCreateContext 失败")
-        }
-        self.context = ctx
-        SSLSetIOFuncs(ctx, ovpnTLSReadCallback, ovpnTLSWriteCallback)
-        SSLSetConnection(ctx, Unmanaged.passUnretained(self).toOpaque())
-        // 由我们自己验证证书链：OpenVPN 的 CA 是私有的，不能走系统根证书；
-        // 同时也要避免 SecureTransport 用系统策略（例如证书有效期上限）拒绝
-        // 常见的 10 年期 OpenVPN 证书。
-        SSLSetSessionOption(ctx, .breakOnServerAuth, true)
-        SSLSetProtocolVersionMin(ctx, .tlsProtocol12)
-        SSLSetProtocolVersionMax(ctx, .tlsProtocol12)
-        if let identity {
-            // certRefs[0] 必须是 identity，其余是证书链。只给 identity 在部分
-            // 服务端（会同时发 CertificateRequest）上会触发 errSecParam。
-            let refs: [AnyObject] = [identity] + certificateChain
-            let status = SSLSetCertificate(ctx, refs as CFArray)
-            guard status == errSecSuccess else {
-                throw OVPNError.tls("设置客户端证书失败 \(status)")
-            }
+    init(control: OVPNControlChannel, config: OVPNClientConfiguration) throws {
+        self.io = OVPNControlTLSIO(control: control)
+        do {
+            self.client = try OVPNTLSClient(io: io,
+                                            caPEM: config.caPEM,
+                                            clientCert: config.certPEM.isEmpty ? nil : config.certPEM,
+                                            clientKey: config.keyPEM.isEmpty ? nil : config.keyPEM,
+                                            minimumVersion: config.tlsVersionMin,
+                                            remoteCertTLS: config.remoteCertTLS,
+                                            verifyX509Name: config.verifyX509Name,
+                                            verifyX509NameType: config.verifyX509NameType)
+        } catch {
+            // init 只做配置解析/证书加载，失败属于配置问题，不能按 TLS 会话
+            // 错误无限重连。
+            throw OVPNError.config(error.localizedDescription)
         }
     }
 
     func handshake(deadline: Date) throws {
-        lock.lock(); self.deadline = deadline; lock.unlock()
-        guard let context else { throw OVPNError.closed }
-        while true {
-            if let failure { throw failure }
-            let status = SSLHandshake(context)
-            switch status {
-            case errSecSuccess:
-                return
-            case OSStatus(-9841): // errSSLPeerAuthCompleted (breakOnServerAuth)
-                try evaluatePeerTrust(context)
-            case errSSLWouldBlock:
-                if Date() >= deadline { throw OVPNError.timeout("TLS 握手超时") }
-                // 正常路径下 read 回调会阻塞到有数据；这里只是防御性让步，
-                // 避免极端情况下空转
-                usleep(2000)
-            case errSSLClosedGraceful, errSSLClosedAbort, errSSLClosedNoNotify:
-                throw failure ?? OVPNError.closed
-            default:
-                throw failure ?? OVPNError.tls("TLS 握手失败 status=\(status)")
-            }
+        do {
+            try client.handshake(deadline: deadline)
+        } catch {
+            throw OVPNError.tls(error.localizedDescription)
         }
     }
-
-    private func evaluatePeerTrust(_ context: SSLContext) throws {
-        var trust: SecTrust?
-        let status = SSLCopyPeerTrust(context, &trust)
-        guard status == errSecSuccess, let trust else {
-            throw OVPNError.tls("拿不到服务端证书链 \(status)")
-        }
-        // 用 basic X509 策略：只验证链和有效期，不附加系统 TLS 策略
-        // （系统策略会拒绝 OpenVPN 常见的 10 年期证书，也不会校验主机名）。
-        SecTrustSetPolicies(trust, SecPolicyCreateBasicX509())
-        let anchors = ovpnCAAnchors
-        if !anchors.isEmpty {
-            SecTrustSetAnchorCertificates(trust, anchors as CFArray)
-            SecTrustSetAnchorCertificatesOnly(trust, true)
-        }
-        var error: CFError?
-        guard SecTrustEvaluateWithError(trust, &error) else {
-            throw OVPNError.tls("服务端证书校验失败：\(error.map { String(describing: $0) } ?? "unknown")")
-        }
-    }
-
-    private var ovpnCAAnchors: [SecCertificate] = []
 
     func read(max: Int, deadline: Date) throws -> [UInt8]? {
-        guard let context else { throw OVPNError.closed }
-        lock.lock(); self.deadline = deadline; lock.unlock()
-        while true {
-            var buffer = [UInt8](repeating: 0, count: max)
-            var processed = 0
-            let status = buffer.withUnsafeMutableBytes { raw -> OSStatus in
-                guard let base = raw.baseAddress else { return errSSLInternal }
-                return SSLRead(context, base, max, &processed)
-            }
-            if let failure { throw failure }
-            switch status {
-            case errSecSuccess:
-                if processed > 0 { return Array(buffer.prefix(processed)) }
-                if Date() >= deadline { return nil }
-            case errSSLWouldBlock:
-                if processed > 0 { return Array(buffer.prefix(processed)) }
-                // read 回调只在 deadline 到或通道关闭时返回 wouldBlock
-                return nil
-            case errSSLClosedGraceful, errSSLClosedNoNotify:
-                throw OVPNError.closed
-            case errSSLClosedAbort:
-                throw failure ?? OVPNError.closed
-            default:
-                throw failure ?? OVPNError.tls("TLS 读取失败 status=\(status)")
-            }
+        let result = client.readMax(UInt(max), deadline: deadline)
+        switch result.status {
+        case .OK:
+            return result.data.map { [UInt8]($0) } ?? []
+        case .timeout:
+            return nil
+        case .closed:
+            throw OVPNError.closed
+        case .error:
+            throw OVPNError.tls(result.error?.localizedDescription ?? "TLS 读取失败")
+        @unknown default:
+            throw OVPNError.tls("未知的 TLS 读取状态")
         }
     }
 
     func write(_ data: [UInt8], deadline: Date) throws {
-        guard let context else { throw OVPNError.closed }
-        lock.lock(); self.deadline = deadline; lock.unlock()
-        var offset = 0
-        while offset < data.count {
-            var written = 0
-            let status = data.withUnsafeBytes { raw in
-                SSLWrite(context, raw.baseAddress!.advanced(by: offset), data.count - offset, &written)
-            }
-            if let failure { throw failure }
-            switch status {
-            case errSecSuccess:
-                offset += written
-                if written == 0 { throw OVPNError.tls("TLS 写入没有进展") }
-            case errSSLWouldBlock:
-                offset += written
-                if Date() >= deadline { throw OVPNError.timeout("TLS 写入超时") }
-            default:
-                throw failure ?? OVPNError.tls("TLS 写入失败 status=\(status)")
-            }
+        do {
+            try client.write(Data(data), deadline: deadline)
+        } catch {
+            throw OVPNError.tls(error.localizedDescription)
         }
     }
 
     func close() {
-        // 不能在这里调用 SSLClose：它可能与控制线程正在进行的 SSLRead 并发，
-        // SecureTransport 的 context 不是线程安全的。标记关闭后由读回调
-        // 返回 errSSLClosedAbort，上层结束时对象释放即可。
-        lock.lock()
-        closed = true
-        lock.unlock()
+        client.close()
     }
 
-    func negotiated(protocolVersion: inout SSLProtocol, cipher: inout SSLCipherSuite) {
-        guard let context else { return }
-        SSLGetNegotiatedProtocolVersion(context, &protocolVersion)
-        SSLGetNegotiatedCipher(context, &cipher)
-    }
+    var negotiatedVersion: String? { client.negotiatedVersion }
+    var negotiatedCipher: String? { client.negotiatedCipher }
+    var peerSubject: String? { client.peerSubject }
 
-    // MARK: IO 回调
-
-    fileprivate func handleRead(_ data: UnsafeMutableRawPointer, length: UnsafeMutablePointer<Int>) -> OSStatus {
-        lock.lock()
-        let wanted = length.pointee
-        let deadline = self.deadline
-        let closed = self.closed
-        lock.unlock()
-        guard !closed, wanted > 0 else {
-            length.pointee = 0
-            return errSSLClosedAbort
-        }
-
-        var buffer: [UInt8] = []
-        lock.lock()
-        if !pendingTLSRead.isEmpty {
-            let take = min(wanted, pendingTLSRead.count)
-            buffer = Array(pendingTLSRead.prefix(take))
-            pendingTLSRead.removeFirst(take)
-        }
-        lock.unlock()
-
-        // SecureTransport 期望回调把 length 个字节填满；短读会被它当成
-        // errSecParam。内部循环一直读到够为止（或 deadline/关闭）。
-        while buffer.count < wanted {
-            let need = wanted - buffer.count
-            guard let chunk = control.readTLS(max: need, deadline: deadline), !chunk.isEmpty else {
-                lock.lock()
-                pendingTLSRead.insert(contentsOf: buffer, at: 0)
-                lock.unlock()
-                length.pointee = 0
-                if control.isClosed {
-                    lock.lock()
-                    if failure == nil { failure = OVPNError.closed }
-                    lock.unlock()
-                    return errSSLClosedAbort
-                }
-                return errSSLWouldBlock
-            }
-            buffer.append(contentsOf: chunk)
-        }
-
-        buffer.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                data.copyMemory(from: base, byteCount: wanted)
-            }
-        }
-        length.pointee = wanted
-        return errSecSuccess
-    }
-
-    fileprivate func handleWrite(_ data: UnsafeRawPointer, length: UnsafeMutablePointer<Int>) -> OSStatus {
-        lock.lock()
-        let count = length.pointee
-        let closed = self.closed
-        lock.unlock()
-        guard !closed, count > 0 else {
-            length.pointee = 0
-            return errSSLClosedAbort
-        }
-        let bytes = [UInt8](UnsafeRawBufferPointer(start: data, count: count))
+#if OVPN_TLS_SELFTEST
+    func sendKeyUpdateForTesting() throws {
         do {
-            try control.writeTLS(bytes)
-            length.pointee = count
-            return errSecSuccess
+            try client.sendKeyUpdateForTesting()
         } catch {
-            if failure == nil { failure = error }
-            length.pointee = 0
-            return errSSLClosedAbort
+            throw OVPNError.tls(error.localizedDescription)
         }
     }
-}
-
-// MARK: - 客户端证书（临时钥匙串）
-
-/// 把 PEM 的 cert+key 变成 SecIdentity，供 SecureTransport 使用。
-///
-/// 为什么要临时钥匙串：`SSLSetCertificate` 只接受 SecIdentity，而
-/// SecIdentity 必须由「同一钥匙串里的证书 + 私钥」构成。macOS 的
-/// `SecItemImport` 不能只放内存，最干净的做法是建一个进程私有的临时
-/// 钥匙串，停止时删掉——不污染用户登录钥匙串，也不会弹授权框。
-final class OVPNClientIdentity: @unchecked Sendable {
-    let identity: SecIdentity
-    let certificates: [SecCertificate]
-    private let keychain: SecKeychain
-    private let path: String
-    private var cleaned = false
-    private let cleanupLock = NSLock()
-
-    init(certPEM: String, keyPEM: String) throws {
-        guard !certPEM.isEmpty, !keyPEM.isEmpty else {
-            throw OVPNError.config("客户端证书/私钥为空")
-        }
-        let certs = OVPNClientIdentity.certificates(fromPEM: certPEM)
-        guard let leaf = certs.first else {
-            throw OVPNError.config("客户端证书 PEM 无法解析")
-        }
-        let dir = FileManager.default.temporaryDirectory
-        let p = dir.appendingPathComponent("sdp-ovpn-\(UUID().uuidString).keychain-db").path
-        var keychain: SecKeychain?
-        let password = UUID().uuidString
-        var status = SecKeychainCreate(p, UInt32(password.utf8.count), password, false, nil, &keychain)
-        guard status == errSecSuccess, let kc = keychain else {
-            throw OVPNError.config("创建临时钥匙串失败 \(status)")
-        }
-        self.keychain = kc
-        self.path = p
-        self.certificates = certs
-
-        status = OVPNClientIdentity.importItem(certPEM, type: .itemTypeCertificate, into: kc)
-        guard status == errSecSuccess else {
-            try? FileManager.default.removeItem(atPath: p)
-            throw OVPNError.config("导入客户端证书失败 \(status)")
-        }
-        status = OVPNClientIdentity.importItem(keyPEM, type: .itemTypePrivateKey, into: kc)
-        guard status == errSecSuccess else {
-            try? FileManager.default.removeItem(atPath: p)
-            throw OVPNError.config("导入客户端私钥失败 \(status)")
-        }
-        var identity: SecIdentity?
-        status = SecIdentityCreateWithCertificate(kc, leaf, &identity)
-        guard status == errSecSuccess, let identity else {
-            try? FileManager.default.removeItem(atPath: p)
-            throw OVPNError.config("组合客户端身份失败 \(status)")
-        }
-        self.identity = identity
-    }
-
-    deinit { cleanup() }
-
-    func cleanup() {
-        cleanupLock.lock(); defer { cleanupLock.unlock() }
-        guard !cleaned else { return }
-        cleaned = true
-        SecKeychainDelete(keychain)
-        try? FileManager.default.removeItem(atPath: path)
-    }
-
-    private static func importItem(_ pem: String, type: SecExternalItemType,
-                                   into keychain: SecKeychain) -> OSStatus {
-        var format = SecExternalFormat.formatUnknown
-        var itemType = type
-        var items: CFArray?
-        return SecItemImport(Data(pem.utf8) as CFData, nil, &format, &itemType, [],
-                             nil, keychain, &items)
-    }
-
-    static func certificates(fromPEM text: String) -> [SecCertificate] {
-        var out: [SecCertificate] = []
-        var searchStart = text.startIndex
-        while let begin = text.range(of: "-----BEGIN CERTIFICATE-----", range: searchStart..<text.endIndex),
-              let end = text.range(of: "-----END CERTIFICATE-----", range: begin.upperBound..<text.endIndex) {
-            let body = text[begin.upperBound..<end.lowerBound]
-                .components(separatedBy: .whitespacesAndNewlines).joined()
-            if let der = Data(base64Encoded: body),
-               let cert = SecCertificateCreateWithData(nil, der as CFData) {
-                out.append(cert)
-            }
-            searchStart = end.upperBound
-        }
-        return out
-    }
+#endif
 }
 
 // MARK: - 数据通道集合（含 rekey 的旧密钥过渡）
@@ -1341,8 +1171,6 @@ final class OVPNClient: @unchecked Sendable {
     private var transport: OVPNTransport?
     private var control: OVPNControlChannel?
     private var tls: OVPNTLSConnection?
-    private var identity: OVPNClientIdentity?
-    private var caCerts: [SecCertificate] = []
     private let channels = OVPNActiveChannels()
 
     private var tlsBuffer: [UInt8] = []
@@ -1362,6 +1190,8 @@ final class OVPNClient: @unchecked Sendable {
     private var established = false
     private var lastError: String?
     private var stateCipher: String?
+    private var stateTLSVersion: String?
+    private var stateTLSCipher: String?
     private var stateLocalIP: String?
     private var statePeerID: UInt32 = OVPN.peerIDUnset
     private var stateKeyID: UInt8 = 0
@@ -1394,14 +1224,12 @@ final class OVPNClient: @unchecked Sendable {
         stopCondition.unlock()
         control?.close(error: OVPNError.closed)
         transport?.close()
-        // 控制线程退出前它可能还在用临时钥匙串里的身份；等它收尾（最多 1s），
-        // 再把私钥从磁盘删掉——NE 进程随时可能被系统直接杀掉，不能只依赖
-        // runLoop 末尾的清理。
+        // 等控制线程退出对共享状态的访问（最多 1s），避免 TLS/控制通道
+        // 在 stop() 返回后还被另一个线程读取。
         stopCondition.lock()
         let deadline = Date().addingTimeInterval(1)
         while !finished, stopCondition.wait(until: deadline) {}
         stopCondition.unlock()
-        identity?.cleanup()
     }
 
     func deliver(_ packet: Data) {
@@ -1429,6 +1257,8 @@ final class OVPNClient: @unchecked Sendable {
         var lastReceive: Date
         var lastError: String?
         var cipher: String?
+        var tlsVersion: String?
+        var tlsCipher: String?
         var localIP: String?
         var peerID: UInt32
         var keyID: UInt8
@@ -1441,7 +1271,8 @@ final class OVPNClient: @unchecked Sendable {
     func health() -> Health {
         stateLock.lock(); defer { stateLock.unlock() }
         return Health(established: established, lastReceive: lastReceiveAt, lastError: lastError,
-                      cipher: stateCipher, localIP: stateLocalIP, peerID: statePeerID,
+                      cipher: stateCipher, tlsVersion: stateTLSVersion,
+                      tlsCipher: stateTLSCipher, localIP: stateLocalIP, peerID: statePeerID,
                       keyID: stateKeyID, rxPackets: rxPackets, txPackets: txPackets,
                       rxBytes: rxBytes, txBytes: txBytes)
     }
@@ -1459,17 +1290,6 @@ final class OVPNClient: @unchecked Sendable {
         let alreadyStopped = stopped
         stopCondition.unlock()
         guard !alreadyStopped else { return }
-
-        do {
-            caCerts = OVPNClientIdentity.certificates(fromPEM: config.caPEM)
-            guard !caCerts.isEmpty else { throw OVPNError.config("ca 里没有可解析的证书") }
-            if !config.certPEM.isEmpty {
-                identity = try OVPNClientIdentity(certPEM: config.certPEM, keyPEM: config.keyPEM)
-            }
-        } catch {
-            recordError(error)
-            return
-        }
 
         var backoff: TimeInterval = 2
         while true {
@@ -1490,9 +1310,15 @@ final class OVPNClient: @unchecked Sendable {
                     recordError(error)
                     Diag.log("openvpn", "\(engineName) 会话结束：\(error.localizedDescription)")
                 }
-                // 密码/证书被拒时重试没有意义，还会让服务端持续记录失败登录。
-                // 配置修好会由 MergedProvider 热更新重建引擎。
+                // 密码/证书被拒、配置本身无效时重试没有意义：前者会让服务端
+                // 持续记录失败登录，后者不会自己变好。配置修好会由
+                // MergedProvider 热更新重建引擎。
                 if case OVPNError.authentication = error {
+                    cleanupSession()
+                    setEstablished(false)
+                    break
+                }
+                if case OVPNError.config = error {
                     cleanupSession()
                     setEstablished(false)
                     break
@@ -1510,8 +1336,6 @@ final class OVPNClient: @unchecked Sendable {
             if stopNow || stillStopped { break }
             backoff = min(backoff * 2, 30)
         }
-        identity?.cleanup()
-        identity = nil
     }
 
     private func recordError(_ error: Error) {
@@ -1534,7 +1358,7 @@ final class OVPNClient: @unchecked Sendable {
         control = nil
         transport?.close()
         transport = nil
-        // TLS 对象只在控制线程上释放（SSLClose 不能跨线程）
+        // TLS 对象只在控制线程上释放（SSL 句柄不跨线程）
         tls = nil
         channels.reset()
         tlsBuffer.removeAll()
@@ -1569,13 +1393,20 @@ final class OVPNClient: @unchecked Sendable {
         }
         Diag.log("openvpn", "\(engineName) 收到服务端 reset，开始 TLS 握手")
 
-        // 2. TLS 握手（SecureTransport over 控制通道）
-        let tls = try OVPNTLSConnection(control: control, ca: caCerts, identity: identity?.identity,
-                                        certificateChain: identity?.certificates ?? [])
+        // 2. TLS 握手（BoringSSL over 控制通道）
+        let tls = try OVPNTLSConnection(control: control, config: config)
         self.tls = tls
         try tls.handshake(deadline: Date().addingTimeInterval(30))
         tlsBuffer.removeAll()
         printTLSVersion(tls)
+#if OVPN_TLS_SELFTEST
+        if ProcessInfo.processInfo.environment["OVPN_TLS_KEY_UPDATE_TEST"] == "1" {
+            try tls.sendKeyUpdateForTesting()
+            Diag.log("openvpn", "\(engineName) 自检：已发送 TLS 1.3 KeyUpdate")
+            // 自检脚本据此确认这条代码路径真的执行了（生产构建不包含）。
+            FileHandle.standardError.write(Data("OVPN_TLS_SELFTEST_KEY_UPDATE_SENT\n".utf8))
+        }
+#endif
 
         // 3. key method 2 交换
         let keys = try doKeyExchange(tls: tls, control: control, isRekey: false)
@@ -1623,10 +1454,14 @@ final class OVPNClient: @unchecked Sendable {
     }
 
     private func printTLSVersion(_ tls: OVPNTLSConnection) {
-        var protocolVersion = SSLProtocol.tlsProtocol12
-        var cipher: SSLCipherSuite = 0
-        tls.negotiated(protocolVersion: &protocolVersion, cipher: &cipher)
-        Diag.log("openvpn", "\(engineName) TLS 版本=\(protocolVersion.rawValue) cipher=\(cipher)")
+        let version = tls.negotiatedVersion ?? "?"
+        let cipher = tls.negotiatedCipher ?? "?"
+        stateLock.lock()
+        stateTLSVersion = version
+        stateTLSCipher = cipher
+        stateLock.unlock()
+        Diag.log("openvpn", "\(engineName) TLS 版本=\(version) cipher=\(cipher)"
+                 + "\(tls.peerSubject.map { " peer=\($0)" } ?? "")")
     }
 
     // MARK: key method 2
@@ -1874,11 +1709,11 @@ final class OVPNClient: @unchecked Sendable {
 
         tls?.close()
         tls = nil
-        let tls = try OVPNTLSConnection(control: control, ca: caCerts, identity: identity?.identity,
-                                        certificateChain: identity?.certificates ?? [])
+        let tls = try OVPNTLSConnection(control: control, config: config)
         self.tls = tls
         tlsBuffer.removeAll()
         try tls.handshake(deadline: Date().addingTimeInterval(30))
+        printTLSVersion(tls)
         let keys = try doKeyExchange(tls: tls, control: control, isRekey: true)
 
         // OpenVPN 2.6 重协商时通常不重发 PUSH_REPLY，但可能推送新的 auth-token。
@@ -2085,6 +1920,14 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
         return health.lastError == nil ? nil : false
     }
 
+    /// 控制通道实际协商到的 TLS 版本/套件（未握手时为 nil）。
+    /// 自检与状态日志用；证书校验失败时这里也是 nil。
+    var tlsVersion: String? { client?.health().tlsVersion }
+    var tlsCipher: String? { client?.health().tlsCipher }
+
+    /// 最近一次会话错误（自检在握手失败时用它尽快退出）。
+    var currentError: String? { client?.health().lastError }
+
     func freshness() -> Double? {
         guard let client else { return nil }
         let health = client.health()
@@ -2100,7 +1943,7 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
         let health = client.health()
         let peer = health.peerID == OVPN.peerIDUnset ? "P_DATA_V1" : "P_DATA_V2 peer-id=\(health.peerID)"
         let state = health.established
-            ? "已连接 local=\(health.localIP ?? "?") cipher=\(health.cipher ?? "?") \(peer) keyID=\(health.keyID)"
+            ? "已连接 local=\(health.localIP ?? "?") cipher=\(health.cipher ?? "?") tls=\(health.tlsVersion ?? "?")/\(health.tlsCipher ?? "?") \(peer) keyID=\(health.keyID)"
             : "未连接 error=\(health.lastError ?? "无")"
         Diag.log("openvpn", "\(name) 状态(\(reason))：\(state) rx=\(health.rxPackets)包/\(health.rxBytes)B tx=\(health.txPackets)包/\(health.txBytes)B")
     }
@@ -2163,6 +2006,8 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
             "state": health.established ? "connected" : "disconnected",
             "localIP": health.localIP ?? "",
             "cipher": health.cipher ?? "",
+            "tlsVersion": health.tlsVersion ?? "",
+            "tlsCipher": health.tlsCipher ?? "",
             "peerID": health.peerID == OVPN.peerIDUnset ? -1 : Int(health.peerID),
             "keyID": Int(health.keyID),
             "rxPackets": health.rxPackets,

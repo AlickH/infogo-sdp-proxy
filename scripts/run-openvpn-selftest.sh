@@ -6,6 +6,8 @@
 #     （swift 压缩 → liblzo2 解压；liblzo2 压缩 → swift 解压）
 #   - comp-lzo adaptive：UDP / TCP 下 64/512/1200B ICMP 回显
 #   - IPv6：ifconfig-ipv6 / route-ipv6 / tun-ipv6 解析与 ICMPv6 回显，UDP / TCP
+#   - TLS：控制通道 BoringSSL，TLS 1.3 / 1.2、证书校验、tls-auth/tls-crypt/
+#     tls-crypt-v2、TLS 1.3 重协商
 #
 # 服务端用 `--dev-node unix:<脚本>` 把 tun 交给 userspace 回显程序，
 # 因此不需要 root/utun，也不是「启动 VPN」。
@@ -36,12 +38,23 @@ xcrun swiftc -O -swift-version 5 \
     ne/Merged/OVPNLZO.swift Tools/OVPNLZOSelfTest.swift \
     -o "$D/lzotest"
 
+echo "==> 编译 BoringSSL 控制通道 TLS"
+xcrun clang++ -std=gnu++17 -fobjc-arc -O2 -DOVPN_TLS_SELFTEST \
+    -I ne/Merged \
+    -I Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
+    -c ne/Merged/OpenVPNTLS.mm -o "$D/OpenVPNTLS.o"
+
 echo "==> 编译 OpenVPN 数据面探针"
-xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
+xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTEST \
+    -Xcc -DOVPN_TLS_SELFTEST \
+    -import-objc-header Tools/OpenVPNProbe-Bridging.h \
+    -Xcc -Ine/Merged \
+    -Xcc -IVendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
     ne/Merged/Diag.swift ne/Merged/EngineProtocol.swift ne/Merged/LatencyStore.swift \
     ne/Merged/OVPNLZO.swift ne/Merged/OpenVPNProtocol.swift ne/Merged/OpenVPNEngine.swift \
-    Tools/OpenVPNNativeSelfTest.swift \
+    Tools/OpenVPNNativeSelfTest.swift "$D/OpenVPNTLS.o" \
     -framework NetworkExtension -framework Security -framework CryptoKit -framework Network \
+    -F Vendor/SDPTransport.xcframework/macos-arm64 -framework SDPTransport -lc++ -lresolv \
     -o "$D/probe"
 
 # ── LZO1X 向量：两个方向都与 liblzo2 互验 ───────────────────────────────
@@ -102,12 +115,42 @@ echo "==> 生成测试 CA / 证书"
 openssl genrsa -out "$D/ca.key" 2048 2>/dev/null
 openssl req -x509 -new -key "$D/ca.key" -sha256 -days 3650 \
     -subj "/CN=SDP OpenVPN Test CA" -out "$D/ca.crt" 2>/dev/null
-for name in server client; do
+cat > "$D/server.ext" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:server
+EOF
+cat > "$D/client.ext" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:client
+EOF
+# 只带 clientAuth 的证书：作为服务端证书时，remote-cert-tls server 必须拒绝。
+cat > "$D/server-clientonly.ext" <<'EOF'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:server
+EOF
+for name in server client server-clientonly; do
     openssl genrsa -out "$D/$name.key" 2048 2>/dev/null
     openssl req -new -key "$D/$name.key" -subj "/CN=$name" -out "$D/$name.csr" 2>/dev/null
     openssl x509 -req -in "$D/$name.csr" -CA "$D/ca.crt" -CAkey "$D/ca.key" \
-        -CAcreateserial -days 3650 -sha256 -out "$D/$name.crt" 2>/dev/null
+        -CAcreateserial -days 3650 -sha256 -extfile "$D/$name.ext" -out "$D/$name.crt" 2>/dev/null
 done
+# 用于 CA 负向用例：链验证必须失败。
+openssl genrsa -out "$D/otherca.key" 2048 2>/dev/null
+openssl req -x509 -new -key "$D/otherca.key" -sha256 -days 3650 \
+    -subj "/CN=Other OpenVPN Test CA" -out "$D/otherca.crt" 2>/dev/null
+
+echo "==> 生成 tls-auth / tls-crypt / tls-crypt-v2 密钥"
+"$OPENVPN" --genkey tls-auth "$D/ta.key" >/dev/null 2>&1
+"$OPENVPN" --genkey tls-crypt "$D/tc.key" >/dev/null 2>&1
+"$OPENVPN" --genkey tls-crypt-v2-server "$D/v2server.key" >/dev/null 2>&1
+"$OPENVPN" --genkey tls-crypt-v2-client "$D/v2client.key" \
+    --tls-crypt-v2 "$D/v2server.key" >/dev/null 2>&1
 
 free_port() {
     python3 - "$1" <<'PY'
@@ -148,7 +191,7 @@ run_case() {
     local with_compressor="${7:-no}"
     local bin="$OPENVPN"
     if [ "$with_compressor" = "yes" ]; then
-        bin="$OPENVPN_WITH_COMPRESSOR"
+        bin="${OPENVPN_WITH_COMPRESSOR:-}"
         if [ -z "${bin:-}" ] || [ ! -x "$bin" ]; then
             echo "跳过 ${name}：没有设置 OPENVPN_WITH_COMPRESSOR" >&2
             return 0
@@ -285,7 +328,177 @@ PY
     echo "    PASS ${name}"
 }
 
-# ── 用例 ────────────────────────────────────────────────────────────────
+# ── TLS 用例（控制通道 BoringSSL）──────────────────────────────────────
+# run_tls_case <name> <server-proto> <client-proto> <server-min> <server-max|-> \
+#              <client-min> <expect-client-tls|-> <pass|fail> \
+#              <server-cert> <server-key> <client-extra-json> \
+#              [server-extra] [expect-error] [min-tls-sessions]
+run_tls_case() {
+    local name="$1" server_proto="$2" client_proto="$3"
+    local server_min="$4" server_max="$5" client_min="$6"
+    local expect_tls="$7" expect="$8" server_cert="$9" server_key="${10}"
+    local client_extra="${11:-{\}}" server_extra="${12:-}"
+    local expect_error="${13:-}" min_sessions="${14:-1}" probe_env="${15:-}"
+
+    local port
+    port=$(free_port "$client_proto")
+    write_tun "$name"
+    local conf="$D/server-$name.conf"
+    cat > "$conf" <<EOF
+mode server
+tls-server
+dev tun
+dev-node unix:$D/tun-$name.sh
+proto $server_proto
+local 127.0.0.1
+port $port
+topology subnet
+server 10.77.0.0 255.255.255.0
+ca $D/ca.crt
+cert $server_cert
+key $server_key
+dh none
+tls-version-min $server_min
+cipher AES-256-GCM
+data-ciphers AES-256-GCM:AES-128-GCM
+auth SHA256
+keepalive 10 60
+verb 6
+script-security 2
+EOF
+    if [ "$server_max" != "-" ]; then echo "tls-version-max $server_max" >> "$conf"; fi
+    if [ -n "$server_extra" ]; then printf '%s\n' "$server_extra" >> "$conf"; fi
+
+    local probe_json="$D/probe-$name.json"
+    CLIENT_EXTRA_JSON="$client_extra" python3 - "$probe_json" "$D" "$port" \
+        "$client_proto" "$client_min" "$expect_tls" <<'PY'
+import json
+import os
+import sys
+
+path, d, port, proto, client_min, expect_tls = sys.argv[1:7]
+cfg = {
+    "server": "127.0.0.1",
+    "port": int(port),
+    "proto": proto,
+    "cipher": "AES-256-GCM",
+    "auth": "SHA256",
+    "ca": f"{d}/ca.crt",
+    "cert": f"{d}/client.crt",
+    "key": f"{d}/client.key",
+    "mode": "ipv4",
+    "sizes": "64,512,1200",
+    "expect-local4": "10.77.0.2",
+    "peer4": "10.77.0.1",
+    "tls-version-min": client_min,
+}
+if expect_tls != "-":
+    cfg["expect-tls"] = expect_tls
+cfg.update(json.loads(os.environ.get("CLIENT_EXTRA_JSON", "{}")))
+open(path, "w").write(json.dumps(cfg, indent=2))
+PY
+
+    rm -f "$D/tun-$name.log" "$D/server-$name.log" "$D/probe-$name.log"
+    echo "==> TLS 用例 ${name}（server=${server_proto} client=${client_proto}"
+    echo "    server-min=${server_min} max=${server_max} client-min=${client_min} expect=${expect}）"
+    "$OPENVPN" --config "$conf" > "$D/server-$name.log" 2>&1 &
+    SERVER_PID=$!
+    local waited=0
+    while ! grep -q "Initialization Sequence Completed" "$D/server-$name.log" 2>/dev/null; do
+        sleep 0.1
+        waited=$((waited + 1))
+        if [ "$waited" -gt 100 ]; then
+            echo "服务端 $name 启动超时：" >&2
+            tail -30 "$D/server-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "服务端 $name 启动失败：" >&2
+            tail -30 "$D/server-$name.log" >&2
+            SERVER_PID=""
+            return 1
+        fi
+    done
+
+    local rc=0
+    if [ -n "$probe_env" ]; then
+        env $probe_env "$D/probe" "$probe_json" > "$D/probe-$name.log" 2>&1 || rc=$?
+    else
+        "$D/probe" "$probe_json" > "$D/probe-$name.log" 2>&1 || rc=$?
+    fi
+
+    if [ "$expect" = "pass" ]; then
+        if [ "$rc" -ne 0 ]; then
+            echo "FAIL ${name}：probe 退出码 ${rc}" >&2
+            cat "$D/probe-$name.log" >&2
+            tail -20 "$D/server-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        if ! grep -q "RESULT PASS" "$D/probe-$name.log"; then
+            echo "FAIL ${name}：probe 没有 RESULT PASS" >&2
+            cat "$D/probe-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        if [ "$expect_tls" != "-" ]; then
+            if ! grep -qF "TLS version=$expect_tls" "$D/probe-$name.log"; then
+                echo "FAIL ${name}：客户端没有协商到 $expect_tls" >&2
+                cat "$D/probe-$name.log" >&2
+                cleanup
+                return 1
+            fi
+            if ! grep -qF "Control Channel: $expect_tls" "$D/server-$name.log"; then
+                echo "FAIL ${name}：服务端日志没有 Control Channel: $expect_tls" >&2
+                tail -30 "$D/server-$name.log" >&2
+                cleanup
+                return 1
+            fi
+            local sessions
+            sessions=$(grep -cF "Control Channel: $expect_tls" "$D/server-$name.log" || true)
+            if [ "$sessions" -lt "$min_sessions" ]; then
+                echo "FAIL ${name}：服务端只看到 $sessions 个 $expect_tls 会话，期望至少 $min_sessions" >&2
+                cleanup
+                return 1
+            fi
+        fi
+        if [[ "$probe_env" == *OVPN_TLS_KEY_UPDATE_TEST=1* ]] && \
+           ! grep -q "OVPN_TLS_SELFTEST_KEY_UPDATE_SENT" "$D/probe-$name.log"; then
+            echo "FAIL ${name}：没有看到 KeyUpdate 自检标记" >&2
+            cat "$D/probe-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        local replies
+        replies=$(grep -c '^echo reply' "$D/tun-$name.log" || true)
+        if [ "$replies" -ne 3 ]; then
+            echo "FAIL ${name}：tun 回显了 $replies 次，期望 3 次" >&2
+            cat "$D/tun-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        echo "    PASS ${name}"
+    else
+        if [ "$rc" -eq 0 ]; then
+            echo "FAIL ${name}：本应失败但 probe 通过了" >&2
+            cat "$D/probe-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        if [ -n "$expect_error" ] && ! grep -qF "$expect_error" "$D/probe-$name.log"; then
+            echo "FAIL ${name}：错误信息里没有「$expect_error」" >&2
+            cat "$D/probe-$name.log" >&2
+            cleanup
+            return 1
+        fi
+        echo "    PASS ${name}（按预期失败：$(tail -1 "$D/probe-$name.log")）"
+    fi
+
+    cleanup
+}
+
+# ── 数据面 / 压缩 / IPv6 回归 ───────────────────────────────────────────
 run_case comp-lzo-udp udp udp ipv4 yes no
 run_case comp-lzo-tcp tcp-server tcp ipv4 yes no
 run_case ipv6-udp udp udp ipv6 no yes
@@ -293,5 +506,76 @@ run_case ipv6-tcp tcp-server tcp ipv6 no yes
 # 官方 2.7 起发送侧不再压缩；用带发送压缩的构建补测「下载方向」解压。
 run_case comp-lzo-download udp udp ipv4 yes no yes
 
+# ── TLS 1.3 / 1.2、证书校验、控制层加密 ─────────────────────────────────
+# 1.3 UDP/TCP：客户端与服务端都强制 1.3，服务端日志必须出现 TLSv1.3。
+run_tls_case tls13-udp udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"server\",\"verify-x509-name-type\":\"name\"}"
+run_tls_case tls13-tcp tcp-server tcp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"server\",\"verify-x509-name-type\":\"name\"}"
+
+# 1.2 回归：服务端上限压到 1.2，客户端保持默认最低 1.2，仍应完成握手与数据面。
+run_tls_case tls12-udp udp udp 1.2 1.2 1.2 TLSv1.2 pass \
+    "$D/server.crt" "$D/server.key" "{\"remote-cert-tls\":\"server\"}"
+run_tls_case tls12-tcp tcp-server tcp 1.2 1.2 1.2 TLSv1.2 pass \
+    "$D/server.crt" "$D/server.key" "{\"remote-cert-tls\":\"server\"}"
+# 同一服务端只写 tls-version-min 1.2（OpenVPN 默认行为）也必须在 TLS 1.3 下 PASS。
+run_tls_case tls-min12-regression udp udp 1.2 - 1.2 - pass \
+    "$D/server.crt" "$D/server.key" "{\"remote-cert-tls\":\"server\"}"
+
+# 客户端 tls-version-min 1.3 对只支持 1.2 的服务端必须失败（证明配置真的生效）。
+run_tls_case tls13-vs-server12 udp udp 1.2 1.2 1.3 - fail \
+    "$D/server.crt" "$D/server.key" "{\"remote-cert-tls\":\"server\"}" "" \
+    "TLS 握手超时"
+
+# 重协商：reneg-sec 5 触发至少两次 TLS 会话，等待后数据面仍可回显。
+run_tls_case tls13-rekey udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" "{\"hold-seconds\":12}" \
+    "reneg-sec 5" "" 2
+
+# KeyUpdate：客户端在握手后主动发 TLS 1.3 KeyUpdate，随后 PUSH/数据面仍正常。
+run_tls_case tls13-key-update udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" "{}" "" "" 1 "OVPN_TLS_KEY_UPDATE_TEST=1"
+
+# tls-auth / tls-crypt / tls-crypt-v2 都在 TLS 记录外层，语义与 1.2 相同。
+run_tls_case tls13-tls-auth udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" \
+    "{\"tls-auth\":\"$D/ta.key\",\"key-direction\":\"1\"}" \
+    "tls-auth $D/ta.key 0"
+run_tls_case tls13-tls-crypt udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" "{\"tls-crypt\":\"$D/tc.key\"}" \
+    "tls-crypt $D/tc.key"
+run_tls_case tls13-tls-crypt-v2 udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" "{\"tls-crypt-v2\":\"$D/v2client.key\"}" \
+    "tls-crypt-v2 $D/v2server.key"
+
+# remote-cert-tls server：正常服务端证书通过；只带 clientAuth 的证书必须拒绝。
+run_tls_case cert-server-positive udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" "{\"remote-cert-tls\":\"server\"}"
+run_tls_case cert-server-negative udp udp 1.3 - 1.3 - fail \
+    "$D/server-clientonly.crt" "$D/server-clientonly.key" \
+    "{\"remote-cert-tls\":\"server\"}" "" "证书校验失败"
+
+# verify-x509-name：name / subject 两种类型的正负用例。
+run_tls_case verify-name-positive udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"server\",\"verify-x509-name-type\":\"name\"}"
+run_tls_case verify-name-negative udp udp 1.3 - 1.3 - fail \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"wrong\",\"verify-x509-name-type\":\"name\"}" "" \
+    "verify-x509-name"
+run_tls_case verify-subject-positive udp udp 1.3 - 1.3 TLSv1.3 pass \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"CN=server\"}"
+run_tls_case verify-subject-negative udp udp 1.3 - 1.3 - fail \
+    "$D/server.crt" "$D/server.key" \
+    "{\"remote-cert-tls\":\"server\",\"verify-x509-name\":\"CN=wrong\"}" "" \
+    "verify-x509-name"
+
+# CA 文件负向：换成另一套 CA 必须拒绝。
+run_tls_case ca-negative udp udp 1.3 - 1.3 - fail \
+    "$D/server.crt" "$D/server.key" "{\"ca\":\"$D/otherca.crt\"}" "" "证书校验失败"
+
 echo
-echo "RESULT PASS：LZO 向量 + comp-lzo（UDP/TCP）+ IPv6（UDP/TCP）全部通过"
+echo "RESULT PASS：LZO + comp-lzo + IPv6 + TLS 1.3/1.2 + 证书校验 + tls-auth/tls-crypt/tls-crypt-v2 全部通过"
