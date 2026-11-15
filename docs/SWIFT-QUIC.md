@@ -246,8 +246,8 @@ connection.migrateToNewPath(timeout: 5) { result in ... }  // 新本地 UDP 路�
 connection.rotateConnectionID()                            // 主动换一个对端 CID
 ```
 
-- 客户端在握手完成后向服务端签发 4 个本端 CID（受对端
-  `active_connection_id_limit` 限制）。RFC 9000 §9.5 要求每条路径使用独立
+- 客户端在握手完成后把本端 CID 池补到 4 个（初始 1 个 + 新签发 3 个，
+  受对端 `active_connection_id_limit` 限制）。RFC 9000 §9.5 要求每条路径使用独立
   CID：没有本端备用 CID 时，aioquic 服务端无法在新路径上回 PATH_RESPONSE，
   迁移验证会超时；
 - `NEW_CONNECTION_ID` 重复序列号、CID 长度、超出本端
