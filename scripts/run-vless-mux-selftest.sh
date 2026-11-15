@@ -2,8 +2,10 @@
 # VLESS mux.cool + XUDP 自检（不启动 VPN）。
 #
 # 组成：
-#   - 服务端：本机 Xray-core（**仅测试对端**，不链接进 App），五个 VLESS
-#     inbound：tcp / ws / grpc / tcp+tls / REALITY，同一个 plain 用户。
+#   - 服务端：本机 Xray-core（**仅测试对端**，不链接进 App），六个 VLESS
+#     inbound：tcp / ws / grpc / tcp+tls / REALITY / REALITY+grpc，同一个 plain 用户。
+#     （xray 26.3.27 的 REALITY 只支持 RAW/XHTTP/gRPC，ws+REALITY 由
+#      scripts/run-reality-ws-selftest.sh 用 sing-box 服务端单独验证。）
 #   - 目标：本机 Python TCP echo 与 UDP echo。
 #   - 计数：客户端到 xray tcp inbound 之间加一个 TCP 转发器，每接受一条连接
 #     记一行 CONN。客户端说「复用」时必须真的没有新建连接。
@@ -17,6 +19,10 @@
 #      UDPFlow（引擎的 UDP 关联路径），回程 IPv4/UDP 包地址与载荷正确。
 #   3) mux 跑在 REALITY（无 vision）与系统 TLS 上。
 #   4) 回归：非 mux 的 vless tcp / ws / grpc / tcp+tls 64KB 回显。
+#   5) REALITY 的 grpc：ws/grpc 传输代码叠在 REALITY 自写 TLS 上 64KB 回显
+#      （ws 由 run-reality-ws-selftest.sh 验证，xray 的 REALITY 不支持 ws）；
+#      负向：REALITY+ws/grpc 配 vision、alpn 与 network 不符必须报错；
+#      REALITY ClientHello 的 ALPN 按 network 分别是 http/1.1 / h2。
 #   REALITY + vision 回归由 scripts/run-reality-selftest.sh 单独覆盖。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,12 +45,9 @@ if [ ! -x "$XRAY_BIN" ]; then
     XRAY_BIN="$ROOT/build/xray"
 fi
 REALITY_SERVER="${REALITY_SERVER:-$ROOT/build/reality-server}"
-if [ ! -x "$REALITY_SERVER" ]; then
-    echo "==> 编译 REALITY fallback 目标（仅测试对端）"
-    (cd Tools/RealityServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
-        go build -o "$ROOT/build/reality-server" .)
-    REALITY_SERVER="$ROOT/build/reality-server"
-fi
+echo "==> 编译 REALITY 测试组件（仅测试对端）"
+(cd Tools/RealityServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
+    go build -o "$REALITY_SERVER" .)
 
 UUID="b831381d-6324-4d53-ad4f-8cda48b30811"
 TCP_PORT=$(free_port)
@@ -52,6 +55,8 @@ WS_PORT=$(free_port)
 GRPC_PORT=$(free_port)
 TLS_PORT=$(free_port)
 REALITY_PORT=$(free_port)
+REALITY_GRPC_PORT=$(free_port)
+SNOOP_PORT=$(free_port)
 DEST_PORT=$(free_port)
 FWD_PORT=$(free_port)
 ECHO_PORT=$(free_port)
@@ -181,13 +186,26 @@ cat > "$WORK/server.json" <<JSON
           "shortIds": ["$SHORT_ID"], "maxTimeDiff": 0
         }
       }
+    },
+    {
+      "listen": "127.0.0.1", "port": $REALITY_GRPC_PORT, "protocol": "vless",
+      "settings": {"clients": [{"id": "$UUID"}], "decryption": "none"},
+      "streamSettings": {
+        "network": "grpc", "grpcSettings": {"serviceName": "vlessgun"},
+        "security": "reality",
+        "realitySettings": {
+          "show": true, "dest": "127.0.0.1:$DEST_PORT",
+          "serverNames": ["www.apple.com"], "privateKey": "$PRIVATE_KEY",
+          "shortIds": ["$SHORT_ID"], "maxTimeDiff": 0
+        }
+      }
     }
   ],
   "outbounds": [{"protocol": "freedom"}]
 }
 JSON
 
-echo "==> 启动 Xray 服务端（tcp:$TCP_PORT ws:$WS_PORT grpc:${GRPC_PORT} tls:${TLS_PORT} reality:${REALITY_PORT}）"
+echo "==> 启动 Xray 服务端（tcp:$TCP_PORT ws:$WS_PORT grpc:${GRPC_PORT} tls:${TLS_PORT} reality:${REALITY_PORT} reality+grpc:${REALITY_GRPC_PORT}）"
 "$XRAY_BIN" run -c "$WORK/server.json" > "$WORK/xray.log" 2>&1 &
 PIDS="$PIDS $!"
 for _ in $(seq 1 100); do
@@ -208,6 +226,15 @@ finally: s.close()
 PY
         sleep 0.05
     done
+done
+
+# ALPN 抓包：普通 TLS 1.3 服务端，只把 ClientHello 里的 ALPN 打出来
+"$REALITY_SERVER" -mode alpnsnoop -addr "127.0.0.1:$SNOOP_PORT" \
+    > "$WORK/alpn-snoop.log" 2>&1 &
+PIDS="$PIDS $!"
+for _ in $(seq 1 100); do
+    grep -q "READY" "$WORK/alpn-snoop.log" 2>/dev/null && break
+    sleep 0.05
 done
 
 echo "==> 编译原生客户端自检程序（与 App 同一份源码）"
@@ -323,12 +350,66 @@ echo "--- 回归：非 mux vless tcp / ws / grpc / tcp+tls ---"
 XUDP_NEW=$(grep -c "XUDP new" "$WORK/xray.log" || true)
 MUX_SESSIONS=$(grep -c "received request for tcp:127.0.0.1:$ECHO_PORT" "$WORK/xray.log" || true)
 [ "$XUDP_NEW" -ge 3 ] || {
-    echo "FAIL Xray 日志里 XUDP 关联数 $XUDP_NEW，期望至少 3"; exit 1
+    echo "FAIL Xray 日志里 XUDP 关联数 ${XUDP_NEW}，期望至少 3"; exit 1
 }
 [ "$MUX_SESSIONS" -ge 17 ] || {
-    echo "FAIL Xray mux 逻辑流数 $MUX_SESSIONS，期望至少 17"; exit 1
+    echo "FAIL Xray mux 逻辑流数 ${MUX_SESSIONS}，期望至少 17"; exit 1
 }
 echo "PASS Xray 服务端确认：XUDP 关联 $XUDP_NEW 个，mux 逻辑流 $MUX_SESSIONS 条"
+
+echo ""
+echo "--- REALITY 的 grpc：64KB 回显（REALITY 的 ws 见 run-reality-ws-selftest.sh）---"
+REALITY_ENV=(
+    "VLESS_SELFTEST_REALITY_PUBKEY=$PUBLIC_KEY"
+    "VLESS_SELFTEST_REALITY_SHORTID=$SHORT_ID"
+    "VLESS_SELFTEST_SNI=www.apple.com"
+)
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    plain "$REALITY_GRPC_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" grpc 65536 vlessgun
+
+echo ""
+echo "--- REALITY 的 ws / grpc 节点由原生实现接管（supports）---"
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports ws - yes
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports grpc - yes
+# vision 组合也交给原生实现，由 connect 明确报错（不回退 Go 静默不通）
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports ws xtls-rprx-vision yes
+"$WORK/vless-mux-selftest" supports ws - yes
+"$WORK/vless-mux-selftest" supports grpc - yes
+
+echo ""
+echo "--- 负向：REALITY + ws/grpc 配 flow=xtls-rprx-vision 必须报错 ---"
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$REALITY_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    ws /vlessws xtls-rprx-vision - "只对裸 tcp 有效"
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$REALITY_GRPC_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    grpc vlessgun xtls-rprx-vision - "只对裸 tcp 有效"
+
+echo ""
+echo "--- 负向：REALITY + ws/grpc 的 alpn 与 network 不符必须报错 ---"
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$REALITY_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    ws /vlessws - h2 "需要 ALPN http/1.1"
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$REALITY_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    grpc vlessgun - http/1.1 "需要 ALPN h2"
+
+echo ""
+echo "--- REALITY ClientHello 的 ALPN：ws=http/1.1 grpc=h2（TLS 服务端抓）---"
+# 普通 TLS 服务端会让 REALITY 认证失败，这里只看它收到的 ALPN
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$SNOOP_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    ws - - - "REALITY 认证失败"
+grep -q "ALPN \[http/1.1\]" "$WORK/alpn-snoop.log" || {
+    echo "FAIL REALITY+ws 的 ClientHello 没有请求 ALPN http/1.1"; cat "$WORK/alpn-snoop.log"; exit 1
+}
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" \
+    reject "$SNOOP_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
+    grpc - - - "REALITY 认证失败"
+grep -q "ALPN \[h2\]" "$WORK/alpn-snoop.log" || {
+    echo "FAIL REALITY+grpc 的 ClientHello 没有请求 ALPN h2"; cat "$WORK/alpn-snoop.log"; exit 1
+}
+echo "PASS ALPN：REALITY+ws 请求 http/1.1、REALITY+grpc 请求 h2"
 
 echo ""
 echo "=== 全部通过 ==="

@@ -4,8 +4,17 @@ import Network
 /// VLESS 客户端：TCP 命令，支持三种外层形态
 ///
 ///   1. 纯 TCP / 系统 TLS / WebSocket / gRPC（Network.framework）
-///   2. **REALITY**（自写 TLS 1.3 + REALITY 认证，见 RealityTLS.mm）
+///   2. **REALITY**（自写 TLS 1.3 + REALITY 认证，见 RealityTLS.mm），之上可以是
+///      裸 VLESS、vision，或 ws / grpc
 ///   3. REALITY + `flow: xtls-rprx-vision`（见 RealityVision.swift）
+///
+/// ws / grpc 只是叠在外层字节流上的封装（WebSocket.swift / GRPCTransport.swift），
+/// 所以 REALITY 与非 REALITY 走同一份传输代码，差别只在字节流是谁实现的
+/// （NWConnectionStream vs RealityTLSProxyStream）。
+///
+/// **ALPN**：ws 只会说 HTTP/1.1、grpc 是 HTTP/2，握手前按 network 选一个；
+/// xray 的 REALITY 服务端 NextProtos 为 nil，实测不返回 ALPN（服务端按自己的
+/// network 处理字节流），所以空值照常继续，只在服务端选了别的协议时明确报错。
 ///
 /// 请求头与响应头见 VLESSProtocol.swift；mux.cool 与 XUDP 见 VLESSMux.swift。
 ///
@@ -69,10 +78,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if realityConfig(config: config, maps: maps) != nil {
-            // REALITY 只做 TCP：ws/grpc 的 REALITY 不在原生范围
-            guard network == "tcp" || network.isEmpty else { return false }
-            guard maps["ws-opts"] == nil, maps["grpc-opts"] == nil else { return false }
-            guard maps["reality-opts"] != nil || config.bool("reality") else { return false }
+            // REALITY 的 ws / grpc 与裸 tcp 都在原生范围。vision 只对裸 tcp 有意义
+            // （xray 的 XTLS 只认直接接在 REALITY 后面的连接，中间隔一层 ws/grpc 就
+            // 不是那个连接了），这种组合交给 connect 明确报错，不静默当 vision 用。
             guard flow.isEmpty || flow == "xtls-rprx-vision" else { return false }
             return true
         }
@@ -164,6 +172,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// mux 会话池计数（自检/诊断用）。
     var muxStats: VLESSMuxPool.Stats? { muxPool?.stats() }
 
+    /// 外层传输；空字符串按 tcp 处理。
+    private var network: String {
+        let value = (config["network"] ?? "tcp").lowercased()
+        return value.isEmpty ? "tcp" : value
+    }
+
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -178,6 +192,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         guard flow.isEmpty || flow == "xtls-rprx-vision" else {
             completion(.failure(DialerError.badConfig(
                 "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision）")))
+            return
+        }
+        if flow == "xtls-rprx-vision", network == "ws" || network == "grpc" {
+            completion(.failure(DialerError.badConfig(
+                "flow=xtls-rprx-vision 只对裸 tcp 有效（xray 的 XTLS 只认直接接在"
+                + " TLS/REALITY 后面的连接），network=\(network) 不支持")))
             return
         }
         if muxEnabled {
@@ -281,68 +301,145 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         connectLegacy(header: Data(header), queue: queue, completion: completion)
     }
 
-    /// REALITY：自写 TLS 1.3 外层 + （可选）vision 封帧。
+    /// REALITY：自写 TLS 1.3 外层，之上是裸 VLESS、vision，或 ws / grpc。
     private func connectReality(reality: RealityConfig, header: [UInt8],
                                 queue: DispatchQueue,
                                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         let sni = reality.serverName.isEmpty ? server : reality.serverName
-        var alpn = (config["alpn"] ?? "").split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if alpn.isEmpty { alpn = ["h2", "http/1.1"] }
+        let alpn: [String]
+        let requiredALPN: String?
+        do {
+            (alpn, requiredALPN) = try Self.realityALPN(config: config, network: network)
+        } catch {
+            completion(.failure(error))
+            return
+        }
         let stream = RealityTLSStream(host: server, port: port, sni: sni,
                                       publicKey: Data(reality.publicKey),
                                       shortId: Data(reality.shortId),
                                       alpn: alpn)
         let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
-        let uuidBytes = VLESSUUID.bytes(uuid) ?? []
-        let vision = (flow == "xtls-rprx-vision")
-        // VLESS 响应头在 vision 解帧之前，所以顺序是：TLS → 剥响应头 → vision
-        let stripped = VLESSStream(inner: adapter)
-        let body: ProxyStream
-        var visionLayer: RealityVision?
-        if vision {
-            let layer = RealityVision(inner: stripped, switcher: stream,
-                                      uuid: uuidBytes, queue: queue)
-            visionLayer = layer
-            body = layer
-        } else {
-            body = stripped
-        }
-        // 请求头必须在握手完成后先发（RealityTLSStream 内部会把握手前的发送排队）
-        stream.sendBytes(Data(header)) { error in
+        // 握手失败与握手完成都会回调，completion 只能给一次
+        let finish = ConnectCompletion(queue: queue, completion: completion)
+        stream.whenReady { [weak self] error in
             if let error {
-                stream.cancel()
-                queue.async { completion(.failure(error)) }
+                finish(.failure(error))
                 return
             }
-            if let visionLayer {
-                visionLayer.sendPrelude { error in
-                    if let error {
-                        stream.cancel()
-                        queue.async { completion(.failure(error)) }
-                        return
-                    }
-                    queue.async { completion(.success(body)) }
+            if let requiredALPN {
+                let negotiated = stream.negotiatedALPN
+                if !negotiated.isEmpty, negotiated != requiredALPN {
+                    stream.cancel()
+                    let network = self?.network ?? ""
+                    finish(.failure(DialerError.badConfig(
+                        "REALITY 服务端选中的 ALPN 是 \(negotiated)，network \(network) 需要 \(requiredALPN)")))
+                    return
                 }
+            }
+            guard let self else {
+                stream.cancel()
+                finish(.failure(DialerError.badConfig("vless dialer 已释放")))
+                return
+            }
+            if self.network == "ws" || self.network == "grpc" {
+                TransportLayer.wrap(conn: adapter, config: self.config, maps: self.maps,
+                                    server: self.server, sni: sni, scheme: "https",
+                                    queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        stream.cancel()
+                        finish(.failure(e))
+                    case .success(let inner):
+                        inner.send(Data(header)) { error in
+                            if let error {
+                                inner.cancel()
+                                finish(.failure(error))
+                                return
+                            }
+                            finish(.success(VLESSStream(inner: inner)))
+                        }
+                    }
+                }
+                return
+            }
+            let uuidBytes = VLESSUUID.bytes(self.uuid) ?? []
+            let vision = (self.flow == "xtls-rprx-vision")
+            // VLESS 响应头在 vision 解帧之前，所以顺序是：TLS → 剥响应头 → vision
+            let stripped = VLESSStream(inner: adapter)
+            let body: ProxyStream
+            var visionLayer: RealityVision?
+            if vision {
+                let layer = RealityVision(inner: stripped, switcher: stream,
+                                          uuid: uuidBytes, queue: queue)
+                visionLayer = layer
+                body = layer
             } else {
-                queue.async { completion(.success(body)) }
+                body = stripped
+            }
+            stream.sendBytes(Data(header)) { error in
+                if let error {
+                    stream.cancel()
+                    finish(.failure(error))
+                    return
+                }
+                if let visionLayer {
+                    visionLayer.sendPrelude { error in
+                        if let error {
+                            stream.cancel()
+                            finish(.failure(error))
+                            return
+                        }
+                        finish(.success(body))
+                    }
+                } else {
+                    finish(.success(body))
+                }
             }
         }
+    }
+
+    /// REALITY 握手的 ALPN。
+    ///
+    /// ws 只会说 HTTP/1.1、grpc 是 HTTP/2，两者要求的应用协议不同；裸 tcp 没有
+    /// 要求，沿用配置或 Chrome 的默认值。返回值第二项是「必须有」的协议，为空表示
+    /// 不校验。ALPN 最终由服务端决定：xray 的 REALITY 服务端 NextProtos 是 nil，
+    /// 实测不返回 ALPN（服务端按自己的 network 处理字节流），所以只在服务端回了
+    /// 别的协议时报错。
+    private static func realityALPN(config: [String: String],
+                                    network: String) throws -> ([String], String?) {
+        let configured = (config["alpn"] ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let required: String?
+        switch network {
+        case "ws": required = "http/1.1"
+        case "grpc": required = "h2"
+        default: required = nil
+        }
+        guard let required else {
+            return (configured.isEmpty ? ["h2", "http/1.1"] : configured, nil)
+        }
+        if !configured.isEmpty, !configured.contains(required) {
+            throw DialerError.badConfig(
+                "network \(network) 的 REALITY 需要 ALPN \(required)，配置里是 "
+                + configured.joined(separator: ","))
+        }
+        return ([required], required)
     }
 
     /// 非 REALITY 的老路径：Network.framework TLS + 可选的 ws/grpc 封装。
     private func connectLegacy(header: Data, queue: DispatchQueue,
                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
-        if (config["network"] ?? "").lowercased() == "grpc" { tls?.alpn = ["h2"] }
+        if network == "grpc" { tls?.alpn = ["h2"] }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                TransportLayer.wrap(conn: conn, config: self.config, maps: self.maps,
+                TransportLayer.wrap(conn: NWConnectionStream(conn),
+                                    config: self.config, maps: self.maps,
                                     server: self.server, sni: tlsOptions?.serverName ?? "",
                                     scheme: tlsOptions == nil ? "http" : "https",
                                     queue: queue) { wrapped in
@@ -385,5 +482,24 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             i = j
         }
         return out
+    }
+}
+
+/// REALITY 握手完成后的回调出口：只回调一次，并切回调用方队列
+/// （REALITY 的 whenReady 跑在它自己的私有串行队列上）。
+private final class ConnectCompletion: @unchecked Sendable {
+    private let once = OnceFlag()
+    private let queue: DispatchQueue
+    private let completion: @Sendable (Result<ProxyStream, Error>) -> Void
+
+    init(queue: DispatchQueue,
+         completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        self.queue = queue
+        self.completion = completion
+    }
+
+    func callAsFunction(_ result: Result<ProxyStream, Error>) {
+        guard once.fire() else { return }
+        queue.async { self.completion(result) }
     }
 }

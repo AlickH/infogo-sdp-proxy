@@ -1,5 +1,4 @@
 import Foundation
-import Network
 
 /// v2ray 的 HTTP/2 传输，给 `network: grpc` 与 `network: h2` 用。
 ///
@@ -23,7 +22,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         case raw
     }
 
-    private let conn: NWConnection
+    private let inner: ProxyStream
     private let queue: DispatchQueue
     private let framing: Framing
     private let streamID: UInt32 = 1
@@ -59,29 +58,20 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, queue: DispatchQueue, framing: Framing) {
-        self.conn = conn
+    init(inner: ProxyStream, queue: DispatchQueue, framing: Framing) {
+        self.inner = inner
         self.queue = queue
         self.framing = framing
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed(let e):
-                self?.onFailure?(DialerError.transport("\(e)"))
-            case .cancelled:
-                self?.onFailure?(DialerError.transport("连接被取消"))
-            default:
-                break
-            }
-        }
+        inner.onFailure = { [weak self] error in self?.fail(error) }
     }
 
     // MARK: - 握手
 
-    static func open(conn: NWConnection, path: String, host: String, scheme: String,
+    static func open(conn: ProxyStream, path: String, host: String, scheme: String,
                      method: String, headers: [(String, String)], framing: Framing,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let stream = HTTP2Stream(conn: conn, queue: queue, framing: framing)
+        let stream = HTTP2Stream(inner: conn, queue: queue, framing: framing)
         var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         initial.append(frame(type: 0x4, flags: 0, streamID: 0,
                              payload: settingsPayload()))
@@ -89,14 +79,14 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         initial.append(frame(type: 0x1, flags: 0x4, streamID: 1,
                              payload: headersPayload(path: path, host: host, scheme: scheme,
                                                      method: method, headers: headers)))
-        conn.send(content: initial, completion: .contentProcessed { err in
+        conn.send(initial) { err in
             if let err {
                 completion(.failure(DialerError.transport("HTTP/2 握手发送失败：\(err)")))
                 return
             }
             completion(.success(stream))
             queue.async { stream.pump() }
-        })
+        }
     }
 
     private static func settingsPayload() -> Data {
@@ -150,7 +140,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     func cancel() {
         closed = true
-        conn.cancel()
+        inner.cancel()
     }
 
     private func flushSend() {
@@ -177,9 +167,9 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             let frame = Self.frame(type: 0x0, flags: 0, streamID: streamID, payload: body)
             connWindow -= frameLength
             streamWindow -= frameLength
-            conn.send(content: frame, completion: .contentProcessed { [weak self] err in
+            inner.send(frame) { [weak self] err in
                 if let err { self?.fail(DialerError.transport("gRPC 发送失败：\(err)")) }
-            })
+            }
             head.data.removeFirst(n)
             if head.data.isEmpty {
                 sendQueue.removeFirst()
@@ -192,7 +182,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             endStreamSent = true
             // 空 DATA + END_STREAM 表示半关闭
             let frame = Self.frame(type: 0x0, flags: 0x1, streamID: streamID, payload: Data())
-            conn.send(content: frame, completion: .contentProcessed { _ in })
+            inner.send(frame) { _ in }
         }
     }
 
@@ -229,8 +219,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private func readMoreIfNeeded() {
         parseFrames()
         guard reading, !closed, failed == nil, !eof else { return }
-        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.readChunk) {
-            [weak self] data, _, isDone, err in
+        inner.receive(maximumLength: Self.readChunk) { [weak self] data, isDone, err in
             guard let self else { return }
             if let err {
                 self.fail(DialerError.transport("\(err)"))
@@ -489,7 +478,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func sendFrame(type: UInt8, flags: UInt8, streamID: UInt32, payload: Data) {
         let frame = Self.frame(type: type, flags: flags, streamID: streamID, payload: payload)
-        conn.send(content: frame, completion: .contentProcessed { _ in })
+        inner.send(frame) { _ in }
     }
 
     private func sendWindowUpdate(streamID: UInt32, increment: Int) {
@@ -526,7 +515,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
 /// gRPC 传输：服务名决定 path `/<service>/Tun`，DATA 用 gRPC 消息封装。
 enum GRPCStream {
-    static func open(conn: NWConnection, service: String, host: String, scheme: String,
+    static func open(conn: ProxyStream, service: String, host: String, scheme: String,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         HTTP2Stream.open(conn: conn, path: "/\(service)/Tun", host: host, scheme: scheme,
@@ -540,7 +529,7 @@ enum GRPCStream {
 
 /// v2ray 的 http（h2）传输：POST/PUT 到 path，DATA 是裸字节。
 enum H2Stream {
-    static func open(conn: NWConnection, path: String, host: String, scheme: String,
+    static func open(conn: ProxyStream, path: String, host: String, scheme: String,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         HTTP2Stream.open(conn: conn, path: path, host: host, scheme: scheme,

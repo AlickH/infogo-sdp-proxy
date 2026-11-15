@@ -11,7 +11,10 @@ import Network
 /// - `send` 由调用方串行调用，帧必须按调用顺序发出（NWConnection 本身保序）。
 /// - 同时只有一个 `receive` 在途。
 /// - `receive` 的 isDone 表示对端不会再发数据（半关闭），不是「整条连接已废」。
-protocol ProxyStream: AnyObject {
+///
+/// 实现都是 `@unchecked Sendable`（内部用队列串行），所以协议本身也标 Sendable：
+/// 传输封装（ws/grpc）会把它带进 `@Sendable` 回调里。
+protocol ProxyStream: AnyObject, Sendable {
     func send(_ data: Data, completion: @escaping (Error?) -> Void)
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void)

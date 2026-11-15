@@ -194,6 +194,64 @@ extension StreamRead {
         let reader = ExactlyReader(stream: stream, need: n, completion: completion)
         reader.step()
     }
+
+    /// 从任意 ProxyStream 读到 marker 为止，多读到的字节作为 leftover 返回
+    /// （HTTP 升级响应后可能紧跟首批数据，不能丢）。
+    static func until(stream: ProxyStream, marker: Data, limit: Int,
+                      completion: @escaping @Sendable (Result<(Data, Data), Error>) -> Void) {
+        let reader = UntilReader(stream: stream, marker: marker, limit: limit,
+                                 completion: completion)
+        reader.step()
+    }
+}
+
+/// 读到标记为止的累加器（同 ExactlyReader：类里存可变状态，避免跨 @Sendable 闭包）。
+private final class UntilReader: @unchecked Sendable {
+    private let stream: ProxyStream
+    private let marker: Data
+    private let limit: Int
+    private let completion: (Result<(Data, Data), Error>) -> Void
+    private var buffer = Data()
+    private var finished = false
+
+    init(stream: ProxyStream, marker: Data, limit: Int,
+         completion: @escaping (Result<(Data, Data), Error>) -> Void) {
+        self.stream = stream
+        self.marker = marker
+        self.limit = limit
+        self.completion = completion
+    }
+
+    func step() {
+        guard !finished else { return }
+        if let range = buffer.range(of: marker) {
+            finished = true
+            completion(.success((Data(buffer[..<range.upperBound]),
+                                 Data(buffer[range.upperBound...]))))
+            return
+        }
+        if buffer.count > limit {
+            finished = true
+            completion(.failure(DialerError.transport("响应头过大（\(buffer.count)B）")))
+            return
+        }
+        stream.receive(maximumLength: 16 * 1024) { data, isDone, err in
+            guard !self.finished else { return }
+            if let err {
+                self.finished = true
+                self.completion(.failure(err))
+                return
+            }
+            if let data, !data.isEmpty {
+                self.buffer.append(data)
+                self.step()
+                return
+            }
+            self.finished = true
+            self.completion(.failure(DialerError.transport(
+                isDone ? "握手时连接被关闭" : "读取握手响应失败")))
+        }
+    }
 }
 
 /// 精确读取的累加器（放类里是为了避免跨 @Sendable 闭包捕获可变局部变量）。

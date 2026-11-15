@@ -5,6 +5,8 @@
 //   -mode tlsfake 先发一条伪造的 TLS 1.3 ServerHello 记录，再回显
 //                 （用来触发 xtls-rprx-vision 的 Direct 切换：
 //                  服务端看到"内层 TLS 1.3"后会在下行发 cmd=2 并绕过外层 TLS）
+//   -mode alpnsnoop TLS 1.3 服务端，只打印 ClientHello 里的 ALPN 后断开
+//                 （REALITY 客户端会认证失败，用来核对它按 network 请求的 ALPN）
 package main
 
 import (
@@ -26,7 +28,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "echo", "dest | echo | tlsfake")
+	mode := flag.String("mode", "echo", "dest | echo | tlsfake | alpnsnoop")
 	addr := flag.String("addr", "127.0.0.1:0", "listen address")
 	flag.Parse()
 
@@ -53,6 +55,28 @@ func main() {
 			fmt.Fprintf(w, "dest-ok\n")
 		})}
 		panic(srv.Serve(ln))
+	case "alpnsnoop":
+		cert := selfSigned()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(10 * time.Second))
+				cfg := &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					MinVersion:   tls.VersionTLS13,
+					GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+						fmt.Printf("ALPN %v\n", chi.SupportedProtos)
+						os.Stdout.Sync()
+						return nil, nil
+					},
+				}
+				_ = tls.Server(c, cfg).Handshake()
+			}(c)
+		}
 	case "tlsfake":
 		for {
 			c, err := ln.Accept()

@@ -81,6 +81,13 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// 同一时刻只能有一个在途 receive；eof 表示对端半关闭。
 - (void)receiveMaximumLength:(NSUInteger)length completion:(RTLReadCompletion)completion;
 
+/// 握手完成（或失败）时回调；调用时已经 ready 则立即回调。
+///
+/// ws / grpc 要在开始自己的握手（HTTP Upgrade / HTTP/2 preface）之前先确认
+/// 服务端选中的 ALPN，所以需要一个「握手结束」的同步点。握手前 sendBytes
+/// 虽然也会排队，但它的 completion 要等真正写出，拿不到「还没写任何上层字节」的时机。
+- (void)whenReady:(RTLCompletion)completion;
+
 /// 关闭写侧（flush 后 shutdown(SHUT_WR)），读侧继续。
 - (void)finishSend;
 

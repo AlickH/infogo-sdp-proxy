@@ -618,6 +618,8 @@ public:
     uint64_t txWritten = 0;   // 已写进 socket 的累计字节
     std::deque<SendRequest> sends;
     std::deque<PendingPayload> pendingPayloads;
+    /// 握手完成/失败要通知的一方（ws / grpc 要先看协商出的 ALPN）
+    std::vector<RTLCompletion> readyCompletions;
 
     RTLReadCompletion pendingRead = nil;
     NSUInteger pendingReadMax = 0;
@@ -816,6 +818,11 @@ void RTLSClient::fail(RTLErrorCode code, NSString *message) {
         failureHandler = nil;
         handler(failure);
     }
+    std::vector<RTLCompletion> ready;
+    ready.swap(readyCompletions);
+    for (auto &completion : ready) {
+        if (completion) { completion(failure); }
+    }
     completeSends(failure, false);
     teardown();
 }
@@ -827,6 +834,11 @@ void RTLSClient::cancel() {
     RTLReadCompletion block = pendingRead;
     pendingRead = nil;
     if (block) { block(nil, YES, error); }
+    std::vector<RTLCompletion> ready;
+    ready.swap(readyCompletions);
+    for (auto &completion : ready) {
+        if (completion) { completion(error); }
+    }
     completeSends(error, false);
     teardown();
 }
@@ -1292,6 +1304,13 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     }
     RTLLog(@"handshake complete");
 
+    // ws / grpc 要在这里先确认协商出的 ALPN，再开始自己的握手
+    std::vector<RTLCompletion> ready;
+    ready.swap(readyCompletions);
+    for (auto &completion : ready) {
+        if (completion) { completion(nil); }
+    }
+
     // 握手前排队的数据（VLESS 请求头）现在发出去
     std::deque<PendingPayload> queued;
     queued.swap(pendingPayloads);
@@ -1553,6 +1572,29 @@ void RTLSClient::drainRead() {
         impl->appendPayload(copy, completion);
         if (impl->failed) { return; }
         impl->flush();
+    });
+}
+
+- (void)whenReady:(RTLCompletion)completion {
+    auto impl = _impl;
+    if (!impl) {
+        completion(RTLError(RTLErrorCanceled, @"连接已释放"));
+        return;
+    }
+    dispatch_async(impl->queue, ^{
+        if (impl->failed) {
+            completion(impl->failure ?: RTLError(RTLErrorConnectionClosed, @"连接已关闭"));
+            return;
+        }
+        if (impl->shuttingDown) {
+            completion(RTLError(RTLErrorCanceled, @"连接已取消"));
+            return;
+        }
+        if (impl->ready) {
+            completion(nil);
+            return;
+        }
+        impl->readyCompletions.push_back(completion);
     });
 }
 

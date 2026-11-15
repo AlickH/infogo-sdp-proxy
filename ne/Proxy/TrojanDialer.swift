@@ -150,7 +150,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                TransportLayer.wrap(conn: conn, config: self.config, maps: self.maps,
+                TransportLayer.wrap(conn: NWConnectionStream(conn),
+                                    config: self.config, maps: self.maps,
                                     server: self.server, sni: tlsOptions.serverName,
                                     scheme: "https", queue: queue) { wrapped in
                     switch wrapped {

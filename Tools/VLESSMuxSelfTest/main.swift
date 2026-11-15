@@ -11,6 +11,10 @@ setvbuf(stdout, nil, _IONBF, 0)
 ///                             <udpTargetPort> [dedicated]
 ///   vless-mux-selftest plain  <port> <uuid> <targetHost> <targetPort>
 ///                             <network> <bytes> [wsPath|grpcService]
+///   vless-mux-selftest reject <port> <uuid> <targetHost> <targetPort>
+///                             <network> <wsPath|grpcService|-> <flow|-> <alpn|->
+///                             <expected message>
+///   vless-mux-selftest supports <network> <flow|-> <yes|no>
 ///
 /// REALITY 节点由环境变量描述（与服务端一致）：
 ///   VLESS_SELFTEST_REALITY_PUBKEY / VLESS_SELFTEST_REALITY_SHORTID / VLESS_SELFTEST_SNI
@@ -19,6 +23,9 @@ setvbuf(stdout, nil, _IONBF, 0)
 /// xudp：先挂一条 TCP 流证明共享，再走 32/1200/8192B 的 XUDP 回显；
 ///       dedicated 表示只开 xudp、不开 mux（每条 UDP 关联独占一条 mux 连接）。
 /// plain：非 mux 回归（network = tcp / ws / grpc），单流 <bytes> 回显。
+/// reject：负向，connect 必须以包含 <expected message> 的错误失败（组合非法、
+///        ALPN 与 network 不符等）。
+/// supports：`VLESSDialer.supports` 的判定（决定节点是否走原生实现而非回退 Go）。
 
 private final class Box<T>: @unchecked Sendable {
     var value: T?
@@ -136,7 +143,8 @@ private func receiveUDP(_ transport: UDPFlowTransport, label: String) -> Data? {
     return box.value
 }
 
-private func makeDialer(port: String, uuid: String, extra: [String: String]) -> VLESSDialer {
+private func makeConfig(port: String, uuid: String,
+                        extra: [String: String]) -> ([String: String], [String: [String: String]]) {
     var config = ["server": "127.0.0.1", "port": port, "uuid": uuid, "network": "tcp"]
     config.merge(extra) { _, new in new }
     var maps: [String: [String: String]] = [:]
@@ -150,6 +158,11 @@ private func makeDialer(port: String, uuid: String, extra: [String: String]) -> 
             config["sni"] = sni
         }
     }
+    return (config, maps)
+}
+
+private func makeDialer(port: String, uuid: String, extra: [String: String]) -> VLESSDialer {
+    let (config, maps) = makeConfig(port: port, uuid: uuid, extra: extra)
     return VLESSDialer(name: "vless-mux-selftest", config: config, maps: maps)
 }
 
@@ -326,6 +339,11 @@ private func runPlain(port: String, uuid: String, host: String, targetPort: UInt
             extra["grpc-service-name"] = parameter
         }
     }
+    // REALITY 节点在配置里总是 tls: true 与 reality-opts 一起出现
+    if let key = ProcessInfo.processInfo.environment["VLESS_SELFTEST_REALITY_PUBKEY"],
+       !key.isEmpty {
+        extra["tls"] = "true"
+    }
     let dialer = makeDialer(port: port, uuid: uuid, extra: extra)
     let queue = DispatchQueue(label: "vless.plain.selftest")
     let stream = connect(dialer, host: host, port: targetPort, queue: queue)
@@ -337,6 +355,66 @@ private func runPlain(port: String, uuid: String, host: String, targetPort: UInt
     guard reply == data else { fail("plain \(network) 回显不一致") }
     guard dialer.muxStats == nil else { fail("非 mux 节点不应创建 mux 会话池") }
     print("PASS 非 mux VLESS \(network) \(bytes)B 回显一致")
+}
+
+// MARK: - reject（负向）
+
+/// connect 必须以指定错误失败。用于「vision + ws/grpc」「ALPN 与 network 不符」
+/// 这类不该静默连上的组合。
+private func runReject(port: String, uuid: String, host: String, targetPort: UInt16,
+                       network: String, parameter: String, flow: String,
+                       alpn: String, expected: String) {
+    var extra: [String: String] = [:]
+    if network != "tcp" { extra["network"] = network }
+    if !parameter.isEmpty {
+        if network == "ws" {
+            extra["ws-path"] = parameter
+        } else if network == "grpc" {
+            extra["grpc-service-name"] = parameter
+        }
+    }
+    if !flow.isEmpty { extra["flow"] = flow }
+    if !alpn.isEmpty { extra["alpn"] = alpn }
+    let dialer = makeDialer(port: port, uuid: uuid, extra: extra)
+    let queue = DispatchQueue(label: "vless.reject.selftest")
+    let sem = DispatchSemaphore(value: 0)
+    let streamBox = Box<ProxyStream>()
+    let errorBox = Box<Error>()
+    dialer.connect(host: host, port: targetPort, queue: queue) { result in
+        switch result {
+        case .success(let stream): streamBox.value = stream
+        case .failure(let error): errorBox.value = error
+        }
+        sem.signal()
+    }
+    guard sem.wait(timeout: .now() + 20) == .success else {
+        fail("reject \(network): connect 超时")
+    }
+    if let stream = streamBox.value {
+        stream.cancel()
+        fail("reject \(network)：期望失败但连上了")
+    }
+    guard let error = errorBox.value else { fail("reject \(network)：既没流也没错误") }
+    guard error.localizedDescription.contains(expected) else {
+        fail("reject \(network)：错误信息不含「\(expected)」：\(error.localizedDescription)")
+    }
+    print("PASS 拒绝 \(network)\(parameter.isEmpty ? "" : " \(parameter)")：\(error.localizedDescription)")
+}
+
+// MARK: - supports
+
+/// 节点是否会被原生实现接管（false 就回退 Go）。REALITY 由环境变量决定。
+private func runSupports(network: String, flow: String, expected: Bool) {
+    let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+    var extra = ["network": network]
+    if !flow.isEmpty { extra["flow"] = flow }
+    let (config, maps) = makeConfig(port: "1", uuid: uuid, extra: extra)
+    let actual = VLESSDialer.supports(config: config, maps: maps)
+    guard actual == expected else {
+        fail("supports(network=\(network) flow=\(flow.isEmpty ? "-" : flow))"
+             + "=\(actual)，期望 \(expected)")
+    }
+    print("PASS supports(network=\(network) flow=\(flow.isEmpty ? "-" : flow)) = \(actual)")
 }
 
 // MARK: - 入口
@@ -377,6 +455,19 @@ case "plain":
     runPlain(port: args[2], uuid: args[3], host: args[4], targetPort: targetPort,
              network: args[6], bytes: bytes,
              parameter: args.count >= 9 ? args[8] : nil)
+case "supports":
+    guard args.count == 5 else { fail("supports 参数不足") }
+    runSupports(network: args[2], flow: args[3] == "-" ? "" : args[3],
+                expected: args[4] == "yes")
+case "reject":
+    guard args.count == 11,
+          let targetPort = UInt16(args[5]) else {
+        fail("reject 参数不足")
+    }
+    func dash(_ value: String) -> String { value == "-" ? "" : value }
+    runReject(port: args[2], uuid: args[3], host: args[4], targetPort: targetPort,
+              network: args[6], parameter: dash(args[7]), flow: dash(args[8]),
+              alpn: dash(args[9]), expected: args[10])
 default:
     fail("未知模式 \(args[1])")
 }

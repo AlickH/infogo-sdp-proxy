@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Network
 
 /// WebSocket 传输层（RFC 6455），给 trojan / vless / vmess 的 `network: ws` 用。
 ///
@@ -10,8 +9,11 @@ import Network
 enum WebSocket {
     static let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-    /// 在已建立的 TCP/TLS 连接上做 Upgrade，成功后返回字节流。
-    static func open(conn: NWConnection, path: String, host: String,
+    /// 在已就绪的字节流上做 Upgrade，成功后返回字节流。
+    ///
+    /// `conn` 是下层传输：系统 TLS 时是 NWConnectionStream，REALITY 时是
+    /// RealityTLSProxyStream——两者都满足 ProxyStream，所以 ws 不关心 TLS 是谁实现的。
+    static func open(conn: ProxyStream, path: String, host: String,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         let keyBytes = SSRandom.bytes(16)
@@ -24,17 +26,17 @@ enum WebSocket {
         request += "Sec-WebSocket-Version: 13\r\n"
         request += "User-Agent: SDP\r\n\r\n"
 
-        ProxyTransport.send(conn, Data(request.utf8)) { err in
+        conn.send(Data(request.utf8)) { err in
             if let err { completion(.failure(err)); return }
-            ProxyTransport.readUntil(conn, marker: Data("\r\n\r\n".utf8),
-                                     limit: 32 * 1024) { result in
+            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { result in
                 switch result {
                 case .failure(let e):
                     completion(.failure(e))
                 case .success(let (head, leftover)):
                     do {
                         try validateHandshake(head: head, key: key)
-                                        let stream = WebSocketStream(conn: conn, prefix: leftover, queue: queue)
+                        let stream = WebSocketStream(inner: conn, prefix: leftover, queue: queue)
                         completion(.success(stream))
                     } catch {
                         completion(.failure(error))
@@ -75,7 +77,7 @@ enum WebSocket {
 
 /// 一条 WebSocket 连接上的字节流。
 final class WebSocketStream: ProxyStream, @unchecked Sendable {
-    private let conn: NWConnection
+    private let inner: ProxyStream
     private let queue: DispatchQueue
 
     /// 未解析的帧字节（握手后可能已经有第一批）
@@ -95,20 +97,11 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, prefix: Data, queue: DispatchQueue) {
-        self.conn = conn
+    init(inner: ProxyStream, prefix: Data, queue: DispatchQueue) {
+        self.inner = inner
         self.queue = queue
         self.raw = prefix
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed(let e):
-                self?.onFailure?(DialerError.transport("\(e)"))
-            case .cancelled:
-                self?.onFailure?(DialerError.transport("连接被取消"))
-            default:
-                break
-            }
-        }
+        inner.onFailure = { [weak self] error in self?.fail(error) }
     }
 
     // MARK: - ProxyStream
@@ -124,9 +117,9 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
             out.append(Self.frame(rest.prefix(n)))
             rest.removeFirst(n)
         }
-        conn.send(content: out, completion: .contentProcessed { err in
+        inner.send(out) { err in
             completion(err.map { DialerError.transport("websocket 发送失败：\($0)") })
-        })
+        }
     }
 
     func receive(maximumLength: Int,
@@ -151,16 +144,14 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     func finishSend() {
         guard !closed else { return }
-        // 先发 close 帧，再 FIN
-        conn.send(content: Self.frame(Data(), opcode: 0x8),
-                  completion: .contentProcessed { _ in })
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        // 先发 close 帧，再 FIN（ProxyStream 的发送保序）
+        inner.send(Self.frame(Data(), opcode: 0x8)) { _ in }
+        inner.finishSend()
     }
 
     func cancel() {
         closed = true
-        conn.cancel()
+        inner.cancel()
     }
 
     // MARK: - 收帧
@@ -234,17 +225,10 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     }
 
     private func readMore() {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: Self.readChunk) {
-            [weak self] data, _, isDone, err in
+        inner.receive(maximumLength: Self.readChunk) { [weak self] data, isDone, err in
             guard let self else { return }
             if let err {
-                if isPeerClosed(err) {
-                    self.eof = true
-                    self.reading = false
-                    self.deliver()
-                } else {
-                    self.fail(DialerError.transport("\(err)"))
-                }
+                self.fail(DialerError.transport("\(err)"))
                 return
             }
             if let data, !data.isEmpty {
@@ -322,8 +306,7 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     private func sendControl(opcode: UInt8, payload: Data) {
         guard !closed, !eof else { return }
-        conn.send(content: Self.frame(payload, opcode: opcode),
-                  completion: .contentProcessed { _ in })
+        inner.send(Self.frame(payload, opcode: opcode)) { _ in }
     }
 }
 

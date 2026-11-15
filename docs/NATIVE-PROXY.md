@@ -19,9 +19,9 @@
 | AnyTLS（多路复用 + 空闲会话复用 + 默认填充规则） | `ne/Proxy/AnyTLSDialer.swift`、`AnyTLSPadding.swift` | 与 sing-box 互通，24.0 MB/s；复用后拨号 0.1ms |
 | Shadowsocks（经典 AEAD：aes-128/192/256-gcm、chacha20-ietf-poly1305） | `ne/Proxy/ShadowsocksDialer.swift` | 与 sing-box 互通，23.3 MB/s |
 | Shadowsocks 2022（aes-128/256-gcm、chacha20-poly1305；单用户 + EIH 多用户） | `Shadowsocks2022.swift` + `Blake3.swift` | 与 sing-box 互通，24.8 MB/s |
-| VLESS（TCP / TLS / **REALITY** / **vision**） | `ne/Proxy/VLESSDialer.swift`、`VLESSProtocol.swift`、`RealityTLS.mm`、`RealityVision.swift` | 与 xray-core 互通；REALITY+vision 1MB 回显 70–104 MB/s |
-| WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s |
-| gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s |
+| VLESS（TCP / TLS / ws / grpc / **REALITY** / **vision**） | `ne/Proxy/VLESSDialer.swift`、`VLESSProtocol.swift`、`RealityTLS.mm`、`RealityVision.swift` | 与 xray-core / sing-box 互通；REALITY+vision 1MB 回显 70–104 MB/s；REALITY 的 ws / grpc 64KB 回显 |
+| WebSocket 传输层（trojan / vless / vmess 的 `network: ws`） | `ne/Proxy/WebSocket.swift` | 与 sing-box 互通，vless wss 27.2 MB/s；叠在 REALITY 自写 TLS 上通过 |
+| gRPC 传输层（`network: grpc`，HTTP/2 + protobuf Hunk） | `ne/Proxy/GRPCTransport.swift`、`TransportLayer.swift` | 与 sing-box 互通，vless gRPC 18.9 MB/s；叠在 REALITY 自写 TLS 上通过 |
 | TUIC v5（QUIC TCP，连接复用） | `ne/Proxy/TUICDialer.swift` | 与 sing-box 互通，200MB 8.5 MB/s（sing-box 客户端同路径 7.9） |
 | ZeroTier（MPL Go 引擎 + iplink） | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | Go 桥 ad-hoc 网络拿到地址、Stop 解除读阻塞；NE/App 构建通过；真实网络端到端待验证 |
 | Sudoku（TCP；ascii/entropy/方向表/自定义表；pure + packed 下行） | `ne/Proxy/SDPDialer.swift` | 与 mihomo v1.19.34 服务端 8 组配置互操作，1MB 回显；App 构建通过 |
@@ -128,7 +128,7 @@
 | 4 | tuic | 原生 Swift + `NetworkConnection<QUIC>` | ✅ TCP 原生（UDP / 独立 SNI 走 Go） |
 | 5 | hysteria2 / hysteria v1 | **原生 ObjC++**（`ne/Proxy/HysteriaQUICC.mm`：ngtcp2 + nghttp3 + BoringSSL） | ✅ hysteria2：HTTP/3 认证 + TCP + UDP + Salamander/Gecko + 端口跳跃；✅ v1：认证 + TCP + UDP + XPlus/wechat 混淆 + 端口跳跃（faketcp 在官方 macOS 构建不存在，配置明确报错；Brutal 发送端没有，上行用 BBR v2） |
 | 5b | ssh | **BSD 的 libssh2 1.11.1**（`ne/Proxy/SSHClient.mm`，静态编译进 Vendor） | ✅ 私钥认证（含 passphrase）、direct-tcpip、host-key pin；密码认证代码已接，本机非 root sshd 无法验证 |
-| 6 | vless + REALITY / REALITY + `xtls-rprx-vision` | **原生**：自写 TLS 1.3（`ne/Proxy/RealityTLS.mm`，BoringSSL 只做密码学原语）+ vision 封帧（`RealityVision.swift`） | ✅ 本机 xray REALITY 服务端 E2E（含逐字节 AuthKey 向量、vision Direct 双向切换）；UDP 不支持（明确报错） |
+| 6 | vless + REALITY / REALITY + `xtls-rprx-vision` / REALITY + ws、grpc | **原生**：自写 TLS 1.3（`ne/Proxy/RealityTLS.mm`，BoringSSL 只做密码学原语）+ vision 封帧（`RealityVision.swift`）+ 复用 ws/grpc 传输层 | ✅ 本机 xray REALITY 服务端 E2E（含逐字节 AuthKey 向量、vision Direct 双向切换）；REALITY+grpc 过 xray、REALITY+ws 过 sing-box；UDP 不支持（明确报错） |
 | 7 | snell、mieru、masque | 按公开规范独立实现（上游 GPLv3，代码不可拷贝） | mieru ✅ TCP；masque ✅ L4 CONNECT / CONNECT-UDP / CONNECT-IP L3（HTTP/3 与 HTTP/2 两种传输；真实 WARP 端点待验证） |
 | 8 | wireguard、tailscale | Go（现状，无替代） | 保持 |
 | 9 | ssr / sudoku / shadowquic / openvpn | 按公开规范独立实现（上游 GPLv3/GPLv2，代码不可拷贝） | SSR 部分原生；sudoku ✅ TCP；shadowquic 需 QUIC+JLS；openvpn 是 L3 隧道不是代理 |
@@ -642,10 +642,26 @@ EIH 只对 AES 方式成立；`2022-blake3-chacha20-poly1305` 的多用户配置
   3. vision **Direct 双向切换**（伪造内层 TLS 1.3 ServerHello 触发）1MB 回显
      PASS，且日志确认上行发出 / 下行收到 `cmd=2`；
   4. REALITY + VLESS（无 flow）1MB 回显 PASS。
+  5. REALITY + **grpc** 64KB 回显 PASS（`scripts/run-vless-mux-selftest.sh`，
+     服务端是本机 xray 的 `network: grpc` + `security: reality` inbound）。
+  6. REALITY + **ws** 64KB 回显 PASS（`scripts/run-reality-ws-selftest.sh`，
+     服务端 sing-box 1.14.4；xray 26.3.27 的 REALITY 只支持 RAW/XHTTP/gRPC，
+     `network: ws` + reality 的 inbound 会拒绝启动，所以 ws 只能换服务端验证）。
+- REALITY 的 ws / grpc：ws / grpc 本身只是叠在字节流上的封装
+  （`WebSocket.swift` / `GRPCTransport.swift` 现在按 `ProxyStream` 工作），
+  区别只在字节流是 `NWConnectionStream`（系统 TLS）还是
+  `RealityTLSProxyStream`（REALITY 自写 TLS），所以 REALITY 与非 REALITY
+  复用同一份传输代码。ALPN 按 network 选：ws 请求 `http/1.1`、grpc 请求 `h2`，
+  裸 tcp 沿用配置或 `h2,http/1.1`。**服务端不回 ALPN 也照常继续**——xray 的
+  REALITY `NextProtos` 是 nil、sing-box 也不选（两边实测 `EncryptedExtensions`
+  的 alpn 都为空），服务端按自己的 network 处理字节流；只有服务端回了与
+  network 不符的协议时才明确报错。配置里 `alpn` 与 network 冲突（ws + 只有
+  h2）在握手前就报配置错误。
 - 边界：REALITY + vision **没有 UDP**（vision 不支持 UDP）；`flow:
   xtls-rprx-vision` 且没开 `xudp` 时 `udpTransport` 返回 nil，引擎会明确
-  打日志丢弃。REALITY 的 ws/grpc 变体不在原生范围，`VLESSDialer.supports`
-  返回 false。
+  打日志丢弃。**vision 只对裸 tcp 有意义**（xray 的 XTLS 只认直接接在
+  TLS/REALITY 后面的连接），`ws/grpc + flow=xtls-rprx-vision` 在 `connect`
+  里明确报配置错误，不会被当成 vision 静默连。
 - 修过的坑：ClientHello 里两个 GREASE **扩展**必须是不同值——xray/xtls-reality
   会拒绝重复扩展（`decode_error`），同一个值时有 1/16 的连接握手失败（实测
   稳定复现后才定位到）。
