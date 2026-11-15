@@ -23,7 +23,7 @@ cat > "$WORK/server.json" <<JSON
   "inbounds": [{
     "type": "tuic", "tag": "tuic-in", "listen": "127.0.0.1", "listen_port": 14520,
     "users": [{"uuid": "$UUID", "password": "testpass"}],
-    "tls": {"enabled": true, "certificate_path": "$WORK/tls.crt", "key_path": "$WORK/tls.key"}
+    "tls": {"enabled": true, "certificate_path": "$WORK/tls.crt", "key_path": "$WORK/tls.key", "alpn": ["h3"]}
   }],
   "outbounds": [{"type": "direct", "tag": "direct"}]
 }
@@ -42,12 +42,31 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 mkdir -p build
-./scripts/build-shadowquic-obj.sh
+# 只编译 TUIC 依赖的文件：Dialer.swift 的注册表会把全部拨号器拉进编译，
+# 那些文件又依赖 App 侧类型（RuleStore/Tunnel），自检不需要它们。
+cat > build/ProbeStub.swift <<'EOF'
+import Foundation
+protocol ProxyDialer: AnyObject {
+    static var types: [String] { get }
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool
+    init(name: String, config: [String: String], maps: [String: [String: String]])
+    func connect(host: String, port: UInt16, queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport?
+}
+extension ProxyDialer {
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool { true }
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? { nil }
+}
+EOF
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/*.swift ne/Merged/UDPFlow.swift macapp/Core/NativeProxyTypes.swift Tools/TUICUDPSelfTest.swift build/ShadowQUICC.o \
-    -import-objc-header ne/bridge.h \
-    -framework NetworkExtension -framework Network \
-    -F "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" -framework SDPTransport -lc++ \
-    -Xlinker -rpath -Xlinker "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" \
+    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    build/ProbeStub.swift ne/Proxy/TUICDialer.swift \
+    Tools/TUICUDPSelfTest.swift \
+    -framework Network -framework Security \
     -o build/tuic-udp-selftest
 TUIC_TEST_UUID="$UUID" ./build/tuic-udp-selftest

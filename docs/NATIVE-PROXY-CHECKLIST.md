@@ -26,7 +26,7 @@
 
 ## 低难度（1–2 天/项）
 
-- [ ] tuic：UDP associate
+- [x] tuic：UDP associate — 验证：sing-box 1.13.0 TUIC 服务端（alpn h3）+ 本机 UDP echo 回显 PASS（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）；提交 8c3f637
 - [ ] tuic：独立 SNI
 - [ ] trojan：h2 / quic 等 `network` 变体
 - [ ] ss/ss2022：ChaCha 多用户
