@@ -199,6 +199,9 @@ final class VLESSMuxSession: @unchecked Sendable {
 
     deinit {
         idleTimer?.cancel()
+        // 池子/dialer 被释放时不能再留着这条上游连接（例如引擎停止后
+        // DialerRegistry.removeAll()）。fail 已经 cancel 过时会话，这里幂等。
+        inner.cancel()
     }
 
     func hasCapacity(_ count: Int = 1) -> Bool {
