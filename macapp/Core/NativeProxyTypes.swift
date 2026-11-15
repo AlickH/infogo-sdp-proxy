@@ -54,6 +54,8 @@ enum NativeProxyTypes {
               hint: "填 networkID（16 位十六进制）；可选 identity"),
         .init(type: "easytier", title: "EasyTier",
               hint: "填 networkName / networkSecret；可选 peers"),
+        .init(type: "sudoku", title: "Sudoku",
+              hint: "填 server / port / key；可选 aead-method / padding"),
     ]
 
     /// 走 Go 桥原生实现、没有 Swift `ProxyDialer` 的类型。
