@@ -27,7 +27,7 @@
 ## 低难度（1–2 天/项）
 
 - [x] tuic：UDP associate — 验证：sing-box 1.13.0 TUIC 服务端（alpn h3）+ 本机 UDP echo 回显 PASS（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）；实现 8c3f637，自检/文档 7c3d6ad
-- [x] tuic：独立 SNI — 验证：TUIC 的 QUIC 层切到 SwiftQUIC（BoringSSL TLS），SNI 由 `Configuration.serverName` → `SSL_set_tlsext_host_name` 设置，与 `server` 解耦；本机 sing-box 1.13.0 TUIC inbound 下 `server=127.0.0.1` + `sni=localhost` 的 TCP 64B/64KB/1MB 与 UDP 回显全部通过，旧 Network.framework 路径（`quic-stack=network`）同一节点仍可回归（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）。另外 SwiftQUIC 自检（aioquic echo 服务端，host=127.0.0.1 + serverName=localhost）在服务端日志观测到 `SNI localhost`，线上证明 ClientHello 带上了配置的 SNI。提交 0a9e046 / 2f88dd7
+- [x] tuic：独立 SNI — 验证：TUIC 的 QUIC 层切到 SwiftQUIC（BoringSSL TLS），SNI 由 `Configuration.serverName` → `SSL_set_tlsext_host_name` 设置，与 `server` 解耦；本机 sing-box 1.14.4 TUIC inbound 下 `server=127.0.0.1` + `sni=localhost` 的 TCP 64B/64KB/1MB 与 UDP 回显全部通过，旧 Network.framework 路径（`quic-stack=network`）同一节点仍可回归（`scripts/run-tuic-udp-selftest.sh`，2026-11-15）。另外 SwiftQUIC 自检（aioquic echo 服务端，host=127.0.0.1 + serverName=localhost）在服务端日志观测到 `SNI localhost`，线上证明 ClientHello 带上了配置的 SNI。提交 0a9e046 / 2f88dd7
 - [x] trojan：h2 / quic 等 `network` 变体 — 验证：sing-box 1.13.0 trojan inbound（transport=http / quic）+ 本机 TCP echo，tcp/ws/grpc/h2/quic 五种 network 均 64KB 回显一致（`scripts/run-trojan-transport-selftest.sh`，2026-11-15）；提交 dd0e348
 - [x] ss/ss2022：ChaCha 多用户 — 验证：按 SIP022/023 自写参考服务端（身份头 AES-256-ECB + ChaCha20-Poly1305 会话），chacha/aes-128/aes-256 三种方式各带 2 层身份头、96KB 回显一致（`scripts/run-ss2022-multiuser-selftest.sh`，2026-11-15）；提交 ea92234
 - [x] snell：UDP-over-TCP（CommandUDP） — 验证：open-snell（v3）与 opensnell（v4/v5）真实服务端 + 本机 UDP echo，32/1200/8192B 回显一致（`scripts/run-snell-udp-selftest.sh`，2026-11-15）；提交 b03ad6f

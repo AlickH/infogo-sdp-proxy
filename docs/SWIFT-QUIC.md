@@ -302,7 +302,7 @@ connection.rotateConnectionID()                            // 主动换一个对
   assoc/pkt/frag 头与旧实现逐字节一致；
 - 10 秒心跳 datagram、断线后同一节点重连一次、连接复用逻辑与旧实现一致。
 
-验证：本机 sing-box 1.13.0 TUIC inbound（TCP + UDP echo，自签证书），
+验证：本机 sing-box 1.14.4 TUIC inbound（TCP + UDP echo，自签证书），
 `scripts/run-tuic-udp-selftest.sh` 对两种栈各跑 TCP 64B/64KB/1MB 与 UDP：
 
 | 栈 | 64B | 64KB | 1MB | UDP |
