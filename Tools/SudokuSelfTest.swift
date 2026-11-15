@@ -49,23 +49,28 @@ struct SudokuSelfTest {
             "table-type": tableType,
             "enable-pure-downlink": pureDownlink ? "true" : "false",
         ]
+        let useMux = env["SUDOKU_MUX"] == "1"
         var maps: [String: [String: String]] = [:]
-        if mode == "legacy" {
+        if mode == "none" {
+            fields["http-mask"] = "false"
+            if useMux { fields["multiplex"] = "on" }
+        } else if mode == "legacy" {
             fields["http-mask"] = "true"
             fields["http-mask-mode"] = "legacy"
         } else {
             maps["httpmask"] = ["mode": mode]
             if !pathRoot.isEmpty { maps["httpmask"]?["path-root"] = pathRoot }
+            if useMux { maps["httpmask"]?["multiplex"] = "on" }
         }
 
         guard SudokuDialer.supports(config: fields, maps: maps) else {
             print("FAIL sudoku supports() 拒绝了 mode=\(mode) 配置")
             exit(1)
         }
-        _ = SudokuDialer(name: "sudoku-selftest", config: fields, maps: maps)
+        let dialer = SudokuDialer(name: "sudoku-selftest", config: fields, maps: maps)
 
         var maskConfig = SudokuHTTPMaskConfig(config: fields, maps: maps)
-        if mode == "legacy" {
+        if mode == "legacy" || mode == "none" {
             maskConfig.mode = .legacy
         }
         let cfg = SudokuClientConfig(
@@ -73,6 +78,11 @@ struct SudokuSelfTest {
             aeadMethod: aead, tableType: tableType, customTable: "",
             paddingMin: 2, paddingMax: 7, pureDownlink: pureDownlink,
             mask: maskConfig)
+
+        if useMux {
+            runMultiplex(dialer: dialer, targetPort: targetPort, mode: mode)
+            exit(0)
+        }
 
         let session: SudokuSession
         do {
@@ -107,4 +117,125 @@ struct SudokuSelfTest {
               + "64/1200/8192/65536B 回显一致")
         exit(0)
     }
+}
+
+
+// MARK: - multiplex=on
+
+private final class Box<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) { self.value = value }
+
+    var get: T {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: T) {
+        lock.lock(); value = newValue; lock.unlock()
+    }
+}
+
+private func dialStream(_ dialer: SudokuDialer, port: UInt16) -> ProxyStream? {
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<Result<ProxyStream, Error>?>(nil)
+    dialer.connect(host: "127.0.0.1", port: port, queue: .global()) { result in
+        box.set(result)
+        sem.signal()
+    }
+    guard sem.wait(timeout: .now() + 20) == .success else {
+        print("FAIL mux 建流超时")
+        return nil
+    }
+    switch box.get {
+    case .success(let stream)?:
+        return stream
+    case .failure(let error)?:
+        print("FAIL mux 建流失败: \(error)")
+        return nil
+    case nil:
+        print("FAIL mux 建流无回调")
+        return nil
+    }
+}
+
+private func sendAll(_ stream: ProxyStream, _ data: Data) -> Bool {
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<Error?>(nil)
+    stream.send(data) { error in
+        box.set(error)
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 20) == .timedOut {
+        print("FAIL mux 发送超时")
+        return false
+    }
+    if let error = box.get {
+        print("FAIL mux 发送失败: \(error)")
+        return false
+    }
+    return true
+}
+
+private func receiveExactly(_ stream: ProxyStream, _ count: Int) -> Data? {
+    var out = Data()
+    while out.count < count {
+        let sem = DispatchSemaphore(value: 0)
+        let box = Box<(Data?, Bool, Error?)>((nil, false, nil))
+        stream.receive(maximumLength: count - out.count) { data, done, error in
+            box.set((data, done, error))
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 30) == .timedOut {
+            print("FAIL mux 接收超时（已收 \(out.count)/\(count)B）")
+            return nil
+        }
+        let (data, done, error) = box.get
+        if let error {
+            print("FAIL mux 接收失败: \(error)")
+            return nil
+        }
+        if let data { out.append(data) }
+        if done {
+            print("FAIL mux 对端提前关闭（已收 \(out.count)/\(count)B）")
+            return nil
+        }
+    }
+    return out
+}
+
+private func pattern(_ size: Int, _ seed: UInt8) -> Data {
+    var out = Data()
+    var value = seed
+    for _ in 0..<size {
+        out.append(value)
+        value = value &* 31 &+ 7
+    }
+    return out
+}
+
+private func runMultiplex(dialer: SudokuDialer, targetPort: UInt16, mode: String) {
+    guard let a = dialStream(dialer, port: targetPort),
+          let b = dialStream(dialer, port: targetPort) else {
+        exit(1)
+    }
+    // 两条流交错发送：A 发完不等回显就发 B；若服务端把逻辑流混在一起就会错位。
+    let payloadA = pattern(200_000, 0x11)
+    let payloadB = pattern(7_000, 0x77)
+    guard sendAll(a, payloadA) else { exit(1) }
+    guard sendAll(b, payloadB) else { exit(1) }
+    guard let replyA = receiveExactly(a, payloadA.count), replyA == payloadA else {
+        print("FAIL mux 流 A 回显不一致")
+        exit(1)
+    }
+    guard let replyB = receiveExactly(b, payloadB.count), replyB == payloadB else {
+        print("FAIL mux 流 B 回显不一致")
+        exit(1)
+    }
+    a.cancel()
+    b.cancel()
+    print("PASS sudoku multiplex mode=\(mode) 200000B/7000B 双逻辑流交错回显一致")
+    exit(0)
 }

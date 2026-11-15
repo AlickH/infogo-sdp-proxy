@@ -867,7 +867,9 @@ struct SudokuHTTPMaskConfig {
         var root = value("path-root", "http-mask-path-root") ?? ""
         root = root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         pathRoot = root.isEmpty ? "" : "/" + root
-        multiplex = (value("multiplex", "http-mask-multiplex") ?? "off").lowercased()
+        // 兼容旧字段：http-mask-multiplex 设置时优先于 multiplex（与 mihomo 一致）。
+        let legacy = (config["http-mask-multiplex"] ?? "").trimmingCharacters(in: .whitespaces)
+        multiplex = (legacy.isEmpty ? (value("multiplex", "multiplex") ?? "off") : legacy).lowercased()
     }
 
     /// 服务端只接受单个 [A-Za-z0-9_-] 路径段。

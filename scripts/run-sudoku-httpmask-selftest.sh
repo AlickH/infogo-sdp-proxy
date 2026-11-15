@@ -30,7 +30,7 @@ echo "==> 编译 Sudoku 探针"
 swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
-    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift \
+    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
     Tools/SudokuSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"
@@ -69,9 +69,20 @@ for _ in $(seq 1 100); do grep -q ready "$D/tcp_echo.log" 2>/dev/null && break; 
 
 run_mode() {
     local label="$1" mode="$2" pathroot="$3" pure="$4"
-    local port="$5" config="$D/$label.yaml" log="$D/$label.log"
+    local port="$5" mux="${6:-0}"
+    local config="$D/$label.yaml" log="$D/$label.log"
+    local mask_block
+    if [ "$mode" = "none" ]; then
+        mask_block="    httpmask:
+      disable: true"
+    else
+        mask_block="    httpmask:
+      mode: $mode"
+        [ -n "$pathroot" ] && mask_block="$mask_block
+      path-root: \"$pathroot\""
+    fi
     cat > "$config" <<EOF
-log-level: info
+log-level: debug
 mode: rule
 listeners:
   - name: sudoku-in
@@ -84,9 +95,7 @@ listeners:
     padding-max: 7
     table-type: prefer_entropy
     enable-pure-downlink: $([ "$pure" = "1" ] && echo true || echo false)
-    httpmask:
-      mode: $mode
-$([ -n "$pathroot" ] && echo "      path-root: \"$pathroot\"")
+$mask_block
 rules:
   - MATCH,DIRECT
 EOF
@@ -102,7 +111,20 @@ EOF
     echo "==> sudoku ${label}（mode=$mode path-root=${pathroot:-none} pure=$pure port=${port}）"
     SUDOKU_PORT="$port" SUDOKU_TARGET_PORT="$ECHO_PORT" SUDOKU_KEY="$KEY" \
     SUDOKU_MODE="$mode" SUDOKU_PATH_ROOT="$pathroot" SUDOKU_PURE="$pure" \
+    SUDOKU_MUX="$mux" \
         "$D/probe"
+    # HTTP 隧道模式下每次上传/拉取都是独立 HTTP 请求，无法用 TCP 连接数判断
+    # 复用；裸 TCP 模式下两条逻辑流必须只占 1 条连接。
+    if [ "$mux" = "1" ] && [ "$mode" = "none" ]; then
+        local accepted
+        accepted=$(grep -c "\[Sudoku\] accepted" "$log" 2>/dev/null || true)
+        if [ "$accepted" != "1" ]; then
+            echo "FAIL multiplex 应只建立 1 条 TCP 连接，实际 $accepted" >&2
+            tail -40 "$log" >&2
+            exit 1
+        fi
+        echo "PASS multiplex 两条逻辑流共用 1 条 Sudoku 连接"
+    fi
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
@@ -114,6 +136,8 @@ run_mode "poll" "poll" "" 0 "$(free_tcp_port)"
 run_mode "ws" "ws" "" 0 "$(free_tcp_port)"
 run_mode "stream-pathroot" "stream" "aabbcc" 0 "$(free_tcp_port)"
 run_mode "stream-pure" "stream" "" 1 "$(free_tcp_port)"
+run_mode "multiplex" "stream" "" 0 "$(free_tcp_port)" 1
+run_mode "multiplex-raw" "none" "" 0 "$(free_tcp_port)" 1
 
 # mihomo 的 sudoku inbound 不终止 TLS（TLS 一般由 CDN/反代提供），所以 HTTPS/WSS
 # 只能验证传输层：用同一份 ByteTCP 对真实 CA 证书的站点做一次 TLS + HTTP 探测。

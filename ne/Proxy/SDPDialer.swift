@@ -1491,6 +1491,7 @@ enum SudokuKIPWire {
     static let clientHello: UInt8 = 0x01
     static let serverHello: UInt8 = 0x02
     static let openTCP: UInt8 = 0x10
+    static let startMux: UInt8 = 0x11
     static let featAll: UInt32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)
 
     static func frame(type: UInt8, payload: Data) -> Data {
@@ -1561,6 +1562,24 @@ struct SudokuClientConfig {
 enum SudokuClient {
     static func connect(_ cfg: SudokuClientConfig, targetHost: String,
                         targetPort: UInt16, timeout: TimeInterval = 15) throws -> SudokuSession {
+        let session = try handshake(cfg, timeout: timeout)
+        let address = SudokuKIPWire.address(host: targetHost, port: targetPort)
+        try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.openTCP,
+                                                       payload: address)))
+        return session
+    }
+
+    /// multiplex=on：握手后发 StartMux，之后同一条会话承载多条逻辑流。
+    static func multiplex(_ cfg: SudokuClientConfig,
+                          timeout: TimeInterval = 15) throws -> SudokuMuxSession {
+        let session = try handshake(cfg, timeout: timeout)
+        try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.startMux,
+                                                       payload: Data())))
+        return SudokuMuxSession(session: session)
+    }
+
+    static func handshake(_ cfg: SudokuClientConfig,
+                          timeout: TimeInterval = 15) throws -> SudokuSession {
         guard !cfg.server.isEmpty, cfg.port > 0 else {
             throw SudokuCoreError.message("server/port is required")
         }
@@ -1622,10 +1641,6 @@ enum SudokuClient {
         let sessionKeys = SudokuCrypto.sessionDirectionalBases(seed: seed, shared: shared,
                                                                 nonce: nonce)
         record.rekey(baseSend: sessionKeys.c2s, baseRecv: sessionKeys.s2c)
-
-        let address = SudokuKIPWire.address(host: targetHost, port: targetPort)
-        try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.openTCP,
-                                                       payload: address)))
         return session
     }
 
@@ -1696,20 +1711,27 @@ func sudokuRandomData(_ n: Int) -> Data {
 /// 否则下行是 packed 位打包格式。
 ///
 /// HTTP 伪装支持 legacy（假的 HTTP 头后转原始流）与隧道模式
-/// （stream/poll/auto/ws）。session 复用（multiplex=on）尚未原生实现，
-/// `supports()` 返回 false，节点继续走 Go。
+/// （stream/poll/auto/ws）；multiplex=on 时一条 Sudoku 会话上复用多条逻辑流。
 final class SudokuDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["sudoku"] }
 
-    /// multiplex=auto 只有 HTTPMask 底层连接复用（每个目标仍是一条 Sudoku 会话），
-    /// 不影响单连接语义；multiplex=on 需要会话复用，尚未原生实现。
+    /// off：每条目标一条会话；auto：复用 HTTPMask 底层连接（每个目标仍是
+    /// 独立会话）；on：一条会话上多路复用逻辑流。
     static func multiplexSupported(_ raw: String) -> Bool {
         let mode = raw.trimmingCharacters(in: .whitespaces).lowercased()
-        return mode.isEmpty || mode == "off" || mode == "auto"
+        return mode.isEmpty || mode == "off" || mode == "auto" || mode == "on"
     }
 
     private let clientConfig: SudokuClientConfig?
     private let configError: String?
+
+    /// multiplex=on 时按节点复用同一份 Sudoku 会话。
+    private let muxLock = NSLock()
+    private var muxSession: SudokuMuxSession?
+
+    deinit {
+        muxSession?.close(with: nil)
+    }
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -1816,12 +1838,19 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(configError ?? "sudoku 配置无效")))
             return
         }
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [self] in
             do {
-                let session = try SudokuClient.connect(clientConfig, targetHost: host,
-                                                       targetPort: port)
-                let stream = SudokuProxyStream(session: session, queue: queue)
-                SDPDialerLog.log("sudoku ok \(host):\(port) aead=\(clientConfig.aeadMethod) pure=\(clientConfig.pureDownlink)")
+                let stream: ProxyStream
+                if clientConfig.mask.multiplex == "on" {
+                    stream = try dialMultiplex(clientConfig, host: host, port: port,
+                                               queue: queue)
+                    SDPDialerLog.log("sudoku mux ok \(host):\(port)")
+                } else {
+                    let session = try SudokuClient.connect(clientConfig, targetHost: host,
+                                                           targetPort: port)
+                    stream = SudokuProxyStream(session: session, queue: queue)
+                    SDPDialerLog.log("sudoku ok \(host):\(port) aead=\(clientConfig.aeadMethod) pure=\(clientConfig.pureDownlink)")
+                }
                 queue.async { completion(.success(stream)) }
             } catch {
                 SDPDialerLog.log("sudoku fail \(host):\(port) err=\(error)")
@@ -1830,6 +1859,50 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// 取当前可用 mux 会话；会话已失效时新建。
+    private func obtainMux(_ cfg: SudokuClientConfig) throws -> SudokuMuxSession {
+        muxLock.lock()
+        if let mux = muxSession, !mux.isClosed {
+            muxLock.unlock()
+            return mux
+        }
+        let stale = muxSession
+        muxSession = nil
+        muxLock.unlock()
+        stale?.close(with: nil)
+
+        let created = try SudokuClient.multiplex(cfg)
+        muxLock.lock()
+        if let existing = muxSession, !existing.isClosed {
+            muxLock.unlock()
+            created.close(with: nil)
+            return existing
+        }
+        muxSession = created
+        muxLock.unlock()
+        return created
+    }
+
+    private func dialMultiplex(_ cfg: SudokuClientConfig, host: String, port: UInt16,
+                               queue: DispatchQueue) throws -> ProxyStream {
+        let address = SudokuKIPWire.address(host: host, port: port)
+        var lastError: Error?
+        for _ in 0..<2 {
+            let mux = try obtainMux(cfg)
+            do {
+                let stream = try mux.openStream(address: address)
+                return SudokuMuxProxyStream(stream: stream, queue: queue)
+            } catch {
+                lastError = error
+                muxLock.lock()
+                if muxSession === mux { muxSession = nil }
+                muxLock.unlock()
+                mux.close(with: error)
+            }
+        }
+        throw lastError ?? SudokuCoreError.message("mux 建流失败")
     }
 }
 
