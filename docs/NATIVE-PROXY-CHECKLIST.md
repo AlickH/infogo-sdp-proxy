@@ -14,7 +14,7 @@
 - [x] vmess（AEAD，alterId=0）
 - [x] tuic（TCP）
 - [x] hysteria2（TCP/UDP、salamander/gecko、端口跳跃）
-- [x] hysteria v1（TCP/UDP）
+- [x] hysteria v1（TCP/UDP、XPlus/wechat 混淆、端口跳跃）
 - [x] snell（v1–5 plain、v6 unshaped）
 - [x] sudoku（obfs/KIP/pure 下行）
 - [x] mieru（TCP）
@@ -57,7 +57,7 @@
 - [x] vmess：alterId>0 — 验证：旧认证头（HMAC-MD5 alterKey + AES-128-CFB 请求头、4 字节旧响应头、MD5 派生响应数据密钥）与 Go sing-vmess 生成的固定向量逐字节一致；`scripts/run-vmess-selftest.sh` 用 mihomo v1.19.34 vmess inbound（users.alterId=8）+ 本机 TCP echo，alterId=8 × auto(aes-128-gcm)/chacha20-poly1305/none 各 64/1200/8192/65536B 回显一致，alterId=0 × auto/aes-128-gcm 回归通过（2026-11-15）；注：`aes-128-cfb` 旧数据层仍未实现，supports() 拒绝；SDPNE Release 构建通过；提交 b5192f8
 - [x] vmess：ws/grpc 细节对齐 — 验证：`supports()` 不再一见 ws-opts/grpc-opts 就退回 Go；ws 走 `ws-opts.path`/`ws-path`，grpc 走 `grpc-opts.grpc-service-name`/`grpc-service-name`（TLS 下 ALPN=h2）；`v2ray-http-upgrade`/early data 未实现故明确拒绝（继续走 Go）。`scripts/run-vmess-selftest.sh` 用 mihomo v1.19.34 两个 vmess inbound（普通 TCP；ws-path=/vmessws + grpc-service-name=vmessgun）+ 本机 TCP echo：network=tcp/ws/grpc × alterId=0/8 各 64/1200/8192/65536B 回显一致，旧认证握手向量仍通过（2026-11-15）；SDPNE Release 构建通过；提交 01f8a2f
 - [ ] hysteria2：发送侧 Brutal
-- [ ] hysteria v1：XPlus / wechat / faketcp / 端口跳跃
+- [x] hysteria v1：XPlus / wechat / 端口跳跃 — 验证：官方 hysteria v1.3.5 服务端（`"obfs": "xplus"`；`protocol: wechat` 无 obfs 与 +obfs 两种；多端口 UDP relay `--per-port-upstream` 让服务端看到源端口变化）下，TCP 64B/1MB 与 UDP 回显均一致；8s 一跳、跨过跳跃点后在同一 QUIC 连接上再拨 1MB 仍通（`scripts/run-hysteria-native-selftest.sh`，2026-11-15）；提交 62e6eb3（XPlus）、9c61774（wechat）、93216f4（端口跳跃）。faketcp：官方 v1 `core/pktconns/faketcp/tcp_stub.go` 对 `!linux` 返回 not supported（mihomo 的同名实现也是同样的 stub），故不实现；`Hysteria1Dialer` 在配置阶段明确报错，自检断言该错误信息（提交 de3aee9）
 - [ ] vless：mux / XUDP
 - [ ] vless：REALITY 的 ws/grpc
 - [x] openvpn：comp-lzo — 验证：官方 OpenVPN 2.7.9 服务端 + `--dev-node unix:` userspace tun（不 root/不 utun、不启 VPN），comp-lzo adaptive 下 UDP/TCP 各 64/512/1200B ICMP 回显一致；LZO1X 与系统 liblzo2（OpenVPN 链接的同一实现）双向互验 19 组向量（swift 压缩→liblzo2 解压、liblzo2 压缩→swift 解压，含 M1/M2/M3/M4、长度扩展、1–12200B 边界）；1200B 可压缩包压缩后 ~296B，服务端日志 `LZO decompress 296 -> 1228` 证明压缩帧被官方服务端解压，回显正确。下载方向用「官方 2.7.9 源码仅恢复 2.6 发送压缩」的测试构建补测：服务端 `LZO compress 1228 -> 318`、客户端解压后回显一致（官方 2.7 起发送侧只发 stub 帧）。`scripts/run-openvpn-selftest.sh`，2026-11-15；提交 8d9f604
