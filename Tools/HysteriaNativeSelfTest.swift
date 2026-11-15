@@ -106,6 +106,10 @@ struct HysteriaNativeSelfTest {
             let protocolName = selftestEnv("HY1_PROTOCOL")
             if !protocolName.isEmpty { config["protocol"] = protocolName }
             if !obfs.isEmpty { config["obfs"] = obfs }
+            if !ports.isEmpty {
+                config["ports"] = ports
+                config["hop-interval"] = String(Int(hop))
+            }
             dialer = Hysteria1Dialer(name: "selftest", config: config)
         }
 
@@ -133,7 +137,7 @@ struct HysteriaNativeSelfTest {
         if hold > 0 {
             print("等待 \(Int(hold))s 跨过端口跳跃点...")
             Thread.sleep(forTimeInterval: hold)
-            roundTrip("TCP 跳跃后", size: 4096)
+            roundTrip("TCP 跳跃后", size: 1024 * 1024)
         }
 
         print("PASS \(kind)")

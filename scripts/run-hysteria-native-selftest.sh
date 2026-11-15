@@ -5,7 +5,7 @@
 #   hy2 plain / salamander / gecko / gecko+端口跳跃：TCP 小包 + 1MB 回显、
 #   UDP 回显，跳跃后同一 QUIC 连接再拨一次；
 #   hy1：认证/速率协商、TCP 小包 + 1MB、UDP（DATAGRAM）；XPlus（obfs
-#   密码）、wechat / wechat+obfs 头。
+#   密码）、wechat / wechat+obfs 头、端口跳跃（8s 一跳、跳后同连接再拨）。
 #
 # 服务端二进制：
 #   HYSTERIA2=/path/to/hysteria2     默认 build/servers/hysteria2
@@ -193,6 +193,11 @@ run_hy2() {
 
     grep -E "client connected|authentication" "$log" | tail -3 || true
 
+    if [ -n "$RELAY_PID" ]; then
+        kill "$RELAY_PID" 2>/dev/null || true
+        wait "$RELAY_PID" 2>/dev/null || true
+    fi
+    RELAY_PID=""
     kill "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
     sleep 0.2
@@ -219,9 +224,9 @@ if [ ! -x "$HYSTERIA_V1" ]; then
         go build -o "$HYSTERIA_V1" . )
 fi
 
-# run_hy1 <label> <protocol> <obfs 密码>
+# run_hy1 <label> <protocol> <obfs 密码> <是否端口跳跃> <hop 秒> <hold 秒>
 run_hy1() {
-    local label="$1" protocol="$2" obfs="$3"
+    local label="$1" protocol="$2" obfs="$3" hopping="$4" hop="$5" hold="$6"
     local server_port
     server_port=$(free_udp_port)
     local config="$D/hy1-$label.json"
@@ -244,24 +249,46 @@ run_hy1() {
     SERVER_PID=$!
     wait_for_log "$log" "Server up and running"
 
-    echo "==> hy1 $label protocol=$protocol obfs=${obfs:-none} server=$server_port"
+    local ports=""
+    if [ "$hopping" = "1" ]; then
+        local relay_base
+        relay_base=$(free_udp_range 3)
+        if [ -z "$relay_base" ]; then echo "找不到端口跳跃端口段"; exit 1; fi
+        ports="$relay_base-$((relay_base + 2))"
+        python3 Tools/Hy2PortRelay/udp_port_relay.py \
+            --listen-ports "$ports" --target "127.0.0.1:$server_port" \
+            --per-port-upstream > "$D/relay-$label.log" 2>&1 &
+        RELAY_PID=$!
+        wait_for_log "$D/relay-$label.log" "READY"
+    fi
+
+    echo "==> hy1 $label protocol=$protocol obfs=${obfs:-none} server=$server_port${ports:+ hops=$ports}"
     HQ_DEBUG=${HQ_DEBUG:-} \
     HY_KIND=hy1 HY_SERVER=127.0.0.1 HY_PORT="$server_port" \
     HY_AUTH=hy1-selftest HY_SNI=localhost HY_INSECURE=1 \
     HY1_UP="100 Mbps" HY1_DOWN="100 Mbps" \
     HY1_PROTOCOL="$protocol" HY_OBFS="$obfs" \
+    HY_PORTS="$ports" HY_HOP="$hop" HY_HOLD="$hold" \
         "$D/probe"
 
     grep -E "Client connected|Authentication" "$log" | tail -2 || true
 
+    if [ -n "$RELAY_PID" ]; then
+        kill "$RELAY_PID" 2>/dev/null || true
+        wait "$RELAY_PID" 2>/dev/null || true
+    fi
+    RELAY_PID=""
     kill "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
     sleep 0.2
 }
 
 # XPlus（obfs 密码）与 wechat 头是两套独立的混淆，可以叠加。
-run_hy1 "xplus" "udp" "xplus"
-run_hy1 "wechat" "wechat" ""
-run_hy1 "wechat-xplus" "wechat" "wechat-xplus"
+run_hy1 "xplus" "udp" "xplus" 0 0 0
+run_hy1 "wechat" "wechat" "" 0 0 0
+run_hy1 "wechat-xplus" "wechat" "wechat-xplus" 0 0 0
+# 端口跳跃：官方 v1 默认 hop-interval=10s、最小 8s；这里 8s 一跳。
+# 跳跃后再用同一条 QUIC 连接拨一次，验证迁移后仍可用。
+run_hy1 "hop-xplus" "udp" "xplus" 1 8 10
 
-echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 xplus/wechat/wechat+xplus）"
+echo "PASS Hysteria（hy2 plain/salamander/gecko/gecko-hop + hy1 xplus/wechat/wechat+xplus/hop-xplus）"

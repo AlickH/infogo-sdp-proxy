@@ -14,8 +14,11 @@ private enum HysteriaLog {
 ///   - 混淆按官方 app/v1.3.5：`obfs` 是 XPlus 的密码（16 字节 salt +
 ///     SHA256 XOR）；`protocol: wechat`（或 wechat-video）在载荷前加 13
 ///     字节视频通话头，配 `obfs` 时头之后再做 XPlus；
+///   - `ports`（"20000-20010,30000"）+ `hop-interval`（秒，默认 10、最小 8）
+///     做端口跳跃。
 ///
-/// faketcp 与端口跳跃尚未实现，配置里出现就明确报错。
+/// 明确不做：faketcp。官方 v1 的 macOS 构建里 `core/pktconns/faketcp/
+/// tcp_stub.go` 对 !linux 直接返回 not supported，配置出现时明确报错。
 final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["hysteria"] }
 
@@ -31,6 +34,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     private let disableMTU: Bool
     private let obfsType: String
     private let obfsPassword: String
+    private let ports: [NSNumber]
+    private let hopSeconds: Double
     private let configError: String?
 
     private let lock = NSLock()
@@ -62,7 +67,6 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         let protocolName = Hysteria2Dialer.first(config, ["protocol", "obfs-protocol"])
             .lowercased()
         let obfs = Hysteria2Dialer.trimmed(config["obfs"])
-        let ports = Hysteria2Dialer.first(config, ["ports"])
         let fastOpen = config.bool("fast-open")
         let disableMTU = config.bool("disable-mtu-discovery")
         let alpn = Hysteria2Dialer.trimmed(config["alpn"])
@@ -85,9 +89,22 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             }
         }
 
-        if error == nil && !ports.isEmpty {
-            error = "hysteria 原生不支持端口跳跃（ports=\(ports)）"
+        var parsedPorts: [UInt16] = []
+        var hopSeconds = 0.0
+        if error == nil, let raw = config["ports"],
+           !Hysteria2Dialer.trimmed(raw).isEmpty {
+            if let values = Hysteria1Dialer.parsePorts(raw) {
+                parsedPorts = values
+                let interval = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
+                hopSeconds = interval == 0 ? 10 : interval
+                if hopSeconds < 8 {
+                    error = "hysteria v1 hop-interval 最小 8 秒，收到 \(hopSeconds)"
+                }
+            } else {
+                error = "hysteria v1 ports 无效: \(raw)"
+            }
         }
+
         if error == nil && server.isEmpty { error = "hysteria 需要 server" }
         if error == nil && port == 0 { error = "hysteria 需要 port" }
         if error == nil && authString.isEmpty { error = "hysteria 需要 auth 或 auth-str" }
@@ -107,6 +124,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         self.disableMTU = disableMTU
         self.obfsType = obfsType
         self.obfsPassword = obfs
+        self.ports = parsedPorts.map { NSNumber(value: $0) }
+        self.hopSeconds = hopSeconds
         self.configError = error
     }
 
@@ -179,7 +198,8 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             server: server, port: port, sni: sni, insecure: insecure,
             auth: auth, upBps: upBps, downBps: downBps,
             alpn: alpn, fastOpen: fastOpen, disableMTU: disableMTU,
-            obfsType: obfsType, obfsPassword: obfsPassword)
+            obfsType: obfsType, obfsPassword: obfsPassword,
+            ports: ports, hopSeconds: hopSeconds)
         client = fresh
         return fresh
     }
@@ -206,6 +226,27 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         return 0
     }
 
+    /// v1 的 ports 语法（core/pktconns/udp/hop.go 的 parseAddr）：
+    /// "20000,20010-20012,30000"。范围两端写反时按升序展开；
+    /// 其他格式错误返回 nil（而不是静默丢掉端口）。
+    static func parsePorts(_ raw: String) -> [UInt16]? {
+        var values: [UInt16] = []
+        for part in raw.split(separator: ",") {
+            let item = part.trimmingCharacters(in: .whitespaces)
+            if item.isEmpty { continue }
+            if item.contains("-") {
+                let bounds = item.split(separator: "-", omittingEmptySubsequences: false)
+                guard bounds.count == 2,
+                      let a = UInt16(bounds[0]), let b = UInt16(bounds[1]),
+                      a > 0, b > 0 else { return nil }
+                values.append(contentsOf: min(a, b)...max(a, b))
+            } else {
+                guard let value = UInt16(item), value > 0 else { return nil }
+                values.append(value)
+            }
+        }
+        return values.isEmpty ? nil : values
+    }
 }
 
 extension Hysteria1Client: @unchecked Sendable {}

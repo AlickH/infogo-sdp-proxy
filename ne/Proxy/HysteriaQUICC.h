@@ -122,6 +122,8 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// obfsType: nil/"" = 不混淆；"xplus" = 16 字节 salt + SHA256 XOR；
 /// "wechat" = 13 字节 wechat 视频通话头（obfsPassword 非空时头之后再做
 /// XPlus）。
+/// ports 是端口跳跃的目标端口列表（nil/空表示不跳跃）；hopSeconds 为 0
+/// 时用 v1 默认值 10 秒。
 - (instancetype)initWithServer:(NSString *)server
                           port:(uint16_t)port
                            sni:(nullable NSString *)sni
@@ -133,7 +135,9 @@ typedef void (^HQReadCompletion)(NSData * _Nullable data, BOOL eof,
                       fastOpen:(BOOL)fastOpen
                     disableMTU:(BOOL)disableMTU
                       obfsType:(nullable NSString *)obfsType
-                  obfsPassword:(nullable NSString *)obfsPassword NS_DESIGNATED_INITIALIZER;
+                  obfsPassword:(nullable NSString *)obfsPassword
+                         ports:(nullable NSArray<NSNumber *> *)ports
+                    hopSeconds:(double)hopSeconds NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 - (void)connectWithCompletion:(HQCompletion)completion;

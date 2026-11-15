@@ -38,14 +38,19 @@
 //         wechat / wechat-video（protocol）：13 字节视频通话头
 //           a1 08 | u32 sn | 00 10 11 18 30 22 30，配 obfs 密码时头之后
 //           再做 XPlus。
+//     - 端口跳跃（core/pktconns/udp/hop.go）：ports 列表来自 config
+//       （逗号/连字符范围），默认 hop-interval 10 秒；每次跳跃新建本地
+//       UDP 端口并随机换一个服务端端口，再用 ngtcp2 immediate migration
+//       迁移 QUIC 连接。
 //
 // ── 已知边界（明确实现/不实现）──────────────────────────────────────────
 //
 // * Brutal 拥塞控制：ngtcp2 只提供 Reno/CUBIC/BBR v2，没有 Brutal。HY2 的
 //   下行由服务端按 Hysteria-CC-RX 用 Brutal 发送，本端只需及时 ACK；上行
 //   用 BBR v2。配置里的 up 值不做发送端 Brutal 限速（HQLog 会记录）。
-// * HY2 的 salamander/gecko 与端口跳跃、v1 的 XPlus/wechat 已实现；
-//   v1 的 faketcp / 端口跳跃尚未实现，配置在 Swift 层明确报错。
+// * HY2 的 salamander/gecko 与端口跳跃、v1 的 XPlus/wechat 与端口跳跃均已
+//   实现。v1 的 faketcp 在官方 macOS 构建里不存在（tcp_stub.go 对 !linux
+//   返回 not supported），Swift 层明确报错。
 //
 // 线程：所有 ngtcp2/nghttp3 调用都在内部串行队列。ObjC 方法可从任意线程
 // 调用；回调（completion / failureHandler）在该队列执行。
@@ -697,6 +702,10 @@ public:
     ngtcp2_path path = {};
 
     dispatch_source_t readSource = nullptr;
+    /// v1 端口跳跃时上一跳的 socket 会保留一个跳跃周期，用来接收服务端
+    /// 在它认识到新地址之前发往旧端口的包（v1 hop.go 的 prevConn）。
+    dispatch_source_t prevReadSource = nullptr;
+    int prevFD = -1;
     dispatch_source_t timer = nullptr;
     dispatch_source_t hopTimer = nullptr;
 
@@ -785,6 +794,8 @@ public:
 
     void rawSend(const uint8_t *data, size_t len);
     void onReadable();
+    void onReadableFrom(int sourceFD);
+    dispatch_source_t createReadSource(int sourceFD);
     void onTimer();
     void onHopTimer();
     void armTimer();
@@ -1540,22 +1551,27 @@ void HQClientImpl::start() {
     });
 }
 
+dispatch_source_t HQClientImpl::createReadSource(int sourceFD) {
+    if (sourceFD < 0) { return nullptr; }
+    auto weak = weak_from_this();
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,
+                                                      (uintptr_t)sourceFD, 0, queue);
+    if (!source) { return nullptr; }
+    dispatch_source_set_event_handler(source, ^{
+        auto self = weak.lock();
+        if (!self) { return; }
+        self->onReadableFrom(sourceFD);
+    });
+    dispatch_resume(source);
+    return source;
+}
+
 void HQClientImpl::installReadSource() {
     if (readSource) {
         dispatch_source_cancel(readSource);
         readSource = nullptr;
     }
-    if (fd < 0) { return; }
-    auto weak = weak_from_this();
-    readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,
-                                        (uintptr_t)fd, 0, queue);
-    if (!readSource) { return; }
-    dispatch_source_set_event_handler(readSource, ^{
-        auto self = weak.lock();
-        if (!self) { return; }
-        self->onReadable();
-    });
-    dispatch_resume(readSource);
+    readSource = createReadSource(fd);
 }
 
 void HQClientImpl::setupTransport() {
@@ -2449,12 +2465,19 @@ bool HQClientImpl::writeControl() {
 // ── 读 / 定时器 / 失败 ────────────────────────────────────────────────────
 
 void HQClientImpl::onReadable() {
-    if (!conn || failed) { return; }
+    onReadableFrom(fd);
+}
+
+void HQClientImpl::onReadableFrom(int sourceFD) {
+    if (!conn || failed || sourceFD < 0) { return; }
     uint8_t buf[65536];
     for (;;) {
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        ssize_t n = recv(sourceFD, buf, sizeof(buf), 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) { break; }
+            // 上一跳的 socket 在下一跳时被关掉，已经排队的 handler 读到
+            // EBADF 是预期内的，不能因此判连接失败。
+            if (sourceFD != fd) { return; }
             fail(HQErrorF(HQErrorConnectionClosed, @"UDP 接收失败: %s",
                           strerror(errno)));
             return;
@@ -2537,6 +2560,11 @@ void HQClientImpl::fail(NSError *error) {
     if (timer) { dispatch_source_cancel(timer); timer = nullptr; }
     if (hopTimer) { dispatch_source_cancel(hopTimer); hopTimer = nullptr; }
     if (readSource) { dispatch_source_cancel(readSource); readSource = nullptr; }
+    if (prevReadSource) {
+        dispatch_source_cancel(prevReadSource);
+        prevReadSource = nullptr;
+    }
+    if (prevFD >= 0) { close(prevFD); prevFD = -1; }
 
     auto completions = std::move(connectCompletions);
     connectCompletions.clear();
@@ -2587,6 +2615,11 @@ void HQClientImpl::shutdown() {
     if (timer) { dispatch_source_cancel(timer); timer = nullptr; }
     if (hopTimer) { dispatch_source_cancel(hopTimer); hopTimer = nullptr; }
     if (readSource) { dispatch_source_cancel(readSource); readSource = nullptr; }
+    if (prevReadSource) {
+        dispatch_source_cancel(prevReadSource);
+        prevReadSource = nullptr;
+    }
+    if (prevFD >= 0) { close(prevFD); prevFD = -1; }
 
     auto completions = std::move(connectCompletions);
     connectCompletions.clear();
@@ -2640,6 +2673,11 @@ void HQClientImpl::teardown() {
     if (timer) { dispatch_source_cancel(timer); timer = nullptr; }
     if (hopTimer) { dispatch_source_cancel(hopTimer); hopTimer = nullptr; }
     if (readSource) { dispatch_source_cancel(readSource); readSource = nullptr; }
+    if (prevReadSource) {
+        dispatch_source_cancel(prevReadSource);
+        prevReadSource = nullptr;
+    }
+    if (prevFD >= 0) { close(prevFD); prevFD = -1; }
     // ngtcp2 的重传队列持有 TxChunk 指针，必须先删连接再释放流。
     if (conn) { ngtcp2_conn_del(conn); conn = nullptr; }
     streams.clear();
@@ -2944,37 +2982,68 @@ void HQClientImpl::performHop() {
         HQLog(@"端口跳跃：创建新 socket 失败 (%s)", strerror(errno));
         return;
     }
+    bool rebind = (proto == HQProto::Hy1);
     struct sockaddr_storage newRemote = remoteAddr;
     hq_set_sockaddr_port(newRemote, next);
-    ngtcp2_path newPath = {};
-    newPath.local.addr = (struct sockaddr *)&newLocal;
-    newPath.local.addrlen = newLocalLen;
-    newPath.remote.addr = (struct sockaddr *)&newRemote;
-    newPath.remote.addrlen = remoteAddrLen;
-
-    int rv = ngtcp2_conn_initiate_immediate_migration(conn, &newPath, hq_now());
-    if (rv != 0) {
-        HQLog(@"端口跳跃：迁移失败 %s", ngtcp2_strerror(rv));
-        close(newFD);
-        return;
+    if (!rebind) {
+        ngtcp2_path newPath = {};
+        newPath.local.addr = (struct sockaddr *)&newLocal;
+        newPath.local.addrlen = newLocalLen;
+        newPath.remote.addr = (struct sockaddr *)&newRemote;
+        newPath.remote.addrlen = remoteAddrLen;
+        int rv = ngtcp2_conn_initiate_immediate_migration(conn, &newPath,
+                                                          hq_now());
+        if (rv != 0) {
+            HQLog(@"端口跳跃：迁移失败 %s", ngtcp2_strerror(rv));
+            close(newFD);
+            return;
+        }
     }
-    if (readSource) {
-        dispatch_source_cancel(readSource);
+    if (rebind) {
+        // 旧 socket 再保留一个跳跃周期，接收服务端认识到新地址之前还发往
+        // 旧端口的包（v1 hop.go 的 prevConn）；下一跳才关掉。
+        if (prevReadSource) {
+            dispatch_source_cancel(prevReadSource);
+            prevReadSource = nullptr;
+        }
+        if (prevFD >= 0) {
+            close(prevFD);
+            prevFD = -1;
+        }
+        prevFD = fd;
+        prevReadSource = readSource;
         readSource = nullptr;
+    } else {
+        if (readSource) {
+            dispatch_source_cancel(readSource);
+            readSource = nullptr;
+        }
+        if (fd >= 0) { close(fd); }
     }
-    if (fd >= 0) { close(fd); }
     fd = newFD;
-    memcpy(&localAddr, &newLocal, newLocalLen);
-    localAddrLen = newLocalLen;
-    memcpy(&remoteAddr, &newRemote, remoteAddrLen);
+    // v1 的官方服务端（apernet/quic-go 0.34 fork）在 transport params 里
+    // 声明 disable_active_migration，ngtcp2 的 initiate_*_migration 会返回
+    // ERR_INVALID_STATE。官方 v1 客户端也不通知 QUIC 层：它只换本地 UDP
+    // socket 和目标端口，服务端收到新地址的包后自己 SetRemoteAddr
+    // （fork 里的连接迁移）。这里保持一致——读写继续用旧 path，否则
+    // ngtcp2 会把新 path 的包当成 unknown path 丢掉。
+    if (!rebind) {
+        memcpy(&localAddr, &newLocal, newLocalLen);
+        localAddrLen = newLocalLen;
+        memcpy(&remoteAddr, &newRemote, remoteAddrLen);
+        path.local.addr = (struct sockaddr *)&localAddr;
+        path.local.addrlen = localAddrLen;
+        path.remote.addr = (struct sockaddr *)&remoteAddr;
+        path.remote.addrlen = remoteAddrLen;
+    }
     currentPort = next;
     port = next;
-    path.local.addr = (struct sockaddr *)&localAddr;
-    path.local.addrlen = localAddrLen;
-    path.remote.addr = (struct sockaddr *)&remoteAddr;
-    path.remote.addrlen = remoteAddrLen;
     installReadSource();
-    HQLog(@"端口跳跃：→ 服务端端口 %u", (unsigned)next);
+    if (rebind) {
+        HQLog(@"端口跳跃：→ 服务端端口 %u（v1 换包连接）", (unsigned)next);
+    } else {
+        HQLog(@"端口跳跃：→ 服务端端口 %u", (unsigned)next);
+    }
     flush();
     armTimer();
 }
@@ -3344,7 +3413,9 @@ void HQClientImpl::onHopTimer() {
                       fastOpen:(BOOL)fastOpen
                     disableMTU:(BOOL)disableMTU
                       obfsType:(NSString *)obfsType
-                  obfsPassword:(NSString *)obfsPassword {
+                  obfsPassword:(NSString *)obfsPassword
+                         ports:(NSArray<NSNumber *> *)ports
+                    hopSeconds:(double)hopSeconds {
     self = [super init];
     if (!self) { return nil; }
     auto impl = std::make_shared<HQClientImpl>();
@@ -3358,14 +3429,23 @@ void HQClientImpl::onHopTimer() {
     impl->downBps = downBps;
     impl->fastOpen = fastOpen;
     impl->disableMTU = disableMTU;
+    impl->hopSeconds = hopSeconds > 0 ? hopSeconds : 10;
     std::string obfsName = obfsType.lowercaseString.UTF8String ?: "";
     if (obfsName == "xplus") {
         impl->obfs.configure(HQObfs::Kind::XPlus,
                              obfsPassword.UTF8String ?: "", 0, 0);
-    }
-    else if (obfsName == "wechat") {
+    } else if (obfsName == "wechat") {
         impl->obfs.configure(HQObfs::Kind::WeChat,
                              obfsPassword.UTF8String ?: "", 0, 0);
+    }
+    for (NSNumber *number in ports) {
+        uint16_t value = (uint16_t)number.unsignedShortValue;
+        if (value > 0) { impl->hopPorts.push_back(value); }
+    }
+    if (!impl->hopPorts.empty()) {
+        impl->currentPort =
+            impl->hopPorts[hq_random_uint32() % impl->hopPorts.size()];
+        impl->port = impl->currentPort;
     }
     const uint8_t *bytes = (const uint8_t *)auth.bytes;
     impl->authBytes.assign(bytes, bytes + auth.length);
