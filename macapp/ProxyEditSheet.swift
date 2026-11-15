@@ -29,7 +29,10 @@ struct ProxyEditSheet: View {
     var body: some View {
         if type.lowercased() == "sdp" {
             if let app = AppModel.shared {
-                SDPAuthSheet(app: app)
+                SDPAuthSheet(app: app,
+                             hasNode: store.profile.proxies.contains {
+                                 $0.type.lowercased() == "sdp"
+                             })
             } else {
                 Text("SDP 登录不可用").frame(width: 360, height: 200)
             }
@@ -164,12 +167,22 @@ struct ProxyEditSheet: View {
 /// 登录成功后把 gateway/serverName/token 写成 profile 里的本地 sdp 节点。
 struct SDPAuthSheet: View {
     @ObservedObject var app: AppModel
+    let hasNode: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var error = ""
 
     var body: some View {
         VStack(spacing: 12) {
-            if app.engine.token != nil && app.state != "scanning" {
+            if hasNode {
+                Text("SDP 已登录").font(.headline)
+                Text(app.engine.cfg.serverName)
+                    .font(.caption).foregroundStyle(.secondary)
+                if app.engine.token?.isEmpty == false {
+                    Text("认证已完成").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("尚未完成认证，点「重新登录」扫码").font(.caption)
+                }
+            } else if app.engine.token != nil && app.state != "scanning" {
                 Text("已登录 SDP").font(.headline)
                 Text(app.engine.cfg.serverName).font(.caption).foregroundStyle(.secondary)
                 Button("创建 SDP 节点") { create() }
@@ -194,9 +207,9 @@ struct SDPAuthSheet: View {
             }
         }
         .frame(width: 360, height: 500)
-        .sheetChrome(confirmTitle: "创建",
+        .sheetChrome(confirmTitle: hasNode ? "重新登录" : "创建",
                      onCancel: { dismiss() },
-                     onConfirm: { create() })
+                     onConfirm: { if hasNode { app.relogin() } else { create() } })
         .onAppear {
             if app.engine.token == nil { app.relogin() }
         }
