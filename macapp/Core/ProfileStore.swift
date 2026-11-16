@@ -95,7 +95,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             let parsedProfile = ProfileYAML.parse(raw)
             subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
             profile = parsedProfile
-            pruneShadowedLocalProxies()
             mergeLocalProxies()
             rebuildEffective()
             persistMerged()
@@ -148,13 +147,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
     private func apply(raw: String) {
         text = raw
-        let parsedProfile = sanitize(ProfileYAML.parse(raw))
+        let parsedProfile = ProfileYAML.parse(raw)
         let recorded = subscribedNamesByProfile[activeID] ?? []
         subscribedProxyNames = recorded.isEmpty
             ? Set(parsedProfile.proxies.map(\.name))
             : Set(recorded)
         profile = parsedProfile
-        pruneShadowedLocalProxies()
         mergeLocalProxies()
         rebuildEffective()
         persistMerged()
@@ -329,31 +327,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 本地节点会被当成订阅内容，来源判断全错。
     private(set) var mergedProxies: [Profile.Proxy] = []
 
-    /// 历史遗留：旧版本把本地原生节点写进了 profile.yaml（运行缓存）。
-    /// 载入时把「本地也有、且类型是原生」的节点从订阅内容里剔除，
-    /// 它们会由 mergeLocalProxies 重新加回来，来源标记因此正确。
-    /// 原生节点（sdp/wg/ts/zt/et/openvpn）永远属于本地，订阅内容里不该有。
-    /// 旧版本把合并结果写回了订阅文件，导致它们混在订阅内容里；载入时统一
-    /// 迁回 localProxies 并从订阅内容剔除，来源标记随之正确。
-    private func sanitize(_ parsed: Profile) -> Profile {
-        var out = parsed
-        var changed = false
-        out.proxies.removeAll { p in
-            guard NativeProxyTypes.entry(for: p.type) != nil else { return false }
-            if localProxies[p.name] == nil {
-                var stored = p.fields
-                stored["type"] = p.type
-                localProxies[p.name] = stored
-                changed = true
-            }
-            return true
-        }
-        if changed {
-            UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
-        }
-        return out
-    }
-
     private func mergeLocalProxies() {
         var list = profile.proxies
         for (name, stored) in localProxies {
@@ -393,24 +366,15 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         persistMerged()
     }
 
+    /// 当前档案是否订阅来源。
+    var activeIsSubscription: Bool {
+        entries.first { $0.id == activeID }?.mode == .subscription
+    }
+
     /// 该节点是否由本地维护（App 内新建/登录写入），而不是订阅内容。
     /// 订阅档案里的普通节点一律算订阅；本地节点单独存 localProxies。
     func isLocalProxy(_ name: String) -> Bool {
         localProxies[name] != nil && !subscribedProxyNames.contains(name)
-    }
-
-    /// 订阅内容里已存在的同名节点，本地记录没有意义（会被订阅覆盖），
-    /// 清掉它，避免历史脏数据把它长期标成「本地」。
-    private func pruneShadowedLocalProxies() {
-        let shadowed = localProxies.keys.filter { subscribedProxyNames.contains($0) }
-        guard !shadowed.isEmpty else { return }
-        for name in shadowed { localProxies.removeValue(forKey: name) }
-        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
-    }
-
-    /// 当前档案是否订阅来源。
-    var activeIsSubscription: Bool {
-        entries.first { $0.id == activeID }?.mode == .subscription
     }
 
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
@@ -423,6 +387,12 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         // 组里也一并摘掉，否则规则引用到组时会落到空成员
         for i in profile.proxyGroups.indices {
             profile.proxyGroups[i].proxies.removeAll { $0 == name }
+        }
+        // 同步改写档案内容文件：否则下次启动 sanitize 会把文件里的原生节点
+        // 再迁回 localProxies，用户删掉的节点就「复活」了。
+        if !activeID.isEmpty {
+            let cleaned = ProfileYAML.serialize(profile)
+            ProfileCatalog.write(activeID, text: cleaned)
         }
         rebuildEffective()
         persistMerged()
