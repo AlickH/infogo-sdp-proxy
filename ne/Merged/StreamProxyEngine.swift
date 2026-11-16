@@ -453,10 +453,10 @@ final class StreamProxyEngine: TunnelEngine {
         for policy in registeredPolicies {
             if let h = probeTargets[policy] { return h }
         }
-        // 探测目标必须是**真实 IP**：如果给域名，NE 内的 DNS 会返回假 IP，
-        // 拨号又绕回隧道自己，测出来的 RTT 是「自己到自己」的排队时间，
-        // 表现为几百到上千毫秒。
-        if let ip = PublicDNS.resolveIPv4("www.apple.com") { return (ip, 443) }
+        // 用 anycast 地址固定测「客户端 ↔ 节点」的往返。
+        // 之前用 www.apple.com 解析出的 IP，往往是就近的中国/Akamai 节点，
+        // 美国出口再连回来要跨一次太平洋，RTT 直接翻倍（实测 465ms，
+        // Surge 同期 230ms）。anycast（1.1.1.1）从任何地区出发都近。
         return ("1.1.1.1", 443)
     }
 
