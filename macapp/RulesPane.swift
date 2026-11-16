@@ -187,11 +187,18 @@ struct RuleEditSheet: View {
         ("DOMAIN-SUFFIX", "DOMAIN-SUFFIX"),
         ("DOMAIN-KEYWORD", "DOMAIN-KEYWORD"),
         ("IP-CIDR", "IP-CIDR"),
+        ("GEOIP", "GEOIP"),
         ("PORT", "PORT"),
+        ("RULE-SET", "RULE-SET（规则集）"),
         ("MATCH", "MATCH（兜底）"),
     ]
 
     private var isMatch: Bool { draft.type.uppercased() == "MATCH" }
+
+    /// rule-providers 里声明过的规则集名，供 RULE-SET 直接挑选。
+    private var ruleSetNames: [String] {
+        ProfileStore.shared.profile.ruleProviders.keys.sorted()
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -209,9 +216,23 @@ struct RuleEditSheet: View {
 
                 if !isMatch {
                     Section {
-                        TextField("值", text: $draft.value, prompt: Text(valueHint))
-                            .font(.system(size: 12, design: .monospaced))
-                            .onSubmit { save() }
+                        HStack(spacing: 8) {
+                            TextField("值", text: $draft.value, prompt: Text(valueHint))
+                                .font(.system(size: 12, design: .monospaced))
+                                .onSubmit { save() }
+                            if draft.type.uppercased() == "RULE-SET", !ruleSetNames.isEmpty {
+                                Menu {
+                                    ForEach(ruleSetNames, id: \.self) { name in
+                                        Button(name) { draft.value = name }
+                                    }
+                                } label: {
+                                    Image(systemName: "list.bullet")
+                                }
+                                .menuStyle(.borderlessButton)
+                                .frame(width: 24)
+                                .help("从 rule-providers 里选择")
+                            }
+                        }
                     }
                 }
 
@@ -236,6 +257,9 @@ struct RuleEditSheet: View {
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
         }
+        .sheetChrome(confirmTitle: "保存",
+                     onCancel: onCancel,
+                     onConfirm: { save() })
         .frame(width: 460, height: 440)
     }
 
@@ -245,7 +269,9 @@ struct RuleEditSheet: View {
         case "DOMAIN-SUFFIX": return "域名后缀匹配，如 google.com 命中 www.google.com"
         case "DOMAIN-KEYWORD": return "域名包含该子串即命中，如 goog 命中 www.google.com"
         case "IP-CIDR": return "目的 IP 落在该网段时命中"
+        case "GEOIP": return "目的 IP 属于该国家/地区时命中，如 CN"
         case "PORT": return "目的端口等于该值时命中"
+        case "RULE-SET": return "引用 rule-providers 里的规则集，值填名称或规则集 URL"
         case "MATCH": return "兜底：其余全部流量都走它，始终排在最后"
         default: return ""
         }
@@ -257,7 +283,9 @@ struct RuleEditSheet: View {
         case "DOMAIN-SUFFIX": return "example.com"
         case "DOMAIN-KEYWORD": return "goog"
         case "IP-CIDR": return "192.168.1.0/24"
+        case "GEOIP": return "CN"
         case "PORT": return "8080"
+        case "RULE-SET": return "规则集名称，或 https://…/rules.yaml"
         default: return ""
         }
     }
