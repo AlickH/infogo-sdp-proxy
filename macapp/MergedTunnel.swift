@@ -3,22 +3,19 @@ import NetworkExtension
 
 /// 合并后的唯一 VPN 配置持有者。
 ///
-/// 三个 UI 开关（SDP 代理 / WireGuard / Tailscale）在旧架构里各建一条 VPN；
-/// 合并后它们只是 `features` 里的三个布尔位，共用同一条隧道、同一个
-/// `NETunnelProviderManager`。三个 Manager 类保留为门面，负责自己的配置与状态解析，
-/// 但 providerConfiguration 一律从这里生成。
+/// 合并后所有隧道节点共用同一条 VPN、同一个 `NETunnelProviderManager`。
+/// SDP / WireGuard / Tailscale 与其它代理节点是平级的：都在配置档案的
+/// `proxies` 里，扩展按节点建引擎，规则匹配到哪个节点就走哪个。这里只保存
+/// 各节点的运行时配置（controlURL / endpoint / token 等）以及全局规则。
 ///
-/// 状态持久化到 UserDefaults：App 每次启动都是新进程，而三个 Manager 的
-/// `autoStartIfConfigured()` 调用顺序不定，不能让先跑的那个把 features 覆盖成只有自己。
-/// `_features` / `_configs` 全部由 NSLock 保护，`UserDefaults` 本身线程安全，
-/// 因此 `@unchecked Sendable` 成立（Swift 6 严格并发要求静态单例可发送）。
+/// 状态持久化到 UserDefaults；`_configs` 由 NSLock 保护，`UserDefaults` 本身
+/// 线程安全，因此 `@unchecked Sendable` 成立（Swift 6 严格并发要求静态单例可发送）。
 final class MergedTunnel: @unchecked Sendable {
     static let shared = MergedTunnel()
     /// 与旧的 SystemExtension（.ne/.wg/.ts）不同的全新 bundle ID，
     /// 避免和 sysextd 数据库里残留的旧记录撞 ID 导致 app extension 无法注册。
     static let extensionID = "com.alick.sdp-proxy.tunnel"
 
-    private static let featuresKey = "sdp.merged.features"
     private static let configsKey = "sdp.merged.configs"
     /// 用户指定的直连网段：命中这些网段的流量不进任何隧道，直接走物理网卡。
     private static let directKey = "sdp.merged.directRoutes"
@@ -32,7 +29,6 @@ final class MergedTunnel: @unchecked Sendable {
     private static let selectionsKey = "sdp.merged.selections"
 
     private let lock = NSLock()
-    private var _features: Set<String>
     private var _configs: [String: [String: Any]]
     private var _directRoutes: [String]
     private var _rules: [[String: String]]
@@ -41,7 +37,6 @@ final class MergedTunnel: @unchecked Sendable {
 
     private init() {
         let d = UserDefaults.standard
-        _features = Set(d.stringArray(forKey: Self.featuresKey) ?? [])
         _configs = (d.dictionary(forKey: Self.configsKey) as? [String: [String: Any]]) ?? [:]
         _directRoutes = d.stringArray(forKey: Self.directKey) ?? []
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
@@ -51,7 +46,6 @@ final class MergedTunnel: @unchecked Sendable {
 
     private func persistLocked() {
         let d = UserDefaults.standard
-        d.set(_features.sorted(), forKey: Self.featuresKey)
         d.set(_configs, forKey: Self.configsKey)
         d.set(_directRoutes, forKey: Self.directKey)
         d.set(_rules, forKey: Self.rulesKey)
@@ -71,7 +65,7 @@ final class MergedTunnel: @unchecked Sendable {
     /// 同时保留旧的顶层 `sdp` / `wg` / `ts` 三份配置：老版本配置文件与
     /// 现有 Manager 仍按 kind 读写，留着重启后的迁移路径更平滑。
     private func providerConfigurationLocked() -> [String: Any] {
-        var out: [String: Any] = ["features": _features.sorted()]
+        var out: [String: Any] = [:]
         for (k, v) in _configs where k != "sdp" && k != "wg" && k != "ts" {
             out[k] = v
         }
@@ -88,47 +82,40 @@ final class MergedTunnel: @unchecked Sendable {
         return out
     }
 
-    /// 开关某个功能；传 config 时同时更新该功能自己的配置
-    func set(_ name: String, enabled: Bool, config: [String: Any]? = nil) {
-        lock.lock(); defer { lock.unlock() }
-        if enabled {
-            _features.insert(name)
-            if let config {
-                _configs[name] = config
-                if let proxy = Self.localProxy(name: name, config: config) {
-                    ProfileStore.shared.upsertLocalProxy(proxy)
-                }
-            }
-        } else {
-            _features.remove(name)
+    /// SDP / WG / TS 在 profile.proxies 里的本地节点。
+    /// 引擎只从 profile.proxies 建——运行时配置不能脱离节点存在。
+    /// 保留传入的节点名：配置档案里可能叫「SDP」「WG」，不能强行改成小写。
+    private static func localProxy(name: String, config: [String: Any]) -> Profile.Proxy? {
+        let type: String
+        switch name.lowercased() {
+        case "sdp": type = "sdp"
+        case "wg": type = "wireguard"
+        case "ts": type = "tailscale"
+        default: return nil
         }
-        persistLocked()
+        var fields: [String: String] = [:]
+        for (k, v) in config { fields[k] = describe(v) }
+        if type == "sdp", fields["gateway"] == nil,
+           let gw = fields["gateways"]?.split(separator: ",").first {
+            fields["gateway"] = String(gw)
+        }
+        return Profile.Proxy(name: name, type: type, fields: fields)
     }
 
-    /// SDP / TS / WG 在 profile.proxies 里的本地节点。
-    /// 引擎只从 profile.proxies 建；这三个不能再只存在于 ne-config 的 feature 通道。
-    private static func localProxy(name: String, config: [String: Any]) -> Profile.Proxy? {
-        switch name.lowercased() {
-        case "sdp":
-            // SDP 就是 SDP：原生的 sdp dialer（Gateway.dial），不是 socks5 本地代理。
-            var fields: [String: String] = [:]
-            for (k, v) in config { fields[k] = describe(v) }
-            if fields["gateway"] == nil,
-               let gw = fields["gateways"]?.split(separator: ",").first {
-                fields["gateway"] = String(gw)
-            }
-            return Profile.Proxy(name: "sdp", type: "sdp", fields: fields)
-        case "wg":
-            var fields: [String: String] = [:]
-            for (k, v) in config { fields[k] = describe(v) }
-            return Profile.Proxy(name: "wg", type: "wireguard", fields: fields)
-        case "ts":
-            var fields: [String: String] = [:]
-            for (k, v) in config { fields[k] = describe(v) }
-            return Profile.Proxy(name: "ts", type: "tailscale", fields: fields)
-        default:
-            return nil
+    /// 确保某类型在档案里至少有一个节点，返回要写入配置的节点名。
+    /// 没有节点时就按 `name` 建一个本地节点——节点是引擎存在的唯一依据。
+    func ensureNode(kind: String, type: String, name: String, config: [String: Any]) -> String {
+        if let existing = proxyNames(ofType: type).first { return existing }
+        let nodeName = name.isEmpty ? kind : name
+        var fields: [String: String] = [:]
+        for (k, v) in config { fields[k] = Self.describe(v) }
+        if kind == "sdp", fields["gateway"] == nil,
+           let gw = fields["gateways"]?.split(separator: ",").first {
+            fields["gateway"] = String(gw)
         }
+        ProfileStore.shared.upsertLocalProxy(
+            Profile.Proxy(name: nodeName, type: type, fields: fields))
+        return nodeName
     }
 
     private static func describe(_ v: Any) -> String {
@@ -149,11 +136,7 @@ final class MergedTunnel: @unchecked Sendable {
             .map(\.name)
     }
 
-    /// 只写某个节点的配置，不动 features / 节点列表。
-    ///
-    /// 与 `set(_:enabled:config:)` 的区别：那个是「开关功能」的语义，
-    /// 会把 name 塞进 features。节点配置更新（比如改了 WG 的对端）
-    /// 不该改变功能开关状态，也不该把节点 id 当成功能名写进 features。
+    /// 对 SDP / WG / TS 这类本地节点，这里同时把节点补进档案。
     func setNodeConfig(_ id: String, config: [String: Any]) {
         lock.lock(); defer { lock.unlock() }
         _configs[id] = config
@@ -165,8 +148,8 @@ final class MergedTunnel: @unchecked Sendable {
 
     /// 启动时把共享配置文件与 UserDefaults 对齐。
     ///
-    /// 为什么需要：`ne-config.json` 是**派生数据**，只有 `set()` 或
-    /// `applyFeaturesLive()` 被调用时才会重写。如果配置是在 App 未运行时
+    /// 为什么需要：`ne-config.json` 是**派生数据**，只有 `setNodeConfig()` 或
+    /// `applyConfigLive()` 被调用时才会重写。如果配置是在 App 未运行时
     /// 被改的（命令行 defaults、或上次退出前最后一步没来得及写），
     /// 文件里就会留着与 UserDefaults 不一致的旧内容——扩展读的是文件，
     /// 于是按旧规则跑。曾出现过配置文件残留 `FINAL → reject`，
@@ -232,16 +215,14 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
-    var features: Set<String> {
+    /// 删除某个节点的运行时配置与档案里的本地节点。
+    /// 规则、引擎都按节点名引用，删了配置就必须把节点一起去掉。
+    func removeNodeConfig(_ id: String) {
         lock.lock(); defer { lock.unlock() }
-        return _features
+        _configs.removeValue(forKey: id)
+        ProfileStore.shared.removeLocalProxy(name: id)
+        persistLocked()
     }
-
-    /// UI 开关的唯一真相：合并后三个 Manager 共用一条 VPN，
-    /// 不能拿「隧道已连接」当成「本功能已启用」。
-    func isEnabled(_ name: String) -> Bool { features.contains(name) }
-
-    var isEmpty: Bool { features.isEmpty }
 
     /// 生成扩展侧 MergedProvider 需要的配置
     func providerConfiguration() -> [String: Any] {
@@ -295,14 +276,6 @@ final class MergedTunnel: @unchecked Sendable {
 
 /// 一个可被规则引用的节点。
 ///
-/// 合并架构里「功能」和「节点」是两层概念：
-/// - **功能**（sdp / wg / ts）决定用哪种协议，各自有配置表单
-/// - **节点**（node）是规则里可以被指名的出站目标
-///
-/// 当前实现里一个功能只对应一个节点（name == 功能名），
-/// 这样规则写 `"outbound": "wg"` 与旧的 `features` 语义完全等价，
-/// 现有配置无需迁移即可继续工作。
-///
-/// 为什么现在就要引入这层：规则引擎需要按名字选出站，而「同时启用
-/// 多个 WireGuard 节点」要求同一协议下有多个可区分的实例。把名字从
-/// 功能名解耦出来，后续加多节点只是往列表里多塞几条，规则格式不变。
+/// 节点就是配置档案 `proxies` 里的一项：`sdp` / `wireguard` / `tailscale`
+/// 与其它代理类型完全平级，没有额外的「功能开关」。
+/// 规则按节点名选出站；扩展按节点建引擎。

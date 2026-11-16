@@ -3,17 +3,16 @@ import NetworkExtension
 import Darwin
 import Tsbridge
 
-/// 合并后的唯一 Provider：一条 packet flow + 分类器 + 三个功能引擎。
+/// 合并后的唯一 Provider：一条 packet flow + 分类器 + 若干节点引擎。
 ///
-/// 三个 UI 开关不再是「是否建立某条 VPN」，而是「是否启用某个功能」，
-/// 通过 `providerConfiguration["features"]` 传进来。
-/// 关闭某个功能只需改这个数组并保存配置，隧道本身不重建接口，
-/// 只是少启动一个引擎、少声明一段路由。
+/// 引擎完全由配置档案里的 `proxies` 决定：SDP / WireGuard / Tailscale
+/// 与其它代理节点平级，有节点就建引擎，规则匹配到哪个节点就走哪个。
+/// 没有额外的「功能开关」。
 final class MergedProvider: NEPacketTunnelProvider {
     private var dispatcher: PacketDispatcher?
     private var engines: [TunnelEngine] = []
-    /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有没有
-    /// Tailscale 引擎」，不能只看 features——features 只是用户开关的提示。
+    /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有哪些
+    /// 类型的引擎」，例如判断 Tailscale 引擎是否真的在跑。
     private var engineKinds: [String: String] = [:]
     private var heartbeatTimer: DispatchSourceTimer?
     private var diagTimer: DispatchSourceTimer?
@@ -63,21 +62,20 @@ final class MergedProvider: NEPacketTunnelProvider {
         let cfg = SharedStore.readConfig()
             ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             ?? [:]
-        let features = Set((cfg["features"] as? [String]) ?? ["sdp"])
-        Diag.log("merged", "启动功能: \(features.sorted().joined(separator: ",")) pid=\(getpid())")
-
         let profile = Self.loadProfile()
         if let mismatch = DialerRegistry.catalogMismatch() {
             Diag.log("proxy", mismatch)
         }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
+        Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
+                 " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
         if let stream = registerStreamProxies(profile: profile, cfg: cfg) {
             built.append(stream)
         }
         let engineList = built
         guard !engineList.isEmpty else {
-            completionHandler(MergedProviderError.noFeature)
+            completionHandler(MergedProviderError.noNodes)
             return
         }
         engines = engineList
@@ -281,12 +279,9 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 隧道自述状态：UI 只读这个，不访问 NetworkExtension。
     private func statusJSON() -> String {
-        let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
-        let features = (cfg?["features"] as? [String]) ?? []
         let dict: [String: Any] = [
             "running": true,
             "engines": engines.map { ["name": $0.name, "kind": engineKinds[$0.name] ?? "unknown"] },
-            "features": features,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else { return "{}" }
@@ -304,10 +299,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             completion("error:bad-json")
             return
         }
-        let features = Set((cfg["features"] as? [String]) ?? [])
-        // 不再要求 features 非空：引擎由节点列表（resolveNodes）决定，
-        // features 只是 App 传下来的「哪些隧道类型被用户打开」的提示。
-        // 配置里全是流式代理时它天然为空，早先会因此直接报 no-feature。
         guard let d = dispatcher else {
             completion("error:no-dispatcher")
             return
@@ -398,7 +389,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
                 self.appliedFingerprint = fingerprint
                 self.dispatcher?.startDNS()
-                Diag.log("merged", "热更新完成 features=\(wanted.sorted()) 引擎=\(next.map(\.name).joined(separator: ","))")
+                Diag.log("merged", "热更新完成 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
             }
         }
@@ -696,7 +687,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             "running": true,
             "updatedAt": Date().timeIntervalSince1970,
             "engines": enginesInfo,
-            "features": engines.map(\.name).sorted(),
         ]
         SharedStore.writeState(payload)
     }
@@ -1145,8 +1135,6 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 节点——这正是多节点并行运行的基础：每个节点拿到自己的 Go 实例
     /// 句柄与独立设备，互不干扰。
     ///
-    /// 没有 nodes 字段时退回旧的 features 语义（一功能一节点、id 等于 kind），
-    /// 现有配置无需迁移。
     private func buildEngines(_ specs: [NodeSpec]) -> [TunnelEngine] {
         var kindCount: [String: Int] = [:]
         var list: [TunnelEngine] = []
@@ -1161,7 +1149,7 @@ final class MergedProvider: NEPacketTunnelProvider {
     }
 
     enum MergedProviderError: LocalizedError {
-        case noFeature
-        var errorDescription: String? { "至少启用一个功能（SDP / WireGuard / Tailscale）" }
+        case noNodes
+        var errorDescription: String? { "配置档案里没有可用的节点" }
     }
 }

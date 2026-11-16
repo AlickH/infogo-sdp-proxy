@@ -24,7 +24,6 @@ struct MenuBarContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 10)
             logsPane
-            footerSwitch
         }
         .padding(14)
         .frame(width: 380)
@@ -184,12 +183,13 @@ struct MenuBarContent: View {
             symbolIcon(connected ? "network.badge.shield.half.filled" : "network.slash",
                        active: connected)
         case .wireguard:
-            symbolIcon(model.wgActive ? "point.3.filled.connected.trianglepath.dotted"
-                                      : "point.3.connected.trianglepath.dotted",
-                       active: model.wgActive)
+            let connected = model.wgStatus == "已连接"
+            symbolIcon(connected ? "point.3.filled.connected.trianglepath.dotted"
+                                 : "point.3.connected.trianglepath.dotted",
+                       active: connected)
         case .tailscale:
-            symbolIcon(model.tsActive ? "link.circle.fill" : "link.circle",
-                       active: model.tsActive)
+            let running = model.tsBackendState == "Running"
+            symbolIcon(running ? "link.circle.fill" : "link.circle", active: running)
         }
     }
 
@@ -205,15 +205,12 @@ struct MenuBarContent: View {
     private var headerBadgeText: String {
         switch model.tab {
         case .wireguard:
-            if model.wgActive { return "已连接" }
+            if model.wgStatus == "已连接" { return "已连接" }
             if model.wgConfigs.isEmpty { return "无配置" }
             return "未连接"
         case .tailscale:
             if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return "待登录" }
-            if model.tsActive {
-                return model.tsBackendState.isEmpty
-                    ? "已连接" : TSBackendState.localized(model.tsBackendState)
-            }
+            if !model.tsBackendState.isEmpty { return TSBackendState.localized(model.tsBackendState) }
             if model.tsConfigs.isEmpty { return "无配置" }
             return "未连接"
         case .sdp:
@@ -224,10 +221,10 @@ struct MenuBarContent: View {
     private var headerBadgeColor: Color {
         switch model.tab {
         case .wireguard:
-            return model.wgActive ? .green : .secondary
+            return model.wgStatus == "已连接" ? .green : .secondary
         case .tailscale:
             if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return .orange }
-            if model.tsActive { return .green }
+            if model.tsBackendState == "Running" { return .green }
             return .secondary
         case .sdp:
             return badgeColor
@@ -507,7 +504,7 @@ struct MenuBarContent: View {
                 if !model.tsTrafficText.isEmpty { infoRow("流量", model.tsTrafficText) }
                 if model.tsNeedsRelocation {
                     relocationCard
-                } else if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty || !model.tsActive {
+                } else if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty {
                     loginButton
                 }
             }
@@ -695,68 +692,6 @@ struct MenuBarContent: View {
                     : Color.secondary.opacity(0.06))
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .padding(.bottom, 8)
-    }
-
-    // MARK: - 底部开关（只控制本功能是否参与隧道）
-
-    @ViewBuilder
-    private var footerSwitch: some View {
-        switch model.tab {
-        case .sdp:
-            Divider().padding(.top, 10)
-            HStack(spacing: 6) {
-                Text("启用 SDP 功能").font(.system(size: 11))
-                Text(model.neActive ? "参与这条隧道" : "不参与这条隧道")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { model.neActive },
-                    set: { _ in model.toggleNE() }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            }
-            .padding(.top, 10)
-        case .wireguard:
-            Divider().padding(.top, 10)
-            HStack(spacing: 6) {
-                Text("启用 WireGuard").font(.system(size: 11))
-                Spacer()
-                Toggle("", isOn: Binding(
-                    get: { model.wgActive },
-                    set: { _ in model.toggleWG() }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .disabled(model.wgConfigs.isEmpty)
-            }
-            .padding(.top, 10)
-        case .tailscale:
-            Divider().padding(.top, 10)
-            HStack(spacing: 6) {
-                Text("启用 Tailscale").font(.system(size: 11))
-                Text(model.tsActive ? "100.64.0.0/10" : "不参与这条隧道")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                Spacer()
-                if model.tsActive {
-                    Button("退出登录") { model.logoutTS() }
-                        .buttonStyle(.borderless)
-                        .font(.system(size: 10))
-                }
-                Toggle("", isOn: Binding(
-                    get: { model.tsActive },
-                    set: { _ in model.toggleTS() }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            }
-            .padding(.top, 10)
-        }
     }
 
     // MARK: - 底部窗格

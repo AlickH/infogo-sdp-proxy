@@ -8,14 +8,11 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
     static let extensionID = MergedTunnel.extensionID
 
     @Published var statusText = "未启用"
-    @Published var active = false
     @Published var lastError = ""
 
     private var manager: NETunnelProviderManager?
-    private var pendingConfig: [String: Any] = [:]
     private var observer: NSObjectProtocol?
     private var refreshScheduled = false
-    private var configuring = false
 
     override init() {
         super.init()
@@ -33,22 +30,18 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
         if let observer = observer { NotificationCenter.default.removeObserver(observer) }
     }
 
-    // MARK: - 开关
+    // MARK: - 配置
 
-    func enable(config: [String: Any]) {
-        self.pendingConfig = config
-        MergedTunnel.shared.set("sdp", enabled: true, config: config)
-        statusText = "正在配置…"
-        configureAndStart()
-    }
-
-    func disable() {
-        // 关功能只摘掉 features 并下发配置，不碰 NE——
-        // 隧道生死由 VPN 总开关（MergedVPN）决定。
-        MergedTunnel.shared.set("sdp", enabled: false)
-        MergedVPN.shared.applyFeaturesLive()
-        statusText = "已关闭"
-        active = false
+    /// SDP 节点是配置档案里的一项：写入运行时配置后热下发给扩展。
+    /// 隧道生死只由 VPN 总开关决定。
+    func configureAndStart(config: [String: Any]) {
+        let name = MergedTunnel.shared.ensureNode(
+            kind: "sdp", type: "sdp", name: "sdp", config: config)
+        MergedTunnel.shared.setNodeConfig(name, config: config)
+        statusText = "正在应用配置…"
+        MergedVPN.shared.applyConfigLive { [weak self] in
+            self?.refreshStatus()
+        }
     }
 
     /// 停止并禁用已保存的透明代理配置（用于紧急恢复网络）
@@ -90,7 +83,6 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
                 nonisolated(unsafe) let done = completion
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     self.statusText = "已禁用"
-                    self.active = false
                     done()
                 }
             }
@@ -122,47 +114,21 @@ final class NEManager: NSObject, ObservableObject, @unchecked Sendable {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
             }) else {
                 self.statusText = "未启用"
-                self.active = false
                 return
             }
             self.manager = mgr
-            // 合并后三个功能共用一条隧道：连接状态只能说明「隧道在跑」，
-            // 开关是否亮起必须看 features 里有没有自己。
-            let on = MergedTunnel.shared.isEnabled("sdp")
             switch mgr.connection.status {
             case .connected:
-                self.statusText = on ? "全局接管中" : "未启用（SDP 功能已关闭）"
-                self.active = on
+                self.statusText = "全局接管中"
             case .connecting, .reasserting:
                 self.statusText = "正在启动…"
-                self.active = on
             case .disconnecting:
                 self.statusText = "正在停止…"
-                self.active = false
             case .disconnected, .invalid:
                 self.statusText = "已关闭"
-                self.active = false
             @unknown default:
                 self.statusText = "未知状态"
-                self.active = false
             }
-        }
-    }
-
-    func configureAndStart() {
-        if configuring { return }
-        // 合并后任何功能启用时都需要重配并重发配置；SDP 的 config 已由 enable(config:)
-        // 写入 shared，不依赖实例变量 pendingConfig
-        guard !MergedTunnel.shared.features.isEmpty else {
-            statusText = "无启用的功能"
-            return
-        }
-        configuring = true
-        // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
-        MergedVPN.shared.applyFeaturesLive { [weak self] in
-            guard let self else { return }
-            self.configuring = false
-            self.refreshStatus()
         }
     }
 

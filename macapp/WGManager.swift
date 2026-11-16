@@ -67,7 +67,6 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     static var configPath: String { SharedStore.wgConfigPath }
 
     @Published var statusText = "未启用"
-    @Published var active = false
     @Published var error = ""
     @Published var configs: [WGConfig] = []
     @Published var activeID: UUID?
@@ -80,6 +79,7 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     private var pollTimer: Timer?
     private var lastRuntimeLine = ""
     private var lastHandshake: Int = 0
+    private var lastConnected = false
 
     override init() {
         super.init()
@@ -197,6 +197,8 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
         log("删除配置: \(doomed.displayName)")
         let wasActive = (activeID == id)
         configs.removeAll { $0.id == id }
+        // 配置即节点：删配置时把档案里对应的节点一起摘掉
+        MergedTunnel.shared.removeNodeConfig(doomed.displayName)
         if wasActive {
             activeID = configs.first?.id
             persist()
@@ -204,10 +206,9 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
                 // 还有别的配置：换成它
                 configureAndStart()
             } else {
-                // 没配置可用了：停掉 wg 功能，别让扩展继续跑一份失效配置
-                MergedTunnel.shared.set("wg", enabled: false)
-                MergedVPN.shared.applyFeaturesLive()
-                active = false
+                // 没配置可用了：把节点从档案里摘掉，扩展随之停掉该引擎
+                MergedTunnel.shared.removeNodeConfig(doomed.displayName)
+                MergedVPN.shared.applyConfigLive()
                 statusText = "未启用"
             }
         } else {
@@ -252,22 +253,6 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - 连接
-
-    func enable() {
-        MergedTunnel.shared.set("wg", enabled: true)
-        statusText = "正在配置…"
-        configureAndStart()
-    }
-
-    func disable() {
-        log("关闭 WireGuard 功能")
-        MergedTunnel.shared.set("wg", enabled: false)
-        active = false
-        statusText = "已关闭"
-        // 只写共享配置，不碰 NE：功能开关不决定隧道生死，那是 VPN 总开关的事。
-        // 扩展读到新的 features 会自己停掉 wg 引擎。
-        MergedVPN.shared.applyFeaturesLive()
-    }
 
     // MARK: - 运行时状态轮询（握手/RX/TX）
 
@@ -367,32 +352,27 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
             }) else {
                 self.statusText = "未启用"
-                self.active = false
                 return
             }
             self.manager = mgr
-            // 共享隧道连着不代表 WireGuard 功能开着；以 features 为准。
-            let on = MergedTunnel.shared.isEnabled("wg")
             switch mgr.connection.status {
             case .connected:
-                if on && !self.active {
+                if !self.lastConnected {
                     self.log("隧道已连接")
                     self.lastRuntimeLine = ""
                     self.lastHandshake = 0
                 }
-                self.statusText = on ? "已连接" : "未启用（WireGuard 功能已关闭）"
-                self.active = on
-                if on { self.startPolling() } else { self.stopPolling() }
+                self.lastConnected = true
+                self.statusText = "已连接"
+                self.startPolling()
             case .connecting, .reasserting:
                 self.statusText = "正在连接…"
-                self.active = on
             case .disconnecting:
                 self.statusText = "正在断开…"
-                self.active = false
             default:
-                if self.active { self.log("隧道已断开") }
+                if self.lastConnected { self.log("隧道已断开") }
+                self.lastConnected = false
                 self.statusText = "已关闭"
-                self.active = false
                 self.stopPolling()
             }
         }
@@ -418,16 +398,14 @@ final class WGManager: NSObject, ObservableObject, @unchecked Sendable {
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
         // 运行时配置的键必须与配置文件里该代理的**名字**一致——
-        // 扩展是按 proxy.name 去查的。之前一律写 "wg"，而配置里可能
-        // 叫 WG / wg-home，查不到就退化成空配置，隧道建不起来。
-        for name in MergedTunnel.shared.proxyNames(ofType: "wireguard") {
-            MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
-        }
-        // 功能开关本身由 toggleWG / enable 负责，这里不重复动 features
+        // 扩展是按 proxy.name 去查的。没有节点时按配置名补建一个。
+        let name = MergedTunnel.shared.ensureNode(
+            kind: "wg", type: "wireguard", name: cfg.displayName, config: providerConfig)
+        MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
 
         // 走热更新：只把新配置发给运行中的扩展，不动 VPN 配置。
         // 保存 NEVPNProtocol 会让 NetworkExtension 重建会话（隧道真断一次）。
-        MergedVPN.shared.applyFeaturesLive { [weak self] in
+        MergedVPN.shared.applyConfigLive { [weak self] in
             guard let self else { return }
             self.startPolling()
             self.refresh()

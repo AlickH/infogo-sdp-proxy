@@ -94,7 +94,7 @@ struct ProxyEditSheet: View {
                               : "打开 Tailscale 登录链接",
                               systemImage: "person.badge.key")
                     }
-                    if app.tsActive {
+                    if app.tsBackendState == "Running" {
                         Button("退出 Tailscale 登录", role: .destructive) {
                             app.logoutTS()
                         }

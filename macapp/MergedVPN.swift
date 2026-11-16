@@ -19,7 +19,7 @@ import Combine
 /// 那个文件由扩展自己写，扩展一死就没人再更新它，只会永远停在最后一帧。
 /// 拿它判断存活必然得到「已经死了却还显示活着」，或者要靠轮询超时去猜，
 /// 都做不到实时，而且平白多一条数据通道要维护。
-/// 文件只保留一个用途：扩展自述的引擎细节（features/routes）供界面展示，
+/// 文件只保留一个用途：扩展自述的引擎细节（engines/routes）供界面展示，
 /// **不参与「连不连上」的判断**。
 final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     static let shared = MergedVPN()
@@ -263,9 +263,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - 配置下发
 
-    /// 功能变化只写 App Group 的 config.json，扩展自己读取热应用。
+    /// 节点配置变化只写 App Group 的 config.json，扩展自己读取热应用。
     /// **完全不碰 NE**。
-    func applyFeaturesLive(completion: (() -> Void)? = nil) {
+    func applyConfigLive(completion: (() -> Void)? = nil) {
         SharedStore.writeConfig(MergedTunnel.shared.providerConfiguration())
         completion?()
     }

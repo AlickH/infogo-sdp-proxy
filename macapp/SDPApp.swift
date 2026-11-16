@@ -106,7 +106,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var showLogs = false
     @Published var lastError = ""
     @Published var neStatus = "未启用"
-    @Published var neActive = false
 
     let engine: Engine
     let ne = NEManager()
@@ -114,7 +113,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     let ts = TSManager()
 
     @Published var wgStatus = "未启用"
-    @Published var wgActive = false
     @Published var wgError = ""
     @Published var wgConfigs: [WGConfig] = []
     @Published var wgActiveID: UUID?
@@ -122,7 +120,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var wgLogsText = ""
 
     @Published var tsStatus = "未启用"
-    @Published var tsActive = false
     @Published var tsError = ""
     @Published var tsConfigs: [TSConfig] = []
     @Published var tsActiveID: UUID?
@@ -172,7 +169,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.neStatus = self.ne.statusText
-                    self.neActive = MergedTunnel.shared.isEnabled("sdp")
                     if !self.ne.lastError.isEmpty { self.lastError = self.ne.lastError }
                     self.engine.log("[NE] \(self.ne.statusText)\(self.ne.lastError.isEmpty ? "" : " err=\(self.ne.lastError)")")
                 }
@@ -185,7 +181,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.wgStatus = self.wg.statusText
-                    self.wgActive = MergedTunnel.shared.isEnabled("wg")
                     self.wgError = self.wg.error
                     self.wgConfigs = self.wg.configs
                     self.wgActiveID = self.wg.activeID
@@ -200,7 +195,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self = self else { return }
                     self.tsStatus = self.ts.statusText
-                    self.tsActive = MergedTunnel.shared.isEnabled("ts")
                     self.tsError = self.ts.error
                     self.tsConfigs = self.ts.configs
                     self.tsActiveID = self.ts.activeID
@@ -237,16 +231,16 @@ final class AppModel: ObservableObject, @unchecked Sendable {
                 syncFromEngine()
             }
             if ProcessInfo.processInfo.environment["SDP_NE_INSTALL"] == "1" {
-                ne.enable(config: buildNEConfig())
+                ne.configureAndStart(config: buildNEConfig())
             }
             if ProcessInfo.processInfo.environment["SDP_NE_AUTO"] == "1" {
-                toggleNE()
+                ne.configureAndStart(config: buildNEConfig())
             }
             if ProcessInfo.processInfo.environment["SDP_WG_AUTO"] == "1" {
-                toggleWG()
+                wg.configureAndStart()
             }
             if ProcessInfo.processInfo.environment["SDP_TS_AUTO"] == "1" {
-                toggleTS()
+                ts.configureAndStart()
             }
         }
 
@@ -260,7 +254,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             // 状态由本地快照提供；只有意图与快照不一致时 restore() 才动 NE。
             MergedVPN.shared.restore()
         }
-        syncFeatureFlags()
         // 把共享配置文件对齐到内存里的真实配置。
         // 扩展只读那个文件，文件若残留旧内容（如上一轮的 FINAL→reject），
         // 扩展就会按旧规则跑——曾因此让 WG/TS 的流量全被丢弃。
@@ -292,12 +285,11 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 从 WGManager 同步配置列表与状态（不触发任何 NE 请求）
     private func syncWGList() {
         wgStatus = wg.statusText
-        wgActive = MergedTunnel.shared.isEnabled("wg")
         // 启动时 manager 的 statusText 还停在初值「未启用」：它的 refresh()
         // 只在隧道状态变化或轮询循环里触发，而这两者在刚启动时都不成立。
         // 这里启动一次轮询（只读缓存的 connection.status + 本地日志，不写 NE），
         // 状态文字才能真正反映当前连接。
-        if wgActive { wg.startPolling() }
+        wg.startPolling()
         wgError = wg.error
         wgConfigs = wg.configs
         wgActiveID = wg.activeID
@@ -307,8 +299,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 从 TSManager 同步配置列表与状态（不触发任何 NE 请求）
     private func syncTSList() {
         tsStatus = ts.statusText
-        tsActive = MergedTunnel.shared.isEnabled("ts")
-        if tsActive { ts.startPolling() }
+        ts.startPolling()
         tsError = ts.error
         tsConfigs = ts.configs
         tsActiveID = ts.activeID
@@ -381,24 +372,17 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         let neDisabledByEnv = ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1"
         if engine.state == "connected", !neDisabledByEnv, snapshotRules.count > 10, configKey != lastNEConfigKey {
             // 策略表加载完成后才刷新扩展配置，避免用内置规则（错误 resid）启动。
-            // 只更新配置，不擅自改功能开关，也不重新激活扩展。
-            let isFirstApply = lastNEConfigKey.isEmpty
             lastNEConfigKey = configKey
-            if MergedTunnel.shared.isEnabled("sdp") {
-                MergedTunnel.shared.set("sdp", enabled: true, config: buildNEConfig())
-                // 策略表变化属于「运行时状态」，走 provider message 热更新，
-                // **绝不写 NE 配置**——saveToPreferences 会让 NetworkExtension
-                // 重建会话，表现就是 UI 一启动 VPN 就断开重连一次。
-                // 首次下发与后续更新都走同一条路，不需要区分。
-                _ = isFirstApply
-                if ProcessInfo.processInfo.environment["SDP_NO_APPLY"] != "1" {
-                    MergedVPN.shared.applyFeaturesLive()
-                }
+            MergedTunnel.shared.setNodeConfig("sdp", config: buildNEConfig())
+            // 策略表变化属于「运行时状态」，走 provider message 热更新，
+            // **绝不写 NE 配置**——saveToPreferences 会让 NetworkExtension
+            // 重建会话，表现就是 UI 一启动 VPN 就断开重连一次。
+            if ProcessInfo.processInfo.environment["SDP_NO_APPLY"] != "1" {
+                MergedVPN.shared.applyConfigLive()
             }
         }
         if engine.state != "connected" {
-            // 只重置配置指纹；登录状态不该动「是否启用 SDP 功能」这个用户选择。
-            // 连不连网由 VPN 总开关决定。
+            // 只重置配置指纹；连不连网由 VPN 总开关决定。
             lastNEConfigKey = ""
         }
 
@@ -440,9 +424,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func saveWGDraft() {
         wg.upsert(wgDraft)
-        // 改的是当前参与隧道的那条配置时，要把新参数下发给扩展，
-        // 否则隧道里跑的仍是旧的对端/密钥。
-        if MergedTunnel.shared.isEnabled("wg") { wg.configureAndStart() }
+        // 配置即节点：保存后把新参数下发给扩展。
+        wg.configureAndStart()
     }
 
     func newWGConfigDraft() {
@@ -516,12 +499,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 设置策略组的手动选择
     func setGroupSelection(_ group: String, _ member: String) {
         MergedTunnel.shared.setSelection(group: group, member: member)
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
     }
 
     /// 配置档案变更后，让扩展热应用新规则（不重建隧道）
     func applyProfileChange() {
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
     }
 
     /// 跳过代理的地址列表（通用设置）
@@ -533,7 +516,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         list.append(cidr)
         MergedTunnel.shared.setSkipProxy(list)
         skipProxy = list
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
     }
 
     func removeSkipProxy(_ cidr: String) {
@@ -541,7 +524,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         list.removeAll { $0 == cidr }
         MergedTunnel.shared.setSkipProxy(list)
         skipProxy = list
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
     }
 
     /// 追加一条直连网段。已存在或格式非法则不添加。
@@ -561,7 +544,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         MergedTunnel.shared.setDirectRoutes(list)
         directRoutes = list
         // 规则变化只写共享配置，由扩展自己热应用
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
         return true
     }
 
@@ -570,7 +553,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         list.removeAll { $0 == cidr }
         MergedTunnel.shared.setDirectRoutes(list)
         directRoutes = list
-        MergedVPN.shared.applyFeaturesLive()
+        MergedVPN.shared.applyConfigLive()
     }
 
     /// 总开关的「按需连接」
@@ -586,31 +569,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         if vpnStatus != vpn.statusText { vpnStatus = vpn.statusText }
     }
 
-    /// 页面开关的唯一真相是 MergedTunnel.features，与隧道连没连无关
-    func syncFeatureFlags() {
-        neActive = MergedTunnel.shared.isEnabled("sdp")
-        wgActive = MergedTunnel.shared.isEnabled("wg")
-        tsActive = MergedTunnel.shared.isEnabled("ts")
-    }
-
-    /// 页面开关：只登记 WireGuard 是否参与这条隧道。
-    /// 总开关关着时不会连网；开着时由 configureAndStart 热重连应用新配置。
-    // MARK: - 按 kind 统一访问引擎状态/开关
-    //
-    // 概览卡片改为由配置里的节点驱动后，界面不再直接调 toggleWG/toggleTS，
-    // 而是按 kind 走这里。这样配置里没有某类节点时，对应卡片自然不出现。
-
-    /// 配置里出现了哪些隧道类型（去重、保持配置文件中的顺序）
-    var tunnelKindsInProfile: [String] {
-        var seen = Set<String>()
-        return ProfileStore.shared.profile.proxies.compactMap { p in
-            guard let k = Profile.engineKind(forType: p.type),
-                  seen.insert(k).inserted else { return nil }
-            return k
-        }
-    }
-
-    /// 某类型在配置里的节点名（卡片标题、日志标签都用它）
+    /// 某类型在配置档案里的节点名（日志标签用）。
     static func engineNodeNames(for kind: String) -> [String] {
         ProfileStore.shared.profile.proxies
             .filter { Profile.engineKind(forType: $0.type) == kind }
@@ -626,59 +585,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         }
     }
 
-    static func kindSymbol(_ kind: String) -> String {
-        switch kind {
-        case "sdp": return "shield.lefthalf.filled"
-        case "wg": return "lock.shield"
-        case "ts": return "network"
-        default: return "globe"
-        }
-    }
-
-    func isEngineOn(_ kind: String) -> Bool {
-        MergedTunnel.shared.isEnabled(kind)
-    }
-
-    func engineStatus(_ kind: String) -> String {
-        switch kind {
-        case "sdp":
-            switch state {
-            case "connected": return "已登录"
-            case "scanning": return "等待扫码"
-            case "checking": return "认证中"
-            case "offline": return "已掉线"
-            default: return "未登录"
-            }
-        case "wg": return wgStatus
-        case "ts": return tsStatus
-        default: return ""
-        }
-    }
-
-    func toggleEngine(_ kind: String) {
-        switch kind {
-        case "sdp": toggleNE()
-        case "wg": toggleWG()
-        case "ts": toggleTS()
-        default: break
-        }
-    }
-
-    func toggleWG() {
-        if MergedTunnel.shared.isEnabled("wg") {
-            wg.disable()
-        } else {
-            if wgDraft.valid { wg.upsert(wgDraft) }
-            guard wg.activeConfig?.valid == true else {
-                wgError = "请先填写或导入 WireGuard 配置"
-                return
-            }
-            MergedTunnel.shared.set("wg", enabled: true)
-            wg.configureAndStart()
-        }
-        syncFeatureFlags()
-    }
-
     // MARK: - Tailscale
 
     func saveTSConfig(_ cfg: TSConfig) {
@@ -687,9 +593,8 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     func saveTSDraft() {
         ts.upsert(tsDraft)
-        // 改的是当前参与隧道的那条配置时，要把新参数下发给扩展，
-        // 否则隧道里跑的仍是旧的 Control URL / 网段。
-        if MergedTunnel.shared.isEnabled("ts") { ts.configureAndStart() }
+        // 配置即节点：保存后把新参数下发给扩展。
+        ts.configureAndStart()
     }
 
     func newTSConfigDraft() {
@@ -716,66 +621,30 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         tsDraft = ts.activeConfig ?? TSConfig()
     }
 
-    func toggleTS() {
-        if MergedTunnel.shared.isEnabled("ts") {
-            ts.disable()
-        } else {
-            if tsDraft.valid { ts.upsert(tsDraft) }
-            guard ts.activeConfig?.valid == true else {
-                tsError = "请先填写 Tailscale 配置（Control URL）"
-                return
-            }
-            MergedTunnel.shared.set("ts", enabled: true)
-            ts.configureAndStart()
-        }
-        syncFeatureFlags()
-    }
-
     func openTSLogin() { ts.openLoginPage() }
     func logoutTS() { ts.logout() }
     func loginTS() { ts.login() }
     func reloginTS() { ts.relogin() }
     func relocateTS() { ts.relocateToApplications() }
-    func activateTSExtension() { ts.enable() }
-    func activateWGExtension() { wg.enable() }
+    func activateTSExtension() { ts.configureAndStart() }
+    func activateWGExtension() { wg.configureAndStart() }
 
-    func toggleNE() {
-        if MergedTunnel.shared.isEnabled("sdp") {
-            ne.disable()
-        } else {
-            MergedTunnel.shared.set("sdp", enabled: true, config: buildNEConfig())
-            ne.configureAndStart()
-        }
-        syncFeatureFlags()
-    }
-
-    /// 构建 Packet Tunnel 配置：token/网关/策略/路由
-    /// 一次性迁移到合并隧道：清理旧配置后，顺序下发三份配置。
-    /// 每次 configureAndStart 都会保存并重启隧道，最后一次配置才完整。
-    /// 之后正常启动靠 UserDefaults 里持久化的 features + 已保存的 providerConfiguration。
-    func setupMergedAllFeatures() {
+    /// 一次性迁移到合并隧道：把三类节点的配置都下发一遍。
+    /// 没有对应节点的会按各自的配置补建。
+    func setupMergedNodes() {
         let cfg = buildNEConfig()
-        MergedTunnel.shared.set("sdp", enabled: true, config: cfg)
-        ne.enable(config: cfg)
-        // 迁移要把三个开关都真正打开。WG/TS 有配置才启用；且必须在各自 configureAndStart
-        // 之前 set enabled=true，否则 configureAndStart 内的「跟随 shared 状态」逻辑不会写入
-        // 它们的 config，合并隧道只会剩下 SDP 生效。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+        MergedTunnel.shared.setNodeConfig("sdp", config: cfg)
+        ne.configureAndStart(config: cfg)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self = self else { return }
-            if let c = self.wg.activeConfig, c.valid {
-                MergedTunnel.shared.set("wg", enabled: true)
-            }
             self.wg.configureAndStart()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                guard let self = self else { return }
-                if let c = self.ts.activeConfig, c.valid {
-                    MergedTunnel.shared.set("ts", enabled: true)
-                }
-                self.ts.configureAndStart()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.ts.configureAndStart()
             }
         }
     }
 
+    /// 构建 SDP 节点的配置：token/网关/策略/路由
     func buildNEConfig() -> [String: Any] {
         let snapshot = engine.store.snapshot()
         var rules: [[String: String]] = []
@@ -882,7 +751,7 @@ final class SDPAppDelegate: NSObject, NSApplicationDelegate {
         }
         if args.contains("--merged-setup") {
             MergedTunnel.cleanupLegacyConfigs {
-                AppModel.shared?.setupMergedAllFeatures()
+                AppModel.shared?.setupMergedNodes()
             }
             return
         }

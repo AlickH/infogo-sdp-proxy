@@ -21,27 +21,6 @@ struct MenuBarMenu: View {
 
         Divider()
 
-        // 三个功能开关：勾选状态直接反映是否参与这条隧道
-        Button {
-            model.toggleNE()
-        } label: {
-            Text((model.neActive ? "✓ " : "   ") + "SDP 代理")
-        }
-
-        Button {
-            model.toggleWG()
-        } label: {
-            Text((model.wgActive ? "✓ " : "   ") + "WireGuard")
-        }
-
-        Button {
-            model.toggleTS()
-        } label: {
-            Text((model.tsActive ? "✓ " : "   ") + "Tailscale")
-        }
-
-        Divider()
-
         Button {
             openMainWindow()
             NSApp.activate(ignoringOtherApps: true)

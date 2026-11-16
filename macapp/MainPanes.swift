@@ -12,21 +12,6 @@ struct SDPPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Card {
-                HStack {
-                    Label("参与这条隧道", systemImage: "shield.lefthalf.filled")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { model.neActive },
-                        set: { _ in model.toggleNE() }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
-            }
-
             statusCard
 
             loginFlow
@@ -166,9 +151,6 @@ struct SDPPane: View {
     }
 
     private var badgeColor: Color {
-        // 未参与这条隧道时，状态不反映任何真实运转情况，统一置灰，
-        // 避免「功能没开、状态却绿着」的误导。
-        guard model.neActive else { return .secondary }
         switch model.state {
         case "connected": return .green
         case "scanning", "checking": return .blue
@@ -186,21 +168,6 @@ struct WireGuardPane: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Card {
-                HStack {
-                    Label("参与这条隧道", systemImage: "lock.shield")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { model.wgActive },
-                        set: { _ in model.toggleWG() }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
-            }
-
             Card {
                 HStack {
                     Text("状态").font(.system(size: 12)).foregroundColor(.secondary)
@@ -249,13 +216,11 @@ struct WireGuardPane: View {
     }
 
     private var wgStatusColor: Color {
-        guard model.wgActive else { return .secondary }
         if !model.wgError.isEmpty { return .red }
         return wgRunning ? .green : .secondary
     }
 
     private var wgStatusText: String {
-        guard model.wgActive else { return "未启用" }
         if !model.wgError.isEmpty { return model.wgError }
         return model.wgStatus
     }
@@ -346,21 +311,6 @@ struct TailscalePane: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Card {
-                HStack {
-                    Label("参与这条隧道", systemImage: "network")
-                        .font(.system(size: 12))
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { model.tsActive },
-                        set: { _ in model.toggleTS() }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
-            }
-
-            Card {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("状态").font(.system(size: 12)).foregroundColor(.secondary)
@@ -370,21 +320,19 @@ struct TailscalePane: View {
                             .foregroundColor(tsStatusColor)
                             .lineLimit(1)
                     }
-                    if model.tsActive {
-                        row("本机", model.tsSelfIP)
-                        if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
-                        if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
-                        if !model.tsPeers.isEmpty { row("节点", "\(model.tsPeers.count) 个") }
+                    row("本机", model.tsSelfIP)
+                    if !model.tsTailnet.isEmpty { row("网络", model.tsTailnet) }
+                    if !model.tsTrafficText.isEmpty { row("流量", model.tsTrafficText) }
+                    if !model.tsPeers.isEmpty { row("节点", "\(model.tsPeers.count) 个") }
 
-                        // 已登录才给登出入口
-                        if model.tsBackendState == "Running" {
-                            Divider()
-                            HStack {
-                                Spacer()
-                                Button("登出 Tailscale") { model.logoutTS() }
-                                    .buttonStyle(.link)
-                                    .font(.system(size: 11))
-                            }
+                    // 已登录才给登出入口
+                    if model.tsBackendState == "Running" {
+                        Divider()
+                        HStack {
+                            Spacer()
+                            Button("登出 Tailscale") { model.logoutTS() }
+                                .buttonStyle(.link)
+                                .font(.system(size: 11))
                         }
                     }
                 }
@@ -495,9 +443,7 @@ struct TailscalePane: View {
         return model.tsStatus
     }
 
-    /// 未参与隧道时置灰，避免误导
     private var tsStatusColor: Color {
-        guard model.tsActive else { return .secondary }
         if model.tsNeedsRelocation { return .orange }
         if tsRunning { return .green }
         if model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty { return .orange }
@@ -717,10 +663,6 @@ struct OverviewPane: View {
             // 开关区块吃掉剩余空间并居中（上下左右都居中）
             vpnSwitchBlock
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // 卡片固定在页面底部，保持自然高度（不参与剩余空间分配）
-            featureCards
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .bottom)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -750,7 +692,7 @@ struct OverviewPane: View {
             VStack(spacing: 4) {
                 Text(model.vpnStatus)
                     .font(.system(size: 17, weight: .semibold))
-                Text("总开关只控制隧道本身；下方卡片决定各功能是否参与这条隧道")
+                Text("总开关只控制隧道本身；流量走哪个节点由分流规则决定")
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
@@ -767,151 +709,5 @@ struct OverviewPane: View {
             .controlSize(.large)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    /// 由配置驱动：配置里有哪些隧道类型的节点，就显示哪些卡片。
-    ///
-    /// 早先这里写死三张卡（SDP / WireGuard / Tailscale），配置里删掉对应
-    /// 节点后卡片还在、开关还能点——界面和配置对不上。
-    private var featureCards: some View {
-        HStack(alignment: .top, spacing: 14) {
-            ForEach(model.tunnelKindsInProfile, id: \.self) { kind in
-                FeatureCard(
-                    title: AppModel.kindTitle(kind),
-                    symbol: AppModel.kindSymbol(kind),
-                    active: model.isEngineOn(kind),
-                    status: model.engineStatus(kind),
-                    statusColor: statusColor(for: kind),
-                    onToggle: { model.toggleEngine(kind) }
-                )
-            }
-            if model.tunnelKindsInProfile.isEmpty {
-                Text("配置里还没有隧道节点。在「代理」页或配置文件里添加 SDP / WireGuard / Tailscale 节点后，这里会出现对应的开关。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 12)
-            }
-        }
-    }
-
-    private func statusColor(for kind: String) -> Color {
-        guard model.isEngineOn(kind) else { return .secondary }
-        switch kind {
-        case "wg": return model.wgStatus == "已连接" ? .green : .secondary
-        case "ts": return model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty
-            ? .orange : .green
-        default:
-            switch model.state {
-            case "connected": return .green
-            case "scanning", "checking": return .orange
-            case "offline": return .red
-            default: return .secondary
-            }
-        }
-    }
-
-    private var sdpStatus: String {
-        switch model.state {
-        // username 是登录凭据里的用户标识（形如 -10232068），对用户没有意义，
-        // 概览卡片只显示状态；真实账号信息在 SDP 页里以「账号」呈现。
-        case "connected": return "已登录"
-        case "scanning": return "等待扫码"
-        case "checking": return "认证中"
-        case "offline": return "已掉线"
-        default: return "未登录"
-        }
-    }
-
-    private var sdpStatusColor: Color {
-        switch model.state {
-        case "connected": return .green
-        case "offline": return .red
-        case "scanning", "checking": return .blue
-        default: return .secondary
-        }
-    }
-
-    private var wgStatus: String {
-        // 显示真实连接状态，不是配置名：概览卡片要回答「现在通不通」，
-        // 配置名在 WireGuard 页的配置区里已经有了。
-        if !model.wgActive { return "未启用" }
-        if !model.wgError.isEmpty { return "配置错误" }
-        return model.wgStatus
-    }
-
-    private var tsStatus: String {
-        if model.tsNeedsRelocation { return "需移到「应用程序」" }
-        if !model.tsLoginURL.isEmpty { return "等待浏览器授权" }
-        if !model.tsBackendState.isEmpty {
-            return TSBackendState.localized(model.tsBackendState)
-        }
-        return model.tsActive ? (model.tsSelfIP == "-" ? "已启用" : model.tsSelfIP) : "未启用"
-    }
-
-    private var tsStatusColor: Color {
-        if model.tsNeedsRelocation { return .orange }
-        if model.tsBackendState == "Running" { return .green }
-        if !model.tsLoginURL.isEmpty || model.tsBackendState == "NeedsLogin" { return .orange }
-        return model.tsActive ? .green : .secondary
-    }
-}
-
-struct FeatureCard: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let title: String
-    let symbol: String
-    let active: Bool
-    let status: String
-    let statusColor: Color
-    let onToggle: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundColor(active ? .accentColor : .secondary)
-                Text(title).font(.system(size: 13, weight: .semibold))
-                Spacer()
-            }
-
-            Text(status)
-                .font(.system(size: 11))
-                .foregroundColor(statusColor)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: 0)
-
-            HStack {
-                Text(active ? "参与这条隧道" : "未参与")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Toggle("", isOn: Binding(get: { active }, set: { _ in onToggle() }))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(colorScheme == .light
-                      ? Color(nsColor: .windowBackgroundColor).opacity(0.55)
-                      : Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            // 未启用时也要有可见边框：之前用 clear，关掉开关卡片就像消失了
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(
-                    active ? Color.accentColor.opacity(0.45)
-                           : Color.primary.opacity(colorScheme == .light ? 0.10 : 0.06),
-                    lineWidth: 1
-                )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

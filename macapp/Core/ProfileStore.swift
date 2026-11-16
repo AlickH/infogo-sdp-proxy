@@ -323,6 +323,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         persistMerged()
     }
 
+    /// 删除一个本地节点（对应的 SDP / WG / TS 配置被删除时调用）。
+    /// 只动本地节点；订阅里同名的节点会在下次载入时重新合并。
+    func removeLocalProxy(name: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard localProxies.removeValue(forKey: name) != nil else { return }
+        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
+        profile.proxies.removeAll { $0.name == name }
+        rebuildEffective()
+        persistMerged()
+    }
+
     /// 更新档案的修改时间并落盘目录
     private func touchEntry(_ id: String) {
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }

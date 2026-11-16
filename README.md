@@ -343,7 +343,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 
 | 文件 | 作用 |
 |---|---|
-| `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + `features` 开关 |
+| `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 按配置档案的节点建引擎 |
 | `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
 | `ne/Merged/SDPEngine.swift` | SDP 引擎：socketpair + hev（lwIP + SOCKS5）代理管道 |
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
@@ -368,8 +368,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
 | `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
 | `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |
-| `macapp/MergedTunnel.swift` | 合并隧道门面：旧配置迁移、功能开关、`providerConfiguration` 下发 |
-| `macapp/{NEManager,WGManager,TSManager}.swift` | 三个功能各自的配置 / 状态 / 日志 / 安装 |
+| `macapp/MergedTunnel.swift` | 合并隧道门面：运行时节点配置、规则、`providerConfiguration` 下发 |
+| `macapp/{NEManager,WGManager,TSManager}.swift` | SDP / WG / TS 节点的配置 / 状态 / 日志 |
 | `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/SDP.app`（App + SDPNE 一起签名） |
 | `scripts/notarize.sh` | ZIP → `asc` 公证 → staple → Gatekeeper 校验 |
 | `scripts/build-tsbridge.sh` | 用 gomobile 编译 `Tsbridge.xcframework`（full/lite，支持 `TSBRIDGE_TAGS`） |
@@ -397,16 +397,15 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 真实节点协议验证（不经 NE） |
 | `Tools/Blake3Check` | BLAKE3 对官方向量的自检（ss2022 用） |
 
-App 侧只通过 `sendProviderMessage` 与扩展通信，不走 HTTP；三个功能共用一条隧道，
+App 侧只通过 `sendProviderMessage` 与扩展通信，不走 HTTP；所有节点共用一条隧道，
 消息用 `<engine>:` 前缀寻址：
 
 ```
 Views.swift (SDP / WireGuard / Tailscale 三个 tab)
-  → AppModel.toggleNE() / toggleWG() / toggleTS()
-  → NEManager / WGManager / TSManager
-  → MergedTunnel.shared.set("sdp" | "wg" | "ts", enabled: ...)  ← 单条 NETunnelProviderManager
-  → SDPNE.MergedProvider（providerConfiguration["features"] = ["sdp","wg","ts"]）
-  → PacketDispatcher → SDPEngine / WGEngine / TSEngine
+  → AppModel → NEManager / WGManager / TSManager
+  → MergedTunnel.shared.setNodeConfig(节点名, config)  ← 单条 NETunnelProviderManager
+  → SDPNE.MergedProvider（按 profile.proxies 建引擎）
+  → PacketDispatcher → SDPEngine / WGEngine / TSEngine / …
        "ts:status"   → TSRuntimeStatus JSON（backendState / selfIPs / authURL / tailnet / peers / rxBytes / txBytes）
        "ts:logout"   → 清除登录态
        "wg:..." / "sdp:..." → 对应引擎
@@ -467,7 +466,7 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 
    `Tools/TSBridgeRuntime.swift` 已经作为 SDPNE 的编译源挂在 `project.yml` 里，
    `-framework Tsbridge` 与 framework 搜索路径也在同一处配置，不再需要单独编译
-   某个「TSNE 二进制」。三个功能由 `providerConfiguration["features"]` 决定启用哪些。
+   某个「TSNE 二进制」。扩展按配置档案里的节点建引擎，没有独立的功能开关。
 
 4. profile 只需要两个：`build/profiles/{app,ne}.provisionprofile`
    （旧的三扩展方案要四个，`wg` / `ts` 已随合并删除）。
@@ -562,5 +561,5 @@ swiftc -parse-as-library -target arm64-apple-macosx13.0 \
 | Tailscale Go 引擎 framework | 已完成：`build-tsbridge.sh` 产出 104MB xcframework，Swift 可链接并调用 |
 | IP 包转发（tun.Device ↔ packetFlow，经 dispatcher） | 已实现，编译 + 单测通过；**待真机 NE 环境验证** |
 | Developer ID 签名 / 公证 / staple | 已完成：单扩展发行包 Accepted，`stapler validate` 通过 |
-| 合并后运行时正确性 | **待验证**：三引擎路由/DNS 合并、功能开关互不影响均未经真机验证 |
+| 合并后运行时正确性 | **待验证**：多引擎路由/DNS 合并未经完整真机验证 |
 | `dist/SDP.app` 与源码的一致性 | **已过期**：现存公证件早于 4 处 Manager 逻辑修复，发行前需重建 + 重新公证 |

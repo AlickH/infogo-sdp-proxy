@@ -124,7 +124,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     static var logPath: String { SharedStore.tsLogPath }
 
     @Published var statusText = "未启用"
-    @Published var active = false
     @Published var error = ""
     @Published var configs: [TSConfig] = []
     @Published var activeID: UUID?
@@ -144,6 +143,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private var refreshScheduled = false
     private var logFileBytes = -1
     private var pollTimer: Timer?
+    private var lastConnected = false
     private var lastRuntimeLine = ""
     /// 上一次记录的在线节点 IP，用于只在集合变化时打日志
     private var lastOnlinePeerIPs: [String] = []
@@ -312,15 +312,15 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         log("删除配置: \(doomed.displayName)")
         let wasActive = (activeID == id)
         configs.removeAll { $0.id == id }
+        // 配置即节点：删配置时把档案里对应的节点一起摘掉
+        MergedTunnel.shared.removeNodeConfig(doomed.displayName)
         if wasActive {
             activeID = configs.first?.id
             persist()
             if let c = activeConfig, c.valid {
                 configureAndStart()
             } else {
-                MergedTunnel.shared.set("ts", enabled: false)
-                MergedVPN.shared.applyFeaturesLive()
-                active = false
+                MergedVPN.shared.applyConfigLive()
                 statusText = "未启用"
                 clearRuntime()
             }
@@ -330,12 +330,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     // MARK: - 连接
-
-    func enable() {
-        MergedTunnel.shared.set("ts", enabled: true)
-        statusText = "正在配置…"
-        configureAndStart()
-    }
 
     /// 把自身拷进 /Applications 再重启——系统扩展激活的前置条件
     func relocateToApplications() {
@@ -377,18 +371,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 }
             }
         }
-    }
-
-    func disable() {
-        log("关闭 Tailscale 功能")
-        cancelAppLogin()
-        MergedTunnel.shared.set("ts", enabled: false)
-        // 只写共享配置，不碰 NE：功能开关不决定隧道生死。
-        MergedVPN.shared.applyFeaturesLive()
-        active = false
-        statusText = "已关闭"
-        stopPolling()
-        clearRuntime()
     }
 
     /// 打开扩展返回的交互式登录链接（SSO）
@@ -517,13 +499,12 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         autoOpenLogin = true
-        MergedTunnel.shared.set("ts", enabled: true)
         let needsStart = backendState.isEmpty
             || backendState == "NoState" || backendState == "Stopped"
         if needsStart {
             configureAndStart()
         } else {
-            MergedVPN.shared.applyFeaturesLive()
+            MergedVPN.shared.applyConfigLive()
         }
         log("扩展里有 Tailscale 引擎「\(tsName)」，通过它发起登录")
         startPolling()
@@ -643,8 +624,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // 不启停隧道。之后（或正在跑的）扩展用自己的引擎读同一 stateDir，
         // 直接 Running，不会再走一次授权。
         if let cfg = activeConfig, cfg.valid { writeNodeConfig(cfg) }
-        MergedTunnel.shared.set("ts", enabled: true)
-        MergedVPN.shared.applyFeaturesLive { [weak self] in
+        MergedVPN.shared.applyConfigLive { [weak self] in
             guard let self else { return }
             self.startPolling()
             self.refresh()
@@ -794,32 +774,27 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
             }) else {
                 self.statusText = "未启用"
-                self.active = false
                 self.clearRuntime()
                 return
             }
             self.manager = mgr
-            // 共享隧道连着不代表 Tailscale 功能开着；以 features 为准。
-            let on = MergedTunnel.shared.isEnabled("ts")
             switch mgr.connection.status {
             case .connected:
-                if on && !self.active {
+                if !self.lastConnected {
                     self.log("隧道已连接")
                     self.lastRuntimeLine = ""
                 }
-                self.statusText = on ? "已连接" : "未启用（Tailscale 功能已关闭）"
-                self.active = on
-                if on { self.startPolling() } else { self.stopPolling(); self.clearRuntime() }
+                self.lastConnected = true
+                self.statusText = "已连接"
+                self.startPolling()
             case .connecting, .reasserting:
                 self.statusText = "正在连接…"
-                self.active = on
             case .disconnecting:
                 self.statusText = "正在断开…"
-                self.active = false
             default:
-                if self.active { self.log("隧道已断开") }
+                if self.lastConnected { self.log("隧道已断开") }
+                self.lastConnected = false
                 self.statusText = "已关闭"
-                self.active = false
                 self.stopPolling()
                 self.clearRuntime()
             }
@@ -842,18 +817,17 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         writeNodeConfig(cfg)
 
         // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
-        MergedVPN.shared.applyFeaturesLive { [weak self] in
+        MergedVPN.shared.applyConfigLive { [weak self] in
             guard let self else { return }
             self.startPolling()
             self.refresh()
         }
     }
 
-    /// 把当前配置写成扩展能读的节点配置（按配置档案里的代理名）。
+    /// 把当前配置写成扩展能读的节点配置。
     ///
     /// 档案里还没有 Tailscale 节点时补建一个：扩展只从 `profile.proxies`
-    /// 建引擎，没有节点就没有 TS 引擎——这正是「功能开着、登录按钮却一直
-    /// 走 provider 命令且永远拿不到链接」的原因。
+    /// 建引擎，没有节点就没有 TS 引擎。
     private func writeNodeConfig(_ cfg: TSConfig) {
         // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
@@ -865,27 +839,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
-        var names = MergedTunnel.shared.proxyNames(ofType: "tailscale")
-        if names.isEmpty {
-            let name = cfg.displayName
-            var fields: [String: String] = [
-                "controlURL": cfg.controlURL,
-                "authKey": cfg.authKey,
-                "hostname": cfg.hostname,
-                "routes": cfg.routes,
-                "acceptDNS": cfg.acceptDNS ? "true" : "false",
-            ]
-            if let mtu = Int(cfg.mtu), mtu >= 576 { fields["mtu"] = String(mtu) }
-            ProfileStore.shared.upsertLocalProxy(
-                Profile.Proxy(name: name, type: "tailscale", fields: fields))
-            log("配置档案里没有 Tailscale 节点，已创建「\(name)」")
-            names = [name]
-        }
-
         // 键必须与配置文件里该代理的名字一致（扩展按 proxy.name 查）
-        for name in names {
-            MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
-        }
+        let name = MergedTunnel.shared.ensureNode(
+            kind: "ts", type: "tailscale", name: cfg.displayName, config: providerConfig)
+        MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
     }
 
     private func splitList(_ s: String) -> [String] {
