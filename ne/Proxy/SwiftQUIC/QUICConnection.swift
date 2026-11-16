@@ -218,6 +218,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var peerTransportParameters: QUICPeerTransportParameters?
     private var localActiveConnectionIDLimit: UInt64 = 4
     private var peerConnectionIDs: [UInt64: PeerConnectionID] = [:]
+    /// 对端通过 retire_prior_to 要求退休的最高序列。用它判断重排/迟到的
+    /// NEW_CONNECTION_ID 是否已经过期（RFC 9000 §19.15）。
+    private var peerRetirePriorTo: UInt64 = 0
+    /// 已经排进可靠控制队列的 RETIRE_CONNECTION_ID。重复的 NEW_CONNECTION_ID
+    /// 会反复命中同一条过期序列，不能每次都再发一遍 RETIRE。
+    private var retiredPeerCIDs: Set<UInt64> = []
     private var currentDestinationCIDSequence: UInt64 = 0
     /// 本端发给对端的 CID 池：sequence -> CID。服务端在每条新路径上需要
     /// 一个独立的 client CID 才能回 PATH_RESPONSE（RFC 9000 §9.5）。
@@ -811,34 +817,68 @@ final class SwiftQUICConnection: @unchecked Sendable {
                  code: .protocolViolation)
             return
         }
-        if let existing = peerConnectionIDs[sequence], existing.cid != cid {
-            fail(.protocolViolation("NEW_CONNECTION_ID 序列号重复"),
-                 code: .protocolViolation)
+        // RFC 9000 §19.15：retire_prior_to 大于 sequence 属于帧编码错误。
+        guard retirePriorTo <= sequence else {
+            fail(.protocolViolation("NEW_CONNECTION_ID 的 retire_prior_to 大于 sequence"),
+                 code: .frameEncodingError)
             return
         }
+        // 丢包重传会让同一个 NEW_CONNECTION_ID 重复到达。重复帧不增加活跃
+        // CID 数，必须按幂等处理，否则会把重传误判成超限并断开连接。
+        if let existing = peerConnectionIDs[sequence] {
+            guard existing.cid == cid, existing.resetToken == token else {
+                fail(.protocolViolation("NEW_CONNECTION_ID 序列号重复但内容不一致"),
+                     code: .protocolViolation)
+                return
+            }
+            return
+        }
+        // 已经用过或已经被 retire_prior_to 退休的序列（含重排迟到的帧）：
+        // 不再占用活跃 CID 名额，直接回 RETIRE（RFC 9000 §19.15）。
+        let retiredUpTo = max(peerRetirePriorTo, currentDestinationCIDSequence)
+        if sequence < retiredUpTo {
+            retirePeerConnectionID(sequence, reason: "stale")
+            return
+        }
+        if sequence == currentDestinationCIDSequence {
+            // 当前正在用的 CID 的重传；内容必须一致。
+            guard serverConnectionID == cid else {
+                fail(.protocolViolation("NEW_CONNECTION_ID 重复了当前 CID 序列但内容不一致"),
+                     code: .protocolViolation)
+                return
+            }
+            return
+        }
+        // retire_prior_to 先于计数生效：对端用 retire_prior_to 腾出位置是合法
+        // 的，活跃 CID 数要按退休之后算。
+        if retirePriorTo > peerRetirePriorTo {
+            peerRetirePriorTo = retirePriorTo
+        }
+        for old in peerConnectionIDs.keys where old < retirePriorTo {
+            peerConnectionIDs.removeValue(forKey: old)
+            retirePeerConnectionID(old, reason: "retire_prior_to")
+        }
         // 活跃 CID = 当前使用的 1 个 + 已存但未用的；再加这一个。
-        if peerConnectionIDs.count + 2 > Int(localActiveConnectionIDLimit) {
-            fail(.protocolViolation(
-                "对端提供的 CID 超过 active_connection_id_limit"),
-                 code: .connectionIDLimitError)
+        // retire_prior_to 把当前 CID 也退休掉时，新 CID 会顶上成为当前 CID，
+        // 计数不再额外 +1。
+        let currentRetired = retirePriorTo > currentDestinationCIDSequence
+        let activeAfterAdd = peerConnectionIDs.count + 1 + (currentRetired ? 0 : 1)
+        guard activeAfterAdd <= Int(localActiveConnectionIDLimit) else {
+            // 对端确实发多了：忽略这个 CID 比断开连接合理，连接本身不受影响
+            // （只是少一个可迁移的 CID）。
+            log("NEW_CONNECTION_ID seq=\(sequence) 超过 active_connection_id_limit="
+                + "\(localActiveConnectionIDLimit)，忽略")
+            qlog?.event("transport:new_connection_id_dropped", [
+                "sequence": sequence, "retire_prior_to": retirePriorTo,
+                "limit": localActiveConnectionIDLimit,
+            ])
             return
         }
         peerConnectionIDs[sequence] = PeerConnectionID(cid: cid, resetToken: token)
         qlog?.event("transport:new_connection_id", [
             "sequence": sequence, "retire_prior_to": retirePriorTo,
         ])
-        for old in peerConnectionIDs.keys where old < retirePriorTo {
-            peerConnectionIDs.removeValue(forKey: old)
-            enqueueReliableControl(.retireConnectionID(old))
-            qlog?.event("transport:retire_connection_id",
-                        ["sequence": old, "reason": "retire_prior_to"])
-        }
-        if retirePriorTo > currentDestinationCIDSequence {
-            guard let replacement = peerConnectionIDs.keys.sorted().first else {
-                fail(.protocolViolation("retire_prior_to 之后没有可用 CID"),
-                     code: .connectionIDLimitError)
-                return
-            }
+        if currentRetired, let replacement = peerConnectionIDs.keys.sorted().first {
             switchDestinationConnectionID(sequence: replacement)
             sendPending()
         }
@@ -895,11 +935,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let previous = currentDestinationCIDSequence
         serverConnectionID = next.cid
         currentDestinationCIDSequence = sequence
-        enqueueReliableControl(.retireConnectionID(previous))
+        retirePeerConnectionID(previous, reason: "rotated")
         stats.connectionIDRotations += 1
         qlog?.event("transport:connection_id_rotated", [
             "sequence": sequence, "retired": previous,
         ])
+    }
+
+    /// RFC 9000 §19.16：对端序列只能 RETIRE 一次；重复的 NEW_CONNECTION_ID
+    /// 可能反复命中同一序列，去重避免控制帧膨胀。
+    private func retirePeerConnectionID(_ sequence: UInt64, reason: String) {
+        guard retiredPeerCIDs.insert(sequence).inserted else { return }
+        enqueueReliableControl(.retireConnectionID(sequence))
+        qlog?.event("transport:retire_connection_id",
+                    ["sequence": sequence, "reason": reason])
     }
 
     private func sendPathChallenge(_ migration: PendingMigration) {
@@ -960,7 +1009,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             serverConnectionID = migration.connectionID
             currentDestinationCIDSequence = sequence
             peerConnectionIDs.removeValue(forKey: sequence)
-            enqueueReliableControl(.retireConnectionID(previous))
+            retirePeerConnectionID(previous, reason: "migrated")
             stats.connectionIDRotations += 1
             qlog?.event("transport:connection_id_rotated", [
                 "sequence": sequence, "retired": previous,

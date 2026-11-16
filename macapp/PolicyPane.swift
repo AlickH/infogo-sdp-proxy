@@ -72,7 +72,7 @@ struct PolicyPane: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Text("· \(group.type.uppercased()) · \(group.proxies.count)")
+                Text("· \(group.typeLabel) · \(group.proxies.count)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -320,7 +320,7 @@ struct PolicyGroupSheet: View {
     }
 
     private var subtitle: String {
-        var parts = ["\(group.type.uppercased()) · \(group.proxies.count) 个成员"]
+        var parts = ["\(group.typeLabel) · \(group.proxies.count) 个成员"]
         if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
             parts.append("强制：\(forced)")
         } else if isSelect, !selection.isEmpty {

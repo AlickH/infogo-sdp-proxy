@@ -58,18 +58,34 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 
 NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 TUN。所以代理放进 NE，回环问题从根上消失。
 
-## 现状与迁移缺口
+## 迁移状态
 
-以下仍在主 App，属于待迁移项（按影响排序）：
+### 已完成
 
-| 组件 | 位置 | 现状 |
+| 组件 | 位置 | 说明 |
 |---|---|---|
-| `ProxyServer`（SOCKS5 / HTTP 监听） | `macapp/Core/ProxyServer.swift` | 待迁入 NE |
-| `Gateway`（SDP 网关拨号） | `macapp/Core/Gateway.swift` | 待迁入或改为复用 NE 引擎 |
-| 会话保活检查 | `macapp/SDPApp.swift` | 主 App 退出后停止 |
-| 订阅自动刷新 | `ProxyServer` / `ProfileStore` | 主 App 退出后停止 |
+| 本地 HTTP 代理 | `ne/Merged/LocalProxyServer.swift` | 主 App 的 `ProxyServer` 已删除；11096 由 NE 提供 |
+| SDP 协议实现 | `ne/Proxy/SDP/` | `Gateway`、`RuleStore` 一并迁入 |
+| 各协议实现 | `ne/Proxy/<协议>/` | 13 个模块目录 |
 
-已确认可行：`SDPEngine.startSocks()` 就在 NE 里监听 `127.0.0.1:11097`，沙箱允许；`NWConnection` 在 NE 里已被各处引擎广泛使用。
+### 有意留在主 App
+
+| 组件 | 理由 |
+|---|---|
+| **会话保活与 token 续期** | 主 App 持有登录态与 API 客户端。NE 没有登录能力，无法自己续期。主 App 退出后 token 过期，SDP 节点会失效——这是**已知且可接受**的限制，因为退出等于用户主动关闭。 |
+| **订阅拉取与缓存** | NE 启动时网络未就绪、DNS 接管正在初始化，此时拉订阅会全部超时（实测 4 个源全返回 0）。缓存就绪后 NE 只读缓存。 |
+| 策略表拉取 | 同登录态，需要 API 客户端。 |
+
+### 已知限制
+
+主 App 退出后：
+
+- ✅ 隧道继续运行，分流规则、各协议引擎不受影响
+- ✅ 本地代理（11096）继续可用
+- ❌ token 到期后无法续期 → SDP 节点失效
+- ❌ 订阅不会自动刷新（已有缓存仍可用）
+
+要消除前两条，需要把 API 客户端与登录态搬进 NE，属于独立的较大改动。
 
 ## 新增功能时的自检
 

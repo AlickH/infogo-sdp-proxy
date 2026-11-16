@@ -314,9 +314,18 @@ final class RuleEngine {
     /// 规则表的稳定指纹：用于判断重建结果是否与当前生效的一致。
     /// 只取「规则内容 → 出站」的映射，命中计数不参与。
     func signature() -> String {
+        // **只算规则内容，不算出站。**
+        //
+        // 策略组的当前出口随时在变（url-test 每次测速都可能换），而出站
+        // 解析本来就发生在每次命中时（见 `resolved`）。把出站算进签名会让
+        // 每次组切换都判定为「规则表变了」，触发全表重建——3 万条规则、
+        // 每 2 秒一次，CPU 直接打满、网络卡死（实测症状就是 VPN 卡住）。
+        //
+        // 规则内容变化（改了配置、订阅刷新）才需要重建。
         var parts: [String] = []
-        for r in rules { parts.append("\(r.source)=>\(r.outbound.displayName)") }
-        if let f = finalRule { parts.append("FINAL=>\(f.outbound.displayName)") }
+        parts.reserveCapacity(rules.count + 1)
+        for r in rules { parts.append(r.source) }
+        if let f = finalRule { parts.append("FINAL:" + f.source) }
         return parts.joined(separator: "|")
     }
 

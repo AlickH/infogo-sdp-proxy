@@ -730,12 +730,41 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 重建代价很低（规则百来条，RULE-SET 有缓存不会重复下载），
     /// 2 秒一次对 CPU 毫无压力。只在结论**确实变了**时才替换，
     /// 避免无谓的锁竞争。
+    /// 上次规则表构建用的输入指纹。
+    ///
+    /// `refreshRuleTable` 每 2 秒调用一次，而一次 `RuleEngine.build` 要展开
+    /// 三万条规则（含通配符正则编译）——无条件重建会把 CPU 打满，表现就是
+    /// VPN 卡死。这里先比输入指纹，没变就完全跳过构建。
+    private var lastRuleInputs: String = ""
+
+    private func ruleInputFingerprint(profile: Profile, cfg: [String: Any]) -> String {
+        // 只取影响规则表内容的输入：规则原文、策略组定义、组的手动选择、
+        // 引擎名称（引擎路由会变成规则）。
+        //
+        // **不包含**策略组当前选中的节点：出站在每次命中时重新解析，
+        // 组切换不需要重建规则表。
+        let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        let selPart = selections.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+        let groupPart = profile.proxyGroups
+            .map { "\($0.name):\($0.type):\($0.proxies.joined(separator: "+")):\($0.use.joined(separator: "+"))" }
+            .joined(separator: ";")
+        let enginePart = engines.map(\.name).sorted().joined(separator: ",")
+        return "\(profile.rules.count)|\(profile.rules.hashValue)|"
+             + "\(groupPart.hashValue)|\(selPart)|\(enginePart)"
+    }
+
     private func refreshRuleTable() {
         guard let d = dispatcher else { return }
         let profile = Self.loadProfile()
         let engineList = engines
         guard !engineList.isEmpty else { return }
         let cfg = SharedStore.readConfig() ?? [:]
+
+        // 输入没变就跳过：省掉三万条规则的重建与日志
+        let fingerprint = ruleInputFingerprint(profile: profile, cfg: cfg)
+        guard fingerprint != lastRuleInputs else { return }
+        lastRuleInputs = fingerprint
 
         // 组选择随配置下发（ne-config.json 的 selections 字段）
         let selections = (cfg["selections"] as? [String: String]) ?? [:]

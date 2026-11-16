@@ -751,6 +751,17 @@ struct Profile: Equatable {
             let t = type.lowercased()
             return t == "url-test" || t == "smart"
         }
+
+        /// 界面上显示的组类型标签。
+        ///
+        /// `smart` 要标注真实行为：mihomo 上游没有这个类型，它是
+        /// vernesong 分支独有的一套实现（LightGBM 模型 + 历史统计 + 按 ASN
+        /// 分别排名），我们没有、也不打算仿制。这里按 url-test 的「取最低
+        /// 延迟」处理，界面上直说，避免「智能」二字误导用户以为有更复杂的
+        /// 选路逻辑。
+        var typeLabel: String {
+            type.lowercased() == "smart" ? "SMART(按延迟)" : type.uppercased()
+        }
     }
 }
 

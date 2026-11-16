@@ -361,9 +361,12 @@ connection.rotateConnectionID()                            // 主动换一个对
   受对端 `active_connection_id_limit` 限制）。RFC 9000 §9.5 要求每条路径使用独立
   CID：没有本端备用 CID 时，aioquic 服务端无法在新路径上回 PATH_RESPONSE，
   迁移验证会超时；
-- `NEW_CONNECTION_ID` 重复序列号、CID 长度、超出本端
-  `active_connection_id_limit` 都按协议错误处理；`retire_prior_to` 推进时
-  先切换到合法 CID，再 RETIRE 旧序列；
+- `NEW_CONNECTION_ID` 的 CID 长度非法、同一序列号内容不一致按协议错误处理；
+  重复序列号（丢包重传导致的重复帧）按幂等忽略 —— 重复帧不增加活跃 CID 数，
+  把它当成超限会让一条正常的连接反复断开。真正超过本端
+  `active_connection_id_limit` 时只忽略该 CID（降级，不断连）；
+  `retire_prior_to` 推进时先按它退休旧序列（再算活跃数），然后切换到合法 CID 并
+  RETIRE 当前序列；已退休/已过期的序列迟到或重传时只回 RETIRE，不占活跃名额；
 - 迁移流程：创建新的 NWConnection（系统分配新源端口）→ 用对端
   NEW_CONNECTION_ID 里的下一个 CID 发 PATH_CHALLENGE（0.5 秒重试，最多
   3 次）→ 收到匹配的 PATH_RESPONSE 后切换 active 路径、RETIRE 旧 CID、
