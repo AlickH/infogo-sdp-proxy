@@ -35,6 +35,10 @@ struct ProxiesPane: View {
                             icon: icon(for: p.type))
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("编辑…") { editingProxy = p.name }
+                        Button("删除", role: .destructive) { deleteProxy(p.name) }
+                    }
                 }
             } header: {
                 Text("代理")
@@ -179,6 +183,13 @@ struct ProxiesPane: View {
         case "tailscale", "ts": return "network"
         default: return "globe"
         }
+    }
+
+    /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。
+    private func deleteProxy(_ name: String) {
+        let subscribed = store.entries.first { $0.id == store.activeID }?.mode == .subscription
+        store.removeProxy(name: name)
+        MergedVPN.shared.applyConfigLive()
     }
 
     private func refresh(_ name: String) {

@@ -334,6 +334,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         persistMerged()
     }
 
+    /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
+    /// 订阅节点删掉后，下次刷新订阅会重新出现——这一点由调用方提示用户。
+    func removeProxy(name: String) {
+        lock.lock(); defer { lock.unlock() }
+        localProxies.removeValue(forKey: name)
+        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
+        profile.proxies.removeAll { $0.name == name }
+        // 组里也一并摘掉，否则规则引用到组时会落到空成员
+        for i in profile.proxyGroups.indices {
+            profile.proxyGroups[i].proxies.removeAll { $0 == name }
+        }
+        rebuildEffective()
+        persistMerged()
+    }
+
     /// 更新档案的修改时间并落盘目录
     private func touchEntry(_ id: String) {
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
