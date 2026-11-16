@@ -653,6 +653,7 @@ struct RuleEditSheet: View {
         "GEOIP",
         "PORT",
         "PROTOCOL",
+        "USER-AGENT",
         "RULE-SET",
         "MATCH",
     ]
@@ -758,6 +759,7 @@ struct RuleEditSheet: View {
         case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
         case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
         case "PROTOCOL": return "按连接协议匹配，仅 TCP / UDP / DNS"
+        case "USER-AGENT": return "按 User-Agent 匹配（大小写敏感，支持 * 和 ?）。仅对走系统代理的流量生效：客户端要在 CONNECT 请求里带上 UA 才可见"
         case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
         case "RULE-SET": return "引用 rule-providers 里的规则集，值填名称或规则集 URL"
         case "MATCH": return "兜底：其余全部流量都走它，始终排在最后"
@@ -775,6 +777,7 @@ struct RuleEditSheet: View {
         case "PORT", "DEST-PORT": return "8080 或 100-200 或 >=50000"
         case "IP-CIDR6": return "2001:db8::/32"
         case "PROTOCOL": return "TCP"
+        case "USER-AGENT": return "Instagram*"
         case "DOMAIN-WILDCARD": return "api-*.example.com"
         case "RULE-SET": return "规则集名称，或 https://…/rules.yaml"
         default: return ""

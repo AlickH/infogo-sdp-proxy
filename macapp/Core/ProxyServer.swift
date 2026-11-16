@@ -11,6 +11,8 @@ final class ProxyServer: @unchecked Sendable {
     private var httpListener: NWListener?
     private var ruleListener: NWListener?
     private let queue = DispatchQueue(label: "sdp.proxy", attributes: .concurrent)
+    /// USER-AGENT 规则。由配置变更时刷新；为空表示没有这类规则。
+    private var userAgentRules: [UserAgentRules.Rule]?
     private(set) var running = false
 
     init(engine: Engine) {
@@ -33,6 +35,7 @@ final class ProxyServer: @unchecked Sendable {
                 Task { await self?.handleRule(conn) }
             }
             running = true
+            reloadUserAgentRules()
             engine.log("[代理] SOCKS5 :\(socksPort) / HTTP :\(httpPort) / 规则 :\(rulePort)")
         } catch {
             engine.log("[代理] 启动失败: \(error)")
@@ -42,6 +45,21 @@ final class ProxyServer: @unchecked Sendable {
     func stop() {
         socsListener?.cancel(); httpListener?.cancel(); ruleListener?.cancel()
         running = false
+    }
+
+    /// 从当前配置装载 USER-AGENT 规则。
+    ///
+    /// 读 `mergedRules`（本地 + 订阅），与 NE 用的是同一份规则原文；
+    /// 这里只挑出 UA 类型，其它类型仍由扩展按目的地址判定。
+    func reloadUserAgentRules() {
+        let lines = ProfileStore.shared.mergedRules
+        let rules = UserAgentRules.compile(from: lines)
+        // 没有 UA 规则时置 nil，走 openUpstream 的快速路径，免得每条连接
+        // 都白跑一次匹配。
+        userAgentRules = rules.isEmpty ? nil : rules
+        if !rules.isEmpty {
+            engine.log("[UA规则] 已装载 \(rules.count) 条")
+        }
     }
 
     private func listen(port: UInt16, handler: @escaping (NWConnection) -> Void) throws -> NWListener {
@@ -60,7 +78,24 @@ final class ProxyServer: @unchecked Sendable {
 
     // MARK: - 路由
 
-    private func openUpstream(host: String, port: UInt16) async throws -> ByteStream {
+    private func openUpstream(host: String, port: UInt16,
+                              userAgent: String? = nil) async throws -> ByteStream {
+        // USER-AGENT 规则优先：它只有本地 HTTP 代理这条路径能判定
+        //（客户端在 CONNECT 里带的明文头）。命中了就直接决定直连还是进隧道，
+        // 不再走资源表——否则用户写的 UA 规则会被资源表的判定覆盖掉。
+        //
+        // 注意这里只能决定「进不进隧道」，决定不了进哪一条：
+        // 节点选择在扩展里按目的地址做。
+        if let uaRules = userAgentRules,
+           let direct = UserAgentRules.directDecision(uaRules, userAgent: userAgent) {
+            if direct {
+                engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 直连")
+                return try await dialDirect(host: host, port: port)
+            }
+            engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 进隧道")
+            // 落到下面的资源表判定：真正走哪条隧道仍由它决定
+        }
+
         let directDomains = engine.cfg.directDomains ?? []
         if store.isDirectDomain(host, directDomains: directDomains) {
             engine.log("[直连] \(host):\(port) (公网入口)")
@@ -194,7 +229,12 @@ final class ProxyServer: @unchecked Sendable {
                 let hp = target.split(separator: ":")
                 let host = String(hp[0])
                 let port = UInt16(hp.count > 1 ? (UInt16(hp[1]) ?? 443) : 443)
-                let up = try await openUpstream(host: host, port: port)
+                // CONNECT 请求头里的 UA 是明文——这是未解密 HTTPS 唯一能
+                // 拿到 UA 的地方。客户端不一定发，发不了就按无 UA 处理。
+                let ua = lines.first { $0.lowercased().hasPrefix("user-agent:") }
+                    .map { String($0.dropFirst("user-agent:".count))
+                        .trimmingCharacters(in: .whitespaces) }
+                let up = try await openUpstream(host: host, port: port, userAgent: ua)
                 try await stream.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                 await relay(stream, up)
                 return
@@ -206,7 +246,11 @@ final class ProxyServer: @unchecked Sendable {
                 return
             }
             let port = UInt16(url.port ?? 80)
-            let up = try await openUpstream(host: host, port: port)
+            // 明文 HTTP 的请求头里同样有 UA，一并交给规则判定。
+            let ua = lines.first { $0.lowercased().hasPrefix("user-agent:") }
+                .map { String($0.dropFirst("user-agent:".count))
+                    .trimmingCharacters(in: .whitespaces) }
+            let up = try await openUpstream(host: host, port: port, userAgent: ua)
             var originPath = url.path.isEmpty ? "/" : url.path
             if let q = url.query { originPath += "?" + q }
             var out = "\(method) \(originPath) HTTP/1.1\r\n"

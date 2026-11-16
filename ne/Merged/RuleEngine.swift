@@ -471,6 +471,11 @@ final class RuleEngine {
                 return nil
             }
             return RoutingRule(match: .protocol(name), outbound: outbound, source: source, policy: policy)
+        case .userAgent:
+            // USER-AGENT 只能由本地 HTTP 代理判定：扩展拿到的是裸 IP 包，
+            // HTTPS 是密文，看不到 UA。在扩展里明确跳过（App 侧另有
+            // UserAgentRules 处理），不静默当成别的类型。
+            return nil
         case .ruleSet, .match:
             return nil
         }
