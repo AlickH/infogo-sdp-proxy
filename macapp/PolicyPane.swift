@@ -1,111 +1,127 @@
 import SwiftUI
 
-/// 策略页：策略组（proxy-groups）。
+/// 策略页：先列组名，点进 sheet 再选具体节点。
 ///
-/// 一个组包含若干代理，规则引用组名而不是单个代理。这样切换出口
-/// 只改组内的选择，不用改规则。
-///
-/// 数据直接读写配置档案——组是配置的一部分，与代理、规则同源，
-/// 不存在另一套需要同步的节点列表。
+/// 之前每个组把成员直接铺在页面上，组一多就是一大片；而且 select 组的
+/// 当前出口混在卡片里，既不好找也不好点。现在一级只显示组名 + 当前出口，
+/// 点名称进 sheet 选节点，和「代理」页的列表/详情结构一致。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
+    @State private var editing: Profile.ProxyGroup?
+
     var body: some View {
-        // 与代理/规则/设置页同一套容器：Form(.grouped)
         Form {
             Section {
                 if store.effective.proxyGroups.isEmpty {
                     Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(store.effective.proxyGroups.enumerated()),
-                            id: \.element.id) { idx, group in
-                        groupCard(index: idx, group: group)
+                    ForEach(store.effective.proxyGroups) { group in
+                        Button {
+                            editing = group
+                        } label: {
+                            groupRow(group)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
             } header: {
                 Text("策略组")
             } footer: {
-                Text("规则引用组名；切换出口只改组成员选择，不用改规则。")
+                Text("规则引用组名；点名称进入后切换该组的出口节点。")
             }
         }
         .formStyle(.grouped)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("策略组").font(.system(size: 15, weight: .semibold))
-            Text("规则可以引用组名；切换出口只需改组内成员，不用改规则")
-                .font(.system(size: 11)).foregroundColor(.secondary)
+        .sheet(item: $editing) { group in
+            PolicyGroupSheet(model: model, group: group) { editing = nil }
         }
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 8) {
-            Text("还没有策略组")
-                .font(.system(size: 12)).foregroundColor(.secondary)
-            Text("在「配置」里用 proxy-groups 添加，例如：")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-            Text("""
-            proxy-groups:
-              - name: 自动
-                type: select
-                proxies: [wg-home, wg-office]
-            """)
-            .font(.system(size: 10, design: .monospaced))
-            .padding(8)
-            .background(Color.secondary.opacity(0.08))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func groupCard(index: Int, group: Profile.ProxyGroup) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(group.name).font(.system(size: 12, weight: .medium))
-                Text(group.type)
-                    .font(.system(size: 9)).foregroundColor(.secondary)
-                    .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Color.secondary.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                Spacer()
-            }
-            if group.proxies.isEmpty {
-                Text("没有成员").font(.system(size: 10)).foregroundColor(.secondary)
-            } else if group.type.lowercased() == "select" {
-                // select 组由用户手选；没选过时显示第一个成员作为实际生效值
-                HStack(spacing: 8) {
-                    Text("当前出口").font(.system(size: 10)).foregroundColor(.secondary)
-                    Picker("", selection: Binding(
-                        get: { MergedTunnel.shared.selection(for: group.name)
-                               ?? group.proxies.first ?? "" },
-                        set: { model.setGroupSelection(group.name, $0) }
-                    )) {
-                        ForEach(group.proxies, id: \.self) { m in
-                            Text(m).tag(m)
-                        }
-                    }
-                    .labelsHidden().frame(width: 160).font(.system(size: 11))
-                    Spacer()
+    private func groupRow(_ group: Profile.ProxyGroup) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(group.name).font(.system(size: 12, weight: .medium))
+                    Text(group.type)
+                        .font(.system(size: 9)).foregroundColor(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
                 }
-            } else {
-                Text(group.proxies.joined(separator: " → "))
-                    .font(.system(size: 10, design: .monospaced))
+                Text(currentExit(group))
+                    .font(.system(size: 10))
                     .foregroundColor(.secondary)
-                if group.type.lowercased() == "fallback" {
-                    Text("（按顺序取第一个健康的成员）")
-                        .font(.system(size: 9)).foregroundColor(.secondary)
-                } else if group.isAutoSelect {   // url-test / smart
-                    Text("（按实测延迟排序；未测到时用隧道活跃度）")
-                        .font(.system(size: 9)).foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(.secondary)
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 2)
+    }
+
+    private func currentExit(_ group: Profile.ProxyGroup) -> String {
+        if group.type.lowercased() == "select" {
+            let picked = MergedTunnel.shared.selection(for: group.name)
+                ?? group.proxies.first ?? ""
+            return picked.isEmpty ? "没有成员" : "当前出口：\(picked)"
+        }
+        if group.proxies.isEmpty { return "没有成员" }
+        return "\(group.proxies.count) 个成员 · \(group.type.lowercased() == "fallback" ? "按顺序取第一个健康" : "按延迟自动选")"
+    }
+}
+
+/// 单个策略组的详情：成员列表，select 组的当前项打勾。
+struct PolicyGroupSheet: View {
+    @ObservedObject var model: AppModel
+    let group: Profile.ProxyGroup
+    var onClose: () -> Void
+
+    private var isSelect: Bool { group.type.lowercased() == "select" }
+    private var selection: String {
+        MergedTunnel.shared.selection(for: group.name) ?? group.proxies.first ?? ""
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(group.proxies, id: \.self) { member in
+                    Button {
+                        guard isSelect else { return }
+                        model.setGroupSelection(group.name, member)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(member).font(.system(size: 12))
+                            Spacer()
+                            if isSelect && member == selection {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!isSelect)
                 }
+            } header: {
+                Text("成员（\(group.proxies.count)）")
+            } footer: {
+                Text(isSelect
+                     ? "点一个成员把它设为该组当前出口。"
+                     : "\(group.type) 组由引擎自动选择出口，这里只展示成员顺序。")
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
             }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.06))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .formStyle(.grouped)
+        .sheetChrome(confirmTitle: "完成",
+                     onCancel: onClose,
+                     cancelTitle: "关闭")
+        .frame(width: 460, height: 480)
     }
 }
