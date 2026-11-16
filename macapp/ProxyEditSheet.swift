@@ -299,6 +299,9 @@ struct SDPAuthSheet: View {
         .frame(width: 480, height: 460)
         .sheetChrome(confirmTitle: isScanning ? "刷新" : (hasNode ? "重新登录" : "创建"),
                      onCancel: { dismiss() },
+                     // 状态/资源面板不编辑任何内容，左侧按钮的语义是「完成」而不是
+                     // 「取消」；扫码流程里才是取消。
+                     cancelTitle: (hasNode && !isScanning) ? "完成" : "取消",
                      onConfirm: {
                          if isScanning { app.refreshQR() }
                          else if hasNode { app.relogin() }

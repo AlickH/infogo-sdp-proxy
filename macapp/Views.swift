@@ -1061,12 +1061,13 @@ extension View {
     /// 这一隐式转换，两个重载会互相歧义。
     func sheetChrome(confirmTitle: String = "完成",
                      onCancel: @escaping () -> Void,
+                     cancelTitle: String = "取消",
                      onConfirm: (() -> Void)? = nil,
                      @ViewBuilder actions: () -> some View = { EmptyView() }) -> some View {
         NavigationStack {
             self.toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消", action: onCancel)
+                    Button(cancelTitle, action: onCancel)
                 }
                 if let onConfirm {
                     ToolbarItem(placement: .confirmationAction) {
