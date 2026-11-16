@@ -256,9 +256,11 @@ struct Profile: Equatable {
                           help: "每隔多少秒发一次握手；在 NAT 后面时需要。"),
                 ]
             case "tailscale":
+                // 控制服务器不在面板里暴露：交互式登录走 Tailscale 官方控制面
+                // （tsnet 默认 controlplane.tailscale.com，授权链接由控制面下发，
+                // 客户端无法自己构造）。只有自建 Headscale 才需要改，直接在
+                // profile.yaml 里写 controlURL 即可。
                 return [
-                    .init("controlURL", "控制服务器",
-                          hint: "https://controlplane.tailscale.com", section: "服务器"),
                     .init("hostname", "设备名", section: "服务器"),
                     .init("authKey", "Auth Key", secret: true, section: "服务器"),
                     .init("mtu", "MTU", hint: "1280", section: "网络"),

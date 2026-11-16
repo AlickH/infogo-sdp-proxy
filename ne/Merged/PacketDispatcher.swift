@@ -758,9 +758,15 @@ final class PacketDispatcher {
                   text.lowercased().hasPrefix($0.name.lowercased() + ":")
               }),
               let colon = text.firstIndex(of: ":") else {
-            // 没前缀时交给第一个引擎，兼容旧的单引擎消息
-            if let first = list.first { first.handleMessage(data, completion: completion) }
-            else { completion(nil) }
+            // 没有「引擎名:」前缀时广播给所有引擎，取第一个非空回复。
+            // 节点名由用户随便改，调用方不一定知道当前引擎叫什么。
+            var reply: Data?
+            for e in list {
+                e.handleMessage(data) { r in
+                    if reply == nil, let r { reply = r }
+                }
+            }
+            completion(reply)
             return
         }
         let body = String(text[text.index(after: colon)...])

@@ -284,6 +284,13 @@ final class MergedTunnel: @unchecked Sendable {
     static func command(_ engine: String, _ body: String = "status") -> Data {
         Data("\(engine):\(body)".utf8)
     }
+
+    /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
+    /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
+    /// 避免命令前缀写死导致消息被静默丢弃。
+    static func broadcast(_ body: String) -> Data {
+        Data(body.utf8)
+    }
 }
 
 /// 一个可被规则引用的节点。

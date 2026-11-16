@@ -376,7 +376,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     func logout() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         log("请求退出登录")
-        try? session.sendProviderMessage(MergedTunnel.command(engineName, "logout")) { _ in }
+        try? session.sendProviderMessage(MergedTunnel.broadcast("logout")) { _ in }
     }
 
     /// 一键登录：点一下 → 激活扩展 / 建隧道 → 拿到 AuthURL 立刻开浏览器。
@@ -429,7 +429,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             log("请求交互式登录（引擎名 \(engineName)，\(needsStart ? "先启动引擎" : "引擎已在运行")）")
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
                 guard let self else { return }
-                try? session.sendProviderMessage(MergedTunnel.command(self.engineName, "login")) { _ in }
+                try? session.sendProviderMessage(MergedTunnel.broadcast("login")) { _ in }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                     self?.pollRuntime()
                 }
@@ -483,7 +483,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func pollRuntime() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        try? session.sendProviderMessage(MergedTunnel.command(engineName)) { [weak self] data in
+        try? session.sendProviderMessage(MergedTunnel.broadcast("status")) { [weak self] data in
             DispatchQueue.main.async { self?.handleRuntime(data) }
         }
     }
