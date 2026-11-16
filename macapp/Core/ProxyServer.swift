@@ -1,6 +1,18 @@
 import Foundation
 import Network
 
+/// 本地代理的错误。目前只有「被规则拒绝」一种——它需要与网络故障区分开，
+/// 否则调用方会把用户主动拦截当成上游不可用去重试。
+enum ProxyError: LocalizedError {
+    case rejectedByRule
+
+    var errorDescription: String? {
+        switch self {
+        case .rejectedByRule: return "已被规则拒绝"
+        }
+    }
+}
+
 /// 本地代理服务：SOCKS5(11095) / HTTP(11096) / 规则服务(28181)
 /// `@unchecked Sendable`：NWListener 的 @Sendable 回调需要把 self 带进 Task；
 /// 本类的可变状态（listener/running）只在 start/stop 中于主流程写入，符合「外部串行化」前提。
@@ -87,13 +99,18 @@ final class ProxyServer: @unchecked Sendable {
         // 注意这里只能决定「进不进隧道」，决定不了进哪一条：
         // 节点选择在扩展里按目的地址做。
         if let uaRules = userAgentRules,
-           let direct = UserAgentRules.directDecision(uaRules, userAgent: userAgent) {
-            if direct {
+           let action = UserAgentRules.decision(uaRules, userAgent: userAgent) {
+            switch action {
+            case .direct:
                 engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 直连")
                 return try await dialDirect(host: host, port: port)
+            case .reject:
+                engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 拒绝")
+                throw ProxyError.rejectedByRule
+            case .tunnel:
+                engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 进隧道")
+                // 落到下面的资源表判定：真正走哪条隧道仍由它决定
             }
-            engine.log("[UA规则] \(host):\(port) UA=\(userAgent ?? "") → 进隧道")
-            // 落到下面的资源表判定：真正走哪条隧道仍由它决定
         }
 
         let directDomains = engine.cfg.directDomains ?? []
@@ -273,8 +290,14 @@ final class ProxyServer: @unchecked Sendable {
             await relay(stream, up)
         } catch {
             engine.log("[HTTP] 处理失败: \(error)")
-            // 与 Go 版一致：CONNECT 与 absolute-form 失败都回 502
-            try? await stream.send(Data("HTTP/1.1 502 Bad Gateway\r\n\r\n".utf8))
+            // 被规则拒绝要回 403：客户端据此知道是主动拦截，而不是上游故障。
+            // 一律回 502 会让请求方以为服务不可用并反复重试。
+            let isReject = (error as? ProxyError).map {
+                if case .rejectedByRule = $0 { return true }
+                return false
+            } ?? false
+            let head = isReject ? "HTTP/1.1 403 Forbidden" : "HTTP/1.1 502 Bad Gateway"
+            try? await stream.send(Data((head + "\r\n\r\n").utf8))
             conn.cancel()
         }
     }

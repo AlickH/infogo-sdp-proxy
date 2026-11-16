@@ -43,6 +43,18 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     private static let onDemandKey = "sdp.merged.onDemand"
     @Published private(set) var onDemand: Bool
 
+    /// **代理接管优先**：在 TUN 全局接管之外，同时让系统走我们的本地代理。
+    ///
+    /// 与 Surge 的「代理接管优先」同义：能走系统代理的 App 直接给出域名和
+    /// 请求头，省掉「包 → 用户态重组 → 再解析」这一圈开销；不认系统代理的
+    /// App 仍由 TUN 兜底，所以是叠加而不是替代。
+    ///
+    /// 实现上**不调用 networksetup**——沙箱进程不允许。用的是 NetworkExtension
+    /// 公开的 `NEProxySettings`：挂在 VPN 配置上，由系统自己落到各网络服务。
+    /// 这也是 iOS 版 Surge 在强制沙箱下仍能改代理的方式。
+    private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
+    @Published private(set) var proxyTakeover: Bool
+
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     /// 状态刷新：**读缓存的 manager.connection.status**，不发任何 NE 请求。
@@ -63,6 +75,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         onDemand = UserDefaults.standard.object(forKey: Self.onDemandKey) == nil
             ? true
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
+        // 默认关闭：接管系统代理会改变所有 App 的行为，且我们不希望用户
+        // 一装就发现「部分 App 连不上」——那类问题排查成本很高。
+        proxyTakeover = UserDefaults.standard.object(forKey: Self.proxyTakeoverKey) == nil
+            ? false
+            : UserDefaults.standard.bool(forKey: Self.proxyTakeoverKey)
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -243,6 +260,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         mgr.localizedDescription = "SDP"
         mgr.isEnabled = true
         Self.applyOnDemandRule(to: mgr, enabled: onDemand)
+        // proxySettings 要在首次保存前挂上，否则第一次启动不会有代理接管，
+        // 用户得再切一次开关才生效。
+        applyProxySettings(to: mgr, enabled: proxyTakeover)
         manager = mgr
         mgr.loadFromPreferences { [weak self] err in
             guard let self else { return }
@@ -270,15 +290,20 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         completion?()
     }
 
-    /// 把当前 onDemand 设置写进已加载的 manager（不一致才 save）。
+    /// 把当前 onDemand 与代理接管设置写进已加载的 manager（不一致才 save）。
     private func applyOnDemandSetting(to mgr: NETunnelProviderManager) {
         let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
-        guard hasRule != onDemand else { return }
-        note("同步 OnDemand：当前=\(hasRule) 目标=\(onDemand)")
+        let proxy = (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.proxySettings
+        // 「磁盘上是否已有代理设置」与用户想要的状态对比。用户手动删过
+        // 配置、或换了设备时两者会不一致，这里一并纠正。
+        let hasProxy = proxy?.httpEnabled == true
+        guard hasRule != onDemand || hasProxy != proxyTakeover else { return }
+        note("同步设置：OnDemand=\(hasRule)→\(onDemand)，代理接管=\(hasProxy)→\(proxyTakeover)")
         Self.applyOnDemandRule(to: mgr, enabled: onDemand)
+        applyProxySettings(to: mgr, enabled: proxyTakeover)
         mgr.saveToPreferences { [weak self] err in
-            if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
-            else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
+            if let err { self?.note("同步设置失败: \(err.localizedDescription)") }
+            else { self?.note("设置已同步（OnDemand=\(self?.onDemand == true)，代理接管=\(self?.proxyTakeover == true)）") }
         }
     }
 
@@ -294,6 +319,91 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             mgr.saveToPreferences { [weak self] err in
                 if let err { self?.note("应用 OnDemand 失败: \(err.localizedDescription)") }
                 else { self?.note("OnDemand 已设为 \(value)") }
+            }
+        }
+    }
+
+    /// 把「代理接管优先」写进 manager 的 proxySettings（不 save）。
+    ///
+    /// `NEProxySettings` 是 NetworkExtension 的公开能力：挂到 VPN 配置上之后，
+    /// 系统会把代理设置落到各网络服务，效果与在「系统设置 → 网络 → 代理」
+    /// 里手填等价，但**沙箱进程也能用**（不需要 networksetup）。
+    ///
+    /// 三个细节：
+    /// - HTTP 与 HTTPS 都要开：现代流量几乎全是 HTTPS，只开 HTTP 没用
+    /// - SOCKS 不开：我们的 socks 端口没做 UDP 关联，开了反而让部分 App 走残废路径
+    /// - 排除列表必须含回环与内网段，否则代理自己发出的连接会被再次代理，
+    ///   形成回环；本地调试端口也会被绕进去
+    private func applyProxySettings(to mgr: NETunnelProviderManager, enabled: Bool) {
+        guard enabled else {
+            // 关闭时显式置空：留着旧的 proxySettings 会让系统继续走代理，
+            // 而那时本地代理可能已经没在监听，表现为整个系统断网。
+            (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.proxySettings = nil
+            return
+        }
+        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return }
+
+        let settings = NEProxySettings()
+        let server = NEProxyServer(address: "127.0.0.1",
+                                   port: Self.localProxyPort)
+        settings.httpEnabled = true
+        settings.httpServer = server
+        settings.httpsEnabled = true
+        settings.httpsServer = server
+        settings.excludeSimpleHostnames = true
+        settings.matchDomains = []
+        settings.exceptionList = Self.proxyBypassList
+        proto.proxySettings = settings
+    }
+
+    /// 本地 HTTP 代理端口。与 `Engine` 默认的 httpListen 一致。
+    static let localProxyPort = 11096
+
+    /// 代理排除列表：回环、内网、链路本地。
+    ///
+    /// 缺了 127.0.0.1，代理进程自己发出的连接会被代理回自己；
+    /// 缺了内网段，访问 NAS / 打印机这类设备会绕进代理后失败。
+    static let proxyBypassList = [
+        "127.0.0.1", "localhost", "*.local",
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "169.254.0.0/16", "::1",
+    ]
+
+    /// 打开/关闭「代理接管优先」。
+    ///
+    /// 必须走 saveToPreferences 让系统重新下发配置；隧道会被重建一次，
+    /// 这是 NetworkExtension 的固有限制（改 VPN 配置就要重建会话）。
+    func setProxyTakeover(_ enabled: Bool, completion: ((Error?) -> Void)? = nil) {
+        guard enabled != proxyTakeover else {
+            completion?(nil)
+            return
+        }
+        guard let mgr = manager else {
+            note("切换代理接管失败：manager 尚未就绪")
+            completion?(NSError(domain: "SDP", code: -1,
+                                userInfo: [NSLocalizedDescriptionKey: "VPN 尚未初始化"]))
+            return
+        }
+
+        proxyTakeover = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.proxyTakeoverKey)
+        applyProxySettings(to: mgr, enabled: enabled)
+        note("代理接管优先 \(enabled ? "开启" : "关闭")")
+
+        // NetworkExtension 的回调是 @Sendable，completion 非 Sendable；
+        // 与项目里其它 NE 调用同样的放行方式（回调最终都切回主队列）。
+        nonisolated(unsafe) let reply = completion
+        mgr.saveToPreferences { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.note("保存代理设置失败: \(error.localizedDescription)")
+                DispatchQueue.main.async { reply?(error) }
+                return
+            }
+            // saveToPreferences 之后必须重新加载，否则新的 protocolConfiguration
+            // 不会生效（系统只认磁盘上那份）
+            mgr.loadFromPreferences { loadErr in
+                DispatchQueue.main.async { reply?(loadErr) }
             }
         }
     }

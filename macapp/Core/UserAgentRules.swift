@@ -19,11 +19,19 @@ import Foundation
 /// 也因此，`USER-AGENT` 规则只影响「进不进隧道」，不会让同一条连接选中
 /// 某个特定节点。
 enum UserAgentRules {
+    /// 命中后要走哪种处置。
+    enum Action {
+        case direct
+        /// 交由隧道继续处理（代理名 / 策略组名）：具体走哪条由扩展按目的地址决定
+        case tunnel
+        /// 直接拒绝：客户端拿到 403，不再建立上游连接
+        case reject
+    }
+
     /// 一条已解析的 UA 规则。
     struct Rule {
         let pattern: String
-        /// true = 命中后直连
-        let direct: Bool
+        let action: Action
     }
 
     /// 从配置的规则原文里筛出 USER-AGENT 规则，保持书写顺序。
@@ -35,20 +43,25 @@ enum UserAgentRules {
         for line in lines {
             guard let r = ProfileRule.parse(line), r.kind == .userAgent else { continue }
             let policy = r.policy.uppercased()
-            // REJECT 也在隧道侧处理：App 侧没有拦截能力，交给扩展判
-            rules.append(Rule(pattern: r.value, direct: policy == "DIRECT"))
+            let action: Action
+            switch policy {
+            case "DIRECT": action = .direct
+            case "REJECT": action = .reject
+            default: action = .tunnel          // 代理名 / 策略组名
+            }
+            rules.append(Rule(pattern: r.value, action: action))
         }
         return rules
     }
 
-    /// 按书写顺序匹配 UA，返回是否应当直连。
+    /// 按书写顺序匹配 UA，返回命中规则的处置。
     ///
     /// 返回 nil 表示没有任何 UA 规则命中——调用方应回落到原有的
     /// 资源表判定，而不是自己猜一个。
-    static func directDecision(_ rules: [Rule], userAgent: String?) -> Bool? {
+    static func decision(_ rules: [Rule], userAgent: String?) -> Action? {
         guard let ua = userAgent, !ua.isEmpty else { return nil }
         for r in rules where wildcardMatch(pattern: r.pattern, text: ua) {
-            return r.direct
+            return r.action
         }
         return nil
     }
