@@ -388,12 +388,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         for i in profile.proxyGroups.indices {
             profile.proxyGroups[i].proxies.removeAll { $0 == name }
         }
-        // 同步改写档案内容文件：否则下次启动 sanitize 会把文件里的原生节点
-        // 再迁回 localProxies，用户删掉的节点就「复活」了。
-        if !activeID.isEmpty {
-            let cleaned = ProfileYAML.serialize(profile)
-            ProfileCatalog.write(activeID, text: cleaned)
-        }
         rebuildEffective()
         persistMerged()
     }
@@ -412,7 +406,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     func switchTo(_ id: String) -> Bool {
         guard id != activeID, entries.contains(where: { $0.id == id }) else { return false }
         lock.lock(); defer { lock.unlock() }
-        ProfileCatalog.write(activeID, text: text)
+        // 订阅档案的内容只由远端拉取写入，切走时不要回写。
+        if entries.first(where: { $0.id == activeID })?.mode != .subscription {
+            ProfileCatalog.write(activeID, text: text)
+        }
         guard let raw = ProfileCatalog.read(id) else { return false }
         activeID = id
         ProfileCatalog.activate(id)

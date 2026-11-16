@@ -245,7 +245,9 @@ struct ProxyEditSheet: View {
         // 原生节点（sdp / wireguard / tailscale / zerotier / easytier / openvpn）
         // 一律记为「本地节点」：它们由 App 生成和维护，订阅刷新不该覆盖，
         // 界面上也要显示「本地」而不是「订阅」。
-        if NativeProxyTypes.entry(for: type) != nil {
+        // 订阅档案里新建的节点也属于本地：订阅文件只允许远端拉取覆盖，
+        // 任何本地修改都必须落在 localProxies，由 App 拼接成运行缓存。
+        if NativeProxyTypes.entry(for: type) != nil || store.activeIsSubscription {
             if let existingName, existingName != trimmed {
                 store.removeProxy(name: existingName)
             }
