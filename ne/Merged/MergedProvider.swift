@@ -611,6 +611,21 @@ final class MergedProvider: NEPacketTunnelProvider {
             for cidr in routes where seen.insert(cidr).inserted {
                 lines.append("IP-CIDR,\(cidr),\(proxy.name)")
             }
+            // SDP 的资源表按**域名**配置（resid 也按域名查）。只把网段当
+            // 路由不够：企业站点是域名，必须生成 DOMAIN-SUFFIX 规则，
+            // 否则这些流量走到 MATCH/DIRECT，SDP 根本收不到。
+            if proxy.type.lowercased() == "sdp" {
+                let rules = (cfg["sdp"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+                for item in rules {
+                    guard let pattern = item["pattern"] as? String, !pattern.isEmpty,
+                          !pattern.hasPrefix(".") || pattern.count > 1 else { continue }
+                    // IP / 区间 / CIDR 已经在 routes 里覆盖，这里只处理域名
+                    if pattern.first?.isNumber == true { continue }
+                    let key = "D:\(pattern)"
+                    guard seen.insert(key).inserted else { continue }
+                    lines.append("DOMAIN-SUFFIX,\(pattern),\(proxy.name)")
+                }
+            }
         }
         return lines
     }

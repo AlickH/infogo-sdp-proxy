@@ -768,6 +768,22 @@ final class StreamProxyEngine: TunnelEngine {
         }
         DiagLog("上游「\(h?.policy ?? "?")」→ \(target):\(port)")
 
+        // 目标只有 IP、分类器也没给出域名时，SDP 查不到 resid（它的资源表
+        // 按域名配置）。这里先回 SOCKS 成功，读首段数据嗅探 SNI / HTTP Host，
+        // 用域名去查资源——这就是旧 L3 实现能连通、流式实现却失败的差别。
+        var dialHost = target
+        var sniffed = Data()
+        var replied = false
+        if h?.domain == nil, Self.isIPLiteral(target), native is SDPDialer {
+            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            replied = true
+            sniffed = Self.peekFirstBytes(fd: client, max: 1500, timeoutMs: 400)
+            if let name = SDPEngine.parseSNI(sniffed) ?? SDPEngine.parseHTTPHost(sniffed) {
+                dialHost = name
+                DiagLog("SNI 嗅探「\(name)」→ 目标 \(target):\(port)")
+            }
+        }
+
         // 原生实现优先：不经过 Go 的拨号与转发，整条连接都在 Swift 里。
         if let native {
             // **必须在这里先 dup**：拨号是异步的，本函数返回时 defer 会关掉
@@ -782,14 +798,21 @@ final class StreamProxyEngine: TunnelEngine {
             let log: @Sendable (String) -> Void = { m in
                 Diag.log("proxy", "\(engineName) \(m)")
             }
-            native.connect(host: target, port: port, queue: Self.relayQueue) { result in
+            let initialBytes = sniffed
+            let alreadyReplied = replied
+            native.connect(host: dialHost, port: port, queue: Self.relayQueue) { result in
                 switch result {
                 case .success(let stream):
-                    _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    if !alreadyReplied {
+                        _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: Self.relayQueue)
                     NativeRelay.retain(relay)
                     relay.start()
+                    if !initialBytes.isEmpty {
+                        stream.send(initialBytes) { _ in }
+                    }
                 case .failure(let e):
                     LatencyStore.shared.recordFailure(h?.policy ?? "")
                     log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
@@ -820,6 +843,42 @@ final class StreamProxyEngine: TunnelEngine {
         //  耗尽线程池，后续连接全部卡住——实测表现为大站超时、小站正常。
         //  Go 的 goroutine 只要几 KB，同一链路承载上千连接没有压力。
         TsbridgeProxyRelay(connHandle, client)
+    }
+}
+
+private extension StreamProxyEngine {
+    static func isIPLiteral(_ s: String) -> Bool {
+        var addr = in_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &addr) == 1 }
+    }
+
+    /// 非阻塞读首段数据，最多等 timeoutMs，够解析 ClientHello 就行。
+    static func peekFirstBytes(fd: Int32, max: Int, timeoutMs: Int) -> Data {
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: max)
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
+        while out.count < max, Date() < deadline {
+            let n = recv(fd, &buf, max - out.count, MSG_DONTWAIT)
+            if n > 0 {
+                out.append(contentsOf: buf[0..<n])
+                // 收到完整 ClientHello 就够了；继续等只会拖慢首包
+                if out.count >= 5, let need = clientHelloLength(out), out.count >= need { break }
+            } else if n == 0 {
+                break
+            } else if errno != EAGAIN && errno != EWOULDBLOCK {
+                break
+            } else {
+                usleep(20_000)
+            }
+        }
+        return out
+    }
+
+    /// TLS 记录头的长度（含 5 字节头），不是握手则返回 nil。
+    static func clientHelloLength(_ d: Data) -> Int? {
+        guard d.count >= 5, d[0] == 0x16 else { return nil }
+        let n = Int(d[3]) << 8 | Int(d[4])
+        return 5 + n
     }
 }
 
