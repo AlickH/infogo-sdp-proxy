@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import NetworkExtension
 import Combine
+import Tsbridge
 
 // MARK: - 配置模型
 
@@ -148,9 +149,35 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private var lastOnlinePeerIPs: [String] = []
     /// 用户主动发起交互式登录时置位：authURL 一到就自动拉起浏览器（只拉一次）
     private var autoOpenLogin = false
-    /// 点了登录但隧道还没连上：等 refresh() 看到 connected 后再发命令。
-    private var pendingLogin = false
-    /// 持有清理器，避免请求还没回来就被释放
+    /// App 进程内的临时 tsnet 登录会话是否还开着。
+    /// 登录完成后必须关掉它，NE 才能用同一个 stateDir 启动。
+    private var appLoginActive = false
+    /// 登录流程代号：取消 / 重开时自增，用来丢弃上一轮迟到的完成回调。
+    private var appLoginGeneration = 0
+    /// 是否已经从系统读到过 NE 状态。App 刚启动时 manager 还是 nil，
+    /// 分不清「没有 VPN 配置」和「状态还没载入」，不能冒然动 tsnet 状态目录。
+    private var managerLoaded = false
+    /// 等 NE 状态稳定时的重试计数
+    private var loginWaitAttempts = 0
+
+    /// App 内临时 tsnet 登录会话是否还开着。
+    /// VPN 启动会让 NE 打开同一个 tsnet 状态目录，这段窗口内必须挡住。
+    var loginInProgress: Bool { appLoginActive }
+
+    /// App 与扩展共用的 tsnet 状态目录（App Group 容器下 `tsnet/`）。
+    /// NE 侧 `TSBridgeRuntime.stateDir()` 用的是同一位置，登录态因此可以直接复用。
+    static var tsnetStateDir: String? {
+        guard let container = SharedStore.directory else { return nil }
+        let dir = container.appendingPathComponent("tsnet", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            return dir.path
+        } catch {
+            return nil
+        }
+    }
 
     override init() {
         super.init()
@@ -354,6 +381,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func disable() {
         log("关闭 Tailscale 功能")
+        cancelAppLogin()
         MergedTunnel.shared.set("ts", enabled: false)
         // 只写共享配置，不碰 NE：功能开关不决定隧道生死。
         MergedVPN.shared.applyFeaturesLive()
@@ -376,48 +404,76 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 让扩展退出当前 tailnet 登录态
     func logout() {
+        cancelAppLogin()
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         log("请求退出登录")
         try? session.sendProviderMessage(MergedTunnel.broadcast("logout")) { _ in }
     }
 
-    /// 一键登录：点一下 → 激活扩展 / 建隧道 → 拿到 AuthURL 立刻开浏览器。
-    /// 用户不需要理解「扩展」「隧道」这些中间状态。
-    /// 扩展里 TS 引擎的名字是**节点名**（用户在配置里可改，如「Tailscale」），
-    /// provider 命令按 `引擎名:命令` 分发。之前固定写 "ts"，节点不叫 ts 时
-    /// 命令根本匹配不到，表现就是「点了登录没反应」。
-    private var engineName: String {
-        MergedTunnel.shared.proxyNames(ofType: "tailscale").first ?? "ts"
-    }
-
+    /// 一键登录。
+    ///
+    /// 主路径在 **App 进程内**跑一个临时 userspace tsnet（不接 TUN），
+    /// 直接拿控制面下发的授权链接开浏览器——不需要先拉起 VPN/扩展。
+    /// 用户完成 SSO 后节点密钥与 prefs 已写进 App Group 的 `tsnet/`，
+    /// 关掉临时 server，NE 用同一目录启动就是 Running。
+    ///
+    /// 兜底：隧道已经连着（引擎正占用同一个 stateDir）时不能在 App 里再开
+    /// 一个 tsnet，改走原有的 provider 命令通道让扩展生成链接。
     func login() {
-        guard Self.isInApplicationsFolder else {
-            needsRelocation = true
-            statusText = "扩展安装失败"
-            error = "系统扩展只能从「应用程序」文件夹激活。当前 App 在 \(Self.currentLocationHint)，请点下方按钮搬到 /Applications 后重试。"
-            return
-        }
-        needsRelocation = false
-        autoOpenLogin = true
-
+        autoOpenLogin = false
         // ① 已经拿到授权链接：直接开浏览器
         if !loginURL.isEmpty {
             openLoginPage()
             return
         }
-        // ② 已经登录成功（backend=Running）：不要再去触发 StartLoginInteractive，
+        // ② 已经登录成功（backend=Running）：不要再去触发登录，
         //    那会把节点踢回 NeedsLogin 并重新生成授权链接。
         if backendState == "Running" {
-            autoOpenLogin = false
-            if !loginURL.isEmpty { openLoginPage() }
-            else { statusText = "已登录"; log("已经是登录状态，无需重新授权") }
+            statusText = "已登录"
+            log("已经是登录状态，无需重新授权")
             return
         }
-        // ③ 隧道已连但还没登录：让扩展重新生成 AuthURL，handleRuntime 会自动拉起浏览器
-        if let session = manager?.connection as? NETunnelProviderSession,
-           manager?.connection.status == .connected {
-            // 扩展里必须先启用 Tailscale 并下发节点配置，否则引擎没有
-            // 可用的 controlURL，StartLoginInteractive 拿不到 authURL。
+        if appLoginActive {
+            log("登录流程已在执行，等待浏览器完成授权")
+            return
+        }
+
+        // 同一个 tsnet 状态目录不能被 App 和扩展两个进程同时打开。
+        // 只有「扩展的 TS 引擎确实没在跑」时才能走 App 内登录：
+        //   - Tailscale 功能没开：扩展永远不建 TS 引擎，安全；
+        //   - 功能开着但隧道明确断开：引擎已停，安全；
+        //   - 功能开着、隧道连着：engine 正在用 stateDir，走 provider 命令；
+        //   - 状态还没载入 / 正在连接/断开：等它稳定再判断。
+        let tsEnabled = MergedTunnel.shared.isEnabled("ts")
+        let connStatus = manager?.connection.status
+        if tsEnabled {
+            let transient = !managerLoaded
+                || connStatus == .connecting || connStatus == .reasserting
+                || connStatus == .disconnecting
+            if transient {
+                guard loginWaitAttempts < 20 else {
+                    loginWaitAttempts = 0
+                    statusText = "登录失败"
+                    error = "等待隧道状态超时，请稍后再试"
+                    return
+                }
+                loginWaitAttempts += 1
+                statusText = "正在确认隧道状态…"
+                log("隧道状态未稳定（\(Self.describe(connStatus))），等待后再登录")
+                refresh()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    self?.login()
+                }
+                return
+            }
+        }
+        loginWaitAttempts = 0
+
+        // 隧道已连着且 Tailscale 功能开着：NE 的引擎正在使用 stateDir，
+        // 不能再在 App 进程里开第二个 tsnet，改走扩展的命令通道。
+        if tsEnabled, connStatus == .connected,
+           let session = manager?.connection as? NETunnelProviderSession {
+            autoOpenLogin = true
             MergedTunnel.shared.set("ts", enabled: true)
             let needsStart = backendState.isEmpty
                 || backendState == "NoState" || backendState == "Stopped"
@@ -427,23 +483,159 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             } else {
                 MergedVPN.shared.applyFeaturesLive()
             }
-            log("请求交互式登录（\(needsStart ? "先启动引擎" : "引擎已在运行")）")
+            log("隧道已在运行，通过扩展发起登录（\(needsStart ? "先启动引擎" : "引擎已在运行")）")
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
                 guard let self else { return }
                 self.requestLogin(session)
             }
             return
         }
-        // ③ 隧道没起来：先确保扩展已安装且是最新版本（这一步会触发系统扩展升级），
-        //    激活成功回调里会 configureAndStart()，连上后自动开浏览器
-        log("确保扩展已就绪并建立隧道…")
-        statusText = "正在准备登录…"
-        // 先把 Tailscale 特性与节点配置写好，再拉起合并隧道；
-        // 隧道连上后 refresh() 会看到 pendingLogin 并自动发登录命令。
-        pendingLogin = true
-        autoOpenLogin = true
-        enable()
-        MergedVPN.shared.setWanted(true)
+        startAppLogin()
+    }
+
+    private static func describe(_ status: NEVPNStatus?) -> String {
+        guard let status else { return "unknown" }
+        switch status {
+        case .invalid: return "invalid"
+        case .disconnected: return "disconnected"
+        case .connecting: return "connecting"
+        case .connected: return "connected"
+        case .reasserting: return "reasserting"
+        case .disconnecting: return "disconnecting"
+        @unknown default: return "unknown(\(status.rawValue))"
+        }
+    }
+
+    /// App 进程内的登录主路径：启动临时 tsnet，拿到授权链接立即开浏览器。
+    private func startAppLogin() {
+        guard let cfg = activeConfig, cfg.valid else {
+            error = "请先填写合法的 Control URL"
+            statusText = "登录失败"
+            return
+        }
+        guard let stateDir = Self.tsnetStateDir else {
+            error = "无法访问 App Group 容器，登录状态没有存放位置"
+            statusText = "登录失败"
+            return
+        }
+        // 登录只用到 App 自身，不依赖系统扩展，因此不再要求搬到 /Applications。
+        needsRelocation = false
+        error = ""
+        appLoginGeneration += 1
+        let generation = appLoginGeneration
+        appLoginActive = true
+        statusText = "正在获取授权链接…"
+        log("App 内启动临时 tsnet（不启 VPN）control=\(cfg.controlURL)")
+
+        let control = cfg.controlURL
+        let hostname = cfg.hostname
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var err: NSError?
+            let url = TsbridgeLoginStart(stateDir, control, hostname, &err)
+            DispatchQueue.main.async {
+                guard let self, generation == self.appLoginGeneration else { return }
+                if let err {
+                    self.finishAppLoginFailure(err.localizedDescription)
+                    return
+                }
+                if url.isEmpty {
+                    // state 里已有有效登录，Up 会直接 Running。
+                    self.statusText = "正在复用已有登录状态…"
+                } else {
+                    self.loginURL = url
+                    self.backendState = "NeedsLogin"
+                    self.statusText = "等待浏览器完成登录"
+                    self.log("已获取授权链接，打开浏览器")
+                    self.openLoginPage()
+                }
+                self.waitAppLogin(generation: generation)
+            }
+        }
+    }
+
+    /// 等用户在浏览器完成 SSO。成功后先关临时 server（释放 stateDir），
+    /// 再把最终状态带回主线程。
+    private func waitAppLogin(generation: Int) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var waitErr: NSError?
+            let ip = TsbridgeLoginWait(600_000, &waitErr)   // 10 分钟够一次 SSO
+            // 关闭前取一次最终状态：Running 后 authURL 为空、IP/tailnet 已就绪。
+            let statusJSON = TsbridgeLoginStatus()
+            var stopErr: NSError?
+            if !TsbridgeLoginStop(&stopErr) {
+                NSLog("[TS] 关闭 App 内登录 server 失败: %@",
+                      stopErr?.localizedDescription ?? "unknown")
+            }
+            DispatchQueue.main.async {
+                self?.finishAppLogin(generation: generation, ip: ip,
+                                     error: waitErr, statusJSON: statusJSON)
+            }
+        }
+    }
+
+    private func finishAppLogin(generation: Int, ip: String,
+                                error waitErr: NSError?, statusJSON: String) {
+        guard generation == appLoginGeneration else { return }   // 已被取消/重开
+        appLoginActive = false
+        if let waitErr {
+            statusText = "登录失败"
+            error = waitErr.localizedDescription
+            loginURL = ""
+            log("App 内登录失败: \(waitErr.localizedDescription)")
+            return
+        }
+        if let data = statusJSON.data(using: .utf8),
+           let st = try? JSONDecoder().decode(TSRuntimeStatus.self, from: data) {
+            backendState = st.backendState.isEmpty ? "Running" : st.backendState
+            selfIPs = st.selfIPs
+            tailnet = st.tailnet
+            peers = st.peers
+        } else {
+            backendState = "Running"
+        }
+        loginURL = ""
+        if selfIPs.isEmpty, !ip.isEmpty { selfIPs = [ip] }
+        statusText = "已登录"
+        error = ""
+        log("App 内登录完成 backend=\(backendState) ip=\(ip)；state 已留给扩展复用")
+        // 登录态已落盘：启用 Tailscale 功能并写入节点配置，只写共享配置、
+        // 不启停隧道。之后（或正在跑的）扩展用自己的引擎读同一 stateDir，
+        // 直接 Running，不会再走一次授权。
+        if let cfg = activeConfig, cfg.valid { writeNodeConfig(cfg) }
+        MergedTunnel.shared.set("ts", enabled: true)
+        MergedVPN.shared.applyFeaturesLive { [weak self] in
+            guard let self else { return }
+            self.startPolling()
+            self.refresh()
+        }
+    }
+
+    private func finishAppLoginFailure(_ message: String) {
+        appLoginActive = false
+        var stopErr: NSError?
+        if !TsbridgeLoginStop(&stopErr) {
+            NSLog("[TS] 关闭 App 内登录 server 失败: %@",
+                  stopErr?.localizedDescription ?? "unknown")
+        }
+        statusText = "登录失败"
+        error = message
+        loginURL = ""
+        log("获取授权链接失败: \(message)")
+    }
+
+    /// 取消 App 内登录（关闭临时 server）。
+    private func cancelAppLogin() {
+        guard appLoginActive else { return }
+        appLoginActive = false
+        appLoginGeneration += 1
+        log("取消 App 内登录")
+        DispatchQueue.global(qos: .userInitiated).async {
+            var err: NSError?
+            if !TsbridgeLoginStop(&err) {
+                NSLog("[TS] 关闭 App 内登录 server 失败: %@",
+                      err?.localizedDescription ?? "unknown")
+            }
+        }
     }
 
     /// 向扩展发登录命令并补一次即时轮询。
@@ -555,6 +747,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     func refresh() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, err in
             guard let self = self else { return }
+            self.managerLoaded = true
             if let err = err { self.error = err.localizedDescription; return }
             guard let mgr = managers?.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == Self.extensionID
@@ -576,11 +769,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.statusText = on ? "已连接" : "未启用（Tailscale 功能已关闭）"
                 self.active = on
                 if on { self.startPolling() } else { self.stopPolling(); self.clearRuntime() }
-                if on, self.pendingLogin,
-                   let session = mgr.connection as? NETunnelProviderSession {
-                    self.pendingLogin = false
-                    self.requestLogin(session)
-                }
             case .connecting, .reasserting:
                 self.statusText = "正在连接…"
                 self.active = on
@@ -610,6 +798,18 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // authKey 留空 = 交互式登录：连上后拿到 authURL 就自动拉起浏览器
         autoOpenLogin = cfg.authKey.trimmingCharacters(in: .whitespaces).isEmpty
 
+        writeNodeConfig(cfg)
+
+        // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
+        MergedVPN.shared.applyFeaturesLive { [weak self] in
+            guard let self else { return }
+            self.startPolling()
+            self.refresh()
+        }
+    }
+
+    /// 把当前配置写成扩展能读的节点配置（按配置档案里的代理名）。
+    private func writeNodeConfig(_ cfg: TSConfig) {
         // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
             "controlURL": cfg.controlURL,
@@ -623,13 +823,6 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // 键必须与配置文件里该代理的名字一致（扩展按 proxy.name 查）
         for name in MergedTunnel.shared.proxyNames(ofType: "tailscale") {
             MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
-        }
-
-        // 热更新：只把新配置发给运行中的扩展，不改 VPN 配置（后者会重建会话）
-        MergedVPN.shared.applyFeaturesLive { [weak self] in
-            guard let self else { return }
-            self.startPolling()
-            self.refresh()
         }
     }
 

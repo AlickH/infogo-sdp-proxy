@@ -17,12 +17,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netns"
 	"tailscale.com/tsnet"
 )
 
@@ -138,6 +140,19 @@ func Version() string {
 // 对应 TailscaleRuntime.start。
 func Start(configJSON string) error { return DeviceStart(0, configJSON) }
 
+// preferRouteInterface 让 tsnet 的出站连接绑定到「路由表里通向目标的接口」，
+// 而不是无条件绑定默认网卡。
+//
+// 原因：装了 TUN 型透明代理（fake-ip DNS）的机器上，控制面域名会解析到
+// 198.18.x.x，该地址的路由在代理的 utun 上，而默认路由仍是物理网卡。
+// tsnet 默认按默认网卡绑定源接口，控制连接从物理网卡发出去永远到不了
+// 控制面——表现就是授权链接一直不出现。按路由绑定是 Tailscale 自己为多网卡
+// host 提供的选项：目标路由命中 Tailscale 自己的接口时它会回退到默认网卡，
+// 不会形成环。
+func preferRouteInterface() {
+	netns.SetBindToInterfaceByRoute(log.Printf, true)
+}
+
 // DeviceStart 启动指定句柄的 tsnet 节点。
 func DeviceStart(handle int32, configJSON string) error {
 	mu.Lock()
@@ -145,6 +160,7 @@ func DeviceStart(handle int32, configJSON string) error {
 	if serverFor(handle) != nil {
 		return nil
 	}
+	preferRouteInterface()
 	var c config
 	if configJSON != "" {
 		if err := json.Unmarshal([]byte(configJSON), &c); err != nil {
@@ -256,7 +272,9 @@ func clientFor(handle int32) (*local.Client, error) {
 // LogoutOn / LoginInteractiveOn 供多节点使用
 func LogoutOn(handle int32) error {
 	lc, err := clientFor(handle)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return lc.Logout(ctx)
@@ -264,7 +282,9 @@ func LogoutOn(handle int32) error {
 
 func LoginInteractiveOn(handle int32) error {
 	lc, err := clientFor(handle)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return lc.StartLoginInteractive(ctx)

@@ -479,6 +479,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// VPN 总开关：唯一入口，值由界面直接给出（Toggle 的 set 提供新值）。
     /// 不使用「取反当前值」，避免读到陈旧状态后反向操作。
     func setVPNWanted(_ value: Bool) {
+        // App 内登录正在使用扩展的 tsnet 状态目录；此时拉起隧道，
+        // NE 会同时打开同一份 state，登录态可能被写坏。
+        if value, ts.loginInProgress {
+            ts.error = "Tailscale 正在登录，完成授权后再连接 VPN"
+            return
+        }
         MergedVPN.shared.setWanted(value)
         syncVPNState()
     }

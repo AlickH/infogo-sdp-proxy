@@ -313,6 +313,8 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | 配置 | 多配置列表，支持新建、编辑、删除、切换；右上角 `+` 打开编辑 Sheet |
 | 底部 | 连接开关 + 退出登录；日志按钮切换为「Tailscale 日志」 |
 
+登录授权由 **App 进程内的临时 userspace tsnet** 完成，不接 TUN、不启 VPN：点「登录授权」立即打开浏览器，SSO 完成后节点密钥与 prefs 写进 App Group 的 `tsnet/`；临时 server 随即关闭，之后启动 VPN 时扩展用同一个 stateDir 启动，直接 Running，不需要二次授权。只有隧道已经连着（扩展的 TS 引擎正占用该状态目录）时才退回扩展的 provider 命令通道。
+
 ### 配置字段
 
 | 字段 | 说明 |

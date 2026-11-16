@@ -78,6 +78,11 @@ targets:
           - "-framework Security"
           - "-framework CryptoKit"
           - "-framework NetworkExtension"
+          # App 进程内的临时 userspace tsnet（登录用，不依赖 VPN/扩展）
+          - "-framework Tsbridge"
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
     # 合并后只有一个 tunnel provider：三个功能由 providerConfiguration["features"] 控制。
     # 用普通 app extension（.appex）而不是 SystemExtension —— 后者会在
     # 「系统设置 > 登录项与扩展」按 bundle ID 永久留一个开关，还要求用户批准/重启。
