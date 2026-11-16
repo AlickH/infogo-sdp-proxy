@@ -406,11 +406,38 @@ final class StreamProxyEngine: TunnelEngine {
     ///
     /// 结果写进 LatencyStore，键是**策略名**（不是引擎名）——一个引擎承载
     /// 多个上游，按引擎名记会把所有节点混成一个数字。
-    func probeAll(completion: (() -> Void)? = nil) {
+    /// 永不参与测速的协议类型（与组引用无关）。
+    private static let probeExcludedTypes: Set<String> = ["sdp"]
+
+    /// 只对**自动选择组**的成员测速。
+    ///
+    /// 延迟数据的唯一消费者是 `MergedProvider` 里 url-test / fallback / smart
+    /// 的选成员逻辑。`select` 组由用户手动指定，测了也不会自动切到最快的，
+    /// 纯属浪费；未被任何组引用的节点同理。
+    ///
+    /// **专用隧道必须排除**：SDP 的规则由资源表自包含（`RuleStore` 只认企业
+    /// 内网 resid），对公网测速目标拨号必然失败。url-test 会把它当「节点不通」
+    /// 反复重试，每次都在消耗网关连接，累积表现为「VPN 开一段时间就和
+    /// 服务端断开」。它的健康标准是「企业资源能否访问」，不是公网延迟。
+    ///
+    /// 参数 `autoGroupMembers` 为 nil 时退化为「测全部」——`PacketDispatcher`
+    /// 的手动测速走这条路径（用户点测速按钮，意图明确）。
+    func probeAll(autoGroupMembers: Set<String>? = nil,
+                  completion: (() -> Void)? = nil) {
         handleLock.lock()
-        let snapshot = proxyHandles
-        let nativePolicies = DialerRegistry.shared.policies()
+        let allHandles = proxyHandles
+        let allPolicies = DialerRegistry.shared.policies()
         handleLock.unlock()
+
+        // 过滤：只留自动组引用、且不是专用隧道的策略
+        func wanted(_ policy: String) -> Bool {
+            guard let members = autoGroupMembers else { return true }
+            guard members.contains(policy) else { return false }
+            return !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy))
+        }
+        let snapshot = allHandles.filter { wanted($0.key) }
+        let nativePolicies = allPolicies.filter(wanted)
+
         guard !snapshot.isEmpty || !nativePolicies.isEmpty else {
             completion?(); return
         }

@@ -24,6 +24,12 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var appliedFingerprint: String?
     /// 诊断定时器计数，用于控制探测频率
     private var probeTick = 0
+    /// 自动选择组（url-test / fallback / smart）引用的节点名。
+    ///
+    /// 延迟数据只服务于这些组的成员选择。`select` 组由用户手动指定，
+    /// 测了也不会自动切到最快节点，没必要测；未被任何组引用的节点同理。
+    /// 集合在启动时算一次，配置变更后重建。
+    private var autoGroupMembers: Set<String> = []
 
     /// **进程退出诊断**：扩展被外部终止时，stopTunnel 不一定被调用
     /// （SIGKILL 直接消失）。装上信号处理器 + atexit，把能捕获的退出原因
@@ -67,6 +73,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("proxy", mismatch)
         }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
+        autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
         Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
         var built = buildEngines(nodeSpecs)
@@ -215,7 +222,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             self.probeTick += 1
             if self.probeTick % 10 == 0 { self.dispatcher?.probeLatencies() }
             // 流式上游在这一层探测：它们共用一个引擎，延迟按策略名记
-            if self.probeTick % 20 == 0 { self.streamEngine?.probeAll() }
+            if self.probeTick % 20 == 0 {
+                self.streamEngine?.probeAll(autoGroupMembers: self.autoGroupMembers)
+            }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
             // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
@@ -653,6 +662,22 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 几十 MB 的解析工作。
     nonisolated(unsafe) private static var profileCache: (mtime: Date, profile: Profile)?
     private static let profileCacheLock = NSLock()
+
+    /// 收集所有**自动选择组**引用的节点名。
+    ///
+    /// 只看 `url-test` / `fallback` / `smart`：这三类的出口由延迟决定，
+    /// 测速才有意义。`select` 是手动选择，加载延迟不改变行为。
+    ///
+    /// 组的 `use:`（订阅源）在这里无法展开成具体节点名——那些名字在
+    /// `profile.proxies` 里不存在（订阅节点由 proxy-providers 运行时展开）。
+    /// 所以对 `use:` 只能退化为「按订阅源整体放行」，由调用方再判断。
+    private static func collectAutoGroupMembers(profile: Profile) -> Set<String> {
+        var members = Set<String>()
+        for group in profile.proxyGroups where group.isAutoSelect {
+            for name in group.proxies { members.insert(name) }
+        }
+        return members
+    }
 
     private static func loadProfile() -> Profile {
         guard let base = FileManager.default.containerURL(

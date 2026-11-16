@@ -127,6 +127,15 @@ final class DialerRegistry: @unchecked Sendable {
         return true
     }
 
+    /// 某策略对应节点的协议类型（小写）。
+    ///
+    /// 测速需要按类型排除：SDP 这类专用隧道对公网目标必然拨号失败，
+    /// 参与 url-test 只会反复消耗网关连接。
+    func type(of policy: String) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return servers[policy]?.type ?? ""
+    }
+
     func dialer(for policy: String?) -> ProxyDialer? {
         guard let policy else { return nil }
         lock.lock(); defer { lock.unlock() }
