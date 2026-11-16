@@ -54,8 +54,8 @@ struct SettingsPane: View {
                 // 额外的连续空格——那会把一句话拆成左右两列。这里用单行
                 // 分段，靠 VStack 控制行距。
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("默认仅用 TUN 接管全局流量。开启后，同时把系统代理指向本机 \(String(MergedVPN.localProxyPort)) 端口，认代理的 App 直接走代理，省去数据包重组与解析的开销，USER-AGENT 等需要读取请求头的规则也才可用。")
-                    Text("不认代理的 App 与 UDP 流量仍由 TUN 接管，因此是叠加而非替代。少数 App 可能在代理模式下无法正常工作。")
+                    Text("让支持系统代理的 App 直接走本地代理，减少一层包转发开销，并使 USER-AGENT 等需要读取请求头的规则生效。")
+                    Text("不支持代理的 App 与 UDP 流量仍由隧道接管。少数 App 可能会在代理模式下工作异常。")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
