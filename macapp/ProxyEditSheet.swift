@@ -109,20 +109,24 @@ struct ProxyEditSheet: View {
                         Label(app.tsLoginURL.isEmpty ? "登录授权" : "打开登录链接",
                               systemImage: "person.badge.key")
                     }
+                    .buttonStyle(.bordered)
                     Text("与手填 Auth Key 二选一")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("取消") { dismiss() }
+                        .buttonStyle(.bordered)
                         .keyboardShortcut(.cancelAction)
                     Button("保存") { save() }
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .controlSize(.regular)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(.bar)
             }
-            .frame(width: 480, height: 480)
+            .frame(width: 480, height: 460)
             .onAppear(perform: load)
         } else {
             formFields

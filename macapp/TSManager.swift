@@ -407,8 +407,18 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // ③ 隧道已连但还没登录：让扩展重新生成 AuthURL，handleRuntime 会自动拉起浏览器
         if let session = manager?.connection as? NETunnelProviderSession,
            manager?.connection.status == .connected {
+            // 扩展里必须先启用 Tailscale，否则这条命令没有引擎处理，
+            // 点了「登录授权」什么都不会发生（用户看到的就是没反应）。
+            MergedTunnel.shared.set("ts", enabled: true)
+            MergedVPN.shared.applyFeaturesLive()
+            statusText = "正在获取授权链接…"
             log("请求交互式登录")
             try? session.sendProviderMessage(MergedTunnel.command("ts", "login")) { _ in }
+            // 轮询会把 authURL 拉回来并自动开浏览器；这里补一次即时轮询，
+            // 不用等下一个 2s tick。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.pollRuntime()
+            }
             return
         }
         // ③ 隧道没起来：先确保扩展已安装且是最新版本（这一步会触发系统扩展升级），
