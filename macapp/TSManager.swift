@@ -410,15 +410,13 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         try? session.sendProviderMessage(MergedTunnel.broadcast("logout")) { _ in }
     }
 
-    /// 一键登录。
-    ///
-    /// 主路径在 **App 进程内**跑一个临时 userspace tsnet（不接 TUN），
-    /// 直接拿控制面下发的授权链接开浏览器——不需要先拉起 VPN/扩展。
-    /// 用户完成 SSO 后节点密钥与 prefs 已写进 App Group 的 `tsnet/`，
-    /// 关掉临时 server，NE 用同一目录启动就是 Running。
-    ///
-    /// 兜底：隧道已经连着（引擎正占用同一个 stateDir）时不能在 App 里再开
-    /// 一个 tsnet，改走原有的 provider 命令通道让扩展生成链接。
+    /// 一键登录。走哪条路只看**扩展此刻实际有没有 Tailscale 引擎**，
+    /// 与用户配置档案里写了什么无关：
+    /// - 没有引擎（VPN 没连，或扩展里本来就没建 TS 引擎）：在 App 进程内
+    ///   起一个临时 userspace tsnet 拿授权链接，不启 VPN；登录完把
+    ///   App Group 的 `tsnet/` 留给扩展复用。
+    /// - 扩展里确实有 TS 引擎：它正占用同一个 stateDir，不能在 App 里再开
+    ///   一个 tsnet，把 login 命令交给它（链接由它生成，VPN 也不重建）。
     func login() {
         autoOpenLogin = false
         // ① 已经拿到授权链接：直接开浏览器
@@ -438,61 +436,102 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
 
-        // 同一个 tsnet 状态目录不能被 App 和扩展两个进程同时打开。
-        // 扩展**只按 profile.proxies 建引擎**（features 只是提示），所以
-        // 「档案里有没有 type: tailscale 的节点」才是 TS 引擎存在的前提：
-        //   - 没有节点：扩展里根本没有 TS 引擎，哪怕 VPN 连着也能 App 内登录；
-        //   - 有节点且隧道连着：引擎正在用 stateDir，只能走 provider 命令；
-        //   - 有节点但隧道断开：引擎已停，App 内登录安全；
-        //   - 状态还没载入 / 正在连接/断开：等它稳定再判断。
-        let tsNodeNames = MergedTunnel.shared.proxyNames(ofType: "tailscale")
-        let tsEngineMayRun = !tsNodeNames.isEmpty
+        // ③ 状态还没载入 / 正在切换：等稳定，避免把「正在启动」误判成
+        //    「没有引擎」而在 App 里重复打开 stateDir。
         let connStatus = manager?.connection.status
-        if tsEngineMayRun {
-            let transient = !managerLoaded
-                || connStatus == .connecting || connStatus == .reasserting
-                || connStatus == .disconnecting
-            if transient {
-                guard loginWaitAttempts < 20 else {
-                    loginWaitAttempts = 0
-                    statusText = "登录失败"
-                    error = "等待隧道状态超时，请稍后再试"
-                    return
-                }
-                loginWaitAttempts += 1
-                statusText = "正在确认隧道状态…"
-                log("隧道状态未稳定（\(Self.describe(connStatus))），等待后再登录")
-                refresh()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.login()
-                }
+        if !managerLoaded
+            || connStatus == .connecting || connStatus == .reasserting
+            || connStatus == .disconnecting {
+            guard loginWaitAttempts < 20 else {
+                loginWaitAttempts = 0
+                statusText = "登录失败"
+                error = "等待隧道状态超时，请稍后再试"
                 return
             }
-        }
-        loginWaitAttempts = 0
-
-        // 档案里有 TS 节点且隧道已连着：NE 的引擎正在使用 stateDir，
-        // 不能再在 App 进程里开第二个 tsnet，改走扩展的命令通道。
-        if tsEngineMayRun, connStatus == .connected,
-           let session = manager?.connection as? NETunnelProviderSession {
-            autoOpenLogin = true
-            MergedTunnel.shared.set("ts", enabled: true)
-            let needsStart = backendState.isEmpty
-                || backendState == "NoState" || backendState == "Stopped"
-            if needsStart {
-                // configureAndStart 会写节点配置并热应用，引擎随之启动
-                configureAndStart()
-            } else {
-                MergedVPN.shared.applyFeaturesLive()
-            }
-            log("隧道已在运行，通过扩展发起登录（\(needsStart ? "先启动引擎" : "引擎已在运行")）")
-            DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
-                guard let self else { return }
-                self.requestLogin(session)
+            loginWaitAttempts += 1
+            statusText = "正在确认隧道状态…"
+            log("隧道状态未稳定（\(Self.describe(connStatus))），等待后再登录")
+            refresh()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.login()
             }
             return
         }
-        startAppLogin()
+        loginWaitAttempts = 0
+
+        // ④ 隧道没连：扩展根本没在跑，直接 App 内登录。
+        guard connStatus == .connected else {
+            startAppLogin()
+            return
+        }
+        // ⑤ 隧道连着：问扩展现在有哪些引擎。只有它真的有一个 TS 引擎时
+        //    才走命令通道；否则照样在 App 内登录。
+        probeExtensionEngines { [weak self] names in
+            guard let self else { return }
+            guard self.manager?.connection.status == .connected,
+                  !self.appLoginActive, self.loginURL.isEmpty,
+                  self.backendState != "Running" else { return }
+            if let tsName = names.first {
+                self.loginThroughEngine(tsName: tsName)
+            } else {
+                self.log("扩展里没有 Tailscale 引擎，改在 App 进程内登录")
+                self.startAppLogin()
+            }
+        }
+    }
+
+    /// 问扩展当前跑着哪些 TS 引擎（返回引擎名）。`tunnel-status` 里的
+    /// `kind` 是引擎类型，不是用户配置——判断完全基于扩展运行时。
+    private func probeExtensionEngines(completion: @escaping ([String]) -> Void) {
+        // Swift 6：sendProviderMessage 的回调是 @Sendable，非 Sendable 的
+        // completion 不能直接捕获。这里显式放行——回调里只做一次 JSON 解析
+        // 并切回主队列，不跨线程共享可变状态。
+        nonisolated(unsafe) let reply = completion
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            reply([])
+            return
+        }
+        let command = Data("tunnel-status".utf8)
+        do {
+            try session.sendProviderMessage(command) { data in
+                var names: [String] = []
+                if let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let engines = obj["engines"] as? [[String: Any]] {
+                    for e in engines where (e["kind"] as? String) == "ts" {
+                        if let name = e["name"] as? String { names.append(name) }
+                    }
+                }
+                DispatchQueue.main.async { reply(names) }
+            }
+        } catch {
+            log("询问扩展引擎失败: \(error.localizedDescription)")
+            reply([])
+        }
+    }
+
+    /// 交给扩展里的 TS 引擎登录（它已经在用 stateDir）。
+    private func loginThroughEngine(tsName: String) {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            startAppLogin()
+            return
+        }
+        autoOpenLogin = true
+        MergedTunnel.shared.set("ts", enabled: true)
+        let needsStart = backendState.isEmpty
+            || backendState == "NoState" || backendState == "Stopped"
+        if needsStart {
+            configureAndStart()
+        } else {
+            MergedVPN.shared.applyFeaturesLive()
+        }
+        log("扩展里有 Tailscale 引擎「\(tsName)」，通过它发起登录")
+        startPolling()
+        DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
+            guard let self else { return }
+            if self.backendState == "Running" { self.statusText = "已登录"; return }
+            self.requestLogin(session)
+        }
     }
 
     private static func describe(_ status: NEVPNStatus?) -> String {

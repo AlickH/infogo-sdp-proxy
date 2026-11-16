@@ -12,6 +12,9 @@ import Tsbridge
 final class MergedProvider: NEPacketTunnelProvider {
     private var dispatcher: PacketDispatcher?
     private var engines: [TunnelEngine] = []
+    /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有没有
+    /// Tailscale 引擎」，不能只看 features——features 只是用户开关的提示。
+    private var engineKinds: [String: String] = [:]
     private var heartbeatTimer: DispatchSourceTimer?
     private var diagTimer: DispatchSourceTimer?
     /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
@@ -78,6 +81,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
         engines = engineList
+        engineKinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
 
         // 先把三份配置摊平，再让每个引擎「只算路由、不起数据面」。
         // 顺序很关键：PacketDispatcher 的分类表和 buildSettings() 读的就是
@@ -277,12 +281,11 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 隧道自述状态：UI 只读这个，不访问 NetworkExtension。
     private func statusJSON() -> String {
-        let names = engines.map(\.name).sorted()
         let cfg = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
         let features = (cfg?["features"] as? [String]) ?? []
         let dict: [String: Any] = [
             "running": true,
-            "engines": names,
+            "engines": engines.map { ["name": $0.name, "kind": engineKinds[$0.name] ?? "unknown"] },
             "features": features,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
@@ -351,6 +354,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
         engines = next
+        engineKinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
         // 表现就是改了规则不生效、必须重启隧道。
@@ -684,6 +688,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         for e in engines {
             enginesInfo.append([
                 "name": e.name,
+                "kind": engineKinds[e.name] ?? "unknown",
                 "routes": e.routes.count,
             ])
         }
