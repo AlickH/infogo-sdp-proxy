@@ -168,6 +168,17 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     /// VPN 启动会让 NE 打开同一个 tsnet 状态目录，这段窗口内必须挡住。
     var loginInProgress: Bool { appLoginActive }
 
+    /// 本地是否已经有 Tailscale 身份。只读磁盘上的 tsnet 状态文件，
+    /// 不向扩展查询运行时状态：按钮显示什么由「有没有身份」决定。
+    var loggedIn: Bool {
+        if backendState == "Running" { return true }
+        guard let dir = Self.tsnetStateDir else { return false }
+        let state = (dir as NSString).appendingPathComponent("tailscaled.state")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: state),
+              let size = attrs[.size] as? NSNumber else { return false }
+        return size.intValue > 0
+    }
+
     /// App 与扩展共用的 tsnet 状态目录（App Group 容器下 `tsnet/`）。
     /// NE 侧 `TSBridgeRuntime.stateDir()` 用的是同一位置，登录态因此可以直接复用。
     static var tsnetStateDir: String? {
@@ -388,15 +399,30 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         NSWorkspace.shared.open(url)
     }
 
-    /// 让扩展退出当前 tailnet 登录态
+    /// 退出当前 tailnet 登录态：通知扩展（如果在跑），并清掉本地身份文件。
+    /// 按钮显示「登录授权」还是「退出登录」只看本地有没有身份，所以这里
+    /// 必须真的把 `tailscaled.state` 清掉，不能只依赖运行时状态回传。
     func logout() {
         cancelAppLogin()
-        guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        log("请求退出登录")
-        let cmd = tsEngineName.isEmpty
-            ? MergedTunnel.broadcast("logout")
-            : MergedTunnel.command(tsEngineName, "logout")
-        try? session.sendProviderMessage(cmd) { _ in }
+        if let session = manager?.connection as? NETunnelProviderSession,
+           manager?.connection.status == .connected {
+            log("请求退出登录")
+            let cmd = tsEngineName.isEmpty
+                ? MergedTunnel.broadcast("logout")
+                : MergedTunnel.command(tsEngineName, "logout")
+            try? session.sendProviderMessage(cmd) { _ in }
+        }
+        if let dir = Self.tsnetStateDir {
+            let state = (dir as NSString).appendingPathComponent("tailscaled.state")
+            try? FileManager.default.removeItem(atPath: state)
+        }
+        backendState = ""
+        loginURL = ""
+        selfIPs = []
+        tailnet = ""
+        peers = []
+        statusText = "未启用"
+        log("已清除本地 Tailscale 身份")
     }
 
     /// 一键登录。走哪条路只看**扩展此刻实际有没有 Tailscale 引擎**，
@@ -413,13 +439,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             openLoginPage()
             return
         }
-        // ② 已经登录成功（backend=Running）：不要再去触发登录，
-        //    那会把节点踢回 NeedsLogin 并重新生成授权链接。
-        if backendState == "Running" {
-            statusText = "已登录"
-            log("已经是登录状态，无需重新授权")
-            return
-        }
+        // ② 不再查运行时状态：UI 只在「没有身份」时显示登录按钮，
+        //    能点进来就说明要登录/重新授权。
         if appLoginActive {
             log("登录流程已在执行，等待浏览器完成授权")
             return

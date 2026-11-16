@@ -85,24 +85,27 @@ struct ProxyEditSheet: View {
 
             if type.lowercased() == "tailscale", let app = AppModel.shared {
                 Section {
-                    Button {
-                        if app.tsLoginURL.isEmpty { app.loginTS() }
-                        else { app.openTSLogin() }
-                    } label: {
-                        Label(app.tsLoginURL.isEmpty
-                              ? "登录 Tailscale（生成授权链接）"
-                              : "打开 Tailscale 登录链接",
-                              systemImage: "person.badge.key")
-                    }
-                    if app.tsBackendState == "Running" {
+                    if app.ts.loggedIn {
                         Button("退出 Tailscale 登录", role: .destructive) {
                             app.logoutTS()
+                        }
+                    } else {
+                        Button {
+                            if app.tsLoginURL.isEmpty { app.loginTS() }
+                            else { app.openTSLogin() }
+                        } label: {
+                            Label(app.tsLoginURL.isEmpty
+                                  ? "登录 Tailscale（生成授权链接）"
+                                  : "打开 Tailscale 登录链接",
+                                  systemImage: "person.badge.key")
                         }
                     }
                 } header: {
                     Text("登录授权")
                 } footer: {
-                    Text("与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
+                    Text(app.ts.loggedIn
+                         ? "本机已保存 Tailscale 身份，退出后才能重新授权。"
+                         : "与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
