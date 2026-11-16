@@ -80,6 +80,33 @@ struct ProxyEditSheet: View {
                 }
             }
 
+            if type.lowercased() == "tailscale", let app = AppModel.shared {
+                // 登录按钮放在表单里而不是工具栏的 primaryAction：sheet 的
+                // 工具栏项在 macOS 上会被折叠进溢出菜单，用户根本看不到。
+                Section {
+                    Button {
+                        if app.tsLoginURL.isEmpty { app.loginTS() }
+                        else { app.openTSLogin() }
+                    } label: {
+                        Label(app.tsLoginURL.isEmpty
+                              ? "登录 Tailscale（生成授权链接）"
+                              : "打开 Tailscale 登录链接",
+                              systemImage: "person.badge.key")
+                    }
+                    if app.tsActive {
+                        Button("退出 Tailscale 登录", role: .destructive) {
+                            app.logoutTS()
+                        }
+                    }
+                } header: {
+                    Text("登录授权")
+                } footer: {
+                    Text("与上面手填 Auth Key 二选一；登录后由扩展完成授权。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if !error.isEmpty {
                 Section {
                     Text(error).foregroundStyle(.red).font(.system(size: 11))
@@ -89,11 +116,7 @@ struct ProxyEditSheet: View {
         .formStyle(.grouped)
         .sheetChrome(confirmTitle: "保存",
                      onCancel: { dismiss() },
-                     onConfirm: { save() }) {
-            if type.lowercased() == "tailscale", let app = AppModel.shared {
-                Button("Tailscale 登录") { app.loginTS() }
-            }
-        }
+                     onConfirm: { save() })
         .frame(width: 480, height: 460)
         .onAppear(perform: load)
     }
