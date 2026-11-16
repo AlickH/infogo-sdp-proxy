@@ -652,7 +652,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // 登录态已落盘：启用 Tailscale 功能并写入节点配置，只写共享配置、
         // 不启停隧道。之后（或正在跑的）扩展用自己的引擎读同一 stateDir，
         // 直接 Running，不会再走一次授权。
-        if let cfg = activeConfig, cfg.valid { writeNodeConfig(cfg) }
+        if let cfg = activeConfig, cfg.valid { writeNodeConfig(cfg, createIfMissing: true) }
         MergedVPN.shared.applyConfigLive { [weak self] in
             guard let self else { return }
             self.startPolling()
@@ -863,7 +863,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     ///
     /// 档案里还没有 Tailscale 节点时补建一个：扩展只从 `profile.proxies`
     /// 建引擎，没有节点就没有 TS 引擎。
-    private func writeNodeConfig(_ cfg: TSConfig) {
+    /// - Parameter createIfMissing: 只有用户主动登录/保存时才补建节点。
+    ///   普通配置下发不能建：用户删掉节点后再配一次又冒出来，会看起来
+    ///   「删不掉」。
+    private func writeNodeConfig(_ cfg: TSConfig, createIfMissing: Bool = false) {
         // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
             "controlURL": cfg.controlURL,
@@ -875,8 +878,17 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
         // 键必须与配置文件里该代理的名字一致（扩展按 proxy.name 查）
-        let name = MergedTunnel.shared.ensureNode(
-            kind: "ts", type: "tailscale", name: cfg.displayName, config: providerConfig)
+        let name: String
+        if let existing = MergedTunnel.shared.proxyNames(ofType: "tailscale").first {
+            name = existing
+        } else if createIfMissing {
+            name = MergedTunnel.shared.ensureNode(
+                kind: "ts", type: "tailscale", name: cfg.displayName, config: providerConfig)
+            log("档案里没有 Tailscale 节点，已创建「\(name)」")
+        } else {
+            log("档案里没有 Tailscale 节点，跳过配置下发")
+            return
+        }
         MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
     }
 

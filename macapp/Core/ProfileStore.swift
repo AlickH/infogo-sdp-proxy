@@ -92,7 +92,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
         if let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             text = raw
-            profile = ProfileYAML.parse(raw)
+            let parsedProfile = ProfileYAML.parse(raw)
+            subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
+            profile = parsedProfile
+            pruneShadowedLocalProxies()
             mergeLocalProxies()
             rebuildEffective()
             persistMerged()
@@ -145,7 +148,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
     private func apply(raw: String) {
         text = raw
-        profile = ProfileYAML.parse(raw)
+        let parsedProfile = ProfileYAML.parse(raw)
+        subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
+        profile = parsedProfile
+        pruneShadowedLocalProxies()
         mergeLocalProxies()
         rebuildEffective()
         persistMerged()
@@ -297,6 +303,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     }
 
     /// 把 App 侧本地节点合并进当前 profile（订阅原文 -> 运行配置）。
+    /// 订阅内容里出现的节点名（合并本地节点之前的原始档案）。
+    /// 「本地还是订阅」必须以此为准：只看 localProxies 会把「曾经存过本地的
+    /// 订阅节点」误判成本地，进而允许编辑。
+    private(set) var subscribedProxyNames: Set<String> = []
+
     private func mergeLocalProxies() {
         for (name, stored) in localProxies {
             guard let type = stored["type"], !type.isEmpty else { continue }
@@ -337,7 +348,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 该节点是否由本地维护（App 内新建/登录写入），而不是订阅内容。
     /// 订阅档案里的普通节点一律算订阅；本地节点单独存 localProxies。
     func isLocalProxy(_ name: String) -> Bool {
-        localProxies[name] != nil
+        localProxies[name] != nil && !subscribedProxyNames.contains(name)
+    }
+
+    /// 订阅内容里已存在的同名节点，本地记录没有意义（会被订阅覆盖），
+    /// 清掉它，避免历史脏数据把它长期标成「本地」。
+    private func pruneShadowedLocalProxies() {
+        let shadowed = localProxies.keys.filter { subscribedProxyNames.contains($0) }
+        guard !shadowed.isEmpty else { return }
+        for name in shadowed { localProxies.removeValue(forKey: name) }
+        UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
     }
 
     /// 当前档案是否订阅来源。
