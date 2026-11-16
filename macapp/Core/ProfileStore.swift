@@ -334,6 +334,17 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         persistMerged()
     }
 
+    /// 该节点是否由本地维护（App 内新建/登录写入），而不是订阅内容。
+    /// 订阅档案里的普通节点一律算订阅；本地节点单独存 localProxies。
+    func isLocalProxy(_ name: String) -> Bool {
+        localProxies[name] != nil
+    }
+
+    /// 当前档案是否订阅来源。
+    var activeIsSubscription: Bool {
+        entries.first { $0.id == activeID }?.mode == .subscription
+    }
+
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
     /// 订阅节点删掉后，下次刷新订阅会重新出现——这一点由调用方提示用户。
     func removeProxy(name: String) {

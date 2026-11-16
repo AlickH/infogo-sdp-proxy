@@ -1021,3 +1021,18 @@ extension View {
 /// 参考 Surge：一个胶囊里左右两个箭头，中间一条 1pt 竖线。一级页面时
 /// 返回禁用，没有前进历史时前进禁用；两段各自置灰，胶囊本身保持完整。
 
+
+
+/// 「本地 / 订阅」来源标签。
+struct SourceBadge: View {
+    let local: Bool
+    var body: some View {
+        let color: Color = local ? .green : .orange
+        Text(local ? "本地" : "订阅")
+            .font(.system(size: 9))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .background(color.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+    }
+}

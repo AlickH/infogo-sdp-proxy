@@ -32,7 +32,8 @@ struct ProxiesPane: View {
                         row(title: p.name,
                             subtitle: proxySubtitle(p),
                             trailing: p.type,
-                            icon: icon(for: p.type))
+                            icon: icon(for: p.type),
+                            local: store.isLocalProxy(p.name))
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
@@ -58,7 +59,8 @@ struct ProxiesPane: View {
                         row(title: p.name,
                             subtitle: providerSubtitle(p),
                             trailing: "\(p.count) 个节点",
-                            icon: "arrow.down.circle")
+                            icon: "arrow.down.circle",
+                            local: false)
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
@@ -109,7 +111,7 @@ struct ProxiesPane: View {
     // MARK: - 行
 
     private func row(title: String, subtitle: String, trailing: String,
-                     icon: String) -> some View {
+                     icon: String, local: Bool? = nil) -> some View {
         HStack(spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 13))
@@ -126,6 +128,7 @@ struct ProxiesPane: View {
                 }
             }
             Spacer()
+            if let local { SourceBadge(local: local) }
             Text(trailing).font(.system(size: 10)).foregroundStyle(.secondary)
             Image(systemName: "chevron.right")
                 .font(.system(size: 9, weight: .semibold))

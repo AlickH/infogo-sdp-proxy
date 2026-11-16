@@ -112,6 +112,8 @@ struct RulesPane: View {
 
             Spacer()
 
+            SourceBadge(local: !isSubscribed)
+
             Text(parsed?.policy ?? "-")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(.accentColor)
