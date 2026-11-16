@@ -229,7 +229,6 @@ struct ProxyEditSheet: View {
             return
         }
 
-        var profile = store.profile
         var cleaned = fields
         cleaned.removeValue(forKey: "name")
         cleaned.removeValue(forKey: "type")
@@ -237,6 +236,19 @@ struct ProxyEditSheet: View {
             cleaned.removeValue(forKey: k)
         }
 
+        // 原生节点（sdp / wireguard / tailscale / zerotier / easytier / openvpn）
+        // 一律记为「本地节点」：它们由 App 生成和维护，订阅刷新不该覆盖，
+        // 界面上也要显示「本地」而不是「订阅」。
+        if NativeProxyTypes.entry(for: type) != nil {
+            if let existingName, existingName != trimmed {
+                store.removeProxy(name: existingName)
+            }
+            store.upsertLocalProxy(.init(name: trimmed, type: type, fields: cleaned))
+            dismiss()
+            return
+        }
+
+        var profile = store.profile
         if let existingName,
            let idx = profile.proxies.firstIndex(where: { $0.name == existingName }) {
             profile.proxies[idx].name = trimmed
