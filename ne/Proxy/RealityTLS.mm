@@ -85,13 +85,24 @@ static NSError *RTLError(RTLErrorCode code, NSString *message) {
 }
 
 static void RTLLog(NSString *format, ...) {
-    static const BOOL enabled = getenv("RTL_DEBUG") != nullptr;
-    if (!enabled) { return; }
+    // 直接追加到扩展的日志文件：NE 进程环境变量难以注入，NSLog 在统一日志
+    // 里又会被脱敏，排查握手问题只能靠自己落盘。
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
-    NSLog(@"[reality] %@", message);
+
+    static NSString *path = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *base = [NSSearchPathForDirectoriesInDomains(
+            NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+        path = [base stringByAppendingPathComponent:@"reality.log"];
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ [reality] %@\n",
+                      [NSDate date], message];
+    FILE *f = fopen(path.fileSystemRepresentation, "a");
+    if (f) { fputs(line.UTF8String, f); fclose(f); }
 }
 
 namespace {
@@ -260,8 +271,15 @@ bool aead_open(const EVP_CIPHER *cipher, const Bytes &key, const Bytes &iv, uint
 
 // ── REALITY 认证 ──────────────────────────────────────────────────────────
 
-/// 版本号与 xray-core core.Version_x/y/z 一致（26.3.27），第 4 字节保留。
-const uint8_t kClientVersion[4] = {26, 3, 27, 0};
+/// 上报给服务端的 Xray 版本号，格式与 core.Version_x/y/z 一致。
+///
+/// 服务端可用 `minClientVer` / `maxClientVer` 限制客户端版本范围。原先写
+/// 26.3.27（2026-03-27）——比现役服务端的 maxClientVer 还新，会被判定为
+/// 不认识的客户端，于是走 fallback 转发到伪装站点、返回真实证书（表现为
+/// 「REALITY 认证失败：收到真实证书」）。
+///
+/// 用 1.8.24（Xray 广泛部署的稳定版本）落在这个区间内。
+const uint8_t kClientVersion[4] = {1, 8, 24, 0};
 
 /// 计算 32 字节的 REALITY session_id（16B 密文 + 16B tag）。
 /// `hello` 是完整 ClientHello 握手消息，session_id 字段必须已清零（偏移 39）。
@@ -433,14 +451,23 @@ void build_extensions(Bytes &ext, uint16_t grease, uint16_t greaseLast,
     put16(list, 0x0012);
     put16(list, 0);
 
-    // key_share：GREASE + X25519（32 字节公钥）
+    // key_share：GREASE 组 + X25519（32 字节公钥）
+    //
+    // 结构（RFC 8446 §4.2.8）：
+    //   client_shares_len(2) | group(2) + key_exchange_len(2) + key(N)
+    //
+    // 之前多写了一个 put16(1) + put8(0)，等于给 GREASE 组声明
+    // key_exchange_len=1 却写了 36 字节内容，服务端按声明长度解析后面
+    // 全部错位，直接回 alert decode_error(50)——表现就是所有 Reality 节点
+    // 握手失败、「握手前收到非握手记录」。
     {
         Bytes shares;
-        put16(shares, grease);
-        put16(shares, 1);
-        put8(shares, 0);
-        put16(shares, 0x001d);
-        put16(shares, 32);
+        // 只放 x25519。GREASE 组要求 key_exchange 为单字节 0（RFC 8701），
+        // 与 x25519 的 32 字节密钥不能共用这段逻辑；去掉它最简单，也不影响
+        // GREASE 的整体性质（cipher suite / supported_groups / versions 里
+        // 都还有）。
+        put16(shares, 0x001d);       // group: x25519
+        put16(shares, 32);           // key_exchange_len
         shares.insert(shares.end(), clientPub.begin(), clientPub.end());
         put16(list, 0x0033);
         put16(list, (uint16_t)(shares.size() + 2));
@@ -466,13 +493,19 @@ void build_extensions(Bytes &ext, uint16_t grease, uint16_t greaseLast,
         list.insert(list.end(), versions.begin(), versions.end());
     }
 
-    // compress_certificate（brotli）
+    // compress_certificate（brotli，RFC 8879 §3.1.1）
+    //
+    // 结构：algorithms_length(1 字节) + algorithms(每个 2 字节)
+    //
+    // 之前用 put16 写长度，等于 `00 02 00 02`——服务端读 1 字节长度得到 0，
+    // 剩下 3 字节成了垃圾，整条 ClientHello 解析失败，回 alert
+    // decode_error(50)。这是 Reality 节点全部握手失败的主因。
     {
         Bytes algos;
-        put16(algos, 2);
+        put16(algos, 2);                    // brotli
         put16(list, 0x001b);
-        put16(list, (uint16_t)(algos.size() + 2));
-        put16(list, (uint16_t)algos.size());
+        put16(list, (uint16_t)(algos.size() + 1));
+        put8(list, (uint8_t)algos.size());
         list.insert(list.end(), algos.begin(), algos.end());
     }
 
@@ -1004,6 +1037,22 @@ bool RTLSClient::processRecord(bool &progress) {
             return false;
         }
     } else {
+        // 明文阶段的 alert：服务端拒绝握手时就是它。
+        //
+        // 之前这里只放行 0x16（handshake），把 alert 当成「非握手记录」
+        // 直接判失败，于是报出误导性的「握手前收到非握手记录」，而真正的
+        // 拒绝原因（alert 的 level/desc）被丢掉了。
+        //
+        // alert 的记录体是两字节：level(1=warning,2=fatal) + description。
+        if (type == 0x15) {
+            uint8_t level = length > 0 ? body[0] : 0;
+            uint8_t desc = length > 1 ? body[1] : 0;
+            RTLLog(@"握手阶段收到 alert level=%u desc=%u", level, desc);
+            fail(RTLErrorHandshake,
+                 [NSString stringWithFormat:@"服务端拒绝握手：alert level=%u desc=%u",
+                                            level, desc]);
+            return false;
+        }
         if (type != 0x16) {
             RTLLog(@"首条记录 type=%u len=%u first=%02x%02x%02x%02x", type, length,
                    length > 0 ? body[0] : 0, length > 1 ? body[1] : 0,
