@@ -373,8 +373,11 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 该节点是否由本地维护（App 内新建/登录写入），而不是订阅内容。
     /// 订阅档案里的普通节点一律算订阅；本地节点单独存 localProxies。
+    /// 只以「本地配置里有没有这个节点」为准：
+    /// localProxies = 你在 App 里创建/登录生成并保存过的节点；
+    /// 其余（来自订阅文件或档案内容）都是订阅。
     func isLocalProxy(_ name: String) -> Bool {
-        localProxies[name] != nil && !subscribedProxyNames.contains(name)
+        localProxies[name] != nil
     }
 
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
