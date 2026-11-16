@@ -426,9 +426,30 @@ final class Engine: ObservableObject, @unchecked Sendable {
             if c.isEmpty { continue }
             var host = c
             var ports = ""
-            if let idx = c.firstIndex(of: "/") {
-                host = String(c[..<idx]).trimmingCharacters(in: .whitespaces)
-                ports = String(c[c.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+            // 一条记录可能是 `域名/端口`、`IP/端口`，也可能是 `CIDR` 甚至
+            // `CIDR/端口`。只按第一个 "/" 切会把 `10.240.0.0/12` 切成
+            // host=10.240.0.0 ports=12，整个网段就丢了——这正是「企业内网
+            // 只有个别 IP 能走 SDP」的原因。
+            let slashes = c.filter { $0 == "/" }.count
+            if slashes >= 2, let first = c.firstIndex(of: "/"),
+               let second = c[c.index(after: first)...].firstIndex(of: "/") {
+                host = String(c[..<second]).trimmingCharacters(in: .whitespaces)
+                ports = String(c[c.index(after: second)...]).trimmingCharacters(in: .whitespaces)
+            } else if let idx = c.firstIndex(of: "/") {
+                let lhs = String(c[..<idx]).trimmingCharacters(in: .whitespaces)
+                let rhs = String(c[c.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+                // IPv4 后面 1~2 位且 ≤32 的数字：当成掩码（CIDR）。
+                // 端口 1~32 在企业内网资源里几乎不会出现，这样判不会误伤
+                // 常见的 443/5432/8080。
+                if PublicDNS.isIPv4(lhs),
+                   rhs.range(of: #"^\d{1,2}$"#, options: .regularExpression) != nil,
+                   let mask = Int(rhs), mask <= 32 {
+                    host = "\(lhs)/\(rhs)"
+                    ports = ""
+                } else {
+                    host = lhs
+                    ports = rhs
+                }
             }
             var fields = host.split(separator: " ").map(String.init)
             if let last = fields.last?.uppercased(), ["TCP", "UDP", "ALL"].contains(last) {
