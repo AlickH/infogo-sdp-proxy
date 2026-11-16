@@ -9,7 +9,7 @@ import SwiftUI
 /// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
 /// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
 ///
-/// 布局与 Mipa 的代理页同一套：`ProxyCardGrid` + `proxySurfaceCard()`，
+/// 布局与 Mipa 的代理页同一套：`ProxyCardGrid` + `glassSurfaceCard()`，
 /// 卡片分「标题 / 分隔线 / 元数据」三段。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
@@ -44,6 +44,10 @@ struct ProxiesPane: View {
                         providerGrid(availableWidth: contentWidth)
                     }
                 }
+                // ScrollView 默认把内容裁到边界，玻璃卡片自带的光晕和阴影
+                // 一超出卡片就被切掉，看着像「阴影被削了一半」。Mipa 的
+                // 两个列表页同样关掉了这个裁剪。
+                .scrollClipDisabled()
             }
         }
         // 调试快照：由 SnapshotTour 切到「代理组」那一屏
@@ -187,7 +191,7 @@ struct ProxiesPane: View {
             .padding(12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .proxySurfaceCard()
+        .glassSurfaceCard()
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
         .onTapGesture {
             if isSubscriptionNode(p.name) { viewingProxy = p.name }
@@ -252,7 +256,7 @@ struct ProxiesPane: View {
             .padding(12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .proxySurfaceCard()
+        .glassSurfaceCard()
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
         .onTapGesture { viewingProvider = p.name }
         .contextMenu {

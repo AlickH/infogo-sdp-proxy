@@ -245,6 +245,23 @@ struct MainWindowView: View {
                 }
                 .help("添加分流规则")
             }
+            // 「更多」：不常用但作用于整页的操作收在这里，避免标题栏堆图标。
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button {
+                        NotificationCenter.default.post(name: .ruleResetHits, object: nil)
+                    } label: {
+                        Label("重置规则匹配计数", systemImage: "arrow.counterclockwise")
+                    }
+                    // 菜单项默认可能只渲染标题，显式要求图标 + 文字。
+                    .labelStyle(.titleAndIcon)
+                    .help("把每条规则的命中次数清零；NE 重启时也会自动清零")
+                } label: {
+                    // 不带圈：标题栏上的圆形底会与系统工具栏图标的样式打架。
+                    Label("更多", systemImage: "ellipsis")
+                }
+                .menuIndicator(.hidden)
+            }
 
         case .logs:
             ToolbarItem(placement: .primaryAction) {

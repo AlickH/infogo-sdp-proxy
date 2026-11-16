@@ -293,6 +293,46 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 查询规则命中次数（规则原文 → 次数）。隧道没连时回调空字典。
+    ///
+    /// 计数存在 NE 进程里，一直累计；只有 `resetRuleHits()` 才清零，
+    /// NE 重启时随进程消失。
+    static func fetchRuleHits(completion: @escaping ([String: Int]) -> Void) {
+        sendRuleHitsMessage("rule-hits", completion: completion)
+    }
+
+    /// 清零规则命中次数。
+    static func resetRuleHits(completion: (() -> Void)? = nil) {
+        sendRuleHitsMessage("rule-hits-reset") { _ in
+            completion?()
+        }
+    }
+
+    private static func sendRuleHitsMessage(_ body: String,
+                                            completion: @escaping ([String: Int]) -> Void) {
+        // 回调是 @Sendable，非 Sendable 的 completion 需要显式放行
+        //（回调里只解析 JSON 并切回主队列）。
+        nonisolated(unsafe) let reply = completion
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let mgr = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            }), let session = mgr.connection as? NETunnelProviderSession,
+               mgr.connection.status == .connected else {
+                DispatchQueue.main.async { reply([:]) }
+                return
+            }
+            try? session.sendProviderMessage(Data(body.utf8)) { data in
+                var out: [String: Int] = [:]
+                if let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] {
+                    out = obj
+                }
+                DispatchQueue.main.async { reply(out) }
+            }
+        }
+    }
+
     /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
     /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
     /// 避免命令前缀写死导致消息被静默丢弃。

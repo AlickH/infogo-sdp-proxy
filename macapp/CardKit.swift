@@ -3,16 +3,20 @@ import SwiftUI
 // MARK: - 设计令牌
 //
 // 下面这些**照搬 Mipa**（AppCornerRadius / GlassCardTintPalette / appSolidTag
-// / appGlassCardEffect / appGlassCardBackgroundTint / proxySurfaceCard /
-// rulesSurfaceCard / OverviewCardSeparator / ProxyMetadataTag / ProxyCardGrid）。
+// / appGlassCardEffect / glassSurfaceCard / OverviewCardSeparator /
+// ProxyMetadataTag / ProxyCardGrid）。
 //
 // 不再是「参照风格自己写一套近似实现」：之前那版按观感估了圆角、间距和颜色，
 // 结果每一样都差一点，叠起来就是完全不同的两套视觉。要一致就取同一份数值。
 
-/// 圆角。Mipa 的卡片是 28，卡内嵌套卡（代理选项）是 18。
+/// 圆角。
+///
+/// 不用 Mipa 的 28：那是 iOS 上的卡片比例，搬到桌面上、又放在一个 760pt
+/// 宽的窗口里，弧度会大得和系统控件对不上。这里取 10 / 8，与 macOS 分组
+/// 列表、以及本项目原有的 `Card`（MainPanes.swift）一致。
 enum AppCornerRadius {
-    static let card: CGFloat = 28
-    static let nestedCard: CGFloat = 18
+    static let card: CGFloat = 10
+    static let nestedCard: CGFloat = 8
 }
 
 /// 卡片强调色。数值与 Mipa 完全一致，别在这里调近似色。
@@ -50,45 +54,6 @@ struct BackgroundAwareGlassTextModifier: ViewModifier {
     }
 }
 
-/// 玻璃层本身。Mipa 的默认档是 `.clear`（它的偏好项默认值就是 true），
-/// SDP 没有这个偏好项，直接用同一档。
-struct AppGlassCardEffectModifier<GlassShape: Shape>: ViewModifier {
-    let shape: GlassShape
-    let tint: Color?
-
-    func body(content: Content) -> some View {
-        if let tint {
-            content.glassEffect(.clear.tint(tint), in: shape)
-        } else {
-            content.glassEffect(.clear, in: shape)
-        }
-    }
-}
-
-/// 玻璃 + 强调色渐变。**玻璃不染色**，颜色只由这一层渐变给。
-struct AppGlassCardBackgroundTintModifier<GlassShape: Shape>: ViewModifier {
-    let tint: Color
-    let shape: GlassShape
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        content
-            .appGlassCardEffect(in: shape)
-            .overlay {
-                shape.fill(
-                    LinearGradient(
-                        colors: [
-                            tint.opacity(colorScheme == .dark ? 0.10 : 0.06),
-                            tint.opacity(colorScheme == .dark ? 0.38 : 0.26)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-            }
-    }
-}
-
 extension View {
     /// 实心标签：底色是强调色本身，字是白色。
     func appSolidTag(
@@ -106,44 +71,20 @@ extension View {
             .background(tint, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
-    func appGlassCardEffect<GlassShape: Shape>(
-        tint: Color? = nil,
-        in shape: GlassShape
-    ) -> some View {
-        modifier(AppGlassCardEffectModifier(shape: shape, tint: tint))
-    }
 
-    func appGlassCardBackgroundTint<GlassShape: Shape>(
-        _ tint: Color,
-        in shape: GlassShape
-    ) -> some View {
-        modifier(AppGlassCardBackgroundTintModifier(tint: tint, shape: shape))
-    }
-
-    /// 代理类卡片：橙色强调。
-    func proxySurfaceCard(borderColor: Color = .white.opacity(0.12)) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous)
-        return self
-            .modifier(BackgroundAwareGlassTextModifier())
-            .background {
-                Color.clear.appGlassCardBackgroundTint(GlassCardTintPalette.proxyTrafficOrange, in: shape)
-            }
-            .overlay {
-                shape.strokeBorder(borderColor, lineWidth: 1)
-            }
-    }
-
-    /// 规则类卡片：靛紫强调。
-    func rulesSurfaceCard(borderColor: Color = .white.opacity(0.12)) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous)
-        return self
-            .modifier(BackgroundAwareGlassTextModifier())
-            .background {
-                Color.clear.appGlassCardBackgroundTint(GlassCardTintPalette.topologySource, in: shape)
-            }
-            .overlay {
-                shape.strokeBorder(borderColor, lineWidth: 1)
-            }
+    /// 卡片：直接对内容本身调用 `.glassEffect()`。
+    ///
+    /// 关键在**把玻璃加在内容视图上**，而不是先放一个 `Color.clear` 再给
+    /// 它加玻璃当背景。后者玻璃只覆盖那个空视图、不带内容的尺寸与内边距，
+    /// 材质的光学层（折射、边缘高光、阴影）拿不到正确的形状与位置，出来
+    /// 就是一片平的泛白。
+    ///
+    /// 描边、高光、阴影都交给材质，这里不再自绘：
+    /// - 不画 strokeBorder：玻璃自带边缘高光与描边
+    /// - 不画 shadow：WWDC25 说明材质的层会自行改变色调与阴影，且
+    ///   `Glass` 没有阴影参数，说明阴影是内部渲染的
+    func glassSurfaceCard(cornerRadius: CGFloat = AppCornerRadius.card) -> some View {
+        self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
     }
 }
 

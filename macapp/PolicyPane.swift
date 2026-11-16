@@ -6,8 +6,7 @@ import SwiftUI
 /// 当前出口混在卡片里，既不好找也不好点。现在一级只显示组卡片 + 当前出口，
 /// 点进去选节点，和「代理」页的卡片 → 详情结构一致。
 ///
-/// 卡片造型与 Mipa 的代理组卡片同一套（`proxySurfaceCard()`），强调色用
-/// `networkActivityBlue`：策略组是「规则引用时走哪个」，与代理的橙色区分开。
+/// 卡片造型与 Mipa 的代理组卡片同一套（`glassSurfaceCard()`）。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
@@ -40,6 +39,8 @@ struct PolicyPane: View {
                     }
                 }
             }
+            // 同代理页：玻璃卡片的光晕不能被 ScrollView 边界裁掉。
+            .scrollClipDisabled()
         }
         // 调试快照：由 SnapshotTour 指定要打开的策略组
         .onReceive(SnapshotTour.shared.$policyGroup) { want in
@@ -62,6 +63,8 @@ struct PolicyPane: View {
     private func groupCard(_ group: Profile.ProxyGroup) -> some View {
         let exit = currentExit(group)
         return VStack(alignment: .leading, spacing: 0) {
+            // 与 Mipa 的组卡标题行一致：组名 + 「· 类型 · 成员数」小字，
+            // 类型不是实心标签。
             HStack(spacing: 8) {
                 Text(group.name)
                     .font(.headline)
@@ -69,8 +72,11 @@ struct PolicyPane: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                ProxyMetadataTag(text: group.type.uppercased(),
-                                 backgroundColor: GlassCardTintPalette.networkActivityBlue)
+                Text("· \(group.type.uppercased()) · \(group.proxies.count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 0)
 
@@ -82,29 +88,20 @@ struct PolicyPane: View {
 
             OverviewCardSeparator()
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.right.circle")
-                        .foregroundStyle(.secondary)
-                    Text(exit)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                HStack {
-                    Spacer(minLength: 0)
-                    Text("\(group.proxies.count) 个成员")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.right.circle")
+                    .foregroundStyle(.secondary)
+                Text(exit)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .proxySurfaceCard()
+        .glassSurfaceCard()
         .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
         .onTapGesture { editing = group }
         .contextMenu {
@@ -180,7 +177,7 @@ struct PolicyGroupSheet: View {
         (isSelect && member == selection) || member == autoBest
     }
 
-    /// 成员卡：复用代理选项卡的尺寸（嵌套圆角 18），选中态换描边色。
+    /// 成员卡：与代理卡片同一套写法，玻璃直接加在卡片内容上。
     private func memberCard(_ member: String) -> some View {
         let current = isCurrent(member)
         let shape = RoundedRectangle(cornerRadius: AppCornerRadius.nestedCard, style: .continuous)
@@ -215,15 +212,14 @@ struct PolicyGroupSheet: View {
             .padding(6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            Color.clear
-                .appGlassCardBackgroundTint(GlassCardTintPalette.networkActivityBlue, in: shape)
-        }
+        // 选中项单独描一圈强调色：这是「当前出口」的语义标记，不是玻璃的
+        // 装饰，材质本身不提供这个信息。其余描边交给玻璃。
         .overlay {
-            shape.strokeBorder(current ? Color.accentColor.opacity(0.65) : Color.white.opacity(0.12),
-                               lineWidth: current ? 1.5 : 1)
+            if current {
+                shape.strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1.5)
+            }
         }
-        .clipShape(shape)
+        .glassSurfaceCard(cornerRadius: AppCornerRadius.nestedCard)
         .contentShape(shape)
         .onTapGesture {
             guard isSelect else { return }
@@ -296,6 +292,7 @@ struct PolicyGroupSheet: View {
                     .padding(.vertical, 16)
                     .padding(.horizontal, 16)
                 }
+                .scrollClipDisabled()
             }
         }
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",

@@ -630,4 +630,6 @@ extension Notification.Name {
 extension Notification.Name {
     /// 规则页标题栏的「添加规则」
     static let ruleAdd = Notification.Name("sdp.rule.add")
+    /// 规则页标题栏「更多」里的「重置规则匹配计数」
+    static let ruleResetHits = Notification.Name("sdp.rule.resetHits")
 }

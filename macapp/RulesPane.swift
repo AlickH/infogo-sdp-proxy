@@ -6,9 +6,9 @@ import AppKit
 /// 数据直接读写配置档案的 `rules`（Clash 格式的 `TYPE,值,策略`），
 /// 与「配置」面板是同一份数据——不存在两套独立的规则存储。
 ///
-/// 布局与 Mipa 的规则页同一套：`rulesSurfaceCard()` + 顶部「规则 / 规则集」
-/// 分段。卡片分两段——上段是序号、类型、来源，下段是规则的值与策略。
-/// 值长短不一，放下面才不会被标签挤成省略号。
+/// 用系统 `Form(.grouped)`：分组卡、圆角、内边距、亮暗都由系统给，与
+/// 「代理 / 设置」等页同一套桌面观感。每行内部仍是两段式——规则值在上、
+/// 类型/策略/来源的元数据在下，中间不画分隔线（Form 的行本身已有分隔）。
 struct RulesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
@@ -24,6 +24,16 @@ struct RulesPane: View {
     @State private var viewing: String?
     /// 规则集刷新中的名字（按钮转圈用）
     @State private var refreshingProviders: Set<String> = []
+    /// 规则原文 → 命中次数。由 NE 提供，一直累计，只有「重置」才清零。
+    @State private var hitCounts: [String: Int] = [:]
+    /// 计数是否已拉到。首次拿到之前不显示 0，避免让人以为「没被用过」。
+    @State private var hitsLoaded = false
+    /// 图例是否已被用户关掉。持久化：关过一次就不再出现。
+    @AppStorage("sdp.rules.legendHidden") private var legendHidden = false
+
+    /// 计数列固定宽度。数字可能到四五位（长跑之后），留 44 足够，
+    /// 右对齐让个位/十位的右边缘齐平。
+    private static let hitColumnWidth: CGFloat = 44
 
     private var rules: [String] { store.mergedRules }
     /// 前 localCount 条是本地规则，其余来自订阅。
@@ -38,13 +48,47 @@ struct RulesPane: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        // 用系统 Form(.grouped)：分组卡、圆角、内边距、亮暗都由系统给，
+        // 和「代理/设置」等其它页保持同一套桌面观感。规则内容仍是我们
+        // 自己的两段式（值在上、元数据在下），只是不再自己画卡片。
+        Form {
             if !ruleProviders.isEmpty {
-                scopePicker
+                Section {
+                    scopePicker
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
             }
-            ScrollView {
-                if scope == .rules { ruleList } else { providerList }
+
+            Section {
+                if scope == .rules {
+                    ruleRows
+                } else {
+                    providerRows
+                }
+            } header: {
+                Text(scope == .rules ? "分流规则" : "规则集")
+            } footer: {
+                Text(scope == .rules
+                     ? "按顺序匹配，首条命中。MATCH 是兜底。"
+                     : "规则集从远端拉取，更新后立即生效。")
             }
+
+            // 图例放列表之后：它是「看不懂时再看」的说明，先于内容出现
+            // 会顶掉首屏的规则。
+            if scope == .rules && !legendHidden {
+                Section {
+                    RuleLegendCard(onDismiss: { legendHidden = true })
+                }
+            }
+        }
+        .formStyle(.grouped)
+        // 计数存在 NE 里，页面上要能看到它在涨：进页面拉一次，之后每 3 秒
+        // 刷新一次。隧道断开时回调空字典，此时保留已有数字不清零——
+        // 断开只是问不到，不代表规则没被用过。
+        .task { await refreshHitCounts() }
+        .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
+            Task { await refreshHitCounts() }
         }
         // 调试快照：由 SnapshotTour 切到「规则集」那一屏
         .onReceive(SnapshotTour.shared.$rulesScope) { want in
@@ -53,6 +97,9 @@ struct RulesPane: View {
             case "rules": scope = .rules
             default: break
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ruleResetHits)) { _ in
+            resetHitCounts()
         }
         .onReceive(NotificationCenter.default.publisher(for: .ruleAdd)) { _ in
             var d = RuleDraft()
@@ -104,95 +151,121 @@ struct RulesPane: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .padding(.horizontal, AppPageLayout.horizontalPadding)
-        .padding(.top, 12)
-        .padding(.bottom, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - 规则
 
     @ViewBuilder
-    private var ruleList: some View {
+    private var ruleRows: some View {
         if rules.isEmpty {
             Text("暂无规则，所有流量按引擎路由走。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 16)
-                .padding(.horizontal, AppPageLayout.horizontalPadding)
         } else {
-            // 单列：规则是「按顺序匹配」，序号必须顺着读下来；分栏会把
-            // 顺序切成左右两列，扫的时候容易跳行。Mipa 的规则页也是单列。
-            LazyVStack(spacing: 16) {
-                ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
-                    ruleCard(idx: idx, line: line)
-                }
+            ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
+                ruleRow(idx: idx, line: line)
             }
-            .frame(maxWidth: AppPageLayout.maxSingleColumnWidth, alignment: .leading)
-            .padding(.vertical, 16)
-            .padding(.horizontal, AppPageLayout.horizontalPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func ruleCard(idx: Int, line: String) -> some View {
+    private func ruleRow(idx: Int, line: String) -> some View {
         let parsed = ProfileRule.parse(line)
         let isMatch = parsed?.kind == .match
         let local = isLocalRule(idx)
         let type = parsed?.kind.rawValue ?? "?"
         let policy = parsed?.policy ?? "-"
         let setCount = ruleProviderCount(for: parsed)
-        return VStack(alignment: .leading, spacing: 0) {
+        // 行内保持两段式：规则值在上、元数据在下。中间不再画分隔线——
+        // Form 的行本身已经由系统分隔，再叠一条会有两条线。
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "arrow.trianglehead.turn.up.right.circle")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(GlassCardTintPalette.topologySource)
                     .frame(width: 16, height: 16)
 
-                Text("\(idx + 1)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                Text(ruleValueText(parsed, fallback: line))
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .foregroundStyle(.primary)
 
-                ProxyMetadataTag(text: type,
-                                 backgroundColor: ruleTypeTint(type))
+                // 规则集条数紧跟名称：它是「这条规则引用的集合展开了多少
+                // 条」，属于名称的补充，不该丢到下面和类型混在一起。
+                if let setCount {
+                    RuleMetadataItemView(item: RuleMetadataItem(
+                        id: "set-count",
+                        text: "\(setCount) 条",
+                        systemImage: "number",
+                        symbolTint: GlassCardTintPalette.blue
+                    ))
+                }
 
-                Spacer(minLength: 8)
-
-                SourceBadge(local: local)
+                Spacer(minLength: 12)
 
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(GlassCardTintPalette.topologySource)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
 
-            OverviewCardSeparator()
-
+            // 类型 / 策略 / 计数三列均分剩余宽度、各自左对齐；来源固定
+            // 宽度贴最右。计数不再参与均分——它只有一两个字符，占三分之一
+            // 宽度会在右侧留出一大块空白，看起来和来源之间隔得很远。
             HStack(spacing: 8) {
-                Text(ruleValueText(parsed, fallback: line))
-                    .font(.subheadline.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "type",
+                    text: type,
+                    systemImage: "arrow.left.arrow.right",
+                    symbolTint: ruleTypeTint(type)
+                ))
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 8)
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "policy",
+                    text: policy,
+                    systemImage: "arrow.trianglehead.branch",
+                    symbolTint: policyTint(policy)
+                ))
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                // 规则集已按名字展开过：条数直接标出来，空集合一眼能看出
-                if let setCount {
-                    ProxyMetadataTag(text: "\(setCount) 条",
-                                     backgroundColor: GlassCardTintPalette.gray,
-                                     monospacedDigits: true)
+                // 来源：本地 / 订阅。放第三列，紧跟策略。
+                //
+                // 用青色 / 灰紫，而不是绿 / 橙——那两个已经属于「策略」
+                // 和规则集的匹配方式，同一行里再出现同色会分不清哪一列
+                // 是哪个语义。
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "source",
+                    text: local ? "本地" : "订阅",
+                    systemImage: local ? "internaldrive" : "icloud.and.arrow.down",
+                    symbolTint: local ? GlassCardTintPalette.teal
+                                      : GlassCardTintPalette.topologySource
+                ))
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // 计数放最后、贴右：它是一列数字，右对齐后个位数与十位数
+                // 的右边缘齐平，读起来稳定；也不会在它和来源之间留空格。
+                //
+                // 拿到数据之前用等宽占位，避免整行左右跳动。
+                Group {
+                    if hitsLoaded {
+                        RuleMetadataItemView(item: RuleMetadataItem(
+                            id: "hits",
+                            text: "\(hitCounts[line] ?? 0)",
+                            systemImage: "sum",
+                            symbolTint: GlassCardTintPalette.networkActivityPink
+                        ))
+                    } else {
+                        Color.clear
+                    }
                 }
-
-                ProxyMetadataTag(text: policy, backgroundColor: policyTint(policy))
+                .frame(width: Self.hitColumnWidth, alignment: .trailing)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .rulesSurfaceCard()
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
         .onTapGesture {
             if local { editing = RuleDraft(from: line, index: idx) }
             else { viewing = line }
@@ -248,24 +321,40 @@ struct RulesPane: View {
         }
     }
 
-    // MARK: - 规则集
+    // MARK: - 命中计数
 
-    private var providerList: some View {
-        LazyVStack(spacing: 16) {
-            ForEach(ruleProviders, id: \.name) { entry in
-                providerCard(name: entry.name, provider: entry.provider)
+    private func refreshHitCounts() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            MergedTunnel.fetchRuleHits { counts in
+                // 空字典 = 隧道没连（问不到），保留已有数字。
+                if !counts.isEmpty || !hitsLoaded {
+                    hitCounts = counts
+                }
+                hitsLoaded = true
+                cont.resume()
             }
         }
-        .frame(maxWidth: AppPageLayout.maxSingleColumnWidth, alignment: .leading)
-        .padding(.vertical, 16)
-        .padding(.horizontal, AppPageLayout.horizontalPadding)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func providerCard(name: String, provider: RuleProvider) -> some View {
+    private func resetHitCounts() {
+        MergedTunnel.resetRuleHits {
+            hitCounts = [:]
+        }
+    }
+
+    // MARK: - 规则集
+
+    @ViewBuilder
+    private var providerRows: some View {
+        ForEach(ruleProviders, id: \.name) { entry in
+            providerRow(name: entry.name, provider: entry.provider)
+        }
+    }
+
+    private func providerRow(name: String, provider: RuleProvider) -> some View {
         let count = RuleSetLoader.cached(source: provider.url, behavior: provider.behavior).count
         let refreshing = refreshingProviders.contains(name)
-        return VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.trianglehead.turn.up.right.circle")
                     .font(.system(size: 16, weight: .semibold))
@@ -293,31 +382,39 @@ struct RulesPane: View {
                 .disabled(refreshing)
                 .help("立即更新规则集")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
 
-            OverviewCardSeparator()
+            // 与规则行同一套下段：图标 + 文字的元数据，Spacer 均分。
+            HStack(spacing: 0) {
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "behavior",
+                    text: provider.behavior,
+                    systemImage: "arrow.trianglehead.branch",
+                    symbolTint: behaviorTint(provider.behavior)
+                ))
 
-            HStack(spacing: 8) {
-                Text("每 \(max(1, provider.interval / 3600)) 小时更新")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Spacer(minLength: 0)
 
-                Spacer(minLength: 8)
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "count",
+                    text: "\(count) 条",
+                    systemImage: "number",
+                    symbolTint: count == 0 ? GlassCardTintPalette.red
+                                           : GlassCardTintPalette.purple
+                ))
 
-                ProxyMetadataTag(text: provider.behavior,
-                                 backgroundColor: behaviorTint(provider.behavior))
-                ProxyMetadataTag(text: "\(count) 条",
-                                 backgroundColor: GlassCardTintPalette.topologySource,
-                                 monospacedDigits: true)
+                Spacer(minLength: 0)
+
+                RuleMetadataItemView(item: RuleMetadataItem(
+                    id: "interval",
+                    text: "每 \(max(1, provider.interval / 3600)) 小时",
+                    systemImage: "clock.arrow.circlepath",
+                    symbolTint: GlassCardTintPalette.orange
+                ))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .rulesSurfaceCard()
-        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
         .onTapGesture { refreshProvider(name: name) }
         .contextMenu {
             Button("立即更新") { refreshProvider(name: name) }
@@ -328,7 +425,7 @@ struct RulesPane: View {
         }
     }
 
-    /// 规则集的匹配方式：domain / ipcidr / classical 各自一色，和规则卡片
+    /// 规则集的匹配方式：domain / ipcidr / classical 各自一色，和规则行
     /// 的类型着色同一套语义。
     private func behaviorTint(_ behavior: String) -> Color {
         switch behavior.uppercased() {
@@ -370,6 +467,133 @@ struct RulesPane: View {
         list.remove(at: index)
         store.setLocalRules(list)
         model.applyProfileChange()
+    }
+}
+
+// MARK: - 图例
+
+/// 规则行里各个图标/颜色分别代表什么。
+///
+/// 造型参照 Mipa 的 `SmartProxyColorLegendCard`：右上角一个圆圈里的叉，
+/// 点掉即隐藏并记住（`legendHidden`），之后不再出现。
+struct RuleLegendCard: View {
+    let onDismiss: () -> Void
+
+    private struct Entry: Identifiable {
+        let id = UUID()
+        let systemImage: String
+        let tint: Color
+        let title: String
+        let detail: String
+    }
+
+    private var entries: [Entry] {
+        [
+            .init(systemImage: "arrow.left.arrow.right", tint: GlassCardTintPalette.purple,
+                  title: "规则类型", detail: "IP-CIDR / PORT / DOMAIN-SUFFIX / RULE-SET 等"),
+            .init(systemImage: "number", tint: GlassCardTintPalette.blue,
+                  title: "条数", detail: "RULE-SET 名称后：该规则集展开的子规则数"),
+            .init(systemImage: "arrow.trianglehead.branch", tint: GlassCardTintPalette.connectionGreen,
+                  title: "策略", detail: "这条规则命中的出口：代理名、策略组名，或 DIRECT / REJECT"),
+            .init(systemImage: "sum", tint: GlassCardTintPalette.networkActivityPink,
+                  title: "命中次数", detail: "自上次重置以来命中这条规则的连接数"),
+            .init(systemImage: "internaldrive", tint: GlassCardTintPalette.teal,
+                  title: "本地", detail: "规则写在本地，订阅刷新不会覆盖"),
+            .init(systemImage: "icloud.and.arrow.down", tint: GlassCardTintPalette.topologySource,
+                  title: "订阅", detail: "规则来自订阅配置，刷新会被整份覆盖，只能查看"),
+        ]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("图标说明")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("规则行下方每一列的含义。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("不再显示这条说明")
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(entries) { e in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: e.systemImage)
+                                .foregroundStyle(e.tint)
+                            Text(e.title)
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.caption.weight(.medium))
+                        .frame(width: 110, alignment: .leading)
+
+                        Text(e.detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // 直接用 Section 自带的背景分组：再套一层玻璃卡会在系统卡片里
+        // 多出一层边框，两层描边叠在一起。
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - 元数据条目
+
+/// 规则卡下段的一项：图标 + 文字，可选一个尾部数字/标记。
+///
+/// 与 Mipa 的 `RuleMetadataItem` 同构：颜色与图标由调用方给，字号统一
+/// `.caption.weight(.light)`——下段是辅助信息，不能和上段的规则值争。
+struct RuleMetadataItem: Identifiable {
+    let id: String
+    let text: String
+    let systemImage: String
+    let symbolTint: Color
+    var trailingText: String? = nil
+    var trailingSystemImage: String? = nil
+    var trailingSymbolTint: Color = .primary
+}
+
+struct RuleMetadataItemView: View {
+    let item: RuleMetadataItem
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: item.systemImage)
+                    .foregroundStyle(item.symbolTint)
+                Text(item.text.uppercased())
+            }
+
+            if let trailingText = item.trailingText,
+               let trailingSystemImage = item.trailingSystemImage {
+                HStack(spacing: 4) {
+                    Image(systemName: trailingSystemImage)
+                        .foregroundStyle(item.trailingSymbolTint)
+                    Text(trailingText)
+                }
+            }
+        }
+        .font(.caption.weight(.light))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+        .truncationMode(.tail)
     }
 }
 
@@ -419,16 +643,23 @@ struct RuleEditSheet: View {
 
     @State private var error = ""
 
-    private static let types: [(String, String)] = [
-        ("DOMAIN", "DOMAIN"),
-        ("DOMAIN-SUFFIX", "DOMAIN-SUFFIX"),
-        ("DOMAIN-KEYWORD", "DOMAIN-KEYWORD"),
-        ("IP-CIDR", "IP-CIDR"),
-        ("GEOIP", "GEOIP"),
-        ("PORT", "PORT"),
-        ("RULE-SET", "RULE-SET（规则集）"),
-        ("MATCH", "MATCH（兜底）"),
+    private static let types: [String] = [
+        "DOMAIN",
+        "DOMAIN-SUFFIX",
+        "DOMAIN-KEYWORD",
+        "DOMAIN-WILDCARD",
+        "IP-CIDR",
+        "IP-CIDR6",
+        "GEOIP",
+        "PORT",
+        "PROTOCOL",
+        "RULE-SET",
+        "MATCH",
     ]
+
+    /// PROTOCOL 的合法取值。用下拉选，避免手打错大小写——这套取值是
+    /// 大小写敏感的。
+    private static let protocols = ["TCP", "UDP", "HTTP", "HTTPS", "QUIC", "STUN", "DNS"]
 
     private var isMatch: Bool { draft.type.uppercased() == "MATCH" }
 
@@ -443,8 +674,16 @@ struct RuleEditSheet: View {
             Form {
                 Section {
                     Picker("类型", selection: $draft.type) {
-                        ForEach(Self.types, id: \.0) { t in
-                            Text(t.1).tag(t.0)
+                        ForEach(Self.types, id: \.self) { t in
+                            Text(t).tag(t)
+                        }
+                    }
+                    // 切到 PROTOCOL 时把旧值（可能是网段、域名）换成合法协议名，
+                    // 否则下拉会显示为空选项，保存也会失败。
+                    .onChange(of: draft.type) { _, newType in
+                        if newType == "PROTOCOL",
+                           !Self.protocols.contains(draft.value.uppercased()) {
+                            draft.value = Self.protocols[0]
                         }
                     }
                 } footer: {
@@ -453,6 +692,14 @@ struct RuleEditSheet: View {
 
                 if !isMatch {
                     Section {
+                        if draft.type == "PROTOCOL" {
+                            // 取值固定且大小写敏感，用下拉避免手打错。
+                            Picker("协议", selection: $draft.value) {
+                                ForEach(Self.protocols, id: \.self) { p in
+                                    Text(p).tag(p)
+                                }
+                            }
+                        } else {
                         HStack(spacing: 8) {
                             TextField("值", text: $draft.value, prompt: Text(valueHint))
                                 .font(.system(size: 12, design: .monospaced))
@@ -469,6 +716,7 @@ struct RuleEditSheet: View {
                                 .frame(width: 24)
                                 .help("从 rule-providers 里选择")
                             }
+                        }
                         }
                     }
                 }
@@ -507,7 +755,10 @@ struct RuleEditSheet: View {
         case "DOMAIN-KEYWORD": return "域名包含该子串即命中，如 goog 命中 www.google.com"
         case "IP-CIDR": return "目的 IP 落在该网段时命中"
         case "GEOIP": return "目的 IP 属于该国家/地区时命中，如 CN"
-        case "PORT": return "目的端口等于该值时命中"
+        case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
+        case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
+        case "PROTOCOL": return "按连接协议匹配，仅 TCP / UDP / DNS"
+        case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
         case "RULE-SET": return "引用 rule-providers 里的规则集，值填名称或规则集 URL"
         case "MATCH": return "兜底：其余全部流量都走它，始终排在最后"
         default: return ""
@@ -521,10 +772,38 @@ struct RuleEditSheet: View {
         case "DOMAIN-KEYWORD": return "goog"
         case "IP-CIDR": return "192.168.1.0/24"
         case "GEOIP": return "CN"
-        case "PORT": return "8080"
+        case "PORT", "DEST-PORT": return "8080 或 100-200 或 >=50000"
+        case "IP-CIDR6": return "2001:db8::/32"
+        case "PROTOCOL": return "TCP"
+        case "DOMAIN-WILDCARD": return "api-*.example.com"
         case "RULE-SET": return "规则集名称，或 https://…/rules.yaml"
         default: return ""
         }
+    }
+
+    /// 端口写法：精确值、区间 `100-200`、比较符 `>=50000`。
+    /// 校验在 UI 侧独立实现——NE 的 PortCondition 不在 App target 里。
+    private static func isValidPortSpec(_ v: String) -> Bool {
+        let s = v.trimmingCharacters(in: .whitespaces)
+        for prefix in [">=", "<=", ">", "<"] where s.hasPrefix(prefix) {
+            return UInt16(s.dropFirst(prefix.count)) != nil
+        }
+        if s.contains("-") {
+            let parts = s.split(separator: "-", maxSplits: 1)
+            guard parts.count == 2,
+                  let lo = UInt16(parts[0]), let hi = UInt16(parts[1]) else { return false }
+            return lo <= hi
+        }
+        return UInt16(s) != nil
+    }
+
+    /// IPv6 CIDR：地址部分能解析、前缀长度在 0...128。
+    private static func isValidIPv6CIDR(_ v: String) -> Bool {
+        let parts = v.split(separator: "/")
+        guard parts.count == 2,
+              let len = Int(parts[1]), (0...128).contains(len) else { return false }
+        var addr = in6_addr()
+        return parts[0].withCString { inet_pton(AF_INET6, $0, &addr) } == 1
     }
 
     private func save() {
@@ -539,8 +818,22 @@ struct RuleEditSheet: View {
                     return
                 }
             }
-            if draft.type == "PORT", UInt16(v) == nil {
-                error = "端口必须是 1-65535 的数字"
+            if draft.type == "PORT" || draft.type == "DEST-PORT" {
+                // 支持精确值、区间 100-200、比较符 >=50000
+                guard Self.isValidPortSpec(v) else {
+                    error = "端口可写 8080、100-200 或 >=50000"
+                    return
+                }
+            }
+            if draft.type == "IP-CIDR6" {
+                guard Self.isValidIPv6CIDR(v) else {
+                    error = "IPv6 网段格式无效，如 2001:db8::/32"
+                    return
+                }
+            }
+            if draft.type == "PROTOCOL",
+               !["TCP", "UDP", "DNS"].contains(v.uppercased()) {
+                error = "只支持 TCP / UDP / DNS（其它协议需要解析流量）"
                 return
             }
             draft.value = v
