@@ -85,3 +85,54 @@ NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 
 
 - **代理接管优先**（`NEProxySettings` + 主 App 监听端口）：配置本身可用，`NEProxySettings` 是沙箱内改系统代理的正确方式（不需要 `networksetup`），但因为代理在主 App，必然回环。功能已停用。
 - **UA 规则**：判定逻辑放在主 App 的 HTTP 代理里，同样受上述限制。迁入 NE 后才谈得上完整可用。
+
+## 协议模块的组织
+
+**每个协议是一个自成一体的目录**，对外只暴露 dialer / engine 接口，调用方不碰内部细节。
+
+### 正确形态
+
+```
+ne/Proxy/SDP/              ← 已整理
+├─ README.md               协议说明与 API 边界
+├─ Gateway.swift           协议核心
+├─ RuleStore.swift         resid 解析
+├─ SDPDialer.swift         → ProxyDialer
+└─ SDPEngine.swift         → TunnelEngine
+```
+
+### 审计结果（2026-11）
+
+整理前 `ne/Proxy/` 有 67 个文件平铺，目录已失去组织意义。各协议实际规模：
+
+| 协议 | 文件数 | 状态 |
+|---|---|---|
+| SwiftQUIC | 19 | ✅ 已是子目录（QUIC 底层，被 TUIC/Hysteria/ShadowQUIC 共用） |
+| MASQUE | 9 | ⬜ 待整理 |
+| Hysteria (v1+v2) | 7 | ⬜ 待整理（两版本混放） |
+| Shadowsocks | 4 | ⬜ 待整理（含 2022 变体） |
+| Trojan / VLESS / Sudoku / Mieru / ShadowQUIC / Reality | 3 | ⬜ 待整理 |
+| Snell / VMess / AnyTLS | 2 | ⬜ 待整理 |
+| SSR / SSH / TUIC | 1 | — 单文件无需分包 |
+| **SDP** | 4 | ✅ **已整理** |
+
+### 一个反面教材
+
+`SDPDialer.swift` 原本 **2772 行**，里面同时塞着 SDP、Sudoku、Mieru 三套互不相关的协议。已拆为：
+
+```
+ne/Proxy/SDP/SDPDialer.swift        127 行   只有 SDP
+ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
+```
+
+文件名暗示的内容与实际内容严重不符，是模块边界失控的直接后果。
+
+### 共用组件不属于任何协议
+
+这些应该放 `ne/Proxy/Core/`（待建立），不能塞进某个协议目录：
+
+`Blake3.swift`、`AESECB.swift`、`HTTP2Client.swift`、`GRPCTransport.swift`、`ProxyTransport.swift`、`ProxyStream.swift`、`Dialer.swift`、`SOCKS5Address.swift`
+
+### 整理顺序
+
+改目录会牵动 `SDP.xcodeproj/project.pbxproj`（显式文件列表，不是自动同步），每批必须能构建通过再提交。建议一次整理一个协议，不要批量移动。
