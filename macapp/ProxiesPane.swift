@@ -21,13 +21,13 @@ struct ProxiesPane: View {
     var body: some View {
         Form {
             Section {
-                if store.profile.proxies.isEmpty {
+                if store.mergedProxies.isEmpty {
                     Text("还没有节点。用配置面板添加，或在配置文件里写 proxies。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
                 // 属于各自的订阅源，挂在下面的「代理组」里，不该混进这里。
-                ForEach(store.profile.proxies) { p in
+                ForEach(store.mergedProxies) { p in
                     Button {
                         guard !isSubscriptionNode(p.name) else { return }
                         editingProxy = p.name
@@ -86,7 +86,7 @@ struct ProxiesPane: View {
             get: { editingProxy.map(ProxyEditBox.init) },
             set: { editingProxy = $0?.name }
         )) { box in
-            ProxyEditSheet(type: store.profile.proxies
+            ProxyEditSheet(type: store.mergedProxies
                             .first { $0.name == box.name }?.type ?? "",
                            existingName: box.name)
         }
@@ -94,7 +94,7 @@ struct ProxiesPane: View {
             get: { viewingProxy.map(ProxyEditBox.init) },
             set: { viewingProxy = $0?.name }
         )) { box in
-            ProxyEditSheet(type: store.profile.proxies
+            ProxyEditSheet(type: store.mergedProxies
                             .first { $0.name == box.name }?.type ?? "",
                            existingName: box.name,
                            readOnly: true)

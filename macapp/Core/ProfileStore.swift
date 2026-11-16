@@ -148,7 +148,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
     private func apply(raw: String) {
         text = raw
-        let parsedProfile = ProfileYAML.parse(raw)
+        let parsedProfile = sanitize(ProfileYAML.parse(raw))
         subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
         profile = parsedProfile
         pruneShadowedLocalProxies()
@@ -159,7 +159,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 重算展开视图。配置变更或订阅刷新后调用。
     private func rebuildEffective() {
-        effective = profile.expanded { _, url in
+        mergeLocalProxies()
+        var merged = profile
+        merged.proxies = mergedProxies
+        effective = merged.expanded { _, url in
             ProxyProviderLoader.cached(url: url)
         }
     }
@@ -298,7 +301,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 扩展不读 UserDefaults，只读这个文件。
     private func persistMerged() {
         guard let url = Self.userVisibleURL else { return }
-        let merged = ProfileYAML.serialize(profile)
+        mergeLocalProxies()
+        var snapshot = profile
+        snapshot.proxies = mergedProxies
+        let merged = ProfileYAML.serialize(snapshot)
         try? merged.write(to: url, atomically: true, encoding: .utf8)
     }
 
@@ -308,18 +314,36 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 订阅节点」误判成本地，进而允许编辑。
     private(set) var subscribedProxyNames: Set<String> = []
 
+    /// 合并后的节点列表（订阅原文 + 本地节点），只存在内存里。
+    /// profile 永远是订阅原文，绝不能被本地节点污染——否则下次载入时
+    /// 本地节点会被当成订阅内容，来源判断全错。
+    private(set) var mergedProxies: [Profile.Proxy] = []
+
+    /// 历史遗留：旧版本把本地原生节点写进了 profile.yaml（运行缓存）。
+    /// 载入时把「本地也有、且类型是原生」的节点从订阅内容里剔除，
+    /// 它们会由 mergeLocalProxies 重新加回来，来源标记因此正确。
+    private func sanitize(_ parsed: Profile) -> Profile {
+        var out = parsed
+        out.proxies.removeAll { p in
+            localProxies[p.name] != nil && NativeProxyTypes.entry(for: p.type) != nil
+        }
+        return out
+    }
+
     private func mergeLocalProxies() {
+        var list = profile.proxies
         for (name, stored) in localProxies {
             guard let type = stored["type"], !type.isEmpty else { continue }
             var fields = stored
             fields.removeValue(forKey: "type")
             let proxy = Profile.Proxy(name: name, type: type, fields: fields)
-            if let i = profile.proxies.firstIndex(where: { $0.name == name }) {
-                profile.proxies[i] = proxy
+            if let i = list.firstIndex(where: { $0.name == name }) {
+                list[i] = proxy
             } else {
-                profile.proxies.append(proxy)
+                list.append(proxy)
             }
         }
+        mergedProxies = list
     }
 
     /// 新增/更新一个本地节点（SDP / TS / WG），并立即同步给扩展。
