@@ -39,6 +39,9 @@ final class StreamProxyEngine: TunnelEngine {
     /// 一个引擎承载订阅里的全部上游：hev 的 lwIP 每进程只能跑一个实例，
     /// 一节点一引擎会在 netif_add 里断言崩溃（实测导入 163 节点时）。
     private var proxyHandles: [String: Int32] = [:]
+    /// 策略名 → 注册时的配置指纹。热更新据此判断哪些上游真的变了，
+    /// 没变的不重建——用户改一条规则不该把 160 个上游全部重拨。
+    private var upstreamFingerprints: [String: String] = [:]
     private let handleLock = NSLock()
     /// UDP 5-tuple 会话：key = policy|src:port|dst:port
     private var udpFlows: [String: UDPFlow] = [:]
@@ -106,6 +109,7 @@ final class StreamProxyEngine: TunnelEngine {
                   maps: [String: [String: String]] = [:]) -> Bool {
         let json = Self.makeJSON(type: type, config: config, maps: maps)
         guard !json.isEmpty else { return false }
+        let fingerprint = Self.fingerprint(type: type, config: config, maps: maps)
 
         // 记下代理服务器地址：它由 NE 自己拨号，必须排除出隧道。
         // 否则节点声明 0.0.0.0/0（全隧道）时，拨号连接会被自己的 utun
@@ -126,6 +130,9 @@ final class StreamProxyEngine: TunnelEngine {
         if DialerRegistry.shared.register(policy: policy, type: type,
                                           config: config, maps: maps) {
             if let path = Diag.path { TsbridgeSetLogPath(path) }
+            handleLock.lock()
+            upstreamFingerprints[policy] = fingerprint
+            handleLock.unlock()
             Diag.log("proxy", "上游 \(policy) 就绪 原生 \(type)")
             return true
         }
@@ -144,9 +151,72 @@ final class StreamProxyEngine: TunnelEngine {
         if let path = Diag.path { TsbridgeSetLogPath(path) }
         handleLock.lock()
         proxyHandles[policy] = handle
+        upstreamFingerprints[policy] = fingerprint
         handleLock.unlock()
         Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
         return true
+    }
+
+    /// 上游的完整配置指纹。用排序后的键值而不是 JSON 文本：
+    /// JSONSerialization 不保证字典的键顺序，同样的配置可能得出不同字符串，
+    /// 会让每次热更新都被误判成「配置变了」而重建全部上游。
+    private static func fingerprint(type: String, config: [String: String],
+                                    maps: [String: [String: String]]) -> String {
+        var parts = ["type=\(type.lowercased())"]
+        for (k, v) in config.sorted(by: { $0.key < $1.key }) {
+            parts.append("\(k)=\(v)")
+        }
+        for (k, m) in maps.sorted(by: { $0.key < $1.key }) {
+            let inner = m.sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+            parts.append("\(k)={\(inner)}")
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    /// 一个待注册的上游。
+    struct Upstream {
+        let policy: String
+        let type: String
+        let config: [String: String]
+        let maps: [String: [String: String]]
+    }
+
+    /// 把上游集合同步成 `nodes`：新增/配置变化的重新注册，消失的关闭。
+    /// 返回真正重建的数量。
+    ///
+    /// 热更新必须走这里而不是重复调用 register：register 只覆盖字典里的句柄，
+    /// 旧的 Go adapter / 原生拨号器不会关闭——反复改配置会一直泄漏。
+    @discardableResult
+    func syncUpstreams(_ nodes: [Upstream]) -> Int {
+        let wanted = Set(nodes.map(\.policy))
+        for policy in registeredPolicies where !wanted.contains(policy) {
+            removeUpstream(policy)
+        }
+
+        var changed = 0
+        for node in nodes {
+            let fingerprint = Self.fingerprint(type: node.type, config: node.config,
+                                               maps: node.maps)
+            let current = handleLock.withLock { upstreamFingerprints[node.policy] }
+            if current == fingerprint { continue }
+            removeUpstream(node.policy)
+            if register(policy: node.policy, type: node.type,
+                        config: node.config, maps: node.maps) {
+                changed += 1
+            }
+        }
+        return changed
+    }
+
+    /// 关闭并移除一个上游（Go 句柄与原生拨号器都要释放）。
+    private func removeUpstream(_ policy: String) {
+        handleLock.lock()
+        let handle = proxyHandles.removeValue(forKey: policy)
+        upstreamFingerprints.removeValue(forKey: policy)
+        handleLock.unlock()
+        if let handle, handle > 0 { TsbridgeProxyClose(handle) }
+        DialerRegistry.shared.unregister(policy: policy)
     }
 
     /// 构造 mihomo 需要的 JSON。抽出来是为了 register 与延迟探测共用。
@@ -190,13 +260,20 @@ final class StreamProxyEngine: TunnelEngine {
         return Array(proxyHandles.keys) + DialerRegistry.shared.policies()
     }
 
-    /// 只算路由/地址，不起数据面。分类器建设置前调用。
+    /// 只算 MTU。路由由 `setNodeRoutes` 注入——这个引擎承载多个节点，
+    /// 每个节点自己的 routes 必须取并集，不能在 prepare 里按单个配置覆盖。
     func prepare(config: [String: Any]) {
-        // 流式代理没有「网段」概念，路由由规则里的 IP-CIDR 决定。
-        // 它只在规则明确指向它时才被使用。
-        routes = []
-        excludeRoutes = []
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
+    }
+
+    /// 所有流式节点声明的网段（例如 SDP 的企业内网）。
+    ///
+    /// 这些网段没有对应的 L3 引擎，但**必须**进 utun 的 includedRoutes，
+    /// 否则内核根本不会把它们送进隧道。进隧道之后具体走哪个上游，
+    /// 由 MergedProvider 生成的 `IP-CIDR,<网段>,<节点名>` 规则决定。
+    func setNodeRoutes(routes: [String], excludeRoutes: [String]) {
+        self.routes = routes
+        self.excludeRoutes = excludeRoutes
     }
 
     /// mihomo 里声明为 bool 的选项名。
@@ -256,6 +333,7 @@ final class StreamProxyEngine: TunnelEngine {
         handleLock.lock()
         let handles = proxyHandles
         proxyHandles.removeAll()
+        upstreamFingerprints.removeAll()
         handleLock.unlock()
         for (_, h) in handles where h > 0 { TsbridgeProxyClose(h) }
         DialerRegistry.shared.removeAll()
@@ -359,6 +437,14 @@ final class StreamProxyEngine: TunnelEngine {
             group.wait()
             completion?()
         }
+    }
+
+    /// 延迟快照（策略名 → 秒），供 App 的「测速」面板读取。
+    func latencyJSON() -> String {
+        let snap = LatencyStore.shared.snapshot()
+        let ms = snap.mapValues { Int(($0 * 1000).rounded()) }
+        guard let data = try? JSONSerialization.data(withJSONObject: ms) else { return "{}" }
+        return String(data: data, encoding: .utf8) ?? "{}"
     }
 
     /// 探测目标：优先用配置里的 test-host，否则用公网 443。

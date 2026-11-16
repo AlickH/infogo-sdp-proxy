@@ -266,6 +266,33 @@ final class MergedTunnel: @unchecked Sendable {
         Data("\(engine):\(body)".utf8)
     }
 
+    /// 请求扩展测速（"probe"）或读取已有延迟（"latency"），返回
+    /// 策略名 → 毫秒。隧道没连时回调空字典。
+    static func probeLatencies(measure: Bool,
+                               completion: @escaping ([String: Int]) -> Void) {
+        // sendProviderMessage 的回调是 @Sendable，非 Sendable 的 completion
+        // 需要显式放行（回调里只解析 JSON 并切回主队列）。
+        nonisolated(unsafe) let reply = completion
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let mgr = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == "com.alick.sdp-proxy.tunnel"
+            }), let session = mgr.connection as? NETunnelProviderSession,
+               mgr.connection.status == .connected else {
+                DispatchQueue.main.async { reply([:]) }
+                return
+            }
+            try? session.sendProviderMessage(Data((measure ? "probe" : "latency").utf8)) { data in
+                var out: [String: Int] = [:]
+                if let data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Int] {
+                    out = obj
+                }
+                DispatchQueue.main.async { reply(out) }
+            }
+        }
+    }
+
     /// 不带引擎名的命令：扩展会广播给所有引擎，取第一个非空回复。
     /// 用于「节点名由用户随便改」的场景（例如 Tailscale 节点叫「测试TS」），
     /// 避免命令前缀写死导致消息被静默丢弃。

@@ -81,9 +81,26 @@ struct PolicyGroupSheet: View {
     let group: Profile.ProxyGroup
     var onClose: () -> Void
 
+    @State private var latency: [String: Int] = [:]
+    @State private var probing = false
+
     private var isSelect: Bool { group.type.lowercased() == "select" }
     private var selection: String {
         MergedTunnel.shared.selection(for: group.name) ?? group.proxies.first ?? ""
+    }
+
+    private func probe() {
+        probing = true
+        MergedTunnel.probeLatencies(measure: true) { result in
+            latency = result
+            probing = false
+        }
+    }
+
+    private func loadCached() {
+        MergedTunnel.probeLatencies(measure: false) { result in
+            if !result.isEmpty { latency = result }
+        }
     }
 
     var body: some View {
@@ -97,6 +114,11 @@ struct PolicyGroupSheet: View {
                         HStack(spacing: 8) {
                             Text(member).font(.system(size: 12))
                             Spacer()
+                            if let ms = latency[member] {
+                                Text("\(ms) ms")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
+                            }
                             if isSelect && member == selection {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 11, weight: .semibold))
@@ -119,9 +141,11 @@ struct PolicyGroupSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(confirmTitle: "完成",
+        .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,
-                     cancelTitle: "关闭")
+                     cancelTitle: "关闭",
+                     onConfirm: { probe() })
+        .onAppear(perform: loadCached)
         .frame(width: 460, height: 480)
     }
 }

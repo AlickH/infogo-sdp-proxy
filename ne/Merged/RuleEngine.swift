@@ -265,8 +265,12 @@ final class RuleEngine {
         // 它们的含义是「这条隧道负责哪些网段」（SDP 的企业内网、WG 的
         // allowedIPs、TS 的 CGNAT 段）。少了这一段，那 112 条企业网段
         // 就完全没人认领——包会一路落到 MATCH 被判直连，隧道等于白连。
+        //
+        // 终结型引擎（共享流式引擎）不在这里生成：它没有「按网段转发」
+        // 的 L3 能力，routes 只表示这些网段要进隧道；具体走哪个上游由
+        // MergedProvider 生成的 `IP-CIDR,<网段>,<节点名>` 规则决定。
         var engineRules: [RoutingRule] = []
-        for engine in engines {
+        for engine in engines where !engine.terminatesFlows {
             for cidr in engine.routes {
                 guard let prefix = IPPrefix(cidr: cidr) else { continue }
                 engineRules.append(RoutingRule(match: .ipCIDR(prefix),
@@ -409,7 +413,7 @@ final class RuleEngine {
         // 网段」兜住。两套系统合并成一张有序列表后，就不存在
         // 「谁抢先命中」的隐性顺序问题。
         var engineRules: [RoutingRule] = []
-        for engine in engines {
+        for engine in engines where !engine.terminatesFlows {
             for cidr in engine.routes {
                 guard let prefix = IPPrefix(cidr: cidr) else { continue }
                 engineRules.append(RoutingRule(match: .ipCIDR(prefix),

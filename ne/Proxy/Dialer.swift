@@ -132,6 +132,11 @@ final class DialerRegistry: @unchecked Sendable {
         return Array(dialers.keys)
     }
 
+    /// 移除某个策略的原生实现（上游配置变更 / 节点被删除时）。
+    func unregister(policy: String) {
+        lock.lock(); dialers.removeValue(forKey: policy); lock.unlock()
+    }
+
     /// 用原生拨号器测一次「连到 target」的耗时；没有该策略返回 false。
     /// 5 秒超时，超时/失败回调 nil。
     @discardableResult

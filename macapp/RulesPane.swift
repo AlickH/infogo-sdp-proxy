@@ -77,7 +77,7 @@ struct RulesPane: View {
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(Color.secondary.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 3))
-                .frame(minWidth: 84, alignment: .leading)
+                .frame(width: 104, alignment: .leading)
 
             Text(parsed?.value ?? line)
                 .font(.system(size: 11, design: .monospaced))

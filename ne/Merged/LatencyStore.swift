@@ -72,6 +72,17 @@ final class LatencyStore: @unchecked Sendable {
         failures.removeValue(forKey: engine)
     }
 
+    /// 当前所有未过期样本的快照（策略名 → 秒）。
+    func snapshot() -> [String: Double] {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        var out: [String: Double] = [:]
+        for (k, v) in samples where now.timeIntervalSince(v.at) <= Self.staleInterval {
+            out[k] = v.rtt
+        }
+        return out
+    }
+
     /// 该节点是否在失败冷却期内。
     func isFailing(_ engine: String) -> Bool {
         lock.lock(); defer { lock.unlock() }

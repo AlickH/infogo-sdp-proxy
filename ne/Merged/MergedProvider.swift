@@ -80,6 +80,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
         engines = engineList
         engineKinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
+        if let streamEngine { engineKinds[streamEngine.name] = "stream" }
 
         // 先把三份配置摊平，再让每个引擎「只算路由、不起数据面」。
         // 顺序很关键：PacketDispatcher 的分类表和 buildSettings() 读的就是
@@ -304,18 +305,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
 
-        // 摊平三份配置（同 kind 的多个节点共用该 kind 的配置）
-        var built: [String: [String: Any]] = [:]
-        for name in ["sdp", "wg", "ts"] {
-            built[name] = (cfg[name] as? [String: Any]) ?? [:]
-        }
-        let configs = built
-
         // 按节点列表决定要哪些引擎，与冷启动的 buildEngines 保持同一套语义。
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
         // 否则热更新会漏掉第二个同类型节点。
-        let nodeSpecs = Self.resolveNodes(profile: Self.loadProfile(), cfg: cfg)
-        let wanted = Set(nodeSpecs.map(\.id))
+        let profile = Self.loadProfile()
+        let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
+        let previousStream = streamEngine
+        // 流式上游的配置也可能变了（SDP 登录后 token/rules 更新、订阅增删）。
+        // 先同步上游集合，引擎实例本身必须保留——它承载着正在传的流量。
+        let stream = registerStreamProxies(profile: profile, cfg: cfg)
         let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
 
         // 只新建「新增的」引擎；已有的继续用，不打断它们的会话
@@ -336,20 +334,34 @@ final class MergedProvider: NEPacketTunnelProvider {
                 toStart.append((built, nodeConfig))
             }
         }
-        _ = wanted
+        // 流式引擎不在 nodeSpecs 里：它是所有流式节点的共享出口，必须和
+        // 节点引擎一起进入引擎集合、规则表和 status。漏掉它 → swapEngines
+        // 会把一个仍在承载流量的引擎判成「已删除」并 stop()，表现是所有
+        // 走流式节点（和 DIRECT）的流量静默丢包、日志里没有拨号行。
+        if let stream {
+            next.append(stream)
+            if stream !== previousStream {
+                toStart.append((stream, [:]))
+            }
+        }
         guard !next.isEmpty else {
             completion("error:no-engine")
             return
         }
+        var kinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
+        if let stream { kinds[stream.name] = "stream" }
+        engineKinds = kinds
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
         engines = next
-        engineKinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
+        // DIRECT 也由同一个流式引擎终结连接；引擎集合变了要同步，
+        // 否则显式规则/兜底直连会继续往已经停掉的实例投包。
+        d.setDirectEngine(stream)
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
         // 表现就是改了规则不生效、必须重启隧道。
-        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, stream: streamEngine))
+        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, stream: stream))
 
         // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
         for engine in removed {
@@ -557,13 +569,47 @@ final class MergedProvider: NEPacketTunnelProvider {
                                         selections: (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:],
                                         stream: stream)
 
-        guard !profile.rules.isEmpty else { return nil }
+        // 流式节点自带的网段也要成为规则：SDP 的企业内网由 SDP 节点访问，
+        // 但流式引擎没有「按网段转发」的 L3 路由表。生成
+        // `IP-CIDR,<网段>,<节点名>` 并排在 MATCH 之前（用户规则之后），
+        // 与 L3 引擎路由原有的优先级一致。
+        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        guard !lines.isEmpty else { return nil }
         if !profile.proxies.isEmpty {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
             Diag.log("rule", "配置里的代理: \(names)")
         }
-        return RuleEngine.build(ruleLines: profile.rules, engines: engines,
+        return RuleEngine.build(ruleLines: lines, engines: engines,
                                 providers: profile.ruleProviders, resolvePolicy: resolve)
+    }
+
+    /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
+    /// 规则表重建必须用同一份，否则后一次会把前一次补上的规则覆盖掉。
+    private static func ruleLines(profile: Profile, cfg: [String: Any]) -> [String] {
+        var lines = profile.rules
+        let streamRules = Self.streamRouteRules(profile: profile, cfg: cfg)
+        guard !streamRules.isEmpty else { return lines }
+        let matchIndex = lines.firstIndex {
+            ProfileRule.parse($0)?.kind == .match
+        } ?? lines.count
+        lines.insert(contentsOf: streamRules, at: matchIndex)
+        return lines
+    }
+
+    /// 把流式节点声明的 routes 变成指向该节点的规则。
+    /// 同一网段被多个节点声明时按节点顺序保留第一条（与规则首条命中一致）。
+    private static func streamRouteRules(profile: Profile,
+                                         cfg: [String: Any]) -> [String] {
+        var seen = Set<String>()
+        var lines: [String] = []
+        for proxy in profile.proxies where isStreamProxy(proxy) {
+            let runtime = runtimeConfig(for: proxy, cfg: cfg) ?? [:]
+            let routes = streamNodeRoutes(for: proxy, runtime: runtime).routes
+            for cidr in routes where seen.insert(cidr).inserted {
+                lines.append("IP-CIDR,\(cidr),\(proxy.name)")
+            }
+        }
+        return lines
     }
 
     /// 读 App Group 容器里的 profile.yaml。
@@ -632,17 +678,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         let profile = Self.loadProfile()
         let engineList = engines
         guard !engineList.isEmpty else { return }
+        let cfg = SharedStore.readConfig() ?? [:]
 
-        var byName: [String: TunnelEngine] = [:]
-        for e in engineList { byName[e.name.lowercased()] = e }
-        var groups: [String: Profile.ProxyGroup] = [:]
-        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
         // 组选择随配置下发（ne-config.json 的 selections 字段）
-        let selections = (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:]
-
+        let selections = (cfg["selections"] as? [String: String]) ?? [:]
         let resolve = Self.makeResolver(profile: profile, engines: engineList,
                                         selections: selections, stream: streamEngine)
-        guard let rebuilt = RuleEngine.build(ruleLines: profile.rules, engines: engineList,
+        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
                                              providers: profile.ruleProviders,
                                              resolvePolicy: resolve) else { return }
         // 与当前生效的规则表比较，变了才替换
@@ -745,33 +788,94 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 该用哪个上游。
     private var streamEngine: StreamProxyEngine?
 
-    /// 把所有流式代理注册到共享引擎上。返回该引擎（没有流式代理时为 nil）。
+    /// 把所有流式代理同步到共享引擎上。返回该引擎（没有可用流式代理时为 nil）。
+    ///
+    /// 冷启动和热更新都走这里：**引擎实例复用**，只同步上游集合。
+    /// 以前热更新直接重建引擎集合、把 __stream__ 落下，swapEngines 就会
+    /// 停止它；而 MergedProvider 仍持有同一个实例并继续解析出 .stream
+    /// 出站，结果包进了已 stop 的引擎，被静默丢弃。
     private func registerStreamProxies(profile: Profile,
                                        cfg: [String: Any]) -> StreamProxyEngine? {
         let streamNodes = profile.proxies.filter { Self.isStreamProxy($0) }
-        guard !streamNodes.isEmpty else { return nil }
+        guard !streamNodes.isEmpty else {
+            streamEngine = nil
+            return nil
+        }
 
         // 名字必须不可能与配置里的策略名撞。之前叫 "proxy"，而机场订阅里
         // 常见的组名就是 PROXY——resolve 先按引擎名查，于是规则里的 PROXY
         // 组被解析成了这个引擎本身，组逻辑全被绕过。
         let engine = streamEngine ?? StreamProxyEngine(name: "__stream__")
         streamEngine = engine
-        var added = 0
+        var upstreams: [StreamProxyEngine.Upstream] = []
+        var routes: [String] = []
+        var excludeRoutes: [String] = []
         for proxy in streamNodes {
             var fields = proxy.fields
-            if let runtime = cfg[proxy.name.lowercased()] as? [String: Any] {
-                for (k, v) in runtime { fields[k] = String(describing: v) }
-            }
-            if engine.register(policy: proxy.name, type: proxy.type,
-                               config: fields, maps: proxy.maps) {
-                added += 1
-                if let h = fields["test-host"], let p = Int(fields["test-port"] ?? "443") {
-                    engine.setProbeTarget(policy: proxy.name, host: h, port: p)
-                }
+            let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) ?? [:]
+            for (k, v) in runtime { fields[k] = String(describing: v) }
+            upstreams.append(.init(policy: proxy.name, type: proxy.type,
+                                   config: fields, maps: proxy.maps))
+            let nodeRoutes = Self.streamNodeRoutes(for: proxy, runtime: runtime)
+            routes.append(contentsOf: nodeRoutes.routes)
+            excludeRoutes.append(contentsOf: nodeRoutes.excludeRoutes)
+            if let h = fields["test-host"], let p = Int(fields["test-port"] ?? "443") {
+                engine.setProbeTarget(policy: proxy.name, host: h, port: p)
             }
         }
-        Diag.log("merged", "流式代理引擎注册 \(added)/\(streamNodes.count) 个上游")
-        return added > 0 ? engine : nil
+        let changed = engine.syncUpstreams(upstreams)
+        engine.setNodeRoutes(routes: Self.unique(routes),
+                             excludeRoutes: Self.unique(excludeRoutes))
+        let registered = engine.registeredPolicies.count
+        Diag.log("merged", "流式代理引擎注册 \(registered)/\(streamNodes.count) 个上游"
+                 + (changed > 0 ? "（重建 \(changed)）" : "（无变化）")
+                 + (routes.isEmpty ? "" : "，网段 \(Self.unique(routes).count) 条"))
+        guard registered > 0 else {
+            streamEngine = nil
+            return nil
+        }
+        return engine
+    }
+
+    /// 流式节点声明的网段与排除网段。
+    ///
+    /// L3 引擎的 routes 会同时进 includedRoutes 和引擎路由表；流式引擎没有
+    /// 「按网段转发」的能力，但**网段本身仍然要进隧道**（例如 SDP 的企业
+    /// 内网），否则内核不会把包送进来。这里把它们取出来交给
+    /// `StreamProxyEngine.setNodeRoutes`，再由 buildRuleEngine 生成
+    /// `IP-CIDR,<网段>,<节点名>` 决定每个网段走哪个上游。
+    private static func streamNodeRoutes(for proxy: Profile.Proxy,
+                                         runtime: [String: Any])
+        -> (routes: [String], excludeRoutes: [String]) {
+        let routes = (runtime["routes"] as? [String])
+            ?? csv(proxy.fields["routes"])
+        let excludes = (runtime["excludeRoutes"] as? [String])
+            ?? csv(proxy.fields["excludeRoutes"])
+        return (routes, excludes)
+    }
+
+    private static func csv(_ raw: String?) -> [String] {
+        guard let raw else { return [] }
+        return raw.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func unique(_ list: [String]) -> [String] {
+        var seen = Set<String>()
+        return list.filter { seen.insert($0).inserted }
+    }
+
+    /// 节点的运行时配置。键依次是节点名、内部 kind、配置里的类型名。
+    /// 三种写法都要认：节点可能叫「SDP」「公司代理」，运行时配置却按
+    /// `sdp` 存——只按节点名查会漏掉登录流程刚写进去的 token/routes。
+    private static func runtimeConfig(for proxy: Profile.Proxy,
+                                      cfg: [String: Any]) -> [String: Any]? {
+        let kind = engineKind(forType: proxy.type) ?? ""
+        for key in [proxy.name, kind, proxy.type.lowercased()] where !key.isEmpty {
+            if let runtime = cfg[key] as? [String: Any] { return runtime }
+        }
+        return nil
     }
 
     /// 是否流式代理类型（相对 sdp / wg / ts / openvpn / masque L3 等隧道而言）
@@ -850,12 +954,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 往配置文件里抄 112 条企业网段。
             var config = Self.engineConfig(kind: kind, fields: proxy.fields,
                                            maps: proxy.maps, mapLists: proxy.mapLists)
-            // 运行时配置按「kind 名」和「代理名」两个键找，取先命中的
-            for key in [proxy.name, kind, proxy.type.lowercased()] {
-                if let runtime = cfg[key] as? [String: Any] {
-                    for (k, v) in runtime { config[k] = v }
-                    break
-                }
+            // 运行时配置按节点名 / kind / 类型名查找，与流式上游注册共用
+            // 同一个查找入口，避免两处对「配置存在哪个键下」的理解不一致。
+            if let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) {
+                for (k, v) in runtime { config[k] = v }
             }
             out.append(NodeSpec(id: proxy.name, kind: kind, config: config, fields: proxy.fields))
         }

@@ -108,6 +108,11 @@ final class PacketDispatcher {
     private static func makeTable(_ engines: [TunnelEngine]) -> RouteTable {
         var entries: [(IPPrefix, Outbound)] = []
         for engine in engines {
+            // 终结型引擎（共享流式引擎）按连接拨号，不能当 L3 路由的出口：
+            // 它的 routes 只表示「这些网段要进隧道」，具体走哪个上游由
+            // 规则里的 IP-CIDR（带策略名）决定。写进路由表会退化成
+            // .tunnel(stream) 且丢失策略名，选错上游。
+            guard !engine.terminatesFlows else { continue }
             for cidr in engine.routes {
                 guard let prefix = IPPrefix(cidr: cidr) else { continue }
                 entries.append((prefix, .tunnel(engine)))
@@ -119,6 +124,7 @@ final class PacketDispatcher {
     private static func makeTable6(_ engines: [TunnelEngine]) -> RouteTable6 {
         var entries: [(IPv6Prefix, Outbound)] = []
         for engine in engines {
+            guard !engine.terminatesFlows else { continue }
             for cidr in engine.routes {
                 guard let prefix = IPv6Prefix(cidr: cidr) else { continue }
                 entries.append((prefix, .tunnel(engine)))
@@ -750,6 +756,20 @@ final class PacketDispatcher {
             return
         }
         let list = lock.withLock { engines }
+        // 延迟探测/读取：App 的「测速」按钮用。必须放在引擎前缀分发之前，
+        // 否则会被当成发给某个引擎的普通命令。
+        if let text = String(data: data, encoding: .utf8),
+           text == "probe" || text == "latency" {
+            guard let stream = list.compactMap({ $0 as? StreamProxyEngine }).first else {
+                completion(nil); return
+            }
+            if text == "probe" {
+                stream.probeAll { completion(stream.latencyJSON().data(using: .utf8)) }
+            } else {
+                completion(stream.latencyJSON().data(using: .utf8))
+            }
+            return
+        }
         // 命令前缀是「引擎名:」。节点名大小写在配置里可被用户改（Tailscale /
         // tailscale），这里按不区分大小写匹配，否则命令会被静默丢弃——
         // 表现就是点了「登录授权」扩展完全没反应。
