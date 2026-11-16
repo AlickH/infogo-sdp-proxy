@@ -68,9 +68,22 @@ final class SDPApiClient {
             verifyTLS: true,
             timeout: 20
         )
+        // 服务端异常时（例如网关返回 502 的 HTML 页面）不要再当 JSON 解析，
+        // 否则用户只看到「数据格式不对」，看不出真正原因。
+        guard (200...299).contains(resp.status) else {
+            let snippet = String(data: resp.body.prefix(160), encoding: .utf8)?
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "  ", with: " ") ?? ""
+            throw HTTPError.badResponse("服务端 HTTP \(resp.status)（\(base)）：\(snippet)")
+        }
         var data = resp.body
         if let idx = data.firstIndex(of: UInt8(ascii: "{")) {
             data = data[idx...]
+        }
+        guard (try? JSONSerialization.jsonObject(with: data)) != nil else {
+            let snippet = String(data: resp.body.prefix(120), encoding: .utf8)?
+                .replacingOccurrences(of: "\n", with: " ") ?? ""
+            throw HTTPError.badResponse("服务端返回的不是 JSON：\(snippet)")
         }
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         let code: String

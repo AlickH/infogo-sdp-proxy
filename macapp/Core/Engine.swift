@@ -158,7 +158,10 @@ final class Engine: ObservableObject, @unchecked Sendable {
             return url
         } catch {
             loginError = Self.readable(error)
-            state = "login_required"
+            // 失败也留在扫码页：用户点了「重新登录」就是要回到这里看二维码，
+            // 停在表单页会让人以为按钮没反应。二维码拿不到时页面显示错误，
+            // 顶部「刷新」会重新走一遍 beginLogin。
+            state = "scanning"
             log("[界面] 登录失败: \(Self.readable(error))")
             return nil
         }
