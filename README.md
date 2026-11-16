@@ -3,6 +3,8 @@
 不依赖官方客户端、不接管网络（无 utun/TUN）、无需 Docker。
 自己完成 **中建通二维码登录** + **SOCKS5 代理**，把内网资源流量交给代理软件（Surge/Clash 等）按需转发。
 
+> **改动前先读 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**：常驻逻辑必须放在 Network Extension 里，主 App 只是可随时退出的配置界面。放错位置会造成「主 App 退出后代理消失」和「代理出站与 TUN 回环」两类真实故障。
+
 ## 交付物
 
 | 平台 | 形式 | 位置 |
