@@ -279,7 +279,7 @@ bool aead_open(const EVP_CIPHER *cipher, const Bytes &key, const Bytes &iv, uint
 /// 「REALITY 认证失败：收到真实证书」）。
 ///
 /// 用 1.8.24（Xray 广泛部署的稳定版本）落在这个区间内。
-const uint8_t kClientVersion[4] = {1, 8, 24, 0};
+const uint8_t kClientVersion[4] = {1, 8, 24, 0};  // 只用前 3 字节
 
 /// 计算 32 字节的 REALITY session_id（16B 密文 + 16B tag）。
 /// `hello` 是完整 ClientHello 握手消息，session_id 字段必须已清零（偏移 39）。
@@ -302,12 +302,22 @@ bool reality_seal_session_id(const Bytes &serverPublicKey, const Bytes &shortId,
     if (authKeyOut.size() != 32) { return false; }
 
     Bytes plain(16, 0);
-    memcpy(plain.data(), kClientVersion, 4);
-    uint32_t now = (uint32_t)time(nullptr);
-    plain[4] = uint8_t(now >> 24);
-    plain[5] = uint8_t(now >> 16);
-    plain[6] = uint8_t(now >> 8);
-    plain[7] = uint8_t(now);
+
+    // session_id 前 16 字节的布局（对齐 mihomo component/tls/reality.go）：
+    //
+    //   ① 先写 8 字节大端 unix 时间戳：plain[0..8]
+    //   ② 再用版本号覆盖 plain[0..3]
+    //   ③ plain[8..16] 放 shortId
+    //
+    // 关键是 ① 之后 plain[3] 保留着时间戳的最高字节，② 只覆盖 [0][1][2]。
+    // 之前是先写 4 字节版本、再从 plain[4] 写时间戳，等于把 plain[3] 固定为 0，
+    // 服务端校验时间戳时对不上 → 认证失败 → 走 fallback 返回真实证书。
+    uint64_t now = (uint64_t)time(nullptr);
+    for (int i = 0; i < 8; i++) {
+        plain[i] = uint8_t(now >> (8 * (7 - i)));   // 大端
+    }
+    // 版本号覆盖前 3 字节（第 4 字节保留自时间戳，与 mihomo 一致）
+    memcpy(plain.data(), kClientVersion, 3);
     size_t sidLen = std::min<size_t>(shortId.size(), 8);
     if (sidLen > 0) { memcpy(plain.data() + 8, shortId.data(), sidLen); }
 
