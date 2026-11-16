@@ -563,11 +563,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
 
         // 用户为 select 组选定的成员。键为小写组名。
+        //
+        // 用本次传入的 cfg，不要再回读磁盘：同一份规则表里「规则用哪份
+        // 配置、组选择用哪份配置」必须是同一个来源。两处各读一份时，
+        // 传入的 cfg 与磁盘内容一旦不同，规则表就会混用新旧配置。
         let selections = (cfg["selections"] as? [String: String]) ?? [:]
 
         let resolve = Self.makeResolver(profile: profile, engines: engines,
-                                        selections: (SharedStore.readConfig()?["selections"] as? [String: String]) ?? [:],
-                                        stream: stream)
+                                        selections: selections, stream: stream)
 
         // 流式节点自带的网段也要成为规则：SDP 的企业内网由 SDP 节点访问，
         // 但流式引擎没有「按网段转发」的 L3 路由表。生成
