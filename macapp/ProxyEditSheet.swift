@@ -61,7 +61,10 @@ struct ProxyEditSheet: View {
         }
     }
 
-    private var formBody: some View {
+    private var isTailscale: Bool { type.lowercased() == "tailscale" }
+
+    /// 表单本体（各类型共用）。
+    private var formFields: some View {
         Form {
             Section {
                 TextField("名称", text: $name, prompt: Text("必填"))
@@ -80,33 +83,6 @@ struct ProxyEditSheet: View {
                 }
             }
 
-            if type.lowercased() == "tailscale", let app = AppModel.shared {
-                // 登录按钮放在表单里而不是工具栏的 primaryAction：sheet 的
-                // 工具栏项在 macOS 上会被折叠进溢出菜单，用户根本看不到。
-                Section {
-                    Button {
-                        if app.tsLoginURL.isEmpty { app.loginTS() }
-                        else { app.openTSLogin() }
-                    } label: {
-                        Label(app.tsLoginURL.isEmpty
-                              ? "登录 Tailscale（生成授权链接）"
-                              : "打开 Tailscale 登录链接",
-                              systemImage: "person.badge.key")
-                    }
-                    if app.tsActive {
-                        Button("退出 Tailscale 登录", role: .destructive) {
-                            app.logoutTS()
-                        }
-                    }
-                } header: {
-                    Text("登录授权")
-                } footer: {
-                    Text("与上面手填 Auth Key 二选一；登录后由扩展完成授权。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
             if !error.isEmpty {
                 Section {
                     Text(error).foregroundStyle(.red).font(.system(size: 11))
@@ -114,11 +90,48 @@ struct ProxyEditSheet: View {
             }
         }
         .formStyle(.grouped)
-        .sheetChrome(confirmTitle: "保存",
-                     onCancel: { dismiss() },
-                     onConfirm: { save() })
-        .frame(width: 480, height: 460)
-        .onAppear(perform: load)
+    }
+
+    @ViewBuilder
+    private var formBody: some View {
+        // Tailscale 需要三个动作（登录授权 / 取消 / 保存）。sheetChrome 的
+        // `.primaryAction` 在 macOS sheet 里没有渲染位置，第三个按钮会直接
+        // 消失，所以这一种类型自己画底栏；其余类型继续用系统样式。
+        if isTailscale, let app = AppModel.shared {
+            VStack(spacing: 0) {
+                formFields
+                Divider()
+                HStack(spacing: 10) {
+                    Button {
+                        if app.tsLoginURL.isEmpty { app.loginTS() }
+                        else { app.openTSLogin() }
+                    } label: {
+                        Label(app.tsLoginURL.isEmpty ? "登录授权" : "打开登录链接",
+                              systemImage: "person.badge.key")
+                    }
+                    Text("与手填 Auth Key 二选一")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                    Button("保存") { save() }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+            .frame(width: 480, height: 480)
+            .onAppear(perform: load)
+        } else {
+            formFields
+                .sheetChrome(confirmTitle: "保存",
+                             onCancel: { dismiss() },
+                             onConfirm: { save() })
+                .frame(width: 480, height: 460)
+                .onAppear(perform: load)
+        }
     }
 
     // MARK: - 字段渲染
