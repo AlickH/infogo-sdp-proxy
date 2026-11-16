@@ -2,15 +2,15 @@ import SwiftUI
 
 /// 代理页：两类内容，用顶部分段切换。
 ///
-/// - **代理**：配置文件里显式写的节点 + 本地节点，一张卡一个出口
+/// - **代理**：自己在配置里写的单个节点
 /// - **代理组**：订阅源（proxy-providers）。点进去是该订阅的节点列表，
 ///   标题用订阅名，不暴露链接；右键可以改链接、过滤规则、更新周期。
 ///
 /// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
 /// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
 ///
-/// 布局参照 Mipa 的代理页：顶部作用域切换 + 自适应卡片网格，卡片内是
-/// 「标题 / 分隔线 / 元数据」三段，来源与协议都收成彩色小标签。
+/// 布局与 Mipa 的代理页同一套：`ProxyCardGrid` + `proxySurfaceCard()`，
+/// 卡片分「标题 / 分隔线 / 元数据」三段。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
@@ -28,12 +28,23 @@ struct ProxiesPane: View {
     @State private var viewingProvider: String?
     @State private var editingProvider: String?
 
+    private let minimumCardWidth: CGFloat = 300
+
     var body: some View {
         VStack(spacing: 0) {
             if !providers.isEmpty {
                 scopePicker
             }
-            content
+            GeometryReader { proxy in
+                ScrollView {
+                    let contentWidth = max(0, proxy.size.width - AppPageLayout.horizontalPadding * 2)
+                    if scope == .nodes {
+                        nodeGrid(availableWidth: contentWidth)
+                    } else {
+                        providerGrid(availableWidth: contentWidth)
+                    }
+                }
+            }
         }
         // 调试快照：由 SnapshotTour 切到「代理组」那一屏
         .onReceive(SnapshotTour.shared.$proxiesScope) { want in
@@ -83,51 +94,52 @@ struct ProxiesPane: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.horizontal, AppPageLayout.horizontalPadding)
         .padding(.top, 12)
-        .padding(.bottom, 4)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - 内容
-
-    private var content: some View {
-        ScrollView {
-            if scope == .nodes {
-                nodeGrid
-            } else {
-                providerGrid
-            }
-        }
-    }
+    // MARK: - 网格
 
     @ViewBuilder
-    private var nodeGrid: some View {
+    private func nodeGrid(availableWidth: CGFloat) -> some View {
         if store.mergedProxies.isEmpty {
-            EmptyCardHint(text: "还没有节点。用右上角「+」添加，或在配置文件里写 proxies。")
-                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-                .padding(.vertical, CardMetrics.pageVerticalPadding)
+            VStack(alignment: .leading) {
+                Text("还没有节点。用右上角「+」添加，或在配置文件里写 proxies。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
         } else {
-            // 只列 **配置文件里显式写的** 节点与本地节点。订阅展开的几百个
-            // 节点属于各自的订阅源，挂在「代理组」里，不该混进这里。
-            LazyVGrid(columns: cardGridColumns(), spacing: CardMetrics.gridSpacing) {
+            // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
+            // 属于各自的订阅源，挂在「代理组」里，不该混进这里。
+            ProxyCardGrid(
+                availableWidth: availableWidth,
+                minimumCardWidth: minimumCardWidth,
+                itemCount: store.mergedProxies.count,
+                contentHorizontalPadding: AppPageLayout.horizontalPadding
+            ) {
                 ForEach(store.mergedProxies) { p in
                     nodeCard(p)
                 }
             }
-            .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-            .padding(.vertical, CardMetrics.pageVerticalPadding)
         }
     }
 
-    private var providerGrid: some View {
-        LazyVGrid(columns: cardGridColumns(), spacing: CardMetrics.gridSpacing) {
+    private func providerGrid(availableWidth: CGFloat) -> some View {
+        ProxyCardGrid(
+            availableWidth: availableWidth,
+            minimumCardWidth: minimumCardWidth,
+            itemCount: providers.count,
+            contentHorizontalPadding: AppPageLayout.horizontalPadding
+        ) {
             ForEach(providers, id: \.name) { p in
                 providerCard(p)
             }
         }
-        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-        .padding(.vertical, CardMetrics.pageVerticalPadding)
     }
 
     // MARK: - 卡片
@@ -135,105 +147,119 @@ struct ProxiesPane: View {
     private func nodeCard(_ p: Profile.Proxy) -> some View {
         let local = store.isLocalProxy(p.name)
         let subtitle = proxySubtitle(p)
-        return SurfaceCard(tint: CardTint.proxy) {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon(for: p.type))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(CardTint.proxy)
-                        .frame(width: 16)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: icon(for: p.type))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
+                    .frame(width: 16, height: 16)
 
-                    Text(p.name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Text(p.name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                    Spacer(minLength: 6)
+                Spacer(minLength: 0)
 
-                    SourceBadge(local: local)
-                    CardChevron(tint: CardTint.proxy)
-                }
-                .padding(CardMetrics.cardPadding)
+                SourceBadge(local: local)
 
-                CardSeparator()
-
-                HStack(spacing: 8) {
-                    Text(subtitle.isEmpty ? "—" : subtitle)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer(minLength: 6)
-
-                    MetadataTag(text: p.type.uppercased(), tint: CardTint.protocolTag)
-                }
-                .padding(CardMetrics.cardPadding)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
             }
+            .padding(12)
+
+            OverviewCardSeparator()
+
+            HStack(spacing: 8) {
+                Text(subtitle.isEmpty ? "—" : subtitle)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                ProxyMetadataTag(text: p.type.uppercased(),
+                                 backgroundColor: GlassCardTintPalette.networkActivityBlue)
+            }
+            .padding(12)
         }
-        .cardInteraction(onTap: {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .proxySurfaceCard()
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .onTapGesture {
             if isSubscriptionNode(p.name) { viewingProxy = p.name }
             else { editingProxy = p.name }
-        }, menu: {
+        }
+        .contextMenu {
             if isSubscriptionNode(p.name) {
                 Button("查看订阅节点…") { viewingProxy = p.name }
             } else {
                 Button("编辑…") { editingProxy = p.name }
                 Button("删除", role: .destructive) { deleteProxy(p.name) }
             }
-        })
+        }
     }
 
     private func providerCard(_ p: ProviderRow) -> some View {
-        SurfaceCard(tint: CardTint.proxy) {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(CardTint.proxy)
-                        .frame(width: 16)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
+                    .frame(width: 16, height: 16)
 
-                    Text(p.name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Text(p.name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                    Spacer(minLength: 6)
+                Spacer(minLength: 0)
 
-                    Button {
-                        refresh(p.name)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                    }
-                    .buttonStyle(.borderless)
-                    .help("立即更新该订阅")
-
-                    CardChevron(tint: CardTint.proxy)
+                Button {
+                    refresh(p.name)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption)
                 }
-                .padding(CardMetrics.cardPadding)
+                .buttonStyle(.borderless)
+                .help("立即更新该订阅")
 
-                CardSeparator()
-
-                HStack(spacing: 8) {
-                    Text(providerSubtitle(p))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 6)
-
-                    MetadataTag(text: "\(p.count) 个节点", tint: CardTint.proxy)
-                }
-                .padding(CardMetrics.cardPadding)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(GlassCardTintPalette.proxyTrafficOrange)
             }
+            .padding(12)
+
+            OverviewCardSeparator()
+
+            HStack(spacing: 8) {
+                Text(providerSubtitle(p))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                ProxyMetadataTag(text: "\(p.count) 个节点",
+                                 backgroundColor: GlassCardTintPalette.proxyTrafficOrange,
+                                 monospacedDigits: true)
+            }
+            .padding(12)
         }
-        .cardInteraction(onTap: { viewingProvider = p.name }, menu: {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .proxySurfaceCard()
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .onTapGesture { viewingProvider = p.name }
+        .contextMenu {
             Button("查看节点…") { viewingProvider = p.name }
             Button("编辑订阅…") { editingProvider = p.name }
             Button("立即更新") { refresh(p.name) }
-        })
+        }
     }
 
     /// sheet(item:) 需要一个 Identifiable，String 不满足
@@ -269,7 +295,7 @@ struct ProxiesPane: View {
         }
     }
 
-    /// 副标题只显示更新周期与过滤信息，不显示链接——链接在编辑面板里
+    /// 副标题只显示过滤信息，不显示链接——链接在编辑面板里
     private func providerSubtitle(_ p: ProviderRow) -> String {
         var parts: [String] = ["每 \(max(1, p.interval / 60)) 分钟更新"]
         if !p.filter.isEmpty { parts.append("保留 /\(p.filter)/") }

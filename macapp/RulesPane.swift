@@ -6,9 +6,9 @@ import AppKit
 /// 数据直接读写配置档案的 `rules`（Clash 格式的 `TYPE,值,策略`），
 /// 与「配置」面板是同一份数据——不存在两套独立的规则存储。
 ///
-/// 布局参照 Mipa 的规则页：顶部「规则 / 规则集」分段，下面一张卡一条规则。
-/// 卡片分两段——上段是类型、策略、来源这些能一眼分类的标签，下段是规则
-/// 本身的值；值长短不一，放下面才不会被标签挤成省略号。
+/// 布局与 Mipa 的规则页同一套：`rulesSurfaceCard()` + 顶部「规则 / 规则集」
+/// 分段。卡片分两段——上段是序号、类型、来源，下段是规则的值与策略。
+/// 值长短不一，放下面才不会被标签挤成省略号。
 struct RulesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
@@ -43,7 +43,7 @@ struct RulesPane: View {
                 scopePicker
             }
             ScrollView {
-                if scope == .rules { ruleGrid } else { providerGrid }
+                if scope == .rules { ruleList } else { providerList }
             }
         }
         // 调试快照：由 SnapshotTour 切到「规则集」那一屏
@@ -104,31 +104,34 @@ struct RulesPane: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.horizontal, AppPageLayout.horizontalPadding)
         .padding(.top, 12)
-        .padding(.bottom, 4)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - 规则
 
     @ViewBuilder
-    private var ruleGrid: some View {
+    private var ruleList: some View {
         if rules.isEmpty {
-            EmptyCardHint(text: "暂无规则，所有流量按引擎路由走。")
-                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-                .padding(.vertical, CardMetrics.pageVerticalPadding)
+            Text("暂无规则，所有流量按引擎路由走。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 16)
+                .padding(.horizontal, AppPageLayout.horizontalPadding)
         } else {
             // 单列：规则是「按顺序匹配」，序号必须顺着读下来；分栏会把
             // 顺序切成左右两列，扫的时候容易跳行。Mipa 的规则页也是单列。
-            LazyVStack(spacing: CardMetrics.gridSpacing) {
+            LazyVStack(spacing: 16) {
                 ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
                     ruleCard(idx: idx, line: line)
                 }
             }
-            .frame(maxWidth: CardMetrics.maxSingleColumnWidth, alignment: .leading)
-            .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-            .padding(.vertical, CardMetrics.pageVerticalPadding)
+            .frame(maxWidth: AppPageLayout.maxSingleColumnWidth, alignment: .leading)
+            .padding(.vertical, 16)
+            .padding(.horizontal, AppPageLayout.horizontalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -140,47 +143,61 @@ struct RulesPane: View {
         let type = parsed?.kind.rawValue ?? "?"
         let policy = parsed?.policy ?? "-"
         let setCount = ruleProviderCount(for: parsed)
-        return SurfaceCard(tint: CardTint.rule) {
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Text("\(idx + 1)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 18, alignment: .leading)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "arrow.trianglehead.turn.up.right.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GlassCardTintPalette.topologySource)
+                    .frame(width: 16, height: 16)
 
-                    MetadataTag(text: type, tint: CardTint.forRuleType(type))
+                Text("\(idx + 1)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
 
-                    Spacer(minLength: 6)
+                ProxyMetadataTag(text: type,
+                                 backgroundColor: ruleTypeTint(type))
 
-                    SourceBadge(local: local)
-                    CardChevron(tint: CardTint.rule)
-                }
-                .padding(CardMetrics.cardPadding)
+                Spacer(minLength: 8)
 
-                CardSeparator()
+                SourceBadge(local: local)
 
-                HStack(spacing: 8) {
-                    Text(ruleValueText(parsed, fallback: line))
-                        .font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer(minLength: 6)
-
-                    // 规则集已按名字展开过：条数直接标出来，空集合一眼能看出
-                    if let setCount {
-                        MetadataTag(text: "\(setCount) 条", tint: CardTint.ruleProvider)
-                    }
-
-                    MetadataTag(text: policy, tint: policyTint(policy))
-                }
-                .padding(CardMetrics.cardPadding)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(GlassCardTintPalette.topologySource)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+
+            OverviewCardSeparator()
+
+            HStack(spacing: 8) {
+                Text(ruleValueText(parsed, fallback: line))
+                    .font(.subheadline.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                // 规则集已按名字展开过：条数直接标出来，空集合一眼能看出
+                if let setCount {
+                    ProxyMetadataTag(text: "\(setCount) 条",
+                                     backgroundColor: GlassCardTintPalette.gray,
+                                     monospacedDigits: true)
+                }
+
+                ProxyMetadataTag(text: policy, backgroundColor: policyTint(policy))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
         }
-        .cardInteraction(onTap: {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .rulesSurfaceCard()
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .onTapGesture {
             if local { editing = RuleDraft(from: line, index: idx) }
             else { viewing = line }
-        }, menu: {
+        }
+        .contextMenu {
             if local {
                 Button("编辑") { editing = RuleDraft(from: line, index: idx) }
                 if !isMatch {
@@ -189,7 +206,7 @@ struct RulesPane: View {
             } else {
                 Button("查看订阅内容") { viewing = line }
             }
-        })
+        }
     }
 
     /// MATCH 没有值，显示兜底说明更有意义。
@@ -206,96 +223,119 @@ struct RulesPane: View {
         return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
     }
 
+    /// 规则类型着色，与 Mipa 的 `ruleTypeTint` 同一套映射。
+    private func ruleTypeTint(_ type: String) -> Color {
+        switch type.uppercased() {
+        case "RULE-SET", "RULESET": return GlassCardTintPalette.blue
+        case "AND", "OR", "NOT": return GlassCardTintPalette.teal
+        case "IP-CIDR", "IP-CIDR6": return GlassCardTintPalette.purple
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return GlassCardTintPalette.green
+        case "PORT", "DST-PORT": return GlassCardTintPalette.indigo
+        case "GEOIP", "GEOSITE": return GlassCardTintPalette.orange
+        case "MATCH", "FINAL": return GlassCardTintPalette.red
+        default: return GlassCardTintPalette.gray
+        }
+    }
+
     private func policyTint(_ policy: String) -> Color {
         switch policy.uppercased() {
-        case "DIRECT": return .green
-        case "REJECT": return .red
+        case "DIRECT": return GlassCardTintPalette.connectionGreen
+        case "REJECT": return GlassCardTintPalette.red
         default:
             return store.profile.proxyGroups.contains { $0.name == policy }
-                ? CardTint.policy : CardTint.proxy
+                ? GlassCardTintPalette.networkActivityBlue
+                : GlassCardTintPalette.proxyTrafficOrange
         }
     }
 
     // MARK: - 规则集
 
-    private var providerGrid: some View {
-        LazyVStack(spacing: CardMetrics.gridSpacing) {
+    private var providerList: some View {
+        LazyVStack(spacing: 16) {
             ForEach(ruleProviders, id: \.name) { entry in
                 providerCard(name: entry.name, provider: entry.provider)
             }
         }
-        .frame(maxWidth: CardMetrics.maxSingleColumnWidth, alignment: .leading)
-        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
-        .padding(.vertical, CardMetrics.pageVerticalPadding)
+        .frame(maxWidth: AppPageLayout.maxSingleColumnWidth, alignment: .leading)
+        .padding(.vertical, 16)
+        .padding(.horizontal, AppPageLayout.horizontalPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func providerCard(name: String, provider: RuleProvider) -> some View {
         let count = RuleSetLoader.cached(source: provider.url, behavior: provider.behavior).count
         let refreshing = refreshingProviders.contains(name)
-        return SurfaceCard(tint: CardTint.ruleProvider) {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(CardTint.ruleProvider)
-                        .frame(width: 16)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.trianglehead.turn.up.right.circle")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(GlassCardTintPalette.topologySource)
+                    .frame(width: 16, height: 16)
 
-                    Text(name)
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                Text(name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-                    Spacer(minLength: 6)
+                Spacer(minLength: 8)
 
-                    Button {
-                        refreshProvider(name: name)
-                    } label: {
-                        if refreshing {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise").font(.system(size: 11))
-                        }
+                Button {
+                    refreshProvider(name: name)
+                } label: {
+                    if refreshing {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.clockwise").font(.caption)
                     }
-                    .buttonStyle(.borderless)
-                    .disabled(refreshing)
-                    .help("立即更新规则集")
                 }
-                .padding(CardMetrics.cardPadding)
-
-                CardSeparator()
-
-                HStack(spacing: 8) {
-                    Text("每 \(max(1, provider.interval / 3600)) 小时更新")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 6)
-
-                    MetadataTag(text: provider.behavior, tint: behaviorTint(provider.behavior))
-                    MetadataTag(text: "\(count) 条", tint: CardTint.ruleProvider)
-                }
-                .padding(CardMetrics.cardPadding)
+                .buttonStyle(.borderless)
+                .disabled(refreshing)
+                .help("立即更新规则集")
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+
+            OverviewCardSeparator()
+
+            HStack(spacing: 8) {
+                Text("每 \(max(1, provider.interval / 3600)) 小时更新")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 8)
+
+                ProxyMetadataTag(text: provider.behavior,
+                                 backgroundColor: behaviorTint(provider.behavior))
+                ProxyMetadataTag(text: "\(count) 条",
+                                 backgroundColor: GlassCardTintPalette.topologySource,
+                                 monospacedDigits: true)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
         }
-        .cardInteraction(onTap: { refreshProvider(name: name) }, menu: {
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .rulesSurfaceCard()
+        .contentShape(RoundedRectangle(cornerRadius: AppCornerRadius.card, style: .continuous))
+        .onTapGesture { refreshProvider(name: name) }
+        .contextMenu {
             Button("立即更新") { refreshProvider(name: name) }
             Button("复制链接") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(provider.url, forType: .string)
             }
-        })
+        }
     }
 
     /// 规则集的匹配方式：domain / ipcidr / classical 各自一色，和规则卡片
     /// 的类型着色同一套语义。
     private func behaviorTint(_ behavior: String) -> Color {
         switch behavior.uppercased() {
-        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return .mint
-        case "IPCIDR", "IP-CIDR": return .purple
-        case "CLASSICAL": return .orange
-        default: return .secondary
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return GlassCardTintPalette.green
+        case "IPCIDR", "IP-CIDR": return GlassCardTintPalette.purple
+        case "CLASSICAL": return GlassCardTintPalette.orange
+        default: return GlassCardTintPalette.gray
         }
     }
 
