@@ -86,6 +86,15 @@ struct PolicyGroupSheet: View {
     @State private var probed = false
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
+
+    /// 自动组（url-test / fallback）实际会选谁：有测速结果时取最快的一个。
+    private var autoBest: String? {
+        guard !isSelect else { return nil }
+        if group.type.lowercased() == "fallback" { return group.proxies.first }
+        return group.proxies
+            .compactMap { m in latency[m].map { (m, $0) } }
+            .min { $0.1 < $1.1 }?.0
+    }
     private var selection: String {
         MergedTunnel.shared.selection(for: group.name) ?? group.proxies.first ?? ""
     }
@@ -126,7 +135,7 @@ struct PolicyGroupSheet: View {
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.secondary)
                             }
-                            if isSelect && member == selection {
+                            if (isSelect && member == selection) || member == autoBest {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(.accentColor)

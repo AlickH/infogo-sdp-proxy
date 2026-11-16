@@ -453,7 +453,11 @@ final class StreamProxyEngine: TunnelEngine {
         for policy in registeredPolicies {
             if let h = probeTargets[policy] { return h }
         }
-        return ("www.apple.com", 443)
+        // 探测目标必须是**真实 IP**：如果给域名，NE 内的 DNS 会返回假 IP，
+        // 拨号又绕回隧道自己，测出来的 RTT 是「自己到自己」的排队时间，
+        // 表现为几百到上千毫秒。
+        if let ip = PublicDNS.resolveIPv4("www.apple.com") { return (ip, 443) }
+        return ("1.1.1.1", 443)
     }
 
     /// 每个上游自己的探测目标（来自其配置的 test-host / test-port）
