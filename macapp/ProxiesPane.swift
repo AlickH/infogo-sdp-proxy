@@ -13,6 +13,8 @@ struct ProxiesPane: View {
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editingProxy: String?
+    /// 订阅节点的只读查看。
+    @State private var viewingProxy: String?
     @State private var viewingProvider: String?
     @State private var editingProvider: String?
 
@@ -27,6 +29,7 @@ struct ProxiesPane: View {
                 // 属于各自的订阅源，挂在下面的「代理组」里，不该混进这里。
                 ForEach(store.profile.proxies) { p in
                     Button {
+                        guard !isSubscriptionNode(p.name) else { return }
                         editingProxy = p.name
                     } label: {
                         row(title: p.name,
@@ -37,8 +40,12 @@ struct ProxiesPane: View {
                     }
                     .buttonStyle(.plain)
                     .contextMenu {
-                        Button("编辑…") { editingProxy = p.name }
-                        Button("删除", role: .destructive) { deleteProxy(p.name) }
+                        if isSubscriptionNode(p.name) {
+                            Button("查看订阅节点…") { viewingProxy = p.name }
+                        } else {
+                            Button("编辑…") { editingProxy = p.name }
+                            Button("删除", role: .destructive) { deleteProxy(p.name) }
+                        }
                     }
                 }
             } header: {
@@ -82,6 +89,15 @@ struct ProxiesPane: View {
             ProxyEditSheet(type: store.profile.proxies
                             .first { $0.name == box.name }?.type ?? "",
                            existingName: box.name)
+        }
+        .sheet(item: Binding(
+            get: { viewingProxy.map(ProxyEditBox.init) },
+            set: { viewingProxy = $0?.name }
+        )) { box in
+            ProxyEditSheet(type: store.profile.proxies
+                            .first { $0.name == box.name }?.type ?? "",
+                           existingName: box.name,
+                           readOnly: true)
         }
         .sheet(item: Binding(
             get: { viewingProvider.map(NameBox.init) },
@@ -186,6 +202,12 @@ struct ProxiesPane: View {
         case "tailscale", "ts": return "network"
         default: return "globe"
         }
+    }
+
+    /// 订阅档案里、且不在本地节点表中的节点：内容来自订阅，刷新会覆盖，
+    /// 因此不可编辑/删除，只能查看。
+    private func isSubscriptionNode(_ name: String) -> Bool {
+        store.activeIsSubscription && !store.isLocalProxy(name)
     }
 
     /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。

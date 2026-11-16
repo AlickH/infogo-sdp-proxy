@@ -9,6 +9,8 @@ import SwiftUI
 struct ProxyEditSheet: View {
     let type: String
     var existingName: String?
+    /// 订阅节点只读：字段不可改，底栏只有「关闭」。
+    var readOnly: Bool = false
 
     @ObservedObject var store = ProfileStore.shared
     @Environment(\.dismiss) private var dismiss
@@ -126,9 +128,9 @@ struct ProxyEditSheet: View {
         // 表单的「登录授权」段里——sheet 的 `.primaryAction` 在 macOS 上
         // 没有渲染位置，第三个按钮放不进底栏。
         formFields
-            .sheetChrome(confirmTitle: "保存",
+            .sheetChrome(confirmTitle: readOnly ? "完成" : "保存",
                          onCancel: { dismiss() },
-                         onConfirm: { save() })
+                         onConfirm: { if !readOnly { save() } })
             .frame(width: 480, height: 460)
             .onAppear(perform: load)
     }
@@ -137,6 +139,10 @@ struct ProxyEditSheet: View {
 
     @ViewBuilder
     private func fieldView(_ f: Profile.Proxy.Field) -> some View {
+        fieldControl(f).disabled(readOnly)
+    }
+
+    private func fieldControl(_ f: Profile.Proxy.Field) -> some View {
         row(f) {
             if f.toggle {
                 Toggle(f.label, isOn: boolBinding(f))
