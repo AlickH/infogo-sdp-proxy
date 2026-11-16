@@ -49,6 +49,8 @@ struct MainWindowView: View {
     /// 正在新建的代理类型（nil 表示不显示表单）
     @State private var newProxyType: String?
     @StateObject private var nav = Navigation()
+    /// 换页时的淡入（NavigationStack 在 macOS 上默认没有过渡动画）。
+    @State private var pageFade: Double = 1
     @ObservedObject private var tour = SnapshotTour.shared
     /// 编辑表单的显示状态提升到这里：页面右上角的「新建」和页内的
     /// 「编辑」都要能弹出同一个表单。
@@ -145,17 +147,19 @@ struct MainWindowView: View {
                 switch route {
                 case .list:
                     ProfileListView(model: model, nav: nav)
-                        .modifier(NavPagerToolbar(nav: nav))
                 case .editor(let id):
                     ProfileEditorPage(entryID: id, model: model)
-                        .modifier(NavPagerToolbar(nav: nav))
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
-            // 工具栏左侧：进入/退出二级页面用胶囊形返回/前进。
-            // 与右侧的页面级按钮（刷新、新建…）分开，互不影响。
-            .modifier(NavPagerToolbar(nav: nav))
+            // NavigationStack 在 macOS 上换页是瞬切，没有过渡；这里给内容一次
+            // 很短的淡入，进出二级页面时有「换页」的感知，不改变布局。
+            .opacity(pageFade)
+            .onChange(of: nav.path) {
+                pageFade = 0.55
+                withAnimation(.easeOut(duration: 0.22)) { pageFade = 1 }
+            }
             // 切换侧边栏等于换了一个导航语境，之前返回留下的前进历史作废。
             .onChange(of: selection) { _, _ in nav.clearForward() }
             .sheet(item: Binding(
