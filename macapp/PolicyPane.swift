@@ -65,6 +65,9 @@ struct PolicyPane: View {
     }
 
     private func currentExit(_ group: Profile.ProxyGroup) -> String {
+        if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
+            return "强制：\(forced)"
+        }
         if group.type.lowercased() == "select" {
             let picked = MergedTunnel.shared.selection(for: group.name)
                 ?? group.proxies.first ?? ""
@@ -144,6 +147,19 @@ struct PolicyGroupSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        if member != selection {
+                            Button("强制使用「\(member)」") {
+                                model.setGroupSelection(group.name, member)
+                            }
+                        }
+                        if !selection.isEmpty {
+                            Button("取消强制选择") {
+                                MergedTunnel.shared.setSelection(group: group.name, member: nil)
+                                model.applyProfileChange()
+                            }
+                        }
+                    }
                 }
             } header: {
                 Text("\(group.name) · \(group.proxies.count) 个成员")

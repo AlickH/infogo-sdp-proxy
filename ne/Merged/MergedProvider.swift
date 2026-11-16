@@ -447,12 +447,14 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             guard let g = groups[name] else { return nil }
 
-            // select：用户选定的成员优先
-            if g.type.lowercased() == "select",
-               let picked = selections[g.name.lowercased()] {
-                if let e = byName[picked.lowercased()] { return .tunnel(e) }
-                if streamNames.contains(picked), let st = stream {
-                    return .stream(st, policy: picked)
+            // 用户强制指定的成员对**任何组类型**都优先：url-test / fallback
+            // 本来由引擎自动挑，但用户可能想让某条链路固定走某个节点。
+            if let picked = selections[g.name.lowercased()], !picked.isEmpty {
+                let chosen = picked.trimmingCharacters(in: .whitespaces)
+                if byName.keys.contains(chosen.lowercased()),
+                   let e = byName[chosen.lowercased()] { return .tunnel(e) }
+                if streamNames.contains(chosen), let st = stream {
+                    return .stream(st, policy: chosen)
                 }
             }
 
