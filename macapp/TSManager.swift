@@ -439,14 +439,16 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         // 同一个 tsnet 状态目录不能被 App 和扩展两个进程同时打开。
-        // 只有「扩展的 TS 引擎确实没在跑」时才能走 App 内登录：
-        //   - Tailscale 功能没开：扩展永远不建 TS 引擎，安全；
-        //   - 功能开着但隧道明确断开：引擎已停，安全；
-        //   - 功能开着、隧道连着：engine 正在用 stateDir，走 provider 命令；
+        // 扩展**只按 profile.proxies 建引擎**（features 只是提示），所以
+        // 「档案里有没有 type: tailscale 的节点」才是 TS 引擎存在的前提：
+        //   - 没有节点：扩展里根本没有 TS 引擎，哪怕 VPN 连着也能 App 内登录；
+        //   - 有节点且隧道连着：引擎正在用 stateDir，只能走 provider 命令；
+        //   - 有节点但隧道断开：引擎已停，App 内登录安全；
         //   - 状态还没载入 / 正在连接/断开：等它稳定再判断。
-        let tsEnabled = MergedTunnel.shared.isEnabled("ts")
+        let tsNodeNames = MergedTunnel.shared.proxyNames(ofType: "tailscale")
+        let tsEngineMayRun = !tsNodeNames.isEmpty
         let connStatus = manager?.connection.status
-        if tsEnabled {
+        if tsEngineMayRun {
             let transient = !managerLoaded
                 || connStatus == .connecting || connStatus == .reasserting
                 || connStatus == .disconnecting
@@ -469,9 +471,9 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         loginWaitAttempts = 0
 
-        // 隧道已连着且 Tailscale 功能开着：NE 的引擎正在使用 stateDir，
+        // 档案里有 TS 节点且隧道已连着：NE 的引擎正在使用 stateDir，
         // 不能再在 App 进程里开第二个 tsnet，改走扩展的命令通道。
-        if tsEnabled, connStatus == .connected,
+        if tsEngineMayRun, connStatus == .connected,
            let session = manager?.connection as? NETunnelProviderSession {
             autoOpenLogin = true
             MergedTunnel.shared.set("ts", enabled: true)
@@ -809,6 +811,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// 把当前配置写成扩展能读的节点配置（按配置档案里的代理名）。
+    ///
+    /// 档案里还没有 Tailscale 节点时补建一个：扩展只从 `profile.proxies`
+    /// 建引擎，没有节点就没有 TS 引擎——这正是「功能开着、登录按钮却一直
+    /// 走 provider 命令且永远拿不到链接」的原因。
     private func writeNodeConfig(_ cfg: TSConfig) {
         // 只传扩展真正会读的键（tsnet 引擎只支持这些）
         var providerConfig: [String: Any] = [
@@ -820,8 +826,25 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         ]
         if let mtu = Int(cfg.mtu), mtu >= 576 { providerConfig["mtu"] = mtu }
 
+        var names = MergedTunnel.shared.proxyNames(ofType: "tailscale")
+        if names.isEmpty {
+            let name = cfg.displayName
+            var fields: [String: String] = [
+                "controlURL": cfg.controlURL,
+                "authKey": cfg.authKey,
+                "hostname": cfg.hostname,
+                "routes": cfg.routes,
+                "acceptDNS": cfg.acceptDNS ? "true" : "false",
+            ]
+            if let mtu = Int(cfg.mtu), mtu >= 576 { fields["mtu"] = String(mtu) }
+            ProfileStore.shared.upsertLocalProxy(
+                Profile.Proxy(name: name, type: "tailscale", fields: fields))
+            log("配置档案里没有 Tailscale 节点，已创建「\(name)」")
+            names = [name]
+        }
+
         // 键必须与配置文件里该代理的名字一致（扩展按 proxy.name 查）
-        for name in MergedTunnel.shared.proxyNames(ofType: "tailscale") {
+        for name in names {
             MergedTunnel.shared.setNodeConfig(name, config: providerConfig)
         }
     }
