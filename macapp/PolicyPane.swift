@@ -87,6 +87,8 @@ struct PolicyGroupSheet: View {
     @State private var latency: [String: Int] = [:]
     @State private var probing = false
     @State private var probed = false
+    /// 缓存当前强制选择：每行都去 MergedTunnel 取锁会让滚动变卡。
+    @State private var forced: String = ""
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
 
@@ -99,7 +101,7 @@ struct PolicyGroupSheet: View {
             .min { $0.1 < $1.1 }?.0
     }
     private var selection: String {
-        MergedTunnel.shared.selection(for: group.name) ?? group.proxies.first ?? ""
+        forced.isEmpty ? (group.proxies.first ?? "") : forced
     }
 
     private func probe() {
@@ -111,6 +113,10 @@ struct PolicyGroupSheet: View {
         }
     }
 
+    private func loadSelection() {
+        forced = MergedTunnel.shared.selection(for: group.name) ?? ""
+    }
+
     private func loadCached() {
         MergedTunnel.probeLatencies(measure: false) { result in
             if !result.isEmpty { latency = result }
@@ -118,12 +124,15 @@ struct PolicyGroupSheet: View {
     }
 
     var body: some View {
-        Form {
+        // List 是惰性的：154 个成员时用 Form 会一次性建出全部行，滚动
+        // 时每帧都在重新布局，表现为卡顿。
+        List {
             Section {
                 ForEach(group.proxies, id: \.self) { member in
                     Button {
                         guard isSelect else { return }
                         model.setGroupSelection(group.name, member)
+                        forced = member
                     } label: {
                         HStack(spacing: 8) {
                             Text(member).font(.system(size: 12))
@@ -151,12 +160,14 @@ struct PolicyGroupSheet: View {
                         if member != selection {
                             Button("强制使用「\(member)」") {
                                 model.setGroupSelection(group.name, member)
+                                forced = member
                             }
                         }
                         if !selection.isEmpty {
                             Button("取消强制选择") {
                                 MergedTunnel.shared.setSelection(group: group.name, member: nil)
                                 model.applyProfileChange()
+                                forced = ""
                             }
                         }
                     }
@@ -171,12 +182,15 @@ struct PolicyGroupSheet: View {
                     .foregroundColor(.secondary)
             }
         }
-        .formStyle(.grouped)
+        .listStyle(.inset)
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,
                      cancelTitle: "关闭",
                      onConfirm: { probe() })
-        .onAppear(perform: loadCached)
+        .onAppear {
+            loadSelection()
+            loadCached()
+        }
         .frame(width: 460, height: 480)
     }
 }
