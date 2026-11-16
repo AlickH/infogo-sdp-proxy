@@ -98,7 +98,7 @@ struct MenuBarContent: View {
                     }
                 }
                 if model.tab == .tailscale {
-                    if !model.tsNeedsRelocation, model.tsBackendState != "Running" {
+                    if !model.tsNeedsRelocation {
                         iconButton(model.tsLoginURL.isEmpty ? "person.badge.key" : "safari",
                                    help: model.tsLoginURL.isEmpty ? "登录 Tailscale" : "打开 Tailscale 登录链接",
                                    visible: true) {

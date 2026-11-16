@@ -407,10 +407,9 @@ struct TailscalePane: View {
                             .buttonStyle(.borderedProminent)
                     }
                 }
-            } else if model.tsActive && model.tsBackendState != "Running" {
-                // 只要还没跑起来就保留登录入口。原先只在 NeedsLogin / 有登录链接
-                // 时显示，Stopped/NoState/空状态（扩展还没启动）下按钮会消失，
-                // 用户就找不到入口了。
+            } else {
+                // 登录入口常显：它和「高级设置里手动填写」是两条并行的路径，
+                // 隐藏会让人以为只能手填。退出登录只在已有节点的详情里出现。
                 loginButton
             }
 
