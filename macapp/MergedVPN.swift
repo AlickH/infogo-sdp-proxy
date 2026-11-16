@@ -77,9 +77,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
         // 默认关闭：接管系统代理会改变所有 App 的行为，且我们不希望用户
         // 一装就发现「部分 App 连不上」——那类问题排查成本很高。
-        proxyTakeover = UserDefaults.standard.object(forKey: Self.proxyTakeoverKey) == nil
-            ? false
-            : UserDefaults.standard.bool(forKey: Self.proxyTakeoverKey)
+        // **暂时强制关闭**：代理进程自己发出的连接会再次被 TUN 接管形成回环，
+        // 表现为「开了这个开关就全系统断网」。NEPacketTunnelProvider 拿不到
+        // 源进程信息，没法放行本进程的连接，所以这个方案在当前架构下不成立。
+        // 待解决回环（见 setProxyTakeover 注释）后再启用。
+        proxyTakeover = false
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -374,6 +376,15 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 必须走 saveToPreferences 让系统重新下发配置；隧道会被重建一次，
     /// 这是 NetworkExtension 的固有限制（改 VPN 配置就要重建会话）。
     func setProxyTakeover(_ enabled: Bool, completion: ((Error?) -> Void)? = nil) {
+        // 回环未解决前不允许开启：代理进程 dialDirect 发出的连接会落进
+        // 0.0.0.0/0 的接管范围，被 TUN 当成普通流量再转发一次，直接超时。
+        guard !enabled else {
+            note("代理接管暂不可用：代理自身出站会与 TUN 回环")
+            completion?(NSError(domain: "SDP", code: -2,
+                                userInfo: [NSLocalizedDescriptionKey:
+                                    "代理接管暂不可用：代理自身出站会与隧道回环，导致断网"]))
+            return
+        }
         guard enabled != proxyTakeover else {
             completion?(nil)
             return
