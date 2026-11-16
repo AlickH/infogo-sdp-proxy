@@ -69,10 +69,15 @@ struct RulesPane: View {
 
             Text(parsed?.kind.rawValue ?? "?")
                 .font(.system(size: 9)).foregroundColor(.secondary)
+                // 类型标签必须单行：DOMAIN-KEYWORD 这类长标签在固定宽度里
+                // 会被折成两行，把整行高度撑乱。先固定尺寸再给最小宽度，
+                // 保证对齐的同时不换行。
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 5).padding(.vertical, 1)
                 .background(Color.secondary.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 3))
-                .frame(width: 90, alignment: .leading)
+                .frame(minWidth: 84, alignment: .leading)
 
             Text(parsed?.value ?? line)
                 .font(.system(size: 11, design: .monospaced))
