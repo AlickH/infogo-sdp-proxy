@@ -149,7 +149,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private func apply(raw: String) {
         text = raw
         let parsedProfile = sanitize(ProfileYAML.parse(raw))
-        subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
+        let recorded = subscribedNamesByProfile[activeID] ?? []
+        subscribedProxyNames = recorded.isEmpty
+            ? Set(parsedProfile.proxies.map(\.name))
+            : Set(recorded)
         profile = parsedProfile
         pruneShadowedLocalProxies()
         mergeLocalProxies()
@@ -313,6 +316,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 「本地还是订阅」必须以此为准：只看 localProxies 会把「曾经存过本地的
     /// 订阅节点」误判成本地，进而允许编辑。
     private(set) var subscribedProxyNames: Set<String> = []
+    /// 每个档案最近一次「订阅链接返回的节点名」。这是唯一可信的来源：
+    /// 文件里可能有历史遗留的本地节点，不能拿来判断。
+    private static let subscribedNamesKey = "profile.subscribedNames"
+    private var subscribedNamesByProfile: [String: [String]] {
+        get { UserDefaults.standard.dictionary(forKey: Self.subscribedNamesKey) as? [String: [String]] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: Self.subscribedNamesKey) }
+    }
 
     /// 合并后的节点列表（订阅原文 + 本地节点），只存在内存里。
     /// profile 永远是订阅原文，绝不能被本地节点污染——否则下次载入时
@@ -322,10 +332,24 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 历史遗留：旧版本把本地原生节点写进了 profile.yaml（运行缓存）。
     /// 载入时把「本地也有、且类型是原生」的节点从订阅内容里剔除，
     /// 它们会由 mergeLocalProxies 重新加回来，来源标记因此正确。
+    /// 原生节点（sdp/wg/ts/zt/et/openvpn）永远属于本地，订阅内容里不该有。
+    /// 旧版本把合并结果写回了订阅文件，导致它们混在订阅内容里；载入时统一
+    /// 迁回 localProxies 并从订阅内容剔除，来源标记随之正确。
     private func sanitize(_ parsed: Profile) -> Profile {
         var out = parsed
+        var changed = false
         out.proxies.removeAll { p in
-            localProxies[p.name] != nil && NativeProxyTypes.entry(for: p.type) != nil
+            guard NativeProxyTypes.entry(for: p.type) != nil else { return false }
+            if localProxies[p.name] == nil {
+                var stored = p.fields
+                stored["type"] = p.type
+                localProxies[p.name] = stored
+                changed = true
+            }
+            return true
+        }
+        if changed {
+            UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
         }
         return out
     }
@@ -554,6 +578,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             }
 
             self.lock.lock()
+            var names = self.subscribedNamesByProfile
+            names[id] = parsed.proxies.map(\.name)
+            self.subscribedNamesByProfile = names
             ProfileCatalog.write(id, text: raw)
             self.touchEntry(id)
             if id == self.activeID {
