@@ -55,7 +55,7 @@ struct SettingsPane: View {
                 // 分段，靠 VStack 控制行距。
                 VStack(alignment: .leading, spacing: 6) {
                     Text("让支持系统代理的 App 直接走本地代理，减少一层包转发开销，并使 USER-AGENT 等需要读取请求头的规则生效。")
-                    Text("不支持代理的 App 与 UDP 流量仍由隧道接管。少数 App 可能会在代理模式下工作异常。")
+                    Text("不支持代理的 App 与 UDP 流量仍由隧道接管；个别 App 在代理模式下可能变慢或需要重试。")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
