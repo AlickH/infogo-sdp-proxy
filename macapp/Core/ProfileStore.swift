@@ -62,6 +62,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !loaded else { return }
         loaded = true
+        if let saved = UserDefaults.standard.array(forKey: Self.localRulesKey) as? [String] {
+            localRules = saved
+        }
         if let saved = UserDefaults.standard.dictionary(forKey: Self.localProxiesKey)
             as? [String: [String: String]] {
             localProxies = saved
@@ -305,6 +308,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         mergeLocalProxies()
         var snapshot = profile
         snapshot.proxies = mergedProxies
+        snapshot.rules = mergedRules
         let merged = ProfileYAML.serialize(snapshot)
         try? merged.write(to: url, atomically: true, encoding: .utf8)
     }
@@ -362,6 +366,21 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         guard localProxies.removeValue(forKey: name) != nil else { return }
         UserDefaults.standard.set(localProxies, forKey: Self.localProxiesKey)
         profile.proxies.removeAll { $0.name == name }
+        rebuildEffective()
+        persistMerged()
+    }
+
+    /// 本地规则（用户手动添加/修改的）。订阅档案里的 rules 只由远端拉取
+    /// 覆盖，本地规则单独存，合并时追加在后面。
+    static let localRulesKey = "profile.localRules"
+    private(set) var localRules: [String] = []
+
+    /// 合并后的规则：本地规则在前（优先级高），订阅规则在后。
+    var mergedRules: [String] { localRules + profile.rules }
+
+    func setLocalRules(_ rules: [String]) {
+        localRules = rules
+        UserDefaults.standard.set(rules, forKey: Self.localRulesKey)
         rebuildEffective()
         persistMerged()
     }

@@ -15,7 +15,17 @@ struct RulesPane: View {
         store.entries.first { $0.id == store.activeID }?.mode == .subscription
     }
 
-    private var rules: [String] { store.profile.rules }
+    private var rules: [String] { store.mergedRules }
+    /// 前 localCount 条是本地规则，其余来自订阅。
+    private var localCount: Int { store.localRules.count }
+
+    private func isLocalRule(_ idx: Int) -> Bool { idx < localCount }
+
+    /// 把合并列表还原成本地规则（只取本地段）。
+    private func applyLocal(_ list: [String]) {
+        store.setLocalRules(Array(list.prefix(localCount)))
+        model.applyProfileChange()
+    }
 
     var body: some View {
         // 与代理/设置页同一套：Form(.grouped)。灰底白卡、内边距、圆角、
@@ -112,7 +122,7 @@ struct RulesPane: View {
 
             Spacer()
 
-            SourceBadge(local: !isSubscribed)
+            SourceBadge(local: isLocalRule(idx))
 
             Text(parsed?.policy ?? "-")
                 .font(.system(size: 10, weight: .medium))
@@ -126,17 +136,17 @@ struct RulesPane: View {
         .padding(.vertical, 6)
         .contentShape(Rectangle())
         .onTapGesture {
-            if isSubscribed { viewing = line }
-            else { editing = RuleDraft(from: line, index: idx) }
+            if isLocalRule(idx) { editing = RuleDraft(from: line, index: idx) }
+            else { viewing = line }
         }
         .contextMenu {
-            if isSubscribed {
-                Button("查看订阅内容") { viewing = line }
-            } else {
+            if isLocalRule(idx) {
                 Button("编辑") { editing = RuleDraft(from: line, index: idx) }
                 if !isMatch {
                     Button("删除", role: .destructive) { remove(at: idx) }
                 }
+            } else {
+                Button("查看订阅内容") { viewing = line }
             }
         }
     }
@@ -144,30 +154,29 @@ struct RulesPane: View {
     // MARK: - 变更
 
     private func apply(_ draft: RuleDraft, at index: Int?) {
-        var list = rules
+        var list = store.localRules
         let line = draft.asRuleLine()
-        if let i = index, list.indices.contains(i) {
+        if let i = index, isLocalRule(i), i < list.count {
             list[i] = line
         } else {
-            // 新规则插在最前面：匹配是自上而下、首条命中，插在末尾会被
-            // 前面的规则挡住，用户加完规则「看起来没生效」。
-            // MATCH 是兜底，永远保持在最后。
+            // 新规则插在本地段最前面，优先级高于订阅规则；MATCH 仍在末尾。
             list.insert(line, at: 0)
         }
-        save(list)
+        store.setLocalRules(list)
+        model.applyProfileChange()
     }
 
     private func remove(at index: Int) {
-        var list = rules
+        guard isLocalRule(index) else { return }
+        var list = store.localRules
         guard list.indices.contains(index) else { return }
         list.remove(at: index)
-        save(list)
+        store.setLocalRules(list)
+        model.applyProfileChange()
     }
 
     private func save(_ list: [String]) {
-        var p = store.profile
-        p.rules = list
-        store.replace(text: ProfileYAML.serialize(p))
+        store.setLocalRules(list)
         model.applyProfileChange()
     }
 }

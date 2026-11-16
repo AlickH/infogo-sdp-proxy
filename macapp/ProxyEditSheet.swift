@@ -52,7 +52,7 @@ struct ProxyEditSheet: View {
         if type.lowercased() == "sdp" {
             if let app = AppModel.shared {
                 SDPAuthSheet(app: app,
-                             hasNode: store.profile.proxies.contains {
+                             hasNode: store.mergedProxies.contains {
                                  $0.type.lowercased() == "sdp"
                              })
             } else {
