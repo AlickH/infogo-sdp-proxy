@@ -725,6 +725,11 @@ final class StreamProxyEngine: TunnelEngine {
         guard let p = readExactly(2) else { return }
         let port = UInt16(p[0]) << 8 | UInt16(p[1])
 
+        // 每条连接一个私有串行队列：所有连接共用同一个串行队列时，
+        // 一条大流量的读写会占满队列，别的连接全部排队——表现就是
+        // 「打开一个网页，其它连接被卡断」。
+        let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.conn.\(client)")
+
         //  用哪个上游由随包下发的策略名决定；域名优先于 IP——交给代理
         //  去解析才能拿到就近节点，也让代理端能按域名做策略。
         let h = hint(host: host, port: port)
@@ -746,13 +751,13 @@ final class StreamProxyEngine: TunnelEngine {
             let log: @Sendable (String) -> Void = { m in
                 Diag.log("direct", "\(engineName) \(m)")
             }
-            DirectEgress.dial(host: directHost, port: port, queue: Self.relayQueue) { result in
+            DirectEgress.dial(host: directHost, port: port, queue: connQueue) { result in
                 switch result {
                 case .success(let stream):
                     LatencyStore.shared.recordSuccess(h?.policy ?? "")
                     _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     let relay = NativeRelay(fd: relayFD, stream: stream,
-                                            queue: Self.relayQueue)
+                                            queue: connQueue)
                     NativeRelay.retain(relay)
                     relay.start()
                 case .failure(let e):
@@ -807,14 +812,14 @@ final class StreamProxyEngine: TunnelEngine {
             }
             let initialBytes = sniffed
             let alreadyReplied = replied
-            native.connect(host: dialHost, port: port, queue: Self.relayQueue) { result in
+            native.connect(host: dialHost, port: port, queue: connQueue) { result in
                 switch result {
                 case .success(let stream):
                     if !alreadyReplied {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
-                                            queue: Self.relayQueue)
+                                            queue: connQueue)
                     NativeRelay.retain(relay)
                     relay.start()
                     if !initialBytes.isEmpty {
