@@ -441,6 +441,10 @@ final class PacketDispatcher {
         for engine in list {
             // SDP 跳过
             guard engine.name.lowercased() != "sdp" else { continue }
+            // 终结型引擎（共享流式引擎）不在这里测：它的延迟是「每个上游
+            // 各自拨一次」的耗时，由 StreamProxyEngine.probeAll 按策略名
+            // 逐个上报；整引擎只有一个 probeLatency 回调，测出来没有意义。
+            guard !engine.terminatesFlows else { continue }
             let healthy = engine.health()
             guard healthy != false else {
                 Diag.log("latency", "\(engine.name) 状态不健康，跳过")
