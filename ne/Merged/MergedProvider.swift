@@ -569,7 +569,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 用本次传入的 cfg，不要再回读磁盘：同一份规则表里「规则用哪份
         // 配置、组选择用哪份配置」必须是同一个来源。两处各读一份时，
         // 传入的 cfg 与磁盘内容一旦不同，规则表就会混用新旧配置。
-        let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        // 组名统一小写：App 存的是配置里的原始大小写（PROXY / AI-Select），
+        // 而查找用的是 g.name.lowercased()。不归一化就永远查不到，
+        // 用户「强制」了也会被当成没选。
+        let rawSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        let selections = Dictionary(uniqueKeysWithValues:
+            rawSelections.map { ($0.key.lowercased(), $0.value) })
 
         let resolve = Self.makeResolver(profile: profile, engines: engines,
                                         selections: selections, stream: stream)
