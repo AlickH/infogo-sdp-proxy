@@ -123,10 +123,10 @@ struct ProxyEditSheet: View {
                 }
                 .controlSize(.regular)
                 .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                .padding(.vertical, 14)
                 .background(.bar)
             }
-            .frame(width: 480, height: 460)
+            .frame(width: 480, height: 480)
             .onAppear(perform: load)
         } else {
             formFields

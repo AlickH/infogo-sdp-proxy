@@ -376,11 +376,18 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     func logout() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         log("请求退出登录")
-        try? session.sendProviderMessage(MergedTunnel.command("ts", "logout")) { _ in }
+        try? session.sendProviderMessage(MergedTunnel.command(engineName, "logout")) { _ in }
     }
 
     /// 一键登录：点一下 → 激活扩展 / 建隧道 → 拿到 AuthURL 立刻开浏览器。
     /// 用户不需要理解「扩展」「隧道」这些中间状态。
+    /// 扩展里 TS 引擎的名字是**节点名**（用户在配置里可改，如「Tailscale」），
+    /// provider 命令按 `引擎名:命令` 分发。之前固定写 "ts"，节点不叫 ts 时
+    /// 命令根本匹配不到，表现就是「点了登录没反应」。
+    private var engineName: String {
+        MergedTunnel.shared.proxyNames(ofType: "tailscale").first ?? "ts"
+    }
+
     func login() {
         guard Self.isInApplicationsFolder else {
             needsRelocation = true
@@ -413,7 +420,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             MergedVPN.shared.applyFeaturesLive()
             statusText = "正在获取授权链接…"
             log("请求交互式登录")
-            try? session.sendProviderMessage(MergedTunnel.command("ts", "login")) { _ in }
+            try? session.sendProviderMessage(MergedTunnel.command(engineName, "login")) { _ in }
             // 轮询会把 authURL 拉回来并自动开浏览器；这里补一次即时轮询，
             // 不用等下一个 2s tick。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
@@ -468,7 +475,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func pollRuntime() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        try? session.sendProviderMessage(MergedTunnel.command("ts")) { [weak self] data in
+        try? session.sendProviderMessage(MergedTunnel.command(engineName)) { [weak self] data in
             DispatchQueue.main.async { self?.handleRuntime(data) }
         }
     }
