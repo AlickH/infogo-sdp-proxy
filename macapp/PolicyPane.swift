@@ -83,6 +83,7 @@ struct PolicyGroupSheet: View {
 
     @State private var latency: [String: Int] = [:]
     @State private var probing = false
+    @State private var probed = false
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
     private var selection: String {
@@ -94,6 +95,7 @@ struct PolicyGroupSheet: View {
         MergedTunnel.probeLatencies(measure: true) { result in
             latency = result
             probing = false
+            probed = true
         }
     }
 
@@ -118,6 +120,11 @@ struct PolicyGroupSheet: View {
                                 Text("\(ms) ms")
                                     .font(.system(size: 10, design: .monospaced))
                                     .foregroundColor(.secondary)
+                            } else if probed {
+                                // 测过但没有结果：节点不可达/超时，明确显示而不是留空
+                                Text("—")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.secondary)
                             }
                             if isSelect && member == selection {
                                 Image(systemName: "checkmark")
@@ -128,10 +135,9 @@ struct PolicyGroupSheet: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!isSelect)
                 }
             } header: {
-                Text("成员（\(group.proxies.count)）")
+                Text("\(group.name) · \(group.proxies.count) 个成员")
             } footer: {
                 Text(isSelect
                      ? "点一个成员把它设为该组当前出口。"
