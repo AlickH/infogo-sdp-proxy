@@ -149,6 +149,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private var lastOnlinePeerIPs: [String] = []
     /// 用户主动发起交互式登录时置位：authURL 一到就自动拉起浏览器（只拉一次）
     private var autoOpenLogin = false
+    /// 扩展里 TS 引擎的名字（节点名）。广播命令时 WireGuard 会无视命令
+    /// 直接回自己的状态，App 会拿到 WG 的 JSON、误判 TS 没运行；知道名字
+    /// 之后就点对点发命令。
+    private var tsEngineName = ""
     /// App 进程内的临时 tsnet 登录会话是否还开着。
     /// 登录完成后必须关掉它，NE 才能用同一个 stateDir 启动。
     private var appLoginActive = false
@@ -389,7 +393,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         cancelAppLogin()
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
         log("请求退出登录")
-        try? session.sendProviderMessage(MergedTunnel.broadcast("logout")) { _ in }
+        let cmd = tsEngineName.isEmpty
+            ? MergedTunnel.broadcast("logout")
+            : MergedTunnel.command(tsEngineName, "logout")
+        try? session.sendProviderMessage(cmd) { _ in }
     }
 
     /// 一键登录。走哪条路只看**扩展此刻实际有没有 Tailscale 引擎**，
@@ -454,6 +461,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                   !self.appLoginActive, self.loginURL.isEmpty,
                   self.backendState != "Running" else { return }
             if let tsName = names.first {
+                self.tsEngineName = tsName
                 self.loginThroughEngine(tsName: tsName)
             } else {
                 self.log("扩展里没有 Tailscale 引擎，改在 App 进程内登录")
@@ -663,7 +671,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private func requestLogin(_ session: NETunnelProviderSession) {
         statusText = "正在获取授权链接…"
         log("请求交互式登录")
-        try? session.sendProviderMessage(MergedTunnel.broadcast("login")) { _ in }
+        let cmd = tsEngineName.isEmpty
+            ? MergedTunnel.broadcast("login")
+            : MergedTunnel.command(tsEngineName, "login")
+        try? session.sendProviderMessage(cmd) { _ in }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.pollRuntime()
         }
@@ -709,7 +720,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func pollRuntime() {
         guard let session = manager?.connection as? NETunnelProviderSession else { return }
-        try? session.sendProviderMessage(MergedTunnel.broadcast("status")) { [weak self] data in
+        let cmd = tsEngineName.isEmpty
+            ? MergedTunnel.broadcast("status")
+            : MergedTunnel.command(tsEngineName, "status")
+        try? session.sendProviderMessage(cmd) { [weak self] data in
             DispatchQueue.main.async { self?.handleRuntime(data) }
         }
     }
