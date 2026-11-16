@@ -414,17 +414,25 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         // ③ 隧道已连但还没登录：让扩展重新生成 AuthURL，handleRuntime 会自动拉起浏览器
         if let session = manager?.connection as? NETunnelProviderSession,
            manager?.connection.status == .connected {
-            // 扩展里必须先启用 Tailscale，否则这条命令没有引擎处理，
-            // 点了「登录授权」什么都不会发生（用户看到的就是没反应）。
+            // 扩展里必须先启用 Tailscale 并下发节点配置，否则引擎没有
+            // 可用的 controlURL，StartLoginInteractive 拿不到 authURL。
             MergedTunnel.shared.set("ts", enabled: true)
-            MergedVPN.shared.applyFeaturesLive()
+            let needsStart = backendState.isEmpty
+                || backendState == "NoState" || backendState == "Stopped"
+            if needsStart {
+                // configureAndStart 会写节点配置并热应用，引擎随之启动
+                configureAndStart()
+            } else {
+                MergedVPN.shared.applyFeaturesLive()
+            }
             statusText = "正在获取授权链接…"
-            log("请求交互式登录")
-            try? session.sendProviderMessage(MergedTunnel.command(engineName, "login")) { _ in }
-            // 轮询会把 authURL 拉回来并自动开浏览器；这里补一次即时轮询，
-            // 不用等下一个 2s tick。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                self?.pollRuntime()
+            log("请求交互式登录（引擎名 \(engineName)，\(needsStart ? "先启动引擎" : "引擎已在运行")）")
+            DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
+                guard let self else { return }
+                try? session.sendProviderMessage(MergedTunnel.command(self.engineName, "login")) { _ in }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.pollRuntime()
+                }
             }
             return
         }

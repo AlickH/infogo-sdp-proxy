@@ -750,8 +750,13 @@ final class PacketDispatcher {
             return
         }
         let list = lock.withLock { engines }
+        // 命令前缀是「引擎名:」。节点名大小写在配置里可被用户改（Tailscale /
+        // tailscale），这里按不区分大小写匹配，否则命令会被静默丢弃——
+        // 表现就是点了「登录授权」扩展完全没反应。
         guard let text = String(data: data, encoding: .utf8),
-              let target = list.first(where: { text.hasPrefix($0.name + ":") }),
+              let target = list.first(where: {
+                  text.lowercased().hasPrefix($0.name.lowercased() + ":")
+              }),
               let colon = text.firstIndex(of: ":") else {
             // 没前缀时交给第一个引擎，兼容旧的单引擎消息
             if let first = list.first { first.handleMessage(data, completion: completion) }

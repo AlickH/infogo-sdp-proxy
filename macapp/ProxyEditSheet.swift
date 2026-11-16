@@ -94,14 +94,15 @@ struct ProxyEditSheet: View {
 
     @ViewBuilder
     private var formBody: some View {
-        // Tailscale 需要三个动作（登录授权 / 取消 / 保存）。sheetChrome 的
-        // `.primaryAction` 在 macOS sheet 里没有渲染位置，第三个按钮会直接
-        // 消失，所以这一种类型自己画底栏；其余类型继续用系统样式。
-        if isTailscale, let app = AppModel.shared {
-            VStack(spacing: 0) {
-                formFields
-                Divider()
-                HStack(spacing: 10) {
+        // 所有代理类型共用自绘底栏：sheetChrome 的 `.primaryAction` 在 macOS
+        // sheet 里没有渲染位置，第三个按钮会直接消失；而混用两种底栏会让
+        // 面板总高度不一致（系统底栏由 toolbar 撑开，自绘底栏不撑）。
+        // 统一成一种后，高度、内边距、按钮位置在所有类型上完全一致。
+        VStack(spacing: 0) {
+            formFields
+            Divider()
+            HStack(spacing: 10) {
+                if isTailscale, let app = AppModel.shared {
                     Button {
                         if app.tsLoginURL.isEmpty { app.loginTS() }
                         else { app.openTSLogin() }
@@ -113,29 +114,22 @@ struct ProxyEditSheet: View {
                     Text("与手填 Auth Key 二选一")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("取消") { dismiss() }
-                        .buttonStyle(.bordered)
-                        .keyboardShortcut(.cancelAction)
-                    Button("保存") { save() }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
                 }
-                .controlSize(.regular)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 14)
-                .background(.bar)
+                Spacer()
+                Button("取消") { dismiss() }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+                Button("保存") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
             }
-            .frame(width: 480, height: 480)
-            .onAppear(perform: load)
-        } else {
-            formFields
-                .sheetChrome(confirmTitle: "保存",
-                             onCancel: { dismiss() },
-                             onConfirm: { save() })
-                .frame(width: 480, height: 460)
-                .onAppear(perform: load)
+            .controlSize(.regular)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(.bar)
         }
+        .frame(width: 480, height: 520)
+        .onAppear(perform: load)
     }
 
     // MARK: - 字段渲染
