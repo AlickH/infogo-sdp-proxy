@@ -1085,6 +1085,26 @@ extension View {
 ///
 /// 参考 Surge：一个胶囊里左右两个箭头，中间一条 1pt 竖线。一级页面时
 /// 返回禁用，没有前进历史时前进禁用；两段各自置灰，胶囊本身保持完整。
+/// 把返回/前进胶囊挂到页面的工具栏。
+///
+/// 必须每个页面各挂一次：`.toolbar` 是**按页面**生效的，根页面挂的胶囊
+/// 在 push 之后会被目标页的工具栏替换掉，表现就是「进了二级页胶囊消失、
+/// 只剩系统的单向返回箭头」。
+struct NavPagerToolbar: ViewModifier {
+    @ObservedObject var nav: Navigation
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .navigation) {
+                NavigationPager(canGoBack: !nav.path.isEmpty,
+                                canGoForward: !nav.forward.isEmpty,
+                                onBack: { nav.back() },
+                                onForward: { nav.forwardStep() })
+            }
+        }
+    }
+}
+
 struct NavigationPager: View {
     let canGoBack: Bool
     let canGoForward: Bool

@@ -145,22 +145,17 @@ struct MainWindowView: View {
                 switch route {
                 case .list:
                     ProfileListView(model: model, nav: nav)
+                        .modifier(NavPagerToolbar(nav: nav))
                 case .editor(let id):
                     ProfileEditorPage(entryID: id, model: model)
+                        .modifier(NavPagerToolbar(nav: nav))
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)
             .toolbar { toolbarContent }
             // 工具栏左侧：进入/退出二级页面用胶囊形返回/前进。
             // 与右侧的页面级按钮（刷新、新建…）分开，互不影响。
-            .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    NavigationPager(canGoBack: !nav.path.isEmpty,
-                                    canGoForward: !nav.forward.isEmpty,
-                                    onBack: { nav.back() },
-                                    onForward: { nav.forwardStep() })
-                }
-            }
+            .modifier(NavPagerToolbar(nav: nav))
             // 切换侧边栏等于换了一个导航语境，之前返回留下的前进历史作废。
             .onChange(of: selection) { _, _ in nav.clearForward() }
             .sheet(item: Binding(
