@@ -148,6 +148,8 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
     private var lastOnlinePeerIPs: [String] = []
     /// 用户主动发起交互式登录时置位：authURL 一到就自动拉起浏览器（只拉一次）
     private var autoOpenLogin = false
+    /// 点了登录但隧道还没连上：等 refresh() 看到 connected 后再发命令。
+    private var pendingLogin = false
     /// 持有清理器，避免请求还没回来就被释放
 
     override init() {
@@ -425,14 +427,10 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             } else {
                 MergedVPN.shared.applyFeaturesLive()
             }
-            statusText = "正在获取授权链接…"
-            log("请求交互式登录（引擎名 \(engineName)，\(needsStart ? "先启动引擎" : "引擎已在运行")）")
+            log("请求交互式登录（\(needsStart ? "先启动引擎" : "引擎已在运行")）")
             DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
                 guard let self else { return }
-                try? session.sendProviderMessage(MergedTunnel.broadcast("login")) { _ in }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                    self?.pollRuntime()
-                }
+                self.requestLogin(session)
             }
             return
         }
@@ -440,7 +438,22 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         //    激活成功回调里会 configureAndStart()，连上后自动开浏览器
         log("确保扩展已就绪并建立隧道…")
         statusText = "正在准备登录…"
+        // 先把 Tailscale 特性与节点配置写好，再拉起合并隧道；
+        // 隧道连上后 refresh() 会看到 pendingLogin 并自动发登录命令。
+        pendingLogin = true
+        autoOpenLogin = true
         enable()
+        MergedVPN.shared.setWanted(true)
+    }
+
+    /// 向扩展发登录命令并补一次即时轮询。
+    private func requestLogin(_ session: NETunnelProviderSession) {
+        statusText = "正在获取授权链接…"
+        log("请求交互式登录")
+        try? session.sendProviderMessage(MergedTunnel.broadcast("login")) { _ in }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.pollRuntime()
+        }
     }
 
     /// 退出登录后重新授权（换账号 / 链接过期时用）
@@ -563,6 +576,11 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
                 self.statusText = on ? "已连接" : "未启用（Tailscale 功能已关闭）"
                 self.active = on
                 if on { self.startPolling() } else { self.stopPolling(); self.clearRuntime() }
+                if on, self.pendingLogin,
+                   let session = mgr.connection as? NETunnelProviderSession {
+                    self.pendingLogin = false
+                    self.requestLogin(session)
+                }
             case .connecting, .reasserting:
                 self.statusText = "正在连接…"
                 self.active = on

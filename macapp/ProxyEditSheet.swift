@@ -83,6 +83,31 @@ struct ProxyEditSheet: View {
                 }
             }
 
+            if type.lowercased() == "tailscale", let app = AppModel.shared {
+                Section {
+                    Button {
+                        if app.tsLoginURL.isEmpty { app.loginTS() }
+                        else { app.openTSLogin() }
+                    } label: {
+                        Label(app.tsLoginURL.isEmpty
+                              ? "登录 Tailscale（生成授权链接）"
+                              : "打开 Tailscale 登录链接",
+                              systemImage: "person.badge.key")
+                    }
+                    if app.tsActive {
+                        Button("退出 Tailscale 登录", role: .destructive) {
+                            app.logoutTS()
+                        }
+                    }
+                } header: {
+                    Text("登录授权")
+                } footer: {
+                    Text("与上面手填 Auth Key 二选一；授权链接由 Tailscale 控制面下发。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             if !error.isEmpty {
                 Section {
                     Text(error).foregroundStyle(.red).font(.system(size: 11))
@@ -92,44 +117,17 @@ struct ProxyEditSheet: View {
         .formStyle(.grouped)
     }
 
-    @ViewBuilder
     private var formBody: some View {
-        // 所有代理类型共用自绘底栏：sheetChrome 的 `.primaryAction` 在 macOS
-        // sheet 里没有渲染位置，第三个按钮会直接消失；而混用两种底栏会让
-        // 面板总高度不一致（系统底栏由 toolbar 撑开，自绘底栏不撑）。
-        // 统一成一种后，高度、内边距、按钮位置在所有类型上完全一致。
-        VStack(spacing: 0) {
-            formFields
-            Divider()
-            HStack(spacing: 10) {
-                if isTailscale, let app = AppModel.shared {
-                    Button {
-                        if app.tsLoginURL.isEmpty { app.loginTS() }
-                        else { app.openTSLogin() }
-                    } label: {
-                        Label(app.tsLoginURL.isEmpty ? "登录授权" : "打开登录链接",
-                              systemImage: "person.badge.key")
-                    }
-                    .buttonStyle(.bordered)
-                    Text("与手填 Auth Key 二选一")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut(.cancelAction)
-                Button("保存") { save() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.defaultAction)
-            }
-            .controlSize(.regular)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
-            .background(.bar)
-        }
-        .frame(width: 480, height: 520)
-        .onAppear(perform: load)
+        // 统一用系统 sheetChrome：面板高度、底栏、边距都由系统决定，
+        // 与其它面板（WireGuard 等）完全一致。Tailscale 的登录入口放在
+        // 表单的「登录授权」段里——sheet 的 `.primaryAction` 在 macOS 上
+        // 没有渲染位置，第三个按钮放不进底栏。
+        formFields
+            .sheetChrome(confirmTitle: "保存",
+                         onCancel: { dismiss() },
+                         onConfirm: { save() })
+            .frame(width: 480, height: 460)
+            .onAppear(perform: load)
     }
 
     // MARK: - 字段渲染
