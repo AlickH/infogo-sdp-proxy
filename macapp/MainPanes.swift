@@ -407,10 +407,10 @@ struct TailscalePane: View {
                             .buttonStyle(.borderedProminent)
                     }
                 }
-            } else if model.tsActive
-                        && (model.tsBackendState == "NeedsLogin" || !model.tsLoginURL.isEmpty) {
-                // 只在「参与这条隧道」时才有登录入口：
-                // 功能没启用时不该出现登录按钮（点了也不会有意义）。
+            } else if model.tsActive && model.tsBackendState != "Running" {
+                // 只要还没跑起来就保留登录入口。原先只在 NeedsLogin / 有登录链接
+                // 时显示，Stopped/NoState/空状态（扩展还没启动）下按钮会消失，
+                // 用户就找不到入口了。
                 loginButton
             }
 
