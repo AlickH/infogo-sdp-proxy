@@ -22,6 +22,12 @@ final class SnapshotTour: ObservableObject {
     @Published var showProfileList = false
     /// 驱动「配置编辑」sheet
     @Published var showProfileEditor = false
+    /// 代理页的作用域（"nodes" / "providers"），巡览要截到「代理组」那一屏
+    @Published var proxiesScope: String?
+    /// 规则页的作用域（"rules" / "providers"），同上
+    @Published var rulesScope: String?
+    /// 策略组详情的组名；非空时策略页打开该组的 sheet
+    @Published var policyGroup: String?
 
     // 沙箱进程读不到任意 /tmp 路径，放 App Group 容器里
     private static var containerDir: String {
@@ -73,6 +79,34 @@ final class SnapshotTour: ObservableObject {
             steps.append((t, {}, "\(s.rawValue)"))
             t += 0.5
         }
+
+        // 策略组详情 sheet：成员网格与选中态
+        steps.append((t, { SnapshotTour.shared.section = .policy
+                           SnapshotTour.shared.policyGroup =
+                               ProfileStore.shared.effective.proxyGroups.first(where: {
+                                   !$0.proxies.isEmpty
+                               })?.name }, nil))
+        t += 1.0
+        steps.append((t, {}, "policy-group"))
+        t += 0.5
+        steps.append((t, { SnapshotTour.shared.policyGroup = nil }, nil))
+        t += 0.5
+
+        // 代理组 / 规则集两个作用域：卡片样式与节点、规则不同，单独截一张
+        steps.append((t, { SnapshotTour.shared.section = .proxies
+                           SnapshotTour.shared.proxiesScope = "providers" }, nil))
+        t += 0.8
+        steps.append((t, {}, "proxies-providers"))
+        t += 0.4
+        steps.append((t, { SnapshotTour.shared.proxiesScope = "nodes" }, nil))
+        t += 0.4
+        steps.append((t, { SnapshotTour.shared.section = .rules
+                           SnapshotTour.shared.rulesScope = "providers" }, nil))
+        t += 0.8
+        steps.append((t, {}, "rules-providers"))
+        t += 0.4
+        steps.append((t, { SnapshotTour.shared.rulesScope = "rules" }, nil))
+        t += 0.4
 
         // 配置列表 sheet
         steps.append((t, { SnapshotTour.shared.section = .settings

@@ -1,19 +1,29 @@
 import SwiftUI
+import AppKit
 
 /// 规则页：分流规则的列表与编辑。
 ///
 /// 数据直接读写配置档案的 `rules`（Clash 格式的 `TYPE,值,策略`），
 /// 与「配置」面板是同一份数据——不存在两套独立的规则存储。
+///
+/// 布局参照 Mipa 的规则页：顶部「规则 / 规则集」分段，下面一张卡一条规则。
+/// 卡片分两段——上段是类型、策略、来源这些能一眼分类的标签，下段是规则
+/// 本身的值；值长短不一，放下面才不会被标签挤成省略号。
 struct RulesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
+    private enum Scope: Hashable {
+        case rules
+        case providers
+    }
+
+    @State private var scope: Scope = .rules
     @State private var editing: RuleDraft?
     /// 订阅配置里的规则：刷新会被整份覆盖，只能查看不能改。
     @State private var viewing: String?
-    private var isSubscribed: Bool {
-        store.entries.first { $0.id == store.activeID }?.mode == .subscription
-    }
+    /// 规则集刷新中的名字（按钮转圈用）
+    @State private var refreshingProviders: Set<String> = []
 
     private var rules: [String] { store.mergedRules }
     /// 前 localCount 条是本地规则，其余来自订阅。
@@ -21,32 +31,29 @@ struct RulesPane: View {
 
     private func isLocalRule(_ idx: Int) -> Bool { idx < localCount }
 
-    /// 把合并列表还原成本地规则（只取本地段）。
-    private func applyLocal(_ list: [String]) {
-        store.setLocalRules(Array(list.prefix(localCount)))
-        model.applyProfileChange()
+    private var ruleProviders: [(name: String, provider: RuleProvider)] {
+        store.profile.ruleProviders
+            .sorted { $0.key < $1.key }
+            .map { (name: $0.key, provider: $0.value) }
     }
 
     var body: some View {
-        // 与代理/设置页同一套：Form(.grouped)。灰底白卡、内边距、圆角、
-        // 亮暗适配全部由系统给，不用手写 SectionBlock 的边距去凑。
-        Form {
-            Section {
-                if rules.isEmpty {
-                    Text("暂无规则，所有流量按引擎路由走")
-                        .font(.system(size: 11)).foregroundColor(.secondary)
-                } else {
-                    ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
-                        ruleRow(idx: idx, line: line)
-                    }
-                }
-            } header: {
-                Text("分流规则")
-            } footer: {
-                Text("按顺序匹配，首条命中。MATCH 是兜底。")
+        VStack(spacing: 0) {
+            if !ruleProviders.isEmpty {
+                scopePicker
+            }
+            ScrollView {
+                if scope == .rules { ruleGrid } else { providerGrid }
             }
         }
-        .formStyle(.grouped)
+        // 调试快照：由 SnapshotTour 切到「规则集」那一屏
+        .onReceive(SnapshotTour.shared.$rulesScope) { want in
+            switch want {
+            case "providers": scope = .providers
+            case "rules": scope = .rules
+            default: break
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .ruleAdd)) { _ in
             var d = RuleDraft()
             d.type = "DOMAIN-SUFFIX"
@@ -88,59 +95,93 @@ struct RulesPane: View {
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("分流规则").font(.system(size: 15, weight: .semibold))
-            Text("按顺序匹配，首条命中。MATCH 是兜底。")
-                .font(.system(size: 11)).foregroundColor(.secondary)
+    // MARK: - 作用域
+
+    private var scopePicker: some View {
+        Picker("", selection: $scope) {
+            Text("规则 (\(rules.count))").tag(Scope.rules)
+            Text("规则集 (\(ruleProviders.count))").tag(Scope.providers)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 规则
+
+    @ViewBuilder
+    private var ruleGrid: some View {
+        if rules.isEmpty {
+            EmptyCardHint(text: "暂无规则，所有流量按引擎路由走。")
+                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+                .padding(.vertical, CardMetrics.pageVerticalPadding)
+        } else {
+            // 单列：规则是「按顺序匹配」，序号必须顺着读下来；分栏会把
+            // 顺序切成左右两列，扫的时候容易跳行。Mipa 的规则页也是单列。
+            LazyVStack(spacing: CardMetrics.gridSpacing) {
+                ForEach(Array(rules.enumerated()), id: \.offset) { idx, line in
+                    ruleCard(idx: idx, line: line)
+                }
+            }
+            .frame(maxWidth: CardMetrics.maxSingleColumnWidth, alignment: .leading)
+            .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+            .padding(.vertical, CardMetrics.pageVerticalPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func ruleRow(idx: Int, line: String) -> some View {
+    private func ruleCard(idx: Int, line: String) -> some View {
         let parsed = ProfileRule.parse(line)
         let isMatch = parsed?.kind == .match
-        return HStack(spacing: 10) {
-            Text("\(idx + 1).")
-                .font(.system(size: 10)).foregroundColor(.secondary)
-                .frame(width: 20, alignment: .trailing)
+        let local = isLocalRule(idx)
+        let type = parsed?.kind.rawValue ?? "?"
+        let policy = parsed?.policy ?? "-"
+        let setCount = ruleProviderCount(for: parsed)
+        return SurfaceCard(tint: CardTint.rule) {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Text("\(idx + 1)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 18, alignment: .leading)
 
-            Text(parsed?.kind.rawValue ?? "?")
-                .font(.system(size: 9)).foregroundColor(.secondary)
-                // 类型标签必须单行：DOMAIN-KEYWORD 这类长标签在固定宽度里
-                // 会被折成两行，把整行高度撑乱。先固定尺寸再给最小宽度，
-                // 保证对齐的同时不换行。
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 5).padding(.vertical, 1)
-                .background(Color.secondary.opacity(0.12))
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-                .frame(width: 104, alignment: .leading)
+                    MetadataTag(text: type, tint: CardTint.forRuleType(type))
 
-            Text(parsed?.value ?? line)
-                .font(.system(size: 11, design: .monospaced))
-                .lineLimit(1)
+                    Spacer(minLength: 6)
 
-            Spacer()
+                    SourceBadge(local: local)
+                    CardChevron(tint: CardTint.rule)
+                }
+                .padding(CardMetrics.cardPadding)
 
-            SourceBadge(local: isLocalRule(idx))
+                CardSeparator()
 
-            Text(parsed?.policy ?? "-")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.accentColor)
+                HStack(spacing: 8) {
+                    Text(ruleValueText(parsed, fallback: line))
+                        .font(.system(size: 11, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundColor(.secondary)
-                .opacity(0.5)
+                    Spacer(minLength: 6)
+
+                    // 规则集已按名字展开过：条数直接标出来，空集合一眼能看出
+                    if let setCount {
+                        MetadataTag(text: "\(setCount) 条", tint: CardTint.ruleProvider)
+                    }
+
+                    MetadataTag(text: policy, tint: policyTint(policy))
+                }
+                .padding(CardMetrics.cardPadding)
+            }
         }
-        .padding(.vertical, 6)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if isLocalRule(idx) { editing = RuleDraft(from: line, index: idx) }
+        .cardInteraction(onTap: {
+            if local { editing = RuleDraft(from: line, index: idx) }
             else { viewing = line }
-        }
-        .contextMenu {
-            if isLocalRule(idx) {
+        }, menu: {
+            if local {
                 Button("编辑") { editing = RuleDraft(from: line, index: idx) }
                 if !isMatch {
                     Button("删除", role: .destructive) { remove(at: idx) }
@@ -148,6 +189,122 @@ struct RulesPane: View {
             } else {
                 Button("查看订阅内容") { viewing = line }
             }
+        })
+    }
+
+    /// MATCH 没有值，显示兜底说明更有意义。
+    private func ruleValueText(_ parsed: ProfileRule?, fallback: String) -> String {
+        if parsed?.kind == .match { return "其余全部流量" }
+        return parsed?.value ?? fallback
+    }
+
+    /// RULE-SET 引用的是规则集名字：取缓存里实际展开出的条数，能立刻看出
+    /// 这个集合是不是空的（下载失败时是 0）。
+    private func ruleProviderCount(for parsed: ProfileRule?) -> Int? {
+        guard let parsed, parsed.kind == .ruleSet,
+              let p = store.profile.ruleProviders[parsed.value] else { return nil }
+        return RuleSetLoader.cached(source: p.url, behavior: p.behavior).count
+    }
+
+    private func policyTint(_ policy: String) -> Color {
+        switch policy.uppercased() {
+        case "DIRECT": return .green
+        case "REJECT": return .red
+        default:
+            return store.profile.proxyGroups.contains { $0.name == policy }
+                ? CardTint.policy : CardTint.proxy
+        }
+    }
+
+    // MARK: - 规则集
+
+    private var providerGrid: some View {
+        LazyVStack(spacing: CardMetrics.gridSpacing) {
+            ForEach(ruleProviders, id: \.name) { entry in
+                providerCard(name: entry.name, provider: entry.provider)
+            }
+        }
+        .frame(maxWidth: CardMetrics.maxSingleColumnWidth, alignment: .leading)
+        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.vertical, CardMetrics.pageVerticalPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func providerCard(name: String, provider: RuleProvider) -> some View {
+        let count = RuleSetLoader.cached(source: provider.url, behavior: provider.behavior).count
+        let refreshing = refreshingProviders.contains(name)
+        return SurfaceCard(tint: CardTint.ruleProvider) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(CardTint.ruleProvider)
+                        .frame(width: 16)
+
+                    Text(name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        refreshProvider(name: name)
+                    } label: {
+                        if refreshing {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise").font(.system(size: 11))
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(refreshing)
+                    .help("立即更新规则集")
+                }
+                .padding(CardMetrics.cardPadding)
+
+                CardSeparator()
+
+                HStack(spacing: 8) {
+                    Text("每 \(max(1, provider.interval / 3600)) 小时更新")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    MetadataTag(text: provider.behavior, tint: behaviorTint(provider.behavior))
+                    MetadataTag(text: "\(count) 条", tint: CardTint.ruleProvider)
+                }
+                .padding(CardMetrics.cardPadding)
+            }
+        }
+        .cardInteraction(onTap: { refreshProvider(name: name) }, menu: {
+            Button("立即更新") { refreshProvider(name: name) }
+            Button("复制链接") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(provider.url, forType: .string)
+            }
+        })
+    }
+
+    /// 规则集的匹配方式：domain / ipcidr / classical 各自一色，和规则卡片
+    /// 的类型着色同一套语义。
+    private func behaviorTint(_ behavior: String) -> Color {
+        switch behavior.uppercased() {
+        case "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD": return .mint
+        case "IPCIDR", "IP-CIDR": return .purple
+        case "CLASSICAL": return .orange
+        default: return .secondary
+        }
+    }
+
+    private func refreshProvider(name: String) {
+        guard let p = store.profile.ruleProviders[name] else { return }
+        refreshingProviders.insert(name)
+        DispatchQueue.global(qos: .utility).async {
+            _ = RuleSetLoader.load(source: p.url, behavior: p.behavior)
+            DispatchQueue.main.async { refreshingProviders.remove(name) }
         }
     }
 
@@ -171,11 +328,6 @@ struct RulesPane: View {
         var list = store.localRules
         guard list.indices.contains(index) else { return }
         list.remove(at: index)
-        store.setLocalRules(list)
-        model.applyProfileChange()
-    }
-
-    private func save(_ list: [String]) {
         store.setLocalRules(list)
         model.applyProfileChange()
     }

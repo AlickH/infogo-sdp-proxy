@@ -1,10 +1,10 @@
 import SwiftUI
 
-/// 策略页：先列组名，点进 sheet 再选具体节点。
+/// 策略页：先列策略组，点进 sheet 再选具体节点。
 ///
 /// 之前每个组把成员直接铺在页面上，组一多就是一大片；而且 select 组的
-/// 当前出口混在卡片里，既不好找也不好点。现在一级只显示组名 + 当前出口，
-/// 点名称进 sheet 选节点，和「代理」页的列表/详情结构一致。
+/// 当前出口混在卡片里，既不好找也不好点。现在一级只显示组卡片 + 当前出口，
+/// 点进去选节点，和「代理」页的卡片 → 详情结构一致。
 struct PolicyPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
@@ -12,28 +12,26 @@ struct PolicyPane: View {
     @State private var editing: Profile.ProxyGroup?
 
     var body: some View {
-        Form {
-            Section {
-                if store.effective.proxyGroups.isEmpty {
-                    Text("还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                } else {
+        ScrollView {
+            if store.effective.proxyGroups.isEmpty {
+                EmptyCardHint(text: "还没有策略组。在配置文件的 proxy-groups 里定义，或用配置面板导入。")
+                    .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+                    .padding(.vertical, CardMetrics.pageVerticalPadding)
+            } else {
+                LazyVGrid(columns: cardGridColumns(), spacing: CardMetrics.gridSpacing) {
                     ForEach(store.effective.proxyGroups) { group in
-                        Button {
-                            editing = group
-                        } label: {
-                            groupRow(group)
-                        }
-                        .buttonStyle(.plain)
+                        groupCard(group)
                     }
                 }
-            } header: {
-                Text("策略组")
-            } footer: {
-                Text("规则引用组名；点名称进入后切换该组的出口节点。")
+                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+                .padding(.vertical, CardMetrics.pageVerticalPadding)
             }
         }
-        .formStyle(.grouped)
+        // 调试快照：由 SnapshotTour 指定要打开的策略组
+        .onReceive(SnapshotTour.shared.$policyGroup) { want in
+            guard let want else { return }
+            editing = store.effective.proxyGroups.first { $0.name == want }
+        }
         .sheet(item: $editing) { group in
             PolicyGroupSheet(
                 group: group,
@@ -47,29 +45,48 @@ struct PolicyPane: View {
         }
     }
 
-    private func groupRow(_ group: Profile.ProxyGroup) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(group.name).font(.system(size: 12, weight: .medium))
-                    Text(group.type)
-                        .font(.system(size: 9)).foregroundColor(.secondary)
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 3))
+    private func groupCard(_ group: Profile.ProxyGroup) -> some View {
+        let exit = currentExit(group)
+        return SurfaceCard(tint: CardTint.policy) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(group.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    MetadataTag(text: group.type.uppercased(), tint: CardTint.policy)
+
+                    Spacer(minLength: 6)
+
+                    CardChevron(tint: CardTint.policy)
                 }
-                Text(currentExit(group))
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                .padding(CardMetrics.cardPadding)
+
+                CardSeparator()
+
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.right.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+
+                    Text(exit)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    Text("\(group.proxies.count) 个成员")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(CardMetrics.cardPadding)
             }
-            Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
         }
-        .contentShape(Rectangle())
-        .padding(.vertical, 2)
+        .cardInteraction(onTap: { editing = group }, menu: {
+            Button("打开…") { editing = group }
+        })
     }
 
     private func currentExit(_ group: Profile.ProxyGroup) -> String {
@@ -77,16 +94,15 @@ struct PolicyPane: View {
             return "强制：\(forced)"
         }
         if group.type.lowercased() == "select" {
-            let picked = MergedTunnel.shared.selection(for: group.name)
-                ?? group.proxies.first ?? ""
-            return picked.isEmpty ? "没有成员" : "当前出口：\(picked)"
+            let picked = group.proxies.first ?? ""
+            return picked.isEmpty ? "没有成员" : picked
         }
         if group.proxies.isEmpty { return "没有成员" }
-        return "\(group.proxies.count) 个成员 · \(group.type.lowercased() == "fallback" ? "按顺序取第一个健康" : "按延迟自动选")"
+        return group.type.lowercased() == "fallback" ? "按顺序取第一个健康" : "按延迟自动选"
     }
 }
 
-/// 单个策略组的详情：成员列表，select 组的当前项打勾。
+/// 单个策略组的详情：成员卡片网格，select 组的当前项打勾。
 struct PolicyGroupSheet: View {
     // 不观察 AppModel：它每秒都在发布状态变化，观测会让整张 154 行的
     // 列表跟着重绘，滚动明显发卡。这里只要两个动作闭包。
@@ -111,6 +127,7 @@ struct PolicyGroupSheet: View {
             .compactMap { m in latency[m].map { (m, $0) } }
             .min { $0.1 < $1.1 }?.0
     }
+
     private var selection: String {
         forced.isEmpty ? (group.proxies.first ?? "") : forced
     }
@@ -128,34 +145,56 @@ struct PolicyGroupSheet: View {
         forced = MergedTunnel.shared.selection(for: group.name) ?? ""
     }
 
-    private func memberRow(_ member: String) -> some View {
-        HStack(spacing: 8) {
-            Text(member).font(.system(size: 12))
-            Spacer()
-            if let ms = latency[member] {
-                Text("\(ms) ms")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-            } else if probed {
-                Text("—")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-            }
-            if (isSelect && member == selection) || member == autoBest {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.accentColor)
+    private func loadCached() {
+        MergedTunnel.probeLatencies(measure: false) { result in
+            if !result.isEmpty { latency = result }
+        }
+    }
+
+    private func isCurrent(_ member: String) -> Bool {
+        (isSelect && member == selection) || member == autoBest
+    }
+
+    @State private var types: [String: String] = [:]
+
+    private func memberCard(_ member: String, types: [String: String]) -> some View {
+        let current = isCurrent(member)
+        return SurfaceCard(tint: CardTint.policy,
+                           highlighted: current) {
+            VStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(member)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if current {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .padding(CardMetrics.cardPadding)
+
+                CardSeparator()
+
+                HStack(spacing: 6) {
+                    if let type = types[member] {
+                        MetadataTag(text: type.uppercased(), tint: CardTint.protocolTag)
+                    }
+                    Spacer(minLength: 4)
+                    latencyTag(member)
+                }
+                .padding(CardMetrics.cardPadding)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .contentShape(Rectangle())
-        .onTapGesture {
+        .cardInteraction(onTap: {
             guard isSelect else { return }
             onForce(member)
             forced = member
-        }
-        .contextMenu {
+        }, menu: {
             if member != selection {
                 Button("强制使用「\(member)」") {
                     onForce(member)
@@ -168,44 +207,48 @@ struct PolicyGroupSheet: View {
                     forced = ""
                 }
             }
+        })
+    }
+
+    @ViewBuilder
+    private func latencyTag(_ member: String) -> some View {
+        if let ms = latency[member] {
+            MetadataTag(text: "\(ms) ms", tint: latencyTint(ms))
+        } else if probed {
+            MetadataTag(text: "—")
         }
     }
 
-    private func loadCached() {
-        MergedTunnel.probeLatencies(measure: false) { result in
-            if !result.isEmpty { latency = result }
-        }
+    private func latencyTint(_ ms: Int) -> Color {
+        if ms < 100 { return .green }
+        if ms < 300 { return .orange }
+        return .red
     }
 
     var body: some View {
-        // ScrollView + LazyVStack：只渲染可见行（154 个成员也不卡），
-        // 同时保留 Form(.grouped) 那种圆角白卡外观。
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("\(group.name) · \(group.proxies.count) 个成员")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 4)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
 
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(group.proxies.enumerated()), id: \.element) { idx, member in
-                        memberRow(member)
-                        if idx != group.proxies.count - 1 {
-                            Divider().padding(.leading, 12)
+                    LazyVGrid(columns: cardGridColumns(minimumWidth: 220),
+                              spacing: CardMetrics.gridSpacing) {
+                        ForEach(Array(group.proxies.enumerated()), id: \.element) { _, member in
+                            memberCard(member, types: types)
                         }
                     }
-                }
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                Text(isSelect
-                     ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
-                     : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 4)
+                    Text(isSelect
+                         ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
+                         : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+                .padding(CardMetrics.pageVerticalPadding)
+                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
             }
-            .padding(14)
         }
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,
@@ -214,7 +257,24 @@ struct PolicyGroupSheet: View {
         .onAppear {
             loadSelection()
             loadCached()
+            // 成员的协议类型来自展开后的配置；建一次表给整张网格用，
+            // 不能每张卡自己遍历一遍全量节点。
+            var map: [String: String] = [:]
+            for p in ProfileStore.shared.effective.proxies {
+                map[p.name] = p.type
+            }
+            types = map
         }
-        .frame(width: 460, height: 480)
+        .frame(width: 640, height: 560)
+    }
+
+    private var subtitle: String {
+        var parts = ["\(group.type.uppercased()) · \(group.proxies.count) 个成员"]
+        if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
+            parts.append("强制：\(forced)")
+        } else if isSelect, !selection.isEmpty {
+            parts.append("当前：\(selection)")
+        }
+        return parts.joined(separator: " · ")
     }
 }

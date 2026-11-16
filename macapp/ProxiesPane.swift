@@ -1,17 +1,27 @@
 import SwiftUI
 
-/// 代理页：两类内容，代理在上、代理组在下。
+/// 代理页：两类内容，用顶部分段切换。
 ///
-/// - **代理**：自己在配置里写的单个节点
+/// - **代理**：配置文件里显式写的节点 + 本地节点，一张卡一个出口
 /// - **代理组**：订阅源（proxy-providers）。点进去是该订阅的节点列表，
 ///   标题用订阅名，不暴露链接；右键可以改链接、过滤规则、更新周期。
 ///
 /// PROXY / US / AI 这类**策略组**不在这里——它们属于「策略」页。
 /// 两者概念不同：订阅组是「一批节点」，策略组是「规则引用时走哪个」。
+///
+/// 布局参照 Mipa 的代理页：顶部作用域切换 + 自适应卡片网格，卡片内是
+/// 「标题 / 分隔线 / 元数据」三段，来源与协议都收成彩色小标签。
 struct ProxiesPane: View {
     @ObservedObject var model: AppModel
     @ObservedObject var store = ProfileStore.shared
 
+    /// 代理页的两个作用域。没有订阅源时不显示切换器，直接列节点。
+    private enum Scope: Hashable {
+        case nodes
+        case providers
+    }
+
+    @State private var scope: Scope = .nodes
     @State private var editingProxy: String?
     /// 订阅节点的只读查看。
     @State private var viewingProxy: String?
@@ -19,69 +29,20 @@ struct ProxiesPane: View {
     @State private var editingProvider: String?
 
     var body: some View {
-        Form {
-            Section {
-                if store.mergedProxies.isEmpty {
-                    Text("还没有节点。用配置面板添加，或在配置文件里写 proxies。")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                // 只列 **配置文件里显式写的** 节点。订阅展开的几百个节点
-                // 属于各自的订阅源，挂在下面的「代理组」里，不该混进这里。
-                ForEach(store.mergedProxies) { p in
-                    Button {
-                        guard !isSubscriptionNode(p.name) else { return }
-                        editingProxy = p.name
-                    } label: {
-                        row(title: p.name,
-                            subtitle: proxySubtitle(p),
-                            trailing: p.type,
-                            icon: icon(for: p.type),
-                            local: store.isLocalProxy(p.name))
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if isSubscriptionNode(p.name) {
-                            Button("查看订阅节点…") { viewingProxy = p.name }
-                        } else {
-                            Button("编辑…") { editingProxy = p.name }
-                            Button("删除", role: .destructive) { deleteProxy(p.name) }
-                        }
-                    }
-                }
-            } header: {
-                Text("代理")
-            } footer: {
-                Text("每个节点是一个出口。规则里可以直接写节点名。")
+        VStack(spacing: 0) {
+            if !providers.isEmpty {
+                scopePicker
             }
-
-            Section {
-                if providers.isEmpty {
-                    Text("没有订阅。在配置文件里声明 proxy-providers，或用配置面板导入。")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                }
-                ForEach(providers, id: \.name) { p in
-                    Button {
-                        viewingProvider = p.name
-                    } label: {
-                        row(title: p.name,
-                            subtitle: providerSubtitle(p),
-                            trailing: "\(p.count) 个节点",
-                            icon: "arrow.down.circle",
-                            local: false)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        Button("编辑订阅…") { editingProvider = p.name }
-                        Button("立即更新") { refresh(p.name) }
-                    }
-                }
-            } header: {
-                Text("代理组")
-            } footer: {
-                Text("订阅源是远端节点列表。右键可以修改链接、过滤规则与更新周期。")
+            content
+        }
+        // 调试快照：由 SnapshotTour 切到「代理组」那一屏
+        .onReceive(SnapshotTour.shared.$proxiesScope) { want in
+            switch want {
+            case "providers": scope = .providers
+            case "nodes": scope = .nodes
+            default: break
             }
         }
-        .formStyle(.grouped)
         .sheet(item: Binding(
             get: { editingProxy.map(ProxyEditBox.init) },
             set: { editingProxy = $0?.name }
@@ -113,6 +74,168 @@ struct ProxiesPane: View {
         }
     }
 
+    // MARK: - 作用域
+
+    private var scopePicker: some View {
+        Picker("", selection: $scope) {
+            Text("代理 (\(store.mergedProxies.count))").tag(Scope.nodes)
+            Text("代理组 (\(providers.count))").tag(Scope.providers)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    // MARK: - 内容
+
+    private var content: some View {
+        ScrollView {
+            if scope == .nodes {
+                nodeGrid
+            } else {
+                providerGrid
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var nodeGrid: some View {
+        if store.mergedProxies.isEmpty {
+            EmptyCardHint(text: "还没有节点。用右上角「+」添加，或在配置文件里写 proxies。")
+                .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+                .padding(.vertical, CardMetrics.pageVerticalPadding)
+        } else {
+            // 只列 **配置文件里显式写的** 节点与本地节点。订阅展开的几百个
+            // 节点属于各自的订阅源，挂在「代理组」里，不该混进这里。
+            LazyVGrid(columns: cardGridColumns(), spacing: CardMetrics.gridSpacing) {
+                ForEach(store.mergedProxies) { p in
+                    nodeCard(p)
+                }
+            }
+            .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+            .padding(.vertical, CardMetrics.pageVerticalPadding)
+        }
+    }
+
+    private var providerGrid: some View {
+        LazyVGrid(columns: cardGridColumns(), spacing: CardMetrics.gridSpacing) {
+            ForEach(providers, id: \.name) { p in
+                providerCard(p)
+            }
+        }
+        .padding(.horizontal, CardMetrics.pageHorizontalPadding)
+        .padding(.vertical, CardMetrics.pageVerticalPadding)
+    }
+
+    // MARK: - 卡片
+
+    private func nodeCard(_ p: Profile.Proxy) -> some View {
+        let local = store.isLocalProxy(p.name)
+        let subtitle = proxySubtitle(p)
+        return SurfaceCard(tint: CardTint.proxy) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: icon(for: p.type))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(CardTint.proxy)
+                        .frame(width: 16)
+
+                    Text(p.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
+
+                    SourceBadge(local: local)
+                    CardChevron(tint: CardTint.proxy)
+                }
+                .padding(CardMetrics.cardPadding)
+
+                CardSeparator()
+
+                HStack(spacing: 8) {
+                    Text(subtitle.isEmpty ? "—" : subtitle)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    MetadataTag(text: p.type.uppercased(), tint: CardTint.protocolTag)
+                }
+                .padding(CardMetrics.cardPadding)
+            }
+        }
+        .cardInteraction(onTap: {
+            if isSubscriptionNode(p.name) { viewingProxy = p.name }
+            else { editingProxy = p.name }
+        }, menu: {
+            if isSubscriptionNode(p.name) {
+                Button("查看订阅节点…") { viewingProxy = p.name }
+            } else {
+                Button("编辑…") { editingProxy = p.name }
+                Button("删除", role: .destructive) { deleteProxy(p.name) }
+            }
+        })
+    }
+
+    private func providerCard(_ p: ProviderRow) -> some View {
+        SurfaceCard(tint: CardTint.proxy) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(CardTint.proxy)
+                        .frame(width: 16)
+
+                    Text(p.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        refresh(p.name)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("立即更新该订阅")
+
+                    CardChevron(tint: CardTint.proxy)
+                }
+                .padding(CardMetrics.cardPadding)
+
+                CardSeparator()
+
+                HStack(spacing: 8) {
+                    Text(providerSubtitle(p))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
+
+                    MetadataTag(text: "\(p.count) 个节点", tint: CardTint.proxy)
+                }
+                .padding(CardMetrics.cardPadding)
+            }
+        }
+        .cardInteraction(onTap: { viewingProvider = p.name }, menu: {
+            Button("查看节点…") { viewingProvider = p.name }
+            Button("编辑订阅…") { editingProvider = p.name }
+            Button("立即更新") { refresh(p.name) }
+        })
+    }
+
     /// sheet(item:) 需要一个 Identifiable，String 不满足
     private struct ProxyEditBox: Identifiable {
         let name: String
@@ -122,36 +245,6 @@ struct ProxiesPane: View {
     private struct NameBox: Identifiable {
         let name: String
         var id: String { name }
-    }
-
-    // MARK: - 行
-
-    private func row(title: String, subtitle: String, trailing: String,
-                     icon: String, local: Bool? = nil) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .frame(width: 18)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.system(size: 12))
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            Spacer()
-            if let local { SourceBadge(local: local) }
-            Text(trailing).font(.system(size: 10)).foregroundStyle(.secondary)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.tertiary)
-        }
-        .contentShape(Rectangle())
-        .padding(.vertical, 2)
     }
 
     // MARK: - 数据
@@ -176,9 +269,9 @@ struct ProxiesPane: View {
         }
     }
 
-    /// 副标题只显示过滤信息，不显示链接——链接在右键的编辑里
+    /// 副标题只显示更新周期与过滤信息，不显示链接——链接在编辑面板里
     private func providerSubtitle(_ p: ProviderRow) -> String {
-        var parts: [String] = ["每 \(p.interval / 60) 分钟更新"]
+        var parts: [String] = ["每 \(max(1, p.interval / 60)) 分钟更新"]
         if !p.filter.isEmpty { parts.append("保留 /\(p.filter)/") }
         if !p.excludeFilter.isEmpty { parts.append("排除 /\(p.excludeFilter)/") }
         return parts.joined(separator: " · ")
@@ -212,7 +305,6 @@ struct ProxiesPane: View {
 
     /// 删除节点。订阅节点删掉后会被下次订阅刷新重新拉回来，提示一下。
     private func deleteProxy(_ name: String) {
-        let subscribed = store.entries.first { $0.id == store.activeID }?.mode == .subscription
         store.removeProxy(name: name)
         MergedVPN.shared.applyConfigLive()
     }
@@ -242,10 +334,6 @@ struct ProviderNodesSheet: View {
     @State private var nodes: [Profile.Proxy] = []
     @State private var localProxies: [Profile.Proxy] = []
     @State private var appended: Set<String> = []
-
-    private var provider: Profile.ProxyProvider? {
-        ProfileStore.shared.profile.proxyProviders[name]
-    }
 
     var body: some View {
         VStack(spacing: 0) {
