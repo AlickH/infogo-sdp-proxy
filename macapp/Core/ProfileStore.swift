@@ -377,7 +377,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// localProxies = 你在 App 里创建/登录生成并保存过的节点；
     /// 其余（来自订阅文件或档案内容）都是订阅。
     func isLocalProxy(_ name: String) -> Bool {
-        localProxies[name] != nil
+        // 订阅返回里有这个名字 → 订阅（以最近一次拉取为准）
+        localProxies[name] != nil && !subscribedProxyNames.contains(name)
     }
 
     /// 删除一个节点（任意来源：订阅节点、手写节点、本地节点）。
@@ -501,10 +502,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     private func maybeAutoRefreshSubscription() {
         guard let e = entries.first(where: { $0.id == activeID }),
               e.mode == .subscription else { return }
-        let age = Date().timeIntervalSince(e.updatedAt)
-        // updatedAt 由 JSONEncoder 以 2001 为基准编码，解码回来是正确时间
-        guard age > 3600 else { return }
-        NSLog("[profile] %@", "订阅「\(e.name)」已 \(Int(age / 60)) 分钟未更新，后台拉取")
+        // 每次启动都拉：订阅内容决定哪些节点算「订阅」，不拉就会沿用
+        // 旧内容（包括历史遗留的本地节点），来源判断随之失真。
         fetchSubscription(id: e.id, completion: nil)
     }
 
