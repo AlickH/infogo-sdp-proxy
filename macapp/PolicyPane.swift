@@ -35,7 +35,15 @@ struct PolicyPane: View {
         }
         .formStyle(.grouped)
         .sheet(item: $editing) { group in
-            PolicyGroupSheet(model: model, group: group) { editing = nil }
+            PolicyGroupSheet(
+                group: group,
+                onForce: { member in model.setGroupSelection(group.name, member) },
+                onClear: {
+                    MergedTunnel.shared.setSelection(group: group.name, member: nil)
+                    model.applyProfileChange()
+                },
+                onClose: { editing = nil }
+            )
         }
     }
 
@@ -80,8 +88,11 @@ struct PolicyPane: View {
 
 /// 单个策略组的详情：成员列表，select 组的当前项打勾。
 struct PolicyGroupSheet: View {
-    @ObservedObject var model: AppModel
+    // 不观察 AppModel：它每秒都在发布状态变化，观测会让整张 154 行的
+    // 列表跟着重绘，滚动明显发卡。这里只要两个动作闭包。
     let group: Profile.ProxyGroup
+    var onForce: (String) -> Void
+    var onClear: () -> Void
     var onClose: () -> Void
 
     @State private var latency: [String: Int] = [:]
@@ -141,20 +152,19 @@ struct PolicyGroupSheet: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard isSelect else { return }
-            model.setGroupSelection(group.name, member)
+            onForce(member)
             forced = member
         }
         .contextMenu {
             if member != selection {
                 Button("强制使用「\(member)」") {
-                    model.setGroupSelection(group.name, member)
+                    onForce(member)
                     forced = member
                 }
             }
             if !selection.isEmpty {
                 Button("取消强制选择") {
-                    MergedTunnel.shared.setSelection(group: group.name, member: nil)
-                    model.applyProfileChange()
+                    onClear()
                     forced = ""
                 }
             }
