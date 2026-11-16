@@ -457,7 +457,8 @@ final class StreamProxyEngine: TunnelEngine {
         // 之前用 www.apple.com 解析出的 IP，往往是就近的中国/Akamai 节点，
         // 美国出口再连回来要跨一次太平洋，RTT 直接翻倍（实测 465ms，
         // Surge 同期 230ms）。anycast（1.1.1.1）从任何地区出发都近。
-        return ("1.1.1.1", 443)
+        // gstatic 的 generate_204 是 mihomo 的默认测速目标，全球 anycast。
+        return ("www.gstatic.com", 80)
     }
 
     /// 每个上游自己的探测目标（来自其配置的 test-host / test-port）
