@@ -117,6 +117,50 @@ struct PolicyGroupSheet: View {
         forced = MergedTunnel.shared.selection(for: group.name) ?? ""
     }
 
+    private func memberRow(_ member: String) -> some View {
+        HStack(spacing: 8) {
+            Text(member).font(.system(size: 12))
+            Spacer()
+            if let ms = latency[member] {
+                Text("\(ms) ms")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+            } else if probed {
+                Text("—")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            if (isSelect && member == selection) || member == autoBest {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.accentColor)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard isSelect else { return }
+            model.setGroupSelection(group.name, member)
+            forced = member
+        }
+        .contextMenu {
+            if member != selection {
+                Button("强制使用「\(member)」") {
+                    model.setGroupSelection(group.name, member)
+                    forced = member
+                }
+            }
+            if !selection.isEmpty {
+                Button("取消强制选择") {
+                    MergedTunnel.shared.setSelection(group: group.name, member: nil)
+                    model.applyProfileChange()
+                    forced = ""
+                }
+            }
+        }
+    }
+
     private func loadCached() {
         MergedTunnel.probeLatencies(measure: false) { result in
             if !result.isEmpty { latency = result }
@@ -124,65 +168,35 @@ struct PolicyGroupSheet: View {
     }
 
     var body: some View {
-        // List 是惰性的：154 个成员时用 Form 会一次性建出全部行，滚动
-        // 时每帧都在重新布局，表现为卡顿。
-        List {
-            Section {
-                ForEach(group.proxies, id: \.self) { member in
-                    Button {
-                        guard isSelect else { return }
-                        model.setGroupSelection(group.name, member)
-                        forced = member
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text(member).font(.system(size: 12))
-                            Spacer()
-                            if let ms = latency[member] {
-                                Text("\(ms) ms")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            } else if probed {
-                                // 测过但没有结果：节点不可达/超时，明确显示而不是留空
-                                Text("—")
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                            if (isSelect && member == selection) || member == autoBest {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.accentColor)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
-                        if member != selection {
-                            Button("强制使用「\(member)」") {
-                                model.setGroupSelection(group.name, member)
-                                forced = member
-                            }
-                        }
-                        if !selection.isEmpty {
-                            Button("取消强制选择") {
-                                MergedTunnel.shared.setSelection(group: group.name, member: nil)
-                                model.applyProfileChange()
-                                forced = ""
-                            }
+        // ScrollView + LazyVStack：只渲染可见行（154 个成员也不卡），
+        // 同时保留 Form(.grouped) 那种圆角白卡外观。
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(group.name) · \(group.proxies.count) 个成员")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
+
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(group.proxies.enumerated()), id: \.element) { idx, member in
+                        memberRow(member)
+                        if idx != group.proxies.count - 1 {
+                            Divider().padding(.leading, 12)
                         }
                     }
                 }
-            } header: {
-                Text("\(group.name) · \(group.proxies.count) 个成员")
-            } footer: {
+                .background(Color(nsColor: .controlBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
                 Text(isSelect
-                     ? "点一个成员把它设为该组当前出口。"
-                     : "\(group.type) 组由引擎自动选择出口，这里只展示成员顺序。")
+                     ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
+                     : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
             }
+            .padding(14)
         }
-        .listStyle(.inset)
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,
                      cancelTitle: "关闭",
