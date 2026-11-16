@@ -9,6 +9,11 @@ struct RulesPane: View {
     @ObservedObject var store = ProfileStore.shared
 
     @State private var editing: RuleDraft?
+    /// 订阅配置里的规则：刷新会被整份覆盖，只能查看不能改。
+    @State private var viewing: String?
+    private var isSubscribed: Bool {
+        store.entries.first { $0.id == store.activeID }?.mode == .subscription
+    }
 
     private var rules: [String] { store.profile.rules }
 
@@ -37,6 +42,28 @@ struct RulesPane: View {
             d.type = "DOMAIN-SUFFIX"
             d.policy = model.outboundChoices.first ?? "DIRECT"
             editing = d
+        }
+        .sheet(item: Binding(
+            get: { viewing.map(RuleViewBox.init) },
+            set: { viewing = $0?.line }
+        )) { box in
+            Form {
+                Section("订阅内容") {
+                    Text(box.line)
+                        .font(.system(size: 11, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                Section {
+                    Text("这条规则来自订阅配置，刷新订阅会整份覆盖，因此不能在这里编辑或删除。要改请改订阅源，或切换到本地配置。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .formStyle(.grouped)
+            .sheetChrome(confirmTitle: "完成",
+                         onCancel: { viewing = nil },
+                         cancelTitle: "关闭")
+            .frame(width: 460, height: 260)
         }
         .sheet(item: $editing) { draft in
             RuleEditSheet(
@@ -89,26 +116,27 @@ struct RulesPane: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(.accentColor)
 
-            Button {
-                editing = RuleDraft(from: line, index: idx)
-            } label: {
-                Image(systemName: "pencil").font(.system(size: 11))
-            }
-            .buttonStyle(.borderless).help("编辑规则")
-
-            // MATCH 是兜底，删掉会让未命中流量无处可去，故不给删除按钮
-            if !isMatch {
-                Button {
-                    remove(at: idx)
-                } label: {
-                    Image(systemName: "trash").font(.system(size: 11))
-                }
-                .buttonStyle(.borderless).help("删除规则")
-            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(.secondary)
+                .opacity(0.5)
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture { editing = RuleDraft(from: line, index: idx) }
+        .onTapGesture {
+            if isSubscribed { viewing = line }
+            else { editing = RuleDraft(from: line, index: idx) }
+        }
+        .contextMenu {
+            if isSubscribed {
+                Button("查看订阅内容") { viewing = line }
+            } else {
+                Button("编辑") { editing = RuleDraft(from: line, index: idx) }
+                if !isMatch {
+                    Button("删除", role: .destructive) { remove(at: idx) }
+                }
+            }
+        }
     }
 
     // MARK: - 变更
@@ -174,6 +202,11 @@ struct RuleDraft: Identifiable {
 }
 
 // MARK: - 规则编辑面板
+
+private struct RuleViewBox: Identifiable {
+    let line: String
+    var id: String { line }
+}
 
 struct RuleEditSheet: View {
     @State var draft: RuleDraft
