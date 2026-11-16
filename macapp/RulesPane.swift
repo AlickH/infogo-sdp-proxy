@@ -114,14 +114,10 @@ struct RulesPane: View {
         if let i = index, list.indices.contains(i) {
             list[i] = line
         } else {
-            // 新规则插在 MATCH 之前——它是兜底，必须保持在末尾
-            if let matchIdx = list.firstIndex(where: {
-                ProfileRule.parse($0)?.kind == .match
-            }) {
-                list.insert(line, at: matchIdx)
-            } else {
-                list.append(line)
-            }
+            // 新规则插在最前面：匹配是自上而下、首条命中，插在末尾会被
+            // 前面的规则挡住，用户加完规则「看起来没生效」。
+            // MATCH 是兜底，永远保持在最后。
+            list.insert(line, at: 0)
         }
         save(list)
     }
