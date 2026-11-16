@@ -775,8 +775,8 @@ struct ProfileRule: Equatable {
         case geoip = "GEOIP"
         /// 连接协议：TCP / UDP / DNS（应用层协议需要解密，不支持）
         case `protocol` = "PROTOCOL"
-        /// User-Agent。**只在显式 HTTP 代理路径可用**——客户端发 CONNECT
-        /// 时可能带上明文 UA；TUN 透传路径下 HTTPS 是密文，看不到。
+        /// User-Agent。只在**系统代理入口**可用：客户端发 CONNECT 时带的
+        /// 明文头。TUN 路径下 HTTPS 是密文，读不到。见 docs/ARCHITECTURE.md。
         case userAgent = "USER-AGENT"
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。

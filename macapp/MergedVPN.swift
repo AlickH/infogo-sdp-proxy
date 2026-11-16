@@ -77,11 +77,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
         // 默认关闭：接管系统代理会改变所有 App 的行为，且我们不希望用户
         // 一装就发现「部分 App 连不上」——那类问题排查成本很高。
-        // **暂时强制关闭**：代理进程自己发出的连接会再次被 TUN 接管形成回环，
-        // 表现为「开了这个开关就全系统断网」。NEPacketTunnelProvider 拿不到
-        // 源进程信息，没法放行本进程的连接，所以这个方案在当前架构下不成立。
-        // 待解决回环（见 setProxyTakeover 注释）后再启用。
-        proxyTakeover = false
+        // 本地代理已迁入 NE（ne/Merged/LocalProxyServer.swift）：NE 在隧道
+        // 之外，自身出站不会被自己的 TUN 接管，回环问题不再存在。
+        proxyTakeover = UserDefaults.standard.object(forKey: Self.proxyTakeoverKey) == nil
+            ? false
+            : UserDefaults.standard.bool(forKey: Self.proxyTakeoverKey)
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -109,6 +109,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.apply(status: mgr.connection.status)
+            // 代理设置要在所有「是否拉起隧道」分支之前同步：隧道已在运行时
+            // 走的是「仅显示状态」那条 return，放在后面就永远执行不到。
+            self.syncProxySettingsIfNeeded(mgr)
             // 把「按需连接」的用户设置同步进配置（不一致时才 save）。
             // 之前这个方法定义了却没人调用，导致界面上的开关是摆设、
             // 系统里的 OnDemandEnabled 永远是 FALSE。
@@ -294,18 +297,45 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 把当前 onDemand 与代理接管设置写进已加载的 manager（不一致才 save）。
     private func applyOnDemandSetting(to mgr: NETunnelProviderManager) {
+        // **只同步 OnDemand，不同步 proxySettings。**
+        //
+        // 曾经这里也比对代理设置，结果形成死循环：saveToPreferences 会重建
+        // 会话，重建后 protocolConfiguration 回读到的 proxySettings 是旧值
+        // （保存是异步的），于是「不一致」永远成立，每次重建都再存一次，
+        // 表现为隧道 已连接 ↔ 正在断开 反复跳。
+        //
+        // 代理设置只在用户显式切换开关时写（见 setProxyTakeover），那是
+        // 唯一需要它变化的时机。
         let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
-        let proxy = (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.proxySettings
-        // 「磁盘上是否已有代理设置」与用户想要的状态对比。用户手动删过
-        // 配置、或换了设备时两者会不一致，这里一并纠正。
-        let hasProxy = proxy?.httpEnabled == true
-        guard hasRule != onDemand || hasProxy != proxyTakeover else { return }
-        note("同步设置：OnDemand=\(hasRule)→\(onDemand)，代理接管=\(hasProxy)→\(proxyTakeover)")
+        guard hasRule != onDemand else { return }
+        note("同步 OnDemand：\(hasRule)→\(onDemand)")
         Self.applyOnDemandRule(to: mgr, enabled: onDemand)
+        mgr.saveToPreferences { [weak self] err in
+            if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
+            else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
+        }
+    }
+
+    /// 启动时把 proxySettings 同步到用户意愿的状态。
+    ///
+    /// 只在 `restore()` 路径调用一次。与 `applyOnDemandSetting` 分开是刻意的：
+    /// 那个函数每次重建都会跑，若在那里改 proxySettings 会形成无限重建。
+    private func syncProxySettingsIfNeeded(_ mgr: NETunnelProviderManager) {
+        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return }
+        // 比对要包含地址：只比 httpEnabled 的话，改了地址（127.0.0.1 → ::1）
+        // 会被判成「已一致」而永不更新。
+        let current = proto.proxySettings?.httpServer?.address
+        let expected = proxyTakeover ? Self.proxyAddress : nil
+        guard current != expected else { return }
+        note("启动同步代理设置：\(current ?? "无")→\(expected ?? "无")")
         applyProxySettings(to: mgr, enabled: proxyTakeover)
         mgr.saveToPreferences { [weak self] err in
-            if let err { self?.note("同步设置失败: \(err.localizedDescription)") }
-            else { self?.note("设置已同步（OnDemand=\(self?.onDemand == true)，代理接管=\(self?.proxyTakeover == true)）") }
+            guard let self else { return }
+            if let err {
+                self.note("同步代理设置失败: \(err.localizedDescription)")
+            } else {
+                self.note("代理设置已同步为 \(self.proxyTakeover)")
+            }
         }
     }
 
@@ -346,20 +376,31 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return }
 
         let settings = NEProxySettings()
-        let server = NEProxyServer(address: "127.0.0.1",
-                                   port: Self.localProxyPort)
+        // 用 IPv6 回环地址：NE 在沙箱里无法 bind 到具体的 IPv4 地址，
+        // 只能通配监听（lsof 显示 *:11096，IPv6）。客户端连 127.0.0.1 会被
+        // 拒绝（IPv4 到不了 IPv6 通配 socket），连 ::1 才是通的。
+        let server = NEProxyServer(address: Self.proxyAddress, port: Self.localProxyPort)
         settings.httpEnabled = true
         settings.httpServer = server
         settings.httpsEnabled = true
         settings.httpsServer = server
         settings.excludeSimpleHostnames = true
-        settings.matchDomains = []
+        // 不设 matchDomains：它的语义是「只代理这些域名」，留空会被理解为
+        // 「一个都不代理」，系统就不应用这份代理设置。要限制范围应该用
+        // exceptionList（排除法），不是白名单。
         settings.exceptionList = Self.proxyBypassList
         proto.proxySettings = settings
     }
 
     /// 本地 HTTP 代理端口。与 `Engine` 默认的 httpListen 一致。
     static let localProxyPort = 11096
+
+    /// 本地代理的地址。
+    ///
+    /// 必须是 IPv6 回环：NE 在沙箱里不能 bind 到具体 IPv4 地址，只能通配
+    /// 监听（lsof 显示 *:11096，IPv6）。客户端连 127.0.0.1 到不了 IPv6
+    /// 通配 socket，连 ::1 才通。
+    static let proxyAddress = "::1"
 
     /// 代理排除列表：回环、内网、链路本地。
     ///
@@ -376,15 +417,6 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 必须走 saveToPreferences 让系统重新下发配置；隧道会被重建一次，
     /// 这是 NetworkExtension 的固有限制（改 VPN 配置就要重建会话）。
     func setProxyTakeover(_ enabled: Bool, completion: ((Error?) -> Void)? = nil) {
-        // 回环未解决前不允许开启：代理进程 dialDirect 发出的连接会落进
-        // 0.0.0.0/0 的接管范围，被 TUN 当成普通流量再转发一次，直接超时。
-        guard !enabled else {
-            note("代理接管暂不可用：代理自身出站会与 TUN 回环")
-            completion?(NSError(domain: "SDP", code: -2,
-                                userInfo: [NSLocalizedDescriptionKey:
-                                    "代理接管暂不可用：代理自身出站会与隧道回环，导致断网"]))
-            return
-        }
         guard enabled != proxyTakeover else {
             completion?(nil)
             return

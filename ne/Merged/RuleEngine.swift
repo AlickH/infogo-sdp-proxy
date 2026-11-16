@@ -472,9 +472,9 @@ final class RuleEngine {
             }
             return RoutingRule(match: .protocol(name), outbound: outbound, source: source, policy: policy)
         case .userAgent:
-            // USER-AGENT 只能由本地 HTTP 代理判定：扩展拿到的是裸 IP 包，
-            // HTTPS 是密文，看不到 UA。在扩展里明确跳过（App 侧另有
-            // UserAgentRules 处理），不静默当成别的类型。
+            // UA 只能由本地 HTTP 代理判定（CONNECT 里的明文头）。TUN 路径
+            // 拿到的是裸 IP 包，HTTPS 是密文，这里明确跳过而不是当成别的类型。
+            // 判定在 LocalProxyServer 里，用同一份 ProfileRule 解析。
             return nil
         case .ruleSet, .match:
             return nil

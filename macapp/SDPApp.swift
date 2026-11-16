@@ -144,7 +144,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     @Published var directRoutes: [String] = MergedTunnel.shared.directRoutes
     @Published var vpnStatus = MergedVPN.shared.statusText
 
-    private let server: ProxyServer
     private var cancellables = Set<AnyCancellable>()
 
     /// 所有数据都在 App Group 容器内（沙箱下唯一可写位置）
@@ -152,7 +151,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
 
     init() {
         engine = Engine()
-        server = ProxyServer(engine: engine)
         AppModel.shared = self
         ensureDirs()
 
@@ -222,7 +220,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             }
             .store(in: &cancellables)
 
-        server.start()
         Task { @MainActor in
             await engine.start()
             syncFromEngine()
@@ -261,9 +258,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         // 配置档案：规则与代理的唯一来源。先于扩展启动载入，
         // 保证容器里的 profile.yaml 已是最新。
         ProfileStore.shared.load()
-        // UA 规则要在配置载入之后再装载：ProxyServer.start() 早于这一行，
-        // 那时 localRules 还是空的，装进去等于没有规则。
-        server.reloadUserAgentRules()
         // 订阅源（proxy-providers）由 App 负责拉取并缓存：扩展启动时隧道
         // 还没就绪、DNS 接管正在初始化，那时拉订阅会全部超时。缓存就绪后
         // 扩展只读缓存，启动也快。
@@ -508,10 +502,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     /// 配置档案变更后，让扩展热应用新规则（不重建隧道）
     func applyProfileChange() {
         MergedVPN.shared.applyConfigLive()
-        // 规则改了要重载 UA 规则。它只在本地 HTTP 代理上生效，而
-        // ProxyServer 只在 start() 时读一次配置——不重载的话，用户新加的
-        // USER-AGENT 规则要等下次启动才生效。
-        server.reloadUserAgentRules()
     }
 
     /// 跳过代理的地址列表（通用设置）
@@ -707,7 +697,6 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     }
 
     func quit() {
-        server.stop()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             NSApplication.shared.terminate(nil)
         }
@@ -725,7 +714,7 @@ final class AppModel: ObservableObject, @unchecked Sendable {
     }
 
     func shutdownSynchronously() {
-        server.stop()
+        // 本地代理与规则服务都已移除：隧道由 NE 独立维持，主 App 退出不影响。
     }
 }
 

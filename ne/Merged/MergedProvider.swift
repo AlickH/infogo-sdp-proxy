@@ -170,6 +170,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
         d.setRuleEngine(ruleEngine)
+        // 本地代理与 TUN 共用同一份规则引擎：两条路径判定必须一致。
+        // 它在 NE 里，主 App 退出不影响；自身出站在隧道之外，不会回环。
+        let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
+        LocalProxyServer.shared.configure(
+            ruleEngine: ruleEngine,
+            uaRules: UserAgentRules.compile(from: ruleLines))
+        LocalProxyServer.shared.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -1200,6 +1207,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         diagTimer = nil
         dispatcher?.stop()
         dispatcher = nil
+        LocalProxyServer.shared.stop()
         engines = []
         completionHandler()
     }

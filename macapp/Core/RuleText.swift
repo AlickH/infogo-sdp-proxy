@@ -1,80 +1,11 @@
 import Foundation
 
+/// 规则文本工具。
+///
+/// 原先这里还导出 `surge.list` / `clash.list` 供外部代理软件订阅（配合本地
+/// SOCKS5 端口做「与 Surge 共存」）。App 现在自己完成分流，那套用法已废弃，
+/// 导出随之删除；剩下的只是主 App 生成路由表时要用的地址工具。
 enum RuleText {
-    static func surge(store: RuleStore, cfg: SDPConfig) -> String {
-        var lines = [
-            "# 由 SDP 代理自动生成（资源策略实时同步）",
-            "# Surge:  RULE-SET,http://127.0.0.1:\(rulePort(cfg))/surge.list,CSCEC,no-resolve",
-            "# 注意: sdp.cscec5b.com.cn 为控制通道, 需在规则集之前 DIRECT",
-        ]
-        var seen = Set<String>()
-        for r in store.snapshot() {
-            let p = r.pattern.lowercased()
-            if p.isEmpty || seen.contains(p) { continue }
-            if store.isExplicitDirect(p, directDomains: cfg.directDomains ?? []) { continue }
-            seen.insert(p)
-            if p.contains("/") {
-                lines.append("IP-CIDR,\(p),no-resolve")
-            } else if p.contains("-") && p.filter({ $0 == "." }).count == 6 {
-                let segs = p.split(separator: "-", maxSplits: 1)
-                if segs.count == 2 {
-                    for c in ipRangeToCIDRs(String(segs[0]), String(segs[1])) {
-                        lines.append("IP-CIDR,\(c),no-resolve")
-                    }
-                }
-            } else if PublicDNS.isIPv4(p) {
-                lines.append("IP-CIDR,\(p)/32,no-resolve")
-            } else if p.contains(".") {
-                lines.append("DOMAIN-SUFFIX,\(p)")
-            }
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
-
-    static func clash(store: RuleStore, cfg: SDPConfig) -> String {
-        var lines = ["# 由 SDP 代理自动生成（Clash classical rule-provider）"]
-        var seen = Set<String>()
-        for r in store.snapshot() {
-            let p = r.pattern.lowercased()
-            if p.isEmpty || seen.contains(p) { continue }
-            if store.isExplicitDirect(p, directDomains: cfg.directDomains ?? []) { continue }
-            seen.insert(p)
-            if p.contains("/") {
-                lines.append("IP-CIDR,\(p),no-resolve")
-            } else if p.contains("-") && p.filter({ $0 == "." }).count == 6 {
-                let segs = p.split(separator: "-", maxSplits: 1)
-                if segs.count == 2 {
-                    for c in ipRangeToCIDRs(String(segs[0]), String(segs[1])) {
-                        lines.append("IP-CIDR,\(c),no-resolve")
-                    }
-                }
-            } else if PublicDNS.isIPv4(p) {
-                lines.append("IP-CIDR,\(p)/32,no-resolve")
-            } else if p.contains(".") {
-                lines.append("DOMAIN-SUFFIX,\(p)")
-            }
-        }
-        return lines.joined(separator: "\n") + "\n"
-    }
-
-    // MARK: - helpers
-
-    static func rulePort(_ cfg: SDPConfig) -> UInt16 {
-        SDPConfig.splitHostPort(cfg.uiListen).1
-    }
-
-    private static func quoted(_ arr: [String]) -> String {
-        arr.map { "\"\($0)\"" }.joined(separator: ",")
-    }
-
-    private static func cidrToPac(_ s: String) -> (String, String)? {
-        let parts = s.split(separator: "/")
-        guard parts.count == 2, let bits = UInt32(parts[1]),
-              let base = ipv4ToUInt(String(parts[0])) else { return nil }
-        let mask: UInt32 = bits == 0 ? 0 : ~UInt32(0) << (32 - bits)
-        return (String(parts[0]), uintToIPv4(mask))
-    }
-
     static func ipRangeToCIDRs(_ start: String, _ end: String) -> [String] {
         guard let s = ipv4ToUInt(start), let e = ipv4ToUInt(end) else { return [] }
         var lo = min(s, e), hi = max(s, e)
