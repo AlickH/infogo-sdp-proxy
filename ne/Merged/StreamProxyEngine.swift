@@ -770,7 +770,9 @@ final class StreamProxyEngine: TunnelEngine {
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
         }
-        DiagLog("上游「\(h?.policy ?? "?")」→ \(target):\(port)")
+        // 日志要能直接答「这条连接走了哪个节点」：节点名在最前，
+        // 策略组解析后的最终成员就是这里打印的名字。
+        DiagLog("连接 \(target):\(port) → 节点「\(h?.policy ?? "?")」")
 
         // 目标只有 IP、分类器也没给出域名时，SDP 查不到 resid（它的资源表
         // 按域名配置）。这里先回 SOCKS 成功，读首段数据嗅探 SNI / HTTP Host，
