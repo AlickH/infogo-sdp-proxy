@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 用 Xcode 工程构建并打包 SDP.app（Release + Developer ID 签名）
+# 用 Xcode 工程构建并打包 Flame.app（Release + Developer ID 签名）
 #
 # 前置：
 #   - Xcode 26+、xcodegen
@@ -7,13 +7,13 @@
 #   - build/profiles/{app,ne}.provisionprofile，并已安装到
 #     ~/Library/MobileDevice/Provisioning Profiles/（否则 xcodebuild 找不到 profile）
 #
-# 产物：dist/SDP.app（含 1 个内嵌系统扩展 SDPNE，已签名，未公证）
+# 产物：dist/Flame.app（含 1 个内嵌系统扩展 SDPNE，已签名，未公证）
 #       公证请继续跑 scripts/notarize.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DD="${DERIVED_DATA:-build/DerivedData}"
-OUT="${OUT:-dist/SDP.app}"
+OUT="${OUT:-dist/Flame.app}"
 
 command -v xcodegen >/dev/null 2>&1 || { echo "缺少 xcodegen：brew install xcodegen" >&2; exit 1; }
 
@@ -28,7 +28,7 @@ xcodebuild build \
   -derivedDataPath "$DD" \
   | tail -5
 
-APP="$DD/Build/Products/Release/SDP.app"
+APP="$DD/Build/Products/Release/Flame.app"
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }
 
 echo "==> 打包到 $OUT"

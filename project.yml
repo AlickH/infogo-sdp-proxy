@@ -65,7 +65,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy
-        PRODUCT_NAME: SDP
+        PRODUCT_NAME: Flame
         INFOPLIST_FILE: assets/SDP-Info.plist
         CODE_SIGN_ENTITLEMENTS: macapp/SDP.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -40,7 +40,7 @@ xcodebuild build \
     2>&1 | tail -5
 
 echo "== 产物"
-ls -lh "$OUT/SDP.app/Contents/MacOS/SDP" \
-       "$OUT/SDP.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null || true
-echo "lite 构建完成（未签名）：$OUT/SDP.app"
-echo "mihomo strings: $(strings "$OUT/SDP.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null | grep -c 'metacubex/mihomo' || true)"
+ls -lh "$OUT/Flame.app/Contents/MacOS/Flame" \
+       "$OUT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null || true
+echo "lite 构建完成（未签名）：$OUT/Flame.app"
+echo "mihomo strings: $(strings "$OUT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null | grep -c 'metacubex/mihomo' || true)"

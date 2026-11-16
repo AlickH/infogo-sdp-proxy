@@ -45,27 +45,27 @@ PLIST
 xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" \
     -exportOptionsPlist "$WORK/ExportOptions.plist" \
     -allowProvisioningUpdates >/dev/null
-echo "mihomo strings in lite NE: $(strings "$EXPORT/SDP.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" | grep -c 'metacubex/mihomo' || true)"
+echo "mihomo strings in lite NE: $(strings "$EXPORT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" | grep -c 'metacubex/mihomo' || true)"
 
 if [ "${NOTARIZE:-1}" = "1" ]; then
     echo "== 3/4 公证（asc，需要团队协议已生效）"
-    ditto -c -k --keepParent "$EXPORT/SDP.app" "$EXPORT/SDP.zip"
+    ditto -c -k --keepParent "$EXPORT/Flame.app" "$EXPORT/SDP.zip"
     asc notarization submit --file "$EXPORT/SDP.zip" --wait
-    xcrun stapler staple "$EXPORT/SDP.app"
+    xcrun stapler staple "$EXPORT/Flame.app"
 else
     echo "== 3/4 跳过公证（NOTARIZE=0）"
 fi
 
 echo "== 4/4 安装（备份旧版）"
-codesign --verify --deep --strict "$EXPORT/SDP.app"
+codesign --verify --deep --strict "$EXPORT/Flame.app"
 if pgrep -x SDP >/dev/null; then
     osascript -e 'quit app "SDP"' || true
     sleep 1
 fi
-if [ -d /Applications/SDP.app ]; then
-    cp -R /Applications/SDP.app "/Applications/SDP.app.bak-$(date +%Y%m%d-%H%M%S)"
+if [ -d /Applications/Flame.app ]; then
+    cp -R /Applications/Flame.app "/Applications/Flame.app.bak-$(date +%Y%m%d-%H%M%S)"
 fi
-rm -rf /Applications/SDP.app
-ditto "$EXPORT/SDP.app" /Applications/SDP.app
-codesign -dv --verify /Applications/SDP.app 2>&1 | tail -2
-echo "已安装：/Applications/SDP.app"
+rm -rf /Applications/Flame.app
+ditto "$EXPORT/Flame.app" /Applications/Flame.app
+codesign -dv --verify /Applications/Flame.app 2>&1 | tail -2
+echo "已安装：/Applications/Flame.app"

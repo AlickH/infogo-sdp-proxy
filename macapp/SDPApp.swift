@@ -29,7 +29,7 @@ struct SDPApp: App {
         // 主窗口：带侧边栏的完整界面（Surge 那种形态）
         // 用 WindowGroup 而非 Window：WindowGroup 在 App 启动时会自动创建
         // 首个窗口；Window 需要显式 openWindow，而启动阶段拿不到那个环境值。
-        Window("SDP 代理", id: "main") {
+        Window("Flame", id: "main") {
             MainWindowView(model: model)
         }
         .windowToolbarStyle(.unified)

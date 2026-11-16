@@ -12,8 +12,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SRC="${SRC:-build/DerivedData/Build/Products/Release/SDP.app}"
-DST="${DST:-/Applications/SDP.app}"
+SRC="${SRC:-build/DerivedData/Build/Products/Release/Flame.app}"
+DST="${DST:-/Applications/Flame.app}"
 
 # 先编译再部署。这个脚本原先只拷贝已有产物，改了代码忘了 xcodebuild
 # 就会把旧二进制装上去——表现是「改动没生效」，而日志里完全看不出来，
@@ -28,8 +28,8 @@ fi
 
 [ -d "$SRC" ] || { echo "构建产物不存在: $SRC" >&2; exit 1; }
 
-echo "==> 停掉正在运行的 SDP"
-pkill -f "$DST/Contents/MacOS/SDP" 2>/dev/null || true
+echo "==> 停掉正在运行的 Flame"
+pkill -f "$DST/Contents/MacOS/Flame" 2>/dev/null || true
 sleep 1
 
 # 关键：注销其它位置的同 bundle ID 副本。

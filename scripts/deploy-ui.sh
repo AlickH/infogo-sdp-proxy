@@ -11,8 +11,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DERIVED="build/DerivedData"
-SRC="$DERIVED/Build/Products/Release/SDP.app"
-DST="/Applications/SDP.app"
+SRC="$DERIVED/Build/Products/Release/Flame.app"
+DST="/Applications/Flame.app"
 LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
@@ -24,7 +24,7 @@ fi
 [ -d "$SRC" ] || { echo "构建产物不存在：$SRC"; exit 1; }
 
 echo "==> 替换 App（只换 UI，不动扩展）"
-pkill -f "$DST/Contents/MacOS/SDP" 2>/dev/null || true
+pkill -f "$DST/Contents/MacOS/Flame" 2>/dev/null || true
 sleep 1
 rm -rf "$DST"
 cp -R "$SRC" "$DST"
@@ -39,6 +39,6 @@ open -a "$DST"
 sleep 3
 
 echo "==> 状态"
-pgrep -lf "$DST/Contents/MacOS/SDP" | head -1 || echo "(界面未运行)"
+pgrep -lf "$DST/Contents/MacOS/Flame" | head -1 || echo "(界面未运行)"
 echo "--- 通道（应保持原状，不由此脚本改变）---"
 scutil --nc list | grep -i "com.alick.sdp-proxy" || echo "(无配置)"

@@ -2,7 +2,7 @@
 # 重装同路径 App 后，LaunchServices 可能仍缓存旧图标（显示为通用占位图）。
 # 运行本脚本刷新图标缓存。
 set -e
-APP="${1:-$HOME/Applications/SDP.app}"
+APP="${1:-$HOME/Applications/Flame.app}"
 if [ ! -d "$APP" ]; then
   echo "找不到 $APP"
   exit 1

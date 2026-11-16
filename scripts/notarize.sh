@@ -1,8 +1,8 @@
 #!/bin/bash
-# dist/SDP.app → ZIP → Apple 公证（asc）→ staple → 校验
+# dist/Flame.app → ZIP → Apple 公证（asc）→ staple → 校验
 #
 # 前置：
-#   - 已用 scripts/build-xcode.sh 产出并签名 dist/SDP.app
+#   - 已用 scripts/build-xcode.sh 产出并签名 dist/Flame.app
 #   - 钥匙串里有 Developer ID Application 证书
 #   - asc 已登录（asc auth doctor）
 #
@@ -12,7 +12,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-APP="${APP:-dist/SDP.app}"
+APP="${APP:-dist/Flame.app}"
 ZIP="${ZIP:-${APP%.app}.zip}"
 
 echo "== 前置检查 =="
@@ -61,4 +61,4 @@ echo "== Gatekeeper 校验 =="
 spctl -a -vv -t install "$APP" 2>&1 || true
 
 echo "完成: ${APP}（已公证 + 已 staple）"
-echo "安装：rsync -a --delete $APP/ /Applications/SDP.app/（保留顶层 inode，避免 sysextd 认为 App 被替换）"
+echo "安装：rsync -a --delete $APP/ /Applications/Flame.app/（保留顶层 inode，避免 sysextd 认为 App 被替换）"
