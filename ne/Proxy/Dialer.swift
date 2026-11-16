@@ -52,6 +52,8 @@ final class DialerRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var dialers: [String: ProxyDialer] = [:]
+    /// 策略 → 节点服务器地址与类型，供测速直接握手用。
+    private var servers: [String: (host: String, port: UInt16, type: String)] = [:]
 
     /// 已注册的实现。新增协议在这里补一行。
     private static let implementations: [ProxyDialer.Type] = [
@@ -117,6 +119,10 @@ final class DialerRegistry: @unchecked Sendable {
         cfg["type"] = type.lowercased()
         guard impl.supports(config: cfg, maps: maps) else { return false }
         let d = impl.init(name: policy, config: cfg, maps: maps)
+        if let host = cfg["server"] ?? cfg["endpoint"] ?? cfg["host"], !host.isEmpty,
+           let port = UInt16(cfg["port"] ?? "") {
+            servers[policy] = (host, port, type.lowercased())
+        }
         lock.lock(); dialers[policy] = d; lock.unlock()
         return true
     }
@@ -144,6 +150,17 @@ final class DialerRegistry: @unchecked Sendable {
                timeout: TimeInterval = 5,
                completion: @escaping @Sendable (Double?) -> Void) -> Bool {
         guard let dialer = dialer(for: policy) else { return false }
+        // 延迟 = 节点服务器的一次 TCP 握手。
+        //
+        // 之前是「通过代理拨公网目标」，把「节点 → 目标」也算进去了：
+        // 美国节点连国内解析出的 IP 要跨太平洋，数值直接翻倍；订阅自带的
+        // test-host 又把目标指到苹果 CDN，测出来和实际体验完全对不上。
+        // QUIC 系（hy2/tuic）没有 TCP 端口，仍走代理拨号。
+        let udpOnly: Set<String> = ["hysteria2", "hy2", "tuic"]
+        if let s = servers[policy], !udpOnly.contains(s.type) {
+            return tcpProbe(host: s.host, port: s.port,
+                            timeout: timeout, completion: completion)
+        }
         let start = DispatchTime.now()
         let once = OnceFlag()
         let queue = DispatchQueue.global(qos: .utility)
@@ -153,8 +170,6 @@ final class DialerRegistry: @unchecked Sendable {
         dialer.connect(host: host, port: port, queue: queue) { result in
             switch result {
             case .success(let stream):
-                // 超时后才连上的流也必须关掉，否则 probe 每次超时都会
-                // 泄漏一条已经建好的连接（SSH 还会泄漏一条会话）。
                 stream.cancel()
                 guard once.fire() else { return }
                 let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
@@ -163,6 +178,51 @@ final class DialerRegistry: @unchecked Sendable {
                 guard once.fire() else { return }
                 completion(nil)
             }
+        }
+        return true
+    }
+
+    /// 一次非阻塞 TCP 握手，返回毫秒；失败返回 nil。
+    private func tcpProbe(host: String, port: UInt16, timeout: TimeInterval,
+                          completion: @escaping @Sendable (Double?) -> Void) -> Bool {
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+            // 域名形式：先同步解析（订阅里的 server 一般是 IP，很少走到这里）
+            let resolved = PublicDNS.resolveIPv4(host)
+            guard let ip = resolved, ip.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+                completion(nil); return true
+            }
+            return tcpProbeResolved(addr: addr, timeout: timeout, completion: completion)
+        }
+        return tcpProbeResolved(addr: addr, timeout: timeout, completion: completion)
+    }
+
+    private func tcpProbeResolved(addr: sockaddr_in, timeout: TimeInterval,
+                                  completion: @escaping @Sendable (Double?) -> Void) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { completion(nil); return true }
+        var addr = addr
+        let start = DispatchTime.now()
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc != 0 && errno != EINPROGRESS { close(fd); completion(nil); return true }
+        DispatchQueue.global(qos: .utility).async {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let n = poll(&pfd, 1, Int32(timeout * 1000))
+            defer { close(fd) }
+            guard n > 0, pfd.revents & Int16(POLLOUT) != 0 else { completion(nil); return }
+            var err: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len)
+            guard err == 0 else { completion(nil); return }
+            let ns = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+            completion(Double(ns) / 1_000_000)
         }
         return true
     }
