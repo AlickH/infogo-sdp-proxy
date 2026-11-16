@@ -50,12 +50,16 @@ struct SettingsPane: View {
             } header: {
                 Text("接管模式")
             } footer: {
-                Text("""
-                默认只用 TUN 接管全局流量。打开后，在 TUN 之外同时把系统代理指向本地 "\(MergedVPN.localProxyPort)" 端口：                认系统代理的 App 直接走代理，省掉「数据包重组再解析」的开销，                USER-AGENT 这类需要读取请求头的规则也才有作用。
-
-                不认系统代理的 App（命令行工具、UDP 流量等）仍由 TUN 兜底，                所以是叠加而不是替代。少数 App 可能拒绝在代理模式下工作。
-                """)
-                    .foregroundStyle(.secondary)
+                // 多行字符串里每行开头的缩进会被保留，正文中间也不能有
+                // 额外的连续空格——那会把一句话拆成左右两列。这里用单行
+                // 分段，靠 VStack 控制行距。
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("默认仅用 TUN 接管全局流量。开启后，同时把系统代理指向本机 \(String(MergedVPN.localProxyPort)) 端口，认代理的 App 直接走代理，省去数据包重组与解析的开销，USER-AGENT 等需要读取请求头的规则也才可用。")
+                    Text("不认代理的 App 与 UDP 流量仍由 TUN 接管，因此是叠加而非替代。少数 App 可能在代理模式下无法正常工作。")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
