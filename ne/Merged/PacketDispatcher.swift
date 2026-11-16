@@ -624,6 +624,9 @@ final class PacketDispatcher {
         //
         // 少了 MATCH 这一段，配了 `DOMAIN,x.com,SDP` 之外的域名会一律
         // 判成直连，即使 MATCH 写的是某个代理——文件和实际行为不一致。
+        // 这里只取判定结果，**不计数**：DNS 阶段还没有连接身份
+        // （五元组尚未产生），真正的命中在数据面按连接记一次。
+        // 两处都记会让同一条连接被算两次。
         let result = rules.outbound(for: ctx) ?? rules.finalOutbound
         Diag.log("dns", "判定 \(domain)：\(result?.displayName ?? "无命中")")
         switch result {
@@ -639,6 +642,7 @@ final class PacketDispatcher {
             // 直接收发，不经过我们）。
             return .pass
         case nil:
+            // 规则与引擎路由都没有覆盖：同样按直连处理。
             return .pass
         }
     }
@@ -653,6 +657,66 @@ final class PacketDispatcher {
         d.append(0)
         d.append(contentsOf: [0x00,0x01, 0x00,0x01])
         return d
+    }
+
+    /// 取这条连接识别到的协议（首次遇到时用首包 payload 判断并缓存）。
+    ///
+    /// 协议特征只在连接首个带数据的包里出现，所以按五元组缓存：后续包直接
+    /// 复用，同一条连接不会前面算 HTTPS、后面算 TCP。
+    private func protocolHint(packet: Data, dst: UInt32) -> String? {
+        guard let src = IPPrefix.source(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+
+        let key = RuleHitStore.ConnKey(
+            src: IPPrefix.string(src),
+            srcPort: srcPort,
+            dst: IPPrefix.string(dst),
+            dstPort: dstPort,
+            proto: proto
+        )
+
+        if let cached = ProtocolSniffer.shared.cached(key) {
+            return cached
+        }
+        return ProtocolSniffer.shared.identify(
+            key: key,
+            payload: IPPrefix.payload(of: packet) ?? Data(),
+            isTCP: proto == 6,
+            isSYN: IPPrefix.isSYNOnly(of: packet)
+        )
+    }
+
+    /// 按连接记一次规则命中。
+    ///
+    /// 五元组 = 源 IP + 源端口 + 目的 IP + 目的端口 + 协议。同一连接的后续
+    /// 包反复调用不会重复计数；连接结束（FIN/RST）后摘表，之后同源端口
+    /// 再出现就是新连接，会重新计一次。
+    ///
+    /// 源端口是关键：同一目标发起新请求时系统会分配新的源端口，因此
+    /// 「同一链接发起新请求」自然表现为新的一条记录。
+    private func noteRuleConnection(packet: Data, dst: UInt32, rule: String) {
+        guard let src = IPPrefix.source(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return }
+
+        let key = RuleHitStore.ConnKey(
+            src: IPPrefix.string(src),
+            srcPort: srcPort,
+            dst: IPPrefix.string(dst),
+            dstPort: dstPort,
+            proto: proto
+        )
+
+        RuleHitStore.shared.noteConnection(key, rule: rule)
+
+        // TCP 的 FIN/RST 表示连接结束：立刻摘表，让下一次同端口复用
+        // 能算作新连接。
+        if IPPrefix.isConnectionEnd(of: packet) {
+            RuleHitStore.shared.closeConnection(key)
+        }
     }
 
     /// 若这个包是发往我们 DNS 地址的查询，就地处理并返回 true。
@@ -774,6 +838,20 @@ final class PacketDispatcher {
             }
             return
         }
+        // 规则命中计数：查询与重置。放在引擎前缀分发之前——它不属于任何
+        // 引擎，是全局统计。
+        if let text = String(data: data, encoding: .utf8) {
+            if text == "rule-hits" {
+                completion(RuleHitStore.shared.json().data(using: .utf8))
+                return
+            }
+            if text == "rule-hits-reset" {
+                RuleHitStore.shared.reset()
+                Diag.log("rule", "规则匹配计数已重置")
+                completion("{}".data(using: .utf8))
+                return
+            }
+        }
         // 命令前缀是「引擎名:」。节点名大小写在配置里可被用户改（Tailscale /
         // tailscale），这里按不区分大小写匹配，否则命令会被静默丢弃——
         // 表现就是点了「登录授权」扩展完全没反应。
@@ -847,7 +925,21 @@ final class PacketDispatcher {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
                     let outbound6: Outbound?
-                    if let engine = table6?.match(dst6)?.engine {
+                    // IPv6 也走用户规则：IP-CIDR6 / PROTOCOL 这类与地址族
+                    // 无关的规则必须能命中，否则它们等于永远不生效。
+                    //
+                    // 域名类规则在这里不可能命中——IPv6 没有假 IP 反查，
+                    // ctx.domain 始终为 nil。
+                    let ctx6 = MatchContext(
+                        destination: 0,
+                        destination6: dst6,
+                        port: IPv6Prefix.destinationPort(of: packet),
+                        domain: nil,
+                        ipProtocol: IPv6Prefix.ipProtocol(of: packet)
+                    )
+                    if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
+                        outbound6 = engine.outbound(for: matched)
+                    } else if let engine = table6?.match(dst6)?.engine {
                         outbound6 = .tunnel(engine)
                     } else if let final = rules?.finalOutbound {
                         outbound6 = final
@@ -916,16 +1008,28 @@ final class PacketDispatcher {
                 let ctx = MatchContext(
                     destination: dst,
                     port: IPPrefix.destinationPort(of: packet),
-                    domain: hit?.domain
+                    domain: hit?.domain,
+                    ipProtocol: IPPrefix.ipProtocol(of: packet),
+                    sniffedProtocol: self.protocolHint(packet: packet, dst: dst)
                 )
                 // 只有一张表：用户规则 + 引擎自带路由 + FINAL 都在里面，
                 // 按顺序排列、首条命中。规则引擎为空时退回引擎路由表。
                 //
                 // 这样就不存在「两套系统谁先命中」的隐性顺序问题了。
-                if let rule = rules?.outbound(for: ctx) {
-                    outbound = rule
-                } else if let final = rules?.finalOutbound {
+                //
+                // 命中计数按**连接**记：同一五元组的后续包不再计数。
+                // 计数键必需源端口——同一目标发起新请求会换源端口，
+                // 靠它把「一条连接的后续包」和「新的一次请求」区分开。
+                let matched = rules?.matchedRule(for: ctx)
+                if let matched, let engine = rules {
+                    outbound = engine.outbound(for: matched)
+                    self.noteRuleConnection(packet: packet, dst: dst,
+                                            rule: matched.source)
+                } else if let finalSource = rules?.finalRuleSource,
+                          let final = rules?.finalOutbound {
                     outbound = final
+                    self.noteRuleConnection(packet: packet, dst: dst,
+                                            rule: finalSource)
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
                 } else if let d = defaultOut {

@@ -7,10 +7,113 @@ import Foundation
 /// 不该拿 IP 去猜域名。
 struct MatchContext {
     let destination: UInt32
+    /// 目的 IPv6 地址（网络序 16 字节）。只有 IPv6 流量才有。
+    var destination6: [UInt8]? = nil
     /// 目的端口，解析不到时为 nil
     let port: UInt16?
     /// 反查得到的域名，小写、无尾点
     let domain: String?
+    /// 传输层协议号（6 = TCP，17 = UDP），解析不到时为 nil
+    var ipProtocol: UInt8? = nil
+    /// 连接级协议识别结果（HTTP / HTTPS / QUIC / STUN / TCP / UDP / DNS）。
+    /// 由 `ProtocolSniffer` 看首包 payload 得出并在连接表里缓存；
+    /// 拿不到时退回按传输层判断。
+    var sniffedProtocol: String? = nil
+
+    /// 供 PROTOCOL 规则使用的协议名。
+    var protocolName: String? {
+        if let sniffedProtocol { return sniffedProtocol }
+        guard let ipProtocol else { return nil }
+        switch ipProtocol {
+        case 6: return "TCP"
+        case 17: return port == 53 ? "DNS" : "UDP"
+        default: return nil
+        }
+    }
+}
+
+/// 端口条件。支持 Surge 的三种写法：精确值、区间 `100-200`、比较符 `>=50000`。
+struct PortCondition: Equatable {
+    enum Op: Equatable {
+        case equal
+        case greater, greaterOrEqual
+        case less, lessOrEqual
+    }
+    let op: Op
+    let port: UInt16
+    /// 区间上限（仅 `100-200` 形式有值）
+    var upper: UInt16? = nil
+
+    /// 解析一个端口条件表达式。无法解析返回 nil。
+    static func parse(_ raw: String) -> PortCondition? {
+        let v = raw.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return nil }
+
+        for (prefix, op) in [(">=", Op.greaterOrEqual), ("<=", .lessOrEqual),
+                             (">", .greater), ("<", .less)] where v.hasPrefix(prefix) {
+            guard let n = UInt16(v.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces))
+            else { return nil }
+            return PortCondition(op: op, port: n)
+        }
+
+        if v.contains("-") {
+            let parts = v.split(separator: "-", maxSplits: 1)
+            guard parts.count == 2,
+                  let lo = UInt16(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let hi = UInt16(parts[1].trimmingCharacters(in: .whitespaces)),
+                  lo <= hi else { return nil }
+            return PortCondition(op: .equal, port: lo, upper: hi)
+        }
+
+        guard let n = UInt16(v) else { return nil }
+        return PortCondition(op: .equal, port: n)
+    }
+
+    func matches(_ p: UInt16?) -> Bool {
+        guard let p else { return false }
+        if let upper { return p >= port && p <= upper }
+        switch op {
+        case .equal: return p == port
+        case .greater: return p > port
+        case .greaterOrEqual: return p >= port
+        case .less: return p < port
+        case .lessOrEqual: return p <= port
+        }
+    }
+}
+
+/// 把 Surge 的通配符模式编译成正则。
+///
+/// 语义（与 Surge 一致）：
+/// - `*` 任意数量字符，**可以跨点**（`*.example.com` 能命中 `a.b.example.com`）
+/// - `?` 恰好一个字符
+/// - `[...]` 字符类，原样透传
+/// - 其余字符按字面匹配（必须转义）
+///
+/// 整个主机名必须符合模式，所以两端锚定。编译失败返回 nil——宁可这条
+/// 规则不生效并记日志，也不要静默按别的规则走。
+enum WildcardPattern {
+    static func compile(_ pattern: String) -> NSRegularExpression? {
+        var out = "^"
+        var inClass = false
+        for ch in pattern.lowercased() {
+            if inClass {
+                out.append(ch)
+                if ch == "]" { inClass = false }
+                continue
+            }
+            switch ch {
+            case "*": out += ".*"
+            case "?": out += "."
+            case "[": inClass = true; out.append(ch)
+            default:
+                out += NSRegularExpression.escapedPattern(for: String(ch))
+            }
+        }
+        if inClass { out += "]" }   // 未闭合的字符类当普通内容收尾
+        out += "$"
+        return try? NSRegularExpression(pattern: out, options: [.caseInsensitive])
+    }
 }
 
 /// 一条分流规则。
@@ -36,8 +139,14 @@ struct RoutingRule {
         case domainKeyword(String)
         /// IP 属于该国家（如 "CN"）
         case geoip(String)
-        /// 按端口匹配（TCP/UDP 目的端口）
-        case port(UInt16)
+        /// 按端口匹配（TCP/UDP 目的端口），带比较运算符
+        case port(PortCondition)
+        /// 目的 IPv6 落在该网段
+        case ipCIDR6(IPv6Prefix)
+        /// 域名匹配通配符模式（构建时预编译成正则）
+        case domainWildcard(NSRegularExpression, pattern: String)
+        /// 连接协议（TCP / UDP / DNS）
+        case `protocol`(String)
         /// 兜底：永远命中（只能出现在最后）
         case final
     }
@@ -82,8 +191,29 @@ struct RoutingRule {
             // 拿它查国家没有意义——那会一律落到「不属于任何国家」，
             // 让 GEOIP 规则静默失效。这里直接用目的地址判断。
             return GeoIPStore.shared.contains(code, ip: ctx.destination)
-        case .port(let p):
-            return ctx.port == p
+        case .port(let cond):
+            return cond.matches(ctx.port)
+        case .ipCIDR6(let prefix):
+            guard let v6 = ctx.destination6 else { return false }
+            return prefix.contains(v6)
+        case .domainWildcard(let regex, _):
+            guard let host = ctx.domain else { return false }
+            let range = NSRange(host.startIndex..<host.endIndex, in: host)
+            return regex.firstMatch(in: host, options: [], range: range) != nil
+        case .protocol(let name):
+            guard let actual = ctx.protocolName?.uppercased() else { return false }
+            let want = name.uppercased()
+            // 与 Surge 一致的总括语义：TCP 覆盖所有跑在 TCP 上的协议，
+            // UDP 覆盖 QUIC / STUN 等 UDP 承载的协议。没有这层，用户写
+            // 一条 `PROTOCOL,TCP` 反而漏掉最该抓的 HTTPS。
+            switch want {
+            case "TCP":
+                return ["TCP", "HTTP", "HTTPS", "DNS"].contains(actual)
+            case "UDP":
+                return ["UDP", "QUIC", "STUN", "DNS"].contains(actual)
+            default:
+                return actual == want
+            }
         case .final:
             return true
         }
@@ -120,17 +250,12 @@ final class RuleEngine {
     private var resolveCache: [String: (Outbound, Date)] = [:]
     private static let resolveCacheTTL: TimeInterval = 3
 
-    /// 命中次数统计（诊断用，仅记录前若干条规则）
-    private let hitLock = NSLock()
-    private var hits: [Int] = []
-
     init(rules: [RoutingRule], defaultOutbound: Outbound?,
          resolvePolicy: @escaping (String) -> Outbound? = { _ in nil }) {
         self.rules = rules.filter { if case .final = $0.match { return false } else { return true } }
         self.finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
         self.defaultOutbound = defaultOutbound
         self.resolvePolicy = resolvePolicy
-        self.hits = Array(repeating: 0, count: rules.count)
     }
 
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
@@ -154,19 +279,35 @@ final class RuleEngine {
         return out
     }
 
-    /// 按规则顺序匹配出站。没有命中任何规则时返回默认出站。
-    /// 只匹配**用户规则**。FINAL 不在这里返回——它要等引擎路由也
-    /// 未命中时才生效，由调用方通过 `finalOutbound` 取。
-    func outbound(for ctx: MatchContext) -> Outbound? {
-        for (i, rule) in rules.enumerated() where rule.matches(ctx) {
-            noteHit(i)
-            return resolved(rule)
-        }
-        return defaultOutbound
+    /// 按规则顺序匹配出的**规则**，不做计数。
+    ///
+    /// 计数必须按连接而不是按包，而「哪条连接」只有调用方知道（要用
+    /// 五元组），所以这里只负责匹配，命中记在哪条规则由调用方拿去
+    /// `RuleHitStore` 记账。
+    func matchedRule(for ctx: MatchContext) -> RoutingRule? {
+        rules.first { $0.matches(ctx) }
     }
 
-    /// FINAL 规则配置的出站（可能为 nil，表示用户没配）
-    var finalOutbound: Outbound? { finalRule.map { resolved($0) } }
+    /// 兼容旧调用：只要出站，不要命中信息。
+    func outbound(for ctx: MatchContext) -> Outbound? {
+        guard let rule = matchedRule(for: ctx) else { return defaultOutbound }
+        return resolved(rule)
+    }
+
+    /// FINAL 规则本体（可能为 nil，表示用户没配）。
+    var finalRuleSource: String? { finalRule?.source }
+
+    /// FINAL 的出站。计数由调用方按连接记账。
+    var finalOutbound: Outbound? {
+        guard let finalRule else { return nil }
+        return resolved(finalRule)
+    }
+
+    /// 某条命中规则对应的出站（含策略组重解析）。
+    /// 供调用方「先拿到是哪条规则命中、再取出站」时用。
+    func outbound(for rule: RoutingRule) -> Outbound {
+        resolved(rule)
+    }
 
     var hasFinal: Bool { finalRule != nil }
 
@@ -177,22 +318,6 @@ final class RuleEngine {
         for r in rules { parts.append("\(r.source)=>\(r.outbound.displayName)") }
         if let f = finalRule { parts.append("FINAL=>\(f.outbound.displayName)") }
         return parts.joined(separator: "|")
-    }
-
-    /// 统计用：只在采样时加锁，避免热路径上付出同步代价。
-    private var hitCounter = 0
-    private func noteHit(_ index: Int) {
-        hitCounter &+= 1
-        guard hitCounter % 256 == 0 || hitCounter <= 16 else { return }
-        hitLock.lock(); defer { hitLock.unlock() }
-        if index < hits.count { hits[index] += 1 }
-    }
-
-    func dump() -> String {
-        hitLock.lock(); defer { hitLock.unlock() }
-        return rules.enumerated().map { i, r in
-            "\(i):\(r.source)->\(r.outbound.displayName)(\(hits[i]))"
-        }.joined(separator: " ")
     }
 
     // MARK: - 从配置档案构建
@@ -287,6 +412,16 @@ final class RuleEngine {
         return RuleEngine(rules: all, defaultOutbound: nil)
     }
 
+    /// PROTOCOL 支持的取值。
+    ///
+    /// 不含 DOH / DOH3 / DOQ / DOT：它们与普通 HTTPS/QUIC 在流量层没有
+    /// 区别，只能靠 SNI 猜，误判会让规则时灵时不灵。</br>
+    /// 不含 MTProto：Surge 指的是它自建 MTProto 代理服务器接收的连接，
+    /// 我们不是代理服务器，无从判断。
+    static let supportedProtocols: [String] = [
+        "TCP", "UDP", "HTTP", "HTTPS", "QUIC", "STUN", "DNS",
+    ]
+
     /// 把一条解析好的规则转成 RoutingRule。
     /// 单条解析与规则集展开共用，避免两处逻辑分叉。
     private static func makeRule(_ r: ProfileRule, outbound: Outbound,
@@ -308,12 +443,34 @@ final class RuleEngine {
             guard let prefix = IPPrefix(cidr: r.value) else { return nil }
             return RoutingRule(match: .ipCIDR(prefix), outbound: outbound, source: source, policy: policy)
         case .port:
-            guard let port = UInt16(r.value), port > 0 else { return nil }
-            return RoutingRule(match: .port(port), outbound: outbound, source: source, policy: policy)
+            guard let cond = PortCondition.parse(r.value) else { return nil }
+            return RoutingRule(match: .port(cond), outbound: outbound, source: source, policy: policy)
         case .geoip:
             let code = r.value.uppercased()
             guard !code.isEmpty else { return nil }
             return RoutingRule(match: .geoip(code), outbound: outbound, source: source, policy: policy)
+        case .domainWildcard:
+            let pattern = r.value.lowercased()
+            guard !pattern.isEmpty,
+                  let regex = WildcardPattern.compile(pattern) else {
+                Diag.log("rule", "通配符模式无效：\(r.value)")
+                return nil
+            }
+            return RoutingRule(match: .domainWildcard(regex, pattern: pattern),
+                               outbound: outbound, source: source, policy: policy)
+        case .ipCIDR6:
+            guard let prefix = IPv6Prefix(cidr: r.value) else { return nil }
+            return RoutingRule(match: .ipCIDR6(prefix), outbound: outbound, source: source, policy: policy)
+        case .protocol:
+            let name = r.value.uppercased()
+            // 应用层协议（HTTP/HTTPS/MTProto 等）需要解析流量才能判断，
+            // 我们在裸包层做不到。构建时就明确拒绝，而不是让它永远不命中。
+            guard Self.supportedProtocols.contains(name) else {
+                Diag.log("rule", "PROTOCOL 不支持 \(r.value)（支持："
+                         + Self.supportedProtocols.joined(separator: "/") + "）")
+                return nil
+            }
+            return RoutingRule(match: .protocol(name), outbound: outbound, source: source, policy: policy)
         case .ruleSet, .match:
             return nil
         }
@@ -389,11 +546,11 @@ final class RuleEngine {
                                          outbound: outbound,
                                          source: "DOMAIN-SUFFIX,\(value)"))
             case "port":
-                guard let port = UInt16(value), port > 0 else {
+                guard let cond = PortCondition.parse(value) else {
                     Diag.log("rule", "忽略规则(非法端口): \(value)")
                     continue
                 }
-                rules.append(RoutingRule(match: .port(port),
+                rules.append(RoutingRule(match: .port(cond),
                                          outbound: outbound,
                                          source: "PORT,\(value)"))
             case "final":

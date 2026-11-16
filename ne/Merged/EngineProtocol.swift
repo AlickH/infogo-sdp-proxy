@@ -91,6 +91,71 @@ struct IPPrefix {
             raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
         }
     }
+
+    /// 取源端口（TCP 或 UDP）。偏移同样按 IHL 算。
+    ///
+    /// 用于给连接建五元组键：同一目标发起新请求时系统会换一个源端口，
+    /// 靠它区分「同一条连接的后续包」和「新的一次请求」。
+    static func sourcePort(of packet: Data) -> UInt16? {
+        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
+        let proto = packet[9]
+        guard proto == 6 || proto == 17 else { return nil }
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard ihl >= 20, packet.count >= ihl + 2 else { return nil }
+        return (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
+    }
+
+    /// 传输层协议号（6 = TCP，17 = UDP）。
+    static func ipProtocol(of packet: Data) -> UInt8? {
+        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
+        return packet[9]
+    }
+
+    /// 取传输层 payload（TCP/UDP 数据部分）。
+    ///
+    /// TCP 首部长度可变（data offset 在高 4 位），UDP 固定 8 字节；
+    /// 用错偏移会读到首部字段，协议识别就会误判。
+    static func payload(of packet: Data) -> Data? {
+        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
+        let proto = packet[9]
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard ihl >= 20, packet.count > ihl else { return nil }
+        switch proto {
+        case 17:   // UDP：8 字节首部
+            let start = ihl + 8
+            guard packet.count > start else { return nil }
+            return packet[start...]
+        case 6:    // TCP：首部长度在 data offset
+            guard packet.count > ihl + 12 else { return nil }
+            let dataOffset = Int(packet[ihl + 12] >> 4) * 4
+            guard dataOffset >= 20 else { return nil }
+            let start = ihl + dataOffset
+            guard packet.count > start else { return nil }
+            return packet[start...]
+        default:
+            return nil
+        }
+    }
+
+    /// TCP 是否只带 SYN（不带 payload 的建连包）。
+    static func isSYNOnly(of packet: Data) -> Bool {
+        guard packet.count >= 20, (packet[0] >> 4) == 4, packet[9] == 6 else { return false }
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard ihl >= 20, packet.count >= ihl + 14 else { return false }
+        let flags = packet[ihl + 13]
+        let syn = flags & 0x02 != 0
+        let ack = flags & 0x10 != 0
+        return syn && !ack
+    }
+
+    /// TCP 标志位是否带 FIN 或 RST——连接结束的信号。
+    static func isConnectionEnd(of packet: Data) -> Bool {
+        guard packet.count >= 20, (packet[0] >> 4) == 4, packet[9] == 6 else { return false }
+        let ihl = Int(packet[0] & 0x0F) * 4
+        guard ihl >= 20, packet.count >= ihl + 14 else { return false }
+        let flags = packet[ihl + 13]
+        return flags & 0x01 != 0 || flags & 0x04 != 0   // FIN = 0x01, RST = 0x04
+    }
 }
 
 /// 一条可被分类器驱动的隧道引擎。
@@ -441,6 +506,12 @@ struct IPv6Prefix: Equatable {
     static func source(of packet: Data) -> [UInt8]? {
         guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }
         return Array(packet[8..<24])
+    }
+
+    /// 下一个头（传输层协议号）。与 `IPPrefix.ipProtocol` 同一语义。
+    static func ipProtocol(of packet: Data) -> UInt8? {
+        guard packet.count >= 40, (packet[0] >> 4) == 6 else { return nil }
+        return packet[6]
     }
 }
 

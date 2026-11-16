@@ -763,10 +763,18 @@ struct ProfileRule: Equatable {
         case domain = "DOMAIN"
         case domainSuffix = "DOMAIN-SUFFIX"
         case domainKeyword = "DOMAIN-KEYWORD"
+        /// 通配符：`*` 任意多字符（可跨点）、`?` 单字符、`[...]` 字符类。
+        /// 与 DOMAIN-KEYWORD 的区别：关键词是「包含即命中」，通配符要求
+        /// **整个主机名**符合模式，能限定位置。
+        case domainWildcard = "DOMAIN-WILDCARD"
         case ipCIDR = "IP-CIDR"
+        case ipCIDR6 = "IP-CIDR6"
+        /// 传为 `DEST-PORT` 的别名，解析时归一化。
         case port = "PORT"
         /// IP 所属国家，如 GEOIP,CN,DIRECT
         case geoip = "GEOIP"
+        /// 连接协议：TCP / UDP / DNS（应用层协议需要解密，不支持）
+        case `protocol` = "PROTOCOL"
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。
         case ruleSet = "RULE-SET"
@@ -790,7 +798,8 @@ struct ProfileRule: Equatable {
         guard let first = parts.first else { return nil }
         // DST-PORT 与 PORT 同义，两种写法都出现在真实配置里，统一成 PORT。
         // 归一化放在解析入口，避免在匹配侧为了等价类型多写一套分支。
-        let rawKind = first.uppercased() == "DST-PORT" ? "PORT" : first.uppercased()
+        let upper = first.uppercased()
+        let rawKind = (upper == "DST-PORT" || upper == "PORT") ? "PORT" : upper
         guard let kind = Kind(rawValue: rawKind) else { return nil }
 
         if kind == .match {
