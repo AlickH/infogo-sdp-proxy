@@ -115,6 +115,10 @@ struct IPPrefix {
     ///
     /// TCP 首部长度可变（data offset 在高 4 位），UDP 固定 8 字节；
     /// 用错偏移会读到首部字段，协议识别就会误判。
+    ///
+    /// **返回零基 Data**，不能直接返回 `packet[start...]`：切片保留原集合
+    /// 的索引区间，调用方按 `payload[0]`、`payload[4]` 取字节时取的是原包
+    /// 对应偏移，越界就崩。协议识别按固定偏移读特征，必须拿零基数据。
     static func payload(of packet: Data) -> Data? {
         guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
         let proto = packet[9]
@@ -124,14 +128,14 @@ struct IPPrefix {
         case 17:   // UDP：8 字节首部
             let start = ihl + 8
             guard packet.count > start else { return nil }
-            return packet[start...]
+            return Data(packet[start...])
         case 6:    // TCP：首部长度在 data offset
             guard packet.count > ihl + 12 else { return nil }
             let dataOffset = Int(packet[ihl + 12] >> 4) * 4
             guard dataOffset >= 20 else { return nil }
             let start = ihl + dataOffset
             guard packet.count > start else { return nil }
-            return packet[start...]
+            return Data(packet[start...])
         default:
             return nil
         }

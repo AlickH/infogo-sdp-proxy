@@ -138,6 +138,8 @@ struct PolicyGroupSheet: View {
     @State private var forced: String = ""
     /// 成员协议类型：建一次表给整张网格用，不能每张卡自己遍历全量节点。
     @State private var types: [String: String] = [:]
+    /// 供 ProxyCardGrid 计算列数用的可用宽度。
+    @State private var contentWidth: CGFloat = 0
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
 
@@ -263,37 +265,43 @@ struct PolicyGroupSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // 不要在这里套 GeometryReader：它会撑满可用空间且不按内容定高，
+            // ScrollView 因此拿不到内容总高度，表现就是「滚不动」。
+            // 宽度改用 onGeometryChange 读取，布局仍由 VStack 正常撑开。
             ScrollView {
-                GeometryReader { proxy in
-                    let contentWidth = max(0, proxy.size.width - 32)
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(subtitle)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
 
-                        ProxyCardGrid(
-                            availableWidth: contentWidth,
-                            minimumCardWidth: 220,
-                            itemCount: group.proxies.count,
-                            contentHorizontalPadding: 0
-                        ) {
-                            ForEach(Array(group.proxies.enumerated()), id: \.element) { _, member in
-                                memberCard(member)
-                            }
+                    ProxyCardGrid(
+                        availableWidth: max(0, contentWidth - 32),
+                        minimumCardWidth: 220,
+                        itemCount: group.proxies.count,
+                        contentHorizontalPadding: 0
+                    ) {
+                        ForEach(Array(group.proxies.enumerated()), id: \.element) { _, member in
+                            memberCard(member)
                         }
-                        .padding(.vertical, -16)
-
-                        Text(isSelect
-                             ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
-                             : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
                     }
-                    .padding(.vertical, 16)
-                    .padding(.horizontal, 16)
+                    .padding(.vertical, -16)
+
+                    Text(isSelect
+                         ? "点一个成员把它设为该组当前出口；右键可强制或取消强制。"
+                         : "\(group.type) 组默认自动选择出口；右键可强制指定某个节点。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 }
-                .scrollClipDisabled()
+                .padding(.vertical, 16)
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                contentWidth = width
+            }
+            .scrollClipDisabled()
         }
         .sheetChrome(confirmTitle: probing ? "测速中…" : "测速",
                      onCancel: onClose,

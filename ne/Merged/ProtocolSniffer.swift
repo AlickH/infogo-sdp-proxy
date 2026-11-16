@@ -70,6 +70,11 @@ final class ProtocolSniffer: @unchecked Sendable {
 
     /// 协议识别本体。只看 payload 前缀，不做深解析。
     static func sniff(payload: Data, isTCP: Bool, port: UInt16) -> String? {
+        // 统一先归一到零基：外部若传切片，按固定偏移读会读到原包偏移。
+        // ProtocolSniffer 的自测都传零基 Data，但真实调用链上宁可多一次
+        // 拷贝也不能崩——扩展一崩整条隧道就断。
+        let payload = payload.startIndex == 0 ? payload : Data(payload)
+
         if isTCP {
             // TLS：握手记录，0x16 = handshake，随后两字节是版本 0x03 0x0x。
             // HTTPS 就是跑在 TLS 上的 HTTP，流量层只能识别到 TLS。
