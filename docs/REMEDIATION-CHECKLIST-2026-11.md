@@ -92,7 +92,7 @@ lsof -nP -iTCP:11096
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **主体完成** | CRLF、重复键、MMDB、块式 reality-opts 已实测；启动 getaddrinfo 已后台化+1.5s 上限+进程缓存（首轮仍可能等待） |
-| P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
+| P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
 | P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
 | P1-12 | **已完成** | 分片校验和、UDP 空闲 60s、读头 watchdog、Diag 批量写盘均已实现并冒烟 |
@@ -396,10 +396,10 @@ lsof -nP -iTCP:11096
   - [x] `exceptionList` 只放域名：`localhost`、`*.local`、按需的 `*.ts.net` 等；不要再塞 CIDR。
   - [ ] 在“当前语义”下，IP 段排除走 `buildSettings` 的 `excludedRoutes`（现有 `extraExcludes`/`skipProxy`/`directRoutes` 合并逻辑），并补齐 iOS Surge 那组默认段（0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.0.0/24、192.0.2/24、192.168/16、224/4、::1、fc00::/7、fe80::/10），但**这些是 TUN 排除，不是代理例外**。
   - [ ] 如果改成 Surge 语义，`skipProxy` 不得自动并入 `excludedRoutes`；它只影响系统代理入口，TUN 是否接管由 `tunExcludedRoutes` 单独决定。
-  - [ ] `100.64.0.0/10` 不是 Tailscale 独占（CGNAT），不能硬编码成“Tailscale 直连”；应按引擎实际 `routes` 和当前出口决定。
+  - [x] `100.64.0.0/10` 不是 Tailscale 独占（CGNAT），不能硬编码成“Tailscale 直连”；应按引擎实际 `routes` 和当前出口决定。
   - [x] `198.18.0.0/15` 可以绕过 HTTP 代理，但**不能绕过 TUN**——fake-IP 的解释工作必须在 TUN/数据面完成，否则域名规则和回程都无法工作。
-  - [ ] `*.ts.net` 是否直连取决于解析、路由归属和当前出口能力；优先用 Tailscale 引擎的 routes/MagicDNS，不要一条 blanket DIRECT 规则。
-  - [ ] `proxyTakeover` 至少拆成“仅 TUN / TUN+代理 / 仅代理”三态，或开启时明确警告“部分 App 检测到代理会拒绝工作”。
+  - [x] `*.ts.net` 是否直连取决于解析、路由归属和当前出口能力；优先用 Tailscale 引擎的 routes/MagicDNS，不要一条 blanket DIRECT 规则。
+  - [x] `proxyTakeover` 至少拆成“仅 TUN / TUN+代理 / 仅代理”三态，或开启时明确警告“部分 App 检测到代理会拒绝工作”。
 - [ ] **验收**：
   - [ ] 对同一目标分别走 TUN、HTTP CONNECT、HTTP absolute-form，确认规则命中、策略、出口一致（不是只看有没有 502）。
   - [ ] 代理接管开启时，IP 段目标按 TUN 排除生效；域名目标按 exceptionList 生效；二者不互相冒充。
