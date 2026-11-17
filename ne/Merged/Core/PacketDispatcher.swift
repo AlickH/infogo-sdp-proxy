@@ -607,12 +607,35 @@ final class PacketDispatcher {
         return false
     }
 
+    /// 不分配 fake-IP 的默认域名：NTP/STUN/门户探测/本地域。
+    /// 它们返回真实 IP，应用按真实地址直连；不依赖隧道是否已建立。
+    private static func isDefaultFakeIPBypass(_ domain: String) -> Bool {
+        let host = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".lan")
+            || host.hasSuffix(".home.arpa") || host.hasSuffix(".in-addr.arpa")
+            || host.hasSuffix(".ip6.arpa") { return true }
+        if host == "time.apple.com" || host == "time-ios.apple.com"
+            || host == "time.mac.apple.com" || host == "time.nist.gov"
+            || host == "time.cloudflare.com" || host.hasSuffix(".ntp.org") { return true }
+        if host.hasPrefix("stun.") || host.contains(".stun.") { return true }
+        if host == "captive.apple.com" || host == "connectivitycheck.gstatic.com"
+            || host == "www.msftconnecttest.com" || host == "detectportal.firefox.com"
+            || host == "connectivitycheck.android.com" { return true }
+        return false
+    }
+
     /// 规则判定：这个域名该不该走隧道。
     ///
     /// 用假 IP 段里一个「代表地址」当目的地址交给规则引擎——域名规则
     /// 只看 domain 字段，IP 规则不会命中 198.18.x.x（没有用户会这么配），
     /// 因此结果等价于「按域名判定」。
     private func decideDNS(domain: String, port: UInt16?) -> DnsProxy.Decision {
+        // 这些域名必须拿真实 IP：它们在「隧道还没通」时就要工作，
+        // 或者根本不该被用户态代理伪造（NTP/STUN/门户探测）。
+        if Self.isDefaultFakeIPBypass(domain) {
+            Diag.log("dns", "判定 \(domain)：默认 fake-IP 过滤 → 直连")
+            return .pass
+        }
         guard let rules = lock.withLock({ ruleEngine }) else {
             Diag.log("dns", "判定 \(domain)：无规则引擎 → 直连")
             return .pass
