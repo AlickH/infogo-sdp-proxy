@@ -1020,14 +1020,20 @@ final class PacketDispatcher {
                 // 命中计数按**连接**记：同一五元组的后续包不再计数。
                 // 计数键必需源端口——同一目标发起新请求会换源端口，
                 // 靠它把「一条连接的后续包」和「新的一次请求」区分开。
+                // 命中的规则原文：要随包下发到引擎，让连接日志能说明
+                // 「为什么走了这个节点」。只在有匹配时才有值。
+                var matchedRuleSource: String?
+
                 let matched = rules?.matchedRule(for: ctx)
                 if let matched, let engine = rules {
                     outbound = engine.outbound(for: matched)
+                    matchedRuleSource = matched.source
                     self.noteRuleConnection(packet: packet, dst: dst,
                                             rule: matched.source)
                 } else if let finalSource = rules?.finalRuleSource,
                           let final = rules?.finalOutbound {
                     outbound = final
+                    matchedRuleSource = finalSource
                     self.noteRuleConnection(packet: packet, dst: dst,
                                             rule: finalSource)
                 } else if let engine = table?.match(dst)?.engine {
@@ -1117,12 +1123,15 @@ final class PacketDispatcher {
                             setKernelSource(engine.name, kernelSrc)
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
-                            engine.deliver(fixed, domain: hit?.domain, policy: policyName)
+                            engine.deliver(fixed, domain: hit?.domain, policy: policyName,
+                                           rule: matchedRuleSource)
                         } else {
-                            engine.deliver(outgoing, domain: hit?.domain, policy: policyName)
+                            engine.deliver(outgoing, domain: hit?.domain, policy: policyName,
+                                           rule: matchedRuleSource)
                         }
                     } else {
-                        engine.deliver(outgoing, domain: hit?.domain, policy: policyName)
+                        engine.deliver(outgoing, domain: hit?.domain, policy: policyName,
+                                       rule: matchedRuleSource)
                     }
                 }
             }

@@ -71,23 +71,38 @@ final class StreamProxyEngine: TunnelEngine {
     private struct Hint {
         let domain: String?
         let policy: String?
+        /// 命中的规则原文（如 `RULE-SET,tld-not-cn,PROXY`）。
+        /// 只用于日志：排查「为什么这条连接走了这个节点」时，光知道最终节点
+        /// 不够——同一节点可能来自 url-test 组，也可能被某条规则直接指定。
+        let rule: String?
     }
     private var domainHints: [String: Hint] = [:]
+    /// 按域名索引的同一份 hint。
+    ///
+    /// 存 hint 时用的是包里的目的地址，而开了假 IP 时那是 198.18.x.x；
+    /// 查 hint 时 hev 交给 SOCKS 的目标已经是真实地址，两边 key 对不上，
+    /// 于是规则来源丢失。域名在两处都一致，用它兜底。
+    private var hintByDomain: [String: Hint] = [:]
     private let hintLock = NSLock()
 
     private func noteHint(host: String, port: UInt16,
-                          domain: String?, policy: String?) {
+                          domain: String?, policy: String?, rule: String?) {
         guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
-        domainHints["\(host):\(port)"] = Hint(domain: domain, policy: policy)
+        let hint = Hint(domain: domain, policy: policy, rule: rule)
+        domainHints["\(host):\(port)"] = hint
+        if let domain, !domain.isEmpty { hintByDomain[domain] = hint }
         if domainHints.count > 1024 {
             for k in domainHints.keys.prefix(512) { domainHints.removeValue(forKey: k) }
+            for k in hintByDomain.keys.prefix(512) { hintByDomain.removeValue(forKey: k) }
         }
     }
 
     private func hint(host: String, port: UInt16) -> Hint? {
         hintLock.lock(); defer { hintLock.unlock() }
-        return domainHints["\(host):\(port)"]
+        if let h = domainHints["\(host):\(port)"] { return h }
+        // 假 IP 场景：按地址查不到（存的是假 IP、问的是真实 IP），用域名兜底
+        return hintByDomain[host]
     }
 
     private var hevFD: Int32 = -1
@@ -349,7 +364,14 @@ final class StreamProxyEngine: TunnelEngine {
         Diag.log("proxy", "\(name) stopped")
     }
 
+    /// 带规则来源的投递。内部承载多个上游，日志里要说明最终选了哪个、
+    /// 依据哪条规则选的。
     func deliver(_ packet: Data, domain: String?, policy: String?) {
+        deliver(packet, domain: domain, policy: policy, rule: nil)
+    }
+
+    func deliver(_ packet: Data, domain: String?, policy: String?,
+                 rule: String?) {
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
         // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
@@ -359,7 +381,7 @@ final class StreamProxyEngine: TunnelEngine {
         }
         ensureHevStarted()
         guard running, bridgeFD >= 0 else { return }
-        noteHint(packet: packet, domain: domain, policy: policy)
+        noteHint(packet: packet, domain: domain, policy: policy, rule: rule)
         var out = Data()
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
@@ -375,7 +397,8 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 从 IP 包的目的地址与端口登记域名提示
-    private func noteHint(packet: Data, domain: String?, policy: String?) {
+    private func noteHint(packet: Data, domain: String?, policy: String?,
+                          rule: String?) {
         let host: String
         let port: UInt16
         if (packet.first ?? 0) >> 4 == 6 {
@@ -389,7 +412,7 @@ final class StreamProxyEngine: TunnelEngine {
             host = IPPrefix.string(dst)
             port = p
         }
-        noteHint(host: host, port: port, domain: domain, policy: policy)
+        noteHint(host: host, port: port, domain: domain, policy: policy, rule: rule)
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -803,9 +826,11 @@ final class StreamProxyEngine: TunnelEngine {
             DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
             return
         }
-        // 日志要能直接答「这条连接走了哪个节点」：节点名在最前，
-        // 策略组解析后的最终成员就是这里打印的名字。
-        DiagLog("连接 \(target):\(port) → 节点「\(h?.policy ?? "?")」")
+        // 日志要能直接答「为什么这条连接走了这个节点」：只打最终节点不够——
+        // 同一节点可能来自 url-test 组的自动选择，也可能被某条规则直接指定，
+        // 这两种情况的排查方向完全不同。规则原文一并打出来。
+        let via = h?.rule.map { "（规则 \($0)）" } ?? ""
+        DiagLog("连接 \(target):\(port) → 节点「\(h?.policy ?? "?")」\(via)")
 
         // 目标只有 IP、分类器也没给出域名时，SDP 查不到 resid（它的资源表
         // 按域名配置）。这里先回 SOCKS 成功，读首段数据嗅探 SNI / HTTP Host，

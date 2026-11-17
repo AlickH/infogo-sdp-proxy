@@ -316,6 +316,20 @@ protocol TunnelEngine: AnyObject {
 }
 
 extension TunnelEngine {
+    /// 带规则来源的投递。
+    ///
+    /// - Parameter rule: 命中的规则原文，**仅用于日志**。引擎据此能说明
+    ///   「这条连接为什么走了这个节点」——同一节点可能来自 url-test 组的
+    ///   自动选择，也可能被某条规则直接指定，排查方向完全不同。
+    ///
+    /// 默认实现丢掉这个参数：多数引擎（WG/TS/ZeroTier/OpenVPN/EasyTier）
+    /// 只按网段分流，连接落到它们身上说明规则已经把包送到了，再记一次
+    /// 规则原文没有增量信息。需要它的只有 StreamProxyEngine——它在一个
+    /// 引擎里承载多个上游，必须说明最终选了哪个。
+    func deliver(_ packet: Data, domain: String?, policy: String?, rule: String?) {
+        deliver(packet, domain: domain, policy: policy)
+    }
+
     var magicDNSZones: [String] { [] }
     var magicDNSResolver: String? { nil }
     func resolveMagicDNS(_ dnsQuery: Data) -> Data? { nil }

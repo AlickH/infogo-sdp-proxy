@@ -32,7 +32,8 @@ struct LogsPane: View {
         var lines: [String] = []
         var matched = 0
         for e in store.entries {
-            if !srcs.isEmpty && !srcs.contains(e.source) { continue }
+            // 筛选项两种形态：`ne` 表示整个扩展日志，`ne:rule` 只含该 tag。
+            if !srcs.isEmpty && !srcs.contains(where: { matches($0, entry: e) }) { continue }
             if !q.isEmpty {
                 let hit = e.text.localizedCaseInsensitiveContains(q)
                     || e.tag.localizedCaseInsensitiveContains(q)
@@ -164,6 +165,18 @@ struct LogsPane: View {
             .padding(.vertical, 0.5)
     }
 
+    /// 一个筛选项是否命中该行。
+    ///
+    /// `wg` 这类直接比 source；`ne:rule` 表示「扩展日志里 tag 为 rule 的行」。
+    private func matches(_ filter: String, entry e: LogEntry) -> Bool {
+        if let colon = filter.firstIndex(of: ":") {
+            let source = String(filter[..<colon])
+            let tag = String(filter[filter.index(after: colon)...])
+            return e.source == source && e.tag == tag
+        }
+        return e.source == filter
+    }
+
     private func line(_ e: LogEntry) -> String {
         let src = e.displaySource.padding(toLength: 9, withPad: " ", startingAt: 0)
         if e.tag.isEmpty { return src + " " + e.text }
@@ -176,6 +189,7 @@ struct LogsPane: View {
     /// 用户改了节点名日志里还是旧名。
     private func label(_ src: String) -> String {
         if src == "ne" { return "扩展" }
+        if src.hasPrefix("ne:") { return String(src.dropFirst(3)) }
         let names = AppModel.engineNodeNames(for: src)
         if !names.isEmpty { return names.joined(separator: "/") }
         return AppModel.kindTitle(src)
@@ -188,7 +202,9 @@ struct LogsPane: View {
         case "wg": return .purple
         case "ts": return .teal
         case "ne": return .orange
-        default: return .secondary
+        default:
+            if src.hasPrefix("ne:") { return .orange }
+            return .secondary
         }
     }
 }

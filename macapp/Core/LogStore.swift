@@ -40,8 +40,35 @@ final class LogStore: ObservableObject, @unchecked Sendable {
 
     @Published private(set) var entries: [LogEntry] = []
 
-    /// 各来源的展示名，供筛选器列出
-    let sources = ["sdp", "wg", "ts", "ne"]
+    /// 筛选器列出的来源。
+    ///
+    /// **动态收集**，不再写死 `["sdp","wg","ts","ne"]`：扩展日志里有
+    /// rule / proxy / pump / dns / hysteria / token 等十来种 tag，写死四类
+    /// 会让 UI 只看到 3% 的日志（实测 rule 有 2.8 万行、proxy 2.8 千行，
+    /// 全在筛选器外，排查时根本看不到）。
+    ///
+    /// 每项形如 `ne`（整个扩展）或 `ne:rule`（扩展里的某一类）。
+    @Published private(set) var sources: [String] = ["sdp", "wg", "ts", "ne"]
+
+    /// 按当前 entries 重算可筛选来源。保持稳定顺序，避免界面跳动。
+    private func rebuildSources() {
+        var exts = Set<String>()
+        var managers = Set<String>()
+        for e in entries {
+            if e.source == "ne" {
+                if !e.tag.isEmpty { exts.insert(e.tag) }
+            } else {
+                managers.insert(e.source)
+            }
+        }
+        let order = ["sdp", "wg", "ts"]
+        var list = order.filter { managers.contains($0) }
+        list.append("ne")
+        list.append(contentsOf: exts.sorted().map { "ne:\($0)" })
+        if list != sources {
+            DispatchQueue.main.async { [weak self] in self?.sources = list }
+        }
+    }
 
     private var cancellables = Set<AnyCancellable>()
     private var reloadScheduled = false
@@ -138,7 +165,10 @@ final class LogStore: ObservableObject, @unchecked Sendable {
                 && out.enumerated().allSatisfy { i, e in
                     self.entries[i].raw == e.raw && self.entries[i].source == e.source
                 }
-            if !same { self.entries = out }
+            if !same {
+                self.entries = out
+                self.rebuildSources()
+            }
         }
     }
 
