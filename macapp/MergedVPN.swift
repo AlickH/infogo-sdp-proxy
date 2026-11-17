@@ -56,6 +56,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var proxyTakeover: Bool
 
     private var manager: NETunnelProviderManager?
+    /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
+    /// 旧的内存状态覆盖前一次。
+    private let neSaveQueue = DispatchQueue(label: "com.alick.sdp.vpn.save")
+    private var onDemandSaveGeneration = 0
     /// 关闭代理接管会重启一次隧道；这个 token 用来取消过期的重启，
     /// 避免用户随后又点“断开”却被自动拉起。
     private var proxyRestartToken = 0
@@ -122,7 +126,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             guard self.autoStart else {
                 if mgr.isOnDemandEnabled {
                     mgr.isOnDemandEnabled = false
-                    mgr.saveToPreferences { _ in
+                    self.savePreferences(mgr) { _ in
                         self.note("用户未开启 VPN，暂停 OnDemand")
                     }
                 }
@@ -177,7 +181,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                     } else {
                         mgr.isOnDemandEnabled = true
                     }
-                    mgr.saveToPreferences { [weak self] err in
+                    self.savePreferences(mgr) { [weak self] err in
                         if let err { self?.note("恢复 OnDemand 失败: \(err.localizedDescription)") }
                         self?.startTunnel(mgr)
                     }
@@ -194,13 +198,25 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 if needSave { mgr.isOnDemandEnabled = false }
                 let stop = { mgr.connection.stopVPNTunnel() }
                 if needSave {
-                    mgr.saveToPreferences { [weak self] err in
+                    self.savePreferences(mgr) { [weak self] err in
                         if let err { self?.note("暂停 OnDemand 失败: \(err.localizedDescription)") }
                         stop()
                     }
                 } else {
                     stop()
                 }
+            }
+        }
+    }
+
+    /// 所有 NE 配置保存走同一个串行队列；回调切回主队列。
+    private func savePreferences(_ mgr: NETunnelProviderManager,
+                                 completion: @escaping (Error?) -> Void) {
+        nonisolated(unsafe) let target = mgr
+        nonisolated(unsafe) let done = completion
+        neSaveQueue.async {
+            target.saveToPreferences { error in
+                DispatchQueue.main.async { done(error) }
             }
         }
     }
@@ -338,7 +354,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 新建对象还没落盘，load 会把刚设置的 protocolConfiguration 覆盖成
         // 空配置，save 出来就是 Invalid（NEVPNErrorDomain error 1）。
         // 先 save，落盘后再 load 刷新 connection。
-        mgr.saveToPreferences { [weak self] error in
+        self.savePreferences(mgr) { [weak self] error in
             guard let self else { return }
             if let error {
                 note("创建配置失败: \(error.localizedDescription)")
@@ -389,7 +405,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             // 只暂停，不删除用户配置的 rules。
             mgr.isOnDemandEnabled = false
         }
-        mgr.saveToPreferences { [weak self] err in
+        self.savePreferences(mgr) { [weak self] err in
             if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
             else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
         }
@@ -405,7 +421,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
               proto.proxySettings != nil else { return }
         note("清理旧版 protocolConfiguration.proxySettings")
         proto.proxySettings = nil
-        mgr.saveToPreferences { [weak self] err in
+        self.savePreferences(mgr) { [weak self] err in
             if let err {
                 self?.note("清理旧代理设置失败: \(err.localizedDescription)")
             } else {
@@ -418,7 +434,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     func setOnDemand(_ value: Bool) {
         guard value != onDemand else { return }
         note("setOnDemand(\(value))")
+        let previous = onDemand
         onDemand = value
+        onDemandSaveGeneration += 1
+        let generation = onDemandSaveGeneration
         UserDefaults.standard.set(value, forKey: Self.onDemandKey)
         loadManager { [weak self] mgr in
             guard let self, let mgr else { return }
@@ -432,9 +451,20 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 // 保留 rules，只关闭自动连接。
                 mgr.isOnDemandEnabled = false
             }
-            mgr.saveToPreferences { [weak self] err in
-                if let err { self?.note("应用 OnDemand 失败: \(err.localizedDescription)") }
-                else { self?.note("OnDemand 已设为 \(value)") }
+            self.savePreferences(mgr) { [weak self] err in
+                guard let self else { return }
+                if let err {
+                    self.note("应用 OnDemand 失败: \(err.localizedDescription)")
+                    // 只回滚仍是最新一次请求的那个；用户连续切换时不要
+                    // 让旧失败覆盖新选择。
+                    if generation == self.onDemandSaveGeneration {
+                        self.onDemand = previous
+                        UserDefaults.standard.set(previous, forKey: Self.onDemandKey)
+                        self.note("OnDemand 已回滚为 \(previous)")
+                    }
+                } else {
+                    self.note("OnDemand 已设为 \(value)")
+                }
             }
         }
     }
