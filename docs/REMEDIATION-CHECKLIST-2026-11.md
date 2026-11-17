@@ -93,7 +93,7 @@ lsof -nP -iTCP:11096
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **主体完成** | CRLF、重复键、MMDB、块式 reality-opts 已实测；启动 getaddrinfo 已后台化+1.5s 上限+进程缓存（首轮仍可能等待） |
 | P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
-| P1-10 | **基本完成** | 串行保存、OnDemand 失败回滚、保存后 load 回读与字段校验已实测；setWanted 全字段回滚未做 |
+| P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
 | P1-12 | **已完成** | 分片校验和、UDP 空闲 60s、读头 watchdog、Diag 批量写盘均已实现并冒烟 |
 

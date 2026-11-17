@@ -60,6 +60,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 旧的内存状态覆盖前一次。
     private let neSaveQueue = DispatchQueue(label: "com.alick.sdp.vpn.save")
     private var onDemandSaveGeneration = 0
+    private var wantedSaveGeneration = 0
     /// 关闭代理接管会重启一次隧道；这个 token 用来取消过期的重启，
     /// 避免用户随后又点“断开”却被自动拉起。
     private var proxyRestartToken = 0
@@ -164,7 +165,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         note("setWanted(\(value))")
         proxyRestartToken += 1
+        let previousWanted = autoStart
         autoStart = value
+        wantedSaveGeneration += 1
+        let wantedGeneration = wantedSaveGeneration
         UserDefaults.standard.set(value, forKey: Self.autoStartKey)
 
         if value {
@@ -182,8 +186,18 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                         mgr.isOnDemandEnabled = true
                     }
                     self.savePreferences(mgr) { [weak self] err in
-                        if let err { self?.note("恢复 OnDemand 失败: \(err.localizedDescription)") }
-                        self?.startTunnel(mgr)
+                        guard let self else { return }
+                        if let err {
+                            self.note("恢复 OnDemand 失败: \(err.localizedDescription)")
+                            if wantedGeneration == self.wantedSaveGeneration {
+                                self.autoStart = previousWanted
+                                UserDefaults.standard.set(previousWanted,
+                                                          forKey: Self.autoStartKey)
+                                self.note("启动意图已回滚为 \(previousWanted)")
+                            }
+                            return
+                        }
+                        self.startTunnel(mgr)
                     }
                 } else {
                     self.startTunnel(mgr)
@@ -199,7 +213,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 let stop = { mgr.connection.stopVPNTunnel() }
                 if needSave {
                     self.savePreferences(mgr) { [weak self] err in
-                        if let err { self?.note("暂停 OnDemand 失败: \(err.localizedDescription)") }
+                        guard let self else { return }
+                        if let err {
+                            self.note("暂停 OnDemand 失败: \(err.localizedDescription)")
+                            if wantedGeneration == self.wantedSaveGeneration {
+                                self.autoStart = previousWanted
+                                UserDefaults.standard.set(previousWanted,
+                                                          forKey: Self.autoStartKey)
+                                self.note("断开意图保存失败，已回滚 autoStart=\(previousWanted)")
+                            }
+                        }
                         stop()
                     }
                 } else {
