@@ -278,7 +278,7 @@ lsof -nP -iTCP:11096
   - [x] `exceptionList` 只能放**域名后缀**（如 `localhost`、`*.local`、`*.ts.net`），**不能放 CIDR**；IP 段的排除属于 TUN 的 `excludedRoutes`，见 P1-8。
   - [x] 关闭/断开时先让 provider 应用“无代理”设置并确认，再 `stopVPNTunnel()`；不要只改 NetTunnelProviderManager 的保存值。
   - [x] 如果 `networksetup -getwebproxy "SDP 2"` 仍显示历史值：记录为“历史服务配置残留”，与“当前流量是否走代理”分开报告；需要清理时再走删除/重建配置或 helper，不能静默宣称已清除。
-  - [ ] 菜单增加二选一：“退出 SDP 并断开 VPN”或“退出界面（VPN 保持运行）”，文案写清楚。
+  - [x] 菜单增加二选一：“退出 SDP 并断开 VPN”或“退出界面（VPN 保持运行）”，文案写清楚。
   - [ ] 修正文档：`README.md:244`、`README.md:222`。
 - [ ] **验收**：
   - [x] 关闭代理接管后，provider 运行中的设置已无代理，`scutil --proxy` 无有效 HTTP/HTTPS 代理；`networksetup -getwebproxy "SDP 2"` 的历史值单独记录，不混为“仍在生效”。
@@ -2048,3 +2048,14 @@ P0-5 之前只有“连续 5 次失败只记日志，不关闭接管”，但没
 ```
 
 成功会清除该上游冷却，失败继续冷却。已编译；安装后验证。
+
+### 51. 菜单退出二选一（2026-11-18）
+
+菜单栏原只有一个“退出 SDP”，无法区分“退出界面”和“退出并断开 VPN”。
+
+现在：
+
+- **退出并断开 VPN**：先 `setVPNWanted(false)`，0.4 秒后 `terminate`
+- **退出界面（VPN 保持运行）**：直接 `terminate`，快捷键 ⌘Q
+
+已编译；安装后验证。

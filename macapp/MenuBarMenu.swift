@@ -32,9 +32,19 @@ struct MenuBarMenu: View {
         Divider()
 
         Button {
+            model.setVPNWanted(false)
+            // 给 stopVPNTunnel 一点时间落地；用户明确选择“退出并断开”。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                NSApp.terminate(nil)
+            }
+        } label: {
+            Text("退出并断开 VPN")
+        }
+
+        Button {
             NSApp.terminate(nil)
         } label: {
-            Text("退出 SDP")
+            Text("退出界面（VPN 保持运行）")
         }
         .keyboardShortcut("q")
     }
