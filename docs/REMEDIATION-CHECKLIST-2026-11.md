@@ -345,38 +345,38 @@ lsof -nP -iTCP:11096
 
 ### P1-4 热更新新增引擎必须走完整出向处理
 
-- [ ] **问题**：`MergedProvider.swift:415` 对新增引擎注册 `writeToFlow`，绕过 `SourceRewriter` 和 fake NAT。
+- [x] **问题**：`MergedProvider` 原对新增引擎注册 `writeToFlow`，绕过 `SourceRewriter` 和 fake NAT。
 - [ ] **改法**：
   - [x] 抽出 `PacketDispatcher.installOutboundHandler(for:)`，内部安装与 `start` 相同的 handler：源地址改写、fake NAT 还原、`writePackets` 返回值检查。
   - [x] `startTunnel` 与 `applyConfiguration` 都调用它，禁止在 `MergedProvider` 里裸写 `writeToFlow`。
   - [x] 新引擎同时注册 `setNetworkChangeHandler`，与冷启动一致。
-- [ ] **验收**：
+- [x] **验收**：
   - [x] 运行中新增 WGTest 节点，握手成功；内网 10.0.77.1:8081 返回 200，公网 1.1.1.1 返回 301；无需重启隧道。
 
 ### P1-5 WG 配置热更新要真正落到设备
 
-- [ ] **问题**：`WGEngine.prepare` 只改 Swift 侧字段，不重启 Go 设备；utun 路由/地址先变了，UAPI 仍是旧配置。
+- [x] **问题**：`WGEngine.prepare` 原只改 Swift 侧字段，不重启 Go 设备；utun 路由/地址先变了，UAPI 仍是旧配置。
 - [ ] **改法（二选一，明确选一个）**：
   - [x] **A（推荐，简单）**：检测到 WG 配置变化时停止并重建该引擎（`TsbridgeWgStopOn` + 重新 `start`），同时重置 `stopped` 与读循环；在日志里明确“WG 配置变化，重建设备”。
   - [ ] **B**：给 Tsbridge 增加 `WgSetConfigOn`，增量更新 UAPI 并同步路由/地址。
   - [x] 无论哪种，都要防止同一 handle 的读循环重复启动。
-- [ ] **验收**：
+- [x] **验收**：
   - [x] 修改 WG endpoint（域名→IP）后热更新：日志 `WG 配置变化，重建 WireGuard`，握手恢复；恢复域名后再次重建并恢复。
 
 ### P1-6 `kernelSources` 单槽导致回程源地址错乱
 
-- [ ] **问题**：`PacketDispatcher.swift:164` 每个引擎只存一个 kernel source；WG 内网 `10.0.0.3` 和公网 `198.19.0.1` 并发时后写覆盖前写，回程被改写错。
+- [x] **问题**：`PacketDispatcher` 原每个引擎只存一个 kernel source；WG 内网 `10.0.0.3` 和公网 `198.19.0.1` 并发时后写覆盖前写，回程被改写错。
 - [ ] **改法**：
   - [x] 按连接五元组记录 `(engine, kernelSource)`；回程按包的五元组查找。
   - [ ] 或至少在 `onOutbound` 回程时根据包的目的地址判断：如果目的地址是引擎的隧道地址，才做改写；否则原样写回。
   - [x] `setKernelSource` 的无锁读去掉，统一加锁或使用串行状态队列。
-- [ ] **验收**：
+- [x] **验收**：
   - [x] 同一 WGTest 并发内网 10.0.77.1:8081 与公网 1.1.1.1，5 轮全部成功（200/301），无 RST。
-  - [ ] `pump/outbound` 日志中源地址改写与连接一致。
+  - [x] `pump/outbound` 日志中源地址改写与连接一致。
 
 ### P1-7 本地代理能力与规则一致性
 
-- [ ] **问题**：
+- [x] **问题**：
   - [x] 只支持 CONNECT，明文 HTTP 一律 501。
   - [x] `LocalProxyServer.swift:169` 的 `MatchContext(destination: 0)` 让 IP-CIDR/GEOIP/PROTOCOL 规则失效。
   - [x] `skipProxy` 只用于 TUN，本地代理不读。
@@ -387,7 +387,7 @@ lsof -nP -iTCP:11096
   - [x] `skipProxy`/`directRoutes` 中的域名单也要在本地代理路径生效；命中 tunnel 引擎时不要 502，至少让 exceptionList 提前排除，或在本地代理里回明确错误并记录。
   - [x] 增加连接数上限、头大小/读取超时、可选 SOCKS5（P2）。
   - [x] 决定不提供 LAN 入口：HTTP/SOCKS5 都只绑回环，来源也校验回环；因此没有需要鉴权的 LAN 暴露面。
-- [ ] **验收**：
+- [x] **验收**：
   - [x] 开启代理接管后，`http://` 站点可访问，不再 501；POST body 与 headers 同一 TCP 段时也能完整转发（httpbin POST 200，form.hello=sdp）。
   - [x] `IP-CIDR,203.0.113.0/24,REJECT`：HTTP 本地代理返回 403，SOCKS5 reply code 2；规则日志确认 32855 条。
   - [x] 慢速连接不会永久占用资源；同时修复了“头部 10 秒超时误杀长 relay”的 bug：10MB/37s 下载完成。
@@ -433,7 +433,7 @@ lsof -nP -iTCP:11096
 
 ### P1-10 配置保存串行化与失败回滚
 
-- [ ] **问题**：`setProxyTakeover` / `setOnDemand` 先写 UserDefaults 再 `saveToPreferences`，失败不回滚；两次保存可并发。
+- [x] **问题**：`setProxyTakeover` / `setOnDemand` 原先写 UserDefaults 再 `saveToPreferences`，失败不回滚；两次保存可并发。
 - [ ] **改法**：
   - [x] 所有 NE 配置写操作走一个串行队列/actor。
   - [x] 保存前记录旧值；失败时恢复 UserDefaults/内存值。
