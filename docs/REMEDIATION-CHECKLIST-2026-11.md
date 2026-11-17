@@ -96,6 +96,7 @@ lsof -nP -iTCP:11096
 | P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
 | P1-21 | **部分完成** | removed engine 延迟 30s stop；未实测旧连接持续传输 |
 | P1-22 | **部分完成** | NWPathMonitor 触发重新解析/重下发排除路由；Wi-Fi 切换/多网卡未实测 |
+| P1-24 | **部分完成** | 配置/profile/token 文件 0600；日志无密钥明文；输入限额/字段分离未做 |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
 | P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
@@ -671,7 +672,7 @@ lsof -nP -iTCP:11096
 - [~] **P1-21 连接生命周期与优雅关闭**：已把 removed engine 从路由/规则表摘除后延迟 30s 再 stop，避免热更新立即杀旧连接；尚未构造“旧连接持续传输”实测。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。
-- [ ] **P1-24 配置与订阅安全**：`ne-config.json` 含 privateKey/token；检查日志/错误分支/第三方拨号器是否落明文；敏感字段与普通配置分离；YAML/规则集输入的大小/深度/正则复杂度限制；订阅内容不可信，避免注入和资源耗尽。
+- [~] **P1-24 配置与订阅安全**：`ne-config.json`/`profile.yaml`/`token.txt`/`profiles/*` 已改为 0600，日志未发现 privateKey/token 明文；敏感字段分离、YAML/规则输入限额尚未做。
 
 ### 11.3 继续放 P2 的能力
 

@@ -49,11 +49,19 @@ enum SharedStore {
 
     // MARK: - 配置（UI 写，NE 读）
 
+    /// 配置文件/令牌文件只允许当前用户读写。App Group 目录本身是
+    /// 用户私有的，但文件默认仍是 0644；其它本地用户不应读到 privateKey/token。
+    static func secure(_ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: url.path)
+    }
+
     static func writeConfig(_ payload: [String: Any]) {
         guard let url = configURL,
               let data = try? JSONSerialization.data(withJSONObject: payload,
                                                      options: [.sortedKeys]) else { return }
         try? data.write(to: url, options: .atomic)
+        secure(url)
     }
 
     /// 内容不变就不写，避免 App 启动时无条件刷新 mtime，触发 NE 热应用。
@@ -70,6 +78,7 @@ enum SharedStore {
         if let old = try? Data(contentsOf: url), old == data { return false }
         do {
             try data.write(to: url, options: .atomic)
+            secure(url)
             return true
         } catch {
             return false
@@ -90,6 +99,7 @@ enum SharedStore {
         guard let url = stateURL,
               let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         try? data.write(to: url, options: .atomic)
+        secure(url)
     }
 
     /// 读取扩展写的状态。原子写的 rename 窗口里可能瞬时读失败，重试一次。

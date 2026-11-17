@@ -66,7 +66,9 @@ enum ProfileCatalog {
     @discardableResult
     static func write(_ id: String, text: String) -> Bool {
         guard let url = fileURL(for: id) else { return false }
-        return (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil
+        let ok = (try? text.write(to: url, atomically: true, encoding: .utf8)) != nil
+        if ok { SharedStore.secure(url) }
+        return ok
     }
 
     static func remove(_ id: String) {
@@ -78,7 +80,9 @@ enum ProfileCatalog {
     @discardableResult
     static func activate(_ id: String) -> Bool {
         guard let text = read(id), let dst = activeFile else { return false }
-        return (try? text.write(to: dst, atomically: true, encoding: .utf8)) != nil
+        let ok = (try? text.write(to: dst, atomically: true, encoding: .utf8)) != nil
+        if ok { SharedStore.secure(dst) }
+        return ok
     }
 
     // MARK: - 目录
@@ -99,6 +103,7 @@ enum ProfileCatalog {
         guard let url = indexFile,
               let data = try? JSONEncoder().encode(idx) else { return }
         try? data.write(to: url, options: .atomic)
+        SharedStore.secure(url)
     }
 
     /// 首次运行 / 老版本升级：把现有的 profile.yaml 收编为 default 配置。

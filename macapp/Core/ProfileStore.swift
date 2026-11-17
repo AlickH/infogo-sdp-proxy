@@ -316,6 +316,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         snapshot.rules = mergedRules
         let merged = ProfileYAML.serialize(snapshot)
         try? merged.write(to: url, atomically: true, encoding: .utf8)
+        SharedStore.secure(url)
     }
 
     /// 把 App 侧本地节点合并进当前 profile（订阅原文 -> 运行配置）。
@@ -518,6 +519,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         rebuildEffective()
         if let url = Self.userVisibleURL {
             try? newText.write(to: url, atomically: true, encoding: .utf8)
+            SharedStore.secure(url)
         }
         return !parsed.rules.isEmpty
     }
@@ -579,6 +581,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             if id == self.activeID {
                 if let dst = ProfileCatalog.activeFile {
                     try? raw.write(to: dst, atomically: true, encoding: .utf8)
+                    SharedStore.secure(dst)
                 }
                 self.apply(raw: raw)
             }

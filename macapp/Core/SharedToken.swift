@@ -13,6 +13,7 @@ enum SharedToken {
         guard let url = fileURL else { return }
         guard let data = (token ?? "").data(using: .utf8) else { return }
         try? data.write(to: url, options: .atomic)
+        SharedStore.secure(url)
     }
 
     static func read() -> String? {
