@@ -563,10 +563,13 @@ final class PacketDispatcher {
                 // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
                 // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
                 // 假 IP 池是 IPv4-only，所以这段只在 v4 分支。
-                if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
-                   let fake = self.fakeNATLookup(realIP: src),
-                   let fixed = SourceRewriter.rewrite(restored, source: fake) {
-                    restored = fixed
+                if let src = IPPrefix.source(of: restored).map(IPPrefix.string) {
+                    let flowFake = self.fakeFlowKey(restored, outbound: true)
+                        .flatMap { self.fakeFlowLookup($0) }
+                    if let fake = flowFake ?? self.fakeNATLookup(realIP: src),
+                       let fixed = SourceRewriter.rewrite(restored, source: fake) {
+                        restored = fixed
+                    }
                 }
             }
             let af: NSNumber = version == 6 ? 30 : 2
@@ -1220,6 +1223,9 @@ final class PacketDispatcher {
                         // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
                         continue
                     }
+                    if let flowKey = self.fakeFlowKey(packet, outbound: false) {
+                        self.noteFakeFlow(flowKey, fakeIP: IPPrefix.string(dst))
+                    }
                 }
 
                 // **在地址还原之后**记规则命中：此时包里的目的地址已经是
@@ -1315,6 +1321,7 @@ final class PacketDispatcher {
     /// **用独立锁**：这张表在热路径上（每个假 IP 包的去程与回程都要访问），
     /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
     private var fakeNAT: [String: String] = [:]
+    private var fakeFlowNAT: [String: String] = [:]
     private let fakeNATLock = NSLock()
 
     /// 按连接记录内核为 L3 引擎选择的源地址。
@@ -1349,6 +1356,33 @@ final class PacketDispatcher {
     private func fakeNATLookup(realIP: String) -> String? {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         return fakeNAT[realIP]
+    }
+
+    /// 连接五元组归一化：客户端 IP/端口 + 服务器 IP/端口 + 协议。
+    /// 去程（app→fakeIP）和回程（realIP→app）都能算出同一个键，
+    /// 用来解决多个域名共享真实 IP 时按 realIP 索引会互相覆盖的问题。
+    private func fakeFlowKey(_ packet: Data, outbound: Bool) -> String? {
+        guard let src = IPPrefix.source(of: packet),
+              let dst = IPPrefix.destination(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+        let clientIP = outbound ? IPPrefix.string(dst) : IPPrefix.string(src)
+        let serverIP = outbound ? IPPrefix.string(src) : IPPrefix.string(dst)
+        let clientPort = outbound ? dstPort : srcPort
+        let serverPort = outbound ? srcPort : dstPort
+        return "\(proto)|\(clientIP)|\(clientPort)|\(serverIP)|\(serverPort)"
+    }
+
+    private func noteFakeFlow(_ key: String, fakeIP: String) {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        guard fakeFlowNAT.count < Self.fakeNATLimit else { return }
+        fakeFlowNAT[key] = fakeIP
+    }
+
+    private func fakeFlowLookup(_ key: String) -> String? {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        return fakeFlowNAT[key]
     }
 
     private func flowKey(packet: Data, engine: String, outbound: Bool) -> String? {
