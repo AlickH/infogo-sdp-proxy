@@ -505,8 +505,20 @@ final class DnsProxy {
                                completion: @escaping (Data?) -> Void) {
         let all = activeUpstreams()
         let cooled = all.filter { upstreamAllowed($0) }
-        // 全部在冷却中时仍允许半开尝试，避免一次网络抖动后长时间无解析。
-        let targets = cooled.isEmpty ? all : cooled
+        // 全部在冷却中时只放一个“最早到期”的上游做半开探测，避免每次
+        // 查询都把整组冷却中的上游全部重试。
+        var targets = cooled
+        if targets.isEmpty {
+            let probe = all.min {
+                let a = upstreamCooldown[$0]?.until ?? .distantPast
+                let b = upstreamCooldown[$1]?.until ?? .distantPast
+                return a < b
+            }
+            if let probe {
+                targets = [probe]
+                Diag.log("dns", "全部上游冷却中，半开探测 \(probe)（域名 \(domain)）")
+            }
+        }
         guard !targets.isEmpty else { completion(nil); return }
 
         let once = Once()
