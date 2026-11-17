@@ -11,11 +11,10 @@ import os
 /// 容器里：这是沙箱进程与宿主 App 都能访问的固定位置。
 /// 路径：~/Library/Group Containers/<app-group>/sdpne.log
 ///
-/// 高频日志先进入内存缓冲，由后台队列合并写入，避免每条日志都
-/// open/seek/write/close，也避免长时间持有全局锁。
+/// 日志调用线程只做 `os_log` + `queue.async`，**不格式化、不拿锁、不碰文件**；
+/// 所有格式化与批量写盘都在串行 utility 队列上完成。
 enum Diag {
-    private static let lock = NSLock()
-    /// 复用一个格式化器：ISO8601DateFormatter 的创建成本不低。
+    /// 只由 `queue` 访问。
     nonisolated(unsafe) private static let formatter = ISO8601DateFormatter()
     nonisolated(unsafe) private static var buffer: [String] = []
     nonisolated(unsafe) private static var flushScheduled = false
@@ -37,57 +36,48 @@ enum Diag {
     }
 
     static func log(_ tag: String, _ message: String) {
-        // 统一日志是异步排队的，先写；它不依赖文件锁。
+        // 统一日志是异步排队的，先写；它不依赖文件队列。
         os_log("%{public}@", log: OSLog(subsystem: "com.alick.sdp-proxy.tunnel", category: tag),
                type: .default, message)
 
-        lock.lock()
-        let line = "\(formatter.string(from: Date())) [\(tag)] \(message)\n"
-        buffer.append(line)
-        let shouldFlushNow = buffer.count >= maxBufferedLines
-        let shouldSchedule = !flushScheduled
-        if shouldSchedule { flushScheduled = true }
-        lock.unlock()
-
-        if shouldSchedule {
-            queue.asyncAfter(deadline: .now() + flushDelay) {
-                flush()
+        queue.async {
+            let line = "\(formatter.string(from: Date())) [\(tag)] \(message)\n"
+            buffer.append(line)
+            if buffer.count >= maxBufferedLines {
+                flushLocked()
+                return
             }
-        }
-        if shouldFlushNow {
-            queue.async {
-                flush()
+            guard !flushScheduled else { return }
+            flushScheduled = true
+            queue.asyncAfter(deadline: .now() + flushDelay) {
+                flushLocked()
             }
         }
     }
 
     /// 把当前缓冲同步写盘。退出/停止隧道前可以调用，避免最后几行丢失。
     static func flush() {
-        lock.lock()
-        guard !buffer.isEmpty else {
-            flushScheduled = false
-            lock.unlock()
-            return
-        }
+        queue.sync { flushLocked() }
+    }
+
+    /// 只允许在 `queue` 上调用。
+    private static func flushLocked() {
+        flushScheduled = false
+        guard !buffer.isEmpty else { return }
         let lines = buffer
         buffer.removeAll(keepingCapacity: true)
-        flushScheduled = false
-        lock.unlock()
 
         guard let path else { return }
         let fm = FileManager.default
 
-        // 体积检查按行数节流，不再每条日志 stat 一次。
         wroteSinceSizeCheck += lines.count
-        var removeExisting = false
         if wroteSinceSizeCheck >= sizeCheckInterval {
             wroteSinceSizeCheck = 0
             if let n = (try? fm.attributesOfItem(atPath: path))?[.size] as? Int,
                n > maxLogSize {
-                removeExisting = true
+                try? fm.removeItem(atPath: path)
             }
         }
-        if removeExisting { try? fm.removeItem(atPath: path) }
 
         let data = lines.reduce(into: Data()) { $0.append(Data($1.utf8)) }
         guard !data.isEmpty else { return }

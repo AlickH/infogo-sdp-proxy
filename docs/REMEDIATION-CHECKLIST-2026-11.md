@@ -85,7 +85,7 @@ lsof -nP -iTCP:11096
 | P0-6 | **主体完成** | 运行时 `NETunnelNetworkSettings.proxySettings` 已实测开关；关闭需重启隧道；菜单/README 未改 |
 | P0-7 | **已完成** | 首次创建 Invalid 已修并实测 |
 | P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
-| P1-2 | **代码完成，部分验收** | 已改采样；Diag 已异步批量写盘，但仍在调用线程 append/格式化的临界区 |
+| P1-2 | **已完成代码** | 采样 + Diag 完全异步（调用线程只 os_log + queue.async）；大流量压测未做 |
 | P1-3 | **主体完成** | 上游探测移出 pump、上游列表加锁；实测首次查询 22ms、60s 后 61ms；TCP DNS/EDNS 未做 |
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
@@ -320,7 +320,7 @@ lsof -nP -iTCP:11096
 - [ ] **问题**：`PacketDispatcher.swift:1048` 的 `if hit != nil || shouldLogPacket(seq)` 对所有 fake-IP 包都写日志，绕过 1/2000 采样。
 - [ ] **改法**：
   - [x] 条件改为只 `shouldLogPacket(seq)`；如需观察 fake-IP，单独按“每 N 条新连接”采样。
-  - [ ] `Diag.log` 移出 `pump` 热路径；高频日志用无锁环形缓冲，后台批量落盘。
+  - [x] `Diag.log` 移出 `pump` 热路径：调用线程只做 os_log + queue.async，格式化/批量落盘在串行 utility 队列。
 - [ ] **验收**：
   - [ ] 大流量下载时 `pump` 日志不超过 1/2000；CPU/磁盘写入明显下降。
   - [ ] 连接不再因日志写入卡顿。
