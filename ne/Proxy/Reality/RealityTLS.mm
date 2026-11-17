@@ -87,6 +87,10 @@ static NSError *RTLError(RTLErrorCode code, NSString *message) {
 static void RTLLog(NSString *format, ...) {
     // 直接追加到扩展的日志文件：NE 进程环境变量难以注入，NSLog 在统一日志
     // 里又会被脱敏，排查握手问题只能靠自己落盘。
+    //
+    // 自检程序（Tools/RealitySelfTest）不跑在 NE 沙箱里，日志写到容器里它
+    // 读不到——那时候的自检断言（AuthKey 逐字节、ALPN）就没有数据源。用
+    // SDP_REALITY_LOG 显式指定路径即可；NE 里不设这个变量，行为不变。
     va_list args;
     va_start(args, format);
     NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
@@ -95,6 +99,11 @@ static void RTLLog(NSString *format, ...) {
     static NSString *path = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        const char *override = getenv("SDP_REALITY_LOG");
+        if (override && *override) {
+            path = [NSString stringWithUTF8String:override];
+            return;
+        }
         NSString *base = [NSSearchPathForDirectoriesInDomains(
             NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
         path = [base stringByAppendingPathComponent:@"reality.log"];
@@ -835,6 +844,12 @@ void RTLSClient::beginHandshake() {
         fail(RTLErrorHandshake, @"REALITY 认证参数计算失败");
         return;
     }
+    // AuthKey 是 REALITY 认证的核心中间量：它与服务端用同一对 key_share
+    // 算出来的值逐字节相同，任何一处（X25519 输入、HKDF salt/info、版本号、
+    // shortId 布局）错了都表现为「收到真实证书」。留着这行是为了让自检能把
+    // 两端的值直接比出来——没有它，认证失败只能靠猜。
+    RTLLog(@"authKey %s", hex_string(authKey).c_str());
+    RTLLog(@"shortId %s", hex_string(shortId).c_str());
     RTLLog(@"ClientHello %zu bytes", hello.size());
     {
         NSMutableString *hex = [NSMutableString string];
