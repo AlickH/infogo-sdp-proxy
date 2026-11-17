@@ -679,7 +679,7 @@ lsof -nP -iTCP:11096
 ### 11.3 继续放 P2 的能力
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
-- [~] 多级代理/relay：gost-relay outbound 已用本地 relay 服务端端到端验证（curl 200，client 74/target 933）；本地多级 relay 组未实现。
+- [~] 多级代理/relay：gost-relay outbound 已端到端验证；Surge 式 underlying-proxy（HTTP/SOCKS5、节点级/组级）两跳已端到端验证；SS/Trojan/VMess/VLESS 的 connect-over 未做。
 - [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 与 HTTP/1.1 DoH 已通过设置入口和健康探测验证；DoQ/HTTP2/HTTP3 DoH、DoT 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [x] 更完整的 Rule Provider / Proxy Provider 管理：列表、刷新、删除、profile 引用检查已完成；版本回滚/并发锁未做。
@@ -1632,3 +1632,36 @@ chain-ok
 ```
 
 数据请求和回程都通过 Entry → Landing → 目标完成。
+
+### 39.3 SOCKS5 链式数据回程验证（2026-11-18）
+
+本地两个 SOCKS5 代理：
+
+```yaml
+Chain5:
+  type: select
+  proxies: [Landing5]
+  underlying-proxy: Entry5
+```
+
+请求：
+
+```text
+curl -x 127.0.0.1:11096 --resolve test.local:18901:127.0.0.1 http://test.local:18901/
+```
+
+结果：
+
+```text
+body=200
+socks-chain-ok
+```
+
+代理端：
+
+```text
+ENTRY5 connect 192.168.77.253 18891
+LANDING5 connect 127.0.0.1 18901
+```
+
+SOCKS5 两跳的握手、请求、回程均通过。
