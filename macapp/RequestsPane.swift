@@ -350,6 +350,7 @@ struct RequestsPane: View {
 struct DiagnosticsPane: View {
     @State private var state: [String: Any] = [:]
     @State private var cacheRows: [CacheRow] = []
+    @State private var pendingDelete: CacheRow?
     @State private var timer: Timer?
 
     private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
@@ -364,6 +365,8 @@ struct DiagnosticsPane: View {
         let updated: String
         let sha: String
         let bytes: Int
+        let cacheURL: URL
+        let metaURL: URL
     }
 
     var body: some View {
@@ -396,10 +399,18 @@ struct DiagnosticsPane: View {
                     Text("暂无缓存元数据").foregroundStyle(.secondary)
                 } else {
                     ForEach(cacheRows) { r in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(r.kind)  \(r.source)").font(.callout).lineLimit(1)
-                            Text("\(r.updated)  \(r.bytes) B  \(r.sha.prefix(12))…")
-                                .font(.caption).foregroundStyle(.secondary)
+                        HStack(alignment: .top) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(r.kind)  \(r.source)").font(.callout).lineLimit(1)
+                                Text("\(r.updated)  \(r.bytes) B  \(r.sha.prefix(12))…")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("刷新") { refresh(r) }
+                                .buttonStyle(.borderless)
+                            Button("删除") { pendingDelete = r }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.red)
                         }
                     }
                 }
@@ -412,6 +423,34 @@ struct DiagnosticsPane: View {
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in reload() }
         }
         .onDisappear { timer?.invalidate() }
+        .confirmationDialog("删除缓存？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } })) {
+            Button("删除", role: .destructive) {
+                if let r = pendingDelete { delete(r) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("订阅/规则集缓存会被删除，下次刷新重新下载。")
+        }
+    }
+
+    private func refresh(_ row: CacheRow) {
+        DispatchQueue.global(qos: .utility).async {
+            if row.kind == "订阅" {
+                _ = ProxyProviderLoader.refresh(name: row.source, url: row.source)
+            } else {
+                _ = RuleSetLoader.load(source: row.source)
+            }
+            DispatchQueue.main.async { reload() }
+        }
+    }
+
+    private func delete(_ row: CacheRow) {
+        try? FileManager.default.removeItem(at: row.cacheURL)
+        try? FileManager.default.removeItem(at: row.metaURL)
+        reload()
     }
 
     private func reload() {
@@ -441,7 +480,9 @@ struct DiagnosticsPane: View {
                                      source: (meta["source"] as? String) ?? file.lastPathComponent,
                                      updated: updated,
                                      sha: (meta["sha256"] as? String) ?? "-",
-                                     bytes: (meta["bytes"] as? Int) ?? 0))
+                                     bytes: (meta["bytes"] as? Int) ?? 0,
+                                     cacheURL: file,
+                                     metaURL: metaURL))
             }
         }
         return rows.sorted { $0.updated > $1.updated }

@@ -682,7 +682,7 @@ lsof -nP -iTCP:11096
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
-- [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已只读展示缓存来源/时间/大小/哈希；删除、刷新、引用检查未做。
+- [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已支持缓存列表、刷新、删除；引用检查/版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
 这些是功能完整性问题，不应挤占“NE 不崩溃、不断流、DNS 不黑洞、连接不丢”的 P0/P1 预算。
@@ -1141,3 +1141,15 @@ load-balance 候选现在会检查隧道引擎的 `health() == false` 并跳过�
 - `data/rulesets/*.txt.meta.json`
 
 展示：类型、来源、更新时间、字节数、SHA-256 前缀。当前为只读展示，未做删除/刷新/依赖引用检查。
+
+---
+
+## 23. P2 Provider 缓存写操作（2026-11-17）
+
+诊断页缓存行增加：
+
+- 刷新：订阅走 `ProxyProviderLoader.refresh`，规则集走 `RuleSetLoader.load`
+- 删除：确认后删除 cache + `.meta.json`
+- 删除后下次刷新重新下载
+
+仍未做：节点引用检查、版本回滚、并发刷新锁。
