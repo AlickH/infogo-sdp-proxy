@@ -274,7 +274,7 @@ lsof -nP -iTCP:11096
 - [ ] **改法**：
   - [x] 把“是否接管系统代理”放入 App Group 配置；主 App 只写期望状态，**不要每次切换都 `saveToPreferences`**。
   - [x] provider 在 `startTunnel` 和配置热更新时构造 `NETunnelNetworkSettings.proxySettings`，通过 `setTunnelNetworkSettings` 应用；关闭接管时传 nil 或显式 `HTTPEnabled=false/HTTPSEnabled=false`（**不要写 `socksEnabled`，该属性不存在**）。
-  - [ ] provider 应用成功后把 `proxyGeneration`/是否生效写回 App Group 或 provider 消息；UI 区分“已保存”和“已生效”。
+  - [x] provider 应用成功后把 `proxyGeneration`/是否生效写回 App Group 或 provider 消息；UI 区分“已保存”和“已生效”。已用 `proxyTakeoverApplied` + 诊断页展示。
   - [x] `exceptionList` 只能放**域名后缀**（如 `localhost`、`*.local`、`*.ts.net`），**不能放 CIDR**；IP 段的排除属于 TUN 的 `excludedRoutes`，见 P1-8。
   - [x] 关闭/断开时先让 provider 应用“无代理”设置并确认，再 `stopVPNTunnel()`；不要只改 NetTunnelProviderManager 的保存值。
   - [x] 如果 `networksetup -getwebproxy "SDP 2"` 仍显示历史值：记录为“历史服务配置残留”，与“当前流量是否走代理”分开报告；需要清理时再走删除/重建配置或 helper，不能静默宣称已清除。
