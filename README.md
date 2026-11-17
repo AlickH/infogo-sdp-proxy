@@ -408,6 +408,20 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `Tools/RelayBench`、`scripts/run-relay-bench.sh` | 原生转发基准（不经 NE） |
 | `Tools/ProxyProbe`、`scripts/run-proxy-probe.sh` | 真实节点协议验证（不经 NE） |
 | `Tools/Blake3Check` | BLAKE3 对官方向量的自检（ss2022 用） |
+| `scripts/run-profile-yaml-selftest.sh`、`Tools/ProfileYAMLSelfTest/` | 订阅解析自检：行内 map 的嵌套（reality-opts 的 short-id、ws-opts）、行内列表、引号内的逗号（14 项） |
+| `scripts/selftest-env.sh` | 自检脚本共用的头文件搜索路径与源文件清单（目录重构后只需改这一处） |
+
+#### 需要远端环境时
+
+协议连通性测试，以及需要外部服务端、多个可达地址、真实 WAN 或长时间压测的
+验证，用一台 Linux 测试机：
+
+```bash
+ssh -p 22384 root@10.0.0.2 -i ~/.ssh/id_rsa
+```
+
+该机已装 `mihomo` 与 `easytier-core`，可直接当作服务端。系统、已占用端口、
+注意事项见 **`docs/TEST-ENV.md`**。
 
 App 侧只通过 `sendProviderMessage` 与扩展通信，不走 HTTP；所有节点共用一条隧道，
 消息用 `<engine>:` 前缀寻址：

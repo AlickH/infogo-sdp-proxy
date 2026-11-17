@@ -41,6 +41,7 @@
 | App 进程 | 运行中 |
 | SDP 隧道 | **Disconnected**（有意的） |
 | 系统 DNS | 被 Tailscale / Surge 占用（`resolver #1 = 100.100.100.100`，域名解析到 `198.18.x.x`） |
+| 远端测试机 | `ssh -p 22384 root@10.0.0.2 -i ~/.ssh/id_rsa`（Debian 12 / 12 核 / 公网 `199.21.175.97`）；见 `docs/TEST-ENV.md` |
 | 工作区 | 干净 |
 
 ---
@@ -205,6 +206,10 @@ SKIP_BUILD=1 ./scripts/deploy-ui.sh
 scutil --nc stop "SDP 2"
 scutil --nc start "SDP 2"
 netstat -rn | grep "^100.64"        # 必须仍是 Tailscale 的 utun
+
+# 需要外部服务端 / 多个可达地址 / 真实 WAN 时，用远端 Linux 测试机
+# 细节见 docs/TEST-ENV.md
+ssh -p 22384 root@10.0.0.2 -i ~/.ssh/id_rsa
 ```
 
 ---
