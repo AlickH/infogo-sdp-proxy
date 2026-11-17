@@ -248,6 +248,14 @@ lsof -nP -iTCP:11096
 
 ---
 
+### P0-7 首次创建配置：先 `loadFromPreferences` 再 `saveToPreferences` 会生成 Invalid
+
+- [x] **现象**：删除旧配置后，首次创建 VPN 配置 `saveToPreferences` 成功，但 `scutil --nc list` 显示 `(Invalid)`；`startVPNTunnel` 报 `NEVPNErrorDomain error 1`。
+- [x] **根因**：`createAndStart` 在**新建**的 `NETunnelProviderManager` 上先调用 `loadFromPreferences`，磁盘上还没有配置，回读把刚设置的 `protocolConfiguration` 覆盖成空；随后 save 写出的配置缺少 provider，NE 判为 Invalid。
+- [x] **修复**：先 `saveToPreferences` 落盘，成功后再 `loadFromPreferences` 刷新 connection，然后 `startVPNTunnel`。
+- [x] **验收**：删除配置 → 重启 App → 点连接，`scutil --nc list` 显示 Connected，`SDPNE` 启动；`lsof` 同时看到 `127.0.0.1:11096` 与 `[::1]:11096`。
+- [x] **已提交**：`fix(vpn): create VPN configuration by saving before loading`。
+
 ## 2. P1：稳定性与长期运行
 
 ### P1-1 fake-IP：把“域名映射”和“flow/NAT 映射”拆开，活跃连接不可淘汰

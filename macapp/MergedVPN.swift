@@ -307,17 +307,22 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 用户得再切一次开关才生效。
         applyProxySettings(to: mgr, enabled: proxyTakeover)
         manager = mgr
-        mgr.loadFromPreferences { [weak self] err in
+        // **不要在新 manager 上先 loadFromPreferences 再 save**：
+        // 新建对象还没落盘，load 会把刚设置的 protocolConfiguration 覆盖成
+        // 空配置，save 出来就是 Invalid（NEVPNErrorDomain error 1）。
+        // 先 save，落盘后再 load 刷新 connection。
+        mgr.saveToPreferences { [weak self] error in
             guard let self else { return }
-            self.note("新建 manager 预加载 err=\(err?.localizedDescription ?? "nil")")
-            mgr.saveToPreferences { [weak self] error in
+            if let error {
+                note("创建配置失败: \(error.localizedDescription)")
+                self.apply(status: .invalid)
+                return
+            }
+            note("配置已创建（含 OnDemand）")
+            mgr.loadFromPreferences { [weak self] loadErr in
                 guard let self else { return }
-                if let error {
-                    note("创建配置失败: \(error.localizedDescription)")
-                    self.apply(status: .invalid)
-                    return
-                }
-                note("配置已创建（含 OnDemand）")
+                self.note("配置回读 err=\(loadErr?.localizedDescription ?? "nil")")
+                self.manager = mgr
                 self.attachStatusObserver()
                 self.startTunnel(mgr)
             }
