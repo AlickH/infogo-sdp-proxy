@@ -254,7 +254,10 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
             Darwin.close(fd)
             return nil
         }
-        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        // 不能把 2 秒无下行当成连接死亡：QUIC/长寿命 UDP 会空闲。
+        // 会话真正的空闲回收由 StreamProxyEngine 的 60 秒 sweep 负责；
+        // 这里的读超时只是给 recv 一个上限，避免线程永久卡死。
+        var tv = timeval(tv_sec: 60, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
                    socklen_t(MemoryLayout<timeval>.size))
         self.fd = fd

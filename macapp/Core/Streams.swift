@@ -136,7 +136,15 @@ func readExactly(_ s: ByteStream, _ n: Int) async throws -> Data {
 }
 
 /// 读到 CRLFCRLF（HTTP 头）
-func readHTTPHeaders(_ s: ByteStream, limit: Int = 65536) async throws -> Data {
+func readHTTPHeaders(_ s: ByteStream, limit: Int = 65536,
+                     timeout: TimeInterval = 10) async throws -> Data {
+    nonisolated(unsafe) let stream = s
+    let watchdog: Task<Void, Never>? = timeout > 0 ? Task {
+        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+        stream.cancel()
+    } : nil
+    defer { watchdog?.cancel() }
+
     var buf = Data()
     while buf.count < limit {
         guard let chunk = try await s.receive(max: 4096) else { break }

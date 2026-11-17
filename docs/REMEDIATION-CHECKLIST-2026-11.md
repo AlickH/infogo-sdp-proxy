@@ -95,7 +95,7 @@ lsof -nP -iTCP:11096
 | P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
 | P1-10 | **基本完成** | 串行保存、OnDemand 失败回滚、保存后 load 回读与字段校验已实测；setWanted 全字段回滚未做 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
-| P1-12 | **部分完成** | IPv4/IPv6 分片首片校验和已修并自测；UDPFlow 空闲 TTL、读头超时、日志异步未做 |
+| P1-12 | **大部分完成** | 分片校验和、UDP 空闲 60s、读头 watchdog 已修；Diag.log 异步未做 |
 
 ---
 
@@ -440,8 +440,8 @@ lsof -nP -iTCP:11096
 ### P1-12 其他数据面正确性
 
 - [x] `SourceRewriter.swift`：IPv4/IPv6 分片首片用 RFC 1624 增量更新，非首片不碰传输层字段，TCP 头/data offset 做长度保护；合成首片测试与完整重算一致。
-- [ ] `UDPFlow`/`DirectEgress`：区分 `SO_RCVTIMEO` 超时与关闭，2 秒无下行不要直接拆除长寿命 UDP/QUIC 流；用空闲 TTL（如 60 秒）而不是阻塞超时。
-- [ ] `readHTTPHeaders`：加读超时；慢速连接不能永久占用 Task。
+- [x] `UDPFlow`/`DirectEgress`：区分 `SO_RCVTIMEO` 超时与关闭，2 秒无下行不要直接拆除长寿命 UDP/QUIC 流；用空闲 TTL（如 60 秒）而不是阻塞超时。
+- [x] `readHTTPHeaders`：加读超时；慢速连接不能永久占用 Task。
 - [ ] `Diag.log`：高频日志改为批量/异步，避免全局锁 + 每行 open/close。
 
 ---
