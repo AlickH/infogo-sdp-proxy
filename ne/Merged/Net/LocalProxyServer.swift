@@ -32,9 +32,13 @@ final class LocalProxyServer: @unchecked Sendable {
 
     static let port: UInt16 = 11096
 
-    private var listener: NWListener?
+    private var listeners: [NWListener] = []
     private var running = false
     private let lock = NSLock()
+    private let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.connections")
+    private var activeConnections = 0
+    private static let maxConnections = 256
+    private static let headerTimeout: TimeInterval = 10
 
     /// 规则引擎与 UA 规则由 `MergedProvider` 注入：它们在启动隧道时才有，
     /// 而且必须与 TUN 路径用**同一份**——两条路径判定不一致会让同一个域名
@@ -60,43 +64,84 @@ final class LocalProxyServer: @unchecked Sendable {
         running = true
         lock.unlock()
 
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        guard let p = NWEndpoint.Port(rawValue: Self.port),
-              let listener = try? NWListener(using: params, on: p) else {
-            Diag.log("proxy", "本地代理监听 \(Self.port) 失败")
+        guard let p = NWEndpoint.Port(rawValue: Self.port) else {
             lock.lock(); running = false; lock.unlock()
             return
         }
-        listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state {
-                Diag.log("proxy", "本地代理监听失败：\(e.localizedDescription)")
+        // 残留的 SDP 2 服务可能指向 ::1:11096，而新配置可能用
+        // 127.0.0.1；两个回环族都监听，避免“只改一边”把代理打断。
+        for host in ["127.0.0.1", "::1"] {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: p)
+            guard let listener = try? NWListener(using: params) else {
+                Diag.log("proxy", "本地代理监听 \(host):\(Self.port) 失败")
+                continue
             }
+            listener.stateUpdateHandler = { state in
+                if case .failed(let e) = state {
+                    Diag.log("proxy", "本地代理监听失败：\(e.localizedDescription)")
+                }
+            }
+            listener.newConnectionHandler = { [weak self] conn in
+                // 双保险：即使系统/API 最终仍把 socket 绑到通配地址，
+                // 也只接受回环来源，避免 11096 变成 LAN 开放代理。
+                guard Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) else {
+                    Diag.log("proxy", "拒绝非回环来源：\(conn.endpoint)")
+                    conn.cancel()
+                    return
+                }
+                conn.start(queue: .global())
+                self?.handle(conn)
+            }
+            listener.start(queue: .global())
+            lock.lock(); listeners.append(listener); lock.unlock()
+            Diag.log("proxy", "本地 HTTP 代理监听 \(host):\(Self.port)")
         }
-        listener.newConnectionHandler = { [weak self] conn in
-            conn.start(queue: .global())
-            self?.handle(conn)
+        lock.lock()
+        let up = !listeners.isEmpty
+        if !up { running = false }
+        lock.unlock()
+        if !up {
+            Diag.log("proxy", "本地代理没有可用的 loopback 监听")
         }
-        listener.start(queue: .global())
-        self.listener = listener
-        Diag.log("proxy", "本地 HTTP 代理监听 :\(Self.port)")
     }
 
     func stop() {
         lock.lock()
         guard running else { lock.unlock(); return }
         running = false
+        let current = listeners
+        listeners = []
         lock.unlock()
-        listener?.cancel()
-        listener = nil
+        for listener in current { listener.cancel() }
         Diag.log("proxy", "本地 HTTP 代理已停止")
     }
 
     // MARK: - 连接处理
 
     private func handle(_ conn: NWConnection) {
+        var allowed = false
+        connQueue.sync {
+            if activeConnections < Self.maxConnections {
+                activeConnections += 1
+                allowed = true
+            }
+        }
+        guard allowed else {
+            conn.cancel()
+            return
+        }
+
         Task {
+            defer {
+                connQueue.sync { activeConnections -= 1 }
+            }
             let client = SocketStream(conn: conn)
+            let timeout = DispatchWorkItem { conn.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.headerTimeout,
+                                             execute: timeout)
+            defer { timeout.cancel() }
             do {
                 let head = try await readHTTPHeaders(client)
                 guard let text = String(data: head, encoding: .utf8) else {
@@ -116,9 +161,12 @@ final class LocalProxyServer: @unchecked Sendable {
                     conn.cancel(); return
                 }
 
-                let hp = target.split(separator: ":")
-                let host = String(hp[0])
-                let port = UInt16(hp.count > 1 ? (UInt16(hp[1]) ?? 443) : 443)
+                guard let authority = Self.parseAuthority(target) else {
+                    try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                    conn.cancel(); return
+                }
+                let host = authority.host
+                let port = authority.port
                 let ua = Self.userAgent(from: lines)
 
                 let upstream = try await openUpstream(host: host, port: port, userAgent: ua)
@@ -133,6 +181,31 @@ final class LocalProxyServer: @unchecked Sendable {
                 conn.cancel()
             }
         }
+    }
+
+    private static func isLoopback(_ endpoint: NWEndpoint?) -> Bool {
+        guard case let .hostPort(host, _)? = endpoint else { return false }
+        let text = "\(host)"
+        return text == "127.0.0.1" || text == "::1" || text == "localhost"
+            || text.hasPrefix("::ffff:127.")
+    }
+
+    /// CONNECT 的 authority-form 必须带端口；这里严格按 RFC 9110 解析，
+    /// 不做“缺端口就当 443”的兜底。
+    static func parseAuthority(_ text: String) -> (host: String, port: UInt16)? {
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else { return nil }
+            let host = String(text[text.index(after: text.startIndex)..<close])
+            guard !host.isEmpty else { return nil }
+            let rest = text[text.index(after: close)...]
+            guard rest.hasPrefix(":"),
+                  let port = UInt16(rest.dropFirst()) else { return nil }
+            return (host, port)
+        }
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty,
+              let port = UInt16(parts[1]) else { return nil }
+        return (String(parts[0]), port)
     }
 
     private static func userAgent(from lines: [String]) -> String? {

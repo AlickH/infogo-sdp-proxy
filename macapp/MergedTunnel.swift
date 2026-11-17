@@ -156,9 +156,10 @@ final class MergedTunnel: @unchecked Sendable {
     /// 导致 WG/TS 的流量全被丢弃、看起来像功能失效。
     ///
     /// 启动时无条件按内存状态重写一次，让文件永远反映真实配置。
-    func syncSharedConfig() {
+    @discardableResult
+    func syncSharedConfig() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        SharedStore.writeConfig(providerConfigurationLocked())
+        return SharedStore.writeConfigIfChanged(providerConfigurationLocked())
     }
 
     /// 用户配置的直连网段（CIDR）

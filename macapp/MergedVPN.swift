@@ -72,8 +72,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         autoStart = UserDefaults.standard.object(forKey: Self.autoStartKey) == nil
             ? true
             : UserDefaults.standard.bool(forKey: Self.autoStartKey)
+        // 默认关闭：OnDemand 默认开启会让“点断开”1 秒后又被系统拉回，
+        // 用户会认为 VPN/系统代理关不掉。需要自动连接的场景由用户显式开启。
         onDemand = UserDefaults.standard.object(forKey: Self.onDemandKey) == nil
-            ? true
+            ? false
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
         // 默认关闭：接管系统代理会改变所有 App 的行为，且我们不希望用户
         // 一装就发现「部分 App 连不上」——那类问题排查成本很高。
@@ -112,11 +114,22 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             // 代理设置要在所有「是否拉起隧道」分支之前同步：隧道已在运行时
             // 走的是「仅显示状态」那条 return，放在后面就永远执行不到。
             self.syncProxySettingsIfNeeded(mgr)
-            // 把「按需连接」的用户设置同步进配置（不一致时才 save）。
-            // 之前这个方法定义了却没人调用，导致界面上的开关是摆设、
-            // 系统里的 OnDemandEnabled 永远是 FALSE。
+            // 用户上一次是主动关闭：不得在下次启动时把 OnDemand 重新打开，
+            // 否则系统会立刻把隧道拉回来，表现为“关了 App 又自己连上”。
+            guard self.autoStart else {
+                if mgr.isOnDemandEnabled {
+                    mgr.isOnDemandEnabled = false
+                    mgr.saveToPreferences { _ in
+                        self.note("用户未开启 VPN，暂停 OnDemand")
+                    }
+                }
+                if mgr.connection.status == .connected
+                    || mgr.connection.status == .connecting {
+                    mgr.connection.stopVPNTunnel()
+                }
+                return
+            }
             self.applyOnDemandSetting(to: mgr)
-            guard self.autoStart else { return }
             guard mgr.connection.status != .connected,
                   mgr.connection.status != .connecting else {
                 self.note("隧道已在运行，仅显示状态")
@@ -154,11 +167,37 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                     self.createAndStart()
                     return
                 }
-                self.startTunnel(mgr)
+                // 手动开启时恢复 OnDemand；规则保留，不覆盖用户配置。
+                if self.onDemand {
+                    if (mgr.onDemandRules ?? []).isEmpty {
+                        Self.applyOnDemandRule(to: mgr, enabled: true)
+                    } else {
+                        mgr.isOnDemandEnabled = true
+                    }
+                    mgr.saveToPreferences { [weak self] err in
+                        if let err { self?.note("恢复 OnDemand 失败: \(err.localizedDescription)") }
+                        self?.startTunnel(mgr)
+                    }
+                } else {
+                    self.startTunnel(mgr)
+                }
             }
         } else {
-            loadManager { mgr in
-                mgr?.connection.stopVPNTunnel()
+            loadManager { [weak self] mgr in
+                guard let self, let mgr else { return }
+                // 只暂停 OnDemand，不清空用户配置的 rules；否则“手动断开”
+                // 会把用户设置的自动连接规则永久删掉。
+                let needSave = mgr.isOnDemandEnabled
+                if needSave { mgr.isOnDemandEnabled = false }
+                let stop = { mgr.connection.stopVPNTunnel() }
+                if needSave {
+                    mgr.saveToPreferences { [weak self] err in
+                        if let err { self?.note("暂停 OnDemand 失败: \(err.localizedDescription)") }
+                        stop()
+                    }
+                } else {
+                    stop()
+                }
             }
         }
     }
@@ -309,7 +348,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
         guard hasRule != onDemand else { return }
         note("同步 OnDemand：\(hasRule)→\(onDemand)")
-        Self.applyOnDemandRule(to: mgr, enabled: onDemand)
+        if onDemand {
+            if (mgr.onDemandRules ?? []).isEmpty {
+                Self.applyOnDemandRule(to: mgr, enabled: true)
+            } else {
+                mgr.isOnDemandEnabled = true
+            }
+        } else {
+            // 只暂停，不删除用户配置的 rules。
+            mgr.isOnDemandEnabled = false
+        }
         mgr.saveToPreferences { [weak self] err in
             if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
             else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
@@ -347,7 +395,16 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         UserDefaults.standard.set(value, forKey: Self.onDemandKey)
         loadManager { [weak self] mgr in
             guard let self, let mgr else { return }
-            Self.applyOnDemandRule(to: mgr, enabled: value)
+            if value {
+                if (mgr.onDemandRules ?? []).isEmpty {
+                    Self.applyOnDemandRule(to: mgr, enabled: true)
+                } else {
+                    mgr.isOnDemandEnabled = true
+                }
+            } else {
+                // 保留 rules，只关闭自动连接。
+                mgr.isOnDemandEnabled = false
+            }
             mgr.saveToPreferences { [weak self] err in
                 if let err { self?.note("应用 OnDemand 失败: \(err.localizedDescription)") }
                 else { self?.note("OnDemand 已设为 \(value)") }

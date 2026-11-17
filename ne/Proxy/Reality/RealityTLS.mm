@@ -800,6 +800,9 @@ void RTLSClient::setupTransport() {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    // 裸 send 在 macOS 上没有 MSG_NOSIGNAL；不设这个，对端关闭时
+    // EPIPE 会先触发 SIGPIPE，把整个 NE 进程带走。
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     int bufSize = 2 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, sizeof(bufSize));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, sizeof(bufSize));

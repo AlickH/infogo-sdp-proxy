@@ -379,15 +379,12 @@ final class PacketDispatcher {
                 if self.isSkipped(domain) { return .pass }
                 return self.decideDNS(domain: domain, port: port)
             }
-            // 熔断：上游连续失败时把 DNS 退回系统设置，让用户至少能上网。
-            //
-            // 这是「不依赖本模块正确性」的兜底——DNS 接管一旦出问题，
-            // 整机所有解析都会失败，而那时用户连诊断都做不了。宁可放弃
-            // 域名规则，也不能让网络不可用。
-            proxy.onCircuitBreak = { [weak self] reason in
-                guard let self else { return }
-                Diag.log("dns", "熔断触发：\(reason)")
-                self.breakDNS(reason: reason)
+            // 上游连续失败只记录健康事件，**不要在运行时偷偷关闭 DNS 接管**。
+            // 那会改变用户的 DNS 隐私/分流策略，并让已缓存的 fake-IP 与
+            // 新解析进入两种状态。真正的恢复靠上游冷却/半开探测；查询本身
+            // 由 DnsProxy 超时后回 SERVFAIL。
+            proxy.onCircuitBreak = { reason in
+                Diag.log("dns", "上游连续失败：\(reason)（保持接管，不做自动回落）")
             }
             proxy.magicAnswer = { [weak self] query in
                 self?.answerMagicDNS(query)
@@ -734,8 +731,7 @@ final class PacketDispatcher {
         // 它们不该有第二种归宿，直接丢弃最安全（应用会自己重试）。
         guard dst == dnsAddrU32 else { return false }
 
-        guard let proxy = lock.withLock({ dnsProxy }),
-              packet.count > 28, packet[9] == 17 else { return true }
+        guard packet.count > 28, packet[9] == 17 else { return true }
 
         let ihl = Int(packet[0] & 0x0F) * 4
         guard packet.count > ihl + 8 else { return true }
@@ -744,6 +740,16 @@ final class PacketDispatcher {
 
         let payload = packet[(ihl + 8)...]
         guard !payload.isEmpty else { return true }
+
+        guard let proxy = lock.withLock({ dnsProxy }) else {
+            // 没有代理时不能静默丢包：回 SERVFAIL，应用可以立即重试，
+            // 而不是等十几秒超时。DNS 接管状态由显式配置控制，不在这里改。
+            if let body = DnsMessage.servfail(query: Data(payload)),
+               let reply = Self.buildUDPReply(query: packet, payload: body) {
+                flow.writePackets([reply], withProtocols: [NSNumber(value: AF_INET)])
+            }
+            return true
+        }
 
         // 异步解析；别的包继续转发，不阻塞数据面
         proxy.handle(query: Data(payload)) { [weak self] response in

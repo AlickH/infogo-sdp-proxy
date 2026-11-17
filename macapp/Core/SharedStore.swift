@@ -51,8 +51,29 @@ enum SharedStore {
 
     static func writeConfig(_ payload: [String: Any]) {
         guard let url = configURL,
-              let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+              let data = try? JSONSerialization.data(withJSONObject: payload,
+                                                     options: [.sortedKeys]) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    /// 内容不变就不写，避免 App 启动时无条件刷新 mtime，触发 NE 热应用。
+    ///
+    /// 使用 sortedKeys 让同一份字典得到稳定字节序；读端只关心内容，不关心
+    /// 键顺序。返回 true 表示实际写入。
+    @discardableResult
+    static func writeConfigIfChanged(_ payload: [String: Any]) -> Bool {
+        guard let url = configURL,
+              let data = try? JSONSerialization.data(withJSONObject: payload,
+                                                     options: [.sortedKeys]) else {
+            return false
+        }
+        if let old = try? Data(contentsOf: url), old == data { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     static func readConfig() -> [String: Any]? {

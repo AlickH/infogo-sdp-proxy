@@ -43,9 +43,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         atexit {
             Diag.log("lifecycle", "进程 atexit 退出")
         }
-        for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE] {
+        // SIGPIPE 不能走“记录后 re-raise”：任何裸 socket 的 EPIPE 都会
+        // 把整个 NE 进程杀掉。写入侧改用 SO_NOSIGPIPE（见 RealityTLS），
+        // 这里再忽略一次作为进程级兜底。
+        signal(SIGPIPE, SIG_IGN)
+        for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
             signal(sig) { signo in
-                Diag.log("lifecycle", "收到信号 \(signo)")
+                // 信号 handler 里不能做锁/文件/日期格式化；只写 stderr。
+                let message = "SDPNE received terminating signal\n"
+                _ = message.withCString {
+                    write(STDERR_FILENO, $0, strlen($0))
+                }
                 // 恢复默认处理并重新投递，让进程正常终止
                 signal(signo, SIG_DFL)
                 raise(signo)
@@ -206,13 +214,21 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 注意：**没有心跳**。UI 判断隧道状态用 NEVPNStatus，那是系统给的
         // 实时值，不需要扩展持续写文件自证活着（扩展一死文件就再也不更新，
         // 靠它判断存活必然失真）。state.json 只为展示引擎细节而写。
+        // 记录启动时读到的配置 mtime：首轮心跳不能把“启动时刚读过的配置”
+        // 再当成一次变更，否则每次拉起隧道都会多一次热应用/网络设置下发。
+        if let url = SharedStore.configURL,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let stamp = attrs[.modificationDate] as? Date {
+            lastConfigStamp = stamp
+        }
         heartbeatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         heartbeatTimer?.schedule(deadline: .now(), repeating: 1)
         heartbeatTimer?.setEventHandler { [weak self] in
             guard let self else { return }
             self.consumeConfigIfChanged()
         }
-        heartbeatTimer?.resume()
+        // 注意：不在这里 resume。必须等首次 setTunnelNetworkSettings 和
+        // 引擎启动完成后再开心跳，否则首轮热应用会和初始设置并发下发。
 
         diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         diagTimer?.schedule(deadline: .now() + 2, repeating: 2)
@@ -275,6 +291,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                              engineList.map { "\($0.name)=\($0.routes.count)路由" }
                                  .joined(separator: " "))
                 }
+                self.heartbeatTimer?.resume()
                 completionHandler(startError)
             }
         }
@@ -425,6 +442,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             guard let self else { completion("error:released"); return }
             let settings = d.buildSettings()
             let fingerprint = d.settingsFingerprint()
+            // 引擎/规则已经在上面完成更新；这里只决定是否需要重下网络设置。
+            // 网络设置没变时绝不能再次 setTunnelNetworkSettings——那会重置
+            // 整条 utun，把正在传的 WG/TS/TCP 连接一起打断。
+            if fingerprint == self.appliedFingerprint {
+                d.startDNS()
+                Diag.log("merged", "热更新完成（网络设置未变）引擎=\(next.map(\.name).joined(separator: ","))")
+                completion("ok:networkUnchanged,engines=\(next.map(\.name).joined(separator: ","))")
+                return
+            }
             self.setTunnelNetworkSettings(settings) { error in
                 if let error {
                     Diag.log("merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
