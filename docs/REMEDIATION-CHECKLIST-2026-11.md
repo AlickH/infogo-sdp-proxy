@@ -78,7 +78,7 @@ lsof -nP -iTCP:11096
 |---|---|---|
 | P0-0 | **诊断完成，已清理** | 发现大量旧 build 副本注册；已清理 build 旧产物（53G→421M），仅剩 /Applications 与当前 DerivedData |
 | P0-1 | **已完成主体** | 内容比较、首轮心跳、网络指纹、UI 重开不重置已验证；串行入口/分层指纹未做 |
-| P0-2 | **已完成主体** | 默认关闭、保留 rules、手动关闭不自动恢复；保存串行化未做 |
+| P0-2 | **已完成** | OnDemand 开启时菜单断开 30s 保持 Disconnected、rules 保留；重开不自动连；菜单连接后 OnDemand 恢复 |
 | P0-3 | **已完成** | 严格 CONNECT、双回环监听、限额/超时、回环来源校验；已实测 400 + 双监听 |
 | P0-4 | **代码已完成，部分验收** | SIGPIPE 忽略 + REALITY `SO_NOSIGPIPE`；REALITY 自检通过，RST 场景未单独测 |
 | P0-5 | **部分完成** | 不再自动关闭接管、无 proxy 回 SERVFAIL；上游健康/协议面未做 |
@@ -175,11 +175,11 @@ lsof -nP -iTCP:11096
   - [x] `setWanted(false)`：先 `loadManager`，只把 `isOnDemandEnabled = false`，**保留用户配置的 `onDemandRules`**，保存成功后再 `stopVPNTunnel()`。不要清空规则：手动断开只应暂停自动连接，不应删除用户设置。
   - [x] `setWanted(true)`：如果 `onDemand == true`，把 `isOnDemandEnabled = true` 恢复（规则仍在），必要时保存，再 `startVPNTunnel()`；否则直接启动。
   - [x] `restore()`：**只有 `autoStart == true` 时才调用 `applyOnDemandSetting`**；`autoStart == false`（用户主动关过）不得在下次启动时重新打开 OnDemand。
-  - [ ] `setOnDemand` 与 `setWanted` 串行化（同一个 `DispatchQueue` 或 actor），避免两个 `saveToPreferences` 并发；保存失败时回滚 `onDemand` 与 UserDefaults。
+  - [x] `setOnDemand` 与 `setWanted` 串行化（同一个 `DispatchQueue` 或 actor），避免两个 `saveToPreferences` 并发；保存失败时回滚 `onDemand` 与 UserDefaults。
 - [ ] **验收**：
-  - [ ] OnDemand 开启时点“断开 VPN”，状态停在 5→1，30 秒内不回 2。
-  - [ ] 退出并重开 App，VPN 保持用户最后一次的“关”状态，不被 OnDemand 拉起。
-  - [ ] 再点“连接 VPN”，OnDemand 恢复为用户设置。
+  - [x] OnDemand 开启时点“断开 VPN”，状态停在 5→1，30 秒内不回 2。
+  - [x] 退出并重开 App，VPN 保持用户最后一次的“关”状态，不被 OnDemand 拉起。
+  - [x] 再点“连接 VPN”，OnDemand 恢复为用户设置。
 - [ ] **待实测前提**：`saveToPreferences` 在已连接时是否重建会话，当前是代码注释/经验判断，不是本清单已证实的结论。先做一次 A/B：已连接时改 OnDemand 保存，观察 `NEVPNStatus` 是否 3→5→2；再决定是“先保存再 stop”还是“先 stop 再保存”。
 - [ ] **风险**：如果实测会重建，因紧接着就是 stop 可接受；如果不会，则不要引入多余的 stop/save 顺序。不要用“先 stop 再改配置”掩盖未验证的假设。
 
