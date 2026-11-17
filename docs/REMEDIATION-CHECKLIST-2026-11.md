@@ -678,7 +678,7 @@ lsof -nP -iTCP:11096
 
 ### 11.3 继续放 P2 的能力
 
-- [ ] SOCKS5 TCP / UDP ASSOCIATE；
+- [~] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 已实现 DIRECT 子集并通过 DNS 查询验证，代理 UDP 未实现。
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
 - [ ] 策略组 select/url-test/fallback/load-balance/relay/persistent 的完整实现；
@@ -923,3 +923,17 @@ recv tick-5 ... tick-15
 连接持续 15 秒以上未 reset，超过旧引擎 12 秒的排空窗口；恢复 profile 后新连接正常。
 
 P1-21 完成。
+
+---
+
+## 17. P2 SOCKS5 UDP ASSOCIATE（2026-11-17，DIRECT 子集）
+
+- `LocalProxyServer` 增加 SOCKS5 `CMD=3 UDP ASSOCIATE`。
+- 分配 `127.0.0.1` 随机 UDP relay，返回 BND.ADDR/PORT。
+- 仅支持规则判定为 `DIRECT` 的目标；代理/隧道目标数据包会丢弃并记日志。
+- 实测：临时加 `IP-CIDR,1.1.1.1/32,DIRECT`，通过 SOCKS5 UDP 发 DNS 查询：
+  ```text
+  assoc reply 050000017f000001cf11
+  recv 71 bytes, dnsid=1234, ancount=2
+  ```
+- 测试后已恢复 profile；P2 的“代理 UDP”仍未实现，因此该项只算 DIRECT 子集。

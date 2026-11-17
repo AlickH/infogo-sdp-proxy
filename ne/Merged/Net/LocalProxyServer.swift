@@ -298,7 +298,17 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
                 try await client.send(Data([5, 0]))
                 let req = try await readExactly(client, 4)
-                guard req[0] == 5, req[1] == 1 else {
+                guard req[0] == 5 else {
+                    try? await client.send(Data([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
+                    throw LocalProxyError.badRequest
+                }
+                if req[1] == 3 {
+                    // UDP ASSOCIATE：请求里的地址是客户端预期源，允许 0.0.0.0:0。
+                    _ = try? await Self.readSocksTarget(client, atyp: req[3])
+                    try await handleUDPAssociate(client)
+                    return
+                }
+                guard req[1] == 1 else {
                     try? await client.send(Data([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
                     throw LocalProxyError.badRequest
                 }
@@ -344,6 +354,165 @@ final class LocalProxyServer: @unchecked Sendable {
                 conn.cancel()
             }
         }
+    }
+
+    private static func readSocksTarget(_ client: SocketStream, atyp: UInt8) async throws -> (String, UInt16) {
+        let host: String
+        switch atyp {
+        case 1:
+            let b = try await readExactly(client, 4)
+            host = b.map(String.init).joined(separator: ".")
+        case 3:
+            let len = Int(try await readExactly(client, 1)[0])
+            let b = try await readExactly(client, len)
+            guard let h = String(data: Data(b), encoding: .utf8), !h.isEmpty else {
+                throw LocalProxyError.badRequest
+            }
+            host = h
+        case 4:
+            let b = try await readExactly(client, 16)
+            var addr = in6_addr()
+            b.withUnsafeBytes { raw in
+                withUnsafeMutableBytes(of: &addr) { dst in dst.copyBytes(from: raw) }
+            }
+            var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &out, socklen_t(INET6_ADDRSTRLEN))
+            host = String(cString: out)
+        default:
+            throw LocalProxyError.badRequest
+        }
+        let pb = try await readExactly(client, 2)
+        return (host, UInt16(pb[0]) << 8 | UInt16(pb[1]))
+    }
+
+    /// SOCKS5 UDP ASSOCIATE（IPv4 DIRECT 子集）。
+    ///
+    /// 代理 UDP 需要流式引擎的 SOCKS UDP 接口；当前先支持 DIRECT，避免把
+    /// UDP 包误送给 TCP 出口。非 DIRECT 目标返回成功但数据包丢弃并记日志。
+    private func handleUDPAssociate(_ client: SocketStream) async throws {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { throw LocalProxyError.badRequest }
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        guard bind(fd, withUnsafePointer(to: &addr) { UnsafeRawPointer($0).assumingMemoryBound(to: sockaddr.self) },
+                   socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 else {
+            throw LocalProxyError.badRequest
+        }
+        var bound = sockaddr_in()
+        var blen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        guard getsockname(fd, withUnsafeMutablePointer(to: &bound) {
+            UnsafeMutableRawPointer($0).assumingMemoryBound(to: sockaddr.self)
+        }, &blen) == 0 else { throw LocalProxyError.badRequest }
+        let port = UInt16(bigEndian: bound.sin_port)
+        try await client.send(Data([5, 0, 0, 1, 127, 0, 0, 1,
+                                    UInt8(port >> 8), UInt8(port & 0xff)]))
+        Diag.log("proxy", "[SOCKS5] UDP ASSOCIATE 127.0.0.1:\(port)（DIRECT only）")
+
+        final class UDPState: @unchecked Sendable {
+            let addr = UnsafeMutablePointer<sockaddr_in>.allocate(capacity: 1)
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            var known = false
+            init() { addr.initialize(to: sockaddr_in()) }
+        }
+        let state = UDPState()
+        let thread = Thread { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 65535)
+            while self?.running == true {
+                var src = sockaddr_in()
+                var slen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &src) { srcPtr -> Int in
+                    recvfrom(fd, &buf, buf.count, 0,
+                             UnsafeMutableRawPointer(srcPtr).assumingMemoryBound(to: sockaddr.self),
+                             &slen)
+                }
+                guard n > 0 else { break }
+                // 客户端发来的 SOCKS5 UDP 头：RSV(2) FRAG(1) ATYP...
+                if n >= 10, buf[0] == 0, buf[1] == 0, buf[2] == 0, buf[3] == 0x01 {
+                    state.addr.pointee = src
+                    state.len = slen
+                    state.known = true
+                    let host = "\(buf[4]).\(buf[5]).\(buf[6]).\(buf[7])"
+                    let p = UInt16(buf[8]) << 8 | UInt16(buf[9])
+                    let payload = Data(buf[10..<n])
+                    if !(self?.udpDirectAllowed(host: host, port: p) ?? false) {
+                        continue
+                    }
+                    guard let transport = DirectUDPTransport(host: host, port: p) else {
+                        Diag.log("proxy", "[SOCKS5-UDP] 直连出口创建失败 \(host):\(p)")
+                        continue
+                    }
+                    if let e = transport.send(payload, host: host, port: p) {
+                        Diag.log("proxy", "[SOCKS5-UDP] 发送失败 \(host):\(p) \(e)")
+                        transport.close(); continue
+                    }
+                    // 每个目标一个物理网卡绑定的 UDP 出口，回包再封 SOCKS5 头给客户端。
+                    Thread {
+                        while self?.running == true {
+                            guard let r = transport.receive() else { break }
+                            var header = Data([0, 0, 0, 1])
+                            let ip = IPPrefix.parseIP(host) ?? 0
+                            header.append(UInt8((ip >> 24) & 0xff))
+                            header.append(UInt8((ip >> 16) & 0xff))
+                            header.append(UInt8((ip >> 8) & 0xff))
+                            header.append(UInt8(ip & 0xff))
+                            header.append(UInt8(p >> 8)); header.append(UInt8(p & 0xff))
+                            header.append(r.payload)
+                            _ = header.withUnsafeBytes { raw in
+                                sendto(fd, raw.baseAddress, raw.count, 0,
+                                       UnsafeMutableRawPointer(state.addr)
+                                           .assumingMemoryBound(to: sockaddr.self), state.len)
+                            }
+                        }
+                        transport.close()
+                    }.start()
+                } else if state.known, self?.running == true {
+                    // 目标回包 → 封装成 SOCKS5 UDP 响应交给客户端。
+                    guard buf.count >= 0 else { continue }
+                    let payload = Data(buf[0..<n])
+                    var header = Data([0, 0, 0, 0x01,
+                                       UInt8((src.sin_addr.s_addr >> 0) & 0xff),
+                                       UInt8((src.sin_addr.s_addr >> 8) & 0xff),
+                                       UInt8((src.sin_addr.s_addr >> 16) & 0xff),
+                                       UInt8((src.sin_addr.s_addr >> 24) & 0xff),
+                                       UInt8(src.sin_port >> 8), UInt8(src.sin_port & 0xff)])
+                    header.append(payload)
+                    _ = header.withUnsafeBytes { raw in
+                        sendto(fd, raw.baseAddress, raw.count, 0,
+                               UnsafeMutableRawPointer(state.addr).assumingMemoryBound(to: sockaddr.self), state.len)
+                    }
+                }
+            }
+        }
+        thread.start()
+
+        // 控制连接关闭 = 关联结束。RFC 1928：TCP 控制连接保持到 UDP 不再需要。
+        while running {
+            guard let data = try? await client.receive(max: 1), data != nil else { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        state.addr.deallocate()
+    }
+
+    private func udpDirectAllowed(host: String, port: UInt16) -> Bool {
+        let (engine, skip, direct): (RuleEngine?, [String], [String]) = {
+            lock.lock(); defer { lock.unlock() }
+            return (ruleEngine, skipProxy, directRoutes)
+        }()
+        if Self.isSkipped(host, skipProxy: skip, directRoutes: direct) { return true }
+        guard let engine else { return true }
+        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
+                               port: port, domain: host, ipProtocol: 17)
+        guard let matched = engine.matchedRule(for: ctx) else {
+            switch engine.finalOutbound {
+            case .direct, .none: return true
+            default: return false
+            }
+        }
+        if case .direct = engine.outbound(for: matched) { return true }
+        return false
     }
 
     private static func isLoopback(_ endpoint: NWEndpoint?) -> Bool {
