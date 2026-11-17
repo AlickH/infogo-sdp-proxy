@@ -90,7 +90,8 @@ lsof -nP -iTCP:11096
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
-| P1-7/8/9/10/11/12 | 未开始/部分 | 见对应章节 |
+| P1-7 | **部分完成** | 明文 HTTP absolute-form 已实测；MatchContext IP 已修；skipProxy/鉴权未做 |
+| P1-8/9/10/11/12 | 未开始/部分 | 见对应章节 |
 
 ---
 
@@ -358,18 +359,18 @@ lsof -nP -iTCP:11096
 ### P1-7 本地代理能力与规则一致性
 
 - [ ] **问题**：
-  - [ ] 只支持 CONNECT，明文 HTTP 一律 501。
-  - [ ] `LocalProxyServer.swift:169` 的 `MatchContext(destination: 0)` 让 IP-CIDR/GEOIP/PROTOCOL 规则失效。
+  - [x] 只支持 CONNECT，明文 HTTP 一律 501。
+  - [x] `LocalProxyServer.swift:169` 的 `MatchContext(destination: 0)` 让 IP-CIDR/GEOIP/PROTOCOL 规则失效。
   - [ ] `skipProxy` 只用于 TUN，本地代理不读。
   - [ ] 无连接上限、无头读取超时、无鉴权。
 - [ ] **改法**：
-  - [ ] 实现 absolute-form 明文 HTTP：解析 `GET http://host/path`，改为 origin-form 后转发，回程原样 relay。
-  - [ ] 构造 `MatchContext` 时：host 是 IP 字面量则解析成 UInt32；`ipProtocol=6`；域名规则正常。
+  - [x] 实现 absolute-form 明文 HTTP：解析 `GET http://host/path`，改为 origin-form 后转发，回程原样 relay。
+  - [x] 构造 `MatchContext` 时：host 是 IP 字面量则解析成 UInt32；`ipProtocol=6`；域名规则正常。
   - [ ] `skipProxy`/`directRoutes` 中的域名单也要在本地代理路径生效；命中 tunnel 引擎时不要 502，至少让 exceptionList 提前排除，或在本地代理里回明确错误并记录。
-  - [ ] 增加连接数上限、头大小/读取超时、可选 SOCKS5（P2）。
+  - [x] 增加连接数上限、头大小/读取超时、可选 SOCKS5（P2）。
   - [ ] LAN 访问改为显式 opt-in + 鉴权；默认只绑 loopback。
 - [ ] **验收**：
-  - [ ] 开启代理接管后，`http://` 站点可访问，不再 501。
+  - [x] 开启代理接管后，`http://` 站点可访问，不再 501。
   - [ ] `IP-CIDR,...,REJECT` 规则对本地代理流量同样生效。
   - [ ] 慢速连接不会永久占用资源。
 

@@ -142,6 +142,7 @@ final class LocalProxyServer: @unchecked Sendable {
             DispatchQueue.global().asyncAfter(deadline: .now() + Self.headerTimeout,
                                              execute: timeout)
             defer { timeout.cancel() }
+            var methodLabel = "CONNECT"
             do {
                 let head = try await readHTTPHeaders(client)
                 guard let text = String(data: head, encoding: .utf8) else {
@@ -154,11 +155,27 @@ final class LocalProxyServer: @unchecked Sendable {
                 let method = String(parts[0])
                 let target = String(parts[1])
 
-                guard method == "CONNECT" else {
-                    // 明文 HTTP 用 absolute-form 也能处理，但缺省场景几乎都是
-                    // CONNECT；不支持时明确回 501，不静默挂起。
-                    try? await client.send(Data("HTTP/1.1 501 Not Implemented\r\n\r\n".utf8))
-                    conn.cancel(); return
+                if method != "CONNECT" {
+                    methodLabel = "HTTP"
+                    // 明文 HTTP：客户端发 absolute-form（GET http://host/path）。
+                    // 转成 origin-form 后直接转发，响应也原样回给客户端。
+                    guard let req = Self.parseHTTPProxyTarget(target) else {
+                        try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                        conn.cancel(); return
+                    }
+                    let ua = Self.userAgent(from: lines)
+                    let upstream = try await openUpstream(host: req.host, port: req.port,
+                                                          userAgent: ua)
+                    let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
+                                                    authority: req.authority)
+                    guard !head.isEmpty else {
+                        try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                        conn.cancel(); return
+                    }
+                    try await upstream.send(Data(head.utf8))
+                    Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
+                    await relay(client, upstream)
+                    return
                 }
 
                 guard let authority = Self.parseAuthority(target) else {
@@ -174,7 +191,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 await relay(client, upstream)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
-                Diag.log("proxy", "[CONNECT] \(rejected ? "被规则拒绝" : "失败")：\(error)")
+                Diag.log("proxy", "[\(methodLabel)] \(rejected ? "被规则拒绝" : "失败")：\(error)")
                 // 403 让客户端知道是主动拦截；502 会被当成上游故障并反复重试
                 let status = rejected ? "403 Forbidden" : "502 Bad Gateway"
                 try? await client.send(Data(("HTTP/1.1 " + status + "\r\n\r\n").utf8))
@@ -188,6 +205,44 @@ final class LocalProxyServer: @unchecked Sendable {
         let text = "\(host)"
         return text == "127.0.0.1" || text == "::1" || text == "localhost"
             || text.hasPrefix("::ffff:127.")
+    }
+
+    /// 解析明文 HTTP 代理的 absolute-form：http://host[:port]/path?query。
+    /// 只接受 http；https 必须先 CONNECT。
+    static func parseHTTPProxyTarget(_ target: String)
+        -> (host: String, port: UInt16, path: String, authority: String)? {
+        guard let comps = URLComponents(string: target),
+              comps.scheme?.lowercased() == "http",
+              let host = comps.host, !host.isEmpty else { return nil }
+        let port = comps.port ?? 80
+        guard let p = UInt16(exactly: port) else { return nil }
+        var path = comps.percentEncodedPath
+        if path.isEmpty { path = "/" }
+        if let q = comps.percentEncodedQuery { path += "?" + q }
+        let authority = comps.port == nil ? host : "\(host):\(port)"
+        return (host, p, path, authority)
+    }
+
+    /// 把 absolute-form 请求头改成 origin-form；去掉只对代理有意义的头。
+    private static func rewriteHTTPHead(lines: [String], path: String,
+                                       authority: String) -> String {
+        guard let first = lines.first else { return "" }
+        let parts = first.split(separator: " ", maxSplits: 2,
+                                omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return "" }
+        var out = ["\(parts[0]) \(path) \(parts[2])"]
+        var hasHost = false
+        for line in lines.dropFirst() {
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+            if lower.hasPrefix("proxy-connection:") || lower.hasPrefix("proxy-authorization:") {
+                continue
+            }
+            if lower.hasPrefix("host:") { hasHost = true }
+            out.append(line)
+        }
+        if !hasHost { out.append("Host: \(authority)") }
+        return out.joined(separator: "\r\n") + "\r\n\r\n"
     }
 
     /// CONNECT 的 authority-form 必须带端口；这里严格按 RFC 9110 解析，
@@ -239,7 +294,10 @@ final class LocalProxyServer: @unchecked Sendable {
         }
 
         // 2) 交给规则引擎：与 TUN 路径完全相同的判定逻辑。
-        let ctx = MatchContext(destination: 0, port: port, domain: host)
+        // host 是 IP 字面量时必须有真实 destination，否则 IP-CIDR/GEOIP
+        // 规则在本地代理路径上永远匹配不到（destination 恒为 0）。
+        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
+                               port: port, domain: host, ipProtocol: 6)
         guard let engine else {
             return try await direct(host: host, port: port)
         }
