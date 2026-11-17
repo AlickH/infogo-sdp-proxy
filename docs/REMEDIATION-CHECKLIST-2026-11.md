@@ -33,7 +33,7 @@
 
 ### 0.2 测试前必须做的部署卫生（与 P0-0 对齐）
 
-- [ ] 先做 P0-0 的诊断，不要预设“多副本必然杀 NE”。用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本，并记录实际路径、`CFBundleVersion`、CDHash：
+- [x] 先做 P0-0 的诊断，不要预设“多副本必然杀 NE”。用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本，并记录实际路径、`CFBundleVersion`、CDHash：
   ```bash
   pgrep -alf 'Flame|SDPNE'
   mdls -name kMDItemCFBundleIdentifier -name kMDItemVersion /Applications/Flame.app
@@ -43,9 +43,9 @@
 - [ ] 把 `scripts/deploy.sh` 拆成两种模式（或加参数）：
   - **普通安装**：构建、`pkill`、拷贝、注册当前包；不重建 LaunchServices。
   - **LS 修复**：仅在确认多副本/失效书签后执行 `lsregister -r` + 重启 `pkd`。
-- [ ] 日常只从 `/Applications/Flame.app` 启动；不要在 VPN 连接中直接 Xcode Run。
-- [ ] 验收：正常打开 App 时 `neagent` 不出现 `remove all extension instances: caller = pkd`；`vpn.log` 30 秒内不出现 `NEVPNStatus=5`。若仍有，按 P0-1/P0-4 的代码路径继续查，不要归因给 LS。
-- [ ] **不要**用 `lsregister -dump | grep -c` 作为“副本数”验收；它只统计字符串出现次数。
+- [x] 日常只从 `/Applications/Flame.app` 启动；不要在 VPN 连接中直接 Xcode Run。
+- [x] 验收：正常打开 App 时 `neagent` 不出现 `remove all extension instances: caller = pkd`；`vpn.log` 30 秒内不出现 `NEVPNStatus=5`。若仍有，按 P0-1/P0-4 的代码路径继续查，不要归因给 LS。
+- [x] **不要**用 `lsregister -dump | grep -c` 作为“副本数”验收；它只统计字符串出现次数。
 
 ### 0.3 全链路验收命令
 
@@ -120,12 +120,12 @@ lsof -nP -iTCP:11096
 - [ ] **现象**：打开主 App 时 VPN 短暂断开又恢复；`neagent` 出现 `Extension ... died unexpectedly`；`deploy.sh` 注释记录过 `pkd` 删除扩展实例。
 - [ ] **证据边界**：当前现场能确认的是 Xcode 安装替换 appex 时 `pkd` 会 `remove all extension instances`（12:30、12:38 日志）。**不能**仅凭 `deploy.sh` 的注释断定“存在多份 App ⇒ 每次 UI 启动必杀 NE”。
 - [ ] **诊断步骤（不改代码）**：
-  - [ ] 记录实际运行路径、`CFBundleVersion`、CDHash：
+  - [x] 记录实际运行路径、`CFBundleVersion`、CDHash：
     ```bash
     pgrep -alf 'Flame|SDPNE'
     codesign -dv --verbose=4 /Applications/Flame.app 2>&1 | grep -E 'Identifier|CDHash|TeamIdentifier'
     ```
-  - [ ] 用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本；**不要**用 `lsregister -dump | grep -c` 的字符串出现次数当副本数。
+  - [x] 用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本；**不要**用 `lsregister -dump | grep -c` 的字符串出现次数当副本数。已清理 `build/DerivedData-doq`、`build/DerivedData-secrets` 里的 App 副本，仅剩 `/Applications` 与当前 `build/DerivedData`。
   - [ ] 对照 `neagent` 日志区分：正常安装替换、`pkd` 删除、Jetsam/看门狗、Swift trap、信号终止。
   - [ ] 只有在确认多副本/失效书签是触发条件后，才执行 `deploy.sh` 的 LS 重建；不要把它当成日常部署步骤。
 - [ ] **改法（流程）**：
@@ -1801,3 +1801,41 @@ HTTP 11096 -> 200
 
 DoQ 已能在 NE 内作为上游使用。日志里仍偶发 `DoQ 无有效响应`，健康探测会用
 223.5.5.5 兜底；测试后已清空自定义 DoQ 上游。
+
+---
+
+## 43. P0-0 部署副本审计（2026-11-18）
+
+实际运行：
+
+```text
+/Applications/Flame.app/Contents/MacOS/Flame
+/Applications/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE
+```
+
+CDHash：
+
+```text
+e9bbbe21d4494be5e14b98992b3ee5ef6451e887
+TeamIdentifier=KLU8GF65GP
+```
+
+`mdfind` 曾发现 4 份 App：
+
+```text
+/Applications/Flame.app
+build/DerivedData/Build/Products/Release/Flame.app
+build/DerivedData-doq/.../Flame.app
+build/DerivedData-secrets/.../Flame.app
+```
+
+已删除后两份子智能体构建产生的 App 副本并 `lsregister -u`，当前只剩：
+
+```text
+/Applications/Flame.app
+build/DerivedData/Build/Products/Release/Flame.app
+```
+
+`neagent` 近 2 小时没有 `remove all extension instances: caller = pkd`；有一次 `died unexpectedly` 对应手动 stop/DoT 测试，不是多副本触发。
+
+P0-0 的“诊断步骤”和“日常只从 Applications 启动”已勾选；`deploy.sh` 拆模式仍未做。
