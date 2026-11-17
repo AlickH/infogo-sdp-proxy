@@ -205,7 +205,7 @@ lsof -nP -iTCP:11096
   - [ ] 等 P0-6 的服务级残留清理验证通过后，再把 `start()` 收敛为仅在 `proxyTakeover == true` 时启动；关闭时 `stop()` 并 `listener?.cancel()`。
 - [ ] **验收**：
   - [x] `printf 'CONNECT : HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096` 返回 400，扩展不重启。
-  - [ ] `printf 'CONNECT example.com HTTP/1.1\r\n\r\n' | nc ...` 返回 400；`CONNECT example.com:443` 正常。
+  - [x] `printf 'CONNECT example.com HTTP/1.1\r\n\r\n' | nc ...` 返回 400；`CONNECT example.com:443` 返回 200，HTTPS 经代理访问 200。
   - [x] `printf 'CONNECT [::1]:443 HTTP/1.1\r\n\r\n' | nc ...` 解析 host 为 `::1`，不是 `[`。
   - [x] `lsof -nP -iTCP:11096` 显示 `127.0.0.1:11096` 或 `[::1]:11096`，不显示 `*:11096`。
   - [x] P0-3 阶段允许 `proxyTakeover=false` 时仍监听 loopback（兼容残留代理）；P0-6 验证系统服务无代理后，再确认关闭代理接管时 11096 无监听。
