@@ -306,6 +306,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             self.networkGeneration += 1
             // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
             d.startDNS()
+            let deadline = (cfg["dnsDeadline"] as? NSNumber)?.doubleValue
+            let cooldown = (cfg["dnsCooldown"] as? NSNumber)?.doubleValue
+            d.setDNSTiming(deadline: deadline, cooldown: cooldown)
             d.start(configs: configs) { startError in
                 if let startError = startError {
                     Diag.log("merged", "引擎启动失败: \(startError.localizedDescription)")

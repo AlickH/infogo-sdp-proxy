@@ -2113,3 +2113,14 @@ network settings 实际是否带代理；与 App 保存的期望值分开。
 - 日志包含 server、domain、失败次数
 
 仍未做：可配置 deadline/单次超时/重试次数的独立参数；回落物理 DNS 的独立开关。
+
+### 55. DNS deadline/冷却可配置（2026-11-18）
+
+`DnsProxy.setTiming(deadline:cooldown:)`：
+
+- 查询整体 deadline 默认 2s，覆盖超时计时器与上游 ask 超时
+- 单上游冷却默认 30s
+- `MergedProvider` 从 `dnsDeadline` / `dnsCooldown` 运行配置读取
+- `PacketDispatcher.setDNSTiming` 转发到 DNS 代理
+
+仍未接 UI；默认值保持现状。已编译，安装后验证。

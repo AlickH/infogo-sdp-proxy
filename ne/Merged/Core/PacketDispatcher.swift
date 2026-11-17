@@ -523,6 +523,11 @@ final class PacketDispatcher {
         proxy?.resetUpstreamHealth()
     }
 
+    func setDNSTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
+        lock.lock(); let proxy = dnsProxy; lock.unlock()
+        proxy?.setTiming(deadline: deadline, cooldown: cooldown)
+    }
+
     func setCustomDNSUpstreams(_ list: [String]) {
         lock.lock(); customDNSUpstreams = list; lock.unlock()
     }

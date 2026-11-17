@@ -244,6 +244,10 @@ final class DnsProxy {
     /// 连续上游失败计数
     private var consecutiveFailures = 0
     private let failureLock = NSLock()
+    /// 单次查询整体 deadline（秒），由运行配置覆盖。
+    private var queryDeadline: TimeInterval = 2
+    /// 单上游失败后的冷却时长（秒）。
+    private var upstreamCooldownSeconds: TimeInterval = 30
     /// 单上游冷却：失败后 30 秒内不再使用；到期后半开重试。
     /// 不再用“连续 N 次失败关闭整个 DNS 接管”的全局策略。
     private var upstreamCooldown: [String: (failures: Int, until: Date)] = [:]
@@ -342,7 +346,7 @@ final class DnsProxy {
             self?.noteResult(success: false, domain: domain)
             completion(nil)
         }
-        workQueue.asyncAfter(deadline: .now() + 2, execute: timer)
+        workQueue.asyncAfter(deadline: .now() + queryDeadline, execute: timer)
 
         queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers) { [weak self] response in
             guard let self else { return }
@@ -478,7 +482,11 @@ final class DnsProxy {
     ///
     /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
     /// 用过的令牌保证只回调一次。
-    private static let upstreamCooldownSeconds: TimeInterval = 30
+    func setTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
+        if let deadline, deadline > 0.2 { queryDeadline = deadline }
+        if let cooldown, cooldown > 1 { upstreamCooldownSeconds = cooldown }
+        Diag.log("dns", "DNS 时间参数 deadline=\(queryDeadline)s cooldown=\(upstreamCooldownSeconds)s")
+    }
 
     private func upstreamAllowed(_ server: String) -> Bool {
         cooldownLock.lock(); defer { cooldownLock.unlock() }
@@ -493,10 +501,10 @@ final class DnsProxy {
             cooldownLock.unlock()
         } else {
             let failures = (upstreamCooldown[server]?.failures ?? 0) + 1
-            let until = Date().addingTimeInterval(Self.upstreamCooldownSeconds)
+            let until = Date().addingTimeInterval(upstreamCooldownSeconds)
             upstreamCooldown[server] = (failures, until)
             cooldownLock.unlock()
-            Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(Self.upstreamCooldownSeconds))s（域名 \(domain)）")
+            Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(upstreamCooldownSeconds))s（域名 \(domain)）")
         }
     }
 
@@ -524,7 +532,8 @@ final class DnsProxy {
         let once = Once()
         for server in targets {
             DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = Self.ask(server: server, query: query) else {
+                guard let data = Self.ask(server: server, query: query,
+                                          timeout: max(1, Int(ceil(self.queryDeadline)))) else {
                     self.noteUpstream(server, success: false, domain: domain)
                     return
                 }
@@ -539,7 +548,7 @@ final class DnsProxy {
             }
         }
         // 所有上游都失败时也要回调一次，否则调用方只能等超时计时器
-        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + queryDeadline + 1) {
             guard once.claim() else { return }
             completion(nil)
         }
