@@ -173,8 +173,13 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 拉取所有订阅源并写缓存。由 App 在载入/保存配置后调用。
     ///
-    /// 放在 App 而不是扩展里是因为：扩展启动时隧道还没起来，我们自己的
-    /// DNS 接管正在初始化，此时拉订阅会全部超时（实测 4 个源全返回 0）。
+    /// **只负责首次拉取**：扩展启动时隧道还没起来，我们自己的 DNS 接管正在
+    /// 初始化，此时拉订阅会全部超时（实测 4 个源全返回 0）。所以由主 App
+    /// 在网络正常时先把缓存写好，NE 起来就能读到节点。
+    ///
+    /// 之后**的定期刷新由 NE 的 `ProviderRefresher` 负责**：主 App 退出后
+    /// 订阅若不再更新，机场换节点、规则集加域名都不会生效，而隧道还在跑，
+    /// 这种「看起来正常但数据是旧的」比直接断开更难察觉。
     func refreshProviders() {
         let providers = profile.proxyProviders
         let ruleSets = profile.ruleProviders

@@ -190,6 +190,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 企业资源表也由 NE 自己维护：它是数据面依赖（resid 映射），
         // 主 App 退出后不能停止更新。
         PolicyRefresher.shared.start()
+        // 订阅与规则集的定期刷新。首次拉取仍由主 App 做（NE 刚起时网络与
+        // DNS 都没就绪，拉取会全部超时），这里负责之后的续期。
+        ProviderRefresher.shared.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -213,6 +216,13 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         diagTimer?.schedule(deadline: .now() + 2, repeating: 2)
+        NotificationCenter.default.addObserver(
+            forName: .neProvidersRefreshed, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                // 清掉输入指纹，强制下一轮重建规则表
+                self.lastRuleInputs = ""
+                self.refreshRuleTable()
+            }
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
             self.publishState()
@@ -685,7 +695,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         return members
     }
 
-    private static func loadProfile() -> Profile {
+    static func loadProfile() -> Profile {
         guard let base = FileManager.default.containerURL(
                 forSecurityApplicationGroupIdentifier: SharedStore.groupID) else {
             return Profile()
@@ -827,6 +837,18 @@ final class MergedProvider: NEPacketTunnelProvider {
             "resourceRoutes": PolicyRefresher.shared.routeCount,
         ]
         SharedStore.writeState(payload)
+    }
+
+    /// 订阅缓存被刷新后调用：清掉 profile 缓存并重建规则表。
+    ///
+    /// 订阅换节点会改变策略组成员，规则集内容变化会改变展开出的具体规则，
+    /// 两者都要重算。走 `refreshRuleTable` 而不是重建隧道——重建会话的
+    /// 代价远大于收益，而规则表本身支持热替换。
+    static func notifyProvidersRefreshed() {
+        profileCacheLock.lock()
+        profileCache = nil
+        profileCacheLock.unlock()
+        NotificationCenter.default.post(name: .neProvidersRefreshed, object: nil)
     }
 
     /// 检查 UI 是否改过 config.json；变了就在运行中应用，不重建隧道。
@@ -1273,6 +1295,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         LocalProxyServer.shared.stop()
         TokenRefresher.shared.stop()
         PolicyRefresher.shared.stop()
+        ProviderRefresher.shared.stop()
         engines = []
         completionHandler()
     }

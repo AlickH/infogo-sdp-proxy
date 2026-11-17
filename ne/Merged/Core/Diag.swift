@@ -58,3 +58,8 @@ enum Diag {
         }
     }
 }
+
+extension Notification.Name {
+    /// 订阅源 / 规则集缓存已被刷新，规则表需要重算。
+    static let neProvidersRefreshed = Notification.Name("ne.providers.refreshed")
+}
