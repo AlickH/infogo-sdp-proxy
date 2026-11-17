@@ -1675,3 +1675,34 @@ SOCKS5 两跳的握手、请求、回程均通过。
 - 已实现 `upstreamServer`
 
 本地 SS 测试服务端尚未跑通（Python 夹具的 AEAD 回程有问题，直连 SS 节点也返回 502），所以该协议链路尚未完成端到端验证，不能标记完成。
+
+### 39.5 Shadowsocks 链式验证（真实 SS 服务端）
+
+用 profile 里真实的 AWS Shadowsocks 节点作为落地，本地 HTTP 代理作为入口：
+
+```yaml
+ChainAWS:
+  type: select
+  proxies: [AWS]
+  underlying-proxy: EntryH
+```
+
+请求 `http://example.com/`：
+
+```text
+awschain=200
+```
+
+入口代理日志：
+
+```text
+ENTRY connect 54.172.152.193:826
+```
+
+客户端日志：
+
+```text
+[proxy] 链式拨号 AWS 经 EntryH 到 54.172.152.193:826
+```
+
+SS 的 connect-over 已在真实服务端上完成端到端验证。之前失败是本地 Python SS 夹具的问题。
