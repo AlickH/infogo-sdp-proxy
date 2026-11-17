@@ -355,6 +355,10 @@ final class Engine: ObservableObject, @unchecked Sendable {
                 if let newToken = d["Token"] as? String, !newToken.isEmpty, newToken != token {
                     token = newToken; api.token = newToken; cfg.token = newToken
                     try? cfg.save(path: cfgPath)
+                    // 必须同步给 NE：续期现在由 NE 主导（主 App 退出后仍继续），
+                    // 这里写文件保证两边看到同一个 token。不写的话主 App 续到
+                    // 新值、NE 还在用旧的，两边各自判断「自己才是最新的」。
+                    SharedToken.write(newToken)
                     log("[会话] Token 已续期")
                 }
                 if let name = d["userName"] as? String, !name.isEmpty { username = name }

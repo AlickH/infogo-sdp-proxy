@@ -184,6 +184,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             ruleEngine: ruleEngine,
             uaRules: UserAgentRules.compile(from: ruleLines))
         LocalProxyServer.shared.start()
+        // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
+        // 过期而失效。主 App 只负责登录并写入初始 token。
+        TokenRefresher.shared.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -1262,6 +1265,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         dispatcher?.stop()
         dispatcher = nil
         LocalProxyServer.shared.stop()
+        TokenRefresher.shared.stop()
         engines = []
         completionHandler()
     }
