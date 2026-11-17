@@ -1426,6 +1426,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                              completionHandler: @escaping () -> Void) {
         dispatcher?.stopDNS()
         Diag.log("merged", "停止 reason=\(String(describing: reason))")
+        Diag.flush()
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
         diagTimer?.cancel()
