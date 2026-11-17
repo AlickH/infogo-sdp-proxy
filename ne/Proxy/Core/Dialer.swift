@@ -136,7 +136,12 @@ final class DialerRegistry: @unchecked Sendable {
         var cfg = config
         cfg["type"] = type.lowercased()
         guard impl.supports(config: cfg, maps: maps) else { return false }
-        let d = impl.init(name: policy, config: cfg, maps: maps)
+        let base = impl.init(name: policy, config: cfg, maps: maps)
+        var d: ProxyDialer = base
+        if let underlying = cfg["underlying-proxy"], !underlying.isEmpty,
+           base.upstreamServer != nil {
+            d = ChainedProxyDialer(inner: base, underlying: underlying, name: policy)
+        }
         if let host = cfg["server"] ?? cfg["endpoint"] ?? cfg["host"], !host.isEmpty,
            let port = UInt16(cfg["port"] ?? "") {
             servers[policy] = (host, port, type.lowercased())
@@ -420,6 +425,70 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
                 completion(nil); return
             }
             completion(data)
+        }
+    }
+}
+
+/// Surge 式 `underlying-proxy` 的第一层实现。
+///
+/// 当前代理先通过底层代理连到自己的服务器，再在自己的流上执行协议握手。
+/// 目前 HTTP/HTTPS/SOCKS5 实现了 connectOver；其他协议会在 connectOver
+/// 默认实现里明确失败，不会静默直连。
+final class ChainedProxyDialer: ProxyDialer, @unchecked Sendable {
+    static var types: [String] { [] }
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool { true }
+
+    private let inner: ProxyDialer
+    private let underlying: String
+    private let name: String
+
+    init(inner: ProxyDialer, underlying: String, name: String) {
+        self.inner = inner
+        self.underlying = underlying
+        self.name = name
+    }
+
+    /// ProxyDialer 协议要求；ChainedProxyDialer 只能通过上面的 init 构造。
+    required init(name: String, config: [String: String],
+                  maps: [String: [String: String]]) {
+        fatalError("ChainedProxyDialer is constructed via init(inner:underlying:name:)")
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { inner.upstreamServer }
+
+    func connect(host: String, port: UInt16,
+                 queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard underlying.lowercased() != name.lowercased() else {
+            completion(.failure(DialerError.badConfig("underlying-proxy 不能指向自己")))
+            return
+        }
+        guard let server = inner.upstreamServer else {
+            completion(.failure(DialerError.badConfig("节点缺少 server/port")))
+            return
+        }
+        guard let under = DialerRegistry.shared.dialer(for: underlying) else {
+            completion(.failure(DialerError.badConfig("underlying-proxy「\(underlying)」没有可用的代理实现")))
+            return
+        }
+        Diag.log("proxy", "链式拨号 \(name) 经 \(underlying) 到 \(server.host):\(server.port)")
+        under.connect(host: server.host, port: server.port, queue: queue) { result in
+            switch result {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let base):
+                self.inner.connectOver(base: base, host: host, port: port,
+                                       queue: queue) { over in
+                    switch over {
+                    case .failure(let e):
+                        base.cancel()
+                        completion(.failure(e))
+                    case .success(let stream):
+                        completion(.success(stream))
+                    }
+                }
+            }
         }
     }
 }

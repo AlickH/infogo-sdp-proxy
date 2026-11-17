@@ -47,6 +47,90 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// 在底层代理流上完成 SOCKS5 握手（Surge underlying-proxy）。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let useAuth = !username.isEmpty
+        var greeting: [UInt8] = [0x05, useAuth ? 2 : 1, 0x00]
+        if useAuth { greeting.append(0x02) }
+        base.send(Data(greeting)) { err in
+            if let err { completion(.failure(err)); return }
+            ProxyStreamIO.readExactly(base, 2) { r in
+                switch r {
+                case .failure(let e): completion(.failure(e))
+                case .success(let head):
+                    guard head[0] == 0x05 else {
+                        completion(.failure(DialerError.transport("不是 SOCKS5 服务端"))); return
+                    }
+                    if head[1] == 0x02 {
+                        let u = Array(self.username.utf8), p = Array(self.password.utf8)
+                        guard u.count <= 255, p.count <= 255 else {
+                            completion(.failure(DialerError.badConfig("用户名或密码过长"))); return
+                        }
+                        var req: [UInt8] = [0x01, UInt8(u.count)]; req += u
+                        req.append(UInt8(p.count)); req += p
+                        base.send(Data(req)) { e2 in
+                            if let e2 { completion(.failure(e2)); return }
+                            ProxyStreamIO.readExactly(base, 2) { a in
+                                guard case .success(let ar) = a, ar[1] == 0x00 else {
+                                    if case .failure(let e) = a { completion(.failure(e)) }
+                                    else { completion(.failure(DialerError.rejected("认证失败"))) }
+                                    return
+                                }
+                                self.socksRequest(base: base, host: host, port: targetPort, completion: completion)
+                            }
+                        }
+                    } else if head[1] == 0x00 {
+                        self.socksRequest(base: base, host: host, port: targetPort, completion: completion)
+                    } else {
+                        completion(.failure(DialerError.rejected("服务端不接受认证方式")))
+                    }
+                }
+            }
+        }
+    }
+
+    private func socksRequest(base: ProxyStream, host: String, port: UInt16,
+                              completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let addr = SOCKS5Address.encode(host: host, port: port) else {
+            completion(.failure(DialerError.badConfig("域名过长"))); return
+        }
+        base.send(Data([0x05, 0x01, 0x00] + addr)) { err in
+            if let err { completion(.failure(err)); return }
+            ProxyStreamIO.readExactly(base, 4) { r in
+                guard case .success(let head) = r else {
+                    if case .failure(let e) = r { completion(.failure(e)) }
+                    return
+                }
+                guard head[1] == 0x00 else {
+                    completion(.failure(DialerError.rejected("CONNECT 返回 \(head[1])"))); return
+                }
+                let tailLen: Int
+                switch head[3] {
+                case 0x01: tailLen = 6
+                case 0x04: tailLen = 18
+                case 0x03:
+                    ProxyStreamIO.readExactly(base, 1) { l in
+                        guard case .success(let lb) = l else {
+                            if case .failure(let e) = l { completion(.failure(e)) }
+                            return
+                        }
+                        ProxyStreamIO.readExactly(base, Int(lb[0]) + 2) { _ in
+                            completion(.success(base))
+                        }
+                    }
+                    return
+                default:
+                    completion(.failure(DialerError.transport("未知地址类型 \(head[3])"))); return
+                }
+                ProxyStreamIO.readExactly(base, tailLen) { _ in completion(.success(base)) }
+            }
+        }
+    }
+
     // MARK: - 握手
 
     private func handshake(conn: NWConnection, queue: DispatchQueue,

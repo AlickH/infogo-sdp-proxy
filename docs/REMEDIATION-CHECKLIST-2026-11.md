@@ -1538,3 +1538,31 @@ resolveMember(policy)
 ```
 
 不再出现强制狮城却走日本。
+
+---
+
+## 39. Surge 式 underlying-proxy 第一版（2026-11-18）
+
+已实现：
+
+- `ProxyDialer.connectOver(base:)` 协议
+- HTTP/HTTPS/SOCKS5 在已有流上握手
+- `ChainedProxyDialer`：先通过 underlying 代理连到当前代理服务器，再执行当前协议
+- `DialerRegistry.register` 读取节点 `underlying-proxy`
+
+本地两跳验证（HTTP 代理 A/B，节点 Landing underlying Entry）：
+
+```text
+[proxy] 链式拨号 Landing 经 Entry 到 192.168.77.253:18889
+[chain] HTTP connectOver target=example.com:80
+ENTRY connect ...:18889
+LANDING connect example.com:80
+```
+
+链式拨号已经按顺序经过两个代理。
+
+未完成：
+
+- 策略组级 `underlying-proxy`（对组内所有成员生效）
+- SS/Trojan/VMess/VLESS 等非 CONNECT 协议的 connect-over
+- 链路深于两跳时的完整回程验证

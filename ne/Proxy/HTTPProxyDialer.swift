@@ -40,8 +40,45 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                self.sendConnect(conn: conn, host: host, port: targetPort,
-                                 completion: completion)
+                self.connectOver(base: NWConnectionStream(conn), host: host,
+                                 port: targetPort, queue: queue, completion: completion)
+            }
+        }
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let authority = host.contains(":") ? "[\(host)]:\(targetPort)" : "\(host):\(targetPort)"
+        var req = "CONNECT \(authority) HTTP/1.1\r\n"
+        req += "Host: \(authority)\r\n"
+        req += "Proxy-Connection: Keep-Alive\r\n"
+        if !username.isEmpty || !password.isEmpty {
+            let token = Data("\(username):\(password)".utf8).base64EncodedString()
+            req += "Proxy-Authorization: Basic \(token)\r\n"
+        }
+        req += "\r\n"
+        Diag.log("chain", "HTTP connectOver target=\(authority) type=\(config["type"] ?? "http")")
+        base.send(Data(req.utf8)) { err in
+            if let err { Diag.log("chain", "HTTP send request error \(err)") }
+            if let err { completion(.failure(err)); return }
+            ProxyStreamIO.readUntil(base, marker: Data("\r\n\r\n".utf8), limit: 32 * 1024) { r in
+                switch r {
+                case .failure(let e):
+                    completion(.failure(e))
+                case .success(let head):
+                    guard let status = Self.statusCode(of: head) else {
+                        completion(.failure(DialerError.transport("不是 HTTP 响应"))); return
+                    }
+                    guard (200...299).contains(status) else {
+                        Diag.log("chain", "HTTP CONNECT status \(status)")
+                        completion(.failure(DialerError.rejected("CONNECT 返回 \(status)"))); return
+                    }
+                    Diag.log("chain", "HTTP connectOver ok")
+                    completion(.success(base))
+                }
             }
         }
     }
