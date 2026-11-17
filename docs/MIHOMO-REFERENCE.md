@@ -58,3 +58,9 @@ adapter/outboundgroup/loadbalance.go load-balance
 - 多级 relay 组：mihomo v1.19.34 的 outboundgroup 本身没有 relay 组，只有 gost-relay outbound
 
 这些部分需要单独设计或引入依赖，不能在“参考实现”名义下用半成品代替。
+
+## 当前验证状态（2026-11-17）
+
+- `GostRelayDialer`：已编译并注册为 `gost-relay`；没有真实 gost relay 服务端，未做端到端验证。
+- DoT：`askDoT` 已实现，`buildSettings` 也补了 `setUpstreams` 同步；临时把 `wg.dns` 改成 `tls://1.1.1.1` 时日志能看到上游变更，但主 App 的配置同步会覆盖手工改的 `ne-config`，因此还没在 UI 可控配置下验证。
+- 要继续验证 DoT，需要在 App 里增加 DNS 上游配置入口，或让 NE 的配置不覆盖用户手写的 `wg.dns`。
