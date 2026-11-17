@@ -1597,3 +1597,38 @@ ChainGroup:
 Entry 和 Landing 两个测试代理都收到了连接，组级 underlying 生效。
 
 测试用的本地 Python 代理只实现了 CONNECT，端到端 curl 仍没有可用回程；建立链路本身已确认。
+
+### 39.2 链式数据回程验证（2026-11-18）
+
+用本地 HTTP 服务器作为目标，组级 underlying 两跳：
+
+```yaml
+ChainGroup:
+  type: select
+  proxies: [Landing]
+  underlying-proxy: Entry
+```
+
+请求：
+
+```text
+curl -x 127.0.0.1:11096 http://test.local:18900/
+```
+
+结果：
+
+```text
+body=200
+chain-ok
+```
+
+日志：
+
+```text
+[proxy] 链式拨号 Landing 经 Entry 到 192.168.77.253:18889
+[chain] HTTP connectOver target=192.168.77.253:18889
+[chain] HTTP connectOver ok
+[chain] HTTP connectOver target=test.local:18900
+```
+
+数据请求和回程都通过 Entry → Landing → 目标完成。
