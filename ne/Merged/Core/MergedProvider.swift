@@ -555,206 +555,148 @@ final class MergedProvider: NEPacketTunnelProvider {
         let lbLock = NSLock()
         var lbCursor = 0
 
-        return { policy in
-            let raw = policy.trimmingCharacters(in: .whitespaces)
-            let name = raw.lowercased()
-            if name == "direct" { return .direct }
-            if name == "reject" { return .reject }
-            if let e = byName[name] { return .tunnel(e) }
+        // 策略解析只有一条规则：从被引用的策略一路递归到最终出站。
+        // 组可以选择另一个组，组也可以选择具体节点；不再在解析失败时
+        // 悄悄回退到“组里第一个成员”——那会让用户强制选择的节点被忽略。
+        func resolveMember(_ rawPolicy: String,
+                           _ visited: inout Set<String>) -> Outbound? {
+            let raw = rawPolicy.trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty else { return nil }
+            let key = raw.lowercased()
+            if key == "direct" { return .direct }
+            if key == "reject" { return .reject }
+            if let e = byName[key] { return .tunnel(e) }
             if streamNames.contains(raw), let st = stream {
                 return .stream(st, policy: raw)
             }
-            guard let g = groups[name] else { return nil }
+            guard let group = groups[key] else { return nil }
+            return resolveGroup(group, &visited)
+        }
 
-            // 策略组选择可以指向另一个策略组（例如 AI-Select -> AI）。
-            // 必须递归解析到最终节点，否则选中组名时会被当成未知成员，
-            // 最后回退到组里的第一个具体节点（常见表现：选了 AI 组，
-            // 请求却全走 AWS）。
-            func resolveNested(_ policyName: String,
-                               _ visited: inout Set<String>) -> Outbound? {
-                let rawMember = policyName.trimmingCharacters(in: .whitespaces)
-                let key = rawMember.lowercased()
-                if visited.contains(key) { return nil }
-                if let e = byName[key] { return .tunnel(e) }
-                // 选中的成员是流式节点时，必须用**原始大小写**去匹配
-                // streamNames；之前只在“成员名本身又是一个组”时检查，
-                // 导致 AI 组强制选「狮城 03」后递归返回 nil，回退到组里
-                // 第一个日本节点。
-                if streamNames.contains(rawMember), let st = stream {
-                    return .stream(st, policy: rawMember)
-                }
-                guard let child = groups[key] else { return nil }
-                visited.insert(key)
-                if let childPick = selections[key], !childPick.isEmpty,
-                   let out = resolveNested(childPick, &visited) {
+        func policyName(of out: Outbound) -> String? {
+            switch out {
+            case .tunnel(let e): return e.name
+            case .stream(_, let policy): return policy
+            case .direct, .reject: return nil
+            }
+        }
+
+        func isHealthy(_ out: Outbound) -> Bool {
+            switch out {
+            case .tunnel(let e): return e.health() != false
+            case .stream(_, let policy):
+                return LatencyStore.shared.latency(for: policy) != nil
+                    && !LatencyStore.shared.isFailing(policy)
+            case .direct, .reject: return true
+            }
+        }
+
+        func resolveGroup(_ group: Profile.ProxyGroup,
+                          _ visited: inout Set<String>) -> Outbound? {
+            let key = group.name.lowercased()
+            guard !visited.contains(key) else {
+                Diag.log("rule", "策略组循环引用：\(group.name)")
+                return nil
+            }
+            var path = visited
+            path.insert(key)
+
+            // 用户强制选择优先于任何组类型；强制成员解析失败就明确失败，
+            // 不回退到组内其它成员，否则用户看到的选择和实际出口不一致。
+            if let picked = selections[key]?.trimmingCharacters(in: .whitespaces),
+               !picked.isEmpty {
+                if let out = resolveMember(picked, &path) {
+                    Diag.log("rule", "组「\(group.name)」强制 →「\(picked)」")
                     return out
                 }
-                for member in child.proxies where !Profile.isInfoNode(member) {
-                    if let e = byName[member.lowercased()] { return .tunnel(e) }
-                    if streamNames.contains(member), let st = stream {
-                        return .stream(st, policy: member)
-                    }
-                }
+                Diag.log("rule", "组「\(group.name)」强制成员「\(picked)」无法解析")
                 return nil
             }
 
-            // 用户强制指定的成员对**任何组类型**都优先：url-test / fallback
-            // 本来由引擎自动挑，但用户可能想让某条链路固定走某个节点。
-            if let picked = selections[g.name.lowercased()], !picked.isEmpty {
-                let chosen = picked.trimmingCharacters(in: .whitespaces)
-                if byName.keys.contains(chosen.lowercased()),
-                   let e = byName[chosen.lowercased()] { return .tunnel(e) }
-                if streamNames.contains(chosen), let st = stream {
-                    return .stream(st, policy: chosen)
-                }
-                if groups[chosen.lowercased()] != nil {
-                    var visited = Set<String>([g.name.lowercased()])
-                    if let out = resolveNested(chosen, &visited) { return out }
-                }
-            }
+            let members = group.proxies.filter { !Profile.isInfoNode($0) }
 
-            // persistent：首次选择后记住；规则表重建/重启后仍用同一成员。
-            if g.type.lowercased() == "persistent" {
-                let persistedKey = "sdp.merged.persistent." + g.name.lowercased()
+            switch group.type.lowercased() {
+            case "persistent":
+                let persistedKey = "sdp.merged.persistent." + key
                 let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.sdp-proxy")
-                var chosen = defaults?.string(forKey: persistedKey)
-                if let user = selections[g.name.lowercased()], !user.isEmpty {
-                    chosen = user
+                if let saved = defaults?.string(forKey: persistedKey),
+                   let out = resolveMember(saved, &path) {
+                    return out
                 }
-                if let chosen, !chosen.isEmpty {
-                    if let e = byName[chosen.lowercased()] { return .tunnel(e) }
-                    if streamNames.contains(chosen), let st = stream {
-                        return .stream(st, policy: chosen)
-                    }
-                }
-                for member in g.proxies where !Profile.isInfoNode(member) {
-                    if let e = byName[member.lowercased()] {
+                for member in members {
+                    if let out = resolveMember(member, &path) {
                         defaults?.set(member, forKey: persistedKey)
-                        Diag.log("rule", "persistent「\(g.name)」→「\(member)」")
-                        return .tunnel(e)
-                    }
-                    if streamNames.contains(member), let st = stream {
-                        defaults?.set(member, forKey: persistedKey)
-                        Diag.log("rule", "persistent「\(g.name)」→「\(member)」")
-                        return .stream(st, policy: member)
+                        Diag.log("rule", "persistent「\(group.name)」→「\(member)」")
+                        return out
                     }
                 }
-                Diag.log("rule", "persistent「\(g.name)」没有可用成员")
+                Diag.log("rule", "persistent「\(group.name)」没有可用成员")
                 return nil
-            }
 
-            // load-balance：在可用成员之间轮询。与 url-test 不同，不依赖
-            // 延迟数据；先按失败冷却过滤，全都失败时才退回全量成员。
-            if g.type.lowercased() == "load-balance" {
-                var candidates: [String] = []
-                for member in g.proxies where !Profile.isInfoNode(member) {
-                    if let e = byName[member.lowercased()] {
-                        if e.health() == false { continue }
-                        if LatencyStore.shared.isFailing(member) { continue }
-                        candidates.append(member)
-                    } else if streamNames.contains(member),
-                              LatencyStore.shared.latency(for: member) != nil {
-                        if LatencyStore.shared.isFailing(member) { continue }
-                        candidates.append(member)
+            case "load-balance":
+                var candidates: [(String, Outbound)] = []
+                for member in members {
+                    if let out = resolveMember(member, &path), isHealthy(out) {
+                        candidates.append((member, out))
                     }
                 }
-                if candidates.isEmpty { candidates = g.proxies.filter { !Profile.isInfoNode($0) } }
-                if !candidates.isEmpty {
-                    lbLock.lock()
-                    let pick = candidates[lbCursor % candidates.count]
-                    lbCursor &+= 1
-                    lbLock.unlock()
-                    Diag.log("rule", "load-balance「\(g.name)」→「\(pick)」")
-                    if let e = byName[pick.lowercased()] { return .tunnel(e) }
-                    if streamNames.contains(pick), let st = stream {
-                        return .stream(st, policy: pick)
-                    }
-                }
-                Diag.log("rule", "load-balance「\(g.name)」没有可用成员")
-                return nil
-            }
-
-            // fallback：按顺序取第一个健康的。流式上游没有 health()，
-            // 用「测到过延迟」作为可用判据。
-            if g.type.lowercased() == "fallback" {
-                for member in g.proxies where !LatencyStore.shared.isFailing(member)
-                    && !Profile.isInfoNode(member) {
-                    if let e = byName[member.lowercased()] {
-                        if e.health() != false { return .tunnel(e) }
-                    } else if streamNames.contains(member), let st = stream,
-                              LatencyStore.shared.latency(for: member) != nil {
-                        return .stream(st, policy: member)
-                    }
-                }
-                Diag.log("rule", "fallback「\(g.name)」没有健康成员")
-                return nil
-            }
-
-            // url-test / smart：选延迟最低的。隧道引擎与流式上游可以比，
-            // 因为两者的延迟都是「拨号到同一目标」的耗时。
-            if g.isAutoSelect {
-                var tunnelBest: (TunnelEngine, Double)?
-                var streamBest: (String, Double)?
-                for member in g.proxies where !LatencyStore.shared.isFailing(member)
-                    && !Profile.isInfoNode(member) {
-                    if let e = byName[member.lowercased()] {
-                        if let rtt = LatencyStore.shared.latency(for: e.name) {
-                            if tunnelBest == nil || rtt < tunnelBest!.1 { tunnelBest = (e, rtt) }
+                if candidates.isEmpty {
+                    for member in members {
+                        if let out = resolveMember(member, &path) {
+                            candidates.append((member, out))
                         }
-                    } else if streamNames.contains(member),
-                              let rtt = LatencyStore.shared.latency(for: member) {
-                        if streamBest == nil || rtt < streamBest!.1 { streamBest = (member, rtt) }
                     }
                 }
-                if let sb = streamBest, let tb = tunnelBest {
-                    if sb.1 < tb.1, let st = stream {
-                        Diag.log("rule", "url-test「\(g.name)」→「\(sb.0)」RTT \(Int(sb.1 * 1000))ms")
-                        return .stream(st, policy: sb.0)
-                    }
-                    Diag.log("rule", "url-test「\(g.name)」→「\(tb.0.name)」RTT \(Int(tb.1 * 1000))ms")
-                    return .tunnel(tb.0)
+                guard !candidates.isEmpty else {
+                    Diag.log("rule", "load-balance「\(group.name)」没有可用成员")
+                    return nil
                 }
-                if let tb = tunnelBest {
-                    Diag.log("rule", "url-test「\(g.name)」→「\(tb.0.name)」RTT \(Int(tb.1 * 1000))ms")
-                    return .tunnel(tb.0)
-                }
-                if let sb = streamBest, let st = stream {
-                    Diag.log("rule", "url-test「\(g.name)」→「\(sb.0)」RTT \(Int(sb.1 * 1000))ms")
-                    return .stream(st, policy: sb.0)
-                }
-            }
+                lbLock.lock()
+                let pick = candidates[lbCursor % candidates.count]
+                lbCursor &+= 1
+                lbLock.unlock()
+                Diag.log("rule", "load-balance「\(group.name)」→「\(pick.0)」")
+                return pick.1
 
-            // 还没有延迟数据时按顺序取第一个能用的；先跳过失败冷却中的成员，
-            // 全部都在冷却里时再退回第一个（否则一次失败就会让整组不可用）。
-            func firstUsable(skippingFailing: Bool) -> Outbound? {
-                for member in g.proxies {
-                    if Profile.isInfoNode(member) { continue }
-                    if skippingFailing, LatencyStore.shared.isFailing(member) { continue }
-                    if let e = byName[member.lowercased()] {
-                        if g.type.lowercased() == "select" {
-                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
-                        }
-                        return .tunnel(e)
-                    }
-                    if streamNames.contains(member), let st = stream {
-                        if g.type.lowercased() == "select" {
-                            Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
-                        }
-                        return .stream(st, policy: member)
-                    }
-                    if groups[member.lowercased()] != nil {
-                        var visited = Set<String>([g.name.lowercased()])
-                        if let out = resolveNested(member, &visited) { return out }
+            case "fallback":
+                for member in members {
+                    if let out = resolveMember(member, &path), isHealthy(out) {
+                        return out
                     }
                 }
+                Diag.log("rule", "fallback「\(group.name)」没有健康成员")
+                return nil
+
+            case "url-test", "smart":
+                var best: (String, Outbound, Double)?
+                var first: (String, Outbound)?
+                for member in members {
+                    guard let out = resolveMember(member, &path) else { continue }
+                    if first == nil { first = (member, out) }
+                    guard let name = policyName(of: out),
+                          let rtt = LatencyStore.shared.latency(for: name) else { continue }
+                    if best == nil || rtt < best!.2 { best = (member, out, rtt) }
+                }
+                if let best {
+                    Diag.log("rule", "url-test「\(group.name)」→「\(best.0)」RTT \(Int(best.2 * 1000))ms")
+                    return best.1
+                }
+                if let first { return first.1 }
+                Diag.log("rule", "url-test「\(group.name)」没有可用成员")
+                return nil
+
+            default: // select
+                for member in members {
+                    if let out = resolveMember(member, &path) { return out }
+                }
+                Diag.log("rule", "select「\(group.name)」没有可用成员")
                 return nil
             }
-            if let picked = firstUsable(skippingFailing: true) { return picked }
-            if let picked = firstUsable(skippingFailing: false) {
-                Diag.log("rule", "策略组「\(g.name)」所有成员都在失败冷却中，退回第一个")
-                return picked
-            }
-            Diag.log("rule", "策略组「\(g.name)」没有可用成员")
+        }
+
+        return { policy in
+            var visited = Set<String>()
+            if let out = resolveMember(policy, &visited) { return out }
             return nil
         }
     }

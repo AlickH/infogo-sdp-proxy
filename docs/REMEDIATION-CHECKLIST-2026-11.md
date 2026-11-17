@@ -1511,3 +1511,30 @@ rule -> AI-Select
 ```
 
 不再出现日本节点。
+
+---
+
+## 38. 策略解析收敛（2026-11-18）
+
+原来的解析器在 select 组没有命中后回退到“组里第一个可用成员”，
+嵌套组又各自实现一套查找，导致强制节点/组选择被绕过。
+
+现在只有一条递归路径：
+
+```text
+resolveMember(policy)
+  -> DIRECT / REJECT / 隧道引擎 / 流式节点
+  -> 策略组
+       -> 用户强制成员：只解析这个成员，失败就失败，不回退
+       -> persistent / load-balance / fallback / url-test / select
+       -> 每个成员继续递归 resolveMember
+```
+
+验证日志：
+
+```text
+[rule] 组「AI」强制 →「🇸🇬 狮城 03 TR」
+[rule] 组「AI-Select」强制 →「AI」
+```
+
+不再出现强制狮城却走日本。
