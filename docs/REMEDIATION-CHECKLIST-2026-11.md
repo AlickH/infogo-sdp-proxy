@@ -1067,3 +1067,13 @@ DIRECT UDP ASSOCIATE 未回归；代理 UDP 仍待验证。
 - `[SOCKS5-UDP] 出口 host:port 无回包/已关闭`
 
 用 Hysteria2 节点定向 `1.1.1.1:53` 复测仍超时，且日志没有出现“使用流式出口”，说明请求在规则/出口选择前就没有进入该分支；代理 UDP 仍未验证。
+
+### 17.4 代理 UDP 诊断结论
+
+新增 client datagram 日志后，Hysteria2 定向测试出现：
+
+```text
+[SOCKS5-UDP] datagram -> 1.1.1.1:53
+```
+
+但既没有 `使用流式出口`，也没有 `无回包/已关闭`，说明请求进入了 UDP relay，但 `udpTransport(host:port)` 没有返回可用的流式 transport（或返回了 Direct 后无回包）。代理 UDP 仍未打通。

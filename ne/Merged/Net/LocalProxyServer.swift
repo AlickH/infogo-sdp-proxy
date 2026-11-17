@@ -431,6 +431,8 @@ final class LocalProxyServer: @unchecked Sendable {
                 guard n > 0 else { break }
                 // 客户端发来的 SOCKS5 UDP 头：RSV(2) FRAG(1) ATYP...
                 if n >= 10, buf[0] == 0, buf[1] == 0, buf[2] == 0, buf[3] == 0x01 {
+                    let dh = "\(buf[4]).\(buf[5]).\(buf[6]).\(buf[7])"
+                    Diag.log("proxy", "[SOCKS5-UDP] datagram -> \(dh):\(UInt16(buf[8]) << 8 | UInt16(buf[9]))")
                     state.addr.pointee = src
                     state.len = slen
                     state.known = true
