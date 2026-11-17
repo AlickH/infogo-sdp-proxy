@@ -51,11 +51,16 @@ final class MMDBReader: @unchecked Sendable {
               let map = meta as? [String: Any] else { return nil }
 
         guard let nodes = map["node_count"] as? UInt64,
-              let recSize = map["record_size"] as? UInt64 else { return nil }
+              let recSize = map["record_size"] as? UInt64,
+              nodes > 0, nodes <= UInt64(bytes.count),
+              recSize == 24 || recSize == 28 || recSize == 32 else { return nil }
         nodeCount = Int(nodes)
         recordSize = Int(recSize)
-        searchTreeSize = nodeCount * recordSize / 4
+        let treeSize = nodeCount * (recordSize / 4)
+        guard treeSize >= 0, treeSize <= bytes.count - 16 else { return nil }
+        searchTreeSize = treeSize
         dataSectionStart = searchTreeSize + 16
+        guard dataSectionStart < bytes.count else { return nil }
         databaseType = (map["database_type"] as? String) ?? ""
         buildEpoch = (map["build_epoch"] as? UInt64) ?? 0
 
@@ -123,7 +128,10 @@ final class MMDBReader: @unchecked Sendable {
     /// 没有数据，大于则是数据段指针。
     private static func record(in bytes: [UInt8], node: Int, right: Bool,
                                recordSize: Int) -> Int {
+        guard node >= 0 else { return 0 }
         let base = node * (recordSize / 4)
+        let width = recordSize / 4
+        guard base >= 0, base + width <= bytes.count else { return 0 }
         switch recordSize {
         case 24:
             let o = base + (right ? 3 : 0)
@@ -171,19 +179,26 @@ final class MMDBReader: @unchecked Sendable {
             var value = 0
             switch selector {
             case 0:
+                guard p < bytes.count else { return (nil, p) }
                 value = Int(ctrl & 0x7) << 8 | Int(bytes[p]); p += 1
             case 1:
+                guard p + 1 < bytes.count else { return (nil, p) }
                 value = (Int(ctrl & 0x7) << 16 | Int(bytes[p]) << 8
                          | Int(bytes[p + 1])) + 2048
                 p += 2
             case 2:
+                guard p + 2 < bytes.count else { return (nil, p) }
                 value = (Int(ctrl & 0x7) << 24 | Int(bytes[p]) << 16
                          | Int(bytes[p + 1]) << 8 | Int(bytes[p + 2])) + 526336
                 p += 3
             default:
+                guard p + 3 < bytes.count else { return (nil, p) }
                 value = Int(bytes[p]) << 24 | Int(bytes[p + 1]) << 16
                     | Int(bytes[p + 2]) << 8 | Int(bytes[p + 3])
                 p += 4
+            }
+            guard value >= 0, dataSectionStart + value < bytes.count else {
+                return (nil, p)
             }
             let (v, _) = decodeValue(bytes: bytes, offset: dataSectionStart + value,
                                      dataSectionStart: dataSectionStart)
@@ -204,8 +219,10 @@ final class MMDBReader: @unchecked Sendable {
             guard p < bytes.count else { return (nil, p) }
             size = 29 + Int(bytes[p]); p += 1
         case 30:
+            guard p + 1 < bytes.count else { return (nil, p) }
             size = 285 + (Int(bytes[p]) << 8 | Int(bytes[p + 1])); p += 2
         case 31:
+            guard p + 2 < bytes.count else { return (nil, p) }
             size = 65821 + (Int(bytes[p]) << 16 | Int(bytes[p + 1]) << 8
                             | Int(bytes[p + 2]))
             p += 3
@@ -226,6 +243,7 @@ final class MMDBReader: @unchecked Sendable {
             return (Double(bitPattern: v), p + 8)
 
         case 4:  // bytes
+            guard p <= bytes.count else { return (nil, p) }
             return (Data(bytes[p..<min(p + size, bytes.count)]), p + size)
 
         case 5, 6, 9:  // uint16 / uint32 / uint64
@@ -234,6 +252,7 @@ final class MMDBReader: @unchecked Sendable {
             return (v, p + size)
 
         case 8:  // int32
+            guard p + size <= bytes.count else { return (nil, p + size) }
             var v: Int64 = 0
             for i in 0..<size where p + i < bytes.count { v = v << 8 | Int64(bytes[p + i]) }
             // 符号扩展到 int32
@@ -243,6 +262,7 @@ final class MMDBReader: @unchecked Sendable {
             return (v, p + size)
 
         case 7:  // map
+            guard size <= bytes.count else { return (nil, p) }
             var dict: [String: Any] = [:]
             for _ in 0..<size {
                 let (k, np) = decodeValue(bytes: bytes, offset: p, dataSectionStart: dataSectionStart)
@@ -254,6 +274,7 @@ final class MMDBReader: @unchecked Sendable {
             return (dict, p)
 
         case 11:  // array
+            guard size <= bytes.count else { return (nil, p) }
             var arr: [Any] = []
             for _ in 0..<size {
                 let (v, np) = decodeValue(bytes: bytes, offset: p, dataSectionStart: dataSectionStart)
