@@ -755,3 +755,16 @@ lsof -nP -iTCP:11096
 - P1-6 `kernelSources` 按连接/源地址区分。
 - P1-7 本地代理 absolute-form HTTP、skipProxy 双路径、限额/鉴权。
 - P1-8 TUN 排除与代理例外彻底分开。
+
+---
+
+## 13. 现有 WireGuard UDP 回显验证（2026-11-17）
+
+- 在既有 WG 对端 `10.0.0.1` 上临时启动 UDP echo（`10.0.0.1:9999`）。
+- 本地经现有 WireGuard 发送：
+  ```text
+  recv b'echo:sdp-udp-test' from ('10.0.0.1', 9999)
+  ```
+- 说明现有 WG 的 UDP 数据路径（地址改写、回程、fake-IP/flow 路径）可用。
+- 该测试只验证 UDP 连通，不等同于 P1-6 的“同一 WG 内网 + 公网混合源地址”；后者仍需一个能同时承载内网和公网流量的 WG 对端。
+- 测试用 UDP echo 已停止并删除。
