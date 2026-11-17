@@ -1044,3 +1044,17 @@ LatencyStore.shared.recordFailure(policy)
 - 隧道 → 明确拒绝
 
 DIRECT 子集此前已用 DNS 查询验证；代理 UDP 的端到端测试因临时规则/日志时序未得到有效回包，暂不宣称可用。
+
+### 17.2 DIRECT UDP 回归
+
+在 `udpTransport` 按规则分流改造后重新验证 DIRECT 子集：
+
+```text
+临时规则: IP-CIDR,1.1.1.1/32,DIRECT
+SOCKS5 UDP DNS 查询:
+recv 71 bytes
+dnsid=1234
+ancount=2
+```
+
+DIRECT UDP ASSOCIATE 未回归；代理 UDP 仍待验证。
