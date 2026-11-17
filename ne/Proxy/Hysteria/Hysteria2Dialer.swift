@@ -238,7 +238,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
                 values.append(value)
             }
         }
-        if values.count > 256 { return nil }
+        // 机场常用 35000-39000 这类大端口段（4001 个端口），
+        // 256 的上限会把合法配置判为无效。上限与实际展开后的内存占用对齐。
+        if values.count > 8192 { return nil }
         return values.isEmpty ? nil : values
     }
 }
