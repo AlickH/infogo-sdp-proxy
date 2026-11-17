@@ -18,6 +18,9 @@ enum EndpointResolver {
     /// 阻塞调用方，但有硬超时；后续热更新直接命中缓存，不再碰 DNS。
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var cache: [String: [String]] = [:]
+    nonisolated(unsafe) private static var diskCacheLoaded = false
+    private static let cacheURL: URL? = SharedStore.dataDirectory?
+        .appendingPathComponent("endpoint-cache.json")
 
     static func resolveHosts(_ targets: [String]) -> [String] {
         let hosts = targets.map(hostPart)
@@ -25,6 +28,7 @@ enum EndpointResolver {
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
         guard !hosts.isEmpty else { return [] }
 
+        loadDiskCacheIfNeeded()
         cacheLock.lock()
         let snapshot = cache
         cacheLock.unlock()
@@ -45,6 +49,7 @@ enum EndpointResolver {
                 for (host, ips) in fresh { cache[host] = ips }
                 cacheLock.unlock()
                 for (host, ips) in fresh { resolved[host] = ips }
+                saveDiskCache()
             }
         }
 
@@ -56,6 +61,30 @@ enum EndpointResolver {
             }
         }
         return out
+    }
+
+    private static func loadDiskCacheIfNeeded() {
+        cacheLock.lock()
+        let loaded = diskCacheLoaded
+        diskCacheLoaded = true
+        cacheLock.unlock()
+        guard !loaded, let cacheURL,
+              let data = try? Data(contentsOf: cacheURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String]]
+        else { return }
+        cacheLock.lock()
+        for (host, ips) in obj where !ips.isEmpty { cache[host] = ips }
+        cacheLock.unlock()
+    }
+
+    private static func saveDiskCache() {
+        guard let cacheURL else { return }
+        cacheLock.lock()
+        let snapshot = cache
+        cacheLock.unlock()
+        guard let data = try? JSONSerialization.data(withJSONObject: snapshot,
+                                                     options: [.sortedKeys]) else { return }
+        try? data.write(to: cacheURL, options: .atomic)
     }
 
     /// 把 getaddrinfo 移出调用线程，并给整批解析一个硬上限。
