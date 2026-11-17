@@ -1059,6 +1059,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             excludes.append(cidr)
         }
         d.setExtraExcludes(excludes)
+        d.resetDNSUpstreamHealth()
         Diag.log("merged", "网络路径变化，重新解析外联排除")
         reapplySettings()
     }

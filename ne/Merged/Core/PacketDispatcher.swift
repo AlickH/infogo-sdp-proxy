@@ -514,6 +514,12 @@ final class PacketDispatcher {
     }
 
     /// 上游 DNS 变更（界面可改）
+    /// 路径变化时清空 DNS 上游冷却；由 MergedProvider 调用。
+    func resetDNSUpstreamHealth() {
+        lock.lock(); let proxy = dnsProxy; lock.unlock()
+        proxy?.resetUpstreamHealth()
+    }
+
     func setCustomDNSUpstreams(_ list: [String]) {
         lock.lock(); customDNSUpstreams = list; lock.unlock()
     }

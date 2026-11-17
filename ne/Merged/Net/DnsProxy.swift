@@ -278,6 +278,13 @@ final class DnsProxy {
         self.upstreams = upstreams
     }
 
+    /// 网络路径变化后清空上游冷却/失败计数：旧路径上的失败对新路径无效。
+    func resetUpstreamHealth() {
+        cooldownLock.lock(); upstreamCooldown.removeAll(); cooldownLock.unlock()
+        failureLock.lock(); consecutiveFailures = 0; failureLock.unlock()
+        Diag.log("dns", "网络路径变化，清空上游冷却")
+    }
+
     func setUpstreams(_ list: [String]) {
         guard !list.isEmpty else { return }
         upstreamsLock.lock()

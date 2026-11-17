@@ -2013,3 +2013,14 @@ P0-5 之前只有“连续 5 次失败只记日志，不关闭接管”，但没
 没有再引入“全部失败就关闭 DNS 接管”的全局策略。
 
 已编译通过；需要安装后在真机注入单上游失败验证。
+
+### 50.1 网络代际与 DNS 上游冷却（2026-11-18）
+
+`MergedProvider.refreshExcludesForPath` 在 Wi-Fi/接口变化时调用
+`PacketDispatcher.resetDNSUpstreamHealth()`：
+
+- 清空 `upstreamCooldown`
+- 清零连续失败计数
+- 旧路径上的上游失败不再影响新路径
+
+日志：`[dns] 网络路径变化，清空上游冷却`。
