@@ -56,6 +56,55 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// 在已有底层流上做 Trojan：先 TLS，再发密码头和 CONNECT 目标。
+    /// ws/grpc/h2 需要额外的传输层，暂不支持链式。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard network == "tcp" || network.isEmpty else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan network=\(network) 暂不支持链式拨号")))
+            return
+        }
+        guard !password.isEmpty else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("trojan 需要 password")))
+            return
+        }
+        guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("目标地址过长")))
+            return
+        }
+        var headerBytes = passwordHeader()
+        headerBytes.append(0x01)
+        headerBytes.append(contentsOf: addr)
+        headerBytes.append(contentsOf: [0x0D, 0x0A])
+        let headerData = Data(headerBytes)
+        let tls = ProxyTLS.from(config: config, server: server)
+        TLSOverStream.connect(base: base, serverName: tls.serverName,
+                              skipVerify: tls.skipVerify, alpn: tls.alpn,
+                              queue: queue) { result in
+            switch result {
+            case .failure(let e):
+                base.cancel()
+                completion(.failure(e))
+            case .success(let stream):
+                stream.send(headerData) { error in
+                    if let error {
+                        stream.cancel()
+                        completion(.failure(error))
+                    } else {
+                        completion(.success(stream))
+                    }
+                }
+            }
+        }
+    }
+
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {

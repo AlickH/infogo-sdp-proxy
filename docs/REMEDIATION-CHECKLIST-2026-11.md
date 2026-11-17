@@ -1720,3 +1720,39 @@ SS 的 connect-over 已在真实服务端上完成端到端验证。之前失败
 - 重新加载缓存列表
 
 用于订阅/规则集更新后出现异常时恢复上一版。并发锁仍未做。
+
+---
+
+## 41. TLS over ProxyStream / Trojan 链式（2026-11-18）
+
+Network.framework 的 TLS 不能直接套在已有流上。新增 `TLSOverStream`：
+
+1. 本机回环开一次性 NWListener
+2. 回环连接与底层 ProxyStream 双向桥接
+3. TLS NWConnection 连回环端口，SNI/ALPN/证书校验用目标服务器信息
+
+`TLSBridge` 必须由 NWConnection 的 state handler 强持有；之前用 weak 导致
+桥在 start 返回后立刻释放，TLS 一直超时。
+
+Trojan `connectOver`：
+
+- TLS over 底层流
+- 发密码头 + CONNECT 目标
+- 只支持 network=tcp；ws/grpc/h2 暂不支持
+
+真实节点验证：
+
+```yaml
+ChainTR:
+  type: select
+  proxies: ["🇸🇬 狮城 03 TR"]
+  underlying-proxy: EntryH
+```
+
+```text
+trojanchain=200
+[tls] 回环桥接就绪
+[tls] TLS 状态 ready
+```
+
+Trojan 两跳（HTTP 入口 -> Trojan 落地）端到端通过。

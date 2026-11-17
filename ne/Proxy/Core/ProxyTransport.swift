@@ -628,3 +628,232 @@ actor QUICTransportCore {
         return conn
     }
 }
+
+
+import Foundation
+import Network
+import Security
+
+/// 在已有 `ProxyStream` 之上跑系统 TLS。
+///
+/// Network.framework 的 TLS 只能挂在 `NWConnection` 的传输上，不能直接包
+/// 一个已存在的流。这里在本机回环开一个一次性 TCP 监听，把接到的连接与
+/// 底层 ProxyStream 双向桥接，再让 TLS `NWConnection` 连这个回环端口。
+/// 对上层来说，返回的仍是普通 `NWConnectionStream`，但字节实际经过链式代理。
+enum TLSOverStream {
+    static func connect(base: ProxyStream,
+                        serverName: String,
+                        skipVerify: Bool,
+                        alpn: [String] = [],
+                        queue: DispatchQueue,
+                        timeout: TimeInterval = 12,
+                        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let listener: NWListener
+        do {
+            let tcp = NWProtocolTCP.Options()
+            tcp.noDelay = true
+            listener = try NWListener(using: .tcp, on: .any)
+        } catch {
+            completion(.failure(DialerError.transport("TLS 回环监听失败：\(error)")))
+            return
+        }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var finished = false
+        nonisolated(unsafe) var accepted: NWConnection?
+        nonisolated(unsafe) var client: NWConnection?
+        let finish: @Sendable (Result<ProxyStream, Error>) -> Void = { result in
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            lock.unlock()
+            listener.cancel()
+            switch result {
+            case .failure:
+                accepted?.cancel()
+                client?.cancel()
+                base.cancel()
+            case .success:
+                break
+            }
+            completion(result)
+        }
+
+        // 回环上的这一端就是“底层流”的替身。
+        listener.newConnectionHandler = { conn in
+            Diag.log("tls", "回环收到连接")
+            lock.lock()
+            if accepted != nil { lock.unlock(); conn.cancel(); return }
+            accepted = conn
+            lock.unlock()
+            bridge(conn: conn, base: base, queue: queue) { error in
+                finish(.failure(error))
+            }
+        }
+
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                Diag.log("tls", "回环监听就绪 port=\(listener.port?.rawValue ?? 0)")
+                guard let port = listener.port else {
+                    finish(.failure(DialerError.transport("TLS 回环端口为空")))
+                    return
+                }
+                let tls = NWProtocolTLS.Options()
+                sec_protocol_options_set_tls_server_name(
+                    tls.securityProtocolOptions, serverName)
+                for proto in alpn {
+                    sec_protocol_options_add_tls_application_protocol(
+                        tls.securityProtocolOptions, proto)
+                }
+                if skipVerify {
+                    sec_protocol_options_set_verify_block(
+                        tls.securityProtocolOptions, { _, _, callback in callback(true) },
+                        queue)
+                } else {
+                    sec_protocol_options_set_verify_block(
+                        tls.securityProtocolOptions, { _, secTrust, callback in
+                            let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+                            let policy = SecPolicyCreateSSL(true, serverName as CFString)
+                            SecTrustSetPolicies(trust, policy)
+                            var error: CFError?
+                            callback(SecTrustEvaluateWithError(trust, &error))
+                        }, queue)
+                }
+                let tcp = NWProtocolTCP.Options()
+                tcp.noDelay = true
+                let params = NWParameters(tls: tls, tcp: tcp)
+                let conn = NWConnection(host: NWEndpoint.Host("localhost"),
+                                        port: port, using: params)
+                lock.lock(); client = conn; lock.unlock()
+                conn.stateUpdateHandler = { st in
+                    Diag.log("tls", "TLS 状态 \(st)")
+                    switch st {
+                    case .ready:
+                        finish(.success(NWConnectionStream(conn)))
+                    case .failed(let e):
+                        finish(.failure(DialerError.transport("TLS 握手失败：\(e)")))
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
+            case .failed(let e):
+                finish(.failure(DialerError.transport("TLS 回环监听失败：\(e)")))
+            default:
+                break
+            }
+        }
+        listener.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + timeout) {
+            finish(.failure(DialerError.transport("TLS over stream 超时")))
+        }
+    }
+
+    /// 回环 TCP <-> 底层 ProxyStream 双向桥。
+    private static func bridge(conn: NWConnection, base: ProxyStream,
+                               queue: DispatchQueue,
+                               onError: @escaping @Sendable (Error) -> Void) {
+        TLSBridge(conn: conn, base: base, queue: queue, onError: onError).start()
+    }
+
+}
+
+
+private final class TLSBridge: @unchecked Sendable {
+    private let conn: NWConnection
+    private let base: ProxyStream
+    private let queue: DispatchQueue
+    private let onError: @Sendable (Error) -> Void
+    private let lock = NSLock()
+    private var active = true
+    private var started = false
+
+    init(conn: NWConnection, base: ProxyStream, queue: DispatchQueue,
+         onError: @escaping @Sendable (Error) -> Void) {
+        self.conn = conn
+        self.base = base
+        self.queue = queue
+        self.onError = onError
+    }
+
+    func start() {
+        // 强引用 self：TLSBridge 只由这个 handler 持有；weak 会在
+        // start() 返回后立刻释放，导致回环桥从未启动、TLS 一直超时。
+        conn.stateUpdateHandler = { [self] st in
+            switch st {
+            case .ready:
+                self.begin()
+            case .failed(let e):
+                self.fail(e)
+            case .cancelled:
+                self.stop()
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+        // accepted 连接可能在设置 handler 前就已经 ready，错过回调；
+        // 这里补一次，begin() 自己保证幂等。
+        if conn.state == .ready { begin() }
+    }
+
+    private func begin() {
+        lock.lock()
+        if started || !active { lock.unlock(); return }
+        started = true
+        lock.unlock()
+        Diag.log("tls", "回环桥接就绪")
+        readConn()
+        readBase()
+    }
+
+    private func fail(_ error: Error) {
+        onError(error)
+        stop()
+    }
+
+    private func stop() {
+        lock.lock()
+        if !active { lock.unlock(); return }
+        active = false
+        lock.unlock()
+        conn.cancel()
+        base.cancel()
+    }
+
+    private func readConn() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+            [weak self] data, _, complete, error in
+            guard let self else { return }
+            if let error { self.fail(error); return }
+            if let data, !data.isEmpty {
+                self.base.send(data) { [weak self] err in
+                    guard let self else { return }
+                    if let err { self.fail(err) } else { self.readConn() }
+                }
+            } else if complete {
+                self.stop()
+            } else {
+                self.readConn()
+            }
+        }
+    }
+
+    private func readBase() {
+        base.receive(maximumLength: 64 * 1024) { [weak self] data, complete, error in
+            guard let self else { return }
+            if let error { self.fail(error); return }
+            if let data, !data.isEmpty {
+                self.conn.send(content: data, completion: .contentProcessed { [weak self] err in
+                    guard let self else { return }
+                    if let err { self.fail(err) } else { self.readBase() }
+                })
+            } else if complete {
+                self.stop()
+            } else {
+                self.readBase()
+            }
+        }
+    }
+}
