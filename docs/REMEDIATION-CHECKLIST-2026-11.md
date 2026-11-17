@@ -1034,3 +1034,13 @@ LatencyStore.shared.recordFailure(policy)
 这样本地 HTTP/SOCKS 路径选中的流式节点也会进入失败冷却，供 fallback/load-balance/url-test 使用。
 
 实测 `LBTest=[AWS, sdp]` 仍出现 AWS/sdp 交替，因为 `sdp` 是隧道型引擎，本地代理对它返回 `needsTunnel`，不经过 `dialStream`，所以没有被记录为失败；策略组混合隧道/流式节点时的健康检查仍需补齐。
+
+### 17.1 SOCKS5 UDP 代理出口（未验证）
+
+`udpTransport(host:port)` 现在按规则选择出口：
+
+- DIRECT → `DirectUDPTransport`
+- 流式代理 → `DialerRegistry` 的 `udpTransport`（SS/Trojan/Hysteria 等）
+- 隧道 → 明确拒绝
+
+DIRECT 子集此前已用 DNS 查询验证；代理 UDP 的端到端测试因临时规则/日志时序未得到有效回包，暂不宣称可用。

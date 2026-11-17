@@ -440,8 +440,8 @@ final class LocalProxyServer: @unchecked Sendable {
                     if !(self?.udpDirectAllowed(host: host, port: p) ?? false) {
                         continue
                     }
-                    guard let transport = DirectUDPTransport(host: host, port: p) else {
-                        Diag.log("proxy", "[SOCKS5-UDP] 直连出口创建失败 \(host):\(p)")
+                    guard let transport = self?.udpTransport(host: host, port: p) else {
+                        Diag.log("proxy", "[SOCKS5-UDP] 没有可用的 UDP 出口 \(host):\(p)")
                         continue
                     }
                     if let e = transport.send(payload, host: host, port: p) {
@@ -494,6 +494,47 @@ final class LocalProxyServer: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
         state.addr.deallocate()
+    }
+
+    /// 按规则为 SOCKS5 UDP ASSOCIATE 选择出口：DIRECT 用物理网卡，
+    /// 流式代理用协议自己的 UDP transport（SS/Trojan/Hysteria 等）。
+    private func udpTransport(host: String, port: UInt16) -> UDPFlowTransport? {
+        let (engine, skip, direct): (RuleEngine?, [String], [String]) = {
+            lock.lock(); defer { lock.unlock() }
+            return (ruleEngine, skipProxy, directRoutes)
+        }()
+        if Self.isSkipped(host, skipProxy: skip, directRoutes: direct) {
+            return DirectUDPTransport(host: host, port: port)
+        }
+        guard let engine else { return DirectUDPTransport(host: host, port: port) }
+        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
+                               port: port, domain: host, ipProtocol: 17)
+        let outbound: Outbound?
+        if let matched = engine.matchedRule(for: ctx) {
+            outbound = engine.outbound(for: matched)
+        } else {
+            outbound = engine.finalOutbound
+        }
+        switch outbound {
+        case .direct, .none:
+            return DirectUDPTransport(host: host, port: port)
+        case .reject:
+            return nil
+        case .stream(_, let policy):
+            guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
+                Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 没有拨号器")
+                return nil
+            }
+            guard let t = dialer.udpTransport(host: host, port: port, queue: .global()) else {
+                Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 不支持 UDP")
+                return nil
+            }
+            LatencyStore.shared.recordSuccess(policy)
+            return t
+        case .tunnel(let e):
+            Diag.log("proxy", "[SOCKS5-UDP] 目标属于隧道 \(e.name)，UDP ASSOCIATE 不支持")
+            return nil
+        }
     }
 
     private func udpDirectAllowed(host: String, port: UInt16) -> Bool {
