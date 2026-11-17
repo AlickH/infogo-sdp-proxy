@@ -75,6 +75,7 @@ final class DialerRegistry: @unchecked Sendable {
         ShadowQUICDialer.self,
         MASQUEDialer.self,
         SSHDialer.self,
+        GostRelayDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
@@ -238,5 +239,162 @@ final class DialerRegistry: @unchecked Sendable {
 
     func removeAll() {
         lock.lock(); dialers.removeAll(); lock.unlock()
+    }
+}
+
+/// gost relay（mihomo `transport/gost/relay.go` 的 Swift 实现）。
+///
+/// 这是一个「outbound」而不是本地多级链：先连 relay 服务端，再发送
+/// gost relay 帧告诉服务端最终目标。TLS/mux 变体先不接，`supports`
+/// 返回 false 让它们继续走 Go 侧。
+final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
+    static let types = ["gost-relay"]
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
+        !config.bool("tls") && !config.bool("mux")
+            && !(config["server"] ?? "").isEmpty
+            && UInt16(config["port"] ?? "") != nil
+    }
+
+    private let name: String
+    private let server: String
+    private let port: UInt16
+    private let username: String
+    private let password: String
+    private let forward: Bool
+
+    init(name: String, config: [String: String], maps: [String: [String: String]]) {
+        self.name = name
+        self.server = config["server"] ?? ""
+        self.port = UInt16(config["port"] ?? "") ?? 0
+        self.username = config["username"] ?? ""
+        self.password = config["password"] ?? ""
+        self.forward = config.bool("forward")
+    }
+
+    func connect(host: String, port: UInt16,
+                 queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !server.isEmpty, self.port > 0 else {
+            completion(.failure(DialerError.badConfig("gost-relay server/port 缺失")))
+            return
+        }
+        DirectEgress.dial(host: server, port: self.port, queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let stream):
+                let target = self.forward ? "" : "\(host):\(port)"
+                guard let request = Self.relayRequest(target: target,
+                                                      username: self.username,
+                                                      password: self.password) else {
+                    stream.cancel()
+                    completion(.failure(DialerError.badConfig("gost-relay 目标地址无效")))
+                    return
+                }
+                stream.send(request) { error in
+                    if let error {
+                        stream.cancel()
+                        completion(.failure(error)); return
+                    }
+                    Self.readRelayResponse(stream, queue: queue) { err in
+                        if let err {
+                            stream.cancel()
+                            completion(.failure(err))
+                        } else {
+                            completion(.success(stream))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - wire format（对应 mihomo transport/gost/relay.go）
+
+    private static func relayRequest(target: String, username: String, password: String) -> Data? {
+        var features: [Data] = []
+        if !username.isEmpty || !password.isEmpty {
+            var auth = Data([UInt8(username.utf8.count)])
+            auth.append(contentsOf: username.utf8)
+            auth.append(UInt8(password.utf8.count))
+            auth.append(contentsOf: password.utf8)
+            features.append(feature(0x01, auth))
+        }
+        if !target.isEmpty {
+            guard let addr = encodeAddr(target) else { return nil }
+            features.append(feature(0x02, addr))
+        }
+        features.append(feature(0x04, Data([0, 0])))
+        var payload = Data()
+        for f in features { payload.append(f) }
+        guard payload.count <= 0xFFFF else { return nil }
+        var header = Data([0x01, 0x01,
+                           UInt8((payload.count >> 8) & 0xff),
+                           UInt8(payload.count & 0xff)])
+        header.append(payload)
+        return header
+    }
+
+    private static func feature(_ type: UInt8, _ payload: Data) -> Data {
+        var out = Data([type,
+                        UInt8((payload.count >> 8) & 0xff),
+                        UInt8(payload.count & 0xff)])
+        out.append(payload)
+        return out
+    }
+
+    private static func encodeAddr(_ target: String) -> Data? {
+        let parts = target.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let port = UInt16(parts[1]) else { return nil }
+        let host = String(parts[0])
+        var out = Data()
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            out.append(0x01)
+            withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
+        } else if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            out.append(0x04)
+            withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
+        } else {
+            guard host.utf8.count <= 0xFF else { return nil }
+            out.append(0x03)
+            out.append(UInt8(host.utf8.count))
+            out.append(contentsOf: host.utf8)
+        }
+        out.append(UInt8(port >> 8))
+        out.append(UInt8(port & 0xff))
+        return out
+    }
+
+    private static func readRelayResponse(_ stream: ProxyStream, queue: DispatchQueue,
+                                          completion: @escaping (Error?) -> Void) {
+        readExactly(stream, count: 4) { header in
+            guard let header, header.count == 4 else {
+                completion(DialerError.transport("gost-relay 响应头不完整")); return
+            }
+            guard header[0] == 0x01 else {
+                completion(DialerError.transport("gost-relay 版本错误")); return
+            }
+            guard header[1] == 0x00 else {
+                completion(DialerError.rejected("gost-relay 状态 0x\(String(format: "%02x", header[1]))"))
+                return
+            }
+            let len = Int(header[2]) << 8 | Int(header[3])
+            if len == 0 { completion(nil); return }
+            readExactly(stream, count: len) { _ in completion(nil) }
+        }
+    }
+
+    private static func readExactly(_ stream: ProxyStream, count: Int,
+                                    completion: @escaping (Data?) -> Void) {
+        stream.receive(maximumLength: count) { data, _, error in
+            guard error == nil, let data, data.count == count else {
+                completion(nil); return
+            }
+            completion(data)
+        }
     }
 }

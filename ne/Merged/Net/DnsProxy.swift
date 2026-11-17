@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// 假 IP 与域名的双向映射。
 ///
@@ -487,8 +488,77 @@ final class DnsProxy {
         }
     }
 
+    private final class DoTState: @unchecked Sendable {
+        let lock = NSLock()
+        let sem = DispatchSemaphore(value: 0)
+        var sent = false
+        var finished = false
+        var result: Data?
+        func finish(_ data: Data?) {
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            result = data
+            lock.unlock()
+            sem.signal()
+        }
+    }
+
+    private static func askDoT(server: String, query: Data, timeout: Int) -> Data? {
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty,
+              let iface = PhysicalPath.shared.interface else { return nil }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: tls, tcp: tcp)
+        params.requiredInterface = iface
+        let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 853)) ?? 853
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let state = DoTState()
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                state.lock.lock()
+                if state.sent { state.lock.unlock(); return }
+                state.sent = true
+                state.lock.unlock()
+                var length = UInt16(query.count).bigEndian
+                var framed = Data(bytes: &length, count: 2)
+                framed.append(query)
+                conn.send(content: framed, completion: .contentProcessed { error in
+                    if error != nil { state.finish(nil); conn.cancel(); return }
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 65535) {
+                        data, _, complete, error in
+                        if let data, data.count >= 2 {
+                            let len = Int(data[0]) << 8 | Int(data[1])
+                            if data.count >= 2 + len {
+                                state.finish(Data(data[2..<(2 + len)]))
+                                conn.cancel()
+                                return
+                            }
+                        }
+                        state.finish(nil); conn.cancel()
+                    }
+                })
+            case .failed:
+                state.finish(nil); conn.cancel()
+            default:
+                break
+            }
+        }
+        conn.start(queue: .global(qos: .utility))
+        _ = state.sem.wait(timeout: .now() + TimeInterval(timeout + 1))
+        conn.cancel()
+        guard let result = state.result, validResponse(result, query: query) else { return nil }
+        return result
+    }
+
     /// 向单个上游发一次查询（同步、带 socket 超时）。
     private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
+        if server.hasPrefix("tls://") {
+            return askDoT(server: server, query: query, timeout: timeout)
+        }
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }

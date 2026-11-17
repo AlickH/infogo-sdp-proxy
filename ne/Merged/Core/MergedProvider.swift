@@ -1415,7 +1415,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "http", "https", "socks5", "socks5-tls", "shadowsocks",
              "trojan", "vmess", "vless", "ss", "ssr",
              "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",
-             "masque", "trusttunnel", "shadowquic", "mieru", "sudoku":
+             "masque", "trusttunnel", "shadowquic", "mieru", "sudoku",
+             "gost-relay":
             return type.lowercased()
         default: return nil
         }

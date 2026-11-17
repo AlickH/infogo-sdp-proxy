@@ -679,8 +679,8 @@ lsof -nP -iTCP:11096
 ### 11.3 继续放 P2 的能力
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
-- [ ] 多级代理/relay；
-- [ ] DNS 按域名分流、DoH/DoT/DoQ；
+- [~] 多级代理/relay：按 mihomo gost_relay 用 Swift 实现 gost-relay outbound；不是本地多级 relay 组，且未用真实 relay 服务端验证。
+- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 代码已加、上游热更新已修；连接复用与真实注入验证未做，DoH/DoQ 未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已支持缓存列表、刷新、删除；引用检查/版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
@@ -1153,3 +1153,35 @@ load-balance 候选现在会检查隧道引擎的 `health() == false` 并跳过�
 - 删除后下次刷新重新下载
 
 仍未做：节点引用检查、版本回滚、并发刷新锁。
+
+---
+
+## 24. 参考本地 mihomo 实现（2026-11-17）
+
+本地源码：`~/go/pkg/mod/github.com/metacubex/mihomo@v1.19.34`。
+
+### 24.1 DNS 上游热更新修复
+
+`PacketDispatcher.buildSettings` 以前只更新 `dnsUpstreams`，已存在的 `DnsProxy` 仍用旧上游；现在追加 `dnsProxy?.setUpstreams(upstream)`。这解释了之前临时把 `wg.dns` 改成 `tls://` 却看不到 DoT 分支的现象。
+
+### 24.2 DoT
+
+按 mihomo `dns/dot.go` 的结构补了 `askDoT`：
+
+- `NWConnection` + `requiredInterface` 绑定物理网卡
+- TLS 853
+- 2 字节长度前缀 DNS 报文
+
+尚未完成：连接复用（mihomo 的 LIFO 连接池）与真实 `tls://` 上游注入验证。
+
+### 24.3 gost relay outbound
+
+按 mihomo `transport/gost/relay.go` 用 Swift 实现 `GostRelayDialer`：
+
+- 先拨 relay 服务端
+- 写 version/cmd/features/address/network 帧
+- 读 4 字节响应并校验 status
+- 支持 username/password、forward、TCP
+- TLS/mux 变体先返回 `supports=false`
+
+注意：这是 mihomo 的 **gost-relay outbound**，不是本地多级 relay 组；v1.19.34 的 outboundgroup 里没有 relay 组。

@@ -284,10 +284,14 @@ final class PacketDispatcher {
         if upstream.isEmpty { upstream = ["223.5.5.5", "8.8.8.8"] }
         lock.lock()
         dnsUpstreams = upstream
-        for ip in dnsUpstreams where !extraExcludes.contains(ip + "/32") {
+        for ip in dnsUpstreams where IPPrefix.parseIP(ip) != nil
+            && !extraExcludes.contains(ip + "/32") {
             extraExcludes.append(ip + "/32")
         }
         lock.unlock()
+        // 引擎/配置变更后，已存在的 DnsProxy 必须同步上游，否则新配置
+        // 只在下次冷启动才生效（DoT/DoH 与自定义 DNS 都受影响）。
+        dnsProxy?.setUpstreams(upstream)
 
         var addrs = list.flatMap(\.addresses).filter { !$0.contains(":") }
         // DNS 地址必须作为**本机地址**挂在 utun 上，否则系统把它标成
