@@ -1939,3 +1939,27 @@ run-route-table-selftest.sh
 - `run-ssr-obfs-selftest.sh` / `run-hysteria-native-selftest.sh` 报 unbound variable，脚本本身待修
 
 这些自检只验证协议客户端/路由构造，不改变运行中的 NE。
+
+### 48.1 REALITY+WS / Trojan 传输自检（2026-11-18）
+
+构建带 `with_utls with_quic` 的 sing-box 1.14.4 测试服务端：
+
+```text
+go install -tags "with_utls with_quic" github.com/sagernet/sing-box/cmd/sing-box@v1.14.4
+```
+
+通过：
+
+```text
+run-reality-ws-selftest.sh
+  PASS REALITY + ws 64KB 回显
+  PASS REALITY 握手完成（服务端未返回 ALPN，ws 传输正常）
+run-trojan-transport-selftest.sh
+  PASS tcp / ws / grpc / h2 / quic 全部 65536B 回显一致
+```
+
+另：
+
+- `run-ssr-obfs-selftest.sh` / `run-hysteria-native-selftest.sh` 的 `unbound variable`
+  已修（变量后紧跟全角括号，bash 把括号吃进变量名）。
+- 这些仍是测试端验证，不改变运行中的 NE。
