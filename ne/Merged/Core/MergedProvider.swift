@@ -582,6 +582,18 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 改一处会影响什么。
         let profile = loadProfile()
         // 初始化 GEOIP 数据：内置 CN 段 + 配置里的自定义源
+        // 先装 MaxMind 库（有就用它，覆盖全球），再灌内置/自定义文本表兜底。
+        // 两者共存不冲突：GeoIPStore 内部优先走 mmdb。
+        if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
+            let country = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
+            let asn = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path
+            let hasCountry = FileManager.default.fileExists(atPath: country)
+            let hasASN = FileManager.default.fileExists(atPath: asn)
+            if hasCountry || hasASN {
+                GeoIPStore.shared.loadMaxMind(countryPath: hasCountry ? country : nil,
+                                             asnPath: hasASN ? asn : nil)
+            }
+        }
         GeoIPStore.shared.prepare(custom: profile.geoipSources)
 
         // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。

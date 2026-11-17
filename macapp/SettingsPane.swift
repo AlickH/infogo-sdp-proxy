@@ -61,11 +61,78 @@ struct SettingsPane: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section {
+                LabeledContent("最后更新") {
+                    Text(geoIPUpdatedText)
+                        .foregroundStyle(.secondary)
+                }
+                Button(updating ? "正在更新…" : "现在更新…") {
+                    updateGeoIP()
+                }
+                .disabled(updating || !hasGeoIPCredentials)
+                if !hasGeoIPCredentials {
+                    Text("需要 Account ID 与 License Key（MaxMind 免费账号）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let err = geoIPError {
+                    Text(err).font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("GeoIP 数据库")
+            } footer: {
+                Text("使用由 MaxMind 创建的 GeoLite2 数据库。它提供全球国家与 ASN 数据，用于 GEOIP 规则和请求记录里的地区显示。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
         // 调试快照：由 SnapshotTour 打开配置列表
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }
+        }
+    }
+
+    // MARK: - GeoIP 数据库
+
+    @State private var updating = false
+    @State private var geoIPError: String?
+
+    private var geoIPStored: Bool {
+        guard let dir = GeoIPUpdater.directory else { return false }
+        return FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("GeoLite2-Country.mmdb").path)
+    }
+
+    private var hasGeoIPCredentials: Bool { true }
+
+    private var geoIPUpdatedText: String {
+        guard let dir = GeoIPUpdater.directory else { return "未下载" }
+        let path = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let date = attrs[.modificationDate] as? Date else { return "未下载" }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy/MM/dd HH:mm"
+        return f.string(from: date)
+    }
+
+    private func updateGeoIP() {
+        updating = true
+        geoIPError = nil
+        GeoIPUpdater.update(accountID: GeoIPCredentials.accountID,
+                            licenseKey: GeoIPCredentials.licenseKey) { result in
+            DispatchQueue.main.async {
+                updating = false
+                switch result {
+                case .success:
+                    // 数据库换了要让 NE 重新载入：写一次配置标记。
+                    NotificationCenter.default.post(name: .geoIPUpdated, object: nil)
+                case .failure(let e):
+                    geoIPError = e.localizedDescription
+                }
+            }
         }
     }
 

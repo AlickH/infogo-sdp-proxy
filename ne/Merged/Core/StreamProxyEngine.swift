@@ -75,6 +75,9 @@ final class StreamProxyEngine: TunnelEngine {
         /// 只用于日志：排查「为什么这条连接走了这个节点」时，光知道最终节点
         /// 不够——同一节点可能来自 url-test 组，也可能被某条规则直接指定。
         let rule: String?
+        /// 恢复后的真实目的 IP。请求记录要它来算地区与 ASN——
+        /// `domain` 只有名字，GeoIP 需要地址。
+        let realIP: String?
     }
     private var domainHints: [String: Hint] = [:]
     /// 按域名索引的同一份 hint。
@@ -96,7 +99,8 @@ final class StreamProxyEngine: TunnelEngine {
         let prev = domainHints[key]
         let hint = Hint(domain: domain ?? prev?.domain,
                         policy: policy ?? prev?.policy,
-                        rule: rule ?? prev?.rule)
+                        rule: rule ?? prev?.rule,
+                        realIP: host)
         domainHints[key] = hint
         if let d = hint.domain, !d.isEmpty { hintByDomain[d] = hint }
         if domainHints.count > 1024 {
@@ -936,8 +940,8 @@ final class StreamProxyEngine: TunnelEngine {
                 policy: h?.policy,
                 kind: "stream",
                 localAddress: Self.localAddressText(client),
-                remoteAddress: dialHost,
-                country: Self.countryText(for: dialHost))
+                remoteAddress: h?.realIP ?? dialHost,
+                country: Self.countryText(for: h?.realIP ?? dialHost))
 
             native.connect(host: dialHost, port: port, queue: connQueue) { result in
                 switch result {

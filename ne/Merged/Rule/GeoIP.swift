@@ -14,14 +14,24 @@ final class GeoIPStore: @unchecked Sendable {
 
     /// 国家代码 → 已解析的 IP 段（按前缀长度组织成查表结构）
     private var tables: [String: PrefixTable] = [:]
+    /// MaxMind 数据库。有它就用它查——覆盖全球、精度高、支持 ASN；
+    /// 没有时退回内置的 CN 文本表（保证 GEOIP,CN 开箱可用）。
+    private var countryDB: MMDBReader?
+    private var asnDB: MMDBReader?
     private let lock = NSLock()
     /// 已加载的 URL（避免重复下载）
     private var loadedSources: Set<String> = []
 
     private init() {}
 
-    /// 查询某 IP 属于哪个国家（返回配置里出现过的国家代码之一）。
+    /// 查询某 IP 属于哪个国家。
+    ///
+    /// 有 MaxMind 数据库时直接用（全球覆盖），否则退回内置文本表。
     func country(of ip: UInt32) -> String? {
+        lock.lock()
+        let db = countryDB
+        lock.unlock()
+        if let db { return db.countryCode(ipv4: ip) }
         lock.lock(); defer { lock.unlock() }
         for (code, table) in tables where table.contains(ip) {
             return code
@@ -29,8 +39,43 @@ final class GeoIPStore: @unchecked Sendable {
         return nil
     }
 
+    /// 查国家名（英文）。仅 MaxMind 数据库可用。
+    func countryName(of ip: UInt32) -> String? {
+        lock.lock(); let db = countryDB; lock.unlock()
+        return db?.countryName(ipv4: ip)
+    }
+
+    /// 查 ASN 与所属组织。仅 MaxMind ASN 数据库可用。
+    func autonomousSystem(of ip: UInt32) -> (number: UInt64, org: String?)? {
+        lock.lock(); let db = asnDB; lock.unlock()
+        return db?.autonomousSystem(ipv4: ip)
+    }
+
+    /// 数据库构建时间，界面用来显示「最后更新」。
+    var buildDate: Date? {
+        lock.lock(); defer { lock.unlock() }
+        let epoch = countryDB?.buildEpoch ?? asnDB?.buildEpoch ?? 0
+        return epoch > 0 ? Date(timeIntervalSince1970: TimeInterval(epoch)) : nil
+    }
+
+    /// 装载 MaxMind 数据库。文件不存在就保持现状（退回内置表）。
+    func loadMaxMind(countryPath: String?, asnPath: String?) {
+        lock.lock()
+        if let p = countryPath { countryDB = MMDBReader.open(path: p) }
+        if let p = asnPath { asnDB = MMDBReader.open(path: p) }
+        let hasCountry = countryDB != nil
+        let hasASN = asnDB != nil
+        lock.unlock()
+        Diag.log("geoip", "MaxMind: country=\(hasCountry ? "已载入" : "无") asn=\(hasASN ? "已载入" : "无")")
+    }
+
     /// 判断 IP 是否落在指定国家的段内
     func contains(_ code: String, ip: UInt32) -> Bool {
+        lock.lock()
+        let db = countryDB
+        lock.unlock()
+        // 有全球库时直接比国家代码，不再依赖「这个国家是否被下载过」。
+        if let db { return db.countryCode(ipv4: ip) == code.uppercased() }
         lock.lock(); defer { lock.unlock() }
         return tables[code.uppercased()]?.contains(ip) ?? false
     }
