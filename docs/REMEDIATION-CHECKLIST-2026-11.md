@@ -814,3 +814,25 @@ VPS1 -> 10.0.0.2 (fd7a:115c:a1e0::6535:a95b)
 - Tailscale 内部 ULA IPv6 路径可用。
 - 本机 App 的 utun 没有 IPv6 地址/路线，不能用它做 App 内 IPv6 验收。
 - P1-13/P1-23 仍不勾选；需要公网 IPv6/NAT64/DNS64 环境，或后续专门为 App 增加 Tailscale ULA 路由/地址支持后再做内部集成。
+
+### 15.1 App 内 Tailscale ULA IPv6 内部验证（2026-11-17）
+
+给 `TSEngine` 增加 IPv6 ULA 支持后：
+
+- `TsbridgeStatus().selfIPs` 里的 `fd7a:...` 被挂到 utun：
+  ```text
+  inet6 fd7a:115c:a1e0::af35:b780 prefixlen 128
+  ```
+- 临时在 `ts.routes` 加入 `fd7a:115c:a1e0::/48` 并热应用：
+  ```text
+  fd7a:115c:a1e0::/48  link#30  UCS  utun8
+  ```
+- App 内 IPv6 TCP 实测通过：
+  ```text
+  nc -6 -z fd7a:115c:a1e0::8e35:4e0d 22              → succeeded
+  nc -6 -z fd7a:115c:a1e0::6535:a95b 22384          → succeeded
+  ssh -6 root@fd7a:115c:a1e0::8e35:4e0d              → VPS1 登录成功
+  ssh -6 -p 22384 root@fd7a:115c:a1e0::6535:a95b     → fnOS 登录成功
+  ```
+- 验证后已恢复 `ts.routes`，不再安装 `fd7a::/48` 路由；IPv4 HTTP/HTTPS 仍为 200。
+- 该验证只证明 Tailscale 内部 ULA 的 App 内 IPv6 路径；公网 IPv6/NAT64/DNS64 仍未验证，P1-13/P1-23 不勾选。

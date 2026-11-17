@@ -19,9 +19,12 @@ final class TSEngine: TunnelEngine {
     private(set) var routes: [String] = []
     /// Tailscale 自己的 100.x 地址（tsnet 内部使用），不挂到 utun 上。
     private(set) var localAddresses: [String] = []
+    /// Tailscale 的 IPv6 ULA 地址（fd7a:...）；只有配置声明了 IPv6 路由时
+    /// 才挂到 utun 上，用于内部 ULA 验证。
+    private(set) var localAddresses6: [String] = []
 
-    /// utun 上不挂 TS 的地址（内核不需要知道 100.x，由 tsnet 内部使用）。
-    var addresses: [String] { [] }
+    /// utun 上只挂 TS 的 IPv6 ULA；100.x 仍由 tsnet 内部使用。
+    var addresses: [String] { localAddresses6 }
 
     /// tsnet 只认自己的 100.x 作为明文包源地址：单 utun 上内核只会给应用的
     /// 连接挑 198.19.0.1，tsnet 收到后认为不是发给自己的，直接丢弃。
@@ -30,6 +33,11 @@ final class TSEngine: TunnelEngine {
     /// 必须实时读取：TS 的地址在登录后才会从占位 100.64.0.254 变成真实 100.x。
     var tunnelSourceAddress: String? {
         guard let cidr = localAddresses.first(where: { !$0.contains(":") }) else { return nil }
+        return cidr.split(separator: "/").first.map(String.init) ?? cidr
+    }
+
+    var tunnelSourceAddress6: String? {
+        guard let cidr = localAddresses6.first else { return nil }
         return cidr.split(separator: "/").first.map(String.init) ?? cidr
     }
     private(set) var dnsServers: [String] = []
@@ -57,7 +65,7 @@ final class TSEngine: TunnelEngine {
         { [weak self] _, done in
             guard let self = self else { done(nil); return }
             self.prepare(config: self.lastConfig)
-            Diag.log("ts", "地址变更 -> 本机地址 \(self.localAddresses.joined(separator: ",")) routes=\(self.routes.joined(separator: ","))")
+            Diag.log("ts", "地址变更 -> 本机地址 \(self.localAddresses.joined(separator: ",")) v6=\(self.localAddresses6.joined(separator: ",")) routes=\(self.routes.joined(separator: ","))")
             // 把新地址/路由交给 MergedProvider 统一重算并下发。
             //
             // 不看传进来的 settings：那是 TSBridgeRuntime 自己按它理解的字段
@@ -85,11 +93,14 @@ final class TSEngine: TunnelEngine {
     /// 所以在起数据面之前就能拿到，不需要等 start()。
     func prepare(config: [String: Any]) {
         let status = Self.statusDict()
-        let ips = (status["selfIPs"] as? [String])?.filter { !$0.contains(":") } ?? []
+        let allIPs = (status["selfIPs"] as? [String]) ?? []
+        let ips = allIPs.filter { !$0.contains(":") }
+        let ips6 = allIPs.filter { $0.contains(":") }
         let acceptDNS = config["acceptDNS"] as? Bool ?? true
 
         routes = (config["routes"] as? [String])?.filter { !$0.isEmpty } ?? ["100.64.0.0/10"]
         localAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
+        localAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
         dnsServers = acceptDNS ? ["100.100.100.100"] : []
         dnsMatchDomain = (status["tailnet"] as? String) ?? ""
         if let control = config["controlURL"] as? String, !control.isEmpty,
