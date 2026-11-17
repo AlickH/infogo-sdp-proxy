@@ -566,6 +566,34 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             guard let g = groups[name] else { return nil }
 
+            // 策略组选择可以指向另一个策略组（例如 AI-Select -> AI）。
+            // 必须递归解析到最终节点，否则选中组名时会被当成未知成员，
+            // 最后回退到组里的第一个具体节点（常见表现：选了 AI 组，
+            // 请求却全走 AWS）。
+            func resolveNested(_ policyName: String,
+                               _ visited: inout Set<String>) -> Outbound? {
+                let key = policyName.trimmingCharacters(in: .whitespaces).lowercased()
+                if visited.contains(key) { return nil }
+                if let e = byName[key] { return .tunnel(e) }
+                if let rawMember = groups[key]?.name,
+                   streamNames.contains(rawMember), let st = stream {
+                    return .stream(st, policy: rawMember)
+                }
+                guard let child = groups[key] else { return nil }
+                visited.insert(key)
+                if let childPick = selections[key], !childPick.isEmpty,
+                   let out = resolveNested(childPick, &visited) {
+                    return out
+                }
+                for member in child.proxies where !Profile.isInfoNode(member) {
+                    if let e = byName[member.lowercased()] { return .tunnel(e) }
+                    if streamNames.contains(member), let st = stream {
+                        return .stream(st, policy: member)
+                    }
+                }
+                return nil
+            }
+
             // 用户强制指定的成员对**任何组类型**都优先：url-test / fallback
             // 本来由引擎自动挑，但用户可能想让某条链路固定走某个节点。
             if let picked = selections[g.name.lowercased()], !picked.isEmpty {
@@ -574,6 +602,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                    let e = byName[chosen.lowercased()] { return .tunnel(e) }
                 if streamNames.contains(chosen), let st = stream {
                     return .stream(st, policy: chosen)
+                }
+                if groups[chosen.lowercased()] != nil {
+                    var visited = Set<String>([g.name.lowercased()])
+                    if let out = resolveNested(chosen, &visited) { return out }
                 }
             }
 
@@ -705,6 +737,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                             Diag.log("rule", "策略组「\(g.name)」未选择，暂用「\(member)」")
                         }
                         return .stream(st, policy: member)
+                    }
+                    if groups[member.lowercased()] != nil {
+                        var visited = Set<String>([g.name.lowercased()])
+                        if let out = resolveNested(member, &visited) { return out }
                     }
                 }
                 return nil

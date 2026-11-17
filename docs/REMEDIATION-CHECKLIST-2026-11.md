@@ -1374,3 +1374,20 @@ api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
 ```
 
 最近请求恢复为域名/真实 IP。
+
+---
+
+## 32. AI-Select 选中 AI 组却走 AWS 的修复（2026-11-18）
+
+现象：`AI-Select` 是 select 组，成员 `[AI, AWS]`，手动选择 `AI`；但请求日志显示节点 AWS。
+
+根因：`makeResolver` 只把 `selections` 解析到具体引擎/流式节点；`AI` 是另一个策略组，选中后找不到引擎，落入 select 组的“未选择”兜底，取了下一个具体成员 AWS。
+
+修复：
+
+- 选中成员是策略组时递归解析
+- 递归时优先用户选择，再取该组第一个可用成员
+- 用 visited 防循环
+- select 组的 firstUsable 也支持组嵌套
+
+验证：`AI-Select` 选 `AI` 后，perplexity 请求走 Hysteria2 节点，不再回退 AWS。

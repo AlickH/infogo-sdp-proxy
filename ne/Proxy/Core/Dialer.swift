@@ -31,6 +31,15 @@ protocol ProxyDialer: AnyObject {
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
 
+    /// 在已有代理流上继续对目标发起连接（Surge underlying-proxy 的基础）。
+    /// 默认不支持；HTTP/SOCKS5 等 CONNECT 类实现会覆盖。
+    func connectOver(base: ProxyStream, host: String, port: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+
+    /// 代理服务器地址，供链式拨号先通过 underlying 到达它。
+    var upstreamServer: (host: String, port: UInt16)? { get }
+
     /// 可选：为 UDP flow 提供 transport（Trojan 的 UDP associate 等）。
     /// 默认没有；有 UDP 的协议在自己的文件里实现。
     func udpTransport(host: String, port: UInt16,
@@ -43,6 +52,14 @@ extension ProxyDialer {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
+
+    func connectOver(base: ProxyStream, host: String, port: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        completion(.failure(DialerError.badConfig("该协议不支持链式拨号")))
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { nil }
 }
 
 
@@ -404,5 +421,52 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
             }
             completion(data)
         }
+    }
+}
+
+/// 在任意 ProxyStream 上读固定长度/读到 marker 的辅助函数。
+/// 链式拨号不能在已有流上重新建 NWConnection，所以 HTTP/SOCKS 的握手
+/// 需要改成基于 ProxyStream 的通用读写。
+enum ProxyStreamIO {
+    static func readExactly(_ stream: ProxyStream, _ count: Int,
+                            completion: @escaping (Result<Data, Error>) -> Void) {
+        var buf = Data()
+        func loop() {
+            if buf.count >= count {
+                completion(.success(Data(buf.prefix(count))))
+                return
+            }
+            stream.receive(maximumLength: count - buf.count) { data, _, err in
+                if let err { completion(.failure(err)); return }
+                if let data { buf.append(data) }
+                if buf.count >= count {
+                    completion(.success(Data(buf.prefix(count))))
+                } else {
+                    loop()
+                }
+            }
+        }
+        loop()
+    }
+
+    static func readUntil(_ stream: ProxyStream, marker: Data, limit: Int,
+                          completion: @escaping (Result<Data, Error>) -> Void) {
+        var buf = Data()
+        func loop() {
+            if let r = buf.range(of: marker) {
+                completion(.success(Data(buf[..<r.upperBound])))
+                return
+            }
+            if buf.count > limit {
+                completion(.failure(DialerError.transport("响应头超过限制")))
+                return
+            }
+            stream.receive(maximumLength: 16 * 1024) { data, _, err in
+                if let err { completion(.failure(err)); return }
+                if let data { buf.append(data) }
+                loop()
+            }
+        }
+        loop()
     }
 }
