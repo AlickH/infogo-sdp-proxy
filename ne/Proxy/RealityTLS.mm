@@ -472,12 +472,16 @@ void build_extensions(Bytes &ext, uint16_t grease, uint16_t greaseLast,
     // 握手失败、「握手前收到非握手记录」。
     {
         Bytes shares;
-        // 只放 x25519。GREASE 组要求 key_exchange 为单字节 0（RFC 8701），
-        // 与 x25519 的 32 字节密钥不能共用这段逻辑；去掉它最简单，也不影响
-        // GREASE 的整体性质（cipher suite / supported_groups / versions 里
-        // 都还有）。
-        put16(shares, 0x001d);       // group: x25519
-        put16(shares, 32);           // key_exchange_len
+        // GREASE 组 + x25519 两组。与 mihomo 实际发出的结构逐字节对齐：
+        //   group=GREASE keylen=1  key=00        （RFC 8701 要求 GREASE 组的
+        //                                          key 必须是单字节 0）
+        //   group=x25519 keylen=32 key=<32 字节>
+        // 总 list_len = 41、扩展体 = 43。
+        put16(shares, grease);
+        put16(shares, 1);
+        put8(shares, 0);
+        put16(shares, 0x001d);
+        put16(shares, 32);
         shares.insert(shares.end(), clientPub.begin(), clientPub.end());
         put16(list, 0x0033);
         put16(list, (uint16_t)(shares.size() + 2));
@@ -837,8 +841,6 @@ void RTLSClient::beginHandshake() {
         for (size_t i = 0; i < hello.size(); i++) { [hex appendFormat:@"%02x", hello[i]]; }
         RTLLog(@"chhex %@", hex);
     }
-    RTLLog(@"authKey %s", hex_string(authKey).c_str());
-    RTLLog(@"random %s", hex_string(helloRandom).c_str());
 
     // 记录层：ClientHello（明文）+ Chrome 的兼容 CCS
     sendPlainRecord(0x16, hello.data(), hello.size());
