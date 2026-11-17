@@ -680,7 +680,7 @@ lsof -nP -iTCP:11096
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
 - [~] 多级代理/relay：按 mihomo gost_relay 用 Swift 实现 gost-relay outbound；不是本地多级 relay 组，且未用真实 relay 服务端验证。
-- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 代码已加、上游热更新已修；连接复用与真实注入验证未做，DoH/DoQ 未做。
+- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 已通过设置入口和健康探测验证；DoH/DoQ 未做，DoT 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已支持缓存列表、刷新、删除；引用检查/版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
@@ -1185,3 +1185,22 @@ load-balance 候选现在会检查隧道引擎的 `health() == false` 并跳过�
 - TLS/mux 变体先返回 `supports=false`
 
 注意：这是 mihomo 的 **gost-relay outbound**，不是本地多级 relay 组；v1.19.34 的 outboundgroup 里没有 relay 组。
+
+---
+
+## 25. P2 DoT（2026-11-17，通过）
+
+新增设置项「DNS 上游」，写入 `MergedTunnel` 的 `sdp.merged.dnsUpstreams`，并进入 `ne-config.json` 的 `dnsUpstreams`。
+
+验证：
+
+```text
+默认配置改为: tls://1.1.1.1
+ne-config.dnsUpstreams: ["tls://1.1.1.1"]
+state.json dns.upstreams: ["tls://1.1.1.1","223.5.5.5"]
+state.json dns.healthy: ["tls://1.1.1.1","223.5.5.5"]
+```
+
+DoT 上游通过健康探测；随后已清空该设置，恢复默认上游。
+
+限制：DoH/DoQ 未实现；DoT 连接池复用未做（当前每次查询新建连接）。

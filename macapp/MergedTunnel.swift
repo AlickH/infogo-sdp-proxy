@@ -30,6 +30,8 @@ final class MergedTunnel: @unchecked Sendable {
     /// 系统代理接管：与主 App 的 sdp.merged.proxyTakeover 同一个键，
     /// 但 NE 读的是写进 ne-config.json 的副本。
     private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
+    /// 加密/自定义 DNS 上游；空数组表示按引擎/系统默认。
+    private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -38,6 +40,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _skipProxy: [String]
     private var _selections: [String: String]
     private var _proxyTakeover: Bool
+    private var _dnsUpstreams: [String]
 
     private init() {
         let d = UserDefaults.standard
@@ -47,6 +50,7 @@ final class MergedTunnel: @unchecked Sendable {
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
         _proxyTakeover = d.bool(forKey: Self.proxyTakeoverKey)
+        _dnsUpstreams = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
     }
 
     private func persistLocked() {
@@ -57,6 +61,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
         d.set(_proxyTakeover, forKey: Self.proxyTakeoverKey)
+        d.set(_dnsUpstreams, forKey: Self.dnsUpstreamsKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -86,6 +91,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["skipProxy"] = _skipProxy
         out["selections"] = _selections
         out["proxyTakeover"] = _proxyTakeover
+        out["dnsUpstreams"] = _dnsUpstreams
         return out
     }
 
@@ -249,6 +255,17 @@ final class MergedTunnel: @unchecked Sendable {
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
+    var dnsUpstreams: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsUpstreams
+    }
+
+    func setDNSUpstreams(_ list: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        _dnsUpstreams = list
+        persistLocked()
+    }
+
     func setProxyTakeover(_ enabled: Bool) {
         lock.lock(); defer { lock.unlock() }
         guard _proxyTakeover != enabled else { return }

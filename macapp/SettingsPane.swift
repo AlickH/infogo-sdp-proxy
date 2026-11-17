@@ -10,6 +10,7 @@ struct SettingsPane: View {
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
+    @State private var dnsText = MergedTunnel.shared.dnsUpstreams.joined(separator: ",")
 
     var body: some View {
         Form {
@@ -38,6 +39,18 @@ struct SettingsPane: View {
                 Text("配置")
             } footer: {
                 Text("每份配置是一套完整的代理、策略组与规则。切换后立即生效。")
+            }
+
+            Section {
+                TextField("DNS 上游（逗号分隔，可填 tls://1.1.1.1）", text: $dnsText)
+                    .onSubmit { applyDNS() }
+                Button("应用 DNS 上游") { applyDNS() }
+            } header: {
+                Text("DNS")
+            } footer: {
+                Text("留空使用引擎/系统默认。支持 IP、tls://、https://；改后重连隧道生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
@@ -157,5 +170,12 @@ struct SettingsPane: View {
 
     private var activeName: String {
         store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"
+    }
+
+    private func applyDNS() {
+        let list = dnsText.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        MergedTunnel.shared.setDNSUpstreams(list)
     }
 }

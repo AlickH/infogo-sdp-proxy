@@ -189,6 +189,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
         // 全塞给只能访问内网的引擎，结果就是整机断网。
         d.setSkipProxy(skipProxy)
+        d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
@@ -442,6 +443,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
+        d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
         engines = next
         // DIRECT 也由同一个流式引擎终结连接；引擎集合变了要同步，

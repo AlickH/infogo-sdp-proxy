@@ -505,8 +505,12 @@ final class DnsProxy {
     }
 
     private static func askDoT(server: String, query: Data, timeout: Int) -> Data? {
-        guard let url = URL(string: server), let host = url.host, !host.isEmpty,
-              let iface = PhysicalPath.shared.interface else { return nil }
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty else {
+            Diag.log("dns", "DoT 地址无效: \(server)"); return nil
+        }
+        guard let iface = PhysicalPath.shared.interface else {
+            Diag.log("dns", "DoT 无物理接口"); return nil
+        }
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
         let tcp = NWProtocolTCP.Options()
@@ -541,7 +545,8 @@ final class DnsProxy {
                         state.finish(nil); conn.cancel()
                     }
                 })
-            case .failed:
+            case .failed(let e):
+                Diag.log("dns", "DoT 连接失败 \(host):853 \(e)")
                 state.finish(nil); conn.cancel()
             default:
                 break
@@ -550,7 +555,10 @@ final class DnsProxy {
         conn.start(queue: .global(qos: .utility))
         _ = state.sem.wait(timeout: .now() + TimeInterval(timeout + 1))
         conn.cancel()
-        guard let result = state.result, validResponse(result, query: query) else { return nil }
+        guard let result = state.result, validResponse(result, query: query) else {
+            Diag.log("dns", "DoT 无有效响应 \(host):853")
+            return nil
+        }
         return result
     }
 

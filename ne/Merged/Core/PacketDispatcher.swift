@@ -38,6 +38,8 @@ final class PacketDispatcher {
     private var dnsProxy: DnsProxy?
     /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
     private var dnsUpstreams: [String] = []
+    /// 用户在设置里指定的 DNS 上游（可含 tls:// / https://）；非空时覆盖引擎默认。
+    private var customDNSUpstreams: [String] = []
     /// 跳过代理的域名/网段（来自通用设置）。域名项用于 DNS 阶段判定。
     private var skipProxy: [String] = []
     /// DNS 代理地址的整数形式，用于热路径比较
@@ -272,8 +274,9 @@ final class PacketDispatcher {
         //   3. 公共 DNS 作为最后手段
         //
         // 必须有确定的结果：上游为空就不能接管系统 DNS，否则整机断网。
+        let custom = lock.withLock { customDNSUpstreams }
         let declared = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
-        var upstream = declared
+        var upstream = custom.isEmpty ? declared : custom
         if upstream.isEmpty { upstream = SystemDNS.snapshot() }
         // 补一个国内公共 DNS 作为备用。
         //
@@ -511,6 +514,10 @@ final class PacketDispatcher {
     }
 
     /// 上游 DNS 变更（界面可改）
+    func setCustomDNSUpstreams(_ list: [String]) {
+        lock.lock(); customDNSUpstreams = list; lock.unlock()
+    }
+
     func setUpstreamDNS(_ list: [String]) {
         guard !list.isEmpty else { return }
         lock.lock(); dnsUpstreams = list; lock.unlock()
