@@ -679,7 +679,7 @@ lsof -nP -iTCP:11096
 ### 11.3 继续放 P2 的能力
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
-- [~] 多级代理/relay：按 mihomo gost_relay 用 Swift 实现 gost-relay outbound；不是本地多级 relay 组，且未用真实 relay 服务端验证。
+- [~] 多级代理/relay：gost-relay outbound 已用本地 relay 服务端端到端验证（curl 200，client 74/target 933）；本地多级 relay 组未实现。
 - [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 已通过设置入口和健康探测验证；DoH/DoQ 未做，DoT 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已支持缓存列表、刷新、删除；引用检查/版本回滚/并发锁未做。
@@ -1270,3 +1270,24 @@ data 889 b'HTTP/1.1 200 OK...'
 - 但收不到任何响应
 
 问题缩小到 Swift 侧握手后的 `ProxyStream` 双向 relay（不是帧格式/端口/服务端）。
+
+### 26.3 gost-relay 端到端通过
+
+复测时加上客户端/目标流量日志：
+
+```text
+client 74
+target 933
+curl=200
+```
+
+说明：
+
+- Swift `GostRelayDialer` 成功连 relay
+- 客户端 HTTP 请求帧被 relay 收到
+- 目标 `example.com:80` 返回 933 字节响应
+- 本地 HTTP 代理返回 200
+
+gost-relay outbound 的握手、请求转发、响应回程均通过。测试节点和 relay 服务已清理。
+
+仍未实现的是本地“多级 relay 组”链式代理；gost-relay 本身是 mihomo 的 outbound，不是 group。
