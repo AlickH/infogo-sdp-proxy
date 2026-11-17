@@ -93,7 +93,7 @@ lsof -nP -iTCP:11096
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **部分完成** | CRLF 归一化已实测；重复节点名不再 fatal；MMDB/块式 reality/启动解析未做 |
 | P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
-| P1-10 | **部分完成** | 所有 saveToPreferences 已串行化；OnDemand 失败回滚已加；回读校验/全字段比较未做 |
+| P1-10 | **基本完成** | 串行保存、OnDemand 失败回滚、保存后 load 回读与字段校验已实测；setWanted 全字段回滚未做 |
 | P1-11/12 | 未开始/部分 | 见对应章节 |
 
 ---
@@ -422,7 +422,7 @@ lsof -nP -iTCP:11096
 - [ ] **改法**：
   - [x] 所有 NE 配置写操作走一个串行队列/actor。
   - [x] 保存前记录旧值；失败时恢复 UserDefaults/内存值。
-  - [ ] 保存后 `loadFromPreferences` 回读校验，不一致记录明确错误。
+  - [x] 保存后 `loadFromPreferences` 回读校验，不一致记录明确错误。
   - [ ] 不要在 `restore()` 里因为“地址字符串不一致”就盲目 save；先回读并比较完整字段（含 enabled 状态）。
 - [ ] **验收**：
   - [ ] 快速连续开关代理接管/OnDemand，最终状态与 UI 一致，无残留。

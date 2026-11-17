@@ -216,7 +216,15 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         nonisolated(unsafe) let done = completion
         neSaveQueue.async {
             target.saveToPreferences { error in
-                DispatchQueue.main.async { done(error) }
+                guard error == nil else {
+                    DispatchQueue.main.async { done(error) }
+                    return
+                }
+                // 保存后回读，确认系统接受的字段与内存一致；调用方的
+                // completion 会拿到回读错误，而不是盲目假设保存成功。
+                target.loadFromPreferences { loadErr in
+                    DispatchQueue.main.async { done(loadErr) }
+                }
             }
         }
     }
@@ -361,14 +369,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 self.apply(status: .invalid)
                 return
             }
-            note("配置已创建（含 OnDemand）")
-            mgr.loadFromPreferences { [weak self] loadErr in
-                guard let self else { return }
-                self.note("配置回读 err=\(loadErr?.localizedDescription ?? "nil")")
-                self.manager = mgr
-                self.attachStatusObserver()
-                self.startTunnel(mgr)
-            }
+            note("配置已创建（含 OnDemand，已回读）")
+            self.manager = mgr
+            self.attachStatusObserver()
+            self.startTunnel(mgr)
         }
     }
 
@@ -406,8 +410,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             mgr.isOnDemandEnabled = false
         }
         self.savePreferences(mgr) { [weak self] err in
-            if let err { self?.note("同步 OnDemand 失败: \(err.localizedDescription)") }
-            else { self?.note("OnDemand 已同步为 \(self?.onDemand == true)") }
+            guard let self else { return }
+            if let err {
+                self.note("同步 OnDemand 失败: \(err.localizedDescription)")
+            } else if mgr.isOnDemandEnabled != self.onDemand {
+                self.note("OnDemand 回读不一致：期望 \(self.onDemand)，实际 \(mgr.isOnDemandEnabled)")
+            } else {
+                self.note("OnDemand 已同步为 \(self.onDemand)（回读一致）")
+            }
         }
     }
 
@@ -422,10 +432,13 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         note("清理旧版 protocolConfiguration.proxySettings")
         proto.proxySettings = nil
         self.savePreferences(mgr) { [weak self] err in
+            guard let self else { return }
             if let err {
-                self?.note("清理旧代理设置失败: \(err.localizedDescription)")
+                self.note("清理旧代理设置失败: \(err.localizedDescription)")
+            } else if proto.proxySettings != nil {
+                self.note("旧代理设置回读仍存在：清理未生效")
             } else {
-                self?.note("旧代理设置已清理，改由 provider 运行时下发")
+                self.note("旧代理设置已清理，改由 provider 运行时下发")
             }
         }
     }
@@ -462,8 +475,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                         UserDefaults.standard.set(previous, forKey: Self.onDemandKey)
                         self.note("OnDemand 已回滚为 \(previous)")
                     }
+                } else if mgr.isOnDemandEnabled != value {
+                    self.note("OnDemand 回读不一致：期望 \(value)，实际 \(mgr.isOnDemandEnabled)")
+                    if generation == self.onDemandSaveGeneration {
+                        self.onDemand = previous
+                        UserDefaults.standard.set(previous, forKey: Self.onDemandKey)
+                    }
                 } else {
-                    self.note("OnDemand 已设为 \(value)")
+                    self.note("OnDemand 已设为 \(value)（回读一致）")
                 }
             }
         }
