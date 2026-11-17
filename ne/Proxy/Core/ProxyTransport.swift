@@ -681,7 +681,6 @@ enum TLSOverStream {
 
         // 回环上的这一端就是“底层流”的替身。
         listener.newConnectionHandler = { conn in
-            Diag.log("tls", "回环收到连接")
             lock.lock()
             if accepted != nil { lock.unlock(); conn.cancel(); return }
             accepted = conn
@@ -694,7 +693,6 @@ enum TLSOverStream {
         listener.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                Diag.log("tls", "回环监听就绪 port=\(listener.port?.rawValue ?? 0)")
                 guard let port = listener.port else {
                     finish(.failure(DialerError.transport("TLS 回环端口为空")))
                     return
@@ -727,7 +725,6 @@ enum TLSOverStream {
                                         port: port, using: params)
                 lock.lock(); client = conn; lock.unlock()
                 conn.stateUpdateHandler = { st in
-                    Diag.log("tls", "TLS 状态 \(st)")
                     switch st {
                     case .ready:
                         finish(.success(NWConnectionStream(conn)))
@@ -803,7 +800,6 @@ private final class TLSBridge: @unchecked Sendable {
         if started || !active { lock.unlock(); return }
         started = true
         lock.unlock()
-        Diag.log("tls", "回环桥接就绪")
         readConn()
         readBase()
     }

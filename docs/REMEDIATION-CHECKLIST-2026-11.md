@@ -1850,3 +1850,23 @@ P0-0 的“诊断步骤”和“日常只从 Applications 启动”已勾选；`
 - P0-4：SIGPIPE 忽略、`SO_NOSIGPIPE`、handler 不含 Diag 已实现；RST 实机验收仍未做。
 
 这些条目的“现象/根因/已实现改法”已勾选，未完成的验收项保留。
+
+---
+
+## 45. 回归自检修复（2026-11-18）
+
+给 TLS-over-ProxyStream 加调试日志时把 `Diag` 引用放进了 `ProxyTransport.swift`，导致
+不链接 NE 日志模块的 `run-vless-mux-selftest.sh` 编译失败：
+
+```text
+error: cannot find 'Diag' in scope
+```
+
+已移除这些调试日志。复查：
+
+```text
+./scripts/run-profile-yaml-selftest.sh  -> 全部通过
+./scripts/run-vless-mux-selftest.sh     -> 全部通过
+```
+
+同时验证了 mux/XUDP、REALITY tcp/grpc、系统 TLS、VLESS 负向用例仍全部通过。
