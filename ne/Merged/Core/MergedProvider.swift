@@ -575,6 +575,36 @@ final class MergedProvider: NEPacketTunnelProvider {
                 }
             }
 
+            // persistent：首次选择后记住；规则表重建/重启后仍用同一成员。
+            if g.type.lowercased() == "persistent" {
+                let persistedKey = "sdp.merged.persistent." + g.name.lowercased()
+                let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.sdp-proxy")
+                var chosen = defaults?.string(forKey: persistedKey)
+                if let user = selections[g.name.lowercased()], !user.isEmpty {
+                    chosen = user
+                }
+                if let chosen, !chosen.isEmpty {
+                    if let e = byName[chosen.lowercased()] { return .tunnel(e) }
+                    if streamNames.contains(chosen), let st = stream {
+                        return .stream(st, policy: chosen)
+                    }
+                }
+                for member in g.proxies where !Profile.isInfoNode(member) {
+                    if let e = byName[member.lowercased()] {
+                        defaults?.set(member, forKey: persistedKey)
+                        Diag.log("rule", "persistent「\(g.name)」→「\(member)」")
+                        return .tunnel(e)
+                    }
+                    if streamNames.contains(member), let st = stream {
+                        defaults?.set(member, forKey: persistedKey)
+                        Diag.log("rule", "persistent「\(g.name)」→「\(member)」")
+                        return .stream(st, policy: member)
+                    }
+                }
+                Diag.log("rule", "persistent「\(g.name)」没有可用成员")
+                return nil
+            }
+
             // load-balance：在可用成员之间轮询。与 url-test 不同，不依赖
             // 延迟数据；先按失败冷却过滤，全都失败时才退回全量成员。
             if g.type.lowercased() == "load-balance" {

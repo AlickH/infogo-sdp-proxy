@@ -681,7 +681,7 @@ lsof -nP -iTCP:11096
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
-- [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback 已有，load-balance 已加代码；relay/persistent 未实现，load-balance 未完成端到端验证。
+- [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [ ] 更完整的 Rule Provider / Proxy Provider 管理；
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
@@ -1103,3 +1103,22 @@ ancount=2
 ```
 
 SOCKS5 UDP ASSOCIATE 现在 DIRECT 与流式代理两条路径都通了。
+
+---
+
+## 20. P2 策略组 persistent（2026-11-17，通过）
+
+`makeResolver` 增加 `type: persistent`：
+
+- 用户显式选择优先
+- 否则读取 App Group UserDefaults 中记住的成员
+- 首次按成员顺序选一个可用节点并持久化
+- 规则表重建/重启后继续使用同一成员
+
+实测 `PTest=[AWS, sdp]`，连续 3 次请求全部 200，日志：
+
+```text
+persistent「PTest」→「AWS」
+```
+
+测试组已恢复。relay 仍未实现。
