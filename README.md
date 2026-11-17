@@ -181,9 +181,9 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 当前 macOS App 与旧 Go CLI 的接管方式不同：
 
 - 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / SDP / 流式代理都在这条隧道里。
-- 随隧道启动一个**仅回环**的本地 HTTP 代理：
-  - `127.0.0.1:11096`
-  - `[::1]:11096`
+- 随隧道启动**仅回环**的本地代理：
+  - HTTP：`127.0.0.1:11096`、`[::1]:11096`
+  - SOCKS5：`127.0.0.1:11095`（无认证，仅本机）
 - “代理接管”开启时，由 provider 在运行时通过 `NEProxySettings` 下发 HTTP/HTTPS 代理；不写 PAC，也不调用 `networksetup`。
 - 关闭代理接管或停止隧道后，系统当前生效的代理会撤销；`scutil --proxy` 是判断“现在是否生效”的依据，`networksetup` 看到的可能是历史 per-service 值。
 
@@ -197,7 +197,7 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 
 - 两者可以同时运行，但**系统代理只能有一个生效**；不要让 Surge 和本 App 同时抢系统代理。
 - 本 App 的 TUN 会接管自己的路由；如果 Surge 也开增强模式，注意给 SDP 网关加直连规则，避免互相回环。
-- 本 App 不再提供对外的 `11095` SOCKS5 端口；需要 SOCKS5 的场景请用支持流式代理的客户端直连，或继续使用旧 Go CLI。
+- 本 App 提供仅本机可用的 SOCKS5 `127.0.0.1:11095`，可给 Surge/Clash 等客户端使用；不监听 LAN。
 
 ### 退出行为
 

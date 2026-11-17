@@ -33,6 +33,7 @@ final class LocalProxyServer: @unchecked Sendable {
     static let port: UInt16 = 11096
 
     private var listeners: [NWListener] = []
+    private var socksListener: NWListener?
     private var running = false
     private let lock = NSLock()
     private let connQueue = DispatchQueue(label: "com.alick.sdp.proxy.connections")
@@ -111,6 +112,8 @@ final class LocalProxyServer: @unchecked Sendable {
         lock.unlock()
         if !up {
             Diag.log("proxy", "本地代理没有可用的 loopback 监听")
+        } else {
+            startSocks5()
         }
     }
 
@@ -119,10 +122,13 @@ final class LocalProxyServer: @unchecked Sendable {
         guard running else { lock.unlock(); return }
         running = false
         let current = listeners
+        let socks = socksListener
         listeners = []
+        socksListener = nil
         lock.unlock()
         for listener in current { listener.cancel() }
-        Diag.log("proxy", "本地 HTTP 代理已停止")
+        socks?.cancel()
+        Diag.log("proxy", "本地 HTTP/SOCKS5 代理已停止")
     }
 
     // MARK: - 连接处理
@@ -202,6 +208,111 @@ final class LocalProxyServer: @unchecked Sendable {
                 // 403 让客户端知道是主动拦截；502 会被当成上游故障并反复重试
                 let status = rejected ? "403 Forbidden" : "502 Bad Gateway"
                 try? await client.send(Data(("HTTP/1.1 " + status + "\r\n\r\n").utf8))
+                conn.cancel()
+            }
+        }
+    }
+
+    // MARK: - SOCKS5（P2，可选）
+
+    static let socksPort: UInt16 = 11095
+
+    private func startSocks5() {
+        guard let p = NWEndpoint.Port(rawValue: Self.socksPort) else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: p)
+        guard let listener = try? NWListener(using: params) else {
+            Diag.log("proxy", "SOCKS5 监听 127.0.0.1:\(Self.socksPort) 失败")
+            return
+        }
+        listener.stateUpdateHandler = { state in
+            if case .failed(let e) = state {
+                Diag.log("proxy", "SOCKS5 监听失败：\(e.localizedDescription)")
+            }
+        }
+        listener.newConnectionHandler = { [weak self] conn in
+            guard Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) else {
+                conn.cancel(); return
+            }
+            conn.start(queue: .global())
+            self?.handleSocks5(conn)
+        }
+        listener.start(queue: .global())
+        lock.lock(); socksListener = listener; lock.unlock()
+        Diag.log("proxy", "本地 SOCKS5 代理监听 127.0.0.1:\(Self.socksPort)")
+    }
+
+    /// RFC 1928 最小实现：no-auth + CONNECT/IPv4/IPv6/域名。
+    private func handleSocks5(_ conn: NWConnection) {
+        var allowed = false
+        connQueue.sync {
+            if activeConnections < Self.maxConnections {
+                activeConnections += 1
+                allowed = true
+            }
+        }
+        guard allowed else { conn.cancel(); return }
+
+        Task {
+            defer { connQueue.sync { activeConnections -= 1 } }
+            let client = SocketStream(conn: conn)
+            let timeout = DispatchWorkItem { conn.cancel() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.headerTimeout,
+                                             execute: timeout)
+            defer { timeout.cancel() }
+            do {
+                let greeting = try await readExactly(client, 2)
+                guard greeting[0] == 5 else { throw LocalProxyError.badRequest }
+                let n = Int(greeting[1])
+                guard n > 0 else { throw LocalProxyError.badRequest }
+                let methods = try await readExactly(client, n)
+                guard methods.contains(0) else {
+                    try? await client.send(Data([5, 0xFF]))
+                    throw LocalProxyError.rejected
+                }
+                try await client.send(Data([5, 0]))
+                let req = try await readExactly(client, 4)
+                guard req[0] == 5, req[1] == 1 else {
+                    try? await client.send(Data([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
+                    throw LocalProxyError.badRequest
+                }
+                let host: String
+                switch req[3] {
+                case 1:
+                    let b = try await readExactly(client, 4)
+                    host = b.map(String.init).joined(separator: ".")
+                case 3:
+                    let len = Int(try await readExactly(client, 1)[0])
+                    let b = try await readExactly(client, len)
+                    guard let h = String(data: Data(b), encoding: .utf8), !h.isEmpty else {
+                        throw LocalProxyError.badRequest
+                    }
+                    host = h
+                case 4:
+                    let b = try await readExactly(client, 16)
+                    var addr = in6_addr()
+                    b.withUnsafeBytes { raw in
+                        withUnsafeMutableBytes(of: &addr) { dst in
+                            dst.copyBytes(from: raw)
+                        }
+                    }
+                    var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    inet_ntop(AF_INET6, &addr, &out, socklen_t(INET6_ADDRSTRLEN))
+                    host = String(cString: out)
+                default:
+                    throw LocalProxyError.badRequest
+                }
+                let pb = try await readExactly(client, 2)
+                let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
+                let upstream = try await openUpstream(host: host, port: port)
+                try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+                Diag.log("proxy", "[SOCKS5] \(host):\(port)")
+                await relay(client, upstream)
+            } catch {
+                let rejected = (error as? LocalProxyError) == .rejected
+                Diag.log("proxy", "[SOCKS5] \(rejected ? "拒绝" : "失败")：\(error)")
+                try? await client.send(Data([5, rejected ? 2 : 4, 0, 1, 0, 0, 0, 0, 0, 0]))
                 conn.cancel()
             }
         }

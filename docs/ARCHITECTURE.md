@@ -233,10 +233,11 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 
 ## 本地代理监听范围
 
-`LocalProxyServer` 只绑定两个回环地址：
+`LocalProxyServer` 只绑定回环地址：
 
-- `127.0.0.1:11096`
-- `[::1]:11096`
+- HTTP：`127.0.0.1:11096`
+- HTTP：`[::1]:11096`
+- SOCKS5：`127.0.0.1:11095`（无认证）
 
 不提供 LAN 监听，也不提供对外的 SOCKS5 端口。连接建立后还会再检查来源是否为回环，防止系统/API 把 socket 绑到通配地址时变成开放代理。最大并发 256，头部读取 10 秒超时。
 

@@ -455,7 +455,7 @@ lsof -nP -iTCP:11096
 
 ## 3. P2：后续增强（不阻塞 P0/P1）
 
-- [ ] 本地代理支持 SOCKS5（与 iOS Surge 对齐），可选用户名密码。
+- [x] 本地代理支持 SOCKS5（no-auth，仅 127.0.0.1:11095）；用户名密码鉴权未做。
 - [ ] 代理接管粒度拆成“TUN only / TUN+Proxy / Proxy only”，并在 UI 警告。
 - [ ] `NEProxySettings` 服务级残留的自动校验/清理脚本（诊断页提供“修复系统代理”按钮）。
 

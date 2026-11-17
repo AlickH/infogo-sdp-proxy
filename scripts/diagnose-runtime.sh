@@ -31,7 +31,7 @@ pluginkit -m -p com.apple.networkextension.packet-tunnel -v 2>&1 | grep -E "$EXT
   echo "未看到 $EXT_ID 注册"
 
 section "本地代理监听"
-lsof -nP -iTCP:11096 2>/dev/null | tail -5 || true
+lsof -nP -iTCP:11096 -iTCP:11095 2>/dev/null | tail -5 || true
 
 section "当前生效的系统代理"
 scutil --proxy
