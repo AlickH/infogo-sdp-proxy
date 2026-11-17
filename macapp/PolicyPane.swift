@@ -134,6 +134,7 @@ struct PolicyGroupSheet: View {
     @State private var latency: [String: Int] = [:]
     @State private var probing = false
     @State private var probed = false
+    @State private var pollTimer: Timer?
     /// 缓存当前强制选择：每行都去 MergedTunnel 取锁会让滚动变卡。
     @State private var forced: String = ""
     /// 成员协议类型：建一次表给整张网格用，不能每张卡自己遍历全量节点。
@@ -158,10 +159,20 @@ struct PolicyGroupSheet: View {
 
     private func probe() {
         probing = true
+        probed = true
+        // NE 的 probe 消息只会在全部测完后回一次；测速过程中轮询 latency
+        // 快照，让成员卡片一个一个出现结果，而不是最后一次性刷出来。
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+            MergedTunnel.probeLatencies(measure: false) { partial in
+                if !partial.isEmpty { latency = partial }
+            }
+        }
         MergedTunnel.probeLatencies(measure: true) { result in
-            latency = result
+            pollTimer?.invalidate()
+            pollTimer = nil
+            if !result.isEmpty { latency = result }
             probing = false
-            probed = true
         }
     }
 
@@ -318,6 +329,10 @@ struct PolicyGroupSheet: View {
                 map[p.name] = p.type
             }
             types = map
+        }
+        .onDisappear {
+            pollTimer?.invalidate()
+            pollTimer = nil
         }
         .frame(width: 640, height: 560)
     }

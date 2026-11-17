@@ -528,7 +528,8 @@ final class StreamProxyEngine: TunnelEngine {
             DispatchQueue.global(qos: .utility).async {
                 limit.wait()
                 defer { limit.signal(); group.leave() }
-                let ms = TsbridgeProxyTest(handle, target.host, Int32(target.port), 5000)
+                let t = self.probeTargets[policy] ?? target
+                let ms = TsbridgeProxyTest(handle, t.host, Int32(t.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
@@ -538,8 +539,9 @@ final class StreamProxyEngine: TunnelEngine {
             DispatchQueue.global(qos: .utility).async {
                 limit.wait()
                 defer { limit.signal(); group.leave() }
+                let t = self.probeTargets[policy] ?? target
                 let started = DialerRegistry.shared.probe(
-                    policy: policy, host: target.host, port: UInt16(target.port)
+                    policy: policy, host: t.host, port: UInt16(t.port)
                 ) { ms in
                     LatencyStore.shared.report(engine: policy,
                                                rtt: ms.map { $0 / 1000.0 })

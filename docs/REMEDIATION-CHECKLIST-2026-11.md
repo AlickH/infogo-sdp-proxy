@@ -1425,3 +1425,34 @@ api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
 已改：`probeAll` 改为并发（最多 16 个同时），避免串行 5 秒超时叠加。
 
 仍未做：组级 testURL/interval、alive 历史、只测当前组、打开页面自动触发。
+
+---
+
+## 35. 测速结果逐个出现 + 组 test-url（2026-11-18）
+
+### 结果逐个出现
+
+之前 `probe` 消息只在全部测完后回一次 JSON，UI 最后一次性刷新。
+
+现在策略组页面：
+
+- 点测速后启动测速
+- 同时每 0.5 秒用 `latency` 消息读 `LatencyStore` 快照
+- 成员卡片随快照更新，测完一个出现一个
+- 全部完成后用最终结果覆盖
+
+### 组 test-url
+
+`Profile.ProxyGroup` 新增：
+
+- `testURL`
+- `interval`
+- `timeout`
+
+`ProfileYAML` 支持 `url` / `test-url`、`interval`、`timeout`。`registerStreamProxies` 会把组 test-url 写进 `StreamProxyEngine.probeTargets`，流式成员测速时优先用它；Go 与原生 dialer 都按该目标测。
+
+仍未做：
+
+- interval 还没参与 NE 的调度（仍是全局 20 秒）
+- 隧道型成员（WG/TS）没有组级 test-url 目标
+- 节点 alive 历史仍未实现

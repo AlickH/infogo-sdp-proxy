@@ -743,6 +743,10 @@ struct Profile: Equatable {
         /// 假节点，它们不可拨号。不排除的话 url-test/fallback 可能选中它们，
         /// 表现是「节点都在，但代理全不通」。
         var excludeFilter: String = ""
+        /// mihomo 分组测速参数：url / interval / timeout。
+        var testURL: String = ""
+        var interval: Int = 300
+        var timeout: Int = 5
         var id: String { name }
 
         /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，

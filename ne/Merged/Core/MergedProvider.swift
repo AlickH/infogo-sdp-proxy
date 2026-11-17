@@ -1286,6 +1286,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             streamEngine = nil
             return nil
         }
+        // 策略组自己的 test-url 优先于节点 test-host：把成员目标写进
+        // StreamProxyEngine，测速时按节点使用（与 mihomo 的 group url 一致）。
+        for g in profile.proxyGroups where !g.testURL.isEmpty {
+            guard let url = URL(string: g.testURL), let host = url.host else { continue }
+            let port = UInt16(url.port ?? (url.scheme == "http" ? 80 : 443))
+            for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                engine.setProbeTarget(policy: member, host: host, port: Int(port))
+            }
+        }
         return engine
     }
 

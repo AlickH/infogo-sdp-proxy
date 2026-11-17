@@ -335,9 +335,14 @@ enum ProfileYAML {
             let use = (item["use"] as? [String]) ?? []
             let filter = (item["filter"] as? String) ?? ""
             let exclude = (item["exclude-filter"] as? String) ?? ""
+            let testURL = (item["url"] as? String) ?? (item["test-url"] as? String) ?? ""
+            let interval = (item["interval"] as? Int) ?? 300
+            let timeout = (item["timeout"] as? Int) ?? 5
             profile.proxyGroups.append(.init(name: name, type: type,
                                              proxies: list, use: use,
-                                             filter: filter, excludeFilter: exclude))
+                                             filter: filter, excludeFilter: exclude,
+                                             testURL: testURL,
+                                             interval: interval, timeout: timeout))
         default:
             break
         }
