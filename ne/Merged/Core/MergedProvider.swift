@@ -822,6 +822,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 规则表每 2 秒重建一次，每次都会读配置。展开订阅后一次解析要读
     /// 4 个缓存文件（合计 660KB）再展开 163 个节点——不缓存的话每秒
     /// 几十 MB 的解析工作。
+    ///
+    /// `profile.yaml` 里**不含敏感值**（password / privateKey / token 等）：
+    /// App 把它们拆到了同目录的 secrets.json（0600）。这里解析后按代理名+
+    /// 字段合并回来，之后的引擎构建 / 规则解析拿到的都是完整节点。
     nonisolated(unsafe) private static var profileCache: (mtime: Date, profile: Profile)?
     private static let profileCacheLock = NSLock()
 
@@ -862,7 +866,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("merged", "读取 profile.yaml 失败: \(url.path)")
             return Profile()
         }
-        let raw = ProfileYAML.parse(text)
+        // profile.yaml 只存普通配置：敏感值在同目录 secrets.json，按代理名+
+        // 字段合并回来。不合并的话引擎会拿着空 password / token 去拨号。
+        let raw = ProfileYAML.parse(text).mergingSecrets(ProfileSecrets.load())
         // 统一在这里展开 proxy-providers。所有消费方（引擎构建、规则解析、
         // 策略组）都必须看到展开后的节点，否则组会是空的、指向它的规则全部
         // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。

@@ -3,13 +3,17 @@ import Combine
 
 /// 配置档案的读写。
 ///
-/// 规则、代理、策略组都只存在于这一个 YAML 文件里——它们是**用户数据**，
+/// 规则、代理、策略组都只存在于 YAML 文件里——它们是**用户数据**，
 /// 不是代码常量。这样用户能直接看到实际生效的全部规则，也能手改、
 /// 导出、同步。
 ///
-/// 存两份：
-/// - App Group 里一份，扩展读它（沙箱进程只能访问容器）
-/// - 用户可见位置一份，供编辑与备份
+/// 落盘分两层：
+/// - `profiles/<id>.yaml`：档案原文（完整内容，含敏感值），编辑与备份用
+/// - `profile.yaml`：当前生效、扩展读的那份。**不含敏感值**——
+///   password / privateKey / token 等拆到同目录的 `secrets.json`（0600），
+///   扩展解析后再合并回对应节点字段
+///
+/// 内存里的 `profile` / `effective` 始终是完整配置，界面和引擎逻辑不受影响。
 final class ProfileStore: ObservableObject, @unchecked Sendable {
     static let shared = ProfileStore()
 
@@ -75,7 +79,6 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         entries = idx.entries
         activeID = idx.activeID
         if let s = ProfileCatalog.read(idx.activeID) {
-            ProfileCatalog.activate(idx.activeID)
             apply(raw: s)
             maybeAutoRefreshSubscription()
             logLoadDiagnostics()
@@ -94,13 +97,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         }
 
         if let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            text = raw
-            let parsedProfile = ProfileYAML.parse(raw)
-            subscribedProxyNames = Set(parsedProfile.proxies.map(\.name))
-            profile = parsedProfile
-            mergeLocalProxies()
-            rebuildEffective()
-            persistMerged()
+            // 只有生效文件（脱敏版）可读：敏感值要从 secrets.json 补回来。
+            apply(raw: raw, mergeSecrets: true)
         } else {
             // 首次运行：写入默认档案。默认内容只是「能跑通」的最小集，
             // 不预置任何企业内网规则——那些属于用户数据。
@@ -148,13 +146,23 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     }
 
     /// 用一段 YAML 更新内存状态（不改磁盘目录）
-    private func apply(raw: String) {
+    ///
+    /// - Parameter mergeSecrets: 传入的是扩展读的 **profile.yaml**（已脱敏）
+    ///   时置 true，从 secrets.json 把 password / privateKey / token 等补回来。
+    ///   档案原文（profiles/*.yaml）本身含完整字段，不能合并——否则切换档案时
+    ///   会把另一份档案的敏感值串进来。
+    private func apply(raw: String, mergeSecrets: Bool = false) {
         text = raw
-        let parsedProfile = ProfileYAML.parse(raw)
+        var parsedProfile = ProfileYAML.parse(raw)
         let recorded = subscribedNamesByProfile[activeID] ?? []
         subscribedProxyNames = recorded.isEmpty
             ? Set(parsedProfile.proxies.map(\.name))
             : Set(recorded)
+        if mergeSecrets {
+            parsedProfile = parsedProfile.mergingSecrets(ProfileSecrets.load())
+            // 编辑器展示完整内容，否则用户保存一次就把补回来的敏感字段写丢。
+            text = ProfileYAML.serialize(parsedProfile)
+        }
         profile = parsedProfile
         mergeLocalProxies()
         rebuildEffective()
@@ -308,13 +316,22 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
 
     /// 把「当前 profile + 本地节点」序列化进扩展读的 profile.yaml。
     /// 扩展不读 UserDefaults，只读这个文件。
+    ///
+    /// 写之前先把敏感字段拆出去：`profile.yaml` 只留普通配置，
+    /// password / privateKey / token 等写进同目录的 secrets.json（0600）。
+    /// 扩展读回 profile.yaml 后按代理名+字段合并（见 MergedProvider.loadProfile）。
     private func persistMerged() {
         guard let url = Self.userVisibleURL else { return }
         mergeLocalProxies()
         var snapshot = profile
         snapshot.proxies = mergedProxies
         snapshot.rules = mergedRules
-        let merged = ProfileYAML.serialize(snapshot)
+        let (clean, secrets) = snapshot.splitSecrets()
+        // 先写 secrets 再写 profile.yaml：扩展按 profile.yaml 的 mtime 判断
+        // 是否重读，看到新 mtime 时 secrets.json 必然已经就位。反过来写的话
+        // 新配置会先被看到、敏感值还是旧的。
+        guard secrets.save() else { return }
+        let merged = ProfileYAML.serialize(clean)
         try? merged.write(to: url, atomically: true, encoding: .utf8)
         SharedStore.secure(url)
     }
@@ -441,7 +458,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         }
         guard let raw = ProfileCatalog.read(id) else { return false }
         activeID = id
-        ProfileCatalog.activate(id)
+        // profile.yaml 由 apply → persistMerged 脱敏后重写；不直接拷档案原文。
         apply(raw: raw)
         ProfileCatalog.saveIndex(.init(entries: entries, activeID: activeID))
         return true
@@ -488,12 +505,10 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             ProfileCatalog.write("default", text: ProfileCatalog.blankTemplate)
             entries = [entry]
             activeID = "default"
-            ProfileCatalog.activate("default")
             apply(raw: ProfileCatalog.blankTemplate)
         } else if activeID == id {
             activeID = entries[0].id
             if let raw = ProfileCatalog.read(activeID) {
-                ProfileCatalog.activate(activeID)
                 apply(raw: raw)
             }
         }
@@ -511,16 +526,15 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     func replace(text newText: String, profileID id: String) -> Bool {
         let parsed = ProfileYAML.parse(newText)
         lock.lock(); defer { lock.unlock() }
+        // 档案原文保留完整字段（用户编辑的就是它）；扩展读的 profile.yaml
+        // 由 persistMerged 统一脱敏后写，不能再直接写 newText。
         ProfileCatalog.write(id, text: newText)
         touchEntry(id)
         guard id == activeID else { return !parsed.rules.isEmpty }
         text = newText
         profile = parsed
         rebuildEffective()
-        if let url = Self.userVisibleURL {
-            try? newText.write(to: url, atomically: true, encoding: .utf8)
-            SharedStore.secure(url)
-        }
+        persistMerged()
         return !parsed.rules.isEmpty
     }
 
@@ -579,10 +593,8 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             ProfileCatalog.write(id, text: raw)
             self.touchEntry(id)
             if id == self.activeID {
-                if let dst = ProfileCatalog.activeFile {
-                    try? raw.write(to: dst, atomically: true, encoding: .utf8)
-                    SharedStore.secure(dst)
-                }
+                // profile.yaml 由 apply → persistMerged 脱敏后写；不要在这里
+                // 直接写订阅原文，否则 password / token 会落进扩展读的文件。
                 self.apply(raw: raw)
             }
             self.lock.unlock()

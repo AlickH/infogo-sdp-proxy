@@ -267,6 +267,13 @@ enum ProfileYAML {
                         // mihomo 的 wireguard 多 peer 就是这么写的。
                         flushList()
                         current[k] = parseFlowMapList(v)
+                    } else if v.hasPrefix("{") {
+                        // 行内 map：`reality-opts: { public-key: x, short-id: y }`。
+                        // 序列化就是这么写的（见 serialize 的 maps 段），不认
+                        // 这种写法的话「序列化 → 解析」一次就把 map 降级成
+                        // 一个字符串字段，REALITY 节点的 public-key 会全丢。
+                        flushList()
+                        current[k] = parseFlowMap(v)
                     } else if v.hasPrefix("[") {
                         // 行内列表 [a, b]
                         let inner = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -603,5 +610,161 @@ enum ProfileYAML {
             out.append("  - \(r)")
         }
         return out.joined(separator: "\n") + "\n"
+    }
+}
+
+// MARK: - 敏感字段分离
+
+/// 一个代理节点里被拆出去的敏感值。
+///
+/// 三类容器与 `Profile.Proxy` 一一对应：`fields`（标量字段）、`maps`
+/// （行内 map，如 plugin-opts）、`mapLists`（map 列表，如 wireguard 的
+/// peers）。`maps` / `mapLists` 只保存被摘掉的那部分键，普通键留在 YAML 里。
+struct ProxySecrets: Codable, Equatable {
+    /// 字段名 → 值
+    var fields: [String: String] = [:]
+    /// map 名 → 被摘掉的键值
+    var maps: [String: [String: String]] = [:]
+    /// map 列表名 → 与原文同序的「每项被摘掉的键值」
+    var mapLists: [String: [[String: String]]] = [:]
+
+    var isEmpty: Bool { fields.isEmpty && maps.isEmpty && mapLists.isEmpty }
+}
+
+/// `secrets.json` 的内容：按**代理名 + 字段**保存当前生效档案的敏感值。
+///
+/// 为什么不按档案分别存：档案原文在 `profiles/<id>.yaml` 里是完整的
+/// （含敏感值），只有扩展读的 `profile.yaml` 是脱敏派生版，所以这里
+/// 只需要、也只有当前生效档案的这一份。切换档案时由 ProfileStore 重写。
+struct ProfileSecrets: Codable, Equatable {
+    static let currentVersion = 1
+    /// 格式版本，便于以后迁移
+    var version: Int = ProfileSecrets.currentVersion
+    /// 代理名 → 该节点的敏感值
+    var proxies: [String: ProxySecrets] = [:]
+}
+
+extension Profile {
+    /// 不能写进 `profile.yaml` 的字段名。
+    ///
+    /// 名单覆盖界面 schema 里标了 `secret` 的字段，以及订阅里实际出现的
+    /// 凭据字段（uuid / secret / cursor 等）。同一个语义在 Clash 配置里
+    /// 有驼峰和连字符两种写法，两种都列：订阅是外部输入，写法不受我们控制。
+    static let sensitiveFieldKeys: Set<String> = [
+        "password", "passwd",
+        "privateKey", "private-key", "private-key-passphrase",
+        "token",
+        "auth", "auth-str", "authKey", "auth-key",
+        "psk", "uuid",
+        "secret", "cursor",
+        "obfs-password",
+        "identity-secret", "identitySecret",
+        "network-secret", "networkSecret",
+        "kcptun-key",
+        "key",
+        "ca", "cert",
+        "tls-auth", "tls-crypt", "tls-crypt-v2",
+        "preshared-key", "presharedKey",
+    ]
+
+    /// 整个 map 都算敏感的键。plugin-opts 的内容由插件解释（kcptun 的
+    /// key、obfs 的密码都在里面），逐键判断容易漏，整体搬走。
+    static let sensitiveMapNames: Set<String> = ["plugin-opts"]
+
+    static func isSensitiveField(_ key: String) -> Bool {
+        sensitiveFieldKeys.contains(key)
+    }
+
+    /// 拆成「可落盘的普通配置」+「敏感值」。
+    ///
+    /// `profile.yaml` 是扩展读取、用户可直接打开的文件，敏感值不能出现在
+    /// 里面。拆出来的部分由调用方写进 `secrets.json`（0600）；扩展解析
+    /// `profile.yaml` 后再用 `mergingSecrets` 合并回节点的
+    /// fields / maps / mapLists。
+    func splitSecrets() -> (profile: Profile, secrets: ProfileSecrets) {
+        var clean = self
+        var secrets = ProfileSecrets()
+        for i in clean.proxies.indices {
+            let proxy = clean.proxies[i]
+            var extracted = ProxySecrets()
+
+            for (key, value) in proxy.fields where Self.isSensitiveField(key) {
+                if !value.isEmpty { extracted.fields[key] = value }
+            }
+            clean.proxies[i].fields = proxy.fields.filter { !Self.isSensitiveField($0.key) }
+
+            var maps = proxy.maps
+            for (name, sub) in proxy.maps {
+                if Self.sensitiveMapNames.contains(name) {
+                    if !sub.isEmpty { extracted.maps[name] = sub }
+                    maps.removeValue(forKey: name)
+                    continue
+                }
+                let secret = sub.filter { Self.isSensitiveField($0.key) }
+                guard !secret.isEmpty else { continue }
+                extracted.maps[name] = secret
+                let rest = sub.filter { !Self.isSensitiveField($0.key) }
+                if rest.isEmpty { maps.removeValue(forKey: name) } else { maps[name] = rest }
+            }
+            clean.proxies[i].maps = maps
+
+            var mapLists = proxy.mapLists
+            for (name, items) in proxy.mapLists {
+                let secretItems = items.map { item in
+                    item.filter { Self.isSensitiveField($0.key) }
+                }
+                guard secretItems.contains(where: { !$0.isEmpty }) else { continue }
+                extracted.mapLists[name] = secretItems
+                let rest = items.map { item in
+                    item.filter { !Self.isSensitiveField($0.key) }
+                }
+                if rest.allSatisfy({ $0.isEmpty }) {
+                    mapLists.removeValue(forKey: name)
+                } else {
+                    mapLists[name] = rest
+                }
+            }
+            clean.proxies[i].mapLists = mapLists
+
+            if !extracted.isEmpty { secrets.proxies[proxy.name] = extracted }
+        }
+        return (clean, secrets)
+    }
+
+    /// 把 `secrets.json` 里的敏感值合并回各代理字段。
+    ///
+    /// 只在 YAML 里**没有**这个值时补：档案原文（profiles/*.yaml）里
+    /// 用户刚改过的值优先，不能被旧的 secrets 覆盖。
+    func mergingSecrets(_ secrets: ProfileSecrets) -> Profile {
+        guard !secrets.proxies.isEmpty else { return self }
+        var out = self
+        for i in out.proxies.indices {
+            guard let extracted = secrets.proxies[out.proxies[i].name] else { continue }
+            for (key, value) in extracted.fields where out.proxies[i].fields[key] == nil {
+                out.proxies[i].fields[key] = value
+            }
+            for (name, sub) in extracted.maps {
+                var merged = out.proxies[i].maps[name] ?? [:]
+                for (key, value) in sub where merged[key] == nil {
+                    merged[key] = value
+                }
+                out.proxies[i].maps[name] = merged
+            }
+            for (name, items) in extracted.mapLists {
+                var merged = out.proxies[i].mapLists[name] ?? []
+                // YAML 里整段列表都被摘掉了（每项只剩敏感键）：用 secrets 还原
+                if merged.isEmpty {
+                    out.proxies[i].mapLists[name] = items
+                    continue
+                }
+                for (index, secretItem) in items.enumerated() where index < merged.count {
+                    for (key, value) in secretItem where merged[index][key] == nil {
+                        merged[index][key] = value
+                    }
+                }
+                out.proxies[i].mapLists[name] = merged
+            }
+        }
+        return out
     }
 }

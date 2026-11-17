@@ -142,4 +142,59 @@ enum SharedStore {
     static func clearState() {
         if let url = stateURL { try? FileManager.default.removeItem(at: url) }
     }
+
+    // MARK: - 敏感字段（UI 写，NE 读）
+
+    /// 敏感字段文件。`profile.yaml` 只写普通配置，password / privateKey /
+    /// token 等值单独存这里（0600），扩展读回配置后按代理名+字段合并。
+    static var secretsURL: URL? { fileURL("secrets.json") }
+
+    static func readSecrets() -> Data? {
+        guard let url = secretsURL else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// 原子写敏感字段文件，并收紧到 0600（默认 0644 时同机其它用户可读）。
+    /// 返回是否写成功：调用方据此决定要不要继续写 profile.yaml，
+    /// 避免出现「配置文件更新了、对应敏感值没落盘」的半套状态。
+    @discardableResult
+    static func writeSecrets(_ data: Data) -> Bool {
+        guard let url = secretsURL else { return false }
+        do {
+            try data.write(to: url, options: .atomic)
+            secure(url)
+            return true
+        } catch {
+            NSLog("[shared] %@", "写入 secrets.json 失败: \(error.localizedDescription)")
+            return false
+        }
+    }
+}
+
+extension ProfileSecrets {
+    /// 读同目录的 secrets.json。首次运行（文件不存在）返回空集合；
+    /// 内容损坏时记录日志并返回空——配置会以「缺敏感值」的形式暴露出来，
+    /// 但不能因为一个文件坏了就让整份配置载入失败。
+    static func load() -> ProfileSecrets {
+        guard let data = SharedStore.readSecrets() else { return ProfileSecrets() }
+        do {
+            return try JSONDecoder().decode(ProfileSecrets.self, from: data)
+        } catch {
+            NSLog("[profile] %@", "secrets.json 解析失败: \(error.localizedDescription)")
+            return ProfileSecrets()
+        }
+    }
+
+    /// 写 secrets.json（原子写 + 0600）。返回是否写成功。
+    @discardableResult
+    func save() -> Bool {
+        let encoder = JSONEncoder()
+        // 同一份内容得到稳定字节序，便于诊断时逐行比对
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else {
+            NSLog("[profile] %@", "secrets.json 编码失败")
+            return false
+        }
+        return SharedStore.writeSecrets(data)
+    }
 }
