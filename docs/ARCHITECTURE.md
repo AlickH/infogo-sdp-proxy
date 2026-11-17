@@ -124,6 +124,11 @@ ne/Proxy/SDP/              ← 已整理
 | 目录 | 内容 |
 |---|---|
 | `Core/` | 公共基础设施：Dialer/ProxyStream/Transport/AESECB/Blake3/WebSocket/gRPC 等 10 个文件 |
+| `WireGuard/` | WGEngine + WGProbe |
+| `Tailscale/` | TSEngine + TailscaleRuntime（Go 桥） |
+| `ZeroTier/` | ZeroTierEngine + Runtime + Transport |
+| `EasyTier/` | EasyTierEngine |
+| `OpenVPN/` | Engine (2021 行) + Protocol + LZO |
 | `SwiftQUIC/` | QUIC 底层 19 个文件，被 Hysteria / TUIC / ShadowQUIC 共用 |
 | `SDP/` | Gateway / RuleStore / SDPDialer / SDPEngine |
 | `Hysteria/` | v1+v2 共 7 个文件（含 QUICC C++ 桥接） |
@@ -144,6 +149,29 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 ```
 
 文件名暗示的内容与实际内容严重不符，是模块边界失控的直接后果。
+
+### 一个协议，两种形态
+
+同一个协议可能有两种出口形态，**它们属于同一个模块目录**：
+
+| 形态 | 接口 | 用途 |
+|---|---|---|
+| 流式代理 | `ProxyDialer` → 输出 `ProxyStream`（字节流） | 由 `StreamProxyEngine` 调度 |
+| L3 隧道 | `TunnelEngine` → 收发 IP 包 | 由 `PacketDispatcher` 调度 |
+
+例：`SDP/` 同时有 `SDPDialer`（流式）和 `SDPEngine`（L3）；`MASQUE/` 同理。
+按接口分目录会让同一个协议被拆散在两处（MASQUEEngine 原先就在 `Merged/` 里），
+所以统一按协议归拢。
+
+### ne/Merged/ 按职责分三组
+
+隧道协议抽走后，`Merged/` 只剩 NE 运行时骨架，按职责分子目录：
+
+| 目录 | 内容 |
+|---|---|
+| `Core/` | MergedProvider（入口）/ PacketDispatcher（发包）/ EngineProtocol（接口）/ StreamProxyEngine（流式调度）/ Diag / LatencyStore |
+| `Rule/` | RuleEngine（分流判定）/ RuleHitStore（命中计数）/ UserAgentRules / GeoIP / ProtocolSniffer |
+| `Net/` | DnsProxy / DnsMessage / SystemDNS / EndpointResolver / DirectEgress / SourceRewriter / RejectResponder / UDPFlow / LocalProxyServer |
 
 ### 共用组件不属于任何协议
 
