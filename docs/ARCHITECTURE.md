@@ -249,3 +249,14 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 - `networksetup -getwebproxy <service>` 读的是系统服务配置，可能保留历史值，**不能**据此判断当前是否生效。
 - macOS 在同一个 tunnel session 内不会撤销已生效的代理：关闭接管需要 stop/start 隧道一次；App 已实现该重启并用 token 防止用户随后断开时被自动拉起。
 - `exceptionList` 只接受域名后缀；IP/CIDR 排除属于 TUN 的 `excludedRoutes`，两者不能混用。
+
+
+## 参考 mihomo 实现
+
+遇到协议/拨号/DNS 瓶颈时，先读本机 mihomo 源码：
+
+```text
+~/go/pkg/mod/github.com/metacubex/mihomo@v1.19.34
+```
+
+依赖小、协议清晰的模块优先按源码用 Swift 实现；依赖大或语义复杂的模块明确记录为未实现，不硬复刻。详细原则见 `docs/MIHOMO-REFERENCE.md`。
