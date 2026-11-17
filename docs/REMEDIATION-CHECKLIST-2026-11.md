@@ -240,10 +240,10 @@ lsof -nP -iTCP:11096
 
 ### P0-5 DNS 故障隔离：不能把“上游失败”升级成“改整机 DNS 策略”
 
-- [ ] **现象**：Wi-Fi 切换/睡眠唤醒后，所有域名解析失败，浏览器/邮件全部连不上；重启 VPN 才恢复。
-- [ ] **根因（两个独立问题）**：
-  - [ ] **状态机 bug**：`DnsProxy.noteResult` 连续 5 次失败调用 `onCircuitBreak`；`PacketDispatcher.breakDNS` 清 `dnsProxy`/`dnsUpstreams` 后 `reapplySettings`；`buildSettings` 又无条件重填 `dnsUpstreams` 并因 `takeoverDNS=true` 把系统 DNS 指回 `198.18.0.2`；`interceptDNS` 在 `dnsProxy == nil` 时 `return true` 静默丢包 → 整机 DNS 黑洞。
-  - [ ] **策略 bug**：用“连续 5 次失败”触发全局关闭 DNS 接管，会改变用户的隐私/分流边界；缓存 fake-IP 与真实 DNS 混用，旧连接和新解析进入两种状态。
+- [x] **现象**：Wi-Fi 切换/睡眠唤醒后，所有域名解析失败，浏览器/邮件全部连不上；重启 VPN 才恢复。
+- [x] **根因（两个独立问题）**：
+  - [x] **状态机 bug**：`DnsProxy.noteResult` 连续 5 次失败调用 `onCircuitBreak`；`PacketDispatcher.breakDNS` 清 `dnsProxy`/`dnsUpstreams` 后 `reapplySettings`；`buildSettings` 又无条件重填 `dnsUpstreams` 并因 `takeoverDNS=true` 把系统 DNS 指回 `198.18.0.2`；`interceptDNS` 在 `dnsProxy == nil` 时 `return true` 静默丢包 → 整机 DNS 黑洞。
+  - [x] **策略 bug**：用“连续 5 次失败”触发全局关闭 DNS 接管，会改变用户的隐私/分流边界；缓存 fake-IP 与真实 DNS 混用，旧连接和新解析进入两种状态。
 - [ ] **改法（故障隔离，不改用户意图）**：
   - [ ] `dnsTakeoverEnabled` 只由用户配置/显式 UI 决定；运行时失败**不得**自动把它改成 false。**默认值不要在这次故障修复里顺带改动**：现有用户保持原值；新安装的默认值单独讨论（如果域名规则/fake-IP 是核心功能，默认开启并在 UI 说明影响），不要在失败路径里翻转。
   - [ ] 上游健康按 `upstream + 网络代际` 记录：单上游失败 → 冷却该上游；只允许的上游集合内重试；全部失败 → 有界时间内返回 SERVFAIL；定时半开探测恢复。**deadline、单次超时、重试次数、冷却时间分开配置**，不要把所有网络/上游都硬编码成 2 秒。
@@ -262,15 +262,15 @@ lsof -nP -iTCP:11096
 
 ### P0-6 系统代理：先分清三个状态面，再谈“关掉”
 
-- [ ] **现象**：关闭代理接管/断开 VPN 后，System Settings 的 “SDP 2” 仍显示 HTTP/HTTPS 代理 `::1:11096`；用户认为“系统代理没关”。
+- [x] **现象**：关闭代理接管/断开 VPN 后，System Settings 的 “SDP 2” 仍显示 HTTP/HTTPS 代理 `::1:11096`；用户认为“系统代理没关”。
 - [ ] **先分清三个状态面**（不能把“保存成功”当成“运行中已清除”）：
   1. **主 App 保存的期望配置**：`NETunnelProviderProtocol.proxySettings`（`saveToPreferences` 生效，会重建会话）。
   2. **provider 运行中的隧道网络设置**：`NEPacketTunnelNetworkSettings.proxySettings`（在 `setTunnelNetworkSettings` 里下发，可热更新；`NEProxySettings` 本身只有 HTTP/HTTPS/PAC，**没有 SOCKS 开关**）。
   3. **macOS 每服务保存的 `Proxies`**：`networksetup -getwebproxy "SDP 2"` / `preferences.plist`；断开后可能保留历史值并标 `__INACTIVE__`。
 - [ ] **根因**：
-  - [ ] 现在只改 (1)，然后靠系统去落 (3)；provider 的 (2) 没有参与接管决策。
-  - [ ] `setWanted(false)`/`NEManager.disableAndRemoveConfig` 不清 proxySettings。
-  - [ ] App 退出不关 VPN；菜单“退出 SDP”只 terminate。
+  - [x] 现在只改 (1)，然后靠系统去落 (3)；provider 的 (2) 没有参与接管决策。
+  - [x] `setWanted(false)`/`NEManager.disableAndRemoveConfig` 不清 proxySettings。
+  - [x] App 退出不关 VPN；菜单“退出 SDP”只 terminate。
 - [ ] **改法**：
   - [x] 把“是否接管系统代理”放入 App Group 配置；主 App 只写期望状态，**不要每次切换都 `saveToPreferences`**。
   - [x] provider 在 `startTunnel` 和配置热更新时构造 `NETunnelNetworkSettings.proxySettings`，通过 `setTunnelNetworkSettings` 应用；关闭接管时传 nil 或显式 `HTTPEnabled=false/HTTPSEnabled=false`（**不要写 `socksEnabled`，该属性不存在**）。
@@ -301,9 +301,9 @@ lsof -nP -iTCP:11096
 
 ### P1-1 fake-IP：把“域名映射”和“flow/NAT 映射”拆开，活跃连接不可淘汰
 
-- [ ] **问题 A**：`DnsProxy.swift:122` 的 `evictExpired` 在 >8192 条时删除所有 300 秒前分配的条目，不管连接是否还活着。
-- [ ] **问题 B**：`PacketDispatcher.swift:1173` 的 `fakeNAT` 超过 8192 条整体 `removeAll`，正在空闲的 IMAP 长连接回程无法还原 → RST。
-- [ ] **问题 C**：`fakeNAT` 只按真实 IP 索引，多个域名共享 IP 时会互相覆盖。
+- [x] **问题 A**：`DnsProxy` 的 `evictExpired` 原在 >8192 条时删除所有 300 秒前分配的条目，不管连接是否还活着。
+- [x] **问题 B**：`PacketDispatcher.fakeNAT` 原超过 8192 条整体 `removeAll`，正在空闲的 IMAP 长连接回程无法还原 → RST。
+- [x] **问题 C**：`fakeNAT` 只按真实 IP 索引，多个域名共享 IP 时会互相覆盖。
 - [ ] **改法（两张表，不同生命周期）**：
 
   | 表 | 用途 | 生命周期 |
@@ -324,7 +324,7 @@ lsof -nP -iTCP:11096
 
 ### P1-2 每包日志改为真正采样
 
-- [ ] **问题**：`PacketDispatcher.swift:1048` 的 `if hit != nil || shouldLogPacket(seq)` 对所有 fake-IP 包都写日志，绕过 1/2000 采样。
+- [x] **问题**：`PacketDispatcher` 原 `if hit != nil || shouldLogPacket(seq)` 对所有 fake-IP 包都写日志，绕过 1/2000 采样。
 - [ ] **改法**：
   - [x] 条件改为只 `shouldLogPacket(seq)`；如需观察 fake-IP，单独按“每 N 条新连接”采样。
   - [x] `Diag.log` 移出 `pump` 热路径：调用线程只做 os_log + queue.async，格式化/批量落盘在串行 utility 队列。
@@ -334,7 +334,7 @@ lsof -nP -iTCP:11096
 
 ### P1-3 DNS 上游探测移出数据面线程并加锁
 
-- [ ] **问题**：`DnsProxy.swift:321` 的 `activeUpstreams()` 同步探测，阻塞 `readPackets`；`upstreams`/`usableUpstreams` 无锁并发读写。
+- [x] **问题**：`DnsProxy.activeUpstreams()` 原同步探测，阻塞 `readPackets`；`upstreams`/`usableUpstreams` 无锁并发读写。
 - [ ] **改法**：
   - [x] `activeUpstreams` 改为后台异步刷新，`handle` 只读缓存快照；缓存未就绪时直接并发查询所有上游，不串行探测。
   - [x] `upstreams`、`usableUpstreams`、`upstreamsCheckedAt` 用锁或不可变快照保护。
