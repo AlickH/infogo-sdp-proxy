@@ -427,7 +427,7 @@ lsof -nP -iTCP:11096
 - [x] **MMDB**：`MMDB.swift` 打开时校验 magic/长度；所有 `bytes[...]` 前做边界检查；真实 GeoLite2 查询 8.8.8.8=US，截断/随机输入不崩溃。
 - [x] **启动 `getaddrinfo`**：解析移到后台队列，整批 1.5s 硬上限，超时只记日志；成功后写入 App Group `endpoint-cache.json`，重启后直接命中，mtime 实测不再变化。首轮无缓存仍可能等最多 1.5s。
 - [ ] **验收**：
-  - [ ] `scripts/run-profile-yaml-selftest.sh` 增加 CRLF、块式 reality、重复名用例并全过。
+  - [x] `scripts/run-profile-yaml-selftest.sh` 增加 CRLF、块式 reality、重复名用例并全过。
   - [x] 截断的 mmdb 不会让扩展启动失败；设置页检查文件尾部 MaxMind 标记，损坏时红色显示“文件损坏（回退内置数据）”。
   - [ ] 139 个节点、慢 DNS 环境下，扩展启动不超过系统期限。
 
@@ -1870,3 +1870,24 @@ error: cannot find 'Diag' in scope
 ```
 
 同时验证了 mux/XUDP、REALITY tcp/grpc、系统 TLS、VLESS 负向用例仍全部通过。
+
+---
+
+## 46. 重复代理/策略组名校验（2026-11-18）
+
+`ProfileStore.validate` 原先不检查重复名；解析器按逐项赋值会保留最后一项，
+规则引用哪个节点不可预测。
+
+新增：
+
+- `Profile.duplicateProxyNames` / `duplicateGroupNames`
+- 保存前 `validate` 显式报错
+- `run-profile-yaml-selftest.sh` 增加重复代理名/策略组名用例
+
+自检：
+
+```text
+PASS 重复代理名被识别
+PASS 重复策略组名被识别
+全部通过
+```

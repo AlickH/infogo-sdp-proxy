@@ -176,3 +176,23 @@ if failures > 0 {
     exit(1)
 }
 out("\n全部通过")
+
+
+// MARK: - 重复名：解析保留两项，但 Profile 显式报告
+let dupText = """
+proxies:
+  - name: A
+    type: ss
+  - name: A
+    type: ss
+proxy-groups:
+  - name: G
+    type: select
+    proxies: [A]
+  - name: G
+    type: select
+    proxies: [A]
+"""
+let dup = ProfileYAML.parse(dupText)
+check("重复代理名被识别", dup.duplicateProxyNames == ["A"], "\(dup.duplicateProxyNames)")
+check("重复策略组名被识别", dup.duplicateGroupNames == ["G"], "\(dup.duplicateGroupNames)")

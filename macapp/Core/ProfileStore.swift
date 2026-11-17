@@ -276,6 +276,16 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         var problems: [String] = []
         let parsed = ProfileYAML.parse(candidate)
 
+        // 重复名字会让规则引用/策略选择变得不可预测：解析器按逐项赋值
+        // 保留最后一项，但用户看到的和规则命中的可能不是同一个。
+        // 在保存前显式拒绝，而不是静默覆盖。
+        for name in parsed.duplicateProxyNames {
+            problems.append("代理名称重复：\(name)")
+        }
+        for name in parsed.duplicateGroupNames {
+            problems.append("策略组名称重复：\(name)")
+        }
+
         if parsed.rules.isEmpty {
             problems.append("没有任何规则：所有流量都会走系统默认路由")
         }

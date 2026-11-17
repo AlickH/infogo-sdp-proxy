@@ -847,3 +847,19 @@ extension Profile {
         return keys.contains { n.contains($0) }
     }
 }
+
+
+extension Profile {
+    /// 重复代理名。规则/组引用会变得不可预测，保存前必须拒绝。
+    var duplicateProxyNames: [String] {
+        var seen = Set<String>(), out = Set<String>()
+        for p in proxies where !seen.insert(p.name).inserted { out.insert(p.name) }
+        return out.sorted()
+    }
+
+    var duplicateGroupNames: [String] {
+        var seen = Set<String>(), out = Set<String>()
+        for g in proxyGroups where !seen.insert(g.name).inserted { out.insert(g.name) }
+        return out.sorted()
+    }
+}
