@@ -90,11 +90,19 @@ final class FakeIPPool {
 
     /// 分类器用：给定目的 IP，返回域名与真实 IP。
     /// 非假 IP 段返回 nil（调用方按普通 IP 处理）。
+    ///
+    /// **不检查 TTL**。TTL 的含义是「这个假地址可以回收给别的域名了」，
+    /// 与「现存连接还能不能识别」是两件事：应用拿到 A 记录后会缓存，
+    /// 长连接（IMAP、WebSocket）能活几十分钟。到期就查不到域名，会让
+    /// 域名规则全部失效、流量退化成按 IP 匹配假地址，最终落到 FINAL——
+    /// 表现就是「明明配了规则，某些站点却走了兜底策略」。
+    ///
+    /// 回收由 `evictExpired` 负责，它只在表快满时才清（见 allocate），
+    /// 不会因为过期就立刻抹掉映射。
     func lookup(fakeIP: String) -> (domain: String, realIPs: [String])? {
         guard fakeIP.hasPrefix(Self.networkPrefix) else { return nil }
         lock.lock(); defer { lock.unlock() }
         guard let entry = byFakeIP[fakeIP] else { return nil }
-        if entry.expires < Date() { return nil }
         return (entry.domain, entry.realIPs)
     }
 
@@ -103,9 +111,17 @@ final class FakeIPPool {
 
     // MARK: - 回收
 
-    /// 清理过期表项。由心跳周期性调用。
+    /// 清理过期表项。
+    ///
+    /// **只在表接近容量上限时才真正执行**。过期只说明「这个地址可以让位给
+    /// 新域名了」，不说明「现存连接不再需要识别」——应用会缓存 A 记录，
+    /// 长连接能活几十分钟。定时无条件清理会让这些连接的域名查不到，规则
+    /// 随之失效（见 lookup 的注释）。
+    ///
+    /// 池子有 65532 个地址，正常使用远达不到；留 1/8 余量作为触发阈值。
     func evictExpired() {
         lock.lock(); defer { lock.unlock() }
+        guard byFakeIP.count > 8192 else { return }
         let now = Date()
         var dead: [String] = []
         for (fake, entry) in byFakeIP where entry.expires < now {

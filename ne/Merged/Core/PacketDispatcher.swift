@@ -1028,14 +1028,10 @@ final class PacketDispatcher {
                 if let matched, let engine = rules {
                     outbound = engine.outbound(for: matched)
                     matchedRuleSource = matched.source
-                    self.noteRuleConnection(packet: packet, dst: dst,
-                                            rule: matched.source)
                 } else if let finalSource = rules?.finalRuleSource,
                           let final = rules?.finalOutbound {
                     outbound = final
                     matchedRuleSource = finalSource
-                    self.noteRuleConnection(packet: packet, dst: dst,
-                                            rule: finalSource)
                 } else if let engine = table?.match(dst)?.engine {
                     outbound = .tunnel(engine)
                 } else if let d = defaultOut {
@@ -1080,6 +1076,17 @@ final class PacketDispatcher {
                     // 记住「真实IP → 假IP」，回程把源地址改回去，
                     // 否则应用不认识这个回包来源，内核会发 RST。
                     self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst))
+                }
+
+                // **在地址还原之后**记规则命中：此时包里的目的地址已经是
+                // 真实 IP，与 hev 重建连接后交给 SOCKS 的地址一致，两侧
+                // 才能用同一个五元组对上号。之前在匹配时就用假 IP 记，
+                // 与连接层永远匹配不上（日志里表现为「不知道命中哪条规则」）。
+                if let ruleSource = matchedRuleSource {
+                    self.noteRuleConnection(
+                        packet: outgoing,
+                        dst: IPPrefix.destination(of: outgoing) ?? dst,
+                        rule: ruleSource)
                 }
 
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。

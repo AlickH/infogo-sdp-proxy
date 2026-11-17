@@ -37,6 +37,20 @@ final class NativeRelay: @unchecked Sendable {
     private var receivePaused = false
     private var closed = false
 
+    /// 累计字节数：`down` 是上游 → 本地，`up` 是本地 → 上游。
+    ///
+    /// 只在 relay 内部记账、结束时一次性交出：每个 chunk 都回调一次会让
+    /// 上层频繁加锁，而界面上只需要「这条连接一共用了多少流量」。
+    private(set) var bytesDown: UInt64 = 0
+    private(set) var bytesUp: UInt64 = 0
+
+    /// 连接结束（无论正常关闭还是失败）时回调一次。
+    /// 调用方据此把「进行中」改成「已结束」并补上流量。
+    var onFinish: ((_ down: UInt64, _ up: UInt64) -> Void)?
+    /// 流量进度回调。连接存活期间周期性上报，界面能实时看到占用。
+    /// 与 `onFinish` 分开：前者可多次触发，后者只在结束时触发一次。
+    var onTraffic: ((_ down: UInt64, _ up: UInt64) -> Void)?
+
     /// 单个方向最多缓冲这么多再对端施压（背压）
     private static let highWatermark = 256 * 1024
     /// 在途 send 的字节上限（≈ 高延迟链路的一个 BDP，内存有界）
@@ -82,6 +96,8 @@ final class NativeRelay: @unchecked Sendable {
                 let n = readBuf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if n > 0 {
                     toConn.append(contentsOf: readBuf[0..<n])
+                    bytesUp &+= UInt64(n)
+                    reportTraffic()
                     if n < readBuf.count { break }   // 读空了
                 } else if n == 0 {
                     fdEOF = true
@@ -152,6 +168,8 @@ final class NativeRelay: @unchecked Sendable {
                 }
                 if let data, !data.isEmpty {
                     self.toFD.append(data)
+                    self.bytesDown &+= UInt64(data.count)
+                    self.reportTraffic()
                 }
                 if isDone { self.connEOF = true }
                 self.pumpConnToFD()
@@ -246,9 +264,25 @@ final class NativeRelay: @unchecked Sendable {
         close()
     }
 
+    /// 上报流量进度。节流到每 32KB 一次：再密就是无意义的高频写入
+    /// （状态文件每 2 秒才被读一次），太稀则慢速连接长时间看不到变化。
+    private var lastReported: UInt64 = 0
+
+    private func reportTraffic() {
+        let total = bytesDown &+ bytesUp
+        guard total &- lastReported >= 32 * 1024 else { return }
+        lastReported = total
+        onTraffic?(bytesDown, bytesUp)
+    }
+
     func close() {
         guard !closed else { return }
         closed = true
+        let down = bytesDown, up = bytesUp
+        if let cb = onFinish {
+            onFinish = nil
+            cb(down, up)
+        }
         Self.release(self)
         readSource?.cancel()
         readSource = nil

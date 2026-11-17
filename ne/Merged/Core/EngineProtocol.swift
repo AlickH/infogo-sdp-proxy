@@ -249,6 +249,17 @@ protocol TunnelEngine: AnyObject {
     ///   很多个代理配置（hev 每进程只能跑一个实例，无法一节点一引擎）。
     func deliver(_ packet: Data, domain: String?, policy: String?)
 
+    /// 带规则来源的投递。
+    ///
+    /// - Parameter rule: 命中的规则原文，**仅用于日志与请求记录**。引擎据此
+    ///   能说明「这条连接为什么走了这个节点」——同一节点可能来自 url-test
+    ///   组的自动选择，也可能被某条规则直接指定，排查方向完全不同。
+    ///
+    /// 必须是**协议要求**而不是扩展里的默认实现：调用方持有的是
+    /// `TunnelEngine` existential，扩展方法走静态派发，会落到默认实现
+    /// 而丢掉参数——这正是请求记录里 `rule` 一直是 nil 的原因。
+    func deliver(_ packet: Data, domain: String?, policy: String?, rule: String?)
+
     /// 引擎当前是否处于「能转发流量」的状态。
     ///
     /// 供策略组的 fallback 使用。判定依据是各协议自己的可靠信号，
@@ -326,6 +337,9 @@ extension TunnelEngine {
     /// 只按网段分流，连接落到它们身上说明规则已经把包送到了，再记一次
     /// 规则原文没有增量信息。需要它的只有 StreamProxyEngine——它在一个
     /// 引擎里承载多个上游，必须说明最终选了哪个。
+    /// 不关心规则来源的引擎（WG / TS / ZeroTier / OpenVPN / EasyTier）
+    /// 用这个默认实现：它们只按网段分流，连接落到它们身上说明规则已经把
+    /// 包送到了，再记一次规则原文没有增量信息。
     func deliver(_ packet: Data, domain: String?, policy: String?, rule: String?) {
         deliver(packet, domain: domain, policy: policy)
     }

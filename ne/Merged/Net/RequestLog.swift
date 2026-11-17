@@ -1,0 +1,128 @@
+import Foundation
+
+/// 最近请求记录。
+///
+/// ## 与日志的区别
+///
+/// 日志是给人读的排查材料：一行一条，混杂各模块的中间状态，写完就不该再被
+/// 程序消费。请求记录是**结构化数据**，回答「刚才这些连接分别去了哪」：
+/// 目标、命中哪条规则、进了哪个策略组、最终是哪个节点、花了多少流量。
+///
+/// 两者混在一起的后果是都被拖累：日志为了塞进结构化字段变得难读，界面为了
+/// 从中抽取字段而反复解析上万行文本。分开之后各司其职。
+///
+/// ## 为什么按连接而不是按包
+///
+/// 一个网页会拆成几十上百个 IP 包。按包记等于在数分片，对排查没有意义；
+/// 按连接记才对应「用户发起了一次访问」。
+final class RequestLog: @unchecked Sendable {
+    static let shared = RequestLog()
+
+    /// 保留条数。Surge iOS 是 50，这里放宽些——桌面端内存不紧张，
+    /// 而且排查「刚才那个页面为什么没打开」时往往要往前翻。
+    private static let capacity = 200
+
+    struct Entry {
+        /// 稳定身份。流量更新要靠它定位，不能从数组下标推断（数组会因
+        /// 容量淘汰而整体前移）。
+        let id: UUID
+        /// 目标主机名（域名优先；纯 IP 访问时为 IP）
+        let host: String
+        let port: UInt16
+        /// 源地址（本地 IP:端口）。排查「是不是某台设备的流量」时要用。
+        let localAddress: String?
+        /// 远端真实 IP。假 IP 已还原，这里是最终拨号的地址。
+        let remoteAddress: String?
+        /// 远端 IP 的国家/地区代码（CN / US …），来自 GeoIP。
+        let country: String?
+        /// 命中的规则原文，如 `DOMAIN-SUFFIX,google.com,PROXY`
+        let rule: String?
+        /// 规则指向的策略组名（规则第三段就是它）
+        let group: String?
+        /// 策略组解析后的最终节点
+        let policy: String?
+        /// 出站类型：stream / direct / reject / tunnel
+        let kind: String
+        let startedAt: Date
+        var bytes: (in: UInt64, out: UInt64)
+        /// nil 表示仍在进行
+        var endedAt: Date?
+        var error: String?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    private init() {}
+
+    // MARK: - 写入
+
+    /// 记录一条新连接，返回它在数组中的句柄（用于后续更新流量）。
+    func begin(host: String, port: UInt16, rule: String?,
+               group: String?, policy: String?, kind: String,
+               localAddress: String? = nil, remoteAddress: String? = nil,
+               country: String? = nil) -> UUID {
+        let id = UUID()
+        lock.lock(); defer { lock.unlock() }
+        entries.append(Entry(id: id, host: host, port: port,
+                             localAddress: localAddress,
+                             remoteAddress: remoteAddress, country: country,
+                             rule: rule, group: group,
+                             policy: policy, kind: kind, startedAt: Date(),
+                             bytes: (0, 0), endedAt: nil, error: nil))
+        if entries.count > Self.capacity { entries.removeFirst(entries.count - Self.capacity) }
+        return id
+    }
+
+    /// 刷新进行中连接的流量。
+    ///
+    /// 长连接（IMAP、WebSocket、HTTP keep-alive）可能几分钟都不结束，
+    /// 只等 `finish` 会让界面一直是 0。这里单独提供「更新但不算结束」的入口。
+    func updateTraffic(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].bytes = (bytesIn, bytesOut)
+    }
+
+    /// 更新流量与结束状态。
+    func finish(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64, error: String?) {
+        lock.lock(); defer { lock.unlock() }
+        // 记录可能已被容量挤掉，找不到就直接返回——请求记录是诊断用的，
+        // 不该为了它给转发路径增加失败分支。
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].bytes = (bytesIn, bytesOut)
+        entries[i].endedAt = Date()
+        entries[i].error = error
+    }
+
+    // MARK: - 读取
+
+    /// 最近的记录，最新的在前。
+    func snapshot() -> [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        return entries.reversed().map { e in
+            var d: [String: Any] = [
+                "host": e.host,
+                "port": Int(e.port),
+                "kind": e.kind,
+                "startedAt": e.startedAt.timeIntervalSince1970,
+                "bytesIn": e.bytes.in,
+                "bytesOut": e.bytes.out,
+            ]
+            if let v = e.localAddress { d["localAddress"] = v }
+            if let v = e.remoteAddress { d["remoteAddress"] = v }
+            if let v = e.country { d["country"] = v }
+            if let rule = e.rule { d["rule"] = rule }
+            if let group = e.group { d["group"] = group }
+            if let policy = e.policy { d["policy"] = policy }
+            if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
+            if let error = e.error { d["error"] = error }
+            return d
+        }
+    }
+
+    func clear() {
+        lock.lock(); defer { lock.unlock() }
+        entries.removeAll()
+    }
+}

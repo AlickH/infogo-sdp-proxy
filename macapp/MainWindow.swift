@@ -6,6 +6,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case overview
     case rules
     case policy
+    case requests
     case logs
     case proxies
     case settings
@@ -17,6 +18,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .overview: return "概览"
         case .rules: return "规则"
         case .policy: return "策略"
+        case .requests: return "请求"
         case .logs: return "日志"
         case .proxies: return "代理"
         case .settings: return "设置"
@@ -28,6 +30,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .overview: return "gauge.with.dots.needle.33percent"
         case .rules: return "list.bullet.rectangle"
         case .policy: return "point.3.connected.trianglepath.dotted"
+        case .requests: return "arrow.up.arrow.down.circle"
         case .logs: return "text.alignleft"
         case .proxies: return "server.rack"
         case .settings: return "gearshape"
@@ -39,7 +42,9 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 「代理」只有一个入口。之前是 SDP / WireGuard / Tailscale 三条硬编码
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
-    static let topLevel: [MainSection] = [.overview, .rules, .policy, .proxies, .logs, .settings]
+    static let topLevel: [MainSection] = [
+        .overview, .rules, .policy, .requests, .logs, .proxies, .settings,
+    ]
 }
 
 /// 主窗口：左侧导航 + 右侧内容（Surge 那种形态）。
@@ -123,7 +128,8 @@ struct MainWindowView: View {
                             .padding(.horizontal, 24)
                             .padding(.vertical, 16)
                     } else if selection == .proxies || selection == .rules
-                                || selection == .policy || selection == .settings {
+                                || selection == .policy || selection == .settings
+                                || selection == .requests {
                         // 这四页都是 Form(.grouped)：自己管滚动、背景与
                         // 内边距。套在外层 ScrollView 里会没有固有高度，
                         // 内容区整个空白；再加 24/16 的 padding 也会和
@@ -263,6 +269,17 @@ struct MainWindowView: View {
                 .menuIndicator(.hidden)
             }
 
+        case .requests:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    // 请求页每 2 秒自己读状态文件，这里只是给一个手动入口。
+                    NotificationCenter.default.post(name: .reloadRequests, object: nil)
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .help("刷新请求列表")
+            }
+
         case .logs:
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -309,6 +326,7 @@ struct MainWindowView: View {
         case .rules: RulesPane(model: model)
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
+        case .requests: RequestsPane(model: model)
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)

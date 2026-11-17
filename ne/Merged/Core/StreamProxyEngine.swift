@@ -89,9 +89,16 @@ final class StreamProxyEngine: TunnelEngine {
                           domain: String?, policy: String?, rule: String?) {
         guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
-        let hint = Hint(domain: domain, policy: policy, rule: rule)
-        domainHints["\(host):\(port)"] = hint
-        if let domain, !domain.isEmpty { hintByDomain[domain] = hint }
+        // **合并而不是覆盖**：同一五元组的每个包都会进来一次，但只有拿到
+        // 规则的那一次带 rule。整体覆盖会让后续包的 rule=nil 把已有值冲掉，
+        // 连接层查到 hint 却永远拿不到规则。
+        let key = "\(host):\(port)"
+        let prev = domainHints[key]
+        let hint = Hint(domain: domain ?? prev?.domain,
+                        policy: policy ?? prev?.policy,
+                        rule: rule ?? prev?.rule)
+        domainHints[key] = hint
+        if let d = hint.domain, !d.isEmpty { hintByDomain[d] = hint }
         if domainHints.count > 1024 {
             for k in domainHints.keys.prefix(512) { domainHints.removeValue(forKey: k) }
             for k in hintByDomain.keys.prefix(512) { hintByDomain.removeValue(forKey: k) }
@@ -394,6 +401,43 @@ final class StreamProxyEngine: TunnelEngine {
         out.withUnsafeBytes { buf in
             _ = send(bridgeFD, buf.baseAddress, buf.count, MSG_DONTWAIT)
         }
+    }
+
+    /// 本地地址文本（ip:port），查不到时返回 nil。
+    private static func localAddressText(_ fd: Int32) -> String? {
+        var addr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard ok == 0 else { return nil }
+        let ip = String(cString: inet_ntoa(addr.sin_addr))
+        return "\(ip):\(UInt16(bigEndian: addr.sin_port))"
+    }
+
+    /// 远端 IP 的国家代码。只对 IPv4 有效（GeoIP 表是 IPv4 的）。
+    private static func countryText(for host: String) -> String? {
+        guard let ip = IPPrefix.parseIP(host) else { return nil }
+        return GeoIPStore.shared.country(of: ip)
+    }
+
+    /// 从规则原文取第三段作为策略组名。
+    ///
+    /// 规则形如 `DOMAIN-SUFFIX,google.com,PROXY`，第三段既可能是策略组，
+    /// 也可能是具体节点名或内置策略（DIRECT/REJECT）。不在这里区分——
+    /// 界面要展示的是「规则写了什么」，与最终节点是否相同由 policy 字段体现。
+    private static func groupName(fromRule rule: String?) -> String? {
+        guard let rule else { return nil }
+        let parts = rule.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        // FINAL 只有两段：FINAL,PROXY
+        if parts.first?.uppercased() == "FINAL" {
+            return parts.count >= 2 ? parts[1] : nil
+        }
+        return parts.count >= 3 ? parts[2] : nil
     }
 
     /// 从 IP 包的目的地址与端口登记域名提示
@@ -801,16 +845,34 @@ final class StreamProxyEngine: TunnelEngine {
             let log: @Sendable (String) -> Void = { m in
                 Diag.log("direct", "\(engineName) \(m)")
             }
+            let reqID = RequestLog.shared.begin(
+                host: target, port: port, rule: h?.rule,
+                group: Self.groupName(fromRule: h?.rule),
+                policy: Self.directPolicy, kind: "direct")
             DirectEgress.dial(host: directHost, port: port, queue: connQueue) { result in
                 switch result {
                 case .success(let stream):
+                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                     LatencyStore.shared.recordSuccess(h?.policy ?? "")
                     _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: connQueue)
+                    // **连接真正结束时**才补流量并标记完成。之前在这里就
+                    // finish，等于每条连接刚建立就算「已完成」、流量永远 0，
+                    // 界面上看不出连接是否真在传数据。
+                    relay.onFinish = { down, up in
+                        RequestLog.shared.finish(reqID, bytesIn: down,
+                                                 bytesOut: up, error: nil)
+                    }
+                    relay.onTraffic = { down, up in
+                        RequestLog.shared.updateTraffic(reqID, bytesIn: down,
+                                                        bytesOut: up)
+                    }
                     NativeRelay.retain(relay)
                     relay.start()
                 case .failure(let e):
+                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                             error: e.localizedDescription)
                     log("直连失败 \(directHost):\(port) \(e.localizedDescription)")
                     _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     close(relayFD)
@@ -864,6 +926,19 @@ final class StreamProxyEngine: TunnelEngine {
             }
             let initialBytes = sniffed
             let alreadyReplied = replied
+            // 请求记录：在这里落一条，把「目标 / 命中规则 / 最终节点」一次写全。
+            // 与日志分开维护——日志是给人读的排查材料，这里是结构化数据，
+            // 界面可以直接按字段展示，不需要再解析文本。
+            let reqID = RequestLog.shared.begin(
+                host: target, port: port,
+                rule: h?.rule,
+                group: Self.groupName(fromRule: h?.rule),
+                policy: h?.policy,
+                kind: "stream",
+                localAddress: Self.localAddressText(client),
+                remoteAddress: dialHost,
+                country: Self.countryText(for: dialHost))
+
             native.connect(host: dialHost, port: port, queue: connQueue) { result in
                 switch result {
                 case .success(let stream):
@@ -872,12 +947,24 @@ final class StreamProxyEngine: TunnelEngine {
                     }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: connQueue)
+                    // 连接结束时补流量并标记完成；存活期间周期性上报进度，
+                    // 长连接（IMAP / WebSocket）也能实时看到占用。
+                    relay.onFinish = { down, up in
+                        RequestLog.shared.finish(reqID, bytesIn: down,
+                                                 bytesOut: up, error: nil)
+                    }
+                    relay.onTraffic = { down, up in
+                        RequestLog.shared.updateTraffic(reqID, bytesIn: down,
+                                                        bytesOut: up)
+                    }
                     NativeRelay.retain(relay)
                     relay.start()
                     if !initialBytes.isEmpty {
                         stream.send(initialBytes) { _ in }
                     }
                 case .failure(let e):
+                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
+                                             error: e.localizedDescription)
                     LatencyStore.shared.recordFailure(h?.policy ?? "")
                     log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
                     _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)

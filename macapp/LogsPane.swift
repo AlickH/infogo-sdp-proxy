@@ -106,7 +106,10 @@ struct LogsPane: View {
 
     private var filterBar: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
+            // 标签一行放不下时**换行**，不压缩文字。
+            // 之前是 HStack：标签一多（ne:rule / ne:hysteria…）就相互挤压，
+            // 文字被系统按字符折断，显示成 "hyst eria"。
+            FlowLayout(spacing: 6) {
                 // 来源筛选：点一下切换
                 ForEach(store.sources, id: \.self) { src in
                     let on = selectedSources.isEmpty || selectedSources.contains(src)
@@ -121,6 +124,11 @@ struct LogsPane: View {
                     } label: {
                         Text(label(src))
                             .font(.system(size: 10))
+                            // 标签内容永不被压缩：`.fixedSize()` 让 Text 取
+                            // 自身固有宽度，容器装不下时由 FlowLayout 换行。
+                            // 反过来（让标签缩）会出现 "hyst eria" 这种断字。
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(on ? Color.accentColor.opacity(0.18)
                                            : Color.secondary.opacity(0.08))
@@ -138,16 +146,17 @@ struct LogsPane: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
 
+            // 行数与自动滚动单独一行：它们属于工具栏性质，不该参与标签的
+            // 流式排版（混在 FlowLayout 里会被当成一个可换行的标签）。
+            HStack(spacing: 8) {
                 Spacer()
-
                 Text("\(matchCount) 行")
                     .font(.system(size: 9)).foregroundColor(.secondary)
                 Toggle("自动滚动", isOn: $autoScroll)
                     .toggleStyle(.checkbox).font(.system(size: 10))
-                // 刷新按钮只在标题栏保留一份（页面级主按钮统一进工具栏）
             }
-
         }
     }
 
@@ -205,6 +214,60 @@ struct LogsPane: View {
         default:
             if src.hasPrefix("ne:") { return .orange }
             return .secondary
+        }
+    }
+}
+
+/// 流式布局：子视图按行排列，一行放不下就换到下一行。
+///
+/// 用系统 `Layout` 协议而不是自己算 GeometryReader——后者拿不到子视图的
+/// 固有尺寸，也无法参与 SwiftUI 的测量缓存。
+///
+/// 存在的理由：筛选标签会随日志来源增多（sdp/wg/ts/dns/rule/proxy/
+/// hysteria/token…），用 HStack 时它们相互挤压，文字被按字符折断
+/// （"hyst eria"）。这里让每个标签保持固有宽度、装不下就换行。
+struct FlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews,
+                      cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var widest: CGFloat = 0
+
+        for sub in subviews {
+            // 让子视图按自身固有宽度布局，而不是被提案宽度压缩。
+            let size = sub.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            widest = max(widest, x - spacing)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: min(widest, maxWidth), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX, x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
         }
     }
 }
