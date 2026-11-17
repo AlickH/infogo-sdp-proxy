@@ -91,7 +91,7 @@ lsof -nP -iTCP:11096
 | P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
-| P1-9 | **接近完成** | CRLF、重复键、MMDB 边界、块式 reality-opts 已修并实测；启动 getaddrinfo 未做 |
+| P1-9 | **主体完成** | CRLF、重复键、MMDB、块式 reality-opts 已实测；启动 getaddrinfo 已后台化+1.5s 上限+进程缓存（首轮仍可能等待） |
 | P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
 | P1-10 | **基本完成** | 串行保存、OnDemand 失败回滚、保存后 load 回读与字段校验已实测；setWanted 全字段回滚未做 |
 | P1-11/12 | 未开始/部分 | 见对应章节 |
@@ -410,7 +410,7 @@ lsof -nP -iTCP:11096
 - [x] **块式/多行 `reality-opts`**：支持块式嵌套 map，字段进入 `maps["reality-opts"]`，不泄漏到顶层；自检新增块式用例并通过。
 - [x] **重复代理名**：`MergedProvider.swift:89/349/383`、`RuleEngine.swift:519` 改用逐项赋值，禁止 `Dictionary(uniqueKeysWithValues:)` 直接吃用户数据；同时在 `ProfileStore.validate` 里**显式拒绝**重复名（或引入稳定内部 ID + 显示名分离）。不要“逐项赋值后静默覆盖”，否则规则引用哪个节点不可预测。
 - [x] **MMDB**：`MMDB.swift` 打开时校验 magic/长度；所有 `bytes[...]` 前做边界检查；真实 GeoLite2 查询 8.8.8.8=US，截断/随机输入不崩溃。
-- [ ] **启动 `getaddrinfo`**：`MergedProvider.swift:144` / `EndpointResolver.swift` 的解析移到后台队列并加超时；启动路径只使用已解析缓存或 IP 字面量；超时只记日志，不阻塞 `setTunnelNetworkSettings`。
+- [x] **启动 `getaddrinfo`**：解析移到后台队列，整批 1.5s 硬上限，超时只记日志；成功后写入进程缓存，后续热更新不再碰 DNS。首轮启动仍可能等最多 1.5s。
 - [ ] **验收**：
   - [ ] `scripts/run-profile-yaml-selftest.sh` 增加 CRLF、块式 reality、重复名用例并全过。
   - [ ] 截断的 mmdb 不会让扩展启动失败。

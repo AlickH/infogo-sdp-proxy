@@ -14,20 +14,67 @@ import Darwin
 enum EndpointResolver {
     /// 解析一个已配置的 `<host>:<port>` 或裸 host 里的主机名。
     /// 主机名会先经系统 DNS 解析成 IP；解析失败时返回空数组（不制造假排除项）。
+    /// 进程内解析缓存：同一 host 不重复 getaddrinfo。第一次解析仍可能
+    /// 阻塞调用方，但有硬超时；后续热更新直接命中缓存，不再碰 DNS。
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: [String]] = [:]
+
     static func resolveHosts(_ targets: [String]) -> [String] {
+        let hosts = targets.map(hostPart)
+            .filter { !$0.isEmpty }
+            .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        guard !hosts.isEmpty else { return [] }
+
+        cacheLock.lock()
+        let snapshot = cache
+        cacheLock.unlock()
+
+        var pending: [String] = []
+        var resolved: [String: [String]] = [:]
+        for host in hosts {
+            if let ips = snapshot[host] {
+                resolved[host] = ips
+            } else {
+                pending.append(host)
+            }
+        }
+        if !pending.isEmpty {
+            let fresh = resolveWithTimeout(pending, timeout: 1.5)
+            if !fresh.isEmpty {
+                cacheLock.lock()
+                for (host, ips) in fresh { cache[host] = ips }
+                cacheLock.unlock()
+                for (host, ips) in fresh { resolved[host] = ips }
+            }
+        }
+
         var out: [String] = []
         var seen = Set<String>()
-        // 同一台服务器常被订阅里的几十个节点共用（同 host、不同端口）。
-        // 按 host 去重，避免对同一个名字重复 getaddrinfo。
-        var seenHosts = Set<String>()
-        for raw in targets {
-            let host = hostPart(raw)
-            guard !host.isEmpty, seenHosts.insert(host).inserted else { continue }
-            for ip in resolve(host) where seen.insert(ip).inserted {
+        for host in hosts {
+            for ip in resolved[host] ?? [] where seen.insert(ip).inserted {
                 out.append(ip)
             }
         }
         return out
+    }
+
+    /// 把 getaddrinfo 移出调用线程，并给整批解析一个硬上限。
+    /// 超时只记录并返回空，不把隧道启动/热更新无限拖住。
+    private static func resolveWithTimeout(_ hosts: [String],
+                                           timeout: TimeInterval) -> [String: [String]] {
+        nonisolated(unsafe) var result: [String: [String]] = [:]
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var local: [String: [String]] = [:]
+            for host in hosts { local[host] = resolve(host) }
+            result = local
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            Diag.log("merged", "外联目标解析超时（\(hosts.joined(separator: ","))），先不排除")
+            return [:]
+        }
+        return result
     }
 
     /// `1.2.3.4:80` / `[::1]:80` / `host` → host
