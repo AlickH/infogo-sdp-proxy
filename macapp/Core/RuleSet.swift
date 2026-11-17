@@ -141,11 +141,16 @@ enum RuleSetLoader {
     /// - Surge `.list`：纯文本，每行 `TYPE,VALUE`
     /// - Clash YAML：`payload:` 下的列表项
     static func parse(_ text: String, behavior: String = "classical") -> [String] {
+        // 规则集同样不可信；限制大小和行数，防止无限输入。
+        guard text.utf8.count <= 8 * 1024 * 1024 else { return [] }
         var out: [String] = []
+        var lineCount = 0
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         for raw in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            lineCount += 1
+            if lineCount > 200_000 { break }
             var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // YAML 列表项

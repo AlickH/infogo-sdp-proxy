@@ -11,6 +11,8 @@ enum ProfileYAML {
     // MARK: - 读
 
     static func parse(_ text: String) -> Profile {
+        // 订阅是不可信输入：限制总大小，避免一份超大 YAML 拖垮主线程/NE。
+        guard text.utf8.count <= 16 * 1024 * 1024 else { return Profile() }
         var profile = Profile()
         var section = ""            // proxies / proxy-groups / rules
         var current: [String: Any] = [:]   // 当前正在收集的映射项
@@ -388,7 +390,8 @@ enum ProfileYAML {
     /// 结果 REALITY 节点用**空 shortId** 握手，服务端认证不过就转发到伪装
     /// 站点、回真实证书，表现为「REALITY 认证失败：收到真实证书」。配置里
     /// 带 shortId 的节点（订阅里很常见）全都会这样失败。
-    static func parseFlowMap(_ s: String) -> [String: Any] {
+    static func parseFlowMap(_ s: String, depth: Int = 0) -> [String: Any] {
+        guard depth < 8, s.utf8.count <= 1024 * 1024 else { return [:] }
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("{") { body.removeFirst() }
         if body.hasSuffix("}") { body.removeLast() }
@@ -401,7 +404,7 @@ enum ProfileYAML {
             guard !k.isEmpty else { continue }
             if v.hasPrefix("{") {
                 // 嵌套 map：reality-opts / ws-opts / grpc-opts 长这样
-                out[k] = parseFlowMap(v)
+                out[k] = parseFlowMap(v, depth: depth + 1)
             } else if v.hasPrefix("[") {
                 // 行内列表：`alpn: [h2, http/1.1]`
                 //
@@ -421,6 +424,7 @@ enum ProfileYAML {
     /// 与行内 map 一样按引号外的顶层逗号切分；列表项本身也可能是 map
     /// （`peers: [{...}, {...}]`），由调用方先判断形态再选这里或 `parseFlowMapList`。
     static func parseFlowList(_ s: String) -> [String] {
+        guard s.utf8.count <= 1024 * 1024 else { return [] }
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("[") { body.removeFirst() }
         if body.hasSuffix("]") { body.removeLast() }

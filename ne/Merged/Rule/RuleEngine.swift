@@ -94,6 +94,7 @@ struct PortCondition: Equatable {
 /// 规则不生效并记日志，也不要静默按别的规则走。
 enum WildcardPattern {
     static func compile(_ pattern: String) -> NSRegularExpression? {
+        guard pattern.count <= 512 else { return nil }
         var out = "^"
         var inClass = false
         for ch in pattern.lowercased() {
