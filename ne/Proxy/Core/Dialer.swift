@@ -270,6 +270,7 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
         self.username = config["username"] ?? ""
         self.password = config["password"] ?? ""
         self.forward = config.bool("forward")
+        Diag.log("gost", "init \(name) server=\(self.server) port=\(self.port) rawPort=\(config["port"] ?? "nil")")
     }
 
     func connect(host: String, port: UInt16,

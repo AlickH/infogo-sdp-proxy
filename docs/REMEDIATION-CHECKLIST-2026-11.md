@@ -1231,3 +1231,23 @@ DoT 上游通过健康探测；随后已清空该设置，恢复默认上游。
 ```
 
 端口被传成了 80，不是 18443；随后握手“完成”但 HTTP 代理请求超时。说明 `gost-relay` 的 `server/port` 字段没有正确传到 `GostRelayDialer`，需要检查 `StreamProxyEngine` 到 `DialerRegistry` 的字段转换。
+
+### 26.1 gost-relay 端口结论修正
+
+进一步日志显示：
+
+```text
+[gost] init GRelay server=192.168.77.253 port=18443 rawPort=18443
+[gost] GRelay 拨 relay 192.168.77.253:80
+```
+
+第二行的 `:80` 是**最终目标端口**（example.com:80），不是 relay 端口；之前误判成端口映射 bug。
+
+实际状态：
+
+- relay TCP 连接 18443 成功
+- gost relay 握手完成
+- 本地代理已发出 `[HTTP] GET example.com/`
+- 之后数据转发超时
+
+所以 `GostRelayDialer` 的握手帧是对的，问题在握手后的双向 relay（`ProxyStream` 回程/读写生命周期）。
