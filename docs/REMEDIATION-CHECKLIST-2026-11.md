@@ -1251,3 +1251,22 @@ DoT 上游通过健康探测；随后已清空该设置，恢复默认上游。
 - 之后数据转发超时
 
 所以 `GostRelayDialer` 的握手帧是对的，问题在握手后的双向 relay（`ProxyStream` 回程/读写生命周期）。
+
+### 26.2 gost-relay 数据 relay 定位
+
+用 Python 客户端直接连本地 gost relay（18443），实现同一套帧：
+
+```text
+resp 01000000
+data 889 b'HTTP/1.1 200 OK...'
+```
+
+说明测试 relay 服务端和帧格式都正确。
+
+同一服务端下 Swift `GostRelayDialer`：
+
+- relay TCP + 握手成功
+- 本地代理日志出现 `[HTTP] GET example.com/`
+- 但收不到任何响应
+
+问题缩小到 Swift 侧握手后的 `ProxyStream` 双向 relay（不是帧格式/端口/服务端）。
