@@ -136,12 +136,12 @@ lsof -nP -iTCP:11096
 
 ### P0-1 `applyConfiguration` 无指纹守卫：每次开 App 重置整条 utun
 
-- [ ] **现象**：打开 App 时正在传输的连接卡顿/断开；`sdpne.log` 在几秒内多次出现 `检测到 config.json 变更，热应用` 和 `网络设置已更新`。
+- [x] **现象**：打开 App 时正在传输的连接卡顿/断开；`sdpne.log` 在几秒内多次出现 `检测到 config.json 变更，热应用` 和 `网络设置已更新`。
 - [ ] **根因**：
-  - [ ] `SDPApp.swift:257` 每次启动无条件 `MergedTunnel.shared.syncSharedConfig()`。
-  - [ ] `MergedTunnel.swift:159` 无条件重写 `ne-config.json`。
-  - [ ] `MergedProvider.swift:871` 的 `consumeConfigIfChanged` 首轮 `lastConfigStamp == nil`，即使内容不变也会应用一次。
-  - [ ] `MergedProvider.swift:424` 的 `applyConfiguration` 直接 `setTunnelNetworkSettings`，没有 `reapplySettings` 里的指纹比较。
+  - [x] `SDPApp.swift` 每次启动无条件 `MergedTunnel.shared.syncSharedConfig()`。
+  - [x] `MergedTunnel.swift` 原无条件重写 `ne-config.json`。
+  - [x] `MergedProvider.consumeConfigIfChanged` 首轮 `lastConfigStamp == nil`，即使内容不变也会应用一次。
+  - [x] `MergedProvider.applyConfiguration` 原直接 `setTunnelNetworkSettings`，没有 `reapplySettings` 里的指纹比较。
 - [ ] **改法**：
   - [x] 在 `SharedStore` 增加 `writeConfigIfChanged(_:) -> Bool`：用 `JSONSerialization.data(withJSONObject:options:[.sortedKeys])` 序列化，与现有文件逐字节比较，内容相同不写、不改 mtime。
   - [x] `MergedTunnel.syncSharedConfig()` 改用 `writeConfigIfChanged`；返回值只用于日志，不改变调用方语义。
@@ -175,8 +175,8 @@ lsof -nP -iTCP:11096
 
 ### P0-2 `setWanted(false)` 不关 OnDemand：VPN 关不掉
 
-- [ ] **现象**：点“断开 VPN”后状态马上从 5 跳回 2；用户看到“关不掉”，系统代理也随隧道继续。
-- [ ] **根因**：`MergedVPN.swift:141` 的 `setWanted(false)` 只 `stopVPNTunnel()`；`MergedVPN.swift:455` 的 OnDemand 规则仍是 `Connect + any`。
+- [x] **现象**：点“断开 VPN”后状态马上从 5 跳回 2；用户看到“关不掉”，系统代理也随隧道继续。
+- [x] **根因**：`MergedVPN.setWanted(false)` 只 `stopVPNTunnel()`；OnDemand 规则仍是 `Connect + any`。
 - [ ] **改法（建议的确定语义）**：
   - [x] 默认值改为 `onDemand = false`（首次安装不自动开启；现有用户已有 UserDefaults 的保留原值）。
   - [x] `setWanted(false)`：先 `loadManager`，只把 `isOnDemandEnabled = false`，**保留用户配置的 `onDemandRules`**，保存成功后再 `stopVPNTunnel()`。不要清空规则：手动断开只应暂停自动连接，不应删除用户设置。
@@ -192,11 +192,11 @@ lsof -nP -iTCP:11096
 
 ### P0-3 本地代理：`CONNECT :` 越界崩溃 + 通配监听
 
-- [ ] **现象**：扩展偶发 `died unexpectedly`；`lsof` 显示 `*:11096`；任何本机进程或 LAN 主机能访问这个代理。
+- [x] **现象**：扩展偶发 `died unexpectedly`；`lsof` 显示 `*:11096`；任何本机进程或 LAN 主机能访问这个代理。
 - [ ] **根因**：
-  - [ ] `LocalProxyServer.swift:119` 的 `target.split(separator: ":")` 对 `":"` 返回空数组，`hp[0]` 越界 trap。
-  - [ ] `LocalProxyServer.swift:63` 创建 `NWListener` 未设 `requiredLocalEndpoint`，默认通配。
-  - [ ] `MergedProvider.swift:186` 无条件 `LocalProxyServer.shared.start()`，与 `proxyTakeover` 无关。
+  - [x] `LocalProxyServer` 的 `target.split(separator: ":")` 对 `":"` 返回空数组，`hp[0]` 越界 trap。
+  - [x] `LocalProxyServer` 创建 `NWListener` 未设 `requiredLocalEndpoint`，默认通配。
+  - [x] `MergedProvider` 原无条件 `LocalProxyServer.shared.start()`，与 `proxyTakeover` 无关。
 - [ ] **改法（严格 CONNECT 语法）**：
   - [x] 新增 `parseAuthority(_:) -> (host: String, port: UInt16)?`，按 RFC 9110：
     - `example.com:443` → 接受；
@@ -221,11 +221,11 @@ lsof -nP -iTCP:11096
 
 ### P0-4 SIGPIPE 让 EPIPE 变成进程自杀
 
-- [ ] **现象**：REALITY/裸 fd 对端断开时扩展可能消失；`neagent` 报 `died unexpectedly`。**注意**：当前日志没有抓到 `收到信号 13`，“无 crash report ⇒ SIGPIPE”不能作为结论；这里把它当作**代码级高危路径**处理，退出原因仍要单独取证。
+- [x] **现象**：REALITY/裸 fd 对端断开时扩展可能消失；`neagent` 报 `died unexpectedly`。当前日志没有抓到 `收到信号 13`，按代码级高危路径处理。
 - [ ] **根因（代码风险，不是已证实的现场根因）**：
-  - [ ] `MergedProvider.swift:46` 对 `SIGPIPE` 安装 handler，记录后 `SIG_DFL + raise`；任何 EPIPE 都会终止进程。
-  - [ ] `RealityTLS.mm:802` 的 socket 没有 `SO_NOSIGPIPE`；`RealityTLS.mm:1489` 用 `send()`。
-  - [ ] handler 里调用 `Diag.log`（锁、日期格式化、文件 IO、os_log）不是 async-signal-safe，可能死锁；`atexit` 也无法覆盖异常终止。
+  - [x] `MergedProvider` 原对 `SIGPIPE` 安装 handler，记录后 `SIG_DFL + raise`；任何 EPIPE 都会终止进程。
+  - [x] `RealityTLS.mm` 原 socket 没有 `SO_NOSIGPIPE`；用 `send()`。
+  - [x] handler 里调用 `Diag.log` 不是 async-signal-safe，可能死锁。
 - [ ] **改法**：
   - [x] 从诊断信号列表中移除 `SIGPIPE`；启动时 `signal(SIGPIPE, SIG_IGN)`。
   - [x] 所有裸 fd 创建处设置 `SO_NOSIGPIPE`（REALITY 至少 `RealityTLS.mm:802`；再全仓 grep `send(fd`/`write(fd` 检查 SSR/TUIC/其他原生拨号器）。
@@ -1839,3 +1839,14 @@ build/DerivedData/Build/Products/Release/Flame.app
 `neagent` 近 2 小时没有 `remove all extension instances: caller = pkd`；有一次 `died unexpectedly` 对应手动 stop/DoT 测试，不是多副本触发。
 
 P0-0 的“诊断步骤”和“日常只从 Applications 启动”已勾选；`deploy.sh` 拆模式仍未做。
+
+---
+
+## 44. P0-1/2/3/4 现状复核（2026-11-18）
+
+- P0-1：`writeConfigIfChanged`、首轮 mtime 基线、`settingsFingerprint` 早返回已实现；串行入口与指纹分层仍未做。
+- P0-2：默认 OnDemand=false、手动断开保留 rules、`setWanted` 串行化已实现；A/B 实测见清单。
+- P0-3：严格 CONNECT authority、双回环监听、头超时/上限、来源校验已实现；`proxyTakeover=false` 时收敛监听仍待 P0-6 验证。
+- P0-4：SIGPIPE 忽略、`SO_NOSIGPIPE`、handler 不含 Diag 已实现；RST 实机验收仍未做。
+
+这些条目的“现象/根因/已实现改法”已勾选，未完成的验收项保留。
