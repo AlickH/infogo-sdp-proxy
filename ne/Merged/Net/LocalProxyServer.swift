@@ -161,7 +161,20 @@ final class LocalProxyServer: @unchecked Sendable {
                 // 头部已读完，后面的 relay 可能持续几分钟；不能让它被
                 // 10 秒的“头部读取超时”误杀。
                 timeout.cancel()
-                guard let text = String(data: head, encoding: .utf8) else {
+                // readHTTPHeaders 可能把紧跟头部的请求体也读进来（POST
+                // 常见：headers + body 在同一个 TCP 段）。必须先把它
+                // 原样转给上游，否则上游只收到头、body 永久丢失。
+                let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+                let headerData: Data
+                let earlyBody: Data
+                if let range = head.range(of: separator) {
+                    headerData = head[..<range.upperBound]
+                    earlyBody = head[range.upperBound...]
+                } else {
+                    headerData = head
+                    earlyBody = Data()
+                }
+                guard let text = String(data: headerData, encoding: .utf8) else {
                     conn.cancel(); return
                 }
                 let lines = text.components(separatedBy: "\r\n")
@@ -189,6 +202,9 @@ final class LocalProxyServer: @unchecked Sendable {
                         conn.cancel(); return
                     }
                     try await upstream.send(Data(head.utf8))
+                    if !earlyBody.isEmpty {
+                        try await upstream.send(earlyBody)
+                    }
                     Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
                     await relay(client, upstream)
                     return
@@ -204,6 +220,9 @@ final class LocalProxyServer: @unchecked Sendable {
 
                 let upstream = try await openUpstream(host: host, port: port, userAgent: ua)
                 try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                if !earlyBody.isEmpty {
+                    try await upstream.send(earlyBody)
+                }
                 await relay(client, upstream)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
