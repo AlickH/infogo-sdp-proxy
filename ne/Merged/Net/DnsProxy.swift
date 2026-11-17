@@ -244,6 +244,10 @@ final class DnsProxy {
     /// 连续上游失败计数
     private var consecutiveFailures = 0
     private let failureLock = NSLock()
+    /// 单上游冷却：失败后 30 秒内不再使用；到期后半开重试。
+    /// 不再用“连续 N 次失败关闭整个 DNS 接管”的全局策略。
+    private var upstreamCooldown: [String: (failures: Int, until: Date)] = [:]
+    private let cooldownLock = NSLock()
 
     /// 熔断回调：由 PacketDispatcher 注入，用于把 DNS 退回系统设置。
     /// 触发后本对象应被视为不可用，调用方负责重建。
@@ -455,16 +459,45 @@ final class DnsProxy {
     ///
     /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
     /// 用过的令牌保证只回调一次。
+    private static let upstreamCooldownSeconds: TimeInterval = 30
+
+    private func upstreamAllowed(_ server: String) -> Bool {
+        cooldownLock.lock(); defer { cooldownLock.unlock() }
+        guard let entry = upstreamCooldown[server] else { return true }
+        return Date() >= entry.until
+    }
+
+    private func noteUpstream(_ server: String, success: Bool, domain: String) {
+        cooldownLock.lock()
+        if success {
+            upstreamCooldown.removeValue(forKey: server)
+            cooldownLock.unlock()
+        } else {
+            let failures = (upstreamCooldown[server]?.failures ?? 0) + 1
+            let until = Date().addingTimeInterval(Self.upstreamCooldownSeconds)
+            upstreamCooldown[server] = (failures, until)
+            cooldownLock.unlock()
+            Diag.log("dns", "上游 \(server) 失败 \(failures) 次，冷却 \(Int(Self.upstreamCooldownSeconds))s（域名 \(domain)）")
+        }
+    }
+
     private func queryUpstream(_ query: Data, domain: String,
                                rejectFakeAnswers: Bool,
                                completion: @escaping (Data?) -> Void) {
-        let targets = activeUpstreams()
+        let all = activeUpstreams()
+        let cooled = all.filter { upstreamAllowed($0) }
+        // 全部在冷却中时仍允许半开尝试，避免一次网络抖动后长时间无解析。
+        let targets = cooled.isEmpty ? all : cooled
         guard !targets.isEmpty else { completion(nil); return }
 
         let once = Once()
         for server in targets {
             DispatchQueue.global(qos: .userInitiated).async {
-                guard let data = Self.ask(server: server, query: query) else { return }
+                guard let data = Self.ask(server: server, query: query) else {
+                    self.noteUpstream(server, success: false, domain: domain)
+                    return
+                }
+                self.noteUpstream(server, success: true, domain: domain)
                 if rejectFakeAnswers, Self.containsFakeAddress(data) {
                     Diag.log("dns", "上游 \(server) 对 \(domain) 返回假 IP 段地址，丢弃")
                     return
