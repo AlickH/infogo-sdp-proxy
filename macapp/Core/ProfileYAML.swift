@@ -46,10 +46,16 @@ enum ProfileYAML {
             }
         }
 
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+        // Swift 把 CRLF 视为一个 Character，`split(separator: "\n")` 不会
+        // 在 CRLF 处切分；订阅文本来自 Windows/HTTP 时整份配置会变成一行。
+        // 先归一化换行，再逐行解析。
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for raw in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(raw)
             // 去掉整行注释与行尾空白（不处理引号内的 #，配置里极少见）
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
 
             let indent = line.prefix { $0 == " " }.count

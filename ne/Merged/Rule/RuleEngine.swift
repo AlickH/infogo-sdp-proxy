@@ -516,7 +516,8 @@ final class RuleEngine {
                       defaultOutbound: Outbound?) -> RuleEngine? {
         let raw = (cfg["rules"] as? [[String: Any]]) ?? []
 
-        let byName = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
+        var byName: [String: TunnelEngine] = [:]
+        for engine in engines { byName[engine.name] = engine }
         var rules: [RoutingRule] = []
         var finals: [RoutingRule] = []
 

@@ -142,8 +142,11 @@ enum RuleSetLoader {
     /// - Clash YAML：`payload:` 下的列表项
     static func parse(_ text: String, behavior: String = "classical") -> [String] {
         var out: [String] = []
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            var line = raw.trimmingCharacters(in: .whitespaces)
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        for raw in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
 
             // YAML 列表项
             if line.hasPrefix("- ") { line = String(line.dropFirst(2)) }

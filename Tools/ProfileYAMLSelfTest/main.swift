@@ -117,6 +117,17 @@ if let l = node(alpn, "L") {
     out("FAIL 解析不出节点 L"); failures += 1
 }
 
+// MARK: - CRLF：订阅文本用 Windows 换行时不能把 \r 留在字段值里
+let crlf = reality.replacingOccurrences(of: "\n", with: "\r\n")
+let crlfProxies = ProfileYAML.parse(crlf).proxies
+check("CRLF 节点数一致", crlfProxies.count == 2, "\(crlfProxies.count)")
+if let a = crlfProxies.first(where: { $0.name == "A" }) {
+    check("CRLF reality short-id 干净", a.maps["reality-opts"]?["short-id"] == "67af2e70",
+          "\(a.maps["reality-opts"] ?? [:])")
+} else {
+    out("FAIL CRLF 解析不出节点 A"); failures += 1
+}
+
 // MARK: - 结果
 
 if failures > 0 {

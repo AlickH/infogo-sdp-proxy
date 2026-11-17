@@ -83,7 +83,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("proxy", mismatch)
         }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
-        lastEngineConfigs = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.config) })
+        lastEngineConfigs = [:]
+        for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
         Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
@@ -97,7 +98,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             return
         }
         engines = engineList
-        engineKinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
+        engineKinds = [:]
+        for spec in nodeSpecs { engineKinds[spec.id] = spec.kind }
         if let streamEngine { engineKinds[streamEngine.name] = "stream" }
 
         // 先把三份配置摊平，再让每个引擎「只算路由、不起数据面」。
@@ -371,7 +373,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 流式上游的配置也可能变了（SDP 登录后 token/rules 更新、订阅增删）。
         // 先同步上游集合，引擎实例本身必须保留——它承载着正在传的流量。
         let stream = registerStreamProxies(profile: profile, cfg: cfg)
-        let current = Dictionary(uniqueKeysWithValues: engines.map { ($0.name, $0) })
+        var current: [String: TunnelEngine] = [:]
+        for engine in engines { current[engine.name] = engine }
 
         // 只新建「新增的」引擎；已有的继续用，不打断它们的会话
         var next: [TunnelEngine] = []
@@ -421,10 +424,12 @@ final class MergedProvider: NEPacketTunnelProvider {
             completion("error:no-engine")
             return
         }
-        var kinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
+        var kinds: [String: String] = [:]
+        for spec in nodeSpecs { kinds[spec.id] = spec.kind }
         if let stream { kinds[stream.name] = "stream" }
         engineKinds = kinds
-        lastEngineConfigs = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.config) })
+        lastEngineConfigs = [:]
+        for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
@@ -678,8 +683,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 而查找用的是 g.name.lowercased()。不归一化就永远查不到，
         // 用户「强制」了也会被当成没选。
         let rawSelections = (cfg["selections"] as? [String: String]) ?? [:]
-        let selections = Dictionary(uniqueKeysWithValues:
-            rawSelections.map { ($0.key.lowercased(), $0.value) })
+        var selections: [String: String] = [:]
+        for (key, value) in rawSelections { selections[key.lowercased()] = value }
 
         let resolve = Self.makeResolver(profile: profile, engines: engines,
                                         selections: selections, stream: stream)

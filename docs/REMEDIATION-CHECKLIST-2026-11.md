@@ -91,7 +91,8 @@ lsof -nP -iTCP:11096
 | P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
-| P1-8/9/10/11/12 | 未开始/部分 | 见对应章节 |
+| P1-9 | **部分完成** | CRLF 归一化已实测；重复节点名不再 fatal；MMDB/块式 reality/启动解析未做 |
+| P1-8/10/11/12 | 未开始/部分 | 见对应章节 |
 
 ---
 
@@ -403,9 +404,9 @@ lsof -nP -iTCP:11096
 
 ### P1-9 配置解析与启动健壮性
 
-- [ ] **CRLF**：`ProfileYAML.swift:52` 等 trim 改为 `.whitespacesAndNewlines`；`RuleSet` 同改；用同一份 provider 文本分别以 LF/CRLF 解析，节点数必须一致。
+- [x] **CRLF**：`ProfileYAML.swift:52` 等 trim 改为 `.whitespacesAndNewlines`；`RuleSet` 同改；用同一份 provider 文本分别以 LF/CRLF 解析，节点数必须一致。
 - [ ] **块式/多行 `reality-opts`**：支持块式嵌套 map，或至少识别并报错，不能静默变成扁平字段；单行 inline 已有 `4c12adb` 覆盖，补测试。
-- [ ] **重复代理名**：`MergedProvider.swift:89/349/383`、`RuleEngine.swift:519` 改用逐项赋值，禁止 `Dictionary(uniqueKeysWithValues:)` 直接吃用户数据；同时在 `ProfileStore.validate` 里**显式拒绝**重复名（或引入稳定内部 ID + 显示名分离）。不要“逐项赋值后静默覆盖”，否则规则引用哪个节点不可预测。
+- [x] **重复代理名**：`MergedProvider.swift:89/349/383`、`RuleEngine.swift:519` 改用逐项赋值，禁止 `Dictionary(uniqueKeysWithValues:)` 直接吃用户数据；同时在 `ProfileStore.validate` 里**显式拒绝**重复名（或引入稳定内部 ID + 显示名分离）。不要“逐项赋值后静默覆盖”，否则规则引用哪个节点不可预测。
 - [ ] **MMDB**：`MMDB.swift` 打开时校验 magic/长度；所有 `bytes[...]` 前做边界检查；损坏文件要显示为可见的功能降级（UI/状态里能看到 GeoIP 不可用），不能只在日志里一闪而过。
 - [ ] **启动 `getaddrinfo`**：`MergedProvider.swift:144` / `EndpointResolver.swift` 的解析移到后台队列并加超时；启动路径只使用已解析缓存或 IP 字面量；超时只记日志，不阻塞 `setTunnelNetworkSettings`。
 - [ ] **验收**：
