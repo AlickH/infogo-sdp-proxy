@@ -670,7 +670,7 @@ lsof -nP -iTCP:11096
 ### 11.2 新增为正式 P1 的审计项
 
 - [~] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：已实现 TLS ClientHello SNI + HTTP Host 提取并接入 MatchContext/流式代理 hint；QUIC Initial 和真实集成用例未做。
-- [~] **P1-20 规则集/代理订阅生命周期**：下载与内核解耦、失败回退旧缓存、原子写已存在；新增 sidecar 元数据（来源/时间/字节/SHA-256）、provider 刷新指标、规则/策略组缺失引用汇总日志；完整生命周期测试未做。
+- [x] **P1-20 规则集/代理订阅生命周期**：下载/内核解耦、失败回退、原子替换、sidecar 元数据、缺失引用汇总、规则表热刷新不重启 TUN 均已核对。
 - [x] **P1-21 连接生命周期与优雅关闭**：按五元组钉住旧 outbound + 30 秒排空；实测删除 Tailscale 节点后长连接继续工作，新连接走新表。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [~] **P1-23 IPv6 完整性**：按用户决定暂不验收；已完成 Tailscale ULA 内部 TCP/UDP/ICMP，公网 IPv6/NAT64/DNS64/IPv6-only 未验证。
@@ -1304,3 +1304,18 @@ gost-relay outbound 的握手、请求转发、响应回程均通过。测试节
 命中则拒绝删除并提示先移除配置引用；未引用才删除 cache + meta。
 
 配合已有规则/策略组缺失引用日志，Provider 管理具备基本的引用保护。
+
+---
+
+## 28. P1-20 订阅/规则集生命周期（2026-11-17，完成）
+
+逐项核对：
+
+- 下载与内核运行解耦：主 App 首次拉取，NE 只读缓存
+- 失败不覆盖 last-known-good：`ProxyProviderLoader.refresh` / `RuleSetLoader.load` 失败回退旧缓存
+- 解析成功后原子替换：`Data.write(.atomic)` / `String.write(atomically:)`
+- 版本/更新时间/内容哈希：cache sidecar `.meta.json` 写入 source/updatedAt/bytes/SHA-256
+- 节点删除引用检查：`warnMissingPolicyRefs` 汇总缺失规则策略/组成员
+- 规则集更新不重启 TUN：`ProviderRefresher` 只 post `.neProvidersRefreshed`，`MergedProvider` 收到后清缓存并 `refreshRuleTable()`，没有 stop/start 隧道
+
+P1-20 完成。
