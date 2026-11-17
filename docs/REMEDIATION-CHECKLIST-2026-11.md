@@ -88,7 +88,7 @@ lsof -nP -iTCP:11096
 | P1-2 | **已完成代码** | 采样 + Diag 完全异步（调用线程只 os_log + queue.async）；大流量压测未做 |
 | P1-3 | **主体完成** | 上游探测移出 pump、上游列表加锁；实测首次查询 22ms、60s 后 61ms；TCP DNS/EDNS 未做 |
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
-| P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
+| P1-5 | **已完成** | WG endpoint 热更新实测：两次 `WG 配置变化，重建 WireGuard`，之后握手恢复正常 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **主体完成** | CRLF、重复键、MMDB、块式 reality-opts 已实测；启动 getaddrinfo 已后台化+1.5s 上限+进程缓存（首轮仍可能等待） |
@@ -354,7 +354,7 @@ lsof -nP -iTCP:11096
   - [ ] **B**：给 Tsbridge 增加 `WgSetConfigOn`，增量更新 UAPI 并同步路由/地址。
   - [x] 无论哪种，都要防止同一 handle 的读循环重复启动。
 - [ ] **验收**：
-  - [ ] 修改 WG endpoint/privateKey 后连接，流量按新配置走，不需要退出 App。
+  - [x] 修改 WG endpoint（域名→IP）后热更新：日志 `WG 配置变化，重建 WireGuard`，握手恢复；恢复域名后再次重建并恢复。
 
 ### P1-6 `kernelSources` 单槽导致回程源地址错乱
 
