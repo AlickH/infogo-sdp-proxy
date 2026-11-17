@@ -791,3 +791,26 @@ lsof -nP -iTCP:11096
   - 无 RST，无需重启隧道
 - 测试后已删除远端 `wgtest`、iptables 规则、临时 HTTP server 和 profile 测试节点。
 - 第一台 VPS 的内嵌 wgtest 端点路径仍未打通；第二台 VPS 的公网 UDP 端口可达，验证成功。
+
+---
+
+## 15. IPv6 内部连通性（2026-11-17，暂不验收）
+
+- 本机 Mac：只有 `::1`，物理网卡无全局 IPv6；utun 也没有 IPv6 地址。
+- 本机 Tailscale：本机地址 `100.97.183.127/32`，`routes=100.64.0.0/10`，没有 `fd7a::/48` IPv6 路由；`ping6 fd7a:...` 返回 `No route to host`。
+- VPS1 `101.132.140.150`：`tailscale0` 有 `fd7a:115c:a1e0::8e35:4e0d/128`，无公网 IPv6。
+- VPS2 `54.172.152.193`：无全局 IPv6。
+- 10.0.0.2 fnOS：`tailscale0` 有 `fd7a:115c:a1e0::6535:a95b/128`，无公网 IPv6。
+
+内部 Tailscale ULA 连通性实测：
+
+```text
+VPS1 -> 10.0.0.2 (fd7a:115c:a1e0::6535:a95b)
+2 packets transmitted, 2 received, 0% packet loss
+```
+
+结论：
+
+- Tailscale 内部 ULA IPv6 路径可用。
+- 本机 App 的 utun 没有 IPv6 地址/路线，不能用它做 App 内 IPv6 验收。
+- P1-13/P1-23 仍不勾选；需要公网 IPv6/NAT64/DNS64 环境，或后续专门为 App 增加 Tailscale ULA 路由/地址支持后再做内部集成。
