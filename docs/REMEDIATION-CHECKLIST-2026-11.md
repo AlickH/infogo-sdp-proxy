@@ -1353,3 +1353,24 @@ dns.healthy:   ["https://dns.alidns.com/dns-query","223.5.5.5"]
 原因：TUN 只在有引擎路由时接管该 IP；公网直连 IP 默认走 en0，不经过 TUN。即使强行加路由，TCP SYN 到达时还没有 payload，规则只能按 IP 分流；等 ClientHello/Host 到达时连接已经按旧路由发出/失败。
 
 P1-19 的代码（SNI/Host 解析）本身存在，但要让「直连 IP + 域名规则」真正生效，需要 **延迟 SYN / 先建流再嗅探** 的连接生命周期改造；当前实现不足以勾选 P1-19。
+
+---
+
+## 31. 最近请求显示 fake IP 的修复（2026-11-17）
+
+现象：最近请求里 `host/remoteAddress` 是 `198.18.x.x`。
+
+根因：P1-21 的连接钉住分支在命中 `pinnedOutbound` 时直接跳过了假 IP 反查，
+导致后续包既不还原真实目的地址，也不设置域名；流式引擎收到假 IP，
+请求记录显示假地址。
+
+修复：假 IP 反查移到 pinned 判断之前，所有包都参与还原；pinned 只决定出站。
+
+验证：
+
+```text
+gateway.fe2.apple-dns.net 17.248.216.20 🇹🇭 泰国 家宽
+api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
+```
+
+最近请求恢复为域名/真实 IP。

@@ -1138,12 +1138,14 @@ final class PacketDispatcher {
                 var matchedRuleSource: String?
                 var hit: (domain: String, realIPs: [String])?
                 var domain: String?
+                // 假 IP 反查必须在 pinned 分支之外做：连接钉住的是出站，
+                // 但每个包仍然需要把假 IP 还原成真实 IP，否则流式引擎会
+                // 收到 198.18.x.x，请求记录也显示假地址。
+                hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
+                domain = hit?.domain
                 if let connKey, let pinned = self.pinnedOutbound(connKey) {
                     outbound = pinned
                 } else {
-                    // 目的地址是假 IP 时反查域名。这是域名规则唯一的信息来源：
-                    // 包里没有域名，只有 DNS 阶段建立的「域名 ↔ 假 IP」映射。
-                    hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
                     let sniff = self.protocolHint(packet: packet, dst: dst)
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
                     // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
