@@ -747,6 +747,8 @@ struct Profile: Equatable {
         var testURL: String = ""
         var interval: Int = 300
         var timeout: Int = 5
+        /// Surge 式组级 underlying-proxy：组内每个成员都通过这个前置代理。
+        var underlyingProxy: String = ""
         var id: String { name }
 
         /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，

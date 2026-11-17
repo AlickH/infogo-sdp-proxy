@@ -1205,11 +1205,23 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 组被解析成了这个引擎本身，组逻辑全被绕过。
         let engine = streamEngine ?? StreamProxyEngine(name: "__stream__")
         streamEngine = engine
+        // 组级 underlying-proxy：组内所有流式成员都通过同一个前置代理。
+        // 节点自己的 underlying-proxy 优先。
+        var groupUnderlying: [String: String] = [:]
+        for g in profile.proxyGroups where !g.underlyingProxy.isEmpty {
+            for member in g.proxies where groupUnderlying[member] == nil {
+                groupUnderlying[member] = g.underlyingProxy
+            }
+        }
         var upstreams: [StreamProxyEngine.Upstream] = []
         var routes: [String] = []
         var excludeRoutes: [String] = []
         for proxy in streamNodes {
             var fields = proxy.fields
+            if fields["underlying-proxy"]?.isEmpty != false,
+               let groupUnderlying = groupUnderlying[proxy.name] {
+                fields["underlying-proxy"] = groupUnderlying
+            }
             let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) ?? [:]
             for (k, v) in runtime { fields[k] = String(describing: v) }
             upstreams.append(.init(policy: proxy.name, type: proxy.type,

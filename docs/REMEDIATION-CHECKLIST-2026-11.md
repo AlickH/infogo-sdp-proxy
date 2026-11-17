@@ -1566,3 +1566,34 @@ LANDING connect example.com:80
 - 策略组级 `underlying-proxy`（对组内所有成员生效）
 - SS/Trojan/VMess/VLESS 等非 CONNECT 协议的 connect-over
 - 链路深于两跳时的完整回程验证
+
+### 39.1 组级 underlying-proxy（2026-11-18）
+
+`Profile.ProxyGroup` 新增 `underlying-proxy`，序列化/解析已接。
+
+`registerStreamProxies` 在注册流式成员时：
+
+- 节点自己的 `underlying-proxy` 优先
+- 否则继承包含它的组级 `underlying-proxy`
+
+本地验证：
+
+```yaml
+ChainGroup:
+  type: select
+  proxies: [Landing]
+  underlying-proxy: Entry
+```
+
+日志：
+
+```text
+[proxy] __stream__ 连接 example.com:80 → 节点「Landing」
+[proxy] 链式拨号 Landing 经 Entry 到 192.168.77.253:18889
+[chain] HTTP connectOver target=192.168.77.253:18889
+[chain] HTTP connectOver target=example.com:80
+```
+
+Entry 和 Landing 两个测试代理都收到了连接，组级 underlying 生效。
+
+测试用的本地 Python 代理只实现了 CONNECT，端到端 curl 仍没有可用回程；建立链路本身已确认。
