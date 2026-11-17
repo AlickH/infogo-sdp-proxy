@@ -140,7 +140,11 @@ func readHTTPHeaders(_ s: ByteStream, limit: Int = 65536,
                      timeout: TimeInterval = 10) async throws -> Data {
     nonisolated(unsafe) let stream = s
     let watchdog: Task<Void, Never>? = timeout > 0 ? Task {
-        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+        do {
+            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+        } catch {
+            return // 正常读完被 cancel，不能再取消客户端
+        }
         stream.cancel()
     } : nil
     defer { watchdog?.cancel() }
