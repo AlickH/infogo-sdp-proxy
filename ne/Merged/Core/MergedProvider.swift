@@ -14,6 +14,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有哪些
     /// 类型的引擎」，例如判断 Tailscale 引擎是否真的在跑。
     private var engineKinds: [String: String] = [:]
+    /// 上次应用的每节点配置，用于识别需要重建的 WG 节点。
+    private var lastEngineConfigs: [String: [String: Any]] = [:]
     private var heartbeatTimer: DispatchSourceTimer?
     private var diagTimer: DispatchSourceTimer?
     /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
@@ -81,6 +83,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("proxy", mismatch)
         }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
+        lastEngineConfigs = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.config) })
         autoGroupMembers = Self.collectAutoGroupMembers(profile: profile)
         Diag.log("merged", "启动节点: " + nodeSpecs.map { "\($0.id)/\($0.kind)" }.joined(separator: " ") +
                  " pid=\(getpid())")
@@ -377,8 +380,24 @@ final class MergedProvider: NEPacketTunnelProvider {
             kindCount[spec.kind] = index + 1
             let nodeConfig = spec.config
             if let existing = current[spec.id] {
-                existing.prepare(config: nodeConfig)
-                next.append(existing)
+                // WG 的 endpoint/密钥/allowedIPs 不会通过 prepare 写进
+                // wireguard-go；配置变了必须重建设备，否则 utun 路由变了、
+                // 设备还在用旧 UAPI，表现为“改完配置不生效”。
+                if spec.kind == "wg",
+                   !Self.sameConfig(lastEngineConfigs[spec.id], nodeConfig) {
+                    Diag.log("merged", "WG 配置变化，重建 \(spec.id)")
+                    existing.stop()
+                    guard let rebuilt = makeEngine(id: spec.id, kind: spec.kind,
+                                                   index: index, fields: spec.fields) else {
+                        continue
+                    }
+                    rebuilt.prepare(config: nodeConfig)
+                    next.append(rebuilt)
+                    toStart.append((rebuilt, nodeConfig))
+                } else {
+                    existing.prepare(config: nodeConfig)
+                    next.append(existing)
+                }
             } else {
                 guard let built = makeEngine(id: spec.id, kind: spec.kind, index: index, fields: spec.fields) else { continue }
                 built.prepare(config: nodeConfig)
@@ -403,6 +422,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         var kinds = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.kind) })
         if let stream { kinds[stream.name] = "stream" }
         engineKinds = kinds
+        lastEngineConfigs = Dictionary(uniqueKeysWithValues: nodeSpecs.map { ($0.id, $0.config) })
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         let removed = d.swapEngines(next)
@@ -1117,6 +1137,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         let config: [String: Any]
         /// 配置文件里的原始字段，流式代理需要（server/port/password…）
         let fields: [String: String]
+    }
+
+    private static func sameConfig(_ lhs: [String: Any]?, _ rhs: [String: Any]) -> Bool {
+        guard let lhs else { return false }
+        return NSDictionary(dictionary: lhs).isEqual(to: rhs)
     }
 
     /// 从配置档案的 proxies 生成节点规格。
