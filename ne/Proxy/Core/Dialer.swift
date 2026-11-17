@@ -279,12 +279,15 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("gost-relay server/port 缺失")))
             return
         }
+        Diag.log("gost", "\(name) 拨 relay \(server):\(port)")
         DirectEgress.dial(host: server, port: self.port, queue: queue) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
+                Diag.log("gost", "\(name) relay 拨号失败: \(e)")
                 completion(.failure(e))
             case .success(let stream):
+                Diag.log("gost", "\(name) relay TCP 就绪，发送请求")
                 let target = self.forward ? "" : "\(host):\(port)"
                 guard let request = Self.relayRequest(target: target,
                                                       username: self.username,
@@ -295,14 +298,18 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
                 }
                 stream.send(request) { error in
                     if let error {
+                        Diag.log("gost", "\(self.name) relay 请求发送失败: \(error)")
                         stream.cancel()
                         completion(.failure(error)); return
                     }
+                    Diag.log("gost", "\(self.name) relay 请求已发送，等响应")
                     Self.readRelayResponse(stream, queue: queue) { err in
                         if let err {
+                            Diag.log("gost", "\(self.name) relay 响应失败: \(err)")
                             stream.cancel()
                             completion(.failure(err))
                         } else {
+                            Diag.log("gost", "\(self.name) relay 握手完成")
                             completion(.success(stream))
                         }
                     }

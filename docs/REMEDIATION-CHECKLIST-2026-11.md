@@ -1204,3 +1204,30 @@ state.json dns.healthy: ["tls://1.1.1.1","223.5.5.5"]
 DoT 上游通过健康探测；随后已清空该设置，恢复默认上游。
 
 限制：DoH/DoQ 未实现；DoT 连接池复用未做（当前每次查询新建连接）。
+
+---
+
+## 26. gost-relay 端到端测试（2026-11-17，未通过）
+
+本地起最小 gost relay 服务端（TCP 18443），节点配置：
+
+```yaml
+- name: GRelay
+  type: gost-relay
+  server: 192.168.77.253
+  port: 18443
+```
+
+日志显示节点注册成功：
+
+```text
+[proxy] 上游 GRelay 就绪 原生 gost-relay
+```
+
+但实际拨号：
+
+```text
+[gost] GRelay 拨 relay 192.168.77.253:80
+```
+
+端口被传成了 80，不是 18443；随后握手“完成”但 HTTP 代理请求超时。说明 `gost-relay` 的 `server/port` 字段没有正确传到 `GostRelayDialer`，需要检查 `StreamProxyEngine` 到 `DialerRegistry` 的字段转换。
