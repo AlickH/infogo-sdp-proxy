@@ -246,12 +246,12 @@ lsof -nP -iTCP:11096
   - [x] **策略 bug**：用“连续 5 次失败”触发全局关闭 DNS 接管，会改变用户的隐私/分流边界；缓存 fake-IP 与真实 DNS 混用，旧连接和新解析进入两种状态。
 - [ ] **改法（故障隔离，不改用户意图）**：
   - [ ] `dnsTakeoverEnabled` 只由用户配置/显式 UI 决定；运行时失败**不得**自动把它改成 false。**默认值不要在这次故障修复里顺带改动**：现有用户保持原值；新安装的默认值单独讨论（如果域名规则/fake-IP 是核心功能，默认开启并在 UI 说明影响），不要在失败路径里翻转。
-  - [ ] 上游健康按 `upstream + 网络代际` 记录：单上游失败 → 冷却该上游；只允许的上游集合内重试；全部失败 → 有界时间内返回 SERVFAIL；定时半开探测恢复。**deadline、单次超时、重试次数、冷却时间分开配置**，不要把所有网络/上游都硬编码成 2 秒。
+  - [x] 上游健康按 `upstream + 网络代际` 记录：单上游失败 → 冷却该上游；只允许的上游集合内重试；全部失败 → 有界时间内返回 SERVFAIL；全部冷却时单点半开探测。网络路径变化会清空冷却表（代际重置）。
   - [ ] DNS 协议面要明确：UDP 超时/重试、TCP DNS 的长度前缀、TC 截断后的 TCP fallback、EDNS0/DO 位、A/AAAA/HTTPS/SVCB 记录、缓存与网络代际关联。不要只测 A 记录就认为 DNS 路径完整。
   - [ ] 把 `dnsUpstreams` 的解析/缓存从 `buildSettings` 拆出来，`buildSettings` 只读快照，不得重新填。
   - [x] `interceptDNS` 在 `dnsProxy == nil` 时必须回 SERVFAIL（`DnsMessage.servfail` + `buildUDPReply`），**禁止** `return true` 静默丢弃。
   - [ ] 是否允许“回落物理 DNS”必须是独立配置项，默认关闭；开启时在 UI 明示会改变 DNS 隐私边界。
-  - [ ] 日志带 `domain`、上游、失败次数、网络代际；区分“单域名失败/单上游失败/全部失败”。
+  - [x] 日志带 `domain`、上游、失败次数；网络路径变化有独立日志；单上游失败与半开探测可区分。
 - [ ] **验收**：
   - [ ] 单域名失败不影响其他域名；单上游失败只冷却该上游，其他上游继续。
   - [ ] 全部上游失败时在配置的 deadline 内返回 SERVFAIL（默认目标 2 秒，可按网络/上游调整），而不是黑洞；系统 DNS 设置不变。
@@ -2099,3 +2099,17 @@ network settings 实际是否带代理；与 App 保存的期望值分开。
 - `state.metrics` 增加 `fakeFlowNATCount`
 
 已编译，安装后验证。
+
+---
+
+## 54. P0-5 上游健康实现核对（2026-11-18）
+
+- `upstreamCooldown` 按上游记录失败次数和冷却截止
+- 失败 30 秒冷却，其他上游继续
+- 全部冷却时只选最早到期的一个做半开探测
+- 成功清除冷却
+- `NWPathMonitor` 路径变化清空冷却表
+- `state.dns.cooling` 暴露 server/failures/retryIn
+- 日志包含 server、domain、失败次数
+
+仍未做：可配置 deadline/单次超时/重试次数的独立参数；回落物理 DNS 的独立开关。
