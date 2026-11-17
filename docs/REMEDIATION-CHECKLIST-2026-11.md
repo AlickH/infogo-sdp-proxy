@@ -1963,3 +1963,20 @@ run-trojan-transport-selftest.sh
 - `run-ssr-obfs-selftest.sh` / `run-hysteria-native-selftest.sh` 的 `unbound variable`
   已修（变量后紧跟全角括号，bash 把括号吃进变量名）。
 - 这些仍是测试端验证，不改变运行中的 NE。
+
+### 48.2 ShadowQUIC / Sudoku / SSH 自检（2026-11-18）
+
+```text
+run-shadowquic-selftest.sh
+  PASS JLS + TCP 64KB/1MB 回显，错误口令被拒
+run-shadowquic-udp-selftest.sh
+  PASS UDP associate + keep-alive + Brutal + TCP 回归
+run-sudoku-httpmask-selftest.sh
+  PASS stream 64/1200/8192/65536B
+  PASS TLS 传输（系统信任链 + SNI）
+  PASS HTTP tunnel legacy/stream/poll/ws + path-root + pure-downlink
+run-ssh-selftest.sh
+  PASS 真实 OpenSSH sshd + libssh2 客户端
+```
+
+均为测试端验证，不涉及运行中的 NE。
