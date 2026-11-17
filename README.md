@@ -176,80 +176,44 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 - **资源自动发现**：登录后从 `ztpResource/list` 拉取资源（域名/IP/CIDR → ResID），每 10 分钟刷新；`config.resources` 作为补充
 - **会话检测**：`SessionStatus` 非 0/8 时日志提示需要重新扫码登录
 
-## 独立使用（不需要 Surge）
+## macOS 当前版本：一条合并 NE 隧道
 
-App 自带 PAC 自动代理配置，内网域名走隧道、其余流量直连：
+当前 macOS App 与旧 Go CLI 的接管方式不同：
 
-1. 打开 App 主界面 → 点「**设为系统代理**」
-   - macOS：自动通过 PAC（http://127.0.0.1:28181/proxy.pac）配置系统自动代理
-   - Windows：双击 `设置系统代理.bat`（写入 AutoConfigURL）
-2. 之后浏览器/大多数 App 的内网访问自动走隧道，其他网站直连
-3. 取消：再点一次「取消系统代理」/ 运行 `取消系统代理.bat`
+- 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / SDP / 流式代理都在这条隧道里。
+- 随隧道启动一个**仅回环**的本地 HTTP 代理：
+  - `127.0.0.1:11096`
+  - `[::1]:11096`
+- “代理接管”开启时，由 provider 在运行时通过 `NEProxySettings` 下发 HTTP/HTTPS 代理；不写 PAC，也不调用 `networksetup`。
+- 关闭代理接管或停止隧道后，系统当前生效的代理会撤销；`scutil --proxy` 是判断“现在是否生效”的依据，`networksetup` 看到的可能是历史 per-service 值。
 
-> 也可以用 Surge/Clash/Proxifier 手动把 SOCKS5 指向 `127.0.0.1:11095`，两种方式二选一。
+### 独立使用（不装 Surge）
 
-## 规则订阅（Surge / Clash 零维护）
+1. 打开 App，点“连接 VPN”，创建/启动合并隧道。
+2. 需要让认系统代理的 App 也走本地代理时，再打开“代理接管优先”。
+3. 不认系统代理的 App 由 TUN 兜底，不需要额外配置 SOCKS5。
 
-App 会根据实时资源列表自动生成规则文件，代理软件只需填一次订阅地址，以后**不用再手工加规则**：
+### 与 Surge / Clash 共存
 
-| 软件 | 配置 |
-|---|---|
-| Surge | `RULE-SET,http://127.0.0.1:28181/surge.list,CSCEC,no-resolve` |
-| Clash | `rule-providers` 指向 `http://127.0.0.1:28181/clash.list`（behavior: classical） |
-| 系统代理 | PAC 地址 `http://127.0.0.1:28181/proxy.pac` |
+- 两者可以同时运行，但**系统代理只能有一个生效**；不要让 Surge 和本 App 同时抢系统代理。
+- 本 App 的 TUN 会接管自己的路由；如果 Surge 也开增强模式，注意给 SDP 网关加直连规则，避免互相回环。
+- 本 App 不再提供对外的 `11095` SOCKS5 端口；需要 SOCKS5 的场景请用支持流式代理的客户端直连，或继续使用旧 Go CLI。
 
-生成的规则包含：内网域名（DOMAIN-SUFFIX）、精确 IP、CIDR（IP-CIDR,no-resolve）。
-注意 `sdp.cscec5b.com.cn`（控制通道）需要在规则集之前设置为 DIRECT。
+### 退出行为
 
-## 与 Surge / Clash 等代理软件共存
+- 关闭主窗口或退出菜单栏界面**不会断开 VPN**：`SDPNE` 是独立扩展进程，隧道继续运行。
+- 只有菜单/界面里的“断开 VPN”才会停止隧道。
+- 关闭“代理接管优先”后，为撤销已生效的系统代理，App 会重启一次隧道；这是 macOS 运行时不会热撤销代理的限制。
 
-可以同时运行，互不冲突（实测 Surge + App 共存：OA 200、其他网站 200）。注意三点：
+## Go CLI 旧版（历史/Windows，不是当前 macOS App）
 
-| 项 | 说明 |
-|---|---|
-| 端口 | App 用 `11095`（SOCKS5）/ `28181`（界面），与 Surge 端口不冲突 |
-| 系统代理 | **只能一个生效**。App 的「设为系统代理」和 Surge 的系统代理会互相覆盖，二选一 |
-| Surge 增强模式(TUN) | 会接管 App 连网关的 TCP，需在 Surge 加直连规则：`IP-CIDR,122.191.10.77/32,DIRECT,no-resolve`，否则可能形成回环 |
-
-推荐用法：
-- **用 Surge 分流**：Surge 规则 `CSCEC = socks5, 127.0.0.1, 11095`，App 不点系统代理
-- **不装 Surge**：App 点「设为系统代理」（PAC），其余代理软件不要开系统代理/TUN
-
-## 各平台接管方式
-
-| 平台 | 接管机制 | 生效范围 |
-|---|---|---|
-| macOS | 系统 PAC（`networksetup` 自动代理）→ HTTP 代理 `127.0.0.1:11096` / SOCKS5 `11095` | 认系统代理的应用 |
-| Windows | 注册表 `AutoConfigURL` → PAC → HTTP 代理 `127.0.0.1:11096` | 认系统代理（WinINET）的应用，如浏览器/Electron |
-| 通用 | SOCKS5 `127.0.0.1:11095`（给 Surge/Clash/Proxifier） | 由代理软件决定 |
-
-> 为什么系统代理用 HTTP 代理而不是 SOCKS5：WinINET 对 SOCKS5 常先本地解析成 IP，导致域名匹配失效；HTTP CONNECT 保留原始域名，更可靠。SOCKS5 端口保留给第三方代理软件使用。
-
-PAC 判断支持三类目标：
-
-| 类型 | 示例 | PAC 实现 |
-|---|---|---|
-| 域名后缀 | `cscec5b.com.cn` | 后缀匹配 |
-| 精确 IP | `208.98.43.99` | 字符串相等 |
-| CIDR | `10.241.65.0/24` | `isInNet(host, net, mask)` |
-
-## Windows：没有前置代理时
-
-App 只提供本地 SOCKS5(11095) / HTTP(11096) 代理。没有 Surge/Clash 等前端时：
-
-1. 必须打开「系统代理」（界面里或托盘右键），写入 PAC
-2. 只覆盖认系统代理的程序（浏览器 / Electron / Office 等）
-3. 不认系统代理的程序需 Proxifier/Clash 指向 `127.0.0.1:11095`
-
-退出行为：退出时自动关闭系统代理（若为本程序开启），并关闭界面窗口。
+旧 Go 版是纯本地代理，不创建 TUN，通过 SOCKS5 `127.0.0.1:11095` 交给 Surge/Clash；Windows 版通过 PAC/AutoConfigURL 接管。相关说明只适用于旧 CLI，不代表当前 macOS App。
 
 ## 说明
 
-- 不创建 utun/TUN，不接管系统网络，只提供一个本地 SOCKS5
-- 无审查/杀毒检测等模块
-- 网关证书不校验（与官方 isaproxy 一致）
-- Token 约 25 分钟~12 小时由服务端决定，失效后重新 `-login`
-
+- **macOS 当前版本会创建 utun/TUN 并接管路由**；不再只是“提供一个本地 SOCKS5”。
+- 网关证书不校验（与官方 isaproxy 一致）。
+- Token 约 25 分钟~12 小时由服务端决定，失效后重新扫码登录。
 
 ## macOS 重装后图标显示为通用占位图
 

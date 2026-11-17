@@ -229,3 +229,22 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 1. **group 相对路径会算错**。`path = Foo.swift; sourceTree = "<group>"` 依赖 group 层级，移动文件后算出的路径不对，报 `Build input files cannot be found`。统一改成 `path = ne/Proxy/<模块>/Foo.swift; sourceTree = SOURCE_ROOT`。
 2. **`lastKnownFileType` 要跟着扩展名**。批量改路径时如果沿用旧值，`.swift` 被标成 `sourcecode.c.h`，文件不进编译，报 `cannot find X in scope`。
 3. **`ne/bridge.h` 里的 `#import "Proxy/Xxx.h"` 要同步改**。这是桥接头文件，路径写死，移动 C++ 头文件后会报 `file not found`。
+
+
+## 本地代理监听范围
+
+`LocalProxyServer` 只绑定两个回环地址：
+
+- `127.0.0.1:11096`
+- `[::1]:11096`
+
+不提供 LAN 监听，也不提供对外的 SOCKS5 端口。连接建立后还会再检查来源是否为回环，防止系统/API 把 socket 绑到通配地址时变成开放代理。最大并发 256，头部读取 10 秒超时。
+
+## macOS 系统代理的 per-service 残留
+
+当前版本不再把代理写进 `NETunnelProviderProtocol.proxySettings`，而是在 provider 运行时通过 `NEPacketTunnelNetworkSettings.proxySettings` 下发/撤销。
+
+- `scutil --proxy` 表示**当前会话生效值**，是判断“现在是否接管”的依据。
+- `networksetup -getwebproxy <service>` 读的是系统服务配置，可能保留历史值，**不能**据此判断当前是否生效。
+- macOS 在同一个 tunnel session 内不会撤销已生效的代理：关闭接管需要 stop/start 隧道一次；App 已实现该重启并用 token 防止用户随后断开时被自动拉起。
+- `exceptionList` 只接受域名后缀；IP/CIDR 排除属于 TUN 的 `excludedRoutes`，两者不能混用。

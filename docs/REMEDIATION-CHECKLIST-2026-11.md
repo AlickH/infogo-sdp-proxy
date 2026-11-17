@@ -94,7 +94,8 @@ lsof -nP -iTCP:11096
 | P1-9 | **主体完成** | CRLF、重复键、MMDB、块式 reality-opts 已实测；启动 getaddrinfo 已后台化+1.5s 上限+进程缓存（首轮仍可能等待） |
 | P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
 | P1-10 | **基本完成** | 串行保存、OnDemand 失败回滚、保存后 load 回读与字段校验已实测；setWanted 全字段回滚未做 |
-| P1-11/12 | 未开始/部分 | 见对应章节 |
+| P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
+| P1-12 | 未开始/部分 | 见对应章节 |
 
 ---
 
@@ -430,11 +431,11 @@ lsof -nP -iTCP:11096
 
 ### P1-11 文档与注释修正
 
-- [ ] `README.md:244`：删除/改写“退出自动关闭系统代理”；按当前行为写清“退出界面 VPN 继续”或新增的退出选项。
-- [ ] `README.md:222`：旧 PAC/SOCKS 11095/127.0.0.1 与合并 NE 实际 HTTP/HTTPS `::1:11096` 不符；整段重写或标注仅适用于 Go CLI。
-- [ ] `MergedVPN.swift:388` 注释：`matchDomains` nil = 所有连接使用代理，不是“一个都不代理”。
-- [ ] `SDPApp.swift:249` 与 `MergedVPN.swift:99` 对 `loadAllFromPreferences` 的表述统一；没有证据表明它会顶掉会话，不要写成事实。
-- [ ] 在 `docs/ARCHITECTURE.md` 增加“本地代理监听范围/鉴权”“系统代理在 macOS 的 per-service 残留”两节。
+- [x] `README.md:244`：删除/改写“退出自动关闭系统代理”；按当前行为写清“退出界面 VPN 继续”或新增的退出选项。
+- [x] `README.md:222`：旧 PAC/SOCKS 11095/127.0.0.1 与合并 NE 实际 HTTP/HTTPS `::1:11096` 不符；整段重写或标注仅适用于 Go CLI。
+- [x] `MergedVPN.swift:388` 注释：`matchDomains` nil = 所有连接使用代理，不是“一个都不代理”。
+- [x] `SDPApp.swift:249` 与 `MergedVPN.swift:99` 对 `loadAllFromPreferences` 的表述统一；没有证据表明它会顶掉会话，不要写成事实。
+- [x] 在 `docs/ARCHITECTURE.md` 增加“本地代理监听范围/鉴权”“系统代理在 macOS 的 per-service 残留”两节。
 
 ### P1-12 其他数据面正确性
 

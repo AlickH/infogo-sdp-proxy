@@ -246,9 +246,9 @@ final class AppModel: ObservableObject, @unchecked Sendable {
         } else if ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1" {
             ne.disableAndRemoveConfig()
         } else {
-            // 启动时**不读 NE**：按文档，loadAllFromPreferences 会让 neagent
-            // 建立到扩展的新连接，把正在跑的会话顶掉重建（UI 一开 VPN 就闪断）。
-            // 状态由本地快照提供；只有意图与快照不一致时 restore() 才动 NE。
+            // 启动时只读加载 manager：restore() 内部走 loadAllFromPreferences，
+            // 但只读状态、不写配置；没有证据表明 loadAll 本身会重建正在跑的
+            // 会话，UI 闪断来自启动时的无条件 save/重写 config。
             MergedVPN.shared.restore()
         }
         // 把共享配置文件对齐到内存里的真实配置。
