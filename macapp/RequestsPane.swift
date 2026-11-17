@@ -368,6 +368,7 @@ struct DiagnosticsPane: View {
         let bytes: Int
         let cacheURL: URL
         let metaURL: URL
+        let hasPrevious: Bool
     }
 
     var body: some View {
@@ -412,6 +413,10 @@ struct DiagnosticsPane: View {
                             Spacer()
                             Button("刷新") { refresh(r) }
                                 .buttonStyle(.borderless)
+                            if r.hasPrevious {
+                                Button("回滚") { rollback(r) }
+                                    .buttonStyle(.borderless)
+                            }
                             Button("删除") { pendingDelete = r }
                                 .buttonStyle(.borderless)
                                 .foregroundStyle(.red)
@@ -449,6 +454,16 @@ struct DiagnosticsPane: View {
             }
             DispatchQueue.main.async { reload() }
         }
+    }
+
+    private func rollback(_ row: CacheRow) {
+        let prev = URL(fileURLWithPath: row.cacheURL.path + ".prev")
+        guard FileManager.default.fileExists(atPath: prev.path) else { return }
+        try? FileManager.default.removeItem(at: row.cacheURL)
+        try? FileManager.default.moveItem(at: prev, to: row.cacheURL)
+        try? FileManager.default.removeItem(at: row.metaURL)
+        cacheMessage = "已回滚到上一版缓存"
+        reload()
     }
 
     private func delete(_ row: CacheRow) {
@@ -494,7 +509,9 @@ struct DiagnosticsPane: View {
                                      sha: (meta["sha256"] as? String) ?? "-",
                                      bytes: (meta["bytes"] as? Int) ?? 0,
                                      cacheURL: file,
-                                     metaURL: metaURL))
+                                     metaURL: metaURL,
+                                     hasPrevious: FileManager.default.fileExists(
+                                        atPath: file.path + ".prev")))
             }
         }
         return rows.sorted { $0.updated > $1.updated }

@@ -63,6 +63,11 @@ enum ProxyProviderLoader {
             return cached(url: url)
         }
         if let file = cacheFile(for: url) {
+            if FileManager.default.fileExists(atPath: file.path) {
+                let prev = URL(fileURLWithPath: file.path + ".prev")
+                try? FileManager.default.removeItem(at: prev)
+                try? FileManager.default.copyItem(at: file, to: prev)
+            }
             try? text.write(to: file, atomically: true, encoding: .utf8)
             SharedStore.writeCacheMeta(for: file, source: url, text: text)
         }
