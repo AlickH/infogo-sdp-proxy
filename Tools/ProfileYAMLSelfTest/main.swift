@@ -1,0 +1,126 @@
+import Foundation
+
+/// 配置解析的纯逻辑自检（不需要 NE、不需要签名）。
+///
+/// 订阅里的节点几乎全是**行内 map**（`- { name: x, reality-opts: { ... } }`），
+/// 而 `reality-opts` / `ws-opts` / `grpc-opts` 又是嵌在里面的 map。切分这些
+/// 行内 map 时只要少看一层嵌套，节点就会被悄悄解析错——REALITY 少了
+/// short-id 就是一个实例：配置看着正常，握手却永远认证失败。
+///
+/// 所以这里盯住的是「嵌套结构原样还原」，而不是某个具体节点的字段。
+func out(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
+
+var failures = 0
+
+func check(_ label: String, _ condition: Bool, _ detail: @autoclosure () -> String = "") {
+    if condition {
+        out("PASS \(label)")
+    } else {
+        failures += 1
+        let extra = detail()
+        out("FAIL \(label)\(extra.isEmpty ? "" : "：\(extra)")")
+    }
+}
+
+func node(_ yaml: String, _ name: String) -> Profile.Proxy? {
+    ProfileYAML.parse(yaml).proxies.first { $0.name == name }
+}
+
+// MARK: - reality-opts 的 short-id（本 bug 的原始形态）
+
+let reality = """
+proxies:
+  - { name: A, type: vless, server: 1.1.1.1, port: 443, reality-opts: { public-key: PU, short-id: 67af2e70 } }
+  - { name: B, type: vless, server: 1.1.1.1, port: 443, reality-opts: { public-key: PU, short-id: null } }
+"""
+for name in ["A", "B"] {
+    guard let n = node(reality, name) else { out("FAIL 解析不出节点 \(name)"); failures += 1; continue }
+    let opts = n.maps["reality-opts"] ?? [:]
+    check("\(name) reality-opts 含 public-key", opts["public-key"] == "PU", "\(opts)")
+    check("\(name) reality-opts 含 short-id", opts["short-id"] != nil, "\(opts)")
+    // short-id 必须留在 reality-opts 里，不能变成节点的顶层字段
+    check("\(name) 顶层没有漏出的 short-id", n.fields["short-id"] == nil,
+          "fields=\(n.fields["short-id"] ?? "")")
+}
+check("B 的 short-id 保留字面值 null",
+      node(reality, "B")?.maps["reality-opts"]?["short-id"] == "null")
+
+// MARK: - 三层嵌套：ws-opts.headers
+
+let ws = """
+proxies:
+  - { name: W, type: vless, network: ws, ws-opts: { path: /p, headers: { Host: a.example.com } } }
+"""
+if let w = node(ws, "W") {
+    check("ws-opts.path", w.maps["ws-opts"]?["path"] == "/p", "\(w.maps)")
+    // headers 是第三层，`maps` 的类型只有两层，装不下——已知限制，由
+    // WebSocketOptions 退回到 sni/ws-host 取 Host。这里只确认它没有把
+    // 顶层字段弄脏（那才是会引发误配置的形态）。
+    check("顶层没有漏出的 headers/path",
+          w.fields["headers"] == nil && w.fields["path"] == nil,
+          "fields=\(w.fields.filter { $0.key != "name" && $0.key != "type" })")
+} else {
+    out("FAIL 解析不出节点 W"); failures += 1
+}
+
+// MARK: - 引号内的逗号与冒号不能被当成分隔符
+
+let quoted = """
+proxies:
+  - { name: '剩余流量：3.11 TB, 含逗号', type: ss, server: 1.1.1.1, port: 1 }
+"""
+check("引号里含逗号的名称完整保留",
+      node(quoted, "剩余流量：3.11 TB, 含逗号") != nil,
+      "\(ProfileYAML.parse(quoted).proxies.map(\.name))")
+
+// MARK: - 同层多个标量不因嵌套判断而漏项
+
+let flat = """
+proxies:
+  - { name: F, type: vless, server: 1.1.1.1, port: 443, uuid: u, flow: xtls-rprx-vision, udp: true }
+"""
+if let f = node(flat, "F") {
+    check("同层字段都在", f.fields["uuid"] == "u" && f.fields["flow"] == "xtls-rprx-vision"
+                          && f.fields["udp"] == "true", "\(f.fields)")
+} else {
+    out("FAIL 解析不出节点 F"); failures += 1
+}
+
+// MARK: - map 列表（wireguard 多 peer）
+
+let peers = """
+proxies:
+  - name: WG
+    type: wireguard
+    peers: [{ public-key: A, endpoint: a:1 }, { public-key: B, endpoint: b:2 }]
+"""
+if let wg = node(peers, "WG") {
+    let list = wg.mapLists["peers"] ?? []
+    check("peers 解析出两项", list.count == 2, "\(list)")
+    check("peers 第二项端点正确", list.last?["endpoint"] == "b:2", "\(list.last ?? [:])")
+} else {
+    out("FAIL 解析不出节点 WG"); failures += 1
+}
+
+// MARK: - 行内列表（alpn）
+
+let alpn = """
+proxies:
+  - { name: L, type: anytls, server: 1.1.1.1, port: 443, alpn: [h2, http/1.1] }
+"""
+if let l = node(alpn, "L") {
+    // 下游（ProxyTLS / trojan）按逗号切分 alpn，这里必须是干净的 "h2,http/1.1"。
+    // 当成标量会变成 "[h2" 与 "http/1.1]"——两个不存在的协议标识。
+    check("alpn 行内列表还原正确", l.fields["alpn"] == "h2,http/1.1",
+          "实际=\(l.fields["alpn"] ?? "")")
+} else {
+    out("FAIL 解析不出节点 L"); failures += 1
+}
+
+// MARK: - 结果
+
+if failures > 0 {
+    out("\n\(failures) 项失败")
+    exit(1)
+}
+out("\n全部通过")

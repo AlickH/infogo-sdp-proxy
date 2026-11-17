@@ -259,6 +259,12 @@ enum ProfileYAML {
             for (k, v) in item {
                 if let s = v as? String {
                     fields[k] = s
+                } else if let list = v as? [String] {
+                    // 行内列表（如 `alpn: [h2, http/1.1]`）。节点的 fields 是
+                    // 字符串字典，下游（ProxyTLS、trojan 的 alpn）都按逗号
+                    // 切分，所以这里还原成逗号分隔的文本。
+                    let joined = list.joined(separator: ",")
+                    if !joined.isEmpty { fields[k] = joined }
                 } else if let nested = v as? [String: Any] {
                     // 嵌套 map：值里偶尔还有 null，转成字符串时跳过
                     var sub: [String: String] = [:]
@@ -308,39 +314,16 @@ enum ProfileYAML {
         }
     }
 
-    /// 解析 YAML 的行内映射：`{ name: 'a', server: 1.2.3.4, port: 443 }`
-    ///
-    /// 按引号外的逗号切分——名称里常含逗号与中文冒号（'剩余流量：3.11 TB'），
-    /// 简单 split(",") 会切坏。
     /// 解析行内的 map 列表：`[{a: 1}, {b: 2}]`
     ///
-    /// 按顶层逗号切分——括号内的逗号是 map 自己的分隔符，不能切。
+    /// 每项本身是行内 map，交给 `parseFlowMap` 递归。切分同样按顶层逗号——
+    /// 括号内的逗号是各自 map 的分隔符，不能在这一层切。
     static func parseFlowMapList(_ s: String) -> [[String: Any]] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("[") { body.removeFirst() }
         if body.hasSuffix("]") { body.removeLast() }
 
-        var items: [String] = []
-        var depth = 0
-        var cur = ""
-        for ch in body {
-            switch ch {
-            case "{", "[":
-                depth += 1
-                cur.append(ch)
-            case "}", "]":
-                depth -= 1
-                cur.append(ch)
-            case "," where depth == 0:
-                items.append(cur)
-                cur = ""
-            default:
-                cur.append(ch)
-            }
-        }
-        if !cur.trimmingCharacters(in: .whitespaces).isEmpty { items.append(cur) }
-
-        return items.compactMap { raw -> [String: Any]? in
+        return splitTopLevel(body).compactMap { raw -> [String: Any]? in
             let t = raw.trimmingCharacters(in: .whitespaces)
             guard !t.isEmpty else { return nil }
             let m = parseFlowMap(t)
@@ -348,40 +331,114 @@ enum ProfileYAML {
         }
     }
 
+    /// 解析 YAML 的行内映射：`{ name: 'a', server: 1.2.3.4, port: 443 }`
+    ///
+    /// 只在**顶层**逗号处切分。两层都要看：
+    ///
+    ///   - 引号：名称里常含逗号（'剩余流量：3.11 TB'），简单 split(",") 会切坏。
+    ///   - 花括号深度：嵌套 map 的逗号属于它自己，不是本层的分隔符。
+    ///
+    /// 深度这一条原先漏了，于是订阅里的
+    ///
+    ///     reality-opts: { public-key: PU, short-id: 67af2e70 }
+    ///
+    /// 被切成 `reality-opts: { public-key: PU` 与 `short-id: 67af2e70 }` 两段：
+    /// 前者递归解析只拿到 public-key，后者变成一个节外的 `short-id` 字段。
+    /// 结果 REALITY 节点用**空 shortId** 握手，服务端认证不过就转发到伪装
+    /// 站点、回真实证书，表现为「REALITY 认证失败：收到真实证书」。配置里
+    /// 带 shortId 的节点（订阅里很常见）全都会这样失败。
     static func parseFlowMap(_ s: String) -> [String: Any] {
         var body = s.trimmingCharacters(in: .whitespaces)
         if body.hasPrefix("{") { body.removeFirst() }
         if body.hasSuffix("}") { body.removeLast() }
 
-        var parts: [String] = []
-        var buf = ""
-        var inSingle = false
-        var inDouble = false
-        for ch in body {
-            if ch == "'" && !inDouble { inSingle.toggle(); buf.append(ch); continue }
-            if ch == "\"" && !inSingle { inDouble.toggle(); buf.append(ch); continue }
-            if ch == "," && !inSingle && !inDouble {
-                parts.append(buf); buf = ""
-                continue
-            }
-            buf.append(ch)
-        }
-        if !buf.isEmpty { parts.append(buf) }
-
         var out: [String: Any] = [:]
-        for part in parts {
-            guard let colon = part.firstIndex(of: ":") else { continue }
+        for part in splitTopLevel(body) {
+            guard let colon = firstTopLevelColon(part) else { continue }
             let k = part[..<colon].trimmingCharacters(in: .whitespaces)
             let v = part[part.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !k.isEmpty else { continue }
             if v.hasPrefix("{") {
                 // 嵌套 map：reality-opts / ws-opts / grpc-opts 长这样
                 out[k] = parseFlowMap(v)
+            } else if v.hasPrefix("[") {
+                // 行内列表：`alpn: [h2, http/1.1]`
+                //
+                // 必须还原成数组。当成标量存进去的话，下游按逗号切分得到的是
+                // `"[h2"` 与 `"http/1.1]"`——两个不存在的 ALPN 标识，握手时
+                // 协商不出任何协议。
+                out[k] = parseFlowList(v)
             } else {
                 out[k] = unquote(v)
             }
         }
         return out
+    }
+
+    /// 解析行内列表：`[h2, http/1.1]` → `["h2", "http/1.1"]`。
+    ///
+    /// 与行内 map 一样按引号外的顶层逗号切分；列表项本身也可能是 map
+    /// （`peers: [{...}, {...}]`），由调用方先判断形态再选这里或 `parseFlowMapList`。
+    static func parseFlowList(_ s: String) -> [String] {
+        var body = s.trimmingCharacters(in: .whitespaces)
+        if body.hasPrefix("[") { body.removeFirst() }
+        if body.hasSuffix("]") { body.removeLast() }
+        guard !body.trimmingCharacters(in: .whitespaces).isEmpty else { return [] }
+        return splitTopLevel(body)
+            .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 按**顶层**逗号切分（行内 map 与行内列表共用）。
+    ///
+    /// 三种情况都不能切：
+    ///   - 引号内：名称里常含逗号（'剩余流量：3.11 TB'）。
+    ///   - `{}` / `[]` 内：嵌套结构与列表自己的分隔符。
+    ///
+    /// 少看任何一种都会把结构切碎。花括号深度原先漏了——订阅里
+    /// `reality-opts: { public-key: X, short-id: Y }` 就是从中间被切开的，
+    /// short-id 掉到 reality-opts 之外，REALITY 因此拿空 shortId 握手。
+    private static func splitTopLevel(_ body: String) -> [String] {
+        var parts: [String] = []
+        var buf = ""
+        var depth = 0
+        var inSingle = false
+        var inDouble = false
+        for ch in body {
+            let quoted = inSingle || inDouble
+            if ch == "'" && !inDouble { inSingle.toggle(); buf.append(ch); continue }
+            if ch == "\"" && !inSingle { inDouble.toggle(); buf.append(ch); continue }
+            if !quoted {
+                if ch == "{" || ch == "[" {
+                    depth += 1
+                } else if ch == "}" || ch == "]" {
+                    depth -= 1
+                } else if ch == "," && depth == 0 {
+                    parts.append(buf); buf = ""
+                    continue
+                }
+            }
+            buf.append(ch)
+        }
+        if !buf.isEmpty { parts.append(buf) }
+        return parts
+    }
+
+    /// 键值对里分隔键与值的冒号：第一个**不在引号里**的冒号。
+    ///
+    /// 值本身可能带冒号（嵌套的 `headers: { Host: a.example.com }`），但键
+    /// 后面紧跟着的就是分隔符，扫到第一个即可；跳过引号内的冒号是为了名称
+    /// 里那种 `'剩余流量：3.11 TB'` 不把键切错。
+    private static func firstTopLevelColon(_ part: String) -> String.Index? {
+        var inSingle = false
+        var inDouble = false
+        for i in part.indices {
+            let ch = part[i]
+            if ch == "'" && !inDouble { inSingle.toggle(); continue }
+            if ch == "\"" && !inSingle { inDouble.toggle(); continue }
+            if ch == ":" && !inSingle && !inDouble { return i }
+        }
+        return nil
     }
 
     private static func unquote(_ s: String) -> String {
