@@ -1403,3 +1403,25 @@ api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
 修复：强制选择非空时优先以 `forced` 为准；没有强制时才回退 select 当前项/自动最优。
 
 提交：`6f04692`。
+
+---
+
+## 34. 测速策略与 mihomo 对比（2026-11-18）
+
+当前 Flame：
+
+- NE 每 20 秒自动测一次；自动组只测 url-test/fallback 成员
+- 手动测速 `probe` 会测全部已注册节点
+- 通过 `TsbridgeProxyTest(..., 5000)` / 原生 dialer probe
+- 结果写全局 `LatencyStore`，UI 读快照
+
+与 mihomo 的差异：
+
+- mihomo 每个组有独立 testURL/testTimeout/interval/expectedStatus
+- mihomo 有按节点延迟历史和 alive 状态；Flame 只有全局最近样本
+- mihomo 组内并发测速；Flame 之前 Go 节点是**串行**，手动测 100+ 节点会卡到分钟级
+- Flame 没有“打开策略组时自动测速”，需要点测速按钮或等 20 秒周期
+
+已改：`probeAll` 改为并发（最多 16 个同时），避免串行 5 秒超时叠加。
+
+仍未做：组级 testURL/interval、alive 历史、只测当前组、打开页面自动触发。

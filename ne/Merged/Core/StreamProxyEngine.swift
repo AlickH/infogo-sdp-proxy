@@ -519,27 +519,35 @@ final class StreamProxyEngine: TunnelEngine {
         }
 
         let target = probeTarget()
-        DispatchQueue.global(qos: .utility).async {
-            for (policy, handle) in snapshot {
+        // 与 mihomo 一致：所有成员并发测速，不要串行等 5 秒超时。
+        // 串行时手动测速 100+ 节点会卡到分钟级，用户看到的就是“测速很慢”。
+        let group = DispatchGroup()
+        let limit = DispatchSemaphore(value: 16)
+        for (policy, handle) in snapshot {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                limit.wait()
+                defer { limit.signal(); group.leave() }
                 let ms = TsbridgeProxyTest(handle, target.host, Int32(target.port), 5000)
                 LatencyStore.shared.report(engine: policy,
                                            rtt: ms < 0 ? nil : Double(ms) / 1000.0)
             }
-            let group = DispatchGroup()
-            for policy in nativePolicies {
-                group.enter()
+        }
+        for policy in nativePolicies {
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                limit.wait()
+                defer { limit.signal(); group.leave() }
                 let started = DialerRegistry.shared.probe(
                     policy: policy, host: target.host, port: UInt16(target.port)
                 ) { ms in
                     LatencyStore.shared.report(engine: policy,
                                                rtt: ms.map { $0 / 1000.0 })
-                    group.leave()
                 }
-                if !started { group.leave() }
+                if !started { }
             }
-            group.wait()
-            completion?()
         }
+        group.notify(queue: .global(qos: .utility)) { completion?() }
     }
 
     /// 延迟快照（策略名 → 秒），供 App 的「测速」面板读取。
