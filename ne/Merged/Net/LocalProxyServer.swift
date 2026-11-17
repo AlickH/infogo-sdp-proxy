@@ -451,7 +451,10 @@ final class LocalProxyServer: @unchecked Sendable {
                     // 每个目标一个物理网卡绑定的 UDP 出口，回包再封 SOCKS5 头给客户端。
                     Thread {
                         while self?.running == true {
-                            guard let r = transport.receive() else { break }
+                            guard let r = transport.receive() else {
+                                Diag.log("proxy", "[SOCKS5-UDP] 出口 \(host):\(p) 无回包/已关闭")
+                                break
+                            }
                             var header = Data([0, 0, 0, 1])
                             let ip = IPPrefix.parseIP(host) ?? 0
                             header.append(UInt8((ip >> 24) & 0xff))
@@ -529,6 +532,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 不支持 UDP")
                 return nil
             }
+            Diag.log("proxy", "[SOCKS5-UDP] 使用流式出口 \(policy) -> \(host):\(port)")
             LatencyStore.shared.recordSuccess(policy)
             return t
         case .tunnel(let e):

@@ -1058,3 +1058,12 @@ ancount=2
 ```
 
 DIRECT UDP ASSOCIATE 未回归；代理 UDP 仍待验证。
+
+### 17.3 代理 UDP 诊断
+
+给 SOCKS5 UDP 带流式出口增加日志：
+
+- `[SOCKS5-UDP] 使用流式出口 <policy> -> host:port`
+- `[SOCKS5-UDP] 出口 host:port 无回包/已关闭`
+
+用 Hysteria2 节点定向 `1.1.1.1:53` 复测仍超时，且日志没有出现“使用流式出口”，说明请求在规则/出口选择前就没有进入该分支；代理 UDP 仍未验证。
