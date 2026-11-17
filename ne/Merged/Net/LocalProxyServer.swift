@@ -520,6 +520,7 @@ final class LocalProxyServer: @unchecked Sendable {
         } else {
             outbound = engine.finalOutbound
         }
+        Diag.log("proxy", "[SOCKS5-UDP] 路由 \(host):\(port) -> \(outbound?.displayName ?? "DIRECT")")
         switch outbound {
         case .direct, .none:
             return DirectUDPTransport(host: host, port: port)

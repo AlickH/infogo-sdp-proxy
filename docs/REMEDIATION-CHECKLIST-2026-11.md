@@ -1077,3 +1077,13 @@ DIRECT UDP ASSOCIATE 未回归；代理 UDP 仍待验证。
 ```
 
 但既没有 `使用流式出口`，也没有 `无回包/已关闭`，说明请求进入了 UDP relay，但 `udpTransport(host:port)` 没有返回可用的流式 transport（或返回了 Direct 后无回包）。代理 UDP 仍未打通。
+
+### 17.5 代理 UDP 路由日志未出现
+
+在 `udpTransport` 入口增加路由日志后复测 Hysteria2 定向 UDP：
+
+```text
+[SOCKS5-UDP] datagram -> 1.1.1.1:53
+```
+
+仍然没有路由日志，说明 datagram 分支之后的 `udpTransport` 调用没有执行到，或 `self` 为空/旧代码仍在运行。代理 UDP 需要单独排查 relay 线程与实例生命周期，暂不继续宣称功能。
