@@ -504,6 +504,80 @@ final class DnsProxy {
         }
     }
 
+    private final class DoHState: @unchecked Sendable {
+        let lock = NSLock(); let sem = DispatchSemaphore(value: 0)
+        var sent = false, finished = false
+        var buffer = Data(); var result: Data?
+        func finish(_ d: Data?) {
+            lock.lock(); if finished { lock.unlock(); return }
+            finished = true; result = d; lock.unlock(); sem.signal()
+        }
+        func parseHTTP() -> Data? {
+            lock.lock(); defer { lock.unlock() }
+            let sep = Data([13,10,13,10])
+            guard let r = buffer.range(of: sep) else { return nil }
+            let head = String(data: buffer[..<r.lowerBound], encoding: .utf8) ?? ""
+            guard head.hasPrefix("HTTP/1.1 200") || head.hasPrefix("HTTP/1.0 200") else { return nil }
+            var body = Data(buffer[r.upperBound...])
+            var len: Int?
+            for line in head.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("content-length:") {
+                    len = Int(line.split(separator: ":")[1].trimmingCharacters(in: .whitespaces))
+                }
+            }
+            if let n = len, body.count >= n { return Data(body.prefix(n)) }
+            return nil
+        }
+    }
+
+    private static func askDoH(server: String, query: Data, timeout: Int) -> Data? {
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty,
+              let iface = PhysicalPath.shared.interface else { return nil }
+        let path = url.path.isEmpty ? "/dns-query" : url.path
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+        let tcp = NWProtocolTCP.Options(); tcp.noDelay = true
+        let params = NWParameters(tls: tls, tcp: tcp)
+        params.requiredInterface = iface
+        let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 443)) ?? 443
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
+        let state = DoHState()
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                state.lock.lock(); if state.sent { state.lock.unlock(); return }
+                state.sent = true; state.lock.unlock()
+                var req = "POST \(path) HTTP/1.1\r\nHost: \(host)\r\n"
+                req += "Content-Type: application/dns-message\r\n"
+                req += "Accept: application/dns-message\r\n"
+                req += "Content-Length: \(query.count)\r\nConnection: close\r\n\r\n"
+                var data = Data(req.utf8); data.append(query)
+                conn.send(content: data, completion: .contentProcessed { error in
+                    if error != nil { state.finish(nil); conn.cancel(); return }
+                    func readOnce() {
+                        conn.receive(minimumIncompleteLength: 1, maximumLength: 65535) {
+                            d, _, complete, _ in
+                            if let d { state.lock.lock(); state.buffer.append(d); state.lock.unlock() }
+                            if let body = state.parseHTTP() { state.finish(body); conn.cancel(); return }
+                            if complete { state.finish(nil); conn.cancel(); return }
+                            readOnce()
+                        }
+                    }
+                    readOnce()
+                })
+            case .failed(let e):
+                Diag.log("dns", "DoH 连接失败 \(host): \(e)")
+                state.finish(nil); conn.cancel()
+            default: break
+            }
+        }
+        conn.start(queue: .global(qos: .utility))
+        _ = state.sem.wait(timeout: .now() + TimeInterval(timeout + 1))
+        conn.cancel()
+        guard let r = state.result, validResponse(r, query: query) else { return nil }
+        return r
+    }
+
     private static func askDoT(server: String, query: Data, timeout: Int) -> Data? {
         guard let url = URL(string: server), let host = url.host, !host.isEmpty else {
             Diag.log("dns", "DoT 地址无效: \(server)"); return nil
@@ -566,6 +640,9 @@ final class DnsProxy {
     private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
         if server.hasPrefix("tls://") {
             return askDoT(server: server, query: query, timeout: timeout)
+        }
+        if server.hasPrefix("https://") {
+            return askDoH(server: server, query: query, timeout: timeout)
         }
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }

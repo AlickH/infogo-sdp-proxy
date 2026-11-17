@@ -680,7 +680,7 @@ lsof -nP -iTCP:11096
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
 - [~] 多级代理/relay：gost-relay outbound 已用本地 relay 服务端端到端验证（curl 200，client 74/target 933）；本地多级 relay 组未实现。
-- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 已通过设置入口和健康探测验证；DoH/DoQ 未做，DoT 连接复用未做。
+- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 与 HTTP/1.1 DoH 已通过设置入口和健康探测验证；DoQ/HTTP2/HTTP3 DoH、DoT 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [x] 更完整的 Rule Provider / Proxy Provider 管理：列表、刷新、删除、profile 引用检查已完成；版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
@@ -1319,3 +1319,26 @@ gost-relay outbound 的握手、请求转发、响应回程均通过。测试节
 - 规则集更新不重启 TUN：`ProviderRefresher` 只 post `.neProvidersRefreshed`，`MergedProvider` 收到后清缓存并 `refreshRuleTable()`，没有 stop/start 隧道
 
 P1-20 完成。
+
+---
+
+## 29. P2 DoH（2026-11-17，通过）
+
+设置 DNS 上游为：
+
+```text
+https://dns.alidns.com/dns-query
+```
+
+`state.json`：
+
+```text
+dns.upstreams: ["https://dns.alidns.com/dns-query","223.5.5.5"]
+dns.healthy:   ["https://dns.alidns.com/dns-query","223.5.5.5"]
+```
+
+`dig @198.18.0.2 example.com` 返回真实地址，HTTP 11096 仍 200。
+
+实现：`NWConnection` + `requiredInterface` 绑定物理网卡，TLS 后手写 HTTP/1.1 POST `application/dns-message`，解析 Content-Length 响应；不用 URLSession，避免 NE 内被自己的 TUN 接管。
+
+限制：HTTP/1.1 DoH；HTTP/2/HTTP/3 DoH、DoQ 未实现。测试后已清空 DNS 上游设置。
