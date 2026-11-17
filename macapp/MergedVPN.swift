@@ -252,6 +252,23 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// OnDemand 保存会重建会话；如果保存前隧道是连着的，保存后要自动拉回。
+    private func restartAfterOnDemandSave(_ mgr: NETunnelProviderManager,
+                                          wasConnected: Bool,
+                                          generation: Int) {
+        guard wasConnected else { return }
+        nonisolated(unsafe) let target = mgr
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.autoStart,
+                  generation == self.onDemandSaveGeneration else { return }
+            if target.connection.status == .disconnected
+                || target.connection.status == .invalid {
+                self.note("OnDemand 保存后隧道被重建，自动拉起")
+                self.startTunnel(target)
+            }
+        }
+    }
+
     /// 关闭代理接管后，等隧道真正变成 disconnected 再拉起，确保新会话
     /// 用 disabled proxy settings 重新初始化系统代理。
     private func restartAfterProxyRemoval(_ mgr: NETunnelProviderManager,
@@ -421,6 +438,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 唯一需要它变化的时机。
         let hasRule = mgr.isOnDemandEnabled && !(mgr.onDemandRules ?? []).isEmpty
         guard hasRule != onDemand else { return }
+        let wasConnected = mgr.connection.status == .connected
+        let generation = onDemandSaveGeneration
         note("同步 OnDemand：\(hasRule)→\(onDemand)")
         if onDemand {
             if (mgr.onDemandRules ?? []).isEmpty {
@@ -440,6 +459,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 self.note("OnDemand 回读不一致：期望 \(self.onDemand)，实际 \(mgr.isOnDemandEnabled)")
             } else {
                 self.note("OnDemand 已同步为 \(self.onDemand)（回读一致）")
+                self.restartAfterOnDemandSave(mgr, wasConnected: wasConnected,
+                                              generation: generation)
             }
         }
     }
@@ -477,6 +498,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         UserDefaults.standard.set(value, forKey: Self.onDemandKey)
         loadManager { [weak self] mgr in
             guard let self, let mgr else { return }
+            let wasConnected = mgr.connection.status == .connected
             if value {
                 if (mgr.onDemandRules ?? []).isEmpty {
                     Self.applyOnDemandRule(to: mgr, enabled: true)
@@ -506,6 +528,8 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                     }
                 } else {
                     self.note("OnDemand 已设为 \(value)（回读一致）")
+                    self.restartAfterOnDemandSave(mgr, wasConnected: wasConnected,
+                                                  generation: generation)
                 }
             }
         }

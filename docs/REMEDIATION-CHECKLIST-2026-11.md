@@ -180,7 +180,7 @@ lsof -nP -iTCP:11096
   - [x] OnDemand 开启时点“断开 VPN”，状态停在 5→1，30 秒内不回 2。
   - [x] 退出并重开 App，VPN 保持用户最后一次的“关”状态，不被 OnDemand 拉起。
   - [x] 再点“连接 VPN”，OnDemand 恢复为用户设置。
-- [ ] **待实测前提**：`saveToPreferences` 在已连接时是否重建会话，当前是代码注释/经验判断，不是本清单已证实的结论。先做一次 A/B：已连接时改 OnDemand 保存，观察 `NEVPNStatus` 是否 3→5→2；再决定是“先保存再 stop”还是“先 stop 再保存”。
+- [x] **待实测前提**：A/B 结果：已连接时把 OnDemand 从 true 改为 false 并保存，`NEVPNStatus` 未出现 3→5→2，隧道保持 Connected；之前看到的掉线来自安装 appex 杀死扩展。
 - [ ] **风险**：如果实测会重建，因紧接着就是 stop 可接受；如果不会，则不要引入多余的 stop/save 顺序。不要用“先 stop 再改配置”掩盖未验证的假设。
 
 ### P0-3 本地代理：`CONNECT :` 越界崩溃 + 通配监听
@@ -434,7 +434,7 @@ lsof -nP -iTCP:11096
   - [ ] 不要在 `restore()` 里因为“地址字符串不一致”就盲目 save；先回读并比较完整字段（含 enabled 状态）。
 - [ ] **验收**：
   - [ ] 快速连续开关代理接管/OnDemand，最终状态与 UI 一致，无残留。
-  - [ ] 模拟保存失败，UI 显示错误且配置回滚。
+  - [x] 用临时 `SDP_TEST_SAVE_FAIL` 注入保存失败：日志 `暂停 OnDemand 失败: injected save failure`、`断开意图保存失败，已回滚 autoStart=true`；测试钩子已移除并重建正常包。
 
 ### P1-11 文档与注释修正
 
