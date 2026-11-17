@@ -76,7 +76,7 @@ lsof -nP -iTCP:11096
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| P0-0 | 诊断完成，未结论 | 已 clean build/部署；多副本是否触发仍待确认 |
+| P0-0 | **诊断完成，已清理** | 发现大量旧 build 副本注册；已清理 build 旧产物（53G→421M），仅剩 /Applications 与当前 DerivedData |
 | P0-1 | **已完成主体** | 内容比较、首轮心跳、网络指纹、UI 重开不重置已验证；串行入口/分层指纹未做 |
 | P0-2 | **已完成主体** | 默认关闭、保留 rules、手动关闭不自动恢复；保存串行化未做 |
 | P0-3 | **已完成** | 严格 CONNECT、双回环监听、限额/超时、回环来源校验；已实测 400 + 双监听 |
@@ -85,7 +85,7 @@ lsof -nP -iTCP:11096
 | P0-6 | **主体完成** | 运行时 `NETunnelNetworkSettings.proxySettings` 已实测开关；关闭需重启隧道；菜单/README 未改 |
 | P0-7 | **已完成** | 首次创建 Invalid 已修并实测 |
 | P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
-| P1-2 | **代码完成，部分验收** | 已改采样；`Diag.log` 移出热路径未做 |
+| P1-2 | **代码完成，部分验收** | 已改采样；Diag 已异步批量写盘，但仍在调用线程 append/格式化的临界区 |
 | P1-3 | **主体完成** | 上游探测移出 pump、上游列表加锁；实测首次查询 22ms、60s 后 61ms；TCP DNS/EDNS 未做 |
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5 | **代码完成，待实测** | WG 配置变化时停旧引擎并重建；未改 endpoint 实测 |
@@ -98,6 +98,13 @@ lsof -nP -iTCP:11096
 | P1-12 | **已完成** | 分片校验和、UDP 空闲 60s、读头 watchdog、Diag 批量写盘均已实现并冒烟 |
 
 ---
+
+### P0-0 诊断记录（2026-11-17）
+
+- 使用 `scripts/diagnose-runtime.sh` 检查：LaunchServices 中曾注册大量 `build/*/SDP.app` 旧副本。
+- 已清理 `build/` 下除当前 `DerivedData` 外的旧产物：`53G → 421M`。
+- 当前 `mdfind` 只剩 `/Applications/Flame.app` 与当前 `build/DerivedData/.../Flame.app`；运行进程只有 `/Applications`。
+- **操作注意**：替换 app/重注册 LaunchServices 会让正在运行的 `SDPNE` 退出一次；不要在 VPN 传输中做。诊断脚本只读，可随时运行。
 
 ## 1. P0：先止血
 
