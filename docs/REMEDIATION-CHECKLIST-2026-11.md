@@ -93,7 +93,7 @@ lsof -nP -iTCP:11096
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP、长连接 relay 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-14 | **已完成** | 默认 fake-IP 过滤：NTP/STUN/Captive/本地域返回真实 IP；captive/time/stun 实测非 198.18，gmail 仍 fake |
-| P1-15 | **部分完成** | state.json metrics 已有 DNS 上游/fake-IP/NAT/收发计数；连接数、上游冷却、generation 未加 |
+| P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
 | P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
@@ -631,7 +631,7 @@ lsof -nP -iTCP:11096
 
 - [ ] **P1-13 → 合并到 §11.2 P1-23**：IPv6 与泄漏验证（避免重复任务）。
 - [x] **P1-14 fake-IP 默认过滤表**：已加入 `*.local/.lan/.arpa`、NTP、STUN、Captive 探测默认项；`captive.apple.com`/`time.apple.com`/`stun.l.google.com` 返回真实地址，`imap.gmail.com` 仍返回 fake-IP。
-- [~] **P1-15 可观测指标**：`state.json.metrics` 已暴露 DNS 上游、fake-IP 池、NAT 表、收发包数；连接数/上游冷却/网络设置 generation 仍未加。
+- [x] **P1-15 可观测指标**：`state.json` 已暴露 DNS 上游/健康状态、fake-IP 池、NAT 表、收发计数、stream TCP/UDP 连接数、socksPort、networkGeneration。
 - [ ] **P1-16 → 合并到 §11.2 P1-24**：日志脱敏与配置安全（避免重复任务）。
 - [ ] **P1-17 → 合并到 §11.2 P1-21**：热更新连接语义与优雅关闭（避免重复任务）。
 - [x] **P1-18 控制接口暴露面**：11095/11096 仍为回环代理；hev 内部 `127.0.0.1:12001` 已改为随机 username/password，未认证客户端收到 `No authentication method was acceptable`。

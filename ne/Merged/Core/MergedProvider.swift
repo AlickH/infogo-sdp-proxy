@@ -24,6 +24,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var engineStatus: [String: [String: Any]] = [:]
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
     private var appliedFingerprint: String?
+    /// 成功下发网络设置的次数，供 state.json 判断 generation。
+    private var networkGeneration = 0
     /// 诊断定时器计数，用于控制探测频率
     private var probeTick = 0
     /// 自动选择组（url-test / fallback / smart）引用的节点名。
@@ -289,6 +291,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
+            self.networkGeneration += 1
             // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
             d.startDNS()
             d.start(configs: configs) { startError in
@@ -498,6 +501,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.appliedFingerprint = fingerprint
+            self.networkGeneration += 1
                 self.dispatcher?.startDNS()
                 Diag.log("merged", "热更新完成 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
@@ -945,6 +949,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
+            self.networkGeneration += 1
             Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
         }
     }
@@ -972,6 +977,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             "requests": RequestLog.shared.snapshot(),
             // 数据面指标：连接/fake-IP/NAT/上游状态，供诊断页和日志对账。
             "metrics": dispatcher?.metrics() ?? [:],
+            "dns": dispatcher?.dnsMetrics() ?? [:],
+            "stream": streamEngine?.metrics() ?? [:],
+            "networkGeneration": networkGeneration,
         ]
         SharedStore.writeState(payload)
     }
@@ -1516,6 +1524,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 Diag.log("merged", "更新网络设置失败: \(error.localizedDescription)")
             } else {
                 self?.appliedFingerprint = fingerprint
+                self?.networkGeneration += 1
                 Diag.log("merged", "网络设置已更新 " +
                          list.map { "\($0.name)=\($0.addresses.count)地址/\($0.routes.count)路由" }
                              .joined(separator: " "))

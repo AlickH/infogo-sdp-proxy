@@ -219,6 +219,10 @@ final class PacketDispatcher {
         return parts.joined(separator: "|")
     }
 
+    func dnsMetrics() -> [String: Any] {
+        dnsProxy?.metrics() ?? [:]
+    }
+
     /// 供 state.json 暴露的运行时指标；不参与数据面判定。
     func metrics() -> [String: Any] {
         lock.lock()

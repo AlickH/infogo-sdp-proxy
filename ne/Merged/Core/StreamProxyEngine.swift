@@ -46,6 +46,7 @@ final class StreamProxyEngine: TunnelEngine {
     /// UDP 5-tuple 会话：key = policy|src:port|dst:port
     private var udpFlows: [String: UDPFlow] = [:]
     private let udpLock = NSLock()
+    private var activeConnections = 0
     private var udpSweep: DispatchSourceTimer?
     private static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)
@@ -667,6 +668,18 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 原生转发的串行队列。所有 fd 事件与 NWConnection 回调都在这里，
     /// 不额外占线程（事件驱动），也不会和 hev 的线程抢资源。
+    /// 供 state.json 暴露的内部 SOCKS5 桥指标。
+    func metrics() -> [String: Any] {
+        lock.lock()
+        let tcp = activeConnections
+        lock.unlock()
+        udpLock.lock()
+        let udp = udpFlows.count
+        udpLock.unlock()
+        return ["activeTcpConnections": tcp, "activeUDPFlows": udp,
+                "socksPort": socksPort]
+    }
+
     static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
 
     // MARK: - 接收 hev 交出的 SOCKS5 连接
@@ -794,7 +807,11 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     private func handleSocks(_ client: Int32) {
-        defer { close(client) }
+        lock.lock(); activeConnections += 1; lock.unlock()
+        defer {
+            close(client)
+            lock.lock(); activeConnections -= 1; lock.unlock()
+        }
 
         func readExactly(_ n: Int) -> Data? {
             var out = Data()

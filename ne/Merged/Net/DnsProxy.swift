@@ -375,6 +375,18 @@ final class DnsProxy {
         return true
     }
 
+    func metrics() -> [String: Any] {
+        upstreamsLock.lock()
+        let all = upstreams
+        let healthy = usableUpstreams ?? []
+        let checked = upstreamsCheckedAt?.timeIntervalSince1970 ?? 0
+        let refreshing = healthRefreshScheduled
+        upstreamsLock.unlock()
+        return ["upstreams": all, "healthy": healthy,
+                "checkedAt": checked, "refreshing": refreshing,
+                "fakeIPCount": pool.count]
+    }
+
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
     /// 探测哪些上游当前可用。
     ///
