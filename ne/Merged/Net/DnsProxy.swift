@@ -394,9 +394,21 @@ final class DnsProxy {
         let checked = upstreamsCheckedAt?.timeIntervalSince1970 ?? 0
         let refreshing = healthRefreshScheduled
         upstreamsLock.unlock()
+        var cooling: [[String: Any]] = []
+        cooldownLock.lock()
+        let now = Date()
+        for (server, entry) in upstreamCooldown where entry.until > now {
+            cooling.append([
+                "server": server,
+                "failures": entry.failures,
+                "retryIn": Int(entry.until.timeIntervalSince(now).rounded(.up)),
+            ])
+        }
+        cooldownLock.unlock()
+        cooling.sort { (($0["server"] as? String) ?? "") < (($1["server"] as? String) ?? "") }
         return ["upstreams": all, "healthy": healthy,
                 "checkedAt": checked, "refreshing": refreshing,
-                "fakeIPCount": pool.count]
+                "fakeIPCount": pool.count, "cooling": cooling]
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。

@@ -391,6 +391,12 @@ struct DiagnosticsPane: View {
                 LabeledContent("上游", value: (dns["upstreams"] as? [String] ?? []).joined(separator: ", "))
                 LabeledContent("健康", value: (dns["healthy"] as? [String] ?? []).joined(separator: ", "))
                 LabeledContent("刷新中", value: "\(dns["refreshing"] ?? "-")")
+                let cooling = dns["cooling"] as? [[String: Any]] ?? []
+                if !cooling.isEmpty {
+                    LabeledContent("冷却", value: cooling.map {
+                        "\($0["server"] as? String ?? "?") (\($0["failures"] ?? "?") 次, \($0["retryIn"] ?? "?")s)"
+                    }.joined(separator: "；"))
+                }
             }
             Section("订阅刷新") {
                 LabeledContent("最近刷新", value: "\(providers["lastRefresh"] ?? "-")")
