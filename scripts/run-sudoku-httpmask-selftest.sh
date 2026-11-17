@@ -30,12 +30,12 @@ PY
 
 echo "==> 编译 Sudoku 探针"
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
-    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
-    ne/Proxy/SudokuEd25519.swift \
-    ne/Proxy/MieruLowEntropy.swift ne/Proxy/MieruTrafficPattern.swift \
-    ne/Proxy/MieruUDPTransport.swift \
+    ne/Proxy/SDP/SDPDialer.swift ne/Proxy/Sudoku/SudokuDialer.swift ne/Proxy/Sudoku/SudokuTunnel.swift ne/Proxy/Sudoku/SudokuMultiplex.swift \
+    ne/Proxy/Sudoku/SudokuEd25519.swift \
+    ne/Proxy/Mieru/MieruDialer.swift ne/Proxy/Mieru/MieruLowEntropy.swift ne/Proxy/Mieru/MieruTrafficPattern.swift \
+    ne/Proxy/Mieru/MieruUDPTransport.swift \
     Tools/SudokuSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"
@@ -66,8 +66,11 @@ python3 "$D/tcp_echo.py" > "$D/tcp_echo.log" 2>&1 &
 ECHO_PID=$!
 SERVER_PID=""
 cleanup() {
-    [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
-    [ -n "$ECHO_PID" ] && kill "$ECHO_PID" 2>/dev/null || true
+    # 用 if 而不是 `[ -n "$x" ] && kill`：后者在变量为空时整行返回 1，
+    # 配合 set -e 会让脚本以非 0 退出——即使所有用例都 PASS（trap 里最后
+    # 一条命令的返回值就是退出码）。之前就是这个假失败。
+    if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi
+    if [ -n "$ECHO_PID" ]; then kill "$ECHO_PID" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 for _ in $(seq 1 100); do grep -q ready "$D/tcp_echo.log" 2>/dev/null && break; sleep 0.05; done

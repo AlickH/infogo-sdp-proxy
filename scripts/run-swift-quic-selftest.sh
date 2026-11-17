@@ -10,6 +10,7 @@
 # 不启动 VPN。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/swift-quic-selftest"
 mkdir -p "$D"
@@ -44,7 +45,7 @@ fi
 
 echo "==> 编译 SwiftQUIC 探针"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
     -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 
 cat > "$D/bridge.h" <<'H'
@@ -53,8 +54,8 @@ H
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy/SwiftQUIC \
-    ne/Proxy/ProxyStream.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift \
     ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \

@@ -9,7 +9,7 @@
 #       echo    —— TCP 回显
 #       tlsfake —— 先发伪造 TLS 1.3 ServerHello + 一条完整应用数据记录再回显，
 #                  用来触发并验证 vision 的 Direct（绕过外层 TLS）切换
-#   - 客户端：ne/Proxy/RealityTLS.mm + RealityVision.swift + VLESSProtocol.swift
+#   - 客户端：ne/Proxy/Reality/RealityTLS.mm + RealityVision.swift + VLESSProtocol.swift
 #     编译成命令行自检程序（与 App 用同一份源码）。
 #
 # 覆盖：
@@ -20,6 +20,7 @@
 #   5) REALITY + VLESS（无 flow）1MB 回显
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 mkdir -p build
 
@@ -95,14 +96,14 @@ grep -q "started" build/reality-server.log || { echo "xray 服务端启动失败
 
 echo "=== 编译原生客户端自检程序（与 App 同一份源码）==="
 FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I ne/Proxy -I "$FW/Headers" \
-    -c ne/Proxy/RealityTLS.mm -o build/RealityTLS.o
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/Reality/RealityTLS.mm -o build/RealityTLS.o
 swiftc -O -swift-version 6 -strict-concurrency=minimal \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy -I "$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     Tools/RealitySelfTest/main.swift \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Proxy/VLESSProtocol.swift ne/Proxy/RealityVision.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/Reality/RealityVision.swift \
     build/RealityTLS.o \
     -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
     -framework Network -lc++ -o build/reality-selftest
@@ -113,7 +114,11 @@ run_test() {
     echo "--- $label ---"
     CLIENT_LOG="build/reality-client-$log.log"
     set +e
-    RV_DEBUG=1 RTL_DEBUG=1 "$ROOT/build/reality-selftest" "$@" > "$CLIENT_LOG" 2>&1
+    # 日志走 SDP_REALITY_LOG 显式指定的文件：默认路径在 NE 容器里，
+    # 自检进程读不到（RTL_DEBUG 那个环境变量早已随 RTLLog 改造失效）。
+    rm -f "$CLIENT_LOG"
+    RV_DEBUG=1 SDP_REALITY_LOG="$CLIENT_LOG" \
+        "$ROOT/build/reality-selftest" "$@" >> "$CLIENT_LOG" 2>&1
     local rc=$?
     set -e
     grep -E "PASS|FAIL|sent |mode=" "$CLIENT_LOG" || true

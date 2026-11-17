@@ -9,6 +9,7 @@
 # 依赖 build/servers/mihomo/mihomo；可用 MIHOMO=... 指定别的二进制。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 mkdir -p build/vmess
 
@@ -30,13 +31,13 @@ PYPORT
 echo "==> 编译 VMessDialer 自检"
 swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
-    -I ne/Proxy \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Proxy/VLESSProtocol.swift ne/Proxy/SOCKS5Address.swift \
-    ne/Proxy/SSRDialer.swift ne/Proxy/VMessCrypto.swift \
-    ne/Proxy/VMessDialer.swift ne/Proxy/AESECB.swift \
-    ne/Proxy/TransportLayer.swift ne/Proxy/WebSocket.swift \
-    ne/Proxy/GRPCTransport.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/Core/SOCKS5Address.swift \
+    ne/Proxy/SSRDialer.swift ne/Proxy/VMess/VMessCrypto.swift \
+    ne/Proxy/VMess/VMessDialer.swift ne/Proxy/Core/AESECB.swift \
+    ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/GRPCTransport.swift \
     Tools/VMessSelfTest/main.swift \
     -framework Network -framework Security -framework Foundation \
     -o build/vmess/vmess-selftest

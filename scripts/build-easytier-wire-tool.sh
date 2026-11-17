@@ -7,6 +7,7 @@
 # quic:// 传输复用同一份 SwiftQUICConnection，所以 CLI 必须链上桥接对象。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 
 if [[ $# -ne 2 ]]; then
@@ -23,13 +24,13 @@ mkdir -p "$(dirname "$OUT")" "$BRIDGE_DIR"
 printf '#import "QUICTLSBridge.h"\n' > "$BRIDGE_DIR/bridge.h"
 
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-  -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+  "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
   -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$BRIDGE_DIR/QUICTLSBridge.o"
 
 xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
   -import-objc-header "$BRIDGE_DIR/bridge.h" \
-  -I ne/Proxy/SwiftQUIC \
-  ne/Proxy/ProxyStream.swift \
+  "${SELFTEST_INCLUDES[@]}" \
+  ne/Proxy/Core/ProxyStream.swift \
   ne/Proxy/SwiftQUIC/QUICVarint.swift \
   ne/Proxy/SwiftQUIC/QUICCrypto.swift \
   ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \

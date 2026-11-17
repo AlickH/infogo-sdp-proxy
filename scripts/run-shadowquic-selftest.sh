@@ -6,6 +6,7 @@
 # 另用错误口令确认 JLS 认证失败时握手被服务端拒绝。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/shadowquic-tcp-selftest"
 mkdir -p "$D"
@@ -38,21 +39,21 @@ echo "==> 编译 ShadowQuic 服务端与 Swift 客户端"
 FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 FWDIR="$(dirname "$FW")"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
     -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 cat > "$D/bridge.h" <<'H'
 #import "QUICTLSBridge.h"
 H
 swiftc -O -swift-version 5 -parse-as-library \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy/SwiftQUIC \
-    ne/Proxy/ProxyStream.swift \
-    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
-    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
-    ne/Proxy/SudokuEd25519.swift ne/Proxy/MieruLowEntropy.swift \
-    ne/Proxy/MieruTrafficPattern.swift ne/Proxy/MieruUDPTransport.swift \
-    ne/Proxy/SOCKS5Address.swift \
+    ne/Proxy/SDP/SDPDialer.swift ne/Proxy/Sudoku/SudokuDialer.swift ne/Proxy/Sudoku/SudokuTunnel.swift ne/Proxy/Sudoku/SudokuMultiplex.swift \
+    ne/Proxy/Sudoku/SudokuEd25519.swift ne/Proxy/Mieru/MieruDialer.swift ne/Proxy/Mieru/MieruLowEntropy.swift \
+    ne/Proxy/Mieru/MieruTrafficPattern.swift ne/Proxy/Mieru/MieruUDPTransport.swift \
+    ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
     ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \
@@ -61,8 +62,8 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/SwiftQUIC/QUICPlaintextHandshake.swift \
     ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift \
     ne/Proxy/SwiftQUIC/QUICConnection.swift ne/Proxy/SwiftQUIC/QUICStream.swift \
-    ne/Proxy/ShadowQUICClient.swift ne/Proxy/ShadowQUICDialer.swift \
-    ne/Proxy/ShadowQUICUDPTransport.swift \
+    ne/Proxy/ShadowQUIC/ShadowQUICClient.swift ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift \
+    ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift \
     Tools/ShadowQUICClientTest.swift "$D/QUICTLSBridge.o" \
     -F "$FWDIR" -framework SDPTransport -lc++ \
     -Xlinker -rpath -Xlinker "$FWDIR" \

@@ -14,6 +14,7 @@
 # 缺失 v1 时脚本会从 build/servers/hysteria-v1-src 编译（需要 Go 1.20 工具链）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/hysteria-selftest"
 mkdir -p "$D"
@@ -77,10 +78,10 @@ fi
 echo "==> 编译 Hysteria 原生探针"
 FW_HEADERS="$FW/Headers"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -Ine/Proxy -I"$FW_HEADERS" \
-    -c ne/Proxy/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
+    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
+    -c ne/Proxy/Hysteria/HysteriaQUICC.mm -o "$D/HysteriaQUICC.o"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -Ine/Proxy/SwiftQUIC -I"$FW_HEADERS" \
+    "${SELFTEST_INCLUDES[@]}" -I"$FW_HEADERS" \
     -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 
 cat > "$D/bridge.h" <<'EOF'
@@ -110,12 +111,12 @@ EOF
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy -I ne/Proxy/SwiftQUIC -I "$FW_HEADERS" \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
+    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
-    ne/Proxy/Hysteria2Dialer.swift ne/Proxy/Hysteria1Dialer.swift \
-    ne/Proxy/Hysteria2H3.swift ne/Proxy/Hysteria2SwiftClient.swift \
-    ne/Proxy/Hysteria1SwiftClient.swift \
+    ne/Proxy/Hysteria/Hysteria2Dialer.swift ne/Proxy/Hysteria/Hysteria1Dialer.swift \
+    ne/Proxy/Hysteria/Hysteria2H3.swift ne/Proxy/Hysteria/Hysteria2SwiftClient.swift \
+    ne/Proxy/Hysteria/Hysteria1SwiftClient.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
     ne/Proxy/SwiftQUIC/QUICSessionCache.swift ne/Proxy/SwiftQUIC/QUICPacket.swift \

@@ -11,6 +11,7 @@
 #   MASQUE_PYTHON=build/masque-venv/bin/python ./scripts/run-masque-selftest.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 mkdir -p build
 
 PY="${MASQUE_PYTHON:-python3}"
@@ -54,11 +55,11 @@ build_client() {
     D="build/masque"
     mkdir -p "$D"
     CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-              -Ine/Proxy -Ine/Proxy/SwiftQUIC -I"$FW/Headers")
+              "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers")
     clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
         -o "$D/QUICTLSBridge.o"
-    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/HTTP2TLS.mm -o "$D/HTTP2TLS.o"
-    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/MASQUEC.mm -o "$D/MASQUEC.o"
+    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/HTTP2/HTTP2TLS.mm -o "$D/HTTP2TLS.o"
+    clang++ "${CXXFLAGS[@]}" -c ne/Proxy/MASQUE/MASQUEC.mm -o "$D/MASQUEC.o"
     clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
         -c Tools/MASQUESelfTest/main.mm -o "$D/masque-main.o"
     clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
@@ -82,18 +83,18 @@ build_client() {
         ne/Proxy/SwiftQUIC/QUICHuffman.swift
         ne/Proxy/SwiftQUIC/QUICH3QPACK.swift
         ne/Proxy/SwiftQUIC/QUICH3.swift
-        ne/Proxy/MASQUELog.swift
-        ne/Proxy/HTTP2Client.swift
-        ne/Proxy/MASQUETransport.swift
-        ne/Proxy/MASQUEH2Transport.swift
-        ne/Proxy/MASQUECore.swift
+        ne/Proxy/MASQUE/MASQUELog.swift
+        ne/Proxy/HTTP2/HTTP2Client.swift
+        ne/Proxy/MASQUE/MASQUETransport.swift
+        ne/Proxy/MASQUE/MASQUEH2Transport.swift
+        ne/Proxy/MASQUE/MASQUECore.swift
     )
     link_swift() {
         local out="$1"; shift
         swiftc -swift-version 6 -O -suppress-warnings \
             -Xfrontend -strict-concurrency=minimal \
             -import-objc-header Tools/MASQUEBridge.h \
-            -I ne/Proxy -I ne/Proxy/SwiftQUIC -Ine -I"$FW/Headers" \
+            "${SELFTEST_INCLUDES[@]}" -Ine -I"$FW/Headers" \
             -F"$FWDIR" "$@" \
             "$D/MASQUEC.o" "$D/QUICTLSBridge.o" "$D/HTTP2TLS.o" \
             -framework SDPTransport -framework Foundation -framework Network \
@@ -102,17 +103,17 @@ build_client() {
     }
 
     echo "==> 编译 C 层 + Swift 栈（H3 / h2 都在 Swift）"
-    link_swift "$D/masque-selftest" ne/Proxy/ProxyStream.swift "${STACK[@]}" \
+    link_swift "$D/masque-selftest" ne/Proxy/Core/ProxyStream.swift "${STACK[@]}" \
         "$D/masque-main.o"
-    link_swift "$D/masque-ip-selftest" ne/Proxy/ProxyStream.swift "${STACK[@]}" \
+    link_swift "$D/masque-ip-selftest" ne/Proxy/Core/ProxyStream.swift "${STACK[@]}" \
         "$D/masque-ip-main.o"
     # Swift 层：直接编译真实的 MASQUEDialer.swift（协议桩在自检文件里）。
     link_swift "$D/masque-swift-selftest" Tools/MASQUESwiftSelfTest/main.swift \
-        ne/Proxy/MASQUEDialer.swift "${STACK[@]}"
+        ne/Proxy/MASQUE/MASQUEDialer.swift "${STACK[@]}"
     # CONNECT-IP 引擎：真实 MASQUEEngine.swift + EngineProtocol.swift + Diag.swift。
-    link_swift "$D/masque-engine-selftest" ne/Merged/EngineProtocol.swift \
-        ne/Merged/Diag.swift ne/Merged/MASQUEEngine.swift \
-        Tools/MASQUEEngineSelfTest/main.swift ne/Proxy/ProxyStream.swift \
+    link_swift "$D/masque-engine-selftest" ne/Merged/Core/EngineProtocol.swift \
+        ne/Merged/Core/Diag.swift ne/Proxy/MASQUE/MASQUEEngine.swift \
+        Tools/MASQUEEngineSelfTest/main.swift ne/Proxy/Core/ProxyStream.swift \
         "${STACK[@]}"
 }
 

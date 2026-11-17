@@ -1,5 +1,5 @@
 #!/bin/bash
-# 构建 libssh2 静态库（macOS arm64），给 ne/Proxy/SSHClient.mm 用。
+# 构建 libssh2 静态库（macOS arm64），给 ne/Proxy/SSH/SSHClient.mm 用。
 #
 # 为什么不链接系统库：macOS 不提供 libssh2——SDK 里没有 libssh2.h，
 # /usr/lib 与 dyld 共享缓存里也没有 libssh2.dylib（脚本会先校验这一点）。

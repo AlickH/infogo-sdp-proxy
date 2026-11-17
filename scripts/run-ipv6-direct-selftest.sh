@@ -12,14 +12,14 @@ mkdir -p build
 echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
   -import-objc-header Tools/hev_test_bridge.h -Xcc -Ine \
-  ne/Merged/EngineProtocol.swift ne/Merged/SourceRewriter.swift \
-  ne/Merged/UDPFlow.swift ne/Merged/DirectEgress.swift \
-  ne/Merged/StreamProxyEngine.swift ne/Merged/PacketDispatcher.swift \
-  ne/Merged/Diag.swift ne/Merged/DnsProxy.swift ne/Merged/DnsMessage.swift \
-  ne/Merged/SystemDNS.swift ne/Merged/RejectResponder.swift \
-  ne/Merged/LatencyStore.swift \
-  ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-  ne/Proxy/NativeRelay.swift \
+  ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
+  ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
+  ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/PacketDispatcher.swift \
+  ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift ne/Merged/Net/DnsMessage.swift \
+  ne/Merged/Net/SystemDNS.swift ne/Merged/Net/RejectResponder.swift \
+  ne/Merged/Core/LatencyStore.swift \
+  ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+  ne/Proxy/Core/NativeRelay.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
   -F Vendor/Tsbridge.xcframework/macos-arm64_x86_64 -framework Tsbridge \

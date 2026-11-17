@@ -2,6 +2,7 @@
 # 编译 KCP 代理验收 CLI（Vendor/SpotierCore + SwiftQUIC 依赖）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 OUT="${1:-$ROOT/build/et-kcpproxy/kcp-proxy-test}"
 FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
@@ -10,12 +11,12 @@ BRIDGE_DIR="$(dirname "$OUT")/quic-bridge"
 mkdir -p "$(dirname "$OUT")" "$BRIDGE_DIR"
 printf '#import "QUICTLSBridge.h"\n' > "$BRIDGE_DIR/bridge.h"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-  -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+  "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
   -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$BRIDGE_DIR/QUICTLSBridge.o"
 xcrun swiftc -O -swift-version 5 -parse-as-library -strict-concurrency=minimal \
   -import-objc-header "$BRIDGE_DIR/bridge.h" \
-  -I ne/Proxy/SwiftQUIC \
-  ne/Proxy/ProxyStream.swift \
+  "${SELFTEST_INCLUDES[@]}" \
+  ne/Proxy/Core/ProxyStream.swift \
   ne/Proxy/SwiftQUIC/QUICVarint.swift \
   ne/Proxy/SwiftQUIC/QUICCrypto.swift \
   ne/Proxy/SwiftQUIC/QUICCongestionControl.swift \

@@ -11,6 +11,7 @@
 # 每条组合 64 / 1200 / 8192 / 65536B 回显逐字节一致。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 mkdir -p build/ssr
 
 PY="${SSR_PYTHON:-python3}"
@@ -41,9 +42,9 @@ PYPORT
 echo "==> 编译 SSRDialer 自检"
 swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
-    -I ne/Proxy \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Proxy/SOCKS5Address.swift ne/Proxy/SSRDialer.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/SSRDialer.swift \
     Tools/SSRSelfTest/main.swift \
     -framework Network -framework Security -framework Foundation \
     -o build/ssr/ssr-selftest

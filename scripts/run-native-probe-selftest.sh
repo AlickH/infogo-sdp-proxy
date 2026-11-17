@@ -2,6 +2,7 @@
 # 原生延迟探测自检：本地 SOCKS5 服务端 + DialerRegistry.probe。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 mkdir -p build
 python3 Tools/SOCKS5TestServer.py >/tmp/native-probe-server.log 2>&1 &
 SERVER_PID=$!
@@ -11,31 +12,31 @@ for _ in $(seq 1 20); do
     sleep 0.1
 done
 FWDIR="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
-CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17 -Ine/Proxy -Ine/Proxy/SwiftQUIC
+CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}"
           -I"$FWDIR/SDPTransport.framework/Headers" -IVendor/libssh2/include)
 PROBE_OBJS=()
-for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2TLS.mm \
-          ne/Proxy/HysteriaQUICC.mm ne/Proxy/RealityTLS.mm \
-          ne/Proxy/MASQUEC.mm ne/Proxy/SSHClient.mm; do
+for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
+          ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/Reality/RealityTLS.mm \
+          ne/Proxy/MASQUE/MASQUEC.mm ne/Proxy/SSH/SSHClient.mm \
+          ne/Merged/OpenVPNTLS.mm; do
     obj="build/native-probe-$(basename "$mm" .mm).o"
     clang++ "${CXXFLAGS[@]}" -c "$mm" -o "$obj"
     PROBE_OBJS+=("$obj")
 done
 if ! swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/*.swift ne/Proxy/SwiftQUIC/*.swift ne/Proxy/KCPTun/*.swift \
-    Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
-    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
-    macapp/Core/NativeProxyTypes.swift \
-    macapp/Core/RuleStore.swift macapp/Core/SharedStore.swift macapp/Core/Config.swift \
-    macapp/Core/SharedToken.swift macapp/Core/RSA.swift \
-    macapp/Core/Gateway.swift macapp/Core/DNS.swift macapp/Core/Streams.swift \
+    ${PROXY_SOURCES} \
+    "${SELFTEST_NE_SOURCES[@]}" \
     Tools/NativeProbeSelfTest.swift \
     "${PROBE_OBJS[@]}" \
     Vendor/libssh2/lib/libssh2.a \
+    -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml -lresolv \
     -import-objc-header ne/bridge.h \
     -framework NetworkExtension -framework Network \
-    -F "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" -framework SDPTransport -lc++ \
-    -Xlinker -rpath -Xlinker "$PWD/Vendor/SDPTransport.xcframework/macos-arm64" \
+    -F "$SELFTEST_TRANSPORT_FW" -framework SDPTransport \
+    -F "$SELFTEST_TSBRIDGE_FW" -framework Tsbridge \
+    -lc++ \
+    -Xlinker -rpath -Xlinker "$SELFTEST_TRANSPORT_FW" \
+    -Xlinker -rpath -Xlinker "$SELFTEST_TSBRIDGE_FW" \
     -o build/native-probe-selftest 2>/tmp/native-probe-build.log; then
     grep -E "error:" /tmp/native-probe-build.log | head -8
     exit 1

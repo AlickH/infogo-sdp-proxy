@@ -35,7 +35,7 @@ echo "==> 服务端：$("$OPENVPN" --version | head -1)"
 # ── 编译自检工具 ────────────────────────────────────────────────────────
 echo "==> 编译 LZO 向量自检"
 xcrun swiftc -O -swift-version 5 \
-    ne/Merged/OVPNLZO.swift Tools/OVPNLZOSelfTest.swift \
+    ne/Proxy/OpenVPN/OVPNLZO.swift Tools/OVPNLZOSelfTest.swift \
     -o "$D/lzotest"
 
 echo "==> 编译 BoringSSL 控制通道 TLS"
@@ -50,8 +50,8 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTES
     -import-objc-header Tools/OpenVPNProbe-Bridging.h \
     -Xcc -Ine/Merged \
     -Xcc -IVendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
-    ne/Merged/Diag.swift ne/Merged/EngineProtocol.swift ne/Merged/LatencyStore.swift \
-    ne/Merged/OVPNLZO.swift ne/Merged/OpenVPNProtocol.swift ne/Merged/OpenVPNEngine.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Core/EngineProtocol.swift ne/Merged/Core/LatencyStore.swift \
+    ne/Proxy/OpenVPN/OVPNLZO.swift ne/Proxy/OpenVPN/OpenVPNProtocol.swift ne/Proxy/OpenVPN/OpenVPNEngine.swift \
     Tools/OpenVPNNativeSelfTest.swift "$D/OpenVPNTLS.o" \
     -framework NetworkExtension -framework Security -framework CryptoKit -framework Network \
     -F Vendor/SDPTransport.xcframework/macos-arm64 -framework SDPTransport -lc++ -lresolv \

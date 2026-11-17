@@ -13,6 +13,7 @@
 # 可用 SNELL_SKIP_V6=1 跳过 v6（缺少 mihomo 时自动跳过并提示）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 D="$ROOT/build/snell-selftest"
 mkdir -p "$D"
@@ -47,10 +48,10 @@ EOF
 
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
-    ne/Proxy/SnellCrypto.swift ne/Proxy/SnellDialer.swift \
+    ne/Proxy/Snell/SnellCrypto.swift ne/Proxy/Snell/SnellDialer.swift \
     Tools/NativeSelfTestSupport.swift Tools/SnellNativeSelfTest.swift \
     -framework Foundation -framework Network -framework CryptoKit -framework Security \
     -o "$D/probe"

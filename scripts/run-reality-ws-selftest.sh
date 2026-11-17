@@ -20,6 +20,7 @@
 #       请求 http/1.1。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 WORK="$ROOT/build/reality-ws"
 mkdir -p "$WORK"
@@ -153,16 +154,16 @@ enum SSRandom {
     }
 }
 EOF
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I ne/Proxy -I "$FW/Headers" \
-    -c ne/Proxy/RealityTLS.mm -o "$WORK/RealityTLS.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/Reality/RealityTLS.mm -o "$WORK/RealityTLS.o"
 swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy -I "$FW/Headers" \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Proxy/VLESSProtocol.swift ne/Proxy/VLESSMux.swift ne/Proxy/VLESSDialer.swift \
-    ne/Proxy/RealityVision.swift ne/Proxy/TransportLayer.swift \
-    ne/Proxy/WebSocket.swift ne/Proxy/GRPCTransport.swift \
-    ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Reality/RealityVision.swift ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
+    ne/Merged/Net/UDPFlow.swift \
     "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" \
     Tools/VLESSMuxSelfTest/main.swift \
     -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
@@ -177,11 +178,13 @@ VLESS_SELFTEST_SNI="www.apple.com" \
 
 echo ""
 echo "--- REALITY + ws：64KB 回显 ---"
-RTL_DEBUG=1 VLESS_SELFTEST_REALITY_PUBKEY="$PUBLIC_KEY" \
+rm -f "$WORK/client.log"
+VLESS_SELFTEST_REALITY_PUBKEY="$PUBLIC_KEY" \
 VLESS_SELFTEST_REALITY_SHORTID="$SHORT_ID" \
 VLESS_SELFTEST_SNI="www.apple.com" \
+SDP_REALITY_LOG="$WORK/client.log" \
     "$WORK/vless-ws-selftest" plain "$WS_PORT" "$UUID" 127.0.0.1 "$ECHO_PORT" \
-    ws 65536 /vlessws 2> "$WORK/client.log"
+    ws 65536 /vlessws 2>> "$WORK/client.log"
 # REALITY 的 ALPN 由服务端决定，而 sing-box 与 xray 的 REALITY 服务端都不选
 # ALPN（EncryptedExtensions 里为空）。客户端按 network 请求 http/1.1、空值照常
 # 继续——这条断言同时说明「协商不到」不会把连接挡掉。

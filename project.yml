@@ -118,16 +118,13 @@ targets:
         buildPhase: resources
       - path: macapp/Core/Profile.swift
       - path: macapp/Core/NativeProxyTypes.swift
-      - path: ne/Merged/GeoIP.swift
       - path: macapp/Core/RuleSet.swift
       - path: macapp/Core/ProxyProviderLoader.swift
       - path: macapp/Core/ProfileYAML.swift
-      - path: macapp/Core/RuleStore.swift
       - path: macapp/Core/RuleText.swift
       - path: macapp/Core/Streams.swift
       - path: macapp/Core/SharedToken.swift
       - path: macapp/Core/SharedStore.swift
-      - path: macapp/Core/Gateway.swift
       - path: macapp/Core/DNS.swift
       - path: macapp/Core/Config.swift
     settings:

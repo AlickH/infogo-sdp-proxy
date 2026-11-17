@@ -1,5 +1,5 @@
 #!/bin/bash
-# SSH 原生客户端（libssh2，ne/Proxy/SSHClient.mm）的真实 sshd 自检。
+# SSH 原生客户端（libssh2，ne/Proxy/SSH/SSHClient.mm）的真实 sshd 自检。
 #
 # 用系统 OpenSSH（/usr/sbin/sshd）在高端口起一个非 root 实例，覆盖：
 #   - 私钥认证（含 passphrase）
@@ -88,8 +88,8 @@ WRONG_KEY_LINE=$(ssh-keygen -y -f "$D/other_host_ed25519" | awk '{print $1" "$2}
 
 echo "==> 编译 SSH 自检探针"
 xcrun clang++ -fobjc-arc -O2 \
-    -I "$ROOT/ne/Proxy" -I "$ROOT/Vendor/libssh2/include" \
-    "$ROOT/Tools/SSHClientProbe.m" "$ROOT/ne/Proxy/SSHClient.mm" \
+    -I "$ROOT/ne/Proxy/SSH" -I "$ROOT/Vendor/libssh2/include" \
+    "$ROOT/Tools/SSHClientProbe.m" "$ROOT/ne/Proxy/SSH/SSHClient.mm" \
     "$ROOT/Vendor/libssh2/lib/libssh2.a" "$TRANSPORT_FW/SDPTransport" \
     -lc++ -framework Security -framework Foundation \
     -o "$D/ssh-probe"
@@ -98,20 +98,20 @@ echo "==> 编译 Swift 适配层探针（SSHDialer / SSHProxyStream）"
 # ProxyDialer 可能被拆到 ProxyStream.swift（旧布局）或 Dialer.swift（新布局）。
 # 独立探针不编译 Registries，只在协议不在 ProxyStream.swift 时补一份镜像。
 DIALER_MIRROR_FLAG=""
-if ! grep -q "protocol ProxyDialer" "$ROOT/ne/Proxy/ProxyStream.swift"; then
+if ! grep -q "protocol ProxyDialer" "$ROOT/ne/Proxy/Core/ProxyStream.swift"; then
     DIALER_MIRROR_FLAG="-D SSH_PROBE_NEEDS_PROXYDIALER"
 fi
 xcrun clang++ -fobjc-arc -O2 \
-    -I "$ROOT/ne/Proxy" -I "$ROOT/Vendor/libssh2/include" \
-    -c "$ROOT/ne/Proxy/SSHClient.mm" -o "$D/SSHClient.o"
+    -I "$ROOT/ne/Proxy/SSH" -I "$ROOT/Vendor/libssh2/include" \
+    -c "$ROOT/ne/Proxy/SSH/SSHClient.mm" -o "$D/SSHClient.o"
 xcrun swiftc -O -swift-version 6 -strict-concurrency=minimal $DIALER_MIRROR_FLAG \
     -import-objc-header "$ROOT/Tools/SSHProbe-Bridging.h" \
-    -I "$ROOT/ne/Proxy" \
+    -I "$ROOT/ne/Proxy" -I "$ROOT/ne/Proxy/SSH" \
     "$ROOT/Tools/SSHStreamProbe.swift" \
     "$ROOT/Tools/SSHProbeSupport.swift" \
-    "$ROOT/ne/Proxy/ProxyStream.swift" \
-    "$ROOT/ne/Merged/UDPFlow.swift" \
-    "$ROOT/ne/Proxy/SSHDialer.swift" \
+    "$ROOT/ne/Proxy/Core/ProxyStream.swift" \
+    "$ROOT/ne/Merged/Net/UDPFlow.swift" \
+    "$ROOT/ne/Proxy/SSH/SSHDialer.swift" \
     "$D/SSHClient.o" "$ROOT/Vendor/libssh2/lib/libssh2.a" \
     "$TRANSPORT_FW/SDPTransport" \
     -lc++ -framework Security -framework Foundation -framework Network \

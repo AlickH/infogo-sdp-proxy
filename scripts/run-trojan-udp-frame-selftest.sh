@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
-  ne/Proxy/SOCKS5Address.swift \
-  ne/Proxy/TrojanUDPFrame.swift \
+  ne/Proxy/Core/SOCKS5Address.swift \
+  ne/Proxy/Trojan/TrojanUDPFrame.swift \
   Tools/TrojanUDPFrameSelfTest.swift \
   -framework Network \
   -o build/trojan-udp-frame-selftest

@@ -28,6 +28,10 @@ struct Rule {
 }
 
 final class RuleStore {
+    /// `shared` 单例是真实实现的一部分（企业资源表迁入 NE 后 SDPDialer 直接
+    /// 引用它）。桩必须跟上这个接口，否则编译 SDPDialer.swift 会因为
+    /// `type 'RuleStore' has no member 'shared'` 失败。
+    static let shared = RuleStore()
     func replacePolicy(_ rules: [Rule]) {}
     func resid(host: String, port: UInt16) -> String { "" }
 }

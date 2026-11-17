@@ -26,6 +26,7 @@
 #   REALITY + vision 回归由 scripts/run-reality-selftest.sh 单独覆盖。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 ROOT="$PWD"
 WORK="$ROOT/build/vless-mux"
 mkdir -p "$WORK"
@@ -270,16 +271,16 @@ enum SSRandom {
     }
 }
 EOF
-clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I ne/Proxy -I "$FW/Headers" \
-    -c ne/Proxy/RealityTLS.mm -o "$WORK/RealityTLS.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/Reality/RealityTLS.mm -o "$WORK/RealityTLS.o"
 swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy -I "$FW/Headers" \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Proxy/VLESSProtocol.swift ne/Proxy/VLESSMux.swift ne/Proxy/VLESSDialer.swift \
-    ne/Proxy/RealityVision.swift ne/Proxy/TransportLayer.swift \
-    ne/Proxy/WebSocket.swift ne/Proxy/GRPCTransport.swift \
-    ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Reality/RealityVision.swift ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
+    ne/Merged/Net/UDPFlow.swift \
     "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" \
     Tools/VLESSMuxSelfTest/main.swift \
     -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \

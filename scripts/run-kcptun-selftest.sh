@@ -161,12 +161,12 @@ extension ProxyDialer {
 }
 EOF
 xcrun swiftc -O -swift-version 6 \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
-    ne/Proxy/SOCKS5Address.swift ne/Proxy/AESECB.swift ne/Proxy/Blake3.swift \
-    ne/Proxy/ShadowsocksDialer.swift ne/Proxy/Shadowsocks2022.swift \
-    ne/Proxy/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks2022UDPTransport.swift \
+    ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift ne/Proxy/Core/Blake3.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
     Tools/KCPTunSelfTest.swift \

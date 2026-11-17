@@ -7,6 +7,7 @@
 # 需要 SING_BOX_BIN 指向 sing-box 1.13+（默认 /tmp/sing-box）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 SING_BOX_BIN="${SING_BOX_BIN:-/tmp/sing-box}"
 if [ ! -x "$SING_BOX_BIN" ]; then
     echo "需要 sing-box：SING_BOX_BIN=/path/to/sing-box $0"; exit 2
@@ -76,7 +77,7 @@ done
 # ── 编译探针（SwiftQUIC + 两种 TUIC 栈 + 测试主程序）────────────────────
 echo "==> 编译 TUIC 探针"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
-    -Ine/Proxy/SwiftQUIC -I"$FW/Headers" \
+    "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers" \
     -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 printf '#import "QUICTLSBridge.h"\n' > "$D/bridge.h"
 cat > "$D/ProbeStub.swift" <<'EOF'
@@ -100,9 +101,9 @@ extension ProxyDialer {
 EOF
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
-    -I ne/Proxy -I ne/Proxy/SwiftQUIC \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" ne/Proxy/TUICDialer.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \

@@ -69,18 +69,18 @@ extension ProxyDialer {
 }
 EOF
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/ProxyStream.swift ne/Proxy/ProxyTransport.swift \
-    ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
-    ne/Proxy/SOCKS5Address.swift ne/Proxy/WebSocket.swift \
-    ne/Proxy/Blake3.swift ne/Proxy/AESECB.swift ne/Proxy/VMessCrypto.swift \
-    ne/Proxy/ShadowsocksDialer.swift ne/Proxy/Shadowsocks2022.swift \
+    ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift ne/Proxy/VMess/VMessCrypto.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksDialer.swift ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
     Vendor/SpotierCore/EasyTierWire/ETKCP.swift \
     ne/Proxy/KCPTun/*.swift \
-    ne/Proxy/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks2022UDPTransport.swift \
-    ne/Proxy/GRPCTransport.swift ne/Proxy/TransportLayer.swift \
-    ne/Proxy/TrojanUDPFrame.swift ne/Proxy/TrojanUDPTransport.swift \
-    ne/Proxy/TrojanDialer.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
+    ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
+    ne/Proxy/Trojan/TrojanDialer.swift \
     Tools/TrojanTransportSelfTest.swift \
     -framework Foundation -framework Network -framework Security \
     -o "$D/probe"

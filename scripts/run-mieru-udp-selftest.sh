@@ -36,12 +36,12 @@ PY
 
 echo "==> 编译 mieru UDP 探针"
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
-    ne/Proxy/SDPDialer.swift ne/Proxy/SudokuTunnel.swift ne/Proxy/SudokuMultiplex.swift \
-    ne/Proxy/SudokuEd25519.swift ne/Proxy/MieruLowEntropy.swift \
-    ne/Proxy/MieruTrafficPattern.swift \
-    ne/Proxy/MieruUDPTransport.swift \
+    ne/Proxy/SDP/SDPDialer.swift ne/Proxy/Sudoku/SudokuDialer.swift ne/Proxy/Sudoku/SudokuTunnel.swift ne/Proxy/Sudoku/SudokuMultiplex.swift \
+    ne/Proxy/Sudoku/SudokuEd25519.swift ne/Proxy/Mieru/MieruDialer.swift ne/Proxy/Mieru/MieruLowEntropy.swift \
+    ne/Proxy/Mieru/MieruTrafficPattern.swift \
+    ne/Proxy/Mieru/MieruUDPTransport.swift \
     Tools/MieruUDPSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"

@@ -76,8 +76,8 @@ extension ProxyDialer {
 }
 EOF
 swiftc -O -swift-version 5 -parse-as-library \
-    ne/Proxy/ProxyStream.swift ne/Merged/Diag.swift ne/Merged/UDPFlow.swift \
-    "$D/ProbeStub.swift" ne/Proxy/SnellCrypto.swift ne/Proxy/SnellDialer.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
+    "$D/ProbeStub.swift" ne/Proxy/Snell/SnellCrypto.swift ne/Proxy/Snell/SnellDialer.swift \
     Tools/SnellUDPSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"

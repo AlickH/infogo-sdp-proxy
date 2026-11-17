@@ -16,6 +16,7 @@
 #   MASQUE_PYTHON=build/masque-h2-venv/bin/python ./scripts/run-masque-h2-selftest.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/selftest-env.sh
 mkdir -p build/masque-h2
 
 PY="${MASQUE_PYTHON:-python3}"
@@ -59,12 +60,12 @@ FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 FWDIR="$(dirname "$FW")"
 D="build/masque-h2"
 CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
-          -Ine/Proxy -Ine/Proxy/SwiftQUIC -I"$FW/Headers")
+          "${SELFTEST_INCLUDES[@]}" -I"$FW/Headers")
 echo "==> 编译 ObjC 包装层 + TLS 桥 + C 层自检"
 clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
     -o "$D/QUICTLSBridge.o"
-clang++ "${CXXFLAGS[@]}" -c ne/Proxy/HTTP2TLS.mm -o "$D/HTTP2TLS.o"
-clang++ "${CXXFLAGS[@]}" -c ne/Proxy/MASQUEC.mm -o "$D/MASQUEC.o"
+clang++ "${CXXFLAGS[@]}" -c ne/Proxy/HTTP2/HTTP2TLS.mm -o "$D/HTTP2TLS.o"
+clang++ "${CXXFLAGS[@]}" -c ne/Proxy/MASQUE/MASQUEC.mm -o "$D/MASQUEC.o"
 clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
     -c Tools/MASQUEH2SelfTest/main.mm -o "$D/masque-h2-main.o"
 clang++ "${CXXFLAGS[@]}" -Wno-arc-retain-cycles \
@@ -88,18 +89,18 @@ STACK=(
     ne/Proxy/SwiftQUIC/QUICHuffman.swift
     ne/Proxy/SwiftQUIC/QUICH3QPACK.swift
     ne/Proxy/SwiftQUIC/QUICH3.swift
-    ne/Proxy/MASQUELog.swift
-    ne/Proxy/HTTP2Client.swift
-    ne/Proxy/MASQUETransport.swift
-    ne/Proxy/MASQUEH2Transport.swift
-    ne/Proxy/MASQUECore.swift
+    ne/Proxy/MASQUE/MASQUELog.swift
+    ne/Proxy/HTTP2/HTTP2Client.swift
+    ne/Proxy/MASQUE/MASQUETransport.swift
+    ne/Proxy/MASQUE/MASQUEH2Transport.swift
+    ne/Proxy/MASQUE/MASQUECore.swift
 )
 link_swift() {
     local out="$1"; shift
     swiftc -swift-version 6 -O -suppress-warnings \
         -Xfrontend -strict-concurrency=minimal \
         -import-objc-header Tools/MASQUEBridge.h \
-        -I ne/Proxy -I ne/Proxy/SwiftQUIC -Ine -I"$FW/Headers" \
+        "${SELFTEST_INCLUDES[@]}" -Ine -I"$FW/Headers" \
         -F"$FWDIR" "$@" \
         "$D/MASQUEC.o" "$D/QUICTLSBridge.o" "$D/HTTP2TLS.o" \
         -framework SDPTransport -framework Foundation -framework Network \
@@ -107,16 +108,16 @@ link_swift() {
         -Xlinker -rpath -Xlinker "$FWDIR" -o "$out"
 }
 
-link_swift "$D/masque-h2-selftest" ne/Proxy/ProxyStream.swift \
+link_swift "$D/masque-h2-selftest" ne/Proxy/Core/ProxyStream.swift \
     "${STACK[@]}" "$D/masque-h2-main.o"
-link_swift "$D/masque-h2-udp-selftest" ne/Proxy/ProxyStream.swift \
+link_swift "$D/masque-h2-udp-selftest" ne/Proxy/Core/ProxyStream.swift \
     "${STACK[@]}" "$D/masque-h2-udp-main.o"
-link_swift "$D/masque-h2-engine-selftest" ne/Merged/EngineProtocol.swift \
-    ne/Merged/Diag.swift ne/Merged/MASQUEEngine.swift \
-    Tools/MASQUEEngineSelfTest/main.swift ne/Proxy/ProxyStream.swift \
+link_swift "$D/masque-h2-engine-selftest" ne/Merged/Core/EngineProtocol.swift \
+    ne/Merged/Core/Diag.swift ne/Proxy/MASQUE/MASQUEEngine.swift \
+    Tools/MASQUEEngineSelfTest/main.swift ne/Proxy/Core/ProxyStream.swift \
     "${STACK[@]}"
 link_swift "$D/masque-h2-swift-selftest" Tools/MASQUESwiftSelfTest/main.swift \
-    ne/Proxy/MASQUEDialer.swift "${STACK[@]}"
+    ne/Proxy/MASQUE/MASQUEDialer.swift "${STACK[@]}"
 
 free_udp_port() {
     "$PY" - <<'PYPORT'

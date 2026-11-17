@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 swiftc -O -swift-version 5 -parse-as-library \
-  ne/Merged/EngineProtocol.swift \
-  ne/Merged/SourceRewriter.swift \
+  ne/Merged/Core/EngineProtocol.swift \
+  ne/Merged/Net/SourceRewriter.swift \
   Tools/RouteTableSelfTest.swift \
   -framework NetworkExtension \
   -o build/route-table-selftest
