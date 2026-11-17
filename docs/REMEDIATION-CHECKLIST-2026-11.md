@@ -1906,3 +1906,36 @@ run-trojan-transport-selftest.sh -> 需要 SING_BOX_BIN
 route-table 的 NEIPv4/NEIPv6 排除路由、非法 ::1 过滤通过。其它脚本需要测试二进制或外部网络，未计入完成。
 
 P1-10 的 `restore()` 不再按地址字符串盲目 save；旧版 `protocolConfiguration.proxySettings` 只清理一次。
+
+---
+
+## 48. 协议自检回归（2026-11-18）
+
+本地编译 mihomo 测试服务端：
+
+```text
+~/go/pkg/mod/github.com/metacubex/mihomo@v1.19.34
+→ build/servers/mihomo/mihomo
+```
+
+通过：
+
+```text
+run-vmess-selftest.sh
+  PASS VMess tcp/ws/grpc × alterId=0 AEAD / alterId>0 旧认证
+run-ss2022-multiuser-selftest.sh
+  PASS 2022-blake3-chacha20-poly1305 EIH 回显 98304 字节
+run-ssr-auth-selftest.sh
+  PASS auth_aes128_sha1 / origin / auth_sha1_v4
+run-route-table-selftest.sh
+  通过 45 项，失败 0 项
+```
+
+环境缺失、未计入：
+
+- Snell 自检缺少 `open-snell-server`
+- Hysteria 自检缺少 hysteria2/hysteria 服务端
+- Trojan transport 自检缺少 sing-box
+- `run-ssr-obfs-selftest.sh` / `run-hysteria-native-selftest.sh` 报 unbound variable，脚本本身待修
+
+这些自检只验证协议客户端/路由构造，不改变运行中的 NE。
