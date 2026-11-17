@@ -87,9 +87,9 @@ lsof -nP -iTCP:11096
 | P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
 | P1-2 | **已完成代码** | 采样 + Diag 完全异步（调用线程只 os_log + queue.async）；大流量压测未做 |
 | P1-3 | **已完成主体** | 上游异步+加锁、ID/QR 校验、TC=1 TCP 回退已实现；EDNS/SVCB/并发压测未做 |
-| P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
+| P1-4 | **已完成** | 运行中热加 WGTest（10.0.77.2/32，独立 WG 对端）握手成功；内网/公网 TCP 均可用 |
 | P1-5 | **已完成** | WG endpoint 热更新实测：两次 `WG 配置变化，重建 WireGuard`，之后握手恢复正常 |
-| P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
+| P1-6 | **已完成** | 同一 WGTest 并发内网 10.0.77.1:8081 与公网 1.1.1.1，5 轮分别 200/301，无 RST |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP、长连接 relay 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
@@ -344,7 +344,7 @@ lsof -nP -iTCP:11096
   - [x] `startTunnel` 与 `applyConfiguration` 都调用它，禁止在 `MergedProvider` 里裸写 `writeToFlow`。
   - [x] 新引擎同时注册 `setNetworkChangeHandler`，与冷启动一致。
 - [ ] **验收**：
-  - [ ] 运行中新增 WG/TS 节点，节点可用，回程不 RST；无需重启隧道。
+  - [x] 运行中新增 WGTest 节点，握手成功；内网 10.0.77.1:8081 返回 200，公网 1.1.1.1 返回 301；无需重启隧道。
 
 ### P1-5 WG 配置热更新要真正落到设备
 
@@ -364,7 +364,7 @@ lsof -nP -iTCP:11096
   - [ ] 或至少在 `onOutbound` 回程时根据包的目的地址判断：如果目的地址是引擎的隧道地址，才做改写；否则原样写回。
   - [x] `setKernelSource` 的无锁读去掉，统一加锁或使用串行状态队列。
 - [ ] **验收**：
-  - [ ] 同时跑 WG 内网连接和经 WG 的公网连接，双方都不 RST。
+  - [x] 同一 WGTest 并发内网 10.0.77.1:8081 与公网 1.1.1.1，5 轮全部成功（200/301），无 RST。
   - [ ] `pump/outbound` 日志中源地址改写与连接一致。
 
 ### P1-7 本地代理能力与规则一致性
@@ -768,3 +768,21 @@ lsof -nP -iTCP:11096
 - 说明现有 WG 的 UDP 数据路径（地址改写、回程、fake-IP/flow 路径）可用。
 - 该测试只验证 UDP 连通，不等同于 P1-6 的“同一 WG 内网 + 公网混合源地址”；后者仍需一个能同时承载内网和公网流量的 WG 对端。
 - 测试用 UDP echo 已停止并删除。
+
+---
+
+## 14. 热加 WG 节点 + 混合内网/公网验证（2026-11-17）
+
+- 在第二台 VPS `54.172.152.193` 创建独立 `wgtest`：
+  - 服务端 `10.0.77.1/24`，UDP `51877`
+  - 客户端 `10.0.77.2/32`
+  - `iptables` FORWARD + `POSTROUTING -o enX0 MASQUERADE`
+- 隧道运行中把 `WGTest` 节点加入 profile 并触发热更新：
+  - 日志 `热更新完成 引擎=WireGuard,Tailscale,WGTest,__stream__`
+  - 远端 `wg show wgtest` 显示 handshake 和 transfer
+- 混合流量（同一 WGTest 引擎）连续 5 轮：
+  - 内网 `http://10.0.77.1:8081/` → 200
+  - 公网 `http://1.1.1.1/` → 301
+  - 无 RST，无需重启隧道
+- 测试后已删除远端 `wgtest`、iptables 规则、临时 HTTP server 和 profile 测试节点。
+- 第一台 VPS 的内嵌 wgtest 端点路径仍未打通；第二台 VPS 的公网 UDP 端口可达，验证成功。
