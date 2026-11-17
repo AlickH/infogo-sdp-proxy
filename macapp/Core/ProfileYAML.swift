@@ -16,12 +16,24 @@ enum ProfileYAML {
         var current: [String: Any] = [:]   // 当前正在收集的映射项
         var currentList: [String] = []     // 当前正在收集的字符串列表
         var currentKey = ""
+        /// 块式嵌套 map（目前覆盖 reality-opts / ws-opts / grpc-opts 的第一层）
+        var nestedKey: String?
+        var nestedIndent = 0
+        var nestedMap: [String: String] = [:]
         var providerName = ""
         /// provider 直接子层级的缩进，用于排除 health-check 等嵌套子块里的同名字段
         var providerFieldIndent: Int? = nil
         /// proxies / proxy-groups 段里条目的缩进层级，用于区分条目与列表值
         var itemIndent: Int? = nil
         var providerIndent = Int.max
+
+        func flushNested() {
+            if let key = nestedKey, !nestedMap.isEmpty {
+                current[key] = nestedMap
+            }
+            nestedKey = nil
+            nestedMap = [:]
+        }
 
         /// 把正在收集的列表挂到当前条目上。
         ///
@@ -39,6 +51,7 @@ enum ProfileYAML {
         }
 
         func flush() {
+            flushNested()
             flushList()
             if !current.isEmpty {
                 append(item: current, to: &profile, section: section)
@@ -193,6 +206,20 @@ enum ProfileYAML {
                 //
                 // 之前只看 `- ` 前缀，把 kuiben/snow/... 全部当成了新组，
                 // 于是 6 个组被解析成 18 个，而且 use 字段永远为空。
+                let isNewItem = trimmed.hasPrefix("- ")
+                    && (itemIndent == nil || indent <= itemIndent!)
+                if nestedKey != nil {
+                    if isNewItem || indent <= nestedIndent {
+                        flushNested()
+                    } else if indent > nestedIndent,
+                              let colon = trimmed.firstIndex(of: ":") {
+                        let k = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                        let v = String(trimmed[trimmed.index(after: colon)...])
+                            .trimmingCharacters(in: .whitespaces)
+                        nestedMap[k] = unquote(v)
+                        continue
+                    }
+                }
                 let isListValue = trimmed.hasPrefix("- ") && !currentKey.isEmpty
                     && itemIndent != nil && indent > itemIndent!
                 if isListValue {
@@ -200,6 +227,7 @@ enum ProfileYAML {
                 } else if trimmed.hasPrefix("- "),
                           itemIndent == nil || indent <= itemIndent! {
                     if itemIndent == nil { itemIndent = indent }
+                    flushNested()
                     flush()
                     let rest = String(trimmed.dropFirst(2))
                     if rest.hasPrefix("{") {
@@ -221,10 +249,17 @@ enum ProfileYAML {
                     let v = String(trimmed[trimmed.index(after: colon)...])
                         .trimmingCharacters(in: .whitespaces)
                     if v.isEmpty {
-                        // 后面跟的是块列表（如 proxies: / use:）。
+                        // 后面跟的是块列表（如 proxies: / use:）或块式
+                        // opts map（reality-opts: 换行 public-key: ...）。
                         // 只记录 key，条目继续收集，等真正换条目时再提交。
                         flushList()
-                        currentKey = k
+                        if ["reality-opts", "ws-opts", "grpc-opts"].contains(k) {
+                            nestedKey = k
+                            nestedIndent = indent
+                            nestedMap = [:]
+                        } else {
+                            currentKey = k
+                        }
                     } else if v.hasPrefix("["), v.contains("{") {
                         // map 列表：`peers: [{public-key: x}, {public-key: y}]`
                         // mihomo 的 wireguard 多 peer 就是这么写的。

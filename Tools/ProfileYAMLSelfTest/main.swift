@@ -117,6 +117,28 @@ if let l = node(alpn, "L") {
     out("FAIL 解析不出节点 L"); failures += 1
 }
 
+// MARK: - 块式 reality-opts
+let blockReality = """
+proxies:
+  - name: BR
+    type: vless
+    server: 1.1.1.1
+    port: 443
+    reality-opts:
+      public-key: PU
+      short-id: 67af2e70
+"""
+if let b = node(blockReality, "BR") {
+    check("块式 reality-opts.public-key", b.maps["reality-opts"]?["public-key"] == "PU",
+          "\(b.maps["reality-opts"] ?? [:])")
+    check("块式 reality-opts.short-id", b.maps["reality-opts"]?["short-id"] == "67af2e70",
+          "\(b.maps["reality-opts"] ?? [:])")
+    check("块式 reality-opts 没有漏到顶层", b.fields["short-id"] == nil,
+          "fields=\(b.fields["short-id"] ?? "")")
+} else {
+    out("FAIL 解析不出块式节点 BR"); failures += 1
+}
+
 // MARK: - CRLF：订阅文本用 Windows 换行时不能把 \r 留在字段值里
 let crlf = reality.replacingOccurrences(of: "\n", with: "\r\n")
 let crlfProxies = ProfileYAML.parse(crlf).proxies
