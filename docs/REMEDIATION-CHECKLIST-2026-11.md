@@ -438,7 +438,7 @@ lsof -nP -iTCP:11096
   - [x] 所有 NE 配置写操作走一个串行队列/actor。
   - [x] 保存前记录旧值；失败时恢复 UserDefaults/内存值。
   - [x] 保存后 `loadFromPreferences` 回读校验，不一致记录明确错误。
-  - [ ] 不要在 `restore()` 里因为“地址字符串不一致”就盲目 save；先回读并比较完整字段（含 enabled 状态）。
+  - [x] 不要在 `restore()` 里因为“地址字符串不一致”就盲目 save；先回读并比较完整字段（含 enabled 状态）。当前 `restore()` 只在旧版 `protocolConfiguration.proxySettings != nil` 时清理一次，不按地址字符串 save。
 - [ ] **验收**：
   - [ ] 快速连续开关代理接管/OnDemand，最终状态与 UI 一致，无残留。
   - [x] 用临时 `SDP_TEST_SAVE_FAIL` 注入保存失败：日志 `暂停 OnDemand 失败: injected save failure`、`断开意图保存失败，已回滚 autoStart=true`；测试钩子已移除并重建正常包。
@@ -1891,3 +1891,18 @@ PASS 重复代理名被识别
 PASS 重复策略组名被识别
 全部通过
 ```
+
+---
+
+## 47. 离线自检回归（2026-11-18）
+
+```text
+run-route-table-selftest.sh -> 通过 45 项，失败 0 项
+run-native-probe-selftest.sh -> 180s 超时（需要外部探测环境，未完成）
+run-vmess-selftest.sh -> 缺少 build/servers/mihomo/mihomo
+run-trojan-transport-selftest.sh -> 需要 SING_BOX_BIN
+```
+
+route-table 的 NEIPv4/NEIPv6 排除路由、非法 ::1 过滤通过。其它脚本需要测试二进制或外部网络，未计入完成。
+
+P1-10 的 `restore()` 不再按地址字符串盲目 save；旧版 `protocolConfiguration.proxySettings` 只清理一次。
