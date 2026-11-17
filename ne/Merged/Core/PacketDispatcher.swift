@@ -712,11 +712,11 @@ final class PacketDispatcher {
     ///
     /// 协议特征只在连接首个带数据的包里出现，所以按五元组缓存：后续包直接
     /// 复用，同一条连接不会前面算 HTTPS、后面算 TCP。
-    private func protocolHint(packet: Data, dst: UInt32) -> String? {
+    private func protocolHint(packet: Data, dst: UInt32) -> (proto: String?, host: String?) {
         guard let src = IPPrefix.source(of: packet),
               let srcPort = IPPrefix.sourcePort(of: packet),
               let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+              let proto = IPPrefix.ipProtocol(of: packet) else { return (nil, nil) }
 
         let key = RuleHitStore.ConnKey(
             src: IPPrefix.string(src),
@@ -727,14 +727,15 @@ final class PacketDispatcher {
         )
 
         if let cached = ProtocolSniffer.shared.cached(key) {
-            return cached
+            return (cached, ProtocolSniffer.shared.cachedHost(key) ?? nil)
         }
-        return ProtocolSniffer.shared.identify(
+        let name = ProtocolSniffer.shared.identify(
             key: key,
             payload: IPPrefix.payload(of: packet) ?? Data(),
             isTCP: proto == 6,
             isSYN: IPPrefix.isSYNOnly(of: packet)
         )
+        return (name, ProtocolSniffer.shared.cachedHost(key) ?? nil)
     }
 
     /// 按连接记一次规则命中。
@@ -1063,12 +1064,16 @@ final class PacketDispatcher {
                 // 目的地址是假 IP 时反查域名。这是域名规则唯一的信息来源：
                 // 包里没有域名，只有 DNS 阶段建立的「域名 ↔ 假 IP」映射。
                 let hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
+                let sniff = self.protocolHint(packet: packet, dst: dst)
+                // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
+                // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
+                let domain = hit?.domain ?? sniff.host
                 let ctx = MatchContext(
                     destination: dst,
                     port: IPPrefix.destinationPort(of: packet),
-                    domain: hit?.domain,
+                    domain: domain,
                     ipProtocol: IPPrefix.ipProtocol(of: packet),
-                    sniffedProtocol: self.protocolHint(packet: packet, dst: dst)
+                    sniffedProtocol: sniff.proto
                 )
                 // 只有一张表：用户规则 + 引擎自带路由 + FINAL 都在里面，
                 // 按顺序排列、首条命中。规则引擎为空时退回引擎路由表。
@@ -1173,7 +1178,7 @@ final class PacketDispatcher {
                         Diag.log("direct", "无直连出口，丢弃 #\(seq) -> \(IPPrefix.string(dst))")
                         continue
                     }
-                    directEngine.deliver(outgoing, domain: hit?.domain,
+                    directEngine.deliver(outgoing, domain: domain,
                                          policy: StreamProxyEngine.directPolicy)
                     continue
                 case .tunnel(let engine), .stream(let engine, _):
@@ -1198,10 +1203,10 @@ final class PacketDispatcher {
                             }
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
-                            engine.deliver(fixed, domain: hit?.domain, policy: policyName,
+                            engine.deliver(fixed, domain: domain, policy: policyName,
                                            rule: matchedRuleSource)
                         } else {
-                            engine.deliver(outgoing, domain: hit?.domain, policy: policyName,
+                            engine.deliver(outgoing, domain: domain, policy: policyName,
                                            rule: matchedRuleSource)
                         }
                     } else {

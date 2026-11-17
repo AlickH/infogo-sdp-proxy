@@ -28,6 +28,7 @@ final class ProtocolSniffer: @unchecked Sendable {
 
     private struct Entry {
         let name: String?
+        let host: String?
         let at: Date
     }
 
@@ -42,6 +43,12 @@ final class ProtocolSniffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let e = entries[key] else { return nil }
         return .some(e.name)
+    }
+
+    func cachedHost(_ key: RuleHitStore.ConnKey) -> String?? {
+        lock.lock(); defer { lock.unlock() }
+        guard let e = entries[key] else { return nil }
+        return .some(e.host)
     }
 
     /// 识别并缓存。返回协议名，识别不出返回 nil。
@@ -60,9 +67,10 @@ final class ProtocolSniffer: @unchecked Sendable {
         }
 
         let name = Self.sniff(payload: payload, isTCP: isTCP, port: key.dstPort)
+        let host = Self.sniffHost(payload: payload, isTCP: isTCP)
 
         lock.lock()
-        entries[key] = Entry(name: name, at: Date())
+        entries[key] = Entry(name: name, host: host, at: Date())
         sweepIfNeededLocked()
         lock.unlock()
         return name
@@ -92,6 +100,88 @@ final class ProtocolSniffer: @unchecked Sendable {
         if looksLikeSTUN(payload) { return "STUN" }
         if looksLikeQUIC(payload) { return "QUIC" }
         return "UDP"
+    }
+
+    /// 从 TCP 首包恢复域名：HTTP/1.x 的 Host 或 TLS ClientHello 的 SNI。
+    /// 解析失败返回 nil，绝不影响转发。
+    static func sniffHost(payload: Data, isTCP: Bool) -> String? {
+        guard isTCP else { return nil }
+        let p = payload.startIndex == 0 ? payload : Data(payload)
+        guard p.count >= 8 else { return nil }
+        if let host = httpHost(p) { return host }
+        return tlsSNI(p)
+    }
+
+    private static func httpHost(_ p: Data) -> String? {
+        guard let text = String(data: p.prefix(16 * 1024), encoding: .utf8) else { return nil }
+        let head = text.components(separatedBy: "\r\n")
+        guard let first = head.first, first.contains(" HTTP/1.") else { return nil }
+        for line in head.dropFirst() where line.lowercased().hasPrefix("host:") {
+            var h = String(line.dropFirst("host:".count))
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            if let colon = h.lastIndex(of: ":"), h.filter({ $0 == ":" }).count == 1 {
+                h = String(h[..<colon])
+            }
+            return sanitizeHost(h)
+        }
+        return nil
+    }
+
+    private static func tlsSNI(_ p: Data) -> String? {
+        guard p.count >= 5, p[0] == 0x16, p[1] == 0x03 else { return nil }
+        let recLen = Int(p[3]) << 8 | Int(p[4])
+        guard recLen > 0, 5 + recLen <= p.count else { return nil }
+        var i = 5
+        guard i + 4 <= p.count, p[i] == 0x01 else { return nil }
+        let hsLen = Int(p[i + 1]) << 16 | Int(p[i + 2]) << 8 | Int(p[i + 3])
+        i += 4
+        let hsEnd = min(i + hsLen, p.count)
+        guard i + 2 + 32 <= hsEnd else { return nil }
+        i += 2 + 32                       // version + random
+        guard i < hsEnd else { return nil }
+        i += 1 + Int(p[i])                // session id
+        guard i + 2 <= hsEnd else { return nil }
+        let cipherLen = Int(p[i]) << 8 | Int(p[i + 1]); i += 2 + cipherLen
+        guard i < hsEnd else { return nil }
+        i += 1 + Int(p[i])                // compression
+        guard i + 2 <= hsEnd else { return nil }
+        let extLen = Int(p[i]) << 8 | Int(p[i + 1]); i += 2
+        let extEnd = min(i + extLen, hsEnd)
+        while i + 4 <= extEnd {
+            let type = Int(p[i]) << 8 | Int(p[i + 1])
+            let len = Int(p[i + 2]) << 8 | Int(p[i + 3])
+            i += 4
+            guard i + len <= extEnd else { return nil }
+            if type == 0 {
+                var j = i
+                guard j + 2 <= i + len else { return nil }
+                let listLen = Int(p[j]) << 8 | Int(p[j + 1]); j += 2
+                let listEnd = min(j + listLen, i + len)
+                while j + 3 <= listEnd {
+                    let nameType = p[j]
+                    let nameLen = Int(p[j + 1]) << 8 | Int(p[j + 2])
+                    j += 3
+                    guard j + nameLen <= listEnd else { return nil }
+                    if nameType == 0 {
+                        let data = p[j..<j + nameLen]
+                        return sanitizeHost(String(decoding: data, as: UTF8.self))
+                    }
+                    j += nameLen
+                }
+            }
+            i += len
+        }
+        return nil
+    }
+
+    private static func sanitizeHost(_ raw: String) -> String? {
+        let h = raw.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+            .lowercased()
+        guard !h.isEmpty, h.count <= 253,
+              h.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "." || $0 == "-" })
+        else { return nil }
+        return h
     }
 
     /// 明文 HTTP/1.x 请求行，如 `GET / HTTP/1.1`。
