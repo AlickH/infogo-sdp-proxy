@@ -898,7 +898,19 @@ final class MergedProvider: NEPacketTunnelProvider {
             proxy.excludeSimpleHostnames = true
             // exceptionList 是**域名后缀**，不能放 CIDR；IP 段排除属于 TUN
             // 的 excludedRoutes，见 PacketDispatcher.buildSettings。
-            proxy.exceptionList = ["localhost", "*.local", "*.ts.net"]
+            var bypass = ["localhost", "*.local", "*.ts.net"]
+            for entry in ((cfg["skipProxy"] as? [String]) ?? []) {
+                // skipProxy 同时允许 CIDR；CIDR 不进代理例外，只进 TUN
+                // excludedRoutes。这里只取域名字面量。
+                if entry.contains("/") || entry.isEmpty { continue }
+                // IP 字面量不是域名后缀；它属于 TUN excludedRoutes，
+                // 不能伪装成 NEProxySettings.exceptionList。
+                if IPPrefix.parseIP(entry) != nil || entry.contains(":") { continue }
+                let host = entry.hasPrefix("*.") ? String(entry.dropFirst(2))
+                    : (entry.hasPrefix(".") ? String(entry.dropFirst()) : entry)
+                if !bypass.contains(host) { bypass.append(host) }
+            }
+            proxy.exceptionList = bypass
         } else {
             // 不能只传 nil：系统会保留上一次已经生效的代理设置。
             // 必须显式下发一个「HTTP/HTTPS 都关闭」的对象。

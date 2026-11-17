@@ -92,7 +92,8 @@ lsof -nP -iTCP:11096
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **部分完成** | CRLF 归一化已实测；重复节点名不再 fatal；MMDB/块式 reality/启动解析未做 |
-| P1-8/10/11/12 | 未开始/部分 | 见对应章节 |
+| P1-8 | **部分完成** | `exceptionList` 只放域名后缀，skipProxy 域名已并入；IP 仍只走 TUN excludedRoutes；三态未做 |
+| P1-10/11/12 | 未开始/部分 | 见对应章节 |
 
 ---
 
@@ -377,7 +378,7 @@ lsof -nP -iTCP:11096
 
 ### P1-8 代理例外、TUN 排除、直连规则、fake-IP 过滤器要分开
 
-- [ ] **问题**：`MergedVPN.swift:409` 的 `exceptionList` 被当成“IP 段排除表”使用；但 Apple 对 `NEProxySettings.exceptionList` 的定义是**域名后缀数组**，不是 CIDR 表。把 `10/8`、`100.64/10` 等 CIDR 放进去，不能假定会按 IP 段生效。
+- [x] **问题**：`MergedVPN.swift:409` 的 `exceptionList` 被当成“IP 段排除表”使用；但 Apple 对 `NEProxySettings.exceptionList` 的定义是**域名后缀数组**，不是 CIDR 表。把 `10/8`、`100.64/10` 等 CIDR 放进去，不能假定会按 IP 段生效。
 - [ ] **四个概念分开**：
   ```text
   proxyBypassHosts    // 不使用系统 HTTP 代理的域名后缀（NEProxySettings.exceptionList）
@@ -390,11 +391,11 @@ lsof -nP -iTCP:11096
   - `directRoutes`（TUN 排除）与规则引擎的 `DIRECT`（进入内核后选择直连出口）必须分开命名和存储；不要用同一个列表承担两种语义。
   - 如果产品决定改成 Surge 语义：`proxyBypassHosts` 只影响系统代理入口，`tunExcludedRoutes` 单独配置，`DIRECT` 规则留在规则引擎；这是一次行为变更，必须单独评审/迁移。
 - [ ] **改法**：
-  - [ ] `exceptionList` 只放域名：`localhost`、`*.local`、按需的 `*.ts.net` 等；不要再塞 CIDR。
+  - [x] `exceptionList` 只放域名：`localhost`、`*.local`、按需的 `*.ts.net` 等；不要再塞 CIDR。
   - [ ] 在“当前语义”下，IP 段排除走 `buildSettings` 的 `excludedRoutes`（现有 `extraExcludes`/`skipProxy`/`directRoutes` 合并逻辑），并补齐 iOS Surge 那组默认段（0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.0.0/24、192.0.2/24、192.168/16、224/4、::1、fc00::/7、fe80::/10），但**这些是 TUN 排除，不是代理例外**。
   - [ ] 如果改成 Surge 语义，`skipProxy` 不得自动并入 `excludedRoutes`；它只影响系统代理入口，TUN 是否接管由 `tunExcludedRoutes` 单独决定。
   - [ ] `100.64.0.0/10` 不是 Tailscale 独占（CGNAT），不能硬编码成“Tailscale 直连”；应按引擎实际 `routes` 和当前出口决定。
-  - [ ] `198.18.0.0/15` 可以绕过 HTTP 代理，但**不能绕过 TUN**——fake-IP 的解释工作必须在 TUN/数据面完成，否则域名规则和回程都无法工作。
+  - [x] `198.18.0.0/15` 可以绕过 HTTP 代理，但**不能绕过 TUN**——fake-IP 的解释工作必须在 TUN/数据面完成，否则域名规则和回程都无法工作。
   - [ ] `*.ts.net` 是否直连取决于解析、路由归属和当前出口能力；优先用 Tailscale 引擎的 routes/MagicDNS，不要一条 blanket DIRECT 规则。
   - [ ] `proxyTakeover` 至少拆成“仅 TUN / TUN+代理 / 仅代理”三态，或开启时明确警告“部分 App 检测到代理会拒绝工作”。
 - [ ] **验收**：
