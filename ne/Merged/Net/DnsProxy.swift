@@ -692,85 +692,127 @@ final class DnsProxy {
             return nil
         }
 
-        let wait = DoQWait()
-        Task.detached(priority: .userInitiated) {
-            let data = await askDoQAsync(host: host, port: port, iface: iface,
-                                        query: query, timeout: timeout)
-            wait.finish(data)
-        }
-        let outcome = wait.wait(TimeInterval(timeout) + 1)
-        guard outcome.completed else {
-            Diag.log("dns", "DoQ 超时 \(host):\(port.rawValue)")
+        // 上游域名不能交给 NE 自己的 DNS 解析：fake-IP 会把上游解析成
+        // 198.18.x.x，QUIC 连过去直接被隧道吞掉。这里用直连 UDP DNS
+        // bootstrap 出真实 IPv4，再用该 IP 建 QUIC；TLS SNI 仍用域名。
+        guard let address = resolveDoQBootstrap(host: host, iface: iface,
+                                                timeout: max(2, timeout)) else {
+            Diag.log("dns", "DoQ bootstrap 解析失败 \(host)")
             return nil
         }
-        guard let data = outcome.data, validDoQResponse(data, query: query) else {
+        guard let data = askDoQSync(host: host, address: address, port: port,
+                                    iface: iface, query: query, timeout: timeout),
+              validDoQResponse(data, query: query) else {
             Diag.log("dns", "DoQ 无有效响应 \(host):\(port.rawValue)")
             return nil
         }
         return data
     }
 
-    /// 给一次 DoQ 交换加时限：到点取消交换任务。
-    ///
-    /// Network.framework 的连接随任务取消一起释放；没有这层的话，服务端
-    /// 一直不回包时连接会挂到 idleTimeout 才结束，下一次查询又叠一条。
-    private static func askDoQAsync(host: String, port: NWEndpoint.Port,
-                                    iface: NWInterface, query: Data,
-                                    timeout: Int) async -> Data? {
-        let exchange = Task { () -> Data? in
-            await doqExchange(host: host, port: port, iface: iface,
-                              query: query, timeout: timeout)
+    /// 直连 UDP DNS 解析 DoQ 上游域名，跳过 NE 自己的 fake-IP 路径。
+    private static func resolveDoQBootstrap(host: String, iface: NWInterface,
+                                            timeout: Int) -> String? {
+        if IPv4Address(host) != nil { return host }
+        let query = DnsMessage.buildQuery(host)
+        let state = DoQBootstrapState()
+        let params = NWParameters.udp
+        params.requiredInterface = iface
+        let conn = NWConnection(host: NWEndpoint.Host("223.5.5.5"),
+                                port: 53, using: params)
+        state.conn = conn
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                conn.send(content: query, completion: .contentProcessed { error in
+                    if error != nil { state.finish(nil); return }
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) {
+                        data, _, _, _ in
+                        state.finish(data)
+                    }
+                })
+            case .failed:
+                state.finish(nil)
+            default:
+                break
+            }
         }
-        let deadline = Task {
-            try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
-            exchange.cancel()
-        }
-        let result = await exchange.value
-        deadline.cancel()
-        return result
+        conn.start(queue: .global(qos: .utility))
+        _ = state.sem.wait(timeout: .now() + TimeInterval(timeout))
+        conn.cancel()
+        guard let response = state.result else { return nil }
+        let answers = DnsMessage.parseAnswers(response)
+        return answers.first(where: { IPv4Address($0.ip) != nil })?.ip
     }
 
-    private static func doqExchange(host: String, port: NWEndpoint.Port,
-                                    iface: NWInterface, query: Data,
-                                    timeout: Int) async -> Data? {
-        guard query.count <= 0xFFFF else {
-            Diag.log("dns", "DoQ 查询报文过长 \(query.count)")
-            return nil
+    private final class DoQBootstrapState: @unchecked Sendable {
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: Data?
+        var finished = false
+        weak var conn: NWConnection?
+        func finish(_ data: Data?) {
+            lock.lock(); if finished { lock.unlock(); return }
+            finished = true; result = data; lock.unlock(); sem.signal()
         }
-        // 上游查询必须从物理网卡出去：NE 自己的 utun 接管默认路由后，
-        // 不绑接口的 QUIC 连接会被自己的隧道吸回来（和 DoT/DoH 同理）。
-        //
-        // idleTimeout 的单位是**毫秒**（nw_quic_set_idle_timeout 的约定），
-        // 写成秒会让连接在握手刚完成时就被空闲超时掐断。取查询预算的毫秒
-        // 值、最少 2 秒：正常情况下它只是防止空闲连接滞留；服务端不应答时，
-        // 让这次握手在预算量级内自己结束。
-        let options = QUIC(alpn: ["doq"]).idleTimeout(max(2_000, timeout * 1_000))
-        let parameters = NWParametersBuilder<QUIC>
-            .parameters { options }
-            .requiredInterface(iface)
-        let connection = NetworkConnection(
-            to: .hostPort(host: .init(host), port: port), using: parameters)
-        _ = connection.start()
-        do {
-            // RFC 9250：每条查询一条双向流；流内先 2 字节长度前缀再报文，
-            // 查询发完就对写侧 FIN。
-            let stream = try await connection.openStream(directionality: .bidirectional)
-            var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
-            framed.append(query)
-            try await stream.send(framed, endOfStream: true)
+    }
 
-            let lengthBytes = try await stream.receive(exactly: 2).content
-            let start = lengthBytes.startIndex
-            let length = Int(lengthBytes[start]) << 8
-                | Int(lengthBytes[lengthBytes.index(after: start)])
-            guard length >= 12 else {
-                Diag.log("dns", "DoQ 应答长度异常 \(length) \(host):\(port.rawValue)")
-                return nil
+    /// 旧 NWProtocolQUIC：一条 NWConnection 就是一条双向流，正好够 DoQ。
+    /// 新 NetworkConnection<QUIC> 无法指定 TLS SNI，连 bootstrap IP 时证书
+    /// 校验会按 IP 做，所以必须用旧 API 的 securityProtocolOptions。
+    private static func askDoQSync(host: String, address: String,
+                                   port: NWEndpoint.Port, iface: NWInterface,
+                                   query: Data, timeout: Int) -> Data? {
+        guard query.count <= 0xFFFF else { return nil }
+        let options = NWProtocolQUIC.Options(alpn: ["doq"])
+        options.idleTimeout = max(2_000, timeout * 1_000)
+        sec_protocol_options_set_tls_server_name(
+            options.securityProtocolOptions, host)
+        let params = NWParameters(quic: options)
+        params.requiredInterface = iface
+        let conn = NWConnection(host: NWEndpoint.Host(address),
+                                port: port, using: params)
+        let state = DoQStreamState()
+        state.conn = conn
+        conn.stateUpdateHandler = { st in
+            switch st {
+            case .ready:
+                var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
+                framed.append(query)
+                conn.send(content: framed, contentContext: .finalMessage,
+                          isComplete: true, completion: .contentProcessed { error in
+                    if error != nil { state.finish(nil); return }
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 2) {
+                        head, _, _, _ in
+                        guard let head, head.count == 2 else { state.finish(nil); return }
+                        let length = Int(head[0]) << 8 | Int(head[1])
+                        guard length >= 12 else { state.finish(nil); return }
+                        conn.receive(minimumIncompleteLength: length,
+                                     maximumLength: length) { body, _, _, _ in
+                            state.finish(body)
+                        }
+                    }
+                })
+            case .failed:
+                state.finish(nil)
+            default:
+                break
             }
-            return try await stream.receive(exactly: length).content
-        } catch {
-            Diag.log("dns", "DoQ 交换失败 \(host):\(port.rawValue): \(error)")
-            return nil
+        }
+        conn.start(queue: .global(qos: .utility))
+        _ = state.sem.wait(timeout: .now() + TimeInterval(timeout))
+        conn.cancel()
+        return state.result
+    }
+
+    private final class DoQStreamState: @unchecked Sendable {
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: Data?
+        var finished = false
+        weak var conn: NWConnection?
+        func finish(_ data: Data?) {
+            lock.lock(); if finished { lock.unlock(); return }
+            finished = true; result = data; lock.unlock(); sem.signal()
         }
     }
 

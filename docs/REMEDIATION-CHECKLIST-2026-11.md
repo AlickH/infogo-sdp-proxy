@@ -1776,3 +1776,28 @@ NE 日志：
 Quad9 独立探针在子智能体环境通过，但经过 NE 的 fake-IP DNS / 回环测试环境时失败；当前 DoQ 上游很可能先被自己的 DNS 解析成 198.18 段，或 QUIC 路径被 VPN 路由影响。
 
 结论：DoQ 代码和 RFC 9250 帧格式验证通过，但 NE 内使用域名上游还未验证；建议先用可直连的 IP/域名，后续补 bootstrap DNS 解析。
+
+### 42.1 DoQ bootstrap 修复（2026-11-18）
+
+根因确认：DoQ 上游域名 `dns.quad9.net` 被 NE 自己的 fake-IP DNS 解析成
+198.18 段，QUIC 连过去失败。
+
+修复：
+
+- 上游 host 是域名时，先用**直连 UDP DNS**（223.5.5.5，绑定物理接口）
+  bootstrap 出真实 IPv4
+- 用该 IP 建 QUIC，TLS SNI 仍设置为原域名
+- 改用旧 `NWProtocolQUIC`，因为它允许设置 `securityProtocolOptions` 的
+  TLS server name；新 `NetworkConnection<QUIC>` 没有这个入口
+
+测试：
+
+```text
+dns.upstreams: ["quic://dns.quad9.net","223.5.5.5"]
+dns.healthy:   ["quic://dns.quad9.net","223.5.5.5"]
+dig @198.18.0.2 example.com -> 真实地址
+HTTP 11096 -> 200
+```
+
+DoQ 已能在 NE 内作为上游使用。日志里仍偶发 `DoQ 无有效响应`，健康探测会用
+223.5.5.5 兜底；测试后已清空自定义 DoQ 上游。
