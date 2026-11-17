@@ -123,10 +123,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                         self.note("用户未开启 VPN，暂停 OnDemand")
                     }
                 }
-                if mgr.connection.status == .connected
-                    || mgr.connection.status == .connecting {
-                    mgr.connection.stopVPNTunnel()
-                }
+                // 不要在这里 stop：用户可能刚从系统设置里手动连上，
+                // 打开 UI 不应把正在跑的隧道打断。只暂停 OnDemand，
+                // 防止“手动关闭后又被系统拉回”。
                 return
             }
             self.applyOnDemandSetting(to: mgr)
