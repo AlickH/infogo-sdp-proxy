@@ -35,13 +35,14 @@ REALITY_PORT=$(free_port)
 DEST_PORT=$(free_port)
 ECHO_PORT=$(free_port)
 FAKE_PORT=$(free_port)
-UUID_VISION=$("$ROOT/build/xray" uuid)
-UUID_PLAIN=$("$ROOT/build/xray" uuid)
 
 echo "=== 准备测试服务端（Xray-core 仅作对端）==="
+# xray 必须先构建：下面要用它生成 UUID/密钥。
 (cd Tools/XrayServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
     go build -o "$ROOT/build/xray" github.com/xtls/xray-core/main)
 (cd Tools/RealityServer && go build -o "$ROOT/build/reality-server" .)
+UUID_VISION=$("$ROOT/build/xray" uuid)
+UUID_PLAIN=$("$ROOT/build/xray" uuid)
 
 KEYS=$("$ROOT/build/xray" x25519)
 PRIVATE_KEY=$(echo "$KEYS" | awk -F': ' '/PrivateKey/{print $2}')
