@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// UI 与 NE 扩展之间的文件通信（两端都在 App Group 容器里）。
 ///
@@ -83,6 +84,23 @@ enum SharedStore {
         } catch {
             return false
         }
+    }
+
+    /// 给订阅/规则集缓存写 sidecar 元数据：来源、更新时间、字节数、SHA-256。
+    static func writeCacheMeta(for file: URL, source: String, text: String) {
+        let data = Data(text.utf8)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let payload: [String: Any] = [
+            "source": source,
+            "updatedAt": Date().timeIntervalSince1970,
+            "bytes": data.count,
+            "sha256": hash,
+        ]
+        guard let meta = try? JSONSerialization.data(withJSONObject: payload,
+                                                     options: [.sortedKeys]) else { return }
+        let url = URL(fileURLWithPath: file.path + ".meta.json")
+        try? meta.write(to: url, options: .atomic)
+        secure(url)
     }
 
     static func readConfig() -> [String: Any]? {

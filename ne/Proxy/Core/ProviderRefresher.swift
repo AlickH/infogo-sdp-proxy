@@ -98,6 +98,12 @@ final class ProviderRefresher: @unchecked Sendable {
         }
     }
 
+    func metrics() -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        return ["lastRefresh": lastRefresh?.timeIntervalSince1970 ?? 0,
+                "refreshedCount": refreshedCount]
+    }
+
     private func noteRefreshed(count: Int) {
         lock.lock(); defer { lock.unlock() }
         lastRefresh = Date()

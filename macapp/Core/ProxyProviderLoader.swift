@@ -64,6 +64,7 @@ enum ProxyProviderLoader {
         }
         if let file = cacheFile(for: url) {
             try? text.write(to: file, atomically: true, encoding: .utf8)
+            SharedStore.writeCacheMeta(for: file, source: url, text: text)
         }
         return Profile.applyFilters(parse(name: name, text: text),
                                     filter: filter, excludeFilter: excludeFilter)

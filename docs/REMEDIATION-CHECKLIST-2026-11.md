@@ -668,7 +668,7 @@ lsof -nP -iTCP:11096
 ### 11.2 新增为正式 P1 的审计项
 
 - [~] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：已实现 TLS ClientHello SNI + HTTP Host 提取并接入 MatchContext/流式代理 hint；QUIC Initial 和真实集成用例未做。
-- [ ] **P1-20 规则集/代理订阅生命周期**：下载与内核运行解耦；失败不覆盖 last-known-good；解析成功原子替换；记录版本/更新时间/内容哈希；节点删除时检查策略组和规则引用；规则集更新不重启 TUN。
+- [~] **P1-20 规则集/代理订阅生命周期**：下载与内核解耦、失败回退旧缓存、原子写已存在；新增 sidecar 元数据（来源/时间/字节/SHA-256）和 provider 刷新指标；节点删除引用检查/完整生命周期测试未做。
 - [~] **P1-21 连接生命周期与优雅关闭**：已把 removed engine 从路由/规则表摘除后延迟 30s 再 stop，避免热更新立即杀旧连接；尚未构造“旧连接持续传输”实测。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。

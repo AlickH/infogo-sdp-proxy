@@ -1027,6 +1027,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             "dns": dispatcher?.dnsMetrics() ?? [:],
             "stream": streamEngine?.metrics() ?? [:],
             "networkGeneration": networkGeneration,
+            "providers": ProviderRefresher.shared.metrics(),
         ]
         SharedStore.writeState(payload)
     }

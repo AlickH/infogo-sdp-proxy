@@ -105,6 +105,7 @@ enum RuleSetLoader {
         if let text {
             if let file = cacheFile(for: source) {
                 try? text.write(to: file, atomically: true, encoding: .utf8)
+                SharedStore.writeCacheMeta(for: file, source: source, text: text)
             }
             return parse(text, behavior: behavior)
         }
