@@ -678,7 +678,7 @@ lsof -nP -iTCP:11096
 
 ### 11.3 继续放 P2 的能力
 
-- [~] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 已实现 DIRECT 子集并通过 DNS 查询验证，代理 UDP 未实现。
+- [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback 已有，load-balance 已加代码；relay/persistent 未实现，load-balance 未完成端到端验证。
@@ -1087,3 +1087,19 @@ DIRECT UDP ASSOCIATE 未回归；代理 UDP 仍待验证。
 ```
 
 仍然没有路由日志，说明 datagram 分支之后的 `udpTransport` 调用没有执行到，或 `self` 为空/旧代码仍在运行。代理 UDP 需要单独排查 relay 线程与实例生命周期，暂不继续宣称功能。
+
+### 17.6 代理 UDP 打通
+
+根因：UDP relay 在调用 `udpTransport` 之前还保留了一段 `udpDirectAllowed` 预检查；非 DIRECT 目标直接 `continue`，永远到不了流式 UDP 出口。
+
+删除该预检查后，用 Hysteria2 节点定向 `1.1.1.1:53`：
+
+```text
+[SOCKS5-UDP] datagram -> 1.1.1.1:53
+[SOCKS5-UDP] 路由 1.1.1.1:53 -> 🇺🇸美国圣何塞-0.1倍-hy2
+recv 71 bytes
+dnsid=1234
+ancount=2
+```
+
+SOCKS5 UDP ASSOCIATE 现在 DIRECT 与流式代理两条路径都通了。

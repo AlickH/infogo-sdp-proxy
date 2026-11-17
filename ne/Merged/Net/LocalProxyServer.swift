@@ -439,9 +439,6 @@ final class LocalProxyServer: @unchecked Sendable {
                     let host = "\(buf[4]).\(buf[5]).\(buf[6]).\(buf[7])"
                     let p = UInt16(buf[8]) << 8 | UInt16(buf[9])
                     let payload = Data(buf[10..<n])
-                    if !(self?.udpDirectAllowed(host: host, port: p) ?? false) {
-                        continue
-                    }
                     guard let transport = self?.udpTransport(host: host, port: p) else {
                         Diag.log("proxy", "[SOCKS5-UDP] 没有可用的 UDP 出口 \(host):\(p)")
                         continue
