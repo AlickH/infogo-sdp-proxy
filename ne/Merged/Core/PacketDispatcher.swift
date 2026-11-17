@@ -219,6 +219,25 @@ final class PacketDispatcher {
         return parts.joined(separator: "|")
     }
 
+    /// 供 state.json 暴露的运行时指标；不参与数据面判定。
+    func metrics() -> [String: Any] {
+        lock.lock()
+        let upstreams = dnsUpstreams
+        let inSeq = inboundSeq
+        let outSeq = outboundSeq
+        lock.unlock()
+        fakeNATLock.lock()
+        let natCount = fakeNAT.count
+        fakeNATLock.unlock()
+        return [
+            "dnsUpstreams": upstreams,
+            "fakeIPCount": fakeIPPool.count,
+            "fakeNATCount": natCount,
+            "inboundPackets": inSeq,
+            "outboundPackets": outSeq,
+        ]
+    }
+
     func buildSettings(tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }

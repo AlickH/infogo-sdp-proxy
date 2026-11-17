@@ -970,6 +970,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 与日志分开——日志是给人读的排查材料，这里每条都带齐
             // 目标/规则/策略/节点/流量，不需要界面再去解析文本。
             "requests": RequestLog.shared.snapshot(),
+            // 数据面指标：连接/fake-IP/NAT/上游状态，供诊断页和日志对账。
+            "metrics": dispatcher?.metrics() ?? [:],
         ]
         SharedStore.writeState(payload)
     }
