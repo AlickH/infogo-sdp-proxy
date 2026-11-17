@@ -965,3 +965,31 @@ P1-21 完成。
 
 select/url-test/fallback 原有逻辑保留；relay/persistent 仍未实现。
 临时 profile 测试组因插入位置错误被解析成了代理节点（日志 `LBTest(load-balance)`），未完成端到端轮询验证。
+
+### 19.1 load-balance 端到端验证
+
+正确插入 `proxy-groups` 后：
+
+```yaml
+- name: LBTest
+  type: load-balance
+  proxies: [AWS, sdp]
+```
+
+规则 `DOMAIN-SUFFIX,example.com,LBTest`，连续请求 4 次：
+
+```text
+1: 200
+2: 200
+3: 200
+4: 200
+```
+
+日志出现：
+
+```text
+组「LBTest」成员 2 个
+load-balance「LBTest」→「AWS」
+```
+
+但 `RuleEngine.resolved` 有 3 秒策略解析缓存，所以轮询发生在缓存失效时，不是每条连接；4 次连续请求都在 3 秒内，全部选到 AWS。P2 的 load-balance 只能算部分完成，需要为 load-balance 单独绕过/缩短解析缓存。
