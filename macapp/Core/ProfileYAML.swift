@@ -530,6 +530,12 @@ enum ProfileYAML {
         }
 
         out.append("proxy-groups:")
+        func quoted(_ value: String) -> String {
+            let escaped = value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
         for g in profile.proxyGroups {
             out.append("  - name: \(g.name)")
             out.append("    type: \(g.type)")
@@ -537,6 +543,20 @@ enum ProfileYAML {
             if !g.use.isEmpty {
                 out.append("    use: [\(g.use.joined(separator: ", "))]")
             }
+            // filter/exclude-filter 是组选择节点的唯一范围约束；之前序列化
+            // 直接丢掉，导致 App 里带 filter 的组在 NE 读的 profile.yaml 里
+            // 变成「全部节点」，选了 AI 组也会跑到美国节点。
+            if !g.filter.isEmpty {
+                out.append("    filter: \(quoted(g.filter))")
+            }
+            if !g.excludeFilter.isEmpty {
+                out.append("    exclude-filter: \(quoted(g.excludeFilter))")
+            }
+            if !g.testURL.isEmpty {
+                out.append("    url: \(quoted(g.testURL))")
+            }
+            out.append("    interval: \(g.interval)")
+            out.append("    timeout: \(g.timeout)")
         }
 
         // 两个 providers 段都必须输出。

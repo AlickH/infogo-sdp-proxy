@@ -1456,3 +1456,28 @@ api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
 - interval 还没参与 NE 的调度（仍是全局 20 秒）
 - 隧道型成员（WG/TS）没有组级 test-url 目标
 - 节点 alive 历史仍未实现
+
+---
+
+## 36. 策略组 filter 被序列化丢失（2026-11-18）
+
+现象：活动档案 `profiles/direct.yaml` 里 AI 组有：
+
+```yaml
+filter: "日本|狮城|新加坡"
+```
+
+配置页 sheet 也只显示日本/新加坡，但实际请求走到美国节点。
+
+根因：`ProfileYAML.serialize` 只输出 `name/type/proxies/use`，把 `filter`、
+`exclude-filter`、`url`、`interval`、`timeout` 全部丢掉。App 载入活动档案后
+用序列化结果覆盖扩展读的 `profile.yaml`，NE 拿到的 AI 组没有 filter，
+于是包含美国节点；UI 用的是内存里未丢字段的 effective profile，所以 sheet 正常。
+
+修复：完整序列化组字段，字符串加引号转义。
+
+验证：重启 App 后 `profile.yaml` 保留 `filter: "日本|狮城|新加坡"`，AI 请求
+选择日本节点，不再出现美国节点。
+
+另外暴露出 Hysteria2 节点配置 `ports: 35000-39000` 解析报
+`hysteria2 ports 无效`，是下一个待修项。
