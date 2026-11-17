@@ -25,7 +25,7 @@ FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
 FWDIR="$(dirname "$FW")"
 
 if [ ! -x "$HYSTERIA2" ]; then
-    echo "缺少 hysteria2 服务端：$HYSTERIA2（可设 HYSTERIA2=...）" >&2
+    echo "缺少 hysteria2 服务端：${HYSTERIA2}（可设 HYSTERIA2=...）" >&2
     exit 1
 fi
 if [ ! -f "$FW/SDPTransport" ]; then

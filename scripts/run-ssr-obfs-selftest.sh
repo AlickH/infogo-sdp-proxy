@@ -17,7 +17,7 @@ mkdir -p build/ssr
 PY="${SSR_PYTHON:-python3}"
 UPSTREAM="${SSR_UPSTREAM_DIR:-/tmp/ssrpy2}"
 if [ ! -f "$UPSTREAM/shadowsocks/server.py" ]; then
-    echo "缺少上游 SSR 3.4.0 源码：$UPSTREAM（设 SSR_UPSTREAM_DIR）" >&2
+    echo "缺少上游 SSR 3.4.0 源码：${UPSTREAM}（设 SSR_UPSTREAM_DIR）" >&2
     exit 1
 fi
 if ! grep -q "3.4.0" "$UPSTREAM/shadowsocks/version.py" 2>/dev/null; then
