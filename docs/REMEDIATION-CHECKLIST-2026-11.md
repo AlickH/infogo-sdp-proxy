@@ -1391,3 +1391,15 @@ api.kilo.ai 64.239.109.129 🇹🇭 泰国 家宽
 - select 组的 firstUsable 也支持组嵌套
 
 验证：`AI-Select` 选 `AI` 后，perplexity 请求走 Hysteria2 节点，不再回退 AWS。
+
+---
+
+## 33. 策略组强制选择后勾不跟随（2026-11-18）
+
+现象：在 url-test / fallback 等自动组里右键“强制使用某节点”后，当前出口卡片显示“强制：X”，但成员网格的勾仍停在自动最优节点。
+
+根因：`isCurrent` 只在 select 组比较 `selection`；非 select 组只比较 `autoBest`，完全没有判断 `forced`。
+
+修复：强制选择非空时优先以 `forced` 为准；没有强制时才回退 select 当前项/自动最优。
+
+提交：待提交

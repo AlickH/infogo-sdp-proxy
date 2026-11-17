@@ -176,7 +176,10 @@ struct PolicyGroupSheet: View {
     }
 
     private func isCurrent(_ member: String) -> Bool {
-        (isSelect && member == selection) || member == autoBest
+        // 强制选择优先于 select 的第一个成员/url-test 的自动最优；
+        // 之前非 select 组只比较 autoBest，导致强制选中后勾仍停在自动节点。
+        if !forced.isEmpty { return member == forced }
+        return (isSelect && member == selection) || member == autoBest
     }
 
     /// 成员卡：与代理卡片同一套写法，玻璃直接加在卡片内容上。
