@@ -93,8 +93,10 @@ lsof -nP -iTCP:11096
 | P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP、长连接 relay 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-14 | **已完成** | 默认 fake-IP 过滤：NTP/STUN/Captive/本地域返回真实 IP；captive/time/stun 实测非 198.18，gmail 仍 fake |
+| P1-13 | **暂不验收** | 用户决定暂不验收，缺公网 IPv6/NAT64/DNS64 环境；仅 Tailscale ULA 内部验证 |
 | P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
 | P1-21 | **实测未通过** | 长连接删除 Tailscale 节点后仍 reset；延迟 stop 不足，需旧路由/旧引擎按五元组保留 |
+| P1-23 | **暂不验收** | 同上；内部 TCP/UDP/ICMP 已过，公网 IPv6 未验证 |
 | P1-22 | **部分完成** | NWPathMonitor 触发重新解析/重下发排除路由；Wi-Fi 切换/多网卡未实测 |
 | P1-24 | **部分完成** | 配置/profile/token 0600；YAML/规则/通配符限额已加；敏感字段分离未做 |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
@@ -632,7 +634,7 @@ lsof -nP -iTCP:11096
 
 ### 10.2 采纳为 P1/P2 的能力补强
 
-- [ ] **P1-13 → 合并到 §11.2 P1-23**：IPv6 与泄漏验证（避免重复任务）。
+- [~] **P1-13 → 合并到 §11.2 P1-23**：IPv6 与泄漏验证；按用户决定暂不验收，待公网 IPv6/NAT64/DNS64 环境。
 - [x] **P1-14 fake-IP 默认过滤表**：已加入 `*.local/.lan/.arpa`、NTP、STUN、Captive 探测默认项；`captive.apple.com`/`time.apple.com`/`stun.l.google.com` 返回真实地址，`imap.gmail.com` 仍返回 fake-IP。
 - [x] **P1-15 可观测指标**：`state.json` 已暴露 DNS 上游/健康状态、fake-IP 池、NAT 表、收发计数、stream TCP/UDP 连接数、socksPort、networkGeneration。
 - [ ] **P1-16 → 合并到 §11.2 P1-24**：日志脱敏与配置安全（避免重复任务）。
@@ -671,7 +673,7 @@ lsof -nP -iTCP:11096
 - [~] **P1-20 规则集/代理订阅生命周期**：下载与内核解耦、失败回退旧缓存、原子写已存在；新增 sidecar 元数据（来源/时间/字节/SHA-256）、provider 刷新指标、规则/策略组缺失引用汇总日志；完整生命周期测试未做。
 - [~] **P1-21 连接生命周期与优雅关闭**：只延迟了 engine.stop()，但路由表已先替换；实测长连接仍 reset，需要按五元组保留旧路由/旧引擎后才算完成。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
-- [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。
+- [~] **P1-23 IPv6 完整性**：按用户决定暂不验收；已完成 Tailscale ULA 内部 TCP/UDP/ICMP，公网 IPv6/NAT64/DNS64/IPv6-only 未验证。
 - [~] **P1-24 配置与订阅安全**：配置/profile/token 已 0600；YAML ≤16MB、行内 map 深度 ≤8、规则集 ≤8MB/20万行、通配符 ≤512 字符；敏感字段分离仍未做。
 
 ### 11.3 继续放 P2 的能力
