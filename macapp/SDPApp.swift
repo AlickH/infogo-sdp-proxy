@@ -363,7 +363,12 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             lastToken = liveToken
             SharedToken.write(engine.token)
         }
-        // 登录成功后自动接管（首次或重新登录）
+        // 登录成功后自动接管（首次或重新登录）。
+        //
+        // 这里的 snapshotRules 只作为 NE 的**初始**资源表：NE 冷启动时手里
+        // 没有 resid 映射，SDP 对它来说等于不可用，必须先灌一份。此后由
+        // NE 的 PolicyRefresher 自己每 600 秒更新，主 App 不再周期性拉取，
+        // 所以 configKey 不变、不会覆盖 NE 维护的表。
         let snapshotRules = engine.store.snapshot()
         let configKey = "\(snapshotRules.count)|\(snapshotRules.first?.pattern ?? "")"
         let neDisabledByEnv = ProcessInfo.processInfo.environment["SDP_NE_OFF"] == "1"
@@ -383,11 +388,19 @@ final class AppModel: ObservableObject, @unchecked Sendable {
             lastNEConfigKey = ""
         }
 
+        // 资源表由 NE 拉取维护，主 App 只读它写在 state.json 里的条数。
+        // 这里保留本地 store 的展示（登录后主 App 也会拉一次，用于界面列表），
+        // 但**条数以 NE 为准**：主 App 退出期间 NE 继续更新，重启后能看到最新值。
         let snapshot = engine.store.snapshot()
         if snapshot.count != resources.count {
             resources = snapshot.map {
                 ResItem(domain: $0.pattern, resid: $0.resid, ports: $0.ports)
             }
+        }
+        if let state = SharedStore.readState(),
+           let neCount = state["resourceCount"] as? Int, neCount > 0 {
+            resourceCount = neCount
+        } else {
             resourceCount = resources.count
         }
         // 日志只在面板展开时重建，避免高频写日志触发整面板刷新

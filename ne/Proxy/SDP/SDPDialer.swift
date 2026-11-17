@@ -12,7 +12,7 @@ final class SDPDialer: ProxyDialer, @unchecked Sendable {
     private let gateway: String
     private let serverName: String
     private let token: String
-    private let store = RuleStore()
+    private let store = RuleStore.shared
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {

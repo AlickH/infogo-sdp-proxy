@@ -45,7 +45,7 @@ final class SDPEngine: TunnelEngine, @unchecked Sendable {
     var outboundTargets: [String] {
         gateways.map { $0 }
     }
-    private var store = RuleStore()
+    private var store = RuleStore.shared
 
     /// 目标地址 → 域名提示。
     ///

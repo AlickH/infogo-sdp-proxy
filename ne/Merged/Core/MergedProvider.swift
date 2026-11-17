@@ -187,6 +187,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
         // 过期而失效。主 App 只负责登录并写入初始 token。
         TokenRefresher.shared.start()
+        // 企业资源表也由 NE 自己维护：它是数据面依赖（resid 映射），
+        // 主 App 退出后不能停止更新。
+        PolicyRefresher.shared.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -819,6 +822,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             "running": true,
             "updatedAt": Date().timeIntervalSince1970,
             "engines": enginesInfo,
+            // 资源表由 NE 拉取，主 App 只读这里展示，不再自己发请求
+            "resourceCount": PolicyRefresher.shared.ruleCount,
+            "resourceRoutes": PolicyRefresher.shared.routeCount,
         ]
         SharedStore.writeState(payload)
     }
@@ -1266,6 +1272,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         dispatcher = nil
         LocalProxyServer.shared.stop()
         TokenRefresher.shared.stop()
+        PolicyRefresher.shared.stop()
         engines = []
         completionHandler()
     }

@@ -74,7 +74,6 @@ NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 
 |---|---|
 | **扫码登录** | 需要 UI 与用户交互，无法在 NE 里做。 |
 | **订阅拉取与缓存** | NE 启动时网络未就绪、DNS 接管正在初始化，此时拉订阅会全部超时（实测 4 个源全返回 0）。缓存就绪后 NE 只读缓存。 |
-| 策略表拉取 | 同上，依赖网络就绪时机。 |
 
 ### token 续期已迁入 NE
 
@@ -83,6 +82,23 @@ NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 
 现由 `ne/Proxy/SDP/TokenRefresher.swift` 每 60 秒执行一次，结果写回 `SharedToken`（App Group 文件）。主 App 保留同样的检查用于界面状态显示，`Engine.checkSession` 与 `TokenRefresher.refreshOnce` 是两条独立路径，**任意一侧续到新 token 都会写回共享文件**，另一侧下一轮读到新值自然同步。
 
 实测：主 App 退出后隧道保持连接，续期日志持续输出「检查正常」。
+
+### 企业资源表也已迁入 NE
+
+`PolicyRefresher` 每 600 秒拉一次 `distributeConfig`，写入共享的
+`RuleStore.shared`（SDPDialer 与 SDPEngine 共用同一个实例），结果条数
+通过 `state.json` 上报，主 App 只读展示。
+
+这张表把「域名 / IP / 网段」映射到 `resid`——网关只认 resid，不认域名。
+没有它 SDP 对所有目标都报 `badConfig: 无可用路由`，所以它属于**数据面依赖**，
+不是界面数据。
+
+此前它在主 App 的 `Engine.fetchPolicy()` 里，经 `buildNEConfig()` 写进
+ne-config.json 让 NE 读。主 App 一退出链路就断：企业新增的内网资源访问不到，
+已有的还能用——这种「部分失效」比全断更难察觉。
+
+主 App 现在只在登录后拉一次作为 NE 的**初始**表（NE 冷启动手里必须有映射），
+之后不再周期性拉取，避免两边争着写。
 
 ### 仍需注意
 

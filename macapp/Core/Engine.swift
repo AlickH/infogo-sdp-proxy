@@ -105,7 +105,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
             if ok {
                 state = "connected"
                 sessionOK = true
-                await fetchPolicy()
+                await fetchPolicyForDisplay()
                 startTimers()
                 log("[会话] 已连接")
                 return
@@ -128,14 +128,9 @@ final class Engine: ObservableObject, @unchecked Sendable {
         st.resume()
         sessionTimer = st
 
-        let pt = DispatchSource.makeTimerSource(queue: queue)
-        pt.schedule(deadline: .now() + 600, repeating: 600)
-        pt.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            Task { await self.fetchPolicy() }
-        }
-        pt.resume()
-        policyTimer = pt
+        // 企业资源表已迁到 NE（PolicyRefresher）：它是数据面依赖，必须随
+        // 隧道常驻。主 App 再拉一次只会与 NE 争着写，且主 App 退出后就断。
+        // 界面需要条数时读 state.json（NE 写的）。
     }
 
     private func stopTimers() {
@@ -313,7 +308,7 @@ final class Engine: ObservableObject, @unchecked Sendable {
             log("[界面] 扫码登录成功: \(self.username)")
             state = "connected"
             sessionOK = true
-            await fetchPolicy()
+            await fetchPolicyForDisplay()
             startTimers()
             return true
         } catch {
@@ -385,7 +380,11 @@ final class Engine: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func fetchPolicy() async {
+    /// 主 App 侧的首次拉取，仅用于登录后立刻填充界面列表。
+    ///
+    /// **不参与数据面**：真正生效的资源表由 NE 的 PolicyRefresher 维护。
+    /// 这里拉到的结果只喂 UI，不写 ne-config.json——否则会覆盖 NE 自己维护的表。
+    func fetchPolicyForDisplay() async {
         guard let token = token, !token.isEmpty else { return }
         do {
             let r = try await api.call(method: "GET", path: "/access/2.0/linux/json/resource/distributeConfig",
