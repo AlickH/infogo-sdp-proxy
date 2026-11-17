@@ -852,3 +852,17 @@ recv b'v6echo:sdp-v6-udp' from ('fd7a:115c:a1e0::8e35:4e0d', 9999, 0, 0)
 ```
 
 说明 IPv6 UDP 的源地址改写、分派、回程也通。测试后已停止 echo、恢复 `ts.routes`；仍不是公网 IPv6/NAT64 验收。
+
+### 15.3 App 内 Tailscale ULA IPv6 ICMP（2026-11-17）
+
+临时安装 `fd7a:115c:a1e0::/48` 路由后：
+
+```text
+ping6 -c 2 fd7a:115c:a1e0::8e35:4e0d
+2 packets transmitted, 2 received, 0% packet loss
+rtt min/avg/max/std-dev = 44.771/44.862/44.954/0.092 ms
+```
+
+同时 TCP SSH 仍正常。说明 App 内 IPv6 ICMP 路径也可用。
+
+测试后已恢复 `ts.routes`；仍只是 Tailscale 内部 ULA 验证，不是公网 IPv6 验收。
