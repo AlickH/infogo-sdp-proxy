@@ -63,6 +63,15 @@ enum EndpointResolver {
         return out
     }
 
+    /// 网络路径变化后强制下一次解析走真实 DNS，而不是旧的缓存。
+    static func invalidateCache() {
+        cacheLock.lock()
+        cache.removeAll()
+        diskCacheLoaded = false
+        cacheLock.unlock()
+        if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
+    }
+
     private static func loadDiskCacheIfNeeded() {
         cacheLock.lock()
         let loaded = diskCacheLoaded

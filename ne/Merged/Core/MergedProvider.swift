@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import NetworkExtension
 import Darwin
 import Tsbridge
@@ -20,6 +21,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 上次应用的每节点配置，用于识别需要重建的 WG 节点。
     private var lastEngineConfigs: [String: [String: Any]] = [:]
     private var heartbeatTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathKey = ""
     private var diagTimer: DispatchSourceTimer?
     /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
     private var lastConfigStamp: Date?
@@ -203,6 +206,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: ruleLines),
             skipProxy: skipProxy,
             directRoutes: directRoutes)
+        startPathMonitor()
         LocalProxyServer.shared.start()
         // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
         // 过期而失效。主 App 只负责登录并写入初始 token。
@@ -964,6 +968,40 @@ final class MergedProvider: NEPacketTunnelProvider {
     }
 
     /// 把运行状态写进共享文件，UI 只读这个来渲染界面。
+    /// 网络路径变化（Wi-Fi/有线/多网卡）后重新解析外联目标并重下发排除路由。
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        nonisolated(unsafe) let provider = self
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            let key = path.status == .satisfied
+                ? "up:" + path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+                : "down"
+            guard key != provider.lastPathKey else { return }
+            let first = provider.lastPathKey.isEmpty
+            provider.lastPathKey = key
+            guard !first, path.status == .satisfied else { return }
+            DispatchQueue.main.async { provider.refreshExcludesForPath() }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.alick.sdp.path"))
+        pathMonitor = monitor
+    }
+
+    private func refreshExcludesForPath() {
+        guard let d = dispatcher, !engines.isEmpty else { return }
+        EndpointResolver.invalidateCache()
+        let cfg = SharedStore.readConfig() ?? [:]
+        var excludes = Self.resolveExcludes(for: engines)
+        let skip = (cfg["skipProxy"] as? [String]) ?? []
+        let direct = (cfg["directRoutes"] as? [String]) ?? []
+        for cidr in skip + direct where !excludes.contains(cidr) {
+            excludes.append(cidr)
+        }
+        d.setExtraExcludes(excludes)
+        Diag.log("merged", "网络路径变化，重新解析外联排除")
+        reapplySettings()
+    }
+
     private func publishState() {
         var enginesInfo: [[String: Any]] = []
         for e in engines {
@@ -1465,6 +1503,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         Diag.flush()
         heartbeatTimer?.cancel()
         heartbeatTimer = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
         diagTimer?.cancel()
         diagTimer = nil
         dispatcher?.stop()
