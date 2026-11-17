@@ -27,6 +27,9 @@ final class MergedTunnel: @unchecked Sendable {
     private static let skipProxyKey = "sdp.merged.skipProxy"
     /// 策略组的手动选择（组名 → 成员名）
     private static let selectionsKey = "sdp.merged.selections"
+    /// 系统代理接管：与主 App 的 sdp.merged.proxyTakeover 同一个键，
+    /// 但 NE 读的是写进 ne-config.json 的副本。
+    private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -34,6 +37,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _rules: [[String: String]]
     private var _skipProxy: [String]
     private var _selections: [String: String]
+    private var _proxyTakeover: Bool
 
     private init() {
         let d = UserDefaults.standard
@@ -42,6 +46,7 @@ final class MergedTunnel: @unchecked Sendable {
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
+        _proxyTakeover = d.bool(forKey: Self.proxyTakeoverKey)
     }
 
     private func persistLocked() {
@@ -51,9 +56,10 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_rules, forKey: Self.rulesKey)
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
+        d.set(_proxyTakeover, forKey: Self.proxyTakeoverKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
-        SharedStore.writeConfig(providerConfigurationLocked())
+        SharedStore.writeConfigIfChanged(providerConfigurationLocked())
     }
 
     /// 在已持锁的前提下组装 providerConfiguration。
@@ -79,6 +85,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["directRoutes"] = _directRoutes
         out["skipProxy"] = _skipProxy
         out["selections"] = _selections
+        out["proxyTakeover"] = _proxyTakeover
         return out
     }
 
@@ -236,6 +243,17 @@ final class MergedTunnel: @unchecked Sendable {
         // 直接在外面再加一次（NSLock 不可重入，会死锁）。
         lock.lock(); defer { lock.unlock() }
         return providerConfigurationLocked()
+    }
+
+    /// 更新「代理接管优先」的运行时状态并写入 ne-config.json。
+    ///
+    /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
+    /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
+    func setProxyTakeover(_ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        guard _proxyTakeover != enabled else { return }
+        _proxyTakeover = enabled
+        persistLocked()
     }
 
     /// 迁移：删掉旧架构里 .wg / .ts 两条 VPN 配置。

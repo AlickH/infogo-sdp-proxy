@@ -678,3 +678,46 @@ lsof -nP -iTCP:11096
 - **测试矩阵**：入口等价性独立成矩阵；DNS 协议面、热更新失败、网络变化、资源压力已补。
 - **功能对齐**：Sniffer/IPv6/回环保护/连接生命周期/订阅原子性提升为 P1；SOCKS5/策略组/DNS 分流/加密 DNS 留 P2。
 - **长期目标**：保留原生 macOS NE 架构，双入口、统一规则语义、独立 DNS 子系统、可靠连接管理、可扩展策略组；不复制 Surge/mihomo 的底层实现。
+
+---
+
+## 12. 第二轮实施记录（2026-11-17）
+
+### P0-6 系统代理运行时下发（已完成主体）
+
+- [x] `proxyTakeover` 写入 `ne-config.json`；`MergedTunnel.setProxyTakeover` 不再 `saveToPreferences`。
+- [x] Provider 在 `setTunnelNetworkSettings` 里通过 `NEPacketTunnelNetworkSettings.proxySettings` 应用/撤销 HTTP/HTTPS 代理。
+- [x] 关闭时下发**显式 disabled** `NEProxySettings`（`httpEnabled=false`、`httpsEnabled=false`），不再只传 nil。
+- [x] `exceptionList` 只放域名后缀（`localhost`、`*.local`、`*.ts.net`），不再塞 CIDR。
+- [x] `restore()` 只清旧版 `NETunnelProviderProtocol.proxySettings`，不再在启动时启用/重建代理。
+- [x] 实测：`proxyTakeover=true` 时 `scutil --proxy` 出现 `HTTPProxy=127.0.0.1:11096`；`false` 时清空。
+- [x] 实测限制：macOS 在**同一个 tunnel session** 内不会撤销已生效的代理；关闭接管需要 stop/start 一次。`setProxyTakeover(false)` 已加“停止→等 disconnected→重启”的逻辑，并用 token 防止用户随后点断开时被自动拉起。
+- [ ] 历史 `networksetup` 服务级残留在 macOS 上仍可能需要单独清理；当前验收以 `scutil --proxy`（当前生效）为准，`networksetup` 仅记录历史值。
+
+### P1-2 每包日志采样（已完成）
+
+- [x] 去掉 `hit != nil ||` 短路，fake-IP 包与其他包使用同一套 `shouldLogPacket(seq)` 采样。
+
+### P1-4 热更新新增引擎走统一出向处理（已完成）
+
+- [x] 抽出 `PacketDispatcher.installOutboundHandler(for:)`，冷启动与热更新新增引擎共用。
+- [x] 热更新新增引擎同时注册 `setNetworkChangeHandler`，使用本次配置构造的 `engineConfigs`，不再依赖启动时快照。
+
+### 本轮验证
+
+- [x] clean build（`OTHER_CODE_SIGN_FLAGS=""` 绕过当前不可用的 timestamp 服务）成功。
+- [x] 删除配置后首次创建成功，`scutil --nc list` 从 Invalid 变为 Connected（修复 `loadFromPreferences` 顺序）。
+- [x] `CONNECT :` / `CONNECT example.com` 返回 400，SDPNE 存活。
+- [x] `lsof` 同时显示 `127.0.0.1:11096` 与 `[::1]:11096`。
+- [x] 开/关 `proxyTakeover` 后 `scutil --proxy` 分别出现/清除 127.0.0.1:11096。
+- [x] UI 重开时隧道保持 Connected，不再因启动写配置触发热应用（最近一轮日志无新增 `检测到 config.json 变更`）。
+- [x] `run-reality-selftest.sh`、`run-profile-yaml-selftest.sh` 通过。
+
+### 下一批
+
+- P1-1 fake-IP 域名映射与 flow/NAT 拆分、持久化、活跃连接保护。
+- P1-3 DNS 上游异步探测/加锁、TCP DNS/EDNS。
+- P1-5 WG 配置热更新落设备。
+- P1-6 `kernelSources` 按连接/源地址区分。
+- P1-7 本地代理 absolute-form HTTP、skipProxy 双路径、限额/鉴权。
+- P1-8 TUN 排除与代理例外彻底分开。

@@ -56,6 +56,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var proxyTakeover: Bool
 
     private var manager: NETunnelProviderManager?
+    /// 关闭代理接管会重启一次隧道；这个 token 用来取消过期的重启，
+    /// 避免用户随后又点“断开”却被自动拉起。
+    private var proxyRestartToken = 0
     private var statusObserver: NSObjectProtocol?
     /// 状态刷新：**读缓存的 manager.connection.status**，不发任何 NE 请求。
     ///
@@ -156,6 +159,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         note("setWanted(\(value))")
+        proxyRestartToken += 1
         autoStart = value
         UserDefaults.standard.set(value, forKey: Self.autoStartKey)
 
@@ -198,6 +202,28 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                     stop()
                 }
             }
+        }
+    }
+
+    /// 关闭代理接管后，等隧道真正变成 disconnected 再拉起，确保新会话
+    /// 用 disabled proxy settings 重新初始化系统代理。
+    private func restartAfterProxyRemoval(_ mgr: NETunnelProviderManager,
+                                          token: Int, attempt: Int) {
+        // NETunnelProviderManager 不是 Sendable；回调最终都在主队列，
+        // 与项目里其它 NE 回调同样的显式放行方式。
+        nonisolated(unsafe) let target = mgr
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.proxyRestartToken == token else { return }
+            let status = target.connection.status
+            if status == .disconnected || status == .invalid {
+                self.startTunnel(target)
+                return
+            }
+            guard attempt < 6 else {
+                self.note("关闭代理接管后隧道未能重启，请手动重连")
+                return
+            }
+            self.restartAfterProxyRemoval(target, token: token, attempt: attempt + 1)
         }
     }
 
@@ -303,9 +329,10 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         mgr.localizedDescription = "SDP"
         mgr.isEnabled = true
         Self.applyOnDemandRule(to: mgr, enabled: onDemand)
-        // proxySettings 要在首次保存前挂上，否则第一次启动不会有代理接管，
-        // 用户得再切一次开关才生效。
-        applyProxySettings(to: mgr, enabled: proxyTakeover)
+        // 系统代理改由 provider 在 setTunnelNetworkSettings 里运行时应用；
+        // protocolConfiguration.proxySettings 保持 nil，避免保存配置时重建会话。
+        proto.proxySettings = nil
+        MergedTunnel.shared.setProxyTakeover(proxyTakeover)
         manager = mgr
         // **不要在新 manager 上先 loadFromPreferences 再 save**：
         // 新建对象还没落盘，load 会把刚设置的 protocolConfiguration 覆盖成
@@ -368,25 +395,21 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 启动时把 proxySettings 同步到用户意愿的状态。
+    /// 清理旧版本写在 `NETunnelProviderProtocol.proxySettings` 里的系统代理。
     ///
-    /// 只在 `restore()` 路径调用一次。与 `applyOnDemandSetting` 分开是刻意的：
-    /// 那个函数每次重建都会跑，若在那里改 proxySettings 会形成无限重建。
+    /// 新版本由 provider 在运行时 `setTunnelNetworkSettings` 里应用代理；
+    /// 保存配置里的旧值会在隧道启动时被系统重新应用，而且它和运行中设置
+    /// 是两个状态面。只在 restore 路径清一次，避免每次重建都 save。
     private func syncProxySettingsIfNeeded(_ mgr: NETunnelProviderManager) {
-        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return }
-        // 比对要包含地址：只比 httpEnabled 的话，改了地址（127.0.0.1 → ::1）
-        // 会被判成「已一致」而永不更新。
-        let current = proto.proxySettings?.httpServer?.address
-        let expected = proxyTakeover ? Self.proxyAddress : nil
-        guard current != expected else { return }
-        note("启动同步代理设置：\(current ?? "无")→\(expected ?? "无")")
-        applyProxySettings(to: mgr, enabled: proxyTakeover)
+        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol,
+              proto.proxySettings != nil else { return }
+        note("清理旧版 protocolConfiguration.proxySettings")
+        proto.proxySettings = nil
         mgr.saveToPreferences { [weak self] err in
-            guard let self else { return }
             if let err {
-                self.note("同步代理设置失败: \(err.localizedDescription)")
+                self?.note("清理旧代理设置失败: \(err.localizedDescription)")
             } else {
-                self.note("代理设置已同步为 \(self.proxyTakeover)")
+                self?.note("旧代理设置已清理，改由 provider 运行时下发")
             }
         }
     }
@@ -416,100 +439,35 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// 把「代理接管优先」写进 manager 的 proxySettings（不 save）。
-    ///
-    /// `NEProxySettings` 是 NetworkExtension 的公开能力：挂到 VPN 配置上之后，
-    /// 系统会把代理设置落到各网络服务，效果与在「系统设置 → 网络 → 代理」
-    /// 里手填等价，但**沙箱进程也能用**（不需要 networksetup）。
-    ///
-    /// 三个细节：
-    /// - HTTP 与 HTTPS 都要开：现代流量几乎全是 HTTPS，只开 HTTP 没用
-    /// - SOCKS 不开：我们的 socks 端口没做 UDP 关联，开了反而让部分 App 走残废路径
-    /// - 排除列表必须含回环与内网段，否则代理自己发出的连接会被再次代理，
-    ///   形成回环；本地调试端口也会被绕进去
-    private func applyProxySettings(to mgr: NETunnelProviderManager, enabled: Bool) {
-        guard enabled else {
-            // 关闭时显式置空：留着旧的 proxySettings 会让系统继续走代理，
-            // 而那时本地代理可能已经没在监听，表现为整个系统断网。
-            (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.proxySettings = nil
-            return
-        }
-        guard let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol else { return }
-
-        let settings = NEProxySettings()
-        // 用 IPv6 回环地址：NE 在沙箱里无法 bind 到具体的 IPv4 地址，
-        // 只能通配监听（lsof 显示 *:11096，IPv6）。客户端连 127.0.0.1 会被
-        // 拒绝（IPv4 到不了 IPv6 通配 socket），连 ::1 才是通的。
-        let server = NEProxyServer(address: Self.proxyAddress, port: Self.localProxyPort)
-        settings.httpEnabled = true
-        settings.httpServer = server
-        settings.httpsEnabled = true
-        settings.httpsServer = server
-        settings.excludeSimpleHostnames = true
-        // 不设 matchDomains：它的语义是「只代理这些域名」，留空会被理解为
-        // 「一个都不代理」，系统就不应用这份代理设置。要限制范围应该用
-        // exceptionList（排除法），不是白名单。
-        settings.exceptionList = Self.proxyBypassList
-        proto.proxySettings = settings
-    }
-
-    /// 本地 HTTP 代理端口。与 `Engine` 默认的 httpListen 一致。
-    static let localProxyPort = 11096
-
-    /// 本地代理的地址。
-    ///
-    /// 必须是 IPv6 回环：NE 在沙箱里不能 bind 到具体 IPv4 地址，只能通配
-    /// 监听（lsof 显示 *:11096，IPv6）。客户端连 127.0.0.1 到不了 IPv6
-    /// 通配 socket，连 ::1 才通。
-    static let proxyAddress = "::1"
-
-    /// 代理排除列表：回环、内网、链路本地。
-    ///
-    /// 缺了 127.0.0.1，代理进程自己发出的连接会被代理回自己；
-    /// 缺了内网段，访问 NAS / 打印机这类设备会绕进代理后失败。
-    static let proxyBypassList = [
-        "127.0.0.1", "localhost", "*.local",
-        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-        "169.254.0.0/16", "::1",
-    ]
-
     /// 打开/关闭「代理接管优先」。
     ///
-    /// 必须走 saveToPreferences 让系统重新下发配置；隧道会被重建一次，
-    /// 这是 NetworkExtension 的固有限制（改 VPN 配置就要重建会话）。
+    /// 只写期望配置到 ne-config.json；由 provider 在运行时
+    /// `setTunnelNetworkSettings` 里应用/撤销，不再重建会话。
     func setProxyTakeover(_ enabled: Bool, completion: ((Error?) -> Void)? = nil) {
         guard enabled != proxyTakeover else {
             completion?(nil)
             return
         }
-        guard let mgr = manager else {
-            note("切换代理接管失败：manager 尚未就绪")
-            completion?(NSError(domain: "SDP", code: -1,
-                                userInfo: [NSLocalizedDescriptionKey: "VPN 尚未初始化"]))
-            return
-        }
-
+        // 只更新期望配置；provider 下一个心跳读到 ne-config.json 后，
+        // 在自己的 setTunnelNetworkSettings 里应用/撤销系统代理。
+        // 不再 saveToPreferences，避免每次切换都重建整条隧道。
+        let wasEnabled = proxyTakeover
         proxyTakeover = enabled
+        proxyRestartToken += 1
         UserDefaults.standard.set(enabled, forKey: Self.proxyTakeoverKey)
-        applyProxySettings(to: mgr, enabled: enabled)
-        note("代理接管优先 \(enabled ? "开启" : "关闭")")
-
-        // NetworkExtension 的回调是 @Sendable，completion 非 Sendable；
-        // 与项目里其它 NE 调用同样的放行方式（回调最终都切回主队列）。
-        nonisolated(unsafe) let reply = completion
-        mgr.saveToPreferences { [weak self] error in
-            guard let self else { return }
-            if let error {
-                self.note("保存代理设置失败: \(error.localizedDescription)")
-                DispatchQueue.main.async { reply?(error) }
-                return
-            }
-            // saveToPreferences 之后必须重新加载，否则新的 protocolConfiguration
-            // 不会生效（系统只认磁盘上那份）
-            mgr.loadFromPreferences { loadErr in
-                DispatchQueue.main.async { reply?(loadErr) }
-            }
+        MergedTunnel.shared.setProxyTakeover(enabled)
+        note("代理接管优先 \(enabled ? "开启" : "关闭")（运行时下发）")
+        // macOS 不会在同一个 tunnel session 里撤销已经生效的系统代理：
+        // setTunnelNetworkSettings 传 disabled settings 后 scutil 仍保留旧值，
+        // 必须先 stop 再 start 才会清掉。打开接管可以热生效，关闭需要重启。
+        if !enabled && wasEnabled, let mgr = manager,
+           mgr.connection.status == .connected || mgr.connection.status == .connecting {
+            let token = proxyRestartToken
+            note("关闭代理接管：重启隧道一次以撤销系统代理")
+            mgr.connection.stopVPNTunnel()
+            restartAfterProxyRemoval(mgr, token: token, attempt: 0)
         }
+        completion?(nil)
     }
 
     /// 把 OnDemand 规则写进 manager（不 save，调用方决定何时保存）。

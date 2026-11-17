@@ -272,7 +272,8 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         // 必须先建立虚拟网卡，再启动引擎的读写循环
         let settings = d.buildSettings()
-        let fingerprint = d.settingsFingerprint()
+        applyRuntimeProxy(to: settings, cfg: cfg)
+        let fingerprint = networkFingerprint(d, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self = self else { return }
             if let error = error {
@@ -359,6 +360,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 否则热更新会漏掉第二个同类型节点。
         let profile = Self.loadProfile()
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
+        var engineConfigs: [String: [String: Any]] = [:]
+        for spec in nodeSpecs { engineConfigs[spec.id] = spec.config }
         let previousStream = streamEngine
         // 流式上游的配置也可能变了（SDP 登录后 token/rules 更新、订阅增删）。
         // 先同步上游集合，引擎实例本身必须保留——它承载着正在传的流量。
@@ -429,8 +432,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         let group = DispatchGroup()
         for (engine, cfg) in toStart {
             group.enter()
-            engine.onOutbound { [weak self] packet in
-                self?.writeToFlow(packet)
+            d.installOutboundHandler(for: engine)
+            engine.setNetworkChangeHandler { [weak self] in
+                self?.reapplySettings(configs: engineConfigs)
             }
             engine.start(config: cfg) { err in
                 if let err { Diag.log("merged", "热更新：\(engine.name) 启动失败 \(err.localizedDescription)") }
@@ -441,7 +445,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self else { completion("error:released"); return }
             let settings = d.buildSettings()
-            let fingerprint = d.settingsFingerprint()
+            self.applyRuntimeProxy(to: settings, cfg: cfg)
+            let fingerprint = self.networkFingerprint(d, cfg: cfg)
             // 引擎/规则已经在上面完成更新；这里只决定是否需要重下网络设置。
             // 网络设置没变时绝不能再次 setTunnelNetworkSettings——那会重置
             // 整条 utun，把正在传的 WG/TS/TCP 连接一起打断。
@@ -836,6 +841,45 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// 把「代理接管优先」作为**运行时** tunnel network settings 下发。
+    ///
+    /// 不走 `NETunnelProviderProtocol.proxySettings` + saveToPreferences：
+    /// 那会重建会话，还会在 macOS 上留下每服务代理残留。provider 在
+    /// `setTunnelNetworkSettings` 里带 `proxySettings`，系统按当前会话应用，
+    /// 关闭时同一路径传 nil 撤销。
+    private func applyRuntimeProxy(to settings: NEPacketTunnelNetworkSettings,
+                                   cfg: [String: Any]) {
+        let enabled = cfg["proxyTakeover"] as? Bool == true
+        let proxy = NEProxySettings()
+        if enabled {
+            // 本地 listener 同时绑 127.0.0.1 和 ::1；优先写 IPv4，兼容只认
+            // IPv4 的客户端。地址必须与 LocalProxyServer 的实际监听一致。
+            let server = NEProxyServer(address: "127.0.0.1",
+                                       port: Int(LocalProxyServer.port))
+            proxy.httpEnabled = true
+            proxy.httpServer = server
+            proxy.httpsEnabled = true
+            proxy.httpsServer = server
+            proxy.excludeSimpleHostnames = true
+            // exceptionList 是**域名后缀**，不能放 CIDR；IP 段排除属于 TUN
+            // 的 excludedRoutes，见 PacketDispatcher.buildSettings。
+            proxy.exceptionList = ["localhost", "*.local", "*.ts.net"]
+        } else {
+            // 不能只传 nil：系统会保留上一次已经生效的代理设置。
+            // 必须显式下发一个「HTTP/HTTPS 都关闭」的对象。
+            proxy.httpEnabled = false
+            proxy.httpsEnabled = false
+        }
+        settings.proxySettings = proxy
+    }
+
+    /// 网络设置指纹：在 DNS/路由/地址之外，把代理接管的开关也算进去，
+    /// 否则打开/关闭接管不会触发一次重下发。
+    private func networkFingerprint(_ d: PacketDispatcher, cfg: [String: Any]) -> String {
+        let proxyOn = (cfg["proxyTakeover"] as? Bool) == true
+        return d.settingsFingerprint() + "|proxy:\(proxyOn)"
+    }
+
     /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。
     ///
     /// 必须清掉 appliedFingerprint，否则 setTunnelNetworkSettings 的
@@ -843,8 +887,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     private func reapplySettings() {
         guard let d = dispatcher else { return }
         appliedFingerprint = nil
+        let cfg = SharedStore.readConfig() ?? [:]
         let settings = d.buildSettings()
-        let fingerprint = d.settingsFingerprint()
+        applyRuntimeProxy(to: settings, cfg: cfg)
+        let fingerprint = networkFingerprint(d, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self else { return }
             if let error {
@@ -1374,12 +1420,15 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 内容没变就不要重建：setTunnelNetworkSettings 会重置整条隧道的网络栈，
         // 正在传数据的其它引擎（WG）也会被打断，用户看到的就是「WG 也跟着重启」。
         // TS 登录成功会回调这里，但登录只改自己的地址/路由，不该波及别人。
-        let fingerprint = d.settingsFingerprint()
+        let cfg = SharedStore.readConfig() ?? [:]
+        let fingerprint = networkFingerprint(d, cfg: cfg)
         guard fingerprint != appliedFingerprint else {
             Diag.log("merged", "网络设置无变化，跳过重建")
             return
         }
-        setTunnelNetworkSettings(d.buildSettings()) { [weak self] error in
+        let settings = d.buildSettings()
+        applyRuntimeProxy(to: settings, cfg: cfg)
+        setTunnelNetworkSettings(settings) { [weak self] error in
             if let error = error {
                 Diag.log("merged", "更新网络设置失败: \(error.localizedDescription)")
             } else {

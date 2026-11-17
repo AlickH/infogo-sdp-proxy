@@ -477,55 +477,61 @@ final class PacketDispatcher {
         dnsProxy?.setUpstreams(list)
     }
 
+    /// 给一个引擎安装统一的出向 handler：地址还原 → fake NAT → 写回 flow。
+    /// 冷启动和热更新新增引擎必须走同一份，否则热加的节点会漏掉还原。
+    func installOutboundHandler(for engine: TunnelEngine) {
+        let name = engine.name
+        engine.onOutbound { [weak self] packet in
+            guard let self = self else { return }
+            self.counters.async(flags: .barrier) { self.outboundCount += 1 }
+            let seq = self.bumpOutbound()
+            if seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0 {
+                Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
+            }
+            // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
+            let version = (packet.first ?? 0) >> 4
+            var restored: Data
+            if version == 6 {
+                if let kernelSrc = self.kernelSource6(for: name) {
+                    restored = SourceRewriter.rewriteIPv6(packet, destination: kernelSrc)
+                        ?? packet
+                } else {
+                    restored = packet
+                }
+            } else {
+                if let kernelSrc = self.kernelSource(for: name) {
+                    restored = SourceRewriter.rewrite(packet, destination: kernelSrc)
+                        ?? packet
+                } else {
+                    restored = packet
+                }
+                // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
+                // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
+                // 假 IP 池是 IPv4-only，所以这段只在 v4 分支。
+                if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
+                   let fake = self.fakeNATLookup(realIP: src),
+                   let fixed = SourceRewriter.rewrite(restored, source: fake) {
+                    restored = fixed
+                }
+            }
+            let af: NSNumber = version == 6 ? 30 : 2
+            // writePackets 会返回 false 表示写回被拒（包被静默丢弃）。
+            // 不检查返回值的话，引擎明明产出了包、系统却一个都没收到，
+            // 而日志上看起来一切正常。
+            let ok = self.flow.writePackets([restored], withProtocols: [af])
+            if !ok {
+                Diag.log("outbound", "FAIL #\(seq) \(name) \(restored.count)B 写回被拒")
+            }
+        }
+    }
+
     /// 启动所有引擎并开始搬包。
     func start(configs: [String: [String: Any]], completion: @escaping (Error?) -> Void) {
         let list = lock.withLock { engines }
         guard !list.isEmpty else { completion(MergedError.noEngine); return }
 
         for engine in list {
-            let name = engine.name
-            engine.onOutbound { [weak self] packet in
-                guard let self = self else { return }
-                self.counters.async(flags: .barrier) { self.outboundCount += 1 }
-                let seq = self.bumpOutbound()
-                if seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0 {
-                    Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
-                }
-                // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
-                let version = (packet.first ?? 0) >> 4
-                var restored: Data
-                if version == 6 {
-                    if let kernelSrc = self.kernelSource6(for: name) {
-                        restored = SourceRewriter.rewriteIPv6(packet, destination: kernelSrc)
-                            ?? packet
-                    } else {
-                        restored = packet
-                    }
-                } else {
-                    if let kernelSrc = self.kernelSource(for: name) {
-                        restored = SourceRewriter.rewrite(packet, destination: kernelSrc)
-                            ?? packet
-                    } else {
-                        restored = packet
-                    }
-                    // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
-                    // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
-                    // 假 IP 池是 IPv4-only，所以这段只在 v4 分支。
-                    if let src = IPPrefix.source(of: restored).map(IPPrefix.string),
-                       let fake = self.fakeNATLookup(realIP: src),
-                       let fixed = SourceRewriter.rewrite(restored, source: fake) {
-                        restored = fixed
-                    }
-                }
-                let af: NSNumber = version == 6 ? 30 : 2
-                // writePackets 会返回 false 表示写回被拒（包被静默丢弃）。
-                // 不检查返回值的话，引擎明明产出了包、系统却一个都没收到，
-                // 而日志上看起来一切正常。
-                let ok = self.flow.writePackets([restored], withProtocols: [af])
-                if !ok {
-                    Diag.log("outbound", "FAIL #\(seq) \(name) \(restored.count)B 写回被拒")
-                }
-            }
+            installOutboundHandler(for: engine)
         }
 
         let group = DispatchGroup()
@@ -1051,7 +1057,7 @@ final class PacketDispatcher {
                     outbound = .direct
                 }
 
-                if hit != nil || self.shouldLogPacket(seq) {
+                if self.shouldLogPacket(seq) {
                     let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
                     Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
                 }
