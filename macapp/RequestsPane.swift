@@ -349,12 +349,22 @@ struct RequestsPane: View {
 /// 数据面诊断面板：直接读 NE 写的 state.json，不经过主 App 猜测。
 struct DiagnosticsPane: View {
     @State private var state: [String: Any] = [:]
+    @State private var cacheRows: [CacheRow] = []
     @State private var timer: Timer?
 
     private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
     private var dns: [String: Any] { state["dns"] as? [String: Any] ?? [:] }
     private var stream: [String: Any] { state["stream"] as? [String: Any] ?? [:] }
     private var providers: [String: Any] { state["providers"] as? [String: Any] ?? [:] }
+
+    private struct CacheRow: Identifiable {
+        let id = UUID()
+        let kind: String
+        let source: String
+        let updated: String
+        let sha: String
+        let bytes: Int
+    }
 
     var body: some View {
         Form {
@@ -381,6 +391,19 @@ struct DiagnosticsPane: View {
                 LabeledContent("最近刷新", value: "\(providers["lastRefresh"] ?? "-")")
                 LabeledContent("刷新数量", value: "\(providers["refreshedCount"] ?? "-")")
             }
+            Section("Provider 缓存") {
+                if cacheRows.isEmpty {
+                    Text("暂无缓存元数据").foregroundStyle(.secondary)
+                } else {
+                    ForEach(cacheRows) { r in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(r.kind)  \(r.source)").font(.callout).lineLimit(1)
+                            Text("\(r.updated)  \(r.bytes) B  \(r.sha.prefix(12))…")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
         .navigationTitle("诊断")
@@ -394,6 +417,33 @@ struct DiagnosticsPane: View {
     private func reload() {
         DispatchQueue.main.async {
             state = SharedStore.readState() ?? [:]
+            cacheRows = Self.loadCacheRows()
         }
+    }
+
+    private static func loadCacheRows() -> [CacheRow] {
+        guard let base = SharedStore.dataDirectory else { return [] }
+        var rows: [CacheRow] = []
+        for (dir, kind, ext) in [("providers", "订阅", "yaml"), ("rulesets", "规则集", "txt")] {
+            let folder = base.appendingPathComponent(dir, isDirectory: true)
+            guard let files = try? FileManager.default.contentsOfDirectory(at: folder,
+                                                                          includingPropertiesForKeys: nil)
+            else { continue }
+            for file in files where file.pathExtension == ext {
+                let metaURL = URL(fileURLWithPath: file.path + ".meta.json")
+                guard let data = try? Data(contentsOf: metaURL),
+                      let meta = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { continue }
+                let ts = (meta["updatedAt"] as? Double) ?? 0
+                let fmt = DateFormatter(); fmt.dateFormat = "MM-dd HH:mm"
+                let updated = ts > 0 ? fmt.string(from: Date(timeIntervalSince1970: ts)) : "-"
+                rows.append(CacheRow(kind: kind,
+                                     source: (meta["source"] as? String) ?? file.lastPathComponent,
+                                     updated: updated,
+                                     sha: (meta["sha256"] as? String) ?? "-",
+                                     bytes: (meta["bytes"] as? Int) ?? 0))
+            }
+        }
+        return rows.sorted { $0.updated > $1.updated }
     }
 }

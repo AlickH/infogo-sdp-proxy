@@ -682,7 +682,7 @@ lsof -nP -iTCP:11096
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
-- [ ] 更完整的 Rule Provider / Proxy Provider 管理；
+- [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已只读展示缓存来源/时间/大小/哈希；删除、刷新、引用检查未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
 这些是功能完整性问题，不应挤占“NE 不崩溃、不断流、DNS 不黑洞、连接不丢”的 P0/P1 预算。
@@ -1130,3 +1130,14 @@ persistent「PTest」→「AWS」
 load-balance 候选现在会检查隧道引擎的 `health() == false` 并跳过。
 
 实测 `LBTest=[AWS, sdp]` 仍是 AWS/sdp 交替、sdp 502，说明 `SDPEngine.health()` 当前仍返回可用；要正确处理“隧道引擎在本地代理路径不可用”需要路径相关的健康状态，而不是全局 `health()`。
+
+---
+
+## 22. P2 Provider 缓存管理（部分，2026-11-17）
+
+诊断页新增 Provider 缓存列表，直接扫描：
+
+- `data/providers/*.yaml.meta.json`
+- `data/rulesets/*.txt.meta.json`
+
+展示：类型、来源、更新时间、字节数、SHA-256 前缀。当前为只读展示，未做删除/刷新/依赖引用检查。
