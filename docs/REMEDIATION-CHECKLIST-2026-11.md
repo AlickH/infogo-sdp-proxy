@@ -94,7 +94,7 @@ lsof -nP -iTCP:11096
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-14 | **已完成** | 默认 fake-IP 过滤：NTP/STUN/Captive/本地域返回真实 IP；captive/time/stun 实测非 198.18，gmail 仍 fake |
 | P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
-| P1-21 | **部分完成** | removed engine 延迟 30s stop；未实测旧连接持续传输 |
+| P1-21 | **实测未通过** | 长连接删除 Tailscale 节点后仍 reset；延迟 stop 不足，需旧路由/旧引擎按五元组保留 |
 | P1-22 | **部分完成** | NWPathMonitor 触发重新解析/重下发排除路由；Wi-Fi 切换/多网卡未实测 |
 | P1-24 | **部分完成** | 配置/profile/token 0600；YAML/规则/通配符限额已加；敏感字段分离未做 |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
@@ -669,7 +669,7 @@ lsof -nP -iTCP:11096
 
 - [~] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：已实现 TLS ClientHello SNI + HTTP Host 提取并接入 MatchContext/流式代理 hint；QUIC Initial 和真实集成用例未做。
 - [~] **P1-20 规则集/代理订阅生命周期**：下载与内核解耦、失败回退旧缓存、原子写已存在；新增 sidecar 元数据（来源/时间/字节/SHA-256）、provider 刷新指标、规则/策略组缺失引用汇总日志；完整生命周期测试未做。
-- [~] **P1-21 连接生命周期与优雅关闭**：已把 removed engine 从路由/规则表摘除后延迟 30s 再 stop，避免热更新立即杀旧连接；尚未构造“旧连接持续传输”实测。
+- [~] **P1-21 连接生命周期与优雅关闭**：只延迟了 engine.stop()，但路由表已先替换；实测长连接仍 reset，需要按五元组保留旧路由/旧引擎后才算完成。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。
 - [~] **P1-24 配置与订阅安全**：配置/profile/token 已 0600；YAML ≤16MB、行内 map 深度 ≤8、规则集 ≤8MB/20万行、通配符 ≤512 字符；敏感字段分离仍未做。
@@ -866,3 +866,18 @@ rtt min/avg/max/std-dev = 44.771/44.862/44.954/0.092 ms
 同时 TCP SSH 仍正常。说明 App 内 IPv6 ICMP 路径也可用。
 
 测试后已恢复 `ts.routes`；仍只是 Tailscale 内部 ULA 验证，不是公网 IPv6 验收。
+
+### 15.4 P1-21 热删除旧连接实测（2026-11-17）
+
+- 通过 Tailscale 建立到 VPS1 `100.82.78.11` 的长连接（每秒输出 tick）。
+- 运行中从 profile 删除 Tailscale 节点并热应用。
+- 结果：
+  ```text
+  tick-5
+  tick-6
+  Read from remote host 100.82.78.11: Connection reset by peer
+  client_loop: send disconnect: Broken pipe
+  ```
+- 结论：虽然引擎本身延迟 30 秒 stop，但 `applyConfiguration` 已经先替换路由表，旧连接的后续包不再进入旧引擎，所以仍会断。
+- P1-21 的“旧连接继续用旧节点”尚未真正实现；后续需要按五元组保留旧路由/旧引擎，或延迟整张路由表的摘除。
+- 测试后已恢复 profile，HTTP 200。
