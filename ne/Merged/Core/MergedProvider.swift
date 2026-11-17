@@ -1122,9 +1122,14 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 三种写法都要认：节点可能叫「SDP」「公司代理」，运行时配置却按
     /// `sdp` 存——只按节点名查会漏掉登录流程刚写进去的 token/routes。
     private static func runtimeConfig(for proxy: Profile.Proxy,
-                                      cfg: [String: Any]) -> [String: Any]? {
+                                      cfg: [String: Any],
+                                      allowKindFallback: Bool = true) -> [String: Any]? {
         let kind = engineKind(forType: proxy.type) ?? ""
-        for key in [proxy.name, kind, proxy.type.lowercased()] where !key.isEmpty {
+        var keys = [proxy.name]
+        if allowKindFallback {
+            keys.append(contentsOf: [kind, proxy.type.lowercased()])
+        }
+        for key in keys where !key.isEmpty {
             if let runtime = cfg[key] as? [String: Any] { return runtime }
         }
         return nil
@@ -1183,6 +1188,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 传进来的 profile 已由 loadProfile() 展开，这里直接用
         let profile = rawProfile
         var out: [NodeSpec] = []
+        var seenKind = Set<String>()
         for proxy in profile.proxies {
             // 配置文件用的是 Clash 的类型名（wireguard / tailscale），
             // 内部引擎按短名注册（wg / ts）。这一步转换不能省——
@@ -1211,9 +1217,12 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 往配置文件里抄 112 条企业网段。
             var config = Self.engineConfig(kind: kind, fields: proxy.fields,
                                            maps: proxy.maps, mapLists: proxy.mapLists)
-            // 运行时配置按节点名 / kind / 类型名查找，与流式上游注册共用
-            // 同一个查找入口，避免两处对「配置存在哪个键下」的理解不一致。
-            if let runtime = Self.runtimeConfig(for: proxy, cfg: cfg) {
+            // 运行时配置按节点名 / kind / 类型名查找。同一 kind 有多个
+            // 节点时，kind 级配置只能给第一个节点，否则第二个 WG/TS 会
+            // 被第一个节点的 endpoint/address 覆盖（多节点互相冒充）。
+            let isFirstOfKind = seenKind.insert(kind).inserted
+            if let runtime = Self.runtimeConfig(for: proxy, cfg: cfg,
+                                                allowKindFallback: isFirstOfKind) {
                 for (k, v) in runtime { config[k] = v }
             }
             out.append(NodeSpec(id: proxy.name, kind: kind, config: config, fields: proxy.fields))
@@ -1450,15 +1459,34 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 返回 `p/q` 形式（IPv4 用 /32、IPv6 用 /128），交给 `PacketDispatcher`
     /// 转成 `NEIPv4Route` 放进 `excludedRoutes`。
     private static func resolveExcludes(for engines: [TunnelEngine]) -> [String] {
-        let targets = engines.flatMap(\.outboundTargets)
-        guard !targets.isEmpty else { return [] }
-        let ips = EndpointResolver.resolveHosts(targets)
         var out: [String] = []
-        for ip in ips {
-            out.append(ip.contains(":") ? "\(ip)/128" : "\(ip)/32")
+        var seen = Set<String>()
+        var skipped: [String] = []
+        for engine in engines {
+            let ips = EndpointResolver.resolveHosts(engine.outboundTargets)
+            for ip in ips {
+                // 如果这个外联目标落在**另一条已启用隧道的路由**里，它
+                // 就应该走那条隧道，而不是被排除到物理网卡。典型场景：
+                // 第二个 WireGuard 引擎的端点 10.0.0.1 属于第一个 WG 的
+                // 10.0.0.0/24；排除它会让 UDP 直接发往不可路由的私网。
+                if let u32 = IPPrefix.parseIP(ip) {
+                    let reachedByOther = engines.contains { other in
+                        other.name != engine.name && other.routes.contains { cidr in
+                            IPPrefix(cidr: cidr)?.contains(u32) == true
+                        }
+                    }
+                    if reachedByOther {
+                        skipped.append(ip)
+                        continue
+                    }
+                }
+                let cidr = ip.contains(":") ? "\(ip)/128" : "\(ip)/32"
+                if seen.insert(cidr).inserted { out.append(cidr) }
+            }
         }
-        Diag.log("merged", "外联目标 " + targets.joined(separator: " ") +
-                 " -> " + (out.isEmpty ? "解析失败(不排除)" : out.joined(separator: " ")))
+        Diag.log("merged", "外联目标 " + engines.flatMap(\.outboundTargets).joined(separator: " ") +
+                 " -> " + (out.isEmpty ? "解析失败(不排除)" : out.joined(separator: " ")) +
+                 (skipped.isEmpty ? "" : "（经其它隧道: \(skipped.joined(separator: ","))）"))
         return out
     }
 
