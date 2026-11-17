@@ -70,6 +70,27 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
     }
 
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// 在已有底层流上做经典 ShadowSocks 握手（Surge underlying-proxy）。
+    /// SS2022 的流实现绑定了 NWConnection，暂不支持 connect-over。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !kcptunEnabled else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("ss 的 kcptun 传输不支持链式拨号")))
+            return
+        }
+        guard modern == nil, classic != nil else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("ss2022/未知加密不支持链式拨号")))
+            return
+        }
+        startShadowsocks(over: base, host: host, port: targetPort,
+                         queue: queue, completion: completion)
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         // kcptun 只承载 TCP 流，UDP 不能绕过去直连 ss 服务端。

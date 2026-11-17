@@ -1665,3 +1665,13 @@ LANDING5 connect 127.0.0.1 18901
 ```
 
 SOCKS5 两跳的握手、请求、回程均通过。
+
+### 39.4 Shadowsocks connect-over（2026-11-18）
+
+`ShadowsocksDialer` 复用已有的 `startShadowsocks(over: ProxyStream)`：
+
+- 经典 AEAD 支持 `connectOver`
+- SS2022 / kcptun 明确拒绝
+- 已实现 `upstreamServer`
+
+本地 SS 测试服务端尚未跑通（Python 夹具的 AEAD 回程有问题，直连 SS 节点也返回 502），所以该协议链路尚未完成端到端验证，不能标记完成。
