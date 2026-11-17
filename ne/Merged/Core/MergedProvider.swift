@@ -14,6 +14,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有哪些
     /// 类型的引擎」，例如判断 Tailscale 引擎是否真的在跑。
     private var engineKinds: [String: String] = [:]
+    /// 热更新删除的引擎先排空旧连接，30 秒后再 stop。
+    private var drainingEngines: [TunnelEngine] = []
+    private let drainLock = NSLock()
     /// 上次应用的每节点配置，用于识别需要重建的 WG 节点。
     private var lastEngineConfigs: [String: [String: Any]] = [:]
     private var heartbeatTimer: DispatchSourceTimer?
@@ -453,10 +456,16 @@ final class MergedProvider: NEPacketTunnelProvider {
             skipProxy: newSkipProxy,
             directRoutes: newDirectRoutes)
 
-        // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
+        // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
+        // 先摘出路由表/规则表，让新连接不再进来，30 秒后统一释放。
         for engine in removed {
-            Diag.log("merged", "热更新：停止 \(engine.name)")
-            engine.stop()
+            Diag.log("merged", "热更新：\(engine.name) 进入排空（30s）")
+            drainLock.lock(); drainingEngines.append(engine); drainLock.unlock()
+            let target = engine
+            nonisolated(unsafe) let drainTarget = target
+            DispatchQueue.global().asyncAfter(deadline: .now() + 30) { [weak self] in
+                self?.finishDrain(drainTarget)
+            }
         }
 
         // 重算外联排除与网络设置
@@ -1441,6 +1450,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         packetFlow.writePackets([packet], withProtocols: [NSNumber(value: isIPv6 ? 30 : 2)])
     }
 
+    private func finishDrain(_ engine: TunnelEngine) {
+        drainLock.lock()
+        drainingEngines.removeAll { $0 === engine }
+        drainLock.unlock()
+        Diag.log("merged", "排空结束，停止 \(engine.name)")
+        engine.stop()
+    }
+
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
         dispatcher?.stopDNS()
@@ -1452,6 +1469,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         diagTimer = nil
         dispatcher?.stop()
         dispatcher = nil
+        drainLock.lock()
+        let draining = drainingEngines
+        drainingEngines = []
+        drainLock.unlock()
+        for engine in draining { engine.stop() }
         LocalProxyServer.shared.stop()
         TokenRefresher.shared.stop()
         PolicyRefresher.shared.stop()

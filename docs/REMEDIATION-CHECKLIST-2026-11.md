@@ -94,6 +94,7 @@ lsof -nP -iTCP:11096
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-14 | **已完成** | 默认 fake-IP 过滤：NTP/STUN/Captive/本地域返回真实 IP；captive/time/stun 实测非 198.18，gmail 仍 fake |
 | P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
+| P1-21 | **部分完成** | removed engine 延迟 30s stop；未实测旧连接持续传输 |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
 | P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
 | P1-11 | **已完成** | README 改为当前合并 NE 行为；退出/系统代理/PAC 说明已纠正；ARCHITECTURE 补监听范围与 per-service 残留 |
@@ -666,7 +667,7 @@ lsof -nP -iTCP:11096
 
 - [ ] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：先补 TLS SNI + HTTP Host 两条 TCP 路径；QUIC Initial 放后续。用于“直接 IP、DNS 绕过、fake-IP 映射失效、应用自带 DNS”场景。嗅探失败必须保留原始目标，不能阻断转发；不得做 HTTPS MITM。
 - [ ] **P1-20 规则集/代理订阅生命周期**：下载与内核运行解耦；失败不覆盖 last-known-good；解析成功原子替换；记录版本/更新时间/内容哈希；节点删除时检查策略组和规则引用；规则集更新不重启 TUN。
-- [ ] **P1-21 连接生命周期与优雅关闭**：热更新/节点删除/策略组切换时，明确“新连接用新节点、旧连接继续用旧节点、旧节点排空后释放”；禁止因为 `applyConfiguration` 立即 `stop()` 掉仍在承载连接的引擎。
+- [~] **P1-21 连接生命周期与优雅关闭**：已把 removed engine 从路由/规则表摘除后延迟 30s 再 stop，避免热更新立即杀旧连接；尚未构造“旧连接持续传输”实测。
 - [ ] **P1-22 代理出口回环保护**：代理服务器 IP/域名的动态排除；DNS 解析结果变化时同步更新；Wi-Fi 切换后重新检测物理出口；多网卡时明确出口；DNS 上游和代理服务器连接都不能被自己的 TUN 重新接管。
 - [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。
 - [ ] **P1-24 配置与订阅安全**：`ne-config.json` 含 privateKey/token；检查日志/错误分支/第三方拨号器是否落明文；敏感字段与普通配置分离；YAML/规则集输入的大小/深度/正则复杂度限制；订阅内容不可信，避免注入和资源耗尽。
