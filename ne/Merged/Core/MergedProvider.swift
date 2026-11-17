@@ -550,6 +550,8 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
         let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
+        let lbLock = NSLock()
+        var lbCursor = 0
 
         return { policy in
             let raw = policy.trimmingCharacters(in: .whitespaces)
@@ -571,6 +573,36 @@ final class MergedProvider: NEPacketTunnelProvider {
                 if streamNames.contains(chosen), let st = stream {
                     return .stream(st, policy: chosen)
                 }
+            }
+
+            // load-balance：在可用成员之间轮询。与 url-test 不同，不依赖
+            // 延迟数据；先按失败冷却过滤，全都失败时才退回全量成员。
+            if g.type.lowercased() == "load-balance" {
+                var candidates: [String] = []
+                for member in g.proxies where !Profile.isInfoNode(member) {
+                    if byName.keys.contains(member.lowercased()) {
+                        if LatencyStore.shared.isFailing(member) { continue }
+                        candidates.append(member)
+                    } else if streamNames.contains(member),
+                              LatencyStore.shared.latency(for: member) != nil {
+                        if LatencyStore.shared.isFailing(member) { continue }
+                        candidates.append(member)
+                    }
+                }
+                if candidates.isEmpty { candidates = g.proxies.filter { !Profile.isInfoNode($0) } }
+                if !candidates.isEmpty {
+                    lbLock.lock()
+                    let pick = candidates[lbCursor % candidates.count]
+                    lbCursor &+= 1
+                    lbLock.unlock()
+                    Diag.log("rule", "load-balance「\(g.name)」→「\(pick)」")
+                    if let e = byName[pick.lowercased()] { return .tunnel(e) }
+                    if streamNames.contains(pick), let st = stream {
+                        return .stream(st, policy: pick)
+                    }
+                }
+                Diag.log("rule", "load-balance「\(g.name)」没有可用成员")
+                return nil
             }
 
             // fallback：按顺序取第一个健康的。流式上游没有 health()，

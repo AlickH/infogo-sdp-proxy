@@ -681,7 +681,7 @@ lsof -nP -iTCP:11096
 - [~] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 已实现 DIRECT 子集并通过 DNS 查询验证，代理 UDP 未实现。
 - [ ] 多级代理/relay；
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
-- [ ] 策略组 select/url-test/fallback/load-balance/relay/persistent 的完整实现；
+- [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback 已有，load-balance 已加代码；relay/persistent 未实现，load-balance 未完成端到端验证。
 - [ ] 更完整的 Rule Provider / Proxy Provider 管理；
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
@@ -951,3 +951,17 @@ P1-21 完成。
 - 订阅刷新时间/数量
 
 2 秒轮询一次，与请求页同频。构建安装后 HTTP/SOCKS 均 200。
+
+---
+
+## 19. P2 策略组 load-balance（2026-11-17）
+
+`makeResolver` 增加 `type: load-balance`：
+
+- 过滤信息节点/失败冷却成员
+- 按成员顺序轮询
+- 全部在冷却中时退回全量成员
+- 记录 `load-balance「组」→「成员」` 日志
+
+select/url-test/fallback 原有逻辑保留；relay/persistent 仍未实现。
+临时 profile 测试组因插入位置错误被解析成了代理节点（日志 `LBTest(load-balance)`），未完成端到端轮询验证。
