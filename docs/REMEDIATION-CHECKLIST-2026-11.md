@@ -379,7 +379,7 @@ lsof -nP -iTCP:11096
   - [x] 构造 `MatchContext` 时：host 是 IP 字面量则解析成 UInt32；`ipProtocol=6`；域名规则正常。
   - [x] `skipProxy`/`directRoutes` 中的域名单也要在本地代理路径生效；命中 tunnel 引擎时不要 502，至少让 exceptionList 提前排除，或在本地代理里回明确错误并记录。
   - [x] 增加连接数上限、头大小/读取超时、可选 SOCKS5（P2）。
-  - [ ] LAN 访问改为显式 opt-in + 鉴权；默认只绑 loopback。
+  - [x] 决定不提供 LAN 入口：HTTP/SOCKS5 都只绑回环，来源也校验回环；因此没有需要鉴权的 LAN 暴露面。
 - [ ] **验收**：
   - [x] 开启代理接管后，`http://` 站点可访问，不再 501；POST body 与 headers 同一 TCP 段时也能完整转发（httpbin POST 200，form.hello=sdp）。
   - [x] `IP-CIDR,203.0.113.0/24,REJECT`：HTTP 本地代理返回 403，SOCKS5 reply code 2；规则日志确认 32855 条。
@@ -455,7 +455,7 @@ lsof -nP -iTCP:11096
 
 ## 3. P2：后续增强（不阻塞 P0/P1）
 
-- [x] 本地代理支持 SOCKS5（no-auth，仅 127.0.0.1:11095）；用户名密码鉴权未做。
+- [x] 本地代理支持 SOCKS5（no-auth，仅 127.0.0.1:11095）；因不提供 LAN，用户名密码鉴权不作为当前需求。
 - [ ] 代理接管粒度拆成“TUN only / TUN+Proxy / Proxy only”，并在 UI 警告。
 - [x] `NEProxySettings` 服务级残留清理脚本 `scripts/cleanup-system-proxy.sh`（默认只读，`--fix` 关闭 127.0.0.1/::1:11096）；App 诊断页按钮未做。
 
