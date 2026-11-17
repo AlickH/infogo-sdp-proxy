@@ -572,11 +572,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 请求却全走 AWS）。
             func resolveNested(_ policyName: String,
                                _ visited: inout Set<String>) -> Outbound? {
-                let key = policyName.trimmingCharacters(in: .whitespaces).lowercased()
+                let rawMember = policyName.trimmingCharacters(in: .whitespaces)
+                let key = rawMember.lowercased()
                 if visited.contains(key) { return nil }
                 if let e = byName[key] { return .tunnel(e) }
-                if let rawMember = groups[key]?.name,
-                   streamNames.contains(rawMember), let st = stream {
+                // 选中的成员是流式节点时，必须用**原始大小写**去匹配
+                // streamNames；之前只在“成员名本身又是一个组”时检查，
+                // 导致 AI 组强制选「狮城 03」后递归返回 nil，回退到组里
+                // 第一个日本节点。
+                if streamNames.contains(rawMember), let st = stream {
                     return .stream(st, policy: rawMember)
                 }
                 guard let child = groups[key] else { return nil }

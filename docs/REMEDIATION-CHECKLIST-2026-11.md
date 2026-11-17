@@ -1481,3 +1481,33 @@ filter: "日本|狮城|新加坡"
 
 另外暴露出 Hysteria2 节点配置 `ports: 35000-39000` 解析报
 `hysteria2 ports 无效`，是下一个待修项。
+
+---
+
+## 37. AI 组强制狮城仍走日本（2026-11-18）
+
+现象：AI 组强制选「🇸🇬 狮城 03 TR」，AI-Select 强制选 AI，但请求仍走日本节点。
+
+解析链路应当是：
+
+```text
+rule -> AI-Select
+     -> 选中 AI
+     -> AI 组
+     -> 选中 狮城 03
+     -> 拨号
+```
+
+根因：`resolveNested` 只对“成员本身又是一个组”做流式节点匹配，
+强制选中的具体流式节点名没有在 `streamNames` 里按原始大小写匹配，返回 nil，
+于是 AI 组回退到第一个成员（日本）。
+
+修复：`resolveNested` 先按原始成员名匹配 `streamNames`，再判断是否子组。
+
+验证：
+
+```text
+[proxy] __stream__ 连接 www.perplexity.ai:443 → 节点「🇸🇬 狮城 03 TR」
+```
+
+不再出现日本节点。

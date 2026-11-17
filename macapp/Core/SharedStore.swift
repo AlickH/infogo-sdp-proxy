@@ -16,17 +16,24 @@ enum SharedStore {
     static let groupID = "KLU8GF65GP.com.alick.sdp-proxy"
 
     /// App Group 容器根目录（UI 沙箱与扩展沙箱都能访问）。
-    static var directory: URL? {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: groupID)
-    }
+    ///
+    /// 容器路径是进程生命周期内的常量，但 `containerURL` 每次调用都会进
+    /// containermanager 的 XPC/系统调用。日志、状态写盘等热路径每行都走
+    /// 这里时，扩展里会出现大量 `container_create_or_lookup_app_group_path`
+    /// 系统日志，并可能拖慢主队列。缓存一次即可。
+    private static let cachedDirectory: URL? = FileManager.default.containerURL(
+        forSecurityApplicationGroupIdentifier: groupID)
+
+    static var directory: URL? { cachedDirectory }
 
     /// 数据子目录：配置、日志、各功能设置都放这里。
-    static var dataDirectory: URL? {
-        guard let dir = directory?.appendingPathComponent("data") else { return nil }
+    private static let cachedDataDirectory: URL? = {
+        guard let dir = cachedDirectory?.appendingPathComponent("data") else { return nil }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
-    }
+    }()
+
+    static var dataDirectory: URL? { cachedDataDirectory }
 
     /// 给某个文件名生成容器内路径；容器不可用时返回 nil。
     static func fileURL(_ name: String) -> URL? {
