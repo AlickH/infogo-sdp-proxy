@@ -211,6 +211,10 @@ final class DnsProxy {
     var magicAnswer: ((Data) -> Data?)?
 
     private var upstreams: [String]
+    /// 上游列表与健康缓存由并发 DNS 查询和 UI 消息同时访问，必须加锁。
+    private let upstreamsLock = NSLock()
+    private let healthQueue = DispatchQueue(label: "dns.upstream.health", qos: .utility)
+    private var healthRefreshScheduled = false
     private let workQueue = DispatchQueue(label: "dns.proxy", qos: .userInitiated, attributes: .concurrent)
 
     /// 判定「这个域名该不该走隧道」。返回 true 才分配假 IP。
@@ -271,7 +275,12 @@ final class DnsProxy {
 
     func setUpstreams(_ list: [String]) {
         guard !list.isEmpty else { return }
+        upstreamsLock.lock()
         upstreams = list
+        usableUpstreams = nil
+        upstreamsCheckedAt = nil
+        healthRefreshScheduled = false
+        upstreamsLock.unlock()
         Diag.log("dns", "上游改为 \(list.joined(separator: ","))")
     }
 
@@ -378,28 +387,46 @@ final class DnsProxy {
     private var upstreamsCheckedAt: Date?
 
     private func activeUpstreams() -> [String] {
-        if let cached = usableUpstreams, let at = upstreamsCheckedAt,
-           Date().timeIntervalSince(at) < 60 {
-            return cached.isEmpty ? upstreams : cached
+        upstreamsLock.lock()
+        let snapshot = upstreams
+        let cached = usableUpstreams
+        let at = upstreamsCheckedAt
+        let needsRefresh = at == nil || Date().timeIntervalSince(at!) >= 60
+        let shouldSchedule = needsRefresh && !healthRefreshScheduled
+        if shouldSchedule { healthRefreshScheduled = true }
+        upstreamsLock.unlock()
+
+        if shouldSchedule {
+            scheduleHealthRefresh(snapshot)
         }
-        var good: [String] = []
-        for server in upstreams {
-            // 用一次轻量查询探测（1 秒超时即可，不必等满）
-            if let probe = Self.ask(server: server, query: Self.probeQuery(), timeout: 1) {
-                _ = probe
-                good.append(server)
+        // 有健康缓存就优先用；没有/过期时**立即返回全部上游**，把探测
+        // 放到 healthQueue，绝不能在 pump/readPackets 线程上阻塞 1–N 秒。
+        if let cached, !cached.isEmpty { return cached }
+        return snapshot
+    }
+
+    private func scheduleHealthRefresh(_ servers: [String]) {
+        healthQueue.async { [weak self] in
+            var good: [String] = []
+            for server in servers {
+                if let probe = Self.ask(server: server, query: Self.probeQuery(), timeout: 1) {
+                    _ = probe
+                    good.append(server)
+                }
+            }
+            guard let self else { return }
+            self.upstreamsLock.lock()
+            self.usableUpstreams = good
+            self.upstreamsCheckedAt = Date()
+            self.healthRefreshScheduled = false
+            let current = self.upstreams
+            self.upstreamsLock.unlock()
+            if good.isEmpty {
+                Diag.log("dns", "上游全部不可达，暂用原列表")
+            } else if good.count != current.count {
+                Diag.log("dns", "可用上游: \(good.joined(separator: ","))")
             }
         }
-        usableUpstreams = good
-        upstreamsCheckedAt = Date()
-        if good.isEmpty {
-            Diag.log("dns", "上游全部不可达，暂用原列表")
-            return upstreams
-        }
-        if good.count != upstreams.count {
-            Diag.log("dns", "可用上游: \(good.joined(separator: ","))")
-        }
-        return good
     }
 
     /// 探测用查询报文：查一个必定存在的域名

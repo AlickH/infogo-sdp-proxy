@@ -86,7 +86,7 @@ lsof -nP -iTCP:11096
 | P0-7 | **已完成** | 首次创建 Invalid 已修并实测 |
 | P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
 | P1-2 | **代码完成，部分验收** | 已改采样；`Diag.log` 移出热路径未做 |
-| P1-3 | 未开始 | DNS 上游异步/加锁 |
+| P1-3 | **主体完成** | 上游探测移出 pump、上游列表加锁；实测首次查询 22ms、60s 后 61ms；TCP DNS/EDNS 未做 |
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5/6/7/8/9/10/11/12 | 未开始/部分 | 见对应章节 |
 
@@ -315,11 +315,11 @@ lsof -nP -iTCP:11096
 
 - [ ] **问题**：`DnsProxy.swift:321` 的 `activeUpstreams()` 同步探测，阻塞 `readPackets`；`upstreams`/`usableUpstreams` 无锁并发读写。
 - [ ] **改法**：
-  - [ ] `activeUpstreams` 改为后台异步刷新，`handle` 只读缓存快照；缓存未就绪时直接并发查询所有上游，不串行探测。
-  - [ ] `upstreams`、`usableUpstreams`、`upstreamsCheckedAt` 用锁或不可变快照保护。
+  - [x] `activeUpstreams` 改为后台异步刷新，`handle` 只读缓存快照；缓存未就绪时直接并发查询所有上游，不串行探测。
+  - [x] `upstreams`、`usableUpstreams`、`upstreamsCheckedAt` 用锁或不可变快照保护。
   - [ ] `ask` 校验 DNS transaction ID + QR 位；处理 `recv` 截断（`MSG_TRUNC` 或更大缓冲）。
 - [ ] **验收**：
-  - [ ] 上游缓存过期后的第一条查询不超过 2 秒；`pump` 不出现 1–3 秒停顿。
+  - [x] 上游缓存过期后的第一条查询不超过 2 秒；`pump` 不出现 1–3 秒停顿。
   - [ ] 并发压力测试无数据竞争/崩溃。
 
 ### P1-4 热更新新增引擎必须走完整出向处理
