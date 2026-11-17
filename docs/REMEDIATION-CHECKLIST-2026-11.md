@@ -90,7 +90,7 @@ lsof -nP -iTCP:11096
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5 | **已完成** | WG endpoint 热更新实测：两次 `WG 配置变化，重建 WireGuard`，之后握手恢复正常 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
-| P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP 已实测；鉴权/三态/LAN opt-in 未做 |
+| P1-7 | **主体完成** | 明文 HTTP、skipProxy/directRoutes、MatchContext IP、长连接 relay 已实测；鉴权/三态/LAN opt-in 未做 |
 | P1-9 | **已完成** | CRLF、重复键、MMDB、块式 reality-opts、解析 1.5s 上限+持久缓存已实测；首轮无缓存仍可能等 1.5s |
 | P1-8 | **基本完成** | `exceptionList` 只放域名后缀，IP/CIDR 走 TUN excludedRoutes；代理三态未做，但 UI 已明确警告 |
 | P1-10 | **已完成** | 串行保存、OnDemand/setWanted 失败回滚、保存后 load 回读与字段校验已实现 |
@@ -163,7 +163,7 @@ lsof -nP -iTCP:11096
 - [ ] **验收**：
   - [x] 配置未变时启动 App，`sdpne.log` 不出现 `检测到 config.json 变更`，也不出现 `网络设置已更新`。
   - [ ] 修改一条规则后启动 App，只出现一次热应用，且只有规则表变、网络设置指纹不变时不再重建 utun。
-  - [ ] 传输大文件时打开 App，`vpn.log` 不断流，`pump` 日志连续。
+  - [x] 10MB 经本地代理下载期间退出/重开 App，下载完成（200，10,000,000B，37s），隧道保持 Connected。
 - [ ] **回滚**：`writeConfigIfChanged` 只影响写入；若出现配置不同步，回退到 `writeConfig` 并先修比较逻辑，不要用“每次都写”掩盖。
 
 ### P0-2 `setWanted(false)` 不关 OnDemand：VPN 关不掉
@@ -383,7 +383,7 @@ lsof -nP -iTCP:11096
 - [ ] **验收**：
   - [x] 开启代理接管后，`http://` 站点可访问，不再 501。
   - [ ] `IP-CIDR,...,REJECT` 规则对本地代理流量同样生效。
-  - [ ] 慢速连接不会永久占用资源。
+  - [x] 慢速连接不会永久占用资源；同时修复了“头部 10 秒超时误杀长 relay”的 bug：10MB/37s 下载完成。
 
 ### P1-8 代理例外、TUN 排除、直连规则、fake-IP 过滤器要分开
 

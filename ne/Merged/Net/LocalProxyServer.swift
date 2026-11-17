@@ -158,6 +158,9 @@ final class LocalProxyServer: @unchecked Sendable {
             var methodLabel = "CONNECT"
             do {
                 let head = try await readHTTPHeaders(client)
+                // 头部已读完，后面的 relay 可能持续几分钟；不能让它被
+                // 10 秒的“头部读取超时”误杀。
+                timeout.cancel()
                 guard let text = String(data: head, encoding: .utf8) else {
                     conn.cancel(); return
                 }
@@ -307,6 +310,8 @@ final class LocalProxyServer: @unchecked Sendable {
                 let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
                 let upstream = try await openUpstream(host: host, port: port)
                 try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+                // 握手完成，后面的 relay 不再受 10 秒头超时约束。
+                timeout.cancel()
                 Diag.log("proxy", "[SOCKS5] \(host):\(port)")
                 await relay(client, upstream)
             } catch {
