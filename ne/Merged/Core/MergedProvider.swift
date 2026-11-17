@@ -193,7 +193,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
         LocalProxyServer.shared.configure(
             ruleEngine: ruleEngine,
-            uaRules: UserAgentRules.compile(from: ruleLines))
+            uaRules: UserAgentRules.compile(from: ruleLines),
+            skipProxy: skipProxy,
+            directRoutes: directRoutes)
         LocalProxyServer.shared.start()
         // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
         // 过期而失效。主 App 只负责登录并写入初始 token。
@@ -433,7 +435,15 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 规则也要一起重建：用户改的是「某网段走哪条隧道」，热更新时
         // 若不重算，规则里指向的引擎还是旧实例（或旧集合），
         // 表现就是改了规则不生效、必须重启隧道。
-        d.setRuleEngine(Self.buildRuleEngine(cfg: cfg, engines: next, stream: stream))
+        let newRuleEngine = Self.buildRuleEngine(cfg: cfg, engines: next, stream: stream)
+        d.setRuleEngine(newRuleEngine)
+        let newSkipProxy = (cfg["skipProxy"] as? [String]) ?? []
+        let newDirectRoutes = (cfg["directRoutes"] as? [String]) ?? []
+        LocalProxyServer.shared.configure(
+            ruleEngine: newRuleEngine,
+            uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
+            skipProxy: newSkipProxy,
+            directRoutes: newDirectRoutes)
 
         // 移除的引擎要停掉，否则它的 socket / 线程会泄漏
         for engine in removed {

@@ -45,12 +45,19 @@ final class LocalProxyServer: @unchecked Sendable {
     /// 一会儿走隧道一会儿走代理。
     private var ruleEngine: RuleEngine?
     private var userAgentRules: [UserAgentRules.Rule]?
+    /// 与 TUN 共用的 skip-proxy / 直连路由。命中后这条本地代理请求
+    /// 直接走物理网卡，不交给隧道/代理规则。
+    private var skipProxy: [String] = []
+    private var directRoutes: [String] = []
 
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
-    func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?) {
+    func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
+                   skipProxy: [String] = [], directRoutes: [String] = []) {
         lock.lock()
         self.ruleEngine = ruleEngine
         self.userAgentRules = uaRules
+        self.skipProxy = skipProxy
+        self.directRoutes = directRoutes
         lock.unlock()
     }
 
@@ -263,6 +270,29 @@ final class LocalProxyServer: @unchecked Sendable {
         return (String(parts[0]), port)
     }
 
+    /// skipProxy/directRoutes 匹配：CIDR 按 IP 字面量匹配；域名单按
+    /// 精确或后缀（.example.com / *.example.com）匹配。
+    static func isSkipped(_ host: String, skipProxy: [String], directRoutes: [String]) -> Bool {
+        let lower = host.lowercased()
+        let ip = IPPrefix.parseIP(lower)
+        for entry in skipProxy + directRoutes {
+            let e = entry.lowercased().trimmingCharacters(in: .whitespaces)
+            guard !e.isEmpty else { continue }
+            if e.contains("/") {
+                if let ip, let prefix = IPPrefix(cidr: e), prefix.contains(ip) { return true }
+                continue
+            }
+            if ip != nil {
+                if lower == e { return true }
+                continue
+            }
+            if lower == e { return true }
+            let suffix = e.hasPrefix("*.") ? String(e.dropFirst(1)) : (e.hasPrefix(".") ? e : "." + e)
+            if lower.hasSuffix(suffix) { return true }
+        }
+        return false
+    }
+
     private static func userAgent(from lines: [String]) -> String? {
         lines.first { $0.lowercased().hasPrefix("user-agent:") }
             .map { String($0.dropFirst("user-agent:".count))
@@ -274,10 +304,17 @@ final class LocalProxyServer: @unchecked Sendable {
     private func openUpstream(host: String, port: UInt16,
                               userAgent: String? = nil) async throws -> ByteStream {
         // 1) UA 规则优先：它只有这条路径能判定。
-        let (uaRules, engine): ([UserAgentRules.Rule]?, RuleEngine?) = {
+        let (uaRules, engine, skip, directRoutes): ([UserAgentRules.Rule]?, RuleEngine?, [String], [String]) = {
             lock.lock(); defer { lock.unlock() }
-            return (userAgentRules, ruleEngine)
+            return (userAgentRules, ruleEngine, skipProxy, self.directRoutes)
         }()
+
+        // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡。
+        // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
+        if Self.isSkipped(host, skipProxy: skip, directRoutes: directRoutes) {
+            Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
+            return try await direct(host: host, port: port)
+        }
 
         if let uaRules,
            let action = UserAgentRules.decision(uaRules, userAgent: userAgent) {
