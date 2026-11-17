@@ -680,7 +680,7 @@ lsof -nP -iTCP:11096
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
 - [~] 多级代理/relay：gost-relay outbound；Surge 式 underlying-proxy（HTTP/SOCKS5/SS/Trojan，节点级/组级）两跳已端到端验证；VMess/VLESS 的 REALITY/vision 尚未做。
-- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT、HTTP/1.1 DoH、DoQ（Quad9 端到端）已验证；HTTP2/3 DoH、DoT/DoQ 连接复用未做。
+- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT、HTTP/1.1 DoH 已验证；DoQ 独立进程对 Quad9 通过，但 NE 内域名上游出现 reset，待 bootstrap/路径验证。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [x] 更完整的 Rule Provider / Proxy Provider 管理：列表、刷新、删除、profile 引用检查已完成；版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
@@ -1756,3 +1756,23 @@ trojanchain=200
 ```
 
 Trojan 两跳（HTTP 入口 -> Trojan 落地）端到端通过。
+
+---
+
+## 42. DoQ 在 NE 内的验证（2026-11-18）
+
+把 DNS 上游设为：
+
+```text
+quic://dns.quad9.net
+```
+
+NE 日志：
+
+```text
+[dns] DoQ 交换失败 dns.quad9.net:853: POSIXErrorCode(rawValue: 54): Connection reset by peer
+```
+
+Quad9 独立探针在子智能体环境通过，但经过 NE 的 fake-IP DNS / 回环测试环境时失败；当前 DoQ 上游很可能先被自己的 DNS 解析成 198.18 段，或 QUIC 路径被 VPN 路由影响。
+
+结论：DoQ 代码和 RFC 9250 帧格式验证通过，但 NE 内使用域名上游还未验证；建议先用可直连的 IP/域名，后续补 bootstrap DNS 解析。
