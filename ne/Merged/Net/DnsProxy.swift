@@ -636,6 +636,156 @@ final class DnsProxy {
         return result
     }
 
+    // MARK: - DoQ（DNS over QUIC，RFC 9250）
+
+    /// DoQ 的同步等待盒：async 交换任务与同步的 `ask` 调用方之间传结果。
+    ///
+    /// `ask` 的契约是同步返回（DoT/DoH 用 semaphore 等回调），而
+    /// Network.framework 的 QUIC 只有 async 接口，两边用这个盒子对接。
+    private final class DoQWait: @unchecked Sendable {
+        private let lock = NSLock()
+        private let sem = DispatchSemaphore(value: 0)
+        private var result: Data?
+        private var finished = false
+
+        func finish(_ data: Data?) {
+            lock.lock()
+            if finished { lock.unlock(); return }
+            finished = true
+            result = data
+            lock.unlock()
+            sem.signal()
+        }
+
+        /// 等交换结果。返回 `(是否在时限内完成, 结果)`：超时和「完成但失败」
+        /// 要分开，否则日志里分不清是没等到还是服务端回了错。
+        func wait(_ seconds: TimeInterval) -> (completed: Bool, data: Data?) {
+            guard sem.wait(timeout: .now() + seconds) == .success else {
+                return (false, nil)
+            }
+            lock.lock(); defer { lock.unlock() }
+            return (true, result)
+        }
+    }
+
+    /// DoQ 查询：一条 QUIC 连接、一条双向流，流里是「2 字节大端长度 + 报文」。
+    ///
+    /// 上游格式 `quic://host[:port]`（默认 853）。ALPN 固定 `doq`：
+    /// RFC 9250 只定义了这一个，错用 `h3` 服务端会直接拒绝握手。
+    ///
+    /// 同步返回：外层用信号量等 async 交换，硬超时 `timeout + 1` 秒，
+    /// 保证这一步不会把 DNS 查询线程卡超过预算。
+    static func askDoQ(server: String, query: Data, timeout: Int) -> Data? {
+        guard let url = URL(string: server), let host = url.host, !host.isEmpty else {
+            Diag.log("dns", "DoQ 地址无效: \(server)")
+            return nil
+        }
+        // 端口越界（如 `quic://host:70000`）时 UInt16(...) 会直接 trap，
+        // 必须用 exact 转换后按「非法地址」失败。
+        guard let portNumber = UInt16(exactly: url.port ?? 853),
+              let port = NWEndpoint.Port(rawValue: portNumber) else {
+            Diag.log("dns", "DoQ 端口无效: \(server)")
+            return nil
+        }
+        guard let iface = PhysicalPath.shared.interface else {
+            Diag.log("dns", "DoQ 无物理接口: \(server)")
+            return nil
+        }
+
+        let wait = DoQWait()
+        Task.detached(priority: .userInitiated) {
+            let data = await askDoQAsync(host: host, port: port, iface: iface,
+                                        query: query, timeout: timeout)
+            wait.finish(data)
+        }
+        let outcome = wait.wait(TimeInterval(timeout) + 1)
+        guard outcome.completed else {
+            Diag.log("dns", "DoQ 超时 \(host):\(port.rawValue)")
+            return nil
+        }
+        guard let data = outcome.data, validDoQResponse(data, query: query) else {
+            Diag.log("dns", "DoQ 无有效响应 \(host):\(port.rawValue)")
+            return nil
+        }
+        return data
+    }
+
+    /// 给一次 DoQ 交换加时限：到点取消交换任务。
+    ///
+    /// Network.framework 的连接随任务取消一起释放；没有这层的话，服务端
+    /// 一直不回包时连接会挂到 idleTimeout 才结束，下一次查询又叠一条。
+    private static func askDoQAsync(host: String, port: NWEndpoint.Port,
+                                    iface: NWInterface, query: Data,
+                                    timeout: Int) async -> Data? {
+        let exchange = Task { () -> Data? in
+            await doqExchange(host: host, port: port, iface: iface,
+                              query: query, timeout: timeout)
+        }
+        let deadline = Task {
+            try? await Task.sleep(nanoseconds: UInt64(timeout) * 1_000_000_000)
+            exchange.cancel()
+        }
+        let result = await exchange.value
+        deadline.cancel()
+        return result
+    }
+
+    private static func doqExchange(host: String, port: NWEndpoint.Port,
+                                    iface: NWInterface, query: Data,
+                                    timeout: Int) async -> Data? {
+        guard query.count <= 0xFFFF else {
+            Diag.log("dns", "DoQ 查询报文过长 \(query.count)")
+            return nil
+        }
+        // 上游查询必须从物理网卡出去：NE 自己的 utun 接管默认路由后，
+        // 不绑接口的 QUIC 连接会被自己的隧道吸回来（和 DoT/DoH 同理）。
+        //
+        // idleTimeout 的单位是**毫秒**（nw_quic_set_idle_timeout 的约定），
+        // 写成秒会让连接在握手刚完成时就被空闲超时掐断。取查询预算的毫秒
+        // 值、最少 2 秒：正常情况下它只是防止空闲连接滞留；服务端不应答时，
+        // 让这次握手在预算量级内自己结束。
+        let options = QUIC(alpn: ["doq"]).idleTimeout(max(2_000, timeout * 1_000))
+        let parameters = NWParametersBuilder<QUIC>
+            .parameters { options }
+            .requiredInterface(iface)
+        let connection = NetworkConnection(
+            to: .hostPort(host: .init(host), port: port), using: parameters)
+        _ = connection.start()
+        do {
+            // RFC 9250：每条查询一条双向流；流内先 2 字节长度前缀再报文，
+            // 查询发完就对写侧 FIN。
+            let stream = try await connection.openStream(directionality: .bidirectional)
+            var framed = Data([UInt8(query.count >> 8), UInt8(query.count & 0xFF)])
+            framed.append(query)
+            try await stream.send(framed, endOfStream: true)
+
+            let lengthBytes = try await stream.receive(exactly: 2).content
+            let start = lengthBytes.startIndex
+            let length = Int(lengthBytes[start]) << 8
+                | Int(lengthBytes[lengthBytes.index(after: start)])
+            guard length >= 12 else {
+                Diag.log("dns", "DoQ 应答长度异常 \(length) \(host):\(port.rawValue)")
+                return nil
+            }
+            return try await stream.receive(exactly: length).content
+        } catch {
+            Diag.log("dns", "DoQ 交换失败 \(host):\(port.rawValue): \(error)")
+            return nil
+        }
+    }
+
+    /// DoQ 响应校验：事务 ID、QR 位之外，问题区也要与查询一致。
+    ///
+    /// 一条流只承载一次查询，理论上不会串包；但服务端仍可能回错误报文，
+    /// 对不上的应答不能交给应用——那是别人查询的答案。
+    private static func validDoQResponse(_ data: Data, query: Data) -> Bool {
+        guard validResponse(data, query: query) else { return false }
+        guard let answered = DnsMessage.parseQuestion(data),
+              let asked = DnsMessage.parseQuestion(query) else { return false }
+        return answered.name.lowercased() == asked.name.lowercased()
+            && answered.qtype == asked.qtype
+    }
+
     /// 向单个上游发一次查询（同步、带 socket 超时）。
     private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
         if server.hasPrefix("tls://") {
@@ -643,6 +793,9 @@ final class DnsProxy {
         }
         if server.hasPrefix("https://") {
             return askDoH(server: server, query: query, timeout: timeout)
+        }
+        if server.hasPrefix("quic://") {
+            return askDoQ(server: server, query: query, timeout: timeout)
         }
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
