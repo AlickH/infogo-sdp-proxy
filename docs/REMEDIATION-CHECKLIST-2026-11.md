@@ -1,0 +1,672 @@
+# 代理链路修复清单（2026-11-17 审计）
+
+> 范围：`macapp/`（主 App + NE 生命周期）、`ne/`（数据面、DNS、本地代理、协议引擎）。
+>
+> 目标：按根因修复，不打补丁、不加静默 fallback、不隐藏错误。每一项给出触发条件、改法、验收标准；高风险/跨状态项附回滚或回退方式，未单独写回滚的项至少保留可 `git revert` 的独立提交。
+>
+> 建议工作分支：`fix/proxy-lifecycle-crash`。每完成一个 P0 项单独提交，提交信息写清“为什么 + 改了什么 + 怎么验证”。
+
+> **2026-11-17 修订**：采纳外部设计审查，已修正以下几处“照着改可能引入新故障”的方案：
+> - `NEProxySettings` 没有 SOCKS 开关；`exceptionList` 是**域名后缀**，不是 CIDR 表（SDK 头文件已核对）。
+> - 系统代理状态分三层：主 App 保存的 `NETunnelProviderProtocol.proxySettings`、provider 运行中的 `NETunnelNetworkSettings.proxySettings`、macOS 每服务保存的 `Proxies`。不能把“保存成功”当成“运行中已清除”。
+> - DNS 失败不应在运行时静默关闭接管并回落物理 DNS；应做上游健康/冷却/半开恢复，并保持用户的 DNS 隐私意图不变。
+> - fake-IP 的“域名映射”和“flow/NAT 映射”必须拆开；活跃连接不能被 LRU/容量清理淘汰；重启后 RST 不能保证应用清 DNS 缓存，持久化应上移 P1。
+> - `CONNECT` 必须带端口，没有默认 443；监听地址、监听就绪、代理配置下发必须有依赖顺序。
+> - 代理例外（skip-proxy）和 TUN 排除（tun-excluded-routes）是两件事，不能合成一个 CIDR 列表。
+> 详见文末 **§9 外部点评采纳记录**。
+
+---
+
+## 0. 先建立可复现的基线
+
+### 0.1 当前现场（2026-11-17，**统一时区**）
+
+> 时间基准：App 构建时间/`git log` 是 **CST（+08:00）**；`sdpne.log` 的 `Z` 是 **UTC**。换算：UTC + 8h = CST。
+> `stat` 显示 `/Applications/Flame.app` 为 2026-11-17 15:03:38 CST；`4c12adb` 的提交时间是 2026-11-17 15:05:10 +0800。两者都是 CST，因此“安装包早于修复 2 分钟”成立；只是文档必须标时区。
+
+- [x] `/Applications/Flame.app` 的 `SDPNE` 构建时间是 **15:03 CST**；REALITY short-id 修复 `4c12adb` 是 **15:05 CST** 提交，安装包不包含修复。
+- [x] `sdpne.log` 有 108 次 `REALITY 认证失败：收到真实证书`，集中在 **06:21–06:35Z（14:21–14:35 CST）**，目标 `jimapinternal-aol.imap.mail.g03.yahoodns.net:993/143/585`。
+- [x] `vpn.log` 中 `setWanted(false)` 后 1 秒内出现 `NEVPNStatus=2 (connecting)`：OnDemand 把隧道拉回。
+- [x] `networksetup -getwebproxy "SDP 2"` 仍显示 `Enabled: Yes, ::1:11096`；`scutil --proxy` 只有 `FTPPassive`；`preferences.plist` 里该服务代理带 `__INACTIVE__=1`。
+- [x] 当前 App 偏好：`sdp.merged.proxyTakeover=false`、`sdp.merged.onDemand=false`、`sdp.merged.vpnWanted=false`。
+- [x] `neagent` 在 12:30:54、12:38:13 等时间有 `Extension ... died unexpectedly`；`deploy.sh` 注释记录过 `pkd`/LaunchServices 线索，但**是否由多副本触发仍需按 P0-0 诊断，不能当既成结论**。
+
+### 0.2 测试前必须做的部署卫生（与 P0-0 对齐）
+
+- [ ] 先做 P0-0 的诊断，不要预设“多副本必然杀 NE”。用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本，并记录实际路径、`CFBundleVersion`、CDHash：
+  ```bash
+  pgrep -alf 'Flame|SDPNE'
+  mdls -name kMDItemCFBundleIdentifier -name kMDItemVersion /Applications/Flame.app
+  codesign -dv --verbose=4 /Applications/Flame.app 2>&1 | grep -E 'Identifier|CDHash|TeamIdentifier'
+  ```
+- [ ] 部署前先在 App 里断开 VPN；安装/替换 appex 过程中隧道必然中断一次，这是预期行为。
+- [ ] 把 `scripts/deploy.sh` 拆成两种模式（或加参数）：
+  - **普通安装**：构建、`pkill`、拷贝、注册当前包；不重建 LaunchServices。
+  - **LS 修复**：仅在确认多副本/失效书签后执行 `lsregister -r` + 重启 `pkd`。
+- [ ] 日常只从 `/Applications/Flame.app` 启动；不要在 VPN 连接中直接 Xcode Run。
+- [ ] 验收：正常打开 App 时 `neagent` 不出现 `remove all extension instances: caller = pkd`；`vpn.log` 30 秒内不出现 `NEVPNStatus=5`。若仍有，按 P0-1/P0-4 的代码路径继续查，不要归因给 LS。
+- [ ] **不要**用 `lsregister -dump | grep -c` 作为“副本数”验收；它只统计字符串出现次数。
+
+### 0.3 全链路验收命令
+
+```bash
+# UI 生命周期
+tail -n 200 ~/Library/Group\ Containers/KLU8GF65GP.com.alick.sdp-proxy/data/vpn.log
+
+# NE 生命周期与崩溃
+tail -n 300 ~/Library/Group\ Containers/KLU8GF65GP.com.alick.sdp-proxy/sdpne.log
+log show --style compact --last 10m --predicate 'process == "neagent"'
+find ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports -iname '*SDPNE*' -mtime -1
+
+# 系统代理
+scutil --proxy
+for s in "Wi-Fi" "SDP 2"; do
+  echo "--- $s"
+  networksetup -getwebproxy "$s"
+  networksetup -getsecurewebproxy "$s"
+done
+
+# 本地代理
+lsof -nP -iTCP:11096
+```
+
+---
+
+## 1. P0：先止血
+
+### P0-0 部署/LaunchServices 多副本是“待验证因素”，不是已证实根因
+
+- [ ] **现象**：打开主 App 时 VPN 短暂断开又恢复；`neagent` 出现 `Extension ... died unexpectedly`；`deploy.sh` 注释记录过 `pkd` 删除扩展实例。
+- [ ] **证据边界**：当前现场能确认的是 Xcode 安装替换 appex 时 `pkd` 会 `remove all extension instances`（12:30、12:38 日志）。**不能**仅凭 `deploy.sh` 的注释断定“存在多份 App ⇒ 每次 UI 启动必杀 NE”。
+- [ ] **诊断步骤（不改代码）**：
+  - [ ] 记录实际运行路径、`CFBundleVersion`、CDHash：
+    ```bash
+    pgrep -alf 'Flame|SDPNE'
+    codesign -dv --verbose=4 /Applications/Flame.app 2>&1 | grep -E 'Identifier|CDHash|TeamIdentifier'
+    ```
+  - [ ] 用 `mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"` 找可启动副本；**不要**用 `lsregister -dump | grep -c` 的字符串出现次数当副本数。
+  - [ ] 对照 `neagent` 日志区分：正常安装替换、`pkd` 删除、Jetsam/看门狗、Swift trap、信号终止。
+  - [ ] 只有在确认多副本/失效书签是触发条件后，才执行 `deploy.sh` 的 LS 重建；不要把它当成日常部署步骤。
+- [ ] **改法（流程）**：
+  - [ ] 日常只从 `/Applications/Flame.app` 启动；Xcode Run 只用于开发，且连接 VPN 时预期中断一次。
+  - [ ] 保留旧包做对比时，备份到不被 LaunchServices 搜索的目录，不要放在 `/Applications` 同级。
+  - [ ] `deploy.sh` 的 LS 重建作为特殊排障保留，并在脚本里打印实际删除/注册了哪些路径，便于确认它是否真的必要。
+- [ ] **验收**：正常打开 App 时 `neagent` 无 `remove all extension instances`；`vpn.log` 不出现 5→2 的闪断。若仍有，按 P0-1/P0-4 的代码路径继续查，不要归因给 LS。
+
+### P0-1 `applyConfiguration` 无指纹守卫：每次开 App 重置整条 utun
+
+- [ ] **现象**：打开 App 时正在传输的连接卡顿/断开；`sdpne.log` 在几秒内多次出现 `检测到 config.json 变更，热应用` 和 `网络设置已更新`。
+- [ ] **根因**：
+  - [ ] `SDPApp.swift:257` 每次启动无条件 `MergedTunnel.shared.syncSharedConfig()`。
+  - [ ] `MergedTunnel.swift:159` 无条件重写 `ne-config.json`。
+  - [ ] `MergedProvider.swift:871` 的 `consumeConfigIfChanged` 首轮 `lastConfigStamp == nil`，即使内容不变也会应用一次。
+  - [ ] `MergedProvider.swift:424` 的 `applyConfiguration` 直接 `setTunnelNetworkSettings`，没有 `reapplySettings` 里的指纹比较。
+- [ ] **改法**：
+  - [ ] 在 `SharedStore` 增加 `writeConfigIfChanged(_:) -> Bool`：用 `JSONSerialization.data(withJSONObject:options:[.sortedKeys])` 序列化，与现有文件逐字节比较，内容相同不写、不改 mtime。
+  - [ ] `MergedTunnel.syncSharedConfig()` 改用 `writeConfigIfChanged`；返回值只用于日志，不改变调用方语义。
+  - [ ] `MergedProvider.startTunnel` 启动心跳前记录一次 `config.json` 的 mtime 到 `lastConfigStamp`；首轮心跳只比较、不应用。
+  - [ ] `applyConfiguration` 在 `let settings = d.buildSettings()` 之后、`setTunnelNetworkSettings` 之前比较 `settingsFingerprint()` 与 `appliedFingerprint`：
+    ```swift
+    let settings = d.buildSettings()
+    let fingerprint = d.settingsFingerprint()
+    guard fingerprint != appliedFingerprint else {
+        d.startDNS() // 幂等
+        Diag.log("merged", "热更新完成（网络设置未变）")
+        completion("ok:\(next.map(\.name).joined(separator: ","))")
+        return
+    }
+    setTunnelNetworkSettings(settings) { ... }
+    ```
+  - [ ] 确保 `applyConfiguration` 与 `reapplySettings` 使用同一套指纹计算顺序：**先 buildSettings，再取指纹，再比较**。
+  - [ ] **前置条件**：把 `setTunnelNetworkSettings` 的所有调用集中到一个串行入口（冷启动/热更新/网络变化），否则指纹和回滚仍有竞争；这一项从 P2 上移到 P0-1。
+  - [ ] **指纹分层，不能只看 `settingsFingerprint`**：
+    - `networkFingerprint`：地址/路由/排除/DNS/MTU（现有字段）；
+    - `engineSetFingerprint`：引擎名、kind、关键配置哈希；
+    - `ruleTableFingerprint`：规则输入/策略组展开/选择；
+    - `configGeneration`：配置内容哈希或递增版本，不依赖 mtime。
+  - [ ] `applyConfiguration` 的早返回必须给出**具体完成了什么**（例如 `ok:networkUnchanged,engines=...`），不能用一个 `ok` 掩盖“引擎集合变了但网络设置没变”。验收要覆盖“引擎变而网络设置不变”和“DNS 开关变而路由不变”。
+  - [ ] **注意现有代码顺序**：`applyConfiguration` 目前先 `swapEngines`/`start` 新引擎/`setRuleEngine`，最后才在网络设置回调里看指纹。因此“新节点没启动”在当前顺序下不成立；但这是脆弱的隐式顺序。改成分层事务时，必须把“引擎/规则更新”与“网络设置下发”分开提交，禁止把网络指纹判断移到这些更新之前。
+- [ ] **验收**：
+  - [ ] 配置未变时启动 App，`sdpne.log` 不出现 `检测到 config.json 变更`，也不出现 `网络设置已更新`。
+  - [ ] 修改一条规则后启动 App，只出现一次热应用，且只有规则表变、网络设置指纹不变时不再重建 utun。
+  - [ ] 传输大文件时打开 App，`vpn.log` 不断流，`pump` 日志连续。
+- [ ] **回滚**：`writeConfigIfChanged` 只影响写入；若出现配置不同步，回退到 `writeConfig` 并先修比较逻辑，不要用“每次都写”掩盖。
+
+### P0-2 `setWanted(false)` 不关 OnDemand：VPN 关不掉
+
+- [ ] **现象**：点“断开 VPN”后状态马上从 5 跳回 2；用户看到“关不掉”，系统代理也随隧道继续。
+- [ ] **根因**：`MergedVPN.swift:141` 的 `setWanted(false)` 只 `stopVPNTunnel()`；`MergedVPN.swift:455` 的 OnDemand 规则仍是 `Connect + any`。
+- [ ] **改法（建议的确定语义）**：
+  - [ ] 默认值改为 `onDemand = false`（首次安装不自动开启；现有用户已有 UserDefaults 的保留原值）。
+  - [ ] `setWanted(false)`：先 `loadManager`，只把 `isOnDemandEnabled = false`，**保留用户配置的 `onDemandRules`**，保存成功后再 `stopVPNTunnel()`。不要清空规则：手动断开只应暂停自动连接，不应删除用户设置。
+  - [ ] `setWanted(true)`：如果 `onDemand == true`，把 `isOnDemandEnabled = true` 恢复（规则仍在），必要时保存，再 `startVPNTunnel()`；否则直接启动。
+  - [ ] `restore()`：**只有 `autoStart == true` 时才调用 `applyOnDemandSetting`**；`autoStart == false`（用户主动关过）不得在下次启动时重新打开 OnDemand。
+  - [ ] `setOnDemand` 与 `setWanted` 串行化（同一个 `DispatchQueue` 或 actor），避免两个 `saveToPreferences` 并发；保存失败时回滚 `onDemand` 与 UserDefaults。
+- [ ] **验收**：
+  - [ ] OnDemand 开启时点“断开 VPN”，状态停在 5→1，30 秒内不回 2。
+  - [ ] 退出并重开 App，VPN 保持用户最后一次的“关”状态，不被 OnDemand 拉起。
+  - [ ] 再点“连接 VPN”，OnDemand 恢复为用户设置。
+- [ ] **待实测前提**：`saveToPreferences` 在已连接时是否重建会话，当前是代码注释/经验判断，不是本清单已证实的结论。先做一次 A/B：已连接时改 OnDemand 保存，观察 `NEVPNStatus` 是否 3→5→2；再决定是“先保存再 stop”还是“先 stop 再保存”。
+- [ ] **风险**：如果实测会重建，因紧接着就是 stop 可接受；如果不会，则不要引入多余的 stop/save 顺序。不要用“先 stop 再改配置”掩盖未验证的假设。
+
+### P0-3 本地代理：`CONNECT :` 越界崩溃 + 通配监听
+
+- [ ] **现象**：扩展偶发 `died unexpectedly`；`lsof` 显示 `*:11096`；任何本机进程或 LAN 主机能访问这个代理。
+- [ ] **根因**：
+  - [ ] `LocalProxyServer.swift:119` 的 `target.split(separator: ":")` 对 `":"` 返回空数组，`hp[0]` 越界 trap。
+  - [ ] `LocalProxyServer.swift:63` 创建 `NWListener` 未设 `requiredLocalEndpoint`，默认通配。
+  - [ ] `MergedProvider.swift:186` 无条件 `LocalProxyServer.shared.start()`，与 `proxyTakeover` 无关。
+- [ ] **改法（严格 CONNECT 语法）**：
+  - [ ] 新增 `parseAuthority(_:) -> (host: String, port: UInt16)?`，按 RFC 9110：
+    - `example.com:443` → 接受；
+    - `[2001:db8::1]:443` → 接受；
+    - `example.com`、`example.com:`、`:443`、`::1:443` → **拒绝**。
+  - [ ] **CONNECT 没有默认端口**。不要保留“只有 host 时默认 443”的兜底；无效 authority 回 400。
+  - [ ] `handle` 中 `guard let authority = parseAuthority(target) else { 400; return }`，禁止任何 `hp[0]` 直接下标。
+  - [ ] `NWParameters` 设置 `requiredLocalEndpoint`；先在真机验证沙箱是否允许 `127.0.0.1`。
+  - [ ] **兼容残留 `SDP 2` 的 `::1:11096`**：P0-3 阶段要么同时监听 `127.0.0.1` 和 `::1`（两个 listener 或双栈 listener），要么先绑 `::1` 以匹配残留配置；**不能只绑 127.0.0.1 然后声称兼容残留**。
+  - [ ] **监听地址必须与 `NEProxySettings` 的地址一致**：如果实际只能绑 `::1`，代理配置也必须写 `::1`；如果之后改成 `127.0.0.1`，必须同时更新代理配置，不能只改一边。启动顺序必须是“监听 ready → 再下发代理配置”，失败则不要下发。
+  - [ ] 头部读取加超时（例如 10 秒）、单连接头部上限（现有 64 KiB 保留）、并发连接上限；慢速连接不能无限占用 Task。
+  - [ ] **P0-3 阶段先保持 `start()` 常驻 loopback**：系统 `SDP 2` 服务上可能还有指向 11096 的残留代理，贸然停止监听会让残留配置把流量送进一个没人听的端口。
+  - [ ] 等 P0-6 的服务级残留清理验证通过后，再把 `start()` 收敛为仅在 `proxyTakeover == true` 时启动；关闭时 `stop()` 并 `listener?.cancel()`。
+- [ ] **验收**：
+  - [ ] `printf 'CONNECT : HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096` 返回 400，扩展不重启。
+  - [ ] `printf 'CONNECT example.com HTTP/1.1\r\n\r\n' | nc ...` 返回 400；`CONNECT example.com:443` 正常。
+  - [ ] `printf 'CONNECT [::1]:443 HTTP/1.1\r\n\r\n' | nc ...` 解析 host 为 `::1`，不是 `[`。
+  - [ ] `lsof -nP -iTCP:11096` 显示 `127.0.0.1:11096` 或 `[::1]:11096`，不显示 `*:11096`。
+  - [ ] P0-3 阶段允许 `proxyTakeover=false` 时仍监听 loopback（兼容残留代理）；P0-6 验证系统服务无代理后，再确认关闭代理接管时 11096 无监听。
+- [ ] **回滚**：解析器/监听绑定单独提交；回滚后至少保留 `CONNECT :` 的 400 保护，不能回到 `hp[0]` 直接下标。
+- [ ] **后续**：absolute-form HTTP、SOCKS5、LAN opt-in、鉴权见 P1-7/P2。
+
+### P0-4 SIGPIPE 让 EPIPE 变成进程自杀
+
+- [ ] **现象**：REALITY/裸 fd 对端断开时扩展可能消失；`neagent` 报 `died unexpectedly`。**注意**：当前日志没有抓到 `收到信号 13`，“无 crash report ⇒ SIGPIPE”不能作为结论；这里把它当作**代码级高危路径**处理，退出原因仍要单独取证。
+- [ ] **根因（代码风险，不是已证实的现场根因）**：
+  - [ ] `MergedProvider.swift:46` 对 `SIGPIPE` 安装 handler，记录后 `SIG_DFL + raise`；任何 EPIPE 都会终止进程。
+  - [ ] `RealityTLS.mm:802` 的 socket 没有 `SO_NOSIGPIPE`；`RealityTLS.mm:1489` 用 `send()`。
+  - [ ] handler 里调用 `Diag.log`（锁、日期格式化、文件 IO、os_log）不是 async-signal-safe，可能死锁；`atexit` 也无法覆盖异常终止。
+- [ ] **改法**：
+  - [ ] 从诊断信号列表中移除 `SIGPIPE`；启动时 `signal(SIGPIPE, SIG_IGN)`。
+  - [ ] 所有裸 fd 创建处设置 `SO_NOSIGPIPE`（REALITY 至少 `RealityTLS.mm:802`；再全仓 grep `send(fd`/`write(fd` 检查 SSR/TUIC/其他原生拨号器）。
+  - [ ] 信号 handler 只做 async-signal-safe 的事（如 `write(2, ...)`），不要调用 `Diag.log`。
+  - [ ] 不要用“捕获后再 raise”做诊断；进程退出原因用 `atexit`/`neagent` 日志区分。
+- [ ] **验收**：
+  - [ ] 启动 REALITY 节点，服务端在握手后主动 RST；扩展保持运行，`neagent` 不报 died。
+  - [ ] `sdpne.log` 不再出现 `收到信号 13`；如出现，进程也不退出。
+  - [ ] 运行 `run-reality-selftest.sh`、`run-vless-mux-selftest.sh` 不回归。
+  - [ ] 单独记录退出原因（`neagent`/Jetsam/信号），不要用“修了 SIGPIPE”代替根因确认。
+- [ ] **回滚**：`SO_NOSIGPIPE`/`SIG_IGN` 是独立提交；回滚时不要恢复“SIGPIPE re-raise”，最多恢复为忽略，并保留退出原因日志。
+
+### P0-5 DNS 故障隔离：不能把“上游失败”升级成“改整机 DNS 策略”
+
+- [ ] **现象**：Wi-Fi 切换/睡眠唤醒后，所有域名解析失败，浏览器/邮件全部连不上；重启 VPN 才恢复。
+- [ ] **根因（两个独立问题）**：
+  - [ ] **状态机 bug**：`DnsProxy.noteResult` 连续 5 次失败调用 `onCircuitBreak`；`PacketDispatcher.breakDNS` 清 `dnsProxy`/`dnsUpstreams` 后 `reapplySettings`；`buildSettings` 又无条件重填 `dnsUpstreams` 并因 `takeoverDNS=true` 把系统 DNS 指回 `198.18.0.2`；`interceptDNS` 在 `dnsProxy == nil` 时 `return true` 静默丢包 → 整机 DNS 黑洞。
+  - [ ] **策略 bug**：用“连续 5 次失败”触发全局关闭 DNS 接管，会改变用户的隐私/分流边界；缓存 fake-IP 与真实 DNS 混用，旧连接和新解析进入两种状态。
+- [ ] **改法（故障隔离，不改用户意图）**：
+  - [ ] `dnsTakeoverEnabled` 只由用户配置/显式 UI 决定；运行时失败**不得**自动把它改成 false。**默认值不要在这次故障修复里顺带改动**：现有用户保持原值；新安装的默认值单独讨论（如果域名规则/fake-IP 是核心功能，默认开启并在 UI 说明影响），不要在失败路径里翻转。
+  - [ ] 上游健康按 `upstream + 网络代际` 记录：单上游失败 → 冷却该上游；只允许的上游集合内重试；全部失败 → 有界时间内返回 SERVFAIL；定时半开探测恢复。**deadline、单次超时、重试次数、冷却时间分开配置**，不要把所有网络/上游都硬编码成 2 秒。
+  - [ ] DNS 协议面要明确：UDP 超时/重试、TCP DNS 的长度前缀、TC 截断后的 TCP fallback、EDNS0/DO 位、A/AAAA/HTTPS/SVCB 记录、缓存与网络代际关联。不要只测 A 记录就认为 DNS 路径完整。
+  - [ ] 把 `dnsUpstreams` 的解析/缓存从 `buildSettings` 拆出来，`buildSettings` 只读快照，不得重新填。
+  - [ ] `interceptDNS` 在 `dnsProxy == nil` 时必须回 SERVFAIL（`DnsMessage.servfail` + `buildUDPReply`），**禁止** `return true` 静默丢弃。
+  - [ ] 是否允许“回落物理 DNS”必须是独立配置项，默认关闭；开启时在 UI 明示会改变 DNS 隐私边界。
+  - [ ] 日志带 `domain`、上游、失败次数、网络代际；区分“单域名失败/单上游失败/全部失败”。
+- [ ] **验收**：
+  - [ ] 单域名失败不影响其他域名；单上游失败只冷却该上游，其他上游继续。
+  - [ ] 全部上游失败时在配置的 deadline 内返回 SERVFAIL（默认目标 2 秒，可按网络/上游调整），而不是黑洞；系统 DNS 设置不变。
+  - [ ] 上游恢复后半开探测自动恢复，不需要重启 VPN；`sdpne.log` 有明确记录。
+  - [ ] 关闭/开启 DNS 接管只由用户操作触发，故障不会偷偷改变隐私边界。
+- [ ] **回滚**：先修 `interceptDNS` 的 SERVFAIL/不丢包（独立提交），再改上游健康策略；回滚健康策略时不能恢复“连续 5 次失败就关闭接管”的旧行为。
+- [ ] **风险**：DNS 接管是域名规则的前提；关闭会改变现有用户行为。默认值单独决定并写进 UI，不要用运行时自动回退掩盖；本项只修“失败不改策略”和“不黑洞”。
+
+### P0-6 系统代理：先分清三个状态面，再谈“关掉”
+
+- [ ] **现象**：关闭代理接管/断开 VPN 后，System Settings 的 “SDP 2” 仍显示 HTTP/HTTPS 代理 `::1:11096`；用户认为“系统代理没关”。
+- [ ] **先分清三个状态面**（不能把“保存成功”当成“运行中已清除”）：
+  1. **主 App 保存的期望配置**：`NETunnelProviderProtocol.proxySettings`（`saveToPreferences` 生效，会重建会话）。
+  2. **provider 运行中的隧道网络设置**：`NEPacketTunnelNetworkSettings.proxySettings`（在 `setTunnelNetworkSettings` 里下发，可热更新；`NEProxySettings` 本身只有 HTTP/HTTPS/PAC，**没有 SOCKS 开关**）。
+  3. **macOS 每服务保存的 `Proxies`**：`networksetup -getwebproxy "SDP 2"` / `preferences.plist`；断开后可能保留历史值并标 `__INACTIVE__`。
+- [ ] **根因**：
+  - [ ] 现在只改 (1)，然后靠系统去落 (3)；provider 的 (2) 没有参与接管决策。
+  - [ ] `setWanted(false)`/`NEManager.disableAndRemoveConfig` 不清 proxySettings。
+  - [ ] App 退出不关 VPN；菜单“退出 SDP”只 terminate。
+- [ ] **改法**：
+  - [ ] 把“是否接管系统代理”放入 App Group 配置；主 App 只写期望状态，**不要每次切换都 `saveToPreferences`**。
+  - [ ] provider 在 `startTunnel` 和配置热更新时构造 `NETunnelNetworkSettings.proxySettings`，通过 `setTunnelNetworkSettings` 应用；关闭接管时传 nil 或显式 `HTTPEnabled=false/HTTPSEnabled=false`（**不要写 `socksEnabled`，该属性不存在**）。
+  - [ ] provider 应用成功后把 `proxyGeneration`/是否生效写回 App Group 或 provider 消息；UI 区分“已保存”和“已生效”。
+  - [ ] `exceptionList` 只能放**域名后缀**（如 `localhost`、`*.local`、`*.ts.net`），**不能放 CIDR**；IP 段的排除属于 TUN 的 `excludedRoutes`，见 P1-8。
+  - [ ] 关闭/断开时先让 provider 应用“无代理”设置并确认，再 `stopVPNTunnel()`；不要只改 NetTunnelProviderManager 的保存值。
+  - [ ] 如果 `networksetup -getwebproxy "SDP 2"` 仍显示历史值：记录为“历史服务配置残留”，与“当前流量是否走代理”分开报告；需要清理时再走删除/重建配置或 helper，不能静默宣称已清除。
+  - [ ] 菜单增加二选一：“退出 SDP 并断开 VPN”或“退出界面（VPN 保持运行）”，文案写清楚。
+  - [ ] 修正文档：`README.md:244`、`README.md:222`。
+- [ ] **验收**：
+  - [ ] 关闭代理接管后，provider 运行中的设置已无代理，`scutil --proxy` 无有效 HTTP/HTTPS 代理；`networksetup -getwebproxy "SDP 2"` 的历史值单独记录，不混为“仍在生效”。
+  - [ ] 断开 VPN 后重启 App，不因残留配置把流量送到已停止的 11096。
+  - [ ] 切换接管不再触发 `saveToPreferences` 导致的整条隧道重建（除非确实需要改保存配置）。
+  - [ ] 退出菜单的行为与文案一致。
+- [ ] **回滚**：provider 运行时 `proxySettings` 与菜单退出项分开提交；回滚运行时设置时，不要恢复“只改保存配置就当已生效”的旧逻辑。
+
+---
+
+## 2. P1：稳定性与长期运行
+
+### P1-1 fake-IP：把“域名映射”和“flow/NAT 映射”拆开，活跃连接不可淘汰
+
+- [ ] **问题 A**：`DnsProxy.swift:122` 的 `evictExpired` 在 >8192 条时删除所有 300 秒前分配的条目，不管连接是否还活着。
+- [ ] **问题 B**：`PacketDispatcher.swift:1173` 的 `fakeNAT` 超过 8192 条整体 `removeAll`，正在空闲的 IMAP 长连接回程无法还原 → RST。
+- [ ] **问题 C**：`fakeNAT` 只按真实 IP 索引，多个域名共享 IP 时会互相覆盖。
+- [ ] **改法（两张表，不同生命周期）**：
+
+  | 表 | 用途 | 生命周期 |
+  |---|---|---|
+  | fake-IP ↔ 域名 | 从应用缓存的假 IP 恢复域名 | 可持久化；容量管理；不因连接短暂空闲删除 |
+  | flow/NAT | 某条连接的地址还原/回程定位 | 跟随连接状态；活跃 flow 不可被 LRU 淘汰 |
+
+  - [ ] **fake-IP ↔ 域名**：持久化到 App Group；同一域名稳定复用；池满时拒绝新分配（明确错误）而不是回收仍在用的条目；`evictExpired` 不再按 300 秒无条件删除。
+  - [ ] **flow/NAT**：键至少覆盖地址族、协议、本地地址/端口、远端地址/端口（需要时加引擎）；活跃连接固定引用 fake-IP 映射；LRU 只淘汰“无引用”的条目。
+  - [ ] 满容量时限制新分配/新连接，不要破坏已有连接；TCP/UDP 用不同回收规则，不能以一次收包超时代表连接死亡。
+  - [ ] **删除“RST 会让应用重新解析”这个强假设**：RST 只促使重连，应用可能继续用缓存的假 IP。既然要支持 Mail 长连接，fake-IP 映射持久化应放在 P1，而不是 P2。
+  - [ ] 扩展重启后加载持久化表；对“198.18/15 无映射”的包，回 RST/ICMP 只是辅助手段，不能作为唯一恢复路径。
+- [ ] **验收**：
+  - [ ] 建立 IMAP 长连接，空闲 >5 分钟，期间制造 >8192 条 fake-IP/回程记录，长连接仍能收信。
+  - [ ] `sdpne.log` 不再出现 `回程 NAT 表已满，清空重建` 后大批连接 RST。
+  - [ ] 重启扩展后，Mail 仍能用持久化的 fake-IP 映射恢复，而不是长时间连 `198.18.x`。
+  - [ ] 池满/表满时日志明确“拒绝新分配/新连接”，而不是静默删旧连接。
+
+### P1-2 每包日志改为真正采样
+
+- [ ] **问题**：`PacketDispatcher.swift:1048` 的 `if hit != nil || shouldLogPacket(seq)` 对所有 fake-IP 包都写日志，绕过 1/2000 采样。
+- [ ] **改法**：
+  - [ ] 条件改为只 `shouldLogPacket(seq)`；如需观察 fake-IP，单独按“每 N 条新连接”采样。
+  - [ ] `Diag.log` 移出 `pump` 热路径；高频日志用无锁环形缓冲，后台批量落盘。
+- [ ] **验收**：
+  - [ ] 大流量下载时 `pump` 日志不超过 1/2000；CPU/磁盘写入明显下降。
+  - [ ] 连接不再因日志写入卡顿。
+
+### P1-3 DNS 上游探测移出数据面线程并加锁
+
+- [ ] **问题**：`DnsProxy.swift:321` 的 `activeUpstreams()` 同步探测，阻塞 `readPackets`；`upstreams`/`usableUpstreams` 无锁并发读写。
+- [ ] **改法**：
+  - [ ] `activeUpstreams` 改为后台异步刷新，`handle` 只读缓存快照；缓存未就绪时直接并发查询所有上游，不串行探测。
+  - [ ] `upstreams`、`usableUpstreams`、`upstreamsCheckedAt` 用锁或不可变快照保护。
+  - [ ] `ask` 校验 DNS transaction ID + QR 位；处理 `recv` 截断（`MSG_TRUNC` 或更大缓冲）。
+- [ ] **验收**：
+  - [ ] 上游缓存过期后的第一条查询不超过 2 秒；`pump` 不出现 1–3 秒停顿。
+  - [ ] 并发压力测试无数据竞争/崩溃。
+
+### P1-4 热更新新增引擎必须走完整出向处理
+
+- [ ] **问题**：`MergedProvider.swift:415` 对新增引擎注册 `writeToFlow`，绕过 `SourceRewriter` 和 fake NAT。
+- [ ] **改法**：
+  - [ ] 抽一个 `PacketDispatcher.attach(engine:)`，内部安装与 `start` 相同的 handler：源地址改写、fake NAT 还原、`writePackets` 返回值检查。
+  - [ ] `startTunnel` 与 `applyConfiguration` 都调用它，禁止在 `MergedProvider` 里裸写 `writeToFlow`。
+  - [ ] 新引擎同时注册 `setNetworkChangeHandler`，与冷启动一致。
+- [ ] **验收**：
+  - [ ] 运行中新增 WG/TS 节点，节点可用，回程不 RST；无需重启隧道。
+
+### P1-5 WG 配置热更新要真正落到设备
+
+- [ ] **问题**：`WGEngine.prepare` 只改 Swift 侧字段，不重启 Go 设备；utun 路由/地址先变了，UAPI 仍是旧配置。
+- [ ] **改法（二选一，明确选一个）**：
+  - [ ] **A（推荐，简单）**：检测到 WG 配置变化时停止并重建该引擎（`TsbridgeWgStopOn` + 重新 `start`），同时重置 `stopped` 与读循环；在日志里明确“WG 配置变化，重建设备”。
+  - [ ] **B**：给 Tsbridge 增加 `WgSetConfigOn`，增量更新 UAPI 并同步路由/地址。
+  - [ ] 无论哪种，都要防止同一 handle 的读循环重复启动。
+- [ ] **验收**：
+  - [ ] 修改 WG endpoint/privateKey 后连接，流量按新配置走，不需要退出 App。
+
+### P1-6 `kernelSources` 单槽导致回程源地址错乱
+
+- [ ] **问题**：`PacketDispatcher.swift:164` 每个引擎只存一个 kernel source；WG 内网 `10.0.0.3` 和公网 `198.19.0.1` 并发时后写覆盖前写，回程被改写错。
+- [ ] **改法**：
+  - [ ] 按连接五元组记录 `(engine, kernelSource)`；回程按包的五元组查找。
+  - [ ] 或至少在 `onOutbound` 回程时根据包的目的地址判断：如果目的地址是引擎的隧道地址，才做改写；否则原样写回。
+  - [ ] `setKernelSource` 的无锁读去掉，统一加锁或使用串行状态队列。
+- [ ] **验收**：
+  - [ ] 同时跑 WG 内网连接和经 WG 的公网连接，双方都不 RST。
+  - [ ] `pump/outbound` 日志中源地址改写与连接一致。
+
+### P1-7 本地代理能力与规则一致性
+
+- [ ] **问题**：
+  - [ ] 只支持 CONNECT，明文 HTTP 一律 501。
+  - [ ] `LocalProxyServer.swift:169` 的 `MatchContext(destination: 0)` 让 IP-CIDR/GEOIP/PROTOCOL 规则失效。
+  - [ ] `skipProxy` 只用于 TUN，本地代理不读。
+  - [ ] 无连接上限、无头读取超时、无鉴权。
+- [ ] **改法**：
+  - [ ] 实现 absolute-form 明文 HTTP：解析 `GET http://host/path`，改为 origin-form 后转发，回程原样 relay。
+  - [ ] 构造 `MatchContext` 时：host 是 IP 字面量则解析成 UInt32；`ipProtocol=6`；域名规则正常。
+  - [ ] `skipProxy`/`directRoutes` 中的域名单也要在本地代理路径生效；命中 tunnel 引擎时不要 502，至少让 exceptionList 提前排除，或在本地代理里回明确错误并记录。
+  - [ ] 增加连接数上限、头大小/读取超时、可选 SOCKS5（P2）。
+  - [ ] LAN 访问改为显式 opt-in + 鉴权；默认只绑 loopback。
+- [ ] **验收**：
+  - [ ] 开启代理接管后，`http://` 站点可访问，不再 501。
+  - [ ] `IP-CIDR,...,REJECT` 规则对本地代理流量同样生效。
+  - [ ] 慢速连接不会永久占用资源。
+
+### P1-8 代理例外、TUN 排除、直连规则、fake-IP 过滤器要分开
+
+- [ ] **问题**：`MergedVPN.swift:409` 的 `exceptionList` 被当成“IP 段排除表”使用；但 Apple 对 `NEProxySettings.exceptionList` 的定义是**域名后缀数组**，不是 CIDR 表。把 `10/8`、`100.64/10` 等 CIDR 放进去，不能假定会按 IP 段生效。
+- [ ] **四个概念分开**：
+  ```text
+  proxyBypassHosts    // 不使用系统 HTTP 代理的域名后缀（NEProxySettings.exceptionList）
+  tunExcludedRoutes  // 不进入 TUN 的 IP 段（NEIPv4/6Settings.excludedRoutes）
+  directRules        // 进入 TUN 后由规则引擎判 DIRECT
+  fakeIPFilter       // 哪些域名返回真实 IP、不分配 fake-IP
+  ```
+- [ ] **先定义产品语义（关键）**：
+  - 当前 README/代码把 `skipProxy` 和 `directRoutes` 定义为“命中后**永远不进隧道**”，所以它们进 `excludedRoutes` 是符合现有语义的；**Surge 的 `skip-proxy` 不是这个意思**（它绕过代理入口，但仍可进 VIF）。不能一边说“对齐 Surge”，一边沿用当前语义。
+  - `directRoutes`（TUN 排除）与规则引擎的 `DIRECT`（进入内核后选择直连出口）必须分开命名和存储；不要用同一个列表承担两种语义。
+  - 如果产品决定改成 Surge 语义：`proxyBypassHosts` 只影响系统代理入口，`tunExcludedRoutes` 单独配置，`DIRECT` 规则留在规则引擎；这是一次行为变更，必须单独评审/迁移。
+- [ ] **改法**：
+  - [ ] `exceptionList` 只放域名：`localhost`、`*.local`、按需的 `*.ts.net` 等；不要再塞 CIDR。
+  - [ ] 在“当前语义”下，IP 段排除走 `buildSettings` 的 `excludedRoutes`（现有 `extraExcludes`/`skipProxy`/`directRoutes` 合并逻辑），并补齐 iOS Surge 那组默认段（0/8、10/8、100.64/10、127/8、169.254/16、172.16/12、192.0.0/24、192.0.2/24、192.168/16、224/4、::1、fc00::/7、fe80::/10），但**这些是 TUN 排除，不是代理例外**。
+  - [ ] 如果改成 Surge 语义，`skipProxy` 不得自动并入 `excludedRoutes`；它只影响系统代理入口，TUN 是否接管由 `tunExcludedRoutes` 单独决定。
+  - [ ] `100.64.0.0/10` 不是 Tailscale 独占（CGNAT），不能硬编码成“Tailscale 直连”；应按引擎实际 `routes` 和当前出口决定。
+  - [ ] `198.18.0.0/15` 可以绕过 HTTP 代理，但**不能绕过 TUN**——fake-IP 的解释工作必须在 TUN/数据面完成，否则域名规则和回程都无法工作。
+  - [ ] `*.ts.net` 是否直连取决于解析、路由归属和当前出口能力；优先用 Tailscale 引擎的 routes/MagicDNS，不要一条 blanket DIRECT 规则。
+  - [ ] `proxyTakeover` 至少拆成“仅 TUN / TUN+代理 / 仅代理”三态，或开启时明确警告“部分 App 检测到代理会拒绝工作”。
+- [ ] **验收**：
+  - [ ] 对同一目标分别走 TUN、HTTP CONNECT、HTTP absolute-form，确认规则命中、策略、出口一致（不是只看有没有 502）。
+  - [ ] 代理接管开启时，IP 段目标按 TUN 排除生效；域名目标按 exceptionList 生效；二者不互相冒充。
+  - [ ] fake-IP 目标仍进入 TUN 解释，不被代理例外绕过。
+
+### P1-9 配置解析与启动健壮性
+
+- [ ] **CRLF**：`ProfileYAML.swift:52` 等 trim 改为 `.whitespacesAndNewlines`；`RuleSet` 同改；用同一份 provider 文本分别以 LF/CRLF 解析，节点数必须一致。
+- [ ] **块式/多行 `reality-opts`**：支持块式嵌套 map，或至少识别并报错，不能静默变成扁平字段；单行 inline 已有 `4c12adb` 覆盖，补测试。
+- [ ] **重复代理名**：`MergedProvider.swift:89/349/383`、`RuleEngine.swift:519` 改用逐项赋值，禁止 `Dictionary(uniqueKeysWithValues:)` 直接吃用户数据；同时在 `ProfileStore.validate` 里**显式拒绝**重复名（或引入稳定内部 ID + 显示名分离）。不要“逐项赋值后静默覆盖”，否则规则引用哪个节点不可预测。
+- [ ] **MMDB**：`MMDB.swift` 打开时校验 magic/长度；所有 `bytes[...]` 前做边界检查；损坏文件要显示为可见的功能降级（UI/状态里能看到 GeoIP 不可用），不能只在日志里一闪而过。
+- [ ] **启动 `getaddrinfo`**：`MergedProvider.swift:144` / `EndpointResolver.swift` 的解析移到后台队列并加超时；启动路径只使用已解析缓存或 IP 字面量；超时只记日志，不阻塞 `setTunnelNetworkSettings`。
+- [ ] **验收**：
+  - [ ] `scripts/run-profile-yaml-selftest.sh` 增加 CRLF、块式 reality、重复名用例并全过。
+  - [ ] 截断的 mmdb 不会让扩展启动失败。
+  - [ ] 139 个节点、慢 DNS 环境下，扩展启动不超过系统期限。
+
+### P1-10 配置保存串行化与失败回滚
+
+- [ ] **问题**：`setProxyTakeover` / `setOnDemand` 先写 UserDefaults 再 `saveToPreferences`，失败不回滚；两次保存可并发。
+- [ ] **改法**：
+  - [ ] 所有 NE 配置写操作走一个串行队列/actor。
+  - [ ] 保存前记录旧值；失败时恢复 UserDefaults/内存值。
+  - [ ] 保存后 `loadFromPreferences` 回读校验，不一致记录明确错误。
+  - [ ] 不要在 `restore()` 里因为“地址字符串不一致”就盲目 save；先回读并比较完整字段（含 enabled 状态）。
+- [ ] **验收**：
+  - [ ] 快速连续开关代理接管/OnDemand，最终状态与 UI 一致，无残留。
+  - [ ] 模拟保存失败，UI 显示错误且配置回滚。
+
+### P1-11 文档与注释修正
+
+- [ ] `README.md:244`：删除/改写“退出自动关闭系统代理”；按当前行为写清“退出界面 VPN 继续”或新增的退出选项。
+- [ ] `README.md:222`：旧 PAC/SOCKS 11095/127.0.0.1 与合并 NE 实际 HTTP/HTTPS `::1:11096` 不符；整段重写或标注仅适用于 Go CLI。
+- [ ] `MergedVPN.swift:388` 注释：`matchDomains` nil = 所有连接使用代理，不是“一个都不代理”。
+- [ ] `SDPApp.swift:249` 与 `MergedVPN.swift:99` 对 `loadAllFromPreferences` 的表述统一；没有证据表明它会顶掉会话，不要写成事实。
+- [ ] 在 `docs/ARCHITECTURE.md` 增加“本地代理监听范围/鉴权”“系统代理在 macOS 的 per-service 残留”两节。
+
+### P1-12 其他数据面正确性
+
+- [ ] `SourceRewriter.swift`：IPv4/IPv6 分片首片不要按分片长度重算传输层校验和；非首片不要写传输层字段；对过短 TCP 头做长度保护。
+- [ ] `UDPFlow`/`DirectEgress`：区分 `SO_RCVTIMEO` 超时与关闭，2 秒无下行不要直接拆除长寿命 UDP/QUIC 流；用空闲 TTL（如 60 秒）而不是阻塞超时。
+- [ ] `readHTTPHeaders`：加读超时；慢速连接不能永久占用 Task。
+- [ ] `Diag.log`：高频日志改为批量/异步，避免全局锁 + 每行 open/close。
+
+---
+
+## 3. P2：后续增强（不阻塞 P0/P1）
+
+- [ ] 本地代理支持 SOCKS5（与 iOS Surge 对齐），可选用户名密码。
+- [ ] 代理接管粒度拆成“TUN only / TUN+Proxy / Proxy only”，并在 UI 警告。
+- [ ] `NEProxySettings` 服务级残留的自动校验/清理脚本（诊断页提供“修复系统代理”按钮）。
+
+---
+
+## 4. 测试矩阵
+
+### 4.0 测试环境构造
+
+- **异常 CONNECT**：
+  ```bash
+  printf 'CONNECT : HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096
+  printf 'CONNECT example.com HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096
+  printf 'CONNECT [::1]:443 HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096
+  ```
+- **REALITY 握手后 RST**：
+  - 先用 `scripts/run-reality-selftest.sh` 建立正常链路；
+  - 在客户端传输 1MB 的过程中 `kill -9` 服务端进程，或用一个 `nc -l`/`Tools/RealityServer` 包装器在收到握手后立即 `close`；
+  - 预期扩展只记录拨号失败，不出现 `died unexpectedly`。
+- **DNS 单点/全部失败**：
+  - 在测试 profile 里把 `dns` 指到 `192.0.2.1`（TEST-NET-1，不可达）或只让一个上游不可达；
+  - 用 `scutil --dns` 确认系统 DNS 设置**没有被改**；应用收到 SERVFAIL，而不是一直挂起。
+- **OnDemand 保存是否重建**：
+  - 连接后只改 OnDemand 并保存，记录 `NEVPNStatus` 是否出现 3→5→2；
+  - 这是 P0-2 的前置实测，不要凭注释假设。
+- **fake-IP 表满/重启**：
+  - 单元测试直接向 `FakeIPPool` 注入 >8192 条记录并保持一条活跃引用；
+  - 重启扩展后再请求同一域名，检查持久化映射是否命中。
+- **LaunchServices 诊断**：
+  ```bash
+  mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'"
+  codesign -dv --verbose=4 /Applications/Flame.app 2>&1 | grep -E 'Identifier|CDHash'
+  ```
+
+| # | 场景 | 步骤 | 预期 | 证据 |
+|---|---|---|---|---|
+| 1 | 开 App 不断流 | VPN 传输大文件时打开主窗口 | 无 `检测到 config.json 变更` / `网络设置已更新`；连接不停 | `sdpne.log` |
+| 2 | 关 VPN 生效 | OnDemand 开启，点断开 | 5→1，30 秒不回 2 | `vpn.log` |
+| 3 | OnDemand 不被启动恢复 | 断开后退出/重开 App | 保持断开 | `vpn.log` / `scutil --nc list` |
+| 4 | 异常 CONNECT | `printf 'CONNECT : HTTP/1.1\r\n\r\n' \| nc 127.0.0.1 11096` | 400，扩展存活 | `neagent` 无 died |
+| 5 | IPv6 CONNECT | `CONNECT [::1]:443` | host 解析为 `::1` | 日志/抓包 |
+| 6 | 监听范围 | `lsof -nP -iTCP:11096` | 仅 loopback | lsof |
+| 7 | REALITY 断链 | 服务端握手后 RST | 扩展存活 | `neagent`、`sdpne.log` |
+| 8 | DNS 上游失败 | 单域名失败 / 单上游失败 / 全部上游失败，分别注入 | 单点失败不扩大；全部失败在配置 deadline 内 SERVFAIL；**不自动改系统 DNS 策略** | `sdpne.log` / `scutil --dns` |
+| 9 | AOL | 重装含 `4c12adb` 的包，打开 Mail | `sdpne.log` 无 REALITY 失败；IMAP 有字节 | `sdpne.log`、Mail 日志 |
+| 10 | 长连接 | IMAP 空闲 >5 分钟，制造大量 fake-IP | 仍能收信；重启扩展后仍能恢复 | Mail/日志 |
+| 11 | 热加节点 | 运行中新增 WG/TS 节点 | 节点可用，回程不 RST | `sdpne.log`、`pump` |
+| 12 | 改 WG 配置 | 运行中改 endpoint | 新配置生效或明确重建 | `sdpne.log` |
+| 13 | 代理接管关闭 | 关闭后查运行中设置与历史服务 | 运行中无代理；服务历史值单独记录，不混为“仍生效” | `scutil --proxy` / `networksetup` |
+| 14 | 代理接管开启 | 访问 http:// 站点、IP 段目标、fake-IP | HTTP 可用；TUN 排除按 IP；exceptionList 只按域名 | 浏览器/`sdpne.log` |
+| 15 | CRLF 订阅 | 同一 provider 用 LF/CRLF | 节点数一致 | selftest |
+| 16 | 重复代理名 | profile.yaml 放两条同名 | 不崩；**显式拒绝/要求改名**，不静默覆盖 | `sdpne.log` |
+| 17 | 截断 mmdb | 放入截断的 GeoLite2 | 扩展启动，UI/状态可见 GeoIP 降级 | `sdpne.log` / state |
+| 18 | 退出菜单 | 点“退出 SDP” | 行为与文案一致（断开或明确保留） | 手动 |
+| 19 | 入口等价性 | 同一目标走 TUN / HTTP CONNECT / HTTP absolute-form | 规则命中、策略、出口一致 | 规则计数/请求记录 |
+| 20 | DNS 协议 | UDP/TCP DNS、截断重试、AAAA、HTTPS/SVCB | 不黑洞；截断能重试；SVCB 的 IP hints 不被误当 fake-IP | 抓包/日志 |
+| 21 | 热更新失败 | JSON 写一半、网络设置失败、引擎启动失败、旧回调晚到 | 保留上一份可用配置；UI 区分“已保存/已生效” | 日志/状态 |
+| 22 | 网络变化 | Wi-Fi 切换、睡眠唤醒、IPv6-only/NAT64、强制门户 | 不产生 DNS 黑洞/错误直连；可恢复 | 系统日志 |
+| 23 | 数据面 | IPv4/IPv6 分片、MTU/PMTUD、大 UDP、QUIC 空闲恢复 | 分片校验和正确；QUIC 不因 2 秒超时被拆 | 抓包/自检 |
+| 24 | 资源 | 慢速头、超大头、大量空连接、磁盘满、内存压力 | 有上限/超时，不拖垮 NE | 压测 |
+
+---
+
+## 5. 实施顺序与依赖
+
+1. **P0-0**（LaunchServices 诊断）——先确认它到底是不是触发条件，不要把它当成必然根因。
+2. **P0-1**（指纹守卫 + 网络设置串行入口）——解决“开 App 断流”的主因。
+3. **P0-2**（OnDemand）——解决“关不掉”。
+4. **P0-3**（本地代理崩溃/监听/限额）——解决可被触发的扩展死亡与开放代理。
+5. **P0-4**（SIGPIPE 代码风险）——同时补退出原因取证，不把“无 crash report”当结论。
+6. **P0-5**（DNS 故障隔离）——解决黑洞，但不偷偷改变 DNS 策略。
+7. **P0-6**（系统代理三状态面/退出）——先分清保存配置、运行中设置、历史服务配置。
+8. **P1-9**（配置解析）——在 AOL 复测前完成，确保 REALITY short-id 真的解析。
+9. **P1-1/2/3**（fake-IP 持久化与流量表、日志、DNS 线程）——长稳测试前完成。
+10. **P1-4/5/6**（热更新、WG 配置、源地址）——多节点场景前完成。
+11. **P1-7/8/10/11/12** 与 **P2** 按需。
+
+---
+
+## 6. 不要做的事（避免再次引入 workaround）
+
+- [ ] 不要为了让测试通过而把 `setTunnelNetworkSettings` 改成“每次都下发但忽略错误”。
+- [ ] 不要在 `fakeNAT` 满时整体 `removeAll`；这是用“清空”掩盖容量设计问题。
+- [ ] 不要在 `interceptDNS` 里继续静默丢弃 DNS 包；要么 SERVFAIL，要么让系统走真实 DNS。
+- [ ] 不要用 `SIG_IGN` 掩盖 SIGPIPE 后又在别处吞掉 `EPIPE`；必须同时修 socket 创建。
+- [ ] 不要把 `CONNECT :` 的崩溃用 `try?`/`guard` 包一层就完事；必须同时限制监听范围与鉴权。
+- [ ] 不要用 `onDemand=false` 默认值掩盖“关闭语义”没实现；`setWanted(false)` 必须真正能停。
+- [ ] 不要引入“自动重连/自动回退”来掩盖 OnDemand 或 DNS 失败；先把状态机做对。
+- [ ] 不要在 `MergedProvider` 热更新里再写一套出向 handler；统一到 `PacketDispatcher`。
+
+---
+
+## 7. 附：审计证据索引
+
+- 关闭 OnDemand 失败的日志：`vpn.log` 2026-11-17T05:50:18Z、06:18:13Z；06:35:24Z `setOnDemand(false)` 后 08:13:02Z 停止不再复连。
+- 热应用打断 WG：`sdpne.log` 06:28:46/47/50/52Z（7 秒 4 次），当时 `握手有效 4s 前 rx=39448`。
+- AOL REALITY 失败：`sdpne.log` 06:27:34/35Z；`jimapinternal-aol.imap.mail.g03.yahoodns.net:993/143/585`。
+- 系统代理残留：`preferences.plist` 中 `SDP 2` 的 `HTTPEnable=1`、`HTTPProxy=::1`、`HTTPPort=11096`、`__INACTIVE__=1`；`networksetup -getwebproxy "SDP 2"`。
+- 扩展死亡：`neagent` 12:30:54Z / 12:38:13Z `Extension ... died unexpectedly`；`deploy.sh` 注释记录了 `pkd`/LaunchServices 线索，但是否由多副本触发仍需 P0-0 诊断。
+- 历史崩溃：11-16 21:10–21:33 `SDPNE` 的 `ProtocolSniffer.sniff` 越界（已在源码修复，作为同类教训保留）。
+
+---
+
+## 8. 完成标准
+
+- [ ] 上述 P0 全部通过验收，且没有新增 `died unexpectedly`。
+- [ ] 连续 24 小时运行：无 DNS 黑洞、无 fake-IP 长连接 RST、无每包日志导致的卡顿。
+- [ ] AOL/IMAP 在重装最新包后稳定收信；若仍失败，有明确的节点/规则证据，不再是“猜系统代理”。
+- [ ] 系统代理关闭后：`scutil --proxy` 无有效 HTTP/HTTPS 代理；`networksetup` 的历史服务值单独记录（可能仍是 `Enabled: Yes + __INACTIVE__`），不把“历史配置残留”和“当前流量仍走代理”混为一谈；退出菜单行为与文案一致。
+- [ ] `NETunnelNetworkSettings.proxySettings` 的真实效果已用 Safari/Chrome/Mail/原始 TCP Socket + `scutil --proxy`/`networksetup` 四条证据验证；API 返回成功不等于系统代理生效。
+- [ ] 本文档的测试矩阵全部有记录（命令输出/日志片段）。
+
+---
+
+## 9. 外部点评采纳记录（2026-11-17）
+
+结论：这份点评**大部分正确，且抓住了几处“照着改会引入新故障”的问题**；它不是措辞层面的挑刺，尤其是 DNS 失败策略、fake-IP 生命周期、系统代理状态面、代理例外 vs TUN 排除四组。下面区分“采纳”“修正”“保留意见”。
+
+### 9.1 已采纳并改到正文
+
+- [x] **P0-5**：不再把“连续 5 次失败 → 关闭 DNS 接管 → 回落物理 DNS”作为默认修复。改为上游健康/冷却/半开恢复，DNS 接管意图只由用户配置决定；`interceptDNS` 无 proxy 时回 SERVFAIL，禁止静默丢包。
+- [x] **P0-6**：承认三个状态面——主 App 保存的 `NETunnelProviderProtocol.proxySettings`、provider 运行中的 `NETunnelNetworkSettings.proxySettings`、macOS 每服务 `Proxies`。改为 provider 通过 `setTunnelNetworkSettings` 应用/撤销，不再把 `saveToPreferences` 成功等同为运行中清除。
+- [x] **P0-6 API 修正**：删除 `NEProxySettings.socksEnabled`。macOS SDK 的 `NEProxySettings.h` 只有 HTTP/HTTPS/PAC/`excludeSimpleHostnames`/`exceptionList`/`matchDomains`，**没有 SOCKS 属性**。
+- [x] **P1-8 API 修正**：`exceptionList` 按 Apple 头文件是**域名后缀数组**，不是 CIDR 表。把 `10/8`、`100.64/10` 等 CIDR 放进去不能假定生效。正文已拆成 `proxyBypassHosts` / `tunExcludedRoutes` / `directRules` / `fakeIPFilter` 四个概念。
+- [x] **P0-3**：CONNECT 必须携带端口，没有默认 443；`example.com`、`example.com:`、`:443`、`::1:443` 一律拒绝。监听地址必须与 `NEProxySettings` 地址一致，且“监听 ready → 下发代理配置”有依赖顺序。
+- [x] **P1-1**：fake-IP 拆成“域名 ↔ 假 IP”和“flow/NAT”两张表；活跃连接不可被容量/LRU 淘汰；池满时拒绝新分配，不破坏旧连接；fake-IP 持久化从 P2 上移到 P1；删除“RST 必然让应用重新解析”的强假设。
+- [x] **P0-0**：从“已证实根因”降级为“待验证因素”；`lsregister -dump | grep -c` 不再作为副本数验收；LS 重建只作特殊排障，不作日常部署步骤。
+- [x] **P0-4**：保留 SIGPIPE 代码风险修复，但删除“无 crash report ⇒ SIGPIPE”的推断；要求另行记录退出原因。
+- [x] **P1-9**：重复代理名改为显式拒绝或稳定内部 ID + 显示名分离，不允许逐项赋值后静默覆盖；MMDB 损坏要显示为可见的功能降级。
+- [x] **优先级**：网络设置串行入口从 P2 上移到 P0-1；本地代理限额/超时放进 P0-3；fake-IP 持久化 P1；DNS 上游状态纳入 P0-5；SOCKS5/三态 takeover 仍留 P2。
+- [x] **测试矩阵**：补入口等价性、DNS 单点/全部失败、TCP DNS/AAAA/HTTPS-SVCB、热更新失败、fake-IP 重启、网络变化、分片/QUIC、资源耗尽。
+
+### 9.2 采纳但加了边界
+
+- **“Surge iOS 同时用代理入口和 TUN”**：方向正确，但不等于本 App 必须立刻同时做；这是架构演进，不是 P0 修复。当前 P0 是先把单入口的安全/状态机做对。
+- **“HTTP/TUN 共用一套规则”**：语义上应统一，但实现上必须保留出口能力适配；不能为了统一而强迫所有流量走同一 TCP 栈。WireGuard 原包转发继续保留。
+- **“P0-4 无 crash report”**：点评正确，我们已改；但 SIGPIPE 修复仍值得做，因为代码路径确实会把 EPIPE 变成进程终止。
+- **“P0-0 多副本”**：点评正确，证据不足；不过 `deploy.sh` 注释记录的 `pkd` 日志仍是值得复现的线索，不应直接删掉。
+
+### 9.3 仍需源码/现场验证，不能当结论
+
+- [ ] `loadAllFromPreferences` 是否会顶掉运行中的会话——本次日志更像 Xcode/pkd 安装替换，不支持该说法。
+- [ ] `NEProxySettings.exceptionList` 对 IP 字面量/CIDR 的实际行为——头文件只承诺域名后缀，必须实测；正文已按“域名 only”设计。
+- [ ] `NETunnelNetworkSettings.proxySettings` 热更新在 macOS 上的实际落点——API 存在，但需要真机验证系统服务状态与运行中流量是否一致。
+- [ ] SIGPIPE 是否已经实际发生过——当前 `sdpne.log` 没有 `收到信号 13`；修复是防御性代码，根因仍需退出原因证据。
+- [ ] `CONNECT` 解析崩溃能否被 LAN 触发——取决于监听绑定；改成 loopback 后至少本机可触发，仍需加超时/限额。
+- [ ] DNS 半开恢复的具体阈值、冷却时间、网络代际定义——需要真实网络切换数据，不能拍脑袋。
+
+### 9.4 一句话总结
+
+这份点评**值得采纳**，尤其 P0-5、P0-6、P1-1、P1-8 必须改方案再写代码；它纠正了两个 API 事实（NEProxySettings 无 SOCKS、exceptionList 非 CIDR）和一个状态面错误（保存配置 ≠ 运行中设置）。保留意见只在于：P0-0/P0-4 的现场归因不能写满，Surge 架构对比不能直接变成 P0 工作量。正文已按此修订。
+
+---
+
+## 10. 第三轮点评：内部矛盾与能力补强（2026-11-17）
+
+### 10.1 已修正的内部矛盾
+
+| 点评项 | 采纳情况 | 修正位置 |
+|---|---|---|
+| P0-3 只绑 `127.0.0.1` 与残留 `::1` 冲突 | **正确，已改**：P0-3 阶段要求双栈监听或先绑 `::1`，且监听地址必须与代理配置一致 | P0-3 |
+| 0.2 与 P0-0 对 LaunchServices 的说法矛盾 | **正确，已改**：0.2 改用 `mdfind`/CDHash；`deploy.sh` 拆普通安装/LS 修复；附录改为“线索” | 0.2、P0-0、附录 7 |
+| 15:03/15:05 与 `Z` 日志时区混用 | **正确，已改**：0.1 标注 CST/UTC 换算；并确认两者都是 CST，2 分钟结论仍成立 | 0.1 |
+| P0-5 “默认关闭”与“DNS 是域名规则前提”矛盾 | **正确，已改**：本次故障修复不顺手改默认值；新安装默认值单独讨论 | P0-5 |
+| P0-2 把 `saveToPreferences` 会重建会话当既成事实 | **正确，已改**：标为待实测，并加 A/B 验收 | P0-2 |
+| P0-1 只比较网络设置指纹，可能漏引擎/规则变化 | **正确，已改**：要求 `network/engineSet/ruleTable/configGeneration` 分层 | P0-1 |
+| 回滚点承诺与正文不一致 | **正确，已改**：开头改为“关键项附回滚”，P0-3/4/5/6 补回滚 | 开头、P0-3/4/5/6 |
+| 缺少 REALITY RST/DNS 失败的构造步骤 | **正确，已改**：新增 4.0 测试环境构造 | §4.0 |
+
+### 10.2 采纳为 P1/P2 的能力补强
+
+- [ ] **P1-13 → 合并到 §11.2 P1-23**：IPv6 与泄漏验证（避免重复任务）。
+- [ ] **P1-14 fake-IP 默认过滤表**：`fakeIPFilter` 补默认项：局域网/私有域、NTP、STUN、Captive Portal 探测、`*.local`；这些域名返回真实 IP，不分配 fake-IP。
+- [ ] **P1-15 可观测指标**：暴露当前连接数、fake-IP 池占用、NAT 表占用、DNS 上游状态/冷却、最近一次网络设置 generation；P1-1 的容量问题没有指标就无法验收。
+- [ ] **P1-16 → 合并到 §11.2 P1-24**：日志脱敏与配置安全（避免重复任务）。
+- [ ] **P1-17 → 合并到 §11.2 P1-21**：热更新连接语义与优雅关闭（避免重复任务）。
+- [ ] **P1-18 控制接口暴露面**：如果以后加本地控制/诊断 HTTP，必须与代理口分开鉴权；当前至少确认 11096 之外没有未鉴权的本地端口。
+- [ ] **P2 DNS 分流/加密 DNS**：按域名选上游、DoH/DoT、DNS 泄漏验收；属能力扩展，不抢 P0 预算。
+- [ ] ~~**P2 SNI/HTTP Host 嗅探**~~：已提升为 §11.2 **P1-19**。
+- [ ] **P2 策略组健康检查/负载均衡**：url-test/fallback/load-balance 的周期探测和“全部节点失败”行为，应与 P0-5 的故障隔离统一考虑。
+
+### 10.3 保留意见
+
+- **时区**：点评指出的标注问题正确；但“安装包不含修复”的结论仍然成立，因为 `4c12adb` 的提交时区是 `+0800`，App mtime 也是 CST。
+- **P0-0**：多副本是待验证因素，不是已证实根因；`deploy.sh` 的 `pkd` 日志是线索，不是判决。
+- **P0-2/P0-4**：`saveToPreferences` 是否重建、SIGPIPE 是否实际发生，都需要实测/退出证据；不要把代码风险写成现场根因。
+- **SOCKS5、三态 takeover、DNS 分流/DoH**：价值明确，但仍属 P2 能力扩展；当前先把状态机、崩溃、DNS 黑洞、fake-IP 生命周期做对。
+
+---
+
+## 11. 第四轮点评：架构对照与补充审计（2026-11-17）
+
+总体判断：这份点评**质量高，8.5/10 的评价是合理的**。它抓到的 5 个清单问题里，P1-8、P0-6、P0-2、P0-5 是实质问题；P0-1 的具体场景需要按当前代码顺序修正表述，但分层事务的方向正确。Surge/mihomo 对照也大多成立，但要区分“设计参照”和“当前 P0 工作量”。
+
+### 11.1 对“5 个重点修正”的逐条判断
+
+| 点评 | 判断 | 处理 |
+|---|---|---|
+| P1-8 `skipProxy`/`directRoutes` 映射矛盾 | **正确，但需要先定义产品语义**：当前 App 的 README 把 `skipProxy`/`directRoutes` 定义为“永远不进隧道”，所以进 `excludedRoutes` 符合现状；Surge 的 `skip-proxy` 是“绕过代理入口但仍可进 VIF”，两者不是同一语义 | 已在 P1-8 增加“先定义语义”与“不得混用 `directRoutes`/`DIRECT`”条目；没有直接把现有映射改掉 |
+| P0-1 指纹早返回可能漏引擎/规则 | **方向正确；具体场景当前不成立**：现有 `applyConfiguration` 先 `swapEngines`/启动新引擎/`setRuleEngine`，最后才在网络设置回调里看指纹。因此“换 REALITY 节点但网络指纹不变 → 新节点不启动”在当前顺序下不会发生；但这是隐式顺序，必须改成显式分层事务 | 已在 P0-1 增加“现有顺序”说明 + `network/engineSet/ruleTable/configGeneration` 分层；禁止把网络指纹判断前移 |
+| P0-6 `NETunnelNetworkSettings.proxySettings` 能否替代 macOS 系统代理 | **正确，必须真机验证**：API 存在不等于系统代理生效，也不等于所有 App 使用 | §8 已拆成“活动代理 / 历史服务值”；P0-6 要求 Safari/Chrome/Mail/原始 socket 四条证据 |
+| P0-2 关闭 OnDemand 不应清空 rules | **正确**：手动断开只应暂停自动连接，不应删除用户规则 | 已改为只 `isOnDemandEnabled=false`，保留 `onDemandRules`；重新连接时恢复 |
+| P0-5 2 秒 SERVFAIL 需要细化 | **正确**：deadline、单次超时、重试、冷却要分开；DNS 协议面不止 UDP A | 已增加 deadline 可配置、UDP/TCP/TC fallback/EDNS/AAAA/HTTPS/SVCB 的验收要求 |
+
+### 11.2 新增为正式 P1 的审计项
+
+- [ ] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：先补 TLS SNI + HTTP Host 两条 TCP 路径；QUIC Initial 放后续。用于“直接 IP、DNS 绕过、fake-IP 映射失效、应用自带 DNS”场景。嗅探失败必须保留原始目标，不能阻断转发；不得做 HTTPS MITM。
+- [ ] **P1-20 规则集/代理订阅生命周期**：下载与内核运行解耦；失败不覆盖 last-known-good；解析成功原子替换；记录版本/更新时间/内容哈希；节点删除时检查策略组和规则引用；规则集更新不重启 TUN。
+- [ ] **P1-21 连接生命周期与优雅关闭**：热更新/节点删除/策略组切换时，明确“新连接用新节点、旧连接继续用旧节点、旧节点排空后释放”；禁止因为 `applyConfiguration` 立即 `stop()` 掉仍在承载连接的引擎。
+- [ ] **P1-22 代理出口回环保护**：代理服务器 IP/域名的动态排除；DNS 解析结果变化时同步更新；Wi-Fi 切换后重新检测物理出口；多网卡时明确出口；DNS 上游和代理服务器连接都不能被自己的 TUN 重新接管。
+- [ ] **P1-23 IPv6 完整性**：IPv4/IPv6 双栈接管、AAAA、IPv6 fake-IP（如支持）、IPv6 默认/排除路由、NAT64/DNS64、IPv6-only 网络、IPv6 DNS 泄漏、IPv6 ICMP；不能只在测试矩阵里一笔带过。
+- [ ] **P1-24 配置与订阅安全**：`ne-config.json` 含 privateKey/token；检查日志/错误分支/第三方拨号器是否落明文；敏感字段与普通配置分离；YAML/规则集输入的大小/深度/正则复杂度限制；订阅内容不可信，避免注入和资源耗尽。
+
+### 11.3 继续放 P2 的能力
+
+- [ ] SOCKS5 TCP / UDP ASSOCIATE；
+- [ ] 多级代理/relay；
+- [ ] DNS 按域名分流、DoH/DoT/DoQ；
+- [ ] 策略组 select/url-test/fallback/load-balance/relay/persistent 的完整实现；
+- [ ] 更完整的 Rule Provider / Proxy Provider 管理；
+- [ ] 连接诊断 API / Dashboard。
+
+这些是功能完整性问题，不应挤占“NE 不崩溃、不断流、DNS 不黑洞、连接不丢”的 P0/P1 预算。
+
+### 11.4 入口等价性测试矩阵（建议独立执行）
+
+| 维度 | TUN | HTTP CONNECT | HTTP absolute-form |
+|---|---|---|---|
+| DOMAIN | 必测 | 必测 | 必测 |
+| DOMAIN-SUFFIX | 必测 | 必测 | 必测 |
+| IP-CIDR | 必测 | 必测 | 必测 |
+| GEOIP | 必测 | 必测 | 必测 |
+| PROTOCOL | 必测 | 必测 | 必测 |
+| DIRECT | 必测 | 必测 | 必测 |
+| REJECT | 必测 | 必测 | 必测 |
+| 策略组 | 必测 | 必测 | 必测 |
+| DNS Fake-IP | 必测 | 必测 | 必测 |
+| IPv6 | 必测 | 必测 | 必测 |
+
+补充断言：
+
+- [ ] 相同域名、不同入口得到相同策略；
+- [ ] 相同 IP、不同入口得到相同策略；
+- [ ] Fake-IP 与真实 IP 得到一致的域名识别；
+- [ ] 热更新过程中两个入口同时切换 generation；
+- [ ] 同一连接不能因不同入口被重复创建 NAT 状态。
+
+**边界**：入口等价指“规则语义、策略选择、目标识别一致”，不是要求 TCP/UDP/WireGuard 所有出站都采用同一底层转发实现。
+
+### 11.5 对 8.5/10 评价的回应
+
+- **根因分析/NE 生命周期/DNS/fake-IP**：接受“很好”的评价，但前提是 P0-5/P0-6/P1-1 按修订后的方案实现，而不是按第一版方案。
+- **路由概念划分**：点评指出 P1-8 的重要矛盾正确；已改为“先定义产品语义”，没有直接把 `skipProxy` 从 `excludedRoutes` 拆除。
+- **测试矩阵**：入口等价性独立成矩阵；DNS 协议面、热更新失败、网络变化、资源压力已补。
+- **功能对齐**：Sniffer/IPv6/回环保护/连接生命周期/订阅原子性提升为 P1；SOCKS5/策略组/DNS 分流/加密 DNS 留 P2。
+- **长期目标**：保留原生 macOS NE 架构，双入口、统一规则语义、独立 DNS 子系统、可靠连接管理、可扩展策略组；不复制 Surge/mihomo 的底层实现。
