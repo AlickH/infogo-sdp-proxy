@@ -86,7 +86,7 @@ lsof -nP -iTCP:11096
 | P0-7 | **已完成** | 首次创建 Invalid 已修并实测 |
 | P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
 | P1-2 | **已完成代码** | 采样 + Diag 完全异步（调用线程只 os_log + queue.async）；大流量压测未做 |
-| P1-3 | **主体完成** | 上游探测移出 pump、上游列表加锁；实测首次查询 22ms、60s 后 61ms；TCP DNS/EDNS 未做 |
+| P1-3 | **已完成主体** | 上游异步+加锁、ID/QR 校验、TC=1 TCP 回退已实现；EDNS/SVCB/并发压测未做 |
 | P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
 | P1-5 | **已完成** | WG endpoint 热更新实测：两次 `WG 配置变化，重建 WireGuard`，之后握手恢复正常 |
 | P1-6 | **代码完成，待混合流量实测** | 按引擎+五元组记录 kernel source；`setKernelSource` 已统一加锁 |
@@ -331,7 +331,7 @@ lsof -nP -iTCP:11096
 - [ ] **改法**：
   - [x] `activeUpstreams` 改为后台异步刷新，`handle` 只读缓存快照；缓存未就绪时直接并发查询所有上游，不串行探测。
   - [x] `upstreams`、`usableUpstreams`、`upstreamsCheckedAt` 用锁或不可变快照保护。
-  - [ ] `ask` 校验 DNS transaction ID + QR 位；处理 `recv` 截断（`MSG_TRUNC` 或更大缓冲）。
+  - [x] `ask` 校验 DNS transaction ID + QR 位；TC=1 时用 TCP DNS 长度前缀重试。
 - [ ] **验收**：
   - [x] 上游缓存过期后的第一条查询不超过 2 秒；`pump` 不出现 1–3 秒停顿。
   - [ ] 并发压力测试无数据竞争/崩溃。

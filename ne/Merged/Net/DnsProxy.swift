@@ -506,8 +506,77 @@ final class DnsProxy {
 
         var resp = [UInt8](repeating: 0, count: 4096)
         let n = recv(fd, &resp, resp.count, 0)
-        guard n > 12 else { return nil }
-        return Data(resp[0..<n])
+        guard n >= 12 else { return nil }
+        let data = Data(resp[0..<n])
+        guard validResponse(data, query: query) else { return nil }
+        // TC=1：UDP 应答被截断，按 RFC 1035 用 TCP 重试。
+        if data[2] & 0x02 != 0 {
+            return askTCP(server: server, query: query, timeout: timeout)
+        }
+        return data
+    }
+
+    /// 校验 transaction ID 与 QR 位；不匹配的迟到/串包直接丢弃。
+    private static func validResponse(_ data: Data, query: Data) -> Bool {
+        guard data.count >= 12, query.count >= 2 else { return false }
+        guard data[0] == query[0], data[1] == query[1] else { return false }
+        return data[2] & 0x80 != 0
+    }
+
+    /// TCP DNS：2 字节长度前缀 + 报文。用于 TC=1 截断回退。
+    private static func askTCP(server: String, query: Data, timeout: Int) -> Data? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        PhysicalPath.bind(fd)
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one,
+                   socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: timeout, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(53).bigEndian
+        guard inet_pton(AF_INET, server, &addr.sin_addr) == 1 else { return nil }
+        let rc = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { return nil }
+
+        var length = UInt16(query.count).bigEndian
+        var framed = Data(bytes: &length, count: 2)
+        framed.append(query)
+        let sent = framed.withUnsafeBytes { buf -> Int in
+            var off = 0
+            while off < buf.count {
+                let n = send(fd, buf.baseAddress!.advanced(by: off),
+                             buf.count - off, 0)
+                if n <= 0 { return off }
+                off += n
+            }
+            return off
+        }
+        guard sent == framed.count else { return nil }
+
+        func readN(_ n: Int) -> Data? {
+            var out = Data()
+            var buf = [UInt8](repeating: 0, count: n)
+            while out.count < n {
+                let r = recv(fd, &buf, n - out.count, 0)
+                guard r > 0 else { return nil }
+                out.append(contentsOf: buf[0..<r])
+            }
+            return out
+        }
+        guard let lenData = readN(2) else { return nil }
+        let respLen = Int(lenData[0]) << 8 | Int(lenData[1])
+        guard respLen >= 12, respLen <= 65535, let resp = readN(respLen) else { return nil }
+        guard validResponse(resp, query: query) else { return nil }
+        return resp
     }
 }
 
