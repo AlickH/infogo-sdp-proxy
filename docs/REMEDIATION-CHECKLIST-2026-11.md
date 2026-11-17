@@ -1342,3 +1342,14 @@ dns.healthy:   ["https://dns.alidns.com/dns-query","223.5.5.5"]
 实现：`NWConnection` + `requiredInterface` 绑定物理网卡，TLS 后手写 HTTP/1.1 POST `application/dns-message`，解析 Content-Length 响应；不用 URLSession，避免 NE 内被自己的 TUN 接管。
 
 限制：HTTP/1.1 DoH；HTTP/2/HTTP/3 DoH、DoQ 未实现。测试后已清空 DNS 上游设置。
+
+### 30. P1-19 直连 IP 嗅探限制（2026-11-17）
+
+把 `104.20.23.154/32` 临时加入 WG allowedIPs，让该直连 IP 进入 TUN，并加 `DOMAIN,example.com,REJECT`，测试：
+
+- 路由确认走 utun8
+- 但 TLS/HTTP 仍然超时，没有命中 REJECT
+
+原因：TUN 只在有引擎路由时接管该 IP；公网直连 IP 默认走 en0，不经过 TUN。即使强行加路由，TCP SYN 到达时还没有 payload，规则只能按 IP 分流；等 ClientHello/Host 到达时连接已经按旧路由发出/失败。
+
+P1-19 的代码（SNI/Host 解析）本身存在，但要让「直连 IP + 域名规则」真正生效，需要 **延迟 SYN / 先建流再嗅探** 的连接生命周期改造；当前实现不足以勾选 P1-19。
