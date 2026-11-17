@@ -610,7 +610,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             if g.type.lowercased() == "load-balance" {
                 var candidates: [String] = []
                 for member in g.proxies where !Profile.isInfoNode(member) {
-                    if byName.keys.contains(member.lowercased()) {
+                    if let e = byName[member.lowercased()] {
+                        if e.health() == false { continue }
                         if LatencyStore.shared.isFailing(member) { continue }
                         candidates.append(member)
                     } else if streamNames.contains(member),

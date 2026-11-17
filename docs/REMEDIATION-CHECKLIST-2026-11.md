@@ -1122,3 +1122,11 @@ persistent「PTest」→「AWS」
 ```
 
 测试组已恢复。relay 仍未实现。
+
+---
+
+## 21. P2 混合策略组成员健康检查（部分）
+
+load-balance 候选现在会检查隧道引擎的 `health() == false` 并跳过。
+
+实测 `LBTest=[AWS, sdp]` 仍是 AWS/sdp 交替、sdp 502，说明 `SDPEngine.health()` 当前仍返回可用；要正确处理“隧道引擎在本地代理路径不可用”需要路径相关的健康状态，而不是全局 `health()`。
