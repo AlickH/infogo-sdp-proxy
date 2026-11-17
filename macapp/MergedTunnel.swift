@@ -34,6 +34,7 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
     private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
     private static let dnsCooldownKey = "sdp.merged.dnsCooldown"
+    private static let dnsFallbackPhysicalKey = "sdp.merged.dnsFallbackPhysical"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -45,6 +46,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsUpstreams: [String]
     private var _dnsDeadline: Double
     private var _dnsCooldown: Double
+    private var _dnsFallbackPhysical: Bool
 
     private init() {
         let d = UserDefaults.standard
@@ -57,6 +59,7 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsUpstreams = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
         _dnsDeadline = d.object(forKey: Self.dnsDeadlineKey) as? Double ?? 2
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
+        _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
     }
 
     private func persistLocked() {
@@ -70,6 +73,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsUpstreams, forKey: Self.dnsUpstreamsKey)
         d.set(_dnsDeadline, forKey: Self.dnsDeadlineKey)
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
+        d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -102,6 +106,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["dnsUpstreams"] = _dnsUpstreams
         out["dnsDeadline"] = _dnsDeadline
         out["dnsCooldown"] = _dnsCooldown
+        out["dnsFallbackPhysical"] = _dnsFallbackPhysical
         return out
     }
 
@@ -284,6 +289,17 @@ final class MergedTunnel: @unchecked Sendable {
     var dnsCooldown: Double {
         lock.lock(); defer { lock.unlock() }
         return _dnsCooldown
+    }
+
+    var dnsFallbackPhysical: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsFallbackPhysical
+    }
+
+    func setDNSFallbackPhysical(_ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        _dnsFallbackPhysical = enabled
+        persistLocked()
     }
 
     func setDNSTiming(deadline: Double, cooldown: Double) {

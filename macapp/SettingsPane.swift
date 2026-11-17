@@ -13,6 +13,7 @@ struct SettingsPane: View {
     @State private var dnsText = MergedTunnel.shared.dnsUpstreams.joined(separator: ",")
     @State private var dnsDeadline = String(MergedTunnel.shared.dnsDeadline)
     @State private var dnsCooldown = String(MergedTunnel.shared.dnsCooldown)
+    @State private var dnsFallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
 
     var body: some View {
         Form {
@@ -50,6 +51,7 @@ struct SettingsPane: View {
                     TextField("查询 deadline（秒）", text: $dnsDeadline)
                     TextField("上游冷却（秒）", text: $dnsCooldown)
                 }
+                Toggle("加密上游全部失败时回落物理 DNS", isOn: $dnsFallbackPhysical)
                 Button("应用 DNS 设置") { applyDNS() }
             } header: {
                 Text("DNS")
@@ -186,5 +188,6 @@ struct SettingsPane: View {
         let deadline = Double(dnsDeadline) ?? 2
         let cooldown = Double(dnsCooldown) ?? 30
         MergedTunnel.shared.setDNSTiming(deadline: deadline, cooldown: cooldown)
+        MergedTunnel.shared.setDNSFallbackPhysical(dnsFallbackPhysical)
     }
 }

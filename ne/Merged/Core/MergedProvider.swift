@@ -309,6 +309,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             let deadline = (cfg["dnsDeadline"] as? NSNumber)?.doubleValue
             let cooldown = (cfg["dnsCooldown"] as? NSNumber)?.doubleValue
             d.setDNSTiming(deadline: deadline, cooldown: cooldown)
+            d.setDNSFallbackPhysical((cfg["dnsFallbackPhysical"] as? Bool) == true)
             d.start(configs: configs) { startError in
                 if let startError = startError {
                     Diag.log("merged", "引擎启动失败: \(startError.localizedDescription)")

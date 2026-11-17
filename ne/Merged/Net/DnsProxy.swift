@@ -248,6 +248,10 @@ final class DnsProxy {
     private var queryDeadline: TimeInterval = 2
     /// 单上游失败后的冷却时长（秒）。
     private var upstreamCooldownSeconds: TimeInterval = 30
+    /// 是否允许在没有任何可用上游时回落物理 DNS。默认关闭：
+    /// 回落会改变 DNS 隐私边界，必须由用户显式开启。
+    private var fallbackPhysical = false
+    private var physicalUpstreams: [String] = []
     /// 单上游冷却：失败后 30 秒内不再使用；到期后半开重试。
     /// 不再用“连续 N 次失败关闭整个 DNS 接管”的全局策略。
     private var upstreamCooldown: [String: (failures: Int, until: Date)] = [:]
@@ -482,6 +486,12 @@ final class DnsProxy {
     ///
     /// 这一版不阻塞任何队列：每个上游一个 global 任务，谁先回来用谁，
     /// 用过的令牌保证只回调一次。
+    func setFallbackPhysical(_ enabled: Bool, servers: [String]) {
+        fallbackPhysical = enabled
+        physicalUpstreams = servers.filter { !$0.hasPrefix("198.18.") }
+        Diag.log("dns", "物理 DNS 回落 \(enabled ? "开启" : "关闭")（\(physicalUpstreams.count) 个服务器）")
+    }
+
     func setTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
         if let deadline, deadline > 0.2 { queryDeadline = deadline }
         if let cooldown, cooldown > 1 { upstreamCooldownSeconds = cooldown }
@@ -526,6 +536,10 @@ final class DnsProxy {
                 targets = [probe]
                 Diag.log("dns", "全部上游冷却中，半开探测 \(probe)（域名 \(domain)）")
             }
+        }
+        if targets.isEmpty, fallbackPhysical, !physicalUpstreams.isEmpty {
+            targets = physicalUpstreams
+            Diag.log("dns", "无可用加密上游，回落物理 DNS（域名 \(domain)）")
         }
         guard !targets.isEmpty else { completion(nil); return }
 

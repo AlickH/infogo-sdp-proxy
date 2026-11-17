@@ -2137,3 +2137,19 @@ network settings 实际是否带代理；与 App 保存的期望值分开。
 `MergedProvider` 启动时下发给 `DnsProxy.setTiming`。
 
 已编译，安装后验证。
+
+### 56. 物理 DNS 回落开关（2026-11-18）
+
+新增默认关闭的配置：
+
+```text
+dnsFallbackPhysical = false
+```
+
+- 开启时，只有**所有加密上游都不可用/冷却**才使用 `SystemDNS.snapshot()` 的物理 DNS
+- 默认关闭，不在故障路径自动改变 DNS 隐私边界
+- 设置页 DNS 区有开关
+- `DnsProxy.setFallbackPhysical` + `PacketDispatcher.setDNSFallbackPhysical`
+- 日志：`无可用加密上游，回落物理 DNS（域名 ...）`
+
+已编译，安装后验证。

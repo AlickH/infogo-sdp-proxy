@@ -523,6 +523,11 @@ final class PacketDispatcher {
         proxy?.resetUpstreamHealth()
     }
 
+    func setDNSFallbackPhysical(_ enabled: Bool) {
+        lock.lock(); let proxy = dnsProxy; lock.unlock()
+        proxy?.setFallbackPhysical(enabled, servers: SystemDNS.snapshot())
+    }
+
     func setDNSTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
         lock.lock(); let proxy = dnsProxy; lock.unlock()
         proxy?.setTiming(deadline: deadline, cooldown: cooldown)
