@@ -378,6 +378,7 @@ struct DiagnosticsPane: View {
                 LabeledContent("资源规则", value: "\(state["resourceCount"] ?? "-")")
                 LabeledContent("资源路由", value: "\(state["resourceRoutes"] ?? "-")")
                 LabeledContent("网络设置 generation", value: "\(state["networkGeneration"] ?? "-")")
+                LabeledContent("代理接管生效", value: state["proxyTakeoverApplied"] as? Bool == true ? "是" : "否")
             }
             Section("数据面") {
                 LabeledContent("fake-IP 池", value: "\(metrics["fakeIPCount"] ?? "-")")

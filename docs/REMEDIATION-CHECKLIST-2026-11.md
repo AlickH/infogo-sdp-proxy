@@ -2059,3 +2059,18 @@ P0-5 之前只有“连续 5 次失败只记日志，不关闭接管”，但没
 - **退出界面（VPN 保持运行）**：直接 `terminate`，快捷键 ⌘Q
 
 已编译；安装后验证。
+
+### 52. 代理接管生效状态（2026-11-18）
+
+`state.json` 新增：
+
+```json
+"proxyTakeoverApplied": true/false
+```
+
+该值只在 `setTunnelNetworkSettings` **成功回调后**更新，表示运行中的 tunnel
+network settings 实际是否带代理；与 App 保存的期望值分开。
+
+诊断页「运行状态」新增「代理接管生效 是/否」。
+
+已编译；安装后验证。

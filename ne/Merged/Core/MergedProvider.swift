@@ -30,6 +30,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var engineStatus: [String: [String: Any]] = [:]
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
     private var appliedFingerprint: String?
+    /// 运行中 tunnel network settings 实际生效的代理接管状态。
+    /// 与 App 保存的期望值分开，避免把「已保存」当成「已生效」。
+    private var runtimeProxyApplied = false
     /// 成功下发网络设置的次数，供 state.json 判断 generation。
     private var networkGeneration = 0
     /// 诊断定时器计数，用于控制探测频率
@@ -299,6 +302,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
+            self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
             self.networkGeneration += 1
             // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
             d.startDNS()
@@ -516,7 +520,8 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.appliedFingerprint = fingerprint
-            self.networkGeneration += 1
+                self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
+                self.networkGeneration += 1
                 self.dispatcher?.startDNS()
                 Diag.log("merged", "热更新完成 引擎=\(next.map(\.name).joined(separator: ","))")
                 completion("ok:\(next.map(\.name).joined(separator: ","))")
@@ -1023,6 +1028,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
+            self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
             self.networkGeneration += 1
             Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
         }
@@ -1089,6 +1095,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             "dns": dispatcher?.dnsMetrics() ?? [:],
             "stream": streamEngine?.metrics() ?? [:],
             "networkGeneration": networkGeneration,
+            "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
         ]
         SharedStore.writeState(payload)
