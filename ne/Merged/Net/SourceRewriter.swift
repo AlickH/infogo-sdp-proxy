@@ -68,10 +68,47 @@ enum SourceRewriter {
            p[ipFrom + 2] == target[2], p[ipFrom + 3] == target[3] {
             return nil
         }
+        let oldAddr = Array(p[ipFrom..<ipTo])
         p[ipFrom] = target[0]; p[ipFrom + 1] = target[1]
         p[ipFrom + 2] = target[2]; p[ipFrom + 3] = target[3]
 
+        // 首片带 MF 时传输层校验和覆盖整条数据报，不能按片段长度重算；
+        // 用 RFC 1624 的增量更新只改地址带来的差值。非首片没有传输层字段。
+        let fragField = Int(p[6]) << 8 | Int(p[7])
+        let moreFragments = (fragField & 0x2000) != 0
+        let fragmentOffset = fragField & 0x1FFF
+        if ipFrom == 12, moreFragments, fragmentOffset == 0 {
+            adjustFirstFragmentChecksum(&p, ihl: ihl, proto: p[9],
+                                        oldAddr: oldAddr, newAddr: target)
+        }
+
         return fixChecksums(Data(p))
+    }
+
+    /// 首片分片的 TCP/UDP 校验和增量更新（IPv4）。
+    /// 只处理源地址改写；目的地址改写（回程）不会走分片首片这条路径。
+    private static func adjustFirstFragmentChecksum(_ p: inout [UInt8], ihl: Int,
+                                                     proto: UInt8,
+                                                     oldAddr: [UInt8],
+                                                     newAddr: [UInt8]) {
+        guard proto == 6 || proto == 17, oldAddr.count == 4, newAddr.count == 4 else { return }
+        let field = ihl + (proto == 6 ? 16 : 6)
+        guard field + 1 < p.count else { return }
+        let oldChecksum = UInt16(p[field]) << 8 | UInt16(p[field + 1])
+        // UDP 校验和为 0 表示未启用，不要凭空造一个。
+        if proto == 17, oldChecksum == 0 { return }
+        let old1 = UInt16(oldAddr[0]) << 8 | UInt16(oldAddr[1])
+        let old2 = UInt16(oldAddr[2]) << 8 | UInt16(oldAddr[3])
+        let new1 = UInt16(newAddr[0]) << 8 | UInt16(newAddr[1])
+        let new2 = UInt16(newAddr[2]) << 8 | UInt16(newAddr[3])
+        var sum = UInt32(~oldChecksum & 0xFFFF)
+        sum += UInt32(~old1 & 0xFFFF) + UInt32(~old2 & 0xFFFF)
+        sum += UInt32(new1) + UInt32(new2)
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        var checksum = UInt16(~sum & 0xFFFF)
+        if checksum == 0 { checksum = 0xFFFF }
+        p[field] = UInt8(checksum >> 8)
+        p[field + 1] = UInt8(checksum & 0xFF)
     }
 
     /// 把 IPv6 头里从 `ipOffset` 开始的 16 字节换成 `to`，并重算
@@ -81,13 +118,14 @@ enum SourceRewriter {
         guard p.count >= 40, (p[0] >> 4) == 6 else { return nil }
         guard let target = IPv6Prefix.parseIP(to), target.count == 16 else { return nil }
         guard ipOffset + 16 <= p.count else { return nil }
+        let oldAddr = Array(p[ipOffset..<ipOffset + 16])
         var changed = false
         for i in 0..<16 where p[ipOffset + i] != target[i] {
             changed = true
         }
         guard changed else { return nil }
         for i in 0..<16 { p[ipOffset + i] = target[i] }
-        fixIPv6Checksums(&p)
+        fixIPv6Checksums(&p, oldAddr: oldAddr)
         return Data(p)
     }
 
@@ -120,7 +158,23 @@ enum SourceRewriter {
 
         let proto = p[9]
         let totalLen = min(p.count, Int(p[2]) << 8 | Int(p[3]))
-        if (proto == 6 || proto == 17), totalLen >= ihl + 8 {
+        // 分片包不能按当前片段长度重算传输层校验和：
+        // - 非首片根本没有传输层头；
+        // - 首片带 MF 时，传输层校验和覆盖的是整条数据报，不是这一片。
+        // 只改 IP 头校验和，传输层字段保持原样。
+        let fragField = Int(p[6]) << 8 | Int(p[7])
+        let fragmented = (fragField & 0x2000) != 0 || (fragField & 0x1FFF) != 0
+        if (proto == 6 || proto == 17), !fragmented, totalLen >= ihl + 8 {
+            let transportLen = totalLen - ihl
+            if proto == 6 {
+                // TCP 头至少 20 字节，data offset 必须落在片段内；
+                // 伪首部 + 校验和字段都在这个范围内。
+                guard transportLen >= 20 else { return Data(p) }
+                let tcpHeaderLen = Int(p[ihl + 12] >> 4) * 4
+                guard tcpHeaderLen >= 20, tcpHeaderLen <= transportLen else { return Data(p) }
+            } else {
+                guard transportLen >= 8 else { return Data(p) }
+            }
             let off = proto == 6 ? 16 : 6
             p[ihl + off] = 0; p[ihl + off + 1] = 0
             var pseudo = [UInt8]()
@@ -137,16 +191,38 @@ enum SourceRewriter {
         return Data(p)
     }
 
+    /// 首片 IPv6 分片的传输层校验和增量更新。
+    /// 只处理源地址改写；目的地址改写走回程，同样只用差分。
+    private static func adjustIPv6FirstFragmentChecksum(_ p: inout [UInt8], field: Int,
+                                                        oldAddr: [UInt8],
+                                                        newAddr: [UInt8]) {
+        guard oldAddr.count == 16, newAddr.count == 16 else { return }
+        let oldHC = UInt16(p[field]) << 8 | UInt16(p[field + 1])
+        var sum = UInt32(~oldHC & 0xFFFF)
+        for i in stride(from: 0, to: 16, by: 2) {
+            let old = UInt16(oldAddr[i]) << 8 | UInt16(oldAddr[i + 1])
+            let new = UInt16(newAddr[i]) << 8 | UInt16(newAddr[i + 1])
+            sum += UInt32(~old & 0xFFFF) + UInt32(new)
+        }
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        var checksum = UInt16(~sum & 0xFFFF)
+        if checksum == 0 { checksum = 0xFFFF }
+        p[field] = UInt8(checksum >> 8)
+        p[field + 1] = UInt8(checksum & 0xFF)
+    }
+
     /// 重算 IPv6 的传输层校验和（TCP/UDP/ICMPv6）。
     ///
     /// 需要沿扩展头链找到上层协议头；IPv6 头校验和不存在。分片包只有
     /// 第一片带传输层头，后续分片没有校验和可改（改地址不影响它们）。
-    private static func fixIPv6Checksums(_ p: inout [UInt8]) {
+    private static func fixIPv6Checksums(_ p: inout [UInt8], oldAddr: [UInt8]? = nil) {
         guard p.count >= 40 else { return }
         let payloadLength = Int(p[4]) << 8 | Int(p[5])
         var next = p[6]
         var offset = 40
         var fragmentOffset = 0
+        var moreFragments = false
+        var fragmentHeaderSeen = false
         for _ in 0..<8 {   // 扩展头链最多走 8 层，避免畸形包死循环
             switch next {
             case 0, 43, 60:   // Hop-by-Hop / Routing / Destination Options
@@ -155,8 +231,10 @@ enum SourceRewriter {
                 offset += (Int(p[offset + 1]) + 1) * 8
             case 44:          // Fragment
                 guard offset + 8 <= p.count else { return }
+                fragmentHeaderSeen = true
                 next = p[offset]
                 fragmentOffset = (Int(p[offset + 2]) << 8 | Int(p[offset + 3])) >> 3
+                moreFragments = (p[offset + 3] & 0x01) != 0
                 offset += 8
             case 51:          // Authentication Header
                 guard offset + 2 <= p.count else { return }
@@ -168,7 +246,8 @@ enum SourceRewriter {
                 guard offset < p.count else { return }
                 let upperLength = 40 + payloadLength - offset
                 guard upperLength > 0, offset + upperLength <= p.count else { return }
-                // 分段包的非首片没有传输层头，不用改校验和。
+                // 非首片没有传输层头；首片带 MF 时校验和覆盖整条
+                // 数据报，不能按这一片的长度重算，改为增量更新地址差值。
                 guard fragmentOffset == 0 else { return }
                 let checksumOffset: Int
                 switch next {
@@ -177,8 +256,23 @@ enum SourceRewriter {
                 case 58: checksumOffset = 2      // ICMPv6
                 default: return
                 }
+                if next == 6 {
+                    guard upperLength >= 20 else { return }
+                    let tcpHeaderLen = Int(p[offset + 12] >> 4) * 4
+                    guard tcpHeaderLen >= 20, tcpHeaderLen <= upperLength else { return }
+                } else if next == 17 {
+                    guard upperLength >= 8 else { return }
+                }
                 let field = offset + checksumOffset
                 guard field + 1 < offset + upperLength else { return }
+                if moreFragments, fragmentHeaderSeen {
+                    if let oldAddr {
+                        adjustIPv6FirstFragmentChecksum(&p, field: field,
+                                                        oldAddr: oldAddr,
+                                                        newAddr: Array(p[8..<24]))
+                    }
+                    return
+                }
                 p[field] = 0; p[field + 1] = 0
                 var sum: UInt32 = 0
                 // 伪首部：源/目的地址（16+16）+ 32 位上层长度 + 24 位零 + next
