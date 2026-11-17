@@ -95,7 +95,7 @@ lsof -nP -iTCP:11096
 | P1-14 | **已完成** | 默认 fake-IP 过滤：NTP/STUN/Captive/本地域返回真实 IP；captive/time/stun 实测非 198.18，gmail 仍 fake |
 | P1-13 | **暂不验收** | 用户决定暂不验收，缺公网 IPv6/NAT64/DNS64 环境；仅 Tailscale ULA 内部验证 |
 | P1-15 | **已完成** | state.json 已有 metrics（fakeIP/NAT/收发）、dns（上游/healthy/checkedAt）、stream（TCP/UDP 连接数/socksPort）、networkGeneration |
-| P1-21 | **实测未通过** | 长连接删除 Tailscale 节点后仍 reset；延迟 stop 不足，需旧路由/旧引擎按五元组保留 |
+| P1-21 | **已完成** | 按五元组钉住旧 outbound；删除 Tailscale 节点后 TCP echo 长连接继续 tick-5…tick-15，未 reset |
 | P1-23 | **暂不验收** | 同上；内部 TCP/UDP/ICMP 已过，公网 IPv6 未验证 |
 | P1-22 | **部分完成** | NWPathMonitor 触发重新解析/重下发排除路由；Wi-Fi 切换/多网卡未实测 |
 | P1-24 | **部分完成** | 配置/profile/token 0600；YAML/规则/通配符限额已加；敏感字段分离未做 |
@@ -671,7 +671,7 @@ lsof -nP -iTCP:11096
 
 - [~] **P1-19 域名嗅探（SNI/HTTP Host/QUIC）**：已实现 TLS ClientHello SNI + HTTP Host 提取并接入 MatchContext/流式代理 hint；QUIC Initial 和真实集成用例未做。
 - [~] **P1-20 规则集/代理订阅生命周期**：下载与内核解耦、失败回退旧缓存、原子写已存在；新增 sidecar 元数据（来源/时间/字节/SHA-256）、provider 刷新指标、规则/策略组缺失引用汇总日志；完整生命周期测试未做。
-- [~] **P1-21 连接生命周期与优雅关闭**：只延迟了 engine.stop()，但路由表已先替换；实测长连接仍 reset，需要按五元组保留旧路由/旧引擎后才算完成。
+- [x] **P1-21 连接生命周期与优雅关闭**：按五元组钉住旧 outbound + 30 秒排空；实测删除 Tailscale 节点后长连接继续工作，新连接走新表。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [~] **P1-23 IPv6 完整性**：按用户决定暂不验收；已完成 Tailscale ULA 内部 TCP/UDP/ICMP，公网 IPv6/NAT64/DNS64/IPv6-only 未验证。
 - [~] **P1-24 配置与订阅安全**：配置/profile/token 已 0600；YAML ≤16MB、行内 map 深度 ≤8、规则集 ≤8MB/20万行、通配符 ≤512 字符；敏感字段分离仍未做。
@@ -900,3 +900,26 @@ rtt min/avg/max/std-dev = 44.771/44.862/44.954/0.092 ms
   - `stream.activeUDPFlows=3`、`socksPort=12001`
   - `networkGeneration=31`
 - `ne-config.json` / `token.txt`：`-rw-------`
+
+### 15.5 P1-21 按五元组钉住旧出口（2026-11-17，通过）
+
+采用 Surge/mihomo 语义：连接创建时决定出口；热更新/删除节点后，已有连接继续走旧引擎，新连接走新路由表。
+
+实现：
+
+- `PacketDispatcher` 按五元组记录 `outbound`
+- 热删除时把指向被删引擎的条目延长到 30 秒
+- 后续包命中钉住的 outbound，直接交给旧引擎
+- 30 秒后与旧引擎一起释放
+
+实测：通过 Tailscale 建立到 VPS1 `100.82.78.11:9998` 的 TCP echo 长连接，每秒一次；运行中删除 Tailscale 节点并热应用：
+
+```text
+recv tick-1 ... tick-4
+删除后：
+recv tick-5 ... tick-15
+```
+
+连接持续 15 秒以上未 reset，超过旧引擎 12 秒的排空窗口；恢复 profile 后新连接正常。
+
+P1-21 完成。

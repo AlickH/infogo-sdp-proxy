@@ -24,6 +24,10 @@ final class PacketDispatcher {
     private var table6: RouteTable6?
     private var running = false
 
+    /// Surge/mihomo 语义：已建立连接保持创建时的出口；删除节点只影响新连接。
+    private var pinnedFlows: [RuleHitStore.ConnKey: (outbound: Outbound, expires: Date)] = [:]
+    private let pinnedLock = NSLock()
+
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
 
     /// 用户规则引擎（按顺序首条命中），优先级高于引擎自带路由
@@ -85,6 +89,17 @@ final class PacketDispatcher {
         table = Self.makeTable(newEngines)
         table6 = Self.makeTable6(newEngines)
         lock.unlock()
+        let removedNames = Set(removed.map(\.name))
+        if !removedNames.isEmpty {
+            pinnedLock.lock()
+            let until = Date().addingTimeInterval(30)
+            for (key, flow) in pinnedFlows {
+                if let name = flow.outbound.engine?.name, removedNames.contains(name) {
+                    pinnedFlows[key] = (flow.outbound, until)
+                }
+            }
+            pinnedLock.unlock()
+        }
         return removed
     }
 
@@ -738,6 +753,47 @@ final class PacketDispatcher {
         return (name, ProtocolSniffer.shared.cachedHost(key) ?? nil)
     }
 
+    private func flowKey4(_ packet: Data, dst: UInt32) -> RuleHitStore.ConnKey? {
+        guard let src = IPPrefix.source(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+        return RuleHitStore.ConnKey(src: IPPrefix.string(src), srcPort: srcPort,
+                                    dst: IPPrefix.string(dst), dstPort: dstPort, proto: proto)
+    }
+
+    private func flowKey6(_ packet: Data) -> RuleHitStore.ConnKey? {
+        guard let src = IPv6Prefix.source(of: packet),
+              let dst = IPv6Prefix.destination(of: packet),
+              let dstPort = IPv6Prefix.destinationPort(of: packet),
+              let proto = IPv6Prefix.ipProtocol(of: packet),
+              packet.count >= 44 else { return nil }
+        let srcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
+        return RuleHitStore.ConnKey(src: IPv6Prefix.string(src), srcPort: srcPort,
+                                    dst: IPv6Prefix.string(dst), dstPort: dstPort, proto: proto)
+    }
+
+    private func pinnedOutbound(_ key: RuleHitStore.ConnKey) -> Outbound? {
+        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        guard let flow = pinnedFlows[key] else { return nil }
+        if flow.expires < Date() { pinnedFlows.removeValue(forKey: key); return nil }
+        return flow.outbound
+    }
+
+    private func rememberFlow(_ key: RuleHitStore.ConnKey, _ outbound: Outbound) {
+        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        if pinnedFlows[key] == nil {
+            pinnedFlows[key] = (outbound, Date().addingTimeInterval(300))
+        }
+        if pinnedFlows.count > 20_000 {
+            let now = Date(); pinnedFlows = pinnedFlows.filter { $0.value.expires > now }
+        }
+    }
+
+    private func closeFlow(_ key: RuleHitStore.ConnKey) {
+        pinnedLock.lock(); pinnedFlows.removeValue(forKey: key); pinnedLock.unlock()
+    }
+
     /// 按连接记一次规则命中。
     ///
     /// 五元组 = 源 IP + 源端口 + 目的 IP + 目的端口 + 协议。同一连接的后续
@@ -984,6 +1040,10 @@ final class PacketDispatcher {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
                     let outbound6: Outbound?
+                    let connKey6 = self.flowKey6(packet)
+                    if let connKey6, let pinned = self.pinnedOutbound(connKey6) {
+                        outbound6 = pinned
+                    } else {
                     // IPv6 也走用户规则：IP-CIDR6 / PROTOCOL 这类与地址族
                     // 无关的规则必须能命中，否则它们等于永远不生效。
                     //
@@ -1007,6 +1067,8 @@ final class PacketDispatcher {
                     } else {
                         outbound6 = .direct
                     }
+                    }
+                    if let connKey6, let outbound6 { self.rememberFlow(connKey6, outbound6) }
                     if self.shouldLogPacket(seq) {
                         let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
                         Diag.log("pump", "#\(seq) \(src) -> "
@@ -1060,53 +1122,50 @@ final class PacketDispatcher {
                 // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
                 // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
                 // 把其中一段改成直连）。
+                let connKey = self.flowKey4(packet, dst: dst)
                 let outbound: Outbound?
-                // 目的地址是假 IP 时反查域名。这是域名规则唯一的信息来源：
-                // 包里没有域名，只有 DNS 阶段建立的「域名 ↔ 假 IP」映射。
-                let hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
-                let sniff = self.protocolHint(packet: packet, dst: dst)
-                // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
-                // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
-                let domain = hit?.domain ?? sniff.host
-                let ctx = MatchContext(
-                    destination: dst,
-                    port: IPPrefix.destinationPort(of: packet),
-                    domain: domain,
-                    ipProtocol: IPPrefix.ipProtocol(of: packet),
-                    sniffedProtocol: sniff.proto
-                )
-                // 只有一张表：用户规则 + 引擎自带路由 + FINAL 都在里面，
-                // 按顺序排列、首条命中。规则引擎为空时退回引擎路由表。
-                //
-                // 这样就不存在「两套系统谁先命中」的隐性顺序问题了。
-                //
-                // 命中计数按**连接**记：同一五元组的后续包不再计数。
-                // 计数键必需源端口——同一目标发起新请求会换源端口，
-                // 靠它把「一条连接的后续包」和「新的一次请求」区分开。
-                // 命中的规则原文：要随包下发到引擎，让连接日志能说明
-                // 「为什么走了这个节点」。只在有匹配时才有值。
                 var matchedRuleSource: String?
-
-                let matched = rules?.matchedRule(for: ctx)
-                if let matched, let engine = rules {
-                    outbound = engine.outbound(for: matched)
-                    matchedRuleSource = matched.source
-                } else if let finalSource = rules?.finalRuleSource,
-                          let final = rules?.finalOutbound {
-                    outbound = final
-                    matchedRuleSource = finalSource
-                } else if let engine = table?.match(dst)?.engine {
-                    outbound = .tunnel(engine)
-                } else if let d = defaultOut {
-                    outbound = d
+                var hit: (domain: String, realIPs: [String])?
+                var domain: String?
+                if let connKey, let pinned = self.pinnedOutbound(connKey) {
+                    outbound = pinned
                 } else {
-                    if !self.warnedMissingFinal {
-                        self.warnedMissingFinal = true
-                        Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
-                                + "请在「规则」页设置「其余流量」的出栈策略。")
+                    // 目的地址是假 IP 时反查域名。这是域名规则唯一的信息来源：
+                    // 包里没有域名，只有 DNS 阶段建立的「域名 ↔ 假 IP」映射。
+                    hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
+                    let sniff = self.protocolHint(packet: packet, dst: dst)
+                    // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
+                    // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
+                    domain = hit?.domain ?? sniff.host
+                    let ctx = MatchContext(
+                        destination: dst,
+                        port: IPPrefix.destinationPort(of: packet),
+                        domain: domain,
+                        ipProtocol: IPPrefix.ipProtocol(of: packet),
+                        sniffedProtocol: sniff.proto
+                    )
+                    let matched = rules?.matchedRule(for: ctx)
+                    if let matched, let engine = rules {
+                        outbound = engine.outbound(for: matched)
+                        matchedRuleSource = matched.source
+                    } else if let finalSource = rules?.finalRuleSource,
+                              let final = rules?.finalOutbound {
+                        outbound = final
+                        matchedRuleSource = finalSource
+                    } else if let engine = table?.match(dst)?.engine {
+                        outbound = .tunnel(engine)
+                    } else if let d = defaultOut {
+                        outbound = d
+                    } else {
+                        if !self.warnedMissingFinal {
+                            self.warnedMissingFinal = true
+                            Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
+                                    + "请在「规则」页设置「其余流量」的出栈策略。")
+                        }
+                        outbound = .direct
                     }
-                    outbound = .direct
                 }
+                if let connKey, let outbound { self.rememberFlow(connKey, outbound) }
 
                 if self.shouldLogPacket(seq) {
                     let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
@@ -1210,7 +1269,7 @@ final class PacketDispatcher {
                                            rule: matchedRuleSource)
                         }
                     } else {
-                        engine.deliver(outgoing, domain: hit?.domain, policy: policyName,
+                        engine.deliver(outgoing, domain: domain, policy: policyName,
                                        rule: matchedRuleSource)
                     }
                 }
