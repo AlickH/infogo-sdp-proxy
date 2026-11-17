@@ -382,7 +382,7 @@ lsof -nP -iTCP:11096
   - [ ] LAN 访问改为显式 opt-in + 鉴权；默认只绑 loopback。
 - [ ] **验收**：
   - [x] 开启代理接管后，`http://` 站点可访问，不再 501；POST body 与 headers 同一 TCP 段时也能完整转发（httpbin POST 200，form.hello=sdp）。
-  - [ ] `IP-CIDR,...,REJECT` 规则对本地代理流量同样生效。
+  - [x] `IP-CIDR,203.0.113.0/24,REJECT`：HTTP 本地代理返回 403，SOCKS5 reply code 2；规则日志确认 32855 条。
   - [x] 慢速连接不会永久占用资源；同时修复了“头部 10 秒超时误杀长 relay”的 bug：10MB/37s 下载完成。
 
 ### P1-8 代理例外、TUN 排除、直连规则、fake-IP 过滤器要分开
