@@ -674,13 +674,13 @@ lsof -nP -iTCP:11096
 - [x] **P1-21 连接生命周期与优雅关闭**：按五元组钉住旧 outbound + 30 秒排空；实测删除 Tailscale 节点后长连接继续工作，新连接走新表。
 - [~] **P1-22 代理出口回环保护**：已加 `NWPathMonitor`，网络路径变化时清缓存、重新解析外联目标并重下发 excludedRoutes；Wi-Fi 切换/多网卡真机测试未做。
 - [~] **P1-23 IPv6 完整性**：按用户决定暂不验收；已完成 Tailscale ULA 内部 TCP/UDP/ICMP，公网 IPv6/NAT64/DNS64/IPv6-only 未验证。
-- [~] **P1-24 配置与订阅安全**：配置/profile/token 已 0600；YAML ≤16MB、行内 map 深度 ≤8、规则集 ≤8MB/20万行、通配符 ≤512 字符；敏感字段分离仍未做。
+- [x] **P1-24 配置与订阅安全**：配置/profile/token 0600；YAML/规则集限额；profile.yaml 与 secrets.json 敏感字段分离（0600），NE 加载时合并；自检 79 项通过。
 
 ### 11.3 继续放 P2 的能力
 
 - [x] SOCKS5 TCP / UDP ASSOCIATE：TCP 已有；UDP ASSOCIATE 的 DIRECT 与 Hysteria2 流式代理路径均已通过 DNS 查询验证。
-- [~] 多级代理/relay：gost-relay outbound 已端到端验证；Surge 式 underlying-proxy（HTTP/SOCKS5、节点级/组级）两跳已端到端验证；SS/Trojan/VMess/VLESS 的 connect-over 未做。
-- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 与 HTTP/1.1 DoH 已通过设置入口和健康探测验证；DoQ/HTTP2/HTTP3 DoH、DoT 连接复用未做。
+- [~] 多级代理/relay：gost-relay outbound；Surge 式 underlying-proxy（HTTP/SOCKS5/SS/Trojan，节点级/组级）两跳已端到端验证；VMess/VLESS 的 REALITY/vision 尚未做。
+- [~] DNS 按域名分流、DoH/DoT/DoQ：DoT、HTTP/1.1 DoH、DoQ（Quad9 端到端）已验证；HTTP2/3 DoH、DoT/DoQ 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
 - [x] 更完整的 Rule Provider / Proxy Provider 管理：列表、刷新、删除、profile 引用检查已完成；版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
