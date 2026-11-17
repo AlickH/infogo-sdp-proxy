@@ -121,16 +121,18 @@ ne/Proxy/SDP/              ← 已整理
 
 整理前 `ne/Proxy/` 有 67 个文件平铺，目录已失去组织意义。各协议实际规模：
 
-| 协议 | 文件数 | 状态 |
-|---|---|---|
-| SwiftQUIC | 19 | ✅ 已是子目录（QUIC 底层，被 TUIC/Hysteria/ShadowQUIC 共用） |
-| MASQUE | 9 | ⬜ 待整理 |
-| Hysteria (v1+v2) | 7 | ⬜ 待整理（两版本混放） |
-| Shadowsocks | 4 | ⬜ 待整理（含 2022 变体） |
-| Trojan / VLESS / Sudoku / Mieru / ShadowQUIC / Reality | 3 | ⬜ 待整理 |
-| Snell / VMess / AnyTLS | 2 | ⬜ 待整理 |
-| SSR / SSH / TUIC | 1 | — 单文件无需分包 |
-| **SDP** | 4 | ✅ **已整理** |
+| 目录 | 内容 |
+|---|---|
+| `Core/` | 公共基础设施：Dialer/ProxyStream/Transport/AESECB/Blake3/WebSocket/gRPC 等 10 个文件 |
+| `SwiftQUIC/` | QUIC 底层 19 个文件，被 Hysteria / TUIC / ShadowQUIC 共用 |
+| `SDP/` | Gateway / RuleStore / SDPDialer / SDPEngine |
+| `Hysteria/` | v1+v2 共 7 个文件（含 QUICC C++ 桥接） |
+| `MASQUE/` | 9 个文件（含 C/C++ 与 Swift 混合） |
+| `Shadowsocks/` | 含 2022 变体与 UDP 传输 |
+| `Trojan/` `VLESS/` `VMess/` `Snell/` `AnyTLS/` `Sudoku/` `Mieru/` `ShadowQUIC/` `Reality/` `SSH/` `HTTP2/` `KCPTun/` | 各自的完整实现 |
+| 平铺单文件 | `HTTPProxyDialer` / `SOCKS5Dialer` / `SSRDialer` / `TUICDialer` — 无需分包 |
+
+整理后平铺文件从 67 个降到 4 个。
 
 ### 一个反面教材
 
@@ -151,4 +153,10 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 
 ### 整理顺序
 
-改目录会牵动 `SDP.xcodeproj/project.pbxproj`（显式文件列表，不是自动同步），每批必须能构建通过再提交。建议一次整理一个协议，不要批量移动。
+改目录会牵动 `SDP.xcodeproj/project.pbxproj`（显式文件列表，不是自动同步），每批必须能构建通过再提交。
+
+三个实际踩到的坑：
+
+1. **group 相对路径会算错**。`path = Foo.swift; sourceTree = "<group>"` 依赖 group 层级，移动文件后算出的路径不对，报 `Build input files cannot be found`。统一改成 `path = ne/Proxy/<模块>/Foo.swift; sourceTree = SOURCE_ROOT`。
+2. **`lastKnownFileType` 要跟着扩展名**。批量改路径时如果沿用旧值，`.swift` 被标成 `sourcecode.c.h`，文件不进编译，报 `cannot find X in scope`。
+3. **`ne/bridge.h` 里的 `#import "Proxy/Xxx.h"` 要同步改**。这是桥接头文件，路径写死，移动 C++ 头文件后会报 `file not found`。

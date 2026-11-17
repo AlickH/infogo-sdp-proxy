@@ -1040,9 +1040,19 @@ bool RTLSClient::processRecord(bool &progress) {
                 return false;
             }
         } else if (innerType == 0x15) {
-            RTLLog(@"alert level=%u desc=%u", plain.size() > 0 ? plain[0] : 0,
-                   plain.size() > 1 ? plain[1] : 0);
-            fail(RTLErrorConnectionClosed, @"服务端发送了 alert");
+            uint8_t level = plain.size() > 0 ? plain[0] : 0;
+            uint8_t desc = plain.size() > 1 ? plain[1] : 0;
+            RTLLog(@"alert level=%u desc=%u", level, desc);
+            // close_notify(0) 是**正常的关闭握手**，不是错误：服务端传完数据
+            // 主动结束。之前一律按失败处理，导致每次正常结束都被记成
+            // 「服务端发送了 alert」，把正常 EOF 变成上层看到的连接错误
+            // （表现为访问某些站点必定失败）。
+            if (desc == 0) {
+                rxEOF = true;
+                return false;
+            }
+            fail(RTLErrorConnectionClosed,
+                 [NSString stringWithFormat:@"服务端 alert level=%u desc=%u", level, desc]);
             return false;
         } else {
             fail(RTLErrorProtocol, @"未知的内层记录类型");
