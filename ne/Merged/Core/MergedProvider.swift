@@ -816,6 +816,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 策略组）都必须看到展开后的节点，否则组会是空的、指向它的规则全部
         // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。
         let p = raw.expanded { _, url in ProxyProviderLoader.cached(url: url) }
+        Self.warnMissingPolicyRefs(p)
         let withUse = raw.proxyGroups.filter { !$0.use.isEmpty }.count
         // 组展开结果只在配置变化时打一次，便于核对「订阅 + 本地追加」
         for g in p.proxyGroups {
@@ -1030,6 +1031,39 @@ final class MergedProvider: NEPacketTunnelProvider {
             "providers": ProviderRefresher.shared.metrics(),
         ]
         SharedStore.writeState(payload)
+    }
+
+    /// 节点/策略组删除后，规则或组里可能还引用旧名字。RuleEngine 会丢弃
+    /// 这些规则，但只在数据面临时打日志；这里在加载时汇总一次，便于发现
+    /// “删了节点但配置没清干净”。
+    private static func warnMissingPolicyRefs(_ p: Profile) {
+        let proxyNames = Set(p.proxies.map(\.name))
+        let groupNames = Set(p.proxyGroups.map(\.name))
+        let known = proxyNames.union(groupNames)
+        guard !known.isEmpty else { return }
+        var missingRules: [String: Int] = [:]
+        for raw in p.rules {
+            guard let r = ProfileRule.parse(raw) else { continue }
+            let policy = r.policy
+            if policy.uppercased() == "DIRECT" || policy.uppercased() == "REJECT" { continue }
+            if !known.contains(policy) { missingRules[policy, default: 0] += 1 }
+        }
+        var missingGroupMembers: [String: Int] = [:]
+        for g in p.proxyGroups {
+            for member in g.proxies where !known.contains(member) {
+                missingGroupMembers[member, default: 0] += 1
+            }
+        }
+        if !missingRules.isEmpty {
+            Diag.log("merged", "规则引用缺失策略: " + missingRules
+                .map { "\($0.key)×\($0.value)" }
+                .sorted().joined(separator: " "))
+        }
+        if !missingGroupMembers.isEmpty {
+            Diag.log("merged", "策略组引用缺失节点: " + missingGroupMembers
+                .map { "\($0.key)×\($0.value)" }
+                .sorted().joined(separator: " "))
+        }
     }
 
     /// 订阅缓存被刷新后调用：清掉 profile 缓存并重建规则表。
