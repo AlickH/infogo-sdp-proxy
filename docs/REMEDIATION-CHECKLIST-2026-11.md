@@ -836,3 +836,19 @@ VPS1 -> 10.0.0.2 (fd7a:115c:a1e0::6535:a95b)
   ```
 - 验证后已恢复 `ts.routes`，不再安装 `fd7a::/48` 路由；IPv4 HTTP/HTTPS 仍为 200。
 - 该验证只证明 Tailscale 内部 ULA 的 App 内 IPv6 路径；公网 IPv6/NAT64/DNS64 仍未验证，P1-13/P1-23 不勾选。
+
+### 15.2 App 内 Tailscale ULA IPv6 UDP（2026-11-17）
+
+在 `ts.routes` 临时加入 `fd7a:115c:a1e0::/48`，VPS1 的 `tailscale0` 上启动 UDP echo：
+
+```text
+fd7a:115c:a1e0::8e35:4e0d:9999
+```
+
+本机经 App utun 发送 IPv6 UDP：
+
+```text
+recv b'v6echo:sdp-v6-udp' from ('fd7a:115c:a1e0::8e35:4e0d', 9999, 0, 0)
+```
+
+说明 IPv6 UDP 的源地址改写、分派、回程也通。测试后已停止 echo、恢复 `ts.routes`；仍不是公网 IPv6/NAT64 验收。
