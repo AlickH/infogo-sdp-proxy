@@ -32,6 +32,8 @@ final class MergedTunnel: @unchecked Sendable {
     private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
     /// 加密/自定义 DNS 上游；空数组表示按引擎/系统默认。
     private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
+    private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
+    private static let dnsCooldownKey = "sdp.merged.dnsCooldown"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -41,6 +43,8 @@ final class MergedTunnel: @unchecked Sendable {
     private var _selections: [String: String]
     private var _proxyTakeover: Bool
     private var _dnsUpstreams: [String]
+    private var _dnsDeadline: Double
+    private var _dnsCooldown: Double
 
     private init() {
         let d = UserDefaults.standard
@@ -51,6 +55,8 @@ final class MergedTunnel: @unchecked Sendable {
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
         _proxyTakeover = d.bool(forKey: Self.proxyTakeoverKey)
         _dnsUpstreams = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
+        _dnsDeadline = d.object(forKey: Self.dnsDeadlineKey) as? Double ?? 2
+        _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
     }
 
     private func persistLocked() {
@@ -62,6 +68,8 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_selections, forKey: Self.selectionsKey)
         d.set(_proxyTakeover, forKey: Self.proxyTakeoverKey)
         d.set(_dnsUpstreams, forKey: Self.dnsUpstreamsKey)
+        d.set(_dnsDeadline, forKey: Self.dnsDeadlineKey)
+        d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -92,6 +100,8 @@ final class MergedTunnel: @unchecked Sendable {
         out["selections"] = _selections
         out["proxyTakeover"] = _proxyTakeover
         out["dnsUpstreams"] = _dnsUpstreams
+        out["dnsDeadline"] = _dnsDeadline
+        out["dnsCooldown"] = _dnsCooldown
         return out
     }
 
@@ -263,6 +273,23 @@ final class MergedTunnel: @unchecked Sendable {
     func setDNSUpstreams(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
         _dnsUpstreams = list
+        persistLocked()
+    }
+
+    var dnsDeadline: Double {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsDeadline
+    }
+
+    var dnsCooldown: Double {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsCooldown
+    }
+
+    func setDNSTiming(deadline: Double, cooldown: Double) {
+        lock.lock(); defer { lock.unlock() }
+        _dnsDeadline = max(0.2, deadline)
+        _dnsCooldown = max(1, cooldown)
         persistLocked()
     }
 

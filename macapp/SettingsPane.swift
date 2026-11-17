@@ -11,6 +11,8 @@ struct SettingsPane: View {
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
     @State private var dnsText = MergedTunnel.shared.dnsUpstreams.joined(separator: ",")
+    @State private var dnsDeadline = String(MergedTunnel.shared.dnsDeadline)
+    @State private var dnsCooldown = String(MergedTunnel.shared.dnsCooldown)
 
     var body: some View {
         Form {
@@ -44,7 +46,11 @@ struct SettingsPane: View {
             Section {
                 TextField("DNS 上游（逗号分隔，可填 tls://1.1.1.1）", text: $dnsText)
                     .onSubmit { applyDNS() }
-                Button("应用 DNS 上游") { applyDNS() }
+                HStack {
+                    TextField("查询 deadline（秒）", text: $dnsDeadline)
+                    TextField("上游冷却（秒）", text: $dnsCooldown)
+                }
+                Button("应用 DNS 设置") { applyDNS() }
             } header: {
                 Text("DNS")
             } footer: {
@@ -177,5 +183,8 @@ struct SettingsPane: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         MergedTunnel.shared.setDNSUpstreams(list)
+        let deadline = Double(dnsDeadline) ?? 2
+        let cooldown = Double(dnsCooldown) ?? 30
+        MergedTunnel.shared.setDNSTiming(deadline: deadline, cooldown: cooldown)
     }
 }

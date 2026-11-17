@@ -2124,3 +2124,16 @@ network settings 实际是否带代理；与 App 保存的期望值分开。
 - `PacketDispatcher.setDNSTiming` 转发到 DNS 代理
 
 仍未接 UI；默认值保持现状。已编译，安装后验证。
+
+### 55.1 DNS 时间参数设置页（2026-11-18）
+
+设置页 DNS 区新增：
+
+- 查询 deadline（秒）
+- 上游冷却（秒）
+- “应用 DNS 设置”
+
+`MergedTunnel` 持久化 `dnsDeadline` / `dnsCooldown`，写入 ne-config；
+`MergedProvider` 启动时下发给 `DnsProxy.setTiming`。
+
+已编译，安装后验证。
