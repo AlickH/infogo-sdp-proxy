@@ -344,3 +344,56 @@ struct RequestsPane: View {
         return parts.isEmpty ? "" : parts.joined(separator: "\n")
     }
 }
+
+
+/// 数据面诊断面板：直接读 NE 写的 state.json，不经过主 App 猜测。
+struct DiagnosticsPane: View {
+    @State private var state: [String: Any] = [:]
+    @State private var timer: Timer?
+
+    private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
+    private var dns: [String: Any] { state["dns"] as? [String: Any] ?? [:] }
+    private var stream: [String: Any] { state["stream"] as? [String: Any] ?? [:] }
+    private var providers: [String: Any] { state["providers"] as? [String: Any] ?? [:] }
+
+    var body: some View {
+        Form {
+            Section("运行状态") {
+                LabeledContent("引擎", value: "\(state["engines"] as? [[String: Any]] ?? [])")
+                LabeledContent("资源规则", value: "\(state["resourceCount"] ?? "-")")
+                LabeledContent("资源路由", value: "\(state["resourceRoutes"] ?? "-")")
+                LabeledContent("网络设置 generation", value: "\(state["networkGeneration"] ?? "-")")
+            }
+            Section("数据面") {
+                LabeledContent("fake-IP 池", value: "\(metrics["fakeIPCount"] ?? "-")")
+                LabeledContent("fakeNAT 表", value: "\(metrics["fakeNATCount"] ?? "-")")
+                LabeledContent("入站包", value: "\(metrics["inboundPackets"] ?? "-")")
+                LabeledContent("出站包", value: "\(metrics["outboundPackets"] ?? "-")")
+                LabeledContent("活跃 TCP", value: "\(stream["activeTcpConnections"] ?? "-")")
+                LabeledContent("活跃 UDP", value: "\(stream["activeUDPFlows"] ?? "-")")
+            }
+            Section("DNS") {
+                LabeledContent("上游", value: (dns["upstreams"] as? [String] ?? []).joined(separator: ", "))
+                LabeledContent("健康", value: (dns["healthy"] as? [String] ?? []).joined(separator: ", "))
+                LabeledContent("刷新中", value: "\(dns["refreshing"] ?? "-")")
+            }
+            Section("订阅刷新") {
+                LabeledContent("最近刷新", value: "\(providers["lastRefresh"] ?? "-")")
+                LabeledContent("刷新数量", value: "\(providers["refreshedCount"] ?? "-")")
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("诊断")
+        .onAppear {
+            reload()
+            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in reload() }
+        }
+        .onDisappear { timer?.invalidate() }
+    }
+
+    private func reload() {
+        DispatchQueue.main.async {
+            state = SharedStore.readState() ?? [:]
+        }
+    }
+}

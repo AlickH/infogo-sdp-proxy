@@ -683,7 +683,7 @@ lsof -nP -iTCP:11096
 - [ ] DNS 按域名分流、DoH/DoT/DoQ；
 - [ ] 策略组 select/url-test/fallback/load-balance/relay/persistent 的完整实现；
 - [ ] 更完整的 Rule Provider / Proxy Provider 管理；
-- [ ] 连接诊断 API / Dashboard。
+- [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
 这些是功能完整性问题，不应挤占“NE 不崩溃、不断流、DNS 不黑洞、连接不丢”的 P0/P1 预算。
 
@@ -937,3 +937,17 @@ P1-21 完成。
   recv 71 bytes, dnsid=1234, ancount=2
   ```
 - 测试后已恢复 profile；P2 的“代理 UDP”仍未实现，因此该项只算 DIRECT 子集。
+
+---
+
+## 18. P2 诊断 Dashboard（2026-11-17）
+
+主窗口新增「诊断」页（`MainSection.diagnostics` / `DiagnosticsPane`），直接读 NE 写的 `state.json`：
+
+- 引擎、资源规则/路由、networkGeneration
+- fake-IP 池、fakeNAT 表、收发计数
+- 活跃 TCP/UDP
+- DNS 上游/健康/刷新中
+- 订阅刷新时间/数量
+
+2 秒轮询一次，与请求页同频。构建安装后 HTTP/SOCKS 均 200。

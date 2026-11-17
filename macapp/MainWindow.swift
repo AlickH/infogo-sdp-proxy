@@ -7,6 +7,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     case rules
     case policy
     case requests
+    case diagnostics
     case logs
     case proxies
     case settings
@@ -19,6 +20,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return "规则"
         case .policy: return "策略"
         case .requests: return "请求"
+        case .diagnostics: return "诊断"
         case .logs: return "日志"
         case .proxies: return "代理"
         case .settings: return "设置"
@@ -31,6 +33,7 @@ enum MainSection: String, CaseIterable, Identifiable {
         case .rules: return "list.bullet.rectangle"
         case .policy: return "point.3.connected.trianglepath.dotted"
         case .requests: return "arrow.up.arrow.down.circle"
+        case .diagnostics: return "waveform.path.ecg"
         case .logs: return "text.alignleft"
         case .proxies: return "server.rack"
         case .settings: return "gearshape"
@@ -43,7 +46,7 @@ enum MainSection: String, CaseIterable, Identifiable {
     /// 的固定项，与配置文件里的实际代理无关——订阅配置加载后侧边栏仍显示
     /// 这三个，而它们在该配置里根本不存在。
     static let topLevel: [MainSection] = [
-        .overview, .rules, .policy, .requests, .logs, .proxies, .settings,
+        .overview, .rules, .policy, .requests, .diagnostics, .logs, .proxies, .settings,
     ]
 }
 
@@ -314,7 +317,7 @@ struct MainWindowView: View {
                 .help("添加代理节点")
             }
 
-        case .settings:
+        case .settings, .diagnostics:
             ToolbarItem(placement: .primaryAction) { EmptyView() }
         }
     }
@@ -327,6 +330,7 @@ struct MainWindowView: View {
         // 日志页由外层单独渲染（不套 ScrollView），这里不会被走到
         case .logs: EmptyView()
         case .requests: RequestsPane(model: model)
+        case .diagnostics: DiagnosticsPane()
         case .policy: PolicyPane(model: model)
         case .proxies: ProxiesPane(model: model)
         case .settings: SettingsPane(model: model, nav: nav)
