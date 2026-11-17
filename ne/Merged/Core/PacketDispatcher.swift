@@ -171,7 +171,6 @@ final class PacketDispatcher {
     /// 但这个方法原先在**每个包**上都会加锁写入。先用无锁读挡掉重复写入，
     /// 只有真的变了才去拿锁。
     private func setKernelSource(_ engine: String, _ addr: String) {
-        if kernelSources[engine] == addr { return }
         lock.lock(); defer { lock.unlock() }
         kernelSources[engine] = addr
     }
@@ -181,7 +180,6 @@ final class PacketDispatcher {
     }
 
     private func setKernelSource6(_ engine: String, _ addr: String) {
-        if kernelSources6[engine] == addr { return }
         lock.lock(); defer { lock.unlock() }
         kernelSources6[engine] = addr
     }
@@ -499,7 +497,9 @@ final class PacketDispatcher {
                     restored = packet
                 }
             } else {
-                if let kernelSrc = self.kernelSource(for: name) {
+                let flowSrc = self.flowKey(packet: packet, engine: name, outbound: false)
+                    .flatMap { self.flowKernelSource($0) }
+                if let kernelSrc = flowSrc ?? self.kernelSource(for: name) {
                     restored = SourceRewriter.rewrite(packet, destination: kernelSrc)
                         ?? packet
                 } else {
@@ -1143,6 +1143,13 @@ final class PacketDispatcher {
                     if let tunnelAddr = engine.tunnelSourceAddress {
                         if let kernelSrc = IPPrefix.source(of: packet).map(IPPrefix.string) {
                             setKernelSource(engine.name, kernelSrc)
+                            if let key = flowKey(packet: outgoing, engine: engine.name, outbound: true) {
+                                if IPPrefix.isConnectionEnd(of: packet) {
+                                    removeFlowKernelSource(key)
+                                } else {
+                                    setFlowKernelSource(key, kernelSrc)
+                                }
+                            }
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
                             engine.deliver(fixed, domain: hit?.domain, policy: policyName,
@@ -1181,6 +1188,11 @@ final class PacketDispatcher {
     private var fakeNAT: [String: String] = [:]
     private let fakeNATLock = NSLock()
 
+    /// 按连接记录内核为 L3 引擎选择的源地址。
+    /// 只按引擎记一个槽时，WG 内网 10.0.0.3 与公网 198.19.0.1 并发会互相覆盖。
+    private var flowKernelSources: [String: String] = [:]
+    private let flowSourceLock = NSLock()
+
     /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
     /// 顶到几千条；不设上限会一直增长到进程结束。
     private static let fakeNATLimit = 8192
@@ -1208,6 +1220,35 @@ final class PacketDispatcher {
     private func fakeNATLookup(realIP: String) -> String? {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         return fakeNAT[realIP]
+    }
+
+    private func flowKey(packet: Data, engine: String, outbound: Bool) -> String? {
+        guard let src = IPPrefix.source(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+        let srcIP = IPPrefix.string(src)
+        guard let dst = IPPrefix.destination(of: packet) else { return nil }
+        let dstIP = IPPrefix.string(dst)
+        let localPort = outbound ? srcPort : dstPort
+        let remoteIP = outbound ? dstIP : srcIP
+        let remotePort = outbound ? dstPort : srcPort
+        return "\(engine)|\(proto)|\(localPort)|\(remoteIP)|\(remotePort)"
+    }
+
+    private func setFlowKernelSource(_ key: String, _ src: String) {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        flowKernelSources[key] = src
+    }
+
+    private func flowKernelSource(_ key: String) -> String? {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        return flowKernelSources[key]
+    }
+
+    private func removeFlowKernelSource(_ key: String) {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        flowKernelSources.removeValue(forKey: key)
     }
 
     private func writeToFlow(_ packet: Data) {
