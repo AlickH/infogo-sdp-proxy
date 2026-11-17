@@ -120,6 +120,10 @@ final class StreamProxyEngine: TunnelEngine {
     private var bridgeFD: Int32 = -1
     private var bridgeSource: DispatchSourceRead?
     private var socksPort: UInt16 = 0
+    /// hev 内部 SOCKS5 的随机凭据：监听仍在 127.0.0.1，但本机其它进程
+    /// 不能直接拿它当免费代理。
+    private var socksUser = ""
+    private var socksPass = ""
     private var running = false
     /// hev 是否已经启动过（懒启动的一次性标记）
     private var hevStarting = false
@@ -597,6 +601,8 @@ final class StreamProxyEngine: TunnelEngine {
         // 每个流式引擎用独立端口，避免多实例冲突
         socksPort = Self.nextPort()
         let listening = socksPort
+        socksUser = "u" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        socksPass = "p" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
         let yaml = """
         tunnel:
@@ -608,6 +614,8 @@ final class StreamProxyEngine: TunnelEngine {
         socks5:
           port: \(listening)
           address: 127.0.0.1
+          username: '\(socksUser)'
+          password: '\(socksPass)'
           udp: 'udp'
         misc:
           log-level: warn
@@ -801,8 +809,23 @@ final class StreamProxyEngine: TunnelEngine {
 
         //  greeting: VER NMETHODS METHODS...
         guard let g = readExactly(2), g[0] == 0x05 else { return }
-        guard let _ = readExactly(Int(g[1])) else { return }
-        _ = send(client, [0x05, 0x00] as [UInt8], 2, 0)
+        guard let methods = readExactly(Int(g[1])) else { return }
+        guard methods.contains(0x02) else {
+            _ = send(client, [0x05, 0xFF] as [UInt8], 2, 0)
+            return
+        }
+        _ = send(client, [0x05, 0x02] as [UInt8], 2, 0)
+
+        // username/password 子协商：VER ULEN USER PLEN PASS
+        guard let v = readExactly(1), v[0] == 0x01 else { return }
+        guard let ul = readExactly(1), let userData = readExactly(Int(ul[0])) else { return }
+        guard let pl = readExactly(1), let passData = readExactly(Int(pl[0])) else { return }
+        guard String(data: userData, encoding: .utf8) == socksUser,
+              String(data: passData, encoding: .utf8) == socksPass else {
+            _ = send(client, [0x01, 0x01] as [UInt8], 2, 0)
+            return
+        }
+        _ = send(client, [0x01, 0x00] as [UInt8], 2, 0)
 
         //  request: VER CMD RSV ATYP DST.ADDR DST.PORT
         guard let req = readExactly(4) else { return }
