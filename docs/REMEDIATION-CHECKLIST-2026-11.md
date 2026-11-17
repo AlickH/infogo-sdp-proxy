@@ -1980,3 +1980,18 @@ run-ssh-selftest.sh
 ```
 
 均为测试端验证，不涉及运行中的 NE。
+
+### 48.3 Trojan UDP / SwiftQUIC / ShadowQUIC 0-RTT / ZT（2026-11-18）
+
+```text
+run-trojan-udp-frame-selftest.sh
+  通过 16 项，失败 0 项（半帧不消费、错误 CRLF 返回 nil）
+run-swift-quic-selftest.sh
+  PASS SwiftQUIC 1-RTT 双向流 1KB/64KB
+run-shadowquic-zerortt-selftest.sh
+  PASS JLS 0-RTT 接受/拒绝回退
+run-zt-engine-selftest.sh
+  通过 23 项，失败 0 项
+```
+
+`run-ipv6-direct-selftest.sh` 当前编译失败：测试桩缺少 `RuleHitStore`、`ProtocolSniffer`，并且 `MatchContext` 与生产签名不一致。已还原临时改动，未计入通过；测试桩需要单独更新。
