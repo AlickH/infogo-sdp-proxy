@@ -246,17 +246,22 @@ final class RuleEngine {
 
     /// 策略名 → 出站。每次命中重新解析，让策略组的成员变化/故障冷却生效。
     private let resolvePolicy: (String) -> Outbound?
+    /// 这些策略每次命中都重新解析，不走 3 秒短缓存（load-balance 需要
+    /// 每条新连接轮询；连接内的包已由 PacketDispatcher 的五元组钉住）。
+    private let dynamicPolicies: Set<String>
     /// 解析结果短缓存：包级热路径上不必每包都遍历策略组。
     private let resolveLock = NSLock()
     private var resolveCache: [String: (Outbound, Date)] = [:]
     private static let resolveCacheTTL: TimeInterval = 3
 
     init(rules: [RoutingRule], defaultOutbound: Outbound?,
-         resolvePolicy: @escaping (String) -> Outbound? = { _ in nil }) {
+         resolvePolicy: @escaping (String) -> Outbound? = { _ in nil },
+         dynamicPolicies: Set<String> = []) {
         self.rules = rules.filter { if case .final = $0.match { return false } else { return true } }
         self.finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
         self.defaultOutbound = defaultOutbound
         self.resolvePolicy = resolvePolicy
+        self.dynamicPolicies = dynamicPolicies
     }
 
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
@@ -264,6 +269,9 @@ final class RuleEngine {
         guard let policy = rule.policy else { return rule.outbound }
         let key = policy.lowercased()
         if key == "direct" || key == "reject" { return rule.outbound }
+        if dynamicPolicies.contains(key) {
+            return resolvePolicy(policy) ?? rule.outbound
+        }
 
         resolveLock.lock()
         if let c = resolveCache[key],
@@ -342,7 +350,8 @@ final class RuleEngine {
     static func build(ruleLines: [String],
                       engines: [TunnelEngine],
                       providers: [String: RuleProvider] = [:],
-                      resolvePolicy: (String) -> Outbound?) -> RuleEngine? {
+                      resolvePolicy: @escaping (String) -> Outbound?,
+                      dynamicPolicies: Set<String> = []) -> RuleEngine? {
         var rules: [RoutingRule] = []
         var finalRule: RoutingRule?
 
@@ -419,7 +428,9 @@ final class RuleEngine {
         Diag.log("rule", "规则 \(all.count) 条（用户 \(rules.count) / 引擎 \(engineRules.count)）: " +
                  all.prefix(12).map(\.source).joined(separator: " | ")
                  + (all.count > 12 ? " …" : ""))
-        return RuleEngine(rules: all, defaultOutbound: nil)
+        return RuleEngine(rules: all, defaultOutbound: nil,
+                          resolvePolicy: resolvePolicy,
+                          dynamicPolicies: dynamicPolicies)
     }
 
     /// PROTOCOL 支持的取值。

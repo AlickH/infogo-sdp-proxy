@@ -748,8 +748,12 @@ final class MergedProvider: NEPacketTunnelProvider {
             let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
             Diag.log("rule", "配置里的代理: \(names)")
         }
+        let dynamicPolicies = Set(profile.proxyGroups
+            .filter { $0.type.lowercased() == "load-balance" }
+            .map { $0.name.lowercased() })
         return RuleEngine.build(ruleLines: lines, engines: engines,
-                                providers: profile.ruleProviders, resolvePolicy: resolve)
+                                providers: profile.ruleProviders, resolvePolicy: resolve,
+                                dynamicPolicies: dynamicPolicies)
     }
 
     /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
@@ -915,6 +919,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         let resolve = Self.makeResolver(profile: profile, engines: engineList,
                                         selections: selections, stream: streamEngine)
         let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        let dynamicPolicies = Set(Self.loadProfile().proxyGroups
+            .filter { $0.type.lowercased() == "load-balance" }
+            .map { $0.name.lowercased() })
         guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
                                              providers: profile.ruleProviders,
                                              resolvePolicy: resolve) else { return }

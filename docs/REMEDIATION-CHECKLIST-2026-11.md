@@ -993,3 +993,31 @@ load-balance「LBTest」→「AWS」
 ```
 
 但 `RuleEngine.resolved` 有 3 秒策略解析缓存，所以轮询发生在缓存失效时，不是每条连接；4 次连续请求都在 3 秒内，全部选到 AWS。P2 的 load-balance 只能算部分完成，需要为 load-balance 单独绕过/缩短解析缓存。
+
+### 19.2 策略组动态解析修复
+
+发现 `RuleEngine.build` 构造 `RuleEngine` 时没有把 `resolvePolicy` 传进去，导致 select/url-test/fallback/load-balance 都只在规则表构建时解析一次，运行时不会随组状态变化。
+
+修复：
+
+- `RuleEngine.build` 把 `resolvePolicy` 和 `dynamicPolicies` 传入 init
+- `load-balance` 不走 3 秒解析缓存，每条新连接轮询
+- 连接内仍由 PacketDispatcher 的五元组钉住
+
+实测 `LBTest = [AWS, sdp]`，连续 4 次请求：
+
+```text
+1: 502
+2: 200
+3: 502
+4: 200
+```
+
+日志出现：
+
+```text
+load-balance「LBTest」→「AWS」
+load-balance「LBTest」→「sdp」
+```
+
+轮询已生效；502 是因为组里混入了当前不可用的 sdp。P2 策略组的健康检查/全失败行为仍需继续完善。
