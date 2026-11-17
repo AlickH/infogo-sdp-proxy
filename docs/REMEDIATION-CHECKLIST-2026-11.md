@@ -881,3 +881,20 @@ rtt min/avg/max/std-dev = 44.771/44.862/44.954/0.092 ms
 - 结论：虽然引擎本身延迟 30 秒 stop，但 `applyConfiguration` 已经先替换路由表，旧连接的后续包不再进入旧引擎，所以仍会断。
 - P1-21 的“旧连接继续用旧节点”尚未真正实现；后续需要按五元组保留旧路由/旧引擎，或延迟整张路由表的摘除。
 - 测试后已恢复 profile，HTTP 200。
+
+---
+
+## 16. 回归冒烟（2026-11-17）
+
+- `run-profile-yaml-selftest.sh`：全部通过
+- HTTP 明文经 11096：200
+- SOCKS5 经 11095：200
+- HTTPS 直连：200
+- DNS：`imap.gmail.com` → `198.18.3.8`
+- 12001 未认证：`No authentication method was acceptable`
+- `state.json`：
+  - `fakeIPCount=189`、`fakeNATCount=15`
+  - `inboundPackets=826`、`outboundPackets=212`
+  - `stream.activeUDPFlows=3`、`socksPort=12001`
+  - `networkGeneration=31`
+- `ne-config.json` / `token.txt`：`-rw-------`
