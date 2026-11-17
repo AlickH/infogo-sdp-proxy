@@ -150,6 +150,25 @@ if let a = crlfProxies.first(where: { $0.name == "A" }) {
     out("FAIL CRLF 解析不出节点 A"); failures += 1
 }
 
+// MARK: - proxy-providers 之后的 rules 仍是规则
+let providerThenRules = """
+proxies:
+  - { name: P, type: ss, server: 1.1.1.1, port: 1, cipher: aes-128-gcm, password: x }
+proxy-providers:
+  foo:
+    type: http
+    url: "https://example.com/sub"
+rules:
+  - IP-CIDR,203.0.113.0/24,REJECT
+  - MATCH,DIRECT
+"""
+let parsed = ProfileYAML.parse(providerThenRules)
+check("provider 后 rules 规则数", parsed.rules.count == 2, "\(parsed.rules)")
+check("provider 后 IP-CIDR 仍是规则", parsed.rules.first?.contains("203.0.113.0/24") == true,
+      "\(parsed.rules)")
+check("IP-CIDR 没被当成代理", parsed.proxies.count == 1,
+      "\(parsed.proxies.map(\.name))")
+
 // MARK: - 结果
 
 if failures > 0 {
