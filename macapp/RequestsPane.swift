@@ -351,6 +351,7 @@ struct DiagnosticsPane: View {
     @State private var state: [String: Any] = [:]
     @State private var cacheRows: [CacheRow] = []
     @State private var pendingDelete: CacheRow?
+    @State private var cacheMessage = ""
     @State private var timer: Timer?
 
     private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
@@ -395,6 +396,9 @@ struct DiagnosticsPane: View {
                 LabeledContent("刷新数量", value: "\(providers["refreshedCount"] ?? "-")")
             }
             Section("Provider 缓存") {
+                if !cacheMessage.isEmpty {
+                    Text(cacheMessage).font(.caption).foregroundStyle(.orange)
+                }
                 if cacheRows.isEmpty {
                     Text("暂无缓存元数据").foregroundStyle(.secondary)
                 } else {
@@ -448,6 +452,14 @@ struct DiagnosticsPane: View {
     }
 
     private func delete(_ row: CacheRow) {
+        let profile = ProfileStore.shared.profile
+        let referenced = profile.proxyProviders.values.contains { $0.url == row.source }
+            || profile.ruleProviders.values.contains { $0.url == row.source }
+        if referenced {
+            cacheMessage = "缓存仍被当前配置引用，先移除 proxy-providers/rule-providers 中的引用再删除。"
+            return
+        }
+        cacheMessage = ""
         try? FileManager.default.removeItem(at: row.cacheURL)
         try? FileManager.default.removeItem(at: row.metaURL)
         reload()

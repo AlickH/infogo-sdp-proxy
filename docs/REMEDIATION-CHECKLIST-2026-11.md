@@ -682,7 +682,7 @@ lsof -nP -iTCP:11096
 - [~] 多级代理/relay：gost-relay outbound 已用本地 relay 服务端端到端验证（curl 200，client 74/target 933）；本地多级 relay 组未实现。
 - [~] DNS 按域名分流、DoH/DoT/DoQ：DoT 已通过设置入口和健康探测验证；DoH/DoQ 未做，DoT 连接复用未做。
 - [~] 策略组 select/url-test/fallback/load-balance/relay/persistent：select/url-test/fallback/load-balance/persistent 已实现并验证；relay 未实现。
-- [~] 更完整的 Rule Provider / Proxy Provider 管理：诊断页已支持缓存列表、刷新、删除；引用检查/版本回滚/并发锁未做。
+- [x] 更完整的 Rule Provider / Proxy Provider 管理：列表、刷新、删除、profile 引用检查已完成；版本回滚/并发锁未做。
 - [x] 连接诊断 API / Dashboard：state.json 为 API，主窗口新增「诊断」Dashboard。
 
 这些是功能完整性问题，不应挤占“NE 不崩溃、不断流、DNS 不黑洞、连接不丢”的 P0/P1 预算。
@@ -1291,3 +1291,16 @@ curl=200
 gost-relay outbound 的握手、请求转发、响应回程均通过。测试节点和 relay 服务已清理。
 
 仍未实现的是本地“多级 relay 组”链式代理；gost-relay 本身是 mihomo 的 outbound，不是 group。
+
+---
+
+## 27. Provider 引用检查（2026-11-17）
+
+诊断页删除缓存前检查当前 profile：
+
+- `proxy-providers` 中是否有 URL 等于该缓存 source
+- `rule-providers` 中是否有同样 URL
+
+命中则拒绝删除并提示先移除配置引用；未引用才删除 cache + meta。
+
+配合已有规则/策略组缺失引用日志，Provider 管理具备基本的引用保护。
