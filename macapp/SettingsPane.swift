@@ -65,7 +65,7 @@ struct SettingsPane: View {
             Section {
                 LabeledContent("最后更新") {
                     Text(geoIPUpdatedText)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(geoIPFileValid ? Color.secondary : Color.red)
                 }
                 Button(updating ? "正在更新…" : "现在更新…") {
                     updateGeoIP()
@@ -108,9 +108,28 @@ struct SettingsPane: View {
 
     private var hasGeoIPCredentials: Bool { true }
 
+    private var geoIPPath: String? {
+        GeoIPUpdater.directory?.appendingPathComponent("GeoLite2-Country.mmdb").path
+    }
+
+    /// 只看文件尾部的 MaxMind 元数据标记，避免每次 UI 刷新读整个库。
+    private var geoIPFileValid: Bool {
+        guard let path = geoIPPath,
+              let h = FileHandle(forReadingAtPath: path) else { return false }
+        defer { try? h.close() }
+        guard let size = try? h.seekToEnd(), size > 0 else { return false }
+        let tailSize: UInt64 = 256 * 1024
+        try? h.seek(toOffset: size > tailSize ? size - tailSize : 0)
+        guard let tail = try? h.readToEnd() else { return false }
+        let marker = Data([0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D,
+                           0x69, 0x6E, 0x64, 0x2E, 0x63, 0x6F, 0x6D])
+        return tail.range(of: marker, options: .backwards) != nil
+    }
+
     private var geoIPUpdatedText: String {
-        guard let dir = GeoIPUpdater.directory else { return "未下载" }
-        let path = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
+        guard let path = geoIPPath else { return "未下载" }
+        guard FileManager.default.fileExists(atPath: path) else { return "未下载" }
+        guard geoIPFileValid else { return "文件损坏（回退内置数据）" }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let date = attrs[.modificationDate] as? Date else { return "未下载" }
         let f = DateFormatter()

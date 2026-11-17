@@ -421,7 +421,7 @@ lsof -nP -iTCP:11096
 - [x] **启动 `getaddrinfo`**：解析移到后台队列，整批 1.5s 硬上限，超时只记日志；成功后写入 App Group `endpoint-cache.json`，重启后直接命中，mtime 实测不再变化。首轮无缓存仍可能等最多 1.5s。
 - [ ] **验收**：
   - [ ] `scripts/run-profile-yaml-selftest.sh` 增加 CRLF、块式 reality、重复名用例并全过。
-  - [ ] 截断的 mmdb 不会让扩展启动失败。
+  - [x] 截断的 mmdb 不会让扩展启动失败；设置页检查文件尾部 MaxMind 标记，损坏时红色显示“文件损坏（回退内置数据）”。
   - [ ] 139 个节点、慢 DNS 环境下，扩展启动不超过系统期限。
 
 ### P1-10 配置保存串行化与失败回滚
