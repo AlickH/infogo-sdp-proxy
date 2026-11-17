@@ -1087,7 +1087,10 @@ final class PacketDispatcher {
                     outgoing = restored
                     // 记住「真实IP → 假IP」，回程把源地址改回去，
                     // 否则应用不认识这个回包来源，内核会发 RST。
-                    self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst))
+                    guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst)) else {
+                        // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
+                        continue
+                    }
                 }
 
                 // **在地址还原之后**记规则命中：此时包里的目的地址已经是
@@ -1181,18 +1184,25 @@ final class PacketDispatcher {
     /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
     /// 顶到几千条；不设上限会一直增长到进程结束。
     private static let fakeNATLimit = 8192
+    private var warnedFakeNATFull = false
 
-    private func noteFakeNAT(realIPs: [String], fakeIP: String) {
-        guard !realIPs.isEmpty else { return }
+    private func noteFakeNAT(realIPs: [String], fakeIP: String) -> Bool {
+        guard !realIPs.isEmpty else { return true }
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        // 满了就整体清空。这条映射只用于「把回程源地址改回应用认识的
-        // 假 IP」，丢失的后果是新连接的回程被内核 RST——应用会重试，
-        // 功能可用。比起无限增长，这个代价可以接受。
-        if fakeNAT.count > Self.fakeNATLimit {
-            fakeNAT.removeAll(keepingCapacity: true)
-            Diag.log("fake", "回程 NAT 表已满，清空重建")
+        let additions = realIPs.filter { fakeNAT[$0] == nil }.count
+        guard fakeNAT.count + additions <= Self.fakeNATLimit else {
+            if !warnedFakeNATFull {
+                warnedFakeNATFull = true
+                Diag.log("fake", "回程 NAT 表已满，拒绝新连接（保留已有映射）")
+            }
+            return false
         }
-        for real in realIPs { fakeNAT[real] = fakeIP }
+        for real in realIPs {
+            // 同一个真实 IP 被多个域名共享时保留**先建立**的映射：
+            // 覆盖会让已有连接的回程源地址被改成另一个假 IP，直接 RST。
+            if fakeNAT[real] == nil { fakeNAT[real] = fakeIP }
+        }
+        return true
     }
 
     private func fakeNATLookup(realIP: String) -> String? {

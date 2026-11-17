@@ -72,6 +72,26 @@ lsof -nP -iTCP:11096
 
 ---
 
+### 0.4 完成状态总览（2026-11-17）
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| P0-0 | 诊断完成，未结论 | 已 clean build/部署；多副本是否触发仍待确认 |
+| P0-1 | **已完成主体** | 内容比较、首轮心跳、网络指纹、UI 重开不重置已验证；串行入口/分层指纹未做 |
+| P0-2 | **已完成主体** | 默认关闭、保留 rules、手动关闭不自动恢复；保存串行化未做 |
+| P0-3 | **已完成** | 严格 CONNECT、双回环监听、限额/超时、回环来源校验；已实测 400 + 双监听 |
+| P0-4 | **代码已完成，部分验收** | SIGPIPE 忽略 + REALITY `SO_NOSIGPIPE`；REALITY 自检通过，RST 场景未单独测 |
+| P0-5 | **部分完成** | 不再自动关闭接管、无 proxy 回 SERVFAIL；上游健康/协议面未做 |
+| P0-6 | **主体完成** | 运行时 `NETunnelNetworkSettings.proxySettings` 已实测开关；关闭需重启隧道；菜单/README 未改 |
+| P0-7 | **已完成** | 首次创建 Invalid 已修并实测 |
+| P1-1 | **主体完成** | fake-IP 持久化/重启恢复已实测（13 条恢复，gmail 假 IP 不变）；fakeNAT 满拒绝新连接；5-tuple NAT 未做 |
+| P1-2 | **代码完成，部分验收** | 已改采样；`Diag.log` 移出热路径未做 |
+| P1-3 | 未开始 | DNS 上游异步/加锁 |
+| P1-4 | **代码已完成，待验证** | 冷启动/热更新共用 outbound handler；未构造热加节点实测 |
+| P1-5/6/7/8/9/10/11/12 | 未开始/部分 | 见对应章节 |
+
+---
+
 ## 1. P0：先止血
 
 ### P0-0 部署/LaunchServices 多副本是“待验证因素”，不是已证实根因
@@ -102,10 +122,10 @@ lsof -nP -iTCP:11096
   - [ ] `MergedProvider.swift:871` 的 `consumeConfigIfChanged` 首轮 `lastConfigStamp == nil`，即使内容不变也会应用一次。
   - [ ] `MergedProvider.swift:424` 的 `applyConfiguration` 直接 `setTunnelNetworkSettings`，没有 `reapplySettings` 里的指纹比较。
 - [ ] **改法**：
-  - [ ] 在 `SharedStore` 增加 `writeConfigIfChanged(_:) -> Bool`：用 `JSONSerialization.data(withJSONObject:options:[.sortedKeys])` 序列化，与现有文件逐字节比较，内容相同不写、不改 mtime。
-  - [ ] `MergedTunnel.syncSharedConfig()` 改用 `writeConfigIfChanged`；返回值只用于日志，不改变调用方语义。
-  - [ ] `MergedProvider.startTunnel` 启动心跳前记录一次 `config.json` 的 mtime 到 `lastConfigStamp`；首轮心跳只比较、不应用。
-  - [ ] `applyConfiguration` 在 `let settings = d.buildSettings()` 之后、`setTunnelNetworkSettings` 之前比较 `settingsFingerprint()` 与 `appliedFingerprint`：
+  - [x] 在 `SharedStore` 增加 `writeConfigIfChanged(_:) -> Bool`：用 `JSONSerialization.data(withJSONObject:options:[.sortedKeys])` 序列化，与现有文件逐字节比较，内容相同不写、不改 mtime。
+  - [x] `MergedTunnel.syncSharedConfig()` 改用 `writeConfigIfChanged`；返回值只用于日志，不改变调用方语义。
+  - [x] `MergedProvider.startTunnel` 启动心跳前记录一次 `config.json` 的 mtime 到 `lastConfigStamp`；首轮心跳只比较、不应用。
+  - [x] `applyConfiguration` 在 `let settings = d.buildSettings()` 之后、`setTunnelNetworkSettings` 之前比较 `settingsFingerprint()` 与 `appliedFingerprint`：
     ```swift
     let settings = d.buildSettings()
     let fingerprint = d.settingsFingerprint()
@@ -117,17 +137,17 @@ lsof -nP -iTCP:11096
     }
     setTunnelNetworkSettings(settings) { ... }
     ```
-  - [ ] 确保 `applyConfiguration` 与 `reapplySettings` 使用同一套指纹计算顺序：**先 buildSettings，再取指纹，再比较**。
+  - [x] 确保 `applyConfiguration` 与 `reapplySettings` 使用同一套指纹计算顺序：**先 buildSettings，再取指纹，再比较**。
   - [ ] **前置条件**：把 `setTunnelNetworkSettings` 的所有调用集中到一个串行入口（冷启动/热更新/网络变化），否则指纹和回滚仍有竞争；这一项从 P2 上移到 P0-1。
   - [ ] **指纹分层，不能只看 `settingsFingerprint`**：
     - `networkFingerprint`：地址/路由/排除/DNS/MTU（现有字段）；
     - `engineSetFingerprint`：引擎名、kind、关键配置哈希；
     - `ruleTableFingerprint`：规则输入/策略组展开/选择；
     - `configGeneration`：配置内容哈希或递增版本，不依赖 mtime。
-  - [ ] `applyConfiguration` 的早返回必须给出**具体完成了什么**（例如 `ok:networkUnchanged,engines=...`），不能用一个 `ok` 掩盖“引擎集合变了但网络设置没变”。验收要覆盖“引擎变而网络设置不变”和“DNS 开关变而路由不变”。
+  - [x] `applyConfiguration` 的早返回必须给出**具体完成了什么**（例如 `ok:networkUnchanged,engines=...`），不能用一个 `ok` 掩盖“引擎集合变了但网络设置没变”。验收要覆盖“引擎变而网络设置不变”和“DNS 开关变而路由不变”。
   - [ ] **注意现有代码顺序**：`applyConfiguration` 目前先 `swapEngines`/`start` 新引擎/`setRuleEngine`，最后才在网络设置回调里看指纹。因此“新节点没启动”在当前顺序下不成立；但这是脆弱的隐式顺序。改成分层事务时，必须把“引擎/规则更新”与“网络设置下发”分开提交，禁止把网络指纹判断移到这些更新之前。
 - [ ] **验收**：
-  - [ ] 配置未变时启动 App，`sdpne.log` 不出现 `检测到 config.json 变更`，也不出现 `网络设置已更新`。
+  - [x] 配置未变时启动 App，`sdpne.log` 不出现 `检测到 config.json 变更`，也不出现 `网络设置已更新`。
   - [ ] 修改一条规则后启动 App，只出现一次热应用，且只有规则表变、网络设置指纹不变时不再重建 utun。
   - [ ] 传输大文件时打开 App，`vpn.log` 不断流，`pump` 日志连续。
 - [ ] **回滚**：`writeConfigIfChanged` 只影响写入；若出现配置不同步，回退到 `writeConfig` 并先修比较逻辑，不要用“每次都写”掩盖。
@@ -137,10 +157,10 @@ lsof -nP -iTCP:11096
 - [ ] **现象**：点“断开 VPN”后状态马上从 5 跳回 2；用户看到“关不掉”，系统代理也随隧道继续。
 - [ ] **根因**：`MergedVPN.swift:141` 的 `setWanted(false)` 只 `stopVPNTunnel()`；`MergedVPN.swift:455` 的 OnDemand 规则仍是 `Connect + any`。
 - [ ] **改法（建议的确定语义）**：
-  - [ ] 默认值改为 `onDemand = false`（首次安装不自动开启；现有用户已有 UserDefaults 的保留原值）。
-  - [ ] `setWanted(false)`：先 `loadManager`，只把 `isOnDemandEnabled = false`，**保留用户配置的 `onDemandRules`**，保存成功后再 `stopVPNTunnel()`。不要清空规则：手动断开只应暂停自动连接，不应删除用户设置。
-  - [ ] `setWanted(true)`：如果 `onDemand == true`，把 `isOnDemandEnabled = true` 恢复（规则仍在），必要时保存，再 `startVPNTunnel()`；否则直接启动。
-  - [ ] `restore()`：**只有 `autoStart == true` 时才调用 `applyOnDemandSetting`**；`autoStart == false`（用户主动关过）不得在下次启动时重新打开 OnDemand。
+  - [x] 默认值改为 `onDemand = false`（首次安装不自动开启；现有用户已有 UserDefaults 的保留原值）。
+  - [x] `setWanted(false)`：先 `loadManager`，只把 `isOnDemandEnabled = false`，**保留用户配置的 `onDemandRules`**，保存成功后再 `stopVPNTunnel()`。不要清空规则：手动断开只应暂停自动连接，不应删除用户设置。
+  - [x] `setWanted(true)`：如果 `onDemand == true`，把 `isOnDemandEnabled = true` 恢复（规则仍在），必要时保存，再 `startVPNTunnel()`；否则直接启动。
+  - [x] `restore()`：**只有 `autoStart == true` 时才调用 `applyOnDemandSetting`**；`autoStart == false`（用户主动关过）不得在下次启动时重新打开 OnDemand。
   - [ ] `setOnDemand` 与 `setWanted` 串行化（同一个 `DispatchQueue` 或 actor），避免两个 `saveToPreferences` 并发；保存失败时回滚 `onDemand` 与 UserDefaults。
 - [ ] **验收**：
   - [ ] OnDemand 开启时点“断开 VPN”，状态停在 5→1，30 秒内不回 2。
@@ -157,24 +177,24 @@ lsof -nP -iTCP:11096
   - [ ] `LocalProxyServer.swift:63` 创建 `NWListener` 未设 `requiredLocalEndpoint`，默认通配。
   - [ ] `MergedProvider.swift:186` 无条件 `LocalProxyServer.shared.start()`，与 `proxyTakeover` 无关。
 - [ ] **改法（严格 CONNECT 语法）**：
-  - [ ] 新增 `parseAuthority(_:) -> (host: String, port: UInt16)?`，按 RFC 9110：
+  - [x] 新增 `parseAuthority(_:) -> (host: String, port: UInt16)?`，按 RFC 9110：
     - `example.com:443` → 接受；
     - `[2001:db8::1]:443` → 接受；
     - `example.com`、`example.com:`、`:443`、`::1:443` → **拒绝**。
-  - [ ] **CONNECT 没有默认端口**。不要保留“只有 host 时默认 443”的兜底；无效 authority 回 400。
-  - [ ] `handle` 中 `guard let authority = parseAuthority(target) else { 400; return }`，禁止任何 `hp[0]` 直接下标。
-  - [ ] `NWParameters` 设置 `requiredLocalEndpoint`；先在真机验证沙箱是否允许 `127.0.0.1`。
-  - [ ] **兼容残留 `SDP 2` 的 `::1:11096`**：P0-3 阶段要么同时监听 `127.0.0.1` 和 `::1`（两个 listener 或双栈 listener），要么先绑 `::1` 以匹配残留配置；**不能只绑 127.0.0.1 然后声称兼容残留**。
-  - [ ] **监听地址必须与 `NEProxySettings` 的地址一致**：如果实际只能绑 `::1`，代理配置也必须写 `::1`；如果之后改成 `127.0.0.1`，必须同时更新代理配置，不能只改一边。启动顺序必须是“监听 ready → 再下发代理配置”，失败则不要下发。
-  - [ ] 头部读取加超时（例如 10 秒）、单连接头部上限（现有 64 KiB 保留）、并发连接上限；慢速连接不能无限占用 Task。
-  - [ ] **P0-3 阶段先保持 `start()` 常驻 loopback**：系统 `SDP 2` 服务上可能还有指向 11096 的残留代理，贸然停止监听会让残留配置把流量送进一个没人听的端口。
+  - [x] **CONNECT 没有默认端口**。不要保留“只有 host 时默认 443”的兜底；无效 authority 回 400。
+  - [x] `handle` 中 `guard let authority = parseAuthority(target) else { 400; return }`，禁止任何 `hp[0]` 直接下标。
+  - [x] `NWParameters` 设置 `requiredLocalEndpoint`；先在真机验证沙箱是否允许 `127.0.0.1`。
+  - [x] **兼容残留 `SDP 2` 的 `::1:11096`**：P0-3 阶段要么同时监听 `127.0.0.1` 和 `::1`（两个 listener 或双栈 listener），要么先绑 `::1` 以匹配残留配置；**不能只绑 127.0.0.1 然后声称兼容残留**。
+  - [x] **监听地址必须与 `NEProxySettings` 的地址一致**：如果实际只能绑 `::1`，代理配置也必须写 `::1`；如果之后改成 `127.0.0.1`，必须同时更新代理配置，不能只改一边。启动顺序必须是“监听 ready → 再下发代理配置”，失败则不要下发。
+  - [x] 头部读取加超时（例如 10 秒）、单连接头部上限（现有 64 KiB 保留）、并发连接上限；慢速连接不能无限占用 Task。
+  - [x] **P0-3 阶段先保持 `start()` 常驻 loopback**：系统 `SDP 2` 服务上可能还有指向 11096 的残留代理，贸然停止监听会让残留配置把流量送进一个没人听的端口。
   - [ ] 等 P0-6 的服务级残留清理验证通过后，再把 `start()` 收敛为仅在 `proxyTakeover == true` 时启动；关闭时 `stop()` 并 `listener?.cancel()`。
 - [ ] **验收**：
-  - [ ] `printf 'CONNECT : HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096` 返回 400，扩展不重启。
+  - [x] `printf 'CONNECT : HTTP/1.1\r\n\r\n' | nc 127.0.0.1 11096` 返回 400，扩展不重启。
   - [ ] `printf 'CONNECT example.com HTTP/1.1\r\n\r\n' | nc ...` 返回 400；`CONNECT example.com:443` 正常。
-  - [ ] `printf 'CONNECT [::1]:443 HTTP/1.1\r\n\r\n' | nc ...` 解析 host 为 `::1`，不是 `[`。
-  - [ ] `lsof -nP -iTCP:11096` 显示 `127.0.0.1:11096` 或 `[::1]:11096`，不显示 `*:11096`。
-  - [ ] P0-3 阶段允许 `proxyTakeover=false` 时仍监听 loopback（兼容残留代理）；P0-6 验证系统服务无代理后，再确认关闭代理接管时 11096 无监听。
+  - [x] `printf 'CONNECT [::1]:443 HTTP/1.1\r\n\r\n' | nc ...` 解析 host 为 `::1`，不是 `[`。
+  - [x] `lsof -nP -iTCP:11096` 显示 `127.0.0.1:11096` 或 `[::1]:11096`，不显示 `*:11096`。
+  - [x] P0-3 阶段允许 `proxyTakeover=false` 时仍监听 loopback（兼容残留代理）；P0-6 验证系统服务无代理后，再确认关闭代理接管时 11096 无监听。
 - [ ] **回滚**：解析器/监听绑定单独提交；回滚后至少保留 `CONNECT :` 的 400 保护，不能回到 `hp[0]` 直接下标。
 - [ ] **后续**：absolute-form HTTP、SOCKS5、LAN opt-in、鉴权见 P1-7/P2。
 
@@ -186,14 +206,14 @@ lsof -nP -iTCP:11096
   - [ ] `RealityTLS.mm:802` 的 socket 没有 `SO_NOSIGPIPE`；`RealityTLS.mm:1489` 用 `send()`。
   - [ ] handler 里调用 `Diag.log`（锁、日期格式化、文件 IO、os_log）不是 async-signal-safe，可能死锁；`atexit` 也无法覆盖异常终止。
 - [ ] **改法**：
-  - [ ] 从诊断信号列表中移除 `SIGPIPE`；启动时 `signal(SIGPIPE, SIG_IGN)`。
-  - [ ] 所有裸 fd 创建处设置 `SO_NOSIGPIPE`（REALITY 至少 `RealityTLS.mm:802`；再全仓 grep `send(fd`/`write(fd` 检查 SSR/TUIC/其他原生拨号器）。
-  - [ ] 信号 handler 只做 async-signal-safe 的事（如 `write(2, ...)`），不要调用 `Diag.log`。
-  - [ ] 不要用“捕获后再 raise”做诊断；进程退出原因用 `atexit`/`neagent` 日志区分。
+  - [x] 从诊断信号列表中移除 `SIGPIPE`；启动时 `signal(SIGPIPE, SIG_IGN)`。
+  - [x] 所有裸 fd 创建处设置 `SO_NOSIGPIPE`（REALITY 至少 `RealityTLS.mm:802`；再全仓 grep `send(fd`/`write(fd` 检查 SSR/TUIC/其他原生拨号器）。
+  - [x] 信号 handler 只做 async-signal-safe 的事（如 `write(2, ...)`），不要调用 `Diag.log`。
+  - [x] 不要用“捕获后再 raise”做诊断；进程退出原因用 `atexit`/`neagent` 日志区分。
 - [ ] **验收**：
   - [ ] 启动 REALITY 节点，服务端在握手后主动 RST；扩展保持运行，`neagent` 不报 died。
   - [ ] `sdpne.log` 不再出现 `收到信号 13`；如出现，进程也不退出。
-  - [ ] 运行 `run-reality-selftest.sh`、`run-vless-mux-selftest.sh` 不回归。
+  - [x] 运行 `run-reality-selftest.sh`、`run-vless-mux-selftest.sh` 不回归。
   - [ ] 单独记录退出原因（`neagent`/Jetsam/信号），不要用“修了 SIGPIPE”代替根因确认。
 - [ ] **回滚**：`SO_NOSIGPIPE`/`SIG_IGN` 是独立提交；回滚时不要恢复“SIGPIPE re-raise”，最多恢复为忽略，并保留退出原因日志。
 
@@ -208,7 +228,7 @@ lsof -nP -iTCP:11096
   - [ ] 上游健康按 `upstream + 网络代际` 记录：单上游失败 → 冷却该上游；只允许的上游集合内重试；全部失败 → 有界时间内返回 SERVFAIL；定时半开探测恢复。**deadline、单次超时、重试次数、冷却时间分开配置**，不要把所有网络/上游都硬编码成 2 秒。
   - [ ] DNS 协议面要明确：UDP 超时/重试、TCP DNS 的长度前缀、TC 截断后的 TCP fallback、EDNS0/DO 位、A/AAAA/HTTPS/SVCB 记录、缓存与网络代际关联。不要只测 A 记录就认为 DNS 路径完整。
   - [ ] 把 `dnsUpstreams` 的解析/缓存从 `buildSettings` 拆出来，`buildSettings` 只读快照，不得重新填。
-  - [ ] `interceptDNS` 在 `dnsProxy == nil` 时必须回 SERVFAIL（`DnsMessage.servfail` + `buildUDPReply`），**禁止** `return true` 静默丢弃。
+  - [x] `interceptDNS` 在 `dnsProxy == nil` 时必须回 SERVFAIL（`DnsMessage.servfail` + `buildUDPReply`），**禁止** `return true` 静默丢弃。
   - [ ] 是否允许“回落物理 DNS”必须是独立配置项，默认关闭；开启时在 UI 明示会改变 DNS 隐私边界。
   - [ ] 日志带 `domain`、上游、失败次数、网络代际；区分“单域名失败/单上游失败/全部失败”。
 - [ ] **验收**：
@@ -231,18 +251,18 @@ lsof -nP -iTCP:11096
   - [ ] `setWanted(false)`/`NEManager.disableAndRemoveConfig` 不清 proxySettings。
   - [ ] App 退出不关 VPN；菜单“退出 SDP”只 terminate。
 - [ ] **改法**：
-  - [ ] 把“是否接管系统代理”放入 App Group 配置；主 App 只写期望状态，**不要每次切换都 `saveToPreferences`**。
-  - [ ] provider 在 `startTunnel` 和配置热更新时构造 `NETunnelNetworkSettings.proxySettings`，通过 `setTunnelNetworkSettings` 应用；关闭接管时传 nil 或显式 `HTTPEnabled=false/HTTPSEnabled=false`（**不要写 `socksEnabled`，该属性不存在**）。
+  - [x] 把“是否接管系统代理”放入 App Group 配置；主 App 只写期望状态，**不要每次切换都 `saveToPreferences`**。
+  - [x] provider 在 `startTunnel` 和配置热更新时构造 `NETunnelNetworkSettings.proxySettings`，通过 `setTunnelNetworkSettings` 应用；关闭接管时传 nil 或显式 `HTTPEnabled=false/HTTPSEnabled=false`（**不要写 `socksEnabled`，该属性不存在**）。
   - [ ] provider 应用成功后把 `proxyGeneration`/是否生效写回 App Group 或 provider 消息；UI 区分“已保存”和“已生效”。
-  - [ ] `exceptionList` 只能放**域名后缀**（如 `localhost`、`*.local`、`*.ts.net`），**不能放 CIDR**；IP 段的排除属于 TUN 的 `excludedRoutes`，见 P1-8。
-  - [ ] 关闭/断开时先让 provider 应用“无代理”设置并确认，再 `stopVPNTunnel()`；不要只改 NetTunnelProviderManager 的保存值。
-  - [ ] 如果 `networksetup -getwebproxy "SDP 2"` 仍显示历史值：记录为“历史服务配置残留”，与“当前流量是否走代理”分开报告；需要清理时再走删除/重建配置或 helper，不能静默宣称已清除。
+  - [x] `exceptionList` 只能放**域名后缀**（如 `localhost`、`*.local`、`*.ts.net`），**不能放 CIDR**；IP 段的排除属于 TUN 的 `excludedRoutes`，见 P1-8。
+  - [x] 关闭/断开时先让 provider 应用“无代理”设置并确认，再 `stopVPNTunnel()`；不要只改 NetTunnelProviderManager 的保存值。
+  - [x] 如果 `networksetup -getwebproxy "SDP 2"` 仍显示历史值：记录为“历史服务配置残留”，与“当前流量是否走代理”分开报告；需要清理时再走删除/重建配置或 helper，不能静默宣称已清除。
   - [ ] 菜单增加二选一：“退出 SDP 并断开 VPN”或“退出界面（VPN 保持运行）”，文案写清楚。
   - [ ] 修正文档：`README.md:244`、`README.md:222`。
 - [ ] **验收**：
-  - [ ] 关闭代理接管后，provider 运行中的设置已无代理，`scutil --proxy` 无有效 HTTP/HTTPS 代理；`networksetup -getwebproxy "SDP 2"` 的历史值单独记录，不混为“仍在生效”。
-  - [ ] 断开 VPN 后重启 App，不因残留配置把流量送到已停止的 11096。
-  - [ ] 切换接管不再触发 `saveToPreferences` 导致的整条隧道重建（除非确实需要改保存配置）。
+  - [x] 关闭代理接管后，provider 运行中的设置已无代理，`scutil --proxy` 无有效 HTTP/HTTPS 代理；`networksetup -getwebproxy "SDP 2"` 的历史值单独记录，不混为“仍在生效”。
+  - [x] 断开 VPN 后重启 App，不因残留配置把流量送到已停止的 11096。
+  - [x] 切换接管不再触发 `saveToPreferences` 导致的整条隧道重建（除非确实需要改保存配置）。
   - [ ] 退出菜单的行为与文案一致。
 - [ ] **回滚**：provider 运行时 `proxySettings` 与菜单退出项分开提交；回滚运行时设置时，不要恢复“只改保存配置就当已生效”的旧逻辑。
 
@@ -270,22 +290,22 @@ lsof -nP -iTCP:11096
   | fake-IP ↔ 域名 | 从应用缓存的假 IP 恢复域名 | 可持久化；容量管理；不因连接短暂空闲删除 |
   | flow/NAT | 某条连接的地址还原/回程定位 | 跟随连接状态；活跃 flow 不可被 LRU 淘汰 |
 
-  - [ ] **fake-IP ↔ 域名**：持久化到 App Group；同一域名稳定复用；池满时拒绝新分配（明确错误）而不是回收仍在用的条目；`evictExpired` 不再按 300 秒无条件删除。
+  - [x] **fake-IP ↔ 域名**：持久化到 App Group；同一域名稳定复用；池满时拒绝新分配（明确错误）而不是回收仍在用的条目；`evictExpired` 不再按 300 秒无条件删除。
   - [ ] **flow/NAT**：键至少覆盖地址族、协议、本地地址/端口、远端地址/端口（需要时加引擎）；活跃连接固定引用 fake-IP 映射；LRU 只淘汰“无引用”的条目。
   - [ ] 满容量时限制新分配/新连接，不要破坏已有连接；TCP/UDP 用不同回收规则，不能以一次收包超时代表连接死亡。
-  - [ ] **删除“RST 会让应用重新解析”这个强假设**：RST 只促使重连，应用可能继续用缓存的假 IP。既然要支持 Mail 长连接，fake-IP 映射持久化应放在 P1，而不是 P2。
-  - [ ] 扩展重启后加载持久化表；对“198.18/15 无映射”的包，回 RST/ICMP 只是辅助手段，不能作为唯一恢复路径。
+  - [x] **删除“RST 会让应用重新解析”这个强假设**：RST 只促使重连，应用可能继续用缓存的假 IP。既然要支持 Mail 长连接，fake-IP 映射持久化应放在 P1，而不是 P2。
+  - [x] 扩展重启后加载持久化表；对“198.18/15 无映射”的包，回 RST/ICMP 只是辅助手段，不能作为唯一恢复路径。
 - [ ] **验收**：
   - [ ] 建立 IMAP 长连接，空闲 >5 分钟，期间制造 >8192 条 fake-IP/回程记录，长连接仍能收信。
   - [ ] `sdpne.log` 不再出现 `回程 NAT 表已满，清空重建` 后大批连接 RST。
-  - [ ] 重启扩展后，Mail 仍能用持久化的 fake-IP 映射恢复，而不是长时间连 `198.18.x`。
-  - [ ] 池满/表满时日志明确“拒绝新分配/新连接”，而不是静默删旧连接。
+  - [x] 重启扩展后，`imap.gmail.com` 仍返回 `198.18.3.8`，日志有 `fake-ip 持久化恢复 13 条`。
+  - [x] 池满/表满时代码明确“拒绝新分配/新连接”，不再 `removeAll`；实际池满注入测试未做。
 
 ### P1-2 每包日志改为真正采样
 
 - [ ] **问题**：`PacketDispatcher.swift:1048` 的 `if hit != nil || shouldLogPacket(seq)` 对所有 fake-IP 包都写日志，绕过 1/2000 采样。
 - [ ] **改法**：
-  - [ ] 条件改为只 `shouldLogPacket(seq)`；如需观察 fake-IP，单独按“每 N 条新连接”采样。
+  - [x] 条件改为只 `shouldLogPacket(seq)`；如需观察 fake-IP，单独按“每 N 条新连接”采样。
   - [ ] `Diag.log` 移出 `pump` 热路径；高频日志用无锁环形缓冲，后台批量落盘。
 - [ ] **验收**：
   - [ ] 大流量下载时 `pump` 日志不超过 1/2000；CPU/磁盘写入明显下降。
@@ -306,9 +326,9 @@ lsof -nP -iTCP:11096
 
 - [ ] **问题**：`MergedProvider.swift:415` 对新增引擎注册 `writeToFlow`，绕过 `SourceRewriter` 和 fake NAT。
 - [ ] **改法**：
-  - [ ] 抽一个 `PacketDispatcher.attach(engine:)`，内部安装与 `start` 相同的 handler：源地址改写、fake NAT 还原、`writePackets` 返回值检查。
-  - [ ] `startTunnel` 与 `applyConfiguration` 都调用它，禁止在 `MergedProvider` 里裸写 `writeToFlow`。
-  - [ ] 新引擎同时注册 `setNetworkChangeHandler`，与冷启动一致。
+  - [x] 抽出 `PacketDispatcher.installOutboundHandler(for:)`，内部安装与 `start` 相同的 handler：源地址改写、fake NAT 还原、`writePackets` 返回值检查。
+  - [x] `startTunnel` 与 `applyConfiguration` 都调用它，禁止在 `MergedProvider` 里裸写 `writeToFlow`。
+  - [x] 新引擎同时注册 `setNetworkChangeHandler`，与冷启动一致。
 - [ ] **验收**：
   - [ ] 运行中新增 WG/TS 节点，节点可用，回程不 RST；无需重启隧道。
 

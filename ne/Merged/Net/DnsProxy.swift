@@ -8,7 +8,7 @@ import Foundation
 ///
 /// 分配策略：从 `198.18.0.0/16` 里顺序取，跳过首尾与 DNS 自身地址。
 /// 同一域名复用同一个假 IP，保证连接复用场景下反查结果稳定。
-final class FakeIPPool {
+final class FakeIPPool: @unchecked Sendable {
     /// 假 IP 段。用 198.18.0.0/16（RFC 2544 基准测试保留段）——
     /// Surge / Clash / mihomo 都用这里，是事实标准。
     static let networkPrefix = "198.18."
@@ -25,9 +25,21 @@ final class FakeIPPool {
     /// 不会因为归零而把仍在用的地址分给别人。
     private var cursor: UInt32 = 0
 
-    /// 地址有效期。上游 TTL 通常更长，但假 IP 只需覆盖「应用到建连」
-    /// 这段窗口；过期回收可避免表无限增长。
+    /// 地址有效期。只作为诊断/持久化字段保留；**不再按 TTL 回收**。
+    /// 长连接（IMAP/WebSocket）可能空闲几十分钟，应用还会缓存 A 记录；
+    /// 过期就删会让域名规则失效、回程源地址无法还原。
     private let ttl: TimeInterval = 300
+
+    /// 持久化文件：扩展重启后仍能识别应用缓存的假 IP。
+    private let fileURL: URL? = SharedStore.dataDirectory?
+        .appendingPathComponent("fakeip.json")
+    private let saveQueue = DispatchQueue(label: "com.alick.sdp.fakeip.save")
+    private var saveScheduled = false
+    private var dirty = false
+
+    init() {
+        loadFromDisk()
+    }
 
     // MARK: - 分配
 
@@ -36,7 +48,10 @@ final class FakeIPPool {
     /// 分配策略是「找第一个未被占用的地址」，而不是自增计数。
     /// 自增计数在扩展重启后会归零，把仍在用的地址重新分给别的域名；
     /// 此时应用侧的 DNS 缓存还记着旧映射，连过去就落到错误目标上。
-    func allocate(domain: String) -> String {
+    ///
+    /// 池满时返回 nil，由 DnsProxy 回 SERVFAIL。**不回收仍可能被
+    /// 长连接使用的旧地址**——那会把活跃连接的回程改到别的域名。
+    func allocate(domain: String) -> String? {
         let key = domain.lowercased()
         lock.lock(); defer { lock.unlock() }
 
@@ -46,34 +61,25 @@ final class FakeIPPool {
         // .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
         let base: UInt32 = 0x0300
         let capacity: UInt32 = 0x10000 - base
-        var ip: String?
+        var assigned: String?
         for i in 0..<capacity {
             let idx = (cursor &+ i) % capacity
             let ipU32 = base &+ idx
             let candidate = "198.18.\((ipU32 >> 8) & 0xFF).\(ipU32 & 0xFF)"
             if byFakeIP[candidate] == nil {
                 cursor = (idx &+ 1) % capacity
-                ip = candidate
+                assigned = candidate
                 break
             }
         }
-        var assigned: String
-        if let picked = ip {
-            assigned = picked
-        } else {
-            // 池满：回收最旧的一条。真实使用中几乎不可能发生
-            // （65536 个地址），但宁可有确定行为也不要返回空。
-            let oldest = byFakeIP.min { $0.value.expires < $1.value.expires }
-            if let (oldIP, entry) = oldest {
-                byFakeIP.removeValue(forKey: oldIP)
-                byDomain.removeValue(forKey: entry.domain)
-            }
-            let ipU32 = base
-            assigned = "198.18.\((ipU32 >> 8) & 0xFF).\(ipU32 & 0xFF)"
+        guard let assigned else {
+            Diag.log("dns", "假 IP 池已满，拒绝为 \(key) 分配（不回收活跃地址）")
+            return nil
         }
 
         byDomain[key] = assigned
         byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
+        markDirtyLocked()
         return assigned
     }
 
@@ -84,6 +90,7 @@ final class FakeIPPool {
         guard let fake = byDomain[key], var entry = byFakeIP[fake] else { return }
         entry.realIPs = ips
         byFakeIP[fake] = entry
+        markDirtyLocked()
     }
 
     // MARK: - 反查
@@ -120,17 +127,65 @@ final class FakeIPPool {
     ///
     /// 池子有 65532 个地址，正常使用远达不到；留 1/8 余量作为触发阈值。
     func evictExpired() {
-        lock.lock(); defer { lock.unlock() }
-        guard byFakeIP.count > 8192 else { return }
-        let now = Date()
-        var dead: [String] = []
-        for (fake, entry) in byFakeIP where entry.expires < now {
-            dead.append(fake)
-        }
-        for fake in dead {
-            if let e = byFakeIP.removeValue(forKey: fake) {
-                byDomain.removeValue(forKey: e.domain)
+        // 故意不做 TTL 回收：池子是 64768 个地址，正常使用到不了满；
+        // 一旦按 TTL 删除，空闲的 IMAP/WebSocket 长连接会失去反查，
+        // 应用缓存的假 IP 也没有回程还原。池满时 allocate 返回 nil，
+        // 由 DNS 层回 SERVFAIL，而不是牺牲已有连接。
+    }
+
+    private func markDirtyLocked() {
+        dirty = true
+        guard !saveScheduled else { return }
+        saveScheduled = true
+        saveQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.saveScheduled = false
+            guard self.dirty else { self.lock.unlock(); return }
+            self.dirty = false
+            let entries: [[String: Any]] = self.byFakeIP.map { fake, value in
+                [
+                    "domain": value.domain,
+                    "fake": fake,
+                    "realIPs": value.realIPs,
+                    "expires": value.expires.timeIntervalSince1970,
+                ]
             }
+            self.lock.unlock()
+            self.writeToDisk(entries)
+        }
+    }
+
+    private func writeToDisk(_ entries: [[String: Any]]) {
+        guard let fileURL else { return }
+        let payload: [String: Any] = ["version": 1, "entries": entries]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload,
+                                                     options: [.sortedKeys]) else { return }
+        do {
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            Diag.log("dns", "fake-ip 持久化失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = obj["entries"] as? [[String: Any]] else { return }
+        var loaded = 0
+        for e in entries {
+            guard let domain = e["domain"] as? String, !domain.isEmpty,
+                  let fake = e["fake"] as? String, fake.hasPrefix(Self.networkPrefix),
+                  let realIPs = e["realIPs"] as? [String] else { continue }
+            let expires = (e["expires"] as? Double).map(Date.init(timeIntervalSince1970:))
+                ?? Date().addingTimeInterval(ttl)
+            byDomain[domain] = fake
+            byFakeIP[fake] = (domain, realIPs, expires)
+            loaded += 1
+        }
+        if loaded > 0 {
+            Diag.log("dns", "fake-ip 持久化恢复 \(loaded) 条")
         }
     }
 
@@ -293,7 +348,11 @@ final class DnsProxy {
                 Diag.log("dns", "\(domain) → \(realIPs.joined(separator: ","))")
             }
             if wantsFake, !realIPs.isEmpty {
-                let fake = self.pool.allocate(domain: domain)
+                guard let fake = self.pool.allocate(domain: domain) else {
+                    // 池满：明确失败，不回收活跃地址。
+                    completion(nil)
+                    return
+                }
                 self.pool.setRealIPs(domain: domain, ips: realIPs)
                 if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
                     Diag.log("dns", "\(domain) ⇒ 假IP \(fake) (真实 \(realIPs.first ?? "?"))")
