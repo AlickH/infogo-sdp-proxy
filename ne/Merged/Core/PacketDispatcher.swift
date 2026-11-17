@@ -249,11 +249,13 @@ final class PacketDispatcher {
         lock.unlock()
         fakeNATLock.lock()
         let natCount = fakeNAT.count
+        let flowNatCount = fakeFlowNAT.count
         fakeNATLock.unlock()
         return [
             "dnsUpstreams": upstreams,
             "fakeIPCount": fakeIPPool.count,
             "fakeNATCount": natCount,
+            "fakeFlowNATCount": flowNatCount,
             "inboundPackets": inSeq,
             "outboundPackets": outSeq,
         ]
@@ -505,6 +507,7 @@ final class PacketDispatcher {
     /// 回收过期的假 IP 映射。由诊断定时器周期性调用——
     /// 否则这张表只增不减，扩展长期运行会越占越多。
     func sweepFakeIPs() {
+        sweepFakeFlows()
         let before = fakeIPPool.count
         fakeIPPool.evictExpired()
         let after = fakeIPPool.count
@@ -1321,7 +1324,11 @@ final class PacketDispatcher {
     /// **用独立锁**：这张表在热路径上（每个假 IP 包的去程与回程都要访问），
     /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
     private var fakeNAT: [String: String] = [:]
-    private var fakeFlowNAT: [String: String] = [:]
+    private struct FlowNAT {
+        let fakeIP: String
+        var lastSeen: Date
+    }
+    private var fakeFlowNAT: [String: FlowNAT] = [:]
     private let fakeNATLock = NSLock()
 
     /// 按连接记录内核为 L3 引擎选择的源地址。
@@ -1376,13 +1383,27 @@ final class PacketDispatcher {
 
     private func noteFakeFlow(_ key: String, fakeIP: String) {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        guard fakeFlowNAT.count < Self.fakeNATLimit else { return }
-        fakeFlowNAT[key] = fakeIP
+        if fakeFlowNAT[key] == nil, fakeFlowNAT.count >= Self.fakeNATLimit { return }
+        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeen: Date())
     }
 
     private func fakeFlowLookup(_ key: String) -> String? {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        return fakeFlowNAT[key]
+        guard var entry = fakeFlowNAT[key] else { return nil }
+        entry.lastSeen = Date()
+        fakeFlowNAT[key] = entry
+        return entry.fakeIP
+    }
+
+    /// 清理 10 分钟没有回程的 flow 映射。活跃连接每个回程包都会刷新
+    /// lastSeen，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
+    private func sweepFakeFlows() {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        let cutoff = Date().addingTimeInterval(-600)
+        let before = fakeFlowNAT.count
+        fakeFlowNAT = fakeFlowNAT.filter { $0.value.lastSeen >= cutoff }
+        let removed = before - fakeFlowNAT.count
+        if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
     }
 
     private func flowKey(packet: Data, engine: String, outbound: Bool) -> String? {

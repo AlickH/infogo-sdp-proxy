@@ -2088,3 +2088,14 @@ network settings 实际是否带代理；与 App 保存的期望值分开。
 
 这样多个域名共享同一个真实 IP 时不会互相覆盖。表仍有 8192 上限；满时
 只跳过五元组记录，不影响已有 realIP 映射。已编译，安装后验证。
+
+### 53.1 fakeFlowNAT 活跃刷新/回收（2026-11-18）
+
+`fakeFlowNAT` 从 `String -> String` 改为 `String -> (fakeIP,lastSeen)`：
+
+- 回程包命中时刷新 `lastSeen`
+- `sweepFakeIPs()` 每轮清理 10 分钟没有回程的 flow 条目
+- 活跃 TCP/UDP 连接持续收到回程包，不会被误删
+- `state.metrics` 增加 `fakeFlowNATCount`
+
+已编译，安装后验证。
