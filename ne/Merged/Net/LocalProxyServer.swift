@@ -682,8 +682,10 @@ final class LocalProxyServer: @unchecked Sendable {
             dialer.connect(host: host, port: port, queue: .global()) { result in
                 switch result {
                 case .success(let stream):
+                    LatencyStore.shared.recordSuccess(policy)
                     cont.resume(returning: ProxyStreamBridge(stream: stream))
                 case .failure(let e):
+                    LatencyStore.shared.recordFailure(policy)
                     cont.resume(throwing: e)
                 }
             }

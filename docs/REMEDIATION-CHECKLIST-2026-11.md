@@ -1021,3 +1021,16 @@ load-balance「LBTest」→「sdp」
 ```
 
 轮询已生效；502 是因为组里混入了当前不可用的 sdp。P2 策略组的健康检查/全失败行为仍需继续完善。
+
+### 19.3 本地代理健康记录
+
+`LocalProxyServer.dialStream` 成功/失败时调用：
+
+```swift
+LatencyStore.shared.recordSuccess(policy)
+LatencyStore.shared.recordFailure(policy)
+```
+
+这样本地 HTTP/SOCKS 路径选中的流式节点也会进入失败冷却，供 fallback/load-balance/url-test 使用。
+
+实测 `LBTest=[AWS, sdp]` 仍出现 AWS/sdp 交替，因为 `sdp` 是隧道型引擎，本地代理对它返回 `needsTunnel`，不经过 `dialStream`，所以没有被记录为失败；策略组混合隧道/流式节点时的健康检查仍需补齐。
