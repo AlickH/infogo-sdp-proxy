@@ -1367,7 +1367,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         return nil
     }
 
-    /// 是否流式代理类型（相对 sdp / wg / ts / openvpn / masque L3 等隧道而言）
+    /// 是否流式代理类型（相对 wg / ts / zt / et / openvpn / masque 等 L3 隧道而言）
     static func isStreamType(_ type: String) -> Bool {
         let t = type.lowercased()
         if t == "wireguard" || t == "wg"
