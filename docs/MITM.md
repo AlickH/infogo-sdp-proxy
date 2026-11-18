@@ -362,11 +362,14 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/BodyStore.swift` | body 落盘：单条/会话限额、超限截断、文本判定、重启恢复已用量、保留期清理 | 同上 + 端到端自检（真实响应 body 回读） |
 | `ne/Capture/HeaderStore.swift` | 头存储与脱敏：默认关闭、默认对 Authorization/Cookie/Set-Cookie 等替换为 `***`、超限整侧不存 | 同上 + 端到端自检（真实凭证头脱敏，导出无明文） |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
+| `ne/MITM/MITMConfig.swift` | `mitm` 配置解析与校验：host list、h2、QUIC 阻断、capture override；空 hostname / 非法条目 / 类型错误全部报出 | `run-mitm-selftest.sh`（配置解析 20 项） |
+| `ne/Capture/CaptureConfig.swift` | `capture` 配置：filter/limits/bodies/headers/retention；交叉校验矛盾限额 | 同上 |
+| `ne/Pipeline/RewriteConfig.swift` | `rewrite` 规则解析与编译：id 唯一、正则预编译、host 匹配、与 MITM 名单的「不可达」检查 | 同上 |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 127 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 150 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
 ./scripts/run-mitm-proxy-selftest.sh   # 20 项，端到端 + 规则拒绝 + 事务 + body 落盘 + 头脱敏
 ```
@@ -762,6 +765,11 @@ URL-REGEX,^https://example\.com/(ad|track),DIRECT
 ---
 
 ## 8. 配置格式
+
+> 解析入口已实现（`MITMConfig.parse` / `CaptureConfig.parse` /
+> `RewriteConfig.parse`），输入是 `ne-config.json` 里的 `[String: Any]`——与
+> 现有 `cfg` 的用法一致，NE 不需要理解 YAML。主 App 负责把 profile 的
+> MITM/capture/rewrite 段展开成这几个对象。
 
 Profile 仍是 Clash 兼容 YAML；新增顶层块：
 

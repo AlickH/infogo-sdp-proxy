@@ -1,0 +1,157 @@
+import Foundation
+
+/// 一条 HTTP 改写规则。
+///
+/// ## 为什么和路由规则分开
+///
+/// 路由规则决定「这条流量走哪个出口」，改写规则决定「这条请求/响应长什么样」。
+/// 混在一个列表里会出现「URL-REGEX 命中 REJECT 和 URL 改写谁先」这种没有意义
+/// 的顺序问题：它们作用在不同的阶段，不能互相覆盖。
+struct RewriteRule: Identifiable, Equatable {
+    enum Kind: String, Equatable {
+        /// 改写请求 URL（可重定向到别的 host/路径）。
+        case url
+        /// 改写请求头。
+        case requestHeader = "header-request"
+        /// 改写响应头。
+        case responseHeader = "header-response"
+        /// 命中后直接返回本地内容，不再请求上游。
+        case mapLocal = "map-local"
+    }
+
+    /// 稳定标识，用于日志、UI 开关与命中统计。重复 id 会让「哪条规则生效」
+    /// 无法解释，所以解析时拒绝重复。
+    let id: String
+    let kind: Kind
+    /// 匹配用的正则（对完整 URL）。
+    let match: String
+    /// 替换目标：URL 重写是替换模板（支持 `$1`），header 改写成 `Name: Value`，
+    /// map-local 是本地文件路径或 `inline:` 前缀的内联内容。
+    let replace: String
+    /// 只对这些 host 生效；空表示全部。空 hosts 需要 MITM 覆盖才能生效。
+    let hosts: [String]
+    let enabled: Bool
+}
+
+/// 改写规则集合（`ne-config.json` 的 `rewrite` 数组）。
+struct RewriteConfig: Equatable {
+    var rules: [RewriteRule] = []
+
+    func compiled() -> RewriteRuleSet {
+        RewriteRuleSet(rules: rules)
+    }
+
+    // MARK: - 解析
+
+    static func parse(_ raw: Any?) -> (config: RewriteConfig, issues: [ConfigIssue]) {
+        var config = RewriteConfig()
+        var issues: [ConfigIssue] = []
+        guard let raw else { return (config, issues) }
+        guard let list = raw as? [[String: Any]] else {
+            issues.append(.error("rewrite", "期望对象数组，得到 \(type(of: raw))；已忽略"))
+            return (config, issues)
+        }
+
+        var seenIDs = Set<String>()
+        for (index, item) in list.enumerated() {
+            let path = "rewrite[\(index)]"
+            guard let kindRaw = item["kind"] as? String
+                    ?? item["type"] as? String,
+                  let kind = RewriteRule.Kind(rawValue: kindRaw.lowercased()) else {
+                issues.append(.error(path + ".kind",
+                                     "未知的改写类型「\(item["kind"] ?? item["type"] ?? "")」；已跳过"))
+                continue
+            }
+            guard let id = (item["id"] as? String)?.trimmingCharacters(in: .whitespaces),
+                  !id.isEmpty else {
+                issues.append(.error(path + ".id", "缺少 id；已跳过"))
+                continue
+            }
+            guard seenIDs.insert(id).inserted else {
+                issues.append(.error(path + ".id", "id「\(id)」重复；已跳过"))
+                continue
+            }
+            guard let match = item["match"] as? String, !match.isEmpty else {
+                issues.append(.error(path + ".match", "缺少 match 正则；已跳过"))
+                continue
+            }
+            guard let replace = item["replace"] as? String, !replace.isEmpty else {
+                issues.append(.error(path + ".replace", "缺少 replace；已跳过"))
+                continue
+            }
+            // 正则必须在加载时编译：否则运行时每条请求都要处理一次失败，
+            // 用户也看不到「这条规则其实写错了」。
+            do {
+                _ = try NSRegularExpression(pattern: match)
+            } catch {
+                issues.append(.error(path + ".match",
+                                     "正则无法编译：\(error.localizedDescription)；已跳过"))
+                continue
+            }
+            let hosts = (item["hosts"] as? [String])?
+                .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty } ?? []
+            let enabled = (item["enabled"] as? Bool) ?? true
+            config.rules.append(RewriteRule(id: id, kind: kind, match: match,
+                                            replace: replace, hosts: hosts,
+                                            enabled: enabled))
+        }
+        return (config, issues)
+    }
+
+    /// 找出「配了但永远不会生效」的规则：启用了，但 hosts 都不在 MITM 解密
+    /// 名单里。没有 MITM 就拿不到明文 URL，改写无从谈起。
+    func unreachable(mitm: MITMConfig) -> [RewriteRule] {
+        rules.filter { rule in
+            guard rule.enabled, !rule.hosts.isEmpty else { return false }
+            return !rule.hosts.contains { mitm.hostList.shouldIntercept(host: $0, port: 443) }
+        }
+    }
+}
+
+/// 编译后的改写规则集：正则只编译一次。
+struct RewriteRuleSet {
+    struct Compiled {
+        let rule: RewriteRule
+        let regex: NSRegularExpression?
+    }
+
+    private let items: [Compiled]
+
+    init(rules: [RewriteRule]) {
+        self.items = rules.map { rule in
+            // 解析阶段已经保证能编译；这里再失败说明有人绕过 parse 构造了
+            // 非法规则，按不命中处理而不是崩溃。
+            Compiled(rule: rule, regex: try? NSRegularExpression(pattern: rule.match))
+        }
+    }
+
+    var isEmpty: Bool { items.isEmpty }
+
+    /// 找出对某个 URL/host 生效的规则，按书写顺序。
+    ///
+    /// 返回多条而不是一条：URL 重写与 header 改写可以同时命中，顺序由调用方
+    /// 按 `RewriteRule.Kind` 的固定阶段执行（见 docs/MITM.md 的改写顺序）。
+    func matched(url: String, host: String) -> [RewriteRule] {
+        let lowerHost = host.lowercased()
+        return items.compactMap { item in
+            guard item.rule.enabled else { return nil }
+            if !item.rule.hosts.isEmpty {
+                // 支持前缀通配 `*.example.com`，与 host list 的语义保持一致。
+                let allowed = item.rule.hosts.contains { pattern in
+                    if pattern.hasPrefix("*.") {
+                        return lowerHost.hasSuffix(String(pattern.dropFirst(1)))
+                    }
+                    return lowerHost == pattern
+                }
+                guard allowed else { return nil }
+            }
+            guard let regex = item.regex else { return nil }
+            let range = NSRange(url.startIndex..<url.endIndex, in: url)
+            guard regex.firstMatch(in: url, options: [], range: range) != nil else {
+                return nil
+            }
+            return item.rule
+        }
+    }
+}

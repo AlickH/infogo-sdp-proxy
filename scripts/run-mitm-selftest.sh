@@ -26,6 +26,9 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
     ne/Capture/CaptureReader.swift \
+    ne/Capture/CaptureConfig.swift \
+    ne/MITM/MITMConfig.swift \
+    ne/Pipeline/RewriteConfig.swift \
     Tools/MITMSelfTest.swift \
     -o "$BIN"
 
