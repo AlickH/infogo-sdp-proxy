@@ -60,6 +60,12 @@ echo "编译 Tsbridge: target=$TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
 #
 # zerotier / easytier / mieru / openvpn 这些是**独有的能力**，不砍。
 TAGS="${TSBRIDGE_TAGS:-nomihomo}"
+# mihomo（GPLv3）已从本项目移除。只允许 nomihomo；不能再用 full 标签
+# 编出带 mihomo 的 framework，否则 App Store/闭源分发会违法。
+case " $TAGS " in
+    *" nomihomo "*) ;;
+    *) echo "错误：只允许 nomihomo 构建（当前 TSBRIDGE_TAGS=${TAGS}）" >&2; exit 1 ;;
+esac
 echo "构建标签: $TAGS"
 gomobile bind -target="$TARGET" -tags="$TAGS" -o "$OUT" tsbridge
 

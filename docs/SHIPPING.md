@@ -2,13 +2,15 @@
 
 ## 1. 选择构建
 
-| 构建 | 命令 | mihomo/GPL | 适用 |
-|---|---|---|---|
-| **lite（推荐发行）** | `./scripts/build-app-lite.sh` | 不含 | App Store / 闭源分发；订阅里的原生协议全部可用 |
-| full（默认） | `xcodegen generate && xcodebuild ... -target SDP` | 含 GPLv3 | 内部使用；长尾协议回退；公开分发需 GPLv3 合规 |
+只有一种构建：lite（`nomihomo`）。mihomo 已移除，不再提供 full/GPL 构建。
 
-lite 脚本会临时把 `Vendor/Tsbridge.xcframework` 换成 nomihomo 版本，构建完自动恢复 full。
-产物：`build/lite/SDP.app`（未签名，2.9MB App + 53MB NE）。
+```bash
+./scripts/build-app-lite.sh
+```
+
+脚本先构建 lite framework，临时替换 `Vendor/Tsbridge.xcframework`，构建 App 后
+恢复原 framework。产物：`build/lite/SDP.app`（未签名，2.9MB App + 53MB NE）。
+`scripts/build-xcode.sh` 会在打包前检查 SDPNE 中 `metacubex/mihomo` 必须为 0。
 
 ### 签名 / 公证 / 安装
 
@@ -30,18 +32,18 @@ NOTARIZE=0 ./scripts/sign-app-lite.sh
   Network Extension 能力/Developer ID profile，这要 ASC API（被团队协议阻塞）
   或 Xcode/门户手工改。当前本机回退到 Development 构建可正常起 NE。
 
-> 2026-11-15 重新构建：已包含 EasyTier 真实 UDP 修复（`isComplete`）、
-> Snell v6 unshaped、路由表自检。lite NE 53MB / mihomo strings 0；
-> full Release NE 84MB / 8707。
+> 2026-11-18：原生 TrustTunnel（H2 + TCP/UDP）已接入；mihomo 回退已删除。
+> SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0。
 
-lite 下不可用（会明确报错/不注册）：mieru、sudoku、shadowquic、openvpn、masque、
-Snell 的 http/tls obfs 与 v6、HY2 以外的 mihomo-only 变体。
+未原生化、会明确报错/不注册的变体：TrustTunnel H3、VMess http-upgrade/early data、
+VLESS XHTTP、SSR 非 origin/plain、Snell 部分 obfs/v6 模式、部分 SS plugin、
+Mieru 非 TCP、TUIC 部分变体。
 
 ## 2. 签名 / 分发
 
 - 用自己的 Developer ID / App Store 证书签名 `SDP.app` 与内嵌的 `SDPNE.appex`；
 - 附带 `Vendor/*LICENSE` 与 `*NOTICE*`（MPL/MIT/BSD 义务）；
-- 不要提交 full 构建到 App Store（mihomo GPLv3）。
+- 不要重新引入 mihomo/full GPL 构建；`build-tsbridge.sh` 只接受 `nomihomo`。
 
 ## 3. 真机验证清单（必须做）
 

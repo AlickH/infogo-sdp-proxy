@@ -1,5 +1,9 @@
 # 项目状态快照
 
+> 2026-11-18：mihomo/Go 回退已移除，TrustTunnel 已原生（H2/TCP/UDP）。
+> 本文部分历史段落（“仍走 Go”等）是旧状态，当前架构以 `docs/ARCHITECTURE.md`
+> 与 `docs/LICENSE-AUDIT.md` 为准。
+
 > 截至提交 `b91be87`（`build: lite Developer ID 签名/安装脚本；公证受 ASC 团队协议阻塞`）。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 

@@ -31,6 +31,17 @@ xcodebuild build \
 APP="$DD/Build/Products/Release/Flame.app"
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }
 
+# 硬性门禁：SDPNE 里不允许出现 mihomo（GPLv3）。少了这道检查，
+# 有人拿 full framework 也能编出闭源产物。
+NE_BIN="$APP/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE"
+[ -f "$NE_BIN" ] || { echo "SDPNE 产物不存在: $NE_BIN" >&2; exit 1; }
+MIHOMO_STRINGS=$(strings -a "$NE_BIN" | grep -c 'metacubex/mihomo' || true)
+if [ "$MIHOMO_STRINGS" -ne 0 ]; then
+    echo "错误：SDPNE 含 $MIHOMO_STRINGS 处 mihomo 符号。只能使用 nomihomo framework。" >&2
+    exit 1
+fi
+echo "==> mihomo 检查通过（0 处）"
+
 echo "==> 打包到 $OUT"
 rm -rf "$OUT"
 mkdir -p "$(dirname "$OUT")"

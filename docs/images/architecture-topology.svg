@@ -91,7 +91,7 @@
 <text x="210.0" y="834.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">UDP 分路（不走 hev）</text>
 <text x="210.0" y="851.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">上游有原生 udpTransport：</text>
 <text x="210.0" y="868.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">按 5-tuple 直接分流</text>
-<text x="210.0" y="885.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">Go 回退：无 SOCKS UDP</text>
+<text x="210.0" y="885.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">未原生化变体：注册失败</text>
 <path d="M 870 720 L 870 790" fill="none" stroke="#b35c00" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrowAccent)"/>
 <text x="880" y="755" text-anchor="start" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#8a4600" stroke="#ffffff" stroke-width="4" paint-order="stroke">AF 头 + IP 包</text>
 <rect x="740" y="790" width="260" height="64" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
@@ -109,26 +109,18 @@
 <rect x="1160" y="800" width="280" height="84" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
 <text x="1300.0" y="825.0" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">原生 Swift dialer</text>
 <text x="1300.0" y="842.0" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">SDP / VLESS / VMess / Trojan</text>
-<text x="1300.0" y="859.0" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">SS / Hysteria / TUIC / …</text>
-<rect x="1160" y="910" width="280" height="66" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
-<text x="1300.0" y="934.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">Go 回退</text>
-<text x="1300.0" y="951.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">mihomo 长尾协议</text>
+<text x="1300.0" y="859.0" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">SS / Hysteria / TUIC / TrustTunnel</text>
 <path d="M 1000 1002 L 1080 1002 L 1080 842 L 1160 842" fill="none" stroke="#b35c00" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrowAccent)"/>
-<path d="M 1080 1002 L 1080 943 L 1160 943" fill="none" stroke="#b35c00" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrowAccent)"/>
 <circle cx="1080" cy="1002" r="3.2" fill="#333"/>
-<text x="1092" y="900" text-anchor="start" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#8a4600" stroke="#ffffff" stroke-width="4" paint-order="stroke">按上游类型</text>
+<text x="1092" y="900" text-anchor="start" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#8a4600" stroke="#ffffff" stroke-width="4" paint-order="stroke">原生拨号</text>
 <rect x="1540" y="500" width="300" height="64" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
 <text x="1690.0" y="523.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">BoringSSL / Network TLS</text>
 <text x="1690.0" y="540.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">TLS 1.3</text>
 <rect x="1540" y="590" width="300" height="64" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
 <text x="1690.0" y="613.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">SwiftQUIC</text>
 <text x="1690.0" y="630.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">Hysteria / TUIC / MASQUE</text>
-<rect x="1540" y="680" width="300" height="64" rx="10" fill="#ffffff" stroke="#3a3a3a" stroke-width="1.6"/>
-<text x="1690.0" y="703.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">mihomo core</text>
-<text x="1690.0" y="720.5" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#555">Go 回退出口</text>
 <path d="M 1440 842 L 1468 842 L 1468 532 L 1540 532" fill="none" stroke="#333" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
 <path d="M 1440 842 L 1484 842 L 1484 622 L 1540 622" fill="none" stroke="#333" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
-<path d="M 1440 943 L 1502 943 L 1502 712 L 1540 712" fill="none" stroke="#333" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow)"/>
 <rect x="1540" y="850" width="160" height="70" rx="10" fill="#f7f7f7" stroke="#999" stroke-width="1.6" stroke-dasharray="5 4"/>
 <text x="1620.0" y="886.0" text-anchor="middle" dominant-baseline="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" fill="#1f1f1f">代理服务器</text>
 <rect x="1720" y="850" width="160" height="70" rx="10" fill="#f7f7f7" stroke="#999" stroke-width="1.6" stroke-dasharray="5 4"/>

@@ -1,63 +1,84 @@
-# 许可证审计（2026-11-15）
+# 许可证审计（2026-11-18）
 
-范围：App + SDPNE + `tsbridge` Go framework + `SDPTransport` 静态库 +
-Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链接进产物**（Xray 现在只作为 REALITY 自检的服务端，`Tools/XrayServer` 单独编译）。
+范围：App + SDPNE + `Tsbridge` Go framework + `SDPTransport` 静态库 +
+Vendored SpotierCore。测试用的 sing-box / mihomo / Xray 二进制**不链接进产物**
+（Xray 只作为 REALITY 自检的服务端，`Tools/XrayServer` 单独编译）。
 
-## 两种构建
+## 唯一构建：lite（nomihomo）
+
+mihomo（GPLv3）已从本项目移除，不再提供 full GPL 构建：
 
 | 构建 | 标签 | mihomo（GPLv3） | 用途 |
 |---|---|---|---|
-| full（默认） | `no_tailscale` | 链接 | 覆盖全部协议；分发需 GPLv3 合规 |
-| lite | `no_tailscale,nomihomo` | **不链接** | App Store / 闭源分发；原生协议可用，长尾协议明确报错 |
+| lite | `nomihomo` | **不链接** | 唯一发布构建；App Store / 闭源分发 |
+
+`scripts/build-tsbridge.sh` 默认 `nomihomo`，并且只接受包含 `nomihomo` 的标签；
+`scripts/build-xcode.sh` 在打包前检查 SDPNE 的 `metacubex/mihomo` 字符串必须为 0。
 
 ## 关键组件
 
-| 组件 | 版本 | 许可证 | 构建 | 说明 |
-|---|---|---|---|---|
-| zerotier-go | 20260813 | MPL-2.0 | lite+full | ZeroTier 引擎 |
-| Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | lite+full | Tailscale 引擎 |
-| Hysteria 协议 | 按 app/v2.14.0、app/v1.3.5 | MIT | 不再链接 | 只读线上格式（core/internal/protocol、extras/obfs、cs/protocol.go）；客户端自写 ObjC++，go.mod 已无 apernet/hysteria |
-| libssh2 | 1.11.1 | BSD-3-Clause | lite+full | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
-| golang.org/x/crypto | v0.58.0 | BSD-3-Clause | lite+full | Tailscale 等的传递依赖；Snell 的 Argon2id/ChaCha20 已改为 Swift（BLAKE2b + CryptoKit） |
-| nghttp2（客户端会话） | v1.71.0 | MIT | 已不再链接 | MASQUE `network: h2` 改用自写 `HTTP2Client.swift` |
-| utls | 传递依赖 | BSD-3 | lite+full | 仅 **测试工具**（Xray-core 测试服务端）使用，不链接进 App |
-| BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport | 静态库；未被 Swift 引用时不拉入 |
-| ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | 已不再链接 | SwiftQUIC 迁移后只剩许可证文本，不再编入 SDPTransport |
-| SpotierCore | vendored | MIT | lite+full | EasyTier Swift 内核 |
-| mihomo | v1.19.34 | **GPLv3** | **仅 full** | 长尾协议回退 |
-| Go stdlib | 1.27.x | BSD-3 | lite+full | |
+| 组件 | 版本 | 许可证 | 说明 |
+|---|---|---|---|
+| zerotier-go | 20260813 | MPL-2.0 | ZeroTier 引擎 |
+| Tailscale (tsnet) | v1.104.5 | BSD-3-Clause | Tailscale 引擎 |
+| Hysteria 协议 | 按 app/v2.14.0、app/v1.3.5 | MIT | 只读线上格式；客户端自写 |
+| libssh2 | 1.11.1 | BSD-3-Clause | SSH 出站（`Vendor/libssh2`，BoringSSL 后端） |
+| golang.org/x/crypto | v0.58.0 | BSD-3-Clause | Tailscale 等的传递依赖 |
+| nghttp2（客户端会话） | v1.71.0 | MIT | 已不再链接；MASQUE h2 用自写 `HTTP2Client.swift` |
+| BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport 静态库 |
+| ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SwiftQUIC 迁移后不再编入 |
+| SpotierCore | vendored | MIT | EasyTier Swift 内核 |
+| TrustTunnel 协议 | 公开协议 | Apache-2.0 | 原生实现只依据公开协议；未复制 mihomo/GPL 代码 |
+| mihomo | — | — | **已移除**，不再链接 |
+| Go stdlib | 1.27.x | BSD-3 | lite |
 
 ## 可复核证据
 
-- `go list -deps ./...`（full）包含 **119** 个 `metacubex/mihomo` 包；
-  `go list -deps -tags 'no_tailscale nomihomo'` 为 **0**。
-- lite（nomihomo）framework **124MB** / SDPNE Release **36MB**（移除 Xray-core 后实测）；full（含 mihomo）未重新测量。
-- `strings` full framework 中 `metacubex/mihomo` 命中 **44,024** 次，lite 为 **0**；
-  full SDPNE Release 命中 8,707 次，lite SDPNE 为 **0**。
-- 许可证文本：`Vendor/zerotier-go-LICENSE`、
-  `Vendor/Hysteria-LICENSE`、`Vendor/Tailscale-LICENSE`、
-  `Vendor/BoringSSL-LICENSE`、`Vendor/ngtcp2-LICENSE`、
-  `Vendor/nghttp3-LICENSE`、`Vendor/nghttp2-LICENSE`；
-  `Vendor/SpotierCore/LICENSE`。
-- NOTICE：`Zerotier-NOTICE.txt`、
-  `Hysteria-NOTICE.txt`、`Tailscale-NOTICE.txt`、`TransportLibs-NOTICE.txt`。
+```bash
+# 1) Go 依赖里不应再有 mihomo
+go list -deps -tags 'nomihomo' ./... | grep -c metacubex/mihomo   # 0
+
+# 2) 当前 Vendor framework 不应有 mihomo
+strings Vendor/Tsbridge.xcframework/macos-arm64_x86_64/Tsbridge.framework/Versions/A/Tsbridge \
+  | grep -c metacubex/mihomo                                       # 0
+
+# 3) 最终 SDPNE 不应有 mihomo / TsbridgeProxy 符号
+strings <SDPNE> | grep -c 'metacubex/mihomo'                      # 0
+```
+
+2026-11-18 实测：SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0；
+`Vendor/Tsbridge`（lite）`metacubex/mihomo` = 0。
+
+许可证文本：`Vendor/zerotier-go-LICENSE`、`Vendor/Hysteria-LICENSE`、
+`Vendor/Tailscale-LICENSE`、`Vendor/BoringSSL-LICENSE`、
+`Vendor/ngtcp2-LICENSE`、`Vendor/nghttp3-LICENSE`、`Vendor/nghttp2-LICENSE`、
+`Vendor/SpotierCore/LICENSE`。NOTICE：`Zerotier-NOTICE.txt`、
+`Hysteria-NOTICE.txt`、`Tailscale-NOTICE.txt`、`TransportLibs-NOTICE.txt`。
 
 ## 义务
 
 - **MPL-2.0**（zerotier-go）：允许静态链接进闭源 App；需保留 NOTICE，
-  并让 MPL 覆盖文件的源码可获取（上游 URL 即可，未修改）。不要求 App 开源。
+  并让 MPL 覆盖文件的源码可从上游获取（未修改，给上游 URL 即可）。
 - **MIT / BSD / OpenSSL**：保留版权与许可文本即可。
-- **GPLv3（mihomo，仅 full）**：公开分发 full 二进制需要整个 App 按 GPLv3
-  开源；App Store 与 GPLv3 不兼容。**闭源分发只能发 lite**。
+- **TrustTunnel（Apache-2.0）**：原生实现依据公开协议独立编写；保留协议来源说明。
+- **GPLv3**：不再有 mihomo，产物中不再包含 GPLv3 代码。
 
-## 仍依赖 mihomo 的缺口（full）
+## 已移除 mihomo 后的明确缺口
 
-- 协议：mieru、sudoku、shadowquic、openvpn、masque；
-- Snell 的 http/tls obfs 与 v6；
-- 其它未原生化的变体（VMess alterId>0、SS ChaCha 多用户、TUIC UDP/SNI 等）。
+以下类型/变体没有原生实现，注册阶段会明确失败（不再静默走 mihomo）：
 
-这些协议未被当前订阅使用；必须全部原生实现（或明确放弃）后，full 才能去掉
-mihomo。当前建议：App Store / 闭源发布用 lite；full 只用于内部或 GPLv3 合规分发。
+- TrustTunnel `quic: true`（H3）尚未实现；H2 CONNECT + TCP/UDP 已原生；
+- VMess `v2ray-http-upgrade` / early data；
+- VLESS XHTTP、部分 flow/REALITY 组合；
+- Trojan 的部分 network；
+- SSR 非 origin/plain 的 protocol/obfs 组合；
+- Snell 的部分 obfs/v6 模式；
+- Shadowsocks 非 kcptun plugin 与部分 kcptun 变体；
+- Mieru 非 TCP transport；
+- TUIC 的 `quic-stack=network` + SNI≠server 等变体。
+
+这些限制以 `DialerRegistry` 的 `supports` 为准；导入到这类节点时日志会写
+“无原生实现（type=…），拒绝注册”。
 
 ## 复核脚本
 

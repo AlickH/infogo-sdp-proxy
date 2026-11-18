@@ -359,10 +359,11 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 按配置档案的节点建引擎 |
 | `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
 | `ne/Proxy/SDP/SDPDialer.swift` | SDP 拨号器：TLS + SOCKS5 + auth + CONNECT；由共享流式引擎调度 |
+| `ne/Proxy/TrustTunnel/TrustTunnelDialer.swift` | TrustTunnel 原生客户端：HTTP/2 CONNECT + Basic auth + TCP/UDP `_udp2`；H3 明确报未实现 |
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
 | `ne/Merged/TSEngine.swift` | Tailscale 引擎：`TSBridgeRuntime(ownsFlow: false)` + `Tsbridge` framework |
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |
-| `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与策略名注册表（原生协议替换 mihomo 的入口） |
+| `ne/Proxy/Dialer.swift` | `ProxyDialer` / `ProxyStream` 抽象与原生策略注册表（没有 mihomo/Go 回退） |
 | `ne/Proxy/NativeRelay.swift` | 原生转发：hev 客户端 fd ↔ 上游字节流（事件驱动、半关闭、背压） |
 | `ne/Proxy/{SOCKS5,HTTP,Trojan,AnyTLS,TUIC,SSR,Shadowsocks,VLESS,VMess}Dialer.swift` | 已迁移到原生的流式代理协议（TUIC 走 `NetworkConnection<QUIC>`；SSR 目前是 origin/plain + aes-cfb；VMess 加密在 `VMessCrypto.swift`，传输层在 `TransportLayer.swift` / `WebSocket.swift` / `GRPCTransport.swift`） |
 | `ne/Proxy/RealityTLS.{h,mm}` | VLESS REALITY 的外层传输：**自写 TLS 1.3 客户端**（Chrome 形态 ClientHello + REALITY session_id 认证 + 临时证书 pin + CertificateVerify/Finished 校验）；BoringSSL 只做 X25519/HKDF/AES-GCM/X509/Ed25519 原语 |
@@ -385,10 +386,10 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `macapp/{NEManager,WGManager,TSManager}.swift` | SDP / WG / TS 节点的配置 / 状态 / 日志 |
 | `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/SDP.app`（App + SDPNE 一起签名） |
 | `scripts/notarize.sh` | ZIP → `asc` 公证 → staple → Gatekeeper 校验 |
-| `scripts/build-tsbridge.sh` | 用 gomobile 编译 `Tsbridge.xcframework`（full/lite，支持 `TSBRIDGE_TAGS`） |
+| `scripts/build-tsbridge.sh` | 用 gomobile 编译 `Tsbridge.xcframework`（只允许 `nomihomo`） |
 | `scripts/build-libssh2.sh` | 从源码静态编译 libssh2 1.11.1 到 `Vendor/libssh2`（BoringSSL 后端复用 `SDPTransport`），供 SSH 出站使用 |
 | `Tools/SSHClientProbe.m`、`Tools/SSHStreamProbe.swift`、`scripts/run-ssh-selftest.sh` | SSH 自检：本机 OpenSSH sshd 非 root 实例，C 层与 Swift `SSHDialer`/`ProxyStream` 两层分别验证认证、direct-tcpip 回显、半关闭、host-key pin |
-| `scripts/audit-licenses.sh`、`docs/LICENSE-AUDIT.md` | 许可证审计：lite 不含 mihomo（0 个包）、full 119 个包；许可证/NOTICE 齐全性检查 |
+| `scripts/audit-licenses.sh`、`docs/LICENSE-AUDIT.md` | 许可证审计：唯一 lite/nomihomo 构建，mihomo 已移除；许可证/NOTICE 齐全性检查 |
 | `scripts/build-app-lite.sh`、`docs/SHIPPING.md` | GPL-free lite 的 Release App 构建（临时替换 framework）+ 发行/真机验证清单 |
 | `assets/SDP-Info.plist` | App 的 Info.plist |
 | `tsbridge/bridge.go` | Go 桥接包：`tailscale.com/tsnet` → gobind 兼容的极简 API |
@@ -456,16 +457,13 @@ Tailscale 官方开源的有两块：`github.com/tailscale/tailscale`（daemon�
 
    ```bash
    ./scripts/build-tsbridge.sh
-   # 默认产物 /tmp/Tsbridge.xcframework（nomihomo，约 124MB，arm64 + x86_64 静态库）
+   # 唯一构建：nomihomo（mihomo 已移除，不再提供 full/GPL 构建）。
+   # 产物 /tmp/Tsbridge.xcframework（约 124MB，arm64 + x86_64 静态库）
    # 同一个 Go runtime 里同时包含 Tailscale、ZeroTier、HY2、Snell
    # （两个独立 Go 静态库会产生 _crosscall2 / _IncGoRef 等重复符号，
    # 所以必须合成一个 framework）
-
-   # GPL-free lite 构建（不含 mihomo；原生协议可用，长尾协议会明确报错）：
-   GOPROXY=https://goproxy.cn,direct TSBRIDGE_TAGS="no_tailscale,nomihomo" \
-     TSBRIDGE_XCFWK=/tmp/lite/Tsbridge.xcframework ./scripts/build-tsbridge.sh
+   # 脚本会拒绝不含 nomihomo 的 TSBRIDGE_TAGS。
    # 注意产物 basename 必须是 Tsbridge.xcframework，Swift module 才叫 Tsbridge。
-   # lite: framework 221MB / SDPNE Release 53MB；full: 348MB / 84MB。
    ```
 
    编译 SSH 出站用的 libssh2（需要先有 `Vendor/SDPTransport.xcframework`；

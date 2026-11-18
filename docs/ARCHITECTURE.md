@@ -19,7 +19,7 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 - **配色**：蓝底是 App，黄底是 NE，绿底是引擎，紫底是协议/传输；橙色是流式代理特有的 socketpair / SOCKS 交接，虚线是控制、回程或外部节点。
 - **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，所以两条入口的分流结果一致。
 - **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；SDP 等流式协议由共享引擎承载。`RouteTable` 按引擎声明的网段做最长前缀兜底。
-- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；Go 回退路径没有 SOCKS UDP。
+- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；没有原生实现就没有回退，未支持的类型/变体在注册阶段明确失败。
 - **假 IP 的去向**：流式 / DIRECT 出口**保留假 IP** 进入 hev，SOCKS 交接按假 IP 反查域名、策略和真实 IP；回程由 hev 直接以假 IP 作源地址，不需要反向 NAT。只有 L3 隧道在投递前还原真实 IP，并保留 `SourceRewriter` 与回程映射。
 - **决策输入**：假 IP 流量会把反查到的真实 IP 放进 `MatchContext.realIP`；`IP-CIDR` / `GEOIP` 用真实 IP 匹配，避免拿 198.18/16 去查。
 - **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置、读状态。
@@ -241,6 +241,7 @@ ne/Proxy/SDP/              ← 已整理
 | `SDP/` | Gateway / RuleStore / SDPDialer / TokenRefresher / PolicyRefresher |
 | `Hysteria/` | v1+v2 共 7 个文件（含 QUICC C++ 桥接） |
 | `MASQUE/` | 9 个文件（含 C/C++ 与 Swift 混合） |
+| `TrustTunnel/` | Dialer + 纯协议（H2 CONNECT / UDP 分帧） |
 | `Shadowsocks/` | 含 2022 变体与 UDP 传输 |
 | `Trojan/` `VLESS/` `VMess/` `Snell/` `AnyTLS/` `Sudoku/` `Mieru/` `ShadowQUIC/` `Reality/` `SSH/` `HTTP2/` `KCPTun/` | 各自的完整实现 |
 | 平铺单文件 | `HTTPProxyDialer` / `SOCKS5Dialer` / `SSRDialer` / `TUICDialer` — 无需分包 |
@@ -386,10 +387,9 @@ TUN 的条件下单独验证分流结果。
 
 **仍然存在的差异**：
 
-- 本地代理的 `.stream` 出站优先走原生 `DialerRegistry`；没有原生实现时通过
-  共享 `StreamProxyEngine` 的 Go 桥（socketpair + `TsbridgeProxyRelay`）兜底。
-  Go 路径比 TUN 多一次 socketpair 拷贝，长尾节点需要单独验收；而且它只覆盖
-  TCP，SOCKS5 UDP ASSOCIATE 仍只支持有原生 `udpTransport` 的节点。
+- 本地代理的 `.stream` 出站只走原生 `DialerRegistry`。没有原生实现时直接
+  返回 502，不再有 mihomo/Go 回退；SOCKS5 UDP ASSOCIATE 仍只支持有原生
+  `udpTransport` 的节点。
 - 命中 WG / Tailscale / MASQUE / OpenVPN 等 L3 引擎的目标会返回 403（`needsTunnel`）。
   `NEProxySettings.exceptionList` 只加了 `skipProxy` 的域名，没有引擎 CIDR，
   所以这些目标不会自动回落到 TUN。
@@ -412,9 +412,10 @@ TUN 的条件下单独验证分流结果。
 - `exceptionList` 只接受域名后缀；IP/CIDR 排除属于 TUN 的 `excludedRoutes`，两者不能混用。
 
 
-## 参考 mihomo 实现
+## 参考 mihomo 实现（仅作协议参考，不再链接）
 
-遇到协议/拨号/DNS 瓶颈时，先读本机 mihomo 源码：
+遇到协议/拨号/DNS 瓶颈时，先读本机 mihomo 源码；mihomo 已从产物中移除，
+这里只用于理解线上格式：
 
 ```text
 ~/go/pkg/mod/github.com/metacubex/mihomo@v1.19.34
