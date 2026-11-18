@@ -550,11 +550,31 @@ private final class ExactlyReader: @unchecked Sendable {
 }
 
 /// 把一条 NWConnection 包装成 ProxyStream。
+///
+/// 状态机失败与 receive 完成回调都在 `conn.start(queue:)` 的同一个串行队列上，
+/// 但 `send` / `finishSend` / `cancel` 来自调用方队列，所以下面的标志用锁保护。
 final class NWConnectionStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection
     /// 握手时多读到的字节（HTTP 代理响应之后的早期数据）
     private var prefix: Data
     var onFailure: ((Error) -> Void)?
+
+    private let lock = NSLock()
+    /// 是否有 receive 在途。在途时不能直接用状态机失败把它顶掉：
+    /// Network.framework 在「我方已发 FIN、对端正常关闭」时会给出
+    /// `.failed(POSIXErrorCode 50 / ENETDOWN)`，而**同一个连接**的 pending
+    /// receive 仍会正常交付数据 + isDone。状态回调通常先于 receive 完成回调
+    /// 到达，直接 onFailure 会把一次正常半关闭判成「Network is down」
+    /// （ss/vless 等设置 `transport.onFailure` 的上层因此随机失败）。
+    private var pendingReceive = false
+    /// 有在途 receive 时先记下状态机失败，等该 receive 的完成回调决定终态。
+    private var deferredFailure: Error?
+    /// 状态机失败只上报一次。
+    private var failureReported = false
+    /// 读侧已经干净结束（isDone / 对端正常关闭）。
+    private var readClosed = false
+    /// 写侧已半关闭（finishSend）。
+    private var sendFinished = false
 
     init(_ conn: NWConnection, prefix: Data = Data()) {
         self.conn = conn
@@ -562,13 +582,51 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed(let e):
-                self?.onFailure?(DialerError.transport("\(e)"))
+                self?.reportFailure(DialerError.transport("\(e)"), state: e)
             case .cancelled:
-                self?.onFailure?(DialerError.transport("连接被取消"))
+                self?.reportFailure(DialerError.transport("连接被取消"), state: nil)
             default:
                 break
             }
         }
+    }
+
+    /// 状态机的失败通知。真正的错误照旧上报；只有在途 receive 未完成、
+    /// 或读侧已干净结束时才推迟/忽略，避免和 receive 完成回调抢终态。
+    private func reportFailure(_ error: Error, state: NWError?) {
+        lock.lock()
+        if failureReported || readClosed {
+            lock.unlock()
+            return
+        }
+        if pendingReceive {
+            if deferredFailure == nil { deferredFailure = error }
+            lock.unlock()
+            return
+        }
+        // 写侧已半关闭后对端正常关闭会报 .failed(ENETDOWN)（macOS 27 /
+        // Swift 6.4 实测），这是 FIN 之后的连接拆解信号，不是流错误。
+        // 读侧真正的问题仍会由 receive 完成回调带 error 上报，所以不在这里
+        // 把流判死；否则会在 finishSend 与下一次 receive 之间的窗口里误报。
+        if sendFinished, let state, case .posix(let code) = state, code == .ENETDOWN {
+            lock.unlock()
+            return
+        }
+        failureReported = true
+        lock.unlock()
+        onFailure?(error)
+    }
+
+    /// 在途 receive 已结束、但仍不是干净 EOF 时，把之前推迟的状态机失败补报。
+    private func flushDeferredFailure(_ error: Error) {
+        lock.lock()
+        if failureReported || readClosed {
+            lock.unlock()
+            return
+        }
+        failureReported = true
+        lock.unlock()
+        onFailure?(error)
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
@@ -584,17 +642,47 @@ final class NWConnectionStream: ProxyStream, @unchecked Sendable {
             completion(Data(chunk), false, nil)
             return
         }
+        lock.lock()
+        pendingReceive = true
+        lock.unlock()
         conn.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) {
-            data, _, isDone, err in
-            if isPeerClosed(err) {
-                completion(data, true, nil)
-                return
+            [weak self] data, _, isDone, err in
+            guard let self else { return }
+            let peerClosed = isPeerClosed(err)
+            let cleanEOF = peerClosed || (err == nil && isDone)
+            self.lock.lock()
+            self.pendingReceive = false
+            if cleanEOF {
+                // 干净 EOF：之前推迟的状态机失败（典型是半关闭后的 ENETDOWN）
+                // 确认是连接拆解噪声，丢弃。
+                self.readClosed = true
+                self.deferredFailure = nil
+            } else if err != nil {
+                // 真正的传输错误：由本次 completion 上报，状态机失败也就不必
+                // 再补报。
+                self.deferredFailure = nil
             }
-            completion(data, isDone, err.map { DialerError.transport("\($0)") })
+            // 只有「还有数据、非终态」时保留 deferredFailure：connection
+            // failed 之后 Network.framework 仍会把已在途/后续 receive 正常
+            // 交付完，直到给出 isDone 或 error。
+            let deferred = self.deferredFailure
+            self.lock.unlock()
+
+            if peerClosed {
+                completion(data, true, nil)
+            } else {
+                completion(data, isDone, err.map { DialerError.transport("\($0)") })
+            }
+            if let deferred, err != nil {
+                self.flushDeferredFailure(deferred)
+            }
         }
     }
 
     func finishSend() {
+        lock.lock()
+        sendFinished = true
+        lock.unlock()
         // 必须用 .finalMessage：.defaultMessage + isComplete 只会把消息标记为
         // 完成，不会发 TCP FIN（实测对端永远读不到 EOF）。
         conn.send(content: nil, contentContext: .finalMessage, isComplete: true,

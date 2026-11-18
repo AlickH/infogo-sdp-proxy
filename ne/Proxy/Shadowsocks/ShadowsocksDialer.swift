@@ -230,6 +230,15 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
+    /// 能在已有流上做 SS 握手（含 SS2022）。kcptun / simple-obfs /
+    /// v2ray-plugin / ShadowTLS 这些外层传输都自己开连接，无法叠在别的流上，
+    /// 因此这些变体明确不支持链式，注册阶段拒绝。
+    var supportsChaining: Bool {
+        guard !kcptunEnabled else { return false }
+        if case .none = pluginPlan { } else { return false }
+        return classic != nil || modern != nil
+    }
+
     /// 在已有底层流上做 Shadowsocks 握手（Surge underlying-proxy）。
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
@@ -560,6 +569,15 @@ enum SSRandom {
 final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
     private let transport: ProxyStream
     private let queue: DispatchQueue
+    /// 内部状态机队列。
+    ///
+    /// `send` / `receive` / `finishSend` / `cancel` 允许从任意线程调用（ProxyStream
+    /// 只要求调用方「串行调用」，不限定线程），而 transport 的读写回调在拨号
+    /// 传入的 queue 上——那个 queue 可能是并发的（LocalProxyServer 传的是
+    /// `.global()`）。所有状态迁移与 transport 读写统一投递到这条串行队列，
+    /// 保证任意时刻只有一个 `transport.receive` 在途；否则两个读者会撕开
+    /// AEAD 帧，表现为大包并发下随机 `authenticationFailure`。
+    private let work = DispatchQueue(label: "com.sdp.ss.classic.stream")
     private let method: ShadowsocksMethod
     private let masterKey: Data
     /// 目标地址：SS 的「首帧载荷」就是 SOCKS5 地址，不能省
@@ -597,101 +615,122 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         // 发送方向的子密钥要等 salt 生成后才能派生，这里先用 master 占位
         self.sendKey = SymmetricKey(data: master)
         transport.onFailure = { [weak self] error in
-            self?.fail(error)
+            guard let self else { return }
+            self.work.async { self.fail(error) }
         }
     }
 
     // MARK: - 建链
 
     func start(completion: @escaping @Sendable (Error?) -> Void) {
-        guard !started else { return }
-        started = true
-        // 客户端 salt：随机，长度等于 key 长度
-        let salt = SSRandom.bytes(method.keyLength)
-        let subkey = Self.subkey(master: masterKey, salt: salt, length: method.keyLength)
-        sendKey = subkey
-        sendNonce = SSNonce()
+        work.async {
+            guard !self.started else { return }
+            self.started = true
+            // 客户端 salt：随机，长度等于 key 长度
+            let salt = SSRandom.bytes(self.method.keyLength)
+            let subkey = Self.subkey(master: self.masterKey, salt: salt,
+                                     length: self.method.keyLength)
+            self.sendKey = subkey
+            self.sendNonce = SSNonce()
 
-        // SS 的第一段明文必须是目标地址（SOCKS5 地址格式），服务器靠它决定连哪里
-        var first = salt
-        do {
-            let length = Data([UInt8(target.count >> 8), UInt8(target.count & 0xff)])
-            first.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
-                                         plaintext: length))
-            first.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
-                                         plaintext: Data(target)))
-        } catch {
-            completion(DialerError.transport("ss 首帧加密失败：\(error)"))
-            return
-        }
-        transport.send(first) { [weak self] err in
-            guard let self else { return }
-            if let err {
-                completion(DialerError.transport("ss salt 发送失败：\(err)"))
+            // SS 的第一段明文必须是目标地址（SOCKS5 地址格式），服务器靠它决定连哪里
+            var first = salt
+            do {
+                let length = Data([UInt8(self.target.count >> 8),
+                                   UInt8(self.target.count & 0xff)])
+                first.append(try self.method.cipher.seal(key: self.sendKey,
+                                                         nonce: self.sendNonce.next(),
+                                                         plaintext: length))
+                first.append(try self.method.cipher.seal(key: self.sendKey,
+                                                         nonce: self.sendNonce.next(),
+                                                         plaintext: Data(self.target)))
+            } catch {
+                completion(DialerError.transport("ss 首帧加密失败：\(error)"))
                 return
             }
-            completion(nil)
-            self.queue.async { self.pump() }
+            self.transport.send(first) { [weak self] err in
+                guard let self else { return }
+                self.work.async {
+                    if let err {
+                        completion(DialerError.transport("ss salt 发送失败：\(err)"))
+                        return
+                    }
+                    completion(nil)
+                    self.pump()
+                }
+            }
         }
     }
 
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failure { completion(failure); return }
-        if closed || eof { completion(DialerError.transport("流已关闭")); return }
-        guard !data.isEmpty else { completion(nil); return }
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            // 读到 EOF 只是「对端不会再发数据」，写侧仍然可用（ProxyStream 契约），
+            // 所以这里不能因为 eof 拒绝发送。
+            if self.closed { completion(DialerError.transport("流已关闭")); return }
+            guard !data.isEmpty else { completion(nil); return }
 
-        var out = Data()
-        var rest = data
-        do {
-            while !rest.isEmpty {
-                let n = min(rest.count, Self.maxPayload)
-                let payload = Data(rest.prefix(n))
-                rest.removeFirst(n)
-                let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
-                out.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
-                                           plaintext: length))
-                out.append(try method.cipher.seal(key: sendKey, nonce: sendNonce.next(),
-                                           plaintext: payload))
+            var out = Data()
+            var rest = data
+            do {
+                while !rest.isEmpty {
+                    let n = min(rest.count, Self.maxPayload)
+                    let payload = Data(rest.prefix(n))
+                    rest.removeFirst(n)
+                    let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
+                    out.append(try self.method.cipher.seal(key: self.sendKey,
+                                                           nonce: self.sendNonce.next(),
+                                                           plaintext: length))
+                    out.append(try self.method.cipher.seal(key: self.sendKey,
+                                                           nonce: self.sendNonce.next(),
+                                                           plaintext: payload))
+                }
+            } catch {
+                completion(DialerError.transport("ss 加密失败：\(error)"))
+                return
             }
-        } catch {
-            completion(DialerError.transport("ss 加密失败：\(error)"))
-            return
-        }
-        transport.send(out) { err in
-            completion(err.map { DialerError.transport("ss 发送失败：\($0)") })
+            self.transport.send(out) { err in
+                completion(err.map { DialerError.transport("ss 发送失败：\($0)") })
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            pump()
-            return
+        work.async {
+            if let failure = self.failure { completion(nil, false, failure); return }
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, maximumLength)
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                completion(chunk, false, nil)
+                self.pump()
+                return
+            }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = maximumLength
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     func finishSend() {
-        guard !closed else { return }
-        transport.finishSend()
+        work.async {
+            guard !self.closed else { return }
+            self.transport.finishSend()
+        }
     }
 
     func cancel() {
-        closed = true
-        transport.cancel()
+        work.async {
+            self.closed = true
+            self.transport.cancel()
+        }
     }
 
     // MARK: - 收帧
@@ -709,10 +748,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
         reading = true
         switch state {
         case .salt:
-            let n = method.keyLength
-            StreamRead.exactly(stream: transport, n) { [weak self] result in
+            readExact(method.keyLength) { [weak self] result in
                 guard let self else { return }
-                self.reading = false
                 switch result {
                 case .failure(let e):
                     self.fail(e)
@@ -727,10 +764,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
             }
         case .length:
-            let n = 2 + method.cipher.tagLength
-            StreamRead.exactly(stream: transport, n) { [weak self] result in
+            readExact(2 + method.cipher.tagLength) { [weak self] result in
                 guard let self else { return }
-                self.reading = false
                 switch result {
                 case .failure(let e):
                     self.fail(e)
@@ -761,10 +796,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
             }
         case .payload(let n):
-            let sealedLen = n + method.cipher.tagLength
-            StreamRead.exactly(stream: transport, sealedLen) { [weak self] result in
+            readExact(n + method.cipher.tagLength) { [weak self] result in
                 guard let self else { return }
-                self.reading = false
                 switch result {
                 case .failure(let e):
                     self.fail(e)
@@ -787,6 +820,19 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                         self.fail(error)
                     }
                 }
+            }
+        }
+    }
+
+    /// 在 work 队列上发起一次精确读；完成回调也回到 work 队列。
+    /// 保证任意时刻只有一个 transport.receive 在途（状态机与回调串行）。
+    private func readExact(_ n: Int,
+                           _ handle: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+        StreamRead.exactly(stream: transport, n) { [weak self] result in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                handle(result)
             }
         }
     }

@@ -36,6 +36,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     /// 客户端先插件握手、再写 SS2022 字节（服务端反向拆）。
     private let transport: ProxyStream
     private let queue: DispatchQueue
+    /// 内部状态机队列：send/receive/finishSend/cancel 允许从任意线程调用，
+    /// 而 transport 回调在拨号 queue 上（可能是并发队列）。所有状态迁移与
+    /// transport 读写统一投递到这里串行执行，保证同一时刻只有一个
+    /// transport.receive 在途（否则两个读者会撕开 AEAD 帧）。
+    private let work = DispatchQueue(label: "com.sdp.ss.2022.stream")
     private let method: Shadowsocks2022Method
     /// 最后一个是用密钥，前面的都是身份密钥
     private let psks: [Data]
@@ -81,52 +86,58 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     // MARK: - 建链
 
     func start(completion: @escaping @Sendable (Error?) -> Void) {
-        guard !started else { return }
-        started = true
-        guard let userPSK = psks.last else {
-            completion(DialerError.badConfig("ss2022 缺少 PSK"))
-            return
-        }
-        let subkey = Self.deriveSubkey(psk: userPSK, salt: requestSalt,
-                                       length: method.keyLength)
-        sendKey = subkey
-        sendNonce = SSNonce()
-
-        // 变长头：地址 + 填充。规范要求「填充或首个载荷至少有一个」，
-        // 我们建立连接时还没有载荷，所以总是带随机填充。
-        var variable = Data(target)
-        let paddingLength = Int.random(in: 1...Self.maxPadding)
-        appendUInt16(&variable, UInt16(paddingLength))
-        variable.append(SSRandom.bytes(paddingLength))
-
-        var fixed = Data([0x00])                       // HeaderTypeClientStream
-        appendUInt64(&fixed, UInt64(Date().timeIntervalSince1970))
-        appendUInt16(&fixed, UInt16(variable.count))
-
-        var first = requestSalt
-        guard let identityHeaders = identityHeaders(salt: requestSalt) else {
-            completion(DialerError.transport("ss2022 身份头加密失败"))
-            return
-        }
-        first.append(identityHeaders)
-        do {
-            first.append(try method.cipher.seal(key: sendKey,
-                                                nonce: sendNonce.next(), plaintext: fixed))
-            first.append(try method.cipher.seal(key: sendKey,
-                                                nonce: sendNonce.next(), plaintext: variable))
-        } catch {
-            completion(DialerError.transport("ss2022 头加密失败：\(error)"))
-            return
-        }
-        // 规范要求 salt + 两个头块必须一次写出去，避免包长泄露协议特征
-        transport.send(first) { [weak self] err in
-            guard let self else { return }
-            if let err {
-                completion(DialerError.transport("ss2022 头发送失败：\(err)"))
+        work.async {
+            guard !self.started else { return }
+            self.started = true
+            guard let userPSK = self.psks.last else {
+                completion(DialerError.badConfig("ss2022 缺少 PSK"))
                 return
             }
-            completion(nil)
-            self.queue.async { self.pump() }
+            let subkey = Self.deriveSubkey(psk: userPSK, salt: self.requestSalt,
+                                           length: self.method.keyLength)
+            self.sendKey = subkey
+            self.sendNonce = SSNonce()
+
+            // 变长头：地址 + 填充。规范要求「填充或首个载荷至少有一个」，
+            // 我们建立连接时还没有载荷，所以总是带随机填充。
+            var variable = Data(self.target)
+            let paddingLength = Int.random(in: 1...Self.maxPadding)
+            appendUInt16(&variable, UInt16(paddingLength))
+            variable.append(SSRandom.bytes(paddingLength))
+
+            var fixed = Data([0x00])                       // HeaderTypeClientStream
+            appendUInt64(&fixed, UInt64(Date().timeIntervalSince1970))
+            appendUInt16(&fixed, UInt16(variable.count))
+
+            var first = self.requestSalt
+            guard let identityHeaders = self.identityHeaders(salt: self.requestSalt) else {
+                completion(DialerError.transport("ss2022 身份头加密失败"))
+                return
+            }
+            first.append(identityHeaders)
+            do {
+                first.append(try self.method.cipher.seal(key: self.sendKey,
+                                                         nonce: self.sendNonce.next(),
+                                                         plaintext: fixed))
+                first.append(try self.method.cipher.seal(key: self.sendKey,
+                                                         nonce: self.sendNonce.next(),
+                                                         plaintext: variable))
+            } catch {
+                completion(DialerError.transport("ss2022 头加密失败：\(error)"))
+                return
+            }
+            // 规范要求 salt + 两个头块必须一次写出去，避免包长泄露协议特征
+            self.transport.send(first) { [weak self] err in
+                guard let self else { return }
+                self.work.async {
+                    if let err {
+                        completion(DialerError.transport("ss2022 头发送失败：\(err)"))
+                        return
+                    }
+                    completion(nil)
+                    self.pump()
+                }
+            }
         }
     }
 
@@ -155,61 +166,73 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failure { completion(failure); return }
-        if closed || eof { completion(DialerError.transport("流已关闭")); return }
-        guard !data.isEmpty else { completion(nil); return }
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            // 读到 EOF 只是「对端不会再发数据」，写侧仍然可用（ProxyStream 契约），
+            // 所以这里不能因为 eof 拒绝发送。
+            if self.closed { completion(DialerError.transport("流已关闭")); return }
+            guard !data.isEmpty else { completion(nil); return }
 
-        var out = Data()
-        var rest = data
-        do {
-            while !rest.isEmpty {
-                let n = min(rest.count, Self.maxPayload)
-                let payload = Data(rest.prefix(n))
-                rest.removeFirst(n)
-                var length = Data()
-                appendUInt16(&length, UInt16(n))
-                out.append(try method.cipher.seal(key: sendKey,
-                                                  nonce: sendNonce.next(), plaintext: length))
-                out.append(try method.cipher.seal(key: sendKey,
-                                                  nonce: sendNonce.next(), plaintext: payload))
+            var out = Data()
+            var rest = data
+            do {
+                while !rest.isEmpty {
+                    let n = min(rest.count, Self.maxPayload)
+                    let payload = Data(rest.prefix(n))
+                    rest.removeFirst(n)
+                    var length = Data()
+                    appendUInt16(&length, UInt16(n))
+                    out.append(try self.method.cipher.seal(key: self.sendKey,
+                                                           nonce: self.sendNonce.next(),
+                                                           plaintext: length))
+                    out.append(try self.method.cipher.seal(key: self.sendKey,
+                                                           nonce: self.sendNonce.next(),
+                                                           plaintext: payload))
+                }
+            } catch {
+                completion(DialerError.transport("ss2022 加密失败：\(error)"))
+                return
             }
-        } catch {
-            completion(DialerError.transport("ss2022 加密失败：\(error)"))
-            return
-        }
-        transport.send(out) { err in
-            completion(err.map { DialerError.transport("ss2022 发送失败：\($0)") })
+            self.transport.send(out) { err in
+                completion(err.map { DialerError.transport("ss2022 发送失败：\($0)") })
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            pump()
-            return
+        work.async {
+            if let failure = self.failure { completion(nil, false, failure); return }
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, maximumLength)
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                completion(chunk, false, nil)
+                self.pump()
+                return
+            }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = maximumLength
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     func finishSend() {
-        guard !closed else { return }
-        transport.finishSend()
+        work.async {
+            guard !self.closed else { return }
+            self.transport.finishSend()
+        }
     }
 
     func cancel() {
-        closed = true
-        transport.cancel()
+        work.async {
+            self.closed = true
+            self.transport.cancel()
+        }
     }
 
     // MARK: - 收帧
@@ -229,10 +252,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         case .responseHeader:
             readResponseHeader()
         case .length:
-            let n = 2 + method.cipher.tagLength
-            StreamRead.exactly(stream: transport, n) { [weak self] result in
+            beginRead(2 + method.cipher.tagLength) { [weak self] result in
                 guard let self else { return }
-                self.reading = false
                 switch result {
                 case .failure(let e):
                     self.fail(e)
@@ -261,10 +282,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 pump()
                 return
             }
-            let sealedLen = n + method.cipher.tagLength
-            StreamRead.exactly(stream: transport, sealedLen) { [weak self] result in
+            beginRead(n + method.cipher.tagLength) { [weak self] result in
                 guard let self else { return }
-                self.reading = false
                 switch result {
                 case .failure(let e):
                     self.fail(e)
@@ -285,21 +304,32 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    /// 在 work 队列上发起一次精确读；完成回调也回到 work 队列。
+    /// 保证任意时刻只有一个 transport.receive 在途（状态机与回调串行）。
+    private func beginRead(_ n: Int,
+                           _ handle: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+        reading = true
+        StreamRead.exactly(stream: transport, n) { [weak self] result in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                handle(result)
+            }
+        }
+    }
+
     /// 响应流：salt + 固定头（同时是第一个长度块）。
     private func readResponseHeader() {
         let saltLength = method.keyLength
-        StreamRead.exactly(stream: transport, saltLength) { [weak self] saltResult in
+        beginRead(saltLength) { [weak self] saltResult in
             guard let self else { return }
             switch saltResult {
             case .failure(let e):
-                self.reading = false
                 self.fail(e)
             case .success(.none):
-                self.reading = false
                 self.fail(DialerError.transport("ss2022 服务器在响应前关闭（PSK / 身份头不匹配）"))
             case .success(.some(let salt)):
                 guard let userPSK = self.psks.last else {
-                    self.reading = false
                     self.fail(DialerError.badConfig("ss2022 缺少 PSK"))
                     return
                 }
@@ -307,9 +337,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                                                  length: self.method.keyLength)
                 self.recvNonce = SSNonce()
                 let plainLength = 1 + 8 + saltLength + 2
-                StreamRead.exactly(stream: self.transport,
-                                   plainLength + self.method.cipher.tagLength) { result in
-                    self.reading = false
+                self.beginRead(plainLength + self.method.cipher.tagLength) { [weak self] result in
+                    guard let self else { return }
                     switch result {
                     case .failure(let e):
                         self.fail(e)
