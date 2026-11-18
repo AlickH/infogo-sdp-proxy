@@ -115,14 +115,27 @@ func relay(_ a: ByteStream, _ b: ByteStream) async {
 }
 
 private func pipe(_ from: ByteStream, _ to: ByteStream) async {
-    do {
-        while true {
-            guard let chunk = try await from.receive() else { break }
-            try await to.send(chunk)
-        }
-    } catch {
-        // 任一方向出错则结束
+    // 接收和发送分开：接收循环不等待上一次 send 完成，允许在途多个
+    // chunk。之前「收一块、等 send 完成、再收下一块」在 100-300ms RTT
+    // 的链路上吞吐被压到 chunk/RTT（约几百 KB/s），本地 HTTP 代理路径
+    // 比 Surge 慢很多。
+    let (stream, continuation) = AsyncStream<Data>.makeStream(
+        bufferingPolicy: .bufferingNewest(64))
+    nonisolated(unsafe) let target = to
+    let writer = Task { @Sendable in
+        do {
+            for await chunk in stream {
+                try await target.send(chunk)
+            }
+        } catch {}
     }
+    do {
+        while let chunk = try await from.receive() {
+            continuation.yield(chunk)
+        }
+    } catch {}
+    continuation.finish()
+    await writer.value
 }
 
 /// 从字节流读取恰好 n 字节

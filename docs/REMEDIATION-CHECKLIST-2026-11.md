@@ -2273,3 +2273,32 @@ TUN 与本地代理两条入口差异在几十 ms 内，没有数秒级额外 ho
    - 256KB 给 lwIP 更大窗口。
 
 已编译，安装后验证。
+
+---
+
+## 61. 本地代理 relay 流水线化（2026-11-18）
+
+`macapp/Core/Streams.swift` 的 `pipe` 原来是：
+
+```text
+receive chunk -> await send chunk -> receive next
+```
+
+在 100-300ms RTT 链路上吞吐被压到 chunk/RTT。
+
+改为接收/发送分离：
+
+- `AsyncStream` 缓冲最多 64 个 chunk
+- writer Task 顺序发送
+- receiver 持续接收，不等待 send 完成
+
+已安装。同时间对比 Surge：
+
+```text
+Surge large 5MB: 2.35 MB/s
+Surge YouTube:   1.3-3.1s
+SDP large 5MB:   0.26 MB/s
+SDP YouTube:     6.8-8.3s
+```
+
+这次网络窗口内 SDP 仍明显慢；该改动是必要的流水线修复，但还不能解释全部差距。
