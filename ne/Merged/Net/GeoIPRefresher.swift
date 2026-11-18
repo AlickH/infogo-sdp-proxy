@@ -34,8 +34,6 @@ final class GeoIPRefresher: @unchecked Sendable {
     private static let firstDelay: TimeInterval = 60
 
     private let lock = NSLock()
-    private var timer: DispatchSourceTimer?
-    private var started = false
     private var inFlight = false
 
     /// 最近一次成功更新时间，供 state.json 上报。
@@ -45,32 +43,17 @@ final class GeoIPRefresher: @unchecked Sendable {
 
     private init() {}
 
-    // MARK: - 生命周期
+    // MARK: - 调度
 
-    func start() {
-        lock.lock()
-        guard !started else { lock.unlock(); return }
-        started = true
-        lock.unlock()
-
-        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        t.schedule(deadline: .now() + Self.firstDelay, repeating: Self.interval)
-        t.setEventHandler { [weak self] in self?.tick() }
-        t.resume()
-
-        lock.lock(); timer = t; lock.unlock()
-        Diag.log("geoip", "自动刷新已启动（首次 \(Int(Self.firstDelay))s 后检查，之后每 \(Int(Self.interval / 3600))h）")
-    }
-
-    func stop() {
-        lock.lock()
-        guard started else { lock.unlock(); return }
-        started = false
-        let t = timer
-        timer = nil
-        lock.unlock()
-        t?.cancel()
-        Diag.log("geoip", "自动刷新已停止")
+    /// 把周期检查交给共享调度器（注册幂等，重复调用不会产生双份 timer）。
+    ///
+    /// 参数保持改造前的值：首次延迟 60 秒（同 ProviderRefresher，等隧道与
+    /// DNS 就绪），之后每 6 小时检查一次。是否真正下载仍由 `maxAge` 决定。
+    func schedule(on scheduler: RefresherScheduler) {
+        scheduler.register(name: "geoip", tag: "geoip", label: "GeoIP 自动刷新",
+                           interval: Self.interval, firstDelay: Self.firstDelay) { [weak self] in
+            self?.tick()
+        }
     }
 
     // MARK: - 检查与更新

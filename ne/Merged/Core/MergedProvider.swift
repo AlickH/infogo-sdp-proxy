@@ -24,6 +24,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var pathMonitor: NWPathMonitor?
     private var lastPathKey = ""
     private var diagTimer: DispatchSourceTimer?
+    /// 四个定时刷新器（订阅/规则集、SDP token、企业资源表、GeoIP）的共享
+    /// 调度器。注册与启停都只走这一个入口；日志标签仍是 provider/policy/
+    /// token/geoip，排查时按老关键字过滤即可。
+    private let refresherScheduler = RefresherScheduler(logger: Diag.log)
     /// 上次读取的 config.json 修改时间，用于判断 UI 是否改了配置
     private var lastConfigStamp: Date?
     /// 各引擎自述状态
@@ -43,6 +47,20 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 测了也不会自动切到最快节点，没必要测；未被任何组引用的节点同理。
     /// 集合在启动时算一次，配置变更后重建。
     private var autoGroupMembers: Set<String> = []
+
+    // MARK: - 刷新器生命周期
+
+    /// 把四个刷新器的周期任务注册到共享调度器。
+    ///
+    /// 注册幂等（同名任务以第一次注册为准），所以 startTunnel 重复调用不会
+    /// 产生双份 timer。各自的首延迟/间隔保持改造前的值：订阅 60s/300s、
+    /// 资源表 15s/600s、token 5s/60s、GeoIP 60s/6h。
+    private func registerRefreshers() {
+        TokenRefresher.shared.schedule(on: refresherScheduler)
+        PolicyRefresher.shared.schedule(on: refresherScheduler)
+        ProviderRefresher.shared.schedule(on: refresherScheduler)
+        GeoIPRefresher.shared.schedule(on: refresherScheduler)
+    }
 
     /// **进程退出诊断**：扩展被外部终止时，stopTunnel 不一定被调用
     /// （SIGKILL 直接消失）。装上信号处理器 + atexit，把能捕获的退出原因
@@ -215,18 +233,18 @@ final class MergedProvider: NEPacketTunnelProvider {
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         LocalProxyServer.shared.start()
-        // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
-        // 过期而失效。主 App 只负责登录并写入初始 token。
-        TokenRefresher.shared.start()
-        // 企业资源表也由 NE 自己维护：它是数据面依赖（resid 映射），
-        // 主 App 退出后不能停止更新。
-        PolicyRefresher.shared.start()
-        // 订阅与规则集的定期刷新。首次拉取仍由主 App 做（NE 刚起时网络与
-        // DNS 都没就绪，拉取会全部超时），这里负责之后的续期。
-        ProviderRefresher.shared.start()
-        // GeoIP 数据库也归 NE 维护：它是数据面依赖（GEOIP 规则），且 NE 在
-        // 隧道之外，自身出站不会被自己的 utun 吞掉。主 App 只做首次手动触发。
-        GeoIPRefresher.shared.start()
+        // 四个定时刷新器统一交给 RefresherScheduler：注册与启停只有一个入口，
+        // 重复调用幂等（不会出现双份 timer），stop 时统一取消。
+        //
+        // 它们都必须在 NE 里，而不是主 App：
+        // - token 续期：主 App 退出后仍能续，SDP 节点不会因 token 过期而失效；
+        // - 企业资源表：数据面依赖（resid 映射），主 App 退出后不能停止更新；
+        // - 订阅与规则集：首次拉取仍由主 App 做（NE 刚起时网络与 DNS 都没就绪，
+        //   拉取会全部超时），这里负责之后的续期；
+        // - GeoIP：数据面依赖（GEOIP 规则），且 NE 在隧道之外，自身出站不会被
+        //   自己的 utun 吞掉，主 App 只做首次手动触发。
+        registerRefreshers()
+        refresherScheduler.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -1699,10 +1717,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         drainLock.unlock()
         for engine in draining { engine.stop() }
         LocalProxyServer.shared.stop()
-        TokenRefresher.shared.stop()
-        PolicyRefresher.shared.stop()
-        ProviderRefresher.shared.stop()
-        GeoIPRefresher.shared.stop()
+        // 一个入口统一取消四个刷新器的 timer。
+        refresherScheduler.stop()
         engines = []
         completionHandler()
     }

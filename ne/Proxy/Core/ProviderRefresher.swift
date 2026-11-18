@@ -27,8 +27,6 @@ final class ProviderRefresher: @unchecked Sendable {
     private static let interval: TimeInterval = 300
 
     private let lock = NSLock()
-    private var timer: DispatchSourceTimer?
-    private var started = false
 
     /// 最近一次成功刷新的时间与数量，供状态上报。
     private(set) var lastRefresh: Date?
@@ -36,36 +34,18 @@ final class ProviderRefresher: @unchecked Sendable {
 
     private init() {}
 
-    // MARK: - 生命周期
+    // MARK: - 调度
 
-    func start() {
-        lock.lock()
-        guard !started else { lock.unlock(); return }
-        started = true
-        lock.unlock()
-
-        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        // 首次延迟 60 秒：给隧道建立和 DNS 接管留出时间。这一点正是当年
-        // 把刷新放在主 App 的原因，现在用延迟而不是搬到 UI 进程来解决。
-        t.schedule(deadline: .now() + 60, repeating: Self.interval)
-        t.setEventHandler { [weak self] in
+    /// 把周期检查交给共享调度器（注册幂等，重复调用不会产生双份 timer）。
+    ///
+    /// 参数保持改造前的值：首次延迟 60 秒，之后每 300 秒检查到期。首次延迟
+    /// 给隧道建立和 DNS 接管留出时间——这一点正是当年把刷新放在主 App 的
+    /// 原因，现在用延迟而不是搬到 UI 进程来解决。
+    func schedule(on scheduler: RefresherScheduler) {
+        scheduler.register(name: "provider", tag: "provider", label: "订阅刷新",
+                           interval: Self.interval, firstDelay: 60) { [weak self] in
             self?.tick()
         }
-        t.resume()
-
-        lock.lock(); timer = t; lock.unlock()
-        Diag.log("provider", "订阅刷新定时器已启动（每 \(Int(Self.interval)) 秒检查到期）")
-    }
-
-    func stop() {
-        lock.lock()
-        guard started else { lock.unlock(); return }
-        started = false
-        let t = timer
-        timer = nil
-        lock.unlock()
-        t?.cancel()
-        Diag.log("provider", "订阅刷新定时器已停止")
     }
 
     private func tick() {

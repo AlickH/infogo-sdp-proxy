@@ -27,8 +27,6 @@ final class PolicyRefresher: @unchecked Sendable {
     private static let interval: TimeInterval = 600
 
     private let lock = NSLock()
-    private var timer: DispatchSourceTimer?
-    private var started = false
 
     /// 已生效的资源条数，供状态上报。
     private(set) var ruleCount = 0
@@ -36,36 +34,17 @@ final class PolicyRefresher: @unchecked Sendable {
 
     private init() {}
 
-    // MARK: - 生命周期
+    // MARK: - 调度
 
-    func start() {
-        lock.lock()
-        guard !started else { lock.unlock(); return }
-        started = true
-        lock.unlock()
-
-        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        // 首次延迟 15 秒：NE 刚起来时网络与 DNS 都在初始化，立刻拉必然失败。
-        // 主 App 当年的实测是所有源都返回 0。
-        t.schedule(deadline: .now() + 15, repeating: Self.interval)
-        t.setEventHandler { [weak self] in
+    /// 把周期拉取交给共享调度器（注册幂等，重复调用不会产生双份 timer）。
+    ///
+    /// 参数保持改造前的值：首次延迟 15 秒（NE 刚起来时网络与 DNS 都在初始化，
+    /// 立刻拉必然失败；主 App 当年的实测是所有源都返回 0），之后每 600 秒。
+    func schedule(on scheduler: RefresherScheduler) {
+        scheduler.register(name: "policy", tag: "policy", label: "资源表",
+                           interval: Self.interval, firstDelay: 15) { [weak self] in
             self?.tick()
         }
-        t.resume()
-
-        lock.lock(); timer = t; lock.unlock()
-        Diag.log("policy", "资源表定时器已启动（每 \(Int(Self.interval)) 秒）")
-    }
-
-    func stop() {
-        lock.lock()
-        guard started else { lock.unlock(); return }
-        started = false
-        let t = timer
-        timer = nil
-        lock.unlock()
-        t?.cancel()
-        Diag.log("policy", "资源表定时器已停止")
     }
 
     private func tick() {
