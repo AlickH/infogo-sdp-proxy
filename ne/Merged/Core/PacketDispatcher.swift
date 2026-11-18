@@ -1326,7 +1326,11 @@ final class PacketDispatcher {
                         // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
                         continue
                     }
-                    if let flowKey = self.fakeFlowKey(packet, outbound: false) {
+                    // 同一真实 IP 可能被多个域名共享，单靠 realIP→fakeIP
+                    // 的首次映射不足以区分连接。这里按「客户端 + 真实服务端」
+                    // 登记回程键：回程包（源为真实 IP）能算出同一个键，
+                    // 从而拿到这条流自己的假 IP，而不是表里第一条映射。
+                    if let flowKey = self.fakeFlowKey(outgoing, outbound: false) {
                         self.noteFakeFlow(flowKey, fakeIP: IPPrefix.string(dst))
                     }
                 }
