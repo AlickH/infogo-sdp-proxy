@@ -105,10 +105,10 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         var payload = Data()
         // INITIAL_WINDOW_SIZE = 1MB
         payload.append(contentsOf: [0, 4])
-        appendUInt32BE(&payload, 1024 * 1024)
+        Self.appendUInt32BE(&payload, 1024 * 1024)
         // ENABLE_PUSH = 0
         payload.append(contentsOf: [0, 2])
-        appendUInt32BE(&payload, 0)
+        Self.appendUInt32BE(&payload, 0)
         return payload
     }
 
@@ -171,7 +171,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 Self.appendVarint(&proto, n)
                 proto.append(head.data.prefix(n))
                 var message = Data([0x00])
-                appendUInt32BE(&message, UInt32(proto.count))
+                Self.appendUInt32BE(&message, UInt32(proto.count))
                 message.append(proto)
                 body = message
             case .raw:
@@ -552,8 +552,13 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private static func windowUpdatePayload(_ increment: Int) -> Data {
         var payload = Data()
-        appendUInt32BE(&payload, UInt32(increment) & 0x7fff_ffff)
+        Self.appendUInt32BE(&payload, UInt32(increment) & 0x7fff_ffff)
         return payload
+    }
+
+    private static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
+        data.append(contentsOf: [UInt8(value >> 24), UInt8((value >> 16) & 0xff),
+                                 UInt8((value >> 8) & 0xff), UInt8(value & 0xff)])
     }
 
     private static func frame(type: UInt8, flags: UInt8, streamID: UInt32,
@@ -623,17 +628,47 @@ struct H2Options {
 
 /// gRPC 传输的配置。
 ///
-/// 与 mihomo 的 `GrpcOptions` 对齐：服务名、User-Agent、`ping-interval`。
-/// `max-connections` / `min-streams` / `max-streams` 是 gun 的连接池参数，本轮
-/// 没有实现连接池——它们一旦出现就必须在 `supports()`/建连阶段明确拒绝，
-/// 不能悄悄按单连接跑（多流复用语义完全不同）。
+/// 与 mihomo 的 `GrpcOptions` 对齐：服务名、User-Agent、`ping-interval`，以及
+/// gun 连接池的 `max-connections` / `min-streams` / `max-streams`。
+///
+/// ── 连接池语义（mihomo `transport/gun` 为参照，按本仓库的单连接模型补齐）──
+///
+/// - 只要三个 pool 键里出现任意一个，该节点就走池化路径；全不写则保持原来的
+///   「一次拨号 = 一条 H2 连接 + 一条 stream，用完关闭」（默认路径零变化）。
+/// - `max-connections`：同一节点（同 target + 同 TLS 形态）允许的底层 H2 连接
+///   上限。缺省时：如果只写了 `min-streams`，默认 1；如果写了 `max-streams`，
+///   默认不限（0），由 `max-streams` 控制何时开新连接。
+/// - `max-streams`：一条连接上「允许同时存在」的 stream 数。least-loaded 连接
+///   的并发 stream 数达到该值时优先开新连接（受 `max-connections` 限制）。
+/// - `min-streams`：连接利用率下限。least-loaded 连接的并发 stream 数低于该值
+///   时优先复用它，而不是新开连接（即「一条连接至少要压到 min-streams 条流
+///   才值得再开一条」）。这比 mihomo 的预热 stream 语义更保守，但真实生效、
+///   可观测（见 scripts/run-grpc-pool-selftest.sh）。
+/// - 到达 `max-connections` 后不再建新连接，也不会无限建连；此时 least-loaded
+///   连接继续接受 stream（可能超过 max-streams），与 mihomo 的 fallback 一致。
+/// - 连接空闲（无 stream）60 秒后关闭；连接失败/对端关闭时从池中摘除，在途
+///   stream 全部明确失败；后续拨号按需重建（不自动无限重连）。
 struct GRPCOptions {
     let service: String
     let userAgent: String
     /// 秒；0 表示不做健康检查。
     let pingInterval: Int
-    /// 非 nil 表示配置里有没实现的选项，节点必须被拒绝。
+    /// 是否配置了 gun 连接池参数（任意一个出现即为 true）。
+    let poolingRequested: Bool
+    /// max-connections；0 表示不限（由 max-streams 控制）。
+    let maxConnections: Int
+    let minStreams: Int
+    /// max-streams；0 表示不按 stream 数触发新连接。
+    let maxStreams: Int
+    /// 非 nil 表示配置非法，节点必须被拒绝。
     let rejection: String?
+
+    /// 池身份里需要区分的「连接级」参数：服务名/path 与 :authority 是每条
+    /// stream 自己的头，可以共享连接；但 UA/限流参数不同就不共享。
+    var poolSignature: String {
+        "svc=\(service)|ua=\(userAgent)|maxc=\(maxConnections)"
+            + "|mins=\(minStreams)|maxs=\(maxStreams)|ping=\(pingInterval)"
+    }
 
     static func make(config: [String: String],
                      maps: [String: [String: String]]) -> GRPCOptions {
@@ -653,29 +688,1014 @@ struct GRPCOptions {
             .trimmingCharacters(in: .whitespaces)
         if !pingText.isEmpty {
             guard let value = Int(pingText), value >= 0 else {
+                rejection = "grpc ping-interval 不是非负整数：\(pingText)"
                 return GRPCOptions(service: service, userAgent: userAgent,
-                                   pingInterval: 0,
-                                   rejection: "grpc ping-interval 不是非负整数：\(pingText)")
+                                   pingInterval: 0, poolingRequested: false,
+                                   maxConnections: 0, minStreams: 0, maxStreams: 0,
+                                   rejection: rejection)
             }
             pingInterval = value
         }
 
-        // gun 连接池参数：没有实现就必须拒绝。
-        let poolKeys = ["max-connections", "min-streams", "max-streams"]
-        for key in poolKeys {
+        // pool 参数：区分「没写」与「写了 0」，0 对 max-connections/max-streams
+        // 没有意义（>=1），显式写 0 按非法处理，避免用户以为「0=不限」。
+        func parse(_ key: String) -> (present: Bool, value: Int?, error: String?) {
             let text = (grpc[key] ?? config[key] ?? "")
                 .trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty else { continue }
-            guard let value = Int(text), value >= 0 else {
-                rejection = "grpc \(key) 不是非负整数：\(text)"
-                break
+            guard !text.isEmpty else { return (false, nil, nil) }
+            guard let value = Int(text) else {
+                return (true, nil, "grpc \(key) 不是整数：\(text)")
             }
-            if value > 0 {
-                rejection = "grpc \(key)=\(value) 未实现（gun 连接池 / 多流复用）"
-                break
+            return (true, value, nil)
+        }
+        let maxConn = parse("max-connections")
+        let minStreams = parse("min-streams")
+        let maxStreams = parse("max-streams")
+        let poolingRequested = maxConn.present || minStreams.present || maxStreams.present
+
+        var maxConnections = 0
+        var minStreamCount = 0
+        var maxStreamCount = 0
+        if poolingRequested {
+            if let error = maxConn.error ?? minStreams.error ?? maxStreams.error {
+                rejection = error
+            } else {
+                if let value = maxConn.value {
+                    if value < 1 { rejection = "grpc max-connections 必须 >= 1：\(value)" }
+                    else { maxConnections = value }
+                }
+                if rejection == nil, let value = minStreams.value {
+                    if value < 0 { rejection = "grpc min-streams 不能为负：\(value)" }
+                    else { minStreamCount = value }
+                }
+                if rejection == nil, let value = maxStreams.value {
+                    if value < 1 { rejection = "grpc max-streams 必须 >= 1：\(value)" }
+                    else { maxStreamCount = value }
+                }
+                if rejection == nil, maxConnections == 0, maxStreamCount == 0 {
+                    // 只写了 min-streams（或显式 0 等价空）：默认 1 条连接，
+                    // 避免把「连接数上限」直接放开。
+                    maxConnections = 1
+                }
+                if rejection == nil, maxStreamCount > 0, minStreamCount > maxStreamCount {
+                    rejection = "grpc min-streams=\(minStreamCount) 不能大于"
+                        + " max-streams=\(maxStreamCount)"
+                }
             }
         }
+
         return GRPCOptions(service: service, userAgent: userAgent,
-                           pingInterval: pingInterval, rejection: rejection)
+                           pingInterval: pingInterval,
+                           poolingRequested: poolingRequested,
+                           maxConnections: maxConnections,
+                           minStreams: minStreamCount,
+                           maxStreams: maxStreamCount,
+                           rejection: rejection)
+    }
+}
+
+/// 一条底层连接的建连工厂（节点级：server/port/TLS 形态固定）。
+///
+/// 池只负责「什么时候复用、什么时候再开一条」，真正怎么建连仍由各协议
+/// 自己的连接代码决定（系统 TLS / BoringTLS / 明文 h2c 都走这里）。
+final class GRPCBaseFactory: @unchecked Sendable {
+    /// 连接级身份。相同 key 的工厂才允许共享连接（含 TLS 形态差异）。
+    let key: String
+    let open: @Sendable (DispatchQueue,
+                         @escaping @Sendable (Result<ProxyStream, Error>) -> Void) -> Void
+
+    init(key: String,
+         open: @escaping @Sendable (DispatchQueue,
+                                    @escaping @Sendable
+                                    (Result<ProxyStream, Error>) -> Void) -> Void) {
+        self.key = key
+        self.open = open
+    }
+}
+
+// MARK: - gun 连接池（多 stream 复用一条 HTTP/2 连接）
+
+/// 把回调装进 `@unchecked Sendable` 盒子：ProxyStream 的 completion 闭包
+/// 不是 Sendable，而池/连接的串行队列要求 @Sendable 闭包。
+private final class TransportBox<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+/// 一条 H2 连接上的代理 stream（`HTTP2Stream` 的多路复用版本）。
+///
+/// 与 `HTTP2Stream` 的区别：连接级状态机（SETTINGS/PING/WINDOW_UPDATE/GOAWAY）
+/// 在 `GRPCPoolConnection` 里，这里只负责本 stream 的 HEADERS/DATA 收发。
+/// 生命周期由连接持有，连接失败时统一失败。
+final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
+    private let streamID: UInt32
+    private weak var connection: GRPCPoolConnection?
+    let callerQueue: DispatchQueue
+
+    // 以下状态只在 connection.queue 上访问
+    var inbound = Data()
+    var grpcBuffer = Data()
+    var pendingReceive: ((Data?, Bool, Error?) -> Void)?
+    var pendingMaximum = 0
+    var eof = false
+    var failure: Error?
+    var closed = false
+    var sendEof = false
+    var endStreamSent = false
+    var writeFinished = false
+    var sendWindow = 65535
+    var sendQueue: [(Data, (Error?) -> Void)] = []
+    var onFailureStorage: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { onFailureStorage }
+        set { onFailureStorage = newValue }
+    }
+
+    init(streamID: UInt32, connection: GRPCPoolConnection,
+         callerQueue: DispatchQueue, initialWindow: Int) {
+        self.streamID = streamID
+        self.connection = connection
+        self.callerQueue = callerQueue
+        self.sendWindow = initialWindow
+    }
+
+    // MARK: - ProxyStream（调用方线程 → 连接串行队列）
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        let box = TransportBox(completion)
+        guard let connection else { box.value(closedError()); return }
+        connection.enqueue { [weak self] in
+            guard let self else {
+                box.value(DialerError.transport("gRPC stream 已释放")); return
+            }
+            if let failure = self.failure { box.value(failure); return }
+            if self.closed || self.eof || self.sendEof {
+                box.value(DialerError.transport("gRPC 流已关闭")); return
+            }
+            guard !data.isEmpty else { box.value(nil); return }
+            self.sendQueue.append((data, box.value))
+            connection.flushStream(self)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        let box = TransportBox(completion)
+        guard let connection else { box.value(nil, false, closedError()); return }
+        connection.enqueue { [weak self] in
+            guard let self else {
+                box.value(nil, false, DialerError.transport("gRPC stream 已释放")); return
+            }
+            if let failure = self.failure { box.value(nil, false, failure); return }
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, maximumLength)
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                box.value(chunk, false, nil)
+                return
+            }
+            if self.eof { box.value(nil, true, nil); return }
+            self.pendingReceive = box.value
+            self.pendingMaximum = maximumLength
+        }
+    }
+
+    func finishSend() {
+        guard let connection else { return }
+        connection.enqueue { [weak self] in
+            guard let self, self.failure == nil, !self.closed else { return }
+            if self.sendEof { return }
+            self.sendEof = true
+            connection.flushStream(self)
+        }
+    }
+
+    func cancel() {
+        guard let connection else { return }
+        connection.enqueue { [weak self] in
+            guard let self, !self.closed else { return }
+            self.closed = true
+            connection.cancelStream(self)
+        }
+    }
+
+    // MARK: - 连接调用的内部接口（均在 connection.queue 上）
+
+    var id: UInt32 { streamID }
+
+    func deliver(_ data: Data) {
+        grpcBuffer.append(data)
+        while grpcBuffer.count >= 5 {
+            let start = grpcBuffer.startIndex
+            let compressed = grpcBuffer[start]
+            let length = Int(grpcBuffer[start + 1]) << 24
+                | Int(grpcBuffer[start + 2]) << 16
+                | Int(grpcBuffer[start + 3]) << 8
+                | Int(grpcBuffer[start + 4])
+            guard compressed == 0 else {
+                fail(DialerError.transport("gRPC 压缩消息不支持"))
+                return
+            }
+            guard length <= 8 * 1024 * 1024 else {
+                fail(DialerError.transport("gRPC 消息过大：\(length)"))
+                return
+            }
+            guard grpcBuffer.count >= 5 + length else { return }
+            let body = Data(grpcBuffer[(start + 5)..<(start + 5 + length)])
+            grpcBuffer.removeFirst(5 + length)
+            if let hunk = Self.hunkData(body) {
+                inbound.append(hunk)
+            }
+        }
+        deliverToReader()
+    }
+
+    func remoteEnd() {
+        guard !eof, !closed else { return }
+        if !grpcBuffer.isEmpty {
+            fail(DialerError.transport("gRPC 消息被截断"))
+            return
+        }
+        eof = true
+        deliverToReader()
+    }
+
+    func fail(_ error: Error) {
+        guard failure == nil, !closed else { return }
+        failure = error
+        let pending = pendingReceive
+        pendingReceive = nil
+        let handler = onFailureStorage
+        let queue = callerQueue
+        queue.async {
+            pending?(nil, false, error)
+            handler?(error)
+        }
+    }
+
+    private func deliverToReader() {
+        guard let completion = pendingReceive else { return }
+        if !inbound.isEmpty {
+            let n = min(inbound.count, max(1, pendingMaximum))
+            let chunk = Data(inbound.prefix(n))
+            inbound.removeFirst(n)
+            pendingReceive = nil
+            let queue = callerQueue
+            queue.async { completion(chunk, false, nil) }
+        } else if eof {
+            pendingReceive = nil
+            let queue = callerQueue
+            queue.async { completion(nil, true, nil) }
+        }
+    }
+
+    private func closedError() -> Error {
+        DialerError.transport("gRPC 连接已关闭")
+    }
+
+    /// 解析 protobuf Hunk{ data }（field 1, wire type 2）。
+    static func hunkData(_ body: Data) -> Data? {
+        var offset = 0
+        var result: Data?
+        while offset < body.count {
+            guard let tag = readVarint(body, &offset) else { return result }
+            let field = tag >> 3
+            let wire = tag & 7
+            switch wire {
+            case 0:
+                guard readVarint(body, &offset) != nil else { return result }
+            case 1:
+                offset += 8
+            case 2:
+                guard let length = readVarint(body, &offset),
+                      offset + length <= body.count else { return result }
+                if field == 1 {
+                    let start = body.startIndex + offset
+                    result = Data(body[start..<(start + length)])
+                }
+                offset += length
+            case 5:
+                offset += 4
+            default:
+                return result
+            }
+        }
+        return result
+    }
+
+    private static func readVarint(_ data: Data, _ offset: inout Int) -> Int? {
+        var result: UInt64 = 0
+        var shift = 0
+        while offset < data.count {
+            let byte = data[data.startIndex + offset]
+            offset += 1
+            result |= UInt64(byte & 0x7f) << shift
+            if byte & 0x80 == 0 { return Int(result) }
+            shift += 7
+            if shift > 63 { return nil }
+        }
+        return nil
+    }
+}
+
+/// 一条可复用的 HTTP/2 连接（gun 的 transport）。
+///
+/// 连接级状态（SETTINGS/PING/连接窗口/GOAWAY）在这里；每条代理连接对应一条
+/// stream。所有状态只在内部串行队列上访问，对外方法一律 `enqueue`。
+final class GRPCPoolConnection: @unchecked Sendable {
+    let host: String
+    let scheme: String
+    private let userAgent: String
+    private let inner: ProxyStream
+    private let queue: DispatchQueue
+    private let pingInterval: TimeInterval
+
+    private var streams: [UInt32: GRPCStreamPooled] = [:]
+    private var nextStreamID: UInt32 = 1
+    private var connSendWindow = 65535 + 8 * 1024 * 1024
+    private var peerInitialWindow = 65535
+    private var maxFrameSize = 16384
+    private var raw = Data()
+    private var reading = false
+    private var closed = false
+    private var failed: Error?
+
+    private var pingTimer: DispatchSourceTimer?
+    private var pingOutstanding: (payload: Data, sentAt: Date)?
+    private var lastInboundAt = Date()
+    private static let defaultPingTimeout: TimeInterval = 15
+
+    private let activeLock = NSLock()
+    private var activeStorage = 0
+    /// 空闲起始时间（池用来判断是否关闭空闲连接），由池在 active 归零时设置。
+    var idleSince: Date?
+
+    /// 连接关闭（含失败）时回调一次，池据此清理。
+    var onClose: ((GRPCPoolConnection, Error?) -> Void)?
+    /// 活跃 stream 数变化时回调，池据此调度排队请求。
+    var onActiveChanged: ((GRPCPoolConnection) -> Void)?
+
+    var activeStreams: Int {
+        activeLock.lock(); defer { activeLock.unlock() }
+        return activeStorage
+    }
+
+    var isClosed: Bool {
+        activeLock.lock(); defer { activeLock.unlock() }
+        return closedStorage
+    }
+    private var closedStorage = false
+
+    init(inner: ProxyStream, host: String, scheme: String, userAgent: String,
+         pingInterval: Int, label: String) {
+        self.inner = inner
+        self.host = host
+        self.scheme = scheme
+        self.userAgent = userAgent
+        self.pingInterval = TimeInterval(max(0, pingInterval))
+        self.queue = DispatchQueue(label: label)
+        inner.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.enqueue { self.failConnection(DialerError.transport("\(error)")) }
+        }
+    }
+
+    /// 发 HTTP/2 preface + SETTINGS + 连接窗口更新，然后开始读。
+    func start() {
+        var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        initial.append(Self.frame(type: 0x4, flags: 0, streamID: 0,
+                                  payload: Self.settingsPayload()))
+        initial.append(Self.windowUpdate(streamID: 0,
+                                         increment: Self.connectionWindowIncrement))
+        inner.send(initial) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.enqueue { self.failConnection(DialerError.transport("HTTP/2 握手发送失败：\(error)")) }
+                return
+            }
+            self.enqueue {
+                if self.pingInterval > 0 { self.startPingTimer() }
+                self.readMore()
+            }
+        }
+    }
+
+    func enqueue(_ block: @escaping @Sendable () -> Void) {
+        queue.async(execute: block)
+    }
+
+    // MARK: - stream 管理
+
+    func openStream(callerQueue: DispatchQueue,
+                    completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        enqueue { [weak self] in
+            guard let self else {
+                callerQueue.async { completion(.failure(DialerError.transport("gRPC 连接已释放"))) }
+                return
+            }
+            if let failed = self.failed {
+                callerQueue.async { completion(.failure(failed)) }
+                return
+            }
+            if self.closed {
+                callerQueue.async { completion(.failure(DialerError.transport("gRPC 连接已关闭"))) }
+                return
+            }
+            let id = self.nextStreamID
+            self.nextStreamID += 2
+            let stream = GRPCStreamPooled(streamID: id, connection: self,
+                                          callerQueue: callerQueue,
+                                          initialWindow: self.peerInitialWindow)
+            self.streams[id] = stream
+            self.updateActive(1)
+            let headers: [(String, String)] = [
+                (":method", "POST"),
+                (":scheme", self.scheme),
+                (":path", self.path),
+                (":authority", self.host),
+                ("content-type", "application/grpc"),
+                ("te", "trailers"),
+                ("user-agent", self.userAgent),
+            ]
+            self.writeFrame(type: 0x1, flags: 0x4, streamID: id,
+                            payload: Self.headerBlock(headers))
+            callerQueue.async { completion(.success(stream)) }
+        }
+    }
+
+    /// 每条 stream 的 :path，由池在创建连接时统一设定（同节点的 service 固定）。
+    var path: String = "/GunService/Tun"
+
+    func flushStream(_ stream: GRPCStreamPooled) {
+        guard stream.failure == nil, !stream.closed else { return }
+        while !stream.sendQueue.isEmpty, !stream.endStreamSent {
+            var head = stream.sendQueue[0]
+            guard !head.0.isEmpty else {
+                stream.sendQueue.removeFirst()
+                let completion = head.1
+                let queue = DispatchQueue.global()
+                queue.async { completion(nil) }
+                continue
+            }
+            let wanted = min(head.0.count, Self.maxSendChunk)
+            var proto = Data([0x0A])
+            Self.appendVarint(&proto, wanted)
+            proto.append(head.0.prefix(wanted))
+            var message = Data([0x00])
+            Self.appendUInt32BE(&message, UInt32(proto.count))
+            message.append(proto)
+            let payloadLength = message.count
+            guard connSendWindow >= payloadLength,
+                  stream.sendWindow >= payloadLength else { break }
+            connSendWindow -= payloadLength
+            stream.sendWindow -= payloadLength
+            writeFrame(type: 0x0, flags: 0, streamID: stream.id, payload: message)
+            head.0.removeFirst(wanted)
+            if head.0.isEmpty {
+                stream.sendQueue.removeFirst()
+                let completion = head.1
+                stream.callerQueue.async { completion(nil) }
+            } else {
+                stream.sendQueue[0] = head
+            }
+        }
+        if stream.sendEof, stream.sendQueue.isEmpty, !stream.endStreamSent {
+            stream.endStreamSent = true
+            writeFrame(type: 0x0, flags: 0x1, streamID: stream.id, payload: Data())
+        }
+        if stream.endStreamSent, stream.writeFinished == false {
+            stream.writeFinished = true
+        }
+    }
+
+    func cancelStream(_ stream: GRPCStreamPooled) {
+        guard streams[stream.id] != nil else { return }
+        var payload = Data()
+        Self.appendUInt32BE(&payload, 0x8)  // CANCEL
+        writeFrame(type: 0x3, flags: 0, streamID: stream.id, payload: payload)
+        removeStream(stream.id)
+    }
+
+    func close() {
+        enqueue { [weak self] in
+            guard let self, !self.closed else { return }
+            // GOAWAY 后关底层；空闲连接不需要等对端确认。
+            self.writeFrame(type: 0x7, flags: 0, streamID: 0,
+                            payload: Self.goawayPayload())
+            self.closed = true
+            self.setClosed()
+            self.stopPingTimer()
+            let inner = self.inner
+            self.inner.send(Data()) { _ in }  // 保证 GOAWAY 前面的帧已排入发送队列
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                inner.cancel()
+            }
+            self.finishClose(nil)
+        }
+    }
+
+    private func removeStream(_ id: UInt32) {
+        guard let stream = streams.removeValue(forKey: id) else { return }
+        updateActive(-1)
+        if !stream.closed, stream.failure == nil {
+            stream.closed = true
+        }
+    }
+
+    private func updateActive(_ delta: Int) {
+        activeLock.lock()
+        activeStorage += delta
+        let value = activeStorage
+        activeLock.unlock()
+        onActiveChanged?(self)
+        _ = value
+    }
+
+    private func setClosed() {
+        activeLock.lock()
+        closedStorage = true
+        activeLock.unlock()
+    }
+
+    // MARK: - 帧读取
+
+    private func readMore() {
+        guard !closed, failed == nil else { return }
+        reading = true
+        parseFrames()
+        continueReading()
+    }
+
+    /// 解析完当前缓冲后继续向底层要数据（HTTP/2 连接是长读循环）。
+    private func continueReading() {
+        guard reading, !closed, failed == nil else { reading = false; return }
+        inner.receive(maximumLength: Self.readChunk) { [weak self] data, isDone, error in
+            guard let self else { return }
+            self.enqueue {
+                if let error {
+                    self.failConnection(DialerError.transport("\(error)"))
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.raw.append(data)
+                    self.parseFrames()
+                    self.continueReading()
+                    return
+                }
+                if isDone {
+                    self.failConnection(nil)
+                } else {
+                    self.continueReading()
+                }
+            }
+        }
+    }
+
+    private func parseFrames() {
+        while true {
+            guard !closed, failed == nil else { reading = false; return }
+            guard raw.count >= 9 else { return }
+            let start = raw.startIndex
+            let length = Int(raw[start]) << 16 | Int(raw[start + 1]) << 8 | Int(raw[start + 2])
+            let type = raw[start + 3]
+            let flags = raw[start + 4]
+            let stream = (UInt32(raw[start + 5] & 0x7f) << 24)
+                | (UInt32(raw[start + 6]) << 16)
+                | (UInt32(raw[start + 7]) << 8)
+                | UInt32(raw[start + 8])
+            guard length <= 16 * 1024 * 1024 else {
+                failConnection(DialerError.transport("HTTP/2 帧过大：\(length)"))
+                return
+            }
+            guard raw.count >= 9 + length else { return }
+            let payload = Data(raw[(start + 9)..<(start + 9 + length)])
+            raw.removeFirst(9 + length)
+            handleFrame(type: type, flags: flags, stream: stream,
+                        length: length, payload: payload)
+            if closed || failed != nil { reading = false; return }
+        }
+    }
+
+    private func handleFrame(type: UInt8, flags: UInt8, stream: UInt32,
+                             length: Int, payload: Data) {
+        lastInboundAt = Date()
+        switch type {
+        case 0x0:   // DATA
+            if length > 0 {
+                writeFrame(type: 0x8, flags: 0, streamID: 0,
+                           payload: Self.windowUpdatePayload(length))
+                writeFrame(type: 0x8, flags: 0, streamID: stream,
+                           payload: Self.windowUpdatePayload(length))
+            }
+            var body = payload
+            if flags & 0x8 != 0, !body.isEmpty {   // PADDED
+                let padLength = Int(body[body.startIndex])
+                if padLength + 1 <= body.count {
+                    body = Data(body.dropFirst().dropLast(padLength))
+                }
+            }
+            guard let item = streams[stream] else { return }
+            item.deliver(body)
+            if flags & 0x1 != 0 {     // END_STREAM
+                item.remoteEnd()
+                removeStream(stream)
+            }
+        case 0x1:   // HEADERS：只关心 END_STREAM
+            if flags & 0x1 != 0 {
+                if let item = streams[stream] {
+                    item.remoteEnd()
+                    removeStream(stream)
+                }
+            }
+        case 0x3:   // RST_STREAM
+            if let item = streams[stream] {
+                item.fail(DialerError.transport("gRPC 流被重置"))
+                removeStream(stream)
+            }
+        case 0x4:   // SETTINGS
+            if flags & 0x1 == 0 {
+                applySettings(payload)
+                writeFrame(type: 0x4, flags: 0x1, streamID: 0, payload: Data())
+            }
+        case 0x6:   // PING
+            if flags & 0x1 != 0 {
+                if let outstanding = pingOutstanding, outstanding.payload == payload {
+                    pingOutstanding = nil
+                }
+            } else {
+                writeFrame(type: 0x6, flags: 0x1, streamID: 0, payload: payload)
+            }
+        case 0x7:   // GOAWAY
+            failConnection(DialerError.transport("gRPC 连接被服务端关闭"))
+        case 0x8:   // WINDOW_UPDATE
+            if payload.count >= 4 {
+                let increment = Int(UInt32(payload[payload.startIndex] & 0x7f) << 24
+                    | UInt32(payload[payload.startIndex + 1]) << 16
+                    | UInt32(payload[payload.startIndex + 2]) << 8
+                    | UInt32(payload[payload.startIndex + 3]))
+                if stream == 0 {
+                    connSendWindow += increment
+                } else if let item = streams[stream] {
+                    item.sendWindow += increment
+                }
+                for item in streams.values { flushStream(item) }
+            }
+        default:
+            break
+        }
+    }
+
+    private func applySettings(_ payload: Data) {
+        var index = payload.startIndex
+        while index + 6 <= payload.endIndex {
+            let id = UInt16(payload[index]) << 8 | UInt16(payload[index + 1])
+            let value = UInt32(payload[index + 2]) << 24
+                | UInt32(payload[index + 3]) << 16
+                | UInt32(payload[index + 4]) << 8
+                | UInt32(payload[index + 5])
+            switch id {
+            case 4:   // INITIAL_WINDOW_SIZE
+                let newValue = Int(value)
+                let delta = newValue - peerInitialWindow
+                peerInitialWindow = newValue
+                for item in streams.values { item.sendWindow += delta }
+            case 5:   // MAX_FRAME_SIZE
+                maxFrameSize = max(16384, Int(value))
+            default:
+                break
+            }
+            index += 6
+        }
+        for item in streams.values { flushStream(item) }
+    }
+
+    // MARK: - 失败 / 关闭
+
+    private func failConnection(_ error: Error?) {
+        guard failed == nil, !closed else { return }
+        failed = error ?? DialerError.transport("gRPC 连接被对端关闭")
+        reading = false
+        stopPingTimer()
+        setClosed()
+        let items = streams
+        streams.removeAll()
+        activeLock.lock()
+        activeStorage = 0
+        activeLock.unlock()
+        for (_, stream) in items {
+            stream.fail(failed ?? DialerError.transport("gRPC 连接已关闭"))
+        }
+        finishClose(failed)
+    }
+
+    private func finishClose(_ error: Error?) {
+        inner.cancel()
+        onClose?(self, error)
+        onClose = nil
+    }
+
+    // MARK: - PING（健康检查）
+
+    private func startPingTimer() {
+        guard pingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let tick = min(max(pingInterval, 0.2), 1.0)
+        timer.schedule(deadline: .now() + tick, repeating: tick)
+        timer.setEventHandler { [weak self] in self?.pingTick() }
+        pingTimer = timer
+        timer.resume()
+    }
+
+    private func stopPingTimer() {
+        pingTimer?.cancel()
+        pingTimer = nil
+        pingOutstanding = nil
+    }
+
+    private func pingTick() {
+        guard !closed, failed == nil else { stopPingTimer(); return }
+        let now = Date()
+        if let outstanding = pingOutstanding {
+            if now.timeIntervalSince(outstanding.sentAt) >= Self.defaultPingTimeout {
+                failConnection(DialerError.transport(
+                    "gRPC 健康检查失败：\(Int(Self.defaultPingTimeout)) 秒内没有收到 PING ACK"))
+            }
+            return
+        }
+        guard now.timeIntervalSince(lastInboundAt) >= pingInterval else { return }
+        let payload = SSRandom.bytes(8)
+        pingOutstanding = (payload, now)
+        writeFrame(type: 0x6, flags: 0, streamID: 0, payload: payload)
+    }
+
+    // MARK: - 发帧
+
+    private func writeFrame(type: UInt8, flags: UInt8, streamID: UInt32, payload: Data) {
+        guard !closed else { return }
+        let frame = Self.frame(type: type, flags: flags, streamID: streamID, payload: payload)
+        inner.send(frame) { [weak self] error in
+            guard let self, let error else { return }
+            self.enqueue { self.failConnection(DialerError.transport("HTTP/2 发送失败：\(error)")) }
+        }
+    }
+
+    private static func headerBlock(_ fields: [(String, String)]) -> Data {
+        var payload = Data()
+        for (name, value) in fields {
+            payload.append(0x00)
+            payload.append(UInt8(name.utf8.count))
+            payload.append(contentsOf: name.utf8)
+            payload.append(UInt8(value.utf8.count))
+            payload.append(contentsOf: value.utf8)
+        }
+        return payload
+    }
+
+    private static func settingsPayload() -> Data {
+        var payload = Data()
+        payload.append(contentsOf: [0, 4])
+        appendUInt32BE(&payload, 1024 * 1024)
+        payload.append(contentsOf: [0, 2])
+        appendUInt32BE(&payload, 0)
+        return payload
+    }
+
+    private static func goawayPayload() -> Data {
+        var payload = Data()
+        appendUInt32BE(&payload, 0x7fff_ffff)
+        return payload
+    }
+
+    private static func windowUpdate(streamID: UInt32, increment: Int) -> Data {
+        frame(type: 0x8, flags: 0, streamID: streamID,
+              payload: windowUpdatePayload(increment))
+    }
+
+    private static func windowUpdatePayload(_ increment: Int) -> Data {
+        var payload = Data()
+        appendUInt32BE(&payload, UInt32(increment) & 0x7fff_ffff)
+        return payload
+    }
+
+    private static func appendVarint(_ data: inout Data, _ value: Int) {
+        var v = UInt64(value)
+        repeat {
+            var byte = UInt8(v & 0x7f)
+            v >>= 7
+            if v != 0 { byte |= 0x80 }
+            data.append(byte)
+        } while v != 0
+    }
+
+    private static func appendUInt32BE(_ data: inout Data, _ value: UInt32) {
+        data.append(contentsOf: [UInt8(value >> 24), UInt8((value >> 16) & 0xff),
+                                 UInt8((value >> 8) & 0xff), UInt8(value & 0xff)])
+    }
+
+    private static func frame(type: UInt8, flags: UInt8, streamID: UInt32,
+                              payload: Data) -> Data {
+        var out = Data(capacity: 9 + payload.count)
+        out.append(UInt8((payload.count >> 16) & 0xff))
+        out.append(UInt8((payload.count >> 8) & 0xff))
+        out.append(UInt8(payload.count & 0xff))
+        out.append(type)
+        out.append(flags)
+        out.append(UInt8((streamID >> 24) & 0x7f))
+        out.append(UInt8((streamID >> 16) & 0xff))
+        out.append(UInt8((streamID >> 8) & 0xff))
+        out.append(UInt8(streamID & 0xff))
+        out.append(payload)
+        return out
+    }
+
+    private static let maxSendChunk = 16000
+    private static let readChunk = 64 * 1024
+    private static let connectionWindowIncrement = 8 * 1024 * 1024
+}
+
+/// 一个节点的 gun 连接池。
+///
+/// 池只做调度：选一条 least-loaded 连接复用，或按限流参数/工厂新建连接。
+/// 重连不在池内自动进行——建连失败只失败当前请求，后续拨号再试。
+final class GRPCPool: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "grpc.pool")
+    private let factory: GRPCBaseFactory
+    private let path: String
+    private let host: String
+    private let scheme: String
+    private let userAgent: String
+    private let pingInterval: Int
+    private let maxConnections: Int
+    private let minStreams: Int
+    private let maxStreams: Int
+
+    private var connections: [GRPCPoolConnection] = []
+    private var creating = 0
+    private var pending: [(queue: DispatchQueue,
+                           completion: @Sendable (Result<ProxyStream, Error>) -> Void)] = []
+    private var closed = false
+    private var connSeq = 0
+    private var idleTimer: DispatchSourceTimer?
+    private static let idleTimeout: TimeInterval = 60
+    private static let idleTick: TimeInterval = 5
+
+    init(factory: GRPCBaseFactory, service: String, host: String, scheme: String,
+         userAgent: String, pingInterval: Int, maxConnections: Int,
+         minStreams: Int, maxStreams: Int) {
+        self.factory = factory
+        self.path = service.hasPrefix("/") ? service : "/\(service)/Tun"
+        self.host = host
+        self.scheme = scheme
+        self.userAgent = userAgent
+        self.pingInterval = pingInterval
+        self.maxConnections = maxConnections
+        self.minStreams = minStreams
+        self.maxStreams = maxStreams
+    }
+
+    func openStream(callerQueue: DispatchQueue,
+                    completion: @escaping @Sendable
+                    (Result<ProxyStream, Error>) -> Void) {
+        queue.async {
+            if self.closed {
+                callerQueue.async {
+                    completion(.failure(DialerError.transport("gRPC 连接池已关闭")))
+                }
+                return
+            }
+            self.pending.append((callerQueue, completion))
+            self.pump()
+        }
+    }
+
+    func close() {
+        queue.async {
+            guard !self.closed else { return }
+            self.closed = true
+            self.idleTimer?.cancel()
+            self.idleTimer = nil
+            let waiting = self.pending
+            self.pending = []
+            for item in waiting {
+                item.queue.async {
+                    item.completion(.failure(DialerError.transport("gRPC 连接池已关闭")))
+                }
+            }
+            let conns = self.connections
+            self.connections = []
+            for conn in conns { conn.close() }
+        }
+    }
+
+    // MARK: - 调度
+
+    private func pump() {
+        guard !closed else { return }
+        while !pending.isEmpty {
+            let alive = connections.filter { !$0.isClosed }
+            let poolFull = maxConnections > 0 && (alive.count + creating) >= maxConnections
+            if let best = alive.min(by: { $0.activeStreams < $1.activeStreams }) {
+                let reuse = best.activeStreams == 0
+                    || (minStreams > 0 && best.activeStreams < minStreams)
+                    || poolFull
+                    || (maxStreams > 0 && best.activeStreams < maxStreams)
+                if reuse {
+                    let request = pending.removeFirst()
+                    best.idleSince = nil
+                    best.openStream(callerQueue: request.queue, completion: request.completion)
+                    continue
+                }
+            } else if poolFull {
+                // 连接还在建（creating 已占满额度）：等建连完成后 pump。
+                return
+            }
+            // 需要新连接。
+            let request = pending.removeFirst()
+            creating += 1
+            factory.open(connectionQueue()) { [weak self] result in
+                guard let self else { return }
+                self.queue.async {
+                    self.creating -= 1
+                    switch result {
+                    case .failure(let error):
+                        request.queue.async { request.completion(.failure(error)) }
+                    case .success(let base):
+                        self.connSeq += 1
+                        let conn = GRPCPoolConnection(
+                            inner: base, host: self.host, scheme: self.scheme,
+                            userAgent: self.userAgent,
+                            pingInterval: self.pingInterval,
+                            label: "grpc.pool.conn.\(self.connSeq)")
+                        conn.path = self.path
+                        conn.onClose = { [weak self] closedConn, _ in
+                            guard let self else { return }
+                            self.queue.async {
+                                self.connections.removeAll { $0 === closedConn }
+                                self.pump()
+                            }
+                        }
+                        conn.onActiveChanged = { [weak self] changed in
+                            guard let self else { return }
+                            self.queue.async {
+                                if changed.activeStreams == 0 {
+                                    changed.idleSince = Date()
+                                    self.ensureIdleTimer()
+                                } else {
+                                    changed.idleSince = nil
+                                }
+                                self.pump()
+                            }
+                        }
+                        self.connections.append(conn)
+                        conn.start()
+                        conn.idleSince = nil
+                        conn.openStream(callerQueue: request.queue,
+                                        completion: request.completion)
+                    }
+                    self.pump()
+                }
+            }
+        }
+        updateIdleTimer()
+    }
+
+    private func connectionQueue() -> DispatchQueue {
+        queue
+    }
+
+    private func ensureIdleTimer() {
+        guard idleTimer == nil, !closed else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + Self.idleTick, repeating: Self.idleTick)
+        timer.setEventHandler { [weak self] in self?.checkIdle() }
+        idleTimer = timer
+        timer.resume()
+    }
+
+    private func updateIdleTimer() {
+        if !connections.isEmpty { ensureIdleTimer() }
+    }
+
+    private func checkIdle() {
+        guard !closed else { return }
+        let now = Date()
+        var expired: [GRPCPoolConnection] = []
+        for conn in connections
+        where conn.activeStreams == 0 {
+            if conn.idleSince == nil { conn.idleSince = now }
+            if let since = conn.idleSince,
+               now.timeIntervalSince(since) >= Self.idleTimeout {
+                expired.append(conn)
+            }
+        }
+        for conn in expired {
+            connections.removeAll { $0 === conn }
+            conn.close()
+        }
+        if connections.isEmpty {
+            idleTimer?.cancel()
+            idleTimer = nil
+        }
     }
 }

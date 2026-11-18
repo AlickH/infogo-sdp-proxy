@@ -6,10 +6,17 @@
 //   - 首个响应消息是 `META user-agent=<ua>`，之后把收到的每条 gRPC 消息
 //     （protobuf Hunk{ data }）原样回显；
 //   - PING 计数：默认回 ACK；`-no-ack` 时不回（用来验证客户端 ping 超时）；
-//     `-ping-visible` 时把 PING 事件作为一条 DATA 消息发回，方便脚本断言。
+//     `-ping-visible` 时把 PING 事件作为一条 DATA 消息发回，方便脚本断言；
+//   - 连接/stream 统计（gun 连接池自检用）：每条 TCP 连接一个编号，统计该
+//     连接上的总 stream 数、最大并发 stream 数；收到 SIGTERM/SIGINT 时打印
+//     `SUMMARY tcp_conns=… max_conn_active=… total_streams=…`；
+//   - `-idle-close-seconds N`：N 秒没有收到任何帧就主动关连接（验证客户端
+//     连接池在服务端断开后能自愈）。
 //
 // 用法：
-//   grpc-opts-server -listen 127.0.0.1:PORT [-no-ack] [-ping-visible]
+//
+//	grpc-opts-server -listen 127.0.0.1:PORT [-no-ack] [-ping-visible]
+//	                 [-idle-close-seconds N]
 package main
 
 import (
@@ -19,7 +26,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 )
 
 const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
@@ -27,20 +38,70 @@ const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 var (
 	noAck       = flag.Bool("no-ack", false, "不回复 PING ACK（验证客户端超时）")
 	pingVisible = flag.Bool("ping-visible", false, "把 PING 事件作为数据消息发回")
+	idleClose   = flag.Int("idle-close-seconds", 0,
+		">0 时连接空闲这么多秒后主动关闭（验证连接池自愈）")
 )
 
+type stats struct {
+	mu            sync.Mutex
+	tcpConns      int
+	totalStreams  int
+	maxConnActive int
+}
+
+var global stats
+
 type h2Server struct {
-	conn    net.Conn
-	writeCh chan []byte
-	streams      map[uint32]bool
-	activeStream uint32
-	ua           string
-	pings   int
+	conn       net.Conn
+	id         int
+	writeCh    chan []byte
+	streams    map[uint32]bool
+	lastStream uint32
+	ua         string
+	pings      int
+	maxActive  int
+	total      int
+}
+
+func (s *stats) connOpened() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tcpConns++
+	return s.tcpConns
+}
+
+func (s *stats) streamOpened() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.totalStreams++
+}
+
+func (s *stats) connClosed(maxActive int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxActive > s.maxConnActive {
+		s.maxConnActive = maxActive
+	}
+}
+
+func (s *stats) summary() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return fmt.Sprintf("SUMMARY tcp_conns=%d max_conn_active=%d total_streams=%d",
+		s.tcpConns, s.maxConnActive, s.totalStreams)
 }
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:0", "监听地址")
 	flag.Parse()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		fmt.Println(global.summary())
+		os.Exit(0)
+	}()
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -54,18 +115,26 @@ func main() {
 			fmt.Fprintf(os.Stderr, "accept: %v\n", err)
 			os.Exit(1)
 		}
-		go serve(conn)
+		go serve(conn, global.connOpened())
 	}
 }
 
-func serve(conn net.Conn) {
+func serve(conn net.Conn, id int) {
 	defer conn.Close()
 	s := &h2Server{
 		conn:    conn,
-		writeCh: make(chan []byte, 64),
+		id:      id,
+		writeCh: make(chan []byte, 256),
 		streams: map[uint32]bool{},
 	}
 	go s.writer()
+	fmt.Printf("CONN #%d remote=%s\n", id, conn.RemoteAddr())
+
+	defer func() {
+		global.connClosed(s.maxActive)
+		fmt.Printf("CONN_CLOSED #%d max_active=%d total_streams=%d\n",
+			id, s.maxActive, s.total)
+	}()
 
 	buf := make([]byte, len(preface))
 	if _, err := io.ReadFull(conn, buf); err != nil {
@@ -82,12 +151,18 @@ func serve(conn net.Conn) {
 	s.queueFrame(0x4, 0, 0, settings)
 
 	for {
+		if *idleClose > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(
+				time.Duration(*idleClose) * time.Second))
+		}
 		header := make([]byte, 9)
 		if _, err := io.ReadFull(conn, header); err != nil {
-			if err != io.EOF {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				fmt.Printf("IDLE_CLOSE #%d\n", id)
+			} else if err != io.EOF {
 				fmt.Printf("ERROR 读帧头: %v\n", err)
 			}
-			break
+			return
 		}
 		length := int(header[0])<<16 | int(header[1])<<8 | int(header[2])
 		ftype := header[3]
@@ -97,7 +172,7 @@ func serve(conn net.Conn) {
 		if length > 0 {
 			if _, err := io.ReadFull(conn, payload); err != nil {
 				fmt.Printf("ERROR 读帧体: %v\n", err)
-				break
+				return
 			}
 		}
 		switch ftype {
@@ -106,9 +181,11 @@ func serve(conn net.Conn) {
 				s.queueFrame(0x4, 0x1, 0, nil)
 			}
 		case 0x1: // HEADERS
-			s.handleHeaders(stream, payload)
+			s.handleHeaders(stream, flags, payload)
 		case 0x0: // DATA
-			s.handleData(stream, payload)
+			s.handleData(stream, flags, payload)
+		case 0x3: // RST_STREAM
+			s.closeStream(stream)
 		case 0x6: // PING
 			if flags&0x1 != 0 {
 				continue
@@ -118,17 +195,16 @@ func serve(conn net.Conn) {
 			if !*noAck {
 				s.queueFrame(0x6, 0x1, 0, payload)
 				if *pingVisible {
-					s.sendMessage(s.activeStream, fmt.Sprintf("PING %d\n", s.pings))
+					s.sendMessage(s.lastStream, fmt.Sprintf("PING %d\n", s.pings))
 				}
 			}
 		case 0x7: // GOAWAY
-			fmt.Println("GOAWAY")
+			fmt.Printf("GOAWAY #%d\n", id)
 			return
 		default:
-			// PRIORITY / RST_STREAM / WINDOW_UPDATE / 未知：忽略
+			// PRIORITY / WINDOW_UPDATE / 未知：忽略
 		}
 	}
-	fmt.Printf("STATS user-agent=%q pings=%d\n", s.ua, s.pings)
 }
 
 func (s *h2Server) writer() {
@@ -150,6 +226,30 @@ func (s *h2Server) queueFrame(ftype, flags byte, stream uint32, payload []byte) 
 	binary.BigEndian.PutUint32(frame[5:9], stream&0x7fffffff)
 	copy(frame[9:], payload)
 	s.writeCh <- frame
+}
+
+func (s *h2Server) openStream(stream uint32) {
+	if s.streams[stream] {
+		return
+	}
+	s.streams[stream] = true
+	s.lastStream = stream
+	s.total++
+	global.streamOpened()
+	if len(s.streams) > s.maxActive {
+		s.maxActive = len(s.streams)
+	}
+	fmt.Printf("STREAM_OPEN conn=#%d stream=%d active=%d\n",
+		s.id, stream, len(s.streams))
+}
+
+func (s *h2Server) closeStream(stream uint32) {
+	if !s.streams[stream] {
+		return
+	}
+	delete(s.streams, stream)
+	fmt.Printf("STREAM_CLOSE conn=#%d stream=%d active=%d\n",
+		s.id, stream, len(s.streams))
 }
 
 // decodeHeaders 只解客户端用到的字面量编码：0x00 + len(name) + name + len(value) + value。
@@ -176,10 +276,9 @@ func decodeHeaders(payload []byte) map[string]string {
 	return headers
 }
 
-func (s *h2Server) handleHeaders(stream uint32, payload []byte) {
+func (s *h2Server) handleHeaders(stream uint32, flags byte, payload []byte) {
 	headers := decodeHeaders(payload)
-	s.streams[stream] = true
-	s.activeStream = stream
+	s.openStream(stream)
 	if ua, ok := headers["user-agent"]; ok {
 		s.ua = ua
 	}
@@ -200,9 +299,13 @@ func (s *h2Server) handleHeaders(stream uint32, payload []byte) {
 		s.queueFrame(0x1, 0x4, stream, block)
 		s.sendMessage(stream, "META user-agent="+headers["user-agent"]+"\n")
 	}
+	if flags&0x1 != 0 { // HEADERS 带 END_STREAM
+		s.closeStream(stream)
+	}
 }
 
-func (s *h2Server) handleData(stream uint32, payload []byte) {
+func (s *h2Server) handleData(stream uint32, flags byte, payload []byte) {
+	s.openStream(stream)
 	for len(payload) >= 5 {
 		length := int(binary.BigEndian.Uint32(payload[1:5]))
 		if length < 0 || len(payload) < 5+length {
@@ -214,6 +317,9 @@ func (s *h2Server) handleData(stream uint32, payload []byte) {
 			fmt.Printf("DATA %d\n", len(data))
 			s.sendMessage(stream, string(data))
 		}
+	}
+	if flags&0x1 != 0 { // END_STREAM
+		s.closeStream(stream)
 	}
 }
 
@@ -286,7 +392,7 @@ func appendVarint(dst []byte, value int) []byte {
 
 // sendMessage 发一条 gRPC 消息：0x00 + u32(protoLen) + protobuf Hunk{data}。
 func (s *h2Server) sendMessage(stream uint32, text string) {
-	if !s.streams[stream] {
+	if stream == 0 || !s.streams[stream] {
 		return
 	}
 	data := []byte(text)

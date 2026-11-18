@@ -21,10 +21,17 @@ enum TransportLayer {
         case "grpc":
             let options = GRPCOptions.make(config: config, maps: maps)
             if let rejection = options.rejection {
-                // 配置里带了没实现的 gun 连接池参数：明确失败，不能静默按
-                // 单流跑（多流复用/连接数上限就不是用户要的行为了）。
                 conn.cancel()
                 completion(.failure(DialerError.badConfig(rejection)))
+                return
+            }
+            if options.poolingRequested {
+                // 配了 gun 连接池却按单连接路径进来：说明该协议的拨号路径
+                // 还没接上池（会静默丢掉复用/限流语义）。明确失败。
+                conn.cancel()
+                completion(.failure(DialerError.badConfig(
+                    "gRPC 配置了连接池参数（max-connections/min-streams/"
+                        + "max-streams），但该协议的拨号路径没有接入连接池")))
                 return
             }
             GRPCStream.open(conn: conn, service: options.service,
@@ -40,5 +47,87 @@ enum TransportLayer {
         default:
             completion(.success(conn))
         }
+    }
+
+    // MARK: - gun 连接池
+
+    /// 该节点是否走 gRPC 连接池（配置了 pool 参数且参数合法）。
+    static func grpcPoolingEnabled(config: [String: String],
+                                   maps: [String: [String: String]]) -> Bool {
+        let options = GRPCOptions.make(config: config, maps: maps)
+        return options.poolingRequested && options.rejection == nil
+    }
+
+    /// 底层连接的池身份：相同 key 的底层连接可以共享。
+    ///
+    /// 包含 server/port 与 TLS 形态（SNI、skip-verify、ALPN、是否走 BoringSSL
+    /// ——mTLS/ECH/pinning 等），避免同名地址但证书配置不同的节点互相串用。
+    static func grpcBaseKey(server: String, port: UInt16, tls: ProxyTLS?) -> String {
+        guard let tls else { return "\(server):\(port)|plain" }
+        let alpn = tls.alpn.joined(separator: ",")
+        let skip = tls.skipVerify
+        let serverName = tls.serverName
+        let boring = tls.needsBoringTLS
+        let fingerprintText = tls.fingerprint
+        let nameCert = tls.nameCertVerify
+        let echLength = tls.echConfigList?.count ?? 0
+        let certLength = tls.clientCertificatePEM.utf8.count
+        return "\(server):\(port)|\(serverName)|skip=\(skip)|alpn=\(alpn)"
+            + "|boring=\(boring)|fp=\(fingerprintText)|name=\(nameCert)"
+            + "|ech=\(echLength)|cert=\(certLength)"
+    }
+
+    private static let grpcPoolLock = NSLock()
+    private nonisolated(unsafe) static var grpcPools: [String: GRPCPool] = [:]
+
+    /// 走池化路径打开一个 gRPC 代理流（每条代理连接 = 一条 H2 stream）。
+    ///
+    /// - Parameters:
+    ///   - base: 建连工厂（调用方按自己的 TLS 形态实现；池决定何时调用它）。
+    ///   - service/host/scheme/userAgent/pingInterval：来自 `GRPCOptions`/节点。
+    static func openPooledGRPC(
+        config: [String: String], maps: [String: [String: String]],
+        server: String, sni: String, scheme: String,
+        base: GRPCBaseFactory, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void
+    ) {
+        let options = GRPCOptions.make(config: config, maps: maps)
+        if let rejection = options.rejection {
+            completion(.failure(DialerError.badConfig(rejection)))
+            return
+        }
+        guard options.poolingRequested else {
+            completion(.failure(DialerError.badConfig(
+                "节点没有配置 gRPC 连接池参数")))
+            return
+        }
+        let host = sni.isEmpty ? server : sni
+        let key = "\(base.key)|\(options.poolSignature)"
+            + "|host=\(host)|scheme=\(scheme)"
+        grpcPoolLock.lock()
+        let pool: GRPCPool
+        if let existing = grpcPools[key] {
+            pool = existing
+        } else {
+            pool = GRPCPool(factory: base, service: options.service,
+                            host: host, scheme: scheme,
+                            userAgent: options.userAgent,
+                            pingInterval: options.pingInterval,
+                            maxConnections: options.maxConnections,
+                            minStreams: options.minStreams,
+                            maxStreams: options.maxStreams)
+            grpcPools[key] = pool
+        }
+        grpcPoolLock.unlock()
+        pool.openStream(callerQueue: queue, completion: completion)
+    }
+
+    /// 关闭所有池化连接（自检 / 进程退出用）。
+    static func closeAllGRPCPools() {
+        grpcPoolLock.lock()
+        let pools = grpcPools.values
+        grpcPools = [:]
+        grpcPoolLock.unlock()
+        for pool in pools { pool.close() }
     }
 }

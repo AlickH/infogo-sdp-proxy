@@ -477,6 +477,48 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         case .failure(let error): completion(.failure(error)); return
         }
 
+        // gun 连接池：配置了 max-connections/min-streams/max-streams 时，
+        // 底层 H2 连接按池复用（TransportLayer.openPooledGRPC）。默认路径
+        // （没有任何 pool 参数）仍走下面的一次性连接。
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            var pooledTLS = config.bool("tls")
+                ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
+            pooledTLS?.alpn = ["h2"]
+            let pooledTLSOptions = pooledTLS
+            let base = GRPCBaseFactory(
+                key: TransportLayer.grpcBaseKey(server: server, port: port,
+                                                tls: pooledTLSOptions),
+                open: { [server, port, pooledTLSOptions] baseQueue, done in
+                    ProxyTransport.connectStream(server: server, port: port,
+                                                 tls: pooledTLSOptions,
+                                                 queue: baseQueue, completion: done)
+                })
+            TransportLayer.openPooledGRPC(
+                config: config, maps: maps, server: server,
+                sni: pooledTLSOptions?.serverName ?? "",
+                scheme: pooledTLSOptions == nil ? "http" : "https",
+                base: base, queue: queue
+            ) { [weak self] wrapped in
+                guard let self else { return }
+                switch wrapped {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let inner):
+                    self.sendHandshake(inner: inner, remaining: built.handshake) { error in
+                        if let error { completion(.failure(error)); return }
+                        completion(.success(Tunnel(
+                            stream: inner,
+                            requestKey: built.requestKey,
+                            requestNonce: built.requestNonce,
+                            responseHeader: built.responseHeader,
+                            security: self.security,
+                            legacyHeader: self.alterId > 0)))
+                    }
+                }
+            }
+            return
+        }
         var tls = config.bool("tls")
             ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" {

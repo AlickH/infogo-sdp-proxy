@@ -59,7 +59,8 @@ trap cleanup EXIT
 echo "==> 编译传输层探针（ne/Proxy 真实实现 + ProfileYAML）"
 swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     "${SELFTEST_INCLUDES[@]}" \
-    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \

@@ -45,14 +45,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+VLESS_SOURCE="${VLESS_SOURCE:-ne/Proxy/VLESS/VLESSDialer.swift}"
 echo "==> 编译传输层探针（ne/Proxy 真实实现 + ProfileYAML）"
 swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     "${SELFTEST_INCLUDES[@]}" \
-    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
-    ne/Proxy/VLESS/VLESSDialer.swift \
+    "$VLESS_SOURCE" \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
@@ -139,14 +141,14 @@ proxies:
     grpc-opts:
       grpc-user-agent: "real-agent/3.0"
     expected-user-agent: "wrong-agent/9.9"
-  - name: grpc-pool-unsupported
+  - name: grpc-pool-invalid
     type: vmess
     server: 127.0.0.1
     port: $NORMAL_PORT
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
     network: grpc
     grpc-opts:
-      max-connections: 4
+      max-connections: 0
     expected-user-agent: "grpc-swift/1.0"
 YAML
 
@@ -155,17 +157,23 @@ pass() { echo "PASS $*"; }
 record_fail() { echo "FAIL $*"; FAIL=1; }
 
 echo ""
-echo "--- static：未实现连接池参数必须被 supports() 拒绝"
+echo "--- static：gun 连接池参数合法值支持 / 非法值拒绝"
 SUPPORTS_OUT="$("$PROBE" supports 2>&1)"
-echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections>0 → 拒绝" \
-    && pass "vmess supports() 拒绝 max-connections" \
-    || record_fail "vmess supports() 未拒绝 max-connections"
-echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc min-streams>0 → 拒绝" \
-    && pass "vless supports() 拒绝 min-streams" \
-    || record_fail "vless supports() 未拒绝 min-streams"
-echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc max-streams>0 → 拒绝" \
-    && pass "vless supports() 拒绝 max-streams" \
-    || record_fail "vless supports() 未拒绝 max-streams"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections=4 → 支持（连接池）" \
+    && pass "vmess supports() 接受合法 max-connections" \
+    || record_fail "vmess supports() 未接受合法 max-connections"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc min-streams=2 → 支持（连接池）" \
+    && pass "vless supports() 接受合法 min-streams" \
+    || record_fail "vless supports() 未接受合法 min-streams"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc max-streams=8 → 支持（连接池）" \
+    && pass "vless supports() 接受合法 max-streams" \
+    || record_fail "vless supports() 未接受合法 max-streams"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections=0 → 拒绝" \
+    && pass "vmess supports() 拒绝 max-connections=0" \
+    || record_fail "vmess supports() 未拒绝 max-connections=0"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc min-streams=3 > max-streams=2 → 拒绝" \
+    && pass "vmess supports() 拒绝 min-streams > max-streams" \
+    || record_fail "vmess supports() 未拒绝 min-streams > max-streams"
 if echo "$SUPPORTS_OUT" | grep -q "^FAIL"; then
     echo "FAIL supports() 矩阵有失败项："
     echo "$SUPPORTS_OUT" | grep "^FAIL"
@@ -216,13 +224,13 @@ else
 fi
 
 echo ""
-echo "--- 负向：未实现连接池参数在建连阶段必须明确拒绝"
-if "$PROBE" grpc "$PROFILE" grpc-pool-unsupported 64 > "$WORK/grpc-pool.out" 2>&1; then
-    record_fail "带 max-connections 的节点竟然连上了"
+echo "--- 负向：非法连接池参数在 supports()/建连阶段必须明确拒绝"
+if "$PROBE" grpc "$PROFILE" grpc-pool-invalid 64 > "$WORK/grpc-pool.out" 2>&1; then
+    record_fail "max-connections=0 的节点竟然连上了"
 else
-    grep -q "max-connections" "$WORK/grpc-pool.out" \
-        && pass "max-connections 被明确拒绝：$(grep -o 'max-connections[^"]*' "$WORK/grpc-pool.out" | head -1)" \
-        || record_fail "拒绝信息没有点出 max-connections"
+    grep -q "max-connections 必须 >= 1" "$WORK/grpc-pool.out" \
+        && pass "max-connections=0 被明确拒绝（必须 >= 1）" \
+        || record_fail "拒绝信息没有点出 max-connections 必须 >= 1"
 fi
 
 echo ""
@@ -241,8 +249,8 @@ grep -q "^PING 1" "$WORK/grpc-noack.log" \
     || record_fail "no-ack 服务端没有收到 PING"
 
 echo ""
-echo "--- 未实现项提示：max-connections/min-streams/max-streams 是 gun 连接池语义，
---- 本轮没有实现连接池，因此 supports()/建连阶段明确拒绝（不算静默降级）。"
+echo "--- gun 连接池：合法参数由 scripts/run-grpc-pool-selftest.sh 做端到端验证；"
+echo "--- 本脚本只验证默认（无 pool 参数）路径与非法参数拒绝。"
 
 if [ "$FAIL" -ne 0 ]; then
     echo ""

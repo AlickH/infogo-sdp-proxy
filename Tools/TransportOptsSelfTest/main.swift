@@ -37,6 +37,18 @@ private final class Box<T>: @unchecked Sendable {
     var value: T?
 }
 
+/// 并发收集开流结果（池化用例）。
+private final class ResultCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Result<ProxyStream, Error>] = []
+    func append(_ result: Result<ProxyStream, Error>) {
+        lock.lock(); items.append(result); lock.unlock()
+    }
+    var all: [Result<ProxyStream, Error>] {
+        lock.lock(); defer { lock.unlock() }; return items
+    }
+}
+
 private func dice(_ size: Int, seed: UInt8) -> Data {
     var data = Data(capacity: size)
     var state = seed
@@ -225,14 +237,37 @@ private func runSupports() {
           supports("vless", grpc, ["grpc-opts": ["grpc-user-agent": "x/1.0"]]))
     check("vmess grpc ping-interval 支持",
           supports("vmess", grpc, ["grpc-opts": ["ping-interval": "30"]]))
-    check("vmess grpc max-connections>0 → 拒绝",
-          !supports("vmess", grpc, ["grpc-opts": ["max-connections": "4"]]))
-    check("vless grpc min-streams>0 → 拒绝",
-          !supports("vless", grpc, ["grpc-opts": ["min-streams": "2"]]))
-    check("vless grpc max-streams>0 → 拒绝",
-          !supports("vless", grpc, ["grpc-opts": ["max-streams": "8"]]))
-    check("vmess grpc max-connections=0（等于没配）→ 支持",
-          supports("vmess", grpc, ["grpc-opts": ["max-connections": "0"]]))
+    check("vmess grpc max-connections=4 → 支持（连接池）",
+          supports("vmess", grpc, ["grpc-opts": ["max-connections": "4"]]))
+    check("vless grpc min-streams=2 → 支持（连接池）",
+          supports("vless", grpc, ["grpc-opts": ["min-streams": "2"]]))
+    check("vless grpc max-streams=8 → 支持（连接池）",
+          supports("vless", grpc, ["grpc-opts": ["max-streams": "8"]]))
+    check("vmess grpc 三个 pool 参数组合 → 支持",
+          supports("vmess", grpc, ["grpc-opts": ["max-connections": "2",
+                                                  "min-streams": "2",
+                                                  "max-streams": "4"]]))
+    check("vmess grpc max-connections=0 → 拒绝（必须 >=1）",
+          !supports("vmess", grpc, ["grpc-opts": ["max-connections": "0"]]))
+    check("vmess grpc max-connections=-1 → 拒绝",
+          !supports("vmess", grpc, ["grpc-opts": ["max-connections": "-1"]]))
+    check("vmess grpc max-streams=0 → 拒绝（必须 >=1）",
+          !supports("vmess", grpc, ["grpc-opts": ["max-streams": "0"]]))
+    check("vmess grpc min-streams=3 > max-streams=2 → 拒绝",
+          !supports("vmess", grpc, ["grpc-opts": ["min-streams": "3",
+                                                  "max-streams": "2"]]))
+    check("vmess grpc min-streams=-1 → 拒绝",
+          !supports("vmess", grpc, ["grpc-opts": ["min-streams": "-1"]]))
+    check("vmess grpc max-connections=abc → 拒绝",
+          !supports("vmess", grpc, ["grpc-opts": ["max-connections": "abc"]]))
+    var vlessReality = base
+    vlessReality["network"] = "grpc"
+    vlessReality["server"] = "127.0.0.1"
+    check("vless REALITY + grpc 连接池 → 拒绝（REALITY 未接池）",
+          !supports("vless", vlessReality,
+                    ["reality-opts": ["public-key": String(repeating: "A", count: 43),
+                                      "short-id": "0123"],
+                     "grpc-opts": ["max-connections": "1"]]))
     check("vmess grpc ping-interval 非数字 → 拒绝",
           !supports("vmess", grpc, ["grpc-opts": ["ping-interval": "abc"]]))
 
@@ -418,7 +453,309 @@ private func runGRPCPingTimeout(yaml: String, name: String, waitSeconds: Int) {
     }
 }
 
+// MARK: - gun 连接池
+
+private func readExact(_ stream: ProxyStream, _ size: Int) -> Data? {
+    let sem = DispatchSemaphore(value: 0)
+    let box = Box<Result<Data?, Error>>()
+    StreamRead.exactly(stream: stream, size) { result in
+        box.value = result
+        sem.signal()
+    }
+    guard sem.wait(timeout: .now() + 20) == .success else { return nil }
+    switch box.value {
+    case .success(.some(let data)): return data
+    default: return nil
+    }
+}
+
+private func printPoolOptions(yaml: String, name: String) {
+    let proxy = loadProxy(yaml, name)
+    let options = GRPCOptions.make(config: proxy.fields, maps: proxy.maps)
+    out("POOLING=\(options.poolingRequested)")
+    out("MAX_CONNECTIONS=\(options.maxConnections)")
+    out("MIN_STREAMS=\(options.minStreams)")
+    out("MAX_STREAMS=\(options.maxStreams)")
+    out("REJECTION=\(options.rejection ?? "")")
+    out("POOLING_ENABLED=\(TransportLayer.grpcPoolingEnabled(config: proxy.fields, maps: proxy.maps))")
+}
+
+private func printPoolSupports(yaml: String, name: String) {
+    let proxy = loadProxy(yaml, name)
+    let supported: Bool
+    switch proxy.type.lowercased() {
+    case "vless": supported = VLESSDialer.supports(config: proxy.fields, maps: proxy.maps)
+    case "vmess": supported = VMessDialer.supports(config: proxy.fields, maps: proxy.maps)
+    default: supported = false
+    }
+    let options = GRPCOptions.make(config: proxy.fields, maps: proxy.maps)
+    out("SUPPORTS=\(supported)")
+    out("REJECTION=\(options.rejection ?? "")")
+    if !supported {
+        // 再跑一次 connect，把明确错误打印出来（注册失败/非法参数的可读原因）。
+        let dialer = makeDialer(proxy)
+        let queue = DispatchQueue(label: "pool-supports")
+        switch connect(dialer, host: "127.0.0.1", port: 1, queue: queue) {
+        case .failure(let error): out("CONNECT_ERROR=\(error.localizedDescription)")
+        case .success: out("CONNECT_ERROR=(unexpected success)")
+        }
+    }
+}
+
+/// 传输层池化：直接对 Go h2c 服务端开 N 条并发 gRPC stream。
+private func runPoolTransport(yaml: String, name: String, concurrency: Int,
+                              payloadSize: Int) {
+    let proxy = loadProxy(yaml, name)
+    guard let host = proxy.fields["server"],
+          let port = UInt16(proxy.fields["port"] ?? "") else {
+        fail("pool-transport 需要 server/port")
+    }
+    var config = proxy.fields
+    config["network"] = "grpc"
+    let queue = DispatchQueue(label: "pool-transport")
+    let base = GRPCBaseFactory(
+        key: TransportLayer.grpcBaseKey(server: host, port: port, tls: nil),
+        open: { baseQueue, done in
+            ProxyTransport.connectStream(server: host, port: port, tls: nil,
+                                         queue: baseQueue, completion: done)
+        })
+    let collector = ResultCollector()
+    let sem = DispatchSemaphore(value: 0)
+    for _ in 0..<concurrency {
+        TransportLayer.openPooledGRPC(
+            config: config, maps: proxy.maps, server: host, sni: "",
+            scheme: "http", base: base, queue: queue
+        ) { result in
+            collector.append(result)
+            sem.signal()
+        }
+    }
+    for _ in 0..<concurrency {
+        guard sem.wait(timeout: .now() + 20) == .success else {
+            fail("连接池开流超时（\(concurrency) 条）")
+        }
+    }
+    var streams: [ProxyStream] = []
+    for result in collector.all {
+        switch result {
+        case .success(let stream): streams.append(stream)
+        case .failure(let error): fail("连接池开流失败：\(error.localizedDescription)")
+        }
+    }
+    let expectedUA = proxy.fields["expected-user-agent"] ?? "grpc-swift/1.0"
+    for (index, stream) in streams.enumerated() {
+        guard let meta = readTextMessage(stream) else {
+            fail("stream #\(index) 没有收到 META")
+        }
+        guard meta.contains("user-agent=\(expectedUA)") else {
+            fail("stream #\(index) 的 UA 不符：\(meta)")
+        }
+        let payload = dice(payloadSize, seed: UInt8(truncatingIfNeeded: index + 7))
+        if let error = sendMessage(stream, payload) {
+            fail("stream #\(index) 发送失败：\(error)")
+        }
+        guard let echoed = readExact(stream, payloadSize), echoed == payload else {
+            fail("stream #\(index) 回显不一致")
+        }
+    }
+    out("PASS 池化传输层 \(concurrency) 条并发 stream 全部回显一致（UA 覆盖生效）")
+    for stream in streams { stream.cancel() }
+    Thread.sleep(forTimeInterval: 0.2)
+    TransportLayer.closeAllGRPCPools()
+}
+
+/// 传输层池化：顺序开 N 条 stream 并保持打开（min-streams 语义观测用）。
+private func runPoolSequential(yaml: String, name: String, count: Int,
+                               payloadSize: Int) {
+    let proxy = loadProxy(yaml, name)
+    guard let host = proxy.fields["server"],
+          let port = UInt16(proxy.fields["port"] ?? "") else {
+        fail("pool-seq 需要 server/port")
+    }
+    var config = proxy.fields
+    config["network"] = "grpc"
+    let queue = DispatchQueue(label: "pool-seq")
+    let base = GRPCBaseFactory(
+        key: TransportLayer.grpcBaseKey(server: host, port: port, tls: nil),
+        open: { baseQueue, done in
+            ProxyTransport.connectStream(server: host, port: port, tls: nil,
+                                         queue: baseQueue, completion: done)
+        })
+    var streams: [ProxyStream] = []
+    for index in 0..<count {
+        let sem = DispatchSemaphore(value: 0)
+        let box = Box<Result<ProxyStream, Error>>()
+        TransportLayer.openPooledGRPC(
+            config: config, maps: proxy.maps, server: host, sni: "",
+            scheme: "http", base: base, queue: queue
+        ) { result in
+            box.value = result
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 20) == .success, let result = box.value else {
+            fail("pool-seq 第 \(index) 条开流超时")
+        }
+        switch result {
+        case .failure(let error): fail("pool-seq 第 \(index) 条开流失败：\(error)")
+        case .success(let stream):
+            guard readTextMessage(stream) != nil else { fail("pool-seq 第 \(index) 条没有 META") }
+            streams.append(stream)
+        }
+    }
+    out("PASS 顺序打开 \(count) 条 stream 并保持（用于 min-streams 计数断言）")
+    for stream in streams { stream.cancel() }
+    Thread.sleep(forTimeInterval: 0.2)
+    TransportLayer.closeAllGRPCPools()
+}
+
+/// 真实协议（VLESS）池化：N 条并发 proxied 连接同时回显。
+private func runPoolProtocol(yaml: String, name: String, concurrency: Int,
+                             targetHost: String, targetPort: UInt16,
+                             payloadSize: Int) {
+    let proxy = loadProxy(yaml, name)
+    let dialer = makeDialer(proxy)
+    let queue = DispatchQueue(label: "pool-protocol")
+    let collector = ResultCollector()
+    let sem = DispatchSemaphore(value: 0)
+    for _ in 0..<concurrency {
+        dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
+            collector.append(result)
+            sem.signal()
+        }
+    }
+    for _ in 0..<concurrency {
+        guard sem.wait(timeout: .now() + 25) == .success else {
+            fail("VLESS 池化并发连接超时（\(concurrency) 条）")
+        }
+    }
+    var streams: [ProxyStream] = []
+    for result in collector.all {
+        switch result {
+        case .success(let stream): streams.append(stream)
+        case .failure(let error): fail("VLESS 池化连接失败：\(error.localizedDescription)")
+        }
+    }
+    for (index, stream) in streams.enumerated() {
+        let payload = dice(payloadSize, seed: UInt8(truncatingIfNeeded: index + 1))
+        if let error = sendMessage(stream, payload) {
+            fail("VLESS 池化 stream #\(index) 发送失败：\(error)")
+        }
+        guard let echoed = readExact(stream, payloadSize), echoed == payload else {
+            fail("VLESS 池化 stream #\(index) 回显不一致")
+        }
+    }
+    out("PASS VLESS 真实协议 \(concurrency) 条并发连接全部回显一致")
+    for stream in streams { stream.cancel() }
+    Thread.sleep(forTimeInterval: 0.2)
+    TransportLayer.closeAllGRPCPools()
+}
+
+/// 真实协议（VLESS）池化自愈：首条连接回显→关闭→等对端/池清理→再拨号回显。
+private func runPoolRecover(yaml: String, name: String, targetHost: String,
+                            targetPort: UInt16, payloadSize: Int, waitMs: Int) {
+    let proxy = loadProxy(yaml, name)
+    let dialer = makeDialer(proxy)
+    let queue = DispatchQueue(label: "pool-recover")
+    for round in 1...2 {
+        switch connect(dialer, host: targetHost, port: targetPort, queue: queue) {
+        case .failure(let error):
+            fail("自愈用例第 \(round) 次连接失败：\(error.localizedDescription)")
+        case .success(let stream):
+            let payload = dice(payloadSize, seed: UInt8(round))
+            if let error = sendMessage(stream, payload) {
+                fail("自愈用例第 \(round) 次发送失败：\(error)")
+            }
+            guard let echoed = readExact(stream, payloadSize), echoed == payload else {
+                fail("自愈用例第 \(round) 次回显不一致")
+            }
+            out("PASS 自愈用例第 \(round) 次回显一致")
+            stream.cancel()
+        }
+        if round == 1 { Thread.sleep(forTimeInterval: Double(waitMs) / 1000.0) }
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+    TransportLayer.closeAllGRPCPools()
+}
+
+/// 传输层池化自愈：开一条→回显→关闭→等 waitMs（服务端 idle-close 会断开）
+/// →再开一条→回显。服务端日志应出现两条 TCP 连接。
+private func runPoolTransportRecover(yaml: String, name: String,
+                                     payloadSize: Int, waitMs: Int) {
+    let proxy = loadProxy(yaml, name)
+    guard let host = proxy.fields["server"],
+          let port = UInt16(proxy.fields["port"] ?? "") else {
+        fail("pool-transport-recover 需要 server/port")
+    }
+    var config = proxy.fields
+    config["network"] = "grpc"
+    let queue = DispatchQueue(label: "pool-recover-transport")
+    let base = GRPCBaseFactory(
+        key: TransportLayer.grpcBaseKey(server: host, port: port, tls: nil),
+        open: { baseQueue, done in
+            ProxyTransport.connectStream(server: host, port: port, tls: nil,
+                                         queue: baseQueue, completion: done)
+        })
+    for round in 1...2 {
+        let sem = DispatchSemaphore(value: 0)
+        let box = Box<Result<ProxyStream, Error>>()
+        TransportLayer.openPooledGRPC(
+            config: config, maps: proxy.maps, server: host, sni: "",
+            scheme: "http", base: base, queue: queue
+        ) { result in
+            box.value = result
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 20) == .success, let result = box.value else {
+            fail("自愈用例第 \(round) 次开流超时")
+        }
+        switch result {
+        case .failure(let error):
+            fail("自愈用例第 \(round) 次开流失败：\(error.localizedDescription)")
+        case .success(let stream):
+            guard readTextMessage(stream) != nil else {
+                fail("自愈用例第 \(round) 次没有 META")
+            }
+            let payload = dice(payloadSize, seed: UInt8(round))
+            if let error = sendMessage(stream, payload) {
+                fail("自愈用例第 \(round) 次发送失败：\(error)")
+            }
+            guard let echoed = readExact(stream, payloadSize), echoed == payload else {
+                fail("自愈用例第 \(round) 次回显不一致")
+            }
+            out("PASS 自愈用例第 \(round) 次回显一致")
+            stream.cancel()
+        }
+        if round == 1 { Thread.sleep(forTimeInterval: Double(waitMs) / 1000.0) }
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+    TransportLayer.closeAllGRPCPools()
+}
+
+/// 某个协议（VMess 等）遇到合法 pool 配置时的当前行为：
+/// 已接线 → RESULT=ok；未接线但明确报错 → RESULT=explicit_error；静默成功不可接受。
+private func runPoolWiringCheck(yaml: String, name: String,
+                                targetHost: String, targetPort: UInt16) {
+    let proxy = loadProxy(yaml, name)
+    let dialer = makeDialer(proxy)
+    let queue = DispatchQueue(label: "pool-wiring")
+    switch connect(dialer, host: targetHost, port: targetPort, queue: queue) {
+    case .success(let stream):
+        out("RESULT=ok")
+        stream.cancel()
+    case .failure(let error):
+        let text = error.localizedDescription
+        if text.contains("没有接入连接池") || text.contains("连接池路径") {
+            out("RESULT=explicit_error")
+        } else {
+            out("RESULT=error")
+        }
+        out("ERROR=\(text)")
+    }
+}
+
 // MARK: - 入口
+
+
 
 private let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
@@ -448,6 +785,38 @@ case "grpc-ping" where arguments.count >= 5:
 case "grpc-ping-timeout" where arguments.count >= 5:
     runGRPCPingTimeout(yaml: arguments[2], name: arguments[3],
                        waitSeconds: Int(arguments[4]) ?? 20)
+case "pool-options" where arguments.count >= 4:
+    printPoolOptions(yaml: arguments[2], name: arguments[3])
+case "pool-supports" where arguments.count >= 4:
+    printPoolSupports(yaml: arguments[2], name: arguments[3])
+case "pool-transport" where arguments.count >= 6:
+    runPoolTransport(yaml: arguments[2], name: arguments[3],
+                     concurrency: Int(arguments[4]) ?? 1,
+                     payloadSize: Int(arguments[5]) ?? 0)
+case "pool-seq" where arguments.count >= 6:
+    runPoolSequential(yaml: arguments[2], name: arguments[3],
+                      count: Int(arguments[4]) ?? 1,
+                      payloadSize: Int(arguments[5]) ?? 0)
+case "pool-protocol" where arguments.count >= 8:
+    runPoolProtocol(yaml: arguments[2], name: arguments[3],
+                    concurrency: Int(arguments[4]) ?? 1,
+                    targetHost: arguments[5],
+                    targetPort: UInt16(arguments[6]) ?? 0,
+                    payloadSize: Int(arguments[7]) ?? 0)
+case "pool-transport-recover" where arguments.count >= 6:
+    runPoolTransportRecover(yaml: arguments[2], name: arguments[3],
+                            payloadSize: Int(arguments[4]) ?? 0,
+                            waitMs: Int(arguments[5]) ?? 3000)
+case "pool-wiring-check" where arguments.count >= 6:
+    runPoolWiringCheck(yaml: arguments[2], name: arguments[3],
+                       targetHost: arguments[4],
+                       targetPort: UInt16(arguments[5]) ?? 0)
+case "pool-recover" where arguments.count >= 8:
+    runPoolRecover(yaml: arguments[2], name: arguments[3],
+                   targetHost: arguments[4],
+                   targetPort: UInt16(arguments[5]) ?? 0,
+                   payloadSize: Int(arguments[6]) ?? 0,
+                   waitMs: Int(arguments[7]) ?? 3000)
 default:
     fail("未知模式或参数不足：\(arguments)")
 }
