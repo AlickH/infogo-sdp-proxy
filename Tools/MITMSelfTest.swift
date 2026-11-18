@@ -41,6 +41,8 @@ struct MITMSelfTest {
         testBodyStore()
         print("== 头存储与脱敏 ==")
         testHeaderStore()
+        print("== 配置解析 ==")
+        testConfigParsing()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -730,6 +732,99 @@ struct MITMSelfTest {
         let off = HeaderStore(root: root, policy: HeaderPolicy())
         check("未启用时不存头",
               off.store(request: [("Host", "a")], response: []) == nil)
+    }
+
+    // MARK: - 配置解析
+
+    private static func testConfigParsing() {
+        // MITM
+        let (mitm, mitmIssues) = MITMConfig.parse([
+            "enabled": true,
+            "hostname": ["-*.apple.com", "*.example.com", "api.example.com:8443"],
+            "h2": true,
+            "auto-quic-block": false,
+        ])
+        check("MITM 解析开关", mitm.enabled && !mitm.autoQUICBlock)
+        check("MITM 解析 host", mitm.hostname.count == 3, "\(mitm.hostname)")
+        check("MITM 解析无误", mitmIssues.filter { $0.severity == .error }.isEmpty,
+              "\(mitmIssues)")
+        check("MITM 命中解密", mitm.shouldIntercept(host: "a.example.com", port: 443))
+        check("MITM 排除生效", !mitm.shouldIntercept(host: "x.apple.com", port: 443))
+        check("MITM 关闭时不解密",
+              !MITMConfig.parse(["enabled": false, "hostname": ["*"]]).config
+                .shouldIntercept(host: "a.com", port: 443))
+
+        let (emptyHosts, emptyIssues) = MITMConfig.parse(["enabled": true])
+        check("空 hostname 给出警告",
+              emptyIssues.contains { $0.path == "mitm.hostname" },
+              "\(emptyHosts.hostname)")
+        let (_, badIssues) = MITMConfig.parse(["hostname": ["bad host!"]])
+        check("非法 host 条目报错", badIssues.contains { $0.path.contains("hostname") })
+        let (typed, typeIssues) = MITMConfig.parse(["enabled": "not-a-bool"])
+        check("类型错误回退默认", !typed.enabled && typeIssues.contains { $0.path == "mitm.enabled" })
+
+        // Capture
+        let (capture, captureIssues) = CaptureConfig.parse([
+            "enabled": true,
+            "filter": ["keywords": ["api.example.com"], "methods": ["post", "GET"]],
+            "limits": ["seconds": 60, "requests": 50, "bytes": 1048576],
+            "bodies": ["enabled": true, "single-body": 65536, "session-total": 524288],
+            "headers": ["enabled": true, "mask-sensitive": true,
+                        "sensitive-names": ["x-gw-token"]],
+            "retention-days": 3,
+        ])
+        check("capture 解析过滤", capture.filter.keywords == ["api.example.com"]
+                && capture.filter.methods == ["POST", "GET"],
+              "\(capture.filter.methods)")
+        check("capture 解析限额", capture.limits.requests == 50
+                && capture.limits.seconds == 60)
+        check("capture 解析 body", capture.bodyLimits.isEnabled
+                && capture.bodyLimits.singleBody == 65536)
+        check("capture 解析头", capture.headerPolicy.enabled
+                && capture.headerPolicy.sensitiveNames.contains("x-gw-token"))
+        check("capture 解析保留期", capture.retentionDays == 3)
+        check("capture 无错误", captureIssues.filter { $0.severity == .error }.isEmpty,
+              "\(captureIssues)")
+
+        // body 总量大于会话字节上限 → 警告
+        let (_, contradictory) = CaptureConfig.parse([
+            "enabled": true,
+            "limits": ["bytes": 1000],
+            "bodies": ["enabled": true, "single-body": 500, "session-total": 5000],
+        ])
+        check("矛盾限额给出警告",
+              contradictory.contains { $0.path == "capture.bodies.session-total" },
+              "\(contradictory)")
+
+        // Rewrite
+        let (rewrite, rewriteIssues) = RewriteConfig.parse([
+            ["id": "a", "type": "url", "match": "^https://old\\.example\\.com/(.*)$",
+             "replace": "https://new.example.com/$1", "hosts": ["old.example.com"]],
+            ["id": "b", "kind": "header-request", "match": "^https://example\\.com/",
+             "replace": "X-Test: 1"],
+            ["id": "a", "type": "url", "match": "^x", "replace": "y"],   // 重复 id
+            ["id": "c", "type": "url", "match": "[unclosed", "replace": "y"], // 坏正则
+            ["id": "d", "type": "unknown", "match": "x", "replace": "y"],
+            // 这个 host 不在 MITM 名单里 → 规则配了也不会生效
+            ["id": "e", "type": "url", "match": "^https://blocked\\.other\\.org/",
+             "replace": "x", "hosts": ["blocked.other.org"]],
+        ] as [[String: Any]])
+        check("rewrite 解析条数", rewrite.rules.count == 3, "\(rewrite.rules.map(\.id))")
+        check("rewrite 报重复 id", rewriteIssues.contains { $0.message.contains("重复") })
+        check("rewrite 报坏正则", rewriteIssues.contains {
+            $0.path.hasSuffix(".match") && $0.message.contains("正则")
+        })
+        check("rewrite 报未知类型", rewriteIssues.contains { $0.message.contains("未知的改写类型") })
+
+        // 编译后匹配
+        let compiled = rewrite.compiled()
+        let hits = compiled.matched(url: "https://old.example.com/x", host: "old.example.com")
+        check("rewrite 命中", hits.map(\.id) == ["a"], "\(hits.map(\.id))")
+        check("rewrite host 不匹配则不命中",
+              compiled.matched(url: "https://other.com/x", host: "other.com").isEmpty)
+        check("rewrite 未覆盖 host 的规则被判不可达",
+              rewrite.unreachable(mitm: mitm).map(\.id) == ["e"],
+              "\(rewrite.unreachable(mitm: mitm).map(\.id))")
     }
 
     // MARK: - 构造 ClientHello
