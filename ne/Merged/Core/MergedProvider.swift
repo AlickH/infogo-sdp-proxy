@@ -192,6 +192,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
         // 全塞给只能访问内网的引擎，结果就是整机断网。
         d.setSkipProxy(skipProxy)
+        d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
@@ -1288,6 +1289,28 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 内网），否则内核不会把包送进来。这里把它们取出来交给
     /// `StreamProxyEngine.setNodeRoutes`，再由 buildRuleEngine 生成
     /// `IP-CIDR,<网段>,<节点名>` 决定每个网段走哪个上游。
+    /// 所有需要 Node 自己拨号的服务器域名（流式节点、WG endpoint 等）。
+    /// 这些域名必须由 DnsProxy 返回真实 IP，不能分配 fake-IP。
+    private static func outboundServerDomains(profile: Profile) -> [String] {
+        var hosts = Set<String>()
+        func add(_ raw: String?) {
+            guard var v = raw?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return }
+            // endpoint 可以是 host:port
+            if let colon = v.lastIndex(of: ":"), !v.hasPrefix("[") {
+                let before = v[..<colon]
+                if !before.contains(":") { v = String(before) }
+            }
+            v = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            guard IPv4Address(v) == nil, IPv6Address(v) == nil else { return }
+            hosts.insert(v.lowercased())
+        }
+        for proxy in profile.proxies {
+            add(proxy.fields["server"])
+            add(proxy.fields["endpoint"])
+        }
+        return Array(hosts)
+    }
+
     private static func streamNodeRoutes(for proxy: Profile.Proxy,
                                          runtime: [String: Any])
         -> (routes: [String], excludeRoutes: [String]) {

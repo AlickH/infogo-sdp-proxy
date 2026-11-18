@@ -42,6 +42,9 @@ final class PacketDispatcher {
     private var customDNSUpstreams: [String] = []
     /// 跳过代理的域名/网段（来自通用设置）。域名项用于 DNS 阶段判定。
     private var skipProxy: [String] = []
+    /// 代理服务器自身域名：必须解析成真实 IP，绝不能分配 fake-IP。
+    /// 否则 NWConnection 按系统 DNS 连到 198.18.x.x，被自己的 TUN 吞掉。
+    private var outboundDomains: Set<String> = []
     /// DNS 代理地址的整数形式，用于热路径比较
     private let dnsAddrU32 = IPPrefix.parseIP(FakeIPPool.dnsAddress) ?? 0
     /// 规则未命中时的默认出站
@@ -207,6 +210,15 @@ final class PacketDispatcher {
 
     /// 注入引擎外联目标的排除网段（必须在 buildSettings() 之前调用）
     /// 注入跳过代理列表。域名项用于 DNS 阶段判定，CIDR 项用于路由排除。
+    func setOutboundDomains(_ domains: [String]) {
+        lock.lock()
+        outboundDomains = Set(domains.map { $0.lowercased() })
+        lock.unlock()
+        if !domains.isEmpty {
+            Diag.log("dns", "代理服务器域名直连解析 \(domains.count) 个")
+        }
+    }
+
     func setSkipProxy(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
         skipProxy = list
@@ -703,6 +715,10 @@ final class PacketDispatcher {
     private func decideDNS(domain: String, port: UInt16?) -> DnsProxy.Decision {
         // 这些域名必须拿真实 IP：它们在「隧道还没通」时就要工作，
         // 或者根本不该被用户态代理伪造（NTP/STUN/门户探测）。
+        if lock.withLock({ outboundDomains.contains(domain.lowercased()) }) {
+            Diag.log("dns", "判定 \(domain)：代理服务器域名 → 真实 IP")
+            return .pass
+        }
         if Self.isDefaultFakeIPBypass(domain) {
             Diag.log("dns", "判定 \(domain)：默认 fake-IP 过滤 → 直连")
             return .pass

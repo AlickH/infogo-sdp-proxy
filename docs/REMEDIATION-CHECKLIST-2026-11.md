@@ -2186,3 +2186,38 @@ HTTPS -> 200
 DNS -> 198.18.3.8
 WireGuard 握手持续有效，无反复重建
 ```
+
+---
+
+## 58. 代理服务器域名被 fake-IP 污染（2026-11-18）
+
+用户对比 Surge 日志：同一台泰国 Trojan 服务器 Surge 99.7ms TCP、TLS 完成；
+我们的客户端请求 0B 卡死。
+
+根因：代理服务器域名 `bbbyyy...com` 被 NE 自己的 DnsProxy 分配了
+`198.18.64.168` 假 IP。`NWConnection` 按系统 DNS 解析代理服务器地址，
+连到假 IP 后被自己的 TUN 吸回，TLS 永远握手不完。
+
+验证：
+
+```text
+dscacheutil -q host -a name bbbyyy...
+ip_address: 198.18.64.168   ← 错误
+```
+
+修复：
+
+- `MergedProvider` 收集所有代理节点 `server` / `endpoint` 域名
+- `PacketDispatcher.setOutboundDomains`
+- `DnsProxy` 判定这些域名时强制 `.pass`，返回真实 IP
+- 日志：`判定 <server>：代理服务器域名 → 真实 IP`
+
+修复后：
+
+```text
+ip_address: 156.9.163.114
+[rule] 组「PROXY」强制 →「🇹🇭 泰国 家宽」
+github 200
+```
+
+这是客户端 bug，不是节点问题。
