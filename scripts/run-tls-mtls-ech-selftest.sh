@@ -4,14 +4,19 @@
 #
 # 覆盖的真实对端：
 #   - openssl 生成的本地 CA + Python ssl 服务端（可要求客户端证书）；
-#   - BoringSSL ECH 服务端工具（Tools/BoringTLSECHEchoServer，真实 HPKE 握手）；
+#   - BoringSSL ECH 服务端工具（Tools/BoringTLSECHEchoServer，真实 HPKE 握手；
+#     支持裸 TLS / Trojan / VLESS 协议模式与 mTLS 客户端证书校验）；
 #   - mihomo anytls inbound（明文 / mTLS 两个 listener）；
-#   - Python HTTPS CONNECT 代理（TLS 到代理，可要求客户端证书）。
+#   - Python HTTPS CONNECT 代理（TLS 到代理，可要求客户端证书）；
+#   - Xray-core vmess+tls inbound（仅作对端，验证 VMess 默认 TLS 回归与
+#     特殊选项确实接进 BoringTLS）。
 #
 # 客户端全部是生产代码：ProxyTransport.connectStream / BoringTLSStream /
-# TrojanDialer / AnyTLSDialer / HTTPProxyDialer（见 Tools/TLSCoreSelfTest）。
+# TrojanDialer / AnyTLSDialer / HTTPProxyDialer / VLESSDialer / VMessDialer
+# （见 Tools/TLSCoreSelfTest）。
 #
-# 依赖：swiftc、clang++、python3(ssl)、openssl、build/servers/mihomo/mihomo。
+# 依赖：swiftc、clang++、python3(ssl)、openssl、go（VMess E2E 需要编译
+# Xray-core；已有 build/xray 时跳过）、build/servers/mihomo/mihomo。
 # 缺依赖时明确非 0 退出，不假 PASS。可重复跑。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -139,6 +144,16 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift \
+    ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/VMess/VMessCrypto.swift \
+    ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/AESECB.swift \
+    ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/GRPCTransport.swift \
     ne/Proxy/HTTPProxyDialer.swift \
     ne/Merged/Core/Diag.swift \
     "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" \
@@ -239,6 +254,16 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift \
+    ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/VMess/VMessCrypto.swift \
+    ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/AESECB.swift \
+    ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/Core/WebSocket.swift \
+    ne/Proxy/Core/GRPCTransport.swift \
     ne/Proxy/HTTPProxyDialer.swift \
     ne/Merged/Core/Diag.swift \
     "$D/obj/RealityTLS.o" \
@@ -777,6 +802,161 @@ PY
             echo "FAIL Trojan+ECH 服务端没有解析到 Trojan 头"; cat "$LOG"; exit 1; }
     ' _ "$D" "$C" "$ECH_SERVER" "$BIN"
 
+# ── §4b 真实协议接线：VLESS（ECH / mTLS / pinning / name-cert-verify）──
+info "§4b VLESS：ECH / mTLS / pinning / name-cert-verify"
+VLESS_UUID="b831381d-6324-4d53-ad4f-8cda48b30811"
+
+# 服务端 A：VLESS + ECH（自签证书 public.example，ECH 由 BoringSSL 工具生成）
+VLESS_ECH_PORT=$(free_port)
+VLESS_ECH_LOG="$D/vless-ech-server.log"
+rm -f "$VLESS_ECH_LOG"
+"$ECH_SERVER" --port "$VLESS_ECH_PORT" --cert "$C/pub.crt" --key "$C/pub.key" \
+    --public-name public.example --vless-uuid "$VLESS_UUID" > "$VLESS_ECH_LOG" 2>&1 &
+PIDS+=($!)
+wait_for "$VLESS_ECH_LOG" "READY" "VLESS+ECH 服务端"
+VLESS_ECH_CONFIG=$(grep -m1 'ECH_CONFIG_BASE64=' "$VLESS_ECH_LOG" | sed 's/ECH_CONFIG_BASE64=//')
+[ -n "$VLESS_ECH_CONFIG" ] || fail "VLESS ECH 服务端没有输出 ECHConfigList"
+
+run "VLESS + ECH 正向：32B 回显（服务端确认 ECH accepted + VLESS 头）" \
+    "$BIN" vless --server 127.0.0.1 --port "$VLESS_ECH_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --bytes 32 --set tls=true --set sni=inner.example \
+        --set skip-cert-verify=true \
+        --map ech-opts.enable=true --map ech-opts.config="$VLESS_ECH_CONFIG"
+assert_log "$VLESS_ECH_LOG" "CONNECTION ECH_ACCEPTED=1 SNI=inner.example" \
+    "VLESS 链路 ECH accepted，服务端看到内层 SNI"
+assert_log "$VLESS_ECH_LOG" "VLESS_HEADER_OK VERSION=0 CMD=1 ATYP=0x01" \
+    "VLESS 请求头按协议解析"
+assert_log "$VLESS_ECH_LOG" "UUID_MATCH=1" "VLESS UUID 匹配"
+
+run "VLESS + ECH 正向：1200B 回显" \
+    "$BIN" vless --server 127.0.0.1 --port "$VLESS_ECH_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --bytes 1200 --set tls=true --set sni=inner.example \
+        --set skip-cert-verify=true \
+        --map ech-opts.enable=true --map ech-opts.config="$VLESS_ECH_CONFIG"
+
+# 服务端 B：VLESS + mTLS（要求客户端证书；用 CA 签发的 localhost 证书）
+VLESS_MTLS_PORT=$(free_port)
+VLESS_MTLS_LOG="$D/vless-mtls-server.log"
+rm -f "$VLESS_MTLS_LOG"
+"$ECH_SERVER" --port "$VLESS_MTLS_PORT" --cert "$C/server.crt" --key "$C/server.key" \
+    --no-ech --vless-uuid "$VLESS_UUID" \
+    --require-client-cert --client-ca "$C/ca.crt" > "$VLESS_MTLS_LOG" 2>&1 &
+PIDS+=($!)
+wait_for "$VLESS_MTLS_LOG" "READY" "VLESS+mTLS 服务端"
+
+run "VLESS + mTLS 正向：客户端证书 + 系统信任 CA + 主机名校验" \
+    env SSL_CERT_FILE="$C/ca.crt" "$BIN" vless \
+        --server 127.0.0.1 --port "$VLESS_MTLS_PORT" --uuid "$VLESS_UUID" \
+        --target-host 127.0.0.1 --target-port "$ECHO_PORT" --bytes 1200 \
+        --set tls=true --set sni=localhost \
+        --set-file certificate="$C/client.crt" \
+        --set-file private-key="$C/client.key"
+assert_log "$VLESS_MTLS_LOG" "CONNECTION ECH_ACCEPTED=0 SNI=localhost CLIENT_CERT=1" \
+    "VLESS mTLS 服务端收到客户端证书"
+assert_log "$VLESS_MTLS_LOG" "VLESS_HEADER_OK" "mTLS 链路上 VLESS 头解析成功"
+
+run "VLESS + mTLS 负向：不带客户端证书必须失败" \
+    env SSL_CERT_FILE="$C/ca.crt" "$BIN" vless \
+        --server 127.0.0.1 --port "$VLESS_MTLS_PORT" --uuid "$VLESS_UUID" \
+        --target-host 127.0.0.1 --target-port "$ECHO_PORT" --bytes 64 \
+        --set tls=true --set sni=localhost --set name-cert-verify=localhost \
+        --expect-fail-any
+assert_log "$VLESS_MTLS_LOG" "HANDSHAKE_FAILED" "mTLS 负向：服务端拒绝无客户端证书的握手"
+
+# 服务端 C：VLESS 裸 TLS（不要求客户端证书），用于 pinning / name-cert-verify /
+# 默认系统 TLS 路径回归。
+VLESS_PLAIN_PORT=$(free_port)
+VLESS_PLAIN_LOG="$D/vless-plain-server.log"
+rm -f "$VLESS_PLAIN_LOG"
+"$ECH_SERVER" --port "$VLESS_PLAIN_PORT" --cert "$C/server.crt" --key "$C/server.key" \
+    --no-ech --vless-uuid "$VLESS_UUID" > "$VLESS_PLAIN_LOG" 2>&1 &
+PIDS+=($!)
+wait_for "$VLESS_PLAIN_LOG" "READY" "VLESS 裸 TLS 服务端"
+
+run "VLESS 默认系统 TLS 路径回归（skip-cert-verify，无特殊 TLS 选项）" \
+    "$BIN" vless --server 127.0.0.1 --port "$VLESS_PLAIN_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --bytes 1200 --set tls=true --set sni=localhost --set skip-cert-verify=true
+
+run "VLESS pinning 正向：证书 DER SHA-256（强制走 BoringTLS）" \
+    "$BIN" vless --server 127.0.0.1 --port "$VLESS_PLAIN_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --bytes 1200 --set tls=true --set sni=localhost \
+        --set fingerprint="$SERVER_PIN"
+
+run "VLESS pinning 负向：错误指纹必须明确失败" \
+    "$BIN" vless --server 127.0.0.1 --port "$VLESS_PLAIN_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --set tls=true --set sni=localhost \
+        --set fingerprint="0000000000000000000000000000000000000000000000000000000000000000" \
+        --expect-fail "证书指纹不匹配"
+
+run "VLESS name-cert-verify 正向：SNI 写错但显式名字校验通过" \
+    env SSL_CERT_FILE="$C/ca.crt" "$BIN" vless \
+        --server 127.0.0.1 --port "$VLESS_PLAIN_PORT" --uuid "$VLESS_UUID" \
+        --target-host 127.0.0.1 --target-port "$ECHO_PORT" --bytes 64 \
+        --set tls=true --set sni=wrong.example --set name-cert-verify=localhost
+
+run "VLESS name-cert-verify 负向：显式名字不匹配必须失败" \
+    env SSL_CERT_FILE="$C/ca.crt" "$BIN" vless \
+        --server 127.0.0.1 --port "$VLESS_PLAIN_PORT" --uuid "$VLESS_UUID" \
+        --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --set tls=true --set sni=localhost --set name-cert-verify=wrong.example \
+        --expect-fail "CERTIFICATE_VERIFY_FAILED"
+
+# ── §4c VMess：默认系统 TLS 回归 + 特殊选项接线 ─────────────────────
+info "§4c VMess（xray vmess+tls inbound）：默认路径回归 + ECH 接线"
+XRAY_BIN="${XRAY_BIN:-$ROOT/build/xray}"
+if [ ! -x "$XRAY_BIN" ]; then
+    echo "==> 编译 Xray-core（仅作 VMess TLS 测试对端）"
+    (cd Tools/XrayServer && GOFLAGS=-mod=mod GOPROXY="${GOPROXY:-off}" GOSUMDB=off \
+        go build -o "$ROOT/build/xray" github.com/xtls/xray-core/main) \
+        || fail "Xray-core 编译失败（VMess TLS E2E 需要它）"
+    XRAY_BIN="$ROOT/build/xray"
+fi
+VMESS_PORT=$(free_port)
+VMESS_LOG="$D/vmess-xray.log"
+rm -f "$VMESS_LOG"
+cat > "$D/vmess-xray.json" <<JSON
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": $VMESS_PORT,
+    "protocol": "vmess",
+    "settings": {"clients": [{"id": "$VLESS_UUID"}]},
+    "streamSettings": {
+      "network": "tcp",
+      "security": "tls",
+      "tlsSettings": {
+        "certificates": [{
+          "certificateFile": "$C/server.crt",
+          "keyFile": "$C/server.key"
+        }]
+      }
+    }
+  }],
+  "outbounds": [{"protocol": "freedom"}]
+}
+JSON
+"$XRAY_BIN" run -c "$D/vmess-xray.json" > "$VMESS_LOG" 2>&1 &
+PIDS+=($!)
+wait_for "$VMESS_LOG" "started" "xray vmess+tls inbound"
+
+run "VMess 默认系统 TLS 路径回归（skip-cert-verify，无特殊 TLS 选项）" \
+    "$BIN" vmess --server 127.0.0.1 --port "$VMESS_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --bytes 1200 --set tls=true --set sni=localhost --set skip-cert-verify=true
+
+run "VMess 特殊选项确实接进 BoringTLS：ECH 配置打到非 ECH 服务端必须 ECH_REJECTED" \
+    "$BIN" vmess --server 127.0.0.1 --port "$VMESS_PORT" \
+        --uuid "$VLESS_UUID" --target-host 127.0.0.1 --target-port "$ECHO_PORT" \
+        --set tls=true --set sni=inner.example --set skip-cert-verify=true \
+        --map ech-opts.enable=true --map ech-opts.config="$VLESS_ECH_CONFIG" \
+        --expect-fail "ECH_REJECTED"
+
 # ── §5 真实协议接线：AnyTLS（mihomo inbound）────────────────────────
 info "§5 AnyTLS（mihomo anytls inbound：明文 + mTLS 两个 listener）"
 ANYTLS_HOME="$D/mihomo-home"
@@ -885,7 +1065,7 @@ assert_log "$PROXY_MTLS_LOG" "CONNECT 127.0.0.1:$ECHO_PORT" "mTLS 代理完成 C
 
 # ── §7 supports 矩阵 ────────────────────────────────────────────────
 info "§7 supports() 接受/拒绝矩阵"
-run "Trojan / AnyTLS / HTTP 的 TLS 修饰器接受 & 其它修饰器明确拒绝" "$BIN" supports
+run "Trojan / AnyTLS / VLESS / VMess / HTTP 的 TLS 修饰器接受 & 其它修饰器明确拒绝" "$BIN" supports
 
 echo ""
 echo "=============================================="

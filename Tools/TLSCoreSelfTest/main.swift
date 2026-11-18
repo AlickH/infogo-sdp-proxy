@@ -13,6 +13,7 @@
 //
 // 退出码：0 = 符合预期；1 = 不符合预期；2 = 参数错误。
 
+import CommonCrypto
 import Foundation
 import Network
 
@@ -52,24 +53,60 @@ extension ProxyDialer {
     var upstreamServer: (host: String, port: UInt16)? { nil }
 }
 
-// ── 传输层桩 ─────────────────────────────────────────────────────────
-//
-// 本自检的目标是 TLS 层（mTLS / ECH / pinning / 默认系统 TLS 回归），
-// 只覆盖 network=tcp。ws/grpc/h2 传输层有自己的自检、且与本轮并行任务共用，
-// 这里拒绝而不是假装支持：非 tcp 的 network 明确失败，不会静默连通。
-enum TransportLayer {
-    static func wrap(conn: ProxyStream, config: [String: String],
-                     maps: [String: [String: String]], server: String, sni: String,
-                     scheme: String, queue: DispatchQueue,
-                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty else {
-            conn.cancel()
-            completion(.failure(DialerError.badConfig(
-                "TLS 自检只覆盖 network=tcp，不支持 \(network)")))
-            return
+// ── 生产代码依赖的最小桩 ─────────────────────────────────────────────
+
+/// SSRCFB 在 SSRDialer.swift 里（另一并行任务正在改那个文件，本自检不编它）。
+/// VMess 只在 alterId>0 的旧认证路径用 CFB；这里实现同一份最小 AES-CFB，
+/// 保证编译与 hack 行为一致，不用把整个 SSR 实现拖进 TLS 自检。
+final class SSRCFB: @unchecked Sendable {
+    private var cryptor: CCCryptorRef?
+
+    init?(key: Data, iv: Data, encrypt: Bool) {
+        guard key.count == 16 || key.count == 24 || key.count == 32,
+              iv.count == 16 else { return nil }
+        let operation = encrypt ? CCOperation(kCCEncrypt) : CCOperation(kCCDecrypt)
+        var reference: CCCryptorRef?
+        let status = key.withUnsafeBytes { keyBytes in
+            iv.withUnsafeBytes { ivBytes in
+                CCCryptorCreateWithMode(operation, CCMode(kCCModeCFB),
+                                        CCAlgorithm(kCCAlgorithmAES),
+                                        CCPadding(ccNoPadding),
+                                        ivBytes.baseAddress, keyBytes.baseAddress,
+                                        key.count, nil, 0, 0, 0, &reference)
+            }
         }
-        completion(.success(conn))
+        guard status == kCCSuccess, let reference else { return nil }
+        cryptor = reference
+    }
+
+    deinit {
+        if let cryptor { CCCryptorRelease(cryptor) }
+    }
+
+    func process(_ data: Data) -> Data {
+        guard !data.isEmpty, let cryptor else { return Data() }
+        var out = Data(count: data.count)
+        var moved = 0
+        let status = out.withUnsafeMutableBytes { outBytes in
+            data.withUnsafeBytes { inBytes in
+                CCCryptorUpdate(cryptor, inBytes.baseAddress, data.count,
+                                outBytes.baseAddress, data.count, &moved)
+            }
+        }
+        guard status == kCCSuccess else { return Data() }
+        out.removeSubrange(moved..<out.count)
+        return out
+    }
+}
+
+/// SSRandom 在 ShadowsocksDialer.swift 里；自检只用到随机字节，这里给最小实现
+/// （VLESS/VMess/WebSocket/gRPC 传输层都引用它）。
+enum SSRandom {
+    static func bytes(_ n: Int) -> Data {
+        var rng = SystemRandomNumberGenerator()
+        var out = Data(capacity: n)
+        for _ in 0..<n { out.append(UInt8.random(in: .min ... .max, using: &rng)) }
+        return out
     }
 }
 
@@ -89,6 +126,7 @@ struct Options {
     var server = ""
     var port: UInt16 = 0
     var password = ""
+    var uuid = ""
     var targetHost = ""
     var targetPort: UInt16 = 0
     var byteCount = 64
@@ -117,6 +155,7 @@ func parseOptions(_ args: [String]) -> Options {
             guard let port = UInt16(value()) else { badArgs("--port 非数字") }
             options.port = port
         case "--password": options.password = value()
+        case "--uuid": options.uuid = value()
         case "--target-host": options.targetHost = value()
         case "--target-port":
             guard let port = UInt16(value()) else { badArgs("--target-port 非数字") }
@@ -308,8 +347,11 @@ func matches(_ error: Error, _ options: Options) -> Bool {
     return error.localizedDescription.contains(options.expectFail)
 }
 
-func runEcho(_ stream: ProxyStream, options: Options, label: String) -> Never {
-    printTLSInfo(stream)
+func runEcho(_ stream: ProxyStream, options: Options, label: String,
+             showTLSInfo: Bool = true) -> Never {
+    // 协议模式返回的是 VLESSStream/VMessStream 等包装流，看不到内层 TLS 对象，
+    // 打印 TLS_BACKEND=network 会误导；这些模式靠服务端日志断言 TLS/ECH。
+    if showTLSInfo { printTLSInfo(stream) }
 #if BORING_TLS
     if let expectECH = options.expectECH,
        let tls = stream as? BoringTLSStream,
@@ -466,6 +508,75 @@ func runAnyTLS(_ options: Options) -> Never {
     }
 }
 
+/// 通过某个真实拨号器连到目标 → 发载荷 → 读回显。
+func runThroughDialer(_ dialer: ProxyDialer, options: Options,
+                      label: String) -> Never {
+    guard !options.targetHost.isEmpty, options.targetPort > 0 else {
+        badArgs("\(label) 需要 --target-host/--target-port")
+    }
+    let queue = DispatchQueue(label: "tls-core-\(label)")
+    let box = ResultBox<ProxyStream>()
+    dialer.connect(host: options.targetHost, port: options.targetPort,
+                   queue: queue) { result in
+        box.set(result)
+    }
+    let result = waitFor(box, timeout: 15, what: "\(label) 拨号")
+    switch result {
+    case .failure(let error):
+        if matches(error, options) {
+            print("FAILURE=\(error.localizedDescription)")
+            print("PASS 期望的失败：\(options.expectFail.isEmpty ? "任意" : options.expectFail)")
+            exit(0)
+        }
+        failTest("\(label) 拨号失败：\(describe(result))")
+    case .success(let stream):
+        runEcho(stream, options: options, label: "\(label) 回显 \(options.byteCount)B",
+                showTLSInfo: false)
+    }
+}
+
+func runVLESS(_ options: Options) -> Never {
+    var config = options.config
+    config["type"] = "vless"
+    guard !options.server.isEmpty, options.port > 0 else {
+        badArgs("vless 需要 --server/--port")
+    }
+    config["server"] = options.server
+    config["port"] = "\(options.port)"
+    config["uuid"] = options.uuid
+    guard VLESSDialer.supports(config: config, maps: options.maps) else {
+        if !options.expectFail.isEmpty || options.expectAnyFailure {
+            print("PASS 期望的注册拒绝（supports=false）")
+            exit(0)
+        }
+        failTest("VLESSDialer.supports 拒绝了该节点配置")
+    }
+    let dialer = VLESSDialer(name: "tls-core-selftest", config: config,
+                             maps: options.maps)
+    runThroughDialer(dialer, options: options, label: "VLESS")
+}
+
+func runVMess(_ options: Options) -> Never {
+    var config = options.config
+    config["type"] = "vmess"
+    guard !options.server.isEmpty, options.port > 0 else {
+        badArgs("vmess 需要 --server/--port")
+    }
+    config["server"] = options.server
+    config["port"] = "\(options.port)"
+    config["uuid"] = options.uuid
+    guard VMessDialer.supports(config: config, maps: options.maps) else {
+        if !options.expectFail.isEmpty || options.expectAnyFailure {
+            print("PASS 期望的注册拒绝（supports=false）")
+            exit(0)
+        }
+        failTest("VMessDialer.supports 拒绝了该节点配置")
+    }
+    let dialer = VMessDialer(name: "tls-core-selftest", config: config,
+                             maps: options.maps)
+    runThroughDialer(dialer, options: options, label: "VMess")
+}
+
 func runHTTPS(_ options: Options) -> Never {
     var config = options.config
     config["type"] = "https"
@@ -587,6 +698,52 @@ func runSupports() -> Never {
     check("anytls shadow-tls", AnyTLSDialer.supports(
         config: anyBase.merging(["shadow-tls": "true"]) { _, b in b }, maps: [:]), false)
 
+    // VLESS / VMess（TLS 修饰器只对 tls: true 的链路生效）
+    let vlessBase: [String: String] = ["type": "vless", "server": "example.com",
+                                       "port": "443", "tls": "true",
+                                       "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"]
+    check("vless 基础", VLESSDialer.supports(config: vlessBase, maps: [:]), true)
+    check("vless mTLS", VLESSDialer.supports(
+        config: vlessBase.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: [:]), true)
+    check("vless ech-opts", VLESSDialer.supports(
+        config: vlessBase, maps: ["ech-opts": echConfig]), true)
+    check("vless pinning", VLESSDialer.supports(
+        config: vlessBase.merging(
+            ["fingerprint": String(repeating: "ab", count: 32)]) { _, b in b },
+        maps: [:]), true)
+    var vlessNoTLS = vlessBase
+    vlessNoTLS["tls"] = "false"
+    check("vless mTLS 但 tls=false", VLESSDialer.supports(
+        config: vlessNoTLS.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: [:]), false)
+    check("vless REALITY + mTLS", VLESSDialer.supports(
+        config: vlessBase.merging([
+            "certificate": pem, "private-key": keyPEM,
+            "reality": "true",
+        ]) { _, b in b },
+        maps: ["reality-opts": ["public-key": String(repeating: "A", count: 43),
+                                "short-id": "0123"]]), false)
+    check("vless ech query-server-name", VLESSDialer.supports(
+        config: vlessBase, maps: ["ech-opts": echConfig.merging(
+            ["query-server-name": "example.com"]) { a, _ in a }]), false)
+
+    let vmessBase: [String: String] = ["type": "vmess", "server": "example.com",
+                                       "port": "443", "tls": "true",
+                                       "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"]
+    check("vmess 基础", VMessDialer.supports(config: vmessBase, maps: [:]), true)
+    check("vmess mTLS", VMessDialer.supports(
+        config: vmessBase.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: [:]), true)
+    check("vmess ech-opts", VMessDialer.supports(
+        config: vmessBase, maps: ["ech-opts": echConfig]), true)
+    var vmessNoTLS = vmessBase
+    vmessNoTLS["tls"] = "false"
+    check("vmess ech 但 tls=false", VMessDialer.supports(
+        config: vmessNoTLS, maps: ["ech-opts": echConfig]), false)
+    check("vmess REALITY", VMessDialer.supports(
+        config: vmessBase, maps: ["reality-opts": ["public-key": "x"]]), false)
+
     // HTTP / HTTPS
     let httpsBase: [String: String] = ["type": "https", "server": "example.com",
                                        "port": "443"]
@@ -619,7 +776,7 @@ func runSupports() -> Never {
 
 let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
-    badArgs("用法：TLSCoreSelfTest <raw-echo|trojan|anytls|https|supports> [参数]")
+    badArgs("用法：TLSCoreSelfTest <raw-echo|trojan|anytls|vless|vmess|https|supports> [参数]")
 }
 let mode = arguments[1]
 if mode == "supports" { runSupports() }
@@ -629,5 +786,7 @@ case "raw-echo": runRawEcho(options)
 case "trojan": runTrojan(options)
 case "https": runHTTPS(options)
 case "anytls": runAnyTLS(options)
+case "vless": runVLESS(options)
+case "vmess": runVMess(options)
 default: badArgs("未知子命令 \(mode)")
 }

@@ -70,7 +70,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
         let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
-                       "ech-opts", "tlsmirror-opts", "mkcp-opts",
+                       "tlsmirror-opts", "mkcp-opts",
                        "mekya-opts", "kcp-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
@@ -92,6 +92,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if unsupportedModifier(config: config, maps: maps) != nil {
             return false
+        }
+        // 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）由
+        // BoringTLSStream 实现；REALITY 用自写 TLS、明文节点没有 TLS 可修饰，
+        // 这两种形态必须拒绝而不是静默忽略。
+        let tlsModifiers = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                         maps: maps)
+        if tlsModifiers.configError != nil { return false }
+        if tlsModifiers.needsBoringTLS {
+            if realityConfig(config: config, maps: maps) != nil { return false }
+            if !config.bool("tls") { return false }
         }
         // early data 只在 ws 传输层实现；其它 network（tcp/h2/grpc/httpupgrade/
         // xhttp）上没有对应语义，配了就必须拒绝而不是静默忽略。
@@ -255,6 +265,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let muxConcurrency: Int
     private let xudpEnabled: Bool
     private let muxConfigError: String?
+    /// 通用 TLS 修饰器与 REALITY/明文链路的组合错误（connect 时明确失败）。
+    private let tlsModifiersError: String?
 
     private let muxPoolLock = NSLock()
     private var muxPoolStorage: VLESSMuxPool?
@@ -267,7 +279,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         self.server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         self.port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
         self.uuid = config["uuid"] ?? ""
-        self.reality = Self.realityConfig(config: config, maps: maps)
+        let realityValue = Self.realityConfig(config: config, maps: maps)
+        self.reality = realityValue
         let flow = (config["flow"] ?? "").lowercased()
         self.flow = flow
         let mux = Self.muxConfig(config: config, maps: maps)
@@ -278,6 +291,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             self.muxConfigError = "mux 与 flow=xtls-rprx-vision 互斥（vision 的 Direct 切换要识别内层 TLS）"
         } else {
             self.muxConfigError = mux.error
+        }
+        let tlsModifiers = ProxyTLS.from(config: config, server: self.server, maps: maps)
+        if let tlsError = tlsModifiers.configError {
+            self.tlsModifiersError = "vless TLS 修饰器配置无效：\(tlsError)"
+        } else if tlsModifiers.needsBoringTLS && realityValue != nil {
+            self.tlsModifiersError = "vless REALITY 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
+        } else if tlsModifiers.needsBoringTLS && !config.bool("tls") {
+            self.tlsModifiersError = "vless 配置了 TLS 修饰器但没有 tls: true"
+        } else {
+            self.tlsModifiersError = nil
         }
     }
 
@@ -317,6 +340,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         guard VLESSUUID.bytes(uuid) != nil else {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        if let tlsModifiersError {
+            completion(.failure(DialerError.badConfig(tlsModifiersError)))
             return
         }
         let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"]
@@ -449,6 +476,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         guard let uuidBytes = VLESSUUID.bytes(uuid) else {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        if let tlsModifiersError {
+            completion(.failure(DialerError.badConfig(tlsModifiersError)))
             return
         }
         guard let header = VLESSRequest.encodeMux(uuid: uuidBytes,
@@ -699,13 +730,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 "vless xhttp upload 需要 TLS/REALITY 连接")))
             return
         }
-        ProxyTransport.connect(server: server, port: port, tls: tls,
-                               queue: queue) { result in
-            switch result {
-            case .failure(let error): completion(.failure(error))
-            case .success(let conn): completion(.success(NWConnectionStream(conn)))
-            }
-        }
+        ProxyTransport.connectStream(server: server, port: port, tls: tls,
+                                     queue: queue, completion: completion)
     }
 
     fileprivate static func xhttpSessionPath(_ base: String, session: String,
@@ -812,10 +838,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    /// 非 REALITY 的老路径：Network.framework TLS + 可选的 ws/grpc 封装。
+    /// 非 REALITY 路径：TLS（默认系统 TLS；带 mTLS/ECH/pinning 等修饰器时由
+    /// connectStream 走 BoringTLS）+ 可选的 ws/grpc 封装。
     private func connectLegacy(header: Data, queue: DispatchQueue,
                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
+        var tls = config.bool("tls")
+            ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" { tls?.alpn = ["h2"] }
         // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值。
         if network == "ws", tls != nil,
@@ -825,12 +853,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if network == "xhttp" { tls?.alpn = ["h2"] }
         if network == "httpupgrade" { tls?.alpn = ["http/1.1"] }
         let tlsOptions = tls
-        ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
+        ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
-            case .success(let conn):
-                let base = NWConnectionStream(conn)
+            case .success(let base):
                 if self.network == "httpupgrade" {
                     let opts = VLESSHTTPUpgradeOptions.make(
                         config: self.config, maps: self.maps,

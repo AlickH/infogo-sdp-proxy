@@ -57,7 +57,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
         let mapKeys = ["reality-opts", "shadow-tls-opts", "restls-opts",
-                       "jls-opts", "tlsmirror-opts", "ech-opts",
+                       "jls-opts", "tlsmirror-opts",
                        "mekya-opts", "mkcp-opts", "kcp-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
@@ -101,6 +101,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         guard Self.unsupportedModifier(config: config, maps: maps) == nil else {
             return false
         }
+        // 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）由
+        // BoringTLSStream 实现；VMess 只有 tls: true 时才有 TLS 可修饰。
+        let tlsModifiers = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                         maps: maps)
+        if tlsModifiers.configError != nil { return false }
+        if tlsModifiers.needsBoringTLS && !config.bool("tls") { return false }
         guard Self.unsupportedUDPVariant(config: config) == nil else { return false }
         let network = (config["network"] ?? "tcp").lowercased()
         let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
@@ -208,8 +214,20 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                     server: config["server"] ?? "",
                                     sni: config["sni"] ?? "").validationError
             : nil
+        let tlsModifiers = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                         maps: maps)
+        let tlsModifiersError: String?
+        if let tlsError = tlsModifiers.configError {
+            tlsModifiersError = "vmess TLS 修饰器配置无效：\(tlsError)"
+        } else if tlsModifiers.needsBoringTLS && !config.bool("tls") {
+            tlsModifiersError = "vmess 配置了 TLS 修饰器但没有 tls: true"
+        } else {
+            tlsModifiersError = nil
+        }
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
+        } else if let tlsModifiersError {
+            self.configError = tlsModifiersError
         } else if let variant = Self.unsupportedUDPVariant(config: config) {
             self.configError = "vmess 暂不支持 UDP 形态 \(variant)"
         } else if let grpcRejection {
@@ -417,7 +435,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         case .failure(let error): completion(.failure(error)); return
         }
 
-        var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
+        var tls = config.bool("tls")
+            ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" {
             tls?.alpn = ["h2"]
         } else if network == "http" {
@@ -429,12 +448,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             tls?.serverName = hostHeader
         }
         let tlsOptions = tls
-        ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
+        ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
-            case .success(let conn):
-                let base = NWConnectionStream(conn)
+            case .success(let base):
                 self.wrapTransport(base: base, tls: tlsOptions, handshake: built.handshake,
                                    queue: queue) { wrapped in
                     switch wrapped {
@@ -708,7 +727,7 @@ enum VMessResponseHeader {
 
 /// VMess 的字节流：请求头一次写出，响应头延迟到第一次 receive 再读。
 ///
-/// inner 是下层传输：非 ws 时是 NWConnectionStream，ws 时是 WebSocketStream。
+/// inner 是下层传输：非 ws 时是系统 TLS / BoringTLS 字节流，ws 时是 WebSocketStream。
 final class VMessStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let requestKey: Data

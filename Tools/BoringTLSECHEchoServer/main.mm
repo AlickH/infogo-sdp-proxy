@@ -11,13 +11,19 @@
 // ECH accepted 时 BoringSSL 的 SSL_get_servername 已经是解密后的 inner name；
 // 被拒/未开 ECH 时是外层 public name。测试脚本据此断言。
 //
-// --trojan-echo：握手后先吃掉 Trojan 请求头（hex(SHA224(pass)) CRLF CMD ATYP
-// ADDR PORT CRLF），之后回显 payload。这样 ECH 可以用真实协议（Trojan）验证，
-// 而不是只测裸 TLS。
+// 可选协议模式（握手后先吃掉请求头，再回响应头/回显 payload）：
+//   --trojan-echo        Trojan：hex(SHA224(pass)) CRLF CMD ATYP ADDR PORT CRLF
+//   --vless-uuid <uuid>  VLESS：version(1) uuid(16) addonLen(1) addons cmd(1)
+//                        port(2) atyp addr payload；回 version=0/addonLen=0 后回显。
+// 这样 ECH 可以用真实协议（Trojan/VLESS）验证，而不是只测裸 TLS。
+//
+// --require-client-cert + --client-ca <ca.pem>：服务端要求并校验证客户端证书
+// （mTLS E2E）。
 //
 // 用法：
 //   BoringTLSECHEchoServer --port 8443 --cert cert.pem --key key.pem \
-//       --public-name public.example [--no-ech] [--trojan-echo]
+//       --public-name public.example [--no-ech] [--trojan-echo | --vless-uuid U]
+//       [--require-client-cert --client-ca ca.pem]
 //
 
 #import <Foundation/Foundation.h>
@@ -171,7 +177,80 @@ static BOOL ConsumeTrojanHeader(SSL *ssl) {
     return YES;
 }
 
-static void HandleConnection(SSL_CTX *ctx, int fd, BOOL trojanEcho) {
+/// UUID 文本（8-4-4-4-12 hex）→ 16 字节。
+static BOOL ParseUUID(NSString *text, uint8_t out[16]) {
+    NSString *hex = [text stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    hex = [hex stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    if (hex.length != 32) { return NO; }
+    for (int i = 0; i < 16; i++) {
+        unsigned int byte = 0;
+        NSString *pair = [hex substringWithRange:NSMakeRange((NSUInteger)i * 2, 2)];
+        NSScanner *scanner = [NSScanner scannerWithString:pair];
+        if (![scanner scanHexInt:&byte]) { return NO; }
+        out[i] = (uint8_t)byte;
+    }
+    return YES;
+}
+
+/// 吃掉 VLESS 请求头并回响应头。返回 NO 表示格式不对/连接已断。
+static BOOL ConsumeVLESSHeader(SSL *ssl, const uint8_t *expectedUUID,
+                               BOOL *uuidMatched) {
+    uint8_t version = 0;
+    if (TLSReadExact(ssl, &version, 1) != 1) { return NO; }
+    uint8_t uuid[16];
+    if (TLSReadExact(ssl, uuid, sizeof(uuid)) != sizeof(uuid)) { return NO; }
+    *uuidMatched = expectedUUID != NULL
+        && memcmp(uuid, expectedUUID, sizeof(uuid)) == 0;
+    uint8_t addonLen = 0;
+    if (TLSReadExact(ssl, &addonLen, 1) != 1) { return NO; }
+    uint8_t addons[256];
+    if (addonLen > 0 && TLSReadExact(ssl, addons, addonLen) != addonLen) {
+        return NO;
+    }
+    uint8_t cmd = 0;
+    if (TLSReadExact(ssl, &cmd, 1) != 1) { return NO; }
+    uint8_t portBytes[2];
+    if (TLSReadExact(ssl, portBytes, sizeof(portBytes)) != sizeof(portBytes)) {
+        return NO;
+    }
+    uint16_t dstPort = (uint16_t)((portBytes[0] << 8) | portBytes[1]);
+    uint8_t atyp = 0;
+    if (TLSReadExact(ssl, &atyp, 1) != 1) { return NO; }
+    size_t addressLen = 0;
+    if (atyp == 0x01) {
+        addressLen = 4;
+    } else if (atyp == 0x04) {
+        addressLen = 16;
+    } else if (atyp == 0x03) {
+        uint8_t length = 0;
+        if (TLSReadExact(ssl, &length, 1) != 1) { return NO; }
+        addressLen = length;
+    } else {
+        return NO;
+    }
+    uint8_t address[256];
+    if (addressLen > 0 &&
+        TLSReadExact(ssl, address, addressLen) != addressLen) {
+        return NO;
+    }
+    ServerLog(@"VLESS_HEADER_OK VERSION=%u CMD=%u ATYP=0x%02x PORT=%u "
+              @"ADDRLEN=%lu UUID_MATCH=%d",
+              version, cmd, atyp, dstPort, (unsigned long)addressLen,
+              *uuidMatched ? 1 : 0);
+    // VLESS 响应头：version=0、addonLen=0。
+    uint8_t response[2] = {0x00, 0x00};
+    int written = 0;
+    while (written < 2) {
+        int w = SSL_write(ssl, response + written, 2 - written);
+        if (w <= 0) { return NO; }
+        written += w;
+    }
+    return YES;
+}
+
+static void HandleConnection(SSL_CTX *ctx, int fd, BOOL trojanEcho,
+                             NSData *vlessUUID) {
     SSL *ssl = SSL_new(ctx);
     if (ssl == NULL) {
         fprintf(stderr, "SSL_new 失败\n");
@@ -188,10 +267,23 @@ static void HandleConnection(SSL_CTX *ctx, int fd, BOOL trojanEcho) {
     }
     int accepted = SSL_ech_accepted(ssl);
     const char *sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-    ServerLog(@"CONNECTION ECH_ACCEPTED=%d SNI=%@", accepted,
-              sni != NULL ? [NSString stringWithUTF8String:sni] : @"(none)");
+    X509 *peerCertificate = SSL_get_peer_certificate(ssl);
+    BOOL hasClientCertificate = peerCertificate != NULL;
+    if (peerCertificate != NULL) { X509_free(peerCertificate); }
+    ServerLog(@"CONNECTION ECH_ACCEPTED=%d SNI=%@ CLIENT_CERT=%d", accepted,
+              sni != NULL ? [NSString stringWithUTF8String:sni] : @"(none)",
+              hasClientCertificate ? 1 : 0);
 
-    if (trojanEcho) {
+    if (vlessUUID.length == 16) {
+        BOOL uuidMatched = NO;
+        if (!ConsumeVLESSHeader(ssl, (const uint8_t *)vlessUUID.bytes,
+                                &uuidMatched)) {
+            ServerLog(@"VLESS_HEADER_ERROR");
+            SSL_free(ssl);
+            close(fd);
+            return;
+        }
+    } else if (trojanEcho) {
         if (!ConsumeTrojanHeader(ssl)) {
             ServerLog(@"TROJAN_HEADER_ERROR");
             SSL_free(ssl);
@@ -228,6 +320,9 @@ int main(int argc, const char *argv[]) {
         NSString *publicName = nil;
         BOOL enableECH = YES;
         BOOL trojanEcho = NO;
+        NSString *vlessUUIDText = nil;
+        BOOL requireClientCertificate = NO;
+        NSString *clientCAPath = nil;
         for (int i = 1; i < argc; i++) {
             NSString *arg = [NSString stringWithUTF8String:argv[i]];
             if ([arg isEqualToString:@"--port"] && i + 1 < argc) {
@@ -242,12 +337,33 @@ int main(int argc, const char *argv[]) {
                 enableECH = NO;
             } else if ([arg isEqualToString:@"--trojan-echo"]) {
                 trojanEcho = YES;
+            } else if ([arg isEqualToString:@"--vless-uuid"] && i + 1 < argc) {
+                vlessUUIDText = [NSString stringWithUTF8String:argv[++i]];
+            } else if ([arg isEqualToString:@"--require-client-cert"]) {
+                requireClientCertificate = YES;
+            } else if ([arg isEqualToString:@"--client-ca"] && i + 1 < argc) {
+                clientCAPath = [NSString stringWithUTF8String:argv[++i]];
             } else {
                 Usage(argv[0]);
             }
         }
-        if (port <= 0 || certPath == nil || keyPath == nil || publicName == nil) {
+        if (port <= 0 || certPath == nil || keyPath == nil
+            || (enableECH && publicName == nil)) {
             Usage(argv[0]);
+        }
+        if (trojanEcho && vlessUUIDText != nil) {
+            fprintf(stderr, "--trojan-echo 与 --vless-uuid 只能选一个\n");
+            return 2;
+        }
+        NSData *vlessUUID = nil;
+        if (vlessUUIDText != nil) {
+            uint8_t parsed[16];
+            if (!ParseUUID(vlessUUIDText, parsed)) {
+                fprintf(stderr, "--vless-uuid 不是合法 UUID：%s\n",
+                        vlessUUIDText.UTF8String);
+                return 2;
+            }
+            vlessUUID = [NSData dataWithBytes:parsed length:sizeof(parsed)];
         }
 
         SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
@@ -268,6 +384,21 @@ int main(int argc, const char *argv[]) {
         if (SSL_CTX_check_private_key(ctx) != 1) {
             fprintf(stderr, "证书与私钥不匹配\n");
             return 1;
+        }
+        if (requireClientCertificate) {
+            if (clientCAPath == nil) {
+                fprintf(stderr, "--require-client-cert 需要 --client-ca\n");
+                return 2;
+            }
+            if (SSL_CTX_load_verify_locations(ctx, clientCAPath.UTF8String, NULL)
+                != 1) {
+                fprintf(stderr, "加载客户端 CA 失败：%s\n",
+                        ErrorText().UTF8String);
+                return 1;
+            }
+            SSL_CTX_set_verify(ctx,
+                               SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                               NULL);
         }
         SSL_ECH_KEYS *keys = NULL;
         if (enableECH) {
@@ -299,7 +430,7 @@ int main(int argc, const char *argv[]) {
         for (;;) {
             int fd = accept(listenFD, NULL, NULL);
             if (fd < 0) { continue; }
-            HandleConnection(ctx, fd, trojanEcho);
+            HandleConnection(ctx, fd, trojanEcho, vlessUUID);
         }
         (void)keys;
         return 0;
