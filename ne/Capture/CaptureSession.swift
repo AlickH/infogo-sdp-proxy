@@ -262,6 +262,20 @@ final class CaptureRecorder: @unchecked Sendable {
     ///
     /// 首期不写头与 body：头里常有 Cookie/Token，body 需要单独的脱敏与大小
     /// 策略（见文档的 BodyStore）。先把会话生命周期、限额、过滤做对。
+    /// body 引用 → 记录里的字典。读回时按 key 去取文件。
+    private static func bodyRecord(_ body: BodyRef) -> [String: Any] {
+        var dict: [String: Any] = [
+            "key": body.key,
+            "size": body.size,
+            "originalSize": body.originalSize,
+            "truncated": body.truncated,
+            "isText": body.isText,
+        ]
+        if let type = body.contentType { dict["contentType"] = type }
+        if let encoding = body.contentEncoding { dict["contentEncoding"] = encoding }
+        return dict
+    }
+
     private static func record(_ transaction: HTTPTransaction,
                                sequence: Int) -> [String: Any] {
         var record: [String: Any] = [
@@ -288,6 +302,18 @@ final class CaptureRecorder: @unchecked Sendable {
         if let policy = transaction.policy { record["policy"] = policy }
         if let error = transaction.error { record["error"] = error }
         if !transaction.notes.isEmpty { record["notes"] = transaction.notes }
+        // 头与 body 的真实内容在各自的 store 里；记录里只放 key 与元数据，
+        // 读回时按 key 去取，避免把大块内容塞进按条读取的记录文件。
+        if let headers = transaction.headers {
+            record["headersKey"] = headers.key
+            record["headers"] = [
+                "requestCount": headers.requestCount,
+                "responseCount": headers.responseCount,
+                "redactedNames": headers.redactedNames,
+            ]
+        }
+        if let body = transaction.requestBody { record["requestBody"] = Self.bodyRecord(body) }
+        if let body = transaction.responseBody { record["responseBody"] = Self.bodyRecord(body) }
         return record
     }
 }

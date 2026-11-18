@@ -361,11 +361,12 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/HARExport.swift` | HAR 1.2 导出：URL/状态/耗时/TTFB/自定义 `_rule` `_policy` 字段 | 同上（导出后重新解析校验） |
 | `ne/Capture/BodyStore.swift` | body 落盘：单条/会话限额、超限截断、文本判定、重启恢复已用量、保留期清理 | 同上 + 端到端自检（真实响应 body 回读） |
 | `ne/Capture/HeaderStore.swift` | 头存储与脱敏：默认关闭、默认对 Authorization/Cookie/Set-Cookie 等替换为 `***`、超限整侧不存 | 同上 + 端到端自检（真实凭证头脱敏，导出无明文） |
+| `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 119 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 127 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
 ./scripts/run-mitm-proxy-selftest.sh   # 20 项，端到端 + 规则拒绝 + 事务 + body 落盘 + 头脱敏
 ```
@@ -867,8 +868,9 @@ UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是�
 | **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
 | **P3 抓包** | 会话 ✅、过滤器 ✅、HAR ✅、body、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
 
-P3 的「会话 / 过滤 / HAR / body 存储 / 头存储」已作为纯逻辑模块完成（自检覆盖
-限额、截断、保留期、真实 body 回读、凭证头脱敏）；剩下请求详情 UI 与 pcap。
+P3 的「会话 / 过滤 / HAR / body 存储 / 头存储 / 读侧详情」已作为纯逻辑模块完成
+（自检覆盖限额、截断、保留期、真实 body 回读、凭证头脱敏、写入→读回→导出闭环）；
+剩下请求详情 UI 与 pcap。
 
 头的边界：默认**不保存**；开启后默认对 `Authorization` / `Proxy-Authorization` /
 `Cookie` / `Set-Cookie` / `X-Api-Key` 等替换成 `***`，并记录被脱敏的字段名。

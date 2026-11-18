@@ -477,6 +477,72 @@ struct MITMSelfTest {
         let records = files.filter { $0.hasSuffix(".json") && $0 != "meta.json" }
         check("落盘记录数", records.count == 2, "\(records)")
 
+        // 读侧：把一条带头/body 引用的记录写进去再读回来
+        let readerRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-reader-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: readerRoot) }
+        let readerRecorder = CaptureRecorder(root: readerRoot, clock: { clock.value })
+        if let meta = try? readerRecorder.start(limits: .unlimited) {
+            let sessionDir = readerRoot.appendingPathComponent(meta.name)
+            let headerStore = HeaderStore(root: sessionDir.appendingPathComponent("headers"),
+                                          policy: HeaderPolicy(enabled: true))
+            let bodyStore = BodyStore(root: sessionDir.appendingPathComponent("bodies"),
+                                      limits: BodyLimits(singleBody: 1024, sessionTotal: 4096))
+            var withHeaders = HTTPTransaction(id: UUID(), connectionID: UUID(),
+                                              streamID: nil, sequence: 0,
+                                              request: makeRequest(host: "api.example.com",
+                                                                   path: "/detail"),
+                                              response: .init(status: 200,
+                                                              contentType: "text/plain",
+                                                              declaredLength: 9,
+                                                              isChunked: false),
+                                              startedAt: clock.value)
+            withHeaders.endedAt = clock.value.addingTimeInterval(0.02)
+            withHeaders.firstByteAt = clock.value.addingTimeInterval(0.01)
+            withHeaders.headers = headerStore.store(
+                request: [("Host", "api.example.com"), ("Authorization", "Bearer X")],
+                response: [("Content-Type", "text/plain")])
+            withHeaders.responseBody = bodyStore.store(Data("ORIGIN-OK".utf8),
+                                                       contentType: "text/plain")
+            _ = readerRecorder.append(withHeaders)
+            _ = readerRecorder.stop()
+
+            let records = CaptureReader.records(in: sessionDir)
+            check("读回记录数", records.count == 1, "\(records.count)")
+            if let record = records.first {
+                check("记录 URL 还原", record.url == "https://api.example.com/detail",
+                      record.url)
+                let detail = CaptureReader.detail(of: record, in: sessionDir)
+                check("详情含头且已脱敏",
+                      detail.headers?.requestValue("Authorization") == "***",
+                      "\(String(describing: detail.headers?.requestValue("Authorization")))")
+                check("详情含响应 body",
+                      detail.responseBodyText == "ORIGIN-OK",
+                      "\(String(describing: detail.responseBodyText))")
+                check("详情标注脱敏字段",
+                      detail.headers?.redactedNames.contains("authorization") == true)
+
+                // HAR 导出使用脱敏后的头，且不出现明文
+                let har = HARExport.export([withHeaders],
+                                           headerLookup: { headerStore.load($0) })
+                if let data = try? JSONSerialization.jsonObject(with: har) as? [String: Any],
+                   let log = data["log"] as? [String: Any],
+                   let entry = (log["entries"] as? [[String: Any]])?.first,
+                   let request = entry["request"] as? [String: Any] {
+                    let headers = request["headers"] as? [[String: String]] ?? []
+                    let auth = headers.first { $0["name"]?.lowercased() == "authorization" }
+                    check("HAR 含脱敏头", auth?["value"] == "***",
+                          "\(String(describing: auth))")
+                    check("HAR 标注脱敏字段",
+                          (entry["_redactedHeaders"] as? [String])?.contains("authorization") == true)
+                    let text = String(data: har, encoding: .utf8) ?? ""
+                    check("HAR 不含明文凭证", !text.contains("Bearer X"))
+                } else {
+                    check("HAR 含脱敏头", false)
+                }
+            }
+        }
+
         // 时间限额：注入时钟
         let timedClock = TestClock()
         let timed = CaptureRecorder(root: root, clock: { timedClock.value })

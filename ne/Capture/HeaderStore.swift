@@ -121,6 +121,13 @@ final class HeaderStore: @unchecked Sendable {
         return try? JSONDecoder().decode(StoredHeaders.self, from: data)
     }
 
+    /// 按 root + key 读取（读侧不需要策略）。
+    static func load(key: String, root: URL) -> StoredHeaders? {
+        guard let data = try? Data(contentsOf: root.appendingPathComponent("\(key).json"))
+        else { return nil }
+        return try? JSONDecoder().decode(StoredHeaders.self, from: data)
+    }
+
     // MARK: - 内部
 
     /// 生成要落盘的头列表。任一侧超限返回 nil（整侧不存）。

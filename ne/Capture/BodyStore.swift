@@ -124,6 +124,11 @@ final class BodyStore: @unchecked Sendable {
         try Data(contentsOf: root.appendingPathComponent("\(body.key).bin"))
     }
 
+    /// 按 root + key 读取（读侧不需要限额与已用量扫描）。
+    static func load(key: String, root: URL) throws -> Data {
+        try Data(contentsOf: root.appendingPathComponent("\(key).bin"))
+    }
+
     /// 读回文本形态；二进制或解码失败返回 nil。
     func loadText(_ body: BodyRef) -> String? {
         guard body.isText, let data = try? load(body) else { return nil }

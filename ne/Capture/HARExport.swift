@@ -19,10 +19,13 @@ import Foundation
 /// 空头数组冒充「已经导出完整」——需要完整 HAR 时，调用方应该传入带原始头
 /// 的记录类型，而不是让 HAR 看起来比实际更全。
 enum HARExport {
+    /// - Parameter headerLookup: 事务带头引用时用它取出已脱敏的头快照。
+    ///   导出的永远是**脱敏后**的内容——真实值从未离开 `HeaderStore`。
     static func export(_ transactions: [HTTPTransaction],
+                       headerLookup: ((HeaderRef) -> StoredHeaders?)? = nil,
                        creatorName: String = "SDP",
                        creatorVersion: String = "1.0") -> Data {
-        let entries = transactions.map { entry($0) }
+        let entries = transactions.map { entry($0, headerLookup: headerLookup) }
         let log: [String: Any] = [
             "version": "1.2",
             "creator": ["name": creatorName, "version": creatorVersion],
@@ -37,7 +40,8 @@ enum HARExport {
 
     // MARK: - 单条
 
-    private static func entry(_ transaction: HTTPTransaction) -> [String: Any] {
+    private static func entry(_ transaction: HTTPTransaction,
+                              headerLookup: ((HeaderRef) -> StoredHeaders?)?) -> [String: Any] {
         let request = transaction.request
         let uri = request.url
 
@@ -55,8 +59,19 @@ enum HARExport {
         if let ua = request.userAgent {
             requestObject["headers"] = [["name": "User-Agent", "value": ua]]
         }
+        // 有头快照时用脱敏后的完整头覆盖（比只有 UA 更完整）；值已经过
+        // HeaderStore 脱敏，导出文件里不会出现明文凭证。
+        var storedHeaders: StoredHeaders?
+        if let ref = transaction.headers, let lookup = headerLookup {
+            storedHeaders = lookup(ref)
+        }
+        if let stored = storedHeaders {
+            requestObject["headers"] = stored.request.map {
+                ["name": $0.name, "value": $0.value]
+            }
+        }
 
-        let responseObject: [String: Any] = [
+        var responseObject: [String: Any] = [
             "status": transaction.response?.status ?? 0,
             "statusText": statusText(transaction.response?.status),
             "httpVersion": "HTTP/1.1",
@@ -67,6 +82,12 @@ enum HARExport {
             "headersSize": -1,
             "bodySize": Int(transaction.bytesDown),
         ]
+
+        if let stored = storedHeaders {
+            responseObject["headers"] = stored.response.map {
+                ["name": $0.name, "value": $0.value]
+            }
+        }
 
         var entry: [String: Any] = [
             "startedDateTime": iso8601(transaction.startedAt),
@@ -86,6 +107,9 @@ enum HARExport {
         if let policy = transaction.policy { entry["_policy"] = policy }
         if let error = transaction.error { entry["_error"] = error }
         if !transaction.notes.isEmpty { entry["_notes"] = transaction.notes }
+        if let stored = storedHeaders, !stored.redactedNames.isEmpty {
+            entry["_redactedHeaders"] = stored.redactedNames
+        }
         return entry
     }
 
