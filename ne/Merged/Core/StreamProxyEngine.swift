@@ -779,15 +779,21 @@ final class StreamProxyEngine: TunnelEngine {
         // 用包里的目的地址（host）而不是域名：域名要走系统解析器，
         // 而系统解析器指向我们自己的 DNS 代理，会再绕回 utun。
         if h?.policy == Self.directPolicy {
-            // DIRECT 必须用假 IP 反查出的真实地址；假 IP 不可路由。
+            // DIRECT 要拨真实地址：fake-IP 目标必须用反查出的真实 IP（假 IP 不可路由）。
+            //
+            // 但「没有 realIP」≠「假地址」：IPv4 直接写 IP、全部 IPv6 目标本来
+            // 就没有经过 fake-IP，host 就是真实地址，直接用。之前一律要求
+            // realIP，导致这些直连被回 05 01 静默丢弃（IPv6 DIRECT 全挂）。
+            //
+            // fake-IP 段以 `FakeIPPool.networkPrefix` 为准（该池是 DnsProxy 的
+            // 唯一假 IP 段，当前不可配置；DnsProxy 自己在多处也用同一常量判断）。
             let directHost: String
-            if let h {
-                guard let real = h.realIP else {
-                    DiagLog("DIRECT 缺少真实 IP（假地址 \(host)）")
-                    _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                    return
-                }
+            if let h, let real = h.realIP {
                 directHost = real
+            } else if host.hasPrefix(FakeIPPool.networkPrefix) {
+                DiagLog("DIRECT 缺少真实 IP（假地址 \(host)）")
+                _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                return
             } else {
                 directHost = host
             }

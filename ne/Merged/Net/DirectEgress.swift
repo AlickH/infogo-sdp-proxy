@@ -204,19 +204,57 @@ enum DirectEgress {
         }
     }
 
+    /// 回环目标：这类地址由内核 lo0 的本地路由直接接管，任何 utun 路由都抢不走。
+    ///
+    /// 「绑物理网卡」的唯一目的是防止直连流量被自己的 utun 吸回去；回环目标
+    /// 不存在这个问题。反过来，对回环目标绑物理网卡是**错的**：socket 设
+    /// `IP_BOUND_IF=en0` 后 `sendto 127.0.0.1` 直接返回 EADDRNOTAVAIL（实测
+    /// macOS）；`NWConnection` 设 `requiredInterface` 连回环地址会一直等不到
+    /// ready。因此直连出口对回环目标**按目标性质跳过绑定**，不是「绑失败再回退」。
+    ///
+    /// 覆盖：`localhost`、127.0.0.0/8、::1、::ffff:127.x（IPv4-mapped）。
+    static func isLoopbackTarget(_ host: String) -> Bool {
+        if host.lowercased() == "localhost" { return true }
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            // s_addr 是网络序：第一个八位组在最低字节。
+            return (v4.s_addr & 0xff) == 127
+        }
+        var v6 = in6_addr()
+        guard host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 else {
+            return false
+        }
+        return withUnsafeBytes(of: v6) { raw -> Bool in
+            let bytes = Array(raw)
+            guard bytes.count == 16 else { return false }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 { return true } // ::1
+            return bytes[0..<10].allSatisfy({ $0 == 0 })
+                && bytes[10] == 0xff && bytes[11] == 0xff && bytes[12] == 127
+        }
+    }
+
     static func dial(host: String, port: UInt16, queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        guard let interface = PhysicalPath.shared.interface,
-              let nwPort = NWEndpoint.Port(rawValue: port) else {
-            completion(.failure(DialerError.transport(
-                "直连出口不可用（物理网卡未就绪）\(host):\(port)")))
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            completion(.failure(DialerError.transport("端口非法 \(host):\(port)")))
             return
         }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
-        params.requiredInterface = interface
-        let target = endpointHost(host, interface: interface.name)
+        let target: String
+        if isLoopbackTarget(host) {
+            // 回环目标走 lo0：不能/不需要绑物理网卡，原因见 isLoopbackTarget。
+            target = host
+        } else {
+            guard let interface = PhysicalPath.shared.interface else {
+                completion(.failure(DialerError.transport(
+                    "直连出口不可用（物理网卡未就绪）\(host):\(port)")))
+                return
+            }
+            params.requiredInterface = interface
+            target = endpointHost(host, interface: interface.name)
+        }
         let conn = NWConnection(host: NWEndpoint.Host(target), port: nwPort, using: params)
 
         let settled = OnceFlag()
@@ -264,10 +302,14 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
         let family: Int32 = v6 ? AF_INET6 : AF_INET
         let fd = socket(family, SOCK_DGRAM, 0)
         guard fd >= 0 else { return nil }
-        guard PhysicalPath.bind(fd, family: family) else {
-            Diag.log("direct", "UDP 出口绑定物理网卡失败 errno=\(errno)")
-            Darwin.close(fd)
-            return nil
+        // 回环目标走 lo0：绑物理网卡会让 sendto 回环地址失败，原因见
+        // DirectEgress.isLoopbackTarget。非回环目标保持「绑定失败即拒绝」。
+        if !DirectEgress.isLoopbackTarget(host) {
+            guard PhysicalPath.bind(fd, family: family) else {
+                Diag.log("direct", "UDP 出口绑定物理网卡失败 errno=\(errno)")
+                Darwin.close(fd)
+                return nil
+            }
         }
         let rc: Int32
         if v6 {

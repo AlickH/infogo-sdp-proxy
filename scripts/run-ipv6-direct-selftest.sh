@@ -13,6 +13,10 @@ echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
   -import-objc-header Tools/hev_test_bridge.h -Xcc -Ine \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
+  macapp/Core/TakeoverMode.swift \
+  ne/Merged/Net/RequestLog.swift \
+  ne/Merged/Rule/ProtocolSniffer.swift \
+  ne/Merged/Rule/RuleHitStore.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
   ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/PacketDispatcher.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift ne/Merged/Net/DnsMessage.swift \

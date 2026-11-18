@@ -13,14 +13,26 @@ import Network
 
 struct MatchContext {
     let destination: UInt32
+    var destination6: [UInt8]? = nil
     let port: UInt16?
     let domain: String?
+    var ipProtocol: UInt8? = nil
+    var sniffedProtocol: String? = nil
+    var realIP: UInt32? = nil
+}
+
+struct RoutingRule {
+    let source: String
 }
 
 final class RuleEngine {
     var finalOutbound: Outbound?
+    var finalRuleSource: String? { nil }
+    var needsResolvedIP: Bool { false }
     func signature() -> String { "" }
+    func matchedRule(for ctx: MatchContext) -> RoutingRule? { nil }
     func outbound(for ctx: MatchContext) -> Outbound? { nil }
+    func outbound(for rule: RoutingRule) -> Outbound { .direct }
 }
 
 protocol ProxyDialer: AnyObject {
@@ -30,6 +42,9 @@ protocol ProxyDialer: AnyObject {
     init(name: String, config: [String: String], maps: [String: [String: String]])
     func connect(host: String, port: UInt16, queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport?
 }
@@ -37,6 +52,11 @@ protocol ProxyDialer: AnyObject {
 extension ProxyDialer {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool { true }
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        connect(host: host, port: port, queue: queue, completion: completion)
+    }
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
@@ -47,9 +67,34 @@ final class DialerRegistry: @unchecked Sendable {
     @discardableResult
     func register(policy: String, type: String, config: [String: String],
                   maps: [String: [String: String]] = [:]) -> Bool { false }
+    func unregister(policy: String) {}
+    func type(of policy: String) -> String { "" }
     func dialer(for policy: String?) -> ProxyDialer? { nil }
     func policies() -> [String] { [] }
     func removeAll() {}
     func probe(policy: String, host: String, port: UInt16,
                completion: @escaping (Double?) -> Void) -> Bool { false }
+}
+
+/// SDP 专用拨号器的类型替身：StreamProxyEngine 只做 `is SDPDialer` 判定，
+/// 本自检不走任何代理出口。
+final class SDPDialer: ProxyDialer {
+    static var types: [String] { [] }
+    init(name: String, config: [String: String], maps: [String: [String: String]]) {}
+    init() { fatalError("自检替身不会被实例化") }
+    func connect(host: String, port: UInt16, queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        completion(.failure(DialerError.transport("自检替身")))
+    }
+}
+
+/// GEOIP 数据源替身：自检只驱动 DIRECT 出口，不需要国家判定。
+final class GeoIPStore: @unchecked Sendable {
+    static let shared = GeoIPStore()
+    func country(of ip: UInt32) -> String? { nil }
+}
+
+/// App Group 存储替身：本自检里只有 DnsProxy 需要 dataDirectory（不落盘）。
+enum SharedStore {
+    static var dataDirectory: URL? { nil }
 }
