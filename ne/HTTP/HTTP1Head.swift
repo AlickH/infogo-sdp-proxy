@@ -37,10 +37,13 @@ enum HTTP1HeadParser {
     /// - Parameter input: 从连接开头（或上一个请求结束处）开始的字节。
     static func parseRequest(_ input: Data) -> Result {
         let data = input.startIndex == 0 ? input : Data(input)
-        guard data.count <= maxHeadBytes else {
-            return .malformed("请求头超过 \(maxHeadBytes) 字节")
+        // 上限只在「还没找到头结束」时才有意义：缓冲区里可能已经同时装了
+        // 头和一段 body，按总长度拒绝会把合法的 POST 误判成畸形请求。
+        guard let headEnd = findHeadEnd(data) else {
+            return data.count > maxHeadBytes
+                ? .malformed("请求头超过 \(maxHeadBytes) 字节")
+                : .needMore
         }
-        guard let headEnd = findHeadEnd(data) else { return .needMore }
         // headEnd 指向 \r\n\r\n 之后
         let headBytes = data[data.startIndex..<(data.startIndex + headEnd - 4)]
         guard let text = String(data: Data(headBytes), encoding: .utf8) else {

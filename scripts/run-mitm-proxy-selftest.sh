@@ -1,0 +1,40 @@
+#!/bin/bash
+# MITM 端到端自检：TLS 解密 → HTTP/1.1 解析 → HTTP 规则 → 上游拨号 → 回程。
+#
+# 不启动 VPN、不经过 project.yml。客户端与源站都是 Python，代理是真实实现。
+#
+# 用法：./scripts/run-mitm-proxy-selftest.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+D="build/mitm-proxy"
+mkdir -p "$D"
+
+FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
+FWDIR="$(dirname "$FW")"
+if [ ! -f "$FW/SDPTransport" ]; then
+    echo "缺少 BoringSSL：$FW" >&2
+    exit 1
+fi
+
+echo "==> 编译 BoringSSL 服务端桥"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
+    -c ne/MITM/MITMTLSServer.mm -o "$D/MITMTLSServer.o"
+
+echo "==> 编译并链接自检"
+xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
+    -import-objc-header ne/MITM/MITMTLSServer.h \
+    -I"$FW/Headers" -F"$FWDIR" \
+    ne/MITM/MITMTLSStream.swift \
+    ne/MITM/MITMHostList.swift \
+    ne/Merged/Rule/WildcardMatch.swift \
+    ne/Merged/Rule/HTTPRuleEngine.swift \
+    ne/HTTP/HTTP1Head.swift \
+    ne/HTTP/HTTP1Engine.swift \
+    Tools/MITMProxySelfTest.swift \
+    "$D/MITMTLSServer.o" \
+    -framework SDPTransport -framework Foundation -framework Network -lc++ \
+    -Xlinker -rpath -Xlinker "$FWDIR" \
+    -o "$D/MITMProxySelfTest"
+
+"$D/MITMProxySelfTest"

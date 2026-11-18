@@ -350,14 +350,21 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/HTTP/HTTP1Head.swift` | 请求行 + 头解析、大小写不敏感查找、`fullURL` 还原、序列化 | 同上 |
 | `ne/Merged/Rule/WildcardMatch.swift` | 一份通配符实现，替换三处各自为政的版本 | 同上 |
 | `ne/Merged/Rule/HTTPRuleEngine.swift` | `USER-AGENT` / `URL-REGEX` 编译与匹配，正则含逗号、非法正则报错 | 同上 |
-| `ne/MITM/MITMTLSServer.h/.mm` | CA 生成、per-SNI 叶子证书签发、TLS 1.2+ 握手、ALPN 只给 h1.1、明文读写 | `Tools/MITMTLSSelfTest.swift`，Python/OpenSSL 作独立校验方 |
+| `ne/MITM/MITMTLSServer.h/.mm` | CA 生成、per-SNI 叶子证书签发、TLS 1.2+ 握手、ALPN 只给 h1.1、非阻塞读写 | `Tools/MITMTLSSelfTest.swift`，Python/OpenSSL 作独立校验方 |
+| `ne/MITM/MITMTLSStream.swift` | TLS 连接 → `HTTP1Engine.Stream` 适配（非阻塞 + poll + 锁外等待） | `Tools/MITMProxySelfTest.swift` |
+| `ne/HTTP/HTTP1Engine.swift` | 单事务 HTTP/1.1 转发：读头 → 规则 → 拨上游 → 双向搬运 | 同上（端到端 8 项） |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh       # 47 项纯逻辑断言
-./scripts/run-mitm-tls-selftest.sh   # 6 项，真实 TLS 握手 + 证书链校验
+./scripts/run-mitm-selftest.sh         # 47 项纯逻辑断言
+./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
+./scripts/run-mitm-proxy-selftest.sh   # 8 项，HTTPS→MITM→源站 端到端 + 规则拒绝
 ```
+
+端到端自检的链路：`Python 客户端 —HTTPS(本项目 CA)— MITM 代理 —HTTP— Python 源站`。
+客户端用 Python 的 OpenSSL 独立验证证书链；代理侧是真实实现；`URL-REGEX`
+命中 REJECT 时验证「回 403 且没有建立上游连接」。
 
 两个脚本都用 swiftc/clang++ 直接编译，不启动 VPN、不经过 `project.yml`。
 这些文件**还没有加进 NE target**，等接入阶段再登记工程。

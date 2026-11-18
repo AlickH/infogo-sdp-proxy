@@ -104,6 +104,12 @@ FOUNDATION_EXPORT BOOL MITMTLSWrite(void *connection,
                                     NSTimeInterval timeout,
                                     NSError **error);
 
+/// 半关闭写侧：发 close_notify 并 shutdown(fd, SHUT_WR)。读侧仍然可用。
+///
+/// 不能只 `shutdown` 而不发 close_notify：客户端会把它当成截断（truncated），
+/// 部分实现直接报错而不是正常 EOF。
+FOUNDATION_EXPORT void MITMTLSShutdownWrite(void *connection);
+
 /// 关闭并释放连接（含 fd 之外的 SSL 状态，不关闭 fd 本身）。
 FOUNDATION_EXPORT void MITMTLSCloseConnection(void *connection);
 

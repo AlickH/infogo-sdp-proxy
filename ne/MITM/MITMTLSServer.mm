@@ -814,6 +814,13 @@ BOOL MITMTLSWrite(void *conn, NSData *data,
     return YES;
 }
 
+void MITMTLSShutdownWrite(void *raw) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr || conn->ssl == nullptr) { return; }
+    SSL_shutdown(conn->ssl);              // 非阻塞下可能返回 0/WANT_*，尽力而为
+    if (conn->fd >= 0) { shutdown(conn->fd, SHUT_WR); }
+}
+
 void MITMTLSCloseConnection(void *raw) {
     if (raw == nullptr) { return; }
     delete static_cast<MITMConnection *>(raw);
