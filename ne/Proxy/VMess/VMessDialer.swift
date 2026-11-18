@@ -33,10 +33,23 @@ import Network
 ///   - ws early data：把头 N 字节以 base64url 放进握手请求，剩余字节升级后发送。
 /// 未实现的子变体（如 HTTP 传输的自定义 headers 数组）会明确报错/记录，不静默降级。
 ///
+/// UDP（见 `VMessUDPTransport.swift`）：
+///   - 默认走 CommandUDP（cmd=0x02）：请求头里带目标，每条数据报一条 chunk 记录，
+///     与 mihomo 不开 `xudp` 时的行为一致；
+///   - `xudp: true`（或 `packet-encoding: xudp`）走 CommandMux（cmd=0x03）上的
+///     mux.cool XUDP 关联；
+///   - `packet-addr` / `packet-encoding: packetaddr` 没有实现，`supports()` 明确拒绝。
+///
 /// 未实现：`aes-128-cfb` 旧数据加密（legacy chunk + FNV 校验）、
 /// chunk masking / global padding / authenticated length 这些可选混淆项。
 final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vmess"] }
+
+    /// VMess 请求头里的 command 字节（与 sing-vmess `protocol.go` 一致）。
+    static let commandTCP: UInt8 = 0x01
+    static let commandUDP: UInt8 = 0x02
+    /// mux.cool：UDP 目标在第一条 New 帧里，请求头不带地址。
+    static let commandMux: UInt8 = 0x03
 
     /// 当前 VMess 实现没有接的 TLS/transport 修饰器。
     /// 这些字段一旦存在，节点就不是普通 VMess；忽略它们会静默走错握手，
@@ -57,11 +70,38 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         return nil
     }
 
+    /// 当前没实现的 UDP 变体。
+    ///
+    /// `packet-addr` / `packet-encoding: packetaddr` 是 sing-vmess 的 packetaddr
+    /// wrapper（所有数据报统一发到 magic 地址，包头再带目标）；没有实现，必须
+    /// 明确拒绝，不能把节点当成普通 CommandUDP 用。未知的 packet-encoding 值
+    /// mihomo 自己也是忽略，这里保持一致（只有已知的 packetaddr 形态拒绝）。
+    static func unsupportedUDPVariant(config: [String: String]) -> String? {
+        // mihomo 里 XUDP 优先：同时写了 xudp 与 packetaddr 时按 xudp 走
+        //（`if option.XUDP { option.PacketAddr = false }`），所以这种组合能接受。
+        if xudpEnabled(config: config) { return nil }
+        if config.bool("packet-addr") { return "packet-addr" }
+        let encoding = (config["packet-encoding"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if encoding == "packetaddr" || encoding == "packet" {
+            return "packet-encoding=\(encoding)"
+        }
+        return nil
+    }
+
+    /// UDP 走 xudp（CommandMux + mux.cool）还是默认的 CommandUDP。
+    static func xudpEnabled(config: [String: String]) -> Bool {
+        if config.bool("xudp") { return true }
+        return (config["packet-encoding"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased() == "xudp"
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         guard Self.unsupportedModifier(config: config, maps: maps) == nil else {
             return false
         }
+        guard Self.unsupportedUDPVariant(config: config) == nil else { return false }
         let network = (config["network"] ?? "tcp").lowercased()
         let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
         guard allowed.contains(network) else { return false }
@@ -141,6 +181,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let alterId: Int
     private let config: [String: String]
     private let maps: [String: [String: String]]
+    private let xudp: Bool
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -153,8 +194,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.uuid = config["uuid"] ?? ""
         self.security = Self.security(named: config["cipher"] ?? "auto") ?? .aes128gcm
         self.alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
+        self.xudp = Self.xudpEnabled(config: config)
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
+        } else if let variant = Self.unsupportedUDPVariant(config: config) {
+            self.configError = "vmess 暂不支持 UDP 形态 \(variant)"
         } else {
             self.configError = nil
         }
@@ -205,7 +249,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static func requestHeader(requestNonce: Data, requestKey: Data,
                               responseHeader: UInt8, option: UInt8,
                               security: VMessSecurity, paddingLength: Int,
-                              address: [UInt8]) -> Data {
+                              command: UInt8 = VMessDialer.commandTCP,
+                              address: [UInt8]?) -> Data {
         var header = Data()
         header.append(0x01)                        // version
         header.append(requestNonce)                // 16
@@ -214,8 +259,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         header.append(option)                      // 1
         header.append(UInt8(paddingLength << 4) | security.rawValue)
         header.append(0x00)                        // reserved
-        header.append(0x01)                        // command TCP
-        header.append(contentsOf: address)         // port + atyp + addr
+        header.append(command)
+        // CommandMux 的目标地址在第一条 mux New 帧里；其余命令写在请求头。
+        if let address {
+            header.append(contentsOf: address)     // port + atyp + addr
+        }
         header.append(SSRandom.bytes(paddingLength))
         let checksum = VMessCrypto.fnv1a32(header)
         appendUInt32BE(&header, checksum)
@@ -241,79 +289,115 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        if let configError {
-            completion(.failure(DialerError.badConfig(configError)))
-            return
-        }
-        guard !server.isEmpty, port > 0 else {
-            completion(.failure(DialerError.badConfig("vmess 需要 server 与 port")))
-            return
-        }
-        guard let uuidBytes = VLESSUUID.bytes(uuid) else {
-            completion(.failure(DialerError.badConfig("vmess 需要合法 UUID")))
-            return
-        }
         guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
+        }
+        openTunnel(command: Self.commandTCP, address: address, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let tunnel):
+                let stream = VMessStream(
+                    inner: tunnel.stream, requestKey: tunnel.requestKey,
+                    requestNonce: tunnel.requestNonce, security: tunnel.security,
+                    legacyHeader: tunnel.legacyHeader,
+                    responseHeader: tunnel.responseHeader)
+                stream.start()
+                completion(.success(stream))
+            }
+        }
+    }
+
+    /// 建链的一次性结果：传输层已包装好、VMess 请求头也已写出。
+    /// 响应头和数据层由调用方按 command 自己驱动（TCP/ws 字节流或 UDP 数据报）。
+    struct Tunnel {
+        let stream: ProxyStream
+        let requestKey: Data
+        let requestNonce: Data
+        let responseHeader: UInt8
+        let security: VMessSecurity
+        let legacyHeader: Bool
+    }
+
+    /// 生成请求头 + 握手字节（AEAD 头或 alterId>0 的旧认证头）。
+    private func buildHandshake(command: UInt8, address: [UInt8]?)
+        -> Result<(handshake: Data, requestKey: Data, requestNonce: Data,
+                   responseHeader: UInt8), Error> {
+        guard !server.isEmpty, port > 0 else {
+            return .failure(DialerError.badConfig("vmess 需要 server 与 port"))
+        }
+        guard let uuidBytes = VLESSUUID.bytes(uuid) else {
+            return .failure(DialerError.badConfig("vmess 需要合法 UUID"))
         }
 
         let cmdKey = VMessCrypto.commandKey(uuid: uuidBytes)
         let requestKey = SSRandom.bytes(16)
         let requestNonce = SSRandom.bytes(16)
         let responseHeader = SSRandom.bytes(1)[0]
-        let option: UInt8 = security == .none ? 0 : 0x01   // ChunkStream
+        // CommandUDP 必须声明 ChunkStream：sing-vmess 服务端对
+        // `command == CommandUDP && option == 0` 直接拒绝（bad packet connection）。
+        // security=none 的 TCP/mux 用 option=0（原始字节），与现有 TCP 实现一致。
+        let option: UInt8 = security == .none && command != Self.commandUDP ? 0 : 0x01
         let paddingLength = Int.random(in: 0...15)
 
         let header = Self.requestHeader(
             requestNonce: requestNonce, requestKey: requestKey,
             responseHeader: responseHeader, option: option,
-            security: security, paddingLength: paddingLength, address: address)
+            security: security, paddingLength: paddingLength,
+            command: command, address: address)
 
-        let handshake: Data
         if alterId > 0 {
             guard let legacy = Self.legacyHandshake(
                 cmdKey: cmdKey, uuid: uuidBytes, header: header,
                 timestamp: UInt64(Date().timeIntervalSince1970)) else {
-                completion(.failure(DialerError.transport("vmess 旧请求头初始化失败")))
-                return
+                return .failure(DialerError.transport("vmess 旧请求头初始化失败"))
             }
-            handshake = legacy
-        } else {
-            guard let authID = VMessCrypto.authID(key: cmdKey) else {
-                completion(.failure(DialerError.transport("vmess authID 生成失败")))
-                return
-            }
-            let connectionNonce = SSRandom.bytes(8)
-            let lengthKey = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerLengthKeySalt,
-                                                 path: [authID, connectionNonce]).prefix(16))
-            let lengthNonce = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerLengthNonceSalt,
-                                                   path: [authID, connectionNonce]).prefix(12))
-            let headerKey = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerKeySalt,
-                                                 path: [authID, connectionNonce]).prefix(16))
-            let headerNonce = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerNonceSalt,
-                                                   path: [authID, connectionNonce]).prefix(12))
+            return .success((legacy, requestKey, requestNonce, responseHeader))
+        }
 
+        guard let authID = VMessCrypto.authID(key: cmdKey) else {
+            return .failure(DialerError.transport("vmess authID 生成失败"))
+        }
+        let connectionNonce = SSRandom.bytes(8)
+        let lengthKey = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerLengthKeySalt,
+                                             path: [authID, connectionNonce]).prefix(16))
+        let lengthNonce = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerLengthNonceSalt,
+                                               path: [authID, connectionNonce]).prefix(12))
+        let headerKey = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerKeySalt,
+                                             path: [authID, connectionNonce]).prefix(16))
+        let headerNonce = Data(VMessCrypto.kdf(key: cmdKey, salt: VMessCrypto.headerNonceSalt,
+                                               path: [authID, connectionNonce]).prefix(12))
+        do {
             var lengthPlain = Data()
             appendUInt16BE(&lengthPlain, UInt16(header.count))
-            let encryptedLength: Data
-            let encryptedHeader: Data
-            do {
-                encryptedLength = try VMessCrypto.sealHeader(key: lengthKey, nonce: lengthNonce,
-                                                             plaintext: lengthPlain, aad: authID)
-                encryptedHeader = try VMessCrypto.sealHeader(key: headerKey, nonce: headerNonce,
-                                                             plaintext: header, aad: authID)
-            } catch {
-                completion(.failure(DialerError.transport("vmess 头加密失败：\(error)")))
-                return
-            }
-
+            let encryptedLength = try VMessCrypto.sealHeader(
+                key: lengthKey, nonce: lengthNonce, plaintext: lengthPlain, aad: authID)
+            let encryptedHeader = try VMessCrypto.sealHeader(
+                key: headerKey, nonce: headerNonce, plaintext: header, aad: authID)
             var wire = Data()
             wire.append(authID)
             wire.append(encryptedLength)
             wire.append(connectionNonce)
             wire.append(encryptedHeader)
-            handshake = wire
+            return .success((wire, requestKey, requestNonce, responseHeader))
+        } catch {
+            return .failure(DialerError.transport("vmess 头加密失败：\(error)"))
+        }
+    }
+
+    /// 拨到 VMess 服务端、按 `network` 包装传输、写完请求头。
+    private func openTunnel(command: UInt8, address: [UInt8]?, queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void) {
+        if let configError {
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
+        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                    responseHeader: UInt8)
+        switch buildHandshake(command: command, address: address) {
+        case .success(let value): built = value
+        case .failure(let error): completion(.failure(error)); return
         }
 
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
@@ -329,25 +413,87 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 completion(.failure(e))
             case .success(let conn):
                 let base = NWConnectionStream(conn)
-                self.wrapTransport(base: base, tls: tlsOptions, handshake: handshake,
+                self.wrapTransport(base: base, tls: tlsOptions, handshake: built.handshake,
                                    queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let e):
                         completion(.failure(e))
                     case .success(let (inner, remainingHandshake)):
-                        let stream = VMessStream(inner: inner, requestKey: requestKey,
-                                                 requestNonce: requestNonce,
-                                                 security: self.security,
-                                                 legacyHeader: self.alterId > 0,
-                                                 responseHeader: responseHeader)
-                        stream.start(handshake: remainingHandshake) { err in
-                            if let err { completion(.failure(err)) }
-                            else { completion(.success(stream)) }
+                        self.sendHandshake(inner: inner, remaining: remainingHandshake) { error in
+                            if let error { completion(.failure(error)); return }
+                            completion(.success(Tunnel(
+                                stream: inner, requestKey: built.requestKey,
+                                requestNonce: built.requestNonce,
+                                responseHeader: built.responseHeader,
+                                security: self.security,
+                                legacyHeader: self.alterId > 0)))
                         }
                     }
                 }
             }
         }
+    }
+
+    /// 发送还没进 HTTP 请求的 VMess 握手字节。
+    private func sendHandshake(inner: ProxyStream, remaining: Data,
+                               completion: @escaping @Sendable (Error?) -> Void) {
+        // early data / http 伪装已经把整个握手放进 HTTP 请求，这里可能为空；
+        // 不能再发一次，否则服务端会把重复的 VMess 头当数据。
+        guard !remaining.isEmpty else { completion(nil); return }
+        inner.send(remaining) { error in
+            if let error {
+                completion(DialerError.transport("vmess 请求头发送失败：\(error)"))
+            } else {
+                completion(nil)
+            }
+        }
+    }
+
+    // MARK: - UDP
+
+    /// UDP 出口：一个 flow（固定目标）一条 VMess 连接。
+    ///
+    /// mihomo 的 vmess outbound 默认（没开 `xudp` / `packet-addr`）用 sing-vmess
+    /// 的 `DialPacketConn`，也就是 CommandUDP；只有 `xudp: true` 才走 CommandMux
+    /// 上的 XUDP 关联。这里按同样语义选择，不因为节点的 xudp 字段被忽略而一律
+    /// 拿 TCP 兜底（VMess 的 UDP 和 TCP 命令是两条不同的握手路径）。
+    ///
+    /// `udp` 开关本身不在这里判断：仓库其他原生实现（trojan/vless）同样不看
+    /// 这个字段，是否给节点下发 UDP 流量由引擎/规则决定。
+    func udpTransport(host: String, port targetPort: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil, !server.isEmpty, port > 0 else { return nil }
+        guard VLESSUUID.bytes(uuid) != nil else { return nil }
+        guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
+            return nil
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = VMessUDPTransportBox()
+        let udpQueue = DispatchQueue(label: "vmess.udp")
+        if xudp {
+            openTunnel(command: Self.commandMux, address: nil, queue: udpQueue) { result in
+                if case .success(let tunnel) = result {
+                    box.transport = VMessXUDPTransport.open(
+                        tunnel: tunnel, host: host, port: targetPort, queue: udpQueue)
+                }
+                semaphore.signal()
+            }
+        } else {
+            openTunnel(command: Self.commandUDP, address: address, queue: udpQueue) { result in
+                if case .success(let tunnel) = result {
+                    box.transport = VMessCommandUDPTransport(
+                        tunnel: tunnel, targetHost: host, targetPort: targetPort)
+                }
+                semaphore.signal()
+            }
+        }
+        guard semaphore.wait(timeout: .now() + 8) == .success else { return nil }
+        return box.transport
+    }
+
+    private final class VMessUDPTransportBox: @unchecked Sendable {
+        var transport: UDPFlowTransport?
     }
 
     /// 把底层字节流包装成当前 `network` 需要的传输。
@@ -398,6 +544,146 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             switch wrapped {
             case .success(let stream): completion(.success((stream, handshake)))
             case .failure(let error): completion(.failure(error))
+            }
+        }
+    }
+}
+
+/// VMess 响应头。AEAD 是两段 AEAD 记录（长度 + 头），alterId>0 的旧认证是
+/// 4 字节 AES-128-CFB 明文头（第 1 字节必须回显请求头里的 responseHeader，
+/// 第 4 字节是可选地址长度，目前服务端总是 0）。TCP 与 UDP 命令的响应头
+/// 格式相同，所以两种读法共用这一份实现。
+enum VMessResponseHeader {
+    enum Outcome {
+        /// 响应头读完，后面是数据记录。
+        case ok
+        /// 对端在响应头之前就干净关闭了。
+        case eof
+    }
+
+    static func read(stream: ProxyStream, requestKey: Data, requestNonce: Data,
+                     legacyHeader: Bool, responseHeader: UInt8,
+                     completion: @escaping @Sendable (Result<Outcome, Error>) -> Void) {
+        if legacyHeader {
+            readLegacy(stream: stream, requestKey: requestKey,
+                       requestNonce: requestNonce, responseHeader: responseHeader,
+                       completion: completion)
+        } else {
+            readAEAD(stream: stream, requestKey: requestKey,
+                     requestNonce: requestNonce, completion: completion)
+        }
+    }
+
+    private static func readAEAD(
+        stream: ProxyStream, requestKey: Data, requestNonce: Data,
+        completion: @escaping @Sendable (Result<Outcome, Error>) -> Void
+    ) {
+        // 响应方向密钥：AEAD 版是 SHA256 前 16 字节。
+        let responseKey = Data(SHA256.hash(data: requestKey)).prefix(16)
+        let responseNonce = Data(SHA256.hash(data: requestNonce)).prefix(16)
+        StreamRead.exactly(stream: stream, 2 + 16) { first in
+            switch first {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(.none):
+                completion(.success(.eof))
+            case .success(.some(let lengthRecord)):
+                do {
+                    let lengthKey = Data(VMessCrypto.kdf(
+                        key: responseKey,
+                        salt: VMessCrypto.responseLengthKeySalt).prefix(16))
+                    let lengthNonce = Data(VMessCrypto.kdf(
+                        key: responseNonce,
+                        salt: VMessCrypto.responseLengthNonceSalt).prefix(12))
+                    let plain = try VMessCrypto.openHeader(
+                        key: lengthKey, nonce: lengthNonce,
+                        sealed: lengthRecord, aad: Data())
+                    guard plain.count == 2 else {
+                        throw DialerError.transport("vmess 响应头长度字段错误")
+                    }
+                    let headerLength = Int(plain[plain.startIndex]) << 8
+                        | Int(plain[plain.startIndex + 1])
+                    guard headerLength > 0, headerLength <= 4096 else {
+                        throw DialerError.transport(
+                            "vmess 响应头长度非法：\(headerLength)")
+                    }
+                    StreamRead.exactly(stream: stream, headerLength + 16) { second in
+                        switch second {
+                        case .failure(let error):
+                            completion(.failure(error))
+                        case .success(.none):
+                            completion(.failure(
+                                DialerError.transport("vmess 响应头不完整")))
+                        case .success(.some(let headerRecord)):
+                            do {
+                                let headerKey = Data(VMessCrypto.kdf(
+                                    key: responseKey,
+                                    salt: VMessCrypto.responseKeySalt).prefix(16))
+                                let headerNonce = Data(VMessCrypto.kdf(
+                                    key: responseNonce,
+                                    salt: VMessCrypto.responseNonceSalt).prefix(12))
+                                _ = try VMessCrypto.openHeader(
+                                    key: headerKey, nonce: headerNonce,
+                                    sealed: headerRecord, aad: Data())
+                                // 响应头内容（option/cmd/错误信息）目前不需要，
+                                // 解密成功即可；后续数据用响应密钥解。
+                                completion(.success(.ok))
+                            } catch {
+                                completion(.failure(error))
+                            }
+                        }
+                    }
+                } catch {
+                    completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    private static func readLegacy(
+        stream: ProxyStream, requestKey: Data, requestNonce: Data,
+        responseHeader: UInt8,
+        completion: @escaping @Sendable (Result<Outcome, Error>) -> Void
+    ) {
+        // 旧认证的响应密钥是 MD5（AEAD 版是 SHA256 前 16 字节）。
+        let responseKey = Data(Insecure.MD5.hash(data: requestKey))
+        let responseNonce = Data(Insecure.MD5.hash(data: requestNonce))
+        guard let cfb = SSRCFB(key: responseKey, iv: responseNonce, encrypt: false) else {
+            completion(.failure(DialerError.transport("vmess 旧响应头初始化失败")))
+            return
+        }
+        StreamRead.exactly(stream: stream, 4) { first in
+            switch first {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(.none):
+                completion(.success(.eof))
+            case .success(.some(let header)):
+                let plain = cfb.process(header)
+                guard plain.count == 4,
+                      plain[plain.startIndex] == responseHeader else {
+                    completion(.failure(
+                        DialerError.transport("vmess 旧响应头校验失败")))
+                    return
+                }
+                let extra = Int(plain[plain.startIndex + 3])
+                guard extra > 0 else {
+                    completion(.success(.ok))
+                    return
+                }
+                // 旧协议里可能跟一段地址；它和响应头共用同一条 CFB 流。
+                StreamRead.exactly(stream: stream, extra) { more in
+                    switch more {
+                    case .failure(let error):
+                        completion(.failure(error))
+                    case .success(.none):
+                        completion(.failure(
+                            DialerError.transport("vmess 旧响应头地址不完整")))
+                    case .success(.some(let bytes)):
+                        _ = cfb.process(bytes)
+                        completion(.success(.ok))
+                    }
+                }
             }
         }
     }
@@ -457,25 +743,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 建链
 
-    func start(handshake: Data, completion: @escaping @Sendable (Error?) -> Void) {
+    /// 请求头已经由拨号器写完；这里只启动读循环，响应头在第一次 receive 时读。
+    func start() {
         guard !started else { return }
         started = true
-        // early data / http 伪装已经把整个握手放进 HTTP 请求，这里可能为空；
-        // 不能再发一次，否则服务端会把重复的 VMess 头当数据。
-        if handshake.isEmpty {
-            completion(nil)
-            pump()
-            return
-        }
-        inner.send(handshake) { [weak self] err in
-            guard let self else { return }
-            if let err {
-                completion(DialerError.transport("vmess 请求头发送失败：\(err)"))
-                return
-            }
-            completion(nil)
-            self.pump()
-        }
+        pump()
     }
 
     // MARK: - ProxyStream
@@ -553,128 +825,23 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    /// 响应头。
-    ///
-    /// AEAD：加密的 (2 字节长度 + 16) + 加密的头（长度 + 16）。
-    /// 旧认证：4 字节明文头（AES-128-CFB）——首字节必须回显请求头里的
-    /// responseHeader，第 4 字节是可选地址长度（目前总是 0）。
+    /// 响应头由共用的 `VMessResponseHeader` 读，TCP/UDP 两种命令的格式相同。
     private func readResponseHeader() {
-        if legacyHeader {
-            readLegacyResponseHeader()
-            return
-        }
-        StreamRead.exactly(stream: inner, 2 + 16) { [weak self] result in
+        VMessResponseHeader.read(stream: inner, requestKey: requestKey,
+                                 requestNonce: requestNonce,
+                                 legacyHeader: legacyHeader,
+                                 responseHeader: responseHeader) { [weak self] result in
             guard let self else { return }
+            self.reading = false
             switch result {
-            case .failure(let e):
-                self.reading = false
-                self.fail(e)
-            case .success(.none):
-                self.reading = false
+            case .failure(let error):
+                self.fail(error)
+            case .success(.eof):
                 self.eof = true
                 self.deliver()
-            case .success(.some(let lengthRecord)):
-                do {
-                    let lengthKey = Data(VMessCrypto.kdf(
-                        key: self.responseKey,
-                        salt: VMessCrypto.responseLengthKeySalt).prefix(16))
-                    let lengthNonce = Data(VMessCrypto.kdf(
-                        key: self.responseNonce,
-                        salt: VMessCrypto.responseLengthNonceSalt).prefix(12))
-                    let plain = try VMessCrypto.openHeader(key: lengthKey, nonce: lengthNonce,
-                                                           sealed: lengthRecord, aad: Data())
-                    guard plain.count == 2 else {
-                        throw DialerError.transport("vmess 响应头长度字段错误")
-                    }
-                    let headerLength = Int(plain[plain.startIndex]) << 8
-                        | Int(plain[plain.startIndex + 1])
-                    guard headerLength > 0, headerLength <= 4096 else {
-                        throw DialerError.transport("vmess 响应头长度非法：\(headerLength)")
-                    }
-                    StreamRead.exactly(stream: self.inner, headerLength + 16) { second in
-                        switch second {
-                        case .failure(let e):
-                            self.reading = false
-                            self.fail(e)
-                        case .success(.none):
-                            self.reading = false
-                            self.fail(DialerError.transport("vmess 响应头不完整"))
-                        case .success(.some(let headerRecord)):
-                            do {
-                                let headerKey = Data(VMessCrypto.kdf(
-                                    key: self.responseKey,
-                                    salt: VMessCrypto.responseKeySalt).prefix(16))
-                                let headerNonce = Data(VMessCrypto.kdf(
-                                    key: self.responseNonce,
-                                    salt: VMessCrypto.responseNonceSalt).prefix(12))
-                                _ = try VMessCrypto.openHeader(key: headerKey, nonce: headerNonce,
-                                                               sealed: headerRecord, aad: Data())
-                                // 响应头内容（option/cmd/错误信息）目前不需要，
-                                // 解密成功即可；后续数据用响应密钥解。
-                                self.reading = false
-                                self.responseHeaderRead = true
-                                self.pump()
-                            } catch {
-                                self.reading = false
-                                self.fail(error)
-                            }
-                        }
-                    }
-                } catch {
-                    self.reading = false
-                    self.fail(error)
-                }
-            }
-        }
-    }
-
-    private func readLegacyResponseHeader() {
-        guard let cfb = SSRCFB(key: responseKey, iv: responseNonce, encrypt: false) else {
-            reading = false
-            fail(DialerError.transport("vmess 旧响应头初始化失败"))
-            return
-        }
-        StreamRead.exactly(stream: inner, 4) { [weak self] result in
-            guard let self else { return }
-            switch result {
-            case .failure(let e):
-                self.reading = false
-                self.fail(e)
-            case .success(.none):
-                self.reading = false
-                self.eof = true
-                self.deliver()
-            case .success(.some(let header)):
-                let plain = cfb.process(header)
-                guard plain.count == 4, plain[plain.startIndex] == self.responseHeader else {
-                    self.reading = false
-                    self.fail(DialerError.transport("vmess 旧响应头校验失败"))
-                    return
-                }
-                let extra = Int(plain[plain.startIndex + 3])
-                guard extra > 0 else {
-                    self.reading = false
-                    self.responseHeaderRead = true
-                    self.pump()
-                    return
-                }
-                // 旧协议里可能跟一段地址；它和响应头共用同一条 CFB 流。
-                StreamRead.exactly(stream: self.inner, extra) { [weak self] more in
-                    guard let self else { return }
-                    switch more {
-                    case .failure(let e):
-                        self.reading = false
-                        self.fail(e)
-                    case .success(.none):
-                        self.reading = false
-                        self.fail(DialerError.transport("vmess 旧响应头地址不完整"))
-                    case .success(.some(let bytes)):
-                        _ = cfb.process(bytes)
-                        self.reading = false
-                        self.responseHeaderRead = true
-                        self.pump()
-                    }
-                }
+            case .success(.ok):
+                self.responseHeaderRead = true
+                self.pump()
             }
         }
     }

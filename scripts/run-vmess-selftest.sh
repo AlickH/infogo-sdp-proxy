@@ -33,9 +33,11 @@ swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/Core/SOCKS5Address.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/SSRDialer.swift ne/Proxy/VMess/VMessCrypto.swift \
-    ne/Proxy/VMess/VMessDialer.swift ne/Proxy/Core/AESECB.swift \
+    ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/AESECB.swift \
     ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
     Tools/VMessSelfTest/main.swift \

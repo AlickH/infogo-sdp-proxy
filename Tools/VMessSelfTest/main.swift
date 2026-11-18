@@ -3,8 +3,14 @@
 // 用法：
 //   vmess-selftest <server> <port> <uuid> <alterId> <cipher> \
 //                  <targetHost> <targetPort> <totalBytes> [network] [ws-path|grpc-service]
+//   vmess-selftest --udp <server> <port> <uuid> <alterId> <cipher> \
+//                  <targetHost> <targetPort> <size> <plain|xudp> [network] [ws-path|grpc-service]
+//   vmess-selftest --vector
+//   vmess-selftest --variants    （supports() 接受/拒绝语义）
 //
-// 通过 VMess 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+// TCP：通过 VMess 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+// UDP：取 VMessDialer.udpTransport（CommandUDP 或 xudp），向本地 UDP echo
+//      连发两条 size 字节的数据报，逐字节比对回包并检查回包地址与端口。
 
 import Foundation
 
@@ -82,10 +88,200 @@ func runVectorCheck() -> Bool {
     return ok
 }
 
+/// supports() 语义：真正支持的配置接受，未实现的 UDP 形态明确拒绝
+///（不能因为节点写了 packet-addr/xudp/mux 就静默按别的方式握手）。
+func runVariantCheck() -> Bool {
+    let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811"
+    let base: [String: String] = [
+        "server": "127.0.0.1", "port": "1", "uuid": uuid,
+        "alterId": "0", "cipher": "auto",
+    ]
+    var ok = true
+    func check(_ name: String, _ config: [String: String],
+               maps: [String: [String: String]] = [:], want: Bool) {
+        let got = VMessDialer.supports(config: config, maps: maps)
+        if got == want {
+            print("  PASS  \(name) supports=\(got)")
+        } else {
+            print("  FAIL  \(name) supports=\(got)，期望 \(want)")
+            ok = false
+        }
+    }
+    check("基础配置（CommandUDP）", base, want: true)
+    var xudp = base; xudp["xudp"] = "true"
+    check("xudp=true（CommandMux）", xudp, want: true)
+    var encodingXUDP = base; encodingXUDP["packet-encoding"] = "xudp"
+    check("packet-encoding=xudp", encodingXUDP, want: true)
+    var unknown = base; unknown["packet-encoding"] = "something-else"
+    check("未知 packet-encoding（mihomo 也忽略）", unknown, want: true)
+    var packetAddr = base; packetAddr["packet-addr"] = "true"
+    check("packet-addr 明确拒绝", packetAddr, want: false)
+    var encodingPacketAddr = base; encodingPacketAddr["packet-encoding"] = "packetaddr"
+    check("packet-encoding=packetaddr 明确拒绝", encodingPacketAddr, want: false)
+    var encodingPacket = base; encodingPacket["packet-encoding"] = "packet"
+    check("packet-encoding=packet 明确拒绝", encodingPacket, want: false)
+    var mux = base; mux["mux"] = "true"
+    check("mux（sing-mux）继续拒绝", mux, want: false)
+    var xudpAndPacketAddr = base
+    xudpAndPacketAddr["xudp"] = "true"
+    xudpAndPacketAddr["packet-addr"] = "true"
+    check("xudp 与 packet-addr 同时出现（mihomo 按 xudp）",
+          xudpAndPacketAddr, want: true)
+    check("reality-opts 修饰器拒绝", base,
+          maps: ["reality-opts": ["public-key": "x"]], want: false)
+    return ok
+}
+
 let args = CommandLine.arguments
 if args.count >= 2 && args[1] == "--vector" {
     exit(runVectorCheck() ? 0 : 2)
 }
+if args.count >= 2 && args[1] == "--variants" {
+    exit(runVariantCheck() ? 0 : 2)
+}
+if args.count >= 2 && args[1] == "--udp" {
+    exit(runUDPProbe(Array(args.dropFirst(2))))
+}
+/// 从位置参数（args[0...]）组一份 VMess 配置：
+/// server port uuid alterId cipher [mode] [network] [transport]。
+func makeConfig(server: String, port: String, uuid: String, alterId: String,
+                cipher: String, xudpMode: Bool, network: String,
+                transport: String) -> [String: String] {
+    var c: [String: String] = [
+        "server": server, "port": port, "uuid": uuid,
+        "alterId": alterId, "cipher": cipher,
+    ]
+    if xudpMode { c["xudp"] = "true" }
+    if !network.isEmpty { c["network"] = network }
+    if !transport.isEmpty {
+        if network == "grpc" {
+            c["grpc-service-name"] = transport
+        } else if network == "ws" {
+            c["ws-path"] = transport
+        }
+    }
+    return c
+}
+
+/// UDP 探针：取 udpTransport，向 target 连发两条数据报并逐字节校验回包。
+func runUDPProbe(_ args: [String]) -> Int32 {
+    guard args.count >= 9 else {
+        print("FAIL usage: --udp <server> <port> <uuid> <alterId> <cipher> "
+            + "<targetHost> <targetPort> <size> <plain|xudp> [network] [transport]")
+        return 1
+    }
+    let server = args[0], portText = args[1], uuid = args[2]
+    let alterId = args[3], cipher = args[4]
+    let targetHost = args[5]
+    guard let targetPort = UInt16(args[6]), let size = Int(args[7]), size > 0 else {
+        print("FAIL 参数：targetPort 或 size 非法")
+        return 1
+    }
+    let mode = args[8].lowercased()
+    guard mode == "plain" || mode == "xudp" else {
+        print("FAIL 参数：mode 必须是 plain 或 xudp")
+        return 1
+    }
+    let network = args.count > 9 ? args[9] : ""
+    let transport = args.count > 10 ? args[10] : ""
+    let config = makeConfig(server: server, port: portText, uuid: uuid,
+                            alterId: alterId, cipher: cipher,
+                            xudpMode: mode == "xudp",
+                            network: network, transport: transport)
+    guard VMessDialer.supports(config: config) else {
+        print("FAIL VMessDialer.supports == false")
+        return 2
+    }
+    let dialer = VMessDialer(name: "vmess-udp-selftest", config: config, maps: [:])
+    let queue = DispatchQueue(label: "vmess.udp.selftest")
+    guard let udp = dialer.udpTransport(host: targetHost, port: targetPort,
+                                        queue: queue) else {
+        print("FAIL udpTransport 返回 nil")
+        return 2
+    }
+    defer { udp.close() }
+
+    // 期望的回包地址：transport 会把回包源地址整理成 host:port 文本。
+    let expectedAddress = targetHost.contains(":")
+        ? "[\(targetHost)]:\(targetPort)" : "\(targetHost):\(targetPort)"
+    // 域名目标时，服务端把域名解析成 IP 后回程地址可能是 IP:port（xudp 会
+    // 带每包源地址），只要端口正确、主机是 IP 或原域名就算地址校验通过；
+    // IP 字面量目标则必须逐字符一致。
+    let domainTarget = !isIPLiteral(targetHost)
+    var lastAddress = expectedAddress
+    // 两条数据报：CommandUDP 验证多条记录，xudp 还额外验证 New 之后的 Keep 帧。
+    var payload = Data(count: size)
+    payload.withUnsafeMutableBytes { raw in
+        let out = raw.bindMemory(to: UInt8.self)
+        for i in 0..<size { out[i] = UInt8((i * 7 + 11) % 251) }
+    }
+    let label = "VMess UDP echo \(size)B (alterId=\(alterId)/\(cipher)/"
+        + "\(network.isEmpty ? "tcp" : network)/\(mode))"
+    for round in 0..<2 {
+        if let error = udp.send(payload, host: targetHost, port: targetPort) {
+            print("FAIL 第 \(round + 1) 条发送：\(error.localizedDescription)")
+            return 2
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = UDPReplyBox()
+        DispatchQueue.global().async {
+            box.reply = udp.receive()
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + 20) != .success {
+            print("FAIL 第 \(round + 1) 条回包超时")
+            return 2
+        }
+        guard let reply = box.reply else {
+            print("FAIL 第 \(round + 1) 条没有回包")
+            return 2
+        }
+        guard reply.payload == payload else {
+            print("FAIL 第 \(round + 1) 条回包 \(reply.payload.count)B 与发送 "
+                + "\(payload.count)B 不一致")
+            return 2
+        }
+        lastAddress = reply.address
+        guard let actual = splitAddress(reply.address),
+              actual.port == targetPort,
+              actual.host == targetHost || (domainTarget && isIPLiteral(actual.host)) else {
+            print("FAIL 第 \(round + 1) 条回包地址 \(reply.address)，"
+                + "期望 \(expectedAddress)")
+            return 2
+        }
+    }
+    print("PASS \(label) 两条回包地址 \(lastAddress)")
+    return 0
+}
+
+/// 把 "host:port" / "[v6]:port" 拆开；格式不对返回 nil。
+func splitAddress(_ text: String) -> (host: String, port: UInt16)? {
+    if text.hasPrefix("[") {
+        guard let close = text.firstIndex(of: "]") else { return nil }
+        let host = String(text[text.index(after: text.startIndex)..<close])
+        let rest = text[text.index(after: close)...]
+        guard rest.hasPrefix(":"), let port = UInt16(rest.dropFirst()) else { return nil }
+        return (host, port)
+    }
+    guard let colon = text.lastIndex(of: ":") else { return nil }
+    let host = String(text[..<colon])
+    guard !host.contains(":"), let port = UInt16(text[text.index(after: colon)...]) else {
+        return nil
+    }
+    return (host, port)
+}
+
+func isIPLiteral(_ host: String) -> Bool {
+    var v4 = in_addr()
+    if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 { return true }
+    var v6 = in6_addr()
+    return host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1
+}
+
+final class UDPReplyBox: @unchecked Sendable {
+    var reply: (payload: Data, address: String)?
+}
+
 guard args.count >= 9 else {
     FileHandle.standardError.write(Data(
         ("usage: vmess-selftest <server> <port> <uuid> <alterId> <cipher> "
