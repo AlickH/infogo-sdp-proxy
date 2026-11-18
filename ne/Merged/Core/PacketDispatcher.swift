@@ -1268,6 +1268,23 @@ final class PacketDispatcher {
                         rule: ruleSource)
                 }
 
+                // 代理域的 QUIC（UDP 443）直接回 ICMP unreachable。
+                //
+                // 浏览器拿到 A/AAAA + alt-svc 后会先试 HTTP/3；QUIC 走 UDP，
+                // 经代理的 UDP 转发一旦慢/不可用，页面就要等 QUIC 超时才
+                // 回退 TCP，表现就是预览图、元素卡几秒。Surge 默认 block
+                // QUIC，让客户端立刻走 TCP。这里对 stream 出口做同样的事；
+                // DIRECT 的 QUIC 不受影响。
+                if case .stream = outbound,
+                   IPPrefix.ipProtocol(of: outgoing) == 17,
+                   IPPrefix.destinationPort(of: outgoing) == 443 {
+                    if let reply = RejectResponder.response(for: outgoing) {
+                        self.writeToFlow(reply)
+                    }
+                    Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
+                    continue
+                }
+
                 // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
                 switch outbound {
                 case .reject:
