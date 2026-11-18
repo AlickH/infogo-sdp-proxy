@@ -91,7 +91,15 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         }
         let proto = (config["protocol"] ?? "origin").lowercased()
         let obfs = (config["obfs"] ?? "plain").lowercased()
-        return SSRProtocolKind.named(proto) != nil && SSRObfsKind.named(obfs) != nil
+        guard SSRProtocolKind.named(proto) != nil,
+              SSRObfsKind.named(obfs) != nil else { return false }
+        // 上游 SSR 3.4.0 的 auth_chain_b + tls1.2_ticket_fastauth 实测
+        // 服务端随机填充长度与客户端不一致（首帧 checksum 失败）。在协议
+        // 对齐前明确拒绝，不能注册成功后在连接时报错。
+        if proto == "auth_chain_b", obfs.hasPrefix("tls1.2_ticket_fastauth") {
+            return false
+        }
+        return true
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -117,6 +125,11 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         guard let obfsKind = SSRObfsKind.named(obfsName) else {
             completion(.failure(DialerError.badConfig(
                 "ssr 暂不支持 obfs=\(obfsName)")))
+            return
+        }
+        if protocolKind == .authChainB, obfsName.hasPrefix("tls1.2_ticket_fastauth") {
+            completion(.failure(DialerError.badConfig(
+                "ssr auth_chain_b + tls1.2_ticket_fastauth 尚未对齐，暂不支持")))
             return
         }
         guard let address = SOCKS5Address.encode(host: host, port: targetPort) else {
@@ -206,6 +219,8 @@ enum SSRProtocolKind {
     case authSHA1V4
     case authAES128MD5
     case authAES128SHA1
+    case authChainA
+    case authChainB
 
     static func named(_ name: String) -> SSRProtocolKind? {
         switch name {
@@ -213,6 +228,8 @@ enum SSRProtocolKind {
         case "auth_sha1_v4": return .authSHA1V4
         case "auth_aes128_md5": return .authAES128MD5
         case "auth_aes128_sha1": return .authAES128SHA1
+        case "auth_chain_a": return .authChainA
+        case "auth_chain_b": return .authChainB
         default: return nil
         }
     }
@@ -230,6 +247,12 @@ enum SSRProtocolKind {
         case .authAES128SHA1:
             return SSRAuthAES128(key: key, iv: iv, auth: auth, param: param,
                                  hash: .sha1)
+        case .authChainA:
+            return SSRAuthChain(key: key, iv: iv, auth: auth, param: param,
+                                salt: "auth_chain_a", isChainB: false)
+        case .authChainB:
+            return SSRAuthChain(key: key, iv: iv, auth: auth, param: param,
+                                salt: "auth_chain_b", isChainB: true)
         }
     }
 }
@@ -746,6 +769,361 @@ enum SSRWire {
     }
 }
 
+// MARK: - auth_chain_a / auth_chain_b
+
+/// auth_chain_a / auth_chain_b 共用的 RC4 流（SSR 只用 16 字节 key）。
+final class SSRRC4 {
+    private var s: [UInt8] = Array(0...255)
+    private var i: UInt8 = 0
+    private var j: UInt8 = 0
+
+    init?(key: Data) {
+        guard !key.isEmpty else { return nil }
+        var j: UInt8 = 0
+        for i in 0..<256 {
+            j = j &+ s[i] &+ key[i % key.count]
+            s.swapAt(i, Int(j))
+        }
+        self.i = 0
+        self.j = 0
+    }
+
+    func process(_ data: Data) -> Data {
+        guard !data.isEmpty else { return Data() }
+        var out = data
+        for k in out.indices {
+            i = i &+ 1
+            j = j &+ s[Int(i)]
+            s.swapAt(Int(i), Int(j))
+            let t = s[Int(i)] &+ s[Int(j)]
+            out[k] ^= s[Int(t)]
+        }
+        return out
+    }
+}
+
+/// mihomo/SSR 的 XorShift128Plus。链式协议的随机填充必须和上游逐位一致，
+/// 否则服务端算出的填充长度不同，帧边界直接错位。
+struct SSRXorShift128Plus {
+    private var s0: UInt64 = 0
+    private var s1: UInt64 = 0
+
+    mutating func next() -> UInt64 {
+        var x = s0
+        let y = s1
+        s0 = y
+        x ^= x << 23
+        x ^= y ^ (x >> 17) ^ (y >> 26)
+        s1 = x
+        return x &+ y
+    }
+
+    mutating func initFromBin(_ bin: Data) {
+        var full = [UInt8](bin.prefix(16))
+        while full.count < 16 { full.append(0) }
+        s0 = Self.le64(full, 0)
+        s1 = Self.le64(full, 8)
+    }
+
+    mutating func initFromBinAndLength(_ bin: Data, _ length: Int) {
+        var full = [UInt8](bin.prefix(16))
+        while full.count < 16 { full.append(0) }
+        full[0] = UInt8(length & 0xFF)
+        full[1] = UInt8((length >> 8) & 0xFF)
+        s0 = Self.le64(full, 0)
+        s1 = Self.le64(full, 8)
+        for _ in 0..<4 { _ = next() }
+    }
+
+    private static func le64(_ bytes: [UInt8], _ offset: Int) -> UInt64 {
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value |= UInt64(bytes[offset + i]) << (8 * i)
+        }
+        return value
+    }
+}
+
+/// auth_chain_a / auth_chain_b。
+///
+/// 首帧：4B 随机 + HMAC-MD5(iv+key, 4B)[0..8] + uid异或 + AES(16B 头)
+/// + HMAC-MD5(userKey, 前面[12...])[0..4] + 第一段数据帧。
+/// 数据帧：LE16(长度 ^ lastClientHash[14:16]) + 随机/数据混合 + HMAC-MD5(userKey+packID,...)[0..2]。
+/// B 与 A 的差异只在随机填充长度和 dataSizeList。
+final class SSRAuthChain: SSRProtocolClient {
+    static let unitLength = 2800
+    static let overhead = 4
+
+    private let key: Data
+    private let iv: Data
+    private let auth: SSRAuthIdentity
+    private let salt: String
+    private let isChainB: Bool
+    private let userKey: Data
+    private let userID: UInt32
+
+    private var lastClientHash = Data(count: 16)
+    private var lastServerHash = Data(count: 16)
+    private var encrypter: SSRRC4?
+    private var decrypter: SSRRC4?
+    private var packID: UInt32 = 1
+    private var recvID: UInt32 = 1
+    private var randomClient = SSRXorShift128Plus()
+    private var randomServer = SSRXorShift128Plus()
+    private var hasSentHeader = false
+    private var rawTrans = false
+    private var buffer = Data()
+    private var dataSizeList: [Int] = []
+    private var dataSizeList2: [Int] = []
+
+    init(key: Data, iv: Data, auth: SSRAuthIdentity,
+         param: String, salt: String, isChainB: Bool) {
+        self.key = key
+        self.iv = iv
+        self.auth = auth
+        self.salt = salt
+        self.isChainB = isChainB
+        var userKey = key
+        var userID = UInt32.random(in: 0...UInt32.max)
+        let parts = param.split(separator: ":", maxSplits: 1)
+        if parts.count == 2, let numeric = UInt32(parts[0]) {
+            userID = numeric
+            userKey = Data(parts[1].utf8)
+        }
+        self.userKey = userKey
+        self.userID = userID
+        if isChainB {
+            initDataSize()
+        }
+    }
+
+    private func initDataSize() {
+        // 上游 Python/SSR 服务端用**局部的** xorshift 生成 dataSizeList，
+        // 不消耗 randomServer；decode 阶段的 randomServer 从零状态开始。
+        // 这里必须一致，否则 B 的随机填充长度会和服务端错位。
+        var random = SSRXorShift128Plus()
+        random.initFromBin(key)
+        var length = Int(random.next() % 8) + 4
+        dataSizeList.removeAll()
+        for _ in 0..<length {
+            dataSizeList.append(Int(random.next() % 2340 % 2040 % 1440))
+        }
+        dataSizeList.sort()
+        length = Int(random.next() % 16) + 8
+        dataSizeList2.removeAll()
+        for _ in 0..<length {
+            dataSizeList2.append(Int(random.next() % 2340 % 2040 % 1440))
+        }
+        dataSizeList2.sort()
+    }
+
+    func preEncrypt(_ data: Data) -> Data {
+        var out = Data()
+        var rest = data
+        if !hasSentHeader {
+            let dataLength = Self.getDataLength(rest)
+            packAuthData(Data(rest.prefix(dataLength)), into: &out)
+            rest = Data(rest.dropFirst(dataLength))
+            hasSentHeader = true
+        }
+        while rest.count > Self.unitLength {
+            packData(Data(rest.prefix(Self.unitLength)), into: &out)
+            rest = Data(rest.dropFirst(Self.unitLength))
+        }
+        if !rest.isEmpty {
+            packData(rest, into: &out)
+        }
+        return out
+    }
+
+    func postDecrypt(_ data: Data) throws -> Data {
+        if rawTrans { return data }
+        buffer.append(data)
+        var out = Data()
+        var pos = buffer.startIndex
+        let end = buffer.endIndex
+        while end - pos > 4 {
+            let macKey = userKey + SSRWire.le32(recvID)
+            let dataLength = Int(SSRWire.le16(buffer, pos)
+                ^ SSRWire.le16(lastServerHash, 14))
+            let randLength = randDataLength(dataLength, lastServerHash, &randomServer)
+            let length = dataLength + randLength
+            if length < 0 || length >= 4096 {
+                rawTrans = true
+                buffer = Data()
+                throw SSRProtocolError.invalidLength(length)
+            }
+            if 4 + length > end - pos { break }
+            let serverHash = Self.hmacMD5(key: macKey,
+                                          Data(buffer[pos..<(pos + length + 2)]))
+            let tagStart = pos + length + 2
+            guard tagStart + 2 <= end,
+                  Data(buffer[tagStart..<(tagStart + 2)]) == serverHash.prefix(2) else {
+                rawTrans = true
+                buffer = Data()
+                throw SSRProtocolError.checksumMismatch
+            }
+            lastServerHash = serverHash
+            var offset = 2
+            if dataLength > 0 && randLength > 0 {
+                offset += getRandStartPos(randLength, &randomServer)
+            }
+            let payloadStart = pos + offset
+            guard payloadStart + dataLength <= end else {
+                rawTrans = true
+                buffer = Data()
+                throw SSRProtocolError.invalidLength(length)
+            }
+            var wanted = Data(buffer[payloadStart..<(payloadStart + dataLength)])
+            if let decrypter { wanted = decrypter.process(wanted) }
+            if recvID == 1 {
+                if wanted.count > 2 { out.append(wanted.dropFirst(2)) }
+            } else {
+                out.append(wanted)
+            }
+            recvID &+= 1
+            pos += length + 4
+        }
+        if pos > buffer.startIndex { buffer = Data(buffer[pos...]) }
+        return out
+    }
+
+    private func packAuthData(_ first: Data, into out: inout Data) {
+        var head = Data((0..<4).map { _ in UInt8.random(in: 0...255) })
+        let macKey = iv + key
+        lastClientHash = Self.hmacMD5(key: macKey, head)
+        initRC4Cipher()
+        head.append(contentsOf: lastClientHash.prefix(8))
+        let uid = userID ^ Self.le32(lastClientHash, 8)
+        head.append(SSRWire.le32(uid))
+        var encrypted = Data()
+        encrypted.append(SSRWire.le32(UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970))))
+        encrypted.append(auth.clientID)
+        encrypted.append(SSRWire.le32(auth.connectionID))
+        encrypted.append(SSRWire.le16(UInt16(Self.overhead)))
+        encrypted.append(SSRWire.le16(0))
+        let cipherKey = Self.kdf(userKey: userKey, salt: salt)
+        if let block = SSRAES128CBC.process(encrypted, key: cipherKey, encrypt: true) {
+            head.append(block)
+        }
+        lastServerHash = Self.hmacMD5(key: userKey, Data(head[12...]))
+        head.append(contentsOf: lastServerHash.prefix(4))
+        out.append(head)
+        packData(first, into: &out)
+    }
+
+    private func packData(_ data: Data, into out: inout Data) {
+        var body = data
+        if let encrypter { body = encrypter.process(body) }
+        let macKey = userKey + SSRWire.le32(packID)
+        packID &+= 1
+        let length = UInt16(truncatingIfNeeded: body.count)
+            ^ SSRWire.le16(lastClientHash, 14)
+        // HMAC 覆盖 length + 随机/数据（和上游一致），所以 original 必须在
+        // append(length) 之前取。
+        let original = out.count
+        out.append(SSRWire.le16(length))
+        putMixedRandDataAndData(body, into: &out)
+        lastClientHash = Self.hmacMD5(key: macKey, Data(out[original...]))
+        out.append(contentsOf: lastClientHash.prefix(2))
+    }
+
+    private func putMixedRandDataAndData(_ data: Data, into out: inout Data) {
+        let randLength = randDataLength(data.count, lastClientHash, &randomClient)
+        if data.isEmpty {
+            out.append(Self.randomBytes(randLength))
+            return
+        }
+        if randLength > 0 {
+            let start = getRandStartPos(randLength, &randomClient)
+            out.append(Self.randomBytes(start))
+            out.append(data)
+            out.append(Self.randomBytes(randLength - start))
+        } else {
+            out.append(data)
+        }
+    }
+
+    private func initRC4Cipher() {
+        let keyText = Data((userKey.base64EncodedString()
+            + lastClientHash.base64EncodedString()).utf8)
+        let cipherKey = SSRKey.derive(password: keyText, length: 16)
+        encrypter = SSRRC4(key: cipherKey)
+        decrypter = SSRRC4(key: cipherKey)
+    }
+
+    private func randDataLength(_ length: Int, _ hash: Data,
+                                _ random: inout SSRXorShift128Plus) -> Int {
+        if isChainB {
+            return chainBRandLength(length, hash, &random)
+        }
+        if length > 1440 { return 0 }
+        random.initFromBinAndLength(hash, length)
+        if length > 1300 { return Int(random.next() % 31) }
+        if length > 900 { return Int(random.next() % 127) }
+        if length > 400 { return Int(random.next() % 521) }
+        return Int(random.next() % 1021)
+    }
+
+    private func chainBRandLength(_ length: Int, _ hash: Data,
+                                  _ random: inout SSRXorShift128Plus) -> Int {
+        if length >= 1440 { return 0 }
+        random.initFromBinAndLength(hash, length)
+        func search(_ list: [Int]) -> Int {
+            list.firstIndex { $0 >= length + Self.overhead } ?? list.count
+        }
+        if !dataSizeList.isEmpty {
+            let pos = search(dataSizeList)
+            let finalPos = pos + Int(random.next() % UInt64(dataSizeList.count))
+            if finalPos < dataSizeList.count {
+                return dataSizeList[finalPos] - length - Self.overhead
+            }
+        }
+        if !dataSizeList2.isEmpty {
+            let pos = search(dataSizeList2)
+            let finalPos = pos + Int(random.next() % UInt64(dataSizeList2.count))
+            if finalPos < dataSizeList2.count {
+                return dataSizeList2[finalPos] - length - Self.overhead
+            }
+            if finalPos < pos + dataSizeList2.count - 1 { return 0 }
+        }
+        if length > 1300 { return Int(random.next() % 31) }
+        if length > 900 { return Int(random.next() % 127) }
+        if length > 400 { return Int(random.next() % 521) }
+        return Int(random.next() % 1021)
+    }
+
+    private func getRandStartPos(_ length: Int,
+                                 _ random: inout SSRXorShift128Plus) -> Int {
+        guard length > 0 else { return 0 }
+        return Int((random.next() % 8589934609) % UInt64(length))
+    }
+
+    private static func getDataLength(_ data: Data) -> Int {
+        let head = SSRWire.headSize(data, defaultValue: 30)
+        let wanted = head + Int.random(in: 0..<32)
+        return min(data.count, wanted)
+    }
+
+    private static func kdf(userKey: Data, salt: String) -> Data {
+        let text = Data((userKey.base64EncodedString() + salt).utf8)
+        return SSRKey.derive(password: text, length: 16)
+    }
+
+    private static func hmacMD5(key: Data, _ data: Data) -> Data {
+        Data(HMAC<Insecure.MD5>.authenticationCode(
+            for: data, using: SymmetricKey(data: key)))
+    }
+
+    private static func le32(_ data: Data, _ offset: Int) -> UInt32 {
+        SSRWire.le32(data, offset)
+    }
+
+    private static func randomBytes(_ count: Int) -> Data {
+        Data((0..<max(0, count)).map { _ in UInt8.random(in: 0...255) })
+    }
+}
+
 // MARK: - obfs 层（加密后的字节 ↔ 线上字节）
 
 enum SSRObfsKind {
@@ -758,7 +1136,8 @@ enum SSRObfsKind {
     static func named(_ name: String) -> SSRObfsKind? {
         switch name {
         case "", "plain": return .plain
-        case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible":
+        case "tls1.2_ticket_auth", "tls1.2_ticket_auth_compatible",
+             "tls1.2_ticket_fastauth", "tls1.2_ticket_fastauth_compatible":
             return .tls12TicketAuth
         case "http_simple", "http_simple_compatible": return .httpSimple
         case "http_post", "http_post_compatible": return .httpPost
