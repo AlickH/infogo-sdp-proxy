@@ -46,7 +46,7 @@ extension ProxyDialer {
 }
 EOF
 
-xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
+xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D SHADOWTLS_DISABLED \
     -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \

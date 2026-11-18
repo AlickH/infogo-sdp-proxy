@@ -146,6 +146,48 @@ private func snellSwapPadding(_ padding: inout Data, _ payloadCipher: inout Data
 
 // MARK: - simple-obfs（v1–v3 的 http / tls）
 
+/// Snell 底层字节流：NWConnection 或 ShadowTLSStream 都适配成这个接口。
+/// Snell 的 AEAD/帧逻辑只依赖 send/receive/finishSend/cancel，不关心
+/// 底层是 TCP 还是 ShadowTLS。
+protocol SnellTransport: AnyObject {
+    func send(_ data: Data, completion: @escaping (Error?) -> Void)
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void)
+    func finishSend()
+    func cancel()
+}
+
+extension NWConnection: SnellTransport {
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        send(content: data, completion: .contentProcessed { completion($0) })
+    }
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        receive(minimumIncompleteLength: 1, maximumLength: maximumLength) {
+            data, _, complete, error in
+            completion(data, complete, error)
+        }
+    }
+    func finishSend() {
+        send(content: nil, contentContext: .finalMessage, isComplete: true,
+             completion: .contentProcessed { _ in })
+    }
+}
+
+private final class SnellProxyTransport: SnellTransport {
+    private let stream: ProxyStream
+    init(_ stream: ProxyStream) { self.stream = stream }
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.send(data, completion: completion)
+    }
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receive(maximumLength: maximumLength, completion: completion)
+    }
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
 /// Snell v1–v3 的混淆层（simple-obfs，与 open-snell 的 components/simple-obfs 对齐）。
 ///
 /// - http：首次写入包成一个 `GET http://host/` 请求（Body 就是首块数据），
@@ -156,7 +198,7 @@ private func snellSwapPadding(_ padding: inout Data, _ payloadCipher: inout Data
 private final class SnellObfs {
     enum Mode { case http, tls }
 
-    private let conn: NWConnection
+    private let conn: SnellTransport
     private let mode: Mode
     private let host: String
     private let port: UInt16
@@ -165,7 +207,7 @@ private final class SnellObfs {
     private var inbound = Data()
     private var firstResponseHeader = Data()
 
-    init(mode: Mode, host: String, port: UInt16, conn: NWConnection) {
+    init(mode: Mode, host: String, port: UInt16, conn: SnellTransport) {
         self.mode = mode
         self.host = host
         self.port = port
@@ -337,10 +379,10 @@ private final class SnellObfs {
         guard !data.isEmpty else { return }
         let semaphore = DispatchSemaphore(value: 0)
         let box = SnellBox<Error?>(nil)
-        conn.send(content: data, completion: .contentProcessed { error in
+        conn.send(data) { error in
             box.value = error
             semaphore.signal()
-        })
+        }
         if semaphore.wait(timeout: .now() + 30) == .timedOut {
             throw SnellError.transport("obfs 发送超时")
         }
@@ -352,7 +394,7 @@ private final class SnellObfs {
     private func readRaw(max: Int) throws -> Data {
         let semaphore = DispatchSemaphore(value: 0)
         let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
-        conn.receive(minimumIncompleteLength: 1, maximumLength: max) { data, _, complete, error in
+        conn.receive(maximumLength: max) { data, complete, error in
             box.value = (data, complete, error)
             semaphore.signal()
         }
@@ -383,7 +425,7 @@ private final class SnellObfs {
 /// 对上层暴露 ProxyStream 语义（send/receive/finishSend/cancel）。
 final class SnellConnection: @unchecked Sendable {
     private let config: SnellConfig
-    private let conn: NWConnection
+    private let conn: SnellTransport
     private let connQueue = DispatchQueue(label: "com.alick.sdp.snell.conn")
     private let readQueue = DispatchQueue(label: "com.alick.sdp.snell.read")
     private let sendQueue = DispatchQueue(label: "com.alick.sdp.snell.send")
@@ -427,7 +469,7 @@ final class SnellConnection: @unchecked Sendable {
         }
     }
 
-    private init(config: SnellConfig, conn: NWConnection, datagramMode: Bool = false,
+    private init(config: SnellConfig, conn: SnellTransport, datagramMode: Bool = false,
                  datagramHandler: ((Data) -> Void)? = nil) {
         self.config = config
         self.conn = conn
@@ -452,6 +494,40 @@ final class SnellConnection: @unchecked Sendable {
         connection.startReadLoop()
         return connection
     }
+
+#if !SHADOWTLS_DISABLED
+    /// 在 ShadowTLS 之上承载 Snell。Snell 的 AEAD/帧逻辑不变，只把底层字节流
+    /// 从 NWConnection 换成 ShadowTLSStream。
+    static func connectShadowTLS(config: SnellConfig, pluginHost: String,
+                                 pluginPassword: String, skipVerify: Bool,
+                                 host: String, port: UInt16,
+                                 timeout: TimeInterval) throws -> SnellConnection {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SnellBox<(ShadowTLSStream?, Error?)>((nil, nil))
+        _ = ShadowTLSStream(host: config.server, port: config.port,
+                            sni: pluginHost, password: pluginPassword,
+                        skipVerify: skipVerify,
+                        queue: DispatchQueue(label: "com.alick.sdp.snell.shadowtls"),
+                        completion: { result in
+            switch result {
+            case .success(let stream): box.value = (stream, nil)
+            case .failure(let error): box.value = (nil, error)
+            }
+            semaphore.signal()
+        })
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            throw SnellError.transport("ShadowTLS 连接超时")
+        }
+        let (stream, error) = box.value
+        if let error { throw SnellError.transport("ShadowTLS: \(error.localizedDescription)") }
+        guard let stream else { throw SnellError.transport("ShadowTLS 连接失败") }
+        let connection = SnellConnection(config: config, conn: SnellProxyTransport(stream))
+        try connection.sendRequest(host: host, port: port)
+        connection.startReadLoop()
+        return connection
+    }
+
+#endif
 
     /// 建立一条 UDP-over-TCP（CommandUDP）会话。服务端先回 ResponseReady（1 字节 0）。
     static func connectUDP(config: SnellConfig, timeout: TimeInterval,
@@ -608,10 +684,10 @@ final class SnellConnection: @unchecked Sendable {
         }
         let semaphore = DispatchSemaphore(value: 0)
         let box = SnellBox<Error?>(nil)
-        conn.send(content: data, completion: .contentProcessed { error in
+        conn.send(data) { error in
             box.value = error
             semaphore.signal()
-        })
+        }
         if semaphore.wait(timeout: .now() + 30) == .timedOut {
             throw SnellError.transport("发送超时")
         }
@@ -709,8 +785,7 @@ final class SnellConnection: @unchecked Sendable {
                 } else {
                     try sendRaw(v4Frame(payload: Data(), padding: 0, includeSalt: false))
                 }
-                conn.send(content: nil, contentContext: .finalMessage,
-                          isComplete: true, completion: .contentProcessed { _ in })
+                conn.finishSend()
             } catch {
                 fail(error)
             }
@@ -750,8 +825,7 @@ final class SnellConnection: @unchecked Sendable {
         while out.count < count {
             let semaphore = DispatchSemaphore(value: 0)
             let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
-            conn.receive(minimumIncompleteLength: 1,
-                         maximumLength: count - out.count) { data, _, complete, error in
+            conn.receive(maximumLength: count - out.count) { data, complete, error in
                 box.value = (data, complete, error)
                 semaphore.signal()
             }
@@ -1159,8 +1233,39 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
 final class SnellDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["snell"] }
 
+    private struct ShadowTLSConfig {
+        let host: String
+        let password: String
+        let skipVerify: Bool
+    }
+
     private let config: SnellConfig?
+    private let shadowTLS: ShadowTLSConfig?
     private let configError: String?
+
+    /// shadow-tls-opts 校验；返回错误说明，nil 表示可用。
+    private static func shadowTLSError(config: [String: String],
+                                       maps: [String: [String: String]],
+                                       obfs: String) -> String? {
+        if let restls = maps["restls-opts"], !restls.isEmpty {
+            return "snell restls-opts 尚未实现"
+        }
+        guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else { return nil }
+        if !obfs.isEmpty { return "snell shadow-tls 不能与 simple-obfs 叠加" }
+        let version = Int((opts["version"] ?? "2").trimmingCharacters(in: .whitespaces)) ?? 2
+        guard version == 3 else {
+            return "snell shadow-tls version=\(version)（只支持 v3）"
+        }
+        let host = (opts["host"] ?? opts["sni"] ?? "").trimmingCharacters(in: .whitespaces)
+        let password = opts["password"] ?? ""
+        guard !host.isEmpty, !password.isEmpty else {
+            return "snell shadow-tls 需要 host 与 password"
+        }
+        guard opts.bool("skip-cert-verify") || config.bool("skip-cert-verify") else {
+            return "snell shadow-tls 尚未实现目标站点证书链校验，请设置 skip-cert-verify: true"
+        }
+        return nil
+    }
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -1177,6 +1282,17 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         if obfsHost.isEmpty { obfsHost = "bing.com" }
 
+        let shadowOpts = maps["shadow-tls-opts"] ?? [:]
+        let shadowError = Self.shadowTLSError(config: config, maps: maps, obfs: obfs)
+        let shadow: ShadowTLSConfig? = {
+            guard shadowError == nil, !shadowOpts.isEmpty else { return nil }
+            let host = (shadowOpts["host"] ?? shadowOpts["sni"] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let password = shadowOpts["password"] ?? ""
+            return ShadowTLSConfig(host: host, password: password,
+                                   skipVerify: shadowOpts.bool("skip-cert-verify"))
+        }()
+
         var error: String?
         if server.isEmpty || port == 0 {
             error = "snell 需要 server 与 port"
@@ -1192,16 +1308,20 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             error = "snell v6 原生只支持 mode=unshaped，收到 \(mode.isEmpty ? "default" : mode)"
         } else if version == 6 && !(12...255).contains(psk.utf8.count) {
             error = "snell v6 的 psk 长度必须在 12..255 字节，收到 \(psk.utf8.count)"
+        } else if let shadowError {
+            error = shadowError
         }
 
         if let error {
             self.configError = error
             self.config = nil
+            self.shadowTLS = nil
         } else {
             self.configError = nil
             self.config = SnellConfig(server: server, port: port,
                                       psk: Array(psk.utf8), version: version,
                                       obfs: obfs, obfsHost: obfsHost)
+            self.shadowTLS = shadow
         }
     }
 
@@ -1224,13 +1344,14 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         if version == 6 && mode != "unshaped" { return false }
         if version == 6 && !(12...255).contains(
             (config["psk"] ?? config["password"] ?? "").utf8.count) { return false }
+        if Self.shadowTLSError(config: config, maps: maps, obfs: obfs) != nil { return false }
         return true
     }
 
     /// UDP：v3+ 才支持 CommandUDP。每条 UDP 5-tuple 会话一条 TCP 连接。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        guard let config, config.version >= 3 else { return nil }
+        guard let config, config.version >= 3, shadowTLS == nil else { return nil }
         return SnellUDPTransport.make(config: config, timeout: 10)
     }
 
@@ -1245,8 +1366,22 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         let targetPort = port
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let connection = try SnellConnection.connect(
+                let connection: SnellConnection
+#if SHADOWTLS_DISABLED
+                connection = try SnellConnection.connect(
                     config: config, host: targetHost, port: targetPort, timeout: 15)
+#else
+                if let shadowTLS = self.shadowTLS {
+                    connection = try SnellConnection.connectShadowTLS(
+                        config: config, pluginHost: shadowTLS.host,
+                        pluginPassword: shadowTLS.password,
+                        skipVerify: shadowTLS.skipVerify,
+                        host: targetHost, port: targetPort, timeout: 15)
+                } else {
+                    connection = try SnellConnection.connect(
+                        config: config, host: targetHost, port: targetPort, timeout: 15)
+                }
+#endif
                 let stream = SnellProxyStream(connection: connection, queue: queue)
                 SnellLog.log("snell ok \(targetHost):\(targetPort) v\(config.version)")
                 queue.async { completion(.success(stream)) }
