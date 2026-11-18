@@ -1,7 +1,7 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `5bd9453`（2026-11-18）；
-TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data、VLESS h2/httpupgrade/XHTTP stream-one 已接入，并有真实 VPS E2E。
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `7400251`（2026-11-18）；
+TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data、VLESS h2/httpupgrade/XHTTP stream-one、SS simple-obfs/v2ray-plugin 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
 
@@ -65,7 +65,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `http`：server/port/username/password/tls/sni/headers | **部分** | [HTTPProxyDialer.swift](../ne/Proxy/HTTPProxyDialer.swift#L9)、[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9) | 只做 CONNECT；mihomo 的明文 HTTP 转发与自定义 `headers` 不支持 | 高 | 本机 HTTP 代理 / mihomo |
 | `https`（本项目别名） | **部分** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
 | `socks5`：server/port/username/password/tls | **原生** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | TCP CONNECT + UDP ASSOCIATE（IPv4/域名/IPv6，RFC 1928/1929）；无已知缺口 | 高 | 本机 SOCKS5 / mihomo |
-| `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件只支持 kcptun；simple-obfs、v2ray-plugin、shadow-tls/restls/jls 未实现；`udp-over-tcp` 未实现；2022 仅 AES 单 PSK UDP | 高 | mihomo/xray/sing-box |
+| `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件支持 kcptun、simple-obfs（http/tls）、v2ray-plugin（ws + mux + TLS）；shadow-tls/restls/jls、`udp-over-tcp`、SS2022+插件未实现；2022 仅 AES 单 PSK UDP | 高 | mihomo/xray/sing-box |
 | `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 仅 origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1；obfs 仅 plain/tls1.2_ticket_auth/http_simple/http_post/random_head；没有 mihomo 的 auth_chain_* 等；没有 UDP | 中 | mihomo SSR inbound / Xray |
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY、ShadowTLS、Restls、JLS、ss-opts、client-fingerprint 未实现**；链式只支持纯 tcp | 高 | Xray/sing-box/mihomo |
@@ -195,7 +195,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 ### 4.4 Shadowsocks / SSR / Snell
 
-- SS：只接受 `plugin` 为空或 `kcptun`；插件 `simple-obfs`/`v2ray-plugin`/`shadow-tls`/`restls`/`jls` 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
+- SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）可用；`shadow-tls`/`restls`/`jls` 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
 - SSR：见 2.1；UDP 没有原生 transport。
 - Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS/Restls 未实现。
 
@@ -311,8 +311,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 
 1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
 2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one 已在 `5bd9453` 完成；packet-up/stream-up 仍是缺口。
-3. **Shadowsocks 插件**：simple-obfs、v2ray-plugin、shadow-tls/restls/jls；
-   还有 `udp-over-tcp`。
+3. **Shadowsocks 插件**：simple-obfs / v2ray-plugin 已在 `7400251` 完成；剩余 shadow-tls/restls/jls 与 `udp-over-tcp`。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
 5. **Trojan 的 ShadowTLS/Restls/JLS/REALITY + client-fingerprint**：
    带 TLS 修饰的 Trojan 节点。
