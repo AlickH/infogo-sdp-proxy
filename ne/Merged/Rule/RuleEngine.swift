@@ -19,6 +19,11 @@ struct MatchContext {
     /// 由 `ProtocolSniffer` 看首包 payload 得出并在连接表里缓存；
     /// 拿不到时退回按传输层判断。
     var sniffedProtocol: String? = nil
+    /// 假 IP 反查出的真实 IPv4 地址。nil 表示没有（直连 IP、或域名还没解析）。
+    ///
+    /// IP-CIDR / GEOIP 规则必须用它而不是 `destination`：假 IP 流量下
+    /// `destination` 是 198.18.x.x，拿它查国家或网段只会得到错误结果。
+    var realIP: UInt32? = nil
 
     /// 供 PROTOCOL 规则使用的协议名。
     var protocolName: String? {
@@ -172,7 +177,8 @@ struct RoutingRule {
     func matches(_ ctx: MatchContext) -> Bool {
         switch match {
         case .ipCIDR(let prefix):
-            return prefix.contains(ctx.destination)
+            // 有真实 IP 时按真实 IP 匹配：假 IP 段没有任何 IP 规则语义。
+            return prefix.contains(ctx.realIP ?? ctx.destination)
         case .domain(let d):
             guard let host = ctx.domain else { return false }
             return host == d
@@ -189,9 +195,8 @@ struct RoutingRule {
             return host.contains(keyword)
         case .geoip(let code):
             // GEOIP 只能对真实 IP 判定。假 IP 属于 198.18.0.0/16，
-            // 拿它查国家没有意义——那会一律落到「不属于任何国家」，
-            // 让 GEOIP 规则静默失效。这里直接用目的地址判断。
-            return GeoIPStore.shared.contains(code, ip: ctx.destination)
+            // 拿它查国家只会一律落到「不属于任何国家」。
+            return GeoIPStore.shared.contains(code, ip: ctx.realIP ?? ctx.destination)
         case .port(let cond):
             return cond.matches(ctx.port)
         case .ipCIDR6(let prefix):

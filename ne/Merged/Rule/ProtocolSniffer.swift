@@ -120,6 +120,12 @@ final class ProtocolSniffer: @unchecked Sendable {
             var h = String(line.dropFirst("host:".count))
                 .trimmingCharacters(in: .whitespaces)
                 .lowercased()
+            // IPv6 字面量形如 [::1]:8080，端口分隔在 "]" 之后。
+            if h.hasPrefix("[") {
+                guard let close = h.firstIndex(of: "]") else { return nil }
+                let inner = String(h[h.index(after: h.startIndex)..<close])
+                return inner.isEmpty ? nil : inner
+            }
             if let colon = h.lastIndex(of: ":"), h.filter({ $0 == ":" }).count == 1 {
                 h = String(h[..<colon])
             }

@@ -302,7 +302,6 @@ targets:
       - path: "macapp/Core/RuleText.swift"
       - path: "Vendor/SpotierCore/Runtime/RunningInfoSnapshot.swift"
       - path: "ne/Proxy/SDP/SDPDialer.swift"
-      - path: "ne/Proxy/SDP/SDPEngine.swift"
       - path: "ne/Proxy/Core/SOCKS5Address.swift"
       - path: "ne/Proxy/SOCKS5Dialer.swift"
       - path: "ne/Proxy/SSH/SSHClient.mm"

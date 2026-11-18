@@ -509,8 +509,10 @@ final class LocalProxyServer: @unchecked Sendable {
             return DirectUDPTransport(host: host, port: port)
         }
         guard let engine else { return DirectUDPTransport(host: host, port: port) }
-        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
-                               port: port, domain: host, ipProtocol: 17)
+        let ip = IPPrefix.parseIP(host)
+        let ctx = MatchContext(destination: ip ?? 0,
+                               port: port, domain: host, ipProtocol: 17,
+                               realIP: ip)
         let outbound: Outbound?
         if let matched = engine.matchedRule(for: ctx) {
             outbound = engine.outbound(for: matched)
@@ -548,8 +550,10 @@ final class LocalProxyServer: @unchecked Sendable {
         }()
         if Self.isSkipped(host, skipProxy: skip, directRoutes: direct) { return true }
         guard let engine else { return true }
-        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
-                               port: port, domain: host, ipProtocol: 17)
+        let ip = IPPrefix.parseIP(host)
+        let ctx = MatchContext(destination: ip ?? 0,
+                               port: port, domain: host, ipProtocol: 17,
+                               realIP: ip)
         guard let matched = engine.matchedRule(for: ctx) else {
             switch engine.finalOutbound {
             case .direct, .none: return true
@@ -683,11 +687,13 @@ final class LocalProxyServer: @unchecked Sendable {
             }
         }
 
-        // 2) 交给规则引擎：与 TUN 路径完全相同的判定逻辑。
-        // host 是 IP 字面量时必须有真实 destination，否则 IP-CIDR/GEOIP
-        // 规则在本地代理路径上永远匹配不到（destination 恒为 0）。
-        let ctx = MatchContext(destination: IPPrefix.parseIP(host) ?? 0,
-                               port: port, domain: host, ipProtocol: 6)
+        // 2) 交给规则引擎：与 TUN 路径共用同一套规则。host 是 IP 字面量
+        // 时填真实 destination/realIP；域名请求拿不到解析后的真实 IP，
+        // IP-CIDR/GEOIP 只能按字面量命中（TUN 路径有假 IP 反查的 realIP）。
+        let ip = IPPrefix.parseIP(host)
+        let ctx = MatchContext(destination: ip ?? 0,
+                               port: port, domain: host, ipProtocol: 6,
+                               realIP: ip)
         guard let engine else {
             return try await direct(host: host, port: port)
         }
@@ -720,7 +726,7 @@ final class LocalProxyServer: @unchecked Sendable {
 
     private func dialStream(policy: String, host: String, port: UInt16) async throws -> ByteStream {
         guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
-            Diag.log("proxy", "策略「\(policy)」没有可用的拨号器")
+            Diag.log("proxy", "策略「\(policy)」只有 Go 回退，本地代理入口不支持；该应用请走 TUN")
             throw LocalProxyError.noDialer
         }
         return try await withCheckedThrowingContinuation { cont in
@@ -737,14 +743,22 @@ final class LocalProxyServer: @unchecked Sendable {
         }
     }
 
-    /// 直连物理网卡。NE 在隧道之外，这个连接不会被自己的 TUN 接管。
+    /// 直连物理网卡。
+    ///
+    /// 必须走 `DirectEgress`：它显式 `requiredInterface = 物理网卡`。
+    /// 这里直接用 `NWConnection(.tcp)` 在 full/proxyFirst 模式会按普通
+    /// 路由表走，可能被自己的 utun 吸回来，与 TUN 路径的直连语义不同。
     private func direct(host: String, port: UInt16) async throws -> ByteStream {
-        guard let p = NWEndpoint.Port(rawValue: port) else {
-            throw LocalProxyError.badRequest
+        try await withCheckedThrowingContinuation { cont in
+            DirectEgress.dial(host: host, port: port, queue: .global()) { result in
+                switch result {
+                case .success(let stream):
+                    cont.resume(returning: ProxyStreamBridge(stream: stream))
+                case .failure(let error):
+                    cont.resume(throwing: error)
+                }
+            }
         }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: p, using: .tcp)
-        try await waitForReady(conn, timeout: 10)
-        return SocketStream(conn: conn)
     }
 }
 

@@ -1260,12 +1260,14 @@ final class PacketDispatcher {
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
                     // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
                     domain = hit?.domain ?? sniff.host
+                    let realIP = hit?.realIPs.first.flatMap { IPPrefix.parseIP($0) }
                     let ctx = MatchContext(
                         destination: dst,
                         port: IPPrefix.destinationPort(of: packet),
                         domain: domain,
                         ipProtocol: IPPrefix.ipProtocol(of: packet),
-                        sniffedProtocol: sniff.proto
+                        sniffedProtocol: sniff.proto,
+                        realIP: realIP
                     )
                     let matched = rules?.matchedRule(for: ctx)
                     if let matched, let engine = rules {

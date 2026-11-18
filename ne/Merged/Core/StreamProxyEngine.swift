@@ -962,9 +962,9 @@ final class StreamProxyEngine: TunnelEngine {
             _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             replied = true
             sniffed = Self.peekFirstBytes(fd: client, max: 1500, timeoutMs: 400)
-            if let name = SDPEngine.parseSNI(sniffed) ?? SDPEngine.parseHTTPHost(sniffed) {
+            if let name = ProtocolSniffer.sniffHost(payload: sniffed, isTCP: true) {
                 dialHost = name
-                DiagLog("SNI 嗅探「\(name)」→ 目标 \(target):\(port)")
+                DiagLog("SNI/Host 嗅探「\(name)」→ 目标 \(target):\(port)")
             }
         }
 
