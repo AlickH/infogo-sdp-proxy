@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `5e347e0`（2026-11-19）。
+> 最后更新：HEAD `8a4726b`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -77,7 +77,8 @@
 - [x] REALITY + raw tcp
 - [x] REALITY 下 UDP
 - [ ] REALITY + ws / grpc / h2 / quic
-- [ ] ShadowTLS / Restls / JLS / TLSMirror / ECH
+- [x] ECH（Trojan + ECH：正向/对照/密钥不匹配负向，见 `scripts/run-tls-mtls-ech-selftest.sh`）
+- [ ] ShadowTLS / Restls / JLS / TLSMirror
 - [ ] client-fingerprint（目前仅 REALITY + chrome）
 - [ ] REALITY 链式拨号
 
@@ -90,7 +91,7 @@
 - [x] SS shadow-tls v3
 - [ ] SS Restls / JLS
 - [ ] SS shadow-tls v1/v2
-- [ ] SS shadow-tls 目标站点证书链校验
+- [x] SS shadow-tls 目标站点证书链校验（ShadowTLS v3 的 plain TLS 握手做证书链 + SNI 主机名 + CertificateVerify 签名校验；真 LE 证书正向 / 错误 SNI / 自签链 / skip 对照，`scripts/run-shadowtls-cert-selftest.sh`；Snell 的 shadow-tls 共用同一实现）
 - [x] SS `udp-over-tcp`（sing-box UOT v1/v2，经典 AEAD；SS2022+UOT 明确拒绝；`scripts/run-ss-uot-selftest.sh`）
 - [ ] SS2022 + 插件
 - [x] SSR origin / auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1
@@ -98,33 +99,37 @@
 - [x] SSR tls1.2_ticket_fastauth
 - [!] SSR `auth_chain_b + tls1.2_ticket_fastauth`：上游随机填充未对齐，明确拒绝
 - [ ] SSR 其余 auth_chain 变体
-- [ ] SSR UDP
+- [x] SSR UDP（6 protocol × 3 cipher × 域名/多用户；真实 Python 参考服务端 + UDP echo，`scripts/run-ssr-udp-selftest.sh`；另用 mihomo SSR 解码器交叉校验请求/回包）
 - [x] Snell v1–6 plain / http/tls obfs / v6 unshaped
 - [x] Snell ShadowTLS v3（需 `skip-cert-verify`；目标站点证书链未实现）
 - [ ] Snell Restls
 - [ ] Snell UUID over ShadowTLS
 - [ ] Snell 剩余 obfs/模式
-- [ ] Snell 大流量/半关闭回归
+- [x] Snell 大流量/半关闭回归（v1–v6 × 8MB 并发收发 + 64KB/8MB 半关闭，真实 mihomo snell inbound；`scripts/run-snell-flow-selftest.sh`）
 
 ### QUIC 系
 
 - [x] Hysteria v1 UDP/wechat/wechat-video/ports/hop
-- [ ] Hysteria v1 faketcp
+- [!] Hysteria v1 faketcp：官方 v1 macOS 构建里 `core/pktconns/faketcp/tcp_stub.go` 对 `!linux` 返回 not supported，平台无法实现；`Hysteria1Dialer` 配置阶段明确报错
 - [ ] Hysteria v1 ECH / client-fingerprint
 - [x] Hysteria2 salamander/gecko/ports/hop
-- [ ] Hysteria2 realm
+- [x] Hysteria2 realm（STUN 发现 + punch + 控制面 HTTP/1.1(S)；真实 mihomo realm 服务端闭环 E2E，失败不回退直连；`scripts/run-hysteria2-realm-selftest.sh`；仅 IPv4，真实 NAT/双栈未验证）
 - [ ] Hysteria2 ECH / client-fingerprint
 - [x] TUIC TCP/UDP
 - [x] TUIC udp-over-stream v1/v2
 - [x] TUIC v5 UDP 分片修复
-- [ ] TUIC `quic-stack=network` + SNI≠server
+- [!] TUIC `quic-stack=network` + SNI≠server：Network.framework 的 QUIC/TLS 选项不暴露 server_name（macOS 26 Swift API：`QUIC.TLS` 只有 certificateValidator/ALPN；C 头 `quic_options.h` 只有 ALPN），SNI 只能取 endpoint host；需要独立 SNI 请用 `quic-stack=swift`（SwiftQUIC 原生支持）
 - [ ] TUIC ECH / client-fingerprint
 - [x] ShadowQUIC TCP/UDP stream
 - [ ] ShadowQUIC DATAGRAM / udp-over-stream
 - [ ] ShadowQUIC ECH / fingerprint
 - [x] MASQUE L3 CONNECT-IP（h3/h2）
 - [x] MASQUE h3-l4proxy
-- [ ] MASQUE remote-dns-resolve / dns / ip-stack / mtu / congestion / cwnd / bbr
+- [x] MASQUE `mtu`（576...1280 校验，CONNECT-IP IPv4 分片回归）
+- [x] MASQUE `congestion-controller=newreno` + `cwnd` 初始窗口（h3-l4proxy 与 CONNECT-IP(h3)；h2 下明确拒绝）
+- [x] MASQUE `remote-dns-resolve` / `dns`（L4 经 CONNECT 隧道做 DNS-over-TCP；L3 dns→engine.dnsServers + 隧道内 DNS 查询/应答 E2E）
+- [x] MASQUE `ip-stack=system`（其余取值明确拒绝；CONNECT-IP 透传原始 IP 包）
+- [!] MASQUE `bbr` / `bbr-profile`：SwiftQUIC 没有 BBR 实现，配置明确拒绝（不能算完成）
 
 ### 其他流式
 
@@ -155,8 +160,9 @@
 
 ## 2. Transport / TLS 修饰器
 
-- [ ] ws `headers` / early data 细节
-- [ ] grpc `user-agent` / `ping` / max streams
+- [x] ws `headers` / early data 细节（Clash map 与 Xray 形态 headers、Host 覆盖、`max-early-data`+`early-data-header-name` 与 path `?ed=` 三形态；VLESS/VMess 真实 ws E2E + 负向，`scripts/run-ws-headers-selftest.sh`；Trojan 共用 TransportLayer 未单独 E2E）
+- [x] grpc `user-agent` / `ping`（HTTP/2 UA 覆盖、空闲 PING+ACK 超时断流；真实 h2c 服务端 E2E，`scripts/run-grpc-opts-selftest.sh`）
+- [ ] grpc `max-connections` / `min-streams` / `max-streams`（gun 连接池未实现；注册/建连阶段明确拒绝）
 - [ ] h2/httpupgrade 全协议覆盖
 - [ ] XHTTP xmux / 连接复用
 - [ ] REALITY 全协议接线（当前只有 VLESS 完整）
@@ -164,11 +170,11 @@
 - [ ] ShadowTLS v1/v2
 - [ ] Restls
 - [ ] JLS（TLS 层，不只是 ShadowQUIC 的 QUIC JLS）
-- [ ] ECH（通用 TLS）
+- [ ] ECH（通用 TLS；BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS 有真实 E2E，VLESS/VMess/Hysteria/TUIC/TrustTunnel 等其它 TLS 协议未接线）
 - [ ] client-fingerprint / uTLS（通用）
 - [ ] TLSMirror
 - [ ] 通用 `smux` / `singmux`
-- [ ] mTLS `certificate` / `private-key`
+- [ ] mTLS `certificate` / `private-key`（BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS 有真实 E2E；其它 TLS 协议未接线）
 - [ ] mKCP / Mekya
 - [x] `udp-over-tcp`（SS；UOT v1/v2；SS2022 与插件叠加未验证）
 - [x] TUIC `udp-over-stream`
@@ -194,7 +200,7 @@
 - [x] MASQUE UDP（h3-l4proxy）
 - [x] TrustTunnel `_udp2`
 - [x] VMess UDP（CommandUDP + xudp）
-- [ ] SSR UDP
+- [x] SSR UDP（origin/auth_sha1_v4/auth_aes128_*/auth_chain_a/b × aes-128/192/256-cfb）
 - [x] Sudoku UDP（UoT）
 - [ ] GostRelay UDP
 - [x] SS `udp-over-tcp`（UOT v1/v2）
@@ -224,7 +230,7 @@
 ## 5. 架构 / 产品
 
 - [ ] `proxyFirst + L3` 目标 403（产品取舍 / PAC / 流式兜底）
-- [ ] DoT 连接池
+- [x] DoT 连接池（按上游复用 + 并发 pipelining + 16-bit ID 重映射 + question 校验 + 单飞/空闲关闭/失败重连；`scripts/run-dot-pool-selftest.sh` 34 PASS）
 - [ ] 四个 Refresher 统一调度
 - [ ] 真机 App/NE 端到端验收
 - [ ] 大并发 / 长连接 / 半关闭稳定性
@@ -236,24 +242,31 @@
 - [!] **`socks5-tls` UDP**：RFC 1928 没有统一 TLS-UDP 语义；本项目定义为 TLS 控制连接 + plain UDP relay，不承诺所有 TLS-SOCKS 服务端支持。
 - [!] **SSR `auth_chain_b + tls1.2_ticket_fastauth`**：上游随机填充状态未对齐，明确拒绝。
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
+- [!] **Hysteria v1 faketcp**：官方 v1 的 macOS 构建里 faketcp 是 `tcp_stub.go`（`!linux` 返回 not supported），平台无法实现；客户端明确拒绝，不能算完成。
+- [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
 - [!] **VMess HTTP/1.1 obfs**：框架存在但响应头 AEAD 校验失败，当前 `supports()` 明确拒绝，不能算完成。
-- [!] **ShadowTLS 目标站点证书链**：当前实现只支持 `skip-cert-verify: true`，证书链校验未实现，不能标完整。
+- [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
 - [!] **部分服务端需要自建**：ShadowQUIC datagram、GostRelay UDP 等需要对应服务端或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
 ## 7. 当前在跑 / 待收口
 
 - [ ] VMess HTTP/1.1 obfs（AEAD 未打通，当前明确拒绝）
-- [ ] TrustTunnel `client-fingerprint` / `ech-opts`
-- [ ] Restls / JLS / 通用 ECH / client-fingerprint / TLSMirror
-- [ ] Hysteria2 realm/ECH
-- [ ] Mieru 非 TCP
-- [ ] GostRelay UDP
-- [ ] 代理链 / 通用 mux
+- [ ] TrustTunnel `client-fingerprint` / `ech-opts`（BoringTLS 通用层已就绪，TrustTunnel 的 H2/H3 TLS 栈未接线）
+- [ ] Restls / JLS / client-fingerprint / TLSMirror / 通用 ECH 其余协议接线
+- [ ] Hysteria2 ECH / client-fingerprint
+- [ ] Mieru 非 TCP transport
+- [ ] GostRelay TLS / mux / UDP
+- [ ] 代理链 / 通用 mux / grpc gun 连接池
+- [ ] ShadowTLS v1/v2、ShadowTLS/Restls/JLS 其余协议接线
 - [ ] MITM 数据面接入
 
-> 2026-11-19 本轮收口（代码 + 真实 E2E + SDP/SDPNE Release 构建）：VMess UDP（CommandUDP + xudp）、
-> Sudoku UDP（UoT）、SS `udp-over-tcp`（UOT v1/v2）、本地 SOCKS5 UDP 域名/IPv6、HTTP 代理 `headers`、
-> TrustTunnel H2/H3 公网受信证书 E2E、H2 主机名校验修复、DIRECT 回环与 IPv6/IPv4 字面量直连回归修复。
+> 2026-11-19 第一轮收口：VMess UDP（CommandUDP + xudp）、Sudoku UDP（UoT）、SS `udp-over-tcp`（UOT v1/v2）、
+> 本地 SOCKS5 UDP 域名/IPv6、HTTP 代理 `headers`、TrustTunnel H2/H3 公网受信证书 E2E、H2 主机名校验修复、
+> DIRECT 回环与 IPv6/IPv4 字面量直连回归修复。
+>
+> 2026-11-19 第二轮收口：通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify，BoringTLS 层 + Trojan/AnyTLS/HTTPS）、
+> ws headers/early data、gRPC user-agent/ping、SSR UDP（6 protocol × 3 cipher）、Hysteria2 realm、
+> MASQUE mtu/cc/cwnd/remote-dns/ip-stack、DoT 连接池、Snell 大流量/半关闭、ShadowTLS v3 目标站点证书链校验。
 
 ## 8. 验证资源（真实 VPS）
 
