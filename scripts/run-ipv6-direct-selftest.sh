@@ -19,7 +19,8 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Rule/RuleHitStore.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
   ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/PacketDispatcher.swift \
-  ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift ne/Merged/Net/DnsMessage.swift \
+  ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift \
+  ne/Merged/Net/DnsDoTConnection.swift ne/Merged/Net/DnsMessage.swift \
   ne/Merged/Net/SystemDNS.swift ne/Merged/Net/RejectResponder.swift \
   ne/Merged/Core/LatencyStore.swift \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \

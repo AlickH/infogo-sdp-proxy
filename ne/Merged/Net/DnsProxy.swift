@@ -609,22 +609,6 @@ final class DnsProxy {
         }
     }
 
-    private final class DoTState: @unchecked Sendable {
-        let lock = NSLock()
-        let sem = DispatchSemaphore(value: 0)
-        var sent = false
-        var finished = false
-        var result: Data?
-        func finish(_ data: Data?) {
-            lock.lock()
-            if finished { lock.unlock(); return }
-            finished = true
-            result = data
-            lock.unlock()
-            sem.signal()
-        }
-    }
-
     private final class DoHState: @unchecked Sendable {
         let lock = NSLock(); let sem = DispatchSemaphore(value: 0)
         var sent = false, finished = false
@@ -699,69 +683,21 @@ final class DnsProxy {
         return r
     }
 
-    private static func askDoT(server: String, query: Data, timeout: Int) -> Data? {
-        guard let url = URL(string: server), let host = url.host, !host.isEmpty else {
-            Diag.log("dns", "DoT 地址无效: \(server)"); return nil
-        }
-        guard let iface = PhysicalPath.shared.interface else {
-            Diag.log("dns", "DoT 无物理接口"); return nil
-        }
-        let tls = NWProtocolTLS.Options()
-        sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
-        let tcp = NWProtocolTCP.Options()
-        tcp.noDelay = true
-        let params = NWParameters(tls: tls, tcp: tcp)
-        params.requiredInterface = iface
-        let port = NWEndpoint.Port(rawValue: UInt16(url.port ?? 853)) ?? 853
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
-        let state = DoTState()
-        conn.stateUpdateHandler = { st in
-            switch st {
-            case .ready:
-                state.lock.lock()
-                if state.sent { state.lock.unlock(); return }
-                state.sent = true
-                state.lock.unlock()
-                var length = UInt16(query.count).bigEndian
-                var framed = Data(bytes: &length, count: 2)
-                framed.append(query)
-                conn.send(content: framed, completion: .contentProcessed { error in
-                    if error != nil { state.finish(nil); conn.cancel(); return }
-                    // DoT 是「2 字节长度 + 正文」的流式协议，正文完全可能
-                    // 和长度字节分在两个 TCP 段里到达。先精确读 2 字节，
-                    // 再按长度读满正文；不要只 receive 一次就假定整包到齐。
-                    conn.receive(minimumIncompleteLength: 2, maximumLength: 2) {
-                        head, _, _, error in
-                        guard error == nil, let head, head.count == 2 else {
-                            state.finish(nil); conn.cancel(); return
-                        }
-                        let len = Int(head[0]) << 8 | Int(head[1])
-                        guard len > 0 else {
-                            state.finish(nil); conn.cancel(); return
-                        }
-                        conn.receive(minimumIncompleteLength: len, maximumLength: len) {
-                            body, _, _, error in
-                            if error == nil, let body, body.count == len {
-                                state.finish(body)
-                            } else {
-                                state.finish(nil)
-                            }
-                            conn.cancel()
-                        }
-                    }
-                })
-            case .failed(let e):
-                Diag.log("dns", "DoT 连接失败 \(host):853 \(e)")
-                state.finish(nil); conn.cancel()
-            default:
-                break
-            }
-        }
-        conn.start(queue: .global(qos: .utility))
-        _ = state.sem.wait(timeout: .now() + TimeInterval(timeout + 1))
-        conn.cancel()
-        guard let result = state.result, validResponse(result, query: query) else {
-            Diag.log("dns", "DoT 无有效响应 \(host):853")
+    /// 向 DoT 上游发一次查询。
+    ///
+    /// 真正的连接复用、事务 ID 重映射与流水线在 `DoTConnectionPool`：这里
+    /// 只解析上游串并做最后的响应校验。保持同步返回，调用方（健康探测、
+    /// 直连解析、查询分流）语义不变。
+    ///
+    /// 可见性从 private 放宽到 internal 是**测试 seam**：自检直接编译本文件
+    /// 后调用同一条生产路径，不另写一份 DoT 客户端。生产语义不变。
+    static func askDoT(server: String, query: Data, timeout: Int) -> Data? {
+        guard let endpoint = DoTEndpoint.parse(server) else { return nil }
+        let result = DoTConnectionPool.shared.query(
+            endpoint: endpoint, query: query,
+            timeout: TimeInterval(max(1, timeout)))
+        guard let result, validResponse(result, query: query) else {
+            Diag.log("dns", "DoT 无有效响应 \(endpoint.label)")
             return nil
         }
         return result
@@ -960,7 +896,8 @@ final class DnsProxy {
     }
 
     /// 向单个上游发一次查询（同步、带 socket 超时）。
-    private static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
+    /// internal 是测试 seam：自检直接驱动同一条生产路径，不复制实现。
+    static func ask(server: String, query: Data, timeout: Int = 2) -> Data? {
         if server.hasPrefix("tls://") {
             return askDoT(server: server, query: query, timeout: timeout)
         }
@@ -1017,7 +954,7 @@ final class DnsProxy {
     }
 
     /// TCP DNS：2 字节长度前缀 + 报文。用于 TC=1 截断回退。
-    private static func askTCP(server: String, query: Data, timeout: Int) -> Data? {
+    static func askTCP(server: String, query: Data, timeout: Int) -> Data? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
