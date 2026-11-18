@@ -1,0 +1,146 @@
+import Foundation
+
+/// MITM 解密范围：Surge 风格的 host list。
+///
+/// ## 语义
+///
+/// ```text
+/// -*.apple.com      前缀 - 表示排除
+/// *.example.com     通配符，* / ? 可用，* 可以跨点
+/// api.example.com   裸主机名，默认只匹配 443
+/// api.example.com:8443
+/// example.com:0     0 表示任意端口
+/// ```
+///
+/// **顺序敏感、首条命中**：排除项必须写在前面，否则后面的通配规则会先把
+/// 它命中掉。这不是实现细节，而是 Surge 用户已经习惯的写法——照抄语义，
+/// 不发明「排除永远优先」的规则。
+///
+/// ## 为什么单独一个类型
+///
+/// 「要不要 MITM 这条连接」在数据面是每个连接一次的热路径，需要 O(条目数)
+/// 的顺序比对；同时它又是用户配置，必须能报出是哪一条命中的（排查时用户
+/// 问的第一个问题就是「我明明排除了，为什么还在解密」）。
+struct MITMHostList {
+    struct Entry: Equatable {
+        /// 原始写法，用于日志与 UI 回显。
+        let raw: String
+        /// 去掉 `-` 与端口后的模式。
+        let pattern: String
+        /// nil = 裸主机名（默认 443）；0 = 任意端口；其它 = 精确端口。
+        let port: UInt16?
+        let excluded: Bool
+    }
+
+    /// 按书写顺序保存。匹配时逐条比对，命中即返回。
+    let entries: [Entry]
+
+    /// 编译失败的行。**不静默丢弃**：一条写错的正则/通配符会让用户的排除
+    /// 失效，而这正是最危险的方向（本来不想解密的域名被解密）。
+    let invalid: [String]
+
+    init(lines: [String]) {
+        var parsed: [Entry] = []
+        var bad: [String] = []
+        for line in lines {
+            for piece in line.split(separator: ",", omittingEmptySubsequences: true) {
+                let item = piece.trimmingCharacters(in: .whitespaces)
+                guard !item.isEmpty else { continue }
+                if let entry = Self.parseEntry(item) {
+                    parsed.append(entry)
+                } else {
+                    bad.append(item)
+                }
+            }
+        }
+        self.entries = parsed
+        self.invalid = bad
+    }
+
+    /// 该主机是否要被 MITM 解密。
+    ///
+    /// - Parameters:
+    ///   - host: SNI，已小写、无尾点。
+    ///   - port: 连接的目标端口。
+    func shouldIntercept(host: String, port: UInt16) -> Bool {
+        decision(host: host, port: port)?.excluded == false
+    }
+
+    /// 命中的那一条；用于日志。`nil` 表示没有命中任何条目。
+    func decision(host: String, port: UInt16) -> Entry? {
+        let name = Self.normalize(host)
+        for entry in entries {
+            guard let entryPort = entry.port else {
+                // 裸主机名默认只作用于 443。其它端口要显式写出来：TLS 在
+                // 非标准端口上如果也按 443 处理，会把一堆本不该解密的
+                // 自定义协议当成 HTTPS。
+                if port != 443 { continue }
+                if WildcardMatch.matches(entry.pattern, name, caseSensitive: false) {
+                    return entry
+                }
+                continue
+            }
+            if entryPort != 0, entryPort != port { continue }
+            if WildcardMatch.matches(entry.pattern, name, caseSensitive: false) {
+                return entry
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 解析
+
+    /// 单条解析。非法返回 nil（由调用方汇总到 `invalid`）。
+    ///
+    /// 一个条目长这样：`[-]pattern[:port]`
+    static func parseEntry(_ raw: String) -> Entry? {
+        var body = raw
+        let excluded = body.hasPrefix("-")
+        if excluded { body.removeFirst() }
+        body = body.trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else { return nil }
+
+        let (pattern, port) = splitPort(body)
+        guard isValidPattern(pattern) else { return nil }
+        return Entry(raw: raw, pattern: pattern, port: port, excluded: excluded)
+    }
+
+    /// 拆出端口。只有**最后一个**冒号且其后面全是数字才算端口，
+    /// 这样 IPv6 字面量（`[::1]:443`）不会被误拆。
+    static func splitPort(_ body: String) -> (pattern: String, port: UInt16?) {
+        if body.hasPrefix("[") {
+            // [v6]:port
+            guard let close = body.firstIndex(of: "]") else { return (body, nil) }
+            let host = String(body[body.index(after: body.startIndex)..<close])
+            let rest = body[body.index(after: close)...]
+            guard rest.hasPrefix(":") else { return (host, nil) }
+            let digits = rest.dropFirst()
+            return (host, UInt16(digits))
+        }
+        guard let colon = body.lastIndex(of: ":"),
+              !body[body.startIndex..<colon].contains(":")
+        else { return (body, nil) }
+        let digits = body[body.index(after: colon)...]
+        guard !digits.isEmpty, digits.allSatisfy(\.isNumber),
+              let port = UInt16(digits) else {
+            return (body, nil)
+        }
+        return (String(body[..<colon]), port)
+    }
+
+    /// 通配符之外不允许出现正则元字符——写错时当作非法条目报出来，
+    /// 而不是变成「永远不匹配」的静默黑洞。
+    static func isValidPattern(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.utf8.count <= 255 else { return false }
+        // 只允许字母、数字、点、连字符、下划线、星号、问号和冒号（v6）。
+        let allowed = CharacterSet(charactersIn:
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_*?:")
+        return pattern.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    static func normalize(_ host: String) -> String {
+        var h = host.lowercased()
+        if h.hasSuffix(".") { h.removeLast() }
+        return h
+    }
+}

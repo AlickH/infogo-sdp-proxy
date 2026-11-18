@@ -1,0 +1,333 @@
+import Foundation
+
+/// MITM 纯逻辑层的自检：ClientHello 解析 / MITM host list / HTTP 头解析 / HTTP 规则。
+///
+/// 这些模块都**不依赖 NE、不依赖 BoringSSL 会话、不依赖 project.yml**，
+/// 所以可以用 `swiftc` 直接编译运行，不需要启动 VPN，也不需要签名的扩展。
+///
+/// 用法：`./scripts/run-mitm-selftest.sh`
+/// 退出码：0 = 全部通过；1 = 有失败。
+@main
+@MainActor
+struct MITMSelfTest {
+    private static var passed = 0
+    private static var failed = 0
+
+    private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
+        if ok {
+            passed += 1
+            print("  PASS  \(name)")
+        } else {
+            failed += 1
+            let extra = detail()
+            print("  FAIL  \(name)" + (extra.isEmpty ? "" : "  — \(extra)"))
+        }
+    }
+
+    static func main() {
+        print("== ClientHello ==")
+        testClientHello()
+        print("== MITM host list ==")
+        testHostList()
+        print("== HTTP/1 头 ==")
+        testHTTP1Head()
+        print("== HTTP 规则 ==")
+        testHTTPRules()
+        print("")
+        print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
+        exit(failed == 0 ? 0 : 1)
+    }
+
+    // MARK: - ClientHello
+
+    private static func testClientHello() {
+        // 1. 正常：SNI + ALPN + supported_versions
+        let hello = buildClientHello(sni: "example.com",
+                                     alpn: ["h2", "http/1.1"],
+                                     supportedVersions: [0x0304, 0x0303])
+        if case .hello(let info) = ClientHelloParser.parse(hello) {
+            check("解析 SNI", info.serverName == "example.com", "\(info.serverName ?? "nil")")
+            check("解析 ALPN", info.alpn == ["h2", "http/1.1"], "\(info.alpn)")
+            check("解析 supported_versions", info.supportedVersions == [0x0304, 0x0303],
+                  "\(info.supportedVersions)")
+            check("没有 ECH", !info.hasECH)
+            check("支持 h1.1", info.supportsHTTP11)
+            check("支持 h2", info.supportsH2)
+        } else {
+            check("解析正常 ClientHello", false, "结果不是 .hello")
+        }
+
+        // 2. 截断：只给前 12 字节，必须明确要更多，而不是猜或崩
+        let truncated = Data(hello.prefix(12))
+        check("截断返回 needMore", ClientHelloParser.parse(truncated) == .needMore)
+
+        // 3. 不是 TLS：以 "G" 开头的明文 HTTP
+        check("非 TLS 返回 notClientHello",
+              ClientHelloParser.parse(Data("GET / HTTP/1.1\r\n".utf8)) == .notClientHello)
+
+        // 4. 握手消息跨两个 TLS record —— 大 ClientHello 在后量子 key share 下很常见
+        let split = buildClientHello(sni: "split.example", alpn: ["http/1.1"],
+                                     supportedVersions: [0x0303], splitAcrossRecords: true)
+        if case .hello(let info) = ClientHelloParser.parse(split) {
+            check("跨 record 拼接", info.serverName == "split.example", "\(info.serverName ?? "nil")")
+        } else {
+            check("跨 record 拼接", false, "解析失败")
+        }
+
+        // 5. ECH：拿不到真实 SNI，只能 bypass
+        let ech = buildClientHello(sni: nil, alpn: ["http/1.1"],
+                                   supportedVersions: [0x0304], ech: true)
+        if case .hello(let info) = ClientHelloParser.parse(ech) {
+            check("识别 ECH", info.hasECH)
+            check("ECH 时没有 SNI", info.serverName == nil, "\(info.serverName ?? "nil")")
+        } else {
+            check("识别 ECH", false, "解析失败")
+        }
+
+        // 6. 只有 h2 的客户端：首期不能 MITM
+        let h2only = buildClientHello(sni: "grpc.example", alpn: ["h2"],
+                                      supportedVersions: [0x0304])
+        if case .hello(let info) = ClientHelloParser.parse(h2only) {
+            check("仅 h2 时不支持 h1.1", !info.supportsHTTP11)
+        } else {
+            check("仅 h2 时不支持 h1.1", false, "解析失败")
+        }
+
+        // 7. SNI 规范化：大写 + 尾点
+        let upper = buildClientHello(sni: "API.Example.COM.", alpn: [],
+                                     supportedVersions: [0x0303])
+        if case .hello(let info) = ClientHelloParser.parse(upper) {
+            check("SNI 归一化", info.serverName == "api.example.com", "\(info.serverName ?? "nil")")
+            check("无 ALPN 视为 h1.1", info.supportsHTTP11)
+        } else {
+            check("SNI 归一化", false, "解析失败")
+        }
+    }
+
+    // MARK: - host list
+
+    private static func testHostList() {
+        let list = MITMHostList(lines: [
+            "-*.apple.com",
+            "*.example.com",
+            "portonly.example.io:8443",
+            "any.example.net:0",
+            "plain.example.org",
+        ])
+        check("非法条目为空", list.invalid.isEmpty, "\(list.invalid)")
+
+        check("裸主机命中 443",
+              list.shouldIntercept(host: "plain.example.org", port: 443))
+        check("裸主机不命中 8443",
+              !list.shouldIntercept(host: "plain.example.org", port: 8443))
+        check("通配符命中子域",
+              list.shouldIntercept(host: "a.b.example.com", port: 443))
+        check("显式端口命中",
+              list.shouldIntercept(host: "portonly.example.io", port: 8443))
+        check("显式端口不命中 443",
+              !list.shouldIntercept(host: "portonly.example.io", port: 443))
+        check(":0 命中任意端口",
+              list.shouldIntercept(host: "any.example.net", port: 9999))
+        check("排除项生效",
+              !list.shouldIntercept(host: "x.apple.com", port: 443))
+        check("排除项不影响其它域",
+              list.shouldIntercept(host: "x.example.com", port: 443))
+
+        // 顺序敏感：通配符写在排除前面时，先命中通配符——这是 Surge 的语义，
+        // 要让排除生效必须把它写在前面。
+        let orderSensitive = MITMHostList(lines: ["*", "-secret.example.com"])
+        check("通配符在前时排除失效",
+              orderSensitive.shouldIntercept(host: "secret.example.com", port: 443))
+
+        let bad = MITMHostList(lines: ["ok.example.com", "bad host!"])
+        check("非法条目被报告", bad.invalid == ["bad host!"], "\(bad.invalid)")
+        check("非法条目不影响合法条目",
+              bad.shouldIntercept(host: "ok.example.com", port: 443))
+
+        check("大小写不敏感",
+              list.shouldIntercept(host: "PLAIN.EXAMPLE.ORG", port: 443))
+        check("尾点归一化",
+              list.shouldIntercept(host: "plain.example.org.", port: 443))
+    }
+
+    // MARK: - HTTP/1
+
+    private static func testHTTP1Head() {
+        let raw = "GET /path?a=1 HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Test/1.0\r\n\r\nBODY"
+        guard case .request(let req) = HTTP1HeadParser.parseRequest(Data(raw.utf8)) else {
+            check("解析 GET", false, "解析失败")
+            return
+        }
+        check("解析 GET", req.method == "GET" && req.target == "/path?a=1")
+        check("header 大小写不敏感查找", req.value("user-agent") == "Test/1.0")
+        check("headLength 切在头之后", req.headLength == raw.utf8.count - 4,
+              "\(req.headLength)")
+        check("组出完整 URL",
+              req.fullURL(scheme: "https") == "https://example.com/path?a=1",
+              req.fullURL(scheme: "https") ?? "nil")
+
+        // 只有半个头
+        check("缺结束空行返回 needMore",
+              HTTP1HeadParser.parseRequest(Data("GET / HTTP/1.1\r\nHost: a\r\n".utf8)) == .needMore)
+
+        // obs-fold：以空格开头的续行，明确拒绝
+        let folded = "GET / HTTP/1.1\r\nHost: a\r\n continuation\r\n\r\n"
+        if case .malformed = HTTP1HeadParser.parseRequest(Data(folded.utf8)) {
+            check("拒绝 obs-fold", true)
+        } else {
+            check("拒绝 obs-fold", false)
+        }
+
+        // 非默认端口要保留，默认端口要省略
+        let withPort = "GET /x HTTP/1.1\r\nHost: example.com:8443\r\n\r\n"
+        if case .request(let r) = HTTP1HeadParser.parseRequest(Data(withPort.utf8)) {
+            check("非默认端口保留",
+                  r.fullURL(scheme: "https") == "https://example.com:8443/x",
+                  r.fullURL(scheme: "https") ?? "nil")
+        } else {
+            check("非默认端口保留", false)
+        }
+        let defaultPort = "GET /x HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+        if case .request(let r) = HTTP1HeadParser.parseRequest(Data(defaultPort.utf8)) {
+            check("默认端口省略",
+                  r.fullURL(scheme: "https") == "https://example.com/x",
+                  r.fullURL(scheme: "https") ?? "nil")
+        } else {
+            check("默认端口省略", false)
+        }
+
+        // absolute-form（代理请求）
+        let absolute = "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        if case .request(let r) = HTTP1HeadParser.parseRequest(Data(absolute.utf8)) {
+            check("absolute-form 原样保留",
+                  r.fullURL(scheme: "http") == "http://example.com/a")
+        } else {
+            check("absolute-form 原样保留", false)
+        }
+
+        // 状态码
+        check("解析状态码", HTTP1HeadParser.parseStatusCode("HTTP/1.1 304 Not Modified") == 304)
+        check("非法状态码返回 nil", HTTP1HeadParser.parseStatusCode("HTTP/1.1 abc") == nil)
+    }
+
+    // MARK: - 规则
+
+    private static func testHTTPRules() {
+        let (compiled, errors) = HTTPRuleEngine.compile(lines: [
+            "DOMAIN-SUFFIX,example.com,PROXY",          // 连接级规则，这里应忽略
+            "USER-AGENT,MyApp/*,DIRECT",
+            "URL-REGEX,^https://api\\.example\\.com/v1/(a,b),REJECT",
+            "URL-REGEX,^https://old\\.example\\.com/,ProxyGroup",
+            "URL-REGEX,[unclosed,DIRECT",               // 正则非法，必须报错
+        ])
+        check("忽略连接级规则", compiled.match(url: "https://x.com/", userAgent: nil) == nil)
+        check("非法正则被报告", errors.count == 1, "\(errors)")
+
+        let uaHit = compiled.match(url: nil, userAgent: "MyApp/1.2 (iOS)")
+        check("UA 规则命中", uaHit?.policy == "DIRECT", "\(String(describing: uaHit?.policy))")
+
+        let uaMiss = compiled.match(url: nil, userAgent: "myapp/1.2")
+        check("UA 规则大小写敏感", uaMiss == nil, "\(String(describing: uaMiss))")
+
+        let commaPattern = compiled.match(url: "https://api.example.com/v1/a,b", userAgent: nil)
+        check("正则里的逗号不被切断", commaPattern?.policy == "REJECT",
+              "\(String(describing: commaPattern?.policy))")
+
+        let group = compiled.match(url: "https://old.example.com/x", userAgent: nil)
+        check("策略名解析为最后一段", group?.policy == "ProxyGroup",
+              "\(String(describing: group?.policy))")
+
+        // 顺序：UA 规则在前，同一请求同时命中 UA 与 URL 时取 UA
+        let both = compiled.match(url: "https://api.example.com/v1/a,b",
+                                  userAgent: "MyApp/2.0")
+        check("按书写顺序首条命中", both?.kind == .userAgent,
+              "\(String(describing: both?.kind))")
+
+        // 缺失 UA 时 UA 规则不命中，继续看 URL 规则
+        let noUA = compiled.match(url: "https://api.example.com/v1/a,b", userAgent: nil)
+        check("缺失 UA 时继续匹配 URL", noUA?.kind == .urlRegex)
+    }
+
+    // MARK: - 构造 ClientHello
+
+    /// 手搓一个合法 ClientHello。测试不依赖任何外部库，也方便构造边界情况。
+    private static func buildClientHello(sni: String?,
+                                         alpn: [String],
+                                         supportedVersions: [UInt16],
+                                         ech: Bool = false,
+                                         splitAcrossRecords: Bool = false) -> Data {
+        var extensions = Data()
+
+        if let sni {
+            var entry = Data([0x00])                     // host_name
+            let name = Data(sni.utf8)
+            entry.append(contentsOf: [UInt8(name.count >> 8), UInt8(name.count & 0xff)])
+            entry.append(name)
+            var ext = Data([UInt8(entry.count >> 8), UInt8(entry.count & 0xff)])
+            ext.append(entry)
+            extensions.append(tlsExtension(type: 0x0000, body: ext))
+        }
+
+        if !alpn.isEmpty {
+            var list = Data()
+            for proto in alpn {
+                let bytes = Data(proto.utf8)
+                list.append(UInt8(bytes.count))
+                list.append(bytes)
+            }
+            var ext = Data([UInt8(list.count >> 8), UInt8(list.count & 0xff)])
+            ext.append(list)
+            extensions.append(tlsExtension(type: 0x0010, body: ext))
+        }
+
+        if !supportedVersions.isEmpty {
+            var ext = Data([UInt8(supportedVersions.count * 2)])
+            for v in supportedVersions {
+                ext.append(contentsOf: [UInt8(v >> 8), UInt8(v & 0xff)])
+            }
+            extensions.append(tlsExtension(type: 0x002b, body: ext))
+        }
+
+        if ech {
+            extensions.append(tlsExtension(type: 0xfe0d, body: Data(repeating: 0x00, count: 8)))
+        }
+
+        var body = Data([0x03, 0x03])                     // legacy_version = TLS 1.2
+        body.append(Data(repeating: 0x00, count: 32))     // random
+        body.append(0x00)                                 // session_id 长度
+        body.append(contentsOf: [0x00, 0x02, 0x13, 0x01]) // cipher_suites
+        body.append(contentsOf: [0x01, 0x00])             // compression_methods
+        body.append(contentsOf: [UInt8(extensions.count >> 8),
+                                 UInt8(extensions.count & 0xff)])
+        body.append(extensions)
+
+        var handshake = Data([0x01])
+        let length = body.count
+        handshake.append(contentsOf: [UInt8((length >> 16) & 0xff),
+                                      UInt8((length >> 8) & 0xff),
+                                      UInt8(length & 0xff)])
+        handshake.append(body)
+
+        guard splitAcrossRecords, handshake.count > 20 else {
+            return record(payload: handshake)
+        }
+        // 故意在握手消息中间切开，验证跨 record 拼接
+        let split = 20
+        return record(payload: handshake.prefix(split))
+             + record(payload: handshake.suffix(from: split))
+    }
+
+    private static func tlsExtension(type: UInt16, body: Data) -> Data {
+        var out = Data([UInt8(type >> 8), UInt8(type & 0xff),
+                        UInt8(body.count >> 8), UInt8(body.count & 0xff)])
+        out.append(body)
+        return out
+    }
+
+    private static func record(payload: Data) -> Data {
+        var out = Data([0x16, 0x03, 0x01,
+                        UInt8(payload.count >> 8), UInt8(payload.count & 0xff)])
+        out.append(payload)
+        return out
+    }
+}

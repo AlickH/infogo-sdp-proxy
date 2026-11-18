@@ -298,14 +298,16 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 ne/MITM/
   MITMCoordinator.swift       MITM 总开关、host list、bypass、QUIC 阻断、状态
   CertificateAuthority.swift  CA 生成/加载/签发/信任检查/轮换
-  ClientHello.swift           SNI / ALPN / ECH / 版本解析（不消费字节）
+  ClientHello.swift           SNI / ALPN / ECH / 版本解析（不消费字节）  ✅ 已有
+  MITMHostList.swift          解密范围：Surge host list 语义、顺序敏感  ✅ 已有
   TLSSession.swift            BoringSSL 会话（client/server 共用封装）
   TLSServer.swift             TLS 服务端：SNI 选证书、ALPN、handshake
   TLSClient.swift             TLS 客户端：SNI/ALPN、系统根校验
   TLSChannel.swift            TLS over fd/stream、socketpair 桥
 
 ne/HTTP/
-  HTTP1Codec.swift            h1 请求/响应解析与序列化
+  HTTP1Head.swift             h1 请求头解析/序列化（不碰 body）         ✅ 已有
+  HTTP1Codec.swift            h1 响应头 + body 分帧（下一步）
   HTTP2Codec.swift            h2 帧、HPACK、流控、stream 状态
   HTTPTransaction.swift       请求/响应事务模型
   HTTPEngine.swift            每连接 h1/h2 循环 + pipeline
@@ -323,12 +325,15 @@ ne/Capture/
   BodyStore.swift             body 落盘、截断、脱敏
   HARExport.swift             HAR 1.2 导出
 
-ne/Rules/
-  HTTPRuleEngine.swift        USER-AGENT / URL-REGEX / METHOD / HEADER（请求）；
-                              STATUS（响应，只用于抓包/改写/记录）
+ne/Merged/Rule/               （复用现有规则目录，不新开 ne/Rules）
+  WildcardMatch.swift         通配符匹配，UA/host list/域名共用            ✅ 已有
+  HTTPRuleEngine.swift        USER-AGENT / URL-REGEX 编译与匹配           ✅ 已有
   FilterList.swift            域名/URL 过滤列表（ABP 子集）
   RewriteRule.swift           重写规则编译与匹配
 ```
+
+`METHOD` / `HEADER` 规则暂不做：先用 UA + URL 覆盖实际需求，避免规则种类先于
+事务层铺开。
 
 首期只落 `MITM/`、`HTTP/` 的 h1 部分、`Capture` 的最近请求、`Rules` 的
 UA/URL-REGEX；h2、会话、重写按阶段加。
@@ -336,7 +341,20 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 现有 `HPACKEncoder` 只做静态表 + literal，合法但编码体积大；首期可接受，
 需要时再补 Huffman/动态表。`HPACKDecoder` 已支持动态表和 Huffman 解码，可以复用。
 
-### 5.2 改造
+### 5.2 已完成（P0 纯逻辑）
+
+| 文件 | 内容 | 验证 |
+|---|---|---|
+| `ne/MITM/ClientHello.swift` | SNI/ALPN/ECH/版本解析，支持跨 TCP 段与跨 TLS record，越界不崩 | `Tools/MITMSelfTest.swift`，并用真实 OpenSSL ClientHello（1572 字节）手测 |
+| `ne/MITM/MITMHostList.swift` | Surge host list：`-` 排除、`*`/`?`、裸主机默认 443、`:0`、顺序敏感 | 同上 |
+| `ne/HTTP/HTTP1Head.swift` | 请求行 + 头解析、大小写不敏感查找、`fullURL` 还原、序列化 | 同上 |
+| `ne/Merged/Rule/WildcardMatch.swift` | 一份通配符实现，替换三处各自为政的版本 | 同上 |
+| `ne/Merged/Rule/HTTPRuleEngine.swift` | `USER-AGENT` / `URL-REGEX` 编译与匹配，正则含逗号、非法正则报错 | 同上 |
+
+跑法：`./scripts/run-mitm-selftest.sh`（swiftc 直接编译，不启动 VPN、不经过
+`project.yml`）。这些文件**还没有加进 NE target**，等接入阶段再登记工程。
+
+### 5.3 改造
 
 | 模块 | 改造 |
 |---|---|
@@ -353,7 +371,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `HTTP2TLS.mm` | 拆连接/会话；加服务端；支持 over-stream |
 | `project.yml` | 新增文件同步到 NE target；Keychain access group 同步到 App/NE；验证两个 target 编译 |
 
-### 5.3 依赖方向
+### 5.4 依赖方向
 
 ```text
 MergedProvider / StreamProxyEngine / LocalProxyServer
@@ -803,7 +821,7 @@ UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是�
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
-| **P0 基础设施** | `IngressStream`、ClientHello 解析、TLS 连接/会话拆分、连接/事务双模型、配置骨架 | 非 MITM 透传字节不变；两个入口不回归 |
+| **P0 基础设施** | `IngressStream`、ClientHello 解析 ✅、host list ✅、h1 头解析 ✅、HTTP 规则 ✅、TLS 连接/会话拆分、连接/事务双模型、配置骨架 | 非 MITM 透传字节不变；两个入口不回归；纯逻辑部分由 `run-mitm-selftest.sh` 覆盖 |
 | **P1 h1 MITM** | CA/leaf、TLS 服务端/客户端、h1 codec、host list、ALPN h1.1、命中 host 的 QUIC 阻断、上游 h1.1、请求级最近列表（头/状态/耗时）、UA/URL-REGEX | curl/Safari HTTPS 能看到 URL/状态；URL 阻断生效；pinning host bypass 正常 |
 | **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
 | **P3 抓包** | 会话、过滤器、body、HAR、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
