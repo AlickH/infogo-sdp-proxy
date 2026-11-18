@@ -1369,6 +1369,8 @@ final class SudokuSession: @unchecked Sendable {
         }
         return out
     }
+
+    func cancel() { transport.cancel() }
 }
 
 // MARK: - KIP 客户端握手
@@ -1379,6 +1381,7 @@ enum SudokuKIPWire {
     static let serverHello: UInt8 = 0x02
     static let openTCP: UInt8 = 0x10
     static let startMux: UInt8 = 0x11
+    static let startUoT: UInt8 = 0x12
     static let featAll: UInt32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)
 
     static func frame(type: UInt8, payload: Data) -> Data {
@@ -1463,6 +1466,17 @@ enum SudokuClient {
         try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.startMux,
                                                        payload: Data())))
         return SudokuMuxSession(session: session)
+    }
+
+    /// UoT：握手后发 StartUoT，之后这条会话只承载 UDP 数据报帧
+    /// （见 SudokuUDPTransport）。UoT 与 multiplex 互斥：服务端在读到
+    /// StartUoT 后不再解析 mux 帧。
+    static func connectUDP(_ cfg: SudokuClientConfig,
+                           timeout: TimeInterval = 15) throws -> SudokuSession {
+        let session = try handshake(cfg, timeout: timeout)
+        try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.startUoT,
+                                                       payload: Data())))
+        return session
     }
 
     static func handshake(_ cfg: SudokuClientConfig,
@@ -1748,6 +1762,21 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// UoT 的 UDP 承载：每次调用新建一条 StartUoT 会话（与 mihomo 的
+    /// sudoku outbound 一致，UDP 不复用 mux 会话）。host/port 是目标，
+    /// 数据报帧里每条都带同样目标地址。
+    ///
+    /// 该接口是同步的，握手失败返回 nil；失败原因写日志，不静默降级成 TCP。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard let clientConfig else {
+            SDPDialerLog.log("sudoku udp 配置无效：\(configError ?? "unknown")")
+            return nil
+        }
+        return SudokuUDPTransport.make(config: clientConfig,
+                                       targetHost: host, targetPort: port)
     }
 
     /// 取当前可用 mux 会话；会话已失效时新建。

@@ -59,6 +59,7 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     Tools/SudokuSelfTestSupport.swift \
     ne/Proxy/SDP/SDPDialer.swift ne/Proxy/Sudoku/SudokuDialer.swift ne/Proxy/Sudoku/SudokuTunnel.swift ne/Proxy/Sudoku/SudokuMultiplex.swift \
+    ne/Proxy/Sudoku/SudokuUDP.swift \
     ne/Proxy/Sudoku/SudokuEd25519.swift ne/Proxy/Mieru/MieruDialer.swift ne/Proxy/Mieru/MieruLowEntropy.swift \
     ne/Proxy/Mieru/MieruTrafficPattern.swift ne/Proxy/Mieru/MieruUDPTransport.swift \
     ne/Proxy/Core/SOCKS5Address.swift \

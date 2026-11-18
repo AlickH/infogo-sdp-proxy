@@ -44,11 +44,11 @@ struct SudokuSelfTest {
             exit(0)
         }
         guard let portText = env["SUDOKU_PORT"], let port = UInt16(portText),
-              let targetText = env["SUDOKU_TARGET_PORT"], let targetPort = UInt16(targetText),
               let key = env["SUDOKU_KEY"] else {
-            print("FAIL 缺少 SUDOKU_PORT / SUDOKU_TARGET_PORT / SUDOKU_KEY")
+            print("FAIL 缺少 SUDOKU_PORT / SUDOKU_KEY")
             exit(1)
         }
+        let udpMode = env["SUDOKU_UDP"] == "1"
         if env["SUDOKU_TLS_CHECK"] == "1" {
             do {
                 let tcp = try ByteTCP(host: "example.com", port: 443, tls: true,
@@ -73,6 +73,16 @@ struct SudokuSelfTest {
         let pureDownlink = env["SUDOKU_PURE"] == "1"
         let tableType = env["SUDOKU_TABLE"] ?? "prefer_entropy"
         let aead = env["SUDOKU_AEAD"] ?? "chacha20-poly1305"
+        let targetPort: UInt16
+        if udpMode {
+            targetPort = 0
+        } else {
+            guard let targetText = env["SUDOKU_TARGET_PORT"], let t = UInt16(targetText) else {
+                print("FAIL 缺少 SUDOKU_TARGET_PORT")
+                exit(1)
+            }
+            targetPort = t
+        }
 
         var fields: [String: String] = [
             "server": "127.0.0.1",
@@ -111,6 +121,11 @@ struct SudokuSelfTest {
             aeadMethod: aead, tableType: tableType, customTable: "",
             paddingMin: 2, paddingMax: 7, pureDownlink: pureDownlink,
             mask: maskConfig)
+
+        if udpMode {
+            runUDP(dialer: dialer, mode: mode, port: port, key: key, env: env)
+            exit(0)
+        }
 
         if useMux {
             runMultiplex(dialer: dialer, targetPort: targetPort, mode: mode)
@@ -271,4 +286,135 @@ private func runMultiplex(dialer: SudokuDialer, targetPort: UInt16, mode: String
     b.cancel()
     print("PASS sudoku multiplex mode=\(mode) 200000B/7000B 双逻辑流交错回显一致")
     exit(0)
+}
+
+// MARK: - UoT（UDP over Sudoku tunnel）
+
+/// Sudoku UDP 自检：通过 SudokuDialer 的 UoT 承载发数据报，校验回程字节与
+/// 回包地址。目标覆盖 IPv4 与域名（域名由服务端 hosts 静态映射解析）。
+private func runUDP(dialer: SudokuDialer, mode: String, port: UInt16, key: String,
+                    env: [String: String]) {
+    guard let echoText = env["SUDOKU_UDP_TARGET_PORT"], let echoPort = UInt16(echoText) else {
+        print("FAIL 缺少 SUDOKU_UDP_TARGET_PORT")
+        exit(1)
+    }
+    let domain = (env["SUDOKU_UDP_DOMAIN"] ?? "").trimmingCharacters(in: .whitespaces)
+    var targets: [(label: String, host: String)] = [("IPv4", "127.0.0.1")]
+    if !domain.isEmpty {
+        targets.append(("域名", domain))
+    }
+    for target in targets {
+        runUDPTarget(dialer: dialer, mode: mode, label: target.label,
+                     host: target.host, echoPort: echoPort)
+    }
+    runUDPCloseSemantics(dialer: dialer, echoPort: echoPort)
+    runUDPRejection(port: port, key: key)
+}
+
+private func runUDPTarget(dialer: SudokuDialer, mode: String, label: String,
+                          host: String, echoPort: UInt16) {
+    guard let transport = dialer.udpTransport(host: host, port: echoPort, queue: .global()) else {
+        print("FAIL sudoku UDP \(label) 目标 \(host):\(echoPort) 无法建立 UoT 会话")
+        exit(1)
+    }
+    defer { transport.close() }
+    // 回包地址是 UDP echo 的套接字地址：目标无论写 IP 还是域名，服务端
+    // 解析后回程都应来自 127.0.0.1:<echoPort>。
+    let expectedAddress = "127.0.0.1:\(echoPort)"
+
+    for size in [32, 1200, 8192] {
+        let payload = pattern(size, UInt8(truncatingIfNeeded: size))
+        if let error = transport.send(payload, host: host, port: echoPort) {
+            print("FAIL sudoku UDP \(label) \(size)B 发送失败: \(error)")
+            exit(1)
+        }
+        guard let reply = udpReceive(transport, timeout: 20) else {
+            print("FAIL sudoku UDP \(label) \(size)B 接收失败/超时")
+            exit(1)
+        }
+        guard reply.payload == payload else {
+            print("FAIL sudoku UDP \(label) \(size)B 回程不一致（收到 \(reply.payload.count)B）")
+            exit(1)
+        }
+        guard reply.address == expectedAddress else {
+            print("FAIL sudoku UDP \(label) \(size)B 回包地址错误：\(reply.address)"
+                  + "（期望 \(expectedAddress)）")
+            exit(1)
+        }
+    }
+
+    // 数据报边界：连续两帧不能粘连或拆开，先后顺序保持。
+    let first = pattern(32, 0x11)
+    let second = pattern(1200, 0x77)
+    if let error = transport.send(first, host: host, port: echoPort) {
+        print("FAIL sudoku UDP \(label) 边界帧 A 发送失败: \(error)")
+        exit(1)
+    }
+    if let error = transport.send(second, host: host, port: echoPort) {
+        print("FAIL sudoku UDP \(label) 边界帧 B 发送失败: \(error)")
+        exit(1)
+    }
+    guard let replyA = udpReceive(transport, timeout: 20), replyA.payload == first else {
+        print("FAIL sudoku UDP \(label) 边界帧 A 回程不一致")
+        exit(1)
+    }
+    guard let replyB = udpReceive(transport, timeout: 20), replyB.payload == second else {
+        print("FAIL sudoku UDP \(label) 边界帧 B 回程不一致")
+        exit(1)
+    }
+
+    print("PASS sudoku UoT mode=\(mode) \(label) 目标 \(host):\(echoPort) "
+          + "32/1200/8192B 回程一致，回包地址 \(expectedAddress)，连续两帧边界正确")
+}
+
+/// 关闭后必须明确拒绝，而不是让调用方以为还能收发。
+private func runUDPCloseSemantics(dialer: SudokuDialer, echoPort: UInt16) {
+    guard let transport = dialer.udpTransport(host: "127.0.0.1", port: echoPort,
+                                              queue: .global()) else {
+        print("FAIL sudoku UDP 关闭语义用例无法建立会话")
+        exit(1)
+    }
+    transport.close()
+    guard transport.receive() == nil else {
+        print("FAIL sudoku UDP close 后 receive 仍返回数据")
+        exit(1)
+    }
+    guard transport.send(Data([0x01]), host: "127.0.0.1", port: echoPort) != nil else {
+        print("FAIL sudoku UDP close 后 send 未报错")
+        exit(1)
+    }
+    print("PASS sudoku UDP close 后 receive 返回 nil、send 明确报错")
+}
+
+/// 不支持的配置必须显式拒绝：supports() 为 false 时 udpTransport 返回 nil，
+/// 不能悄悄给出一条 UDP 会话。
+private func runUDPRejection(port: UInt16, key: String) {
+    let unsupported: [String: String] = [
+        "server": "127.0.0.1",
+        "port": "\(port)",
+        "key": key,
+        "aead-method": "aes-256-gcm",
+    ]
+    guard !SudokuDialer.supports(config: unsupported, maps: [:]) else {
+        print("FAIL sudoku supports() 接受了不支持的 aead-method")
+        exit(1)
+    }
+    let dialer = SudokuDialer(name: "sudoku-selftest-bad", config: unsupported, maps: [:])
+    guard dialer.udpTransport(host: "127.0.0.1", port: 9, queue: .global()) == nil else {
+        print("FAIL sudoku 不支持的配置仍返回了 UDP transport")
+        exit(1)
+    }
+    print("PASS sudoku UDP 不支持的 aead-method 被明确拒绝（supports=false，udpTransport=nil）")
+}
+
+private func udpReceive(_ transport: UDPFlowTransport,
+                        timeout: TimeInterval) -> (payload: Data, address: String)? {
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = Box<(payload: Data, address: String)?>(nil)
+    DispatchQueue.global().async {
+        box.set(transport.receive())
+        semaphore.signal()
+    }
+    guard semaphore.wait(timeout: .now() + timeout) == .success else { return nil }
+    return box.get
 }
