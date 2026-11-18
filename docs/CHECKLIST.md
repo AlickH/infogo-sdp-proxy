@@ -43,8 +43,8 @@
 - [x] HTTP/2 PUT 形态
 - [x] ws early data（`Sec-WebSocket-Protocol` 形态）
 - [x] 未实现修饰器 maps 明确拒绝
-- [ ] HTTP/1.1 obfs 形态（框架已写，响应头 AEAD 未打通，`supports()` 明确拒绝）
-- [x] `http-opts.headers` / `ws-opts.headers` 明确拒绝（未展开）
+- [x] HTTP/1.1 obfs 形态（`network: http`；http-opts method/path/host/headers（含 headers.Host 覆盖）；真实 sing-box v1.14.4 v2rayhttp 服务端 64/1200/8192/65536B + 4 负向，`scripts/run-vmess-http-obfs-selftest.sh`；注意 Xray 已移除 HTTP/1.1 obfs、v2ray-core 的 `http` 已是 h2 语义）
+- [x] `http-opts.headers`（headers.<Name> 还原为真实请求头 + Host 覆盖；ws-opts.headers 由 TransportLayer 另行实现）
 - [x] early data 追加到 path 的独立 E2E
 - [ ] REALITY
 - [ ] ShadowTLS / Restls / JLS / TLSMirror / mKCP / Mekya
@@ -245,13 +245,11 @@
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
 - [!] **Hysteria v1 faketcp**：官方 v1 的 macOS 构建里 faketcp 是 `tcp_stub.go`（`!linux` 返回 not supported），平台无法实现；客户端明确拒绝，不能算完成。
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
-- [!] **VMess HTTP/1.1 obfs**：框架存在但响应头 AEAD 校验失败，当前 `supports()` 明确拒绝，不能算完成。
 - [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
 - [!] **部分服务端需要自建**：ShadowQUIC datagram、GostRelay UDP 等需要对应服务端或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
 ## 7. 当前在跑 / 待收口
 
-- [ ] VMess HTTP/1.1 obfs（AEAD 未打通，当前明确拒绝）
 - [ ] TrustTunnel `client-fingerprint` / `ech-opts`（BoringTLS 通用层已就绪，TrustTunnel 的 H2/H3 TLS 栈未接线）
 - [ ] Restls / JLS / client-fingerprint / TLSMirror / 通用 ECH 其余协议接线
 - [ ] Hysteria2 ECH / client-fingerprint

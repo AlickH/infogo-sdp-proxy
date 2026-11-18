@@ -111,9 +111,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         let network = (config["network"] ?? "tcp").lowercased()
         let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
         guard allowed.contains(network) else { return false }
-        // HTTP/1.1 obfs 还没打通（响应头 AEAD 校验失败）；在修好前
-        // 必须明确拒绝，不能注册后再静默按 h2 走。
-        if network == "http" { return false }
+        // HTTP/1.1 obfs（mihomo/Xray 的 `network: http`）：首包是 HTTP 请求
+        // body，响应头之后是裸 VMess 流（见 VMessHTTP11）。http-opts 里有
+        // 无法安全写进请求头的取值时明确拒绝，不能静默改成别的请求。
+        if network == "http",
+           Self.httpObfsValidationError(config: config, maps: maps) != nil {
+            return false
+        }
 
         let early = Self.earlyData(config: config, maps: maps)
         if early.max < 0 { return false }
@@ -252,6 +256,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     }
 
     /// HTTP/1.1 伪装传输的请求行/目标/额外头。
+    ///
+    /// `http-opts` 的 `method` / `path` / `host` 是保留键；`headers` 因为
+    /// Profile 的 maps 只有两层，被解析器拍平成 `headers.<Name>`（见
+    /// ProfileYAML 的 FlowMap），这里按前缀还原成真正的请求头。`headers.Host`
+    /// 按 mihomo 的语义覆盖请求行的 Host，不再多写一个 Host 头。
     private var httpObfsOptions: (method: String, path: String, host: String,
                                   headers: [(String, String)]) {
         let opts = maps["http-opts"] ?? [:]
@@ -265,15 +274,48 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if !path.hasPrefix("/") { path = "/" + path }
         var host = (opts["host"] ?? config["http-host"] ?? "").trimmingCharacters(in: .whitespaces)
         if host.isEmpty { host = config["sni"] ?? config["servername"] ?? server }
+
         var headers: [(String, String)] = []
         let reserved = ["method", "path", "host", "headers"]
         for (key, value) in opts.sorted(by: { $0.key < $1.key }) {
-            guard !reserved.contains(key.lowercased()),
-                  !value.isEmpty,
-                  !value.contains("\r"), !value.contains("\n") else { continue }
+            // 注意 String.contains("\r")：CRLF 是一个 grapheme cluster，单字符
+            // 的 "\r" 匹配不到它；必须按 Character.isNewline / 字符集判断。
+            guard !value.isEmpty,
+                  value.rangeOfCharacter(from: .newlines) == nil else { continue }
+            if key.lowercased().hasPrefix("headers.") {
+                let name = String(key.dropFirst("headers.".count))
+                guard !name.isEmpty, !name.contains(":"), !name.contains(" "),
+                      name.rangeOfCharacter(from: .newlines) == nil else { continue }
+                if name.lowercased() == "host" {
+                    host = value
+                } else {
+                    headers.append((name, value))
+                }
+                continue
+            }
+            guard !reserved.contains(key.lowercased()) else { continue }
             headers.append((key, value))
         }
         return (method, path, host, headers)
+    }
+
+    /// `http-opts` 里有不能安全写进 HTTP 请求头的取值时返回错误描述。
+    static func httpObfsValidationError(config: [String: String],
+                                       maps: [String: [String: String]]) -> String? {
+        let opts = maps["http-opts"] ?? [:]
+        for (key, value) in opts {
+            let lower = key.lowercased()
+            if lower == "method" || lower == "path" || lower == "host"
+                || lower.hasPrefix("headers.") {
+                if value.rangeOfCharacter(from: .newlines) != nil {
+                    return "http-opts.\(key) 含换行"
+                }
+            }
+            if lower == "method", value.trimmingCharacters(in: .whitespaces).isEmpty {
+                return "http-opts.method 为空"
+            }
+        }
+        return nil
     }
 
     /// 请求头明文（AEAD 与旧认证共用）。
@@ -1071,21 +1113,30 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
         let needHead = !receivedHead
         lock.unlock()
         if needHead {
-            readHead()
+            readHead(maximumLength: maximumLength)
         } else {
             // 响应头已经消费完，后续就是裸 VMess 字节流；直接读底层。
-            // 之前这里不再发起 read，导致服务器发来数据也永远不回调。
-            inner.receive(maximumLength: maximumLength) { [weak self] data, done, error in
-                guard let self else { return }
-                self.lock.lock()
-                self.waiting = nil
-                self.lock.unlock()
-                completion(data, done, error)
-            }
+            readRaw(maximumLength: maximumLength)
         }
     }
 
-    private func readHead() {
+    /// 读响应头之后的裸 VMess 字节流。
+    private func readRaw(maximumLength: Int) {
+        lock.lock()
+        guard let completion = waiting else { lock.unlock(); return }
+        lock.unlock()
+        inner.receive(maximumLength: maximumLength) { [weak self] data, done, error in
+            guard let self else { return }
+            self.lock.lock()
+            // fail() 可能已经清掉等待并回调过，避免二次回调。
+            let stillPending = self.waiting != nil
+            self.waiting = nil
+            self.lock.unlock()
+            if stillPending { completion(data, done, error) }
+        }
+    }
+
+    private func readHead(maximumLength: Int) {
         lock.lock()
         if receivedHead || readingHead { lock.unlock(); return }
         readingHead = true
@@ -1094,7 +1145,10 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             if let error {
-                self.lock.unlock(); self.fail(error); return
+                self.readingHead = false
+                self.lock.unlock()
+                self.fail(error)
+                return
             }
             if let data, !data.isEmpty {
                 self.headerBuffer.append(data)
@@ -1104,44 +1158,65 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
                     self.headerBuffer.removeAll()
                     self.receivedHead = true
                     self.readingHead = false
-                    self.inbound = rest
-                    let completion = self.waiting; self.waiting = nil
-                    self.lock.unlock()
-                    if !self.isSuccess(head) {
-                        self.fail(DialerError.rejected("vmess http 响应不是 2xx"))
+                    let completion = self.waiting
+                    self.waiting = nil
+                    guard let code = Self.statusCode(head), (200..<300).contains(code) else {
+                        // 非 2xx：必须把错误交给等待中的 receive。修复前这里
+                        // 先把 waiting 取走又走 fail()（此时 waiting 已是 nil），
+                        // 调用方的回调被丢掉，表现为连接挂死而不是明确失败。
+                        let error = DialerError.rejected(
+                            "vmess http 响应不是 2xx（"
+                            + "\(Self.statusCode(head).map(String.init) ?? "无法解析")）")
+                        self.failure = error
+                        self.finished = true
+                        let handler = self._onFailure
+                        self.lock.unlock()
+                        completion?(nil, false, error)
+                        handler?(error)
                         return
                     }
                     if let completion {
                         if !rest.isEmpty {
-                            let n = min(rest.count, 1 << 20)
+                            // 关键：按本次 receive 请求的长度精确交付。响应头
+                            // 之后紧跟的就是 VMess 响应头（AEAD 记录），多给
+                            // 一个字节都会让 AEAD 校验失败；多读的留在 inbound。
+                            let n = min(rest.count, max(1, maximumLength))
                             let chunk = Data(rest.prefix(n))
-                            self.lock.lock(); self.inbound.removeFirst(n); self.lock.unlock()
+                            self.inbound = Data(rest.dropFirst(n))
+                            self.lock.unlock()
                             completion(chunk, false, nil)
                         } else {
-                            self.receive(maximumLength: 1 << 20, completion: completion)
+                            // 头之后还没有数据：把等待挂回去，继续读裸流。
+                            self.waiting = completion
+                            self.lock.unlock()
+                            self.readRaw(maximumLength: maximumLength)
                         }
+                    } else {
+                        self.inbound = rest
+                        self.lock.unlock()
                     }
                     return
                 }
                 self.lock.unlock()
-                self.readHead()
+                self.readHead(maximumLength: maximumLength)
                 return
             }
             if done {
+                self.readingHead = false
                 self.lock.unlock()
                 self.fail(DialerError.transport("vmess http 响应头不完整"))
             } else {
                 self.lock.unlock()
-                self.readHead()
+                self.readHead(maximumLength: maximumLength)
             }
         }
     }
 
-    private func isSuccess(_ head: Data) -> Bool {
-        guard let text = String(data: head.prefix(128), encoding: .isoLatin1),
-              let status = text.split(separator: " ", maxSplits: 2).dropFirst().first,
-              let code = Int(status) else { return false }
-        return (200..<300).contains(code)
+    private static func statusCode(_ head: Data) -> Int? {
+        guard let text = String(data: head.prefix(128), encoding: .isoLatin1) else {
+            return nil
+        }
+        return text.split(separator: " ", maxSplits: 2).dropFirst().first.flatMap { Int($0) }
     }
 
     private func fail(_ error: Error) {

@@ -6,9 +6,13 @@
 //   vmess-selftest --udp <server> <port> <uuid> <alterId> <cipher> \
 //                  <targetHost> <targetPort> <size> <plain|xudp> [network] [ws-path|grpc-service]
 //   vmess-selftest --vector
+//   vmess-selftest --http <server> <port> <uuid> <alterId> <cipher> \
+//                  <targetHost> <targetPort> <totalBytes> <path> [method] [host] [headers]
 //   vmess-selftest --variants    （supports() 接受/拒绝语义）
 //
 // TCP：通过 VMess 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+// HTTP：`network: http` 的 HTTP/1.1 obfs；path/method/host 来自 http-opts，
+//      headers 用 `Name: value; Name2: value2` 给出（内部拍平成 headers.<Name>）。
 // UDP：取 VMessDialer.udpTransport（CommandUDP 或 xudp），向本地 UDP echo
 //      连发两条 size 字节的数据报，逐字节比对回包并检查回包地址与端口。
 
@@ -129,7 +133,90 @@ func runVariantCheck() -> Bool {
           xudpAndPacketAddr, want: true)
     check("reality-opts 修饰器拒绝", base,
           maps: ["reality-opts": ["public-key": "x"]], want: false)
+    var http = base; http["network"] = "http"
+    check("network=http（HTTP/1.1 obfs）", http, want: true)
+    check("network=http + http-opts", http,
+          maps: ["http-opts": ["method": "POST", "path": "/post",
+                               "host": "post.example",
+                               "headers.X-Test": "hello"]], want: true)
+    check("network=http + http-opts.method 含 CRLF 拒绝", http,
+          maps: ["http-opts": ["method": "GET\r\nX-Evil: 1"]], want: false)
+    var httpHeaderCRLF = base; httpHeaderCRLF["network"] = "http"
+    check("network=http + http-opts.headers 含 CRLF 拒绝", httpHeaderCRLF,
+          maps: ["http-opts": ["headers.X-Test": "a\r\nX-Evil: 1"]], want: false)
     return ok
+}
+
+/// 建立连接后跑一次「发 total 字节、逐字节校验回显」的流测试。
+func runStreamProbe(dialer: VMessDialer, targetHost: String, targetPort: UInt16,
+                    total: Int, label: String) -> Int32 {
+    let queue = DispatchQueue(label: "vmess.selftest")
+    let slot = RunnerSlot()
+    dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
+        switch result {
+        case .failure(let error):
+            print("FAIL connect: \(error.localizedDescription)")
+            exit(2)
+        case .success(let stream):
+            let runner = VMessTest(stream: stream, total: total, label: label)
+            slot.set(runner)
+            runner.start()
+        }
+    }
+    while slot.get == nil { usleep(1000) }
+    if let failure = slot.get!.wait() {
+        print("FAIL \(failure)")
+        return 2
+    }
+    return 0
+}
+
+/// `--http`：VMess `network: http`（HTTP/1.1 obfs）探针。
+/// 可选参数对应 http-opts：path / method / host / headers。
+func runHTTPProbe(_ args: [String]) -> Int32 {
+    guard args.count >= 8 else {
+        print("FAIL usage: --http <server> <port> <uuid> <alterId> <cipher> "
+            + "<targetHost> <targetPort> <totalBytes> <path> [method] [host] [headers]")
+        return 1
+    }
+    let server = args[0], portText = args[1], uuid = args[2]
+    let alterId = args[3], cipher = args[4]
+    let targetHost = args[5]
+    guard let targetPort = UInt16(args[6]), targetPort > 0,
+          let total = Int(args[7]), total > 0 else {
+        print("FAIL 参数：targetPort 或 totalBytes 非法")
+        return 1
+    }
+    let path = args.count > 8 && !args[8].isEmpty ? args[8] : "/"
+    let method = args.count > 9 && !args[9].isEmpty ? args[9] : "GET"
+    let host = args.count > 10 ? args[10] : ""
+    let headerSpec = args.count > 11 ? args[11] : ""
+
+    var config: [String: String] = [
+        "server": server, "port": portText, "uuid": uuid,
+        "alterId": alterId, "cipher": cipher, "network": "http",
+    ]
+    var opts: [String: String] = ["path": path, "method": method]
+    if !host.isEmpty { opts["host"] = host }
+    for pair in headerSpec.split(separator: ";") {
+        guard let colon = pair.firstIndex(of: ":") else { continue }
+        let name = pair[..<colon].trimmingCharacters(in: .whitespaces)
+        let value = pair[pair.index(after: colon)...]
+            .trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { continue }
+        // Profile 的 maps 只有两层，http-opts.headers 被拍平成 headers.<Name>。
+        opts["headers.\(name)"] = value
+    }
+    let maps = ["http-opts": opts]
+    guard VMessDialer.supports(config: config, maps: maps) else {
+        print("FAIL VMessDialer.supports == false（network=http 未被接受）")
+        return 2
+    }
+    let dialer = VMessDialer(name: "vmess-http-selftest", config: config, maps: maps)
+    let label = "network=http alterId=\(alterId)/\(cipher) path=\(path) "
+        + "method=\(method) host=\(host.isEmpty ? "-" : host)"
+    return runStreamProbe(dialer: dialer, targetHost: targetHost,
+                          targetPort: targetPort, total: total, label: label)
 }
 
 let args = CommandLine.arguments
@@ -138,6 +225,9 @@ if args.count >= 2 && args[1] == "--vector" {
 }
 if args.count >= 2 && args[1] == "--variants" {
     exit(runVariantCheck() ? 0 : 2)
+}
+if args.count >= 2 && args[1] == "--http" {
+    exit(runHTTPProbe(Array(args.dropFirst(2))))
 }
 if args.count >= 2 && args[1] == "--udp" {
     exit(runUDPProbe(Array(args.dropFirst(2))))
@@ -313,11 +403,11 @@ let dialer = VMessDialer(name: "vmess-selftest", config: config, maps: [:])
 let targetHost = args[6]
 let targetPort = UInt16(args[7]) ?? 0
 let total = Int(args[8]) ?? 0
-let queue = DispatchQueue(label: "vmess.selftest")
 
 final class VMessTest: @unchecked Sendable {
     private let stream: ProxyStream
     private let total: Int
+    private let label: String
     private let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var received = Data()
@@ -325,9 +415,10 @@ final class VMessTest: @unchecked Sendable {
     private var verified = false
     private var failure: String?
 
-    init(stream: ProxyStream, total: Int) {
+    init(stream: ProxyStream, total: Int, label: String) {
         self.stream = stream
         self.total = total
+        self.label = label
     }
 
     func start() {
@@ -373,9 +464,7 @@ final class VMessTest: @unchecked Sendable {
                     self.fail("第 \(i) 字节不一致")
                     return
                 }
-                print("PASS VMess echo \(self.total)B "
-                    + "(alterId=\(config["alterId"]!)/\(config["cipher"]!)/"
-                    + "\(config["network"] ?? "tcp"))")
+                print("PASS VMess echo \(self.total)B (\(self.label))")
                 self.stream.cancel()
                 self.done.signal()
                 return
@@ -416,21 +505,7 @@ final class RunnerSlot: @unchecked Sendable {
     var get: VMessTest? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
-let slot = RunnerSlot()
-dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
-    switch result {
-    case .failure(let error):
-        print("FAIL connect: \(error.localizedDescription)")
-        exit(2)
-    case .success(let stream):
-        let runner = VMessTest(stream: stream, total: total)
-        slot.set(runner)
-        runner.start()
-    }
-}
-while slot.get == nil { usleep(1000) }
-if let failure = slot.get!.wait() {
-    print("FAIL \(failure)")
-    exit(2)
-}
-exit(0)
+let tcpLabel = "alterId=\(config["alterId"]!)/\(config["cipher"]!)/"
+    + "\(config["network"] ?? "tcp")"
+exit(runStreamProbe(dialer: dialer, targetHost: targetHost,
+                    targetPort: targetPort, total: total, label: tcpLabel))
