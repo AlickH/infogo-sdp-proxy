@@ -1,0 +1,352 @@
+# mihomo v1.19.34 兼容矩阵
+
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `7dd12e8`（2026-11-18）；
+TrustTunnel H3 已在 `7dd12e8` 接入，并通过官方 endpoint 公网 TCP/UDP E2E。
+
+## 0. 范围与方法
+
+- mihomo 侧：`~/go/pkg/mod/github.com/metacubex/mihomo@v1.19.34`，重点
+  `adapter/parser.go`（配置类型分发）、`adapter/outbound/*.go`、`transport/*`、
+  `docs/config.yaml`、`constant/adapters.go`。
+- 本项目侧：`DialerRegistry`、`NativeProxyTypes`、`MergedProvider.engineKind`、
+  `StreamProxyEngine`、`LocalProxyServer` 以及 `ne/Proxy/*` 的
+  `ProxyDialer.supports` / `udpTransport` / `connectOver`。
+- 判定标准：
+  - **原生**：该类型的常用 TCP 行为可用，且 `supports()` 接受常见配置；
+  - **部分**：类型可用，但至少一个 mihomo 选项/变体没有实现，或只有 TCP
+    没有 mihomo 对应的 UDP；
+  - **仅 L3**：只有包隧道（`deliver(packet)`），没有 `dialStream(host:port)`；
+  - **缺失**：没有实现；
+  - **等价**：本项目在别的层实现，不经过 `DialerRegistry`。
+- “常见度”是面向一般 mihomo/Clash 用户的主观排序，不是当前订阅排序。
+- 行号是 HEAD 的近似位置；TrustTunnel H3 接入后行号有移动。
+
+## 1. 总览
+
+mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文分类：
+
+| 分类 | 数量 | 类型 |
+|---|---:|---|
+| 原生完整（mihomo 类型） | 1 | `ssh` |
+| 原生部分 | 18 | `ss`、`ssr`、`socks5`、`http`、`vmess`、`vless`、`snell`、`trojan`、`hysteria`、`hysteria2`、`tuic`、`shadowquic`、`gost-relay`、`mieru`、`anytls`、`sudoku`、`masque`、`trusttunnel` |
+| 仅 L3 | 5 | `wireguard`、`tailscale`、`zerotier`、`easytier`、`openvpn` |
+| 完全缺失 | 1 | `rematch` |
+| 控制等价 | 3 | `direct`、`dns`、`reject` |
+| **合计** | **28** | |
+
+另外：`sdp` 是本项目专有类型，原生完整，不在 mihomo 28 个类型里。
+`DialerRegistry` 共注册 **20** 个实现：19 个 mihomo 流式类型 + `sdp`
+（`http`/`https`、`ss`/`shadowsocks` 等别名共用实现）。
+
+> `masque` 同时出现在“原生部分”和“仅 L3”能力里：`network=h3-l4proxy`
+> 是 L4 流式代理，空 network / `h2` 是 CONNECT-IP L3。见
+> [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1383)。
+
+**明确没有原生的独立选项/修饰器（不是 28 个 type 之一）**：
+
+`xhttp`、`httpupgrade`、`tlsmirror`、`shadow-tls`、`restls`、`jls`、
+`ech`、`client-fingerprint`、`mkcp`、`mekya`、`smux`/`singmux`、
+`udp-over-tcp`、`udp-over-stream`、`hysteria2-realm`、`dialer-proxy`。
+其中有些是 mihomo 的 proxy 级修饰器（`smux`、`dialer-proxy`），
+有些是 transport 选项（`xhttp`、`mkcp`、`mekya`），不能按“类型”处理。
+
+`adapter/outbound/` 里还有 `base.go`、`util.go`、`ech.go`、`jls.go`、
+`reality.go`、`restls.go`、`shadowtls.go`、`singmux.go`、`tlsmirror.go`：
+它们是内部基类、TLS 修饰器或 wrapper，不是 `adapter/parser.go` 的独立
+配置 type；本文在第 3 节单独列这些能力。
+
+## 2. Outbound 类型矩阵
+
+### 2.1 流式类型
+
+| mihomo type / 主要选项 | 状态 | 代码证据（本项目） | 缺失的具体变体 | 常见度 | 测试服务端 |
+|---|---|---|---|---|---|
+| `ssh`：server/port/username/password/private-key/passphrase/host-key | **原生** | [SSHDialer.swift](../ne/Proxy/SSH/SSHDialer.swift#L14) | 无已知 TCP 缺口；无 UDP（mihomo 也没有） | 中 | 本机/远端 sshd |
+| `http`：server/port/username/password/tls/sni/headers | **部分** | [HTTPProxyDialer.swift](../ne/Proxy/HTTPProxyDialer.swift#L9)、[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9) | 只做 CONNECT；mihomo 的明文 HTTP 转发与自定义 `headers` 不支持 | 高 | 本机 HTTP 代理 / mihomo |
+| `https`（本项目别名） | **部分** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
+| `socks5`：server/port/username/password/tls | **部分** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | DNS/TCP CONNECT 可用；**UDP ASSOCIATE 没有原生 `udpTransport`** | 高 | 本机 SOCKS5 / mihomo |
+| `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件只支持 kcptun；simple-obfs、v2ray-plugin、shadow-tls/restls/jls 未实现；`udp-over-tcp` 未实现；2022 仅 AES 单 PSK UDP | 高 | mihomo/xray/sing-box |
+| `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 仅 origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1；obfs 仅 plain/tls1.2_ticket_auth/http_simple/http_post/random_head；没有 mihomo 的 auth_chain_* 等；没有 UDP | 中 | mihomo SSR inbound / Xray |
+| `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
+| `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY、ShadowTLS、Restls、JLS、ss-opts、client-fingerprint 未实现**；链式只支持纯 tcp | 高 | Xray/sing-box/mihomo |
+| `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network 仅 tcp/ws/grpc；h2/httpupgrade/xhttp 不支持；early data 不支持；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya 未实现；没有 UDP | 很高 | Xray/mihomo |
+| `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network 仅 tcp/ws/grpc；h2/XHTTP/httpupgrade 不支持；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
+| `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
+| `hysteria2`：obfs/ports/hop/realm/ech | **部分** | [Hysteria2Dialer.swift](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L97) | salamander/gecko、ports/hop 可用；`realm-opts`、ECH、client-fingerprint 未实现 | 很高 | mihomo/hysteria2 |
+| `tuic`：uuid/password/quic-stack/udp-relay-mode/udp-over-stream/ech | **部分** | [TUICDialer.swift](../ne/Proxy/TUICDialer.swift#L107) | SwiftQUIC 栈可用；`quic-stack=network` 且 SNI≠server 拒绝；`udp-over-stream` 未实现；ECH/client-fingerprint 未实现 | 中 | sing-box/mihomo |
+| `shadowquic`：key/username/password/up/down/congestion/udp-over-stream | **部分** | [ShadowQUICDialer.swift](../ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift#L121)、UDP `#L170` | UDP 只有 stream 模式，datagram/`udp-over-stream` 不在范围；见 [ShadowQUICUDPTransport.swift](../ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift#L11)；ECH/fingerprint 未实现 | 低 | 自建 ShadowQUIC 服务端 |
+| `gost-relay`：server/port/tls/mux/udp | **部分** | [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L287) | 只支持无 TLS、无 mux 的 relay；没有 UDP | 低 | gost |
+| `mieru`：transport/port-range/multiplexing/handshake-mode/traffic-pattern | **部分** | [MieruDialer.swift](../ne/Proxy/Mieru/MieruDialer.swift#L689)、UDP `#L720` | transport 仅 TCP；UDP 有原生 transport；UDP 形态和其他 transport 未实现 | 中 | mihomo/Mieru |
+| `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | **没有 UDP `udpTransport`**；ShadowTLS/Restls/JLS/ECH/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
+| `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603) | **没有 UDP**；mihomo 有 UDP；HTTP mask/multiplex 有部分实现 | 低 | 自建/mihomo |
+| `masque`：network/ip-stack/remote-dns/dns/congestion | **部分 + L3** | [MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)；L3 见 [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1217) | L4 仅 `h3-l4proxy`；CONNECT-IP L3 支持 h3/h2；`remote-dns-resolve`/`dns`/`ip-stack`/`mtu`/congestion/cwnd/bbr 未接入 | 中 | mihomo WARP / MASQUE server |
+| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用，官方 endpoint 公网 TCP/UDP E2E 通过；pool/health-check/ECH/client-fingerprint 未实现 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
+| `sdp`（本项目专有） | **原生** | [SDPDialer.swift](../ne/Proxy/SDP/SDPDialer.swift#L10) | 不适用 mihomo | 本项目 | SDP 网关 |
+
+### 2.2 L3 / 控制 / 缺失
+
+| mihomo type | 状态 | 代码证据 | 说明 | 测试服务端 |
+|---|---|---|---|---|
+| `wireguard` | **仅 L3** | [WGEngine.swift](../ne/Proxy/WireGuard/WGEngine.swift)、[MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1203) | 包隧道，不能从 `LocalProxyServer` 的 `.stream` 直接拨；AmneziaWG/多 peer/ip-stack 等选项覆盖需逐项验证 | mihomo/WG 对端 |
+| `tailscale` | **仅 L3** | [TSEngine.swift](../ne/Proxy/Tailscale/TSEngine.swift)、Go 桥 | 包隧道；exit node/accept-routes 等选项部分接入 | tailscale 测试环境 |
+| `zerotier` | **仅 L3** | [ZeroTierEngine.swift](../ne/Proxy/ZeroTier/ZeroTierEngine.swift) | 包隧道；orbit/identity 等选项部分接入 | ZeroTier 测试网 |
+| `easytier` | **仅 L3** | [EasyTierEngine.swift](../ne/Proxy/EasyTier/EasyTierEngine.swift) | 包隧道；无 `dialStream` | 10.0.0.2 easytier-core |
+| `openvpn` | **仅 L3** | [OpenVPNEngine.swift](../ne/Proxy/OpenVPN/OpenVPNEngine.swift) | TLS 控制通道 + P_DATA_V2；无 `dialStream` | OpenVPN 服务端 |
+| `direct` | **等价** | `RuleEngine` 的 `.direct` + `DirectEgress` | 不是 proxy adapter；语义等价 | 任意目标 |
+| `dns` | **等价** | [DnsProxy.swift](../ne/Merged/Net/DnsProxy.swift) | 内部 DNS 解析，不是 outbound adapter | 本机 |
+| `reject` | **等价** | `RuleEngine` 的 `.reject` + [RejectResponder.swift](../ne/Merged/Net/RejectResponder.swift) | 不是 proxy adapter；TCP RST/ICMP 由数据面构造 | 任意目标 |
+| `rematch` | **缺失** | 无对应实现 | mihomo 的 outbound 重匹配；本项目只有规则引擎，不支持“再匹配”出站 | 无（mihomo 特性） |
+
+### 2.3 不是独立配置 type 的 outbound 文件/能力
+
+`adapter/parser.go` 的 type 列表之外，`adapter/outbound/` 还有这些文件。
+它们不能按“proxy type”注册，但属于 mihomo 能力面，不能漏掉：
+
+| 文件/能力 | 性质 | 本项目状态 | 证据/说明 |
+|---|---|---|---|
+| `ech.go` | ECH（Encrypted ClientHello）支持 | ❌ | 通用 TLS 层未接 ECH；见第 3 节 |
+| `jls.go` | JLS TLS 修饰器 | **部分** | 只有 ShadowQUIC 的 QUIC JLS（[QUICJLSHandshake.swift](../ne/Proxy/SwiftQUIC/QUICJLSHandshake.swift)）；VLESS/VMess/Trojan 的 `jls-opts` 未接 |
+| `reality.go` | REALITY TLS 修饰器 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)） |
+| `restls.go` | Restls 修饰器 | ❌ | 无实现 |
+| `shadowtls.go` | ShadowTLS 修饰器 | ❌ | 无实现 |
+| `singmux.go` | 通用 sing-mux wrapper | ❌ | mihomo 在 `adapter/parser.go:234` 用 `smux` 配置包装任意 proxy；本项目只有 VLESS 自己的 mux |
+| `tlsmirror.go` | TLSMirror 修饰器 | ❌ | 无实现 |
+| `base.go` / `util.go` | 内部基类/工具 | n/a | 不是配置类型 |
+
+## 3. Transport / TLS 选项矩阵
+
+| 选项 | mihomo 语义 | 本项目状态 | 证据 / 限制 |
+|---|---|---|---|
+| `network: tcp` | 纯 TCP / 外层 TLS | ✅ | 各 dialer 的默认路径 |
+| `network: ws` | WebSocket；`ws-opts.path/host/headers/early-data` | **部分** | [TransportLayer.swift](../ne/Proxy/Core/TransportLayer.swift#L9)、[WebSocket.swift](../ne/Proxy/Core/WebSocket.swift#L318)：只接 path/host；headers/early data 未实现 |
+| `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift#L561)：只接 service；user-agent/ping/max streams 未实现 |
+| `network: h2` | HTTP/2 transport；`h2-opts.path/host` | **部分** | `TransportLayer` 有 h2 分支（[#L9](../ne/Proxy/Core/TransportLayer.swift#L9)）；**只有 Trojan 接受 h2**；VMess/VLESS 的 `supports()` 拒绝 h2 |
+| `network: httpupgrade` | V2Ray HTTPUpgrade | ❌ | `TransportLayer` 无该分支 |
+| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | ❌ | 无实现；不是简单包装 |
+| `network: quic` | Trojan over QUIC | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L46) 走 `QUICTransportCore`；不是通用 h3 |
+| `network: mkcp` / `mekya` | mKCP / Mekya | ❌ | 无实现 |
+| `reality-opts` | REALITY TLS 外层 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)、`RealityTLS.mm`）；VMess/Trojan/AnyTLS 等忽略 |
+| `ech-opts` / ECH | Encrypted ClientHello | ❌ | `ProxyTLS` 只设置 SNI/skip/alpn（[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9)） |
+| `client-fingerprint` / uTLS | 模拟 Chrome/Safari 等 ClientHello | ❌ | 系统 TLS 无法定制；Trojan 明确注释（[TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L16)），TrustTunnel 运行时记录“已忽略” |
+| `fingerprint` / `name-cert-verify` | 证书 pinning / 名称校验目标 | ❌ | `ProxyTLS` 只有 `skip-cert-verify`；无 pinning |
+| `certificate` / `private-key` | mTLS 客户端证书 | **部分** | 通用 TLS 未接；MASQUE 用自己的 private/public key（[MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)） |
+| `shadow-tls-opts` | ShadowTLS v3 | ❌ | 无实现；AnyTLS/VMess/VLESS/Trojan/Snell/SS 均未接 |
+| `restls-opts` | Restls | ❌ | 无实现 |
+| `jls-opts` | JLS（TLS 层） | **部分** | 只有 ShadowQUIC 的 QUIC JLS 握手（[QUICJLSHandshake.swift](../ne/Proxy/SwiftQUIC/QUICJLSHandshake.swift)）；通用 TLS JLS 未实现 |
+| `tlsmirror-opts` | TLSMirror | ❌ | 无实现 |
+| `smux` / `singmux` | 通用多路复用 wrapper | ❌ | mihomo 在 [adapter/parser.go:234](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/parser.go) 包装；本项目只有 VLESS 自己的 mux，无通用 smux |
+| `mux` / `xudp` | VMess/VLESS mux、XUDP | **部分** | VLESS mux/xudp 已实现（`VLESSMux.swift`）；VMess mux/xudp 未实现 |
+| `udp-over-tcp` | SS UDP over TCP | ❌ | 未实现 |
+| `udp-over-stream` | TUIC/ShadowQUIC UDP over stream | **部分** | ShadowQUIC UDP 只有 stream 模式；TUIC 未接该选项 |
+| `tls` / `sni` / `alpn` / `skip-cert-verify` | 常规 TLS 参数 | ✅ | [ProxyTLS.from](../ne/Proxy/Core/ProxyTransport.swift#L13) |
+| `dialer-proxy` | mihomo 节点前置代理 | ❌ | 未解析；本项目用自己的 `underlying-proxy`（见第 5 节） |
+| `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version` | 底层拨号参数 | **部分/未逐项验证** | 直连统一 `DirectEgress` 绑物理网卡；不是每节点可配；标“需验证” |
+
+## 4. 协议变体矩阵
+
+### 4.1 VMess
+
+`VMessDialer.supports`（[#L39](../ne/Proxy/VMess/VMessDialer.swift#L39)）接受：
+
+- `network=tcp/ws/grpc`；
+- `cipher=auto/aes-128-gcm/chacha20-poly1305/none/zero`；
+- `alterId` 在 0…65535 范围内（是否真正支持 legacy alterId 语义**需验证**）；
+- ws path/grpc service 由 `TransportLayer` 处理。
+
+拒绝/忽略：
+
+- `network=h2`、`httpupgrade`、`xhttp`；
+- `v2ray-http-upgrade`、`max-early-data`、`early-data-header-name`；
+- `reality-opts`、`shadow-tls-opts`、`restls-opts`、`jls-opts`、`tlsmirror-opts`、`mekya-opts`、`mkcp-opts`；
+- `packet-addr`/`packet-encoding`/`xudp`；
+- 无 `udpTransport`，VMess UDP 不走原生。
+
+### 4.2 VLESS
+
+`VLESSDialer.supports`（[#L68](../ne/Proxy/VLESS/VLESSDialer.swift#L68)）接受：
+
+- `network=tcp/ws/grpc`；
+- `flow` 为空或 `xtls-rprx-vision`（vision 需要 REALITY；非 REALITY + vision 会拒绝）；
+- REALITY + ws/grpc/裸 tcp；
+- mux + vision 互斥，mux 和非 vision 可用；
+- `xudp: true` 时 `udpTransport` 可用，但 flow 必须为空。
+
+缺失：
+
+- h2、HTTPUpgrade、XHTTP；
+- `shadow-tls-opts`/`restls-opts`/`jls-opts`/`ech-opts`/`tlsmirror-opts`；
+- VLESS over CDN 的 XHTTP 变体；
+- UDP 的 XUDP 只在无 flow 时可用；vision 下无 UDP。
+
+### 4.3 Trojan
+
+`TrojanDialer.supports`（[#L21](../ne/Proxy/Trojan/TrojanDialer.swift#L21)）接受：
+
+- `network=tcp/ws/grpc/h2/quic`；
+- TCP/WS/gRPC/H2/QUIC 的 UDP associate（`udpTransport`，[#L157](../ne/Proxy/Trojan/TrojanDialer.swift#L157)）；
+- 链式 `connectOver` 只支持纯 tcp（[#L63](../ne/Proxy/Trojan/TrojanDialer.swift#L63)）。
+
+缺失：
+
+- REALITY、ShadowTLS、Restls、JLS、`ss-opts`、client-fingerprint；
+- 非 tcp 的链式拨号；
+- 若配置里出现这些 `maps`，当前 `supports()` **不检查**，存在“接受了配置但没有实现”的风险，需要按第 8 节补测试或显式拒绝。
+
+### 4.4 Shadowsocks / SSR / Snell
+
+- SS：只接受 `plugin` 为空或 `kcptun`；插件 `simple-obfs`/`v2ray-plugin`/`shadow-tls`/`restls`/`jls` 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
+- SSR：见 2.1；UDP 没有原生 transport。
+- Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS/Restls 未实现。
+
+### 4.5 QUIC 系（Hysteria / TUIC / ShadowQUIC / MASQUE / TrustTunnel）
+
+- Hysteria v1：udp/wechat/wechat-video、ports/hop；faketcp 明确报错；UDP 可用。
+- Hysteria2：salamander/gecko、ports/hop；realm 未实现；UDP 可用。
+- TUIC：SwiftQUIC 与 Network 两种栈；`quic-stack=network` 且 SNI≠server 拒绝；UDP-over-stream 未实现；UDP 可用。
+- ShadowQUIC：UDP 只有 stream 模式；DATAGRAM/udp-over-stream 不在范围；QUIC JLS 可用。
+- MASQUE：L4 仅 `h3-l4proxy`；L3 CONNECT-IP 支持 h3/h2；remote-dns/dns/ip-stack/cc 等未接。
+- TrustTunnel：H2/H3 + TCP/UDP 已接；pool/health-check/ECH/fingerprint 未接。
+
+### 4.6 HTTP / SOCKS5 / SSH / Gost
+
+- HTTP：只做 CONNECT；没有明文 HTTP 转发/自定义 headers。
+- SOCKS5：TCP CONNECT；无 UDP ASSOCIATE。
+- SSH：TCP `direct-tcpip`；无 UDP。
+- GostRelay：无 TLS/mux/UDP。
+
+## 5. 代理链 / mux / 分组
+
+### 5.1 `underlying-proxy`（Surge 风格）
+
+- 解析：`DialerRegistry.register` 读取节点 `underlying-proxy`，构造
+  `ChainedProxyDialer`（[Dialer.swift](../ne/Proxy/Core/Dialer.swift#L145)、[#L447](../ne/Proxy/Core/Dialer.swift#L447)）。
+- 组级 `underlying-proxy`：`MergedProvider` 会把组级值补到成员
+  （[#L1253](../ne/Merged/Core/MergedProvider.swift#L1253)）。
+- `connectOver` 覆盖：**HTTP/HTTPS、SOCKS5、SS 经典（非 2022/kcptun）、Trojan 纯 tcp**。
+- 其他协议没有 `connectOver`，链式组合会明确失败；错误在
+  [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L63) 默认实现。
+- 典型失败：`VLESS/VMess/AnyTLS/Hysteria/TUIC/SSH` 作为内层；`SS2022/kcptun` 作为内层；`Trojan ws/grpc/h2/quic` 作为内层。
+
+### 5.2 mihomo `dialer-proxy`
+
+mihomo 每个 proxy 有 `dialer-proxy`（[base.go:199](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/outbound/base.go)），
+App 侧没有解析；只支持自己的 `underlying-proxy` 名字。不是等价功能，
+需要单独实现策略名解析/环路检测。
+
+### 5.3 mux
+
+- VLESS：原生 mux.cool + XUDP（`VLESSMux.swift`）；mux 与 vision 互斥。
+- KCPTun：内部 smux v2（`KCPTunStream.swift`），不是通用 smux。
+- 通用 `smux`/`singmux`：❌。mihomo 在
+  [adapter/parser.go:234](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/parser.go)
+  用 `NewSingMux` 包装任意 proxy；本项目没有等价的通用 wrapper。
+
+### 5.4 分组
+
+mihomo 的 group 类型（select/url-test/fallback/load-balance）不是 outbound
+adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本文不展开，
+但 `rematch` 是缺失的 outbound，不属于分组。
+
+## 6. UDP 矩阵
+
+| 类型 | 原生 `udpTransport` | 说明 | 证据 |
+|---|---|---|---|
+| direct | `DirectUDPTransport` | 物理网卡直连 | `StreamProxyEngine.deliverUDP`、`LocalProxyServer.udpTransport` |
+| shadowsocks | ✅ | 经典 AEAD + 2022 AES 单 PSK；kcptun 不可用 | [ShadowsocksDialer.swift#L94](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L94) |
+| ssr | ❌ | 没有 UDP transport | — |
+| socks5 | ❌ | 只有 TCP CONNECT | — |
+| http/https | ❌ | HTTP 代理无 UDP | — |
+| ssh | ❌ | `direct-tcpip` 仅 TCP | — |
+| vmess | ❌ | 即使 mihomo VMess 有 UDP，本项目未实现 | — |
+| vless | ✅ 条件 | 仅 `xudp: true` 且 `flow` 为空 | [VLESSDialer.swift#L226](../ne/Proxy/VLESS/VLESSDialer.swift#L226) |
+| trojan | ✅ | UDP associate；链式仅 tcp | [TrojanDialer.swift#L157](../ne/Proxy/Trojan/TrojanDialer.swift#L157) |
+| snell | ✅ v3+ | 每条 5-tuple 一条 TCP | [SnellDialer.swift#L1231](../ne/Proxy/Snell/SnellDialer.swift#L1231) |
+| hysteria | ✅ | v1 UDP session | [Hysteria1Dialer.swift#L172](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L172) |
+| hysteria2 | ✅ | QUIC DATAGRAM/session | [Hysteria2Dialer.swift#L132](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L132) |
+| tuic | ✅ | TUIC UDP | [TUICDialer.swift#L101](../ne/Proxy/TUICDialer.swift#L101) |
+| shadowquic | ✅ 条件 | 仅 stream 模式，非 datagram | [ShadowQUICDialer.swift#L170](../ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift#L170) |
+| mieru | ✅ | Mieru UDP transport | [MieruDialer.swift#L720](../ne/Proxy/Mieru/MieruDialer.swift#L720) |
+| anytls | ❌ | mihomo 有 UDP，本项目未实现 | — |
+| sudoku | ❌ | mihomo 有 UDP，本项目未实现 | — |
+| gost-relay | ❌ | mihomo 有 UDP，本项目未实现 | — |
+| masque | ✅ 条件 | `h3-l4proxy` + `udp:true` | [MASQUEDialer.swift#L140](../ne/Proxy/MASQUE/MASQUEDialer.swift#L140) |
+| trusttunnel | ✅ 条件 | `udp: true`；H2/H3 `_udp2` | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift) |
+
+### 6.1 数据面 UDP 路径
+
+- TUN：`StreamProxyEngine.deliverUDP` 按 5-tuple 找 `udpTransport`；没有就
+  打日志丢弃（[StreamProxyEngine.swift#L645](../ne/Merged/Core/StreamProxyEngine.swift#L645)），
+  不会退回 mihomo。
+- 本地代理 SOCKS5 UDP ASSOCIATE：只解析 **IPv4 ATYP=0x01**，没有域名/IPv6
+  解析（[LocalProxyServer.swift#L441](../ne/Merged/Net/LocalProxyServer.swift#L441)）；
+  出口仍可以是流式代理的 `udpTransport`（[#L512](../ne/Merged/Net/LocalProxyServer.swift#L512)）。
+  日志里写“DIRECT only”是历史文案，实际会按规则选出口；这一点建议后续修正日志。
+
+## 7. 测试环境与验收
+
+### 7.1 可用服务端
+
+| 环境 | 地址/用途 | 备注 |
+|---|---|---|
+| 本机测试机 `10.0.0.2` | `docs/TEST-ENV.md` 的远端 Linux；mihomo、easytier-core、docker、python/socat | 公网出口 `199.21.175.97`，但**该地址不是入站监听**；测试入口用 `10.0.0.2`（WG）或内网地址 |
+| Ali VPS `101.132.140.150` | 官方 TrustTunnel endpoint v1.3.1-rc.1、`18444` TCP+UDP | 已实测 H2/TCP/UDP 公网 E2E；测试后清理进程 |
+| AWS VPS `54.172.152.193` | TCP/UDP echo `19001`（socat） | 作为官方 endpoint 的对端；测试后清理 |
+| 本机 `Tools/` | XrayServer、RealityServer、SSRServer、Snell*、TUICUDPSelfTest、ShadowQUICServer、MASQUEServer、MASQUEH2Server、SOCKS5TestServer.py | 多数自检自带服务端 |
+| `build/servers/mihomo` | 本机 mihomo 二进制 | 仅测试用，不能链接进产物 |
+
+### 7.2 验收标准
+
+1. 节点注册日志出现“原生 <type>”，没有“仍走 Go”/没有 `TsbridgeProxy*`。
+2. 真实 TCP E2E：连接成功、双向大文件/半关闭不中断。
+3. 真实 UDP E2E：首包和回包、5-tuple 复用、超时清理。
+4. 不支持的变体：注册阶段明确失败（或 `supports()` 拒绝），不能静默忽略
+   `reality-opts`/`shadow-tls-opts` 等字段。
+5. `lite` 产物 `strings SDPNE | grep -c metacubex/mihomo` = 0，
+   `TsbridgeProxy` = 0；`scripts/audit-licenses.sh` 通过。
+6. 每个新变体至少补一个纯协议自检或互操作脚本；测试服务端和地址写进
+   `docs/TEST-ENV.md`/本文件，不写密钥。
+
+## 8. 优先级：Top 10 缺口（按一般用户常见度）
+
+1. **VMess HTTPUpgrade / early data / h2**：大量 VMess ws 订阅用
+   `v2ray-http-upgrade`；当前直接注册失败。
+2. **VLESS XHTTP / HTTPUpgrade / h2**：新订阅常见 XHTTP；当前只 tcp/ws/grpc。
+3. **Shadowsocks 插件**：simple-obfs、v2ray-plugin、shadow-tls/restls/jls；
+   还有 `udp-over-tcp`。
+4. **SOCKS5 UDP ASSOCIATE**：mihomo socks5 支持 UDP，本项目没有。
+5. **Trojan 的 ShadowTLS/Restls/JLS/REALITY + client-fingerprint**：
+   带 TLS 修饰的 Trojan 节点。
+6. **Hysteria2 realm / ECH / client-fingerprint**：realm 在新版 mihomo 配置中出现。
+7. **AnyTLS UDP + ShadowTLS/Restls/JLS**：AnyTLS 常配 UDP 和 TLS 修饰。
+8. **Snell ShadowTLS/Restls 与剩余 obfs**：Snell 节点常用 obfs/ShadowTLS。
+9. **TUIC `udp-over-stream` / `quic-stack=network` + SNI≠server**：
+   旧 TUIC 订阅仍可能出现。
+10. **TrustTunnel pool / ECH / client-fingerprint**：H3 已接；其余是完整兼容所需。
+
+> 次优先：MASQUE `remote-dns-resolve`/`dns`/`ip-stack`、通用 `smux`/`singmux`、
+> `dialer-proxy`、`rematch`、`mkcp`/`mekya`、`tlsmirror`。
+
+## 9. 建议派给子智能体的任务（按写作用域）
+
+| 任务 | 写作用域 | 为什么这样切 |
+|---|---|---|
+| **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，新增 XHTTP/HTTPUpgrade；VMess/VLESS 只改调用点 | 共享 transport 一次改完；两个协议不要各改一份 TransportLayer |
+| **B. TLS 修饰器** | `ne/Proxy/Core/ProxyTransport.swift` + 新增 ShadowTLS/Restls/JLS/ECH/TLSMirror 实现；各协议只接配置 | 这些是跨协议的 TLS 层能力，集中一个 owner，避免重复实现 |
+| **C. UDP 补齐** | SOCKS5/AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
+| **D. TrustTunnel H3** | `ne/Proxy/TrustTunnel/`、HTTP3 复用、TrustTunnel 文档 | 已完成：H2/H3 TCP/UDP + 官方 endpoint 公网 E2E |
+| **E. 链式/通用 mux** | `ne/Proxy/Core/Dialer.swift`、新 mux 实现；`dialer-proxy`/`smux` | 会碰注册表，必须单独 owner，lead 最后合 |
+
+共享文件（`DialerRegistry.implementations`、`NativeProxyTypes`、
+`project.yml`、`docs/ARCHITECTURE.md`、拓扑图）由 lead 统一改，子智能体不要
+各自改注册表/工程文件，否则必冲突。
+
+## 10. 结论
+
+- 当前实现不是“mihomo 全兼容”，而是“常用 20 个类型、其中大部分有变体缺口”。
+- 最大的系统性缺口不是某个协议，而是 **transport 变体、TLS 修饰器、UDP 覆盖**
+  三组横切能力；它们一次补齐会同时改善多个协议。
+- 类型层面唯一完全没有等价物的是 `rematch`；`direct`/`dns`/`reject` 已在
+  控制面等价实现。
+- 在补齐前，未支持的变体必须继续在注册阶段明确失败，不能静默忽略配置字段；
+  Trojan/VMess/AnyTLS 的 `supports()` 目前对 shadow-tls/restls/jls 等 `maps`
+  没有拒绝，是下一轮最值得先修的“静默错误”问题。
