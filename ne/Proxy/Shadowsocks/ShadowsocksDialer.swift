@@ -13,37 +13,94 @@ import Network
 /// 子密钥 = HKDF-SHA1(masterKey, salt, info="ss-subkey")，
 /// masterKey = EVP_BytesToKey(password)（MD5 链式派生）。
 ///
-/// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有）；obfs 等其它 plugin 交给 Go，
-/// `supports(config:)` 会拒绝，不会用错算法硬连。
+/// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有）；simple-obfs / v2ray-plugin
+/// 走本文件的原生包装层，其它未实现 plugin 由 `supports(config:)` 明确拒绝。
 ///
 /// `plugin: kcptun`（或显式的 `kcptun-server`）时，SS 的 TCP 字节流改走本机
 /// `KCPTunStream`：kcptun 客户端 → kcptun 服务端 → ss 服务端。此时
 /// `server`/`port` 只是节点里的展示地址，真正的 UDP 目标是 `kcptun-server`。
+/// SS 的 TCP 插件计划。simple-obfs / v2ray-plugin 都在 SS 字节流之外
+/// 再加一层伪装；kcptun 是另一条 KCP 传输，不在这里展开。
+enum SSPluginPlan: Equatable {
+    case none
+    case simpleObfs(mode: String, host: String)
+    case v2ray(host: String, path: String, tls: Bool, skipVerify: Bool, mux: Bool)
+    case kcptun
+    case unsupported(String)
+}
+
 final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ss", "shadowsocks"] }
 
+    /// 解析 `plugin` / `plugin-opts`。不认识的插件必须明确失败，不能按普通
+    /// SS 连接（那会把服务器发来的插件包头当成 SS salt，行为完全错误）。
+    static func pluginPlan(config: [String: String],
+                           maps: [String: [String: String]]) -> SSPluginPlan {
+        let plugin = (config["plugin"] ?? "").lowercased()
+        if plugin.isEmpty { return .none }
+        if plugin == "kcptun" { return .kcptun }
+        let opts = maps["plugin-opts"] ?? [:]
+        if plugin == "obfs" || plugin == "simple-obfs" {
+            let mode = (opts["mode"] ?? config["obfs-mode"] ?? "").lowercased()
+            guard mode == "http" || mode == "tls" else {
+                return .unsupported("simple-obfs mode=\(mode.isEmpty ? "?" : mode)（只支持 http/tls）")
+            }
+            let host = (opts["host"] ?? config["obfs-host"] ?? "bing.com")
+                .trimmingCharacters(in: .whitespaces)
+            return .simpleObfs(mode: mode, host: host.isEmpty ? "bing.com" : host)
+        }
+        if plugin == "v2ray-plugin" {
+            let mode = (opts["mode"] ?? "websocket").trimmingCharacters(in: .whitespaces).lowercased()
+            guard mode == "websocket" else {
+                return .unsupported("v2ray-plugin mode=\(mode)（只支持 websocket）")
+            }
+            // mihomo 的 v2ray-plugin 默认开启 mux；服务端默认也按 mux 解析，
+            // 所以不配置时按 true 处理。`mux: false` 用于服务端显式关闭 mux。
+            let mux = opts["mux"] == nil ? true : opts.bool("mux")
+            if opts.bool("v2ray-http-upgrade") || opts.bool("v2ray-http-upgrade-fast-open") {
+                return .unsupported("v2ray-plugin http-upgrade 尚未实现")
+            }
+            if !(opts["fingerprint"] ?? "").isEmpty {
+                return .unsupported("v2ray-plugin fingerprint 尚未实现")
+            }
+            let host = (opts["host"] ?? "bing.com").trimmingCharacters(in: .whitespaces)
+            var path = (opts["path"] ?? "/").trimmingCharacters(in: .whitespaces)
+            if path.isEmpty { path = "/" }
+            if !path.hasPrefix("/") { path = "/" + path }
+            return .v2ray(host: host.isEmpty ? "bing.com" : host, path: path,
+                          tls: opts.bool("tls"),
+                          skipVerify: opts.bool("skip-cert-verify"),
+                          mux: mux)
+        }
+        return .unsupported(plugin)
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        let plugin = (config["plugin"] ?? "").lowercased()
-        if !plugin.isEmpty && plugin != "kcptun" { return false }
+        let plan = pluginPlan(config: config, maps: maps)
+        if case .unsupported = plan { return false }
         let name = config["cipher"] ?? config["method"] ?? ""
         let password = config["password"] ?? ""
         guard !password.isEmpty else { return false }
         if let modern = Shadowsocks2022Method(name: name) {
             guard modern.decodePSKs(password) != nil else { return false }
+            // simple-obfs / v2ray-plugin 当前只接在经典 AEAD 的字节流外；
+            // SS2022 的 stream 直接绑 NWConnection，不能套这些插件。
+            if case .none = plan {} else { return false }
         } else if ShadowsocksMethod(name: name) == nil {
             return false
         }
+        // kcptun 既可能是 plugin: kcptun，也可能是界面的 kcptun-server 显式字段。
+        // 必须在普通 SS 分支之前判断，否则显式 kcptun 会被当成直连 SS。
         if KCPTunOptions.isEnabled(config: config) {
-            if KCPTunOptions.isExplicit(config: config) {
-                // 界面字段写错了要让拨号阶段明确报错，而不是悄悄回退到 Go。
-                return true
-            }
-            // 订阅的 plugin-opts：原生实现覆盖不了的变体（FEC / smuxver=1 /
-            // 不支持的 crypt）继续交给 Go。
+            if KCPTunOptions.isExplicit(config: config) { return true }
             return KCPTunOptions.supportsSubscription(config: config, maps: maps)
         }
-        return true
+        if case .none = plan { return true }
+        if case .kcptun = plan { return false }
+        // simple-obfs / v2ray-plugin：服务器、端口必须存在；插件参数已校验。
+        return !(config["server"] ?? "").isEmpty
+            && (UInt16(config["port"] ?? "") ?? 0) > 0
     }
 
     private let name: String
@@ -55,6 +112,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     private let config: [String: String]
     private let maps: [String: [String: String]]
     private let kcptunEnabled: Bool
+    private let pluginPlan: SSPluginPlan
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -68,6 +126,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.classic = ShadowsocksMethod(name: methodName)
         self.modern = Shadowsocks2022Method(name: methodName)
         self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
+        self.pluginPlan = Self.pluginPlan(config: config, maps: maps)
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
@@ -82,6 +141,11 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("ss 的 kcptun 传输不支持链式拨号")))
             return
         }
+        if case .none = pluginPlan {} else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("ss 的 simple-obfs/v2ray-plugin 传输不支持链式拨号")))
+            return
+        }
         guard modern == nil, classic != nil else {
             base.cancel()
             completion(.failure(DialerError.badConfig("ss2022/未知加密不支持链式拨号")))
@@ -93,8 +157,10 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        // kcptun 只承载 TCP 流，UDP 不能绕过去直连 ss 服务端。
+        // kcptun / simple-obfs / v2ray-plugin 都只承载 TCP 流，UDP 不能绕过
+        // 伪装层直连 ss 服务端。
         guard !kcptunEnabled else { return nil }
+        if case .none = pluginPlan {} else { return nil }
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
         if let modern {
             // 只接 AES 的 2022 UDP（ChaCha 是 XChaCha 的另一套构造）与单用户 PSK。
@@ -136,6 +202,24 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
+        switch pluginPlan {
+        case .unsupported(let reason):
+            completion(.failure(DialerError.badConfig("ss 插件不可用：\(reason)")))
+            return
+        case .simpleObfs(let mode, let pluginHost):
+            connectSimpleObfs(mode: mode, pluginHost: pluginHost,
+                              targetHost: host, targetPort: targetPort,
+                              queue: queue, completion: completion)
+            return
+        case .v2ray(let pluginHost, let path, let tls, let skipVerify, let mux):
+            connectV2ray(pluginHost: pluginHost, path: path,
+                         useTLS: tls, skipVerify: skipVerify, mux: mux,
+                         targetHost: host, targetPort: targetPort, queue: queue,
+                         completion: completion)
+            return
+        case .kcptun, .none:
+            break
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
             return
@@ -173,6 +257,77 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    private func connectSimpleObfs(mode: String, pluginHost: String,
+                                   targetHost: String, targetPort: UInt16,
+                                   queue: DispatchQueue,
+                                   completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard modern == nil else {
+            completion(.failure(DialerError.badConfig(
+                "simple-obfs 当前只支持经典 AEAD，不支持 ss2022")))
+            return
+        }
+        ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let conn):
+                let base = NWConnectionStream(conn)
+                let obfs: ProxyStream
+                if mode == "http" {
+                    obfs = SimpleObfsHTTPStream(inner: base, host: pluginHost,
+                                                port: self.port, queue: queue)
+                } else {
+                    obfs = SimpleObfsTLSStream(inner: base, server: pluginHost,
+                                               queue: queue)
+                }
+                self.startShadowsocks(over: obfs, host: targetHost,
+                                      port: targetPort, queue: queue,
+                                      completion: completion)
+            }
+        }
+    }
+
+    private func connectV2ray(pluginHost: String, path: String,
+                              useTLS: Bool, skipVerify: Bool, mux: Bool,
+                              targetHost: String, targetPort: UInt16,
+                              queue: DispatchQueue,
+                              completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard modern == nil else {
+            completion(.failure(DialerError.badConfig(
+                "v2ray-plugin 当前只支持经典 AEAD，不支持 ss2022")))
+            return
+        }
+        var tls: ProxyTLS?
+        if useTLS {
+            var name = pluginHost
+            if IPv4Address(name) != nil || IPv6Address(name) != nil { name = "" }
+            tls = ProxyTLS(serverName: name, skipVerify: skipVerify,
+                           alpn: ["http/1.1"])
+        }
+        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let conn):
+                let base = NWConnectionStream(conn)
+                WebSocket.open(conn: base, path: path, host: pluginHost,
+                               queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let error):
+                        base.cancel()
+                        completion(.failure(error))
+                    case .success(let ws):
+                        let stream: ProxyStream = mux
+                            ? V2rayMuxStream(inner: ws) : ws
+                        self.startShadowsocks(over: stream, host: targetHost,
+                                              port: targetPort, queue: queue,
+                                              completion: completion)
+                    }
+                }
+            }
+        }
+    }
+
     private func startShadowsocks(over transport: ProxyStream, host: String,
                                   port: UInt16, queue: DispatchQueue,
                                   completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -182,7 +337,8 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         guard modern == nil else {
-            // Shadowsocks2022Stream 直接绑在 NWConnection 上；kcptun 路径只接经典 AEAD。
+            // Shadowsocks2022Stream 直接绑在 NWConnection 上；kcptun /
+            // simple-obfs / v2ray-plugin 包装层当前只接经典 AEAD。
             transport.cancel()
             completion(.failure(DialerError.badConfig(
                 "kcptun 传输暂不支持 ss2022（原生只实现经典 AEAD 叠在 kcptun 上）")))
@@ -586,6 +742,685 @@ struct SSNonce {
             c >>= 8
         }
         counter &+= 1
+        return out
+    }
+}
+
+// MARK: - simple-obfs
+
+/// 把非 Sendable 的 receive 回调装进 @unchecked Sendable 盒子，供
+/// StreamRead 的 @Sendable 闭包捕获；回调本身仍由上层串行调用。
+private final class ReceiveBox: @unchecked Sendable {
+    let completion: (Data?, Bool, Error?) -> Void
+    init(_ completion: @escaping (Data?, Bool, Error?) -> Void) {
+        self.completion = completion
+    }
+    func call(_ data: Data?, _ done: Bool, _ error: Error?) {
+        completion(data, done, error)
+    }
+}
+
+/// simple-obfs HTTP 客户端：首包伪装成 `GET` 请求 body，服务端回 101 后
+
+/// 直接搬原始字节。只包 TCP；SS 的 salt/地址/载荷都在请求 body 里。
+private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let host: String
+    private let port: UInt16
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var firstSend = true
+    private var firstReceive = true
+    private var prefix = Data()
+    private var failure: Error?
+    private var closed = false
+    private var _onFailure: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFailure }
+        set {
+            lock.lock()
+            _onFailure = newValue
+            let error = failure
+            lock.unlock()
+            if let error, newValue != nil { newValue?(error) }
+        }
+    }
+
+    init(inner: ProxyStream, host: String, port: UInt16, queue: DispatchQueue) {
+        self.inner = inner
+        self.host = host
+        self.port = port
+        self.queue = queue
+        inner.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        guard !closed, failure == nil else {
+            let error = failure ?? DialerError.transport("simple-obfs 已关闭")
+            lock.unlock()
+            completion(error)
+            return
+        }
+        let first = firstSend
+        if first { firstSend = false }
+        lock.unlock()
+
+        if first {
+            let authority = port == 80 ? host : "\(host):\(port)"
+            let key = SSRandom.bytes(16).base64EncodedString()
+            var request = "GET / HTTP/1.1\r\n"
+            request += "Host: \(authority)\r\n"
+            request += "User-Agent: curl/7.54.0\r\n"
+            request += "Upgrade: websocket\r\n"
+            request += "Connection: Upgrade\r\n"
+            request += "Sec-WebSocket-Key: \(key)\r\n"
+            request += "Content-Length: \(data.count)\r\n\r\n"
+            var body = Data(request.utf8)
+            body.append(data)
+            inner.send(body, completion: completion)
+        } else {
+            inner.send(data, completion: completion)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !prefix.isEmpty {
+            let n = min(max(1, maximumLength), prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        if let failure { lock.unlock(); completion(nil, false, failure); return }
+        if closed { lock.unlock(); completion(nil, true, nil); return }
+        let first = firstReceive
+        if first { firstReceive = false }
+        lock.unlock()
+
+        if first {
+            let box = ReceiveBox(completion)
+            StreamRead.until(stream: inner, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                    box.call(nil, false, error)
+                case .success(let (head, leftover)):
+                    guard let status = Self.statusCode(head), status == 101 else {
+                        let error = DialerError.rejected(
+                            "simple-obfs http 握手失败：\(Self.statusLine(head))")
+                        self.fail(error)
+                        box.call(nil, false, error)
+                        return
+                    }
+                    self.lock.lock()
+                    self.prefix = leftover
+                    self.lock.unlock()
+                    self.deliver(maximumLength: maximumLength, box: box)
+                }
+            }
+        } else {
+            inner.receive(maximumLength: maximumLength, completion: completion)
+        }
+    }
+
+    private func deliver(maximumLength: Int, box: ReceiveBox) {
+        lock.lock()
+        if !prefix.isEmpty {
+            let n = min(max(1, maximumLength), prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            lock.unlock()
+            box.call(chunk, false, nil)
+        } else {
+            lock.unlock()
+            inner.receive(maximumLength: maximumLength, completion: box.completion)
+        }
+    }
+
+    func finishSend() { inner.finishSend() }
+
+    func cancel() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        inner.cancel()
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        guard failure == nil else { lock.unlock(); return }
+        failure = error
+        let handler = _onFailure
+        lock.unlock()
+        handler?(error)
+    }
+
+    private static func statusLine(_ head: Data) -> String {
+        String(data: head, encoding: .isoLatin1)?
+            .components(separatedBy: "\r\n").first ?? "?"
+    }
+
+    private static func statusCode(_ head: Data) -> Int? {
+        let parts = statusLine(head).split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        return Int(parts[1])
+    }
+}
+
+/// simple-obfs TLS 客户端。首包是伪 ClientHello，SS 数据塞进 session ticket；
+/// 后续数据是 TLS application-data record。服务端回包首包丢弃 105 字节
+/// fake ServerHello，再按 2 字节长度读 SS 数据。
+private final class SimpleObfsTLSStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let server: String
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var firstSend = true
+    private var firstReceive = true
+    private var prefix = Data()
+    private var failure: Error?
+    private var closed = false
+    private var _onFailure: ((Error) -> Void)?
+
+    private static let chunkSize = 16 * 1024
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFailure }
+        set {
+            lock.lock()
+            _onFailure = newValue
+            let error = failure
+            lock.unlock()
+            if let error, newValue != nil { newValue?(error) }
+        }
+    }
+
+    init(inner: ProxyStream, server: String, queue: DispatchQueue) {
+        self.inner = inner
+        self.server = server.isEmpty ? "bing.com" : server
+        self.queue = queue
+        inner.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        guard !closed, failure == nil else {
+            let error = failure ?? DialerError.transport("simple-obfs 已关闭")
+            lock.unlock()
+            completion(error)
+            return
+        }
+        let first = firstSend
+        if first { firstSend = false }
+        lock.unlock()
+
+        if first {
+            let firstLength = min(Self.chunkSize, data.count)
+            var output = Self.clientHello(Data(data.prefix(firstLength)), server: server)
+            var offset = firstLength
+            while offset < data.count {
+                let end = min(offset + Self.chunkSize, data.count)
+                output.append(Self.applicationRecord(Data(data[offset..<end])))
+                offset = end
+            }
+            inner.send(output, completion: completion)
+        } else {
+            var output = Data()
+            var offset = 0
+            while offset < data.count {
+                let end = min(offset + Self.chunkSize, data.count)
+                output.append(Self.applicationRecord(Data(data[offset..<end])))
+                offset = end
+            }
+            if output.isEmpty { output = Self.applicationRecord(data) }
+            inner.send(output, completion: completion)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !prefix.isEmpty {
+            let n = min(max(1, maximumLength), prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        if let failure { lock.unlock(); completion(nil, false, failure); return }
+        if closed { lock.unlock(); completion(nil, true, nil); return }
+        let first = firstReceive
+        if first { firstReceive = false }
+        lock.unlock()
+
+        let box = ReceiveBox(completion)
+        if first {
+            // fake ServerHello：155? 客户端 Go 侧固定丢弃 105 字节。
+            StreamRead.exactly(stream: inner, 105) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.fail(error); box.call(nil, false, error)
+                case .success(nil):
+                    self.fail(DialerError.transport("simple-obfs tls 服务端提前关闭"))
+                    box.call(nil, true, nil)
+                case .success:
+                    self.readLengthThenPayload(maximumLength: maximumLength,
+                                               discardRecordHeader: false,
+                                               box: box)
+                }
+            }
+        } else {
+            self.readLengthThenPayload(maximumLength: maximumLength,
+                                       discardRecordHeader: true,
+                                       box: box)
+        }
+    }
+
+    private func readLengthThenPayload(
+        maximumLength: Int,
+        discardRecordHeader: Bool,
+        box: ReceiveBox
+    ) {
+        let readLength: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            StreamRead.exactly(stream: self.inner, 2) { result in
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                    box.call(nil, false, error)
+                case .success(nil):
+                    box.call(nil, true, nil)
+                case .success(let lengthData):
+                    let length = lengthData.map {
+                        Int($0[0]) << 8 | Int($0[1])
+                    } ?? 0
+                    guard length > 0 else {
+                        box.call(Data(), false, nil)
+                        return
+                    }
+                    StreamRead.exactly(stream: self.inner, length) { payloadResult in
+                        switch payloadResult {
+                        case .failure(let error):
+                            self.fail(error)
+                            box.call(nil, false, error)
+                        case .success(nil):
+                            box.call(nil, true, nil)
+                        case .success(let payload):
+                            self.deliver(payload ?? Data(),
+                                         maximumLength: maximumLength,
+                                         box: box)
+                        }
+                    }
+                }
+            }
+        }
+        if discardRecordHeader {
+            // 后续 record 是 [0x17,0x03,0x03,len16,payload]；先丢掉 3 字节 record 头。
+            StreamRead.exactly(stream: inner, 3) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                    box.call(nil, false, error)
+                case .success(nil):
+                    box.call(nil, true, nil)
+                case .success:
+                    readLength()
+                }
+            }
+        } else {
+            // 首个 record 在丢弃 105 字节 fake ServerHello 后，直接就是 len16。
+            readLength()
+        }
+    }
+
+    private func deliver(_ data: Data, maximumLength: Int, box: ReceiveBox) {
+        if data.count <= maximumLength {
+            box.call(data, false, nil)
+        } else {
+            lock.lock()
+            prefix = Data(data.dropFirst(maximumLength))
+            lock.unlock()
+            box.call(Data(data.prefix(maximumLength)), false, nil)
+        }
+    }
+
+    func finishSend() { inner.finishSend() }
+
+    func cancel() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        inner.cancel()
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        guard failure == nil else { lock.unlock(); return }
+        failure = error
+        let handler = _onFailure
+        lock.unlock()
+        handler?(error)
+    }
+
+    private static func applicationRecord(_ data: Data) -> Data {
+        var out = Data([0x17, 0x03, 0x03])
+        out.append(UInt8((data.count >> 8) & 0xFF))
+        out.append(UInt8(data.count & 0xFF))
+        out.append(data)
+        return out
+    }
+
+    /// 与 simple-obfs 的 `makeClientHelloMsg` 对齐；只用于伪装，不是真 TLS。
+    private static func clientHello(_ data: Data, server: String) -> Data {
+        let time = UInt32(Date().timeIntervalSince1970)
+        var random = Data()
+        random.append(UInt8((time >> 24) & 0xFF))
+        random.append(UInt8((time >> 16) & 0xFF))
+        random.append(UInt8((time >> 8) & 0xFF))
+        random.append(UInt8(time & 0xFF))
+        random.append(SSRandom.bytes(28))
+        let session = SSRandom.bytes(32)
+        let serverBytes = Array(server.utf8)
+
+        var body = Data([0x03, 0x03])
+        body.append(random)
+        body.append(UInt8(session.count))
+        body.append(session)
+        body.append(contentsOf: [0x00, 0x38])
+        body.append(contentsOf: [
+            0xc0, 0x2c, 0xc0, 0x30, 0x00, 0x9f, 0xcc, 0xa9, 0xcc, 0xa8, 0xcc, 0xaa, 0xc0, 0x2b, 0xc0, 0x2f,
+            0x00, 0x9e, 0xc0, 0x24, 0xc0, 0x28, 0x00, 0x6b, 0xc0, 0x23, 0xc0, 0x27, 0x00, 0x67, 0xc0, 0x0a,
+            0xc0, 0x14, 0x00, 0x39, 0xc0, 0x09, 0xc0, 0x13, 0x00, 0x33, 0x00, 0x9d, 0x00, 0x9c, 0x00, 0x3d,
+            0x00, 0x3c, 0x00, 0x35, 0x00, 0x2f, 0x00, 0xff,
+        ])
+        body.append(contentsOf: [0x01, 0x00])
+
+        var ext = Data()
+        // session ticket extension 携带 SS 首包
+        ext.append(contentsOf: [0x00, 0x23])
+        append16(&ext, data.count)
+        ext.append(data)
+
+        // SNI
+        ext.append(contentsOf: [0x00, 0x00])
+        append16(&ext, serverBytes.count + 5)
+        append16(&ext, serverBytes.count + 3)
+        ext.append(0)
+        append16(&ext, serverBytes.count)
+        ext.append(contentsOf: serverBytes)
+
+        ext.append(contentsOf: [0x00, 0x0b, 0x00, 0x04, 0x03, 0x01, 0x00, 0x02])
+        ext.append(contentsOf: [0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08,
+                                0x00, 0x1d, 0x00, 0x17, 0x00, 0x19, 0x00, 0x18])
+        ext.append(contentsOf: [
+            0x00, 0x0d, 0x00, 0x20, 0x00, 0x1e, 0x06, 0x01, 0x06, 0x02, 0x06, 0x03, 0x05,
+            0x01, 0x05, 0x02, 0x05, 0x03, 0x04, 0x01, 0x04, 0x02, 0x04, 0x03, 0x03, 0x01,
+            0x03, 0x02, 0x03, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x03,
+        ])
+        ext.append(contentsOf: [0x00, 0x16, 0x00, 0x00])
+        ext.append(contentsOf: [0x00, 0x17, 0x00, 0x00])
+        append16(&body, ext.count)
+        body.append(ext)
+
+        var handshake = Data([0x01])
+        let handshakeLength = body.count
+        handshake.append(UInt8((handshakeLength >> 16) & 0xFF))
+        handshake.append(UInt8((handshakeLength >> 8) & 0xFF))
+        handshake.append(UInt8(handshakeLength & 0xFF))
+        handshake.append(body)
+
+        var record = Data([0x16, 0x03, 0x01])
+        append16(&record, handshake.count)
+        record.append(handshake)
+        return record
+    }
+
+    private static func append16(_ data: inout Data, _ value: Int) {
+        data.append(UInt8((value >> 8) & 0xFF))
+        data.append(UInt8(value & 0xFF))
+    }
+}
+
+// MARK: - v2ray-plugin mux
+
+private final class ByteReadBox: @unchecked Sendable {
+    let completion: (Result<Data?, Error>) -> Void
+    init(_ completion: @escaping (Result<Data?, Error>) -> Void) {
+        self.completion = completion
+    }
+    func call(_ result: Result<Data?, Error>) { completion(result) }
+}
+
+/// v2ray-plugin 的 mux 客户端（不是完整 smux）。服务端默认按 mux 帧解析；
+/// SS 字节流作为 Keep/Data 帧载荷。只实现单条 [0,0] 会话 + 数据帧/keepalive/end。
+private final class V2rayMuxStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let lock = NSLock()
+    private var firstSend = true
+    private var buffer = Data()
+    private var closed = false
+    private var failure: Error?
+    private var _onFailure: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFailure }
+        set {
+            lock.lock()
+            _onFailure = newValue
+            let error = failure
+            lock.unlock()
+            if let error, newValue != nil { newValue?(error) }
+        }
+    }
+
+    init(inner: ProxyStream) {
+        self.inner = inner
+        inner.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        guard !closed, failure == nil else {
+            let error = failure ?? DialerError.transport("v2ray-plugin 已关闭")
+            lock.unlock()
+            completion(error)
+            return
+        }
+        let first = firstSend
+        if first { firstSend = false }
+        lock.unlock()
+        var out = Data()
+        if first { out.append(Self.newFrame()) }
+        // mux 数据帧的 dataLen 是 uint16；VLESS/SS 一次可能给 64KB+，
+        // 必须拆成 <= 16KB 的帧，否则长度会被截断。
+        var offset = 0
+        repeat {
+            let end = min(offset + 16 * 1024, data.count)
+            out.append(Self.keepFrame(Data(data[offset..<end])))
+            offset = end
+        } while offset < data.count
+        inner.send(out, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !buffer.isEmpty {
+            let n = min(max(1, maximumLength), buffer.count)
+            let chunk = Data(buffer.prefix(n))
+            buffer.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        if let failure { lock.unlock(); completion(nil, false, failure); return }
+        if closed { lock.unlock(); completion(nil, true, nil); return }
+        lock.unlock()
+        readFrame(maximumLength: maximumLength,
+                  box: ReceiveBox(completion))
+    }
+
+    private func readFrame(maximumLength: Int, box: ReceiveBox) {
+        StreamRead.exactly(stream: inner, 2) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.fail(error); box.call(nil, false, error)
+            case .success(nil):
+                box.call(nil, true, nil)
+            case .success(let lengthData):
+                let length = lengthData.map { Int($0[0]) << 8 | Int($0[1]) } ?? 0
+                guard length >= 4, length <= 512 else {
+                    let error = DialerError.transport("v2ray-plugin mux 帧长度非法 \(length)")
+                    self.fail(error); box.call(nil, false, error)
+                    return
+                }
+                self.readBody(length: length, maximumLength: maximumLength, box: box)
+            }
+        }
+    }
+
+    private func readBody(length: Int, maximumLength: Int, box: ReceiveBox) {
+        StreamRead.exactly(stream: inner, 2) { [weak self] idResult in
+            guard let self else { return }
+            switch idResult {
+            case .failure(let error):
+                self.fail(error); box.call(nil, false, error)
+            case .success(nil):
+                box.call(nil, true, nil)
+            case .success:
+                StreamRead.exactly(stream: self.inner, 2) { statusResult in
+                    switch statusResult {
+                    case .failure(let error):
+                        self.fail(error); box.call(nil, false, error)
+                    case .success(nil):
+                        box.call(nil, true, nil)
+                    case .success(let statusData):
+                        let opcode = statusData?[0] ?? 0
+                        let option = statusData?[1] ?? 0
+                        if opcode == 0x03 { // End
+                            box.call(nil, true, nil); return
+                        }
+                        if opcode == 0x04 || option != 0x01 { // KeepAlive / 非数据帧
+                            let skip = length - 4
+                            if skip > 0 {
+                                StreamRead.exactly(stream: self.inner, skip) { skipped in
+                                    if case .failure(let error) = skipped {
+                                        self.fail(error); box.call(nil, false, error)
+                                    } else {
+                                        self.readFrame(maximumLength: maximumLength, box: box)
+                                    }
+                                }
+                            } else {
+                                self.readFrame(maximumLength: maximumLength, box: box)
+                            }
+                            return
+                        }
+                        // Data：option=Data，后面是 2 字节 dataLen + payload。
+                        StreamRead.exactly(stream: self.inner, 2) { lenResult in
+                            switch lenResult {
+                            case .failure(let error):
+                                self.fail(error); box.call(nil, false, error)
+                            case .success(nil):
+                                box.call(nil, true, nil)
+                            case .success(let dataLenData):
+                                let dataLen = dataLenData.map {
+                                    Int($0[0]) << 8 | Int($0[1])
+                                } ?? 0
+                                guard dataLen > 0 else {
+                                    self.readFrame(maximumLength: maximumLength, box: box)
+                                    return
+                                }
+                                StreamRead.exactly(stream: self.inner, dataLen) { payloadResult in
+                                    switch payloadResult {
+                                    case .failure(let error):
+                                        self.fail(error); box.call(nil, false, error)
+                                    case .success(nil):
+                                        box.call(nil, true, nil)
+                                    case .success(let payload):
+                                        self.deliver(payload ?? Data(),
+                                                     maximumLength: maximumLength,
+                                                     box: box)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func deliver(_ data: Data, maximumLength: Int, box: ReceiveBox) {
+        if data.count <= maximumLength {
+            box.call(data, false, nil)
+        } else {
+            lock.lock()
+            buffer = Data(data.dropFirst(maximumLength))
+            lock.unlock()
+            box.call(Data(data.prefix(maximumLength)), false, nil)
+        }
+    }
+
+    func finishSend() {
+        lock.lock()
+        let first = firstSend
+        if first { firstSend = false }
+        lock.unlock()
+        var out = Data()
+        if first { out.append(Self.newFrame()) }
+        out.append(contentsOf: [0x00, 0x04, 0x00, 0x00, 0x03, 0x00])
+        inner.send(out) { _ in }
+        inner.finishSend()
+    }
+
+    func cancel() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        inner.cancel()
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        guard failure == nil else { lock.unlock(); return }
+        failure = error
+        let handler = _onFailure
+        lock.unlock()
+        handler?(error)
+    }
+
+    private static func newFrame() -> Data {
+        // 目标固定 127.0.0.1:0：插件服务端会转发到它配置的 SS 服务端，
+        // mux 的 New 帧只是建立会话，目标不参与 SS 寻址。
+        let metadata: [UInt8] = [0x01, 0x00, 0x00, 0x01, 127, 0, 0, 1]
+        let bodyLength = 2 + 2 + metadata.count
+        var out = Data([UInt8(bodyLength >> 8), UInt8(bodyLength & 0xFF),
+                        0x00, 0x00, 0x01, 0x00])
+        out.append(contentsOf: metadata)
+        return out
+    }
+
+    private static func keepFrame(_ data: Data) -> Data {
+        // 与 mihomo/v2ray-plugin 一致：length 字段固定 4（id2 + status2），
+        // 数据长度由后面的独立 uint16 表示，不是整帧长度。
+        var out = Data([0x00, 0x04,
+                        0x00, 0x00, 0x02, 0x01,
+                        UInt8((data.count >> 8) & 0xFF), UInt8(data.count & 0xFF)])
+        out.append(data)
         return out
     }
 }
