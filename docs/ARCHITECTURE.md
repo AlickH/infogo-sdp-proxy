@@ -139,8 +139,9 @@ GeoIPRefresher（NE，启动后 60s 首次检查，之后每 6h）
   → 失败保留旧文件，state.json 的 geoIP.lastError 记录原因
   → 成功 → loadMaxMind 热重载，不重启隧道
 
-来源：https://geoip.663407.xyz（自建，见 scripts/geoip-sync.sh）
+来源：https://geoip.663407.xyz（自建）
   服务器由 cron 每天从 MaxMind 官方拉取，同时产出预压缩的 .gz。
+  部署与换机迁移见 docs/GEOIP-SERVICE.md。
 ```
 
 **为什么要自建而不是 App 直连 MaxMind**：官方 API 要凭证且每天限 30 次下载，
