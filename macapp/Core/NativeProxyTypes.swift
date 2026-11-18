@@ -7,7 +7,7 @@ import Foundation
 ///
 /// **这份清单必须与扩展侧的 `DialerRegistry.implementations` 一致。**
 /// 那边是真正的实现（metatype），这边只是给界面用的描述；不一致会导致
-/// 菜单里能选、但拨号仍走 Go（或反之）。扩展启动时会做一次一致性校验
+/// 菜单里能选、但拨号没有实现（或反之）。扩展启动时会做一次一致性校验
 /// 并写日志。
 enum NativeProxyTypes {
     struct Entry {
@@ -72,7 +72,7 @@ enum NativeProxyTypes {
                   + "h3-l4proxy 走 L4 TCP"),
         .init(type: "trusttunnel", title: "TrustTunnel",
               hint: "填 server / port / username / password；"
-                  + "默认 HTTP/2 CONNECT，quic=true 暂未实现"),
+                  + "默认 HTTP/2 CONNECT；udp: true 开启 UDP；quic=true（H3）暂未实现"),
     ]
 
     /// 不是 Swift `ProxyDialer` 的类型：L3 隧道引擎（wireguard/tailscale/

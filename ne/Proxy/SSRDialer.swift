@@ -20,7 +20,7 @@ import Network
 ///   - protocol：origin、auth_sha1_v4、auth_aes128_md5/sha1
 ///   - obfs：plain、tls1.2_ticket_auth、http_simple、http_post、random_head
 ///     （后四者含 _compatible 别名）
-/// 其它组合由 `supports()` 拒绝，继续走 Go（mihomo）——不静默降级。
+/// 其它组合由 `supports()` 拒绝，节点注册失败——不静默降级。
 ///
 /// ── 线上格式（origin + plain）────────────────────────────────────────────
 ///

@@ -44,18 +44,34 @@ struct TrustTunnelProtocolSelfTest {
               TrustTunnelProtocol.authority(host: "2001:db8::1", port: 443)
               == "[2001:db8::1]:443")
 
-        let headers = TrustTunnelProtocol.connectHeaders(
+        let extra = TrustTunnelProtocol.extraConnectHeaders(
+            username: "u", password: "p", userAgent: "macOS SDP")
+        check("extra headers 不含伪头",
+              extra.allSatisfy { !$0.0.hasPrefix(":") })
+        check("extra user-agent",
+              extra.first { $0.0 == "user-agent" }?.1 == "macOS SDP")
+        check("extra auth",
+              extra.first { $0.0 == "proxy-authorization" }?.1
+              == TrustTunnelProtocol.basicAuthorization(username: "u", password: "p"))
+
+        // 最终 CONNECT 头：伪头各恰好一次，且没有 :scheme/:path。
+        let final = TrustTunnelProtocol.finalConnectHeaders(
             authority: "example.com:443", username: "u", password: "p",
             userAgent: "macOS SDP")
-        let map = Dictionary(uniqueKeysWithValues: headers)
-        check("CONNECT method", map[":method"] == "CONNECT")
-        check("CONNECT authority", map[":authority"] == "example.com:443")
-        check("CONNECT user-agent", map["user-agent"] == "macOS SDP")
-        check("CONNECT auth",
-              map["proxy-authorization"]
-              == TrustTunnelProtocol.basicAuthorization(username: "u", password: "p"))
-        check("CONNECT 不含 :scheme", map[":scheme"] == nil)
-        check("CONNECT 不含 :path", map[":path"] == nil)
+        check("CONNECT :method 恰好一次",
+              final.filter { $0.0 == ":method" }.count == 1)
+        check("CONNECT :method=CONNECT",
+              final.first { $0.0 == ":method" }?.1 == "CONNECT")
+        check("CONNECT :authority 恰好一次",
+              final.filter { $0.0 == ":authority" }.count == 1)
+        check("CONNECT :authority 值",
+              final.first { $0.0 == ":authority" }?.1 == "example.com:443")
+        check("CONNECT 不含 :scheme",
+              !final.contains { $0.0.hasPrefix(":scheme") })
+        check("CONNECT 不含 :path",
+              !final.contains { $0.0.hasPrefix(":path") })
+        check("CONNECT 无重复 user-agent",
+              final.filter { $0.0 == "user-agent" }.count == 1)
 
         check("200 成功", TrustTunnelProtocol.isSuccessStatus(200))
         check("204 成功", TrustTunnelProtocol.isSuccessStatus(204))

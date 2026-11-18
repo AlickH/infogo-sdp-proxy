@@ -28,7 +28,7 @@ mihomo（GPLv3）已从本项目移除，不再提供 full GPL 构建：
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport 静态库 |
 | ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SwiftQUIC 迁移后不再编入 |
 | SpotierCore | vendored | MIT | EasyTier Swift 内核 |
-| TrustTunnel 协议 | 公开协议 | Apache-2.0 | 原生实现只依据公开协议；未复制 mihomo/GPL 代码 |
+| TrustTunnel 协议 | 公开协议（[trusttunnel/trusttunnel](https://github.com/trusttunnel/trusttunnel)） | Apache-2.0 | 原生实现只依据公开协议；未复制 mihomo/GPL 代码 |
 | mihomo | — | — | **已移除**，不再链接 |
 | Go stdlib | 1.27.x | BSD-3 | lite |
 
@@ -67,7 +67,7 @@ strings <SDPNE> | grep -c 'metacubex/mihomo'                      # 0
 
 以下类型/变体没有原生实现，注册阶段会明确失败（不再静默走 mihomo）：
 
-- TrustTunnel `quic: true`（H3）尚未实现；H2 CONNECT + TCP/UDP 已原生；
+- TrustTunnel `quic: true`（H3）尚未实现：`supports()` 直接返回 false，节点在注册阶段被拒绝（不会注册成功后再在连接时报错）；H2 CONNECT + TCP 已原生，UDP 需要显式 `udp: true`；
 - VMess `v2ray-http-upgrade` / early data；
 - VLESS XHTTP、部分 flow/REALITY 组合；
 - Trojan 的部分 network；

@@ -52,20 +52,13 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 rm -rf "$OUT"
 echo "编译 Tsbridge: target=$TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
-# 构建标签：只关掉**与我们重复**的那个出站。
-#
-#   no_tailscale  mihomo 自带的 tailscale 出站。我们有自己的 tsnet
-#                 （tsbridge），配置里的 tailscale 类型在引擎分流阶段就被
-#                 我们接管，永远不会走到 mihomo 这条。属于重复实现。
-#
-# zerotier / easytier / mieru / openvpn 这些是**独有的能力**，不砍。
+# 构建标签：唯一允许值是 nomihomo。mihomo（GPLv3）已从本项目移除，
+# 不再有 no_tailscale/full 组合。
 TAGS="${TSBRIDGE_TAGS:-nomihomo}"
-# mihomo（GPLv3）已从本项目移除。只允许 nomihomo；不能再用 full 标签
-# 编出带 mihomo 的 framework，否则 App Store/闭源分发会违法。
-case " $TAGS " in
-    *" nomihomo "*) ;;
-    *) echo "错误：只允许 nomihomo 构建（当前 TSBRIDGE_TAGS=${TAGS}）" >&2; exit 1 ;;
-esac
+if [ "$TAGS" != "nomihomo" ]; then
+    echo "错误：唯一允许的构建标签是 nomihomo（当前 TSBRIDGE_TAGS=${TAGS}）" >&2
+    exit 1
+fi
 echo "构建标签: $TAGS"
 gomobile bind -target="$TARGET" -tags="$TAGS" -o "$OUT" tsbridge
 

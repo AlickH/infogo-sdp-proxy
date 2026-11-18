@@ -38,9 +38,8 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         let alpn = (config["alpn"] ?? "").lowercased()
         let quic = config.bool("quic")
-        let udpValue = config["udp"]?.lowercased()
-        let udpEnabled = udpValue == nil
-            || ["true", "1", "yes"].contains(udpValue ?? "")
+        // 与 mihomo/base 的零值一致：没有显式 udp: true 就不启用 UDP。
+        let udpEnabled = config.bool("udp")
         let fingerprint = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         let ech = (config["ech-opts"] ?? "").trimmingCharacters(in: .whitespaces)
@@ -74,7 +73,17 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         guard !server.isEmpty,
               let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
               port > 0 else { return false }
-        // quic:H3 在 connect 里明确报错；这里保留 true，错误信息更具体。
+        if config.bool("quic") {
+            Diag.log("trusttunnel",
+                     "quic: true（H3）尚未实现；当前只支持 H2，节点拒绝注册")
+            return false
+        }
+        let alpn = (config["alpn"] ?? "").lowercased()
+        if !alpn.isEmpty && !alpn.contains("h2") {
+            Diag.log("trusttunnel",
+                     "alpn=\(alpn) 不含 h2；当前只支持 H2，节点拒绝注册")
+            return false
+        }
         return true
     }
 
@@ -137,8 +146,8 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
 
         let connectAuthority = authority
             ?? TrustTunnelProtocol.authority(host: host, port: port)
-        let headers = TrustTunnelProtocol.connectHeaders(
-            authority: connectAuthority, username: username, password: password,
+        let headers = TrustTunnelProtocol.extraConnectHeaders(
+            username: username, password: password,
             userAgent: "macOS SDP")
         let c = preparedClient()
         c.openConnect(authority: connectAuthority, extraHeaders: headers) { result in

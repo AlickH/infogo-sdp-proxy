@@ -24,20 +24,31 @@ enum TrustTunnelProtocol {
         return "\(host):\(port)"
     }
 
-    /// 普通 HTTP/2 CONNECT 请求头。`:scheme`/`:path` 按 RFC 9113 不能出现。
-    static func connectHeaders(authority: String, username: String,
-                               password: String, userAgent: String)
-        -> [(String, String)] {
-        var headers: [(String, String)] = [
-            (":method", "CONNECT"),
-            (":authority", authority),
-            ("user-agent", userAgent),
-        ]
+    /// CONNECT 的**非伪头**。`:method` / `:authority` 由 HTTP2Client 负责，
+    /// 这里不能出现任何以 `:` 开头的字段（RFC 9113 只允许一个伪头）。
+    static func extraConnectHeaders(username: String, password: String,
+                                    userAgent: String) -> [(String, String)] {
+        var headers: [(String, String)] = [("user-agent", userAgent)]
         if !username.isEmpty || !password.isEmpty {
             headers.append(("proxy-authorization",
                             basicAuthorization(username: username,
                                                password: password)))
         }
+        return headers
+    }
+
+    /// 完整 CONNECT 头，仅用于自检验证「伪头恰好各一次」。
+    /// 实际发送路径是 `HTTP2Client.openConnect`（它自己加伪头 + 校验
+    /// `extraHeaders` 不含 `:` 字段），两边规则必须一致。
+    static func finalConnectHeaders(authority: String, username: String,
+                                    password: String, userAgent: String)
+        -> [(String, String)] {
+        var headers: [(String, String)] = [
+            (":method", "CONNECT"),
+            (":authority", authority),
+        ]
+        headers.append(contentsOf: extraConnectHeaders(
+            username: username, password: password, userAgent: userAgent))
         return headers
     }
 

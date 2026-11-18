@@ -60,14 +60,14 @@ Mieru 非 TCP、TUIC 部分变体。
 6. 日志：`~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/sdpne.log`
    查 `[proxy]`/`[xray]` 以及 `[hysteria]`/`[snell]`（原生拨号器日志）是否有失败。
 7. 半关闭 / 大文件：下载一个 >50MB 文件，确认不中断。
-8. lite 专属：选一个 mieru/sudoku 等长尾节点应明确失败，不应静默直连。
+8. 未原生化的变体：选一个 TrustTunnel `quic: true`（H3）或 VMess `v2ray-http-upgrade` 节点，应明确失败/不注册，不应静默直连。
 9. 切回 Surge 前先停 SDP 隧道，避免双 TUN 抢路由。
 
 ## 4. 已自动化验证的部分
 
 - 协议层：Go/Swift 自检（`scripts/run-*-selftest.sh`）、REALITY/HY2/Snell/Trojan/SS UDP 端到端；
 - 引擎层：`StreamProxyEngine` 注册/拨号/回退、ZeroTier/EasyTier 引擎自检；
-- 构建：full/lite 的 SDPNE/SDP 构建、lite 无 mihomo（`scripts/audit-licenses.sh`）。
+- 构建：SDPNE/SDP Release 构建、无 mihomo（`scripts/audit-licenses.sh`）。
 
 NE 内的 hev + 分类器 + 系统扩展上下文无法在这台开发机上自动化（不能起 SDP 隧道），
 所以第 3 节必须在真机上走一遍。

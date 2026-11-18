@@ -559,6 +559,13 @@ final class HTTP2Client: @unchecked Sendable {
                 completion(.failure(failed))
                 return
             }
+            // 伪头由这里唯一负责；extraHeaders 只允许普通字段。否则
+            // 服务端会因重复 :method/:authority 直接 PROTOCOL_ERROR。
+            guard !extraHeaders.contains(where: { $0.0.hasPrefix(":") }) else {
+                completion(.failure(HTTP2Error.protocolViolation(
+                    "openConnect 的 extraHeaders 不能包含以 : 开头的伪头")))
+                return
+            }
             self.pendingConnects.append(PendingConnect(
                 authority: authority, extraHeaders: extraHeaders,
                 completion: completion))

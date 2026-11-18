@@ -27,8 +27,8 @@ import Network
 ///
 /// **与 vision 互斥**：`flow: xtls-rprx-vision` 的 Direct 是「识别内层 TLS 后
 /// 停掉外层 TLS 直接搬字节」，而 mux 的载荷是帧、不是 TLS，两者不能叠在
-/// 一起。`supports()` 对 mux + vision 返回 false（节点继续走 Go，保持现有
-/// vision 行为）；直接构造时 `connect` 会明确报配置错误。
+/// 一起。`supports()` 对 mux + vision 返回 false（节点注册失败）；
+/// 直接构造时 `connect` 会明确报配置错误。
 ///
 /// ── XUDP ──────────────────────────────────────────────────────────────────
 ///

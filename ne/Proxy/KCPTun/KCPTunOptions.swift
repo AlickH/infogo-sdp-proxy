@@ -115,7 +115,7 @@ struct KCPTunOptions {
         return options
     }
 
-    /// 订阅里出现原生实现覆盖不了的能力时，让节点继续走 Go，而不是注册一个
+    /// 订阅里出现原生实现覆盖不了的能力时，让节点注册失败，而不是注册一个
     /// 会在拨号时才报错的实现。
     static func supportsSubscription(config: [String: String],
                                      maps: [String: [String: String]]) -> Bool {
