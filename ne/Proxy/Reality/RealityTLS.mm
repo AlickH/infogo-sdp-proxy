@@ -50,6 +50,7 @@
 // 握手与记录层都按「一次只消费一条记录」实现，切换点正好落在记录边界上。
 
 #import "RealityTLS.h"
+#import <Security/Security.h>
 
 #include <openssl/asn1.h>
 #include <openssl/curve25519.h>
@@ -369,6 +370,119 @@ int reality_verify_cert(const uint8_t *der, size_t derLen, const Bytes &authKey,
     } while (false);
     X509_free(cert);
     return result;
+}
+
+/// ShadowTLS（plain TLS）的目标站点证书链 + 主机名校验。
+///
+/// REALITY 校验的是服务端临时证书（Ed25519 + HMAC 签名，见 reality_verify_cert）；
+/// ShadowTLS 的握手对象是真实站点，证书链要用系统信任链校验，主机名按
+/// ClientHello 里的 SNI 比对——不能只 skip-cert-verify 了事。
+bool plain_verify_chain(const std::vector<Bytes> &ders, const std::string &hostname,
+                        std::string &reason) {
+    if (ders.empty()) { reason = "服务端没有证书"; return false; }
+    CFMutableArrayRef certs = CFArrayCreateMutable(kCFAllocatorDefault,
+                                                   (CFIndex)ders.size(),
+                                                   &kCFTypeArrayCallBacks);
+    if (!certs) { reason = "创建证书数组失败"; return false; }
+    for (const auto &der : ders) {
+        CFDataRef data = CFDataCreate(kCFAllocatorDefault, der.data(), (CFIndex)der.size());
+        if (!data) { continue; }
+        SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, data);
+        CFRelease(data);
+        if (cert) {
+            CFArrayAppendValue(certs, cert);
+            CFRelease(cert);
+        }
+    }
+    CFStringRef host = hostname.empty()
+        ? nullptr
+        : CFStringCreateWithCString(kCFAllocatorDefault, hostname.c_str(),
+                                    kCFStringEncodingUTF8);
+    SecPolicyRef policy = SecPolicyCreateSSL(true, host);
+    if (host) { CFRelease(host); }
+    SecTrustRef trust = nullptr;
+    OSStatus status = SecTrustCreateWithCertificates(certs, policy, &trust);
+    CFRelease(certs);
+    CFRelease(policy);
+    if (status != errSecSuccess || !trust) {
+        reason = "SecTrust 创建失败";
+        return false;
+    }
+    // 明确禁止评估器联网取 OCSP/CRL：代理握手在数据面上，联网校验会
+    // 卡住握手（公网 CA 证书默认可能触发网络抓取）。吊销状态交给系统缓存。
+    SecTrustSetNetworkFetchAllowed(trust, false);
+    CFErrorRef error = nullptr;
+    bool ok = SecTrustEvaluateWithError(trust, &error);
+    if (!ok) {
+        if (error) {
+            CFStringRef desc = CFErrorCopyDescription(error);
+            if (desc) {
+                char buf[512] = {0};
+                CFStringGetCString(desc, buf, sizeof(buf), kCFStringEncodingUTF8);
+                reason = buf;
+                CFRelease(desc);
+            }
+            CFRelease(error);
+        }
+        if (reason.empty()) { reason = "证书链/主机名校验失败"; }
+    }
+    CFRelease(trust);
+    return ok;
+}
+
+/// 校验 TLS 1.3 CertificateVerify 的签名（ShadowTLS 的 plain 模式）。
+///
+/// 只支持 Chrome 形态 ClientHello 里会出现的方案：ECDSA P-256/P-384、
+/// RSA-PSS（sha256/384/512）、Ed25519。不认识的方案明确失败，不能放行。
+bool plain_verify_signature(X509 *cert, uint16_t scheme, const Bytes &content,
+                            const uint8_t *sig, size_t sigLen, std::string &reason) {
+    EVP_PKEY *key = X509_get0_pubkey(cert);
+    if (!key) { reason = "证书没有公钥"; return false; }
+    const EVP_MD *md = nullptr;
+    bool pss = false;
+    const int keyType = EVP_PKEY_id(key);
+    switch (scheme) {
+    case 0x0403:  // ecdsa_secp256r1_sha256
+        if (keyType != EVP_PKEY_EC) { reason = "证书不是 ECDSA"; return false; }
+        md = EVP_sha256();
+        break;
+    case 0x0804:  // rsa_pss_rsae_sha256
+        if (keyType != EVP_PKEY_RSA) { reason = "证书不是 RSA"; return false; }
+        md = EVP_sha256();
+        pss = true;
+        break;
+    case 0x0805:  // rsa_pss_rsae_sha384
+        if (keyType != EVP_PKEY_RSA) { reason = "证书不是 RSA"; return false; }
+        md = EVP_sha384();
+        pss = true;
+        break;
+    case 0x0806:  // rsa_pss_rsae_sha512
+        if (keyType != EVP_PKEY_RSA) { reason = "证书不是 RSA"; return false; }
+        md = EVP_sha512();
+        pss = true;
+        break;
+    case 0x0807:  // ed25519
+        if (keyType != EVP_PKEY_ED25519) { reason = "证书不是 Ed25519"; return false; }
+        break;
+    default:
+        reason = "不支持的 CertificateVerify 签名方案";
+        return false;
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) { reason = "EVP_MD_CTX_new 失败"; return false; }
+    EVP_PKEY_CTX *pctx = nullptr;
+    bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, nullptr, key) == 1;
+    if (ok && pss) {
+        ok = pctx != nullptr
+            && EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1
+            && EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1;
+    }
+    if (ok) {
+        ok = EVP_DigestVerify(ctx, sig, sigLen, content.data(), content.size()) == 1;
+    }
+    EVP_MD_CTX_free(ctx);
+    if (!ok) { reason = "CertificateVerify 签名校验失败"; }
+    return ok;
 }
 
 // ── ClientHello ───────────────────────────────────────────────────────────
@@ -704,6 +818,9 @@ public:
     bool plainMode = false;
     bool plainSkipVerify = false;
     std::string plainPassword;
+    /// ShadowTLS 目标站点叶证书（plain 模式下证书链校验通过后保留，
+    /// 用于校验后续 CertificateVerify 的签名）。
+    X509 *plainLeaf = nullptr;
     Bytes serverRandom;
 
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
@@ -719,7 +836,13 @@ public:
         dispatch_queue_set_specific(queue, &kQueueKeyStorage, this, nullptr);
     }
 
-    ~RTLSClient() { teardown(); }
+    ~RTLSClient() {
+        teardown();
+        if (plainLeaf) {
+            X509_free(plainLeaf);
+            plainLeaf = nullptr;
+        }
+    }
 
     void start();
     void setupTransport();
@@ -1429,11 +1552,52 @@ void RTLSClient::onCertificate(const Bytes &body) {
         return;
     }
     if (plainMode) {
-        if (!plainSkipVerify) {
-            fail(RTLErrorHandshake, @"ShadowTLS 目前只支持 skip-cert-verify");
+        if (plainSkipVerify) {
+            RTLLog(@"ShadowTLS 跳过目标证书校验（skip-cert-verify）");
             return;
         }
-        RTLLog(@"ShadowTLS 跳过目标证书校验");
+        // 证书列表（RFC 8446 §4.4.2）：
+        //   list_len(3) | { cert_len(3) DER extensions_len(2) extensions }...
+        // 调用方在上面已经把 off 推进到第一张证书的 DER 起始（+3 是列表长度），
+        // 所以列表起点是 off - 3。每张证书后面的 extensions 必须跳过，
+        // 否则第二张起会错位。
+        std::vector<Bytes> ders;
+        size_t cursor = off - 3;
+        const size_t listEnd = cursor + listLen;
+        while (cursor + 3 <= listEnd) {
+            const size_t derLen = get24(body.data() + cursor);
+            cursor += 3;
+            if (cursor + derLen + 2 > listEnd) {
+                fail(RTLErrorProtocol, @"ShadowTLS 证书列表越界");
+                return;
+            }
+            ders.emplace_back(body.begin() + (long)cursor,
+                              body.begin() + (long)(cursor + derLen));
+            cursor += derLen;
+            const size_t extLen = get16(body.data() + cursor);
+            cursor += 2;
+            if (cursor + extLen > listEnd) {
+                fail(RTLErrorProtocol, @"ShadowTLS 证书扩展越界");
+                return;
+            }
+            cursor += extLen;
+        }
+        std::string reason;
+        if (!plain_verify_chain(ders, sni, reason)) {
+            fail(RTLErrorHandshake,
+                 [NSString stringWithFormat:@"ShadowTLS 目标站点证书校验失败：%s",
+                                            reason.c_str()]);
+            return;
+        }
+        const uint8_t *leafPtr = ders[0].data();
+        X509 *leaf = d2i_X509(nullptr, &leafPtr, (long)ders[0].size());
+        if (!leaf) {
+            fail(RTLErrorHandshake, @"ShadowTLS 叶证书解析失败");
+            return;
+        }
+        if (plainLeaf) { X509_free(plainLeaf); }
+        plainLeaf = leaf;
+        RTLLog(@"ShadowTLS 目标站点证书链校验通过 host=%s", sni.c_str());
         return;
     }
     int rc = reality_verify_cert(body.data() + off, certLen, authKey, serverEd25519);
@@ -1451,11 +1615,40 @@ void RTLSClient::onCertificate(const Bytes &body) {
 
 void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
     if (plainMode) {
-        // skip-cert-verify 下不校验目标站点签名；TLS Finished 仍会校验握手完整性。
-        if (!plainSkipVerify) {
-            fail(RTLErrorHandshake, @"ShadowTLS 目前只支持 skip-cert-verify");
+        if (plainSkipVerify) {
+            // skip-cert-verify 下不校验目标站点签名；TLS Finished 仍会校验握手完整性。
+            (void)body; (void)raw;
+            return;
         }
-        (void)body; (void)raw;
+        if (!plainLeaf) {
+            fail(RTLErrorHandshake, @"ShadowTLS 没有叶证书，无法校验 CertificateVerify");
+            return;
+        }
+        if (body.size() < 4) {
+            fail(RTLErrorProtocol, @"CertificateVerify 过短");
+            return;
+        }
+        const uint16_t scheme = get16(body.data());
+        const size_t sigLen = get16(body.data() + 2);
+        if (body.size() < 4 + sigLen) {
+            fail(RTLErrorProtocol, @"CertificateVerify 越界");
+            return;
+        }
+        Bytes content(64, 0x20);
+        const char *context = "TLS 1.3, server CertificateVerify";
+        content.insert(content.end(), context, context + strlen(context));
+        content.push_back(0);
+        Bytes hash = sha_digest(md, transcript.data(), transcript.size());
+        content.insert(content.end(), hash.begin(), hash.end());
+        std::string reason;
+        if (!plain_verify_signature(plainLeaf, scheme, content,
+                                    body.data() + 4, sigLen, reason)) {
+            fail(RTLErrorHandshake,
+                 [NSString stringWithFormat:@"ShadowTLS CertificateVerify 失败：%s",
+                                            reason.c_str()]);
+            return;
+        }
+        RTLLog(@"ShadowTLS CertificateVerify 签名校验通过 scheme=0x%04x", scheme);
         return;
     }
     if (body.size() < 4 || serverEd25519.size() != 32) {

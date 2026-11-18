@@ -47,16 +47,21 @@ struct ShadowTLSSelfTest {
             "cipher": cipher,
             "password": password,
         ]
-        if ProcessInfo.processInfo.environment["NO_PLUGIN"] != "1" {
+        if env["NO_PLUGIN"] != "1" {
             config["plugin"] = "shadow-tls"
-            config["skip-cert-verify"] = "true"
+            if (env["SHADOWTLS_SKIP_VERIFY"] ?? "1") != "0" {
+                config["skip-cert-verify"] = "true"
+            }
         }
-        let opts: [String: String] = [
+        // skip-cert-verify 默认 true 保持旧用例；=0 时走真实目标站点证书链 +
+        // SNI 主机名校验（shadow-tls 的 plain TLS 握手）。
+        let skipVerify = (env["SHADOWTLS_SKIP_VERIFY"] ?? "1") != "0"
+        var opts: [String: String] = [
             "host": env["SHADOWTLS_HOST"] ?? "www.apple.com",
             "password": env["SHADOWTLS_PASSWORD"] ?? "shadowpass",
-            "version": "3",
-            "skip-cert-verify": "true",
+            "version": env["SHADOWTLS_VERSION"] ?? "3",
         ]
+        opts["skip-cert-verify"] = skipVerify ? "true" : "false"
         return ShadowsocksDialer(name: "shadowtls-selftest", config: config,
                                  maps: ["plugin-opts": opts])
     }

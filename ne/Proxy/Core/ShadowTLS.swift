@@ -45,10 +45,16 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
             skipVerify: skipVerify)
         self.startupRetain = self
         tls.whenReady { [weak self] error in
-            guard let self else { return }
+            // 失败时 RealityTLS 先调 failureHandler（本类 fail()）再回 ready
+            // completions；若这里先 guard self，可能在自持释放后把错误吞掉，
+            // 上层只会看到超时。所以错误分支必须无条件回调 completion。
             if let error {
-                self.startupRetain = nil
+                self?.startupRetain = nil
                 completion(.failure(error))
+                return
+            }
+            guard let self else {
+                completion(.failure(DialerError.transport("ShadowTLS 初始化对象已释放")))
                 return
             }
             guard let random = self.tls.serverRandom, random.count == 32 else {
@@ -243,7 +249,8 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     }
 
     private func fail(_ error: Error) {
-        startupRetain = nil
+        // 不要在这里释放 startupRetain：RealityTLS 的 fail 是先调本方法、
+        // 再回调 whenReady；提前释放会让 whenReady 的错误回调拿不到 self。
         lock.lock()
         if failure == nil { failure = error }
         let handler = onFailure

@@ -127,11 +127,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             guard !host.isEmpty, !password.isEmpty else {
                 return .unsupported("shadow-tls 需要 host 与 password")
             }
+            // skip=false 时由 ShadowTLS 的 plain TLS 握手校验证书链 + SNI 主机名
+            // （链用系统信任链、签名用证书公钥，见 RealityTLS.mm plain 模式）。
             let skip = opts.bool("skip-cert-verify") || config.bool("skip-cert-verify")
-            guard skip else {
-                return .unsupported(
-                    "shadow-tls 尚未实现目标站点证书链校验，请设置 skip-cert-verify: true")
-            }
             return .shadowTLS(host: host, password: password, skipVerify: skip)
         }
         return .unsupported(plugin)
