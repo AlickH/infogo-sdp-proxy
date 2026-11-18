@@ -59,6 +59,13 @@ extension ProxyDialer {
         completion(.failure(DialerError.badConfig("该协议不支持链式拨号")))
     }
 
+    /// 带代理连接耗时回调的拨号。默认实现忽略回调，支持计时的拨号器覆盖。
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        connect(host: host, port: port, queue: queue, completion: completion)
+    }
+
     var upstreamServer: (host: String, port: UInt16)? { nil }
 }
 

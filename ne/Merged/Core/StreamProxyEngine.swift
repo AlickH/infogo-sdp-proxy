@@ -997,7 +997,11 @@ final class StreamProxyEngine: TunnelEngine {
                 remoteAddress: h?.realIP ?? dialHost,
                 country: Self.countryText(for: h?.realIP ?? dialHost))
 
-            native.connect(host: dialHost, port: port, queue: connQueue) { result in
+            native.connectTimed(host: dialHost, port: port, queue: connQueue,
+                                timing: { ms in
+                RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
+                Diag.log("timing", "\(target):\(port) 代理就绪=\(ms)ms")
+            }) { result in
                 switch result {
                 case .success(let stream):
                     let connectMs = Int(Date().timeIntervalSince(requestStart) * 1000)

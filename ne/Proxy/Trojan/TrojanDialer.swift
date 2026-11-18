@@ -108,15 +108,36 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        connect(host: host, port: targetPort, queue: queue,
+                timing: nil, completion: completion)
+    }
+
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        connect(host: host, port: port, queue: queue,
+                timing: timing, completion: completion)
+    }
+
+    private func connect(host: String, port targetPort: UInt16,
+                         queue: DispatchQueue,
+                         timing: (@Sendable (Int) -> Void)?,
+                         completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
         var header = passwordHeader()
-        header.append(0x01)              // CMD = CONNECT
-        header.append(contentsOf: addr)   // ATYP + ADDR + PORT
+        header.append(0x01)
+        header.append(contentsOf: addr)
         header.append(contentsOf: [0x0D, 0x0A])
-        openStream(header: Data(header), queue: queue, completion: completion)
+        let started = Date()
+        openStream(header: Data(header), queue: queue) { result in
+            if case .success = result, let timing {
+                timing(Int(Date().timeIntervalSince(started) * 1000))
+            }
+            completion(result)
+        }
     }
 
     /// UDP associate：Trojan 的 UDP 包复用这条流，包内自带目标地址。

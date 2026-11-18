@@ -342,6 +342,9 @@ struct RequestsPane: View {
         if let connect = r["connectMs"] as? Int {
             parts.append("拨号：\(connect)ms")
         }
+        if let proxy = r["proxyMs"] as? Int {
+            parts.append("代理就绪：\(proxy)ms")
+        }
         if let first = r["firstByteMs"] as? Int {
             parts.append("首字节：\(first)ms")
         }
