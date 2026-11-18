@@ -185,6 +185,7 @@ targets:
       - path: "ne/Merged/Net/DirectEgress.swift"
       - path: "ne/Merged/Net/DnsMessage.swift"
       - path: "ne/Merged/Net/DnsProxy.swift"
+      - path: "ne/Merged/Net/DnsDoTConnection.swift"
       - path: "Vendor/SpotierCore/EasyTierWire/ETDirectConnector.swift"
       - path: "Vendor/SpotierCore/EasyTierWire/ETRelayHandshake.swift"
       - path: "Vendor/SpotierCore/EasyTierWire/ETWebSocket.swift"
@@ -221,6 +222,7 @@ targets:
       - path: "ne/Proxy/Hysteria/Hysteria1SwiftClient.swift"
       - path: "ne/Proxy/Hysteria/Hysteria2Dialer.swift"
       - path: "ne/Proxy/Hysteria/HysteriaQUICC.mm"
+      - path: "ne/Proxy/Hysteria/Hysteria2Realm.swift"
       - path: "Vendor/SpotierCore/Packet/IPPacket.swift"
       - path: "ne/Merged/Core/LatencyStore.swift"
       - path: "ne/Merged/Rule/RuleHitStore.swift"
@@ -275,6 +277,9 @@ targets:
       - path: "ne/Proxy/Core/ProxyStream.swift"
       - path: "ne/Proxy/Core/ShadowTLS.swift"
       - path: "ne/Proxy/Core/ProxyTransport.swift"
+      - path: "ne/Proxy/Core/BoringTLS.h"
+      - path: "ne/Proxy/Core/BoringTLS.mm"
+      - path: "ne/Proxy/Core/BoringTLSStream.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICConnection.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICDatagram.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICCongestionControl.swift"
@@ -400,6 +405,9 @@ targets:
         INFOPLIST_FILE: ne/Info.plist
         CODE_SIGN_ENTITLEMENTS: ne/SDPNE.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
+        # BoringTLS（mTLS/ECH/pinning）只在定义该条件时编译；未定义时
+        # ProxyTransport 保持纯 Network.framework TLS（自检脚本不必编 .mm）。
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BORING_TLS"
         # ShadowQUICC.mm 需要 C++17（Vendor 里的 BoringSSL span.h 用了
         # std::is_const_v 等 C++17 模板变量）；其余源码没有 C++ 文件。
         CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
