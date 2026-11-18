@@ -30,6 +30,48 @@ enum SSPluginPlan: Equatable {
     case unsupported(String)
 }
 
+/// `udp-over-tcp`（sing-box UOT）配置。版本语义与 mihomo / sing-box 一致：
+/// 省略或 0 → v2（`sp.v2.udp-over-tcp.arpa`），1 → legacy v1
+/// （`sp.udp-over-tcp.arpa`，没有 Request 帧）。其它值明确拒绝。
+struct SSUOTSettings {
+    let enabled: Bool
+    let version: Int
+    let error: String?
+
+    static func parse(config: [String: String]) -> SSUOTSettings {
+        guard config.bool("udp-over-tcp") else {
+            return SSUOTSettings(enabled: false, version: 2, error: nil)
+        }
+        let text = (config["udp-over-tcp-version"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if text.isEmpty {
+            return SSUOTSettings(enabled: true, version: 2, error: nil)
+        }
+        guard let raw = Int(text) else {
+            return SSUOTSettings(enabled: true, version: 2,
+                                 error: "ss udp-over-tcp-version=\(text) 不是整数")
+        }
+        switch raw {
+        case 0, 2:
+            return SSUOTSettings(enabled: true, version: 2, error: nil)
+        case 1:
+            return SSUOTSettings(enabled: true, version: 1, error: nil)
+        default:
+            return SSUOTSettings(
+                enabled: true, version: raw,
+                error: "ss udp-over-tcp-version=\(raw) 不支持（只支持 1/2，省略或 0 为 v2）")
+        }
+    }
+}
+
+/// `connect()` 是回调式 API，`udpTransport` 是同步返回：用盒子在回调线程和
+/// 等待线程之间传结果。回调在 `queue` 上、等待方是调用 udpTransport 的线程，
+/// 两者不同才不会互相阻塞。
+private final class UOTStreamBox: @unchecked Sendable {
+    var stream: ProxyStream?
+    var error: Error?
+}
+
 final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ss", "shadowsocks"] }
 
@@ -110,6 +152,15 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         } else if ShadowsocksMethod(name: name) == nil {
             return false
         }
+        // `udp-over-tcp` 建在同一条 SS TCP 流上（目标换成 UOT magic 地址），
+        // 因此 plugin / kcptun 包装层不冲突。SS2022 的流实现直接绑 NWConnection，
+        // 还没有可用的通用 ProxyStream，这个组合在注册阶段明确拒绝，不会在
+        // 运行期悄悄退回经典 UDP。
+        let uot = SSUOTSettings.parse(config: config)
+        if uot.enabled {
+            if uot.error != nil { return false }
+            if Shadowsocks2022Method(name: name) != nil { return false }
+        }
         // kcptun 既可能是 plugin: kcptun，也可能是界面的 kcptun-server 显式字段。
         // 必须在普通 SS 分支之前判断，否则显式 kcptun 会被当成直连 SS。
         if KCPTunOptions.isEnabled(config: config) {
@@ -133,6 +184,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     private let maps: [String: [String: String]]
     private let kcptunEnabled: Bool
     private let pluginPlan: SSPluginPlan
+    private let uot: SSUOTSettings
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -147,6 +199,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.modern = Shadowsocks2022Method(name: methodName)
         self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
         self.pluginPlan = Self.pluginPlan(config: config, maps: maps)
+        self.uot = SSUOTSettings.parse(config: config)
     }
 
 #if !SHADOWTLS_DISABLED
@@ -204,11 +257,31 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        // kcptun / simple-obfs / v2ray-plugin 都只承载 TCP 流，UDP 不能绕过
+        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        if uot.enabled {
+            // UOT：用 SS 加密的 TCP 流连到 magic 目标，再按 sing-box UOT 帧承载
+            // 数据报。走 connect() 而不是直连，插件 / kcptun 包装层自然适用。
+            guard uot.error == nil, modern == nil,
+                  let magic = ShadowsocksUOT.magicHost(version: uot.version)
+            else { return nil }
+            let box = UOTStreamBox()
+            let semaphore = DispatchSemaphore(value: 0)
+            connect(host: magic, port: 0, queue: queue) { result in
+                switch result {
+                case .success(let stream): box.stream = stream
+                case .failure(let error): box.error = error
+                }
+                semaphore.signal()
+            }
+            guard semaphore.wait(timeout: .now() + 10) == .success,
+                  let stream = box.stream else { return nil }
+            return ShadowsocksUOTTransport(stream: stream, version: uot.version,
+                                           initialHost: host, initialPort: port)
+        }
+        // kcptun / simple-obfs / v2ray-plugin 都只承载 TCP 流，经典 UDP 不能绕过
         // 伪装层直连 ss 服务端。
         guard !kcptunEnabled else { return nil }
         if case .none = pluginPlan {} else { return nil }
-        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
         if let modern {
             // 只接 AES 的 2022 UDP（ChaCha 是 XChaCha 的另一套构造）与单用户 PSK。
             guard case .aesGCM = modern.cipher,
