@@ -79,6 +79,13 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     private func openUDPAssociate(queue: DispatchQueue,
                                   completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
+        if useTLS {
+            // RFC 1928 没有定义 TLS 下的 UDP relay 语义。这里明确采用
+            // 「TLS 控制连接 + 普通 UDP relay」：只有 TCP 控制通道走 TLS，
+            // UDP relay 按服务端 BND 地址直连。服务端不支持这种组合时
+            // UDP ASSOCIATE 会失败，不会退回明文控制连接。
+            Diag.log("socks5", "socks5-tls UDP：TLS 控制连接 + plain UDP relay")
+        }
         let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
         ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
             switch result {
@@ -464,6 +471,29 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
 }
 
 
+/// SOCKS5 UDP 报文解析。抽出来是为了让 FRAG/RSV 行为可单测，
+/// 也避免 `receive` 里把“分片丢弃”和“坏报文”混在一起。
+enum SOCKS5UDPFraming {
+    enum Parsed {
+        case payload(Data, address: String)
+        case fragmented(UInt8)
+        case invalid
+    }
+
+    static func parse(_ packet: Data) -> Parsed {
+        guard packet.count >= 4, packet[0] == 0, packet[1] == 0 else {
+            return .invalid
+        }
+        if packet[2] != 0 { return .fragmented(packet[2]) }
+        guard let decoded = SOCKS5Address.decode(Data(packet.dropFirst(3))) else {
+            return .invalid
+        }
+        let host = decoded.host.contains(":") && !decoded.host.hasPrefix("[")
+            ? "[\(decoded.host)]" : decoded.host
+        return .payload(decoded.payload, address: "\(host):\(decoded.port)")
+    }
+}
+
 private final class UDPResultBox: @unchecked Sendable {
     var result: Result<SOCKS5UDPTransport, Error>?
 }
@@ -534,19 +564,16 @@ private final class SOCKS5UDPTransport: UDPFlowTransport, @unchecked Sendable {
                 return nil
             }
             guard n >= 4 else { continue }
-            guard buffer[0] == 0, buffer[1] == 0 else { continue }
-            guard buffer[2] == 0 else {
-                Diag.log("socks5", "SOCKS5 UDP 收到 FRAG=\(buffer[2])，丢弃")
+            switch SOCKS5UDPFraming.parse(Data(buffer[0..<n])) {
+            case .payload(let payload, let address):
+                return (payload, address)
+            case .fragmented(let frag):
+                Diag.log("socks5", "SOCKS5 UDP 收到 FRAG=\(frag)，丢弃")
                 continue
-            }
-            let payload = Data(buffer[3..<n])
-            guard let decoded = SOCKS5Address.decode(payload) else {
+            case .invalid:
                 Diag.log("socks5", "SOCKS5 UDP 响应头无效")
                 continue
             }
-            let host = decoded.host.contains(":") && !decoded.host.hasPrefix("[")
-                ? "[\(decoded.host)]" : decoded.host
-            return (decoded.payload, "\(host):\(decoded.port)")
         }
     }
 

@@ -22,10 +22,13 @@ enum SOCKS5Address {
             offset = 2 + length
         case 0x04:
             guard bytes.count >= 1 + 16 + 2 else { return nil }
-            let groups = stride(from: 1, to: 17, by: 2).map {
-                String(format: "%02x%02x", bytes[$0], bytes[$0 + 1])
+            var addr = in6_addr()
+            withUnsafeMutableBytes(of: &addr) { dst in
+                for i in 0..<16 { dst[i] = bytes[1 + i] }
             }
-            host = groups.joined(separator: ":")
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+            host = String(cString: buf)
             offset = 17
         default:
             return nil
