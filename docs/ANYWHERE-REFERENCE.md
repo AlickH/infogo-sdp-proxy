@@ -83,7 +83,7 @@ TCP 栈在完成三次握手**之前**就交出裁决权，三态：`accept` / `
 
 `accept()` 返回一个可读写的 `Stream`（`send` / `receive` / `finishSending` / `waitUntilAcknowledged`），上层完全不知道自己在跟用户态栈打交道。
 
-本项目流式 TCP 方向是 `packetFlow → 分流及地址改写 → socketpair（IP 包）→ hev/lwIP → 本地 SOCKS5（TCP 流）→ 拨号器`。socketpair 传包，SOCKS 监听端接收 hev 建立的连接；三层隧道仍按包转发，支持原生 UDP 的出站可[绕过 hev](../ne/Merged/Core/StreamProxyEngine.swift#L391)。
+本项目流式 TCP 方向是 `packetFlow → 分流（流式/直连保留假 IP，L3 还原真实 IP）→ socketpair（IP 包）→ hev/lwIP → 本地 SOCKS5（TCP 流）→ 拨号器`。socketpair 传包，SOCKS 监听端接收 hev 建立的连接；三层隧道仍按包转发，支持原生 UDP 的出站可[绕过 hev](../ne/Merged/Core/StreamProxyEngine.swift#L391)。
 
 mihomo 的 gVisor 栈和 Anywhere 都能按连接交付上下文。对本项目，优先问题是 SOCKS 交接后还能否认出原始连接，见第四节。现有[回环基准](../scripts/run-relay-bench.sh#L2)测 NativeRelay，不经过 NE，不能证明 hev 这段是或不是瓶颈。
 
