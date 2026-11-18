@@ -23,8 +23,8 @@ final class MITMTLSStream: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "mitm.tls.stream", attributes: .concurrent)
     private let timeout: TimeInterval
-    private let cancelled = OnceFlag()
-    private let closedWrite = OnceFlag()
+    private let cancelled = MITMOnceFlag()
+    private let closedWrite = MITMOnceFlag()
 
     init(connection: UnsafeMutableRawPointer, fd: Int32, timeout: TimeInterval = 30) {
         self.connection = connection
@@ -39,10 +39,10 @@ final class MITMTLSStream: @unchecked Sendable {
     // MARK: - 收发
 
     func send(_ data: Data) async throws {
-        guard !cancelled.fired else { throw StreamError.cancelled }
+        guard !cancelled.fired else { throw MITMStreamError.cancelled }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             queue.async { [weak self] in
-                guard let self else { cont.resume(throwing: StreamError.cancelled); return }
+                guard let self else { cont.resume(throwing: MITMStreamError.cancelled); return }
                 do {
                     try self.writeAll(data)
                     cont.resume()
@@ -95,7 +95,7 @@ final class MITMTLSStream: @unchecked Sendable {
                 return try await self.receive(max: max)
             },
             send: { [weak self] data in
-                guard let self else { throw StreamError.cancelled }
+                guard let self else { throw MITMStreamError.cancelled }
                 try await self.send(data)
             },
             closeWrite: { [weak self] in await self?.closeWrite() },
@@ -122,9 +122,9 @@ final class MITMTLSStream: @unchecked Sendable {
             case .wantWrite:
                 try waitFD(wantWrite: true, deadline: deadline)
             case .closed:
-                throw StreamError.closed
+                throw MITMStreamError.closed
             default:
-                throw StreamError.tls(error?.localizedDescription ?? "写失败")
+                throw MITMStreamError.tls(error?.localizedDescription ?? "写失败")
             }
         }
     }
@@ -151,35 +151,35 @@ final class MITMTLSStream: @unchecked Sendable {
                 return nil
             default:
                 if cancelled.fired { return nil }
-                throw StreamError.tls(error?.localizedDescription ?? "读失败")
+                throw MITMStreamError.tls(error?.localizedDescription ?? "读失败")
             }
         }
     }
 
     private func waitFD(wantWrite: Bool, deadline: Date) throws {
         while true {
-            if cancelled.fired { throw StreamError.cancelled }
+            if cancelled.fired { throw MITMStreamError.cancelled }
             let remaining = Int32(max(0, deadline.timeIntervalSinceNow) * 1000)
-            if remaining <= 0 { throw StreamError.timeout }
+            if remaining <= 0 { throw MITMStreamError.timeout }
             var descriptor = pollfd(fd: fd,
                                     events: Int16(wantWrite ? POLLOUT : POLLIN),
                                     revents: 0)
             let rc = poll(&descriptor, 1, min(remaining, 200))
             if rc > 0 {
                 if (descriptor.revents & Int16(POLLNVAL)) != 0 {
-                    throw StreamError.closed
+                    throw MITMStreamError.closed
                 }
                 return
             }
             if rc < 0 && errno != EINTR {
-                throw StreamError.tls("poll 失败：\(String(cString: strerror(errno)))")
+                throw MITMStreamError.tls("poll 失败：\(String(cString: strerror(errno)))")
             }
             // 超时也继续循环，直到 deadline；这样取消标记能在 200ms 内生效。
         }
     }
 }
 
-enum StreamError: LocalizedError {
+enum MITMStreamError: LocalizedError {
     case cancelled
     case closed
     case timeout
@@ -196,8 +196,8 @@ enum StreamError: LocalizedError {
 }
 
 /// 只让第一次调用生效（跨线程）。与 `ne/Proxy/Core/ProxyStream.swift` 里的
-/// `OnceFlag` 同名但不同模块——那个文件不在本自检的编译单元里。
-final class OnceFlag: @unchecked Sendable {
+/// `MITMOnceFlag` 同名但不同模块——那个文件不在本自检的编译单元里。
+final class MITMOnceFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
 

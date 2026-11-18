@@ -315,7 +315,7 @@ srv.serve_forever()
                     case .failed(let error):
                         once.run { cont.resume(throwing: error) }
                     case .cancelled:
-                        once.run { cont.resume(throwing: StreamError.closed) }
+                        once.run { cont.resume(throwing: MITMStreamError.closed) }
                     default:
                         break
                     }
