@@ -65,7 +65,7 @@
 - [ ] XHTTP xmux / 连接复用
 - [ ] `xhttp-opts.headers`
 - [ ] REALITY + h2 / httpupgrade 独立 E2E
-- [ ] ECH
+- [x] ECH（VLESS + ECH：真实协议头 E2E，ECH_ACCEPTED=1 + 32/1200B 回显 + 负向；`scripts/run-tls-mtls-ech-selftest.sh`）
 - [ ] client-fingerprint
 - [ ] ShadowTLS / Restls / JLS / TLSMirror
 - [ ] vision 下 UDP
@@ -90,16 +90,16 @@
 - [x] SS v2ray-plugin（ws + mux + TLS）
 - [x] SS shadow-tls v3
 - [ ] SS Restls / JLS
-- [ ] SS shadow-tls v1/v2
+- [x] SS shadow-tls v1/v2（v1：TLS 1.2 握手后裸 TCP 透传；v2：握手字节 HMAC 前缀 + applicationData 记录层；真实 mihomo ss+shadow-tls v1/v2/v3 E2E + v2 错误密码负向，`scripts/run-shadowtls-v12-selftest.sh`）
 - [x] SS shadow-tls 目标站点证书链校验（ShadowTLS v3 的 plain TLS 握手做证书链 + SNI 主机名 + CertificateVerify 签名校验；真 LE 证书正向 / 错误 SNI / 自签链 / skip 对照，`scripts/run-shadowtls-cert-selftest.sh`；Snell 的 shadow-tls 共用同一实现）
-- [x] SS `udp-over-tcp`（sing-box UOT v1/v2，经典 AEAD；SS2022+UOT 明确拒绝；`scripts/run-ss-uot-selftest.sh`）
-- [ ] SS2022 + 插件
+- [x] SS `udp-over-tcp`（sing-box UOT v1/v2，经典 AEAD + SS2022；`scripts/run-ss-uot-selftest.sh`、`scripts/run-ss2022-uot-selftest.sh`）
+- [x] SS2022 + 插件（simple-obfs http/tls、v2ray-plugin ws+mux/mux=false、kcptun 均可叠在 SS2022 上；真实 mihomo + v2ray-plugin v1.5.0 服务端 64/1200/8192B E2E + 5 条负向，`scripts/run-ss2022-plugin-selftest.sh`）
 - [x] SSR origin / auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1
-- [x] SSR auth_chain_a / auth_chain_b
+- [x] SSR auth_chain_a / auth_chain_b / auth_chain_c / auth_chain_d（TCP+UDP；`run-ssr-auth-selftest.sh` 120 PASS、`run-ssr-udp-selftest.sh` 114 PASS；另与上游 ssr-native 服务端交叉验证 a/b/c/d TCP 36/36）
 - [x] SSR tls1.2_ticket_fastauth
-- [!] SSR `auth_chain_b + tls1.2_ticket_fastauth`：上游随机填充未对齐，明确拒绝
-- [ ] SSR 其余 auth_chain 变体
-- [x] SSR UDP（6 protocol × 3 cipher × 域名/多用户；真实 Python 参考服务端 + UDP echo，`scripts/run-ssr-udp-selftest.sh`；另用 mihomo SSR 解码器交叉校验请求/回包）
+- [!] SSR `auth_chain_b/c/d + tls1.2_ticket_fastauth`：上游随机填充 overhead 未对齐，明确拒绝（a+fastauth 可用）
+- [ ] SSR auth_chain_e/f（未实现，`supports()` 明确拒绝）
+- [x] SSR UDP（8 protocol × 3 cipher × 域名/多用户；真实 Python 参考服务端 + UDP echo，`scripts/run-ssr-udp-selftest.sh` 114 PASS；另用 mihomo SSR 解码器交叉校验请求/回包）
 - [x] Snell v1–6 plain / http/tls obfs / v6 unshaped
 - [x] Snell ShadowTLS v3（需 `skip-cert-verify`；目标站点证书链未实现）
 - [ ] Snell Restls
@@ -167,16 +167,17 @@
 - [ ] XHTTP xmux / 连接复用
 - [ ] REALITY 全协议接线（当前只有 VLESS 完整）
 - [ ] ShadowTLS v3 全协议接线（当前只有 SS）
-- [ ] ShadowTLS v1/v2
+- [x] ShadowTLS v1/v2（SS 与 Snell 插件共用；v1 需 BORING_TLS 构建（生产 SDPNE 已定义），v1 是无认证的历史协议；真实 mihomo v1/v2/v3 E2E）
 - [ ] Restls
 - [ ] JLS（TLS 层，不只是 ShadowQUIC 的 QUIC JLS）
-- [ ] ECH（通用 TLS；BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS 有真实 E2E，VLESS/VMess/Hysteria/TUIC/TrustTunnel 等其它 TLS 协议未接线）
+- [ ] ECH（通用 TLS；BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS/VLESS/VMess 有真实 E2E；Hysteria/TUIC/TrustTunnel 等其它 TLS 协议未接线）
+- [x] VLESS/VMess 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify；仅 `tls: true` 链路；真实协议头 E2E + 默认系统 TLS 回归）
 - [ ] client-fingerprint / uTLS（通用）
 - [ ] TLSMirror
 - [ ] 通用 `smux` / `singmux`
-- [ ] mTLS `certificate` / `private-key`（BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS 有真实 E2E；其它 TLS 协议未接线）
+- [ ] mTLS `certificate` / `private-key`（BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS/VLESS 有真实 E2E；其它 TLS 协议未接线）
 - [ ] mKCP / Mekya
-- [x] `udp-over-tcp`（SS；UOT v1/v2；SS2022 与插件叠加未验证）
+- [x] `udp-over-tcp`（SS；UOT v1/v2，经典 AEAD 与 SS2022 都验证；SS2022+插件叠加已验证）
 - [x] TUIC `udp-over-stream`
 - [ ] ShadowQUIC `udp-over-stream` / DATAGRAM
 - [ ] `dialer-proxy` 解析 / 环路检测
@@ -200,7 +201,7 @@
 - [x] MASQUE UDP（h3-l4proxy）
 - [x] TrustTunnel `_udp2`
 - [x] VMess UDP（CommandUDP + xudp）
-- [x] SSR UDP（origin/auth_sha1_v4/auth_aes128_*/auth_chain_a/b × aes-128/192/256-cfb）
+- [x] SSR UDP（origin/auth_sha1_v4/auth_aes128_*/auth_chain_a-d × aes-128/192/256-cfb）
 - [x] Sudoku UDP（UoT）
 - [ ] GostRelay UDP
 - [x] SS `udp-over-tcp`（UOT v1/v2）
@@ -231,7 +232,7 @@
 
 - [ ] `proxyFirst + L3` 目标 403（产品取舍 / PAC / 流式兜底）
 - [x] DoT 连接池（按上游复用 + 并发 pipelining + 16-bit ID 重映射 + question 校验 + 单飞/空闲关闭/失败重连；`scripts/run-dot-pool-selftest.sh` 34 PASS）
-- [ ] 四个 Refresher 统一调度
+- [x] 四个 Refresher 统一调度（`ne/Merged/Core/RefresherScheduler.swift` 统一 timer/首延迟/取消/防重复 start/错误记录；MergedProvider 单一启停入口；`scripts/run-refresher-scheduler-selftest.sh` 33 PASS）
 - [ ] 真机 App/NE 端到端验收
 - [ ] 大并发 / 长连接 / 半关闭稳定性
 - [ ] 受信证书 / 公网 endpoint 验收清单
@@ -240,7 +241,7 @@
 
 - [!] **AnyTLS/mihomo UOT 32KB+**：mihomo 服务端 UDP buffer 8/16KB 限制；客户端帧本身支持到 65535，但该服务端无法承载。
 - [!] **`socks5-tls` UDP**：RFC 1928 没有统一 TLS-UDP 语义；本项目定义为 TLS 控制连接 + plain UDP relay，不承诺所有 TLS-SOCKS 服务端支持。
-- [!] **SSR `auth_chain_b + tls1.2_ticket_fastauth`**：上游随机填充状态未对齐，明确拒绝。
+- [!] **SSR `auth_chain_b/c/d + tls1.2_ticket_fastauth`**：上游随机填充 overhead 未对齐，明确拒绝（`auth_chain_a + fastauth` 可用）；`auth_chain_e/f` 未实现、明确拒绝。
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
 - [!] **Hysteria v1 faketcp**：官方 v1 的 macOS 构建里 faketcp 是 `tcp_stub.go`（`!linux` 返回 not supported），平台无法实现；客户端明确拒绝，不能算完成。
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
