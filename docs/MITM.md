@@ -350,9 +350,31 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/HTTP/HTTP1Head.swift` | 请求行 + 头解析、大小写不敏感查找、`fullURL` 还原、序列化 | 同上 |
 | `ne/Merged/Rule/WildcardMatch.swift` | 一份通配符实现，替换三处各自为政的版本 | 同上 |
 | `ne/Merged/Rule/HTTPRuleEngine.swift` | `USER-AGENT` / `URL-REGEX` 编译与匹配，正则含逗号、非法正则报错 | 同上 |
+| `ne/MITM/MITMTLSServer.h/.mm` | CA 生成、per-SNI 叶子证书签发、TLS 1.2+ 握手、ALPN 只给 h1.1、明文读写 | `Tools/MITMTLSSelfTest.swift`，Python/OpenSSL 作独立校验方 |
 
-跑法：`./scripts/run-mitm-selftest.sh`（swiftc 直接编译，不启动 VPN、不经过
-`project.yml`）。这些文件**还没有加进 NE target**，等接入阶段再登记工程。
+跑法：
+
+```bash
+./scripts/run-mitm-selftest.sh       # 47 项纯逻辑断言
+./scripts/run-mitm-tls-selftest.sh   # 6 项，真实 TLS 握手 + 证书链校验
+```
+
+两个脚本都用 swiftc/clang++ 直接编译，不启动 VPN、不经过 `project.yml`。
+这些文件**还没有加进 NE target**，等接入阶段再登记工程。
+
+TLS 桥的实测结论（2026-11-18）：
+
+- BoringSSL 的 `X509V3_EXT_conf_nid`、`sk_GENERAL_NAME_push` **在这个构建里
+  没有导出符号**，链接会失败。可用的只有 `X509_add1_ext_i2d` /
+  `X509_EXTENSION_create_by_NID`，所以扩展（SAN / basicConstraints /
+  keyUsage / EKU / SKI / AKI）是手写 DER 拼的；
+- OpenSSL 严格校验要求 **SKI 与 AKI 成对**，只加 AKI 会报
+  `Missing Authority Key Identifier`；
+- ALPN 列表是「长度前缀」线格式，传裸字符串会导致协商失败；
+- 只给 `h2` 的客户端被 `no_application_protocol` 拒绝，符合「不能 MITM 就
+  透传」的设计；
+- 握手目前跑在**阻塞 fd** 上，调用方必须自己控制超时；接 hev/socketpair 时
+  要改成非阻塞 + 事件驱动，否则慢客户端会占住线程。
 
 ### 5.3 改造
 
