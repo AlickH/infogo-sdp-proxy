@@ -298,6 +298,18 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
     if (!sni.empty() && !h2_is_ip_literal(sni)) {
         SSL_set_tlsext_host_name(ssl, sni.c_str());
     }
+    // BoringSSL 的 SSL_VERIFY_PEER 只验证书链，不会自动比对主机名；
+    // 不显式设置时 skip-cert-verify=false 依然接受任意可信 CA 签发的证书。
+    // sni 为空表示调用方没有主机名可校（此时只能靠 pin 或显式 skip 保证安全）。
+    if (!skipVerify && result->pinnedKey == nullptr && !sni.empty()) {
+        int rc = h2_is_ip_literal(sni)
+            ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), sni.c_str())
+            : SSL_set1_host(ssl, sni.c_str());
+        if (rc != 1) {
+            failWith(HTTP2TLSErrorHandshake, @"设置主机名校验失败");
+            return;
+        }
+    }
     SSL_set_fd(ssl, foundFD);
 
     auto started = std::chrono::steady_clock::now();
