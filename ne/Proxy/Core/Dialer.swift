@@ -31,6 +31,13 @@ protocol ProxyDialer: AnyObject {
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
 
+    /// 带代理连接耗时回调的拨号；默认忽略计时，支持计时的拨号器覆盖。
+    /// 必须声明为协议要求，否则通过 existential 调用会走扩展默认实现，
+    /// 具体协议的实现永远不会被派发到。
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+
     /// 在已有代理流上继续对目标发起连接（Surge underlying-proxy 的基础）。
     /// 默认不支持；HTTP/SOCKS5 等 CONNECT 类实现会覆盖。
     func connectOver(base: ProxyStream, host: String, port: UInt16,
@@ -463,6 +470,18 @@ final class ChainedProxyDialer: ProxyDialer, @unchecked Sendable {
     }
 
     var upstreamServer: (host: String, port: UInt16)? { inner.upstreamServer }
+
+    func connectTimed(host: String, port: UInt16, queue: DispatchQueue,
+                      timing: @escaping @Sendable (Int) -> Void,
+                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        let started = Date()
+        connect(host: host, port: port, queue: queue) { result in
+            if case .success = result {
+                timing(Int(Date().timeIntervalSince(started) * 1000))
+            }
+            completion(result)
+        }
+    }
 
     func connect(host: String, port: UInt16,
                  queue: DispatchQueue,
