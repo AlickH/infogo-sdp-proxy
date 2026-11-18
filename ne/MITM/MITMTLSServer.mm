@@ -1,0 +1,602 @@
+#import "MITMTLSServer.h"
+
+#include <openssl/asn1.h>
+#include <openssl/bio.h>
+#include <openssl/bn.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rand.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <arpa/inet.h>
+#include <ctype.h>
+
+#include <memory>
+#include <vector>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#import <Foundation/Foundation.h>
+
+NSErrorDomain const MITMTLSErrorDomain = @"MITMTLSErrorDomain";
+
+enum {
+    MITMTLSErrorConfig = 1,
+    MITMTLSErrorCertificate = 2,
+    MITMTLSErrorHandshake = 3,
+    MITMTLSErrorIO = 4,
+};
+
+static NSError *MITMError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:MITMTLSErrorDomain
+                               code:code
+                           userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+/// 最近一次 BoringSSL 错误，拼成可读字符串。没有错误时返回空串。
+static NSString *MITMLastSSLError(void) {
+    std::string text;
+    unsigned long code = ERR_get_error();
+    while (code != 0) {
+        char buffer[256];
+        ERR_error_string_n(code, buffer, sizeof(buffer));
+        if (!text.empty()) { text += "; "; }
+        text += buffer;
+        code = ERR_get_error();
+    }
+    return text.empty() ? @"" : [NSString stringWithUTF8String:text.c_str()];
+}
+
+// MARK: - 证书
+
+/// 生成一把 EC P-256 私钥。所有权转移给调用方。
+static EVP_PKEY *MITMNewECKey(void) {
+    EC_KEY *ec = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (ec == nullptr) { return nullptr; }
+    if (EC_KEY_generate_key(ec) != 1) {
+        EC_KEY_free(ec);
+        return nullptr;
+    }
+    EC_KEY_set_asn1_flag(ec, OPENSSL_EC_NAMED_CURVE);
+    EVP_PKEY *key = EVP_PKEY_new();
+    if (key == nullptr || EVP_PKEY_assign_EC_KEY(key, ec) != 1) {
+        if (key) { EVP_PKEY_free(key); }
+        EC_KEY_free(ec);
+        return nullptr;
+    }
+    return key;
+}
+
+/// 随机 16 字节序列号。序列号必须唯一——同一 CA 下重复的序列号会让
+/// 撤销与缓存都失去意义。
+static void MITMSetRandomSerial(X509 *cert) {
+    unsigned char bytes[16];
+    RAND_bytes(bytes, sizeof(bytes));
+    bytes[0] &= 0x7f;                     // 保证是正数
+    ASN1_INTEGER *serial = ASN1_INTEGER_new();
+    BIGNUM *bn = BN_bin2bn(bytes, sizeof(bytes), nullptr);
+    BN_to_ASN1_INTEGER(bn, serial);
+    X509_set_serialNumber(cert, serial);
+    ASN1_INTEGER_free(serial);
+    BN_free(bn);
+}
+
+/// 用「已编码的 DER」建立 X509 扩展。
+///
+/// 为什么不走 `X509V3_EXT_conf_nid("DNS:...")` 那套：这个 BoringSSL 构建里
+/// 头文件声明了它，但**符号没有导出**（`nm` 查不到），链接直接失败。可用的
+/// 只有 `X509_add1_ext_i2d` / `X509V3_EXT_i2d` / `X509_EXTENSION_create_by_NID`。
+/// 扩展的 DER 结构极简单（几个固定标签），手写比引入 CONF 解析器更可控。
+static bool MITMAddRawExtension(X509 *cert, int nid,
+                                const std::vector<unsigned char> &der,
+                                bool critical) {
+    ASN1_OCTET_STRING *octets = ASN1_OCTET_STRING_new();
+    if (octets == nullptr) { return false; }
+    bool ok = ASN1_OCTET_STRING_set(octets, der.data(), (int)der.size()) == 1;
+    if (ok) {
+        X509_EXTENSION *ext = X509_EXTENSION_create_by_NID(
+            nullptr, nid, critical ? 1 : 0, octets);
+        if (ext == nullptr) {
+            ok = false;
+        } else {
+            X509_add_ext(cert, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+    }
+    ASN1_OCTET_STRING_free(octets);
+    if (!ok) {
+        NSLog(@"MITM: 建立扩展 nid=%d 失败：%@", nid, MITMLastSSLError());
+    }
+    return ok;
+}
+
+/// 追加一段 DER 的 TLV（短格式长度足够：主机名 <= 255）。
+static void MITMPushTLV(std::vector<unsigned char> &out, unsigned char tag,
+                        const std::vector<unsigned char> &body) {
+    out.push_back(tag);
+    if (body.size() >= 0x80) {
+        out.push_back(0x81);
+        out.push_back((unsigned char)body.size());
+    } else {
+        out.push_back((unsigned char)body.size());
+    }
+    out.insert(out.end(), body.begin(), body.end());
+}
+
+/// subjectAltName：SEQUENCE { [2] IA5String "host" }，IP 用 [7]。
+///
+/// 没有 SAN 的证书在现代客户端上会被直接拒绝——Common Name 早就不参与
+/// 主机名校验了。
+static bool MITMAddSAN(X509 *cert, const std::string &host) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    const bool isIP = inet_pton(AF_INET, host.c_str(), &v4) == 1
+                   || inet_pton(AF_INET6, host.c_str(), &v6) == 1;
+    std::vector<unsigned char> name(host.begin(), host.end());
+    std::vector<unsigned char> generalName;
+    MITMPushTLV(generalName, (unsigned char)(isIP ? 0x87 : 0x82), name); // [7]/[2]
+    std::vector<unsigned char> san;
+    MITMPushTLV(san, 0x30, generalName);
+    return MITMAddRawExtension(cert, NID_subject_alt_name, san, false);
+}
+
+/// basicConstraints。CA 用 `SEQUENCE { BOOLEAN TRUE }`，叶子用空 SEQUENCE
+/// （RFC 5280 规定空的 basicConstraints 即 CA:FALSE）。
+static bool MITMAddBasicConstraints(X509 *cert, bool isCA) {
+    std::vector<unsigned char> body;
+    if (isCA) {
+        body = {0x01, 0x01, 0xFF};        // BOOLEAN TRUE
+    }
+    std::vector<unsigned char> der;
+    MITMPushTLV(der, 0x30, body);
+    return MITMAddRawExtension(cert, NID_basic_constraints, der, true);
+}
+
+/// keyUsage 的 BIT STRING。`digitalSignature` = 第 0 位，`keyCertSign` = 第 5 位，
+/// `cRLSign` = 第 6 位。
+static bool MITMAddKeyUsage(X509 *cert, unsigned char bits, int unusedBits) {
+    std::vector<unsigned char> der = {0x03, 0x02, (unsigned char)unusedBits, bits};
+    return MITMAddRawExtension(cert, NID_key_usage, der, true);
+}
+
+/// 按 RFC 5280 方法 1 算 key identifier：对 subjectPublicKey 的 BIT STRING
+/// 内容取 SHA-1。
+///
+/// 这条不是可选项：OpenSSL 校验链时，叶子证书带 AKI 而 CA 没有 SKI 会直接
+/// 报 `Missing Authority Key Identifier`。SKI/AKI 必须成对出现。
+static bool MITMKeyIdentifier(X509 *cert, std::vector<unsigned char> &out) {
+    ASN1_BIT_STRING *bit = X509_get0_pubkey_bitstr(cert);
+    if (bit == nullptr) { return false; }
+    unsigned char *der = nullptr;
+    int length = i2d_ASN1_BIT_STRING(bit, &der);
+    if (length <= 0 || der == nullptr) { return false; }
+    unsigned char digest[20];
+    unsigned int digestLength = 0;
+    bool ok = SHA1(der, (size_t)length, digest) != nullptr;
+    OPENSSL_free(der);
+    if (!ok) { return false; }
+    digestLength = sizeof(digest);
+    out.assign(digest, digest + digestLength);
+    return true;
+}
+
+/// subjectKeyIdentifier：OCTET STRING(keyid)。
+static bool MITMAddSubjectKeyIdentifier(X509 *cert) {
+    std::vector<unsigned char> keyid;
+    if (!MITMKeyIdentifier(cert, keyid)) { return false; }
+    std::vector<unsigned char> der = {0x04, (unsigned char)keyid.size()};
+    der.insert(der.end(), keyid.begin(), keyid.end());
+    return MITMAddRawExtension(cert, NID_subject_key_identifier, der, false);
+}
+
+/// authorityKeyIdentifier：SEQUENCE { [0] keyid }。
+static bool MITMAddAuthorityKeyIdentifier(X509 *cert, X509 *issuer) {
+    std::vector<unsigned char> keyid;
+    if (!MITMKeyIdentifier(issuer, keyid)) { return false; }
+    std::vector<unsigned char> inner = {0x80, (unsigned char)keyid.size()};
+    inner.insert(inner.end(), keyid.begin(), keyid.end());
+    std::vector<unsigned char> der;
+    MITMPushTLV(der, 0x30, inner);
+    return MITMAddRawExtension(cert, NID_authority_key_identifier, der, false);
+}
+
+/// extendedKeyUsage = serverAuth（OID 1.3.6.1.5.5.7.3.1）。
+static bool MITMAddServerAuthEKU(X509 *cert) {
+    static const unsigned char kOID[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+    std::vector<unsigned char> oid = {0x06, (unsigned char)sizeof(kOID)};
+    oid.insert(oid.end(), kOID, kOID + sizeof(kOID));
+    std::vector<unsigned char> der;
+    MITMPushTLV(der, 0x30, oid);
+    return MITMAddRawExtension(cert, NID_ext_key_usage, der, false);
+}
+
+static NSData *MITMCertDER(X509 *cert) {
+    unsigned char *buffer = nullptr;
+    int length = i2d_X509(cert, &buffer);
+    if (length <= 0 || buffer == nullptr) { return nil; }
+    NSData *data = [NSData dataWithBytes:buffer length:(NSUInteger)length];
+    OPENSSL_free(buffer);
+    return data;
+}
+
+static NSData *MITMKeyDER(EVP_PKEY *key) {
+    unsigned char *buffer = nullptr;
+    int length = i2d_PrivateKey(key, &buffer);
+    if (length <= 0 || buffer == nullptr) { return nil; }
+    NSData *data = [NSData dataWithBytes:buffer length:(NSUInteger)length];
+    OPENSSL_free(buffer);
+    return data;
+}
+
+static NSData *MITMCertPEM(X509 *cert) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr) { return nil; }
+    NSData *out = nil;
+    if (PEM_write_bio_X509(bio, cert) == 1) {
+        char *ptr = nullptr;
+        long size = BIO_get_mem_data(bio, &ptr);
+        if (size > 0 && ptr != nullptr) {
+            out = [NSData dataWithBytes:ptr length:(NSUInteger)size];
+        }
+    }
+    BIO_free(bio);
+    return out;
+}
+
+NSDictionary * _Nullable MITMTLSGenerateCA(NSError **error) {
+    EVP_PKEY *key = MITMNewECKey();
+    if (key == nullptr) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"生成 CA 私钥失败"); }
+        return nil;
+    }
+    X509 *cert = X509_new();
+    if (cert == nullptr) {
+        EVP_PKEY_free(key);
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"X509_new 失败"); }
+        return nil;
+    }
+
+    X509_set_version(cert, 2);            // v3
+    MITMSetRandomSerial(cert);
+    X509_gmtime_adj(X509_getm_notBefore(cert), -3600);            // 留一小时时钟偏差
+    X509_gmtime_adj(X509_getm_notAfter(cert), 60LL * 60 * 24 * 365 * 5);
+    X509_set_pubkey(cert, key);
+
+    X509_NAME *subject = X509_get_subject_name(cert);
+    X509_NAME_add_entry_by_txt(subject, "O", MBSTRING_ASC,
+                               (const unsigned char *)"SDP MITM", -1, -1, 0);
+    X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                               (const unsigned char *)"SDP MITM CA", -1, -1, 0);
+    X509_set_issuer_name(cert, subject);
+
+    // keyCertSign(bit5) + cRLSign(bit6) = 0b00000110，末字节 1 位未用
+    bool ok = MITMAddBasicConstraints(cert, true)
+           && MITMAddKeyUsage(cert, 0x06, 1)
+           && MITMAddSubjectKeyIdentifier(cert);
+    if (!ok || X509_sign(cert, key, EVP_sha256()) <= 0) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"CA 自签失败：%@", MITMLastSSLError()]);
+        }
+        X509_free(cert);
+        EVP_PKEY_free(key);
+        return nil;
+    }
+
+    NSData *certDER = MITMCertDER(cert);
+    NSData *keyDER = MITMKeyDER(key);
+    NSData *certPEM = MITMCertPEM(cert);
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    if (certDER == nil || keyDER == nil || certPEM == nil) {
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"CA 编码失败"); }
+        return nil;
+    }
+    return @{ @"certDER": certDER, @"keyDER": keyDER, @"certPEM": certPEM };
+}
+
+// MARK: - 服务端上下文
+
+struct MITMServer {
+    SSL_CTX *ctx = nullptr;
+    X509 *caCert = nullptr;
+    EVP_PKEY *caKey = nullptr;
+
+    /// 叶子私钥全局只有一把，证书按域名缓存。
+    ///
+    /// 这是明确的取舍：换证书只换证书，不换 key，省掉每次握手都生成密钥的
+    /// CPU；代价是这一把 key 泄露后可以伪造所有站点的证书。CA 私钥泄露本来
+    /// 也一样致命，所以安全边界实际上由 CA 决定。
+    EVP_PKEY *leafKey = nullptr;
+
+    std::mutex lock;
+    std::unordered_map<std::string, X509 *> leafCache;
+
+    ~MITMServer() {
+        for (auto &entry : leafCache) { X509_free(entry.second); }
+        leafCache.clear();
+        if (leafKey) { EVP_PKEY_free(leafKey); }
+        if (caKey) { EVP_PKEY_free(caKey); }
+        if (caCert) { X509_free(caCert); }
+        if (ctx) { SSL_CTX_free(ctx); }
+    }
+
+    /// 取（或签发）某个域名的叶子证书。缓存命中不重新签。
+    X509 *leaf(const std::string &host) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            auto it = leafCache.find(host);
+            if (it != leafCache.end()) { return it->second; }
+        }
+        X509 *cert = nullptr;
+        if (!issueLeaf(host, &cert)) { return nullptr; }
+        std::lock_guard<std::mutex> guard(lock);
+        // 并发下可能已经有人签过同一 host；丢掉自己这份，用缓存里的，
+        // 避免同名证书在两处存在、生命周期不一致。
+        auto it = leafCache.find(host);
+        if (it != leafCache.end()) {
+            X509_free(cert);
+            return it->second;
+        }
+        leafCache.emplace(host, cert);
+        return cert;
+    }
+
+    bool issueLeaf(const std::string &host, X509 **out) {
+        X509 *cert = X509_new();
+        if (cert == nullptr) { return false; }
+        bool ok = false;
+        do {
+            X509_set_version(cert, 2);
+            MITMSetRandomSerial(cert);
+            X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
+            X509_gmtime_adj(X509_getm_notAfter(cert), 60LL * 60 * 24 * 30);
+            X509_set_pubkey(cert, leafKey);
+
+            X509_NAME *subject = X509_get_subject_name(cert);
+            if (X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
+                                           (const unsigned char *)host.c_str(),
+                                           -1, -1, 0) != 1) { break; }
+            if (X509_set_issuer_name(cert, X509_get_subject_name(caCert)) != 1) { break; }
+            if (!MITMAddSAN(cert, host)) { break; }
+            if (!MITMAddBasicConstraints(cert, false)) { break; }
+            // digitalSignature = bit0，无未用位
+            if (!MITMAddKeyUsage(cert, 0x80, 0)) { break; }
+            if (!MITMAddServerAuthEKU(cert)) { break; }
+            if (!MITMAddAuthorityKeyIdentifier(cert, caCert)) { break; }
+            if (X509_sign(cert, caKey, EVP_sha256()) <= 0) { break; }
+            ok = true;
+        } while (false);
+
+        if (!ok) {
+            NSLog(@"MITM: 签发 %s 的证书失败：%@", host.c_str(), MITMLastSSLError());
+            X509_free(cert);
+            return false;
+        }
+        *out = cert;
+        return true;
+    }
+};
+
+/// SNI 回调：按客户端请求的域名换证书。
+///
+/// 返回 `SSL_TLSEXT_ERR_ALERT_FATAL` 而不是用默认证书兜底：拿着一张
+/// 域名不匹配的证书继续握手，客户端只会报 cert error，更难排查。
+static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
+    auto *server = static_cast<MITMServer *>(arg);
+    const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (name == nullptr || name[0] == '\0') {
+        // 没有 SNI：无法决定签哪个域名。交给调用方把它当透传处理。
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    std::string host(name);
+    for (auto &c : host) { c = (char)tolower((unsigned char)c); }
+    if (host.size() > 253) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
+
+    X509 *cert = server->leaf(host);
+    if (cert == nullptr) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
+    if (SSL_use_certificate(ssl, cert) != 1 ||
+        SSL_use_PrivateKey(ssl, server->leafKey) != 1) {
+        NSLog(@"MITM: 安装 %s 的证书失败：%@", host.c_str(), MITMLastSSLError());
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/// 用 CSSL 的 ALPN 选择回调决定协议。
+///
+/// 首期只接受 `http/1.1`：h2 服务端还不在范围内。客户端只提供 h2 时
+/// 直接握手失败，让上层回落成透传——不假装能处理。
+static int MITMALPNCallback(SSL *ssl, const unsigned char **out,
+                            unsigned char *outLen,
+                            const unsigned char *in, unsigned int inLen,
+                            void *arg) {
+    (void)ssl;
+    (void)arg;
+    // ALPN/NPN 的列表是「长度前缀」的线格式，不是裸字符串：
+    // 8 是 "http/1.1" 的字节数。
+    static const unsigned char kHTTP11Wire[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    const unsigned char *selected = nullptr;
+    unsigned char selectedLen = 0;
+    // peer = 客户端提供的列表，supported = 我们支持的列表。
+    if (SSL_select_next_proto((unsigned char **)&selected, &selectedLen,
+                              in, inLen,
+                              kHTTP11Wire, (unsigned int)sizeof(kHTTP11Wire)) != OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    *out = selected;
+    *outLen = selectedLen;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error) {
+    if (caCertDER.length == 0 || caKeyDER.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"CA 证书或私钥为空"); }
+        return nullptr;
+    }
+    const unsigned char *certBytes = (const unsigned char *)caCertDER.bytes;
+    X509 *caCert = d2i_X509(nullptr, &certBytes, (long)caCertDER.length);
+    if (caCert == nullptr) {
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"CA 证书 DER 解析失败"); }
+        return nullptr;
+    }
+    const unsigned char *keyBytes = (const unsigned char *)caKeyDER.bytes;
+    EVP_PKEY *caKey = d2i_AutoPrivateKey(nullptr, &keyBytes, (long)caKeyDER.length);
+    if (caKey == nullptr) {
+        X509_free(caCert);
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"CA 私钥 DER 解析失败"); }
+        return nullptr;
+    }
+    EVP_PKEY *leafKey = MITMNewECKey();
+    if (leafKey == nullptr) {
+        EVP_PKEY_free(caKey);
+        X509_free(caCert);
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"生成叶子私钥失败"); }
+        return nullptr;
+    }
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (ctx == nullptr) {
+        EVP_PKEY_free(leafKey);
+        EVP_PKEY_free(caKey);
+        X509_free(caCert);
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"SSL_CTX_new 失败"); }
+        return nullptr;
+    }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    // MITM 不得要求客户端证书：我们只是中间人，不参与双向认证。
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
+
+    auto *server = new MITMServer();
+    server->ctx = ctx;
+    server->caCert = caCert;
+    server->caKey = caKey;
+    server->leafKey = leafKey;
+
+    SSL_CTX_set_tlsext_servername_callback(ctx, MITMServerNameCallback);
+    SSL_CTX_set_tlsext_servername_arg(ctx, server);
+    SSL_CTX_set_alpn_select_cb(ctx, MITMALPNCallback, nullptr);
+    return server;
+}
+
+void MITMTLSFreeServer(void *raw) {
+    if (raw == nullptr) { return; }
+    delete static_cast<MITMServer *>(raw);
+}
+
+// MARK: - 连接
+
+struct MITMConnection {
+    SSL *ssl = nullptr;
+    ~MITMConnection() {
+        if (ssl) { SSL_free(ssl); }
+    }
+};
+
+void * MITMTLSAccept(void *rawServer, int fd, NSError **error) {
+    auto *server = static_cast<MITMServer *>(rawServer);
+    if (server == nullptr || fd < 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
+        return nullptr;
+    }
+    SSL *ssl = SSL_new(server->ctx);
+    if (ssl == nullptr) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"SSL_new 失败"); }
+        return nullptr;
+    }
+    if (SSL_set_fd(ssl, fd) != 1) {
+        SSL_free(ssl);
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"SSL_set_fd 失败"); }
+        return nullptr;
+    }
+    int rc = SSL_accept(ssl);
+    if (rc != 1) {
+        long verify = SSL_get_verify_result(ssl);
+        NSString *detail = MITMLastSSLError();
+        SSL_free(ssl);
+        if (error) {
+            *error = MITMError(MITMTLSErrorHandshake,
+                               [NSString stringWithFormat:@"TLS 握手失败（rc=%d，verify=%ld）：%@",
+                                                          rc, verify, detail]);
+        }
+        return nullptr;
+    }
+    auto *conn = new MITMConnection();
+    conn->ssl = ssl;
+    return conn;
+}
+
+NSString * MITMTLSConnectionSNI(void *raw) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr) { return nil; }
+    const char *name = SSL_get_servername(conn->ssl, TLSEXT_NAMETYPE_host_name);
+    if (name == nullptr || name[0] == '\0') { return nil; }
+    return [NSString stringWithUTF8String:name];
+}
+
+NSString * MITMTLSConnectionALPN(void *raw) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr) { return nil; }
+    const unsigned char *proto = nullptr;
+    unsigned int length = 0;
+    SSL_get0_alpn_selected(conn->ssl, &proto, &length);
+    if (proto == nullptr || length == 0) { return nil; }
+    return [[NSString alloc] initWithBytes:proto length:length encoding:NSUTF8StringEncoding];
+}
+
+NSData * MITMTLSRead(void *raw, NSUInteger maxLength, NSError **error) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr || maxLength == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
+        return nil;
+    }
+    NSMutableData *buffer = [NSMutableData dataWithLength:maxLength];
+    int rc = SSL_read(conn->ssl, buffer.mutableBytes, (int)maxLength);
+    if (rc > 0) {
+        buffer.length = (NSUInteger)rc;
+        return buffer;
+    }
+    if (rc == 0) {
+        // 对端正常关闭
+        return [NSData data];
+    }
+    int reason = SSL_get_error(conn->ssl, rc);
+    if (reason == SSL_ERROR_ZERO_RETURN) { return [NSData data]; }
+    if (error) {
+        *error = MITMError(MITMTLSErrorIO,
+                           [NSString stringWithFormat:@"SSL_read 失败（%d）：%@",
+                                                      reason, MITMLastSSLError()]);
+    }
+    return nil;
+}
+
+BOOL MITMTLSWrite(void *raw, NSData *data, NSError **error) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr || data.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
+        return NO;
+    }
+    const unsigned char *bytes = (const unsigned char *)data.bytes;
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        int rc = SSL_write(conn->ssl, bytes + offset, (int)(data.length - offset));
+        if (rc <= 0) {
+            if (error) {
+                *error = MITMError(MITMTLSErrorIO,
+                                   [NSString stringWithFormat:@"SSL_write 失败：%@",
+                                                              MITMLastSSLError()]);
+            }
+            return NO;
+        }
+        offset += (NSUInteger)rc;
+    }
+    return YES;
+}
+
+void MITMTLSCloseConnection(void *raw) {
+    if (raw == nullptr) { return; }
+    delete static_cast<MITMConnection *>(raw);
+}
