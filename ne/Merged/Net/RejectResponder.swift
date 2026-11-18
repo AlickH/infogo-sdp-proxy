@@ -43,8 +43,15 @@ enum RejectResponder {
         let payloadLen = packet.count - ihl - max(dataOffset, 20)
 
         let hasAck = (flags & 0x10) != 0
-        let rstSeq = hasAck ? ack : seq &+ UInt32(max(payloadLen, 0))
-        let rstAck = hasAck ? 0 : seq &+ UInt32(max(payloadLen, 0))
+        // RFC 793：有 ACK 的包，RST 从 ACK 字段取序号，不置 ACK 标志；
+        // 没有 ACK（典型是 SYN），RST 序号为 0，ACK = SEG.SEQ + SEG.LEN。
+        // SYN/FIN 各占一个序号，不能只算 payload 长度。
+        let syn = (flags & 0x02) != 0
+        let fin = (flags & 0x01) != 0
+        let segmentLength = UInt32(max(payloadLen, 0))
+            &+ (syn ? 1 : 0) &+ (fin ? 1 : 0)
+        let rstSeq = hasAck ? ack : 0
+        let rstAck = hasAck ? 0 : seq &+ segmentLength
 
         // IP 头：交换源/目的
         let srcIP = Array(packet[12..<16])
@@ -70,8 +77,8 @@ enum RejectResponder {
         appendBE32(&out, rstSeq)
         appendBE32(&out, rstAck)
         out.append(0x50)                       // data offset = 5 (20 字节)
-        // RST|ACK：带 ACK 是因为原包已建立连接
-        out.append(hasAck ? 0x14 : 0x04)
+        // 已建立连接回纯 RST；SYN 回 RST|ACK（ack=seq+1）。
+        out.append(hasAck ? 0x04 : 0x14)
         out.append(contentsOf: [0x00, 0x00])   // window
         out.append(contentsOf: [0x00, 0x00])   // checksum 占位
         out.append(contentsOf: [0x00, 0x00])   // urgent
