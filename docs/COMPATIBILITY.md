@@ -1,7 +1,7 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `7400251`（2026-11-18）；
-TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data、VLESS h2/httpupgrade/XHTTP stream-one、SS simple-obfs/v2ray-plugin 已接入，并有真实 VPS E2E。
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `a4938d3`（2026-11-18）；
+TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP stream-one、SS simple-obfs/v2ray-plugin、Trojan REALITY、SSR auth_chain、AnyTLS UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
 
@@ -66,9 +66,9 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `https`（本项目别名） | **部分** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
 | `socks5`：server/port/username/password/tls | **原生** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | TCP CONNECT + UDP ASSOCIATE（IPv4/域名/IPv6，RFC 1928/1929）；无已知缺口 | 高 | 本机 SOCKS5 / mihomo |
 | `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件支持 kcptun、simple-obfs（http/tls）、v2ray-plugin（ws + mux + TLS）；shadow-tls/restls/jls、`udp-over-tcp`、SS2022+插件未实现；2022 仅 AES 单 PSK UDP | 高 | mihomo/xray/sing-box |
-| `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 仅 origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1；obfs 仅 plain/tls1.2_ticket_auth/http_simple/http_post/random_head；没有 mihomo 的 auth_chain_* 等；没有 UDP | 中 | mihomo SSR inbound / Xray |
+| `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 增加 auth_chain_a/auth_chain_b；obfs 增加 tls1.2_ticket_fastauth；`auth_chain_b + tls1.2_ticket_fastauth` 未对齐、明确拒绝；其余 auth_chain 变体/无 UDP | 中 | 上游 SSR 3.4.0 / mihomo SSR inbound |
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
-| `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY、ShadowTLS、Restls、JLS、ss-opts、client-fingerprint 未实现**；链式只支持纯 tcp | 高 | Xray/sing-box/mihomo |
+| `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY 仅 raw tcp**，REALITY+ws/grpc/h2/quic 拒绝；ShadowTLS/Restls/JLS/TLSMirror/ECH/mux 拒绝；client-fingerprint 仅 REALITY+chrome；链式不支持 REALITY | 高 | Xray/sing-box/mihomo |
 | `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/http/httpupgrade + ws early data 已原生；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
 | `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one) 已原生；xhttp packet-up/stream-up、自定义 headers 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
 | `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
@@ -77,7 +77,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `shadowquic`：key/username/password/up/down/congestion/udp-over-stream | **部分** | [ShadowQUICDialer.swift](../ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift#L121)、UDP `#L170` | UDP 只有 stream 模式，datagram/`udp-over-stream` 不在范围；见 [ShadowQUICUDPTransport.swift](../ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift#L11)；ECH/fingerprint 未实现 | 低 | 自建 ShadowQUIC 服务端 |
 | `gost-relay`：server/port/tls/mux/udp | **部分** | [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L287) | 只支持无 TLS、无 mux 的 relay；没有 UDP | 低 | gost |
 | `mieru`：transport/port-range/multiplexing/handshake-mode/traffic-pattern | **部分** | [MieruDialer.swift](../ne/Proxy/Mieru/MieruDialer.swift#L689)、UDP `#L720` | transport 仅 TCP；UDP 有原生 transport；UDP 形态和其他 transport 未实现 | 中 | mihomo/Mieru |
-| `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | **没有 UDP `udpTransport`**；ShadowTLS/Restls/JLS/ECH/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
+| `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | UDP 走 UOT（8/16KB E2E，mihomo buffer 上限）；ShadowTLS/Restls/JLS/ECH/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
 | `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603) | **没有 UDP**；mihomo 有 UDP；HTTP mask/multiplex 有部分实现 | 低 | 自建/mihomo |
 | `masque`：network/ip-stack/remote-dns/dns/congestion | **部分 + L3** | [MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)；L3 见 [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1217) | L4 仅 `h3-l4proxy`；CONNECT-IP L3 支持 h3/h2；`remote-dns-resolve`/`dns`/`ip-stack`/`mtu`/congestion/cwnd/bbr 未接入 | 中 | mihomo WARP / MASQUE server |
 | `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用，官方 endpoint 公网 TCP/UDP E2E 通过；pool/health-check/ECH/client-fingerprint 未实现 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
@@ -189,14 +189,15 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 缺失：
 
-- REALITY、ShadowTLS、Restls、JLS、`ss-opts`、client-fingerprint；
+- REALITY+ws/grpc/h2/quic；ShadowTLS/Restls/JLS/TLSMirror/ECH/mux；
 - 非 tcp 的链式拨号；
+- `client-fingerprint` 只在 REALITY+chrome 下接受；
 - 若配置里出现这些 `maps`，当前 `supports()` **不检查**，存在“接受了配置但没有实现”的风险，需要按第 8 节补测试或显式拒绝。
 
 ### 4.4 Shadowsocks / SSR / Snell
 
 - SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）可用；`shadow-tls`/`restls`/`jls` 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
-- SSR：见 2.1；UDP 没有原生 transport。
+- SSR：见 2.1；auth_chain_a/b + fastauth 已接，B+fastauth 明确拒绝；UDP 没有原生 transport。
 - Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS/Restls 未实现。
 
 ### 4.5 QUIC 系（Hysteria / TUIC / ShadowQUIC / MASQUE / TrustTunnel）
@@ -267,7 +268,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 | tuic | ✅ | TUIC UDP | [TUICDialer.swift#L101](../ne/Proxy/TUICDialer.swift#L101) |
 | shadowquic | ✅ 条件 | 仅 stream 模式，非 datagram | [ShadowQUICDialer.swift#L170](../ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift#L170) |
 | mieru | ✅ | Mieru UDP transport | [MieruDialer.swift#L720](../ne/Proxy/Mieru/MieruDialer.swift#L720) |
-| anytls | ❌ | mihomo 有 UDP，本项目未实现 | — |
+| anytls | ✅ | UOT；mihomo 服务端 8/16KB 上限 | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift) |
 | sudoku | ❌ | mihomo 有 UDP，本项目未实现 | — |
 | gost-relay | ❌ | mihomo 有 UDP，本项目未实现 | — |
 | masque | ✅ 条件 | `h3-l4proxy` + `udp:true` | [MASQUEDialer.swift#L140](../ne/Proxy/MASQUE/MASQUEDialer.swift#L140) |
@@ -313,10 +314,10 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one 已在 `5bd9453` 完成；packet-up/stream-up 仍是缺口。
 3. **Shadowsocks 插件**：simple-obfs / v2ray-plugin 已在 `7400251` 完成；剩余 shadow-tls/restls/jls 与 `udp-over-tcp`。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
-5. **Trojan 的 ShadowTLS/Restls/JLS/REALITY + client-fingerprint**：
-   带 TLS 修饰的 Trojan 节点。
+5. **Trojan 的 ShadowTLS/Restls/JLS + client-fingerprint**：
+   REALITY raw tcp 已在 `377b49a` 完成；剩余 TLS 修饰器。
 6. **Hysteria2 realm / ECH / client-fingerprint**：realm 在新版 mihomo 配置中出现。
-7. **AnyTLS UDP + ShadowTLS/Restls/JLS**：AnyTLS 常配 UDP 和 TLS 修饰。
+7. **AnyTLS ShadowTLS/Restls/JLS**：UDP 已在 `a4938d3` 完成；剩余 TLS 修饰器。
 8. **Snell ShadowTLS/Restls 与剩余 obfs**：Snell 节点常用 obfs/ShadowTLS。
 9. **TUIC `udp-over-stream` / `quic-stack=network` + SNI≠server**：
    旧 TUIC 订阅仍可能出现。
