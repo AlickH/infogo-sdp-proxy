@@ -29,6 +29,10 @@ enum GeoIPUpdater {
         case gunzipFailed
         case tarInvalid
         case mmdbMissing(String)
+        /// 自定义 URL 无法解析，或其中的文件名与 edition 不匹配。
+        case badCustomURL(String)
+        /// 拿到的内容不是 MMDB（多半是错误页或登录页）。
+        case notMMDB
 
         var errorDescription: String? {
             switch self {
@@ -38,6 +42,9 @@ enum GeoIPUpdater {
             case .gunzipFailed: return "解压失败"
             case .tarInvalid: return "压缩包结构异常"
             case .mmdbMissing(let s): return "包里没有 .mmdb（\(s)）"
+            case .badCustomURL(let s):
+                return "自定义 URL 不可用：\(s)\n可为 base 地址（.../geoip）或与库名匹配的 .mmdb 直链"
+            case .notMMDB: return "下载内容不是 MMDB（可能是错误页）"
             }
         }
     }
@@ -59,19 +66,32 @@ enum GeoIPUpdater {
     }
 
     /// 下载并解出两个数据库。串行执行（MaxMind 限每天 30 次，不并发）。
-    static func update(accountID: String, licenseKey: String,
-                       completion: @escaping (Swift.Result<UpdateOutcome, Error>) -> Void) {
-        let aid = accountID.trimmingCharacters(in: .whitespaces)
-        let key = licenseKey.trimmingCharacters(in: .whitespaces)
-        guard !aid.isEmpty, !key.isEmpty else {
-            completion(.failure(UpdateError.noCredentials)); return
-        }
+    ///
+    /// 来源由 `GeoIPSource.customURL` 决定：
+    /// - 非空 → 从该地址取 MMDB（支持 base URL 或单个直链）
+    /// - 为空 → 走 MaxMind 官方 API，需要凭证
+    static func update(completion: @escaping (Swift.Result<UpdateOutcome, Error>) -> Void) {
+        let custom = GeoIPSource.customURL.trimmingCharacters(in: .whitespaces)
         DispatchQueue.global(qos: .utility).async {
             do {
-                let c = try fetch(edition: "GeoLite2-Country", id: aid, key: key,
-                                  destination: countryPath())
-                let a = try fetch(edition: "GeoLite2-ASN", id: aid, key: key,
-                                  destination: asnPath())
+                let c: Date?
+                let a: Date?
+                if custom.isEmpty {
+                    let aid = GeoIPSource.accountID.trimmingCharacters(in: .whitespaces)
+                    let key = GeoIPSource.licenseKey.trimmingCharacters(in: .whitespaces)
+                    guard !aid.isEmpty, !key.isEmpty else {
+                        throw UpdateError.noCredentials
+                    }
+                    c = try fetchOfficial(edition: "GeoLite2-Country", id: aid, key: key,
+                                          destination: countryPath())
+                    a = try fetchOfficial(edition: "GeoLite2-ASN", id: aid, key: key,
+                                          destination: asnPath())
+                } else {
+                    c = try fetchCustom(base: custom, edition: "GeoLite2-Country",
+                                        destination: countryPath())
+                    a = try fetchCustom(base: custom, edition: "GeoLite2-ASN",
+                                        destination: asnPath())
+                }
                 completion(.success(UpdateOutcome(countryDate: c, asnDate: a)))
             } catch {
                 completion(.failure(error))
@@ -81,18 +101,105 @@ enum GeoIPUpdater {
 
     // MARK: - 单个库
 
-    /// 下载一个 edition，解出 mmdb 写到 `destination`，返回数据库构建时间。
-    private static func fetch(edition: String, id: String, key: String,
-                              destination: String?) throws -> Date? {
+    /// 从自定义来源取一个库。
+    ///
+    /// 有两种写法：
+    /// - **base URL**（`https://host/geoip`）：拼成 `{base}/GeoLite2-Country.mmdb`
+    /// - **单库直链**（以 `.mmdb` 结尾）：两个库共用一个直链是说不通的，
+    ///   所以只接受与 edition 匹配的文件名；不匹配就报错，避免把 Country
+    ///   写进 ASN 的文件里。
+    ///
+    /// 优先取 `.gz`：自建镜像同时提供 `.mmdb` 与 `.mmdb.gz`，后者能省一半流量
+    /// （MMDB 的 Content-Type 不在多数 CDN/中间件的可压缩类型表里）。
+    private static func fetchCustom(base: String, edition: String,
+                                    destination: String?) throws -> Date? {
+        guard let destination else { throw UpdateError.tarInvalid }
+        let candidates = candidateURLs(base: base, edition: edition)
+        guard !candidates.isEmpty else { throw UpdateError.badCustomURL(base) }
+
+        var lastError: Error?
+        var wrote = false
+        for url in candidates {
+            do {
+                let data = try get(url, auth: nil)
+                let mmdb: Data
+                if url.path.hasSuffix(".gz") {
+                    mmdb = try gunzip(data)
+                } else {
+                    mmdb = data
+                }
+                // 无论哪种来源都要确认拿到的真是 MMDB，避免把错误页写成数据库。
+                guard mmdb.count > 1024, containsMMDBMarker(mmdb) else {
+                    throw UpdateError.notMMDB
+                }
+                try mmdb.write(to: URL(fileURLWithPath: destination), options: .atomic)
+                wrote = true
+                break
+            } catch {
+                lastError = error
+            }
+        }
+        guard wrote else { throw lastError ?? UpdateError.notMMDB }
+        return (try? FileManager.default.attributesOfItem(atPath: destination))
+            .flatMap { $0[.modificationDate] as? Date }
+    }
+
+    /// 把 base / 直链解析成某个 edition 的候选下载地址（**纯解析，不发请求**）。
+    ///
+    /// 返回候选列表，按优先级排列：先 `.mmdb.gz`（省一半流量），再 `.mmdb`。
+    /// 由调用方逐个尝试——在这里做可达性探测会让「解析」变成有副作用的操作，
+    /// 也让失败路径难以区分是地址错还是网络错。
+    static func candidateURLs(base: String, edition: String) -> [URL] {
+        let trimmed = base.trimmingCharacters(in: .whitespaces)
+        guard var comps = URLComponents(string: trimmed) else { return [] }
+        // 必须是带 host 的 http(s) 地址：否则 "not a url" 这类输入会被
+        // 当作相对路径拼成 "not%20a%20url/GeoLite2-Country.mmdb.gz"，
+        // 请求时才报一个难懂的错。这里当场拒绝。
+        guard let scheme = comps.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = comps.host, !host.isEmpty else { return [] }
+        let path = comps.path
+        if path.hasSuffix(".mmdb.gz") || path.hasSuffix(".mmdb") {
+            // 直链：文件名必须与 edition 对得上，否则会把 Country 写进 ASN 文件。
+            guard path.contains(edition) else { return [] }
+            guard let url = comps.url else { return [] }
+            return [url]
+        }
+        let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
+        var out: [URL] = []
+        for suffix in [".mmdb.gz", ".mmdb"] {
+            comps.path = "\(prefix)/\(edition)\(suffix)"
+            if let url = comps.url { out.append(url) }
+        }
+        return out
+    }
+
+    /// 官方 API：先下 tar.gz，再解包取出 mmdb。MaxMind 用 HTTP Basic 鉴权。
+    private static func fetchOfficial(edition: String, id: String, key: String,
+                                      destination: String?) throws -> Date? {
         guard let destination else { throw UpdateError.tarInvalid }
         guard let url = URL(string: "\(downloadBase)/\(edition)/download?suffix=tar.gz") else {
             throw UpdateError.tarInvalid
         }
+        let credential = Data("\(id):\(key)".utf8).base64EncodedString()
+        let gz = try get(url, auth: "Basic \(credential)")
+        // gzip 解到内存：mmdb 单库 3~60MB，桌面端可接受；比落临时文件再读简单。
+        let tar = try gunzip(gz)
+        let mmdb = try extractMMDB(fromTar: tar)
+        let urlOut = URL(fileURLWithPath: destination)
+        try mmdb.write(to: urlOut, options: .atomic)
+
+        // 界面上的「最后更新」用文件写入时间即可——它就是本次下载时间，
+        // 比库里的 build_epoch（MaxMind 编译时间，通常早几天）更符合用户预期。
+        return (try? FileManager.default.attributesOfItem(atPath: destination))
+            .flatMap { $0[.modificationDate] as? Date }
+    }
+
+    /// 通用 GET。同步语义（信号量），因为调用方是串行下载。
+    private static func get(_ url: URL, auth: String?) throws -> Data {
         var req = URLRequest(url: url)
         req.timeoutInterval = 120
-        // MaxMind 用 HTTP Basic：用户名是 Account ID，密码是 License Key。
-        let credential = Data("\(id):\(key)".utf8).base64EncodedString()
-        req.setValue("Basic \(credential)", forHTTPHeaderField: "Authorization")
+        if let auth { req.setValue(auth, forHTTPHeaderField: "Authorization") }
 
         let sem = DispatchSemaphore(value: 0)
         var payload: Data?
@@ -109,18 +216,15 @@ enum GeoIPUpdater {
         }.resume()
         _ = sem.wait(timeout: .now() + 130)
         if let failure { throw failure }
-        guard let gz = payload, !gz.isEmpty else { throw UpdateError.gunzipFailed }
+        guard let data = payload, !data.isEmpty else { throw UpdateError.gunzipFailed }
+        return data
+    }
 
-        // gzip 解到内存：mmdb 单库 3~60MB，桌面端可接受；比落临时文件再读简单。
-        let tar = try gunzip(gz)
-        let mmdb = try extractMMDB(fromTar: tar)
-        let urlOut = URL(fileURLWithPath: destination)
-        try mmdb.write(to: urlOut, options: .atomic)
-
-        // 界面上的「最后更新」用文件写入时间即可——它就是本次下载时间，
-        // 比库里的 build_epoch（MaxMind 编译时间，通常早几天）更符合用户预期。
-        return (try? FileManager.default.attributesOfItem(atPath: destination))
-            .flatMap { $0[.modificationDate] as? Date }
+    /// MMDB 尾部有固定标记，用它判断拿到的确实是数据库而不是错误页。
+    private static func containsMMDBMarker(_ data: Data) -> Bool {
+        let marker = Data([0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D,
+                           0x69, 0x6E, 0x64, 0x2E, 0x63, 0x6F, 0x6D])
+        return data.range(of: marker, options: .backwards) != nil
     }
 
     // MARK: - gzip
@@ -179,16 +283,42 @@ private extension UInt64 {
     var nonZero: UInt64? { self == 0 ? nil : self }
 }
 
-/// MaxMind 账号凭据。
+/// GeoIP 数据库来源与更新策略。
 ///
-/// 存在 UserDefaults：这是本机自用工具，凭据只在本地；不写进配置文件
-/// （配置会被导出/分享，凭据不该跟着走）。
+/// 三种来源，按优先级：
+/// 1. **自定义 URL**：用户填的地址。只要非空就用它，不再碰 MaxMind。
+///    这个 URL 指向我们自己部署的镜像（geoip.663407.xyz），也可以填任何
+///    兼容的 MMDB 直链。
+/// 2. **MaxMind 官方**：没有自定义 URL 时走官方 API，需要 Account ID +
+///    License Key（GeoLite 免费账号即可）。
+/// 3. **内置兜底**：两条都失败时用打包的 geoip-cn.txt，只有 CN。
 ///
-/// 首次使用时预填默认值——用户已经提供了自己的账号，界面上再要求手填一遍
-/// 没有意义；换成别的账号可以在设置里改。
-enum GeoIPCredentials {
+/// 为什么把「自定义 URL」放第一位：官方 API 需要凭证且每天限 30 次下载，
+/// 而自建镜像没有这两项限制。凭证也不该硬编码进要分发的 App。
+enum GeoIPSource {
+    private static let customURLKey = "flame.geoip.customURL"
+    private static let autoUpdateKey = "flame.geoip.autoUpdate"
     private static let idKey = "flame.geoip.accountID"
     private static let keyKey = "flame.geoip.licenseKey"
+
+    /// 自定义数据库来源。空字符串表示「用 MaxMind 官方」。
+    ///
+    /// 可以是 base URL（`https://host/geoip`）或单个直链（`.../Country.mmdb`）：
+    /// 前者拼成 `{base}/GeoLite2-Country.mmdb`，后者按文件名判断是哪个库。
+    static var customURL: String {
+        get { UserDefaults.standard.string(forKey: customURLKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: customURLKey) }
+    }
+
+    /// 是否自动检查更新。默认开：GeoIP 数据会过期，手动点容易被忘。
+    static var autoUpdate: Bool {
+        get {
+            let d = UserDefaults.standard
+            return d.object(forKey: autoUpdateKey) == nil
+                ? true : d.bool(forKey: autoUpdateKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: autoUpdateKey) }
+    }
 
     static var accountID: String {
         get { UserDefaults.standard.string(forKey: idKey) ?? "1450477" }
@@ -201,6 +331,11 @@ enum GeoIPCredentials {
                 ?? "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"
         }
         set { UserDefaults.standard.set(newValue, forKey: keyKey) }
+    }
+
+    /// 当前实际使用的来源描述，供界面展示。
+    static var activeSourceText: String {
+        customURL.isEmpty ? "MaxMind 官方" : "自定义 URL"
     }
 }
 

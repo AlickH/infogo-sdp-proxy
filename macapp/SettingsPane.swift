@@ -95,26 +95,30 @@ struct SettingsPane: View {
             }
 
             Section {
-                LabeledContent("最后更新") {
-                    Text(geoIPUpdatedText)
-                        .foregroundStyle(geoIPFileValid ? Color.secondary : Color.red)
+                Button {
+                    nav.push(.geoip)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "globe.asia.australia")
+                            .frame(width: 20)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("GeoIP 数据库")
+                            Text(geoIPSummary)
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Button(updating ? "正在更新…" : "现在更新…") {
-                    updateGeoIP()
-                }
-                .disabled(updating || !hasGeoIPCredentials)
-                if !hasGeoIPCredentials {
-                    Text("需要 Account ID 与 License Key（MaxMind 免费账号）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if let err = geoIPError {
-                    Text(err).font(.caption).foregroundStyle(.red)
-                }
+                .buttonStyle(.plain)
             } header: {
                 Text("GeoIP 数据库")
             } footer: {
-                Text("使用由 MaxMind 创建的 GeoLite2 数据库。它提供全球国家与 ASN 数据，用于 GEOIP 规则和请求记录里的地区显示。")
+                Text("国家与 ASN 数据，用于 GEOIP 规则和请求记录里的地区显示。可自定义来源。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -125,6 +129,13 @@ struct SettingsPane: View {
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }
         }
+    }
+
+    /// GeoIP 入口行的副标题：来源 + 更新时间。让不点进去也能看出数据是否新鲜。
+    private var geoIPSummary: String {
+        let src = GeoIPSource.activeSourceText
+        let time = GeoIPUpdater.lastUpdateText()
+        return "\(src) · \(time)"
     }
 
     private var dnsSummary: String {
@@ -140,63 +151,7 @@ struct SettingsPane: View {
 
     // MARK: - GeoIP 数据库
 
-    @State private var updating = false
-    @State private var geoIPError: String?
 
-    private var geoIPStored: Bool {
-        guard let dir = GeoIPUpdater.directory else { return false }
-        return FileManager.default.fileExists(
-            atPath: dir.appendingPathComponent("GeoLite2-Country.mmdb").path)
-    }
-
-    private var hasGeoIPCredentials: Bool { true }
-
-    private var geoIPPath: String? {
-        GeoIPUpdater.directory?.appendingPathComponent("GeoLite2-Country.mmdb").path
-    }
-
-    /// 只看文件尾部的 MaxMind 元数据标记，避免每次 UI 刷新读整个库。
-    private var geoIPFileValid: Bool {
-        guard let path = geoIPPath,
-              let h = FileHandle(forReadingAtPath: path) else { return false }
-        defer { try? h.close() }
-        guard let size = try? h.seekToEnd(), size > 0 else { return false }
-        let tailSize: UInt64 = 256 * 1024
-        try? h.seek(toOffset: size > tailSize ? size - tailSize : 0)
-        guard let tail = try? h.readToEnd() else { return false }
-        let marker = Data([0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D,
-                           0x69, 0x6E, 0x64, 0x2E, 0x63, 0x6F, 0x6D])
-        return tail.range(of: marker, options: .backwards) != nil
-    }
-
-    private var geoIPUpdatedText: String {
-        guard let path = geoIPPath else { return "未下载" }
-        guard FileManager.default.fileExists(atPath: path) else { return "未下载" }
-        guard geoIPFileValid else { return "文件损坏（回退内置数据）" }
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let date = attrs[.modificationDate] as? Date else { return "未下载" }
-        let f = DateFormatter()
-        f.dateFormat = "yyyy/MM/dd HH:mm"
-        return f.string(from: date)
-    }
-
-    private func updateGeoIP() {
-        updating = true
-        geoIPError = nil
-        GeoIPUpdater.update(accountID: GeoIPCredentials.accountID,
-                            licenseKey: GeoIPCredentials.licenseKey) { result in
-            DispatchQueue.main.async {
-                updating = false
-                switch result {
-                case .success:
-                    // 数据库换了要让 NE 重新载入：写一次配置标记。
-                    NotificationCenter.default.post(name: .geoIPUpdated, object: nil)
-                case .failure(let e):
-                    geoIPError = e.localizedDescription
-                }
-            }
-        }
-    }
 
     private var activeName: String {
         store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"

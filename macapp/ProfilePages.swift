@@ -10,6 +10,8 @@ enum ProfileRoute: Hashable {
     case list
     case editor(String)
     case dns
+    /// GeoIP 数据库设置：更新、自定义来源、自动刷新。
+    case geoip
 }
 
 /// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。

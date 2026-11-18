@@ -61,6 +61,7 @@ targets:
       # 不用目录整体纳入：主 App 只编 macapp/ 下的大部分文件 + 两个 SDP 协议文件，
       # 目录方式会把不该进 App 的文件也拉进来。
       - path: "macapp/Core/GeoIPUpdater.swift"
+      - path: "macapp/GeoIPSettingsPage.swift"
       - path: "macapp/RequestsPane.swift"
       - path: "macapp/Core/ApiClient.swift"
       - path: "macapp/CardKit.swift"

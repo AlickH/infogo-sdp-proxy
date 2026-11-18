@@ -160,6 +160,8 @@ struct MainWindowView: View {
                     ProfileEditorPage(entryID: id, model: model)
                 case .dns:
                     DnsSettingsPage(nav: nav)
+                case .geoip:
+                    GeoIPSettingsPage(nav: nav)
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)
