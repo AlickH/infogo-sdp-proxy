@@ -1,5 +1,8 @@
 # 参考 mihomo 实现的原则
 
+> 姊妹文档：[ANYWHERE-REFERENCE.md](ANYWHERE-REFERENCE.md)（纯 Swift 实现，GPLv3，只读架构思想）。
+> 两者都是「参考实现」而非依赖：mihomo 用来查协议/分流语义，Anywhere 用来查隧道与 MITM 的工程取舍。
+
 ## 源码位置
 
 本机已拉取 mihomo 源码：

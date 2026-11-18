@@ -260,3 +260,6 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 ```
 
 依赖小、协议清晰的模块优先按源码用 Swift 实现；依赖大或语义复杂的模块明确记录为未实现，不硬复刻。详细原则见 `docs/MIHOMO-REFERENCE.md`。
+
+隧道形态、TCP 栈、UDP 平面与 MITM 的工程取舍，另见 `docs/ANYWHERE-REFERENCE.md`
+（同样是 GPLv3，只可读架构思想）。
