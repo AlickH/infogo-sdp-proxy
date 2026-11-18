@@ -63,6 +63,8 @@ SELFTEST_NE_SOURCES=(
     # 依赖 ETWireEngine / MeshEngineConfiguration，只给 ETKCP.swift 不够。
     Vendor/SpotierCore/*/*.swift
     macapp/Core/NativeProxyTypes.swift
+    # PacketDispatcher 的 buildSettings 用 TakeoverMode（App/NE 共用定义）。
+    macapp/Core/TakeoverMode.swift
     macapp/Core/Profile.swift
     macapp/Core/ProfileYAML.swift
     macapp/Core/RuleSet.swift
