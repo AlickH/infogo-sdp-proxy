@@ -1,7 +1,7 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `a4938d3`（2026-11-18）；
-TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP stream-one、SS simple-obfs/v2ray-plugin、Trojan REALITY、SSR auth_chain、AnyTLS UOT 已接入，并有真实 VPS E2E。
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `3ec3876`（2026-11-18）；
+TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP stream-one/packet-up/stream-up、SS simple-obfs/v2ray-plugin、Trojan REALITY、SSR auth_chain、AnyTLS UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
 
@@ -70,7 +70,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY 仅 raw tcp**，REALITY+ws/grpc/h2/quic 拒绝；ShadowTLS/Restls/JLS/TLSMirror/ECH/mux 拒绝；client-fingerprint 仅 REALITY+chrome；链式不支持 REALITY | 高 | Xray/sing-box/mihomo |
 | `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/http/httpupgrade + ws early data 已原生；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
-| `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one) 已原生；xhttp packet-up/stream-up、自定义 headers 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
+| `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one/packet-up/stream-up) 已原生；xhttp 1MB 流控仍 flaky、自定义 headers/xmux 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
 | `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
 | `hysteria2`：obfs/ports/hop/realm/ech | **部分** | [Hysteria2Dialer.swift](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L97) | salamander/gecko、ports/hop 可用；`realm-opts`、ECH、client-fingerprint 未实现 | 很高 | mihomo/hysteria2 |
 | `tuic`：uuid/password/quic-stack/udp-relay-mode/udp-over-stream/ech | **部分** | [TUICDialer.swift](../ne/Proxy/TUICDialer.swift#L107) | SwiftQUIC 栈可用；`quic-stack=network` 且 SNI≠server 拒绝；`udp-over-stream` 未实现；ECH/client-fingerprint 未实现 | 中 | sing-box/mihomo |
@@ -122,7 +122,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift#L561)：只接 service；user-agent/ping/max streams 未实现 |
 | `network: h2` | HTTP/2 transport；`h2-opts.path/host` | **部分** | `TransportLayer` 有 h2 分支；Trojan / VMess / VLESS 均接受 h2；VLESS 的 REALITY+h2 已接但未单独 E2E |
 | `network: httpupgrade` | V2Ray HTTPUpgrade | **部分** | VMess/VLESS 已原生；其他协议未接 |
-| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | 仅 stream-one（TLS/REALITY HTTP/2）；packet-up/stream-up、自定义 headers、xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
+| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | stream-one / packet-up / stream-up（TLS；REALITY 仅 stream-one）；1MB 流控 flaky、自定义 headers/xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
 | `network: quic` | Trojan over QUIC | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L46) 走 `QUICTransportCore`；不是通用 h3 |
 | `network: mkcp` / `mekya` | mKCP / Mekya | ❌ | 无实现 |
 | `reality-opts` | REALITY TLS 外层 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)、`RealityTLS.mm`）；VMess/Trojan/AnyTLS 等忽略 |
@@ -173,7 +173,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 缺失：
 
-- XHTTP 的 packet-up/stream-up、自定义 `xhttp-opts.headers`、xmux；
+- XHTTP 的 1MB 流控稳定性、自定义 `xhttp-opts.headers`、xmux；
 - h2/HTTPUpgrade 已接（系统 TLS 与 REALITY 代码路径）；REALITY+h2/httpupgrade 未单独 E2E；XHTTP 128KB 以上流控未稳定；
 - `shadow-tls-opts`/`restls-opts`/`jls-opts`/`ech-opts`/`tlsmirror-opts`；
 - VLESS over CDN 的 XHTTP 变体；
@@ -311,7 +311,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 ## 8. 优先级：Top 10 缺口（按一般用户常见度）
 
 1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
-2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one 已在 `5bd9453` 完成；packet-up/stream-up 仍是缺口。
+2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one/packet-up/stream-up 已在 `5bd9453`/`0bf5fd6` 完成；1MB 流控 flaky、xmux/自定义 headers 仍是缺口。
 3. **Shadowsocks 插件**：simple-obfs / v2ray-plugin 已在 `7400251` 完成；剩余 shadow-tls/restls/jls 与 `udp-over-tcp`。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
 5. **Trojan 的 ShadowTLS/Restls/JLS + client-fingerprint**：
