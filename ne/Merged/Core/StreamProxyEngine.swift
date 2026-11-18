@@ -630,7 +630,10 @@ final class StreamProxyEngine: TunnelEngine {
           udp: 'udp'
         misc:
           log-level: warn
-          tcp-buffer-size: 8192
+          # 8KB 的 TCP buffer 在 100-300ms RTT 链路上会把单流吞吐压到
+          # 几百 Kbps；YouTube 预览图/网页并发加载会明显慢于 Surge。
+          # 提到 256KB，避免 lwIP 窗口成为瓶颈。
+          tcp-buffer-size: 262144
         """
         let yamlBytes = Array(yaml.utf8)
         running = true

@@ -212,3 +212,20 @@ enum DnsMessage {
         return withUnsafeBytes(of: a.s_addr) { Array($0) }
     }
 }
+
+
+extension DnsMessage {
+    /// 构造一个 NODATA 应答：保留 ID 和问题区，ANCOUNT/NSCOUNT/ARCOUNT=0。
+    /// 用于代理域的 AAAA 查询：我们只有 IPv4 fake-IP，不能把真实 IPv6
+    /// 交给应用，否则应用会优先走 IPv6、绕过代理或卡在 TUN 里等超时。
+    static func noDataResponse(_ query: Data) -> Data? {
+        guard query.count >= 12 else { return nil }
+        var out = Data(query)
+        out[2] = 0x81  // QR=1, RD=1
+        out[3] = 0x80  // RA=1, rcode=0
+        out[6] = 0; out[7] = 0  // ANCOUNT
+        out[8] = 0; out[9] = 0  // NSCOUNT
+        out[10] = 0; out[11] = 0 // ARCOUNT
+        return out
+    }
+}

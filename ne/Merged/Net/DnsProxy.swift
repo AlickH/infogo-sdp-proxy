@@ -328,6 +328,15 @@ final class DnsProxy {
         // 就已经晚了一步——连接会先建立起来，回 RST 只能算补救。直接给
         // 0.0.0.0 让应用连不上，是最干脆的拒绝。
         let decision = decide?(domain, nil) ?? .pass
+        // 代理域只有 IPv4 fake-IP。AAAA 若返回真实 IPv6，应用会优先走 v6，
+        // 既绕过 fake-IP 规则，又可能在 TUN 里干等超时才回退 IPv4。
+        // 直接返回 NODATA，让应用使用 A 记录。
+        if qtype == 28, decision == .proxy,
+           let nodata = DnsMessage.noDataResponse(query) {
+            Diag.log("dns", "\(domain) AAAA → NODATA（代理域仅 IPv4 fake-IP）")
+            completion(nodata)
+            return true
+        }
         let wantsFake = (qtype == 1) && (decision == .proxy)
         // 直连域名拿到的地址必须是真的：假 IP 段里的地址是不可路由的本机
         // 标记，应用连过去只会进我们自己的 utun，而 DIRECT 无法从隧道里
