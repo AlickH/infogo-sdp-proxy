@@ -548,7 +548,13 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 }
 
 enum Hysteria2SwiftLog {
-    static func log(_ message: String) { Diag.log("hysteria", "swift: \(message)") }
+    private static let trace = ProcessInfo.processInfo.environment["SDP_HY2_TRACE"] == "1"
+
+    static func log(_ message: String) {
+        Diag.log("hysteria", "swift: \(message)")
+        guard trace else { return }
+        FileHandle.standardError.write(Data(("[hy2-swift] " + message + "\n").utf8))
+    }
 }
 
 /// Hysteria2 的包连接层混淆（salamander/gecko），直接复用 C++ 实现。
@@ -566,18 +572,22 @@ final class Hysteria2PacketTransform: QUICPacketTransform, @unchecked Sendable {
     }
 }
 
-/// 一条 Hysteria2 TCP 流：先写 TCPRequest、读 TCPResponse，之后是裸字节。
+/// 一条 Hysteria2 TCP 流：先写 TCPRequest，之后是裸字节。
+///
+/// TCPResponse 是**惰性**解析的：官方 hysteria2 服务端在 dial 成功后会立刻
+/// 写 TCPResponse，而 metacubex/sing-quic 的服务端要等到它第一次给客户端写
+/// 数据时才一起写（其自家客户端也是把请求/响应放在首次 Write/Read 时才
+/// 处理）。如果 open 阶段死等 TCPResponse，客户端先说话的目标（TCP echo、
+/// HTTP 代理目标等）会和这类服务端互相等死。所以：open 在 TCPRequest
+/// 发出后即成功；首次 receive 先剥掉 TCPResponse 前缀再交数据。
 final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendable {
     private let raw: SwiftQUICStream
     private let queue: DispatchQueue
-    private var openCompletion: ((any Hysteria2StreamHandle?, Error?) -> Void)?
+    private var responseParsed = false
     private var responseBuffer = Data()
     private var pendingPayload = Data()
-    private var opened = false
     private var failed = false
     private var failure: Error?
-    private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
-    private var pendingReceiveMax = 0
 
     var failureHandler: ((Error) -> Void)?
 
@@ -592,7 +602,6 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
 
     func begin(host: String, port: UInt16,
                completion: @escaping (any Hysteria2StreamHandle?, Error?) -> Void) {
-        openCompletion = completion
         let address = Hysteria2SwiftClient.address(host, port)
         var request = Data(QUICVarint.encode(0x401))
         request.append(contentsOf: QUICVarint.encode(UInt64(address.utf8.count)))
@@ -600,34 +609,53 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
         let padding = Hysteria2SwiftClient.randomPadding(minimum: 64, maximum: 512)
         request.append(contentsOf: QUICVarint.encode(UInt64(padding.utf8.count)))
         request.append(contentsOf: Array(padding.utf8))
+        Hysteria2SwiftLog.log("stream \(raw.id) TCPRequest \(address)")
         raw.send(request) { error in
-            if let error {
-                self.queue.async { self.fail(DialerError.transport("TCPRequest 发送失败：\(error)")) }
-                return
+            self.queue.async {
+                if let error {
+                    self.fail(DialerError.transport("TCPRequest 发送失败：\(error)"))
+                    completion(nil, error)
+                    return
+                }
+                completion(self, nil)
             }
-            self.readResponse()
         }
     }
 
-    private func readResponse() {
+    // MARK: TCPResponse 前缀解析
+
+    private func readResponsePrefix(maximumLength: Int,
+                                    completion: @escaping (Data?, Bool, Error?) -> Void) {
         raw.receive(maximumLength: 4096) { data, eof, error in
             self.queue.async {
                 if let error {
                     self.fail(DialerError.transport("TCPResponse 读取失败：\(error)"))
+                    completion(nil, true, error)
                     return
                 }
-                if let data { self.responseBuffer.append(data) }
-                if self.parseResponse() { return }
-                if eof {
-                    self.fail(DialerError.transport("TCPResponse 在完成之前结束"))
-                } else {
-                    self.readResponse()
+                if let data, !data.isEmpty { self.responseBuffer.append(data) }
+                if self.parseResponse() {
+                    if let failure = self.failure {
+                        completion(nil, true, failure)
+                    } else {
+                        self.deliverOrRead(maximumLength: maximumLength,
+                                           completion: completion)
+                    }
+                    return
                 }
+                if eof {
+                    let error = DialerError.transport("TCPResponse 在完成之前结束")
+                    self.fail(error)
+                    completion(nil, true, error)
+                    return
+                }
+                self.readResponsePrefix(maximumLength: maximumLength,
+                                        completion: completion)
             }
         }
     }
 
-    /// 返回 true 表示响应已完整解析（成功或失败都会走 openCompletion）。
+    /// 返回 true 表示响应已完整解析（成功或拒绝）。
     private func parseResponse() -> Bool {
         guard responseBuffer.count >= 1 else { return false }
         let status = responseBuffer[0]
@@ -648,46 +676,42 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
         }
         guard responseBuffer.count >= offset + Int(paddingLength) else { return false }
         offset += Int(paddingLength)
+        responseParsed = true
         if status != 0 {
             fail(DialerError.rejected("Hysteria2 服务端拒绝：\(message)"))
             return true
         }
         pendingPayload = responseBuffer.subdata(in: offset..<responseBuffer.count)
         responseBuffer = Data()
-        opened = true
-        let completion = openCompletion
-        openCompletion = nil
-        completion?(self, nil)
-        if let pending = pendingReceive {
-            pendingReceive = nil
-            deliverPending(maximumLength: pendingReceiveMax, completion: pending)
-        }
+        Hysteria2SwiftLog.log("stream \(raw.id) TCPResponse 就绪 payload=\(pendingPayload.count)")
         return true
     }
 
-    private func deliverPending(maximumLength: Int,
-                                completion: @escaping (Data?, Bool, Error?) -> Void) {
-        guard !pendingPayload.isEmpty else {
-            completion(nil, false, nil)
+    private func deliverOrRead(maximumLength: Int,
+                               completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if !pendingPayload.isEmpty {
+            let take = min(maximumLength, pendingPayload.count)
+            let data = pendingPayload.prefix(take)
+            pendingPayload.removeFirst(take)
+            completion(Data(data), false, nil)
             return
         }
-        let take = min(maximumLength, pendingPayload.count)
-        let data = pendingPayload.subdata(in: 0..<take)
-        pendingPayload = pendingPayload.subdata(in: take..<pendingPayload.count)
-        completion(data, false, nil)
+        raw.receive(maximumLength: maximumLength) { data, eof, error in
+            self.queue.async {
+                if let error {
+                    self.fail(error)
+                    completion(nil, true, error)
+                    return
+                }
+                completion(data, eof, nil)
+            }
+        }
     }
 
     private func fail(_ error: Error) {
         guard !failed else { return }
         failed = true
         failure = error
-        let completion = openCompletion
-        openCompletion = nil
-        completion?(nil, error)
-        if let pending = pendingReceive {
-            pendingReceive = nil
-            pending(nil, true, error)
-        }
         failureHandler?(error)
     }
 
@@ -723,19 +747,12 @@ final class Hysteria2SwiftStreamHandle: Hysteria2StreamHandle, @unchecked Sendab
                 completion(nil, true, failure)
                 return
             }
-            guard self.opened else {
-                // 还没拿到 TCPResponse：先排队，parseResponse 完成后投递。
-                self.pendingReceive = completion
-                self.pendingReceiveMax = maximumLength
+            guard self.responseParsed else {
+                self.readResponsePrefix(maximumLength: maximumLength,
+                                        completion: completion)
                 return
             }
-            if !self.pendingPayload.isEmpty {
-                self.deliverPending(maximumLength: maximumLength, completion: completion)
-                return
-            }
-            self.raw.receive(maximumLength: maximumLength) { data, eof, error in
-                completion(data, eof, error)
-            }
+            self.deliverOrRead(maximumLength: maximumLength, completion: completion)
         }
     }
 

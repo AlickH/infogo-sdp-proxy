@@ -35,9 +35,20 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let ports: [NSNumber]
     private let hopSeconds: Double
     private let configError: String?
+    /// realm 打洞参数；nil 表示直连服务端。
+    private let realmOptions: Hysteria2RealmOptions?
 
     private let lock = NSLock()
     private var client: (any Hysteria2ClientBackend)?
+    private var clientEndpoint = ""
+
+    /// realm 打洞是「一次性、可共享」的重操作：所有拨号/UDP 会话排队等同一个
+    /// 结果，避免并发打洞互相踩 NAT 映射。
+    private let realmLock = NSLock()
+    private let realmQueue = DispatchQueue(label: "com.alick.sdp.hysteria2.realm")
+    private var realmTunnel: Hysteria2RealmTunnel?
+    private var realmStarting = false
+    private var realmWaiters: [@Sendable (Result<Hysteria2RealmTunnel, Error>) -> Void] = []
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -55,6 +66,12 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         let hopSeconds = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
 
         var error: String?
+        let realmParsed = Hysteria2RealmOptions.parse(config: config, maps: maps)
+        // realm 配置解析提前做：配置了 realm 就必须走 realm，参数不完整时
+        // 明确报错，不能因为缺项而悄悄直连服务端。
+        if let realmError = realmParsed.error { error = realmError }
+        let realmOptions = realmParsed.error == nil ? realmParsed.options : nil
+
         var parsedPorts: [UInt16] = []
         if server.isEmpty { error = "hysteria2 需要 server" }
         else if port == 0 { error = "hysteria2 需要 port" }
@@ -77,6 +94,11 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
                 error = "hysteria2 hop-interval 最小 5 秒，收到 \(hopSeconds)"
             }
         }
+        if let _ = realmOptions, !parsedPorts.isEmpty {
+            // 上游 hysteria2 client 同样禁止 realm 与端口跳跃同时配置：
+            // realm 打洞得到的是固定对端地址，换端口就打到别处了。
+            error = "hysteria2 realm 与 ports/端口跳跃互斥"
+        }
 
         self.server = server
         self.port = port
@@ -91,7 +113,13 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.geckoMax = geckoMax
         self.ports = parsedPorts.map { NSNumber(value: $0) }
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
+        self.realmOptions = realmOptions
         self.configError = error
+    }
+
+    deinit {
+        client?.cancel()
+        realmTunnel?.close()
     }
 
     static func supports(config: [String: String],
@@ -112,7 +140,41 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(configError ?? "hysteria2 配置无效")))
             return
         }
-        let client = preparedClient()
+        guard realmOptions != nil else {
+            let client = preparedClient(host: server, port: port)
+            openStream(client: client, host: host, port: targetPort,
+                       queue: queue, completion: completion)
+            return
+        }
+        obtainRealmTunnel { [weak self] result in
+            guard let self else {
+                queue.async {
+                    completion(.failure(DialerError.transport("hysteria2 realm: 拨号器已释放")))
+                }
+                return
+            }
+            switch result {
+            case .failure(let error):
+                let message = error.localizedDescription
+                HysteriaLog.log("hysteria2 realm fail \(host):\(targetPort) \(message)")
+                // 明确失败：不退回直连服务端。
+                queue.async {
+                    completion(.failure(DialerError.transport("hysteria2 realm: \(message)")))
+                }
+            case .success(let tunnel):
+                HysteriaLog.log("hysteria2 realm ok relay=\(tunnel.relayHost):\(tunnel.relayPort)")
+                let client = self.preparedClient(host: tunnel.relayHost,
+                                                 port: tunnel.relayPort)
+                self.openStream(client: client, host: host, port: targetPort,
+                                queue: queue, completion: completion)
+            }
+        }
+    }
+
+    private func openStream(client: any Hysteria2ClientBackend,
+                            host: String, port targetPort: UInt16,
+                            queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         client.openStream(toHost: host, port: targetPort) { [weak self] stream, error in
             guard let stream else {
                 if let self, !client.usable { self.discard(client) }
@@ -123,7 +185,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
                 }
                 return
             }
-            HysteriaLog.log("hysteria2 ok \(host):\(targetPort) server=\(self?.server ?? "?"):\(self?.port ?? 0)")
+            HysteriaLog.log("hysteria2 ok \(host):\(targetPort) "
+                             + "server=\(self?.server ?? "?"):\(self?.port ?? 0)")
             let wrapped = Hysteria2ProxyStream(stream: stream, queue: queue)
             queue.async { completion(.success(wrapped)) }
         }
@@ -132,20 +195,35 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil else { return nil }
-        let client = preparedClient()
+        let endpoint: (host: String, port: UInt16)
+        if realmOptions != nil {
+            // UDP 会话只能建在已有 QUIC 连接上；realm 未打通时这里阻塞等
+            // 同一个打洞结果（最多 30s），不会退回直连。
+            guard let tunnel = waitForRealmTunnel(timeout: 30) else {
+                HysteriaLog.log("hysteria2 realm UDP 打洞失败或超时 \(host):\(port)")
+                return nil
+            }
+            endpoint = (tunnel.relayHost, tunnel.relayPort)
+        } else {
+            endpoint = (self.server, self.port)
+        }
+        let client = preparedClient(host: endpoint.host, port: endpoint.port)
         var session: (any Hysteria2UDPHandle)?
         let semaphore = DispatchSemaphore(value: 0)
+        let box = RealmResultBox<(any Hysteria2UDPHandle?, Error?)>()
         client.createUDPSession { created, error in
-            if let error {
-                HysteriaLog.log("hysteria2 UDP 会话失败 \(host):\(port) "
-                                 + error.localizedDescription)
-            }
-            session = created
+            box.set((created, error))
             semaphore.signal()
         }
         if semaphore.wait(timeout: .now() + 10) == .timedOut {
             HysteriaLog.log("hysteria2 UDP 会话超时 \(host):\(port)")
             return nil
+        }
+        guard let value = box.get() else { return nil }
+        session = value.0
+        if let error = value.1 {
+            HysteriaLog.log("hysteria2 UDP 会话失败 \(host):\(port) "
+                             + error.localizedDescription)
         }
         guard let session else {
             if !client.usable { discard(client) }
@@ -154,17 +232,77 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         return Hysteria2UDPTransport(session: session)
     }
 
-    private func preparedClient() -> any Hysteria2ClientBackend {
+    // MARK: - realm 打洞
+
+    private enum ClientEndpointKey {
+        static func make(_ host: String, _ port: UInt16) -> String {
+            (host.contains(":") ? "[\(host)]" : host) + ":\(port)"
+        }
+    }
+
+    /// 取得（或等待）本节点的 realm 打洞结果；回调固定在 realmQueue 上。
+    private func obtainRealmTunnel(
+        completion: @escaping @Sendable (Result<Hysteria2RealmTunnel, Error>) -> Void) {
+        guard let options = realmOptions else {
+            completion(.failure(DialerError.badConfig("hysteria2 未配置 realm")))
+            return
+        }
+        realmLock.lock()
+        if let tunnel = realmTunnel {
+            realmLock.unlock()
+            completion(.success(tunnel))
+            return
+        }
+        realmWaiters.append(completion)
+        if realmStarting {
+            realmLock.unlock()
+            return
+        }
+        realmStarting = true
+        realmLock.unlock()
+        Hysteria2Realm.open(options: options, queue: realmQueue) { [weak self] result in
+            guard let self else { return }
+            self.realmLock.lock()
+            self.realmStarting = false
+            let waiters = self.realmWaiters
+            self.realmWaiters.removeAll()
+            if case .success(let tunnel) = result {
+                self.realmTunnel = tunnel
+            }
+            self.realmLock.unlock()
+            for waiter in waiters { waiter(result) }
+        }
+    }
+
+    /// UDP 路径用：同步等 realm 打洞结果。
+    private func waitForRealmTunnel(timeout: Double) -> Hysteria2RealmTunnel? {
+        let box = RealmResultBox<Result<Hysteria2RealmTunnel, Error>>()
+        let semaphore = DispatchSemaphore(value: 0)
+        obtainRealmTunnel { result in
+            box.set(result)
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut { return nil }
+        guard case .success(let tunnel)? = box.get() else { return nil }
+        return tunnel
+    }
+
+    private func preparedClient(host: String,
+                                port: UInt16) -> any Hysteria2ClientBackend {
         lock.lock()
         defer { lock.unlock() }
-        if let client, client.usable { return client }
+        let endpoint = ClientEndpointKey.make(host, port)
+        if let client, client.usable, self.clientEndpoint == endpoint { return client }
+        // 目标端点变了（realm 中继端口不会变，极端情况下也不复用旧连接）。
+        client?.cancel()
         let fresh = Hysteria2SwiftClient(
-            server: server, port: port, sni: sni, insecure: insecure,
+            server: host, port: port, sni: sni, insecure: insecure,
             auth: auth, downBps: downBps, upBps: upBps,
             obfsType: obfsType, obfsPassword: obfsPassword,
             geckoMin: geckoMin, geckoMax: geckoMax,
             ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds)
         client = fresh
+        clientEndpoint = endpoint
         return fresh
     }
 
