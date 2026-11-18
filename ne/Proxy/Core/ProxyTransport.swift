@@ -3,15 +3,43 @@ import Network
 import Security
 
 /// 代理服务器的 TLS 参数。
+///
+/// 除了 Network.framework 能表达的 sni/skip-verify/alpn，还有 mihomo 的通用
+/// TLS 修饰器：mTLS（certificate/private-key）、ECH（ech-opts）、证书 pinning
+/// （fingerprint）与显式名字校验（name-cert-verify）。这些选项在
+/// `BoringTLSStream` 上生效；一个都没配时仍走原来的系统 TLS，行为不变。
 struct ProxyTLS {
     /// SNI。留空时用服务器地址（域名），IP 地址时置空。
     var serverName: String
     var skipVerify: Bool
     var alpn: [String]
 
+    /// 客户端证书/私钥（已解析成 PEM 文本；原值可能是 PEM 文本或文件路径）。
+    var clientCertificatePEM: String = ""
+    var clientPrivateKeyPEM: String = ""
+
+    /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀）。
+    var echConfigList: Data?
+    /// 证书 pinning。与 mihomo `component/ca` 一致：**整张证书 DER** 的
+    /// SHA-256（十六进制，可带冒号），命中链上任意一张即通过；不是 SPKI 哈希。
+    var fingerprint: String = ""
+    /// 显式证书名字校验；为空时用 serverName。
+    var nameCertVerify: String = ""
+
+    /// 解析阶段发现的配置问题。dialer 在 connect 时必须把它当错误抛出，
+    /// 不能忽略后按普通 TLS 连接。
+    var configError: String?
+
+    /// 是否必须走 BoringSSL 路径。默认（只有 sni/skip/alpn）仍用系统 TLS。
+    var needsBoringTLS: Bool {
+        !clientCertificatePEM.isEmpty || echConfigList != nil
+            || !fingerprint.isEmpty || !nameCertVerify.isEmpty
+    }
+
     /// 从节点配置里取 TLS 参数。
     /// - sni：显式覆盖；否则用 server（仅当 server 是域名）。
-    static func from(config: [String: String], server: String) -> ProxyTLS {
+    static func from(config: [String: String], server: String,
+                     maps: [String: [String: String]] = [:]) -> ProxyTLS {
         var name = config["sni"] ?? config["servername"] ?? ""
         if name.isEmpty { name = server }
         // 对 IP 不设 SNI：既能匹配自签证书，也避免把 IP 写进 ClientHello
@@ -21,8 +49,125 @@ struct ProxyTLS {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        return ProxyTLS(serverName: name, skipVerify: skip, alpn: alpn)
+        var tls = ProxyTLS(serverName: name, skipVerify: skip, alpn: alpn)
+        tls.applyModifiers(config: config, maps: maps)
+        return tls
     }
+
+    /// 解析通用 TLS 修饰器。任何「看起来配了但实现不了」的形态都写进
+    /// `configError`，由 dialer 明确失败——静默退回系统 TLS 会让 ECH 的
+    /// 外层 SNI、mTLS 的客户端证书全部失效。
+    private mutating func applyModifiers(config: [String: String],
+                                         maps: [String: [String: String]]) {
+        let certificate = (config["certificate"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let privateKey = (config["private-key"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if certificate.isEmpty != privateKey.isEmpty {
+            configError = "certificate 与 private-key 必须成对配置"
+            return
+        }
+        if !certificate.isEmpty {
+            let cert = Self.loadPEM(certificate, label: "certificate")
+            if let error = cert.error { configError = error; return }
+            let key = Self.loadPEM(privateKey, label: "private-key")
+            if let error = key.error { configError = error; return }
+            clientCertificatePEM = cert.pem ?? ""
+            clientPrivateKeyPEM = key.pem ?? ""
+        }
+
+        let rawFingerprint = (config["fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawFingerprint.isEmpty {
+            let normalized = rawFingerprint
+                .replacingOccurrences(of: ":", with: "")
+                .lowercased()
+            // mihomo 对这个字段的语义是「证书 DER 的 SHA-256」。浏览器指纹
+            // 名字（chrome/firefox/...）是 client-fingerprint，混用要明确报错。
+            let browserNames: Set<String> = ["chrome", "firefox", "safari", "ios",
+                                             "android", "edge", "360", "qq",
+                                             "random", "randomized"]
+            if browserNames.contains(normalized) {
+                configError = "fingerprint=「\(rawFingerprint)」是浏览器指纹；"
+                    + "pinning 需要证书 DER 的 SHA-256 十六进制（浏览器指纹见 client-fingerprint）"
+                return
+            }
+            guard normalized.count == 64,
+                  normalized.allSatisfy({ $0.isHexDigit }) else {
+                configError = "fingerprint 必须是 32 字节（sha256）十六进制"
+                return
+            }
+            fingerprint = normalized
+        }
+
+        let nameVerify = (config["name-cert-verify"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !nameVerify.isEmpty { nameCertVerify = nameVerify }
+
+        guard let ech = maps["ech-opts"], !ech.isEmpty else { return }
+        let allowed: Set<String> = ["enable", "config", "query-server-name"]
+        if let unknown = ech.keys.first(where: { !allowed.contains($0) }) {
+            configError = "ech-opts 不支持字段「\(unknown)」"
+            return
+        }
+        let enabled = ["true", "1", "yes"].contains((ech["enable"] ?? "").lowercased())
+        if !enabled {
+            // mihomo：enable=false 时即使带了 config 也不开 ECH。
+            return
+        }
+        let query = (ech["query-server-name"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            configError = "ech-opts.query-server-name 未实现（不做 DNS HTTPS 记录查询，请直接给 config）"
+            return
+        }
+        let encoded = (ech["config"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if encoded.isEmpty {
+            configError = "ech-opts.enable=true 需要 ech-opts.config（base64 ECHConfigList；未实现 HTTPS 记录自动查询）"
+            return
+        }
+        guard let list = Data(base64Encoded: encoded), !list.isEmpty else {
+            configError = "ech-opts.config 不是合法 base64"
+            return
+        }
+        echConfigList = list
+    }
+
+    /// certificate/private-key 的值可能是 PEM 文本，也可能是文件路径
+    /// （mihomo 两种都支持）。NE 沙箱里读不到文件时必须明确报错。
+    private static func loadPEM(_ value: String, label: String)
+        -> (pem: String?, error: String?) {
+        if value.contains("-----BEGIN") { return (value, nil) }
+        let path = value
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else {
+            return (nil, "\(label) 既不是 PEM 文本，也不是可读文件：\(path)"
+                + "（NE 扩展沙箱里只能用扩展可访问的路径）")
+        }
+        guard text.contains("-----BEGIN") else {
+            return (nil, "\(label) 文件 \(path) 里没有 PEM 内容")
+        }
+        return (text, nil)
+    }
+
+#if BORING_TLS
+    /// 转成 BoringSSL 路径的参数。
+    func boringOptions() -> BoringTLSOptions {
+        let options = BoringTLSOptions()
+        options.serverName = serverName
+        options.skipVerify = skipVerify
+        options.alpn = alpn
+        options.clientCertificatePEM = clientCertificatePEM.isEmpty
+            ? nil : clientCertificatePEM
+        options.clientPrivateKeyPEM = clientPrivateKeyPEM.isEmpty
+            ? nil : clientPrivateKeyPEM
+        options.echConfigList = echConfigList
+        options.fingerprintHex = fingerprint.isEmpty ? nil : fingerprint
+        options.nameCertVerify = nameCertVerify.isEmpty ? nil : nameCertVerify
+        return options
+    }
+#endif
 }
 
 /// 建链与握手阶段的共享工具。
@@ -99,6 +244,60 @@ enum ProxyTransport {
             }
         }
         conn.start(queue: queue)
+    }
+
+    /// 建一条到代理服务器的字节流。普通节点与 `connect` 完全等价（返回
+    /// NWConnectionStream 包装的系统 TLS/TCP）；只有出现 mTLS / ECH /
+    /// fingerprint / name-cert-verify 时才改走 BoringSSL（BoringTLSStream）。
+    ///
+    /// 为什么单独一个入口：这三个协议（trojan/anytls/https）现在都按
+    /// ProxyStream 工作，但在需要自定义 ClientHello 的节点上系统 TLS 根本
+    /// 表达不了；分层放在这里，协议的握手代码不用关心 TLS 是谁跑的。
+    static func connectStream(server: String, port: UInt16, tls: ProxyTLS?,
+                              queue: DispatchQueue,
+                              completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let tls else {
+            connect(server: server, port: port, tls: nil, queue: queue) { result in
+                switch result {
+                case .failure(let error): completion(.failure(error))
+                case .success(let conn): completion(.success(NWConnectionStream(conn)))
+                }
+            }
+            return
+        }
+        if let configError = tls.configError {
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
+        guard tls.needsBoringTLS else {
+            connect(server: server, port: port, tls: tls, queue: queue) { result in
+                switch result {
+                case .failure(let error): completion(.failure(error))
+                case .success(let conn): completion(.success(NWConnectionStream(conn)))
+                }
+            }
+            return
+        }
+#if BORING_TLS
+        // 自定义 TLS 需要裸 TCP：先建明文连接，再在其上跑 BoringSSL。
+        connect(server: server, port: port, tls: nil, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let conn):
+                BoringTLSStream.connect(base: NWConnectionStream(conn),
+                                        options: tls.boringOptions(),
+                                        queue: queue) { tlsResult in
+                    completion(tlsResult.map { $0 as ProxyStream })
+                }
+            }
+        }
+#else
+        // 这个构建没编 BoringTLS（大多数自检脚本按最小源清单编译）。
+        // 特殊 TLS 修饰器无法实现，必须明确失败——绝不静默退回系统 TLS。
+        completion(.failure(DialerError.badConfig(
+            "该构建未启用 BoringTLS，无法使用 mTLS/ECH/fingerprint/name-cert-verify")))
+#endif
     }
 
     /// `.waiting` 里哪些错误是真的等不到恢复的。

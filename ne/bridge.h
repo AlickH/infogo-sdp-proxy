@@ -16,6 +16,8 @@
 #import "Proxy/SwiftQUIC/QUICTLSBridge.h"
 // MASQUE 的 Swift 核心协议（HTTP/3 / h2 实现都在 Swift）
 #import "Proxy/MASQUE/MASQUECore.h"
+// 通用 TLS 客户端（BoringSSL + memory BIO：mTLS / ECH / pinning）
+#import "Proxy/Core/BoringTLS.h"
 // HTTP/2 的 TCP + TLS（BoringSSL），也给 HTTP/3 生成客户端自签证书
 #import "Proxy/HTTP2/HTTP2TLS.h"
 // MITM 的 BoringSSL TLS 服务端（per-SNI 现场签证书，非阻塞）

@@ -18,6 +18,30 @@ import Network
 final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["anytls"] }
 
+    /// 未实现的 AnyTLS 修饰器：ShadowTLS / Restls / JLS / REALITY / mux /
+    /// client-fingerprint / client-metadata 以及会话复用调优参数。之前这些
+    /// 字段会被静默忽略，节点按普通 TLS 连接——握手与用户配置不符。
+    /// 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）已实现。
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
+        let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
+                       "reality-opts", "mux"]
+        for key in mapKeys where !(maps[key] ?? [:]).isEmpty { return false }
+        let flatKeys = ["shadow-tls", "restls", "jls", "reality", "mux",
+                        "client-fingerprint", "client-metadata",
+                        "idle-session-check-interval", "idle-session-timeout",
+                        "min-idle-session", "disable-reuse"]
+        for key in flatKeys {
+            let value = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
+            if value.isEmpty { continue }
+            if ["false", "0", "no"].contains(value.lowercased()) { continue }
+            return false
+        }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        return tls.configError == nil
+    }
+
     private let name: String
     private let server: String
     private let port: UInt16
@@ -37,7 +61,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.port = port
         self.password = password
         self.client = AnyTLSClient(server: server, port: port,
-                                   password: password, config: config)
+                                   password: password, config: config, maps: maps)
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -92,11 +116,12 @@ final class AnyTLSClient: @unchecked Sendable {
     private var sessions: [AnyTLSMultiplexSession] = []
     private var sweepTimer: DispatchSourceTimer?
 
-    init(server: String, port: UInt16, password: String, config: [String: String]) {
+    init(server: String, port: UInt16, password: String,
+         config: [String: String], maps: [String: [String: String]]) {
         self.server = server
         self.port = port
         self.passwordDigest = Data(SHA256.hash(data: Data(password.utf8)))
-        self.tls = ProxyTLS.from(config: config, server: server)
+        self.tls = ProxyTLS.from(config: config, server: server, maps: maps)
         // 空闲会话回收：否则每次并发高峰都会永久留下几条 TLS 连接
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "anytls-idle"))
         timer.schedule(deadline: .now() + 30, repeating: 30)
@@ -111,7 +136,8 @@ final class AnyTLSClient: @unchecked Sendable {
             session.openStream(target: target, completion: completion)
             return
         }
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        ProxyTransport.connectStream(server: server, port: port, tls: tls,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
@@ -156,7 +182,7 @@ final class AnyTLSClient: @unchecked Sendable {
 
 /// 一条 TLS 连接：承载多条流。
 final class AnyTLSMultiplexSession: @unchecked Sendable {
-    private let conn: NWConnection
+    private let conn: ProxyStream
     private let queue: DispatchQueue
     private let passwordDigest: Data
     private let onClosed: (AnyTLSMultiplexSession) -> Void
@@ -197,21 +223,15 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
         queue.async { self.failAll(DialerError.transport("anytls 空闲会话关闭")) }
     }
 
-    init(conn: NWConnection, passwordDigest: Data, queue: DispatchQueue,
+    init(conn: ProxyStream, passwordDigest: Data, queue: DispatchQueue,
          onClosed: @escaping (AnyTLSMultiplexSession) -> Void) {
         self.conn = conn
         self.passwordDigest = passwordDigest
         self.queue = queue
         self.onClosed = onClosed
-        conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed(let e):
-                self?.failAll(DialerError.transport("\(e)"))
-            case .cancelled:
-                self?.failAll(DialerError.transport("连接被取消"))
-            default:
-                break
-            }
+        // 底层的 TLS/TCP 失败（含证书/ECH 错误）要能打断所有流。
+        conn.onFailure = { [weak self] error in
+            self?.queue.async { self?.failAll(error) }
         }
     }
 
@@ -228,7 +248,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
         let settings = "v=2\nclient=SDP\npadding-md5=\(padding.md5)"
         initial.append(padding.shape(Self.frame(cmd: 4, sid: 0,
                                                 payload: Data(settings.utf8))))
-        conn.send(content: initial, completion: .contentProcessed { [weak self] err in
+        conn.send(initial) { [weak self] err in
             guard let self else { return }
             if let err {
                 completion(DialerError.transport("anytls 认证包发送失败：\(err)"))
@@ -236,7 +256,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
             }
             completion(nil)
             self.queue.async { self.readFrame() }
-        })
+        }
     }
 
     // MARK: - 流
@@ -260,15 +280,14 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
             var batch = Data()
             batch.append(Self.frame(cmd: 1, sid: sid, payload: Data()))
             batch.append(Self.frame(cmd: 2, sid: sid, payload: Data(target)))
-            self.conn.send(content: self.padding.shape(batch),
-                           completion: .contentProcessed { err in
+            self.conn.send(self.padding.shape(batch)) { err in
                 guard let err else {
                     completion(.success(stream))
                     return
                 }
                 self.removeStream(sid)
                 completion(.failure(DialerError.transport("anytls 建流失败：\(err)")))
-            })
+            }
         }
     }
 
@@ -286,15 +305,15 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
             rest.removeFirst(n)
         }
         guard !batch.isEmpty else { completion(nil); return }
-        conn.send(content: padding.shape(batch), completion: .contentProcessed { err in
+        conn.send(padding.shape(batch)) { err in
             completion(err.map { DialerError.transport("anytls 发送失败：\($0)") })
-        })
+        }
     }
 
     fileprivate func finishStream(_ sid: UInt32) {
         guard alive, streams[sid] != nil else { return }
         let frame = padding.shape(Self.frame(cmd: 3, sid: sid, payload: Data()))
-        conn.send(content: frame, completion: .contentProcessed { _ in })
+        conn.send(frame) { _ in }
         removeStream(sid)
     }
 
@@ -316,7 +335,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
     private func readFrame() {
         guard alive else { return }
         reading = true
-        StreamRead.exactly(conn, 7, queue: queue) { [weak self] result in
+        StreamRead.exactly(stream: conn, 7) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let e):
@@ -333,7 +352,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
                     | UInt32(header[header.startIndex + 4])
                 let length = Int(header[header.startIndex + 5]) << 8
                     | Int(header[header.startIndex + 6])
-                StreamRead.exactly(self.conn, length, queue: self.queue) { payloadResult in
+                StreamRead.exactly(stream: self.conn, length) { payloadResult in
                     switch payloadResult {
                     case .failure(let e):
                         self.reading = false
@@ -375,7 +394,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
             }
         case 8:     // 心跳
             let frame = padding.shape(Self.frame(cmd: 9, sid: 0, payload: Data()))
-            conn.send(content: frame, completion: .contentProcessed { _ in })
+            conn.send(frame) { _ in }
         default:
             break
         }

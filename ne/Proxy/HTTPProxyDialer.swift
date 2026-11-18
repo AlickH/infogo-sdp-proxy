@@ -20,10 +20,11 @@ import Network
 /// 与 mihomo 对齐；「代理连接本身是否是明文 HTTP」由 `type: http`
 /// 与 `type: https` 区分。
 ///
-/// 未实现的 TLS 修饰器（mTLS `certificate/private-key`、证书 pinning
-/// `fingerprint/name-cert-verify`、`ech-opts`、REALITY/ShadowTLS/Restls/JLS/
-/// TLSMirror、`mux`）在 `supports()` 明确拒绝：静默忽略会让节点按系统 TLS
-/// 连接，握手与用户配置不符。
+/// TLS 修饰器：`https` 代理上支持 mTLS（`certificate`/`private-key`）、
+/// 证书 pinning（`fingerprint`）、`name-cert-verify` 与 ECH（`ech-opts`），
+/// 走 BoringTLSStream；明文 `http` 代理上配这些是配置错误，明确拒绝。
+/// REALITY/ShadowTLS/Restls/JLS/TLSMirror、`mux` 仍未实现，同样明确拒绝：
+/// 静默忽略会让节点按系统 TLS 连接，握手与用户配置不符。
 final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["http", "https"] }
 
@@ -33,6 +34,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     private let username: String
     private let password: String
     private let config: [String: String]
+    private let maps: [String: [String: String]]
     /// 自定义 CONNECT 头，按 key 排序——线上字节稳定，E2E 可逐字节断言。
     private let headers: [(key: String, value: String)]
 
@@ -40,21 +42,22 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     /// 必须拒绝，不能静默退回系统 TLS。
     static func unsupportedFeature(config: [String: String],
                                    maps: [String: [String: String]]) -> String? {
-        let flatKeys = ["fingerprint", "name-cert-verify",
-                        "certificate", "private-key", "ech-opts"]
-        for key in flatKeys
-        where !(config[key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
-            return key
-        }
         let mapKeys = ["reality-opts", "shadow-tls-opts", "restls-opts",
-                       "jls-opts", "tlsmirror-opts", "ech-opts"]
+                       "jls-opts", "tlsmirror-opts"]
         for key in mapKeys where !(maps[key] ?? [:]).isEmpty { return key }
         if config.bool("reality") || config.bool("shadow-tls")
             || config.bool("restls") || config.bool("jls")
-            || config.bool("tlsmirror") || config.bool("ech") {
+            || config.bool("tlsmirror") {
             return "TLS 修饰器"
         }
         if config.bool("mux") || !(maps["mux"] ?? [:]).isEmpty { return "mux" }
+        // 通用 TLS 修饰器：https 上由 BoringTLSStream 实现；明文 http 上
+        // 没有 TLS 可修饰，配了就是配置错误，明确拒绝而不是悄悄忽略。
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.configError != nil { return tls.configError }
+        let useTLS = config["type"] == "https" || config.bool("tls")
+        if tls.needsBoringTLS && !useTLS { return "TLS 修饰器（明文 http 代理没有 TLS）" }
         return nil
     }
 
@@ -67,6 +70,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.username = config["username"] ?? ""
@@ -84,13 +88,15 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         let useTLS = config["type"] == "https" || config.bool("tls")
-        let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        let tls = useTLS ? ProxyTLS.from(config: config, server: server,
+                                         maps: maps) : nil
+        ProxyTransport.connectStream(server: server, port: port, tls: tls,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
-            case .success(let conn):
-                self.connectOver(base: NWConnectionStream(conn), host: host,
+            case .success(let stream):
+                self.connectOver(base: stream, host: host,
                                  port: targetPort, queue: queue, completion: completion)
             }
         }

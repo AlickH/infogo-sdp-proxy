@@ -25,10 +25,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
 
     /// 当前 Trojan 没有实现的 TLS/transport 修饰器。带这些字段的节点不是
     /// 普通 Trojan，静默忽略会按错误握手连接。
+    ///
+    /// 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify）已由 BoringTLSStream
+    /// 实现，不在这里；REALITY/ShadowTLS/Restls/JLS/TLSMirror 以及 mux 仍然明确拒绝。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
         let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
-                       "tlsmirror-opts", "ech-opts", "mux"]
+                       "tlsmirror-opts", "mux"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
@@ -64,6 +67,19 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if unsupportedModifier(config: config, maps: maps) != nil { return false }
+        // gRPC 的 gun 连接池参数（max-connections/min-streams/max-streams）
+        // 尚未实现：TransportLayer 建连时会拒绝，这里在注册阶段也明确拒绝，
+        // 与 VLESS/VMess 保持一致。这里不引用 GRPCTransport 的类型，
+        // 免得拉宽自检脚本的最小编译依赖。
+        if network == "grpc" {
+            let grpc = maps["grpc-opts"] ?? [:]
+            let poolKeys = ["max-connections", "min-streams", "max-streams"]
+            for key in poolKeys {
+                let flat = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
+                let nested = (grpc[key] ?? "").trimmingCharacters(in: .whitespaces)
+                if !flat.isEmpty || !nested.isEmpty { return false }
+            }
+        }
         let reality = realityConfig(config: config, maps: maps)
         if reality != nil {
             // 本轮只做最常见的 REALITY + raw tcp。其它 network 明确拒绝，
@@ -80,6 +96,15 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             // TLS，不能假装实现了 client-fingerprint。
             if reality == nil || value != "chrome" { return false }
         }
+        // 通用 TLS 修饰器：mTLS / ECH / pinning / name-cert-verify 由
+        // BoringSSL 路径实现。配置本身不合法的节点在注册阶段就拒绝。
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.configError != nil { return false }
+        if tls.needsBoringTLS {
+            // REALITY 与 quic 的 TLS 不是这条路径：都明确拒绝，不静默忽略。
+            if reality != nil || network == "quic" { return false }
+        }
         return true
     }
 
@@ -92,6 +117,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let maps: [String: [String: String]]
     private let quicCore: QUICTransportCore?
     private let reality: RealityConfig?
+    private let tls: ProxyTLS
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -106,6 +132,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         self.network = networkValue
         let realityValue = Self.realityConfig(config: config, maps: maps)
         self.reality = realityValue
+        let tlsValue = ProxyTLS.from(config: config, server: self.server, maps: maps)
+        self.tls = tlsValue
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "trojan 暂不支持修饰器 \(modifier)"
         } else if realityValue != nil && networkValue != "tcp" && !networkValue.isEmpty {
@@ -121,6 +149,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             } else {
                 self.configError = nil
             }
+        } else if let tlsError = tlsValue.configError {
+            self.configError = "trojan TLS 修饰器配置无效：\(tlsError)"
+        } else if tlsValue.needsBoringTLS && (realityValue != nil || networkValue == "quic") {
+            self.configError = "trojan REALITY/quic 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
         } else {
             self.configError = nil
         }
@@ -154,6 +186,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             base.cancel()
             completion(.failure(DialerError.badConfig(
                 "trojan REALITY 暂不支持链式拨号")))
+            return
+        }
+        if tls.needsBoringTLS || tls.configError != nil {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan 链式拨号暂不支持 mTLS/ECH/pinning/name-cert-verify")))
             return
         }
         guard !password.isEmpty else {
@@ -313,15 +351,16 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
-        var tls = ProxyTLS.from(config: config, server: server)
-        if network == "grpc" || network == "h2" { tls.alpn = ["h2"] }
-        let tlsOptions = tls
-        ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
+        var tlsValue = tls
+        if network == "grpc" || network == "h2" { tlsValue.alpn = ["h2"] }
+        let tlsOptions = tlsValue
+        ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
-            case .success(let conn):
-                TransportLayer.wrap(conn: NWConnectionStream(conn),
+            case .success(let stream):
+                TransportLayer.wrap(conn: stream,
                                     config: self.config, maps: self.maps,
                                     server: self.server, sni: tlsOptions.serverName,
                                     scheme: "https", queue: queue) { wrapped in
