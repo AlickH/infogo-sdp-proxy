@@ -1,0 +1,894 @@
+# MITM 与 HTTP 处理：实现设计
+
+> **状态：设计稿，尚未实现。**
+> 本文定义 NE 内新增的 MITM/HTTP 子系统，以及围绕它的最近请求、抓包、
+> HTTP 重写、`USER-AGENT` / `URL-REGEX` 规则。
+>
+> 进程边界和常驻约束仍以 [ARCHITECTURE.md](ARCHITECTURE.md) 为准：本文不改变
+> “NE 是唯一常驻进程，主 App 只是配置界面”。本文只回答 NE 内部怎么加这一层。
+>
+> Anywhere 是 GPLv3。可以阅读它的实现来理解行为与取舍，但**不要复制代码、
+> 常量表、ASN.1 编码顺序、类名/注释/文件结构**；本文引用它只做规模与坑位对照。
+
+阅读顺序：0–4 是设计与不变式；5–9 是模块、数据、功能、配置与 UI；
+10–15 是安全、性能、阶段、测试与开放问题。
+
+---
+
+## 0. 结论摘要
+
+这不是“加一个 MITM 开关”，而是新增一个 **TLS 终结 + HTTP 事务处理** 子系统，
+并把 TUN 和本地代理两个入口都改成它的 ingress。
+
+五条不变式：
+
+1. **两个入口，一个引擎。** TUN（hev）和 `LocalProxyServer`（11095/11096）
+   都只产出“字节流 + 目标 host:port”，MITM/TLS/HTTP 只实现一份。
+2. **先读 ClientHello，再决定 MITM，字节不能丢。** 决策前不能把客户端字节
+   消费掉；决定透传就原样重放，决定 MITM 就喂给 TLS 服务端。
+3. **连接默认 + 请求覆盖。** 外层规则决定默认出口，MITM host list 决定是否
+   解密；HTTP 规则在请求级覆盖出口或阻断，改写走独立的 rewrite 规则。
+   `pinnedFlows` 只钉默认，不钉每个请求。
+4. **解析范围、解密范围、记录范围是三件事。** HTTP 引擎范围由明文/force
+   host 决定；HTTPS 解密由 MITM host list 决定；最近请求和抓包会话由各自的
+   filter 决定。抓包开关不是“请求级开关”。
+5. **上游证书必须校验。** 不提供 `skip-server-cert-verify` 的默认路径，也
+   不因为 MITM 失败就静默降级成不安全连接。
+
+首期范围：
+
+- TLS over TCP；HTTP/1.1；MITM host list；命中 host 的 QUIC 阻断；请求级最近
+  列表（头 + 状态 + 耗时）；`USER-AGENT` / `URL-REGEX` 规则；CA 安装与信任状态；
+  per-host bypass。
+- HTTP/2、抓包会话、body、重写、pcap 分阶段加入。
+
+明确不做（首期）：
+
+- HTTP/3 / QUIC MITM、脚本、浏览器扩展级的 cosmetic 去广告、按进程归因、
+  iOS、破解 certificate pinning、把 L3 隧道（WG/TS）变成流式出口、
+  SOCKS5 入口上的 UA/URL 规则。
+
+---
+
+## 1. 术语与三种“抓包”
+
+“抓包”在本项目里必须区分成三件事，否则 UI、配置和数据模型会互相打架。
+
+| 名称 | 是什么 | 需要 MITM | 生命周期 | 典型用途 |
+|---|---|---|---|---|
+| **最近请求**（recent） | 内存里的滚动列表：连接 + HTTP 事务；默认不存 body | HTTPS 需要 | 进程内，容量有限 | 看“刚才谁去了哪、为什么走了这个节点” |
+| **HTTP 抓包会话**（capture session） | 落盘的请求/响应、头、可选 body；有过滤和限额 | HTTPS 需要 | 用户显式开始/结束，或到限额 | 调试、导出 HAR、复现问题 |
+| **数据包捕获**（pcap） | TUN 上的原始 IP 包，pcapng | 不需要 | 用户显式开始/结束，有限额 | 看 QUIC/UDP、TLS 握手、非 HTTP 流量 |
+| **连接列表** | TCP/UDP 五元组级别的记录 | 不需要 | 同最近请求 | 看 host、策略、规则、流量、时长 |
+
+对应到 Surge：`Requests` 是“最近请求”，`HTTP Capture` 是“抓包会话”，
+pcap 是另一条能力。Surge 的 capture 会在会话期间把 MITM override 列表里的
+host 也解密，所以看起来“抓包一开就全是请求级”；实际解密范围和记录范围是
+两个维度。([HTTP Capture](https://manual.nssurge.com/tools/http-capture.html))
+
+---
+
+## 2. 现状与可复用
+
+### 2.1 现有链路
+
+```text
+TUN → PacketDispatcher（fake-IP / 规则 / pinnedFlows）
+    → hev/lwIP 重组 TCP
+    → 内部 SOCKS5 + socketpair
+    → StreamProxyEngine（按连接拨号）
+    → NativeRelay / DirectEgress / DialerRegistry
+
+LocalProxyServer（NE 内，127.0.0.1:11096 / 11095）
+    → HTTP 头 / CONNECT / SOCKS5
+    → 复用 RuleEngine
+    → 直接 relay 或拨号
+```
+
+关键事实：
+
+- `StreamProxyEngine` 已经有 hev 的用户态 TCP 栈，且会在目标为 IP 字面量时
+  peek 首段数据嗅探 SNI/Host（[StreamProxyEngine.swift:855](../ne/Merged/Core/StreamProxyEngine.swift#L855)）。
+- 分流是**连接级**的：`pinnedFlows` 把首包规则结果钉在五元组上
+  （[PacketDispatcher.swift:27](../ne/Merged/Core/PacketDispatcher.swift#L27)）。
+- `RequestLog` 按连接记录（[RequestLog.swift:14](../ne/Merged/Net/RequestLog.swift#L14)），
+  `RequestsPane` 按连接展示（[RequestsPane.swift:3](../macapp/RequestsPane.swift#L3)）。
+- `USER-AGENT` 只在本地 HTTP 代理里判一次（[LocalProxyServer.swift:736](../ne/Merged/Net/LocalProxyServer.swift#L736)），
+  TUN 路径的 `RuleEngine` 明确丢弃它（[RuleEngine.swift:511](../ne/Merged/Rule/RuleEngine.swift#L511)）。
+- 本地代理的 CONNECT 在返回 200 后只做字节 relay
+  （[LocalProxyServer.swift:222](../ne/Merged/Net/LocalProxyServer.swift#L222)）。
+
+### 2.2 可以直接复用
+
+| 能力 | 位置 | 复用方式 |
+|---|---|---|
+| 用户态 TCP 重组 | hev / lwIP（`StreamProxyEngine`） | 保持，MITM 接在 TCP 流之后 |
+| 出站拨号 | `DialerRegistry` / `DirectEgress` / `ProxyStream` | 按请求拨号；L3 目标除外 |
+| 字节流桥接 | `NativeRelay`、socketpair 模式 | TLS 通道的 fd 桥接 |
+| BoringSSL + X509 | `Vendor/SDPTransport`、`HTTP2TLS.mm` | 拆出 TLS 会话/服务端；CA 签发 |
+| HTTP/2 HPACK | `HTTP2Client.swift` 的 `HPACKDecoder` / `HPACKEncoder` | 抽共享；补服务端帧状态机 |
+| ClientHello 解析 | `ProtocolSniffer.tlsSNI` | 扩展成 SNI/ALPN/ECH 完整解析 |
+| 规则解析 | `ProfileRule.parse` | 增加 `URL-REGEX`；HTTP 规则单独编译 |
+| 连接记录/UI | `RequestLog`、`RequestsPane` | 保留连接层；新增事务层 |
+| 配置/热更新 | `Profile`、`MergedProvider` | 增加 MITM/capture/rewrite 配置 |
+| 自检工具 | `Tools/*SelfTest` | 新增 MITM/HTTP/证书自检 |
+
+### 2.3 缺口
+
+- 没有 CA、leaf 证书生成和信任管理。
+- 没有 TLS 服务端；`HTTP2TLS.mm` 只有“TCP 连接 + 客户端 TLS”。
+- 没有 HTTP/1.1 服务端 codec；`HTTP2Client` 是客户端，不能直接当服务端。
+- 没有连接级 → 请求级的数据模型。
+- 没有抓包存储、过滤器、HAR 导出和请求详情 UI。
+- 没有 `URL-REGEX` 规则、HTTP 重写、Map Local、抓包会话。
+
+### 2.4 规模参照
+
+Anywhere 的 `MITM/` 是 16,178 行，占它 NE 的 69.6%，覆盖 TLS 终结、
+h1/h2 重写和 JS 脚本（[ANYWHERE-REFERENCE.md:38](ANYWHERE-REFERENCE.md#L38)）。
+这还不含本项目的抓包 UI、存储、规则编辑器和进程归因。**它不是一个迭代能完成的
+功能点，而是一个子系统。**
+
+---
+
+## 3. 总体架构
+
+```text
+TUN (hev) ── StreamProxyEngine ──┐
+                                 ├─ IngressStream
+LocalProxy (CONNECT / HTTP) ─────┘   （bytes + host:port + source）
+                                        ↓
+                          ClientHello 解析（SNI / ALPN / ECH）
+                                        ↓
+                          MITM 决策（host list / 端口 / bypass）
+                             ├─ 否 → 原透传（replay + relay）
+                             └─ 是 → TLS 服务端（BoringSSL，按 SNI 选证书）
+                                        ↓
+                                  HTTP 引擎（h1 / h2）
+                                        ↓
+                  capture → filter → map local → rewrite → egress
+                                        ↓
+                  上游：TLS 客户端 + DialerRegistry / DirectEgress
+                                        ↓
+                          响应：capture → rewrite → 客户端
+```
+
+### 3.1 IngressStream
+
+新增一个统一入口抽象，避免 TUN 和本地代理各写一套：
+
+```text
+IngressStream
+  read(max:) / write(data) / close()
+  onReadable / onWritable / onClose
+  target: host, port, realIP?
+  source: localAddress
+  meta: isTLS?, initialBytes?
+```
+
+- TUN 侧：`StreamProxyEngine` 已有的 fd（hev socketpair）适配。
+- 本地代理侧：`NWConnection` 适配；CONNECT 返回 200 后把流交给同一个引擎。
+- 明文 HTTP：跳过 TLS，直接进 HTTP 引擎。
+- 非 HTTP / raw TCP：走现有 relay，不经过 HTTP 引擎。
+
+### 3.2 决策点
+
+决策必须在**消费 ClientHello 之前**完成，且要允许两种结局：
+
+1. **透传**：把缓存的 ClientHello 原样写给上游，然后双向 relay。
+2. **接管**：把缓存的 ClientHello 注入 TLS 服务端的输入，开始 `SSL_accept`。
+
+不能用 `NWConnection` 先做 TLS：一旦它发了 ServerHello，就回不到透传。
+也不要在决策前把字节读丢；`ClientHello` 可能跨 TCP 段、跨 TLS record。
+
+### 3.3 上游
+
+MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”：
+
+- DIRECT：`DirectEgress.dial(realIP)`，TLS 的 SNI 仍用原始 host。
+- 流式代理：`DialerRegistry` 拿 `ProxyStream`，在其上跑 TLS 客户端。
+- L3 隧道（WG/TS/ZeroTier/OpenVPN 等）：没有流接口。**MITM 不接这类连接**，
+  在连接级 bypass；不要在请求级假装能塞回去。
+
+---
+
+## 4. 关键设计决策
+
+### 4.1 两个入口，一个引擎
+
+不要在 `LocalProxyServer` 里再写一套 MITM。否则会出现：
+
+- TUN 路径支持的重写，走系统代理的浏览器不支持；
+- 两套 TLS/证书缓存/抓包，行为不一致；
+- 同一个站点在“代理接管”开关前后表现不同。
+
+正确形态：`StreamProxyEngine` 和 `LocalProxyServer` 都只做 ingress，后面接同一个
+`HTTPEngine`。系统代理从此只是一个可选入口，不再是功能入口。
+
+### 4.2 TLS 用 BoringSSL，不用 `NWConnection`
+
+两个硬原因：
+
+1. **per-SNI 动态证书**：MITM 服务端要在 ClientHello 后按域名选/签证书。
+   `NWListener` 的 TLS 只接受一个 `sec_identity`，没有现成的 per-SNI 证书回调。
+2. **TLS over proxy stream**：上游可能是 `ProxyStream`，不是 TCP socket。
+   `NWConnection` 的 TLS 只能跑在它自己建立的 TCP 上。
+
+实现路径：
+
+- 拆分 `HTTP2TLS.mm`：现在的“TCP 连接 + TLS 握手”拆成 `TLSConnection` 和
+  `TLSSession`。
+- 新增 `TLSServer`：`SSL_CTX_new(TLS_server_method())` + SNI 回调 + ALPN 回调。
+- 新增 `TLSClient`：`TLS_client_method()` + SNI/ALPN + 真实证书校验。
+- 首期用 **socketpair + fd** 把任意流桥到 BoringSSL：与现有 hev 桥一致，
+  实现快；代价是多一次拷贝和 fd。性能不够再换自定义 BIO。
+
+`HTTP2TLS.mm` 现在是阻塞握手（全局队列 + 超时）。服务端要加并发上限或改成
+非阻塞握手，不能所有连接堵在一个队列。
+
+### 4.3 连接默认 + 请求覆盖
+
+```text
+连接建立
+  → 外层 RuleEngine：默认出口
+  → MITMCoordinator：host list / bypass → 是否 MITM
+  → 请求到达
+    → HTTPRuleEngine：命中则覆盖出口 / 阻断
+    → 未命中则用连接默认
+```
+
+- 外层规则决定**默认出口**；MITM host list 决定**是否解密**。两者独立：
+  一条 DIRECT 的 HTTPS 连接仍然可以被 MITM，只要有 URL/UA 规则要看。
+- REJECT 在连接层直接结束，不进入 MITM。
+- `pinnedFlows` 只钉“默认出口”；HTTP 规则可以覆盖它。
+- HTTP 规则不能把一条已经透传的连接变成 MITM。
+- `FINAL` 只属于外层规则；HTTP 规则没有 FINAL。
+- 请求级出口只支持 DIRECT / 流式 dialer / REJECT；L3 目标在连接级 bypass。
+- 请求改写由 rewrite 规则处理，不是 HTTP 路由规则的一部分。
+
+### 4.4 MITM 范围
+
+- 用 Surge 风格的 host list：`*`、`?`、`-` 排除；bare host 默认 443；
+  `host:port` 或 `:0` 指定端口。
+- 首期 ALPN 只给 `http/1.1`：浏览器同时支持 h1/h2，会降级；只支持 h2 的
+  客户端（gRPC 等）直接透传，不 MITM。
+- 对 MITM 命中的 host **阻断 QUIC**（Surge 的 `auto-quic-block` 默认行为），
+  否则浏览器走 HTTP/3 绕过。可以在 UDP 平面按 SNI/端口丢，或封这些 host 的
+  UDP 443。QUIC 用 ECH 或没有 SNI 时只能按 IP/端口策略，不能保证只影响目标 host。
+- ECH：一期遇到就 bypass；后续可在 DNS 层剥 HTTPS RR 的 ECHConfig。
+- mTLS / 客户端证书：无法代理，bypass。
+- certificate pinning：握手会失败；per-host bypass，并记录“疑似 pinning”提示。
+- L3 引擎：连接级 bypass，不 MITM。
+
+### 4.5 解析 / 解密 / 记录三分离
+
+| 范围 | 由什么决定 | 影响 |
+|---|---|---|
+| HTTP 引擎范围 | 明文 HTTP 自动；`force-http-engine-hosts`；`always-raw-tcp-hosts` | 能不能解析成请求 |
+| MITM 范围 | `[MITM] hostname` / capture override | HTTPS 能不能解密成请求 |
+| 记录范围 | in-memory / on-disk capture filter | 哪些请求被保留/落盘 |
+
+抓包 filter 不决定解密；MITM host list 不决定记录。UI 必须分别展示。
+
+`force-http-engine-hosts` / `always-raw-tcp-hosts` 是本项目要新增的配置名，
+语义对齐 Surge，不是现有字段。
+
+### 4.6 安全底线
+
+- 上游证书必须校验；不提供 `skip-server-cert-verify`。
+- CA 私钥进 Keychain；不写日志、不进网络、不导出。
+- 抓包 body 默认关闭；开启后脱敏、截断、限容量。
+- CA 未信任时 MITM 关闭并暴露状态，不能假装工作。
+- rewrite/filter 规则加载时校验；非法正则不能静默跳过。
+
+### 4.7 性能底线
+
+- 数据面只做流式转发；body 只在需要改写/抓包时缓冲，且有上限。
+- capture 是旁路：队列满时丢记录，不阻塞数据面。
+- 证书按 host 缓存；leaf key 复用；会话复用（TLS ticket / 上游连接池）后置。
+- MITM 按 host list 懒开启；不是全量解密。
+
+---
+
+## 5. 模块与文件
+
+### 5.1 新增
+
+```text
+ne/MITM/
+  MITMCoordinator.swift       MITM 总开关、host list、bypass、QUIC 阻断、状态
+  CertificateAuthority.swift  CA 生成/加载/签发/信任检查/轮换
+  ClientHello.swift           SNI / ALPN / ECH / 版本解析（不消费字节）
+  TLSSession.swift            BoringSSL 会话（client/server 共用封装）
+  TLSServer.swift             TLS 服务端：SNI 选证书、ALPN、handshake
+  TLSClient.swift             TLS 客户端：SNI/ALPN、系统根校验
+  TLSChannel.swift            TLS over fd/stream、socketpair 桥
+
+ne/HTTP/
+  HTTP1Codec.swift            h1 请求/响应解析与序列化
+  HTTP2Codec.swift            h2 帧、HPACK、流控、stream 状态
+  HTTPTransaction.swift       请求/响应事务模型
+  HTTPEngine.swift            每连接 h1/h2 循环 + pipeline
+  UpstreamPool.swift          按 (policy, host, port, ALPN) 复用上游连接
+
+ne/Pipeline/
+  CaptureSink.swift           只读事件 → TransactionStore
+  HTTPFilter.swift            host/URL/header/status 阻断
+  HTTPRewrite.swift           URL/header/body/Map Local
+  EgressResolver.swift        请求级出口解析
+
+ne/Capture/
+  TransactionStore.swift      最近请求（内存 ring）
+  CaptureSession.swift        磁盘会话、限额、过滤、生命周期
+  BodyStore.swift             body 落盘、截断、脱敏
+  HARExport.swift             HAR 1.2 导出
+
+ne/Rules/
+  HTTPRuleEngine.swift        USER-AGENT / URL-REGEX / METHOD / HEADER（请求）；
+                              STATUS（响应，只用于抓包/改写/记录）
+  FilterList.swift            域名/URL 过滤列表（ABP 子集）
+  RewriteRule.swift           重写规则编译与匹配
+```
+
+首期只落 `MITM/`、`HTTP/` 的 h1 部分、`Capture` 的最近请求、`Rules` 的
+UA/URL-REGEX；h2、会话、重写按阶段加。
+
+现有 `HPACKEncoder` 只做静态表 + literal，合法但编码体积大；首期可接受，
+需要时再补 Huffman/动态表。`HPACKDecoder` 已支持动态表和 Huffman 解码，可以复用。
+
+### 5.2 改造
+
+| 模块 | 改造 |
+|---|---|
+| `StreamProxyEngine` | 增加“peek ClientHello → 透传或交给 MITM”的分支；拨号延后到请求级；非 MITM 保持原路径 |
+| `LocalProxyServer` | CONNECT 200 后把流交给 `HTTPEngine`；HTTP 分支复用 h1 codec；不再自己 dial |
+| `PacketDispatcher` | 外层规则和路由保留；`pinnedFlows` 语义改为“连接默认出口”；L3 目标 bypass |
+| `RuleEngine` | 继续管连接规则；`USER-AGENT`/`URL-REGEX` 交给 `HTTPRuleEngine`，不再丢弃 |
+| `ProtocolSniffer` | 扩展 `ClientHello`：SNI、ALPN、ECH、TLS 版本；给 MITM 决策用 |
+| `RequestLog` | 保留连接记录；增加连接↔事务关联；容量按新模型调整 |
+| `RequestsPane` | 连接/请求双列表；详情；过滤；导出；抓包会话入口 |
+| `Profile` | 增加 `mitm`、`capture`、`rewrite`、HTTP 规则字段与校验 |
+| `MergedProvider` | 起 `MITMCoordinator`；CA/配置热更新；状态上报 |
+| `HTTP2Client` | 抽出 HPACK/帧共享；h2 服务端另写；上游 h2 后续 |
+| `HTTP2TLS.mm` | 拆连接/会话；加服务端；支持 over-stream |
+| `project.yml` | 新增文件同步到 NE target；Keychain access group 同步到 App/NE；验证两个 target 编译 |
+
+### 5.3 依赖方向
+
+```text
+MergedProvider / StreamProxyEngine / LocalProxyServer
+        ↓
+MITMCoordinator → TLSServer/TLSClient → HTTPEngine → Pipeline
+        ↓                                   ↓
+     CertificateAuthority              TransactionStore / Rules
+```
+
+禁止反向依赖：`HTTPEngine` 不直接读 profile；`MITM` 不直接拨号；`Capture` 不反压
+数据面。
+
+---
+
+## 6. 数据模型
+
+### 6.1 ConnectionRecord
+
+保留现有连接记录的字段，新增 MITM 状态：
+
+```swift
+struct ConnectionRecord {
+    let id: UUID
+    let host: String
+    let port: UInt16
+    let remoteAddress: String?
+    let localAddress: String?
+    let policy: String?
+    let rule: String?
+    let kind: Kind          // stream / direct / reject / tunnel
+    let mitm: MITMState     // passthrough / intercepted / failed / excluded
+    let startedAt: Date
+    var endedAt: Date?
+    var bytesIn: UInt64
+    var bytesOut: UInt64
+    var error: String?
+}
+```
+
+`MITMState` 必须如实显示“未解密”，不能给 HTTPS 连接编造 URL。
+
+### 6.2 HTTPTransaction
+
+```swift
+struct HTTPTransaction {
+    let id: UUID
+    let connectionID: UUID
+    let streamID: UInt32?       // h2；h1 为 nil
+    let sequence: Int           // h1 keep-alive 序号
+    let request: HTTPRequest
+    var response: HTTPResponse?
+    let startedAt: Date
+    var firstByteAt: Date?
+    var endedAt: Date?
+    var policy: String?
+    var rule: String?
+    var notes: [String]         // rewrite / filter / script 命中记录
+    var error: String?
+}
+```
+
+`HTTPRequest` / `HTTPResponse` 包含 method、scheme、host、path、query、headers、
+body 引用、status、contentType、sizes。body 只有抓包或改写需要时才落盘。
+
+### 6.3 CaptureSession
+
+```swift
+struct CaptureSession {
+    let name: String            // 2026-11-18-221756
+    let startedAt: Date
+    var endedAt: Date?
+    var endReason: EndReason    // stopped / time / count / size
+    let filter: CaptureFilter
+    let limits: CaptureLimits
+    var requestCount: Int
+    var bytes: UInt64
+}
+```
+
+### 6.4 生命周期与字节
+
+- 连接开始 → `ConnectionRecord`；事务开始 → `HTTPTransaction`。
+- 响应结束 → 事务结束；连接结束 → 连接结束。
+- 字节：连接字节包含 TLS 握手/流控开销；事务字节只算该请求/响应。
+  UI 两个都显示，不混。
+- 一个连接 0..N 个事务；h1 keep-alive、h2 多 stream 都成立。
+
+### 6.5 传输与持久化
+
+- 最近请求：NE 内存 ring（建议 500 条事务 + 500 条连接），通过
+  `state.json` 快照给主 App；沿用现有 2 秒轮询，但控制容量。
+- 抓包会话：磁盘目录 + 索引；body 单独文件；主 App 按需读取。
+- 不要把每个请求都塞进 2 秒一次的 JSON；会话数据走文件/增量接口。
+- 文件权限：目录 `0700`，文件 `0600`；默认保留 7 天，可手动删除。
+
+---
+
+## 7. 功能设计
+
+### 7.1 MITM 与证书
+
+**CA**
+
+- 主 App 生成 CA（EC P-256），私钥进 Keychain（App 与 NE 共享 access group）；
+  证书写 App Group 供安装。
+- macOS 安装/信任需要用户确认；不静默改系统信任，不做 admin 提权脚本。
+- 主 App 负责安装/信任检查，并把 `caTrusted` 写入共享状态；NE 只读私钥和
+  这个状态，不自行弹窗或改信任设置。
+- CA 未信任：不启用 MITM，流量按原路径透传，UI 明确提示。
+- 轮换：新 CA → 清 leaf 缓存 → 提示用户重新信任 → 删除旧信任。
+- 首期 Keychain 软件密钥；Secure Enclave 作为后续加固。
+
+**Leaf**
+
+- 每个 host 一张证书；SAN 为 DNS 或 IP；EKU serverAuth；ECDSA-SHA256。
+- 只保留一把 leaf 私钥（按 CA/安装），证书按 host 缓存（LRU）。
+  复用一把 key 降低握手 CPU，但泄露会影响所有 host；这是明确的取舍。
+  leaf 私钥与 CA 一起存 Keychain，NE 只在内存使用。
+- 证书链：leaf + CA；有效期 30–365 天；序列号随机。
+- host 规范化：小写、去尾点、IDN punycode。
+
+**TLS**
+
+- 最低 TLS 1.2，优先 1.3；ALPN：首期只选 `http/1.1`。
+- 服务端：SNI 回调选证书；ALPN 回调；握手超时；并发上限。
+- 客户端：SNI/ALPN；用系统根 + `SecTrust` 校验证书和 hostname；失败返回 502/关闭。
+- 不支持 renegotiation；session ticket 可选；OCSP 不做。
+- 客户端证书（mTLS）不代理；bypass。
+- 如果客户端只提供 `h2`、没有 `http/1.1`，服务端不能强行选 h1.1；
+  首期直接透传这条连接，不做 MITM。
+
+**Host list**
+
+```text
+-*.apple.com
+-*.icloud.com
+*.example.com
+api.example.com:8443
+example.com:0        # 所有端口
+*                    # 全部（谨慎）
+```
+
+匹配顺序：前面的先命中；`-` 排除。bare host 默认只匹配 443；其他端口必须写
+`host:port`（或 `:0`）。TLS 只在 80/443 或已显式命中的端口上解析 SNI，其他
+端口按 raw TCP 透传。
+
+### 7.2 最近请求详情与导出
+
+**列表**
+
+- 两个 scope：请求 / 连接；或一个列表用类型图标区分。
+- 请求行：时间、method、scheme://host/path、status、大小、耗时、policy、rule、
+  MITM 状态。
+- 连接行：host:port、policy、rule、上下行、时长、远端 IP。
+- 未解密 HTTPS：显示连接行（本地代理入口为 CONNECT），标注“未解密，仅连接级”。
+- raw TCP 首包有 HTTP 头：显示注解“仅首个请求/响应头”，不是完整请求。
+
+**详情**
+
+- Overview：method/URL/status、时间线、字节、policy/rule、MITM 状态。
+- Request/Response headers：原始 + 格式化；敏感头默认打码。
+- Body：只有抓包开启且有 body 时显示；文本/二进制/十六进制；解压预览。
+- Timing：DNS/connect/TLS/TTFB/total（连接级 + 请求级）。
+- TLS：版本、ALPN；客户端侧证书（本地 CA 签发）和上游真实证书分开显示，
+  不要把本地证书当成源站证书。
+- Notes：命中的 filter/rewrite/script；被跳过原因（body 超限、未解密等）。
+
+**导出**
+
+- HAR 1.2：每个事务一条 entry；body 可选；自定义字段用 `_` 前缀。
+- JSON：与内部模型一致，便于脚本消费。
+- CSV：列表字段，不含 body。
+- Copy as cURL：只在有完整请求头时可用（body 可选）；敏感头默认不复制。
+
+### 7.3 流量捕获与数据包捕获
+
+**HTTP 抓包会话**
+
+- 用户显式开始/结束；默认限额 3 分钟 / 100 请求 / 50 MB（可调）。
+- 默认排除 Apple / iCloud / App Store CDN / Facebook / Instagram / Twitter /
+  Dropbox 和裸 IP，避免误伤；可在会话选项里改。
+- 过滤：`httpOnly`、`hideApple`、`hideUDP`、`keywords`、`pattern`、method、
+  status；区分 in-memory 和 on-disk 两套 filter。
+- body：默认关闭；开启后单 body 上限 4 MiB、总会话上限、截断标记。
+- 会话期间可临时把 capture override host 加入解密范围；会话结束恢复。
+  前提是 CA 已安装并被信任，否则只能记录连接级。
+- 开启/结束是否断开连接：一期**不主动断开**，只捕获新请求；UI 提供
+  “重启连接以完整捕获”按钮。Surge 会主动关闭连接，这是产品差异，需在 UI 说明。
+- 结束条件：手动、时间、条数、大小；到期通知。
+- 抓包有 CPU/IO 开销，按会话临时开启；不要把全量 body 记录做成常驻功能。
+
+**pcap**
+
+- TUN 层旁路抓原始 IP 包，pcapng；不需要 MITM。
+- 可按 5-tuple/host/port 过滤；snaplen、文件大小上限；UI 开始/停止。
+- 能看 QUIC/UDP/TLS 握手；不能看 HTTPS 明文。
+- pcap 看到的是 utun 内地址（可能是假 IP），域名要结合连接记录/DNS 记录还原。
+- 与 HTTP 抓包分开命名，避免用户以为 pcap 里能看到 URL/body。
+
+### 7.4 HTTP 重写
+
+**能力**
+
+| 类型 | 说明 | 阶段 |
+|---|---|---|
+| URL 重写 | 改写请求 URL（host/path/query），可重定向 | P4 |
+| Header 重写 | 增删改请求/响应头 | P4 |
+| Map Local | 命中规则直接返回本地文件/响应 | P4 |
+| Body 重写 | 文本替换/正则替换，需解压/重压 | P5 |
+| 脚本 | JS 请求/响应脚本 | P5 |
+
+**顺序**
+
+```text
+capture 请求 → filter/block → Map Local → URL rewrite → header rewrite
+→ body rewrite（请求）→ egress → upstream
+→ capture 响应 → header rewrite（响应）→ body rewrite（响应）→ 客户端
+```
+
+**约束**
+
+- 只对 HTTP 引擎接住的流量生效；HTTPS 需要 MITM。
+- 改写 body 要处理 gzip/br/deflate、chunked、Content-Length、Range；
+  超过上限直接跳过并记录“未改写”。
+- h2 改 header 要重编码 HPACK；改 body 要处理 DATA/流控；阻断用
+  `RST_STREAM`，不能关整条连接。
+- 响应体改写会撞 CSP/SRI/JS；必须有 per-site 开关和 bypass。
+- 改写失败要明确记录；默认不静默伪装成功。是否 fail-open 由产品配置决定，
+  但必须在 UI/日志可见。
+
+**过滤与去广告**
+
+- 域名/SNI 级：不需要 MITM，DNS/TUN 层就能做，覆盖所有应用（包括 pinning）。
+- URL 路径级：需要 MITM；用 `FilterList` + `URL-REGEX`，先按 host 预筛。
+- 响应体/元素级：需要 body 改写；会撞 CSP/SRI；只对目标站点开启。
+- 透明代理拿不到完整的 initiator 上下文，ABP 的 `$third-party` / `$document` /
+  cosmetic 规则做不到浏览器扩展级；不要这样承诺。
+
+### 7.5 `USER-AGENT` 规则
+
+语法（沿用 Surge 风格）：
+
+```text
+USER-AGENT,MyApp/*,DIRECT
+USER-AGENT,*Chrome*,PROXY
+USER-AGENT,*curl*,REJECT
+```
+
+语义：
+
+- 大小写敏感；`*` 任意多字符，`?` 单字符（与现有 `UserAgentRules` 一致）。
+- 在 HTTP 请求头里匹配；每个请求都可以判，不是每条连接只判一次。
+- HTTPS 需要 MITM；没有 MITM 的 HTTPS，只有走本地代理入口的 CONNECT UA 可用，
+  且只对首个请求/整条连接生效。明文 HTTP 不受此限。
+- 空/缺失 UA 不命中。
+- 明文 HTTP 不需要 MITM；h2 的 `user-agent` 在 HPACK 头里，MITM 后可见。
+- 动作：DIRECT / 代理名 / 策略组名 / REJECT；不能指向 L3 引擎。
+
+限制：
+
+- 系统代理入口的 CONNECT UA 可能缺失，也可能与源站 UA 不同；不能把它当作
+  真实请求 UA。
+- iOS 15+ 系统代理的 CONNECT 不再提供 UA（Surge 文档已说明）；macOS 也要
+  按客户端实际行为处理。([User Agent Rules](https://kb.nssurge.com/surge-knowledge-base/technotes/user-agent))
+
+### 7.6 `URL-REGEX` 规则
+
+语法：
+
+```text
+URL-REGEX,^https://api\.example\.com/v1/,REJECT
+URL-REGEX,^https://example\.com/(ad|track),DIRECT
+```
+
+语义：
+
+- 匹配完整 URL：`scheme://host[:port]/path?query`；不含 fragment。
+- 正则用 `NSRegularExpression`，编译一次；默认大小写敏感，需要时用 `(?i)`。
+- 只在 HTTP 引擎接住的请求上生效；HTTPS 需要 MITM；CONNECT/未解密流量没有 URL。
+- 动作：DIRECT / 代理 / REJECT；不改写（改写走 rewrite 规则）。
+- 规则顺序：HTTP 规则列表内首条命中；与 UA 规则同一层，按配置顺序。
+- 解析：`URL-REGEX,<regex>,<policy>` 用**第一个逗号**和**最后一个逗号**切分，
+  允许 regex 里出现逗号；不要用简单 `split(",")`。
+- 性能：先按 host 预筛，再跑 regex；限制单请求 regex 数量；避免灾难性回溯。
+  `NSRegularExpression` 没有超时接口，加载时只能对明显危险的模式（如嵌套量词）
+  至少给出警告；运行时靠 host 预筛、规则数量和慢匹配日志控制风险。
+
+**HTTP 规则优先级**
+
+```text
+连接建立：外层规则（DOMAIN/IP/PORT/PROTOCOL/RULE-SET/FINAL）
+  → 默认出口；MITMCoordinator 按 host list / bypass 决定是否解密
+请求到达：HTTP 规则（USER-AGENT / URL-REGEX / METHOD / HEADER）
+  → 首条命中覆盖出口 / 阻断
+  → 未命中用连接默认
+响应到达：STATUS 只用于抓包/改写/记录，不回头改请求出口
+```
+
+跨层顺序是**覆盖**，不是混排：HTTP 规则不能把已经透传的连接变成 MITM，
+也不能覆盖 L3 引擎。要让 URL 规则生效，必须把 host 放进 MITM list。
+
+### 7.7 上游与出站
+
+- `EgressResolver`：事务 + 连接默认 → 最终出口。
+- DIRECT：用假 IP 反查的真实 IP 拨号；TLS SNI 用原始 host。
+- 流式代理：`DialerRegistry` 返回 `ProxyStream`；TLS 跑在其上。
+- L3 引擎：不支持；连接级 bypass，或 HTTP 规则报错。
+- 连接池：按 `(policy, host, port, ALPN)` 复用；h1 串行，h2 多 stream。
+- 重试：只对幂等请求和连接建立失败做有限重试；POST 不自动重试。
+- 超时：连接、TLS、响应头、body idle 分别配置；默认保守。
+
+**错误语义**
+
+| 场景 | 行为 |
+|---|---|
+| 客户端 TLS 握手失败 | 关闭连接并记录原因；不重试 |
+| 上游 TLS 校验/握手失败 | h1 返回 502；h2 `RST_STREAM` 或 GOAWAY；记录 |
+| HTTP 解析失败 | 400 或关闭；不猜测 |
+| 上游超时 | 504 或关闭；按请求类型决定是否重试 |
+| rewrite 失败 | 记录并标记；按配置 fail-open/fail-closed，UI 可见 |
+| capture 写失败/队列满 | 丢记录并计数；不阻塞数据面 |
+
+### 7.8 WebSocket / SSE / gRPC
+
+- WebSocket：h1 `Upgrade: websocket` 101 后转为隧道；抓包记录握手，后续帧
+  可选；不再改写。
+- SSE：响应体是流；按流式转发，抓包有上限；不要整段缓冲。
+- gRPC：h2 + trailers；默认透传；body 改写不支持；抓包记录 headers/trailers。
+- CONNECT：MITM 内部一般不再出现；若出现，按隧道处理。
+
+### 7.9 边界
+
+| 场景 | 处理 |
+|---|---|
+| certificate pinning | 握手失败；per-host bypass；记录疑似 pinning |
+| ECH | 无法选证书；bypass；后续 DNS 剥离 ECHConfig |
+| mTLS | 无法代理客户端证书；bypass |
+| QUIC/HTTP3 | 对 MITM host 阻断，逼回 TCP；不做 h3 MITM |
+| L3 隧道（WG/TS/ZeroTier/OpenVPN/MASQUE） | 无流接口；连接级 bypass |
+| SOCKS5 入口 | 没有 HTTP 语义；不做 UA/URL 规则 |
+| h2-only 客户端（首期） | 透传，不 MITM |
+| 非标准端口 HTTP | 需 `force-http-engine-hosts`；否则按 raw TCP |
+| 裸 IP + 无 SNI | 用 IP SAN 或 bypass；不猜域名 |
+| 按进程归因 | packet tunnel 没有 PID；需要 `NEFilterDataProvider` 或别的机制，首期不做 |
+
+---
+
+## 8. 配置格式
+
+Profile 仍是 Clash 兼容 YAML；新增顶层块：
+
+```yaml
+mitm:
+  enabled: true
+  hostname:
+    - "-*.apple.com"
+    - "-*.icloud.com"
+    - "*.example.com"
+  h2: true
+  auto-quic-block: true
+
+rules:
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - USER-AGENT,MyApp/*,DIRECT
+  - URL-REGEX,^https://api\.example\.com/v1/,REJECT
+  - MATCH,DIRECT
+
+rewrite:
+  - id: api-host
+    type: url
+    match: "^https://old\\.example\\.com/(.*)$"
+    replace: "https://new.example.com/$1"
+    hosts: ["old.example.com"]
+    enabled: true
+
+capture:
+  enabled: false
+  filter:
+    httpOnly: true
+    hideApple: true
+    hideUDP: false
+    keywords: ["example.com"]
+  limits:
+    seconds: 180
+    requests: 100
+    bytes: 52428800
+  bodies: false
+```
+
+要点：
+
+- 没有 `mitm` 块或 `enabled: false` = 关闭；老配置行为不变。
+- `rules` 里继续写 Surge 风格行；加载时把 `USER-AGENT` / `URL-REGEX` 提取到
+  `HTTPRuleEngine`；连接引擎忽略它们。**不要依赖跨层顺序**。
+- `mitm.hostname` 是 Host List：顺序匹配、`-` 排除、bare host 默认 443。
+- `capture.filter` 只决定记录，不决定解密。
+- 非法 regex / 非法 host list：加载时明确报错或警告；不能静默。
+- CA 不放进 YAML；CA 由 App 管理，YAML 只有 `enabled` 和 host list。
+
+---
+
+## 9. UI
+
+- **设置 → MITM**：总开关、host list 编辑器、CA 状态/安装/轮换、
+  auto QUIC block、per-site bypass。
+- **请求**：请求/连接双列表；搜索；进行中/已完成；详情；导出。
+- **抓包**：开始/结束、会话列表、filter、限额、body 开关、HAR 导出、删除。
+- **重写**：规则列表、测试 URL、per-site 开关。
+- **状态提示**：
+  - CA 未信任 / MITM 未生效；
+  - 某 host 未解密（仅连接级）；
+  - 疑似 pinning；
+  - QUIC 已阻断；
+  - 命中 L3 引擎、无法 MITM；
+  - body 因超限未抓/未改写。
+
+UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是只显示空白。
+
+---
+
+## 10. 安全与隐私
+
+- **CA 私钥**：Keychain，访问控制；不导出、不日志、不进网络；Secure Enclave 后续。
+- **上游校验**：系统根 + hostname；失败明确报错；不提供跳过开关。
+- **敏感头**：Authorization、Cookie、Set-Cookie、Proxy-Authorization 默认打码。
+- **Body**：默认不存；开启后按规则脱敏；文件 0600；保留期可配。
+- **抓包数据**：只在本机；不做遥测/上传；删除要彻底。
+- **规则**：加载时校验；重写失败可见；不允许静默绕过安全策略。
+- **解析器**：h1/h2/ClientHello/HPACK 都要有大小上限和 fuzz 测试。
+- **威胁模型**：本机恶意进程、CA 私钥泄露、恶意配置、解析器漏洞。
+
+---
+
+## 11. 性能与资源
+
+- 现状：macOS NE 实测 47–51 MB；MITM 会显著增加，必须设预算。
+- 连接上限、并发 stream 上限、header 上限、body 上限、capture 队列上限。
+- 流式转发；只在改写/抓包时缓冲；backpressure 双向。
+- 证书缓存；leaf key 复用；TLS session ticket；上游连接池。
+- 首期 ALPN 降级 h1.1，避免 h2 服务端复杂度；h2 后续。
+- capture 旁路：队列满丢记录并计数，不能阻塞请求。
+- 基准：吞吐、p99 延迟、CPU、内存、并发连接、握手 QPS；与透传对比。
+
+---
+
+## 12. 分阶段实施
+
+| 阶段 | 内容 | 验收 |
+|---|---|---|
+| **P0 基础设施** | `IngressStream`、ClientHello 解析、TLS 连接/会话拆分、连接/事务双模型、配置骨架 | 非 MITM 透传字节不变；两个入口不回归 |
+| **P1 h1 MITM** | CA/leaf、TLS 服务端/客户端、h1 codec、host list、ALPN h1.1、命中 host 的 QUIC 阻断、上游 h1.1、请求级最近列表（头/状态/耗时）、UA/URL-REGEX | curl/Safari HTTPS 能看到 URL/状态；URL 阻断生效；pinning host bypass 正常 |
+| **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
+| **P3 抓包** | 会话、过滤器、body、HAR、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
+| **P4 重写/过滤** | URL/header 重写、Map Local、过滤列表、per-site 开关 | 改写测试集通过；CSP/SRI 站点可 bypass |
+| **P5 进阶** | body 重写、脚本、h3/QUIC MITM、per-app 归因 | 按需求单独立项 |
+
+P0 先做三个 spike，任何一个不通就先停下：
+
+1. BoringSSL 服务端 + per-SNI leaf 证书跑在 socketpair 上，Safari/curl 能完成握手；
+2. CA 安装、信任检查、撤销在 macOS 上可重复执行；
+3. h1 codec 在 keep-alive、chunked、gzip 上稳定，且透传路径字节不变。
+
+首期不建议同时做 h2 和抓包会话：先把“h1 + 请求列表 + UA/URL 规则”跑通，
+再上 h2；抓包和重写都依赖 h1/h2 事务层稳定。
+
+---
+
+## 13. 测试计划
+
+**单元**
+
+- ClientHello：分片、多 record、SNI/ALPN/ECH、无 SNI、IP。
+- 证书：CA/leaf 签发、SAN、链、过期、轮换。
+- h1：keep-alive、chunked、gzip/br、100-continue、trailers、HEAD、Upgrade。
+- h2：SETTINGS、HPACK 动态表、CONTINUATION、流控、RST_STREAM、GOAWAY、trailers。
+- 规则：UA 通配符、URL-REGEX（含逗号）、优先级、per-site bypass。
+- capture：filter、限额、截断、脱敏、HAR。
+
+**集成**
+
+- 本地 TLS 源站 + 自签/CA 证书；客户端信任测试 CA。
+- `curl --http1.1` / `--http2`、Safari、Chrome、Python requests。
+- pinning 测试 App；mTLS 测试；ECH 测试；QUIC 回落测试。
+- 两个入口：TUN 与 11096 结果一致。
+- 非 MITM 透传回归：字节级比对。
+
+**性能**
+
+- 吞吐、p99、CPU、内存、并发连接、握手 QPS。
+- 抓包开启 vs 关闭；body 开启 vs 关闭。
+
+**安全**
+
+- 上游证书校验不可跳过；CA 私钥不落日志。
+- 解析器 fuzz；超长 header/body；慢速攻击；正则回溯。
+
+---
+
+## 14. 不做什么
+
+- 不做“全局默认解密”。MITM 按 host list 开启。
+- 不做“抓包开关 = 请求级开关”。两者分离。
+- 不做 `skip-server-cert-verify` 默认路径。
+- 不破解 certificate pinning。
+- 不做浏览器扩展级的 cosmetic 去广告；透明代理拿不到完整 initiator 上下文。
+- 不把 L3 隧道改造成流式出口。
+- 不在首期做 h3 MITM、JS 脚本、per-app 归因、iOS。
+- 不复制 Anywhere 的 GPL 代码。
+
+---
+
+## 15. 开放问题
+
+1. CA 私钥是否必须 Secure Enclave？如果必须，BoringSSL 签名要改成 Security 回调。
+2. 首期是否接受 ALPN 降级到 h1.1 的性能/兼容性代价？
+3. capture 开启时是否主动断开现有连接（Surge 行为）？一期建议不主动断。
+4. HTTP 规则的跨层顺序是否要完全兼容 Surge，还是采用本文的“覆盖层”语义？
+5. 请求级出口切换与策略组选择如何避免每次请求都重选节点？
+6. 是否提供 pcap？如果提供，放在 MITM 之外单独做。
+7. 是否支持导入 Surge 的 `[MITM]` hostname / `[Rule]` 语法？
+8. 是否支持 per-app 归因（需要 `NEFilterDataProvider` 或别的机制）？
+9. ECH 是否通过 DNS 剥离 ECHConfig 来解决，还是直接 bypass？
+10. body 重写失败时 fail-open 还是 fail-closed？需要产品决策，但必须可见。
+
+---
+
+## 16. 参考
+
+- [架构：数据面与主 App 的职责边界](ARCHITECTURE.md)
+- [Anywhere 参考：MITM 体量与坑位](ANYWHERE-REFERENCE.md)
+- [Surge HTTP Processing](https://manual.nssurge.com/http/overview.html)
+- [Surge HTTPS Decryption (MITM)](https://manual.nssurge.com/http/mitm.html)
+- [Surge HTTP Capture](https://manual.nssurge.com/tools/http-capture.html)
+- [Surge HTTP Rules](https://manual.nssurge.com/rules/http.html)
+- [Surge Host List](https://manual.nssurge.com/profile/host-list.html)
+- RFC 9110 / 9112 / 9113 / 7541 / 8446 / 5246 / 5280 / 9001
+- [HAR 1.2](http://www.softwareishard.com/blog/har-12-spec/)
+- [Adblock Plus filters](https://adblockplus.org/filters)

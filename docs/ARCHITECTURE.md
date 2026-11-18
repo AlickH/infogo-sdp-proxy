@@ -424,4 +424,5 @@ TUN 的条件下单独验证分流结果。
 依赖小、协议清晰的模块优先按源码用 Swift 实现；依赖大或语义复杂的模块明确记录为未实现，不硬复刻。详细原则见 `docs/MIHOMO-REFERENCE.md`。
 
 隧道形态、TCP 栈、UDP 平面与 MITM 的工程取舍，另见 `docs/ANYWHERE-REFERENCE.md`
-（同样是 GPLv3，只可读架构思想）。
+（同样是 GPLv3：可读实现思路，但不能复制代码或表达）。MITM/HTTP 处理的具体设计见
+[MITM.md](MITM.md)（设计稿，尚未实现）。

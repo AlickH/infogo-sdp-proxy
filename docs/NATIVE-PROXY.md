@@ -1030,7 +1030,7 @@ CONNECT-UDP 能力一起由自检覆盖。
 | Trojan | `p4gefau1t/trojan-go` | **GPLv3** | ❌ 不可用，自写（协议简单） |
 | AnyTLS | `anytls/anytls-go` | **无 LICENSE** | ❌ 不可用；只读了**线上格式**，实现是自写的 |
 | mieru | `enfein/mieru` | **GPLv3** | ✅ 已原生（4.28.2） |
-| 全部协议 | `NodePassProject/Anywhere` | **GPLv3** | ⚠️ 只可读架构思想，**不可抄代码**（会传染）；已读结论见 `docs/ANYWHERE-REFERENCE.md` |
+| 全部协议 | `NodePassProject/Anywhere` | **GPLv3** | ⚠️ 可读实现思路，**不可抄代码/表达**（闭源分发有衍生作品风险）；已读结论见 `docs/ANYWHERE-REFERENCE.md` |
 | 测试对端 | `SagerNet/sing-box` | **GPLv3** | 只在测试服务器上跑，**不链接进产物** |
 
 ---
