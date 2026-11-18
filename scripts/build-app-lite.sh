@@ -1,7 +1,7 @@
 #!/bin/bash
-# 构建 GPL-free（nomihomo）的 Release App + NE。
+# 构建 GPL-free（nomihomo）的 Release App + NE；这是唯一发布构建。
 # 做法：先构建 lite framework，临时替换 Vendor/Tsbridge.xcframework，
-# 构建 App，结束后恢复 full（trap 保证异常也恢复）。
+# 构建 App，结束后恢复原 framework（trap 保证异常也恢复）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
