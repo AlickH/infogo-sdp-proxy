@@ -121,6 +121,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         if let stream = registerStreamProxies(profile: profile, cfg: cfg) {
             built.append(stream)
         }
+        // 链式配置（dialer-proxy / underlying-proxy）写错必须让启动失败并给出
+        // 原因：静默跳过那个节点等于「用户以为走了前置，实际直连」。
+        if let chainError = Self.chainConfigError(profile: profile) {
+            Diag.log("proxy", chainError)
+            DialerRegistry.shared.removeAll()
+            completionHandler(MergedProviderError.invalidChain(chainError))
+            return
+        }
         let engineList = built
         guard !engineList.isEmpty else {
             completionHandler(MergedProviderError.noNodes)
@@ -1260,6 +1268,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         let streamNodes = profile.proxies.filter { Self.isStreamProxy($0) }
         guard !streamNodes.isEmpty else {
             streamEngine = nil
+            DialerRegistry.shared.setPolicyResolver(nil)
             return nil
         }
 
@@ -1268,20 +1277,23 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 组被解析成了这个引擎本身，组逻辑全被绕过。
         let engine = streamEngine ?? StreamProxyEngine(name: "__stream__")
         streamEngine = engine
-        // 组级 underlying-proxy：组内所有流式成员都通过同一个前置代理。
-        // 节点自己的 underlying-proxy 优先。
-        var groupUnderlying: [String: String] = [:]
-        for g in profile.proxyGroups where !g.underlyingProxy.isEmpty {
-            for member in g.proxies where groupUnderlying[member] == nil {
-                groupUnderlying[member] = g.underlyingProxy
-            }
-        }
+        // 组级前置代理：组内所有流式成员都通过同一个前置代理。
+        // 节点自己的配置优先；dialer-proxy（mihomo）与 underlying-proxy（Surge）
+        // 在节点上同时出现时由 DialerRegistry 按 mihomo 语义取 dialer-proxy。
+        let groupChains = Self.groupChainFields(profile: profile)
+        let groupDialer = groupChains.dialer
+        let groupUnderlying = groupChains.underlying
         var upstreams: [StreamProxyEngine.Upstream] = []
         var routes: [String] = []
         var excludeRoutes: [String] = []
         for proxy in streamNodes {
             var fields = proxy.fields
-            if fields["underlying-proxy"]?.isEmpty != false,
+            let hasOwnChain = fields["dialer-proxy"]?.isEmpty == false
+                || fields["underlying-proxy"]?.isEmpty == false
+            if !hasOwnChain, let groupDialer = groupDialer[proxy.name] {
+                fields["dialer-proxy"] = groupDialer
+            }
+            if !hasOwnChain, fields["dialer-proxy"]?.isEmpty != false,
                let groupUnderlying = groupUnderlying[proxy.name] {
                 fields["underlying-proxy"] = groupUnderlying
             }
@@ -1299,12 +1311,18 @@ final class MergedProvider: NEPacketTunnelProvider {
         let changed = engine.syncUpstreams(upstreams)
         engine.setNodeRoutes(routes: Self.unique(routes),
                              excludeRoutes: Self.unique(excludeRoutes))
+        // dialer-proxy 的值可以是策略组名：注册时只记名字，连接时才展开成
+        // 组当前选中的节点（组选择随延迟/用户手动切换变化）。解析器与规则
+        // 共用同一套选组逻辑，保证「规则选了哪个节点」和「链的前置是哪个节点」
+        // 不会各选各的。
+        Self.installChainResolver(profile: profile, cfg: cfg, engine: engine)
         let registered = engine.registeredPolicies.count
         Diag.log("merged", "流式代理引擎注册 \(registered)/\(streamNodes.count) 个上游"
                  + (changed > 0 ? "（重建 \(changed)）" : "（无变化）")
                  + (routes.isEmpty ? "" : "，网段 \(Self.unique(routes).count) 条"))
         guard registered > 0 else {
             streamEngine = nil
+            DialerRegistry.shared.setPolicyResolver(nil)
             return nil
         }
         // 策略组自己的 test-url 优先于节点 test-host：把成员目标写进
@@ -1317,6 +1335,102 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
         }
         return engine
+    }
+
+    /// 把 makeResolver 的闭包包成 Sendable，供 DialerRegistry 的解析器使用。
+    ///
+    /// makeResolver 返回的闭包内部有 load-balance 游标（已在 NSLock 下）和
+    /// 组状态，本身不是 Sendable；拨号路径确实会从多个队列调用它，这里显式
+    /// 声明可跨线程（实际状态要么不可变、要么已有锁保护）。
+    private final class ChainPolicyResolverBox: @unchecked Sendable {
+        private let resolve: (String) -> Outbound?
+        private let groupNames: Set<String>
+
+        init(resolve: @escaping (String) -> Outbound?, groupNames: Set<String>) {
+            self.resolve = resolve
+            self.groupNames = groupNames
+        }
+
+        func policy(for name: String) -> ChainPolicy {
+            if let outbound = resolve(name) {
+                switch outbound {
+                case .stream(_, let policy):
+                    return .node(policy)
+                case .direct, .reject, .tunnel:
+                    return .notProxy
+                }
+            }
+            return groupNames.contains(name.lowercased()) ? .groupUnavailable : .unknown
+        }
+    }
+
+    /// 启动期链式配置校验：返回第一个明确原因，nil 表示没问题。
+    ///
+    /// 两类问题：
+    /// 1) 流式代理注册阶段被拒（协议没有 connectOver、组不存在等）；
+    /// 2) L3 隧道节点（wg/ts/zt/et/openvpn/masque-L3）配了前置代理——它们
+    ///    没有「按 host:port 建连」的语义，配了只能被忽略，必须明确报错。
+    private static func chainConfigError(profile: Profile) -> String? {
+        let rejected = DialerRegistry.shared.chainRejectionsSnapshot()
+        if !rejected.isEmpty {
+            return rejected.sorted { $0.key < $1.key }
+                .map { "「\($0.key)」\($0.value)" }
+                .joined(separator: "；")
+        }
+        for proxy in profile.proxies where !Self.isStreamProxy(proxy) {
+            for key in ["dialer-proxy", "underlying-proxy"] {
+                let value = (proxy.fields[key] ?? "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty {
+                    return "节点「\(proxy.name)」(\(proxy.type)) 配置了 \(key)=\(value)，"
+                        + "但该类型不是流式代理，不支持链式拨号"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 组级前置代理 → 成员的继承表（纯函数，自检可直接验证）。
+    ///
+    /// 语义：组上写的 dialer-proxy / underlying-proxy 对该组所有直接成员生效；
+    /// 同一成员出现在多个组时取第一个声明它的组（与规则首条命中一致）。
+    /// 成员自己配了前置代理时以成员为准，由调用方判断。
+    static func groupChainFields(profile: Profile)
+        -> (dialer: [String: String], underlying: [String: String]) {
+        var dialer: [String: String] = [:]
+        var underlying: [String: String] = [:]
+        for g in profile.proxyGroups {
+            for member in g.proxies {
+                if !g.dialerProxy.isEmpty, dialer[member] == nil {
+                    dialer[member] = g.dialerProxy
+                }
+                if !g.underlyingProxy.isEmpty, underlying[member] == nil {
+                    underlying[member] = g.underlyingProxy
+                }
+            }
+        }
+        return (dialer, underlying)
+    }
+
+    /// 注入「策略名/组名 → 具体节点名」的解析器，供 DialerRegistry 在连接时
+    /// 展开 dialer-proxy 的组名。
+    ///
+    /// 解析结果限定为流式代理：DIRECT/REJECT 和 L3 隧道引擎（wg/ts/zt/...）
+    /// 不能作为 TCP 前置，明确告诉调用方「不是可拨号的代理」而不是返回 nil
+    /// 让上层猜。
+    private static func installChainResolver(profile: Profile, cfg: [String: Any],
+                                             engine: StreamProxyEngine) {
+        let rawSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        var selections: [String: String] = [:]
+        for (key, value) in rawSelections { selections[key.lowercased()] = value }
+        let resolve = Self.makeResolver(profile: profile, engines: [],
+                                        selections: selections, stream: engine)
+        let box = ChainPolicyResolverBox(
+            resolve: resolve,
+            groupNames: Set(profile.proxyGroups.map { $0.name.lowercased() }))
+        DialerRegistry.shared.setPolicyResolver { name in
+            box.policy(for: name)
+        }
     }
 
     /// 流式节点声明的网段与排除网段。
@@ -1719,6 +1833,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         LocalProxyServer.shared.stop()
         // 一个入口统一取消四个刷新器的 timer。
         refresherScheduler.stop()
+        // 解析器持有 profile 与引擎；隧道停止后不应再被拨号路径使用。
+        DialerRegistry.shared.setPolicyResolver(nil)
         engines = []
         completionHandler()
     }
@@ -1819,6 +1935,14 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     enum MergedProviderError: LocalizedError {
         case noNodes
-        var errorDescription: String? { "配置档案里没有可用的节点" }
+        case invalidChain(String)
+        var errorDescription: String? {
+            switch self {
+            case .noNodes:
+                return "配置档案里没有可用的节点"
+            case .invalidChain(let reason):
+                return "链式代理配置无效：\(reason)"
+            }
+        }
     }
 }

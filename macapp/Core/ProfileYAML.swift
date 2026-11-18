@@ -436,12 +436,14 @@ enum ProfileYAML {
             let interval = (item["interval"] as? Int) ?? 300
             let timeout = (item["timeout"] as? Int) ?? 5
             let underlying = (item["underlying-proxy"] as? String) ?? ""
+            let dialer = (item["dialer-proxy"] as? String) ?? ""
             profile.proxyGroups.append(.init(name: name, type: type,
                                              proxies: list, use: use,
                                              filter: filter, excludeFilter: exclude,
                                              testURL: testURL,
                                              interval: interval, timeout: timeout,
-                                             underlyingProxy: underlying))
+                                             underlyingProxy: underlying,
+                                             dialerProxy: dialer))
         default:
             break
         }
@@ -729,6 +731,9 @@ enum ProfileYAML {
             }
             if !g.underlyingProxy.isEmpty {
                 out.append("    underlying-proxy: \(quoted(g.underlyingProxy))")
+            }
+            if !g.dialerProxy.isEmpty {
+                out.append("    dialer-proxy: \(quoted(g.dialerProxy))")
             }
             out.append("    interval: \(g.interval)")
             out.append("    timeout: \(g.timeout)")

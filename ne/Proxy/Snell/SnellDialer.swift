@@ -531,6 +531,17 @@ final class SnellConnection: @unchecked Sendable {
 
 #endif
 
+    /// 在已有代理流上建 Snell 会话（dialer-proxy / underlying-proxy 链式拨号）。
+    /// 与直连路径的区别只是底层字节流：AEAD/帧/obfs 逻辑完全复用。
+    static func connectOver(stream: ProxyStream, config: SnellConfig,
+                            host: String, port: UInt16) throws -> SnellConnection {
+        let connection = SnellConnection(config: config,
+                                         conn: SnellProxyTransport(stream))
+        try connection.sendRequest(host: host, port: port)
+        connection.startReadLoop()
+        return connection
+    }
+
     /// 建立一条 UDP-over-TCP（CommandUDP）会话。服务端先回 ResponseReady（1 字节 0）。
     static func connectUDP(config: SnellConfig, timeout: TimeInterval,
                            onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
@@ -1356,6 +1367,47 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard let config, config.version >= 3, shadowTLS == nil else { return nil }
         return SnellUDPTransport.make(config: config, timeout: 10)
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? {
+        guard let config else { return nil }
+        return (config.server, config.port)
+    }
+
+    /// ShadowTLS 是自己开连接的外层传输，没法叠在已有流上；其余形态
+    /// （包括 simple-obfs，它就是字节流上的首包伪装）都可以链式。
+    var supportsChaining: Bool { config != nil && shadowTLS == nil }
+
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let config else {
+            base.cancel()
+            completion(.failure(SnellError.config(configError ?? "snell 配置无效")))
+            return
+        }
+        guard shadowTLS == nil else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "snell 的 ShadowTLS 传输不支持链式拨号")))
+            return
+        }
+        let targetHost = host
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let connection = try SnellConnection.connectOver(
+                    stream: base, config: config,
+                    host: targetHost, port: targetPort)
+                let stream = SnellProxyStream(connection: connection, queue: queue)
+                queue.async { completion(.success(stream)) }
+            } catch {
+                base.cancel()
+                queue.async {
+                    completion(.failure(DialerError.transport(
+                        "snell 链式拨号: \(error.localizedDescription)")))
+                }
+            }
+        }
     }
 
     func connect(host: String, port: UInt16,

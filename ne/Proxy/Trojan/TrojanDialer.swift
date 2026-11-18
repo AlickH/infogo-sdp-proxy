@@ -67,17 +67,11 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if unsupportedModifier(config: config, maps: maps) != nil { return false }
-        // gRPC 的 gun 连接池参数（max-connections/min-streams/max-streams）
-        // 尚未实现：TransportLayer 建连时会拒绝，这里在注册阶段也明确拒绝，
-        // 与 VLESS/VMess 保持一致。这里不引用 GRPCTransport 的类型，
-        // 免得拉宽自检脚本的最小编译依赖。
+        // gRPC gun 连接池：参数非法明确拒绝；合法配置走 TransportLayer 的池化
+        // 路径（连接复用 + max-connections/min-streams/max-streams 限流）。
         if network == "grpc" {
-            let grpc = maps["grpc-opts"] ?? [:]
-            let poolKeys = ["max-connections", "min-streams", "max-streams"]
-            for key in poolKeys {
-                let flat = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
-                let nested = (grpc[key] ?? "").trimmingCharacters(in: .whitespaces)
-                if !flat.isEmpty || !nested.isEmpty { return false }
+            if GRPCOptions.make(config: config, maps: maps).rejection != nil {
+                return false
             }
         }
         let reality = realityConfig(config: config, maps: maps)
@@ -170,6 +164,16 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// connectOver 只覆盖 network=tcp 的普通 TLS trojan；ws/grpc/h2/quic、
+    /// REALITY 与通用 TLS 修饰器都另开连接，明确不支持链式。
+    var supportsChaining: Bool {
+        guard network == "tcp" || network.isEmpty else { return false }
+        guard reality == nil, !tls.needsBoringTLS, tls.configError == nil else {
+            return false
+        }
+        return true
+    }
 
     /// 在已有底层流上做 Trojan：先 TLS，再发密码头和 CONNECT 目标。
     /// ws/grpc/h2 需要额外的传输层，暂不支持链式。
@@ -354,6 +358,34 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         var tlsValue = tls
         if network == "grpc" || network == "h2" { tlsValue.alpn = ["h2"] }
         let tlsOptions = tlsValue
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            // gun 连接池：底层 TLS/H2 连接由池复用，这里只提供建连工厂。
+            let base = GRPCBaseFactory(
+                key: TransportLayer.grpcBaseKey(server: server, port: port,
+                                                tls: tlsOptions),
+                open: { [server, port, tlsOptions] baseQueue, done in
+                    ProxyTransport.connectStream(server: server, port: port,
+                                                 tls: tlsOptions, queue: baseQueue,
+                                                 completion: done)
+                })
+            TransportLayer.openPooledGRPC(
+                config: config, maps: maps, server: server,
+                sni: tlsOptions.serverName, scheme: "https",
+                base: base, queue: queue
+            ) { wrapped in
+                switch wrapped {
+                case .failure(let e):
+                    completion(.failure(e))
+                case .success(let inner):
+                    inner.send(header) { err in
+                        if let err { completion(.failure(err)); return }
+                        completion(.success(inner))
+                    }
+                }
+            }
+            return
+        }
         ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
                                      queue: queue) { result in
             switch result {

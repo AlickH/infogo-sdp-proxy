@@ -104,6 +104,12 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
+    /// 只有明文 http 代理能在已有流上直接 CONNECT；https 变体还需要先对
+    /// 流做一次 TLS 才能发 CONNECT，当前 connectOver 没做，必须明确拒绝。
+    var supportsChaining: Bool {
+        !(config["type"] == "https" || config.bool("tls"))
+    }
+
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {

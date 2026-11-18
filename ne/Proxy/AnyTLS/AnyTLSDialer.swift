@@ -47,6 +47,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     private let port: UInt16
     private let password: String
     private let config: [String: String]
+    /// TLS 参数（也在链式 connectOver 里复用）。
+    private let tls: ProxyTLS
+    private let passwordDigest: Data
     /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
     private let client: AnyTLSClient
 
@@ -60,8 +63,75 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.server = server
         self.port = port
         self.password = password
+        let tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        self.tls = tls
+        self.passwordDigest = Data(SHA256.hash(data: Data(password.utf8)))
         self.client = AnyTLSClient(server: server, port: port,
-                                   password: password, config: config, maps: maps)
+                                   passwordDigest: passwordDigest, tls: tls)
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// 链式拨号：TLS 之上的会话/流逻辑不变，只是底层连接由前置代理提供。
+    /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL，不能叠在已有流上，
+    /// 这类节点明确不支持链式。
+    var supportsChaining: Bool { !tls.needsBoringTLS && tls.configError == nil }
+
+    /// 在已有代理流上做 AnyTLS：TLS-over-stream + 一次认证 + 打开目标流。
+    ///
+    /// 链式路径不复用会话池（一条前置连接对应一条 AnyTLS 会话），流结束时
+    /// 主动关闭会话，避免底层连接泄漏。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        // 会进 @Sendable 的 TLS 回调，必须显式 @Sendable。
+        let reject: @Sendable (String) -> Void = { message in
+            base.cancel()
+            completion(.failure(DialerError.badConfig("anytls 链式拨号：\(message)")))
+        }
+        guard supportsChaining else {
+            reject("TLS 修饰器无法在链式流上执行")
+            return
+        }
+        guard !password.isEmpty else {
+            reject("需要 password")
+            return
+        }
+        guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
+            reject("目标地址过长")
+            return
+        }
+        let tls = self.tls
+        TLSOverStream.connect(base: base, serverName: tls.serverName,
+                              skipVerify: tls.skipVerify, alpn: tls.alpn,
+                              queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                base.cancel()
+                completion(.failure(error))
+            case .success(let stream):
+                let session = AnyTLSMultiplexSession(
+                    conn: stream, passwordDigest: self.passwordDigest,
+                    queue: queue, onClosed: { _ in })
+                session.start { error in
+                    if let error {
+                        stream.cancel()
+                        completion(.failure(error))
+                        return
+                    }
+                    session.openStream(target: addr) { opened in
+                        switch opened {
+                        case .failure(let error):
+                            stream.cancel()
+                            completion(.failure(error))
+                        case .success(let mux):
+                            completion(.success(AnyTLSChainedStream(
+                                inner: mux, close: { session.closeIdle() })))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -116,12 +186,11 @@ final class AnyTLSClient: @unchecked Sendable {
     private var sessions: [AnyTLSMultiplexSession] = []
     private var sweepTimer: DispatchSourceTimer?
 
-    init(server: String, port: UInt16, password: String,
-         config: [String: String], maps: [String: [String: String]]) {
+    init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS) {
         self.server = server
         self.port = port
-        self.passwordDigest = Data(SHA256.hash(data: Data(password.utf8)))
-        self.tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        self.passwordDigest = passwordDigest
+        self.tls = tls
         // 空闲会话回收：否则每次并发高峰都会永久留下几条 TLS 连接
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "anytls-idle"))
         timer.schedule(deadline: .now() + 30, repeating: 30)
@@ -717,5 +786,53 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
             }
             self.readNext()
         }
+    }
+}
+
+/// 链式 AnyTLS 的流：会话只为这一条连接创建，流结束/取消时同步关闭会话，
+/// 否则底层 TLS（跑在前置代理上的那条流）会一直挂着。
+final class AnyTLSChainedStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let closeSession: () -> Void
+    private let lock = NSLock()
+    private var closed = false
+
+    var onFailure: ((Error) -> Void)? {
+        didSet { inner.onFailure = onFailure }
+    }
+
+    init(inner: ProxyStream, close: @escaping () -> Void) {
+        self.inner = inner
+        self.closeSession = close
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        inner.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        inner.receive(maximumLength: maximumLength) { [weak self] data, isDone, error in
+            if isDone || error != nil { self?.shutdown() }
+            completion(data, isDone, error)
+        }
+    }
+
+    func finishSend() {
+        inner.finishSend()
+    }
+
+    func cancel() {
+        inner.cancel()
+        shutdown()
+    }
+
+    private func shutdown() {
+        lock.lock()
+        let already = closed
+        closed = true
+        lock.unlock()
+        guard !already else { return }
+        closeSession()
     }
 }

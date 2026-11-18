@@ -117,10 +117,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                                                   sni: config["sni"] ?? "")
             if wsOptions.validationError != nil { return false }
         }
-        // grpc 的 gun 连接池参数没有实现，带这些字段的节点明确拒绝。
-        if network == "grpc",
-           GRPCOptions.make(config: config, maps: maps).rejection != nil {
-            return false
+        // gRPC gun 连接池：参数非法明确拒绝；REALITY 的自写 TLS 没有接入池
+        // （池的建连工厂走 ProxyTransport，REALITY 是另一条 TLS 路径）。
+        if network == "grpc" {
+            let grpc = GRPCOptions.make(config: config, maps: maps)
+            if grpc.rejection != nil { return false }
+            if grpc.poolingRequested,
+               realityConfig(config: config, maps: maps) != nil {
+                return false
+            }
         }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         let flow = (config["flow"] ?? "").lowercased()
@@ -380,10 +385,18 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(wsError)))
             return
         }
-        if network == "grpc",
-           let rejection = GRPCOptions.make(config: config, maps: maps).rejection {
-            completion(.failure(DialerError.badConfig(rejection)))
-            return
+        if network == "grpc" {
+            let grpc = GRPCOptions.make(config: config, maps: maps)
+            if let rejection = grpc.rejection {
+                completion(.failure(DialerError.badConfig(rejection)))
+                return
+            }
+            if grpc.poolingRequested, reality != nil {
+                completion(.failure(DialerError.badConfig(
+                    "vless REALITY + gRPC 连接池未实现（池的建连工厂走"
+                    + " ProxyTransport，REALITY 是自写 TLS 路径）")))
+                return
+            }
         }
         guard flow.isEmpty || flow == "xtls-rprx-vision" else {
             completion(.failure(DialerError.badConfig(
@@ -417,6 +430,112 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         openConnection(header: header, queue: queue, completion: completion)
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// 能否在已有代理流上完成 VLESS 握手（dialer-proxy / underlying-proxy）。
+    ///
+    /// REALITY 是自写的 TLS 1.3，只能在裸 socket 上握手；vision 需要接管
+    /// 内层 TLS 的字节；mux 走独立连接池——这三种都不支持叠加在别的流上。
+    /// 其余 tcp/ws/grpc/h2 都可以在已有流上重新封装，明确支持。
+    var supportsChaining: Bool {
+        guard !muxEnabled, flow.isEmpty else { return false }
+        guard reality == nil, tlsModifiersError == nil else { return false }
+        guard ["tcp", "ws", "grpc", "h2"].contains(network) else { return false }
+        // gun 连接池的底层连接由池创建/复用，没法接在「已有的前置流」上；
+        // 这种组合明确不支持链式，而不是等到连接时才报错。
+        if network == "grpc", TransportLayer.grpcPoolingEnabled(config: config,
+                                                                maps: maps) {
+            return false
+        }
+        return true
+    }
+
+    /// 在已有代理流上做 VLESS 握手。
+    ///
+    /// base 已经通过前置代理到达**本节点的服务器**；这里只做本节点自己的
+    /// TLS（可选）+ ws/grpc/h2 传输封装 + VLESS 请求头，然后返回 VLESSStream。
+    /// 不支持 REALITY / vision / mux / httpupgrade / xhttp：它们各自需要
+    /// 裸 socket 或独立连接，明确报错而不是降级成别的形态。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        // 这两个闭包会被带进 @Sendable 的传输层回调里，必须显式 @Sendable。
+        let reject: @Sendable (String) -> Void = { message in
+            base.cancel()
+            completion(.failure(DialerError.badConfig("vless 链式拨号：\(message)")))
+        }
+        guard supportsChaining else {
+            reject("network=\(network) / reality / mux / vision 形态不支持")
+            return
+        }
+        guard VLESSUUID.bytes(uuid) != nil else {
+            reject("需要合法 UUID")
+            return
+        }
+        guard let header = VLESSRequest.encode(uuid: VLESSUUID.bytes(uuid) ?? [],
+                                              command: 0x01, host: host,
+                                              port: targetPort,
+                                              addons: VLESSAddons.none) else {
+            reject("目标地址过长")
+            return
+        }
+        var tlsOptions: ProxyTLS?
+        if config.bool("tls") {
+            tlsOptions = ProxyTLS.from(config: config, server: server, maps: maps)
+            if network == "grpc" || network == "h2" {
+                tlsOptions?.alpn = ["h2"]
+            }
+            if network == "ws",
+               let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+                tlsOptions?.serverName = hostHeader
+            }
+        }
+        // TLS 之上的传输封装：与 connectLegacy 同一套，只是底层流来自前置代理。
+        let request = Data(header)
+        let config = self.config
+        let maps = self.maps
+        let server = self.server
+        let sni = tlsOptions?.serverName ?? ""
+        let scheme = tlsOptions == nil ? "http" : "https"
+        let wrapAndSend: @Sendable (ProxyStream) -> Void = { stream in
+            TransportLayer.wrap(conn: stream, config: config, maps: maps,
+                                server: server, sni: sni, scheme: scheme,
+                                queue: queue) { wrapped in
+                switch wrapped {
+                case .failure(let error):
+                    reject(error.localizedDescription)
+                case .success(let inner):
+                    inner.send(request) { error in
+                        if let error {
+                            inner.cancel()
+                            completion(.failure(error))
+                        } else {
+                            completion(.success(VLESSStream(inner: inner)))
+                        }
+                    }
+                }
+            }
+        }
+        guard let tlsOptions else {
+            wrapAndSend(base)
+            return
+        }
+        guard !tlsOptions.needsBoringTLS else {
+            reject("mTLS / ECH / pinning / name-cert-verify 无法在链式流上执行")
+            return
+        }
+        TLSOverStream.connect(base: base, serverName: tlsOptions.serverName,
+                              skipVerify: tlsOptions.skipVerify,
+                              alpn: tlsOptions.alpn, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                reject(error.localizedDescription)
+            case .success(let stream):
+                wrapAndSend(stream)
+            }
+        }
     }
 
     func udpTransport(host: String, port: UInt16,
@@ -853,6 +972,35 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if network == "xhttp" { tls?.alpn = ["h2"] }
         if network == "httpupgrade" { tls?.alpn = ["http/1.1"] }
         let tlsOptions = tls
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            // gun 连接池：底层连接由池按需创建/复用，这里只提供建连工厂。
+            let base = GRPCBaseFactory(
+                key: TransportLayer.grpcBaseKey(server: server, port: port,
+                                                tls: tlsOptions),
+                open: { [server, port, tlsOptions] baseQueue, done in
+                    ProxyTransport.connectStream(server: server, port: port,
+                                                 tls: tlsOptions, queue: baseQueue,
+                                                 completion: done)
+                })
+            TransportLayer.openPooledGRPC(
+                config: config, maps: maps, server: server,
+                sni: tlsOptions?.serverName ?? "",
+                scheme: tlsOptions == nil ? "http" : "https",
+                base: base, queue: queue
+            ) { wrapped in
+                switch wrapped {
+                case .failure(let e):
+                    completion(.failure(e))
+                case .success(let inner):
+                    inner.send(header) { err in
+                        if let err { completion(.failure(err)); return }
+                        completion(.success(VLESSStream(inner: inner)))
+                    }
+                }
+            }
+            return
+        }
         ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
                                      queue: queue) { result in
             switch result {

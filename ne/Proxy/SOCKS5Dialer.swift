@@ -50,6 +50,12 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
+    /// socks5-tls 变体需要在已有流上再做一层 TLS；connectOver 只做明文
+    /// SOCKS5 握手，因此该变体明确不支持链式，注册阶段拒绝。
+    var supportsChaining: Bool {
+        !(config.bool("tls") || config["type"] == "socks5-tls")
+    }
+
     /// SOCKS5 UDP ASSOCIATE：控制连接完成方法协商/认证后，向服务端申请
     /// 一个 UDP relay，并返回按 SOCKS5 UDP 头封包的 transport。
     ///

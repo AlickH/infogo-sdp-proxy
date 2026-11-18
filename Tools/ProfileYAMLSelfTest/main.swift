@@ -263,6 +263,33 @@ check("provider 后 IP-CIDR 仍是规则", parsed.rules.first?.contains("203.0.1
 check("IP-CIDR 没被当成代理", parsed.proxies.count == 1,
       "\(parsed.proxies.map(\.name))")
 
+// MARK: - 组级 dialer-proxy（本项目对 mihomo 组级配置的兼容扩展）
+
+// mihomo 上游禁止组级 dialer-proxy；本项目按「组级前置代理」扩展，语义同
+// 组级 underlying-proxy：成员自己配了则以成员为准。这里只验证解析/序列化
+// 往返不丢字段。
+let groupChain = """
+proxy-groups:
+  - name: Chain
+    type: select
+    proxies: [Exit]
+    url: http://example.com/generate_204
+    dialer-proxy: Front
+    underlying-proxy: FrontLegacy
+"""
+let parsedGroups = ProfileYAML.parse(groupChain).proxyGroups
+if let chain = parsedGroups.first {
+    check("组级 dialer-proxy 解析", chain.dialerProxy == "Front", chain.dialerProxy)
+    check("组级 dialer-proxy 不与 underlying-proxy 混淆",
+          chain.underlyingProxy == "FrontLegacy", chain.underlyingProxy)
+    let roundTripped = ProfileYAML.parse(ProfileYAML.serialize(Profile(
+        proxies: [], proxyGroups: [chain]))).proxyGroups.first
+    check("组级 dialer-proxy 序列化往返", roundTripped?.dialerProxy == "Front",
+          roundTripped?.dialerProxy ?? "nil")
+} else {
+    out("FAIL 解析不出策略组 Chain"); failures += 1
+}
+
 // MARK: - 结果
 
 if failures > 0 {

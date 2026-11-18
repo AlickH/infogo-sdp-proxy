@@ -750,6 +750,12 @@ struct Profile: Equatable {
         var timeout: Int = 5
         /// Surge 式组级 underlying-proxy：组内每个成员都通过这个前置代理。
         var underlyingProxy: String = ""
+        /// mihomo 式组级 dialer-proxy：组内每个成员都通过这个前置代理。
+        ///
+        /// 注意：mihomo 上游**禁止**在组上写 dialer-proxy（只打 error 不生效，
+        /// 见 `adapter/outboundgroup/parser.go`）；这里是本项目的兼容扩展，
+        /// 语义与 underlying-proxy 的组级继承一致：成员自己配了就以成员为准。
+        var dialerProxy: String = ""
         var id: String { name }
 
         /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，
