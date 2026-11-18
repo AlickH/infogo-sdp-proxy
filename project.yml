@@ -162,6 +162,7 @@ targets:
       # 在 NE 内续期与拉资源表，依赖 ApiClient / TLSHTTP / SessionNum）。
       - path: "ne/Merged/Rule/MMDB.swift"
       - path: "ne/Merged/Net/RequestLog.swift"
+      - path: "ne/Merged/Net/GeoIPRefresher.swift"
       - path: "ne/Proxy/Core/ProviderRefresher.swift"
       - path: "ne/Proxy/SDP/PolicyRefresher.swift"
       - path: "macapp/Core/ApiClient.swift"

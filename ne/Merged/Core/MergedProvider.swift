@@ -223,6 +223,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 订阅与规则集的定期刷新。首次拉取仍由主 App 做（NE 刚起时网络与
         // DNS 都没就绪，拉取会全部超时），这里负责之后的续期。
         ProviderRefresher.shared.start()
+        // GeoIP 数据库也归 NE 维护：它是数据面依赖（GEOIP 规则），且 NE 在
+        // 隧道之外，自身出站不会被自己的 utun 吞掉。主 App 只做首次手动触发。
+        GeoIPRefresher.shared.start()
         // DIRECT 出口就是这条共享引擎：它已经有 hev（用户态 TCP 栈），
         // 直连流量在这里终结后由 DirectEgress 绑物理网卡拨出去。
         // 没有流式代理时它是 nil——那种配置下 DIRECT 只能靠 excludedRoutes
@@ -1126,6 +1129,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             "networkGeneration": networkGeneration,
             "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
+            "geoIP": GeoIPRefresher.shared.metrics(),
         ]
         SharedStore.writeState(payload)
     }
@@ -1694,6 +1698,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         TokenRefresher.shared.stop()
         PolicyRefresher.shared.stop()
         ProviderRefresher.shared.stop()
+        GeoIPRefresher.shared.stop()
         engines = []
         completionHandler()
     }

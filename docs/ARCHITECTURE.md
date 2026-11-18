@@ -121,8 +121,39 @@ ne-config.json 让 NE 读。主 App 一退出链路就断：企业新增的内�
 | SDP token 续期 | `SDP/TokenRefresher` |
 | 企业资源表 | `SDP/PolicyRefresher` |
 | 订阅与规则集刷新 | `Core/ProviderRefresher` |
+| GeoIP 数据库更新 | `Net/GeoIPRefresher` |
 
 主 App 是可随时退出的配置界面。
+
+### GeoIP 数据库：自建分发
+
+GeoIP 是**数据面依赖**（`GEOIP` 规则每个连接都要用），所以更新归 NE，
+理由同订阅：主 App 退出后数据仍不能停更，而 NE 在隧道之外、出站不被
+自己的 utun 吞掉。
+
+分发链路：
+
+```
+GeoIPRefresher（NE，启动后 60s 首次检查，之后每 6h）
+  → 文件缺失或超过 7 天 → 下载（两个库**都成功才落盘**，避免半更新态）
+  → 失败保留旧文件，state.json 的 geoIP.lastError 记录原因
+  → 成功 → loadMaxMind 热重载，不重启隧道
+
+来源：https://geoip.663407.xyz（自建，见 scripts/geoip-sync.sh）
+  服务器由 cron 每天从 MaxMind 官方拉取，同时产出预压缩的 .gz。
+```
+
+**为什么要自建而不是 App 直连 MaxMind**：官方 API 要凭证且每天限 30 次下载，
+凭证不该硬编码进要分发的 App（GeoLite EULA 是个人使用条款）。自建镜像没有
+这两项限制，也便于以后换源。
+
+**为什么必须预压缩 `.gz`**：MMDB 的 `Content-Type` 是
+`application/vnd.maxmind.maxmind-db`，不在 Caddy / 多数 CDN 的可压缩类型
+表里，中间件压缩不生效。服务端预压缩后 3.4M+9.1M → 2.2M+5.2M。
+
+**为什么不能靠裁剪库体积**：体积的 99% 是搜索树（node_count 54 万），
+字段只占几百字节。实测把前缀粒度截断到 /16，与原库的一致率只有 41%——
+IP 分配太碎，合并会大面积误判。要小只能牺牲精度，不可接受。
 
 ### 仍需注意
 

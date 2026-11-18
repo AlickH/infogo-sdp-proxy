@@ -76,6 +76,8 @@ struct GeoIPSettingsPage: View {
                 Toggle("自动更新", isOn: $autoUpdate)
                     .onChange(of: autoUpdate) { _, new in
                         GeoIPSource.autoUpdate = new
+                        // 开关归 NE 执行，必须写进共享配置它才看得到。
+                        MergedTunnel.shared.syncGeoIPSettings()
                     }
             } header: {
                 Text("自动更新")
@@ -115,6 +117,7 @@ struct GeoIPSettingsPage: View {
             return
         }
         GeoIPSource.customURL = trimmed
+        MergedTunnel.shared.syncGeoIPSettings()
         errorText = nil
     }
 

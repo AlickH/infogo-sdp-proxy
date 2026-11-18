@@ -133,6 +133,10 @@ final class MergedTunnel: @unchecked Sendable {
         out["dnsDeadline"] = _dnsDeadline
         out["dnsCooldown"] = _dnsCooldown
         out["dnsFallbackPhysical"] = _dnsFallbackPhysical
+        // GeoIP 的自动更新与来源：读的是主 App 的 UserDefaults，但下载由 NE
+        // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
+        out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
+        out["geoipCustomURL"] = GeoIPSource.customURL
         return out
     }
 
@@ -244,6 +248,13 @@ final class MergedTunnel: @unchecked Sendable {
     var skipProxy: [String] {
         lock.lock(); defer { lock.unlock() }
         return _skipProxy
+    }
+
+    /// GeoIP 的更新策略变了：把新的来源/开关刷进共享配置，NE 下一轮定时
+    /// 检查就会读到。不需要重建隧道，所以只写配置、不动网络设置。
+    func syncGeoIPSettings() {
+        lock.lock(); defer { lock.unlock() }
+        persistLocked()
     }
 
     func setSkipProxy(_ list: [String]) {
