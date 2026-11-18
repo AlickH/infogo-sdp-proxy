@@ -8,6 +8,21 @@
 
 NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭、崩溃、被系统回收——**它退出后，隧道必须仍然完整工作**。
 
+## 数据面拓扑
+
+![数据面拓扑](images/architecture-topology.png)
+
+> 矢量版：[architecture-topology.svg](images/architecture-topology.svg)（改布局直接改 SVG，再导出 PNG）。图较宽，正文里会被缩小，建议点开原图看细节。
+
+读图要点：
+
+- **配色**：蓝底是 App，黄底是 NE，绿底是引擎，紫底是协议/传输；橙色是流式代理特有的 socketpair / SOCKS 交接，虚线是控制、回程或外部节点。
+- **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，所以两条入口的分流结果一致。
+- **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / SDP / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；`RouteTable` 按引擎声明的网段做最长前缀兜底。
+- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；Go 回退路径没有 SOCKS UDP。
+- **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置、读状态。
+- **回程**：引擎的 `onOutbound` 回到 `PacketDispatcher.installOutboundHandler`，再 `flow.writePackets` 写回 utun；RST / ICMP 也走这条回程。
+
 ## 边界
 
 | 职责 | 归属 | 理由 |

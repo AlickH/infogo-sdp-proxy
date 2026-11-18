@@ -194,7 +194,7 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 
 ## macOS 当前版本：一条合并 NE 隧道
 
-当前 macOS App 与旧 Go CLI 的接管方式不同：
+当前 macOS App 与旧 Go CLI 的接管方式不同。数据面拓扑（多引擎、流式代理的 socketpair / SOCKS 交接）见 [ARCHITECTURE.md 的「数据面拓扑」](docs/ARCHITECTURE.md#数据面拓扑)。
 
 - 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / SDP / 流式代理都在这条隧道里。
 - 随隧道启动**仅回环**的本地入口（用途见下节）：
