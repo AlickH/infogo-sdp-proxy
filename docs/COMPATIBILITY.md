@@ -1,7 +1,7 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `4a01bea`（2026-11-18）；
-TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data、VLESS h2/httpupgrade 已接入，并有真实 VPS E2E。
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `5bd9453`（2026-11-18）；
+TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data、VLESS h2/httpupgrade/XHTTP stream-one 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
 
@@ -70,7 +70,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY、ShadowTLS、Restls、JLS、ss-opts、client-fingerprint 未实现**；链式只支持纯 tcp | 高 | Xray/sing-box/mihomo |
 | `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/http/httpupgrade + ws early data 已原生；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
-| `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade 已原生；XHTTP 明确拒绝；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
+| `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one) 已原生；xhttp packet-up/stream-up、自定义 headers 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
 | `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
 | `hysteria2`：obfs/ports/hop/realm/ech | **部分** | [Hysteria2Dialer.swift](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L97) | salamander/gecko、ports/hop 可用；`realm-opts`、ECH、client-fingerprint 未实现 | 很高 | mihomo/hysteria2 |
 | `tuic`：uuid/password/quic-stack/udp-relay-mode/udp-over-stream/ech | **部分** | [TUICDialer.swift](../ne/Proxy/TUICDialer.swift#L107) | SwiftQUIC 栈可用；`quic-stack=network` 且 SNI≠server 拒绝；`udp-over-stream` 未实现；ECH/client-fingerprint 未实现 | 中 | sing-box/mihomo |
@@ -122,7 +122,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift#L561)：只接 service；user-agent/ping/max streams 未实现 |
 | `network: h2` | HTTP/2 transport；`h2-opts.path/host` | **部分** | `TransportLayer` 有 h2 分支；Trojan / VMess / VLESS 均接受 h2；VLESS 的 REALITY+h2 已接但未单独 E2E |
 | `network: httpupgrade` | V2Ray HTTPUpgrade | **部分** | VMess/VLESS 已原生；其他协议未接 |
-| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | ❌ | 无实现；不是简单包装 |
+| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | 仅 stream-one（TLS/REALITY HTTP/2）；packet-up/stream-up、自定义 headers、xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
 | `network: quic` | Trojan over QUIC | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L46) 走 `QUICTransportCore`；不是通用 h3 |
 | `network: mkcp` / `mekya` | mKCP / Mekya | ❌ | 无实现 |
 | `reality-opts` | REALITY TLS 外层 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)、`RealityTLS.mm`）；VMess/Trojan/AnyTLS 等忽略 |
@@ -165,7 +165,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 `VLESSDialer.supports`（[#L68](../ne/Proxy/VLESS/VLESSDialer.swift#L68)）接受：
 
-- `network=tcp/ws/grpc/h2/httpupgrade`；
+- `network=tcp/ws/grpc/h2/httpupgrade/xhttp`（xhttp 仅 stream-one/auto 且需要 TLS/REALITY）；
 - `flow` 为空或 `xtls-rprx-vision`（vision 需要 REALITY；非 REALITY + vision 会拒绝）；
 - REALITY + ws/grpc/裸 tcp；
 - mux + vision 互斥，mux 和非 vision 可用；
@@ -173,8 +173,8 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 缺失：
 
-- XHTTP；
-- h2/HTTPUpgrade 已接（系统 TLS 与 REALITY 代码路径）；REALITY+h2/httpupgrade 未单独 E2E；
+- XHTTP 的 packet-up/stream-up、自定义 `xhttp-opts.headers`、xmux；
+- h2/HTTPUpgrade 已接（系统 TLS 与 REALITY 代码路径）；REALITY+h2/httpupgrade 未单独 E2E；XHTTP 128KB 以上流控未稳定；
 - `shadow-tls-opts`/`restls-opts`/`jls-opts`/`ech-opts`/`tlsmirror-opts`；
 - VLESS over CDN 的 XHTTP 变体；
 - UDP 的 XUDP 只在无 flow 时可用；vision 下无 UDP。
@@ -310,7 +310,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 ## 8. 优先级：Top 10 缺口（按一般用户常见度）
 
 1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
-2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成；XHTTP 仍是最大缺口。
+2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one 已在 `5bd9453` 完成；packet-up/stream-up 仍是缺口。
 3. **Shadowsocks 插件**：simple-obfs、v2ray-plugin、shadow-tls/restls/jls；
    还有 `udp-over-tcp`。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
@@ -330,7 +330,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 
 | 任务 | 写作用域 | 为什么这样切 |
 |---|---|---|
-| **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，新增 XHTTP；VMess h2/http/httpupgrade、VLESS h2/httpupgrade 已完成 | 共享 transport 一次改完；XHTTP 单独实现 |
+| **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，XHTTP stream-one；VMess h2/http/httpupgrade、VLESS h2/httpupgrade 已完成 | XHTTP packet-up/stream-up、xmux 单独实现 |
 | **B. TLS 修饰器** | `ne/Proxy/Core/ProxyTransport.swift` + 新增 ShadowTLS/Restls/JLS/ECH/TLSMirror 实现；各协议只接配置 | 这些是跨协议的 TLS 层能力，集中一个 owner，避免重复实现 |
 | **C. UDP 补齐** | SOCKS5（已完成）、AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
 | **D. TrustTunnel H3** | `ne/Proxy/TrustTunnel/`、HTTP3 复用、TrustTunnel 文档 | 已完成：H2/H3 TCP/UDP + 官方 endpoint 公网 E2E |
