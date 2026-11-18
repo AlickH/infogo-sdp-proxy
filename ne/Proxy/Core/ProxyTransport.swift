@@ -84,11 +84,31 @@ enum ProxyTransport {
                 if once.fire() { completion(.failure(DialerError.transport("TCP \(e)"))) }
             case .cancelled:
                 if once.fire() { completion(.failure(DialerError.transport("连接被取消"))) }
+            case .waiting(let e):
+                // TLS 握手/证书校验失败在 Network.framework 里表现为 .waiting，
+                // 不是 .failed；继续等只会挂到超时，错误也丢了。证书问题等不到
+                // 网络恢复，明确失败（详见 Self.isFatalWaiting）。
+                if Self.isFatalWaiting(e) {
+                    if once.fire() {
+                        completion(.failure(DialerError.transport("TLS \(e)")))
+                    }
+                    conn.cancel()
+                }
             default:
                 break
             }
         }
         conn.start(queue: queue)
+    }
+
+    /// `.waiting` 里哪些错误是真的等不到恢复的。
+    ///
+    /// 证书链/主机名/协议版本这类 TLS 错误不会因为网络恢复而变好；而
+    /// `.waiting` 的其它原因（例如暂时没有可用网络路径）Network.framework
+    /// 会自己重试，不应该当成失败。
+    static func isFatalWaiting(_ error: NWError) -> Bool {
+        if case .tls = error { return true }
+        return false
     }
 
     private static func resolvedIPv4(_ host: String) -> String? {
@@ -877,5 +897,56 @@ private final class TLSBridge: @unchecked Sendable {
                 self.readBase()
             }
         }
+    }
+}
+
+/// 在任意 ProxyStream 上读固定长度/读到 marker 的辅助函数。
+/// 链式拨号不能在已有流上重新建 NWConnection，所以 HTTP/SOCKS 的握手
+/// 需要改成基于 ProxyStream 的通用读写。
+enum ProxyStreamIO {
+    static func readExactly(_ stream: ProxyStream, _ count: Int,
+                            completion: @escaping (Result<Data, Error>) -> Void) {
+        var buf = Data()
+        func loop() {
+            if buf.count >= count {
+                completion(.success(Data(buf.prefix(count))))
+                return
+            }
+            stream.receive(maximumLength: count - buf.count) { data, _, err in
+                if let err { completion(.failure(err)); return }
+                if let data { buf.append(data) }
+                if buf.count >= count {
+                    completion(.success(Data(buf.prefix(count))))
+                } else {
+                    loop()
+                }
+            }
+        }
+        loop()
+    }
+
+    /// 读到 marker 为止。marker 之后多读到的字节通过 leftover 返回，不能丢：
+    /// 那可能已经是目标端发来的数据（CONNECT 成功后服务端先说话的场景）。
+    static func readUntil(_ stream: ProxyStream, marker: Data, limit: Int,
+                          completion: @escaping (Result<(Data, Data), Error>) -> Void) {
+        var buf = Data()
+        func loop() {
+            if let r = buf.range(of: marker) {
+                let head = Data(buf[..<r.upperBound])
+                let leftover = Data(buf[r.upperBound...])
+                completion(.success((head, leftover)))
+                return
+            }
+            if buf.count > limit {
+                completion(.failure(DialerError.transport("响应头超过限制")))
+                return
+            }
+            stream.receive(maximumLength: 16 * 1024) { data, _, err in
+                if let err { completion(.failure(err)); return }
+                if let data { buf.append(data) }
+                loop()
+            }
+        }
+        loop()
     }
 }

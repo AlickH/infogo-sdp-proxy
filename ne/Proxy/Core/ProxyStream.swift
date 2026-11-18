@@ -57,3 +57,49 @@ final class OnceFlag: @unchecked Sendable {
         return true
     }
 }
+
+/// 把「握手阶段多读到的字节」塞回流头的包装。
+///
+/// 为什么需要：CONNECT / SOCKS5 这类握手是「发请求 → 读到响应头」，
+/// 但读响应头时可能一次读到响应头 + 目标端已经发来的数据（SMTP/FTP 这类
+/// 服务端先说话的协议尤其常见）。`ProxyStream` 没有 push-back，直接丢掉
+/// 这些字节会让上层少读一段、协议解析错位。这里先在本地缓存，`receive`
+/// 时优先交出，再落到真实流上。
+final class PrefixedProxyStream: ProxyStream, @unchecked Sendable {
+    private let base: ProxyStream
+    private let lock = NSLock()
+    private var prefix: Data
+
+    init(base: ProxyStream, prefix: Data) {
+        self.base = base
+        self.prefix = prefix
+        base.onFailure = { [weak self] error in
+            self?.onFailure?(error)
+        }
+    }
+
+    var onFailure: ((Error) -> Void)?
+    var upstream: ProxyStream { base }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        base.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !prefix.isEmpty {
+            let n = min(maximumLength, prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        lock.unlock()
+        base.receive(maximumLength: maximumLength, completion: completion)
+    }
+
+    func finishSend() { base.finishSend() }
+    func cancel() { base.cancel() }
+}
