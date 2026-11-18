@@ -271,6 +271,11 @@ final class PacketDispatcher {
         return parts.joined(separator: "|")
     }
 
+    /// 本地代理做 IP-CIDR/GEOIP 匹配时按需解析真实 IP。
+    func resolveDirectIPv4(_ host: String) -> UInt32? {
+        dnsProxy?.resolveDirectIPv4(host)
+    }
+
     func dnsMetrics() -> [String: Any] {
         dnsProxy?.metrics() ?? [:]
     }

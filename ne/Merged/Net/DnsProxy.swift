@@ -404,6 +404,31 @@ final class DnsProxy {
         return true
     }
 
+    /// 给本地代理的规则匹配用：按配置的上游解析一个 A 记录，返回网络序 IPv4。
+    ///
+    /// 这条路径不走假 IP（本地代理拿到的是域名，不是 DNS 客户端），
+    /// 也不写 DNS 缓存；调用方（LocalProxyServer）自己做短缓存。
+    /// 上游查询复用 `ask`，UDP/TCP 都绑物理网卡，DoH/DoT/DoQ 也走
+    /// requiredInterface，避免规则解析被自己的 utun 吸回。
+    func resolveDirectIPv4(_ host: String, timeout: Int = 1) -> UInt32? {
+        guard !host.isEmpty else { return nil }
+        let servers = activeUpstreams()
+        guard !servers.isEmpty else { return nil }
+        let query = DnsMessage.buildQuery(host)
+        let deadline = Date().addingTimeInterval(1.5)
+        for server in servers {
+            if Date() >= deadline { break }
+            guard let response = Self.ask(server: server, query: query, timeout: timeout)
+            else { continue }
+            for answer in DnsMessage.parseAnswers(response) {
+                // 上游如果本身也是 fake-IP DNS，不能把假地址当规则输入。
+                if answer.ip.hasPrefix(FakeIPPool.networkPrefix) { continue }
+                if let ip = IPPrefix.parseIP(answer.ip) { return ip }
+            }
+        }
+        return nil
+    }
+
     func metrics() -> [String: Any] {
         upstreamsLock.lock()
         let all = upstreams
@@ -702,17 +727,27 @@ final class DnsProxy {
                 framed.append(query)
                 conn.send(content: framed, completion: .contentProcessed { error in
                     if error != nil { state.finish(nil); conn.cancel(); return }
-                    conn.receive(minimumIncompleteLength: 2, maximumLength: 65535) {
-                        data, _, complete, error in
-                        if let data, data.count >= 2 {
-                            let len = Int(data[0]) << 8 | Int(data[1])
-                            if data.count >= 2 + len {
-                                state.finish(Data(data[2..<(2 + len)]))
-                                conn.cancel()
-                                return
-                            }
+                    // DoT 是「2 字节长度 + 正文」的流式协议，正文完全可能
+                    // 和长度字节分在两个 TCP 段里到达。先精确读 2 字节，
+                    // 再按长度读满正文；不要只 receive 一次就假定整包到齐。
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 2) {
+                        head, _, _, error in
+                        guard error == nil, let head, head.count == 2 else {
+                            state.finish(nil); conn.cancel(); return
                         }
-                        state.finish(nil); conn.cancel()
+                        let len = Int(head[0]) << 8 | Int(head[1])
+                        guard len > 0 else {
+                            state.finish(nil); conn.cancel(); return
+                        }
+                        conn.receive(minimumIncompleteLength: len, maximumLength: len) {
+                            body, _, _, error in
+                            if error == nil, let body, body.count == len {
+                                state.finish(body)
+                            } else {
+                                state.finish(nil)
+                            }
+                            conn.cancel()
+                        }
                     }
                 })
             case .failed(let e):

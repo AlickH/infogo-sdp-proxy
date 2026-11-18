@@ -212,7 +212,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: ruleLines),
             skipProxy: skipProxy,
             directRoutes: directRoutes,
-            streamEngine: streamEngine)
+            streamEngine: streamEngine,
+            resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         LocalProxyServer.shared.start()
         // SDP token 续期放在 NE：主 App 退出后仍能续，SDP 节点不会因 token
@@ -476,7 +477,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
             skipProxy: newSkipProxy,
             directRoutes: newDirectRoutes,
-            streamEngine: stream)
+            streamEngine: stream,
+            resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
         // 先摘出路由表/规则表，让新连接不再进来，30 秒后统一释放。

@@ -51,6 +51,12 @@ final class LocalProxyServer: @unchecked Sendable {
     private var userAgentRules: [UserAgentRules.Rule]?
     /// 共享流式引擎：本地代理没有原生 dialer 时，用它承载的 Go 回退。
     private weak var streamEngine: StreamProxyEngine?
+    /// 按需把域名解析成真实 IPv4，供 IP-CIDR/GEOIP 规则使用。
+    private var resolveDirect: ((String) -> UInt32?)?
+    private struct ResolvedIP { let ip: UInt32; let at: Date }
+    private var resolvedIPs: [String: ResolvedIP] = [:]
+    private var resolvedMisses: [String: Date] = [:]
+    private let resolveLock = NSLock()
     /// 与 TUN 共用的 skip-proxy / 直连路由。命中后这条本地代理请求
     /// 直接走物理网卡，不交给隧道/代理规则。
     private var skipProxy: [String] = []
@@ -59,13 +65,15 @@ final class LocalProxyServer: @unchecked Sendable {
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
-                   streamEngine: StreamProxyEngine? = nil) {
+                   streamEngine: StreamProxyEngine? = nil,
+                   resolveDirect: ((String) -> UInt32?)? = nil) {
         lock.lock()
         self.ruleEngine = ruleEngine
         self.userAgentRules = uaRules
         self.skipProxy = skipProxy
         self.directRoutes = directRoutes
         self.streamEngine = streamEngine
+        self.resolveDirect = resolveDirect
         lock.unlock()
     }
 
@@ -665,6 +673,56 @@ final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - 出站
 
+    /// 域名 → 真实 IPv4。只在规则含 IP-CIDR/GEOIP 时调用；60 秒短缓存，
+    /// 避免本地代理每个连接都打一次上游 DNS。
+    private func resolvedIP(for host: String) async -> UInt32? {
+        let key = host.lowercased()
+        if cachedMiss(key) { return nil }
+        if let cached = cachedIP(key) { return cached }
+        guard let resolver = currentResolver() else { return nil }
+        let ip: UInt32? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: resolver(key))
+            }
+        }
+        if let ip { cacheIP(ip, for: key) } else { cacheMiss(key) }
+        return ip
+    }
+
+    /// 同步小锁：async 上下文里不能直接调用 NSLock.lock()。
+    private func cachedIP(_ key: String) -> UInt32? {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        guard let cached = resolvedIPs[key],
+              Date().timeIntervalSince(cached.at) < 60 else { return nil }
+        return cached.ip
+    }
+
+    private func currentResolver() -> ((String) -> UInt32?)? {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        return resolveDirect
+    }
+
+    private func cacheIP(_ ip: UInt32, for key: String) {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        if resolvedIPs.count > 1024 { resolvedIPs.removeAll() }
+        resolvedIPs[key] = ResolvedIP(ip: ip, at: Date())
+        resolvedMisses.removeValue(forKey: key)
+    }
+
+    /// 解析失败也缓存 30 秒：IPv6-only 域名不该每个连接都等一次上游超时。
+    private func cachedMiss(_ key: String) -> Bool {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        guard let at = resolvedMisses[key],
+              Date().timeIntervalSince(at) < 30 else { return false }
+        return true
+    }
+
+    private func cacheMiss(_ key: String) {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        if resolvedMisses.count > 1024 { resolvedMisses.removeAll() }
+        resolvedMisses[key] = Date()
+    }
+
     private func openUpstream(host: String, port: UInt16,
                               userAgent: String? = nil) async throws -> ByteStream {
         // 1) UA 规则优先：它只有这条路径能判定。
@@ -694,10 +752,12 @@ final class LocalProxyServer: @unchecked Sendable {
             }
         }
 
-        // 2) 交给规则引擎：与 TUN 路径共用同一套规则。host 是 IP 字面量
-        // 时填真实 destination/realIP；域名请求拿不到解析后的真实 IP，
-        // IP-CIDR/GEOIP 只能按字面量命中（TUN 路径有假 IP 反查的 realIP）。
-        let ip = IPPrefix.parseIP(host)
+        // 2) 交给规则引擎：与 TUN 路径共用同一套规则。IP 字面量直接填；
+        // 域名只在规则里确实有 IP-CIDR/GEOIP 时才按需解析一次真实 IP。
+        var ip = IPPrefix.parseIP(host)
+        if ip == nil, engine?.needsResolvedIP == true {
+            ip = await resolvedIP(for: host)
+        }
         let ctx = MatchContext(destination: ip ?? 0,
                                port: port, domain: host, ipProtocol: 6,
                                realIP: ip)

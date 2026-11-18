@@ -393,9 +393,10 @@ TUN 的条件下单独验证分流结果。
 - 命中 WG / Tailscale / MASQUE / OpenVPN 等 L3 引擎的目标会返回 403（`needsTunnel`）。
   `NEProxySettings.exceptionList` 只加了 `skipProxy` 的域名，没有引擎 CIDR，
   所以这些目标不会自动回落到 TUN。
-- 域名请求的 `MatchContext` 没有解析出的真实 IP，`IP-CIDR` / `GEOIP` 只能按
-  IP 字面量命中；TUN 路径已通过 `MatchContext.realIP` 用假 IP 反查的真实
-  地址匹配。
+- 域名请求的 `MatchContext`：TCP 在规则含 `IP-CIDR` / `GEOIP` 时会按需通过
+  物理上游解析一次真实 IP（60 秒缓存，见 `DnsProxy.resolveDirectIPv4`）；
+  SOCKS5 UDP ASSOCIATE 仍不解析，只能按 IP 字面量命中。TUN 路径则用假 IP
+  反查的真实地址。
 
 **端口是硬编码的**（`LocalProxyServer.port` / `.socksPort`），主 App 配置里的
 `listen` / `http_listen` 字段当前不被消费——改它们不会生效。若要变成可配，

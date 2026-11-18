@@ -239,7 +239,7 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 ### 再验拒绝响应和 DNS 报文边界
 
 - **TCP / UDP 拒绝**：[构造函数](../ne/Merged/Net/RejectResponder.swift#L45)现在对普通 `SYN seq=100` 回 `RST|ACK, ack=101`，已建立连接回纯 `RST`（seq=SEG.ACK）；流式/直连的 RST/ICMP 用[原包（假 IP）构造](../ne/Merged/Core/PacketDispatcher.swift#L1361)，客户端能匹配。[IPv6 的 REJECT](../ne/Merged/Core/PacketDispatcher.swift#L1201)仍静默丢弃。验收看客户端是否立即收到属于原连接的错误，UDP 还要核对 ICMP 引用的原始目的地址。
-- **DoT 分段读取**：[收包逻辑](../ne/Merged/Net/DnsProxy.swift#L705)只调用一次 `receive`；合法响应可能先到两个长度字节，再分段到达正文。验收覆盖分段读满成功、正文提前 EOF 失败。上游健康探测通过不能替代这项测试，连接复用也不是其修复手段。
+- **DoT 分段读取**：已改为先精确读 2 字节长度，再按长度读满正文（[收包逻辑](../ne/Merged/Net/DnsProxy.swift#L730)）；验收覆盖分段读满成功、正文提前 EOF 失败。连接复用仍未做，它不是分帧修复的替代。
 
 ### 最后量完整 TUN 链路
 

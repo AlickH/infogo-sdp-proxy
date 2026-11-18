@@ -269,6 +269,17 @@ final class RuleEngine {
         self.dynamicPolicies = dynamicPolicies
     }
 
+    /// 规则里是否有需要真实 IP 的类型（IP-CIDR / GEOIP）。
+    /// 本地代理入口没有假 IP；只有确实存在这类规则时才值得做一次 DNS。
+    var needsResolvedIP: Bool {
+        rules.contains { rule in
+            switch rule.match {
+            case .ipCIDR, .geoip: return true
+            default: return false
+            }
+        }
+    }
+
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
     private func resolved(_ rule: RoutingRule) -> Outbound {
         guard let policy = rule.policy else { return rule.outbound }
