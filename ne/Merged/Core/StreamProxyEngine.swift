@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import Tsbridge
 
 /// 流式代理引擎：HTTP / SOCKS5 / Trojan / VMess / SS / Hysteria2 ……
 ///
@@ -9,8 +8,8 @@ import Tsbridge
 ///   - 透传型（WG/TS）：分类器把裸 IP 包交给引擎
 ///   - 终结型（本类）：hev 的 lwIP 把 TCP 流重组出来，再交给代理协议拨号
 ///
-/// 具体协议由 mihomo 的 adapter 实现——我们只管「把流接进来、用代理拨出去、
-/// 双向搬运」。新增一种协议不需要改这个文件，只改配置里的 type。
+/// 具体协议由 `ProxyDialer` 原生实现——我们只管「把流接进来、用代理拨出去、
+/// 双向搬运」。新增一种协议不需要改这个文件，只改 `DialerRegistry`。
 final class StreamProxyEngine: TunnelEngine {
     let name: String
 
@@ -34,11 +33,6 @@ final class StreamProxyEngine: TunnelEngine {
     var terminatesFlows: Bool { true }
     var tunnelSourceAddress: String? { nil }
 
-    /// 策略名 → mihomo 代理句柄。
-    ///
-    /// 一个引擎承载订阅里的全部上游：hev 的 lwIP 每进程只能跑一个实例，
-    /// 一节点一引擎会在 netif_add 里断言崩溃（实测导入 163 节点时）。
-    private var proxyHandles: [String: Int32] = [:]
     /// 策略名 → 注册时的配置指纹。热更新据此判断哪些上游真的变了，
     /// 没变的不重建——用户改一条规则不该把 160 个上游全部重拨。
     private var upstreamFingerprints: [String: String] = [:]
@@ -137,8 +131,6 @@ final class StreamProxyEngine: TunnelEngine {
     @discardableResult
     func register(policy: String, type: String, config: [String: String],
                   maps: [String: [String: String]] = [:]) -> Bool {
-        let json = Self.makeJSON(type: type, config: config, maps: maps)
-        guard !json.isEmpty else { return false }
         let fingerprint = Self.fingerprint(type: type, config: config, maps: maps)
 
         // 记下代理服务器地址：它由 NE 自己拨号，必须排除出隧道。
@@ -156,34 +148,17 @@ final class StreamProxyEngine: TunnelEngine {
             outboundTargets.append(kcptun)
         }
 
-        // 原生实现优先：支持就不建 mihomo 实例（延迟探测也走原生）。
-        if DialerRegistry.shared.register(policy: policy, type: type,
-                                          config: config, maps: maps) {
-            if let path = Diag.path { TsbridgeSetLogPath(path) }
-            handleLock.lock()
-            upstreamFingerprints[policy] = fingerprint
-            handleLock.unlock()
-            Diag.log("proxy", "上游 \(policy) 就绪 原生 \(type)")
-            return true
-        }
-        if DialerRegistry.supports(type: type) {
-            // 类型有原生实现，但这个节点的变体还没迁移（例如 trojan 的 ws），
-            // 继续走 Go。写日志是为了避免「以为走了原生」的误判。
-            Diag.log("proxy", "上游 \(policy) 的原生实现不支持该配置，仍走 Go")
-        }
-
-        var handle: Int32 = -1
-        var err: NSError?
-        guard TsbridgeProxyNew(json, &handle, &err), handle > 0 else {
-            Diag.log("proxy", "上游 \(policy) 创建失败: \(err?.localizedDescription ?? type)")
+        // 只有原生实现。没有 mihomo/Go 回退：未支持的类型或变体必须
+        // 在注册阶段明确失败，不能静默换成别的路径。
+        guard DialerRegistry.shared.register(policy: policy, type: type,
+                                             config: config, maps: maps) else {
+            Diag.log("proxy", "上游 \(policy) 无原生实现（type=\(type)），拒绝注册")
             return false
         }
-        if let path = Diag.path { TsbridgeSetLogPath(path) }
         handleLock.lock()
-        proxyHandles[policy] = handle
         upstreamFingerprints[policy] = fingerprint
         handleLock.unlock()
-        Diag.log("proxy", "上游 \(policy) 就绪 type=\(TsbridgeProxyType(handle))")
+        Diag.log("proxy", "上游 \(policy) 就绪 原生 \(type)")
         return true
     }
 
@@ -215,8 +190,8 @@ final class StreamProxyEngine: TunnelEngine {
     /// 把上游集合同步成 `nodes`：新增/配置变化的重新注册，消失的关闭。
     /// 返回真正重建的数量。
     ///
-    /// 热更新必须走这里而不是重复调用 register：register 只覆盖字典里的句柄，
-    /// 旧的 Go adapter / 原生拨号器不会关闭——反复改配置会一直泄漏。
+    /// 热更新必须走这里而不是重复调用 register：register 不负责关闭旧拨号器，
+    /// 反复改配置会一直泄漏。
     @discardableResult
     func syncUpstreams(_ nodes: [Upstream]) -> Int {
         let wanted = Set(nodes.map(\.policy))
@@ -239,64 +214,16 @@ final class StreamProxyEngine: TunnelEngine {
         return changed
     }
 
-    /// 关闭并移除一个上游（Go 句柄与原生拨号器都要释放）。
+    /// 关闭并移除一个上游。
     private func removeUpstream(_ policy: String) {
         handleLock.lock()
-        let handle = proxyHandles.removeValue(forKey: policy)
         upstreamFingerprints.removeValue(forKey: policy)
         handleLock.unlock()
-        if let handle, handle > 0 { TsbridgeProxyClose(handle) }
         DialerRegistry.shared.unregister(policy: policy)
     }
 
-    /// 构造 mihomo 需要的 JSON。抽出来是为了 register 与延迟探测共用。
-    static func makeJSON(type: String, config: [String: String],
-                         maps: [String: [String: String]] = [:]) -> String {
-        let resolved = resolveType(type.lowercased())
-        var mapping: [String: Any] = ["name": type, "type": resolved.type]
-        for (k, v) in resolved.extra { mapping[k] = v }
-        // 嵌套 map（reality-opts / ws-opts / grpc-opts）原样传下去，
-        // mihomo 的 decoder 期望的是对象而不是字符串
-        for (k, v) in maps { mapping[k] = v }
-        for (k, v) in config where !v.isEmpty {
-            if arrayFields.contains(k) {
-                let items = v.split(separator: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .filter { !$0.isEmpty }
-                if !items.isEmpty { mapping[k] = items }
-            } else if booleanFields.contains(k) {
-                switch v.lowercased() {
-                case "true", "yes", "1":  mapping[k] = true
-                case "false", "no", "0":  mapping[k] = false
-                default: break
-                }
-            } else {
-                mapping[k] = v
-            }
-        }
-        guard let data = try? JSONSerialization.data(withJSONObject: mapping) else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    private func handle(for policy: String?) -> Int32 {
-        handleLock.lock(); defer { handleLock.unlock() }
-        if let policy, let h = proxyHandles[policy] { return h }
-        return proxyHandles.values.first ?? -1
-    }
-
-    /// 该策略是否由 Go 回退承载，返回其代理句柄。
-    /// 原生 dialer 不在这里——本地代理入口优先用 DialerRegistry。
-    func goProxyHandle(for policy: String) -> Int32? {
-        handleLock.lock(); defer { handleLock.unlock() }
-        guard let h = proxyHandles[policy], h > 0 else { return nil }
-        return h
-    }
-
     /// 已注册的策略名（供延迟探测遍历）
-    var registeredPolicies: [String] {
-        handleLock.lock(); defer { handleLock.unlock() }
-        return Array(proxyHandles.keys) + DialerRegistry.shared.policies()
-    }
+    var registeredPolicies: [String] { DialerRegistry.shared.policies() }
 
     /// 只算 MTU。路由由 `setNodeRoutes` 注入——这个引擎承载多个节点，
     /// 每个节点自己的 routes 必须取并集，不能在 prepare 里按单个配置覆盖。
@@ -312,41 +239,6 @@ final class StreamProxyEngine: TunnelEngine {
     func setNodeRoutes(routes: [String], excludeRoutes: [String]) {
         self.routes = routes
         self.excludeRoutes = excludeRoutes
-    }
-
-    /// mihomo 里声明为 bool 的选项名。
-    ///
-    /// 取自 adapter/outbound/*.go 中带 `proxy:"..."` 标签的 bool 字段。
-    /// 需要在这里列举而不是「凡是 true/false 字符串就当布尔」：后者会
-    /// 把密码恰为 "true" 这类情况误转。
-    /// mihomo 里声明为切片（[]string / []T）的选项名。
-    /// 配置文件的字段值只有字符串，所以用逗号分隔来表达数组。
-    private static let arrayFields: Set<String> = [
-        "alpn",
-    ]
-
-    private static let booleanFields: Set<String> = [
-        "udp", "tls", "skip-cert-verify", "tfo", "fast-open",
-        "udp-over-tcp", "udp-over-stream", "disable-sni", "reduce-rtt",
-        "global-padding", "authenticated-length", "disable-mtu-discovery",
-        "remote-dns-resolve", "mux", "xudp", "zero-rtt", "congestion",
-        "disable", "enable", "enabled", "no-grpc-header", "only-tcp",
-        "padding", "reuse", "disable-cookies", "health-check",
-        "low-bandwidth", "mptcp", "v2ray-http-upgrade",
-    ]
-
-    /// 用户写的类型名 → mihomo 的类型名 + 隐式字段。
-    ///
-    /// 配置文件沿用 Surge 的写法（`https`、`socks5-tls` 是独立类型），
-    /// 但 mihomo 里它们是 `http` / `socks5` 加上 `tls: true`。
-    /// `shadowsocks` 的正式类型名是 `ss`。翻译只做这一层，不引入兜底。
-    private static func resolveType(_ type: String) -> (type: String, extra: [String: Any]) {
-        switch type {
-        case "https":       return ("http", ["tls": true])
-        case "socks5-tls":  return ("socks5", ["tls": true])
-        case "shadowsocks": return ("ss", [:])
-        default:            return (type, [:])
-        }
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
@@ -369,11 +261,8 @@ final class StreamProxyEngine: TunnelEngine {
         bridgeSource?.cancel()
         bridgeSource = nil
         handleLock.lock()
-        let handles = proxyHandles
-        proxyHandles.removeAll()
         upstreamFingerprints.removeAll()
         handleLock.unlock()
-        for (_, h) in handles where h > 0 { TsbridgeProxyClose(h) }
         DialerRegistry.shared.removeAll()
         udpSweep?.cancel()
         udpSweep = nil
@@ -509,10 +398,7 @@ final class StreamProxyEngine: TunnelEngine {
     /// 的手动测速走这条路径（用户点测速按钮，意图明确）。
     func probeAll(autoGroupMembers: Set<String>? = nil,
                   completion: (() -> Void)? = nil) {
-        handleLock.lock()
-        let allHandles = proxyHandles
         let allPolicies = DialerRegistry.shared.policies()
-        handleLock.unlock()
 
         // 过滤：只留自动组引用、且不是专用隧道的策略
         func wanted(_ policy: String) -> Bool {
@@ -520,29 +406,16 @@ final class StreamProxyEngine: TunnelEngine {
             guard members.contains(policy) else { return false }
             return !Self.probeExcludedTypes.contains(DialerRegistry.shared.type(of: policy))
         }
-        let snapshot = allHandles.filter { wanted($0.key) }
         let nativePolicies = allPolicies.filter(wanted)
 
-        guard !snapshot.isEmpty || !nativePolicies.isEmpty else {
+        guard !nativePolicies.isEmpty else {
             completion?(); return
         }
 
         let target = probeTarget()
-        // 与 mihomo 一致：所有成员并发测速，不要串行等 5 秒超时。
-        // 串行时手动测速 100+ 节点会卡到分钟级，用户看到的就是“测速很慢”。
+        // 所有成员并发测速，不要串行等 5 秒超时。
         let group = DispatchGroup()
         let limit = DispatchSemaphore(value: 16)
-        for (policy, handle) in snapshot {
-            group.enter()
-            DispatchQueue.global(qos: .utility).async {
-                limit.wait()
-                defer { limit.signal(); group.leave() }
-                let t = self.probeTargets[policy] ?? target
-                let ms = TsbridgeProxyTest(handle, t.host, Int32(t.port), 5000)
-                LatencyStore.shared.report(engine: policy,
-                                           rtt: ms < 0 ? nil : Double(ms) / 1000.0)
-            }
-        }
         for policy in nativePolicies {
             group.enter()
             DispatchQueue.global(qos: .utility).async {
@@ -964,11 +837,9 @@ final class StreamProxyEngine: TunnelEngine {
             return
         }
 
-        let upstream = handle(for: h?.policy)
-        let native = DialerRegistry.shared.dialer(for: h?.policy)
-        guard upstream > 0 || native != nil else {
+        guard let native = DialerRegistry.shared.dialer(for: h?.policy) else {
             _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            DiagLog("没有可用上游（策略 \(h?.policy ?? "nil")）")
+            DiagLog("没有原生上游（策略 \(h?.policy ?? "nil")）")
             return
         }
         // 日志要能直接答「为什么这条连接走了这个节点」：只打最终节点不够——
@@ -993,8 +864,7 @@ final class StreamProxyEngine: TunnelEngine {
             }
         }
 
-        // 原生实现优先：不经过 Go 的拨号与转发，整条连接都在 Swift 里。
-        if let native {
+        // 整条连接都在 Swift 里：没有 Go/mihomo 回退。
             // **必须在这里先 dup**：拨号是异步的，本函数返回时 defer 会关掉
             // client；等到回调里再 dup，拿到的是一个已经回收的 fd 号。
             // 成功回复也走这个副本，否则 hev 永远收不到 SOCKS 应答。
@@ -1067,28 +937,6 @@ final class StreamProxyEngine: TunnelEngine {
                 }
             }
             return
-        }
-
-
-        let connHandle = TsbridgeProxyDial(upstream, target, Int32(port), 8000)
-        guard connHandle > 0 else {
-            _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            LatencyStore.shared.recordFailure(h?.policy ?? "")
-            DiagLog("拨号失败 \(target):\(port)")
-            return
-        }
-        DiagLog("已连接 \(target):\(port)")
-        defer { TsbridgeConnClose(connHandle) }
-
-        _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-
-        //  双向搬运交给 Go。
-        //
-        //  这里不能自己起两个 DispatchQueue 做阻塞拷贝：每条连接占 2~3 个
-        //  线程，而全局队列的线程数有上限。一个页面同时开十几条连接就会
-        //  耗尽线程池，后续连接全部卡住——实测表现为大站超时、小站正常。
-        //  Go 的 goroutine 只要几 KB，同一链路承载上千连接没有压力。
-        TsbridgeProxyRelay(connHandle, client)
     }
 }
 

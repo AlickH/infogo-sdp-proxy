@@ -212,7 +212,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: ruleLines),
             skipProxy: skipProxy,
             directRoutes: directRoutes,
-            streamEngine: streamEngine,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         LocalProxyServer.shared.start()
@@ -477,7 +476,6 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
             skipProxy: newSkipProxy,
             directRoutes: newDirectRoutes,
-            streamEngine: stream,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。
@@ -1479,13 +1477,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "zerotier", "zt": return "zt"
         case "easytier", "et": return "et"
         case "openvpn": return "openvpn"
-        // 流式代理：类型名直接透传给 mihomo 的 adapter。
+        // 流式代理：类型名直接透传给 DialerRegistry 的原生实现。
         // 支持 http / https / socks5 / trojan / vmess / vless / ss / ssr /
-        // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque 等。
-        // 只列 mihomo adapter 真正支持的类型名。
-        // `https` / `socks5-tls` / `shadowsocks` 是用户写法，由
-        // StreamProxyEngine.resolveType 翻译成 http+tls / socks5+tls / ss。
-        // 不在这里放 mihomo 不认识的类型——那样只会构造失败。
+        // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque /
+        // trusttunnel 等。`https` / `socks5-tls` 由各自 dialer 处理。
+        // 不在这里放没有原生实现的类型——那样注册会明确失败。
         case "http", "https", "socks5", "socks5-tls", "shadowsocks",
              "trojan", "vmess", "vless", "ss", "ssr",
              "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",

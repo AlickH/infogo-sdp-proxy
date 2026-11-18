@@ -1,9 +1,9 @@
 
 package tsbridge
 
-// nomihomo 构建：不链接 mihomo（GPLv3），只保留原生协议。
-// 未迁移的协议（SSR 的 auth/obfs 组合、VMess alterId>0、TUIC UDP、
-// shadowquic/openvpn/masque 等）在这个构建里不可用，ProxyNew 返回明确错误。
+// mihomo（GPLv3）已从产物移除。Swift 侧不再调用 ProxyNew；这里只保留
+// 旧的 C 符号以免已缓存的 framework 头文件链接失败。未原生化的类型
+// 在 StreamProxyEngine 注册阶段就会明确失败，不会走到这里。
 
 import "fmt"
 

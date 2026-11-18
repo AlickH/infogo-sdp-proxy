@@ -1,7 +1,6 @@
 import Foundation
 import Network
 import Darwin
-import Tsbridge
 
 /// 本地 HTTP 代理，运行在 **NE 内**，只为系统代理提供入口。
 ///
@@ -23,8 +22,7 @@ import Tsbridge
 ///
 /// 复用 NE 已有的两套机制，不新建路径：
 /// - `RuleEngine.matchedRule` 决定这条连接属于哪个出站
-/// - 流式代理优先走 `DialerRegistry`（原生协议）；没有原生实现时走
-///   共享 `StreamProxyEngine` 的 Go 回退（socketpair + TsbridgeProxyRelay）
+/// - 流式代理只走 `DialerRegistry`（原生协议）；没有原生实现直接返回 502
 /// - DIRECT 直接建连；REJECT 回 403
 ///
 /// 隧道类引擎（WG / Tailscale）没有「给我一条流」的接口，只能收发包。
@@ -49,8 +47,6 @@ final class LocalProxyServer: @unchecked Sendable {
     /// 一会儿走隧道一会儿走代理。
     private var ruleEngine: RuleEngine?
     private var userAgentRules: [UserAgentRules.Rule]?
-    /// 共享流式引擎：本地代理没有原生 dialer 时，用它承载的 Go 回退。
-    private weak var streamEngine: StreamProxyEngine?
     /// 按需把域名解析成真实 IPv4，供 IP-CIDR/GEOIP 规则使用。
     private var resolveDirect: ((String) -> UInt32?)?
     private struct ResolvedIP { let ip: UInt32; let at: Date }
@@ -65,14 +61,12 @@ final class LocalProxyServer: @unchecked Sendable {
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
-                   streamEngine: StreamProxyEngine? = nil,
                    resolveDirect: ((String) -> UInt32?)? = nil) {
         lock.lock()
         self.ruleEngine = ruleEngine
         self.userAgentRules = uaRules
         self.skipProxy = skipProxy
         self.directRoutes = directRoutes
-        self.streamEngine = streamEngine
         self.resolveDirect = resolveDirect
         lock.unlock()
     }
@@ -806,48 +800,8 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
             }
         }
-        if let streamEngine, streamEngine.goProxyHandle(for: policy) != nil {
-            return try await goStream(policy: policy, host: host, port: port)
-        }
-        Diag.log("proxy", "策略「\(policy)」既没有原生实现也没有 Go 回退；该应用请走 TUN")
+        Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
         throw LocalProxyError.noDialer
-    }
-
-    /// Go 回退：Go 侧用 TsbridgeProxyRelay 在 socketpair 的一端搬字节，
-    /// Swift 侧把另一端包成 ByteStream 交给本地代理的 relay。
-    ///
-    /// 之前这里只查 DialerRegistry，Go-only 长尾节点在系统代理/显式代理
-    /// 入口会 502，而 TUN 路径正常。Go 桥本身已有 ProxyDial/ProxyRelay
-    /// 和 ConnClose，不需要新增导出。
-    private func goStream(policy: String, host: String, port: UInt16) async throws -> ByteStream {
-        guard let streamEngine, let handle = streamEngine.goProxyHandle(for: policy) else {
-            throw LocalProxyError.noDialer
-        }
-        let connHandle = TsbridgeProxyDial(handle, host, Int32(port), 8000)
-        guard connHandle > 0 else {
-            LatencyStore.shared.recordFailure(policy)
-            throw DialerError.transport("Go 拨号失败 \(host):\(port)")
-        }
-        var fds: [Int32] = [0, 0]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
-            TsbridgeConnClose(connHandle)
-            throw DialerError.transport("Go 回退 socketpair 失败 errno=\(errno)")
-        }
-        let swiftFD = fds[0]
-        let goFD = fds[1]
-        for fd in fds {
-            var one: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one,
-                       socklen_t(MemoryLayout<Int32>.size))
-        }
-        DispatchQueue.global(qos: .utility).async {
-            TsbridgeProxyRelay(connHandle, goFD)
-            close(goFD)
-            TsbridgeConnClose(connHandle)
-        }
-        LatencyStore.shared.recordSuccess(policy)
-        Diag.log("proxy", "本地代理 Go 回退「\(policy)」→ \(host):\(port)")
-        return FileDescriptorByteStream(fd: swiftFD)
     }
 
     /// 直连物理网卡。
@@ -869,97 +823,6 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 }
 
-/// socketpair 的 Swift 端：把 fd 包装成 ByteStream，交给本地代理的 relay。
-///
-/// 读、写各用一条串行队列：同一个串行队列会让“等数据”的 read 挡住 write，
-/// 双向转发直接互相卡死。写侧另有锁，防止并发 send 交错。
-private final class FileDescriptorByteStream: ByteStream, @unchecked Sendable {
-    private let fd: Int32
-    private let readQueue: DispatchQueue
-    private let writeQueue: DispatchQueue
-    private let writeLock = NSLock()
-    private let stateLock = NSLock()
-    private var closed = false
-
-    init(fd: Int32) {
-        self.fd = fd
-        self.readQueue = DispatchQueue(label: "sdp.local-proxy.fd.read.\(fd)")
-        self.writeQueue = DispatchQueue(label: "sdp.local-proxy.fd.write.\(fd)")
-    }
-
-    func send(_ data: Data) async throws {
-        guard !data.isEmpty else { return }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            writeQueue.async {
-                self.writeLock.lock()
-                defer { self.writeLock.unlock() }
-                var offset = 0
-                let failed: Bool = data.withUnsafeBytes { raw in
-                    guard let base = raw.baseAddress else { return false }
-                    while offset < raw.count {
-                        let n = write(self.fd, base.advanced(by: offset), raw.count - offset)
-                        if n > 0 {
-                            offset += n
-                            continue
-                        }
-                        if n < 0, errno == EINTR { continue }
-                        return true
-                    }
-                    return false
-                }
-                if failed {
-                    cont.resume(throwing: DialerError.transport(
-                        "本地代理 fd 写入失败 errno=\(errno)"))
-                } else {
-                    cont.resume()
-                }
-            }
-        }
-    }
-
-    func receive(max: Int) async throws -> Data? {
-        guard max > 0 else { return nil }
-        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-            readQueue.async {
-                var buf = [UInt8](repeating: 0, count: max)
-                while true {
-                    let n = read(self.fd, &buf, buf.count)
-                    if n > 0 {
-                        cont.resume(returning: Data(buf[0..<n]))
-                        return
-                    }
-                    if n == 0 {
-                        cont.resume(returning: nil)
-                        return
-                    }
-                    if errno == EINTR { continue }
-                    cont.resume(throwing: DialerError.transport(
-                        "本地代理 fd 读取失败 errno=\(errno)"))
-                    return
-                }
-            }
-        }
-    }
-
-    func closeWrite() async {
-        _ = shutdown(fd, SHUT_WR)
-    }
-
-    func cancel() {
-        stateLock.lock()
-        if closed { stateLock.unlock(); return }
-        closed = true
-        stateLock.unlock()
-        // 先 shutdown 唤醒阻塞中的 read/write，再 close。
-        _ = shutdown(fd, SHUT_RDWR)
-        close(fd)
-    }
-
-    deinit {
-        if !closed { close(fd) }
-    }
-}
-
 enum LocalProxyError: Error {
     case badRequest
     case rejected
@@ -970,9 +833,7 @@ enum LocalProxyError: Error {
 
 /// 把回调式的 `ProxyStream` 适配成 async 的 `ByteStream`。
 ///
-/// 两者语义一致（发送 / 接收 / 取消），只是调用风格不同。桥接层存在的
-/// 唯一理由是本地代理用 async 写起来更直白（错误能直接 throw），而
-/// 各协议的拨号器是既有实现，不改。
+/// 两者语义一致（发送 / 接收 / 取消），只是调用风格不同。
 final class ProxyStreamBridge: ByteStream, @unchecked Sendable {
     private let stream: ProxyStream
 
