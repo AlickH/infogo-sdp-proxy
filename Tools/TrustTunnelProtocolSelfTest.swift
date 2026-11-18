@@ -73,6 +73,35 @@ struct TrustTunnelProtocolSelfTest {
         check("CONNECT 无重复 user-agent",
               final.filter { $0.0 == "user-agent" }.count == 1)
 
+        // H3 的 CONNECT 头与 ALPN 选择（H3 E2E 的纯逻辑部分）。
+        let h3 = TrustTunnelProtocol.h3ConnectHeaders(
+            authority: "_udp2", username: "u", password: "p",
+            userAgent: "macOS SDP")
+        check("H3 :method 恰好一次",
+              h3.filter { $0.0 == ":method" }.count == 1)
+        check("H3 :authority 恰好一次",
+              h3.filter { $0.0 == ":authority" }.count == 1)
+        check("H3 :authority 值",
+              h3.first { $0.0 == ":authority" }?.1 == "_udp2")
+        check("H3 无 :scheme/:path",
+              !h3.contains { $0.0.hasPrefix(":scheme") || $0.0.hasPrefix(":path") })
+        check("H3 extra 无伪头",
+              h3.filter { $0.0.hasPrefix(":") }.count == 2)
+        check("H3 ALPN", TrustTunnelProtocol.alpn(quic: true) == ["h3"])
+        check("H2 ALPN", TrustTunnelProtocol.alpn(quic: false) == ["h2"])
+        check("ALPN h3 合法",
+              TrustTunnelProtocol.alpnValidationError(
+                configured: "h3", quic: true) == nil)
+        check("ALPN h2 配 quic 非法",
+              TrustTunnelProtocol.alpnValidationError(
+                configured: "h2", quic: true) != nil)
+        check("ALPN h2 配 H2 合法",
+              TrustTunnelProtocol.alpnValidationError(
+                configured: "h2", quic: false) == nil)
+        check("ALPN h3 配 H2 非法",
+              TrustTunnelProtocol.alpnValidationError(
+                configured: "h3", quic: false) != nil)
+
         check("200 成功", TrustTunnelProtocol.isSuccessStatus(200))
         check("204 成功", TrustTunnelProtocol.isSuccessStatus(204))
         check("403 失败", !TrustTunnelProtocol.isSuccessStatus(403))

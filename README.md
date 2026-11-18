@@ -359,7 +359,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 按配置档案的节点建引擎 |
 | `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
 | `ne/Proxy/SDP/SDPDialer.swift` | SDP 拨号器：TLS + SOCKS5 + auth + CONNECT；由共享流式引擎调度 |
-| `ne/Proxy/TrustTunnel/TrustTunnelDialer.swift` | TrustTunnel 原生客户端：HTTP/2 CONNECT + Basic auth + TCP；`udp: true` 才启用 UDP `_udp2`；`quic: true`（H3）在注册阶段明确拒绝 |
+| `ne/Proxy/TrustTunnel/TrustTunnelDialer.swift` | TrustTunnel 原生客户端：HTTP/2 或 HTTP/3 CONNECT + Basic auth + TCP；`udp: true` 才启用 UDP `_udp2`；`quic: true` 走 ALPN h3 |
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
 | `ne/Merged/TSEngine.swift` | Tailscale 引擎：`TSBridgeRuntime(ownsFlow: false)` + `Tsbridge` framework |
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |

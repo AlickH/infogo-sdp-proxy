@@ -241,7 +241,7 @@ ne/Proxy/SDP/              ← 已整理
 | `SDP/` | Gateway / RuleStore / SDPDialer / TokenRefresher / PolicyRefresher |
 | `Hysteria/` | v1+v2 共 7 个文件（含 QUICC C++ 桥接） |
 | `MASQUE/` | 9 个文件（含 C/C++ 与 Swift 混合） |
-| `TrustTunnel/` | Dialer + 纯协议（H2 CONNECT / UDP 分帧） |
+| `TrustTunnel/` | Dialer + 纯协议（H2/H3 CONNECT / UDP 分帧） |
 | `Shadowsocks/` | 含 2022 变体与 UDP 传输 |
 | `Trojan/` `VLESS/` `VMess/` `Snell/` `AnyTLS/` `Sudoku/` `Mieru/` `ShadowQUIC/` `Reality/` `SSH/` `HTTP2/` `KCPTun/` | 各自的完整实现 |
 | 平铺单文件 | `HTTPProxyDialer` / `SOCKS5Dialer` / `SSRDialer` / `TUICDialer` — 无需分包 |

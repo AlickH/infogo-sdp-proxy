@@ -52,6 +52,37 @@ enum TrustTunnelProtocol {
         return headers
     }
 
+    /// H3 的完整 CONNECT 头。`:method`/`:authority` 由这里唯一负责，
+    /// 其余字段复用 `extraConnectHeaders`。
+    static func h3ConnectHeaders(authority: String, username: String,
+                                 password: String, userAgent: String)
+        -> [(String, String)] {
+        var headers: [(String, String)] = [
+            (":method", "CONNECT"),
+            (":authority", authority),
+        ]
+        headers.append(contentsOf: extraConnectHeaders(
+            username: username, password: password, userAgent: userAgent))
+        return headers
+    }
+
+    /// ALPN 校验。返回 nil 表示合法，否则是给日志/配置错误用的说明。
+    static func alpnValidationError(configured: String, quic: Bool) -> String? {
+        let alpn = configured.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !alpn.isEmpty else { return nil }
+        let required = quic ? "h3" : "h2"
+        guard alpn.contains(required) else {
+            return quic
+                ? "trusttunnel quic 模式需要 alpn 包含 h3（当前 alpn=\(configured)）"
+                : "trusttunnel H2 模式需要 alpn 包含 h2（当前 alpn=\(configured)）"
+        }
+        return nil
+    }
+
+    /// 实际使用的 ALPN：H3 固定 h3，H2 固定 h2。`client-fingerprint`/ECH
+    /// 尚未接线，但 ALPN 不能由用户配置随意改。
+    static func alpn(quic: Bool) -> [String] { quic ? ["h3"] : ["h2"] }
+
     /// HTTP CONNECT 成功状态。TrustTunnel 服务端正常返回 200。
     static func isSuccessStatus(_ status: Int) -> Bool {
         status >= 200 && status < 300

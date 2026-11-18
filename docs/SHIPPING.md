@@ -32,10 +32,11 @@ NOTARIZE=0 ./scripts/sign-app-lite.sh
   Network Extension 能力/Developer ID profile，这要 ASC API（被团队协议阻塞）
   或 Xcode/门户手工改。当前本机回退到 Development 构建可正常起 NE。
 
-> 2026-11-18：原生 TrustTunnel（H2 + TCP/UDP）已接入；mihomo 回退已删除。
+> 2026-11-18：原生 TrustTunnel（H2/H3 + TCP/UDP）已接入；mihomo 回退已删除。
+> 公网 E2E：官方 endpoint（Ali VPS）→ AWS echo，H3 TCP/UDP 均通过。
 > SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0。
 
-未原生化、会明确报错/不注册的变体：TrustTunnel H3、VMess http-upgrade/early data、
+未原生化、会明确报错/不注册的变体：VMess http-upgrade/early data、
 VLESS XHTTP、SSR 非 origin/plain、Snell 部分 obfs/v6 模式、部分 SS plugin、
 Mieru 非 TCP、TUIC 部分变体。
 
@@ -60,7 +61,7 @@ Mieru 非 TCP、TUIC 部分变体。
 6. 日志：`~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/sdpne.log`
    查 `[proxy]`/`[xray]` 以及 `[hysteria]`/`[snell]`（原生拨号器日志）是否有失败。
 7. 半关闭 / 大文件：下载一个 >50MB 文件，确认不中断。
-8. 未原生化的变体：选一个 TrustTunnel `quic: true`（H3）或 VMess `v2ray-http-upgrade` 节点，应明确失败/不注册，不应静默直连。
+8. 未原生化的变体：选一个 VMess `v2ray-http-upgrade` 节点，应明确失败/不注册，不应静默直连。
 9. 切回 Surge 前先停 SDP 隧道，避免双 TUN 抢路由。
 
 ## 4. 已自动化验证的部分

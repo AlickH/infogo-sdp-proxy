@@ -46,7 +46,7 @@ strings Vendor/Tsbridge.xcframework/macos-arm64_x86_64/Tsbridge.framework/Versio
 strings <SDPNE> | grep -c 'metacubex/mihomo'                      # 0
 ```
 
-2026-11-18 实测：SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0；
+2026-11-18 实测：SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0；TrustTunnel H3（官方 endpoint，Ali VPS → AWS echo）公网 TCP/UDP E2E 通过；
 `Vendor/Tsbridge`（lite）`metacubex/mihomo` = 0。
 
 许可证文本：`Vendor/zerotier-go-LICENSE`、`Vendor/Hysteria-LICENSE`、
@@ -67,7 +67,6 @@ strings <SDPNE> | grep -c 'metacubex/mihomo'                      # 0
 
 以下类型/变体没有原生实现，注册阶段会明确失败（不再静默走 mihomo）：
 
-- TrustTunnel `quic: true`（H3）尚未实现：`supports()` 直接返回 false，节点在注册阶段被拒绝（不会注册成功后再在连接时报错）；H2 CONNECT + TCP 已原生，UDP 需要显式 `udp: true`；
 - VMess `v2ray-http-upgrade` / early data；
 - VLESS XHTTP、部分 flow/REALITY 组合；
 - Trojan 的部分 network；

@@ -1,10 +1,10 @@
 import Foundation
 
-/// 原生 TrustTunnel 客户端（HTTP/2 CONNECT）。
+/// 原生 TrustTunnel 客户端（HTTP/2 / HTTP/3 CONNECT）。
 ///
 /// 协议：https://github.com/trusttunnel/trusttunnel （Apache-2.0）。
-/// 当前实现 H2（ALPN h2）+ TCP + UDP `_udp2`；H3（`quic: true`）明确报未实现，
-/// 不会静默降级成 H2。
+/// H2（ALPN h2）与 H3（ALPN h3，`quic: true`）都支持 TCP 与 UDP `_udp2`；
+/// `quic` 模式不会静默降级成 H2。
 final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["trusttunnel"] }
 
@@ -23,6 +23,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
 
     private let lock = NSLock()
     private var client: HTTP2Client?
+    private var h3Client: TrustTunnelH3Client?
 
     private static let logPrefix = "trusttunnel"
 
@@ -49,8 +50,9 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             error = "trusttunnel 需要 server"
         } else if port == 0 {
             error = "trusttunnel 需要 port"
-        } else if !alpn.isEmpty && !quic && !alpn.contains("h2") {
-            error = "trusttunnel 当前只实现 H2；alpn=\(alpn) 未包含 h2"
+        } else {
+            error = TrustTunnelProtocol.alpnValidationError(
+                configured: alpn, quic: quic)
         }
 
         self.server = server
@@ -73,15 +75,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         guard !server.isEmpty,
               let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
               port > 0 else { return false }
-        if config.bool("quic") {
-            Diag.log("trusttunnel",
-                     "quic: true（H3）尚未实现；当前只支持 H2，节点拒绝注册")
-            return false
-        }
+        let quic = config.bool("quic")
         let alpn = (config["alpn"] ?? "").lowercased()
-        if !alpn.isEmpty && !alpn.contains("h2") {
-            Diag.log("trusttunnel",
-                     "alpn=\(alpn) 不含 h2；当前只支持 H2，节点拒绝注册")
+        if let error = TrustTunnelProtocol.alpnValidationError(
+            configured: alpn, quic: quic) {
+            Diag.log("trusttunnel", error + "；节点拒绝注册")
             return false
         }
         return true
@@ -96,7 +94,7 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        guard configError == nil, udpEnabled, !quic else { return nil }
+        guard configError == nil, udpEnabled else { return nil }
         let openQueue = DispatchQueue(label: "trusttunnel.udp.open")
         let semaphore = DispatchSemaphore(value: 0)
         let box = StreamBox()
@@ -130,13 +128,6 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             queue.async { completion(.failure(DialerError.badConfig(configError))) }
             return
         }
-        if quic {
-            queue.async {
-                completion(.failure(DialerError.badConfig(
-                    "TrustTunnel H3（quic: true）尚未实现；当前只支持 H2")))
-            }
-            return
-        }
         if !clientFingerprint.isEmpty {
             Diag.log(Self.logPrefix, "client-fingerprint 尚未实现，已忽略（连接仍用系统 TLS）")
         }
@@ -146,16 +137,47 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
 
         let connectAuthority = authority
             ?? TrustTunnelProtocol.authority(host: host, port: port)
-        let headers = TrustTunnelProtocol.extraConnectHeaders(
-            username: username, password: password,
-            userAgent: "macOS SDP")
-        let c = preparedClient()
-        c.openConnect(authority: connectAuthority, extraHeaders: headers) { result in
+        if quic {
+            openH3Stream(authority: connectAuthority,
+                         queue: queue, completion: completion)
+        } else {
+            let extraHeaders = TrustTunnelProtocol.extraConnectHeaders(
+                username: username, password: password,
+                userAgent: "macOS SDP")
+            let c = preparedClient()
+            c.openConnect(authority: connectAuthority,
+                          extraHeaders: extraHeaders) { result in
+                switch result {
+                case .failure(let error):
+                    queue.async {
+                        completion(.failure(DialerError.transport(
+                            "TrustTunnel H2 CONNECT \(connectAuthority) 失败：\(error.localizedDescription)")))
+                    }
+                case .success(let request):
+                    let stream = TrustTunnelStream(request: request, queue: queue)
+                    stream.start { result in
+                        completion(result)
+                    }
+                }
+            }
+        }
+    }
+
+    private func openH3Stream(
+        authority: String,
+        queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void
+    ) {
+        let headers = TrustTunnelProtocol.h3ConnectHeaders(
+            authority: authority, username: username,
+            password: password, userAgent: "macOS SDP")
+        let client = preparedH3Client()
+        client.openConnect(headers: headers) { result in
             switch result {
             case .failure(let error):
                 queue.async {
                     completion(.failure(DialerError.transport(
-                        "TrustTunnel CONNECT \(connectAuthority) 失败：\(error.localizedDescription)")))
+                        "TrustTunnel H3 CONNECT \(authority) 失败：\(error.localizedDescription)")))
                 }
             case .success(let request):
                 let stream = TrustTunnelStream(request: request, queue: queue)
@@ -183,6 +205,167 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         client = fresh
         return fresh
     }
+
+    private func preparedH3Client() -> TrustTunnelH3Client {
+        lock.lock()
+        defer { lock.unlock() }
+        if let h3Client { return h3Client }
+        let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
+                                        skipVerify: skipCertVerify)
+        fresh.onFailure = { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if self.h3Client === fresh { self.h3Client = nil }
+            self.lock.unlock()
+        }
+        h3Client = fresh
+        return fresh
+    }
+}
+
+private protocol TrustTunnelRequest: AnyObject {
+    func install(onHeaders: @escaping ([(String, String)]) -> Void,
+                 onBody: @escaping (Data) -> Void,
+                 onFailure: @escaping (Error) -> Void,
+                 onFinish: @escaping () -> Void)
+    func sendBody(_ data: Data, completion: @escaping (Error?) -> Void)
+    func finishSend()
+    func cancel()
+}
+
+extension HTTP2Request: TrustTunnelRequest {}
+
+/// 把 `HTTP3Request` 的带 datagram 的 install 收窄成和 H2 一致的接口。
+private final class TrustTunnelH3Request: TrustTunnelRequest, @unchecked Sendable {
+    private let request: HTTP3Request
+
+    init(_ request: HTTP3Request) {
+        self.request = request
+    }
+
+    func install(onHeaders: @escaping ([(String, String)]) -> Void,
+                 onBody: @escaping (Data) -> Void,
+                 onFailure: @escaping (Error) -> Void,
+                 onFinish: @escaping () -> Void) {
+        request.install(onHeaders: onHeaders, onBody: onBody,
+                        onDatagram: { _ in }, onFailure: onFailure,
+                        onFinish: onFinish)
+    }
+
+    func sendBody(_ data: Data, completion: @escaping (Error?) -> Void) {
+        request.sendBody(data, completion: completion)
+    }
+
+    func finishSend() {
+        request.finishSend()
+    }
+
+    func cancel() {
+        request.cancel()
+    }
+}
+
+/// TrustTunnel 的 HTTP/3 连接。一条 QUIC 连接承载多条请求流；
+/// `_udp2` 与 TCP 共用同一套 CONNECT 语义，只是 authority 不同。
+private final class TrustTunnelH3Client: @unchecked Sendable {
+    private let connection: SwiftQUICConnection
+    private let h3: HTTP3Client
+    private let queue: DispatchQueue
+
+    private var started = false
+    private var ready = false
+    private var failed: Error?
+    private var pending: [(headers: [(String, String)],
+                           completion: (Result<TrustTunnelRequest, Error>) -> Void)] = []
+
+    var onFailure: ((Error) -> Void)?
+
+    init(server: String, port: UInt16, sni: String, skipVerify: Bool) {
+        var configuration = SwiftQUICConnection.Configuration(
+            alpn: TrustTunnelProtocol.alpn(quic: true))
+        // rustls 会把 IP 当 SNI 视为非法扩展；只有域名形态才发送。
+        if !sni.isEmpty, !Self.isIPLiteral(sni) {
+            configuration.serverName = sni
+        }
+        configuration.insecure = skipVerify
+        configuration.idleTimeout = 60
+        configuration.handshakeTimeout = 15
+        configuration.keepAliveInterval = 20
+        configuration.initialMaxData = 16 * 1024 * 1024
+        configuration.initialMaxStreamData = 4 * 1024 * 1024
+        self.connection = SwiftQUICConnection(host: server, port: port,
+                                              configuration: configuration)
+        self.queue = connection.queue
+        self.h3 = HTTP3Client(connection: connection)
+    }
+
+    func openConnect(headers: [(String, String)],
+                     completion: @escaping (Result<TrustTunnelRequest, Error>) -> Void) {
+        queue.async {
+            if let failed = self.failed {
+                completion(.failure(failed))
+                return
+            }
+            self.pending.append((headers, completion))
+            if self.ready {
+                self.flush()
+            } else {
+                self.startIfNeeded()
+            }
+        }
+    }
+
+    private func startIfNeeded() {
+        guard !started else { return }
+        started = true
+        h3.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.queue.async { self.fail(error) }
+        }
+        h3.start { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                if let error {
+                    self.fail(error)
+                } else {
+                    self.ready = true
+                    self.flush()
+                }
+            }
+        }
+    }
+
+    private func flush() {
+        guard ready, failed == nil, !pending.isEmpty else { return }
+        let items = pending
+        pending.removeAll()
+        for item in items {
+            h3.openRequest(headers: item.headers) { result in
+                switch result {
+                case .failure(let error):
+                    item.completion(.failure(error))
+                case .success(let request):
+                    item.completion(.success(TrustTunnelH3Request(request)))
+                }
+            }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        guard failed == nil else { return }
+        failed = error
+        let items = pending
+        pending.removeAll()
+        for item in items { item.completion(.failure(error)) }
+        onFailure?(error)
+    }
+
+    private static func isIPLiteral(_ text: String) -> Bool {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, text, &v4) == 1 { return true }
+        var v6 = in6_addr()
+        return inet_pton(AF_INET6, text, &v6) == 1
+    }
 }
 
 private final class StreamBox: @unchecked Sendable {
@@ -192,7 +375,7 @@ private final class StreamBox: @unchecked Sendable {
 // MARK: - 一条 CONNECT 流
 
 private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
-    private let request: HTTP2Request
+    private let request: TrustTunnelRequest
     private let queue: DispatchQueue
     private let lock = NSLock()
     private var buffer = Data()
@@ -215,7 +398,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    init(request: HTTP2Request, queue: DispatchQueue) {
+    init(request: TrustTunnelRequest, queue: DispatchQueue) {
         self.request = request
         self.queue = queue
         request.install(
