@@ -273,6 +273,7 @@ targets:
       - path: "macapp/Core/ProfileYAML.swift"
       - path: "macapp/Core/ProxyProviderLoader.swift"
       - path: "ne/Proxy/Core/ProxyStream.swift"
+      - path: "ne/Proxy/Core/ShadowTLS.swift"
       - path: "ne/Proxy/Core/ProxyTransport.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICConnection.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICDatagram.swift"

@@ -25,6 +25,7 @@ enum SSPluginPlan: Equatable {
     case none
     case simpleObfs(mode: String, host: String)
     case v2ray(host: String, path: String, tls: Bool, skipVerify: Bool, mux: Bool)
+    case shadowTLS(host: String, password: String, skipVerify: Bool)
     case kcptun
     case unsupported(String)
 }
@@ -71,6 +72,25 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                           tls: opts.bool("tls"),
                           skipVerify: opts.bool("skip-cert-verify"),
                           mux: mux)
+        }
+        if plugin == "shadow-tls" {
+            let version = Int((opts["version"] ?? config["version"] ?? "2")
+                .trimmingCharacters(in: .whitespaces)) ?? 2
+            guard version == 3 else {
+                return .unsupported("shadow-tls version=\(version)（只支持 v3）")
+            }
+            let host = (opts["host"] ?? opts["sni"] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let password = opts["password"] ?? ""
+            guard !host.isEmpty, !password.isEmpty else {
+                return .unsupported("shadow-tls 需要 host 与 password")
+            }
+            let skip = opts.bool("skip-cert-verify") || config.bool("skip-cert-verify")
+            guard skip else {
+                return .unsupported(
+                    "shadow-tls 尚未实现目标站点证书链校验，请设置 skip-cert-verify: true")
+            }
+            return .shadowTLS(host: host, password: password, skipVerify: skip)
         }
         return .unsupported(plugin)
     }
@@ -128,6 +148,33 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         self.kcptunEnabled = KCPTunOptions.isEnabled(config: config)
         self.pluginPlan = Self.pluginPlan(config: config, maps: maps)
     }
+
+#if !SHADOWTLS_DISABLED
+    private func connectShadowTLS(host: String, pluginPassword: String,
+                                  skipVerify: Bool,
+                                  targetHost: String, targetPort: UInt16,
+                                  queue: DispatchQueue,
+                                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !server.isEmpty, port > 0 else {
+            completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
+            return
+        }
+        ShadowTLSStream(host: server, port: port, sni: host,
+                        password: pluginPassword, skipVerify: skipVerify,
+                        queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let stream):
+                self.startShadowsocks(over: stream, host: targetHost,
+                                      port: targetPort, queue: queue,
+                                      completion: completion)
+            }
+        }
+    }
+
+#endif
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
@@ -217,6 +264,19 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                          targetHost: host, targetPort: targetPort, queue: queue,
                          completion: completion)
             return
+        case .shadowTLS(let pluginHost, let pluginPassword, let skipVerify):
+#if SHADOWTLS_DISABLED
+            // 独立自检脚本不链接 RealityTLS/ShadowTLS；生产 target 永远走下面分支。
+            completion(.failure(DialerError.badConfig(
+                "该自检构建未包含 ShadowTLS，请用完整 SDPNE target")))
+            return
+#else
+            connectShadowTLS(host: pluginHost, pluginPassword: pluginPassword,
+                             skipVerify: skipVerify, targetHost: host,
+                             targetPort: targetPort, queue: queue,
+                             completion: completion)
+            return
+#endif
         case .kcptun, .none:
             break
         }

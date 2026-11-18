@@ -666,6 +666,11 @@ public:
     // 收发缓冲
     Bytes rxRaw;      // 从 socket 读入、尚未被记录层消费的原始字节
     size_t rxRawOff = 0;
+    // ShadowTLS v3：握手期间服务端把 target 的 applicationData 记录做了
+    // XOR + HMAC 包装。socket 原始字节先进入 shadowSocketRaw，解开后再进 rxRaw。
+    Bytes shadowSocketRaw;
+    size_t shadowSocketRawOff = 0;
+    Bytes shadowHMACInput;
     Bytes rxPlain;    // 待交付的明文
     size_t rxPlainOff = 0;
     Bytes txRaw;      // 待写 socket（已封好记录或裸字节）
@@ -695,12 +700,21 @@ public:
     Bytes clientFinishedKey, serverFinishedKey;
     Bytes handshakeSecret;
     Bytes serverEd25519;
+    // ShadowTLS plain-mode（不跑 REALITY 认证，只做普通 TLS 1.3 握手）
+    bool plainMode = false;
+    bool plainSkipVerify = false;
+    std::string plainPassword;
+    Bytes serverRandom;
 
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
-               Bytes publicKey, Bytes shortIdValue, std::vector<std::string> alpnValue)
+               Bytes publicKey, Bytes shortIdValue, std::vector<std::string> alpnValue,
+               bool plainModeValue = false, std::string plainPasswordValue = "",
+               bool plainSkipVerifyValue = false)
         : host(std::move(hostValue)), port(portValue), sni(std::move(sniValue)),
           serverPublicKey(std::move(publicKey)), shortId(std::move(shortIdValue)),
-          alpn(std::move(alpnValue)) {
+          alpn(std::move(alpnValue)), plainMode(plainModeValue),
+          plainSkipVerify(plainSkipVerifyValue),
+          plainPassword(std::move(plainPasswordValue)) {
         queue = dispatch_queue_create("com.alick.sdp.reality", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &kQueueKeyStorage, this, nullptr);
     }
@@ -722,6 +736,7 @@ public:
     }
     void updateReadBackpressure();
     void processHandshake();
+    void shadowUnwrapServerRecords();
     void producePlaintext();
     bool processRecord(bool &progress);
     void onHandshakeMessage(uint8_t type, const Bytes &body, const Bytes &raw);
@@ -842,8 +857,32 @@ void RTLSClient::beginHandshake() {
     hello = plan.message;
     helloRandom = plan.random;
     clientPrivateKey = plan.privateKey;
-    if (!reality_seal_session_id(serverPublicKey, shortId, clientPrivateKey, helloRandom, hello,
-                                 authKey)) {
+    if (plainMode) {
+        // ShadowTLS v3：session_id = random28 + HMAC-SHA1(password, ClientHello)[:4]。
+        // HMAC 覆盖握手消息本身（不含 TLS record header），最后 4 字节按 0 参与。
+        const size_t sidOffset = 4 + 2 + 32 + 1;
+        if (hello.size() < sidOffset + 32) {
+            fail(RTLErrorHandshake, @"ShadowTLS ClientHello session_id 长度不足");
+            return;
+        }
+        uint8_t sid[32];
+        if (RAND_bytes(sid, 28) != 1) {
+            fail(RTLErrorHandshake, @"ShadowTLS session_id 随机失败");
+            return;
+        }
+        memset(sid + 28, 0, 4);
+        memcpy(hello.data() + sidOffset, sid, 32);
+        unsigned char mac[EVP_MAX_MD_SIZE];
+        unsigned int macLen = 0;
+        HMAC(EVP_sha1(), plainPassword.data(), (int)plainPassword.size(),
+             hello.data(), hello.size(), mac, &macLen);
+        if (macLen < 4) {
+            fail(RTLErrorHandshake, @"ShadowTLS session_id HMAC 失败");
+            return;
+        }
+        memcpy(hello.data() + sidOffset + 28, mac, 4);
+    } else if (!reality_seal_session_id(serverPublicKey, shortId, clientPrivateKey, helloRandom,
+                                        hello, authKey)) {
         fail(RTLErrorHandshake, @"REALITY 认证参数计算失败");
         return;
     }
@@ -940,7 +979,11 @@ void RTLSClient::onReadable() {
         if (phase == Phase::Ready && !rawRead && unconsumedBytes() > (1u << 20)) { break; }
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
-            rxRaw.insert(rxRaw.end(), buf, buf + n);
+            if (plainMode && !ready) {
+                shadowSocketRaw.insert(shadowSocketRaw.end(), buf, buf + n);
+            } else {
+                rxRaw.insert(rxRaw.end(), buf, buf + n);
+            }
             if (n < (ssize_t)sizeof(buf)) { break; }
             continue;
         }
@@ -952,6 +995,9 @@ void RTLSClient::onReadable() {
         fail(RTLErrorSocket, [NSString stringWithFormat:@"读取失败: %s", strerror(errno)]);
         return;
     }
+    if (plainMode && !ready) {
+        shadowUnwrapServerRecords();
+    }
     if (rawRead) {
         if (rxRawOff < rxRaw.size()) {
             rxPlain.insert(rxPlain.end(), rxRaw.begin() + rxRawOff, rxRaw.end());
@@ -960,6 +1006,11 @@ void RTLSClient::onReadable() {
         }
     } else if (phase != Phase::Ready) {
         processHandshake();
+        if (plainMode && !ready && serverRandom.size() == 32 &&
+            shadowSocketRawOff < shadowSocketRaw.size()) {
+            shadowUnwrapServerRecords();
+            processHandshake();
+        }
     }
     if (failed) { return; }
     flush();
@@ -979,6 +1030,70 @@ void RTLSClient::updateReadBackpressure() {
 }
 
 /// 握手阶段：消费记录直到握手完成或数据不足。
+void RTLSClient::shadowUnwrapServerRecords() {
+    Bytes key(32);
+    unsigned int keyLen = 0;
+    // SHA256(password || serverRandom)，与 mihomo shadowtls.kdf 一致。
+    EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+    if (!mdctx) { return; }
+    if (EVP_DigestInit_ex(mdctx, EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(mdctx, plainPassword.data(), plainPassword.size()) != 1 ||
+        EVP_DigestUpdate(mdctx, serverRandom.data(), serverRandom.size()) != 1 ||
+        EVP_DigestFinal_ex(mdctx, key.data(), &keyLen) != 1 || keyLen != 32) {
+        EVP_MD_CTX_free(mdctx);
+        return;
+    }
+    EVP_MD_CTX_free(mdctx);
+
+    size_t off = shadowSocketRawOff;
+    while (off + 5 <= shadowSocketRaw.size()) {
+        uint8_t type = shadowSocketRaw[off];
+        size_t len = get16(shadowSocketRaw.data() + off + 3);
+        if (off + 5 + len > shadowSocketRaw.size()) { break; }
+        const uint8_t *body = shadowSocketRaw.data() + off + 5;
+        if (type != 0x17 || len <= 9) {
+            // ServerHello / CCS / 明文握手记录原样交给 TLS 状态机。
+            rxRaw.insert(rxRaw.end(), shadowSocketRaw.begin() + off,
+                         shadowSocketRaw.begin() + off + 5 + len);
+            off += 5 + len;
+            continue;
+        }
+        if (serverRandom.size() != 32) { break; }  // 等 ServerHello 解析
+        Bytes payload(body + 4, body + len);  // 去掉 4 字节 HMAC
+        unsigned char mac[EVP_MAX_MD_SIZE];
+        unsigned int macLen = 0;
+        HMAC_CTX *hctx = HMAC_CTX_new();
+        if (!hctx) { return; }
+        HMAC_Init_ex(hctx, plainPassword.data(), (int)plainPassword.size(),
+                     EVP_sha1(), nullptr);
+        HMAC_Update(hctx, serverRandom.data(), serverRandom.size());
+        HMAC_Update(hctx, shadowHMACInput.data(), shadowHMACInput.size());
+        HMAC_Update(hctx, payload.data(), payload.size());
+        HMAC_Final(hctx, mac, &macLen);
+        HMAC_CTX_free(hctx);
+        bool matches = macLen >= 4 && CRYPTO_memcmp(mac, body, 4) == 0;
+        if (!matches) {
+            fail(RTLErrorHandshake, @"ShadowTLS v3 握手记录 HMAC 校验失败");
+            return;
+        }
+        shadowHMACInput.insert(shadowHMACInput.end(), payload.begin(), payload.end());
+        for (size_t i = 0; i < payload.size(); i++) {
+            payload[i] ^= key[i % key.size()];
+        }
+        uint8_t hdr[5] = {0x17, 0x03, 0x03,
+                          (uint8_t)(payload.size() >> 8),
+                          (uint8_t)(payload.size() & 0xff)};
+        rxRaw.insert(rxRaw.end(), hdr, hdr + 5);
+        rxRaw.insert(rxRaw.end(), payload.begin(), payload.end());
+        off += 5 + len;
+    }
+    shadowSocketRawOff = off;
+    if (shadowSocketRawOff == shadowSocketRaw.size()) {
+        shadowSocketRaw.clear();
+        shadowSocketRawOff = 0;
+    }
+}
+
 void RTLSClient::processHandshake() {
     while (!failed && phase != Phase::Ready) {
         bool progress = false;
@@ -1178,6 +1293,7 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         fail(RTLErrorHandshake, @"ServerHello session_id 回显不匹配");
         return;
     }
+    serverRandom.assign(p + 2, p + 34);
     const uint8_t *cs = p + 35 + sidLen;
     suite = get16(cs);
     if (cs[2] != 0) {
@@ -1312,6 +1428,14 @@ void RTLSClient::onCertificate(const Bytes &body) {
         fail(RTLErrorProtocol, @"证书越界");
         return;
     }
+    if (plainMode) {
+        if (!plainSkipVerify) {
+            fail(RTLErrorHandshake, @"ShadowTLS 目前只支持 skip-cert-verify");
+            return;
+        }
+        RTLLog(@"ShadowTLS 跳过目标证书校验");
+        return;
+    }
     int rc = reality_verify_cert(body.data() + off, certLen, authKey, serverEd25519);
     if (rc < 0) {
         fail(RTLErrorHandshake, @"临时证书解析失败");
@@ -1326,6 +1450,14 @@ void RTLSClient::onCertificate(const Bytes &body) {
 }
 
 void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
+    if (plainMode) {
+        // skip-cert-verify 下不校验目标站点签名；TLS Finished 仍会校验握手完整性。
+        if (!plainSkipVerify) {
+            fail(RTLErrorHandshake, @"ShadowTLS 目前只支持 skip-cert-verify");
+        }
+        (void)body; (void)raw;
+        return;
+    }
     if (body.size() < 4 || serverEd25519.size() != 32) {
         fail(RTLErrorProtocol, @"CertificateVerify 格式错误");
         return;
@@ -1387,6 +1519,12 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     if (failed) { return; }
     phase = Phase::Ready;
     ready = true;
+    if (plainMode) {
+        // ShadowTLS v3 在 TLS 握手后立即切到自定义 TLS 记录层；
+        // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
+        rawRead = true;
+        rawWrite = true;
+    }
     if (timer) {
         dispatch_source_cancel(timer);
         timer = nullptr;
@@ -1618,6 +1756,46 @@ void RTLSClient::drainRead() {
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
     return self;
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+             shadowTLSPassword:(NSString *)password
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify {
+    self = [super init];
+    if (self) {
+        std::vector<std::string> protos;
+        for (NSString *item in alpn) {
+            if (item.length > 0 && item.length <= 255) { protos.push_back(item.UTF8String); }
+        }
+        if (protos.empty()) {
+            protos.push_back("h2");
+            protos.push_back("http/1.1");
+        }
+        _impl = std::make_shared<RTLSClient>(
+            host.UTF8String ?: "", port, sni.UTF8String ?: "",
+            Bytes(), Bytes(), protos, true, password.UTF8String ?: "",
+            skipVerify ? true : false);
+        auto impl = _impl;
+        dispatch_async(impl->queue, ^{ impl->start(); });
+    }
+    return self;
+}
+
+- (NSData *)serverRandom {
+    auto impl = _impl;
+    if (!impl) { return nil; }
+    __block NSData *value = nil;
+    void (^work)(void) = ^{
+        if (!impl->serverRandom.empty()) {
+            value = [NSData dataWithBytes:impl->serverRandom.data()
+                                   length:impl->serverRandom.size()];
+        }
+    };
+    if (impl->onQueue()) { work(); } else { dispatch_sync(impl->queue, work); }
+    return value;
 }
 
 - (BOOL)ready {

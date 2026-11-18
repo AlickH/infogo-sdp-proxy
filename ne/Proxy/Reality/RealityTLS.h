@@ -73,6 +73,20 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
                    publicKey:(NSData *)publicKey
                      shortId:(nullable NSData *)shortId
                         alpn:(nullable NSArray<NSString *> *)alpn NS_DESIGNATED_INITIALIZER;
+
+/// ShadowTLS v3 用的普通 TLS 1.3 握手模式：不跑 REALITY 认证，
+/// 生成自定义 session_id，握手后可用 switchToRaw* 取裸 socket。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+             shadowTLSPassword:(NSString *)password
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+    NS_SWIFT_NAME(init(host:port:sni:shadowPassword:alpn:skipVerify:))
+    NS_DESIGNATED_INITIALIZER;
+
+/// ShadowTLS 握手拿到的 ServerHello random（32 字节）。
+@property (nonatomic, readonly, copy, nullable) NSData *serverRandom;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 发送明文字节（内部按 TLS 记录分片）。completion 在真正写入 socket 后执行。

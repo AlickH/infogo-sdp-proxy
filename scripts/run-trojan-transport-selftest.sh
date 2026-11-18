@@ -72,7 +72,7 @@ extension ProxyDialer {
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
 EOF
-swiftc -O -swift-version 5 -parse-as-library \
+swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     -I ne/Proxy/Reality -F "$FW" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
