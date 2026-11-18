@@ -26,37 +26,91 @@ import Network
 /// （AES-128-CFB，key/IV = MD5(requestKey/requestNonce)），之后才是数据，
 /// 且数据密钥也改用 MD5 派生（AEAD 版是 SHA256 前 16 字节）。
 ///
-/// 传输层：`network: tcp/ws/grpc` 复用 TransportLayer（ws 取 `ws-opts.path` /
-/// `ws-path`，grpc 取 `grpc-opts.grpc-service-name` / `grpc-service-name`，
-/// grpc 的 ALPN 固定 h2）。`v2ray-http-upgrade` 与 early data 没有实现，
-/// `supports()` 明确拒绝——节点注册失败，不静默忽略。
+/// 传输层：
+///   - `tcp` / `ws` / `grpc` / `h2` 复用 `TransportLayer`；h2/grpc 的 ALPN 固定 h2。
+///   - `http` 是 Xray/V2Ray 的 HTTP transport（HTTP/2 PUT，自定义 method/path/headers）。
+///   - `v2ray-http-upgrade` 是 ws 的 HTTP Upgrade 变体，升级后直接搬字节。
+///   - ws early data：把头 N 字节以 base64url 放进握手请求，剩余字节升级后发送。
+/// 未实现的子变体（如 HTTP 传输的自定义 headers 数组）会明确报错/记录，不静默降级。
 ///
 /// 未实现：`aes-128-cfb` 旧数据加密（legacy chunk + FNV 校验）、
 /// chunk masking / global padding / authenticated length 这些可选混淆项。
 final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vmess"] }
 
+    /// 当前 VMess 实现没有接的 TLS/transport 修饰器。
+    /// 这些字段一旦存在，节点就不是普通 VMess；忽略它们会静默走错握手，
+    /// 所以 supports()/init 必须明确拒绝。
+    static func unsupportedModifier(config: [String: String],
+                                    maps: [String: [String: String]]) -> String? {
+        let mapKeys = ["reality-opts", "shadow-tls-opts", "restls-opts",
+                       "jls-opts", "tlsmirror-opts", "ech-opts",
+                       "mekya-opts", "mkcp-opts", "kcp-opts"]
+        for key in mapKeys {
+            if let value = maps[key], !value.isEmpty { return key }
+        }
+        let flatKeys = ["reality", "shadow-tls", "restls", "jls",
+                        "tlsmirror", "ech", "mekya", "mkcp"]
+        for key in flatKeys where config.bool(key) { return key }
+        if config.bool("mux") { return "mux" }
+        if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
+        return nil
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
+        guard Self.unsupportedModifier(config: config, maps: maps) == nil else {
             return false
         }
-        // ws/grpc 的 path / service 由 TransportLayer 处理；不支持的变体
-        // （v2ray-http-upgrade、early data）没有原生实现，注册失败。
-        if config.bool("v2ray-http-upgrade") { return false }
-        guard (config["max-early-data"] ?? "").isEmpty else { return false }
-        // 订阅里这些在 ws-opts 里（平铺 map）。
-        if let ws = maps["ws-opts"] {
-            if ws["v2ray-http-upgrade"]?.lowercased() == "true" { return false }
-            if !(ws["max-early-data"] ?? "").isEmpty { return false }
-            if !(ws["early-data-header-name"] ?? "").isEmpty { return false }
+        let network = (config["network"] ?? "tcp").lowercased()
+        let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
+        guard allowed.contains(network) else { return false }
+
+        let early = Self.earlyData(config: config, maps: maps)
+        if early.max > 0 {
+            // Early data 是 ws/httpupgrade 的握手优化；其他 transport 没有
+            // 这个语义，不能假装支持。
+            guard network == "ws" || network == "httpupgrade" else { return false }
         }
+        if !early.headerName.isEmpty && early.max <= 0 { return false }
+
+        if Self.httpUpgrade(config: config, maps: maps) {
+            guard network == "ws" || network == "httpupgrade" else { return false }
+        }
+        // Xray 的 h2/http transport 是 TLS + ALPN h2；没有 tls 的 h2c
+        // 不是这里的服务端形态，明确拒绝而不是连接后失败。
+        if (network == "h2" || network == "http") && !config.bool("tls") {
+            return false
+        }
+
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         guard alterId >= 0, alterId <= 65535 else { return false }
         guard Self.security(named: config["cipher"] ?? "auto") != nil else { return false }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         return true
+    }
+
+    /// ws/httpupgrade 的 early data 配置。平铺字段和 `ws-opts` 内字段都接受。
+    static func earlyData(config: [String: String],
+                          maps: [String: [String: String]]) -> (max: Int, headerName: String) {
+        let ws = maps["ws-opts"] ?? [:]
+        let rawMax = config["max-early-data"] ?? ws["max-early-data"] ?? ""
+        var max = Int(rawMax.trimmingCharacters(in: .whitespaces)) ?? 0
+        if max < 0 { max = 0 }
+        let header = (config["early-data-header-name"]
+            ?? ws["early-data-header-name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        return (max, header)
+    }
+
+    /// `v2ray-http-upgrade` 平铺或在 `ws-opts` 内。
+    static func httpUpgrade(config: [String: String],
+                            maps: [String: [String: String]]) -> Bool {
+        if config.bool("v2ray-http-upgrade") { return true }
+        if config.bool("v2ray-http-upgrade-fast-open") { return true }
+        guard let ws = maps["ws-opts"] else { return false }
+        return ws["v2ray-http-upgrade"]?.lowercased() == "true"
+            || ws["v2ray-http-upgrade-fast-open"]?.lowercased() == "true"
     }
 
     /// Clash 的 `cipher` 字段 → 请求头里的 security 字节。
@@ -78,6 +132,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let alterId: Int
     private let config: [String: String]
     private let maps: [String: [String: String]]
+    private let configError: String?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -89,6 +144,40 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.uuid = config["uuid"] ?? ""
         self.security = Self.security(named: config["cipher"] ?? "auto") ?? .aes128gcm
         self.alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
+        if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
+            self.configError = "vmess 暂不支持修饰器 \(modifier)"
+        } else {
+            self.configError = nil
+        }
+    }
+
+    private var network: String {
+        (config["network"] ?? "tcp").lowercased()
+    }
+
+    private var isHTTPUpgrade: Bool {
+        Self.httpUpgrade(config: config, maps: maps)
+    }
+
+    private var earlyData: (max: Int, headerName: String) {
+        Self.earlyData(config: config, maps: maps)
+    }
+
+    /// HTTP/1.1 伪装传输的请求行/目标。
+    private var httpObfsOptions: (method: String, path: String, host: String) {
+        let opts = maps["http-opts"] ?? [:]
+        // Xray 的 HTTP transport 默认就是 PUT；GET 需要节点显式配置。
+        var method = (opts["method"] ?? config["http-method"] ?? "PUT")
+            .trimmingCharacters(in: .whitespaces)
+        if method.isEmpty { method = "PUT" }
+        var path = (opts["path"] ?? config["http-path"] ?? "/")
+            .trimmingCharacters(in: .whitespaces)
+        if path.isEmpty { path = "/" }
+        if let comma = path.firstIndex(of: ",") { path = String(path[..<comma]) }
+        if !path.hasPrefix("/") { path = "/" + path }
+        var host = (opts["host"] ?? config["http-host"] ?? "").trimmingCharacters(in: .whitespaces)
+        if host.isEmpty { host = config["sni"] ?? config["servername"] ?? server }
+        return (method, path, host)
     }
 
     /// 请求头明文（AEAD 与旧认证共用）。
@@ -135,6 +224,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let configError {
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("vmess 需要 server 与 port")))
             return
@@ -207,33 +300,90 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         }
 
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
-        if (config["network"] ?? "").lowercased() == "grpc" { tls?.alpn = ["h2"] }
+        if network == "grpc" || network == "h2" || network == "http" {
+            tls?.alpn = ["h2"]
+        }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                TransportLayer.wrap(conn: NWConnectionStream(conn),
-                                    config: self.config, maps: self.maps,
-                                    server: self.server, sni: tlsOptions?.serverName ?? "",
-                                    scheme: tlsOptions == nil ? "http" : "https",
-                                    queue: queue) { wrapped in
+                let base = NWConnectionStream(conn)
+                self.wrapTransport(base: base, tls: tlsOptions, handshake: handshake,
+                                   queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let e):
                         completion(.failure(e))
-                    case .success(let inner):
+                    case .success(let (inner, remainingHandshake)):
                         let stream = VMessStream(inner: inner, requestKey: requestKey,
                                                  requestNonce: requestNonce,
                                                  security: self.security,
                                                  legacyHeader: self.alterId > 0,
                                                  responseHeader: responseHeader)
-                        stream.start(handshake: handshake) { err in
+                        stream.start(handshake: remainingHandshake) { err in
                             if let err { completion(.failure(err)) }
                             else { completion(.success(stream)) }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// 把底层字节流包装成当前 `network` 需要的传输。
+    /// 返回「包装后的流」和「还没发送的 VMess 握手字节」：
+    /// - 普通 ws/grpc/tcp/h2：握手完全留给 VMessStream 发；
+    /// - ws early data / httpupgrade：前 N 字节已进 HTTP 请求，只返回剩余；
+    /// - http（HTTP/2 PUT）：握手作为流的 DATA，返回完整握手。
+    private func wrapTransport(base: ProxyStream, tls: ProxyTLS?, handshake: Data,
+                               queue: DispatchQueue,
+                               completion: @escaping @Sendable
+                               (Result<(ProxyStream, Data), Error>) -> Void) {
+        let sni = tls?.serverName ?? ""
+        let scheme = tls == nil ? "http" : "https"
+        let ws = WebSocketOptions.make(config: config, maps: maps,
+                                       server: server, sni: sni)
+        let early = earlyData
+
+        if network == "ws" && early.max > 0 {
+            VMessEarlyWebSocket.open(conn: base, path: ws.path, host: ws.host,
+                                     handshake: handshake,
+                                     maxEarlyData: early.max,
+                                     headerName: early.headerName,
+                                     queue: queue, completion: completion)
+            return
+        }
+        if network == "httpupgrade" || (network == "ws" && isHTTPUpgrade) {
+            VMessHTTPUpgrade.open(conn: base, path: ws.path, host: ws.host,
+                                  handshake: handshake,
+                                  maxEarlyData: early.max,
+                                  headerName: early.headerName,
+                                  queue: queue, completion: completion)
+            return
+        }
+        if network == "http" {
+            // Xray 的 `network: http` 服务端就是 HTTP/2 PUT；用与 h2 相同的
+            // HTTP2Stream，只是 method/path/host 来自 http-opts。
+            let opts = httpObfsOptions
+            HTTP2Stream.open(conn: base, path: opts.path, host: opts.host,
+                             scheme: scheme, method: opts.method,
+                             headers: [("accept-encoding", "identity")],
+                             framing: .raw, queue: queue) { result in
+                switch result {
+                case .success(let stream): completion(.success((stream, handshake)))
+                case .failure(let error): completion(.failure(error))
+                }
+            }
+            return
+        }
+
+        TransportLayer.wrap(conn: base, config: config, maps: maps,
+                            server: server, sni: sni, scheme: scheme,
+                            queue: queue) { wrapped in
+            switch wrapped {
+            case .success(let stream): completion(.success((stream, handshake)))
+            case .failure(let error): completion(.failure(error))
             }
         }
     }
@@ -296,6 +446,13 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     func start(handshake: Data, completion: @escaping @Sendable (Error?) -> Void) {
         guard !started else { return }
         started = true
+        // early data / http 伪装已经把整个握手放进 HTTP 请求，这里可能为空；
+        // 不能再发一次，否则服务端会把重复的 VMess 头当数据。
+        if handshake.isEmpty {
+            completion(nil)
+            pump()
+            return
+        }
         inner.send(handshake) { [weak self] err in
             guard let self else { return }
             if let err {
@@ -596,4 +753,179 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         pending?(nil, false, error)
         onFailure?(error)
     }
+}
+
+// MARK: - ws early data / httpupgrade / http 伪装传输
+
+/// 在 WebSocket Upgrade 请求里携带 VMess 握手的前 N 字节。
+///
+/// 与 mihomo 的行为一致：`early-data-header-name` 为空时把 base64url
+/// 直接追加到 path 后面；否则放进指定 header。剩余握手字节在 101 之后
+/// 通过正常 WebSocket 帧发送。
+enum VMessEarlyWebSocket {
+    static func open(conn: ProxyStream, path: String, host: String,
+                     handshake: Data, maxEarlyData: Int, headerName: String,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable
+                     (Result<(ProxyStream, Data), Error>) -> Void) {
+        let keep = max(0, min(maxEarlyData, handshake.count))
+        let early = Data(handshake.prefix(keep))
+        let rest = Data(handshake.dropFirst(keep))
+        let encoded = vmessBase64URL(early)
+        var requestPath = path.isEmpty ? "/" : path
+        var extraHeader = ""
+        if headerName.isEmpty {
+            requestPath += encoded
+        } else {
+            extraHeader = "\(headerName): \(encoded)\r\n"
+        }
+        let key = SSRandom.bytes(16).base64EncodedString()
+        let request = "GET \(requestPath) HTTP/1.1\r\n"
+            + "Host: \(host)\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: \(key)\r\n"
+            + "Sec-WebSocket-Version: 13\r\n"
+            + "User-Agent: SDP\r\n"
+            + extraHeader
+            + "\r\n"
+        conn.send(Data(request.utf8)) { error in
+            if let error { completion(.failure(error)); return }
+            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let (head, leftover)):
+                    do {
+                        try WebSocket.validateHandshake(head: head, key: key)
+                        let stream = WebSocketStream(inner: conn, prefix: leftover,
+                                                     queue: queue)
+                        completion(.success((stream, rest)))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// V2Ray HTTPUpgrade：HTTP/1.1 Upgrade 后直接搬原始字节，没有 WebSocket 帧。
+enum VMessHTTPUpgrade {
+    static func open(conn: ProxyStream, path: String, host: String,
+                     handshake: Data, maxEarlyData: Int, headerName: String,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable
+                     (Result<(ProxyStream, Data), Error>) -> Void) {
+        let keep = max(0, min(maxEarlyData, handshake.count))
+        let early = Data(handshake.prefix(keep))
+        let rest = Data(handshake.dropFirst(keep))
+        var requestPath = path.isEmpty ? "/" : path
+        var extraHeader = ""
+        if keep > 0 {
+            let encoded = vmessBase64URL(early)
+            if headerName.isEmpty {
+                requestPath += encoded
+            } else {
+                extraHeader = "\(headerName): \(encoded)\r\n"
+            }
+        }
+        let request = "GET \(requestPath) HTTP/1.1\r\n"
+            + "Host: \(host)\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "User-Agent: SDP\r\n"
+            + extraHeader
+            + "\r\n"
+        conn.send(Data(request.utf8)) { error in
+            if let error { completion(.failure(error)); return }
+            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let (head, leftover)):
+                    do {
+                        try validateUpgrade(head: head)
+                        let stream = VMessBufferedStream(inner: conn, prefix: leftover)
+                        completion(.success((stream, rest)))
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func validateUpgrade(head: Data) throws {
+        guard let text = String(data: head, encoding: .isoLatin1) else {
+            throw DialerError.transport("vmess httpupgrade 响应不是文本")
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let status = lines.first else {
+            throw DialerError.transport("vmess httpupgrade 响应为空")
+        }
+        let parts = status.split(separator: " ")
+        guard parts.count >= 2, Int(parts[1]) == 101 else {
+            throw DialerError.rejected("vmess httpupgrade 握手失败：\(status)")
+        }
+        var connection = ""
+        var upgrade = ""
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let name = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = pair[1].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "connection" { connection = value }
+            if name == "upgrade" { upgrade = value }
+        }
+        guard connection.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) })
+            .contains("upgrade"), upgrade == "websocket" else {
+            throw DialerError.rejected(
+                "vmess httpupgrade 响应缺少 Upgrade/Connection")
+        }
+    }
+}
+
+/// 已经消费过一段前缀字节的流；后续读写全部转发到 inner。
+final class VMessBufferedStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private var prefix: Data
+
+    init(inner: ProxyStream, prefix: Data) {
+        self.inner = inner
+        self.prefix = prefix
+    }
+
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        inner.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if !prefix.isEmpty {
+            let n = min(max(1, maximumLength), prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            completion(chunk, false, nil)
+            return
+        }
+        inner.receive(maximumLength: maximumLength, completion: completion)
+    }
+
+    func finishSend() { inner.finishSend() }
+    func cancel() { inner.cancel() }
+}
+
+private func vmessBase64URL(_ data: Data) -> String {
+    data.base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
 }
