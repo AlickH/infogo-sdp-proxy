@@ -27,7 +27,10 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     private var h3Clients: [TrustTunnelH3Client] = []
     private var roundRobin = 0
     private let maxConnections: Int
+    private let minStreams: Int
+    private let maxStreams: Int
     private let healthCheckEnabled: Bool
+    private var h2Active: [ObjectIdentifier: Int] = [:]
     private var healthTimer: DispatchSourceTimer?
     private let healthQueue = DispatchQueue(label: "trusttunnel.health")
 
@@ -78,9 +81,20 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         self.clientFingerprint = fingerprint
         self.echOptions = ech
         self.configError = error
-        let maxConnections = Int((config["max-connections"] ?? "")
-            .trimmingCharacters(in: .whitespaces)) ?? 1
-        self.maxConnections = min(max(1, maxConnections), 16)
+        var maxConnections = Int((config["max-connections"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 0
+        var minStreams = Int((config["min-streams"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 0
+        var maxStreams = Int((config["max-streams"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 0
+        if maxConnections == 0 && minStreams == 0 && maxStreams == 0 {
+            // mihomo PoolClient 的默认值。
+            maxConnections = 8
+            minStreams = 5
+        }
+        self.maxConnections = max(0, min(maxConnections, 32))
+        self.minStreams = max(0, minStreams)
+        self.maxStreams = max(0, maxStreams)
         self.healthCheckEnabled = config.bool("health-check")
         if healthCheckEnabled {
             startHealthTimer()
@@ -177,16 +191,20 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                 username: username, password: password,
                 userAgent: "macOS SDP")
             let c = preparedClient()
+            noteH2Start(c)
             c.openConnect(authority: connectAuthority,
                           extraHeaders: extraHeaders) { result in
                 switch result {
                 case .failure(let error):
+                    self.noteH2End(c)
                     queue.async {
                         completion(.failure(DialerError.transport(
                             "TrustTunnel H2 CONNECT \(connectAuthority) 失败：\(error.localizedDescription)")))
                     }
                 case .success(let request):
-                    let stream = TrustTunnelStream(request: request, queue: queue)
+                    let stream = TrustTunnelStream(
+                        request: request, queue: queue,
+                        onClose: { [weak self] in self?.noteH2End(c) })
                     stream.start { result in
                         completion(result)
                     }
@@ -220,42 +238,80 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    /// 按 `max-connections` 懒创建 H2 连接，轮询复用。
+    /// 按 mihomo PoolClient 的语义选 H2 连接：优先负载最低的；
+    /// 连接数未满且当前连接超过 min-streams 时新建。
     private func preparedClient() -> HTTP2Client {
         lock.lock()
-        if clients.count < maxConnections {
-            let fresh = HTTP2Client(host: server, port: port, sni: sni,
-                                    privateKeyDER: nil, certificateDER: nil,
-                                    pinnedServerKeyDER: nil,
-                                    skipVerify: skipCertVerify)
-            fresh.onFailure = { [weak self] _ in self?.dropH2(fresh) }
+        if clients.isEmpty {
+            let fresh = makeH2Client()
             clients.append(fresh)
         }
-        let index = roundRobin % clients.count
-        roundRobin &+= 1
-        let selected = clients[index]
+        let selected = clients.min { a, b in
+            (h2Active[ObjectIdentifier(a)] ?? 0) < (h2Active[ObjectIdentifier(b)] ?? 0)
+        } ?? clients[0]
+        let count = h2Active[ObjectIdentifier(selected)] ?? 0
+        if count == 0 {
+            lock.unlock()
+            return selected
+        }
+        if maxConnections > 0 {
+            if clients.count >= maxConnections || count < minStreams {
+                lock.unlock()
+                return selected
+            }
+        } else if maxStreams > 0 && count < maxStreams {
+            lock.unlock()
+            return selected
+        }
+        let fresh = makeH2Client()
+        clients.append(fresh)
         lock.unlock()
-        return selected
+        return fresh
     }
 
+    private func makeH2Client() -> HTTP2Client {
+        let fresh = HTTP2Client(host: server, port: port, sni: sni,
+                                privateKeyDER: nil, certificateDER: nil,
+                                pinnedServerKeyDER: nil,
+                                skipVerify: skipCertVerify)
+        fresh.onFailure = { [weak self] _ in self?.dropH2(fresh) }
+        return fresh
+    }
+
+    /// H3 先保持单连接多 stream；池化只在 H2 做，避免 QUIC 连接数不可控。
     private func preparedH3Client() -> TrustTunnelH3Client {
         lock.lock()
-        if h3Clients.count < maxConnections {
-            let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
-                                            skipVerify: skipCertVerify)
-            fresh.onFailure = { [weak self] _ in self?.dropH3(fresh) }
-            h3Clients.append(fresh)
+        if let existing = h3Clients.first {
+            lock.unlock()
+            return existing
         }
-        let index = roundRobin % h3Clients.count
-        roundRobin &+= 1
-        let selected = h3Clients[index]
+        let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
+                                        skipVerify: skipCertVerify)
+        fresh.onFailure = { [weak self] _ in self?.dropH3(fresh) }
+        h3Clients.append(fresh)
         lock.unlock()
-        return selected
+        return fresh
+    }
+
+    private func noteH2Start(_ client: HTTP2Client) {
+        lock.lock()
+        let key = ObjectIdentifier(client)
+        h2Active[key] = (h2Active[key] ?? 0) + 1
+        lock.unlock()
+    }
+
+    private func noteH2End(_ client: HTTP2Client) {
+        lock.lock()
+        let key = ObjectIdentifier(client)
+        let n = (h2Active[key] ?? 1) - 1
+        if n <= 0 { h2Active.removeValue(forKey: key) } else { h2Active[key] = n }
+        lock.unlock()
     }
 
     private func dropH2(_ client: HTTP2Client) {
         lock.lock()
         clients.removeAll { $0 === client }
+        h2Active.removeValue(forKey: ObjectIdentifier(client))
         lock.unlock()
         client.close()
     }
@@ -287,15 +343,23 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     private func checkH2(_ client: HTTP2Client) {
         let headers = TrustTunnelProtocol.extraConnectHeaders(
             username: username, password: password, userAgent: "macOS SDP")
+        let once = HealthOnce()
+        let timeout = DispatchWorkItem { [weak self, weak client] in
+            guard let self, let client, once.fire() else { return }
+            self.dropH2(client)
+        }
+        healthQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
         client.openConnect(authority: TrustTunnelProtocol.healthCheckMagicAddress,
-                           extraHeaders: headers) { [weak self] result in
-            guard let self else { return }
+                           extraHeaders: headers) { [weak self, weak client] result in
+            guard let self, let client else { return }
             switch result {
             case .failure:
-                self.dropH2(client)
+                if once.fire() { timeout.cancel(); self.dropH2(client) }
             case .success(let request):
                 request.install(
                     onHeaders: { fields in
+                        guard once.fire() else { return }
+                        timeout.cancel()
                         let status = fields.first { $0.0 == ":status" }
                             .flatMap { Int($0.1) } ?? 0
                         request.cancel()
@@ -304,7 +368,9 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                         }
                     },
                     onBody: { _ in },
-                    onFailure: { _ in self.dropH2(client) },
+                    onFailure: { _ in
+                        if once.fire() { timeout.cancel(); self.dropH2(client) }
+                    },
                     onFinish: {})
             }
         }
@@ -314,14 +380,22 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         let headers = TrustTunnelProtocol.h3ConnectHeaders(
             authority: TrustTunnelProtocol.healthCheckMagicAddress,
             username: username, password: password, userAgent: "macOS SDP")
-        client.openConnect(headers: headers) { [weak self] result in
-            guard let self else { return }
+        let once = HealthOnce()
+        let timeout = DispatchWorkItem { [weak self, weak client] in
+            guard let self, let client, once.fire() else { return }
+            self.dropH3(client)
+        }
+        healthQueue.asyncAfter(deadline: .now() + 5, execute: timeout)
+        client.openConnect(headers: headers) { [weak self, weak client] result in
+            guard let self, let client else { return }
             switch result {
             case .failure:
-                self.dropH3(client)
+                if once.fire() { timeout.cancel(); self.dropH3(client) }
             case .success(let request):
                 request.install(
                     onHeaders: { fields in
+                        guard once.fire() else { return }
+                        timeout.cancel()
                         let status = fields.first { $0.0 == ":status" }
                             .flatMap { Int($0.1) } ?? 0
                         request.cancel()
@@ -330,10 +404,24 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
                         }
                     },
                     onBody: { _ in },
-                    onFailure: { _ in self.dropH3(client) },
+                    onFailure: { _ in
+                        if once.fire() { timeout.cancel(); self.dropH3(client) }
+                    },
                     onFinish: {})
             }
         }
+    }
+}
+
+/// health-check 的单次完成标记：超时与响应只能有一个生效。
+private final class HealthOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func fire() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 
@@ -503,6 +591,8 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     private var openCompletion: ((Result<ProxyStream, Error>) -> Void)?
     private var waiting: ((Data?, Bool, Error?) -> Void)?
     private var timeoutWorkItem: DispatchWorkItem?
+    private var onClose: (() -> Void)?
+    private var didClose = false
 
     private var _onFailure: ((Error) -> Void)?
     var onFailure: ((Error) -> Void)? {
@@ -516,14 +606,26 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    init(request: TrustTunnelRequest, queue: DispatchQueue) {
+    init(request: TrustTunnelRequest, queue: DispatchQueue,
+         onClose: (() -> Void)? = nil) {
         self.request = request
         self.queue = queue
+        self.onClose = onClose
         request.install(
             onHeaders: { [weak self] fields in self?.receiveHeaders(fields) },
             onBody: { [weak self] data in self?.receiveBody(data) },
             onFailure: { [weak self] error in self?.fail(error) },
             onFinish: { [weak self] in self?.receiveFinish() })
+    }
+
+    private func notifyClose() {
+        lock.lock()
+        if didClose { lock.unlock(); return }
+        didClose = true
+        let handler = onClose
+        onClose = nil
+        lock.unlock()
+        handler?()
     }
 
     func start(completion: @escaping (Result<ProxyStream, Error>) -> Void) {
@@ -603,6 +705,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             } else {
                 self.lock.unlock()
             }
+            self.notifyClose()
         }
     }
 
@@ -623,6 +726,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             if let open { open(.failure(error)) }
             if let waiting { waiting(nil, false, error) }
             handler?(error)
+            self.notifyClose()
         }
     }
 
@@ -685,6 +789,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
                 open(.failure(DialerError.transport("TrustTunnel 连接已取消")))
             }
             waiting?(nil, true, nil)
+            self.notifyClose()
         }
         if !alreadyClosed { request.cancel() }
     }
