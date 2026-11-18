@@ -48,6 +48,8 @@ enum HTTP1Engine {
         /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
         /// 上限再落盘，因此默认关闭。
         var bodyStore: BodyStore?
+        /// 头存储（含敏感头脱敏）；nil 表示不存头。
+        var headerStore: HeaderStore?
         var log: @Sendable (String) -> Void
     }
 
@@ -127,6 +129,13 @@ enum HTTP1Engine {
             if hit.policy.uppercased() == "REJECT" {
                 _ = try? await client.send(Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
                 if let transactionID {
+                    // 403 是我们自己生成的响应，不把头当源站响应存；只留请求头，
+                    // 用来判断「客户端到底发了什么请求被拦」。
+                    storeHeaders(transactionID: transactionID,
+                                 store: options.store,
+                                 headerStore: options.headerStore,
+                                 request: head.headers.map { (name: $0.name, value: $0.value) },
+                                 response: [])
                     options.store?.finish(transactionID,
                                           response: .init(status: 403, contentType: nil,
                                                           declaredLength: 0, isChunked: false),
@@ -151,6 +160,11 @@ enum HTTP1Engine {
             options.log("上游连接失败 \(host):\(port)：\(error)")
             _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             if let transactionID {
+                storeHeaders(transactionID: transactionID,
+                             store: options.store,
+                             headerStore: options.headerStore,
+                             request: head.headers.map { (name: $0.name, value: $0.value) },
+                             response: [])
                 options.store?.finish(transactionID, response: nil,
                                       bytesUp: 0, bytesDown: 0,
                                       error: "上游连接失败：\(error)")
@@ -214,6 +228,13 @@ enum HTTP1Engine {
             options.store?.finish(transactionID, response: snapshot,
                                   bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
                                   bytesDown: headBytesDown + bytesDown)
+            storeHeaders(transactionID: transactionID,
+                         store: options.store,
+                         headerStore: options.headerStore,
+                         request: head.headers.map { (name: $0.name, value: $0.value) },
+                         response: (responseHead?.headers ?? []).map {
+                             (name: $0.name, value: $0.value)
+                         })
             storeBodies(transactionID: transactionID,
                         store: options.store,
                         bodyStore: options.bodyStore,
@@ -319,6 +340,21 @@ enum HTTP1Engine {
         server.cancel()
         client.cancel()
         return counter.totals()
+    }
+
+    /// 把头落盘并挂到事务上。超限/未启用时什么都不做，不留空引用——
+    /// UI 据此区分「没存头」和「头是空的」。
+    private static func storeHeaders(transactionID: UUID,
+                                     store: TransactionStore?,
+                                     headerStore: HeaderStore?,
+                                     request: [(name: String, value: String)],
+                                     response: [(name: String, value: String)]) {
+        guard let headerStore, headerStore.isEnabled, let store else { return }
+        guard let ref = headerStore.store(request: request, response: response) else {
+            store.update(transactionID) { $0.notes.append("头未保存（超限或写入失败）") }
+            return
+        }
+        store.update(transactionID) { $0.headers = ref }
     }
 
     /// 把缓冲下来的 body 落盘并挂到事务上。

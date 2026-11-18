@@ -25,6 +25,11 @@ struct MITMProxySelfTest {
     nonisolated(unsafe) private static var failed = 0
     private static let upstreamCounter = Counter()
     private static let store = TransactionStore(capacity: 100)
+    private static let headerStore = HeaderStore(
+        root: URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-proxy-headers-\(UUID().uuidString)",
+                                    isDirectory: true),
+        policy: HeaderPolicy(enabled: true))
     private static let bodyStore = BodyStore(
         root: URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("mitm-proxy-bodies-\(UUID().uuidString)",
@@ -120,6 +125,30 @@ struct MITMProxySelfTest {
         } else {
             check("响应 body 已落盘", false)
         }
+        if let ok = transactions.first(where: { $0.response?.status == 200 }),
+           let ref = ok.headers, let stored = headerStore.load(ref) {
+            check("头已落盘", ref.requestCount > 0 && ref.responseCount > 0,
+                  "req=\(ref.requestCount) resp=\(ref.responseCount)")
+            check("请求凭证被脱敏",
+                  stored.requestValue("Authorization") == "***"
+                    && stored.requestValue("Cookie") == "***",
+                  "auth=\(stored.requestValue("Authorization") ?? "nil")")
+            check("响应 Set-Cookie 被脱敏",
+                  stored.responseValue("Set-Cookie") == "***")
+            check("非敏感头保留",
+                  stored.requestValue("User-Agent") == "MITMTLSProxyTest/1.0"
+                    && stored.requestValue("Host") == "spike.example.com",
+                  "ua=\(stored.requestValue("User-Agent") ?? "nil")")
+            check("脱敏字段被标注",
+                  ref.redactedNames.contains("authorization")
+                    && ref.redactedNames.contains("set-cookie"),
+                  "\(ref.redactedNames)")
+            check("导出不出现明文凭证",
+                  !stored.request.contains { $0.value.contains("CLIENT-SECRET") }
+                    && !stored.response.contains { $0.value.contains("ORIGIN-SECRET") })
+        } else {
+            check("头已落盘", false)
+        }
         if let rejected = transactions.first(where: { $0.response?.status == 403 }) {
             check("拒绝事务记录规则与错误",
                   rejected.rule?.contains("URL-REGEX") == true && rejected.error != nil,
@@ -205,6 +234,7 @@ struct MITMProxySelfTest {
                 connectionID: UUID(),
                 store: MITMProxySelfTest.store,
                 bodyStore: MITMProxySelfTest.bodyStore,
+                headerStore: MITMProxySelfTest.headerStore,
                 log: { message in print("    [proxy] \(message)") })
 
             // 上游：本案里是本地明文源站。真实接入时这里是 DirectEgress /
@@ -266,6 +296,7 @@ class H(http.server.BaseHTTPRequestHandler):
         body = b'ORIGIN-OK'
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Set-Cookie', 'session=ORIGIN-SECRET')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -398,7 +429,10 @@ try:
     ctx = ssl.create_default_context(cafile=cafile)
     raw = socket.create_connection(('127.0.0.1', port), timeout=10)
     s = ctx.wrap_socket(raw, server_hostname=server)
-    s.sendall(('GET ' + path + ' HTTP/1.1\\r\\nHost: ' + server + '\\r\\n\\r\\n').encode())
+    s.sendall(('GET ' + path + ' HTTP/1.1\\r\\nHost: ' + server +
+               '\\r\\nAuthorization: Bearer CLIENT-SECRET'
+               '\\r\\nCookie: sid=CLIENT-COOKIE'
+               '\\r\\nUser-Agent: MITMTLSProxyTest/1.0\\r\\n\\r\\n').encode())
     chunks = []
     while True:
         data = s.recv(8192)

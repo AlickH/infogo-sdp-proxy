@@ -39,6 +39,8 @@ struct MITMSelfTest {
         testCaptureSession()
         print("== body 存储与保留期 ==")
         testBodyStore()
+        print("== 头存储与脱敏 ==")
+        testHeaderStore()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -586,6 +588,82 @@ struct MITMSelfTest {
         check("保留期内的会话还在", left == [newName], "\(left)")
         check("不误删非会话目录",
               CaptureRecorder.sessionDate(from: "not-a-session") == nil)
+    }
+
+    // MARK: - 头存储与脱敏
+
+    private static func testHeaderStore() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-headers-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = HeaderStore(root: root, policy: HeaderPolicy(enabled: true))
+        guard let ref = store.store(
+            request: [("Host", "api.example.com"),
+                      ("Authorization", "Bearer SECRET"),
+                      ("cookie", "sid=1"),
+                      ("X-Custom-Auth", "plain")],
+            response: [("Set-Cookie", "a=b"), ("Content-Type", "text/plain")]) else {
+            check("头落盘", false)
+            return
+        }
+        check("头落盘", ref.requestCount == 4 && ref.responseCount == 2,
+              "req=\(ref.requestCount) resp=\(ref.responseCount)")
+        guard let loaded = store.load(ref) else {
+            check("头回读", false)
+            return
+        }
+        check("大小写不敏感脱敏",
+              loaded.requestValue("authorization") == "***"
+                && loaded.requestValue("COOKIE") == "***")
+        check("响应 Set-Cookie 脱敏", loaded.responseValue("set-cookie") == "***")
+        check("非敏感头保留", loaded.requestValue("Host") == "api.example.com")
+        check("自定义头默认不脱敏", loaded.requestValue("X-Custom-Auth") == "plain")
+        check("脱敏名记录", Set(ref.redactedNames) == ["authorization", "cookie", "set-cookie"],
+              "\(ref.redactedNames)")
+
+        // 自定义敏感字段
+        var custom = HeaderPolicy(enabled: true)
+        custom.sensitiveNames.insert("x-custom-auth")
+        let customStore = HeaderStore(root: root.appendingPathComponent("custom"),
+                                      policy: custom)
+        if let customRef = customStore.store(request: [("X-Custom-Auth", "plain")],
+                                             response: []),
+           let customLoaded = customStore.load(customRef) {
+            check("自定义敏感字段脱敏",
+                  customLoaded.requestValue("X-Custom-Auth") == "***")
+        } else {
+            check("自定义敏感字段脱敏", false)
+        }
+
+        // 关闭脱敏：值原样保留（危险，但必须是显式选择）
+        var plain = HeaderPolicy(enabled: true)
+        plain.maskSensitive = false
+        let plainStore = HeaderStore(root: root.appendingPathComponent("plain"),
+                                     policy: plain)
+        if let plainRef = plainStore.store(request: [("Authorization", "Bearer X")],
+                                           response: []),
+           let plainLoaded = plainStore.load(plainRef) {
+            check("关闭脱敏后保留原值",
+                  plainLoaded.requestValue("Authorization") == "Bearer X")
+            check("关闭脱敏时不标注", plainRef.redactedNames.isEmpty)
+        } else {
+            check("关闭脱敏后保留原值", false)
+        }
+
+        // 超限：整侧不存
+        var small = HeaderPolicy(enabled: true)
+        small.maxBytes = 20
+        let smallStore = HeaderStore(root: root.appendingPathComponent("small"),
+                                     policy: small)
+        check("超限时整侧不存",
+              smallStore.store(request: [("X-Big", String(repeating: "a", count: 100))],
+                               response: []) == nil)
+
+        // 未启用
+        let off = HeaderStore(root: root, policy: HeaderPolicy())
+        check("未启用时不存头",
+              off.store(request: [("Host", "a")], response: []) == nil)
     }
 
     // MARK: - 构造 ClientHello

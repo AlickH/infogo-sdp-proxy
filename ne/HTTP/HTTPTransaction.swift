@@ -18,6 +18,18 @@ struct BodyRef: Equatable, Codable {
     let contentEncoding: String?
 }
 
+/// 已落盘头的引用。
+///
+/// 和 body 一样，事务只持有引用；真实字段在 `HeaderStore` 里。带
+/// `redactedNames` 让 UI 能说明「这些头是脱敏的」，而不是让用户以为
+/// Cookie 本来就是 `***`。
+struct HeaderRef: Equatable, Codable {
+    let key: String
+    let requestCount: Int
+    let responseCount: Int
+    let redactedNames: [String]
+}
+
 /// 一次 HTTP 事务：一个请求 + 它对应的响应。
 ///
 /// ## 为什么和连接分开
@@ -71,6 +83,9 @@ struct HTTPTransaction {
     /// 几十 MB 的 body。
     var requestBody: BodyRef?
     var responseBody: BodyRef?
+
+    /// 请求/响应头快照。nil 表示没有开启头存储。
+    var headers: HeaderRef?
 
     /// 请求侧快照。头本身不保留（可能含 Cookie/Token），只保留规则需要和
     /// UI 展示必需的字段，其余按需从抓包会话取。
