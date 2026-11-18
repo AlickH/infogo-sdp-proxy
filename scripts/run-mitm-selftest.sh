@@ -23,6 +23,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings \
     ne/Capture/CaptureFilter.swift \
     ne/Capture/CaptureSession.swift \
     ne/Capture/HARExport.swift \
+    ne/Capture/BodyStore.swift \
     Tools/MITMSelfTest.swift \
     -o "$BIN"
 

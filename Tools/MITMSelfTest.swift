@@ -37,6 +37,8 @@ struct MITMSelfTest {
         testTransactionsAndFilter()
         print("== 抓包会话与 HAR ==")
         testCaptureSession()
+        print("== body 存储与保留期 ==")
+        testBodyStore()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -508,6 +510,82 @@ struct MITMSelfTest {
             check("HAR timings wait=TTFB",
                   timings?["wait"] as? Int == 10, "\(String(describing: timings))")
         }
+    }
+
+    // MARK: - body 存储与保留期
+
+    private static func testBodyStore() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-bodies-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 正常落盘
+        let store = BodyStore(root: root,
+                              limits: BodyLimits(singleBody: 10, sessionTotal: 15))
+        guard let first = store.store(Data("hello".utf8), contentType: "text/plain") else {
+            check("body 落盘", false)
+            return
+        }
+        check("body 落盘", first.size == 5 && !first.truncated)
+        check("body 文本判定", first.isText)
+        check("body 回读", store.loadText(first) == "hello")
+        check("已用字节", store.usedBytes == 5, "\(store.usedBytes)")
+
+        // 超过单条上限 → 截断
+        let big = Data(repeating: 0x61, count: 20)
+        guard let truncated = store.store(big, contentType: "application/json") else {
+            check("超限截断", false)
+            return
+        }
+        check("超限截断", truncated.truncated && truncated.size == 10
+                && truncated.originalSize == 20,
+              "size=\(truncated.size) orig=\(truncated.originalSize)")
+
+        // 会话总额只剩 0（5 + 10 = 15）→ 再存储失败
+        check("会话额度用尽返回 nil",
+              store.store(Data("x".utf8), contentType: "text/plain") == nil)
+
+        // 重建 store 能恢复已用量（进程重启场景）
+        let reopened = BodyStore(root: root,
+                                 limits: BodyLimits(singleBody: 10, sessionTotal: 15))
+        check("重建恢复已用量", reopened.usedBytes == 15, "\(reopened.usedBytes)")
+
+        // 二进制不进文本预览
+        let binaryRoot = root.appendingPathComponent("bin")
+        let binaryStore = BodyStore(root: binaryRoot,
+                                    limits: BodyLimits(singleBody: 100, sessionTotal: 1000))
+        if let binary = binaryStore.store(Data([0x00, 0x01, 0x02]),
+                                          contentType: "application/octet-stream") {
+            check("二进制不判为文本", !binary.isText)
+            check("二进制不返回文本", binaryStore.loadText(binary) == nil)
+        } else {
+            check("二进制不判为文本", false)
+        }
+
+        // 未启用时什么都不存
+        let off = BodyStore(root: root, limits: .disabled)
+        check("未启用时不落盘", off.store(Data("x".utf8)) == nil)
+
+        // 会话列表与保留期
+        let sessionRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sessionRoot) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let oldName = formatter.string(from: Date().addingTimeInterval(-40 * 86_400))
+        let newName = formatter.string(from: Date())
+        for name in [oldName, newName] {
+            try? FileManager.default.createDirectory(
+                at: sessionRoot.appendingPathComponent(name),
+                withIntermediateDirectories: true)
+        }
+        let removed = CaptureRecorder.purgeOldSessions(root: sessionRoot, keepingDays: 7)
+        check("删除过期会话", removed == 1, "removed=\(removed)")
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: sessionRoot.path)) ?? []
+        check("保留期内的会话还在", left == [newName], "\(left)")
+        check("不误删非会话目录",
+              CaptureRecorder.sessionDate(from: "not-a-session") == nil)
     }
 
     // MARK: - 构造 ClientHello

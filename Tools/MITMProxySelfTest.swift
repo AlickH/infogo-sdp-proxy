@@ -25,6 +25,11 @@ struct MITMProxySelfTest {
     nonisolated(unsafe) private static var failed = 0
     private static let upstreamCounter = Counter()
     private static let store = TransactionStore(capacity: 100)
+    private static let bodyStore = BodyStore(
+        root: URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-proxy-bodies-\(UUID().uuidString)",
+                                    isDirectory: true),
+        limits: BodyLimits(singleBody: 64 * 1024, sessionTotal: 1024 * 1024))
 
     private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         if ok {
@@ -104,6 +109,16 @@ struct MITMProxySelfTest {
             check("放行事务有 TTFB", ok.ttfbMs != nil)
         } else {
             check("放行事务有状态码与字节", false)
+        }
+        if let ok = transactions.first(where: { $0.response?.status == 200 }),
+           let bodyRef = ok.responseBody {
+            check("响应 body 已落盘",
+                  bodyRef.size == 9 && !bodyRef.truncated && bodyRef.isText,
+                  "size=\(bodyRef.size) type=\(bodyRef.contentType ?? "nil")")
+            let text = bodyStore.loadText(bodyRef) ?? ""
+            check("body 内容正确", text == "ORIGIN-OK", text)
+        } else {
+            check("响应 body 已落盘", false)
         }
         if let rejected = transactions.first(where: { $0.response?.status == 403 }) {
             check("拒绝事务记录规则与错误",
@@ -189,6 +204,7 @@ struct MITMProxySelfTest {
                 defaultPort: 443,
                 connectionID: UUID(),
                 store: MITMProxySelfTest.store,
+                bodyStore: MITMProxySelfTest.bodyStore,
                 log: { message in print("    [proxy] \(message)") })
 
             // 上游：本案里是本地明文源站。真实接入时这里是 DirectEgress /
@@ -249,6 +265,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = b'ORIGIN-OK'
         self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)

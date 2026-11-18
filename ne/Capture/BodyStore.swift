@@ -1,0 +1,155 @@
+import Foundation
+
+/// body 落盘的限额。
+///
+/// 默认值来自抓包工具的通用经验：单条 4 MiB 足够覆盖绝大多数 JSON/HTML，
+/// 更大的通常是视频或安装包——那些截断比全存更有用。会话总量 50 MiB 与
+/// `CaptureLimits.bytes` 同量级，避免「策略说 50 MB，body 却写了 2 GB」。
+struct BodyLimits: Codable, Equatable {
+    /// 单条 body 的最大落盘字节；超出截断并标记。
+    var singleBody: Int = 4 * 1024 * 1024
+    /// 单个会话内 body 总字节上限；达到后不再落盘新 body。
+    var sessionTotal: UInt64 = 50 * 1024 * 1024
+
+    static let disabled = BodyLimits(singleBody: 0, sessionTotal: 0)
+
+    var isEnabled: Bool { singleBody > 0 && sessionTotal > 0 }
+}
+
+/// 抓包会话的 body 存储。
+///
+/// ## 默认关闭
+///
+/// body 是明文，可能含表单密码、Token、个人数据。**必须由用户显式开启**；
+/// 未开启时引擎不缓冲 body，这里也不会被调用。
+///
+/// ## 截断而不是拒绝
+///
+/// 超过单条上限时存前 N 字节并标 `truncated`，`originalSize` 记真实长度。
+/// 拒绝整条会让「这条请求到底传了什么」无从判断；截断至少能看到开头和大小。
+///
+/// ## 磁盘布局
+///
+/// ```text
+/// <root>/bodies/<key>.bin    原始字节（可能是 chunked 的线格式，未解码）
+/// <root>/bodies/<key>.json   BodyRef 元数据
+/// ```
+///
+/// 用两个文件而不是把 body 塞进会话记录 JSON：body 可能是二进制，塞进 JSON
+/// 要 base64 膨胀 33%，且会让记录文件大到无法按条读取。
+///
+/// ## 不做的事
+///
+/// - 不解 chunked、不解 gzip：存的是「传输中的字节」。解码属于展示层，
+///   且解码后的长度与真实传输量不一致，会让限额失真。
+/// - 不做内容级脱敏：无法可靠识别 body 里的密码。开启即视为用户接受明文落盘，
+///   界面必须明确提示（见 docs/MITM.md 安全一节）。
+final class BodyStore: @unchecked Sendable {
+    private let root: URL
+    private let limits: BodyLimits
+    private let lock = NSLock()
+    private var used: UInt64 = 0
+
+    /// 存储根目录，通常是 `<会话目录>/bodies`。
+    init(root: URL, limits: BodyLimits) {
+        self.root = root
+        self.limits = limits
+        // 恢复已用量：会话可能在进程重启后被重新打开，不能从 0 起算。
+        self.used = Self.scanUsedBytes(root: root)
+    }
+
+    /// 当前会话已落盘 body 总字节。
+    var usedBytes: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return used
+    }
+
+    var isEnabled: Bool { limits.isEnabled }
+
+    /// 单条 body 上限。引擎按它决定缓冲多少字节：缓冲必须与落盘上限一致，
+    /// 否则会把几十 MB 读进内存只为再截断一次。
+    var singleBodyLimit: Int { limits.singleBody }
+
+    /// 落一条 body。返回 nil 表示：未启用、会话额度已满、或写盘失败。
+    ///
+    /// 调用方（引擎）拿到 nil 时应把「未保存 body」记进事务备注，
+    /// 而不是让 UI 显示一条空 body。
+    func store(_ data: Data,
+               contentType: String? = nil,
+               contentEncoding: String? = nil,
+               originalSize explicitOriginalSize: Int? = nil) -> BodyRef? {
+        guard limits.isEnabled else { return nil }
+
+        lock.lock()
+        let remaining = limits.sessionTotal > used ? limits.sessionTotal - used : 0
+        lock.unlock()
+        guard remaining > 0 else { return nil }
+
+        // 单条上限与会话剩余额度取小：宁可少存，也不超会话总额。
+        let allowance = min(UInt64(limits.singleBody), remaining)
+        let truncated = UInt64(data.count) > allowance
+        let payload = truncated ? data.prefix(Int(allowance)) : data
+        // 调用方可能已经在内存里截断过；此时真实长度由它告知，不能用
+        // payload 的长度冒充原始长度。
+        let original = max(data.count, explicitOriginalSize ?? data.count)
+        let stored = BodyRef(key: UUID().uuidString,
+                                size: payload.count,
+                                originalSize: original,
+                                truncated: truncated || original > payload.count,
+                                isText: Self.looksTextual(contentType: contentType),
+                                contentType: contentType,
+                                contentEncoding: contentEncoding)
+
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try Data(payload).write(to: root.appendingPathComponent("\(stored.key).bin"),
+                                    options: .atomic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(stored)
+                .write(to: root.appendingPathComponent("\(stored.key).json"),
+                       options: .atomic)
+        } catch {
+            return nil
+        }
+
+        lock.lock()
+        used += UInt64(stored.size)
+        lock.unlock()
+        return stored
+    }
+
+    /// 读回 body 字节。
+    func load(_ body: BodyRef) throws -> Data {
+        try Data(contentsOf: root.appendingPathComponent("\(body.key).bin"))
+    }
+
+    /// 读回文本形态；二进制或解码失败返回 nil。
+    func loadText(_ body: BodyRef) -> String? {
+        guard body.isText, let data = try? load(body) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    // MARK: - 内部
+
+    private static func scanUsedBytes(root: URL) -> UInt64 {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        var total: UInt64 = 0
+        for name in files where name.hasSuffix(".bin") {
+            let path = root.appendingPathComponent(name).path
+            let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size]
+            if let size = size as? NSNumber {
+                total += size.uint64Value
+            }
+        }
+        return total
+    }
+
+    /// 文本判定：只用于 UI 选预览方式，判错不影响数据正确性。
+    static func looksTextual(contentType: String?) -> Bool {
+        guard let type = contentType?.lowercased() else { return false }
+        if type.hasPrefix("text/") { return true }
+        return ["json", "xml", "javascript", "x-www-form-urlencoded", "graphql"]
+            .contains { type.contains($0) }
+    }
+}

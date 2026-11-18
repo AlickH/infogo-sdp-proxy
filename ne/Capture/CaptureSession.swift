@@ -301,3 +301,58 @@ enum CaptureError: LocalizedError {
         }
     }
 }
+
+// MARK: - 历史会话
+
+extension CaptureRecorder {
+    /// 列出 root 下的历史会话，按开始时间新→旧。
+    ///
+    /// 会话名就是时间戳，所以排序不依赖文件 mtime——拷贝/解压后 mtime 会变，
+    /// 名字不会。
+    static func listSessions(root: URL) -> [CaptureSessionMeta] {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var sessions: [CaptureSessionMeta] = []
+        for name in entries {
+            let metaURL = root.appendingPathComponent(name).appendingPathComponent("meta.json")
+            guard let data = try? Data(contentsOf: metaURL),
+                  let meta = try? decoder.decode(CaptureSessionMeta.self, from: data) else {
+                continue
+            }
+            sessions.append(meta)
+        }
+        return sessions.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// 删除超过保留期的会话目录，返回删除数量。
+    ///
+    /// 判断依据是**会话名里的时间**而不是目录 mtime：用户把目录从别的机器
+    /// 拷过来时 mtime 可能是今天，但内容还是上个月的。
+    @discardableResult
+    static func purgeOldSessions(root: URL, keepingDays: Int,
+                                 now: Date = Date()) -> Int {
+        guard keepingDays > 0 else { return 0 }
+        let cutoff = now.addingTimeInterval(-Double(keepingDays) * 86_400)
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        var removed = 0
+        for name in entries {
+            guard let date = sessionDate(from: name), date < cutoff else { continue }
+            let path = root.appendingPathComponent(name).path
+            if (try? FileManager.default.removeItem(atPath: path)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// 从会话名解析开始时间；不是合法会话名返回 nil（不碰用户其它目录）。
+    static func sessionDate(from name: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        // 会话目录名不带时区，按本机时区解析——与创建时用的是同一套。
+        formatter.timeZone = TimeZone.current
+        return formatter.date(from: name)
+    }
+}

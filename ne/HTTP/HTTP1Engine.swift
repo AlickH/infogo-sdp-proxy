@@ -45,6 +45,9 @@ enum HTTP1Engine {
         var connectionID: UUID
         /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
         var store: TransactionStore?
+        /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
+        /// 上限再落盘，因此默认关闭。
+        var bodyStore: BodyStore?
         var log: @Sendable (String) -> Void
     }
 
@@ -105,6 +108,12 @@ enum HTTP1Engine {
         let transactionID = options.store?.begin(connectionID: options.connectionID,
                                                  sequence: 0,
                                                  request: requestSnapshot)
+        let requestBodyBuffer = options.bodyStore.map {
+            BodyCaptureBuffer(limit: $0.singleBodyLimit)
+        }
+        let responseBodyBuffer = options.bodyStore.map {
+            BodyCaptureBuffer(limit: $0.singleBodyLimit)
+        }
 
         // 2. HTTP 规则：命中 REJECT 就不建上游连接。
         if let hit = options.rules?.match(url: url, userAgent: head.userAgent) {
@@ -160,6 +169,9 @@ enum HTTP1Engine {
         let requestHeadBytes = UInt64(head.serializedWithConnectionClose().count)
         let earlyBodyBytes = UInt64(earlyBody.count)
         let requestBytesUp = requestHeadBytes
+        if let requestBodyBuffer, !earlyBody.isEmpty {
+            requestBodyBuffer.append(earlyBody)
+        }
         do {
             try await server.send(head.serializedWithConnectionClose())
             if !earlyBody.isEmpty {
@@ -173,16 +185,23 @@ enum HTTP1Engine {
 
         // 5. 先读响应头：最近请求列表要状态码/Content-Type，body 策略也要
         // 知道长度。转发仍然是原始字节——首期不做 body 改写，不需要重新分帧。
-        let (responseHead, headBytesDown) = await readAndForwardResponseHead(
+        let (responseHead, headBytesDown, responseBodyPrefix) = await readAndForwardResponseHead(
             client: client, server: server,
             onFirstByte: {
                 if let transactionID { options.store?.markFirstByte(transactionID) }
             },
             log: options.log)
 
+        if let responseBodyBuffer, !responseBodyPrefix.isEmpty {
+            responseBodyBuffer.append(responseBodyPrefix)
+        }
+
         // 6. 双向搬运剩余字节（客户端可能还在发 POST body）。
-        let (bytesUp, bytesDown) = await relayBoth(client: client, server: server,
-                                                   log: options.log)
+        let (bytesUp, bytesDown) = await relayBoth(
+            client: client, server: server,
+            onUp: { data in requestBodyBuffer?.append(data) },
+            onDown: { data in responseBodyBuffer?.append(data) },
+            log: options.log)
         if let transactionID {
             let snapshot = responseHead.map {
                 HTTPTransaction.Response(status: $0.status,
@@ -195,6 +214,15 @@ enum HTTP1Engine {
             options.store?.finish(transactionID, response: snapshot,
                                   bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
                                   bytesDown: headBytesDown + bytesDown)
+            storeBodies(transactionID: transactionID,
+                        store: options.store,
+                        bodyStore: options.bodyStore,
+                        request: requestBodyBuffer,
+                        response: responseBodyBuffer,
+                        requestContentType: head.value("Content-Type"),
+                        requestContentEncoding: head.value("Content-Encoding"),
+                        responseContentType: responseHead?.contentType,
+                        responseContentEncoding: responseHead?.value("Content-Encoding"))
         }
     }
 
@@ -205,7 +233,8 @@ enum HTTP1Engine {
     private static func readAndForwardResponseHead(
         client: Stream, server: Stream,
         onFirstByte: @escaping @Sendable () -> Void,
-        log: @escaping @Sendable (String) -> Void) async -> (head: HTTP1ResponseHead?, bytesDown: UInt64) {
+        log: @escaping @Sendable (String) -> Void)
+        async -> (head: HTTP1ResponseHead?, bytesDown: UInt64, bodyPrefix: Data) {
         var buffer = Data()
         while true {
             let chunk: Data?
@@ -213,15 +242,15 @@ enum HTTP1Engine {
                 chunk = try await server.receive(16 * 1024)
             } catch {
                 log("读响应头失败：\(error)")
-                return (nil, 0)
+                return (nil, 0, Data())
             }
             guard let chunk else {
                 // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
                 if !buffer.isEmpty {
                     try? await client.send(buffer)
-                    return (nil, UInt64(buffer.count))
+                    return (nil, UInt64(buffer.count), Data())
                 }
-                return (nil, 0)
+                return (nil, 0, Data())
             }
             if buffer.isEmpty { onFirstByte() }
             buffer.append(chunk)
@@ -231,7 +260,7 @@ enum HTTP1Engine {
             case .malformed(let reason):
                 log("响应头非法：\(reason)")
                 try? await client.send(buffer)
-                return (nil, UInt64(buffer.count))
+                return (nil, UInt64(buffer.count), Data())
             case .response(let head):
                 let type = head.contentType ?? "-"
                 let length = head.declaredLength.map(String.init)
@@ -239,10 +268,14 @@ enum HTTP1Engine {
                 log("响应 \(head.status) type=\(type) len=\(length)")
                 do {
                     try await client.send(buffer)
-                    return (head, UInt64(buffer.count))
+                    // 头之后的部分属于 body，交给抓包缓冲
+                    let bodyPrefix = buffer.count > head.headLength
+                        ? buffer.subdata(in: head.headLength..<buffer.count)
+                        : Data()
+                    return (head, UInt64(buffer.count), bodyPrefix)
                 } catch {
                     log("转发响应头失败：\(error)")
-                    return (head, 0)
+                    return (head, 0, Data())
                 }
             }
         }
@@ -251,6 +284,8 @@ enum HTTP1Engine {
     /// 双向转发，直到两侧都结束。任一侧结束时通知另一侧半关闭，而不是
     /// 立刻 cancel——响应可能还在路上。
     private static func relayBoth(client: Stream, server: Stream,
+                                  onUp: @escaping @Sendable (Data) -> Void = { _ in },
+                                  onDown: @escaping @Sendable (Data) -> Void = { _ in },
                                   log: @escaping @Sendable (String) -> Void) async -> (up: UInt64, down: UInt64) {
         let counter = ByteCounter()
         await withTaskGroup(of: Void.self) { group in
@@ -259,6 +294,7 @@ enum HTTP1Engine {
                     while let data = try await client.receive(64 * 1024) {
                         try await server.send(data)
                         counter.addUp(UInt64(data.count))
+                        onUp(data)
                     }
                 } catch {
                     log("客户端→上游中断：\(error)")
@@ -270,6 +306,7 @@ enum HTTP1Engine {
                     while let data = try await server.receive(64 * 1024) {
                         try await client.send(data)
                         counter.addDown(UInt64(data.count))
+                        onDown(data)
                     }
                 } catch {
                     log("上游→客户端中断：\(error)")
@@ -282,6 +319,77 @@ enum HTTP1Engine {
         server.cancel()
         client.cancel()
         return counter.totals()
+    }
+
+    /// 把缓冲下来的 body 落盘并挂到事务上。
+    ///
+    /// 落盘失败/额度满时写进事务备注：UI 必须能区分「没有 body」和
+    /// 「有 body 但没存下来」。
+    private static func storeBodies(transactionID: UUID,
+                                    store: TransactionStore?,
+                                    bodyStore: BodyStore?,
+                                    request: BodyCaptureBuffer?,
+                                    response: BodyCaptureBuffer?,
+                                    requestContentType: String?,
+                                    requestContentEncoding: String?,
+                                    responseContentType: String?,
+                                    responseContentEncoding: String?) {
+        guard let bodyStore, bodyStore.isEnabled, let store else { return }
+        var notes: [String] = []
+
+        var requestRef: BodyRef?
+        if let request, request.bytesSeen > 0 {
+            requestRef = bodyStore.store(request.data,
+                                         contentType: requestContentType,
+                                         contentEncoding: requestContentEncoding,
+                                         originalSize: request.bytesSeen)
+            if requestRef == nil { notes.append("请求 body 未保存（额度或写入失败）") }
+        }
+        var responseRef: BodyRef?
+        if let response, response.bytesSeen > 0 {
+            responseRef = bodyStore.store(response.data,
+                                          contentType: responseContentType,
+                                          contentEncoding: responseContentEncoding,
+                                          originalSize: response.bytesSeen)
+            if responseRef == nil { notes.append("响应 body 未保存（额度或写入失败）") }
+        }
+        store.update(transactionID) {
+            $0.requestBody = requestRef
+            $0.responseBody = responseRef
+            if !notes.isEmpty { $0.notes.append(contentsOf: notes) }
+        }
+    }
+
+    /// body 抓包的内存缓冲：只留到单条上限，超出后继续计数但不再囤字节。
+    private final class BodyCaptureBuffer: @unchecked Sendable {
+        private let limit: Int
+        private let lock = NSLock()
+        private var buffer = Data()
+        private var seen = 0
+
+        init(limit: Int) {
+            self.limit = max(1, limit)
+        }
+
+        func append(_ data: Data) {
+            lock.lock(); defer { lock.unlock() }
+            // 记录真实字节数（限额判断用），但只保留前 limit 字节。
+            seen += data.count
+            let room = limit - buffer.count
+            if room > 0 {
+                buffer.append(data.prefix(room))
+            }
+        }
+
+        var data: Data {
+            lock.lock(); defer { lock.unlock() }
+            return buffer
+        }
+
+        var bytesSeen: Int {
+            lock.lock(); defer { lock.unlock() }
+            return seen
+        }
     }
 
     /// 双向字节计数。两个 Task 并发累加，用锁而不是 var。

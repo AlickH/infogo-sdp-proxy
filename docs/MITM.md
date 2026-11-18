@@ -359,13 +359,14 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/CaptureFilter.swift` | 记录范围：关键词/通配符/方法/状态、Apple 与崩溃上报噪声过滤 | 同上 |
 | `ne/Capture/CaptureSession.swift` | 磁盘抓包会话：目录布局、meta.json、时间/条数/大小限额、过滤计数 | 同上（含注入时钟的时间限额） |
 | `ne/Capture/HARExport.swift` | HAR 1.2 导出：URL/状态/耗时/TTFB/自定义 `_rule` `_policy` 字段 | 同上（导出后重新解析校验） |
+| `ne/Capture/BodyStore.swift` | body 落盘：单条/会话限额、超限截断、文本判定、重启恢复已用量、保留期清理 | 同上 + 端到端自检（真实响应 body 回读） |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 95 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 108 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
-./scripts/run-mitm-proxy-selftest.sh   # 12 项，HTTPS→MITM→源站 端到端 + 规则拒绝 + 事务记录
+./scripts/run-mitm-proxy-selftest.sh   # 14 项，HTTPS→MITM→源站 端到端 + 规则拒绝 + 事务 + body 落盘
 ```
 
 端到端自检的链路：`Python 客户端 —HTTPS(本项目 CA)— MITM 代理 —HTTP— Python 源站`。
@@ -865,8 +866,13 @@ UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是�
 | **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
 | **P3 抓包** | 会话 ✅、过滤器 ✅、HAR ✅、body、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
 
-P3 的「会话 / 过滤 / HAR」已作为纯逻辑模块完成（自检覆盖限额与落盘）；剩下
-body 存储、请求详情 UI 与 pcap。
+P3 的「会话 / 过滤 / HAR / body 存储」已作为纯逻辑模块完成（自检覆盖限额、
+截断、保留期与真实 body 回读）；剩下请求详情 UI 与 pcap。
+
+body 抓取的边界：默认关闭；开启后引擎在内存里缓冲到单条上限（默认 4 MiB）
+再落盘，存的是**传输中的字节**（不解 chunked、不解 gzip）；超过上限存前缀并
+标记 `truncated`，真实长度记在 `originalSize`。不做内容级脱敏——无法可靠识别
+body 里的密码，界面必须明确提示明文落盘。
 | **P4 重写/过滤** | URL/header 重写、Map Local、过滤列表、per-site 开关 | 改写测试集通过；CSP/SRI 站点可 bypass |
 | **P5 进阶** | body 重写、脚本、h3/QUIC MITM、per-app 归因 | 按需求单独立项 |
 

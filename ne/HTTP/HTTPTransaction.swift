@@ -1,5 +1,23 @@
 import Foundation
 
+/// 已落盘 body 的引用与元数据。
+///
+/// 只有大小、类型、是否截断这些「界面要显示」的字段；真正的字节在
+/// `BodyStore` 里按 key 读。放在事务模型里而不是嵌套在抓包模块，是因为
+/// 「这个事务有没有 body、多大」属于事务自身的属性。
+struct BodyRef: Equatable, Codable {
+    let key: String
+    /// 实际落盘字节。
+    let size: Int
+    /// 原始长度（未截断时等于 size）。
+    let originalSize: Int
+    let truncated: Bool
+    /// 是否文本（决定预览方式，不参与数据正确性）。
+    let isText: Bool
+    let contentType: String?
+    let contentEncoding: String?
+}
+
 /// 一次 HTTP 事务：一个请求 + 它对应的响应。
 ///
 /// ## 为什么和连接分开
@@ -47,6 +65,12 @@ struct HTTPTransaction {
     var bytesDown: UInt64 = 0
 
     var error: String?
+
+    /// 请求/响应 body 的落盘引用。nil 表示没有 body 或没有开启 body 抓取。
+    /// 具体字节在 `BodyStore` 里，事务本身不持有内容——否则内存里会囤积
+    /// 几十 MB 的 body。
+    var requestBody: BodyRef?
+    var responseBody: BodyRef?
 
     /// 请求侧快照。头本身不保留（可能含 Cookie/Token），只保留规则需要和
     /// UI 展示必需的字段，其余按需从抓包会话取。
