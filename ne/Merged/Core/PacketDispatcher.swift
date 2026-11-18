@@ -1464,6 +1464,10 @@ final class PacketDispatcher {
     private var outboundBatch: [(Data, NSNumber)] = []
     private let outboundBatchLock = NSLock()
     private var outboundFlushScheduled = false
+    /// 所有回程 batch 都在这条串行队列上按提交顺序写回。不能在多个
+    /// 全局队列上直接 writePackets，否则大批和小批会交错，造成 TCP
+    /// 序号乱序、重传，表现为下载到一半停住。
+    private let outboundSerial = DispatchQueue(label: "packetflow.outbound")
     private static let outboundBatchSize = 64
 
     /// 把回程包批量交给 NEPacketTunnelFlow。
@@ -1474,38 +1478,19 @@ final class PacketDispatcher {
     private func writeToFlow(_ packet: Data) {
         let version = (packet.first ?? 0) >> 4
         let af: NSNumber = version == 6 ? 30 : 2
-        var batch: [(Data, NSNumber)] = []
         outboundBatchLock.lock()
         outboundBatch.append((packet, af))
-        if outboundBatch.count >= Self.outboundBatchSize {
-            batch = outboundBatch
-            outboundBatch.removeAll(keepingCapacity: true)
-        }
         outboundBatchLock.unlock()
-        if !batch.isEmpty {
-            flushOutbound(batch)
-        } else {
-            scheduleOutboundFlush()
-        }
+        outboundSerial.async { [weak self] in self?.drainOutbound() }
     }
 
-    private func scheduleOutboundFlush() {
+    /// 只在 outboundSerial 上调用。一次把当前积压全部写回。
+    private func drainOutbound() {
         outboundBatchLock.lock()
-        if outboundFlushScheduled { outboundBatchLock.unlock(); return }
-        outboundFlushScheduled = true
+        let batch = outboundBatch
+        outboundBatch.removeAll(keepingCapacity: true)
         outboundBatchLock.unlock()
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.002) { [weak self] in
-            guard let self else { return }
-            self.outboundBatchLock.lock()
-            self.outboundFlushScheduled = false
-            let batch = self.outboundBatch
-            self.outboundBatch.removeAll(keepingCapacity: true)
-            self.outboundBatchLock.unlock()
-            if !batch.isEmpty { self.flushOutbound(batch) }
-        }
-    }
-
-    private func flushOutbound(_ batch: [(Data, NSNumber)]) {
+        guard !batch.isEmpty else { return }
         let packets = batch.map { $0.0 }
         let afs = batch.map { $0.1 }
         if !flow.writePackets(packets, withProtocols: afs) {
