@@ -171,6 +171,28 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         return SSRAuthIdentity(clientID: authClientID,
                                connectionID: authConnectionID)
     }
+
+    /// SSR 的 UDP 通道。
+    ///
+    /// 每个数据报独立处理：随机 IV + 流加密(SOCKS5 地址 + payload)，protocol
+    /// 层再按协议加封装/校验。obfs 不作用于 UDP（上游也是这么接的），所以
+    /// 这里不需要 obfs 状态机，也就不受 obfs 组合限制。
+    ///
+    /// 返回 nil 表示该配置没有 UDP 实现；TCP 侧 `supports()` 覆盖的 cipher /
+    /// protocol 组合这里全部覆盖，不存在“注册成功但 UDP 悄悄降级”的情况。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard !server.isEmpty, self.port > 0, !password.isEmpty,
+              keyLength > 0,
+              let protocolKind = SSRProtocolKind.named(protocolName) else {
+            return nil
+        }
+        let key = SSRKey.derive(password: password, length: keyLength)
+        return SSRUDPTransport(server: server, port: self.port, key: key,
+                               codec: SSRUDPCodec(kind: protocolKind, key: key,
+                                                  param: protocolParam),
+                               queue: queue)
+    }
 }
 
 /// 一条 SSR 连接的 protocol/obfs 组合与密钥。
@@ -766,6 +788,11 @@ enum SSRWire {
         case 3: return 4 + Int(data[1])
         default: return defaultValue
         }
+    }
+
+    /// 随机字节（UDP 数据报的 IV / 填充 / auth_chain 的 authData）。
+    static func randomBytes(_ count: Int) -> Data {
+        Data((0..<max(0, count)).map { _ in UInt8.random(in: 0...255) })
     }
 }
 
@@ -1853,5 +1880,299 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         pendingReceive = nil
         pending?(nil, false, error)
         onFailure?(error)
+    }
+}
+
+// MARK: - UDP transport
+
+/// UDP 数据报的 protocol 层（客户端方向）。
+///
+/// 与 TCP 的帧协议不同，SSR 的 UDP 没有跨包状态：每个数据报自带完整封装，
+/// 丢包/乱序都不影响后续包。三种形态：
+///
+///   - origin / auth_sha1_v4：protocol 层不存在，加密后直接上线；
+///   - auth_aes128_*：明文 + userID(4) + HMAC(hash, userKey, 明文+userID)[:4]；
+///     回包只有 HMAC(key, 整个包)[:4]（没有 userID），且 HMAC 用的是流加密
+///     key 而不是 userKey——这是上游客户端的既定行为，不是笔误；
+///   - auth_chain_a/b：RC4 加密后 append 随机填充 + 3B authData +
+///     LE32(userID ^ HMAC(key, authData)[:4]) + HMAC(userKey, 整包)[:1]；
+///     回包换成 7B authData、没有 userID，其余对称。
+///     auth_chain_b 的 UDP 与 a 完全相同（填充长度列表只用于 TCP 帧）。
+struct SSRUDPCodec {
+    private enum Layer {
+        case passthrough
+        case authAES128(SSRHash)
+        case authChain
+    }
+
+    private let layer: Layer
+    /// 流加密 key（auth_* 里作为 macKey 的前半段）。
+    private let key: Data
+    /// 协议层实际使用的用户 key（单用户时等于 key）。
+    private let userKey: Data
+    private let userID: UInt32
+
+    init(kind: SSRProtocolKind, key: Data, param: String) {
+        switch kind {
+        case .origin, .authSHA1V4:
+            layer = .passthrough
+            userKey = key
+            userID = 0
+        case .authAES128MD5, .authAES128SHA1:
+            let hash: SSRHash = kind == .authAES128MD5 ? .md5 : .sha1
+            var resolvedKey = key
+            var resolvedID = UInt32.random(in: 0...UInt32.max)
+            let parts = param.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let numeric = UInt32(parts[0]) {
+                resolvedID = numeric
+                resolvedKey = hash.digest(Data(parts[1].utf8))
+            }
+            layer = .authAES128(hash)
+            userKey = resolvedKey
+            userID = resolvedID
+        case .authChainA, .authChainB:
+            var resolvedKey = key
+            var resolvedID = UInt32.random(in: 0...UInt32.max)
+            let parts = param.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, let numeric = UInt32(parts[0]) {
+                resolvedID = numeric
+                resolvedKey = Data(parts[1].utf8)
+            }
+            layer = .authChain
+            userKey = resolvedKey
+            userID = resolvedID
+        }
+        self.key = key
+    }
+
+    /// 明文（SOCKS5 地址 + payload）→ 交给流加密层的字节。
+    func encode(_ plaintext: Data) throws -> Data {
+        switch layer {
+        case .passthrough:
+            return plaintext
+        case .authAES128(let hash):
+            var out = plaintext
+            out.append(SSRWire.le32(userID))
+            out.append(contentsOf: hash.hmac(userKey, out).prefix(4))
+            return out
+        case .authChain:
+            let authData = SSRWire.randomBytes(3)
+            let md5 = Self.hmacMD5(key: key, authData)
+            var random = SSRXorShift128Plus()
+            random.initFromBin(md5)
+            let randomLength = Int(random.next() % 127)
+            let uid = userID ^ SSRWire.le32(md5, 0)
+            guard let rc4 = SSRRC4(key: Self.rc4Key(userKey: userKey, md5: md5)) else {
+                throw SSRProtocolError.invalidLength(plaintext.count)
+            }
+            var out = rc4.process(plaintext)
+            out.append(SSRWire.randomBytes(randomLength))
+            out.append(authData)
+            out.append(SSRWire.le32(uid))
+            out.append(contentsOf: Self.hmacMD5(key: userKey, out).prefix(1))
+            return out
+        }
+    }
+
+    /// 解密后的字节 → 明文。校验失败必须抛错，不能把坏包当数据放行。
+    func decode(_ data: Data) throws -> Data {
+        switch layer {
+        case .passthrough:
+            return data
+        case .authAES128(let hash):
+            guard data.count > 4 else {
+                throw SSRProtocolError.invalidLength(data.count)
+            }
+            let count = data.count
+            let body = Data(data.prefix(count - 4))
+            let tag = Data(data.suffix(4))
+            // 回包 HMAC 固定用流加密 key（上游 client_udp_post_decrypt 如此）。
+            guard Data(hash.hmac(key, body).prefix(4)) == tag else {
+                throw SSRProtocolError.checksumMismatch
+            }
+            return body
+        case .authChain:
+            guard data.count >= 9 else {
+                throw SSRProtocolError.invalidLength(data.count)
+            }
+            let bytes = [UInt8](data)
+            let body = Data(bytes[0..<(bytes.count - 1)])
+            guard Data(Self.hmacMD5(key: userKey, body).prefix(1))
+                == Data(bytes[(bytes.count - 1)...]) else {
+                throw SSRProtocolError.checksumMismatch
+            }
+            let authData = Data(bytes[(bytes.count - 8)..<(bytes.count - 1)])
+            let md5 = Self.hmacMD5(key: key, authData)
+            var random = SSRXorShift128Plus()
+            random.initFromBin(md5)
+            let randomLength = Int(random.next() % 127)
+            let cipherLength = bytes.count - 8 - randomLength
+            guard cipherLength > 0 else {
+                throw SSRProtocolError.invalidLength(data.count)
+            }
+            guard let rc4 = SSRRC4(key: Self.rc4Key(userKey: userKey, md5: md5)) else {
+                throw SSRProtocolError.invalidLength(data.count)
+            }
+            return rc4.process(Data(bytes[0..<cipherLength]))
+        }
+    }
+
+    /// auth_chain 的 RC4 密钥：EVP_BytesToKey(base64(userKey)+base64(md5Data))。
+    private static func rc4Key(userKey: Data, md5: Data) -> Data {
+        let text = userKey.base64EncodedString() + md5.base64EncodedString()
+        return SSRKey.derive(password: Data(text.utf8), length: 16)
+    }
+
+    private static func hmacMD5(key: Data, _ data: Data) -> Data {
+        Data(HMAC<Insecure.MD5>.authenticationCode(
+            for: data, using: SymmetricKey(data: key)))
+    }
+}
+
+/// SSR UDP 通道：一条 UDP socket 对应一个出口节点，每个 send 的数据报独立
+/// 加密，回包按 protocol 层校验/剥离后交回 (payload, 目标地址)。
+final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let connection: NWConnection
+    private let key: Data
+    private let codec: SSRUDPCodec
+
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [(payload: Data, address: String)] = []
+    private var closed = false
+    private var failure: Error?
+
+    init(server: String, port: UInt16, key: Data, codec: SSRUDPCodec,
+         queue: DispatchQueue) {
+        self.key = key
+        self.codec = codec
+        self.connection = NWConnection(
+            host: NWEndpoint.Host(server),
+            port: NWEndpoint.Port(rawValue: port)!,
+            using: .udp)
+        connection.start(queue: queue)
+        readNext()
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        if let error = currentFailure {
+            return error
+        }
+        guard let address = SOCKS5Address.encode(host: host, port: port) else {
+            return DialerError.badConfig("ssr UDP 目标地址过长")
+        }
+        var plain = Data(address)
+        plain.append(payload)
+        do {
+            let framed = try codec.encode(plain)
+            let iv = SSRWire.randomBytes(16)
+            guard let encryptor = SSRCFB(key: key, iv: iv, encrypt: true) else {
+                return DialerError.transport("ssr UDP 初始化加密失败")
+            }
+            var packet = iv
+            packet.append(encryptor.process(framed))
+            if packet.count > 65507 {
+                return DialerError.badConfig(
+                    "ssr UDP 数据报 \(packet.count)B 超过 UDP 上限 65507B")
+            }
+            connection.send(content: packet, completion: .contentProcessed {
+                [weak self] error in
+                guard let error else { return }
+                self?.fail(DialerError.transport("ssr UDP 发送失败：\(error)"))
+            })
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock()
+        defer { lock.unlock() }
+        guard !replies.isEmpty else { return nil }
+        return replies.removeFirst()
+    }
+
+    func close() {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            return
+        }
+        closed = true
+        lock.unlock()
+        connection.cancel()
+        semaphore.signal()
+    }
+
+    private var currentFailure: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let failure { return failure }
+        return closed ? DialerError.transport("ssr UDP 通道已关闭") : nil
+    }
+
+    private func readNext() {
+        lock.lock()
+        let stopped = closed
+        lock.unlock()
+        if stopped { return }
+        connection.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let error {
+                self.fail(DialerError.transport("ssr UDP 接收失败：\(error)"))
+                return
+            }
+            if let data, !data.isEmpty {
+                if let reply = self.decode(data) {
+                    self.lock.lock()
+                    self.replies.append(reply)
+                    self.lock.unlock()
+                    self.semaphore.signal()
+                }
+            }
+            self.readNext()
+        }
+    }
+
+    /// 一个 UDP 数据报 → (payload, 回包目标地址)。协议校验失败返回 nil 并
+    /// 关闭通道（错误已经记进 failure，随后的 send/receive 会看到）。
+    private func decode(_ packet: Data) -> (payload: Data, address: String)? {
+        guard packet.count > 16 else {
+            fail(SSRProtocolError.invalidLength(packet.count))
+            return nil
+        }
+        let iv = Data(packet.prefix(16))
+        guard let decryptor = SSRCFB(key: key, iv: iv, encrypt: false) else {
+            fail(DialerError.transport("ssr UDP 初始化解密失败"))
+            return nil
+        }
+        do {
+            let plain = try codec.decode(decryptor.process(Data(packet.dropFirst(16))))
+            guard let parsed = SOCKS5Address.decode(plain) else {
+                fail(DialerError.transport("ssr UDP 回包地址非法"))
+                return nil
+            }
+            let address = parsed.host.contains(":")
+                ? "[\(parsed.host)]:\(parsed.port)" : "\(parsed.host):\(parsed.port)"
+            return (parsed.payload, address)
+        } catch {
+            fail(error)
+            return nil
+        }
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        if closed || failure != nil {
+            lock.unlock()
+            return
+        }
+        failure = error
+        closed = true
+        lock.unlock()
+        connection.cancel()
+        semaphore.signal()
     }
 }

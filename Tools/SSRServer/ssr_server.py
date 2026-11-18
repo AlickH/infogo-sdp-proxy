@@ -580,6 +580,20 @@ def main():
         return 1
     options.key_length = KEY_LENGTHS[options.method]
 
+    # SSR 的 TCP 与 UDP 共用同一端口。UDP 的 protocol 层与 TCP 的帧协议无关，
+    # 必须显式挑选；不支持的组合在启动时明确失败，不能只起 TCP。
+    key = evp_bytes_to_key(options.password.encode(), options.key_length)
+    try:
+        udp_protocol = pick_udp_protocol(options.protocol, key,
+                                         options.protocol_param)
+    except ValueError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    udp_socket.bind((options.host, options.port))
+    UDPRelay(udp_socket, options, key, udp_protocol).start()
+
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind((options.host, options.port))
@@ -590,6 +604,322 @@ def main():
         client, peer = listener.accept()
         print("ACCEPT %s:%d" % peer, flush=True)
         Session(client, peer, options).start()
+
+# ── SSR UDP（服务端方向）─────────────────────────────────────────────────
+#
+# UDP 的线上格式与 TCP 不同：每个数据报独立成包，没有跨包状态。
+#
+#     客户端 → 服务端：[16B IV][流加密(protocol 封装后的 SOCKS5 地址 + 数据)]
+#     服务端 → 客户端：[16B IV][流加密(protocol 封装后的 源地址 + 回包数据)]
+#
+# 其中 protocol 封装：
+#   - origin / auth_sha1_v4：无封装；
+#   - auth_aes128_md5/sha1：客户端包尾 [uid(4)][HMAC(用户key, 前半段)[:4]]，
+#     服务端检查后剥掉；服务端回包只加 [HMAC(主key, 包)[:4]]，没有 uid；
+#   - auth_chain_a/b：RC4 + 随机填充 + authdata + uid 异或 + 1B HMAC（见
+#     下面 AuthChainUDP 的注释）；B 的 UDP 与 A 相同。
+# obfs 不参与 UDP。
+
+class RC4:
+    """RC4 流加密（auth_chain 的 UDP 内层）。"""
+
+    def __init__(self, key: bytes):
+        if not key:
+            raise ValueError("rc4 key 为空")
+        self._s = list(range(256))
+        j = 0
+        for i in range(256):
+            j = (j + self._s[i] + key[i % len(key)]) & 0xFF
+            self._s[i], self._s[j] = self._s[j], self._s[i]
+        self._i = 0
+        self._j = 0
+
+    def process(self, data: bytes) -> bytes:
+        out = bytearray(data)
+        s = self._s
+        i = self._i
+        j = self._j
+        for k in range(len(out)):
+            i = (i + 1) & 0xFF
+            j = (j + s[i]) & 0xFF
+            s[i], s[j] = s[j], s[i]
+            out[k] ^= s[(s[i] + s[j]) & 0xFF]
+        self._i = i
+        self._j = j
+        return bytes(out)
+
+
+class XorShift128Plus:
+    """auth_chain 随机填充长度的 PRNG（与上游同算法，保证帧长一致）。"""
+
+    MASK = (1 << 64) - 1
+    MOV_MASK = (1 << (64 - 23)) - 1
+
+    def __init__(self):
+        self.v0 = 0
+        self.v1 = 0
+
+    def next(self) -> int:
+        x = self.v0
+        y = self.v1
+        self.v0 = y
+        x ^= (x & self.MOV_MASK) << 23
+        x ^= (y ^ (x >> 17) ^ (y >> 26)) & self.MASK
+        self.v1 = x
+        return (x + y) & self.MASK
+
+    def init_from_bin(self, data: bytes) -> None:
+        data += b"\0" * 16
+        self.v0 = struct.unpack("<Q", data[:8])[0]
+        self.v1 = struct.unpack("<Q", data[8:16])[0]
+
+
+def udp_encrypt(key: bytes, plaintext: bytes) -> bytes:
+    """一个数据报 = 随机 IV + AES-CFB 加密。"""
+    iv = os.urandom(16)
+    cipher = Cipher(algorithms.AES(key), modes.CFB(iv))
+    ctx = cipher.encryptor()
+    return iv + ctx.update(plaintext) + ctx.finalize()
+
+
+def udp_decrypt(key: bytes, packet: bytes) -> bytes:
+    if len(packet) <= 16:
+        raise ValueError("UDP 包太短（%dB）" % len(packet))
+    iv, body = packet[:16], packet[16:]
+    cipher = Cipher(algorithms.AES(key), modes.CFB(iv))
+    ctx = cipher.decryptor()
+    return ctx.update(body) + ctx.finalize()
+
+
+def chain_udp_rand_length(md5data: bytes) -> int:
+    random = XorShift128Plus()
+    random.init_from_bin(md5data)
+    return random.next() % 127
+
+
+def rc4_chain_key(user_key: bytes, md5data: bytes) -> bytes:
+    return evp_bytes_to_key(
+        base64.b64encode(user_key) + base64.b64encode(md5data), 16)
+
+
+class UDPServerProtocol:
+    """UDP 的 protocol 层（服务端方向）。decode/encode 都按单个数据报处理。"""
+
+    name = "origin"
+
+    def decode_packet(self, data: bytes):
+        """客户端包 → (明文, uid)；校验失败抛 ValueError。"""
+        return data, None
+
+    def encode_packet(self, data: bytes, uid) -> bytes:
+        """回包明文 → protocol 封装后的字节。"""
+        return data
+
+
+class AuthAES128UDP(UDPServerProtocol):
+    name = "auth_aes128"
+
+    def __init__(self, key: bytes, hash_name: str, param: str = ""):
+        self.key = key
+        self.hashfunc = hashlib.md5 if hash_name == "md5" else hashlib.sha1
+        self.users = {}
+        if param and ":" in param:
+            uid_text, password = param.split(":", 1)
+            try:
+                self.users[struct.pack("<I", int(uid_text))] = password
+            except ValueError:
+                pass
+
+    def decode_packet(self, data: bytes):
+        if len(data) < 8:
+            raise ValueError("auth_aes128 UDP 包太短（%dB）" % len(data))
+        uid = data[-8:-4]
+        if uid in self.users:
+            user_key = self.hashfunc(self.users[uid].encode()).digest()
+        elif not self.users:
+            uid = None
+            user_key = self.key
+        else:
+            raise ValueError("auth_aes128 UDP 未知 uid")
+        if hmac.new(user_key, data[:-4], self.hashfunc).digest()[:4] != data[-4:]:
+            raise ValueError("auth_aes128 UDP 校验失败")
+        return data[:-8], uid
+
+    def encode_packet(self, data: bytes, uid) -> bytes:
+        # 上游服务端回包固定用主 key 算 HMAC（不带 uid）。
+        return data + hmac.new(self.key, data, self.hashfunc).digest()[:4]
+
+
+class AuthChainUDP(UDPServerProtocol):
+    """auth_chain_a / auth_chain_b 的 UDP（B 与 A 的包格式相同）。
+
+    客户端包尾布局（8B）：[3B authData][4B uid^HMAC(key, authData)[:4]][1B HMAC]
+    服务端回包布局（8B）：[7B authData][1B HMAC]，没有 uid。
+    内层是 RC4(密钥 = EVP_BytesToKey(base64(userKey)+base64(md5data)))，
+    随机填充长度由 HMAC(key, authData) 经 xorshift 派生。
+    """
+
+    name = "auth_chain"
+
+    def __init__(self, key: bytes, param: str = ""):
+        self.key = key
+        self.users = {}
+        if param and ":" in param:
+            uid_text, password = param.split(":", 1)
+            try:
+                self.users[struct.pack("<I", int(uid_text))] = password.encode()
+            except ValueError:
+                pass
+
+    def _user_key(self, uid):
+        if uid in self.users:
+            return self.users[uid]
+        if not self.users:
+            return self.key
+        raise ValueError("auth_chain UDP 未知 uid")
+
+    def decode_packet(self, data: bytes):
+        if len(data) <= 8:
+            raise ValueError("auth_chain UDP 包太短（%dB）" % len(data))
+        md5data = hmac.new(self.key, data[-8:-5], hashlib.md5).digest()
+        uid_int = struct.unpack("<I", data[-5:-1])[0] \
+            ^ struct.unpack("<I", md5data[:4])[0]
+        uid = struct.pack("<I", uid_int)
+        user_key = self._user_key(uid)
+        if hmac.new(user_key, data[:-1], hashlib.md5).digest()[:1] != data[-1:]:
+            raise ValueError("auth_chain UDP 校验失败")
+        rand_len = chain_udp_rand_length(md5data)
+        rc4 = RC4(rc4_chain_key(user_key, md5data))
+        return rc4.process(data[:-8 - rand_len]), uid
+
+    def encode_packet(self, data: bytes, uid) -> bytes:
+        user_key = self._user_key(uid)
+        authdata = os.urandom(7)
+        md5data = hmac.new(self.key, authdata, hashlib.md5).digest()
+        rand_len = chain_udp_rand_length(md5data)
+        rc4 = RC4(rc4_chain_key(user_key, md5data))
+        out = rc4.process(data) + os.urandom(rand_len) + authdata
+        return out + hmac.new(user_key, out, hashlib.md5).digest()[:1]
+
+
+def pick_udp_protocol(name: str, key: bytes, param: str = ""):
+    if name in ("origin", ""):
+        return UDPServerProtocol()
+    if name == "auth_sha1_v4":
+        protocol = UDPServerProtocol()
+        protocol.name = "auth_sha1_v4"
+        return protocol
+    if name == "auth_aes128_md5":
+        return AuthAES128UDP(key, "md5", param)
+    if name == "auth_aes128_sha1":
+        return AuthAES128UDP(key, "sha1", param)
+    if name in ("auth_chain_a", "auth_chain_b"):
+        return AuthChainUDP(key, param)
+    raise ValueError("UDP 不支持的 protocol: %s" % name)
+
+
+class UDPRelay(threading.Thread):
+    """UDP 中继：收客户端数据报 → 解开 → 转发到目标 → 回包按协议封装。"""
+
+    def __init__(self, sock: socket.socket, options, key: bytes,
+                 protocol: UDPServerProtocol):
+        super().__init__(daemon=True)
+        self.sock = sock
+        self.options = options
+        self.key = key
+        self.protocol = protocol
+        self.lock = threading.Lock()
+        # (client, target) → (出站 socket, uid)；uid 供多用户回包使用。
+        self.routes = {}
+
+    def run(self):
+        while True:
+            try:
+                data, client = self.sock.recvfrom(65535)
+            except OSError:
+                return
+            try:
+                self.handle(data, client)
+            except Exception as error:  # noqa: BLE001 - 参考服务端只记录
+                print("UDP_ERROR %s %s" % (client, error), flush=True)
+
+    def handle(self, packet: bytes, client):
+        clear = udp_decrypt(self.key, packet)
+        clear, uid = self.protocol.decode_packet(clear)
+        target, consumed = parse_target(clear)
+        if target is None:
+            raise ValueError("UDP 目标地址不完整")
+        payload = clear[consumed:]
+        if not payload:
+            raise ValueError("UDP 载荷为空")
+        host, port = target
+        family, address = resolve_udp_target(host, port)
+        out_sock, uid = self.route(client, (host, port), family, uid)
+        print("UDP_FORWARD %s -> %s:%d (%dB)"
+              % (client, host, port, len(payload)), flush=True)
+        out_sock.sendto(payload, address)
+
+    def route(self, client, target, family, uid):
+        key = (client, target)
+        with self.lock:
+            existing = self.routes.get(key)
+            if existing is not None:
+                return existing
+            out_sock = socket.socket(family, socket.SOCK_DGRAM)
+            out_sock.bind(("", 0))
+            self.routes[key] = (out_sock, uid)
+        threading.Thread(target=self.read_replies,
+                         args=(out_sock, client, uid), daemon=True).start()
+        return out_sock, uid
+
+    def read_replies(self, out_sock: socket.socket, client, uid):
+        while True:
+            try:
+                payload, remote = out_sock.recvfrom(65535)
+            except OSError:
+                return
+            try:
+                plain = pack_target(remote[0], remote[1]) + payload
+                framed = self.protocol.encode_packet(plain, uid)
+                self.sock.sendto(udp_encrypt(self.key, framed), client)
+            except Exception as error:  # noqa: BLE001
+                print("UDP_ERROR %s 回包封装失败: %s" % (client, error), flush=True)
+
+
+def resolve_udp_target(host: str, port: int):
+    """域名解析到 UDP 目标地址；双栈时优先 IPv4（本机 echo 用 127.0.0.1）。
+
+    回包地址直接取 recvfrom 的对端地址，所以解析顺序决定了回包里的地址，
+    这里固定成可复现的 IPv4 优先。
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM,
+                                   socket.IPPROTO_UDP)
+    except socket.gaierror as error:
+        raise ValueError("UDP 目标解析失败：%s:%d (%s)" % (host, port, error))
+    if not infos:
+        raise ValueError("UDP 目标解析失败：%s:%d" % (host, port))
+    infos.sort(key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+    family, _, _, _, address = infos[0]
+    return family, address
+
+
+def pack_target(host: str, port: int) -> bytes:
+    """SOCKS5 ATYP+ADDR+PORT（与 parse_target 对称）。"""
+    try:
+        packed = socket.inet_pton(socket.AF_INET, host)
+        return b"\x01" + packed + struct.pack(">H", port)
+    except OSError:
+        pass
+    try:
+        packed = socket.inet_pton(socket.AF_INET6, host)
+        return b"\x04" + packed + struct.pack(">H", port)
+    except OSError:
+        pass
+    name = host.encode()
+    if not name or len(name) > 255:
+        raise ValueError("UDP 回包域名非法：%s" % host)
+    return b"\x03" + bytes([len(name)]) + name + struct.pack(">H", port)
 
 
 if __name__ == "__main__":

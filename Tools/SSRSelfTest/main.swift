@@ -4,8 +4,16 @@
 //   ssr-selftest <server> <port> <password> <cipher> <protocol> <obfs> \
 //                <targetHost> <targetPort> <totalBytes> [protocolParam]
 //
-// 编译真实的 ne/Proxy/SSRDialer.swift + ProxyStream/ProxyTransport，
-// 通过 SSR 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+//   ssr-selftest udp <server> <port> <password> <cipher> <protocol> <obfs> \
+//                <targetHost> <targetPort> <payloadBytes> \
+//                [protocolParam] [expectedReplyAddress]
+//
+// TCP 模式：经 SSR 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+// UDP 模式：经 SSR 服务端向 <targetHost>:<targetPort>（UDP echo）发一个
+// payloadBytes 的数据报，逐字节比对回包，并校验回包目标地址等于
+// expectedReplyAddress（域名的回包地址是服务端解析出的 IP，所以由脚本传）。
+// SSR_UDP_EXPECT_NO_REPLY=1 时反过来判定：指定时间内收不到回包才算 PASS
+// （负向用例：错 password / protocol 不匹配）。
 
 import Foundation
 
@@ -36,35 +44,137 @@ extension ProxyDialer {
 }
 
 let args = CommandLine.arguments
-guard args.count >= 10 else {
-    FileHandle.standardError.write(Data(
-        ("usage: ssr-selftest <server> <port> <password> <cipher> "
-         + "<protocol> <obfs> <targetHost> <targetPort> <totalBytes>\n").utf8))
+let udpMode = args.count > 1 && args[1] == "udp"
+let base = udpMode ? 2 : 1
+guard args.count >= base + 9 else {
+    let usage = """
+    usage: ssr-selftest <server> <port> <password> <cipher> <protocol> \
+    <obfs> <targetHost> <targetPort> <totalBytes> [protocolParam]
+           ssr-selftest udp <server> <port> <password> <cipher> <protocol> \
+    <obfs> <targetHost> <targetPort> <payloadBytes> [protocolParam] \
+    [expectedReplyAddress]
+    """
+    FileHandle.standardError.write(Data(usage.utf8))
+    if !usage.hasSuffix("\n") {
+        FileHandle.standardError.write(Data("\n".utf8))
+    }
     exit(1)
 }
 
-let protocolParam = (args.count > 10 && !args[10].isEmpty) ? args[10] : nil
-let base: [String: String] = {
+let protocolParam = (args.count > base + 9 && !args[base + 9].isEmpty)
+    ? args[base + 9] : nil
+let baseConfig: [String: String] = {
     var dict: [String: String] = [
-        "server": args[1],
-        "port": args[2],
-        "password": args[3],
-        "cipher": args[4],
-        "protocol": args[5],
-        "obfs": args[6],
+        "server": args[base],
+        "port": args[base + 1],
+        "password": args[base + 2],
+        "cipher": args[base + 3],
+        "protocol": args[base + 4],
+        "obfs": args[base + 5],
     ]
     if let protocolParam { dict["protocol-param"] = protocolParam }
     return dict
 }()
-guard SSRDialer.supports(config: base) else {
+guard SSRDialer.supports(config: baseConfig) else {
     print("FAIL SSRDialer.supports == false")
     exit(2)
 }
-let dialer = SSRDialer(name: "ssr-selftest", config: base, maps: [:])
-let targetHost = args[7]
-let targetPort = UInt16(args[8]) ?? 0
-let total = Int(args[9]) ?? 0
+let dialer = SSRDialer(name: "ssr-selftest", config: baseConfig, maps: [:])
+let targetHost = args[base + 6]
+let targetPort = UInt16(args[base + 7]) ?? 0
+let total = Int(args[base + 8]) ?? 0
 let queue = DispatchQueue(label: "ssr.selftest")
+
+// ── UDP ─────────────────────────────────────────────────────────────
+
+if udpMode {
+    runUDPProbe()
+}
+
+func runUDPProbe() -> Never {
+    let expectNoReply =
+        ProcessInfo.processInfo.environment["SSR_UDP_EXPECT_NO_REPLY"] == "1"
+    let expectedAddress = (args.count > base + 10 && !args[base + 10].isEmpty)
+        ? args[base + 10] : nil
+    guard total > 0 else {
+        print("FAIL UDP payload 长度必须 > 0")
+        exit(2)
+    }
+    guard let transport = dialer.udpTransport(host: targetHost,
+                                              port: targetPort,
+                                              queue: queue) else {
+        print("FAIL udpTransport == nil")
+        exit(2)
+    }
+    var payload = Data(count: total)
+    payload.withUnsafeMutableBytes { raw in
+        let out = raw.bindMemory(to: UInt8.self)
+        for i in 0..<total { out[i] = UInt8((i * 13 + 7) % 251) }
+    }
+    if let error = transport.send(payload, host: targetHost, port: targetPort) {
+        print("FAIL udp send: \(error.localizedDescription)")
+        exit(2)
+    }
+
+    let box = UDPReplyBox()
+    let semaphore = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        box.value = transport.receive()
+        semaphore.signal()
+    }
+    // 负向用例只需要确认「在合理等待时间内没有回包」；正向用例给足
+    // 服务端转发 + echo 的时间。
+    let timeout: DispatchTimeInterval = expectNoReply ? .milliseconds(2500)
+                                                      : .seconds(10)
+    if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+        transport.close()
+        if expectNoReply {
+            print("PASS SSR UDP 无回包（负向，\(total)B）")
+            exit(0)
+        }
+        print("FAIL UDP 等待回包超时（\(total)B）")
+        exit(2)
+    }
+    let reply = box.value
+    transport.close()
+    if expectNoReply {
+        let got = reply.map { "\($0.payload.count)B @ \($0.address)" } ?? "通道关闭"
+        print("FAIL 期望无回包，实际收到 \(got)")
+        exit(2)
+    }
+    guard let reply else {
+        print("FAIL UDP 回包解码失败/通道关闭")
+        exit(2)
+    }
+    guard reply.payload.count == payload.count else {
+        print("FAIL UDP 回包长度 \(reply.payload.count)B != \(payload.count)B")
+        exit(2)
+    }
+    for i in 0..<payload.count where reply.payload[reply.payload.startIndex + i]
+        != payload[payload.startIndex + i] {
+        print("FAIL UDP 第 \(i) 字节不一致")
+        exit(2)
+    }
+    if let expectedAddress, reply.address != expectedAddress {
+        print("FAIL UDP 回包地址 \(reply.address) != 期望 \(expectedAddress)")
+        exit(2)
+    }
+    print("PASS SSR UDP echo \(total)B addr=\(reply.address) "
+        + "(\(baseConfig["protocol"]!)/\(baseConfig["obfs"]!)/"
+        + "\(baseConfig["cipher"]!))")
+    exit(0)
+}
+
+final class UDPReplyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: (payload: Data, address: String)?
+    var value: (payload: Data, address: String)? {
+        get { lock.lock(); defer { lock.unlock() }; return stored }
+        set { lock.lock(); stored = newValue; lock.unlock() }
+    }
+}
+
+// ── TCP ─────────────────────────────────────────────────────────────
 
 final class SSRTest: @unchecked Sendable {
     private let stream: ProxyStream
@@ -125,7 +235,8 @@ final class SSRTest: @unchecked Sendable {
                     return
                 }
                 print("PASS SSR echo \(self.total)B "
-                    + "(\(base["protocol"]!)/\(base["obfs"]!)/\(base["cipher"]!))")
+                    + "(\(baseConfig["protocol"]!)/\(baseConfig["obfs"]!)/"
+                    + "\(baseConfig["cipher"]!))")
                 self.stream.cancel()
                 self.done.signal()
                 return
