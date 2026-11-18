@@ -65,6 +65,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         let network = (config["network"] ?? "tcp").lowercased()
         let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
         guard allowed.contains(network) else { return false }
+        // HTTP/1.1 obfs 还没打通（响应头 AEAD 校验失败）；在修好前
+        // 必须明确拒绝，不能注册后再静默按 h2 走。
+        if network == "http" { return false }
 
         let early = Self.earlyData(config: config, maps: maps)
         if early.max > 0 {
@@ -77,9 +80,15 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if Self.httpUpgrade(config: config, maps: maps) {
             guard network == "ws" || network == "httpupgrade" else { return false }
         }
-        // Xray 的 h2/http transport 是 TLS + ALPN h2；没有 tls 的 h2c
-        // 不是这里的服务端形态，明确拒绝而不是连接后失败。
-        if (network == "h2" || network == "http") && !config.bool("tls") {
+        // h2 必须是 TLS + ALPN h2；`network: http` 是 HTTP/1.1 obfs，
+        // 可以是明文 HTTP，也可以是 TLS。不能再把 http 当成 h2c。
+        if network == "h2" && !config.bool("tls") { return false }
+        // 自定义 header 数组还没进 Profile 的 [String:String] maps；
+        // 带 headers 的配置先明确拒绝，避免静默走无 header 的请求。
+        if let opts = maps["http-opts"], let h = opts["headers"], !h.isEmpty {
+            return false
+        }
+        if let opts = maps["ws-opts"], let h = opts["headers"], !h.isEmpty {
             return false
         }
 
@@ -163,13 +172,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         Self.earlyData(config: config, maps: maps)
     }
 
-    /// HTTP/1.1 伪装传输的请求行/目标。
-    private var httpObfsOptions: (method: String, path: String, host: String) {
+    /// HTTP/1.1 伪装传输的请求行/目标/额外头。
+    private var httpObfsOptions: (method: String, path: String, host: String,
+                                  headers: [(String, String)]) {
         let opts = maps["http-opts"] ?? [:]
-        // Xray 的 HTTP transport 默认就是 PUT；GET 需要节点显式配置。
-        var method = (opts["method"] ?? config["http-method"] ?? "PUT")
+        var method = (opts["method"] ?? config["http-method"] ?? "GET")
             .trimmingCharacters(in: .whitespaces)
-        if method.isEmpty { method = "PUT" }
+        if method.isEmpty { method = "GET" }
         var path = (opts["path"] ?? config["http-path"] ?? "/")
             .trimmingCharacters(in: .whitespaces)
         if path.isEmpty { path = "/" }
@@ -177,7 +186,15 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if !path.hasPrefix("/") { path = "/" + path }
         var host = (opts["host"] ?? config["http-host"] ?? "").trimmingCharacters(in: .whitespaces)
         if host.isEmpty { host = config["sni"] ?? config["servername"] ?? server }
-        return (method, path, host)
+        var headers: [(String, String)] = []
+        let reserved = ["method", "path", "host", "headers"]
+        for (key, value) in opts.sorted(by: { $0.key < $1.key }) {
+            guard !reserved.contains(key.lowercased()),
+                  !value.isEmpty,
+                  !value.contains("\r"), !value.contains("\n") else { continue }
+            headers.append((key, value))
+        }
+        return (method, path, host, headers)
     }
 
     /// 请求头明文（AEAD 与旧认证共用）。
@@ -300,8 +317,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         }
 
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
-        if network == "grpc" || network == "h2" || network == "http" {
+        if network == "grpc" || network == "h2" {
             tls?.alpn = ["h2"]
+        } else if network == "http" {
+            tls?.alpn = ["http/1.1"]
         }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
@@ -363,18 +382,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         if network == "http" {
-            // Xray 的 `network: http` 服务端就是 HTTP/2 PUT；用与 h2 相同的
-            // HTTP2Stream，只是 method/path/host 来自 http-opts。
+            // mihomo/sing-box 的 HTTP/1.1 obfs：首包是 HTTP 请求 body，
+            // 响应头之后直接是 VMess 字节流；不是 h2 PUT。
             let opts = httpObfsOptions
-            HTTP2Stream.open(conn: base, path: opts.path, host: opts.host,
-                             scheme: scheme, method: opts.method,
-                             headers: [("accept-encoding", "identity")],
-                             framing: .raw, queue: queue) { result in
-                switch result {
-                case .success(let stream): completion(.success((stream, handshake)))
-                case .failure(let error): completion(.failure(error))
-                }
-            }
+            VMessHTTP11.open(conn: base, method: opts.method, path: opts.path,
+                             host: opts.host, headers: opts.headers,
+                             handshake: handshake, queue: queue,
+                             completion: completion)
             return
         }
 
@@ -756,6 +770,196 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 }
 
 // MARK: - ws early data / httpupgrade / http 伪装传输
+
+/// mihomo / sing-box 的 VMess HTTP/1.1 obfs。
+///
+/// 首包不是 HTTP/2 DATA，而是完整 HTTP/1.1 请求：请求行 + Host +
+/// 自定义头 + Content-Length + VMess 握手；服务端回 200 响应头后，
+/// 双向都直接搬 VMess 字节流。
+enum VMessHTTP11 {
+    static func open(conn: ProxyStream, method: String, path: String,
+                     host: String, headers: [(String, String)],
+                     handshake: Data, queue: DispatchQueue,
+                     completion: @escaping @Sendable
+                     (Result<(ProxyStream, Data), Error>) -> Void) {
+        let stream = VMessHTTP11Stream(inner: conn, method: method, path: path,
+                                       host: host, headers: headers, queue: queue)
+        completion(.success((stream, handshake)))
+    }
+}
+
+private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let method: String
+    private let path: String
+    private let host: String
+    private let headers: [(String, String)]
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var sentHead = false
+    private var receivedHead = false
+    private var inbound = Data()
+    private var headerBuffer = Data()
+    private var waiting: ((Data?, Bool, Error?) -> Void)?
+    private var failure: Error?
+    private var finished = false
+    private var readingHead = false
+    private var _onFailure: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFailure }
+        set { lock.lock(); _onFailure = newValue; lock.unlock() }
+    }
+
+    init(inner: ProxyStream, method: String, path: String, host: String,
+         headers: [(String, String)], queue: DispatchQueue) {
+        self.inner = inner
+        self.method = method
+        self.path = path
+        self.host = host
+        self.headers = headers
+        self.queue = queue
+        inner.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        let first = !sentHead
+        if first { sentHead = true }
+        let closed = finished || failure != nil
+        lock.unlock()
+        guard !closed else {
+            completion(DialerError.transport("vmess http 连接已关闭"))
+            return
+        }
+        if !first {
+            inner.send(data, completion: completion)
+            return
+        }
+        var head = "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\n"
+        for (key, value) in headers {
+            head += "\(key): \(value)\r\n"
+        }
+        head += "Content-Length: \(data.count)\r\n\r\n"
+        var frame = Data(head.utf8)
+        frame.append(data)
+        inner.send(frame, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !inbound.isEmpty {
+            let n = min(max(1, maximumLength), inbound.count)
+            let chunk = Data(inbound.prefix(n))
+            inbound.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        if let failure { lock.unlock(); completion(nil, false, failure); return }
+        if finished { lock.unlock(); completion(nil, true, nil); return }
+        guard waiting == nil else {
+            lock.unlock()
+            completion(nil, false, DialerError.transport("vmess http 同时只允许一个 receive"))
+            return
+        }
+        waiting = completion
+        let needHead = !receivedHead
+        lock.unlock()
+        if needHead {
+            readHead()
+        } else {
+            // 响应头已经消费完，后续就是裸 VMess 字节流；直接读底层。
+            // 之前这里不再发起 read，导致服务器发来数据也永远不回调。
+            inner.receive(maximumLength: maximumLength) { [weak self] data, done, error in
+                guard let self else { return }
+                self.lock.lock()
+                self.waiting = nil
+                self.lock.unlock()
+                completion(data, done, error)
+            }
+        }
+    }
+
+    private func readHead() {
+        lock.lock()
+        if receivedHead || readingHead { lock.unlock(); return }
+        readingHead = true
+        lock.unlock()
+        inner.receive(maximumLength: 16 * 1024) { [weak self] data, done, error in
+            guard let self else { return }
+            self.lock.lock()
+            if let error {
+                self.lock.unlock(); self.fail(error); return
+            }
+            if let data, !data.isEmpty {
+                self.headerBuffer.append(data)
+                if let range = self.headerBuffer.range(of: Data("\r\n\r\n".utf8)) {
+                    let head = Data(self.headerBuffer[..<range.lowerBound])
+                    let rest = Data(self.headerBuffer[range.upperBound...])
+                    self.headerBuffer.removeAll()
+                    self.receivedHead = true
+                    self.readingHead = false
+                    self.inbound = rest
+                    let completion = self.waiting; self.waiting = nil
+                    self.lock.unlock()
+                    if !self.isSuccess(head) {
+                        self.fail(DialerError.rejected("vmess http 响应不是 2xx"))
+                        return
+                    }
+                    if let completion {
+                        if !rest.isEmpty {
+                            let n = min(rest.count, 1 << 20)
+                            let chunk = Data(rest.prefix(n))
+                            self.lock.lock(); self.inbound.removeFirst(n); self.lock.unlock()
+                            completion(chunk, false, nil)
+                        } else {
+                            self.receive(maximumLength: 1 << 20, completion: completion)
+                        }
+                    }
+                    return
+                }
+                self.lock.unlock()
+                self.readHead()
+                return
+            }
+            if done {
+                self.lock.unlock()
+                self.fail(DialerError.transport("vmess http 响应头不完整"))
+            } else {
+                self.lock.unlock()
+                self.readHead()
+            }
+        }
+    }
+
+    private func isSuccess(_ head: Data) -> Bool {
+        guard let text = String(data: head.prefix(128), encoding: .isoLatin1),
+              let status = text.split(separator: " ", maxSplits: 2).dropFirst().first,
+              let code = Int(status) else { return false }
+        return (200..<300).contains(code)
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        if failure != nil { lock.unlock(); return }
+        failure = error
+        finished = true
+        let waiting = self.waiting
+        self.waiting = nil
+        let handler = _onFailure
+        lock.unlock()
+        waiting?(nil, false, error)
+        handler?(error)
+    }
+
+    func finishSend() { inner.finishSend() }
+    func cancel() {
+        lock.lock(); finished = true; lock.unlock()
+        inner.cancel()
+    }
+}
 
 /// 在 WebSocket Upgrade 请求里携带 VMess 握手的前 N 字节。
 ///
