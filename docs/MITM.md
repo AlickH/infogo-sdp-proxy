@@ -352,12 +352,13 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Merged/Rule/HTTPRuleEngine.swift` | `USER-AGENT` / `URL-REGEX` 编译与匹配，正则含逗号、非法正则报错 | 同上 |
 | `ne/MITM/MITMTLSServer.h/.mm` | CA 生成、per-SNI 叶子证书签发、TLS 1.2+ 握手、ALPN 只给 h1.1、非阻塞读写 | `Tools/MITMTLSSelfTest.swift`，Python/OpenSSL 作独立校验方 |
 | `ne/MITM/MITMTLSStream.swift` | TLS 连接 → `HTTP1Engine.Stream` 适配（非阻塞 + poll + 锁外等待） | `Tools/MITMProxySelfTest.swift` |
-| `ne/HTTP/HTTP1Engine.swift` | 单事务 HTTP/1.1 转发：读头 → 规则 → 拨上游 → 双向搬运 | 同上（端到端 8 项） |
+| `ne/HTTP/HTTP1Engine.swift` | 单事务 HTTP/1.1 转发：读头 → 规则 → 拨上游 → 读响应头 → 双向搬运 | 同上（端到端 8 项） |
+| `ne/HTTP/HTTP1Head.swift` 的响应部分 | 状态行/头解析、Content-Type、Content-Length、chunked 识别 | `run-mitm-selftest.sh`（54 项） |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 47 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 54 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
 ./scripts/run-mitm-proxy-selftest.sh   # 8 项，HTTPS→MITM→源站 端到端 + 规则拒绝
 ```

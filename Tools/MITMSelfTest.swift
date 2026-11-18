@@ -208,6 +208,27 @@ struct MITMSelfTest {
         // 状态码
         check("解析状态码", HTTP1HeadParser.parseStatusCode("HTTP/1.1 304 Not Modified") == 304)
         check("非法状态码返回 nil", HTTP1HeadParser.parseStatusCode("HTTP/1.1 abc") == nil)
+
+        // 响应头
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 12\r\n\r\nhello"
+        if case .response(let head) = HTTP1HeadParser.parseResponseHead(Data(resp.utf8)) {
+            check("响应状态码", head.status == 200)
+            check("响应 Content-Type", head.contentType == "text/html")
+            check("响应 Content-Length", head.declaredLength == 12)
+            check("响应不是 chunked", !head.isChunked)
+            check("响应 headLength 正确", head.headLength == resp.utf8.count - 5,
+                  "\(head.headLength)")
+        } else {
+            check("解析响应头", false)
+        }
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        if case .response(let head) = HTTP1HeadParser.parseResponseHead(Data(chunked.utf8)) {
+            check("识别 chunked 响应", head.isChunked && head.declaredLength == nil)
+        } else {
+            check("识别 chunked 响应", false)
+        }
+        check("响应头不完整返回 needMore",
+              HTTP1HeadParser.parseResponseHead(Data("HTTP/1.1 200 OK\r\n".utf8)) == .needMore)
     }
 
     // MARK: - 规则

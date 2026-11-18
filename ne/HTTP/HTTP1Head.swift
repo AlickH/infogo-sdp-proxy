@@ -74,6 +74,50 @@ enum HTTP1HeadParser {
                                      headLength: headEnd))
     }
 
+    /// 解析响应头（状态行 + 头）。
+    ///
+    /// 首期只用来拿状态码、Content-Type 和 Content-Length：转发仍然是原始字节，
+    /// 但最近请求列表、body 处理策略（是否缓冲/是否改写）都要靠这几个字段。
+    static func parseResponseHead(_ input: Data) -> ResponseResult {
+        let data = input.startIndex == 0 ? input : Data(input)
+        guard let headEnd = findHeadEnd(data) else {
+            return data.count > maxHeadBytes
+                ? .malformed("响应头超过 \(maxHeadBytes) 字节")
+                : .needMore
+        }
+        let headBytes = data[data.startIndex..<(data.startIndex + headEnd - 4)]
+        guard let text = String(data: Data(headBytes), encoding: .utf8) else {
+            return .malformed("响应头不是合法 UTF-8")
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first, !statusLine.isEmpty else {
+            return .malformed("缺少状态行")
+        }
+        let parts = statusLine.split(separator: " ", maxSplits: 2,
+                                     omittingEmptySubsequences: true)
+        guard parts.count >= 2, parts[0].hasPrefix("HTTP/1."),
+              let status = Int(parts[1]), (100...599).contains(status) else {
+            return .malformed("状态行格式错误：\(statusLine)")
+        }
+        var headers: [HTTP1Field] = []
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let (name, value) = parseHeaderLine(line) else {
+                return .malformed("响应头格式错误：\(line)")
+            }
+            headers.append(HTTP1Field(name: name, value: value))
+        }
+        return .response(HTTP1ResponseHead(status: status,
+                                           version: String(parts[0]),
+                                           headers: headers,
+                                           headLength: headEnd))
+    }
+
+    enum ResponseResult: Equatable {
+        case needMore
+        case malformed(String)
+        case response(HTTP1ResponseHead)
+    }
+
     /// 解析状态行里的状态码。响应侧的其余部分由完整的 response codec 负责。
     static func parseStatusCode(_ line: String) -> Int? {
         // "HTTP/1.1 200 OK"
@@ -210,5 +254,26 @@ struct HTTP1Request: Equatable {
         }
         out += "\r\n"
         return Data(out.utf8)
+    }
+}
+
+/// 解析后的响应头。body 不在这里。
+struct HTTP1ResponseHead: Equatable {
+    let status: Int
+    let version: String
+    let headers: [HTTP1Field]
+    /// 头部总长度（含结尾 `\r\n\r\n`）。
+    let headLength: Int
+
+    func value(_ name: String) -> String? {
+        let lower = name.lowercased()
+        return headers.first { $0.name.lowercased() == lower }?.value
+    }
+
+    var contentType: String? { value("Content-Type") }
+    /// 响应是否声明了 body 长度。chunked 时这里返回 nil。
+    var declaredLength: Int? { value("Content-Length").flatMap(Int.init) }
+    var isChunked: Bool {
+        value("Transfer-Encoding")?.lowercased().contains("chunked") == true
     }
 }

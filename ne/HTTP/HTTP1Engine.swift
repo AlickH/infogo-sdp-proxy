@@ -133,8 +133,56 @@ enum HTTP1Engine {
             return
         }
 
-        // 5. 双向搬运。
+        // 5. 先读响应头：最近请求列表要状态码/Content-Type，body 策略也要
+        // 知道长度。转发仍然是原始字节——首期不做 body 改写，不需要重新分帧。
+        await readAndForwardResponseHead(client: client, server: server,
+                                         log: options.log)
+
+        // 6. 双向搬运剩余字节（客户端可能还在发 POST body）。
         await relayBoth(client: client, server: server, log: options.log)
+    }
+
+    /// 读响应头、记日志、原样转给客户端。
+    ///
+    /// 在双向搬运之前做，是为了让「响应状态」先于 body 出现在日志和后续的
+    /// 事务记录里；同时避免把头部和 body 切开时丢字节。
+    private static func readAndForwardResponseHead(client: Stream, server: Stream,
+                                                   log: @escaping @Sendable (String) -> Void) async {
+        var buffer = Data()
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try await server.receive(16 * 1024)
+            } catch {
+                log("读响应头失败：\(error)")
+                return
+            }
+            guard let chunk else {
+                // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
+                if !buffer.isEmpty { try? await client.send(buffer) }
+                return
+            }
+            buffer.append(chunk)
+            switch HTTP1HeadParser.parseResponseHead(buffer) {
+            case .needMore:
+                continue
+            case .malformed(let reason):
+                log("响应头非法：\(reason)")
+                try? await client.send(buffer)
+                return
+            case .response(let head):
+                let type = head.contentType ?? "-"
+                let length = head.declaredLength.map(String.init)
+                    ?? (head.isChunked ? "chunked" : "-")
+                log("响应 \(head.status) type=\(type) len=\(length)")
+                do {
+                    try await client.send(buffer)
+                } catch {
+                    log("转发响应头失败：\(error)")
+                }
+                return
+            }
+        }
     }
 
     /// 双向转发，直到两侧都结束。任一侧结束时通知另一侧半关闭，而不是
