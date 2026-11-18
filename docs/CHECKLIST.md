@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `0d78078`（2026-11-19）。
+> 最后更新：HEAD `2bc809f`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -207,7 +207,7 @@
 - [x] BoringSSL TLS 服务端 / per-SNI 证书
 - [x] 抓包事务模型 / body / header store
 - [x] HAR 1.2 导出 / 脱敏
-- [x] MITM 自检 127 / 7 / 20
+- [x] MITM 自检 150 / 7 / 20
 - [ ] 数据面接入：hev → ClientHello → MITM → HTTP1Engine
 - [x] 独立 MITM/Capture/Rewrite 配置解析器 + 自检（未接 `Profile.swift`）
 - [ ] 配置解析器接入 `Profile.swift` / 设置 UI
