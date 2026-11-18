@@ -35,13 +35,43 @@ FOUNDATION_EXPORT void * _Nullable MITMTLSCreateServer(NSData *caCertDER,
 
 FOUNDATION_EXPORT void MITMTLSFreeServer(void *server);
 
-/// 在已连接的 fd 上完成服务端握手（阻塞）。
+/// 握手/读写进度。非阻塞接口用它告诉调用方接下来等哪一侧。
+///
+/// 这个三态是接入 NE 的关键：数据面不能为每条连接占一个线程，必须由持有
+/// fd 的一方（hev / NWConnection / dispatch source）在可读可写时驱动。
+typedef NS_ENUM(NSInteger, MITMTLSIOStatus) {
+    /// 握手完成；或本次读到了数据；或写有进展。
+    MITMTLSIOStatusOK = 0,
+    /// 需要等 fd 可读，然后再次调用。
+    MITMTLSIOStatusWantRead = 1,
+    /// 需要等 fd 可写，然后再次调用。
+    MITMTLSIOStatusWantWrite = 2,
+    /// 对端正常关闭。
+    MITMTLSIOStatusClosed = 3,
+    /// 失败；`error` 里有详情。
+    MITMTLSIOStatusError = 4,
+};
+
+/// 开始握手：把 fd 设为非阻塞并创建 SSL 会话，立即返回。
 ///
 /// 握手期间按 ClientHello 的 SNI 现场签发叶子证书；ALPN 只接受
 /// `http/1.1`，客户端只提供 `h2` 时握手失败——调用方应把它当作
 /// 「这条连接不能 MITM」，回落到透传，而不是降级成 h1 蒙混过去。
+FOUNDATION_EXPORT void * _Nullable MITMTLSAcceptStart(void *server,
+                                                      int fd,
+                                                      NSError **error);
+
+/// 推进握手。返回 OK 表示握手完成；其余按需等 fd 或报错。
+FOUNDATION_EXPORT MITMTLSIOStatus MITMTLSHandshakeStep(void *connection,
+                                                       NSError **error);
+
+/// 阻塞版握手：内部用非阻塞步骤 + poll 驱动，超过 `timeout` 秒失败。
+///
+/// 给自检和不需要事件驱动的调用方用。**不要**在数据面热路径上用：它会占住
+/// 调用线程直到握手完成或超时。
 FOUNDATION_EXPORT void * _Nullable MITMTLSAccept(void *server,
                                                  int fd,
+                                                 NSTimeInterval timeout,
                                                  NSError **error);
 
 /// 握手协商出的 SNI（小写）。没有 SNI 时为 nil。
@@ -50,15 +80,35 @@ FOUNDATION_EXPORT NSString * _Nullable MITMTLSConnectionSNI(void *connection);
 /// 协商出的 ALPN；客户端没发 ALPN 时为 nil。
 FOUNDATION_EXPORT NSString * _Nullable MITMTLSConnectionALPN(void *connection);
 
-/// 读明文。返回空 Data 表示对端关闭；出错返回 nil。
-FOUNDATION_EXPORT NSData * _Nullable MITMTLSRead(void *connection,
+/// 非阻塞读。OK 且 `*outData` 为本次读到的数据（可能为空表示关闭）。
+FOUNDATION_EXPORT MITMTLSIOStatus MITMTLSReadTry(void *connection,
                                                  NSUInteger maxLength,
+                                                 NSData * _Nullable * _Nonnull outData,
                                                  NSError **error);
 
-/// 写明文。返回 NO 表示失败。
+/// 非阻塞写。OK 时 `*written` 是本次写出的字节数，可能小于总长。
+FOUNDATION_EXPORT MITMTLSIOStatus MITMTLSWriteTry(void *connection,
+                                                  NSData *data,
+                                                  NSUInteger *written,
+                                                  NSError **error);
+
+/// 阻塞读：内部 poll 驱动，超时返回 nil 并置 error；对端关闭返回空 Data。
+FOUNDATION_EXPORT NSData * _Nullable MITMTLSRead(void *connection,
+                                                 NSUInteger maxLength,
+                                                 NSTimeInterval timeout,
+                                                 NSError **error);
+
+/// 阻塞写：写满或超时。返回 NO 表示失败或超时。
 FOUNDATION_EXPORT BOOL MITMTLSWrite(void *connection,
                                     NSData *data,
+                                    NSTimeInterval timeout,
                                     NSError **error);
+
+/// 半关闭写侧：发 close_notify 并 shutdown(fd, SHUT_WR)。读侧仍然可用。
+///
+/// 不能只 `shutdown` 而不发 close_notify：客户端会把它当成截断（truncated），
+/// 部分实现直接报错而不是正常 EOF。
+FOUNDATION_EXPORT void MITMTLSShutdownWrite(void *connection);
 
 /// 关闭并释放连接（含 fd 之外的 SSL 状态，不关闭 fd 本身）。
 FOUNDATION_EXPORT void MITMTLSCloseConnection(void *connection);

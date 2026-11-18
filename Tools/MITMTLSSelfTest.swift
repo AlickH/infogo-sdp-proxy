@@ -10,19 +10,21 @@ import Darwin
 /// **独立**的校验方：它用系统信任库规则校验证书链、检查 SAN 与 hostname，
 /// 我们的实现只有真的签对了才能过。
 ///
-/// ## 验证的内容
+/// ## 覆盖的内容
 ///
-/// 1. CA 能签发，且叶子证书链能被独立实现验证通过；
+/// 1. CA 能签发，叶子证书链能被独立实现验证；
 /// 2. 同一个服务端上下文按 SNI 换证书（两个域名拿到不同 SAN）；
 /// 3. ALPN 只接受 http/1.1；只给 h2 的客户端握手失败（回落透传的依据）；
-/// 4. 握手之后 HTTP 明文能正常读写。
+/// 4. **非阻塞握手**：用 poll 驱动 MITMTLSHandshakeStep，不占线程；
+/// 5. 握手有超时：客户端连上不发数据时，阻塞版必须在期限内失败而不是挂住；
+/// 6. 握手之后 HTTP 明文能正常读写。
 ///
 /// 用法：`./scripts/run-mitm-tls-selftest.sh`
 @main
-@MainActor
 struct MITMTLSSelfTest {
-    private static var passed = 0
-    private static var failed = 0
+    // 自检是单线程驱动的（后台线程只写 ResultBox），计数不需要额外同步。
+    nonisolated(unsafe) private static var passed = 0
+    nonisolated(unsafe) private static var failed = 0
 
     private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         if ok {
@@ -48,7 +50,8 @@ struct MITMTLSSelfTest {
             exit(1)
         }
         check("生成 CA", true)
-        check("CA 证书是 PEM", String(data: caPEM, encoding: .utf8)?.contains("BEGIN CERTIFICATE") == true)
+        check("CA 证书是 PEM",
+              String(data: caPEM, encoding: .utf8)?.contains("BEGIN CERTIFICATE") == true)
 
         let trustPath = NSTemporaryDirectory() + "mitm-selftest-ca-\(UUID().uuidString).pem"
         do {
@@ -67,8 +70,7 @@ struct MITMTLSSelfTest {
         }
         check("创建服务端", true)
 
-        print("== 握手（独立校验方） ==")
-        // 两个不同域名，验证 per-SNI 换证书
+        print("== 非阻塞握手（独立校验方） ==")
         check("spike.example.com：证书链/主机名/HTTP 全部通过",
               serveOne(server: server, port: &port, queue: queue,
                        expectedSNI: "spike.example.com", trustPath: trustPath,
@@ -78,11 +80,14 @@ struct MITMTLSSelfTest {
                        expectedSNI: "other.example.com", trustPath: trustPath,
                        alpn: "http/1.1"))
 
-        // 只给 h2：服务端必须拒绝，而不是降级
+        print("== 拒绝与超时 ==")
+        // 只给 h2：服务端必须拒绝，让上层回落透传，而不是降级
         check("仅 h2 的客户端被拒绝（回落透传）",
               serveOne(server: server, port: &port, queue: queue,
                        expectedSNI: "h2only.example.com", trustPath: trustPath,
                        alpn: "h2", expectHandshakeFailure: true))
+        check("客户端不发数据时握手超时而不是挂住",
+              handshakeTimesOut(server: server, queue: queue))
 
         MITMTLSFreeServer(server)
 
@@ -93,7 +98,8 @@ struct MITMTLSSelfTest {
 
     // MARK: - 一次握手
 
-    /// 服务端监听、接受一次连接、完成 HTTP 回环；客户端由 Python 发起。
+    /// 服务端监听、接受一次连接、poll 驱动非阻塞握手、完成 HTTP 回环；
+    /// 客户端由 Python 发起。
     private static func serveOne(server: UnsafeMutableRawPointer,
                                  port: inout UInt16,
                                  queue: DispatchQueue,
@@ -120,15 +126,22 @@ struct MITMTLSSelfTest {
             defer { close(clientFD) }
 
             var error: NSError?
-            guard let conn = MITMTLSAccept(server, clientFD, &error) else {
-                // 期望失败的分支：握手被拒绝就是正确行为
+            guard let conn = MITMTLSAcceptStart(server, clientFD, &error) else {
                 serverResult.set(expectHandshakeFailure)
                 return
             }
             defer { MITMTLSCloseConnection(conn) }
 
+            // 事件驱动握手：只在 fd 就绪时推进，不阻塞线程
+            let handshakeOK = driveHandshake(conn, fd: clientFD, timeout: 5)
+            if expectHandshakeFailure {
+                serverResult.set(!handshakeOK)
+                return
+            }
+            guard handshakeOK else { return }
+
             var readError: NSError?
-            guard let request = MITMTLSRead(conn, 8192, &readError),
+            guard let request = MITMTLSRead(conn, 8192, 5, &readError),
                   !request.isEmpty else { return }
             let body = "sni=\(MITMTLSConnectionSNI(conn) ?? "-") "
                      + "alpn=\(MITMTLSConnectionALPN(conn) ?? "-")"
@@ -136,7 +149,7 @@ struct MITMTLSSelfTest {
                          + "Content-Length: \(body.utf8.count)\r\n"
                          + "Connection: close\r\n\r\n" + body
             var writeError: NSError?
-            serverResult.set(MITMTLSWrite(conn, Data(response.utf8), &writeError))
+            serverResult.set(MITMTLSWrite(conn, Data(response.utf8), 5, &writeError))
         }
 
         let client = runPythonClient(port: port, trustPath: trustPath,
@@ -156,7 +169,6 @@ struct MITMTLSSelfTest {
             print("    客户端：\(client)")
             return false
         }
-        // 证书 SAN 必须等于请求的域名——这是 per-SNI 签发的直接证据
         let sans = client["san"] as? [String] ?? []
         guard sans.contains(expectedSNI) else {
             print("    SAN 不匹配：\(sans)")
@@ -171,6 +183,83 @@ struct MITMTLSSelfTest {
             return false
         }
         return true
+    }
+
+    /// 客户端只连不发：阻塞版握手必须在 1 秒内超时返回失败。
+    private static func handshakeTimesOut(server: UnsafeMutableRawPointer,
+                                          queue: DispatchQueue) -> Bool {
+        guard let listener = listenLoopback() else { return false }
+        defer { close(listener.fd) }
+
+        let sem = DispatchSemaphore(value: 0)
+        let hungUp = ResultBox()
+        queue.async {
+            defer { sem.signal() }
+            var addr = sockaddr()
+            var length = socklen_t(MemoryLayout<sockaddr>.size)
+            let clientFD = accept(listener.fd, &addr, &length)
+            guard clientFD >= 0 else { return }
+            defer { close(clientFD) }
+            var error: NSError?
+            let started = Date()
+            let conn = MITMTLSAccept(server, clientFD, 0.8, &error)
+            let elapsed = Date().timeIntervalSince(started)
+            // 必须失败、必须有错误、并且不能明显超过超时时间
+            hungUp.set(conn == nil && error != nil && elapsed < 3.0)
+            if let conn { MITMTLSCloseConnection(conn) }
+        }
+
+        // 客户端：建立 TCP 连接后什么都不发，保持住
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = listener.port.bigEndian
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else { return false }
+        sem.wait()
+        return hungUp.value
+    }
+
+    // MARK: - 事件驱动握手
+
+    /// 用 poll 驱动握手：SSL 说等读就等读、说等写就等写。这正是接进 NE 之后
+    /// 由 hev / dispatch source 驱动的形态。
+    private static func driveHandshake(_ conn: UnsafeMutableRawPointer,
+                                       fd: Int32,
+                                       timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            var error: NSError?
+            switch MITMTLSHandshakeStep(conn, &error) {
+            case .OK:
+                return true
+            case .wantRead:
+                if !waitFD(fd, wantWrite: false, deadline: deadline) { return false }
+            case .wantWrite:
+                if !waitFD(fd, wantWrite: true, deadline: deadline) { return false }
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func waitFD(_ fd: Int32, wantWrite: Bool,
+                               deadline: Date) -> Bool {
+        let remaining = Int32(max(0, deadline.timeIntervalSinceNow) * 1000)
+        if remaining <= 0 { return false }
+        var descriptor = pollfd(fd: fd,
+                                events: Int16(wantWrite ? POLLOUT : POLLIN),
+                                revents: 0)
+        let rc = poll(&descriptor, 1, remaining)
+        return rc > 0 && (descriptor.revents & Int16(POLLNVAL)) == 0
     }
 
     /// 跨线程传结果的小盒子。自检里只有一处读写，但 Swift 6 不允许在
