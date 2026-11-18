@@ -2221,3 +2221,38 @@ github 200
 ```
 
 这是客户端 bug，不是节点问题。
+
+---
+
+## 59. 链路延迟对比（2026-11-18）
+
+实测同一条泰国 Trojan：
+
+```text
+TCP 23004        50-170ms
+代理 TLS         480-1080ms
+TUN  github.com  start 1.2-2.7s total 2.6-4.6s
+本地代理 github  start 1.2s total 2.6-3.6s
+```
+
+TUN 与本地代理两条入口差异在几十 ms 内，没有数秒级额外 hop。
+
+当前差异主要来自：
+
+- 代理服务器 TLS（Network.framework）本身 0.5-1s
+- 目标站点 TLS + 响应
+- 当前物理网络到 GitHub 本来就慢
+
+已修复的真实 bug（本会造成数秒卡顿）：
+
+1. NWPathMonitor 把自身 utun 算进路径 → 自激重下发
+2. 代理服务器域名被 fake-IP 污染 → 连到 198.18
+3. 代理服务器域名优先 IPv6 导致 Happy Eyeballs 等待 → 改为优先 IPv4
+
+### 与 mihomo/Surge 的结构差异
+
+- mihomo/Surge：TUN/VIF → 用户态 TCP → 直接 dial proxy，没有本机 SOCKS 中转
+- 我们：TUN → PacketDispatcher → StreamProxyEngine 的 hev(lwIP) → 本机 SOCKS5 → 原生 dialer
+- 本地代理入口（127.0.0.1:11096）绕过 hev/SOCKS，实测与 TUN 入口差异很小
+
+因此当前剩余延迟不是“走了不必要的代理链”，而是代理/目标 TLS 与物理网络。

@@ -66,7 +66,12 @@ enum ProxyTransport {
             params = NWParameters(tls: nil, tcp: tcp)
         }
 
-        let conn = NWConnection(host: NWEndpoint.Host(server),
+        // 代理服务器域名优先解析成 IPv4 再连。系统 DNS 现在会给出真实
+        // A/AAAA，但 Network.framework 可能先尝试 IPv6；IPv6 路径不通时
+        // 会拖到 Happy Eyeballs 超时，表现为首包慢数秒。Surge 日志也显示
+        // 它会复用上次成功的 IPv4 地址。
+        let endpointHost = Self.resolvedIPv4(server) ?? server
+        let conn = NWConnection(host: NWEndpoint.Host(endpointHost),
                                 port: NWEndpoint.Port(rawValue: port)!,
                                 using: params)
         // 失败与成功可能先后到达（例如先 ready 后 failed）
@@ -84,6 +89,27 @@ enum ProxyTransport {
             }
         }
         conn.start(queue: queue)
+    }
+
+    private static func resolvedIPv4(_ host: String) -> String? {
+        if IPv4Address(host) != nil { return host }
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_ADDRCONFIG
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let info = result else {
+            return nil
+        }
+        defer { freeaddrinfo(info) }
+        var addr = sockaddr_in()
+        memcpy(&addr, info.pointee.ai_addr, min(MemoryLayout<sockaddr_in>.size,
+                                                Int(info.pointee.ai_addrlen)))
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+            return nil
+        }
+        return String(cString: buf)
     }
 
     static func send(_ conn: NWConnection, _ data: Data,
