@@ -13,6 +13,14 @@ import Darwin
 ///   - `mode`: "ipv4" / "ipv6"（默认 ipv4）
 ///   - `expect-local4` / `expect-local6` / `expect-route6`
 ///   - `sizes`: 逗号分隔的 ICMP 负载长度（默认 64,512,1200）
+///   - `expect-cipher`: 断言数据通道最终协商到的 cipher
+///   - `expect-mtu`: 断言引擎最终使用的 MTU
+///   - `expect-occ`: 断言 key-method-2 里发给服务端的 OCC options 含该子串
+///   - `rekey-promote-within`: 等一次服务端重协商，断言出向密钥在该秒数内
+///     切到新 epoch（用于验证 `tran-window` 生效）
+///   - `rekey-hold-seconds`: 等一次服务端重协商，断言出向密钥在该秒数内
+///     保持旧 epoch（用于验证 `tran-window` 没有立即切换）
+///   - `hold-seconds`: 握手后保持连接 N 秒再继续（触发服务端重协商）
 @main
 struct OpenVPNNativeSelfTestMain {
     static func main() {
@@ -42,6 +50,11 @@ enum OpenVPNNativeSelfTest {
             let expectLocal6 = json.removeValue(forKey: "expect-local6") as? String
             let expectRoute6 = json.removeValue(forKey: "expect-route6") as? String
             let expectTLS = json.removeValue(forKey: "expect-tls") as? String
+            let expectCipher = json.removeValue(forKey: "expect-cipher") as? String
+            let expectMTU = json.removeValue(forKey: "expect-mtu") as? Int
+            let expectOCC = json.removeValue(forKey: "expect-occ") as? String
+            let rekeyPromoteWithin = json.removeValue(forKey: "rekey-promote-within") as? Int
+            let rekeyHold = json.removeValue(forKey: "rekey-hold-seconds") as? Int
             let holdSeconds = (json.removeValue(forKey: "hold-seconds") as? Int) ?? 0
             let peer4 = json.removeValue(forKey: "peer4") as? String
             let peer6 = json.removeValue(forKey: "peer6") as? String
@@ -50,6 +63,8 @@ enum OpenVPNNativeSelfTest {
             try ping(engineConfig: json, mode: mode,
                      expectLocal4: expectLocal4, expectLocal6: expectLocal6,
                      expectRoute6: expectRoute6, expectTLS: expectTLS,
+                     expectCipher: expectCipher, expectMTU: expectMTU, expectOCC: expectOCC,
+                     rekeyPromoteWithin: rekeyPromoteWithin, rekeyHold: rekeyHold,
                      peer4: peer4, peer6: peer6, sizes: sizes,
                      holdSeconds: holdSeconds)
             return 0
@@ -64,8 +79,11 @@ enum OpenVPNNativeSelfTest {
     private static func ping(engineConfig: [String: Any], mode: String,
                              expectLocal4: String?, expectLocal6: String?,
                              expectRoute6: String?, expectTLS: String?,
+                             expectCipher: String?, expectMTU: Int?, expectOCC: String?,
+                             rekeyPromoteWithin: Int?, rekeyHold: Int?,
                              peer4: String?, peer6: String?,
                              sizes: [Int], holdSeconds: Int) throws {
+        let startedAt = Date()
         let engine = OpenVPNEngine(name: "ovpn-selftest")
         let ready = DispatchSemaphore(value: 0)
         let queue = DispatchQueue(label: "ovpn-selftest.out")
@@ -82,9 +100,11 @@ enum OpenVPNNativeSelfTest {
             if Date() >= readyDeadline {
                 throw Failure(description: "40s 内没有完成 OpenVPN 握手")
             }
-            // 负向用例（证书/版本被拒）不该等满 40s：引擎记录错误后立刻退出。
+            // 负向用例（证书/版本被拒、handshake-timeout）不该等满 40s：
+            // 引擎记录错误后立刻退出。
             if engine.health() == false {
-                throw Failure(description: "OpenVPN 会话失败：\(engine.currentError ?? "unknown")")
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+                throw Failure(description: "OpenVPN 会话失败（\(elapsed)s）：\(engine.currentError ?? "unknown")")
             }
         }
 
@@ -94,6 +114,30 @@ enum OpenVPNNativeSelfTest {
         if let expectTLS, tlsVersion != expectTLS {
             throw Failure(description: "TLS 版本期望 \(expectTLS)，实际 \(tlsVersion)")
         }
+        if let expectCipher {
+            guard let negotiated = engine.negotiatedCipher else {
+                throw Failure(description: "数据通道没有协商到 cipher")
+            }
+            guard negotiated == expectCipher else {
+                throw Failure(description: "数据通道 cipher 期望 \(expectCipher)，实际 \(negotiated)")
+            }
+            print("PASS data-cipher=\(negotiated)")
+        }
+        if let expectMTU {
+            guard engine.mtu == expectMTU else {
+                throw Failure(description: "引擎 MTU 期望 \(expectMTU)，实际 \(engine.mtu)")
+            }
+            print("PASS mtu=\(engine.mtu)")
+        }
+        if let expectOCC {
+            guard let occ = engine.occOptionsString else {
+                throw Failure(description: "拿不到 key-method-2 的 OCC options 字符串")
+            }
+            guard occ.contains(expectOCC) else {
+                throw Failure(description: "OCC options 里缺少「\(expectOCC)」：\(occ)")
+            }
+            print("PASS occ=\(occ)")
+        }
         if holdSeconds > 0 {
             print("holding \(holdSeconds)s 以触发服务端重协商 / 后握手消息")
             sleep(UInt32(holdSeconds))
@@ -101,6 +145,12 @@ enum OpenVPNNativeSelfTest {
                 throw Failure(description: "等待期间 OpenVPN 会话失败：\(engine.currentError ?? "unknown")")
             }
             print("after hold TLS=\(engine.tlsVersion ?? "?") cipher=\(engine.tlsCipher ?? "?")")
+        }
+        if let promoteWithin = rekeyPromoteWithin {
+            try verifyRekeyPromotion(engine: engine, within: promoteWithin)
+        }
+        if let hold = rekeyHold {
+            try verifyRekeyHold(engine: engine, seconds: hold)
         }
         print("engine addresses=\(engine.addresses) routes=\(engine.routes)")
         let local4 = engine.tunnelSourceAddress
@@ -162,6 +212,73 @@ enum OpenVPNNativeSelfTest {
         }
         engine.stop()
         print("RESULT PASS mode=\(mode) sizes=\(sizes)")
+    }
+
+    // MARK: - 重协商 / tran-window
+
+    /// 等到服务端发起一次重协商（keyID 变化）。返回新 epoch。
+    private static func waitForKeyEpochChange(engine: OpenVPNEngine,
+                                              timeout: TimeInterval = 25) throws -> UInt8 {
+        guard let initial = engine.keyID else {
+            throw Failure(description: "没有可用的数据密钥 epoch")
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if engine.health() == false {
+                throw Failure(description: "等待重协商时会话失败：\(engine.currentError ?? "unknown")")
+            }
+            if let current = engine.keyID, current != initial { return current }
+            usleep(20_000)
+        }
+        throw Failure(description: "\(Int(timeout))s 内没有等到服务端重协商（keyID 仍为 \(initial)）")
+    }
+
+    /// `tran-window` 短：重协商后出向密钥必须在给定秒数内切到新 epoch。
+    private static func verifyRekeyPromotion(engine: OpenVPNEngine, within seconds: Int) throws {
+        let newKey = try waitForKeyEpochChange(engine: engine)
+        guard let outbound = engine.outboundKeyID else {
+            throw Failure(description: "读不到出向密钥 epoch")
+        }
+        print("重协商完成 keyID=\(newKey) outKeyID=\(outbound)")
+        let deadline = Date().addingTimeInterval(Double(seconds) + 2)
+        while Date() < deadline {
+            if engine.keyID != newKey {
+                // 观察窗口里又发生了一次重协商：重新开始等这次的切换。
+                let current = try waitForKeyEpochChange(engine: engine)
+                if engine.outboundKeyID == current {
+                    print("PASS rekey promote keyID=\(current)")
+                    return
+                }
+                continue
+            }
+            if engine.outboundKeyID == newKey {
+                print("PASS rekey promote keyID=\(newKey)（≤\(seconds)s）")
+                return
+            }
+            usleep(20_000)
+        }
+        throw Failure(description: "promote-within=\(seconds)s：出向密钥 \(engine.outboundKeyID ?? 255) 没有在期限内切到 \(newKey)")
+    }
+
+    /// `tran-window` 长：重协商后出向密钥必须继续停留在旧 epoch。
+    private static func verifyRekeyHold(engine: OpenVPNEngine, seconds: Int) throws {
+        let newKey = try waitForKeyEpochChange(engine: engine)
+        guard let outbound = engine.outboundKeyID, outbound != newKey else {
+            throw Failure(description: "重协商后出向密钥立即切到 \(newKey)，没有可观测的过渡窗口")
+        }
+        print("重协商完成 keyID=\(newKey) outKeyID=\(outbound)，保持 \(seconds)s")
+        let deadline = Date().addingTimeInterval(Double(seconds))
+        while Date() < deadline {
+            if engine.health() == false {
+                throw Failure(description: "保持期间会话失败：\(engine.currentError ?? "unknown")")
+            }
+            if engine.keyID != newKey { break }
+            if engine.outboundKeyID == newKey {
+                throw Failure(description: "tran-window 未生效：出向密钥在 \(seconds)s 内切到了 \(newKey)")
+            }
+            usleep(20_000)
+        }
+        print("PASS rekey hold keyID=\(newKey) outKeyID=\(engine.outboundKeyID ?? 255)")
     }
 
     private static func derivePeer4(local4: String, addresses: [String]) throws -> String {

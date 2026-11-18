@@ -1768,7 +1768,11 @@ final class MergedProvider: NEPacketTunnelProvider {
                         "key-direction", "tls-auth", "tls-crypt", "tls-crypt-v2",
                         "ca", "cert", "key", "data-ciphers", "data-ciphers-fallback",
                         "tls-version-min", "remote-cert-tls", "verify-x509-name",
-                        "verify-x509-name-type"] {
+                        "verify-x509-name-type",
+                        // 本轮新增选项（引擎已实现并有 E2E）：
+                        "peer-info", "handshake-timeout", "tran-window",
+                        "dev", "ip-stack", "remote-dns-resolve", "udp",
+                        "mtu", "tun-mtu", "compress"] {
                 if let v = fields[key], !v.isEmpty { out[key] = v }
             }
             // 常见的 camelCase 别名

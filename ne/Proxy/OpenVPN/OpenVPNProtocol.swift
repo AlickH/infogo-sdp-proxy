@@ -1355,15 +1355,17 @@ extension Data {
 /// 不一致会拒绝握手。格式与 OpenVPN 的 `--tls-client` 客户端一致
 /// （link-mtu 含协议开销，keysize 随 cipher 变化）。
 func ovpnInstallScriptOptionsString(proto: String, cipher: OVPNCipher, auth: OVPNAuth,
-                                    compression: OVPNCompression) -> String {
+                                    compression: OVPNCompression,
+                                    tunMTU: Int = 1500) -> String {
     let protoName = proto == "tcp" ? "TCPv4_CLIENT" : "UDPv4"
     let keysize = "\(cipher.keyLength * 8)"
-    let linkMTU = ovpnLinkMTU(cipher: cipher, auth: auth, compression: compression)
+    let mtu = max(576, tunMTU)
+    let linkMTU = ovpnLinkMTU(cipher: cipher, auth: auth, compression: compression, tunMTU: mtu)
     let comp = compression.framing ? "comp-lzo," : ""
     // AEAD 下 --auth 不参与数据通道，官方客户端在 OCC 里写的是 [null-digest]。
     // 照抄可以避免服务端每 10 秒刷一条 "auth is used inconsistently"。
     let authName = cipher.isAEAD ? "[null-digest]" : auth.rawValue
-    return "V4,dev-type tun,link-mtu \(linkMTU),tun-mtu 1500,proto \(protoName),"
+    return "V4,dev-type tun,link-mtu \(linkMTU),tun-mtu \(mtu),proto \(protoName),"
         + "\(comp)cipher \(cipher.rawValue),auth \(authName),keysize \(keysize),"
         + "key-method 2,tls-client"
 }
@@ -1374,7 +1376,8 @@ func ovpnInstallScriptOptionsString(proto: String, cipher: OVPNCipher, auth: OVP
 /// "link-mtu is used inconsistently" 告警。算法取自官方 mtu.c：
 /// opcode + packet-id + AEAD tag + 隐式 IV + 块大小（AEAD 才加 IV/块），
 /// 压缩帧再 +1。OpenVPN 2.7 的客户端在 AES-256-GCM 下是 1549 / 带压缩 1550。
-func ovpnLinkMTU(cipher: OVPNCipher, auth: OVPNAuth, compression: OVPNCompression) -> Int {
+func ovpnLinkMTU(cipher: OVPNCipher, auth: OVPNAuth, compression: OVPNCompression,
+                 tunMTU: Int = 1500) -> Int {
     var overhead = 1                       // opcode
     if cipher.isAEAD {
         overhead += 4                      // packet id
@@ -1388,21 +1391,25 @@ func ovpnLinkMTU(cipher: OVPNCipher, auth: OVPNAuth, compression: OVPNCompressio
         overhead += 16                     // AES 块大小
     }
     if compression.framing { overhead += 1 }
-    return 1500 + overhead
+    return max(576, tunMTU) + overhead
 }
 
 /// 客户端在 key-method-2 里声明的对端能力（IV_* 变量）。
 func ovpnInstallScriptPeerInfo(cipher: OVPNCipher, dataCiphers: [OVPNCipher],
                                compression: OVPNCompression, extra: [String: String],
                                version: String = "2.6.0") -> String {
-    var info = "IV_VER=\(version)\n"
+    // peer-info 里允许覆盖 IV_VER（mihomo 同样支持）；IV_PROTO / IV_CIPHERS /
+    // IV_LZO 是本实现的协议能力，不能被配置覆盖。
+    let versionValue = extra["IV_VER"].flatMap { $0.isEmpty ? nil : $0 } ?? version
+    var info = "IV_VER=\(versionValue)\n"
     // DATA_V2(1<<1) + REQUEST_PUSH(1<<2) + AUTH_PENDING(1<<4)
     info += "IV_PROTO=22\n"
     if compression.framing { info += "IV_LZO=1\n" }
     let ciphers = dataCiphers.isEmpty ? [cipher] : dataCiphers
     info += "IV_CIPHERS=" + ciphers.map(\.rawValue).joined(separator: ":") + "\n"
-    // 用户自定义项（IV_HWADDR 等）按 key 排序，保证输出确定
-    for key in extra.keys.sorted() where !["IV_VER", "IV_PROTO", "IV_CIPHERS", "IV_LZO"].contains(key) {
+    // 用户自定义项（IV_HWADDR / UV_* 等）按 key 排序，保证输出确定
+    let reserved = ["IV_VER", "IV_PROTO", "IV_CIPHERS", "IV_LZO"]
+    for key in extra.keys.sorted() where !reserved.contains(key) && !extra[key]!.isEmpty {
         info += "\(key)=\(extra[key]!)\n"
     }
     return info

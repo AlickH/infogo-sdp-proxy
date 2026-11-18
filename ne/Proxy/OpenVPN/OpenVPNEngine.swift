@@ -39,9 +39,43 @@ struct OVPNClientConfiguration {
     /// OpenVPN 的 `verify-x509-name`；类型默认 subject。
     var verifyX509Name: String?
     var verifyX509NameType: String?
+    /// mihomo `peer-info`：客户端在 key-method-2 里上报给服务端的 IV_/UV_ 变量。
+    var peerInfo: [String: String] = [:]
+    /// mihomo `handshake-timeout`（秒）：整个握手（连接 + TLS + key exchange +
+    /// PUSH）的硬上限；nil 表示沿用各阶段的内建超时。
+    var handshakeTimeout: TimeInterval?
+    /// mihomo `tran-window`（秒）：重协商后旧数据密钥的过渡窗口；
+    /// nil 表示用 OpenVPN 默认值（3600s）。
+    var transitionWindow: TimeInterval?
 
     /// 控制通道连接用的 proto 名（OCC 里的 proto 字段）。
     var remoteAddress: String { "\(host):\(port)" }
+
+    /// `OVPNClientConfiguration.parse` 认识的配置键。
+    ///
+    /// mihomo / client.ovpn 的选项要么在这里实现，要么在 parse 里明确拒绝；
+    /// 不认识的键直接报错，不能静默忽略——否则用户以为选项生效了。
+    static let supportedKeys: Set<String> = [
+        "server", "port", "proto", "cipher",
+        "data-ciphers", "dataCiphers", "data-ciphers-fallback", "fallbackCipher",
+        "auth", "ca", "cert", "key",
+        "tls-auth", "tlsAuth", "tls-crypt", "tlsCrypt", "tls-crypt-v2", "tlsCryptV2",
+        "key-direction", "keyDirection", "username", "password",
+        "routes", "addresses", "address", "dns",
+        "mtu", "ping", "ping-restart", "pingRestart",
+        "comp-lzo", "compLZO", "compress",
+        "tls-version-min", "tlsVersionMin",
+        "remote-cert-tls", "remoteCertTLS",
+        "verify-x509-name", "verifyX509Name",
+        "verify-x509-name-type", "verifyX509NameType",
+        // mihomo OpenVPNOption 里剩下的字段
+        "peer-info", "peerInfo",
+        "handshake-timeout", "handshakeTimeout",
+        "tran-window", "tranWindow",
+        "dev", "ip-stack", "ipStack",
+        "remote-dns-resolve", "remoteDnsResolve",
+        "udp",
+    ]
 
     /// 只接受 mihomo adapter 支持的那些 cipher/auth；其余明确报错而不是走到
     /// 握手最后一步才发现服务端不认。
@@ -55,8 +89,24 @@ struct OVPNClientConfiguration {
             if let s = config[key] as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
             return nil
         }
+        func bool(_ key: String) -> Bool? {
+            if let b = config[key] as? Bool { return b }
+            if let i = config[key] as? Int { return i != 0 }
+            if let s = config[key] as? String {
+                switch s.trimmingCharacters(in: .whitespaces).lowercased() {
+                case "true", "1", "yes": return true
+                case "false", "0", "no": return false
+                default: return nil
+                }
+            }
+            return nil
+        }
         func list(_ key: String) -> [String] {
             (config[key] as? [String])?.filter { !$0.isEmpty } ?? []
+        }
+
+        for key in config.keys where !supportedKeys.contains(key) {
+            throw OVPNError.config("不支持的 openvpn 选项「\(key)」")
         }
 
         guard let host = str("server"), !host.isEmpty else {
@@ -209,6 +259,63 @@ struct OVPNClientConfiguration {
         let ping = int("ping")
         let pingRestart = int("ping-restart") ?? int("pingRestart")
 
+        // `dev`：本引擎永远按 L3 tun 工作；tap/pfn 等其它设备类型没有实现。
+        if let raw = str("dev") {
+            let value = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard value.hasPrefix("tun") else {
+                throw OVPNError.config("不支持的 dev「\(raw)」（L3 引擎只实现 tun）")
+            }
+        }
+        // `ip-stack`：mihomo 的 openvpn 出站会把 tun 包喂给 gvisor/mixed 用户态栈；
+        // NE 的 utun 只有系统栈一条路。
+        if let raw = str("ip-stack") ?? str("ipStack") {
+            let value = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            guard value.isEmpty || value == "system" else {
+                throw OVPNError.config("不支持的 ip-stack「\(raw)」（NE utun 只有 system 栈）")
+            }
+        }
+        // mihomo 的 remote-dns-resolve 会为 L3 出站建一个隧道内 resolver；
+        // 合并隧道里 DNS 由 PacketDispatcher 统一走 PUSH_REPLY/`dns` 上游。
+        if bool("remote-dns-resolve") == true || bool("remoteDnsResolve") == true {
+            throw OVPNError.config("不支持 remote-dns-resolve=true（DNS 由 PUSH_REPLY/`dns` 下发给系统栈）")
+        }
+        // mihomo 的 `udp` 字段自身也不参与建连（Base 固定按 UDP 能力注册），
+        // 这里只校验取值，避免静默接受错类型。
+        if config["udp"] != nil, bool("udp") == nil {
+            throw OVPNError.config("udp 必须是布尔值")
+        }
+
+        var peerInfo: [String: String] = [:]
+        if let raw = config["peer-info"] ?? config["peerInfo"] {
+            guard let dict = raw as? [String: Any] else {
+                throw OVPNError.config("peer-info 必须是「键: 值」映射")
+            }
+            for (key, value) in dict {
+                guard !key.isEmpty,
+                      key.range(of: "^[A-Za-z0-9_]+$", options: .regularExpression) != nil else {
+                    throw OVPNError.config("peer-info 的键「\(key)」不合法（只允许字母/数字/下划线）")
+                }
+                guard let text = value as? String else {
+                    throw OVPNError.config("peer-info 的「\(key)」值必须是字符串")
+                }
+                guard !text.contains("\n"), !text.contains("\r"), !text.contains("\0") else {
+                    throw OVPNError.config("peer-info 的「\(key)」值不能包含换行或 NUL")
+                }
+                peerInfo[key] = text
+            }
+        }
+
+        var handshakeTimeout: TimeInterval?
+        if let raw = int("handshake-timeout") ?? int("handshakeTimeout") {
+            guard raw >= 0 else { throw OVPNError.config("handshake-timeout 不能为负") }
+            if raw > 0 { handshakeTimeout = TimeInterval(raw) }
+        }
+        var transitionWindow: TimeInterval?
+        if let raw = int("tran-window") ?? int("tranWindow") {
+            guard raw >= 0 else { throw OVPNError.config("tran-window 不能为负") }
+            transitionWindow = TimeInterval(raw)
+        }
+
         return OVPNClientConfiguration(host: host, port: UInt16(port), proto: proto,
                                        cipher: cipher, dataCiphers: dataCiphers,
                                        fallbackCipher: fallback, auth: auth,
@@ -222,7 +329,10 @@ struct OVPNClientConfiguration {
                                        tlsVersionMin: tlsVersionMin,
                                        remoteCertTLS: remoteCertTLS,
                                        verifyX509Name: verifyX509Name,
-                                       verifyX509NameType: verifyX509NameType)
+                                       verifyX509NameType: verifyX509NameType,
+                                       peerInfo: peerInfo,
+                                       handshakeTimeout: handshakeTimeout,
+                                       transitionWindow: transitionWindow)
     }
 
     /// 内联 PEM 优先；否则当成文件路径。NE 是沙箱进程，只能读到容器/用户授权路径，
@@ -1181,6 +1291,9 @@ final class OVPNClient: @unchecked Sendable {
     private var authPass: String
     private var pingInterval: Int = 0
     private var pingRestart: Int = 0
+    /// 本次会话的握手硬截止时间（`handshake-timeout`）；nil 表示不设总上限。
+    /// 只在控制线程（runSession 及其被调函数）上读写。
+    private var handshakeHardDeadline: Date?
     /// 数据通道最近一次成功发送/接收的时间。发送在 dispatcher 线程、
     /// 接收在 transport 线程、keepalive 判定在控制线程，因此由 stateLock 保护。
     private var lastDataSend = Date()
@@ -1196,6 +1309,8 @@ final class OVPNClient: @unchecked Sendable {
     private var statePeerID: UInt32 = OVPN.peerIDUnset
     private var stateKeyID: UInt8 = 0
     private var stateCompression: OVPNCompression = .none
+    /// 最近一次 key-method-2 里发给服务端的 OCC options 字符串（诊断/自检用）。
+    private var stateOCCOptions: String?
     private var rxPackets = 0
     private var txPackets = 0
     private var rxBytes = 0
@@ -1262,6 +1377,11 @@ final class OVPNClient: @unchecked Sendable {
         var localIP: String?
         var peerID: UInt32
         var keyID: UInt8
+        /// 最近一次 key-method-2 里发给服务端的 OCC options 字符串。
+        var occOptions: String?
+        /// 当前用于**发送**的数据密钥 epoch。重协商完成后它与 keyID 可能短暂
+        /// 不同（旧密钥过渡窗口），`tran-window` 控制这段延迟。
+        var outKeyID: UInt8
         var rxPackets: Int
         var txPackets: Int
         var rxBytes: Int
@@ -1269,11 +1389,16 @@ final class OVPNClient: @unchecked Sendable {
     }
 
     func health() -> Health {
-        stateLock.lock(); defer { stateLock.unlock() }
+        stateLock.lock()
+        // 这里同时读数据通道集合的锁，但任何持有该锁的路径都不会反过来
+        // 等 stateLock（install/deliver 都是先放锁再取 stateLock），无死锁。
+        let outKeyID = channels.outboundChannel()?.keyID ?? stateKeyID
+        defer { stateLock.unlock() }
         return Health(established: established, lastReceive: lastReceiveAt, lastError: lastError,
                       cipher: stateCipher, tlsVersion: stateTLSVersion,
                       tlsCipher: stateTLSCipher, localIP: stateLocalIP, peerID: statePeerID,
-                      keyID: stateKeyID, rxPackets: rxPackets, txPackets: txPackets,
+                      keyID: stateKeyID, occOptions: stateOCCOptions, outKeyID: outKeyID,
+                      rxPackets: rxPackets, txPackets: txPackets,
                       rxBytes: rxBytes, txBytes: txBytes)
     }
 
@@ -1365,6 +1490,7 @@ final class OVPNClient: @unchecked Sendable {
     }
 
     private func runSession() throws {
+        handshakeHardDeadline = config.handshakeTimeout.map { Date().addingTimeInterval($0) }
         let transport = OVPNTransport(host: config.host, port: config.port, proto: config.proto)
         self.transport = transport
         let cryptor = try config.controlCryptor()
@@ -1378,25 +1504,35 @@ final class OVPNClient: @unchecked Sendable {
             self?.control?.close(error: error)
         }
         transport.start()
-        if let error = transport.waitReady(timeout: 15) { throw error }
+        if let error = transport.waitReady(timeout: max(0.05, phaseDeadline(15).timeIntervalSinceNow)) {
+            try handshakeFailed(error)
+        }
+        try checkHandshakeDeadline()
 
         Diag.log("openvpn", "\(engineName) 连接 \(config.remoteAddress) proto=\(config.proto)")
 
         // 1. 发 hard reset，等 server reset
         try control.sendInitialReset()
-        let resetDeadline = Date().addingTimeInterval(10)
+        let resetDeadline = phaseDeadline(10)
         while control.remoteSession.isEmpty {
             if Date() >= resetDeadline {
+                try checkHandshakeDeadline()
                 throw OVPNError.timeout("等不到服务端 hard reset")
             }
-            try control.pump(deadline: Date().addingTimeInterval(0.5), stopOnSoftReset: false)
+            try control.pump(deadline: min(Date().addingTimeInterval(0.5), resetDeadline),
+                             stopOnSoftReset: false)
         }
         Diag.log("openvpn", "\(engineName) 收到服务端 reset，开始 TLS 握手")
 
         // 2. TLS 握手（BoringSSL over 控制通道）
         let tls = try OVPNTLSConnection(control: control, config: config)
         self.tls = tls
-        try tls.handshake(deadline: Date().addingTimeInterval(30))
+        do {
+            try tls.handshake(deadline: phaseDeadline(30))
+        } catch {
+            try handshakeFailed(error)
+        }
+        try checkHandshakeDeadline()
         tlsBuffer.removeAll()
         printTLSVersion(tls)
 #if OVPN_TLS_SELFTEST
@@ -1412,6 +1548,10 @@ final class OVPNClient: @unchecked Sendable {
         let keys = try doKeyExchange(tls: tls, control: control, isRekey: false)
         // 4. PUSH_REQUEST / PUSH_REPLY
         let push = try requestPush(tls: tls, control: control)
+        try checkHandshakeDeadline()
+        // 握手成功后清掉总上限：已建立阶段的重协商用各阶段内建超时，
+        // 不能被建连时的 handshake-timeout 误伤。
+        handshakeHardDeadline = nil
         // auth-gen-token 服务端会推送一次性令牌，后续重协商必须用它代替密码
         if let user = push.authTokenUser, !user.isEmpty { authUser = user }
         if let token = push.authToken { authPass = token }
@@ -1466,25 +1606,57 @@ final class OVPNClient: @unchecked Sendable {
 
     // MARK: key method 2
 
+    /// 阶段 deadline：永远不晚于 `handshake-timeout` 的硬截止时间。
+    private func phaseDeadline(_ seconds: TimeInterval) -> Date {
+        let deadline = Date().addingTimeInterval(seconds)
+        guard let hard = handshakeHardDeadline else { return deadline }
+        return min(deadline, hard)
+    }
+
+    private var handshakeTimeoutError: OVPNError {
+        .timeout("握手超过 handshake-timeout \(Int(config.handshakeTimeout ?? 0))s")
+    }
+
+    /// 总超时已到点时抛出明确的 handshake-timeout 错误；否则原样抛底层错误
+    /// （证书/协议错误不能被伪装成超时）。返回 Never，调用点不用再兜一层。
+    private func handshakeFailed(_ error: Error) throws -> Never {
+        if let hard = handshakeHardDeadline, Date() >= hard {
+            throw handshakeTimeoutError
+        }
+        throw error
+    }
+
+    /// 没有底层错误时检查总超时是否已到点。
+    private func checkHandshakeDeadline() throws {
+        if let hard = handshakeHardDeadline, Date() >= hard {
+            throw handshakeTimeoutError
+        }
+    }
+
     private func doKeyExchange(tls: OVPNTLSConnection, control: OVPNControlChannel,
                                isRekey: Bool) throws -> OVPNKeyMaterial {
-        let primaryCipher = config.dataCiphers.first ?? config.cipher
-        let options = ovpnInstallScriptOptionsString(proto: config.proto, cipher: primaryCipher,
+        let tunMTU = max(576, config.mtu ?? 1500)
+        let options = ovpnInstallScriptOptionsString(proto: config.proto, cipher: config.cipher,
                                                      auth: config.auth,
-                                                     compression: config.compression)
-        let peerInfo = ovpnInstallScriptPeerInfo(cipher: primaryCipher,
+                                                     compression: config.compression,
+                                                     tunMTU: tunMTU)
+        let peerInfo = ovpnInstallScriptPeerInfo(cipher: config.cipher,
                                                  dataCiphers: config.dataCiphers,
-                                                 compression: config.compression, extra: [:])
+                                                 compression: config.compression,
+                                                 extra: config.peerInfo)
+        stateLock.lock()
+        stateOCCOptions = options
+        stateLock.unlock()
         var record = OVPNKeyMethod2Record()
         record.client = try OVPNKeySource.random()
         record.options = options
         record.peerInfo = peerInfo
         record.username = authUser
         record.password = authPass
-        try tls.write(record.marshalClient(), deadline: Date().addingTimeInterval(10))
+        try tls.write(record.marshalClient(), deadline: phaseDeadline(10))
 
         var serverRecord: OVPNKeyMethod2Record?
-        let deadline = Date().addingTimeInterval(30)
+        let deadline = phaseDeadline(30)
         while serverRecord == nil {
             switch ovpnParseServerKeyMethod2(tlsBuffer) {
             case .complete(let parsed, let consumed):
@@ -1493,8 +1665,12 @@ final class OVPNClient: @unchecked Sendable {
             case .invalid(let message):
                 throw OVPNError.protocolViolation("服务端 key-method-2 记录无效：\(message)")
             case .incomplete:
-                if Date() >= deadline { throw OVPNError.timeout("读服务端 key-method-2 记录超时") }
+                if Date() >= deadline {
+                    try checkHandshakeDeadline()
+                    throw OVPNError.timeout("读服务端 key-method-2 记录超时")
+                }
                 guard let chunk = try tls.read(max: 4096, deadline: deadline) else {
+                    try checkHandshakeDeadline()
                     throw OVPNError.timeout("读服务端 key-method-2 记录超时")
                 }
                 tlsBuffer.append(contentsOf: chunk)
@@ -1515,23 +1691,30 @@ final class OVPNClient: @unchecked Sendable {
     // MARK: PUSH
 
     private func requestPush(tls: OVPNTLSConnection, control: OVPNControlChannel) throws -> OVPNPushReply {
-        var overall = Date().addingTimeInterval(90)
+        var overall = phaseDeadline(90)
         var pending: OVPNPushReply?
         var nextRequest = Date()
         while true {
-            if Date() >= overall { throw OVPNError.timeout("等待 PUSH_REPLY 超时") }
+            if Date() >= overall {
+                try checkHandshakeDeadline()
+                throw OVPNError.timeout("等待 PUSH_REPLY 超时")
+            }
             if Date() >= nextRequest {
-                try tls.write(Array("PUSH_REQUEST\u{0}".utf8), deadline: Date().addingTimeInterval(5))
+                try tls.write(Array("PUSH_REQUEST\u{0}".utf8), deadline: phaseDeadline(5))
                 nextRequest = Date().addingTimeInterval(5)
             }
             let deadline = min(overall, Date().addingTimeInterval(5))
             guard let message = try readControlMessage(tls: tls, deadline: deadline) else {
+                // AUTH_PENDING 可能已经把 overall 延长，但绝不能越过
+                // handshake-timeout 的总截止时间。
+                if let hard = handshakeHardDeadline, overall > hard { overall = hard }
                 continue
             }
             if let reply = try handleControlMessage(message, pending: &pending,
                                                     overallDeadline: &overall, extendAuthPending: true) {
                 return reply
             }
+            if let hard = handshakeHardDeadline, overall > hard { overall = hard }
         }
     }
 
@@ -1624,7 +1807,9 @@ final class OVPNClient: @unchecked Sendable {
         let channel = try OVPNDataChannel(keys: keys, cipher: cipher, auth: config.auth,
                                           peerID: push.peerID, keyID: keyID,
                                           compression: compression)
-        channels.install(channel)
+        // mihomo `tran-window`：重协商后旧密钥还能被接受/继续用于发送的时长。
+        // 未配置时用 OpenVPN 默认的 3600s（官方 behavior）。
+        channels.install(channel, transitionWindow: config.transitionWindow ?? OVPN.transitionWindow)
         self.push = push
         stateLock.lock()
         stateCompression = compression
@@ -1925,6 +2110,14 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
     var tlsVersion: String? { client?.health().tlsVersion }
     var tlsCipher: String? { client?.health().tlsCipher }
 
+    /// 数据通道当前协商到的 cipher（未握手时为 nil）。
+    var negotiatedCipher: String? { client?.health().cipher }
+    /// 最近一次 key-method-2 里发给服务端的 OCC options 字符串。
+    var occOptionsString: String? { client?.health().occOptions }
+    /// 当前数据密钥 epoch 与出向使用的 epoch（重协商过渡期两者不同）。
+    var keyID: UInt8? { client?.health().keyID }
+    var outboundKeyID: UInt8? { client?.health().outKeyID }
+
     /// 最近一次会话错误（自检在握手失败时用它尽快退出）。
     var currentError: String? { client?.health().lastError }
 
@@ -2006,10 +2199,12 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
             "state": health.established ? "connected" : "disconnected",
             "localIP": health.localIP ?? "",
             "cipher": health.cipher ?? "",
+            "occ": health.occOptions ?? "",
             "tlsVersion": health.tlsVersion ?? "",
             "tlsCipher": health.tlsCipher ?? "",
             "peerID": health.peerID == OVPN.peerIDUnset ? -1 : Int(health.peerID),
             "keyID": Int(health.keyID),
+            "outKeyID": Int(health.outKeyID),
             "rxPackets": health.rxPackets,
             "txPackets": health.txPackets,
             "rxBytes": health.rxBytes,
