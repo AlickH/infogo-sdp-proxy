@@ -110,6 +110,28 @@ final class StreamProxyEngine: TunnelEngine {
         return domainHints["\(host):\(port)"]
     }
 
+    /// DIRECT 出口的网络选项。
+    ///
+    /// mihomo 的 DIRECT 是内置出站、没有 per-proxy 配置；本仓库的 DIRECT 由这条
+    /// 共享流式引擎终结后用 `DirectEgress` 拨号，所以这里留一个显式注入点。
+    /// 默认空选项 = 现行为（自动探测物理网卡、地址族不限制）。
+    private(set) var directNetOptions = NetOptions()
+
+    /// 配置 DIRECT 出口的网络选项。返回 nil = 接受；否则是明确拒绝原因。
+    ///
+    /// 与节点级的解析/拒绝语义完全一致（同一个 `NetOptions.parse`），
+    /// 非法值不会静默生效。
+    @discardableResult
+    func setDirectNetOptions(config: [String: String]) -> String? {
+        let parsed = NetOptions.parse(config: config)
+        guard parsed.error == nil else { return parsed.error }
+        if !parsed.options.interfaceName.isEmpty {
+            NetInterfaceResolver.shared.warmUp()
+        }
+        directNetOptions = parsed.options
+        return nil
+    }
+
     private var hevFD: Int32 = -1
     private var bridgeFD: Int32 = -1
     private var bridgeSource: DispatchSourceRead?
@@ -146,6 +168,21 @@ final class StreamProxyEngine: TunnelEngine {
         if let kcptun = config["kcptun-server"], !kcptun.isEmpty,
            !outboundTargets.contains(kcptun) {
             outboundTargets.append(kcptun)
+        }
+
+        // 节点级网络选项（mihomo BasicOption：interface-name / tfo / mptcp /
+        // routing-mark / ip-version）。解析与拒绝语义集中在共享的 NetOptions：
+        // 非法/平台不支持的取值、链式拨号下无法生效的组合、以及尚未接线的协议
+        // 类型，都在注册阶段明确拒绝并记录原因——静默忽略会让用户以为配置生效了。
+        if let rejection = NetOptions.registrationRejection(type: type,
+                                                            config: config) {
+            Diag.log("proxy", "上游 \(policy) 网络选项不可用：\(rejection)，拒绝注册")
+            return false
+        }
+        // 网卡存在性已在解析阶段校验；这里预热 NWPath 缓存，让第一连接更快，
+        // 也顺带确认网卡在当前路径上（不在则建连阶段会明确失败）。
+        if !NetOptions.parse(config: config).options.interfaceName.isEmpty {
+            NetInterfaceResolver.shared.warmUp()
         }
 
         // 只有原生实现。没有 mihomo/Go 回退：未支持的类型或变体必须
@@ -811,7 +848,8 @@ final class StreamProxyEngine: TunnelEngine {
                 host: target, port: port, rule: h?.rule,
                 group: Self.groupName(fromRule: h?.rule),
                 policy: Self.directPolicy, kind: "direct")
-            DirectEgress.dial(host: directHost, port: port, queue: connQueue) { result in
+            DirectEgress.dial(host: directHost, port: port, queue: connQueue,
+                              net: directNetOptions) { result in
                 switch result {
                 case .success(let stream):
                     RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)

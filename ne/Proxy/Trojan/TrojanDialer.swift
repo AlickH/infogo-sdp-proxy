@@ -58,12 +58,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                              serverName: serverName)
     }
 
-    /// tcp / ws / grpc / h2 / quic 都有原生传输层；其它 network 交回 Go。
+    /// tcp / ws / grpc / h2 / quic / httpupgrade 都有原生传输层；其它 network 交回 Go。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
         guard network == "tcp" || network.isEmpty || network == "ws"
-                || network == "grpc" || network == "h2" || network == "quic" else {
+                || network == "grpc" || network == "h2" || network == "quic"
+                || network == "httpupgrade" else {
             return false
         }
         if unsupportedModifier(config: config, maps: maps) != nil { return false }
@@ -74,7 +75,18 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                 return false
             }
         }
+        // 节点级网络选项：非法值注册阶段拒绝；REALITY / QUIC / grpc 连接池
+        // 的底层连接不经过共享 TCP 拨号层，配了就无法生效，同样拒绝。
+        let netOptions = NetOptions.parse(config: config)
+        if netOptions.error != nil { return false }
         let reality = realityConfig(config: config, maps: maps)
+        if netOptions.options.hasOptions {
+            if reality != nil || network == "quic" { return false }
+            if network == "grpc",
+               TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+                return false
+            }
+        }
         if reality != nil {
             // 本轮只做最常见的 REALITY + raw tcp。其它 network 明确拒绝，
             // 不做半支持。
@@ -112,6 +124,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let quicCore: QUICTransportCore?
     private let reality: RealityConfig?
     private let tls: ProxyTLS
+    /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。
+    private let net: NetOptions
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -128,8 +142,23 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         self.reality = realityValue
         let tlsValue = ProxyTLS.from(config: config, server: self.server, maps: maps)
         self.tls = tlsValue
+        let netParsed = NetOptions.parse(config: config)
+        self.net = netParsed.options
+        let grpcPooled = networkValue == "grpc"
+            && TransportLayer.grpcPoolingEnabled(config: config, maps: maps)
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "trojan 暂不支持修饰器 \(modifier)"
+        } else if let netError = netParsed.error {
+            self.configError = "trojan 网络选项无效：\(netError)"
+        } else if netParsed.options.hasOptions && realityValue != nil {
+            self.configError = "trojan REALITY 的底层 socket 由自写 TLS 建立，"
+                + "无法应用网络选项（interface-name/ip-version），明确拒绝"
+        } else if netParsed.options.hasOptions && networkValue == "quic" {
+            self.configError = "trojan network=quic 走 QUIC（UDP），"
+                + "无法应用 TCP 网络选项（interface-name/ip-version），明确拒绝"
+        } else if netParsed.options.hasOptions && grpcPooled {
+            self.configError = "trojan grpc 连接池共享底层连接，"
+                + "无法按节点应用网络选项（interface-name/ip-version），明确拒绝"
         } else if realityValue != nil && networkValue != "tcp" && !networkValue.isEmpty {
             self.configError = "trojan REALITY 当前只支持 network=tcp"
         } else if (config["reality"] == nil && config.bool("reality"))
@@ -180,6 +209,18 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let configError {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
+        if net.hasOptions {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan 链式拨号无法应用网络选项（interface-name/ip-version）："
+                + "底层连接由链式前置拨号器建立，明确拒绝而不是静默忽略")))
+            return
+        }
         guard network == "tcp" || network.isEmpty else {
             base.cancel()
             completion(.failure(DialerError.badConfig(
@@ -329,7 +370,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         guard network == "tcp" || network.isEmpty || network == "ws"
-                || network == "grpc" || network == "h2" || network == "quic" else {
+                || network == "grpc" || network == "h2" || network == "quic"
+                || network == "httpupgrade" else {
             completion(.failure(DialerError.badConfig("trojan 暂不支持 network=\(network)")))
             return
         }
@@ -364,10 +406,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             let base = GRPCBaseFactory(
                 key: TransportLayer.grpcBaseKey(server: server, port: port,
                                                 tls: tlsOptions),
-                open: { [server, port, tlsOptions] baseQueue, done in
+                open: { [server, port, tlsOptions, net] baseQueue, done in
                     ProxyTransport.connectStream(server: server, port: port,
-                                                 tls: tlsOptions, queue: baseQueue,
-                                                 completion: done)
+                                                 tls: tlsOptions, net: net,
+                                                 queue: baseQueue, completion: done)
                 })
             TransportLayer.openPooledGRPC(
                 config: config, maps: maps, server: server,
@@ -387,11 +429,34 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         ProxyTransport.connectStream(server: server, port: port, tls: tlsOptions,
-                                     queue: queue) { result in
+                                     net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let stream):
+                // HTTPUpgrade：HTTP/1.1 Upgrade 之后是裸字节流（V2Ray
+                // httpupgrade，mihomo 的 `network: httpupgrade`）。与 VMess 共用
+                // 同一份升级实现（ws-opts 提供 path/host/headers）。
+                if self.network == "httpupgrade" {
+                    let ws = WebSocketOptions.make(config: self.config, maps: self.maps,
+                                                   server: self.server,
+                                                   sni: tlsOptions.serverName)
+                    VMessHTTPUpgrade.open(conn: stream, path: ws.path, host: ws.host,
+                                          headers: ws.headers,
+                                          handshake: Data(), maxEarlyData: 0,
+                                          headerName: "", queue: queue) { upgraded in
+                        switch upgraded {
+                        case .failure(let e):
+                            completion(.failure(e))
+                        case .success(let (inner, _)):
+                            inner.send(header) { err in
+                                if let err { completion(.failure(err)); return }
+                                completion(.success(inner))
+                            }
+                        }
+                    }
+                    return
+                }
                 TransportLayer.wrap(conn: stream,
                                     config: self.config, maps: self.maps,
                                     server: self.server, sni: tlsOptions.serverName,

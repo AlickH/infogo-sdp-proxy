@@ -37,6 +37,10 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     private let maps: [String: [String: String]]
     /// 自定义 CONNECT 头，按 key 排序——线上字节稳定，E2E 可逐字节断言。
     private let headers: [(key: String, value: String)]
+    /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。
+    private let net: NetOptions
+    /// 网络选项解析失败的明确原因；有值时建连必须直接失败。
+    private let netError: String?
 
     /// 当前实现没覆盖的能力。字段一旦出现，节点就不是「纯 CONNECT HTTP 代理」，
     /// 必须拒绝，不能静默退回系统 TLS。
@@ -55,6 +59,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
         // 没有 TLS 可修饰，配了就是配置错误，明确拒绝而不是悄悄忽略。
         let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
                                 maps: maps)
+        if let netError = NetOptions.parse(config: config).error { return netError }
         if tls.configError != nil { return tls.configError }
         let useTLS = config["type"] == "https" || config.bool("tls")
         if tls.needsBoringTLS && !useTLS { return "TLS 修饰器（明文 http 代理没有 TLS）" }
@@ -78,6 +83,9 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
         self.headers = (maps["headers"] ?? [:])
             .map { (key: $0.key, value: $0.value) }
             .sorted { $0.key < $1.key }
+        let parsed = NetOptions.parse(config: config)
+        self.net = parsed.options
+        self.netError = parsed.error
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -87,17 +95,24 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("http 代理需要 server 与 port")))
             return
         }
+        if let netError {
+            completion(.failure(DialerError.badConfig("http 代理网络选项无效：\(netError)")))
+            return
+        }
         let useTLS = config["type"] == "https" || config.bool("tls")
         let tls = useTLS ? ProxyTLS.from(config: config, server: server,
                                          maps: maps) : nil
         ProxyTransport.connectStream(server: server, port: port, tls: tls,
-                                     queue: queue) { result in
+                                     net: net, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let stream):
-                self.connectOver(base: stream, host: host,
-                                 port: targetPort, queue: queue, completion: completion)
+                // 这是本节点自己的底层连接，网络选项已经在上面的
+                // connectStream 里生效；不能在流上重复走 connectOver 的
+                // 「链式拨号不支持网络选项」检查。
+                self.performConnect(base: stream, host: host,
+                                    port: targetPort, completion: completion)
             }
         }
     }
@@ -113,6 +128,27 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let netError {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("http 代理网络选项无效：\(netError)")))
+            return
+        }
+        if net.hasOptions {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "http 代理链式拨号无法应用网络选项（interface-name/ip-version）："
+                + "底层连接由链式前置拨号器建立，明确拒绝而不是静默忽略")))
+            return
+        }
+        performConnect(base: base, host: host, port: targetPort,
+                       completion: completion)
+    }
+
+    /// 在已有字节流上发 CONNECT 并读响应。`connect` 与 `connectOver` 共用：
+    /// 前者用的是本节点自己刚建好（网络选项已生效）的流，后者是链式前置的流。
+    private func performConnect(base: ProxyStream, host: String, port targetPort: UInt16,
+                                completion: @escaping @Sendable
+                                (Result<ProxyStream, Error>) -> Void) {
         let authority = Self.authority(host: host, port: targetPort)
         let request = Self.connectRequest(authority: authority,
                                           username: username, password: password,

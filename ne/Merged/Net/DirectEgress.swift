@@ -234,18 +234,37 @@ enum DirectEgress {
     }
 
     static func dial(host: String, port: UInt16, queue: DispatchQueue,
+                     net: NetOptions = NetOptions(),
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             completion(.failure(DialerError.transport("端口非法 \(host):\(port)")))
             return
         }
+        // ip-version：dual 原样使用（DIRECT 目标通常是 dispatcher 已经反查好的
+        // 真实 IP，行为不变）；配了单一族/prefer 时在这里解析并校验地址族。
+        let resolvedHost: String
+        switch net.dialAddress(for: host) {
+        case .failure(let error):
+            completion(.failure(error))
+            return
+        case .success(let address):
+            resolvedHost = address
+        }
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         let params = NWParameters(tls: nil, tcp: tcp)
         let target: String
-        if isLoopbackTarget(host) {
+        if isLoopbackTarget(resolvedHost) {
             // 回环目标走 lo0：不能/不需要绑物理网卡，原因见 isLoopbackTarget。
-            target = host
+            target = resolvedHost
+        } else if !net.interfaceName.isEmpty {
+            // 节点显式指定 interface-name：绑这条网卡（不再用自动探测的物理口）。
+            // 绑不上就明确失败，不静默回退到默认路由。
+            if let error = net.applyInterface(to: params, destination: resolvedHost) {
+                completion(.failure(DialerError.badConfig(error)))
+                return
+            }
+            target = endpointHost(resolvedHost, interface: net.interfaceName)
         } else {
             guard let interface = PhysicalPath.shared.interface else {
                 completion(.failure(DialerError.transport(
@@ -253,7 +272,7 @@ enum DirectEgress {
                 return
             }
             params.requiredInterface = interface
-            target = endpointHost(host, interface: interface.name)
+            target = endpointHost(resolvedHost, interface: interface.name)
         }
         let conn = NWConnection(host: NWEndpoint.Host(target), port: nwPort, using: params)
 

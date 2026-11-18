@@ -170,6 +170,338 @@ struct ProxyTLS {
 #endif
 }
 
+/// mihomo 每节点网络选项（`adapter/outbound/base.go` 的 BasicOption：
+/// `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version`）。
+///
+/// 解析与拒绝语义集中在这一个结构里：各协议拨号器只负责把选项传给共享拨号层
+/// （`ProxyTransport.connect/connectStream`、`DirectEgress.dial`），不在协议
+/// 实现里各写一遍。**空选项 = 完全不修改 NWParameters**，默认行为与实现该
+/// 功能之前完全一致。
+///
+/// 平台语义（都实测过，不是猜测）：
+/// - `interface-name`：Network.framework 用 `NWParameters.requiredInterface`
+///   表达，NWInterface 只能从 NWPath 里取；网卡不存在（if_nametoindex=0）在
+///   解析阶段拒绝，存在但不在当前网络路径上在建连阶段明确报错。
+/// - `ip-version`：mihomo 的合法值只有 dual / ipv4 / ipv6 / ipv4-prefer /
+///   ipv6-prefer（constant.DNSPrefer）。dual 保持本仓库原有解析策略；
+///   其它值按「域名解析族 + 连接族」强制。
+/// - `tfo` / `mptcp`：Network.framework 的实现路径在本平台不可用（见下面
+///   `parse` 里的实测结论），明确拒绝而不是静默忽略。
+/// - `routing-mark`：BSD socket 没有 SO_MARK（Linux 专有），明确拒绝。
+struct NetOptions: Sendable, Equatable {
+    /// mihomo `ip-version` 的全部合法取值（constant.DNSPrefer）。
+    enum IPVersion: String, Sendable {
+        case dual
+        case ipv4
+        case ipv6
+        case ipv4Prefer = "ipv4-prefer"
+        case ipv6Prefer = "ipv6-prefer"
+    }
+
+    /// 出站 socket 绑定的网卡；空 = 不绑定（走系统路由，保持原行为）。
+    var interfaceName = ""
+    /// 见 `IPVersion`。
+    var ipVersion: IPVersion = .dual
+
+    var hasOptions: Bool { !interfaceName.isEmpty || ipVersion != .dual }
+
+    struct Parsed {
+        let options: NetOptions
+        /// 非 nil = 该节点的网络选项必须被拒绝（注册与建连阶段都要用）。
+        let error: String?
+    }
+
+    /// 从节点配置解析。任何非法/未实现的取值都返回明确原因，绝不静默降级。
+    static func parse(config: [String: String]) -> Parsed {
+        var options = NetOptions()
+
+        let interfaceName = (config["interface-name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if !interfaceName.isEmpty {
+            guard if_nametoindex(interfaceName) != 0 else {
+                return Parsed(options: options,
+                              error: "interface-name=\(interfaceName) 不存在"
+                                  + "（if_nametoindex=0），无法绑定指定网卡")
+            }
+            options.interfaceName = interfaceName
+        }
+
+        if config.bool("tfo") {
+            return Parsed(options: options,
+                          error: "tfo=true 未实现：Network.framework 的 TCP Fast Open"
+                              + "（NWParameters.allowFastOpen）要求调用方在连接 ready 之前"
+                              + "发送幂等早期数据，本拨号层在 ready 之后才发协议握手；实测"
+                              + "allowFastOpen=true 时连接停在 preparing 永不 ready，单独设置"
+                              + "NWProtocolTCP.Options.enableFastOpen 也没有任何 TFO 行为"
+                              + "（netstat 的 TFO 计数不变）。明确拒绝，不静默忽略。")
+        }
+
+        if config.bool("mptcp") {
+            return Parsed(options: options,
+                          error: "mptcp=true 未实现：需要 Multipath Networking Entitlement"
+                              + "（com.apple.developer.networking.multipath），本项目"
+                              + " entitlements 未包含该权限；实测设置"
+                              + " NWParameters.multipathServiceType=.handover 后连接成功但"
+                              + " netstat 的 MPTCP attempt / handover 计数始终为 0（系统按普通"
+                              + " TCP 走）。明确拒绝，不静默降级。")
+        }
+
+        let routingMark = (config["routing-mark"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if !routingMark.isEmpty {
+            guard let mark = Int(routingMark) else {
+                return Parsed(options: options,
+                              error: "routing-mark=\(routingMark) 不是整数")
+            }
+            // mihomo 默认 0 = 不打 mark；非零值在 macOS 上没有对应实现。
+            if mark != 0 {
+                return Parsed(options: options,
+                              error: "routing-mark=\(mark) 在 macOS 上不支持：BSD socket"
+                                  + " 没有 Linux 的 SO_MARK（mihomo 在非 Linux 平台也只是"
+                                  + "打一条警告后忽略）。明确拒绝，不静默忽略。")
+            }
+        }
+
+        let rawIPVersion = (config["ip-version"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if !rawIPVersion.isEmpty {
+            guard let version = IPVersion(rawValue: rawIPVersion.lowercased()) else {
+                return Parsed(options: options,
+                              error: "ip-version=\(rawIPVersion) 非法（mihomo 取值："
+                                  + "dual / ipv4 / ipv6 / ipv4-prefer / ipv6-prefer）")
+            }
+            options.ipVersion = version
+        }
+
+        return Parsed(options: options, error: nil)
+    }
+
+    /// 已经接线网络选项的协议类型。
+    ///
+    /// 其余类型收到合法选项时不能静默忽略：注册阶段明确拒绝。每个协议接线
+    /// 只需要在 connect 里把解析出的 `net` 传给共享拨号层（ProxyTransport /
+    /// DirectEgress），语义自动一致。
+    static let supportedTypes: Set<String> = [
+        "socks5", "socks5-tls", "socks", "http", "https", "trojan",
+    ]
+
+    /// 注册阶段的统一校验（`StreamProxyEngine.register` 与自检共用）。
+    ///
+    /// 返回 nil = 接受；否则是必须拒绝的明确原因。三类：
+    /// 1. 非法/平台不支持的取值（由 `parse` 判定）；
+    /// 2. 链式拨号（dialer-proxy / underlying-proxy）：网络选项属于本节点的
+    ///    出站连接，链式下底层连接由前置拨号器建立，配了不会生效；
+    /// 3. 该协议类型还没接线网络选项。
+    static func registrationRejection(type: String,
+                                      config: [String: String]) -> String? {
+        let parsed = parse(config: config)
+        if let error = parsed.error { return error }
+        guard parsed.options.hasOptions else { return nil }
+        let chainKey = ["dialer-proxy", "underlying-proxy"].first {
+            !(config[$0] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        if let chainKey {
+            return "同时配置了 \(chainKey) 与网络选项（interface-name/ip-version）："
+                + "链式拨号下本节点的出站连接由前置拨号器建立，网络选项不会生效"
+        }
+        if !supportedTypes.contains(type.lowercased()) {
+            return "type \(type) 尚未接线网络选项（当前已实现：socks5 / socks5-tls /"
+                + " http / https / trojan 与 DIRECT），拒绝注册而不是静默忽略"
+        }
+        return nil
+    }
+}
+
+// MARK: - NetOptions 生效
+
+extension NetOptions {
+    /// 按 `ip-version` 得到真正要拨的地址。
+    ///
+    /// dual 保持本仓库原有策略（原样返回，由调用方决定 IPv4 优先等既有行为）；
+    /// 单一族 / prefer 才在这里解析，并把「目标地址族与配置冲突」明确报错。
+    func dialAddress(for host: String) -> Result<String, Error> {
+        let bare = Self.bareAddress(host)
+        let isIPv4 = IPv4Address(bare) != nil
+        let isIPv6 = IPv6Address(bare) != nil
+        let literal = isIPv4 || isIPv6
+
+        switch (ipVersion, literal) {
+        case (.dual, _):
+            return .success(host)
+        case (.ipv4Prefer, _), (.ipv6Prefer, _):
+            // prefer 只影响域名解析；字面量目标没有第二种地址可选，原样使用。
+            return literal ? .success(host) : resolveDomain(host)
+        case (.ipv4, true):
+            return isIPv4 ? .success(host)
+                : .failure(DialerError.badConfig(
+                    "ip-version=ipv4 与 IPv6 目标 \(host) 冲突（明确拒绝，不改地址族）"))
+        case (.ipv6, true):
+            return isIPv6 ? .success(host)
+                : .failure(DialerError.badConfig(
+                    "ip-version=ipv6 与 IPv4 目标 \(host) 冲突（明确拒绝，不改地址族）"))
+        case (.ipv4, false), (.ipv6, false):
+            return resolveDomain(host)
+        }
+    }
+
+    /// 只按配置的族解析域名。prefer 是「优先族有结果就用它，没有回退另一族」。
+    private func resolveDomain(_ host: String) -> Result<String, Error> {
+        let prefer: (first: Int32, second: Int32?, label: String)
+        switch ipVersion {
+        case .ipv4: prefer = (AF_INET, nil, "ipv4")
+        case .ipv6: prefer = (AF_INET6, nil, "ipv6")
+        case .ipv4Prefer: prefer = (AF_INET, AF_INET6, "ipv4-prefer")
+        case .ipv6Prefer: prefer = (AF_INET6, AF_INET, "ipv6-prefer")
+        case .dual: prefer = (AF_INET, AF_INET6, "dual")
+        }
+        if let address = Self.resolve(host, family: prefer.first) {
+            return .success(address)
+        }
+        if let second = prefer.second, let address = Self.resolve(host, family: second) {
+            return .success(address)
+        }
+        return .failure(DialerError.badConfig(
+            "ip-version=\(prefer.label) 解析 \(host) 失败：没有可用的"
+            + (prefer.first == AF_INET6 ? " IPv6（AAAA）" : " IPv4（A）") + "地址"))
+    }
+
+    private static func resolve(_ host: String, family: Int32) -> String? {
+        var hints = addrinfo()
+        hints.ai_family = family
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &result) == 0, let first = result else {
+            return nil
+        }
+        defer { freeaddrinfo(first) }
+        var pointer: UnsafeMutablePointer<addrinfo>? = first
+        while let info = pointer {
+            if let addr = info.pointee.ai_addr {
+                var buffer = [CChar](repeating: 0,
+                                     count: Int(INET6_ADDRSTRLEN))
+                if family == AF_INET6 {
+                    var raw = addr.withMemoryRebound(to: sockaddr_in6.self,
+                                                    capacity: 1) { $0.pointee.sin6_addr }
+                    if inet_ntop(AF_INET6, &raw, &buffer,
+                                 socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        return String(cString: buffer)
+                    }
+                } else {
+                    var raw = addr.withMemoryRebound(to: sockaddr_in.self,
+                                                    capacity: 1) { $0.pointee.sin_addr }
+                    if inet_ntop(AF_INET, &raw, &buffer,
+                                 socklen_t(INET_ADDRSTRLEN)) != nil {
+                        return String(cString: buffer)
+                    }
+                }
+            }
+            pointer = info.pointee.ai_next
+        }
+        return nil
+    }
+
+    /// 把 `interface-name` 应用到一条 NWConnection 的参数上。
+    ///
+    /// - Parameter destination: 实际要连的地址。回环 / 未指定地址**不绑定**：
+    ///   与 mihomo `component/dialer/bind_darwin.go` 一致（非 global unicast
+    ///   目的地跳过绑定），且对回环目标绑物理网卡会让连接直接失败（实测）。
+    /// - Returns: nil = 成功或无需绑定；否则是明确失败原因。
+    func applyInterface(to params: NWParameters, destination: String) -> String? {
+        guard !interfaceName.isEmpty else { return nil }
+        guard !Self.skipsInterfaceBinding(destination) else { return nil }
+        guard let interface = NetInterfaceResolver.shared.interface(named: interfaceName)
+        else {
+            return "interface-name=\(interfaceName) 无法绑定：该网卡不在当前网络路径上"
+                + "（Network.framework 只允许用 NWPath 提供的 NWInterface 表达"
+                + " requiredInterface）"
+        }
+        params.requiredInterface = interface
+        return nil
+    }
+
+    static func bareAddress(_ host: String) -> String {
+        host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+    }
+
+    /// 不能/不需要绑定网卡的目标：回环与未指定地址（0.0.0.0 / ::）。
+    static func skipsInterfaceBinding(_ host: String) -> Bool {
+        let bare = bareAddress(host)
+        if bare.lowercased() == "localhost" { return true }
+        var v4 = in_addr()
+        if bare.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            // s_addr 是网络序：127.0.0.0/8 的第一个八位组在最低字节。
+            return (v4.s_addr & 0xff) == 127 || v4.s_addr == 0
+        }
+        var v6 = in6_addr()
+        guard bare.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 else {
+            return false
+        }
+        return withUnsafeBytes(of: v6) { raw in
+            let bytes = [UInt8](raw)
+            return bytes.allSatisfy { $0 == 0 }
+                || (bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1)
+        }
+    }
+}
+
+/// 配置里的网卡名 → `NWInterface`。
+///
+/// NWInterface 没有公开构造器，只能从 NWPath 里拿；所以维护一个共享的
+/// NWPathMonitor 缓存。配置的网卡必须出现在当前 path 上；不存在由
+/// `NetOptions.parse`（if_nametoindex）拒绝，存在但不在 path 上在这里明确报错，
+/// 绝不静默改走默认路由。
+final class NetInterfaceResolver: @unchecked Sendable {
+    static let shared = NetInterfaceResolver()
+
+    private let lock = NSLock()
+    private let monitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "sdp.net.interface")
+    private var interfaces: [String: NWInterface] = [:]
+    private var started = false
+    private var firstPathArrived = false
+
+    /// 预热（注册阶段校验过网卡名后调用，避免第一次建连时等待 path）。
+    func warmUp() { startIfNeeded() }
+
+    func interface(named name: String) -> NWInterface? {
+        startIfNeeded()
+        // 最多等 3 秒拿到第一份 path（与 PhysicalPath.start 的等待一致）；
+        // path 到手后配置的网卡不在其中就是明确失败，不再反复等。
+        let deadline = Date().addingTimeInterval(3)
+        while true {
+            lock.lock()
+            let found = interfaces[name]
+            let ready = firstPathArrived
+            lock.unlock()
+            if let found { return found }
+            if ready || Date() >= deadline { return nil }
+            usleep(20_000)
+        }
+    }
+
+    private func startIfNeeded() {
+        lock.lock()
+        if started {
+            lock.unlock()
+            return
+        }
+        started = true
+        lock.unlock()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            var map: [String: NWInterface] = [:]
+            for interface in path.availableInterfaces {
+                map[interface.name] = interface
+            }
+            self.lock.lock()
+            self.interfaces = map
+            self.firstPathArrived = true
+            self.lock.unlock()
+        }
+        monitor.start(queue: monitorQueue)
+    }
+}
+
 /// 建链与握手阶段的共享工具。
 /// Network.framework 在对端正常关闭时，有时把「没有更多数据」报成
 /// `NWError.posix(ENOMSG)` 而不是 `isComplete = true`。只有 TLS 连接会稳定
@@ -186,7 +518,12 @@ func isPeerClosed(_ error: Error?) -> Bool {
 
 enum ProxyTransport {
     /// 建一条到代理服务器的连接，TCP 就绪（TLS 则握手完成）后回调。
-    static func connect(server: String, port: UInt16, tls: ProxyTLS?, queue: DispatchQueue,
+    ///
+    /// `net` 是该节点的 mihomo 网络选项；空选项（默认）时不修改任何参数，
+    /// 行为与之前完全一致。
+    static func connect(server: String, port: UInt16, tls: ProxyTLS?,
+                        net: NetOptions = NetOptions(),
+                        queue: DispatchQueue,
                         completion: @escaping @Sendable (Result<NWConnection, Error>) -> Void) {
         let tcp = NWProtocolTCP.Options()
         // 代理协议都是小包交互，Nagle 会和延迟 ACK 一起制造 40ms 停顿
@@ -211,11 +548,25 @@ enum ProxyTransport {
             params = NWParameters(tls: nil, tcp: tcp)
         }
 
-        // 代理服务器域名优先解析成 IPv4 再连。系统 DNS 现在会给出真实
-        // A/AAAA，但 Network.framework 可能先尝试 IPv6；IPv6 路径不通时
-        // 会拖到 Happy Eyeballs 超时，表现为首包慢数秒。Surge 日志也显示
-        // 它会复用上次成功的 IPv4 地址。
-        let endpointHost = Self.resolvedIPv4(server) ?? server
+        // ip-version 决定连接目标：dual 保持原有「IPv4 优先」策略，其它值按
+        // 配置的族解析/校验（字面量目标族冲突会在这里明确失败）。
+        let endpointHost: String
+        switch net.dialAddress(for: server) {
+        case .failure(let error):
+            completion(.failure(error))
+            return
+        case .success(let address):
+            // 代理服务器域名优先解析成 IPv4 再连。系统 DNS 现在会给出真实
+            // A/AAAA，但 Network.framework 可能先尝试 IPv6；IPv6 路径不通时
+            // 会拖到 Happy Eyeballs 超时，表现为首包慢数秒。Surge 日志也显示
+            // 它会复用上次成功的 IPv4 地址。
+            endpointHost = net.ipVersion == .dual
+                ? (Self.resolvedIPv4(address) ?? address) : address
+        }
+        if let error = net.applyInterface(to: params, destination: endpointHost) {
+            completion(.failure(DialerError.badConfig(error)))
+            return
+        }
         let conn = NWConnection(host: NWEndpoint.Host(endpointHost),
                                 port: NWEndpoint.Port(rawValue: port)!,
                                 using: params)
@@ -254,10 +605,12 @@ enum ProxyTransport {
     /// ProxyStream 工作，但在需要自定义 ClientHello 的节点上系统 TLS 根本
     /// 表达不了；分层放在这里，协议的握手代码不用关心 TLS 是谁跑的。
     static func connectStream(server: String, port: UInt16, tls: ProxyTLS?,
+                              net: NetOptions = NetOptions(),
                               queue: DispatchQueue,
                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard let tls else {
-            connect(server: server, port: port, tls: nil, queue: queue) { result in
+            connect(server: server, port: port, tls: nil, net: net,
+                    queue: queue) { result in
                 switch result {
                 case .failure(let error): completion(.failure(error))
                 case .success(let conn): completion(.success(NWConnectionStream(conn)))
@@ -270,7 +623,8 @@ enum ProxyTransport {
             return
         }
         guard tls.needsBoringTLS else {
-            connect(server: server, port: port, tls: tls, queue: queue) { result in
+            connect(server: server, port: port, tls: tls, net: net,
+                    queue: queue) { result in
                 switch result {
                 case .failure(let error): completion(.failure(error))
                 case .success(let conn): completion(.success(NWConnectionStream(conn)))
@@ -280,7 +634,7 @@ enum ProxyTransport {
         }
 #if BORING_TLS
         // 自定义 TLS 需要裸 TCP：先建明文连接，再在其上跑 BoringSSL。
-        connect(server: server, port: port, tls: nil, queue: queue) { result in
+        connect(server: server, port: port, tls: nil, net: net, queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))

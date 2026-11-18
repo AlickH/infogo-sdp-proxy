@@ -15,6 +15,15 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     private let username: String
     private let password: String
     private let config: [String: String]
+    /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。
+    private let net: NetOptions
+    /// 网络选项解析失败的明确原因；有值时建连必须直接失败。
+    private let netError: String?
+
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
+        NetOptions.parse(config: config).error == nil
+    }
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -24,6 +33,9 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.username = config["username"] ?? ""
         self.password = config["password"] ?? ""
+        let parsed = NetOptions.parse(config: config)
+        self.net = parsed.options
+        self.netError = parsed.error
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -33,11 +45,16 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("socks5 需要 server 与 port")))
             return
         }
+        if let netError {
+            completion(.failure(DialerError.badConfig("socks5 网络选项无效：\(netError)")))
+            return
+        }
         // 界面把 SOCKS5 over TLS 单独做成 socks5-tls 类型；mihomo 配置里也可能
         // 写成 socks5 + tls: true。两种都认。
         let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
         let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        ProxyTransport.connect(server: server, port: port, tls: tls, net: net,
+                               queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
@@ -84,6 +101,10 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
 
     private func openUDPAssociate(queue: DispatchQueue,
                                   completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        if let netError {
+            completion(.failure(DialerError.badConfig("socks5 网络选项无效：\(netError)")))
+            return
+        }
         let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
         if useTLS {
             // RFC 1928 没有定义 TLS 下的 UDP relay 语义。这里明确采用
@@ -93,7 +114,10 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
             Diag.log("socks5", "socks5-tls UDP：TLS 控制连接 + plain UDP relay")
         }
         let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
-        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+        // 控制连接本身是 TCP，同样应用节点的网络选项；UDP relay 是独立 UDP
+        // socket，网络选项在 UDP 路径上不生效（见 CHECKLIST 报告）。
+        ProxyTransport.connect(server: server, port: port, tls: tls, net: net,
+                               queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
@@ -280,6 +304,18 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let netError {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("socks5 网络选项无效：\(netError)")))
+            return
+        }
+        if net.hasOptions {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "socks5 链式拨号无法应用网络选项（interface-name/ip-version）："
+                + "底层连接由链式前置拨号器建立，明确拒绝而不是静默忽略")))
+            return
+        }
         let useAuth = !username.isEmpty
         var greeting: [UInt8] = [0x05, useAuth ? 2 : 1, 0x00]
         if useAuth { greeting.append(0x02) }
