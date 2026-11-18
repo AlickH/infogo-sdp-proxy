@@ -1,6 +1,6 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `7bc474b`（2026-11-19）；
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `cd004d0`（2026-11-19）；
 TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP 三模式、SS simple-obfs/v2ray-plugin/shadow-tls v3、Trojan REALITY、SSR auth_chain、AnyTLS UOT、TUIC UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
@@ -80,7 +80,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | UDP 走 UOT（8/16KB E2E，mihomo buffer 上限）；ShadowTLS/Restls/JLS/ECH/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
 | `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603) | **没有 UDP**；mihomo 有 UDP；HTTP mask/multiplex 有部分实现 | 低 | 自建/mihomo |
 | `masque`：network/ip-stack/remote-dns/dns/congestion | **部分 + L3** | [MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)；L3 见 [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1217) | L4 仅 `h3-l4proxy`；CONNECT-IP L3 支持 h3/h2；`remote-dns-resolve`/`dns`/`ip-stack`/`mtu`/congestion/cwnd/bbr 未接入 | 中 | mihomo WARP / MASQUE server |
-| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用，官方 endpoint 公网 TCP/UDP E2E 通过；pool/health-check/ECH/client-fingerprint 未实现 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
+| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用；`max-connections` 池 + `_check` health-check 已接；client-fingerprint/ECH 明确拒绝；真实受信证书未 E2E | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
 | `sdp`（本项目专有） | **原生** | [SDPDialer.swift](../ne/Proxy/SDP/SDPDialer.swift#L10) | 不适用 mihomo | 本项目 | SDP 网关 |
 
 ### 2.2 L3 / 控制 / 缺失
@@ -320,7 +320,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 7. **AnyTLS ShadowTLS/Restls/JLS**：UDP 已在 `a4938d3` 完成；剩余 TLS 修饰器。
 8. **Snell ShadowTLS/Restls 与剩余 obfs**：Snell 节点常用 obfs/ShadowTLS。
 9. **TUIC `udp-over-stream` / `quic-stack=network`**：`udp-over-stream` v1/v2 已在 `777b3c0` 完成；Network 栈 SNI≠server 仍拒绝。
-10. **TrustTunnel pool / ECH / client-fingerprint**：H3 已接；其余是完整兼容所需。
+10. **TrustTunnel ECH / client-fingerprint**：H3 与 pool/health-check 已接；剩余 TLS 指纹能力。
 
 > 次优先：MASQUE `remote-dns-resolve`/`dns`/`ip-stack`、通用 `smux`/`singmux`、
 > `dialer-proxy`、`rematch`、`mkcp`/`mekya`、`tlsmirror`。
