@@ -27,9 +27,13 @@ final class MergedTunnel: @unchecked Sendable {
     private static let skipProxyKey = "sdp.merged.skipProxy"
     /// 策略组的手动选择（组名 → 成员名）
     private static let selectionsKey = "sdp.merged.selections"
-    /// 系统代理接管：与主 App 的 sdp.merged.proxyTakeover 同一个键，
-    /// 但 NE 读的是写进 ne-config.json 的副本。
-    private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
+    /// 接管模式：standard / proxyFirst / full。
+    ///
+    /// 取代旧的布尔 `sdp.merged.proxyTakeover`——布尔无法表达「默认路由
+    /// 全接管」这一档。旧键仍会被读取并迁移（见 `takeoverMode`）。
+    private static let takeoverModeKey = "sdp.merged.takeoverMode"
+    /// 旧键，仅用于迁移。
+    private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
     /// DNS 服务器模式：system / custom / mixed。
     private static let dnsModeKey = "sdp.merged.dnsMode"
     /// 明文自定义 DNS。
@@ -48,7 +52,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _rules: [[String: String]]
     private var _skipProxy: [String]
     private var _selections: [String: String]
-    private var _proxyTakeover: Bool
+    private var _takeoverMode: TakeoverMode
     private var _dnsMode: String
     private var _dnsServers: [String]
     private var _dnsEncrypted: [String]
@@ -63,7 +67,13 @@ final class MergedTunnel: @unchecked Sendable {
         _rules = (d.array(forKey: Self.rulesKey) as? [[String: String]]) ?? []
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
-        _proxyTakeover = d.bool(forKey: Self.proxyTakeoverKey)
+        // 先读新键；没有则迁移旧布尔（true → proxyFirst）。
+        if let raw = d.string(forKey: Self.takeoverModeKey) {
+            _takeoverMode = TakeoverMode.parse(raw)
+        } else {
+            _takeoverMode = d.bool(forKey: Self.legacyProxyTakeoverKey)
+                ? .proxyFirst : .standard
+        }
         let legacy = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
         _dnsMode = d.string(forKey: Self.dnsModeKey) ?? (legacy.isEmpty ? "system" : "custom")
         _dnsServers = d.stringArray(forKey: Self.dnsServersKey)
@@ -82,7 +92,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_rules, forKey: Self.rulesKey)
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
-        d.set(_proxyTakeover, forKey: Self.proxyTakeoverKey)
+        d.set(_takeoverMode.rawValue, forKey: Self.takeoverModeKey)
         d.set(_dnsMode, forKey: Self.dnsModeKey)
         d.set(_dnsServers, forKey: Self.dnsServersKey)
         d.set(_dnsEncrypted, forKey: Self.dnsEncryptedKey)
@@ -117,7 +127,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["directRoutes"] = _directRoutes
         out["skipProxy"] = _skipProxy
         out["selections"] = _selections
-        out["proxyTakeover"] = _proxyTakeover
+        out["takeoverMode"] = _takeoverMode.configValue
         out["dnsMode"] = _dnsMode
         out["dnsUpstreams"] = _dnsServers + _dnsEncrypted
         out["dnsDeadline"] = _dnsDeadline
@@ -343,10 +353,10 @@ final class MergedTunnel: @unchecked Sendable {
         persistLocked()
     }
 
-    func setProxyTakeover(_ enabled: Bool) {
+    func setTakeoverMode(_ mode: TakeoverMode) {
         lock.lock(); defer { lock.unlock() }
-        guard _proxyTakeover != enabled else { return }
-        _proxyTakeover = enabled
+        guard _takeoverMode != mode else { return }
+        _takeoverMode = mode
         persistLocked()
     }
 

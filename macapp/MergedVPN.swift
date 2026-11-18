@@ -43,17 +43,14 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     private static let onDemandKey = "sdp.merged.onDemand"
     @Published private(set) var onDemand: Bool
 
-    /// **代理接管优先**：在 TUN 全局接管之外，同时让系统走我们的本地代理。
+    /// **接管模式**：标准（子路由）/ 代理接管优先（叠加系统代理）/ 默认（全接管）。
     ///
-    /// 与 Surge 的「代理接管优先」同义：能走系统代理的 App 直接给出域名和
-    /// 请求头，省掉「包 → 用户态重组 → 再解析」这一圈开销；不认系统代理的
-    /// App 仍由 TUN 兜底，所以是叠加而不是替代。
-    ///
-    /// 实现上**不调用 networksetup**——沙箱进程不允许。用的是 NetworkExtension
-    /// 公开的 `NEProxySettings`：挂在 VPN 配置上，由系统自己落到各网络服务。
-    /// 这也是 iOS 版 Surge 在强制沙箱下仍能改代理的方式。
-    private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
-    @Published private(set) var proxyTakeover: Bool
+    /// 与 Surge 的「接管模式」三选一同义。前两档的区别只在是否下发系统代理，
+    /// 第三档换成默认路由全接管；具体语义见 `TakeoverMode`。
+    private static let takeoverModeKey = "sdp.merged.takeoverMode"
+    /// 旧布尔键，仅用于迁移。
+    private static let legacyProxyTakeoverKey = "sdp.merged.proxyTakeover"
+    @Published private(set) var takeoverMode: TakeoverMode
 
     private var manager: NETunnelProviderManager?
     /// 所有 saveToPreferences 串行执行：两次并发保存会让后一次基于
@@ -85,13 +82,15 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         onDemand = UserDefaults.standard.object(forKey: Self.onDemandKey) == nil
             ? false
             : UserDefaults.standard.bool(forKey: Self.onDemandKey)
-        // 默认关闭：接管系统代理会改变所有 App 的行为，且我们不希望用户
-        // 一装就发现「部分 App 连不上」——那类问题排查成本很高。
-        // 本地代理已迁入 NE（ne/Merged/LocalProxyServer.swift）：NE 在隧道
-        // 之外，自身出站不会被自己的 TUN 接管，回环问题不再存在。
-        proxyTakeover = UserDefaults.standard.object(forKey: Self.proxyTakeoverKey) == nil
-            ? false
-            : UserDefaults.standard.bool(forKey: Self.proxyTakeoverKey)
+        // 默认 standard（非默认路由）：这是历史行为，也是兼容性最好的档位。
+        // 全接管会改变所有 App 的路由，不能作为出厂默认。
+        if let raw = UserDefaults.standard.string(forKey: Self.takeoverModeKey) {
+            takeoverMode = TakeoverMode.parse(raw)
+        } else {
+            // 迁移旧布尔：true 曾表示「代理接管优先」。
+            takeoverMode = UserDefaults.standard.bool(forKey: Self.legacyProxyTakeoverKey)
+                ? .proxyFirst : .standard
+        }
         super.init()
         note("init：autoStart=\(autoStart)，状态待 NE 回调")
     }
@@ -396,7 +395,7 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         // 系统代理改由 provider 在 setTunnelNetworkSettings 里运行时应用；
         // protocolConfiguration.proxySettings 保持 nil，避免保存配置时重建会话。
         proto.proxySettings = nil
-        MergedTunnel.shared.setProxyTakeover(proxyTakeover)
+        MergedTunnel.shared.setTakeoverMode(takeoverMode)
         manager = mgr
         // **不要在新 manager 上先 loadFromPreferences 再 save**：
         // 新建对象还没落盘，load 会把刚设置的 protocolConfiguration 覆盖成
@@ -539,27 +538,31 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     ///
     /// 只写期望配置到 ne-config.json；由 provider 在运行时
     /// `setTunnelNetworkSettings` 里应用/撤销，不再重建会话。
-    func setProxyTakeover(_ enabled: Bool, completion: ((Error?) -> Void)? = nil) {
-        guard enabled != proxyTakeover else {
+    func setTakeoverMode(_ mode: TakeoverMode, completion: ((Error?) -> Void)? = nil) {
+        guard mode != takeoverMode else {
             completion?(nil)
             return
         }
         // 只更新期望配置；provider 下一个心跳读到 ne-config.json 后，
-        // 在自己的 setTunnelNetworkSettings 里应用/撤销系统代理。
+        // 在自己的 setTunnelNetworkSettings 里应用新的路由与系统代理。
         // 不再 saveToPreferences，避免每次切换都重建整条隧道。
-        let wasEnabled = proxyTakeover
-        proxyTakeover = enabled
+        let wasSystemProxy = takeoverMode.appliesSystemProxy
+        takeoverMode = mode
         proxyRestartToken += 1
-        UserDefaults.standard.set(enabled, forKey: Self.proxyTakeoverKey)
-        MergedTunnel.shared.setProxyTakeover(enabled)
-        note("代理接管优先 \(enabled ? "开启" : "关闭")（运行时下发）")
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.takeoverModeKey)
+        MergedTunnel.shared.setTakeoverMode(mode)
+        note("接管模式 → \(mode.title)（运行时下发）")
         // macOS 不会在同一个 tunnel session 里撤销已经生效的系统代理：
         // setTunnelNetworkSettings 传 disabled settings 后 scutil 仍保留旧值，
-        // 必须先 stop 再 start 才会清掉。打开接管可以热生效，关闭需要重启。
-        if !enabled && wasEnabled, let mgr = manager,
+        // 必须先 stop 再 start 才会清掉。
+        //
+        // 只有「从下发代理变成不下发代理」才需要重启；`standard → full`
+        // 虽然换了一整套路由，但系统代理本来就没开，热下发即可生效。
+        let nowSystemProxy = mode.appliesSystemProxy
+        if wasSystemProxy && !nowSystemProxy, let mgr = manager,
            mgr.connection.status == .connected || mgr.connection.status == .connecting {
             let token = proxyRestartToken
-            note("关闭代理接管：重启隧道一次以撤销系统代理")
+            note("关闭系统代理：重启隧道一次以撤销")
             mgr.connection.stopVPNTunnel()
             restartAfterProxyRemoval(mgr, token: token, attempt: 0)
         }

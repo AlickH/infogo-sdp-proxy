@@ -120,6 +120,52 @@ final class PhysicalPath: @unchecked Sendable {
         return setsockopt(fd, level, option, &ifIndex,
                           socklen_t(MemoryLayout<Int32>.size)) == 0
     }
+
+    /// 当前物理网卡所在的局域网网段（`a.b.c.d/nn` 形式），拿不到返回空。
+    ///
+    /// 全接管模式需要它：隧道设成默认路由后，本机所在局域网（打印机、
+    /// 文件共享、HomeKit 等）的流量也会被吸进隧道，而隧道里没有这些对端。
+    /// 排除**本机实际所在的网段**而非整个私有地址空间，是因为 SDP 的
+    /// 企业内网就落在 `10.240.0.0/12`、`172.30.0.0/16` 这些私有段里——
+    /// 笼统排除会把企业资源一起挤出去。
+    static func localSubnet() -> String? {
+        let primary = shared.name
+        guard !primary.isEmpty else { return nil }
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let ifa = cur.pointee
+            if String(cString: ifa.ifa_name) == primary,
+               let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET),
+               let mask = ifa.ifa_netmask {
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let hostLen = socklen_t(sa.pointee.sa_len)
+                guard getnameinfo(sa, hostLen, &host, socklen_t(host.count),
+                                  nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+                let ip = String(cString: host)
+                // 掩码统一到**主机字节序**再算前缀与网段基址：
+                // sin_addr 是网络序，直接数 nonzeroBitCount 结果相同，
+                // 但按位与之后再拆字节必须用主机序，否则字节顺序反了。
+                let maskHost = UInt32(bigEndian: mask.withMemoryRebound(
+                    to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr.s_addr })
+                guard maskHost != 0 else { return nil }
+                guard let addrNetOrder = IPPrefix.parseIP(ip) else { return nil }
+                let addrHost = UInt32(bigEndian: addrNetOrder)
+                let base = addrHost & maskHost
+                // 前缀长度 = 掩码前导 1 的个数。
+                let bits = maskHost.nonzeroBitCount
+                let octets = [
+                    (base >> 24) & 255, (base >> 16) & 255,
+                    (base >> 8) & 255, base & 255,
+                ].map(String.init).joined(separator: ".")
+                return "\(octets)/\(bits)"
+            }
+            ptr = ifa.ifa_next
+        }
+        return nil
+    }
 }
 
 /// DIRECT 出站的真正实现：在用户态终结连接，再用绑定物理网卡的 socket 拨号。

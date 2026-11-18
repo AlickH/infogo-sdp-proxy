@@ -68,21 +68,26 @@ struct SettingsPane: View {
             }
 
             Section {
-                Toggle(isOn: Binding(
-                    get: { MergedVPN.shared.proxyTakeover },
-                    set: { MergedVPN.shared.setProxyTakeover($0) }
+                Picker("接管模式", selection: Binding(
+                    get: { MergedVPN.shared.takeoverMode },
+                    set: { MergedVPN.shared.setTakeoverMode($0) }
                 )) {
-                    Text("代理接管优先")
+                    ForEach(TakeoverMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
+                .pickerStyle(.menu)
             } header: {
                 Text("接管模式")
             } footer: {
-                // 多行字符串里每行开头的缩进会被保留，正文中间也不能有
-                // 额外的连续空格——那会把一句话拆成左右两列。这里用单行
-                // 分段，靠 VStack 控制行距。
+                // 逐行展示当前选中模式的说明与代价。VStack 控制行距：
+                // 多行字符串里的缩进会被保留，正文中间也不能有连续空格，
+                // 否则会把一句话拆成左右两列。
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("让支持系统代理的 App 直接走本地代理，减少一层包转发开销，并使 USER-AGENT 等需要读取请求头的规则生效。")
-                    Text("不支持代理的 App 与 UDP 流量仍由隧道接管；个别 App 在代理模式下可能变慢或需要重试。")
+                    Text(MergedVPN.shared.takeoverMode.explanation)
+                    if let caveat = MergedVPN.shared.takeoverMode.caveat {
+                        Text(caveat)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

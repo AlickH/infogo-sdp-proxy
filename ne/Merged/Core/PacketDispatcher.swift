@@ -67,6 +67,27 @@ final class PacketDispatcher {
     /// 物理网卡，否则会被自己的 utun 吸回去、永远收不到回包。
     private var extraExcludes: [String] = []
 
+    /// 全接管（`.full`）时额外必须排除的网段。
+    ///
+    /// ## 只排除「本机不在隧道里也到不了的对端」
+    ///
+    /// SDP 是**自描述**的：它自己在 `routes` 里声明了 112 条精确网段
+    /// （`10.240.0.0/12`、`172.30.0.0/16` 里的一批 /24-/32），所以企业资源
+    /// 走的是「节点声明的路由 + 规则表」，跟本机的家用/办公局域网无关。
+    /// 这里**绝不能笼统排除私有地址空间**——那会把企业内网整段挤出隧道。
+    ///
+    /// 真正必须留在物理口的是本机所在局域网（打印机、文件共享、HomeKit
+    /// 这类同网段互投）和链路本地/组播。网段由 `PhysicalPath.localSubnet()`
+    /// 按当前物理网卡实际取值，不写死。
+    ///
+    /// 不含 `127.0.0.0/8`——回环地址作为路由目的地会被 NE 判为非法，
+    /// 整份网络设置被丢弃（见下方 excludes 过滤处的说明）。
+    private static let fullTakeoverExcludes: [String] = [
+        "169.254.0.0/16",     // 链路本地（IPv4），与任何内网不重叠
+        "224.0.0.0/4",        // 组播：mDNS 224.0.0.251、SSDP 239.255.255.250
+        "255.255.255.255/32", // 受限广播
+    ]
+
     /// 透传型引擎当前的地址（引擎名 → 点分十进制）。
     ///
     /// **不能缓存**：Tailscale 启动时只有占位地址 100.64.0.254，登录后才换成真实的
@@ -275,7 +296,8 @@ final class PacketDispatcher {
         ]
     }
 
-    func buildSettings(tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
+    func buildSettings(takeover: TakeoverMode = .standard,
+                       tunnelRemoteAddress: String = "127.0.0.1") -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: tunnelRemoteAddress)
         let list = lock.withLock { engines }
 
@@ -335,10 +357,23 @@ final class PacketDispatcher {
             let ipv4 = NEIPv4Settings(addresses: addrs.map { cidrHost($0) },
                                       subnetMasks: addrs.map { cidrMask($0) })
             var routes: [NEIPv4Route] = []
-            for engine in list {
-                for cidr in engine.routes where !cidr.contains(":") {
-                    routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
-                                              subnetMask: cidrMask(cidr)))
+            if takeover.installsDefaultRoute {
+                // 全接管。用 0/1 + 128/1 两条**更具体**的路由，而不是
+                // 0.0.0.0/0：物理网卡的默认路由仍然存在，两条 /1 覆盖它的
+                // 整个地址空间，按最长前缀必定胜出。直接加 /0 在 macOS 上
+                // 会与已有默认路由冲突（系统只保留一条），结果反而漏流量。
+                routes.append(NEIPv4Route(destinationAddress: "0.0.0.0",
+                                          subnetMask: "128.0.0.0"))
+                routes.append(NEIPv4Route(destinationAddress: "128.0.0.0",
+                                          subnetMask: "128.0.0.0"))
+            } else {
+                // 非默认路由：只接管引擎声明的网段。直连真实 IP 的公网
+                // 流量不进隧道，靠 DNS 假 IP 把域名流量拉进来。
+                for engine in list {
+                    for cidr in engine.routes where !cidr.contains(":") {
+                        routes.append(NEIPv4Route(destinationAddress: cidrHost(cidr),
+                                                  subnetMask: cidrMask(cidr)))
+                    }
                 }
             }
             // 假 IP 段必须整段进隧道：应用发往 198.18.x.x 的包要能被
@@ -346,11 +381,28 @@ final class PacketDispatcher {
             // 因此它的查询同样会进来——这正是我们要的。
             // 之前只把 DNS 地址挂成本机 /32 地址、没加这段路由，
             // 结果 DNS 回程写回 flow 后又被送回 utun，形成回环。
+            // 两种模式都需要：全接管下它被 /1 覆盖，但显式写出来能避免
+            // 将来改路由策略时把它漏掉。
             routes.append(NEIPv4Route(destinationAddress: "198.18.0.0",
                                       subnetMask: "255.255.0.0"))
             ipv4.includedRoutes = routes
             let declared = list.flatMap(\.excludeRoutes)
-            let merged = declared + lock.withLock { extraExcludes }
+            var merged = declared + lock.withLock { extraExcludes }
+            if takeover.installsDefaultRoute {
+                // 全接管下如果漏掉任何一个必须直连的目标，NE 自己的出站
+                // 会被自己的 utun 吸回去 → 整机断网。这里补上局域网与组播。
+                // 局域网取**本机实际所在网段**，不能笼统排除私有段：
+                // SDP 企业内网就在 10.240/12、172.30/16 里。
+                var extra = Self.fullTakeoverExcludes
+                if let lan = PhysicalPath.localSubnet() {
+                    extra.append(lan)
+                } else {
+                    Diag.log("merged", "全接管：取不到本机局域网网段，局域网访问可能异常")
+                }
+                for cidr in extra where !merged.contains(cidr) {
+                    merged.append(cidr)
+                }
+            }
             let excludes = merged.compactMap { cidr -> NEIPv4Route? in
                 guard !cidr.contains(":"), let pfx = IPPrefix(cidr: cidr) else { return nil }
                 // 回环地址永远不进 utun，把它作为 route 目的地会被 NE 判为非法：

@@ -293,7 +293,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
 
         // 必须先建立虚拟网卡，再启动引擎的读写循环
-        let settings = d.buildSettings()
+        let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
         applyRuntimeProxy(to: settings, cfg: cfg)
         let fingerprint = networkFingerprint(d, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -304,7 +304,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
-            self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
+            self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
             self.networkGeneration += 1
             // 网络设置已应用，198.18.0.2 挂在 utun 上，此时才能 bind:53
             d.startDNS()
@@ -508,7 +508,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self else { completion("error:released"); return }
-            let settings = d.buildSettings()
+            let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
             self.applyRuntimeProxy(to: settings, cfg: cfg)
             let fingerprint = self.networkFingerprint(d, cfg: cfg)
             // 引擎/规则已经在上面完成更新；这里只决定是否需要重下网络设置。
@@ -527,7 +527,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return
                 }
                 self.appliedFingerprint = fingerprint
-                self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
+                self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
                 self.networkGeneration += 1
                 self.dispatcher?.startDNS()
                 Diag.log("merged", "热更新完成 引擎=\(next.map(\.name).joined(separator: ","))")
@@ -972,9 +972,21 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 那会重建会话，还会在 macOS 上留下每服务代理残留。provider 在
     /// `setTunnelNetworkSettings` 里带 `proxySettings`，系统按当前会话应用，
     /// 关闭时同一路径传 nil 撤销。
+    /// 从共享配置解析接管模式。
+    ///
+    /// 兼容旧键：老版本只有布尔 `proxyTakeover`。`true` 对应 `proxyFirst`
+    /// （当时唯一的含义），缺省一律 `standard`——**不能让老配置在升级后
+    /// 突然变成全接管**，那会直接改变所有用户的路由行为。
+    private static func takeoverMode(_ cfg: [String: Any]) -> TakeoverMode {
+        if let raw = cfg["takeoverMode"] as? String {
+            return TakeoverMode.parse(raw)
+        }
+        return (cfg["proxyTakeover"] as? Bool) == true ? .proxyFirst : .standard
+    }
+
     private func applyRuntimeProxy(to settings: NEPacketTunnelNetworkSettings,
                                    cfg: [String: Any]) {
-        let enabled = cfg["proxyTakeover"] as? Bool == true
+        let enabled = Self.takeoverMode(cfg).appliesSystemProxy
         let proxy = NEProxySettings()
         if enabled {
             // 本地 listener 同时绑 127.0.0.1 和 ::1；优先写 IPv4，兼容只认
@@ -1010,11 +1022,14 @@ final class MergedProvider: NEPacketTunnelProvider {
         settings.proxySettings = proxy
     }
 
-    /// 网络设置指纹：在 DNS/路由/地址之外，把代理接管的开关也算进去，
-    /// 否则打开/关闭接管不会触发一次重下发。
+    /// 网络设置指纹：在 DNS/路由/地址之外，把接管模式也算进去，
+    /// 否则切换模式不会触发一次重下发。
+    ///
+    /// 必须用**模式本身**而不是「是否下发系统代理」：`standard` 与 `full`
+    /// 都不下发系统代理，但路由完全不同，只比对布尔会把两者当成没变化。
     private func networkFingerprint(_ d: PacketDispatcher, cfg: [String: Any]) -> String {
-        let proxyOn = (cfg["proxyTakeover"] as? Bool) == true
-        return d.settingsFingerprint() + "|proxy:\(proxyOn)"
+        let takeover = Self.takeoverMode(cfg)
+        return d.settingsFingerprint() + "|mode:\(takeover.configValue)"
     }
 
     /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。
@@ -1025,7 +1040,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         guard let d = dispatcher else { return }
         appliedFingerprint = nil
         let cfg = SharedStore.readConfig() ?? [:]
-        let settings = d.buildSettings()
+        let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
         applyRuntimeProxy(to: settings, cfg: cfg)
         let fingerprint = networkFingerprint(d, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
@@ -1035,7 +1050,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.appliedFingerprint = fingerprint
-            self.runtimeProxyApplied = (cfg["proxyTakeover"] as? Bool) == true
+            self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
             self.networkGeneration += 1
             Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
         }
@@ -1740,7 +1755,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("merged", "网络设置无变化，跳过重建")
             return
         }
-        let settings = d.buildSettings()
+        let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
         applyRuntimeProxy(to: settings, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
             if let error = error {
