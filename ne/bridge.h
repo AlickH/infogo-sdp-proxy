@@ -18,4 +18,6 @@
 #import "Proxy/MASQUE/MASQUECore.h"
 // HTTP/2 的 TCP + TLS（BoringSSL），也给 HTTP/3 生成客户端自签证书
 #import "Proxy/HTTP2/HTTP2TLS.h"
+// MITM 的 BoringSSL TLS 服务端（per-SNI 现场签证书，非阻塞）
+#import "MITM/MITMTLSServer.h"
 #endif

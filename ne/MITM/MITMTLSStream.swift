@@ -23,8 +23,8 @@ final class MITMTLSStream: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "mitm.tls.stream", attributes: .concurrent)
     private let timeout: TimeInterval
-    private let cancelled = OnceFlag()
-    private let closedWrite = OnceFlag()
+    private let cancelled = MITMOnceFlag()
+    private let closedWrite = MITMOnceFlag()
 
     init(connection: UnsafeMutableRawPointer, fd: Int32, timeout: TimeInterval = 30) {
         self.connection = connection
@@ -195,9 +195,9 @@ enum StreamError: LocalizedError {
     }
 }
 
-/// 只让第一次调用生效（跨线程）。与 `ne/Proxy/Core/ProxyStream.swift` 里的
-/// `OnceFlag` 同名但不同模块——那个文件不在本自检的编译单元里。
-final class OnceFlag: @unchecked Sendable {
+/// 只让第一次调用生效（跨线程）。改名避免和 `ne/Proxy/Core/ProxyStream.swift`
+/// 的 `OnceFlag` 在 App target 里重名；自检单独编译时也不依赖那个文件。
+final class MITMOnceFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
 
