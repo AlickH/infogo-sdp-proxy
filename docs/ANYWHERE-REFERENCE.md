@@ -77,7 +77,7 @@ TCP 栈在完成三次握手**之前**就交出裁决权，三态：`accept` / `
 - REJECT 规则不必建立连接再踢掉
 - 连接数打满时丢弃新 SYN，同时驱逐最空闲的连接（压力驱逐）
 
-本项目没有同形的栈内 `synFilter`，但 IPv4 的 IP、端口和已知假 IP 域名规则可以在 SYN 进入 hev 前拒绝；此时还不能依赖 TLS SNI。当前问题是拒绝回包是否能被客户端识别，见第四节。
+本项目没有同形的栈内 `synFilter`，但 IPv4 的 IP、端口和已知假 IP 域名规则可以在 SYN 进入 hev 前拒绝；此时还不能依赖 TLS SNI。拒绝回包现在用原包（假 IP）构造，TCP 的 SYN/已建立分支按 RFC 修正；仍需真机验收，见第四节。
 
 ### 2. 栈直接交出连接对象，不经本地端口
 
@@ -231,14 +231,14 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 
 | 位置 | 源码能确认什么 | 验收方法 |
 |---|---|---|
-| 出站：包 → hev → SOCKS | 分流时能区分客户端连接，但[提示表](../ne/Merged/Core/StreamProxyEngine.swift#L83)按目的 `host:port` 合并域名、策略和规则。SOCKS 端用它[决定实际拨号目标和直连分支](../ne/Merged/Core/StreamProxyEngine.swift#L887)。同一引擎内并发连接同一 CDN `IP:443` 时，提示可能串用。 | 让两个域名共享一个真实 IP，指定不同策略，并发建立 TCP 连接；从两个受控出口核实各自收到的目标域名和连接。不要仅检查请求日志。交接双方必须能识别同一条原始流，只改字典键不够。 |
-| 回程：真实 IP → 客户端假 IP | 去程现在用[还原后的包登记五元组](../ne/Merged/Core/PacketDispatcher.swift#L1334)（键含真实 IP），回程[用真实源 IP 查流](../ne/Merged/Core/PacketDispatcher.swift#L664)可以命中；只有没有流键时才回落到 realIP→fakeIP 的首映射，该表仍[保留首次映射](../ne/Merged/Core/PacketDispatcher.swift#L1479)。 | 两个假 IP 指向同一真实 IP，以不同源端口并发收发；逐流校验回包源地址是客户端当初连接的假 IP。另测地址转换后五元组完全相同的情形：两条流的流键相同，仍不足以区分。 |
+| 出站：包 → hev → SOCKS | 流式 / DIRECT 出口现在**保留假 IP** 到 hev；[提示表](../ne/Merged/Core/StreamProxyEngine.swift#L83)按假 `IP:port` 索引（假 IP 与域名 1:1），SOCKS 交接用它拿[域名、策略和真实 IP](../ne/Merged/Core/StreamProxyEngine.swift#L902)。同一真实 IP 的并发域名不再串用。L3 隧道仍还原真实 IP，不使用这张表。 | 让两个域名共享一个真实 IP，指定不同策略，并发建立 TCP 连接；从两个受控出口核实各自收到的目标域名和连接。 |
+| 回程：真实 IP → 客户端假 IP | 流式 / DIRECT：hev 的回程包源地址本来就是假 IP，不需要反向表。L3：仍还原并登记 realIP→fakeIP/流键；回包源不是 `firstReal` 时才落首映射。 | 两个假 IP 指向同一真实 IP，以不同源端口并发收发；分别覆盖流式和 L3。流式逐流校验回包源地址；L3 还要测远端 IP 不等于 `firstReal` 的情况。 |
 
-出站提示表的并发串用尚未做端到端复现；回程流键已与还原后的包对齐，但 L3 引擎的回包源 IP 若不是 `firstReal`，仍会落到首映射，需要按上面的方法验收。mihomo 可借鉴的是 `tunnel/tunnel.go:289` 的 `preHandleMetadata`：反查命中后将域名放进当前连接的 `Metadata`，确认为假地址时清掉 `DstIP`，缺少映射则显式报错。Anywhere 可借鉴的是直接交付流对象，使裁决能随连接传递。这两种做法都不要求三层隧道也改成流式接口。
+出站串用已通过保留假 IP 修掉（流式/直连）；剩余的是 L3 回程首映射，以及地址转换后五元组完全相同的情形，仍需按上面的方法验收。mihomo 可借鉴的是 `tunnel/tunnel.go:289` 的 `preHandleMetadata`：反查命中后将域名放进当前连接的 `Metadata`，确认为假地址时清掉 `DstIP`，缺少映射则显式报错。Anywhere 可借鉴的是直接交付流对象，使裁决能随连接传递。这两种做法都不要求三层隧道也改成流式接口。
 
 ### 再验拒绝响应和 DNS 报文边界
 
-- **TCP / UDP 拒绝**：对[现有构造函数](../ne/Merged/Net/RejectResponder.swift#L45)做离线检查：普通 `SYN seq=100` 得到 `RST`，而客户端需要 `RST|ACK, ack=101`。IPv4 假地址还会对[改写后的包构造 RST 或 ICMP](../ne/Merged/Core/PacketDispatcher.swift#L1343)；[IPv6 的 REJECT](../ne/Merged/Core/PacketDispatcher.swift#L1201)目前静默丢弃。验收看客户端是否立即收到属于原连接的错误，UDP 还要核对 ICMP 引用的原始目的地址。
+- **TCP / UDP 拒绝**：[构造函数](../ne/Merged/Net/RejectResponder.swift#L45)现在对普通 `SYN seq=100` 回 `RST|ACK, ack=101`，已建立连接回纯 `RST`（seq=SEG.ACK）；流式/直连的 RST/ICMP 用[原包（假 IP）构造](../ne/Merged/Core/PacketDispatcher.swift#L1361)，客户端能匹配。[IPv6 的 REJECT](../ne/Merged/Core/PacketDispatcher.swift#L1201)仍静默丢弃。验收看客户端是否立即收到属于原连接的错误，UDP 还要核对 ICMP 引用的原始目的地址。
 - **DoT 分段读取**：[收包逻辑](../ne/Merged/Net/DnsProxy.swift#L705)只调用一次 `receive`；合法响应可能先到两个长度字节，再分段到达正文。验收覆盖分段读满成功、正文提前 EOF 失败。上游健康探测通过不能替代这项测试，连接复用也不是其修复手段。
 
 ### 最后量完整 TUN 链路
