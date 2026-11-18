@@ -30,6 +30,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
     private let password: String
     private let core: (any TUICCoreHandle)?
     private let configError: String?
+    private let udpOverStream: Bool
+    private let udpOverStreamVersion: Int
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -67,9 +69,31 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             } else {
                 error = "tuic 不支持的 quic-stack=\(stack)"
             }
+            // Network.framework 的 QUIC 没有独立 SNI 配置，显式拒绝而不是
+            // 悄悄用 server 当 SNI。
+            if error == nil, stack == "network", !sni.isEmpty, sni != server {
+                error = "tuic quic-stack=network 不支持独立 SNI；请用 swift"
+            }
         } else {
             error = "tuic 需要合法的 uuid"
         }
+        // TUIC 的 UDP over stream：在 TUIC TCP 流上开一条 UOT magic 流。
+        let udpOverStream = config.bool("udp-over-stream")
+        let rawUOTVersion = Int((config["udp-over-stream-version"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 1
+        let uotVersion = rawUOTVersion == 0 ? 1 : rawUOTVersion
+        if udpOverStream && (uotVersion != 1 && uotVersion != 2) {
+            error = "tuic udp-over-stream-version=\(rawUOTVersion) 不支持（只支持 1/2）"
+        }
+        // 这些 TLS 选项当前没有接入；不能静默当普通 TLS 连接。
+        for key in ["fingerprint", "client-fingerprint", "ech-opts"] {
+            if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
+                error = "tuic 尚未实现 \(key)"
+                break
+            }
+        }
+        self.udpOverStream = udpOverStream
+        self.udpOverStreamVersion = uotVersion
         self.core = created
         self.configError = error
     }
@@ -97,10 +121,31 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    /// UDP：TUIC v5 的 Packet 走 QUIC datagram（native 模式）。
+    /// UDP：默认走 TUIC v5 的 QUIC datagram；`udp-over-stream: true` 时
+    /// 在 TUIC TCP 流上开 UOT magic host，按 sing-box UOT 帧承载。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard let core else { return nil }
+        if udpOverStream {
+            guard let magic = TUICUOT.magicAddress(version: udpOverStreamVersion),
+                  let target = TUICAddress.encode(host: magic, port: 0) else {
+                return nil
+            }
+            let semaphore = DispatchSemaphore(value: 0)
+            let box = TUICStreamBox()
+            Task {
+                do {
+                    box.stream = try await core.openTCP(address: target, queue: queue)
+                } catch {
+                    box.error = error
+                }
+                semaphore.signal()
+            }
+            guard semaphore.wait(timeout: .now() + 5) == .success,
+                  let stream = box.stream else { return nil }
+            return TUICUOTTransport(stream: stream, version: udpOverStreamVersion,
+                                    initialHost: host, initialPort: port)
+        }
         return TUICUDPTransport(core: core)
     }
 
@@ -121,6 +166,17 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             if !sni.isEmpty, sni != server { return false }
         }
+        for key in ["fingerprint", "client-fingerprint", "ech-opts"] {
+            if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
+                return false
+            }
+        }
+        if config.bool("udp-over-stream") {
+            let raw = Int((config["udp-over-stream-version"] ?? "")
+                .trimmingCharacters(in: .whitespaces)) ?? 1
+            let version = raw == 0 ? 1 : raw
+            if version != 1 && version != 2 { return false }
+        }
         return true
     }
 }
@@ -138,6 +194,14 @@ protocol TUICUDPBackend: AnyObject, Sendable {
     func sendUDP(_ payload: Data, host: String, port: UInt16,
                  assocID: UInt16) async throws
     func closeUDPFlow(assocID: UInt16) async
+}
+
+/// TUIC v5 的 UDP 分片状态。非首片不携带地址（AtypNone=255），
+/// 必须沿用首片地址，否则会误把 payload 当地址解析。
+private struct TUICDefragEntry {
+    var total: UInt8
+    var address: String
+    var parts: [UInt8: Data]
 }
 
 // MARK: - SwiftQUIC 实现
@@ -160,7 +224,7 @@ actor TUICSwiftCore: TUICCoreHandle {
     private var datagramTask: Task<Void, Never>?
     private var usableDatagram = 1100
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
-    private var defrag: [UInt32: (total: UInt8, parts: [UInt8: Data])] = [:]
+    private var defrag: [UInt32: TUICDefragEntry] = [:]
     private var nextAssoc: UInt16 = 1
 
     init(host: String, port: UInt16, sni: String, uuid: Data, password: String,
@@ -257,7 +321,9 @@ actor TUICSwiftCore: TUICCoreHandle {
             packet.append(UInt8(total))
             packet.append(UInt8(i))
             packet.append(contentsOf: [UInt8(chunk.count >> 8), UInt8(chunk.count & 0xff)])
-            packet.append(address)
+            // TUIC v5：只有首片携带地址，后续片写 AtypNone=255。
+            // 地址重复写在后续片会被服务端当成 payload/解析失败。
+            if i == 0 { packet.append(address) } else { packet.append(255) }
             packet.append(chunk)
             guard packet.count <= usableDatagram else {
                 throw DialerError.transport("tuic UDP 分片过大")
@@ -291,17 +357,29 @@ actor TUICSwiftCore: TUICCoreHandle {
               let pkt = readU16(data, &offset),
               let total = readU8(data, &offset),
               let frag = readU8(data, &offset),
-              let size = readU16(data, &offset),
-              let (host, port) = TUICAddress.decode(data, offset: &offset),
-              offset + Int(size) <= data.count else { return }
+              let size = readU16(data, &offset) else { return }
+        let key = UInt32(assoc) << 16 | UInt32(pkt)
+        let address: String
+        if frag == 0 {
+            guard let (host, port) = TUICAddress.decode(data, offset: &offset) else { return }
+            address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        } else {
+            // 非首片：只写一个 AtypNone(255)，地址沿用首片。
+            guard offset < data.count, data[offset] == 255 else { return }
+            offset += 1
+            guard let prior = defrag[key], prior.total == total else { return }
+            address = prior.address
+        }
+        guard offset + Int(size) <= data.count else { return }
         let payload = data.subdata(in: offset..<offset + Int(size))
-        let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         if total <= 1 {
             deliverUDP(assoc, payload, address)
             return
         }
-        let key = UInt32(assoc) << 16 | UInt32(pkt)
-        var entry = defrag[key] ?? (total, [:])
+        var entry = defrag[key] ?? TUICDefragEntry(total: total, address: address, parts: [:])
+        if entry.total != total {
+            entry = TUICDefragEntry(total: total, address: address, parts: [:])
+        }
         entry.parts[frag] = payload
         if entry.parts.count >= Int(total) {
             var joined = Data()
@@ -310,7 +388,7 @@ actor TUICSwiftCore: TUICCoreHandle {
                 joined.append(part)
             }
             defrag.removeValue(forKey: key)
-            deliverUDP(assoc, joined, address)
+            deliverUDP(assoc, joined, entry.address)
         } else {
             defrag[key] = entry
         }
@@ -497,7 +575,7 @@ actor TUICNetworkCore: TUICCoreHandle {
     private var datagramTask: Task<Void, Never>?
     private var usableDatagram = 1200
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
-    private var defrag: [UInt32: (total: UInt8, parts: [UInt8: Data])] = [:]
+    private var defrag: [UInt32: TUICDefragEntry] = [:]
     private var nextAssoc: UInt16 = 1
 
     init(host: String, port: UInt16, uuid: Data, password: String,
@@ -572,7 +650,9 @@ actor TUICNetworkCore: TUICCoreHandle {
             packet.append(UInt8(total))
             packet.append(UInt8(i))
             packet.append(contentsOf: [UInt8(chunk.count >> 8), UInt8(chunk.count & 0xff)])
-            packet.append(address)
+            // TUIC v5：只有首片携带地址，后续片写 AtypNone=255。
+            // 地址重复写在后续片会被服务端当成 payload/解析失败。
+            if i == 0 { packet.append(address) } else { packet.append(255) }
             packet.append(chunk)
             guard packet.count <= usableDatagram else {
                 throw DialerError.transport("tuic UDP 分片过大")
@@ -601,17 +681,29 @@ actor TUICNetworkCore: TUICCoreHandle {
               let pkt = readU16(data, &offset),
               let total = readU8(data, &offset),
               let frag = readU8(data, &offset),
-              let size = readU16(data, &offset),
-              let (host, port) = TUICAddress.decode(data, offset: &offset),
-              offset + Int(size) <= data.count else { return }
+              let size = readU16(data, &offset) else { return }
+        let key = UInt32(assoc) << 16 | UInt32(pkt)
+        let address: String
+        if frag == 0 {
+            guard let (host, port) = TUICAddress.decode(data, offset: &offset) else { return }
+            address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        } else {
+            // 非首片：只写一个 AtypNone(255)，地址沿用首片。
+            guard offset < data.count, data[offset] == 255 else { return }
+            offset += 1
+            guard let prior = defrag[key], prior.total == total else { return }
+            address = prior.address
+        }
+        guard offset + Int(size) <= data.count else { return }
         let payload = data.subdata(in: offset..<offset + Int(size))
-        let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
         if total <= 1 {
             deliverUDP(assoc, payload, address)
             return
         }
-        let key = UInt32(assoc) << 16 | UInt32(pkt)
-        var entry = defrag[key] ?? (total, [:])
+        var entry = defrag[key] ?? TUICDefragEntry(total: total, address: address, parts: [:])
+        if entry.total != total {
+            entry = TUICDefragEntry(total: total, address: address, parts: [:])
+        }
         entry.parts[frag] = payload
         if entry.parts.count >= Int(total) {
             var joined = Data()
@@ -620,7 +712,7 @@ actor TUICNetworkCore: TUICCoreHandle {
                 joined.append(part)
             }
             defrag.removeValue(forKey: key)
-            deliverUDP(assoc, joined, address)
+            deliverUDP(assoc, joined, entry.address)
         } else {
             defrag[key] = entry
         }
@@ -876,6 +968,195 @@ final class TUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 }
 
+
+// MARK: - TUIC UDP over stream（sing-box UOT）
+
+private final class TUICStreamBox: @unchecked Sendable {
+    var stream: ProxyStream?
+    var error: Error?
+}
+
+/// TUIC 的 `udp-over-stream`：先按 TUIC TCP 开一条到 UOT magic host 的流，
+/// 再按 sing-box UOT 帧承载 UDP。v1 使用 legacy magic（无 Request 帧），
+/// v2 使用 sp.v2 magic（先写 isConnect + AddrPort）。
+///
+/// 注意两种 family byte 不同：
+///   - UOT Request 用 SOCKS5 ATYP（0x01/0x04/0x03）；
+///   - UOT Packet 用 uot.AddrParser（0x00 IPv4 / 0x01 IPv6 / 0x02 FQDN）。
+private enum TUICUOT {
+    static func magicAddress(version: Int) -> String? {
+        switch version {
+        case 1: return "sp.udp-over-tcp.arpa"
+        case 2: return "sp.v2.udp-over-tcp.arpa"
+        default: return nil
+        }
+    }
+
+    static func encodePacketAddress(host: String, port: UInt16) -> Data? {
+        var out = Data()
+        if let v4 = IPv4Address(host) {
+            out.append(0x00)
+            out.append(contentsOf: v4.rawValue)
+        } else if let v6 = IPv6Address(host) {
+            out.append(0x01)
+            out.append(contentsOf: v6.rawValue)
+        } else {
+            let name = Array(host.utf8)
+            guard !name.isEmpty, name.count <= 255 else { return nil }
+            out.append(0x02)
+            out.append(UInt8(name.count))
+            out.append(contentsOf: name)
+        }
+        out.append(UInt8(port >> 8))
+        out.append(UInt8(port & 0xff))
+        return out
+    }
+
+    static func decodePacket(_ data: inout Data) -> (payload: Data, address: String)? {
+        let bytes = [UInt8](data)
+        var offset = 0
+        guard offset < bytes.count else { return nil }
+        let family = bytes[offset]; offset += 1
+        let host: String
+        switch family {
+        case 0x00:
+            guard offset + 4 <= bytes.count else { return nil }
+            host = "\(bytes[offset]).\(bytes[offset+1]).\(bytes[offset+2]).\(bytes[offset+3])"
+            offset += 4
+        case 0x01:
+            guard offset + 16 <= bytes.count else { return nil }
+            var addr = in6_addr()
+            withUnsafeMutableBytes(of: &addr) { dst in
+                for i in 0..<16 { dst[i] = bytes[offset+i] }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+            host = String(cString: buf)
+            offset += 16
+        case 0x02:
+            guard offset < bytes.count else { return nil }
+            let length = Int(bytes[offset]); offset += 1
+            guard offset + length <= bytes.count else { return nil }
+            host = String(decoding: bytes[offset..<(offset + length)], as: UTF8.self)
+            offset += length
+        default:
+            return nil
+        }
+        guard offset + 2 <= bytes.count else { return nil }
+        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset+1])
+        offset += 2
+        guard offset + 2 <= bytes.count else { return nil }
+        let length = Int(bytes[offset]) << 8 | Int(bytes[offset+1])
+        offset += 2
+        guard offset + length <= bytes.count else { return nil }
+        let payload = Data(bytes[offset..<(offset+length)])
+        data = Data(bytes[(offset+length)...])
+        let address = host.contains(":") && !host.hasPrefix("[")
+            ? "[\(host)]:\(port)" : "\(host):\(port)"
+        return (payload, address)
+    }
+}
+
+private final class TUICUOTTransport: UDPFlowTransport, @unchecked Sendable {
+    private let stream: ProxyStream
+    private let version: Int
+    private let initialHost: String
+    private let initialPort: UInt16
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [(Data, String)] = []
+    private var buffer = Data()
+    private var requestSent = false
+    private var closed = false
+    private var reading = false
+
+    init(stream: ProxyStream, version: Int,
+         initialHost: String, initialPort: UInt16) {
+        self.stream = stream
+        self.version = version
+        self.initialHost = initialHost
+        self.initialPort = initialPort
+        stream.onFailure = { [weak self] _ in self?.close() }
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        guard payload.count <= 65535 else {
+            return DialerError.badConfig("tuic UOT payload 超过 65535 字节")
+        }
+        guard let address = TUICUOT.encodePacketAddress(host: host, port: port)
+        else { return DialerError.badConfig("tuic UOT 目标地址过长") }
+        var frame = Data()
+        lock.lock()
+        if closed { lock.unlock(); return DialerError.transport("tuic UOT 已关闭") }
+        if version >= 2 && !requestSent {
+            guard let initial = SOCKS5Address.encode(host: initialHost,
+                                                     port: initialPort) else {
+                lock.unlock()
+                return DialerError.badConfig("tuic UOT 初始目标地址无效")
+            }
+            requestSent = true
+            frame.append(0) // isConnect = false，每条 packet 带目标地址
+            frame.append(contentsOf: initial)
+        }
+        lock.unlock()
+        frame.append(address)
+        frame.append(UInt8(payload.count >> 8))
+        frame.append(UInt8(payload.count & 0xff))
+        frame.append(payload)
+        stream.send(frame) { [weak self] error in
+            if error != nil { self?.close() }
+        }
+        startReading()
+        return nil
+    }
+
+    private func startReading() {
+        lock.lock()
+        if closed || reading { lock.unlock(); return }
+        reading = true
+        lock.unlock()
+        readNext()
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock(); defer { lock.unlock() }
+        guard !replies.isEmpty else { return nil }
+        return replies.removeFirst()
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        stream.cancel()
+        semaphore.signal()
+    }
+
+    private func readNext() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        lock.unlock()
+        stream.receive(maximumLength: 65535) { [weak self] data, done, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.lock.lock()
+                self.buffer.append(data)
+                while let packet = TUICUOT.decodePacket(&self.buffer) {
+                    self.replies.append((packet.payload, packet.address))
+                    self.semaphore.signal()
+                }
+                self.lock.unlock()
+            }
+            if error != nil || done {
+                self.close()
+                return
+            }
+            self.readNext()
+        }
+    }
+}
 
 /// TUIC 的地址编码与 UUID 解析。
 enum TUICAddress {
