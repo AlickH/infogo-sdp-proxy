@@ -1461,40 +1461,12 @@ final class PacketDispatcher {
         flowKernelSources.removeValue(forKey: key)
     }
 
-    private var outboundBatch: [(Data, NSNumber)] = []
-    private let outboundBatchLock = NSLock()
-    private var outboundFlushScheduled = false
-    /// 所有回程 batch 都在这条串行队列上按提交顺序写回。不能在多个
-    /// 全局队列上直接 writePackets，否则大批和小批会交错，造成 TCP
-    /// 序号乱序、重传，表现为下载到一半停住。
-    private let outboundSerial = DispatchQueue(label: "packetflow.outbound")
-    private static let outboundBatchSize = 64
-
-    /// 把回程包批量交给 NEPacketTunnelFlow。
-    ///
-    /// 之前每个包一次 `writePackets`，TUN 大流量下载时每秒上千次系统调用，
-    /// lwIP/hev 的窗口很快被回压打断；按 64 个或 2ms 一批写回，吞吐明显
-    /// 更稳。TCP 同一连接的回程包来自同一个 relay 队列，批内顺序不变。
     private func writeToFlow(_ packet: Data) {
         let version = (packet.first ?? 0) >> 4
         let af: NSNumber = version == 6 ? 30 : 2
-        outboundBatchLock.lock()
-        outboundBatch.append((packet, af))
-        outboundBatchLock.unlock()
-        outboundSerial.async { [weak self] in self?.drainOutbound() }
-    }
-
-    /// 只在 outboundSerial 上调用。一次把当前积压全部写回。
-    private func drainOutbound() {
-        outboundBatchLock.lock()
-        let batch = outboundBatch
-        outboundBatch.removeAll(keepingCapacity: true)
-        outboundBatchLock.unlock()
-        guard !batch.isEmpty else { return }
-        let packets = batch.map { $0.0 }
-        let afs = batch.map { $0.1 }
-        if !flow.writePackets(packets, withProtocols: afs) {
-            Diag.log("direct", "批量写回被拒 \(packets.count) 包")
+        let ok = flow.writePackets([packet], withProtocols: [af])
+        if !ok {
+            Diag.log("direct", "写回被拒 \(packet.count)B")
         }
     }
 
