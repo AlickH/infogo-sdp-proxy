@@ -381,6 +381,279 @@ class AuthAES128Protocol:
         return frame
 
 
+class AuthChainProtocol:
+    """auth_chain_a / b / c / d 的 TCP 服务端方向。
+
+    帧格式各变体相同，差别只在「随机填充长度」规则：
+      - a：按数据长度分档；
+      - b：data_size_list / data_size_list2 两张表；
+      - c：data_size_list0 一张表，超出表范围退回 a 式分档；
+      - d：data_size_list0 一张表（不足 1300 会补长到最多 64 项），超出表
+           范围时不填充。
+
+    首帧（客户端 → 服务端，36B 认证头之后才是数据帧）：
+        4B random | HMAC(iv+key, 4B)[:8] | uid^hash[8:12] | AES-128-CBC(16B 头)
+        | HMAC(user_key, 前 20B)[:4]
+    16B 头 = timestamp(4) + clientID(4) + connectionID(4) + overhead(2) + 0(2)
+
+    数据帧（双向同构）：
+        LE16(长度 ^ last_hash[14:16]) | 随机/数据混合 | HMAC(hash_key, 帧)[:2]
+    第一帧服务端回包会带 2B tcp_mss 前缀，客户端解出来要丢掉。
+    """
+
+    overhead = 4
+    tcp_mss = 1460
+    unit_len = 2800
+
+    def __init__(self, key: bytes, variant: str, param: str = ""):
+        self.key = key
+        self.variant = variant
+        self.salt = variant.encode()
+        self.users = {}
+        if param and ":" in param:
+            uid_text, password = param.split(":", 1)
+            try:
+                self.users[struct.pack("<I", int(uid_text))] = password.encode()
+            except ValueError:
+                pass
+        self.recv_buf = b""
+        self.recv_iv = b""
+        self.has_recv_header = False
+        self.user_key = key
+        self.client_over_head = self.overhead
+        self.last_client_hash = b"\x00" * 16
+        self.last_server_hash = b"\x00" * 16
+        self.recv_id = 1
+        self.pack_id = 1
+        self.random_client = XorShift128Plus()
+        self.random_server = XorShift128Plus()
+        self.decryptor = None
+        self.encryptor = None
+        self.data_size_list = []
+        self.data_size_list2 = []
+        self.data_size_list0 = []
+        if variant == "auth_chain_b":
+            self._init_data_size_b()
+        elif variant in ("auth_chain_c", "auth_chain_d"):
+            self._init_data_size_c(extend=(variant == "auth_chain_d"))
+
+    def set_recv_iv(self, iv: bytes) -> None:
+        self.recv_iv = iv
+
+    # ── 填充长度表（必须和客户端用同一串 xorshift 输出）────────────────
+
+    def _init_data_size_b(self) -> None:
+        random = XorShift128Plus()
+        random.init_from_bin(self.key)
+        length = random.next() % 8 + 4
+        for _ in range(length):
+            self.data_size_list.append(random.next() % 2340 % 2040 % 1440)
+        self.data_size_list.sort()
+        length = random.next() % 16 + 8
+        for _ in range(length):
+            self.data_size_list2.append(random.next() % 2340 % 2040 % 1440)
+        self.data_size_list2.sort()
+
+    def _init_data_size_c(self, extend: bool) -> None:
+        random = XorShift128Plus()
+        random.init_from_bin(self.key)
+        length = random.next() % 24 + 12
+        for _ in range(length):
+            self.data_size_list0.append(random.next() % 2340 % 2040 % 1440)
+        self.data_size_list0.sort()
+        if not extend:
+            return
+        original = len(self.data_size_list0)
+        while self.data_size_list0 and self.data_size_list0[-1] < 1300 \
+                and len(self.data_size_list0) < 64:
+            self.data_size_list0.append(
+                random.next() % 2340 % 2040 % 1440)
+        if len(self.data_size_list0) != original:
+            self.data_size_list0.sort()
+
+    # ── 随机填充 ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def _find_pos(values, key: int) -> int:
+        import bisect
+        return bisect.bisect_left(values, key)
+
+    @staticmethod
+    def _rand_start_pos(rand_len: int, random) -> int:
+        if rand_len > 0:
+            return random.next() % 8589934609 % rand_len
+        return 0
+
+    def _rand_len(self, datalength: int, last_hash: bytes, random) -> int:
+        if self.variant == "auth_chain_a":
+            if datalength > 1440:
+                return 0
+            random.init_from_bin_len(last_hash, datalength)
+            if datalength > 1300:
+                return random.next() % 31
+            if datalength > 900:
+                return random.next() % 127
+            if datalength > 400:
+                return random.next() % 521
+            return random.next() % 1021
+
+        if self.variant == "auth_chain_b":
+            if datalength >= 1440:
+                return 0
+            random.init_from_bin_len(last_hash, datalength)
+            pos = self._find_pos(self.data_size_list,
+                                 datalength + self.overhead)
+            final = pos + random.next() % len(self.data_size_list)
+            if final < len(self.data_size_list):
+                return self.data_size_list[final] - datalength - self.overhead
+            pos = self._find_pos(self.data_size_list2,
+                                 datalength + self.overhead)
+            final = pos + random.next() % len(self.data_size_list2)
+            if final < len(self.data_size_list2):
+                return self.data_size_list2[final] - datalength - self.overhead
+            if final < pos + len(self.data_size_list2) - 1:
+                return 0
+            if datalength > 1300:
+                return random.next() % 31
+            if datalength > 900:
+                return random.next() % 127
+            if datalength > 400:
+                return random.next() % 521
+            return random.next() % 1021
+
+        wanted = datalength + self.overhead
+        if self.variant == "auth_chain_c":
+            # c 先 init 再判断是否超出表范围（与服务端消耗的随机数一致）。
+            random.init_from_bin_len(last_hash, datalength)
+            if not self.data_size_list0 or \
+                    wanted >= self.data_size_list0[-1]:
+                if datalength > 1440:
+                    return 0
+                if datalength > 1300:
+                    return random.next() % 31
+                if datalength > 900:
+                    return random.next() % 127
+                if datalength > 400:
+                    return random.next() % 521
+                return random.next() % 1021
+        else:
+            # d 超出表范围直接 0 填充，且这一步在 init 之前。
+            if not self.data_size_list0 or \
+                    wanted >= self.data_size_list0[-1]:
+                return 0
+            random.init_from_bin_len(last_hash, datalength)
+        pos = self._find_pos(self.data_size_list0, wanted)
+        final = pos + random.next() % (len(self.data_size_list0) - pos)
+        return self.data_size_list0[final] - wanted
+
+    def _mix_random_data(self, data: bytes, last_hash: bytes, random) -> bytes:
+        rand_len = self._rand_len(len(data), last_hash, random)
+        padding = os.urandom(rand_len)
+        if not data:
+            return padding
+        if rand_len > 0:
+            start = self._rand_start_pos(rand_len, random)
+            return padding[:start] + data + padding[start:]
+        return data
+
+    # ── 客户端 → 服务端 ────────────────────────────────────────────────
+
+    def client_to_server(self, data: bytes) -> bytes:
+        self.recv_buf += data
+        out = b""
+        if not self.has_recv_header:
+            if len(self.recv_buf) >= 12:
+                check = hmac.new(self.recv_iv + self.key,
+                                 self.recv_buf[:4], hashlib.md5).digest()
+                if check[:8] != self.recv_buf[4:12]:
+                    raise ValueError("auth_chain 认证头 HMAC 不匹配")
+            else:
+                return b""
+            if len(self.recv_buf) < 36:
+                return b""
+            self.last_client_hash = check
+            uid_int = struct.unpack("<I", self.recv_buf[12:16])[0] \
+                ^ struct.unpack("<I", check[8:12])[0]
+            uid = struct.pack("<I", uid_int)
+            if uid in self.users:
+                self.user_key = self.users[uid]
+            elif not self.users:
+                self.user_key = self.key
+            else:
+                raise ValueError("auth_chain 未知 uid")
+            server_hash = hmac.new(self.user_key, self.recv_buf[12:32],
+                                   hashlib.md5).digest()
+            if server_hash[:4] != self.recv_buf[32:36]:
+                raise ValueError("auth_chain 认证数据 HMAC 不匹配")
+            self.last_server_hash = server_hash
+            head_key = evp_bytes_to_key(
+                base64.b64encode(self.user_key) + self.salt, 16)
+            head = aes128_cbc_block(head_key, self.recv_buf[16:32],
+                                    encrypt=False)
+            self.client_over_head = struct.unpack("<H", head[12:14])[0]
+            rc4_key = evp_bytes_to_key(
+                base64.b64encode(self.user_key)
+                + base64.b64encode(self.last_client_hash), 16)
+            self.decryptor = RC4(rc4_key)
+            self.encryptor = RC4(rc4_key)
+            self.recv_buf = self.recv_buf[36:]
+            self.has_recv_header = True
+
+        buf = self.recv_buf
+        while len(buf) > 4:
+            data_len = struct.unpack("<H", buf[:2])[0] \
+                ^ struct.unpack("<H", self.last_client_hash[14:16])[0]
+            rand_len = self._rand_len(data_len, self.last_client_hash,
+                                      self.random_client)
+            length = data_len + rand_len
+            if length >= 4096:
+                raise ValueError("auth_chain 数据帧长度非法（%d）" % length)
+            if 4 + length > len(buf):
+                break
+            mac_key = self.user_key + struct.pack("<I", self.recv_id)
+            client_hash = hmac.new(mac_key, buf[:length + 2],
+                                   hashlib.md5).digest()
+            if client_hash[:2] != buf[length + 2:length + 4]:
+                raise ValueError("auth_chain 数据帧校验失败")
+            pos = 2
+            if data_len > 0 and rand_len > 0:
+                pos += self._rand_start_pos(rand_len, self.random_client)
+            out += self.decryptor.process(buf[pos:pos + data_len])
+            self.last_client_hash = client_hash
+            self.recv_id = (self.recv_id + 1) & 0xFFFFFFFF
+            buf = buf[length + 4:]
+        self.recv_buf = buf
+        return out
+
+    # ── 服务端 → 客户端 ────────────────────────────────────────────────
+
+    def server_to_client(self, data: bytes) -> bytes:
+        if self.pack_id == 1:
+            buf = struct.pack("<H", self.tcp_mss) + data
+            self.unit_len = self.tcp_mss - self.client_over_head
+        else:
+            buf = data
+        out = b""
+        while len(buf) > self.unit_len:
+            out += self._pack_server_data(buf[:self.unit_len])
+            buf = buf[self.unit_len:]
+        out += self._pack_server_data(buf)
+        return out
+
+    def _pack_server_data(self, data: bytes) -> bytes:
+        encrypted = self.encryptor.process(data)
+        mixed = self._mix_random_data(encrypted, self.last_server_hash,
+                                      self.random_server)
+        length = len(encrypted) ^ struct.unpack(
+            "<H", self.last_server_hash[14:16])[0]
+        frame = struct.pack("<H", length) + mixed
+        mac_key = self.user_key + struct.pack("<I", self.pack_id)
+        self.last_server_hash = hmac.new(mac_key, frame,
+                                         hashlib.md5).digest()
+        self.pack_id = (self.pack_id + 1) & 0xFFFFFFFF
+        return frame + self.last_server_hash[:2]
+
+
 def pick_protocol(name: str, key: bytes, param: str = ""):
     if name in ("origin", ""):
         return OriginProtocol(key)
@@ -390,6 +663,9 @@ def pick_protocol(name: str, key: bytes, param: str = ""):
         return AuthAES128Protocol(key, "md5", param)
     if name == "auth_aes128_sha1":
         return AuthAES128Protocol(key, "sha1", param)
+    if name in ("auth_chain_a", "auth_chain_b",
+                "auth_chain_c", "auth_chain_d"):
+        return AuthChainProtocol(key, name, param)
     raise ValueError("不支持的 protocol: %s" % name)
 
 
@@ -673,6 +949,15 @@ class XorShift128Plus:
         self.v0 = struct.unpack("<Q", data[:8])[0]
         self.v1 = struct.unpack("<Q", data[8:16])[0]
 
+    def init_from_bin_len(self, data: bytes, length: int) -> None:
+        """把 length 写进前 2 字节再初始化，随后空转 4 次（TCP 填充用）。"""
+        data = struct.pack("<H", length & 0xFFFF) + data[2:]
+        data += b"\0" * 16
+        self.v0 = struct.unpack("<Q", data[:8])[0]
+        self.v1 = struct.unpack("<Q", data[8:16])[0]
+        for _ in range(4):
+            self.next()
+
 
 def udp_encrypt(key: bytes, plaintext: bytes) -> bytes:
     """一个数据报 = 随机 IV + AES-CFB 加密。"""
@@ -813,7 +1098,8 @@ def pick_udp_protocol(name: str, key: bytes, param: str = ""):
         return AuthAES128UDP(key, "md5", param)
     if name == "auth_aes128_sha1":
         return AuthAES128UDP(key, "sha1", param)
-    if name in ("auth_chain_a", "auth_chain_b"):
+    if name in ("auth_chain_a", "auth_chain_b",
+                "auth_chain_c", "auth_chain_d"):
         return AuthChainUDP(key, param)
     raise ValueError("UDP 不支持的 protocol: %s" % name)
 

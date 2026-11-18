@@ -17,10 +17,11 @@ import Network
 ///
 /// 已实现：
 ///   - cipher：aes-128/192/256-cfb（CFB128，与 OpenSSL EVP 一致）
-///   - protocol：origin、auth_sha1_v4、auth_aes128_md5/sha1
+///   - protocol：origin、auth_sha1_v4、auth_aes128_md5/sha1、
+///     auth_chain_a/b/c/d
 ///   - obfs：plain、tls1.2_ticket_auth、http_simple、http_post、random_head
 ///     （后四者含 _compatible 别名）
-/// 其它组合由 `supports()` 拒绝，节点注册失败——不静默降级。
+/// auth_chain_e/f 及其它组合由 `supports()` 拒绝，节点注册失败——不静默降级。
 ///
 /// ── 线上格式（origin + plain）────────────────────────────────────────────
 ///
@@ -81,6 +82,13 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// 随机填充长度依赖 protocol overhead 的 auth_chain 变体（b/c/d）。
+    /// a 的规则只看数据长度；e/f 尚未实现，不会走到这里。
+    private static func isOverheadSensitiveChain(_ proto: String) -> Bool {
+        proto == "auth_chain_b" || proto == "auth_chain_c"
+            || proto == "auth_chain_d"
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
         guard !(config["server"] ?? "").isEmpty,
@@ -93,10 +101,14 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
         let obfs = (config["obfs"] ?? "plain").lowercased()
         guard SSRProtocolKind.named(proto) != nil,
               SSRObfsKind.named(obfs) != nil else { return false }
-        // 上游 SSR 3.4.0 的 auth_chain_b + tls1.2_ticket_fastauth 实测
-        // 服务端随机填充长度与客户端不一致（首帧 checksum 失败）。在协议
-        // 对齐前明确拒绝，不能注册成功后在连接时报错。
-        if proto == "auth_chain_b", obfs.hasPrefix("tls1.2_ticket_fastauth") {
+        // auth_chain_b/c/d 的随机填充长度依赖「协议 overhead」；上游服务端
+        // 会把这个值再加上 obfs 的 overhead（tls1.2_ticket_* 是 5）。
+        // b + tls1.2_ticket_fastauth 在 3.4.0 上实测填充长度对不上（首帧
+        // checksum 失败）；c/d 用的是同一套 overhead 机制，在和服务端对齐前
+        // 一并明确拒绝，不能注册成功后在连接时报错。auth_chain_a 的填充规则
+        // 不读 overhead，不受影响。
+        if isOverheadSensitiveChain(proto)
+            && obfs.hasPrefix("tls1.2_ticket_fastauth") {
             return false
         }
         return true
@@ -127,9 +139,10 @@ final class SSRDialer: ProxyDialer, @unchecked Sendable {
                 "ssr 暂不支持 obfs=\(obfsName)")))
             return
         }
-        if protocolKind == .authChainB, obfsName.hasPrefix("tls1.2_ticket_fastauth") {
+        if Self.isOverheadSensitiveChain(protocolName),
+           obfsName.hasPrefix("tls1.2_ticket_fastauth") {
             completion(.failure(DialerError.badConfig(
-                "ssr auth_chain_b + tls1.2_ticket_fastauth 尚未对齐，暂不支持")))
+                "ssr auth_chain_b/c/d + tls1.2_ticket_fastauth 尚未对齐，暂不支持")))
             return
         }
         guard let address = SOCKS5Address.encode(host: host, port: targetPort) else {
@@ -236,13 +249,12 @@ enum SSRKey {
 
 // MARK: - protocol 层（明文 ↔ 协议帧）
 
-enum SSRProtocolKind {
+enum SSRProtocolKind: Equatable {
     case origin
     case authSHA1V4
     case authAES128MD5
     case authAES128SHA1
-    case authChainA
-    case authChainB
+    case authChain(SSRAuthChainVariant)
 
     static func named(_ name: String) -> SSRProtocolKind? {
         switch name {
@@ -250,8 +262,12 @@ enum SSRProtocolKind {
         case "auth_sha1_v4": return .authSHA1V4
         case "auth_aes128_md5": return .authAES128MD5
         case "auth_aes128_sha1": return .authAES128SHA1
-        case "auth_chain_a": return .authChainA
-        case "auth_chain_b": return .authChainB
+        // auth_chain_a..d 的帧格式相同，只有随机填充规则 / 填充长度表不同。
+        // auth_chain_e/f 尚未实现，named() 返回 nil，由 supports() 明确拒绝。
+        case "auth_chain_a": return .authChain(.a)
+        case "auth_chain_b": return .authChain(.b)
+        case "auth_chain_c": return .authChain(.c)
+        case "auth_chain_d": return .authChain(.d)
         default: return nil
         }
     }
@@ -269,12 +285,9 @@ enum SSRProtocolKind {
         case .authAES128SHA1:
             return SSRAuthAES128(key: key, iv: iv, auth: auth, param: param,
                                  hash: .sha1)
-        case .authChainA:
+        case .authChain(let variant):
             return SSRAuthChain(key: key, iv: iv, auth: auth, param: param,
-                                salt: "auth_chain_a", isChainB: false)
-        case .authChainB:
-            return SSRAuthChain(key: key, iv: iv, auth: auth, param: param,
-                                salt: "auth_chain_b", isChainB: true)
+                                variant: variant)
         }
     }
 }
@@ -796,9 +809,24 @@ enum SSRWire {
     }
 }
 
-// MARK: - auth_chain_a / auth_chain_b
+// MARK: - auth_chain 系列
 
-/// auth_chain_a / auth_chain_b 共用的 RC4 流（SSR 只用 16 字节 key）。
+/// auth_chain 的协议变体。a..d 的帧格式完全相同，区别只在 TCP 数据帧的
+/// 随机填充长度规则：
+///   - a：只按数据长度分档（不读 protocol overhead）；
+///   - b：data_sizeList / dataSizeList2 两张长度表；
+///   - c：dataSizeList0 一张表，超出表范围时退回 a 式分档；
+///   - d：dataSizeList0 一张表（初始化时不足 1300 会继续补长，最多 64 项），
+///        数据长度超出表范围时不填充。
+/// e/f 未实现：`SSRProtocolKind.named` 返回 nil，`supports()` 明确拒绝。
+enum SSRAuthChainVariant: String {
+    case a = "auth_chain_a"
+    case b = "auth_chain_b"
+    case c = "auth_chain_c"
+    case d = "auth_chain_d"
+}
+
+/// auth_chain 系列共用的 RC4 流（SSR 只用 16 字节 key）。
 final class SSRRC4 {
     private var s: [UInt8] = Array(0...255)
     private var i: UInt8 = 0
@@ -871,12 +899,14 @@ struct SSRXorShift128Plus {
     }
 }
 
-/// auth_chain_a / auth_chain_b。
+/// auth_chain_a / b / c / d。
 ///
 /// 首帧：4B 随机 + HMAC-MD5(iv+key, 4B)[0..8] + uid异或 + AES(16B 头)
 /// + HMAC-MD5(userKey, 前面[12...])[0..4] + 第一段数据帧。
 /// 数据帧：LE16(长度 ^ lastClientHash[14:16]) + 随机/数据混合 + HMAC-MD5(userKey+packID,...)[0..2]。
-/// B 与 A 的差异只在随机填充长度和 dataSizeList。
+///
+/// 所有变体共用这套帧格式（也共用 UDP 数据报格式），差异只在随机填充长度：
+/// a/b/c/d 的规则见 `randDataLength`，其中 b/c/d 读 protocol overhead（=4）。
 final class SSRAuthChain: SSRProtocolClient {
     static let unitLength = 2800
     static let overhead = 4
@@ -884,8 +914,7 @@ final class SSRAuthChain: SSRProtocolClient {
     private let key: Data
     private let iv: Data
     private let auth: SSRAuthIdentity
-    private let salt: String
-    private let isChainB: Bool
+    private let variant: SSRAuthChainVariant
     private let userKey: Data
     private let userID: UInt32
 
@@ -900,16 +929,18 @@ final class SSRAuthChain: SSRProtocolClient {
     private var hasSentHeader = false
     private var rawTrans = false
     private var buffer = Data()
+    /// b 的两张长度表。
     private var dataSizeList: [Int] = []
     private var dataSizeList2: [Int] = []
+    /// c/d 的长度表。
+    private var dataSizeList0: [Int] = []
 
     init(key: Data, iv: Data, auth: SSRAuthIdentity,
-         param: String, salt: String, isChainB: Bool) {
+         param: String, variant: SSRAuthChainVariant) {
         self.key = key
         self.iv = iv
         self.auth = auth
-        self.salt = salt
-        self.isChainB = isChainB
+        self.variant = variant
         var userKey = key
         var userID = UInt32.random(in: 0...UInt32.max)
         let parts = param.split(separator: ":", maxSplits: 1)
@@ -919,12 +950,17 @@ final class SSRAuthChain: SSRProtocolClient {
         }
         self.userKey = userKey
         self.userID = userID
-        if isChainB {
-            initDataSize()
+        switch variant {
+        case .a:
+            break
+        case .b:
+            initDataSizeB()
+        case .c, .d:
+            initDataSizeC(extendTo1300: variant == .d)
         }
     }
 
-    private func initDataSize() {
+    private func initDataSizeB() {
         // 上游 Python/SSR 服务端用**局部的** xorshift 生成 dataSizeList，
         // 不消耗 randomServer；decode 阶段的 randomServer 从零状态开始。
         // 这里必须一致，否则 B 的随机填充长度会和服务端错位。
@@ -942,6 +978,29 @@ final class SSRAuthChain: SSRProtocolClient {
             dataSizeList2.append(Int(random.next() % 2340 % 2040 % 1440))
         }
         dataSizeList2.sort()
+    }
+
+    /// c/d 共用同一张 dataSizeList0 的初始化；d 额外把小于 1300 的表补长。
+    private func initDataSizeC(extendTo1300: Bool) {
+        var random = SSRXorShift128Plus()
+        random.initFromBin(key)
+        let count = Int(random.next() % 24) + 12
+        dataSizeList0.removeAll()
+        for _ in 0..<count {
+            dataSizeList0.append(Int(random.next() % 2340 % 2040 % 1440))
+        }
+        dataSizeList0.sort()
+        guard extendTo1300 else { return }
+        // 上游在补长过程中读的是「当前最后一项」而不是排序后的最大值，补完才
+        // 重新排序；必须照这个顺序复现，否则表内容会不同。
+        let originalCount = dataSizeList0.count
+        while let last = dataSizeList0.last, last < 1300,
+              dataSizeList0.count < 64 {
+            dataSizeList0.append(Int(random.next() % 2340 % 2040 % 1440))
+        }
+        if dataSizeList0.count != originalCount {
+            dataSizeList0.sort()
+        }
     }
 
     func preEncrypt(_ data: Data) -> Data {
@@ -1029,7 +1088,7 @@ final class SSRAuthChain: SSRProtocolClient {
         encrypted.append(SSRWire.le32(auth.connectionID))
         encrypted.append(SSRWire.le16(UInt16(Self.overhead)))
         encrypted.append(SSRWire.le16(0))
-        let cipherKey = Self.kdf(userKey: userKey, salt: salt)
+        let cipherKey = Self.kdf(userKey: userKey, salt: variant.rawValue)
         if let block = SSRAES128CBC.process(encrypted, key: cipherKey, encrypt: true) {
             head.append(block)
         }
@@ -1081,9 +1140,21 @@ final class SSRAuthChain: SSRProtocolClient {
 
     private func randDataLength(_ length: Int, _ hash: Data,
                                 _ random: inout SSRXorShift128Plus) -> Int {
-        if isChainB {
+        switch variant {
+        case .a:
+            return chainARandLength(length, hash, &random)
+        case .b:
             return chainBRandLength(length, hash, &random)
+        case .c:
+            return chainCRandLength(length, hash, &random)
+        case .d:
+            return chainDRandLength(length, hash, &random)
         }
+    }
+
+    /// a 式分档（不读 overhead）。
+    private func chainARandLength(_ length: Int, _ hash: Data,
+                                  _ random: inout SSRXorShift128Plus) -> Int {
         if length > 1440 { return 0 }
         random.initFromBinAndLength(hash, length)
         if length > 1300 { return Int(random.next() % 31) }
@@ -1096,18 +1167,15 @@ final class SSRAuthChain: SSRProtocolClient {
                                   _ random: inout SSRXorShift128Plus) -> Int {
         if length >= 1440 { return 0 }
         random.initFromBinAndLength(hash, length)
-        func search(_ list: [Int]) -> Int {
-            list.firstIndex { $0 >= length + Self.overhead } ?? list.count
-        }
         if !dataSizeList.isEmpty {
-            let pos = search(dataSizeList)
+            let pos = searchLengthList(dataSizeList, length + Self.overhead)
             let finalPos = pos + Int(random.next() % UInt64(dataSizeList.count))
             if finalPos < dataSizeList.count {
                 return dataSizeList[finalPos] - length - Self.overhead
             }
         }
         if !dataSizeList2.isEmpty {
-            let pos = search(dataSizeList2)
+            let pos = searchLengthList(dataSizeList2, length + Self.overhead)
             let finalPos = pos + Int(random.next() % UInt64(dataSizeList2.count))
             if finalPos < dataSizeList2.count {
                 return dataSizeList2[finalPos] - length - Self.overhead
@@ -1118,6 +1186,40 @@ final class SSRAuthChain: SSRProtocolClient {
         if length > 900 { return Int(random.next() % 127) }
         if length > 400 { return Int(random.next() % 521) }
         return Int(random.next() % 1021)
+    }
+
+    /// c：先 init（必须与服务端消耗同一串随机数），表内随机取一项；
+    /// 超出表范围时退回 a 式分档（注意此分支在 init 之后）。
+    private func chainCRandLength(_ length: Int, _ hash: Data,
+                                  _ random: inout SSRXorShift128Plus) -> Int {
+        let wanted = length + Self.overhead
+        random.initFromBinAndLength(hash, length)
+        guard let last = dataSizeList0.last, wanted < last else {
+            if length > 1440 { return 0 }
+            if length > 1300 { return Int(random.next() % 31) }
+            if length > 900 { return Int(random.next() % 127) }
+            if length > 400 { return Int(random.next() % 521) }
+            return Int(random.next() % 1021)
+        }
+        let pos = searchLengthList(dataSizeList0, wanted)
+        let finalPos = pos + Int(random.next() % UInt64(dataSizeList0.count - pos))
+        return dataSizeList0[finalPos] - wanted
+    }
+
+    /// d：超出表范围直接 0 填充（这一判断发生在 init 之前，不消耗随机数）。
+    private func chainDRandLength(_ length: Int, _ hash: Data,
+                                  _ random: inout SSRXorShift128Plus) -> Int {
+        let wanted = length + Self.overhead
+        guard let last = dataSizeList0.last, wanted < last else { return 0 }
+        random.initFromBinAndLength(hash, length)
+        let pos = searchLengthList(dataSizeList0, wanted)
+        let finalPos = pos + Int(random.next() % UInt64(dataSizeList0.count - pos))
+        return dataSizeList0[finalPos] - wanted
+    }
+
+    /// 有序表的 lower_bound（第一个 >= key 的下标）。
+    private func searchLengthList(_ list: [Int], _ key: Int) -> Int {
+        list.firstIndex { $0 >= key } ?? list.count
     }
 
     private func getRandStartPos(_ length: Int,
@@ -1894,10 +1996,11 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
 ///   - auth_aes128_*：明文 + userID(4) + HMAC(hash, userKey, 明文+userID)[:4]；
 ///     回包只有 HMAC(key, 整个包)[:4]（没有 userID），且 HMAC 用的是流加密
 ///     key 而不是 userKey——这是上游客户端的既定行为，不是笔误；
-///   - auth_chain_a/b：RC4 加密后 append 随机填充 + 3B authData +
+///   - auth_chain_a/b/c/d：RC4 加密后 append 随机填充 + 3B authData +
 ///     LE32(userID ^ HMAC(key, authData)[:4]) + HMAC(userKey, 整包)[:1]；
 ///     回包换成 7B authData、没有 userID，其余对称。
-///     auth_chain_b 的 UDP 与 a 完全相同（填充长度列表只用于 TCP 帧）。
+///     auth_chain 的 UDP 编解码只有一套（上游 c/d 继承 a 的 UDP 实现，
+///     填充长度表只用于 TCP 帧）。
 struct SSRUDPCodec {
     private enum Layer {
         case passthrough
@@ -1930,7 +2033,9 @@ struct SSRUDPCodec {
             layer = .authAES128(hash)
             userKey = resolvedKey
             userID = resolvedID
-        case .authChainA, .authChainB:
+        case .authChain:
+            // UDP 数据报格式只有一套：a/b/c/d 完全通用（上游的 UDP 编解码
+            // 都继承 auth_chain_a，c/d 只改了 TCP 的填充长度规则）。
             var resolvedKey = key
             var resolvedID = UInt32.random(in: 0...UInt32.max)
             let parts = param.split(separator: ":", maxSplits: 1)

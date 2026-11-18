@@ -8,7 +8,13 @@
 //                <targetHost> <targetPort> <payloadBytes> \
 //                [protocolParam] [expectedReplyAddress]
 //
+//   ssr-selftest supports <server> <port> <password> <cipher> <protocol> <obfs>
+//       （只打印 SUPPORTS true/false，不建立连接；用于 supports() 语义回归）
+//
 // TCP 模式：经 SSR 服务端连到本地 TCP echo，发 totalBytes 并逐字节比对回显。
+//   SSR_TCP_TIMEOUT=秒（默认 60）控制整条回显的等待上限；
+//   SSR_TCP_EXPECT_NO_ECHO=1 时反过来判定：回显失败/超时才算 PASS
+//   （负向用例：错 password / protocol 不匹配），收到完整回显则 FAIL。
 // UDP 模式：经 SSR 服务端向 <targetHost>:<targetPort>（UDP echo）发一个
 // payloadBytes 的数据报，逐字节比对回包，并校验回包目标地址等于
 // expectedReplyAddress（域名的回包地址是服务端解析出的 IP，所以由脚本传）。
@@ -44,6 +50,28 @@ extension ProxyDialer {
 }
 
 let args = CommandLine.arguments
+
+// supports 模式：只做静态判定，不拨号（避免为了一次 supports 检查真的去连
+// 一个不存在的端口）。
+if args.count > 1 && args[1] == "supports" {
+    guard args.count >= 8 else {
+        FileHandle.standardError.write(Data(
+            ("usage: ssr-selftest supports <server> <port> <password> "
+             + "<cipher> <protocol> <obfs>\n").utf8))
+        exit(1)
+    }
+    let config: [String: String] = [
+        "server": args[2],
+        "port": args[3],
+        "password": args[4],
+        "cipher": args[5],
+        "protocol": args[6],
+        "obfs": args[7],
+    ]
+    print("SUPPORTS \(SSRDialer.supports(config: config))")
+    exit(0)
+}
+
 let udpMode = args.count > 1 && args[1] == "udp"
 let base = udpMode ? 2 : 1
 guard args.count >= base + 9 else {
@@ -117,9 +145,10 @@ func runUDPProbe() -> Never {
     }
 
     let box = UDPReplyBox()
+    let transportBox = UDPTransportBox(transport)
     let semaphore = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
-        box.value = transport.receive()
+        box.value = transportBox.transport.receive()
         semaphore.signal()
     }
     // 负向用例只需要确认「在合理等待时间内没有回包」；正向用例给足
@@ -165,6 +194,12 @@ func runUDPProbe() -> Never {
     exit(0)
 }
 
+/// UDPFlowTransport 是 class 协议，不满足 Sendable；放进盒子里给后台线程用。
+final class UDPTransportBox: @unchecked Sendable {
+    let transport: UDPFlowTransport
+    init(_ transport: UDPFlowTransport) { self.transport = transport }
+}
+
 final class UDPReplyBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: (payload: Data, address: String)?
@@ -179,6 +214,7 @@ final class UDPReplyBox: @unchecked Sendable {
 final class SSRTest: @unchecked Sendable {
     private let stream: ProxyStream
     private let total: Int
+    private let timeout: TimeInterval
     private let done = DispatchSemaphore(value: 0)
     private let lock = NSLock()
     private var received = Data()
@@ -186,9 +222,10 @@ final class SSRTest: @unchecked Sendable {
     private var verified = false
     private var failure: String?
 
-    init(stream: ProxyStream, total: Int) {
+    init(stream: ProxyStream, total: Int, timeout: TimeInterval) {
         self.stream = stream
         self.total = total
+        self.timeout = timeout
     }
 
     func start() {
@@ -196,10 +233,17 @@ final class SSRTest: @unchecked Sendable {
         sendNext()
     }
 
+    /// 等回显结束/失败；超时返回 nil（由调用方判断是不是负向用例）。
     func wait() -> String? {
-        _ = done.wait(timeout: .now() + 60)
+        _ = done.wait(timeout: .now() + timeout)
         lock.lock(); defer { lock.unlock() }
         return failure
+    }
+
+    /// 是否收到并校验过完整回显。
+    var echoVerified: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return verified
     }
 
     private func fail(_ message: String) {
@@ -279,6 +323,9 @@ final class RunnerSlot: @unchecked Sendable {
     var get: SSRTest? { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+let environment = ProcessInfo.processInfo.environment
+let expectNoEcho = environment["SSR_TCP_EXPECT_NO_ECHO"] == "1"
+let tcpTimeout = Double(environment["SSR_TCP_TIMEOUT"] ?? "") ?? 60
 let slot = RunnerSlot()
 dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
     switch result {
@@ -286,7 +333,7 @@ dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
         print("FAIL connect: \(error.localizedDescription)")
         exit(2)
     case .success(let stream):
-        let runner = SSRTest(stream: stream, total: total)
+        let runner = SSRTest(stream: stream, total: total, timeout: tcpTimeout)
         slot.set(runner)
         runner.start()
     }
@@ -294,7 +341,19 @@ dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
 // 回调里已经保存了 runner；主线程等它结束。
 while slot.get == nil { usleep(1000) }
 if let failure = slot.get!.wait() {
+    if expectNoEcho {
+        print("PASS SSR TCP 无回显（负向）：\(failure)")
+        exit(0)
+    }
     print("FAIL \(failure)")
+    exit(2)
+}
+if expectNoEcho {
+    print("FAIL 期望无回显，但收到了完整回显")
+    exit(2)
+}
+if !slot.get!.echoVerified {
+    print("FAIL 超时未收到完整回显")
     exit(2)
 }
 exit(0)

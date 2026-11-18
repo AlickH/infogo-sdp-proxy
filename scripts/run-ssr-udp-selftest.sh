@@ -4,7 +4,7 @@
 # 覆盖：
 #   - cipher × protocol 全矩阵：aes-128/192/256-cfb ×
 #     origin / auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1 /
-#     auth_chain_a / auth_chain_b；
+#     auth_chain_a / auth_chain_b / auth_chain_c / auth_chain_d；
 #   - IPv4 与域名目标；32 / 1200 / 8192B 回包逐字节一致，且回包地址正确
 #     （域名目标由服务端解析，回包地址是解析后的 IP）；
 #   - protocol-param 多用户形态：auth_aes128_*（userKey = hash(password)）、
@@ -151,14 +151,16 @@ run_case() { # cipher protocol target param
 echo "==> cipher × protocol 矩阵（IPv4 目标，32/1200/8192B）"
 for cipher in aes-128-cfb aes-192-cfb aes-256-cfb; do
     for protocol in origin auth_sha1_v4 auth_aes128_md5 \
-                    auth_aes128_sha1 auth_chain_a auth_chain_b; do
+                    auth_aes128_sha1 auth_chain_a auth_chain_b \
+                    auth_chain_c auth_chain_d; do
         run_case "$cipher" "$protocol" 127.0.0.1
     done
 done
 
 echo "==> 域名目标（服务端解析，回包地址是解析后的 127.0.0.1）"
 for protocol in origin auth_sha1_v4 auth_aes128_md5 \
-                auth_aes128_sha1 auth_chain_a auth_chain_b; do
+                auth_aes128_sha1 auth_chain_a auth_chain_b \
+                auth_chain_c auth_chain_d; do
     run_case aes-256-cfb "$protocol" localhost
 done
 
@@ -167,6 +169,8 @@ run_case aes-256-cfb auth_aes128_md5 127.0.0.1 "1000:userpass"
 run_case aes-256-cfb auth_aes128_sha1 127.0.0.1 "2000:userpass"
 run_case aes-256-cfb auth_chain_a 127.0.0.1 "3000:chainpass"
 run_case aes-256-cfb auth_chain_b 127.0.0.1 "4000:chainpass"
+run_case aes-256-cfb auth_chain_c 127.0.0.1 "5000:chainpass"
+run_case aes-256-cfb auth_chain_d 127.0.0.1 "6000:chainpass"
 
 # ── 负向 ────────────────────────────────────────────────────────────────
 run_negative() { # 标签 客户端password 客户端protocol 服务端protocol 期望日志
@@ -186,44 +190,47 @@ run_negative() { # 标签 客户端password 客户端protocol 服务端protocol 
     stop_server
 }
 
-run_negative wrong-password wrongpass origin origin "UDP_ERROR"
+# origin 没有认证层，错密码解出的随机字节可能碰巧被解析成目标地址；用带
+# 认证的 auth_sha1_v4 才能让服务端确定性地识别 auth 失败。
+run_negative wrong-password wrongpass auth_sha1_v4 auth_sha1_v4 "UDP_ERROR"
 run_negative protocol-mismatch-aes testpass origin auth_aes128_sha1 "UDP_ERROR"
-run_negative protocol-mismatch-chain testpass auth_chain_a auth_sha1_v4 "UDP_ERROR"
+# 注意：auth_chain_a/b/c/d 的 UDP 数据报格式完全相同（上游 c/d 继承 a 的
+# UDP 实现，差异只在 TCP 填充长度），所以链式变体之间互连是合法的，不能当
+# 负向用例；这里用 auth_aes128_* 服务端制造确定性的协议封装不匹配。
+run_negative protocol-mismatch-chain testpass auth_chain_a auth_aes128_md5 "UDP_ERROR"
+run_negative protocol-mismatch-chain-c testpass auth_chain_c auth_aes128_sha1 "UDP_ERROR"
+run_negative protocol-mismatch-chain-d testpass auth_chain_d auth_aes128_md5 "UDP_ERROR"
 
 # ── 明确拒绝 ────────────────────────────────────────────────────────────
 echo "==> 不支持的组合必须明确拒绝"
 reject_client() { # cipher protocol 说明
     local cipher="$1" protocol="$2" label="$3"
-    local output status=0
-    output=$("$BUILD/ssr-selftest" udp 127.0.0.1 1 testpass "$cipher" \
-        "$protocol" plain 127.0.0.1 "$ECHO_PORT" 32 "" 2>&1) || status=$?
-    if [ "$status" -eq 0 ]; then
-        echo "FAIL ${label}：本应拒绝，实际退出 0"
-        exit 1
+    local output
+    output=$("$BUILD/ssr-selftest" supports 127.0.0.1 1 testpass "$cipher" \
+        "$protocol" plain)
+    if [ "$output" = "SUPPORTS false" ]; then
+        echo "PASS 拒绝 ${label}（supports() == false）"
+    else
+        echo "FAIL ${label}：supports() 应返回 false，实际：$output"; exit 1
     fi
-    case "$output" in
-        *"FAIL SSRDialer.supports == false"*)
-            echo "PASS 拒绝 ${label}（${output}）" ;;
-        *)
-            echo "FAIL ${label}：拒绝原因不符合预期"; echo "$output"; exit 1 ;;
-    esac
 }
 
 reject_client chacha20-ietf-poly1305 origin "cipher=chacha20-ietf-poly1305"
-reject_client aes-256-cfb auth_chain_c "protocol=auth_chain_c"
+reject_client aes-256-cfb auth_chain_e "protocol=auth_chain_e"
+reject_client aes-256-cfb auth_chain_f "protocol=auth_chain_f"
 
 SERVER_REJECT_PORT=$(free_port)
 SERVER_REJECT_LOG="$BUILD/server-reject.log"
 if "$PY" Tools/SSRServer/ssr_server.py --host 127.0.0.1 \
         --port "$SERVER_REJECT_PORT" --password testpass \
-        --method aes-256-cfb --protocol auth_chain_c --obfs plain \
+        --method aes-256-cfb --protocol auth_chain_e --obfs plain \
         > "$SERVER_REJECT_LOG" 2>&1; then
-    echo "FAIL 服务端应拒绝 protocol=auth_chain_c"
+    echo "FAIL 服务端应拒绝 protocol=auth_chain_e"
     cat "$SERVER_REJECT_LOG"
     exit 1
 fi
 grep -q "UDP 不支持的 protocol" "$SERVER_REJECT_LOG" \
     || { echo "FAIL 服务端拒绝原因不符合预期"; cat "$SERVER_REJECT_LOG"; exit 1; }
-echo "PASS 服务端启动阶段拒绝 protocol=auth_chain_c"
+echo "PASS 服务端启动阶段拒绝 protocol=auth_chain_e"
 
-echo "PASS SSR UDP 原生客户端（6 protocol × 3 cipher 矩阵 + 域名目标 + 多用户 + 负向）"
+echo "PASS SSR UDP 原生客户端（8 protocol × 3 cipher 矩阵 + 域名目标 + 多用户 + 负向）"
