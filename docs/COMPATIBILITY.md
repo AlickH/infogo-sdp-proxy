@@ -1,6 +1,6 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `e60ce9e`（2026-11-19）；
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `2b682ec`（2026-11-19）；
 TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP 三模式、SS simple-obfs/v2ray-plugin/shadow-tls v3、Trojan REALITY、SSR auth_chain、AnyTLS UOT、TUIC UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法

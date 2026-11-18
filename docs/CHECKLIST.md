@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `e60ce9e`（2026-11-19）。
+> 最后更新：HEAD `2b682ec`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -267,6 +267,17 @@
 > 2026-11-19 第二轮收口：通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify，BoringTLS 层 + Trojan/AnyTLS/HTTPS）、
 > ws headers/early data、gRPC user-agent/ping、SSR UDP（6 protocol × 3 cipher）、Hysteria2 realm、
 > MASQUE mtu/cc/cwnd/remote-dns/ip-stack、DoT 连接池、Snell 大流量/半关闭、ShadowTLS v3 目标站点证书链校验。
+>
+> 2026-11-19 第三轮收口：VLESS/VMess 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify，真实协议头 E2E）、
+> ShadowTLS v1/v2（v1 用 BoringSSL TLS 1.2 握手后裸透传，v2 握手 HMAC + 记录层）、
+> SS2022 + simple-obfs/v2ray-plugin/kcptun 叠加与 SS2022 UOT、SSR auth_chain_c/d（TCP+UDP，
+> 上游 ssr-native 交叉验证）、四个 Refresher 统一调度。
+>
+> 2026-11-19 第四轮收口：VMess HTTP/1.1 obfs（`network: http`，sing-box v2rayhttp E2E）、
+> dialer-proxy / underlying-proxy 全协议链式与环路检测（3 进程 mihomo E2E）、
+> gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
+> Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
+> （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
 
 ## 8. 验证资源（真实 VPS）
 
