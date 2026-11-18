@@ -383,10 +383,11 @@ macOS 允许 en0 与 utun 各自持有一条 `default`（实测：VPN 连上后
 存在意义只有两个：让只认显式代理、不认系统代理的程序能进来；以及在没有
 TUN 的条件下单独验证分流结果。
 
-**与 TUN 路径的已知差异（尚未合并）**：
+**仍然存在的差异**：
 
-- 本地代理的 `.stream` 出站只走原生 `DialerRegistry`；只有 Go 回退的长尾节点
-  在这里会得到 `noDialer` / 502，TUN 路径正常。
+- 本地代理的 `.stream` 出站优先走原生 `DialerRegistry`；没有原生实现时通过
+  共享 `StreamProxyEngine` 的 Go 桥（socketpair + `TsbridgeProxyRelay`）兜底。
+  Go 路径比 TUN 多一次 socketpair 拷贝，长尾节点需要单独验收。
 - 命中 WG / Tailscale / MASQUE / OpenVPN 等 L3 引擎的目标会返回 403（`needsTunnel`）。
   `NEProxySettings.exceptionList` 只加了 `skipProxy` 的域名，没有引擎 CIDR，
   所以这些目标不会自动回落到 TUN。

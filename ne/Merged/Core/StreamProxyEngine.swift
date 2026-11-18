@@ -285,6 +285,14 @@ final class StreamProxyEngine: TunnelEngine {
         return proxyHandles.values.first ?? -1
     }
 
+    /// 该策略是否由 Go 回退承载，返回其代理句柄。
+    /// 原生 dialer 不在这里——本地代理入口优先用 DialerRegistry。
+    func goProxyHandle(for policy: String) -> Int32? {
+        handleLock.lock(); defer { handleLock.unlock() }
+        guard let h = proxyHandles[policy], h > 0 else { return nil }
+        return h
+    }
+
     /// 已注册的策略名（供延迟探测遍历）
     var registeredPolicies: [String] {
         handleLock.lock(); defer { handleLock.unlock() }
