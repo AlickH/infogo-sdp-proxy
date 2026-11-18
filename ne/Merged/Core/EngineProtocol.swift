@@ -175,7 +175,7 @@ protocol TunnelEngine: AnyObject {
 
     /// 需要挂到 utun 上的**接口地址**（CIDR），以及 DNS 设置。
     ///
-    /// 只有真正在用户态终结流量、自己发起外联的引擎（SDP 的 hev）才需要它：
+    /// 只有真正在用户态终结流量、自己发起外联的引擎（共享流式引擎的 hev）才需要它：
     /// hev 的配置里写死了 `ipv4: 198.19.0.1`，这个地址必须存在于网卡上。
     ///
     /// WG / TS **不应该**往这里放地址。它们的地址是协议内部的标识
@@ -191,7 +191,7 @@ protocol TunnelEngine: AnyObject {
     /// 明文包的源 IP 决定回包发往哪里。单 utun 上内核只会选隧道自己的地址，
     /// 对端没有这个地址，回包就全丢了。
     ///
-    /// 终结型引擎（SDP 的 hev、TS 的 tsnet）不需要：它们在用户态重建连接，
+    /// 终结型引擎（共享流式引擎的 hev、TS 的 tsnet）不需要：它们在用户态重建连接，
     /// 源地址不参与对端回包决策，写了反而会破坏其内部会话。
     var tunnelSourceAddress: String? { get }
 
@@ -249,16 +249,20 @@ protocol TunnelEngine: AnyObject {
     ///   很多个代理配置（hev 每进程只能跑一个实例，无法一节点一引擎）。
     func deliver(_ packet: Data, domain: String?, policy: String?)
 
-    /// 带规则来源的投递。
+    /// 带规则来源与真实目的 IP 的投递。
     ///
     /// - Parameter rule: 命中的规则原文，**仅用于日志与请求记录**。引擎据此
     ///   能说明「这条连接为什么走了这个节点」——同一节点可能来自 url-test
     ///   组的自动选择，也可能被某条规则直接指定，排查方向完全不同。
+    /// - Parameter realIP: 假 IP 反查出的真实目的 IPv4。流式引擎的 SOCKS
+    ///   交接需要它决定 DIRECT 的实际拨号地址，以及请求记录里的远端地址。
+    ///   透传型 L3 引擎忽略它。
     ///
     /// 必须是**协议要求**而不是扩展里的默认实现：调用方持有的是
     /// `TunnelEngine` existential，扩展方法走静态派发，会落到默认实现
     /// 而丢掉参数——这正是请求记录里 `rule` 一直是 nil 的原因。
-    func deliver(_ packet: Data, domain: String?, policy: String?, rule: String?)
+    func deliver(_ packet: Data, domain: String?, policy: String?,
+                 rule: String?, realIP: String?)
 
     /// 引擎当前是否处于「能转发流量」的状态。
     ///
@@ -340,7 +344,8 @@ extension TunnelEngine {
     /// 不关心规则来源的引擎（WG / TS / ZeroTier / OpenVPN / EasyTier）
     /// 用这个默认实现：它们只按网段分流，连接落到它们身上说明规则已经把
     /// 包送到了，再记一次规则原文没有增量信息。
-    func deliver(_ packet: Data, domain: String?, policy: String?, rule: String?) {
+    func deliver(_ packet: Data, domain: String?, policy: String?,
+                 rule: String?, realIP: String?) {
         deliver(packet, domain: domain, policy: policy)
     }
 
@@ -628,7 +633,7 @@ final class RouteTable {
     ///
     /// 曾用过 `(dst >> depth) & 1`（字节内从低位起），也用过从第 31 位
     /// 往下取，两种都与掩码对不上，让 10.0.0.2 / 100.x 匹配不到各自网段，
-    /// 所有包都落到兜底的 SDP 引擎上——表现为 WG 和 TS 同时"连不上"。
+    /// 所有包都落到旧的兜底 SDP 引擎上——表现为 WG 和 TS 同时"连不上"。
     func match(_ dst: UInt32) -> Outbound? {
         var node: Node? = root
         var best: Outbound?

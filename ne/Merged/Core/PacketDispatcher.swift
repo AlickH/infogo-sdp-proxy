@@ -1253,6 +1253,10 @@ final class PacketDispatcher {
                 // 收到 198.18.x.x，请求记录也显示假地址。
                 hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
                 domain = hit?.domain
+                // 规则匹配和流式交接都要真实 IP；钉住的流也不能省——
+                // 引擎的 SOCKS/DIRECT 分支仍靠它决定实际拨号地址。
+                let realIPString = hit?.realIPs.first
+                let realIP = realIPString.flatMap { IPPrefix.parseIP($0) }
                 if let connKey, let pinned = self.pinnedOutbound(connKey) {
                     outbound = pinned
                 } else {
@@ -1260,7 +1264,6 @@ final class PacketDispatcher {
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
                     // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
                     domain = hit?.domain ?? sniff.host
-                    let realIP = hit?.realIPs.first.flatMap { IPPrefix.parseIP($0) }
                     let ctx = MatchContext(
                         destination: dst,
                         port: IPPrefix.destinationPort(of: packet),
@@ -1299,19 +1302,13 @@ final class PacketDispatcher {
 
                 guard let outbound else { continue }
 
-                // 假 IP 还原：包里是 198.18.x.x，那是我们自己分配的假地址，
-                // 真实网络里不存在。必须在交给任何出口之前换回真实 IP，
-                // 否则对端收到的是一个不存在的目的地，包直接丢弃。
-                //
-                // 只还原「目的地址」，源地址不动：应用以为自己在连假 IP，
-                // 回程时我们还要把源地址改回假 IP（由 noteFakeNAT 记录）。
-                // 假 IP 必须无条件还原成真实地址再发出去。
-                //
-                // 假 IP 段在 includedRoutes 里：任何带着假 IP 被写回 flow
-                // 的包都会被内核立刻送回 utun，形成无限循环。所以这里
-                // 不存在「还原失败就原样发」这个选项——还原不了就丢弃。
+                // 假 IP 的还原只属于三层隧道：它们要拿真实目的地址去选路。
+                // 流式/DIRECT 出口**故意保留假 IP**，让 hev 的 SOCKS 交接能
+                // 按假地址 1:1 反查域名和真实 IP；回程由 hev 直接以假 IP
+                // 作为源地址，不再需要 realIP→fakeIP 的反向表。
+                // REJECT 也用原包（假地址）构造 RST/ICMP，客户端才认。
                 var outgoing = packet
-                if let hit {
+                if case .tunnel = outbound, let hit {
                     guard let firstReal = hit.realIPs.first,
                           let restored = SourceRewriter.rewrite(packet, destination: firstReal) else {
                         // DNS 响应还没解析完（或该域名上游无 A 记录）就来
@@ -1320,25 +1317,21 @@ final class PacketDispatcher {
                         continue
                     }
                     outgoing = restored
-                    // 记住「真实IP → 假IP」，回程把源地址改回去，
-                    // 否则应用不认识这个回包来源，内核会发 RST。
+                    // 记住「真实IP → 假IP」，回程把源地址改回去。
                     guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst)) else {
                         // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
                         continue
                     }
                     // 同一真实 IP 可能被多个域名共享，单靠 realIP→fakeIP
                     // 的首次映射不足以区分连接。这里按「客户端 + 真实服务端」
-                    // 登记回程键：回程包（源为真实 IP）能算出同一个键，
-                    // 从而拿到这条流自己的假 IP，而不是表里第一条映射。
+                    // 登记回程键：回程包（源为真实 IP）能算出同一个键。
                     if let flowKey = self.fakeFlowKey(outgoing, outbound: false) {
                         self.noteFakeFlow(flowKey, fakeIP: IPPrefix.string(dst))
                     }
                 }
 
-                // **在地址还原之后**记规则命中：此时包里的目的地址已经是
-                // 真实 IP，与 hev 重建连接后交给 SOCKS 的地址一致，两侧
-                // 才能用同一个五元组对上号。之前在匹配时就用假 IP 记，
-                // 与连接层永远匹配不上（日志里表现为「不知道命中哪条规则」）。
+                // 记规则命中：L3 用还原后的真实地址；流式/DIRECT 保留假地址
+                // （域名/真实 IP 由引擎的 hint 携带，不依赖这个 key）。
                 if let ruleSource = matchedRuleSource {
                     self.noteRuleConnection(
                         packet: outgoing,
@@ -1387,7 +1380,9 @@ final class PacketDispatcher {
                         continue
                     }
                     directEngine.deliver(outgoing, domain: domain,
-                                         policy: StreamProxyEngine.directPolicy)
+                                         policy: StreamProxyEngine.directPolicy,
+                                         rule: matchedRuleSource,
+                                         realIP: realIPString)
                     continue
                 case .tunnel(let engine), .stream(let engine, _):
                     // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
@@ -1412,14 +1407,17 @@ final class PacketDispatcher {
                         }
                         if let fixed = SourceRewriter.rewrite(outgoing, source: tunnelAddr) {
                             engine.deliver(fixed, domain: domain, policy: policyName,
-                                           rule: matchedRuleSource)
+                                           rule: matchedRuleSource,
+                                           realIP: realIPString)
                         } else {
                             engine.deliver(outgoing, domain: domain, policy: policyName,
-                                           rule: matchedRuleSource)
+                                           rule: matchedRuleSource,
+                                           realIP: realIPString)
                         }
                     } else {
                         engine.deliver(outgoing, domain: domain, policy: policyName,
-                                       rule: matchedRuleSource)
+                                       rule: matchedRuleSource,
+                                       realIP: realIPString)
                     }
                 }
             }

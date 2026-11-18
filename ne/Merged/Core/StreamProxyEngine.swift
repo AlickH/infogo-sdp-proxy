@@ -60,11 +60,9 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 目标地址 → 域名提示。
     ///
-    /// 假 IP 方案下应用连的是假地址，分类器查回真实 IP 与域名后把包改成
-    /// 真实 IP 再投递，域名就此丢掉。而流式代理（尤其 HTTP/SOCKS5）
-    /// **需要域名**——交给代理去解析才能拿到就近的 CDN 节点，也能让代理端
-    /// 做基于域名的策略。所以投递时把域名记下来，SOCKS 层按
-    /// 「真实IP:端口」查回。
+    /// 假 IP 方案下应用连的是假地址。流式/直连出口现在**保留假 IP** 投递，
+    /// 域名和真实 IP 靠这张表带到 SOCKS 交接点；代理拨号优先用域名，
+    /// DIRECT 用真实 IP，回程由 hev 直接以假 IP 作为源地址。
     /// 目标地址 → (域名, 策略名)。
     ///
     /// 策略名是必须的：这个引擎承载着订阅里的全部上游，SOCKS 层拿到连接时
@@ -76,21 +74,18 @@ final class StreamProxyEngine: TunnelEngine {
         /// 只用于日志：排查「为什么这条连接走了这个节点」时，光知道最终节点
         /// 不够——同一节点可能来自 url-test 组，也可能被某条规则直接指定。
         let rule: String?
-        /// 恢复后的真实目的 IP。请求记录要它来算地区与 ASN——
-        /// `domain` 只有名字，GeoIP 需要地址。
+        /// 假 IP 对应的真实目的 IP。DIRECT 用它拨号，请求记录用它算地区/ASN。
         let realIP: String?
+        /// 写入时间。SOCKS 交接通常发生在几百毫秒内；按时间淘汰，
+        /// 避免高并发时把刚写入的 hint 挤掉。
+        let at: Date
     }
     private var domainHints: [String: Hint] = [:]
-    /// 按域名索引的同一份 hint。
-    ///
-    /// 存 hint 时用的是包里的目的地址，而开了假 IP 时那是 198.18.x.x；
-    /// 查 hint 时 hev 交给 SOCKS 的目标已经是真实地址，两边 key 对不上，
-    /// 于是规则来源丢失。域名在两处都一致，用它兜底。
-    private var hintByDomain: [String: Hint] = [:]
     private let hintLock = NSLock()
 
     private func noteHint(host: String, port: UInt16,
-                          domain: String?, policy: String?, rule: String?) {
+                          domain: String?, policy: String?, rule: String?,
+                          realIP: String?) {
         guard domain != nil || policy != nil else { return }
         hintLock.lock(); defer { hintLock.unlock() }
         // **合并而不是覆盖**：同一五元组的每个包都会进来一次，但只有拿到
@@ -101,20 +96,24 @@ final class StreamProxyEngine: TunnelEngine {
         let hint = Hint(domain: domain ?? prev?.domain,
                         policy: policy ?? prev?.policy,
                         rule: rule ?? prev?.rule,
-                        realIP: host)
+                        realIP: realIP ?? prev?.realIP,
+                        at: Date())
         domainHints[key] = hint
-        if let d = hint.domain, !d.isEmpty { hintByDomain[d] = hint }
-        if domainHints.count > 1024 {
-            for k in domainHints.keys.prefix(512) { domainHints.removeValue(forKey: k) }
-            for k in hintByDomain.keys.prefix(512) { hintByDomain.removeValue(forKey: k) }
+        if domainHints.count > 8192 {
+            let cutoff = Date().addingTimeInterval(-60)
+            domainHints = domainHints.filter { $0.value.at >= cutoff }
+            if domainHints.count > 8192 {
+                let overflow = domainHints.count - 4096
+                for (k, _) in domainHints.sorted(by: { $0.value.at < $1.value.at }).prefix(overflow) {
+                    domainHints.removeValue(forKey: k)
+                }
+            }
         }
     }
 
     private func hint(host: String, port: UInt16) -> Hint? {
         hintLock.lock(); defer { hintLock.unlock() }
-        if let h = domainHints["\(host):\(port)"] { return h }
-        // 假 IP 场景：按地址查不到（存的是假 IP、问的是真实 IP），用域名兜底
-        return hintByDomain[host]
+        return domainHints["\(host):\(port)"]
     }
 
     private var hevFD: Int32 = -1
@@ -391,21 +390,22 @@ final class StreamProxyEngine: TunnelEngine {
     /// 带规则来源的投递。内部承载多个上游，日志里要说明最终选了哪个、
     /// 依据哪条规则选的。
     func deliver(_ packet: Data, domain: String?, policy: String?) {
-        deliver(packet, domain: domain, policy: policy, rule: nil)
+        deliver(packet, domain: domain, policy: policy, rule: nil, realIP: nil)
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?,
-                 rule: String?) {
+                 rule: String?, realIP: String?) {
         // 有 UDP 能力的上游（HY2 / Trojan 等）按 5-tuple 直接处理，不经过 hev。
         // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
            policy == Self.directPolicy || DialerRegistry.shared.dialer(for: policy) != nil {
-            deliverUDP(udp, domain: domain, policy: policy)
+            deliverUDP(udp, domain: domain, policy: policy, realIP: realIP)
             return
         }
         ensureHevStarted()
         guard running, bridgeFD >= 0 else { return }
-        noteHint(packet: packet, domain: domain, policy: policy, rule: rule)
+        noteHint(packet: packet, domain: domain, policy: policy,
+                 rule: rule, realIP: realIP)
         var out = Data()
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
@@ -459,7 +459,7 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 从 IP 包的目的地址与端口登记域名提示
     private func noteHint(packet: Data, domain: String?, policy: String?,
-                          rule: String?) {
+                          rule: String?, realIP: String?) {
         let host: String
         let port: UInt16
         if (packet.first ?? 0) >> 4 == 6 {
@@ -473,7 +473,8 @@ final class StreamProxyEngine: TunnelEngine {
             host = IPPrefix.string(dst)
             port = p
         }
-        noteHint(host: host, port: port, domain: domain, policy: policy, rule: rule)
+        noteHint(host: host, port: port, domain: domain, policy: policy,
+                 rule: rule, realIP: realIP)
     }
 
     func onOutbound(_ handler: @escaping (Data) -> Void) {
@@ -742,13 +743,19 @@ final class StreamProxyEngine: TunnelEngine {
 
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
     private func deliverUDP(_ udp: UDPPacket.Parsed, domain: String?,
-                            policy: String) {
+                            policy: String, realIP: String?) {
         let source = udp.sourceString
         let destination = udp.destinationString
         let key = "\(policy)|\(source):\(udp.sourcePort)|\(destination):\(udp.destinationPort)"
-        // 直连必须用包里的目的 IP：域名会被系统解析器再查一次，
-        // 而系统解析器此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
-        let targetHost = policy == Self.directPolicy ? destination : (domain ?? destination)
+        // 直连必须用真实 IP：域名会被系统解析器再查一次，而系统解析器
+        // 此刻指向我们自己的 DNS 代理——绕一圈又回到 utun。
+        // 代理优先用域名，交给代理端解析。
+        let targetHost: String
+        if policy == Self.directPolicy {
+            targetHost = realIP ?? destination
+        } else {
+            targetHost = domain ?? realIP ?? destination
+        }
 
         udpLock.lock()
         let existing = udpFlows[key]
@@ -760,7 +767,7 @@ final class StreamProxyEngine: TunnelEngine {
 
         let transport: UDPFlowTransport?
         if policy == Self.directPolicy {
-            transport = DirectUDPTransport(host: destination, port: udp.destinationPort)
+            transport = DirectUDPTransport(host: targetHost, port: udp.destinationPort)
         } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
             transport = dialer.udpTransport(host: targetHost,
                                             port: udp.destinationPort,
@@ -893,14 +900,24 @@ final class StreamProxyEngine: TunnelEngine {
         //  用哪个上游由随包下发的策略名决定；域名优先于 IP——交给代理
         //  去解析才能拿到就近节点，也让代理端能按域名做策略。
         let h = hint(host: host, port: port)
-        let target = h?.domain ?? host
+        let target = h?.domain ?? h?.realIP ?? host
 
         // DIRECT：在用户态终结后直接用绑定物理网卡的 socket 拨号。
         // 用包里的目的地址（host）而不是域名：域名要走系统解析器，
         // 而系统解析器指向我们自己的 DNS 代理，会再绕回 utun。
         if h?.policy == Self.directPolicy {
-            // 异步拨号回调捕获的是值；host 是 var，必须先取成常量。
-            let directHost = host
+            // DIRECT 必须用假 IP 反查出的真实地址；假 IP 不可路由。
+            let directHost: String
+            if let h {
+                guard let real = h.realIP else {
+                    DiagLog("DIRECT 缺少真实 IP（假地址 \(host)）")
+                    _ = send(client, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    return
+                }
+                directHost = real
+            } else {
+                directHost = host
+            }
             DiagLog("DIRECT → \(directHost):\(port)")
             let relayFD = dup(client)
             guard relayFD >= 0 else {
