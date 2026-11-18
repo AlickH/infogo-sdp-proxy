@@ -1,7 +1,7 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `7dd12e8`（2026-11-18）；
-TrustTunnel H3 已在 `7dd12e8` 接入，并通过官方 endpoint 公网 TCP/UDP E2E。
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `720470f`（2026-11-18）；
+TrustTunnel H3、SOCKS5 UDP、VMess h2/http/httpupgrade/early data 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
 
@@ -27,8 +27,8 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 | 分类 | 数量 | 类型 |
 |---|---:|---|
-| 原生完整（mihomo 类型） | 1 | `ssh` |
-| 原生部分 | 18 | `ss`、`ssr`、`socks5`、`http`、`vmess`、`vless`、`snell`、`trojan`、`hysteria`、`hysteria2`、`tuic`、`shadowquic`、`gost-relay`、`mieru`、`anytls`、`sudoku`、`masque`、`trusttunnel` |
+| 原生完整（mihomo 类型） | 2 | `ssh`、`socks5` |
+| 原生部分 | 17 | `ss`、`ssr`、`http`、`vmess`、`vless`、`snell`、`trojan`、`hysteria`、`hysteria2`、`tuic`、`shadowquic`、`gost-relay`、`mieru`、`anytls`、`sudoku`、`masque`、`trusttunnel` |
 | 仅 L3 | 5 | `wireguard`、`tailscale`、`zerotier`、`easytier`、`openvpn` |
 | 完全缺失 | 1 | `rematch` |
 | 控制等价 | 3 | `direct`、`dns`、`reject` |
@@ -64,12 +64,12 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `ssh`：server/port/username/password/private-key/passphrase/host-key | **原生** | [SSHDialer.swift](../ne/Proxy/SSH/SSHDialer.swift#L14) | 无已知 TCP 缺口；无 UDP（mihomo 也没有） | 中 | 本机/远端 sshd |
 | `http`：server/port/username/password/tls/sni/headers | **部分** | [HTTPProxyDialer.swift](../ne/Proxy/HTTPProxyDialer.swift#L9)、[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9) | 只做 CONNECT；mihomo 的明文 HTTP 转发与自定义 `headers` 不支持 | 高 | 本机 HTTP 代理 / mihomo |
 | `https`（本项目别名） | **部分** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
-| `socks5`：server/port/username/password/tls | **部分** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | DNS/TCP CONNECT 可用；**UDP ASSOCIATE 没有原生 `udpTransport`** | 高 | 本机 SOCKS5 / mihomo |
+| `socks5`：server/port/username/password/tls | **原生** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | TCP CONNECT + UDP ASSOCIATE（IPv4/域名/IPv6，RFC 1928/1929）；无已知缺口 | 高 | 本机 SOCKS5 / mihomo |
 | `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件只支持 kcptun；simple-obfs、v2ray-plugin、shadow-tls/restls/jls 未实现；`udp-over-tcp` 未实现；2022 仅 AES 单 PSK UDP | 高 | mihomo/xray/sing-box |
 | `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 仅 origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1；obfs 仅 plain/tls1.2_ticket_auth/http_simple/http_post/random_head；没有 mihomo 的 auth_chain_* 等；没有 UDP | 中 | mihomo SSR inbound / Xray |
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY、ShadowTLS、Restls、JLS、ss-opts、client-fingerprint 未实现**；链式只支持纯 tcp | 高 | Xray/sing-box/mihomo |
-| `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network 仅 tcp/ws/grpc；h2/httpupgrade/xhttp 不支持；early data 不支持；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya 未实现；没有 UDP | 很高 | Xray/mihomo |
+| `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/http/httpupgrade + ws early data 已原生；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
 | `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network 仅 tcp/ws/grpc；h2/XHTTP/httpupgrade 不支持；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
 | `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
 | `hysteria2`：obfs/ports/hop/realm/ech | **部分** | [Hysteria2Dialer.swift](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L97) | salamander/gecko、ports/hop 可用；`realm-opts`、ECH、client-fingerprint 未实现 | 很高 | mihomo/hysteria2 |
@@ -148,16 +148,16 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 `VMessDialer.supports`（[#L39](../ne/Proxy/VMess/VMessDialer.swift#L39)）接受：
 
-- `network=tcp/ws/grpc`；
+- `network=tcp/ws/grpc/h2/http/httpupgrade`；
 - `cipher=auto/aes-128-gcm/chacha20-poly1305/none/zero`；
 - `alterId` 在 0…65535 范围内（是否真正支持 legacy alterId 语义**需验证**）；
 - ws path/grpc service 由 `TransportLayer` 处理。
 
 拒绝/忽略：
 
-- `network=h2`、`httpupgrade`、`xhttp`；
-- `v2ray-http-upgrade`、`max-early-data`、`early-data-header-name`；
-- `reality-opts`、`shadow-tls-opts`、`restls-opts`、`jls-opts`、`tlsmirror-opts`、`mekya-opts`、`mkcp-opts`；
+- `network=xhttp`；
+- `reality-opts`、`shadow-tls-opts`、`restls-opts`、`jls-opts`、`tlsmirror-opts`、`mekya-opts`、`mkcp-opts`、`mux`；
+- 自定义 `ws-opts.headers` / `http-opts.headers` 仍未展开；
 - `packet-addr`/`packet-encoding`/`xudp`；
 - 无 `udpTransport`，VMess UDP 不走原生。
 
@@ -165,7 +165,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 `VLESSDialer.supports`（[#L68](../ne/Proxy/VLESS/VLESSDialer.swift#L68)）接受：
 
-- `network=tcp/ws/grpc`；
+- `network=tcp/ws/grpc/h2/http/httpupgrade`；
 - `flow` 为空或 `xtls-rprx-vision`（vision 需要 REALITY；非 REALITY + vision 会拒绝）；
 - REALITY + ws/grpc/裸 tcp；
 - mux + vision 互斥，mux 和非 vision 可用；
@@ -210,7 +210,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 ### 4.6 HTTP / SOCKS5 / SSH / Gost
 
 - HTTP：只做 CONNECT；没有明文 HTTP 转发/自定义 headers。
-- SOCKS5：TCP CONNECT；无 UDP ASSOCIATE。
+- SOCKS5：TCP CONNECT + UDP ASSOCIATE；IPv4/域名/IPv6 目标。
 - SSH：TCP `direct-tcpip`；无 UDP。
 - GostRelay：无 TLS/mux/UDP。
 
@@ -254,7 +254,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 | direct | `DirectUDPTransport` | 物理网卡直连 | `StreamProxyEngine.deliverUDP`、`LocalProxyServer.udpTransport` |
 | shadowsocks | ✅ | 经典 AEAD + 2022 AES 单 PSK；kcptun 不可用 | [ShadowsocksDialer.swift#L94](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L94) |
 | ssr | ❌ | 没有 UDP transport | — |
-| socks5 | ❌ | 只有 TCP CONNECT | — |
+| socks5 | ✅ | UDP ASSOCIATE；IPv4/域名/IPv6 | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift) |
 | http/https | ❌ | HTTP 代理无 UDP | — |
 | ssh | ❌ | `direct-tcpip` 仅 TCP | — |
 | vmess | ❌ | 即使 mihomo VMess 有 UDP，本项目未实现 | — |
@@ -308,12 +308,11 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 
 ## 8. 优先级：Top 10 缺口（按一般用户常见度）
 
-1. **VMess HTTPUpgrade / early data / h2**：大量 VMess ws 订阅用
-   `v2ray-http-upgrade`；当前直接注册失败。
+1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
 2. **VLESS XHTTP / HTTPUpgrade / h2**：新订阅常见 XHTTP；当前只 tcp/ws/grpc。
 3. **Shadowsocks 插件**：simple-obfs、v2ray-plugin、shadow-tls/restls/jls；
    还有 `udp-over-tcp`。
-4. **SOCKS5 UDP ASSOCIATE**：mihomo socks5 支持 UDP，本项目没有。
+4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
 5. **Trojan 的 ShadowTLS/Restls/JLS/REALITY + client-fingerprint**：
    带 TLS 修饰的 Trojan 节点。
 6. **Hysteria2 realm / ECH / client-fingerprint**：realm 在新版 mihomo 配置中出现。
@@ -330,9 +329,9 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 
 | 任务 | 写作用域 | 为什么这样切 |
 |---|---|---|
-| **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，新增 XHTTP/HTTPUpgrade；VMess/VLESS 只改调用点 | 共享 transport 一次改完；两个协议不要各改一份 TransportLayer |
+| **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，新增 XHTTP；VMess h2/http/httpupgrade 已完成，VLESS 只改调用点 | 共享 transport 一次改完；两个协议不要各改一份 TransportLayer |
 | **B. TLS 修饰器** | `ne/Proxy/Core/ProxyTransport.swift` + 新增 ShadowTLS/Restls/JLS/ECH/TLSMirror 实现；各协议只接配置 | 这些是跨协议的 TLS 层能力，集中一个 owner，避免重复实现 |
-| **C. UDP 补齐** | SOCKS5/AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
+| **C. UDP 补齐** | SOCKS5（已完成）、AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
 | **D. TrustTunnel H3** | `ne/Proxy/TrustTunnel/`、HTTP3 复用、TrustTunnel 文档 | 已完成：H2/H3 TCP/UDP + 官方 endpoint 公网 E2E |
 | **E. 链式/通用 mux** | `ne/Proxy/Core/Dialer.swift`、新 mux 实现；`dialer-proxy`/`smux` | 会碰注册表，必须单独 owner，lead 最后合 |
 
