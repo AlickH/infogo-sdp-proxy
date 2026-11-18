@@ -244,6 +244,7 @@ targets:
       - path: "ne/Proxy/MASQUE/MASQUEEngine.swift"
       - path: "Vendor/SpotierCore/Runtime/MagicDNSResponder.swift"
       - path: "ne/Merged/Core/MergedProvider.swift"
+      - path: "ne/Merged/Core/RefresherScheduler.swift"
       - path: "Vendor/SpotierCore/Runtime/MeshEngine.swift"
       - path: "Vendor/SpotierCore/Runtime/MeshEngineConfiguration.swift"
       - path: "Vendor/SpotierCore/Runtime/MeshEngineEvent.swift"
