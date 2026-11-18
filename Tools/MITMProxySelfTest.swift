@@ -24,6 +24,7 @@ struct MITMProxySelfTest {
     nonisolated(unsafe) private static var passed = 0
     nonisolated(unsafe) private static var failed = 0
     private static let upstreamCounter = Counter()
+    private static let store = TransactionStore(capacity: 100)
 
     private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         if ok {
@@ -92,6 +93,26 @@ struct MITMProxySelfTest {
               upstreamCounter.value == firstCount, "count=\(upstreamCounter.value)")
 
         proxy.stop()
+
+        // 事务记录：放行的那条应有状态码/字节；被拒的那条记为 403 且命中规则
+        let transactions = store.all()
+        check("事务数 = 2", transactions.count == 2, "count=\(transactions.count)")
+        if let ok = transactions.first(where: { $0.response?.status == 200 }) {
+            check("放行事务有状态码与字节",
+                  ok.bytesDown > 0 && ok.durationMs != nil && ok.request.host == "spike.example.com",
+                  "down=\(ok.bytesDown) host=\(ok.request.host)")
+            check("放行事务有 TTFB", ok.ttfbMs != nil)
+        } else {
+            check("放行事务有状态码与字节", false)
+        }
+        if let rejected = transactions.first(where: { $0.response?.status == 403 }) {
+            check("拒绝事务记录规则与错误",
+                  rejected.rule?.contains("URL-REGEX") == true && rejected.error != nil,
+                  "rule=\(rejected.rule ?? "nil")")
+        } else {
+            check("拒绝事务记录规则与错误", false)
+        }
+
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -166,6 +187,8 @@ struct MITMProxySelfTest {
                 scheme: "https",
                 defaultHost: sni ?? "unknown",
                 defaultPort: 443,
+                connectionID: UUID(),
+                store: MITMProxySelfTest.store,
                 log: { message in print("    [proxy] \(message)") })
 
             // 上游：本案里是本地明文源站。真实接入时这里是 DirectEgress /
@@ -306,7 +329,11 @@ srv.serve_forever()
                 receive: { [self] max in
                     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
                         conn.receive(minimumIncompleteLength: 1, maximumLength: max) { data, _, isComplete, error in
-                            if let error { cont.resume(throwing: error) }
+                            // ENOMSG(96)：对端写端已关闭，按 EOF 处理（与
+                            // Streams.swift 的 SocketStream 语义一致）
+                            if let error, (error as NSError).code != 96 {
+                                cont.resume(throwing: error)
+                            }
                             else if let data, !data.isEmpty { cont.resume(returning: data) }
                             else if isComplete { cont.resume(returning: nil) }
                             else { cont.resume(returning: nil) }

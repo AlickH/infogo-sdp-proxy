@@ -41,6 +41,10 @@ enum HTTP1Engine {
         /// 客户端没带 Host 时用连接的目标兜底。
         var defaultHost: String
         var defaultPort: UInt16
+        /// 事务记录用的连接 id（与连接级记录关联）。
+        var connectionID: UUID
+        /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
+        var store: TransactionStore?
         var log: @Sendable (String) -> Void
     }
 
@@ -89,11 +93,37 @@ enum HTTP1Engine {
         let port = HostPort.port(of: head) ?? options.defaultPort
         let url = head.fullURL(scheme: options.scheme)
 
+        // 事务记录从请求头解析完成开始。响应、耗时、字节在后面补。
+        let requestSnapshot = HTTPTransaction.Request(
+            method: head.method,
+            scheme: options.scheme,
+            host: host,
+            port: port,
+            path: Self.path(of: head),
+            userAgent: head.userAgent,
+            declaredBodyLength: head.value("Content-Length").flatMap(Int.init))
+        let transactionID = options.store?.begin(connectionID: options.connectionID,
+                                                 sequence: 0,
+                                                 request: requestSnapshot)
+
         // 2. HTTP 规则：命中 REJECT 就不建上游连接。
         if let hit = options.rules?.match(url: url, userAgent: head.userAgent) {
             options.log("命中规则 \(hit.source)")
+            if let transactionID {
+                options.store?.update(transactionID) {
+                    $0.rule = hit.source
+                    $0.policy = hit.policy
+                }
+            }
             if hit.policy.uppercased() == "REJECT" {
                 _ = try? await client.send(Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                if let transactionID {
+                    options.store?.finish(transactionID,
+                                          response: .init(status: 403, contentType: nil,
+                                                          declaredLength: 0, isChunked: false),
+                                          bytesUp: 0, bytesDown: 0,
+                                          error: "被规则拒绝")
+                }
                 client.cancel()
                 return
             }
@@ -111,6 +141,11 @@ enum HTTP1Engine {
         } catch {
             options.log("上游连接失败 \(host):\(port)：\(error)")
             _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+            if let transactionID {
+                options.store?.finish(transactionID, response: nil,
+                                      bytesUp: 0, bytesDown: 0,
+                                      error: "上游连接失败：\(error)")
+            }
             client.cancel()
             return
         }
@@ -122,6 +157,9 @@ enum HTTP1Engine {
         }
         // 首期强制单事务：告诉上游请求完就关，避免 keep-alive 下第二个请求
         // 被我们当成「同一条连接的剩余字节」无脑转发。
+        let requestHeadBytes = UInt64(head.serializedWithConnectionClose().count)
+        let earlyBodyBytes = UInt64(earlyBody.count)
+        let requestBytesUp = requestHeadBytes
         do {
             try await server.send(head.serializedWithConnectionClose())
             if !earlyBody.isEmpty {
@@ -135,19 +173,39 @@ enum HTTP1Engine {
 
         // 5. 先读响应头：最近请求列表要状态码/Content-Type，body 策略也要
         // 知道长度。转发仍然是原始字节——首期不做 body 改写，不需要重新分帧。
-        await readAndForwardResponseHead(client: client, server: server,
-                                         log: options.log)
+        let (responseHead, headBytesDown) = await readAndForwardResponseHead(
+            client: client, server: server,
+            onFirstByte: {
+                if let transactionID { options.store?.markFirstByte(transactionID) }
+            },
+            log: options.log)
 
         // 6. 双向搬运剩余字节（客户端可能还在发 POST body）。
-        await relayBoth(client: client, server: server, log: options.log)
+        let (bytesUp, bytesDown) = await relayBoth(client: client, server: server,
+                                                   log: options.log)
+        if let transactionID {
+            let snapshot = responseHead.map {
+                HTTPTransaction.Response(status: $0.status,
+                                         contentType: $0.contentType,
+                                         declaredLength: $0.declaredLength,
+                                         isChunked: $0.isChunked)
+            }
+            // 已经先转发出去的请求头/提前到的 body、响应头/同包的 body 也算
+            // 事务字节；只统计 relay 阶段会把「一个包就传完的响应」记成 0。
+            options.store?.finish(transactionID, response: snapshot,
+                                  bytesUp: requestBytesUp + earlyBodyBytes + bytesUp,
+                                  bytesDown: headBytesDown + bytesDown)
+        }
     }
 
     /// 读响应头、记日志、原样转给客户端。
     ///
     /// 在双向搬运之前做，是为了让「响应状态」先于 body 出现在日志和后续的
     /// 事务记录里；同时避免把头部和 body 切开时丢字节。
-    private static func readAndForwardResponseHead(client: Stream, server: Stream,
-                                                   log: @escaping @Sendable (String) -> Void) async {
+    private static func readAndForwardResponseHead(
+        client: Stream, server: Stream,
+        onFirstByte: @escaping @Sendable () -> Void,
+        log: @escaping @Sendable (String) -> Void) async -> (head: HTTP1ResponseHead?, bytesDown: UInt64) {
         var buffer = Data()
         while true {
             let chunk: Data?
@@ -155,13 +213,17 @@ enum HTTP1Engine {
                 chunk = try await server.receive(16 * 1024)
             } catch {
                 log("读响应头失败：\(error)")
-                return
+                return (nil, 0)
             }
             guard let chunk else {
                 // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
-                if !buffer.isEmpty { try? await client.send(buffer) }
-                return
+                if !buffer.isEmpty {
+                    try? await client.send(buffer)
+                    return (nil, UInt64(buffer.count))
+                }
+                return (nil, 0)
             }
+            if buffer.isEmpty { onFirstByte() }
             buffer.append(chunk)
             switch HTTP1HeadParser.parseResponseHead(buffer) {
             case .needMore:
@@ -169,7 +231,7 @@ enum HTTP1Engine {
             case .malformed(let reason):
                 log("响应头非法：\(reason)")
                 try? await client.send(buffer)
-                return
+                return (nil, UInt64(buffer.count))
             case .response(let head):
                 let type = head.contentType ?? "-"
                 let length = head.declaredLength.map(String.init)
@@ -177,10 +239,11 @@ enum HTTP1Engine {
                 log("响应 \(head.status) type=\(type) len=\(length)")
                 do {
                     try await client.send(buffer)
+                    return (head, UInt64(buffer.count))
                 } catch {
                     log("转发响应头失败：\(error)")
+                    return (head, 0)
                 }
-                return
             }
         }
     }
@@ -188,12 +251,14 @@ enum HTTP1Engine {
     /// 双向转发，直到两侧都结束。任一侧结束时通知另一侧半关闭，而不是
     /// 立刻 cancel——响应可能还在路上。
     private static func relayBoth(client: Stream, server: Stream,
-                                  log: @escaping @Sendable (String) -> Void) async {
+                                  log: @escaping @Sendable (String) -> Void) async -> (up: UInt64, down: UInt64) {
+        let counter = ByteCounter()
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 do {
                     while let data = try await client.receive(64 * 1024) {
                         try await server.send(data)
+                        counter.addUp(UInt64(data.count))
                     }
                 } catch {
                     log("客户端→上游中断：\(error)")
@@ -204,6 +269,7 @@ enum HTTP1Engine {
                 do {
                     while let data = try await server.receive(64 * 1024) {
                         try await client.send(data)
+                        counter.addDown(UInt64(data.count))
                     }
                 } catch {
                     log("上游→客户端中断：\(error)")
@@ -215,6 +281,37 @@ enum HTTP1Engine {
         }
         server.cancel()
         client.cancel()
+        return counter.totals()
+    }
+
+    /// 双向字节计数。两个 Task 并发累加，用锁而不是 var。
+    private final class ByteCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var up: UInt64 = 0
+        private var down: UInt64 = 0
+        func addUp(_ n: UInt64) { lock.lock(); up += n; lock.unlock() }
+        func addDown(_ n: UInt64) { lock.lock(); down += n; lock.unlock() }
+        func totals() -> (up: UInt64, down: UInt64) {
+            lock.lock(); defer { lock.unlock() }
+            return (up, down)
+        }
+    }
+}
+
+extension HTTP1Engine {
+    /// 从请求行目标里取 path+query。
+    ///
+    /// absolute-form（`http://host/x`）要剥掉 scheme 和 authority；
+    /// origin-form 直接用。
+    static func path(of request: HTTP1Request) -> String {
+        if let schemeRange = request.target.range(of: "://") {
+            let rest = request.target[schemeRange.upperBound...]
+            if let slash = rest.firstIndex(of: "/") {
+                return String(rest[slash...])
+            }
+            return "/"
+        }
+        return request.target
     }
 }
 

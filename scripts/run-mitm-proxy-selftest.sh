@@ -31,6 +31,9 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Merged/Rule/HTTPRuleEngine.swift \
     ne/HTTP/HTTP1Head.swift \
     ne/HTTP/HTTP1Engine.swift \
+    ne/HTTP/HTTPTransaction.swift \
+    ne/Capture/TransactionStore.swift \
+    ne/Capture/CaptureFilter.swift \
     Tools/MITMProxySelfTest.swift \
     "$D/MITMTLSServer.o" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \

@@ -353,14 +353,17 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/MITM/MITMTLSServer.h/.mm` | CA 生成、per-SNI 叶子证书签发、TLS 1.2+ 握手、ALPN 只给 h1.1、非阻塞读写 | `Tools/MITMTLSSelfTest.swift`，Python/OpenSSL 作独立校验方 |
 | `ne/MITM/MITMTLSStream.swift` | TLS 连接 → `HTTP1Engine.Stream` 适配（非阻塞 + poll + 锁外等待） | `Tools/MITMProxySelfTest.swift` |
 | `ne/HTTP/HTTP1Engine.swift` | 单事务 HTTP/1.1 转发：读头 → 规则 → 拨上游 → 读响应头 → 双向搬运 | 同上（端到端 8 项） |
-| `ne/HTTP/HTTP1Head.swift` 的响应部分 | 状态行/头解析、Content-Type、Content-Length、chunked 识别 | `run-mitm-selftest.sh`（54 项） |
+| `ne/HTTP/HTTP1Head.swift` 的响应部分 | 状态行/头解析、Content-Type、Content-Length、chunked 识别 | `run-mitm-selftest.sh`（76 项） |
+| `ne/HTTP/HTTPTransaction.swift` | 事务模型：请求/响应快照、TTFB、耗时、字节、规则与备注 | 同上 |
+| `ne/Capture/TransactionStore.swift` | 最近事务环形缓冲（O(1) 淘汰）、id 更新、快照转 state.json | 同上 |
+| `ne/Capture/CaptureFilter.swift` | 记录范围：关键词/通配符/方法/状态、Apple 与崩溃上报噪声过滤 | 同上 |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 54 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 76 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
-./scripts/run-mitm-proxy-selftest.sh   # 8 项，HTTPS→MITM→源站 端到端 + 规则拒绝
+./scripts/run-mitm-proxy-selftest.sh   # 12 项，HTTPS→MITM→源站 端到端 + 规则拒绝 + 事务记录
 ```
 
 端到端自检的链路：`Python 客户端 —HTTPS(本项目 CA)— MITM 代理 —HTTP— Python 源站`。

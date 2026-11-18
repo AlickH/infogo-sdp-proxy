@@ -33,6 +33,8 @@ struct MITMSelfTest {
         testHTTP1Head()
         print("== HTTP 规则 ==")
         testHTTPRules()
+        print("== 事务与抓包过滤 ==")
+        testTransactionsAndFilter()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -267,6 +269,120 @@ struct MITMSelfTest {
         // 缺失 UA 时 UA 规则不命中，继续看 URL 规则
         let noUA = compiled.match(url: "https://api.example.com/v1/a,b", userAgent: nil)
         check("缺失 UA 时继续匹配 URL", noUA?.kind == .urlRegex)
+    }
+
+    // MARK: - 事务与抓包过滤
+
+    private static func makeRequest(host: String, path: String = "/",
+                                    method: String = "GET",
+                                    scheme: String = "https",
+                                    port: UInt16 = 443,
+                                    userAgent: String? = nil)
+        -> HTTPTransaction.Request {
+        HTTPTransaction.Request(method: method, scheme: scheme, host: host,
+                                port: port, path: path,
+                                userAgent: userAgent, declaredBodyLength: nil)
+    }
+
+    private static func testTransactionsAndFilter() {
+        let store = TransactionStore(capacity: 3)
+        let conn = UUID()
+        let id1 = store.begin(connectionID: conn, sequence: 0,
+                              request: makeRequest(host: "a.example.com", path: "/1"))
+        let id2 = store.begin(connectionID: conn, sequence: 1,
+                              request: makeRequest(host: "b.example.com", path: "/2"))
+        store.begin(connectionID: conn, sequence: 2,
+                    request: makeRequest(host: "c.example.com", path: "/3"))
+        check("事务计数", store.totalCount == 3)
+        check("全部进行中", store.active().count == 3)
+
+        store.markFirstByte(id1)
+        store.finish(id1, response: .init(status: 200, contentType: "text/html",
+                                          declaredLength: 9, isChunked: false),
+                     bytesUp: 10, bytesDown: 100)
+        store.finish(id2, response: .init(status: 403, contentType: nil,
+                                          declaredLength: 0, isChunked: false),
+                     bytesUp: 5, bytesDown: 0, error: "被规则拒绝")
+        check("进行中只剩 1 条", store.active().count == 1, "\(store.active().count)")
+
+        let snapshot = store.snapshot()
+        check("快照条数", snapshot.count == 3, "\(snapshot.count)")
+        if let first = snapshot.first {
+            check("快照有状态码", first["status"] as? Int == 200)
+            check("快照有耗时", first["durationMs"] is Int)
+            check("快照有 URL 组成部分",
+                  first["host"] as? String == "a.example.com"
+                    && first["path"] as? String == "/1")
+        } else {
+            check("快照有状态码", false)
+        }
+        if snapshot.count > 1 {
+            check("错误被记录", snapshot[1]["error"] as? String == "被规则拒绝")
+        }
+
+        // 环形淘汰：容量 3，再进一条就覆盖最旧的
+        store.begin(connectionID: conn, sequence: 3,
+                    request: makeRequest(host: "d.example.com", path: "/4"))
+        check("容量满后仍为 3", store.totalCount == 3, "\(store.totalCount)")
+        check("淘汰的是最旧一条",
+              !store.all().contains { $0.request.host == "a.example.com" })
+        check("新事务在末尾",
+              store.all().last?.request.host == "d.example.com")
+
+        // 被淘汰的 id 再更新不应崩、不应复活
+        store.finish(id1, response: nil, bytesUp: 0, bytesDown: 0)
+        check("更新已淘汰事务是空操作", store.totalCount == 3)
+
+        // 过滤
+        let apple = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                    sequence: 0, request: makeRequest(host: "gsp.apple.com"),
+                                    response: nil, startedAt: Date())
+        var appleFilter = CaptureFilter()          // 不设关键词，只看 Apple 规则
+        check("默认隐藏 Apple 域名", !appleFilter.matches(apple))
+        appleFilter.hideApple = false
+        check("关掉后 Apple 域名可见", appleFilter.matches(apple))
+
+        var keywordFilter = CaptureFilter()
+        keywordFilter.keywords = ["api.example.com"]
+        let hit = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                  sequence: 0,
+                                  request: makeRequest(host: "api.example.com"),
+                                  response: nil, startedAt: Date())
+        let miss = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                   sequence: 0,
+                                   request: makeRequest(host: "other.org"),
+                                   response: nil, startedAt: Date())
+        check("关键词命中", keywordFilter.matches(hit))
+        check("关键词不命中", !keywordFilter.matches(miss))
+
+        var crash = CaptureFilter()
+        let sentry = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                     sequence: 0,
+                                     request: makeRequest(host: "o123.sentry.io"),
+                                     response: nil, startedAt: Date())
+        check("默认隐藏崩溃上报", !crash.matches(sentry))
+
+        var byMethod = CaptureFilter()
+        byMethod.methods = ["POST"]
+        let get = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                  sequence: 0, request: makeRequest(host: "x.example.com"),
+                                  response: nil, startedAt: Date())
+        check("方法过滤", !byMethod.matches(get))
+
+        var byStatus = CaptureFilter()
+        byStatus.statuses = [200]
+        var ok = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                 sequence: 0, request: makeRequest(host: "x.example.com"),
+                                 response: nil, startedAt: Date())
+        check("响应未到时状态过滤不排除", byStatus.matches(ok))
+        ok.response = .init(status: 500, contentType: nil, declaredLength: nil, isChunked: false)
+        check("有响应后状态过滤生效", !byStatus.matches(ok))
+
+        var byPattern = CaptureFilter()
+        byPattern.pattern = "*/api/*"
+        check("通配符过滤命中",
+              byPattern.matchesURL("https://x.example.com/api/v1"))
+        check("通配符过滤不命中", !byPattern.matchesURL("https://x.example.com/index"))
     }
 
     // MARK: - 构造 ClientHello
