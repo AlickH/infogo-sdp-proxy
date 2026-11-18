@@ -77,37 +77,21 @@ TCP 栈在完成三次握手**之前**就交出裁决权，三态：`accept` / `
 - REJECT 规则不必建立连接再踢掉
 - 连接数打满时丢弃新 SYN，同时驱逐最空闲的连接（压力驱逐）
 
-本项目现状：包进 TUN 之后才判，REJECT 也要走完握手。要改需动 hev 或自研栈。
+本项目没有同形的栈内 `synFilter`，但 IPv4 的 IP、端口和已知假 IP 域名规则可以在 SYN 进入 hev 前拒绝；此时还不能依赖 TLS SNI。当前问题是拒绝回包是否能被客户端识别，见第四节。
 
 ### 2. 栈直接交出连接对象，不经本地端口
 
 `accept()` 返回一个可读写的 `Stream`（`send` / `receive` / `finishSending` / `waitUntilAcknowledged`），上层完全不知道自己在跟用户态栈打交道。
 
-对比本项目：`StreamProxyEngine` 让 hev 起一个内部 SOCKS5 端口，再把连接经 socketpair 绕回来。**这是多出的一整跳。**
+本项目流式 TCP 方向是 `packetFlow → 分流及地址改写 → socketpair（IP 包）→ hev/lwIP → 本地 SOCKS5（TCP 流）→ 拨号器`。socketpair 传包，SOCKS 监听端接收 hev 建立的连接；三层隧道仍按包转发，支持原生 UDP 的出站可[绕过 hev](../ne/Merged/Core/StreamProxyEngine.swift#L391)。
 
-同一思路在 mihomo 的 gVisor 栈里也有（`gonet.NewTCPConn`）。两处印证：这是减少一跳的正解。
+mihomo 的 gVisor 栈和 Anywhere 都能按连接交付上下文。对本项目，优先问题是 SOCKS 交接后还能否认出原始连接，见第四节。现有[回环基准](../scripts/run-relay-bench.sh#L2)测 NativeRelay，不经过 NE，不能证明 hev 这段是或不是瓶颈。
 
-但注意 hev 是 C 库，公开接口只有 SOCKS5，**改造成本不小**，而本项目回环转发实测 1.1–1.7 GB/s，说明这跳不是当下瓶颈。优先级需自己权衡。
+### 3. 包处理：分别评估背压、批处理和桥接成本
 
-### 3. 包处理：不要批处理，要降低单次调用成本
-
-本项目 `bae162a` 回滚过包批处理。Anywhere 走的是另一条路：
-
-**a. 私有 selector 绕过 Swift 桥接**
-
-`NEPacketTunnelFlow` 有 `writePackets:withProtocols:` 和 `readPacketsWithCompletionHandler:`，直接走 ObjC 运行时可以避免 `[Data] → [NSData]` 装箱。用 `responds(to:)` 判可用性后再 `unsafeBitCast`。
-
-这是公开的 ObjC 运行时技巧，但**是私有 API**，上架审核有风险，需自行评估。建议先在本地量出收益再决定。
-
-**b. 读端纯拉，天然背压**
-
-读完一批 → 交给 `deliver` → **只有 `deliver` 返回 true 才继续读下一批**。`InboundQueue` 按字节数（2 MiB）判超限，超了就返回 false，读循环自然停住，没有地方堆积。
-
-这比「读进来再丢」或「无界队列」都干净。
-
-**c. 写出独立 task + continuation 唤醒**
-
-不在数据路径上加锁：写出 task 被 `CheckedContinuation` 唤醒，按 64 包分批，失败重试 8 次、间隔 `50µs × attempt`。
+- **背压**：Anywhere 的 `PacketFlowBridge` 先接收整批，再检查 2 MiB 高水位，降到半水位才恢复读取。高水位是暂停阈值，不是硬上限。本项目已在[当前批处理完后再发起下一次读取](../ne/Merged/Core/PacketDispatcher.swift#L1423)，仍需看下游是否接得住。
+- **批处理**：Anywhere 会合并批次，写队列入队有锁，并非无锁逐包处理。本项目 `bae162a` 回滚的是导致启动后流量停滞的一次写入实现，不是所有批处理都不可用的证据。
+- **桥接**：`readPacketsWithCompletionHandler:` 与 `writePackets:withProtocols:` 均声明在 Apple SDK 的公开头 `NEPacketTunnelFlow.h`。直接调用 ObjC IMP 的问题是类型签名和维护成本；是否能降低实际开销，要用完整链路测量。
 
 ### 4. 路由匹配：tier + 冻结 matcher
 
@@ -127,7 +111,7 @@ if entry.verdictVersion == domainRouter.currentRulesVersion {
 }
 ```
 
-规则一变版本号加一，旧缓存自动失效。本项目 `FakeIPPool` 目前没有这个，每次都要重查规则表。**加一个 version 字段成本极低。**
+规则一变版本号加一，可使旧的域名匹配结果失效。本项目每包反查假 IP，但[已钉住出站的流跳过规则匹配](../ne/Merged/Core/PacketDispatcher.swift#L1254)。新流还可能按端口和协议分流，不能仅按域名缓存最终出站。
 
 ### 5. 假 IP 池：偏移编码 + LRU
 
@@ -144,15 +128,13 @@ for i in 0..<capacity {
 }
 ```
 
-线性探测、池满返回 nil（SERVFAIL）、明确不回收。两者在池满时的行为不同——本项目是「保证长连接不被抢地址」，Anywhere 是「淘汰最久未用」。**各有道理，不要盲目替换**；但偏移编码本身无争议，可以换。
+本项目[已按 `base + idx` 生成候选地址](../ne/Merged/Net/DnsProxy.swift#L63)，探测用于跳过已占用地址；换整数表示不会消除池满扫描。池满时本项目返回 SERVFAIL，保留已有映射；Anywhere 淘汰最久未用项。是否回收应按长连接和应用 DNS 缓存的实际需要决定。
 
 ### 6. UDP：挂起等解析 + ICMP 告诉真相
 
-UDP 首包只有 IP 没有域名。做法是**把数据报挂起、等域名解析完成后重放**，并有 32 KiB / 64 条双重上限，超限就放弃挂起。
+Anywhere 的 `ConnectionRouter` 在域名已知、但匹配 IP 规则所需的真实 IP 未知时，可让 `UDPPlane` 暂存报文等待解析。不是所有 UDP 首包都需要等待反查域名。已有流超字节额度时丢当前报文；新流遇挂起表满时继续路由。
 
-**阻断 QUIC 返回 ICMP Port Unreachable，而不是静默丢包**，并记 30 秒 block 墓碑（上限 256）。客户端会立刻回退到 HTTP/2，而不是干等。
-
-本项目的 HY2 UDP 有类似的 5-tuple → flow 映射，但缺「等域名」这一步（假 IP 场景下目标可能只有假地址）。值得对照检查。
+Anywhere 阻断 QUIC 时可返回 ICMP Port Unreachable，以便客户端尽早尝试其他传输；是否回退由客户端决定。本项目的 IPv4 流式出站已有针对 UDP/443 的拒绝路径，假地址场景需验收 ICMP 引用的原始报文，见第四节。
 
 `UDPFlow` 用 actor，生命周期分四支：bypass（直连）/ multiplexer（共享 QUIC 会话）/ shadowsocks / proxyClient。**按协议能力选路径，而不是一条路走到底。**
 
@@ -185,17 +167,13 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 
 以下都是从代码结构识别出的**真实设计债**，不是理论风险。
 
-### 坑 1：TCP 没有拥塞控制（最严重的架构缺口）
+### 观察 1：本机 TCP 段的发送窗口不等于公网拥塞窗口
 
 它的 `AnywhereIP` 完整实现了 TCP 语义（窗口缩放、RTO 退避、persist probe），但**没有 cwnd、没有 ssthresh、没有慢启动**。全包搜索 `congest|cwnd|ssthresh|slow.?start` 零命中，发送只受对端通告窗口限制。
 
 丢包只走固定退避表 `[1,2,3,4,5,6,7,7,...]`，最多重传 8 次，无窗口收缩。
 
-- **为什么它能接受**：隧道内那一段（本机 → 对端）几乎不丢包。
-- **为什么危险**：TCP 是兜底路径。一旦真实链路丢包，会持续灌满窗口，自我拥塞崩溃。
-- 它自己在 QUIC 上实现了 BBR / CUBIC / Brutal，说明这是**取舍而非疏忽**。
-
-**本项目若自研栈，这一项绝对不能省。**
+上述行为属于应用到用户态栈的本机 TCP 段。直连时 Anywhere 另建 `TCPTransport`，公网侧由系统 `NWConnection` 承担；本机栈缺少 `cwnd` 不能推出公网丢包必然导致拥塞崩溃。应按各段实际承担的传输评估。
 
 ### 坑 2：两套缓冲账本语义相反、互不感知
 
@@ -247,23 +225,25 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 
 ## 四、对本项目的可行动清单
 
-按性价比排序：
+2026-11-18 复核，基线为本项目 `c756a0c`、Anywhere `8b1ec05` 和 mihomo `v1.19.34`。下列是待验证或待修事项，不是已完成的修复。
 
-| # | 动作 | 依据 | 成本 | 收益 |
-|---|---|---|---|---|
-| 1 | `FakeIPPool` 加版本号缓存 | 规则变更自动失效 | 低 | 省每包规则查询 |
-| 2 | `FakeIPPool` 换偏移编码 | `ip32 = base + offset` | 低 | 去掉线性探测 |
-| 3 | 加全局缓冲账本（**只一套**） | 字节记账 + 超限驱逐 | 中 | 内存可预测 |
-| 4 | 读端改纯拉 + 字节暂停 | `deliver` 返回 false 就不继续读 | 中 | 重做批处理失败的问题 |
-| 5 | 试私有 selector 绕过装箱 | `readPacketsWithCompletionHandler:` | 低（先量） | 降单次调用成本 |
-| 6 | 握手前 `synFilter` | 需改 hev 或自研栈 | 高 | 省握手往返 |
-| 7 | MITM | 16,178 行参照 | 极高 | 应用层可观测性 |
+### 先验连接身份：两种相互独立的冲突
 
-**第 4、5 项最值得先试**：它们直接针对 `bae162a` 回滚的那个问题，且不需要改架构。
+| 位置 | 源码能确认什么 | 验收方法 |
+|---|---|---|
+| 出站：包 → hev → SOCKS | 分流时能区分客户端连接，但[提示表](../ne/Merged/Core/StreamProxyEngine.swift#L92)按目的 `host:port` 合并域名、策略和规则。SOCKS 端用它[决定实际拨号目标和直连分支](../ne/Merged/Core/StreamProxyEngine.swift#L885)。同一引擎内并发连接同一 CDN `IP:443` 时，提示可能串用。 | 让两个域名共享一个真实 IP，指定不同策略，并发建立 TCP 连接；从两个受控出口核实各自收到的目标域名和连接。不要仅检查请求日志。交接双方必须能识别同一条原始流，只改字典键不够。 |
+| 回程：真实 IP → 客户端假 IP | 去程在地址改写后仍[用原包登记五元组](../ne/Merged/Core/PacketDispatcher.swift#L1327)，键含假 IP；回程[用真实源 IP 查流](../ne/Merged/Core/PacketDispatcher.swift#L664)，未命中便按真实 IP 查，而该表[保留首次映射](../ne/Merged/Core/PacketDispatcher.swift#L1473)。 | 两个假 IP 指向同一真实 IP，以不同源端口并发收发；逐流校验回包源地址是客户端当初连接的假 IP。另测地址转换后五元组完全相同的情形，此时仅统一键格式不足以区分流。 |
 
-第 1、2 项是纯机械改动，风险最低。
+以上是静态确认的键和调用路径；并发错拨或回包错配尚未做端到端复现。mihomo 可借鉴的是 `tunnel/tunnel.go:289` 的 `preHandleMetadata`：反查命中后将域名放进当前连接的 `Metadata`，确认为假地址时清掉 `DstIP`，缺少映射则显式报错。Anywhere 可借鉴的是直接交付流对象，使裁决能随连接传递。这两种做法都不要求三层隧道也改成流式接口。
 
-第 7 项要先回答一个战略问题：**要不要为了 MITM 引入「系统代理入口」那半边**。`ARCHITECTURE.md` 已记录过那条路会撞上 TUN 回环，且与当前「不接管系统代理」的取向有张力。在回答之前，不该动工。
+### 再验拒绝响应和 DNS 报文边界
+
+- **TCP / UDP 拒绝**：对[现有构造函数](../ne/Merged/Net/RejectResponder.swift#L45)做离线检查：普通 `SYN seq=100` 得到 `RST`，而客户端需要 `RST|ACK, ack=101`。IPv4 假地址还会对[改写后的包构造 RST 或 ICMP](../ne/Merged/Core/PacketDispatcher.swift#L1343)；[IPv6 的 REJECT](../ne/Merged/Core/PacketDispatcher.swift#L1201)目前静默丢弃。验收看客户端是否立即收到属于原连接的错误，UDP 还要核对 ICMP 引用的原始目的地址。
+- **DoT 分段读取**：[收包逻辑](../ne/Merged/Net/DnsProxy.swift#L705)只调用一次 `receive`；合法响应可能先到两个长度字节，再分段到达正文。验收覆盖分段读满成功、正文提前 EOF 失败。上游健康探测通过不能替代这项测试，连接复用也不是其修复手段。
+
+### 最后量完整 TUN 链路
+
+先记录[非阻塞 socketpair 发送](../ne/Merged/Core/StreamProxyEngine.swift#L411)的失败次数及 errno，再测短连接建立延迟、并发下丢包和 CPU。只有确定哪个环节受限后，才决定是否调整背压、桥接方式或移除本地 SOCKS。MITM 是单独的产品决策：Anywhere 从 TUN 接受流后即可启动 MITM，并不要求接管系统代理。
 
 ---
 
@@ -273,15 +253,17 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 |---|---|---|
 | TCP 栈 | 自研 `AnywhereIP` 4,089 行（**无拥塞控制**） | hev / lwIP（C 库） |
 | 连接交接 | 直接给 `Stream` 对象 | 内部 SOCKS5 + socketpair |
-| 握手前判定 | `synFilter` 三态 | 无 |
+| 握手前判定 | 栈内 `synFilter` 三态 | 可在包层按已知信息拒绝 SYN；不是栈内准入钩子 |
 | 假 IP | 偏移编码 + LRU | 顺序探测 + 不回收 |
 | 缓冲账本 | 两套（16 MiB + 6 MiB，互相独立） | 无全局账本 |
 | 连接上限 | 128（TCP/UDP 各） | 本地代理 256；流式引擎**只统计不限制** |
 | TLS | 自研 7,701 行（35 文件），含 ECH + ML-KEM | 系统 Security + 静态链接的 BoringSSL（`Vendor/SDPTransport`，35MB）；`ne/` 内自写 TLS 相关仅 610 行 |
 | QUIC | 自研 11,383 行（Sources 11,359），BBR/CUBIC/Brutal | SwiftQUIC 目录 8,260 行 |
 | MITM | 有（16,178 行） | **无** |
-| 协议数 | 9 | 20+ |
+| 协议覆盖 | 按该版本实现统计 | 区分 lite/full、原生实现与实际通过互操作验证的协议，不以配置类型数直接排名 |
 | 平台 | iOS / iPadOS / macOS / tvOS | 仅 macOS 26+ / arm64 |
-| 许可证 | GPLv3 | 自有，可闭源 |
+| 许可证 | GPLv3 | 区分构建产物；含 mihomo 的 full 不适用 lite 的闭源分发结论，见[许可证审计](LICENSE-AUDIT.md) |
 
-**结论**：协议的广度本项目占优；应用层可观测性（MITM / 脚本）是明确的代际差距，且是架构选择导致的、不是工作量问题。隧道与 TCP 栈本身，两者的实现代际接近，差距集中在「少一跳」和「握手前判定」两个具体设计上。
+**证据边界**：Anywhere 和 mihomo 的上述行为可核对源码。本机 Surge 样本是 iOS 5.23.0（3867）的 Packet Tunnel 扩展；二进制能确认部分库标记，不能仅凭字符串证明其拨号路径不经本地 SOCKS，也不能由此排名吞吐。
+
+**结论**：本项目保留三层隧道、流式 TCP 和原生 UDP 分路。先验证连接身份和回包正确性，再量额外交接的成本。MITM / 脚本是可选择的产品能力，不是数据面代际或性能的指标。
