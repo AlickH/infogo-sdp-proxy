@@ -297,7 +297,12 @@ final class PacketDispatcher {
         // 上游只配置一个（如 8.8.8.8）时，它偶尔响应慢就足以让整机解析
         // 卡顿——并发查询只有在一方先回来时才有意义，单上游没有冗余。
         // 223.5.5.5 是国内可达性最稳的公共 DNS 之一。
-        if !upstream.contains("223.5.5.5") { upstream.append("223.5.5.5") }
+        // 用户显式配置了上游时，列表必须原样使用：再偷偷追加 223.5.5.5
+        // 会让「我只想用加密 DNS」失效，也会让并发查询混入用户没选的
+        // 解析器。只有没有用户配置时才补默认备用。
+        if custom.isEmpty && !upstream.contains("223.5.5.5") {
+            upstream.append("223.5.5.5")
+        }
         if upstream.isEmpty { upstream = ["223.5.5.5", "8.8.8.8"] }
         lock.lock()
         dnsUpstreams = upstream

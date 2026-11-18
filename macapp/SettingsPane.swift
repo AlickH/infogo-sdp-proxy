@@ -56,7 +56,7 @@ struct SettingsPane: View {
             } header: {
                 Text("DNS")
             } footer: {
-                Text("留空使用引擎/系统默认。支持 IP、tls://、https://；改后重连隧道生效。")
+                Text("留空使用引擎/系统默认。支持 IP、tls://、https://、quic://；多个用逗号分隔，改后重连隧道生效。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
