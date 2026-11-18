@@ -27,7 +27,7 @@
 | 只用系统组件 | `Form(.grouped)`、系统工具栏、系统按钮；不自造颜色与材质 |
 | 改动前先提交 | 工作区保持干净 |
 | 远程通路不可中断 | 用户经**官方 Tailscale App** 远程；配置里 `IP-CIDR,100.64.0.0/10` 会劫持它 |
-| SDP 隧道保持关闭 | 用户要求「不启动通道，让 Surge 接管」 |
+| SDP 隧道保持关闭 | **历史约束（当时）**：用户要求「不启动通道，让 Surge 接管」。此定位已废弃——当前 App 是自包含完整客户端，分流由自己完成，不再依赖 Surge |
 | 新增文件要 `xcodegen generate` | `SDP.xcodeproj` 是 gitignore 的生成物 |
 | NE 内存预算 | macOS 实测 47–51MB 无压力；iOS 约 15MB，移植会被 jetsam 杀 |
 

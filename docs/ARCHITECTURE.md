@@ -241,6 +241,15 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 
 不提供 LAN 监听，也不提供对外的 SOCKS5 端口。连接建立后还会再检查来源是否为回环，防止系统/API 把 socket 绑到通配地址时变成开放代理。最大并发 256，头部读取 10 秒超时。
 
+**这两个端口是「本机接入点」，不是「把分流外包出去」的接口。** 它们复用
+`RuleEngine` 做与 TUN 路径完全相同的判定（`openUpstream` → `matchedRule`），
+所以出口选择一致。存在意义只有两个：让只认显式代理、不认系统代理的程序
+能进来；以及在没有 TUN 的条件下单独验证分流结果。
+
+**端口是硬编码的**（`LocalProxyServer.port` / `.socksPort`），主 App 配置里的
+`listen` / `http_listen` 字段当前不被消费——改它们不会生效。若要变成可配，
+必须同时改 NE 侧读取方式（从共享配置取端口），否则只会误导。
+
 ## macOS 系统代理的 per-service 残留
 
 当前版本不再把代理写进 `NETunnelProviderProtocol.proxySettings`，而是在 provider 运行时通过 `NEPacketTunnelNetworkSettings.proxySettings` 下发/撤销。
