@@ -57,6 +57,29 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         }
         client.openStream(target: addr, queue: queue, completion: completion)
     }
+
+    /// AnyTLS 的 UDP 走 UOT（UDP-over-TCP）：先开一条到
+    /// `sp.v2.udp-over-tcp.arpa:0` 的 AnyTLS 流，再按 sing-box 的 UOT 帧承载
+    /// 目标地址和载荷。服务端（mihomo / sing-box / anytls-go）在 sing handler
+    /// 里识别这个 magic host。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
+        guard let target = SOCKS5Address.encode(host: AnyTLSUOT.magicAddress, port: 0)
+        else { return nil }
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = AnyTLSStreamBox()
+        client.openStream(target: target, queue: queue) { result in
+            if case .success(let stream) = result { box.stream = stream }
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 5) == .success,
+              let stream = box.stream else {
+            return nil
+        }
+        return AnyTLSUDPTransport(stream: stream, initialHost: host,
+                                  initialPort: port, queue: queue)
+    }
 }
 
 /// 一个节点上的会话池：优先复用已有会话，没有可用的才新建 TLS。
@@ -478,6 +501,202 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
         } else if eof {
             pendingReceive = nil
             completion(nil, true, nil)
+        }
+    }
+}
+
+
+// MARK: - UOT（UDP-over-TCP）
+
+private final class AnyTLSStreamBox: @unchecked Sendable {
+    var stream: ProxyStream?
+}
+
+/// sing-box 的 UOT 帧格式：
+///   Request:  isConnect(1) + AddrPort
+///   Packet:   AddrPort + length(2, big-endian) + payload
+/// AddrPort 的 family byte 与 SOCKS5 不同：0x00 IPv4、0x01 IPv6、0x02 FQDN。
+private enum AnyTLSUOT {
+    static let magicAddress = "sp.v2.udp-over-tcp.arpa"
+
+    static func encodeAddress(host: String, port: UInt16) -> Data? {
+        var out = Data()
+        if let v4 = IPv4Address(host) {
+            out.append(0x00)
+            out.append(contentsOf: v4.rawValue)
+        } else if let v6 = IPv6Address(host) {
+            out.append(0x01)
+            out.append(contentsOf: v6.rawValue)
+        } else {
+            let name = Array(host.utf8)
+            guard name.count <= 255 else { return nil }
+            out.append(0x02)
+            out.append(UInt8(name.count))
+            out.append(contentsOf: name)
+        }
+        out.append(UInt8(port >> 8))
+        out.append(UInt8(port & 0xff))
+        return out
+    }
+
+    static func decodeAddress(_ bytes: [UInt8], offset: inout Int) -> (String, UInt16)? {
+        guard offset < bytes.count else { return nil }
+        let family = bytes[offset]
+        offset += 1
+        let host: String
+        switch family {
+        case 0x00:
+            guard offset + 4 <= bytes.count else { return nil }
+            host = "\(bytes[offset]).\(bytes[offset+1]).\(bytes[offset+2]).\(bytes[offset+3])"
+            offset += 4
+        case 0x01:
+            guard offset + 16 <= bytes.count else { return nil }
+            var addr = in6_addr()
+            withUnsafeMutableBytes(of: &addr) { dst in
+                for i in 0..<16 { dst[i] = bytes[offset+i] }
+            }
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+            host = String(cString: buf)
+            offset += 16
+        case 0x02:
+            guard offset < bytes.count else { return nil }
+            let length = Int(bytes[offset])
+            offset += 1
+            guard offset + length <= bytes.count else { return nil }
+            host = String(decoding: bytes[offset..<(offset + length)], as: UTF8.self)
+            offset += length
+        default:
+            return nil
+        }
+        guard offset + 2 <= bytes.count else { return nil }
+        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset+1])
+        offset += 2
+        return (host, port)
+    }
+
+    static func decodePacket(_ data: inout Data) -> (payload: Data, address: String)? {
+        let bytes = [UInt8](data)
+        var offset = 0
+        guard let (host, port) = decodeAddress(bytes, offset: &offset) else { return nil }
+        guard offset + 2 <= bytes.count else { return nil }
+        let length = Int(bytes[offset]) << 8 | Int(bytes[offset+1])
+        offset += 2
+        guard offset + length <= bytes.count else { return nil }
+        let payload = Data(bytes[offset..<(offset + length)])
+        data = Data(bytes[(offset + length)...])
+        let address = host.contains(":") && !host.hasPrefix("[")
+            ? "[\(host)]:\(port)" : "\(host):\(port)"
+        return (payload, address)
+    }
+
+}
+
+/// 一条 UOT 关联：一个 AnyTLS 流承载多个 UDP 目标，5-tuple 由上层
+/// `UDPFlow` 管理。首次 send 时把 UOT Request 和数据帧合并发出，避免
+/// “请求还没写、数据先到”的竞态。
+private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let stream: ProxyStream
+    private let initialHost: String
+    private let initialPort: UInt16
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [(Data, String)] = []
+    private var buffer = Data()
+    private var requestSent = false
+    private var closed = false
+    private var failure: Error?
+
+    init(stream: ProxyStream, initialHost: String, initialPort: UInt16,
+         queue: DispatchQueue) {
+        self.stream = stream
+        self.initialHost = initialHost
+        self.initialPort = initialPort
+        self.queue = queue
+        stream.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.lock.lock()
+            if self.failure == nil { self.failure = error }
+            self.closed = true
+            self.lock.unlock()
+            self.semaphore.signal()
+        }
+        readNext()
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        guard payload.count <= 65535 else {
+            return DialerError.badConfig("UOT payload 超过 65535 字节")
+        }
+        guard let address = AnyTLSUOT.encodeAddress(host: host, port: port)
+        else { return DialerError.badConfig("UOT 目标地址过长") }
+        var frame = Data()
+        lock.lock()
+        if closed { lock.unlock(); return DialerError.transport("UOT 关联已关闭") }
+        if !requestSent {
+            // UOT Request 用的是 M.SocksaddrSerializer（SOCKS5 ATYP 0x01/0x04/0x03），
+            // 而 UOT Packet 用的是 uot.AddrParser（0x00/0x01/0x02）；两者不能混用。
+            guard let initial = SOCKS5Address.encode(host: initialHost,
+                                                     port: initialPort) else {
+                lock.unlock()
+                return DialerError.badConfig("UOT 初始目标地址无效")
+            }
+            requestSent = true
+            frame.append(0)          // isConnect = false：每条 packet 带目标地址
+            frame.append(contentsOf: initial)
+        }
+        lock.unlock()
+        frame.append(address)
+        frame.append(UInt8(payload.count >> 8))
+        frame.append(UInt8(payload.count & 0xff))
+        frame.append(payload)
+        stream.send(frame) { [weak self] error in
+            if error != nil { self?.close() }
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock(); defer { lock.unlock() }
+        guard !replies.isEmpty else { return nil }
+        return replies.removeFirst()
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        stream.cancel()
+        semaphore.signal()
+    }
+
+    private func readNext() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        lock.unlock()
+        stream.receive(maximumLength: 65535) { [weak self] data, done, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.lock.lock()
+                self.buffer.append(data)
+                while let packet = AnyTLSUOT.decodePacket(&self.buffer) {
+                    self.replies.append((packet.payload, packet.address))
+                    self.semaphore.signal()
+                }
+                self.lock.unlock()
+            }
+            if error != nil || done {
+                self.lock.lock()
+                if self.failure == nil, let error { self.failure = error }
+                self.closed = true
+                self.lock.unlock()
+                self.semaphore.signal()
+                return
+            }
+            self.readNext()
         }
     }
 }
