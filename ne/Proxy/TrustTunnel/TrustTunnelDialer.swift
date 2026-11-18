@@ -22,8 +22,14 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     private let configError: String?
 
     private let lock = NSLock()
-    private var client: HTTP2Client?
-    private var h3Client: TrustTunnelH3Client?
+    /// 连接池。默认 1 条，`max-connections` 可调；每条约 H2/H3 连接可承载多 stream。
+    private var clients: [HTTP2Client] = []
+    private var h3Clients: [TrustTunnelH3Client] = []
+    private var roundRobin = 0
+    private let maxConnections: Int
+    private let healthCheckEnabled: Bool
+    private var healthTimer: DispatchSourceTimer?
+    private let healthQueue = DispatchQueue(label: "trusttunnel.health")
 
     private static let logPrefix = "trusttunnel"
 
@@ -50,6 +56,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             error = "trusttunnel 需要 server"
         } else if port == 0 {
             error = "trusttunnel 需要 port"
+        } else if !fingerprint.isEmpty {
+            // 不静默忽略：传了指纹但没实现，节点会按系统 TLS 连接，行为不符。
+            error = "trusttunnel client-fingerprint=\(fingerprint) 尚未实现"
+        } else if !ech.isEmpty {
+            error = "trusttunnel ech-opts 尚未实现"
         } else {
             error = TrustTunnelProtocol.alpnValidationError(
                 configured: alpn, quic: quic)
@@ -67,6 +78,26 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         self.clientFingerprint = fingerprint
         self.echOptions = ech
         self.configError = error
+        let maxConnections = Int((config["max-connections"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 1
+        self.maxConnections = min(max(1, maxConnections), 16)
+        self.healthCheckEnabled = config.bool("health-check")
+        if healthCheckEnabled {
+            startHealthTimer()
+        }
+    }
+
+    deinit {
+        healthTimer?.cancel()
+        healthTimer = nil
+        lock.lock()
+        let h2 = clients
+        let h3 = h3Clients
+        clients.removeAll()
+        h3Clients.removeAll()
+        lock.unlock()
+        for c in h2 { c.close() }
+        for c in h3 { c.close() }
     }
 
     static func supports(config: [String: String],
@@ -80,6 +111,14 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         if let error = TrustTunnelProtocol.alpnValidationError(
             configured: alpn, quic: quic) {
             Diag.log("trusttunnel", error + "；节点拒绝注册")
+            return false
+        }
+        if !(config["client-fingerprint"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
+            Diag.log("trusttunnel", "client-fingerprint 尚未实现；节点拒绝注册")
+            return false
+        }
+        if !(config["ech-opts"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
+            Diag.log("trusttunnel", "ech-opts 尚未实现；节点拒绝注册")
             return false
         }
         return true
@@ -128,13 +167,6 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             queue.async { completion(.failure(DialerError.badConfig(configError))) }
             return
         }
-        if !clientFingerprint.isEmpty {
-            Diag.log(Self.logPrefix, "client-fingerprint 尚未实现，已忽略（连接仍用系统 TLS）")
-        }
-        if !echOptions.isEmpty {
-            Diag.log(Self.logPrefix, "ech-opts 尚未实现，已忽略")
-        }
-
         let connectAuthority = authority
             ?? TrustTunnelProtocol.authority(host: host, port: port)
         if quic {
@@ -188,38 +220,120 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// 按 `max-connections` 懒创建 H2 连接，轮询复用。
     private func preparedClient() -> HTTP2Client {
         lock.lock()
-        defer { lock.unlock() }
-        if let client { return client }
-        let fresh = HTTP2Client(host: server, port: port, sni: sni,
-                                privateKeyDER: nil, certificateDER: nil,
-                                pinnedServerKeyDER: nil,
-                                skipVerify: skipCertVerify)
-        fresh.onFailure = { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock()
-            if self.client === fresh { self.client = nil }
-            self.lock.unlock()
+        if clients.count < maxConnections {
+            let fresh = HTTP2Client(host: server, port: port, sni: sni,
+                                    privateKeyDER: nil, certificateDER: nil,
+                                    pinnedServerKeyDER: nil,
+                                    skipVerify: skipCertVerify)
+            fresh.onFailure = { [weak self] _ in self?.dropH2(fresh) }
+            clients.append(fresh)
         }
-        client = fresh
-        return fresh
+        let index = roundRobin % clients.count
+        roundRobin &+= 1
+        let selected = clients[index]
+        lock.unlock()
+        return selected
     }
 
     private func preparedH3Client() -> TrustTunnelH3Client {
         lock.lock()
-        defer { lock.unlock() }
-        if let h3Client { return h3Client }
-        let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
-                                        skipVerify: skipCertVerify)
-        fresh.onFailure = { [weak self] _ in
-            guard let self else { return }
-            self.lock.lock()
-            if self.h3Client === fresh { self.h3Client = nil }
-            self.lock.unlock()
+        if h3Clients.count < maxConnections {
+            let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
+                                            skipVerify: skipCertVerify)
+            fresh.onFailure = { [weak self] _ in self?.dropH3(fresh) }
+            h3Clients.append(fresh)
         }
-        h3Client = fresh
-        return fresh
+        let index = roundRobin % h3Clients.count
+        roundRobin &+= 1
+        let selected = h3Clients[index]
+        lock.unlock()
+        return selected
+    }
+
+    private func dropH2(_ client: HTTP2Client) {
+        lock.lock()
+        clients.removeAll { $0 === client }
+        lock.unlock()
+        client.close()
+    }
+
+    private func dropH3(_ client: TrustTunnelH3Client) {
+        lock.lock()
+        h3Clients.removeAll { $0 === client }
+        lock.unlock()
+        client.close()
+    }
+
+    private func startHealthTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: healthQueue)
+        timer.schedule(deadline: .now() + 7, repeating: 7)
+        timer.setEventHandler { [weak self] in self?.runHealthCheck() }
+        timer.resume()
+        healthTimer = timer
+    }
+
+    private func runHealthCheck() {
+        lock.lock()
+        let h2 = clients
+        let h3 = h3Clients
+        lock.unlock()
+        for client in h2 { checkH2(client) }
+        for client in h3 { checkH3(client) }
+    }
+
+    private func checkH2(_ client: HTTP2Client) {
+        let headers = TrustTunnelProtocol.extraConnectHeaders(
+            username: username, password: password, userAgent: "macOS SDP")
+        client.openConnect(authority: TrustTunnelProtocol.healthCheckMagicAddress,
+                           extraHeaders: headers) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure:
+                self.dropH2(client)
+            case .success(let request):
+                request.install(
+                    onHeaders: { fields in
+                        let status = fields.first { $0.0 == ":status" }
+                            .flatMap { Int($0.1) } ?? 0
+                        request.cancel()
+                        if !TrustTunnelProtocol.isSuccessStatus(status) {
+                            self.dropH2(client)
+                        }
+                    },
+                    onBody: { _ in },
+                    onFailure: { _ in self.dropH2(client) },
+                    onFinish: {})
+            }
+        }
+    }
+
+    private func checkH3(_ client: TrustTunnelH3Client) {
+        let headers = TrustTunnelProtocol.h3ConnectHeaders(
+            authority: TrustTunnelProtocol.healthCheckMagicAddress,
+            username: username, password: password, userAgent: "macOS SDP")
+        client.openConnect(headers: headers) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure:
+                self.dropH3(client)
+            case .success(let request):
+                request.install(
+                    onHeaders: { fields in
+                        let status = fields.first { $0.0 == ":status" }
+                            .flatMap { Int($0.1) } ?? 0
+                        request.cancel()
+                        if !TrustTunnelProtocol.isSuccessStatus(status) {
+                            self.dropH3(client)
+                        }
+                    },
+                    onBody: { _ in },
+                    onFailure: { _ in self.dropH3(client) },
+                    onFinish: {})
+            }
+        }
     }
 }
 
@@ -349,6 +463,10 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    func close() {
+        queue.async { self.h3.close() }
     }
 
     private func fail(_ error: Error) {
