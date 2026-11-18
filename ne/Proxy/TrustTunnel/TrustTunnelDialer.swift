@@ -238,8 +238,12 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             return
         }
         openCompletion = completion
-        let item = DispatchWorkItem { [weak self] in
-            self?.fail(DialerError.transport("TrustTunnel CONNECT 超时"))
+        // 必须强持有 self：在 CONNECT 响应到达前，调用方还没有拿到
+        // ProxyStream，没有任何强引用持有这条流。用 weak 会在 openStream
+        // 返回后立刻释放，响应头回调永远不触发，表现为 10 秒超时。
+        // 成功/fail 都会 cancel 并清空 timeoutWorkItem，随后解除引用。
+        let item = DispatchWorkItem { [self] in
+            self.fail(DialerError.transport("TrustTunnel CONNECT 超时"))
         }
         timeoutWorkItem = item
         lock.unlock()
@@ -364,10 +368,24 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
-        let already = finished || failure != nil
+        let alreadyClosed = finished || failure != nil
         finished = true
+        let open = openCompletion
+        openCompletion = nil
+        let waiting = self.waiting
+        self.waiting = nil
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
         lock.unlock()
-        if !already { request.cancel() }
+        // 明确取消也要把在途的 open / receive 回调唤醒，否则调用方
+        // 会永久挂住；HTTP2Request.cancel 只发 RST_STREAM，不会回调。
+        queue.async {
+            if let open {
+                open(.failure(DialerError.transport("TrustTunnel 连接已取消")))
+            }
+            waiting?(nil, true, nil)
+        }
+        if !alreadyClosed { request.cancel() }
     }
 }
 
