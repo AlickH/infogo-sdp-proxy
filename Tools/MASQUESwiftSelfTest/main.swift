@@ -172,9 +172,11 @@ let tcpPort = UInt16(args[5]) ?? 0
 let udpPort = UInt16(args[6]) ?? 0
 let total = Int(args[7]) ?? 0
 let networkArg = args.count > 8 ? args[8].lowercased() : "h3-l4proxy"
+// 第 10 个参数是脚本起的 TCP DNS 应答器端口（0 表示不跑 remote-dns 正向用例）。
+let dnsPort = UInt16(args.count > 9 ? args[9] : "0") ?? 0
 
 /// 跨线程传一个结果字符串（Swift 6 的 @Sendable 闭包不允许捕获可变 var）。
-final class H2ProbeResult: @unchecked Sendable {
+final class ProbeResult: @unchecked Sendable {
     private let lock = NSLock()
     private var message: String?
     func set(_ value: String) { lock.lock(); message = value; lock.unlock() }
@@ -202,7 +204,7 @@ func runH2UDPTest() -> Never {
     let dialer = MASQUEDialer(name: "test-h2", config: config, maps: [:])
 
     let connectDone = DispatchSemaphore(value: 0)
-    let connectResult = H2ProbeResult()
+    let connectResult = ProbeResult()
     dialer.connect(host: "127.0.0.1", port: udpPort, queue: queue) { result in
         switch result {
         case .failure(let error):
@@ -265,6 +267,102 @@ if networkArg == "h2" {
     runH2UDPTest()
 }
 
+// ── 选项校验：注册阶段（supports）对非法/未实现值明确拒绝 ──────────────
+//
+// 这些用例不需要连通，纯配置判定；拒绝原因由 MASQUEDialer.supports 里的
+// Diag.log 打到 stderr，脚本会抽查其中几条。
+func runOptionValidationTests() {
+    let base: [String: String] = [
+        "server": server,
+        "port": String(port),
+        "private-key": clientPrivateKey,
+        "public-key": serverPublicKey,
+        "network": "h3-l4proxy",
+    ]
+    var failures = 0
+
+    func expect(_ label: String, _ overrides: [String: String], accepted: Bool) {
+        var config = base
+        for (key, value) in overrides { config[key] = value }
+        let supported = MASQUEDialer.supports(config: config)
+        if supported == accepted {
+            print("PASS supports(\(label)) == \(accepted)")
+        } else {
+            print("FAIL supports(\(label)) == \(supported)（期望 \(accepted)）")
+            failures += 1
+        }
+    }
+
+    expect("默认配置", [:], accepted: true)
+    expect("congestion-controller=newreno",
+           ["congestion-controller": "newreno"], accepted: true)
+    expect("congestion-controller=new_reno（mihomo 写法）",
+           ["congestion-controller": "new_reno"], accepted: true)
+    expect("cwnd=64", ["cwnd": "64"], accepted: true)
+    expect("cc=newreno+cwnd=64",
+           ["congestion-controller": "newreno", "cwnd": "64"], accepted: true)
+    expect("remote-dns-resolve+dns",
+           ["remote-dns-resolve": "true", "dns": "127.0.0.1:5353"],
+           accepted: true)
+
+    expect("congestion-controller=brutal（无速率来源）",
+           ["congestion-controller": "brutal"], accepted: false)
+    expect("congestion-controller=bbr（无 BBR 实现）",
+           ["congestion-controller": "bbr"], accepted: false)
+    expect("congestion-controller=cubic（未实现）",
+           ["congestion-controller": "cubic"], accepted: false)
+    expect("congestion-controller=quic（未知值）",
+           ["congestion-controller": "quic"], accepted: false)
+    expect("bbr-profile=standard（没有 BBR）",
+           ["bbr-profile": "standard"], accepted: false)
+    expect("cwnd=0", ["cwnd": "0"], accepted: false)
+    expect("cwnd=1（小于 RFC 9002 最小窗口）", ["cwnd": "1"], accepted: false)
+    expect("cwnd=abc", ["cwnd": "abc"], accepted: false)
+    expect("cwnd=20000（超上限）", ["cwnd": "20000"], accepted: false)
+    expect("remote-dns-resolve 但无 dns",
+           ["remote-dns-resolve": "true"], accepted: false)
+    expect("dns 但无 remote-dns-resolve",
+           ["dns": "1.1.1.1"], accepted: false)
+    expect("dns=tls://1.1.1.1（只支持明文 IP DNS）",
+           ["remote-dns-resolve": "true", "dns": "tls://1.1.1.1"],
+           accepted: false)
+    expect("mtu=500（太小）", ["mtu": "500"], accepted: false)
+    expect("mtu=1280（L4 不适用）", ["mtu": "1280"], accepted: false)
+    expect("ip-stack=gvisor（未实现）", ["ip-stack": "gvisor"], accepted: false)
+    expect("ip-stack=system（L4 不适用）", ["ip-stack": "system"], accepted: false)
+
+    // init 也要拒绝：connect 必须拿到含具体原因的 badConfig，而不是建连。
+    var badConfig = base
+    badConfig["congestion-controller"] = "brutal"
+    let badDialer = MASQUEDialer(name: "bad", config: badConfig, maps: [:])
+    let failureBox = ProbeResult()
+    let done = DispatchSemaphore(value: 0)
+    badDialer.connect(host: "127.0.0.1", port: tcpPort,
+                      queue: DispatchQueue(label: "masque.bad")) { result in
+        if case .failure(let error) = result {
+            failureBox.set(error.localizedDescription)
+        }
+        done.signal()
+    }
+    if done.wait(timeout: .now() + 2) == .timedOut {
+        print("FAIL 非法 cc 的 connect 没有立即失败")
+        failures += 1
+    } else if let failure = failureBox.value, failure.contains("brutal") {
+        print("PASS init 拒绝 brutal: \(failure)")
+    } else {
+        print("FAIL init 拒绝原因不明确: \(failureBox.value ?? "nil")")
+        failures += 1
+    }
+
+    if failures > 0 {
+        print("FAIL masque 选项校验 \(failures) 项不符合预期")
+        exit(2)
+    }
+    print("PASS masque 选项校验（注册阶段明确拒绝 16 项 + 接受 6 项）")
+}
+
+runOptionValidationTests()
+
 let config: [String: String] = [
     "server": server,
     "port": String(port),
@@ -272,6 +370,10 @@ let config: [String: String] = [
     "public-key": serverPublicKey,
     "network": "h3-l4proxy",
     "udp": "true",
+    // 正向：拥塞算法与初始窗口必须真的进 QUIC 连接配置（连接建立后
+    // MASQUEH3Transport 会打出 cc/initial-cwnd 实际值，脚本断言）。
+    "congestion-controller": "newreno",
+    "cwnd": "64",
 ]
 var l3Config = config
 l3Config["network"] = ""
@@ -334,6 +436,46 @@ DispatchQueue.global().async {
 if udpDone.wait(timeout: .now() + 20) == .timedOut {
     print("FAIL swift udp timeout")
     exit(3)
+}
+
+// ── remote-dns-resolve（h3-l4proxy）：域名必须经隧道内 DNS 解析 ─────────
+//
+// 脚本在本机起一个 TCP DNS 应答器（只认 masque-remote-dns.test 这个假域名，
+// 返回 127.0.0.1），并通过 aioquic 服务端的 CONNECT 把 DNS-over-TCP 流
+// 转发过去。域名是 .test 假域名，本地系统 DNS 不可能解析成功。
+if dnsPort > 0 {
+    let remoteDNSConfig: [String: String] = [
+        "server": server,
+        "port": String(port),
+        "private-key": clientPrivateKey,
+        "public-key": serverPublicKey,
+        "network": "h3-l4proxy",
+        "remote-dns-resolve": "true",
+        "dns": "127.0.0.1:\(dnsPort)",
+    ]
+    guard MASQUEDialer.supports(config: remoteDNSConfig) else {
+        print("FAIL supports(remote-dns 正向配置) == false")
+        exit(2)
+    }
+    let remoteDialer = MASQUEDialer(name: "remote-dns", config: remoteDNSConfig,
+                                    maps: [:])
+    let remoteDone = DispatchSemaphore(value: 0)
+    remoteDialer.connect(host: "masque-remote-dns.test", port: tcpPort,
+                         queue: queue) { result in
+        switch result {
+        case .failure(let error):
+            print("FAIL remote-dns connect: \(error.localizedDescription)")
+            remoteDone.signal()
+        case .success(let stream):
+            // 解析出的 127.0.0.1 上跑的是 TCP 回显，验一小段即可。
+            TCPEchoTest(stream: stream, total: 4096, done: remoteDone).start()
+        }
+    }
+    if remoteDone.wait(timeout: .now() + 30) == .timedOut {
+        print("FAIL remote-dns connect 超时")
+        exit(3)
+    }
+    print("PASS remote-dns-resolve 经 CONNECT 隧道解析假域名并连通目标")
 }
 
 print("PASS masque swift dialer + udp transport")

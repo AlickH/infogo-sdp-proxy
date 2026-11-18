@@ -238,7 +238,9 @@ class H2Connection:
                     print(f"UDP_PAYLOAD {len(payload)}B", flush=True)
                 elif stream_id in self.ip_streams:
                     print(f"IP_PACKET {len(payload)}B", flush=True)
-                    self.conn.send_data(stream_id, capsule(0x00, payload),
+                    reply = ipv4_udp_dns_reply(payload)
+                    self.conn.send_data(stream_id,
+                                        capsule(0x00, reply or payload),
                                         end_stream=False)
                 else:
                     print(f"CAPSULE_NO_TARGET stream={stream_id}", flush=True)
@@ -246,6 +248,84 @@ class H2Connection:
                 print(f"CLIENT_CAPSULE type={frame_type} {len(payload)}B",
                       flush=True)
         self.capsule_buffers[stream_id] = buf
+
+
+# CONNECT-IP 自检里「隧道对端的 DNS 服务器」返回的固定 A 记录。
+DNS_ANSWER_IP = bytes([198, 51, 100, 7])
+
+
+def dns_a_response(query):
+    """给一个标准 DNS A 查询构造应答，返回 (响应报文, 查询域名)。"""
+    if len(query) < 12 or int.from_bytes(query[4:6], "big") != 1:
+        return None
+    pos = 12
+    labels = []
+    while pos < len(query):
+        length = query[pos]
+        if length == 0:
+            pos += 1
+            break
+        if length & 0xC0:
+            return None
+        pos += 1
+        if pos + length > len(query):
+            return None
+        labels.append(query[pos:pos + length].decode("ascii", "replace"))
+        pos += length
+    else:
+        return None
+    if pos + 4 > len(query) or int.from_bytes(query[pos:pos + 2], "big") != 1:
+        return None
+    question = query[12:pos + 4]
+    name = ".".join(labels)
+    header = (query[:2] + bytes([0x81, 0x80])
+              + bytes([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]))
+    answer = (b"\xc0\x0c" + bytes([0x00, 0x01, 0x00, 0x01])
+              + int(60).to_bytes(4, "big") + bytes([0x00, 0x04]) + DNS_ANSWER_IP)
+    return header + question + answer, name
+
+
+def ipv4_checksum(header):
+    total = 0
+    for i in range(0, len(header), 2):
+        total += int.from_bytes(header[i:i + 2], "big")
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv4_udp_dns_reply(packet):
+    """把 IPv4/UDP DNS 查询改成服务端应答包；不是 DNS 查询时返回 None。"""
+    if len(packet) < 20 or (packet[0] >> 4) != 4 or packet[9] != 17:
+        return None
+    ihl = (packet[0] & 0x0F) * 4
+    if len(packet) < ihl + 8:
+        return None
+    udp = packet[ihl:]
+    src_port = int.from_bytes(udp[0:2], "big")
+    dst_port = int.from_bytes(udp[2:4], "big")
+    if dst_port != 53:
+        return None
+    result = dns_a_response(udp[8:])
+    if result is None:
+        return None
+    response, name = result
+    udp_reply = (dst_port.to_bytes(2, "big") + src_port.to_bytes(2, "big")
+                 + (8 + len(response)).to_bytes(2, "big")
+                 + bytes([0x00, 0x00]) + response)
+    header = bytearray(packet[:ihl])
+    header[2:4] = (ihl + len(udp_reply)).to_bytes(2, "big")
+    header[8] = 64
+    header[12:16], header[16:20] = packet[16:20], packet[12:16]
+    header[10:12] = b"\x00\x00"
+    header[10:12] = ipv4_checksum(bytes(header)).to_bytes(2, "big")
+    src = ".".join(str(b) for b in packet[12:16])
+    dst = ".".join(str(b) for b in packet[16:20])
+    print(f"IP_DNS_QUERY name={name} from={src}:{src_port} to={dst}:53",
+          flush=True)
+    print(f"IP_DNS_REPLY name={name} A={'.'.join(str(b) for b in DNS_ANSWER_IP)}"
+          f" {len(header) + len(udp_reply)}B to={src}:{src_port}", flush=True)
+    return bytes(header) + udp_reply
 
 
 def main():

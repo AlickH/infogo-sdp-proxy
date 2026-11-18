@@ -68,6 +68,196 @@ func masqueAuthority(_ host: String, _ port: UInt16,
     return "\(name):\(port)"
 }
 
+// MARK: - 节点选项（congestion-controller / cwnd / bbr-profile / mtu / dns）
+
+/// `dns` 里的一条上游（只接受 IP 字面量，可带端口，默认 53）。
+///
+/// mihomo 的 dns.ParseNameServer 还接受 `tls://` / `https://` 等形态；
+/// 本实现只用隧道内的明文 DNS（L4 是 DNS-over-TCP over CONNECT，L3 是
+/// 直接声明隧道 DNS），其余形态没有实现，明确拒绝而不是忽略。
+struct MASQUEDNSServer: Equatable {
+    let host: String
+    let port: UInt16
+
+    init?(raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        var host = text
+        var port: UInt16 = 53
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else { return nil }
+            host = String(text[text.index(after: text.startIndex)..<close])
+            let rest = text[text.index(after: close)...]
+            if !rest.isEmpty {
+                guard rest.hasPrefix(":"),
+                      let parsed = UInt16(rest.dropFirst()) else { return nil }
+                port = parsed
+            }
+        } else if text.filter({ $0 == ":" }).count == 1,
+                  let colon = text.lastIndex(of: ":") {
+            // "1.1.1.1:5353"：IPv6 字面量不加括号时不可能只有一个冒号。
+            let parsedHost = String(text[..<colon])
+            if let parsedPort = UInt16(text[text.index(after: colon)...]) {
+                host = parsedHost
+                port = parsedPort
+            }
+        }
+        guard masqueIsIPLiteral(host), port > 0 else { return nil }
+        self.host = host
+        self.port = port
+    }
+}
+
+/// 选项解析/校验失败的明确原因。
+struct MASQUEOptionError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// 节点的 QUIC 与 CONNECT-IP 选项。
+///
+/// 语义对齐 mihomo `adapter/outbound/masque.go` 的 MasqueOption：
+///   - `congestion-controller`：QUIC 拥塞控制算法。SwiftQUIC 只有 newreno
+///     与 brutal；brutal 需要恒定发送速率（mihomo 从 Hysteria2 的 up/down
+///     拿），MASQUE 节点没有速率字段，所以 brutal 明确拒绝。
+///   - `cwnd`：初始拥塞窗口，单位是包（mihomo 把 cwnd 当包数交给 quic-go）。
+///     本实现换算成字节（×1200，QUIC 初始包长）作为 newreno 的起窗，只影响
+///     起窗，不改变拥塞算法本身。
+///   - `bbr-profile`：只对 BBR 有意义；SwiftQUIC 没有 BBR，任何非空值都
+///     明确拒绝，不假装支持。
+///   - `mtu` / `remote-dns-resolve` / `dns` / `ip-stack`：只对 CONNECT-IP
+///     L3 有意义，L4（h3-l4proxy）调用方会拒绝（见 MASQUEDialer）。
+struct MASQUEOptions: Equatable {
+    /// QUIC 初始包长（cwnd 的包→字节换算，与 SwiftQUIC 的 MSS 一致）。
+    static let initialPacketSize = 1200
+
+    var congestionControl: QUICCongestionControlKind = .newReno
+    /// 是否显式配置过 congestion-controller（h2 下要拒绝 QUIC 选项）。
+    var congestionControlConfigured = false
+    /// 初始拥塞窗口，单位包；nil = 用 QUIC 默认初始窗口。
+    var cwndPackets: Int?
+    var mtu: Int?
+    var remoteDNSResolve = false
+    var dnsServers: [MASQUEDNSServer] = []
+    /// CONNECT-IP 的 IP 栈选择；本实现只支持 "system"（透传原始 IP 包）。
+    var ipStack: String?
+
+    var initialCongestionWindowBytes: Int {
+        (cwndPackets ?? 0) * Self.initialPacketSize
+    }
+
+    /// 是否带 QUIC 连接级选项（h2 传输没有 QUIC）。
+    var hasQUICOptions: Bool {
+        congestionControlConfigured || cwndPackets != nil
+    }
+
+    static func parse(_ values: [String: String]) throws -> MASQUEOptions {
+        var options = MASQUEOptions()
+
+        func trimmed(_ key: String) -> String? {
+            guard let value = values[key]?.trimmingCharacters(in: .whitespaces),
+                  !value.isEmpty else { return nil }
+            return value
+        }
+
+        let rawCC = trimmed("congestion-controller")
+        switch rawCC?.lowercased() {
+        case nil:
+            break
+        case "newreno", "new_reno", "new-reno", "reno":
+            options.congestionControl = .newReno
+            options.congestionControlConfigured = true
+        case "brutal":
+            throw MASQUEOptionError("congestion-controller=brutal 需要恒定发送速率"
+                + "（mihomo 取 Hysteria2 的 up/down），MASQUE 节点没有速率来源")
+        case "cubic":
+            throw MASQUEOptionError("congestion-controller=cubic 未实现"
+                + "（SwiftQUIC 只有 newreno；不假装支持）")
+        case "bbr", "bbr_meta_v1", "bbr_meta_v2":
+            throw MASQUEOptionError("congestion-controller=\(rawCC ?? "") 需要 BBR，"
+                + "SwiftQUIC 没有 BBR 实现")
+        case let other?:
+            throw MASQUEOptionError("congestion-controller=\(other) 不是支持的值"
+                + "（newreno）")
+        }
+
+        if let rawCWND = trimmed("cwnd") {
+            guard let cwnd = Int(rawCWND) else {
+                throw MASQUEOptionError("cwnd=\(rawCWND) 不是整数（单位：包）")
+            }
+            guard cwnd >= 2 else {
+                throw MASQUEOptionError("cwnd=\(cwnd) 太小：初始窗口至少 2 个包"
+                    + "（RFC 9002 最小窗口）")
+            }
+            guard cwnd <= 10000 else {
+                throw MASQUEOptionError("cwnd=\(cwnd) 太大：上限 10000 个包（约 12MB）")
+            }
+            options.cwndPackets = cwnd
+        }
+
+        if let profile = trimmed("bbr-profile") {
+            throw MASQUEOptionError("bbr-profile=\(profile)：SwiftQUIC 没有 BBR 实现，"
+                + "该选项无意义，明确拒绝")
+        }
+
+        if let rawMTU = trimmed("mtu") {
+            guard let mtu = Int(rawMTU) else {
+                throw MASQUEOptionError("mtu=\(rawMTU) 不是整数")
+            }
+            guard (576...1280).contains(mtu) else {
+                throw MASQUEOptionError("mtu=\(mtu) 超出范围 576...1280：小于 IPv4 最小"
+                    + "载荷 576，或大于 CONNECT-IP over QUIC DATAGRAM 的安全"
+                    + "上限 1280")
+            }
+            options.mtu = mtu
+        }
+
+        var remoteDNSResolve = false
+        if let raw = trimmed("remote-dns-resolve") {
+            switch raw.lowercased() {
+            case "true", "1", "yes":
+                remoteDNSResolve = true
+            case "false", "0", "no":
+                remoteDNSResolve = false
+            default:
+                throw MASQUEOptionError("remote-dns-resolve=\(raw) 不是布尔值")
+            }
+        }
+        var dnsServers: [MASQUEDNSServer] = []
+        if let rawDNS = trimmed("dns") {
+            for entry in rawDNS.split(separator: ",") {
+                let text = entry.trimmingCharacters(in: .whitespaces)
+                guard let server = MASQUEDNSServer(raw: text) else {
+                    throw MASQUEOptionError("dns 条目「\(text)」不是合法 IP[:port]"
+                        + "（只支持纯 IP 的明文 DNS）")
+                }
+                dnsServers.append(server)
+            }
+        }
+        if remoteDNSResolve && dnsServers.isEmpty {
+            throw MASQUEOptionError("remote-dns-resolve=true 需要同时配置 dns")
+        }
+        if !remoteDNSResolve && !dnsServers.isEmpty {
+            throw MASQUEOptionError("dns 只有 remote-dns-resolve=true 时才生效，"
+                + "拒绝静默忽略")
+        }
+        options.remoteDNSResolve = remoteDNSResolve
+        options.dnsServers = dnsServers
+
+        if let rawStack = trimmed("ip-stack")?.lowercased() {
+            guard rawStack == "system" else {
+                throw MASQUEOptionError("ip-stack=\(rawStack) 未实现：本实现把 CONNECT-IP"
+                    + " 的 IP 包透传给系统协议栈（只有 system），"
+                    + "不支持 gvisor/mips/auto")
+            }
+            options.ipStack = "system"
+        }
+
+        return options
+    }
+}
+
 // MARK: - HTTP/3
 
 /// 把 `HTTP3Client` 适配成 MASQUE 传输。请求在收到 2xx 响应后才算建立。
@@ -76,12 +266,18 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
     private let h3: HTTP3Client
     private let queue: DispatchQueue
     private let serverAuthority: String
+    private let options: MASQUEOptions
     private var failure: Error?
     var onFailure: ((Error) -> Void)?
 
     init(host: String, port: UInt16, sni: String?, privateKeyDER: Data?,
-         certificateDER: Data?, pinnedKeyDER: Data?, skipVerify: Bool) {
+         certificateDER: Data?, pinnedKeyDER: Data?, skipVerify: Bool,
+         options: MASQUEOptions = MASQUEOptions()) {
         var configuration = SwiftQUICConnection.Configuration(alpn: ["h3"])
+        self.options = options
+        // 与 mihomo 的 MASQUE 一致：拥塞算法与初始窗口直接进 QUIC 连接配置。
+        configuration.congestionControl = options.congestionControl
+        configuration.initialCongestionWindow = options.initialCongestionWindowBytes
         if let sni, !sni.isEmpty, !masqueIsIPLiteral(sni) {
             configuration.serverName = sni
         }
@@ -111,7 +307,25 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
     }
 
     func start(_ completion: @escaping (Error?) -> Void) {
-        h3.start(completion: completion)
+        h3.start { [weak self] error in
+            guard let self else {
+                completion(error)
+                return
+            }
+            if error == nil {
+                // 连接建立后一次性打出真实生效的拥塞控制/窗口，供自检与
+                // 线上排查确认配置没有在某一层被丢掉。
+                let stats = self.connection.statistics()
+                let initial = self.options.cwndPackets.map {
+                    "\($0 * MASQUEOptions.initialPacketSize)B"
+                } ?? "default"
+                masqueLog("H3 QUIC cc=\(stats.congestionControl) "
+                    + "initial-cwnd=\(initial) "
+                    + "window=\(stats.congestionWindow)B "
+                    + "pacing=\(Int(stats.pacingRate))B/s")
+            }
+            completion(error)
+        }
     }
 
     func open(kind: MASQUERequestKind, host: String, port: UInt16,

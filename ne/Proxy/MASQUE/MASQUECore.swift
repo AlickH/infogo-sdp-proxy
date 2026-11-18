@@ -272,6 +272,7 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
     private let certificateDER: Data?
     private let pinnedKeyDER: Data?
     private let skipVerify: Bool
+    private let options: MASQUEOptions
     private let configError: Error?
 
     private var transport: MASQUETransport?
@@ -287,7 +288,9 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
 
     required init(host: String, port: UInt16, sni: String?,
                   privateKey: String?, publicKey: String?,
-                  skipCertVerify: Bool, network: String?) {
+                  skipCertVerify: Bool, network: String?,
+                  congestionControl: String?, cwnd: Int,
+                  bbrProfile: String?) {
         self.host = host
         self.port = port
         let sniValue = (sni ?? "").trimmingCharacters(in: .whitespaces)
@@ -299,7 +302,32 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
         self.network = (network ?? "").lowercased()
         self.skipVerify = skipCertVerify
 
-        var configError: Error?
+        // C 层 API 也能直接构造连接（自检工具），所以这里再解析一次选项：
+        // 无效值必须在建连前失败，不能带病往下走。
+        var optionValues: [String: String] = [:]
+        if let congestionControl, !congestionControl.isEmpty {
+            optionValues["congestion-controller"] = congestionControl
+        }
+        if cwnd > 0 { optionValues["cwnd"] = String(cwnd) }
+        if let bbrProfile, !bbrProfile.isEmpty {
+            optionValues["bbr-profile"] = bbrProfile
+        }
+        var parsedOptions = MASQUEOptions()
+        var optionsError: Error?
+        do {
+            parsedOptions = try MASQUEOptions.parse(optionValues)
+        } catch {
+            optionsError = masqueError(.config,
+                                       "选项无效：\(error.localizedDescription)")
+        }
+        if self.network == "h2", parsedOptions.hasQUICOptions {
+            optionsError = optionsError ?? masqueError(.config,
+                "network=h2 是 HTTP/2 传输，没有 QUIC 拥塞控制/初始窗口"
+                + "（congestion-controller/cwnd 不适用）")
+        }
+        self.options = parsedOptions
+
+        var configError: Error? = optionsError
         var keyDER: Data?
         var certificate: Data?
         var pinned: Data?
@@ -543,7 +571,8 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
                 privateKeyDER: self.privateKeyDER,
                 certificateDER: self.certificateDER,
                 pinnedKeyDER: self.pinnedKeyDER,
-                skipVerify: self.skipVerify)
+                skipVerify: self.skipVerify,
+                options: self.options)
         }
         self.transport = transport
         transport.onFailure = { [weak self] error in

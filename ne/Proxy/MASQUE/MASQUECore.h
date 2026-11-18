@@ -78,7 +78,10 @@ typedef void (^MQCoreReadCompletion)(NSData * _Nullable data, BOOL eof,
                   privateKey:(nullable NSString *)privateKey
                    publicKey:(nullable NSString *)publicKey
               skipCertVerify:(BOOL)skipCertVerify
-                     network:(nullable NSString *)network;
+                     network:(nullable NSString *)network
+           congestionControl:(nullable NSString *)congestionControl
+                        cwnd:(NSInteger)cwnd
+                  bbrProfile:(nullable NSString *)bbrProfile;
 @end
 
 NS_ASSUME_NONNULL_END

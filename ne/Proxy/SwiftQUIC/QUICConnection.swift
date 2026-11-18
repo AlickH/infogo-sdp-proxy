@@ -143,6 +143,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var initialMaxStreamData: UInt64 = 1024 * 1024
         /// 拥塞控制：newreno（默认）/ brutal。
         var congestionControl: QUICCongestionControlKind = .newReno
+        /// 初始拥塞窗口（字节）。0 表示用拥塞算法的默认值（newreno 为
+        /// RFC 9002 的 10×MSS = 12000B）。MASQUE 的 `cwnd` 选项（单位包）
+        /// 由调用方换算成字节后填这里。
+        var initialCongestionWindow: Int = 0
         /// Brutal 发送速率（bit/s，客户端→服务端）。cc=brutal 时必须 > 0。
         var brutalTXRate: UInt64 = 0
         /// Brutal 接收速率（bit/s，服务端→客户端）。只用于配置对称性。
@@ -1099,11 +1103,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func makeCongestionControl() -> QUICCongestionControl {
         switch configuration.congestionControl {
         case .newReno:
-            return QUICNewRenoCongestionControl()
+            return QUICNewRenoCongestionControl(
+                initialCongestionWindow: configuration.initialCongestionWindow)
         case .brutal:
             // 配置用 bit/s，算法内部用字节/秒。
             return QUICBrutalCongestionControl(
-                bytesPerSecond: Double(configuration.brutalTXRate) / 8)
+                bytesPerSecond: Double(configuration.brutalTXRate) / 8,
+                initialCongestionWindow: configuration.initialCongestionWindow)
         }
     }
 

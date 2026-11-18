@@ -1557,11 +1557,19 @@ final class MergedProvider: NEPacketTunnelProvider {
         case "masque", "masque-l4":
             for key in ["server", "port", "private-key", "public-key",
                         "sni", "servername", "uri", "ip", "ipv6",
-                        "network", "skip-cert-verify", "udp"] {
+                        "network", "skip-cert-verify", "udp",
+                        "congestion-controller", "cwnd", "bbr-profile",
+                        "remote-dns-resolve"] {
                 if let v = fields[key], !v.isEmpty { out[key] = v }
             }
             out["routes"] = list("routes")
+            out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
+            if let v = fields["ip-stack"], !v.isEmpty {
+                out["ip-stack"] = v
+            } else if let mode = maps["ip-stack"]?["mode"], !mode.isEmpty {
+                out["ip-stack"] = mode
+            }
         case "ts":
             if let v = fields["controlURL"] { out["controlURL"] = v }
             if let v = fields["hostname"] { out["hostname"] = v }

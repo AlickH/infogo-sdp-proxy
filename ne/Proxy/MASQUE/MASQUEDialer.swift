@@ -40,6 +40,7 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
     private let skipCertVerify: Bool
     private let network: String
     private let udpEnabled: Bool
+    private let options: MASQUEOptions
     private let configError: String?
 
     private let lock = NSLock()
@@ -57,6 +58,29 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         let skip = config.bool("skip-cert-verify")
         let udp = config.bool("udp")
 
+        // ip-stack 在 mihomo 是 map（ip-stack: { mode: ... }），合到解析输入里。
+        var optionValues = config
+        if let mode = maps["ip-stack"]?["mode"], !mode.isEmpty,
+           (optionValues["ip-stack"] ?? "").isEmpty {
+            optionValues["ip-stack"] = mode
+        }
+        var parsedOptions = MASQUEOptions()
+        var optionError: String?
+        do {
+            parsedOptions = try MASQUEOptions.parse(optionValues)
+            // L4 没有内层 IP 包/IP 栈：这些选项在 h3-l4proxy 下不适用，
+            // 明确拒绝而不是静默忽略。
+            if parsedOptions.mtu != nil {
+                optionError = "mtu 只作用于 CONNECT-IP L3（h3-l4proxy 没有"
+                    + "内层 IP 包，无从生效）"
+            } else if parsedOptions.ipStack != nil {
+                optionError = "ip-stack 只作用于 CONNECT-IP L3（h3-l4proxy "
+                    + "没有 IP 栈；CONNECT 直接把目标字节流转发）"
+            }
+        } catch {
+            optionError = error.localizedDescription
+        }
+
         var error: String?
         if server.isEmpty {
             error = "masque 需要 server"
@@ -69,6 +93,9 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         } else if privateKey.isEmpty || publicKey.isEmpty {
             error = "masque 需要 private-key 与 public-key"
         }
+        if error == nil, let optionError {
+            error = "masque 选项无效：\(optionError)"
+        }
 
         self.server = server
         self.port = port
@@ -78,6 +105,7 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
         self.skipCertVerify = skip
         self.network = network
         self.udpEnabled = udp
+        self.options = parsedOptions
         self.configError = error
     }
 
@@ -90,20 +118,31 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
               !(config["private-key"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty,
               !(config["public-key"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
         else { return false }
-        // 没实现的变体明确交给 Go：不静默忽略用户配置。
+        // 没实现的变体明确交给注册阶段失败：不静默忽略用户配置。
         guard (config["network"] ?? "").trimmingCharacters(in: .whitespaces)
             .lowercased() == "h3-l4proxy" else { return false }
-        if config.bool("remote-dns-resolve") { return false }
-        if let dns = config["dns"], !dns.trimmingCharacters(in: .whitespaces).isEmpty {
+        var optionValues = config
+        if let mode = maps["ip-stack"]?["mode"], !mode.isEmpty,
+           (optionValues["ip-stack"] ?? "").isEmpty {
+            optionValues["ip-stack"] = mode
+        }
+        let options: MASQUEOptions
+        do {
+            options = try MASQUEOptions.parse(optionValues)
+        } catch {
+            Diag.log("proxy", "masque 注册被拒绝：\(error.localizedDescription)")
             return false
         }
-        if let cc = config["congestion-controller"],
-           !cc.trimmingCharacters(in: .whitespaces).isEmpty { return false }
-        if let cwnd = config["cwnd"], !cwnd.trimmingCharacters(in: .whitespaces).isEmpty {
+        if options.mtu != nil {
+            Diag.log("proxy", "masque 注册被拒绝：mtu 只作用于 CONNECT-IP L3；"
+                + "h3-l4proxy 没有内层 IP 包")
             return false
         }
-        if let bbr = config["bbr-profile"],
-           !bbr.trimmingCharacters(in: .whitespaces).isEmpty { return false }
+        if options.ipStack != nil {
+            Diag.log("proxy", "masque 注册被拒绝：ip-stack 只作用于"
+                + " CONNECT-IP L3；h3-l4proxy 没有 IP 栈")
+            return false
+        }
         return true
     }
 
@@ -121,6 +160,33 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         let conn = preparedConnection()
+        // remote-dns-resolve：域名先经隧道内的 DNS 解析成 IP，再对 IP 发
+        // CONNECT。IP 字面量目标不需要解析，直接走原来的路径。
+        guard options.remoteDNSResolve, !masqueIsIPLiteral(host),
+              !options.dnsServers.isEmpty else {
+            openTCP(connection: conn, host: host, port: targetPort,
+                    queue: queue, completion: completion)
+            return
+        }
+        MASQUERemoteDNS(connection: conn, servers: options.dnsServers,
+                        host: host, queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if !conn.usable { self.discard(conn) }
+                queue.async { completion(.failure(error)) }
+            case .success(let address):
+                SDPDialerLog.log("masque remote-dns \(host) → \(address) "
+                    + "via \(self.options.dnsServers.map { "\($0.host):\($0.port)" })")
+                self.openTCP(connection: conn, host: address, port: targetPort,
+                             queue: queue, completion: completion)
+            }
+        }
+    }
+
+    private func openTCP(connection conn: MASQUEConnection, host: String,
+                         port targetPort: UInt16, queue: DispatchQueue,
+                         completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         conn.openTCP(toHost: host, port: targetPort) { [weak self] cStream, error in
             guard let cStream else {
                 if let self, !conn.usable { self.discard(conn) }
@@ -152,7 +218,11 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
                                      sni: sni, privateKey: privateKey,
                                      publicKey: publicKey,
                                      skipCertVerify: skipCertVerify,
-                                     network: network)
+                                     network: network,
+                                     congestionControl: options.congestionControlConfigured
+                                        ? options.congestionControl.rawValue : nil,
+                                     cwnd: options.cwndPackets ?? 0,
+                                     bbrProfile: nil)
         connection = fresh
         return fresh
     }
@@ -344,5 +414,178 @@ final class MASQUEUDPTransport: UDPFlowTransport, @unchecked Sendable {
         Diag.log("proxy", "masque CONNECT-UDP \(address) 中止: "
             + error.localizedDescription)
         semaphore.signal()
+    }
+}
+
+/// `remote-dns-resolve` 的实现：经 MASQUE CONNECT 隧道做 DNS-over-TCP。
+///
+/// 与 mihomo 的 l4 proxy 语义一致：域名目标不由本机系统 DNS 解析，而是在
+/// 隧道内开一条到 dns 服务器的 TCP 流（RFC 1035 §4.2.2：两字节长度前缀），
+/// 拿到 A 记录后再对解析出的 IP 发起 CONNECT。解析流量因此真正走代理端
+/// 网络，本机系统 DNS 不参与。
+///
+/// `dns` 列表按顺序尝试：一条流的查询失败/无 A 记录就换下一个服务器；
+/// 整体 8 秒超时，成功后关闭这条 DNS 流（它只用于解析，不复用）。
+final class MASQUERemoteDNS: @unchecked Sendable {
+    private static let timeoutSeconds: Double = 8
+    private static let responseLimit = 4096
+
+    private let connection: MASQUEConnection
+    private let servers: [MASQUEDNSServer]
+    private let host: String
+    private let queue: DispatchQueue
+    private let completion: (Result<String, Error>) -> Void
+    private let stateQueue: DispatchQueue
+
+    private var serverIndex = 0
+    private var stream: MASQUEStream?
+    private var buffer = Data()
+    private var finished = false
+    private var deadline = DispatchTime.now()
+    private var timeoutItem: DispatchWorkItem?
+    /// 解析期间自持有：connect() 返回后没有别的强引用，否则对象在
+    /// CONNECT 完成的回调到达前就被释放，整个解析静默卡死。
+    private var selfRetain: MASQUERemoteDNS?
+
+    init(connection: MASQUEConnection, servers: [MASQUEDNSServer],
+         host: String, queue: DispatchQueue,
+         completion: @escaping (Result<String, Error>) -> Void) {
+        self.connection = connection
+        self.servers = servers
+        self.host = host
+        self.queue = queue
+        self.completion = completion
+        self.stateQueue = DispatchQueue(label: "masque.remote-dns")
+        self.deadline = .now() + .milliseconds(Int(Self.timeoutSeconds * 1000))
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.stateQueue.async {
+                guard !self.finished else { return }
+                self.finish(.failure(DialerError.transport(
+                    "masque remote-dns: \(self.host) 解析超时"
+                    + "（\(self.servers.count) 个 dns 服务器）")))
+            }
+        }
+        self.timeoutItem = item
+        DispatchQueue.global(qos: .utility)
+            .asyncAfter(deadline: .now() + Self.timeoutSeconds, execute: item)
+        self.selfRetain = self
+        nextServer()
+    }
+
+    private func nextServer() {
+        guard !finished else { return }
+        guard serverIndex < servers.count else {
+            finish(.failure(DialerError.transport(
+                "masque remote-dns: \(host) 在所有 dns 服务器上都没有 A 记录")))
+            return
+        }
+        let server = servers[serverIndex]
+        serverIndex += 1
+        connection.openTCP(toHost: server.host, port: server.port) { [weak self] cStream, error in
+            guard let self else {
+                cStream?.cancel()
+                return
+            }
+            self.stateQueue.async {
+                guard !self.finished else {
+                    cStream?.cancel()
+                    return
+                }
+                guard let cStream else {
+                    self.retryOrFail(server: server,
+                                     error: error ?? DialerError.transport(
+                                        "masque remote-dns: 打开 "
+                                        + "\(server.host):\(server.port) 失败"))
+                    return
+                }
+                self.stream = cStream
+                self.buffer = Data()
+                let message = DnsMessage.buildQuery(self.host)
+                var framed = Data([UInt8((message.count >> 8) & 0xff),
+                                   UInt8(message.count & 0xff)])
+                framed.append(message)
+                cStream.send(framed) { [weak self] error in
+                    guard let self else { return }
+                    self.stateQueue.async {
+                        guard !self.finished else { return }
+                        if let error {
+                            self.retryOrFail(server: server, error: error)
+                            return
+                        }
+                        self.readResponse(server: server)
+                    }
+                }
+            }
+        }
+    }
+
+    private func readResponse(server: MASQUEDNSServer) {
+        guard !finished, self.stream != nil else { return }
+        self.stream?.receiveMaximumLength(UInt(Self.responseLimit)) { [weak self] data, eof, error in
+            guard let self else { return }
+            self.stateQueue.async {
+                guard !self.finished, let stream = self.stream else { return }
+                if let error {
+                    self.retryOrFail(server: server,
+                                     error: DialerError.transport(
+                                        "masque remote-dns: 读取 "
+                                        + "\(server.host):\(server.port) 失败: "
+                                        + error.localizedDescription))
+                    return
+                }
+                if let data { self.buffer.append(data) }
+                if self.buffer.count >= 2 {
+                    let length = Int(self.buffer[0]) << 8 | Int(self.buffer[1])
+                    if length > 0, self.buffer.count >= 2 + length {
+                        let message = self.buffer.subdata(in: 2..<(2 + length))
+                        if let answer = DnsMessage.parseAnswers(message).first {
+                            self.finish(.success(answer.ip))
+                        } else {
+                            self.retryOrFail(server: server,
+                                             error: DialerError.transport(
+                                                "masque remote-dns: \(server.host)"
+                                                + ":\(server.port) 对 \(self.host)"
+                                                + " 没有返回 A 记录"))
+                        }
+                        return
+                    }
+                }
+                if eof {
+                    self.retryOrFail(server: server,
+                                     error: DialerError.transport(
+                                        "masque remote-dns: \(server.host):"
+                                        + "\(server.port) 提前关闭"))
+                    return
+                }
+                self.readResponse(server: server)
+            }
+        }
+    }
+
+    private func retryOrFail(server: MASQUEDNSServer, error: Error) {
+        let current = stream
+        stream = nil
+        current?.cancel()
+        Diag.log("proxy", "masque remote-dns \(server.host):\(server.port) "
+            + "解析失败，尝试下一个: \(error.localizedDescription)")
+        if DispatchTime.now() >= deadline {
+            finish(.failure(error))
+            return
+        }
+        nextServer()
+    }
+
+    private func finish(_ result: Result<String, Error>) {
+        guard !finished else { return }
+        finished = true
+        timeoutItem?.cancel()
+        let current = stream
+        stream = nil
+        current?.cancel()
+        selfRetain = nil
+        let completion = self.completion
+        // 与 ProxyDialer 的约定一致：回调切回调用方传入的队列。
+        queue.async { completion(result) }
     }
 }

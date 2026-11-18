@@ -91,6 +91,76 @@ def read_varint(data: bytes, pos: int):
     return value, pos + n
 
 
+# CONNECT-IP 自检里「隧道对端的 DNS 服务器」返回的固定 A 记录。
+DNS_ANSWER_IP = bytes([198, 51, 100, 7])
+
+
+def dns_a_response(query: bytes):
+    """给一个标准 DNS A 查询构造应答，返回 (响应报文, 查询域名)。"""
+    if len(query) < 12 or int.from_bytes(query[4:6], "big") != 1:
+        return None
+    pos = 12
+    labels = []
+    while pos < len(query):
+        length = query[pos]
+        if length == 0:
+            pos += 1
+            break
+        if length & 0xC0:
+            return None
+        pos += 1
+        if pos + length > len(query):
+            return None
+        labels.append(query[pos:pos + length].decode("ascii", "replace"))
+        pos += length
+    else:
+        return None
+    if pos + 4 > len(query) or int.from_bytes(query[pos:pos + 2], "big") != 1:
+        return None
+    question = query[12:pos + 4]
+    name = ".".join(labels)
+    header = (query[:2] + bytes([0x81, 0x80])
+              + bytes([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]))
+    answer = (b"\xc0\x0c" + bytes([0x00, 0x01, 0x00, 0x01])
+              + int(60).to_bytes(4, "big") + bytes([0x00, 0x04]) + DNS_ANSWER_IP)
+    return header + question + answer, name
+
+
+def ipv4_checksum(header: bytes) -> int:
+    total = 0
+    for i in range(0, len(header), 2):
+        total += int.from_bytes(header[i:i + 2], "big")
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def ipv4_udp_reply(packet: bytes):
+    """把 IPv4/UDP DNS 查询改成服务端应答包（交换地址与端口，重算校验和）。"""
+    ihl = (packet[0] & 0x0F) * 4
+    if len(packet) < ihl + 8 or packet[9] != 17:
+        return None
+    udp = packet[ihl:]
+    src_port = int.from_bytes(udp[0:2], "big")
+    dst_port = int.from_bytes(udp[2:4], "big")
+    if dst_port != 53:
+        return None
+    result = dns_a_response(udp[8:])
+    if result is None:
+        return None
+    response, name = result
+    udp_reply = (dst_port.to_bytes(2, "big") + src_port.to_bytes(2, "big")
+                 + (8 + len(response)).to_bytes(2, "big")
+                 + bytes([0x00, 0x00]) + response)  # IPv4 UDP 校验和可为 0
+    header = bytearray(packet[:ihl])
+    header[2:4] = (ihl + len(udp_reply)).to_bytes(2, "big")
+    header[8] = 64
+    header[12:16], header[16:20] = packet[16:20], packet[12:16]
+    header[10:12] = b"\x00\x00"
+    header[10:12] = ipv4_checksum(bytes(header)).to_bytes(2, "big")
+    return bytes(header) + udp_reply, name
+
+
 @dataclass
 class Flow:
     stream_id: int
@@ -391,7 +461,15 @@ class MasqueServerProtocol(QuicConnectionProtocol):
                 return
             print(f"IP_PACKET {len(packet)}B v{version} {src} -> {dst} proto={proto}",
                   flush=True)
-            # 最小 CONNECT-IP 服务端：原包回显
+            # CONNECT-IP 内的 DNS 查询：模拟「隧道对端 DNS 服务器」应答，
+            # 证明 DNS query 真的经 CONNECT-IP 隧道到达服务端。
+            if version == 4:
+                reply = self._answer_ip_dns(packet)
+                if reply is not None:
+                    self._http.send_datagram(event.stream_id, varint(0) + reply)
+                    self.transmit()
+                    return
+            # 其余包按最小 CONNECT-IP 服务端语义原包回显
             self._http.send_datagram(event.stream_id, varint(0) + packet)
             self.transmit()
             return
@@ -399,6 +477,25 @@ class MasqueServerProtocol(QuicConnectionProtocol):
             return
         flow.mode = "datagram"
         self._udp_send(flow, event.data, "datagram")
+
+    def _answer_ip_dns(self, packet: bytes):
+        """CONNECT-IP 隧道内的 DNS 查询：由本端「DNS 服务器」应答。
+
+        返回应答 IP 包；不是 DNS 查询时返回 None（调用方按普通包回显）。
+        """
+        result = ipv4_udp_reply(packet)
+        if result is None:
+            return None
+        reply, name = result
+        src = ".".join(str(b) for b in packet[12:16])
+        dst = ".".join(str(b) for b in packet[16:20])
+        src_port = int.from_bytes(packet[(packet[0] & 0x0F) * 4:
+                                         (packet[0] & 0x0F) * 4 + 2], "big")
+        print(f"IP_DNS_QUERY name={name} from={src}:{src_port} to={dst}:53",
+              flush=True)
+        print(f"IP_DNS_REPLY name={name} A={'.'.join(str(b) for b in DNS_ANSWER_IP)}"
+              f" {len(reply)}B to={src}:{src_port}", flush=True)
+        return reply
 
     def _udp_send(self, flow: Flow, payload: bytes, mode: str):
         flow.pending_modes.append(mode)

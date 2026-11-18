@@ -53,9 +53,12 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         let uri: String
         let ipv4: String?
         let ipv6: String?
-        let mtu: Int
         let routes: [String]
         let remoteAddress: String
+        /// QUIC 连接选项（congestion-controller / cwnd）、CONNECT-IP 选项
+        /// （mtu / remote-dns-resolve / dns / ip-stack）。解析与校验在
+        /// MASQUEOptions 里统一做，准备阶段非法值直接失败。
+        let options: MASQUEOptions
     }
 
     private let lock = NSLock()
@@ -143,7 +146,8 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         }
         var seen = Set<String>()
         routes = routes.filter { seen.insert($0).inserted }
-        mtu = config.mtu
+        mtu = config.options.mtu ?? 1280
+        dnsServers = config.options.dnsServers.map(\.host)
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
@@ -166,7 +170,26 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                                     privateKey: parsed.privateKey,
                                     publicKey: parsed.publicKey,
                                     skipCertVerify: parsed.skipVerify,
-                                    network: parsed.network)
+                                    network: parsed.network,
+                                    congestionControl:
+                                        parsed.options.congestionControlConfigured
+                                            ? parsed.options.congestionControl.rawValue
+                                            : nil,
+                                    cwnd: parsed.options.cwndPackets ?? 0,
+                                    bbrProfile: nil)
+        // CONNECT-IP 的选项语义在启动时写清楚：哪些真的作用在数据面上、
+        // 哪些只是声明。避免「配置了但没人消费」被当成生效。
+        let dnsText = parsed.options.dnsServers
+            .map { "\($0.host):\($0.port)" }.joined(separator: ",")
+        Diag.log("masque", "\(name) CONNECT-IP 选项：network="
+            + (parsed.network.isEmpty ? "h3" : parsed.network)
+            + " cc=\(parsed.options.congestionControl.rawValue)"
+            + (parsed.options.cwndPackets.map { " cwnd=\($0)包" } ?? "")
+            + " mtu=\(parsed.options.mtu ?? 1280)"
+            + " ip-stack=\(parsed.options.ipStack ?? "system")"
+            + (dnsText.isEmpty ? "" : " dns=\(dnsText)")
+            + (parsed.options.remoteDNSResolve
+               ? "（remote-dns-resolve：dns 作为隧道 DNS 上游）" : ""))
         lock.lock()
         let oldFlow = flow
         let oldConn = connection
@@ -513,18 +536,43 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         let network = (text(config["network"]) ?? "").lowercased()
         let ipv4 = text(config["ip"]).flatMap { $0.isEmpty ? nil : $0 }
         let ipv6 = text(config["ipv6"]).flatMap { $0.isEmpty ? nil : $0 }
-        let configuredMTU = int(config["mtu"]) ?? 1280
-        // 内层 IP 包要装进外层 QUIC DATAGRAM；1280 是 mihomo/WARP 的默认值，
-        // 再大就可能超过外层路径 MTU（1252/1452 的包加 QSID/Context ID 开销）。
-        let mtu = min(max(configuredMTU, 576), 1280)
         let routes = stringList(config["routes"])
+
+        // 与 MASQUEDialer 共用同一套选项解析/校验：非法值在 prepare/start
+        // 阶段就明确失败，不带病建连。
+        var optionValues: [String: String] = [:]
+        for key in ["congestion-controller", "cwnd", "bbr-profile",
+                    "remote-dns-resolve", "mtu", "ip-stack"] {
+            if let value = text(config[key]), !value.isEmpty {
+                optionValues[key] = value
+            }
+        }
+        if let dns = config["dns"] as? [String] {
+            optionValues["dns"] = dns.joined(separator: ",")
+        } else if let dns = text(config["dns"]), !dns.isEmpty {
+            optionValues["dns"] = dns
+        }
+        let options: MASQUEOptions
+        do {
+            options = try MASQUEOptions.parse(optionValues)
+        } catch {
+            throw MASQUEEngineError.config(
+                "masque 选项无效：\(error.localizedDescription)")
+        }
+        if network == "h2", options.hasQUICOptions {
+            throw MASQUEEngineError.config(
+                "network=h2 是 HTTP/2 传输，没有 QUIC 拥塞控制/初始窗口"
+                + "（congestion-controller/cwnd 不适用）")
+        }
+
         return Config(server: server, port: UInt16(port),
                       sni: sni.isEmpty ? server : sni,
                       privateKey: privateKey, publicKey: publicKey,
                       skipVerify: skip, network: network, uri: uri,
-                      ipv4: ipv4, ipv6: ipv6, mtu: mtu,
+                      ipv4: ipv4, ipv6: ipv6,
                       routes: routes,
-                      remoteAddress: "\(server):\(port)")
+                      remoteAddress: "\(server):\(port)",
+                      options: options)
     }
 
     private enum MASQUEEngineError: LocalizedError {

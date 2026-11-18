@@ -88,6 +88,8 @@ build_client() {
         ne/Proxy/MASQUE/MASQUETransport.swift
         ne/Proxy/MASQUE/MASQUEH2Transport.swift
         ne/Proxy/MASQUE/MASQUECore.swift
+        # remote-dns-resolve 的 DNS 报文构造/解析（MASQUEDialer 与自检共用）
+        ne/Merged/Net/DnsMessage.swift
     )
     link_swift() {
         local out="$1"; shift
@@ -189,15 +191,55 @@ PY2
         }
         echo "PASS pin mismatch rejected"
 
-        echo "==> $label: Swift MASQUEDialer + MASQUEUDPTransport"
-        ./build/masque/masque-swift-selftest 127.0.0.1 "$quic_port" "$server_pub" \
-            "$CLIENT_PRIV" "$tcp_port" "$udp_port" 262144
+        echo "==> $label: Swift MASQUEDialer + MASQUEUDPTransport + 选项"
+        # MASQUE_DEBUG 打开后，连接建立时打印真实生效的 cc / 初始窗口；
+        # stderr 单独收集用于断言（stdout 是各 PASS 行）。
+        MASQUE_DEBUG=1 ./build/masque/masque-swift-selftest 127.0.0.1 "$quic_port" \
+            "$server_pub" "$CLIENT_PRIV" "$tcp_port" "$udp_port" 262144 \
+            h3-l4proxy "$DNS_PORT" \
+            > "$D/swift-selftest.out" 2> "$D/swift-selftest.err" || {
+                cat "$D/swift-selftest.out" "$D/swift-selftest.err"; return 1;
+            }
+        cat "$D/swift-selftest.out"
+        # 正向：congestion-controller=newreno + cwnd=64 包（64×1200=76800B）
+        # 必须真的进 QUIC 连接配置。
+        grep -q "H3 QUIC cc=newreno initial-cwnd=76800B" "$D/swift-selftest.err" || {
+            echo "FAIL cwnd/cc 没有进入 QUIC 连接配置"; cat "$D/swift-selftest.err"; return 1;
+        }
+        # remote-dns 的解析结果来自隧道内的 DNS，而不是本机系统 DNS。
+        grep -q "masque remote-dns masque-remote-dns.test → 127.0.0.1" \
+            "$D/swift-selftest.err" || {
+            echo "FAIL 没有经隧道解析假域名"; cat "$D/swift-selftest.err"; return 1;
+        }
+        grep -q "DNS_QUERY name=masque-remote-dns.test" "$DNS_LOG" || {
+            echo "FAIL DNS 应答器没有收到隧道转发的查询"; cat "$DNS_LOG"; return 1;
+        }
+        grep -q "TCP_CONNECTED 127.0.0.1:$DNS_PORT" "$log" || {
+            echo "FAIL 服务端没有收到到 DNS 服务器的 CONNECT"; cat "$log"; return 1;
+        }
+        echo "PASS cc=newreno + cwnd=64包 + remote-dns（查询经 CONNECT 隧道）"
 
         echo "==> $label: CONNECT-IP (C) + MASQUEEngine (Swift L3)"
         ./build/masque/masque-ip-selftest 127.0.0.1 "$quic_port" "$server_pub" \
             "$CLIENT_PRIV" "https://cloudflareaccess.com"
-        ./build/masque/masque-engine-selftest 127.0.0.1 "$quic_port" "$server_pub" \
-            "$CLIENT_PRIV" "https://cloudflareaccess.com"
+        MASQUE_DEBUG=1 ./build/masque/masque-engine-selftest 127.0.0.1 "$quic_port" \
+            "$server_pub" "$CLIENT_PRIV" "https://cloudflareaccess.com" \
+            > "$D/engine-selftest.out" 2> "$D/engine-selftest.err" || {
+                cat "$D/engine-selftest.out" "$D/engine-selftest.err"; return 1;
+            }
+        cat "$D/engine-selftest.out"
+        grep -q "H3 QUIC cc=newreno initial-cwnd=76800B" "$D/engine-selftest.err" || {
+            echo "FAIL CONNECT-IP 的 cc/cwnd 没有进入 QUIC 连接配置"
+            cat "$D/engine-selftest.err"; return 1;
+        }
+        # 隧道内 DNS：服务端看到 DNS 查询并回了 A 记录。
+        grep -q "IP_DNS_QUERY name=masque-ip-dns.test" "$log" || {
+            echo "FAIL 服务端没有收到隧道内 DNS 查询"; cat "$log"; return 1;
+        }
+        grep -q "IP_DNS_REPLY name=masque-ip-dns.test A=198.51.100.7" "$log" || {
+            echo "FAIL 服务端没有回隧道内 DNS 应答"; cat "$log"; return 1;
+        }
+        echo "PASS CONNECT-IP 隧道内 DNS（172.16.0.53:53）"
         grep -q "CLIENT_ROUTE_ADVERTISEMENT" "$log" || {
             echo "client route advertisement missing"; cat "$log"; return 1;
         }
@@ -214,6 +256,88 @@ PY2
 }
 
 build_client
+
+# ── remote-dns 用例的本机 TCP DNS 应答器 ─────────────────────────────
+# 只认脚本里的假域名，返回 A=127.0.0.1；查询经 aioquic 服务端的 CONNECT
+# 转发到它，所以「DNS 应答器收到查询」就证明解析流量走了 MASQUE 隧道。
+D="build/masque"
+DNS_PORT=$("$PY" - <<'PYDNSPORT'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PYDNSPORT
+)
+DNS_LOG="build/masque/dns-responder.log"
+"$PY" - "$DNS_PORT" > "$DNS_LOG" 2>&1 <<'PYDNS' &
+import socket
+import struct
+import sys
+
+port = int(sys.argv[1])
+listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("127.0.0.1", port))
+listener.listen(8)
+print("READY", flush=True)
+
+def parse_name(query):
+    pos = 12
+    labels = []
+    while pos < len(query) and query[pos]:
+        n = query[pos]
+        pos += 1
+        labels.append(query[pos:pos + n].decode("ascii", "replace"))
+        pos += n
+    return ".".join(labels), pos + 5
+
+def answer(query):
+    name, end = parse_name(query)
+    question = query[12:end]
+    response = (query[:2] + bytes([0x81, 0x80])
+                + bytes([0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
+                + question
+                + b"\xc0\x0c" + bytes([0x00, 0x01, 0x00, 0x01])
+                + int(60).to_bytes(4, "big") + bytes([0x00, 0x04])
+                + bytes([127, 0, 0, 1]))
+    return name, response
+
+while True:
+    conn, _ = listener.accept()
+    try:
+        while True:
+            head = conn.recv(2)
+            if len(head) < 2:
+                break
+            need = struct.unpack("!H", head)[0]
+            body = b""
+            while len(body) < need:
+                chunk = conn.recv(need - len(body))
+                if not chunk:
+                    break
+                body += chunk
+            if len(body) < need:
+                break
+            name, response = answer(body)
+            print(f"DNS_QUERY name={name}", flush=True)
+            conn.sendall(struct.pack("!H", len(response)) + response)
+            print(f"DNS_REPLY name={name} A=127.0.0.1", flush=True)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+PYDNS
+DNS_PID=$!
+cleanup_dns() { kill "$DNS_PID" 2>/dev/null || true; }
+trap cleanup_dns EXIT
+for _ in $(seq 1 200); do
+    grep -q READY "$DNS_LOG" 2>/dev/null && break
+    sleep 0.05
+done
+grep -q READY "$DNS_LOG" || { echo "DNS 应答器启动失败"; cat "$DNS_LOG"; exit 1; }
+echo "==> remote-dns 的 TCP DNS 应答器在 127.0.0.1:$DNS_PORT"
+
 run_case datagram 0
 run_case capsule 1
 

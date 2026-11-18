@@ -94,6 +94,8 @@ STACK=(
     ne/Proxy/MASQUE/MASQUETransport.swift
     ne/Proxy/MASQUE/MASQUEH2Transport.swift
     ne/Proxy/MASQUE/MASQUECore.swift
+    # remote-dns-resolve / 隧道内 DNS 自检用的 DNS 报文构造与解析
+    ne/Merged/Net/DnsMessage.swift
 )
 link_swift() {
     local out="$1"; shift
@@ -223,6 +225,11 @@ grep -q "CONNECT_HEADERS method=CONNECT .*proto=cf-connect-ip .*has_protocol=Fal
     echo "CONNECT 请求头不符合 cf-connect-ip 形态"; cat "$LOG"; exit 1; }
 grep -q "IP_CONNECTED" "$LOG" || { echo "CONNECT-IP 流未建立"; cat "$LOG"; exit 1; }
 grep -q "IP_PACKET" "$LOG" || { echo "服务端没有收到 IP 包"; cat "$LOG"; exit 1; }
+# CONNECT-IP 隧道内 DNS（L3 选项）：服务端在 IP 流里识别 DNS 查询并回 A。
+grep -q "IP_DNS_QUERY name=masque-ip-dns.test" "$LOG" || {
+    echo "服务端没有收到隧道内 DNS 查询"; cat "$LOG"; exit 1; }
+grep -q "IP_DNS_REPLY name=masque-ip-dns.test A=198.51.100.7" "$LOG" || {
+    echo "服务端没有回隧道内 DNS 应答"; cat "$LOG"; exit 1; }
 grep -q "UDP_CONNECTED .*target=127.0.0.1:$UDP_PORT1" "$LOG" || {
     echo "服务端没有按 :path 连到第一条 UDP 目标"; cat "$LOG"; exit 1; }
 grep -q "UDP_CONNECTED .*target=127.0.0.1:$UDP_PORT2" "$LOG" || {

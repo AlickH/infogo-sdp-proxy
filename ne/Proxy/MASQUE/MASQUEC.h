@@ -75,6 +75,20 @@ typedef void (^MASQUEReadCompletion)(NSData * _Nullable data, BOOL eof,
                    publicKey:(nullable NSString *)publicKey
               skipCertVerify:(BOOL)skipCertVerify
                      network:(nullable NSString *)network;
+
+/// 同上，另带 QUIC 连接选项（与 mihomo 的 congestion-controller / cwnd /
+/// bbr-profile 对应）。无效组合（brutal 无速率、h2 下的 QUIC 选项等）在
+/// 建连前明确失败；nil/0 表示用默认值。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                  privateKey:(nullable NSString *)privateKey
+                   publicKey:(nullable NSString *)publicKey
+              skipCertVerify:(BOOL)skipCertVerify
+                     network:(nullable NSString *)network
+           congestionControl:(nullable NSString *)congestionControl
+                        cwnd:(NSInteger)cwnd
+                  bbrProfile:(nullable NSString *)bbrProfile;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 是否还能开新流（握手完成、连接未失效）。

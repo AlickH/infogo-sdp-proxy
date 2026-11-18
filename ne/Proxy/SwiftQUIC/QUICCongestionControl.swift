@@ -37,10 +37,21 @@ final class QUICNewRenoCongestionControl: QUICCongestionControl {
 
     private let maximumSegmentSize = 1200
     private let maximumWindow = 16 * 1024 * 1024
-    private var window = 12_000
+    private var window: Int
     private var slowStartThreshold = Int.max
     private var smoothedRTT = 0.1
     private var lastReduction = -Double.infinity
+
+    /// - Parameter initialCongestionWindow: 初始拥塞窗口（字节）。0 表示用
+    ///   RFC 9002 的默认初始窗口（10×MSS = 12000B），与之前的行为完全一致；
+    ///   非 0 时按配置值起窗（不低于 2×MSS，RFC 9002 的最小窗口）。
+    init(initialCongestionWindow: Int = 0) {
+        if initialCongestionWindow > 0 {
+            window = max(initialCongestionWindow, 2 * 1200)
+        } else {
+            window = 12_000
+        }
+    }
 
     var congestionWindow: Int { window }
 
@@ -98,6 +109,8 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
 
     private var bytesPerSecond: Double
     private let maximumSegmentSize = 1200
+    /// 配置的初始拥塞窗口（字节）；0 表示只用 BDP 推导。
+    private let initialCongestionWindow: Int
     private var smoothedRTT = 0.1
     private var currentAckRate = 1.0
 
@@ -111,8 +124,12 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
     private var lastSentTime = 0.0
     private var hasSent = false
 
-    init(bytesPerSecond: Double) {
+    /// - Parameter initialCongestionWindow: 初始拥塞窗口下限（字节）。0 表示
+    ///   完全按 2×BDP 推导；Brutal 的窗口本来由速率与 RTT 决定，配置值只作为
+    ///   起窗下限，之后仍按 BDP 变化（不改变 Brutal 的丢包/速率行为）。
+    init(bytesPerSecond: Double, initialCongestionWindow: Int = 0) {
         self.bytesPerSecond = max(1, bytesPerSecond)
+        self.initialCongestionWindow = max(0, initialCongestionWindow)
     }
 
     var pacingRate: Double { bytesPerSecond / currentAckRate }
@@ -124,9 +141,11 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
     }
 
     var congestionWindow: Int {
-        guard smoothedRTT > 0 else { return 10_240 }
+        guard smoothedRTT > 0 else {
+            return max(initialCongestionWindow, 10_240)
+        }
         let window = bytesPerSecond * smoothedRTT * 2 / currentAckRate
-        return max(maximumSegmentSize, Int(window))
+        return max(max(initialCongestionWindow, maximumSegmentSize), Int(window))
     }
 
     func nextSendTime(now: Double) -> Double {
