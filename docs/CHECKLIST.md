@@ -35,7 +35,7 @@
 - [x] H2 主机名校验修复（BoringSSL `SSL_VERIFY_PEER` 只验链不验名，补 `SSL_set1_host` / IP SAN 校验）
 - [ ] `client-fingerprint`
 - [ ] `ech-opts`
-- [ ] pool/health 大并发压测
+- [ ] TrustTunnel H2/H3 pool/health 大并发压测（需官方 endpoint 的 VPS 拓扑；build 里的 endpoint 是 Linux ELF，本机 arm64 起不来）
 
 ### VMess
 
@@ -162,7 +162,7 @@
 
 - [x] ws `headers` / early data 细节（Clash map 与 Xray 形态 headers、Host 覆盖、`max-early-data`+`early-data-header-name` 与 path `?ed=` 三形态；VLESS/VMess 真实 ws E2E + 负向，`scripts/run-ws-headers-selftest.sh`；Trojan 共用 TransportLayer 未单独 E2E）
 - [x] grpc `user-agent` / `ping`（HTTP/2 UA 覆盖、空闲 PING+ACK 超时断流；真实 h2c 服务端 E2E，`scripts/run-grpc-opts-selftest.sh`）
-- [ ] grpc `max-connections` / `min-streams` / `max-streams`（gun 连接池未实现；注册/建连阶段明确拒绝）
+- [x] grpc gun 连接池 `max-connections` / `min-streams` / `max-streams`（H2 连接复用、并发 stream 上限、min-streams 生效、空闲关闭/断线自愈、池身份含 TLS 形态；真实 VLESS+VMess grpc inbound E2E + 计数 h2c 服务端，`scripts/run-grpc-pool-selftest.sh` 39 PASS；默认无 pool 参数路径零变化）
 - [ ] h2/httpupgrade 全协议覆盖
 - [ ] XHTTP xmux / 连接复用
 - [ ] REALITY 全协议接线（当前只有 VLESS 完整）
@@ -180,8 +180,8 @@
 - [x] `udp-over-tcp`（SS；UOT v1/v2，经典 AEAD 与 SS2022 都验证；SS2022+插件叠加已验证）
 - [x] TUIC `udp-over-stream`
 - [ ] ShadowQUIC `udp-over-stream` / DATAGRAM
-- [ ] `dialer-proxy` 解析 / 环路检测
-- [ ] `underlying-proxy` 全协议链式
+- [x] `dialer-proxy` 解析 / 环路检测（节点级 + 组级继承；值可指向策略组，连接时按组当前选中成员展开并递归；自引用/A↔B 环/不存在策略/深度>8 明确 badConfig；真实 3 进程 mihomo E2E：SS 前置→VLESS 出口回显 + A→B 转发日志，`scripts/run-dialer-proxy-selftest.sh` 30 PASS；组级 dialer-proxy 是本项目兼容扩展，mihomo 上游禁止组级）
+- [x] `underlying-proxy` 全协议链式（connectOver：HTTP 明文/SOCKS5/SS 经典+2022/Trojan tcp/AnyTLS/Snell/GostRelay/VLESS tcp·ws·grpc·h2；组级继承；测速走链；其余协议与变体明确拒绝；UDP 链式未实现且明确丢弃不直连）
 - [ ] `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version`
 
 ## 3. UDP 覆盖
@@ -234,7 +234,8 @@
 - [x] DoT 连接池（按上游复用 + 并发 pipelining + 16-bit ID 重映射 + question 校验 + 单飞/空闲关闭/失败重连；`scripts/run-dot-pool-selftest.sh` 34 PASS）
 - [x] 四个 Refresher 统一调度（`ne/Merged/Core/RefresherScheduler.swift` 统一 timer/首延迟/取消/防重复 start/错误记录；MergedProvider 单一启停入口；`scripts/run-refresher-scheduler-selftest.sh` 33 PASS）
 - [ ] 真机 App/NE 端到端验收
-- [ ] 大并发 / 长连接 / 半关闭稳定性
+- [x] 大并发 / 长连接 / 半关闭稳定性（VLESS/SS 各 200 并发 1KB 回显、健康探测 200×3 波、100 混合失败隔离、150/50 长连接、双向半关闭各 20 并发、50×64KB×2 轮 sha256；0 失败、fd 前后差 ≤1、无 crash；mihomo fd 15→15、echo 服务端 peak_active=156/active=0；`scripts/run-stability-selftest.sh`）
+- [x] 原生 pool/health 大并发压测（Dialer 健康探测 200×3 波 + 200 并发拨号 × VLESS/SS，0 失败、fd 差 ≤8、RSS 峰值 ≤512MB；本轮顺带修了 NWConnectionStream 半关闭误报 ENETDOWN 与 SS 流并发 receive/EOF 后禁写两个真实 bug）
 - [ ] 受信证书 / 公网 endpoint 验收清单
 
 ## 6. 当前外部限制（必须写进发布说明）

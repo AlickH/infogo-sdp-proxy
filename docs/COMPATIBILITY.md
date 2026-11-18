@@ -119,7 +119,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 |---|---|---|---|
 | `network: tcp` | 纯 TCP / 外层 TLS | ✅ | 各 dialer 的默认路径 |
 | `network: ws` | WebSocket；`ws-opts.path/host/headers/early-data` | ✅ | [TransportLayer.swift](../ne/Proxy/Core/TransportLayer.swift#L9)、[WebSocket.swift](../ne/Proxy/Core/WebSocket.swift)：path/host/自定义 headers（Clash map 与 Xray 形态）/early data（header 与 path `?ed=` 形态），VLESS/VMess 真实 E2E |
-| `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift)：service/user-agent/ping 已接（真实 h2c 服务端 E2E）；max-connections/min-streams/max-streams（gun 连接池）未实现且明确拒绝 |
+| `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping/max-*` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift)：service/user-agent/ping 已接（真实 h2c E2E）；gun 连接池 max-connections/min-streams/max-streams 已实现（H2 复用、并发 stream 上限、min-streams 生效、空闲关闭/自愈；真实 VLESS+VMess E2E `scripts/run-grpc-pool-selftest.sh`）；非法参数明确拒绝 |
 | `network: h2` | HTTP/2 transport；`h2-opts.path/host` | **部分** | `TransportLayer` 有 h2 分支；Trojan / VMess / VLESS 均接受 h2；VLESS 的 REALITY+h2 已接但未单独 E2E |
 | `network: httpupgrade` | V2Ray HTTPUpgrade | **部分** | VMess/VLESS 已原生；其他协议未接 |
 | `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | stream-one / packet-up / stream-up（TLS；REALITY 仅 stream-one）；1MB 流控已稳定；自定义 headers/xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
@@ -139,7 +139,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `udp-over-tcp` | SS UDP over TCP（sing-box UOT v1/v2） | ✅ | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift)；经典 AEAD；SS2022+UOT 明确拒绝 |
 | `udp-over-stream` | TUIC/ShadowQUIC UDP over stream | **部分** | ShadowQUIC UDP 只有 stream 模式；TUIC 未接该选项 |
 | `tls` / `sni` / `alpn` / `skip-cert-verify` | 常规 TLS 参数 | ✅ | [ProxyTLS.from](../ne/Proxy/Core/ProxyTransport.swift#L13) |
-| `dialer-proxy` | mihomo 节点前置代理 | ❌ | 未解析；本项目用自己的 `underlying-proxy`（见第 5 节） |
+| `dialer-proxy` | mihomo 节点前置代理 | ✅ | 节点级 + 组级继承（本项目兼容扩展；mihomo 上游禁止组级）；值可指向策略组、连接时按当前选中成员展开、递归 + 环路/深度检测；真实 mihomo 3 进程 E2E（见 §5.2） |
 | `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version` | 底层拨号参数 | **部分/未逐项验证** | 直连统一 `DirectEgress` 绑物理网卡；不是每节点可配；标“需验证” |
 
 ## 4. 协议变体矩阵
@@ -206,6 +206,7 @@ UDP：
 - SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）/ `shadow-tls` v1/v2/v3 可用（v1 需 BORING_TLS 构建；v3 可校验证书链；真 mihomo `scripts/run-shadowtls-v12-selftest.sh` / `run-shadowtls-cert-selftest.sh`）；`restls`/`jls` 会注册失败；2022 支持 AES 单 PSK 的 TCP/UDP（含 EIH 多用户）；`udp-over-tcp` 支持 sing-box UOT v1/v2（经典 AEAD 与 SS2022 均支持），真实 sing-box 服务端 E2E 通过（`scripts/run-ss-uot-selftest.sh`、`scripts/run-ss2022-uot-selftest.sh`）；SS2022+插件叠加（obfs/v2ray-plugin/kcptun）已 E2E（`scripts/run-ss2022-plugin-selftest.sh`）。
 - SSR：见 2.1；auth_chain_a/b/c/d + TCP/UDP 已接，a+fastauth 可用、b/c/d+fastauth 明确拒绝，e/f 明确拒绝；UDP 原生已接。
 - Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS v1/v2/v3 已接（v3 证书链校验可选 skip，v1 需 BORING_TLS 构建）；Restls、UDP over ShadowTLS 未实现。
+- 半关闭语义修复（本轮）：`NWConnectionStream` 之前会把「我方 finishSend 后对端正常关闭」时 Network.framework 的 `.failed(ENETDOWN)` 误报成连接失败（同一连接的在途 receive 仍能正常交付）；现已让 receive 完成回调决定终态。`ShadowsocksStream`/`Shadowsocks2022Stream` 之前存在同连接并发 `receive` 撕帧与「读侧 EOF 后拒绝写」，均已修复；`scripts/run-stability-selftest.sh` 覆盖。
 - ShadowTLS v1 是无认证的历史协议（password 不参与认证，密码错误也能连上）；mihomo 的 v1 中继靠 ChangeCipherSpec 判断握手结束，客户端必须用 TLS 1.2，本项目用 BoringSSL 实现，只在启用 `BORING_TLS` 的构建（生产 SDPNE）可用。
 
 ### 4.5 QUIC 系（Hysteria / TUIC / ShadowQUIC / MASQUE / TrustTunnel）
@@ -232,16 +233,19 @@ UDP：
   `ChainedProxyDialer`（[Dialer.swift](../ne/Proxy/Core/Dialer.swift#L145)、[#L447](../ne/Proxy/Core/Dialer.swift#L447)）。
 - 组级 `underlying-proxy`：`MergedProvider` 会把组级值补到成员
   （[#L1253](../ne/Merged/Core/MergedProvider.swift#L1253)）。
-- `connectOver` 覆盖：**HTTP/HTTPS、SOCKS5、SS 经典（非 2022/kcptun）、Trojan 纯 tcp**。
+- `connectOver` 覆盖：**HTTP 明文、SOCKS5（非 TLS）、SS 经典 + SS2022（非 kcptun/插件）、Trojan 纯 tcp、AnyTLS、Snell、GostRelay、VLESS tcp/ws/grpc/h2**（REALITY/vision/mux/gun 池组合明确拒绝）。
 - 其他协议没有 `connectOver`，链式组合会明确失败；错误在
   [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L63) 默认实现。
-- 典型失败：`VLESS/VMess/AnyTLS/Hysteria/TUIC/SSH` 作为内层；`SS2022/kcptun` 作为内层；`Trojan ws/grpc/h2/quic` 作为内层。
+- 典型失败：`VMess/SSR/SSH/Sudoku/Mieru/ShadowQUIC/Hysteria/TUIC/TrustTunnel/MASQUE/SDP` 作为内层；`SS+kcptun/插件/ShadowTLS`；`Trojan ws/grpc/h2/quic/REALITY/mTLS-ECH`；`VLESS REALITY/vision/mux/gun 池`；L3 隧道节点（wg/ts/zt/et/openvpn/masque-CONNECT-IP）配前置会启动期 fail-fast。链式 UDP 未实现（明确丢弃不直连）。
 
 ### 5.2 mihomo `dialer-proxy`
 
-mihomo 每个 proxy 有 `dialer-proxy`（[base.go:199](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/outbound/base.go)），
-App 侧没有解析；只支持自己的 `underlying-proxy` 名字。不是等价功能，
-需要单独实现策略名解析/环路检测。
+mihomo 每个 proxy 有 `dialer-proxy`（[base.go:199](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/outbound/base.go)）。
+本项目已实现：节点级 + 组级继承（组级是兼容扩展，mihomo 上游 `adapter/outboundgroup/parser.go:68` 禁止组级，只打 error）；
+值可以是具体策略名或策略组名，组在**连接时**按当前选中成员展开，成员自身可再有 dialer-proxy（递归、maxDepth=8、访问集合环路检测）；
+与 `underlying-proxy` 同时配置时按 mihomo 语义取 `dialer-proxy`（忽略 underlying-proxy 并打日志）；测速/健康检查沿链探测，不再直连测服务器 TCP；
+非法链式配置（无 connectOver、自引用、环、不存在策略）在注册或启动期明确 badConfig，绝不静默直连。真实 E2E 见 `scripts/run-dialer-proxy-selftest.sh`。
+- 未实现：链式 UDP（明确丢弃）、链式 + gun 池组合（明确拒绝）、VMess 作为内层（无 connectOver，明确拒绝）。
 
 ### 5.3 mux
 
