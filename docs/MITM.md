@@ -373,8 +373,12 @@ TLS 桥的实测结论（2026-11-18）：
 - ALPN 列表是「长度前缀」线格式，传裸字符串会导致协商失败；
 - 只给 `h2` 的客户端被 `no_application_protocol` 拒绝，符合「不能 MITM 就
   透传」的设计；
-- 握手目前跑在**阻塞 fd** 上，调用方必须自己控制超时；接 hev/socketpair 时
-  要改成非阻塞 + 事件驱动，否则慢客户端会占住线程。
+- 握手与读写已经是**非阻塞 + 事件驱动**：`MITMTLSAcceptStart` /
+  `MITMTLSHandshakeStep` / `MITMTLSReadTry` / `MITMTLSWriteTry` 返回
+  `OK / WantRead / WantWrite / Closed / Error` 五态，由持有 fd 的一方
+  （hev / dispatch source）在就绪时推进，不为每条连接占线程；
+  阻塞版 `MITMTLSAccept(…, timeout, …)` 只是内部 poll 驱动的便利包装；
+- 已覆盖「客户端连上不发数据」的超时行为：0.8 秒内返回失败，不会挂住。
 
 ### 5.3 改造
 

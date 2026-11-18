@@ -11,8 +11,13 @@
 #include <openssl/x509.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <ctype.h>
+#include <cerrno>
 
+#include <chrono>
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -491,15 +496,45 @@ void MITMTLSFreeServer(void *raw) {
 
 struct MITMConnection {
     SSL *ssl = nullptr;
+    int fd = -1;
+    bool handshakeDone = false;
     ~MITMConnection() {
         if (ssl) { SSL_free(ssl); }
     }
 };
 
-void * MITMTLSAccept(void *rawServer, int fd, NSError **error) {
+static bool MITMSetNonBlocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) { return false; }
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+/// 等 fd 就绪。返回 1 = 就绪，0 = 超时，-1 = 出错。
+static int MITMWaitFD(int fd, bool wantWrite, int timeoutMilliseconds) {
+    struct pollfd descriptor = {};
+    descriptor.fd = fd;
+    descriptor.events = (short)(wantWrite ? POLLOUT : POLLIN);
+    int rc;
+    do {
+        rc = poll(&descriptor, 1, timeoutMilliseconds);
+    } while (rc < 0 && errno == EINTR);
+    if (rc <= 0) { return rc; }
+    if ((descriptor.revents & (POLLERR | POLLNVAL)) != 0) { return -1; }
+    return 1;
+}
+
+void * MITMTLSAcceptStart(void *rawServer, int fd, NSError **error) {
     auto *server = static_cast<MITMServer *>(rawServer);
     if (server == nullptr || fd < 0) {
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
+        return nullptr;
+    }
+    if (!MITMSetNonBlocking(fd)) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorConfig,
+                               [NSString stringWithFormat:@"设置非阻塞失败：%s",
+                                                          strerror(errno)]);
+        }
         return nullptr;
     }
     SSL *ssl = SSL_new(server->ctx);
@@ -512,21 +547,96 @@ void * MITMTLSAccept(void *rawServer, int fd, NSError **error) {
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"SSL_set_fd 失败"); }
         return nullptr;
     }
-    int rc = SSL_accept(ssl);
-    if (rc != 1) {
-        long verify = SSL_get_verify_result(ssl);
-        NSString *detail = MITMLastSSLError();
-        SSL_free(ssl);
-        if (error) {
-            *error = MITMError(MITMTLSErrorHandshake,
-                               [NSString stringWithFormat:@"TLS 握手失败（rc=%d，verify=%ld）：%@",
-                                                          rc, verify, detail]);
-        }
-        return nullptr;
-    }
     auto *conn = new MITMConnection();
     conn->ssl = ssl;
+    conn->fd = fd;
     return conn;
+}
+
+MITMTLSIOStatus MITMTLSHandshakeStep(void *raw, NSError **error) {
+    auto *conn = static_cast<MITMConnection *>(raw);
+    if (conn == nullptr) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
+        return MITMTLSIOStatusError;
+    }
+    if (conn->handshakeDone) { return MITMTLSIOStatusOK; }
+    ERR_clear_error();
+    int rc = SSL_accept(conn->ssl);
+    if (rc == 1) {
+        conn->handshakeDone = true;
+        return MITMTLSIOStatusOK;
+    }
+    int reason = SSL_get_error(conn->ssl, rc);
+    switch (reason) {
+        case SSL_ERROR_WANT_READ: return MITMTLSIOStatusWantRead;
+        case SSL_ERROR_WANT_WRITE: return MITMTLSIOStatusWantWrite;
+        case SSL_ERROR_ZERO_RETURN: return MITMTLSIOStatusClosed;
+        case SSL_ERROR_SYSCALL:
+            // 非阻塞 fd 上 WANT_READ 有时以 SYSCALL + EAGAIN 的形态出现；
+            // 把它当「再等等」而不是失败，否则偶发握手失败极难复现。
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return MITMTLSIOStatusWantRead;
+            }
+            break;
+        default:
+            break;
+    }
+    // 走到这里才是真的失败：包括客户端只给 h2 时我们返回的
+    // no_application_protocol alert，以及客户端拒绝了我们的证书。
+    long verify = SSL_get_verify_result(conn->ssl);
+    NSString *detail = MITMLastSSLError();
+    if (error) {
+        *error = MITMError(MITMTLSErrorHandshake,
+                           [NSString stringWithFormat:@"TLS 握手失败（%d，verify=%ld）：%@",
+                                                      reason, verify, detail]);
+    }
+    return MITMTLSIOStatusError;
+}
+
+void * MITMTLSAccept(void *rawServer, int fd, NSTimeInterval timeout, NSError **error) {
+    void *conn = MITMTLSAcceptStart(rawServer, fd, error);
+    if (conn == nullptr) { return nullptr; }
+    auto *connection = static_cast<MITMConnection *>(conn);
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(timeout));
+    while (true) {
+        NSError *stepError = nil;
+        MITMTLSIOStatus status = MITMTLSHandshakeStep(conn, &stepError);
+        if (status == MITMTLSIOStatusOK) { return conn; }
+        if (status == MITMTLSIOStatusError || status == MITMTLSIOStatusClosed) {
+            if (error) {
+                *error = stepError ?: MITMError(MITMTLSErrorHandshake,
+                                                @"握手期间连接关闭");
+            }
+            MITMTLSCloseConnection(conn);
+            return nullptr;
+        }
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            if (error) { *error = MITMError(MITMTLSErrorHandshake, @"TLS 握手超时"); }
+            MITMTLSCloseConnection(conn);
+            return nullptr;
+        }
+        int ready = MITMWaitFD(connection->fd,
+                               status == MITMTLSIOStatusWantWrite,
+                               (int)remaining);
+        if (ready < 0) {
+            if (error) {
+                *error = MITMError(MITMTLSErrorHandshake,
+                                   [NSString stringWithFormat:@"等待握手数据失败：%s",
+                                                              strerror(errno)]);
+            }
+            MITMTLSCloseConnection(conn);
+            return nullptr;
+        }
+        if (ready == 0) {
+            if (error) { *error = MITMError(MITMTLSErrorHandshake, @"TLS 握手超时"); }
+            MITMTLSCloseConnection(conn);
+            return nullptr;
+        }
+    }
 }
 
 NSString * MITMTLSConnectionSNI(void *raw) {
@@ -547,51 +657,159 @@ NSString * MITMTLSConnectionALPN(void *raw) {
     return [[NSString alloc] initWithBytes:proto length:length encoding:NSUTF8StringEncoding];
 }
 
-NSData * MITMTLSRead(void *raw, NSUInteger maxLength, NSError **error) {
+MITMTLSIOStatus MITMTLSReadTry(void *raw, NSUInteger maxLength,
+                               NSData **outData, NSError **error) {
     auto *conn = static_cast<MITMConnection *>(raw);
+    if (outData) { *outData = nil; }
     if (conn == nullptr || maxLength == 0) {
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
-        return nil;
+        return MITMTLSIOStatusError;
     }
+    ERR_clear_error();
     NSMutableData *buffer = [NSMutableData dataWithLength:maxLength];
     int rc = SSL_read(conn->ssl, buffer.mutableBytes, (int)maxLength);
     if (rc > 0) {
         buffer.length = (NSUInteger)rc;
-        return buffer;
-    }
-    if (rc == 0) {
-        // 对端正常关闭
-        return [NSData data];
+        if (outData) { *outData = buffer; }
+        return MITMTLSIOStatusOK;
     }
     int reason = SSL_get_error(conn->ssl, rc);
-    if (reason == SSL_ERROR_ZERO_RETURN) { return [NSData data]; }
+    switch (reason) {
+        case SSL_ERROR_WANT_READ: return MITMTLSIOStatusWantRead;
+        case SSL_ERROR_WANT_WRITE: return MITMTLSIOStatusWantWrite;
+        case SSL_ERROR_ZERO_RETURN: return MITMTLSIOStatusClosed;
+        case SSL_ERROR_SYSCALL:
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return MITMTLSIOStatusWantRead;
+            }
+            if (rc == 0) { return MITMTLSIOStatusClosed; }   // EOF
+            break;
+        default:
+            break;
+    }
     if (error) {
         *error = MITMError(MITMTLSErrorIO,
                            [NSString stringWithFormat:@"SSL_read 失败（%d）：%@",
                                                       reason, MITMLastSSLError()]);
     }
-    return nil;
+    return MITMTLSIOStatusError;
 }
 
-BOOL MITMTLSWrite(void *raw, NSData *data, NSError **error) {
+MITMTLSIOStatus MITMTLSWriteTry(void *raw, NSData *data,
+                                NSUInteger *written, NSError **error) {
     auto *conn = static_cast<MITMConnection *>(raw);
+    if (written) { *written = 0; }
     if (conn == nullptr || data.length == 0) {
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
-        return NO;
+        return MITMTLSIOStatusError;
     }
-    const unsigned char *bytes = (const unsigned char *)data.bytes;
-    NSUInteger offset = 0;
-    while (offset < data.length) {
-        int rc = SSL_write(conn->ssl, bytes + offset, (int)(data.length - offset));
-        if (rc <= 0) {
+    ERR_clear_error();
+    int rc = SSL_write(conn->ssl, data.bytes, (int)data.length);
+    if (rc > 0) {
+        if (written) { *written = (NSUInteger)rc; }
+        return MITMTLSIOStatusOK;
+    }
+    int reason = SSL_get_error(conn->ssl, rc);
+    switch (reason) {
+        case SSL_ERROR_WANT_READ: return MITMTLSIOStatusWantRead;
+        case SSL_ERROR_WANT_WRITE: return MITMTLSIOStatusWantWrite;
+        case SSL_ERROR_ZERO_RETURN: return MITMTLSIOStatusClosed;
+        case SSL_ERROR_SYSCALL:
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return MITMTLSIOStatusWantWrite;
+            }
+            break;
+        default:
+            break;
+    }
+    if (error) {
+        *error = MITMError(MITMTLSErrorIO,
+                           [NSString stringWithFormat:@"SSL_write 失败：%@",
+                                                      MITMLastSSLError()]);
+    }
+    return MITMTLSIOStatusError;
+}
+
+NSData * MITMTLSRead(void *conn, NSUInteger maxLength,
+                     NSTimeInterval timeout, NSError **error) {
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(timeout));
+    auto *connection = static_cast<MITMConnection *>(conn);
+    while (true) {
+        NSData *data = nil;
+        NSError *stepError = nil;
+        MITMTLSIOStatus status = MITMTLSReadTry(conn, maxLength, &data, &stepError);
+        switch (status) {
+            case MITMTLSIOStatusOK: return data;
+            case MITMTLSIOStatusClosed: return [NSData data];
+            case MITMTLSIOStatusError:
+                if (error) { *error = stepError; }
+                return nil;
+            default: break;
+        }
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            if (error) { *error = MITMError(MITMTLSErrorIO, @"TLS 读超时"); }
+            return nil;
+        }
+        int ready = MITMWaitFD(connection->fd,
+                               status == MITMTLSIOStatusWantWrite,
+                               (int)remaining);
+        if (ready <= 0) {
             if (error) {
                 *error = MITMError(MITMTLSErrorIO,
-                                   [NSString stringWithFormat:@"SSL_write 失败：%@",
-                                                              MITMLastSSLError()]);
+                                   ready == 0 ? @"TLS 读超时"
+                                              : @"等待可读失败");
+            }
+            return nil;
+        }
+    }
+}
+
+BOOL MITMTLSWrite(void *conn, NSData *data,
+                  NSTimeInterval timeout, NSError **error) {
+    auto *connection = static_cast<MITMConnection *>(conn);
+    auto deadline = std::chrono::steady_clock::now()
+                  + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(timeout));
+    NSUInteger offset = 0;
+    while (offset < data.length) {
+        // 单次 SSL_write 限制在 16 KiB：一次塞几十 MB 会让 WANT_WRITE 之后
+        // 的重试语义更难处理，也没有性能收益。剩余部分由循环继续写。
+        NSUInteger chunkLength = MIN(data.length - offset, (NSUInteger)(16 * 1024));
+        NSData *chunk = [data subdataWithRange:NSMakeRange(offset, chunkLength)];
+        NSUInteger written = 0;
+        NSError *stepError = nil;
+        MITMTLSIOStatus status = MITMTLSWriteTry(conn, chunk, &written, &stepError);
+        if (status == MITMTLSIOStatusOK) {
+            offset += written;
+            continue;
+        }
+        if (status == MITMTLSIOStatusError || status == MITMTLSIOStatusClosed) {
+            if (error) {
+                *error = stepError ?: MITMError(MITMTLSErrorIO, @"写期间连接关闭");
             }
             return NO;
         }
-        offset += (NSUInteger)rc;
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            if (error) { *error = MITMError(MITMTLSErrorIO, @"TLS 写超时"); }
+            return NO;
+        }
+        int ready = MITMWaitFD(connection->fd,
+                               status == MITMTLSIOStatusWantWrite,
+                               (int)remaining);
+        if (ready <= 0) {
+            if (error) {
+                *error = MITMError(MITMTLSErrorIO,
+                                   ready == 0 ? @"TLS 写超时"
+                                              : @"等待可写失败");
+            }
+            return NO;
+        }
     }
     return YES;
 }
