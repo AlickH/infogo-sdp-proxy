@@ -23,7 +23,11 @@ settings:
     SWIFT_STRICT_CONCURRENCY: minimal
     MACOSX_DEPLOYMENT_TARGET: "26.0"
     DEVELOPMENT_TEAM: KLU8GF65GP
-    CODE_SIGN_STYLE: Automatic
+    # 用 Manual 而不是 Automatic：本机 Xcode 未登录开发者账号，
+    # Automatic 会去解析 profile 并报 "No Accounts"。Team ID 与描述文件
+    # 都已就位（build/profiles/，由 asc signing fetch 导出），显式指定最稳。
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "Apple Development"
     # 第三方静态库（hev / lwip / yaml）只有 arm64 切片，且目标机器均为 Apple Silicon，
     # 故只打 arm64；打通用二进制会在 x86_64 链接阶段因缺切片失败。
     ARCHS: arm64
@@ -53,18 +57,61 @@ targets:
     type: application
     platform: macOS
     sources:
-      - path: macapp
-        excludes:
-          - "SDP.entitlements"
-      # Icon Composer 的 .icon 直接作为资源输入。
-      # .icon 在 Xcode 内部被视作「抽象 asset catalog」（folder.iconcomposer.icon
-      # based on folder.abstractassetcatalog），actool 直接吃 .icon 目录本身，
-      # 产出带 Aqua / DarkAqua / Tintable 三套外观的 IconImageStack + 兼容用 AppIcon.icns。
-      # 切勿把它拍平成 appiconset——那会丢掉亮/暗/透明自适应。
-      - path: assets/AppIcon.icon
+      # 显式文件清单，与手工维护的 pbxproj 成员关系一一对应。
+      # 不用目录整体纳入：主 App 只编 macapp/ 下的大部分文件 + 两个 SDP 协议文件，
+      # 目录方式会把不该进 App 的文件也拉进来。
+      - path: "macapp/Core/GeoIPUpdater.swift"
+      - path: "macapp/RequestsPane.swift"
+      - path: "macapp/Core/ApiClient.swift"
+      - path: "macapp/CardKit.swift"
+      - path: "macapp/Core/Config.swift"
+      - path: "macapp/Core/DNS.swift"
+      - path: "macapp/Core/Engine.swift"
+      - path: "ne/Proxy/SDP/Gateway.swift"
+      - path: "macapp/GeneralSettingsSheet.swift"
+      - path: "macapp/Core/LogStore.swift"
+      - path: "macapp/LogsPane.swift"
+      - path: "macapp/MainPanes.swift"
+      - path: "macapp/MainWindow.swift"
+      - path: "macapp/MenuBarMenu.swift"
+      - path: "macapp/MergedTunnel.swift"
+      - path: "macapp/MergedVPN.swift"
+      - path: "macapp/NEManager.swift"
+      - path: "macapp/Core/NativeProxyTypes.swift"
+      - path: "macapp/PolicyPane.swift"
+      # 接管模式枚举：App 与 NE 共用同一份定义。
+      - path: "macapp/Core/TakeoverMode.swift"
+      - path: "macapp/Core/Profile.swift"
+      - path: "macapp/Core/ProfileCatalog.swift"
+      - path: "macapp/ProfilePages.swift"
+      - path: "macapp/Core/ProfileStore.swift"
+      - path: "macapp/Core/ProfileYAML.swift"
+      - path: "macapp/ProxiesPane.swift"
+      - path: "macapp/ProxyEditSheet.swift"
+      - path: "macapp/Core/ProxyProviderLoader.swift"
+      - path: "macapp/QRWebView.swift"
+      - path: "macapp/Core/RSA.swift"
+      - path: "macapp/Core/RuleSet.swift"
+      - path: "ne/Proxy/SDP/RuleStore.swift"
+      - path: "macapp/Core/RuleText.swift"
+      - path: "macapp/RulesPane.swift"
+      - path: "macapp/SDPApp.swift"
+      - path: "macapp/Core/SessionNum.swift"
+      - path: "macapp/SettingsPane.swift"
+      - path: "macapp/Core/SharedStore.swift"
+      - path: "macapp/Core/SharedToken.swift"
+      - path: "macapp/SnapshotTour.swift"
+      - path: "macapp/Core/Streams.swift"
+      - path: "macapp/Core/TLSHTTP.swift"
+      - path: "macapp/TSManager.swift"
+      - path: "macapp/Core/VPNStateCache.swift"
+      - path: "macapp/Views.swift"
+      - path: "macapp/WGManager.swift"
+      - path: "macapp/YAMLEditor.swift"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy
+        PROVISIONING_PROFILE_SPECIFIER: "SDP Dev VM App2"
         PRODUCT_NAME: Flame
         INFOPLIST_FILE: assets/SDP-Info.plist
         CODE_SIGN_ENTITLEMENTS: macapp/SDP.entitlements
@@ -99,37 +146,214 @@ targets:
     sources:
       # app extension 由系统按 NSExtensionPrincipalClass 实例化，
       # 不需要 ne/main.swift 里的 NEProvider.startSystemExtensionMode()。
-      - path: ne/bridge.h
-      - path: Tools/TSBridgeRuntime.swift
-      # Tailscale 引擎的桥接契约（TailscaleRuntime / TSTunnelSettings / 消息路由）
-      - path: ne/TailscaleRuntime.swift
-      # ZeroTier 引擎的 Swift 封装（Tsbridge framework + 裸 IP 包）
-      - path: ne/ZeroTierTransport.swift
-      - path: ne/ZeroTierRuntime.swift
-      # 合并用的一次性入口：MergedProvider + 分类器 + 三个引擎适配层
-      - path: ne/Merged
-      # 原生代理实现（Dialer 抽象 + 各协议 + 事件驱动转发）
-      # 目录整体纳入 target；新增 .swift/.mm 不需要在这里逐个列，
-      # 但已有的 SDP.xcodeproj 是显式文件列表，新文件必须同步 pbxproj
-      # （不要跑 xcodegen 覆盖现有构建设置）。
-      - path: ne/Proxy
-      - path: Vendor/SpotierCore
-      - path: ne/Resources
-        buildPhase: resources
-      - path: macapp/Core/Profile.swift
-      - path: macapp/Core/NativeProxyTypes.swift
-      - path: macapp/Core/RuleSet.swift
-      - path: macapp/Core/ProxyProviderLoader.swift
-      - path: macapp/Core/ProfileYAML.swift
-      - path: macapp/Core/RuleText.swift
-      - path: macapp/Core/Streams.swift
-      - path: macapp/Core/SharedToken.swift
-      - path: macapp/Core/SharedStore.swift
-      - path: macapp/Core/DNS.swift
-      - path: macapp/Core/Config.swift
+      #
+      # 显式文件清单，与手工维护的 pbxproj 一一对应。ne/ 下除 main.swift 与
+      # hev_shim.c（经 bridge.h 引入）外全部编入；另含 Vendor/SpotierCore 与
+      # 14 个 App/NE 共用的 macapp/Core 文件（TokenRefresher / PolicyRefresher
+      # 在 NE 内续期与拉资源表，依赖 ApiClient / TLSHTTP / SessionNum）。
+      - path: "ne/Merged/Rule/MMDB.swift"
+      - path: "ne/Merged/Net/RequestLog.swift"
+      - path: "ne/Proxy/Core/ProviderRefresher.swift"
+      - path: "ne/Proxy/SDP/PolicyRefresher.swift"
+      - path: "macapp/Core/ApiClient.swift"
+      - path: "macapp/Core/TLSHTTP.swift"
+      - path: "macapp/Core/SessionNum.swift"
+      - path: "ne/Proxy/SDP/TokenRefresher.swift"
+      - path: "ne/Proxy/Core/AESECB.swift"
+      - path: "ne/Proxy/AnyTLS/AnyTLSDialer.swift"
+      - path: "ne/Proxy/AnyTLS/AnyTLSPadding.swift"
+      - path: "Vendor/SpotierCore/Protocol/BinaryIO.swift"
+      - path: "ne/Proxy/Core/Blake3.swift"
+      - path: "macapp/Core/Config.swift"
+      - path: "Vendor/SpotierCore/Protocol/ControlMessage.swift"
+      - path: "Vendor/SpotierCore/Runtime/CoreConfigParser.swift"
+      - path: "Vendor/SpotierCore/Protocol/CoreFrame.swift"
+      - path: "macapp/Core/DNS.swift"
+      - path: "Vendor/SpotierCore/Protocol/DataPacket.swift"
+      - path: "ne/Merged/Core/Diag.swift"
+      - path: "ne/Proxy/Core/Dialer.swift"
+      - path: "ne/Merged/Net/DirectEgress.swift"
+      - path: "ne/Merged/Net/DnsMessage.swift"
+      - path: "ne/Merged/Net/DnsProxy.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETDirectConnector.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETRelayHandshake.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETWebSocket.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETQUICTransport.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETKCP.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETKCPEndpoint.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETKCPProxy.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETTLSStream.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETNoise.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETPeerCenter.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETPeerLink.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETSecureHandshake.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETSecureSession.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETTCPSocket.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETUDPHolePunch.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETUDPSession.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETUDPSocket.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETWireEngine.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETBLAKE2s.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETWGTunnel.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETWireGuard.swift"
+      - path: "Vendor/SpotierCore/EasyTierWire/ETWireProtocol.swift"
+      - path: "ne/Proxy/EasyTier/EasyTierEngine.swift"
+      - path: "ne/Merged/Net/EndpointResolver.swift"
+      - path: "ne/Merged/Core/EngineProtocol.swift"
+      - path: "Vendor/SpotierCore/Protocol/FrameCodec.swift"
+      - path: "ne/Proxy/Core/GRPCTransport.swift"
+      - path: "ne/Proxy/SDP/Gateway.swift"
+      - path: "ne/Merged/Rule/GeoIP.swift"
+      - path: "ne/Proxy/HTTPProxyDialer.swift"
+      - path: "Vendor/SpotierCore/Crypto/HandshakeState.swift"
+      - path: "Vendor/SpotierCore/NAT/HolePunchCoordinator.swift"
+      - path: "ne/Proxy/Hysteria/Hysteria1Dialer.swift"
+      - path: "ne/Proxy/Hysteria/Hysteria1SwiftClient.swift"
+      - path: "ne/Proxy/Hysteria/Hysteria2Dialer.swift"
+      - path: "ne/Proxy/Hysteria/HysteriaQUICC.mm"
+      - path: "Vendor/SpotierCore/Packet/IPPacket.swift"
+      - path: "ne/Merged/Core/LatencyStore.swift"
+      - path: "ne/Merged/Rule/RuleHitStore.swift"
+      - path: "ne/Proxy/Mieru/MieruDialer.swift"
+      - path: "ne/Proxy/Sudoku/SudokuDialer.swift"
+      - path: "ne/Merged/Rule/UserAgentRules.swift"
+      - path: "ne/Merged/Net/LocalProxyServer.swift"
+      - path: "ne/Merged/Rule/ProtocolSniffer.swift"
+      - path: "ne/Proxy/MASQUE/MASQUEC.mm"
+      - path: "ne/Proxy/MASQUE/MASQUELog.swift"
+      - path: "ne/Proxy/MASQUE/MASQUECore.swift"
+      - path: "ne/Proxy/MASQUE/MASQUETransport.swift"
+      - path: "ne/Proxy/MASQUE/MASQUEH2Transport.swift"
+      - path: "ne/Proxy/HTTP2/HTTP2Client.swift"
+      - path: "ne/Proxy/HTTP2/HTTP2TLS.mm"
+      - path: "ne/Proxy/MASQUE/MASQUEDialer.swift"
+      - path: "ne/Proxy/MASQUE/MASQUEEngine.swift"
+      - path: "Vendor/SpotierCore/Runtime/MagicDNSResponder.swift"
+      - path: "ne/Merged/Core/MergedProvider.swift"
+      - path: "Vendor/SpotierCore/Runtime/MeshEngine.swift"
+      - path: "Vendor/SpotierCore/Runtime/MeshEngineConfiguration.swift"
+      - path: "Vendor/SpotierCore/Runtime/MeshEngineEvent.swift"
+      - path: "Vendor/SpotierCore/Runtime/MeshEngineStatus.swift"
+      - path: "ne/Proxy/Mieru/MieruLowEntropy.swift"
+      - path: "ne/Proxy/Mieru/MieruTrafficPattern.swift"
+      - path: "ne/Proxy/Mieru/MieruUDPTransport.swift"
+      - path: "Vendor/SpotierCore/NAT/NATDetector.swift"
+      - path: "macapp/Core/NativeProxyTypes.swift"
+      - path: "ne/Proxy/Core/NativeRelay.swift"
+      - path: "Vendor/SpotierCore/Identity/NetworkSecret.swift"
+      - path: "Vendor/SpotierCore/Identity/NodeIdentity.swift"
+      - path: "ne/Proxy/OpenVPN/OVPNLZO.swift"
+      - path: "ne/Proxy/OpenVPN/OpenVPNEngine.swift"
+      - path: "ne/Proxy/OpenVPN/OpenVPNProtocol.swift"
+      - path: "ne/Merged/OpenVPNTLS.mm"
+      - path: "Vendor/SpotierCore/Packet/PacketClassifier.swift"
+      - path: "ne/Merged/Core/PacketDispatcher.swift"
+      - path: "Vendor/SpotierCore/Packet/PacketRouter.swift"
+      - path: "Vendor/SpotierCore/Runtime/PacketTunnelIO.swift"
+      - path: "Vendor/SpotierCore/Mesh/Peer.swift"
+      - path: "Vendor/SpotierCore/Identity/PeerID.swift"
+      - path: "Vendor/SpotierCore/Mesh/PeerManager.swift"
+      - path: "Vendor/SpotierCore/Mesh/PeerSession.swift"
+      - path: "Vendor/SpotierCore/Mesh/PeerStore.swift"
+      # 接管模式枚举：App 与 NE 共用同一份定义。
+      - path: "macapp/Core/TakeoverMode.swift"
+      - path: "macapp/Core/Profile.swift"
+      - path: "macapp/Core/ProfileYAML.swift"
+      - path: "macapp/Core/ProxyProviderLoader.swift"
+      - path: "ne/Proxy/Core/ProxyStream.swift"
+      - path: "ne/Proxy/Core/ProxyTransport.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICConnection.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICDatagram.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICCongestionControl.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICSessionCache.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICCrypto.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICFrames.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICPacket.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICStream.swift"
+      - path: "ne/Proxy/Hysteria/Hysteria2H3.swift"
+      - path: "ne/Proxy/Hysteria/Hysteria2SwiftClient.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICHuffman.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICH3.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICH3QPACK.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICHandshake.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICJLSHandshake.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICPlaintextHandshake.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICPlaintextServer.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICTLSBridge.mm"
+      - path: "ne/Proxy/SwiftQUIC/QUICTransportParameters.swift"
+      - path: "ne/Proxy/SwiftQUIC/QUICVarint.swift"
+      - path: "ne/Proxy/Reality/RealityTLS.mm"
+      - path: "ne/Proxy/Reality/RealityVision.swift"
+      - path: "ne/Merged/Net/RejectResponder.swift"
+      - path: "Vendor/SpotierCore/Routing/RouteTable.swift"
+      - path: "ne/Merged/Rule/RuleEngine.swift"
+      - path: "macapp/Core/RuleSet.swift"
+      - path: "ne/Proxy/SDP/RuleStore.swift"
+      - path: "macapp/Core/RuleText.swift"
+      - path: "Vendor/SpotierCore/Runtime/RunningInfoSnapshot.swift"
+      - path: "ne/Proxy/SDP/SDPDialer.swift"
+      - path: "ne/Proxy/SDP/SDPEngine.swift"
+      - path: "ne/Proxy/Core/SOCKS5Address.swift"
+      - path: "ne/Proxy/SOCKS5Dialer.swift"
+      - path: "ne/Proxy/SSH/SSHClient.mm"
+      - path: "ne/Proxy/SSH/SSHDialer.swift"
+      - path: "ne/Proxy/SSRDialer.swift"
+      - path: "Vendor/SpotierCore/NAT/STUNClient.swift"
+      - path: "Vendor/SpotierCore/Crypto/SessionCrypto.swift"
+      - path: "ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift"
+      - path: "ne/Proxy/ShadowQUIC/ShadowQUICClient.swift"
+      - path: "ne/Proxy/ShadowQUIC/ShadowQUICUDPTransport.swift"
+      - path: "ne/Proxy/Shadowsocks/Shadowsocks2022.swift"
+      - path: "ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift"
+      - path: "ne/Proxy/Shadowsocks/ShadowsocksDialer.swift"
+      - path: "ne/Proxy/KCPTun/KCPTunCrypto.swift"
+      - path: "ne/Proxy/KCPTun/KCPTunSnappy.swift"
+      - path: "ne/Proxy/KCPTun/KCPTunOptions.swift"
+      - path: "ne/Proxy/KCPTun/KCPTunSession.swift"
+      - path: "ne/Proxy/KCPTun/KCPTunStream.swift"
+      - path: "ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift"
+      - path: "macapp/Core/SharedStore.swift"
+      - path: "macapp/Core/SharedToken.swift"
+      - path: "ne/Proxy/Snell/SnellCrypto.swift"
+      - path: "ne/Proxy/Snell/SnellDialer.swift"
+      - path: "ne/Merged/Net/SourceRewriter.swift"
+      - path: "ne/Merged/Core/StreamProxyEngine.swift"
+      - path: "Vendor/SpotierCore/Transport/StreamTransport.swift"
+      - path: "macapp/Core/Streams.swift"
+      - path: "ne/Proxy/Sudoku/SudokuEd25519.swift"
+      - path: "ne/Proxy/Sudoku/SudokuMultiplex.swift"
+      - path: "ne/Proxy/Sudoku/SudokuTunnel.swift"
+      - path: "ne/Merged/Net/SystemDNS.swift"
+      - path: "Tools/TSBridgeRuntime.swift"
+      - path: "ne/Proxy/Tailscale/TSEngine.swift"
+      - path: "ne/Proxy/TUICDialer.swift"
+      - path: "ne/Proxy/Tailscale/TailscaleRuntime.swift"
+      - path: "Vendor/SpotierCore/Transport/Transport.swift"
+      - path: "Vendor/SpotierCore/Transport/TransportEndpoint.swift"
+      - path: "ne/Proxy/Core/TransportLayer.swift"
+      - path: "ne/Proxy/Trojan/TrojanDialer.swift"
+      - path: "ne/Proxy/Trojan/TrojanUDPFrame.swift"
+      - path: "ne/Proxy/Trojan/TrojanUDPTransport.swift"
+      - path: "ne/Merged/Net/UDPFlow.swift"
+      - path: "Vendor/SpotierCore/Transport/UDPSocket.swift"
+      - path: "Vendor/SpotierCore/Transport/UDPTransport.swift"
+      - path: "ne/Proxy/VLESS/VLESSDialer.swift"
+      - path: "ne/Proxy/VLESS/VLESSMux.swift"
+      - path: "ne/Proxy/VLESS/VLESSProtocol.swift"
+      - path: "ne/Proxy/VMess/VMessCrypto.swift"
+      - path: "ne/Proxy/VMess/VMessDialer.swift"
+      - path: "Vendor/SpotierCore/Routing/VirtualRoute.swift"
+      - path: "ne/Proxy/WireGuard/WGEngine.swift"
+      - path: "ne/Proxy/WireGuard/WGProbe.swift"
+      - path: "ne/Proxy/Core/WebSocket.swift"
+      - path: "Vendor/SpotierCore/Transport/WebSocketTransport.swift"
+      - path: "ne/Proxy/ZeroTier/ZeroTierEngine.swift"
+      - path: "ne/Proxy/ZeroTier/ZeroTierRuntime.swift"
+      - path: "ne/Proxy/ZeroTier/ZeroTierTransport.swift"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy.tunnel
+        PROVISIONING_PROFILE_SPECIFIER: "SDP Dev VM NE3"
         # app extension 的 wrapper 是 Contents/PlugIns/SDPNE.appex
         PRODUCT_NAME: SDPNE
         EXECUTABLE_NAME: SDPNE
