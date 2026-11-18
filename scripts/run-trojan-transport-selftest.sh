@@ -1,5 +1,5 @@
 #!/bin/bash
-# Trojan 传输层自检：tcp / ws / grpc / h2，真实 sing-box 服务端 + 本机 TCP echo。
+# Trojan 传输层自检：tcp / ws / grpc / h2 / httpupgrade / quic，真实 sing-box 服务端 + 本机 TCP echo。
 # 需要 SING_BOX_BIN 指向 sing-box 1.13+（默认 /tmp/sing-box）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -85,6 +85,9 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/KCPTun/*.swift \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
+    ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/SSRDialer.swift \
+    ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
     "$D/RealityTLS.o" \
@@ -127,5 +130,6 @@ run_case tcp  14430 '{}' '"h2"' ''
 run_case ws   14431 '{"type":"ws","path":"/ws"}' '"h2"' 'TROJAN_WS_PATH=/ws'
 run_case grpc 14432 '{"type":"grpc","service_name":"GunService"}' '"h2"' 'TROJAN_GRPC_SERVICE=GunService'
 run_case h2   14433 '{"type":"http","path":"/h2test","host":["example.com"]}' '"h2"' 'TROJAN_H2_PATH=/h2test TROJAN_H2_HOST=example.com'
+run_case httpupgrade 14435 '{"type":"httpupgrade","path":"/tup","host":"example.com"}' '"http/1.1"' 'TROJAN_WS_PATH=/tup'
 run_case quic 14434 '{"type":"quic"}' '"h3"' ''
-echo "PASS trojan tcp/ws/grpc/h2/quic 全部回显一致"
+echo "PASS trojan tcp/ws/grpc/h2/httpupgrade/quic 全部回显一致"

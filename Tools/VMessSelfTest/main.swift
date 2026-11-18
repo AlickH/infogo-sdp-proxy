@@ -248,7 +248,19 @@ func makeConfig(server: String, port: String, uuid: String, alterId: String,
             c["grpc-service-name"] = transport
         } else if network == "ws" {
             c["ws-path"] = transport
+        } else if network == "h2" {
+            c["h2-path"] = transport
+        } else if network == "httpupgrade" {
+            c["ws-path"] = transport
         }
+    }
+    // h2/httpupgrade 走 TLS 时（sing-box v2ray transport 的 http/httpupgrade）
+    // 由环境变量给出 TLS/SNI/skip；默认关闭，保持老用例不变。
+    let env = ProcessInfo.processInfo.environment
+    if env["VMESS_TLS"] == "1" {
+        c["tls"] = "true"
+        if let sni = env["VMESS_SNI"], !sni.isEmpty { c["sni"] = sni }
+        if env["VMESS_SKIP_VERIFY"] == "1" { c["skip-cert-verify"] = "true" }
     }
     return c
 }
@@ -386,12 +398,25 @@ let config: [String: String] = {
         "alterId": args[4], "cipher": args[5],
     ]
     if args.count > 9, !args[9].isEmpty { c["network"] = args[9] }
+    let net = c["network"] ?? "tcp"
     if args.count > 10, !args[10].isEmpty {
-        if (c["network"] ?? "tcp") == "grpc" {
+        if net == "grpc" {
             c["grpc-service-name"] = args[10]
-        } else if (c["network"] ?? "tcp") == "ws" {
+        } else if net == "ws" {
+            c["ws-path"] = args[10]
+        } else if net == "h2" {
+            c["h2-path"] = args[10]
+        } else if net == "httpupgrade" {
             c["ws-path"] = args[10]
         }
+    }
+    // h2/httpupgrade 走 TLS 时（sing-box v2ray transport）由环境变量给出
+    // TLS/SNI/skip；默认关闭，保持老用例不变。
+    let env = ProcessInfo.processInfo.environment
+    if env["VMESS_TLS"] == "1" {
+        c["tls"] = "true"
+        if let sni = env["VMESS_SNI"], !sni.isEmpty { c["sni"] = sni; c["servername"] = sni }
+        if env["VMESS_SKIP_VERIFY"] == "1" { c["skip-cert-verify"] = "true" }
     }
     return c
 }()
