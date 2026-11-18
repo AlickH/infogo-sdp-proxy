@@ -931,6 +931,20 @@ P0 先做三个 spike，任何一个不通就先停下：
 - 上游证书校验不可跳过；CA 私钥不落日志。
 - 解析器 fuzz；超长 header/body；慢速攻击；正则回溯。
 
+**工程文件**
+
+`pbxproj` 是 gitignore 的手工生成物，`project.yml` 是唯一可重建的描述，
+两者脱节的症状是「编译说找不到类型」。合并前后各跑一次：
+
+```bash
+./scripts/check-pbxproj.py        # 只读；0 = 无错误
+```
+
+它检查重复对象 ID、文件引用指向不存在的文件、`project.yml` 的源文件没进
+对应 target 的 Sources 阶段、以及只有 FileReference 没有 BuildFile 的条目。
+手工登记新文件时用 `--uuid "file:<路径>"` 生成确定性 ID，避免两个任务
+各自随机生成、撞号后互相覆盖。
+
 ---
 
 ## 14. 不做什么
