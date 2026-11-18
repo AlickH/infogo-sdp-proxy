@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Darwin
 
 /// SOCKS5 客户端（RFC 1928 + RFC 1929 用户名密码认证）。
 ///
@@ -48,6 +49,219 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// SOCKS5 UDP ASSOCIATE：控制连接完成方法协商/认证后，向服务端申请
+    /// 一个 UDP relay，并返回按 SOCKS5 UDP 头封包的 transport。
+    ///
+    /// 这里和 Trojan/SS 一样不单独检查 `udp` 开关：现有原生 dialer 的约定是
+    /// 「协议支持就提供 transport」，是否使用由上层 UDP 分流决定。
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard !server.isEmpty, self.port > 0 else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        let box = UDPResultBox()
+        openUDPAssociate(queue: queue) { box.result = $0; sem.signal() }
+        guard sem.wait(timeout: .now() + 5) == .success else {
+            Diag.log("socks5", "UDP ASSOCIATE 超时 \(server):\(self.port)")
+            return nil
+        }
+        switch box.result {
+        case .success(let transport):
+            return transport
+        case .failure(let error):
+            Diag.log("socks5", "UDP ASSOCIATE 失败 \(server):\(self.port) \(error.localizedDescription)")
+            return nil
+        case .none:
+            return nil
+        }
+    }
+
+    private func openUDPAssociate(queue: DispatchQueue,
+                                  completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
+        let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
+        ProxyTransport.connect(server: server, port: port, tls: tls, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let conn):
+                self.udpNegotiate(conn: conn, queue: queue, completion: completion)
+            }
+        }
+    }
+
+    private func udpNegotiate(conn: NWConnection, queue: DispatchQueue,
+                              completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        let useAuth = !username.isEmpty
+        var greeting: [UInt8] = [0x05, useAuth ? 2 : 1, 0x00]
+        if useAuth { greeting.append(0x02) }
+        ProxyTransport.send(conn, Data(greeting)) { error in
+            if let error { conn.cancel(); completion(.failure(error)); return }
+            ProxyTransport.readExactly(conn, 2) { result in
+                switch result {
+                case .failure(let error):
+                    conn.cancel(); completion(.failure(error))
+                case .success(let head):
+                    guard head[0] == 0x05 else {
+                        conn.cancel()
+                        completion(.failure(DialerError.transport("不是 SOCKS5 服务端")))
+                        return
+                    }
+                    if head[1] == 0x00 {
+                        self.udpRequest(conn: conn, queue: queue, completion: completion)
+                    } else if head[1] == 0x02, useAuth {
+                        self.udpAuth(conn: conn, queue: queue, completion: completion)
+                    } else {
+                        conn.cancel()
+                        completion(.failure(DialerError.rejected("服务端不接受认证方式")))
+                    }
+                }
+            }
+        }
+    }
+
+    private func udpAuth(conn: NWConnection, queue: DispatchQueue,
+                         completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        let u = Array(username.utf8), p = Array(password.utf8)
+        guard u.count <= 255, p.count <= 255 else {
+            conn.cancel()
+            completion(.failure(DialerError.badConfig("用户名或密码过长")))
+            return
+        }
+        var req: [UInt8] = [0x01, UInt8(u.count)]
+        req += u
+        req.append(UInt8(p.count))
+        req += p
+        ProxyTransport.send(conn, Data(req)) { error in
+            if let error { conn.cancel(); completion(.failure(error)); return }
+            ProxyTransport.readExactly(conn, 2) { result in
+                switch result {
+                case .failure(let error):
+                    conn.cancel(); completion(.failure(error))
+                case .success(let reply):
+                    guard reply[1] == 0x00 else {
+                        conn.cancel()
+                        completion(.failure(DialerError.rejected("认证失败")))
+                        return
+                    }
+                    self.udpRequest(conn: conn, queue: queue, completion: completion)
+                }
+            }
+        }
+    }
+
+    private func udpRequest(conn: NWConnection, queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        // 客户端 UDP 地址未知时发 0.0.0.0:0（RFC 1928 允许）。
+        guard let clientAddr = SOCKS5Address.encode(host: "0.0.0.0", port: 0) else {
+            conn.cancel()
+            completion(.failure(DialerError.badConfig("UDP ASSOCIATE 地址编码失败")))
+            return
+        }
+        ProxyTransport.send(conn, Data([0x05, 0x03, 0x00] + clientAddr)) { error in
+            if let error { conn.cancel(); completion(.failure(error)); return }
+            ProxyTransport.readExactly(conn, 4) { result in
+                switch result {
+                case .failure(let error):
+                    conn.cancel(); completion(.failure(error))
+                case .success(let head):
+                    guard head[0] == 0x05, head[1] == 0x00 else {
+                        conn.cancel()
+                        completion(.failure(DialerError.rejected("UDP ASSOCIATE 返回 \(head[1])")))
+                        return
+                    }
+                    self.readUDPRelay(conn: conn, head: head, queue: queue,
+                                      completion: completion)
+                }
+            }
+        }
+    }
+
+    private func readUDPRelay(conn: NWConnection, head: [UInt8], queue: DispatchQueue,
+                              completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        let finish: @Sendable ([UInt8]) -> Void = { tail in
+            let reply = Data([head[0], head[1], head[2], head[3]] + tail)
+            guard let decoded = SOCKS5Address.decode(Data(reply.dropFirst(3))) else {
+                conn.cancel()
+                completion(.failure(DialerError.transport("UDP ASSOCIATE 地址解析失败")))
+                return
+            }
+            var relayHost = decoded.host
+            var relayPort = decoded.port
+            // 常见服务端返回 0.0.0.0:0；按 RFC 用控制连接的对端地址。
+            if relayHost == "0.0.0.0" || relayHost == "::" || relayHost.isEmpty {
+                relayHost = self.server
+            }
+            if relayPort == 0 { relayPort = self.port }
+            self.openUDPRelay(control: conn, host: relayHost, port: relayPort,
+                              completion: completion)
+        }
+        let readTail: @Sendable (Int) -> Void = { count in
+            ProxyTransport.readExactly(conn, count) { r in
+                switch r {
+                case .failure(let error):
+                    conn.cancel(); completion(.failure(error))
+                case .success(let tail):
+                    finish(tail)
+                }
+            }
+        }
+        switch head[3] {
+        case 0x01:
+            readTail(6)
+        case 0x04:
+            readTail(18)
+        case 0x03:
+            ProxyTransport.readExactly(conn, 1) { r in
+                switch r {
+                case .failure(let error):
+                    conn.cancel(); completion(.failure(error))
+                case .success(let len):
+                    readTail(Int(len[0]) + 2)
+                }
+            }
+        default:
+            conn.cancel()
+            completion(.failure(DialerError.transport("未知地址类型 \(head[3])")))
+        }
+    }
+
+    private func openUDPRelay(control: NWConnection, host: String, port: UInt16,
+                              completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_DGRAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(host, String(port), &hints, &result)
+        guard rc == 0, let first = result else {
+            control.cancel()
+            completion(.failure(DialerError.transport("UDP relay 地址解析失败: \(host):\(port)")))
+            return
+        }
+        defer { freeaddrinfo(first) }
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        var lastError: Int32 = 0
+        while let info = cursor {
+            let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            if fd >= 0 {
+                if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 {
+                    var tv = timeval(tv_sec: 1, tv_usec: 0)
+                    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                               socklen_t(MemoryLayout<timeval>.size))
+                    let transport = SOCKS5UDPTransport(control: control, fd: fd)
+                    completion(.success(transport))
+                    return
+                }
+                lastError = errno
+                close(fd)
+            } else {
+                lastError = errno
+            }
+            cursor = info.pointee.ai_next
+        }
+        control.cancel()
+        completion(.failure(DialerError.transport("UDP relay 连接失败 errno=\(lastError)")))
+    }
 
     /// 在底层代理流上完成 SOCKS5 握手（Surge underlying-proxy）。
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
@@ -247,4 +461,105 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
             }
         }
     }
+}
+
+
+private final class UDPResultBox: @unchecked Sendable {
+    var result: Result<SOCKS5UDPTransport, Error>?
+}
+
+/// 一条 SOCKS5 UDP ASSOCIATE 关联：控制 TCP 连接 + 已 connect 的 UDP socket。
+///
+/// SOCKS5 的 UDP 头只在边界出现：`send` 加 `RSV|FRAG|ATYP|ADDR|PORT`，
+/// `receive` 剥掉同样的头。真正 payload 是上层 `UDPFlow` 维护的 5-tuple 数据。
+private final class SOCKS5UDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let control: NWConnection
+    private let lock = NSLock()
+    private var fd: Int32
+    private var closed = false
+
+    init(control: NWConnection, fd: Int32) {
+        self.control = control
+        self.fd = fd
+        control.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.close()
+            default:
+                break
+            }
+        }
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        lock.lock()
+        let fd = self.fd
+        let closed = self.closed
+        lock.unlock()
+        guard !closed, fd >= 0 else {
+            return DialerError.transport("SOCKS5 UDP 关联已关闭")
+        }
+        guard let address = SOCKS5Address.encode(host: host, port: port) else {
+            return DialerError.badConfig("SOCKS5 UDP 目标地址过长")
+        }
+        var frame = Data([0x00, 0x00, 0x00])
+        frame.append(contentsOf: address)
+        frame.append(payload)
+        guard frame.count <= 65507 else {
+            return DialerError.badConfig("SOCKS5 UDP 报文超过 65507 字节")
+        }
+        let sent = frame.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.send(fd, base, raw.count, 0)
+        }
+        guard sent == frame.count else {
+            return DialerError.transport("SOCKS5 UDP 发送失败 errno=\(errno)")
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        var buffer = [UInt8](repeating: 0, count: 65535)
+        while true {
+            lock.lock()
+            let fd = self.fd
+            let closed = self.closed
+            lock.unlock()
+            if closed || fd < 0 { return nil }
+            let n = Darwin.recv(fd, &buffer, buffer.count, 0)
+            if n < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    continue
+                }
+                return nil
+            }
+            guard n >= 4 else { continue }
+            guard buffer[0] == 0, buffer[1] == 0 else { continue }
+            guard buffer[2] == 0 else {
+                Diag.log("socks5", "SOCKS5 UDP 收到 FRAG=\(buffer[2])，丢弃")
+                continue
+            }
+            let payload = Data(buffer[3..<n])
+            guard let decoded = SOCKS5Address.decode(payload) else {
+                Diag.log("socks5", "SOCKS5 UDP 响应头无效")
+                continue
+            }
+            let host = decoded.host.contains(":") && !decoded.host.hasPrefix("[")
+                ? "[\(decoded.host)]" : decoded.host
+            return (decoded.payload, "\(host):\(decoded.port)")
+        }
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        let old = fd
+        fd = -1
+        lock.unlock()
+        if old >= 0 { Darwin.close(old) }
+        control.cancel()
+    }
+
+    deinit { close() }
 }
