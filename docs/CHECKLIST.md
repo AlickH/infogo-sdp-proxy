@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `2bc809f`（2026-11-19）。
+> 最后更新：HEAD `5e347e0`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -31,10 +31,10 @@
 - [x] H3 单 QUIC 连接多 stream
 - [x] `_check` health-check（5 秒超时、单次回调）
 - [x] H2 本地 CA 证书链校验（`skip-cert-verify=false`）
-- [ ] H3 受信证书 E2E
+- [x] H2/H3 公网受信证书 E2E（Let's Encrypt 真证书 `test.663407.xyz`、AWS 公网 endpoint）：正向 CONNECT 204、错误 SNI 必须 `CERTIFICATE_VERIFY_FAILED`、`skip-cert-verify=true` 对照；`scripts/run-trusttunnel-h3-cert-selftest.sh`
+- [x] H2 主机名校验修复（BoringSSL `SSL_VERIFY_PEER` 只验链不验名，补 `SSL_set1_host` / IP SAN 校验）
 - [ ] `client-fingerprint`
 - [ ] `ech-opts`
-- [!] 公网受信证书 TrustTunnel endpoint：当前测试环境没有，无法做真实公网 CA E2E
 - [ ] pool/health 大并发压测
 
 ### VMess
@@ -48,8 +48,10 @@
 - [x] early data 追加到 path 的独立 E2E
 - [ ] REALITY
 - [ ] ShadowTLS / Restls / JLS / TLSMirror / mKCP / Mekya
-- [ ] mux / xudp
-- [ ] VMess UDP
+- [x] xudp（CommandMux + mux.cool XUDP；IPv4/域名目标）
+- [x] VMess UDP（默认 CommandUDP + `xudp: true`；tcp/ws；alterId 0/8；IPv4/域名；32/1200/8192B；`scripts/run-vmess-udp-selftest.sh`）
+- [ ] 通用 mux（mihomo `smux`/sing-mux wrapper；`mux: true` 仍明确拒绝）
+- [ ] h2 / http / httpupgrade 下的 UDP（与 tcp/ws 同一 `openTunnel` 路径，未单独 E2E）
 
 ### VLESS
 
@@ -89,7 +91,7 @@
 - [ ] SS Restls / JLS
 - [ ] SS shadow-tls v1/v2
 - [ ] SS shadow-tls 目标站点证书链校验
-- [ ] SS `udp-over-tcp`
+- [x] SS `udp-over-tcp`（sing-box UOT v1/v2，经典 AEAD；SS2022+UOT 明确拒绝；`scripts/run-ss-uot-selftest.sh`）
 - [ ] SS2022 + 插件
 - [x] SSR origin / auth_sha1_v4 / auth_aes128_md5 / auth_aes128_sha1
 - [x] SSR auth_chain_a / auth_chain_b
@@ -135,11 +137,11 @@
 - [x] Mieru TCP / UDP
 - [ ] Mieru 非 TCP transport / 其他 UDP 形态
 - [x] Sudoku TCP
-- [ ] Sudoku UDP
+- [x] Sudoku UDP（UoT；IPv4/域名 32/1200/8192B；mihomo sudoku inbound E2E；`scripts/run-sudoku-udp-selftest.sh`）
 - [ ] Sudoku HTTP mask / multiplex 完整化
 - [x] SSH `direct-tcpip`
 - [x] HTTP/HTTPS CONNECT
-- [ ] HTTP 明文转发 / 自定义 headers
+- [x] HTTP 代理 `headers`（对齐 mihomo CONNECT 语义：默认 Host/User-Agent/Proxy-Connection + 自定义覆盖 + Basic 认证；明文 `http` 与 TLS `https` 两种代理连接；`scripts/run-http-proxy-selftest.sh`）；mihomo HTTP 出站本身只发 CONNECT，不存在绝对 URI 明文转发
 
 ### L3 / 控制
 
@@ -168,7 +170,7 @@
 - [ ] 通用 `smux` / `singmux`
 - [ ] mTLS `certificate` / `private-key`
 - [ ] mKCP / Mekya
-- [ ] `udp-over-tcp`（SS）
+- [x] `udp-over-tcp`（SS；UOT v1/v2；SS2022 与插件叠加未验证）
 - [x] TUIC `udp-over-stream`
 - [ ] ShadowQUIC `udp-over-stream` / DATAGRAM
 - [ ] `dialer-proxy` 解析 / 环路检测
@@ -191,13 +193,14 @@
 - [x] Mieru UDP
 - [x] MASQUE UDP（h3-l4proxy）
 - [x] TrustTunnel `_udp2`
-- [ ] VMess UDP
+- [x] VMess UDP（CommandUDP + xudp）
 - [ ] SSR UDP
-- [ ] Sudoku UDP
+- [x] Sudoku UDP（UoT）
 - [ ] GostRelay UDP
-- [ ] SS `udp-over-tcp`
+- [x] SS `udp-over-tcp`（UOT v1/v2）
 - [ ] ShadowQUIC DATAGRAM
-- [ ] 本地代理 SOCKS5 UDP 的域名/IPv6 解析（目前只 IPv4 ATYP）
+- [x] 本地代理 SOCKS5 UDP：ATYP 0x01/0x03/0x04、域名本地解析（IPv4 优先 / IPv6 回退）、回包按目标地址族、per-target 出口复用、FRAG≠0 等非法报文明确丢弃（`scripts/run-local-socks-udp-selftest.sh`，39 项）
+- [x] DIRECT 出口回环/字面量目标修复：回环目标按目标性质跳过物理网卡绑定；未经过 fake-IP 的 IPv6/IPv4 字面量目标不再被误判“缺真实 IP”而丢弃（`scripts/run-ipv6-direct-selftest.sh` 已修复并 PASS）
 
 ## 4. MITM / 抓包
 
@@ -229,29 +232,45 @@
 
 ## 6. 当前外部限制（必须写进发布说明）
 
-- [!] **公网受信 TrustTunnel endpoint**：当前环境没有，H3 受信证书与公网 CA 未验证；不能把自签 + `skip-cert-verify` 当作受信验证。
 - [!] **AnyTLS/mihomo UOT 32KB+**：mihomo 服务端 UDP buffer 8/16KB 限制；客户端帧本身支持到 65535，但该服务端无法承载。
 - [!] **`socks5-tls` UDP**：RFC 1928 没有统一 TLS-UDP 语义；本项目定义为 TLS 控制连接 + plain UDP relay，不承诺所有 TLS-SOCKS 服务端支持。
 - [!] **SSR `auth_chain_b + tls1.2_ticket_fastauth`**：上游随机填充状态未对齐，明确拒绝。
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
 - [!] **VMess HTTP/1.1 obfs**：框架存在但响应头 AEAD 校验失败，当前 `supports()` 明确拒绝，不能算完成。
 - [!] **ShadowTLS 目标站点证书链**：当前实现只支持 `skip-cert-verify: true`，证书链校验未实现，不能标完整。
-- [!] **部分服务端/端点缺失**：ShadowQUIC datagram、GostRelay UDP、Sudoku UDP 需要对应服务端或自建测试端；没有端点时只能标“未验证”，不能算完成。
+- [!] **部分服务端需要自建**：ShadowQUIC datagram、GostRelay UDP 等需要对应服务端或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
 ## 7. 当前在跑 / 待收口
 
 - [ ] VMess HTTP/1.1 obfs（AEAD 未打通，当前明确拒绝）
-- [ ] VMess UDP
 - [ ] TrustTunnel `client-fingerprint` / `ech-opts`
-- [ ] H3 受信证书 E2E
 - [ ] Restls / JLS / 通用 ECH / client-fingerprint / TLSMirror
 - [ ] Hysteria2 realm/ECH
 - [ ] Mieru 非 TCP
-- [ ] Sudoku / GostRelay UDP
+- [ ] GostRelay UDP
 - [ ] 代理链 / 通用 mux
 - [ ] MITM 数据面接入
 
-## 8. 管理规则
+> 2026-11-19 本轮收口（代码 + 真实 E2E + SDP/SDPNE Release 构建）：VMess UDP（CommandUDP + xudp）、
+> Sudoku UDP（UoT）、SS `udp-over-tcp`（UOT v1/v2）、本地 SOCKS5 UDP 域名/IPv6、HTTP 代理 `headers`、
+> TrustTunnel H2/H3 公网受信证书 E2E、H2 主机名校验修复、DIRECT 回环与 IPv6/IPv4 字面量直连回归修复。
+
+## 8. 验证资源（真实 VPS）
+
+需要「外部服务端」的项目可以自己在真实 VPS 上起服务端，**不再把「没有端点」当成不验的理由**：
+缺的只是还没搭出来的服务端。起服务的规矩见 `docs/TEST-ENV.md`（独立目录、挑高位空闲端口、
+不碰别人的服务/证书、测完清理进程与端口）。
+
+| 资源 | 登录方式 | 用途 / 说明 |
+|---|---|---|
+| Ali VPS `101.132.140.150` | `ssh -i ~/.ssh/ali_rsa root@101.132.140.150` | 公网入站；已装官方 TrustTunnel endpoint（`/root/sdp-test/tt-official/`）；Caddy 持有 Let's Encrypt 真证书（`/etc/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/<host>/`），可做「公网入口 + 受信证书」类 E2E |
+| AWS VPS `54.172.152.193` | `ssh -i ~/.ssh/Free.pem admin@54.172.152.193`（`sudo` 免密） | 公网入站、干净的 Debian 13；适合起一次性服务端 / echo，验证真实公网路径与 NAT 行为 |
+| 测试机 `10.0.0.2` | `ssh -p 22384 -i ~/.ssh/id_rsa root@10.0.0.2` | WireGuard 内网可达，已装 mihomo / easytier-core；详见 `docs/TEST-ENV.md` |
+
+注意：证书私钥只用「拷到独立目录的副本」，不要直接引用 Caddy 工作目录；用真实证书验证
+证书链时要同时跑错误 SNI 的负向用例，证明确实走了系统信任链而不是 `skip-cert-verify`。
+
+## 9. 管理规则
 
 1. 每完成一项：代码提交、构建、对应 E2E/自检、文档更新，四者齐了才把 `[ ]` 改 `[x]`。
 2. 部分实现保持 `[ ]`，并在 `docs/COMPATIBILITY.md` 写清剩余部分。

@@ -20,6 +20,19 @@ Host sdp-test
 
 之后 `ssh sdp-test` 即可。
 
+## 其它可用 VPS
+
+除 `10.0.0.2` 外，还有两台真实公网 VPS 可以用来起「需要公网入口 / 受信证书」的测试服务端：
+
+| 资源 | 登录方式 | 用途 / 说明 |
+|---|---|---|
+| Ali VPS `101.132.140.150` | `ssh -i ~/.ssh/ali_rsa root@101.132.140.150` | 公网入站；已装官方 TrustTunnel endpoint（`/root/sdp-test/tt-official/`）；Caddy 持有 Let's Encrypt 真证书（`/etc/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/<host>/`），可做「公网入口 + 受信证书」类 E2E |
+| AWS VPS `54.172.152.193` | `ssh -i ~/.ssh/Free.pem admin@54.172.152.193`（`sudo` 免密） | 公网入站、干净的 Debian 13；适合起一次性服务端 / echo，验证真实公网路径与 NAT 行为 |
+
+规矩与 `10.0.0.2` 相同：独立目录、挑高位空闲端口、不碰别人的服务与证书、测完清理进程和端口。
+证书私钥只用拷到独立目录的副本；用真实证书验证证书链时要同时跑错误 SNI 的负向用例，
+证明确实走了系统信任链而不是 `skip-cert-verify`。
+
 ## 这台机器是什么
 
 | 项 | 值 |

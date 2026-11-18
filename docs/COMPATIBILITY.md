@@ -1,6 +1,6 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `a460ea7`（2026-11-19）；
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `5e347e0`（2026-11-19）；
 TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP 三模式、SS simple-obfs/v2ray-plugin/shadow-tls v3、Trojan REALITY、SSR auth_chain、AnyTLS UOT、TUIC UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
@@ -62,14 +62,14 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | mihomo type / 主要选项 | 状态 | 代码证据（本项目） | 缺失的具体变体 | 常见度 | 测试服务端 |
 |---|---|---|---|---|---|
 | `ssh`：server/port/username/password/private-key/passphrase/host-key | **原生** | [SSHDialer.swift](../ne/Proxy/SSH/SSHDialer.swift#L14) | 无已知 TCP 缺口；无 UDP（mihomo 也没有） | 中 | 本机/远端 sshd |
-| `http`：server/port/username/password/tls/sni/headers | **部分** | [HTTPProxyDialer.swift](../ne/Proxy/HTTPProxyDialer.swift#L9)、[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9) | 只做 CONNECT；mihomo 的明文 HTTP 转发与自定义 `headers` 不支持 | 高 | 本机 HTTP 代理 / mihomo |
-| `https`（本项目别名） | **部分** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
+| `http`：server/port/username/password/tls/sni/headers | **原生** | [HTTPProxyDialer.swift](../ne/Proxy/HTTPProxyDialer.swift#L9)、[ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift#L9) | CONNECT + 自定义 `headers`（默认 Host/User-Agent/Proxy-Connection + 覆盖 + Basic 认证），与 mihomo 的 CONNECT-only 语义一致；mTLS/fingerprint/ECH 未实现且 `supports()` 明确拒绝 | 高 | 本机 HTTP 代理 / mihomo |
+| `https`（本项目别名） | **原生** | 同上，`type=https` 或 `tls:true` | 同上 | 中 | 同上 |
 | `socks5`：server/port/username/password/tls | **原生** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | TCP CONNECT + UDP ASSOCIATE（IPv4/域名/IPv6，RFC 1928/1929）；无已知缺口 | 高 | 本机 SOCKS5 / mihomo |
-| `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件支持 kcptun、simple-obfs（http/tls）、v2ray-plugin（ws + mux + TLS）、shadow-tls v3（需 skip-cert-verify）；restls/jls、`udp-over-tcp`、shadow-tls v1/v2、SS2022+插件未实现 | 高 | mihomo/xray/sing-box |
+| `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件支持 kcptun、simple-obfs（http/tls）、v2ray-plugin（ws + mux + TLS）、shadow-tls v3（需 skip-cert-verify）；`udp-over-tcp`（sing-box UOT v1/v2）已原生；restls/jls、shadow-tls v1/v2、SS2022+插件、SS2022+UOT 未实现（后者明确拒绝） | 高 | mihomo/xray/sing-box |
 | `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 增加 auth_chain_a/auth_chain_b；obfs 增加 tls1.2_ticket_fastauth；`auth_chain_b + tls1.2_ticket_fastauth` 未对齐、明确拒绝；其余 auth_chain 变体/无 UDP | 中 | 上游 SSR 3.4.0 / mihomo SSR inbound |
 | `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls v3 已接（需 skip-cert-verify）；restls、UDP over ShadowTLS 未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY 仅 raw tcp**，REALITY+ws/grpc/h2/quic 拒绝；ShadowTLS/Restls/JLS/TLSMirror/ECH/mux 拒绝；client-fingerprint 仅 REALITY+chrome；链式不支持 REALITY | 高 | Xray/sing-box/mihomo |
-| `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/httpupgrade + ws early data 已原生；`network:http` 的 HTTP/1.1 obfs 框架已写但响应头 AEAD 未打通，当前明确拒绝；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
+| `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/httpupgrade + ws early data 已原生；UDP 支持默认 CommandUDP 与 `xudp`（CommandMux + mux.cool）；`network:http` 的 HTTP/1.1 obfs 框架已写但响应头 AEAD 未打通，当前明确拒绝；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya/自定义 headers/packetaddr/通用 mux 未实现 | 很高 | Xray/mihomo |
 | `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one/packet-up/stream-up) 已原生；xhttp 1MB 流控仍 flaky、自定义 headers/xmux 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
 | `hysteria`（v1）：protocol/obfs/up/down/ports/hop | **部分** | [Hysteria1Dialer.swift](../ne/Proxy/Hysteria/Hysteria1Dialer.swift#L136) | udp/wechat/wechat-video、ports/hop 可用；faketcp 明确报错；ECH/client-fingerprint 未实现 | 中 | mihomo/hysteria v1 |
 | `hysteria2`：obfs/ports/hop/realm/ech | **部分** | [Hysteria2Dialer.swift](../ne/Proxy/Hysteria/Hysteria2Dialer.swift#L97) | salamander/gecko、ports/hop 可用；`realm-opts`、ECH、client-fingerprint 未实现 | 很高 | mihomo/hysteria2 |
@@ -78,9 +78,9 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `gost-relay`：server/port/tls/mux/udp | **部分** | [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L287) | 只支持无 TLS、无 mux 的 relay；没有 UDP | 低 | gost |
 | `mieru`：transport/port-range/multiplexing/handshake-mode/traffic-pattern | **部分** | [MieruDialer.swift](../ne/Proxy/Mieru/MieruDialer.swift#L689)、UDP `#L720` | transport 仅 TCP；UDP 有原生 transport；UDP 形态和其他 transport 未实现 | 中 | mihomo/Mieru |
 | `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | UDP 走 UOT（8/16KB E2E，mihomo buffer 上限）；ShadowTLS/Restls/JLS/ECH/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
-| `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603) | **没有 UDP**；mihomo 有 UDP；HTTP mask/multiplex 有部分实现 | 低 | 自建/mihomo |
+| `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603)、UDP [SudokuUDP.swift](../ne/Proxy/Sudoku/SudokuUDP.swift) | TCP + HTTP mask；UDP 走 UoT（StartUoT 会话，IPv4/域名 E2E）；multiplex 部分实现 | 低 | mihomo sudoku inbound |
 | `masque`：network/ip-stack/remote-dns/dns/congestion | **部分 + L3** | [MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)；L3 见 [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1217) | L4 仅 `h3-l4proxy`；CONNECT-IP L3 支持 h3/h2；`remote-dns-resolve`/`dns`/`ip-stack`/`mtu`/congestion/cwnd/bbr 未接入 | 中 | mihomo WARP / MASQUE server |
-| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用；H2 `max-connections/min-streams/max-streams` 池 + `_check` health-check（5s 超时）已接；H3 单连接多 stream；client-fingerprint/ECH 明确拒绝；H2 本地 CA 证书链校验已验证，H3 受信证书 E2E 未做 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
+| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用；H2 `max-connections/min-streams/max-streams` 池 + `_check` health-check（5s 超时）已接；H3 单连接多 stream；H2/H3 公网受信证书 E2E 已做（Let's Encrypt 真证书；H2 补了 BoringSSL 主机名校验）；client-fingerprint/ECH 明确拒绝 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
 | `sdp`（本项目专有） | **原生** | [SDPDialer.swift](../ne/Proxy/SDP/SDPDialer.swift#L10) | 不适用 mihomo | 本项目 | SDP 网关 |
 
 ### 2.2 L3 / 控制 / 缺失
@@ -136,7 +136,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `tlsmirror-opts` | TLSMirror | ❌ | 无实现 |
 | `smux` / `singmux` | 通用多路复用 wrapper | ❌ | mihomo 在 [adapter/parser.go:234](../../../go/pkg/mod/github.com/metacubex/mihomo@v1.19.34/adapter/parser.go) 包装；本项目只有 VLESS 自己的 mux，无通用 smux |
 | `mux` / `xudp` | VMess/VLESS mux、XUDP | **部分** | VLESS mux/xudp 已实现（`VLESSMux.swift`）；VMess mux/xudp 未实现 |
-| `udp-over-tcp` | SS UDP over TCP | ❌ | 未实现 |
+| `udp-over-tcp` | SS UDP over TCP（sing-box UOT v1/v2） | ✅ | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift)；经典 AEAD；SS2022+UOT 明确拒绝 |
 | `udp-over-stream` | TUIC/ShadowQUIC UDP over stream | **部分** | ShadowQUIC UDP 只有 stream 模式；TUIC 未接该选项 |
 | `tls` / `sni` / `alpn` / `skip-cert-verify` | 常规 TLS 参数 | ✅ | [ProxyTLS.from](../ne/Proxy/Core/ProxyTransport.swift#L13) |
 | `dialer-proxy` | mihomo 节点前置代理 | ❌ | 未解析；本项目用自己的 `underlying-proxy`（见第 5 节） |
@@ -156,10 +156,17 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 拒绝/忽略：
 
 - `network=xhttp`；
-- `reality-opts`、`shadow-tls-opts`、`restls-opts`、`jls-opts`、`tlsmirror-opts`、`mekya-opts`、`mkcp-opts`、`mux`；
+- `reality-opts`、`shadow-tls-opts`、`restls-opts`、`jls-opts`、`tlsmirror-opts`、`mekya-opts`、`mkcp-opts`；
 - 自定义 `ws-opts.headers` / `http-opts.headers` 仍未展开；
-- `packet-addr`/`packet-encoding`/`xudp`；
-- 无 `udpTransport`，VMess UDP 不走原生。
+- `packet-addr` / `packet-encoding: packetaddr`（未实现，明确拒绝）；
+- 通用 `mux: true`（sing-mux wrapper）明确拒绝。
+
+UDP：
+
+- 默认 CommandUDP（cmd=0x02，请求头带目标；服务端要求 ChunkStream 选项）；
+- `xudp: true` / `packet-encoding: xudp` 走 CommandMux + mux.cool XUDP；
+- tcp/ws 传输已 E2E（IPv4/域名，32/1200/8192B，`scripts/run-vmess-udp-selftest.sh`）；h2/http/httpupgrade 走同一握手路径但未单独 E2E；
+- CommandUDP 单包受服务端 UDP buffer 限制（本机 mihomo inbound >9.2KB 不回程），xudp 受 mux.cool 8192B 帧上限，超限在发送侧明确报错。
 
 ### 4.2 VLESS
 
@@ -196,7 +203,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 ### 4.4 Shadowsocks / SSR / Snell
 
-- SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）/ `shadow-tls` v3 可用；`restls`/`jls`、shadow-tls v1/v2 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
+- SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）/ `shadow-tls` v3 可用；`restls`/`jls`、shadow-tls v1/v2 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 支持 sing-box UOT v1/v2（经典 AEAD；SS2022+UOT 明确拒绝），真实 sing-box 服务端 E2E 通过（`scripts/run-ss-uot-selftest.sh`）。
 - SSR：见 2.1；auth_chain_a/b + fastauth 已接，B+fastauth 明确拒绝；UDP 没有原生 transport。
 - Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS v3 已接（需 skip-cert-verify）；Restls、UDP over ShadowTLS 未实现。
 
@@ -207,11 +214,11 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 - TUIC：SwiftQUIC 与 Network 两种栈；`quic-stack=network` 且 SNI≠server 拒绝；`udp-over-stream` v1/v2 已实现；UDP 可用。
 - ShadowQUIC：UDP 只有 stream 模式；DATAGRAM/udp-over-stream 不在范围；QUIC JLS 可用。
 - MASQUE：L4 仅 `h3-l4proxy`；L3 CONNECT-IP 支持 h3/h2；remote-dns/dns/ip-stack/cc 等未接。
-- TrustTunnel：H2/H3 + TCP/UDP 已接；H2 池化 + `_check` health-check 已接，H3 单连接多 stream；client-fingerprint/ECH 明确拒绝，H2 本地 CA 链已验、H3 受信证书 E2E 未做。
+- TrustTunnel：H2/H3 + TCP/UDP 已接；H2 池化 + `_check` health-check 已接，H3 单连接多 stream；client-fingerprint/ECH 明确拒绝。公网受信证书 E2E 已在 AWS 公网 endpoint（Let's Encrypt `test.663407.xyz`）完成：H2/H3 正向 CONNECT 204、错误 SNI 必须失败、`skip-cert-verify=true` 对照通过（`scripts/run-trusttunnel-h3-cert-selftest.sh`）。**H2 主机名校验是一个真 bug**：BoringSSL 的 `SSL_VERIFY_PEER` 只验链不验名，已在 `ne/Proxy/HTTP2/HTTP2TLS.mm` 补 `SSL_set1_host` / IP SAN。
 
 ### 4.6 HTTP / SOCKS5 / SSH / Gost
 
-- HTTP：只做 CONNECT；没有明文 HTTP 转发/自定义 headers。
+- HTTP：CONNECT + 自定义 `headers`（默认 Host/User-Agent/Proxy-Connection，可覆盖，Basic 认证；`http` 明文 / `https` TLS 到代理两种连接）。mihomo v1.19.34 的 HTTP 出站也只有 CONNECT（`adapter/outbound/http.go`），不存在把请求行改写成绝对 URI 的“明文转发”，本项目与其对齐。响应头之后目标端先发的字节用 `PrefixedProxyStream` 保留，不丢首包。
 - SOCKS5：TCP CONNECT + UDP ASSOCIATE；IPv4/域名/IPv6 目标。
 - SSH：TCP `direct-tcpip`；无 UDP。
 - GostRelay：无 TLS/mux/UDP。
@@ -254,12 +261,12 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 | 类型 | 原生 `udpTransport` | 说明 | 证据 |
 |---|---|---|---|
 | direct | `DirectUDPTransport` | 物理网卡直连 | `StreamProxyEngine.deliverUDP`、`LocalProxyServer.udpTransport` |
-| shadowsocks | ✅ | 经典 AEAD + 2022 AES 单 PSK；kcptun 不可用 | [ShadowsocksDialer.swift#L94](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L94) |
+| shadowsocks | ✅ | 经典 AEAD + 2022 AES 单 PSK；kcptun 不可用；`udp-over-tcp`（UOT v1/v2）可用（SS2022+UOT 拒绝） | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift)、[ShadowsocksUDPTransport.swift](../ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift) |
 | ssr | ❌ | 没有 UDP transport | — |
 | socks5 | ✅ | UDP ASSOCIATE；IPv4/域名/IPv6 | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift) |
 | http/https | ❌ | HTTP 代理无 UDP | — |
 | ssh | ❌ | `direct-tcpip` 仅 TCP | — |
-| vmess | ❌ | 即使 mihomo VMess 有 UDP，本项目未实现 | — |
+| vmess | ✅ 条件 | 默认 CommandUDP；`xudp: true` 走 mux.cool XUDP；h2/http/httpupgrade 未单独 E2E | [VMessUDPTransport.swift](../ne/Proxy/VMess/VMessUDPTransport.swift) |
 | vless | ✅ 条件 | 仅 `xudp: true` 且 `flow` 为空 | [VLESSDialer.swift#L226](../ne/Proxy/VLESS/VLESSDialer.swift#L226) |
 | trojan | ✅ | UDP associate；链式仅 tcp | [TrojanDialer.swift#L157](../ne/Proxy/Trojan/TrojanDialer.swift#L157) |
 | snell | ✅ v3+ | 每条 5-tuple 一条 TCP | [SnellDialer.swift#L1231](../ne/Proxy/Snell/SnellDialer.swift#L1231) |
@@ -269,7 +276,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 | shadowquic | ✅ 条件 | 仅 stream 模式，非 datagram | [ShadowQUICDialer.swift#L170](../ne/Proxy/ShadowQUIC/ShadowQUICDialer.swift#L170) |
 | mieru | ✅ | Mieru UDP transport | [MieruDialer.swift#L720](../ne/Proxy/Mieru/MieruDialer.swift#L720) |
 | anytls | ✅ | UOT；mihomo 服务端 8/16KB 上限 | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift) |
-| sudoku | ❌ | mihomo 有 UDP，本项目未实现 | — |
+| sudoku | ✅ | UoT（StartUoT 会话） | [SudokuUDP.swift](../ne/Proxy/Sudoku/SudokuUDP.swift) |
 | gost-relay | ❌ | mihomo 有 UDP，本项目未实现 | — |
 | masque | ✅ 条件 | `h3-l4proxy` + `udp:true` | [MASQUEDialer.swift#L140](../ne/Proxy/MASQUE/MASQUEDialer.swift#L140) |
 | trusttunnel | ✅ 条件 | `udp: true`；H2/H3 `_udp2` | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift) |
@@ -279,10 +286,15 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 - TUN：`StreamProxyEngine.deliverUDP` 按 5-tuple 找 `udpTransport`；没有就
   打日志丢弃（[StreamProxyEngine.swift#L645](../ne/Merged/Core/StreamProxyEngine.swift#L645)），
   不会退回 mihomo。
-- 本地代理 SOCKS5 UDP ASSOCIATE：只解析 **IPv4 ATYP=0x01**，没有域名/IPv6
-  解析（[LocalProxyServer.swift#L441](../ne/Merged/Net/LocalProxyServer.swift#L441)）；
-  出口仍可以是流式代理的 `udpTransport`（[#L512](../ne/Merged/Net/LocalProxyServer.swift#L512)）。
-  日志里写“DIRECT only”是历史文案，实际会按规则选出口；这一点建议后续修正日志。
+- 本地代理 SOCKS5 UDP ASSOCIATE：解析 ATYP 0x01/0x03/0x04（IPv4/域名/IPv6）；
+  域名在本地解析成 IP（注入的 DnsProxy 优先，失败回退 getaddrinfo，IPv4 优先 / IPv6 回退）；
+  回包 header 用**目标**地址族（不再用 client 源地址）；每个目标复用一条出口；
+  FRAG≠0、未知 ATYP、长度不足明确丢弃并记日志（[LocalProxyServer.swift](../ne/Merged/Net/LocalProxyServer.swift)）。
+  出口按规则选：DIRECT 走物理网卡（回环目标走 lo0），流式代理用协议自己的 `udpTransport`。
+  自检 `scripts/run-local-socks-udp-selftest.sh`（39 项，IPv4/域名/IPv6 × 32/1200/8192B + 非法报文）。
+- DIRECT 出口：未经过 fake-IP 的目标（IPv6、IPv4 字面量）本身就是真实地址，不再被误判
+  “缺真实 IP”丢弃；回环目标跳过物理网卡绑定（`DirectEgress.isLoopbackTarget`）。
+  `scripts/run-ipv6-direct-selftest.sh` 已修复并可作为该路径回归。
 
 ## 7. 测试环境与验收
 
@@ -291,10 +303,14 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 | 环境 | 地址/用途 | 备注 |
 |---|---|---|
 | 本机测试机 `10.0.0.2` | `docs/TEST-ENV.md` 的远端 Linux；mihomo、easytier-core、docker、python/socat | 公网出口 `199.21.175.97`，但**该地址不是入站监听**；测试入口用 `10.0.0.2`（WG）或内网地址 |
-| Ali VPS `101.132.140.150` | 官方 TrustTunnel endpoint v1.3.1-rc.1、`18444` TCP+UDP | 已实测 H2/TCP/UDP 公网 E2E；测试后清理进程 |
-| AWS VPS `54.172.152.193` | TCP/UDP echo `19001`（socat） | 作为官方 endpoint 的对端；测试后清理 |
+| Ali VPS `101.132.140.150` | `ssh -i ~/.ssh/ali_rsa root@101.132.140.150`；官方 TrustTunnel endpoint v1.3.1-rc.1 二进制、Caddy 的 Let's Encrypt 真证书 | 已实测 H2/TCP/UDP 公网 E2E；可用真证书起「受信证书」服务端；测试后清理进程 |
+| AWS VPS `54.172.152.193` | `ssh -i ~/.ssh/Free.pem admin@54.172.152.193`（sudo 免密）；TCP/UDP echo `19001`（socat） | 公网入站、干净 Debian 13，适合起一次性服务端；测试后清理 |
 | 本机 `Tools/` | XrayServer、RealityServer、SSRServer、Snell*、TUICUDPSelfTest、ShadowQUICServer、MASQUEServer、MASQUEH2Server、SOCKS5TestServer.py | 多数自检自带服务端 |
-| `build/servers/mihomo` | 本机 mihomo 二进制 | 仅测试用，不能链接进产物 |
+| `build/servers/mihomo` | 本机 mihomo 二进制（v1.19.34） | 仅测试用，不能链接进产物 |
+| `/tmp/sing-box` | 本地离线构建的 sing-box 1.14.4（`-tags with_quic,with_utls,...`） | 与 `build/servers/mihomo` 互补的服务端（gRPC/ws/QUIC/ShadowTLS 等）；不入库 |
+
+> 「没有服务端」不构成免验理由：需要公网入口或受信证书时按 `docs/CHECKLIST.md` §8 的
+> 真实 VPS 自建（Ali VPS / AWS VPS），规矩见 `docs/TEST-ENV.md`。
 
 ### 7.2 验收标准
 
@@ -312,7 +328,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 
 1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
 2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one/packet-up/stream-up 已在 `5bd9453`/`0bf5fd6` 完成；1MB 流控已稳定；xmux/自定义 headers 仍是缺口。
-3. **Shadowsocks 插件**：simple-obfs / v2ray-plugin 已在 `7400251` 完成，shadow-tls v3 已在 `7bc474b` 完成；剩余 restls/jls、shadow-tls v1/v2 与 `udp-over-tcp`。
+3. **Shadowsocks 插件 / UDP**：simple-obfs / v2ray-plugin / shadow-tls v3 已完成；`udp-over-tcp`（UOT v1/v2）本轮完成；剩余 restls/jls、shadow-tls v1/v2。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
 5. **Trojan 的 ShadowTLS/Restls/JLS + client-fingerprint**：
    REALITY raw tcp 已在 `377b49a` 完成；剩余 TLS 修饰器。
@@ -320,7 +336,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 7. **AnyTLS ShadowTLS/Restls/JLS**：UDP 已在 `a4938d3` 完成；剩余 TLS 修饰器。
 8. **Snell ShadowTLS/Restls 与剩余 obfs**：Snell 节点常用 obfs/ShadowTLS。
 9. **TUIC `udp-over-stream` / `quic-stack=network`**：`udp-over-stream` v1/v2 已在 `777b3c0` 完成；Network 栈 SNI≠server 仍拒绝。
-10. **TrustTunnel ECH / client-fingerprint**：H3 与 pool/health-check 已接；剩余 TLS 指纹能力。
+10. **TrustTunnel ECH / client-fingerprint**：H2/H3 + pool/health-check + 公网受信证书 E2E（含 H2 主机名校验修复）已完成；剩余 TLS 指纹能力。
 
 > 次优先：MASQUE `remote-dns-resolve`/`dns`/`ip-stack`、通用 `smux`/`singmux`、
 > `dialer-proxy`、`rematch`、`mkcp`/`mekya`、`tlsmirror`。
@@ -331,7 +347,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 |---|---|---|
 | **A. Transport 变体** | `ne/Proxy/Core/TransportLayer.swift`、`WebSocket.swift`、`GRPCTransport.swift`，XHTTP stream-one；VMess h2/http/httpupgrade、VLESS h2/httpupgrade 已完成 | XHTTP packet-up/stream-up、xmux 单独实现 |
 | **B. TLS 修饰器** | `ne/Proxy/Core/ProxyTransport.swift` + 新增 ShadowTLS/Restls/JLS/ECH/TLSMirror 实现；各协议只接配置 | 这些是跨协议的 TLS 层能力，集中一个 owner，避免重复实现 |
-| **C. UDP 补齐** | SOCKS5（已完成）、AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
+| **C. UDP 补齐** | SOCKS5（已完成）、AnyTLS/Sudoku/GostRelay 的 UDP；SS/TUIC 的 UDP-over-TCP/Stream（SS UOT、Sudoku UoT 已完成，GostRelay UDP 未做）；各自协议文件 + 测试 | 按协议文件拆分，共享 `DialerRegistry` 由 lead 统一改 |
 | **D. TrustTunnel H3** | `ne/Proxy/TrustTunnel/`、HTTP3 复用、TrustTunnel 文档 | 已完成：H2/H3 TCP/UDP + 官方 endpoint 公网 E2E |
 | **E. 链式/通用 mux** | `ne/Proxy/Core/Dialer.swift`、新 mux 实现；`dialer-proxy`/`smux` | 会碰注册表，必须单独 owner，lead 最后合 |
 
