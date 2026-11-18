@@ -1045,8 +1045,15 @@ final class MergedProvider: NEPacketTunnelProvider {
         nonisolated(unsafe) let provider = self
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { path in
+            // 只把**物理接口**算进路径 key。NWPathMonitor 也会看到本 NE
+            // 自己创建的 utun；把 utun 算进去会让路径在“网络设置已下发”
+            // 后立刻变化，触发 refreshExcludesForPath -> reapplySettings
+            // -> 路径再变的自激循环，表现为 WG 反复“断线”、请求变慢。
+            let physical = path.availableInterfaces.filter {
+                $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular
+            }.map(\.name).sorted()
             let key = path.status == .satisfied
-                ? "up:" + path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+                ? "up:" + physical.joined(separator: ",")
                 : "down"
             guard key != provider.lastPathKey else { return }
             let first = provider.lastPathKey.isEmpty

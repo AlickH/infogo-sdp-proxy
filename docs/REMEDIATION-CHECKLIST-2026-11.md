@@ -2153,3 +2153,36 @@ dnsFallbackPhysical = false
 - 日志：`无可用加密上游，回落物理 DNS（域名 ...）`
 
 已编译，安装后验证。
+
+---
+
+## 57. 路径监视自激循环修复（2026-11-18）
+
+现象：走代理的链接卡数秒/失败，WireGuard 看起来反复断线。
+
+根因：`NWPathMonitor` 的 key 把 **本 NE 自己创建的 utun** 也算进了
+`availableInterfaces`。每次 `setTunnelNetworkSettings` 改变接口集合都会
+触发 path update → `refreshExcludesForPath` → `reapplySettings` → 接口再次
+变化，形成自激循环。日志表现是同一秒内大量：
+
+```text
+[merged] 网络路径变化，重新解析外联排除
+```
+
+修复：路径 key 只统计物理接口：
+
+```swift
+path.availableInterfaces.filter {
+    $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular
+}
+```
+
+安装后验证：
+
+```text
+启动阶段有 12 次路径变化，之后不再重复
+HTTP 11096 -> 200 time=0.47s
+HTTPS -> 200
+DNS -> 198.18.3.8
+WireGuard 握手持续有效，无反复重建
+```
