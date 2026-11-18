@@ -122,7 +122,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `network: grpc` | gRPC；`grpc-opts.serviceName/user-agent/ping` | **部分** | [GRPCTransport.swift](../ne/Proxy/Core/GRPCTransport.swift#L561)：只接 service；user-agent/ping/max streams 未实现 |
 | `network: h2` | HTTP/2 transport；`h2-opts.path/host` | **部分** | `TransportLayer` 有 h2 分支；Trojan / VMess / VLESS 均接受 h2；VLESS 的 REALITY+h2 已接但未单独 E2E |
 | `network: httpupgrade` | V2Ray HTTPUpgrade | **部分** | VMess/VLESS 已原生；其他协议未接 |
-| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | stream-one / packet-up / stream-up（TLS；REALITY 仅 stream-one）；1MB 流控 flaky、自定义 headers/xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
+| `network: xhttp` | Xray XHTTP（含 `xhttp-opts` 众多参数） | **部分** | stream-one / packet-up / stream-up（TLS；REALITY 仅 stream-one）；1MB 流控已稳定；自定义 headers/xmux 未实现；[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift) |
 | `network: quic` | Trojan over QUIC | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L46) 走 `QUICTransportCore`；不是通用 h3 |
 | `network: mkcp` / `mekya` | mKCP / Mekya | ❌ | 无实现 |
 | `reality-opts` | REALITY TLS 外层 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)、`RealityTLS.mm`）；VMess/Trojan/AnyTLS 等忽略 |
@@ -204,10 +204,10 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 - Hysteria v1：udp/wechat/wechat-video、ports/hop；faketcp 明确报错；UDP 可用。
 - Hysteria2：salamander/gecko、ports/hop；realm 未实现；UDP 可用。
-- TUIC：SwiftQUIC 与 Network 两种栈；`quic-stack=network` 且 SNI≠server 拒绝；UDP-over-stream 未实现；UDP 可用。
+- TUIC：SwiftQUIC 与 Network 两种栈；`quic-stack=network` 且 SNI≠server 拒绝；`udp-over-stream` v1/v2 已实现；UDP 可用。
 - ShadowQUIC：UDP 只有 stream 模式；DATAGRAM/udp-over-stream 不在范围；QUIC JLS 可用。
 - MASQUE：L4 仅 `h3-l4proxy`；L3 CONNECT-IP 支持 h3/h2；remote-dns/dns/ip-stack/cc 等未接。
-- TrustTunnel：H2/H3 + TCP/UDP 已接；pool/health-check/ECH/fingerprint 未接。
+- TrustTunnel：H2/H3 + TCP/UDP 已接；H2 池化 + `_check` health-check 已接，H3 单连接多 stream；client-fingerprint/ECH 明确拒绝，H2 本地 CA 链已验、H3 受信证书 E2E 未做。
 
 ### 4.6 HTTP / SOCKS5 / SSH / Gost
 
@@ -311,7 +311,7 @@ adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本
 ## 8. 优先级：Top 10 缺口（按一般用户常见度）
 
 1. ~~VMess HTTPUpgrade / early data / h2~~：已在 `720470f` 完成。
-2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one/packet-up/stream-up 已在 `5bd9453`/`0bf5fd6` 完成；1MB 流控 flaky、xmux/自定义 headers 仍是缺口。
+2. **VLESS XHTTP**：h2/HTTPUpgrade 已在 `4a01bea` 完成，XHTTP stream-one/packet-up/stream-up 已在 `5bd9453`/`0bf5fd6` 完成；1MB 流控已稳定；xmux/自定义 headers 仍是缺口。
 3. **Shadowsocks 插件**：simple-obfs / v2ray-plugin 已在 `7400251` 完成，shadow-tls v3 已在 `7bc474b` 完成；剩余 restls/jls、shadow-tls v1/v2 与 `udp-over-tcp`。
 4. ~~SOCKS5 UDP ASSOCIATE~~：已在 `361c03c` 完成。
 5. **Trojan 的 ShadowTLS/Restls/JLS + client-fingerprint**：
