@@ -10,10 +10,6 @@ struct SettingsPane: View {
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
-    @State private var dnsText = MergedTunnel.shared.dnsUpstreams.joined(separator: ",")
-    @State private var dnsDeadline = String(MergedTunnel.shared.dnsDeadline)
-    @State private var dnsCooldown = String(MergedTunnel.shared.dnsCooldown)
-    @State private var dnsFallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
 
     var body: some View {
         Form {
@@ -45,20 +41,30 @@ struct SettingsPane: View {
             }
 
             Section {
-                TextField("DNS 上游（逗号分隔，可填 tls://1.1.1.1）", text: $dnsText)
-                    .onSubmit { applyDNS() }
-                HStack {
-                    TextField("查询 deadline（秒）", text: $dnsDeadline)
-                    TextField("上游冷却（秒）", text: $dnsCooldown)
+                Button {
+                    nav.push(.dns)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "network")
+                            .frame(width: 20)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("DNS")
+                            Text(dnsSummary)
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
                 }
-                Toggle("加密上游全部失败时回落物理 DNS", isOn: $dnsFallbackPhysical)
-                Button("应用 DNS 设置") { applyDNS() }
+                .buttonStyle(.plain)
             } header: {
                 Text("DNS")
             } footer: {
-                Text("留空使用引擎/系统默认。支持 IP、tls://、https://、quic://；多个用逗号分隔，改后重连隧道生效。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("自定义上游、加密 DNS、查询超时与回落策略。")
             }
 
             Section {
@@ -114,6 +120,11 @@ struct SettingsPane: View {
         .onReceive(tour.$showProfileList) { want in
             if want { nav.push(.list) }
         }
+    }
+
+    private var dnsSummary: String {
+        let list = MergedTunnel.shared.dnsUpstreams
+        return list.isEmpty ? "使用引擎/系统默认" : list.joined(separator: " · ")
     }
 
     // MARK: - GeoIP 数据库
@@ -180,14 +191,117 @@ struct SettingsPane: View {
         store.entries.first { $0.id == store.activeID }?.name ?? "默认配置"
     }
 
-    private func applyDNS() {
-        let list = dnsText.split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+}
+
+
+/// DNS 二级设置页。
+///
+/// 上游服务器一行一个：直接编辑列表，避免把多个地址挤在一个
+/// 逗号分隔的 TextField 里；超时/冷却也用独立的 LabeledContent。
+struct DnsSettingsPage: View {
+    @ObservedObject var nav: Navigation
+    @State private var servers: [String] = MergedTunnel.shared.dnsUpstreams
+    @State private var deadline = String(MergedTunnel.shared.dnsDeadline)
+    @State private var cooldown = String(MergedTunnel.shared.dnsCooldown)
+    @State private var fallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
+    @State private var newServer = ""
+    @FocusState private var newServerFocused: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                if servers.isEmpty {
+                    Text("未配置自定义 DNS，使用引擎/系统默认。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(servers.indices, id: \.self) { i in
+                    HStack(spacing: 8) {
+                        TextField("IP、tls://、https:// 或 quic://", text: Binding(
+                            get: { i < servers.count ? servers[i] : "" },
+                            set: { if i < servers.count { servers[i] = $0 } }))
+                        Button {
+                            if i < servers.count { servers.remove(at: i) }
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("增加服务器…", text: $newServer)
+                        .focused($newServerFocused)
+                        .onSubmit { addServer() }
+                    Button("增加") { addServer() }
+                        .disabled(newServer.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            } header: {
+                Text("DNS 服务器")
+            } footer: {
+                Text("一行一个。留空使用引擎/系统默认。支持 IP、tls://（DoT）、https://（DoH）、quic://（DoQ）。修改后需要重新连接隧道生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                LabeledContent("查询 deadline") {
+                    HStack(spacing: 6) {
+                        TextField("2.0", text: $deadline)
+                            .frame(width: 70)
+                            .multilineTextAlignment(.trailing)
+                        Text("秒").foregroundStyle(.secondary)
+                    }
+                }
+                LabeledContent("上游冷却") {
+                    HStack(spacing: 6) {
+                        TextField("30", text: $cooldown)
+                            .frame(width: 70)
+                            .multilineTextAlignment(.trailing)
+                        Text("秒").foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("超时与冷却")
+            }
+
+            Section {
+                Toggle("加密上游全部失败时回落物理 DNS", isOn: $fallbackPhysical)
+            } header: {
+                Text("回落")
+            } footer: {
+                Text("默认关闭。开启后只有所有加密上游都不可用时才使用系统/物理 DNS。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Button("应用 DNS 设置") { apply() }
+                    .disabled(servers.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty })
+            }
+        }
+        .formStyle(.grouped)
+        .navigationTitle("DNS")
+        .onAppear {
+            if servers.isEmpty { servers = [] }
+        }
+    }
+
+    private func addServer() {
+        let v = newServer.trimmingCharacters(in: .whitespaces)
+        guard !v.isEmpty else { return }
+        servers.append(v)
+        newServer = ""
+        newServerFocused = true
+    }
+
+    private func apply() {
+        let list = servers.map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         MergedTunnel.shared.setDNSUpstreams(list)
-        let deadline = Double(dnsDeadline) ?? 2
-        let cooldown = Double(dnsCooldown) ?? 30
-        MergedTunnel.shared.setDNSTiming(deadline: deadline, cooldown: cooldown)
-        MergedTunnel.shared.setDNSFallbackPhysical(dnsFallbackPhysical)
+        MergedTunnel.shared.setDNSTiming(deadline: Double(deadline) ?? 2,
+                                         cooldown: Double(cooldown) ?? 30)
+        MergedTunnel.shared.setDNSFallbackPhysical(fallbackPhysical)
     }
 }

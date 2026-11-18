@@ -158,6 +158,8 @@ struct MainWindowView: View {
                     ProfileListView(model: model, nav: nav)
                 case .editor(let id):
                     ProfileEditorPage(entryID: id, model: model)
+                case .dns:
+                    DnsSettingsPage(nav: nav)
                 }
             }
             .toolbarTitleDisplayMode(.inlineLarge)

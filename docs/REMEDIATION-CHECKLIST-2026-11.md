@@ -2339,3 +2339,17 @@ TUN 路径明显是瓶颈。`PacketDispatcher.writeToFlow` 原来每个包调用
 `flow.writePackets`；改为按 64 包或 2ms 一批写回，减少系统调用和回压。
 
 已编译，安装后验证 TUN 路径吞吐。
+
+---
+
+## 64. DNS 二级设置页（2026-11-18）
+
+设置 → DNS 现在是独立二级页面：
+
+- 上游服务器一行一个，可增删
+- 不再挤在逗号分隔的单行输入框
+- deadline / 上游冷却独立 LabeledContent
+- 回落物理 DNS 开关
+- 应用 DNS 设置
+
+路由：ProfileRoute.dns，导航标题「DNS」。
