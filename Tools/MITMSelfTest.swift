@@ -35,6 +35,8 @@ struct MITMSelfTest {
         testHTTPRules()
         print("== 事务与抓包过滤 ==")
         testTransactionsAndFilter()
+        print("== 抓包会话与 HAR ==")
+        testCaptureSession()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -383,6 +385,129 @@ struct MITMSelfTest {
         check("通配符过滤命中",
               byPattern.matchesURL("https://x.example.com/api/v1"))
         check("通配符过滤不命中", !byPattern.matchesURL("https://x.example.com/index"))
+    }
+
+    /// 可推进的测试时钟。不能直接捕获可变 var：CameraRecorder 的 clock 是
+    /// @Sendable 闭包，Swift 6 会拒绝捕获可变局部变量。
+    final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = Date()
+        var value: Date { lock.lock(); defer { lock.unlock() }; return now }
+        func advance(_ seconds: TimeInterval) {
+            lock.lock(); now = now.addingTimeInterval(seconds); lock.unlock()
+        }
+    }
+
+    // MARK: - 抓包会话与 HAR
+
+    private static func testCaptureSession() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-capture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let clock = TestClock()
+        let recorder = CaptureRecorder(root: root,
+                                       filter: CaptureFilter(),
+                                       clock: { clock.value })
+        do {
+            let meta = try recorder.start(limits: CaptureLimits(seconds: 60, requests: 2, bytes: 0))
+            check("会话创建", meta.requestCount == 0 && meta.endedAt == nil)
+            check("会话目录存在",
+                  FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent(meta.name).path))
+        } catch {
+            check("会话创建", false, "\(error)")
+            return
+        }
+        let name = recorder.current?.name ?? ""
+        let dir = root.appendingPathComponent(name)
+
+        // 一条正常事务
+        var transaction = HTTPTransaction(id: UUID(), connectionID: UUID(),
+                                          streamID: nil, sequence: 0,
+                                          request: makeRequest(host: "api.example.com",
+                                                               path: "/v1?x=1"),
+                                          response: .init(status: 200, contentType: "application/json",
+                                                          declaredLength: 9, isChunked: false),
+                                          startedAt: clock.value)
+        transaction.endedAt = clock.value.addingTimeInterval(0.05)
+        transaction.firstByteAt = clock.value.addingTimeInterval(0.01)
+        transaction.bytesUp = 100
+        transaction.bytesDown = 200
+        transaction.rule = "DOMAIN-SUFFIX,example.com,PROXY"
+        transaction.policy = "PROXY"
+
+        let first = recorder.append(transaction)
+        check("首条写入", first == .recorded, "\(first)")
+
+        // 被过滤的（Apple 域名）
+        var apple = transaction
+        apple.request = makeRequest(host: "gsp.apple.com")
+        let appleOutcome = recorder.append(apple)
+        check("过滤不落盘", appleOutcome == .filtered)
+        check("过滤计数", recorder.current?.filteredCount == 1,
+              "\(String(describing: recorder.current?.filteredCount))")
+
+        // 第二条达到请求数上限 → 会话结束
+        var second = transaction
+        second.request = makeRequest(host: "api.example.com", path: "/v1/second")
+        let secondOutcome = recorder.append(second)
+        check("达到请求数上限后结束",
+              secondOutcome == .ended(.requestLimit), "\(secondOutcome)")
+        check("结束后没有进行中的会话", recorder.current == nil)
+
+        // meta.json 落盘且记录了结束原因
+        let metaURL = dir.appendingPathComponent("meta.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            check("meta 落盘", json["endReason"] as? String == "request-count-limit",
+                  "\(String(describing: json["endReason"]))")
+            check("meta 请求数", json["requestCount"] as? Int == 2,
+                  "\(String(describing: json["requestCount"]))")
+        } else {
+            check("meta 落盘", false)
+        }
+
+        // 记录文件数量 = 写入的 2 条（被过滤的不算）
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let records = files.filter { $0.hasSuffix(".json") && $0 != "meta.json" }
+        check("落盘记录数", records.count == 2, "\(records)")
+
+        // 时间限额：注入时钟
+        let timedClock = TestClock()
+        let timed = CaptureRecorder(root: root, clock: { timedClock.value })
+        _ = try? timed.start(limits: CaptureLimits(seconds: 5, requests: 0, bytes: 0))
+        timedClock.advance(10)
+        timed.checkTimeLimit()
+        check("时间限额结束会话", timed.current == nil)
+
+        // HAR：结构合法、字段齐全
+        let har = HARExport.export([transaction])
+        guard let root = try? JSONSerialization.jsonObject(with: har) as? [String: Any],
+              let log = root["log"] as? [String: Any],
+              let entries = log["entries"] as? [[String: Any]] else {
+            check("HAR 可解析", false)
+            return
+        }
+        check("HAR 版本", log["version"] as? String == "1.2")
+        check("HAR 条目数", entries.count == 1)
+        if let entry = entries.first {
+            let entryTime = entry["time"] as? Int
+            check("HAR 耗时", entryTime == 50, "\(String(describing: entryTime))")
+            let request = entry["request"] as? [String: Any]
+            check("HAR URL",
+                  request?["url"] as? String == "https://api.example.com/v1?x=1",
+                  "\(String(describing: request?["url"]))")
+            let query = request?["queryString"] as? [[String: String]]
+            check("HAR query", query?.first?["name"] == "x" && query?.first?["value"] == "1",
+                  "\(String(describing: query))")
+            let response = entry["response"] as? [String: Any]
+            check("HAR 状态码", response?["status"] as? Int == 200)
+            check("HAR 自定义规则字段", entry["_rule"] as? String != nil)
+            let timings = entry["timings"] as? [String: Any]
+            check("HAR timings wait=TTFB",
+                  timings?["wait"] as? Int == 10, "\(String(describing: timings))")
+        }
     }
 
     // MARK: - 构造 ClientHello

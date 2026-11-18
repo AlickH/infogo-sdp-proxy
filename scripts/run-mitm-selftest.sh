@@ -21,6 +21,8 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings \
     ne/HTTP/HTTPTransaction.swift \
     ne/Capture/TransactionStore.swift \
     ne/Capture/CaptureFilter.swift \
+    ne/Capture/CaptureSession.swift \
+    ne/Capture/HARExport.swift \
     Tools/MITMSelfTest.swift \
     -o "$BIN"
 

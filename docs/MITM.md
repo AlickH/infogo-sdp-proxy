@@ -357,11 +357,13 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/HTTP/HTTPTransaction.swift` | 事务模型：请求/响应快照、TTFB、耗时、字节、规则与备注 | 同上 |
 | `ne/Capture/TransactionStore.swift` | 最近事务环形缓冲（O(1) 淘汰）、id 更新、快照转 state.json | 同上 |
 | `ne/Capture/CaptureFilter.swift` | 记录范围：关键词/通配符/方法/状态、Apple 与崩溃上报噪声过滤 | 同上 |
+| `ne/Capture/CaptureSession.swift` | 磁盘抓包会话：目录布局、meta.json、时间/条数/大小限额、过滤计数 | 同上（含注入时钟的时间限额） |
+| `ne/Capture/HARExport.swift` | HAR 1.2 导出：URL/状态/耗时/TTFB/自定义 `_rule` `_policy` 字段 | 同上（导出后重新解析校验） |
 
 跑法：
 
 ```bash
-./scripts/run-mitm-selftest.sh         # 76 项纯逻辑断言
+./scripts/run-mitm-selftest.sh         # 95 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
 ./scripts/run-mitm-proxy-selftest.sh   # 12 项，HTTPS→MITM→源站 端到端 + 规则拒绝 + 事务记录
 ```
@@ -861,7 +863,10 @@ UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是�
 | **P0 基础设施** | `IngressStream`、ClientHello 解析 ✅、host list ✅、h1 头解析 ✅、HTTP 规则 ✅、TLS 连接/会话拆分、连接/事务双模型、配置骨架 | 非 MITM 透传字节不变；两个入口不回归；纯逻辑部分由 `run-mitm-selftest.sh` 覆盖 |
 | **P1 h1 MITM** | CA/leaf、TLS 服务端/客户端、h1 codec、host list、ALPN h1.1、命中 host 的 QUIC 阻断、上游 h1.1、请求级最近列表（头/状态/耗时）、UA/URL-REGEX | curl/Safari HTTPS 能看到 URL/状态；URL 阻断生效；pinning host bypass 正常 |
 | **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
-| **P3 抓包** | 会话、过滤器、body、HAR、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
+| **P3 抓包** | 会话 ✅、过滤器 ✅、HAR ✅、body、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
+
+P3 的「会话 / 过滤 / HAR」已作为纯逻辑模块完成（自检覆盖限额与落盘）；剩下
+body 存储、请求详情 UI 与 pcap。
 | **P4 重写/过滤** | URL/header 重写、Map Local、过滤列表、per-site 开关 | 改写测试集通过；CSP/SRI 站点可 bypass |
 | **P5 进阶** | body 重写、脚本、h3/QUIC MITM、per-app 归因 | 按需求单独立项 |
 

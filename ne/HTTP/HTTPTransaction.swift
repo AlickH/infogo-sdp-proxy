@@ -83,12 +83,14 @@ struct HTTPTransaction {
     /// 总耗时（毫秒）。未结束时返回 nil。
     var durationMs: Int? {
         guard let endedAt else { return nil }
-        return Int(endedAt.timeIntervalSince(startedAt) * 1000)
+        // 四舍五入而不是截断：0.05s 用 Double 表示会差一个 ULP，截断后变成
+        // 49ms，界面和 HAR 里会系统性地少报 1ms。
+        return Int((endedAt.timeIntervalSince(startedAt) * 1000).rounded())
     }
 
     /// TTFB（毫秒）。响应头首字节到达的时间。
     var ttfbMs: Int? {
         guard let firstByteAt else { return nil }
-        return Int(firstByteAt.timeIntervalSince(startedAt) * 1000)
+        return Int((firstByteAt.timeIntervalSince(startedAt) * 1000).rounded())
     }
 }
