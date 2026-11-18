@@ -44,6 +44,10 @@ final class NativeRelay: @unchecked Sendable {
     private(set) var bytesDown: UInt64 = 0
     private(set) var bytesUp: UInt64 = 0
 
+    /// 第一个下行字节到达时回调一次，用于记录首字节耗时。
+    var onFirstByte: (() -> Void)?
+    private var firstByteReported = false
+
     /// 连接结束（无论正常关闭还是失败）时回调一次。
     /// 调用方据此把「进行中」改成「已结束」并补上流量。
     var onFinish: ((_ down: UInt64, _ up: UInt64) -> Void)?
@@ -169,6 +173,10 @@ final class NativeRelay: @unchecked Sendable {
                 if let data, !data.isEmpty {
                     self.toFD.append(data)
                     self.bytesDown &+= UInt64(data.count)
+                    if !self.firstByteReported {
+                        self.firstByteReported = true
+                        self.onFirstByte?()
+                    }
                     self.reportTraffic()
                 }
                 if isDone { self.connEOF = true }

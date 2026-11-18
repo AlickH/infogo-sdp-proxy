@@ -820,6 +820,7 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     private func handleSocks(_ client: Int32) {
+        let requestStart = Date()
         lock.lock(); activeConnections += 1; lock.unlock()
         defer {
             close(client)
@@ -999,11 +1000,19 @@ final class StreamProxyEngine: TunnelEngine {
             native.connect(host: dialHost, port: port, queue: connQueue) { result in
                 switch result {
                 case .success(let stream):
+                    let connectMs = Int(Date().timeIntervalSince(requestStart) * 1000)
+                    RequestLog.shared.markConnected(reqID, milliseconds: connectMs)
+                    Diag.log("timing", "\(target):\(port) 节点=\(h?.policy ?? "?") connect=\(connectMs)ms")
                     if !alreadyReplied {
                         _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
                     }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: connQueue)
+                    relay.onFirstByte = {
+                        let ms = Int(Date().timeIntervalSince(requestStart) * 1000)
+                        RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
+                        Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+                    }
                     // 连接结束时补流量并标记完成；存活期间周期性上报进度，
                     // 长连接（IMAP / WebSocket）也能实时看到占用。
                     relay.onFinish = { down, up in

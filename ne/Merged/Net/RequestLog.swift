@@ -44,6 +44,10 @@ final class RequestLog: @unchecked Sendable {
         /// 出站类型：stream / direct / reject / tunnel
         let kind: String
         let startedAt: Date
+        /// 代理拨号完成耗时（毫秒，从连接建立开始算）。
+        var connectMs: Int?
+        /// 首字节到达耗时（毫秒，从连接建立开始算）。
+        var firstByteMs: Int?
         var bytes: (in: UInt64, out: UInt64)
         /// nil 表示仍在进行
         var endedAt: Date?
@@ -69,6 +73,7 @@ final class RequestLog: @unchecked Sendable {
                              remoteAddress: remoteAddress, country: country,
                              rule: rule, group: group,
                              policy: policy, kind: kind, startedAt: Date(),
+                             connectMs: nil, firstByteMs: nil,
                              bytes: (0, 0), endedAt: nil, error: nil))
         if entries.count > Self.capacity { entries.removeFirst(entries.count - Self.capacity) }
         return id
@@ -82,6 +87,20 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[i].bytes = (bytesIn, bytesOut)
+    }
+
+    /// 代理/直连拨号完成。
+    func markConnected(_ id: UUID, milliseconds: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].connectMs = milliseconds
+    }
+
+    /// 首字节到达。
+    func markFirstByte(_ id: UUID, milliseconds: Int) {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[i].firstByteMs = milliseconds
     }
 
     /// 更新流量与结束状态。
@@ -116,6 +135,8 @@ final class RequestLog: @unchecked Sendable {
             if let group = e.group { d["group"] = group }
             if let policy = e.policy { d["policy"] = policy }
             if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
+            if let v = e.connectMs { d["connectMs"] = v }
+            if let v = e.firstByteMs { d["firstByteMs"] = v }
             if let error = e.error { d["error"] = error }
             return d
         }

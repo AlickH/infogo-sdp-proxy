@@ -2302,3 +2302,24 @@ SDP YouTube:     6.8-8.3s
 ```
 
 这次网络窗口内 SDP 仍明显慢；该改动是必要的流水线修复，但还不能解释全部差距。
+
+---
+
+## 62. 连接级耗时记录（2026-11-18）
+
+RequestLog 新增：
+
+- `connectMs`：从连接建立到代理/直连拨号完成
+- `firstByteMs`：从连接建立到首字节下行
+
+日志新增：
+
+```text
+[timing] target:port 节点=... connect=...ms
+[timing] target:port 首字节=...ms
+```
+
+请求页悬浮提示显示「拨号：xxms / 首字节：xxms」。
+
+当前还不能像 Surge 一样拆出 TCP connect、TLS handshake、代理握手三段；
+需要把 timing 继续下传到 ProxyTransport/Trojan。已编译，安装后可见。

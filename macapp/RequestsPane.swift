@@ -164,7 +164,7 @@ struct RequestsPane: View {
         }
         // 规则原文放在悬浮提示里：它是排查时最想看的细节，但直接铺在
         // 每行上会把列表拉高一倍，扫视时反而慢。
-        .help(helpText(rule: rule, local: local))
+        .help(helpText(r: r, rule: rule, local: local))
     }
 
     /// 一个指标格：图标 + 文字，等宽均分。
@@ -337,8 +337,14 @@ struct RequestsPane: View {
         }
     }
 
-    private func helpText(rule: String?, local: String?) -> String {
+    private func helpText(r: [String: Any], rule: String?, local: String?) -> String {
         var parts: [String] = []
+        if let connect = r["connectMs"] as? Int {
+            parts.append("拨号：\(connect)ms")
+        }
+        if let first = r["firstByteMs"] as? Int {
+            parts.append("首字节：\(first)ms")
+        }
         if let rule { parts.append("规则：\(rule)") }
         if let local { parts.append("本地：\(local)") }
         return parts.isEmpty ? "" : parts.joined(separator: "\n")
