@@ -231,10 +231,10 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 
 | 位置 | 源码能确认什么 | 验收方法 |
 |---|---|---|
-| 出站：包 → hev → SOCKS | 分流时能区分客户端连接，但[提示表](../ne/Merged/Core/StreamProxyEngine.swift#L92)按目的 `host:port` 合并域名、策略和规则。SOCKS 端用它[决定实际拨号目标和直连分支](../ne/Merged/Core/StreamProxyEngine.swift#L885)。同一引擎内并发连接同一 CDN `IP:443` 时，提示可能串用。 | 让两个域名共享一个真实 IP，指定不同策略，并发建立 TCP 连接；从两个受控出口核实各自收到的目标域名和连接。不要仅检查请求日志。交接双方必须能识别同一条原始流，只改字典键不够。 |
-| 回程：真实 IP → 客户端假 IP | 去程在地址改写后仍[用原包登记五元组](../ne/Merged/Core/PacketDispatcher.swift#L1327)，键含假 IP；回程[用真实源 IP 查流](../ne/Merged/Core/PacketDispatcher.swift#L664)，未命中便按真实 IP 查，而该表[保留首次映射](../ne/Merged/Core/PacketDispatcher.swift#L1473)。 | 两个假 IP 指向同一真实 IP，以不同源端口并发收发；逐流校验回包源地址是客户端当初连接的假 IP。另测地址转换后五元组完全相同的情形，此时仅统一键格式不足以区分流。 |
+| 出站：包 → hev → SOCKS | 分流时能区分客户端连接，但[提示表](../ne/Merged/Core/StreamProxyEngine.swift#L83)按目的 `host:port` 合并域名、策略和规则。SOCKS 端用它[决定实际拨号目标和直连分支](../ne/Merged/Core/StreamProxyEngine.swift#L887)。同一引擎内并发连接同一 CDN `IP:443` 时，提示可能串用。 | 让两个域名共享一个真实 IP，指定不同策略，并发建立 TCP 连接；从两个受控出口核实各自收到的目标域名和连接。不要仅检查请求日志。交接双方必须能识别同一条原始流，只改字典键不够。 |
+| 回程：真实 IP → 客户端假 IP | 去程现在用[还原后的包登记五元组](../ne/Merged/Core/PacketDispatcher.swift#L1334)（键含真实 IP），回程[用真实源 IP 查流](../ne/Merged/Core/PacketDispatcher.swift#L664)可以命中；只有没有流键时才回落到 realIP→fakeIP 的首映射，该表仍[保留首次映射](../ne/Merged/Core/PacketDispatcher.swift#L1479)。 | 两个假 IP 指向同一真实 IP，以不同源端口并发收发；逐流校验回包源地址是客户端当初连接的假 IP。另测地址转换后五元组完全相同的情形：两条流的流键相同，仍不足以区分。 |
 
-以上是静态确认的键和调用路径；并发错拨或回包错配尚未做端到端复现。mihomo 可借鉴的是 `tunnel/tunnel.go:289` 的 `preHandleMetadata`：反查命中后将域名放进当前连接的 `Metadata`，确认为假地址时清掉 `DstIP`，缺少映射则显式报错。Anywhere 可借鉴的是直接交付流对象，使裁决能随连接传递。这两种做法都不要求三层隧道也改成流式接口。
+出站提示表的并发串用尚未做端到端复现；回程流键已与还原后的包对齐，但 L3 引擎的回包源 IP 若不是 `firstReal`，仍会落到首映射，需要按上面的方法验收。mihomo 可借鉴的是 `tunnel/tunnel.go:289` 的 `preHandleMetadata`：反查命中后将域名放进当前连接的 `Metadata`，确认为假地址时清掉 `DstIP`，缺少映射则显式报错。Anywhere 可借鉴的是直接交付流对象，使裁决能随连接传递。这两种做法都不要求三层隧道也改成流式接口。
 
 ### 再验拒绝响应和 DNS 报文边界
 
