@@ -483,6 +483,16 @@ final class HTTP2Client: @unchecked Sendable {
     }
     private var pendingOpens: [PendingOpen] = []
 
+    /// 普通 HTTP/2 CONNECT（RFC 9113 8.5），供 TrustTunnel 这类
+    /// “CONNECT + 双向 body 就是字节流”的协议使用。MASQUE 的扩展
+    /// CONNECT 仍走 `open(kind:)`。
+    private struct PendingConnect {
+        let authority: String
+        let extraHeaders: [(String, String)]
+        let completion: (Result<HTTP2Request, Error>) -> Void
+    }
+    private var pendingConnects: [PendingConnect] = []
+
     /// 连接级失败（握手、GOAWAY、TLS 关闭）。只回调一次。
     var onFailure: ((Error) -> Void)?
 
@@ -525,6 +535,7 @@ final class HTTP2Client: @unchecked Sendable {
                 }
                 // CONNECT-IP 不依赖服务端 SETTINGS，可以先提交。
                 self.processPendingOpens()
+                self.processPendingConnects()
             }
             self.bridge.dataHandler = { [weak self] data in
                 guard let self else { return }
@@ -535,6 +546,45 @@ final class HTTP2Client: @unchecked Sendable {
                 self.fail(error)
             }
             self.bridge.start()
+        }
+    }
+
+    /// 普通 CONNECT：`:method=CONNECT` + `:authority`，不带 `:scheme`/`:path`。
+    /// `extraHeaders` 用于 `proxy-authorization` / `user-agent` 等。
+    func openConnect(authority: String,
+                     extraHeaders: [(String, String)],
+                     completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
+        queue.async {
+            if let failed = self.failed {
+                completion(.failure(failed))
+                return
+            }
+            self.pendingConnects.append(PendingConnect(
+                authority: authority, extraHeaders: extraHeaders,
+                completion: completion))
+            if !self.started { self.start { _ in } }
+            self.processPendingConnects()
+        }
+    }
+
+    private func processPendingConnects() {
+        guard ready, failed == nil, !closing else { return }
+        let connects = pendingConnects
+        pendingConnects = []
+        for open in connects {
+            let streamID = nextStreamID
+            nextStreamID += 2
+            var headers: [(String, String)] = [
+                (":method", "CONNECT"),
+                (":authority", open.authority),
+            ]
+            headers.append(contentsOf: open.extraHeaders)
+            let request = HTTP2Request(client: self, streamID: streamID,
+                                       queue: queue,
+                                       initialWindow: remoteInitialWindow)
+            requests[streamID] = request
+            sendHeaders(streamID: streamID, headers: headers, endStream: false)
+            open.completion(.success(request))
         }
     }
 
@@ -960,6 +1010,9 @@ final class HTTP2Client: @unchecked Sendable {
         let pending = pendingOpens
         pendingOpens.removeAll()
         for open in pending { open.completion(.failure(error)) }
+        let connects = pendingConnects
+        pendingConnects.removeAll()
+        for open in connects { open.completion(.failure(error)) }
         let snapshot = Array(requests.values)
         for request in snapshot { request.fail(error) }
         requests.removeAll()

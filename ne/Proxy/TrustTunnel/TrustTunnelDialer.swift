@@ -1,0 +1,442 @@
+import Foundation
+
+/// 原生 TrustTunnel 客户端（HTTP/2 CONNECT）。
+///
+/// 协议：https://github.com/trusttunnel/trusttunnel （Apache-2.0）。
+/// 当前实现 H2（ALPN h2）+ TCP + UDP `_udp2`；H3（`quic: true`）明确报未实现，
+/// 不会静默降级成 H2。
+final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
+    static var types: [String] { ["trusttunnel"] }
+
+    private let server: String
+    private let port: UInt16
+    private let username: String
+    private let password: String
+    private let sni: String
+    private let skipCertVerify: Bool
+    private let quic: Bool
+    private let alpn: String
+    private let udpEnabled: Bool
+    private let clientFingerprint: String
+    private let echOptions: String
+    private let configError: String?
+
+    private let lock = NSLock()
+    private var client: HTTP2Client?
+
+    private static let logPrefix = "trusttunnel"
+
+    init(name: String, config: [String: String],
+         maps: [String: [String: String]] = [:]) {
+        let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
+        let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+        let username = (config["username"] ?? config["user"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let password = (config["password"] ?? config["pass"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let sni = (config["sni"] ?? config["servername"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let alpn = (config["alpn"] ?? "").lowercased()
+        let quic = config.bool("quic")
+        let udpValue = config["udp"]?.lowercased()
+        let udpEnabled = udpValue == nil
+            || ["true", "1", "yes"].contains(udpValue ?? "")
+        let fingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let ech = (config["ech-opts"] ?? "").trimmingCharacters(in: .whitespaces)
+
+        var error: String?
+        if server.isEmpty {
+            error = "trusttunnel 需要 server"
+        } else if port == 0 {
+            error = "trusttunnel 需要 port"
+        } else if !alpn.isEmpty && !quic && !alpn.contains("h2") {
+            error = "trusttunnel 当前只实现 H2；alpn=\(alpn) 未包含 h2"
+        }
+
+        self.server = server
+        self.port = port
+        self.username = username
+        self.password = password
+        self.sni = sni.isEmpty ? server : sni
+        self.skipCertVerify = config.bool("skip-cert-verify")
+        self.quic = quic
+        self.alpn = alpn
+        self.udpEnabled = udpEnabled
+        self.clientFingerprint = fingerprint
+        self.echOptions = ech
+        self.configError = error
+    }
+
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]]) -> Bool {
+        let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard !server.isEmpty,
+              let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
+              port > 0 else { return false }
+        // quic:H3 在 connect 里明确报错；这里保留 true，错误信息更具体。
+        return true
+    }
+
+    func connect(host: String, port targetPort: UInt16,
+                 queue: DispatchQueue,
+                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        openStream(host: host, port: targetPort, queue: queue,
+                   completion: completion)
+    }
+
+    func udpTransport(host: String, port: UInt16,
+                      queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil, udpEnabled, !quic else { return nil }
+        let openQueue = DispatchQueue(label: "trusttunnel.udp.open")
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = StreamBox()
+        openStream(host: host, port: port,
+                   authority: TrustTunnelProtocol.udpMagicAddress,
+                   queue: openQueue) { result in
+            if case .success(let stream) = result { box.stream = stream }
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + 5) == .success,
+              let stream = box.stream else {
+            Diag.log(Self.logPrefix, "UDP \(host):\(port) 建立 _udp2 失败")
+            return nil
+        }
+        return TrustTunnelUDPTransport(stream: stream,
+                                       queue: DispatchQueue(label: "trusttunnel.udp"))
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? {
+        guard !server.isEmpty, port > 0 else { return nil }
+        return (server, port)
+    }
+
+    // MARK: - 连接
+
+    private func openStream(host: String, port: UInt16,
+                            authority: String? = nil,
+                            queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let configError {
+            queue.async { completion(.failure(DialerError.badConfig(configError))) }
+            return
+        }
+        if quic {
+            queue.async {
+                completion(.failure(DialerError.badConfig(
+                    "TrustTunnel H3（quic: true）尚未实现；当前只支持 H2")))
+            }
+            return
+        }
+        if !clientFingerprint.isEmpty {
+            Diag.log(Self.logPrefix, "client-fingerprint 尚未实现，已忽略（连接仍用系统 TLS）")
+        }
+        if !echOptions.isEmpty {
+            Diag.log(Self.logPrefix, "ech-opts 尚未实现，已忽略")
+        }
+
+        let connectAuthority = authority
+            ?? TrustTunnelProtocol.authority(host: host, port: port)
+        let headers = TrustTunnelProtocol.connectHeaders(
+            authority: connectAuthority, username: username, password: password,
+            userAgent: "macOS SDP")
+        let c = preparedClient()
+        c.openConnect(authority: connectAuthority, extraHeaders: headers) { result in
+            switch result {
+            case .failure(let error):
+                queue.async {
+                    completion(.failure(DialerError.transport(
+                        "TrustTunnel CONNECT \(connectAuthority) 失败：\(error.localizedDescription)")))
+                }
+            case .success(let request):
+                let stream = TrustTunnelStream(request: request, queue: queue)
+                stream.start { result in
+                    completion(result)
+                }
+            }
+        }
+    }
+
+    private func preparedClient() -> HTTP2Client {
+        lock.lock()
+        defer { lock.unlock() }
+        if let client { return client }
+        let fresh = HTTP2Client(host: server, port: port, sni: sni,
+                                privateKeyDER: nil, certificateDER: nil,
+                                pinnedServerKeyDER: nil,
+                                skipVerify: skipCertVerify)
+        fresh.onFailure = { [weak self] _ in
+            guard let self else { return }
+            self.lock.lock()
+            if self.client === fresh { self.client = nil }
+            self.lock.unlock()
+        }
+        client = fresh
+        return fresh
+    }
+}
+
+private final class StreamBox: @unchecked Sendable {
+    var stream: ProxyStream?
+}
+
+// MARK: - 一条 CONNECT 流
+
+private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
+    private let request: HTTP2Request
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var finished = false
+    private var failure: Error?
+    private var opened = false
+    private var openCompletion: ((Result<ProxyStream, Error>) -> Void)?
+    private var waiting: ((Data?, Bool, Error?) -> Void)?
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    private var _onFailure: ((Error) -> Void)?
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFailure }
+        set {
+            lock.lock()
+            _onFailure = newValue
+            let error = failure
+            lock.unlock()
+            if let error, newValue != nil { newValue?(error) }
+        }
+    }
+
+    init(request: HTTP2Request, queue: DispatchQueue) {
+        self.request = request
+        self.queue = queue
+        request.install(
+            onHeaders: { [weak self] fields in self?.receiveHeaders(fields) },
+            onBody: { [weak self] data in self?.receiveBody(data) },
+            onFailure: { [weak self] error in self?.fail(error) },
+            onFinish: { [weak self] in self?.receiveFinish() })
+    }
+
+    func start(completion: @escaping (Result<ProxyStream, Error>) -> Void) {
+        lock.lock()
+        if let failure {
+            lock.unlock()
+            queue.async { completion(.failure(failure)) }
+            return
+        }
+        if opened {
+            lock.unlock()
+            queue.async { completion(.success(self)) }
+            return
+        }
+        openCompletion = completion
+        let item = DispatchWorkItem { [weak self] in
+            self?.fail(DialerError.transport("TrustTunnel CONNECT 超时"))
+        }
+        timeoutWorkItem = item
+        lock.unlock()
+        queue.asyncAfter(deadline: .now() + 10, execute: item)
+    }
+
+    private func receiveHeaders(_ fields: [(String, String)]) {
+        let status = fields.first { $0.0 == ":status" }.flatMap { Int($0.1) } ?? 0
+        guard status >= 100 else {
+            fail(DialerError.transport("TrustTunnel 响应缺少 :status"))
+            return
+        }
+        if status < 200 { return }
+        guard TrustTunnelProtocol.isSuccessStatus(status) else {
+            fail(DialerError.rejected(
+                TrustTunnelProtocol.statusFailureDescription(status)))
+            return
+        }
+        lock.lock()
+        guard !opened else { lock.unlock(); return }
+        opened = true
+        let completion = openCompletion
+        openCompletion = nil
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        lock.unlock()
+        if let completion {
+            queue.async { completion(.success(self)) }
+        }
+    }
+
+    private func receiveBody(_ data: Data) {
+        queue.async {
+            self.lock.lock()
+            guard !self.finished, self.failure == nil else { self.lock.unlock(); return }
+            if let waiting = self.waiting {
+                self.waiting = nil
+                self.lock.unlock()
+                waiting(data, false, nil)
+            } else {
+                self.buffer.append(data)
+                self.lock.unlock()
+            }
+        }
+    }
+
+    private func receiveFinish() {
+        queue.async {
+            self.lock.lock()
+            guard !self.finished, self.failure == nil else { self.lock.unlock(); return }
+            self.finished = true
+            if let waiting = self.waiting {
+                self.waiting = nil
+                self.lock.unlock()
+                waiting(nil, true, nil)
+            } else {
+                self.lock.unlock()
+            }
+        }
+    }
+
+    private func fail(_ error: Error) {
+        queue.async {
+            self.lock.lock()
+            guard self.failure == nil else { self.lock.unlock(); return }
+            self.failure = error
+            self.finished = true
+            let open = self.openCompletion
+            self.openCompletion = nil
+            self.timeoutWorkItem?.cancel()
+            self.timeoutWorkItem = nil
+            let waiting = self.waiting
+            self.waiting = nil
+            let handler = self._onFailure
+            self.lock.unlock()
+            if let open { open(.failure(error)) }
+            if let waiting { waiting(nil, false, error) }
+            handler?(error)
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        request.sendBody(data) { error in
+            self.queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !buffer.isEmpty {
+            let count = min(maximumLength, buffer.count)
+            let data = buffer.prefix(count)
+            buffer.removeFirst(count)
+            lock.unlock()
+            completion(Data(data), false, nil)
+            return
+        }
+        if let failure {
+            lock.unlock()
+            completion(nil, false, failure)
+            return
+        }
+        if finished {
+            lock.unlock()
+            completion(nil, true, nil)
+            return
+        }
+        if waiting != nil {
+            lock.unlock()
+            completion(nil, false, DialerError.transport(
+                "TrustTunnel 同时只允许一个 receive 在途"))
+            return
+        }
+        waiting = completion
+        lock.unlock()
+    }
+
+    func finishSend() {
+        request.finishSend()
+    }
+
+    func cancel() {
+        lock.lock()
+        let already = finished || failure != nil
+        finished = true
+        lock.unlock()
+        if !already { request.cancel() }
+    }
+}
+
+// MARK: - UDP
+
+/// `_udp2` 流包装成 UDPFlowTransport。帧格式在 TrustTunnelProtocol 里。
+private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private let stream: ProxyStream
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var replies: [(Data, String)] = []
+    private var buffer = Data()
+    private var closed = false
+
+    init(stream: ProxyStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+        stream.onFailure = { [weak self] _ in self?.close() }
+        readNext()
+    }
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        if isClosed { return nil }
+        guard let frame = TrustTunnelProtocol.encodeUDP(
+            payload: payload, destinationHost: host,
+            destinationPort: port, appName: "SDP") else {
+            return DialerError.badConfig(
+                "TrustTunnel UDP 只支持 IP 目标：\(host)")
+        }
+        stream.send(frame) { [weak self] error in
+            if error != nil { self?.close() }
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        semaphore.wait()
+        lock.lock(); defer { lock.unlock() }
+        guard !replies.isEmpty else { return nil }
+        return replies.removeFirst()
+    }
+
+    func close() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        stream.cancel()
+        semaphore.signal()
+    }
+
+    private var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed
+    }
+
+    private func readNext() {
+        if isClosed { return }
+        stream.receive(maximumLength: 64 * 1024) { [weak self] data, isDone, error in
+            guard let self else { return }
+            if error != nil || isDone {
+                self.close()
+                return
+            }
+            if let data, !data.isEmpty {
+                self.lock.lock()
+                self.buffer.append(data)
+                while let frame = TrustTunnelProtocol.decodeUDP(from: &self.buffer) {
+                    let address = frame.address.contains(":")
+                        ? "[\(frame.address)]:\(frame.port)"
+                        : "\(frame.address):\(frame.port)"
+                    self.replies.append((frame.payload, address))
+                    self.semaphore.signal()
+                }
+                self.lock.unlock()
+            }
+            self.readNext()
+        }
+    }
+}

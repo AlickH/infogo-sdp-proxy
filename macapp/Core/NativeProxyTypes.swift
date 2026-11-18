@@ -70,6 +70,9 @@ enum NativeProxyTypes {
               hint: "填 server / port / private-key / public-key；"
                   + "默认 CONNECT-IP L3（HTTP/3）、network=h2 走 HTTP/2 L3，"
                   + "h3-l4proxy 走 L4 TCP"),
+        .init(type: "trusttunnel", title: "TrustTunnel",
+              hint: "填 server / port / username / password；"
+                  + "默认 HTTP/2 CONNECT，quic=true 暂未实现"),
     ]
 
     /// 不是 Swift `ProxyDialer` 的类型：L3 隧道引擎（wireguard/tailscale/

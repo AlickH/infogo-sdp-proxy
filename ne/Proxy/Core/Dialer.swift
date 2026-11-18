@@ -3,8 +3,8 @@ import Network
 
 /// 原生代理拨号器。
 ///
-/// 与 Go 侧（mihomo adapter）并存：策略名查到有原生实现就走这里，没有就走 Go。
-/// 每个协议一个文件，新增协议不需要改调用方。
+/// 原生实现注册表。没有 mihomo/Go 回退：不支持的类型或变体在注册阶段
+/// 明确失败，不会在运行期静默换协议。每个协议一个文件。
 ///
 /// **为什么是 NWConnection 而不是裸 socket**：TLS 类的协议（trojan/anytls）
 /// 必须用系统的 TLS 实现，而 `Network.framework` 的 TLS 只能挂在 NWConnection 上。
@@ -15,8 +15,8 @@ protocol ProxyDialer: AnyObject {
 
     /// 原生实现是否覆盖这个节点的配置。
     ///
-    /// 返回 false 时该节点继续走 Go——这不是兜底，而是「这个变体还没迁移」
-    /// （例如 trojan 的 network: ws）。用不支持的配置去拨号只会失败得更晚。
+    /// 返回 false 表示该变体没有原生实现，节点注册会明确失败；
+    /// 不再有 Go 回退。
     /// maps 放嵌套选项（reality-opts / ws-opts / grpc-opts）。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool
@@ -26,7 +26,7 @@ protocol ProxyDialer: AnyObject {
     /// 通过代理连接到 host:port。回调在传入的 queue 上。
     ///
     /// host 优先传域名而不是 IP：交给代理去解析，才能拿到就近节点，
-    /// 也让代理端能按域名做策略（与 Go 侧的处理一致）。
+    /// 也让代理端能按域名做策略。
     func connect(host: String, port: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
@@ -107,6 +107,7 @@ final class DialerRegistry: @unchecked Sendable {
         MASQUEDialer.self,
         SSHDialer.self,
         GostRelayDialer.self,
+        TrustTunnelDialer.self,
     ]
 
     private static let byType: [String: ProxyDialer.Type] = {
@@ -282,7 +283,7 @@ final class DialerRegistry: @unchecked Sendable {
 ///
 /// 这是一个「outbound」而不是本地多级链：先连 relay 服务端，再发送
 /// gost relay 帧告诉服务端最终目标。TLS/mux 变体先不接，`supports`
-/// 返回 false 让它们继续走 Go 侧。
+/// 返回 false 表示不支持该变体，节点会明确注册失败。
 final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
     static let types = ["gost-relay"]
     static func supports(config: [String: String],
