@@ -2323,3 +2323,19 @@ RequestLog 新增：
 
 当前还不能像 Surge 一样拆出 TCP connect、TLS handshake、代理握手三段；
 需要把 timing 继续下传到 ProxyTransport/Trojan。已编译，安装后可见。
+
+---
+
+## 63. TUN 回程包批量写回（2026-11-18）
+
+实测同一 5MB 下载：
+
+```text
+本地 HTTP 代理 11096: ~250 KB/s
+TUN fake-IP 路径:     ~20 KB/s，且 20s 超时
+```
+
+TUN 路径明显是瓶颈。`PacketDispatcher.writeToFlow` 原来每个包调用一次
+`flow.writePackets`；改为按 64 包或 2ms 一批写回，减少系统调用和回压。
+
+已编译，安装后验证 TUN 路径吞吐。

@@ -1461,12 +1461,55 @@ final class PacketDispatcher {
         flowKernelSources.removeValue(forKey: key)
     }
 
+    private var outboundBatch: [(Data, NSNumber)] = []
+    private let outboundBatchLock = NSLock()
+    private var outboundFlushScheduled = false
+    private static let outboundBatchSize = 64
+
+    /// 把回程包批量交给 NEPacketTunnelFlow。
+    ///
+    /// 之前每个包一次 `writePackets`，TUN 大流量下载时每秒上千次系统调用，
+    /// lwIP/hev 的窗口很快被回压打断；按 64 个或 2ms 一批写回，吞吐明显
+    /// 更稳。TCP 同一连接的回程包来自同一个 relay 队列，批内顺序不变。
     private func writeToFlow(_ packet: Data) {
         let version = (packet.first ?? 0) >> 4
         let af: NSNumber = version == 6 ? 30 : 2
-        let ok = flow.writePackets([packet], withProtocols: [af])
-        if !ok {
-            Diag.log("direct", "写回被拒 \(packet.count)B")
+        var batch: [(Data, NSNumber)] = []
+        outboundBatchLock.lock()
+        outboundBatch.append((packet, af))
+        if outboundBatch.count >= Self.outboundBatchSize {
+            batch = outboundBatch
+            outboundBatch.removeAll(keepingCapacity: true)
+        }
+        outboundBatchLock.unlock()
+        if !batch.isEmpty {
+            flushOutbound(batch)
+        } else {
+            scheduleOutboundFlush()
+        }
+    }
+
+    private func scheduleOutboundFlush() {
+        outboundBatchLock.lock()
+        if outboundFlushScheduled { outboundBatchLock.unlock(); return }
+        outboundFlushScheduled = true
+        outboundBatchLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.002) { [weak self] in
+            guard let self else { return }
+            self.outboundBatchLock.lock()
+            self.outboundFlushScheduled = false
+            let batch = self.outboundBatch
+            self.outboundBatch.removeAll(keepingCapacity: true)
+            self.outboundBatchLock.unlock()
+            if !batch.isEmpty { self.flushOutbound(batch) }
+        }
+    }
+
+    private func flushOutbound(_ batch: [(Data, NSNumber)]) {
+        let packets = batch.map { $0.0 }
+        let afs = batch.map { $0.1 }
+        if !flow.writePackets(packets, withProtocols: afs) {
+            Diag.log("direct", "批量写回被拒 \(packets.count) 包")
         }
     }
 
