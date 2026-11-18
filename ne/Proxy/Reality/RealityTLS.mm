@@ -822,6 +822,9 @@ public:
     /// 用于校验后续 CertificateVerify 的签名）。
     X509 *plainLeaf = nullptr;
     Bytes serverRandom;
+    /// plain 模式握手期间从 socket 读到的全部原始字节（ShadowTLS v2 用它
+    /// 计算第一段 payload 的 8 字节 HMAC-SHA1 前缀）。
+    Bytes plainHandshakeReceived;
 
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
                Bytes publicKey, Bytes shortIdValue, std::vector<std::string> alpnValue,
@@ -981,29 +984,38 @@ void RTLSClient::beginHandshake() {
     helloRandom = plan.random;
     clientPrivateKey = plan.privateKey;
     if (plainMode) {
-        // ShadowTLS v3：session_id = random28 + HMAC-SHA1(password, ClientHello)[:4]。
-        // HMAC 覆盖握手消息本身（不含 TLS record header），最后 4 字节按 0 参与。
         const size_t sidOffset = 4 + 2 + 32 + 1;
         if (hello.size() < sidOffset + 32) {
             fail(RTLErrorHandshake, @"ShadowTLS ClientHello session_id 长度不足");
             return;
         }
         uint8_t sid[32];
-        if (RAND_bytes(sid, 28) != 1) {
-            fail(RTLErrorHandshake, @"ShadowTLS session_id 随机失败");
-            return;
+        if (plainPassword.empty()) {
+            // ShadowTLS v1/v2：session_id 只是普通随机值，服务端不校验。
+            if (RAND_bytes(sid, 32) != 1) {
+                fail(RTLErrorHandshake, @"ShadowTLS session_id 随机失败");
+                return;
+            }
+            memcpy(hello.data() + sidOffset, sid, 32);
+        } else {
+            // ShadowTLS v3：session_id = random28 + HMAC-SHA1(password, ClientHello)[:4]。
+            // HMAC 覆盖握手消息本身（不含 TLS record header），最后 4 字节按 0 参与。
+            if (RAND_bytes(sid, 28) != 1) {
+                fail(RTLErrorHandshake, @"ShadowTLS session_id 随机失败");
+                return;
+            }
+            memset(sid + 28, 0, 4);
+            memcpy(hello.data() + sidOffset, sid, 32);
+            unsigned char mac[EVP_MAX_MD_SIZE];
+            unsigned int macLen = 0;
+            HMAC(EVP_sha1(), plainPassword.data(), (int)plainPassword.size(),
+                 hello.data(), hello.size(), mac, &macLen);
+            if (macLen < 4) {
+                fail(RTLErrorHandshake, @"ShadowTLS session_id HMAC 失败");
+                return;
+            }
+            memcpy(hello.data() + sidOffset + 28, mac, 4);
         }
-        memset(sid + 28, 0, 4);
-        memcpy(hello.data() + sidOffset, sid, 32);
-        unsigned char mac[EVP_MAX_MD_SIZE];
-        unsigned int macLen = 0;
-        HMAC(EVP_sha1(), plainPassword.data(), (int)plainPassword.size(),
-             hello.data(), hello.size(), mac, &macLen);
-        if (macLen < 4) {
-            fail(RTLErrorHandshake, @"ShadowTLS session_id HMAC 失败");
-            return;
-        }
-        memcpy(hello.data() + sidOffset + 28, mac, 4);
     } else if (!reality_seal_session_id(serverPublicKey, shortId, clientPrivateKey, helloRandom,
                                         hello, authKey)) {
         fail(RTLErrorHandshake, @"REALITY 认证参数计算失败");
@@ -1103,7 +1115,16 @@ void RTLSClient::onReadable() {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
         if (n > 0) {
             if (plainMode && !ready) {
-                shadowSocketRaw.insert(shadowSocketRaw.end(), buf, buf + n);
+                plainHandshakeReceived.insert(plainHandshakeReceived.end(), buf, buf + n);
+                // v3 的服务端握手记录被 XOR+HMAC 包过一层，要先解包再交给
+                // TLS 状态机；v1/v2 服务端原样转发真实站点的 TLS 记录，直接进
+                // rxRaw。用 plainPassword 是否为空区分（v1/v2 没有 session_id
+                // HMAC，构造时传空密码）。
+                if (plainPassword.empty()) {
+                    rxRaw.insert(rxRaw.end(), buf, buf + n);
+                } else {
+                    shadowSocketRaw.insert(shadowSocketRaw.end(), buf, buf + n);
+                }
             } else {
                 rxRaw.insert(rxRaw.end(), buf, buf + n);
             }
@@ -1118,7 +1139,7 @@ void RTLSClient::onReadable() {
         fail(RTLErrorSocket, [NSString stringWithFormat:@"读取失败: %s", strerror(errno)]);
         return;
     }
-    if (plainMode && !ready) {
+    if (plainMode && !ready && !plainPassword.empty()) {
         shadowUnwrapServerRecords();
     }
     if (rawRead) {
@@ -1975,6 +1996,20 @@ void RTLSClient::drainRead() {
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
     return self;
+}
+
+- (NSData *)plainHandshakeReceivedBytes {
+    auto impl = _impl;
+    if (!impl) { return nil; }
+    __block NSData *value = nil;
+    void (^work)(void) = ^{
+        if (!impl->plainHandshakeReceived.empty()) {
+            value = [NSData dataWithBytes:impl->plainHandshakeReceived.data()
+                                   length:impl->plainHandshakeReceived.size()];
+        }
+    };
+    if (impl->onQueue()) { work(); } else { dispatch_sync(impl->queue, work); }
+    return value;
 }
 
 - (NSData *)serverRandom {

@@ -1,29 +1,39 @@
 import Foundation
 import CommonCrypto
 
-/// ShadowTLS v3 的 TLS 记录层。
+/// ShadowTLS v1/v2/v3 的 TLS 记录层。
 ///
-/// TLS 握手由 `RealityTLSStream` 的 plain 模式完成（自建 ClientHello、
-/// session_id = random28 + HMAC-SHA1(password, ClientHello)[:4]，服务端
-/// 用 server random 做后续认证）。握手完成后这里的职责：
-///   - 写：把明文切成 TLS application data 记录，前缀 4 字节 HMAC；
-///   - 读：校验 4 字节 HMAC，去掉后交付明文；
-///   - 握手后的第一段“种子”applicationData 用 readHMAC 校验后丢弃，
-///     和 mihomo 的 hmacIgnore 行为一致。
+/// 三种版本的 TLS 握手都由 `RealityTLSStream` 的 plain 模式完成（自建
+/// ClientHello；v1/v2 的 session_id 是普通随机值，v3 是 random28 + HMAC）。
+/// 握手完成后的协议差异：
+///   - v1：直接裸 TCP 透传（无认证、无记录层；服务端只是把 TLS 握手转发给
+///     真实站点，之后返回原始连接）；
+///   - v2：握手期间服务端→客户端字节被 HMAC-SHA1(password) 哈希。第一段上行
+///     payload 前加 8 字节哈希前缀；之后双向数据都包进 TLS applicationData
+///     记录（无额外 MAC）。服务端用同样的哈希校验第一段 payload；
+///   - v3：session_id HMAC 认证；每条记录 4 字节 HMAC（上行 "C"、下行 "S"），
+///     握手后第一段 seed applicationData 用 ignore 哈希校验后丢弃。
 final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     private let tls: RealityTLSStream
+    private let version: Int
     private let password: String
     private let workQueue: DispatchQueue
     private let lock = NSLock()
 
+    // v3 的双向记录 MAC
     private var addCtx = CCHmacContext()
     private var verifyCtx = CCHmacContext()
     private var ignoreCtx = CCHmacContext()
     private var ignorePending = true
 
+    // v2 第一段上行 payload 的 8 字节 HMAC 前缀
+    private var firstWritePending = true
+    private var firstWriteHMAC = Data()
+
     private var prefix = Data()
     private var rawBuffer = Data()
     private var pendingOutput = Data()
+    private var pendingMaximum = 1
     private var closed = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -34,13 +44,14 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
 
     /// 建连 + TLS 握手。完成时返回一个已切到 ShadowTLS 记录层的流。
     init(host: String, port: UInt16, sni: String, password: String,
-         skipVerify: Bool, queue: DispatchQueue,
+         version: Int, skipVerify: Bool, queue: DispatchQueue,
          completion: @escaping @Sendable (Result<ShadowTLSStream, Error>) -> Void) {
+        self.version = version
         self.password = password
         self.workQueue = queue
         self.tls = RealityTLSStream(
             host: host, port: port, sni: sni,
-            shadowPassword: password,
+            shadowPassword: version == 3 ? password : "",
             alpn: ["h2", "http/1.1"],
             skipVerify: skipVerify)
         self.startupRetain = self
@@ -57,12 +68,31 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
                 completion(.failure(DialerError.transport("ShadowTLS 初始化对象已释放")))
                 return
             }
-            guard let random = self.tls.serverRandom, random.count == 32 else {
+            guard (1...3).contains(self.version) else {
                 self.startupRetain = nil
-                completion(.failure(DialerError.transport("ShadowTLS 缺少 server random")))
+                completion(.failure(DialerError.badConfig(
+                    "ShadowTLS 只支持 version=1/2/3，收到 \(self.version)")))
                 return
             }
-            self.setupHMAC(serverRandom: random)
+            switch self.version {
+            case 3:
+                guard let random = self.tls.serverRandom, random.count == 32 else {
+                    self.startupRetain = nil
+                    completion(.failure(DialerError.transport("ShadowTLS 缺少 server random")))
+                    return
+                }
+                self.setupHMAC(serverRandom: random)
+            case 2:
+                let received = self.tls.plainHandshakeReceivedBytes ?? Data()
+                var mac = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+                let key = [UInt8](self.password.utf8)
+                let bytes = [UInt8](received)
+                CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA1), key, key.count,
+                       bytes, bytes.count, &mac)
+                self.firstWriteHMAC = Data(mac[0..<8])
+            default:
+                break
+            }
             let leftover = self.tls.switchToRawReadAndTakeLeftover()
             self.tls.switchToRawWrite()
             if !leftover.isEmpty { self.prefix.append(leftover) }
@@ -89,6 +119,8 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
         CCHmacUpdate(&ignoreCtx, random, random.count)
     }
 
+    // MARK: - 写
+
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         workQueue.async { [weak self] in
             guard let self else { return }
@@ -98,11 +130,42 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
             if self.closed {
                 completion(DialerError.transport("ShadowTLS 连接已关闭")); return
             }
-            self.appendPayload(data, completion: completion)
+            switch self.version {
+            case 1:
+                self.tls.sendBytes(data) { error in completion(error) }
+            case 2:
+                completion(self.sendV2(data))
+            default:
+                self.appendPayloadV3(data, completion: completion)
+            }
         }
     }
 
-    private func appendPayload(_ data: Data, completion: @escaping (Error?) -> Void) {
+    /// v1 是裸 TCP 透传，不需要记录层；直接交给 RealityTLS 的 raw 写。
+    private func sendV2(_ data: Data) -> Error? {
+        var bytes = [UInt8](data)
+        if firstWritePending {
+            firstWritePending = false
+            bytes = [UInt8](firstWriteHMAC) + bytes
+        }
+        var remaining = bytes[...]
+        var firstError: Error?
+        while !remaining.isEmpty {
+            let chunk = Array(remaining.prefix(16384))
+            remaining = remaining.dropFirst(chunk.count)
+            var record = Data()
+            record.append(0x17); record.append(0x03); record.append(0x03)
+            record.append(UInt8((chunk.count >> 8) & 0xff))
+            record.append(UInt8(chunk.count & 0xff))
+            record.append(contentsOf: chunk)
+            if let error = sendBlocking(record) { firstError = error; break }
+        }
+        if let firstError { fail(firstError) }
+        return firstError
+    }
+
+    private func appendPayloadV3(_ data: Data,
+                                 completion: @escaping (Error?) -> Void) {
         let bytes = [UInt8](data)
         var remaining = bytes[...]
         var firstError: Error?
@@ -126,20 +189,26 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
             record.append(contentsOf: chunk)
 
             if firstError != nil { continue }
-            let sem = DispatchSemaphore(value: 0)
-            var sendError: Error?
-            tls.sendBytes(record) { error in
-                sendError = error
-                sem.signal()
-            }
-            if sem.wait(timeout: .now() + 10) == .timedOut {
-                sendError = DialerError.transport("ShadowTLS 写超时")
-            }
-            if let sendError { firstError = sendError }
+            if let error = sendBlocking(record) { firstError = error }
         }
         if let firstError { fail(firstError) }
         completion(firstError)
     }
+
+    private func sendBlocking(_ record: Data) -> Error? {
+        let sem = DispatchSemaphore(value: 0)
+        var sendError: Error?
+        tls.sendBytes(record) { error in
+            sendError = error
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            sendError = DialerError.transport("ShadowTLS 写超时")
+        }
+        return sendError
+    }
+
+    // MARK: - 读
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
@@ -156,8 +225,6 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    private var pendingMaximum = 1
-
     private func deliverIfPossible() {
         if pendingReceive == nil { return }
         if pendingOutput.isEmpty {
@@ -166,7 +233,13 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
                 prefix.removeAll(keepingCapacity: true)
             }
             while pendingOutput.isEmpty {
-                if let payload = nextPayload() {
+                if version == 1 {
+                    if !rawBuffer.isEmpty {
+                        pendingOutput.append(rawBuffer)
+                        rawBuffer.removeAll(keepingCapacity: true)
+                        break
+                    }
+                } else if let payload = nextPayload() {
                     pendingOutput.append(payload)
                     break
                 }
@@ -186,6 +259,7 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
         deliver(data: Data(chunk), done: false)
     }
 
+    /// v2/v3 的记录解析；v2 没有记录 MAC（body 即 payload），v3 有 4 字节 HMAC。
     private func nextPayload() -> Data? {
         guard rawBuffer.count >= 5 else { return nil }
         let bytes = [UInt8](rawBuffer)
@@ -196,7 +270,12 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
         let body = Data(bytes[5..<(5 + length)])
         switch type {
         case 0x17:
-            guard body.count > 4 else { fail(DialerError.transport("ShadowTLS 记录过短")); return nil }
+            if version == 2 {
+                return body
+            }
+            guard body.count > 4 else {
+                fail(DialerError.transport("ShadowTLS 记录过短")); return nil
+            }
             let mac = [UInt8](body[0..<4])
             let payload = [UInt8](body[4...])
             if ignorePending {
@@ -265,3 +344,327 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     func finishSend() { tls.finishSend() }
     func cancel() { tls.cancel() }
 }
+
+// MARK: - 工厂
+
+extension ShadowTLSStream {
+    /// 按 version 建立 ShadowTLS 连接。
+    ///
+    /// v2/v3 走手写 TLS 1.3（RealityTLS plain 模式）；v1 必须先做 TLS 1.2
+    /// 握手（mihomo 的 v1 中继靠 ChangeCipherSpec 判断握手结束，TLS 1.3 的
+    /// 加密记录会让它误判），所以 v1 用 BoringSSL 的 TLS 1.2 握手，握手完成后
+    /// 直接裸 TCP 透传。v1 只在定义了 BORING_TLS 的构建（生产 SDPNE）可用。
+    static func connect(host: String, port: UInt16, sni: String, password: String,
+                        version: Int, skipVerify: Bool, queue: DispatchQueue,
+                        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        switch version {
+        case 1:
+#if BORING_TLS
+            ShadowTLSV1Stream.connect(host: host, port: port, sni: sni,
+                                      skipVerify: skipVerify, queue: queue,
+                                      completion: completion)
+#else
+            completion(.failure(DialerError.badConfig(
+                "ShadowTLS v1 需要 BORING_TLS 构建（TLS 1.2 握手）")))
+#endif
+        case 2, 3:
+            ShadowTLSStream(host: host, port: port, sni: sni, password: password,
+                            version: version, skipVerify: skipVerify,
+                            queue: queue) { result in
+                completion(result.map { $0 as ProxyStream })
+            }
+        default:
+            completion(.failure(DialerError.badConfig(
+                "ShadowTLS 只支持 version=1/2/3，收到 \(version)")))
+        }
+    }
+}
+
+#if BORING_TLS
+/// ShadowTLS v1：TLS 1.2 握手后裸 TCP 透传。
+///
+/// v1 是历史协议（无认证、无记录层）；服务端把 TLS 握手转发给真实站点后
+/// 直接返回原始连接。客户端需要在握手完成后停止 TLS 记录层，把底层流原样
+/// 交给上层协议（SS/Snell）。
+final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
+    private static let handshakeTimeout: TimeInterval = 12
+
+    private let base: ProxyStream
+    private let client: BoringTLSClient
+    private let queue: DispatchQueue
+    private let work: DispatchQueue
+
+    var onFailure: ((Error) -> Void)?
+
+    // 以下状态只在 work 队列上读写。
+    private var handshakeDone = false
+    private var finished = false
+    private var failure: Error?
+    private var baseEOF = false
+    private var reading = false
+    private var sending = false
+    private var outbox = Data()
+    private var pendingRead: ((Data?, Bool, Error?) -> Void)?
+    private var pendingReadMax = 1
+    private var writeQueue: [(data: Data, completion: (Error?) -> Void)] = []
+    private var writing = false
+
+    private init(base: ProxyStream, client: BoringTLSClient, queue: DispatchQueue) {
+        self.base = base
+        self.client = client
+        self.queue = queue
+        self.work = DispatchQueue(label: "sdp.shadowtls.v1", qos: .userInitiated)
+    }
+
+    static func connect(host: String, port: UInt16, sni: String,
+                        skipVerify: Bool, queue: DispatchQueue,
+                        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        ProxyTransport.connectStream(server: host, port: port, tls: nil, queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                let options = BoringTLSOptions()
+                options.serverName = sni
+                options.skipVerify = skipVerify
+                options.alpn = ["h2", "http/1.1"]
+                options.maxTLSVersion = "1.2"
+                let client: BoringTLSClient
+                do {
+                    client = try BoringTLSClient(options: options)
+                } catch {
+                    base.cancel()
+                    let ns = error as NSError
+                    completion(.failure(DialerError.transport(
+                        "ShadowTLS v1 TLS 配置无效：\(ns.localizedDescription)")))
+                    return
+                }
+                let stream = ShadowTLSV1Stream(base: base, client: client, queue: queue)
+                stream.start { error in
+                    if let error {
+                        completion(.failure(error))
+                    } else {
+                        completion(.success(stream))
+                    }
+                }
+            }
+        }
+    }
+
+    private func start(_ completion: @escaping (Error?) -> Void) {
+        work.async {
+            self.handshakeCompletion = completion
+            self.base.onFailure = { [weak self] error in
+                guard let self else { return }
+                self.work.async { self.fail(error) }
+            }
+            self.work.asyncAfter(deadline: .now() + Self.handshakeTimeout) { [weak self] in
+                guard let self, !self.handshakeDone, !self.finished else { return }
+                self.fail(DialerError.transport(
+                    "ShadowTLS v1 握手超时（\(Int(Self.handshakeTimeout))s）"))
+            }
+            self.pump()
+        }
+    }
+
+    private var handshakeCompletion: ((Error?) -> Void)?
+
+    private func pump() {
+        guard !finished, failure == nil else { return }
+        if !handshakeDone {
+            runHandshake()
+        }
+        if handshakeDone {
+            flushWrites()
+            processRead()
+        }
+        flushOutbox()
+    }
+
+    private func runHandshake() {
+        var error: NSError?
+        let status = client.handshake(&error)
+        drainOutput()
+        switch status {
+        case .OK:
+            handshakeDone = true
+            let completion = handshakeCompletion
+            handshakeCompletion = nil
+            // 握手完成的这一拍先把剩余的 TLS 记录发完（CCS+Finished），
+            // 再回调上层；回调也投递到 work 队列，保证后续写入排在后面。
+            flushOutbox {
+                completion?(nil)
+            }
+        case .wantRead:
+            readBase()
+        case .wantWrite:
+            flushOutbox()
+            if outbox.isEmpty { pump() }
+        case .error:
+            fail(DialerError.transport(
+                "ShadowTLS v1 TLS 握手失败：\(error?.localizedDescription ?? "未知")"))
+        case .closed:
+            fail(DialerError.transport("ShadowTLS v1 TLS 握手被对端关闭"))
+        @unknown default:
+            fail(DialerError.transport("ShadowTLS v1 TLS 握手状态未知"))
+        }
+    }
+
+    private func drainOutput() {
+        if let output = client.takeOutput(), !output.isEmpty {
+            outbox.append(output)
+        }
+    }
+
+    private func readBase() {
+        guard !reading, !finished else { return }
+        reading = true
+        base.receive(maximumLength: 65536) { [weak self] data, done, error in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    if self.handshakeDone {
+                        // 握手后的字节是裸 TCP（v1 服务端已返回原始连接）。
+                        self.deliver(data: data, done: false, error: nil)
+                    } else {
+                        self.client.feedInput(data)
+                        self.pump()
+                    }
+                }
+                if done { self.baseEOF = true }
+                if self.baseEOF {
+                    if self.handshakeDone {
+                        self.deliver(data: nil, done: true, error: nil)
+                    } else {
+                        self.fail(DialerError.transport("ShadowTLS v1 握手期间对端关闭"))
+                    }
+                }
+            }
+        }
+    }
+
+    private func flushOutbox(_ completion: (() -> Void)? = nil) {
+        guard !outbox.isEmpty else {
+            completion?()
+            return
+        }
+        guard !sending else {
+            completion?()
+            return
+        }
+        let data = outbox
+        outbox.removeAll(keepingCapacity: true)
+        sending = true
+        base.send(data) { [weak self] error in
+            guard let self else { return }
+            self.work.async {
+                self.sending = false
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                self.flushOutbox(completion)
+            }
+        }
+    }
+
+    private func flushWrites() {
+        guard !writing, !writeQueue.isEmpty, !finished else { return }
+        writing = true
+        let (data, completion) = writeQueue.removeFirst()
+        base.send(data) { [weak self] error in
+            guard let self else { return }
+            self.work.async {
+                self.writing = false
+                if let error { self.fail(error) }
+                completion(error)
+                self.flushWrites()
+                self.pump()
+            }
+        }
+    }
+
+    private func processRead() {
+        guard handshakeDone, let completion = pendingRead, !finished,
+              failure == nil, !baseEOF else { return }
+        pendingRead = nil
+        let maxLength = pendingReadMax
+        reading = true
+        base.receive(maximumLength: maxLength) { [weak self] data, done, error in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                self.pendingRead = completion
+                self.deliver(data: data, done: done, error: error)
+            }
+        }
+    }
+
+    private func deliver(data: Data?, done: Bool, error: Error?) {
+        guard let completion = pendingRead else {
+            if let error { fail(error) }
+            return
+        }
+        pendingRead = nil
+        completion(data, done, error)
+    }
+
+    private func fail(_ error: Error) {
+        guard failure == nil, !finished else { return }
+        failure = error
+        finished = true
+        base.cancel()
+        let completion = handshakeCompletion
+        handshakeCompletion = nil
+        completion?(error)
+        if let pending = pendingRead {
+            pendingRead = nil
+            pending(nil, true, error)
+        }
+        let queued = writeQueue
+        writeQueue.removeAll()
+        for (_, queuedCompletion) in queued { queuedCompletion(error) }
+        onFailure?(error)
+    }
+
+    // MARK: - ProxyStream
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            if self.finished {
+                completion(DialerError.transport("ShadowTLS v1 连接已关闭")); return
+            }
+            self.writeQueue.append((data, completion))
+            self.flushWrites()
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        work.async {
+            if let failure = self.failure { completion(nil, true, failure); return }
+            if self.pendingRead != nil {
+                completion(nil, true, DialerError.transport("ShadowTLS v1 重复 receive"))
+                return
+            }
+            self.pendingRead = completion
+            self.pendingReadMax = max(1, maximumLength)
+            self.processRead()
+        }
+    }
+
+    func finishSend() { base.finishSend() }
+    func cancel() {
+        work.async {
+            self.finished = true
+            self.base.cancel()
+        }
+    }
+}
+#endif

@@ -16,7 +16,7 @@ import Network
 ///
 /// **与经典 SS 的差别**：PSK 是 base64 的固定长度密钥（不是口令）、多两个头块、
 /// 载荷上限 0xFFFF（不是 0x3FFF）、时间戳 ±30 秒内有效。
-/// 只做 TCP；UDP 不做。
+/// 只做 TCP；经典 SS UDP 走 Shadowsocks2022UDPTransport，不在这一层。
 ///
 /// 多用户（SIP023 EIH）：`password` 支持冒号分隔的 PSK 列表，最后一个是用户 PSK，
 /// 前面的是身份 PSK。salt 之后先写若干 16 字节身份头，再走用户 PSK 的 AEAD。
@@ -30,7 +30,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private static let maxPadding = 900
     private static let timestampTolerance: Int64 = 30
 
-    private let conn: NWConnection
+    /// 底层字节流：直连 ss 服务端时是 NWConnectionStream，叠插件时是
+    /// simple-obfs / v2ray-plugin / kcptun 等包装后的流。SS2022 只关心
+    /// 「有序字节流」，插件层的握手与 SS2022 的 salt/头块顺序是
+    /// 客户端先插件握手、再写 SS2022 字节（服务端反向拆）。
+    private let transport: ProxyStream
     private let queue: DispatchQueue
     private let method: Shadowsocks2022Method
     /// 最后一个是用密钥，前面的都是身份密钥
@@ -57,9 +61,9 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(conn: NWConnection, psks: [Data], method: Shadowsocks2022Method,
+    init(transport: ProxyStream, psks: [Data], method: Shadowsocks2022Method,
          target: [UInt8], queue: DispatchQueue) {
-        self.conn = conn
+        self.transport = transport
         self.queue = queue
         self.method = method
         self.psks = psks
@@ -68,6 +72,10 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         self.requestSalt = SSRandom.bytes(method.keyLength)
         // start() 会用 salt 派生的子密钥覆盖，这里只是占位
         self.sendKey = SymmetricKey(data: psks.last ?? Data(repeating: 0, count: 32))
+        // 不把底层流的 onFailure 直接映射成 fail：底层如果已经读出数据却
+        // 同时报错（macOS Network.framework 在路径变化时会对已完成的循环连接
+        // 报 ENETDOWN），先丢错误会让已收到的字节丢掉。pump 的读路径会拿到
+        // 真正的读写错误，插件层的握手失败也从 receive 返回。
     }
 
     // MARK: - 建链
@@ -111,7 +119,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             return
         }
         // 规范要求 salt + 两个头块必须一次写出去，避免包长泄露协议特征
-        conn.send(content: first, completion: .contentProcessed { [weak self] err in
+        transport.send(first) { [weak self] err in
             guard let self else { return }
             if let err {
                 completion(DialerError.transport("ss2022 头发送失败：\(err)"))
@@ -119,7 +127,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             }
             completion(nil)
             self.queue.async { self.pump() }
-        })
+        }
     }
 
     /// SIP023：每个身份层 = AES-ECB(identity_subkey, first16(hash(下一层 PSK)))。
@@ -169,9 +177,9 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             completion(DialerError.transport("ss2022 加密失败：\(error)"))
             return
         }
-        conn.send(content: out, completion: .contentProcessed { err in
+        transport.send(out) { err in
             completion(err.map { DialerError.transport("ss2022 发送失败：\($0)") })
-        })
+        }
     }
 
     func receive(maximumLength: Int,
@@ -196,13 +204,12 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     func finishSend() {
         guard !closed else { return }
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        transport.finishSend()
     }
 
     func cancel() {
         closed = true
-        conn.cancel()
+        transport.cancel()
     }
 
     // MARK: - 收帧
@@ -223,7 +230,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             readResponseHeader()
         case .length:
             let n = 2 + method.cipher.tagLength
-            StreamRead.exactly(conn, n, queue: queue) { [weak self] result in
+            StreamRead.exactly(stream: transport, n) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -255,7 +262,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 return
             }
             let sealedLen = n + method.cipher.tagLength
-            StreamRead.exactly(conn, sealedLen, queue: queue) { [weak self] result in
+            StreamRead.exactly(stream: transport, sealedLen) { [weak self] result in
                 guard let self else { return }
                 self.reading = false
                 switch result {
@@ -281,7 +288,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     /// 响应流：salt + 固定头（同时是第一个长度块）。
     private func readResponseHeader() {
         let saltLength = method.keyLength
-        StreamRead.exactly(conn, saltLength, queue: queue) { [weak self] saltResult in
+        StreamRead.exactly(stream: transport, saltLength) { [weak self] saltResult in
             guard let self else { return }
             switch saltResult {
             case .failure(let e):
@@ -300,8 +307,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                                                  length: self.method.keyLength)
                 self.recvNonce = SSNonce()
                 let plainLength = 1 + 8 + saltLength + 2
-                StreamRead.exactly(self.conn, plainLength + self.method.cipher.tagLength,
-                                   queue: self.queue) { result in
+                StreamRead.exactly(stream: self.transport,
+                                   plainLength + self.method.cipher.tagLength) { result in
                     self.reading = false
                     switch result {
                     case .failure(let e):

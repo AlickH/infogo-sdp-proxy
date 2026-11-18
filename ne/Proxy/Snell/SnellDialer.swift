@@ -499,22 +499,24 @@ final class SnellConnection: @unchecked Sendable {
     /// 在 ShadowTLS 之上承载 Snell。Snell 的 AEAD/帧逻辑不变，只把底层字节流
     /// 从 NWConnection 换成 ShadowTLSStream。
     static func connectShadowTLS(config: SnellConfig, pluginHost: String,
-                                 pluginPassword: String, skipVerify: Bool,
+                                 pluginPassword: String, version: Int,
+                                 skipVerify: Bool,
                                  host: String, port: UInt16,
                                  timeout: TimeInterval) throws -> SnellConnection {
         let semaphore = DispatchSemaphore(value: 0)
-        let box = SnellBox<(ShadowTLSStream?, Error?)>((nil, nil))
-        _ = ShadowTLSStream(host: config.server, port: config.port,
-                            sni: pluginHost, password: pluginPassword,
-                        skipVerify: skipVerify,
-                        queue: DispatchQueue(label: "com.alick.sdp.snell.shadowtls"),
-                        completion: { result in
-            switch result {
-            case .success(let stream): box.value = (stream, nil)
-            case .failure(let error): box.value = (nil, error)
-            }
-            semaphore.signal()
-        })
+        let box = SnellBox<(ProxyStream?, Error?)>((nil, nil))
+        ShadowTLSStream.connect(
+            host: config.server, port: config.port,
+            sni: pluginHost, password: pluginPassword,
+            version: version, skipVerify: skipVerify,
+            queue: DispatchQueue(label: "com.alick.sdp.snell.shadowtls"),
+            completion: { result in
+                switch result {
+                case .success(let stream): box.value = (stream, nil)
+                case .failure(let error): box.value = (nil, error)
+                }
+                semaphore.signal()
+            })
         if semaphore.wait(timeout: .now() + timeout) == .timedOut {
             throw SnellError.transport("ShadowTLS 连接超时")
         }
@@ -1236,6 +1238,7 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
     private struct ShadowTLSConfig {
         let host: String
         let password: String
+        let version: Int
         let skipVerify: Bool
     }
 
@@ -1252,9 +1255,9 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         }
         guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else { return nil }
         if !obfs.isEmpty { return "snell shadow-tls 不能与 simple-obfs 叠加" }
-        let version = Int((opts["version"] ?? "2").trimmingCharacters(in: .whitespaces)) ?? 2
-        guard version == 3 else {
-            return "snell shadow-tls version=\(version)（只支持 v3）"
+        let versionText = (opts["version"] ?? "2").trimmingCharacters(in: .whitespaces)
+        guard let version = Int(versionText), (1...3).contains(version) else {
+            return "snell shadow-tls version=\(versionText.isEmpty ? "?" : versionText)（只支持 v1/v2/v3）"
         }
         let host = (opts["host"] ?? opts["sni"] ?? "").trimmingCharacters(in: .whitespaces)
         let password = opts["password"] ?? ""
@@ -1287,7 +1290,9 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             let host = (shadowOpts["host"] ?? shadowOpts["sni"] ?? "")
                 .trimmingCharacters(in: .whitespaces)
             let password = shadowOpts["password"] ?? ""
-            return ShadowTLSConfig(host: host, password: password,
+            let version = Int((shadowOpts["version"] ?? "2")
+                .trimmingCharacters(in: .whitespaces)) ?? 2
+            return ShadowTLSConfig(host: host, password: password, version: version,
                                    skipVerify: shadowOpts.bool("skip-cert-verify"))
         }()
 
@@ -1373,6 +1378,7 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
                     connection = try SnellConnection.connectShadowTLS(
                         config: config, pluginHost: shadowTLS.host,
                         pluginPassword: shadowTLS.password,
+                        version: shadowTLS.version,
                         skipVerify: shadowTLS.skipVerify,
                         host: targetHost, port: targetPort, timeout: 15)
                 } else {

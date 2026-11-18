@@ -87,6 +87,10 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
 
 /// ShadowTLS 握手拿到的 ServerHello random（32 字节）。
 @property (nonatomic, readonly, copy, nullable) NSData *serverRandom;
+
+/// ShadowTLS v1/v2 的 plain 握手期间从 socket 读到的全部原始字节。
+/// v2 用它算第一段 payload 的 8 字节 HMAC-SHA1 前缀（服务端用同样的哈希）。
+@property (nonatomic, readonly, copy, nullable) NSData *plainHandshakeReceivedBytes;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 发送明文字节（内部按 TLS 记录分片）。completion 在真正写入 socket 后执行。

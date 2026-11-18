@@ -333,6 +333,26 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
         }
     }
 
+    if (options.maxTLSVersion.length > 0) {
+        int maxVersion = 0;
+        if ([options.maxTLSVersion isEqualToString:@"1.2"]) {
+            maxVersion = TLS1_2_VERSION;
+        } else if ([options.maxTLSVersion isEqualToString:@"1.3"]) {
+            maxVersion = TLS1_3_VERSION;
+        } else {
+            if (error) {
+                *error = BTLError(BoringTLSErrorConfig,
+                                  @"maxTLSVersion 只支持 1.2 / 1.3");
+            }
+            return nil;
+        }
+        if (SSL_CTX_set_max_proto_version(_ctx, maxVersion) != 1) {
+            ERR_clear_error();
+            if (error) { *error = BTLError(BoringTLSErrorConfig, @"设置 TLS 最高版本失败"); }
+            return nil;
+        }
+    }
+
     BOOL hasCert = options.clientCertificatePEM.length > 0;
     BOOL hasKey = options.clientPrivateKeyPEM.length > 0;
     if (hasCert != hasKey) {

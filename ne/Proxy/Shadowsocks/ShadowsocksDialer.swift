@@ -15,6 +15,8 @@ import Network
 ///
 /// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有）；simple-obfs / v2ray-plugin
 /// 走本文件的原生包装层，其它未实现 plugin 由 `supports(config:)` 明确拒绝。
+/// 经典 AEAD 与 SS2022 都基于 ProxyStream：插件层（以及 kcptun / shadow-tls）
+/// 包在底层字节流外，SS 加密负责把地址与载荷写进这条流。
 ///
 /// `plugin: kcptun`（或显式的 `kcptun-server`）时，SS 的 TCP 字节流改走本机
 /// `KCPTunStream`：kcptun 客户端 → kcptun 服务端 → ss 服务端。此时
@@ -25,7 +27,7 @@ enum SSPluginPlan: Equatable {
     case none
     case simpleObfs(mode: String, host: String)
     case v2ray(host: String, path: String, tls: Bool, skipVerify: Bool, mux: Bool)
-    case shadowTLS(host: String, password: String, skipVerify: Bool)
+    case shadowTLS(host: String, password: String, version: Int, skipVerify: Bool)
     case kcptun
     case unsupported(String)
 }
@@ -116,10 +118,11 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                           mux: mux)
         }
         if plugin == "shadow-tls" {
-            let version = Int((opts["version"] ?? config["version"] ?? "2")
-                .trimmingCharacters(in: .whitespaces)) ?? 2
-            guard version == 3 else {
-                return .unsupported("shadow-tls version=\(version)（只支持 v3）")
+            let versionText = (opts["version"] ?? config["version"] ?? "2")
+                .trimmingCharacters(in: .whitespaces)
+            guard let version = Int(versionText), (1...3).contains(version) else {
+                return .unsupported(
+                    "shadow-tls version=\(versionText.isEmpty ? "?" : versionText)（只支持 v1/v2/v3）")
             }
             let host = (opts["host"] ?? opts["sni"] ?? "")
                 .trimmingCharacters(in: .whitespaces)
@@ -130,7 +133,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             // skip=false 时由 ShadowTLS 的 plain TLS 握手校验证书链 + SNI 主机名
             // （链用系统信任链、签名用证书公钥，见 RealityTLS.mm plain 模式）。
             let skip = opts.bool("skip-cert-verify") || config.bool("skip-cert-verify")
-            return .shadowTLS(host: host, password: password, skipVerify: skip)
+            // v1/v2 的握手对象是真实站点；skip=false 时同样走证书链/主机名校验。
+            return .shadowTLS(host: host, password: password,
+                              version: version, skipVerify: skip)
         }
         return .unsupported(plugin)
     }
@@ -144,21 +149,16 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         guard !password.isEmpty else { return false }
         if let modern = Shadowsocks2022Method(name: name) {
             guard modern.decodePSKs(password) != nil else { return false }
-            // simple-obfs / v2ray-plugin 当前只接在经典 AEAD 的字节流外；
-            // SS2022 的 stream 直接绑 NWConnection，不能套这些插件。
-            if case .none = plan {} else { return false }
+            // SS2022 的字节流已经改成基于 ProxyStream：simple-obfs /
+            // v2ray-plugin / kcptun / shadow-tls 这些「底层字节流包装层」可以
+            // 直接叠在 SS2022 外面（客户端先插件握手，再写 SS2022 salt/头块）。
         } else if ShadowsocksMethod(name: name) == nil {
             return false
         }
         // `udp-over-tcp` 建在同一条 SS TCP 流上（目标换成 UOT magic 地址），
-        // 因此 plugin / kcptun 包装层不冲突。SS2022 的流实现直接绑 NWConnection，
-        // 还没有可用的通用 ProxyStream，这个组合在注册阶段明确拒绝，不会在
-        // 运行期悄悄退回经典 UDP。
+        // 因此 plugin / kcptun 包装层不冲突，SS2022 也走同一条加密 TCP 流。
         let uot = SSUOTSettings.parse(config: config)
-        if uot.enabled {
-            if uot.error != nil { return false }
-            if Shadowsocks2022Method(name: name) != nil { return false }
-        }
+        if uot.enabled, uot.error != nil { return false }
         // kcptun 既可能是 plugin: kcptun，也可能是界面的 kcptun-server 显式字段。
         // 必须在普通 SS 分支之前判断，否则显式 kcptun 会被当成直连 SS。
         if KCPTunOptions.isEnabled(config: config) {
@@ -202,7 +202,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
 #if !SHADOWTLS_DISABLED
     private func connectShadowTLS(host: String, pluginPassword: String,
-                                  skipVerify: Bool,
+                                  version: Int, skipVerify: Bool,
                                   targetHost: String, targetPort: UInt16,
                                   queue: DispatchQueue,
                                   completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -210,9 +210,10 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
             return
         }
-        ShadowTLSStream(host: server, port: port, sni: host,
-                        password: pluginPassword, skipVerify: skipVerify,
-                        queue: queue) { [weak self] result in
+        ShadowTLSStream.connect(host: server, port: port, sni: host,
+                                password: pluginPassword, version: version,
+                                skipVerify: skipVerify,
+                                queue: queue) { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
@@ -229,8 +230,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
-    /// 在已有底层流上做经典 ShadowSocks 握手（Surge underlying-proxy）。
-    /// SS2022 的流实现绑定了 NWConnection，暂不支持 connect-over。
+    /// 在已有底层流上做 Shadowsocks 握手（Surge underlying-proxy）。
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -241,12 +241,12 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         }
         if case .none = pluginPlan {} else {
             base.cancel()
-            completion(.failure(DialerError.badConfig("ss 的 simple-obfs/v2ray-plugin 传输不支持链式拨号")))
+            completion(.failure(DialerError.badConfig("ss 的插件传输不支持链式拨号")))
             return
         }
-        guard modern == nil, classic != nil else {
+        guard classic != nil || modern != nil else {
             base.cancel()
-            completion(.failure(DialerError.badConfig("ss2022/未知加密不支持链式拨号")))
+            completion(.failure(DialerError.badConfig("未知 ss 加密不支持链式拨号")))
             return
         }
         startShadowsocks(over: base, host: host, port: targetPort,
@@ -258,8 +258,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
         if uot.enabled {
             // UOT：用 SS 加密的 TCP 流连到 magic 目标，再按 sing-box UOT 帧承载
-            // 数据报。走 connect() 而不是直连，插件 / kcptun 包装层自然适用。
-            guard uot.error == nil, modern == nil,
+            // 数据报。走 connect() 而不是直连，插件 / kcptun / SS2022 自然适用
+            // （UOT 帧跑在 SS2022 加密流里，不是 SS2022 的 UDP 包格式）。
+            guard uot.error == nil,
                   let magic = ShadowsocksUOT.magicHost(version: uot.version)
             else { return nil }
             let box = UOTStreamBox()
@@ -335,7 +336,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                          targetHost: host, targetPort: targetPort, queue: queue,
                          completion: completion)
             return
-        case .shadowTLS(let pluginHost, let pluginPassword, let skipVerify):
+        case .shadowTLS(let pluginHost, let pluginPassword, let version, let skipVerify):
 #if SHADOWTLS_DISABLED
             // 独立自检脚本不链接 RealityTLS/ShadowTLS；生产 target 永远走下面分支。
             completion(.failure(DialerError.badConfig(
@@ -343,8 +344,8 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             return
 #else
             connectShadowTLS(host: pluginHost, pluginPassword: pluginPassword,
-                             skipVerify: skipVerify, targetHost: host,
-                             targetPort: targetPort, queue: queue,
+                             version: version, skipVerify: skipVerify,
+                             targetHost: host, targetPort: targetPort, queue: queue,
                              completion: completion)
             return
 #endif
@@ -360,27 +361,6 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                if let modern = self.modern {
-                    guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
-                        conn.cancel()
-                        completion(.failure(DialerError.badConfig("目标地址过长")))
-                        return
-                    }
-                    guard let psks = modern.decodePSKs(self.password) else {
-                        conn.cancel()
-                        completion(.failure(DialerError.badConfig(
-                            "ss2022 的 password 必须是 \(modern.keyLength) 字节的 base64 PSK（多用户用冒号分隔）")))
-                        return
-                    }
-                    let stream = Shadowsocks2022Stream(conn: conn, psks: psks,
-                                                       method: modern, target: addr,
-                                                       queue: queue)
-                    stream.start { err in
-                        if let err { completion(.failure(err)) }
-                        else { completion(.success(stream)) }
-                    }
-                    return
-                }
                 self.startShadowsocks(over: NWConnectionStream(conn), host: host,
                                       port: targetPort, queue: queue,
                                       completion: completion)
@@ -392,11 +372,6 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                                    targetHost: String, targetPort: UInt16,
                                    queue: DispatchQueue,
                                    completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        guard modern == nil else {
-            completion(.failure(DialerError.badConfig(
-                "simple-obfs 当前只支持经典 AEAD，不支持 ss2022")))
-            return
-        }
         ProxyTransport.connect(server: server, port: port, tls: nil, queue: queue) { result in
             switch result {
             case .failure(let error):
@@ -423,11 +398,6 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                               targetHost: String, targetPort: UInt16,
                               queue: DispatchQueue,
                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        guard modern == nil else {
-            completion(.failure(DialerError.badConfig(
-                "v2ray-plugin 当前只支持经典 AEAD，不支持 ss2022")))
-            return
-        }
         var tls: ProxyTLS?
         if useTLS {
             var name = pluginHost
@@ -459,6 +429,8 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// 在底层字节流上做 SS 握手：经典 AEAD 与 SS2022 共用同一个入口，
+    /// 所以 `底层流` 是 NWConnection 还是插件/kcptun/shadow-tls 包装都无关。
     private func startShadowsocks(over transport: ProxyStream, host: String,
                                   port: UInt16, queue: DispatchQueue,
                                   completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
@@ -467,22 +439,30 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
-        guard modern == nil else {
-            // Shadowsocks2022Stream 直接绑在 NWConnection 上；kcptun /
-            // simple-obfs / v2ray-plugin 包装层当前只接经典 AEAD。
-            transport.cancel()
-            completion(.failure(DialerError.badConfig(
-                "kcptun 传输暂不支持 ss2022（原生只实现经典 AEAD 叠在 kcptun 上）")))
-            return
-        }
-        guard let classic else {
+        let stream: ProxyStream
+        let start: (@escaping @Sendable (Error?) -> Void) -> Void
+        if let modern {
+            guard let psks = modern.decodePSKs(password) else {
+                transport.cancel()
+                completion(.failure(DialerError.badConfig(
+                    "ss2022 的 password 必须是 \(modern.keyLength) 字节的 base64 PSK（多用户用冒号分隔）")))
+                return
+            }
+            let ss2022 = Shadowsocks2022Stream(transport: transport, psks: psks,
+                                               method: modern, target: addr, queue: queue)
+            stream = ss2022
+            start = { ss2022.start(completion: $0) }
+        } else if let classic {
+            let ss = ShadowsocksStream(transport: transport, password: password,
+                                       method: classic, target: addr, queue: queue)
+            stream = ss
+            start = { ss.start(completion: $0) }
+        } else {
             transport.cancel()
             completion(.failure(DialerError.badConfig("不支持的 ss 加密方式")))
             return
         }
-        let stream = ShadowsocksStream(transport: transport, password: password,
-                                       method: classic, target: addr, queue: queue)
-        stream.start { err in
+        start { err in
             if let err { completion(.failure(err)) }
             else { completion(.success(stream)) }
         }
