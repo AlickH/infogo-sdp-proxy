@@ -1,5 +1,5 @@
 #!/bin/bash
-# Snell 大流量 / 半关闭回归：真实 mihomo snell inbound（v1-v6，v6 unshaped）+ 本机 TCP echo。
+# Snell 大流量 / 半关闭 / obfs 回归：真实 mihomo snell inbound（v1-v6，v6 unshaped；v1-v5 × simple-obfs http/tls）+ 本机 TCP echo。
 #
 # 与 run-snell-native-selftest.sh 的区别：那边是「小包 + 1MB 顺序回显」；
 # 这里专门压大流量（默认 8MB，可与 64KB 组合）并验证半关闭：
@@ -123,5 +123,88 @@ for version in $VERSIONS; do
     run_version "$version"
 done
 
+# ── simple-obfs / modes 覆盖 ──────────────────────────────────────────
+# Snell v1–v5 支持 simple-obfs（http / tls）；v6 用 PSK 派生流量整形替代 obfs，
+# 只支持 mode=unshaped（mihomo 还有 default/unsafe-raw，本实现明确拒绝）。
+# 这里对 v1–v5 × {http, tls} 各跑一次 64KB 回显，再做一次 obfs 不匹配负向。
+run_obfs() {
+    local version="$1" obfs="$2" port="$3"
+    local config="$D/obfs-v$version-$obfs.yaml" log="$D/obfs-v$version-$obfs.log"
+    cat > "$config" <<EOF
+log-level: info
+mode: rule
+listeners:
+  - name: snell-obfs
+    type: snell
+    listen: 127.0.0.1
+    port: $port
+    psk: $PSK
+    version: $version
+    obfs-opts:
+      mode: $obfs
+      host: bing.com
+rules:
+  - MATCH,DIRECT
+EOF
+    "$MIHOMO" -d "$D/mihomo-home" -f "$config" > "$log" 2>&1 &
+    SERVER_PID=$!
+    for _ in $(seq 1 300); do
+        grep -q "Snell\[snell-obfs\] inbound listening" "$log" 2>/dev/null && break
+        sleep 0.05
+    done
+    grep -q "Snell\[snell-obfs\] inbound listening" "$log" \
+        || { echo "mihomo v$version obfs=$obfs 启动失败"; cat "$log"; exit 1; }
+    echo "==> snell v$version obfs=${obfs}（64KB 回显）"
+    SNELL_PORT="$port" SNELL_PSK="$PSK" SNELL_VERSION="$version" \
+        SNELL_OBFS="$obfs" SNELL_OBFS_HOST=bing.com \
+        SNELL_FLOW_SIZE=65536 "$D/probe"
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+}
+
+for version in 1 2 3 4 5; do
+    for obfs in http tls; do
+        run_obfs "$version" "$obfs" "$(free_tcp_port)"
+    done
+done
+
+# 负向：服务端 obfs=tls、客户端按 http 连，必须明确失败（不能静默直通）。
+NEG_PORT="$(free_tcp_port)"
+NEG_CONFIG="$D/obfs-negative.yaml"
+cat > "$NEG_CONFIG" <<EOF
+log-level: info
+mode: rule
+listeners:
+  - name: snell-obfs
+    type: snell
+    listen: 127.0.0.1
+    port: $NEG_PORT
+    psk: $PSK
+    version: 4
+    obfs-opts:
+      mode: tls
+      host: bing.com
+rules:
+  - MATCH,DIRECT
+EOF
+"$MIHOMO" -d "$D/mihomo-home" -f "$NEG_CONFIG" > "$D/obfs-negative.log" 2>&1 &
+SERVER_PID=$!
+for _ in $(seq 1 300); do
+    grep -q "Snell\[snell-obfs\] inbound listening" "$D/obfs-negative.log" 2>/dev/null && break
+    sleep 0.05
+done
+if SNELL_PORT="$NEG_PORT" SNELL_PSK="$PSK" SNELL_VERSION=4 SNELL_OBFS=http \
+    SNELL_OBFS_HOST=bing.com SNELL_FLOW_SIZE=65536 "$D/probe" > "$D/obfs-negative-probe.log" 2>&1; then
+    echo "FAIL snell obfs 不匹配竟然打通了"; cat "$D/obfs-negative-probe.log"; exit 1
+fi
+grep -q "FAIL" "$D/obfs-negative-probe.log" \
+    || { echo "FAIL snell obfs 负向没有明确报错"; cat "$D/obfs-negative-probe.log"; exit 1; }
+echo "PASS snell obfs 不匹配明确失败"
+kill "$SERVER_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+
 echo
 echo "PASS Snell 大流量/半关闭回归（v$VERSIONS × $FLOW_BYTES + $HALFCLOSE_BYTES 字节，mihomo snell inbound）"
+echo "PASS Snell obfs（v1–v5 × http/tls 64KB 回显 + 不匹配负向）+ v6 unshaped"

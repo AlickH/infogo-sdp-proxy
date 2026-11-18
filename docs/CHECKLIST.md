@@ -62,14 +62,14 @@
 - [x] XHTTP stream-up
 - [x] XHTTP 1MB 流控修复（10/10）
 - [x] XHTTP 4MB stream-up（1/1）
-- [ ] XHTTP xmux / 连接复用
-- [ ] `xhttp-opts.headers`
+- [x] XHTTP xmux / 连接复用（reuse-settings：max-connections/max-concurrency/c-max-reuse-times/h-max-request-times/h-max-reusable-secs/h-keep-alive-period；多路复用 H2、逐 stream 窗口/流控、PING 保活；真实 Xray 服务端计数断言：maxc=1 并发10→1 连接、maxc=2→2、maxConcurrency=2→5 连接、cMax/hMax/可复用窗口/保活均生效；1MB flaky 根因=响应结束后 RST 被当致命，已修；`scripts/run-vless-xhttp-selftest.sh` 135 PASS）
+- [x] `xhttp-opts.headers`（自定义 headers + Host 覆盖，三种 mode 都生效；服务端 xhttpSettings.host 校验 + 转发器原始字节抓到自定义头；CRLF/非法头名拒绝）
 - [ ] REALITY + h2 / httpupgrade 独立 E2E
 - [x] ECH（VLESS + ECH：真实协议头 E2E，ECH_ACCEPTED=1 + 32/1200B 回显 + 负向；`scripts/run-tls-mtls-ech-selftest.sh`）
 - [ ] client-fingerprint
 - [ ] ShadowTLS / Restls / JLS / TLSMirror
-- [ ] vision 下 UDP
-- [ ] XHTTP 自定义 headers
+- [x] vision 下 UDP（按 Xray 语义走 XUDP over mux.cool；flow=xtls-rprx-vision-udp443 放行 UDP/443；真实 Xray E2E 32/1200/8192B + UDPFlow 回程 + 负向，`scripts/run-vless-vision-udp-selftest.sh`）
+- [x] XHTTP 自定义 headers（同上 `xhttp-opts.headers`；明文 h2c 也放行并做了可观测性 E2E）
 
 ### Trojan
 
@@ -104,7 +104,8 @@
 - [x] Snell ShadowTLS v3（需 `skip-cert-verify`；目标站点证书链未实现）
 - [ ] Snell Restls
 - [ ] Snell UUID over ShadowTLS
-- [ ] Snell 剩余 obfs/模式
+- [x] Snell obfs（v1–v5 × simple-obfs http/tls 64KB 回显 + obfs 不匹配负向；`scripts/run-snell-flow-selftest.sh` 含大流量/半关闭/obfs 矩阵）
+- [!] Snell v6 mode=default / unsafe-raw：mihomo 支持但本实现只做 unshaped（流量整形/帧格式差异大），配置在 supports() 明确拒绝
 - [x] Snell 大流量/半关闭回归（v1–v6 × 8MB 并发收发 + 64KB/8MB 半关闭，真实 mihomo snell inbound；`scripts/run-snell-flow-selftest.sh`）
 
 ### QUIC 系
@@ -154,7 +155,11 @@
 - [ ] WireGuard AmneziaWG / 多 peer / ip-stack 选项
 - [ ] Tailscale exit node / accept-routes 选项
 - [ ] ZeroTier orbit / identity 选项
-- [ ] OpenVPN 剩余选项
+- [x] OpenVPN cipher/data-ciphers 协商 + CBC 数据通道（AES-256-CBC + SHA1，真实 OpenVPN 2.7.9 服务端 E2E）
+- [x] OpenVPN peer-info / handshake-timeout / tran-window / tun-mtu（OCC）真实 E2E；dev/ip-stack/remote-dns-resolve/未知键明确拒绝（`scripts/run-openvpn-options-selftest.sh` 20 项 + `run-openvpn-selftest.sh` 42 PASS）
+- [ ] OpenVPN data-ciphers-fallback 真实 E2E（实现已有，但需要 pre-2.5 旧服务端；2.6+ NCP 服务端不会走该分支）
+- [ ] OpenVPN ping / ping-restart / username+password(auth-user-pass) / compress 独立 E2E（实现已有，缺真实服务端证据）
+- [ ] OpenVPN mihomo BasicOption（interface-name/tfo/mptcp/routing-mark/ip-version）与 client.ovpn 其它指令（fragment/route-nopull 等）：未实现，配置键明确拒绝
 - [x] direct / dns / reject 控制面等价
 - [ ] rematch outbound
 
@@ -163,8 +168,8 @@
 - [x] ws `headers` / early data 细节（Clash map 与 Xray 形态 headers、Host 覆盖、`max-early-data`+`early-data-header-name` 与 path `?ed=` 三形态；VLESS/VMess 真实 ws E2E + 负向，`scripts/run-ws-headers-selftest.sh`；Trojan 共用 TransportLayer 未单独 E2E）
 - [x] grpc `user-agent` / `ping`（HTTP/2 UA 覆盖、空闲 PING+ACK 超时断流；真实 h2c 服务端 E2E，`scripts/run-grpc-opts-selftest.sh`）
 - [x] grpc gun 连接池 `max-connections` / `min-streams` / `max-streams`（H2 连接复用、并发 stream 上限、min-streams 生效、空闲关闭/断线自愈、池身份含 TLS 形态；真实 VLESS+VMess grpc inbound E2E + 计数 h2c 服务端，`scripts/run-grpc-pool-selftest.sh` 39 PASS；默认无 pool 参数路径零变化）
-- [ ] h2/httpupgrade 全协议覆盖
-- [ ] XHTTP xmux / 连接复用
+- [x] h2/httpupgrade 全协议覆盖（VLESS/VMess/Trojan 三种协议的 h2 与 httpupgrade 都有真实 sing-box v2ray transport E2E：VLESS `scripts/run-vless-h2-httpupgrade-selftest.sh`、VMess `scripts/run-vmess-h2-httpupgrade-selftest.sh`、Trojan 在 `run-trojan-transport-selftest.sh` 内；1200/8192/65536B 回显 + 错误 path 负向；注：Xray 已移除 h2 传输、mihomo 只有 ws/grpc，真实 h2/httpupgrade 服务端用 sing-box）
+- [x] XHTTP xmux / 连接复用（详见 §1 VLESS：reuse-settings 全字段真实计数 E2E）
 - [ ] REALITY 全协议接线（当前只有 VLESS 完整）
 - [ ] ShadowTLS v3 全协议接线（当前只有 SS）
 - [x] ShadowTLS v1/v2（SS 与 Snell 插件共用；v1 需 BORING_TLS 构建（生产 SDPNE 已定义），v1 是无认证的历史协议；真实 mihomo v1/v2/v3 E2E）
@@ -182,7 +187,8 @@
 - [ ] ShadowQUIC `udp-over-stream` / DATAGRAM
 - [x] `dialer-proxy` 解析 / 环路检测（节点级 + 组级继承；值可指向策略组，连接时按组当前选中成员展开并递归；自引用/A↔B 环/不存在策略/深度>8 明确 badConfig；真实 3 进程 mihomo E2E：SS 前置→VLESS 出口回显 + A→B 转发日志，`scripts/run-dialer-proxy-selftest.sh` 30 PASS；组级 dialer-proxy 是本项目兼容扩展，mihomo 上游禁止组级）
 - [x] `underlying-proxy` 全协议链式（connectOver：HTTP 明文/SOCKS5/SS 经典+2022/Trojan tcp/AnyTLS/Snell/GostRelay/VLESS tcp·ws·grpc·h2；组级继承；测速走链；其余协议与变体明确拒绝；UDP 链式未实现且明确丢弃不直连）
-- [ ] `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version`
+- [x] `interface-name` / `ip-version`（socks5/http/trojan + DIRECT：NWParameters.requiredInterface 绑卡、mihomo 5 值 ip-version；真实 mihomo inbound + echo 64/1200B E2E，`scripts/run-net-options-selftest.sh` 54 参数级 + 23 E2E PASS；其它协议未接线、链式/UDP 组合明确拒绝）
+- [x] `tfo` / `mptcp` / `routing-mark` 在 macOS 明确拒绝（平台实测证据：NWParameters.allowFastOpen 连接永远停在 preparing；只设 TCPOptions.enableFastOpen 时 netstat TFO 计数全 0；MPTCP 无 multipath entitlement 且 netstat MPTCP attempt=0；macOS 无 SO_MARK；都在注册/建连阶段报错，不静默忽略）
 
 ## 3. UDP 覆盖
 
