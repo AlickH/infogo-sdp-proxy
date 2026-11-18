@@ -49,6 +49,10 @@ python3 "$WORK/echo.py" > "$WORK/echo.log" 2>&1 & ECHO_PID=$!
 for _ in $(seq 1 50); do grep -q ready "$WORK/echo.log" 2>/dev/null && break; sleep 0.05; done
 
 echo "==> 编译 Trojan 传输探针"
+FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
+    -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o"
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -69,6 +73,8 @@ extension ProxyDialer {
 }
 EOF
 swiftc -O -swift-version 5 -parse-as-library \
+    -import-objc-header Tools/RealitySelfTest/bridge.h \
+    -I ne/Proxy/Reality -F "$FW" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
@@ -80,9 +86,10 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
-    ne/Proxy/Trojan/TrojanDialer.swift \
+    ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
+    "$D/RealityTLS.o" \
     Tools/TrojanTransportSelfTest.swift \
-    -framework Foundation -framework Network -framework Security \
+    -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
     -o "$D/probe"
 
 run_case() {
