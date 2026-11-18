@@ -37,6 +37,29 @@ import Network
 /// GlobalID 做 NAT 复用。mux 也开着时挂在同一条复用连接上，否则为这个
 /// 关联单独拨一条 mux 连接（与 mihomo/xray 的 xudp 用法一致）。
 /// XUDP 没有实现时的老路径不变：没有 xudp 的节点 UDP 仍然丢弃（引擎会打日志）。
+/// xhttp 客户端统计（线程安全；池/连接共用一个盒子）。
+final class VLESSXHTTPStatsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var created = 0
+    private var requests = 0
+    private var closed = 0
+    private var reused = 0
+
+    func connectionCreated() { lock.lock(); created += 1; lock.unlock() }
+    func requestIssued() { lock.lock(); requests += 1; lock.unlock() }
+    func connectionClosed() { lock.lock(); closed += 1; lock.unlock() }
+    func connectionReused() { lock.lock(); reused += 1; lock.unlock() }
+
+    func snapshot() -> VLESSDialer.XHTTPStats? {
+        lock.lock(); defer { lock.unlock() }
+        guard created > 0 else { return nil }
+        return VLESSDialer.XHTTPStats(connectionsCreated: created,
+                                      requestsIssued: requests,
+                                      connectionsClosed: closed,
+                                      connectionsReused: reused)
+    }
+}
+
 final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["vless"] }
 
@@ -129,8 +152,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         let flow = (config["flow"] ?? "").lowercased()
+        let vision = flow == "xtls-rprx-vision"
+            || flow == "xtls-rprx-vision-udp443"
         // mux 与 vision 的 Direct 互斥：mux 帧不是内层 TLS，不能进 Direct 路径。
-        if muxConfig(config: config, maps: maps).enabled, flow == "xtls-rprx-vision" {
+        if muxConfig(config: config, maps: maps).enabled, vision {
             return false
         }
         if network == "xhttp" {
@@ -141,7 +166,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if realityConfig(config: config, maps: maps) != nil {
             // REALITY 的 ws / grpc / h2 / httpupgrade 与裸 tcp 都在原生范围。
             // vision 只对裸 tcp 有意义，这种组合交给 connect 明确报错。
-            guard flow.isEmpty || flow == "xtls-rprx-vision" else { return false }
+            guard flow.isEmpty || vision else { return false }
             return true
         }
         // 非 REALITY：保持原来的范围（无 flow、无 reality-opts）
@@ -179,6 +204,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let method: String
         let noGRPCHeader: Bool
         let mode: String
+        /// `xhttp-opts.headers`（Host 已从列表里摘出，见 xhttpOptions）。
+        let headers: [(String, String)]
+    }
+
+    /// xhttp 客户端统计（自检/诊断用；也用来验证 xmux 复用是否真的发生）。
+    struct XHTTPStats {
+        let connectionsCreated: Int
+        let requestsIssued: Int
+        let connectionsClosed: Int
+        let connectionsReused: Int
     }
 
     /// XHTTP 的实际模式。空/auto 按 Xray 语义解析：
@@ -207,12 +242,41 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if reality && mode != "stream-one" {
             return "vless xhttp 的 REALITY 目前只实现 stream-one，mode=\(mode) 未实现"
         }
-        if !config.bool("tls") && !reality {
-            return "vless xhttp 需要 TLS/REALITY；无 TLS 未实现"
+        // 无 TLS 的 h2c 是 Xray xhttp 支持的形态（服务端
+        // "server can handle both plaintext HTTP/1.1 and h2c"），保留。
+        // headers：任意头 + Host 覆盖；含 CRLF 的注入形态明确拒绝。
+        for key in opts.keys where key.hasPrefix("headers.") {
+            let name = String(key.dropFirst("headers.".count))
+            let value = opts[key] ?? ""
+            if name.isEmpty { return "xhttp-opts.headers 有空头名" }
+            if name.contains(":") || name.contains(" ")
+                || name.utf8.contains(0x0D) || name.utf8.contains(0x0A) {
+                return "xhttp-opts.headers 头名非法：\(name)"
+            }
+            if value.utf8.contains(0x0D) || value.utf8.contains(0x0A) {
+                return "xhttp-opts.headers 的 \(name) 值含换行"
+            }
         }
-        // headers 在 Profile.maps 里是扁平编码（`headers.<Name>`）。
-        if opts.keys.contains(where: { $0.hasPrefix("headers.") }) {
-            return "vless xhttp 的 xhttp-opts.headers 未实现"
+        // 认得的选项：path/host/method/mode/no-grpc-header/headers.*/
+        // reuse-settings.*（xmux，见 xhttpReuseError）。其余（xray 的
+        // x-padding-*、session/seq placement、sc-*、download-settings、
+        // uplink-* 等）本轮没有实现，必须明确拒绝而不是静默忽略。
+        let recognizedFlat: Set<String> = ["path", "host", "method", "mode",
+                                           "no-grpc-header"]
+        for key in opts.keys.sorted() {
+            if key.hasPrefix("headers.") { continue }
+            if key.hasPrefix("reuse-settings.") { continue }
+            if xhttpReuseKeys.contains(key) { continue }
+            if recognizedFlat.contains(key) { continue }
+            return "vless xhttp 不支持 xhttp-opts.\(key)（未实现）"
+        }
+        if let reuseError = xhttpReuseError(maps: maps) { return reuseError }
+        let reuse = xhttpReuseEnabled(maps: maps)
+        if reuse, reality {
+            return "vless REALITY + xmux（reuse-settings）未实现"
+        }
+        if reuse, muxConfig(config: config, maps: maps).enabled {
+            return "vless xhttp 的 xmux 与 mux 不能同时启用（mux 在 xhttp 上未实现）"
         }
         return nil
     }
@@ -240,10 +304,83 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let method = (opts["method"] ?? config["xhttp-method"] ?? "POST")
             .trimmingCharacters(in: .whitespaces).uppercased()
         let noGRPC = opts.bool("no-grpc-header") || config.bool("xhttp-no-grpc-header")
+        // headers 在 Profile.maps 里是扁平编码（`headers.X-Foo`）。
+        var headers: [(String, String)] = []
+        var headerHost: String?
+        for key in opts.keys.sorted() where key.hasPrefix("headers.") {
+            let name = String(key.dropFirst("headers.".count))
+            guard !name.isEmpty else { continue }
+            if name.lowercased() == "host" {
+                headerHost = opts[key]
+                continue
+            }
+            headers.append((name, opts[key] ?? ""))
+        }
+        // Host 覆盖（与 ws headers 语义一致）：改 :authority，不作为普通头发。
+        if let headerHost, !headerHost.trimmingCharacters(in: .whitespaces).isEmpty {
+            host = headerHost.trimmingCharacters(in: .whitespaces)
+        }
         return XHTTPOptions(path: path, host: host,
                             method: method.isEmpty ? "POST" : method,
                             noGRPCHeader: noGRPC,
-                            mode: xhttpMode(config: config, maps: maps, reality: reality))
+                            mode: xhttpMode(config: config, maps: maps, reality: reality),
+                            headers: headers)
+    }
+
+    /// mihomo 侧 xmux 配置名（xray JSON 里叫 xmux，字段同名驼峰转 kebab）。
+    static let xhttpReuseKeys = ["max-concurrency", "max-connections",
+                                 "c-max-reuse-times", "h-max-request-times",
+                                 "h-max-reusable-secs", "h-keep-alive-period"]
+
+    /// 是否配置了 reuse-settings（xmux）。空 map 也算启用：Xray 的 xmux
+    /// 存在但全 0 表示不限制复用，语义与「没配」不同。
+    static func xhttpReuseEnabled(maps: [String: [String: String]]) -> Bool {
+        let opts = maps["xhttp-opts"] ?? [:]
+        return opts.keys.contains { key in
+            key.hasPrefix("reuse-settings.") || xhttpReuseKeys.contains(key)
+        }
+    }
+
+    /// 解析 reuse-settings；只有调用方确认 xhttpReuseEnabled 后才调用。
+    static func xhttpReuseSettings(maps: [String: [String: String]])
+        -> VLESSXHTTPPool.Settings {
+        let opts = maps["xhttp-opts"] ?? [:]
+        func value(_ key: String) -> Int {
+            let raw = (opts["reuse-settings." + key] ?? opts[key] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            return Int(raw) ?? 0
+        }
+        return VLESSXHTTPPool.Settings(
+            maxConcurrency: value("max-concurrency"),
+            maxConnections: value("max-connections"),
+            cMaxReuseTimes: value("c-max-reuse-times"),
+            hMaxRequestTimes: value("h-max-request-times"),
+            hMaxReusableSecs: value("h-max-reusable-secs"),
+            keepAlivePeriod: value("h-keep-alive-period"))
+    }
+
+    /// reuse-settings 的取值校验：只支持单个非负整数（xray 的 "1-2" 区间
+    /// 写法没有实现，明确拒绝而不是静默当成 0）。
+    static func xhttpReuseError(maps: [String: [String: String]]) -> String? {
+        let opts = maps["xhttp-opts"] ?? [:]
+        for key in opts.keys.sorted() {
+            var sub: String?
+            if key.hasPrefix("reuse-settings.") {
+                sub = String(key.dropFirst("reuse-settings.".count))
+            } else if xhttpReuseKeys.contains(key) {
+                sub = key
+            }
+            guard let sub else { continue }
+            guard xhttpReuseKeys.contains(sub) else {
+                return "vless xhttp 不支持 xhttp-opts.reuse-settings.\(sub)（未实现）"
+            }
+            let raw = (opts[key] ?? "").trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty else { continue }
+            guard let number = Int(raw), number >= 0 else {
+                return "vless xhttp 的 reuse-settings.\(sub) 只支持非负整数：\(raw)"
+            }
+        }
+        return nil
     }
 
     /// ws early data 配置。平铺字段与 `ws-opts` 内字段都接受（mihomo 语义）。
@@ -276,6 +413,11 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let muxPoolLock = NSLock()
     private var muxPoolStorage: VLESSMuxPool?
 
+    /// xhttp 统计/池（懒创建）。
+    let xhttpStatsBox = VLESSXHTTPStatsBox()
+    private let xhttpPoolLock = NSLock()
+    private var xhttpPoolStorage: VLESSXHTTPPool?
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
@@ -292,7 +434,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         self.muxEnabled = mux.enabled
         self.muxConcurrency = mux.concurrency
         self.xudpEnabled = config.bool("xudp")
-        if mux.enabled, flow == "xtls-rprx-vision" {
+        if mux.enabled, flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
             self.muxConfigError = "mux 与 flow=xtls-rprx-vision 互斥（vision 的 Direct 切换要识别内层 TLS）"
         } else {
             self.muxConfigError = mux.error
@@ -329,6 +471,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
 
     /// mux 会话池计数（自检/诊断用）。
     var muxStats: VLESSMuxPool.Stats? { muxPool?.stats() }
+
+    /// xhttp 统计（自检/诊断用）。
+    var xhttpStats: XHTTPStats? { xhttpStatsBox.snapshot() }
+
+    /// 自检报告用：当前 flow 字符串。
+    var testFlowForReport: String { flow }
 
     /// 外层传输；空字符串按 tcp 处理。
     private var network: String {
@@ -398,14 +546,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 return
             }
         }
-        guard flow.isEmpty || flow == "xtls-rprx-vision" else {
+        guard flow.isEmpty || visionEnabled else {
             completion(.failure(DialerError.badConfig(
-                "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision）")))
+                "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision /"
+                + " xtls-rprx-vision-udp443）")))
             return
         }
-        if flow == "xtls-rprx-vision", network != "tcp" {
+        if visionEnabled, network != "tcp" {
             completion(.failure(DialerError.badConfig(
-                "flow=xtls-rprx-vision 只对裸 tcp 有效（xray 的 XTLS 只认直接接在"
+                "flow=\(flow) 只对裸 tcp 有效（xray 的 XTLS 只认直接接在"
                 + " TLS/REALITY 后面的连接），network=\(network) 不支持")))
             return
         }
@@ -422,17 +571,35 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                             completion: completion)
             return
         }
-        let addons = flow == "xtls-rprx-vision" ? VLESSAddons.vision : VLESSAddons.none
+        let addons = visionEnabled ? VLESSAddons.vision : VLESSAddons.none
         guard let header = VLESSRequest.encode(uuid: VLESSUUID.bytes(uuid) ?? [],
                                               command: 0x01, host: host, port: targetPort,
                                               addons: addons) else {
             completion(.failure(DialerError.badConfig("目标地址过长")))
             return
         }
+        // xmux（reuse-settings）：底层 H2 连接由池创建/复用，不再先拨一条
+        // 专用连接。
+        if network == "xhttp", Self.xhttpReuseEnabled(maps: maps) {
+            openXHTTPPooled(header: Data(header), queue: queue,
+                            completion: completion)
+            return
+        }
         openConnection(header: header, queue: queue, completion: completion)
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// vision（含 `-udp443` 变体）：Xray 侧 `xtls-rprx-vision` 与
+    /// `xtls-rprx-vision-udp443` 只在「是否放行 UDP/443」上有区别，线上
+    /// addons 里的 flow 都是 `xtls-rprx-vision`。
+    private var visionEnabled: Bool {
+        flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443"
+    }
+
+    private var visionAllowsUDP443: Bool {
+        flow == "xtls-rprx-vision-udp443"
+    }
 
     /// 能否在已有代理流上完成 VLESS 握手（dialer-proxy / underlying-proxy）。
     ///
@@ -540,10 +707,17 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        guard xudpEnabled, !server.isEmpty, port > 0 else { return nil }
+        guard !server.isEmpty, port > 0 else { return nil }
         guard muxConfigError == nil else { return nil }
-        // vision 链路不走 mux（见类注释），没有别的 UDP 形态。
-        guard flow.isEmpty else { return nil }
+        guard flow.isEmpty || visionEnabled else { return nil }
+        // vision 的 UDP 走 XUDP over mux.cool（Xray outbound 对
+        // flow=xtls-rprx-vision 的 UDP 请求自动改成 cmd=Mux、目标
+        // v1.mux.cool:666，body 是 XUDP 包），所以不需要 xudp 开关；
+        // 非 vision 仍然要求 xudp。
+        guard xudpEnabled || visionEnabled else { return nil }
+        // Xray 语义：vision 默认拒绝 UDP/443（QUIC），只有
+        // flow=xtls-rprx-vision-udp443 放行；这里必须拒绝而不是降级。
+        if visionEnabled, port == 443, !visionAllowsUDP443 { return nil }
         guard VLESSUUID.bytes(uuid) != nil else { return nil }
 
         let semaphore = DispatchSemaphore(value: 0)
@@ -556,7 +730,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         } else {
             // 只开了 xudp、没开 mux：这条 UDP 关联独占一条 mux 连接。
             let muxQueue = DispatchQueue(label: "vless.xudp")
-            openMuxConnection(queue: muxQueue) { [box] result in
+            let addons = visionEnabled ? VLESSAddons.vision : VLESSAddons.none
+            openMuxConnection(queue: muxQueue, addons: addons) { [box] result in
                 switch result {
                 case .success(let inner):
                     let session = VLESSMuxSession(inner: inner, queue: muxQueue,
@@ -588,6 +763,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// mux 连接：VLESS 请求头用 cmd=0x03，**不带地址**——Xray 服务端对 mux
     /// 命令按固定目标 v1.mux.cool 分发，多写的地址字节会被当成 mux 帧头。
     private func openMuxConnection(queue: DispatchQueue,
+                                   addons: [UInt8] = VLESSAddons.none,
                                    completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("vless 需要 server 与 port")))
@@ -602,7 +778,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         guard let header = VLESSRequest.encodeMux(uuid: uuidBytes,
-                                                 addons: VLESSAddons.none) else {
+                                                 addons: addons) else {
             completion(.failure(DialerError.badConfig("mux 请求头编码失败")))
             return
         }
@@ -707,7 +883,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 return
             }
             let uuidBytes = VLESSUUID.bytes(self.uuid) ?? []
-            let vision = (self.flow == "xtls-rprx-vision")
+            let vision = self.visionEnabled
             // VLESS 响应头在 vision 解帧之前，所以顺序是：TLS → 剥响应头 → vision
             let stripped = VLESSStream(inner: adapter)
             let body: ProxyStream
@@ -772,6 +948,174 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         return ([required], required)
     }
 
+    // MARK: xmux（xhttp-opts.reuse-settings）
+
+    /// 连接池懒创建：建连工厂与非 xmux 路径一致（TLS 走 ProxyTransport，
+    /// REALITY + xmux 在 supports()/connect() 已明确拒绝）。
+    private func xhttpPool(settings: VLESSXHTTPPool.Settings) -> VLESSXHTTPPool {
+        xhttpPoolLock.lock()
+        defer { xhttpPoolLock.unlock() }
+        if let pool = xhttpPoolStorage { return pool }
+        var tls = config.bool("tls")
+            ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
+        tls?.alpn = ["h2"]
+        let tlsOptions = tls
+        let server = self.server
+        let port = self.port
+        let pool = VLESSXHTTPPool(
+            settings: settings, stats: xhttpStatsBox,
+            queueLabel: "vless.xhttp",
+            factory: { baseQueue, done in
+                ProxyTransport.connectStream(server: server, port: port,
+                                             tls: tlsOptions, queue: baseQueue,
+                                             completion: done)
+            })
+        xhttpPoolStorage = pool
+        return pool
+    }
+
+    /// xmux 路径：把 VLESS 请求头发到第一条（stream-one）或上传（stream-up/
+    /// packet-up）请求的 body 上。
+    private func openXHTTPPooled(header: Data, queue: DispatchQueue,
+                                 completion: @escaping @Sendable
+                                 (Result<ProxyStream, Error>) -> Void) {
+        if let reason = Self.xhttpUnsupportedReason(config: config, maps: maps) {
+            completion(.failure(DialerError.badConfig(reason)))
+            return
+        }
+        let opts = Self.xhttpOptions(config: config, maps: maps,
+                                     server: server, sni: config["sni"] ?? "",
+                                     reality: false)
+        let scheme = config.bool("tls") ? "https" : "http"
+        let pool = xhttpPool(settings: Self.xhttpReuseSettings(maps: maps))
+        let baseHeaders = xhttpHeaders(opts: opts, upload: false)
+        let uploadHeaders = xhttpHeaders(opts: opts, upload: true)
+        let session = UUID().uuidString.lowercased()
+
+        switch opts.mode {
+        case "stream-one":
+            pool.beginSession { [self] result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let lease):
+                    pool.openRequest(
+                        preferred: lease.entry, method: opts.method,
+                        path: opts.path, scheme: scheme, host: opts.host,
+                        headers: uploadHeaders, sessionQueue: queue,
+                        label: "stream-one \(opts.path)") { requestResult in
+                        switch requestResult {
+                        case .failure(let error):
+                            completion(.failure(error))
+                        case .success(let request):
+                            request.send(header) { error in
+                                if let error {
+                                    request.cancel()
+                                    completion(.failure(error))
+                                } else {
+                                    completion(.success(VLESSStream(inner: request)))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        case "stream-up":
+            let getPath = Self.xhttpSessionPath(opts.path, session: session, seq: nil)
+            pool.beginSession { [self] result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let lease):
+                    pool.openRequest(
+                        preferred: lease.entry, method: "GET", path: getPath,
+                        scheme: scheme, host: opts.host, headers: baseHeaders,
+                        sessionQueue: queue, label: "stream-up GET") { getResult in
+                        switch getResult {
+                        case .failure(let error):
+                            completion(.failure(error))
+                        case .success(let download):
+                            download.finishSend()
+                            pool.openRequest(
+                                preferred: nil, method: opts.method,
+                                path: getPath, scheme: scheme, host: opts.host,
+                                headers: uploadHeaders, sessionQueue: queue,
+                                label: "stream-up POST") { uploadResult in
+                                switch uploadResult {
+                                case .failure(let error):
+                                    download.cancel()
+                                    completion(.failure(error))
+                                case .success(let upload):
+                                    upload.send(header) { error in
+                                        if let error {
+                                            upload.cancel()
+                                            download.cancel()
+                                            completion(.failure(error))
+                                        } else {
+                                            completion(.success(
+                                                VLESSXHTTPDuplexStream(
+                                                    upload: upload,
+                                                    download: VLESSStream(inner: download))))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        case "packet-up":
+            let getPath = Self.xhttpSessionPath(opts.path, session: session, seq: nil)
+            pool.beginSession { [self] result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let lease):
+                    pool.openRequest(
+                        preferred: lease.entry, method: "GET", path: getPath,
+                        scheme: scheme, host: opts.host, headers: baseHeaders,
+                        sessionQueue: queue, label: "packet-up GET") { getResult in
+                        switch getResult {
+                        case .failure(let error):
+                            completion(.failure(error))
+                        case .success(let download):
+                            download.finishSend()
+                            let openRequest: @Sendable (String, String,
+                                [(String, String)],
+                                @escaping @Sendable
+                                (Result<ProxyStream, Error>) -> Void) -> Void
+                                = { path, method, headers, done in
+                                pool.openRequest(
+                                    preferred: nil, method: method, path: path,
+                                    scheme: scheme, host: opts.host,
+                                    headers: headers, sessionQueue: queue,
+                                    label: "packet-up POST") { requestResult in
+                                    done(requestResult)
+                                }
+                            }
+                            let packet = VLESSXHTTPPacketStream(
+                                download: VLESSStream(inner: download),
+                                opts: opts, session: session, queue: queue,
+                                scheme: scheme, stats: self.xhttpStatsBox,
+                                openRequest: openRequest)
+                            packet.send(header) { error in
+                                if let error {
+                                    packet.cancel()
+                                    completion(.failure(error))
+                                } else {
+                                    completion(.success(packet))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        default:
+            completion(.failure(DialerError.badConfig(
+                "vless xhttp 不支持 mode=\(opts.mode)")))
+        }
+    }
+
     /// XHTTP：stream-one / stream-up / packet-up。
     ///
     /// stream-one 用一条 HTTP/2 请求双向承载；stream-up 用 GET 下载 + POST 上传；
@@ -789,13 +1133,19 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(reason)))
             return
         }
+        // 明文 h2c 的 :scheme 必须是 http（Go HTTP/2 服务端会校验）。
+        let scheme = tls == nil ? "http" : "https"
         let baseHeaders = xhttpHeaders(opts: opts, upload: false)
         let uploadHeaders = xhttpHeaders(opts: opts, upload: true)
+        // 本次会话的底层连接已在 connectLegacy/connectReality 建好。
+        xhttpStatsBox.connectionCreated()
 
         switch opts.mode {
         case "stream-one":
             VLESSXHTTPH2Stream.open(conn: base, path: opts.path, host: opts.host,
-                                    method: opts.method, headers: uploadHeaders,
+                                    method: opts.method, scheme: scheme,
+                                    headers: uploadHeaders,
+                                    stats: xhttpStatsBox,
                                     queue: queue) { result in
                 switch result {
                 case .failure(let error):
@@ -813,10 +1163,12 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             }
         case "stream-up":
             openXHTTPStreamUp(base: base, tls: tls, header: header, opts: opts,
+                              scheme: scheme,
                               baseHeaders: baseHeaders, uploadHeaders: uploadHeaders,
                               queue: queue, completion: completion)
         case "packet-up":
             openXHTTPPacketUp(base: base, tls: tls, header: header, opts: opts,
+                              scheme: scheme,
                               baseHeaders: baseHeaders, uploadHeaders: uploadHeaders,
                               queue: queue, completion: completion)
         default:
@@ -837,18 +1189,24 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if upload && !opts.noGRPCHeader {
             headers.append(("content-type", "application/grpc"))
         }
-        return headers
+        return Self.mergeXHTTPHeaders(headers, custom: opts.headers)
+    }
+
+    /// 自定义 header 覆盖默认值（同名头只留自定义的那份）。
+    static func mergeXHTTPHeaders(_ defaults: [(String, String)],
+                                  custom: [(String, String)]) -> [(String, String)] {
+        guard !custom.isEmpty else { return defaults }
+        let customNames = Set(custom.map { $0.0.lowercased() })
+        var out = defaults.filter { !customNames.contains($0.0.lowercased()) }
+        out.append(contentsOf: custom)
+        return out
     }
 
     private func makeXHTTPUploadConnection(tls: ProxyTLS?,
                                           queue: DispatchQueue,
                                           completion: @escaping @Sendable
                                           (Result<ProxyStream, Error>) -> Void) {
-        guard let tls else {
-            completion(.failure(DialerError.badConfig(
-                "vless xhttp upload 需要 TLS/REALITY 连接")))
-            return
-        }
+        xhttpStatsBox.connectionCreated()
         ProxyTransport.connectStream(server: server, port: port, tls: tls,
                                      queue: queue, completion: completion)
     }
@@ -869,7 +1227,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     }
 
     private func openXHTTPStreamUp(base: ProxyStream, tls: ProxyTLS?, header: Data,
-                                   opts: XHTTPOptions,
+                                   opts: XHTTPOptions, scheme: String,
                                    baseHeaders: [(String, String)],
                                    uploadHeaders: [(String, String)],
                                    queue: DispatchQueue,
@@ -878,7 +1236,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let session = UUID().uuidString.lowercased()
         let getPath = Self.xhttpSessionPath(opts.path, session: session, seq: nil)
         VLESSXHTTPH2Stream.open(conn: base, path: getPath, host: opts.host,
-                                method: "GET", headers: baseHeaders,
+                                method: "GET", scheme: scheme,
+                                headers: baseHeaders,
+                                stats: xhttpStatsBox,
                                 queue: queue) { result in
             switch result {
             case .failure(let error):
@@ -894,7 +1254,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                             opts.path, session: session, seq: nil)
                         VLESSXHTTPH2Stream.open(
                             conn: uploadConn, path: uploadPath, host: opts.host,
-                            method: opts.method, headers: uploadHeaders,
+                            method: opts.method, scheme: scheme,
+                            headers: uploadHeaders,
+                            stats: self.xhttpStatsBox,
                             queue: queue
                         ) { upResult in
                             switch upResult {
@@ -920,7 +1282,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     }
 
     private func openXHTTPPacketUp(base: ProxyStream, tls: ProxyTLS?, header: Data,
-                                   opts: XHTTPOptions,
+                                   opts: XHTTPOptions, scheme: String,
                                    baseHeaders: [(String, String)],
                                    uploadHeaders: [(String, String)],
                                    queue: DispatchQueue,
@@ -929,22 +1291,39 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let session = UUID().uuidString.lowercased()
         let getPath = Self.xhttpSessionPath(opts.path, session: session, seq: nil)
         VLESSXHTTPH2Stream.open(conn: base, path: getPath, host: opts.host,
-                                method: "GET", headers: baseHeaders,
+                                method: "GET", scheme: scheme,
+                                headers: baseHeaders,
+                                stats: xhttpStatsBox,
                                 queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
             case .success(let download):
                 download.finishSend()
-                let openUpload: (@Sendable (@escaping @Sendable
-                                 (Result<ProxyStream, Error>) -> Void) -> Void) = {
-                    [self] done in
-                    self.makeXHTTPUploadConnection(tls: tls, queue: queue, completion: done)
+                let openRequest: (@Sendable (String, String,
+                    [(String, String)],
+                    @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+                    -> Void) = { path, method, headers, done in
+                    self.makeXHTTPUploadConnection(tls: tls, queue: queue) { connResult in
+                        switch connResult {
+                        case .failure(let error):
+                            done(.failure(error))
+                        case .success(let conn):
+                            VLESSXHTTPH2Stream.open(
+                                conn: conn, path: path, host: opts.host,
+                                method: method, scheme: scheme, headers: headers,
+                                stats: self.xhttpStatsBox, queue: queue) { result in
+                                if case .failure = result { conn.cancel() }
+                                done(result)
+                            }
+                        }
+                    }
                 }
                 let packet = VLESSXHTTPPacketStream(
                     download: VLESSStream(inner: download),
-                    opts: opts, session: session, queue: queue,
-                    openUpload: openUpload)
+                    opts: opts, session: session, queue: queue, scheme: scheme,
+                    stats: self.xhttpStatsBox,
+                    openRequest: openRequest)
                 packet.send(header) { error in
                     if let error {
                         packet.cancel()
@@ -1212,6 +1591,7 @@ enum VLESSHTTPUpgrade {
 private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let queue: DispatchQueue
+    private let requestLabel: String
     private let lock = NSLock()
     private var sendQueue: [(Data, (Error?) -> Void)] = []
     private var connWindow = 65535 + 8 * 1024 * 1024
@@ -1238,26 +1618,33 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    private init(inner: ProxyStream, queue: DispatchQueue) {
+    private init(inner: ProxyStream, queue: DispatchQueue, requestLabel: String) {
         self.inner = inner
         self.queue = queue
+        self.requestLabel = requestLabel
         inner.onFailure = { [weak self] error in self?.fail(error) }
     }
 
     static func open(conn: ProxyStream, path: String, host: String,
-                     method: String, headers: [(String, String)],
+                     method: String, scheme: String = "https",
+                     headers: [(String, String)],
+                     stats: VLESSXHTTPStatsBox? = nil,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable
                      (Result<ProxyStream, Error>) -> Void) {
-        let stream = VLESSXHTTPH2Stream(inner: conn, queue: queue)
+        let stream = VLESSXHTTPH2Stream(inner: conn, queue: queue,
+                                        requestLabel: "\(method) \(path)")
+        stats?.requestIssued()
         var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         initial.append(Self.frame(type: 0x4, flags: 0, stream: 0, payload: Data()))
         initial.append(Self.frame(type: 0x8, flags: 0, stream: 0,
                              payload: Self.uint32(8 * 1024 * 1024)))
+        // HTTP/2 要求 header name 全小写（Go net/http 会以 PROTOCOL_ERROR
+        // 拒绝大写名），配置里写成 User-Agent / X-Foo 也要先归一化。
         let fields: [(String, String)] = [
-            (":method", method), (":scheme", "https"),
+            (":method", method), (":scheme", scheme),
             (":path", path), (":authority", host),
-        ] + headers
+        ] + headers.map { ($0.0.lowercased(), $0.1) }
         initial.append(Self.frame(type: 0x1, flags: 0x4, stream: 1,
                              payload: headerBlock(fields)))
         conn.send(initial) { error in
@@ -1289,7 +1676,13 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         if !inbound.isEmpty {
             let n = min(max(1, maximumLength), inbound.count)
             let chunk = Data(inbound.prefix(n)); inbound.removeFirst(n)
-            lock.unlock(); completion(chunk, false, nil); return
+            // 关键：上次 pump 可能因为「inbound 达到 1MB 背压」停止读底层。
+            // 消费掉一段后必须重新拉起读取，否则 1MB 级传输会停在缓冲区
+            // 水位上再也收不到 EOF（flaky 根因）。
+            let needResume = inbound.count < 1024 * 1024
+            lock.unlock(); completion(chunk, false, nil)
+            if needResume { pump() }
+            return
         }
         if let failed { lock.unlock(); completion(nil, false, failed); return }
         if eof { lock.unlock(); completion(nil, true, nil); return }
@@ -1453,8 +1846,26 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
                 }
                 lock.unlock()
                 flushSend()
-            case 0x3, 0x7:
-                fail(DialerError.transport("vless xhttp H2 流被重置/GOAWAY"))
+            case 0x3:
+                // 服务端在响应已经完整结束（END_STREAM）后还可能补一个
+                // RST_STREAM(NO_ERROR) 做流清理（Go HTTP/2 handler 返回时
+                // 常见）。这不是错误：packet-up 并发压测里它会随机打在
+                // 刚完成的上传请求上，把它当失败会让连接随机断开。
+                lock.lock()
+                let responseFinished = eof || closed
+                lock.unlock()
+                if responseFinished { return }
+                let code = payload.count >= 4
+                    ? (Int(payload[payload.startIndex]) << 24
+                        | Int(payload[payload.startIndex + 1]) << 16
+                        | Int(payload[payload.startIndex + 2]) << 8
+                        | Int(payload[payload.startIndex + 3]))
+                    : -1
+                let label = self.requestLabel
+                fail(DialerError.transport(
+                    "vless xhttp H2 RST_STREAM code=\(code) on \(label)"))
+            case 0x7:
+                fail(DialerError.transport("vless xhttp H2 GOAWAY"))
             default: break
             }
         }
@@ -1604,8 +2015,11 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
     private let opts: VLESSDialer.XHTTPOptions
     private let session: String
     private let queue: DispatchQueue
-    private let openUpload: (@Sendable (@escaping @Sendable
-                              (Result<ProxyStream, Error>) -> Void) -> Void)
+    private let openRequest: (@Sendable (String, String, [(String, String)],
+                              @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+                              -> Void)
+    private let stats: VLESSXHTTPStatsBox?
+    private let scheme: String
     private let uploadQueue = DispatchQueue(label: "vless.xhttp.packet.upload")
     private let callbackQueue = DispatchQueue(label: "vless.xhttp.packet.callback")
     private let lock = NSLock()
@@ -1619,14 +2033,18 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
     private static let chunkSize = 32 * 1024
 
     init(download: ProxyStream, opts: VLESSDialer.XHTTPOptions,
-         session: String, queue: DispatchQueue,
-         openUpload: @escaping @Sendable (@escaping @Sendable
-                    (Result<ProxyStream, Error>) -> Void) -> Void) {
+         session: String, queue: DispatchQueue, scheme: String,
+         stats: VLESSXHTTPStatsBox?,
+         openRequest: @escaping @Sendable (String, String, [(String, String)],
+                    @escaping @Sendable (Result<ProxyStream, Error>) -> Void)
+                    -> Void) {
         self.download = download
         self.opts = opts
         self.session = session
         self.queue = queue
-        self.openUpload = openUpload
+        self.scheme = scheme
+        self.stats = stats
+        self.openRequest = openRequest
         download.onFailure = { [weak self] error in self?.fail(error) }
     }
 
@@ -1712,21 +2130,6 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
     }
 
     private func post(chunk: Data, seq: Int) -> Error? {
-        let connectSem = DispatchSemaphore(value: 0)
-        let connectBox = VLESSResultBox<Result<ProxyStream, Error>>()
-        openUpload { result in
-            connectBox.value = result
-            connectSem.signal()
-        }
-        guard connectSem.wait(timeout: .now() + 15) == .success,
-              let connectResult = connectBox.value else {
-            return DialerError.transport("vless xhttp packet-up 上传连接超时")
-        }
-        let conn: ProxyStream
-        switch connectResult {
-        case .failure(let error): return error
-        case .success(let stream): conn = stream
-        }
         let path = VLESSDialer.xhttpSessionPath(opts.path, session: session, seq: seq)
         var headers: [(String, String)] = [
             ("user-agent", "SDP"),
@@ -1734,22 +2137,20 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
             ("content-length", "\(chunk.count)"),
         ]
         if !opts.noGRPCHeader { headers.append(("content-type", "application/grpc")) }
+        headers = VLESSDialer.mergeXHTTPHeaders(headers, custom: opts.headers)
         let openSem = DispatchSemaphore(value: 0)
         let openedBox = VLESSResultBox<Result<ProxyStream, Error>>()
-        VLESSXHTTPH2Stream.open(conn: conn, path: path, host: opts.host,
-                                method: opts.method, headers: headers,
-                                queue: callbackQueue) { result in
+        openRequest(path, opts.method, headers) { result in
             openedBox.value = result
             openSem.signal()
         }
         guard openSem.wait(timeout: .now() + 15) == .success,
               let opened = openedBox.value else {
-            conn.cancel()
             return DialerError.transport("vless xhttp packet-up POST 打开超时")
         }
         let request: ProxyStream
         switch opened {
-        case .failure(let error): conn.cancel(); return error
+        case .failure(let error): return error
         case .success(let stream): request = stream
         }
         let sendSem = DispatchSemaphore(value: 0)
@@ -1829,4 +2230,1024 @@ final class VLESSBufferedStream: ProxyStream, @unchecked Sendable {
 
     func finishSend() { inner.finishSend() }
     func cancel() { inner.cancel() }
+}
+
+// MARK: - XHTTP xmux：HTTP/2 多路复用连接 + 连接池
+//
+// Xray 的 xmux 把「每条代理会话一条 HTTP/2 连接」改成「一条 HTTP/2 连接上
+// 并发多个请求」。复用语义对齐 Xray transport/internet/splithttp/mux.go：
+//   - max-concurrency：单连接同时打开的请求数上限；打满后新建连接；
+//   - max-connections：建连时优先把连接数铺到该值（不是硬上限，Xray 在
+//     并发打满时仍会新建连接）；
+//   - c-max-reuse-times：一条连接最多服务多少条代理会话，超了新建；
+//   - h-max-request-times：一条连接最多发多少个 HTTP 请求，超了新建；
+//   - h-max-reusable-secs：连接创建 N 秒后不再服务新会话/请求；
+//   - h-keep-alive-period：空闲 N 秒发 HTTP/2 PING 保活。
+// 未实现的 xhttp-opts 键在 xhttpUnsupportedReason() 里明确拒绝。
+
+/// xhttp 用到的 HTTP/2 帧编解码（只覆盖需要的类型；HPACK 只发 literal）。
+enum XHTTPH2Wire {
+    static func frame(type: UInt8, flags: UInt8, stream: UInt32,
+                      payload: Data) -> Data {
+        var out = Data(capacity: payload.count + 9)
+        let length = payload.count
+        out.append(UInt8((length >> 16) & 0xff))
+        out.append(UInt8((length >> 8) & 0xff))
+        out.append(UInt8(length & 0xff))
+        out.append(type)
+        out.append(flags)
+        out.append(UInt8((stream >> 24) & 0xff))
+        out.append(UInt8((stream >> 16) & 0xff))
+        out.append(UInt8((stream >> 8) & 0xff))
+        out.append(UInt8(stream & 0xff))
+        out.append(payload)
+        return out
+    }
+
+    static func uint32(_ value: UInt32) -> Data {
+        var out = Data(capacity: 4)
+        out.append(UInt8((value >> 24) & 0xff))
+        out.append(UInt8((value >> 16) & 0xff))
+        out.append(UInt8((value >> 8) & 0xff))
+        out.append(UInt8(value & 0xff))
+        return out
+    }
+
+    /// HPACK literal（不压缩）。HTTP/2 要求头名全小写。
+    static func headerBlock(_ fields: [(String, String)]) -> Data {
+        var out = Data()
+        for (name, value) in fields {
+            out.append(0x00)
+            appendString(name.lowercased(), to: &out)
+            appendString(value, to: &out)
+        }
+        return out
+    }
+
+    private static func appendString(_ text: String, to out: inout Data) {
+        let bytes = Array(text.utf8)
+        appendInteger(bytes.count, prefix: 7, first: 0x00, to: &out)
+        out.append(contentsOf: bytes)
+    }
+
+    private static func appendInteger(_ value: Int, prefix: Int, first: UInt8,
+                                      to out: inout Data) {
+        let maxValue = (1 << prefix) - 1
+        if value < maxValue { out.append(first | UInt8(value)); return }
+        out.append(first | UInt8(maxValue))
+        var v = value - maxValue
+        while v >= 128 { out.append(UInt8((v & 0x7f) | 0x80)); v >>= 7 }
+        out.append(UInt8(v))
+    }
+
+    /// 解析固定 9 字节帧头；返回 nil 表示数据还不够。
+    static func frameHeader(_ data: Data) -> (length: Int, type: UInt8,
+                                             flags: UInt8, stream: UInt32)? {
+        guard data.count >= 9 else { return nil }
+        let base = data.startIndex
+        let length = Int(data[base]) << 16 | Int(data[base + 1]) << 8
+            | Int(data[base + 2])
+        let type = data[base + 3]
+        let flags = data[base + 4]
+        let stream = UInt32(data[base + 5]) << 24 | UInt32(data[base + 6]) << 16
+            | UInt32(data[base + 7]) << 8 | UInt32(data[base + 8])
+        guard data.count >= 9 + length else { return nil }
+        return (9 + length, type, flags, stream)
+    }
+}
+
+/// 一条多路复用的 HTTP/2 连接：xhttp 的三种 mode 都把请求跑到这条连接上。
+final class VLESSXHTTPH2Connection: @unchecked Sendable {
+    struct Options: Sendable {
+        let keepAlivePeriod: Int
+        let maxConcurrency: Int
+    }
+
+    final class StreamState: @unchecked Sendable {
+        let sessionQueue: DispatchQueue
+        let label: String
+        var inbound = Data()
+        var pending: ((Data?, Bool, Error?) -> Void)?
+        var pendingMax = 0
+        var eof = false
+        var failure: Error?
+        var sendWindow = 65535
+        var sendQueue: [(Data, (Error?) -> Void)] = []
+        var sendEof = false
+        var endSent = false
+        var closed = false
+        var onFailure: ((Error) -> Void)?
+
+        init(sessionQueue: DispatchQueue, label: String) {
+            self.sessionQueue = sessionQueue
+            self.label = label
+        }
+    }
+
+    private let inner: ProxyStream
+    private let queue: DispatchQueue
+    private let options: Options
+    private let stats: VLESSXHTTPStatsBox
+    private let lock = NSLock()
+    private var streams: [UInt32: StreamState] = [:]
+    private var nextStreamID: UInt32 = 1
+    private var raw = Data()
+    private var connSendWindow = 65535
+    private var peerMaxFrame = 16384
+    private var peerInitialWindow = 65535
+    private var reading = false
+    private var closed = false
+    private var failed: Error?
+    private var pingTimer: DispatchSourceTimer?
+    private var pendingPings: [Data: Date] = [:]
+    private var lastSent = Date()
+    private var activeRequests = 0
+    private var countedClosed = false
+    private let onClosed: @Sendable () -> Void
+
+    var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
+    var activeRequestCount: Int {
+        lock.lock(); defer { lock.unlock() }; return activeRequests
+    }
+
+    init(inner: ProxyStream, queue: DispatchQueue, options: Options,
+         stats: VLESSXHTTPStatsBox,
+         onClosed: @escaping @Sendable () -> Void) {
+        self.inner = inner
+        self.queue = queue
+        self.options = options
+        self.stats = stats
+        self.onClosed = onClosed
+        stats.connectionCreated()
+        inner.onFailure = { [weak self] error in self?.failConnection(error) }
+        bootstrap()
+    }
+
+    private func bootstrap() {
+        var preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        preface.append(XHTTPH2Wire.frame(type: 0x4, flags: 0, stream: 0,
+                                         payload: Data()))
+        preface.append(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: 0,
+                                         payload: XHTTPH2Wire.uint32(8 * 1024 * 1024)))
+        inner.send(preface) { [weak self] error in
+            guard let self else { return }
+            if let error { self.failConnection(error); return }
+            self.startPingTimer()
+            self.pump()
+        }
+    }
+
+    // MARK: 请求
+
+    func openRequest(method: String, path: String, scheme: String, host: String,
+                     headers: [(String, String)],
+                     sessionQueue: DispatchQueue, label: String)
+        -> VLESSXHTTPH2Request? {
+        lock.lock()
+        guard !closed, failed == nil else { lock.unlock(); return nil }
+        if options.maxConcurrency > 0, activeRequests >= options.maxConcurrency {
+            lock.unlock()
+            return nil
+        }
+        let streamID = nextStreamID
+        nextStreamID += 2
+        let state = StreamState(sessionQueue: sessionQueue, label: label)
+        streams[streamID] = state
+        activeRequests += 1
+        lock.unlock()
+        stats.requestIssued()
+        let fields: [(String, String)] = [
+            (":method", method), (":scheme", scheme),
+            (":path", path), (":authority", host),
+        ] + headers
+        let frame = XHTTPH2Wire.frame(type: 0x1, flags: 0x4, stream: streamID,
+                                      payload: XHTTPH2Wire.headerBlock(fields))
+        inner.send(frame) { [weak self] error in
+            if let error { self?.failStream(streamID, error) }
+        }
+        return VLESSXHTTPH2Request(connection: self, stream: streamID,
+                                   sessionQueue: sessionQueue, label: label)
+    }
+
+    func sendData(stream: UInt32, data: Data,
+                  completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        guard let state = streams[stream], !state.closed,
+              state.failure == nil, !closed else {
+            let error = streams[stream]?.failure ?? failed
+                ?? DialerError.transport("vless xhttp H2 写侧已关闭")
+            let q = streams[stream]?.sessionQueue
+            lock.unlock()
+            if let q { q.async { completion(error) } } else { completion(error) }
+            return
+        }
+        let sessionQueue = state.sessionQueue
+        lock.unlock()
+        guard !data.isEmpty else { sessionQueue.async { completion(nil) }; return }
+        lock.lock()
+        if let state = streams[stream] {
+            state.sendQueue.append((data, completion))
+        }
+        lock.unlock()
+        flush(stream: stream)
+    }
+
+    func receive(stream: UInt32, maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        guard let state = streams[stream] else {
+            lock.unlock()
+            completion(nil, false,
+                       DialerError.transport("vless xhttp H2 流不存在"))
+            return
+        }
+        let q = state.sessionQueue
+        if let error = state.failure {
+            lock.unlock(); q.async { completion(nil, false, error) }; return
+        }
+        if !state.inbound.isEmpty {
+            let n = min(max(1, maximumLength), state.inbound.count)
+            let chunk = Data(state.inbound.prefix(n))
+            state.inbound.removeFirst(n)
+            lock.unlock(); q.async { completion(chunk, false, nil) }; return
+        }
+        if state.eof {
+            lock.unlock(); q.async { completion(nil, true, nil) }; return
+        }
+        state.pending = completion
+        state.pendingMax = maximumLength
+        lock.unlock()
+    }
+
+    func finishSend(stream: UInt32) {
+        lock.lock()
+        if let state = streams[stream] { state.sendEof = true }
+        lock.unlock()
+        flush(stream: stream)
+    }
+
+    func setFailureHandler(stream: UInt32, handler: ((Error) -> Void)?) {
+        lock.lock()
+        let failedHere = streams[stream]?.failure
+        if streams[stream] != nil { streams[stream]?.onFailure = handler }
+        lock.unlock()
+        if let failedHere { handler?(failedHere) }
+    }
+
+    func reset(stream: UInt32) {
+        lock.lock()
+        if let removed = streams.removeValue(forKey: stream) {
+            activeRequests = max(0, activeRequests - 1)
+            for (_, c) in removed.sendQueue {
+                let q = removed.sessionQueue
+                q.async { c(DialerError.transport("vless xhttp H2 请求已取消")) }
+            }
+        }
+        lock.unlock()
+        inner.send(XHTTPH2Wire.frame(type: 0x3, flags: 0, stream: stream,
+                                     payload: XHTTPH2Wire.uint32(0x8))) { _ in }
+    }
+
+    func cancel() {
+        failConnection(DialerError.transport("vless xhttp H2 连接已关闭"))
+    }
+
+    // MARK: 发送与流控
+
+    private func flush(stream: UInt32) {
+        var frames: [Data] = []
+        var completions: [(DispatchQueue, (Error?) -> Void)] = []
+        lock.lock()
+        guard let state = streams[stream], !state.closed,
+              state.failure == nil else { lock.unlock(); return }
+        while !state.sendQueue.isEmpty {
+            let allowance = min(connSendWindow, state.sendWindow, peerMaxFrame)
+            if allowance <= 0 { break }
+            let (data, completion) = state.sendQueue[0]
+            let n = min(data.count, allowance)
+            let chunk = Data(data.prefix(n))
+            let rest = Data(data.dropFirst(n))
+            let willEnd = rest.isEmpty && state.sendEof
+            var flags: UInt8 = 0
+            if willEnd { flags |= 0x1 }
+            frames.append(XHTTPH2Wire.frame(type: 0x0, flags: flags,
+                                            stream: stream, payload: chunk))
+            connSendWindow -= n
+            state.sendWindow -= n
+            if rest.isEmpty {
+                state.sendQueue.removeFirst()
+                if willEnd { state.endSent = true }
+                completions.append((state.sessionQueue, completion))
+            } else {
+                state.sendQueue[0] = (rest, completion)
+            }
+        }
+        if state.sendQueue.isEmpty && state.sendEof && !state.endSent {
+            state.endSent = true
+            frames.append(XHTTPH2Wire.frame(type: 0x0, flags: 0x1, stream: stream,
+                                            payload: Data()))
+        }
+        lastSent = Date()
+        lock.unlock()
+        for frame in frames { inner.send(frame) { _ in } }
+        for (q, completion) in completions { q.async { completion(nil) } }
+    }
+
+    private func flushAll() {
+        lock.lock(); let ids = Array(streams.keys); lock.unlock()
+        for id in ids { flush(stream: id) }
+    }
+
+    private func sendWindowUpdates(stream: UInt32, increment: Int) {
+        inner.send(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: 0,
+                                     payload: XHTTPH2Wire.uint32(UInt32(increment)))) { _ in }
+        guard stream != 0 else { return }
+        inner.send(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: stream,
+                                     payload: XHTTPH2Wire.uint32(UInt32(increment)))) { _ in }
+    }
+
+    // MARK: 接收
+
+    private func pump() {
+        lock.lock()
+        if reading || closed { lock.unlock(); return }
+        reading = true
+        lock.unlock()
+        inner.receive(maximumLength: 64 * 1024) { [weak self] chunk, isDone, error in
+            guard let self else { return }
+            self.queue.async {
+                self.handleRead(chunk: chunk, isDone: isDone, error: error)
+            }
+        }
+    }
+
+    private func handleRead(chunk: Data?, isDone: Bool, error: Error?) {
+        if let error { failConnection(error); return }
+        lock.lock()
+        reading = false
+        if let chunk, !chunk.isEmpty { raw.append(chunk) }
+        lock.unlock()
+        processFrames()
+        if isDone { connectionEnded() } else { pump() }
+    }
+
+    private func processFrames() {
+        while true {
+            lock.lock()
+            guard let header = XHTTPH2Wire.frameHeader(raw) else {
+                lock.unlock(); return
+            }
+            let total = header.length
+            let base = raw.startIndex
+            let payload = Data(raw[(base + 9)..<(base + total)])
+            raw.removeFirst(total)
+            let stream = header.stream
+            let flags = header.flags
+            let type = header.type
+            lock.unlock()
+            switch type {
+            case 0x0: handleData(stream: stream, flags: flags, payload: payload)
+            case 0x1: handleHeaders(stream: stream, flags: flags)
+            case 0x3: handleReset(stream: stream, payload: payload)
+            case 0x4: handleSettings(flags: flags, payload: payload)
+            case 0x6: handlePing(flags: flags, payload: payload)
+            case 0x7: handleGoAway()
+            case 0x8: handleWindowUpdate(stream: stream, payload: payload)
+            default: break
+            }
+        }
+    }
+
+    private func deliverData(stream: UInt32) {
+        var chunk: Data?
+        var pending: ((Data?, Bool, Error?) -> Void)?
+        var q: DispatchQueue?
+        var done = false
+        lock.lock()
+        if let state = streams[stream], let p = state.pending {
+            if !state.inbound.isEmpty {
+                let n = min(max(1, state.pendingMax), state.inbound.count)
+                chunk = Data(state.inbound.prefix(n))
+                state.inbound.removeFirst(n)
+                state.pending = nil
+                pending = p
+                q = state.sessionQueue
+            } else if state.eof {
+                state.pending = nil
+                pending = p
+                q = state.sessionQueue
+                done = true
+            }
+        }
+        lock.unlock()
+        guard let pending, let q else { return }
+        if let chunk { q.async { pending(chunk, false, nil) } }
+        else { q.async { pending(nil, done, nil) } }
+    }
+
+    private func handleData(stream: UInt32, flags: UInt8, payload: Data) {
+        var body = payload
+        if flags & 0x8 != 0, !body.isEmpty {
+            let pad = Int(body[body.startIndex])
+            if body.count >= 1 + pad {
+                body = Data(body.dropFirst(1 + pad))
+            } else {
+                body = Data()
+            }
+        }
+        let n = body.count
+        if n > 0 { sendWindowUpdates(stream: stream, increment: n) }
+        lock.lock()
+        if let state = streams[stream] {
+            if n > 0 { state.inbound.append(body) }
+            if flags & 0x1 != 0 { state.eof = true }
+        }
+        lock.unlock()
+        if n > 0 || flags & 0x1 != 0 { deliverData(stream: stream) }
+    }
+
+    private func handleHeaders(stream: UInt32, flags: UInt8) {
+        var done = false
+        lock.lock()
+        if let state = streams[stream], flags & 0x1 != 0 {
+            state.eof = true
+            done = true
+        }
+        lock.unlock()
+        if done { deliverData(stream: stream) }
+    }
+
+    private func handleReset(stream: UInt32, payload: Data) {
+        let code: Int
+        if payload.count >= 4 {
+            let b = payload.startIndex
+            code = Int(payload[b]) << 24 | Int(payload[b + 1]) << 16
+                | Int(payload[b + 2]) << 8 | Int(payload[b + 3])
+        } else {
+            code = -1
+        }
+        var error: Error?
+        var pending: ((Data?, Bool, Error?) -> Void)?
+        var q: DispatchQueue?
+        var handler: ((Error) -> Void)?
+        var completions: [(DispatchQueue, (Error?) -> Void)] = []
+        lock.lock()
+        if let state = streams.removeValue(forKey: stream) {
+            activeRequests = max(0, activeRequests - 1)
+            if !(state.eof || state.closed) {
+                let failure = DialerError.transport(
+                    "vless xhttp H2 RST_STREAM code=\(code) on \(state.label)")
+                state.failure = failure
+                error = failure
+                pending = state.pending
+                state.pending = nil
+                q = state.sessionQueue
+                handler = state.onFailure
+                for (_, c) in state.sendQueue {
+                    completions.append((state.sessionQueue, c))
+                }
+                state.sendQueue.removeAll()
+            }
+        }
+        lock.unlock()
+        if let error, let q, let pending { q.async { pending(nil, false, error) } }
+        for (cq, c) in completions {
+            guard let error else { continue }
+            cq.async { c(error) }
+        }
+        if let error { handler?(error) }
+    }
+
+    private func handleSettings(flags: UInt8, payload: Data) {
+        guard flags & 0x1 == 0 else { return }
+        var newInitial = peerInitialWindow
+        var newMaxFrame = peerMaxFrame
+        var index = payload.startIndex
+        while payload.count - (index - payload.startIndex) >= 6 {
+            let id = Int(payload[index]) << 8 | Int(payload[index + 1])
+            let value = UInt32(payload[index + 2]) << 24
+                | UInt32(payload[index + 3]) << 16
+                | UInt32(payload[index + 4]) << 8
+                | UInt32(payload[index + 5])
+            if id == 0x4 { newInitial = Int(value) }
+            if id == 0x5 { newMaxFrame = Int(value) }
+            index += 6
+        }
+        lock.lock()
+        let delta = newInitial - peerInitialWindow
+        peerInitialWindow = newInitial
+        peerMaxFrame = newMaxFrame
+        if delta != 0 {
+            for (_, state) in streams { state.sendWindow += delta }
+        }
+        lock.unlock()
+        inner.send(XHTTPH2Wire.frame(type: 0x4, flags: 0x1, stream: 0,
+                                     payload: Data())) { _ in }
+        flushAll()
+    }
+
+    private func handleWindowUpdate(stream: UInt32, payload: Data) {
+        guard payload.count >= 4 else { return }
+        let b = payload.startIndex
+        let increment = Int(UInt32(payload[b]) << 24 | UInt32(payload[b + 1]) << 16
+            | UInt32(payload[b + 2]) << 8 | UInt32(payload[b + 3]) & 0x7fffffff)
+        lock.lock()
+        if stream == 0 {
+            connSendWindow += increment
+        } else if let state = streams[stream] {
+            state.sendWindow += increment
+        }
+        lock.unlock()
+        if stream == 0 { flushAll() } else { flush(stream: stream) }
+    }
+
+    private func handlePing(flags: UInt8, payload: Data) {
+        if flags & 0x1 != 0 {
+            lock.lock(); pendingPings.removeValue(forKey: payload); lock.unlock()
+            return
+        }
+        inner.send(XHTTPH2Wire.frame(type: 0x6, flags: 0x1, stream: 0,
+                                     payload: payload)) { _ in }
+    }
+
+    private func handleGoAway() {
+        failConnection(DialerError.transport("vless xhttp H2 GOAWAY"))
+    }
+
+    // MARK: 保活与失败
+
+    private func startPingTimer() {
+        guard options.keepAlivePeriod > 0 else { return }
+        let interval = DispatchTimeInterval.seconds(max(1, options.keepAlivePeriod))
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + interval, repeating: interval)
+        timer.setEventHandler { [weak self] in self?.keepAliveTick() }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    private func keepAliveTick() {
+        let now = Date()
+        lock.lock()
+        if closed { lock.unlock(); return }
+        let timeout = Double(max(3, options.keepAlivePeriod) * 3)
+        if let (_, sentAt) = pendingPings.first,
+           now.timeIntervalSince(sentAt) > timeout {
+            lock.unlock()
+            failConnection(DialerError.transport("vless xhttp H2 PING 超时"))
+            return
+        }
+        let idle = now.timeIntervalSince(lastSent)
+        if idle >= Double(max(1, options.keepAlivePeriod)) {
+            var payload = Data(count: 8)
+            for i in 0..<8 { payload[i] = UInt8.random(in: 0...255) }
+            pendingPings[payload] = now
+            lock.unlock()
+            inner.send(XHTTPH2Wire.frame(type: 0x6, flags: 0, stream: 0,
+                                         payload: payload)) { _ in }
+        } else {
+            lock.unlock()
+        }
+    }
+
+    private func connectionEnded() {
+        failConnection(DialerError.transport("vless xhttp H2 连接已结束"))
+    }
+
+    private func failStream(_ stream: UInt32, _ error: Error) {
+        var pending: ((Data?, Bool, Error?) -> Void)?
+        var q: DispatchQueue?
+        var handler: ((Error) -> Void)?
+        lock.lock()
+        if let state = streams[stream], state.failure == nil {
+            state.failure = error
+            pending = state.pending
+            state.pending = nil
+            q = state.sessionQueue
+            handler = state.onFailure
+            for (_, c) in state.sendQueue {
+                let cq = state.sessionQueue
+                cq.async { c(error) }
+            }
+            state.sendQueue.removeAll()
+        }
+        lock.unlock()
+        if let q, let pending { q.async { pending(nil, false, error) } }
+        handler?(error)
+    }
+
+    func failConnection(_ error: Error) {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        failed = error
+        let states = streams
+        streams.removeAll()
+        activeRequests = 0
+        pingTimer?.cancel()
+        pingTimer = nil
+        let shouldCount = !countedClosed
+        countedClosed = true
+        lock.unlock()
+        inner.cancel()
+        if shouldCount { stats.connectionClosed() }
+        for (_, state) in states {
+            if let pending = state.pending {
+                let q = state.sessionQueue
+                q.async { pending(nil, false, error) }
+            }
+            for (_, completion) in state.sendQueue {
+                let q = state.sessionQueue
+                q.async { completion(error) }
+            }
+            state.onFailure?(error)
+        }
+        onClosed()
+    }
+}
+
+/// 多路复用连接上的单个 xhttp 请求（对上层仍是一条字节流）。
+final class VLESSXHTTPH2Request: ProxyStream, @unchecked Sendable {
+    private let connection: VLESSXHTTPH2Connection
+    private let stream: UInt32
+    private let sessionQueue: DispatchQueue
+    let label: String
+    private let lock = NSLock()
+    private var failedStorage: Error?
+    private var onFailureStorage: ((Error) -> Void)?
+    private var cancelled = false
+
+    init(connection: VLESSXHTTPH2Connection, stream: UInt32,
+         sessionQueue: DispatchQueue, label: String) {
+        self.connection = connection
+        self.stream = stream
+        self.sessionQueue = sessionQueue
+        self.label = label
+    }
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return onFailureStorage }
+        set {
+            lock.lock()
+            let failed = failedStorage
+            onFailureStorage = newValue
+            lock.unlock()
+            connection.setFailureHandler(stream: stream, handler: newValue)
+            if let failed { newValue?(failed) }
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        let failed = failedStorage
+        let isCancelled = cancelled
+        lock.unlock()
+        if let failed { completion(failed); return }
+        if isCancelled {
+            completion(DialerError.transport("vless xhttp H2 请求已取消"))
+            return
+        }
+        connection.sendData(stream: stream, data: data) { [weak self] error in
+            if let error { self?.markFailed(error) }
+            completion(error)
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        let failed = failedStorage
+        let isCancelled = cancelled
+        lock.unlock()
+        if let failed { completion(nil, false, failed); return }
+        if isCancelled { completion(nil, true, nil); return }
+        connection.receive(stream: stream, maximumLength: maximumLength) {
+            [weak self] chunk, done, error in
+            if let error { self?.markFailed(error) }
+            completion(chunk, done, error)
+        }
+    }
+
+    func finishSend() { connection.finishSend(stream: stream) }
+
+    func cancel() {
+        lock.lock()
+        if cancelled { lock.unlock(); return }
+        cancelled = true
+        lock.unlock()
+        connection.reset(stream: stream)
+    }
+
+    private func markFailed(_ error: Error) {
+        lock.lock()
+        if failedStorage == nil { failedStorage = error }
+        let handler = onFailureStorage
+        lock.unlock()
+        handler?(error)
+    }
+}
+
+/// xhttp 连接池（xmux）。连接由 factory 按需创建，语义见文件头注释。
+final class VLESSXHTTPPool: @unchecked Sendable {
+    struct Settings: Sendable {
+        let maxConcurrency: Int
+        let maxConnections: Int
+        let cMaxReuseTimes: Int
+        let hMaxRequestTimes: Int
+        let hMaxReusableSecs: Int
+        let keepAlivePeriod: Int
+    }
+
+    final class Entry: @unchecked Sendable {
+        let connection: VLESSXHTTPH2Connection
+        var sessions = 0
+        var requests = 0
+        let createdAt = Date()
+        var closed = false
+        init(connection: VLESSXHTTPH2Connection) {
+            self.connection = connection
+        }
+    }
+
+    final class SessionLease: @unchecked Sendable {
+        let entry: Entry
+        init(entry: Entry) { self.entry = entry }
+    }
+
+    private let settings: Settings
+    private let stats: VLESSXHTTPStatsBox
+    private let queueLabel: String
+    private let factory: @Sendable (DispatchQueue, @escaping @Sendable
+        (Result<ProxyStream, Error>) -> Void) -> Void
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+    private var pendingCreates = 0
+    private var nextEntryID = 0
+    /// 有连接正在异步创建时的等待者：创建完成后重试选择（Xray 在锁内
+    /// 同步建连，这里必须显式排队，否则并发首连会一人建一条）。
+    private var waiters: [@Sendable () -> Void] = []
+
+    init(settings: Settings, stats: VLESSXHTTPStatsBox, queueLabel: String,
+         factory: @escaping @Sendable (DispatchQueue, @escaping @Sendable
+            (Result<ProxyStream, Error>) -> Void) -> Void) {
+        self.settings = settings
+        self.stats = stats
+        self.queueLabel = queueLabel
+        self.factory = factory
+    }
+
+    // MARK: 会话
+
+    /// 取一条会话可用的连接。maxConnections 的语义与 Xray 一致：连接数还没
+    /// 铺到该值就优先新建；铺满后按会话复用上限/concurrency 选择。
+    func beginSession(completion: @escaping @Sendable
+                      (Result<SessionLease, Error>) -> Void) {
+        lock.lock()
+        let victims = reapLocked()
+        let now = Date()
+        let fillPool = settings.maxConnections > 0
+            && entries.count + pendingCreates < settings.maxConnections
+        if !fillPool,
+           let entry = entries.first(where: { canServeSession($0, now: now) }) {
+            entry.sessions += 1
+            if entry.sessions > 1 { stats.connectionReused() }
+            lock.unlock()
+            cancelOutside(victims)
+            completion(.success(SessionLease(entry: entry)))
+            return
+        }
+        if pendingCreates > 0 {
+            waiters.append { [weak self] in self?.beginSession(completion: completion) }
+            lock.unlock()
+            cancelOutside(victims)
+            return
+        }
+        pendingCreates += 1
+        lock.unlock()
+        cancelOutside(victims)
+        createEntry { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.lock.lock(); self.pendingCreates -= 1; self.lock.unlock()
+                completion(.failure(error))
+            case .success(let entry):
+                self.lock.lock()
+                self.pendingCreates -= 1
+                self.entries.append(entry)
+                entry.sessions += 1
+                let pending = self.waiters
+                self.waiters.removeAll()
+                self.lock.unlock()
+                completion(.success(SessionLease(entry: entry)))
+                for waiter in pending { waiter() }
+            }
+        }
+    }
+
+    // MARK: 请求
+
+    func openRequest(preferred: Entry?, method: String, path: String,
+                     scheme: String, host: String,
+                     headers: [(String, String)], sessionQueue: DispatchQueue,
+                     label: String,
+                     completion: @escaping @Sendable
+                     (Result<ProxyStream, Error>) -> Void) {
+        openRequestAttempt(preferred: preferred, method: method, path: path,
+                          scheme: scheme, host: host, headers: headers,
+                          sessionQueue: sessionQueue, label: label,
+                          attempt: 0, completion: completion)
+    }
+
+    private func openRequestAttempt(preferred: Entry?, method: String,
+                                    path: String, scheme: String, host: String,
+                                    headers: [(String, String)],
+                                    sessionQueue: DispatchQueue, label: String,
+                                    attempt: Int,
+                                    completion: @escaping @Sendable
+                                    (Result<ProxyStream, Error>) -> Void) {
+        guard attempt < 200 else {
+            completion(.failure(DialerError.transport(
+                "vless xhttp xmux 等待连接容量超时（\(label)）")))
+            return
+        }
+        lock.lock()
+        let victims = reapLocked()
+        let now = Date()
+        var selected: Entry?
+        if let preferred, canServeRequest(preferred, now: now) {
+            selected = preferred
+        } else {
+            selected = entries.first(where: { canServeRequest($0, now: now) })
+        }
+        if let entry = selected {
+            lock.unlock()
+            cancelOutside(victims)
+            if let request = entry.connection.openRequest(
+                method: method, path: path, scheme: scheme, host: host,
+                headers: headers, sessionQueue: sessionQueue, label: label) {
+                lock.lock()
+                entry.requests += 1
+                lock.unlock()
+                completion(.success(request))
+                return
+            }
+            // 并发窗口在 check 和 open 之间被别的请求占满：重新选择/新建。
+            openRequestAttempt(preferred: nil, method: method, path: path,
+                              scheme: scheme, host: host, headers: headers,
+                              sessionQueue: sessionQueue, label: label,
+                              attempt: attempt + 1, completion: completion)
+            return
+        }
+        if pendingCreates > 0 {
+            waiters.append { [weak self] in
+                self?.openRequestAttempt(preferred: nil, method: method,
+                                         path: path, scheme: scheme, host: host,
+                                         headers: headers,
+                                         sessionQueue: sessionQueue, label: label,
+                                         attempt: attempt + 1,
+                                         completion: completion)
+            }
+            lock.unlock()
+            cancelOutside(victims)
+            return
+        }
+        pendingCreates += 1
+        lock.unlock()
+        cancelOutside(victims)
+        createEntry { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.lock.lock(); self.pendingCreates -= 1; self.lock.unlock()
+                completion(.failure(error))
+            case .success(let entry):
+                self.lock.lock()
+                self.pendingCreates -= 1
+                self.entries.append(entry)
+                let pending = self.waiters
+                self.waiters.removeAll()
+                self.lock.unlock()
+                for waiter in pending { waiter() }
+                self.openRequestAttempt(preferred: entry, method: method,
+                                        path: path, scheme: scheme, host: host,
+                                        headers: headers,
+                                        sessionQueue: sessionQueue, label: label,
+                                        attempt: attempt + 1,
+                                        completion: completion)
+            }
+        }
+    }
+
+    // MARK: 内部
+
+    private func createEntry(completion: @escaping @Sendable
+                             (Result<Entry, Error>) -> Void) {
+        lock.lock()
+        let id = nextEntryID
+        nextEntryID += 1
+        lock.unlock()
+        let connQueue = DispatchQueue(label: "\(queueLabel).conn.\(id)")
+        let holder = EntryHolder()
+        factory(connQueue) { [weak self, weak holder] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                let connection = VLESSXHTTPH2Connection(
+                    inner: base, queue: connQueue,
+                    options: .init(
+                        keepAlivePeriod: self.settings.keepAlivePeriod,
+                        maxConcurrency: self.settings.maxConcurrency),
+                    stats: self.stats,
+                    onClosed: { [weak self, weak holder] in
+                        guard let self, let entry = holder?.entry else { return }
+                        self.connectionClosed(entry: entry)
+                    })
+                let entry = Entry(connection: connection)
+                holder?.entry = entry
+                completion(.success(entry))
+            }
+        }
+    }
+
+    private final class EntryHolder: @unchecked Sendable {
+        var entry: Entry?
+    }
+
+    private func connectionClosed(entry: Entry) {
+        lock.lock()
+        entry.closed = true
+        entries.removeAll { $0 === entry }
+        lock.unlock()
+    }
+
+    private func canServeSession(_ entry: Entry, now: Date) -> Bool {
+        guard !entry.closed, !entry.connection.isClosed else { return false }
+        if settings.cMaxReuseTimes > 0 && entry.sessions >= settings.cMaxReuseTimes {
+            return false
+        }
+        if settings.hMaxReusableSecs > 0,
+           now.timeIntervalSince(entry.createdAt) >= Double(settings.hMaxReusableSecs) {
+            return false
+        }
+        if settings.hMaxRequestTimes > 0 && entry.requests >= settings.hMaxRequestTimes {
+            return false
+        }
+        if settings.maxConcurrency > 0,
+           entry.connection.activeRequestCount >= settings.maxConcurrency {
+            return false
+        }
+        return true
+    }
+
+    private func canServeRequest(_ entry: Entry, now: Date) -> Bool {
+        guard !entry.closed, !entry.connection.isClosed else { return false }
+        if settings.hMaxRequestTimes > 0 && entry.requests >= settings.hMaxRequestTimes {
+            return false
+        }
+        if settings.hMaxReusableSecs > 0,
+           now.timeIntervalSince(entry.createdAt) >= Double(settings.hMaxReusableSecs) {
+            return false
+        }
+        if settings.maxConcurrency > 0,
+           entry.connection.activeRequestCount >= settings.maxConcurrency {
+            return false
+        }
+        return true
+    }
+
+    /// 必须在持锁时调用；返回回收站里待关闭的连接，由调用方解锁后 cancel。
+    private func reapLocked() -> [Entry] {
+        entries.removeAll { $0.closed }
+        var victims: [Entry] = []
+        let now = Date()
+        for entry in entries {
+            if entry.closed { continue }
+            if entry.connection.isClosed {
+                entry.closed = true
+                continue
+            }
+            guard entry.connection.activeRequestCount == 0 else { continue }
+            // 刚创建/刚租给会话、还没发过任何请求的连接不能回收：那是
+            // 本会话正要用的连接（stream-one 的 lease 与 request 是两步）。
+            guard entry.requests > 0 else { continue }
+            let reusableForSession = canServeSession(entry, now: now)
+            let reusableForRequest = canServeRequest(entry, now: now)
+            if !reusableForSession || !reusableForRequest
+                || (settings.maxConnections > 0
+                    && entries.count > settings.maxConnections
+                    && entry.sessions == 0 && entry.requests == 0) {
+                entry.closed = true
+                victims.append(entry)
+            }
+        }
+        entries.removeAll { $0.closed }
+        return victims
+    }
+
+    private func cancelOutside(_ entries: [Entry]) {
+        for entry in entries { entry.connection.cancel() }
+    }
 }

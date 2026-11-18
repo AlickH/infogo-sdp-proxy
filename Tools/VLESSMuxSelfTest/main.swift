@@ -166,6 +166,34 @@ private func makeDialer(port: String, uuid: String, extra: [String: String]) -> 
     return VLESSDialer(name: "vless-mux-selftest", config: config, maps: maps)
 }
 
+/// 用 JSON 覆盖 config/maps 构造 dialer：`{"config":{...},"maps":{"xhttp-opts":{...}}}`。
+/// xhttp / xmux / vision UDP 这类需要 map 选项的用例用它，避免给普通模式加一堆参数。
+private func makeDialerJSON(port: String, uuid: String, json: String) -> VLESSDialer {
+    var (config, maps) = makeConfig(port: port, uuid: uuid, extra: [:])
+    if let data = json.data(using: .utf8),
+       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        if let overrides = object["config"] as? [String: String] {
+            config.merge(overrides) { _, new in new }
+        }
+        if let mapOverrides = object["maps"] as? [String: [String: String]] {
+            maps.merge(mapOverrides) { _, new in new }
+        }
+    }
+    return VLESSDialer(name: "vless-mux-selftest", config: config, maps: maps)
+}
+
+/// 单条会话做一次 echo（callbackQueue 上串行收发，遵守 ProxyStream 约定）。
+private func echoOnce(_ dialer: VLESSDialer, host: String, port: UInt16,
+                      bytes: Int, label: String,
+                      queue: DispatchQueue) -> Bool {
+    let stream = connect(dialer, host: host, port: port, queue: queue)
+    defer { stream.cancel() }
+    let data = payload(size: bytes, seed: 0x5a)
+    guard let reply = echo(stream, data, label: label, queue: queue) else { return false }
+    guard reply == data else { print("FAIL \(label) 回显不一致"); return false }
+    return true
+}
+
 // MARK: - stream
 
 private func runStream(port: String, uuid: String, targetHost: String,
@@ -337,6 +365,12 @@ private func runPlain(port: String, uuid: String, host: String, targetPort: UInt
             extra["ws-path"] = parameter
         } else if network == "grpc" {
             extra["grpc-service-name"] = parameter
+        } else if network == "h2" {
+            extra["h2-path"] = parameter
+        } else if network == "httpupgrade" {
+            // VLESS 的 httpupgrade 走独立字段（mihomo: httpupgrade-opts）；
+            // ws-opts 只承载 headers，不承载 path。
+            extra["httpupgrade-path"] = parameter
         }
     }
     // REALITY 节点在配置里总是 tls: true 与 reality-opts 一起出现
@@ -417,7 +451,181 @@ private func runSupports(network: String, flow: String, expected: Bool) {
     print("PASS supports(network=\(network) flow=\(flow.isEmpty ? "-" : flow)) = \(actual)")
 }
 
+// MARK: - xhttp（自定义 config/maps）
+
+/// 单条 xhttp 会话回显：用于 headers + 三种 mode 的功能/大 payload 验证。
+private func runXHTTP(port: String, uuid: String, host: String,
+                      targetPort: UInt16, bytes: Int, json: String) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.xhttp.selftest")
+    guard echoOnce(dialer, host: host, port: targetPort, bytes: bytes,
+                   label: "xhttp \(bytes)B", queue: queue) else {
+        fail("xhttp \(bytes)B 回显失败")
+    }
+    print("PASS xhttp \(bytes)B 回显一致")
+}
+
+/// 并发 xhttp 会话：每会话各自 echo，最终报告客户端 xhttp 统计。
+private func runXHTTPMulti(port: String, uuid: String, host: String,
+                           targetPort: UInt16, bytes: Int, concurrency: Int,
+                           json: String) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.xhttp.multi.callback")
+    let workQueue = DispatchQueue(label: "vless.xhttp.multi.work",
+                                  attributes: .concurrent)
+    let failures = Box<[String]>()
+    let lock = NSLock()
+    let group = DispatchGroup()
+    for index in 0..<concurrency {
+        group.enter()
+        workQueue.async {
+            defer { group.leave() }
+            let ok = echoOnce(dialer, host: host, port: targetPort, bytes: bytes,
+                              label: "并发会话 \(index)", queue: queue)
+            if !ok {
+                lock.lock(); failures.value = (failures.value ?? []) + ["\(index)"]
+                lock.unlock()
+            }
+        }
+    }
+    guard group.wait(timeout: .now() + 120) == .success else { fail("xhttp 并发会话超时") }
+    if let failures = failures.value, !failures.isEmpty {
+        fail("xhttp 并发会话失败：\(failures.joined(separator: ","))")
+    }
+    let stats = dialer.xhttpStats
+    print("PASS xhttp \(concurrency) 条并发会话 × \(bytes)B 回显一致"
+          + "（xhttp 统计：\(stats.map { "conns=\($0.connectionsCreated) reqs=\($0.requestsIssued) closed=\($0.connectionsClosed)" } ?? "nil")）")
+}
+
+/// 顺序 xhttp 会话：用于 cMaxReuseTimes / hMaxRequestTimes 等「一个连接最多
+/// 复用多少次」的计数断言。每会话 echo 后关闭，再开下一会话。
+private func runXHTTPSeq(port: String, uuid: String, host: String,
+                         targetPort: UInt16, bytes: Int, count: Int,
+                         json: String, delayMs: Int) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.xhttp.seq")
+    for index in 0..<count {
+        guard echoOnce(dialer, host: host, port: targetPort, bytes: bytes,
+                       label: "顺序会话 \(index)", queue: queue) else {
+            fail("xhttp 顺序会话 \(index) 失败")
+        }
+        if delayMs > 0 {
+            Thread.sleep(forTimeInterval: Double(delayMs) / 1000)
+        } else {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+    let stats = dialer.xhttpStats
+    print("PASS xhttp 顺序 \(count) 条会话 × \(bytes)B 回显一致"
+          + "（xhttp 统计：\(stats.map { "conns=\($0.connectionsCreated) reqs=\($0.requestsIssued) closed=\($0.connectionsClosed)" } ?? "nil")）")
+}
+
+/// 任意 config/maps（JSON）下的单流 echo：ws/grpc/tcp 等回归用。
+private func runCustom(port: String, uuid: String, host: String,
+                       targetPort: UInt16, bytes: Int, json: String) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.custom.selftest")
+    guard echoOnce(dialer, host: host, port: targetPort, bytes: bytes,
+                   label: "custom \(bytes)B", queue: queue) else {
+        fail("custom \(bytes)B 回显失败")
+    }
+    print("PASS custom \(bytes)B 回显一致（flow=\(dialer.testFlowForReport)）")
+}
+
+/// UDP 传输回显（vision + XUDP / 普通 xudp）。json 覆盖 flow/xudp 等配置。
+private func runUDPEcho(port: String, uuid: String, host: String,
+                        udpPort: UInt16, json: String) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.udp.selftest")
+    guard let transport = dialer.udpTransport(host: host, port: udpPort, queue: queue) else {
+        fail("udpTransport 返回 nil")
+    }
+    defer { transport.close() }
+    for size in [32, 1200, 8192] {
+        let data = payload(size: size, seed: UInt8(size & 0xff))
+        if let error = transport.send(data, host: host, port: udpPort) {
+            fail("UDP \(size)B 发送失败：\(error.localizedDescription)")
+        }
+        guard let reply = receiveUDP(transport, label: "UDP \(size)B") else {
+            fail("UDP \(size)B 没有收到回显")
+        }
+        guard reply == data else { fail("UDP \(size)B 回显不一致（\(reply.count)B）") }
+    }
+    print("PASS UDP 32/1200/8192B 回显一致（flow=\(dialer.testFlowForReport)）")
+
+    // 引擎路径：UDPFlow 按 5-tuple 收包，回程要能拼出正确的 IPv4/UDP 包。
+    guard let flowTransport = dialer.udpTransport(host: host, port: udpPort,
+                                                  queue: queue) else {
+        fail("UDPFlow 用的 udpTransport 返回 nil")
+    }
+    let outbound = Box<Data>()
+    let semaphore = DispatchSemaphore(value: 0)
+    guard let flow = UDPFlow(
+        key: "vision-udp-selftest", transport: flowTransport,
+        targetHost: host, targetPort: udpPort,
+        targetIP: [127, 0, 0, 1], clientIP: [10, 0, 0, 2], clientPort: 40404,
+        outbound: { packet in
+            outbound.value = packet
+            semaphore.signal()
+        }
+    ) else {
+        fail("UDPFlow 构造失败")
+    }
+    flow.start()
+    let probe = payload(size: 64, seed: 0x77)
+    if let error = flow.send(probe) {
+        fail("UDPFlow send：\(error.localizedDescription)")
+    }
+    guard semaphore.wait(timeout: .now() + 15) == .success,
+          let packet = outbound.value,
+          let parsed = UDPPacket.parse(packet) else {
+        fail("UDPFlow 没有收到可解析的回程 IP 包")
+    }
+    guard parsed.source == [127, 0, 0, 1], parsed.sourcePort == udpPort,
+          parsed.destination == [10, 0, 0, 2], parsed.destinationPort == 40404,
+          parsed.payload == probe else {
+        fail("UDPFlow 回程包地址/载荷不对")
+    }
+    flow.close()
+    print("PASS UDP 经 UDPFlow（引擎 UDP 关联路径）回程 IPv4/UDP 包正确")
+}
+
+/// UDP 传输必须明确返回 nil（拒绝），json 覆盖配置。
+private func runUDPReject(port: String, uuid: String, host: String,
+                          udpPort: UInt16, json: String, expected: String) {
+    let dialer = makeDialerJSON(port: port, uuid: uuid, json: json)
+    let queue = DispatchQueue(label: "vless.udp.reject")
+    guard let transport = dialer.udpTransport(host: host, port: udpPort, queue: queue) else {
+        print("PASS UDP 组合被拒绝：\(expected)")
+        return
+    }
+    transport.close()
+    fail("UDP 组合应被拒绝（\(expected)）但 udpTransport 返回了 transport")
+}
+
+/// JSON 配置的 supports() 判定（xhttp headers / xmux / flow 组合校验用）。
+private func runSupportsJSON(port: String, uuid: String, json: String,
+                             expected: String) {
+    var (config, maps) = makeConfig(port: port, uuid: uuid, extra: [:])
+    if let data = json.data(using: .utf8),
+       let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        if let overrides = object["config"] as? [String: String] {
+            config.merge(overrides) { _, new in new }
+        }
+        if let mapOverrides = object["maps"] as? [String: [String: String]] {
+            maps.merge(mapOverrides) { _, new in new }
+        }
+    }
+    let actual = VLESSDialer.supports(config: config, maps: maps)
+    let wanted = expected == "yes"
+    guard actual == wanted else {
+        fail("supports() 实际 \(actual)，期望 \(wanted)（json=\(json)）")
+    }
+    print("PASS supports()=\(actual)（\(expected)）")
+}
+
 // MARK: - 入口
+
 
 private let args = CommandLine.arguments
 guard args.count >= 2 else {
@@ -468,6 +676,47 @@ case "reject":
     runReject(port: args[2], uuid: args[3], host: args[4], targetPort: targetPort,
               network: args[6], parameter: dash(args[7]), flow: dash(args[8]),
               alpn: dash(args[9]), expected: args[10])
+case "xhttp":
+    guard args.count >= 8, let targetPort = UInt16(args[5]),
+          let bytes = Int(args[7]) else { fail("xhttp 参数不足") }
+    runXHTTP(port: args[2], uuid: args[3], host: args[4],
+             targetPort: targetPort, bytes: bytes,
+             json: args.count >= 9 ? args[8] : "{}")
+case "xhttp-multi":
+    guard args.count >= 9, let targetPort = UInt16(args[5]),
+          let bytes = Int(args[7]), let concurrency = Int(args[8]) else {
+        fail("xhttp-multi 参数不足")
+    }
+    runXHTTPMulti(port: args[2], uuid: args[3], host: args[4],
+                  targetPort: targetPort, bytes: bytes, concurrency: concurrency,
+                  json: args.count >= 10 ? args[9] : "{}")
+case "xhttp-seq":
+    guard args.count >= 9, let targetPort = UInt16(args[5]),
+          let bytes = Int(args[7]), let count = Int(args[8]) else {
+        fail("xhttp-seq 参数不足")
+    }
+    runXHTTPSeq(port: args[2], uuid: args[3], host: args[4],
+                targetPort: targetPort, bytes: bytes, count: count,
+                json: args.count >= 10 ? args[9] : "{}",
+                delayMs: args.count >= 11 ? (Int(args[10]) ?? 0) : 0)
+case "supports-json":
+    guard args.count >= 6 else { fail("supports-json 参数不足") }
+    runSupportsJSON(port: args[2], uuid: args[3], json: args[4], expected: args[5])
+case "custom":
+    guard args.count >= 8, let targetPort = UInt16(args[5]),
+          let bytes = Int(args[6]) else { fail("custom 参数不足") }
+    runCustom(port: args[2], uuid: args[3], host: args[4],
+              targetPort: targetPort, bytes: bytes, json: args[7])
+case "udp":
+    guard args.count >= 6, let udpPort = UInt16(args[5]) else { fail("udp 参数不足") }
+    runUDPEcho(port: args[2], uuid: args[3], host: args[4], udpPort: udpPort,
+               json: args.count >= 7 ? args[6] : "{}")
+case "udp-reject":
+    guard args.count >= 7, let udpPort = UInt16(args[5]) else {
+        fail("udp-reject 参数不足")
+    }
+    runUDPReject(port: args[2], uuid: args[3], host: args[4], udpPort: udpPort,
+                 json: args[6], expected: args.count >= 8 ? args[7] : "unsupported")
 default:
     fail("未知模式 \(args[1])")
 }

@@ -273,8 +273,33 @@ private func runSupports() {
 
     var xhttp = base
     xhttp["network"] = "xhttp"
-    check("vless xhttp-opts.headers 仍明确拒绝（未实现）",
-          !supports("vless", xhttp, ["xhttp-opts": ["headers.Host": "a"]]))
+    check("vless xhttp-opts.headers 支持（任意头 + Host 覆盖）",
+          supports("vless", xhttp,
+                   ["xhttp-opts": ["headers.Host": "a",
+                                   "headers.X-Test": "1"]]))
+    check("vless xhttp-opts.headers 值含 CRLF → 拒绝",
+          !supports("vless", xhttp,
+                    ["xhttp-opts": ["headers.X-Test": "a\r\nb"]]))
+    check("vless xhttp 未实现字段（x-padding-bytes）→ 拒绝",
+          !supports("vless", xhttp,
+                    ["xhttp-opts": ["x-padding-bytes": "100"]]))
+    check("vless xhttp 未实现字段（download-settings.path）→ 拒绝",
+          !supports("vless", xhttp,
+                    ["xhttp-opts": ["download-settings.path": "/d"]]))
+    check("vless xhttp xmux（reuse-settings.max-connections）→ 支持",
+          supports("vless", xhttp,
+                   ["xhttp-opts": ["reuse-settings.max-connections": "2"]]))
+    check("vless xhttp xmux 非法值（max-concurrency=1-2）→ 拒绝",
+          !supports("vless", xhttp,
+                    ["xhttp-opts": ["reuse-settings.max-concurrency": "1-2"]]))
+    var xhttpReality = xhttp
+    xhttpReality["tls"] = "true"
+    xhttpReality["sni"] = "a.com"
+    check("vless xhttp REALITY + xmux → 拒绝",
+          !supports("vless", xhttpReality,
+                    ["reality-opts": ["public-key": String(repeating: "A", count: 43),
+                                      "short-id": "0123"],
+                     "xhttp-opts": ["reuse-settings.max-connections": "1"]]))
 }
 
 // MARK: - gRPC 传输（h2c 服务端）
