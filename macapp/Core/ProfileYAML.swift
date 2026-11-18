@@ -8,6 +8,16 @@ import Foundation
 /// 结构，遇到不认识的键原样跳过（不报错、不丢失）。
 enum ProfileYAML {
 
+    /// 块式嵌套 map 的键：这些键的下一层缩进是 map 的字段。
+    ///
+    /// 第二层 map（如 `ws-opts.headers`）不需要列在这里——解析器按缩进
+    /// 自动识别，见 parse() 里的 nestedSubKey。
+    private static let nestedMapKeys: Set<String> = [
+        "reality-opts", "ws-opts", "grpc-opts",
+        "http-opts", "xhttp-opts", "h2-opts", "httpupgrade-opts", "plugin-opts",
+        "ech-opts", "realm-opts",
+    ]
+
     // MARK: - 读
 
     static func parse(_ text: String) -> Profile {
@@ -22,6 +32,16 @@ enum ProfileYAML {
         var nestedKey: String?
         var nestedIndent = 0
         var nestedMap: [String: String] = [:]
+        /// 嵌套 map 里**再一层** map 的键，如 ws-opts 里的 headers。
+        ///
+        /// 值是扁平 key（`headers.Host`），因为 `Profile.Proxy.maps` 只有两层；
+        /// 这个编码由 `flattenNestedMap` / `serialize` 负责还原。
+        var nestedSubKey: String?
+        var nestedSubIndent = 0
+        /// 嵌套 map 里的块列表（如 realm-opts.stun-servers 写成 `- a`）。
+        /// 取值压成逗号串存进 maps（maps 只有两层、值为字符串）。
+        var nestedListKey: String?
+        var nestedListValues: [String] = []
         var providerName = ""
         /// provider 直接子层级的缩进，用于排除 health-check 等嵌套子块里的同名字段
         var providerFieldIndent: Int? = nil
@@ -29,12 +49,33 @@ enum ProfileYAML {
         var itemIndent: Int? = nil
         var providerIndent = Int.max
 
+        func flushNestedList() {
+            if let listKey = nestedListKey, !nestedListValues.isEmpty {
+                nestedMap[listKey] = nestedListValues.joined(separator: ",")
+                // 列表已经消费完这个子键，后续空值补写不能再把它覆盖成 ""。
+                if nestedSubKey == listKey { nestedSubKey = nil }
+            }
+            nestedListKey = nil
+            nestedListValues = []
+        }
+
         func flushNested() {
+            flushNestedList()
+            // 块末尾的空值（`short-id:` 后面没有值）也要保留成空串，
+            // 不能因为它是「可能的下一层 map 开头」就丢掉；但如果它下面
+            // 确实有子键（`headers.Host`），就不再补一个空 key。
+            if let sub = nestedSubKey,
+               !nestedMap.keys.contains(where: { $0.hasPrefix(sub + ".") }) {
+                nestedMap[sub] = ""
+            }
             if let key = nestedKey, !nestedMap.isEmpty {
                 current[key] = nestedMap
             }
             nestedKey = nil
             nestedMap = [:]
+            nestedSubKey = nil
+            nestedListKey = nil
+            nestedListValues = []
         }
 
         /// 把正在收集的列表挂到当前条目上。
@@ -211,14 +252,64 @@ enum ProfileYAML {
                 let isNewItem = trimmed.hasPrefix("- ")
                     && (itemIndent == nil || indent <= itemIndent!)
                 if nestedKey != nil {
+                    // 嵌套 map 里的块列表：
+                    //   realm-opts:
+                    //     stun-servers:
+                    //       - stun.example.com:3478
+                    // 条目以 `- ` 开头且缩进比 nestedKey 深，不是新的节点条目。
+                    if trimmed.hasPrefix("- "), indent > nestedIndent {
+                        let value = unquote(String(trimmed.dropFirst(2)))
+                        let listKey: String
+                        if let sub = nestedSubKey, indent > nestedSubIndent {
+                            listKey = sub
+                        } else {
+                            listKey = nestedKey ?? ""
+                        }
+                        if nestedListKey != listKey {
+                            nestedListKey = listKey
+                            nestedListValues = []
+                        }
+                        nestedListValues.append(value)
+                        continue
+                    }
                     if isNewItem || indent <= nestedIndent {
                         flushNested()
                     } else if indent > nestedIndent,
                               let colon = trimmed.firstIndex(of: ":") {
+                        if indent <= nestedSubIndent { flushNestedList() }
                         let k = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
                         let v = String(trimmed[trimmed.index(after: colon)...])
                             .trimmingCharacters(in: .whitespaces)
-                        nestedMap[k] = unquote(v)
+                        // 多层缩进：ws-opts 下面还有 headers 这样的 map。
+                        // 值落成扁平 key `headers.Host`（maps 只有两层）。
+                        if v.isEmpty {
+                            // 可能是更深的 map 开头（headers:），也可能是空值
+                            // （short-id:）；先记下来，下一次缩进判断。
+                            if let sub = nestedSubKey, indent <= nestedSubIndent {
+                                nestedMap[sub] = ""
+                                nestedSubKey = nil
+                            }
+                            nestedSubKey = k
+                            nestedSubIndent = indent
+                        } else if v.hasPrefix("{") {
+                            // `headers: { Host: a, X-Foo: b }`
+                            if let sub = nestedSubKey, indent <= nestedSubIndent {
+                                nestedMap[sub] = ""
+                                nestedSubKey = nil
+                            }
+                            let flattened = FlowMap.flatten(parseFlowMap(v))
+                            for (sub, value) in flattened {
+                                nestedMap["\(k).\(sub)"] = value
+                            }
+                        } else if let sub = nestedSubKey, indent > nestedSubIndent {
+                            nestedMap["\(sub).\(k)"] = unquote(v)
+                        } else {
+                            if let sub = nestedSubKey, indent <= nestedSubIndent {
+                                nestedMap[sub] = ""
+                                nestedSubKey = nil
+                            }
+                            nestedMap[k] = unquote(v)
+                        }
                         continue
                     }
                 }
@@ -255,7 +346,7 @@ enum ProfileYAML {
                         // opts map（reality-opts: 换行 public-key: ...）。
                         // 只记录 key，条目继续收集，等真正换条目时再提交。
                         flushList()
-                        if ["reality-opts", "ws-opts", "grpc-opts"].contains(k) {
+                        if Self.nestedMapKeys.contains(k) {
                             nestedKey = k
                             nestedIndent = indent
                             nestedMap = [:]
@@ -316,11 +407,10 @@ enum ProfileYAML {
                     let joined = list.joined(separator: ",")
                     if !joined.isEmpty { fields[k] = joined }
                 } else if let nested = v as? [String: Any] {
-                    // 嵌套 map：值里偶尔还有 null，转成字符串时跳过
-                    var sub: [String: String] = [:]
-                    for (nk, nv) in nested {
-                        if let ns = nv as? String { sub[nk] = ns }
-                    }
+                    // 嵌套 map：值里偶尔还有 null，转成字符串时跳过。
+                    // 第二层 map 压成扁平 key（`headers.Host`），因为
+                    // `Profile.Proxy.maps` 的类型只有两层。
+                    let sub = FlowMap.flatten(nested)
                     if !sub.isEmpty { maps[k] = sub }
                 } else if let list = v as? [[String: Any]] {
                     // map 列表（如 wireguard 的多个 peers）
@@ -509,6 +599,81 @@ enum ProfileYAML {
         return v
     }
 
+    // MARK: - 嵌套 map 的扁平编码
+
+    /// 嵌套 map ↔ `[String: String]` 的编码。
+    ///
+    /// `Profile.Proxy.maps` 是两层的 `[String: [String: String]]`，装不下
+    /// `ws-opts.headers` 这种第三层结构。编码方式是把第二层 key 用 `.` 拼成
+    /// 扁平 key（`headers.Host` / `headers.X-Foo`），类型不变，下游所有
+    /// `maps["ws-opts"]["path"]` 之类的读取都不需要改；只有传输层在取
+    /// headers 时按前缀还原（见 WebSocketOptions）。
+    enum FlowMap {
+        /// 嵌套 map → 扁平 key。只保留字符串值，深度上限 4 层。
+        static func flatten(_ map: [String: Any], prefix: String = "",
+                            depth: Int = 0) -> [String: String] {
+            guard depth < 4 else { return [:] }
+            var out: [String: String] = [:]
+            for (key, value) in map {
+                guard !key.isEmpty else { continue }
+                let name = prefix.isEmpty ? key : "\(prefix).\(key)"
+                if let scalar = value as? String {
+                    out[name] = scalar
+                } else if let sub = value as? [String: Any] {
+                    for (k, v) in flatten(sub, prefix: name, depth: depth + 1) {
+                        out[k] = v
+                    }
+                }
+            }
+            return out
+        }
+
+        /// 扁平 key 按第一段分组：`headers.Host` → ("headers", ["Host": ...])。
+        static func groups(_ flat: [String: String]) -> [(String, [String: String])] {
+            var out: [String: [String: String]] = [:]
+            for (key, value) in flat {
+                guard let dot = key.firstIndex(of: ".") else { continue }
+                let group = String(key[..<dot])
+                let name = String(key[key.index(after: dot)...])
+                guard !group.isEmpty, !name.isEmpty else { continue }
+                out[group, default: [:]][name] = value
+            }
+            return out.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        }
+
+        /// 行内 map 里的标量值。含分隔符或首尾空格时必须加引号，否则
+        /// 序列化 → 解析一次结构就被切碎（headers 的值里出现逗号很常见）。
+        static func scalar(_ value: String) -> String {
+            let needsQuote = value.contains(",") || value.contains("{")
+                || value.contains("}") || value.contains("[") || value.contains("]")
+                || value.contains("#")
+                || value.trimmingCharacters(in: .whitespaces) != value
+            guard needsQuote else { return value }
+            if value.contains("'") {
+                let escaped = value
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }
+            return "'\(value)'"
+        }
+
+        /// 行内 map 的文本：`{ a: 1, b: 2 }`，第二层 map 递归成
+        /// `{ headers: { Host: x } }`。
+        static func inline(_ map: [String: String]) -> String {
+            let flat = map.filter { !$0.key.contains(".") }
+            var parts = flat.sorted { $0.key < $1.key }
+                .map { "\($0.key): \(scalar($0.value))" }
+            for (group, items) in groups(map) {
+                let inner = items.sorted { $0.key < $1.key }
+                    .map { "\($0.key): \(scalar($0.value))" }
+                    .joined(separator: ", ")
+                parts.append("\(group): { \(inner) }")
+            }
+            return "{ \(parts.joined(separator: ", ")) }"
+        }
+    }
+
     // MARK: - 写
 
     static func serialize(_ profile: Profile) -> String {
@@ -522,17 +687,15 @@ enum ProfileYAML {
             where k != "name" && k != "type" {
                 out.append("    \(k): \(v)")
             }
-            // 嵌套 map 用行内写法输出，与订阅里的原样一致
+            // 嵌套 map 用行内写法输出，与订阅里的原样一致。
+            // 第二层 map（ws-opts.headers）由 FlowMap 还原成嵌套行内 map。
             for (k, sub) in p.maps.sorted(by: { $0.key < $1.key }) {
-                let inner = sub.sorted(by: { $0.key < $1.key })
-                    .map { "\($0.key): \($0.value)" }.joined(separator: ", ")
-                out.append("    \(k): { \(inner) }")
+                out.append("    \(k): \(FlowMap.inline(sub))")
             }
             // map 列表同样用行内写法
             for (k, list) in p.mapLists.sorted(by: { $0.key < $1.key }) {
                 let items = list.map { sub in
-                    "{ " + sub.sorted(by: { $0.key < $1.key })
-                        .map { "\($0.key): \($0.value)" }.joined(separator: ", ") + " }"
+                    FlowMap.inline(sub)
                 }.joined(separator: ", ")
                 out.append("    \(k): [\(items)]")
             }
@@ -671,8 +834,21 @@ extension Profile {
     /// key、obfs 的密码都在里面），逐键判断容易漏，整体搬走。
     static let sensitiveMapNames: Set<String> = ["plugin-opts"]
 
+    /// ws/http/xhttp 的嵌套 headers 里算凭据的头名。
+    ///
+    /// 这些值会随请求发出去（用户可能把 token 写进 Authorization），
+    /// 不能留在可读的 profile.yaml 里，跟着其它敏感字段一起进 secrets.json。
+    static let sensitiveHeaderNames: Set<String> = [
+        "authorization", "proxy-authorization", "cookie", "set-cookie",
+        "x-api-key", "x-auth-token",
+    ]
+
     static func isSensitiveField(_ key: String) -> Bool {
-        sensitiveFieldKeys.contains(key)
+        if sensitiveFieldKeys.contains(key) { return true }
+        // 扁平编码的嵌套头：`headers.Authorization`
+        guard key.hasPrefix("headers.") else { return false }
+        return sensitiveHeaderNames.contains(
+            String(key.dropFirst("headers.".count)).lowercased())
     }
 
     /// 拆成「可落盘的普通配置」+「敏感值」。

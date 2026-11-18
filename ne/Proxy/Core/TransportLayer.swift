@@ -16,12 +16,21 @@ enum TransportLayer {
         case "ws":
             let options = WebSocketOptions.make(config: config, maps: maps,
                                                 server: server, sni: sni)
-            WebSocket.open(conn: conn, path: options.path, host: options.host,
-                           queue: queue, completion: completion)
+            WebSocket.open(conn: conn, options: options, queue: queue,
+                           completion: completion)
         case "grpc":
             let options = GRPCOptions.make(config: config, maps: maps)
+            if let rejection = options.rejection {
+                // 配置里带了没实现的 gun 连接池参数：明确失败，不能静默按
+                // 单流跑（多流复用/连接数上限就不是用户要的行为了）。
+                conn.cancel()
+                completion(.failure(DialerError.badConfig(rejection)))
+                return
+            }
             GRPCStream.open(conn: conn, service: options.service,
                             host: sni.isEmpty ? server : sni, scheme: scheme,
+                            userAgent: options.userAgent,
+                            pingInterval: options.pingInterval,
                             queue: queue, completion: completion)
         case "h2":
             let options = H2Options.make(config: config, maps: maps,

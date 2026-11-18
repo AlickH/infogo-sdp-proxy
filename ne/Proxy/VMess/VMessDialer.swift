@@ -110,6 +110,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if network == "http" { return false }
 
         let early = Self.earlyData(config: config, maps: maps)
+        if early.max < 0 { return false }
         if early.max > 0 {
             // Early data 是 ws/httpupgrade 的握手优化；其他 transport 没有
             // 这个语义，不能假装支持。
@@ -123,13 +124,17 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         // h2 必须是 TLS + ALPN h2；`network: http` 是 HTTP/1.1 obfs，
         // 可以是明文 HTTP，也可以是 TLS。不能再把 http 当成 h2c。
         if network == "h2" && !config.bool("tls") { return false }
-        // 自定义 header 数组还没进 Profile 的 [String:String] maps；
-        // 带 headers 的配置先明确拒绝，避免静默走无 header 的请求。
-        if let opts = maps["http-opts"], let h = opts["headers"], !h.isEmpty {
+        // ws 的自定义 headers 走传输层原生发送（ws-opts.headers），不再拒绝。
+        // grpc 的 gun 连接池参数没有实现，必须拒绝而不是按单流跑。
+        if network == "grpc", GRPCOptions.make(config: config, maps: maps).rejection != nil {
             return false
         }
-        if let opts = maps["ws-opts"], let h = opts["headers"], !h.isEmpty {
-            return false
+        // ws early data 的取值必须自洽（负数、超过 Upgrade 请求上限）。
+        if network == "ws" {
+            let wsOptions = WebSocketOptions.make(config: config, maps: maps,
+                                                  server: config["server"] ?? "",
+                                                  sni: config["sni"] ?? "")
+            if wsOptions.validationError != nil { return false }
         }
 
         let alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
@@ -195,10 +200,22 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.security = Self.security(named: config["cipher"] ?? "auto") ?? .aes128gcm
         self.alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         self.xudp = Self.xudpEnabled(config: config)
+        let network = (config["network"] ?? "tcp").lowercased()
+        let grpcRejection = network == "grpc"
+            ? GRPCOptions.make(config: config, maps: maps).rejection : nil
+        let wsError = network == "ws"
+            ? WebSocketOptions.make(config: config, maps: maps,
+                                    server: config["server"] ?? "",
+                                    sni: config["sni"] ?? "").validationError
+            : nil
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
         } else if let variant = Self.unsupportedUDPVariant(config: config) {
             self.configError = "vmess 暂不支持 UDP 形态 \(variant)"
+        } else if let grpcRejection {
+            self.configError = grpcRejection
+        } else if let wsError {
+            self.configError = wsError
         } else {
             self.configError = nil
         }
@@ -406,6 +423,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         } else if network == "http" {
             tls?.alpn = ["http/1.1"]
         }
+        // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值。
+        if network == "ws", tls != nil,
+           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+            tls?.serverName = hostHeader
+        }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
@@ -511,16 +533,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                        server: server, sni: sni)
         let early = earlyData
 
-        if network == "ws" && early.max > 0 {
-            VMessEarlyWebSocket.open(conn: base, path: ws.path, host: ws.host,
-                                     handshake: handshake,
-                                     maxEarlyData: early.max,
-                                     headerName: early.headerName,
-                                     queue: queue, completion: completion)
-            return
-        }
+        // ws 的 early data 由 TransportLayer → WebSocket 的懒握手流统一处理，
+        // 三种协议共用一份实现（见 WebSocketEarlyDataStream）。
         if network == "httpupgrade" || (network == "ws" && isHTTPUpgrade) {
             VMessHTTPUpgrade.open(conn: base, path: ws.path, host: ws.host,
+                                  headers: ws.headers,
                                   handshake: handshake,
                                   maxEarlyData: early.max,
                                   headerName: early.headerName,
@@ -1128,63 +1145,10 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
     }
 }
 
-/// 在 WebSocket Upgrade 请求里携带 VMess 握手的前 N 字节。
-///
-/// 与 mihomo 的行为一致：`early-data-header-name` 为空时把 base64url
-/// 直接追加到 path 后面；否则放进指定 header。剩余握手字节在 101 之后
-/// 通过正常 WebSocket 帧发送。
-enum VMessEarlyWebSocket {
-    static func open(conn: ProxyStream, path: String, host: String,
-                     handshake: Data, maxEarlyData: Int, headerName: String,
-                     queue: DispatchQueue,
-                     completion: @escaping @Sendable
-                     (Result<(ProxyStream, Data), Error>) -> Void) {
-        let keep = max(0, min(maxEarlyData, handshake.count))
-        let early = Data(handshake.prefix(keep))
-        let rest = Data(handshake.dropFirst(keep))
-        let encoded = vmessBase64URL(early)
-        var requestPath = path.isEmpty ? "/" : path
-        var extraHeader = ""
-        if headerName.isEmpty {
-            requestPath += encoded
-        } else {
-            extraHeader = "\(headerName): \(encoded)\r\n"
-        }
-        let key = SSRandom.bytes(16).base64EncodedString()
-        let request = "GET \(requestPath) HTTP/1.1\r\n"
-            + "Host: \(host)\r\n"
-            + "Upgrade: websocket\r\n"
-            + "Connection: Upgrade\r\n"
-            + "Sec-WebSocket-Key: \(key)\r\n"
-            + "Sec-WebSocket-Version: 13\r\n"
-            + "User-Agent: SDP\r\n"
-            + extraHeader
-            + "\r\n"
-        conn.send(Data(request.utf8)) { error in
-            if let error { completion(.failure(error)); return }
-            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
-                             limit: 32 * 1024) { result in
-                switch result {
-                case .failure(let error):
-                    completion(.failure(error))
-                case .success(let (head, leftover)):
-                    do {
-                        try WebSocket.validateHandshake(head: head, key: key)
-                        let stream = WebSocketStream(inner: conn, prefix: leftover,
-                                                     queue: queue)
-                        completion(.success((stream, rest)))
-                    } catch {
-                        completion(.failure(error))
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// V2Ray HTTPUpgrade：HTTP/1.1 Upgrade 后直接搬原始字节，没有 WebSocket 帧。
 enum VMessHTTPUpgrade {
     static func open(conn: ProxyStream, path: String, host: String,
+                     headers: [(String, String)],
                      handshake: Data, maxEarlyData: Int, headerName: String,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable
@@ -1202,11 +1166,19 @@ enum VMessHTTPUpgrade {
                 extraHeader = "\(headerName): \(encoded)\r\n"
             }
         }
+        var extraHeaders = ""
+        var hasUserAgent = false
+        for (name, value) in headers {
+            if name.lowercased() == "user-agent" { hasUserAgent = true }
+            extraHeaders += "\(name): \(value)\r\n"
+        }
+        let userAgent = hasUserAgent ? "" : "User-Agent: SDP\r\n"
         let request = "GET \(requestPath) HTTP/1.1\r\n"
             + "Host: \(host)\r\n"
             + "Upgrade: websocket\r\n"
             + "Connection: Upgrade\r\n"
-            + "User-Agent: SDP\r\n"
+            + userAgent
+            + extraHeaders
             + extraHeader
             + "\r\n"
         conn.send(Data(request.utf8)) { error in

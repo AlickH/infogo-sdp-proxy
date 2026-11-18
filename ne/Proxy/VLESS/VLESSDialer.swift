@@ -93,6 +93,25 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if unsupportedModifier(config: config, maps: maps) != nil {
             return false
         }
+        // early data 只在 ws 传输层实现；其它 network（tcp/h2/grpc/httpupgrade/
+        // xhttp）上没有对应语义，配了就必须拒绝而不是静默忽略。
+        let early = earlyData(config: config, maps: maps)
+        if early.max < 0 { return false }
+        if early.max > 0, network != "ws" { return false }
+        if !early.headerName.isEmpty, early.max <= 0 { return false }
+        // ws 的自定义 headers / early data 由传输层原生发送；取值不合法
+        // （负数、超长、头名/头值含控制字符）必须拒绝而不是静默忽略。
+        if network == "ws" {
+            let wsOptions = WebSocketOptions.make(config: config, maps: maps,
+                                                  server: config["server"] ?? "",
+                                                  sni: config["sni"] ?? "")
+            if wsOptions.validationError != nil { return false }
+        }
+        // grpc 的 gun 连接池参数没有实现，带这些字段的节点明确拒绝。
+        if network == "grpc",
+           GRPCOptions.make(config: config, maps: maps).rejection != nil {
+            return false
+        }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
         let flow = (config["flow"] ?? "").lowercased()
         // mux 与 vision 的 Direct 互斥：mux 帧不是内层 TLS，不能进 Direct 路径。
@@ -176,7 +195,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if !config.bool("tls") && !reality {
             return "vless xhttp 需要 TLS/REALITY；无 TLS 未实现"
         }
-        if let headers = opts["headers"], !headers.trimmingCharacters(in: .whitespaces).isEmpty {
+        // headers 在 Profile.maps 里是扁平编码（`headers.<Name>`）。
+        if opts.keys.contains(where: { $0.hasPrefix("headers.") }) {
             return "vless xhttp 的 xhttp-opts.headers 未实现"
         }
         return nil
@@ -209,6 +229,18 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                             method: method.isEmpty ? "POST" : method,
                             noGRPCHeader: noGRPC,
                             mode: xhttpMode(config: config, maps: maps, reality: reality))
+    }
+
+    /// ws early data 配置。平铺字段与 `ws-opts` 内字段都接受（mihomo 语义）。
+    static func earlyData(config: [String: String],
+                          maps: [String: [String: String]]) -> (max: Int, headerName: String) {
+        let ws = maps["ws-opts"] ?? [:]
+        let rawMax = config["max-early-data"] ?? ws["max-early-data"] ?? ""
+        let max = Int(rawMax.trimmingCharacters(in: .whitespaces)) ?? 0
+        let header = (config["early-data-header-name"]
+            ?? ws["early-data-header-name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        return (max, header)
     }
 
     private let name: String
@@ -296,6 +328,34 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             completion(.failure(DialerError.badConfig(
                 "vless 未支持的修饰器 \(modifier)")))
+            return
+        }
+        let early = Self.earlyData(config: config, maps: maps)
+        if early.max < 0 {
+            completion(.failure(DialerError.badConfig(
+                "vless max-early-data 不能为负：\(early.max)")))
+            return
+        }
+        if early.max > 0, network != "ws" {
+            completion(.failure(DialerError.badConfig(
+                "vless 的 early data 只在 network=ws 实现，当前 network=\(network)")))
+            return
+        }
+        if !early.headerName.isEmpty, early.max <= 0 {
+            completion(.failure(DialerError.badConfig(
+                "vless 配了 early-data-header-name 但没有 max-early-data")))
+            return
+        }
+        if network == "ws",
+           let wsError = WebSocketOptions.make(config: config, maps: maps,
+                                               server: server,
+                                               sni: config["sni"] ?? "").validationError {
+            completion(.failure(DialerError.badConfig(wsError)))
+            return
+        }
+        if network == "grpc",
+           let rejection = GRPCOptions.make(config: config, maps: maps).rejection {
+            completion(.failure(DialerError.badConfig(rejection)))
             return
         }
         guard flow.isEmpty || flow == "xtls-rprx-vision" else {
@@ -476,6 +536,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                     config: self.config, maps: self.maps,
                     server: self.server, sni: sni)
                 VLESSHTTPUpgrade.open(conn: adapter, path: opts.path, host: opts.host,
+                                      headers: opts.headers,
                                       header: Data(header), queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let e):
@@ -756,6 +817,11 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
         if network == "grpc" || network == "h2" { tls?.alpn = ["h2"] }
+        // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值。
+        if network == "ws", tls != nil,
+           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+            tls?.serverName = hostHeader
+        }
         if network == "xhttp" { tls?.alpn = ["h2"] }
         if network == "httpupgrade" { tls?.alpn = ["http/1.1"] }
         let tlsOptions = tls
@@ -770,6 +836,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                         config: self.config, maps: self.maps,
                         server: self.server, sni: tlsOptions?.serverName ?? "")
                     VLESSHTTPUpgrade.open(conn: base, path: opts.path, host: opts.host,
+                                          headers: opts.headers,
                                           header: header, queue: queue,
                                           completion: completion)
                     return
@@ -854,6 +921,8 @@ private final class ConnectCompletion: @unchecked Sendable {
 struct VLESSHTTPUpgradeOptions {
     let path: String
     let host: String
+    /// ws-opts.headers 同样适用于 httpupgrade（mihomo 里两者共用 WSOpts）。
+    let headers: [(String, String)]
 
     static func make(config: [String: String], maps: [String: [String: String]],
                      server: String, sni: String) -> VLESSHTTPUpgradeOptions {
@@ -868,7 +937,14 @@ struct VLESSHTTPUpgradeOptions {
             .trimmingCharacters(in: .whitespaces)
         if host.isEmpty { host = sni }
         if host.isEmpty { host = server }
-        return VLESSHTTPUpgradeOptions(path: path, host: host)
+        let ws = maps["ws-opts"] ?? [:]
+        var headers: [(String, String)] = []
+        for key in ws.keys.sorted() where key.hasPrefix("headers.") {
+            let name = String(key.dropFirst("headers.".count))
+            guard !name.isEmpty, name.lowercased() != "host" else { continue }
+            headers.append((name, ws[key] ?? ""))
+        }
+        return VLESSHTTPUpgradeOptions(path: path, host: host, headers: headers)
     }
 }
 
@@ -876,15 +952,24 @@ struct VLESSHTTPUpgradeOptions {
 /// 收到 101 之后直接搬原始字节，没有 WebSocket 帧。VLESS 请求头在 101 后发送。
 enum VLESSHTTPUpgrade {
     static func open(conn: ProxyStream, path: String, host: String,
+                     headers: [(String, String)] = [],
                      header: Data, queue: DispatchQueue,
                      completion: @escaping @Sendable
                      (Result<ProxyStream, Error>) -> Void) {
         let target = path.isEmpty ? "/" : path
+        var extraHeaders = ""
+        var hasUserAgent = false
+        for (name, value) in headers {
+            if name.lowercased() == "user-agent" { hasUserAgent = true }
+            extraHeaders += "\(name): \(value)\r\n"
+        }
+        let userAgent = hasUserAgent ? "" : "User-Agent: SDP\r\n"
         let request = "GET \(target) HTTP/1.1\r\n"
             + "Host: \(host)\r\n"
             + "Upgrade: websocket\r\n"
             + "Connection: Upgrade\r\n"
-            + "User-Agent: SDP\r\n"
+            + userAgent
+            + extraHeaders
             + "\r\n"
         conn.send(Data(request.utf8)) { error in
             if let error { completion(.failure(error)); return }

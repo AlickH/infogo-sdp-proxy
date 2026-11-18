@@ -190,6 +190,9 @@ struct Profile: Equatable {
         /// 订阅里这些是内联 map（`reality-opts: { public-key: x }`），
         /// 塞不进 [String: String]。带 reality 的 VLESS 节点全靠它，
         /// 丢了就注册失败——实测 163 个节点里有 60 个因此失败。
+        ///
+        /// 第三层 map（`ws-opts.headers`）用扁平 key 编码（`headers.Host`），
+        /// 保持这里的类型不变；见 ProfileYAML.FlowMap。
         var maps: [String: [String: String]] = [:]
         /// 由若干 map 组成的列表，如 WireGuard 的多个 peer：
         ///

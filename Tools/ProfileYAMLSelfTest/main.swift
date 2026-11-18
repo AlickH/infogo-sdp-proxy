@@ -45,22 +45,116 @@ for name in ["A", "B"] {
 check("B 的 short-id 保留字面值 null",
       node(reality, "B")?.maps["reality-opts"]?["short-id"] == "null")
 
-// MARK: - 三层嵌套：ws-opts.headers
+// MARK: - 三层嵌套：ws-opts.headers（扁平编码，maps 类型不变）
 
 let ws = """
 proxies:
-  - { name: W, type: vless, network: ws, ws-opts: { path: /p, headers: { Host: a.example.com } } }
+  - name: W
+    type: vless
+    network: ws
+    server: 1.1.1.1
+    port: 443
+    uuid: u
+    ws-opts:
+      path: /p?x=1
+      max-early-data: 2048
+      early-data-header-name: Sec-WebSocket-Protocol
+      headers:
+        Host: a.example.com
+        X-Foo: b, c
+  - { name: W2, type: vmess, server: 1.1.1.1, port: 443, ws-opts: { path: /p, headers: { Host: h2.example.com, Authorization: 'Bearer x' } } }
 """
 if let w = node(ws, "W") {
-    check("ws-opts.path", w.maps["ws-opts"]?["path"] == "/p", "\(w.maps)")
-    // headers 是第三层，`maps` 的类型只有两层，装不下——已知限制，由
-    // WebSocketOptions 退回到 sni/ws-host 取 Host。这里只确认它没有把
-    // 顶层字段弄脏（那才是会引发误配置的形态）。
+    let opts = w.maps["ws-opts"] ?? [:]
+    check("ws-opts.path", opts["path"] == "/p?x=1", "\(opts)")
+    check("ws-opts.max-early-data", opts["max-early-data"] == "2048", "\(opts)")
+    check("ws-opts.early-data-header-name",
+          opts["early-data-header-name"] == "Sec-WebSocket-Protocol", "\(opts)")
+    check("ws-opts.headers.Host（块式第二层）", opts["headers.Host"] == "a.example.com",
+          "\(opts)")
+    check("ws-opts.headers.X-Foo（含逗号的值）", opts["headers.X-Foo"] == "b, c",
+          "\(opts)")
     check("顶层没有漏出的 headers/path",
           w.fields["headers"] == nil && w.fields["path"] == nil,
           "fields=\(w.fields.filter { $0.key != "name" && $0.key != "type" })")
 } else {
     out("FAIL 解析不出节点 W"); failures += 1
+}
+if let w2 = node(ws, "W2") {
+    let opts = w2.maps["ws-opts"] ?? [:]
+    check("行内 ws-opts.headers.Host", opts["headers.Host"] == "h2.example.com", "\(opts)")
+    check("行内 ws-opts.headers.Authorization",
+          opts["headers.Authorization"] == "Bearer x", "\(opts)")
+} else {
+    out("FAIL 解析不出节点 W2"); failures += 1
+}
+
+// MARK: - 序列化往返：嵌套 headers 不能丢、不能降级成字符串
+
+let wsProfile = ProfileYAML.parse(ws)
+let wsRoundTrip = ProfileYAML.parse(ProfileYAML.serialize(wsProfile))
+check("ws headers 序列化往返后 proxies 完全相等",
+      wsRoundTrip.proxies == wsProfile.proxies,
+      "serialized=\n\(ProfileYAML.serialize(wsProfile))")
+check("序列化输出里 headers 是嵌套 map",
+      ProfileYAML.serialize(wsProfile).contains("headers: { "),
+      "\n\(ProfileYAML.serialize(wsProfile))")
+
+// 敏感值分离 / 合并：Authorization 头不能留在 profile.yaml，合并后要原样还原
+let (cleanProfile, secrets) = wsProfile.splitSecrets()
+let cleanText = ProfileYAML.serialize(cleanProfile)
+check("ws headers 的 Authorization 被摘进 secrets",
+      secrets.proxies["W2"]?.maps["ws-opts"]?["headers.Authorization"] == "Bearer x",
+      "\(secrets.proxies["W2"]?.maps ?? [:])")
+check("profile.yaml 里没有 Authorization 头", !cleanText.contains("Authorization"),
+      "\n\(cleanText)")
+let merged = ProfileYAML.parse(cleanText).mergingSecrets(secrets)
+check("mergingSecrets 还原 ws headers",
+      merged.proxies == wsProfile.proxies, "\(merged.proxies.map(\.maps))")
+
+// http-opts.headers 同样按扁平编码保留
+let httpOpts = """
+proxies:
+  - { name: H, type: vmess, server: 1.1.1.1, port: 80, http-opts: { method: GET, path: [/a], headers: { Host: h.example.com, X-Test: '1' } } }
+"""
+if let h = node(httpOpts, "H") {
+    check("http-opts.headers.Host", h.maps["http-opts"]?["headers.Host"] == "h.example.com",
+          "\(h.maps["http-opts"] ?? [:])")
+} else {
+    out("FAIL 解析不出节点 H"); failures += 1
+}
+
+// MARK: - ech-opts（块式与行内 map 都要进 maps，不能掉成顶层字段）
+
+let ech = """
+proxies:
+  - name: E
+    type: trojan
+    server: 1.1.1.1
+    port: 443
+    ech-opts:
+      enable: true
+      config: AEX+DQBBxQAgACB0ZXN0
+  - { name: E2, type: trojan, server: 1.1.1.1, port: 443, ech-opts: { enable: true, config: AEX+DQBB } }
+"""
+if let e = node(ech, "E") {
+    check("块式 ech-opts.enable", e.maps["ech-opts"]?["enable"] == "true",
+          "\(e.maps["ech-opts"] ?? [:])")
+    check("块式 ech-opts.config", e.maps["ech-opts"]?["config"] == "AEX+DQBBxQAgACB0ZXN0",
+          "\(e.maps["ech-opts"] ?? [:])")
+    check("块式 ech-opts 没有漏到顶层", e.fields["enable"] == nil && e.fields["config"] == nil,
+          "fields=\(e.fields.filter { $0.key != "name" && $0.key != "type" })")
+} else {
+    out("FAIL 解析不出节点 E"); failures += 1
+}
+if let e2 = node(ech, "E2") {
+    check("行内 ech-opts.config 往返",
+          ProfileYAML.parse(ProfileYAML.serialize(ProfileYAML.parse(ech)))
+              .proxies.first(where: { $0.name == "E2" })?.maps["ech-opts"]?["config"]
+              == "AEX+DQBB",
+          "\(e2.maps["ech-opts"] ?? [:])")
+} else {
+    out("FAIL 解析不出节点 E2"); failures += 1
 }
 
 // MARK: - 引号内的逗号与冒号不能被当成分隔符

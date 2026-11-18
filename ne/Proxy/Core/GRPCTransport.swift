@@ -51,6 +51,14 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private var reading = false
     private var eof = false
 
+    // 健康检查（mihomo gun 的 `ping-interval`）：空闲时发 HTTP/2 PING，
+    // 超时没收到 ACK 就明确断流，不能让一条死连接悄悄挂着。
+    private let pingInterval: TimeInterval
+    private var pingTimer: DispatchSourceTimer?
+    private var pingOutstanding: (payload: Data, sentAt: Date)?
+    private var lastInboundAt = Date()
+    private static let defaultPingTimeout: TimeInterval = 15
+
     private static let highWatermark = 256 * 1024
     private static let maxSendChunk = 16000
     private static let connectionWindowIncrement = 8 * 1024 * 1024
@@ -58,20 +66,24 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(inner: ProxyStream, queue: DispatchQueue, framing: Framing) {
+    init(inner: ProxyStream, queue: DispatchQueue, framing: Framing,
+         pingInterval: Int) {
         self.inner = inner
         self.queue = queue
         self.framing = framing
+        self.pingInterval = TimeInterval(max(0, pingInterval))
         inner.onFailure = { [weak self] error in self?.fail(error) }
+        if pingInterval > 0 { startPingTimer() }
     }
 
     // MARK: - 握手
 
     static func open(conn: ProxyStream, path: String, host: String, scheme: String,
                      method: String, headers: [(String, String)], framing: Framing,
-                     queue: DispatchQueue,
+                     pingInterval: Int, queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let stream = HTTP2Stream(inner: conn, queue: queue, framing: framing)
+        let stream = HTTP2Stream(inner: conn, queue: queue, framing: framing,
+                                 pingInterval: pingInterval)
         var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
         initial.append(frame(type: 0x4, flags: 0, streamID: 0,
                              payload: settingsPayload()))
@@ -139,6 +151,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     }
 
     func cancel() {
+        stopPingTimer()
         closed = true
         inner.cancel()
     }
@@ -277,6 +290,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func handleFrame(type: UInt8, flags: UInt8, stream: UInt32,
                              length: Int, payload: Data) {
+        lastInboundAt = Date()
         switch type {
         case 0x0:   // DATA
             if length > 0 {
@@ -311,8 +325,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 applySettings(payload)
                 sendFrame(type: 0x4, flags: 0x1, streamID: 0, payload: Data())
             }
-        case 0x6:   // PING
-            if flags & 0x1 == 0 {
+        case 0x6:   // PING：对端 ACK 我们发出的健康检查，未 ACK 的照常回 ACK
+            if flags & 0x1 != 0 {
+                if let outstanding = pingOutstanding, outstanding.payload == payload {
+                    pingOutstanding = nil
+                }
+            } else {
                 sendFrame(type: 0x6, flags: 0x1, streamID: 0, payload: payload)
             }
         case 0x7:   // GOAWAY
@@ -445,6 +463,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             return
         }
         eof = true
+        stopPingTimer()
         deliver()
     }
 
@@ -464,6 +483,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private func fail(_ error: Error) {
         guard failed == nil, !closed else { return }
+        stopPingTimer()
         failed = error
         reading = false
         let pending = pendingReceive
@@ -472,6 +492,46 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         for item in sendQueue { item.completion(error) }
         sendQueue.removeAll()
         onFailure?(error)
+    }
+
+    // MARK: - 健康检查（HTTP/2 PING）
+
+    /// 与 mihomo gun 的语义一致：`ping-interval` 秒内没有收到任何数据时才
+    /// 发一次 PING；收到 PING ACK 前不再重复发；15 秒内没有 ACK 就断开。
+    private func startPingTimer() {
+        guard pingTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        // 检查粒度：间隔本身较长时也不必每秒唤醒，最多 1 秒一次。
+        let tick = min(max(pingInterval, 0.2), 1.0)
+        timer.schedule(deadline: .now() + tick, repeating: tick)
+        timer.setEventHandler { [weak self] in self?.pingTick() }
+        pingTimer = timer
+        timer.resume()
+    }
+
+    private func stopPingTimer() {
+        pingTimer?.cancel()
+        pingTimer = nil
+        pingOutstanding = nil
+    }
+
+    private func pingTick() {
+        guard !closed, failed == nil, !eof else {
+            stopPingTimer()
+            return
+        }
+        let now = Date()
+        if let outstanding = pingOutstanding {
+            if now.timeIntervalSince(outstanding.sentAt) >= Self.defaultPingTimeout {
+                fail(DialerError.transport(
+                    "gRPC 健康检查失败：\(Int(Self.defaultPingTimeout)) 秒内没有收到 PING ACK"))
+            }
+            return
+        }
+        guard now.timeIntervalSince(lastInboundAt) >= pingInterval else { return }
+        let payload = SSRandom.bytes(8)
+        pingOutstanding = (payload, now)
+        sendFrame(type: 0x6, flags: 0, streamID: 0, payload: payload)
     }
 
     // MARK: - 帧
@@ -513,17 +573,21 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     }
 }
 
-/// gRPC 传输：服务名决定 path `/<service>/Tun`，DATA 用 gRPC 消息封装。
+/// gRPC 传输：服务名决定 path `/<service>/Tun`（以 `/` 开头时直接当 path，
+/// 与 mihomo 的 `ServiceNameToPath` 一致）。
 enum GRPCStream {
     static func open(conn: ProxyStream, service: String, host: String, scheme: String,
+                     userAgent: String, pingInterval: Int,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        HTTP2Stream.open(conn: conn, path: "/\(service)/Tun", host: host, scheme: scheme,
+        let path = service.hasPrefix("/") ? service : "/\(service)/Tun"
+        HTTP2Stream.open(conn: conn, path: path, host: host, scheme: scheme,
                          method: "POST",
                          headers: [("content-type", "application/grpc"),
                                    ("te", "trailers"),
-                                   ("user-agent", "grpc-swift/1.0")],
-                         framing: .grpc, queue: queue, completion: completion)
+                                   ("user-agent", userAgent)],
+                         framing: .grpc, pingInterval: pingInterval,
+                         queue: queue, completion: completion)
     }
 }
 
@@ -534,7 +598,7 @@ enum H2Stream {
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         HTTP2Stream.open(conn: conn, path: path, host: host, scheme: scheme,
                          method: "PUT", headers: [], framing: .raw,
-                         queue: queue, completion: completion)
+                         pingInterval: 0, queue: queue, completion: completion)
     }
 }
 
@@ -557,16 +621,61 @@ struct H2Options {
     }
 }
 
-/// gRPC 传输的配置：服务名决定 path `/<service>/Tun`。
+/// gRPC 传输的配置。
+///
+/// 与 mihomo 的 `GrpcOptions` 对齐：服务名、User-Agent、`ping-interval`。
+/// `max-connections` / `min-streams` / `max-streams` 是 gun 的连接池参数，本轮
+/// 没有实现连接池——它们一旦出现就必须在 `supports()`/建连阶段明确拒绝，
+/// 不能悄悄按单连接跑（多流复用语义完全不同）。
 struct GRPCOptions {
     let service: String
+    let userAgent: String
+    /// 秒；0 表示不做健康检查。
+    let pingInterval: Int
+    /// 非 nil 表示配置里有没实现的选项，节点必须被拒绝。
+    let rejection: String?
 
-    static func make(config: [String: String], maps: [String: [String: String]]) -> GRPCOptions {
-        var service = config["grpc-service-name"] ?? config["serviceName"] ?? ""
-        if service.isEmpty {
-            service = maps["grpc-opts"]?["grpc-service-name"] ?? ""
-        }
+    static func make(config: [String: String],
+                     maps: [String: [String: String]]) -> GRPCOptions {
+        let grpc = maps["grpc-opts"] ?? [:]
+
+        var service = config["grpc-service-name"] ?? config["serviceName"]
+            ?? grpc["grpc-service-name"] ?? ""
+        service = service.trimmingCharacters(in: .whitespaces)
         if service.isEmpty { service = "GunService" }
-        return GRPCOptions(service: service)
+
+        var userAgent = grpc["grpc-user-agent"] ?? config["grpc-user-agent"] ?? ""
+        if userAgent.isEmpty { userAgent = "grpc-swift/1.0" }
+
+        var rejection: String?
+        var pingInterval = 0
+        let pingText = (grpc["ping-interval"] ?? config["ping-interval"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if !pingText.isEmpty {
+            guard let value = Int(pingText), value >= 0 else {
+                return GRPCOptions(service: service, userAgent: userAgent,
+                                   pingInterval: 0,
+                                   rejection: "grpc ping-interval 不是非负整数：\(pingText)")
+            }
+            pingInterval = value
+        }
+
+        // gun 连接池参数：没有实现就必须拒绝。
+        let poolKeys = ["max-connections", "min-streams", "max-streams"]
+        for key in poolKeys {
+            let text = (grpc[key] ?? config[key] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            guard let value = Int(text), value >= 0 else {
+                rejection = "grpc \(key) 不是非负整数：\(text)"
+                break
+            }
+            if value > 0 {
+                rejection = "grpc \(key)=\(value) 未实现（gun 连接池 / 多流复用）"
+                break
+            }
+        }
+        return GRPCOptions(service: service, userAgent: userAgent,
+                           pingInterval: pingInterval, rejection: rejection)
     }
 }

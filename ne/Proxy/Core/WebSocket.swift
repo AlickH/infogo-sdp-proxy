@@ -6,6 +6,20 @@ import Foundation
 /// 客户端只做「二进制帧 + 掩码」，服务器帧不掩码；控制帧只处理 ping/pong/close。
 /// 握手是标准 HTTP Upgrade，校验 `101` 与 `Sec-WebSocket-Accept`（RFC 里明确要求，
 /// 不校验等于放弃对中间盒/错端口的区分能力）。
+///
+/// 选项语义与 mihomo 的 `ws-opts` 对齐：
+///   - `path` / Host；
+///   - `headers`：任意请求头（含 Host 覆盖，Host 同时可作为 TLS SNI 的默认值，
+///     见 `hostHeader`）；
+///   - `max-early-data` / `early-data-header-name`：握手时把首批应用字节
+///     base64url（无填充）塞进 Upgrade 请求，服务端在 101 之前就能拿到握手，
+///     省一个 RTT。`early-data-header-name` 为空时追加到 path 后面（老 V2Ray
+///     形态），否则放进该请求头（Xray/mihomo 的 `Sec-WebSocket-Protocol` 形态）；
+///   - path 里带 `?ed=N` 时按 Xray 约定取 N 并强制用 `Sec-WebSocket-Protocol`。
+///
+/// early data 必须等业务层写入第一批字节才知道要提前发什么，所以有 early data
+/// 时返回一个「懒握手」的流：第一次 send/finishSend 才真正发 Upgrade 请求。
+/// 这样 VLESS / VMess / Trojan 不需要各自复制一份 early data 代码。
 enum WebSocket {
     static let guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -13,20 +27,52 @@ enum WebSocket {
     ///
     /// `conn` 是下层传输：系统 TLS 时是 NWConnectionStream，REALITY 时是
     /// RealityTLSProxyStream——两者都满足 ProxyStream，所以 ws 不关心 TLS 是谁实现的。
+    static func open(conn: ProxyStream, options: WebSocketOptions,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let error = options.validationError {
+            conn.cancel()
+            completion(.failure(DialerError.badConfig(error)))
+            return
+        }
+        if options.maxEarlyData > 0 {
+            // 懒握手：等业务层的第一批字节，把它们塞进 Upgrade 请求。
+            let stream = WebSocketEarlyDataStream(inner: conn, options: options,
+                                                  queue: queue)
+            completion(.success(stream))
+            return
+        }
+        handshake(conn: conn, options: options, earlyData: Data(),
+                  queue: queue) { result in
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let stream):
+                completion(.success(stream))
+            }
+        }
+    }
+
+    /// 兼容入口（shadowsocks 的 v2ray-plugin 直接用它）：没有 headers / early data。
     static func open(conn: ProxyStream, path: String, host: String,
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let keyBytes = SSRandom.bytes(16)
-        let key = keyBytes.base64EncodedString()
-        var request = "GET \(path.isEmpty ? "/" : path) HTTP/1.1\r\n"
-        request += "Host: \(host)\r\n"
-        request += "Upgrade: websocket\r\n"
-        request += "Connection: Upgrade\r\n"
-        request += "Sec-WebSocket-Key: \(key)\r\n"
-        request += "Sec-WebSocket-Version: 13\r\n"
-        request += "User-Agent: SDP\r\n\r\n"
+        let options = WebSocketOptions(path: path, host: host, headers: [],
+                                       maxEarlyData: 0, earlyDataHeaderName: "")
+        open(conn: conn, options: options, queue: queue, completion: completion)
+    }
 
-        conn.send(Data(request.utf8)) { err in
+    /// 发 Upgrade 请求、校验 101，返回 WebSocket 帧流。
+    ///
+    /// `earlyData` 非空时先 base64url 编码，按 options 决定放 path 还是请求头；
+    /// 这些字节在 101 之前就发出去了，调用方不能再发一次。
+    static func handshake(conn: ProxyStream, options: WebSocketOptions,
+                          earlyData: Data, queue: DispatchQueue,
+                          completion: @escaping @Sendable
+                          (Result<WebSocketStream, Error>) -> Void) {
+        let key = SSRandom.bytes(16).base64EncodedString()
+        let request = makeRequest(options: options, key: key, earlyData: earlyData)
+        conn.send(request) { err in
             if let err { completion(.failure(err)); return }
             StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
                              limit: 32 * 1024) { result in
@@ -36,7 +82,8 @@ enum WebSocket {
                 case .success(let (head, leftover)):
                     do {
                         try validateHandshake(head: head, key: key)
-                        let stream = WebSocketStream(inner: conn, prefix: leftover, queue: queue)
+                        let stream = WebSocketStream(inner: conn, prefix: leftover,
+                                                     queue: queue)
                         completion(.success(stream))
                     } catch {
                         completion(.failure(error))
@@ -44,6 +91,55 @@ enum WebSocket {
                 }
             }
         }
+    }
+
+    /// Upgrade 请求文本（含 early data 的两种形态）。
+    static func makeRequest(options: WebSocketOptions, key: String,
+                            earlyData: Data) -> Data {
+        var path = options.path.isEmpty ? "/" : options.path
+        var earlyHeader: (String, String)?
+        if !earlyData.isEmpty {
+            let encoded = base64URL(earlyData)
+            if options.earlyDataHeaderName.isEmpty {
+                // 追加到 path：`/tunnel` + base64url；有 query 时插在 query 前。
+                if let questionMark = path.firstIndex(of: "?") {
+                    let query = String(path[path.index(after: questionMark)...])
+                    path = String(path[..<questionMark]) + encoded + "?" + query
+                } else {
+                    path += encoded
+                }
+            } else {
+                earlyHeader = (options.earlyDataHeaderName, encoded)
+            }
+        }
+        var request = "GET \(path) HTTP/1.1\r\n"
+        request += "Host: \(options.host)\r\n"
+        request += "Upgrade: websocket\r\n"
+        request += "Connection: Upgrade\r\n"
+        request += "Sec-WebSocket-Key: \(key)\r\n"
+        request += "Sec-WebSocket-Version: 13\r\n"
+        var hasUserAgent = false
+        for (name, value) in options.headers {
+            if name.lowercased() == "user-agent" { hasUserAgent = true }
+            if let earlyHeader, name.lowercased() == earlyHeader.0.lowercased() {
+                continue
+            }
+            request += "\(name): \(value)\r\n"
+        }
+        if !hasUserAgent { request += "User-Agent: SDP\r\n" }
+        if let earlyHeader {
+            request += "\(earlyHeader.0): \(earlyHeader.1)\r\n"
+        }
+        request += "\r\n"
+        return Data(request.utf8)
+    }
+
+    /// base64url（无填充），Xray / mihomo 的 early data 与 VMess 头都用这个。
+    static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     static func validateHandshake(head: Data, key: String) throws {
@@ -72,6 +168,288 @@ enum WebSocket {
         guard accept == expected else {
             throw DialerError.rejected("websocket Sec-WebSocket-Accept 不匹配")
         }
+    }
+}
+
+/// `network: ws` 的选项。
+struct WebSocketOptions {
+    let path: String
+    let host: String
+    /// 自定义请求头（已剔除 Host，Host 由 `host` 决定）。
+    let headers: [(String, String)]
+    let maxEarlyData: Int
+    let earlyDataHeaderName: String
+
+    /// 配置自洽性检查；nil 表示可用。
+    var validationError: String? {
+        if maxEarlyData < 0 { return "ws max-early-data 不能为负：\(maxEarlyData)" }
+        if maxEarlyData > 32 * 1024 {
+            return "ws max-early-data=\(maxEarlyData) 过大（Upgrade 请求会超过 32KB 上限）"
+        }
+        for (name, value) in headers {
+            guard !name.isEmpty else { return "ws headers 里有空头名" }
+            // 注意：CRLF 在 Swift 里是**一个** Character（字素簇），
+            // `String.contains("\r")` 对它返回 false；必须查 unicode scalar。
+            guard !name.contains(":") && !name.contains(" ") && !Self.hasLineBreak(name) else {
+                return "ws headers 的头名非法：\(name)"
+            }
+            if Self.hasLineBreak(value) {
+                return "ws headers 的 \(name) 值含换行"
+            }
+        }
+        if !earlyDataHeaderName.isEmpty {
+            guard !earlyDataHeaderName.contains(":")
+                    && !Self.hasLineBreak(earlyDataHeaderName) else {
+                return "ws early-data-header-name 非法：\(earlyDataHeaderName)"
+            }
+        }
+        return nil
+    }
+
+    /// mihomo 的语义：显式配置的 servername/sni 优先；没有时 ws headers 里的
+    /// Host 是 TLS SNI 的默认值，最后才退回服务器地址。
+    static func hostHeader(config: [String: String],
+                           maps: [String: [String: String]]) -> String? {
+        let explicit = (config["sni"] ?? config["servername"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard explicit.isEmpty else { return nil }
+        let ws = maps["ws-opts"] ?? [:]
+        let candidates = ws.filter { $0.key.lowercased() == "headers.host" }
+        guard let host = candidates.values.first else { return nil }
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func make(config: [String: String], maps: [String: [String: String]],
+                     server: String, sni: String) -> WebSocketOptions {
+        let ws = maps["ws-opts"] ?? [:]
+        var path = (ws["path"] ?? config["ws-path"] ?? "/")
+            .trimmingCharacters(in: .whitespaces)
+        if path.isEmpty { path = "/" }
+
+        // headers 在 Profile 里是扁平编码（`headers.Host`），这里还原成头列表。
+        var headers: [(String, String)] = []
+        var headerHost: String?
+        for key in ws.keys.sorted() where key.hasPrefix("headers.") {
+            let name = String(key.dropFirst("headers.".count))
+            let value = ws[key] ?? ""
+            guard !name.isEmpty else { continue }
+            if name.lowercased() == "host" {
+                // Host 覆盖请求行里的 Host（mihomo: request.Host = header）。
+                headerHost = value
+                continue
+            }
+            headers.append((name, value))
+        }
+
+        var host = headerHost ?? ""
+        if host.isEmpty {
+            host = (config["ws-host"] ?? "").trimmingCharacters(in: .whitespaces)
+        }
+        if host.isEmpty { host = sni.isEmpty ? server : sni }
+
+        // early data 的两个来源：ws-opts 字段 / path 的 `?ed=N`（Xray 约定）。
+        var maxEarlyData = Int((ws["max-early-data"]
+            ?? config["max-early-data"] ?? "")
+            .trimmingCharacters(in: .whitespaces)) ?? 0
+        var headerName = (ws["early-data-header-name"]
+            ?? config["early-data-header-name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        (path, maxEarlyData, headerName) = applyEdQuery(
+            path: path, maxEarlyData: maxEarlyData, headerName: headerName)
+
+        return WebSocketOptions(path: path, host: host, headers: headers,
+                                maxEarlyData: maxEarlyData,
+                                earlyDataHeaderName: headerName)
+    }
+
+    /// 头名/头值里是否含 CR 或 LF（请求头注入）。
+    ///
+    /// 不能写成 `value.contains("\r")`：Swift 把 CRLF 当成一个 Character，
+    /// 单个 CR 查不到，会漏掉 `\r\n` 这种真实注入形态。
+    static func hasLineBreak(_ value: String) -> Bool {
+        value.utf8.contains(0x0D) || value.utf8.contains(0x0A)
+    }
+
+    /// path 里的 `?ed=N`：取 N 作为 max-early-data，并强制用
+    /// `Sec-WebSocket-Protocol` 头（Xray 的 ws 早数据形态），然后从 query 里删掉。
+    static func applyEdQuery(path: String, maxEarlyData: Int,
+                             headerName: String) -> (String, Int, String) {
+        guard let questionMark = path.firstIndex(of: "?") else {
+            return (path, maxEarlyData, headerName)
+        }
+        let query = String(path[path.index(after: questionMark)...])
+        var kept: [String] = []
+        var edValue: Int?
+        for part in query.split(separator: "&", omittingEmptySubsequences: false) {
+            if part.hasPrefix("ed=") {
+                edValue = Int(part.dropFirst("ed=".count))
+                continue
+            }
+            kept.append(String(part))
+        }
+        guard let edValue else { return (path, maxEarlyData, headerName) }
+        let rest = kept.filter { !$0.isEmpty }.joined(separator: "&")
+        let base = String(path[..<questionMark])
+        let rebuilt = rest.isEmpty ? base : base + "?" + rest
+        return (rebuilt, edValue, "Sec-WebSocket-Protocol")
+    }
+}
+
+/// 带 early data 的懒握手流。
+///
+/// 第一次写入时把首批字节（最多 `maxEarlyData`）编码进 Upgrade 请求，收到 101
+/// 之后再建 `WebSocketStream`；剩余字节和后续写入都走正常 WebSocket 帧。
+/// 握手失败会明确回给第一次写入的 completion，并让后续读写都失败。
+final class WebSocketEarlyDataStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let options: WebSocketOptions
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+
+    private var stream: WebSocketStream?
+    private var failed: Error?
+    private var closed = false
+    private var opening = false
+    private var finishAfterOpen = false
+    private var queuedSends: [(Data, (Error?) -> Void)] = []
+    private var queuedReceives: [(Int, (Data?, Bool, Error?) -> Void)] = []
+    private var onFailureStorage: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return onFailureStorage }
+        set {
+            lock.lock()
+            let error = failed
+            onFailureStorage = newValue
+            lock.unlock()
+            if let error { newValue?(error) }
+        }
+    }
+
+    init(inner: ProxyStream, options: WebSocketOptions, queue: DispatchQueue) {
+        self.inner = inner
+        self.options = options
+        self.queue = queue
+        inner.onFailure = { [weak self] error in self?.fail(error) }
+    }
+
+    // MARK: - ProxyStream
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        lock.lock()
+        if let failed { lock.unlock(); completion(failed); return }
+        if closed { lock.unlock(); completion(DialerError.transport("websocket 已关闭")); return }
+        if let stream { lock.unlock(); stream.send(data, completion: completion); return }
+        queuedSends.append((data, completion))
+        let shouldOpen = !opening
+        opening = true
+        lock.unlock()
+        if shouldOpen { open() }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if let failed { lock.unlock(); completion(nil, false, failed); return }
+        if closed { lock.unlock(); completion(nil, true, nil); return }
+        if let stream { lock.unlock(); stream.receive(maximumLength: maximumLength,
+                                                      completion: completion); return }
+        queuedReceives.append((maximumLength, completion))
+        let shouldOpen = !opening
+        opening = true
+        lock.unlock()
+        if shouldOpen { open() }
+    }
+
+    func finishSend() {
+        lock.lock()
+        if let failed { lock.unlock(); return }
+        if closed { lock.unlock(); return }
+        if let stream { lock.unlock(); stream.finishSend(); return }
+        finishAfterOpen = true
+        let shouldOpen = !opening
+        opening = true
+        lock.unlock()
+        if shouldOpen { open() }
+    }
+
+    func cancel() {
+        lock.lock()
+        closed = true
+        let stream = self.stream
+        lock.unlock()
+        if let stream { stream.cancel() } else { inner.cancel() }
+    }
+
+    // MARK: - 懒握手
+
+    private func open() {
+        lock.lock()
+        let earlyLimit = options.maxEarlyData
+        let first = queuedSends.first
+        lock.unlock()
+        // 只提前发第一批写入的前 N 字节；没有待写数据就发空 early data。
+        let early = first.map { Data($0.0.prefix(earlyLimit)) } ?? Data()
+        WebSocket.handshake(conn: inner, options: options, earlyData: early,
+                            queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                self.fail(error)
+            case .success(let stream):
+                self.finishOpen(stream: stream, earlyCount: early.count)
+            }
+        }
+    }
+
+    private func finishOpen(stream: WebSocketStream, earlyCount: Int) {
+        lock.lock()
+        guard failed == nil, !closed else {
+            lock.unlock()
+            stream.cancel()
+            return
+        }
+        self.stream = stream
+        stream.onFailure = { [weak self] error in self?.fail(error) }
+        let sends = queuedSends
+        let receives = queuedReceives
+        let finish = finishAfterOpen
+        queuedSends = []
+        queuedReceives = []
+        lock.unlock()
+
+        if !sends.isEmpty {
+            let (data, completion) = sends[0]
+            let remainder = Data(data.dropFirst(earlyCount))
+            if remainder.isEmpty {
+                completion(nil)
+            } else {
+                stream.send(remainder, completion: completion)
+            }
+            for (data, completion) in sends.dropFirst() {
+                stream.send(data, completion: completion)
+            }
+        }
+        for (maximumLength, completion) in receives {
+            stream.receive(maximumLength: maximumLength, completion: completion)
+        }
+        if finish { stream.finishSend() }
+    }
+
+    private func fail(_ error: Error) {
+        lock.lock()
+        guard failed == nil, !closed else { lock.unlock(); return }
+        failed = error
+        let sends = queuedSends
+        let receives = queuedReceives
+        let handler = onFailureStorage
+        queuedSends = []
+        queuedReceives = []
+        lock.unlock()
+        for (_, completion) in sends { completion(error) }
+        for (_, completion) in receives { completion(nil, false, error) }
+        handler?(error)
     }
 }
 
@@ -307,21 +685,5 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private func sendControl(opcode: UInt8, payload: Data) {
         guard !closed, !eof else { return }
         inner.send(Self.frame(payload, opcode: opcode)) { _ in }
-    }
-}
-
-/// `network: ws` 的 path / Host。
-struct WebSocketOptions {
-    let path: String
-    let host: String
-
-    static func make(config: [String: String], maps: [String: [String: String]],
-                     server: String, sni: String) -> WebSocketOptions {
-        let ws = maps["ws-opts"] ?? [:]
-        var path = ws["path"] ?? config["ws-path"] ?? "/"
-        if path.isEmpty { path = "/" }
-        var host = config["ws-host"] ?? ""
-        if host.isEmpty { host = sni.isEmpty ? server : sni }
-        return WebSocketOptions(path: path, host: host)
     }
 }
