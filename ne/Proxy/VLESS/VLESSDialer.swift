@@ -65,10 +65,32 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         return MuxConfig(enabled: true, concurrency: concurrency)
     }
 
+    /// 当前 VLESS 没有实现的 TLS/传输修饰器。这些字段若被静默忽略，
+    /// 节点会按普通 VLESS/TLS 连接，行为是错的；`supports()` 必须拒绝。
+    static func unsupportedModifier(config: [String: String],
+                                    maps: [String: [String: String]]) -> String? {
+        let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
+                       "ech-opts", "tlsmirror-opts", "mkcp-opts",
+                       "mekya-opts", "kcp-opts", "xhttp-opts"]
+        for key in mapKeys {
+            if let value = maps[key], !value.isEmpty { return key }
+        }
+        let flatKeys = ["shadow-tls", "restls", "jls", "tlsmirror", "ech",
+                        "mekya", "mkcp"]
+        for key in flatKeys where config.bool(key) { return key }
+        return nil
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        guard network == "tcp" || network.isEmpty || network == "ws" || network == "grpc" else {
+        let allowed = ["", "tcp", "ws", "grpc", "h2", "httpupgrade"]
+        guard allowed.contains(network) else {
+            // xhttp 等未实现 transport 由 StreamProxyEngine 的注册失败日志报告，
+            // 这里不要依赖 NE 的 Diag，保持 standalone 自检可编译。
+            return false
+        }
+        if unsupportedModifier(config: config, maps: maps) != nil {
             return false
         }
         guard let uuid = config["uuid"], VLESSUUID.bytes(uuid) != nil else { return false }
@@ -78,9 +100,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if realityConfig(config: config, maps: maps) != nil {
-            // REALITY 的 ws / grpc 与裸 tcp 都在原生范围。vision 只对裸 tcp 有意义
-            // （xray 的 XTLS 只认直接接在 REALITY 后面的连接，中间隔一层 ws/grpc 就
-            // 不是那个连接了），这种组合交给 connect 明确报错，不静默当 vision 用。
+            // REALITY 的 ws / grpc / h2 / httpupgrade 与裸 tcp 都在原生范围。
+            // vision 只对裸 tcp 有意义，这种组合交给 connect 明确报错。
             guard flow.isEmpty || flow == "xtls-rprx-vision" else { return false }
             return true
         }
@@ -189,12 +210,23 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
             return
         }
+        let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade"]
+        guard allowed.contains(network) else {
+            completion(.failure(DialerError.badConfig(
+                "vless network=\(network) 没有原生实现；支持 tcp/ws/grpc/h2/httpupgrade")))
+            return
+        }
+        if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
+            completion(.failure(DialerError.badConfig(
+                "vless 未支持的修饰器 \(modifier)")))
+            return
+        }
         guard flow.isEmpty || flow == "xtls-rprx-vision" else {
             completion(.failure(DialerError.badConfig(
                 "vless flow \(flow) 没有原生实现（只支持 xtls-rprx-vision）")))
             return
         }
-        if flow == "xtls-rprx-vision", network == "ws" || network == "grpc" {
+        if flow == "xtls-rprx-vision", network != "tcp" {
             completion(.failure(DialerError.badConfig(
                 "flow=xtls-rprx-vision 只对裸 tcp 有效（xray 的 XTLS 只认直接接在"
                 + " TLS/REALITY 后面的连接），network=\(network) 不支持")))
@@ -341,7 +373,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 finish(.failure(DialerError.badConfig("vless dialer 已释放")))
                 return
             }
-            if self.network == "ws" || self.network == "grpc" {
+            if self.network == "ws" || self.network == "grpc" || self.network == "h2" {
                 TransportLayer.wrap(conn: adapter, config: self.config, maps: self.maps,
                                     server: self.server, sni: sni, scheme: "https",
                                     queue: queue) { wrapped in
@@ -358,6 +390,22 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                             }
                             finish(.success(VLESSStream(inner: inner)))
                         }
+                    }
+                }
+                return
+            }
+            if self.network == "httpupgrade" {
+                let opts = VLESSHTTPUpgradeOptions.make(
+                    config: self.config, maps: self.maps,
+                    server: self.server, sni: sni)
+                VLESSHTTPUpgrade.open(conn: adapter, path: opts.path, host: opts.host,
+                                      header: Data(header), queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        stream.cancel()
+                        finish(.failure(e))
+                    case .success(let inner):
+                        finish(.success(inner))
                     }
                 }
                 return
@@ -412,8 +460,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             .filter { !$0.isEmpty }
         let required: String?
         switch network {
-        case "ws": required = "http/1.1"
-        case "grpc": required = "h2"
+        case "ws", "httpupgrade": required = "http/1.1"
+        case "grpc", "h2": required = "h2"
         default: required = nil
         }
         guard let required else {
@@ -431,14 +479,25 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private func connectLegacy(header: Data, queue: DispatchQueue,
                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         var tls = config.bool("tls") ? ProxyTLS.from(config: config, server: server) : nil
-        if network == "grpc" { tls?.alpn = ["h2"] }
+        if network == "grpc" || network == "h2" { tls?.alpn = ["h2"] }
+        if network == "httpupgrade" { tls?.alpn = ["http/1.1"] }
         let tlsOptions = tls
         ProxyTransport.connect(server: server, port: port, tls: tlsOptions, queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let conn):
-                TransportLayer.wrap(conn: NWConnectionStream(conn),
+                let base = NWConnectionStream(conn)
+                if self.network == "httpupgrade" {
+                    let opts = VLESSHTTPUpgradeOptions.make(
+                        config: self.config, maps: self.maps,
+                        server: self.server, sni: tlsOptions?.serverName ?? "")
+                    VLESSHTTPUpgrade.open(conn: base, path: opts.path, host: opts.host,
+                                          header: header, queue: queue,
+                                          completion: completion)
+                    return
+                }
+                TransportLayer.wrap(conn: base,
                                     config: self.config, maps: self.maps,
                                     server: self.server, sni: tlsOptions?.serverName ?? "",
                                     scheme: tlsOptions == nil ? "http" : "https",
@@ -502,4 +561,137 @@ private final class ConnectCompletion: @unchecked Sendable {
         guard once.fire() else { return }
         queue.async { self.completion(result) }
     }
+}
+
+// MARK: - HTTPUpgrade（VLESS）
+
+/// `network: httpupgrade` 的路径/主机。Xray 的 `httpupgradeSettings` 与此对应；
+/// 订阅里也可能写成平铺的 `httpupgrade-path` / `httpupgrade-host`。
+struct VLESSHTTPUpgradeOptions {
+    let path: String
+    let host: String
+
+    static func make(config: [String: String], maps: [String: [String: String]],
+                     server: String, sni: String) -> VLESSHTTPUpgradeOptions {
+        let options = maps["httpupgrade-opts"] ?? [:]
+        var path = (options["path"] ?? config["httpupgrade-path"] ?? "/")
+            .trimmingCharacters(in: .whitespaces)
+        if path.isEmpty { path = "/" }
+        if let comma = path.firstIndex(of: ",") { path = String(path[..<comma]) }
+        if !path.hasPrefix("/") { path = "/" + path }
+
+        var host = (options["host"] ?? config["httpupgrade-host"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if host.isEmpty { host = sni }
+        if host.isEmpty { host = server }
+        return VLESSHTTPUpgradeOptions(path: path, host: host)
+    }
+}
+
+/// V2Ray HTTPUpgrade：GET + `Upgrade: websocket` / `Connection: Upgrade`，
+/// 收到 101 之后直接搬原始字节，没有 WebSocket 帧。VLESS 请求头在 101 后发送。
+enum VLESSHTTPUpgrade {
+    static func open(conn: ProxyStream, path: String, host: String,
+                     header: Data, queue: DispatchQueue,
+                     completion: @escaping @Sendable
+                     (Result<ProxyStream, Error>) -> Void) {
+        let target = path.isEmpty ? "/" : path
+        let request = "GET \(target) HTTP/1.1\r\n"
+            + "Host: \(host)\r\n"
+            + "Upgrade: websocket\r\n"
+            + "Connection: Upgrade\r\n"
+            + "User-Agent: SDP\r\n"
+            + "\r\n"
+        conn.send(Data(request.utf8)) { error in
+            if let error { completion(.failure(error)); return }
+            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { result in
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let (head, leftover)):
+                    do {
+                        try validate(head: head)
+                        let buffered = VLESSBufferedStream(inner: conn,
+                                                          prefix: leftover)
+                        buffered.send(header) { error in
+                            if let error {
+                                buffered.cancel()
+                                completion(.failure(error))
+                                return
+                            }
+                            completion(.success(VLESSStream(inner: buffered)))
+                        }
+                    } catch {
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    private static func validate(head: Data) throws {
+        guard let text = String(data: head, encoding: .isoLatin1) else {
+            throw DialerError.transport("vless httpupgrade 响应不是文本")
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let status = lines.first else {
+            throw DialerError.transport("vless httpupgrade 响应为空")
+        }
+        let parts = status.split(separator: " ")
+        guard parts.count >= 2, Int(parts[1]) == 101 else {
+            throw DialerError.rejected("vless httpupgrade 握手失败：\(status)")
+        }
+        var connection = ""
+        var upgrade = ""
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let name = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = pair[1].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "connection" { connection = value }
+            if name == "upgrade" { upgrade = value }
+        }
+        guard connection.split(separator: ",")
+            .map({ $0.trimmingCharacters(in: .whitespaces) })
+            .contains("upgrade"), upgrade == "websocket" else {
+            throw DialerError.rejected(
+                "vless httpupgrade 响应缺少 Upgrade/Connection")
+        }
+    }
+}
+
+/// 已经消费过一段前缀字节的流；后续读写全部转发到 inner。
+final class VLESSBufferedStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private var prefix: Data
+
+    init(inner: ProxyStream, prefix: Data) {
+        self.inner = inner
+        self.prefix = prefix
+    }
+
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        inner.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if !prefix.isEmpty {
+            let n = min(max(1, maximumLength), prefix.count)
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            completion(chunk, false, nil)
+            return
+        }
+        inner.receive(maximumLength: maximumLength, completion: completion)
+    }
+
+    func finishSend() { inner.finishSend() }
+    func cancel() { inner.cancel() }
 }
