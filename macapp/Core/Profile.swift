@@ -58,8 +58,6 @@ struct Profile: Equatable {
         var append: [String] = []
         var id: String { name }
     }
-    /// GEOIP 自定义数据源：国家代码 → URL，覆盖内置数据
-    var geoipSources: [String: String] = [:]
     /// 规则原文，形如 `DOMAIN-SUFFIX,google.com,SDP`。
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
     var rules: [String] = []

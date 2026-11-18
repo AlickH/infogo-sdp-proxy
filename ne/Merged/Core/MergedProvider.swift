@@ -726,20 +726,16 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 优先级藏在代码里，用户既看不到实际生效的规则，也无法预测
         // 改一处会影响什么。
         let profile = loadProfile()
-        // 初始化 GEOIP 数据：内置 CN 段 + 配置里的自定义源
-        // 先装 MaxMind 库（有就用它，覆盖全球），再灌内置/自定义文本表兜底。
-        // 两者共存不冲突：GeoIPStore 内部优先走 mmdb。
+        // 初始化 GEOIP 数据：只装 MaxMind 库。文件由 GeoIPRefresher 在 NE 内
+        // 定时更新；缺失时 GEOIP 规则不命中（规则表继续走 FINAL），不猜结果。
         if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
             let country = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
             let asn = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path
             let hasCountry = FileManager.default.fileExists(atPath: country)
             let hasASN = FileManager.default.fileExists(atPath: asn)
-            if hasCountry || hasASN {
-                GeoIPStore.shared.loadMaxMind(countryPath: hasCountry ? country : nil,
-                                             asnPath: hasASN ? asn : nil)
-            }
+            GeoIPStore.shared.loadMaxMind(countryPath: hasCountry ? country : nil,
+                                          asnPath: hasASN ? asn : nil)
         }
-        GeoIPStore.shared.prepare(custom: profile.geoipSources)
 
         // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。
         // 这一段把「规则只写名字」和「实际投递给谁」解耦：以后加新的

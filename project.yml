@@ -360,12 +360,10 @@ targets:
       - path: "ne/Proxy/ZeroTier/ZeroTierEngine.swift"
       - path: "ne/Proxy/ZeroTier/ZeroTierRuntime.swift"
       - path: "ne/Proxy/ZeroTier/ZeroTierTransport.swift"
-      # 资源：SpotierCore 的 NOTICE（MIT 归属声明）与内置 CN GeoIP 表。
-      # 它们是资源不是源文件，必须独立列；漏掉 NOTICE 会缺许可声明，
-      # 漏掉 geoip-cn.txt 会让 GEOIP,CN 规则在无 MMDB 时失效。
+      # 资源：SpotierCore 的 NOTICE（MIT 归属声明）。
+      # 它是资源不是源文件，必须独立列；漏掉会缺许可声明。
+      # GeoIP 数据不再随包内置——由 GeoIPRefresher 在运行时下载 MMDB。
       - path: "Vendor/SpotierCore/NOTICE.md"
-        buildPhase: resources
-      - path: "ne/Resources/geoip-cn.txt"
         buildPhase: resources
     settings:
       base:

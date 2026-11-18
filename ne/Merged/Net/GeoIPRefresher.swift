@@ -98,6 +98,16 @@ final class GeoIPRefresher: @unchecked Sendable {
             Diag.log("geoip", "取不到数据目录，跳过更新")
             return
         }
+        // 首次安装时这个目录还不存在（早先由主 App 的 GeoIPUpdater 顺手创建）。
+        // 不建它，写盘会报 "The folder ... doesn't exist" —— 而且因为先写
+        // 临时文件、后 rename，错误信息会指到一个用名字拼出来的假"文件夹"，
+        // 极难从字面看出是缺目录。
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            Diag.log("geoip", "建目录失败：\(error.localizedDescription)")
+            return
+        }
         let countryPath = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
         let asnPath = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path
 
