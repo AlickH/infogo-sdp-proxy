@@ -30,7 +30,13 @@ final class MergedTunnel: @unchecked Sendable {
     /// 系统代理接管：与主 App 的 sdp.merged.proxyTakeover 同一个键，
     /// 但 NE 读的是写进 ne-config.json 的副本。
     private static let proxyTakeoverKey = "sdp.merged.proxyTakeover"
-    /// 加密/自定义 DNS 上游；空数组表示按引擎/系统默认。
+    /// DNS 服务器模式：system / custom / mixed。
+    private static let dnsModeKey = "sdp.merged.dnsMode"
+    /// 明文自定义 DNS。
+    private static let dnsServersKey = "sdp.merged.dnsServers"
+    /// 加密 DNS（DoT/DoH/DoQ URL）。
+    private static let dnsEncryptedKey = "sdp.merged.dnsEncryptedServers"
+    /// 旧版合并字段；仅用于迁移。
     private static let dnsUpstreamsKey = "sdp.merged.dnsUpstreams"
     private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
     private static let dnsCooldownKey = "sdp.merged.dnsCooldown"
@@ -43,7 +49,9 @@ final class MergedTunnel: @unchecked Sendable {
     private var _skipProxy: [String]
     private var _selections: [String: String]
     private var _proxyTakeover: Bool
-    private var _dnsUpstreams: [String]
+    private var _dnsMode: String
+    private var _dnsServers: [String]
+    private var _dnsEncrypted: [String]
     private var _dnsDeadline: Double
     private var _dnsCooldown: Double
     private var _dnsFallbackPhysical: Bool
@@ -56,7 +64,12 @@ final class MergedTunnel: @unchecked Sendable {
         _skipProxy = d.stringArray(forKey: Self.skipProxyKey) ?? []
         _selections = (d.dictionary(forKey: Self.selectionsKey) as? [String: String]) ?? [:]
         _proxyTakeover = d.bool(forKey: Self.proxyTakeoverKey)
-        _dnsUpstreams = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
+        let legacy = d.stringArray(forKey: Self.dnsUpstreamsKey) ?? []
+        _dnsMode = d.string(forKey: Self.dnsModeKey) ?? (legacy.isEmpty ? "system" : "custom")
+        _dnsServers = d.stringArray(forKey: Self.dnsServersKey)
+            ?? legacy.filter { !Self.isEncryptedDNS($0) }
+        _dnsEncrypted = d.stringArray(forKey: Self.dnsEncryptedKey)
+            ?? legacy.filter { Self.isEncryptedDNS($0) }
         _dnsDeadline = d.object(forKey: Self.dnsDeadlineKey) as? Double ?? 2
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
         _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
@@ -70,7 +83,9 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_skipProxy, forKey: Self.skipProxyKey)
         d.set(_selections, forKey: Self.selectionsKey)
         d.set(_proxyTakeover, forKey: Self.proxyTakeoverKey)
-        d.set(_dnsUpstreams, forKey: Self.dnsUpstreamsKey)
+        d.set(_dnsMode, forKey: Self.dnsModeKey)
+        d.set(_dnsServers, forKey: Self.dnsServersKey)
+        d.set(_dnsEncrypted, forKey: Self.dnsEncryptedKey)
         d.set(_dnsDeadline, forKey: Self.dnsDeadlineKey)
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
@@ -103,7 +118,8 @@ final class MergedTunnel: @unchecked Sendable {
         out["skipProxy"] = _skipProxy
         out["selections"] = _selections
         out["proxyTakeover"] = _proxyTakeover
-        out["dnsUpstreams"] = _dnsUpstreams
+        out["dnsMode"] = _dnsMode
+        out["dnsUpstreams"] = _dnsServers + _dnsEncrypted
         out["dnsDeadline"] = _dnsDeadline
         out["dnsCooldown"] = _dnsCooldown
         out["dnsFallbackPhysical"] = _dnsFallbackPhysical
@@ -270,15 +286,33 @@ final class MergedTunnel: @unchecked Sendable {
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
-    var dnsUpstreams: [String] {
+    var dnsMode: String {
         lock.lock(); defer { lock.unlock() }
-        return _dnsUpstreams
+        return _dnsMode
     }
 
-    func setDNSUpstreams(_ list: [String]) {
+    var dnsServers: [String] {
         lock.lock(); defer { lock.unlock() }
-        _dnsUpstreams = list
+        return _dnsServers
+    }
+
+    var dnsEncryptedServers: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsEncrypted
+    }
+
+    /// 设置完整 DNS 配置。列表按是否加密分开保存。
+    func setDNSConfig(mode: String, servers: [String], encrypted: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        _dnsMode = mode
+        _dnsServers = servers
+        _dnsEncrypted = encrypted
         persistLocked()
+    }
+
+    static func isEncryptedDNS(_ value: String) -> Bool {
+        let v = value.lowercased()
+        return v.hasPrefix("tls://") || v.hasPrefix("https://") || v.hasPrefix("quic://")
     }
 
     var dnsDeadline: Double {

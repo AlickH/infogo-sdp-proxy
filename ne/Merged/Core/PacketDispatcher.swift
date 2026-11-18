@@ -40,6 +40,8 @@ final class PacketDispatcher {
     private var dnsUpstreams: [String] = []
     /// 用户在设置里指定的 DNS 上游（可含 tls:// / https://）；非空时覆盖引擎默认。
     private var customDNSUpstreams: [String] = []
+    /// system / custom / mixed，与界面「DNS 服务器」三选一对应。
+    private var dnsMode = "system"
     /// 跳过代理的域名/网段（来自通用设置）。域名项用于 DNS 阶段判定。
     private var skipProxy: [String] = []
     /// 代理服务器自身域名：必须解析成真实 IP，绝不能分配 fake-IP。
@@ -288,19 +290,24 @@ final class PacketDispatcher {
         //   3. 公共 DNS 作为最后手段
         //
         // 必须有确定的结果：上游为空就不能接管系统 DNS，否则整机断网。
-        let custom = lock.withLock { customDNSUpstreams }
+        let (custom, mode) = lock.withLock { (customDNSUpstreams, dnsMode) }
         let declared = list.flatMap(\.dnsServers).filter { !$0.isEmpty }
-        var upstream = custom.isEmpty ? declared : custom
-        if upstream.isEmpty { upstream = SystemDNS.snapshot() }
-        // 补一个国内公共 DNS 作为备用。
-        //
-        // 上游只配置一个（如 8.8.8.8）时，它偶尔响应慢就足以让整机解析
-        // 卡顿——并发查询只有在一方先回来时才有意义，单上游没有冗余。
-        // 223.5.5.5 是国内可达性最稳的公共 DNS 之一。
-        // 用户显式配置了上游时，列表必须原样使用：再偷偷追加 223.5.5.5
-        // 会让「我只想用加密 DNS」失效，也会让并发查询混入用户没选的
-        // 解析器。只有没有用户配置时才补默认备用。
-        if custom.isEmpty && !upstream.contains("223.5.5.5") {
+        var upstream: [String]
+        switch mode {
+        case "custom":
+            // 只用用户列表；空列表时退回系统，避免整机断网。
+            upstream = custom
+            if upstream.isEmpty { upstream = declared.isEmpty ? SystemDNS.snapshot() : declared }
+        case "mixed":
+            upstream = custom + declared
+            if upstream.isEmpty { upstream = SystemDNS.snapshot() }
+        default:
+            upstream = declared
+            if upstream.isEmpty { upstream = SystemDNS.snapshot() }
+        }
+        // 系统/混合模式补一个国内公共 DNS 作为备用；纯自定义模式不污染
+        // 用户列表。
+        if mode != "custom" && !upstream.contains("223.5.5.5") {
             upstream.append("223.5.5.5")
         }
         if upstream.isEmpty { upstream = ["223.5.5.5", "8.8.8.8"] }
@@ -548,6 +555,10 @@ final class PacketDispatcher {
     func setDNSTiming(deadline: TimeInterval?, cooldown: TimeInterval?) {
         lock.lock(); let proxy = dnsProxy; lock.unlock()
         proxy?.setTiming(deadline: deadline, cooldown: cooldown)
+    }
+
+    func setDNSMode(_ mode: String) {
+        lock.lock(); dnsMode = mode; lock.unlock()
     }
 
     func setCustomDNSUpstreams(_ list: [String]) {

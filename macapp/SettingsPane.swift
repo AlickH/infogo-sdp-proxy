@@ -123,8 +123,14 @@ struct SettingsPane: View {
     }
 
     private var dnsSummary: String {
-        let list = MergedTunnel.shared.dnsUpstreams
-        return list.isEmpty ? "使用引擎/系统默认" : list.joined(separator: " · ")
+        let mode = MergedTunnel.shared.dnsMode
+        let count = MergedTunnel.shared.dnsServers.count
+            + MergedTunnel.shared.dnsEncryptedServers.count
+        switch mode {
+        case "system": return "使用系统 DNS"
+        case "mixed": return "系统 + 自定义 · \(count) 个"
+        default: return count == 0 ? "自定义 DNS" : "自定义 · \(count) 个"
+        }
     }
 
     // MARK: - GeoIP 数据库
@@ -200,46 +206,99 @@ struct SettingsPane: View {
 /// 逗号分隔的 TextField 里；超时/冷却也用独立的 LabeledContent。
 struct DnsSettingsPage: View {
     @ObservedObject var nav: Navigation
-    @State private var servers: [String] = MergedTunnel.shared.dnsUpstreams
+    @State private var mode = MergedTunnel.shared.dnsMode
+    @State private var plain: [String] = MergedTunnel.shared.dnsServers
+    @State private var encrypted: [String] = MergedTunnel.shared.dnsEncryptedServers
     @State private var deadline = String(MergedTunnel.shared.dnsDeadline)
     @State private var cooldown = String(MergedTunnel.shared.dnsCooldown)
     @State private var fallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
-    @State private var newServer = ""
-    @FocusState private var newServerFocused: Bool
+    @State private var newPlain = ""
+    @State private var newEncrypted = ""
 
     var body: some View {
         Form {
             Section {
-                if servers.isEmpty {
-                    Text("未配置自定义 DNS，使用引擎/系统默认。")
+                Picker("DNS 服务器", selection: $mode) {
+                    Text("使用系统 DNS").tag("system")
+                    Text("使用自定义 DNS").tag("custom")
+                    Text("混合系统和自定义").tag("mixed")
+                }
+                .pickerStyle(.inline)
+            } header: {
+                Text("DNS 服务器")
+            } footer: {
+                Text("系统：沿用引擎/系统 DNS；自定义：只用下面的列表；混合：系统 DNS 与自定义列表一起用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
+                if plain.isEmpty {
+                    Text("未配置自定义 DNS")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
-                ForEach(servers.indices, id: \.self) { i in
+                ForEach(plain.indices, id: \.self) { i in
                     HStack(spacing: 8) {
-                        TextField("IP、tls://、https:// 或 quic://", text: Binding(
-                            get: { i < servers.count ? servers[i] : "" },
-                            set: { if i < servers.count { servers[i] = $0 } }))
+                        TextField("223.5.5.5", text: Binding(
+                            get: { i < plain.count ? plain[i] : "" },
+                            set: { if i < plain.count { plain[i] = $0 } }))
                         Button {
-                            if i < servers.count { servers.remove(at: i) }
+                            if i < plain.count { plain.remove(at: i) }
                         } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .foregroundStyle(.red)
+                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
                         }
                         .buttonStyle(.plain)
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("增加服务器…", text: $newServer)
-                        .focused($newServerFocused)
-                        .onSubmit { addServer() }
-                    Button("增加") { addServer() }
-                        .disabled(newServer.trimmingCharacters(in: .whitespaces).isEmpty)
+                    TextField("增加自定义 DNS…", text: $newPlain)
+                        .onSubmit { add(&plain, newPlain); newPlain = "" }
+                    Button("增加") {
+                        add(&plain, newPlain); newPlain = ""
+                    }
+                    .disabled(newPlain.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             } header: {
-                Text("DNS 服务器")
+                Text("自定义 DNS 服务器")
             } footer: {
-                Text("一行一个。留空使用引擎/系统默认。支持 IP、tls://（DoT）、https://（DoH）、quic://（DoQ）。修改后需要重新连接隧道生效。")
+                Text("明文 DNS（IP 地址），一行一个。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                if encrypted.isEmpty {
+                    Text("未配置加密 DNS")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(encrypted.indices, id: \.self) { i in
+                    HStack(spacing: 8) {
+                        TextField("tls://1.1.1.1", text: Binding(
+                            get: { i < encrypted.count ? encrypted[i] : "" },
+                            set: { if i < encrypted.count { encrypted[i] = $0 } }))
+                        Button {
+                            if i < encrypted.count { encrypted.remove(at: i) }
+                        } label: {
+                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("增加加密 DNS…", text: $newEncrypted)
+                        .onSubmit { add(&encrypted, newEncrypted); newEncrypted = "" }
+                    Button("增加") {
+                        add(&encrypted, newEncrypted); newEncrypted = ""
+                    }
+                    .disabled(newEncrypted.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            } header: {
+                Text("加密 DNS")
+            } footer: {
+                Text("支持 tls://（DoT）、https://（DoH）、quic://（DoQ）。配置后传统 DNS 只用于连通性测试和解析服务器域名。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -278,28 +337,24 @@ struct DnsSettingsPage: View {
 
             Section {
                 Button("应用 DNS 设置") { apply() }
-                    .disabled(servers.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty })
+                    .disabled(plain.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+                              || encrypted.contains { $0.trimmingCharacters(in: .whitespaces).isEmpty })
             }
         }
         .formStyle(.grouped)
         .navigationTitle("DNS")
-        .onAppear {
-            if servers.isEmpty { servers = [] }
-        }
     }
 
-    private func addServer() {
-        let v = newServer.trimmingCharacters(in: .whitespaces)
+    private func add(_ list: inout [String], _ value: String) {
+        let v = value.trimmingCharacters(in: .whitespaces)
         guard !v.isEmpty else { return }
-        servers.append(v)
-        newServer = ""
-        newServerFocused = true
+        list.append(v)
     }
 
     private func apply() {
-        let list = servers.map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        MergedTunnel.shared.setDNSUpstreams(list)
+        let p = plain.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let e = encrypted.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        MergedTunnel.shared.setDNSConfig(mode: mode, servers: p, encrypted: e)
         MergedTunnel.shared.setDNSTiming(deadline: Double(deadline) ?? 2,
                                          cooldown: Double(cooldown) ?? 30)
         MergedTunnel.shared.setDNSFallbackPhysical(fallbackPhysical)

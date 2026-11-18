@@ -194,6 +194,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setSkipProxy(skipProxy)
         d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
+        d.setDNSMode((cfg["dnsMode"] as? String) ?? (((cfg["dnsUpstreams"] as? [String]) ?? []).isEmpty ? "system" : "custom"))
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
         // 明确记录「有没有规则」：规则为空和规则里带 FINAL→reject 是
@@ -453,6 +454,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
+        d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
         let removed = d.swapEngines(next)
         engines = next
         // DIRECT 也由同一个流式引擎终结连接；引擎集合变了要同步，
