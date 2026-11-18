@@ -93,17 +93,25 @@ struct SudokuSelfTest {
             "enable-pure-downlink": pureDownlink ? "true" : "false",
         ]
         let useMux = env["SUDOKU_MUX"] == "1"
+        // SUDOKU_MULTIPLEX 用于显式测试 off/auto/on 三种语义；SUDOKU_MUX=1 是旧用法。
+        let multiplex = env["SUDOKU_MULTIPLEX"]
+            ?? (useMux ? "on" : "")
+        let useMultiplexedStreams = multiplex == "on"
+        // http-mask-host 只覆盖 HTTP Host 头（mihomo 语义），TLS SNI 仍是 server。
+        let maskHost = (env["SUDOKU_HOST"] ?? "").trimmingCharacters(in: .whitespaces)
         var maps: [String: [String: String]] = [:]
         if mode == "none" {
             fields["http-mask"] = "false"
-            if useMux { fields["multiplex"] = "on" }
+            if !multiplex.isEmpty { fields["multiplex"] = multiplex }
         } else if mode == "legacy" {
             fields["http-mask"] = "true"
             fields["http-mask-mode"] = "legacy"
+            if !maskHost.isEmpty { fields["http-mask-host"] = maskHost }
         } else {
             maps["httpmask"] = ["mode": mode]
             if !pathRoot.isEmpty { maps["httpmask"]?["path-root"] = pathRoot }
-            if useMux { maps["httpmask"]?["multiplex"] = "on" }
+            if !multiplex.isEmpty { maps["httpmask"]?["multiplex"] = multiplex }
+            if !maskHost.isEmpty { maps["httpmask"]?["host"] = maskHost }
         }
 
         guard SudokuDialer.supports(config: fields, maps: maps) else {
@@ -127,8 +135,9 @@ struct SudokuSelfTest {
             exit(0)
         }
 
-        if useMux {
-            runMultiplex(dialer: dialer, targetPort: targetPort, mode: mode)
+        if useMultiplexedStreams {
+            runMultiplex(dialer: dialer, targetPort: targetPort, mode: mode,
+                         hostOverride: maskHost)
             exit(0)
         }
 
@@ -264,7 +273,8 @@ private func pattern(_ size: Int, _ seed: UInt8) -> Data {
     return out
 }
 
-private func runMultiplex(dialer: SudokuDialer, targetPort: UInt16, mode: String) {
+private func runMultiplex(dialer: SudokuDialer, targetPort: UInt16, mode: String,
+                          hostOverride: String = "") {
     guard let a = dialStream(dialer, port: targetPort),
           let b = dialStream(dialer, port: targetPort) else {
         exit(1)

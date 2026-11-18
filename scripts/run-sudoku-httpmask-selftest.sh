@@ -78,7 +78,10 @@ for _ in $(seq 1 100); do grep -q ready "$D/tcp_echo.log" 2>/dev/null && break; 
 
 run_mode() {
     local label="$1" mode="$2" pathroot="$3" pure="$4"
-    local port="$5" mux="${6:-0}"
+    local port="$5" mux="${6:-0}" host="${7:-}"
+    # 旧用法 mux=1 表示 multiplex=on；新用法可直接传 on/auto/off。
+    [ "$mux" = "1" ] && mux="on"
+    [ "$mux" = "0" ] && mux=""
     local config="$D/$label.yaml" log="$D/$label.log"
     local mask_block
     if [ "$mode" = "none" ]; then
@@ -120,11 +123,11 @@ EOF
     echo "==> sudoku ${label}（mode=$mode path-root=${pathroot:-none} pure=$pure port=${port}）"
     SUDOKU_PORT="$port" SUDOKU_TARGET_PORT="$ECHO_PORT" SUDOKU_KEY="$RUN_CLIENT_KEY" \
     SUDOKU_MODE="$mode" SUDOKU_PATH_ROOT="$pathroot" SUDOKU_PURE="$pure" \
-    SUDOKU_MUX="$mux" \
+    SUDOKU_MULTIPLEX="$mux" SUDOKU_HOST="$host" \
         "$D/probe"
     # HTTP 隧道模式下每次上传/拉取都是独立 HTTP 请求，无法用 TCP 连接数判断
     # 复用；裸 TCP 模式下两条逻辑流必须只占 1 条连接。
-    if [ "$mux" = "1" ] && [ "$mode" = "none" ]; then
+    if [ "$mux" = "on" ] && [ "$mode" = "none" ]; then
         local accepted
         accepted=$(grep -c "\[Sudoku\] accepted" "$log" 2>/dev/null || true)
         if [ "$accepted" != "1" ]; then
@@ -147,6 +150,10 @@ run_mode "stream-pathroot" "stream" "aabbcc" 0 "$(free_tcp_port)"
 run_mode "stream-pure" "stream" "" 1 "$(free_tcp_port)"
 run_mode "multiplex" "stream" "" 0 "$(free_tcp_port)" 1
 run_mode "multiplex-raw" "none" "" 0 "$(free_tcp_port)" 1
+run_mode "multiplex-auto" "stream" "" 0 "$(free_tcp_port)" auto
+run_mode "multiplex-off" "stream" "" 0 "$(free_tcp_port)" off
+run_mode "host-override" "stream" "" 0 "$(free_tcp_port)" "" cdn.example.com
+run_mode "host-override-legacy" "legacy" "" 0 "$(free_tcp_port)" "" cdn.example.com
 
 echo "==> sudoku 64B 拆分私钥向量"
 python3 scripts/sudoku_splitkey_reference.py vectors > "$D/split-vectors.txt"

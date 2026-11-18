@@ -1663,9 +1663,6 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
             error = "sudoku 的 64 字节拆分私钥不合法（两半必须 < L）"
         } else if !mask.validPathRoot {
             error = "sudoku 的 http-mask-path-root 必须是单个 [A-Za-z0-9_-] 路径段"
-        } else if !mask.host.isEmpty,
-                  mask.host.lowercased() != server.lowercased() {
-            error = "sudoku 的 http-mask-host 与 server 不同时需要独立的 TLS SNI，暂不支持"
         } else if !SudokuDialer.multiplexSupported(mask.multiplex) {
             error = "sudoku 的 multiplex=\(mask.multiplex) 尚未原生支持"
         } else {
@@ -1706,9 +1703,6 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
 
         let mask = SudokuHTTPMaskConfig(config: config, maps: maps)
         guard mask.validPathRoot else { return false }
-        guard mask.host.isEmpty || mask.host.lowercased() == server.lowercased() else {
-            return false
-        }
         guard SudokuDialer.multiplexSupported(mask.multiplex) else { return false }
 
         if let bytes = sudokuHexData(config["key"] ?? ""), bytes.count == 64,

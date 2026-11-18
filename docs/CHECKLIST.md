@@ -143,7 +143,7 @@
 - [ ] Mieru 非 TCP transport / 其他 UDP 形态
 - [x] Sudoku TCP
 - [x] Sudoku UDP（UoT；IPv4/域名 32/1200/8192B；mihomo sudoku inbound E2E；`scripts/run-sudoku-udp-selftest.sh`）
-- [ ] Sudoku HTTP mask / multiplex 完整化
+- [x] Sudoku HTTP mask / multiplex 完整化（legacy/stream/poll/auto/ws 五种 mask 模式、path-root、pure-downlink、multiplex=off/auto/on（on 含双逻辑流交错与单连接复用断言）、`http-mask-host` Host 头覆盖、64B 拆分私钥；`scripts/run-sudoku-httpmask-selftest.sh`）
 - [x] SSH `direct-tcpip`
 - [x] HTTP/HTTPS CONNECT
 - [x] HTTP 代理 `headers`（对齐 mihomo CONNECT 语义：默认 Host/User-Agent/Proxy-Connection + 自定义覆盖 + Basic 认证；明文 `http` 与 TLS `https` 两种代理连接；`scripts/run-http-proxy-selftest.sh`）；mihomo HTTP 出站本身只发 CONNECT，不存在绝对 URI 明文转发
