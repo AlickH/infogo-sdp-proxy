@@ -359,9 +359,13 @@ final class PacketDispatcher {
             var routes: [NEIPv4Route] = []
             if takeover.installsDefaultRoute {
                 // 全接管。用 0/1 + 128/1 两条**更具体**的路由，而不是
-                // 0.0.0.0/0：物理网卡的默认路由仍然存在，两条 /1 覆盖它的
-                // 整个地址空间，按最长前缀必定胜出。直接加 /0 在 macOS 上
-                // 会与已有默认路由冲突（系统只保留一条），结果反而漏流量。
+                // 0.0.0.0/0：两条 /1 覆盖整个 IPv4 地址空间，按最长前缀
+                // 必定胜出，不依赖系统如何处理重复的默认路由。
+                //
+                // macOS 允许物理网卡与 utun 各持一条 default（实测并存），
+                // 但「隧道有 default」不等于「流量会进隧道」——下发 /0 时
+                // 最终落到哪条依赖系统选路实现，本项目没有实测过。用 /1
+                // 分割是确定行为，不引入这种不确定性。
                 routes.append(NEIPv4Route(destinationAddress: "0.0.0.0",
                                           subnetMask: "128.0.0.0"))
                 routes.append(NEIPv4Route(destinationAddress: "128.0.0.0",

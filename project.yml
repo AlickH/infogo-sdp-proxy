@@ -108,6 +108,14 @@ targets:
       - path: "macapp/Views.swift"
       - path: "macapp/WGManager.swift"
       - path: "macapp/YAMLEditor.swift"
+      # Icon Composer 的 .icon 直接作为资源输入。
+      # .icon 在 Xcode 内部被视作「抽象 asset catalog」（folder.iconcomposer.icon
+      # based on folder.abstractassetcatalog），actool 直接吃 .icon 目录本身，
+      # 产出带 Aqua / DarkAqua / Tintable 三套外观的 IconImageStack + 兼容用 AppIcon.icns。
+      # 切勿把它拍平成 appiconset——那会丢掉亮/暗/透明自适应。
+      # 注意：它是**资源**不是源文件，必须独立列一条；漏掉它 App 就没有图标。
+      - path: assets/AppIcon.icon
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy
@@ -350,6 +358,13 @@ targets:
       - path: "ne/Proxy/ZeroTier/ZeroTierEngine.swift"
       - path: "ne/Proxy/ZeroTier/ZeroTierRuntime.swift"
       - path: "ne/Proxy/ZeroTier/ZeroTierTransport.swift"
+      # 资源：SpotierCore 的 NOTICE（MIT 归属声明）与内置 CN GeoIP 表。
+      # 它们是资源不是源文件，必须独立列；漏掉 NOTICE 会缺许可声明，
+      # 漏掉 geoip-cn.txt 会让 GEOIP,CN 规则在无 MMDB 时失效。
+      - path: "Vendor/SpotierCore/NOTICE.md"
+        buildPhase: resources
+      - path: "ne/Resources/geoip-cn.txt"
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy.tunnel

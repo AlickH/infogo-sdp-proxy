@@ -10,7 +10,7 @@
 
 - 仓库：`https://github.com/NodePassProject/Anywhere`
 - 版本：`2.6(419)`，commit `8b1ec05`
-- 规模：619 个 Swift 文件，92,794 行
+- 规模：619 个 Swift 文件，123,822 行
 
 重新拉取：
 
@@ -35,13 +35,17 @@ git clone --depth 1 https://github.com/NodePassProject/Anywhere.git /tmp/anywher
 
 | 层 | 行数 | 说明 |
 |---|---|---|
-| **Anywhere Network Extension** | **23,253** | 其中 **MITM 16,178（70%）** |
-| Shared | 59,951 | 协议、TLS、路由、DNS |
+| **Anywhere Network Extension** | **23,253** | 其中 **MITM 16,178（占 NE 的 69.6%）** |
+| Shared | 62,760 | 协议、TLS、路由、DNS |
 | Packages | 18,668 | AnywhereIP 4,089 / AnywhereQUIC 11,383（Sources 内 11,359） |
-| App / TV / Widget | 14,175 | SwiftUI（与本项目无关） |
+| App / TV / Widget / Tests | 19,141 | SwiftUI 与测试（与本项目无关） |
 
-> 行数口径：`find <目录> -name '*.swift' | xargs wc -l`。本项目对照值：`ne/` 52,156 行，
-> 其中 `ne/Proxy/SwiftQUIC` 8,260 行。
+> 行数口径：`find <目录> -name '*.swift' -print0 | xargs -0 wc -l`。
+> **必须用 `-print0`/`-0`**：仓库根目录名「Anywhere Network Extension」含空格，
+> 用裸 `xargs` 会把路径拆开、整目录漏计（曾因此把总数算成 92,794）。
+> 分项合计 123,822，与全仓一致。
+>
+> 本项目对照值：`ne/` 52,269 行，其中 `ne/Proxy/SwiftQUIC` 8,260 行。
 
 NE 内部细分：
 
@@ -57,7 +61,7 @@ NE 内部细分：
 
 **结论：隧道与 TCP 栈只占 1/5 工作量，其余大头在应用层可观测性。**
 
-这直接回答了本项目「要不要补 MITM」的决策：不是「顺带做一个」，而是「再造一个相当于现有 NE 七成体量的子系统」。MITM 的 16,178 行，相当于本项目整个 `ne/`（52,156 行）的三成、`ne/Proxy`（41,707 行）的近四成。
+这直接回答了本项目「要不要补 MITM」的决策：不是「顺带做一个」，而是「再造一个相当于现有 NE 七成体量的子系统」。MITM 的 16,178 行，相当于本项目整个 `ne/`（52,269 行）的 31%、`ne/Proxy`（41,707 行）的 39%。
 
 ---
 
@@ -272,8 +276,8 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 | 握手前判定 | `synFilter` 三态 | 无 |
 | 假 IP | 偏移编码 + LRU | 顺序探测 + 不回收 |
 | 缓冲账本 | 两套（16 MiB + 6 MiB，互相独立） | 无全局账本 |
-| 连接上限 | 128（TCP/UDP 各） | 流式 256 / 本地代理 256 |
-| TLS | 自研 7,701 行（35 文件），含 ECH + ML-KEM | 系统 Security + BoringSSL（`ne/` 内 TLS 相关仅 610 行） |
+| 连接上限 | 128（TCP/UDP 各） | 本地代理 256；流式引擎**只统计不限制** |
+| TLS | 自研 7,701 行（35 文件），含 ECH + ML-KEM | 系统 Security + 静态链接的 BoringSSL（`Vendor/SDPTransport`，35MB）；`ne/` 内自写 TLS 相关仅 610 行 |
 | QUIC | 自研 11,383 行（Sources 11,359），BBR/CUBIC/Brutal | SwiftQUIC 目录 8,260 行 |
 | MITM | 有（16,178 行） | **无** |
 | 协议数 | 9 | 20+ |

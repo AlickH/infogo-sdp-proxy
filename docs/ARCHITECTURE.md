@@ -232,6 +232,32 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 2. **`lastKnownFileType` 要跟着扩展名**。批量改路径时如果沿用旧值，`.swift` 被标成 `sourcecode.c.h`，文件不进编译，报 `cannot find X in scope`。
 3. **`ne/bridge.h` 里的 `#import "Proxy/Xxx.h"` 要同步改**。这是桥接头文件，路径写死，移动 C++ 头文件后会报 `file not found`。
 
+### 工程文件不在 git 里：重建的唯一依据
+
+`SDP.xcodeproj` 在 `.gitignore` 中，**从未入库、也没有备份**。它被覆盖就找不回来。
+（2026-11 实际发生过一次：误跑 `xcodegen` 覆盖，只能从构建缓存反推。）
+
+误覆盖后的恢复途径——**Xcode 的 PIFCache 保存了它自己解析后的完整工程描述**：
+
+```
+build/DerivedData/Build/Intermediates.noindex/XCBuildData/PIFCache/
+  project/PROJECT@v11*   # group 树（含全部文件）、buildConfigurations
+  target/TARGET@v11*     # 每个 target 的 buildPhases 与成员
+```
+
+注意 PIF 的 GUID 是 **64 位**，pbxproj 用 24 位；按完整 64 位匹配 `fileReference`
+才能取到成员关系。文件的 `sourceTree` 为 `SOURCE_ROOT` 时 `path` 已是仓库相对路径，
+**不要按 group 层级再累积**（会得出 `ne/Proxy/ne/Proxy/...` 这种重复前缀）。
+
+重建后必须核对：两个 target 的成员清单与实际磁盘文件一一对应、且 `SDP` 与 `SDPNE`
+都能编译。**只改 `project.yml` 不验证等于没做**——它曾漏掉 `ApiClient`/`TLSHTTP`/
+`SessionNum`（NE 内 `TokenRefresher` 依赖）、`Gateway`/`RuleStore`（`Streams` 依赖）、
+以及 `assets/AppIcon.icon`（漏掉会没有 App 图标）和两个 NE 资源文件。
+
+> 生成工程后请立刻检查产物里有 `Assets.car`、`SDPNE.appex` 以及资源文件，
+> 而不是只看 `BUILD SUCCEEDED`——资源漏登记不会报错，只会静默缺失。
+
+
 
 ## 接管模式（与 Surge 三选一同义）
 
@@ -246,9 +272,16 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 
 ### 为什么 `full` 用 `0/1` + `128/1` 而不是 `0.0.0.0/0`
 
-物理网卡的默认路由仍然存在。两条 `/1` 覆盖整个地址空间且**更具体**，按最长前缀
-必定胜出；直接下发 `/0` 在 macOS 上会与已有默认路由冲突（系统只保留一条），
-结果反而漏流量。
+两条 `/1` 更具体、覆盖整个 IPv4 地址空间，按最长前缀匹配必定胜出，
+**不依赖系统如何处理重复的默认路由**。
+
+macOS 允许 en0 与 utun 各自持有一条 `default`（实测：VPN 连上后
+`netstat -rn` 同时列出 `default 192.168.77.1 UGScg en0` 与
+`default link#38 UCSIg utun14`，但后者带 `I` 标志、且选路仍走 en0）。
+也就是说「隧道也有一条 default」并不等于「流量会进隧道」。
+
+下发 `/0` 时最终落到哪条默认路由上，依赖 macOS 的选路实现细节，
+本项目**没有实测过**。用 `/1` 分割则是确定的行为，不引入这种不确定性。
 
 ### `full` 的排除列表：只排除「隧道里到不了的对端」
 
