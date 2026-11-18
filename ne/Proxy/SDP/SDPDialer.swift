@@ -4,8 +4,8 @@ import Network
 
 /// SDP 原生拨号器：直接和 SDP 网关建 TLS + SOCKS5 + auth + CONNECT 流。
 ///
-/// 这是把 SDP 当成普通 stream 节点，而不是再用 hev/L3 的 SDPEngine：
-/// 一个进程只能跑一份 hev（lwIP），SDPEngine 和流式引擎同时起会失败。
+/// 这是把 SDP 当成普通 stream 节点，而不是旧的 hev/L3 形态：
+/// 一个进程只能跑一份 hev（lwIP），再起一套 L3 路径会和流式引擎冲突。
 final class SDPDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["sdp"] }
 

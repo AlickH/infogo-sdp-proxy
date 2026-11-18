@@ -18,8 +18,9 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 
 - **配色**：蓝底是 App，黄底是 NE，绿底是引擎，紫底是协议/传输；橙色是流式代理特有的 socketpair / SOCKS 交接，虚线是控制、回程或外部节点。
 - **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，所以两条入口的分流结果一致。
-- **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / SDP / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；`RouteTable` 按引擎声明的网段做最长前缀兜底。
+- **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；SDP 等流式协议由共享引擎承载。`RouteTable` 按引擎声明的网段做最长前缀兜底。
 - **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；Go 回退路径没有 SOCKS UDP。
+- **决策输入**：假 IP 流量会把反查到的真实 IP 放进 `MatchContext.realIP`；`IP-CIDR` / `GEOIP` 用真实 IP 匹配，避免拿 198.18/16 去查。
 - **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置、读状态。
 - **回程**：引擎的 `onOutbound` 回到 `PacketDispatcher.installOutboundHandler`，再 `flow.writePackets` 写回 utun；RST / ICMP 也走这条回程。
 
@@ -29,7 +30,7 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 |---|---|---|
 | TUN 接管、路由规划 | **NE** | 需要常驻 |
 | 分流规则匹配 | **NE** | 每个包都要用 |
-| 各协议引擎（WG / TS / SDP / 流式代理） | **NE** | 维持连接 |
+| 各协议引擎（WG / TS / 流式代理，含 SDP） | **NE** | 维持连接 |
 | **本地 SOCKS5 / HTTP 代理监听** | **NE** | 见下方「为什么」 |
 | **上游拨号（直连 / 经隧道）** | **NE** | 同上 |
 | 配置文件的读写与校验 | 主 App | NE 只读 |
@@ -101,7 +102,7 @@ NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 
 ### 企业资源表也已迁入 NE
 
 `PolicyRefresher` 每 600 秒拉一次 `distributeConfig`，写入共享的
-`RuleStore.shared`（SDPDialer 与 SDPEngine 共用同一个实例），结果条数
+`RuleStore.shared`（SDPDialer 使用同一个实例），结果条数
 通过 `state.json` 上报，主 App 只读展示。
 
 这张表把「域名 / IP / 网段」映射到 `resid`——网关只认 resid，不认域名。
@@ -219,7 +220,8 @@ ne/Proxy/SDP/              ← 已整理
 ├─ Gateway.swift           协议核心
 ├─ RuleStore.swift         resid 解析
 ├─ SDPDialer.swift         → ProxyDialer
-└─ SDPEngine.swift         → TunnelEngine
+├─ TokenRefresher.swift    token 续期
+└─ PolicyRefresher.swift   企业资源表刷新
 ```
 
 ### 审计结果（2026-11）
@@ -235,7 +237,7 @@ ne/Proxy/SDP/              ← 已整理
 | `EasyTier/` | EasyTierEngine |
 | `OpenVPN/` | Engine (2021 行) + Protocol + LZO |
 | `SwiftQUIC/` | QUIC 底层 19 个文件，被 Hysteria / TUIC / ShadowQUIC 共用 |
-| `SDP/` | Gateway / RuleStore / SDPDialer / SDPEngine |
+| `SDP/` | Gateway / RuleStore / SDPDialer / TokenRefresher / PolicyRefresher |
 | `Hysteria/` | v1+v2 共 7 个文件（含 QUICC C++ 桥接） |
 | `MASQUE/` | 9 个文件（含 C/C++ 与 Swift 混合） |
 | `Shadowsocks/` | 含 2022 变体与 UDP 传输 |
@@ -264,7 +266,7 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 | 流式代理 | `ProxyDialer` → 输出 `ProxyStream`（字节流） | 由 `StreamProxyEngine` 调度 |
 | L3 隧道 | `TunnelEngine` → 收发 IP 包 | 由 `PacketDispatcher` 调度 |
 
-例：`SDP/` 同时有 `SDPDialer`（流式）和 `SDPEngine`（L3）；`MASQUE/` 同理。
+例：`MASQUE/` 同时有 `MASQUEDialer`（流式 h3-l4proxy）和 `MASQUEEngine`（L3 CONNECT-IP）；`SDP/` 现在只有流式 `SDPDialer`（旧的 L3 `SDPEngine` 已删除，避免第二个 hev 实例）。
 按接口分目录会让同一个协议被拆散在两处（MASQUEEngine 原先就在 `Merged/` 里），
 所以统一按协议归拢。
 
@@ -377,9 +379,20 @@ macOS 允许 en0 与 utun 各自持有一条 `default`（实测：VPN 连上后
 不提供 LAN 监听，也不提供对外的 SOCKS5 端口。连接建立后还会再检查来源是否为回环，防止系统/API 把 socket 绑到通配地址时变成开放代理。最大并发 256，头部读取 10 秒超时。
 
 **这两个端口是「本机接入点」，不是「把分流外包出去」的接口。** 它们复用
-`RuleEngine` 做与 TUN 路径完全相同的判定（`openUpstream` → `matchedRule`），
-所以出口选择一致。存在意义只有两个：让只认显式代理、不认系统代理的程序
-能进来；以及在没有 TUN 的条件下单独验证分流结果。
+`RuleEngine` 做与 TUN 路径相同的判定（`openUpstream` → `matchedRule`）。
+存在意义只有两个：让只认显式代理、不认系统代理的程序能进来；以及在没有
+TUN 的条件下单独验证分流结果。
+
+**与 TUN 路径的已知差异（尚未合并）**：
+
+- 本地代理的 `.stream` 出站只走原生 `DialerRegistry`；只有 Go 回退的长尾节点
+  在这里会得到 `noDialer` / 502，TUN 路径正常。
+- 命中 WG / Tailscale / SDP 等 L3 引擎的目标会返回 403（`needsTunnel`）。
+  `NEProxySettings.exceptionList` 只加了 `skipProxy` 的域名，没有引擎 CIDR，
+  所以这些目标不会自动回落到 TUN。
+- 域名请求的 `MatchContext` 没有解析出的真实 IP，`IP-CIDR` / `GEOIP` 只能按
+  IP 字面量命中；TUN 路径已通过 `MatchContext.realIP` 用假 IP 反查的真实
+  地址匹配。
 
 **端口是硬编码的**（`LocalProxyServer.port` / `.socksPort`），主 App 配置里的
 `listen` / `http_listen` 字段当前不被消费——改它们不会生效。若要变成可配，

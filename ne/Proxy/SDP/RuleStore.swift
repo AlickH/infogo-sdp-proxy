@@ -9,7 +9,7 @@ struct Rule {
 /// 资源规则表：官方策略表 + 内置 + 学习结果
 ///
 /// **进程内共享一个实例**（`RuleStore.shared`）：策略表由 `PolicyRefresher`
-/// 定期拉取，SDPDialer（流式）与 SDPEngine（L3）都要查同一份 resid 映射。
+/// 定期拉取，SDPDialer 与本地代理路径都要查同一份 resid 映射。
 /// 各自 new 一个会导致其中一条路径查不到新资源。
 final class RuleStore: @unchecked Sendable {
     static let shared = RuleStore()

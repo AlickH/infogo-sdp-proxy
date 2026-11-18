@@ -131,7 +131,7 @@ enum SourceRewriter {
 
     /// 重算 IPv4 头校验和与 TCP/UDP 校验和。
     ///
-    /// 原先在 `SDPEngine` 里，连同拨号逻辑一起；IPv6 改写也需要同一个
+    /// 原先在旧的 SDP L3 引擎里，连同拨号逻辑一起；IPv6 改写也需要同一个
     /// 校验和实现，所以挪到这里——这个文件现在只依赖 Darwin，可以被
     /// 纯逻辑自检单独编译。
     static func fixChecksums(_ data: Data) -> Data {

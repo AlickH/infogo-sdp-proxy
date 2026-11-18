@@ -196,7 +196,7 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 
 当前 macOS App 与旧 Go CLI 的接管方式不同。数据面拓扑（多引擎、流式代理的 socketpair / SOCKS 交接）见 [ARCHITECTURE.md 的「数据面拓扑」](docs/ARCHITECTURE.md#数据面拓扑)。
 
-- 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / SDP / 流式代理都在这条隧道里。
+- 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / 各类流式代理（含 SDP）都在这条隧道里。
 - 随隧道启动**仅回环**的本地入口（用途见下节）：
   - HTTP：`127.0.0.1:11096`、`[::1]:11096`
   - SOCKS5：`127.0.0.1:11095`（无认证，仅本机）
@@ -358,7 +358,7 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 |---|---|
 | `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 按配置档案的节点建引擎 |
 | `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
-| `ne/Merged/SDPEngine.swift` | SDP 引擎：socketpair + hev（lwIP + SOCKS5）代理管道 |
+| `ne/Proxy/SDP/SDPDialer.swift` | SDP 拨号器：TLS + SOCKS5 + auth + CONNECT；由共享流式引擎调度 |
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
 | `ne/Merged/TSEngine.swift` | Tailscale 引擎：`TSBridgeRuntime(ownsFlow: false)` + `Tsbridge` framework |
 | `ne/Merged/EngineProtocol.swift` | `TunnelEngine` 协议与 `IPPrefix` 分类器 |
@@ -432,7 +432,7 @@ Views.swift (SDP / WireGuard / Tailscale 三个 tab)
   → AppModel → NEManager / WGManager / TSManager
   → MergedTunnel.shared.setNodeConfig(节点名, config)  ← 单条 NETunnelProviderManager
   → SDPNE.MergedProvider（按 profile.proxies 建引擎）
-  → PacketDispatcher → SDPEngine / WGEngine / TSEngine / …
+  → PacketDispatcher → StreamProxyEngine（SDP 等流式代理）/ WGEngine / TSEngine / …
        "ts:status"   → TSRuntimeStatus JSON（backendState / selfIPs / authURL / tailnet / peers / rxBytes / txBytes）
        "ts:logout"   → 清除登录态
        "wg:..." / "sdp:..." → 对应引擎
