@@ -1,0 +1,148 @@
+import Foundation
+
+/// 抓包会话的**读**侧：把落盘的记录重新组装成可展示的详情。
+///
+/// ## 为什么单独一个类型
+///
+/// 写侧（`CaptureRecorder`）持有进行中的会话状态；读侧只读取已结束（或正在
+/// 写）的目录，进程重启后仍要能工作。把两者混在一起会让「读历史会话」被迫
+/// 依赖「有活动会话」这个前提。
+///
+/// ## 目录约定
+///
+/// ```text
+/// <root>/<session>/
+///   meta.json
+///   NNNNNNNN.json          记录（含 headersKey / requestBody.key 等引用）
+///   headers/<key>.json     头快照
+///   bodies/<key>.bin       body 字节
+/// ```
+///
+/// 读侧不校验限额、不重新脱敏：脱敏发生在写入时，已经体现在文件内容里。
+struct CaptureRecord: Codable, Equatable {
+    let sequence: Int
+    let method: String
+    let scheme: String
+    let host: String
+    let port: Int
+    let path: String
+    let startedAt: Date
+    let bytesUp: Int
+    let bytesDown: Int
+    let userAgent: String?
+    let status: Int?
+    let contentType: String?
+    let contentLength: Int?
+    let chunked: Bool?
+    let durationMs: Int?
+    let ttfbMs: Int?
+    let rule: String?
+    let policy: String?
+    let error: String?
+    let notes: [String]?
+    /// 头快照的引用（文件名）。
+    let headersKey: String?
+    let headers: HeaderMeta?
+    let requestBody: BodyMeta?
+    let responseBody: BodyMeta?
+
+    struct HeaderMeta: Codable, Equatable {
+        let requestCount: Int
+        let responseCount: Int
+        let redactedNames: [String]
+    }
+
+    struct BodyMeta: Codable, Equatable {
+        let key: String
+        let size: Int
+        let originalSize: Int
+        let truncated: Bool
+        let isText: Bool
+        let contentType: String?
+        let contentEncoding: String?
+    }
+
+    /// 规则匹配用的完整 URL。
+    var url: String {
+        let defaultPort = scheme == "https" ? 443 : 80
+        let authority = port == defaultPort ? host : "\(host):\(port)"
+        return "\(scheme)://\(authority)\(path)"
+    }
+}
+
+/// 一条记录的完整详情（头 + 可选 body 字节）。
+struct CaptureDetail {
+    let record: CaptureRecord
+    var headers: StoredHeaders?
+    var requestBody: Data?
+    var responseBody: Data?
+
+    var requestBodyText: String? {
+        guard record.requestBody?.isText == true, let data = requestBody else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    var responseBodyText: String? {
+        guard record.responseBody?.isText == true, let data = responseBody else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+enum CaptureReader {
+    /// 会话目录 = `<root>/<name>`。
+    static func sessionDirectory(root: URL, name: String) -> URL {
+        root.appendingPathComponent(name)
+    }
+
+    /// 读出一个会话的全部记录，按 sequence 升序。
+    ///
+    /// 正在写入的会话也能读：只取已经落盘完整的条目，坏文件跳过而不是
+    /// 让整个列表失败（用户至少要能看到能看的部分）。
+    static func records(in sessionDirectory: URL) -> [CaptureRecord] {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: sessionDirectory.path))
+            ?? []
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var records: [CaptureRecord] = []
+        for name in files where name.hasSuffix(".json") && name != "meta.json" {
+            let path = sessionDirectory.appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: path),
+                  let record = try? decoder.decode(CaptureRecord.self, from: data) else {
+                continue
+            }
+            records.append(record)
+        }
+        return records.sorted { $0.sequence < $1.sequence }
+    }
+
+    /// 组装一条记录的详情：按引用去读头与 body。
+    ///
+    /// body 默认不读（可能很大）：需要时才传 `includeBodies: true`。
+    static func detail(of record: CaptureRecord,
+                       in sessionDirectory: URL,
+                       includeBodies: Bool = true) -> CaptureDetail {
+        var detail = CaptureDetail(record: record)
+        if let key = record.headersKey {
+            detail.headers = HeaderStore.load(
+                key: key,
+                root: sessionDirectory.appendingPathComponent("headers"))
+        }
+        guard includeBodies else { return detail }
+        let bodiesRoot = sessionDirectory.appendingPathComponent("bodies")
+        if let meta = record.requestBody {
+            detail.requestBody = try? BodyStore.load(key: meta.key, root: bodiesRoot)
+        }
+        if let meta = record.responseBody {
+            detail.responseBody = try? BodyStore.load(key: meta.key, root: bodiesRoot)
+        }
+        return detail
+    }
+
+    /// 整个会话的详情（含 body）。会话很大时调用方应该分页。
+    static func details(in sessionDirectory: URL,
+                        includeBodies: Bool = true) -> [CaptureDetail] {
+        records(in: sessionDirectory).map {
+            detail(of: $0, in: sessionDirectory, includeBodies: includeBodies)
+        }
+    }
+}

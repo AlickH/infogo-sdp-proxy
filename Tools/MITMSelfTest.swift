@@ -33,6 +33,14 @@ struct MITMSelfTest {
         testHTTP1Head()
         print("== HTTP 规则 ==")
         testHTTPRules()
+        print("== 事务与抓包过滤 ==")
+        testTransactionsAndFilter()
+        print("== 抓包会话与 HAR ==")
+        testCaptureSession()
+        print("== body 存储与保留期 ==")
+        testBodyStore()
+        print("== 头存储与脱敏 ==")
+        testHeaderStore()
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -267,6 +275,461 @@ struct MITMSelfTest {
         // 缺失 UA 时 UA 规则不命中，继续看 URL 规则
         let noUA = compiled.match(url: "https://api.example.com/v1/a,b", userAgent: nil)
         check("缺失 UA 时继续匹配 URL", noUA?.kind == .urlRegex)
+    }
+
+    // MARK: - 事务与抓包过滤
+
+    private static func makeRequest(host: String, path: String = "/",
+                                    method: String = "GET",
+                                    scheme: String = "https",
+                                    port: UInt16 = 443,
+                                    userAgent: String? = nil)
+        -> HTTPTransaction.Request {
+        HTTPTransaction.Request(method: method, scheme: scheme, host: host,
+                                port: port, path: path,
+                                userAgent: userAgent, declaredBodyLength: nil)
+    }
+
+    private static func testTransactionsAndFilter() {
+        let store = TransactionStore(capacity: 3)
+        let conn = UUID()
+        let id1 = store.begin(connectionID: conn, sequence: 0,
+                              request: makeRequest(host: "a.example.com", path: "/1"))
+        let id2 = store.begin(connectionID: conn, sequence: 1,
+                              request: makeRequest(host: "b.example.com", path: "/2"))
+        store.begin(connectionID: conn, sequence: 2,
+                    request: makeRequest(host: "c.example.com", path: "/3"))
+        check("事务计数", store.totalCount == 3)
+        check("全部进行中", store.active().count == 3)
+
+        store.markFirstByte(id1)
+        store.finish(id1, response: .init(status: 200, contentType: "text/html",
+                                          declaredLength: 9, isChunked: false),
+                     bytesUp: 10, bytesDown: 100)
+        store.finish(id2, response: .init(status: 403, contentType: nil,
+                                          declaredLength: 0, isChunked: false),
+                     bytesUp: 5, bytesDown: 0, error: "被规则拒绝")
+        check("进行中只剩 1 条", store.active().count == 1, "\(store.active().count)")
+
+        let snapshot = store.snapshot()
+        check("快照条数", snapshot.count == 3, "\(snapshot.count)")
+        if let first = snapshot.first {
+            check("快照有状态码", first["status"] as? Int == 200)
+            check("快照有耗时", first["durationMs"] is Int)
+            check("快照有 URL 组成部分",
+                  first["host"] as? String == "a.example.com"
+                    && first["path"] as? String == "/1")
+        } else {
+            check("快照有状态码", false)
+        }
+        if snapshot.count > 1 {
+            check("错误被记录", snapshot[1]["error"] as? String == "被规则拒绝")
+        }
+
+        // 环形淘汰：容量 3，再进一条就覆盖最旧的
+        store.begin(connectionID: conn, sequence: 3,
+                    request: makeRequest(host: "d.example.com", path: "/4"))
+        check("容量满后仍为 3", store.totalCount == 3, "\(store.totalCount)")
+        check("淘汰的是最旧一条",
+              !store.all().contains { $0.request.host == "a.example.com" })
+        check("新事务在末尾",
+              store.all().last?.request.host == "d.example.com")
+
+        // 被淘汰的 id 再更新不应崩、不应复活
+        store.finish(id1, response: nil, bytesUp: 0, bytesDown: 0)
+        check("更新已淘汰事务是空操作", store.totalCount == 3)
+
+        // 过滤
+        let apple = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                    sequence: 0, request: makeRequest(host: "gsp.apple.com"),
+                                    response: nil, startedAt: Date())
+        var appleFilter = CaptureFilter()          // 不设关键词，只看 Apple 规则
+        check("默认隐藏 Apple 域名", !appleFilter.matches(apple))
+        appleFilter.hideApple = false
+        check("关掉后 Apple 域名可见", appleFilter.matches(apple))
+
+        var keywordFilter = CaptureFilter()
+        keywordFilter.keywords = ["api.example.com"]
+        let hit = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                  sequence: 0,
+                                  request: makeRequest(host: "api.example.com"),
+                                  response: nil, startedAt: Date())
+        let miss = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                   sequence: 0,
+                                   request: makeRequest(host: "other.org"),
+                                   response: nil, startedAt: Date())
+        check("关键词命中", keywordFilter.matches(hit))
+        check("关键词不命中", !keywordFilter.matches(miss))
+
+        var crash = CaptureFilter()
+        let sentry = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                     sequence: 0,
+                                     request: makeRequest(host: "o123.sentry.io"),
+                                     response: nil, startedAt: Date())
+        check("默认隐藏崩溃上报", !crash.matches(sentry))
+
+        var byMethod = CaptureFilter()
+        byMethod.methods = ["POST"]
+        let get = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                  sequence: 0, request: makeRequest(host: "x.example.com"),
+                                  response: nil, startedAt: Date())
+        check("方法过滤", !byMethod.matches(get))
+
+        var byStatus = CaptureFilter()
+        byStatus.statuses = [200]
+        var ok = HTTPTransaction(id: UUID(), connectionID: conn, streamID: nil,
+                                 sequence: 0, request: makeRequest(host: "x.example.com"),
+                                 response: nil, startedAt: Date())
+        check("响应未到时状态过滤不排除", byStatus.matches(ok))
+        ok.response = .init(status: 500, contentType: nil, declaredLength: nil, isChunked: false)
+        check("有响应后状态过滤生效", !byStatus.matches(ok))
+
+        var byPattern = CaptureFilter()
+        byPattern.pattern = "*/api/*"
+        check("通配符过滤命中",
+              byPattern.matchesURL("https://x.example.com/api/v1"))
+        check("通配符过滤不命中", !byPattern.matchesURL("https://x.example.com/index"))
+    }
+
+    /// 可推进的测试时钟。不能直接捕获可变 var：CameraRecorder 的 clock 是
+    /// @Sendable 闭包，Swift 6 会拒绝捕获可变局部变量。
+    final class TestClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = Date()
+        var value: Date { lock.lock(); defer { lock.unlock() }; return now }
+        func advance(_ seconds: TimeInterval) {
+            lock.lock(); now = now.addingTimeInterval(seconds); lock.unlock()
+        }
+    }
+
+    // MARK: - 抓包会话与 HAR
+
+    private static func testCaptureSession() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-capture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let clock = TestClock()
+        let recorder = CaptureRecorder(root: root,
+                                       filter: CaptureFilter(),
+                                       clock: { clock.value })
+        do {
+            let meta = try recorder.start(limits: CaptureLimits(seconds: 60, requests: 2, bytes: 0))
+            check("会话创建", meta.requestCount == 0 && meta.endedAt == nil)
+            check("会话目录存在",
+                  FileManager.default.fileExists(
+                    atPath: root.appendingPathComponent(meta.name).path))
+        } catch {
+            check("会话创建", false, "\(error)")
+            return
+        }
+        let name = recorder.current?.name ?? ""
+        let dir = root.appendingPathComponent(name)
+
+        // 一条正常事务
+        var transaction = HTTPTransaction(id: UUID(), connectionID: UUID(),
+                                          streamID: nil, sequence: 0,
+                                          request: makeRequest(host: "api.example.com",
+                                                               path: "/v1?x=1"),
+                                          response: .init(status: 200, contentType: "application/json",
+                                                          declaredLength: 9, isChunked: false),
+                                          startedAt: clock.value)
+        transaction.endedAt = clock.value.addingTimeInterval(0.05)
+        transaction.firstByteAt = clock.value.addingTimeInterval(0.01)
+        transaction.bytesUp = 100
+        transaction.bytesDown = 200
+        transaction.rule = "DOMAIN-SUFFIX,example.com,PROXY"
+        transaction.policy = "PROXY"
+
+        let first = recorder.append(transaction)
+        check("首条写入", first == .recorded, "\(first)")
+
+        // 被过滤的（Apple 域名）
+        var apple = transaction
+        apple.request = makeRequest(host: "gsp.apple.com")
+        let appleOutcome = recorder.append(apple)
+        check("过滤不落盘", appleOutcome == .filtered)
+        check("过滤计数", recorder.current?.filteredCount == 1,
+              "\(String(describing: recorder.current?.filteredCount))")
+
+        // 第二条达到请求数上限 → 会话结束
+        var second = transaction
+        second.request = makeRequest(host: "api.example.com", path: "/v1/second")
+        let secondOutcome = recorder.append(second)
+        check("达到请求数上限后结束",
+              secondOutcome == .ended(.requestLimit), "\(secondOutcome)")
+        check("结束后没有进行中的会话", recorder.current == nil)
+
+        // meta.json 落盘且记录了结束原因
+        let metaURL = dir.appendingPathComponent("meta.json")
+        if let data = try? Data(contentsOf: metaURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            check("meta 落盘", json["endReason"] as? String == "request-count-limit",
+                  "\(String(describing: json["endReason"]))")
+            check("meta 请求数", json["requestCount"] as? Int == 2,
+                  "\(String(describing: json["requestCount"]))")
+        } else {
+            check("meta 落盘", false)
+        }
+
+        // 记录文件数量 = 写入的 2 条（被过滤的不算）
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        let records = files.filter { $0.hasSuffix(".json") && $0 != "meta.json" }
+        check("落盘记录数", records.count == 2, "\(records)")
+
+        // 读侧：把一条带头/body 引用的记录写进去再读回来
+        let readerRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-reader-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: readerRoot) }
+        let readerRecorder = CaptureRecorder(root: readerRoot, clock: { clock.value })
+        if let meta = try? readerRecorder.start(limits: .unlimited) {
+            let sessionDir = readerRoot.appendingPathComponent(meta.name)
+            let headerStore = HeaderStore(root: sessionDir.appendingPathComponent("headers"),
+                                          policy: HeaderPolicy(enabled: true))
+            let bodyStore = BodyStore(root: sessionDir.appendingPathComponent("bodies"),
+                                      limits: BodyLimits(singleBody: 1024, sessionTotal: 4096))
+            var withHeaders = HTTPTransaction(id: UUID(), connectionID: UUID(),
+                                              streamID: nil, sequence: 0,
+                                              request: makeRequest(host: "api.example.com",
+                                                                   path: "/detail"),
+                                              response: .init(status: 200,
+                                                              contentType: "text/plain",
+                                                              declaredLength: 9,
+                                                              isChunked: false),
+                                              startedAt: clock.value)
+            withHeaders.endedAt = clock.value.addingTimeInterval(0.02)
+            withHeaders.firstByteAt = clock.value.addingTimeInterval(0.01)
+            withHeaders.headers = headerStore.store(
+                request: [("Host", "api.example.com"), ("Authorization", "Bearer X")],
+                response: [("Content-Type", "text/plain")])
+            withHeaders.responseBody = bodyStore.store(Data("ORIGIN-OK".utf8),
+                                                       contentType: "text/plain")
+            _ = readerRecorder.append(withHeaders)
+            _ = readerRecorder.stop()
+
+            let records = CaptureReader.records(in: sessionDir)
+            check("读回记录数", records.count == 1, "\(records.count)")
+            if let record = records.first {
+                check("记录 URL 还原", record.url == "https://api.example.com/detail",
+                      record.url)
+                let detail = CaptureReader.detail(of: record, in: sessionDir)
+                check("详情含头且已脱敏",
+                      detail.headers?.requestValue("Authorization") == "***",
+                      "\(String(describing: detail.headers?.requestValue("Authorization")))")
+                check("详情含响应 body",
+                      detail.responseBodyText == "ORIGIN-OK",
+                      "\(String(describing: detail.responseBodyText))")
+                check("详情标注脱敏字段",
+                      detail.headers?.redactedNames.contains("authorization") == true)
+
+                // HAR 导出使用脱敏后的头，且不出现明文
+                let har = HARExport.export([withHeaders],
+                                           headerLookup: { headerStore.load($0) })
+                if let data = try? JSONSerialization.jsonObject(with: har) as? [String: Any],
+                   let log = data["log"] as? [String: Any],
+                   let entry = (log["entries"] as? [[String: Any]])?.first,
+                   let request = entry["request"] as? [String: Any] {
+                    let headers = request["headers"] as? [[String: String]] ?? []
+                    let auth = headers.first { $0["name"]?.lowercased() == "authorization" }
+                    check("HAR 含脱敏头", auth?["value"] == "***",
+                          "\(String(describing: auth))")
+                    check("HAR 标注脱敏字段",
+                          (entry["_redactedHeaders"] as? [String])?.contains("authorization") == true)
+                    let text = String(data: har, encoding: .utf8) ?? ""
+                    check("HAR 不含明文凭证", !text.contains("Bearer X"))
+                } else {
+                    check("HAR 含脱敏头", false)
+                }
+            }
+        }
+
+        // 时间限额：注入时钟
+        let timedClock = TestClock()
+        let timed = CaptureRecorder(root: root, clock: { timedClock.value })
+        _ = try? timed.start(limits: CaptureLimits(seconds: 5, requests: 0, bytes: 0))
+        timedClock.advance(10)
+        timed.checkTimeLimit()
+        check("时间限额结束会话", timed.current == nil)
+
+        // HAR：结构合法、字段齐全
+        let har = HARExport.export([transaction])
+        guard let root = try? JSONSerialization.jsonObject(with: har) as? [String: Any],
+              let log = root["log"] as? [String: Any],
+              let entries = log["entries"] as? [[String: Any]] else {
+            check("HAR 可解析", false)
+            return
+        }
+        check("HAR 版本", log["version"] as? String == "1.2")
+        check("HAR 条目数", entries.count == 1)
+        if let entry = entries.first {
+            let entryTime = entry["time"] as? Int
+            check("HAR 耗时", entryTime == 50, "\(String(describing: entryTime))")
+            let request = entry["request"] as? [String: Any]
+            check("HAR URL",
+                  request?["url"] as? String == "https://api.example.com/v1?x=1",
+                  "\(String(describing: request?["url"]))")
+            let query = request?["queryString"] as? [[String: String]]
+            check("HAR query", query?.first?["name"] == "x" && query?.first?["value"] == "1",
+                  "\(String(describing: query))")
+            let response = entry["response"] as? [String: Any]
+            check("HAR 状态码", response?["status"] as? Int == 200)
+            check("HAR 自定义规则字段", entry["_rule"] as? String != nil)
+            let timings = entry["timings"] as? [String: Any]
+            check("HAR timings wait=TTFB",
+                  timings?["wait"] as? Int == 10, "\(String(describing: timings))")
+        }
+    }
+
+    // MARK: - body 存储与保留期
+
+    private static func testBodyStore() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-bodies-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 正常落盘
+        let store = BodyStore(root: root,
+                              limits: BodyLimits(singleBody: 10, sessionTotal: 15))
+        guard let first = store.store(Data("hello".utf8), contentType: "text/plain") else {
+            check("body 落盘", false)
+            return
+        }
+        check("body 落盘", first.size == 5 && !first.truncated)
+        check("body 文本判定", first.isText)
+        check("body 回读", store.loadText(first) == "hello")
+        check("已用字节", store.usedBytes == 5, "\(store.usedBytes)")
+
+        // 超过单条上限 → 截断
+        let big = Data(repeating: 0x61, count: 20)
+        guard let truncated = store.store(big, contentType: "application/json") else {
+            check("超限截断", false)
+            return
+        }
+        check("超限截断", truncated.truncated && truncated.size == 10
+                && truncated.originalSize == 20,
+              "size=\(truncated.size) orig=\(truncated.originalSize)")
+
+        // 会话总额只剩 0（5 + 10 = 15）→ 再存储失败
+        check("会话额度用尽返回 nil",
+              store.store(Data("x".utf8), contentType: "text/plain") == nil)
+
+        // 重建 store 能恢复已用量（进程重启场景）
+        let reopened = BodyStore(root: root,
+                                 limits: BodyLimits(singleBody: 10, sessionTotal: 15))
+        check("重建恢复已用量", reopened.usedBytes == 15, "\(reopened.usedBytes)")
+
+        // 二进制不进文本预览
+        let binaryRoot = root.appendingPathComponent("bin")
+        let binaryStore = BodyStore(root: binaryRoot,
+                                    limits: BodyLimits(singleBody: 100, sessionTotal: 1000))
+        if let binary = binaryStore.store(Data([0x00, 0x01, 0x02]),
+                                          contentType: "application/octet-stream") {
+            check("二进制不判为文本", !binary.isText)
+            check("二进制不返回文本", binaryStore.loadText(binary) == nil)
+        } else {
+            check("二进制不判为文本", false)
+        }
+
+        // 未启用时什么都不存
+        let off = BodyStore(root: root, limits: .disabled)
+        check("未启用时不落盘", off.store(Data("x".utf8)) == nil)
+
+        // 会话列表与保留期
+        let sessionRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-sessions-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: sessionRoot) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
+        let oldName = formatter.string(from: Date().addingTimeInterval(-40 * 86_400))
+        let newName = formatter.string(from: Date())
+        for name in [oldName, newName] {
+            try? FileManager.default.createDirectory(
+                at: sessionRoot.appendingPathComponent(name),
+                withIntermediateDirectories: true)
+        }
+        let removed = CaptureRecorder.purgeOldSessions(root: sessionRoot, keepingDays: 7)
+        check("删除过期会话", removed == 1, "removed=\(removed)")
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: sessionRoot.path)) ?? []
+        check("保留期内的会话还在", left == [newName], "\(left)")
+        check("不误删非会话目录",
+              CaptureRecorder.sessionDate(from: "not-a-session") == nil)
+    }
+
+    // MARK: - 头存储与脱敏
+
+    private static func testHeaderStore() {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-headers-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = HeaderStore(root: root, policy: HeaderPolicy(enabled: true))
+        guard let ref = store.store(
+            request: [("Host", "api.example.com"),
+                      ("Authorization", "Bearer SECRET"),
+                      ("cookie", "sid=1"),
+                      ("X-Custom-Auth", "plain")],
+            response: [("Set-Cookie", "a=b"), ("Content-Type", "text/plain")]) else {
+            check("头落盘", false)
+            return
+        }
+        check("头落盘", ref.requestCount == 4 && ref.responseCount == 2,
+              "req=\(ref.requestCount) resp=\(ref.responseCount)")
+        guard let loaded = store.load(ref) else {
+            check("头回读", false)
+            return
+        }
+        check("大小写不敏感脱敏",
+              loaded.requestValue("authorization") == "***"
+                && loaded.requestValue("COOKIE") == "***")
+        check("响应 Set-Cookie 脱敏", loaded.responseValue("set-cookie") == "***")
+        check("非敏感头保留", loaded.requestValue("Host") == "api.example.com")
+        check("自定义头默认不脱敏", loaded.requestValue("X-Custom-Auth") == "plain")
+        check("脱敏名记录", Set(ref.redactedNames) == ["authorization", "cookie", "set-cookie"],
+              "\(ref.redactedNames)")
+
+        // 自定义敏感字段
+        var custom = HeaderPolicy(enabled: true)
+        custom.sensitiveNames.insert("x-custom-auth")
+        let customStore = HeaderStore(root: root.appendingPathComponent("custom"),
+                                      policy: custom)
+        if let customRef = customStore.store(request: [("X-Custom-Auth", "plain")],
+                                             response: []),
+           let customLoaded = customStore.load(customRef) {
+            check("自定义敏感字段脱敏",
+                  customLoaded.requestValue("X-Custom-Auth") == "***")
+        } else {
+            check("自定义敏感字段脱敏", false)
+        }
+
+        // 关闭脱敏：值原样保留（危险，但必须是显式选择）
+        var plain = HeaderPolicy(enabled: true)
+        plain.maskSensitive = false
+        let plainStore = HeaderStore(root: root.appendingPathComponent("plain"),
+                                     policy: plain)
+        if let plainRef = plainStore.store(request: [("Authorization", "Bearer X")],
+                                           response: []),
+           let plainLoaded = plainStore.load(plainRef) {
+            check("关闭脱敏后保留原值",
+                  plainLoaded.requestValue("Authorization") == "Bearer X")
+            check("关闭脱敏时不标注", plainRef.redactedNames.isEmpty)
+        } else {
+            check("关闭脱敏后保留原值", false)
+        }
+
+        // 超限：整侧不存
+        var small = HeaderPolicy(enabled: true)
+        small.maxBytes = 20
+        let smallStore = HeaderStore(root: root.appendingPathComponent("small"),
+                                     policy: small)
+        check("超限时整侧不存",
+              smallStore.store(request: [("X-Big", String(repeating: "a", count: 100))],
+                               response: []) == nil)
+
+        // 未启用
+        let off = HeaderStore(root: root, policy: HeaderPolicy())
+        check("未启用时不存头",
+              off.store(request: [("Host", "a")], response: []) == nil)
     }
 
     // MARK: - 构造 ClientHello

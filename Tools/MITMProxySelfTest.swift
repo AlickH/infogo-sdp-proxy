@@ -24,6 +24,17 @@ struct MITMProxySelfTest {
     nonisolated(unsafe) private static var passed = 0
     nonisolated(unsafe) private static var failed = 0
     private static let upstreamCounter = Counter()
+    private static let store = TransactionStore(capacity: 100)
+    private static let headerStore = HeaderStore(
+        root: URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-proxy-headers-\(UUID().uuidString)",
+                                    isDirectory: true),
+        policy: HeaderPolicy(enabled: true))
+    private static let bodyStore = BodyStore(
+        root: URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("mitm-proxy-bodies-\(UUID().uuidString)",
+                                    isDirectory: true),
+        limits: BodyLimits(singleBody: 64 * 1024, sessionTotal: 1024 * 1024))
 
     private static func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
         if ok {
@@ -92,6 +103,60 @@ struct MITMProxySelfTest {
               upstreamCounter.value == firstCount, "count=\(upstreamCounter.value)")
 
         proxy.stop()
+
+        // 事务记录：放行的那条应有状态码/字节；被拒的那条记为 403 且命中规则
+        let transactions = store.all()
+        check("事务数 = 2", transactions.count == 2, "count=\(transactions.count)")
+        if let ok = transactions.first(where: { $0.response?.status == 200 }) {
+            check("放行事务有状态码与字节",
+                  ok.bytesDown > 0 && ok.durationMs != nil && ok.request.host == "spike.example.com",
+                  "down=\(ok.bytesDown) host=\(ok.request.host)")
+            check("放行事务有 TTFB", ok.ttfbMs != nil)
+        } else {
+            check("放行事务有状态码与字节", false)
+        }
+        if let ok = transactions.first(where: { $0.response?.status == 200 }),
+           let bodyRef = ok.responseBody {
+            check("响应 body 已落盘",
+                  bodyRef.size == 9 && !bodyRef.truncated && bodyRef.isText,
+                  "size=\(bodyRef.size) type=\(bodyRef.contentType ?? "nil")")
+            let text = bodyStore.loadText(bodyRef) ?? ""
+            check("body 内容正确", text == "ORIGIN-OK", text)
+        } else {
+            check("响应 body 已落盘", false)
+        }
+        if let ok = transactions.first(where: { $0.response?.status == 200 }),
+           let ref = ok.headers, let stored = headerStore.load(ref) {
+            check("头已落盘", ref.requestCount > 0 && ref.responseCount > 0,
+                  "req=\(ref.requestCount) resp=\(ref.responseCount)")
+            check("请求凭证被脱敏",
+                  stored.requestValue("Authorization") == "***"
+                    && stored.requestValue("Cookie") == "***",
+                  "auth=\(stored.requestValue("Authorization") ?? "nil")")
+            check("响应 Set-Cookie 被脱敏",
+                  stored.responseValue("Set-Cookie") == "***")
+            check("非敏感头保留",
+                  stored.requestValue("User-Agent") == "MITMTLSProxyTest/1.0"
+                    && stored.requestValue("Host") == "spike.example.com",
+                  "ua=\(stored.requestValue("User-Agent") ?? "nil")")
+            check("脱敏字段被标注",
+                  ref.redactedNames.contains("authorization")
+                    && ref.redactedNames.contains("set-cookie"),
+                  "\(ref.redactedNames)")
+            check("导出不出现明文凭证",
+                  !stored.request.contains { $0.value.contains("CLIENT-SECRET") }
+                    && !stored.response.contains { $0.value.contains("ORIGIN-SECRET") })
+        } else {
+            check("头已落盘", false)
+        }
+        if let rejected = transactions.first(where: { $0.response?.status == 403 }) {
+            check("拒绝事务记录规则与错误",
+                  rejected.rule?.contains("URL-REGEX") == true && rejected.error != nil,
+                  "rule=\(rejected.rule ?? "nil")")
+        } else {
+            check("拒绝事务记录规则与错误", false)
+        }
+
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -166,6 +231,10 @@ struct MITMProxySelfTest {
                 scheme: "https",
                 defaultHost: sni ?? "unknown",
                 defaultPort: 443,
+                connectionID: UUID(),
+                store: MITMProxySelfTest.store,
+                bodyStore: MITMProxySelfTest.bodyStore,
+                headerStore: MITMProxySelfTest.headerStore,
                 log: { message in print("    [proxy] \(message)") })
 
             // 上游：本案里是本地明文源站。真实接入时这里是 DirectEgress /
@@ -226,6 +295,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = b'ORIGIN-OK'
         self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Set-Cookie', 'session=ORIGIN-SECRET')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -292,7 +363,7 @@ srv.serve_forever()
                     case .failed(let error):
                         once.run { cont.resume(throwing: error) }
                     case .cancelled:
-                        once.run { cont.resume(throwing: StreamError.closed) }
+                        once.run { cont.resume(throwing: MITMStreamError.closed) }
                     default:
                         break
                     }
@@ -306,7 +377,11 @@ srv.serve_forever()
                 receive: { [self] max in
                     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
                         conn.receive(minimumIncompleteLength: 1, maximumLength: max) { data, _, isComplete, error in
-                            if let error { cont.resume(throwing: error) }
+                            // ENOMSG(96)：对端写端已关闭，按 EOF 处理（与
+                            // Streams.swift 的 SocketStream 语义一致）
+                            if let error, (error as NSError).code != 96 {
+                                cont.resume(throwing: error)
+                            }
                             else if let data, !data.isEmpty { cont.resume(returning: data) }
                             else if isComplete { cont.resume(returning: nil) }
                             else { cont.resume(returning: nil) }
@@ -354,7 +429,10 @@ try:
     ctx = ssl.create_default_context(cafile=cafile)
     raw = socket.create_connection(('127.0.0.1', port), timeout=10)
     s = ctx.wrap_socket(raw, server_hostname=server)
-    s.sendall(('GET ' + path + ' HTTP/1.1\\r\\nHost: ' + server + '\\r\\n\\r\\n').encode())
+    s.sendall(('GET ' + path + ' HTTP/1.1\\r\\nHost: ' + server +
+               '\\r\\nAuthorization: Bearer CLIENT-SECRET'
+               '\\r\\nCookie: sid=CLIENT-COOKIE'
+               '\\r\\nUser-Agent: MITMTLSProxyTest/1.0\\r\\n\\r\\n').encode())
     chunks = []
     while True:
         data = s.recv(8192)
