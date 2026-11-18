@@ -387,7 +387,7 @@ TUN 的条件下单独验证分流结果。
 
 - 本地代理的 `.stream` 出站只走原生 `DialerRegistry`；只有 Go 回退的长尾节点
   在这里会得到 `noDialer` / 502，TUN 路径正常。
-- 命中 WG / Tailscale / SDP 等 L3 引擎的目标会返回 403（`needsTunnel`）。
+- 命中 WG / Tailscale / MASQUE / OpenVPN 等 L3 引擎的目标会返回 403（`needsTunnel`）。
   `NEProxySettings.exceptionList` 只加了 `skipProxy` 的域名，没有引擎 CIDR，
   所以这些目标不会自动回落到 TUN。
 - 域名请求的 `MatchContext` 没有解析出的真实 IP，`IP-CIDR` / `GEOIP` 只能按
