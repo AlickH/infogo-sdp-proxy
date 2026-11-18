@@ -67,7 +67,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `socks5`：server/port/username/password/tls | **原生** | [SOCKS5Dialer.swift](../ne/Proxy/SOCKS5Dialer.swift#L9) | TCP CONNECT + UDP ASSOCIATE（IPv4/域名/IPv6，RFC 1928/1929）；无已知缺口 | 高 | 本机 SOCKS5 / mihomo |
 | `ss`：cipher/password/plugin/plugin-opts/udp-over-tcp | **部分** | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift#L25) | 插件支持 kcptun、simple-obfs（http/tls）、v2ray-plugin（ws + mux + TLS）、shadow-tls v3（需 skip-cert-verify）；restls/jls、`udp-over-tcp`、shadow-tls v1/v2、SS2022+插件未实现 | 高 | mihomo/xray/sing-box |
 | `ssr`：cipher/protocol/obfs/protocol-param/obfs-param | **部分** | [SSRDialer.swift](../ne/Proxy/SSRDialer.swift#L84)、协议枚举 `#L204`、obfs 枚举 `#L751` | protocol 增加 auth_chain_a/auth_chain_b；obfs 增加 tls1.2_ticket_fastauth；`auth_chain_b + tls1.2_ticket_fastauth` 未对齐、明确拒绝；其余 auth_chain 变体/无 UDP | 中 | 上游 SSR 3.4.0 / mihomo SSR inbound |
-| `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls/restls 选项未实现 | 中 | mihomo Snell inbound |
+| `snell`：psk/version/mode/obfs/obfs-opts | **部分** | [SnellDialer.swift](../ne/Proxy/Snell/SnellDialer.swift#L1208) | v1–6 plain + http/tls obfs；v6 仅 unshaped；shadow-tls v3 已接（需 skip-cert-verify）；restls、UDP over ShadowTLS 未实现 | 中 | mihomo Snell inbound |
 | `trojan`：password/network/sni/alpn/reality/shadow-tls/restls/jls/ss-opts | **部分** | [TrojanDialer.swift](../ne/Proxy/Trojan/TrojanDialer.swift#L21)、UDP `#L157` | network 支持 tcp/ws/grpc/h2/quic；**REALITY 仅 raw tcp**，REALITY+ws/grpc/h2/quic 拒绝；ShadowTLS/Restls/JLS/TLSMirror/ECH/mux 拒绝；client-fingerprint 仅 REALITY+chrome；链式不支持 REALITY | 高 | Xray/sing-box/mihomo |
 | `vmess`：network/ws-opts/grpc-opts/h2-opts/httpupgrade/early-data/reality/shadow-tls/restls/jls/tlsmirror/mkcp/mekya | **部分** | [VMessDialer.swift](../ne/Proxy/VMess/VMessDialer.swift#L39) | network tcp/ws/grpc/h2/http/httpupgrade + ws early data 已原生；REALITY/ShadowTLS/Restls/JLS/TLSMirror/mKCP/Mekya、自定义 headers、UDP 未实现 | 很高 | Xray/mihomo |
 | `vless`：network/flow/reality/ws/grpc/h2/xhttp/httpupgrade/shadow-tls/restls/jls/ech | **部分** | [VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L68)、UDP `#L226` | network tcp/ws/grpc/h2/httpupgrade/xhttp(stream-one/packet-up/stream-up) 已原生；xhttp 1MB 流控仍 flaky、自定义 headers/xmux 未实现；flow 支持 vision（且 REALITY 组合）；ShadowTLS/Restls/JLS/ECH/client-fingerprint/TLSMirror 未实现；UDP 仅 `xudp` 且 flow 必须为空 | 很高 | Xray/mihomo |
@@ -198,7 +198,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 
 - SS：`plugin` 为空 / `kcptun` / `simple-obfs`（http/tls）/ `v2ray-plugin`（websocket，mux 默认开）/ `shadow-tls` v3 可用；`restls`/`jls`、shadow-tls v1/v2 会注册失败；2022 仅 AES 单 PSK 的 UDP；`udp-over-tcp` 未实现。
 - SSR：见 2.1；auth_chain_a/b + fastauth 已接，B+fastauth 明确拒绝；UDP 没有原生 transport。
-- Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS/Restls 未实现。
+- Snell：v1–6、plain/http/tls obfs、v6 unshaped；v6 不允许 obfs；v6 PSK 长度 12–255；UDP v3+；ShadowTLS v3 已接（需 skip-cert-verify）；Restls、UDP over ShadowTLS 未实现。
 
 ### 4.5 QUIC 系（Hysteria / TUIC / ShadowQUIC / MASQUE / TrustTunnel）
 

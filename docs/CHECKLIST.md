@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `bf94214`（2026-11-19）。
+> 最后更新：HEAD `17bbcc4`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -98,8 +98,9 @@
 - [ ] SSR 其余 auth_chain 变体
 - [ ] SSR UDP
 - [x] Snell v1–6 plain / http/tls obfs / v6 unshaped
-- [ ] Snell ShadowTLS
+- [x] Snell ShadowTLS v3（需 `skip-cert-verify`；目标站点证书链未实现）
 - [ ] Snell Restls
+- [ ] Snell UUID over ShadowTLS
 - [ ] Snell 剩余 obfs/模式
 - [ ] Snell 大流量/半关闭回归
 
@@ -231,12 +232,12 @@
 - [!] **`socks5-tls` UDP**：RFC 1928 没有统一 TLS-UDP 语义；本项目定义为 TLS 控制连接 + plain UDP relay，不承诺所有 TLS-SOCKS 服务端支持。
 - [!] **SSR `auth_chain_b + tls1.2_ticket_fastauth`**：上游随机填充状态未对齐，明确拒绝。
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
+- [!] **ShadowTLS 目标站点证书链**：当前实现只支持 `skip-cert-verify: true`，证书链校验未实现，不能标完整。
 - [!] **部分服务端/端点缺失**：ShadowQUIC datagram、GostRelay UDP、Sudoku UDP 需要对应服务端或自建测试端；没有端点时只能标“未验证”，不能算完成。
 
 ## 7. 当前在跑 / 待收口
 
 - [ ] `vmess-gaps`：HTTP/1.1 obfs、headers、early-path、VMess UDP
-- [ ] `snell-shadowtls`：Snell ShadowTLS v3
 - [ ] TrustTunnel `client-fingerprint` / `ech-opts`
 - [ ] H3 受信证书 E2E
 - [ ] Restls / JLS / 通用 ECH / client-fingerprint / TLSMirror
