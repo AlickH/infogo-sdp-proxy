@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `17bbcc4`（2026-11-19）。
+> 最后更新：HEAD `0d78078`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -43,9 +43,9 @@
 - [x] HTTP/2 PUT 形态
 - [x] ws early data（`Sec-WebSocket-Protocol` 形态）
 - [x] 未实现修饰器 maps 明确拒绝
-- [ ] HTTP/1.1 obfs 形态（mihomo 的 `network: http` 另一形态）
-- [ ] `http-opts.headers` / `ws-opts.headers` 自定义 header
-- [ ] early data 追加到 path 的独立 E2E
+- [ ] HTTP/1.1 obfs 形态（框架已写，响应头 AEAD 未打通，`supports()` 明确拒绝）
+- [x] `http-opts.headers` / `ws-opts.headers` 明确拒绝（未展开）
+- [x] early data 追加到 path 的独立 E2E
 - [ ] REALITY
 - [ ] ShadowTLS / Restls / JLS / TLSMirror / mKCP / Mekya
 - [ ] mux / xudp
@@ -209,7 +209,9 @@
 - [x] HAR 1.2 导出 / 脱敏
 - [x] MITM 自检 127 / 7 / 20
 - [ ] 数据面接入：hev → ClientHello → MITM → HTTP1Engine
-- [ ] `[MITM]` 配置模型解析/校验
+- [x] 独立 MITM/Capture/Rewrite 配置解析器 + 自检（未接 `Profile.swift`）
+- [ ] 配置解析器接入 `Profile.swift` / 设置 UI
+- [x] `check-pbxproj.py` 只读一致性检查（0 错误/0 警告）
 - [ ] 请求列表 / 详情 / 抓包 UI
 - [ ] pcap 数据包捕获
 - [ ] 请求级出口（URL 规则真正选节点）
@@ -232,12 +234,14 @@
 - [!] **`socks5-tls` UDP**：RFC 1928 没有统一 TLS-UDP 语义；本项目定义为 TLS 控制连接 + plain UDP relay，不承诺所有 TLS-SOCKS 服务端支持。
 - [!] **SSR `auth_chain_b + tls1.2_ticket_fastauth`**：上游随机填充状态未对齐，明确拒绝。
 - [!] **IPv6 测试环境**：SOCKS5 UDP 已用 `::1` 验证；其他协议的真实 IPv6 目标/双栈 E2E 需要对应 IPv6 端点。没有端点时标“未验证”，不能把代码里写了 IPv6 当完成。
+- [!] **VMess HTTP/1.1 obfs**：框架存在但响应头 AEAD 校验失败，当前 `supports()` 明确拒绝，不能算完成。
 - [!] **ShadowTLS 目标站点证书链**：当前实现只支持 `skip-cert-verify: true`，证书链校验未实现，不能标完整。
 - [!] **部分服务端/端点缺失**：ShadowQUIC datagram、GostRelay UDP、Sudoku UDP 需要对应服务端或自建测试端；没有端点时只能标“未验证”，不能算完成。
 
 ## 7. 当前在跑 / 待收口
 
-- [ ] `vmess-gaps`：HTTP/1.1 obfs、headers、early-path、VMess UDP
+- [ ] VMess HTTP/1.1 obfs（AEAD 未打通，当前明确拒绝）
+- [ ] VMess UDP
 - [ ] TrustTunnel `client-fingerprint` / `ech-opts`
 - [ ] H3 受信证书 E2E
 - [ ] Restls / JLS / 通用 ECH / client-fingerprint / TLSMirror
