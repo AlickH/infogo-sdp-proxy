@@ -1085,6 +1085,15 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     private func pump() {
         lock.lock()
         guard !closed, failed == nil, !reading else { lock.unlock(); return }
+        if eof {
+            // 对端已经关闭：不要再 read，否则底层可能立刻重复返回 done，
+            // parseFrames → pump 形成忙循环。有 pending 且无缓冲时直接 EOF。
+            let p = (pending != nil && inbound.isEmpty) ? pending : nil
+            if p != nil { pending = nil }
+            lock.unlock()
+            p?(nil, true, nil)
+            return
+        }
         // 必须一直读控制帧（WINDOW_UPDATE/SETTINGS），不能只在 receive
         // 挂起时才读；否则 64KB 上传会在 65535 窗口处等不到窗口更新。
         if pending == nil && inbound.count >= 1024 * 1024 { lock.unlock(); return }
@@ -1106,22 +1115,26 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     private func parseFrames() {
         lock.lock()
         guard failed == nil, !closed else { lock.unlock(); return }
-        var frames: [(UInt8, UInt8, Data)] = []
+        var frames: [(type: UInt8, flags: UInt8, stream: UInt32, payload: Data)] = []
         while raw.count >= 9 {
             let length = Int(raw[raw.startIndex]) << 16
                 | Int(raw[raw.startIndex + 1]) << 8 | Int(raw[raw.startIndex + 2])
             guard length <= 16 * 1024 * 1024, raw.count >= 9 + length else { break }
             let type = raw[raw.startIndex + 3]
             let flags = raw[raw.startIndex + 4]
+            let streamID = (UInt32(raw[raw.startIndex + 5]) << 24
+                | UInt32(raw[raw.startIndex + 6]) << 16
+                | UInt32(raw[raw.startIndex + 7]) << 8
+                | UInt32(raw[raw.startIndex + 8])) & 0x7FFF_FFFF
             let payload = Data(raw[(raw.startIndex + 9)..<(raw.startIndex + 9 + length)])
             raw.removeFirst(9 + length)
-            frames.append((type, flags, payload))
+            frames.append((type, flags, streamID, payload))
         }
         if eof && raw.isEmpty && inbound.isEmpty && pending != nil {
             let p = pending; pending = nil; lock.unlock(); p?(nil, true, nil); return
         }
         lock.unlock()
-        for (type, flags, payload) in frames {
+        for (type, flags, stream, payload) in frames {
             switch type {
             case 0x0: // DATA
                 lock.lock()
@@ -1169,7 +1182,13 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
                         | UInt32(payload[payload.startIndex+1]) << 16
                         | UInt32(payload[payload.startIndex+2]) << 8
                         | UInt32(payload[payload.startIndex+3]))
-                    if inc > 0 { connWindow += inc; streamWindow += inc }
+                    // WINDOW_UPDATE 必须按 stream ID 更新对应窗口：
+                    // stream 0 是连接级，stream 1 是本请求流。把两者都加
+                    // 会让发送量超过服务端真实窗口，1MB 传输时被 RST/EOF。
+                    if inc > 0 {
+                        if stream == 0 { connWindow += inc }
+                        else if stream == 1 { streamWindow += inc }
+                    }
                 }
                 lock.unlock()
                 flushSend()
