@@ -62,4 +62,7 @@ final class QUICDatagramState: @unchecked Sendable {
     var pendingReceive: ((Data?, Error?) -> Void)?
     var queued: [Data] = []
     var closed = false
+    /// 端点创建时连接已经终结的原因。非 nil 时所有收发都按它失败，
+    /// 不能表现成端点可用（见 SwiftQUICConnection.openDatagramTransport）。
+    var failure: Error?
 }

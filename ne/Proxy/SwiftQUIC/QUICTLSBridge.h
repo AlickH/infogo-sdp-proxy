@@ -102,9 +102,17 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
 /// serverName 为 nil 时不发 SNI；alpn 不能为空。insecure 为 YES 时跳过证书校验。
 /// session 是上一次连接通过 sessionHandler 拿到的 SSL_SESSION 序列化数据；
 /// 传 nil 表示完整握手。enableEarlyData 为 YES 时会尝试 0-RTT。
-/// clientCertificateChain 是 leaf 在前的 DER 证书链；clientPrivateKey 是
-/// SEC1/PKCS#8 DER 私钥。pinnedServerPublicKey 非空时，握手完成后比对服务端
-/// leaf 证书的 SubjectPublicKeyInfo（DER），不一致按握手失败处理。
+/// 客户端证书（mTLS）有两种输入，二选一：
+///   - clientCertificatePEM / clientPrivateKeyPEM：PEM 文本（certificate 可含
+///     多张证书，leaf 在前）。节点配置 `certificate`/`private-key` 走这条；
+///     与 BoringTLS（TCP）的 mTLS 语义一致。加密私钥明确拒绝，不猜密码。
+///   - clientCertificateChain（leaf 在前的 DER 链）/ clientPrivateKey（SEC1
+///     或 PKCS#8 DER）：已经做过 PEM 解码的调用方（例如 MASQUE 走的
+///     SecIdentity）用这条。
+/// 两组同时提供按配置错误处理。不提供客户端证书时不调用任何证书相关
+/// SSL API，ClientHello 与实现 mTLS 之前逐字节一致。
+/// pinnedServerPublicKey 非空时，握手完成后比对服务端 leaf 证书的
+/// SubjectPublicKeyInfo（DER），不一致按握手失败处理。
 /// echConfigList 是已解码的 ECHConfigList（含 2 字节长度前缀；mihomo 的
 /// `ech-opts.config` base64 解码结果），nil 表示不开 ECH（ClientHello 与
 /// 实现 ECH 之前逐字节一致）。开了 ECH 后 SSL_set_reject_unusable_ech_config
@@ -119,6 +127,8 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
                            enableEarlyData:(BOOL)enableEarlyData
                    clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
                            clientPrivateKey:(nullable NSData *)clientPrivateKey
+                   clientCertificatePEM:(nullable NSString *)clientCertificatePEM
+                       clientPrivateKeyPEM:(nullable NSString *)clientPrivateKeyPEM
                       pinnedServerPublicKey:(nullable NSData *)pinnedServerPublicKey
                               echConfigList:(nullable NSData *)echConfigList
                                       error:(NSError **)error;

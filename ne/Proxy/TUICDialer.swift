@@ -62,8 +62,11 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             // SSL_set1_ech_config_list；Network.framework 的 QUIC 没有自定义
             // ClientHello 的入口，配了 ECH 必须明确拒绝。
             let ech = QUICEchOptions.parse(maps: maps)
+            let clientCert = QUICClientCertificate.parse(config: config)
             if let echError = ech.configError {
                 error = "tuic \(echError)"
+            } else if let certError = clientCert.error {
+                error = "tuic \(certError)"
             } else if ech.enabled, stack == "network" {
                 error = "tuic quic-stack=network 不支持 ech-opts："
                     + "Network.framework 的 QUIC 不暴露 ClientHello，无法设置 "
@@ -79,7 +82,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                                             uuid: uuid, password: password,
                                             alpn: alpnList,
                                             skipVerify: skipVerify,
-                                            echConfigList: ech.configList)
+                                            echConfigList: ech.configList,
+                                            clientCertificate: clientCert)
                 } else {
                     error = "tuic 不支持的 quic-stack=\(stack)"
                 }
@@ -236,6 +240,8 @@ actor TUICSwiftCore: TUICCoreHandle {
     private let skipVerify: Bool
     /// ECHConfigList（已解码）；nil 表示不开 ECH。
     private let echConfigList: Data?
+    /// mTLS 客户端证书；空表示不做客户端认证。
+    private let clientCertificate: QUICClientCertificate
     private var connection: SwiftQUICConnection?
     private var authenticated = false
     /// 并发 connect 只允许一个在建立连接，其他人等它的结果
@@ -249,7 +255,8 @@ actor TUICSwiftCore: TUICCoreHandle {
     private var nextAssoc: UInt16 = 1
 
     init(host: String, port: UInt16, sni: String, uuid: Data, password: String,
-         alpn: [String], skipVerify: Bool, echConfigList: Data?) {
+         alpn: [String], skipVerify: Bool, echConfigList: Data?,
+         clientCertificate: QUICClientCertificate) {
         self.host = host
         self.port = port
         self.serverName = TUICSwiftCore.serverName(server: host, sni: sni)
@@ -258,6 +265,7 @@ actor TUICSwiftCore: TUICCoreHandle {
         self.alpn = alpn
         self.skipVerify = skipVerify
         self.echConfigList = echConfigList
+        self.clientCertificate = clientCertificate
     }
 
     /// TUIC 的 SNI 独立于 server：显式 sni 优先；没配时域名用 server、
@@ -454,6 +462,10 @@ actor TUICSwiftCore: TUICCoreHandle {
         config.serverName = serverName
         config.insecure = skipVerify
         config.echConfigList = echConfigList
+        if !clientCertificate.isEmpty {
+            config.clientCertificatePEM = clientCertificate.certificatePEM
+            config.clientPrivateKeyPEM = clientCertificate.privateKeyPEM
+        }
         config.initialMaxData = 64 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.idleTimeout = 60

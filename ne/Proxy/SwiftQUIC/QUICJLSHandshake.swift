@@ -90,7 +90,9 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             throw QUICJLSError.configuration("JLS 需要非空的 username/password")
         }
         guard parameters.clientCertificateChainDER.isEmpty,
-              parameters.clientPrivateKeyDER == nil else {
+              parameters.clientPrivateKeyDER == nil,
+              parameters.clientCertificatePEM == nil,
+              parameters.clientPrivateKeyPEM == nil else {
             throw QUICJLSError.configuration("JLS 握手不支持客户端证书")
         }
         guard !parameters.alpn.isEmpty else {

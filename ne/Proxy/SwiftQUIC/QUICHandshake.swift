@@ -16,6 +16,10 @@ struct QUICHandshakeParameters {
     var clientCertificateChainDER: [Data] = []
     /// 客户端私钥（SEC1 或 PKCS#8 DER），必须与 leaf 证书匹配。
     var clientPrivateKeyDER: Data?
+    /// 客户端证书 PEM（mTLS；可含多张证书，leaf 在前）。与 DER 形式二选一。
+    var clientCertificatePEM: String?
+    /// 客户端私钥 PEM（PKCS#8 / SEC1 / PKCS#1，无密码）。与 DER 形式二选一。
+    var clientPrivateKeyPEM: String?
     /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后必须逐字节一致。
     var pinnedServerPublicKeyDER: Data?
     /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀）。nil 表示不开 ECH，
@@ -130,6 +134,73 @@ struct QUICEchOptions {
     }
 }
 
+/// QUIC 客户端的 mTLS 证书（mihomo 的 `certificate` / `private-key`）。
+///
+/// mihomo 语义（`component/ca/keypair.go` 的 NewTLSKeyPairLoader）：两个值都可以
+/// 是 PEM 文本，也可以是文件路径；只有同时给出才启用 mTLS。本实现在解析阶段
+/// 就把路径读成 PEM 文本，并把「只给一个 / 路径读不到 / 不是 PEM / 加密私钥」
+/// 变成明确的配置错误，不会带着半套配置去握手。
+struct QUICClientCertificate {
+    /// 客户端证书 PEM（可含多张证书，leaf 在前）。
+    var certificatePEM = ""
+    /// 客户端私钥 PEM（无密码）。
+    var privateKeyPEM = ""
+    /// 非 nil = 该节点的 mTLS 配置必须被拒绝，内容是明确原因。
+    var error: String?
+
+    static let none = QUICClientCertificate()
+
+    var isEmpty: Bool { certificatePEM.isEmpty && privateKeyPEM.isEmpty }
+
+    /// 从节点配置解析 `certificate` / `private-key`。
+    static func parse(config: [String: String]) -> QUICClientCertificate {
+        let certificate = (config["certificate"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let privateKey = (config["private-key"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if certificate.isEmpty && privateKey.isEmpty { return .none }
+        if certificate.isEmpty || privateKey.isEmpty {
+            return QUICClientCertificate(
+                error: "certificate 与 private-key 必须成对配置")
+        }
+        let cert = Self.loadPEM(certificate, label: "certificate")
+        if let error = cert.error { return QUICClientCertificate(error: error) }
+        let key = Self.loadPEM(privateKey, label: "private-key")
+        if let error = key.error { return QUICClientCertificate(error: error) }
+        guard let certPEM = cert.pem, let keyPEM = key.pem else {
+            return QUICClientCertificate(error: "certificate/private-key 解析失败")
+        }
+        // 加密私钥在 NE 里不能弹密码框，BoringSSL 默认密码回调会去读终端；
+        // 解析阶段就明确拒绝（桥里还有一层同样的保护）。
+        if keyPEM.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+            || keyPEM.contains("Proc-Type: 4,ENCRYPTED")
+            || keyPEM.contains("DEK-Info:") {
+            return QUICClientCertificate(
+                error: "private-key 是加密私钥，本实现不支持密码保护"
+                    + "（请提供无密码的 PEM 私钥）")
+        }
+        return QUICClientCertificate(certificatePEM: certPEM,
+                                     privateKeyPEM: keyPEM, error: nil)
+    }
+
+    /// certificate/private-key 的值可能是 PEM 文本，也可能是文件路径。
+    /// NE 沙箱里读不到文件时必须明确报错，不能静默当没配 mTLS。
+    private static func loadPEM(_ value: String, label: String)
+        -> (pem: String?, error: String?) {
+        if value.contains("-----BEGIN") { return (value, nil) }
+        let path = value
+        guard let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .utf8) else {
+            return (nil, "\(label) 既不是 PEM 文本，也不是可读文件：\(path)"
+                + "（NE 扩展沙箱里只能用扩展可访问的路径）")
+        }
+        guard text.contains("-----BEGIN") else {
+            return (nil, "\(label) 文件 \(path) 里没有 PEM 内容")
+        }
+        return (text, nil)
+    }
+}
+
 /// 默认提供者：BoringSSL 的 SSL_set_quic_method。
 final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
     private let client: QUICTLSClient
@@ -144,6 +215,8 @@ final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
             enableEarlyData: parameters.enableEarlyData,
             clientCertificateChain: parameters.clientCertificateChainDER,
             clientPrivateKey: parameters.clientPrivateKeyDER,
+            clientCertificatePEM: parameters.clientCertificatePEM,
+            clientPrivateKeyPEM: parameters.clientPrivateKeyPEM,
             pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER,
             echConfigList: parameters.echConfigList)
     }

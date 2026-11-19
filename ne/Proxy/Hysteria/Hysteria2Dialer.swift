@@ -39,6 +39,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let realmOptions: Hysteria2RealmOptions?
     /// ECH：已解码的 ECHConfigList（mihomo ech-opts）；nil 表示不开 ECH。
     private let echConfigList: Data?
+    /// mTLS 客户端证书（mihomo certificate/private-key）；空表示不做客户端认证。
+    private let clientCertificate: QUICClientCertificate
 
     private let lock = NSLock()
     private var client: (any Hysteria2ClientBackend)?
@@ -108,6 +110,12 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         if error == nil, let echError = ech.configError {
             error = "hysteria2 \(echError)"
         }
+        // mTLS 客户端证书（mihomo certificate/private-key）：与 ECH 可以叠加，
+        // 两者都在同一个 QUICTLSBridge SSL 对象上生效。
+        let clientCert = QUICClientCertificate.parse(config: config)
+        if error == nil, let certError = clientCert.error {
+            error = "hysteria2 \(certError)"
+        }
 
         self.server = server
         self.port = port
@@ -124,6 +132,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
         self.realmOptions = realmOptions
         self.echConfigList = error == nil ? ech.configList : nil
+        self.clientCertificate = error == nil ? clientCert : .none
         self.configError = error
     }
 
@@ -311,7 +320,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             obfsType: obfsType, obfsPassword: obfsPassword,
             geckoMin: geckoMin, geckoMax: geckoMax,
             ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds,
-            echConfigList: echConfigList)
+            echConfigList: echConfigList, clientCertificate: clientCertificate)
         client = fresh
         clientEndpoint = endpoint
         return fresh

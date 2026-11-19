@@ -20,6 +20,7 @@
 #include <openssl/mem.h>
 #include <openssl/curve25519.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/pool.h>
 #include <openssl/rsa.h>
 #include <openssl/rand.h>
@@ -64,6 +65,93 @@ static NSString *QUICDrainErrorQueue(BOOL *hasECHRejected) {
         [text appendString:[NSString stringWithUTF8String:buffer] ?: @"?"];
     }
     return text;
+}
+
+/// private-key 是否是加密 PEM。BoringSSL 的 PEM_read_bio_PrivateKey 在
+/// 没有密码回调时会用默认回调去读 stdin/终端——在 NE 里那样会挂住。所以先
+/// 显式识别加密 PEM 并明确拒绝，绝不猜密码。
+static BOOL QUICIsEncryptedPrivateKeyPEM(NSString *pem) {
+    if (pem.length == 0) { return NO; }
+    if ([pem containsString:@"-----BEGIN ENCRYPTED PRIVATE KEY-----"]) { return YES; }
+    // OpenSSL 传统 PEM 头：Proc-Type: 4,ENCRYPTED / DEK-Info。
+    if ([pem containsString:@"Proc-Type: 4,ENCRYPTED"]) { return YES; }
+    if ([pem containsString:@"DEK-Info:"]) { return YES; }
+    return NO;
+}
+
+/// 把 PEM 证书链装进 SSL_CTX：第一张是 leaf，其余是中间证书。
+/// 与 BoringTLS（TCP）的 mTLS 语义一致。
+static BOOL QUICUsePEMCertificateChain(SSL_CTX *ctx, NSString *pem,
+                                       NSString **errorOut) {
+    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    if (bio == NULL) {
+        if (errorOut) { *errorOut = @"创建证书 PEM BIO 失败"; }
+        return NO;
+    }
+    X509 *leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    if (leaf == NULL) {
+        ERR_clear_error();
+        BIO_free(bio);
+        if (errorOut) { *errorOut = @"certificate 里没有可解析的 PEM 证书"; }
+        return NO;
+    }
+    BOOL ok = NO;
+    do {
+        if (SSL_CTX_use_certificate(ctx, leaf) != 1) {
+            if (errorOut) { *errorOut = @"设置客户端 leaf 证书失败"; }
+            break;
+        }
+        for (;;) {
+            X509 *chainCert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+            if (chainCert == NULL) {
+                ERR_clear_error();
+                break;
+            }
+            int rc = SSL_CTX_add_extra_chain_cert(ctx, chainCert);
+            if (rc != 1) {
+                X509_free(chainCert);
+                if (errorOut) { *errorOut = @"设置客户端中间证书失败"; }
+                break;
+            }
+            // add_extra_chain_cert 接管所有权。
+        }
+        ok = YES;
+    } while (0);
+    X509_free(leaf);
+    BIO_free(bio);
+    return ok;
+}
+
+/// 把 PEM 私钥（PKCS#8 / SEC1 / PKCS#1）装进 SSL_CTX，并校验与证书匹配。
+static BOOL QUICUsePEMPrivateKey(SSL_CTX *ctx, NSString *pem,
+                                 NSString **errorOut) {
+    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    if (bio == NULL) {
+        if (errorOut) { *errorOut = @"创建私钥 PEM BIO 失败"; }
+        return NO;
+    }
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (key == NULL) {
+        ERR_clear_error();
+        if (errorOut) { *errorOut = @"private-key 里没有可解析的 PEM 私钥"; }
+        return NO;
+    }
+    int rc = SSL_CTX_use_PrivateKey(ctx, key);
+    EVP_PKEY_free(key);
+    if (rc != 1) {
+        ERR_clear_error();
+        if (errorOut) {
+            *errorOut = @"客户端证书与私钥不匹配（SSL_CTX_use_PrivateKey 失败）";
+        }
+        return NO;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        ERR_clear_error();
+        if (errorOut) { *errorOut = @"客户端证书与私钥不匹配"; }
+        return NO;
+    }
+    return YES;
 }
 
 static const EVP_MD *QUICDigest(QUICHash hash) {
@@ -544,6 +632,8 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
                   enableEarlyData:(BOOL)enableEarlyData
           clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
                   clientPrivateKey:(NSData *)clientPrivateKey
+              clientCertificatePEM:(NSString *)clientCertificatePEM
+                  clientPrivateKeyPEM:(NSString *)clientPrivateKeyPEM
              pinnedServerPublicKey:(NSData *)pinnedServerPublicKey
                      echConfigList:(NSData *)echConfigList
                              error:(NSError **)error {
@@ -575,6 +665,38 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     // 持久化），不依赖 BoringSSL 自己的内存缓存。
     SSL_CTX_set_session_cache_mode(_ctx, SSL_SESS_CACHE_CLIENT);
     SSL_CTX_sess_set_new_cb(_ctx, QUICCbNewSession);
+
+    BOOL hasDERCertificate = clientCertificateChain.count > 0
+        || clientPrivateKey.length > 0;
+    BOOL hasPEMCertificate = clientCertificatePEM.length > 0
+        || clientPrivateKeyPEM.length > 0;
+    if (hasDERCertificate && hasPEMCertificate) {
+        [self failWithError:error
+                    message:@"客户端证书不能同时用 PEM 与 DER 两种形式"];
+        return nil;
+    }
+    if (hasPEMCertificate) {
+        if (clientCertificatePEM.length == 0 || clientPrivateKeyPEM.length == 0) {
+            [self failWithError:error
+                        message:@"certificate 与 private-key 必须成对配置"];
+            return nil;
+        }
+        if (QUICIsEncryptedPrivateKeyPEM(clientPrivateKeyPEM)) {
+            [self failWithError:error
+                        message:@"private-key 是加密私钥，本实现不支持密码保护"
+                                @"（请提供无密码的 PEM 私钥）"];
+            return nil;
+        }
+        NSString *reason = nil;
+        if (!QUICUsePEMCertificateChain(_ctx, clientCertificatePEM, &reason)) {
+            [self failWithError:error message:reason ?: @"加载客户端 PEM 证书失败"];
+            return nil;
+        }
+        if (!QUICUsePEMPrivateKey(_ctx, clientPrivateKeyPEM, &reason)) {
+            [self failWithError:error message:reason ?: @"加载客户端 PEM 私钥失败"];
+            return nil;
+        }
+    }
 
     if (clientCertificateChain.count > 0) {
         if (clientPrivateKey.length == 0) {

@@ -170,6 +170,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var clientCertificateChainDER: [Data] = []
         /// 客户端私钥（SEC1 或 PKCS#8 DER）。
         var clientPrivateKeyDER: Data?
+        /// 客户端证书 PEM（mTLS；可含多张证书，leaf 在前）。与 DER 形式二选一。
+        var clientCertificatePEM: String?
+        /// 客户端私钥 PEM（无密码）。与 DER 形式二选一。
+        var clientPrivateKeyPEM: String?
         /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后逐字节比对。
         var pinnedServerPublicKeyDER: Data?
         /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀，见 QUICEchOptions）。
@@ -211,6 +215,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var startCompletion: ((Result<Void, Error>) -> Void)?
     private var startTime: Double = 0
     private var connectedOnce = false
+    /// 连接终结原因。关闭后新开的流/DATAGRAM 端点必须立刻按它失败，
+    /// 否则关闭之后创建的流会把数据静默丢进空缓冲、读永远等不到回调。
+    private var closeFailure: QUICError?
 
     // 连接 ID 与密钥
     private var sourceConnectionID: [UInt8] = []
@@ -447,6 +454,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let stream = QUICStreamState(id: id)
             stream.maxStreamData = self.peerMaxStreamDataForLocalStream(unidirectional: false)
             stream.recvLimit = self.localMaxStreamData
+            // 连接已关闭时创建的流必须立刻暴露终止原因：握手后的对端拒绝
+            // （例如 TLS 1.3 的服务端客户端证书校验）总是在客户端本地握手
+            // 完成之后才到，调用方可能刚好在这个窗口里开流。
+            stream.failure = self.closeFailure
             self.streams[id] = stream
             self.qlog?.event("transport:stream_created", ["stream_id": id])
             return SwiftQUICStream(connection: self, state: stream)
@@ -462,6 +473,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             let stream = QUICStreamState(id: id, unidirectional: true)
             stream.maxStreamData = self.peerMaxStreamDataForLocalStream(unidirectional: true)
             stream.recvLimit = 0
+            stream.failure = self.closeFailure
             self.streams[id] = stream
             self.qlog?.event("transport:stream_created", ["stream_id": id,
                                                           "unidirectional": true])
@@ -508,11 +520,23 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
+    /// 连接终结原因（关闭后非 nil）。`onStateChange(.closed)` 只有状态没有
+    /// 原因，需要给用户看原始错误（例如 TLS alert）的调用方用这个。
+    var closeReason: Error? {
+        syncOnQueue { self.closeFailure }
+    }
+
     /// 打开一个 RFC 9221 DATAGRAM 端点。DATAGRAM 与流互不影响。
     func openDatagramTransport() -> SwiftQUICDatagramTransport {
         syncOnQueue {
             let state = QUICDatagramState()
-            self.datagramStates.append(state)
+            if let failure = self.closeFailure {
+                // 同 openStream：关闭后才创建的端点不能表现成「可以收发」。
+                state.closed = true
+                state.failure = failure
+            } else {
+                self.datagramStates.append(state)
+            }
             self.qlog?.event("transport:datagram_endpoint_opened", [:])
             return SwiftQUICDatagramTransport(connection: self, state: state)
         }
@@ -1295,6 +1319,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 && configuration.enableEarlyData,
             clientCertificateChainDER: configuration.clientCertificateChainDER,
             clientPrivateKeyDER: configuration.clientPrivateKeyDER,
+            clientCertificatePEM: configuration.clientCertificatePEM,
+            clientPrivateKeyPEM: configuration.clientPrivateKeyPEM,
             pinnedServerPublicKeyDER: configuration.pinnedServerPublicKeyDER,
             echConfigList: configuration.echConfigList)
 
@@ -1675,9 +1701,21 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .pathChallenge(let data):
             sendPathResponse(data, on: path)
         case .connectionClose(let code, let frameType, let reason):
-            let message = "对端关闭（code=\(code)，frame=\(frameType.map(String.init) ?? "app")，\(reason)）"
-            closeWithError(.closed(message), code: .noError, application: false,
-                           sendClose: false)
+            if frameType != nil, (0x100...0x1ff).contains(code) {
+                // RFC 9001 §4.8：传输层 CONNECTION_CLOSE 的 0x100–0x1ff 是
+                // QUIC CRYPTO_ERROR，低 8 位是 TLS alert。TLS 1.3 里服务端
+                // 校验客户端证书（mTLS）失败就发生在客户端本地握手「完成」
+                // 之后，这里是唯一能拿到失败原因的地方；不解码就只剩一个
+                // 裸数字，调用方无法归因。
+                let alert = UInt8(truncatingIfNeeded: code & 0xff)
+                closeWithError(.tls(Self.tlsAlertMessage(alert, reason: reason)),
+                               code: .noError, application: false, sendClose: false)
+            } else {
+                let message = "对端关闭（code=\(code)，"
+                    + "frame=\(frameType.map(String.init) ?? "app")，\(reason)）"
+                closeWithError(.closed(message), code: .noError, application: false,
+                               sendClose: false)
+            }
         case .handshakeDone:
             discardHandshakeKeys = true
             handshakeConfirmed = true
@@ -2332,6 +2370,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func datagramSend(state: QUICDatagramState, data: Data,
                       completion: @escaping (Error?) -> Void) {
+        if let failure = state.failure {
+            completion(failure)
+            return
+        }
         if state.closed {
             completion(QUICError.closed("DATAGRAM 端点已关闭"))
             return
@@ -2357,6 +2399,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     func datagramReceive(state: QUICDatagramState,
                          completion: @escaping (Data?, Error?) -> Void) {
+        if let failure = state.failure {
+            completion(nil, failure)
+            return
+        }
         if state.closed {
             completion(nil, QUICError.closed("DATAGRAM 端点已关闭"))
             return
@@ -3051,6 +3097,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         default: break
         }
         log("close: \(error)")
+        closeFailure = error
         state = .closing
         qlog?.event("connectivity:connection_closed", [
             "reason": "\(error)", "code": code.rawValue,
@@ -3092,6 +3139,60 @@ final class SwiftQUICConnection: @unchecked Sendable {
         staleRebindPath?.cancel()
         staleRebindPath = nil
         onStateChange?(.closed)
+    }
+
+    /// 把 CRYPTO_ERROR 里的 TLS alert 翻成可读的失败原因。只列与客户端
+    /// 证书（mTLS）相关的 alert 的具体含义，其余保留标准名字便于检索。
+    private static func tlsAlertMessage(_ alert: UInt8, reason: String) -> String {
+        let suffix = reason.isEmpty ? "" : "；服务端说明：\(reason)"
+        switch alert {
+        case 116:  // certificate_required
+            return "服务端要求客户端证书（mTLS），但客户端未配置 "
+                + "certificate/private-key（TLS alert 116 certificate_required\(suffix)）"
+        case 48:  // unknown_ca
+            return "服务端不信任客户端证书：签发它的 CA 不在服务端信任列表里"
+                + "（TLS alert 48 unknown_ca\(suffix)）"
+        case 42:  // bad_certificate
+            return "服务端认为客户端证书无效（TLS alert 42 bad_certificate\(suffix)）"
+        case 43:  // unsupported_certificate
+            return "服务端不支持客户端证书的类型"
+                + "（TLS alert 43 unsupported_certificate\(suffix)）"
+        case 44:  // certificate_revoked
+            return "服务端认为客户端证书已被吊销"
+                + "（TLS alert 44 certificate_revoked\(suffix)）"
+        case 45:  // certificate_expired
+            return "服务端认为客户端证书已过期"
+                + "（TLS alert 45 certificate_expired\(suffix)）"
+        case 46:  // certificate_unknown
+            return "服务端拒绝客户端证书（TLS alert 46 certificate_unknown\(suffix)）"
+        case 49:  // access_denied
+            return "服务端拒绝访问：客户端证书未通过校验"
+                + "（TLS alert 49 access_denied\(suffix)）"
+        case 40:  // handshake_failure
+            return "服务端判定 TLS 握手失败（TLS alert 40 handshake_failure\(suffix)）"
+        default:
+            let name: String?
+            switch alert {
+            case 0: name = "close_notify"
+            case 10: name = "unexpected_message"
+            case 20: name = "bad_record_mac"
+            case 22: name = "record_overflow"
+            case 47: name = "illegal_parameter"
+            case 50: name = "decode_error"
+            case 51: name = "decrypt_error"
+            case 70: name = "protocol_version"
+            case 71: name = "insufficient_security"
+            case 80: name = "internal_error"
+            case 90: name = "user_canceled"
+            case 109: name = "missing_extension"
+            case 110: name = "unsupported_extension"
+            case 112: name = "unrecognized_name"
+            case 120: name = "no_application_protocol"
+            default: name = nil
+            }
+            let nameText = name.map { " \($0)" } ?? ""
+            return "服务端发送 TLS alert \(alert)\(nameText)\(suffix)"
+        }
     }
 
     private func sendConnectionClose(error: QUICError, code: QUICTransportError,

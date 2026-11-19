@@ -37,6 +37,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let hopSeconds: Double
     /// ECH：已解码的 ECHConfigList；nil 表示不开 ECH。
     private let echConfigList: Data?
+    /// mTLS 客户端证书；空表示不做客户端认证。
+    private let clientCertificate: QUICClientCertificate
 
     private let queue: DispatchQueue = {
         let queue = DispatchQueue(label: "com.alick.sdp.hysteria2.swift")
@@ -70,7 +72,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     init(server: String, port: UInt16, sni: String, insecure: Bool, auth: String,
          downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
          geckoMin: Int, geckoMax: Int, ports: [UInt16], hopSeconds: Double,
-         echConfigList: Data?) {
+         echConfigList: Data?, clientCertificate: QUICClientCertificate) {
         self.server = server
         self.port = port
         self.sni = sni
@@ -85,6 +87,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         self.hopPorts = ports
         self.hopSeconds = hopSeconds
         self.echConfigList = echConfigList
+        self.clientCertificate = clientCertificate
         self.currentPort = port
         var id = UInt32.random(in: 1...UInt32.max)
         if id == 0 { id = 1 }
@@ -147,6 +150,10 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         config.serverName = sni.isEmpty ? nil : sni
         config.insecure = insecure
         config.echConfigList = echConfigList
+        if !clientCertificate.isEmpty {
+            config.clientCertificatePEM = clientCertificate.certificatePEM
+            config.clientPrivateKeyPEM = clientCertificate.privateKeyPEM
+        }
         config.initialMaxData = 32 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.maxDatagramSize = 1400
@@ -177,9 +184,12 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             guard let self else { return }
             if case .closed = state {
                 self.queue.async {
-                    if !self.cancelled, self.failure == nil {
-                        self.fail(DialerError.transport("QUIC 连接已关闭"))
-                    }
+                    guard !self.cancelled, self.failure == nil else { return }
+                    // 保留关闭原因（例如服务端拒绝客户端证书的 TLS alert
+                    // 116），不能把它糊成「QUIC 连接已关闭」。
+                    let reason = self.connection?.closeReason.map { "\($0)" }
+                        ?? "QUIC 连接已关闭"
+                    self.fail(DialerError.transport(reason))
                 }
             }
         }
@@ -421,6 +431,15 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             let limit = min(1200, datagrams.maxDatagramSize)
             guard limit > 0 else {
                 completion(DialerError.transport("服务端未启用 QUIC DATAGRAM"))
+                return
+            }
+            // hysteria2 协议对单条 UDP 报文有硬上限：sing-quic 的
+            // hysteria2/internal/protocol.MaxUDPSize = 4096（服务端收发两个方向
+            // 都按它限制）。超过上限的载荷服务端会直接丢弃/关闭会话，客户端
+            // 只会表现为回显超时；这里按协议上限明确报错。
+            guard payload.count <= 4096 else {
+                completion(DialerError.badConfig(
+                    "hysteria2 UDP 载荷 \(payload.count)B 超过协议上限 4096B"))
                 return
             }
             let address = Hysteria2SwiftClient.address(host, port)
