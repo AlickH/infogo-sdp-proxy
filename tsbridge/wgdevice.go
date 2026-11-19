@@ -108,9 +108,50 @@ func newWgPacketDevice() *wgPacketDevice {
 		closed: make(chan struct{}),
 		events: make(chan wgTun.Event, 1),
 	}
-	// wireguard-go 会等设备上线事件，否则不会开始收发
-	d.events <- wgTun.EventUp
+	// 不在这里投递 EventUp：wireguard-go/amneziawg-go 的事件 worker 一收到
+	// EventUp 就会把设备 Up。AmneziaWG 的混淆参数（s4 传输填充等）是之后
+	// IpcSet 才生效的，设备提前 Up 会让 TUN reader 预建 element 的 padding
+	// 取到 0，首个传输包不带 s4 前缀（服务端按 s4 解析失败，丢首包）。
+	// 上线事件统一由 WgStartOn 在 IpcSet 成功后投递（markUp）。
 	return d
+}
+
+// markUp 在 IpcSet 成功之后投递上线事件：此时 AmneziaWG 参数已生效，
+// 设备再 Up 时 TUN reader 拿到的 padding 才是配置值。
+func (d *wgPacketDevice) markUp() {
+	select {
+	case <-d.closed:
+		return
+	default:
+	}
+	select {
+	case d.events <- wgTun.EventUp:
+	default:
+	}
+}
+
+// primeTUNReader 让 wireguard-go/amneziawg-go 的 TUN reader 重新读一次
+// AmneziaWG 传输填充参数。
+//
+// 上游 RoutineReadFromTUN 在 NewDevice 时就启动：每一轮循环开头把
+// `paddings.transport`（s4）快照成 offset 后**阻塞在 Read**。IpcSet 是之后
+// 才发生的，所以第一轮循环的 offset 是 0（s4 未生效）；等第一个真实包到达时，
+// 它已经按旧 offset 落位、elem.padding 也是 0 → 首个传输包不带 s4 前缀，
+// 服务端按 s4 解析失败丢首包（后续包正常）。
+//
+// 这里在 IpcSet + Up 之后投递一个 1 字节的无效 IP 包（首字节 0x00：版本号
+// 既不是 4 也不是 6，RoutineReadFromTUN 会直接 continue），让 reader 消费掉
+// 这一轮、进入下一轮时重新加载 s4。该包不会进入任何 peer 的发送队列。
+func (d *wgPacketDevice) primeTUNReader() {
+	select {
+	case <-d.closed:
+		return
+	default:
+	}
+	select {
+	case d.in <- []byte{0x00}:
+	default:
+	}
 }
 
 // Read 阻塞等待 Swift 投递的一个裸 IP 包（待加密）。

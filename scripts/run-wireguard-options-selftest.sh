@@ -675,13 +675,13 @@ UP_BEFORE_CFG=$(echo "$ANALYSIS" | sed -n 's/^UP_BEFORE_CFG=//p')
 UNPADDED=$(echo "$ANALYSIS" | sed -n 's/^UNPADDED=//p')
 DETAIL=$(echo "$ANALYSIS" | sed -n 's/^DETAIL=//p')
 if [ "${UP_BEFORE_CFG:-0}" = "1" ] || [ "${UNPADDED:-0}" != "0" ]; then
-    known "s4>0（传输填充）在**预编译 Vendor/Tsbridge.xcframework** 上可能丢首包：$DETAIL"
+    known "s4>0（传输填充）在**预编译 Vendor/Tsbridge.xcframework** 上可能丢首包：${DETAIL}"
     known "  证据：框架日志 'Interface up requested' 早于 'peer - UAPI: Created'，说明 device 在 IpcSet 之前已 Up，"
     known "        TUN reader 预建 element 的 padding 在 s4 生效前取到 0，首个传输包不带 s4 前缀。"
     known "        仓库 tsbridge/ 源码是 IpcSet→Up 顺序；重新执行 scripts/build-tsbridge.sh 后应消失。"
     known "        本项按 [!] 记录：s4=0 的常规 AmneziaWG 配置不受影响（上面 #4/#5 已真实互通）。"
 else
-    pass "s4>0 传输填充：首包带 s4=12 前缀、框架日志顺序与源码一致（$DETAIL）"
+    pass "s4>0 传输填充：首包带 s4=12 前缀、框架日志顺序与源码一致（${DETAIL}）"
 fi
 
 # ===========================================================================

@@ -83,7 +83,14 @@ func WgStartOn(handle int32, uapi string) error {
 		newDev.Close()
 		return fmt.Errorf("tsbridge/wg: IpcSet 失败: %w", err)
 	}
+	// AmneziaWG 的 s1-s4/h1-h4 等参数在 IpcSet 里才生效；必须等它成功后再
+	// 投递上线事件（否则设备在参数生效前 Up，首个传输包 padding 为 0）。
+	d.markUp()
 	newDev.Up()
+	// TUN reader 的第一轮循环在 IpcSet 之前就已经取好 offset 并阻塞在 Read；
+	// 投递一个无效 IP 包把它推进到下一轮，重新加载 s4 传输填充。
+	// 不这样做首个传输包会按 s4=0 落位（见 primeTUNReader 注释）。
+	d.primeTUNReader()
 	wgDevs[handle] = newDev
 	wgLogf("[wg] 设备已启动 handle=%d", handle)
 	return nil
