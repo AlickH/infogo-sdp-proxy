@@ -13,21 +13,47 @@ import Foundation
 ///     现已收敛到这里。
 
 /// REALITY 的 TLS 流：真实实现在 ne/Proxy/Reality/RealityTLS.mm。
+///
+/// 这里把 plain 模式（Restls / ShadowTLS v2v3 用的）也桩掉：自检探针里
+/// `ne/Proxy/Core/Restls.swift` 是真实实现（只依赖本类型的 plain hook 签名），
+/// 所以签名必须与 `RealityTLS.h` 完全一致；运行时一旦真的走 plain 握手就明确
+/// 报错，不会静默成功。
 final class RealityTLSStream: @unchecked Sendable {
     var negotiatedALPN: String { "" }
+    var serverRandom: Data? { nil }
+    var plainHandshakeReceivedBytes: Data? { nil }
+    var ready: Bool { false }
+    var failureHandler: ((Error) -> Void)?
 
     /// 签名与 `RealityTLS.h` 的 designated initializer 对齐（shortId/alpn 可空）。
     init(host: String, port: UInt16, sni: String, publicKey: Data,
          shortId: Data?, alpn: [String]?) {}
 
+    /// Restls 用的 plain 模式初始化器（`RealityTLS.h` 的 restls init）。
+    init(host: String, port: UInt16, sni: String, alpn: [String],
+         skipVerify: Bool,
+         restlsSessionId: @escaping (Data, Data) -> Data,
+         restlsFirstRecordMask: @escaping (Data) -> Data,
+         restlsClientFinished: @escaping (Data) -> Void) {}
+
     func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
-        handler(DialerError.transport("REALITY 在自检探针里未实现"))
+        handler(DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
     }
 
     func sendBytes(_ data: Data, completion: @escaping (Error?) -> Void) {
-        completion(DialerError.transport("REALITY 在自检探针里未实现"))
+        completion(DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
     }
 
+    func receiveMaximumLength(
+        _ maximumLength: Int,
+        completion: @escaping @Sendable (Data?, Bool, Error?) -> Void) {
+        completion(nil, false,
+                   DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
+    }
+
+    func switchToRawReadAndTakeLeftover() -> Data { Data() }
+    func switchToRawWrite() {}
+    func finishSend() {}
     func cancel() {}
 }
 

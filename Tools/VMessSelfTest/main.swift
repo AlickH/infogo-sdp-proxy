@@ -144,6 +144,91 @@ func runVariantCheck() -> Bool {
     var httpHeaderCRLF = base; httpHeaderCRLF["network"] = "http"
     check("network=http + http-opts.headers 含 CRLF 拒绝", httpHeaderCRLF,
           maps: ["http-opts": ["headers.X-Test": "a\r\nX-Evil: 1"]], want: false)
+
+    // UDP 的承载传输：h2 必须 TLS（ALPN h2），httpupgrade/http 无 TLS 也可；
+    // CommandUDP 与 xudp 都走同一条 openTunnel + 传输层路径，注册期语义相同。
+    var h2 = base; h2["network"] = "h2"
+    check("network=h2 缺 tls 拒绝（UDP 同理）", h2, want: false)
+    var h2TLS = h2; h2TLS["tls"] = "true"
+    check("network=h2 + tls（UDP over h2）", h2TLS, want: true)
+    var h2XUDP = h2TLS; h2XUDP["xudp"] = "true"
+    check("network=h2 + tls + xudp", h2XUDP, want: true)
+    var hu = base; hu["network"] = "httpupgrade"
+    check("network=httpupgrade（UDP over httpupgrade）", hu, want: true)
+    var huXUDP = hu; huXUDP["xudp"] = "true"
+    check("network=httpupgrade + xudp", huXUDP, want: true)
+    var httpXUDP = http; httpXUDP["xudp"] = "true"
+    check("network=http + xudp（UDP over HTTP/1.1 obfs）", httpXUDP, want: true)
+
+#if VMESS_RESTLS_REAL
+    // Restls：与 ShadowTLS 一样取代外层 TLS，额外要求 tls:true，且与
+    // ShadowTLS/REALITY/mTLS·ECH·pinning/mKCP/Mekya/gRPC 连接池互斥。
+    // 只有链接了真实 Restls.swift + RealityTLS.mm 的探针（本文件用
+    // -D VMESS_RESTLS_REAL 编译）才跑这一组；其余探针用桩，见 #else。
+    let restlsMaps: [String: [String: String]] = [
+        "restls-opts": ["password": "restls-pass", "version-hint": "tls13"],
+    ]
+    let realityKey = String(repeating: "A", count: 43)  // 32 字节 X25519 公钥的 base64url
+    var restls = base
+    restls["tls"] = "true"
+    restls["sni"] = "mask.example.com"
+    check("restls-opts（tls13 + tls:true）", restls, maps: restlsMaps, want: true)
+    var restlsNoTLS = restls
+    restlsNoTLS.removeValue(forKey: "tls")
+    check("restls 缺 tls:true 拒绝", restlsNoTLS, maps: restlsMaps, want: false)
+    check("restls version-hint=tls12 拒绝", restls,
+          maps: ["restls-opts": ["password": "p", "version-hint": "tls12"]],
+          want: false)
+    check("restls 缺 version-hint 拒绝", restls,
+          maps: ["restls-opts": ["password": "p"]], want: false)
+    check("restls 缺 password 拒绝", restls,
+          maps: ["restls-opts": ["version-hint": "tls13"]], want: false)
+    check("restls 非法 restls-script 拒绝", restls,
+          maps: ["restls-opts": ["password": "p", "version-hint": "tls13",
+                                 "restls-script": "bogus"]], want: false)
+    var shadowCombo = restlsMaps
+    shadowCombo["shadow-tls-opts"] = ["host": "mask.example.com",
+                                      "password": "shadow-pass", "version": "3"]
+    check("restls + shadow-tls-opts 互斥", restls, maps: shadowCombo, want: false)
+    var realityCombo = restlsMaps
+    realityCombo["reality-opts"] = ["public-key": realityKey, "short-id": ""]
+    check("restls + reality-opts 互斥", restls, maps: realityCombo, want: false)
+    var pinning = restls
+    pinning["fingerprint"] = String(repeating: "a", count: 64)
+    check("restls + 证书 pinning 拒绝", pinning, maps: restlsMaps, want: false)
+    var restlsKCP = restls; restlsKCP["network"] = "kcp"
+    check("restls + network=kcp 拒绝", restlsKCP, maps: restlsMaps, want: false)
+    var restlsMekya = restls; restlsMekya["network"] = "mekya"
+    check("restls + network=mekya 拒绝", restlsMekya, maps: restlsMaps, want: false)
+    var restlsGRPC = restls; restlsGRPC["network"] = "grpc"
+    var grpcPool = restlsMaps
+    grpcPool["grpc-opts"] = ["max-connections": "2"]
+    check("restls + gRPC 连接池拒绝", restlsGRPC, maps: grpcPool, want: false)
+    var restlsChrome = restls; restlsChrome["client-fingerprint"] = "chrome"
+    check("restls + client-fingerprint=chrome 接受", restlsChrome,
+          maps: restlsMaps, want: true)
+    var restlsFirefox = restls; restlsFirefox["client-fingerprint"] = "firefox"
+    check("restls + client-fingerprint=firefox 拒绝", restlsFirefox,
+          maps: restlsMaps, want: false)
+    var restlsWS = restls; restlsWS["network"] = "ws"
+    check("restls + network=ws 接受", restlsWS, maps: restlsMaps, want: true)
+    var restlsHU = restls; restlsHU["network"] = "httpupgrade"
+    check("restls + network=httpupgrade 接受", restlsHU, maps: restlsMaps, want: true)
+    var restlsH2 = restls; restlsH2["network"] = "h2"
+    check("restls + network=h2 接受", restlsH2, maps: restlsMaps, want: true)
+    var restlsHTTP = restls; restlsHTTP["network"] = "http"
+    check("restls + network=http 接受", restlsHTTP, maps: restlsMaps, want: true)
+    var restlsMux = restls; restlsMux["mux"] = "true"
+    check("restls + mux 拒绝", restlsMux, maps: restlsMaps, want: false)
+#else
+    // 未链接真实 Restls 实现的探针（VMess 传输/UDP/HTTP obfs 自检）：
+    // 桩在配置阶段就明确拒绝 restls-opts，不会静默按普通 TLS 连接。
+    var restlsStub = base
+    restlsStub["tls"] = "true"
+    check("restls-opts 在桩探针里明确拒绝", restlsStub,
+          maps: ["restls-opts": ["password": "p", "version-hint": "tls13"]],
+          want: false)
+#endif
     return ok
 }
 
@@ -169,6 +254,90 @@ func runStreamProbe(dialer: VMessDialer, targetHost: String, targetPort: UInt16,
         return 2
     }
     return 0
+}
+
+/// 自检用：环境变量给出 `restls-opts`（真实 Restls 服务端的 VMess E2E）。
+///
+///   VMESS_RESTLS_PASSWORD  必填；没有时返回空 maps（普通 TLS 用例不变）
+///   VMESS_RESTLS_VERSION   version-hint，缺省 tls13
+///   VMESS_RESTLS_SCRIPT    restls-script，缺省用 mihomo 的默认脚本
+///
+/// 生产 Profile 由 ProfileYAML 解析出同样的 `restls-opts` map；这里只是让
+/// 自检探针不必依赖 Profile 解析器。
+func probeMaps() -> [String: [String: String]] {
+    let env = ProcessInfo.processInfo.environment
+    guard let password = env["VMESS_RESTLS_PASSWORD"], !password.isEmpty else {
+        return [:]
+    }
+    var opts: [String: String] = ["password": password]
+    let version = env["VMESS_RESTLS_VERSION"] ?? "tls13"
+    if !version.isEmpty { opts["version-hint"] = version }
+    if let script = env["VMESS_RESTLS_SCRIPT"], !script.isEmpty {
+        opts["restls-script"] = script
+    }
+    return ["restls-opts": opts]
+}
+
+/// `--expect-fail`：负向用例。连接/握手必须在 25s 内明确失败；成功或挂死
+/// 都算 FAIL，避免「静默降级/一直等」被误判成通过。
+final class ExpectFailBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Result<Void, Error>?
+    func set(_ result: Result<Void, Error>) { lock.lock(); stored = result; lock.unlock() }
+    var value: Result<Void, Error>? { lock.lock(); defer { lock.unlock() }; return stored }
+}
+
+func runExpectFailProbe(_ args: [String]) -> Int32 {
+    guard args.count >= 7 else {
+        print("FAIL usage: --expect-fail <server> <port> <uuid> <alterId> <cipher> "
+            + "<targetHost> <targetPort> [network] [transport]")
+        return 1
+    }
+    let server = args[0], portText = args[1], uuid = args[2]
+    let alterId = args[3], cipher = args[4]
+    let targetHost = args[5]
+    guard let targetPort = UInt16(args[6]), targetPort > 0 else {
+        print("FAIL 参数：targetPort 非法")
+        return 1
+    }
+    let network = args.count > 7 ? args[7] : ""
+    let transport = args.count > 8 ? args[8] : ""
+    let config = makeConfig(server: server, port: portText, uuid: uuid,
+                            alterId: alterId, cipher: cipher, xudpMode: false,
+                            network: network, transport: transport)
+    let maps = probeMaps()
+    // supports=false 时注册期就拒绝；仍然走一次 connect 只为拿到 VMessDialer
+    // init 里的明确错误文本（configError），让负向断言能校验失败原因。
+    let dialer = VMessDialer(name: "vmess-expect-fail", config: config, maps: maps)
+    let queue = DispatchQueue(label: "vmess.expectfail")
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = ExpectFailBox()
+    dialer.connect(host: targetHost, port: targetPort, queue: queue) { result in
+        switch result {
+        case .failure(let error):
+            box.set(.failure(error))
+        case .success(let stream):
+            stream.cancel()
+            box.set(.success(()))
+        }
+        semaphore.signal()
+    }
+    guard semaphore.wait(timeout: .now() + 25) == .success else {
+        print("FAIL 负向用例挂死（25s 内既没连上也没报错）")
+        return 1
+    }
+    switch box.value {
+    case .success:
+        print("FAIL 负向用例竟然连接成功")
+        return 1
+    case .failure(let error):
+        print("PASS 负向用例按预期失败")
+        print("EXPECTED_FAILURE=\(error.localizedDescription)")
+        return 0
+    case .none:
+        print("FAIL 负向用例没有结果")
+        return 1
+    }
 }
 
 /// `--http`：VMess `network: http`（HTTP/1.1 obfs）探针。
@@ -229,6 +398,9 @@ if args.count >= 2 && args[1] == "--variants" {
 if args.count >= 2 && args[1] == "--http" {
     exit(runHTTPProbe(Array(args.dropFirst(2))))
 }
+if args.count >= 2 && args[1] == "--expect-fail" {
+    exit(runExpectFailProbe(Array(args.dropFirst(2))))
+}
 if args.count >= 2 && args[1] == "--udp" {
     exit(runUDPProbe(Array(args.dropFirst(2))))
 }
@@ -252,6 +424,8 @@ func makeConfig(server: String, port: String, uuid: String, alterId: String,
             c["h2-path"] = transport
         } else if network == "httpupgrade" {
             c["ws-path"] = transport
+        } else if network == "http" {
+            c["http-path"] = transport
         }
     }
     // h2/httpupgrade 走 TLS 时（sing-box v2ray transport 的 http/httpupgrade）
@@ -290,11 +464,12 @@ func runUDPProbe(_ args: [String]) -> Int32 {
                             alterId: alterId, cipher: cipher,
                             xudpMode: mode == "xudp",
                             network: network, transport: transport)
-    guard VMessDialer.supports(config: config) else {
+    let maps = probeMaps()
+    guard VMessDialer.supports(config: config, maps: maps) else {
         print("FAIL VMessDialer.supports == false")
         return 2
     }
-    let dialer = VMessDialer(name: "vmess-udp-selftest", config: config, maps: [:])
+    let dialer = VMessDialer(name: "vmess-udp-selftest", config: config, maps: maps)
     let queue = DispatchQueue(label: "vmess.udp.selftest")
     guard let udp = dialer.udpTransport(host: targetHost, port: targetPort,
                                         queue: queue) else {
@@ -420,11 +595,12 @@ let config: [String: String] = {
     }
     return c
 }()
-guard VMessDialer.supports(config: config) else {
+let probeMap = probeMaps()
+guard VMessDialer.supports(config: config, maps: probeMap) else {
     print("FAIL VMessDialer.supports == false")
     exit(2)
 }
-let dialer = VMessDialer(name: "vmess-selftest", config: config, maps: [:])
+let dialer = VMessDialer(name: "vmess-selftest", config: config, maps: probeMap)
 let targetHost = args[6]
 let targetPort = UInt16(args[7]) ?? 0
 let total = Int(args[8]) ?? 0

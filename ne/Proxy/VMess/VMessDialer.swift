@@ -53,17 +53,15 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 
     /// 当前 VMess 实现没有接的 TLS/transport 修饰器。
     /// 这些字段一旦存在，节点就不是普通 VMess；忽略它们会静默走错握手，
-    /// 所以 supports()/init 必须明确拒绝。`reality-opts` 与 `shadow-tls-opts`
-    /// 已接线（见 `realityConfig`/`shadowTLSError`）。
+    /// 所以 supports()/init 必须明确拒绝。`reality-opts` / `shadow-tls-opts` /
+    /// `restls-opts` 已接线（见 `realityConfig`/`shadowTLSError`/`restlsError`）。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["restls-opts",
-                       "jls-opts", "tlsmirror-opts"]
+        let mapKeys = ["jls-opts", "tlsmirror-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
-        let flatKeys = ["restls", "jls",
-                        "tlsmirror", "ech"]
+        let flatKeys = ["jls", "tlsmirror", "ech"]
         for key in flatKeys where config.bool(key) { return key }
         if config.bool("mux") { return "mux" }
         if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
@@ -131,6 +129,59 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if network == "grpc",
            TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
             return "ShadowTLS + gRPC 连接池未实现"
+        }
+        return nil
+    }
+
+    /// Restls 的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// Restls 与 ShadowTLS 一样**取代**节点的 TLS 层：mihomo 的 vmess outbound
+    /// 里 `securityMode != "" && !option.TLS` 直接报 "Restls requires TLS"，
+    /// 所以必须 `tls: true`。互斥关系也照 mihomo：ShadowTLS / REALITY /
+    /// mTLS·ECH·pinning 都是另一套外层 TLS 安全模式（mihomo 的
+    /// "security modes are mutually exclusive"）。mKCP 与 Mekya 的传输层
+    /// 各自带 TLS 语义（mKCP 可选 TLS-over-KCP、Mekya 用 URLSession），
+    /// 没有接 Restls；gRPC 连接池的底层连接由池统一构造，也没有接入。
+    /// 这些组合全部明确拒绝，不静默降级成普通 TLS。
+    static func restlsError(config: [String: String],
+                            maps: [String: [String: String]],
+                            reality: RealityConfig?) -> String? {
+        let parsed = RestlsClientOptions.parse(config: config, maps: maps)
+        if let error = parsed.error { return "restls-opts 配置无效：\(error)" }
+        guard parsed.options != nil else { return nil }
+        if !config.bool("tls") {
+            return "restls-opts 需要 tls: true（Restls 取代节点的 TLS 层）"
+        }
+        if reality != nil || config.bool("reality") || maps["reality-opts"] != nil {
+            return "Restls 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        if ShadowTLSClientOptions.parse(config: config, maps: maps,
+                                        server: config["server"] ?? "").options != nil {
+            return "ShadowTLS 与 Restls 互斥（两者都取代 TLS 外层）"
+        }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.needsBoringTLS {
+            return "Restls 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        }
+        let network = (config["network"] ?? "tcp").lowercased()
+        if MKCP.isKCPNetwork(network) {
+            return "Restls 与 mKCP 组合未实现（mKCP 的传输层不走本仓库的 TLS 栈）"
+        }
+        if Mekya.isMekyaNetwork(network) {
+            return "Restls 与 Mekya 组合未实现（Mekya 用 URLSession 自带 TLS）"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "Restls + gRPC 连接池未实现（池的底层连接没有接入 Restls）"
+        }
+        // Restls 的 ClientHello 是 Chrome 形态（与 REALITY / ShadowTLS 共用
+        // RealityTLS 的 plain 模式）；mihomo 会把 client-fingerprint 当作
+        // uTLS ClientHello ID，这里只有 chrome 与实现一致。
+        if let fingerprint = config["client-fingerprint"],
+           !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty,
+           fingerprint.trimmingCharacters(in: .whitespaces).lowercased() != "chrome" {
+            return "Restls 的 client-fingerprint 只支持 chrome（收到 \(fingerprint)）"
         }
         return nil
     }
@@ -323,6 +374,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if Self.shadowTLSError(config: config, maps: maps, reality: reality) != nil {
             return false
         }
+        if Self.restlsError(config: config, maps: maps, reality: reality) != nil {
+            return false
+        }
         if reality != nil {
             guard network == "tcp" || network.isEmpty else { return false }
             if tlsModifiers.needsBoringTLS { return false }
@@ -424,6 +478,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let reality: RealityConfig?
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
     private let shadowTLS: ShadowTLSClientOptions?
+    /// Restls 外层（nil = 普通系统 TLS / BoringTLS / REALITY / ShadowTLS 路径）。
+    private let restls: RestlsClientOptions?
     /// network=kcp 的 mKCP 参数（nil = 不是 mKCP 节点，或参数不合法）。
     private let mkcpOptions: MKCPOptions?
     /// network=mekya 的 Mekya 参数（nil = 不是 mekya 节点，或参数不合法）。
@@ -447,6 +503,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         let shadowParsed = ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: self.server)
         self.shadowTLS = shadowParsed.options
+        let restlsParsed = RestlsClientOptions.parse(config: config, maps: maps)
+        self.restls = restlsParsed.options
         let grpcRejection = network == "grpc"
             ? GRPCOptions.make(config: config, maps: maps).rejection : nil
         let wsError = network == "ws"
@@ -496,6 +554,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             self.configError = realityError
         } else if let shadowError {
             self.configError = "vmess \(shadowError)"
+        } else if let restlsError = Self.restlsError(
+            config: config, maps: maps, reality: realityValue) {
+            self.configError = "vmess \(restlsError)"
         } else if let kcpError = mkcp.error {
             self.configError = kcpError
         } else if let mekyaError = mekya.error {
@@ -803,6 +864,13 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             }
             return
         }
+        // Restls：取代普通 TLS 作为外层；之后照常套 ws/grpc/h2/http/
+        // httpupgrade（与 ShadowTLS/REALITY 路径同一结构：传输层只认字节流）。
+        if let restls {
+            openRestlsTunnel(built: built, options: restls, queue: queue,
+                             completion: completion)
+            return
+        }
         // ShadowTLS v3：取代普通 TLS 作为外层，之后照常套 ws/grpc/h2/http/
         // httpupgrade（与 REALITY 路径同一结构：传输层只认字节流）。
         if let shadowTLS {
@@ -866,6 +934,62 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                requestNonce: built.requestNonce,
                responseHeader: built.responseHeader,
                security: security, legacyHeader: alterId > 0)
+    }
+
+    /// Restls：与伪装目标做真 TLS 1.3 握手（服务端把握手记录转发给它），
+    /// 认证成功后这条流上是 Restls 记录层；之后按 `network` 套传输层再发
+    /// VMess 头。ALPN 与正常 TLS 路径一致：h2/grpc 说 h2，
+    /// ws/httpupgrade/http 说 http/1.1，其余用节点 `alpn`。mihomo 的 vmess
+    /// 在 ws 分支里也用 ws 的 Host 头决定 Restls 的 SNI，这里保持一致。
+    private func openRestlsTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        options: RestlsClientOptions, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        let tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        var sni = tls.serverName
+        if network == "ws",
+           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+            sni = hostHeader
+        }
+        var alpn = tls.alpn
+        switch network {
+        case "h2", "grpc": alpn = ["h2"]
+        case "ws", "httpupgrade", "http": alpn = ["http/1.1"]
+        default: break
+        }
+        let restlsTLS = ProxyTLS(serverName: sni, skipVerify: tls.skipVerify,
+                                 alpn: alpn)
+        RestlsStream(host: server, port: port, sni: sni, options: options,
+                     alpn: alpn, skipVerify: tls.skipVerify, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                self.wrapTransport(base: base, tls: restlsTLS,
+                                   handshake: built.handshake, queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        base.cancel()
+                        completion(.failure(e))
+                    case .success(let (inner, remainingHandshake)):
+                        self.sendHandshake(inner: inner,
+                                           remaining: remainingHandshake) { error in
+                            if let error {
+                                inner.cancel()
+                                completion(.failure(error))
+                                return
+                            }
+                            completion(.success(self.makeTunnel(stream: inner,
+                                                                built: built)))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// ShadowTLS v3：外层握手到掩蔽站点，之后按 `network` 套传输层再发 VMess 头。
