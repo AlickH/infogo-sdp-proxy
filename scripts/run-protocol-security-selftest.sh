@@ -100,6 +100,9 @@ retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
     -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
 retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
     -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
+# JLS.swift（AnyTLSDialer 的 jls-opts 依赖）用 QUICTLSBridge 的 AES-256-GCM。
+retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
+    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
     -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
@@ -119,6 +122,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
     ne/Proxy/Core/Restls.swift \
+    ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
@@ -132,7 +136,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/GRPCTransport.swift \
     ne/Proxy/HTTPProxyDialer.swift \
     ne/Merged/Core/Diag.swift \
-    "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" \
+    "$D/obj/BoringTLS.o" "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
     -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation -lc++ \
     -Xlinker -rpath -Xlinker "$FW" \

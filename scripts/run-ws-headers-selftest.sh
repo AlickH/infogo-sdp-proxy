@@ -64,6 +64,7 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \

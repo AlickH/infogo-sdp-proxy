@@ -92,6 +92,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/SSRDialer.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
+    ne/Proxy/Core/Restls.swift \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
     "$D/RealityTLS.o" \
     Tools/TrojanTransportSelfTest.swift \

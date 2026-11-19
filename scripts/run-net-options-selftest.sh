@@ -61,6 +61,7 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
+    ne/Proxy/Core/Restls.swift \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/HTTPProxyDialer.swift ne/Proxy/SOCKS5Dialer.swift \
     ne/Merged/Net/DirectEgress.swift \

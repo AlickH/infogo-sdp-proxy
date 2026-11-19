@@ -79,6 +79,7 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Reality/RealityVision.swift \

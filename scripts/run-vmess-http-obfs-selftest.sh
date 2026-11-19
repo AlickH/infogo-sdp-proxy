@@ -75,6 +75,7 @@ swiftc -swift-version 6 -O -suppress-warnings \
     ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
     Tools/RealityShadowSelfTestSupport.swift \
+    Tools/RestlsSelfTestStub.swift \
     Tools/VMessSelfTest/main.swift \
     -framework Network -framework Security -framework Foundation -framework CryptoKit \
     -o "$D/vmess-http-selftest"

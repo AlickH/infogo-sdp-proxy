@@ -200,6 +200,7 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-war
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
+    ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSDialer.swift ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Merged/Net/UDPFlow.swift \
@@ -213,6 +214,21 @@ note "VLESS 探针：$VLESS_PROBE"
 
 SS_PROBE="$D/ss-stability"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
+    -D PROXY_SS -D SHADOWTLS_DISABLED \
+    "${SELFTEST_INCLUDES[@]}" \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/SOCKS5Address.swift \
+    ne/Proxy/Core/AESECB.swift ne/Proxy/Core/Blake3.swift \
+    ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksDialer.swift \
+    ne/Proxy/Shadowsocks/Shadowsocks2022.swift \
+    ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift \
+    ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
+    Vendor/SpotierCore/EasyTierWire/ETKCP.swift ne/Proxy/KCPTun/*.swift \
+    Tools/StabilitySelfTest/ProbeStub.swift \
+    Tools/StabilitySelfTest/StabilitySelfTest.swift \
+    -framework Foundation -framework Network -framework Security -framework CryptoKit \
+    -o "$SS_PROBE" || fail "SS 探针编译失败"
 note "SS 探针：$SS_PROBE"
 
 VLESS_ARGS=(--label vless --port "$VLESS_PORT" --uuid "$UUID")
