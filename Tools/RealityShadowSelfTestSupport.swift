@@ -42,6 +42,13 @@ final class RealityTLSStream: @unchecked Sendable {
          jlsClientHelloRandom: @escaping (Data) -> Data?,
          jlsServerHelloAuthenticator: @escaping (Data) -> Bool) {}
 
+    /// 通用 TLS 1.3 客户端（`client-fingerprint: chrome`），对应
+    /// `RealityTLS.h` 的 `init(host:port:sni:alpn:skipVerify:)`。
+    /// 只编译 VLESS/Trojan 拨号器的探针需要这个签名；运行时若真走 chrome
+    /// 握手会明确报错（探针不链接 RealityTLS.mm）。
+    init(host: String, port: UInt16, sni: String?, alpn: [String]?,
+         skipVerify: Bool) {}
+
     func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
         handler(DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
     }

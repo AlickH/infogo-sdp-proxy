@@ -1411,7 +1411,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                                       publicKey: Data(reality.publicKey),
                                       shortId: Data(reality.shortId),
                                       alpn: alpnResolution.alpn)
-        let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
+        let adapter = VLESSChromeTLSStream(stream: stream, queue: queue)
         // 握手失败与握手完成都会回调，completion 只能给一次
         let finish = ConnectCompletion(queue: queue, completion: completion)
         stream.whenReady { [weak self] error in
@@ -4052,4 +4052,46 @@ final class VLESSXHTTPPool: @unchecked Sendable {
     private func cancelOutside(_ entries: [Entry]) {
         for entry in entries { entry.connection.cancel() }
     }
+}
+
+/// `client-fingerprint: chrome` 用：把自建引擎的 `RealityTLSStream` 适配成
+/// `ProxyStream`。
+///
+/// 与 `RealityVision.swift` 里的 `RealityTLSProxyStream` 语义一致，这里内联是
+/// 为了让只编译 VLESSDialer.swift 的自检探针（mkcp/mekya/grpc/ws-headers…）
+/// 不必额外拉 `RealityVision.swift`；生产 target 里两者并存没有行为差异。
+final class VLESSChromeTLSStream: ProxyStream, @unchecked Sendable {
+    private let stream: RealityTLSStream
+    private let queue: DispatchQueue
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            guard onFailure != nil else { return }
+            stream.failureHandler = { [weak self] error in
+                guard let self else { return }
+                self.queue.async { self.onFailure?(error) }
+            }
+        }
+    }
+
+    init(stream: RealityTLSStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.sendBytes(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receiveMaximumLength(UInt(maximumLength)) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
 }
