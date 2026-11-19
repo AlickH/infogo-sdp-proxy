@@ -402,6 +402,27 @@ TUN 的条件下单独验证分流结果。
 `listen` / `http_listen` 字段当前不被消费——改它们不会生效。若要变成可配，
 必须同时改 NE 侧读取方式（从共享配置取端口），否则只会误导。
 
+### proxyFirst + L3 目标的决定：明确 403，不做 PAC / 不做流式兜底
+
+`proxyFirst` 下系统代理只覆盖「显式走代理」的程序，而 L3 隧道（WireGuard /
+Tailscale / ZeroTier / EasyTier / OpenVPN / MASQUE-CONNECT-IP）没有流式拨号
+接口——一条 `connect(host, port)` 无法表达「把包塞进某条隧道」。规则命中这些
+引擎时，`LocalProxyServer` 抛 `needsTunnel`：
+
+- HTTP(S)：回 `403 Forbidden`；SOCKS5：`REP=0x02`（connection not allowed by
+  ruleset）。与规则 `REJECT` 同一个语义分支，**不伪装成 502**，避免客户端把
+  「不接管」当成上游抖动反复重试。
+- **不**生成 PAC 去把这批目标改成 DIRECT：PAC 只能表达「直连 / 走代理」，无法
+  表达「进某条 L3 隧道」，写 DIRECT 等于绕过用户规则把内网流量送出去。
+- **不**做流式兜底：L3 引擎没有 `ProxyStream`，强行直连是更危险的行为。
+
+这些目标继续由 TUN 路径处理（`NEProxySettings.exceptionList` 只排除
+`skipProxy` 域名，不排除引擎 CIDR，所以系统代理不会吞掉它们；它们本就不经过
+HTTP/SOCKS 入口时需要 TUN 负责）。映射逻辑集中在
+`LocalProxyServer.httpStatus(for:)` / `socks5Reply(for:)`，回归断言在
+`scripts/run-local-socks-udp-selftest.sh`（REJECT / needsTunnel / 拨号失败
+三条分支的 403/502 与 0x02/0x04）。
+
 ## macOS 系统代理的 per-service 残留
 
 当前版本不再把代理写进 `NETunnelProviderProtocol.proxySettings`，而是在 provider 运行时通过 `NEPacketTunnelNetworkSettings.proxySettings` 下发/撤销。

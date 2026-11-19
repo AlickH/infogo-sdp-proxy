@@ -237,10 +237,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
                 Diag.log("proxy", "[\(methodLabel)] \(rejected ? "被规则拒绝" : needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
-                // 403 让客户端知道是主动拒绝；502 会被当成上游故障反复重试。
-                // 命中 WG/TS 的目标无法从 HTTP/SOCKS 流式路径接管，也必须
-                // 明确告诉客户端，而不是伪装成上游 502。
-                let status = (rejected || needsTunnel) ? "403 Forbidden" : "502 Bad Gateway"
+                let status = Self.httpStatus(for: error)
                 try? await client.send(Data(("HTTP/1.1 " + status + "\r\n\r\n").utf8))
                 conn.cancel()
             }
@@ -359,7 +356,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
                 Diag.log("proxy", "[SOCKS5] \(rejected ? "拒绝" : needsTunnel ? "目标属于隧道引擎" : "失败")：\(error)")
-                try? await client.send(Data([5, (rejected || needsTunnel) ? 2 : 4, 0, 1, 0, 0, 0, 0, 0, 0]))
+                try? await client.send(Data([5, Self.socks5Reply(for: error), 0, 1, 0, 0, 0, 0, 0, 0]))
                 conn.cancel()
             }
         }
@@ -1122,6 +1119,33 @@ final class LocalProxyServer: @unchecked Sendable {
                     cont.resume(throwing: error)
                 }
             }
+        }
+    }
+}
+
+// MARK: - 失败到客户端状态码的映射（product decision，见 ARCHITECTURE「proxyFirst + L3」）
+
+extension LocalProxyServer {
+    /// HTTP(S) 本地代理的响应行。
+    ///
+    /// - `.rejected`（规则 REJECT）与 `.needsTunnel`（目标归属 wg/ts/zt/et/
+    ///   openvpn/masque-L3 等隧道引擎，流式路径无法接管）都回 **403**：
+    ///   这是「明确告诉客户端不接管」，不是上游故障；502 会让客户端当成
+    ///   瞬时错误反复重试，反而更糟。
+    /// - 其它失败（`badRequest` / `noDialer` / 拨号失败）回 **502**。
+    static func httpStatus(for error: Error) -> String {
+        switch error as? LocalProxyError {
+        case .rejected, .needsTunnel: return "403 Forbidden"
+        default: return "502 Bad Gateway"
+        }
+    }
+
+    /// SOCKS5 的 REP 字段：0x02 = connection not allowed by ruleset（同 403 语义），
+    /// 0x04 = host unreachable（其它失败）。
+    static func socks5Reply(for error: Error) -> UInt8 {
+        switch error as? LocalProxyError {
+        case .rejected, .needsTunnel: return 0x02
+        default: return 0x04
         }
     }
 }

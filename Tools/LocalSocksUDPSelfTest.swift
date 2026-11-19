@@ -606,6 +606,31 @@ struct LocalSocksUDPSelfTestMain {
             check("关联随控制连接结束", false, "5s 内 handleUDPAssociate 没有返回：\(error)")
         }
 
+        // ── 5. proxyFirst + L3 目标的失败语义（产品决定，见 ARCHITECTURE）──
+        //
+        // 命中 REJECT 或「目标归属隧道引擎（wg/ts/zt/et/openvpn/masque-L3）」
+        // 时，本地 HTTP/SOCKS 代理必须明确回 403/REP=0x02，不能伪装成 502
+        // 让客户端重试，也不能偷偷改走直连（那会绕过用户规则）。
+        // 其它失败（badRequest/noDialer/拨号失败）才是 502/0x04。
+        check("REJECT → HTTP 403",
+              LocalProxyServer.httpStatus(for: LocalProxyError.rejected) == "403 Forbidden",
+              LocalProxyServer.httpStatus(for: LocalProxyError.rejected))
+        check("L3 隧道目标 → HTTP 403",
+              LocalProxyServer.httpStatus(for: LocalProxyError.needsTunnel) == "403 Forbidden",
+              LocalProxyServer.httpStatus(for: LocalProxyError.needsTunnel))
+        check("REJECT → SOCKS5 REP=0x02",
+              LocalProxyServer.socks5Reply(for: LocalProxyError.rejected) == 0x02,
+              "\(LocalProxyServer.socks5Reply(for: LocalProxyError.rejected))")
+        check("L3 隧道目标 → SOCKS5 REP=0x02",
+              LocalProxyServer.socks5Reply(for: LocalProxyError.needsTunnel) == 0x02,
+              "\(LocalProxyServer.socks5Reply(for: LocalProxyError.needsTunnel))")
+        check("拨号失败 → HTTP 502",
+              LocalProxyServer.httpStatus(for: DialerError.transport("boom")) == "502 Bad Gateway",
+              LocalProxyServer.httpStatus(for: DialerError.transport("boom")))
+        check("拨号失败 → SOCKS5 REP=0x04",
+              LocalProxyServer.socks5Reply(for: DialerError.transport("boom")) == 0x04,
+              "\(LocalProxyServer.socks5Reply(for: DialerError.transport("boom")))")
+
         print("通过 \(passed) 项，失败 \(failed) 项")
         if failed == 0 {
             print("PASS 本地 SOCKS5 UDP ATYP/域名/IPv6 自检全部通过")
