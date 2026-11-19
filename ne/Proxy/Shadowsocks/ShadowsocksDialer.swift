@@ -15,8 +15,13 @@ import Network
 ///
 /// 只做 TCP。2022-* 需要 BLAKE3（CryptoKit 没有）；simple-obfs / v2ray-plugin
 /// 走本文件的原生包装层，其它未实现 plugin 由 `supports(config:)` 明确拒绝。
-/// 经典 AEAD 与 SS2022 都基于 ProxyStream：插件层（以及 kcptun / shadow-tls）
-/// 包在底层字节流外，SS 加密负责把地址与载荷写进这条流。
+/// 经典 AEAD 与 SS2022 都基于 ProxyStream：插件层（以及 kcptun / shadow-tls /
+/// restls / jls）包在底层字节流外，SS 加密负责把地址与载荷写进这条流。
+///
+/// mihomo 的 SS outbound 用 `plugin: restls` / `plugin: jls` 取代外层 TLS
+/// （`plugin-opts` 里是伪装站点 host / restls password 或 jls username+password），
+/// 这里直接复用 Core 的 `RestlsStream` / `JLSStream`：两者都自己开裸 socket 做
+/// TLS 1.3 握手，所以是插件级（与 shadow-tls 同层）而不是链式可叠加的字节流。
 ///
 /// `plugin: kcptun`（或显式的 `kcptun-server`）时，SS 的 TCP 字节流改走本机
 /// `KCPTunStream`：kcptun 客户端 → kcptun 服务端 → ss 服务端。此时
@@ -28,6 +33,12 @@ enum SSPluginPlan: Equatable {
     case simpleObfs(mode: String, host: String)
     case v2ray(host: String, path: String, tls: Bool, skipVerify: Bool, mux: Bool)
     case shadowTLS(host: String, password: String, version: Int, skipVerify: Bool)
+#if !RESTLS_JLS_DISABLED
+    /// `plugin: restls`（mihomo `adapter/outbound/shadowsocks.go` 的 restlsOption）。
+    case restls(host: String, options: RestlsClientOptions, skipVerify: Bool)
+    /// `plugin: jls`（mihomo 的 jlsOption）。
+    case jls(host: String, username: String, password: String, alpn: [String])
+#endif
     case kcptun
     case unsupported(String)
 }
@@ -137,8 +148,85 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             return .shadowTLS(host: host, password: password,
                               version: version, skipVerify: skip)
         }
+        if plugin == "restls" || plugin == "jls" {
+#if RESTLS_JLS_DISABLED
+            // 独立自检构建不链接 Restls/JLS（与 SHADOWTLS_DISABLED 同理）。
+            return .unsupported("\(plugin)：该自检构建未包含 Restls/JLS，请用完整 SDPNE target")
+#else
+            return obfsTLSPluginPlan(mode: plugin, opts: opts, config: config)
+#endif
+        }
         return .unsupported(plugin)
     }
+
+#if !RESTLS_JLS_DISABLED
+    /// `plugin: restls` / `plugin: jls` 的 `plugin-opts` 解析。
+    ///
+    /// 两者都是「取代外层 TLS」的插件：`host` 是伪装目标站点的 SNI（mihomo
+    /// restlsOption/jlsOption 的 Host）。校验全部复用 Core 的选项解析，
+    /// 只是把字段从 `plugin-opts` 搬进它们期望的 opts map。
+    private static func obfsTLSPluginPlan(mode: String, opts: [String: String],
+                                          config: [String: String]) -> SSPluginPlan {
+        // client-fingerprint 是 mihomo 给 utls 的指纹；本实现的 ClientHello
+        // 是固定的 Chrome 形态，配了指纹也产生不了对应流量，必须拒绝。
+        if !(config["client-fingerprint"] ?? "").isEmpty {
+            return .unsupported("\(mode) 的 client-fingerprint 尚未实现")
+        }
+        let allowed: Set<String>
+        switch mode {
+        case "restls":
+            // fingerprint / name-cert-verify / force-tls12 是 mihomo 的
+            // restlsOption 字段，本实现都没有；显式拒绝而不是静默忽略。
+            allowed = ["host", "password", "version-hint",
+                       "restls-script", "skip-cert-verify"]
+        default:
+            allowed = ["host", "username", "password", "alpn"]
+        }
+        if let unknown = opts.keys.first(where: { !allowed.contains($0) }) {
+            return .unsupported("\(mode) plugin-opts 不支持字段「\(unknown)」"
+                + "（支持 \(allowed.sorted().joined(separator: "/"))）")
+        }
+        let host = (opts["host"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else {
+            return .unsupported("\(mode) 需要 plugin-opts.host（伪装站点的 SNI）")
+        }
+        if mode == "restls" {
+            // 把 plugin-opts 当作 restls-opts 交给 Core：password /
+            // version-hint / restls-script 的校验与默认脚本都在那里。
+            let parsed = RestlsClientOptions.parse(
+                config: config, maps: ["restls-opts": opts])
+            if let error = parsed.error {
+                return .unsupported("restls：\(error)")
+            }
+            guard let options = parsed.options else {
+                return .unsupported("restls 需要 plugin-opts.password 与 version-hint=tls13")
+            }
+            return .restls(host: host, options: options,
+                           skipVerify: opts.bool("skip-cert-verify"))
+        }
+        let parsed = JLSClientOptions.parse(
+            config: config,
+            maps: ["jls-opts": ["username": opts["username"] ?? "",
+                                "password": opts["password"] ?? ""]])
+        if let error = parsed.error {
+            return .unsupported("jls：\(error)")
+        }
+        guard let credentials = parsed.options else {
+            return .unsupported("jls 需要 plugin-opts.username 与 password")
+        }
+        return .jls(host: host, username: credentials.username,
+                    password: credentials.password,
+                    alpn: splitList(opts["alpn"]))
+    }
+
+    /// mihomo 的 `alpn: [h2, http/1.1]` 被 ProfileYAML 压成逗号串。
+    private static func splitList(_ text: String?) -> [String] {
+        (text ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+#endif
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
@@ -228,11 +316,67 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
 #endif
 
+#if !RESTLS_JLS_DISABLED
+    /// `plugin: restls`：RestlsStream 自己开裸 socket 与伪装站点做 TLS 1.3
+    /// 握手（host = plugin-opts.host），握手后是 Restls 记录层，再在它上面做
+    /// SS 握手。与 shadow-tls 同层，不能叠在链式流上。
+    private func connectRestls(host: String, options: RestlsClientOptions,
+                               skipVerify: Bool,
+                               targetHost: String, targetPort: UInt16,
+                               queue: DispatchQueue,
+                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !server.isEmpty, port > 0 else {
+            completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
+            return
+        }
+        RestlsStream(host: server, port: port, sni: host, options: options,
+                     alpn: [], skipVerify: skipVerify, queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let stream):
+                self.startShadowsocks(over: stream, host: targetHost,
+                                      port: targetPort, queue: queue,
+                                      completion: completion)
+            }
+        }
+    }
+
+    /// `plugin: jls`：JLSStream 做 TLS 1.3 握手 + ClientHello/ServerHello.random
+    /// 认证（host = plugin-opts.host，必须与服务端 jls-config.sni 一致）。
+    /// mihomo 的 jls 客户端在未配置 alpn 时用 `DefaultALPN`。
+    private func connectJLS(host: String, username: String, password: String,
+                            alpn: [String],
+                            targetHost: String, targetPort: UInt16,
+                            queue: DispatchQueue,
+                            completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard !server.isEmpty, port > 0 else {
+            completion(.failure(DialerError.badConfig("ss 需要 server 与 port")))
+            return
+        }
+        JLSStream(host: server, port: port, sni: host,
+                  username: username, password: password,
+                  alpn: alpn.isEmpty ? ["h2", "http/1.1"] : alpn) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let stream):
+                self.startShadowsocks(over: stream, host: targetHost,
+                                      port: targetPort, queue: queue,
+                                      completion: completion)
+            }
+        }
+    }
+
+#endif
+
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
     /// 能在已有流上做 SS 握手（含 SS2022）。kcptun / simple-obfs /
-    /// v2ray-plugin / ShadowTLS 这些外层传输都自己开连接，无法叠在别的流上，
-    /// 因此这些变体明确不支持链式，注册阶段拒绝。
+    /// v2ray-plugin / ShadowTLS / Restls / JLS 这些外层传输都自己开连接，
+    /// 无法叠在别的流上，因此这些变体明确不支持链式，注册阶段拒绝。
     var supportsChaining: Bool {
         guard !kcptunEnabled else { return false }
         if case .none = pluginPlan { } else { return false }
@@ -286,8 +430,9 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             return ShadowsocksUOTTransport(stream: stream, version: uot.version,
                                            initialHost: host, initialPort: port)
         }
-        // kcptun / simple-obfs / v2ray-plugin 都只承载 TCP 流，经典 UDP 不能绕过
-        // 伪装层直连 ss 服务端。
+        // kcptun / simple-obfs / v2ray-plugin / shadow-tls / restls / jls 都只
+        // 承载 TCP 流，经典 UDP 不能绕过伪装层直连 ss 服务端（UDP 走上面的
+        // `udp-over-tcp`，数据报装在插件包装后的 SS TCP 流里）。
         guard !kcptunEnabled else { return nil }
         if case .none = pluginPlan {} else { return nil }
         if let modern {
@@ -356,6 +501,19 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                              version: version, skipVerify: skipVerify,
                              targetHost: host, targetPort: targetPort, queue: queue,
                              completion: completion)
+            return
+#endif
+#if !RESTLS_JLS_DISABLED
+        case .restls(let pluginHost, let options, let skipVerify):
+            connectRestls(host: pluginHost, options: options,
+                          skipVerify: skipVerify,
+                          targetHost: host, targetPort: targetPort,
+                          queue: queue, completion: completion)
+            return
+        case .jls(let pluginHost, let username, let password, let alpn):
+            connectJLS(host: pluginHost, username: username, password: password,
+                       alpn: alpn, targetHost: host, targetPort: targetPort,
+                       queue: queue, completion: completion)
             return
 #endif
         case .kcptun, .none:

@@ -29,7 +29,9 @@ private enum SnellLog {
 /// UDP（CommandUDP）走同一条 TCP 连接的 AEAD 记录：每个记录就是一个
 /// 数据报（见文件末尾的 SnellUDPTransport）。v1/v2 没有 UDP 命令，v3+ 才有。
 ///
-/// v1–v3 的 simple-obfs（http / tls）在 SnellObfs 里实现；v6 shaped 及其它
+/// v1–v3 的 simple-obfs（http / tls）在 SnellObfs 里实现；`obfs-opts.mode=restls`
+/// / `jls` 用 Core 的 RestlsStream / JLSStream 取代外层 TLS（与 shadow-tls 同层，
+/// 三者互斥；restls/jls 的 UDP 帧仍走同一条 TCP 连接）。v6 shaped 及其它
 /// 未实现的变体由 `SnellDialer.supports` 明确拒绝并记录错误，不静默降级。
 enum SnellError: LocalizedError {
     case config(String)
@@ -531,6 +533,58 @@ final class SnellConnection: @unchecked Sendable {
 
 #endif
 
+    /// 建立一条 restls / jls 外层流。
+    ///
+    /// 两个 Stream 都自己开裸 socket 做 TLS 1.3 握手并异步回调；SnellConnection
+    /// 的建链是同步的，所以这里用信号量转换（与 connectShadowTLS 同一形态）。
+#if RESTLS_JLS_DISABLED
+    fileprivate static func openObfsTLSStream(config: SnellConfig, obfsTLS: SnellObfsTLS,
+                                  timeout: TimeInterval) throws -> ProxyStream {
+        // 该自检构建没有链接 Restls/JLS（与 SHADOWTLS_DISABLED 同理）。
+        throw SnellError.config("该自检构建未包含 Restls/JLS")
+    }
+#else
+    fileprivate static func openObfsTLSStream(config: SnellConfig, obfsTLS: SnellObfsTLS,
+                                  timeout: TimeInterval) throws -> ProxyStream {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = SnellBox<(ProxyStream?, Error?)>((nil, nil))
+        let label: String
+        switch obfsTLS {
+        case .restls(let host, let options, let skipVerify):
+            label = "Restls"
+            RestlsStream(host: config.server, port: config.port, sni: host,
+                         options: options, alpn: [], skipVerify: skipVerify,
+                         queue: DispatchQueue(label: "com.alick.sdp.snell.restls"),
+                         completion: { result in
+                switch result {
+                case .success(let stream): box.value = (stream, nil)
+                case .failure(let error): box.value = (nil, error)
+                }
+                semaphore.signal()
+            })
+        case .jls(let host, let username, let password, let alpn):
+            label = "JLS"
+            JLSStream(host: config.server, port: config.port, sni: host,
+                      username: username, password: password,
+                      alpn: alpn.isEmpty ? ["h2", "http/1.1"] : alpn,
+                      completion: { result in
+                switch result {
+                case .success(let stream): box.value = (stream, nil)
+                case .failure(let error): box.value = (nil, error)
+                }
+                semaphore.signal()
+            })
+        }
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+            throw SnellError.transport("\(label) 连接超时")
+        }
+        let (stream, error) = box.value
+        if let error { throw SnellError.transport("\(label): \(error.localizedDescription)") }
+        guard let stream else { throw SnellError.transport("\(label) 连接失败") }
+        return stream
+    }
+#endif
+
     /// 在已有代理流上建 Snell 会话（dialer-proxy / underlying-proxy 链式拨号）。
     /// 与直连路径的区别只是底层字节流：AEAD/帧/obfs 逻辑完全复用。
     static func connectOver(stream: ProxyStream, config: SnellConfig,
@@ -545,11 +599,21 @@ final class SnellConnection: @unchecked Sendable {
     /// 建立一条 UDP-over-TCP（CommandUDP）会话。服务端先回 ResponseReady（1 字节 0）。
     static func connectUDP(config: SnellConfig, timeout: TimeInterval,
                            onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
+        try connectUDP(config: config,
+                       openTransport: { try openTCP(config: config, timeout: timeout) },
+                       onDatagram: onDatagram)
+    }
+
+    /// 在指定底层字节流上建 UDP-over-TCP 会话：Snell 的 UDP 帧就跑在同一条
+    /// TCP 连接里，所以 restls/jls/shadow-tls 这类外层包装对 UDP 同样适用。
+    static func connectUDP(config: SnellConfig,
+                           openTransport: () throws -> SnellTransport,
+                           onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
         guard config.version >= 3 else {
             throw SnellError.config("Snell UDP 需要 version >= 3")
         }
-        let conn = try openTCP(config: config, timeout: timeout)
-        let connection = SnellConnection(config: config, conn: conn, datagramMode: true,
+        let connection = SnellConnection(config: config, conn: try openTransport(),
+                                         datagramMode: true,
                                          datagramHandler: onDatagram)
         try connection.sendUDPRequest()
         connection.startReadLoop()
@@ -942,8 +1006,22 @@ final class SnellConnection: @unchecked Sendable {
         if firstResponse {
             firstResponse = false
             guard let command = body.first, command == 0 else {
-                let code = body.first ?? 0xff
-                throw SnellError.protocolError("服务端返回错误 (code=\(code))")
+                // 首帧非 0：服务端错误帧是 [CommandError=2][code][len][message]
+                // （transport/snell/snell.go 的 CommandError）。把 code 与原因
+                // 都带出来，否则只剩「服务端返回错误 (code=2)」没法排障。
+                let bytes = [UInt8](body)
+                if bytes.count >= 3, bytes[0] == 2 {
+                    let code = bytes[1]
+                    let length = Int(bytes[2])
+                    let message = bytes.count >= 3 + length
+                        ? String(decoding: bytes[3..<(3 + length)], as: UTF8.self)
+                        : ""
+                    throw SnellError.protocolError(
+                        "服务端返回错误 (code=\(code)"
+                        + "\(message.isEmpty ? "" : "，\(message)"))")
+                }
+                throw SnellError.protocolError(
+                    "服务端返回错误 (code=\(bytes.first ?? 0xff))")
             }
             body = Data(body.dropFirst())
         }
@@ -1154,11 +1232,28 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     static func make(config: SnellConfig, timeout: TimeInterval) -> SnellUDPTransport? {
+        install { handler in
+            try SnellConnection.connectUDP(config: config, timeout: timeout,
+                                           onDatagram: handler)
+        }
+    }
+
+    /// 外层包装（restls/jls）上的 UDP-over-TCP 会话。
+    static func make(config: SnellConfig, timeout: TimeInterval,
+                     openTransport: @escaping () throws -> SnellTransport) -> SnellUDPTransport? {
+        install { handler in
+            try SnellConnection.connectUDP(config: config,
+                                           openTransport: openTransport,
+                                           onDatagram: handler)
+        }
+    }
+
+    private static func install(
+        connect: (@escaping (Data) -> Void) throws -> SnellConnection
+    ) -> SnellUDPTransport? {
         let box = TransportBox()
         do {
-            let connection = try SnellConnection.connectUDP(
-                config: config, timeout: timeout
-            ) { frame in
+            let connection = try connect { frame in
                 box.transport?.handle(frame)
             }
             let transport = SnellUDPTransport(connection: connection)
@@ -1243,6 +1338,24 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
 // MARK: - Dialer / ProxyStream
 
+/// snell `obfs-opts.mode=restls/jls` 的外层 TLS 替代（mihomo snell outbound
+/// 与 ss outbound 用同一套 restlsOption/jlsOption，字段都写在 obfs-opts 里）。
+///
+/// 两者都自己开裸 socket 做 TLS 1.3 握手，所以和 shadow-tls 一样是「外层传输」：
+/// 与 simple-obfs（http/tls）、shadow-tls 互斥，且不能叠在链式流上。
+#if RESTLS_JLS_DISABLED
+/// 独立自检构建不链接 Restls/JLS（与 SHADOWTLS_DISABLED 同理）：占位类型，
+/// 解析阶段直接拒绝 restls/jls 配置，相关代码在编译期消失。
+enum SnellObfsTLS {
+    case disabled
+}
+#else
+enum SnellObfsTLS {
+    case restls(host: String, options: RestlsClientOptions, skipVerify: Bool)
+    case jls(host: String, username: String, password: String, alpn: [String])
+}
+#endif
+
 final class SnellDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["snell"] }
 
@@ -1255,16 +1368,124 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
 
     private let config: SnellConfig?
     private let shadowTLS: ShadowTLSConfig?
+    /// `obfs-opts.mode=restls/jls`（nil = 直连 / simple-obfs / shadow-tls）。
+    private let obfsTLS: SnellObfsTLS?
     private let configError: String?
 
+    /// `obfs-opts.mode` + 平铺 `obfs` 字段的解析。
+    ///
+    /// snell 的 simple-obfs 与 restls/jls 共用 `obfs-opts`：mihomo 的
+    /// `obfs-opts.mode` 取 http/tls/shadow-tls/restls/jls。本实现把
+    /// shadow-tls 放在 `shadow-tls-opts`（与其它协议的修饰器一致），
+    /// restls/jls 的参数就在 obfs-opts 里（host/password/version-hint 或
+    /// host/username/password/alpn），与 mihomo docs 的 snell-restls /
+    /// snell-jls 示例一致。
+    private static func parseObfs(
+        config: [String: String], maps: [String: [String: String]]
+    ) -> (obfs: String, tls: SnellObfsTLS?, error: String?) {
+        let opts = maps["obfs-opts"] ?? [:]
+        let mode = (opts["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        let flat = (config["obfs"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+
+        // 旧写法（`shadow-tls-opts` / `restls-opts` / `jls-opts`）里的 restls/jls
+        // 不是 mihomo snell 字段；明确拒绝而不是静默当普通 snell 连。
+        for key in ["restls-opts", "jls-opts"] where !(maps[key] ?? [:]).isEmpty {
+            return ("", nil, "snell 的 \(key) 不支持；Restls/JLS 请用 obfs-opts.mode="
+                + "\(key == "restls-opts" ? "restls" : "jls")（mihomo 语义）")
+        }
+
+        guard mode == "restls" || mode == "jls" else {
+            if flat == "restls" || flat == "jls" {
+                return ("", nil, "snell 的 \(flat) 只能写在 obfs-opts.mode"
+                    + "（平铺 obfs 字段没有 host/password 等参数）")
+            }
+            if mode == "shadow-tls" {
+                // mihomo 的 snell 用 obfs-opts.mode=shadow-tls，本实现把
+                // shadow-tls 归到统一的 shadow-tls-opts（见 ShadowTLS.swift）。
+                return ("", nil, "snell obfs-opts.mode=shadow-tls 请改用 shadow-tls-opts"
+                    + "（host/password/version 同字段）")
+            }
+            var obfs = flat.isEmpty ? mode : flat
+            if obfs == "none" || obfs == "off" { obfs = "" }
+            guard ["", "http", "tls"].contains(obfs) else {
+                return ("", nil, "snell 原生不支持 obfs=\(obfs)")
+            }
+            return (obfs, nil, nil)
+        }
+
+#if RESTLS_JLS_DISABLED
+        return ("", nil, "snell \(mode)：该自检构建未包含 Restls/JLS，请用完整 SDPNE target")
+#else
+        if !flat.isEmpty, flat != mode {
+            return ("", nil, "snell obfs=\(flat) 与 obfs-opts.mode=\(mode) 冲突")
+        }
+        if !(maps["shadow-tls-opts"] ?? [:]).isEmpty {
+            return ("", nil, "snell \(mode) 与 shadow-tls 互斥（都取代外层 TLS）")
+        }
+        // client-fingerprint 是 mihomo 给 utls 的指纹；本实现的 ClientHello 是
+        // 固定的 Chrome 形态，配了指纹也产生不了对应流量，必须拒绝。
+        if !(config["client-fingerprint"] ?? "").isEmpty {
+            return ("", nil, "snell \(mode) 的 client-fingerprint 尚未实现")
+        }
+        let host = (opts["host"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty else {
+            return ("", nil, "snell \(mode) 需要 obfs-opts.host（伪装站点的 SNI）")
+        }
+        if mode == "restls" {
+            let allowed: Set<String> = ["mode", "host", "password", "version-hint",
+                                        "restls-script", "skip-cert-verify"]
+            if let unknown = opts.keys.first(where: { !allowed.contains($0) }) {
+                return ("", nil, "snell restls obfs-opts 不支持字段「\(unknown)」"
+                    + "（支持 \(allowed.sorted().joined(separator: "/"))）")
+            }
+            // 把 obfs-opts 当作 restls-opts 交给 Core：version-hint / password /
+            // restls-script 的校验与默认脚本都在那里。
+            let parsed = RestlsClientOptions.parse(
+                config: config, maps: ["restls-opts": opts])
+            if let error = parsed.error {
+                return ("", nil, "snell restls：\(error)")
+            }
+            guard let options = parsed.options else {
+                return ("", nil, "snell restls 需要 obfs-opts.password 与 version-hint=tls13")
+            }
+            return ("", .restls(host: host, options: options,
+                                skipVerify: opts.bool("skip-cert-verify")), nil)
+        }
+        let allowed: Set<String> = ["mode", "host", "username", "password", "alpn"]
+        if let unknown = opts.keys.first(where: { !allowed.contains($0) }) {
+            return ("", nil, "snell jls obfs-opts 不支持字段「\(unknown)」"
+                + "（支持 \(allowed.sorted().joined(separator: "/"))）")
+        }
+        let parsed = JLSClientOptions.parse(
+            config: config,
+            maps: ["jls-opts": ["username": opts["username"] ?? "",
+                                "password": opts["password"] ?? ""]])
+        if let error = parsed.error {
+            return ("", nil, "snell jls：\(error)")
+        }
+        guard let credentials = parsed.options else {
+            return ("", nil, "snell jls 需要 obfs-opts.username 与 password")
+        }
+        let alpn = (opts["alpn"] ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return ("", .jls(host: host, username: credentials.username,
+                         password: credentials.password, alpn: alpn), nil)
+#endif
+    }
+
     /// shadow-tls-opts 校验；返回错误说明，nil 表示可用。
+    ///
+    /// `obfsTLS` 非 nil 表示配了 restls/jls（与 shadow-tls 互斥，parseObfs 已
+    /// 拒绝叠加）；`obfs` 是 simple-obfs（http/tls）。
     private static func shadowTLSError(config: [String: String],
                                        maps: [String: [String: String]],
-                                       obfs: String) -> String? {
-        if let restls = maps["restls-opts"], !restls.isEmpty {
-            return "snell restls-opts 尚未实现"
-        }
+                                       obfs: String,
+                                       obfsTLS: SnellObfsTLS?) -> String? {
         guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else { return nil }
+        if obfsTLS != nil {
+            return "snell restls/jls 与 shadow-tls 互斥（都取代外层 TLS）"
+        }
         if !obfs.isEmpty { return "snell shadow-tls 不能与 simple-obfs 叠加" }
         let versionText = (opts["version"] ?? "2").trimmingCharacters(in: .whitespaces)
         guard let version = Int(versionText), (1...3).contains(version) else {
@@ -1287,15 +1508,16 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         let version = Int(config["version"] ?? "") ?? 4
         let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         let obfsOptions = maps["obfs-opts"] ?? [:]
-        var obfs = (config["obfs"] ?? obfsOptions["mode"] ?? "")
-            .trimmingCharacters(in: .whitespaces).lowercased()
-        if obfs == "none" || obfs == "off" { obfs = "" }
+        let parsedObfs = Self.parseObfs(config: config, maps: maps)
+        let obfs = parsedObfs.obfs
+        let obfsTLS = parsedObfs.tls
         var obfsHost = (config["obfs-host"] ?? obfsOptions["host"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         if obfsHost.isEmpty { obfsHost = "bing.com" }
 
         let shadowOpts = maps["shadow-tls-opts"] ?? [:]
-        let shadowError = Self.shadowTLSError(config: config, maps: maps, obfs: obfs)
+        let shadowError = Self.shadowTLSError(config: config, maps: maps,
+                                              obfs: obfs, obfsTLS: obfsTLS)
         let shadow: ShadowTLSConfig? = {
             guard shadowError == nil, !shadowOpts.isEmpty else { return nil }
             let host = (shadowOpts["host"] ?? shadowOpts["sni"] ?? "")
@@ -1314,10 +1536,10 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             error = "snell 需要 psk"
         } else if !(1...6).contains(version) {
             error = "snell 只支持 version=1..6，收到 \(version)"
-        } else if !["", "http", "tls"].contains(obfs) {
-            error = "snell 原生不支持 obfs=\(obfs)"
+        } else if let obfsError = parsedObfs.error {
+            error = obfsError
         } else if version == 6 && !obfs.isEmpty {
-            error = "snell v6 不支持 simple-obfs"
+            error = "snell v6 不支持 simple-obfs（restls/jls 可以）"
         } else if version == 6 && mode != "unshaped" {
             error = "snell v6 原生只支持 mode=unshaped，收到 \(mode.isEmpty ? "default" : mode)"
         } else if version == 6 && !(12...255).contains(psk.utf8.count) {
@@ -1330,12 +1552,14 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             self.configError = error
             self.config = nil
             self.shadowTLS = nil
+            self.obfsTLS = nil
         } else {
             self.configError = nil
             self.config = SnellConfig(server: server, port: port,
                                       psk: Array(psk.utf8), version: version,
                                       obfs: obfs, obfsHost: obfsHost)
             self.shadowTLS = shadow
+            self.obfsTLS = obfsTLS
         }
     }
 
@@ -1348,24 +1572,31 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
               !(config["psk"] ?? config["password"] ?? "").isEmpty else { return false }
         let version = Int(config["version"] ?? "") ?? 4
         guard (1...6).contains(version) else { return false }
-        let obfsOptions = maps["obfs-opts"] ?? [:]
-        var obfs = (config["obfs"] ?? obfsOptions["mode"] ?? "")
-            .trimmingCharacters(in: .whitespaces).lowercased()
-        if obfs == "none" || obfs == "off" { obfs = "" }
-        guard ["", "http", "tls"].contains(obfs) else { return false }
-        if version == 6 && !obfs.isEmpty { return false }
+        let parsedObfs = Self.parseObfs(config: config, maps: maps)
+        if parsedObfs.error != nil { return false }
+        if version == 6 && !parsedObfs.obfs.isEmpty { return false }
         let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         if version == 6 && mode != "unshaped" { return false }
         if version == 6 && !(12...255).contains(
             (config["psk"] ?? config["password"] ?? "").utf8.count) { return false }
-        if Self.shadowTLSError(config: config, maps: maps, obfs: obfs) != nil { return false }
+        if Self.shadowTLSError(config: config, maps: maps,
+                               obfs: parsedObfs.obfs,
+                               obfsTLS: parsedObfs.tls) != nil { return false }
         return true
     }
 
-    /// UDP：v3+ 才支持 CommandUDP。每条 UDP 5-tuple 会话一条 TCP 连接。
+    /// UDP：v3+ 才支持 CommandUDP（UDP 帧跑在同一条 TCP 连接里，所以
+    /// restls/jls 这类外层包装对 UDP 同样有效）。每条 UDP 5-tuple 会话一条 TCP。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        guard let config, config.version >= 3, shadowTLS == nil else { return nil }
+        guard let config, config.version >= 3 else { return nil }
+        if let obfsTLS {
+            return SnellUDPTransport.make(config: config, timeout: 10) {
+                SnellProxyTransport(try SnellConnection.openObfsTLSStream(
+                    config: config, obfsTLS: obfsTLS, timeout: 10))
+            }
+        }
+        guard shadowTLS == nil else { return nil }
         return SnellUDPTransport.make(config: config, timeout: 10)
     }
 
@@ -1374,9 +1605,9 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         return (config.server, config.port)
     }
 
-    /// ShadowTLS 是自己开连接的外层传输，没法叠在已有流上；其余形态
-    /// （包括 simple-obfs，它就是字节流上的首包伪装）都可以链式。
-    var supportsChaining: Bool { config != nil && shadowTLS == nil }
+    /// ShadowTLS / Restls / JLS 都是自己开连接的外层传输，没法叠在已有流上；
+    /// 其余形态（包括 simple-obfs，它就是字节流上的首包伪装）都可以链式。
+    var supportsChaining: Bool { config != nil && shadowTLS == nil && obfsTLS == nil }
 
     func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
                      queue: DispatchQueue,
@@ -1386,10 +1617,10 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(SnellError.config(configError ?? "snell 配置无效")))
             return
         }
-        guard shadowTLS == nil else {
+        guard shadowTLS == nil, obfsTLS == nil else {
             base.cancel()
             completion(.failure(DialerError.badConfig(
-                "snell 的 ShadowTLS 传输不支持链式拨号")))
+                "snell 的 ShadowTLS / Restls / JLS 传输不支持链式拨号")))
             return
         }
         let targetHost = host
@@ -1422,22 +1653,32 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let connection: SnellConnection
-#if SHADOWTLS_DISABLED
-                connection = try SnellConnection.connect(
-                    config: config, host: targetHost, port: targetPort, timeout: 15)
-#else
-                if let shadowTLS = self.shadowTLS {
-                    connection = try SnellConnection.connectShadowTLS(
-                        config: config, pluginHost: shadowTLS.host,
-                        pluginPassword: shadowTLS.password,
-                        version: shadowTLS.version,
-                        skipVerify: shadowTLS.skipVerify,
-                        host: targetHost, port: targetPort, timeout: 15)
+                if let obfsTLS = self.obfsTLS {
+                    // restls/jls 与 shadow-tls 同层：TLS 1.3 握手在
+                    // SnellConnection 之外完成，Snell 的 AEAD/帧逻辑不变。
+                    let stream = try SnellConnection.openObfsTLSStream(
+                        config: config, obfsTLS: obfsTLS, timeout: 15)
+                    connection = try SnellConnection.connectOver(
+                        stream: stream, config: config,
+                        host: targetHost, port: targetPort)
                 } else {
+#if SHADOWTLS_DISABLED
                     connection = try SnellConnection.connect(
                         config: config, host: targetHost, port: targetPort, timeout: 15)
-                }
+#else
+                    if let shadowTLS = self.shadowTLS {
+                        connection = try SnellConnection.connectShadowTLS(
+                            config: config, pluginHost: shadowTLS.host,
+                            pluginPassword: shadowTLS.password,
+                            version: shadowTLS.version,
+                            skipVerify: shadowTLS.skipVerify,
+                            host: targetHost, port: targetPort, timeout: 15)
+                    } else {
+                        connection = try SnellConnection.connect(
+                            config: config, host: targetHost, port: targetPort, timeout: 15)
+                    }
 #endif
+                }
                 let stream = SnellProxyStream(connection: connection, queue: queue)
                 SnellLog.log("snell ok \(targetHost):\(targetPort) v\(config.version)")
                 queue.async { completion(.success(stream)) }
