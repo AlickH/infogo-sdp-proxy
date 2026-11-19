@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `6a7b276`（2026-11-19）。**除 MITM 系列（§4 与 §7 最后一条，按要求暂缓）外，全部完成。**
+> 最后更新：HEAD `e36cbfe`（2026-11-19）。**除 MITM 系列（§4 与 §7 最后一条，按要求暂缓）外，全部完成。**
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -262,6 +262,8 @@
 - [x] `proxyFirst + L3` 目标 403（产品决定：不做 PAC、不做流式兜底，命中 wg/ts/zt/et/openvpn/masque-L3 明确 403；SOCKS5 REP=0x02；映射集中到 `LocalProxyServer.httpStatus/socks5Reply` 并有 REJECT/needsTunnel/拨号失败三分支回归；见 ARCHITECTURE「proxyFirst + L3 目标的决定」与 `scripts/run-local-socks-udp-selftest.sh`）
 - [x] DoT 连接池（按上游复用 + 并发 pipelining + 16-bit ID 重映射 + question 校验 + 单飞/空闲关闭/失败重连；`scripts/run-dot-pool-selftest.sh` 34 PASS）
 - [x] 四个 Refresher 统一调度（`ne/Merged/Core/RefresherScheduler.swift` 统一 timer/首延迟/取消/防重复 start/错误记录；MergedProvider 单一启停入口；`scripts/run-refresher-scheduler-selftest.sh` 33 PASS）
+- [x] App/NE 启动恢复（快速 stop/start 或外部 `scutil --nc stop` + SIGKILL App/NE 后立即重启：6s 有界启动看门狗，≤2 次 stop→retry，`.disconnecting` 期间等会话拆完再启动；VM 实测 stop+SIGKILL→重启 10/10 恢复 5.35–5.54s（基线 10/10 失败）、restart 20/20、正常启动 20/20 仍 ~1.0s 且 0 次重试、外部 stop 不误拉起；`build/vpn-restart-race/`）
+- [x] REALITY 握手期 send completion 生命周期（握手完成前 sendBytes 排队在 pendingPayloads；握手失败/对端握手阶段断开/ready 前 cancel 时全部以对应错误回调、恰好一次、≤5s；握手完成中途 appendPayload 失败时剩余 queued 也结掉；顺带修「握手完成前对端 EOF 不失败、干等 15s 超时」→ 立即 RTLErrorConnectionClosed；正常路径零变化；`scripts/run-reality-pending-send-selftest.sh` 6 组断言，阴性对照对旧代码 0/3 漏回调）
 - [x] App/NE 端到端验收（Parallels macOS 27.2.1 arm64 VM 内：dev 签名 App+NE Release 构建 → 安装 → 启动 → 扩展加载 → 隧道 Connected（NEStatus=3/utun/路由/DNS）→ 真实流量经原生 SS dialer 到 mihomo SS inbound，canary 标记只在经 SS 时返回；停 VPN 对照同请求超时且服务端日志新增 0 行；重启复核成功；证据 `build/vm-e2e/REPORT.md` + `build/vm-e2e/evidence/`；宿主网络全程未动）
 - [x] 大并发 / 长连接 / 半关闭稳定性（VLESS/SS 各 200 并发 1KB 回显、健康探测 200×3 波、100 混合失败隔离、150/50 长连接、双向半关闭各 20 并发、50×64KB×2 轮 sha256；0 失败、fd 前后差 ≤1、无 crash；mihomo fd 15→15、echo 服务端 peak_active=156/active=0；`scripts/run-stability-selftest.sh`）
 - [x] 原生 pool/health 大并发压测（Dialer 健康探测 200×3 波 + 200 并发拨号 × VLESS/SS，0 失败、fd 差 ≤8、RSS 峰值 ≤512MB；本轮顺带修了 NWConnectionStream 半关闭误报 ENETDOWN 与 SS 流并发 receive/EOF 后禁写两个真实 bug）
@@ -277,8 +279,6 @@
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
 - [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
 - [!] **TrustTunnel H3 并发半关闭**：10 条并发 finishSend 后偶发 1~4 条收不到服务端 EOF（单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常）；已定位到客户端 stream FINQUEUED/FINSEND 但无 FINLOST/FINRESEND，初判 SwiftQUIC FIN 发送/重传路径，待单独修复。
-- [!] **RealityTLS 握手失败时 pendingPayloads 的 send completion**：`ne/Proxy/Reality/RealityTLS.mm` 的 fail()/cancel() 目前只对已入队 `sends` 调 completeSends，握手完成前排队在 `pendingPayloads` 里的 send completion 不会被回调（当前所有调用方都是 whenReady 成功后才发数据，未触发；若将来有协议在握手前 send 并依赖 completion 会挂到超时）。
-- [!] **App/NE 快速重启竞态**：VM 验收发现——快速 stop/start 或外部 `scutil --nc stop` 后立即重启 App，隧道可能长时间停在 Connecting（NEVPNStatus=2，无新 NE 会话），需彻底 kill App+NE 等 ~8s 再启动才恢复；根因未定位（会话拆除/重启竞态 + App 只调用一次 setWanted 无重试），已记待修。
 - [!] **VM 截图受 TCC 限制**：Parallels macOS VM 内 `screencapture` 被拒（could not create image from display），宿主机 `prlctl capture` 需 Parallels Pro；App/NE 验收证据用系统状态/日志/服务端记录替代。
 - [!] **部分服务端需要自建**：ShadowQUIC ECH、Hysteria/TUIC/TrustTunnel ECH 等需要对应服务端能力或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
@@ -305,6 +305,11 @@
 > gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
 > Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
 > （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
+>
+> 2026-11-19 第十三轮（已知问题修复）：App/NE 快速重启卡 Connecting（根因：NE 会话层
+> 启动请求会静默丢失 + App 无校验/重试；加 6s 有界看门狗 + .disconnecting 等待，VM 复验
+> stop+SIGKILL→重启 10/10 恢复）；RealityTLS pendingPayloads send completion 漏回调
+> （fail/cancel/握手完成中途失败三条路径 + 握手前 EOF 立即失败，6 组断言 + 阴性对照）。
 >
 > 2026-11-19 第十二轮收口：client-fingerprint: chrome 接线 VLESS（tcp/ws/grpc/h2/httpupgrade）
 > 与 AnyTLS（含 UOT），ClientHello 与 uTLS HelloChrome_120 逐字段/JA3/归一化逐字节一致，

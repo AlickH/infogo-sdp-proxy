@@ -1,6 +1,6 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `f61fa07`（2026-11-19）；
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `e36cbfe`（2026-11-19）；
 TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP 三模式、SS simple-obfs/v2ray-plugin/shadow-tls v3、Trojan REALITY、SSR auth_chain、AnyTLS UOT、TUIC UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
@@ -237,6 +237,8 @@ UDP：
 - `connectOver` 覆盖：**HTTP 明文、SOCKS5（非 TLS）、SS 经典 + SS2022（非 kcptun/插件）、Trojan 纯 tcp、AnyTLS、Snell、GostRelay、VLESS tcp/ws/grpc/h2**（REALITY/vision/mux/gun 池组合明确拒绝）。
 - 其他协议没有 `connectOver`，链式组合会明确失败；错误在
   [Dialer.swift](../ne/Proxy/Core/Dialer.swift#L63) 默认实现。
+- App 侧 NE 启动恢复：`startVPNTunnel()` 只是请求，系统在会话拆卸/provider 启动失败时会接受并停在 `.connecting`（且 `.disconnecting` 期间的 start 会被静默丢弃，不抛错）。App 现以 6s 看门狗判定卡死 → stopVPNTunnel 后重试（首次 + 最多 2 次），`.disconnecting` 先等拆除完成再启动；用户主动关闭不误拉起，正常启动路径无额外延迟/重试；耗尽后 UI 显示「连接失败，请手动重连」。
+- RealityTLS `sendBytes` 生命周期：握手完成前排队在 `pendingPayloads`；握手失败/对端在握手阶段断开/ready 前 cancel 时全部以对应错误回调且恰好一次（≤5s），握手完成前 EOF 立即以 `RTLErrorConnectionClosed` 失败（不再干等 15s 握手超时）；正常路径发送字节/时序不变。
 - 代理拨号对 `ECONNREFUSED` 现在快速明确失败（Network.framework 之前报成 .waiting 永不失败，导致挂死），错误文案「连接被拒绝（对端端口没有监听）」。
 - 典型失败：`VMess/SSR/SSH/Sudoku/Mieru/ShadowQUIC/Hysteria/TUIC/TrustTunnel/MASQUE/SDP` 作为内层；`SS+kcptun/插件/ShadowTLS`；`Trojan ws/grpc/h2/quic/REALITY/mTLS-ECH`；`VLESS REALITY/vision/mux/gun 池`；L3 隧道节点（wg/ts/zt/et/openvpn/masque-CONNECT-IP）配前置会启动期 fail-fast。链式 UDP 未实现（明确丢弃不直连）。
 
