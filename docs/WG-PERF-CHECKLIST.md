@@ -1,0 +1,124 @@
+# WireGuard 数据面性能优化 Checklist
+
+本文件是「单 packetFlow + Swift 分流 + Go 内存 TUN」这条 WG 路径的性能优化
+执行清单。**做完一项勾掉一项**；受环境/架构限制做不了的，勾成 `[~]` 并在
+「未完成原因」里写清具体原因，不允许假装完成。
+
+目标不是「换成 WireGuardKit」，而是在现有架构下把可确定的成本按收益排序消掉。
+
+## 现状基线（改动前的代码事实）
+
+| 成本 | 位置 |
+|---|---|
+| 每包一次 Go 全局锁（`wgDeviceMu`） | `tsbridge/wgdevice.go` `wgDeviceFor` / `wgGetDevice` |
+| 每包 2 次用户态整包复制（入方向）/ 2–3 次（出方向） | `wgdevice.go` `append` + `Read` 的 `copy`；`Write` 的 `append` + NSData 返回 |
+| 每包一次 `flow.writePackets([单元素])` | `ne/Merged/Core/PacketDispatcher.swift:681` |
+| 每包一把 Swift 主锁 + 一把 `flowSourceLock` + 一次 `.barrier` 入队 | `PacketDispatcher.swift:641/642/658/221` |
+| 每包 3 个字符串拼接 + 地址串解析 | `PacketDispatcher.swift:1533`、`SourceRewriter` |
+| `BatchSize()==1`，Go 核心与内存 TUN 逐包交接 | `wgdevice.go:212` |
+| 队列满时**静默丢包**（入方向 error 被忽略，出方向只计数） | `wgdevice.go:202/239` |
+
+## 测试环境
+
+- 本机 macOS（arm64），Xcode 命令行、Go 1.27、gomobile 已装。
+- 远端 Linux：`ssh -p 22384 root@10.0.0.2 -i ~/.ssh/id_rsa`（见 `docs/TEST-ENV.md`），
+  用于起 WG echo / iperf3 服务端。
+- 公网 VPS 备用：Ali `101.132.140.150`、AWS `54.172.152.193`。
+- 衡量口径固定：同一台机器、Release 构建、同一 peer/endpoint、同一 MTU、
+  同一线路，跑 3 次取中位数；P99 必须并列丢包率。
+
+## 指标（每轮都记录）
+
+大包 Mbps（1400B）、小包 PPS（64/120B）、进程 CPU%、线程数、
+`in` 队列丢包、`out` 队列丢包、`writePackets` false 次数、
+P50/P99 回显 RTT、TCP 重传数。
+
+---
+
+## 阶段 0 基线（只测不改）
+
+- [ ] 0.1 `./scripts/run-wireguard-options-selftest.sh` 全绿（功能基线）
+- [ ] 0.2 `WGWireguardSelfTest` 加 `bench` 模式，输出 `RESULT_JSON`（含 pps / decrypted / dropped /
+  in-out 双向丢包）
+- [ ] 0.3 真机/本机跑 `iperf3` 大包 1400B、小包 120B 各一组，记录基线数字
+- [ ] 0.4 记录 `WgDecryptedCount()` / `WgDroppedCount()` 基线（当前仅 out 方向且为全局）
+
+## 阶段 1 可观测性（P0，先于任何优化）
+
+- [ ] 1.1 Go：`wgPacketDevice` 增加 per-device 计数 `inDropped / inEnqueued / outEnqueued`
+- [ ] 1.2 Go：导出 `WgStatsOn(handle) string`（`key=value` 行，gobind 支持 string）
+- [ ] 1.3 Swift：`PacketDispatcher` 增加 per-engine `writePackets` 失败计数
+- [ ] 1.4 诊断输出：秒级一行，含双向丢包/成功/false/队列占用；计数用原子，不进热路径日志
+- 验收：压测时能看到 in/out 丢包与 false；空载全 0；日志不增加可测 CPU。
+
+## 阶段 2 设备生命周期（P0，必须先于批量和锁）
+
+- [ ] 2.1 修 handle 0 不关设备：`wgReleaseDevice(0)` 与 `WgStartOn` 重启分支都只
+  `wgResetDevice()` 丢指针不 `Close()`（`wgdevice.go:90`、`wgbridge.go:47`）
+- [ ] 2.2 关闭顺序：先让阻塞 `Read` 返回 EOF，再关 wireguard-go device
+- [ ] 2.3 回归：连续 `stop → start` 20 次，线程数/内存不增长
+- 验收：重启后阻塞读线程退出，线程数回基线；日志无 `device closed` 风暴。
+- 原因：不做这步，阶段 5 的原子快照会让「卡死线程」稳定复现。
+
+## 阶段 3 写回合并（P1）
+
+- [ ] 3.1 拆 `installOutboundHandler`：轻量入 staging + 写线程批量处理
+- [ ] 3.2 计数改原子（去掉每包 `.barrier` 入队）
+- [ ] 3.3 一次 `writePackets(N)`，N≤64，无定时器，staging 空即退，`isDraining` 单写者
+- [ ] 3.4 NAT 还原的 key 查找移进批量入口，只取一次锁
+- 验收：`writePackets` 调用数 ≈ 包数/N；P99 ≤ 基线 +5%；丢包 0；CPU 下降或持平。
+- 回退条件：多一次线程交接导致 P99 变差，则改走「读线程内 drain」（需阶段 6 非阻塞读）。
+
+## 阶段 4 Swift 热路径去锁/去分配（P1，可与 3 合并测）
+
+- [ ] 4.1 `bumpOutbound()` 主锁 → 读线程本地计数 + 原子发布
+- [ ] 4.2 `kernelSource(for:)` 每包主锁 → 启动时不可变快照
+- [ ] 4.3 `flowKey()` 每包 3 个字符串 → 结构化 key 或 `UInt64` 组合
+- [ ] 4.4 `SourceRewriter` 接受预解析地址，避免每包字符串解析
+- 验收：每包 Swift 侧锁次数 0；小包 PPS 可测提升。
+
+## 阶段 5 Go 侧去锁（P2）
+
+- [ ] 5.1 `wgDeviceFor` 每包 `wgDeviceMu` → 原子发布只读快照
+- [ ] 5.2 保留 `closed` 语义：拿到已关闭设备返回明确错误
+- [ ] 5.3 三组测：单 handle 单向 / 单 handle 双向 / 多 handle 并发
+- 验收：多 handle 并发下改善；单 handle 无差异则如实记录「不是瓶颈」。
+- 预期：按 3/4 的分布，这步大概率不是收益最大的一步。
+
+## 阶段 6 跨界与内存 TUN 批化（P3，只有前面不够才做）
+
+- [ ] 6.1 入方向 `WgDeliverInboundPacketsOn(handle, framedBlob)`，长度前缀打包
+  （gobind 不支持 `[][]byte`）
+- [ ] 6.2 出方向 `WgReadOutboundPacketsOn(handle, max) → framedBlob`；
+  `Data(bytesNoCopy:)` 需保证 buffer 生命周期，否则老实复制
+- [ ] 6.3 内存 TUN 批化：`BatchSize()>1`、`Read` 填多 buf、`Write` 批量
+- 验收：cgo 调用数/包数 < 1/8；小包 PPS 明显提升；零丢包。
+- 要求：6.1/6.2 与 6.3 分开测，否则分不清收益来源。
+
+---
+
+## 不要做
+
+- 定时器/固定间隔 flush 做批量（拿延迟换吞吐，与 P99 目标冲突）
+- 先加深队列解决丢包（先把消费端批量化）
+- 把官方 WireGuardKit 当替代或「性能上限」（少了分类和桥接，Go fork 也不同）
+- 用 Speedtest 差值归因给内存 TUN
+- 一轮改多个变量再对比
+
+## 回归门槛（每个阶段结束都跑）
+
+- [ ] `./scripts/run-wireguard-options-selftest.sh` 全绿
+- [ ] `WGWireguardSelfTest bench` 大包/小包各一组，结果存档
+- [ ] 单节点、多节点、双向满载、stop/start、断网重连
+- [ ] 连续 10 分钟压测，线程数与内存不漂移
+
+---
+
+## 执行记录
+
+> 每完成一项在这里追加一行：日期、项号、结果证据（命令 + 关键数字）、
+> 未完成项写清具体限制。
+
+| 日期 | 项 | 结果 | 证据 |
+|---|---|---|---|
+| 2026-11-20 | — | 清单建立 | 本文件 |
