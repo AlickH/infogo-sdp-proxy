@@ -115,6 +115,64 @@ struct ZeroTierSelfTest {
         check("配置 DNS 覆盖 status", engine4.dnsServers == ["10.9.9.9"])
         check("配置 DNS 域名", engine4.dnsMatchDomain == "example.test")
 
+        // 5) orbit 解析与透传（mihomo ZeroTierOrbitOption 语义）
+        print("[5] orbit")
+        let dictOrbit: [[String: String]] = [["world": "c00000000000abcd", "seed": "deadbeef01"]]
+        do {
+            let parsed = try ZeroTierEngine.parseOrbit(dictOrbit)
+            check("world/seed 数组解析", parsed == dictOrbit)
+        } catch {
+            check("world/seed 数组解析（\(error)）", false)
+        }
+        do {
+            let parsed = try ZeroTierEngine.parseOrbit(["c00000000000ABCD:DEADBEEF01"])
+            check("world:seed 紧凑写法（统一小写）",
+                  parsed == [["world": "c00000000000abcd", "seed": "deadbeef01"]])
+        } catch {
+            check("world:seed 紧凑写法（\(error)）", false)
+        }
+        do {
+            let parsed = try ZeroTierEngine.parseOrbit("c00000000000abcd:deadbeef01, d00000000000beef:deadbeef02")
+            check("逗号分隔字符串写法", parsed.count == 2 && parsed[1]["world"] == "d00000000000beef")
+        } catch {
+            check("逗号分隔字符串写法（\(error)）", false)
+        }
+        check("空 orbit 合法", (try? ZeroTierEngine.parseOrbit(nil))?.isEmpty == true)
+        func rejects(_ raw: Any?, _ name: String) {
+            var rejected = false
+            do { _ = try ZeroTierEngine.parseOrbit(raw) } catch { rejected = true }
+            check("非法 orbit 明确拒绝：\(name)", rejected)
+        }
+        rejects([["world": "short", "seed": "deadbeef01"]], "world 长度/非十六进制")
+        rejects([["world": "0000000000000000", "seed": "deadbeef01"]], "world 全零")
+        rejects([["world": "c00000000000abcd", "seed": "xyz"]], "seed 非十六进制")
+        rejects([["world": "c00000000000abcd"]], "缺 seed")
+        rejects([["world": "c00000000000abcd", "seed": "deadbeef01"],
+                 ["world": "c00000000000abcd", "seed": "deadbeef02"]], "world 重复")
+        rejects(["world-seed-no-colon"], "紧凑写法缺冒号")
+
+        let orbitMock = Mock()
+        orbitMock.newStatusOnStart = #"{"running":true,"online":true,"assigned":["10.9.0.2/24"],"routes":[]}"#
+        let orbitEngine = ZeroTierEngine(name: "zt-orbit", transport: orbitMock)
+        var orbitError: Error?
+        orbitEngine.start(config: [
+            "network": "2ae5666725a1b2c3",
+            "stateDir": "/tmp/zt-orbit-selftest",
+            "orbit": dictOrbit,
+        ]) { orbitError = $0 }
+        check("orbit 透传给 Go 桥", orbitError == nil
+            && (orbitMock.configuration?["orbit"] as? [[String: String]]) == dictOrbit)
+        check("引擎记录 orbit", orbitEngine.orbits == dictOrbit)
+
+        let badMock = Mock()
+        let badEngine = ZeroTierEngine(name: "zt-bad-orbit", transport: badMock)
+        var badError: Error?
+        badEngine.start(config: [
+            "network": "2ae5666725a1b2c3",
+            "orbit": [["world": "nope", "seed": "deadbeef01"]],
+        ]) { badError = $0 }
+        check("非法 orbit 让 start 明确失败", badError != nil && badMock.configuration == nil)
+
         print("通过 \(passed) 项，失败 \(failed) 项")
         exit(failed == 0 ? 0 : 1)
     }

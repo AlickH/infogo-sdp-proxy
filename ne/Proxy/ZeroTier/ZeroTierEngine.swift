@@ -25,6 +25,10 @@ final class ZeroTierEngine: TunnelEngine {
     private(set) var mtu = 1280
     private(set) var outboundTargets: [String] = []
 
+    /// 已配置的 orbit（mihomo 语义：world 是 16 位十六进制 moon ID，
+    /// seed 是 10 位十六进制 node ID），交给 Go 桥在 Join 网络前登记。
+    private(set) var orbits: [[String: String]] = []
+
     /// 本节点 managed IPv4（点分十进制）；分类器用它改写源地址。
     private(set) var managedIPv4: String?
     var tunnelSourceAddress: String? { managedIPv4 }
@@ -88,6 +92,16 @@ final class ZeroTierEngine: TunnelEngine {
             completion(ZeroTierEngineError.missingNetwork)
             return
         }
+        // orbit 非法必须明确拒绝：静默丢掉会让节点加入错误的 moon/控制器，
+        // 表现为「网络能加入但看不到对端」，极难排查。
+        let parsedOrbits: [[String: String]]
+        do {
+            parsedOrbits = try Self.parseOrbit(config["orbit"] ?? config["orbits"])
+        } catch {
+            completion(error)
+            return
+        }
+        orbits = parsedOrbits
         var bridge: [String: Any] = [
             "network": network,
             "stateDir": (config["stateDir"] as? String) ?? Self.stateDirectory(network: network),
@@ -103,6 +117,9 @@ final class ZeroTierEngine: TunnelEngine {
         }
         if let value = config["tcpFallback"] as? Bool {
             bridge["tcpFallback"] = value
+        }
+        if !parsedOrbits.isEmpty {
+            bridge["orbit"] = parsedOrbits
         }
         try? FileManager.default.createDirectory(
             atPath: bridge["stateDir"] as! String,
@@ -198,8 +215,80 @@ final class ZeroTierEngine: TunnelEngine {
         return dir.path
     }
 
+    /// 解析 `orbit` 配置。两种写法：
+    ///
+    /// ```yaml
+    /// orbit:
+    ///   - world: c00000000000abcd
+    ///     seed: deadbeef01
+    /// ```
+    ///
+    /// 或紧凑写法 `orbit: ["c00000000000abcd:deadbeef01"]`。
+    /// world/seed 的合法性在这里就校验（Go 桥 zerotier.ParseOrbit 还会再校验
+    /// 一次作为最后一道防线）。
+    static func parseOrbit(_ raw: Any?) throws -> [[String: String]] {
+        guard let raw else { return [] }
+        var result: [[String: String]] = []
+        var seenWorlds = Set<String>()
+        func append(world rawWorld: String?, seed rawSeed: String?) throws {
+            let world = (rawWorld ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            let seed = (rawSeed ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            guard Self.isHex(world, count: 16), world != String(repeating: "0", count: 16) else {
+                throw ZeroTierEngineError.invalidOrbit("world 必须是 16 位十六进制 moon ID（实际 \(rawWorld ?? "")）")
+            }
+            guard Self.isHex(seed, count: 10) else {
+                throw ZeroTierEngineError.invalidOrbit("seed 必须是 10 位十六进制 node ID（实际 \(rawSeed ?? "")）")
+            }
+            guard seenWorlds.insert(world).inserted else {
+                throw ZeroTierEngineError.invalidOrbit("orbit world 重复：\(world)")
+            }
+            result.append(["world": world, "seed": seed])
+        }
+        func appendCompact(_ item: String) throws {
+            let parts = item.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2 else {
+                throw ZeroTierEngineError.invalidOrbit("orbit 写法应为 world:seed（实际 \(item)）")
+            }
+            try append(world: parts[0], seed: parts[1])
+        }
+        if let list = raw as? [[String: Any]] {
+            for item in list {
+                try append(world: item["world"] as? String, seed: item["seed"] as? String)
+            }
+        } else if let list = raw as? [[String: String]] {
+            for item in list {
+                try append(world: item["world"], seed: item["seed"])
+            }
+        } else if let list = raw as? [String] {
+            for item in list {
+                try appendCompact(item)
+            }
+        } else if let text = raw as? String {
+            // profile 的标量字段是 String：`orbit: "world:seed,world:seed"`。
+            for item in text.split(separator: ",") {
+                try appendCompact(String(item))
+            }
+        } else {
+            throw ZeroTierEngineError.invalidOrbit("orbit 必须是 world/seed 数组")
+        }
+        return result
+    }
+
+    private static func isHex(_ value: String, count: Int) -> Bool {
+        value.count == count && value.allSatisfy { $0.isHexDigit }
+    }
+
     enum ZeroTierEngineError: LocalizedError {
         case missingNetwork
-        var errorDescription: String? { "ZeroTier 节点缺少 network（网络 ID）" }
+        case invalidOrbit(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingNetwork:
+                return "ZeroTier 节点缺少 network（网络 ID）"
+            case let .invalidOrbit(message):
+                return "ZeroTier orbit 配置非法：\(message)"
+            }
+        }
     }
 }

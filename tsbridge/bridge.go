@@ -35,6 +35,9 @@ type config struct {
 	ControlURL string `json:"controlURL"`
 	StateDir   string `json:"stateDir"`
 	Ephemeral  bool   `json:"ephemeral"`
+	// Prefs 是客户端选项（exit node / accept-routes / accept-dns）。
+	// DeviceStart 时给的是初始值；运行中修改走 DeviceConfigurePrefs。
+	Prefs prefsOptions `json:"prefs,omitempty"`
 }
 
 // runtimeStatus / peer 与 App 侧 TSRuntimeStatus / TSPeer 字段一一对应。
@@ -47,6 +50,11 @@ type runtimeStatus struct {
 	RxBytes      int64    `json:"rxBytes"`
 	TxBytes      int64    `json:"txBytes"`
 	Error        string   `json:"error,omitempty"`
+	// 客户端选项观测值：Swift 侧据此决定 NE 是否把对端网段/默认路由
+	// 装进 includedRoutes，并把 prefs 失败暴露到状态里。
+	Prefs      *prefsReport      `json:"prefs,omitempty"`
+	ExitNode   *exitNodeSnapshot `json:"exitNode,omitempty"`
+	PeerRoutes []string          `json:"peerRoutes,omitempty"`
 }
 
 type peer struct {
@@ -60,13 +68,25 @@ type peer struct {
 
 var (
 	mu sync.Mutex
-	// 按句柄索引的 tsnet 实例。句柄 0 = 默认实例（旧 API 仍操作它），
-	// 其它句柄对应独立节点，各自有自己的 stateDir 与设备。
-	servers = map[int32]*tsnet.Server{}
+	// 按句柄索引的 tsnet 节点（含客户端选项状态）。句柄 0 = 默认实例
+	// （旧 API 仍操作它），其它句柄对应独立节点，各自有自己的 stateDir 与设备。
+	nodes = map[int32]*tsNode{}
 )
 
-// serverFor 取指定句柄的实例（调用方需持有 mu）
-func serverFor(handle int32) *tsnet.Server { return servers[handle] }
+// serverFor 取指定句柄的 tsnet 实例（调用方需持有 mu）
+func serverFor(handle int32) *tsnet.Server {
+	if n := nodes[handle]; n != nil {
+		return n.srv
+	}
+	return nil
+}
+
+// nodeFor 取指定句柄的节点状态（自身加锁）。
+func nodeFor(handle int32) *tsNode {
+	mu.Lock()
+	defer mu.Unlock()
+	return nodes[handle]
+}
 
 func emptyStatus() runtimeStatus {
 	return runtimeStatus{
@@ -167,6 +187,9 @@ func DeviceStart(handle int32, configJSON string) error {
 			return fmt.Errorf("tsbridge: invalid config: %w", err)
 		}
 	}
+	if err := c.Prefs.validate(); err != nil {
+		return err
+	}
 	// Tun 必须在 Start 之前设置（tsnet.go:332-335）。设置后 tsnet 会改用
 	// 真实 packet tunnel 数据面，而不是纯 userspace netstack；同时
 	// CheckLocalTransportEndpoints=true（tsnet.go:930），路由/DNS 由 Swift
@@ -182,7 +205,18 @@ func DeviceStart(handle int32, configJSON string) error {
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("tsbridge: tsnet start: %w", err)
 	}
-	servers[handle] = s
+	n := newTSNode(s)
+	nodes[handle] = n
+	if !c.Prefs.empty() {
+		// 初始选项：只登记 + 起 watcher，不等它生效——真正需要「失败即
+		// 启动失败」的调用方会再调 DeviceConfigurePrefs 并等待。
+		if err := n.configure(c.Prefs); err != nil {
+			_ = s.Close()
+			delete(nodes, handle)
+			ReleaseDevice(handle)
+			return err
+		}
+	}
 	return nil
 }
 
@@ -190,15 +224,21 @@ func DeviceStart(handle int32, configJSON string) error {
 func Stop() error { return DeviceStop(0) }
 
 // DeviceStop 关闭指定句柄的节点。
+//
+// 不持全局锁做 Close：tsnet.Close 会等内部 goroutine 退出，而 watcher
+// 等路径可能正需要 nodeFor，持锁关闭会死锁。
 func DeviceStop(handle int32) error {
-	mu.Lock()
-	defer mu.Unlock()
-	s := serverFor(handle)
-	if s == nil {
+	n := nodeFor(handle)
+	if n == nil {
 		return nil
 	}
-	err := s.Close()
-	delete(servers, handle)
+	n.cancel()
+	err := n.srv.Close()
+	mu.Lock()
+	if nodes[handle] == n {
+		delete(nodes, handle)
+	}
+	mu.Unlock()
 	// 设备关闭后 channel 不可复用，下次 Start 需要一套新的
 	if handle == 0 {
 		resetDevice()
@@ -231,7 +271,16 @@ func DeviceStatus(handle int32) string {
 		st.Error = err.Error()
 		return encode(st)
 	}
-	return encode(convert(raw))
+	// 先更新观测值（peer 路由 / 当前 exit node），再拼状态。
+	n := nodeFor(handle)
+	if n != nil {
+		n.observe(raw)
+	}
+	st = convert(raw)
+	if n != nil {
+		st.Prefs = n.prefsReport()
+	}
+	return encode(st)
 }
 
 // Logout 清除登录态，对应 TSMessageRouter 的 "logout" 消息。
@@ -301,6 +350,8 @@ func convert(raw *ipnstate.Status) runtimeStatus {
 	for _, ip := range raw.TailscaleIPs {
 		st.SelfIPs = append(st.SelfIPs, ip.String())
 	}
+	st.ExitNode = exitSnapshotOf(raw.ExitNodeStatus)
+	st.PeerRoutes = peerPrimaryRoutes(raw)
 	for _, p := range raw.Peer {
 		if p == nil {
 			continue

@@ -50,10 +50,25 @@ final class TSEngine: TunnelEngine {
     /// 运行中新出现的 DERP 地址由 `TSBridgeRuntime` 走它自己的出口（不受本隧道影响）。
     private(set) var outboundTargets: [String] = []
 
+    /// 客户端选项（exit-node / accept-routes / accept-dns / allow-lan）。
+    private(set) var options = TSOptions.empty
+    /// 对端被批准/当前作为主路由的网段（来自 tsnet status 的 peerRoutes）。
+    private(set) var peerRoutes: [String] = []
+    /// 当前是否真的选中了 exit node（status.ExitNodeStatus 非空）。
+    /// NE 的默认路由只在它为 true 时装——没选中就装 /1 会把全量流量吸进
+    /// 隧道然后黑洞。
+    private(set) var exitNodeActive = false
+    /// 最近一次状态里的 prefs 应用错误（Go 桥 DeviceStatus 的 prefs.error）。
+    private(set) var prefsError: String?
+
     private let runtime: TSBridgeRuntime
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
     private var lastConfig: [String: Any] = [:]
+    /// 最近一次 prepare 的状态拓扑指纹，用于识别运行中的路由/exit node 变化。
+    private var lastTopology = ""
+    /// 启动时等待 prefs 生效的超时。
+    private static let prefsWaitTimeoutMS: Int32 = 20_000
 
     /// 合并后网络设置由 dispatcher 统一管，这里不自己下发；但 TSBridgeRuntime
     /// 内部会用这个回调判断「设置是否应用成功」，必须回 nil。
@@ -89,16 +104,34 @@ final class TSEngine: TunnelEngine {
     }
 
     /// 只算路由 / 地址 / DNS / MTU，供 dispatcher 在建设置前调用。
-    /// 地址来自 `TsbridgeStatus()` 的 selfIPs——那是上一次控制面留下的状态，
-    /// 所以在起数据面之前就能拿到，不需要等 start()。
+    /// 地址来自 `TsbridgeDeviceStatus(handle)` 的 selfIPs——那是上一次控制面
+    /// 留下的状态，所以起数据面之前就能拿到，不需要等 start()。
     func prepare(config: [String: Any]) {
-        let status = Self.statusDict()
+        let status = statusDict()
         let allIPs = (status["selfIPs"] as? [String]) ?? []
         let ips = allIPs.filter { !$0.contains(":") }
         let ips6 = allIPs.filter { $0.contains(":") }
-        let acceptDNS = config["acceptDNS"] as? Bool ?? true
 
-        routes = (config["routes"] as? [String])?.filter { !$0.isEmpty } ?? ["100.64.0.0/10"]
+        options = TSOptions.parse(config: config)
+        let acceptDNS = options.acceptDNS
+            ?? (config["acceptDNS"] as? Bool)
+            ?? true
+        let configuredRoutes = (config["routes"] as? [String])?
+            .filter { !$0.isEmpty } ?? ["100.64.0.0/10"]
+        peerRoutes = (status["peerRoutes"] as? [String]) ?? []
+        exitNodeActive = (status["exitNode"] as? [String: Any]) != nil
+        if let prefs = status["prefs"] as? [String: Any],
+           let error = prefs["error"] as? String, !error.isEmpty {
+            prefsError = error
+        } else {
+            prefsError = nil
+        }
+        routes = TSTunnelRoutePolicy.resolve(
+            configured: configuredRoutes,
+            acceptRoutes: options.acceptRoutes ?? false,
+            peerRoutes: peerRoutes,
+            exitNodeActive: exitNodeActive)
+
         localAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
         localAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
         dnsServers = acceptDNS ? ["100.100.100.100"] : []
@@ -110,14 +143,62 @@ final class TSEngine: TunnelEngine {
             outboundTargets = []
         }
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
+        lastTopology = Self.topology(of: status)
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
         lastConfig = config
         prepare(config: config)
 
+        // 先做不需要 netmap 的选项校验：非法 exit-node 直接让启动失败，
+        // 不能把明显配错的节点静默拉起来。
+        if let error = options.validate() {
+            completion(error)
+            return
+        }
+
         runtime.setOutboundHandler { [weak self] packet in self?.outbound?(packet) }
-        runtime.start(configuration: config, applySettings: refreshApply, completion: completion)
+        runtime.start(configuration: config, applySettings: refreshApply) { [weak self] error in
+            guard let self else { completion(error); return }
+            if let error {
+                completion(error)
+                return
+            }
+            self.applyClientOptions(config: config, completion: completion)
+        }
+    }
+
+    /// 把 exit-node / accept-routes / accept-dns 通过 Go 桥的
+    /// DeviceConfigurePrefs 落到 tsnet prefs。
+    ///
+    /// 预授权登录（authKey 非空）时阻塞等待生效：配置错误必须是**启动错误**，
+    /// 否则用户看到的只是「隧道起来了但流量不按预期走」这种静默失效。
+    /// 交互式登录时 backend 要等用户授权才会 Running，不能阻塞隧道建立，
+    /// 此时只登记选项，由 Go 桥的 IPN bus watcher 在登录完成后应用；
+    /// 失败会出现在 status 的 prefs.error 里（`prefsError`）。
+    private func applyClientOptions(config: [String: Any], completion: @escaping (Error?) -> Void) {
+        guard !options.isEmpty else {
+            completion(nil)
+            return
+        }
+        guard let json = options.bridgeJSON() else {
+            completion(TSOptionsError.invalidExitNode(options.exitNode ?? ""))
+            return
+        }
+        let authKey = (config["authKey"] as? String) ?? ""
+        let waitMS: Int32 = authKey.isEmpty ? 0 : Self.prefsWaitTimeoutMS
+        var error: NSError?
+        if !TsbridgeDeviceConfigurePrefs(handle, json, waitMS, &error) {
+            let message = error?.localizedDescription ?? "未知错误"
+            Diag.log("ts", "客户端选项应用失败: \(message)")
+            runtime.stop {}
+            completion(TailscaleEngineError.optionsFailed(message))
+            return
+        }
+        Diag.log("ts", "客户端选项已应用 exit=\(options.exitNode ?? "-") acceptRoutes=\(options.acceptRoutes.map(String.init) ?? "-") acceptDNS=\(options.acceptDNS.map(String.init) ?? "-") wait=\(waitMS)ms")
+        // 应用后 prefs 会改变对端路由/exit node 的可用性，重算一次并让上层重建设置。
+        prepare(config: config)
+        completion(nil)
     }
 
     func stop() { runtime.stop {} }
@@ -183,6 +264,41 @@ final class TSEngine: TunnelEngine {
         lastPeerIPs = peers.filter { ($0["online"] as? Bool) == true }
             .compactMap { $0["ip"] as? String }
         healthLock.unlock()
+
+        // 登录、peer 上线/开始广告 exit node、路由批准都会改变拓扑：
+        // 用状态轮询（App 每 2s 一次）复核一次，变了就重算路由并重建
+        // NE 设置。只在启动时读一次会让「后来才出现的 exit node / 路由」
+        // 永远不生效。
+        refreshTopologyIfNeeded()
+    }
+
+    /// 状态拓扑变化 → 重算 prepare + 通知 MergedProvider 重建设置。
+    private func refreshTopologyIfNeeded() {
+        let status = statusDict()
+        let fingerprint = Self.topology(of: status)
+        guard !fingerprint.isEmpty, fingerprint != lastTopology else { return }
+        let previousRoutes = routes
+        prepare(config: lastConfig)
+        Diag.log("ts", "拓扑变化 -> 路由 \(previousRoutes.joined(separator: ",")) => \(routes.joined(separator: ",")) exit=\(exitNodeActive) peerRoutes=\(peerRoutes.joined(separator: ",")) prefsError=\(prefsError ?? "-")")
+        networkChange?()
+    }
+
+    /// 与路由/选项相关的状态指纹：selfIPs、对端主路由、当前 exit node、
+    /// prefs 应用状态。地址变化也包含在内（登录后从占位地址变真实地址）。
+    static func topology(of status: [String: Any]) -> String {
+        let ips = (status["selfIPs"] as? [String])?.sorted() ?? []
+        let peers = (status["peerRoutes"] as? [String])?.sorted() ?? []
+        let exit = status["exitNode"] as? [String: Any]
+        let exitID = exit?["id"] as? String ?? ""
+        let exitOnline = (exit?["online"] as? Bool) == true ? "on" : "off"
+        let prefs = status["prefs"] as? [String: Any]
+        let applied = (prefs?["applied"] as? Bool) == true ? "applied" : "pending"
+        let error = prefs?["error"] as? String ?? ""
+        let routeAll = (prefs?["routeAll"] as? Bool) == true ? "1" : "0"
+        return ([ips.joined(separator: ","), "exit=\(exitID)/\(exitOnline)",
+                 "peer=\(peers.joined(separator: ","))",
+                 "prefs=\(applied)/\(routeAll)/\(error)"])
+            .joined(separator: "|")
     }
 
     /// 主动测延迟：通过 tsnet 拨号到目标地址，测建连耗时。
@@ -236,11 +352,23 @@ final class TSEngine: TunnelEngine {
         return s == "Running"
     }
 
-    private static func statusDict() -> [String: Any] {
-        guard let data = TsbridgeStatus().data(using: .utf8),
+    /// 本节点的状态（多节点时按句柄取，不能用全局 TsbridgeStatus()）。
+    private func statusDict() -> [String: Any] {
+        guard let data = TsbridgeDeviceStatus(handle).data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return [:]
         }
         return obj
+    }
+}
+
+enum TailscaleEngineError: LocalizedError {
+    case optionsFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .optionsFailed(message):
+            return "Tailscale 客户端选项（exit-node/accept-routes）未能生效：\(message)"
+        }
     }
 }

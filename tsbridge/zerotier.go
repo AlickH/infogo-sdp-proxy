@@ -31,13 +31,28 @@ const (
 )
 
 type ztConfig struct {
-	Network          string `json:"network"`
-	StateDir         string `json:"stateDir"`
-	IdentitySecret   string `json:"identitySecret,omitempty"`
-	PlanetPath       string `json:"planetPath,omitempty"`
-	PrimaryPort      int    `json:"primaryPort,omitempty"`
-	TCPFallback      bool   `json:"tcpFallback,omitempty"`
-	TCPFallbackRelay string `json:"tcpFallbackRelay,omitempty"`
+	Network          string          `json:"network"`
+	StateDir         string          `json:"stateDir"`
+	IdentitySecret   string          `json:"identitySecret,omitempty"`
+	PlanetPath       string          `json:"planetPath,omitempty"`
+	PrimaryPort      int             `json:"primaryPort,omitempty"`
+	TCPFallback      bool            `json:"tcpFallback,omitempty"`
+	TCPFallbackRelay string          `json:"tcpFallbackRelay,omitempty"`
+	Orbit            []ztOrbitOption `json:"orbit,omitempty"`
+}
+
+// ztOrbitOption 对齐 mihomo ZeroTierOrbitOption（proxy:"world"/proxy:"seed"）：
+// world 是 16 位十六进制 moon/自定义 controller ID，seed 是 10 位十进制
+// node ID，用来向该 world 请求根身份。
+type ztOrbitOption struct {
+	World string `json:"world"`
+	Seed  string `json:"seed"`
+}
+
+// ztOrbit 是校验后的 orbit 参数。
+type ztOrbit struct {
+	world uint64
+	seed  zerotier.Address
 }
 
 type ztRunner struct {
@@ -54,6 +69,8 @@ type ztRunner struct {
 	packets   chan []byte
 	closed    chan struct{}
 	closeOnce sync.Once
+
+	orbits []ztOrbit
 
 	linkMu     sync.RWMutex
 	stateMu    sync.RWMutex
@@ -158,6 +175,22 @@ func newZTRunner(cfg ztConfig) (*ztRunner, error) {
 		}
 		_ = os.Remove(filepath.Join(cfg.StateDir, "identity.public"))
 	}
+	// orbit：与 mihomo NewZeroTier 一样在建立任何网络连接之前完成解析和
+	// 去重校验，非法 world/seed 直接拒绝，绝不静默忽略配置。
+	orbits := make([]ztOrbit, 0, len(cfg.Orbit))
+	seenWorlds := make(map[uint64]struct{}, len(cfg.Orbit))
+	for _, option := range cfg.Orbit {
+		world, seed, err := zerotier.ParseOrbit(option.World, option.Seed)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ZeroTier orbit %q/%q: %w", option.World, option.Seed, err)
+		}
+		if _, exists := seenWorlds[world]; exists {
+			return nil, fmt.Errorf("duplicate ZeroTier orbit world %016x", world)
+		}
+		seenWorlds[world] = struct{}{}
+		orbits = append(orbits, ztOrbit{world: world, seed: seed})
+	}
+
 	store, err := zerotier.NewFileStore(ztDirectoryFS{directory: cfg.StateDir})
 	if err != nil {
 		return nil, err
@@ -198,6 +231,7 @@ func newZTRunner(cfg ztConfig) (*ztRunner, error) {
 	r := &ztRunner{
 		config:    cfg,
 		networkID: networkID,
+		orbits:    orbits,
 		store:     store,
 		wire:      wire,
 		ctx:       ctx,
@@ -237,6 +271,14 @@ func (r *ztRunner) start() error {
 	}
 	go r.node.RunBackgroundTasks(r.ctx)
 	go r.link.RunBackgroundTasks(r.ctx)
+	// 顺序对齐 mihomo ZeroTier.startLocked：transport.Start → 逐个
+	// node.Orbit → node.Join。orbit 先登记，网络配置请求才会带上
+	// moon 根身份。
+	for _, orbit := range r.orbits {
+		if err := r.node.Orbit(orbit.world, orbit.seed); err != nil {
+			return fmt.Errorf("orbit ZeroTier world %016x: %w", orbit.world, err)
+		}
+	}
 	if err := r.node.Join(r.networkID); err != nil {
 		return fmt.Errorf("join ZeroTier network: %w", err)
 	}
@@ -377,18 +419,26 @@ func (r *ztRunner) statusJSON() string {
 	online := r.node.Online()
 	peers := len(r.node.Peers())
 
+	orbits := make([]map[string]string, 0, len(r.orbits))
+	for _, orbit := range r.orbits {
+		orbits = append(orbits, map[string]string{
+			"world": fmt.Sprintf("%016x", orbit.world),
+			"seed":  orbit.seed.String(),
+		})
+	}
 	payload := map[string]interface{}{
-		"running":  true,
-		"network":  networkText,
-		"node":     nodeText,
-		"online":   online,
+		"running":   true,
+		"network":   networkText,
+		"orbits":    orbits,
+		"node":      nodeText,
+		"online":    online,
 		"assigned":  assigned,
 		"routes":    routes,
 		"mtu":       mtu,
 		"dns":       dns,
 		"dnsDomain": networkConfig.DNSDomain,
-		"peers":    peers,
-		"dropped":  dropped,
+		"peers":     peers,
+		"dropped":   dropped,
 		"lastEvent": lastEvent,
 		"lastError": lastError,
 	}
@@ -423,4 +473,3 @@ func (f ztDirectoryFS) Remove(name string) error {
 	}
 	return err
 }
-

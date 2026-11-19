@@ -68,6 +68,155 @@ extension TailscaleRuntime {
     func loginInteractive() {}
 }
 
+
+// MARK: - 客户端选项
+
+/// Tailscale 客户端选项（与 mihomo adapter/outbound/tailscale.go 的
+/// TailscaleOption 对齐）：
+///
+///   - `accept-routes`                → prefs RouteAll（只含对端子网路由，
+///     **不含** 0.0.0.0/0；默认路由由 exit node 控制）
+///   - `accept-dns`                   → prefs CorpDNS + 本机是否使用 MagicDNS
+///   - `exit-node`                    → prefs ExitNodeIP/ID（IP 或 MagicDNS 名）
+///     或 AutoExitNode（"auto:" 表达式）
+///   - `exit-node-allow-lan-access`   → prefs ExitNodeAllowLANAccess
+///
+/// 配置既接受 Clash 的连字符写法，也接受内部 camelCase；值可能是
+/// Bool / NSNumber / "true"/"false" 字符串（profile 解析后统一成 String）。
+struct TSOptions: Equatable {
+    var exitNode: String?
+    var exitNodeAllowLANAccess: Bool?
+    var acceptRoutes: Bool?
+    var acceptDNS: Bool?
+
+    static let empty = TSOptions()
+
+    var isEmpty: Bool {
+        exitNode == nil && exitNodeAllowLANAccess == nil
+            && acceptRoutes == nil && acceptDNS == nil
+    }
+
+    static func parse(config: [String: Any]) -> TSOptions {
+        var options = TSOptions()
+        if let raw = stringValue(config, "exit-node", "exitNode"), !raw.isEmpty {
+            options.exitNode = raw
+        }
+        options.exitNodeAllowLANAccess = boolValue(
+            config, "exit-node-allow-lan-access", "exitNodeAllowLANAccess")
+        options.acceptRoutes = boolValue(config, "accept-routes", "acceptRoutes")
+        options.acceptDNS = boolValue(config, "accept-dns", "acceptDNS")
+        return options
+    }
+
+    /// Go 桥 DeviceConfigurePrefs 的入参 JSON。
+    func bridgeJSON() -> String? {
+        var object: [String: Any] = [:]
+        if let exitNode, !exitNode.isEmpty { object["exitNode"] = exitNode }
+        if let exitNodeAllowLANAccess {
+            object["exitNodeAllowLANAccess"] = exitNodeAllowLANAccess
+        }
+        if let acceptRoutes { object["acceptRoutes"] = acceptRoutes }
+        if let acceptDNS { object["acceptDNS"] = acceptDNS }
+        guard !object.isEmpty,
+              JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    /// 无需 netmap 的合法性检查（exit node 是否存在要等上线后由 Go 桥判断）。
+    func validate() -> Error? {
+        guard let exitNode else { return nil }
+        if exitNode.hasPrefix("auto:") {
+            return exitNode.count > "auto:".count
+                ? nil : TSOptionsError.invalidExitNode(exitNode)
+        }
+        if exitNode.contains(" ") || exitNode.contains("/") || exitNode == "." {
+            return TSOptionsError.invalidExitNode(exitNode)
+        }
+        return nil
+    }
+
+    private static func stringValue(_ config: [String: Any], _ keys: String...) -> String? {
+        for key in keys {
+            if let value = config[key] as? String {
+                return value.trimmingCharacters(in: .whitespaces)
+            }
+            if let value = config[key] as? NSNumber {
+                return value.stringValue
+            }
+        }
+        return nil
+    }
+
+    private static func boolValue(_ config: [String: Any], _ keys: String...) -> Bool? {
+        for key in keys {
+            guard let raw = config[key] else { continue }
+            if let value = raw as? Bool { return value }
+            if let value = raw as? NSNumber { return value.boolValue }
+            if let value = raw as? String {
+                switch value.trimmingCharacters(in: .whitespaces).lowercased() {
+                case "true", "1", "yes", "on": return true
+                case "false", "0", "no", "off": return false
+                default: continue
+                }
+            }
+        }
+        return nil
+    }
+}
+
+enum TSOptionsError: LocalizedError, Equatable {
+    case invalidExitNode(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .invalidExitNode(value):
+            return "Tailscale exit-node 非法：\(value)（需要 IP、MagicDNS 名或 auto:<表达式>）"
+        }
+    }
+}
+
+// MARK: - NE 路由策略
+
+/// 决定哪些网段要挂进 NE includedRoutes。
+///
+/// 语义（tailscale.com/ipn/prefs.go 字段注释 + mihomo tailscale.go）：
+///
+///   - `routes` 是用户显式声明的捕获网段，永远生效；
+///   - `accept-routes` 只控制**对端广告的子网路由**，open 后把对端
+///     PrimaryRoutes 并进来；关闭时一条都不装。
+///   - exit node 是独立开关：0.0.0.0/0 只在 exit node 真正被选中
+///     （status.ExitNodeStatus 非空）时装；`accept-routes=false` 不影响它。
+///   - 默认路由用 0.0.0.0/1 + 128.0.0.0/1 两段表达而不是单条 0.0.0.0/0：
+///     macOS 允许物理网卡与 utun 同时持有 default，/0 最终走哪条没有实测
+///     结论；/1 是确定行为（见 PacketDispatcher.buildSettings 的说明）。
+enum TSTunnelRoutePolicy {
+    static let exitNodeDefaultRoutes = ["0.0.0.0/1", "128.0.0.0/1"]
+
+    static func resolve(configured: [String],
+                        acceptRoutes: Bool,
+                        peerRoutes: [String],
+                        exitNodeActive: Bool) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        func add(_ cidr: String) {
+            let value = cidr.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty, seen.insert(value).inserted else { return }
+            out.append(value)
+        }
+        configured.forEach(add)
+        if acceptRoutes {
+            peerRoutes.forEach(add)
+        }
+        if exitNodeActive {
+            exitNodeDefaultRoutes.forEach(add)
+        }
+        return out
+    }
+}
+
 // MARK: - 网络设置辅助
 
 /// 把控制面下发的地址/路由/DNS 转成 Packet Tunnel 网络设置，供引擎适配器复用。
