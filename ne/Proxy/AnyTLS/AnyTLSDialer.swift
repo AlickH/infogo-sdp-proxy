@@ -334,8 +334,25 @@ final class AnyTLSClient: @unchecked Sendable {
             return
         }
         guard let shadowTLS else {
-            ProxyTransport.connectStream(server: server, port: port, tls: tls,
-                                         queue: queue, completion: completion)
+            // ECH 证据：ECH 请求了但服务端没接受时 BoringTLS 直接让握手失败，
+            // 能走到这里说明 ECH 结果已确定；把 ECH_ACCEPTED 写进诊断日志供
+            // 自检断言（与 TUIC / Hysteria2 的 ECH 证据同语义）。只在配了
+            // ech-opts 时打，默认路径没有这一行。
+            let echRequested = tls.echConfigList != nil
+            let serverName = tls.serverName
+            let serverHost = server
+            let serverPort = port
+            ProxyTransport.connectStream(server: serverHost, port: serverPort,
+                                         tls: tls, queue: queue) { result in
+                #if BORING_TLS
+                if echRequested, case .success(let stream) = result,
+                   let boring = stream as? BoringTLSStream {
+                    Diag.log("anytls", "ECH_ACCEPTED=\(boring.echAccepted ? 1 : 0) "
+                             + "server=\(serverHost):\(serverPort) sni=\(serverName)")
+                }
+                #endif
+                completion(result)
+            }
             return
         }
         ShadowTLSStream.connect(host: server, port: port, sni: shadowTLS.host,
