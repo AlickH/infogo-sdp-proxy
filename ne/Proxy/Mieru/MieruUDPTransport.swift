@@ -7,12 +7,12 @@ import Foundation
 ///
 /// 服务端默认 `UDPAssociateModePacketOverStream`，所以 TCP 传输也能承载 UDP。
 final class MieruUDPTransport: UDPFlowTransport, @unchecked Sendable {
-    private let session: MieruSession
+    private let session: any MieruAppSession
     private let sendLock = NSLock()
     private let state = NSLock()
     private var closed = false
 
-    private init(session: MieruSession) {
+    private init(session: any MieruAppSession) {
         self.session = session
     }
 
@@ -137,7 +137,7 @@ final class MieruUDPTransport: UDPFlowTransport, @unchecked Sendable {
         }
         closed = true
         state.unlock()
-        session.tcp.cancel()
+        session.cancel()
     }
 
     private var isClosed: Bool {

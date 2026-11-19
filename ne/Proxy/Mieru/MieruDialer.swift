@@ -145,7 +145,7 @@ struct MieruCipher {
     }
 }
 
-private func mieruApplyUserHint(_ nonce: inout [UInt8], userName: Data) {
+func mieruApplyUserHint(_ nonce: inout [UInt8], userName: Data) {
     guard !userName.isEmpty else { return }
     var input = Data(userName)
     input.append(contentsOf: nonce.prefix(16))
@@ -235,6 +235,8 @@ struct MieruMetadata {
     var status: UInt8 { data[14] }
     var payloadLen: UInt16 { UInt16(data[15]) << 8 | UInt16(data[16]) }
     var sessionSuffixLen: UInt8 { data[17] }
+    var unAckSeq: UInt32 { beGet(m: data, 14) }
+    var windowSize: UInt16 { UInt16(data[18]) << 8 | UInt16(data[19]) }
     var prefixLen: UInt8 { data[21] }
     var suffixLen: UInt8 { data[24] }
     var dataPayloadLen: UInt16 { UInt16(data[22]) << 8 | UInt16(data[23]) }
@@ -261,12 +263,29 @@ private func beGet<T: FixedWidthInteger>(m: [UInt8], _ off: Int) -> T {
 
 // MARK: - 会话
 
+/// 承载 SOCKS5 命令的 mieru 会话：TCP 传输（`MieruSession`）与 UDP 传输
+/// （`MieruPacketSession`）对上层暴露同一组「按字节读写 + 半关闭」操作。
+protocol MieruAppSession: AnyObject, Sendable {
+    func writeApp(_ data: Data) throws
+    func readApp(max: Int) throws -> Data?
+    func finishSend() throws
+    func cancel()
+}
+
+enum MieruTransport: String {
+    case tcp = "TCP"
+    case udp = "UDP"
+}
+
 struct MieruClientConfig {
     var server: String
     var port: UInt16
     var username: String
     var password: String
     var trafficPattern: MieruTrafficPattern? = nil
+    var transport: MieruTransport = .tcp
+    /// UDP 传输下每个数据报的目标 MTU（默认 1400，与官方客户端一致）。
+    var mtu: Int = 1400
 }
 
 fileprivate struct MieruSegment {
@@ -277,7 +296,7 @@ fileprivate struct MieruSegment {
     var payload: Data
 }
 
-final class MieruSession: @unchecked Sendable {
+final class MieruSession: MieruAppSession, @unchecked Sendable {
     let tcp: ByteTCP
     private var sendCipher: MieruCipher
     private var recvCipher: MieruCipher
@@ -488,22 +507,48 @@ final class MieruSession: @unchecked Sendable {
         try tcp.send(out)
     }
 
+    func cancel() {
+        tcp.cancel()
+    }
+
     fileprivate func readHandshakeSegment() throws -> MieruSegment { try readSegment() }
 }
 
 enum MieruClient {
-    /// SOCKS5 CONNECT：一条 mieru 会话承载一条 TCP 流。
+    /// SOCKS5 CONNECT：一条 mieru 会话承载一条 TCP 流（TCP 传输）。
     static func connect(_ cfg: MieruClientConfig, targetHost: String,
                         targetPort: UInt16, timeout: TimeInterval = 15) throws -> MieruSession {
-        try open(cfg, command: 1, targetHost: targetHost, targetPort: targetPort,
-                 timeout: timeout)
+        guard cfg.transport == .tcp else {
+            throw MieruError.message("transport=\(cfg.transport.rawValue) 不支持 TCP 流接口")
+        }
+        return try open(cfg, command: 1, targetHost: targetHost, targetPort: targetPort,
+                        timeout: timeout)
+    }
+
+    /// Dialer 入口：按 `transport` 选择 TCP（StreamUnderlay）或 UDP（PacketUnderlay）。
+    static func connectApp(_ cfg: MieruClientConfig, targetHost: String,
+                           targetPort: UInt16, timeout: TimeInterval = 15) throws -> any MieruAppSession {
+        switch cfg.transport {
+        case .tcp:
+            return try connect(cfg, targetHost: targetHost, targetPort: targetPort,
+                               timeout: timeout)
+        case .udp:
+            return try MieruPacketClient.connect(cfg, command: 1, targetHost: targetHost,
+                                                 targetPort: targetPort, timeout: timeout)
+        }
     }
 
     /// SOCKS5 UDP ASSOCIATE：会话内用 packet-over-stream 帧承载 UDP 数据报。
     static func connectUDP(_ cfg: MieruClientConfig, targetHost: String,
-                           targetPort: UInt16, timeout: TimeInterval = 15) throws -> MieruSession {
-        try open(cfg, command: 3, targetHost: targetHost, targetPort: targetPort,
-                 timeout: timeout)
+                           targetPort: UInt16, timeout: TimeInterval = 15) throws -> any MieruAppSession {
+        switch cfg.transport {
+        case .tcp:
+            return try open(cfg, command: 3, targetHost: targetHost, targetPort: targetPort,
+                            timeout: timeout)
+        case .udp:
+            return try MieruPacketClient.connect(cfg, command: 3, targetHost: targetHost,
+                                                 targetPort: targetPort, timeout: timeout)
+        }
     }
 
     private static func open(_ cfg: MieruClientConfig, command: UInt8,
@@ -548,7 +593,7 @@ enum MieruClient {
                 continue
             }
             if response.count >= 4 {
-                if let len = mieruSocks5ResponseLength(response), response.count >= len {
+                if let len = socks5ResponseLength(response), response.count >= len {
                     guard response[1] == 0 else {
                         throw MieruError.message("server returned socks5 error code \(response[1])")
                     }
@@ -559,7 +604,7 @@ enum MieruClient {
         }
     }
 
-    private static func deriveKey(username: String, password: String) -> Data {
+    static func deriveKey(username: String, password: String) -> Data {
         var hashedInput = Data(password.utf8)
         hashedInput.append(0)
         hashedInput.append(Data(username.utf8))
@@ -587,7 +632,7 @@ enum MieruClient {
         return out
     }
 
-    private static func mieruSocks5ResponseLength(_ data: Data) -> Int? {
+    static func socks5ResponseLength(_ data: Data) -> Int? {
         guard data.count >= 4 else { return nil }
         switch data[3] {
         case 1: return 10
@@ -620,20 +665,24 @@ enum MieruClient {
 
 // MARK: - Mieru 原生拨号器
 
-/// Mieru（TCP 传输）。
+/// Mieru 原生拨号器，支持两种承载（`transport` 配置）：
 ///
-/// 线上格式（docs/protocol.md）：
+/// - `TCP`（默认）：StreamUnderlay，一条 TCP 连接上顺序读写 mieru segment。
 ///
-///     XChaCha20-Poly1305（24 字节 nonce，首次发送带在线上，之后大端 +1）
-///     segment = [nonce] | AEAD(32 字节 metadata) | [prefix padding] |
-///               [AEAD(payload)] | suffix padding
+///   线上格式（docs/protocol.md）：
+///
+///       XChaCha20-Poly1305（24 字节 nonce，首次发送带在线上，之后大端 +1）
+///       segment = [nonce] | AEAD(32 字节 metadata) | [prefix padding] |
+///                 [AEAD(payload)] | suffix padding
+///
+/// - `UDP`：PacketUnderlay，每个 UDP 数据报一个 segment（见
+///   `MieruPacketUnderlay.swift`），可靠传输在 mieru session 层用 seq/ACK/重传实现。
 ///
 /// 密钥 = PBKDF2-SHA256(SHA256(password||0||username), SHA256(BE64(rounded 2min)),
-/// 64 次, 32 字节)。TCP 流本身可靠，所以协议里的 ACK/重传只用于 UDP；
-/// 客户端只需处理 openSessionRequest/Response 与 data 段。
+/// 64 次, 32 字节)。
 ///
-/// 支持 TCP 与 UDP（UDP 走 SOCKS5 UDP ASSOCIATE + packet-over-stream）；
-/// `traffic-pattern` 显式启用 low-entropy 时上行/下行都走 8 字节 chunk 编码。
+/// `traffic-pattern` 在 TCP 传输下支持 padding 与 low-entropy；UDP 传输只支持
+/// padding（low-entropy 组合在配置阶段明确拒绝）。
 /// multiplexing 由每条目标连接一条 session 实现，行为等价。
 final class MieruDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["mieru"] }
@@ -647,32 +696,53 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         let username = (config["username"] ?? "").trimmingCharacters(in: .whitespaces)
         let password = config["password"] ?? ""
-        let transport = (config["transport"] ?? "TCP").trimmingCharacters(in: .whitespaces).lowercased()
+        let transportText = (config["transport"] ?? "TCP")
+            .trimmingCharacters(in: .whitespaces).lowercased()
         let trafficPattern = (config["traffic-pattern"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let mtuText = (config["mtu"] ?? "").trimmingCharacters(in: .whitespaces)
         let fixedPort = UInt16(config["port"] ?? "")
         let range = MieruDialer.parsePortRange(config["port-range"] ?? "")
 
-        var error: String?
+        var transport = MieruTransport.tcp
+        var parsedPattern: MieruTrafficPattern?
+        var mtu = 1400
         var chosenPort: UInt16 = 0
-        if server.isEmpty {
-            error = "mieru 需要 server"
-        } else if username.isEmpty || password.isEmpty {
-            error = "mieru 需要 username 与 password"
-        } else if !transport.isEmpty && transport != "tcp" {
-            error = "mieru 原生实现只支持 TCP 传输"
-        } else if !trafficPattern.isEmpty
-                    && !MieruTrafficPattern.isValid(trafficPattern) {
-            error = "mieru 的 traffic-pattern 不是合法的 base64 protobuf"
-        } else if let fixedPort, fixedPort > 0 {
+        var problems: [String] = []
+
+        if let parsed = MieruDialer.parseTransport(transportText) {
+            transport = parsed
+        } else {
+            problems.append("mieru 只支持 TCP / UDP 传输，收到 \"\(transportText)\"")
+        }
+        if server.isEmpty { problems.append("mieru 需要 server") }
+        if username.isEmpty || password.isEmpty { problems.append("mieru 需要 username 与 password") }
+        if !trafficPattern.isEmpty {
+            if let pattern = MieruTrafficPattern.parse(trafficPattern) {
+                parsedPattern = pattern
+            } else {
+                problems.append("mieru 的 traffic-pattern 不是合法的 base64 protobuf")
+            }
+        }
+        if let parsedPattern, transport == .udp, parsedPattern.lowEntropy != nil {
+            problems.append("mieru UDP 传输不支持 traffic-pattern 的 lowEntropy")
+        }
+        if !mtuText.isEmpty {
+            if let parsed = Int(mtuText), parsed >= 1280, parsed <= 1500 {
+                mtu = parsed
+            } else {
+                problems.append("mieru 的 mtu 必须是 1280...1500 的整数")
+            }
+        }
+        if let fixedPort, fixedPort > 0 {
             chosenPort = fixedPort
         } else if let range {
             chosenPort = UInt16.random(in: range)
         } else {
-            error = "mieru 需要 port 或 port-range"
+            problems.append("mieru 需要 port 或 port-range")
         }
 
-        if let error {
+        if let error = problems.first {
             configError = error
             clientConfig = nil
             portRange = nil
@@ -680,9 +750,16 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
             configError = nil
             clientConfig = MieruClientConfig(
                 server: server, port: chosenPort, username: username, password: password,
-                trafficPattern: trafficPattern.isEmpty
-                    ? nil : MieruTrafficPattern.parse(trafficPattern))
+                trafficPattern: parsedPattern, transport: transport, mtu: mtu)
             portRange = (fixedPort != nil && fixedPort! > 0) ? nil : range
+        }
+    }
+
+    private static func parseTransport(_ text: String) -> MieruTransport? {
+        switch text {
+        case "", "tcp": return .tcp
+        case "udp": return .udp
+        default: return nil
         }
     }
 
@@ -692,12 +769,18 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         guard !server.isEmpty,
               !(config["username"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty,
               !(config["password"] ?? "").isEmpty else { return false }
-        let transport = (config["transport"] ?? "TCP").trimmingCharacters(in: .whitespaces).lowercased()
-        guard transport.isEmpty || transport == "tcp" else { return false }
+        let transportText = (config["transport"] ?? "TCP")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        guard let transport = parseTransport(transportText) else { return false }
         let trafficPattern = (config["traffic-pattern"] ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trafficPattern.isEmpty
-                || MieruTrafficPattern.isValid(trafficPattern) else { return false }
+        guard let pattern = trafficPattern.isEmpty
+                ? MieruTrafficPattern() : MieruTrafficPattern.parse(trafficPattern) else { return false }
+        if transport == .udp && pattern.lowEntropy != nil { return false }
+        let mtuText = (config["mtu"] ?? "").trimmingCharacters(in: .whitespaces)
+        if !mtuText.isEmpty {
+            guard let mtu = Int(mtuText), mtu >= 1280, mtu <= 1500 else { return false }
+        }
         if let port = UInt16(config["port"] ?? ""), port > 0 { return true }
         return parsePortRange(config["port-range"] ?? "") != nil
     }
@@ -705,7 +788,7 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
     private static func parsePortRange(_ raw: String) -> ClosedRange<UInt16>? {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return nil }
-        let parts = text.split(separator: "-")
+        let parts = text.split(separator: "-", omittingEmptySubsequences: false)
         if parts.count == 1, let p = UInt16(parts[0]), p > 0 {
             return p...p
         }
@@ -738,7 +821,7 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
         }
         Task.detached(priority: .userInitiated) {
             do {
-                let session = try MieruClient.connect(cfg, targetHost: host, targetPort: port)
+                let session = try MieruClient.connectApp(cfg, targetHost: host, targetPort: port)
                 let stream = MieruProxyStream(session: session, queue: queue)
                 SDPDialerLog.log("mieru ok \(host):\(port) server=\(cfg.server):\(cfg.port)")
                 queue.async { completion(.success(stream)) }
@@ -753,13 +836,13 @@ final class MieruDialer: ProxyDialer, @unchecked Sendable {
 }
 
 final class MieruProxyStream: ProxyStream, @unchecked Sendable {
-    private let session: MieruSession
+    private let session: any MieruAppSession
     private let queue: DispatchQueue
     private let sendQueue = DispatchQueue(label: "mieru.send")
     private let recvQueue = DispatchQueue(label: "mieru.recv")
     var onFailure: ((Error) -> Void)?
 
-    init(session: MieruSession, queue: DispatchQueue) {
+    init(session: any MieruAppSession, queue: DispatchQueue) {
         self.session = session
         self.queue = queue
     }
@@ -800,6 +883,6 @@ final class MieruProxyStream: ProxyStream, @unchecked Sendable {
     }
 
     func cancel() {
-        session.tcp.cancel()
+        session.cancel()
     }
 }
