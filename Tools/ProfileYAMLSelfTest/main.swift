@@ -233,6 +233,81 @@ if let b = node(blockReality, "BR") {
     out("FAIL 解析不出块式节点 BR"); failures += 1
 }
 
+// MARK: - 块式 TLS 修饰器 / 传输 opts（shadow-tls / restls / jls / mekya）
+//
+// 这些是「取代节点 TLS」的嵌套选项，块式写法（不是行内 map）曾经被解析器
+// 平铺进节点 fields：restls-opts.password 会覆盖节点自己的 password，节点也
+// 拿不到 maps["restls-opts"]，结果静默用默认参数。nestedMapKeys 必须覆盖它们。
+let blockModifiers = """
+proxies:
+  - name: BM
+    type: anytls
+    server: 1.1.1.1
+    port: 443
+    password: node-pass
+    restls-opts:
+      password: restls-pass
+      version-hint: tls13
+  - name: BS
+    type: trojan
+    server: 1.1.1.1
+    port: 443
+    password: node-pass
+    shadow-tls-opts:
+      host: bing.com
+      password: shtls-pass
+      version: 3
+  - name: BJ
+    type: anytls
+    server: 1.1.1.1
+    port: 443
+    password: node-pass
+    jls-opts:
+      password: jls-pass
+  - name: BME
+    type: vmess
+    server: 1.1.1.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    network: mekya
+    mekya-opts:
+      url: https://1.1.1.1:443/mekya
+      max-write-delay: 80
+      kcp:
+        mtu: 1350
+"""
+let mods = ProfileYAML.parse(blockModifiers).proxies
+if let bm = mods.first(where: { $0.name == "BM" }) {
+    check("块式 restls-opts.password", bm.maps["restls-opts"]?["password"] == "restls-pass",
+          "\(bm.maps["restls-opts"] ?? [:])")
+    check("块式 restls-opts.version-hint", bm.maps["restls-opts"]?["version-hint"] == "tls13",
+          "\(bm.maps["restls-opts"] ?? [:])")
+    check("块式 restls-opts 不覆盖节点 password", bm.fields["password"] == "node-pass",
+          "实际=\(bm.fields["password"] ?? "")")
+    check("块式 restls-opts 不漏到顶层", bm.fields["version-hint"] == nil,
+          "实际=\(bm.fields["version-hint"] ?? "")")
+} else { out("FAIL 解析不出块式节点 BM"); failures += 1 }
+if let bs = mods.first(where: { $0.name == "BS" }) {
+    check("块式 shadow-tls-opts.host", bs.maps["shadow-tls-opts"]?["host"] == "bing.com",
+          "\(bs.maps["shadow-tls-opts"] ?? [:])")
+    check("块式 shadow-tls-opts 不覆盖节点 password", bs.fields["password"] == "node-pass",
+          "实际=\(bs.fields["password"] ?? "")")
+} else { out("FAIL 解析不出块式节点 BS"); failures += 1 }
+if let bj = mods.first(where: { $0.name == "BJ" }) {
+    check("块式 jls-opts.password", bj.maps["jls-opts"]?["password"] == "jls-pass",
+          "\(bj.maps["jls-opts"] ?? [:])")
+} else { out("FAIL 解析不出块式节点 BJ"); failures += 1 }
+if let bme = mods.first(where: { $0.name == "BME" }) {
+    check("块式 mekya-opts.url", bme.maps["mekya-opts"]?["url"] == "https://1.1.1.1:443/mekya",
+          "\(bme.maps["mekya-opts"] ?? [:])")
+    check("块式 mekya-opts.max-write-delay",
+          bme.maps["mekya-opts"]?["max-write-delay"] == "80",
+          "\(bme.maps["mekya-opts"] ?? [:])")
+    check("块式 mekya-opts 不漏 url 到顶层", bme.fields["url"] == nil,
+          "实际=\(bme.fields["url"] ?? "")")
+} else { out("FAIL 解析不出块式节点 BME"); failures += 1 }
+
 // MARK: - CRLF：订阅文本用 Windows 换行时不能把 \r 留在字段值里
 let crlf = reality.replacingOccurrences(of: "\n", with: "\r\n")
 let crlfProxies = ProfileYAML.parse(crlf).proxies
