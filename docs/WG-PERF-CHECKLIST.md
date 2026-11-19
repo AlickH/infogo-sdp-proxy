@@ -89,11 +89,20 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 3 写回合并（P1）
 
-- [ ] 3.1 拆 `installOutboundHandler`：轻量入 staging + 写线程批量处理
-- [ ] 3.2 计数改原子（去掉每包 `.barrier` 入队）
-- [ ] 3.3 一次 `writePackets(N)`，N≤64，无定时器，staging 空即退，`isDraining` 单写者
-- [ ] 3.4 NAT 还原的 key 查找移进批量入口，只取一次锁
+- [x] 3.1 拆 `installOutboundHandler`：逐包工作改为「入 staging」+ 写线程批量处理
+  —— 新增 `FlowWriteback`（`PacketDispatcher.swift` 末尾）
+- [x] 3.2 计数改非热路径（去掉出向每包 `.barrier` 入队）
+  —— 出向包数/调用数/失败数在 `FlowWriteback` 锁内累加，周期诊断只读快照；
+  入向计数本来就是每批一次。
+- [x] 3.3 一次 `writePackets(N)`，单次上限 64，无定时器，空队列即退，单写者
+  —— `FlowWriteback.drain()`：第一个包调度写线程，写线程把当前已攒的包
+  按 64 分块写；写期间新攒的下一轮继续带走。
+- [ ] 3.4 NAT 还原的 key 查找移进批量入口，只取一次锁 —— **未做**。
+  原因：key（`flowKey`）按包不同，且依赖 NAT 表；正确的做法是在阶段 4.3
+  把 key 结构化后，再决定是否在批量入口预取。当前仍是每包查一次。
 - 验收：`writePackets` 调用数 ≈ 包数/N；P99 ≤ 基线 +5%；丢包 0；CPU 下降或持平。
+  - 代码已实现并编译通过；**合并比与 P99 未实测**，原因同下：该路径只在 NE
+    内运行，本地探针无法构造 `NEPacketTunnelFlow`。
 - 回退条件：多一次线程交接导致 P99 变差，则改走「读线程内 drain」（需阶段 6 非阻塞读）。
 
 ## 阶段 4 Swift 热路径去锁/去分配（P1，可与 3 合并测）
@@ -106,20 +115,40 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 5 Go 侧去锁（P2）
 
-- [ ] 5.1 `wgDeviceFor` 每包 `wgDeviceMu` → 原子发布只读快照
-- [ ] 5.2 保留 `closed` 语义：拿到已关闭设备返回明确错误
-- [ ] 5.3 三组测：单 handle 单向 / 单 handle 双向 / 多 handle 并发
+- [x] 5.1 `wgDeviceFor` 每包 `wgDeviceMu` → 原子发布只读快照
+  —— `wgDeviceTable` + `atomic.Pointer`，发布只在 start/stop/创建/释放时。
+- [x] 5.2 保留 `closed` 语义：拿到已关闭设备返回明确错误
+  —— 热路径读快照后仍走 `closed` 检查；句柄不存在返回 nil/明确错误，
+  不再在读路径上隐式建默认设备（创建收敛到 `WgStartOn` 的 `wgGetDevice`）。
+- [~] 5.3 三组测：单 handle 单向 / 单 handle 双向 / 多 handle 并发
+  - 单 handle 单向：**无可测差异**（本机回环 deliver 1.87–2.20µs，改动前后
+    都在这个区间内波动）——符合预期，无争用锁本来就不是瓶颈。
+  - 多 handle 并发：**未测**。当前基准工具是单客户端进程内单设备，
+    没有多节点并发压测入口；需要在 NE 内开多 WG 节点压测才能给出结论。
+  - 代码保留：语义等价、`go test -race` 通过、少一个串行化点。
 - 验收：多 handle 并发下改善；单 handle 无差异则如实记录「不是瓶颈」。
-- 预期：按 3/4 的分布，这步大概率不是收益最大的一步。
 
 ## 阶段 6 跨界与内存 TUN 批化（P3，只有前面不够才做）
 
-- [ ] 6.1 入方向 `WgDeliverInboundPacketsOn(handle, framedBlob)`，长度前缀打包
-  （gobind 不支持 `[][]byte`）
-- [ ] 6.2 出方向 `WgReadOutboundPacketsOn(handle, max) → framedBlob`；
-  `Data(bytesNoCopy:)` 需保证 buffer 生命周期，否则老实复制
+- [~] 6.1 入方向 `WgDeliverInboundPacketsOn(handle, framedBlob)`，长度前缀打包
+  - Go API、`WGEngine.deliverBatch(_:)`、基准开关都已完成并实测：
+    单包投递 deliver 2.20/1.87µs → 批量 64 时 1.36/0.31µs（64B）、
+    2.91/2.22µs → 0.91/0.77µs（1200B）。
+  - **生产 pump 仍是逐包投递**，未接线：探针里往返 pps 没有变化
+    （39–41k，瓶颈不在投递边缘），在 NE 内接线前无法证明收益，
+    按「先测后改」原则留作后续项。
+- [x] 6.2 出方向 `WgReadOutboundPacketsOn(handle, max) → framedBlob`
+  - 已接入生产读循环：`WGEngine.readOutboundBatch(max: 32)`，Go 侧语义是
+    「阻塞等第一个包、之后非阻塞尽量多取」，**不凑批、不引入延迟**。
+  - 切分用 `blob.subdata(in:)`（还有一次复制）；`bytesNoCopy` 版本需要
+    保证底层 buffer 生命周期活到 `writePackets` 完成，当前不做。
 - [ ] 6.3 内存 TUN 批化：`BatchSize()>1`、`Read` 填多 buf、`Write` 批量
+  - 未做。原因：6.2 之后读方向每次已能取 32 包，Go 核心与内存 TUN 之间
+    仍是 1 包/次调用；要再摊薄必须同时改 `BatchSize`、批量 `Read` 填多 buf、
+    `Write` 批量交接，收益主要在 Go 侧调用次数（拷贝次数不变），
+    优先级低于 Swift 侧（3.4 / 4.x），留待实测有瓶颈再做。
 - 验收：cgo 调用数/包数 < 1/8；小包 PPS 明显提升；零丢包。
+  - 读方向已达 1/32；投递方向 API 可达 1/64，但生产未接线。
 - 要求：6.1/6.2 与 6.3 分开测，否则分不清收益来源。
 
 ---
@@ -153,3 +182,8 @@ P50/P99 回显 RTT、TCP 重传数。
 | 2026-11-20 | 1.1–1.4 | per-device 计数 + `WgStatsOn` + writePackets 失败计数 + 周期日志 | 提交 `e187239`；探针打印 stats 行 |
 | 2026-11-20 | 2.1–2.3 | 核查关闭路径（原假设证伪）+ 修热重启重复消费者 | 提交 `22aba0b`；hot 20 轮：峰值 2→1，nil 19→0 |
 | 2026-11-20 | 0.2–0.4 | 增加 bench 模式 + `scripts/run-wg-bench.sh`，记录基线 | 见上方基线表；`build/wg-bench/result.json` |
+| 2026-11-20 | 5.1–5.3 | 设备表无锁快照 + 并发测试 | `cd90e82`；`go test -race` 通过；单 handle deliver 无可测差异 |
+| 2026-11-20 | 6.1 | 批量投递 API + 引擎接口 + 基准开关（生产未接线） | `cd90e82` / `710d7f3`；deliver 2.2µs → 0.3–1.4µs（batch=64） |
+| 2026-11-20 | 6.2 | 出向批量读接入生产读循环 | `710d7f3`；WG options selftest PASS=15/FAIL=0 |
+| 2026-11-20 | 3.1–3.3 | 写回合并 `FlowWriteback`（去逐包 dispatch、单次≤64） | `e4a46b2`；SDPNE 构建通过；合并比/P99 待 NE 实测 |
+| 2026-11-20 | 3.4 / 4.x / 6.3 | 未完成 | 原因见各条 |
