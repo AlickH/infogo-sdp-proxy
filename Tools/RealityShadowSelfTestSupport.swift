@@ -36,6 +36,12 @@ final class RealityTLSStream: @unchecked Sendable {
          restlsFirstRecordMask: @escaping (Data) -> Data,
          restlsClientFinished: @escaping (Data) -> Void) {}
 
+    /// JLS 用的 plain 模式初始化器（`RealityTLS.h` 的 jls init）。
+    /// 链接真实 JLS.swift 的探针需要这个签名；运行时一旦真的走 JLS 握手就明确报错。
+    init(host: String, port: UInt16, sni: String, alpn: [String],
+         jlsClientHelloRandom: @escaping (Data) -> Data?,
+         jlsServerHelloAuthenticator: @escaping (Data) -> Bool) {}
+
     func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
         handler(DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
     }
@@ -45,8 +51,8 @@ final class RealityTLSStream: @unchecked Sendable {
     }
 
     func receiveMaximumLength(
-        _ maximumLength: Int,
-        completion: @escaping @Sendable (Data?, Bool, Error?) -> Void) {
+        _ maximumLength: UInt,
+        completion: @escaping (Data?, Bool, Error?) -> Void) {
         completion(nil, false,
                    DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))
     }
