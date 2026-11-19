@@ -52,7 +52,13 @@ func WgStartOn(handle int32, uapi string) error {
 		wgResetDevice()
 	}
 
-	d := wgDeviceFor(handle)
+	// 句柄 0 是默认实例，按需创建（其余句柄必须由 WgNewDevice 预先创建）。
+	var d *wgPacketDevice
+	if handle == 0 {
+		d = wgGetDevice()
+	} else {
+		d = wgDeviceFor(handle)
+	}
 	if d == nil {
 		return fmt.Errorf("tsbridge/wg: no such device %d", handle)
 	}

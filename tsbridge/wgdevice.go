@@ -12,6 +12,7 @@ package tsbridge
 // 这里用 metacubex/wireguard-go 的 tun（批量接口），与 tsbridge 里 tsnet 那套分开。
 
 import (
+	"encoding/binary"
 	"sync/atomic"
 	"errors"
 	"fmt"
@@ -47,22 +48,51 @@ type wgPacketDevice struct {
 	outDropped  atomic.Int64 // out 队列满丢弃
 }
 
+// wgDeviceTable 是设备表的只读快照。
+//
+// 为什么需要：WgDeliverInboundPacketOn / WgReadOutboundPacketOn 是逐包热路径，
+// 之前每次都要拿 wgDeviceMu（句柄 0 走 wgGetDevice 也拿锁），多节点时所有
+// 队列共用同一把全局锁。设备表只在 start/stop 时变化，运行期只读，所以
+// 改成「发布不可变快照 + 热路径 atomic.Load」。
+type wgDeviceTable struct {
+	global   *wgPacketDevice
+	byHandle map[int32]*wgPacketDevice
+}
+
 var (
 	wgDeviceMu  sync.Mutex
 	wgGlobalDev *wgPacketDevice
+	// 多实例：句柄 0 = 默认实例（旧无参 API 用它），其它句柄对应独立节点。
+	wgDevices       = map[int32]*wgPacketDevice{}
+	wgNextID  int32 = 1
+	wgTable   atomic.Pointer[wgDeviceTable]
 )
 
-// 多实例：句柄 0 = 默认实例（旧无参 API 用它），其它句柄对应独立节点。
-var (
-	wgDevices = map[int32]*wgPacketDevice{}
-	wgNextID  int32 = 1
-)
+func init() {
+	wgTable.Store(&wgDeviceTable{byHandle: map[int32]*wgPacketDevice{}})
+}
+
+// wgPublishLocked 用当前设备表生成只读快照。调用方必须持有 wgDeviceMu。
+func wgPublishLocked() {
+	table := &wgDeviceTable{
+		global:   wgGlobalDev,
+		byHandle: make(map[int32]*wgPacketDevice, len(wgDevices)),
+	}
+	for id, d := range wgDevices {
+		table.byHandle[id] = d
+	}
+	wgTable.Store(table)
+}
 
 func wgGetDevice() *wgPacketDevice {
+	if table := wgTable.Load(); table.global != nil {
+		return table.global
+	}
 	wgDeviceMu.Lock()
 	defer wgDeviceMu.Unlock()
 	if wgGlobalDev == nil {
 		wgGlobalDev = newWgPacketDevice()
+		wgPublishLocked()
 	}
 	return wgGlobalDev
 }
@@ -71,6 +101,7 @@ func wgResetDevice() {
 	wgDeviceMu.Lock()
 	defer wgDeviceMu.Unlock()
 	wgGlobalDev = nil
+	wgPublishLocked()
 }
 
 // wgNewDevice 创建独立实例并返回句柄。
@@ -80,17 +111,20 @@ func wgNewDevice() int32 {
 	id := wgNextID
 	wgNextID++
 	wgDevices[id] = newWgPacketDevice()
+	wgPublishLocked()
 	return id
 }
 
 // wgDeviceFor 按句柄取设备；句柄 0 表示默认实例。
+//
+// 逐包热路径：只读原子快照，不加锁、不创建设备。句柄不存在返回 nil，
+// 由调用方给出明确错误（不再像以前那样在读路径上隐式创建默认设备）。
 func wgDeviceFor(handle int32) *wgPacketDevice {
+	table := wgTable.Load()
 	if handle == 0 {
-		return wgGetDevice()
+		return table.global
 	}
-	wgDeviceMu.Lock()
-	defer wgDeviceMu.Unlock()
-	return wgDevices[handle]
+	return table.byHandle[handle]
 }
 
 // wgReleaseDevice 销毁并关闭指定句柄的设备。
@@ -102,6 +136,7 @@ func wgReleaseDevice(handle int32) {
 	wgDeviceMu.Lock()
 	d := wgDevices[handle]
 	delete(wgDevices, handle)
+	wgPublishLocked()
 	wgDeviceMu.Unlock()
 	if d != nil {
 		_ = d.Close()
@@ -254,6 +289,97 @@ func WgDeliverInboundPacketOn(handle int32, pkt []byte) error {
 	}
 }
 
+// ---- 批量跨界 API ----
+//
+// gobind 只支持 byte slice，不支持 [][]byte / []Data，所以多包必须打包成
+// 一块 []byte：每帧 = 4 字节大端长度 + 包体。返回值用同一帧格式。
+//
+// 为什么值得：单包跨界一次 cgo 调用约 1–2µs（见 scripts/run-wg-bench.sh 的
+// deliver 指标），64 包一次投递能把这一项摊到每个包几十 ns。
+
+// WgDeliverInboundPacketsOn 一次投递多包（帧格式见上），返回成功入队数量。
+//
+// 队列满时停止投递并返回已入队数量与错误——剩余包计入 in_dropped。
+func WgDeliverInboundPacketsOn(handle int32, blob []byte) (int, error) {
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return 0, fmt.Errorf("tsbridge/wg: no such device %d", handle)
+	}
+	queued := 0
+	for off := 0; off+4 <= len(blob); {
+		size := int(binary.BigEndian.Uint32(blob[off:]))
+		off += 4
+		if size <= 0 || off+size > len(blob) {
+			return queued, errors.New("sdbridge: malformed batch frame")
+		}
+		pkt := blob[off : off+size]
+		off += size
+		select {
+		case <-d.closed:
+			return queued, errors.New("sdbridge: device closed")
+		default:
+		}
+		select {
+		case d.in <- append([]byte(nil), pkt...):
+			d.inEnqueued.Add(1)
+			queued++
+		case <-d.closed:
+			return queued, errors.New("sdbridge: device closed")
+		default:
+			d.inDropped.Add(1)
+			return queued, errors.New("sdbridge: inbound queue full")
+		}
+	}
+	return queued, nil
+}
+
+// WgReadOutboundPacketsOn 批量取出已解密包：阻塞等到第一个包，之后非阻塞
+// 尽量多取，最多 max 个，返回帧格式（与投递侧相同）。设备关闭返回 nil。
+func WgReadOutboundPacketsOn(handle int32, max int32) []byte {
+	d := wgDeviceFor(handle)
+	if d == nil {
+		return nil
+	}
+	limit := int(max)
+	if limit <= 0 {
+		limit = 1
+	}
+	select {
+	case <-d.closed:
+		return nil
+	default:
+	}
+	var first []byte
+	select {
+	case <-d.closed:
+		return nil
+	case first = <-d.out:
+	}
+	out := make([]byte, 0, len(first)+4)
+	appendFrame := func(p []byte) {
+		var h [4]byte
+		binary.BigEndian.PutUint32(h[:], uint32(len(p)))
+		out = append(out, h[:]...)
+		out = append(out, p...)
+	}
+	appendFrame(first)
+	count := 1
+drain:
+	for count < limit {
+		select {
+		case more := <-d.out:
+			if more == nil {
+				break drain
+			}
+			appendFrame(more)
+			count++
+		default:
+			break drain
+		}
+	}
+	return out
+}
+
 // wgAllDevices 返回当前所有设备的快照（含句柄 0）。只用于统计，不创建设备。
 func wgAllDevices() []*wgPacketDevice {
 	wgDeviceMu.Lock()
@@ -270,12 +396,7 @@ func wgAllDevices() []*wgPacketDevice {
 
 // wgDeviceSnapshot 按句柄取设备但不创建；句柄不存在返回 nil。
 func wgDeviceSnapshot(handle int32) *wgPacketDevice {
-	wgDeviceMu.Lock()
-	defer wgDeviceMu.Unlock()
-	if handle == 0 {
-		return wgGlobalDev
-	}
-	return wgDevices[handle]
+	return wgDeviceFor(handle)
 }
 
 // WgDecryptedCount 已解密并投进 out 队列的包数（wireguard-go 解密成功才会累加）。
