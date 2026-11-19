@@ -80,6 +80,9 @@ final class WGEngine: TunnelEngine {
     private(set) var outboundTargets: [String] = []
 
     private var outbound: ((Data) -> Void)?
+    /// 一次从 Go 侧取回的已解密包上限。32 是折中：再大只会把后面的包
+    /// 推迟处理（读循环是串行分发），再小则回到逐包跨界的固定成本。
+    static let readBatchMax = 32
     private let lock = NSLock()
     private var _stopped = false
     private var stopped: Bool {
@@ -562,23 +565,27 @@ final class WGEngine: TunnelEngine {
             Diag.log("wg", "读循环开始运行 gen=\(runID)")
             var got = 0
             while !self.stopped, self.generation == runID {
-                guard let pkt = TsbridgeWgReadOutboundPacketOn(handle) else {
+                // 批量读：一次 cgo 取最多 32 个已解密包。单包版每包一次跨界
+                // （约 1–2µs），在 pps 高时是主要固定成本之一。
+                let batch = self.readOutboundBatch(max: Self.readBatchMax)
+                if batch.isEmpty {
                     if self.stopped || self.generation != runID { break }
                     Diag.log("wg", "readOutbound 返回 nil（未停止），继续等待")
                     Thread.sleep(forTimeInterval: 0.02)
                     continue
                 }
-                let bytes = pkt as Data
-                guard !bytes.isEmpty else { continue }
-                // 探测回包：记下 RTT 后吞掉，不写回应用
-                if WGProbe.shared.handleReply(bytes, engine: self.name) { continue }
-                got += 1
-                // 每 50 个包写一次日志在大流量下仍是重负担（每次都要开/关
-                // 文件句柄）。降到 5 条样本 + 千分之一采样。
-                if got <= 5 || got % 1000 == 0 {
-                    Diag.log("wg", "读到解密包 #\(got) \(bytes.count)B 回调=\(self.outbound != nil)")
+                for bytes in batch {
+                    guard !bytes.isEmpty else { continue }
+                    // 探测回包：记下 RTT 后吞掉，不写回应用
+                    if WGProbe.shared.handleReply(bytes, engine: self.name) { continue }
+                    got += 1
+                    // 每 50 个包写一次日志在大流量下仍是重负担（每次都要开/关
+                    // 文件句柄）。降到 5 条样本 + 千分之一采样。
+                    if got <= 5 || got % 1000 == 0 {
+                        Diag.log("wg", "读到解密包 #\(got) \(bytes.count)B 回调=\(self.outbound != nil)")
+                    }
+                    self.outbound?(bytes)
                 }
-                self.outbound?(bytes)
             }
             Diag.log("wg", "出向读循环结束 stopped=\(self.stopped) gen=\(runID) "
                     + "current=\(self.generation)")
@@ -752,6 +759,63 @@ final class WGEngine: TunnelEngine {
         if !TsbridgeWgStopOn(handle, &err) {
             Diag.log("wg", "stop 失败: \(err?.localizedDescription ?? "unknown")")
         }
+    }
+
+    /// 批量投递入向包（帧格式：4 字节大端长度 + 包体，Go 侧解析）。
+    ///
+    /// 单包 `TsbridgeWgDeliverInboundPacketOn` 一次 cgo 调用约 1–2µs
+    /// （`scripts/run-wg-bench.sh` 的 deliver 指标），批量化把这次调用摊到
+    /// 每个包几十 ns。只在分类器能一次攒多包时使用；队列满时 Go 侧返回
+    /// 已入队数量，剩余包计入 in_dropped，这里按采样打日志。
+    func deliverBatch(_ packets: [Data]) -> Int {
+        guard !packets.isEmpty else { return 0 }
+        var blob = Data()
+        blob.reserveCapacity(packets.reduce(0) { $0 + $1.count + 4 })
+        for packet in packets {
+            var len = UInt32(packet.count).bigEndian
+            withUnsafeBytes(of: &len) { blob.append(contentsOf: $0) }
+            blob.append(packet)
+        }
+        var err: NSError?
+        var queued: Int = 0
+        _ = TsbridgeWgDeliverInboundPacketsOn(handle, blob, &queued, &err)
+        deliverBatchSeq &+= 1
+        if queued < packets.count,
+           deliverBatchSeq <= 5 || deliverBatchSeq % 200 == 0 {
+            Diag.log("wg", "deliverBatch 只入队 \(queued)/\(packets.count): "
+                    + "\(err?.localizedDescription ?? "unknown")")
+        }
+        return Int(queued)
+    }
+    private var deliverBatchSeq = 0
+
+    /// 批量取已解密包；设备关闭返回空数组。
+    ///
+    /// 阻塞语义与单包版一致：Go 侧等到第一个包才返回，之后非阻塞尽量多取。
+    /// 上限由调用方给，避免一次读太多把后续包的处理推迟。
+    func readOutboundBatch(max: Int) -> [Data] {
+        guard max > 0 else { return [] }
+        guard let blob = TsbridgeWgReadOutboundPacketsOn(handle, Int32(max)) as Data?,
+              !blob.isEmpty else { return [] }
+        return Self.splitFrames(blob)
+    }
+
+    /// 拆分批量帧（4 字节大端长度 + 包体）。长度非法时停止并丢弃剩余数据。
+    static func splitFrames(_ blob: Data) -> [Data] {
+        var out: [Data] = []
+        var off = blob.startIndex
+        while off + 4 <= blob.endIndex {
+            var len: UInt32 = 0
+            withUnsafeMutableBytes(of: &len) { dst in
+                _ = blob.copyBytes(to: dst, from: off..<(off + 4))
+            }
+            let size = Int(UInt32(bigEndian: len))
+            off += 4
+            guard size > 0, off + size <= blob.endIndex else { break }
+            out.append(blob.subdata(in: off..<(off + size)))
+            off += size
+        }
+        return out
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {

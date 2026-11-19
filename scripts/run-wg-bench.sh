@@ -26,6 +26,9 @@ FW="$ROOT/Vendor/Tsbridge.xcframework/macos-arm64_x86_64"
 [ -f "$FW/Tsbridge.framework/Tsbridge" ] || { echo "error: 缺 $FW/Tsbridge.framework（先跑 scripts/build-tsbridge.sh）"; exit 1; }
 
 CASES="${WG_BENCH_CASES:-64:20000,1200:5000}"
+# 每批投递多少个包（1 = 单包 API），以及 in-flight 窗口。
+BATCH="${WG_BENCH_BATCH:-1}"
+WINDOW="${WG_BENCH_WINDOW:-64}"
 
 PIDS=()
 cleanup() {
@@ -69,9 +72,10 @@ fi
 read -r S_PORT E_PORT < <(pick_ports 2)
 "$SERVER" -genkey >"$WORK/client-key.json"
 "$SERVER" -genkey >"$WORK/server-key.json"
-python3 - "$WORK" "$S_PORT" "$E_PORT" "$CASES" <<'PY'
+python3 - "$WORK" "$S_PORT" "$E_PORT" "$CASES" "$BATCH" "$WINDOW" <<'PY'
 import json, sys
 work, port, echo, cases = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+batch, window = int(sys.argv[5]), int(sys.argv[6])
 c = json.load(open(work + "/client-key.json"))
 s = json.load(open(work + "/server-key.json"))
 json.dump({"impl": "standard", "private_key": s["private_key"], "listen_port": port,
@@ -86,7 +90,8 @@ json.dump({"name": "bench", "privateKey": c["private_key"], "addresses": ["10.66
 spec_cases = []
 for item in cases.split(","):
     size, count = item.split(":")
-    spec_cases.append({"size": int(size), "count": int(count), "timeout_ms": 30000})
+    spec_cases.append({"size": int(size), "count": int(count), "timeout_ms": 30000,
+                       "batch": batch, "window": window})
 json.dump({"name": "bench", "dst": "10.66.0.7", "dst_port": echo,
            "ready_timeout_ms": 5000, "cases": spec_cases},
           open(work + "/bench.json", "w"), indent=1)
@@ -100,7 +105,7 @@ for _ in $(seq 1 100); do
 done
 [ -s "$WORK/server-status.json" ] || { echo "error: 服务端未就绪"; tail -5 "$WORK/server.log"; exit 1; }
 
-echo "==> 基准：cases=$CASES"
+echo "==> 基准：cases=$CASES batch=$BATCH window=$WINDOW"
 OUT=$("$PROBE" bench "$WORK/client.json" "$WORK/bench.json" 2>"$WORK/probe.err")
 CODE=$?
 echo "$OUT" | grep -E '^(INFO|FAIL) '

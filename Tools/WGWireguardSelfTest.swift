@@ -189,20 +189,19 @@ struct WGWireguardSelfTestMain {
             // 会丢 3/4（实测 64B 丢 15346/20000），量到的是「溢出速率」而不是
             // 可持续吞吐，RTT 也会被排队时间污染（p50 49ms）。
             let window = max(1, (c["window"] as? Int) ?? 64)
-            /// 累计花在 engine.deliver 里的时间：这是 Swift → Go 这一跳
-            /// （cgo + 查表/加锁 + channel + 拷贝）的真实成本，与回显无关。
+            /// 一次 cgo 投递多少个包（1 = 单包 API）。用来对比批量投递收益。
+            let batchSize = max(1, min(window, (c["batch"] as? Int) ?? 1))
+            /// 累计花在投递里的时间：这是 Swift → Go 这一跳（cgo + 查表/加锁
+            /// + channel + 拷贝）的真实成本，与回显无关。
             var deliverNS: UInt64 = 0
-            func sendOne(_ seq: Int) {
+            func makePacket(_ seq: Int) -> Data {
                 var payload = Data()
                 let be = UInt64(seq).bigEndian
                 withUnsafeBytes(of: be) { payload.append(contentsOf: $0) }
                 if size > 8 { payload.append(Data(repeating: 0x5a, count: size - 8)) }
-                let pkt = IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: srcPort,
-                                        dstPort: UInt16(echoPort), payload: payload)
                 sendTimes[seq] = DispatchTime.now().uptimeNanoseconds
-                let t0 = DispatchTime.now().uptimeNanoseconds
-                engine.deliver(pkt, domain: nil, policy: nil)
-                deliverNS += DispatchTime.now().uptimeNanoseconds - t0
+                return IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: srcPort,
+                                     dstPort: UInt16(echoPort), payload: payload)
             }
 
             let totalStart = DispatchTime.now().uptimeNanoseconds
@@ -211,7 +210,21 @@ struct WGWireguardSelfTestMain {
             while received < count && Date() < deadline {
                 let idleBefore = received
                 while sent < count && sent - received < window {
-                    sendOne(sent); sent += 1
+                    let upper = min(count, sent + batchSize)
+                    if batchSize == 1 {
+                        let pkt = makePacket(sent)
+                        let t0 = DispatchTime.now().uptimeNanoseconds
+                        engine.deliver(pkt, domain: nil, policy: nil)
+                        deliverNS += DispatchTime.now().uptimeNanoseconds - t0
+                    } else {
+                        var pkts: [Data] = []
+                        pkts.reserveCapacity(upper - sent)
+                        for seq in sent..<upper { pkts.append(makePacket(seq)) }
+                        let t0 = DispatchTime.now().uptimeNanoseconds
+                        _ = engine.deliverBatch(pkts)
+                        deliverNS += DispatchTime.now().uptimeNanoseconds - t0
+                    }
+                    sent = upper
                 }
                 for raw in collector.drain() {
                     for dg in assembler.ingest(raw) where dg.dstPort == srcPort && dg.payload.count >= 8 {
@@ -246,7 +259,7 @@ struct WGWireguardSelfTestMain {
             let pps = Double(count) / (Double(totalNS) / 1e9)
             let deliverUS = Double(deliverNS) / Double(max(1, count)) / 1000.0
             let caseResult: [String: Any] = [
-                "size": size, "count": count, "received": received,
+                "size": size, "count": count, "batch": batchSize, "received": received,
                 "lost": count - received,
                 "pps": pps, "deliverUsAvg": deliverUS,
                 "rttP50us": percentile(0.5), "rttP99us": percentile(0.99),
@@ -257,7 +270,7 @@ struct WGWireguardSelfTestMain {
                 "outQueue": Int(statsAfter["out_queue"] ?? "0") ?? 0,
             ]
             out.append(caseResult)
-            print("INFO bench size=\(size) recv=\(received)/\(count) lost=\(count - received) "
+            print("INFO bench size=\(size) batch=\(batchSize) recv=\(received)/\(count) lost=\(count - received) "
                   + String(format: "pps=%.0f deliver=%.2fus rtt_p50=%.0fus rtt_p99=%.0fus ",
                            pps, deliverUS, percentile(0.5), percentile(0.99))
                   + "out_enq_delta=\(decAfter - decBefore) out_drop=\(delta("out_dropped")) "
