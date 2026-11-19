@@ -290,6 +290,50 @@ if let chain = parsedGroups.first {
     out("FAIL 解析不出策略组 Chain"); failures += 1
 }
 
+// MARK: - 块式 mekya-opts（两层 opts map + kcp 子 map）
+
+/// Mekya 的节点配置在订阅里是块式嵌套 map：
+///   mekya-opts:
+///     url: ...
+///     kcp:
+///       mtu: 1350
+/// 解析器必须把 mekya-opts 收进 maps（而不是拍成 proxy 顶层字段），并把第三层
+/// kcp 子 map 拍平成 `kcp.mtu` 这类键（Profile.Proxy.maps 只有两层）。
+let mekya = """
+proxies:
+  - name: M
+    type: vmess
+    server: 1.2.3.4
+    port: 443
+    uuid: u
+    network: mekya
+    tls: true
+    mekya-opts:
+      url: https://1.2.3.4:443/mekya
+      max-write-delay: 80
+      polling-interval-initial: 200
+      kcp:
+        mtu: 1350
+        tti: 15
+        seed: s3cr3t
+"""
+if let mekyaNode = node(mekya, "M") {
+    let opts = mekyaNode.maps["mekya-opts"] ?? [:]
+    check("mekya-opts 块式解析出 url", opts["url"] == "https://1.2.3.4:443/mekya",
+          "\(opts)")
+    check("mekya-opts 块式解析出 max-write-delay", opts["max-write-delay"] == "80",
+          "\(opts)")
+    check("mekya-opts 块式解析出 polling-interval-initial",
+          opts["polling-interval-initial"] == "200", "\(opts)")
+    check("mekya-opts.kcp 拍平成 kcp.mtu", opts["kcp.mtu"] == "1350", "\(opts)")
+    check("mekya-opts.kcp 拍平成 kcp.seed", opts["kcp.seed"] == "s3cr3t", "\(opts)")
+    check("mekya-opts 字段没漏到 proxy 顶层",
+          mekyaNode.fields["url"] == nil && mekyaNode.fields["mtu"] == nil,
+          "fields=\(mekyaNode.fields)")
+} else {
+    out("FAIL 解析不出 mekya 节点 M"); failures += 1
+}
+
 // MARK: - 结果
 
 if failures > 0 {

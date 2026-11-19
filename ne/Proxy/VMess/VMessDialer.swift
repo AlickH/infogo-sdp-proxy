@@ -58,13 +58,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
         let mapKeys = ["restls-opts",
-                       "jls-opts", "tlsmirror-opts",
-                       "mekya-opts"]
+                       "jls-opts", "tlsmirror-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
         let flatKeys = ["restls", "jls",
-                        "tlsmirror", "ech", "mekya"]
+                        "tlsmirror", "ech"]
         for key in flatKeys where config.bool(key) { return key }
         if config.bool("mux") { return "mux" }
         if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
@@ -233,6 +232,66 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// `network: mekya` 的参数与组合校验。
+    ///
+    /// 返回 `(nil, nil)` = 不是 mekya 节点；`(nil, error)` = 是 mekya 节点但
+    /// 参数/组合不支持；`(options, nil)` = 可用。注册（supports）与建连
+    /// （init/openTunnel）共用同一套判定。
+    ///
+    /// Mekya 是「mKCP over HTTPS 会话」（见 Mekya.swift 文件头），原生实现的
+    /// 传输层基于系统 URLSession：因此只支持系统 TLS，且 url 的 host:port 必须
+    /// 与节点 server:port 一致。这些限制都在这里变成明确错误，不静默降级。
+    static func mekyaConfig(config: [String: String],
+                            maps: [String: [String: String]])
+        -> (options: MekyaOptions?, error: String?) {
+        let network = (config["network"] ?? "tcp").lowercased()
+        let isMekya = Mekya.isMekyaNetwork(network)
+        let hasMekyaOptions = maps["mekya-opts"] != nil
+            || config.keys.contains { $0.hasPrefix("mekya-") }
+        guard isMekya else {
+            if hasMekyaOptions {
+                return (nil, "vmess 配置了 mekya-opts，但 network=\(network) 不是 mekya")
+            }
+            return (nil, nil)
+        }
+        guard config.bool("tls") else {
+            return (nil, "vmess mekya 需要 tls: true：原生实现用系统 TLS + HTTP/2"
+                + "（mihomo 的 mekya 客户端 url 也必须是 https）")
+        }
+        let server = config["server"] ?? ""
+        let port = UInt16(config["port"] ?? "") ?? 0
+        if Self.realityConfig(config: config, maps: maps) != nil
+            || config.bool("reality") || maps["reality-opts"] != nil {
+            return (nil, "vmess mekya 与 REALITY 组合未实现（REALITY 需要自建 TLS 流）")
+        }
+        if ShadowTLSClientOptions.parse(config: config, maps: maps,
+                                        server: server).options != nil {
+            return (nil, "vmess mekya 与 ShadowTLS 组合未实现")
+        }
+        let tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        if let error = tls.configError {
+            return (nil, "vmess mekya 的 TLS 修饰器配置无效：\(error)")
+        }
+        if tls.needsBoringTLS {
+            return (nil, "vmess mekya 的 TLS 只支持系统 TLS："
+                + "mTLS/ECH/pinning/name-cert-verify 未实现")
+        }
+        for protocolName in tls.alpn where protocolName != "h2"
+            && protocolName != "http/1.1" {
+            return (nil, "vmess mekya 的 alpn 只支持 h2/http/1.1（系统 TLS 自动协商）；"
+                + "收到 \(protocolName)")
+        }
+        guard !server.isEmpty, port > 0 else {
+            return (nil, "vmess mekya 需要 server 与 port")
+        }
+        switch MekyaOptions.parse(maps: maps, server: server, port: port) {
+        case .failure(let error):
+            return (nil, "vmess mekya 参数无效：\(error.message)")
+        case .success(let options):
+            return (options, nil)
+        }
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         guard Self.unsupportedModifier(config: config, maps: maps) == nil else {
@@ -247,10 +306,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         guard Self.unsupportedUDPVariant(config: config) == nil else { return false }
         let network = (config["network"] ?? "tcp").lowercased()
         let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade",
-                       "kcp", "mkcp"]
+                       "kcp", "mkcp", "mekya"]
         guard allowed.contains(network) else { return false }
         // mKCP：参数/组合校验（同时拒绝「network 不是 kcp 却写了 mkcp-opts」）。
         if Self.mkcpConfig(config: config, maps: maps).error != nil { return false }
+        // Mekya：参数/组合校验（同时拒绝「network 不是 mekya 却写了 mekya-opts」）。
+        if Self.mekyaConfig(config: config, maps: maps).error != nil { return false }
         // REALITY：按 VLESS 的用法接 —— 只做 raw tcp（ws/grpc/h2/http/
         // httpupgrade 的 REALITY 未实现），且 REALITY 用自写 TLS，不能与
         // BoringTLS 的通用 TLS 修饰器叠加、不能与 ShadowTLS 叠加。
@@ -365,6 +426,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let shadowTLS: ShadowTLSClientOptions?
     /// network=kcp 的 mKCP 参数（nil = 不是 mKCP 节点，或参数不合法）。
     private let mkcpOptions: MKCPOptions?
+    /// network=mekya 的 Mekya 参数（nil = 不是 mekya 节点，或参数不合法）。
+    private let mekyaOptions: MekyaOptions?
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -425,6 +488,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                               reality: realityValue)
         let mkcp = Self.mkcpConfig(config: config, maps: maps)
         self.mkcpOptions = mkcp.options
+        let mekya = Self.mekyaConfig(config: config, maps: maps)
+        self.mekyaOptions = mekya.options
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
         } else if let realityError {
@@ -433,6 +498,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             self.configError = "vmess \(shadowError)"
         } else if let kcpError = mkcp.error {
             self.configError = kcpError
+        } else if let mekyaError = mekya.error {
+            self.configError = mekyaError
         } else if let tlsModifiersError {
             self.configError = tlsModifiersError
         } else if let variant = Self.unsupportedUDPVariant(config: config) {
@@ -688,6 +755,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                            completion: completion)
             return
         }
+        // Mekya（network: mekya）：mKCP over HTTPS 会话，传输层自带 TLS。
+        if let mekyaOptions {
+            openMekyaTunnel(built: built, options: mekyaOptions, queue: queue,
+                            completion: completion)
+            return
+        }
         // gun 连接池：配置了 max-connections/min-streams/max-streams 时，
         // 底层 H2 连接按池复用（TransportLayer.openPooledGRPC）。默认路径
         // （没有任何 pool 参数）仍走下面的一次性连接。
@@ -918,6 +991,43 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                     case .success(let secure):
                         finish(secure)
                     }
+                }
+            }
+        }
+    }
+
+    /// Mekya：建 HTTPS 会话（传输层自带 TLS），然后发 VMess 请求头。
+    ///
+    /// `Mekya.open` 在第一个 HTTP 200（传输层就绪）后才回调成功，所以
+    /// TLS/URL/HTTP 层的问题在 `connect` 阶段就明确失败；seed/header 与服务端
+    /// 不一致由 mKCP 的 10 秒首包超时给出明确错误，不会让上层一直等。
+    private func openMekyaTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        options: MekyaOptions, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        var tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        if tls.alpn.isEmpty { tls.alpn = ["h2", "http/1.1"] }
+        Mekya.open(server: server, port: port, options: options,
+                   tls: tls, queue: queue) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let inner):
+                self.sendHandshake(inner: inner, remaining: built.handshake) { error in
+                    if let error {
+                        inner.cancel()
+                        completion(.failure(error))
+                        return
+                    }
+                    completion(.success(Tunnel(
+                        stream: inner, requestKey: built.requestKey,
+                        requestNonce: built.requestNonce,
+                        responseHeader: built.responseHeader,
+                        security: self.security,
+                        legacyHeader: self.alterId > 0)))
                 }
             }
         }
