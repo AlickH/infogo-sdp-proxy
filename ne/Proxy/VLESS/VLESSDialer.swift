@@ -88,6 +88,40 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         return MuxConfig(enabled: true, concurrency: concurrency)
     }
 
+    /// mihomo `smux`（通用 sing-mux 出站 mux）的配置错误；nil 表示可用或没配。
+    ///
+    /// 与 VLESS 自带 mux.cool 互斥：mux.cool 是 VLESS 协议内的 cmd=mux，
+    /// smux 是外层通用多路复用，两者都要接管「每条逻辑连接」，同时打开
+    /// 没有可依据的语义（mihomo 里 `mux` 是节点选项、`smux` 是包装器，同时
+    /// 配置时 svc 层会叠加两层 mux，实际不可用），所以明确拒绝。
+    ///
+    /// 与 vision 互斥：vision 的 Direct 切换要识别内层 TLS 记录，smux 的流
+    /// 首部是目标地址 + smux 帧，不是 TLS（与 mux.cool 同一原因）。
+    ///
+    /// UDP：sing-mux 的 packet conn（UDP over smux）未实现；`only-tcp: true`
+    /// 时 UDP 按 mihomo 语义绕开 smux、继续走底层 VLESS 的 xudp/mux.cool，
+    /// 否则明确拒绝而不是让 UDP 悄悄走错路径。
+    static func smuxError(config: [String: String],
+                          maps: [String: [String: String]]) -> String? {
+        let parsed = SingMuxOption.parse(maps: maps)
+        if let error = parsed.error { return error }
+        guard parsed.enabled, let option = parsed.option else { return nil }
+        if muxConfig(config: config, maps: maps).enabled {
+            return "smux 与 mux（VLESS mux.cool）互斥：两者都要接管每条逻辑连接，"
+                + "节点只能保留一个"
+        }
+        let flow = (config["flow"] ?? "").lowercased()
+        if flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
+            return "smux 与 flow=\(flow) 互斥（vision 的 Direct 切换要识别内层 TLS，"
+                + "smux 流首部不是 TLS）"
+        }
+        if config.bool("xudp"), !option.onlyTCP {
+            return "smux 的 UDP（sing-mux packet conn）未实现；"
+                + "需要 UDP 时给 smux 配 only-tcp: true，让 UDP 继续走底层 VLESS"
+        }
+        return nil
+    }
+
     /// 当前 VLESS 没有实现的 TLS/传输修饰器。这些字段若被静默忽略，
     /// 节点会按普通 VLESS/TLS 连接，行为是错的；`supports()` 必须拒绝。
     ///
@@ -381,6 +415,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if muxConfig(config: config, maps: maps).enabled, vision {
             return false
         }
+        // 通用 sing-mux：只实现 smux 协议；配置非法、协议不支持、与 mux.cool /
+        // vision 冲突、UDP 语义不支持时在注册阶段明确拒绝（不再回退 Go）。
+        if smuxError(config: config, maps: maps) != nil { return false }
         if network == "xhttp" {
             // 当前最小实现只做 stream-one（单请求双向 body）。Xray 默认
             // packet-up 需要多请求/包队列，不能假装支持。
@@ -633,6 +670,11 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let muxConcurrency: Int
     private let xudpEnabled: Bool
     private let muxConfigError: String?
+    /// 通用 sing-mux（mihomo `smux`）是否启用及其选项。
+    private let smuxEnabled: Bool
+    private let smuxOption: SingMuxOption?
+    /// smux 配置/组合错误（connect 时明确失败；supports 已经据此注册期拒绝）。
+    private let smuxConfigError: String?
     /// 通用 TLS 修饰器与 REALITY/明文链路的组合错误（connect 时明确失败）。
     private let tlsModifiersError: String?
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
@@ -676,6 +718,14 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         self.muxEnabled = mux.enabled
         self.muxConcurrency = mux.concurrency
         self.xudpEnabled = config.bool("xudp")
+        let smuxParsed = SingMuxOption.parse(maps: maps)
+        self.smuxEnabled = smuxParsed.enabled
+        self.smuxOption = smuxParsed.option
+        if let smuxError = Self.smuxError(config: config, maps: maps) {
+            self.smuxConfigError = "vless \(smuxError)"
+        } else {
+            self.smuxConfigError = nil
+        }
         if mux.enabled, flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
             self.muxConfigError = "mux 与 flow=xtls-rprx-vision 互斥（vision 的 Direct 切换要识别内层 TLS）"
         } else {
@@ -733,6 +783,34 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// mux 会话池计数（自检/诊断用）。
     var muxStats: VLESSMuxPool.Stats? { muxPool?.stats() }
 
+    /// sing-mux 连接池（懒创建：不用 smux 的节点不留线程/队列）。
+    private let smuxClientLock = NSLock()
+    private var smuxClientStorage: SingMuxClient?
+
+    private var smuxClient: SingMuxClient? {
+        guard smuxEnabled, smuxConfigError == nil, let option = smuxOption else {
+            return nil
+        }
+        smuxClientLock.lock()
+        defer { smuxClientLock.unlock() }
+        if let smuxClientStorage { return smuxClientStorage }
+        let client = SingMuxClient(option: option, label: "vless.\(name).smux") {
+            [weak self] queue, completion in
+            guard let self else {
+                queue.async {
+                    completion(.failure(DialerError.transport("vless dialer 已释放")))
+                }
+                return
+            }
+            self.openSmuxSessionTransport(queue: queue, completion: completion)
+        }
+        smuxClientStorage = client
+        return client
+    }
+
+    /// sing-mux 连接池计数（自检/诊断用）。
+    var smuxStats: SingMuxClient.Stats? { smuxClient?.stats() }
+
     /// xhttp 统计（自检/诊断用）。
     var xhttpStats: XHTTPStats? { xhttpStatsBox.snapshot() }
 
@@ -754,6 +832,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         guard VLESSUUID.bytes(uuid) != nil else {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        if let smuxConfigError {
+            completion(.failure(DialerError.badConfig(smuxConfigError)))
             return
         }
         if let tlsModifiersError {
@@ -836,6 +918,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 + " TLS/REALITY 后面的连接），network=\(network) 不支持")))
             return
         }
+        if smuxEnabled {
+            guard let client = smuxClient else {
+                completion(.failure(DialerError.badConfig("smux 连接池不可用")))
+                return
+            }
+            client.dial(host: host, port: targetPort, queue: queue,
+                        completion: completion)
+            return
+        }
         if muxEnabled {
             if let muxConfigError {
                 completion(.failure(DialerError.badConfig(muxConfigError)))
@@ -886,7 +977,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     /// socket 做握手——这些都不支持叠加在别的流上。
     /// 其余 tcp/ws/grpc/h2 都可以在已有流上重新封装，明确支持。
     var supportsChaining: Bool {
-        guard !muxEnabled, flow.isEmpty else { return false }
+        guard !muxEnabled, !smuxEnabled, smuxConfigError == nil, flow.isEmpty else {
+            return false
+        }
         guard reality == nil, tlsModifiersError == nil else { return false }
         // ShadowTLS / Restls / JLS 自己开裸 socket 做 TLS 握手，没法叠在已有的前置流上。
         guard shadowTLS == nil, shadowTLSConfigError == nil else { return false }
@@ -1000,6 +1093,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, port > 0 else { return nil }
         guard muxConfigError == nil else { return nil }
+        // smux 的 UDP（sing-mux packet conn）未实现；只有 only-tcp 时 UDP
+        // 才按 mihomo 语义绕开 smux、继续走底层 VLESS 的 xudp/mux.cool。
+        guard !smuxEnabled || (smuxOption?.onlyTCP ?? false) else { return nil }
         guard flow.isEmpty || visionEnabled else { return nil }
         // vision 的 UDP 走 XUDP over mux.cool（Xray outbound 对
         // flow=xtls-rprx-vision 的 UDP 请求自动改成 cmd=Mux、目标
@@ -1049,6 +1145,30 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
 
     private final class TransportBox: @unchecked Sendable {
         var transport: UDPFlowTransport?
+    }
+
+    /// 建一条 sing-mux 会话的底层 VLESS 连接：目标固定为 sing-box 的
+    /// `sp.mux.sing-box.arpa:444`（mihomo/sing-mux 的 `Destination`）。
+    /// 服务端（VLESS inbound 的 mux router）认出该目标后不解 DNS、直接把
+    /// 连接交给 smux 服务；其余传输（TLS / ws / grpc / REALITY / …）与普通
+    /// VLESS 连接完全相同。
+    private func openSmuxSessionTransport(queue: DispatchQueue,
+                                          completion: @escaping @Sendable
+                                          (Result<ProxyStream, Error>) -> Void) {
+        guard let uuidBytes = VLESSUUID.bytes(uuid) else {
+            completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        guard let header = VLESSRequest.encode(
+            uuid: uuidBytes, command: 0x01,
+            host: SingMuxOption.sessionDestinationHost,
+            port: SingMuxOption.sessionDestinationPort,
+            addons: VLESSAddons.none) else {
+            completion(.failure(DialerError.badConfig(
+                "sing-mux 会话目标地址编码失败（sp.mux.sing-box.arpa:444）")))
+            return
+        }
+        openConnection(header: header, queue: queue, completion: completion)
     }
 
     /// mux 连接：VLESS 请求头用 cmd=0x03，**不带地址**——Xray 服务端对 mux
