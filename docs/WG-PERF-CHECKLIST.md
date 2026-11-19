@@ -110,8 +110,16 @@ P50/P99 回显 RTT、TCP 重传数。
 - [ ] 4.1 `bumpOutbound()` 主锁 → 读线程本地计数 + 原子发布
 - [ ] 4.2 `kernelSource(for:)` 每包主锁 → 启动时不可变快照
 - [ ] 4.3 `flowKey()` 每包 3 个字符串 → 结构化 key 或 `UInt64` 组合
-- [ ] 4.4 `SourceRewriter` 接受预解析地址，避免每包字符串解析
+- [x] 4.4 `SourceRewriter` 接受预解析地址，避免每包字符串解析
+  - `rewrite(sourceAddress:)` / `rewrite(destinationAddress:)` / `parseAddress`
+  - `WGEngine.tunnelSourceAddress` / `tunnelSourceV4` 从计算属性改为 apply()
+    时缓存；`kernelSources` / `flowKernelSources` 改 `[String: UInt32]`
+  - 自检新增 `hotpath` 微基准（String 版 vs UInt32 版逐字节等价断言）
+  - 实测：destination 改写 389.7 → 337.0 ns/包（inet_pton 本身 58ns/包），
+    等价断言 PASS；WG options selftest PASS=15；SDPNE 构建通过
 - 验收：每包 Swift 侧锁次数 0；小包 PPS 可测提升。
+  - 锁未全去（4.1/4.2/4.3 未做）；微基准证明单函数成本下降，
+    NE 内端到端收益待测。
 
 ## 阶段 5 Go 侧去锁（P2）
 
@@ -186,4 +194,5 @@ P50/P99 回显 RTT、TCP 重传数。
 | 2026-11-20 | 6.1 | 批量投递 API + 引擎接口 + 基准开关（生产未接线） | `cd90e82` / `710d7f3`；deliver 2.2µs → 0.3–1.4µs（batch=64） |
 | 2026-11-20 | 6.2 | 出向批量读接入生产读循环 | `710d7f3`；WG options selftest PASS=15/FAIL=0 |
 | 2026-11-20 | 3.1–3.3 | 写回合并 `FlowWriteback`（去逐包 dispatch、单次≤64） | `e4a46b2`；SDPNE 构建通过；合并比/P99 待 NE 实测 |
-| 2026-11-20 | 3.4 / 4.x / 6.3 | 未完成 | 原因见各条 |
+| 2026-11-20 | 3.4 / 4.1–4.3 / 6.3 | 未完成 | 原因见各条 |
+| 2026-11-20 | 4.4 | 预解析地址改写 + 隧道地址缓存 | `d899a1a`；389.7→337.0 ns/包，等价断言 PASS，selftest 15/15 |
