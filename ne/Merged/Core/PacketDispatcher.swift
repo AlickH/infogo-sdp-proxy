@@ -652,6 +652,8 @@ final class PacketDispatcher {
     /// 冷启动和热更新新增引擎必须走同一份，否则热加的节点会漏掉还原。
     func installOutboundHandler(for engine: TunnelEngine) {
         let name = engine.name
+        // 流键里用对象标识而不是引擎名：避免每包对 String 做哈希。
+        let engineID = ObjectIdentifier(engine)
         engine.onOutbound { [weak self] packet in
             guard let self = self else { return }
             // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
@@ -665,7 +667,7 @@ final class PacketDispatcher {
                     restored = packet
                 }
             } else {
-                let flowSrc = self.flowKey(packet: packet, engine: name, outbound: false)
+                let flowSrc = self.flowKey(packet: packet, engineID: engineID, outbound: false)
                     .flatMap { self.flowKernelSource($0) }
                 if let kernelSrc = flowSrc ?? self.kernelSource(for: name) {
                     // 预解析地址：每包 inet_pton 实测 56ns，热路径上省掉。
@@ -1442,7 +1444,9 @@ final class PacketDispatcher {
                     if tunnelAddrV4 != nil || tunnelAddrText != nil {
                         if let kernelSrc = IPPrefix.source(of: packet) {
                             setKernelSource(engine.name, kernelSrc)
-                            if let key = flowKey(packet: outgoing, engine: engine.name, outbound: true) {
+                            if let key = flowKey(packet: outgoing,
+                                                 engineID: ObjectIdentifier(engine),
+                                                 outbound: true) {
                                 if IPPrefix.isConnectionEnd(of: packet) {
                                     removeFlowKernelSource(key)
                                 } else {
@@ -1505,7 +1509,22 @@ final class PacketDispatcher {
 
     /// 按连接记录内核为 L3 引擎选择的源地址。
     /// 只按引擎记一个槽时，WG 内网 10.0.0.3 与公网 198.19.0.1 并发会互相覆盖。
-    private var flowKernelSources: [String: UInt32] = [:]
+    /// L3 隧道回程 NAT 的流键。
+    ///
+    /// 原先每包拼 `"engine|proto|localPort|remoteIP|remotePort"` 再查表：
+    /// 每包 2–3 个 String 分配 + 哈希。改成定长结构后零分配，哈希只算小整数。
+    /// `engine` 用 `ObjectIdentifier`：引擎对象在隧道生命周期内稳定，且不必给
+    /// 每个引擎类型加字段（TunnelEngine 有很多实现）——只用于区分引擎，
+    /// 不参与生命周期管理。
+    struct FlowKey: Hashable {
+        let engine: ObjectIdentifier
+        let proto: UInt8
+        let localPort: UInt16
+        let remoteIP: UInt32
+        let remotePort: UInt16
+    }
+
+    private var flowKernelSources: [FlowKey: UInt32] = [:]
     private let flowSourceLock = NSLock()
 
     /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
@@ -1578,31 +1597,30 @@ final class PacketDispatcher {
         if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
     }
 
-    private func flowKey(packet: Data, engine: String, outbound: Bool) -> String? {
+    private func flowKey(packet: Data, engineID: ObjectIdentifier,
+                         outbound: Bool) -> FlowKey? {
         guard let src = IPPrefix.source(of: packet),
               let srcPort = IPPrefix.sourcePort(of: packet),
               let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
-        let srcIP = IPPrefix.string(src)
-        guard let dst = IPPrefix.destination(of: packet) else { return nil }
-        let dstIP = IPPrefix.string(dst)
-        let localPort = outbound ? srcPort : dstPort
-        let remoteIP = outbound ? dstIP : srcIP
-        let remotePort = outbound ? dstPort : srcPort
-        return "\(engine)|\(proto)|\(localPort)|\(remoteIP)|\(remotePort)"
+              let proto = IPPrefix.ipProtocol(of: packet),
+              let dst = IPPrefix.destination(of: packet) else { return nil }
+        return FlowKey(engine: engineID, proto: proto,
+                       localPort: outbound ? srcPort : dstPort,
+                       remoteIP: outbound ? dst : src,
+                       remotePort: outbound ? dstPort : srcPort)
     }
 
-    private func setFlowKernelSource(_ key: String, _ src: UInt32) {
+    private func setFlowKernelSource(_ key: FlowKey, _ src: UInt32) {
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
         flowKernelSources[key] = src
     }
 
-    private func flowKernelSource(_ key: String) -> UInt32? {
+    private func flowKernelSource(_ key: FlowKey) -> UInt32? {
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
         return flowKernelSources[key]
     }
 
-    private func removeFlowKernelSource(_ key: String) {
+    private func removeFlowKernelSource(_ key: FlowKey) {
         flowSourceLock.lock(); defer { flowSourceLock.unlock() }
         flowKernelSources.removeValue(forKey: key)
     }
