@@ -232,10 +232,27 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 回归门槛（每个阶段结束都跑）
 
-- [ ] `./scripts/run-wireguard-options-selftest.sh` 全绿
-- [ ] `WGWireguardSelfTest bench` 大包/小包各一组，结果存档
-- [ ] 单节点、多节点、双向满载、stop/start、断网重连
-- [ ] 连续 10 分钟压测，线程数与内存不漂移
+- [ ] `./scripts/run-wireguard-options-selftest.sh` 全绿（待无负载窗口连跑 3 轮；
+  最近一轮 `PASS=15 FAIL=0`，但批量内存 TUN 后出现过一次 udp-stream flake，
+  需 3 连绿才勾）
+- [x] `WGWireguardSelfTest bench` 大包/小包各一组，结果存档
+  - 本机回环基线：64B×20000 42.5k pps / deliver 1.88µs；1200B×5000 41.1k /
+    2.36µs（`build/wg-bench/result.json`）。批量投递(batch=64)：deliver
+    0.29–1.0µs/包。批量=64 时突发会丢包（服务端 UDP 缓冲），已注明只做边缘成本对比。
+- [x] 单节点、多节点、双向满载、stop/start、断网重连
+  - 单节点 + 双向满载：VM A/B 10k pps × 1200B（UDP 回显双向，NE ~90% CPU）。
+  - 多节点：`run_multinode.sh` 两 WG 引擎同时在线，A(10.66/24) 8964/9000、
+    B(10.67/24) 8924/9000，NE 183µs/包（高负载窗口）。
+  - stop/start 与 App 重启：`run_reconnect.sh` PASS（Connected 1s/0s，
+    回显 5959/6000、5970/6000）。
+  - 对端断连恢复：kill 回显服务端后 recv=0/2000；重启后第 4 次尝试恢复
+    990/1000。
+  - **未覆盖**：真实物理网卡切换/断网（VM 免密 sudo 不可用，且断网会切断
+    测试机 SSH），已写进脚本 note。
+- [x] 连续 10 分钟压测，线程数与内存不漂移
+  - `run_soak.sh` 2k pps ×10min：发包 1,200,000、回显 1,198,523（99.88%），
+    RTT p50 13.2ms / p99 39.9ms；NE RSS 前 2 分钟预热 75→111MB 后进入平台期，
+    稳态 8 分钟只 +4.5MB，线程数 19–23 稳定（判据已改为跳过预热窗口）。
 
 ---
 

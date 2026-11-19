@@ -21,7 +21,7 @@ wait_status() { # wait_status <期望> <秒>
     [ "$(status)" = "$want" ] && return 0
     sleep 0.5
   done
-  echo "  (超时: $2s 内没到 $want，当前 $(status))"
+  echo "  (超时: $2s 内没到 ${want}，当前 $(status))"
   return 1
 }
 wait_route() { # wait_route <秒>：utun 上出现 10.66/24
@@ -44,7 +44,7 @@ traffic_ok() { # traffic_ok <最少recv比例> —— 失败重试 3 次（每�
       echo "PASS recv=$recv/$sent"
       return 0
     fi
-    echo "  第 $i 次回显不足 recv=$recv/$sent，2s 后重试"
+    echo "  第 $i 次回显不足 recv=$recv/${sent}，2s 后重试"
     sleep 2
   done
   echo "FAIL recv=$recv/$sent"
@@ -87,6 +87,37 @@ fi
 wait_route 20 || { echo "FAIL App 重启后 utun 没有 10.66/24 路由"; fail=1; }
 sleep 3
 traffic_ok || { dump_state; fail=1; }
+
+echo "--- 3) 对端断连恢复（kill 回显服务端 → 重启）"
+SERVER_BIN="$BASE/wg-server"
+SERVER_CFG="$BASE/server.json"
+pkill -f "sdp-e2e-wg/wg-server -config" 2>/dev/null
+sleep 3
+out=$(python3 "$BASE/traffic.py" 10.66.0.7 51889 1000 2 1200 2>/dev/null)
+recv=$(echo "$out" | sed -E 's/.*"recv": ([0-9]+).*/\1/')
+sent=$(echo "$out" | sed -E 's/.*"sent": ([0-9]+).*/\1/')
+if [ "${recv:-0}" -lt $(( ${sent:-1} / 5 )) ]; then
+  echo "PASS 对端断开期间回显基本为 0（recv=$recv/${sent}）"
+else
+  echo "FAIL 对端断开后仍收到 $recv/${sent}，说明流量没走隧道"; fail=1
+fi
+: > "$BASE/server.log"
+nohup "$SERVER_BIN" -config "$SERVER_CFG" >> "$BASE/server.log" 2>&1 &
+echo $! > "$BASE/server.pid"
+sleep 3
+recovered=0
+for i in $(seq 1 20); do
+  out=$(python3 "$BASE/traffic.py" 10.66.0.7 51889 1000 1 1200 2>/dev/null)
+  echo "$out" > "$BASE/reconnect-traffic.json"
+  recv=$(echo "$out" | sed -E 's/.*"recv": ([0-9]+).*/\1/')
+  sent=$(echo "$out" | sed -E 's/.*"sent": ([0-9]+).*/\1/')
+  if [ "${recv:-0}" -ge $(( ${sent:-1} * 95 / 100 )) ]; then
+    echo "PASS 对端恢复后回显恢复（第 $i 次尝试 recv=$recv/${sent}）"
+    recovered=1; break
+  fi
+  sleep 3
+done
+[ "$recovered" = "1" ] || { echo "FAIL 对端重启后 60s 内未恢复回显"; dump_state; fail=1; }
 
 echo "--- 收尾状态: $(status)"
 python3 - "$fail" "$BASE/reconnect-traffic.json" <<'PY'

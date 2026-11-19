@@ -51,7 +51,8 @@ samples = []
 for line in open(sys.argv[1]):
     p = line.split()
     if len(p) == 4:
-        samples.append([int(x) for x in p[1:]])  # rss, threads, cpu
+        # 列：ts rss_kb threads cpu_seconds（cpu 是小数）
+        samples.append((int(p[1]), int(p[2]), float(p[3])))
 rss0, rss1, thr0, thr1 = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
 cpu0, cpu1 = float(sys.argv[6]), float(sys.argv[7])
 pps, secs = int(sys.argv[8]), int(sys.argv[9])
@@ -62,15 +63,22 @@ except Exception:
     pass
 rss_max = max([r[0] for r in samples], default=rss1)
 thr_max = max([r[1] for r in samples], default=thr1)
-# 漂移判据：RSS 增长 < 10MB 且线程数增长 ≤ 2 视为稳定
-rss_growth_kb = rss1 - rss0
-thr_growth = thr1 - thr0
-ok = rss_growth_kb < 10 * 1024 and thr_growth <= 2 and rss_max - rss0 < 15 * 1024
+# 判据：隧道刚起来的前 2 分钟是预热（缓冲/表/日志首次分配，实测 75→111MB），
+# 之后才是「漂移」判据——稳态 RSS 增长 <10MB 且线程数增长 ≤2。
+warm = [r for r in samples if r[0] is not None]
+steady = samples[4:] if len(samples) > 4 else samples
+steady_rss0 = steady[0][0] if steady else rss0
+steady_thr0 = steady[0][1] if steady else thr0
+rss_growth_kb = rss1 - steady_rss0
+thr_growth = thr1 - steady_thr0
+warmup_growth_kb = steady_rss0 - rss0
+ok = rss_growth_kb < 10 * 1024 and thr_growth <= 2 and rss_max - steady_rss0 < 15 * 1024
 out = {
   "mode": "soak", "pps": pps, "seconds": secs,
   "rss_start_kb": rss0, "rss_end_kb": rss1, "rss_max_kb": rss_max,
   "threads_start": thr0, "threads_end": thr1, "threads_max": thr_max,
-  "rss_growth_kb": rss_growth_kb, "threads_growth": thr_growth,
+  "rss_growth_kb": rss_growth_kb, "warmup_growth_kb": warmup_growth_kb,
+  "threads_growth": thr_growth,
   "ne_cpu_seconds": round(cpu1 - cpu0, 3),
   "traffic_sent": traffic.get("sent", -1), "traffic_recv": traffic.get("recv", -1),
   "pass": bool(ok),

@@ -72,6 +72,30 @@ MAX_WAIT_MIN=60 scripts/wg-vm-ab/run_full_validation.sh \
 与「基线/当前交替 3 轮」A/B，输出中位数与降幅；负载一直不降就打印
 `ABORT` 并说明原因，不会编造数字。
 
+## 回归脚本
+
+```bash
+# 10 分钟稳定压测（RSS/线程数/CPU 漂移）
+scripts/wg-vm-ab/run_soak.sh build/vm-e2e/Products-final/Flame.app 2000 10
+
+# NE stop/start、App 重启、对端断连恢复
+scripts/wg-vm-ab/run_reconnect.sh build/vm-e2e/Products-final/Flame.app
+
+# 两个 WG 引擎同时在线（不同 allowedIPs）
+scripts/wg-vm-ab/run_multinode.sh build/vm-e2e/Products-final/Flame.app
+```
+
+已记录结果（2026-11-20，宿主高负载窗口，CPU 绝对值只作参考）：
+
+| 场景 | 结果 |
+|---|---|
+| soak 2k pps ×10min | 发出 1.2M、回显 99.88%；RSS 预热到 111MB 后 8 分钟只 +4.5MB；线程 19–23 稳定 |
+| stop/start + App 重启 | Connected 1s/0s；回显 5959/6000、5970/6000 |
+| 对端断连恢复 | 断开时 0/2000；重启服务端后第 4 次尝试恢复 990/1000 |
+| 多节点 | A 8964/9000、B 8924/9000；NE 183µs/包（两引擎合计） |
+
+未覆盖：真实物理网卡切换/断网（会切断测试机 SSH，且 VM 免密 sudo 不可用）。
+
 ## 注意
 
 - `profile-e2e.yaml` / `server.json` 里的密钥是**测试专用**，只能用于本机回显。
