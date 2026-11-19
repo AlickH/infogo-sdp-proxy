@@ -38,7 +38,7 @@ if [ "$FORCE" != "1" ]; then
     echo "  宿主 1min load=$L"
     awk -v a="$L" -v b="$MAX_LOAD" 'BEGIN{exit !(a<b)}' && break
     if [ "$waited" -ge $((MAX_WAIT_MIN * 60)) ]; then
-      echo "RESULT: ABORT 宿主负载持续 >= $MAX_LOAD（等了 ${MAX_WAIT_MIN}min），数据不可用，主动放弃"
+      echo "RESULT: ABORT 宿主负载持续 >= ${MAX_LOAD}（等了 ${MAX_WAIT_MIN}min），数据不可用，主动放弃"
       exit 3
     fi
     sleep 60; waited=$((waited + 60))
@@ -97,5 +97,5 @@ print(f"  120B@20kpps : base={med(bs)}µs → after={med(as_)}µs ({pct(med(bs),
 PY
 echo
 echo "RESULT_FULL selftest_rc=$rc_selftest log=$LOG"
-echo "=== 验证结束（selftest 若失败见日志 $LOG）"
+echo "=== 验证结束（selftest 若失败见日志 ${LOG}）"
 exit $rc_selftest
