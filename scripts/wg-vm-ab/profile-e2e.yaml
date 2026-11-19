@@ -1,0 +1,16 @@
+proxies:
+  - name: WGPERF
+    type: wireguard
+    endpoint: 127.0.0.1:51888
+    peerPublicKey: 6c0xIk/+iqDm8o6uEW3Z7r2C3tou2IYfIybSEodawio=
+    privateKey: kDF4Z2hD8l2U+4nKpiflPf+/bFGw1qT9i/cf6wuEM30=
+    address: 10.66.0.9/32
+    allowedIPs: 10.66.0.0/24
+    mtu: 1280
+    persistentKeepalive: 25
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [WGPERF]
+rules:
+  - MATCH,PROXY

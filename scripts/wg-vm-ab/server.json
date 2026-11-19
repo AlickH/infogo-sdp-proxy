@@ -1,0 +1,17 @@
+{
+ "impl": "standard",
+ "private_key": "0Hskp9bM3MAh60kDIW+pCBDLhx8YvZ2JfiWhUgolom8=",
+ "listen_port": 51888,
+ "peers": [
+  {
+   "public_key": "lXedbWuTjuj+1+QlRi/Kfif6w6RavfHz+lpFvWQnDCg=",
+   "allowed_ips": [
+    "10.66.0.9/32"
+   ]
+  }
+ ],
+ "echo_port": 51889,
+ "status_file": "/Users/test/sdp-e2e-wg/server-status.json",
+ "packet_log": "/Users/test/sdp-e2e-wg/server-packets.log",
+ "run_seconds": 3600
+}
