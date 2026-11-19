@@ -318,6 +318,7 @@ struct WGWireguardSelfTestMain {
             }
 
             let totalStart = DispatchTime.now().uptimeNanoseconds
+            var lastRecvNS = totalStart
             var sent = 0
             let deadline = Date().addingTimeInterval(Double(timeoutMS) / 1000.0)
             while received < count && Date() < deadline {
@@ -346,16 +347,23 @@ struct WGWireguardSelfTestMain {
                         let sentAt = sendTimes[Int(seq)]
                         guard sentAt != 0 else { continue } // 重复回显只算一次
                         sendTimes[Int(seq)] = 0
-                        rttUS.append(Double(DispatchTime.now().uptimeNanoseconds - sentAt) / 1000.0)
+                        let nowNS = DispatchTime.now().uptimeNanoseconds
+                        lastRecvNS = nowNS
+                        rttUS.append(Double(nowNS - sentAt) / 1000.0)
                         received += 1
                     }
                 }
                 if sent == count && received == idleBefore {
-                    // 全部发完且这一轮没有新回包：等最后一批
+                    // 全部发完且这一轮没有新回包：再等 300ms 仍没有就按丢包收尾，
+                    // 不干等满超时（丢 1 个包多花几十秒会把 pps 之外的东西也拖长）。
+                    if DispatchTime.now().uptimeNanoseconds - lastRecvNS > 300_000_000 { break }
                     Thread.sleep(forTimeInterval: 0.0005)
                 }
             }
             let totalNS = DispatchTime.now().uptimeNanoseconds - totalStart
+            // 丢包时不能用「等超时的总时长」算 pps（会把丢包算成慢），
+            // 用「首包发出 → 最后一个回包」的时长；waitedMS 单独报告等待代价。
+            let activeNS = received > 0 ? lastRecvNS - totalStart : totalNS
             let decAfter = TsbridgeWgDecryptedCount()
             let dropAfter = TsbridgeWgDroppedCount()
             let statsAfter = WGEngine.parseKV(TsbridgeWgStatsOn(handle))
@@ -369,12 +377,13 @@ struct WGWireguardSelfTestMain {
                 let idx = min(rttUS.count - 1, max(0, Int(Double(rttUS.count - 1) * p)))
                 return rttUS[idx]
             }
-            let pps = Double(count) / (Double(totalNS) / 1e9)
+            let pps = received > 0 ? Double(received) / (Double(activeNS) / 1e9) : 0
             let deliverUS = Double(deliverNS) / Double(max(1, count)) / 1000.0
             let caseResult: [String: Any] = [
                 "size": size, "count": count, "batch": batchSize, "received": received,
                 "lost": count - received,
                 "pps": pps, "deliverUsAvg": deliverUS,
+                "waitedMs": Double(totalNS) / 1e6,
                 "rttP50us": percentile(0.5), "rttP99us": percentile(0.99),
                 "encryptedDelta": decAfter - decBefore,
                 "outDroppedDelta": dropAfter - dropBefore,
