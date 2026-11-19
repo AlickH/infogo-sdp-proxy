@@ -228,12 +228,17 @@ func (d *wgPacketDevice) Read(bufs [][]byte, sizes []int, offset int) (int, erro
 	case pkt = <-d.in:
 	}
 	count := 0
-	for count < limit {
+	for {
 		if len(pkt) > 0 {
 			sizes[count] = copy(bufs[count][offset:], pkt)
 			count++
 		}
-		pkt = nil
+		// 必须先判满再取下一个：先取再判会把「多取的这一个包」丢掉
+		// （Go 单测 TestWgPacketDeviceBatchReadNoLoss 抓到过：每个读满的
+		// 批次泄漏 1 个包，100 包冻结成死等）。
+		if count >= limit {
+			return count, nil
+		}
 		select {
 		case <-d.closed:
 			return count, nil
@@ -242,7 +247,6 @@ func (d *wgPacketDevice) Read(bufs [][]byte, sizes []int, offset int) (int, erro
 			return count, nil
 		}
 	}
-	return count, nil
 }
 
 // Write 由 wireguard-go 的接收协程调用，必须线程安全。

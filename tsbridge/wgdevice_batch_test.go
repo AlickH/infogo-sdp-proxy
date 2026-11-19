@@ -92,3 +92,45 @@ func (d *wgPacketDevice) enqueueCopy(pkt []byte) error {
 		return errors.New("queue full")
 	}
 }
+
+// 批量读不能丢包：入队 100 个带序号的小包，循环 Read 直到取满，
+// 序号集合必须完整（回归：selftest 的 udp-stream 曾少量丢包）。
+func TestWgPacketDeviceBatchReadNoLoss(t *testing.T) {
+	d := newWgPacketDevice()
+	defer d.Close()
+	const total = 100
+	for i := 0; i < total; i++ {
+		pkt := make([]byte, 40)
+		pkt[0] = 0x45
+		pkt[1] = byte(i)
+		if err := d.enqueueCopy(pkt); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+	bufs := make([][]byte, wgBatchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, 2048)
+	}
+	sizes := make([]int, wgBatchSize)
+	seen := map[byte]bool{}
+	rounds := 0
+	for len(seen) < total {
+		rounds++
+		if rounds > 20 {
+			t.Fatalf("Read 循环 %d 轮仍未取满（已取 %d/%d）", rounds, len(seen), total)
+		}
+		n, err := d.Read(bufs, sizes, 0)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if n == 0 {
+			t.Fatalf("Read 返回 0（还有 %d 个未取）", total-len(seen))
+		}
+		for i := 0; i < n; i++ {
+			seen[bufs[i][1]] = true
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("只取到 %d/%d 个包", len(seen), total)
+	}
+}
