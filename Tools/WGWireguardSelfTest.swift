@@ -36,6 +36,18 @@ struct WGWireguardSelfTestMain {
                 exit(2)
             }
             code = runEcho(configPath: args[2], specPath: args[3])
+        case "hold":
+            // 只把设备拉起来并保持 N 秒，不跑探针：给外部脚本一个「活着的
+            // 生产客户端」，用于注入握手包/抓取其回包（cookie 路径 E2E）。
+            // 第 4 个参数是可选的日志过滤子串：只回显命中的 wireguard-go
+            // 日志（最多 3 条），避免 under-load 灌包产生的海量日志把
+            // stdout 管道写满、进程卡死。
+            guard args.count >= 4 else {
+                FileHandle.standardError.write(Data("hold 模式需要 <config.json> <seconds> [log-filter]\n".utf8))
+                exit(2)
+            }
+            code = runHold(configPath: args[2], seconds: Double(args[3]) ?? 5,
+                           logFilter: args.count >= 5 ? args[4] : nil)
         default:
             FileHandle.standardError.write(Data("未知模式 \(mode)\n".utf8))
             exit(2)
@@ -289,6 +301,70 @@ struct WGWireguardSelfTestMain {
                     "droppedCount": TsbridgeWgDroppedCount()])
         engine.stop()
         return pass ? 0 : 1
+    }
+
+    /// `hold` 模式：启动生产 WGEngine 并保持设备在线 N 秒。
+    ///
+    /// 它本身不做任何断言，作用是给脚本一个可以灌包的真实客户端：
+    ///   - 打印 `LISTEN_PORT <port>`（UAPI 的 listen_port，listen_port=0 时
+    ///     是内核实际分配的端口），脚本据此往该端口发伪造握手包；
+    ///   - 把 wireguard-go 日志里命中 `logFilter` 的行打出来（最多 3 条），
+    ///     便于断言 cookie 路径确实被触发（"Sending cookie response ..."）。
+    ///     under-load 时每条被拒握手都会产生一行日志，全量回显会把 stdout
+    ///     管道写满，所以这里必须限流。
+    static func runHold(configPath: String, seconds: Double, logFilter: String?) -> Int32 {
+        guard let config = readJSON(configPath) else {
+            warn("hold: 读配置失败")
+            return 2
+        }
+        let handle: Int32 = TsbridgeWgNewDevice()
+        currentHandle = handle
+        let engine = WGEngine(name: "hold", handle: handle)
+        var startError: Error?
+        let sem = DispatchSemaphore(value: 0)
+        engine.start(config: config) { err in
+            startError = err
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        if let startError {
+            print("FAIL hold/start \(startError.localizedDescription)")
+            fflush(stdout)
+            engine.stop()
+            return 1
+        }
+        print("PASS hold/start")
+        let status = TsbridgeWgStatusOn(handle)
+        var listenPort = 0
+        for line in status.split(separator: "\n") where line.hasPrefix("listen_port=") {
+            listenPort = Int(line.dropFirst("listen_port=".count)) ?? 0
+        }
+        print("LISTEN_PORT \(listenPort)")
+        print("--- client-status ---")
+        print(status, terminator: status.hasSuffix("\n") ? "" : "\n")
+        fflush(stdout)
+
+        var emitted = 0
+        func emitFiltered() {
+            guard emitted < 3 else { return }
+            for line in TsbridgeWgDrainLog().split(separator: "\n") {
+                guard emitted < 3 else { break }
+                if let logFilter, !line.contains(logFilter) { continue }
+                print("WGLOG \(line)")
+                emitted += 1
+            }
+            fflush(stdout)
+        }
+        let deadline = Date().addingTimeInterval(max(0, seconds))
+        while Date() < deadline {
+            emitFiltered()
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        engine.stop()
+        emitFiltered()
+        print("DONE hold")
+        fflush(stdout)
+        return listenPort == 0 ? 1 : 0
     }
 
     nonisolated(unsafe) static var currentHandle: Int32 = 0

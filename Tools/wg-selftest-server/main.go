@@ -30,6 +30,8 @@
 //	  "peers": [{"public_key": "<base64>", "preshared_key": "<base64>",
 //	             "allowed_ips": ["10.66.0.9/32"]}],
 //	  "amnezia": {"jc": "6", "jmin": "40", ...},   // UAPI 原样键值
+//	                                             // （header_protection_key 要 hex，
+//	                                             //  不是 Swift 配置里的 base64）
 //	  "echo_port": 7801,
 //	  "status_file": "/tmp/wg-status.json",
 //	  "packet_log": "/tmp/wg-packets.log",
@@ -458,6 +460,20 @@ func runServer(cfg *serverConfig) error {
 	}
 	device.Up()
 	defer device.Close()
+
+	// AmneziaWG 的 s1-s4 是 IpcSet 才生效的，而 TUN reader 在 NewDevice 时
+	// 已经启动：它每一轮循环开头把 `paddings.transport`（s4）快照成 offset，
+	// 然后阻塞在 Read。NewDevice → IpcSet 之间那第一轮拿到的 offset 是 0，
+	// 于是 IpcSet 之后到达的第一个待发明文包会按 s4=0 落位、不带传输前缀，
+	// 对端（按 s4>0 解析）会把它丢掉。
+	//
+	// 这里在 IpcSet + Up 之后塞一个 1 字节无效 IP 包（版本号 0，会被
+	// RoutineReadFromTUN 直接 continue），让 reader 消费掉第一轮、进入下一
+	// 轮时重新加载 s4。tsbridge 的 wgPacketDevice.primeTUNReader 是同一原因。
+	select {
+	case tunDev.toPeer <- []byte{0x00}:
+	default:
+	}
 
 	logger.Printf("ready impl=%s listen_port=%d peers=%d echo_port=%d amnezia=%v",
 		deviceName, cfg.ListenPort, len(cfg.Peers), cfg.EchoPort, cfg.Amnezia)
