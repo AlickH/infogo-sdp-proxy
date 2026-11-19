@@ -54,14 +54,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     /// 当前 VMess 实现没有接的 TLS/transport 修饰器。
     /// 这些字段一旦存在，节点就不是普通 VMess；忽略它们会静默走错握手，
     /// 所以 supports()/init 必须明确拒绝。`reality-opts` / `shadow-tls-opts` /
-    /// `restls-opts` / `tlsmirror-opts` 已接线（见 `realityConfig` /
-    /// `shadowTLSError` / `restlsError` / `tlsMirrorError`）。
+    /// `restls-opts` / `tlsmirror-opts` / `jls-opts` 已接线（见 `realityConfig` /
+    /// `shadowTLSError` / `restlsError` / `tlsMirrorError` / `jlsError`）。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["jls-opts"]
-        for key in mapKeys {
-            if let value = maps[key], !value.isEmpty { return key }
-        }
+        // 平铺的 `jls` 没有语义（mihomo 的字段是 `jls-opts`），按未支持修饰器
+        // 拒绝，与 VLESS/Trojan 同一套文案。
         let flatKeys = ["jls", "ech"]
         for key in flatKeys where config.bool(key) { return key }
         if config.bool("mux") { return "mux" }
@@ -237,6 +235,67 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if let fingerprint = config["client-fingerprint"],
            !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty {
             return "TLSMirror 的 client-fingerprint 未实现（载体是 BoringSSL，不是 uTLS）"
+        }
+        return nil
+    }
+
+    /// JLS（`jls-opts`）的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// 与 VLESS/Trojan 的 JLS 接线同一语义：JLS 接管节点的 TLS 外层（必须
+    /// `tls: true`），之后 ws/grpc/h2/http/httpupgrade 照常封装（它们只认
+    /// 字节流）。明确拒绝（依据见 `ne/Proxy/Core/JLS.swift` 顶部与
+    /// mihomo v1.19.34）：
+    ///   - 与 ShadowTLS / Restls / TLSMirror / REALITY 叠加：mihomo 客户端
+    ///     `adapter/outbound/vmess.go` 把 ShadowTLS/Restls/JLS/REALITY/TLSMirror
+    ///     放进同一个 `securityModes` 列表，长度 > 1 直接报
+    ///     "security modes are mutually exclusive"；五者都取代外层 TLS。
+    ///   - mTLS/ECH/pinning/name-cert-verify：这些是 BoringTLS 的自定义
+    ///     ClientHello，JLS 的 TLS 1.3 由自写 plain 引擎完成；ECH 还会被
+    ///     jls-tls 直接拒绝（"tls: jls cannot be used with encrypted client hello"）。
+    ///   - mKCP / Mekya：mihomo 客户端对 `network: mkcp|kcp` 与这些安全模式
+    ///     组合直接报 "<mode> only supports TCP transports"；服务端同样把 JLS
+    ///     标成 tcpOnlySecurityMode（mkcp-config 与它组合直接拒绝）。Mekya 的
+    ///     传输层自带 HTTPS 会话（URLSession/HTTP2），也没有 JLS 位置。
+    ///   - gRPC 连接池：池的建连工厂走 ProxyTransport，JLS 是另一条 TLS 路径。
+    static func jlsError(config: [String: String],
+                         maps: [String: [String: String]],
+                         reality: RealityConfig?) -> String? {
+        let parsed = JLSClientOptions.parse(config: config, maps: maps)
+        if let error = parsed.error { return "jls-opts 配置无效：\(error)" }
+        guard parsed.options != nil else { return nil }
+        if !config.bool("tls") {
+            return "jls-opts 需要 tls: true（JLS 取代节点的 TLS 层）"
+        }
+        if ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "").options != nil {
+            return "JLS 与 ShadowTLS 互斥（两者都取代 TLS 外层）"
+        }
+        if RestlsClientOptions.parse(config: config, maps: maps).options != nil {
+            return "JLS 与 Restls 互斥（两者都取代 TLS 外层）"
+        }
+        if TLSMirrorClientOptions.parse(config: config, maps: maps).options != nil {
+            return "JLS 与 TLSMirror 互斥（两者都是外层 TLS 安全模式）"
+        }
+        if reality != nil || config.bool("reality") || maps["reality-opts"] != nil {
+            return "JLS 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.needsBoringTLS {
+            return "JLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加（JLS 的"
+                + " TLS 1.3 由自写 plain 引擎完成，且 ECH 与 JLS 不兼容）"
+        }
+        let network = (config["network"] ?? "tcp").lowercased()
+        if MKCP.isKCPNetwork(network) {
+            return "JLS 与 mKCP 互斥（mihomo：JLS only supports TCP transports）"
+        }
+        if Mekya.isMekyaNetwork(network) {
+            return "JLS 与 Mekya 互斥（JLS 只支持 TCP 传输；Mekya 自带 HTTPS 会话）"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "JLS + gRPC 连接池未实现（池的建连工厂走 ProxyTransport，"
+                + "JLS 是另一条 TLS 路径）"
         }
         return nil
     }
@@ -436,6 +495,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                reality: reality) != nil {
             return false
         }
+        if Self.jlsError(config: config, maps: maps, reality: reality) != nil {
+            return false
+        }
         if reality != nil {
             guard network == "tcp" || network.isEmpty else { return false }
             if tlsModifiers.needsBoringTLS { return false }
@@ -541,6 +603,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let restls: RestlsClientOptions?
     /// TLSMirror 外层（nil = 普通系统 TLS / BoringTLS / REALITY / ShadowTLS / Restls 路径）。
     private let tlsMirror: TLSMirrorClientOptions?
+    /// JLS 外层（nil = 普通系统 TLS / BoringTLS / REALITY / ShadowTLS / Restls /
+    /// TLSMirror 路径）。
+    private let jls: JLSClientOptions?
     /// network=kcp 的 mKCP 参数（nil = 不是 mKCP 节点，或参数不合法）。
     private let mkcpOptions: MKCPOptions?
     /// network=mekya 的 Mekya 参数（nil = 不是 mekya 节点，或参数不合法）。
@@ -568,6 +633,8 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.restls = restlsParsed.options
         let tlsMirrorParsed = TLSMirrorClientOptions.parse(config: config, maps: maps)
         self.tlsMirror = tlsMirrorParsed.options
+        let jlsParsed = JLSClientOptions.parse(config: config, maps: maps)
+        self.jls = jlsParsed.options
         let grpcRejection = network == "grpc"
             ? GRPCOptions.make(config: config, maps: maps).rejection : nil
         let wsError = network == "ws"
@@ -623,6 +690,9 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         } else if let tlsMirrorError = Self.tlsMirrorError(
             config: config, maps: maps, reality: realityValue) {
             self.configError = "vmess \(tlsMirrorError)"
+        } else if let jlsError = Self.jlsError(
+            config: config, maps: maps, reality: realityValue) {
+            self.configError = "vmess \(jlsError)"
         } else if let kcpError = mkcp.error {
             self.configError = kcpError
         } else if let mekyaError = mekya.error {
@@ -937,6 +1007,18 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                 completion: completion)
             return
         }
+        // JLS：与 Restls / ShadowTLS / TLSMirror 同一位置，取代节点的 TLS 外层
+        //（五者互斥，见 `jlsError`）。JLS 的认证在 TLS 1.3 握手层（ClientHello /
+        // ServerHello.random），握手后**仍是普通 TLS 记录层**，所以之后的
+        // ws/grpc/h2/http/httpupgrade 与普通 TLS 路径共用 wrapTransport。
+        // SNI 必须等于服务端 `jls-config.sni`（未配置时是 `jls-config.dest`
+        // 的主机名），否则服务端认证失败并回落伪装站点、客户端明确报
+        // 「JLS 认证失败」。
+        if let jls {
+            openJLSTunnel(built: built, options: jls, queue: queue,
+                          completion: completion)
+            return
+        }
         // Restls：取代普通 TLS 作为外层；之后照常套 ws/grpc/h2/http/
         // httpupgrade（与 ShadowTLS/REALITY 路径同一结构：传输层只认字节流）。
         if let restls {
@@ -1054,6 +1136,78 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                 // ws 的 Host 与 h2/grpc 的 :scheme 语义（不会再套 TLS）。
                 let transportTLS = ProxyTLS(serverName: carrier.serverName,
                                             skipVerify: carrier.skipVerify,
+                                            alpn: [])
+                self.wrapTransport(base: base, tls: transportTLS,
+                                   handshake: built.handshake, queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        base.cancel()
+                        completion(.failure(e))
+                    case .success(let (inner, remainingHandshake)):
+                        self.sendHandshake(inner: inner,
+                                           remaining: remainingHandshake) { error in
+                            if let error {
+                                inner.cancel()
+                                completion(.failure(error))
+                                return
+                            }
+                            completion(.success(self.makeTunnel(stream: inner,
+                                                                built: built)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// JLS 外层握手的 TLS 参数：与普通 TLS 路径同一套推导（JLS 认证只与
+    /// 实际发出的 ClientHello 字节有关，与 ALPN 无关；这里对齐 mihomo vmess
+    /// 客户端按 network 选 ALPN 的行为）。
+    ///   - grpc/h2 请求 h2；http（HTTP/1.1 obfs）与 httpupgrade 请求 http/1.1；
+    ///   - ws 没有显式 SNI 时用 ws headers 的 Host 作为 SNI（mihomo vmess 的
+    ///     ws 分支同样用 servername || ws Host header 决定握手目标名）。
+    private func jlsHandshakeTLS() -> ProxyTLS {
+        var tls = ProxyTLS.from(config: config, server: server, maps: maps)
+        switch network {
+        case "grpc", "h2":
+            tls.alpn = ["h2"]
+        case "http", "httpupgrade":
+            tls.alpn = ["http/1.1"]
+        case "ws":
+            if let hostHeader = WebSocketOptions.hostHeader(config: config,
+                                                            maps: maps) {
+                tls.serverName = hostHeader
+            }
+        default:
+            break
+        }
+        return tls
+    }
+
+    /// JLS：与 mihomo vmess inbound 的 `jls-config` 建链。
+    ///
+    /// JLS 是「真 TLS 1.3 握手 + ClientHello/ServerHello.random 的 AES-256-GCM
+    /// 认证」（见 JLS.swift 文件头），握手完成后这条流上是普通 TLS 记录层，
+    /// 所以 `wrapTransport` 用一份只带 SNI/skip 的 ProxyTLS 保持 ws Host 与
+    /// h2/grpc 的 :scheme 语义（不会再套 TLS），与 ShadowTLS 路径同一结构。
+    private func openJLSTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        options: JLSClientOptions, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        let handshakeTLS = jlsHandshakeTLS()
+        let sni = handshakeTLS.serverName.isEmpty ? server : handshakeTLS.serverName
+        JLSStream(host: server, port: port, sni: sni,
+                  username: options.username, password: options.password,
+                  alpn: handshakeTLS.alpn) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                let transportTLS = ProxyTLS(serverName: sni,
+                                            skipVerify: handshakeTLS.skipVerify,
                                             alpn: [])
                 self.wrapTransport(base: base, tls: transportTLS,
                                    handshake: built.handshake, queue: queue) { wrapped in
