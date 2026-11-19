@@ -1,0 +1,24 @@
+proxies:
+  - name: WG-A
+    type: wireguard
+    endpoint: 127.0.0.1:52888
+    peerPublicKey: IOH/19O38Gs2hyHZjw8zKMabuLRS4IefuAEA3dDWWxA=
+    privateKey: QJJ5mc7DRFd6YArO7sQekDfM2z4H7ioa6oFMmFB1xW0=
+    address: 10.66.0.9/32
+    allowedIPs: 10.66.0.0/24
+    mtu: 1280
+    persistentKeepalive: 25
+  - name: WG-B
+    type: wireguard
+    endpoint: 127.0.0.1:53888
+    peerPublicKey: h+5hCRdCmYbNL5CCp12Tc2XVvKgQsIH8IycwKcA7GzM=
+    privateKey: oH/RV2/VucJz+QUnkUIKMXtXX7YHmSt/nvtvWft1N1g=
+    address: 10.67.0.9/32
+    allowedIPs: 10.67.0.0/24
+    mtu: 1280
+    persistentKeepalive: 25
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [WG-A, WG-B]
+rules: []
