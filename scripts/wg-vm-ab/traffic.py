@@ -20,7 +20,9 @@ def main():
     sock.setblocking(False)
     sent = 0
     recv = 0
-    seen = set()
+    # seq → 发送时刻（秒）。回包时算 RTT，用于 P99（吞吐相同时延迟先坏）。
+    sent_at = {}
+    rtts = []
     start = time.time()
     batch = max(1, pps // 100)
     interval = batch / float(pps)
@@ -31,6 +33,7 @@ def main():
             payload = n.to_bytes(8, "big") + b"\x5a" * (size - 8)
             try:
                 sock.sendto(payload, (dst, port))
+                sent_at[n] = time.time()
             except OSError:
                 pass
             sent += 1
@@ -43,19 +46,28 @@ def main():
                 break
             if len(data) >= 8:
                 seq = int.from_bytes(data[:8], "big")
-                if seq not in seen:
-                    seen.add(seq)
+                if seq in sent_at:
+                    rtts.append((time.time() - sent_at.pop(seq)) * 1000.0)
                     recv += 1
         next_at += interval
         delay = next_at - time.time()
         if delay > 0:
             time.sleep(delay)
     elapsed = time.time() - start
+    rtts.sort()
+
+    def pct(p):
+        if not rtts:
+            return -1.0
+        idx = min(len(rtts) - 1, max(0, int((len(rtts) - 1) * p)))
+        return round(rtts[idx], 1)
+
     print(json.dumps({"dst": dst, "port": port, "size": size,
                       "pps_target": pps, "seconds": secs,
                       "sent": sent, "recv": recv,
                       "pps_actual": round(sent / elapsed, 1),
-                      "elapsed": round(elapsed, 3)}))
+                      "elapsed": round(elapsed, 3),
+                      "rtt_p50_ms": pct(0.5), "rtt_p99_ms": pct(0.99)}))
     return 0 if recv > 0 else 1
 
 if __name__ == "__main__":

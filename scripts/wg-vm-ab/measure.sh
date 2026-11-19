@@ -48,6 +48,8 @@ out = {
   "sent": t["sent"], "recv": t["recv"], "pps_actual": t["pps_actual"],
   "ne_cpu_seconds": round(delta, 3),
   "ne_us_per_packet": round(per_pkt, 2),
+  "rtt_p50_ms": t.get("rtt_p50_ms", -1),
+  "rtt_p99_ms": t.get("rtt_p99_ms", -1),
   "server_decrypted_delta": d("decrypted_packets"),
   "server_echoed_delta": d("echoed_packets"),
 }
