@@ -16,7 +16,9 @@ import Network
 ///
 /// REALITY 是「取代 TLS 的外层」：自写 TLS 1.3 握手（RealityTLS.mm）之后，
 /// 字节流照常交给 TransportLayer，所以 REALITY 可叠 tcp/ws/grpc/h2/httpupgrade，
-/// 只有 QUIC（UDP + 独立的 TLS 1.3）与它互斥。ALPN 按 network 决定：
+/// 只有 QUIC（UDP + 独立的 TLS 1.3）与它互斥。Restls / ShadowTLS 是同一位置的
+/// 另一种外层：真实 TLS 1.3 握手对象是伪装站点，握手后是 Restls / ShadowTLS
+/// 记录层，同样可叠 tcp/ws/grpc/h2/httpupgrade。ALPN 按 network 决定：
 /// ws/httpupgrade 请求 http/1.1、grpc/h2 请求 h2。
 ///
 /// `client-fingerprint` 不实现：系统 TLS 无法定制 ClientHello；REALITY 的
@@ -34,15 +36,15 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     /// 普通 Trojan，静默忽略会按错误握手连接。
     ///
     /// 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify）已由 BoringTLSStream
-    /// 实现，不在这里；REALITY 与 ShadowTLS 已接线；Restls/JLS/TLSMirror 以及
-    /// mux 仍然明确拒绝。
+    /// 实现，不在这里；REALITY / ShadowTLS / Restls 已接线；JLS/TLSMirror
+    /// 以及 mux 仍然明确拒绝。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["restls-opts", "jls-opts", "tlsmirror-opts", "mux"]
+        let mapKeys = ["jls-opts", "tlsmirror-opts", "mux"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
-        let flatKeys = ["restls", "jls", "tlsmirror", "ech", "mux"]
+        let flatKeys = ["jls", "tlsmirror", "ech", "mux"]
         for key in flatKeys where config.bool(key) { return key }
         return nil
     }
@@ -79,6 +81,49 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         if network == "grpc",
            TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
             return "ShadowTLS + gRPC 连接池未实现"
+        }
+        return nil
+    }
+
+    /// Restls 的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// Trojan 天生是 TLS 协议，Restls 直接取代那层 TLS（不需要 `tls: true`，
+    /// mihomo 的 trojan 也没有 tls 开关）；握手后 tcp/ws/grpc/h2/httpupgrade
+    /// 都与普通 TLS 路径共用同一套 TransportLayer 封装。明确拒绝：
+    ///   - 与 ShadowTLS / REALITY 叠加（都是外层 TLS 安全模式）；
+    ///   - mTLS/ECH/pinning/name-cert-verify（这些是 BoringTLS 的自定义
+    ///     ClientHello，Restls 的 TLS 1.3 由自写 plain 引擎完成）；
+    ///   - QUIC（UDP + 独立 TLS 1.3，Restls 是 TCP 上的 TLS 1.3 替代）；
+    ///   - 节点级网络选项（interface-name/ip-version：Restls 自己建 socket）；
+    ///   - gRPC 连接池（池的建连工厂走 ProxyTransport，Restls 是另一条 TLS 路径）。
+    static func restlsError(config: [String: String],
+                            maps: [String: [String: String]],
+                            reality: RealityConfig?, network: String,
+                            tls: ProxyTLS) -> String? {
+        let parsed = RestlsClientOptions.parse(config: config, maps: maps)
+        if let error = parsed.error { return "restls-opts 配置无效：\(error)" }
+        guard parsed.options != nil else { return nil }
+        if ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "").options != nil {
+            return "Restls 与 ShadowTLS 互斥（两者都取代 TLS 外层）"
+        }
+        if reality != nil {
+            return "Restls 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        if tls.needsBoringTLS {
+            return "Restls 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        }
+        if network == "quic" {
+            return "Restls 是 TCP 上的 TLS 1.3 替代，不支持 network=quic"
+        }
+        if NetOptions.parse(config: config).options.hasOptions {
+            return "Restls 的连接由 RestlsStream 自己建立，"
+                + "无法应用网络选项（interface-name/ip-version）"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "Restls + gRPC 连接池未实现（池的建连工厂走 ProxyTransport，"
+                + "Restls 是另一条 TLS 路径）"
         }
         return nil
     }
@@ -166,6 +211,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                           network: network, tls: tls) != nil {
             return false
         }
+        if restlsError(config: config, maps: maps, reality: reality,
+                       network: network, tls: tls) != nil {
+            return false
+        }
         return true
     }
 
@@ -184,6 +233,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let configError: String?
     /// ShadowTLS v3 外层（nil = 普通系统 TLS/BoringTLS/REALITY 路径）。
     private let shadowTLS: ShadowTLSClientOptions?
+    /// Restls 外层（nil = 普通系统 TLS/BoringTLS/REALITY/ShadowTLS 路径）。
+    private let restls: RestlsClientOptions?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -209,8 +260,15 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let shadowError = Self.shadowTLSError(config: config, maps: maps,
                                               reality: realityValue,
                                               network: networkValue, tls: tlsValue)
+        let restlsParsed = RestlsClientOptions.parse(config: config, maps: maps)
+        self.restls = restlsParsed.options
+        let restlsError = Self.restlsError(config: config, maps: maps,
+                                           reality: realityValue,
+                                           network: networkValue, tls: tlsValue)
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "trojan 暂不支持修饰器 \(modifier)"
+        } else if let restlsError {
+            self.configError = "trojan \(restlsError)"
         } else if let shadowError {
             self.configError = "trojan \(shadowError)"
         } else if let netError = netParsed.error {
@@ -269,10 +327,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
     /// connectOver 只覆盖 network=tcp 的普通 TLS trojan；ws/grpc/h2/quic、
-    /// REALITY、ShadowTLS 与通用 TLS 修饰器都另开连接，明确不支持链式。
+    /// REALITY、ShadowTLS、Restls 与通用 TLS 修饰器都另开连接，明确不支持链式。
     var supportsChaining: Bool {
         guard network == "tcp" || network.isEmpty else { return false }
-        guard reality == nil, shadowTLS == nil,
+        guard reality == nil, shadowTLS == nil, restls == nil,
               !tls.needsBoringTLS, tls.configError == nil else {
             return false
         }
@@ -312,6 +370,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             base.cancel()
             completion(.failure(DialerError.badConfig(
                 "trojan ShadowTLS 暂不支持链式拨号（它自己开裸 socket 做握手）")))
+            return
+        }
+        guard restls == nil else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan Restls 暂不支持链式拨号（它自己开裸 socket 做 TLS 1.3 握手）")))
             return
         }
         if tls.needsBoringTLS || tls.configError != nil {
@@ -452,6 +516,16 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
+        // Restls：取代 Trojan 天生那层 TLS（与 ShadowTLS 同一位置，两者互斥，
+        // 见 restlsError）。外层是与伪装站点（mihomo listener 的 res-tls.dest）
+        // 的真实 TLS 1.3 握手，之后字节流上是 Restls 记录层；ws/grpc/h2/
+        // httpupgrade 与普通 TLS 路径共用同一套 wrapTransportAndSend 封装。
+        if let restls {
+            openRestlsStream(header: header, config: restls,
+                             queue: queue, completion: completion)
+            return
+        }
+
         // ShadowTLS v3：取代普通 TLS 作为外层，之后照常套 ws/grpc/h2/httpupgrade。
         if let shadowTLS {
             openShadowStream(header: header, config: shadowTLS,
@@ -527,9 +601,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     /// 在已就绪的外层字节流上套传输层（httpupgrade / ws / grpc / h2），
     /// 然后发 Trojan 密码头与 CONNECT 目标。
     ///
-    /// 三个外层形态共用：普通 TLS（ProxyTransport）、ShadowTLS v3（握手后是
-    /// ShadowTLS 记录层）、REALITY（握手后是自写 TLS 记录层）。传输层只认
-    /// 「字节流」，与谁实现的 TLS 无关，所以不复制三份封装代码。
+    /// 四个外层形态共用：普通 TLS（ProxyTransport）、ShadowTLS v3（握手后是
+    /// ShadowTLS 记录层）、Restls（握手后是 Restls 记录层）、REALITY（握手后是
+    /// 自写 TLS 记录层）。传输层只认「字节流」，与谁实现的 TLS 无关，所以不复制
+    /// 四份封装代码。
     private func wrapTransportAndSend(conn: ProxyStream, header: Data, sni: String,
                                       queue: DispatchQueue,
                                       completion: @escaping @Sendable
@@ -621,6 +696,30 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             }
             self.wrapTransportAndSend(conn: adapter, header: header, sni: sni,
                                       queue: queue, completion: completion)
+        }
+    }
+
+    /// Restls：外层握手到伪装站点（mihomo listener 的 `res-tls.dest`），
+    /// 握手后是 Restls 记录层；ws/grpc/h2/httpupgrade 与普通 TLS 路径共用
+    /// 同一套 TransportLayer 封装。
+    private func openRestlsStream(header: Data, config restls: RestlsClientOptions,
+                                  queue: DispatchQueue,
+                                  completion: @escaping @Sendable
+                                  (Result<ProxyStream, Error>) -> Void) {
+        // 与 AnyTLS 接线一致：sni 缺省（IP 节点）时用 server。
+        let sni = tls.serverName.isEmpty ? server : tls.serverName
+        RestlsStream(host: server, port: port, sni: sni, options: restls,
+                     alpn: RestlsClientOptions.handshakeALPN(config: self.config),
+                     skipVerify: tls.skipVerify, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                self.wrapTransportAndSend(conn: base, header: header, sni: sni,
+                                          queue: queue, completion: completion)
+            }
         }
     }
 

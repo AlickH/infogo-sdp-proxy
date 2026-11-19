@@ -149,6 +149,27 @@ struct RestlsClientOptions: Sendable, Equatable {
         }
     }
 
+    /// 外层 TLS 握手请求的 ALPN（mihomo `vmess.TLSConfig.NextProtos` 的语义）。
+    ///
+    /// Restls 的外层 TLS 对象是伪装目标站点（mihomo listener 的 `res-tls.dest`）：
+    /// 协商结果既不参与 Restls 记录层、也不影响内层 ws/grpc/h2 传输，所以这里
+    /// 只保持与 mihomo 相同的握手形态——ws/httpupgrade 请求 http/1.1，
+    /// grpc/h2/xhttp 请求 h2，其余（tcp）用节点配置的 alpn（缺省不请求）。
+    static func handshakeALPN(config: [String: String]) -> [String] {
+        let network = (config["network"] ?? "tcp").lowercased()
+        switch network {
+        case "ws", "httpupgrade":
+            return ["http/1.1"]
+        case "grpc", "h2", "xhttp":
+            return ["h2"]
+        default:
+            return (config["alpn"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+    }
+
     struct ScriptError: LocalizedError {
         let message: String
         var errorDescription: String? { message }
