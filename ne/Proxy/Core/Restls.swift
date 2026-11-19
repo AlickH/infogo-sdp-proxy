@@ -525,9 +525,13 @@ enum RestlsLog {
         return FileHandle(forWritingAtPath: path)
     }()
 
+    /// 单调时钟（µs），用于记录级排障时对齐两端时间线。0 表示进程启动时刻。
+    private static let epochUptime = ProcessInfo.processInfo.systemUptime
+
     static func write(_ message: String) {
         guard let handle else { return }
-        let line = "[restls] " + message + "\n"
+        let micros = Int((ProcessInfo.processInfo.systemUptime - epochUptime) * 1_000_000)
+        let line = "[restls] t=\(micros)us " + message + "\n"
         if let data = line.data(using: .utf8) { handle.write(data) }
     }
 }

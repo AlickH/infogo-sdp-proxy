@@ -22,16 +22,24 @@
 #      restls 伪装目标证书校验失败（skip-cert-verify=false）。
 #   6. 默认路径回归：不带 obfs 的普通 ss / snell 仍能回显。
 #
-# ⚠ 已知上游限制（[!]，见 CHECKLIST）：mihomo snell inbound 的 `res-tls` +
-# **默认 restls-script**（带 `<1` 命令：250?100<1,350~100<1,...）在「连接建立后
-# 立即发请求 + 数据」的 Snell 客户端上有概率失败：mihomo 侧 snell AEAD 读失败后
-# 回 CommandError(Remote EOF)。实测 snell+restls 直连压测 20 次失败 7 次；
-# 同一客户端、同一服务端的 snell+jls / snell+plain 0/20 失败，ss+restls（默认
-# 脚本）0/10 失败——所以不是 Snell 接线或 JLS 的问题，而是默认脚本的 `<n`
-# 写挂起路径与 mihomo snell inbound 的交互（根因待上游/协议层进一步定位）。
-# 因此 Snell Restls 的 E2E 用显式 restls-script（mihomo 文档支持的配置）：
-# 不带 `<1` 的脚本实测 20/20 稳定；默认脚本的可用性按 [!] 记录，不在这里
-# 伪装成通过。
+# ⚠ 已知上游缺陷（[!]，见 CHECKLIST）：mihomo snell inbound + res-tls 在
+# 「连接建立后立即发请求 + 数据」时**偶发** snell AEAD 读失败，回
+# CommandError(0x65, "Remote EOF")。根因已用记录级对比定位在 **mihomo 上游
+# `tunnel/tunnel.go` 的 inbound Peek**（不是客户端、也不是本文件第 3 节的接线）：
+#   解析完 snell 请求头后，tunnel 先 SetReadDeadline(now+200ms) 做 1 字节 Peek，
+#   拨号完成后再 SetReadDeadline(now) 打断未完成的 peek；这个读会穿透 Snell v4
+#   帧层与 Restls 记录层，被打断时已消费的「半个帧」无法回滚 → 下一次读把载荷
+#   当帧头 → `cipher: message authentication failed` → 中继关连接 → 服务端在写出
+#   响应前 Close → CommandError(Remote EOF)。
+#   证据：mihomo Go 参考客户端在加一个 relay 增加时延后同样 6/10~17/20 失败、错误
+#   逐字相同；我方客户端写出的每个 Restls 记录都被服务端逐条接受（readRestlsAppData
+#   OK）、relay 独立解码 MAC/计数器全对 → 记录层无缺陷。详见
+#   `scripts/run-snell-restls-default-script-stability.sh` 头部说明与该脚本
+#   RESTLS_REF=go / RESTLS_TAP=1 的复现路径。
+# 显式 restls-script（不带 `<1`）只是让竞态窗口变小、不是修复：本文件 E2E 仍用
+# 显式脚本以保持 CI 稳定，默认脚本的可复现缺陷由
+# `scripts/run-snell-restls-default-script-stability.sh` 单独观察（预期低概率失败，
+# 不在这里假装通过）。上游修好后两处都应稳定。
 #
 # 依赖：swiftc、clang++、python3(ssl)、openssl、timeout、build/servers/mihomo/mihomo。
 # 缺依赖明确非 0 退出，不假 PASS；端口/证书每次动态生成，可重复跑。
