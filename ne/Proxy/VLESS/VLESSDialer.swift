@@ -265,8 +265,11 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if realityConfig(config: config, maps: maps) != nil {
             // REALITY 的 ws / grpc / h2 / httpupgrade 与裸 tcp 都在原生范围。
-            // vision 只对裸 tcp 有意义，这种组合交给 connect 明确报错。
             guard flow.isEmpty || vision else { return false }
+            // vision 的 Direct 只认直接接在 TLS/REALITY 后面的裸 tcp；叠了
+            // 传输层（ws/grpc/h2/httpupgrade）就没有「内层 TLS 记录」可切换，
+            // 这个组合无法实现，注册阶段就明确拒绝（connect 里同样会报错）。
+            if vision, !(network.isEmpty || network == "tcp") { return false }
             return true
         }
         // 非 REALITY：保持原来的范围（无 flow、无 reality-opts）
@@ -939,14 +942,14 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                                 queue: DispatchQueue,
                                 completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         let sni = reality.serverName.isEmpty ? server : reality.serverName
-        let alpn: [String]
-        let requiredALPN: String?
-        do {
-            (alpn, requiredALPN) = try Self.realityALPN(config: config, network: network)
-        } catch {
-            completion(.failure(error))
+        let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                          network: network)
+        if let error = alpnResolution.error {
+            completion(.failure(DialerError.badConfig(error)))
             return
         }
+        let alpn = alpnResolution.alpn
+        let requiredALPN = alpnResolution.required
         let stream = RealityTLSStream(host: server, port: port, sni: sni,
                                       publicKey: Data(reality.publicKey),
                                       shortId: Data(reality.shortId),
@@ -1054,36 +1057,6 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 }
             }
         }
-    }
-
-    /// REALITY 握手的 ALPN。
-    ///
-    /// ws 只会说 HTTP/1.1、grpc 是 HTTP/2，两者要求的应用协议不同；裸 tcp 没有
-    /// 要求，沿用配置或 Chrome 的默认值。返回值第二项是「必须有」的协议，为空表示
-    /// 不校验。ALPN 最终由服务端决定：xray 的 REALITY 服务端 NextProtos 是 nil，
-    /// 实测不返回 ALPN（服务端按自己的 network 处理字节流），所以只在服务端回了
-    /// 别的协议时报错。
-    private static func realityALPN(config: [String: String],
-                                    network: String) throws -> ([String], String?) {
-        let configured = (config["alpn"] ?? "").split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        let required: String?
-        switch network {
-        case "ws", "httpupgrade": required = "http/1.1"
-        case "grpc", "h2": required = "h2"
-        case "xhttp": required = "h2"
-        default: required = nil
-        }
-        guard let required else {
-            return (configured.isEmpty ? ["h2", "http/1.1"] : configured, nil)
-        }
-        if !configured.isEmpty, !configured.contains(required) {
-            throw DialerError.badConfig(
-                "network \(network) 的 REALITY 需要 ALPN \(required)，配置里是 "
-                + configured.joined(separator: ","))
-        }
-        return ([required], required)
     }
 
     // MARK: xmux（xhttp-opts.reuse-settings）

@@ -10,10 +10,17 @@ import Network
 ///
 /// CMD 0x01 = CONNECT。服务器不回应握手，首字节即载荷，所以发完头就算连上。
 ///
-/// `network` 支持 tcp / ws / grpc / h2 / quic：ws/grpc/h2 走 TransportLayer
-/// 的 TLS 传输层（h2 是 v2ray 的 HTTP/2：ALPN h2、PUT 到 path、裸字节载荷），
-/// quic 是 v2ray 的 QUIC 传输（ALPN h3，每条连接一条双向流）。
-/// `client-fingerprint` 不实现：系统 TLS 无法定制 ClientHello。
+/// `network` 支持 tcp / ws / grpc / h2 / httpupgrade / quic：ws/grpc/h2/httpupgrade
+/// 走 TransportLayer 的传输层（h2 是 v2ray 的 HTTP/2：ALPN h2、PUT 到 path、
+/// 裸字节载荷），quic 是 v2ray 的 QUIC 传输（ALPN h3，每条连接一条双向流）。
+///
+/// REALITY 是「取代 TLS 的外层」：自写 TLS 1.3 握手（RealityTLS.mm）之后，
+/// 字节流照常交给 TransportLayer，所以 REALITY 可叠 tcp/ws/grpc/h2/httpupgrade，
+/// 只有 QUIC（UDP + 独立的 TLS 1.3）与它互斥。ALPN 按 network 决定：
+/// ws/httpupgrade 请求 http/1.1、grpc/h2 请求 h2。
+///
+/// `client-fingerprint` 不实现：系统 TLS 无法定制 ClientHello；REALITY 的
+/// Chrome 形态是自写 ClientHello，支持 `client-fingerprint: chrome`。
 final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["trojan"] }
 
@@ -124,9 +131,17 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             }
         }
         if reality != nil {
-            // 本轮只做最常见的 REALITY + raw tcp。其它 network 明确拒绝，
-            // 不做半支持。
-            guard network == "tcp" || network.isEmpty else { return false }
+            // REALITY 是 TCP 上的 TLS 1.3 认证层：握手后字节流照常交给
+            // TransportLayer（ws/grpc/h2/httpupgrade），与普通 TLS 路径同构。
+            // QUIC 是 UDP + 自己的一套 TLS 1.3，与 REALITY 互斥；gRPC 连接池的
+            // 底层连接由 ProxyTransport 建立，REALITY 是另一条 TLS 路径，未接池。
+            guard network == "tcp" || network.isEmpty || network == "ws"
+                    || network == "grpc" || network == "h2"
+                    || network == "httpupgrade" else { return false }
+            if network == "grpc",
+               TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+                return false
+            }
         } else if config.bool("reality") || maps["reality-opts"] != nil {
             // 有 reality 字段但参数不合法：拒绝，不能按普通 TLS 连接。
             return false
@@ -209,8 +224,17 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         } else if netParsed.options.hasOptions && grpcPooled {
             self.configError = "trojan grpc 连接池共享底层连接，"
                 + "无法按节点应用网络选项（interface-name/ip-version），明确拒绝"
-        } else if realityValue != nil && networkValue != "tcp" && !networkValue.isEmpty {
-            self.configError = "trojan REALITY 当前只支持 network=tcp"
+        } else if realityValue != nil && networkValue == "quic" {
+            self.configError = "trojan REALITY 与 QUIC 互斥（QUIC 是 UDP 传输，"
+                + "REALITY 是 TCP 上的 TLS 1.3 认证层）"
+        } else if realityValue != nil
+                    && !["tcp", "ws", "grpc", "h2", "httpupgrade"]
+                        .contains(networkValue) {
+            self.configError = "trojan REALITY 不支持 network=\(networkValue)"
+                + "（支持 tcp/ws/grpc/h2/httpupgrade）"
+        } else if realityValue != nil && grpcPooled {
+            self.configError = "trojan REALITY + gRPC 连接池未实现（池的建连工厂"
+                + "走 ProxyTransport，REALITY 是自写 TLS 路径）"
         } else if (config["reality"] == nil && config.bool("reality"))
                     || (maps["reality-opts"] != nil && realityValue == nil) {
             self.configError = "trojan reality-opts 参数不合法"
@@ -417,11 +441,6 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         if let reality {
-            guard network == "tcp" || network.isEmpty else {
-                completion(.failure(DialerError.badConfig(
-                    "trojan REALITY 当前只支持 network=tcp")))
-                return
-            }
             openRealityStream(header: header, reality: reality,
                               queue: queue, completion: completion)
             return
@@ -498,43 +517,62 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let stream):
-                // HTTPUpgrade：HTTP/1.1 Upgrade 之后是裸字节流（V2Ray
-                // httpupgrade，mihomo 的 `network: httpupgrade`）。与 VMess 共用
-                // 同一份升级实现（ws-opts 提供 path/host/headers）。
-                if self.network == "httpupgrade" {
-                    let ws = WebSocketOptions.make(config: self.config, maps: self.maps,
-                                                   server: self.server,
-                                                   sni: tlsOptions.serverName)
-                    VMessHTTPUpgrade.open(conn: stream, path: ws.path, host: ws.host,
-                                          headers: ws.headers,
-                                          handshake: Data(), maxEarlyData: 0,
-                                          headerName: "", queue: queue) { upgraded in
-                        switch upgraded {
-                        case .failure(let e):
-                            completion(.failure(e))
-                        case .success(let (inner, _)):
-                            inner.send(header) { err in
-                                if let err { completion(.failure(err)); return }
-                                completion(.success(inner))
-                            }
-                        }
-                    }
+                self.wrapTransportAndSend(conn: stream, header: header,
+                                          sni: tlsOptions.serverName,
+                                          queue: queue, completion: completion)
+            }
+        }
+    }
+
+    /// 在已就绪的外层字节流上套传输层（httpupgrade / ws / grpc / h2），
+    /// 然后发 Trojan 密码头与 CONNECT 目标。
+    ///
+    /// 三个外层形态共用：普通 TLS（ProxyTransport）、ShadowTLS v3（握手后是
+    /// ShadowTLS 记录层）、REALITY（握手后是自写 TLS 记录层）。传输层只认
+    /// 「字节流」，与谁实现的 TLS 无关，所以不复制三份封装代码。
+    private func wrapTransportAndSend(conn: ProxyStream, header: Data, sni: String,
+                                      queue: DispatchQueue,
+                                      completion: @escaping @Sendable
+                                      (Result<ProxyStream, Error>) -> Void) {
+        let sendHeader: @Sendable (ProxyStream) -> Void = { inner in
+            inner.send(header) { err in
+                if let err {
+                    inner.cancel()
+                    completion(.failure(err))
                     return
                 }
-                TransportLayer.wrap(conn: stream,
-                                    config: self.config, maps: self.maps,
-                                    server: self.server, sni: tlsOptions.serverName,
-                                    scheme: "https", queue: queue) { wrapped in
-                    switch wrapped {
-                    case .failure(let e):
-                        completion(.failure(e))
-                    case .success(let inner):
-                        inner.send(header) { err in
-                            if let err { completion(.failure(err)); return }
-                            completion(.success(inner))
-                        }
-                    }
+                completion(.success(inner))
+            }
+        }
+        // HTTPUpgrade：HTTP/1.1 Upgrade 之后是裸字节流（V2Ray httpupgrade，
+        // mihomo 的 `network: httpupgrade`）。与 VMess 共用同一份升级实现
+        // （ws-opts 提供 path/host/headers）。
+        if network == "httpupgrade" {
+            let ws = WebSocketOptions.make(config: config, maps: maps,
+                                           server: server, sni: sni)
+            VMessHTTPUpgrade.open(conn: conn, path: ws.path, host: ws.host,
+                                  headers: ws.headers,
+                                  handshake: Data(), maxEarlyData: 0,
+                                  headerName: "", queue: queue) { upgraded in
+                switch upgraded {
+                case .failure(let e):
+                    conn.cancel()
+                    completion(.failure(e))
+                case .success(let (inner, _)):
+                    sendHeader(inner)
                 }
+            }
+            return
+        }
+        TransportLayer.wrap(conn: conn, config: config, maps: maps,
+                            server: server, sni: sni, scheme: "https",
+                            queue: queue) { wrapped in
+            switch wrapped {
+            case .failure(let e):
+                conn.cancel()
+                completion(.failure(e))
+            case .success(let inner):
+                sendHeader(inner)
             }
         }
     }
@@ -543,31 +581,46 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                                    queue: DispatchQueue,
                                    completion: @escaping @Sendable
                                    (Result<ProxyStream, Error>) -> Void) {
-        let alpn = (config["alpn"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
         let sni = reality.serverName.isEmpty ? server : reality.serverName
+        let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                          network: network)
+        if let error = alpnResolution.error {
+            completion(.failure(DialerError.badConfig(error)))
+            return
+        }
         let tls = RealityTLSStream(host: server, port: port, sni: sni,
                                    publicKey: reality.publicKey,
                                    shortId: reality.shortId.isEmpty ? nil : reality.shortId,
-                                   alpn: alpn.isEmpty ? nil : alpn)
+                                   alpn: alpnResolution.alpn)
         let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
         let once = OnceFlag()
         tls.whenReady { [weak self] error in
-            guard let self, once.fire() else { return }
+            guard let self else {
+                tls.cancel()
+                queue.async {
+                    completion(.failure(DialerError.badConfig("trojan dialer 已释放")))
+                }
+                return
+            }
+            guard once.fire() else { return }
             if let error {
                 queue.async { completion(.failure(error)) }
                 return
             }
-            tls.sendBytes(header) { error in
-                if let error {
+            if let required = alpnResolution.required {
+                let negotiated = tls.negotiatedALPN
+                if !negotiated.isEmpty, negotiated != required {
                     tls.cancel()
-                    queue.async { completion(.failure(error)) }
+                    queue.async {
+                        completion(.failure(DialerError.badConfig(
+                            "REALITY 服务端选中的 ALPN 是 \(negotiated)，"
+                            + "network \(self.network) 需要 \(required)")))
+                    }
                     return
                 }
-                queue.async { completion(.success(adapter)) }
             }
+            self.wrapTransportAndSend(conn: adapter, header: header, sni: sni,
+                                      queue: queue, completion: completion)
         }
     }
 
@@ -586,41 +639,9 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let error):
                 completion(.failure(error))
             case .success(let base):
-                if self.network == "httpupgrade" {
-                    let ws = WebSocketOptions.make(config: self.config,
-                                                   maps: self.maps,
-                                                   server: self.server,
-                                                   sni: config.host)
-                    VMessHTTPUpgrade.open(conn: base, path: ws.path, host: ws.host,
-                                          headers: ws.headers,
-                                          handshake: Data(), maxEarlyData: 0,
-                                          headerName: "", queue: queue) { upgraded in
-                        switch upgraded {
-                        case .failure(let e):
-                            completion(.failure(e))
-                        case .success(let (inner, _)):
-                            inner.send(header) { err in
-                                if let err { completion(.failure(err)); return }
-                                completion(.success(inner))
-                            }
-                        }
-                    }
-                    return
-                }
-                TransportLayer.wrap(conn: base,
-                                    config: self.config, maps: self.maps,
-                                    server: self.server, sni: config.host,
-                                    scheme: "https", queue: queue) { wrapped in
-                    switch wrapped {
-                    case .failure(let e):
-                        completion(.failure(e))
-                    case .success(let inner):
-                        inner.send(header) { err in
-                            if let err { completion(.failure(err)); return }
-                            completion(.success(inner))
-                        }
-                    }
-                }
+                self.wrapTransportAndSend(conn: base, header: header,
+                                          sni: config.host, queue: queue,
+                                          completion: completion)
             }
         }
     }

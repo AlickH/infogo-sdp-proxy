@@ -131,3 +131,44 @@ enum TransportLayer {
         for pool in pools { pool.close() }
     }
 }
+
+/// REALITY 作为 TLS 层时，握手请求的 ALPN 必须与应用层 transport 匹配：
+/// ws/httpupgrade 说 HTTP/1.1，grpc/h2（含 xhttp）说 h2。REALITY 服务端通常
+/// 不回 ALPN（xray 的 NextProtos 为 nil、sing-box 未配置 alpn 时不选），所以
+/// 空值照常继续，只在服务端选了别的协议时报错。
+///
+/// VLESS 与 Trojan 共用这一份映射：两边都是「REALITY 取代 TLS、再叠传输层」，
+/// ALPN 语义必须完全一致。
+enum RealityTransportALPN {
+    struct Resolution {
+        /// 握手时请求的 ALPN 列表。
+        let alpn: [String]
+        /// 服务端必须协商到的协议；nil = 不校验（裸 tcp）。
+        let required: String?
+        /// 非 nil = 配置里的 alpn 与 network 矛盾，必须明确拒绝而不是静默忽略。
+        let error: String?
+    }
+
+    static func resolve(config: [String: String], network: String) -> Resolution {
+        let configured = (config["alpn"] ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let required: String?
+        switch network {
+        case "ws", "httpupgrade": required = "http/1.1"
+        case "grpc", "h2", "xhttp": required = "h2"
+        default: required = nil
+        }
+        guard let required else {
+            return Resolution(alpn: configured.isEmpty ? ["h2", "http/1.1"] : configured,
+                              required: nil, error: nil)
+        }
+        if !configured.isEmpty, !configured.contains(required) {
+            return Resolution(
+                alpn: [required], required: required,
+                error: "network \(network) 的 REALITY 需要 ALPN \(required)，"
+                    + "配置里是 \(configured.joined(separator: ","))")
+        }
+        return Resolution(alpn: [required], required: required, error: nil)
+    }
+}
