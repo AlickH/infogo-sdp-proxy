@@ -109,9 +109,12 @@ P50/P99 回显 RTT、TCP 重传数。
 - [x] 3.3 一次 `writePackets(N)`，单次上限 64，无定时器，空队列即退，单写者
   —— `FlowWriteback.drain()`：第一个包调度写线程，写线程把当前已攒的包
   按 64 分块写；写期间新攒的下一轮继续带走。
-- [ ] 3.4 NAT 还原的 key 查找移进批量入口，只取一次锁 —— **未做**。
-  原因：key（`flowKey`）按包不同，且依赖 NAT 表；正确的做法是在阶段 4.3
-  把 key 结构化后，再决定是否在批量入口预取。当前仍是每包查一次。
+- [x] 3.4 NAT 还原的 key 查找移进批量入口，只取一次锁
+  - `flowKernelSources` 的写入改为 pump 批次内累积 `FlowOp`（set/remove），
+    批次末尾一次 `flowSourceLock` 提交；key 已在 4.3 结构化为 `FlowKey`。
+  - 投递也推迟到批次末尾（6.1），因此提交发生在任何包交给引擎之前，
+    不存在「先投递、后登记」的可见性空窗。
+  - 提交 `c332c88`；SDPNE 构建通过。
 - 验收：`writePackets` 调用数 ≈ 包数/N；P99 ≤ 基线 +5%；丢包 0；CPU 下降或持平。
   - **NE 内实测（2026-11-20，VM）**：
     - 生产 NE 日志直接可读合并比：`写回 10900 包 / 6578 次调用（合并比 1.7）`；
@@ -128,15 +131,17 @@ P50/P99 回显 RTT、TCP 重传数。
   - 出向每包一次 PacketDispatcher 主锁已去掉；`state.json` 的
     `outboundPackets` 改读 `writeback` 累计值；删掉从未调用的 `bumpInbound`。
   - 提交 `2f897be`，SDPNE 构建通过。
-- [ ] 4.2 `kernelSource(for:)` 每包主锁 → 启动时不可变快照
-  - 未做。当前出向还原只有在「flow 表里没有该连接」时才回退到
-    `kernelSource(for:)`（主锁）；主流路径已经是 UInt32 + flowSourceLock。
-    再做需要无锁读快照（Swift 无内置 Atomic），计划与 4.3 一起做。
-- [ ] 4.3 `flowKey()` 每包 3 个字符串 → 结构化 key 或 `UInt64` 组合
-  - 未做。flowKey 是入向/出向各一次、每次拼 srcIP/dstIP/复合 key 三个
-    String；改成结构化 Hashable key 会同时影响 `flowKernelSources` /
-    `fakeFlowNAT` / `pinnedFlows` 三张表，需要一次成体系的改动，
-    且只能在 NE 内验证。"
+- [x] 4.2 `kernelSource(for:)` 每包主锁 → 批次内一次提交
+  - 入向 pump 的 `setKernelSource` / `setKernelSource6` 改为批次内累积、
+    末尾一次主锁写；出向的 `kernelSource(for:)` 只剩「flow 表无该连接」
+    时的偶发 fallback（ICMP、连接首包、重启后丢失映射），不再是每包成本。
+  - 提交 `c332c88`；SDPNE 构建通过。
+- [x] 4.3 `flowKey()` 每包 3 个字符串 → 结构化 key
+  - `FlowKey{ObjectIdentifier, UInt8, UInt16, UInt32, UInt16}`（定长、零分配、
+    哈希小整数）；engine 用 `ObjectIdentifier`，出向 handler 安装时算一次。
+  - `fakeFlowNAT` 仍用 String key：它只在假 IP 路径上（不是所有流量），
+    且键里含客户端 IP；当前不改，避免与 DNS 归因耦合。
+  - 提交 `967ea21`；SDPNE 构建通过。**NE A/B 因宿主负载未测**（见执行记录）。"
 - [x] 4.4 `SourceRewriter` 接受预解析地址，避免每包字符串解析
   - `rewrite(sourceAddress:)` / `rewrite(destinationAddress:)` / `parseAddress`
   - `WGEngine.tunnelSourceAddress` / `tunnelSourceV4` 从计算属性改为 apply()
@@ -171,13 +176,14 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 6 跨界与内存 TUN 批化（P3，只有前面不够才做）
 
-- [~] 6.1 入方向 `WgDeliverInboundPacketsOn(handle, framedBlob)`，长度前缀打包
-  - Go API、`WGEngine.deliverBatch(_:)`、基准开关都已完成并实测：
-    单包投递 deliver 2.20/1.87µs → 批量 64 时 1.36/0.31µs（64B）、
-    2.91/2.22µs → 0.91/0.77µs（1200B）。
-  - **生产 pump 仍是逐包投递**，未接线：探针里往返 pps 没有变化
-    （39–41k，瓶颈不在投递边缘），在 NE 内接线前无法证明收益，
-    按「先测后改」原则留作后续项。
+- [x] 6.1 入方向 `WgDeliverInboundPacketsOn(handle, framedBlob)`，长度前缀打包
+  - Go API + `WGEngine.deliverBatchPackets(_:)` 基准：单包 deliver
+    2.20/1.87µs → 批量 64 时 1.36/0.31µs（64B）、2.91/2.22µs → 0.91/0.77µs
+    （1200B）。
+  - **生产 pump 已接线**（`c332c88`）：`TunnelEngine.supportsBatchedDeliver` /
+    `deliverBatch`，pump 在一次 `readPackets` 回调内按引擎攒包、末尾各投一次；
+    流式引擎保持逐包（domain/policy/rule 语义）。
+  - NE 内端到端收益：**因宿主负载未测**，见执行记录。
 - [x] 6.2 出方向 `WgReadOutboundPacketsOn(handle, max) → framedBlob`
   - 已接入生产读循环：`WGEngine.readOutboundBatch(max: 32)`，Go 侧语义是
     「阻塞等第一个包、之后非阻塞尽量多取」，**不凑批、不引入延迟**。
