@@ -826,6 +826,26 @@ public:
     /// 计算第一段 payload 的 8 字节 HMAC-SHA1 前缀）。
     Bytes plainHandshakeReceived;
 
+    // ── Restls 客户端（可选；三个 block 都为 nil 时与原来逐字节一致）──
+    /// Restls 模式：握手前用 provider 算并写回 session_id；第一条服务端加密
+    /// 记录按 mask provider 做 XOR；client Finished 原始字节交给 observer；
+    /// 握手完成后自动切裸字节流。
+    bool restlsMode = false;
+    NSData *(^restlsSessionIdProvider)(NSData *hello, NSData *helloRandom) = nil;
+    NSData *(^restlsFirstRecordMaskProvider)(NSData *serverRandom) = nil;
+    void (^restlsClientFinishedObserver)(NSData *record) = nil;
+    bool restlsMaskApplied = false;
+
+    /// 打开 Restls 模式。必须在 start() 之前、在构造线程上调用（此后队列才开始跑）。
+    void enableRestls(NSData *(^sessionIdProvider)(NSData *, NSData *),
+                      NSData *(^firstRecordMaskProvider)(NSData *),
+                      void (^clientFinishedObserver)(NSData *)) {
+        restlsMode = true;
+        restlsSessionIdProvider = [sessionIdProvider copy];
+        restlsFirstRecordMaskProvider = [firstRecordMaskProvider copy];
+        restlsClientFinishedObserver = [clientFinishedObserver copy];
+    }
+
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
                Bytes publicKey, Bytes shortIdValue, std::vector<std::string> alpnValue,
                bool plainModeValue = false, std::string plainPasswordValue = "",
@@ -983,7 +1003,29 @@ void RTLSClient::beginHandshake() {
     hello = plan.message;
     helloRandom = plan.random;
     clientPrivateKey = plan.privateKey;
-    if (plainMode) {
+    if (restlsMode) {
+        // Restls 客户端认证：session_id 前 16 字节 = BLAKE3 派生密钥对 key_share
+        // 列表的 keyed hash。由调用方（Swift 侧）算好后写回；写回后的 hello 才是
+        // 实际发送字节，因此 transcript（onServerHello 里 insert）与发送一致。
+        // 偏移固定：4 字节握手头 + legacy_version(2) + random(32) = 38 是
+        // session_id 长度字节，39 起是 32 字节 session_id（build_client_hello 固定写）。
+        const size_t sidLenOffset = 4 + 2 + 32;
+        const size_t sidOffset = sidLenOffset + 1;
+        if (!restlsSessionIdProvider || hello.size() < sidOffset + 32 ||
+            hello[sidLenOffset] != 32) {
+            fail(RTLErrorConfig, @"Restls session_id 回调缺失或 ClientHello 结构异常");
+            return;
+        }
+        NSData *helloData = [NSData dataWithBytes:hello.data() length:hello.size()];
+        NSData *randomData = [NSData dataWithBytes:helloRandom.data()
+                                            length:helloRandom.size()];
+        NSData *sid = restlsSessionIdProvider(helloData, randomData);
+        if (sid.length != 32) {
+            fail(RTLErrorConfig, @"Restls session_id 必须是 32 字节");
+            return;
+        }
+        memcpy(hello.data() + sidOffset, sid.bytes, 32);
+    } else if (plainMode) {
         const size_t sidOffset = 4 + 2 + 32 + 1;
         if (hello.size() < sidOffset + 32) {
             fail(RTLErrorHandshake, @"ShadowTLS ClientHello session_id 长度不足");
@@ -1291,8 +1333,36 @@ bool RTLSClient::processRecord(bool &progress) {
             fail(RTLErrorProtocol, @"记录层密钥未就绪");
             return false;
         }
+        const uint8_t *cipherBody = body;
+        Bytes restlsUnmaskedBody;
+        if (restlsMode && phase == Phase::WaitingFlight && !restlsMaskApplied &&
+            type == 0x17) {
+            // Restls 服务端（mihomo 的 restls listener）把 target 第一条加密
+            // 记录（EncryptedExtensions）的**密文** XOR 了
+            // BLAKE3(restls-traffic-key, serverRandom)[:16]。客户端用同一 mask
+            // 还原后再走正常的 TLS 记录解密（对应 restls-client-go
+            // conn.go:readRecordOrCCS 的 expectServerAuth 分支）。
+            if (!restlsFirstRecordMaskProvider || serverRandom.size() != 32) {
+                fail(RTLErrorHandshake, @"Restls 首条记录 mask 回调缺失或 server random 异常");
+                return false;
+            }
+            NSData *randomData = [NSData dataWithBytes:serverRandom.data()
+                                                length:serverRandom.size()];
+            NSData *mask = restlsFirstRecordMaskProvider(randomData);
+            if (mask.length < 16) {
+                fail(RTLErrorConfig, @"Restls 首条记录 mask 必须是 16 字节");
+                return false;
+            }
+            restlsUnmaskedBody.assign(body, body + length);
+            const size_t maskLen = std::min<size_t>(16, (size_t)length);
+            const uint8_t *maskBytes = (const uint8_t *)mask.bytes;
+            for (size_t i = 0; i < maskLen; i++) { restlsUnmaskedBody[i] ^= maskBytes[i]; }
+            cipherBody = restlsUnmaskedBody.data();
+            restlsMaskApplied = true;
+        }
         Bytes plain;
-        if (!aead_open(cipher_for(suite), keys.key, keys.iv, keys.seq, p, 5, body, length, plain)) {
+        if (!aead_open(cipher_for(suite), keys.key, keys.iv, keys.seq, p, 5, cipherBody,
+                       length, plain)) {
             fail(RTLErrorHandshake, @"外层 TLS 记录解密失败");
             return false;
         }
@@ -1573,8 +1643,9 @@ void RTLSClient::onCertificate(const Bytes &body) {
         return;
     }
     if (plainMode) {
+        const char *purposeLabel = restlsMode ? "Restls" : "ShadowTLS";
         if (plainSkipVerify) {
-            RTLLog(@"ShadowTLS 跳过目标证书校验（skip-cert-verify）");
+            RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
             return;
         }
         // 证书列表（RFC 8446 §4.4.2）：
@@ -1606,8 +1677,8 @@ void RTLSClient::onCertificate(const Bytes &body) {
         std::string reason;
         if (!plain_verify_chain(ders, sni, reason)) {
             fail(RTLErrorHandshake,
-                 [NSString stringWithFormat:@"ShadowTLS 目标站点证书校验失败：%s",
-                                            reason.c_str()]);
+                 [NSString stringWithFormat:@"%s 目标站点证书校验失败：%s",
+                                            purposeLabel, reason.c_str()]);
             return;
         }
         const uint8_t *leafPtr = ders[0].data();
@@ -1726,15 +1797,23 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     put8(finished, 0x14);
     put24(finished, (uint32_t)clientVerify.size());
     finished.insert(finished.end(), clientVerify.begin(), clientVerify.end());
+    const size_t finishedRecordStart = txRaw.size();
     sendEncryptedRecord(0x16, clientHs, finished.data(), finished.size());
+    if (restlsMode && restlsClientFinishedObserver && txRaw.size() > finishedRecordStart) {
+        // Restls 第一条应用数据记录的 HMAC 要算进 client Finished 记录的**线上
+        // 原始字节**（对应 restls-client-go conn.go:captureClientFinished）。只读。
+        NSData *record = [NSData dataWithBytes:txRaw.data() + finishedRecordStart
+                                        length:txRaw.size() - finishedRecordStart];
+        restlsClientFinishedObserver(record);
+    }
     transcript.insert(transcript.end(), finished.begin(), finished.end());
 
     deriveApplicationKeys(hashAp);
     if (failed) { return; }
     phase = Phase::Ready;
     ready = true;
-    if (plainMode) {
-        // ShadowTLS v3 在 TLS 握手后立即切到自定义 TLS 记录层；
+    if (plainMode || restlsMode) {
+        // ShadowTLS v3 / Restls 在 TLS 握手后立即切到自己的记录层；
         // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
         rawRead = true;
         rawWrite = true;
@@ -1992,6 +2071,44 @@ void RTLSClient::drainRead() {
             host.UTF8String ?: "", port, sni.UTF8String ?: "",
             Bytes(), Bytes(), protos, true, password.UTF8String ?: "",
             skipVerify ? true : false);
+        auto impl = _impl;
+        dispatch_async(impl->queue, ^{ impl->start(); });
+    }
+    return self;
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+      restlsSessionIdProvider:(NSData * (^)(NSData *, NSData *))sessionIdProvider
+    restlsFirstRecordMaskProvider:(NSData * (^)(NSData *))maskProvider
+        restlsClientFinishedObserver:(void (^)(NSData *))finishedObserver {
+    self = [super init];
+    if (self) {
+        std::vector<std::string> protos;
+        for (NSString *item in alpn) {
+            if (item.length > 0 && item.length <= 255) { protos.push_back(item.UTF8String); }
+        }
+        if (protos.empty()) {
+            protos.push_back("h2");
+            protos.push_back("http/1.1");
+        }
+        _impl = std::make_shared<RTLSClient>(
+            host.UTF8String ?: "", port, sni.UTF8String ?: "",
+            Bytes(), Bytes(), protos, true, "", skipVerify ? true : false);
+        // 配置错误（回调缺失）明确失败；不启动握手，whenReady/failureHandler
+        // 会拿到这条错误。
+        if (sessionIdProvider == nil || maskProvider == nil || finishedObserver == nil) {
+            auto impl = _impl;
+            RTLErrorCode code = RTLErrorConfig;
+            dispatch_async(impl->queue, ^{
+                impl->fail(code, @"Restls 初始化缺少必须的回调");
+            });
+            return self;
+        }
+        _impl->enableRestls(sessionIdProvider, maskProvider, finishedObserver);
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }

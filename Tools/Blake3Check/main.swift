@@ -50,6 +50,28 @@ for (n, wantHash, wantDerive) in cases {
                                                     material: pattern(n))), wantDerive)
 }
 
+/// 官方 test_vectors.json 的 keyed_hash（key = "whats the Elvish word for friend"，
+/// 与官方一致；Restls 的记录层 MAC/掩码就是 keyed_hash 模式）。
+/// 只取官方输出的前 32 字节（BLAKE3 默认 32 字节输出）。
+let officialKeyedKey = Array("whats the Elvish word for friend".utf8)
+let keyedCases: [(Int, String)] = [
+    (0, "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26"),
+    (1, "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b"),
+    (63, "bb1eb5d4afa793c1ebdd9fb08def6c36d10096986ae0cfe148cd101170ce37ae"),
+    (64, "ba8ced36f327700d213f120b1a207a3b8c04330528586f414d09f2f7d9ccb7e6"),
+    (65, "c0a4edefa2d2accb9277c371ac12fcdbb52988a86edc54f0716e1591b4326e72"),
+    (1023, "c951ecdf03288d0fcc96ee3413563d8a6d3589547f2c2fb36d9786470f1b9d6e"),
+    (1024, "75c46f6f3d9eb4f55ecaaee480db732e6c2105546f1e675003687c31719c7ba4"),
+    (1025, "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69"),
+    (2048, "879cf1fa2ea0e79126cb1063617a05b6ad9d0b696d0d757cf053439f60a99dd1"),
+    (4096, "befc660aea2f1718884cd8deb9902811d332f4fc4a38cf7c7300d597a081bfc0"),
+    (8192, "dc9637c8845a770b4cbf76b8daec0eebf7dc2eac11498517f08d44c8fc00d58a"),
+]
+
+for (n, want) in keyedCases {
+    check("keyed_hash(\(n))", hex(Blake3.keyed(key: officialKeyedKey, data: pattern(n))), want)
+}
+
 // SS2022：PSK = 0..31，salt = 32..63，context 固定
 let psk = Array(0..<32).map { UInt8($0) }
 let salt = Array(32..<64).map { UInt8($0) }

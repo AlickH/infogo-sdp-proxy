@@ -1,10 +1,10 @@
 import Foundation
 
-/// BLAKE3（只实现 SS2022 需要的两种模式：hash 与 derive_key）。
+/// BLAKE3（实现 hash / derive_key / keyed_hash 三种模式）。
 ///
 /// 实现照 BLAKE3 规范/reference_impl：压缩函数 7 轮、1024 字节一个 chunk、
-/// 父节点合并用 CV 栈。SS2022 只用它派生会话子密钥（输入是
-/// `PSK + salt`，最多 64 字节），但这里按通用输入实现，并用官方测试向量验证。
+/// 父节点合并用 CV 栈。SS2022 用 derive_key 派生会话子密钥；Restls 用
+/// keyed_hash 做记录层 MAC/掩码（`blake3.New(32, key)` 同语义）。
 ///
 /// 正确性由 `Tools/Blake3Check` 对官方 test_vectors.json 校验，
 /// 不做"够用就行"的简化——密码学实现不能靠猜。
@@ -26,6 +26,7 @@ enum Blake3 {
     private static let rootFlag: UInt32 = 1 << 3
     private static let deriveKeyContextFlag: UInt32 = 1 << 5
     private static let deriveKeyMaterialFlag: UInt32 = 1 << 6
+    private static let keyedHashFlag: UInt32 = 1 << 4
 
     // MARK: - 对外
 
@@ -42,6 +43,16 @@ enum Blake3 {
     static func deriveKey(context: String, material: [UInt8]) -> [UInt8] {
         let contextKey = hashed(Array(context.utf8), keyWords: iv, flags: deriveKeyContextFlag)
         return hashed(material, keyWords: words32(contextKey), flags: deriveKeyMaterialFlag)
+    }
+
+    /// keyed hash（`KEYED_HASH` 模式，对应 Go 侧 `blake3.New(32, key)`）。
+    ///
+    /// 与 derive_key 是不同模式（flag 不同、初始 CV 不同）：Restls 的记录层
+    /// MAC/掩码全部是 keyed_hash，不能用 derive_key 或「hash(key||data)」替代。
+    /// key 必须是 32 字节（BLAKE3 规范）。
+    static func keyed(key: [UInt8], data: [UInt8]) -> [UInt8] {
+        precondition(key.count == keyLength, "BLAKE3 keyed hash 的 key 必须是 32 字节")
+        return hashed(data, keyWords: words32(key), flags: keyedHashFlag)
     }
 
     // MARK: - 树

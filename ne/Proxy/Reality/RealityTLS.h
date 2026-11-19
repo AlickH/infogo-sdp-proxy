@@ -85,6 +85,36 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
     NS_SWIFT_NAME(init(host:port:sni:shadowPassword:alpn:skipVerify:))
     NS_DESIGNATED_INITIALIZER;
 
+/// Restls 客户端用的普通 TLS 1.3 握手模式（mihomo `restls-opts`）。
+///
+/// 与 ShadowTLS 的 plain 模式共用同一条「自建 ClientHello + 自己算 key schedule」
+/// 的握手路径，只把三处协议差异做成可选回调（REALITY / ShadowTLS 不设置这些
+/// 回调时行为与原来逐字节一致）：
+///
+///   - `sessionIdProvider`：握手前用最终 ClientHello（含 4 字节握手头）和
+///     ClientHello.random 换 32 字节 session_id。Restls 的客户端认证就是
+///     session_id = BLAKE3(密码派生密钥, key_share 列表)[:16]；返回值会写回
+///     ClientHello 的 session_id 字段，并且 transcript 用的是写回后的字节，
+///     与实际发送一致。返回值长度不是 32 时握手明确失败。
+///   - `maskProvider`：握手期间收到的**第一条服务端加密记录**（applicationData
+///     记录）的密文会被 XOR 上它返回的前 16 字节（Restls 服务端用密码对
+///     ServerHello.random 做 BLAKE3 得到同一 mask）。回调参数是 ServerHello.random。
+///   - `finishedObserver`：client Finished 记录的**线上原始字节**（5 字节记录头 +
+///     密文）。Restls 第一条应用数据记录的 HMAC 要把它算进去。只读，不改变发送字节。
+///
+/// 握手完成后自动切到裸字节流（与 ShadowTLS v3 相同），调用方在该字节流上
+/// 自己跑 Restls 记录层。三个回调都必填，在内部串行队列上执行。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+      restlsSessionIdProvider:(NSData * (^)(NSData *clientHello, NSData *helloRandom))sessionIdProvider
+    restlsFirstRecordMaskProvider:(NSData * (^)(NSData *serverRandom))maskProvider
+        restlsClientFinishedObserver:(void (^)(NSData *clientFinishedRecord))finishedObserver
+    NS_DESIGNATED_INITIALIZER
+    NS_SWIFT_NAME(init(host:port:sni:alpn:skipVerify:restlsSessionId:restlsFirstRecordMask:restlsClientFinished:));
+
 /// ShadowTLS 握手拿到的 ServerHello random（32 字节）。
 @property (nonatomic, readonly, copy, nullable) NSData *serverRandom;
 
