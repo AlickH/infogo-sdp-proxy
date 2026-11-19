@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `2b682ec`（2026-11-19）。
+> 最后更新：HEAD `61f2063`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -35,7 +35,8 @@
 - [x] H2 主机名校验修复（BoringSSL `SSL_VERIFY_PEER` 只验链不验名，补 `SSL_set1_host` / IP SAN 校验）
 - [ ] `client-fingerprint`
 - [ ] `ech-opts`
-- [ ] TrustTunnel H2/H3 pool/health 大并发压测（需官方 endpoint 的 VPS 拓扑；build 里的 endpoint 是 Linux ELF，本机 arm64 起不来）
+- [x] TrustTunnel H2/H3 pool/health 大并发压测（Ali VPS 公网官方 endpoint + LE 真证书）：H2/H3 各 200 并发 1KB 回显 0 失败；maxc=2 下 H2 客户端/服务端 TCP 连接数均=2、H3 单 QUIC 连接承载 20 stream（endpoint debug 日志证据）；`_check` 200×3 波全成功并输出 P50/P95；100 正常+30 不可达混合失败隔离；长连接 10×23s 0 失败；fd 前后差 5~6、RSS 峰值 <30MB；`scripts/run-trusttunnel-pool-selftest.sh` 可重复
+- [!] TrustTunnel H3 并发半关闭偶发收不到 EOF（10 条并发 6~9/10；单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常；客户端 stream 已 FINQUEUED/FINSEND 且无 FINLOST/FINRESEND，初判 SwiftQUIC 客户端→服务端 FIN 发送/重传路径，待单独定位；脚本按 KNOWN 标注，<5/10 才判 FAIL）
 
 ### VMess
 
@@ -253,6 +254,7 @@
 - [!] **Hysteria v1 faketcp**：官方 v1 的 macOS 构建里 faketcp 是 `tcp_stub.go`（`!linux` 返回 not supported），平台无法实现；客户端明确拒绝，不能算完成。
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
 - [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
+- [!] **TrustTunnel H3 并发半关闭**：10 条并发 finishSend 后偶发 1~4 条收不到服务端 EOF（单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常）；已定位到客户端 stream FINQUEUED/FINSEND 但无 FINLOST/FINRESEND，初判 SwiftQUIC FIN 发送/重传路径，待单独修复。
 - [!] **部分服务端需要自建**：ShadowQUIC datagram、GostRelay UDP 等需要对应服务端或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
 ## 7. 当前在跑 / 待收口
@@ -284,6 +286,12 @@
 > gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
 > Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
 > （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
+>
+> 2026-11-19 第五轮收口：TrustTunnel H2/H3 pool/health 大并发压测（Ali VPS 公网）、
+> 节点级 interface-name/ip-version（tfo/mptcp/routing-mark 平台不支持→明确拒绝并附实测证据）、
+> VLESS vision UDP（XUDP over mux.cool）与 xhttp headers/xmux、h2/httpupgrade 三协议全量 E2E
+> （VLESS/VMess/Trojan）、OpenVPN cipher 协商/CBC/peer-info/handshake-timeout/tran-window/tun-mtu、
+> Snell obfs 矩阵（v1-v5 × http/tls）。
 
 ## 8. 验证资源（真实 VPS）
 

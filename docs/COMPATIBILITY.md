@@ -1,6 +1,6 @@
 # mihomo v1.19.34 兼容矩阵
 
-本文只做**能力对照**，不修改实现。基线是仓库 HEAD `2b682ec`（2026-11-19）；
+本文只做**能力对照**，不修改实现。基线是仓库 HEAD `61f2063`（2026-11-19）；
 TrustTunnel H3、SOCKS5 UDP、VMess 变体、VLESS h2/httpupgrade/XHTTP 三模式、SS simple-obfs/v2ray-plugin/shadow-tls v3、Trojan REALITY、SSR auth_chain、AnyTLS UOT、TUIC UOT 已接入，并有真实 VPS E2E。
 
 ## 0. 范围与方法
@@ -80,7 +80,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `anytls`：password/sni/alpn/shadow-tls/restls/jls/ech/client-fingerprint/udp | **部分** | [AnyTLSDialer.swift](../ne/Proxy/AnyTLS/AnyTLSDialer.swift#L19) | UDP 走 UOT（8/16KB E2E，mihomo buffer 上限）；mTLS/name-cert-verify 已接（mihomo inbound E2E）、ECH 通用层就绪但未单独 E2E；ShadowTLS/Restls/JLS/client-fingerprint 未实现；会话池有 | 中 | mihomo/sing-box |
 | `sudoku`：key/aead/padding/table/http-mask/multiplex | **部分** | [SudokuDialer.swift](../ne/Proxy/Sudoku/SudokuDialer.swift#L1603)、UDP [SudokuUDP.swift](../ne/Proxy/Sudoku/SudokuUDP.swift) | TCP + HTTP mask（legacy/stream/poll/auto/ws、path-root、pure-downlink、http-mask-host Host 覆盖）；multiplex=off/auto/on（on 有双逻辑流交错与单连接复用 E2E）；UDP 走 UoT；`scripts/run-sudoku-httpmask-selftest.sh` | 低 | mihomo sudoku inbound |
 | `masque`：network/ip-stack/remote-dns/dns/congestion | **部分 + L3** | [MASQUEDialer.swift](../ne/Proxy/MASQUE/MASQUEDialer.swift#L84)；L3 见 [MergedProvider.swift](../ne/Merged/Core/MergedProvider.swift#L1217) | L4 仅 `h3-l4proxy`；CONNECT-IP L3 支持 h3/h2；`mtu`、`congestion-controller=newreno`、`cwnd`、`remote-dns-resolve`/`dns`、`ip-stack=system` 已接入（h2 明确拒绝 QUIC 拥塞选项）；`bbr`/`bbr-profile` 无实现、明确拒绝 | 中 | mihomo WARP / MASQUE server |
-| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用；H2 `max-connections/min-streams/max-streams` 池 + `_check` health-check（5s 超时）已接；H3 单连接多 stream；H2/H3 公网受信证书 E2E 已做（Let's Encrypt 真证书；H2 补了 BoringSSL 主机名校验）；client-fingerprint/ECH 明确拒绝 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） |
+| `trusttunnel`：H2/H3、username/password、udp、pool、ech/fingerprint | **部分** | [TrustTunnelDialer.swift](../ne/Proxy/TrustTunnel/TrustTunnelDialer.swift#L70) | H2/H3 CONNECT + TCP + `_udp2` 可用；H2 `max-connections/min-streams/max-streams` 池 + `_check` health-check（5s 超时）已接；H3 单连接多 stream；H2/H3 公网受信证书 E2E 已做（Let's Encrypt 真证书；H2 补了 BoringSSL 主机名校验）；client-fingerprint/ECH 明确拒绝 | 低-中 | 官方 TrustTunnel endpoint（Ali VPS） ；H2/H3 pool/health 大并发已在 Ali VPS 公网压测（`scripts/run-trusttunnel-pool-selftest.sh`）；H3 并发半关闭为已知限制（见 CHECKLIST §0/§6）|
 | `sdp`（本项目专有） | **原生** | [SDPDialer.swift](../ne/Proxy/SDP/SDPDialer.swift#L10) | 不适用 mihomo | 本项目 | SDP 网关 |
 
 ### 2.2 L3 / 控制 / 缺失
