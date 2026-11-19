@@ -61,6 +61,7 @@ if [ "${WG_SKIP_BUILD:-0}" != "1" ]; then
         "$ROOT/ne/Merged/Core/LatencyStore.swift" \
         "$ROOT/ne/Proxy/WireGuard/WGEngine.swift" \
         "$ROOT/ne/Proxy/WireGuard/WGProbe.swift" \
+        "$ROOT/ne/Merged/Net/SourceRewriter.swift" \
         "$ROOT/Tools/WGWireguardSelfTest.swift" \
         -framework NetworkExtension -framework Foundation \
         -F "$FW" -framework Tsbridge \
@@ -68,6 +69,18 @@ if [ "${WG_SKIP_BUILD:-0}" != "1" ]; then
         || { echo "error: 编译基准探针失败："; tail -20 "$D/swiftc.log"; exit 1; }
 fi
 [ -x "$SERVER" ] && [ -x "$PROBE" ] || { echo "error: 缺编译产物"; exit 1; }
+
+if [ "${1:-}" = "--hotpath" ]; then
+    python3 - "$WORK" "${WG_HOTPATH_COUNT:-200000}" "${WG_HOTPATH_SIZE:-64}" <<'PY'
+import json, sys
+work, count, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+json.dump({"count": count, "size": size}, open(work + "/hotpath.json", "w"), indent=1)
+PY
+    OUT=$("$PROBE" hotpath "$WORK/hotpath.json" 2>&1)
+    CODE=$?
+    echo "$OUT" | grep -E '^(INFO|RESULT_JSON) '
+    exit $CODE
+fi
 
 read -r S_PORT E_PORT < <(pick_ports 2)
 "$SERVER" -genkey >"$WORK/client-key.json"

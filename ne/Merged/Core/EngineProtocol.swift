@@ -360,6 +360,11 @@ extension TunnelEngine {
     /// 默认按「透传原始包」处理：需要分类器改写源地址才算正确
     var terminatesFlows: Bool { false }
     var tunnelSourceAddress: String? { nil }
+    /// 预解析的 IPv4 隧道地址（主机序，首个八位组在高字节）。
+    ///
+    /// 回程 NAT 还原每包都要用这个地址；`SourceRewriter` 的 String 版每包
+    /// 调一次 `inet_pton`（实测 56ns），配置生效时解析一次即可。
+    var tunnelSourceV4: UInt32? { nil }
     var tunnelSourceAddress6: String? { nil }
     func setNetworkChangeHandler(_ handler: @escaping () -> Void) {}
     func logStatus(_ reason: String) {}

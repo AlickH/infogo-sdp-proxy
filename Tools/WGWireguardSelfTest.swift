@@ -38,6 +38,13 @@ struct WGWireguardSelfTestMain {
                 exit(2)
             }
             code = runEcho(configPath: args[2], specPath: args[3])
+        case "hotpath":
+            // 纯函数微基准：每包地址改写的固定成本（String vs 预解析 UInt32）。
+            guard args.count >= 3 else {
+                FileHandle.standardError.write(Data("hotpath 模式需要 <spec.json>\n".utf8))
+                exit(2)
+            }
+            code = runHotpath(path: args[2])
         case "bench":
             // 通过生产 WGEngine + 真实 WG 服务端的 round-trip 吞吐基准。
             guard args.count >= 4 else {
@@ -71,6 +78,86 @@ struct WGWireguardSelfTestMain {
             exit(2)
         }
         exit(code)
+    }
+
+    // MARK: - 热路径微基准
+
+    /// 纯函数微基准：三层隧道回程 NAT 还原（每包改写目的地址）的固定成本。
+    ///
+    /// 对比 `String` 版（每包 inet_pton）与新加的预解析 `UInt32` 版，
+    /// 以及只做解析的成本，用来判断「配置期缓存地址」值不值。
+    static func runHotpath(path: String) -> Int32 {
+        guard let spec = readJSON(path) else {
+            warn("hotpath: 读配置失败")
+            return 2
+        }
+        let count = max(1, (spec["count"] as? Int) ?? 200_000)
+        let size = max(28, min(1400, (spec["size"] as? Int) ?? 64))
+        let srcIP = IPv4.parse("10.66.0.9") ?? 0x0A420009
+        let dstIP = IPv4.parse("10.66.0.7") ?? 0x0A420007
+        let packet = IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: 40000, dstPort: 9000,
+                                   payload: Data(repeating: 0x5a, count: size - 28))
+        let addrA: UInt32 = 0x0A420007, addrB: UInt32 = 0x0A420008
+        let textA = "10.66.0.7", textB = "10.66.0.8"
+        var sink = 0
+
+        func bench(_ name: String, _ body: (Int) -> Void) -> [String: Any] {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for i in 0..<count { body(i) }
+            let ns = Double(DispatchTime.now().uptimeNanoseconds - t0) / Double(count)
+            print(String(format: "INFO hotpath %@ %.1f ns/包（size=%d）", name, ns, size))
+            return ["name": name, "nsPerPacket": ns]
+        }
+
+        // 正确性：预解析 API 与 String API 必须逐字节等价（含 nil 情形）。
+        var mismatches = 0
+        let addresses = ["10.66.0.7", "192.168.1.1", "255.255.255.255", "0.0.0.0", "10.66.0.9"]
+        for sizeCase in [28, 64, 1200] {
+            let pkt = IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: 40000, dstPort: 9000,
+                                    payload: Data(repeating: 0x11, count: sizeCase - 28))
+            for text in addresses {
+                guard let u32 = SourceRewriter.parseAddress(text) else {
+                    mismatches += 1
+                    print("FAIL hotpath 解析 \(text) 失败")
+                    continue
+                }
+                let a = SourceRewriter.rewrite(pkt, destination: text)
+                let b = SourceRewriter.rewrite(pkt, destinationAddress: u32)
+                if a != b {
+                    mismatches += 1
+                    print("FAIL hotpath destination 改写不一致 size=\(sizeCase) addr=\(text)")
+                }
+                let c = SourceRewriter.rewrite(pkt, source: text)
+                let d = SourceRewriter.rewrite(pkt, sourceAddress: u32)
+                if c != d {
+                    mismatches += 1
+                    print("FAIL hotpath source 改写不一致 size=\(sizeCase) addr=\(text)")
+                }
+            }
+        }
+        print(mismatches == 0 ? "PASS hotpath 预解析地址与 String 版逐字节等价"
+                              : "FAIL hotpath \(mismatches) 处不一致")
+
+        let results: [[String: Any]] = [
+            bench("baseline-loop") { _ in sink &+= 1 },
+            bench("inet-pton-only") { i in
+                if SourceRewriter.parseAddress(i % 2 == 0 ? textA : textB) != nil { sink &+= 1 }
+            },
+            bench("rewrite-string") { i in
+                if SourceRewriter.rewrite(packet, destination: i % 2 == 0 ? textA : textB) != nil {
+                    sink &+= 1
+                }
+            },
+            bench("rewrite-u32") { i in
+                if SourceRewriter.rewrite(packet,
+                                          destinationAddress: i % 2 == 0 ? addrA : addrB) != nil {
+                    sink &+= 1
+                }
+            },
+        ]
+        emitResult(["mode": "hotpath", "count": count, "size": size, "sink": sink,
+                    "pass": mismatches == 0, "results": results])
+        return mismatches == 0 ? 0 : 1
     }
 
     // MARK: - 吞吐基准

@@ -131,6 +131,7 @@ if [ "${WG_SKIP_BUILD:-0}" != "1" ]; then
         "$ROOT/ne/Merged/Core/LatencyStore.swift" \
         "$ROOT/ne/Proxy/WireGuard/WGEngine.swift" \
         "$ROOT/ne/Proxy/WireGuard/WGProbe.swift" \
+        "$ROOT/ne/Merged/Net/SourceRewriter.swift" \
         "$ROOT/Tools/WGWireguardSelfTest.swift" \
         -framework NetworkExtension -framework Foundation \
         -F "$FW" -framework Tsbridge \

@@ -34,13 +34,36 @@ enum SourceRewriter {
     /// 改写源地址（OS → 引擎方向，IPv4）。
     /// 返回 nil 表示无需处理（已经是目标地址）或无法处理（非 IPv4）。
     static func rewrite(_ packet: Data, source to: String) -> Data? {
-        replace(packet, ipFrom: 12, ipTo: 16, with: to)
+        guard let addr = parseAddress(to) else { return nil }
+        return replace(packet, ipFrom: 12, ipTo: 16, with: addr)
     }
 
     /// 改写目的地址（引擎 → OS 方向，IPv4，NAT 还原）。
     /// 返回 nil 表示无需处理或无法处理。
     static func rewrite(_ packet: Data, destination to: String) -> Data? {
-        replace(packet, ipFrom: 16, ipTo: 20, with: to)
+        guard let addr = parseAddress(to) else { return nil }
+        return replace(packet, ipFrom: 16, ipTo: 20, with: addr)
+    }
+
+    /// 预解析版本的源地址改写：`address` 是主机序，首个八位组在高字节
+    /// （与 `IPPrefix.parseIP` 的表示一致）。
+    ///
+    /// 为什么需要：热路径上每包都拿 `String` 调 `inet_pton` 是纯浪费——
+    /// 隧道地址在配置生效时就是固定的，调用方缓存 UInt32 即可。
+    static func rewrite(_ packet: Data, sourceAddress address: UInt32) -> Data? {
+        replace(packet, ipFrom: 12, ipTo: 16, with: address)
+    }
+
+    /// 预解析版本的目的地址改写（NAT 还原）。
+    static func rewrite(_ packet: Data, destinationAddress address: UInt32) -> Data? {
+        replace(packet, ipFrom: 16, ipTo: 20, with: address)
+    }
+
+    /// IPv4 字符串 → 主机序 UInt32（首个八位组在高字节）。非法返回 nil。
+    static func parseAddress(_ text: String) -> UInt32? {
+        var addr = in_addr()
+        guard text.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        return UInt32(bigEndian: addr.s_addr)
     }
 
     /// 改写源地址（OS → 引擎方向，IPv6）。
@@ -53,17 +76,16 @@ enum SourceRewriter {
         replaceIPv6(packet, ipOffset: 24, with: to)
     }
 
-    /// 把 IP 头里 `[ipFrom, ipTo)` 这 4 字节换成 `to`，并重算校验和。
-    private static func replace(_ packet: Data, ipFrom: Int, ipTo: Int, with to: String) -> Data? {
+    /// 把 IP 头里 `[ipFrom, ipTo)` 这 4 字节换成 `address`（主机序），并重算校验和。
+    private static func replace(_ packet: Data, ipFrom: Int, ipTo: Int,
+                                with address: UInt32) -> Data? {
         var p = [UInt8](packet)
         guard p.count >= 20, (p[0] >> 4) == 4 else { return nil }
         let ihl = Int(p[0] & 0x0F) * 4
         guard p.count >= ihl, p.count >= ipTo else { return nil }
 
-        var addr = in_addr()
-        guard to.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
-
-        let target = withUnsafeBytes(of: addr.s_addr) { Array($0) }
+        let target = [UInt8((address >> 24) & 0xFF), UInt8((address >> 16) & 0xFF),
+                      UInt8((address >> 8) & 0xFF), UInt8(address & 0xFF)]
         if p[ipFrom] == target[0], p[ipFrom + 1] == target[1],
            p[ipFrom + 2] == target[2], p[ipFrom + 3] == target[3] {
             return nil

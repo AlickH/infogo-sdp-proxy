@@ -64,11 +64,12 @@ final class WGEngine: TunnelEngine {
     var addresses: [String] { localAddresses }
 
     /// 三层隧道：对端按明文包的源 IP 回包，所以必须把它改写成 10.0.0.3。
-    /// 实时读取 localAddresses（配置里是 10.0.0.3/32）。
-    var tunnelSourceAddress: String? {
-        guard let cidr = localAddresses.first(where: { !$0.contains(":") }) else { return nil }
-        return cidr.split(separator: "/").first.map(String.init) ?? cidr
-    }
+    ///
+    /// 在配置生效时算一次并缓存：这两个值原本是计算属性，每个包都会走
+    /// `first(where:)` + `split` + `String` 分配；而它们只在 apply() 时变。
+    private(set) var tunnelSourceAddress: String?
+    /// 预解析的 IPv4 隧道地址（主机序）。热路径用它跳过每包 `inet_pton`。
+    private(set) var tunnelSourceV4: UInt32?
     private(set) var dnsServers: [String] = []
     let dnsMatchDomain = ""
     private(set) var mtu = 1280
@@ -523,6 +524,9 @@ final class WGEngine: TunnelEngine {
     private func apply(_ plan: WGPlan) {
         routes = plan.routes
         localAddresses = plan.addresses
+        tunnelSourceAddress = plan.addresses.first(where: { !$0.contains(":") })
+            .flatMap { $0.split(separator: "/").first.map(String.init) }
+        tunnelSourceV4 = tunnelSourceAddress.flatMap(SourceRewriter.parseAddress)
         dnsServers = plan.dns
         mtu = plan.mtu
         outboundTargets = plan.outboundTargets
