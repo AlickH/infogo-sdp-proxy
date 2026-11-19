@@ -1674,6 +1674,9 @@ final class FlowWriteback {
         var failedByEngine: [String: Int] = [:]
     }
 
+    /// 单次 writePackets 的包数上限。
+    static let maxChunk = 64
+
     private let write: Writer
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.alick.sdp.flow.writeback", qos: .userInitiated)
@@ -1716,16 +1719,25 @@ final class FlowWriteback {
             pending.removeAll(keepingCapacity: true)
             pendingAF.removeAll(keepingCapacity: true)
             pendingEngine.removeAll(keepingCapacity: true)
-            counters.totalCalls += 1
             lock.unlock()
 
-            if !write(packets, afs) {
-                lock.lock()
-                counters.failedPackets += packets.count
-                for engine in engines {
-                    counters.failedByEngine[engine, default: 0] += 1
+            // 分块写：单次调用上限 64。写线程若被调度延迟，pending 可能积到
+            // 几百个；分块能把单次桥接参数数组的大小与写回失败的影响面都限住。
+            var offset = 0
+            while offset < packets.count {
+                let end = min(offset + Self.maxChunk, packets.count)
+                let slice = Array(packets[offset..<end])
+                let afSlice = Array(afs[offset..<end])
+                lock.lock(); counters.totalCalls += 1; lock.unlock()
+                if !write(slice, afSlice) {
+                    lock.lock()
+                    counters.failedPackets += slice.count
+                    for i in offset..<end {
+                        counters.failedByEngine[engines[i], default: 0] += 1
+                    }
+                    lock.unlock()
                 }
-                lock.unlock()
+                offset = end
             }
         }
     }
