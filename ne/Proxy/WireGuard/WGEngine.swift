@@ -87,6 +87,28 @@ final class WGEngine: TunnelEngine {
         set { lock.lock(); defer { lock.unlock() }; _stopped = newValue }
     }
 
+    /// 读循环代次，每次 `start()` 递增；读循环只在自己那一代仍是当前代时运行。
+    ///
+    /// 为什么需要：restart 时 `start()` 会先把 `stopped` 复位成 false，再调
+    /// `TsbridgeWgStartOn`——后者在 Go 侧 Close 旧设备，让阻塞的
+    /// `TsbridgeWgReadOutboundPacketOn` 返回 nil。旧循环醒来看到
+    /// `stopped == false` 就会继续，于是它可能调 `wgDeviceFor(0)` 抢在
+    /// 新设备创建之前**自己造一个**设备，而这个设备随后会被
+    /// `WgStartOn` 里的 `wgResetDevice` 直接置 nil（不 Close），旧循环永久
+    /// 阻塞在一个被丢弃的设备上（线程泄漏）；即使没抢到，也会和新循环
+    /// 一起消费同一条 out 队列。代次判定让旧循环无条件退出。
+    private var _generation: UInt64 = 0
+    private var generation: UInt64 {
+        get { lock.lock(); defer { lock.unlock() }; return _generation }
+    }
+    /// 开始新一次运行：复位停止标志并递增代次，返回本次运行的代次。
+    private func beginRun() -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        _stopped = false
+        _generation &+= 1
+        return _generation
+    }
+
     /// 解析 + 校验配置，得出 UAPI 与派生的网络设置。
     ///
     /// 纯函数：不碰 wireguard-go、不碰 NetworkExtension，便于自检直接调用。
@@ -513,9 +535,10 @@ final class WGEngine: TunnelEngine {
             return
         }
         apply(plan)
-        // 每次启动重置停止标志：配置变化会 stop + start，若沿用旧的 true，
-        // 新读循环会立刻退出（旧代码在这里踩过坑）。
-        stopped = false
+        // 每次启动复位停止标志并递增代次：配置变化会 stop + start，若沿用
+        // 旧的 true，新读循环会立刻退出（旧代码在这里踩过坑）；代次则保证
+        // 上一次运行遗留的读循环不会接管新设备。
+        let runID = beginRun()
 
         var startErr: NSError?
         guard TsbridgeWgStartOn(handle, plan.uapi, &startErr) else {
@@ -536,11 +559,11 @@ final class WGEngine: TunnelEngine {
                 Diag.log("wg", "读循环启动失败：self 已释放")
                 return
             }
-            Diag.log("wg", "读循环开始运行")
+            Diag.log("wg", "读循环开始运行 gen=\(runID)")
             var got = 0
-            while !self.stopped {
+            while !self.stopped, self.generation == runID {
                 guard let pkt = TsbridgeWgReadOutboundPacketOn(handle) else {
-                    if self.stopped { break }
+                    if self.stopped || self.generation != runID { break }
                     Diag.log("wg", "readOutbound 返回 nil（未停止），继续等待")
                     Thread.sleep(forTimeInterval: 0.02)
                     continue
@@ -557,7 +580,8 @@ final class WGEngine: TunnelEngine {
                 }
                 self.outbound?(bytes)
             }
-            Diag.log("wg", "出向读循环结束 stopped=\(self.stopped)")
+            Diag.log("wg", "出向读循环结束 stopped=\(self.stopped) gen=\(runID) "
+                    + "current=\(self.generation)")
         }
         Diag.log("wg", "started peers=\(plan.outboundTargets.count) routes=\(plan.routes.count) "
                 + "mtu=\(plan.mtu) keepalive=\(plan.keepalive) amnezia=\(!plan.uapi.contains("jc=") ? "off" : "on")")

@@ -36,6 +36,15 @@ struct WGWireguardSelfTestMain {
                 exit(2)
             }
             code = runEcho(configPath: args[2], specPath: args[3])
+        case "restart":
+            // 生命周期回归：反复 start/stop 生产 WGEngine，统计读循环
+            // 「开始 vs 结束」是否平衡。不平衡 = 读线程永久卡在旧设备上。
+            guard args.count >= 4 else {
+                FileHandle.standardError.write(Data("restart 模式需要 <config.json> <cycles>\n".utf8))
+                exit(2)
+            }
+            code = runRestart(configPath: args[2], cycles: Int(args[3]) ?? 20,
+                              hot: args.count >= 5 && args[4] == "hot")
         case "hold":
             // 只把设备拉起来并保持 N 秒，不跑探针：给外部脚本一个「活着的
             // 生产客户端」，用于注入握手包/抓取其回包（cookie 路径 E2E）。
@@ -53,6 +62,113 @@ struct WGWireguardSelfTestMain {
             exit(2)
         }
         exit(code)
+    }
+
+    // MARK: - 生命周期回归
+
+    /// 反复 start/stop 生产 WGEngine，用 Diag.sink 精确统计读循环起止。
+    ///
+    /// 判据：每轮 start 起一个读循环，stop 后必须结束。restart 竞态里
+    /// 旧循环可能被新设备「接走」或卡在被丢弃的设备上，那样就少一条结束
+    /// 日志——这就是泄漏的直接证据，且不依赖线程数采样或 timing。
+    static func runRestart(configPath: String, cycles: Int, hot: Bool = false) -> Int32 {
+        guard let config = readJSON(configPath) else {
+            warn("restart: 读配置失败")
+            return 2
+        }
+        final class Counter: @unchecked Sendable {
+            var started = 0
+            var ended = 0
+            var nilWhileRunning = 0
+            /// 运行中读循环数的峰值：1 才是正常。>1 说明旧循环没退出，
+            /// 正在和新循环一起消费同一条 out 队列（重复消费者）。
+            var maxRunning = 0
+            let lock = NSLock()
+        }
+        let counter = Counter()
+        // sink 是同步投递的，不受 Diag 落盘 0.5s 延迟影响。
+        Diag.sink = { _, message in
+            counter.lock.lock(); defer { counter.lock.unlock() }
+            if message.hasPrefix("读循环开始运行") { counter.started += 1 }
+            else if message.hasPrefix("出向读循环结束") { counter.ended += 1 }
+            else if message.hasPrefix("readOutbound 返回 nil") { counter.nilWhileRunning += 1 }
+        }
+        // 后台 1ms 采样运行中的读循环数。竞态窗口只有微秒级，
+        // 只在重启点采一次很容易漏掉「两个循环并存」的瞬间。
+        let samplerStop = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            while samplerStop.wait(timeout: .now() + .milliseconds(1)) == .timedOut {
+                counter.lock.lock()
+                let running = counter.started - counter.ended
+                if running > counter.maxRunning { counter.maxRunning = running }
+                counter.lock.unlock()
+            }
+        }
+        let engine = WGEngine(name: "lifecycle")
+        var failures: [String] = []
+        let total = max(1, cycles)
+        for i in 0..<total {
+            var startErr: Error?
+            let sem = DispatchSemaphore(value: 0)
+            engine.start(config: config) { err in startErr = err; sem.signal() }
+            _ = sem.wait(timeout: .now() + 5)
+            if let startErr {
+                failures.append("cycle \(i): start 失败 \(startErr.localizedDescription)")
+                break
+            }
+            // 首个周期顺带验证 WgStatsOn（per-device 数据面计数）真的可读。
+            if i == 0 {
+                let stats = TsbridgeWgStatsOn(0)
+                print("INFO stats(handle=0) \(stats.replacingOccurrences(of: "\n", with: " "))")
+                if stats.isEmpty {
+                    failures.append("WgStatsOn 返回空（per-device 计数未导出）")
+                }
+            }
+            // 留出读循环真正阻塞在 Read 上的窗口（竞态只在阻塞时出现）。
+            Thread.sleep(forTimeInterval: 0.05)
+            engine.stop()
+            if hot && i + 1 < total {
+                // 热重启：不等旧循环退出就再 start，复现生产里
+                // 「配置变化 → stop + start 紧挨着」的窗口。
+                let sem2 = DispatchSemaphore(value: 0)
+                engine.start(config: config) { _ in sem2.signal() }
+                _ = sem2.wait(timeout: .now() + 5)
+                Thread.sleep(forTimeInterval: 0.05)
+                continue
+            }
+            // 等本轮循环退出；世代判定下它应在旧设备关闭后立刻返回。
+            let deadline = Date().addingTimeInterval(1.0)
+            while Date() < deadline {
+                counter.lock.lock()
+                let running = counter.started - counter.ended
+                counter.lock.unlock()
+                if running <= 0 { break }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        engine.stop()
+        Thread.sleep(forTimeInterval: 0.2)
+        samplerStop.signal()
+        Thread.sleep(forTimeInterval: 0.01)
+        counter.lock.lock()
+        let started = counter.started, ended = counter.ended
+        let nilRunning = counter.nilWhileRunning, maxRunning = counter.maxRunning
+        counter.lock.unlock()
+        Diag.sink = nil
+        let leaked = started - ended
+        let pass = leaked <= 0 && maxRunning <= 1 && failures.isEmpty
+        print("INFO restart cycles=\(total) hot=\(hot) 读循环开始=\(started) 结束=\(ended)"
+              + " 泄漏=\(leaked) 并发峰值=\(maxRunning) nil未停止=\(nilRunning)")
+        if pass {
+            print("PASS restart 读循环全部退出")
+        } else {
+            print("FAIL restart 读循环泄漏 \(leaked)（开始 \(started) 结束 \(ended)）")
+        }
+        for f in failures { print("FAIL restart/\(f)") }
+        emitResult(["mode": "restart", "cycles": total, "hot": hot, "started": started,
+                    "ended": ended, "leaked": leaked, "maxRunning": maxRunning,
+                    "nilWhileRunning": nilRunning, "pass": pass, "errors": failures])
+        return pass ? 0 : 1
     }
 
     // MARK: - 配置校验用例
