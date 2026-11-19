@@ -97,19 +97,26 @@ final class PacketDispatcher {
 
     /// 诊断计数，便于在 App 侧确认包确实流经了分类器
     private(set) var inboundCount: UInt64 = 0
-    private(set) var outboundCount: UInt64 = 0
     private let counters = DispatchQueue(label: "sdp.dispatcher.counters", attributes: .concurrent)
 
-    /// 写回系统失败次数（per-engine）。
+    /// 引擎 → 系统的写回合并器（把逐包 `writePackets` 合并成批量调用）。
     ///
-    /// `writePackets` 返回 false 表示系统把这个包静默丢弃了。排查吞吐/丢包时，
-    /// 它和 Go 侧的队列满丢包是两个独立的归因入口，必须分开计数：
-    /// 只看带宽分不清「引擎没产出」和「产出了但系统拒收」。
-    private var writeFailCounts: [String: Int] = [:]
-    private var writeFailReported: [String: Int] = [:]
-    private let writeFailLock = NSLock()
+    /// `writePackets` 本身支持数组，但原先每个包调一次、还构造单元素数组：
+    /// 每包一次跨进程桥接 + 一次分配。引擎回吐是逐包回调，合并后同一批包
+    /// 只调一次（见文件末尾 `FlowWriteback` 的说明）。
+    private let writeback: FlowWriteback
+    /// 上次诊断打印时的写回统计，用于只打增量。
+    private var reportedWritePackets = 0
+    private var reportedWriteCalls = 0
+    private var reportedWriteFailed = 0
+    private var reportedWriteFailedByEngine: [String: Int] = [:]
 
-    init(flow: NEPacketTunnelFlow) { self.flow = flow }
+    init(flow: NEPacketTunnelFlow) {
+        self.flow = flow
+        self.writeback = FlowWriteback { packets, afs in
+            flow.writePackets(packets, withProtocols: afs)
+        }
+    }
 
     /// 运行中替换引擎集合（热更新）。
     ///
@@ -647,7 +654,6 @@ final class PacketDispatcher {
         let name = engine.name
         engine.onOutbound { [weak self] packet in
             guard let self = self else { return }
-            self.counters.async(flags: .barrier) { self.outboundCount += 1 }
             let seq = self.bumpOutbound()
             if seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0 {
                 Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
@@ -684,38 +690,36 @@ final class PacketDispatcher {
                 }
             }
             let af: NSNumber = version == 6 ? 30 : 2
-            // writePackets 会返回 false 表示写回被拒（包被静默丢弃）。
-            // 不检查返回值的话，引擎明明产出了包、系统却一个都没收到，
-            // 而日志上看起来一切正常。
-            let ok = self.flow.writePackets([restored], withProtocols: [af])
-            if !ok {
-                self.bumpWriteFail(name)
-                Diag.log("outbound", "FAIL #\(seq) \(name) \(restored.count)B 写回被拒")
-            }
+            // 交给合并器：同一批包只调一次 writePackets。写回失败由
+            // FlowWriteback 按引擎计数，周期诊断里打增量（失败是冷路径，
+            // 不在热路径上做逐包日志）。
+            self.writeback.enqueue(restored, af: af, engine: name)
         }
     }
 
-    /// 写回失败计数 +1。失败是冷路径，用锁即可，不进热路径原子操作。
-    private func bumpWriteFail(_ engine: String) {
-        writeFailLock.lock()
-        writeFailCounts[engine, default: 0] += 1
-        writeFailLock.unlock()
-    }
-
-    /// 周期诊断：只打印自上次以来的增量，避免每 2 秒刷同一行。
+    /// 周期诊断：写回合并比与失败包数，只打印自上次以来的增量。
+    ///
+    /// 合并比（packets/calls）直接说明批量写回是否生效：等于 1 表示
+    /// 每个包仍各写一次，>1 表示同一批被合并。
     func logWriteFailures() {
-        writeFailLock.lock()
-        var deltas: [(String, Int)] = []
-        for (engine, total) in writeFailCounts {
-            let seen = writeFailReported[engine] ?? 0
-            if total > seen {
-                deltas.append((engine, total - seen))
-                writeFailReported[engine] = total
-            }
+        let stats = writeback.stats()
+        let packets = stats.totalPackets - reportedWritePackets
+        let calls = stats.totalCalls - reportedWriteCalls
+        let failed = stats.failedPackets - reportedWriteFailed
+        reportedWritePackets = stats.totalPackets
+        reportedWriteCalls = stats.totalCalls
+        reportedWriteFailed = stats.failedPackets
+        if packets > 0 {
+            let ratio = calls == 0 ? 0 : Double(packets) / Double(calls)
+            Diag.log("flow", "写回 \(packets) 包 / \(calls) 次调用（合并比 "
+                    + String(format: "%.1f", ratio) + "）失败 \(failed) 包")
         }
-        writeFailLock.unlock()
-        for (engine, delta) in deltas.sorted(by: { $0.0 < $1.0 }) {
-            Diag.log("flow", "writePackets 失败 engine=\(engine) +\(delta)")
+        for (engine, total) in stats.failedByEngine {
+            let seen = reportedWriteFailedByEngine[engine] ?? 0
+            if total > seen {
+                Diag.log("flow", "writePackets 被系统拒收 engine=\(engine) +\(total - seen)")
+            }
+            reportedWriteFailedByEngine[engine] = total
         }
     }
 
@@ -1643,5 +1647,91 @@ private extension NSLock {
     func withLock<T>(_ body: () -> T) -> T {
         lock(); defer { unlock() }
         return body()
+    }
+}
+
+// MARK: - 写回合并器
+
+/// 引擎 → 系统的写回合并器。
+///
+/// 为什么需要：`NEPacketTunnelFlow.writePackets` 本身接受数组，但
+/// `installOutboundHandler` 原先每个包调一次，还要构造单元素数组/协议数组。
+/// 引擎回吐是逐包回调，逐包写回就变成「每包一次跨进程桥接 + 一次分配」。
+///
+/// 设计要点：
+/// - **不用定时器**：第一个包触发写线程，写线程把当前已攒的全部包取走写一次。
+///   攒包期间不引入固定延迟——这与「定时 flush」有本质区别（后者拿延迟换吞吐）。
+/// - 单写者：`scheduled` 标志保证同一时刻只有一个 drain 在跑；drain 一轮写完后
+///   继续循环，把写期间新攒的包一起带走。
+/// - 统计在锁内累加（不在热路径做 dispatch/log），周期诊断只读快照。
+final class FlowWriteback {
+    typealias Writer = (_ packets: [Data], _ protocols: [NSNumber]) -> Bool
+
+    struct Stats {
+        var totalPackets = 0
+        var totalCalls = 0
+        var failedPackets = 0
+        var failedByEngine: [String: Int] = [:]
+    }
+
+    private let write: Writer
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.alick.sdp.flow.writeback", qos: .userInitiated)
+    private var pending: [Data] = []
+    private var pendingAF: [NSNumber] = []
+    private var pendingEngine: [String] = []
+    private var scheduled = false
+    private var counters = Stats()
+
+    init(write: @escaping Writer) {
+        self.write = write
+    }
+
+    /// 入队一个包。第一个包负责调度写线程；其余只做追加。
+    func enqueue(_ packet: Data, af: NSNumber, engine: String) {
+        lock.lock()
+        pending.append(packet)
+        pendingAF.append(af)
+        pendingEngine.append(engine)
+        counters.totalPackets += 1
+        let needSchedule = !scheduled
+        if needSchedule { scheduled = true }
+        lock.unlock()
+        if needSchedule {
+            queue.async { [weak self] in self?.drain() }
+        }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            if pending.isEmpty {
+                scheduled = false
+                lock.unlock()
+                return
+            }
+            let packets = pending
+            let afs = pendingAF
+            let engines = pendingEngine
+            pending.removeAll(keepingCapacity: true)
+            pendingAF.removeAll(keepingCapacity: true)
+            pendingEngine.removeAll(keepingCapacity: true)
+            counters.totalCalls += 1
+            lock.unlock()
+
+            if !write(packets, afs) {
+                lock.lock()
+                counters.failedPackets += packets.count
+                for engine in engines {
+                    counters.failedByEngine[engine, default: 0] += 1
+                }
+                lock.unlock()
+            }
+        }
+    }
+
+    func stats() -> Stats {
+        lock.lock(); defer { lock.unlock() }
+        return counters
     }
 }
