@@ -18,14 +18,15 @@ import Network
 final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["anytls"] }
 
-    /// 支持的修饰器：`shadow-tls-opts` / `restls-opts`（都取代 TLS 外层）、
-    /// 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify，仅普通 TLS 路径）。
-    /// 明确拒绝：JLS / REALITY / mux / client-fingerprint / client-metadata
-    /// 以及会话复用调优参数；Restls 与 ShadowTLS 互斥、Restls 不接受 mTLS/ECH/
+    /// 支持的修饰器：`shadow-tls-opts` / `restls-opts` / `jls-opts`（都取代
+    /// TLS 外层）、通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify，
+    /// 仅普通 TLS 路径）。三个外层修饰器互斥。
+    /// 明确拒绝：REALITY / mux / client-fingerprint / client-metadata
+    /// 以及会话复用调优参数；Restls / ShadowTLS / JLS 不接受 mTLS/ECH/
     /// pinning（与 mihomo 一样，这些选项是给普通 TLS 路径的，叠加没有语义）。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        let mapKeys = ["jls-opts", "reality-opts", "mux"]
+        let mapKeys = ["reality-opts", "mux"]
         for key in mapKeys where !(maps[key] ?? [:]).isEmpty { return false }
         let flatKeys = ["jls", "reality", "mux",
                         "client-fingerprint", "client-metadata",
@@ -45,11 +46,14 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         if shadow.error != nil { return false }
         let restls = RestlsClientOptions.parse(config: config, maps: maps)
         if restls.error != nil { return false }
-        if shadow.options != nil, restls.options != nil { return false }
+        let jls = JLSClientOptions.parse(config: config, maps: maps)
+        if jls.error != nil { return false }
+        let securityModes = [shadow.options != nil, restls.options != nil,
+                             jls.options != nil].filter { $0 }.count
+        if securityModes > 1 { return false }
         if restls.options != nil, tls.needsBoringTLS { return false }
-        if shadow.options != nil, tls.needsBoringTLS {
-            return false
-        }
+        if shadow.options != nil, tls.needsBoringTLS { return false }
+        if jls.options != nil, tls.needsBoringTLS { return false }
         return true
     }
 
@@ -63,9 +67,12 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     private let passwordDigest: Data
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
     private let shadowTLS: ShadowTLSClientOptions?
-    /// restls-opts（nil = 普通 TLS / ShadowTLS 路径）。
+    /// restls-opts（nil = 普通 TLS / ShadowTLS / JLS 路径）。
     private let restls: RestlsClientOptions?
-    /// shadow-tls-opts / restls-opts 的解析/组合错误（supports 之外再兜一层明确失败）。
+    /// jls-opts（nil = 普通 TLS / ShadowTLS / Restls 路径）。
+    private let jls: JLSClientOptions?
+    /// shadow-tls-opts / restls-opts / jls-opts 的解析/组合错误
+    /// （supports 之外再兜一层明确失败）。
     private let configError: String?
     /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
     private let client: AnyTLSClient
@@ -88,33 +95,42 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.shadowTLS = shadow.options
         let restls = RestlsClientOptions.parse(config: config, maps: maps)
         self.restls = restls.options
+        let jls = JLSClientOptions.parse(config: config, maps: maps)
+        self.jls = jls.options
+        let modes = [shadow.options != nil, restls.options != nil,
+                     jls.options != nil].filter { $0 }.count
         if let error = shadow.error {
             self.configError = "anytls shadow-tls-opts 配置无效：\(error)"
         } else if let error = restls.error {
             self.configError = "anytls restls-opts 配置无效：\(error)"
-        } else if shadow.options != nil, restls.options != nil {
-            self.configError = "anytls ShadowTLS 与 Restls 互斥（两者都取代 TLS 外层）"
+        } else if let error = jls.error {
+            self.configError = "anytls jls-opts 配置无效：\(error)"
+        } else if modes > 1 {
+            self.configError = "anytls ShadowTLS / Restls / JLS 互斥（都取代 TLS 外层）"
         } else if restls.options != nil, tls.needsBoringTLS {
             self.configError = "anytls Restls 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
         } else if shadow.options != nil, tls.needsBoringTLS {
             self.configError = "anytls ShadowTLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        } else if jls.options != nil, tls.needsBoringTLS {
+            self.configError = "anytls JLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
         } else {
             self.configError = nil
         }
         self.client = AnyTLSClient(server: server, port: port,
                                    passwordDigest: passwordDigest, tls: tls,
                                    shadowTLS: shadow.options,
-                                   restls: restls.options)
+                                   restls: restls.options,
+                                   jls: jls.options)
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
     /// 链式拨号：TLS 之上的会话/流逻辑不变，只是底层连接由前置代理提供。
-    /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL、ShadowTLS / Restls
-    /// 自己开裸 socket 做握手，都不能叠在已有流上，这类节点明确不支持链式。
+    /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL、ShadowTLS / Restls /
+    /// JLS 自己开裸 socket 做握手，都不能叠在已有流上，这类节点明确不支持链式。
     var supportsChaining: Bool {
         !tls.needsBoringTLS && tls.configError == nil
-            && shadowTLS == nil && restls == nil
+            && shadowTLS == nil && restls == nil && jls == nil
     }
 
     /// 在已有代理流上做 AnyTLS：TLS-over-stream + 一次认证 + 打开目标流。
@@ -132,6 +148,8 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         guard supportsChaining else {
             if restls != nil {
                 reject("Restls 自己开裸 socket 做 TLS 1.3 握手，无法在链式流上执行")
+            } else if jls != nil {
+                reject("JLS 自己开裸 socket 做 TLS 1.3 握手，无法在链式流上执行")
             } else if shadowTLS != nil {
                 reject("ShadowTLS 自己开裸 socket 做握手，无法在链式流上执行")
             } else {
@@ -235,20 +253,24 @@ final class AnyTLSClient: @unchecked Sendable {
     private let tls: ProxyTLS
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
     private let shadowTLS: ShadowTLSClientOptions?
-    /// Restls 外层（nil = 普通 TLS / ShadowTLS）。
+    /// Restls 外层（nil = 普通 TLS / ShadowTLS / JLS）。
     private let restls: RestlsClientOptions?
+    /// JLS 外层（nil = 普通 TLS / ShadowTLS / Restls）。
+    private let jls: JLSClientOptions?
     private let lock = NSLock()
     private var sessions: [AnyTLSMultiplexSession] = []
     private var sweepTimer: DispatchSourceTimer?
 
     init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS,
-         shadowTLS: ShadowTLSClientOptions?, restls: RestlsClientOptions?) {
+         shadowTLS: ShadowTLSClientOptions?, restls: RestlsClientOptions?,
+         jls: JLSClientOptions?) {
         self.server = server
         self.port = port
         self.passwordDigest = passwordDigest
         self.tls = tls
         self.shadowTLS = shadowTLS
         self.restls = restls
+        self.jls = jls
         // 空闲会话回收：否则每次并发高峰都会永久留下几条 TLS 连接
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "anytls-idle"))
         timer.schedule(deadline: .now() + 30, repeating: 30)
@@ -286,10 +308,21 @@ final class AnyTLSClient: @unchecked Sendable {
         }
     }
 
-    /// 建一条 AnyTLS 会话的底层字节流：Restls / ShadowTLS v3 取代普通 TLS。
+    /// 建一条 AnyTLS 会话的底层字节流：Restls / JLS / ShadowTLS v3 取代普通 TLS。
     private func openBase(queue: DispatchQueue,
                           completion: @escaping @Sendable
                           (Result<ProxyStream, Error>) -> Void) {
+        if let jls {
+            // mihomo 的 JLS 握手 SNI 就是节点 Host（sni 缺省时用 server），
+            // 必须与服务端 jls-config.sni 一致。
+            let sni = tls.serverName.isEmpty ? server : tls.serverName
+            JLSStream(host: server, port: port, sni: sni,
+                      username: jls.username, password: jls.password,
+                      alpn: tls.alpn) { result in
+                completion(result.map { $0 as ProxyStream })
+            }
+            return
+        }
         if let restls {
             // mihomo 的 Restls 握手 SNI 就是节点 Host（sni 缺省时用 server）。
             let sni = tls.serverName.isEmpty ? server : tls.serverName

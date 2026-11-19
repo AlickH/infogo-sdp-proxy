@@ -52,6 +52,8 @@ typedef NS_ENUM(NSInteger, RTLErrorCode) {
     RTLErrorCanceled,
     /// 协议错误（记录越界、非预期消息）
     RTLErrorProtocol,
+    /// JLS 认证失败：ServerHello.random 解不开（密码错、SNI 不匹配或对端不是 JLS）
+    RTLErrorJlsAuth,
 };
 
 typedef void (^RTLCompletion)(NSError * _Nullable error);
@@ -114,6 +116,35 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
         restlsClientFinishedObserver:(void (^)(NSData *clientFinishedRecord))finishedObserver
     NS_DESIGNATED_INITIALIZER
     NS_SWIFT_NAME(init(host:port:sni:alpn:skipVerify:restlsSessionId:restlsFirstRecordMask:restlsClientFinished:));
+
+/// JLS 客户端（mihomo `jls-opts`）用的普通 TLS 1.3 握手模式。
+///
+/// JLS 与 ShadowTLS / Restls 一样是「TLS 层协议」：复用同一条自建 ClientHello
+/// + 自算 key schedule 的 plain 握手路径，只把两处协议差异做成必填回调
+/// （REALITY / ShadowTLS / Restls 不设置这些回调时行为与原来逐字节一致）：
+///
+///   - `clientHelloRandomProvider`：参数是 **random 32 字节已清零的完整
+///     ClientHello 握手消息**（含 4 字节握手头）。JLS 的客户端认证就是
+///     fakeRandom = AES-256-GCM(SHA256(password||authData),
+///     nonce=SHA256(username||authData), seed16)；返回值会写回 ClientHello 的
+///     random 字段，transcript 用的是写回后的字节，与实际发送一致。返回值不是
+///     32 字节时握手明确失败。
+///   - `serverHelloAuthenticator`：参数是收到的**完整 ServerHello 握手消息**
+///     （含 4 字节握手头）。返回 YES 表示 JLS 认证通过；返回 NO 握手以
+///     `RTLErrorJlsAuth` 明确失败（不回落普通 TLS）。认证通过后服务端证书
+///     是现场生成的自签伪装证书，因此证书链与 CertificateVerify 校验跳过，
+///     TLS Finished 仍逐字节校验。
+///
+/// 握手完成后**仍然使用 TLS 记录层**（与 ShadowTLS/Restls 切裸字节流不同）。
+/// 两个回调都必填，在内部串行队列上执行。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+      jlsClientHelloRandomProvider:(NSData * _Nullable (^)(NSData *clientHelloWithZeroRandom))randomProvider
+        jlsServerHelloAuthenticator:(BOOL (^)(NSData *serverHello))serverHelloAuthenticator
+    NS_DESIGNATED_INITIALIZER
+    NS_SWIFT_NAME(init(host:port:sni:alpn:jlsClientHelloRandom:jlsServerHelloAuthenticator:));
 
 /// ShadowTLS 握手拿到的 ServerHello random（32 字节）。
 @property (nonatomic, readonly, copy, nullable) NSData *serverRandom;

@@ -836,6 +836,15 @@ public:
     void (^restlsClientFinishedObserver)(NSData *record) = nil;
     bool restlsMaskApplied = false;
 
+    // ── JLS 客户端（可选；未启用时与原来逐字节一致）──
+    /// JLS 模式：ClientHello.random 换成调用方算好的派生值；ServerHello 的
+    /// random 由调用方校验（解不开直接失败）；认证成功后跳过伪装证书校验，
+    /// 但握手完成后仍走 TLS 记录层（不切裸流）。
+    bool jlsMode = false;
+    bool jlsAuthenticated = false;
+    NSData *(^jlsClientHelloRandomProvider)(NSData *helloWithZeroRandom) = nil;
+    BOOL (^jlsServerHelloAuthenticator)(NSData *serverHello) = nil;
+
     /// 打开 Restls 模式。必须在 start() 之前、在构造线程上调用（此后队列才开始跑）。
     void enableRestls(NSData *(^sessionIdProvider)(NSData *, NSData *),
                       NSData *(^firstRecordMaskProvider)(NSData *),
@@ -844,6 +853,16 @@ public:
         restlsSessionIdProvider = [sessionIdProvider copy];
         restlsFirstRecordMaskProvider = [firstRecordMaskProvider copy];
         restlsClientFinishedObserver = [clientFinishedObserver copy];
+    }
+
+    /// 打开 JLS 模式。必须在 start() 之前、在构造线程上调用。
+    void enableJLS(NSData *(^clientHelloRandomProvider)(NSData *),
+                   BOOL (^serverHelloAuthenticator)(NSData *)) {
+        jlsMode = true;
+        jlsClientHelloRandomProvider = [clientHelloRandomProvider copy];
+        jlsServerHelloAuthenticator = [serverHelloAuthenticator copy];
+        plainMode = true;
+        plainPassword.clear();
     }
 
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
@@ -1062,6 +1081,30 @@ void RTLSClient::beginHandshake() {
                                         hello, authKey)) {
         fail(RTLErrorHandshake, @"REALITY 认证参数计算失败");
         return;
+    }
+    if (jlsMode) {
+        // JLS 客户端认证：把 random 32 字节清零后的整条 ClientHello 握手消息
+        // （含 4 字节握手头）交给调用方，由它用 username/password 派生
+        // AES-256-GCM 的 fakeRandom 写回。写回后的 hello 才是实际发送字节，
+        // transcript（onServerHello 里 insert）与发送逐字节一致。
+        // 这一步必须在 session_id / 扩展全部定稿之后，authData 才与线上相同。
+        const size_t randomOffset = 4 + 2;  // 握手头(4) + legacy_version(2)
+        if (!jlsClientHelloRandomProvider || hello.size() < randomOffset + 32) {
+            fail(RTLErrorConfig, @"JLS ClientHello random 回调缺失或 ClientHello 结构异常");
+            return;
+        }
+        Bytes authHello = hello;
+        memset(authHello.data() + randomOffset, 0, 32);
+        NSData *authData = [NSData dataWithBytes:authHello.data()
+                                          length:authHello.size()];
+        NSData *fakeRandom = jlsClientHelloRandomProvider(authData);
+        if (fakeRandom.length != 32) {
+            fail(RTLErrorConfig, @"JLS ClientHello random 必须是 32 字节");
+            return;
+        }
+        memcpy(hello.data() + randomOffset, fakeRandom.bytes, 32);
+        helloRandom.assign((const uint8_t *)fakeRandom.bytes,
+                           (const uint8_t *)fakeRandom.bytes + 32);
     }
     // AuthKey 是 REALITY 认证的核心中间量：它与服务端用同一对 key_share
     // 算出来的值逐字节相同，任何一处（X25519 输入、HKDF salt/info、版本号、
@@ -1498,6 +1541,26 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         fail(RTLErrorHandshake, @"服务端要求 HelloRetryRequest（不受支持）");
         return;
     }
+    if (jlsMode) {
+        // JLS 服务端认证：ServerHello.random 必须能用 username/password 解开
+        // （authData 是 ServerHello 握手消息本身、random 清零；与 Go 客户端
+        // jls.go:authenticateJLSServerHello 一致）。解不开说明对端不是 JLS、
+        // 密码错或 SNI 与服务端 jls-config.sni 不一致——明确失败，不继续按
+        // 普通 TLS 握手（那会把伪装证书当成真证书去校验）。
+        if (!jlsServerHelloAuthenticator) {
+            fail(RTLErrorConfig, @"JLS ServerHello 认证回调缺失");
+            return;
+        }
+        NSData *serverHelloRaw = [NSData dataWithBytes:raw.data() length:raw.size()];
+        if (!jlsServerHelloAuthenticator(serverHelloRaw)) {
+            fail(RTLErrorJlsAuth,
+                 @"JLS 认证失败：ServerHello.random 无法用 username/password 解开"
+                 @"（密码错误、SNI 与服务端 jls-config.sni 不一致，或对端不是 JLS）");
+            return;
+        }
+        jlsAuthenticated = true;
+        RTLLog(@"JLS ServerHello 认证通过");
+    }
     size_t sidLen = p[34];
     if (35 + sidLen + 3 > body.size()) {
         fail(RTLErrorProtocol, @"ServerHello 长度错误");
@@ -1643,6 +1706,17 @@ void RTLSClient::onCertificate(const Bytes &body) {
         return;
     }
     if (plainMode) {
+        if (jlsMode) {
+            if (!jlsAuthenticated) {
+                fail(RTLErrorJlsAuth, @"JLS 未认证却收到证书");
+                return;
+            }
+            // JLS 认证通过后服务端证书是现场生成的自签伪装证书
+            // （mihomo jls.NewServerConfig 用随机 P-256 密钥对），与 Go 客户端
+            // 一致跳过证书链校验；TLS Finished 仍逐字节校验握手完整性。
+            RTLLog(@"JLS 跳过伪装证书校验（JLS 已认证）");
+            return;
+        }
         const char *purposeLabel = restlsMode ? "Restls" : "ShadowTLS";
         if (plainSkipVerify) {
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
@@ -1707,6 +1781,16 @@ void RTLSClient::onCertificate(const Bytes &body) {
 
 void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
     if (plainMode) {
+        if (jlsMode) {
+            if (!jlsAuthenticated) {
+                fail(RTLErrorJlsAuth, @"JLS 未认证却收到 CertificateVerify");
+                return;
+            }
+            // 与 Go 客户端一致：JLS 认证后伪装证书的签名不再校验，只把消息
+            // 计入 transcript（Finished 校验覆盖它）。
+            RTLLog(@"JLS 跳过 CertificateVerify 签名校验（JLS 已认证）");
+            return;
+        }
         if (plainSkipVerify) {
             // skip-cert-verify 下不校验目标站点签名；TLS Finished 仍会校验握手完整性。
             (void)body; (void)raw;
@@ -1815,8 +1899,11 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     if (plainMode || restlsMode) {
         // ShadowTLS v3 / Restls 在 TLS 握手后立即切到自己的记录层；
         // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
-        rawRead = true;
-        rawWrite = true;
+        // JLS 例外：它的记录层就是普通 TLS 1.3，继续留在 TLS 记录层。
+        if (!jlsMode) {
+            rawRead = true;
+            rawWrite = true;
+        }
     }
     if (timer) {
         dispatch_source_cancel(timer);
@@ -2109,6 +2196,41 @@ void RTLSClient::drainRead() {
             return self;
         }
         _impl->enableRestls(sessionIdProvider, maskProvider, finishedObserver);
+        auto impl = _impl;
+        dispatch_async(impl->queue, ^{ impl->start(); });
+    }
+    return self;
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+      jlsClientHelloRandomProvider:(NSData * _Nullable (^)(NSData *))randomProvider
+        jlsServerHelloAuthenticator:(BOOL (^)(NSData *))serverHelloAuthenticator {
+    self = [super init];
+    if (self) {
+        std::vector<std::string> protos;
+        for (NSString *item in alpn) {
+            if (item.length > 0 && item.length <= 255) { protos.push_back(item.UTF8String); }
+        }
+        if (protos.empty()) {
+            protos.push_back("h2");
+            protos.push_back("http/1.1");
+        }
+        // JLS 的 TLS 握手走 plain 模式（自建 ClientHello、跳过真实站点证书
+        // 校验的既有路径），再由 enableJLS 打开 JLS 专属的两处回调。
+        _impl = std::make_shared<RTLSClient>(
+            host.UTF8String ?: "", port, sni.UTF8String ?: "",
+            Bytes(), Bytes(), protos, true, "", false);
+        if (randomProvider == nil || serverHelloAuthenticator == nil) {
+            auto impl = _impl;
+            dispatch_async(impl->queue, ^{
+                impl->fail(RTLErrorConfig, @"JLS 初始化缺少必须的回调");
+            });
+            return self;
+        }
+        _impl->enableJLS(randomProvider, serverHelloAuthenticator);
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
