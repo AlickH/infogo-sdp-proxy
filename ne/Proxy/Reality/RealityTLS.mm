@@ -837,6 +837,23 @@ struct PendingPayload {
     RTLCompletion completion;
 };
 
+/// 把一批「已入队但还没写进发送缓冲」的 payload 完成回调以 error 全部回调一次，
+/// 并清空队列。
+///
+/// 握手完成前 `sendBytes` 会把数据排在 pendingPayloads（等握手完成后才开始
+/// 加密/写出），这些 completion 不在 `sends` 里。因此 fail()/cancel() 在
+/// teardown 之前**必须**用本函数把它们结掉；否则调用方（ShadowTLS / Restls /
+/// JLS 适配器、VLESS 请求头）永远等不到 completion。
+static void completePendingPayloads(std::deque<PendingPayload> &payloads, NSError *error) {
+    // 先整体摘出队列再回调：completion 里可能重入 sendBytes/cancel（都只是
+    // dispatch_async 回本队列），不能一边遍历一边让回调看到未清空的队列。
+    std::deque<PendingPayload> done;
+    done.swap(payloads);
+    for (auto &payload : done) {
+        if (payload.completion) { payload.completion(error); }
+    }
+}
+
 const size_t kMaxRecord = 16384;
 
 char kQueueKeyStorage;  // dispatch_queue_set_specific 的键（同进程内唯一）
@@ -1302,6 +1319,8 @@ void RTLSClient::fail(RTLErrorCode code, NSString *message) {
     for (auto &completion : ready) {
         if (completion) { completion(failure); }
     }
+    // 握手前排队、还没开始写出的 payload 也要以同一个错误结掉（见 helper 注释）。
+    completePendingPayloads(pendingPayloads, failure);
     completeSends(failure, false);
     teardown();
 }
@@ -1318,6 +1337,7 @@ void RTLSClient::cancel() {
     for (auto &completion : ready) {
         if (completion) { completion(error); }
     }
+    completePendingPayloads(pendingPayloads, error);
     completeSends(error, false);
     teardown();
 }
@@ -1409,6 +1429,13 @@ void RTLSClient::onReadable() {
         }
     }
     if (failed) { return; }
+    // 握手完成前对端就 EOF：剩余字节已经消费完，握手不可能再推进。必须立刻
+    // 以错误结束（而不是干等 15s 握手超时），否则握手前排队在 pendingPayloads
+    // 里的 send completion 也要跟着拖到超时才有结果。
+    if (!ready && rxEOF) {
+        fail(RTLErrorConnectionClosed, @"对端在 TLS 握手完成前关闭了连接");
+        return;
+    }
     flush();
     drainRead();
     updateReadBackpressure();
@@ -2096,9 +2123,17 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     // 握手前排队的数据（VLESS 请求头）现在发出去
     std::deque<PendingPayload> queued;
     queued.swap(pendingPayloads);
-    for (auto &payload : queued) {
+    while (!queued.empty()) {
+        PendingPayload payload = std::move(queued.front());
+        queued.pop_front();
         appendPayload(payload.data, payload.completion);
-        if (failed) { return; }
+        if (failed) {
+            // appendPayload 失败时只回调了**它自己这一条**；剩余 queued 里的
+            // completion 还在本局部队列里（fail() 已经看不到它们），必须在这里
+            // 以同一个 failure 结掉，否则调用方永远等不到 completion。
+            completePendingPayloads(queued, failure);
+            return;
+        }
     }
     flush();
 }
