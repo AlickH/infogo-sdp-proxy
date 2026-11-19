@@ -301,8 +301,8 @@ final class PacketDispatcher {
         lock.lock()
         let upstreams = dnsUpstreams
         let inSeq = inboundSeq
-        let outSeq = outboundSeq
         lock.unlock()
+        let outSeq = UInt64(writeback.stats().totalPackets)
         fakeNATLock.lock()
         let natCount = fakeNAT.count
         let flowNatCount = fakeFlowNAT.count
@@ -654,10 +654,6 @@ final class PacketDispatcher {
         let name = engine.name
         engine.onOutbound { [weak self] packet in
             guard let self = self else { return }
-            let seq = self.bumpOutbound()
-            if seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0 {
-                Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
-            }
             // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
             let version = (packet.first ?? 0) >> 4
             var restored: Data
@@ -691,10 +687,13 @@ final class PacketDispatcher {
                 }
             }
             let af: NSNumber = version == 6 ? 30 : 2
-            // 交给合并器：同一批包只调一次 writePackets。写回失败由
-            // FlowWriteback 按引擎计数，周期诊断里打增量（失败是冷路径，
-            // 不在热路径上做逐包日志）。
-            self.writeback.enqueue(restored, af: af, engine: name)
+            // 交给合并器：同一批包只调一次 writePackets。序号复用它已经拿的锁，
+            // 不再每包抢一次主锁；写回失败由 FlowWriteback 按引擎计数，
+            // 周期诊断里打增量（失败是冷路径，不在热路径上做逐包日志）。
+            let seq = self.writeback.enqueue(restored, af: af, engine: name)
+            if UInt64(seq) <= Self.logSampleFirst || UInt64(seq) % Self.logSampleEvery == 0 {
+                Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
+            }
         }
     }
 
@@ -1620,19 +1619,6 @@ final class PacketDispatcher {
     /// 只警告一次，避免每个包都写日志
     private var warnedMissingFinal = false
     private var inboundSeq: UInt64 = 0
-    private var outboundSeq: UInt64 = 0
-
-    private func bumpInbound() -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        inboundSeq += 1
-        return inboundSeq
-    }
-
-    private func bumpOutbound() -> UInt64 {
-        lock.lock(); defer { lock.unlock() }
-        outboundSeq += 1
-        return outboundSeq
-    }
 
     // MARK: - 工具
 
@@ -1702,18 +1688,24 @@ final class FlowWriteback {
     }
 
     /// 入队一个包。第一个包负责调度写线程；其余只做追加。
-    func enqueue(_ packet: Data, af: NSNumber, engine: String) {
+    ///
+    /// 返回该包的出向序号（从 1 开始）。序号本来由 dispatcher 用主锁维护，
+    /// 现在复用这里已经在拿的锁，省掉每包一次主锁获取。
+    @discardableResult
+    func enqueue(_ packet: Data, af: NSNumber, engine: String) -> Int {
         lock.lock()
         pending.append(packet)
         pendingAF.append(af)
         pendingEngine.append(engine)
         counters.totalPackets += 1
+        let seq = counters.totalPackets
         let needSchedule = !scheduled
         if needSchedule { scheduled = true }
         lock.unlock()
         if needSchedule {
             queue.async { [weak self] in self?.drain() }
         }
+        return seq
     }
 
     private func drain() {
