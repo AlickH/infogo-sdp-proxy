@@ -1,6 +1,34 @@
 import Foundation
 import NetworkExtension
+import Darwin
 import Tsbridge
+
+/// WireGuard 引擎的配置解析结果。
+///
+/// 把「[String: Any] → UAPI + 路由/地址/DNS/MTU/外联目标」这段纯逻辑从引擎里
+/// 拆出来，是为了能脱离 NetworkExtension 单独验证：配置校验（多 peer、
+/// AmneziaWG 参数、ip-stack、reserved、mtu、allowed-ips）全部走这一条路径，
+/// `Tools/WGWireguardSelfTest.swift` 编译的就是这份生产代码。
+struct WGPlan {
+    let uapi: String
+    let routes: [String]
+    let addresses: [String]
+    let dns: [String]
+    let mtu: Int
+    let outboundTargets: [String]
+    let keepalive: Int
+}
+
+/// WireGuard 配置错误。所有「不支持/非法」都必须抛这里，不能静默降级。
+enum WGConfigError: LocalizedError, Equatable {
+    case invalid(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid(let message): return "WireGuard 配置错误: \(message)"
+        }
+    }
+}
 
 /// 合并模式下的 WireGuard 引擎。
 ///
@@ -45,7 +73,10 @@ final class WGEngine: TunnelEngine {
     let dnsMatchDomain = ""
     private(set) var mtu = 1280
 
-    /// WG 的 endpoint（加密 UDP 的收发对端）必须排除出隧道
+    /// WG 的 endpoint（加密 UDP 的收发对端）必须排除出隧道。
+    ///
+    /// 多 peer 时是**每个** peer 的 endpoint：漏掉任何一个，那条 peer 的
+    /// 加密 UDP 会被自己的 utun 吸回隧道，表现是握手永远不成功。
     private(set) var outboundTargets: [String] = []
 
     private var outbound: ((Data) -> Void)?
@@ -56,86 +87,438 @@ final class WGEngine: TunnelEngine {
         set { lock.lock(); defer { lock.unlock() }; _stopped = newValue }
     }
 
+    /// 解析 + 校验配置，得出 UAPI 与派生的网络设置。
+    ///
+    /// 纯函数：不碰 wireguard-go、不碰 NetworkExtension，便于自检直接调用。
+    /// 校验原则与 mihomo `WireGuardOption` 对齐：
+    ///   - `peers[]` 非空即多 peer 模式，每个 peer 必须有自己的 `allowed-ips`
+    ///     （mihomo: "missing allowed_ips for peer i"）；单 peer 用全局
+    ///     `allowedIPs`。
+    ///   - 本地地址（address）必填（mihomo: "missing local address"）。
+    ///   - 预留的 `reserved` 必须是 3 个 0...255 字节。
+    ///   - `ip-stack`：本引擎是「内核 utun + 用户态加解密」的透传隧道，
+    ///     IP 栈就是系统栈，不存在 mihomo 的 gvisor/mips 用户态栈；
+    ///     只接受 `system`，其它取值明确拒绝，不静默忽略。
+    static func buildPlan(config: [String: Any]) throws -> WGPlan {
+        // ---- private key ----
+        guard let privateKeyB64 = config["privateKey"] as? String, !privateKeyB64.isEmpty else {
+            throw WGConfigError.invalid("缺 privateKey")
+        }
+        guard let privateHex = hex(fromBase64: privateKeyB64) else {
+            throw WGConfigError.invalid("privateKey 不是 32 字节 base64")
+        }
+
+        // ---- ip-stack：只有 system 有现实语义 ----
+        if let raw = config["ip-stack"] ?? config["ipStack"] {
+            let mode: String
+            if let s = raw as? String {
+                mode = s
+            } else if let m = raw as? [String: Any], let s = m["mode"] as? String {
+                if m["congestion-controller"] != nil || m["congestionController"] != nil {
+                    throw WGConfigError.invalid("ip-stack.congestion-controller 不受支持（本引擎没有用户态 IP 栈）")
+                }
+                mode = s
+            } else {
+                throw WGConfigError.invalid("ip-stack 必须是字符串或 {mode: ...}")
+            }
+            let normalized = mode.lowercased()
+            guard normalized == "system" else {
+                throw WGConfigError.invalid(
+                    "ip-stack=\(mode) 不受支持：本引擎是内核 utun 透传隧道，"
+                    + "IP 栈固定为系统栈（等价 ip-stack=system）；"
+                    + "gvisor/mips/mixed/auto 是 mihomo 用户态 IP 栈的选项，SDPNE 未实现")
+            }
+        }
+
+        // ---- 地址 / 路由 / DNS ----
+        let addresses = (config["addresses"] as? [String]) ?? []
+        guard !addresses.isEmpty else {
+            throw WGConfigError.invalid("缺 addresses（本机在该隧道的地址，如 10.0.0.3/32）")
+        }
+        for cidr in addresses where !isValidCIDR(cidr) {
+            throw WGConfigError.invalid("address 不是合法 CIDR: \(cidr)")
+        }
+        let routes = (config["allowedIPs"] as? [String]) ?? []
+        guard !routes.isEmpty else {
+            throw WGConfigError.invalid("缺 allowedIPs（空值会让隧道接管全部流量却没有任何对端可路由）")
+        }
+        for cidr in routes where !isValidCIDR(cidr) {
+            throw WGConfigError.invalid("allowedIPs 不是合法 CIDR: \(cidr)")
+        }
+        let dns = (config["dns"] as? [String]) ?? []
+        for server in dns where !isValidIP(server) {
+            throw WGConfigError.invalid("dns 不是合法 IP: \(server)")
+        }
+
+        // ---- MTU：默认 1280 保持不变；显式值越界明确拒绝 ----
+        var mtu = 1280
+        if let raw = config["mtu"] {
+            guard let m = asInt(raw) else {
+                throw WGConfigError.invalid("mtu 必须是整数")
+            }
+            guard (576...9000).contains(m) else {
+                throw WGConfigError.invalid("mtu=\(m) 超出范围 576...9000")
+            }
+            mtu = m
+        }
+
+        // ---- keepalive：缺省 25（NAT 保活）；显式 0 表示关闭 ----
+        var keepalive = 25
+        if let raw = config["persistentKeepalive"] {
+            guard let ka = asInt(raw) else {
+                throw WGConfigError.invalid("persistentKeepalive 必须是整数")
+            }
+            guard (0...65535).contains(ka) else {
+                throw WGConfigError.invalid("persistentKeepalive=\(ka) 超出范围 0...65535")
+            }
+            keepalive = ka
+        }
+
+        // ---- reserved（WARP）：全局 3 字节，Go 桥按全局改写握手包头 ----
+        var reserved: [Int]?
+        if let raw = config["reserved"] {
+            guard let list = raw as? [Int], list.count == 3 else {
+                throw WGConfigError.invalid("reserved 必须是 3 个整数（0...255）")
+            }
+            for v in list where !(0...255).contains(v) {
+                throw WGConfigError.invalid("reserved 元素越界: \(v)")
+            }
+            reserved = list
+        }
+
+        // ---- AmneziaWG 混淆参数 ----
+        let amneziaLines = try buildAmneziaLines(config["amnezia"])
+
+        // ---- peers ----
+        let rawPeers = (config["peers"] as? [[String: Any]]) ?? []
+        var peerUAPI: [String] = []
+        var outboundTargets: [String] = []
+        var seenKeys = Set<String>()
+        var sawEndpoint = false
+
+        func appendEndpoint(_ endpoint: String) throws {
+            guard let hostPort = validateEndpoint(endpoint) else {
+                throw WGConfigError.invalid("endpoint 不是合法的 host:port: \(endpoint)")
+            }
+            if !outboundTargets.contains(hostPort) { outboundTargets.append(hostPort) }
+            sawEndpoint = true
+        }
+
+        if !rawPeers.isEmpty {
+            // 多 peer：与 mihomo 一致——peers[] 优先，单 peer 字段被忽略。
+            for (index, peer) in rawPeers.enumerated() {
+                guard let pk = peer["publicKey"] as? String, let pubHex = hex(fromBase64: pk) else {
+                    throw WGConfigError.invalid("peers[\(index)] 缺 publicKey 或不是 32 字节 base64")
+                }
+                guard seenKeys.insert(pubHex).inserted else {
+                    throw WGConfigError.invalid("peers[\(index)] 的 publicKey 与前面的 peer 重复")
+                }
+                var lines = ["public_key=\(pubHex)"]
+
+                if let psk = peer["presharedKey"] as? String, !psk.isEmpty {
+                    guard let pskHex = hex(fromBase64: psk) else {
+                        throw WGConfigError.invalid("peers[\(index)].presharedKey 不是 32 字节 base64")
+                    }
+                    lines.append("preshared_key=\(pskHex)")
+                }
+
+                if let r = peer["reserved"] {
+                    let list = r as? [Int] ?? []
+                    guard list.count == 3 else {
+                        throw WGConfigError.invalid("peers[\(index)].reserved 必须是 3 个整数")
+                    }
+                    throw WGConfigError.invalid(
+                        "peers[\(index)].reserved 不受支持：Go 桥的 reserved 是 per-device 全局改写，"
+                        + "无法按 peer 区分；请改用顶层 reserved（仅单 peer 语义等价）")
+                }
+
+                // mihomo 多 peer 模式要求每个 peer 自己的 allowed-ips。
+                guard let ips = peer["allowedIPs"] as? [String], !ips.isEmpty else {
+                    throw WGConfigError.invalid("peers[\(index)] 缺 allowedIPs（mihomo 多 peer 模式同样必填）")
+                }
+                for cidr in ips {
+                    guard isValidCIDR(cidr) else {
+                        throw WGConfigError.invalid("peers[\(index)].allowedIPs 不是合法 CIDR: \(cidr)")
+                    }
+                    lines.append("allowed_ip=\(cidr)")
+                }
+
+                let endpoint = (peer["endpoint"] as? String) ?? (config["endpoint"] as? String) ?? ""
+                if !endpoint.isEmpty {
+                    try appendEndpoint(endpoint)
+                    lines.append("endpoint=\(endpoint)")
+                }
+
+                var peerKeepalive = keepalive
+                if let raw = peer["keepalive"] {
+                    guard let ka = asInt(raw) else {
+                        throw WGConfigError.invalid("peers[\(index)].keepalive 必须是整数")
+                    }
+                    guard (0...65535).contains(ka) else {
+                        throw WGConfigError.invalid("peers[\(index)].keepalive=\(ka) 超出范围 0...65535")
+                    }
+                    peerKeepalive = ka
+                }
+                if peerKeepalive > 0 {
+                    lines.append("persistent_keepalive_interval=\(peerKeepalive)")
+                }
+                peerUAPI.append(lines.joined(separator: "\n"))
+            }
+        } else {
+            // 单 peer（旧写法）：peerPublicKey + 全局 allowedIPs。
+            let peerKeyB64 = (config["peerPublicKey"] as? String) ?? ""
+            guard let peerHex = hex(fromBase64: peerKeyB64) else {
+                throw WGConfigError.invalid("缺对端公钥：peerPublicKey 或 peers[] 二选一必填")
+            }
+            var lines = ["public_key=\(peerHex)"]
+            for cidr in routes { lines.append("allowed_ip=\(cidr)") }
+            let endpoint = (config["endpoint"] as? String) ?? ""
+            if !endpoint.isEmpty {
+                try appendEndpoint(endpoint)
+                lines.append("endpoint=\(endpoint)")
+            }
+            if keepalive > 0 {
+                lines.append("persistent_keepalive_interval=\(keepalive)")
+            }
+            peerUAPI.append(lines.joined(separator: "\n"))
+        }
+
+        guard sawEndpoint else {
+            throw WGConfigError.invalid("缺 endpoint（多 peer 时每个 peer 或顶层必须有一个）")
+        }
+
+        // ---- 拼 UAPI ----
+        // 注意：**不能有空行**——IpcSetOperation 把空行当终止解析。
+        var uapi = "private_key=\(privateHex)\n"
+        uapi += "listen_port=0\n"
+        if let reserved {
+            uapi += "reserved=\(reserved[0]),\(reserved[1]),\(reserved[2])\n"
+        }
+        uapi += amneziaLines
+        for peer in peerUAPI {
+            uapi += peer + "\n"
+        }
+
+        return WGPlan(uapi: uapi, routes: routes, addresses: addresses, dns: dns,
+                      mtu: mtu, outboundTargets: outboundTargets,
+                      keepalive: keepalive)
+    }
+
+    // MARK: - AmneziaWG
+
+    /// amneziawg-go `device`（v3 实现）实际认的 UAPI 键。
+    ///
+    /// 与 mihomo `AmneziaWGOption` 的配置名对齐，但只列 Go 桥内置实现支持的：
+    ///   - v1.5 的 j1/j2/j3/itime 在 v3 实现里已移除 → 明确拒绝；
+    ///   - 未知键 → 明确拒绝（旧代码静默忽略，用户以为混淆生效了）。
+    /// 数值/区间的合法性在这里先校验，避免把非法值灌进 wireguard-go 后得到
+    /// 一条晦涩的 IpcSet 错误。
+    static let amneziaNumericKeys: Set<String> = ["jc", "jmin", "jmax", "s1", "s2", "s3", "s4"]
+    static let amneziaRangeKeys: Set<String> = [
+        "h1", "h2", "h3", "h4",
+        "content_padding_addition",
+        "rekey_after_time", "rekey_timeout", "reject_after_time",
+        "keepalive_timeout", "max_handshake_attempts",
+    ]
+    static let amneziaPacketKeys: Set<String> = ["i1", "i2", "i3", "i4", "i5"]
+    static let amneziaBoolKeys: Set<String> = ["random_trailers", "disable_cookies"]
+
+    static func buildAmneziaLines(_ raw: Any?) throws -> String {
+        guard let raw else { return "" }
+        guard let map = raw as? [String: Any], !map.isEmpty else {
+            return ""
+        }
+        var out = ""
+        var numeric: [String: Int] = [:]
+        // 按 key 排序，保证 UAPI 文本可复现（便于对比/诊断），不影响语义。
+        for key in map.keys.sorted() {
+            guard let value = map[key] else { continue }
+            let s = try amneziaString(key, value)
+            if key == "version" {
+                guard let v = Int(s) else {
+                    throw WGConfigError.invalid("amnezia-wg-option.version 必须是整数")
+                }
+                guard v == 3 else {
+                    throw WGConfigError.invalid(
+                        "amnezia-wg-option.version=\(v) 不受支持：SDPNE 的 Go 桥内置 AmneziaWG v3 实现，"
+                        + "mihomo 的 version<3 走 legacy 实现，这里未实现（明确拒绝，不静默换实现）")
+                }
+                continue
+            }
+            if key == "j1" || key == "j2" || key == "j3" || key == "itime" {
+                throw WGConfigError.invalid(
+                    "amnezia-wg-option.\(key) 是 AmneziaWG v1.5 独有参数，v3 实现已移除，不受支持")
+            }
+            if amneziaNumericKeys.contains(key) {
+                guard let n = Int(s), n >= 0 else {
+                    throw WGConfigError.invalid("amnezia-wg-option.\(key) 必须是非负整数: \(s)")
+                }
+                if key.hasPrefix("s") {
+                    guard n <= 65535 else {
+                        throw WGConfigError.invalid("amnezia-wg-option.\(key)=\(n) 超出 uint16 范围")
+                    }
+                }
+                numeric[key] = n
+                out += "\(key)=\(n)\n"
+            } else if amneziaRangeKeys.contains(key) {
+                let (lo, hi) = try parseUint32Range(in: key, value: s)
+                out += "\(key)=\(lo == hi ? "\(lo)" : "\(lo)-\(hi)")\n"
+            } else if amneziaPacketKeys.contains(key) {
+                guard !s.isEmpty, !s.contains("\n"), !s.contains("\r") else {
+                    throw WGConfigError.invalid("amnezia-wg-option.\(key) 不能为空或含换行")
+                }
+                out += "\(key)=\(s)\n"
+            } else if key == "header_protection_key" {
+                guard let data = Data(base64Encoded: s), data.count == 32 else {
+                    throw WGConfigError.invalid("amnezia-wg-option.header_protection_key 不是 32 字节 base64")
+                }
+                out += "header_protection_key=\(data.map { String(format: "%02x", $0) }.joined())\n"
+            } else if amneziaBoolKeys.contains(key) {
+                let lowered = s.lowercased()
+                guard lowered == "true" || lowered == "false" else {
+                    throw WGConfigError.invalid("amnezia-wg-option.\(key) 必须是 true/false: \(s)")
+                }
+                out += "\(key)=\(lowered)\n"
+            } else {
+                throw WGConfigError.invalid("amnezia-wg-option 里有未知键: \(key)")
+            }
+        }
+        // junk 区间必须 min <= max，否则 wireguard-go 的 fastrandn(max-min+1) 会下溢。
+        let jmin = numeric["jmin"] ?? 0
+        let jmax = numeric["jmax"] ?? 0
+        if jmin > jmax {
+            throw WGConfigError.invalid("amnezia-wg-option.jmin(\(jmin)) > jmax(\(jmax))")
+        }
+        return out
+    }
+
+    private static func amneziaString(_ key: String, _ value: Any) throws -> String {
+        if let s = value as? String { return s.trimmingCharacters(in: .whitespaces) }
+        if let n = value as? Int { return String(n) }
+        if let n = value as? NSNumber {
+            // YAML/JSON 的标量可能落成 Bool，Bool 必须走 true/false 而不是 1/0。
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue ? "true" : "false" }
+            return n.stringValue
+        }
+        if let b = value as? Bool { return b ? "true" : "false" }
+        throw WGConfigError.invalid("amnezia-wg-option.\(key) 的值不是标量")
+    }
+
+    private static func parseUint32Range(in key: String, value: String) throws -> (UInt64, UInt64) {
+        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else {
+            throw WGConfigError.invalid("amnezia-wg-option.\(key) 不是合法区间: \(value)")
+        }
+        guard let lo = UInt64(parts[0].trimmingCharacters(in: .whitespaces)),
+              lo <= UInt64(UInt32.max) else {
+            throw WGConfigError.invalid("amnezia-wg-option.\(key) 区间起点非法: \(value)")
+        }
+        var hi = lo
+        if parts.count == 2 {
+            guard let parsed = UInt64(parts[1].trimmingCharacters(in: .whitespaces)),
+                  parsed <= UInt64(UInt32.max) else {
+                throw WGConfigError.invalid("amnezia-wg-option.\(key) 区间终点非法: \(value)")
+            }
+            hi = parsed
+        }
+        guard hi >= lo else {
+            throw WGConfigError.invalid("amnezia-wg-option.\(key) 区间起点大于终点: \(value)")
+        }
+        return (lo, hi)
+    }
+
+    // MARK: - 校验工具
+
+    private static func asInt(_ value: Any) -> Int? {
+        if let n = value as? Int { return n }
+        if let n = value as? NSNumber { return n.intValue }
+        if let s = value as? String { return Int(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
+    static func hex(fromBase64 s: String) -> String? {
+        guard let d = Data(base64Encoded: s), d.count == 32 else { return nil }
+        return d.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isValidIP(_ s: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return s.withCString { inet_pton(AF_INET, $0, &v4) == 1 }
+            || s.withCString { inet_pton(AF_INET6, $0, &v6) == 1 }
+    }
+
+    static func isValidCIDR(_ cidr: String) -> Bool {
+        let parts = cidr.split(separator: "/")
+        guard parts.count == 2, let prefix = Int(parts[1]) else { return false }
+        let host = String(parts[0])
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return (0...32).contains(prefix)
+        }
+        if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            return (0...128).contains(prefix)
+        }
+        return false
+    }
+
+    /// 校验 endpoint 是 host:port（IPv6 用 [addr]:port）。
+    /// 域名不在这里解析——Go 桥的 `wgResolveEndpoints` 负责解析成 IP。
+    static func validateEndpoint(_ endpoint: String) -> String? {
+        let trimmed = endpoint.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else { return nil }
+        var host = ""
+        var port = ""
+        if trimmed.hasPrefix("[") {
+            guard let close = trimmed.firstIndex(of: "]") else { return nil }
+            host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+            let rest = trimmed[trimmed.index(after: close)...]
+            guard rest.hasPrefix(":") else { return nil }
+            port = String(rest.dropFirst())
+        } else {
+            guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+            host = String(trimmed[..<colon])
+            port = String(trimmed[trimmed.index(after: colon)...])
+        }
+        guard !host.isEmpty, !host.contains(" ") else { return nil }
+        guard let p = Int(port), (1...65535).contains(p) else { return nil }
+        return trimmed
+    }
+
     /// 只算路由 / 地址 / DNS / MTU，供 dispatcher 在建设置前调用。
+    ///
+    /// 非法配置在这里不改任何设置（start 会带着明确错误失败），而不是带着
+    /// 半套值去 setTunnelNetworkSettings。
     func prepare(config: [String: Any]) {
-        routes = (config["allowedIPs"] as? [String]) ?? []
-        let addrs = (config["addresses"] as? [String]) ?? []
-        localAddresses = addrs
-        dnsServers = (config["dns"] as? [String]) ?? []
-        if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
-        let ep = (config["endpoint"] as? String) ?? ""
-        outboundTargets = ep.isEmpty ? [] : [ep]
+        guard let plan = try? Self.buildPlan(config: config) else { return }
+        apply(plan)
+    }
+
+    private func apply(_ plan: WGPlan) {
+        routes = plan.routes
+        localAddresses = plan.addresses
+        dnsServers = plan.dns
+        mtu = plan.mtu
+        outboundTargets = plan.outboundTargets
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {
-        prepare(config: config)
-        guard let privateKeyB64 = config["privateKey"] as? String,
-              let privateHex = Self.hex(fromBase64: privateKeyB64) else {
-            completion(WGEngineError.invalidConfig)
+        let plan: WGPlan
+        do {
+            plan = try Self.buildPlan(config: config)
+        } catch {
+            Diag.log("wg", "配置被拒绝: \(error.localizedDescription)")
+            completion(error)
             return
         }
-        // 单 peer（peerPublicKey）与多 peer（peers[]）二选一
-        let peerKeyB64 = (config["peerPublicKey"] as? String) ?? ""
-        let peerHex = Self.hex(fromBase64: peerKeyB64) ?? ""
-        let peers = (config["peers"] as? [[String: Any]]) ?? []
-        guard !peerHex.isEmpty || !peers.isEmpty else {
-            completion(WGEngineError.invalidConfig)
-            return
-        }
-
-        let allowed = routes
-        let endpoint = (config["endpoint"] as? String) ?? ""
-        let keepalive = (config["persistentKeepalive"] as? Int) ?? 25
-
-        // UAPI：密钥 hex；**不能有空行**（IpcSetOperation 把空行当终止解析）；
-        // endpoint 域名由 Tsbridge 的 wgResolveEndpoints 负责解析成 IP。
-        var uapi = "private_key=\(privateHex)\nlisten_port=0\n"
-        // WARP 的 reserved（可选）。bridge 会把它从 UAPI 里摘出来，
-        // 交给自定义 bind 改写握手包头，不会传给 wireguard-go。
-        if let r = config["reserved"] as? [Int], r.count == 3 {
-            uapi += "reserved=\(r[0]),\(r[1]),\(r[2])\n"
-        }
-
-        // AmneziaWG 混淆参数（可选）。amneziawg-go 的 device 认这些键；
-        // 标准 WireGuard 服务端不会下发它们，没配就不写。
-        if let awg = config["amnezia"] as? [String: String] {
-            for key in ["jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4"] {
-                if let v = awg[key], !v.isEmpty { uapi += "\(key)=\(v)\n" }
-            }
-        }
-
-        // UAPI 的 peer 段：每个 peer 从 `public_key=` 开始，后跟它自己的
-        // allowed_ip / endpoint / preshared_key。引擎本身支持多 peer，
-        // 早先只拼一个是因为上层配置只暴露了一个。
-        if !peers.isEmpty {
-            for p in peers {
-                guard let pk = p["publicKey"] as? String,
-                      let hex = Self.hex(fromBase64: pk) else { continue }
-                uapi += "public_key=\(hex)\n"
-                if let psk = p["presharedKey"] as? String,
-                   let pskHex = Self.hex(fromBase64: psk) {
-                    uapi += "preshared_key=\(pskHex)\n"
-                }
-                let ips = (p["allowedIPs"] as? [String]) ?? []
-                for cidr in ips.isEmpty ? allowed : ips {
-                    uapi += "allowed_ip=\(cidr)\n"
-                }
-                if let ep = p["endpoint"] as? String, !ep.isEmpty {
-                    uapi += "endpoint=\(ep)\n"
-                }
-                if let ka = p["keepalive"] as? Int, ka > 0 {
-                    uapi += "persistent_keepalive_interval=\(ka)\n"
-                }
-            }
-        } else {
-            uapi += "public_key=\(peerHex)\n"
-            for cidr in allowed { uapi += "allowed_ip=\(cidr)\n" }
-            if !endpoint.isEmpty { uapi += "endpoint=\(endpoint)\n" }
-            if keepalive > 0 { uapi += "persistent_keepalive_interval=\(keepalive)\n" }
-        }
+        apply(plan)
+        // 每次启动重置停止标志：配置变化会 stop + start，若沿用旧的 true，
+        // 新读循环会立刻退出（旧代码在这里踩过坑）。
+        stopped = false
 
         var startErr: NSError?
-        guard TsbridgeWgStartOn(handle, uapi, &startErr) else {
+        guard TsbridgeWgStartOn(handle, plan.uapi, &startErr) else {
             completion(startErr ?? WGEngineError.invalidConfig)
             return
         }
@@ -176,7 +559,8 @@ final class WGEngine: TunnelEngine {
             }
             Diag.log("wg", "出向读循环结束 stopped=\(self.stopped)")
         }
-        Diag.log("wg", "started endpoint=\(endpoint) allowed=\(allowed.count) keepalive=\(keepalive)")
+        Diag.log("wg", "started peers=\(plan.outboundTargets.count) routes=\(plan.routes.count) "
+                + "mtu=\(plan.mtu) keepalive=\(plan.keepalive) amnezia=\(!plan.uapi.contains("jc=") ? "off" : "on")")
         completion(nil)
     }
 
@@ -353,11 +737,6 @@ final class WGEngine: TunnelEngine {
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         // App 侧解析 last_handshake_time_sec / rx_bytes / tx_bytes 的格式不变
         completion(TsbridgeWgStatus().data(using: .utf8))
-    }
-
-    private static func hex(fromBase64 s: String) -> String? {
-        guard let d = Data(base64Encoded: s), d.count == 32 else { return nil }
-        return d.map { String(format: "%02x", $0) }.joined()
     }
 
     enum WGEngineError: LocalizedError {
