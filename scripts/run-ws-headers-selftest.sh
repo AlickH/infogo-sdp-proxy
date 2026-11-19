@@ -66,6 +66,7 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Merged/Net/UDPFlow.swift \

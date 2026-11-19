@@ -38,6 +38,7 @@ swiftc -swift-version 6 -O -suppress-warnings \
     ne/Proxy/SSRDialer.swift ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/Core/AESECB.swift \
     ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \

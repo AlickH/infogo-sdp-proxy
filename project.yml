@@ -183,6 +183,8 @@ targets:
       - path: "ne/Merged/Core/Diag.swift"
       - path: "ne/Proxy/Core/Dialer.swift"
       - path: "ne/Proxy/Core/MKCP.swift"
+      - path: "ne/Proxy/Core/Mekya.swift"
+      - path: "ne/Proxy/Core/Restls.swift"
       - path: "ne/Proxy/Core/GostRelayDialer.swift"
       - path: "ne/Proxy/Core/GostRelayMux.swift"
       - path: "ne/Proxy/Core/GostRelayUDPTransport.swift"

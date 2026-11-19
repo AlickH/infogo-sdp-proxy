@@ -145,10 +145,13 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
+    ne/Proxy/Core/Restls.swift \
+    ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
@@ -257,10 +260,13 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
+    ne/Proxy/Core/Restls.swift \
+    ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \

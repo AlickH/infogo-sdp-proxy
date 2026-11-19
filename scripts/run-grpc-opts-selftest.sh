@@ -57,6 +57,7 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     "$VLESS_SOURCE" \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
     macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \

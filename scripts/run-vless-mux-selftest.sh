@@ -374,8 +374,9 @@ echo ""
 echo "--- REALITY 的 ws / grpc 节点由原生实现接管（supports）---"
 env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports ws - yes
 env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports grpc - yes
-# vision 组合也交给原生实现，由 connect 明确报错（不回退 Go 静默不通）
-env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports ws xtls-rprx-vision yes
+# vision 只认裸 tcp：叠了传输层的 REALITY+vision 在注册阶段就拒绝
+# （connect 里仍有兜底报错，见下面的负向用例）。
+env "${REALITY_ENV[@]}" "$WORK/vless-mux-selftest" supports ws xtls-rprx-vision no
 "$WORK/vless-mux-selftest" supports ws - yes
 "$WORK/vless-mux-selftest" supports grpc - yes
 

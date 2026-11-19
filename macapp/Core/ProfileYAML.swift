@@ -15,7 +15,8 @@ enum ProfileYAML {
     private static let nestedMapKeys: Set<String> = [
         "reality-opts", "ws-opts", "grpc-opts",
         "http-opts", "xhttp-opts", "h2-opts", "httpupgrade-opts", "plugin-opts",
-        "ech-opts", "realm-opts", "mkcp-opts", "kcp-opts",
+        "ech-opts", "realm-opts", "mkcp-opts", "kcp-opts", "mekya-opts",
+        "restls-opts", "shadow-tls-opts", "jls-opts",
     ]
 
     // MARK: - 读

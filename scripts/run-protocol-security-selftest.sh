@@ -110,6 +110,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/BoringTLSStream.swift \
     ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/Trojan/TrojanDialer.swift \
@@ -117,6 +118,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/AnyTLS/AnyTLSDialer.swift \
     ne/Proxy/AnyTLS/AnyTLSPadding.swift \
+    ne/Proxy/Core/Restls.swift \
+    ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \

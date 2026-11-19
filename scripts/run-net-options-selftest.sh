@@ -50,6 +50,7 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/Core/MKCP.swift \
+    ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift ne/Proxy/SSRDialer.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift \
