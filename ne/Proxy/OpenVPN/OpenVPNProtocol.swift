@@ -197,22 +197,30 @@ enum OVPNCipher: String, CaseIterable {
     }
 }
 
-/// 数据面压缩模式。OpenVPN 的 `comp-lzo` 有三档：
-/// - `no`：只启用压缩帧（`0xFA`/`0x66` 前缀），发送永远不压缩；
-/// - `yes` / `adaptive`：启用压缩帧，发送时能压小就压；
-/// - 未配置：完全不加前缀。
+/// 数据面压缩模式。官方 OpenVPN 有三种互不兼容的压缩帧，不能混用：
+/// - `comp-lzo no`：`0xFA` + 包体（无交换，任务里的 `stub`）；
+/// - `compress stub` / `compress`：`0xFB` + 包体[1...] + 包体[0]
+///   （官方实现带 `COMP_F_SWAP`，见 `stub_compress()`；2.6+ 服务端的
+///   `--compress stub` 就是这种）；
+/// - `comp-lzo yes|adaptive` / `compress lzo`：发送能压就发 `0x66`+LZO1X，
+///   压不小/太短退回 `0xFA`+包体；接收两种都认。
 ///
 /// 2.7 起官方服务端不再在发送侧压缩，但客户端仍必须解压旧服务端
-/// （2.6 及更早）发来的 `0x66` 帧，所以两种模式都要实现。
+/// （2.6 及更早）发来的 `0x66` 帧，所以 lzo 的收发两个方向都要实现。
 enum OVPNCompression: String {
     case none
+    /// `comp-lzo no`：`0xFA` 帧，不压缩。
     case stub
+    /// `compress stub` / `compress`：交换式 `0xFB` 帧，不压缩。
+    case stubSwap
     case lzo
 
     /// 是否给数据面明文加 1 字节压缩帧。
     var framing: Bool { self != .none }
     /// 发送时是否尝试 LZO 压缩。
     var compressesOutput: Bool { self == .lzo }
+    /// 帧首字节是否与包体首字节交换（`compress stub` 的 `COMP_F_SWAP`）。
+    var swapsFramingByte: Bool { self == .stubSwap }
 
     /// 解析配置 / PUSH_REPLY 里的值。返回 nil 表示这个值不认识。
     static func named(_ raw: String) -> OVPNCompression? {
@@ -221,8 +229,8 @@ enum OVPNCompression: String {
             .split(whereSeparator: { $0 == " " })
             .map(String.init)
         guard let first = fields.first else { return OVPNCompression.none }
-        // 配置文件里写的是模式本身（`comp-lzo: adaptive`），PUSH_REPLY 里
-        // 是带键的完整项（`comp-lzo adaptive`），两种都要认。
+        // 配置解析传「键 + 值」（`comp-lzo adaptive` / `compress stub`），
+        // PUSH_REPLY 里的项也是同一种形式；裸值只在内部构造时出现。
         switch first {
         case "yes", "adaptive": return .lzo
         case "no": return .stub
@@ -234,10 +242,10 @@ enum OVPNCompression: String {
             default: return nil
             }
         case "compress":
-            if fields.count == 1 { return .stub }
+            if fields.count == 1 { return .stubSwap }
             switch fields[1] {
             case "lzo": return .lzo
-            case "stub": return .stub
+            case "stub": return .stubSwap
             default: return nil
             }
         default:
@@ -839,12 +847,18 @@ final class OVPNDataChannel: @unchecked Sendable {
         if compression.compressesOutput {
             return OVPNLZO.compressFrame(packet)
         }
+        if compression.swapsFramingByte {
+            return OVPNLZO.swapStubFrame(packet)
+        }
         return [OVPNLZO.noCompressByte] + packet
     }
 
     /// 压缩帧 → 明文包。帧格式损坏时抛错（由 OVPNActiveChannels 丢弃该包）。
     private func unframe(_ payload: [UInt8]) throws -> [UInt8] {
         guard compression.framing else { return payload }
+        if compression.swapsFramingByte {
+            return try OVPNLZO.unswapStubFrame(payload)
+        }
         return try OVPNLZO.decompressFrame(payload)
     }
 
@@ -1399,16 +1413,27 @@ func ovpnInstallScriptPeerInfo(cipher: OVPNCipher, dataCiphers: [OVPNCipher],
                                compression: OVPNCompression, extra: [String: String],
                                version: String = "2.6.0") -> String {
     // peer-info 里允许覆盖 IV_VER（mihomo 同样支持）；IV_PROTO / IV_CIPHERS /
-    // IV_LZO 是本实现的协议能力，不能被配置覆盖。
+    // 压缩相关的 IV_* 是本实现的协议能力，不能被配置覆盖。
     let versionValue = extra["IV_VER"].flatMap { $0.isEmpty ? nil : $0 } ?? version
     var info = "IV_VER=\(versionValue)\n"
     // DATA_V2(1<<1) + REQUEST_PUSH(1<<2) + AUTH_PENDING(1<<4)
     info += "IV_PROTO=22\n"
-    if compression.framing { info += "IV_LZO=1\n" }
+    switch compression {
+    case .lzo, .stub:
+        // 官方客户端对 comp-lzo（含 no）宣布 IV_LZO=1。
+        info += "IV_LZO=1\n"
+    case .stubSwap:
+        // `compress stub` 的官方客户端带 COMP_F_ADVERTISE_STUBS_ONLY：
+        // 只宣布 stub 能力，不宣布 LZO。
+        info += "IV_LZO_STUB=1\n"
+    case .none:
+        break
+    }
+    if compression.framing { info += "IV_COMP_STUB=1\n" }
     let ciphers = dataCiphers.isEmpty ? [cipher] : dataCiphers
     info += "IV_CIPHERS=" + ciphers.map(\.rawValue).joined(separator: ":") + "\n"
     // 用户自定义项（IV_HWADDR / UV_* 等）按 key 排序，保证输出确定
-    let reserved = ["IV_VER", "IV_PROTO", "IV_CIPHERS", "IV_LZO"]
+    let reserved = ["IV_VER", "IV_PROTO", "IV_CIPHERS", "IV_LZO", "IV_LZO_STUB", "IV_COMP_STUB"]
     for key in extra.keys.sorted() where !reserved.contains(key) && !extra[key]!.isEmpty {
         info += "\(key)=\(extra[key]!)\n"
     }

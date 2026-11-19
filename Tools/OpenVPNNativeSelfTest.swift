@@ -58,6 +58,10 @@ enum OpenVPNNativeSelfTest {
             let holdSeconds = (json.removeValue(forKey: "hold-seconds") as? Int) ?? 0
             let peer4 = json.removeValue(forKey: "peer4") as? String
             let peer6 = json.removeValue(forKey: "peer6") as? String
+            let expectDropError = json.removeValue(forKey: "expect-drop-error") as? String
+            let dropDeadline = (json.removeValue(forKey: "drop-deadline-seconds") as? Int) ?? 30
+            let echoTimeout = (json.removeValue(forKey: "echo-timeout-seconds") as? Int) ?? 15
+            let expectRxMin = json.removeValue(forKey: "expect-rx-min") as? Int
             let sizes = ((json.removeValue(forKey: "sizes") as? String) ?? "64,512,1200")
                 .split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
             try ping(engineConfig: json, mode: mode,
@@ -66,7 +70,9 @@ enum OpenVPNNativeSelfTest {
                      expectCipher: expectCipher, expectMTU: expectMTU, expectOCC: expectOCC,
                      rekeyPromoteWithin: rekeyPromoteWithin, rekeyHold: rekeyHold,
                      peer4: peer4, peer6: peer6, sizes: sizes,
-                     holdSeconds: holdSeconds)
+                     holdSeconds: holdSeconds,
+                     expectDropError: expectDropError, dropDeadline: dropDeadline,
+                     echoTimeout: echoTimeout, expectRxMin: expectRxMin)
             return 0
         } catch {
             FileHandle.standardError.write(Data("FAIL \(error)\n".utf8))
@@ -82,7 +88,9 @@ enum OpenVPNNativeSelfTest {
                              expectCipher: String?, expectMTU: Int?, expectOCC: String?,
                              rekeyPromoteWithin: Int?, rekeyHold: Int?,
                              peer4: String?, peer6: String?,
-                             sizes: [Int], holdSeconds: Int) throws {
+                             sizes: [Int], holdSeconds: Int,
+                             expectDropError: String?, dropDeadline: Int,
+                             echoTimeout: Int, expectRxMin: Int?) throws {
         let startedAt = Date()
         let engine = OpenVPNEngine(name: "ovpn-selftest")
         let ready = DispatchSemaphore(value: 0)
@@ -138,6 +146,25 @@ enum OpenVPNNativeSelfTest {
             }
             print("PASS occ=\(occ)")
         }
+        if let expectDropError {
+            // 负向：会话必须自己断，且 reason 里能看出断开原因（例如
+            // ping-restart）。引擎会按退避自动重连，所以要在断开的瞬间
+            // 抓住 lastError，不能等重连成功后再看 health。
+            let dropStart = Date()
+            let deadline = dropStart.addingTimeInterval(Double(dropDeadline))
+            while Date() < deadline {
+                if engine.health() == false {
+                    let elapsed = String(format: "%.1f", Date().timeIntervalSince(dropStart))
+                    let error = engine.currentError ?? "unknown"
+                    guard error.contains(expectDropError) else {
+                        throw Failure(description: "会话在 \(elapsed)s 断开，但错误「\(error)」不含「\(expectDropError)」")
+                    }
+                    throw Failure(description: "OpenVPN 会话按预期在 \(elapsed)s 断开：\(error)")
+                }
+                usleep(20_000)
+            }
+            throw Failure(description: "\(dropDeadline)s 内 OpenVPN 会话没有按预期断开（期望错误含「\(expectDropError)」）")
+        }
         if holdSeconds > 0 {
             print("holding \(holdSeconds)s 以触发服务端重协商 / 后握手消息")
             sleep(UInt32(holdSeconds))
@@ -145,6 +172,15 @@ enum OpenVPNNativeSelfTest {
                 throw Failure(description: "等待期间 OpenVPN 会话失败：\(engine.currentError ?? "unknown")")
             }
             print("after hold TLS=\(engine.tlsVersion ?? "?") cipher=\(engine.tlsCipher ?? "?")")
+        }
+        if let expectRxMin {
+            guard let rx = engine.receivedPacketCount else {
+                throw Failure(description: "拿不到数据通道收包计数")
+            }
+            guard rx >= expectRxMin else {
+                throw Failure(description: "数据通道只收到 \(rx) 个包，期望至少 \(expectRxMin) 个（对端 keepalive ping 没有到达）")
+            }
+            print("PASS rx-packets=\(rx)")
         }
         if let promoteWithin = rekeyPromoteWithin {
             try verifyRekeyPromotion(engine: engine, within: promoteWithin)
@@ -197,7 +233,8 @@ enum OpenVPNNativeSelfTest {
             for size in sizes {
                 let request = icmpv4EchoRequest(src: local4, dst: target, payloadSize: size, seq: UInt16(size))
                 try exchange(engine: engine, queue: queue, received: &received,
-                             request: request, expectSeq: UInt16(size), family: 4, size: size)
+                             request: request, expectSeq: UInt16(size), family: 4, size: size,
+                             timeout: echoTimeout)
             }
         case "ipv6":
             guard let local6 else { throw Failure(description: "没有 IPv6 地址") }
@@ -205,7 +242,8 @@ enum OpenVPNNativeSelfTest {
             for size in sizes {
                 let request = icmpv6EchoRequest(src: local6, dst: target, payloadSize: size, seq: UInt16(size))
                 try exchange(engine: engine, queue: queue, received: &received,
-                             request: request, expectSeq: UInt16(size), family: 6, size: size)
+                             request: request, expectSeq: UInt16(size), family: 6, size: size,
+                             timeout: echoTimeout)
             }
         default:
             throw Failure(description: "未知 mode \(mode)")
@@ -312,10 +350,10 @@ enum OpenVPNNativeSelfTest {
     private static func exchange(engine: OpenVPNEngine, queue: DispatchQueue,
                                  received: inout [[UInt8]],
                                  request: [UInt8], expectSeq: UInt16,
-                                 family: Int, size: Int) throws {
+                                 family: Int, size: Int, timeout: Int) throws {
         queue.sync { received.removeAll() }
         engine.deliver(Data(request), domain: nil, policy: nil)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(Double(timeout))
         while Date() < deadline {
             var reply: [UInt8]?
             queue.sync {
@@ -334,7 +372,7 @@ enum OpenVPNNativeSelfTest {
             let hex = packet.prefix(56).map { String(format: "%02x", $0) }.joined()
             return "[v\(packet.first.map { Int($0 >> 4) } ?? -1) \(packet.count)B \(hex)]"
         } }
-        throw Failure(description: "ipv\(family) size=\(size) 15s 内没收到 echo reply；已收到 \(seen)")
+        throw Failure(description: "ipv\(family) size=\(size) \(timeout)s 内没收到 echo reply；已收到 \(seen)")
     }
 
     private static func isEchoReply(_ packet: [UInt8], family: Int, seq: UInt16) -> Bool {

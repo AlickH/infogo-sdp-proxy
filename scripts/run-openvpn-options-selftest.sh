@@ -16,6 +16,16 @@
 #   - mtu（tun-mtu）：引擎 MTU + 生产路径生成的 OCC options 都跟随 tun-mtu
 #   - dev/ip-stack/remote-dns-resolve=false/udp 等 mihomo 字段的合法取值
 #
+#   本轮新增（真实服务端 E2E）：
+#   - ping / ping-restart：服务端 --ping 保活客户端、客户端 --ping 保活服务端、
+#     两边静默时按 ping-restart 明确断开
+#   - auth-user-pass：--auth-user-pass-verify 脚本正/负向、无客户端证书、
+#     auth-gen-token 重协商后 token 生效（脚本只调用一次）
+#   - compress：compress lzo / compress stub（2.6+ 的 COMP_F_SWAP 交换帧）
+#     双向回显、PUSH_REPLY 压缩设置覆盖本地配置、不匹配明确失败
+#   - data-ciphers-fallback：NCP 正常协商时 fallback 不生效、无交集时服务端
+#     在 PUSH 阶段直接 AUTH_FAILED（pre-2.5 fallback 分支不可构造，见报告）
+#
 #   负向（配置必须明确拒绝，不能静默忽略）：
 #   - dev tap / ip-stack gvisor / remote-dns-resolve=true / 负的
 #     tran-window 与 handshake-timeout / 非法 peer-info / 未知选项 / 非法 udp
@@ -82,6 +92,16 @@ for name in server client; do
     openssl x509 -req -in "$D/$name.csr" -CA "$D/ca.crt" -CAkey "$D/ca.key" \
         -CAcreateserial -days 3650 -sha256 -extfile "$D/$name.ext" -out "$D/$name.crt" 2>/dev/null
 done
+
+# auth-user-pass-verify 用的校验脚本：via-file 第 1 行用户名、第 2 行密码。
+# 每次调用都把实际收到的用户名/密码追加到 auth-verify.log，用例据此断言
+# 「密码只在初始认证被调用一次」（重协商走 auth-token 时不应再调脚本）。
+cat > "$D/auth-verify.sh" <<EOF
+#!/bin/bash
+echo "auth-call user=\$(sed -n 1p "\$1") pass=\$(sed -n 2p "\$1")" >> "$D/auth-verify.log"
+[ "\$(sed -n 1p "\$1")" = "alice" ] && [ "\$(sed -n 2p "\$1")" = "s3cret" ]
+EOF
+chmod +x "$D/auth-verify.sh"
 
 free_port() {
     python3 - <<'PY'
@@ -158,7 +178,13 @@ EXPECT_ECHO=3
 CHECK_INCONSISTENT=1
 REKEY_MIN_SESSIONS=0
 SERVER_GREPS=()
+SERVER_NOT_GREPS=()
 PROBE_GREPS=()
+# 服务端完成的 TLS 会话数必须正好等于该值（0 = 不检查）。用于证明
+# 「ping 保活期间没有断开重连」这类不能被自动重连掩盖的结论。
+SERVER_SESSIONS=0
+# auth-user-pass-verify 脚本被调用的次数（0 = 不检查）。
+AUTH_EXPECT_CALLS=0
 
 reset_case() {
     S_CIPHER="AES-256-GCM"
@@ -178,7 +204,10 @@ reset_case() {
     CHECK_INCONSISTENT=1
     REKEY_MIN_SESSIONS=0
     SERVER_GREPS=()
+    SERVER_NOT_GREPS=()
     PROBE_GREPS=()
+    SERVER_SESSIONS=0
+    AUTH_EXPECT_CALLS=0
 }
 
 write_client_json() {
@@ -212,6 +241,63 @@ open(path, "w").write(json.dumps(cfg, indent=2))
 PY
 }
 
+# 服务端日志必须包含 SERVER_GREPS、不得包含 SERVER_NOT_GREPS；TLS 会话数
+# 必须正好等于 SERVER_SESSIONS（用于证明没有靠自动重连蒙混过关）。
+check_server_greps() {
+    local name="$1"
+    local pattern
+    for pattern in "${SERVER_GREPS[@]:-}"; do
+        [ -n "$pattern" ] || continue
+        # 服务端有几条状态行（例如 Data Channel 的 compression）是在实例
+        # 建立后约 1s 的定时器里才打印的，探针跑得快时会先结束；这里最多
+        # 等 2.5s，避免用例随机失败。
+        local tries=0
+        while ! grep -qF -- "$pattern" "$D/server-$name.log"; do
+            tries=$((tries + 1))
+            if [ "$tries" -gt 25 ]; then
+                echo "FAIL ${name}：服务端日志缺少「${pattern}」" >&2
+                tail -40 "$D/server-$name.log" >&2
+                return 1
+            fi
+            sleep 0.1
+        done
+    done
+    for pattern in "${SERVER_NOT_GREPS[@]:-}"; do
+        [ -n "$pattern" ] || continue
+        if grep -qF -- "$pattern" "$D/server-$name.log"; then
+            echo "FAIL ${name}：服务端日志不该出现「${pattern}」" >&2
+            grep -F -- "$pattern" "$D/server-$name.log" >&2
+            return 1
+        fi
+    done
+    if [ "$SERVER_SESSIONS" -gt 0 ]; then
+        local sessions
+        sessions=$(grep -c "Control Channel: TLSv1" "$D/server-$name.log" || true)
+        if [ "$sessions" -ne "$SERVER_SESSIONS" ]; then
+            echo "FAIL ${name}：服务端 TLS 会话数 $sessions != 期望 $SERVER_SESSIONS（发生了断开重连？）" >&2
+            return 1
+        fi
+        echo "   服务端 TLS 会话数=${sessions}（期望正好 ${SERVER_SESSIONS}）"
+    fi
+    return 0
+}
+
+# auth-user-pass-verify 脚本的调用次数（初始认证一次；重协商用 token 时不应再调）。
+check_auth_calls() {
+    local name="$1"
+    [ "$AUTH_EXPECT_CALLS" -gt 0 ] || return 0
+    local calls
+    calls=$(grep -c "auth-call" "$D/auth-verify.log" 2>/dev/null || true)
+    calls=${calls:-0}
+    if [ "$calls" -ne "$AUTH_EXPECT_CALLS" ]; then
+        echo "FAIL ${name}：auth-user-pass-verify 被调用 $calls 次，期望 $AUTH_EXPECT_CALLS 次" >&2
+        cat "$D/auth-verify.log" 2>/dev/null >&2
+        return 1
+    fi
+    echo "   auth-user-pass-verify 调用次数=${calls}"
+    return 0
+}
+
 # run_case <name>：起一个真实服务端，跑探针并校验正向 / 负向断言。
 run_case() {
     local name="$1"
@@ -237,10 +323,12 @@ tls-version-min 1.2
 cipher $S_CIPHER
 data-ciphers $S_DATA
 auth $S_AUTH
-keepalive $S_KEEPALIVE
 verb $S_VERB
 script-security 2
 EOF
+    if [ -n "$S_KEEPALIVE" ]; then
+        echo "keepalive $S_KEEPALIVE" >> "$D/server-$name.conf"
+    fi
     if [ -n "$S_EXTRA" ]; then
         printf '%s\n' "$S_EXTRA" >> "$D/server-$name.conf"
     fi
@@ -298,16 +386,8 @@ EOF
             fi
             echo "   服务端 TLS 会话数=${sessions}（含服务端发起的重协商）"
         fi
-        local pattern
-        for pattern in "${SERVER_GREPS[@]:-}"; do
-            [ -n "$pattern" ] || continue
-            if ! grep -qF -- "$pattern" "$D/server-$name.log"; then
-                echo "FAIL ${name}：服务端日志缺少「${pattern}」" >&2
-                tail -40 "$D/server-$name.log" >&2
-                cleanup
-                return 1
-            fi
-        done
+        check_server_greps "$name" || { cleanup; return 1; }
+        check_auth_calls "$name" || { cleanup; return 1; }
         for pattern in "${PROBE_GREPS[@]:-}"; do
             [ -n "$pattern" ] || continue
             if ! grep -qF -- "$pattern" "$D/probe-$name.log"; then
@@ -339,7 +419,12 @@ EOF
                 return 1
             fi
         fi
-        echo "    PASS ${name}（按预期失败，${elapsed}s：$(tail -1 "$D/probe-$name.log")）"
+        check_server_greps "$name" || { cleanup; return 1; }
+        check_auth_calls "$name" || { cleanup; return 1; }
+        local reason
+        reason=$(grep -m1 '^FAIL' "$D/probe-$name.log" || true)
+        [ -n "$reason" ] || reason=$(tail -1 "$D/probe-$name.log")
+        echo "    PASS ${name}（按预期失败，${elapsed}s：${reason}）"
     fi
 
     cleanup
@@ -485,6 +570,183 @@ reset_case
 C_EXTRA='{"dev":"tun","ip-stack":"system","remote-dns-resolve":false,"udp":true}'
 run_case parity-noop-options
 
+# ── ping / ping-restart（真实服务端 keepalive）────────────────────────
+# 服务端只配 `ping 2`（不 push keepalive，因此不会覆盖客户端的本地配置）：
+# 服务端每 2s 向客户端发一条 16B 的数据通道 ping。客户端本地只配
+# `ping-restart 5`（自己不发包），只有真的收到并处理了服务端 ping，
+# 5s 的 restart 计时才不会触发。hold 8s 后再发 ICMP：
+#   - 数据通道收包数 >= 3 证明 ping 真的到达（ping 就是普通数据通道包）；
+#   - 服务端 TLS 会话数正好 1 排除「断开后自动重连」造成的假通过。
+reset_case
+S_KEEPALIVE=""
+S_EXTRA="ping 2"
+C_EXTRA='{"ping-restart":5,"hold-seconds":8,"expect-rx-min":3,"sizes":"64"}'
+EXPECT_ECHO=1
+SERVER_SESSIONS=1
+run_case ping-server-keeps-client
+
+# 负向：服务端不发任何 ping，客户端 ping-restart 3 必须在 ~3s 主动断开，
+# 错误信息里明确是 ping-restart（不是空等握手超时）。
+reset_case
+S_KEEPALIVE=""
+C_EXTRA='{"ping-restart":3,"expect-drop-error":"ping-restart","drop-deadline-seconds":10,"sizes":"64"}'
+EXPECT="fail"
+EXPECT_ERROR="3s 内没有收到任何数据包（ping-restart）"
+FAIL_MAX_ELAPSED=6
+run_case ping-restart-timeout
+
+# 反方向：客户端 `ping 1` 每 1s 发数据通道 ping（OpenVPN 的 ping 不回显，
+# 所以客户端不依赖回包）；服务端 `ping-restart 4` 只有在真的收到客户端
+# ping 时才不杀实例。hold 10s 后数据面仍通、服务端无 Inactivity timeout、
+# TLS 会话数正好 1。
+reset_case
+S_KEEPALIVE=""
+S_EXTRA="ping-restart 4"
+C_EXTRA='{"ping":1,"hold-seconds":10,"sizes":"64"}'
+EXPECT_ECHO=1
+SERVER_SESSIONS=1
+SERVER_NOT_GREPS=("Inactivity timeout")
+run_case ping-client-keeps-server
+
+# 负向：客户端全程静默 → 服务端 4s 内 Inactivity timeout 杀掉实例；客户端
+# 本地 ping-restart 8 在 8s 报到（比服务端晚，证明是服务端先判死）。
+reset_case
+S_KEEPALIVE=""
+S_EXTRA="ping-restart 4"
+C_EXTRA='{"ping-restart":8,"expect-drop-error":"ping-restart","drop-deadline-seconds":15,"sizes":"64"}'
+EXPECT="fail"
+EXPECT_ERROR="8s 内没有收到任何数据包（ping-restart）"
+FAIL_MAX_ELAPSED=12
+SERVER_GREPS=("Inactivity timeout (--ping-restart), restarting")
+run_case ping-client-silent-server-timeout
+
+# ── auth-user-pass（服务端 --auth-user-pass-verify 脚本）─────────────
+# 正向：客户端带 cert+key+username/password；服务端脚本按 via-file 校验
+# alice/s3cret。脚本只被调用 1 次，服务端日志明确认证成功，数据面通。
+rm -f "$D/auth-verify.log"
+reset_case
+S_EXTRA="auth-user-pass-verify $D/auth-verify.sh via-file"
+C_EXTRA='{"username":"alice","password":"s3cret"}'
+AUTH_EXPECT_CALLS=1
+SERVER_GREPS=("TLS: Username/Password authentication succeeded for username 'alice'")
+run_case auth-user-pass-positive
+
+# 负向：错误密码 → 服务端脚本拒绝并发 AUTH_FAILED，客户端明确报认证失败。
+rm -f "$D/auth-verify.log"
+reset_case
+S_EXTRA="auth-user-pass-verify $D/auth-verify.sh via-file"
+C_EXTRA='{"username":"alice","password":"wrong"}'
+EXPECT="fail"
+EXPECT_ERROR="AUTH_FAILED"
+FAIL_MAX_ELAPSED=6
+AUTH_EXPECT_CALLS=1
+SERVER_GREPS=("TLS Auth Error: Auth Username/Password verification failed for peer" \
+              "SENT CONTROL [client]: 'AUTH_FAILED'")
+run_case auth-user-pass-wrong-password
+
+# 无客户端证书：服务端 verify-client-cert none，认证完全由 username/password
+# 完成（服务端不得出现客户端证书 VERIFY OK，证明走的是 auth-user-pass 路径）。
+rm -f "$D/auth-verify.log"
+reset_case
+S_EXTRA="auth-user-pass-verify $D/auth-verify.sh via-file
+verify-client-cert none"
+C_EXTRA='{"username":"alice","password":"s3cret","cert":"","key":""}'
+AUTH_EXPECT_CALLS=1
+SERVER_GREPS=("TLS: Username/Password authentication succeeded for username 'alice'")
+SERVER_NOT_GREPS=("VERIFY OK: depth=0")
+run_case auth-user-pass-no-client-cert
+
+# auth-token：服务端 auth-gen-token 生成令牌，reneg-sec 3 触发重协商。
+# PUSH_REPLY 里的 auth-token/auth-token-user 被客户端保存，重协商改用 token
+# （服务端日志 "Username/auth-token authentication succeeded"），
+# auth-user-pass-verify 脚本只应在初始认证调用一次。
+rm -f "$D/auth-verify.log"
+reset_case
+S_KEEPALIVE=""
+S_EXTRA="auth-user-pass-verify $D/auth-verify.sh via-file
+auth-gen-token 300 120
+reneg-sec 3"
+C_EXTRA='{"username":"alice","password":"s3cret","hold-seconds":8,"sizes":"64"}'
+EXPECT_ECHO=1
+AUTH_EXPECT_CALLS=1
+REKEY_MIN_SESSIONS=2
+SERVER_GREPS=("TLS: Username/auth-token authentication succeeded for username 'alice'")
+run_case auth-token-rekey
+
+# ── compress（官方 2.6+ 的 stub 是 COMP_F_SWAP 交换帧）────────────────
+# lzo 双向：客户端 512/1200B 会被真的 LZO 压缩（服务端 LZO 解压成功才能回显）；
+# 服务端 2.7 发送侧不再压缩，只用 `0xFA` 帧，客户端的 LZO 解帧路径同样走到。
+reset_case
+S_EXTRA="compress lzo"
+C_EXTRA='{"compress":"lzo"}'
+SERVER_GREPS=("compression: 'lzo'")
+run_case compress-lzo-both
+
+# compress stub 双向：2.6+ 官方 stub 帧是 `0xFB` + 包体[1...] + 包体[0]
+#（COMP_F_SWAP），不是旧 comp-lzo no 的 `0xFA` + 包体。双方一致时 64/512/1200B
+# 都回显；服务端协商结果 compression: 'stub'。
+reset_case
+S_EXTRA="compress stub"
+C_EXTRA='{"compress":"stub"}'
+SERVER_GREPS=("compression: 'stub'")
+run_case compress-stub-both
+
+# PUSH_REPLY 的 compress stub 覆盖客户端本地的 compress lzo：服务端只认
+# swap stub 帧，客户端必须按 push 切换帧格式，否则 0x66 LZO 帧会被丢弃。
+reset_case
+S_EXTRA='compress stub
+push "compress stub"'
+C_EXTRA='{"compress":"lzo"}'
+SERVER_GREPS=("compression: 'stub'" "PUSH_REPLY,compress stub")
+run_case compress-stub-push-override
+
+# 不匹配：服务端 compress stub（swap 帧接收），客户端 compress lzo（发 0x66）
+# → 请求帧被服务端按 stub 帧丢弃，数据面回显失败。
+reset_case
+S_EXTRA="compress stub"
+C_EXTRA='{"compress":"lzo","sizes":"512","echo-timeout-seconds":4}'
+EXPECT="fail"
+EXPECT_ERROR="没收到 echo reply"
+FAIL_MAX_ELAPSED=8
+SERVER_GREPS=("compression: 'stub'")
+run_case compress-mismatch-lzo-vs-stub
+
+# 不匹配：服务端 compress stub（需要帧），客户端完全没开压缩（裸 IP 包）。
+reset_case
+S_EXTRA="compress stub"
+C_EXTRA='{"sizes":"512","echo-timeout-seconds":4}'
+EXPECT="fail"
+EXPECT_ERROR="没收到 echo reply"
+FAIL_MAX_ELAPSED=8
+run_case compress-mismatch-off-vs-stub
+
+# 按官方语义可以互通的组合：服务端 compress lzo、客户端 comp-lzo no
+#（0xFA 无压缩帧）。LZO 接收侧认 0xFA 帧，服务端发送侧不压缩，两边一致。
+reset_case
+S_EXTRA="compress lzo"
+C_EXTRA='{"comp-lzo":"no"}'
+run_case compress-complzo-no-vs-lzo-server
+
+# ── data-ciphers-fallback（配置合法，但 2.5+ NCP 服务端走不到该分支）──
+# NCP 正常协商时 fallback 不生效：协商结果来自客户端 IV_CIPHERS
+#（服务端 Outgoing Data Channel 是 AES-128-GCM，而不是 fallback 的 CBC）。
+reset_case
+C_EXTRA='{"data-ciphers":"AES-128-GCM","data-ciphers-fallback":"AES-256-CBC"}'
+P_EXTRA='{"expect-cipher":"AES-128-GCM"}'
+SERVER_GREPS=("Outgoing Data Channel: Cipher 'AES-128-GCM'")
+run_case data-ciphers-fallback-unused
+
+# 无交集时 fallback 救不了：2.7 服务端在 PUSH 阶段直接
+# AUTH_FAILED (no shared cipher)，客户端根本到不了 fallback 分支。
+reset_case
+S_DATA="AES-256-GCM"
+C_EXTRA='{"data-ciphers":"AES-128-GCM","data-ciphers-fallback":"AES-256-CBC"}'
+EXPECT="fail"
+EXPECT_ERROR="no shared cipher"
+FAIL_MAX_ELAPSED=10
+SERVER_GREPS=("SENT CONTROL [client]: 'AUTH_FAILED")
+run_case data-ciphers-fallback-no-overlap
+
 # ── 配置拒绝（不能静默忽略）──────────────────────────────────────────
 run_reject dev-tap '{"dev":"tap0"}' "不支持的 dev"
 run_reject ip-stack-gvisor '{"ip-stack":"gvisor"}' "不支持的 ip-stack"
@@ -495,7 +757,10 @@ run_reject peer-info-bad-key '{"peer-info":{"bad key":"x"}}' "peer-info 的键"
 run_reject peer-info-bad-value '{"peer-info":{"IV_HWADDR":123}}' "peer-info 的「IV_HWADDR」值必须是字符串"
 run_reject udp-bad-value '{"udp":"maybe"}' "udp 必须是布尔值"
 run_reject unknown-option '{"frobnicate":true}' "不支持的 openvpn 选项「frobnicate」"
+run_reject fallback-invalid '{"data-ciphers-fallback":"AES-512-GCM"}' "不支持的 data-ciphers-fallback"
 
 echo
 echo "RESULT PASS：cipher 协商 + CBC + 无交集拒绝 + peer-info + handshake-timeout" \
-     "+ tran-window + tun-mtu + 拒绝清单 全部通过"
+     "+ tran-window + tun-mtu + ping/ping-restart + auth-user-pass/auth-token" \
+     "+ compress lzo/stub/push/mismatch + data-ciphers-fallback 不可构造确认" \
+     "+ 拒绝清单 全部通过"

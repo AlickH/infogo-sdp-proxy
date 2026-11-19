@@ -18,6 +18,10 @@ import Foundation
 enum OVPNLZO {
     /// 未压缩命令字节（OpenVPN `NO_COMPRESS_BYTE`）
     static let noCompressByte: UInt8 = 0xFA
+    /// `compress stub` 的交换式帧命令字节（OpenVPN `NO_COMPRESS_BYTE_SWAP`）。
+    /// `--compress stub` 在官方实现里带 `COMP_F_SWAP`：帧 = `0xFB` + 包体[1...] + 包体[0]。
+    /// 这跟旧的 `comp-lzo no`（`0xFA` + 包体）不兼容。
+    static let noCompressSwapByte: UInt8 = 0xFB
     /// LZO 压缩命令字节（OpenVPN `LZO_COMPRESS_BYTE`）
     static let lzoCompressByte: UInt8 = 0x66
 
@@ -70,6 +74,29 @@ enum OVPNLZO {
         default:
             throw Failure.malformed(String(format: "未知压缩命令字节 0x%02X", first))
         }
+    }
+
+    /// 给一个明文包加上 `compress stub` 的交换帧：
+    /// 首字节挪到尾部，前面补 `0xFB`（OpenVPN `COMP_F_SWAP` 的 stub_compress）。
+    static func swapStubFrame(_ packet: [UInt8]) -> [UInt8] {
+        guard let first = packet.first else { return [] }
+        return [noCompressSwapByte] + packet.dropFirst() + [first]
+    }
+
+    /// 去掉 `compress stub` 的交换帧。首字节不是 `0xFB` 说明对端不是同一个
+    /// 帧格式（例如 `comp-lzo no`），必须报错而不是当成明文。
+    static func unswapStubFrame(_ framed: [UInt8]) throws -> [UInt8] {
+        guard let first = framed.first else {
+            throw Failure.malformed("压缩帧为空")
+        }
+        guard first == noCompressSwapByte else {
+            throw Failure.malformed(String(format: "交换式 stub 帧的命令字节是 0x%02X", first))
+        }
+        var body = Array(framed.dropFirst())
+        guard let head = body.popLast() else {
+            throw Failure.malformed("交换式 stub 帧没有包体")
+        }
+        return [head] + body
     }
 
     // MARK: - LZO1X 解压

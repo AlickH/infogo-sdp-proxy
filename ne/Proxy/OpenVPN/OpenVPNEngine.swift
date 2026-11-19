@@ -150,7 +150,7 @@ struct OVPNClientConfiguration {
         }
         var compression: OVPNCompression = .none
         if let comp = str("comp-lzo") {
-            guard let parsed = OVPNCompression.named(comp) else {
+            guard let parsed = OVPNCompression.named("comp-lzo \(comp)") else {
                 throw OVPNError.config("不支持的 comp-lzo「\(comp)」（只支持 yes / no / adaptive）")
             }
             compression = parsed
@@ -2117,6 +2117,10 @@ final class OpenVPNEngine: TunnelEngine, @unchecked Sendable {
     /// 当前数据密钥 epoch 与出向使用的 epoch（重协商过渡期两者不同）。
     var keyID: UInt8? { client?.health().keyID }
     var outboundKeyID: UInt8? { client?.health().outKeyID }
+
+    /// 已解密的数据通道包数。自检用：验证对端 keepalive ping 真的到达并
+    /// 被数据面处理（ping 就是一条普通的数据通道包）。
+    var receivedPacketCount: Int? { client?.health().rxPackets }
 
     /// 最近一次会话错误（自检在握手失败时用它尽快退出）。
     var currentError: String? { client?.health().lastError }
