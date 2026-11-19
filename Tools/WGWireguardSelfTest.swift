@@ -97,8 +97,10 @@ struct WGWireguardSelfTestMain {
         let dstIP = IPv4.parse("10.66.0.7") ?? 0x0A420007
         let packet = IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: 40000, dstPort: 9000,
                                    payload: Data(repeating: 0x5a, count: size - 28))
-        let addrA: UInt32 = 0x0A420007, addrB: UInt32 = 0x0A420008
         let textA = "10.66.0.7", textB = "10.66.0.8"
+        // 与 IPPrefix 同一表示：用 parseAddress 得到网络字节序值。
+        let addrA = SourceRewriter.parseAddress(textA) ?? 0
+        let addrB = SourceRewriter.parseAddress(textB) ?? 0
         var sink = 0
 
         func bench(_ name: String, _ body: (Int) -> Void) -> [String: Any] {
@@ -135,7 +137,31 @@ struct WGWireguardSelfTestMain {
                 }
             }
         }
-        print(mismatches == 0 ? "PASS hotpath 预解析地址与 String 版逐字节等价"
+        // 显式字节断言：等价测试抓不到「两个版本一起错」的字节序问题。
+        do {
+            // 用「还没被改写」的源/目的地址，否则 rewrite 会因「已是目标地址」返回 nil。
+            let pkt = IPv4.buildUDP(src: IPv4.parse("198.19.0.1") ?? srcIP,
+                                    dst: IPv4.parse("192.168.1.1") ?? dstIP,
+                                    srcPort: 40000, dstPort: 9000,
+                                    payload: Data(repeating: 0x11, count: 36))
+            if let u = SourceRewriter.parseAddress("10.66.0.9"),
+               let out = SourceRewriter.rewrite(pkt, sourceAddress: u) {
+                let bytes = [UInt8](out[12..<16])
+                if bytes != [10, 66, 0, 9] {
+                    mismatches += 1
+                    print("FAIL hotpath 源地址字节序错误: \(bytes)（期望 [10, 66, 0, 9]）")
+                }
+            } else { mismatches += 1; print("FAIL hotpath 源地址改写返回 nil") }
+            if let u = SourceRewriter.parseAddress("10.66.0.7"),
+               let out = SourceRewriter.rewrite(pkt, destinationAddress: u) {
+                let bytes = [UInt8](out[16..<20])
+                if bytes != [10, 66, 0, 7] {
+                    mismatches += 1
+                    print("FAIL hotpath 目的地址字节序错误: \(bytes)（期望 [10, 66, 0, 7]）")
+                }
+            } else { mismatches += 1; print("FAIL hotpath 目的地址改写返回 nil") }
+        }
+        print(mismatches == 0 ? "PASS hotpath 预解析地址与 String 版逐字节等价（含字节序断言）"
                               : "FAIL hotpath \(mismatches) 处不一致")
 
         let results: [[String: Any]] = [

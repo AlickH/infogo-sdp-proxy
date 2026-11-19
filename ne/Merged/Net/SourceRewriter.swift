@@ -45,8 +45,12 @@ enum SourceRewriter {
         return replace(packet, ipFrom: 16, ipTo: 20, with: addr)
     }
 
-    /// 预解析版本的源地址改写：`address` 是主机序，首个八位组在高字节
-    /// （与 `IPPrefix.parseIP` 的表示一致）。
+    /// 预解析版本的源地址改写。
+    ///
+    /// `address` 的表示与 `IPPrefix.parseIP` / `IPPrefix.source` 一致：
+    /// **网络字节序值**（把报文里的 4 个地址字节按本机字节序读成 UInt32）。
+    /// 不要传「首个八位组在高字节」的主机序值——两者在小端机上互为字节交换，
+    /// 传错会得到 `9.0.66.10` 这种地址（VM E2E 实测踩过）。
     ///
     /// 为什么需要：热路径上每包都拿 `String` 调 `inet_pton` 是纯浪费——
     /// 隧道地址在配置生效时就是固定的，调用方缓存 UInt32 即可。
@@ -59,11 +63,11 @@ enum SourceRewriter {
         replace(packet, ipFrom: 16, ipTo: 20, with: address)
     }
 
-    /// IPv4 字符串 → 主机序 UInt32（首个八位组在高字节）。非法返回 nil。
+    /// IPv4 字符串 → 网络字节序 UInt32（与 `IPPrefix.parseIP` 同一表示）。非法返回 nil。
     static func parseAddress(_ text: String) -> UInt32? {
         var addr = in_addr()
         guard text.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
-        return UInt32(bigEndian: addr.s_addr)
+        return addr.s_addr
     }
 
     /// 改写源地址（OS → 引擎方向，IPv6）。
@@ -84,8 +88,11 @@ enum SourceRewriter {
         let ihl = Int(p[0] & 0x0F) * 4
         guard p.count >= ihl, p.count >= ipTo else { return nil }
 
-        let target = [UInt8((address >> 24) & 0xFF), UInt8((address >> 16) & 0xFF),
-                      UInt8((address >> 8) & 0xFF), UInt8(address & 0xFF)]
+        // address 是网络字节序值：先转成「首个八位组在高字节」再取字节，
+        // 这样在大端机上也不依赖内存布局。
+        let host = UInt32(bigEndian: address)
+        let target = [UInt8((host >> 24) & 0xFF), UInt8((host >> 16) & 0xFF),
+                      UInt8((host >> 8) & 0xFF), UInt8(host & 0xFF)]
         if p[ipFrom] == target[0], p[ipFrom + 1] == target[1],
            p[ipFrom + 2] == target[2], p[ipFrom + 3] == target[3] {
             return nil
