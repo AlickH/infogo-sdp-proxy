@@ -496,9 +496,18 @@ struct HelloPlan {
 
 /// Chrome 形态的扩展表。顺序取自 uTLS `HelloChrome_120`（Chrome 会随机打乱
 /// 一部分扩展，这里保持固定顺序——固定顺序同样常见，且便于逐字节复现）。
+///
+/// `chromeProfile` 为通用 client-fingerprint 路径打开两处 Chrome 120 也有、
+/// 但 REALITY/ShadowTLS/Restls/JLS 历史路径里故意没加的扩展：
+///   - encrypted_client_hello 的 GREASE 形态（0xfe0d，Chrome 在不知道服务端
+///     ECHConfig 时也会发；服务端不认识就直接忽略）；
+///   - padding（0x0015，BoringSSL/Chrome 的 `BoringPaddingStyle`：把整条
+///     ClientHello 握手消息补到 512 字节）。
+/// 默认（false）时输出与改动前逐字节一致，既有四种 TLS 层行为不变。
 void build_extensions(Bytes &ext, uint16_t grease, uint16_t greaseLast,
                       const std::string &sni,
-                      const std::vector<std::string> &alpn, const Bytes &clientPub) {
+                      const std::vector<std::string> &alpn, const Bytes &clientPub,
+                      bool chromeProfile) {
     Bytes list;
 
     // GREASE（空）
@@ -657,16 +666,93 @@ void build_extensions(Bytes &ext, uint16_t grease, uint16_t greaseLast,
         list.insert(list.end(), protos.begin(), protos.end());
     }
 
-    // 末尾 GREASE（空）——**必须与开头那个取不同的值**：
+    // encrypted_client_hello 的 GREASE（Chrome 120 的 BoringGREASEECH）。
+    //
+    // 形态（draft-ietf-tls-esni-17 outer ClientHello）：
+    //   type=0xfe0d | ClientHelloType(1=outer,0) | kdf_id(2) | aead_id(2) |
+    //   config_id(1) | encap_key_len(2)+encap_key | payload_len(2)+payload
+    //
+    // Chrome/uTLS 每次连接在这些"随机"上取值：config_id 随机、encap_key 是
+    // 一次性的 X25519 公钥、payload 长度从 {144,176,208,240} 里随机选
+    // （uTLS CandidatePayloadLens {128,160,192,224} + AES-128-GCM 的 16 字节
+    // tag）。我们照做，从而不会成为固定长度的可识别特征。
+    if (chromeProfile) {
+        static const uint16_t kGreaseEchPayloadLens[] = {144, 176, 208, 240};
+        uint8_t pick = 0;
+        if (RAND_bytes(&pick, 1) != 1) { pick = 0; }
+        uint16_t payloadLen =
+            kGreaseEchPayloadLens[pick & (sizeof(kGreaseEchPayloadLens) /
+                                          sizeof(kGreaseEchPayloadLens[0]) - 1)];
+        Bytes ech;
+        put8(ech, 0x00);      // ClientHelloType = outer
+        put16(ech, 0x0001);   // KDF = HKDF-SHA256
+        put16(ech, 0x0001);   // AEAD = AES-128-GCM
+        uint8_t configId = 0;
+        if (RAND_bytes(&configId, 1) != 1) { configId = 0; }
+        put8(ech, configId);
+        uint8_t encapPub[32];
+        uint8_t encapPriv[32];
+        X25519_keypair(encapPub, encapPriv);
+        put16(ech, 32);
+        ech.insert(ech.end(), encapPub, encapPub + 32);
+        put16(ech, payloadLen);
+        Bytes payload = random_bytes(payloadLen);
+        if (payload.size() != payloadLen) {
+            // RAND_bytes 失败是致命环境问题；这里明确按全零发（长度保持
+            // 与声明一致，不能发畸形扩展让服务端解析错位）。
+            payload.assign(payloadLen, 0);
+        }
+        ech.insert(ech.end(), payload.begin(), payload.end());
+        put16(list, 0xfe0d);
+        put16(list, (uint16_t)ech.size());
+        list.insert(list.end(), ech.begin(), ech.end());
+    }
+
+    // 末尾 GREASE——**必须与开头那个取不同的值**：
     // 服务端（Go/xtls-reality）会拒绝重复扩展（decode_error）。
+    //
+    // Chrome/BoringSSL 的两个 GREASE 扩展并非同形：第一个 body 为空，第二个
+    // body 是单字节 0（uTLS UtlsGREASEExtension 注释与 ApplyPreset 逐行一致）。
+    // 通用 Chrome 指纹路径按此发；既有 REALITY/ShadowTLS/Restls/JLS 保持原来的
+    // 空 body，字节不变。
     put16(list, greaseLast);
-    put16(list, 0);
+    if (chromeProfile) {
+        put16(list, 1);
+        put8(list, 0);
+    } else {
+        put16(list, 0);
+    }
 
     ext.insert(ext.end(), list.begin(), list.end());
 }
 
+/// BoringSSL/Chrome 的 padding 规则（uTLS `BoringPaddingStyle` 逐行对应）：
+/// 未打 padding 的 **ClientHello 握手消息长度**（含 4 字节握手头，不含 TLS
+/// 记录头）在 (255, 512) 之间时，补一条 padding 扩展让握手消息正好 512 字节；
+/// 不在这个区间就完全不发 padding 扩展。uTLS 的 unpaddedLen 是
+/// `headerLength + 4 + extensionsLen + 2`，其中 4 是握手消息头，不是记录头，
+/// 这里必须逐位对齐——否则 padding 长度会差 4，ClientHello 长度就不再是 Chrome
+/// 的形态。
+///
+/// 必须在**所有扩展（含 ECH GREASE）定稿之后**才能算，所以放在
+/// build_client_hello 里扩展表长度已知的位置。
+void append_chrome_padding(Bytes &ext, size_t fixedBodyLen) {
+    // 握手头(4) + body + 扩展长度字段(2) + 扩展表
+    const size_t unpaddedHelloLen = 4 + fixedBodyLen + 2 + ext.size();
+    if (unpaddedHelloLen <= 0xff || unpaddedHelloLen >= 0x200) { return; }
+    size_t paddingLen = 0x200 - unpaddedHelloLen;
+    if (paddingLen >= 4 + 1) {
+        paddingLen -= 4;
+    } else {
+        paddingLen = 1;
+    }
+    put16(ext, 0x0015);
+    put16(ext, (uint16_t)paddingLen);
+    ext.insert(ext.end(), paddingLen, 0);
+}
+
 bool build_client_hello(const std::string &sni, const std::vector<std::string> &alpn,
-                        HelloPlan &plan) {
+                        bool chromeProfile, HelloPlan &plan) {
     uint8_t publicKey[32];
     uint8_t privateKey[32];
     X25519_keypair(publicKey, privateKey);
@@ -694,6 +780,8 @@ bool build_client_hello(const std::string &sni, const std::vector<std::string> &
     body.insert(body.end(), plan.random.begin(), plan.random.end());
     put8(body, 32);                        // legacy_session_id 长度（REALITY 用满 32）
     body.insert(body.end(), 32, 0);        // 占位：稍后写入 REALITY auth
+    // Chrome profile 同样是 32 字节随机 legacy_session_id（Chrome/uTLS 为
+    // TLS 1.3 middlebox 兼容保留它），由 beginHandshake 的 plain 分支写入。
 
     // cipher suites：GREASE + Chrome 的列表
     static const uint16_t suites[] = {0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c,
@@ -707,7 +795,11 @@ bool build_client_hello(const std::string &sni, const std::vector<std::string> &
     put8(body, 0);
 
     Bytes ext;
-    build_extensions(ext, greaseExt, greaseExtLast, sni, alpn, plan.publicKey);
+    build_extensions(ext, greaseExt, greaseExtLast, sni, alpn, plan.publicKey,
+                     chromeProfile);
+    // Chrome 的 padding 要在扩展表定稿后按"整条握手消息长度"算；默认路径不加，
+    // 既有 REALITY/ShadowTLS/Restls/JLS 的 ClientHello 字节保持不变。
+    if (chromeProfile) { append_chrome_padding(ext, body.size()); }
     put16(body, (uint16_t)ext.size());
     body.insert(body.end(), ext.begin(), ext.end());
 
@@ -826,6 +918,12 @@ public:
     /// 计算第一段 payload 的 8 字节 HMAC-SHA1 前缀）。
     Bytes plainHandshakeReceived;
 
+    /// 通用 client-fingerprint 路径（opt-in）：plain 模式自建 ClientHello 之上
+    /// 补齐 Chrome 120 的 ECH GREASE + padding 两条扩展，握手后**保留 TLS
+    /// 记录层**（不像 ShadowTLS/Restls 切裸流）。默认 false 时既有四种 TLS
+    /// 层（REALITY/ShadowTLS/Restls/JLS）的 ClientHello 与行为逐字节不变。
+    bool chromeProfile = false;
+
     // ── Restls 客户端（可选；三个 block 都为 nil 时与原来逐字节一致）──
     /// Restls 模式：握手前用 provider 算并写回 session_id；第一条服务端加密
     /// 记录按 mask provider 做 XOR；client Finished 原始字节交给 observer；
@@ -861,6 +959,15 @@ public:
         jlsMode = true;
         jlsClientHelloRandomProvider = [clientHelloRandomProvider copy];
         jlsServerHelloAuthenticator = [serverHelloAuthenticator copy];
+        plainMode = true;
+        plainPassword.clear();
+    }
+
+    /// 打开通用 Chrome 指纹模式（client-fingerprint: chrome）。
+    /// 必须在 start() 之前、在构造线程上调用（此后队列才开始跑）。
+    /// 使用方必须已经让构造参数 plainMode=true（普通 TLS 1.3 证书校验路径）。
+    void enableChromeProfile() {
+        chromeProfile = true;
         plainMode = true;
         plainPassword.clear();
     }
@@ -1015,7 +1122,7 @@ void RTLSClient::setupTransport() {
 
 void RTLSClient::beginHandshake() {
     HelloPlan plan;
-    if (!build_client_hello(sni, alpn, plan)) {
+    if (!build_client_hello(sni, alpn, chromeProfile, plan)) {
         fail(RTLErrorHandshake, @"生成 ClientHello 失败");
         return;
     }
@@ -1717,7 +1824,8 @@ void RTLSClient::onCertificate(const Bytes &body) {
             RTLLog(@"JLS 跳过伪装证书校验（JLS 已认证）");
             return;
         }
-        const char *purposeLabel = restlsMode ? "Restls" : "ShadowTLS";
+        const char *purposeLabel = chromeProfile ? "client-fingerprint(chrome)"
+            : (restlsMode ? "Restls" : "ShadowTLS");
         if (plainSkipVerify) {
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
             return;
@@ -1748,8 +1856,14 @@ void RTLSClient::onCertificate(const Bytes &body) {
             }
             cursor += extLen;
         }
+        // 主机名校验：普通 TLS 语义下 SNI 为空（节点 server 是 IP 字面量）时
+        // 仍要按 IP SAN 校验，不能退化成"只验链、不验名字"。ShadowTLS/Restls
+        // 的既有语义保持不变（它们只有掩蔽站点 SNI）；Chrome 指纹路径是真正的
+        // 普通 TLS，所以用 server 补上。
+        std::string verifyHost = sni;
+        if (chromeProfile && verifyHost.empty()) { verifyHost = host; }
         std::string reason;
-        if (!plain_verify_chain(ders, sni, reason)) {
+        if (!plain_verify_chain(ders, verifyHost, reason)) {
             fail(RTLErrorHandshake,
                  [NSString stringWithFormat:@"%s 目标站点证书校验失败：%s",
                                             purposeLabel, reason.c_str()]);
@@ -1763,7 +1877,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
         }
         if (plainLeaf) { X509_free(plainLeaf); }
         plainLeaf = leaf;
-        RTLLog(@"ShadowTLS 目标站点证书链校验通过 host=%s", sni.c_str());
+        RTLLog(@"%s 目标站点证书链校验通过 host=%s", purposeLabel, sni.c_str());
         return;
     }
     int rc = reality_verify_cert(body.data() + off, certLen, authKey, serverEd25519);
@@ -1797,7 +1911,7 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
             return;
         }
         if (!plainLeaf) {
-            fail(RTLErrorHandshake, @"ShadowTLS 没有叶证书，无法校验 CertificateVerify");
+            fail(RTLErrorHandshake, @"没有叶证书，无法校验 CertificateVerify");
             return;
         }
         if (body.size() < 4) {
@@ -1820,11 +1934,11 @@ void RTLSClient::onCertificateVerify(const Bytes &body, const Bytes &raw) {
         if (!plain_verify_signature(plainLeaf, scheme, content,
                                     body.data() + 4, sigLen, reason)) {
             fail(RTLErrorHandshake,
-                 [NSString stringWithFormat:@"ShadowTLS CertificateVerify 失败：%s",
+                 [NSString stringWithFormat:@"CertificateVerify 失败：%s",
                                             reason.c_str()]);
             return;
         }
-        RTLLog(@"ShadowTLS CertificateVerify 签名校验通过 scheme=0x%04x", scheme);
+        RTLLog(@"CertificateVerify 签名校验通过 scheme=0x%04x", scheme);
         return;
     }
     if (body.size() < 4 || serverEd25519.size() != 32) {
@@ -1899,8 +2013,9 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
     if (plainMode || restlsMode) {
         // ShadowTLS v3 / Restls 在 TLS 握手后立即切到自己的记录层；
         // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
-        // JLS 例外：它的记录层就是普通 TLS 1.3，继续留在 TLS 记录层。
-        if (!jlsMode) {
+        // JLS / 通用 Chrome 指纹例外：它们的记录层就是普通 TLS 1.3，
+        // 继续留在 TLS 记录层（业务数据照常加解密）。
+        if (!jlsMode && !chromeProfile) {
             rawRead = true;
             rawWrite = true;
         }
@@ -2158,6 +2273,33 @@ void RTLSClient::drainRead() {
             host.UTF8String ?: "", port, sni.UTF8String ?: "",
             Bytes(), Bytes(), protos, true, password.UTF8String ?: "",
             skipVerify ? true : false);
+        auto impl = _impl;
+        dispatch_async(impl->queue, ^{ impl->start(); });
+    }
+    return self;
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify {
+    self = [super init];
+    if (self) {
+        std::vector<std::string> protos;
+        for (NSString *item in alpn) {
+            if (item.length > 0 && item.length <= 255) { protos.push_back(item.UTF8String); }
+        }
+        if (protos.empty()) {
+            protos.push_back("h2");
+            protos.push_back("http/1.1");
+        }
+        // plain TLS 1.3 路径（无密码 = 随机 session_id、普通证书校验），
+        // 再加 Chrome 指纹特有的两条扩展；握手后继续走 TLS 记录层。
+        _impl = std::make_shared<RTLSClient>(
+            host.UTF8String ?: "", port, sni.UTF8String ?: "",
+            Bytes(), Bytes(), protos, true, "", skipVerify ? true : false);
+        _impl->enableChromeProfile();
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }

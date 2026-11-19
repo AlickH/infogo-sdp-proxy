@@ -22,8 +22,14 @@ import Network
 /// tcp/ws/grpc/h2/httpupgrade。ALPN 按 network 决定：
 /// ws/httpupgrade 请求 http/1.1、grpc/h2 请求 h2。
 ///
-/// `client-fingerprint` 不实现：系统 TLS 无法定制 ClientHello；REALITY 的
-/// Chrome 形态是自写 ClientHello，支持 `client-fingerprint: chrome`。
+/// `client-fingerprint: chrome` 已实现：非 REALITY 的普通 TLS 链路改走
+/// RealityTLS.mm 里 opt-in 的通用 Chrome 指纹路径（自建 Chrome 120 形态
+/// ClientHello，含 ECH GREASE / padding，握手后仍是普通 TLS 记录层）。
+/// REALITY 本来就用同一份自建引擎的 Chrome 形态，不重复接线；其它浏览器
+/// 指纹（firefox/safari/...）明确拒绝。与 ShadowTLS / Restls / JLS（各自
+/// 占外层 TLS）、mTLS/ECH/pinning/name-cert-verify（BoringTLS 的 ClientHello
+/// 定制）、QUIC（UDP 上的 TLS）、节点级网络选项（自建 socket）、gRPC 连接池、
+/// 链式拨号都互斥，见 `clientFingerprintError`。
 final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["trojan"] }
 
@@ -181,6 +187,68 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         return nil
     }
 
+    /// `client-fingerprint` 的解析与组合校验；返回错误说明，nil = 没配置或可用。
+    ///
+    /// 本轮只实现 `chrome`：非 REALITY 链路用自建 Chrome 120 形态 ClientHello
+    /// （RealityTLS.mm 的 opt-in 通用路径）。REALITY 已经在用同一份引擎的 Chrome
+    /// 形态，`client-fingerprint: chrome` 是既有语义（不重复接线，仍接受）；
+    /// 其它浏览器指纹明确拒绝，绝不静默退回系统 TLS。
+    ///
+    /// 互斥项的依据：
+    ///   - ShadowTLS / Restls / JLS：mihomo 把它们和 REALITY 放在同一个
+    ///     `securityModes` 列表里，各自取代外层 TLS，叠加没有语义；
+    ///   - mTLS / ECH / pinning / name-cert-verify：这些修饰器要在 BoringTLS 的
+    ///     ClientHello 上生效，而 Chrome 指纹由自建 TLS 引擎构造 ClientHello，
+    ///     两者不是同一条 client hello；
+    ///   - QUIC：QUIC 有自己的 TLS 1.3（Initial 里的 ClientHello 由 QUIC 栈发），
+    ///     这里实现的是 TCP 上的 TLS 1.3 ClientHello；
+    ///   - 节点级网络选项：自建引擎自己开 socket，无法应用 interface-name /
+    ///     ip-version（与 REALITY / ShadowTLS / Restls / JLS 同样的限制）；
+    ///   - gRPC 连接池：池的建连工厂走 ProxyTransport，那条路径不经过本引擎。
+    static func clientFingerprintError(config: [String: String],
+                                       maps: [String: [String: String]],
+                                       reality: RealityConfig?, network: String,
+                                       tls: ProxyTLS, net: NetOptions,
+                                       grpcPooled: Bool) -> String? {
+        let raw = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { return nil }
+        let value = raw.lowercased()
+        guard value == "chrome" else {
+            return "client-fingerprint=\(raw) 未实现（本轮只支持 chrome）"
+        }
+        // REALITY 的 ClientHello 本来就是同一份自建引擎的 Chrome 形态，
+        // chrome 是既有语义；其它名字上面已经拒绝。
+        if reality != nil { return nil }
+        if ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "").options != nil {
+            return "client-fingerprint 与 ShadowTLS 互斥（两者都占外层 TLS）"
+        }
+        if RestlsClientOptions.parse(config: config, maps: maps).options != nil {
+            return "client-fingerprint 与 Restls 互斥（两者都占外层 TLS）"
+        }
+        if JLSClientOptions.parse(config: config, maps: maps).options != nil {
+            return "client-fingerprint 与 JLS 互斥（两者都占外层 TLS）"
+        }
+        if tls.needsBoringTLS {
+            return "client-fingerprint 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+                + "（这些修饰器在 BoringTLS 的 ClientHello 上生效，指纹由自建引擎构造）"
+        }
+        if network == "quic" {
+            return "client-fingerprint 是 TCP 上的 TLS 1.3 ClientHello，"
+                + "不支持 network=quic（QUIC 的 ClientHello 由 QUIC 栈发）"
+        }
+        if net.hasOptions {
+            return "client-fingerprint 的连接由自建 TLS 引擎建立，"
+                + "无法应用网络选项（interface-name/ip-version）"
+        }
+        if grpcPooled {
+            return "client-fingerprint + gRPC 连接池未实现（池的建连工厂走"
+                + " ProxyTransport，不经过自建 TLS 引擎）"
+        }
+        return nil
+    }
+
     static func realityConfig(config: [String: String],
                               maps: [String: [String: String]]) -> RealityConfig? {
         guard let reality = maps["reality-opts"], !reality.isEmpty else { return nil }
@@ -244,18 +312,22 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             // 有 reality 字段但参数不合法：拒绝，不能按普通 TLS 连接。
             return false
         }
-        if let fingerprint = config["client-fingerprint"],
-           !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty {
-            let value = fingerprint.trimmingCharacters(in: .whitespaces).lowercased()
-            // 只有 REALITY 走自写 TLS 才有 Chrome 形态；非 REALITY 用系统
-            // TLS，不能假装实现了 client-fingerprint。
-            if reality == nil || value != "chrome" { return false }
-        }
         // 通用 TLS 修饰器：mTLS / ECH / pinning / name-cert-verify 由
         // BoringSSL 路径实现。配置本身不合法的节点在注册阶段就拒绝。
         let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
                                 maps: maps)
         if tls.configError != nil { return false }
+        // client-fingerprint：只支持 chrome；与 ShadowTLS/Restls/JLS、BoringTLS
+        // 修饰器、QUIC、网络选项、gRPC 连接池互斥。配置非法或组合不支持都必须
+        // 在注册阶段明确拒绝（不能静默退回系统 TLS）。
+        let grpcPooled = network == "grpc"
+            && TransportLayer.grpcPoolingEnabled(config: config, maps: maps)
+        if clientFingerprintError(config: config, maps: maps, reality: reality,
+                                  network: network, tls: tls,
+                                  net: netOptions.options,
+                                  grpcPooled: grpcPooled) != nil {
+            return false
+        }
         if tls.needsBoringTLS {
             // REALITY 与 quic 的 TLS 不是这条路径：都明确拒绝，不静默忽略。
             if reality != nil || network == "quic" { return false }
@@ -294,6 +366,9 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     private let restls: RestlsClientOptions?
     /// JLS 外层（nil = 普通系统 TLS/BoringTLS/REALITY/ShadowTLS/Restls 路径）。
     private let jls: JLSClientOptions?
+    /// `client-fingerprint`（只支持 "chrome"）。非 nil 时普通 TLS 链路改走
+    /// RealityTLS.mm 的通用 Chrome 指纹路径；REALITY 已自带同一形态，不重复。
+    private let clientFingerprint: String?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -329,6 +404,14 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let jlsError = Self.jlsError(config: config, maps: maps,
                                      reality: realityValue,
                                      network: networkValue, tls: tlsValue)
+        let rawFingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        self.clientFingerprint = rawFingerprint.isEmpty
+            ? nil : rawFingerprint.lowercased()
+        let fingerprintError = Self.clientFingerprintError(
+            config: config, maps: maps, reality: realityValue,
+            network: networkValue, tls: tlsValue, net: netParsed.options,
+            grpcPooled: grpcPooled)
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "trojan 暂不支持修饰器 \(modifier)"
         } else if let restlsError {
@@ -362,14 +445,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         } else if (config["reality"] == nil && config.bool("reality"))
                     || (maps["reality-opts"] != nil && realityValue == nil) {
             self.configError = "trojan reality-opts 参数不合法"
-        } else if let fp = config["client-fingerprint"],
-                  !fp.trimmingCharacters(in: .whitespaces).isEmpty {
-            let value = fp.trimmingCharacters(in: .whitespaces).lowercased()
-            if realityValue == nil || value != "chrome" {
-                self.configError = "trojan client-fingerprint=\(fp) 未实现（只有 REALITY 提供 Chrome 形态）"
-            } else {
-                self.configError = nil
-            }
+        } else if let fingerprintError {
+            self.configError = "trojan \(fingerprintError)"
         } else if let tlsError = tlsValue.configError {
             self.configError = "trojan TLS 修饰器配置无效：\(tlsError)"
         } else if tlsValue.needsBoringTLS && (realityValue != nil || networkValue == "quic") {
@@ -397,6 +474,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     var supportsChaining: Bool {
         guard network == "tcp" || network.isEmpty else { return false }
         guard reality == nil, shadowTLS == nil, restls == nil, jls == nil,
+              clientFingerprint == nil,
               !tls.needsBoringTLS, tls.configError == nil else {
             return false
         }
@@ -448,6 +526,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             base.cancel()
             completion(.failure(DialerError.badConfig(
                 "trojan JLS 暂不支持链式拨号（它自己开裸 socket 做 TLS 1.3 握手）")))
+            return
+        }
+        guard clientFingerprint == nil else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan client-fingerprint 暂不支持链式拨号（它自己开裸 socket 做"
+                + " Chrome 指纹 TLS 1.3 握手）")))
             return
         }
         if tls.needsBoringTLS || tls.configError != nil {
@@ -615,6 +700,16 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         if let shadowTLS {
             openShadowStream(header: header, config: shadowTLS,
                              queue: queue, completion: completion)
+            return
+        }
+
+        // client-fingerprint: chrome（非 REALITY 的普通 TLS 链路）：外层 TLS 改
+        // 走 RealityTLS.mm 的通用 Chrome 指纹引擎（自建 ClientHello + 普通 TLS
+        // 记录层），之后 ws/grpc/h2/httpupgrade 与普通 TLS 路径共用
+        // wrapTransportAndSend。REALITY 在更上面已经 return（同一份 Chrome 形态）。
+        if clientFingerprint != nil {
+            openChromeTLSStream(header: header, queue: queue,
+                                completion: completion)
             return
         }
 
@@ -852,6 +947,60 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                                           sni: config.host, queue: queue,
                                           completion: completion)
             }
+        }
+    }
+
+    /// `client-fingerprint: chrome`：用 RealityTLS.mm 的通用 Chrome 指纹引擎
+    /// 做外层 TLS 1.3 握手（自建 Chrome 120 形态 ClientHello），握手后仍是普通
+    /// TLS 记录层；ws/grpc/h2/httpupgrade 与普通 TLS 路径共用同一套封装。
+    ///
+    /// ALPN 与 REALITY 路径同一套映射（RealityTransportALPN）：tcp 默认
+    /// ["h2","http/1.1"]（就是 Chrome 的默认值），ws/httpupgrade 必须
+    /// http/1.1、grpc/h2 必须 h2；服务端选了别的协议明确失败。
+    /// 证书校验走普通 TLS 语义（skip-cert-verify / SNI 主机名），与 BoringTLS
+    /// 路径的 mTLS/ECH/pinning 组合在配置阶段已经拒绝。
+    private func openChromeTLSStream(header: Data, queue: DispatchQueue,
+                                     completion: @escaping @Sendable
+                                     (Result<ProxyStream, Error>) -> Void) {
+        let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                          network: network)
+        if let error = alpnResolution.error {
+            completion(.failure(DialerError.badConfig(error)))
+            return
+        }
+        let sni = tls.serverName.isEmpty ? server : tls.serverName
+        let stream = RealityTLSStream(host: server, port: port, sni: sni,
+                                      alpn: alpnResolution.alpn,
+                                      skipVerify: tls.skipVerify)
+        let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
+        let once = OnceFlag()
+        stream.whenReady { [weak self] error in
+            guard let self else {
+                stream.cancel()
+                queue.async {
+                    completion(.failure(DialerError.badConfig("trojan dialer 已释放")))
+                }
+                return
+            }
+            guard once.fire() else { return }
+            if let error {
+                queue.async { completion(.failure(error)) }
+                return
+            }
+            if let required = alpnResolution.required {
+                let negotiated = stream.negotiatedALPN
+                if !negotiated.isEmpty, negotiated != required {
+                    stream.cancel()
+                    queue.async {
+                        completion(.failure(DialerError.badConfig(
+                            "client-fingerprint TLS 服务端选中的 ALPN 是 "
+                            + "\(negotiated)，network \(self.network) 需要 \(required)")))
+                    }
+                    return
+                }
+            }
+            self.wrapTransportAndSend(conn: adapter, header: header, sni: sni,
+                                      queue: queue, completion: completion)
         }
     }
 

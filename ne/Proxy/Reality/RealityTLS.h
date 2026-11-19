@@ -87,6 +87,27 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
     NS_SWIFT_NAME(init(host:port:sni:shadowPassword:alpn:skipVerify:))
     NS_DESIGNATED_INITIALIZER;
 
+/// 通用 TLS 1.3 客户端（`client-fingerprint: chrome` 的落地点）。
+///
+/// 与 ShadowTLS 的 plain 模式共用同一条「自建 ClientHello + 自算 key schedule」
+/// 的 TLS 1.3 握手路径，区别只有两处：
+///   - ClientHello 补齐 Chrome 120 的完整形态：uTLS `HelloChrome_120` 的扩展
+///     声明顺序，加上 encrypted_client_hello GREASE（0xfe0d）与 BoringSSL
+///     padding（0x0015），JA3 字段与 Go uTLS 参考一致；
+///   - 握手完成后**保留 TLS 记录层**（等同普通 TLS 连接），不像 ShadowTLS /
+///     Restls 那样切裸字节流，业务数据正常加解密。
+///
+/// 证书校验与 ShadowTLS 普通模式相同：skipVerify=false 时用系统信任链 +
+/// SNI 主机名验证，true 时不验；TLS Finished 始终逐字节校验。
+/// 本初始化器不参与 REALITY 认证：调用方必须已确认节点不是 REALITY /
+/// ShadowTLS / Restls / JLS（这些各自有自己的 TLS 层）。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+    NS_DESIGNATED_INITIALIZER;
+
 /// Restls 客户端用的普通 TLS 1.3 握手模式（mihomo `restls-opts`）。
 ///
 /// 与 ShadowTLS 的 plain 模式共用同一条「自建 ClientHello + 自己算 key schedule」
