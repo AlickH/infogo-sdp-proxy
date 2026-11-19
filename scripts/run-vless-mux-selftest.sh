@@ -277,7 +277,9 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Reality/RealityVision.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
     ne/Merged/Net/UDPFlow.swift \

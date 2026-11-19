@@ -1,0 +1,118 @@
+import Foundation
+
+/// REALITY / ShadowTLS 在**不含 ObjC++ 实现**的自检探针里的编译替身。
+///
+/// 这些自检（VMess 传输/UDP、传输选项、ws headers 等）只验证自己的传输层，
+/// 不跑 REALITY / ShadowTLS。生产代码（VLESS/VMess/Trojan/AnyTLS）在编译期
+/// 需要这些类型；桩住它们只为让探针能编过，运行时一旦真的走进来就明确报错，
+/// 不会静默成功。
+///
+/// 能链接真实实现的脚本不要包含本文件（会与 ObjC 实现重复定义）：
+///   - 含 `RealityTLS.mm` + bridging header 的脚本用真实实现；
+///   - `Tools/TransportOptsSelfTest/Support.swift` 曾自带一份同样的桩，
+///     现已收敛到这里。
+
+/// REALITY 的 TLS 流：真实实现在 ne/Proxy/Reality/RealityTLS.mm。
+final class RealityTLSStream: @unchecked Sendable {
+    var negotiatedALPN: String { "" }
+
+    /// 签名与 `RealityTLS.h` 的 designated initializer 对齐（shortId/alpn 可空）。
+    init(host: String, port: UInt16, sni: String, publicKey: Data,
+         shortId: Data?, alpn: [String]?) {}
+
+    func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
+        handler(DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func sendBytes(_ data: Data, completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func cancel() {}
+}
+
+/// REALITY 握手完成后的字节流（真实实现在 ne/Proxy/Reality/RealityVision.swift）。
+final class RealityTLSProxyStream: ProxyStream, @unchecked Sendable {
+    var onFailure: ((Error) -> Void)?
+
+    init(stream: RealityTLSStream, queue: DispatchQueue) {}
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        completion(nil, false, DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func finishSend() {}
+    func cancel() {}
+}
+
+/// vision 层（真实实现在 ne/Proxy/Reality/RealityVision.swift）。
+final class RealityVision: ProxyStream, @unchecked Sendable {
+    var onFailure: ((Error) -> Void)?
+
+    init(inner: ProxyStream, switcher: RealityTLSStream, uuid: [UInt8],
+         queue: DispatchQueue) {}
+
+    func sendPrelude(completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        completion(nil, false, DialerError.transport("REALITY 在自检探针里未实现"))
+    }
+
+    func finishSend() {}
+    func cancel() {}
+}
+
+// MARK: - ShadowTLS
+
+/// `shadow-tls-opts` 的解析结果。真实实现见 ne/Proxy/Core/ShadowTLS.swift；
+/// 自检探针不链接那支实现（它依赖 RealityTLS.mm 的 plain 模式），这里桩住
+/// 只为编译。配置里真的出现 shadow-tls-opts 时返回明确错误，不静默忽略。
+struct ShadowTLSClientOptions: Sendable, Equatable {
+    let host: String
+    let password: String
+    let version: Int
+    let skipVerify: Bool
+
+    struct Parsed {
+        let options: ShadowTLSClientOptions?
+        let error: String?
+    }
+
+    static func parse(config: [String: String],
+                      maps: [String: [String: String]],
+                      server: String) -> Parsed {
+        guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else {
+            if config.bool("shadow-tls") {
+                return Parsed(options: nil, error:
+                    "shadow-tls 是平铺开关，不支持；请用 shadow-tls-opts"
+                    + "（host/password/version=3/skip-cert-verify）")
+            }
+            return Parsed(options: nil, error: nil)
+        }
+        return Parsed(options: nil,
+                      error: "ShadowTLS 在自检探针里未实现（需要链接 RealityTLS.mm）")
+    }
+}
+
+/// ShadowTLS 流工厂（真实实现见 ne/Proxy/Core/ShadowTLS.swift）。
+enum ShadowTLSStream {
+    static func connect(host: String, port: UInt16, sni: String, password: String,
+                        version: Int, skipVerify: Bool, queue: DispatchQueue,
+                        completion: @escaping @Sendable
+                        (Result<ProxyStream, Error>) -> Void) {
+        completion(.failure(DialerError.transport(
+            "ShadowTLS 在自检探针里未实现（需要链接 RealityTLS.mm）")))
+    }
+}

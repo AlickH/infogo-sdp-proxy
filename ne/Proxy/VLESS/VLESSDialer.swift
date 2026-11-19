@@ -90,24 +90,121 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
 
     /// 当前 VLESS 没有实现的 TLS/传输修饰器。这些字段若被静默忽略，
     /// 节点会按普通 VLESS/TLS 连接，行为是错的；`supports()` 必须拒绝。
+    ///
+    /// `shadow-tls-opts` 已接线（见 `shadowTLSError`），不在这里。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
-                       "tlsmirror-opts", "mkcp-opts",
-                       "mekya-opts", "kcp-opts"]
+        let mapKeys = ["restls-opts", "jls-opts",
+                       "tlsmirror-opts", "mekya-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
-        let flatKeys = ["shadow-tls", "restls", "jls", "tlsmirror", "ech",
-                        "mekya", "mkcp"]
+        let flatKeys = ["restls", "jls", "tlsmirror", "ech", "mekya"]
         for key in flatKeys where config.bool(key) { return key }
         return nil
+    }
+
+    /// ShadowTLS v3 的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// ShadowTLS 是取代外层 TLS 的安全模式，形状与 REALITY 互斥：
+    ///   - 必须 `tls: true`（mihomo 的 ShadowTLS 只在 TLS 分支取代 TLS；否则
+    ///     节点实际是明文协议，配了 shadow-tls 只会被静默忽略）；
+    ///   - 不能与 REALITY 叠加（两者都是外层 TLS）；
+    ///   - 不能与 vision 叠加（XTLS 的 Direct 需要真实 TLS 记录层）；
+    ///   - 不能与 mTLS/ECH/pinning/name-cert-verify 叠加（那是 BoringTLS 的
+    ///     自定义 ClientHello，ShadowTLS 的握手由自写 TLS 完成）；
+    ///   - xhttp 未接（它有自己的多连接/池建连路径）；gRPC 连接池未接。
+    static func shadowTLSError(config: [String: String],
+                               maps: [String: [String: String]]) -> String? {
+        let parsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "")
+        if let error = parsed.error {
+            return "shadow-tls-opts 配置无效：\(error)"
+        }
+        guard parsed.options != nil else { return nil }
+        if !config.bool("tls") {
+            return "shadow-tls-opts 需要 tls: true（ShadowTLS 取代节点的 TLS 层）"
+        }
+        if realityConfig(config: config, maps: maps) != nil {
+            return "ShadowTLS 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        let flow = (config["flow"] ?? "").lowercased()
+        if flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
+            return "ShadowTLS 不支持 flow=\(flow)：vision 需要真实 TLS 记录层"
+        }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.needsBoringTLS {
+            return "ShadowTLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        }
+        let network = (config["network"] ?? "tcp").lowercased()
+        if MKCP.isKCPNetwork(network) {
+            return "ShadowTLS 与 mKCP 组合未实现"
+        }
+        if network == "xhttp" {
+            return "ShadowTLS + xhttp 未实现（xhttp 有独立的多连接/池建连路径）"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "ShadowTLS + gRPC 连接池未实现"
+        }
+        return nil
+    }
+
+    /// `network: kcp` / `mkcp` 的参数与组合校验：返回 `(nil, nil)` = 不是
+    /// mKCP 节点；`(nil, error)` = 是 mKCP 节点但参数/组合不支持；
+    /// `(options, nil)` = 可用。supports()/init/connect 共用同一套判定。
+    static func mkcpConfig(config: [String: String],
+                           maps: [String: [String: String]])
+        -> (options: MKCPOptions?, error: String?) {
+        let network = (config["network"] ?? "tcp").lowercased()
+        let isKCP = MKCP.isKCPNetwork(network)
+        let hasKCPOptions = maps["mkcp-opts"] != nil || maps["kcp-opts"] != nil
+            || config.keys.contains { $0.hasPrefix("mkcp-") }
+        guard isKCP else {
+            if hasKCPOptions {
+                return (nil, "vless 配置了 mkcp-opts，但 network=\(network) 不是 kcp/mkcp")
+            }
+            return (nil, nil)
+        }
+        // REALITY 是自写 TLS 1.3，只跑在裸 TCP 上（Xray 的 REALITY 也不支持
+        // kcp 传输）；mKCP 上没有可叠加的 REALITY 语义。
+        if realityConfig(config: config, maps: maps) != nil
+            || config.bool("reality") || maps["reality-opts"] != nil {
+            return (nil, "vless mKCP 与 REALITY 组合未实现（REALITY 需要裸 TCP）")
+        }
+        if ShadowTLSClientOptions.parse(config: config, maps: maps,
+                                        server: config["server"] ?? "").options != nil {
+            return (nil, "vless mKCP 与 ShadowTLS 组合未实现")
+        }
+        let flow = (config["flow"] ?? "").lowercased()
+        if !flow.isEmpty {
+            return (nil, "vless mKCP 不支持 flow=\(flow)（XTLS 只认直接接在 TLS/REALITY 后面的连接）")
+        }
+        if config.bool("tls") {
+            let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                    maps: maps)
+            if tls.needsBoringTLS {
+                return (nil, "vless mKCP 的 TLS 只支持系统 TLS："
+                    + "mTLS/ECH/pinning/name-cert-verify 未实现")
+            }
+            if let tlsError = tls.configError {
+                return (nil, "vless mKCP 的 TLS 修饰器配置无效：\(tlsError)")
+            }
+        }
+        switch MKCPOptions.parse(config: config, maps: maps) {
+        case .failure(let error):
+            return (nil, "vless mKCP 参数无效：\(error.message)")
+        case .success(let options):
+            return (options, nil)
+        }
     }
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let network = (config["network"] ?? "tcp").lowercased()
-        let allowed = ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"]
+        let allowed = ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp",
+                       "kcp", "mkcp"]
         guard allowed.contains(network) else {
             // xhttp 等未实现 transport 由 StreamProxyEngine 的注册失败日志报告，
             // 这里不要依赖 NE 的 Diag，保持 standalone 自检可编译。
@@ -116,6 +213,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if unsupportedModifier(config: config, maps: maps) != nil {
             return false
         }
+        // mKCP：参数/组合校验（同时拒绝「network 不是 kcp 却写了 mkcp-opts」）。
+        if mkcpConfig(config: config, maps: maps).error != nil { return false }
         // 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）由
         // BoringTLSStream 实现；REALITY 用自写 TLS、明文节点没有 TLS 可修饰，
         // 这两种形态必须拒绝而不是静默忽略。
@@ -126,6 +225,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             if realityConfig(config: config, maps: maps) != nil { return false }
             if !config.bool("tls") { return false }
         }
+        if shadowTLSError(config: config, maps: maps) != nil { return false }
         // early data 只在 ws 传输层实现；其它 network（tcp/h2/grpc/httpupgrade/
         // xhttp）上没有对应语义，配了就必须拒绝而不是静默忽略。
         let early = earlyData(config: config, maps: maps)
@@ -409,6 +509,14 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let muxConfigError: String?
     /// 通用 TLS 修饰器与 REALITY/明文链路的组合错误（connect 时明确失败）。
     private let tlsModifiersError: String?
+    /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
+    private let shadowTLS: ShadowTLSClientOptions?
+    /// shadow-tls-opts 的解析/组合错误（connect 时明确失败）。
+    private let shadowTLSConfigError: String?
+    /// network=kcp 的 mKCP 参数（nil = 不是 mKCP 节点，或参数不合法）。
+    private let mkcpOptions: MKCPOptions?
+    /// mKCP 参数/组合错误（connect 时明确失败）。
+    private let mkcpConfigError: String?
 
     private let muxPoolLock = NSLock()
     private var muxPoolStorage: VLESSMuxPool?
@@ -449,6 +557,17 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         } else {
             self.tlsModifiersError = nil
         }
+        let shadowParsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: self.server)
+        self.shadowTLS = shadowParsed.options
+        if let shadowError = Self.shadowTLSError(config: config, maps: maps) {
+            self.shadowTLSConfigError = "vless \(shadowError)"
+        } else {
+            self.shadowTLSConfigError = nil
+        }
+        let mkcp = Self.mkcpConfig(config: config, maps: maps)
+        self.mkcpOptions = mkcp.options
+        self.mkcpConfigError = mkcp.error
     }
 
     /// 会话池按需创建：只有真正要拨 mux 时才建，避免给不用 mux 的节点留线程/队列。
@@ -499,10 +618,19 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(tlsModifiersError)))
             return
         }
-        let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"]
+        if let shadowTLSConfigError {
+            completion(.failure(DialerError.badConfig(shadowTLSConfigError)))
+            return
+        }
+        if let mkcpConfigError {
+            completion(.failure(DialerError.badConfig(mkcpConfigError)))
+            return
+        }
+        let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp",
+                       "kcp", "mkcp"]
         guard allowed.contains(network) else {
             completion(.failure(DialerError.badConfig(
-                "vless network=\(network) 没有原生实现；支持 tcp/ws/grpc/h2/httpupgrade")))
+                "vless network=\(network) 没有原生实现；支持 tcp/ws/grpc/h2/httpupgrade/kcp")))
             return
         }
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
@@ -609,6 +737,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     var supportsChaining: Bool {
         guard !muxEnabled, flow.isEmpty else { return false }
         guard reality == nil, tlsModifiersError == nil else { return false }
+        // ShadowTLS 自己开裸 socket 做握手，没法叠在已有的前置流上。
+        guard shadowTLS == nil, shadowTLSConfigError == nil else { return false }
         guard ["tcp", "ws", "grpc", "h2"].contains(network) else { return false }
         // gun 连接池的底层连接由池创建/复用，没法接在「已有的前置流」上；
         // 这种组合明确不支持链式，而不是等到连接时才报错。
@@ -634,7 +764,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("vless 链式拨号：\(message)")))
         }
         guard supportsChaining else {
-            reject("network=\(network) / reality / mux / vision 形态不支持")
+            reject("network=\(network) / reality / shadow-tls / mux / vision 形态不支持")
             return
         }
         guard VLESSUUID.bytes(uuid) != nil else {
@@ -775,6 +905,14 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if let tlsModifiersError {
             completion(.failure(DialerError.badConfig(tlsModifiersError)))
+            return
+        }
+        if let shadowTLSConfigError {
+            completion(.failure(DialerError.badConfig(shadowTLSConfigError)))
+            return
+        }
+        if let mkcpConfigError {
+            completion(.failure(DialerError.badConfig(mkcpConfigError)))
             return
         }
         guard let header = VLESSRequest.encodeMux(uuid: uuidBytes,
@@ -1337,9 +1475,38 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     }
 
     /// 非 REALITY 路径：TLS（默认系统 TLS；带 mTLS/ECH/pinning 等修饰器时由
-    /// connectStream 走 BoringTLS）+ 可选的 ws/grpc 封装。
+    /// connectStream 走 BoringTLS；ShadowTLS 则由 ShadowTLSStream 取代 TLS）
+    /// + 可选的 ws/grpc 封装。
     private func connectLegacy(header: Data, queue: DispatchQueue,
                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        // mKCP（network: kcp / mkcp）：UDP 上的可靠字节流，VLESS 请求头直接
+        // 跑在上面（可选叠一层系统 TLS，mihomo 的 vless/vmess 也是这个形状）。
+        if MKCP.isKCPNetwork(network) {
+            connectMKCP(header: header, queue: queue, completion: completion)
+            return
+        }
+        // ShadowTLS v3：外层 TLS 握手对象是掩蔽站点，握手后协议字节流跑在
+        // ShadowTLS 记录层里；之后的 ws/grpc/h2/httpupgrade 照常封装（它们只
+        // 认字节流，不关心 TLS 是谁实现的，与 REALITY 路径同一结构）。
+        if let shadowTLS {
+            ShadowTLSStream.connect(host: server, port: port, sni: shadowTLS.host,
+                                    password: shadowTLS.password,
+                                    version: shadowTLS.version,
+                                    skipVerify: shadowTLS.skipVerify,
+                                    queue: queue) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    completion(.failure(error))
+                case .success(let base):
+                    // 内层 h2/grpc 的 :scheme 仍然是 https（外层有 TLS 语义）。
+                    self.finishLegacy(base: base, tls: nil, sni: shadowTLS.host,
+                                      scheme: "https", header: header,
+                                      queue: queue, completion: completion)
+                }
+            }
+            return
+        }
         var tls = config.bool("tls")
             ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" { tls?.alpn = ["h2"] }
@@ -1386,37 +1553,88 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let e):
                 completion(.failure(e))
             case .success(let base):
-                if self.network == "httpupgrade" {
-                    let opts = VLESSHTTPUpgradeOptions.make(
-                        config: self.config, maps: self.maps,
-                        server: self.server, sni: tlsOptions?.serverName ?? "")
-                    VLESSHTTPUpgrade.open(conn: base, path: opts.path, host: opts.host,
-                                          headers: opts.headers,
-                                          header: header, queue: queue,
-                                          completion: completion)
-                    return
-                }
-                if self.network == "xhttp" {
-                    self.openXHTTP(base: base, tls: tlsOptions, header: header,
-                                   sni: tlsOptions?.serverName ?? "",
-                                   reality: false, queue: queue,
-                                   completion: completion)
-                    return
-                }
-                TransportLayer.wrap(conn: base,
-                                    config: self.config, maps: self.maps,
-                                    server: self.server, sni: tlsOptions?.serverName ?? "",
-                                    scheme: tlsOptions == nil ? "http" : "https",
-                                    queue: queue) { wrapped in
-                    switch wrapped {
-                    case .failure(let e):
-                        completion(.failure(e))
-                    case .success(let inner):
-                        inner.send(header) { err in
-                            if let err { completion(.failure(err)); return }
-                            completion(.success(VLESSStream(inner: inner)))
+                self.finishLegacy(base: base, tls: tlsOptions,
+                                  sni: tlsOptions?.serverName ?? "",
+                                  scheme: tlsOptions == nil ? "http" : "https",
+                                  header: header, queue: queue,
+                                  completion: completion)
+            }
+        }
+    }
+
+    /// mKCP：建 UDP/KCP 流（可选叠系统 TLS），然后发 VLESS 请求头。
+    private func connectMKCP(header: Data, queue: DispatchQueue,
+                             completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        guard let mkcpOptions else {
+            completion(.failure(DialerError.badConfig(
+                mkcpConfigError ?? "vless mKCP 参数缺失")))
+            return
+        }
+        MKCP.open(server: server, port: port, options: mkcpOptions, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                let finish: @Sendable (ProxyStream) -> Void = { inner in
+                    inner.send(header) { error in
+                        if let error {
+                            inner.cancel()
+                            completion(.failure(error))
+                            return
                         }
+                        completion(.success(VLESSStream(inner: inner)))
                     }
+                }
+                guard self.config.bool("tls") else {
+                    finish(base)
+                    return
+                }
+                let tls = ProxyTLS.from(config: self.config, server: self.server,
+                                        maps: self.maps)
+                TLSOverStream.connect(base: base, serverName: tls.serverName,
+                                      skipVerify: tls.skipVerify, alpn: tls.alpn,
+                                      queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let error):
+                        base.cancel()
+                        completion(.failure(error))
+                    case .success(let secure):
+                        finish(secure)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 底层字节流就绪后：httpupgrade / xhttp / TransportLayer 封装 + 发 VLESS 头。
+    private func finishLegacy(base: ProxyStream, tls: ProxyTLS?, sni: String,
+                              scheme: String, header: Data, queue: DispatchQueue,
+                              completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if network == "httpupgrade" {
+            let opts = VLESSHTTPUpgradeOptions.make(
+                config: config, maps: maps, server: server, sni: sni)
+            VLESSHTTPUpgrade.open(conn: base, path: opts.path, host: opts.host,
+                                  headers: opts.headers, header: header,
+                                  queue: queue, completion: completion)
+            return
+        }
+        if network == "xhttp" {
+            openXHTTP(base: base, tls: tls, header: header, sni: sni,
+                      reality: false, queue: queue, completion: completion)
+            return
+        }
+        TransportLayer.wrap(conn: base, config: config, maps: maps,
+                            server: server, sni: sni, scheme: scheme,
+                            queue: queue) { wrapped in
+            switch wrapped {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let inner):
+                inner.send(header) { err in
+                    if let err { completion(.failure(err)); return }
+                    completion(.success(VLESSStream(inner: inner)))
                 }
             }
         }

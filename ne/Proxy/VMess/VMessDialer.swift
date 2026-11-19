@@ -53,21 +53,113 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
 
     /// 当前 VMess 实现没有接的 TLS/transport 修饰器。
     /// 这些字段一旦存在，节点就不是普通 VMess；忽略它们会静默走错握手，
-    /// 所以 supports()/init 必须明确拒绝。
+    /// 所以 supports()/init 必须明确拒绝。`reality-opts` 与 `shadow-tls-opts`
+    /// 已接线（见 `realityConfig`/`shadowTLSError`）。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["reality-opts", "shadow-tls-opts", "restls-opts",
+        let mapKeys = ["restls-opts",
                        "jls-opts", "tlsmirror-opts",
-                       "mekya-opts", "mkcp-opts", "kcp-opts"]
+                       "mekya-opts"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
-        let flatKeys = ["reality", "shadow-tls", "restls", "jls",
-                        "tlsmirror", "ech", "mekya", "mkcp"]
+        let flatKeys = ["restls", "jls",
+                        "tlsmirror", "ech", "mekya"]
         for key in flatKeys where config.bool(key) { return key }
         if config.bool("mux") { return "mux" }
         if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
         return nil
+    }
+
+    /// REALITY 客户端配置（与 VLESS/Trojan 同一套字段语义）。
+    ///
+    /// `server-name` 优先取 reality-opts 内的 `server-name`/`serverName`（Xray
+    /// JSON 形态），其次节点 `sni`/`servername`（mihomo 形态）。
+    static func realityConfig(config: [String: String],
+                              maps: [String: [String: String]]) -> RealityConfig? {
+        guard let reality = maps["reality-opts"], !reality.isEmpty else { return nil }
+        let publicKeyText = reality["public-key"] ?? reality["publicKey"] ?? ""
+        guard let publicKey = base64URLDecode(publicKeyText), publicKey.count == 32 else {
+            return nil
+        }
+        let shortIdText = reality["short-id"] ?? reality["shortId"] ?? ""
+        let shortId = hexDecode(shortIdText) ?? []
+        guard shortId.count <= 8 else { return nil }
+        let serverName = (reality["server-name"] ?? reality["serverName"]
+            ?? config["sni"] ?? config["servername"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        return RealityConfig(publicKey: Data(publicKey),
+                             shortId: Data(shortId),
+                             serverName: serverName)
+    }
+
+    struct RealityConfig {
+        let publicKey: Data
+        let shortId: Data
+        let serverName: String
+    }
+
+    /// ShadowTLS v3 的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// VMess 的 `tls` 可选，mihomo 只在 `tls: true` 分支里用 ShadowTLS 取代
+    /// TLS，所以配了 shadow-tls-opts 但没有 tls: true 必须拒绝（否则节点实际
+    /// 是明文 VMess，shadow-tls 会被静默忽略）。同时与 REALITY / 通用 TLS
+    /// 修饰器 / gRPC 连接池互斥。
+    static func shadowTLSError(config: [String: String],
+                               maps: [String: [String: String]],
+                               reality: RealityConfig?) -> String? {
+        let parsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "")
+        if let error = parsed.error {
+            return "shadow-tls-opts 配置无效：\(error)"
+        }
+        guard parsed.options != nil else { return nil }
+        if !config.bool("tls") {
+            return "shadow-tls-opts 需要 tls: true（ShadowTLS 取代节点的 TLS 层）"
+        }
+        if reality != nil {
+            return "ShadowTLS 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                maps: maps)
+        if tls.needsBoringTLS {
+            return "ShadowTLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        }
+        let network = (config["network"] ?? "tcp").lowercased()
+        if MKCP.isKCPNetwork(network) {
+            return "ShadowTLS 与 mKCP 组合未实现"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "ShadowTLS + gRPC 连接池未实现"
+        }
+        return nil
+    }
+
+    /// REALITY 配置里的 base64url 编码（标准库 base64 的 URL 变体、无填充）。
+    static func base64URLDecode(_ text: String) -> [UInt8]? {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        s = s.replacingOccurrences(of: "-", with: "+")
+             .replacingOccurrences(of: "_", with: "/")
+        while s.count % 4 != 0 { s += "=" }
+        guard let data = Data(base64Encoded: s) else { return nil }
+        return [UInt8](data)
+    }
+
+    /// REALITY short-id 的十六进制（0~8 字节）。
+    static func hexDecode(_ text: String) -> [UInt8]? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.count % 2 == 0 else { return nil }
+        var out: [UInt8] = []
+        var i = t.startIndex
+        while i < t.endIndex {
+            let j = t.index(i, offsetBy: 2)
+            guard let byte = UInt8(t[i..<j], radix: 16) else { return nil }
+            out.append(byte)
+            i = j
+        }
+        return out
     }
 
     /// 当前没实现的 UDP 变体。
@@ -96,6 +188,51 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces).lowercased() == "xudp"
     }
 
+    /// `network: kcp` / `mkcp` 的 mKCP 参数与组合校验。
+    ///
+    /// 返回 `(nil, nil)` = 不是 mKCP 节点；`(nil, error)` = 是 mKCP 节点但
+    /// 参数或组合不支持；`(options, nil)` = 可用。注册（supports）与建连
+    /// （init/openTunnel）共用同一套判定，不在两处各写一遍。
+    static func mkcpConfig(config: [String: String],
+                           maps: [String: [String: String]])
+        -> (options: MKCPOptions?, error: String?) {
+        let network = (config["network"] ?? "tcp").lowercased()
+        let isKCP = MKCP.isKCPNetwork(network)
+        let hasKCPOptions = maps["mkcp-opts"] != nil || maps["kcp-opts"] != nil
+            || config.keys.contains { $0.hasPrefix("mkcp-") }
+        guard isKCP else {
+            if hasKCPOptions {
+                return (nil, "vmess 配置了 mkcp-opts，但 network=\(network) 不是 kcp/mkcp")
+            }
+            return (nil, nil)
+        }
+        if Self.realityConfig(config: config, maps: maps) != nil
+            || config.bool("reality") || maps["reality-opts"] != nil {
+            return (nil, "vmess mKCP 与 REALITY 组合未实现（REALITY 需要裸 TCP 连接）")
+        }
+        if ShadowTLSClientOptions.parse(config: config, maps: maps,
+                                        server: config["server"] ?? "").options != nil {
+            return (nil, "vmess mKCP 与 ShadowTLS 组合未实现")
+        }
+        if config.bool("tls") {
+            let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
+                                    maps: maps)
+            if tls.needsBoringTLS {
+                return (nil, "vmess mKCP 的 TLS 只支持系统 TLS："
+                    + "mTLS/ECH/pinning/name-cert-verify 未实现")
+            }
+            if let tlsError = tls.configError {
+                return (nil, "vmess mKCP 的 TLS 修饰器配置无效：\(tlsError)")
+            }
+        }
+        switch MKCPOptions.parse(config: config, maps: maps) {
+        case .failure(let error):
+            return (nil, "vmess mKCP 参数无效：\(error.message)")
+        case .success(let options):
+            return (options, nil)
+        }
+    }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         guard Self.unsupportedModifier(config: config, maps: maps) == nil else {
@@ -109,8 +246,33 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         if tlsModifiers.needsBoringTLS && !config.bool("tls") { return false }
         guard Self.unsupportedUDPVariant(config: config) == nil else { return false }
         let network = (config["network"] ?? "tcp").lowercased()
-        let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade"]
+        let allowed = ["", "tcp", "ws", "grpc", "h2", "http", "httpupgrade",
+                       "kcp", "mkcp"]
         guard allowed.contains(network) else { return false }
+        // mKCP：参数/组合校验（同时拒绝「network 不是 kcp 却写了 mkcp-opts」）。
+        if Self.mkcpConfig(config: config, maps: maps).error != nil { return false }
+        // REALITY：按 VLESS 的用法接 —— 只做 raw tcp（ws/grpc/h2/http/
+        // httpupgrade 的 REALITY 未实现），且 REALITY 用自写 TLS，不能与
+        // BoringTLS 的通用 TLS 修饰器叠加、不能与 ShadowTLS 叠加。
+        let reality = Self.realityConfig(config: config, maps: maps)
+        if reality == nil, config.bool("reality") || maps["reality-opts"] != nil {
+            // 有 reality 字段但参数不合法：拒绝，不能按普通 TLS 连接。
+            return false
+        }
+        if Self.shadowTLSError(config: config, maps: maps, reality: reality) != nil {
+            return false
+        }
+        if reality != nil {
+            guard network == "tcp" || network.isEmpty else { return false }
+            if tlsModifiers.needsBoringTLS { return false }
+            if let fingerprint = config["client-fingerprint"],
+               !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty {
+                // REALITY 的 ClientHello 是 Chrome 形态：只认 chrome，其它
+                // 指纹不能假装实现。
+                guard fingerprint.trimmingCharacters(in: .whitespaces).lowercased()
+                        == "chrome" else { return false }
+            }
+        }
         // HTTP/1.1 obfs（mihomo/Xray 的 `network: http`）：首包是 HTTP 请求
         // body，响应头之后是裸 VMess 流（见 VMessHTTP11）。http-opts 里有
         // 无法安全写进请求头的取值时明确拒绝，不能静默改成别的请求。
@@ -197,6 +359,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
     private let config: [String: String]
     private let maps: [String: [String: String]]
     private let xudp: Bool
+    /// REALITY 客户端配置（nil = 不是 REALITY 节点）。
+    private let reality: RealityConfig?
+    /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
+    private let shadowTLS: ShadowTLSClientOptions?
+    /// network=kcp 的 mKCP 参数（nil = 不是 mKCP 节点，或参数不合法）。
+    private let mkcpOptions: MKCPOptions?
     private let configError: String?
 
     init(name: String, config: [String: String],
@@ -211,6 +379,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         self.alterId = Int(config["alterId"] ?? config["alter-id"] ?? "0") ?? 0
         self.xudp = Self.xudpEnabled(config: config)
         let network = (config["network"] ?? "tcp").lowercased()
+        let realityValue = Self.realityConfig(config: config, maps: maps)
+        self.reality = realityValue
+        let shadowParsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: self.server)
+        self.shadowTLS = shadowParsed.options
         let grpcRejection = network == "grpc"
             ? GRPCOptions.make(config: config, maps: maps).rejection : nil
         let wsError = network == "ws"
@@ -228,8 +401,38 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         } else {
             tlsModifiersError = nil
         }
+        // REALITY 的参数/组合错误（与 supports() 同一套判定）。
+        let realityError: String?
+        if realityValue != nil {
+            if network != "tcp" && !network.isEmpty {
+                realityError = "vmess REALITY 当前只支持 network=tcp（收到 \(network)）"
+            } else if tlsModifiers.needsBoringTLS {
+                realityError = "vmess REALITY 的 TLS 不支持 mTLS/ECH/pinning/name-cert-verify"
+            } else if let fingerprint = config["client-fingerprint"],
+                      !fingerprint.trimmingCharacters(in: .whitespaces).isEmpty,
+                      fingerprint.trimmingCharacters(in: .whitespaces).lowercased()
+                        != "chrome" {
+                realityError = "vmess REALITY 的 client-fingerprint 只支持 chrome（收到 \(fingerprint)）"
+            } else {
+                realityError = nil
+            }
+        } else if config.bool("reality") || maps["reality-opts"] != nil {
+            realityError = "vmess reality-opts 参数不合法"
+        } else {
+            realityError = nil
+        }
+        let shadowError = Self.shadowTLSError(config: config, maps: maps,
+                                              reality: realityValue)
+        let mkcp = Self.mkcpConfig(config: config, maps: maps)
+        self.mkcpOptions = mkcp.options
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "vmess 暂不支持修饰器 \(modifier)"
+        } else if let realityError {
+            self.configError = realityError
+        } else if let shadowError {
+            self.configError = "vmess \(shadowError)"
+        } else if let kcpError = mkcp.error {
+            self.configError = kcpError
         } else if let tlsModifiersError {
             self.configError = tlsModifiersError
         } else if let variant = Self.unsupportedUDPVariant(config: config) {
@@ -477,6 +680,14 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         case .failure(let error): completion(.failure(error)); return
         }
 
+        // mKCP（network: kcp / mkcp）：UDP 上的可靠字节流。mihomo 的
+        // vmess outbound 在 `case "mkcp", "kcp"` 里用 mkcp.Dial 建流，之后
+        // （可选）TLS 与 VMess 请求头都跑在这条流上——这里同一结构。
+        if let mkcpOptions {
+            openMKCPTunnel(built: built, options: mkcpOptions, queue: queue,
+                           completion: completion)
+            return
+        }
         // gun 连接池：配置了 max-connections/min-streams/max-streams 时，
         // 底层 H2 连接按池复用（TransportLayer.openPooledGRPC）。默认路径
         // （没有任何 pool 参数）仍走下面的一次性连接。
@@ -519,6 +730,19 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             }
             return
         }
+        // ShadowTLS v3：取代普通 TLS 作为外层，之后照常套 ws/grpc/h2/http/
+        // httpupgrade（与 REALITY 路径同一结构：传输层只认字节流）。
+        if let shadowTLS {
+            openShadowTunnel(built: built, config: shadowTLS, queue: queue,
+                             completion: completion)
+            return
+        }
+        // REALITY：自写 TLS 1.3 + REALITY 认证，之上直接跑 VMess（只支持裸 tcp）。
+        if let reality {
+            openRealityTunnel(built: built, reality: reality, queue: queue,
+                              completion: completion)
+            return
+        }
         var tls = config.bool("tls")
             ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" {
@@ -553,6 +777,146 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
                                 security: self.security,
                                 legacyHeader: self.alterId > 0)))
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 建链结果：传输层已包装好、VMess 请求头也已写出。
+    private func makeTunnel(
+        stream: ProxyStream,
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8)
+    ) -> Tunnel {
+        Tunnel(stream: stream, requestKey: built.requestKey,
+               requestNonce: built.requestNonce,
+               responseHeader: built.responseHeader,
+               security: security, legacyHeader: alterId > 0)
+    }
+
+    /// ShadowTLS v3：外层握手到掩蔽站点，之后按 `network` 套传输层再发 VMess 头。
+    private func openShadowTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        config: ShadowTLSClientOptions, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        ShadowTLSStream.connect(host: server, port: port, sni: config.host,
+                                password: config.password, version: config.version,
+                                skipVerify: config.skipVerify, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                // 内层 ws/grpc/h2/http/httpupgrade 与普通 TLS 路径共用同一套
+                // 封装；传一份只带 SNI/skip 的 ProxyTLS 让 Host 与 :scheme
+                // 保持 TLS 语义（没有修饰器，不会触发 BoringTLS）。
+                let shadowTLSValue = ProxyTLS(serverName: config.host,
+                                              skipVerify: config.skipVerify,
+                                              alpn: [])
+                self.wrapTransport(base: base, tls: shadowTLSValue,
+                                   handshake: built.handshake, queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        completion(.failure(e))
+                    case .success(let (inner, remainingHandshake)):
+                        self.sendHandshake(inner: inner, remaining: remainingHandshake) { error in
+                            if let error { completion(.failure(error)); return }
+                            completion(.success(self.makeTunnel(stream: inner, built: built)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// REALITY：自写 TLS 1.3 握手完成后直接发 VMess 请求头（裸 tcp）。
+    private func openRealityTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        reality: RealityConfig, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        let alpn = (config["alpn"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let sni = reality.serverName.isEmpty ? server : reality.serverName
+        let tls = RealityTLSStream(host: server, port: port, sni: sni,
+                                   publicKey: reality.publicKey,
+                                   shortId: reality.shortId.isEmpty ? nil : reality.shortId,
+                                   alpn: alpn.isEmpty ? nil : alpn)
+        let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
+        let once = OnceFlag()
+        tls.whenReady { [weak self] error in
+            guard let self, once.fire() else { return }
+            if let error {
+                queue.async { completion(.failure(error)) }
+                return
+            }
+            tls.sendBytes(built.handshake) { error in
+                if let error {
+                    tls.cancel()
+                    queue.async { completion(.failure(error)) }
+                    return
+                }
+                queue.async {
+                    completion(.success(self.makeTunnel(stream: adapter, built: built)))
+                }
+            }
+        }
+    }
+
+    /// mKCP：建 UDP/KCP 流（可选叠系统 TLS），然后发 VMess 请求头。
+    ///
+    /// mKCP 没有自己的连接握手：`MKCP.open` 在 UDP socket ready 后即返回，
+    /// 首包/错误 seed 的失败由 MKCP 的 8 秒首包超时给出明确错误。
+    private func openMKCPTunnel(
+        built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                responseHeader: UInt8),
+        options: MKCPOptions, queue: DispatchQueue,
+        completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
+    ) {
+        MKCP.open(server: server, port: port, options: options, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                let finish: @Sendable (ProxyStream) -> Void = { inner in
+                    self.sendHandshake(inner: inner, remaining: built.handshake) { error in
+                        if let error {
+                            inner.cancel()
+                            completion(.failure(error))
+                            return
+                        }
+                        completion(.success(Tunnel(
+                            stream: inner, requestKey: built.requestKey,
+                            requestNonce: built.requestNonce,
+                            responseHeader: built.responseHeader,
+                            security: self.security,
+                            legacyHeader: self.alterId > 0)))
+                    }
+                }
+                guard self.config.bool("tls") else {
+                    finish(base)
+                    return
+                }
+                let tls = ProxyTLS.from(config: self.config, server: self.server,
+                                        maps: self.maps)
+                TLSOverStream.connect(base: base, serverName: tls.serverName,
+                                      skipVerify: tls.skipVerify, alpn: tls.alpn,
+                                      queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let error):
+                        base.cancel()
+                        completion(.failure(error))
+                    case .success(let secure):
+                        finish(secure)
                     }
                 }
             }

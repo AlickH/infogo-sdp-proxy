@@ -76,6 +76,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     -I ne/Proxy/Reality -F "$FW" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/ShadowTLS.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
@@ -86,6 +87,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/SSRDialer.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \

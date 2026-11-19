@@ -44,10 +44,12 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     -I ne/Proxy/Reality -I ne/Proxy -F "$FW" \
     ne/Merged/Core/EngineProtocol.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/ShadowTLS.swift \
     ne/Merged/Core/Diag.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift ne/Proxy/SSRDialer.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Shadowsocks/ShadowsocksDialer.swift \

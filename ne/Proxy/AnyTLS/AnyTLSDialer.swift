@@ -18,16 +18,15 @@ import Network
 final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["anytls"] }
 
-    /// 未实现的 AnyTLS 修饰器：ShadowTLS / Restls / JLS / REALITY / mux /
-    /// client-fingerprint / client-metadata 以及会话复用调优参数。之前这些
-    /// 字段会被静默忽略，节点按普通 TLS 连接——握手与用户配置不符。
-    /// 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）已实现。
+    /// 未实现的 AnyTLS 修饰器：Restls / JLS / REALITY / mux / client-fingerprint /
+    /// client-metadata 以及会话复用调优参数。之前这些字段会被静默忽略，节点按
+    /// 普通 TLS 连接——握手与用户配置不符。`shadow-tls-opts` 已接线（取代 TLS
+    /// 外层），通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）已实现。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
-                       "reality-opts", "mux"]
+        let mapKeys = ["restls-opts", "jls-opts", "reality-opts", "mux"]
         for key in mapKeys where !(maps[key] ?? [:]).isEmpty { return false }
-        let flatKeys = ["shadow-tls", "restls", "jls", "reality", "mux",
+        let flatKeys = ["restls", "jls", "reality", "mux",
                         "client-fingerprint", "client-metadata",
                         "idle-session-check-interval", "idle-session-timeout",
                         "min-idle-session", "disable-reuse"]
@@ -39,7 +38,14 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         }
         let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
                                 maps: maps)
-        return tls.configError == nil
+        if tls.configError != nil { return false }
+        let shadow = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "")
+        if shadow.error != nil { return false }
+        if shadow.options != nil, tls.needsBoringTLS {
+            return false
+        }
+        return true
     }
 
     private let name: String
@@ -50,6 +56,10 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     /// TLS 参数（也在链式 connectOver 里复用）。
     private let tls: ProxyTLS
     private let passwordDigest: Data
+    /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
+    private let shadowTLS: ShadowTLSClientOptions?
+    /// shadow-tls-opts 的解析/组合错误（supports 之外再兜一层明确失败）。
+    private let configError: String?
     /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
     private let client: AnyTLSClient
 
@@ -66,16 +76,29 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let tls = ProxyTLS.from(config: config, server: server, maps: maps)
         self.tls = tls
         self.passwordDigest = Data(SHA256.hash(data: Data(password.utf8)))
+        let shadow = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: server)
+        self.shadowTLS = shadow.options
+        if let error = shadow.error {
+            self.configError = "anytls shadow-tls-opts 配置无效：\(error)"
+        } else if shadow.options != nil, tls.needsBoringTLS {
+            self.configError = "anytls ShadowTLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        } else {
+            self.configError = nil
+        }
         self.client = AnyTLSClient(server: server, port: port,
-                                   passwordDigest: passwordDigest, tls: tls)
+                                   passwordDigest: passwordDigest, tls: tls,
+                                   shadowTLS: shadow.options)
     }
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
     /// 链式拨号：TLS 之上的会话/流逻辑不变，只是底层连接由前置代理提供。
-    /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL，不能叠在已有流上，
-    /// 这类节点明确不支持链式。
-    var supportsChaining: Bool { !tls.needsBoringTLS && tls.configError == nil }
+    /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL、ShadowTLS 自己开裸
+    /// socket 做握手，两者都不能叠在已有流上，这类节点明确不支持链式。
+    var supportsChaining: Bool {
+        !tls.needsBoringTLS && tls.configError == nil && shadowTLS == nil
+    }
 
     /// 在已有代理流上做 AnyTLS：TLS-over-stream + 一次认证 + 打开目标流。
     ///
@@ -90,7 +113,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("anytls 链式拨号：\(message)")))
         }
         guard supportsChaining else {
-            reject("TLS 修饰器无法在链式流上执行")
+            reject(shadowTLS == nil
+                ? "TLS 修饰器无法在链式流上执行"
+                : "ShadowTLS 自己开裸 socket 做握手，无法在链式流上执行")
             return
         }
         guard !password.isEmpty else {
@@ -137,6 +162,10 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let configError {
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("anytls 需要 server 与 port")))
             return
@@ -158,6 +187,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     /// 里识别这个 magic host。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil else { return nil }
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
         guard let target = SOCKS5Address.encode(host: AnyTLSUOT.magicAddress, port: 0)
         else { return nil }
@@ -182,15 +212,19 @@ final class AnyTLSClient: @unchecked Sendable {
     private let port: UInt16
     private let passwordDigest: Data
     private let tls: ProxyTLS
+    /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
+    private let shadowTLS: ShadowTLSClientOptions?
     private let lock = NSLock()
     private var sessions: [AnyTLSMultiplexSession] = []
     private var sweepTimer: DispatchSourceTimer?
 
-    init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS) {
+    init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS,
+         shadowTLS: ShadowTLSClientOptions?) {
         self.server = server
         self.port = port
         self.passwordDigest = passwordDigest
         self.tls = tls
+        self.shadowTLS = shadowTLS
         // 空闲会话回收：否则每次并发高峰都会永久留下几条 TLS 连接
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "anytls-idle"))
         timer.schedule(deadline: .now() + 30, repeating: 30)
@@ -205,8 +239,8 @@ final class AnyTLSClient: @unchecked Sendable {
             session.openStream(target: target, completion: completion)
             return
         }
-        ProxyTransport.connectStream(server: server, port: port, tls: tls,
-                                     queue: queue) { result in
+        openBase(queue: queue) { [weak self] result in
+            guard let self else { return }
             switch result {
             case .failure(let e):
                 completion(.failure(e))
@@ -226,6 +260,22 @@ final class AnyTLSClient: @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// 建一条 AnyTLS 会话的底层字节流：ShadowTLS v3 取代普通 TLS。
+    private func openBase(queue: DispatchQueue,
+                          completion: @escaping @Sendable
+                          (Result<ProxyStream, Error>) -> Void) {
+        guard let shadowTLS else {
+            ProxyTransport.connectStream(server: server, port: port, tls: tls,
+                                         queue: queue, completion: completion)
+            return
+        }
+        ShadowTLSStream.connect(host: server, port: port, sni: shadowTLS.host,
+                                password: shadowTLS.password,
+                                version: shadowTLS.version,
+                                skipVerify: shadowTLS.skipVerify,
+                                queue: queue, completion: completion)
     }
 
     private func reusableSession() -> AnyTLSMultiplexSession? {

@@ -37,9 +37,11 @@ swiftc -swift-version 6 -O -suppress-warnings \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/SSRDialer.swift ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/AESECB.swift \
     ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
+    Tools/RealityShadowSelfTestSupport.swift \
     Tools/VMessSelfTest/main.swift \
     -framework Network -framework Security -framework Foundation \
     -o build/vmess/vmess-selftest

@@ -182,6 +182,7 @@ targets:
       - path: "Vendor/SpotierCore/Protocol/DataPacket.swift"
       - path: "ne/Merged/Core/Diag.swift"
       - path: "ne/Proxy/Core/Dialer.swift"
+      - path: "ne/Proxy/Core/MKCP.swift"
       - path: "ne/Merged/Net/DirectEgress.swift"
       - path: "ne/Merged/Net/DnsMessage.swift"
       - path: "ne/Merged/Net/DnsProxy.swift"

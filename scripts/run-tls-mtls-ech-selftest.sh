@@ -135,6 +135,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
     Tools/TLSCoreSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
+    ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/BoringTLSStream.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
@@ -147,6 +148,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
@@ -245,6 +247,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
     Tools/TLSCoreSelfTest/main.swift \
     ne/Proxy/Core/ProxyStream.swift \
+    ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/BoringTLSStream.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
@@ -257,6 +260,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/MKCP.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \

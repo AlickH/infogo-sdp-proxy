@@ -1,6 +1,81 @@
 import Foundation
 import CommonCrypto
 
+/// mihomo/Clash Meta 的 `shadow-tls-opts`（VLESS/VMess/Trojan/AnyTLS 的外层 TLS 修饰器）。
+///
+/// 语义（与 mihomo `adapter/outbound` 的 ShadowTLSOptions 对齐）：
+///   - ShadowTLS 是**取代**节点 TLS 的传输层，不是叠在 TLS 里面：外层 TLS 握手
+///     的对方是掩蔽站点（handshake dest），握手完成后协议字节流跑在 ShadowTLS
+///     记录层里。所以协议必须本来就有 TLS（VLESS/VMess 需要 `tls: true`；
+///     Trojan/AnyTLS 天生就是 TLS）。
+///   - `host`（或 `sni`）：掩蔽站点域名，即 ShadowTLS 握手的 SNI。mihomo 没有
+///     独立 host 字段，它把节点的 `servername`（缺省 server）当作握手 Host；
+///     这里优先取 `shadow-tls-opts.host`/`sni`，其次节点 `servername`/`sni`，
+///     最后 server，兼容两种写法。
+///   - `password`：ShadowTLS v3 的 PSK（必填）。
+///   - `version`：只支持 3。省略时 mihomo 按 v2 处理，本项目各协议只接 v3，
+///     所以缺省也明确拒绝，避免按错误版本握手。
+///   - `skip-cert-verify`：不校验掩蔽站点证书链/主机名。缺省用节点级
+///     `skip-cert-verify`（mihomo 的 skip-cert-verify 就是这个语义）。
+struct ShadowTLSClientOptions: Sendable, Equatable {
+    /// 掩蔽站点 SNI（ShadowTLS 握手的 Host）。
+    let host: String
+    let password: String
+    let version: Int
+    let skipVerify: Bool
+
+    struct Parsed {
+        /// 不是 ShadowTLS 节点时为 nil。
+        let options: ShadowTLSClientOptions?
+        /// 非 nil = 该节点的 shadow-tls-opts 必须拒绝（注册与建连阶段都要用）。
+        let error: String?
+    }
+
+    /// 从节点配置解析。没有 `shadow-tls-opts`（或为空）返回 nil 配置、无错误。
+    static func parse(config: [String: String],
+                      maps: [String: [String: String]],
+                      server: String) -> Parsed {
+        guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else {
+            if config.bool("shadow-tls") {
+                // 平铺布尔开关不是 mihomo 的字段；静默忽略会让节点按普通 TLS
+                // 连接。明确要求写成 shadow-tls-opts。
+                return Parsed(options: nil, error:
+                    "shadow-tls 是平铺开关，不支持；请用 shadow-tls-opts"
+                    + "（host/password/version=3/skip-cert-verify）")
+            }
+            return Parsed(options: nil, error: nil)
+        }
+        let versionText = (opts["version"] ?? "").trimmingCharacters(in: .whitespaces)
+        guard let version = Int(versionText), version == 3 else {
+            return Parsed(options: nil, error:
+                "version 只支持 3（收到 \(versionText.isEmpty ? "缺省" : versionText)；"
+                + "mihomo 省略 version 时按 v2 处理，本项目未接 v1/v2）")
+        }
+        let password = opts["password"] ?? ""
+        guard !password.isEmpty else {
+            return Parsed(options: nil, error: "需要 password（ShadowTLS v3 的 PSK）")
+        }
+        var host = (opts["host"] ?? opts["sni"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        if host.isEmpty {
+            // mihomo 的 ShadowTLS 握手 Host 就是节点 serverName（缺省 server）。
+            host = (config["servername"] ?? config["sni"] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+        }
+        if host.isEmpty {
+            host = server.trimmingCharacters(in: .whitespaces)
+        }
+        guard !host.isEmpty else {
+            return Parsed(options: nil, error:
+                "需要 host（掩蔽站点域名）；也可以写在节点 servername/sni 里")
+        }
+        let skip = opts.bool("skip-cert-verify") || config.bool("skip-cert-verify")
+        return Parsed(options: ShadowTLSClientOptions(
+            host: host, password: password, version: version, skipVerify: skip),
+            error: nil)
+    }
+}
+
 /// ShadowTLS v1/v2/v3 的 TLS 记录层。
 ///
 /// 三种版本的 TLS 握手都由 `RealityTLSStream` 的 plain 模式完成（自建

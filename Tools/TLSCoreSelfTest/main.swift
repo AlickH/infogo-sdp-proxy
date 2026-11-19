@@ -577,6 +577,68 @@ func runVMess(_ options: Options) -> Never {
     runThroughDialer(dialer, options: options, label: "VMess")
 }
 
+/// VMess UDP（CommandUDP 或 xudp）探针：取真实 `udpTransport` 发一条数据报、
+/// 校验回包载荷。用来确认 REALITY/ShadowTLS 的底层流复用到 UDP 路径后仍工作
+/// （udpTransport 与 TCP 共用 `openTunnel`）。
+func runVMessUDP(_ options: Options) -> Never {
+    var config = options.config
+    config["type"] = "vmess"
+    guard !options.server.isEmpty, options.port > 0 else {
+        badArgs("vmess-udp 需要 --server/--port")
+    }
+    config["server"] = options.server
+    config["port"] = "\(options.port)"
+    config["uuid"] = options.uuid
+    guard !options.targetHost.isEmpty, options.targetPort > 0 else {
+        badArgs("vmess-udp 需要 --target-host/--target-port")
+    }
+    guard VMessDialer.supports(config: config, maps: options.maps) else {
+        if !options.expectFail.isEmpty || options.expectAnyFailure {
+            print("PASS 期望的注册拒绝（supports=false）")
+            exit(0)
+        }
+        failTest("VMessDialer.supports 拒绝了该节点配置")
+    }
+    let dialer = VMessDialer(name: "tls-core-selftest", config: config,
+                             maps: options.maps)
+    let queue = DispatchQueue(label: "tls-core-vmess-udp")
+    guard let udp = dialer.udpTransport(host: options.targetHost,
+                                        port: options.targetPort,
+                                        queue: queue) else {
+        if options.expectAnyFailure || !options.expectFail.isEmpty {
+            print("FAILURE=udpTransport 返回 nil")
+            print("PASS 期望的失败")
+            exit(0)
+        }
+        failTest("udpTransport 返回 nil")
+    }
+    defer { udp.close() }
+    let payload = makePayload(options)
+    if let error = udp.send(payload, host: options.targetHost,
+                            port: options.targetPort) {
+        failTest("UDP 发送失败：\(error.localizedDescription)")
+    }
+    let semaphore = DispatchSemaphore(value: 0)
+    let box = UDPReplyBox()
+    DispatchQueue.global().async {
+        box.reply = udp.receive()
+        semaphore.signal()
+    }
+    if semaphore.wait(timeout: .now() + 15) != .success {
+        failTest("UDP 回包超时")
+    }
+    guard let reply = box.reply else { failTest("UDP 没有回包") }
+    guard reply.payload == payload else {
+        failTest("UDP 回包 \(reply.payload.count)B 与发送 \(payload.count)B 不一致")
+    }
+    print("PASS VMess UDP echo \(payload.count)B（回包地址 \(reply.address)）")
+    exit(0)
+}
+
+final class UDPReplyBox: @unchecked Sendable {
+    var reply: (payload: Data, address: String)?
+}
+
 func runHTTPS(_ options: Options) -> Never {
     var config = options.config
     config["type"] = "https"
@@ -636,6 +698,14 @@ func runSupports() -> Never {
         "enable": "true",
         "config": "AAECAwQFBgcICQ==",
     ]
+    // ShadowTLS v3 的合法配置：host = 掩蔽站点 SNI，version 只支持 3。
+    let shadowMaps: [String: [String: String]] = ["shadow-tls-opts": [
+        "host": "mask.example.com", "password": "st-pass", "version": "3",
+    ]]
+    // REALITY：public-key 是 32 字节 base64url（43 个 A 解出 32 个 0 字节）。
+    let realityMaps: [String: [String: String]] = ["reality-opts": [
+        "public-key": String(repeating: "A", count: 43), "short-id": "0123",
+    ]]
     let base: [String: String] = ["server": "example.com", "port": "443",
                                   "password": "x"]
 
@@ -673,8 +743,28 @@ func runSupports() -> Never {
             "certificate": pem, "private-key": keyPEM, "network": "quic",
         ]) { _, b in b },
         maps: [:]), false)
-    check("trojan shadow-tls-opts", TrojanDialer.supports(
+    check("trojan shadow-tls v3", TrojanDialer.supports(
+        config: base, maps: shadowMaps), true)
+    check("trojan shadow-tls 缺 version", TrojanDialer.supports(
         config: base, maps: ["shadow-tls-opts": ["password": "x"]]), false)
+    check("trojan shadow-tls version=2", TrojanDialer.supports(
+        config: base, maps: ["shadow-tls-opts": [
+            "password": "x", "version": "2"]]), false)
+    check("trojan shadow-tls + mTLS", TrojanDialer.supports(
+        config: base.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: shadowMaps), false)
+    check("trojan shadow-tls + REALITY", TrojanDialer.supports(
+        config: base, maps: shadowMaps.merging(realityMaps) { a, _ in a }), false)
+    check("trojan shadow-tls + quic", TrojanDialer.supports(
+        config: base.merging(["network": "quic"]) { _, b in b }, maps: shadowMaps), false)
+    check("trojan shadow-tls + interface-name", TrojanDialer.supports(
+        config: base.merging(["interface-name": "lo0"]) { _, b in b },
+        maps: shadowMaps), false)
+    check("trojan shadow-tls + gRPC 连接池", TrojanDialer.supports(
+        config: base.merging(["network": "grpc"]) { _, b in b },
+        maps: shadowMaps.merging(["grpc-opts": [
+            "max-connections": "2", "min-streams": "1", "max-streams": "4",
+        ]]) { a, _ in a }), false)
     check("trojan mux", TrojanDialer.supports(
         config: base.merging(["mux": "true"]) { _, b in b }, maps: [:]), false)
 
@@ -695,7 +785,14 @@ func runSupports() -> Never {
     check("anytls client-metadata", AnyTLSDialer.supports(
         config: anyBase.merging(["client-metadata": "x"]) { _, b in b },
         maps: [:]), false)
-    check("anytls shadow-tls", AnyTLSDialer.supports(
+    check("anytls shadow-tls v3", AnyTLSDialer.supports(
+        config: anyBase, maps: shadowMaps), true)
+    check("anytls shadow-tls 缺 version", AnyTLSDialer.supports(
+        config: anyBase, maps: ["shadow-tls-opts": ["password": "x"]]), false)
+    check("anytls shadow-tls + mTLS", AnyTLSDialer.supports(
+        config: anyBase.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: shadowMaps), false)
+    check("anytls flat shadow-tls=true（平铺形态未实现）", AnyTLSDialer.supports(
         config: anyBase.merging(["shadow-tls": "true"]) { _, b in b }, maps: [:]), false)
 
     // VLESS / VMess（TLS 修饰器只对 tls: true 的链路生效）
@@ -727,6 +824,29 @@ func runSupports() -> Never {
     check("vless ech query-server-name", VLESSDialer.supports(
         config: vlessBase, maps: ["ech-opts": echConfig.merging(
             ["query-server-name": "example.com"]) { a, _ in a }]), false)
+    check("vless shadow-tls v3", VLESSDialer.supports(
+        config: vlessBase, maps: shadowMaps), true)
+    check("vless shadow-tls 但 tls=false", VLESSDialer.supports(
+        config: vlessNoTLS, maps: shadowMaps), false)
+    check("vless shadow-tls + vision", VLESSDialer.supports(
+        config: vlessBase.merging(["flow": "xtls-rprx-vision"]) { _, b in b },
+        maps: shadowMaps), false)
+    check("vless shadow-tls + REALITY", VLESSDialer.supports(
+        config: vlessBase, maps: shadowMaps.merging(realityMaps) { a, _ in a }), false)
+    check("vless shadow-tls + mTLS", VLESSDialer.supports(
+        config: vlessBase.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: shadowMaps), false)
+    check("vless shadow-tls + xhttp", VLESSDialer.supports(
+        config: vlessBase.merging(["network": "xhttp"]) { _, b in b },
+        maps: shadowMaps), false)
+    check("vless shadow-tls + gRPC 连接池", VLESSDialer.supports(
+        config: vlessBase.merging(["network": "grpc"]) { _, b in b },
+        maps: shadowMaps.merging(["grpc-opts": [
+            "max-connections": "2", "min-streams": "1", "max-streams": "4",
+        ]]) { a, _ in a }), false)
+    check("vless shadow-tls 缺 password", VLESSDialer.supports(
+        config: vlessBase, maps: ["shadow-tls-opts": [
+            "host": "mask.example.com", "version": "3"]]), false)
 
     let vmessBase: [String: String] = ["type": "vmess", "server": "example.com",
                                        "port": "443", "tls": "true",
@@ -741,8 +861,39 @@ func runSupports() -> Never {
     vmessNoTLS["tls"] = "false"
     check("vmess ech 但 tls=false", VMessDialer.supports(
         config: vmessNoTLS, maps: ["ech-opts": echConfig]), false)
-    check("vmess REALITY", VMessDialer.supports(
+    check("vmess shadow-tls v3", VMessDialer.supports(
+        config: vmessBase, maps: shadowMaps), true)
+    check("vmess shadow-tls 但 tls=false", VMessDialer.supports(
+        config: vmessNoTLS, maps: shadowMaps), false)
+    check("vmess shadow-tls + REALITY", VMessDialer.supports(
+        config: vmessBase, maps: shadowMaps.merging(realityMaps) { a, _ in a }), false)
+    check("vmess shadow-tls + gRPC 连接池", VMessDialer.supports(
+        config: vmessBase.merging(["network": "grpc"]) { _, b in b },
+        maps: shadowMaps.merging(["grpc-opts": [
+            "max-connections": "2", "min-streams": "1", "max-streams": "4",
+        ]]) { a, _ in a }), false)
+    check("vmess REALITY 参数非法（public-key 长度错）", VMessDialer.supports(
         config: vmessBase, maps: ["reality-opts": ["public-key": "x"]]), false)
+    check("vmess REALITY tcp", VMessDialer.supports(
+        config: vmessBase, maps: realityMaps), true)
+    check("vmess REALITY + ws", VMessDialer.supports(
+        config: vmessBase.merging(["network": "ws"]) { _, b in b },
+        maps: realityMaps), false)
+    check("vmess REALITY + grpc", VMessDialer.supports(
+        config: vmessBase.merging(["network": "grpc"]) { _, b in b },
+        maps: realityMaps), false)
+    check("vmess REALITY + httpupgrade", VMessDialer.supports(
+        config: vmessBase.merging(["network": "httpupgrade"]) { _, b in b },
+        maps: realityMaps), false)
+    check("vmess REALITY + mTLS", VMessDialer.supports(
+        config: vmessBase.merging(["certificate": pem, "private-key": keyPEM]) { _, b in b },
+        maps: realityMaps), false)
+    check("vmess REALITY + client-fingerprint=chrome", VMessDialer.supports(
+        config: vmessBase.merging(["client-fingerprint": "chrome"]) { _, b in b },
+        maps: realityMaps), true)
+    check("vmess REALITY + client-fingerprint=safari", VMessDialer.supports(
+        config: vmessBase.merging(["client-fingerprint": "safari"]) { _, b in b },
+        maps: realityMaps), false)
 
     // HTTP / HTTPS
     let httpsBase: [String: String] = ["type": "https", "server": "example.com",
@@ -776,7 +927,7 @@ func runSupports() -> Never {
 
 let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
-    badArgs("用法：TLSCoreSelfTest <raw-echo|trojan|anytls|vless|vmess|https|supports> [参数]")
+    badArgs("用法：TLSCoreSelfTest <raw-echo|trojan|anytls|vless|vmess|vmess-udp|https|supports> [参数]")
 }
 let mode = arguments[1]
 if mode == "supports" { runSupports() }
@@ -788,5 +939,6 @@ case "https": runHTTPS(options)
 case "anytls": runAnyTLS(options)
 case "vless": runVLESS(options)
 case "vmess": runVMess(options)
+case "vmess-udp": runVMessUDP(options)
 default: badArgs("未知子命令 \(mode)")
 }

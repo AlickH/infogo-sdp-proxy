@@ -27,16 +27,52 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     /// 普通 Trojan，静默忽略会按错误握手连接。
     ///
     /// 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify）已由 BoringTLSStream
-    /// 实现，不在这里；REALITY/ShadowTLS/Restls/JLS/TLSMirror 以及 mux 仍然明确拒绝。
+    /// 实现，不在这里；REALITY 与 ShadowTLS 已接线；Restls/JLS/TLSMirror 以及
+    /// mux 仍然明确拒绝。
     static func unsupportedModifier(config: [String: String],
                                     maps: [String: [String: String]]) -> String? {
-        let mapKeys = ["shadow-tls-opts", "restls-opts", "jls-opts",
-                       "tlsmirror-opts", "mux"]
+        let mapKeys = ["restls-opts", "jls-opts", "tlsmirror-opts", "mux"]
         for key in mapKeys {
             if let value = maps[key], !value.isEmpty { return key }
         }
-        let flatKeys = ["shadow-tls", "restls", "jls", "tlsmirror", "ech", "mux"]
+        let flatKeys = ["restls", "jls", "tlsmirror", "ech", "mux"]
         for key in flatKeys where config.bool(key) { return key }
+        return nil
+    }
+
+    /// ShadowTLS v3 的组合校验；返回错误说明，nil 表示可用。
+    ///
+    /// Trojan 天生是 TLS 协议，所以 ShadowTLS 直接取代那层 TLS；不能与
+    /// REALITY 叠加（两者都是外层安全模式）、不能与 mTLS/ECH/pinning 叠加、
+    /// 也不能与 QUIC（UDP 传输）或节点级网络选项（ShadowTLS 自己建 socket）
+    /// 叠加。这些组合全部明确拒绝，不静默退回普通 TLS。
+    static func shadowTLSError(config: [String: String],
+                               maps: [String: [String: String]],
+                               reality: RealityConfig?, network: String,
+                               tls: ProxyTLS) -> String? {
+        let parsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "")
+        if let error = parsed.error {
+            return "shadow-tls-opts 配置无效：\(error)"
+        }
+        guard parsed.options != nil else { return nil }
+        if reality != nil {
+            return "ShadowTLS 与 REALITY 互斥（两者都是外层 TLS 安全模式）"
+        }
+        if tls.needsBoringTLS {
+            return "ShadowTLS 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+        }
+        if network == "quic" {
+            return "ShadowTLS 是 TCP 传输，不支持 network=quic"
+        }
+        if NetOptions.parse(config: config).options.hasOptions {
+            return "ShadowTLS 的连接由 ShadowTLSStream 自己建立，"
+                + "无法应用网络选项（interface-name/ip-version）"
+        }
+        if network == "grpc",
+           TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
+            return "ShadowTLS + gRPC 连接池未实现"
+        }
         return nil
     }
 
@@ -111,6 +147,10 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             // REALITY 与 quic 的 TLS 不是这条路径：都明确拒绝，不静默忽略。
             if reality != nil || network == "quic" { return false }
         }
+        if shadowTLSError(config: config, maps: maps, reality: reality,
+                          network: network, tls: tls) != nil {
+            return false
+        }
         return true
     }
 
@@ -127,6 +167,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。
     private let net: NetOptions
     private let configError: String?
+    /// ShadowTLS v3 外层（nil = 普通系统 TLS/BoringTLS/REALITY 路径）。
+    private let shadowTLS: ShadowTLSClientOptions?
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
@@ -146,8 +188,16 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         self.net = netParsed.options
         let grpcPooled = networkValue == "grpc"
             && TransportLayer.grpcPoolingEnabled(config: config, maps: maps)
+        let shadowParsed = ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: self.server)
+        self.shadowTLS = shadowParsed.options
+        let shadowError = Self.shadowTLSError(config: config, maps: maps,
+                                              reality: realityValue,
+                                              network: networkValue, tls: tlsValue)
         if let modifier = Self.unsupportedModifier(config: config, maps: maps) {
             self.configError = "trojan 暂不支持修饰器 \(modifier)"
+        } else if let shadowError {
+            self.configError = "trojan \(shadowError)"
         } else if let netError = netParsed.error {
             self.configError = "trojan 网络选项无效：\(netError)"
         } else if netParsed.options.hasOptions && realityValue != nil {
@@ -195,10 +245,11 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
     /// connectOver 只覆盖 network=tcp 的普通 TLS trojan；ws/grpc/h2/quic、
-    /// REALITY 与通用 TLS 修饰器都另开连接，明确不支持链式。
+    /// REALITY、ShadowTLS 与通用 TLS 修饰器都另开连接，明确不支持链式。
     var supportsChaining: Bool {
         guard network == "tcp" || network.isEmpty else { return false }
-        guard reality == nil, !tls.needsBoringTLS, tls.configError == nil else {
+        guard reality == nil, shadowTLS == nil,
+              !tls.needsBoringTLS, tls.configError == nil else {
             return false
         }
         return true
@@ -231,6 +282,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             base.cancel()
             completion(.failure(DialerError.badConfig(
                 "trojan REALITY 暂不支持链式拨号")))
+            return
+        }
+        guard shadowTLS == nil else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "trojan ShadowTLS 暂不支持链式拨号（它自己开裸 socket 做握手）")))
             return
         }
         if tls.needsBoringTLS || tls.configError != nil {
@@ -376,6 +433,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
+        // ShadowTLS v3：取代普通 TLS 作为外层，之后照常套 ws/grpc/h2/httpupgrade。
+        if let shadowTLS {
+            openShadowStream(header: header, config: shadowTLS,
+                             queue: queue, completion: completion)
+            return
+        }
+
         if network == "quic" {
             guard let core = quicCore else {
                 completion(.failure(DialerError.badConfig("trojan quic 未初始化")))
@@ -503,6 +567,60 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                     return
                 }
                 queue.async { completion(.success(adapter)) }
+            }
+        }
+    }
+
+    /// ShadowTLS v3：外层握手到掩蔽站点，握手后发 Trojan 密码头；ws/grpc/h2/
+    /// httpupgrade 与普通 TLS 路径共用同一套 TransportLayer 封装。
+    private func openShadowStream(header: Data, config: ShadowTLSClientOptions,
+                                  queue: DispatchQueue,
+                                  completion: @escaping @Sendable
+                                  (Result<ProxyStream, Error>) -> Void) {
+        ShadowTLSStream.connect(host: server, port: port, sni: config.host,
+                                password: config.password, version: config.version,
+                                skipVerify: config.skipVerify, queue: queue) {
+            [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                completion(.failure(error))
+            case .success(let base):
+                if self.network == "httpupgrade" {
+                    let ws = WebSocketOptions.make(config: self.config,
+                                                   maps: self.maps,
+                                                   server: self.server,
+                                                   sni: config.host)
+                    VMessHTTPUpgrade.open(conn: base, path: ws.path, host: ws.host,
+                                          headers: ws.headers,
+                                          handshake: Data(), maxEarlyData: 0,
+                                          headerName: "", queue: queue) { upgraded in
+                        switch upgraded {
+                        case .failure(let e):
+                            completion(.failure(e))
+                        case .success(let (inner, _)):
+                            inner.send(header) { err in
+                                if let err { completion(.failure(err)); return }
+                                completion(.success(inner))
+                            }
+                        }
+                    }
+                    return
+                }
+                TransportLayer.wrap(conn: base,
+                                    config: self.config, maps: self.maps,
+                                    server: self.server, sni: config.host,
+                                    scheme: "https", queue: queue) { wrapped in
+                    switch wrapped {
+                    case .failure(let e):
+                        completion(.failure(e))
+                    case .success(let inner):
+                        inner.send(header) { err in
+                            if let err { completion(.failure(err)); return }
+                            completion(.success(inner))
+                        }
+                    }
+                }
             }
         }
     }

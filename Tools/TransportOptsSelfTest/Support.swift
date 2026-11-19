@@ -129,53 +129,6 @@ final class ProbeTCPStream: ProxyStream, @unchecked Sendable {
     }
 }
 
-// MARK: - REALITY 桩（自检不跑 REALITY）
-
-final class RealityTLSStream: @unchecked Sendable {
-    var negotiatedALPN: String { "" }
-    init(host: String, port: UInt16, sni: String, publicKey: Data,
-         shortId: Data, alpn: [String]) {}
-    func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
-        handler(DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func sendBytes(_ data: Data, completion: @escaping (Error?) -> Void) {
-        completion(DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func cancel() {}
-}
-
-final class RealityTLSProxyStream: ProxyStream, @unchecked Sendable {
-    var onFailure: ((Error) -> Void)?
-    init(stream: RealityTLSStream, queue: DispatchQueue) {}
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        completion(DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func receive(maximumLength: Int,
-                 completion: @escaping (Data?, Bool, Error?) -> Void) {
-        completion(nil, false, DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func finishSend() {}
-    func cancel() {}
-}
-
-final class RealityVision: ProxyStream, @unchecked Sendable {
-    var onFailure: ((Error) -> Void)?
-    init(inner: ProxyStream, switcher: RealityTLSStream, uuid: [UInt8],
-         queue: DispatchQueue) {}
-    func sendPrelude(completion: @escaping (Error?) -> Void) {
-        completion(DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        completion(DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func receive(maximumLength: Int,
-                 completion: @escaping (Data?, Bool, Error?) -> Void) {
-        completion(nil, false, DialerError.transport("REALITY 在自检探针里未实现"))
-    }
-    func finishSend() {}
-    func cancel() {}
-}
-
 /// VMess alterId>0 的旧认证头用的 CFB（生产实现在 SSRDialer.swift）。
 /// 探针的 E2E 用 alterId=0 的 AEAD 头，这里桩成不可用即可。
 final class SSRCFB: @unchecked Sendable {
