@@ -854,6 +854,13 @@ public:
     dispatch_queue_t queue = nullptr;
     int fd = -1;
     dispatch_source_t readSource = nullptr;
+    /// 写侧：socket 发送缓冲满（EAGAIN）时挂起的事件源，可写后继续 flush。
+    /// 没有它时只能等下一次读事件触发 flush，遇到「只写不读」的场景会卡死。
+    dispatch_source_t writeSource = nullptr;
+    /// writeSource 是否处于「已 resume」状态。dispatch source 创建即挂起，
+    /// 释放前必须先 resume（否则 libdispatch 报 Release of a suspended object）。
+    bool writeSourceSuspended = true;
+    bool writeSourceActive = false;
     dispatch_source_t timer = nullptr;
     /// 读侧背压：未消费字节超过高水位就挂起读事件源，降下来再恢复
     bool readsPaused = false;
@@ -994,6 +1001,10 @@ public:
     }
 
     void start();
+    /// 在一条**已经建立好**的双向字节流（fd 由本对象接管）上开始 REALITY 握手。
+    /// 与 start() 的唯一区别是不做域名解析与 connect：链路（可能是链式前置、
+    /// socketpair 桥）由调用方准备好。fd 生命周期、记录层、TLS 状态机完全一致。
+    void startWithConnectedFD(int connectedFD);
     void setupTransport();
     void beginHandshake();
 
@@ -1083,10 +1094,33 @@ void RTLSClient::start() {
     });
 }
 
+void RTLSClient::startWithConnectedFD(int connectedFD) {
+    if (started || failed || shuttingDown) {
+        if (connectedFD >= 0) { close(connectedFD); }
+        return;
+    }
+    started = true;
+    if (connectedFD < 0) {
+        fail(RTLErrorConfig, @"已连接字节流 fd 无效");
+        return;
+    }
+    fd = connectedFD;
+    setupTransport();
+}
+
 void RTLSClient::setupTransport() {
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    // TCP_NODELAY 只对 INET 套接字有意义。链式模式传进来的是 socketpair 的
+    // AF_UNIX fd，对它 setsockopt 会返回 EOPNOTSUPP（无害但不干净），按
+    // 套接字族判断，而不是按协议类型分支。
+    struct sockaddr_storage addr = {};
+    socklen_t addrLen = sizeof(addr);
+    bool inetSocket = getsockname(fd, (struct sockaddr *)&addr, &addrLen) == 0 &&
+                      (addr.ss_family == AF_INET || addr.ss_family == AF_INET6);
     int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    if (inetSocket) {
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
     // 裸 send 在 macOS 上没有 MSG_NOSIGNAL；不设这个，对端关闭时
     // EPIPE 会先触发 SIGPIPE，把整个 NE 进程带走。
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -1105,6 +1139,22 @@ void RTLSClient::setupTransport() {
         if (self) { self->onReadable(); }
     });
     dispatch_resume(readSource);
+
+    // 写事件源：创建后保持挂起，首次遇到 EAGAIN 才恢复；flush 排空后再次挂起。
+    writeSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_WRITE, (uintptr_t)fd, 0, queue);
+    if (writeSource) {
+        dispatch_source_set_event_handler(writeSource, ^{
+            auto self = weak.lock();
+            if (!self) { return; }
+            self->flush();
+            if (!self->failed && !self->shuttingDown &&
+                self->writeSourceActive && self->txRawOff == self->txRaw.size()) {
+                self->writeSourceActive = false;
+                self->writeSourceSuspended = true;
+                dispatch_suspend(self->writeSource);
+            }
+        });
+    }
 
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
     if (timer) {
@@ -1284,6 +1334,16 @@ void RTLSClient::teardown() {
     if (readSource) {
         dispatch_source_cancel(readSource);
         readSource = nullptr;
+    }
+    if (writeSource) {
+        // 释放前把挂起计数归零：从未 resume 过的 source 也要先 resume 再 cancel。
+        if (writeSourceSuspended) {
+            writeSourceSuspended = false;
+            dispatch_resume(writeSource);
+        }
+        writeSourceActive = false;
+        dispatch_source_cancel(writeSource);
+        writeSource = nullptr;
     }
     if (fd >= 0) {
         close(fd);
@@ -2129,7 +2189,14 @@ void RTLSClient::flush() {
             completeSends(nil, true);
             continue;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { return; }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            // 发送缓冲满：挂起写事件源，可写时继续（否则只能等下一次读事件）。
+            if (writeSource && !writeSourceActive) {
+                writeSourceActive = true;
+                dispatch_resume(writeSource);
+            }
+            return;
+        }
         fail(RTLErrorSocket, [NSString stringWithFormat:@"写入失败: %s", strerror(errno)]);
         return;
     }
@@ -2249,6 +2316,36 @@ void RTLSClient::drainRead() {
                                              sid, protos);
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
+    }
+    return self;
+}
+
+- (instancetype)initWithConnectedFD:(int)connectedFD
+                                sni:(nullable NSString *)sni
+                          publicKey:(NSData *)publicKey
+                            shortId:(nullable NSData *)shortId
+                               alpn:(nullable NSArray<NSString *> *)alpn {
+    self = [super init];
+    if (self) {
+        Bytes pk((const uint8_t *)publicKey.bytes,
+                 (const uint8_t *)publicKey.bytes + publicKey.length);
+        Bytes sid;
+        if (shortId.length > 0) {
+            sid.assign((const uint8_t *)shortId.bytes,
+                       (const uint8_t *)shortId.bytes + shortId.length);
+        }
+        std::vector<std::string> protos;
+        for (NSString *item in alpn) {
+            if (item.length > 0 && item.length <= 255) { protos.push_back(item.UTF8String); }
+        }
+        if (protos.empty()) {
+            protos.push_back("h2");
+            protos.push_back("http/1.1");
+        }
+        // host/port 只用于错误信息；建连由调用方完成（fd 已经是连好的字节流）。
+        _impl = std::make_shared<RTLSClient>("", 0, sni.UTF8String ?: "", pk, sid, protos);
+        auto impl = _impl;
+        dispatch_async(impl->queue, ^{ impl->startWithConnectedFD(connectedFD); });
     }
     return self;
 }

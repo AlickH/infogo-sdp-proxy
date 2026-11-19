@@ -82,6 +82,42 @@ final class RealityTLSProxyStream: ProxyStream, @unchecked Sendable {
     func cancel() {}
 }
 
+/// REALITY over 前置 `ProxyStream`（链式拨号；真实实现在
+/// ne/Proxy/Reality/RealityVision.swift）。探针不跑链式，桩住只为编译；
+/// 运行时真的走进来就明确报错，不会静默成功。
+final class RealityOverStream: ProxyStream, @unchecked Sendable {
+    let tls: RealityTLSStream
+    var onFailure: ((Error) -> Void)?
+
+    static func connect(base: ProxyStream, sni: String, publicKey: Data,
+                        shortId: Data?, alpn: [String]?,
+                        queue: DispatchQueue,
+                        completion: @escaping @Sendable
+                        (Result<RealityOverStream, Error>) -> Void) {
+        base.cancel()
+        completion(.failure(DialerError.transport(
+            "REALITY 链式拨号在自检探针里未实现")))
+    }
+
+    private init() {
+        tls = RealityTLSStream(host: "", port: 0, sni: "", publicKey: Data(),
+                               shortId: nil, alpn: nil)
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        completion(DialerError.transport("REALITY 链式拨号在自检探针里未实现"))
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        completion(nil, false,
+                   DialerError.transport("REALITY 链式拨号在自检探针里未实现"))
+    }
+
+    func finishSend() {}
+    func cancel() {}
+}
+
 /// vision 层（真实实现在 ne/Proxy/Reality/RealityVision.swift）。
 final class RealityVision: ProxyStream, @unchecked Sendable {
     var onFailure: ((Error) -> Void)?

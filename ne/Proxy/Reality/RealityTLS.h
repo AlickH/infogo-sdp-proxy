@@ -76,6 +76,25 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
                      shortId:(nullable NSData *)shortId
                         alpn:(nullable NSArray<NSString *> *)alpn NS_DESIGNATED_INITIALIZER;
 
+/// 在一条**已经建立好**的双向字节流上跑 REALITY 握手（链式拨号 /
+/// underlying-proxy：REALITY 跑在任意 `ProxyStream` 之上）。
+///
+/// 与上面的 host/port 初始化器的唯一区别是**不做域名解析与 TCP 建连**：
+/// 调用方（Swift 侧 RealityOverStream）用 socketpair 准备一条字节管道，
+/// 把一端 fd 交给本对象，另一端和前置 `ProxyStream` 对接。引擎看到的仍然
+/// 是一条普通 fd 上的字节流，TLS 记录层、REALITY 认证、vision 的 raw 切换
+/// 全部走同一条代码路径——本类里没有「链式」这个分支概念。
+///
+/// fd 的所有权转移给本对象：cancel / 失败 / 析构时关闭。调用方必须保证
+/// fd 是一个已连接、双向的流式套接字（SOCK_STREAM）。
+- (instancetype)initWithConnectedFD:(int)connectedFD
+                                sni:(nullable NSString *)sni
+                          publicKey:(NSData *)publicKey
+                            shortId:(nullable NSData *)shortId
+                               alpn:(nullable NSArray<NSString *> *)alpn
+    NS_DESIGNATED_INITIALIZER
+    NS_SWIFT_NAME(init(connectedFD:sni:publicKey:shortId:alpn:));
+
 /// ShadowTLS v3 用的普通 TLS 1.3 握手模式：不跑 REALITY 认证，
 /// 生成自定义 session_id，握手后可用 switchToRaw* 取裸 socket。
 - (instancetype)initWithHost:(NSString *)host

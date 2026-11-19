@@ -586,7 +586,8 @@ enum ProxyTransport {
                 // 网络恢复，明确失败（详见 Self.isFatalWaiting）。
                 if Self.isFatalWaiting(e) {
                     if once.fire() {
-                        completion(.failure(DialerError.transport("TLS \(e)")))
+                        completion(.failure(DialerError.transport(
+                            Self.describeFatalWaiting(e))))
                     }
                     conn.cancel()
                 }
@@ -659,9 +660,22 @@ enum ProxyTransport {
     /// 证书链/主机名/协议版本这类 TLS 错误不会因为网络恢复而变好；而
     /// `.waiting` 的其它原因（例如暂时没有可用网络路径）Network.framework
     /// 会自己重试，不应该当成失败。
+    ///
+    /// `ECONNREFUSED` 同样是定论：对端主机上没有监听者，重试不会变好
+    /// （Network.framework 却把它报成 `.waiting` 并永远不重试成功）。不在这里
+    /// 失败的话，任何代理拨号——包括链式拨号的前置——都会一直挂到上层超时，
+    /// 真实错误也丢了。
     static func isFatalWaiting(_ error: NWError) -> Bool {
         if case .tls = error { return true }
+        if case .posix(let code) = error, code == .ECONNREFUSED { return true }
         return false
+    }
+
+    /// `.waiting` 里致命错误的可读文案：TLS 失败保留 "TLS " 前缀（既有日志/
+    /// 自检按它断言），连接被拒绝说明是端口上没有监听者而不是超时。
+    static func describeFatalWaiting(_ error: NWError) -> String {
+        if case .tls = error { return "TLS \(error)" }
+        return "连接被拒绝（对端端口没有监听）：\(error)"
     }
 
     private static func resolvedIPv4(_ host: String) -> String? {

@@ -474,3 +474,479 @@ final class RealityTLSProxyStream: ProxyStream, @unchecked Sendable {
 }
 
 extension RealityVision: ProxyStream {}
+
+
+// MARK: - REALITY over 任意 ProxyStream（链式拨号 / underlying-proxy）
+
+/// REALITY 跑在一条**已经建立好的** `ProxyStream` 之上（链式拨号 /
+/// underlying-proxy）。
+///
+/// ## 为什么用 socketpair，而不是给引擎加 transport 回调
+///
+/// `RealityTLS.mm` 的引擎本来就工作在「一个已连接的 fd（非阻塞）+ 读/写
+/// 事件源」上：它不关心 fd 是 TCP 还是别的 SOCK_STREAM。所以最薄的接法是把
+/// 一条 socketpair 的一端 fd 交给引擎，另一端由本类与前置 `ProxyStream`
+/// 对接：引擎的 TLS 记录层 / REALITY 认证 / vision 的 raw 切换一行都不用改，
+/// 没有「链式」这个特例分支，未走链式时（host/port 初始化器）也逐字节不变。
+///
+/// 代价是字节多搬一次（前置流 ↔ socketpair ↔ 引擎），换来的是：
+///   - 引擎的全部既有语义（半关闭、背压、vision Direct、错误传播）原样生效；
+///   - 前置协议（SOCKS5/HTTP/SS/Trojan/AnyTLS/Snell/VLESS…）只按 `ProxyStream`
+///     的通用契约参与，不需要知道 REALITY 存在。
+///
+/// ## 方向与半关闭
+///
+///   前置流 --> [bridge] --write--> socketpair --> [引擎] 读
+///   前置流 <-- [bridge] <--read--- socketpair <-- [引擎] 写
+///
+///   - 前置流 EOF（`receive` 的 isDone）  → shutdown(写侧) → 引擎看到 EOF；
+///   - 引擎 `finishSend`（shutdown 写侧）→ 本类读到 EOF → 前置流 `finishSend`；
+///   - 任何一侧失败 → 取消另一侧，绝不让上层挂死。
+///
+/// 线程模型：状态全部在内部串行 bridge 队列上；`send`/`receive` 只跟
+/// `RealityTLSStream`（内部有自己的串行队列）打交道。
+final class RealityOverStream: ProxyStream, @unchecked Sendable {
+    /// 给 vision 用：vision 的 Direct 切换直接落在外层 TLS 引擎上。
+    let tls: RealityTLSStream
+
+    private let bridge: SocketPairBridge
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+    private var connected = false
+    private var terminated = false
+    private var pendingFailure: Error?
+    private var connectCompletion: ((Result<RealityOverStream, Error>) -> Void)?
+    /// 建连期间没有外部强引用（调用方只拿到 completion 里的 self）。
+    /// 自持到握手结束，与 ShadowTLSStream/JLSStream 同一套做法：`connect`
+    /// 返回即被 ARC 释放的话，socketpair 桥和已经 start 的 dispatch source
+    /// 会跟着在异步回调里析构，libdispatch 直接 trap（Release of an
+    /// inactive object）。
+    private var startupRetain: RealityOverStream?
+    private var onFailureStorage: ((Error) -> Void)?
+
+    var onFailure: ((Error) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return onFailureStorage
+        }
+        set {
+            lock.lock()
+            onFailureStorage = newValue
+            let pending = pendingFailure
+            pendingFailure = nil
+            lock.unlock()
+            if let pending, let newValue {
+                queue.async { newValue(pending) }
+            }
+        }
+    }
+
+    private init(tls: RealityTLSStream, bridgeFD: Int32, base: ProxyStream,
+                 queue: DispatchQueue) {
+        self.tls = tls
+        self.queue = queue
+        self.bridge = SocketPairBridge(fd: bridgeFD, base: base)
+        bridge.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.queue.async { self.failTerminal(error) }
+        }
+        bridge.onEngineEOF = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.engineClosedWrite() }
+        }
+        bridge.onBaseEOF = { [weak self] in
+            guard let self else { return }
+            self.queue.async { self.baseClosedBeforeReady() }
+        }
+        tls.failureHandler = { [weak self] error in
+            guard let self else { return }
+            self.queue.async { self.failTerminal(error) }
+        }
+    }
+
+    /// 在 `base` 上完成 REALITY 握手，成功时回调的流已经可用。
+    ///
+    /// `base` 必须已经通到**本 REALITY 节点的服务器**（前置代理拨号完成）。
+    /// 失败时 `base` 被取消。
+    static func connect(base: ProxyStream, sni: String, publicKey: Data,
+                        shortId: Data?, alpn: [String]?,
+                        queue: DispatchQueue,
+                        completion: @escaping @Sendable
+                        (Result<RealityOverStream, Error>) -> Void) {
+        var fds: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            let error = DialerError.transport(
+                "创建 socketpair 失败：\(String(cString: strerror(errno)))")
+            base.cancel()
+            queue.async { completion(.failure(error)) }
+            return
+        }
+        tuneSocket(fds[0])
+        tuneSocket(fds[1])
+        let tls = RealityTLSStream(connectedFD: fds[0], sni: sni,
+                                   publicKey: publicKey, shortId: shortId,
+                                   alpn: alpn)
+        let stream = RealityOverStream(tls: tls, bridgeFD: fds[1], base: base,
+                                       queue: queue)
+        stream.startConnect(completion)
+    }
+
+    private static func tuneSocket(_ fd: Int32) {
+        // 与引擎侧一致：对端关闭时不要让 EPIPE 变成 SIGPIPE。
+        var one: Int32 = 1
+        let oneLen = socklen_t(MemoryLayout<Int32>.size)
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, oneLen)
+        var bufSize: Int32 = 1024 * 1024
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, oneLen)
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, oneLen)
+    }
+
+    private func startConnect(_ completion: @escaping
+                              (Result<RealityOverStream, Error>) -> Void) {
+        lock.lock()
+        connectCompletion = completion
+        startupRetain = self
+        lock.unlock()
+        bridge.start()
+        tls.whenReady { [weak self] error in
+            guard let self else { return }
+            self.queue.async {
+                self.lock.lock()
+                self.startupRetain = nil
+                self.lock.unlock()
+                if let error {
+                    self.failTerminal(error)
+                    return
+                }
+                self.lock.lock()
+                self.connected = true
+                let completion = self.connectCompletion
+                self.connectCompletion = nil
+                self.lock.unlock()
+                completion?(.success(self))
+            }
+        }
+    }
+
+    /// 唯一的终止出口：握手期间把错误交给 connectComplection，握手之后
+    /// 交给 `onFailure`；两条路都只会走一次，并且会取消另一侧。
+    private func failTerminal(_ error: Error) {
+        lock.lock()
+        guard !terminated else { lock.unlock(); return }
+        terminated = true
+        let wasConnected = connected
+        let completion = connectCompletion
+        connectCompletion = nil
+        let handler = onFailureStorage
+        if handler == nil, wasConnected { pendingFailure = error }
+        lock.unlock()
+        bridge.cancel()
+        tls.cancel()
+        if !wasConnected {
+            completion?(.failure(error))
+        } else if let handler {
+            queue.async { handler(error) }
+        }
+    }
+
+    /// 前置流在 REALITY 握手完成前 EOF：说明前置代理拒绝/认证失败或断线。
+    /// 立刻明确失败，不等引擎 15s 握手超时。
+    private func baseClosedBeforeReady() {
+        lock.lock()
+        let isConnected = connected
+        let isTerminated = terminated
+        lock.unlock()
+        guard !isConnected, !isTerminated else { return }
+        failTerminal(DialerError.transport(
+            "前置流在 REALITY 握手完成前关闭（前置代理拒绝/认证失败或断线）"))
+    }
+
+    /// 引擎关闭了写侧（`finishSend` 之后）：把半关闭传给前置流；读侧继续。
+    private func engineClosedWrite() {
+        lock.lock()
+        let isConnected = connected
+        let isTerminated = terminated
+        lock.unlock()
+        guard isConnected, !isTerminated else { return }
+        bridge.forwardFinishSend()
+    }
+
+    // MARK: - ProxyStream
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        tls.sendBytes(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        tls.receiveMaximumLength(UInt(maximumLength)) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() {
+        tls.finishSend()
+    }
+
+    func cancel() {
+        lock.lock()
+        guard !terminated else { lock.unlock(); return }
+        terminated = true
+        connectCompletion = nil
+        startupRetain = nil
+        lock.unlock()
+        bridge.cancel()
+        tls.cancel()
+    }
+}
+
+/// 前置 `ProxyStream` 与 socketpair 一端 fd 之间的双向搬运。
+///
+/// 只在内部串行队列上改状态。两条方向各自保持「至多一个在途操作」：
+///   - 前置 → fd：未写完的字节留在 outbox，写不动就挂起写事件源；
+///   - fd → 前置：一次只挂一个 `send`，在途时挂起读事件源（前置写不动时
+///     背压经 socketpair 传回引擎）。
+private final class SocketPairBridge: @unchecked Sendable {
+    private static let chunk = 64 * 1024
+    /// 前置方向最多攒这么多还没写进 fd 的字节（避免前置狂读时内存无界）。
+    private static let maxOutbox = 512 * 1024
+
+    private let fd: Int32
+    private let base: ProxyStream
+    private let io = DispatchQueue(label: "com.alick.sdp.reality.bridge")
+    private var readSource: DispatchSourceRead?
+    private var readSuspended = false
+    private var writeSource: DispatchSourceWrite?
+    private var writeSuspended = true
+    private var outbox = Data()
+    private var outboxOffset = 0
+    private var baseReceiveInFlight = false
+    private var baseSendInFlight = false
+    private var baseEOF = false
+    private var fdEOF = false
+    private var shutdownWritten = false
+    private var finished = false
+    private var pendingBaseData: Data?
+
+    var onFailure: ((Error) -> Void)?
+    /// 引擎关闭写侧（fd 读到 EOF）。只在引擎主动 finishSend 时出现。
+    var onEngineEOF: (() -> Void)?
+    /// 前置流读侧 EOF（半关闭）。握手阶段收到即明确失败。
+    var onBaseEOF: (() -> Void)?
+
+    init(fd: Int32, base: ProxyStream) {
+        self.fd = fd
+        self.base = base
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+    }
+
+    // MARK: - 生命周期
+
+    func start() {
+        io.async { self.startOnQueue() }
+    }
+
+    private func startOnQueue() {
+        guard !finished else { return }
+        base.onFailure = { [weak self] error in
+            self?.io.async { self?.fail(error) }
+        }
+        let read = DispatchSource.makeReadSource(fileDescriptor: fd, queue: io)
+        read.setEventHandler { [weak self] in self?.onFDReadable() }
+        readSource = read
+        read.resume()
+        let write = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: io)
+        write.setEventHandler { [weak self] in self?.flushToFD() }
+        // DispatchSource 创建即挂起：第一次写不动时再 resume。
+        writeSource = write
+        requestBaseRead()
+    }
+
+    func cancel() {
+        io.async { self.cancelOnQueue() }
+    }
+
+    private func cancelOnQueue() {
+        guard !finished else { return }
+        finished = true
+        teardownSources()
+        base.cancel()
+    }
+
+    private func fail(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        teardownSources()
+        base.cancel()
+        onFailure?(error)
+    }
+
+    private func teardownSources() {
+        if let read = readSource {
+            readSource = nil
+            if readSuspended { readSuspended = false; read.resume() }
+            read.cancel()
+        }
+        if let write = writeSource {
+            writeSource = nil
+            if writeSuspended { writeSuspended = false; write.resume() }
+            write.cancel()
+        }
+        if fd >= 0 { close(fd) }
+        pendingBaseData = nil
+        outbox = Data()
+        outboxOffset = 0
+    }
+
+    // MARK: - 前置流 -> fd
+
+    private func requestBaseRead() {
+        guard !finished, !baseReceiveInFlight, !baseEOF else { return }
+        guard outbox.count - outboxOffset <= Self.maxOutbox / 2 else { return }
+        baseReceiveInFlight = true
+        base.receive(maximumLength: Self.chunk) { [weak self] data, eof, error in
+            guard let self else { return }
+            self.io.async {
+                self.baseReceiveInFlight = false
+                guard !self.finished else { return }
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.outbox.append(data)
+                }
+                if eof {
+                    self.baseEOF = true
+                    self.onBaseEOF?()
+                }
+                self.flushToFD()
+            }
+        }
+    }
+
+    private func flushToFD() {
+        guard !finished else { return }
+        while outboxOffset < outbox.count {
+            let wrote: Int = outbox.withUnsafeBytes { raw -> Int in
+                guard let pointer = raw.baseAddress else { return 0 }
+                return write(fd, pointer + outboxOffset, raw.count - outboxOffset)
+            }
+            if wrote > 0 {
+                outboxOffset += wrote
+                continue
+            }
+            if wrote < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                if let writeSource, writeSuspended {
+                    writeSuspended = false
+                    writeSource.resume()
+                }
+                return
+            }
+            if wrote == 0 {
+                // AF_UNIX 流式套接字写 0 字节不会发生；按失败处理避免死循环。
+                fail(DialerError.transport("REALITY 链式桥写 socketpair 返回 0"))
+                return
+            }
+            fail(DialerError.transport(
+                "REALITY 链式桥写 socketpair 失败：\(String(cString: strerror(errno)))"))
+            return
+        }
+        // 全部写完：释放缓冲、写事件源重新挂起、必要时半关闭、继续读前置。
+        if outboxOffset == outbox.count {
+            outbox = Data()
+            outboxOffset = 0
+            if let writeSource, !writeSuspended {
+                writeSuspended = true
+                writeSource.suspend()
+            }
+        }
+        if baseEOF, !shutdownWritten {
+            shutdownWritten = true
+            shutdown(fd, SHUT_WR)
+        }
+        requestBaseRead()
+    }
+
+    // MARK: - fd -> 前置流
+
+    private func onFDReadable() {
+        guard !finished, !fdEOF else { return }
+        var buffer = [UInt8](repeating: 0, count: Self.chunk)
+        let n = buffer.withUnsafeMutableBytes { raw -> Int in
+            guard let pointer = raw.baseAddress else { return 0 }
+            return read(fd, pointer, raw.count)
+        }
+        if n > 0 {
+            let data = Data(buffer.prefix(n))
+            if baseSendInFlight {
+                pendingBaseData = pendingBaseData.map { $0 + data } ?? data
+                return
+            }
+            sendToBase(data)
+            return
+        }
+        if n == 0 {
+            // 引擎关闭了写侧（正常 finishSend）或整条连接已取消。
+            fdEOF = true
+            cancelReadSource()
+            onEngineEOF?()
+            return
+        }
+        if errno == EAGAIN || errno == EWOULDBLOCK { return }
+        fail(DialerError.transport(
+            "REALITY 链式桥读 socketpair 失败：\(String(cString: strerror(errno)))"))
+    }
+
+    private func sendToBase(_ data: Data) {
+        baseSendInFlight = true
+        suspendReadSource()
+        base.send(data) { [weak self] error in
+            guard let self else { return }
+            self.io.async {
+                self.baseSendInFlight = false
+                guard !self.finished else { return }
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                if let pending = self.pendingBaseData {
+                    self.pendingBaseData = nil
+                    self.sendToBase(pending)
+                    return
+                }
+                if !self.fdEOF { self.resumeReadSource() }
+            }
+        }
+    }
+
+    private func suspendReadSource() {
+        guard let readSource, !readSuspended else { return }
+        readSuspended = true
+        readSource.suspend()
+    }
+
+    private func resumeReadSource() {
+        guard let readSource, readSuspended else { return }
+        readSuspended = false
+        readSource.resume()
+    }
+
+    private func cancelReadSource() {
+        guard let read = readSource else { return }
+        readSource = nil
+        if readSuspended { readSuspended = false; read.resume() }
+        read.cancel()
+    }
+
+    /// 引擎半关闭写侧：把 EOF 传给前置流（读侧继续可用）。
+    func forwardFinishSend() {
+        io.async {
+            guard !self.finished else { return }
+            self.base.finishSend()
+        }
+    }
+}

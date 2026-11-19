@@ -842,15 +842,100 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             case .failure(let error):
                 completion(.failure(error))
             case .success(let tunnel):
-                let stream = VMessStream(
-                    inner: tunnel.stream, requestKey: tunnel.requestKey,
-                    requestNonce: tunnel.requestNonce, security: tunnel.security,
-                    legacyHeader: tunnel.legacyHeader,
-                    responseHeader: tunnel.responseHeader)
-                stream.start()
-                completion(.success(stream))
+                completion(.success(Self.makeStream(tunnel: tunnel)))
             }
         }
+    }
+
+    var upstreamServer: (host: String, port: UInt16)? { (server, port) }
+
+    /// REALITY 节点可以叠在已有代理流上（dialer-proxy / underlying-proxy）：
+    /// 自写 TLS 1.3 通过 `RealityOverStream`（socketpair + fd 传输）跑在前置
+    /// 流上，之后的 VMess 请求头与数据层与直连完全一致。VMess 的 REALITY
+    /// 只支持 network=tcp（init 的 configError 已校验），其余变体不参与链式。
+    var supportsChaining: Bool {
+        guard reality != nil else { return false }
+        guard network == "tcp" || network.isEmpty else { return false }
+        return configError == nil
+    }
+
+    /// 在已有代理流上完成 VMess 握手（REALITY 外层）。
+    ///
+    /// base 已经通过前置代理到达**本节点的服务器**；这里只做 REALITY TLS
+    /// 握手 + VMess 请求头。非 REALITY 的 VMess 变体仍走各自的建连路径，
+    /// 明确拒绝链式而不是静默直连。
+    func connectOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                     queue: DispatchQueue,
+                     completion: @escaping @Sendable
+                     (Result<ProxyStream, Error>) -> Void) {
+        if let configError {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(configError)))
+            return
+        }
+        guard let reality else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig(
+                "vmess 链式拨号：只支持 REALITY 节点（当前节点不是 REALITY）")))
+            return
+        }
+        guard let address = V2RayAddress.encode(host: host, port: targetPort) else {
+            base.cancel()
+            completion(.failure(DialerError.badConfig("目标地址过长")))
+            return
+        }
+        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                    responseHeader: UInt8)
+        switch buildHandshake(command: Self.commandTCP, address: address) {
+        case .failure(let error):
+            base.cancel()
+            completion(.failure(error))
+            return
+        case .success(let value):
+            built = value
+        }
+        let sni = reality.serverName.isEmpty ? server : reality.serverName
+        let once = OnceFlag()
+        RealityOverStream.connect(base: base, sni: sni,
+                                  publicKey: reality.publicKey,
+                                  shortId: reality.shortId.isEmpty
+                                      ? nil : reality.shortId,
+                                  alpn: realityALPN, queue: queue) { [self] result in
+            switch result {
+            case .failure(let error):
+                if once.fire() { completion(.failure(error)) }
+            case .success(let realityStream):
+                guard once.fire() else { return }
+                realityStream.send(built.handshake) { error in
+                    if let error {
+                        realityStream.cancel()
+                        completion(.failure(error))
+                        return
+                    }
+                    let tunnel = self.makeTunnel(stream: realityStream, built: built)
+                    completion(.success(Self.makeStream(tunnel: tunnel)))
+                }
+            }
+        }
+    }
+
+    /// VMess 的 REALITY 节点请求的 ALPN（配置里的 `alpn`，未配置则不请求）。
+    private var realityALPN: [String]? {
+        let alpn = (config["alpn"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return alpn.isEmpty ? nil : alpn
+    }
+
+    private static func makeStream(tunnel: Tunnel) -> VMessStream {
+        let stream = VMessStream(
+            inner: tunnel.stream, requestKey: tunnel.requestKey,
+            requestNonce: tunnel.requestNonce, security: tunnel.security,
+            legacyHeader: tunnel.legacyHeader,
+            responseHeader: tunnel.responseHeader)
+        stream.start()
+        return stream
     }
 
     /// 建链的一次性结果：传输层已包装好、VMess 请求头也已写出。
@@ -1333,15 +1418,11 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         reality: RealityConfig, queue: DispatchQueue,
         completion: @escaping @Sendable (Result<Tunnel, Error>) -> Void
     ) {
-        let alpn = (config["alpn"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
         let sni = reality.serverName.isEmpty ? server : reality.serverName
         let tls = RealityTLSStream(host: server, port: port, sni: sni,
                                    publicKey: reality.publicKey,
                                    shortId: reality.shortId.isEmpty ? nil : reality.shortId,
-                                   alpn: alpn.isEmpty ? nil : alpn)
+                                   alpn: realityALPN)
         let adapter = RealityTLSProxyStream(stream: tls, queue: queue)
         let once = OnceFlag()
         tls.whenReady { [weak self] error in

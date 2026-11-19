@@ -469,15 +469,24 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
 
     var upstreamServer: (host: String, port: UInt16)? { (server, port) }
 
-    /// connectOver 只覆盖 network=tcp 的普通 TLS trojan；ws/grpc/h2/quic、
-    /// REALITY、ShadowTLS、Restls、JLS 与通用 TLS 修饰器都另开连接，明确不支持链式。
+    /// 能否在已有代理流上完成 Trojan 握手（dialer-proxy / underlying-proxy）。
+    ///
+    /// REALITY 通过 `RealityOverStream`（socketpair + 自写引擎的 fd 传输）
+    /// 跑在前置流上，之后照常套 ws/grpc/h2/httpupgrade——与非链式 REALITY
+    /// 同一套代码。普通 TLS 路径仍然只覆盖 network=tcp。
     var supportsChaining: Bool {
-        guard network == "tcp" || network.isEmpty else { return false }
-        guard reality == nil, shadowTLS == nil, restls == nil, jls == nil,
-              clientFingerprint == nil,
+        guard configError == nil else { return false }
+        guard shadowTLS == nil, restls == nil, jls == nil,
               !tls.needsBoringTLS, tls.configError == nil else {
             return false
         }
+        if reality != nil {
+            // REALITY 的 network 组合在 init 的 configError 里已经校验过；
+            // 这里只排除 vision 之类与 REALITY 无关的其它路径。
+            return true
+        }
+        guard network == "tcp" || network.isEmpty else { return false }
+        guard clientFingerprint == nil else { return false }
         return true
     }
 
@@ -498,16 +507,65 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                 + "底层连接由链式前置拨号器建立，明确拒绝而不是静默忽略")))
             return
         }
+        // REALITY：自写 TLS 1.3 跑在前置流上（socketpair 桥），之上与
+        // 非链式 REALITY 一样可以套 ws/grpc/h2/httpupgrade。
+        if let reality {
+            guard shadowTLS == nil, restls == nil, jls == nil,
+                  !tls.needsBoringTLS else {
+                base.cancel()
+                completion(.failure(DialerError.badConfig(
+                    "trojan REALITY 链式拨号与 ShadowTLS/Restls/JLS/mTLS 互斥")))
+                return
+            }
+            guard !password.isEmpty else {
+                base.cancel()
+                completion(.failure(DialerError.badConfig("trojan 需要 password")))
+                return
+            }
+            guard let addr = SOCKS5Address.encode(host: host, port: targetPort) else {
+                base.cancel()
+                completion(.failure(DialerError.badConfig("目标地址过长")))
+                return
+            }
+            var headerBytes = passwordHeader()
+            headerBytes.append(0x01)
+            headerBytes.append(contentsOf: addr)
+            headerBytes.append(contentsOf: [0x0D, 0x0A])
+            let header = Data(headerBytes)
+            let sni = reality.serverName.isEmpty ? server : reality.serverName
+            let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                              network: network)
+            if let error = alpnResolution.error {
+                base.cancel()
+                completion(.failure(DialerError.badConfig(error)))
+                return
+            }
+            let once = OnceFlag()
+            RealityOverStream.connect(base: base, sni: sni,
+                                      publicKey: reality.publicKey,
+                                      shortId: reality.shortId.isEmpty
+                                          ? nil : reality.shortId,
+                                      alpn: alpnResolution.alpn,
+                                      queue: queue) { [self] result in
+                switch result {
+                case .failure(let error):
+                    if once.fire() { completion(.failure(error)) }
+                case .success(let realityStream):
+                    guard once.fire() else { return }
+                    finishReality(stream: realityStream.tls,
+                                  adapter: realityStream, header: header,
+                                  sni: sni,
+                                  requiredALPN: alpnResolution.required,
+                                  handshakeError: nil, queue: queue,
+                                  completion: completion)
+                }
+            }
+            return
+        }
         guard network == "tcp" || network.isEmpty else {
             base.cancel()
             completion(.failure(DialerError.badConfig(
                 "trojan network=\(network) 暂不支持链式拨号")))
-            return
-        }
-        guard reality == nil else {
-            base.cancel()
-            completion(.failure(DialerError.badConfig(
-                "trojan REALITY 暂不支持链式拨号")))
             return
         }
         guard shadowTLS == nil else {
@@ -858,25 +916,38 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                 return
             }
             guard once.fire() else { return }
-            if let error {
-                queue.async { completion(.failure(error)) }
+            self.finishReality(stream: tls, adapter: adapter, header: header,
+                               sni: sni, requiredALPN: alpnResolution.required,
+                               handshakeError: error, queue: queue,
+                               completion: completion)
+        }
+    }
+
+    /// REALITY 握手完成后的收尾：ALPN 校验 → ws/grpc/h2/httpupgrade 封装 →
+    /// 发 Trojan 密码头。非链式与链式（`RealityOverStream`）共用。
+    private func finishReality(stream: RealityTLSStream, adapter: ProxyStream,
+                               header: Data, sni: String,
+                               requiredALPN: String?,
+                               handshakeError: Error?,
+                               queue: DispatchQueue,
+                               completion: @escaping @Sendable
+                               (Result<ProxyStream, Error>) -> Void) {
+        if let handshakeError {
+            completion(.failure(handshakeError))
+            return
+        }
+        if let requiredALPN {
+            let negotiated = stream.negotiatedALPN
+            if !negotiated.isEmpty, negotiated != requiredALPN {
+                stream.cancel()
+                completion(.failure(DialerError.badConfig(
+                    "REALITY 服务端选中的 ALPN 是 \(negotiated)，"
+                    + "network \(network) 需要 \(requiredALPN)")))
                 return
             }
-            if let required = alpnResolution.required {
-                let negotiated = tls.negotiatedALPN
-                if !negotiated.isEmpty, negotiated != required {
-                    tls.cancel()
-                    queue.async {
-                        completion(.failure(DialerError.badConfig(
-                            "REALITY 服务端选中的 ALPN 是 \(negotiated)，"
-                            + "network \(self.network) 需要 \(required)")))
-                    }
-                    return
-                }
-            }
-            self.wrapTransportAndSend(conn: adapter, header: header, sni: sni,
-                                      queue: queue, completion: completion)
         }
+        wrapTransportAndSend(conn: adapter, header: header, sni: sni,
+                             queue: queue, completion: completion)
     }
 
     /// Restls：外层握手到伪装站点（mihomo listener 的 `res-tls.dest`），
