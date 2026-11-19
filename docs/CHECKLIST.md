@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `36a156f`（2026-11-19）。
+> 最后更新：HEAD `f61fa07`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -72,7 +72,7 @@
 - [x] `xhttp-opts.headers`（自定义 headers + Host 覆盖，三种 mode 都生效；服务端 xhttpSettings.host 校验 + 转发器原始字节抓到自定义头；CRLF/非法头名拒绝）
 - [x] REALITY + ws / grpc / h2 / httpupgrade（REALITY 本身是真 TLS 1.3 层，RealityTLSStream→RealityTLSProxyStream→TransportLayer；真实 sing-box v1.14.4 vless/trojan inbound tls.reality × 四种 transport × 64/1200/8192B 全 PASS；错误 public-key/short-id/ALPN/错误 path 负向；`scripts/run-reality-transport-selftest.sh`；REALITY+xhttp stream-one 用 xray 手工验证通，未入脚本）
 - [x] ECH（VLESS + ECH：真实协议头 E2E，ECH_ACCEPTED=1 + 32/1200B 回显 + 负向；`scripts/run-tls-mtls-ech-selftest.sh`）
-- [ ] client-fingerprint
+- [x] client-fingerprint: chrome（普通 TLS tcp/ws/grpc/h2/httpupgrade 走 Chrome120 自建 ClientHello；与 uTLS 参考 46 项逐字段/JA3/归一化逐字节一致；真实 mihomo vless inbound TLS tcp/ws E2E 64/1200/8192/65536B + 负向；默认路径抓包确认系统 TLS（1516B/14 扩展、无 ECH GREASE/ALPS）；firefox/safari/ios/未知指纹、无 tls、ShadowTLS/Restls/JLS、mTLS/ECH/pinning/name-cert、mKCP、xhttp/xmux、vision、gRPC 池、链式明确拒绝；REALITY 既有 chrome 语义接受；`scripts/run-client-fingerprint-selftest.sh` 113 PASS；注：mihomo chrome 现为 Chrome133/PQ，本项目 Chrome120）
 - [x] ShadowTLS（v3 接管外层 TLS；tcp 及 ws/grpc/h2/httpupgrade 同一路径；VLESS mux 可用；真实 mihomo vless inbound shadow-tls E2E + VLESS+ShadowTLS+ws）
 - [x] network: kcp（mKCP；`mkcp-opts` 嵌套/平铺；mux.cool 与 XUDP over mKCP、系统 TLS over mKCP；VLESS E2E 用真实 Xray 26.3.27 `network=kcp` + finalmask mkcp-original——mihomo v1.19.34 VLESS 不支持 mKCP、Xray 26.3 已移除 seed/header，故只覆盖明文 mKCP，seed/header 组合由 VMess 侧验证；`scripts/run-mkcp-selftest.sh`；REALITY/vision/ShadowTLS+kcp 明确拒绝）
 - [x] Restls（restls-opts 要求 tls:true；接管节点 TLS；tcp/ws/grpc + mux 真实 mihomo res-tls E2E 64/1200/8192/65536B，`scripts/run-restls-wiring-selftest.sh` 26 PASS；h2/httpupgrade 已接线无服务端 E2E；vision/xhttp/REALITY/ShadowTLS/mTLS·ECH·pinning/mKCP/gRPC 池/链式明确拒绝）
@@ -155,7 +155,7 @@
 - [x] AnyTLS Restls（restls-opts：password/version-hint=tls13/restls-script；TLS1.3 客户端认证 + 服务端记录 mask + 12B 认证头/双向计数器；真实 mihomo anytls inbound `res-tls` E2E 64/1200/8192/65536B + UOT + 负向，`scripts/run-restls-selftest.sh`；tls12 明确拒绝）
 - [x] AnyTLS JLS（jls-opts username/password；ClientHello/ServerHello.random AES-256-GCM 认证；真实 mihomo anytls inbound jls-config E2E 64/1200/8192/65536B + 默认 SNI + UOT + 负向，`scripts/run-jls-selftest.sh` 16 PASS；与 ShadowTLS/Restls 互斥）
 - [x] AnyTLS ECH（ech-opts enable/config → BoringTLS SSL_set1_ech_config_list；真实 mihomo anytls inbound + ech-key E2E：ECH_ACCEPTED=1、64/1200/8192B、UOT 32/1200B、错误 config/无 ech-key 有界失败、对照、注册期拒绝矩阵；`scripts/run-anytls-ech-selftest.sh` 44 PASS）
-- [ ] AnyTLS client-fingerprint（等 VLESS cf 接线后同批做）
+- [x] AnyTLS client-fingerprint: chrome（普通 TLS 链路走 Chrome120 自建 ClientHello，握手后仍是普通 TLS 记录层；ClientHello 与 uTLS HelloChrome_120 逐字段/JA3/归一化逐字节一致 46 项；真实 mihomo anytls inbound TLS E2E TCP 64/1200/8192/65536B + 显式 alpn + UOT 32/1200B + 默认路径回归；firefox/safari/ios/未知拒绝，与 ShadowTLS/Restls/JLS、ECH/mTLS/pinning/name-cert-verify、REALITY、mux、client-metadata 互斥，chrome 不支持链式；`scripts/run-anytls-fingerprint-selftest.sh`）
 - [x] GostRelay 基础 relay
 - [x] GostRelay TLS / UDP（TLS 含 sni/skip-cert-verify/alpn 与 BoringTLS 的 mTLS/ECH/pinning/name-cert-verify；relay UDP 关联 2B BE 帧接 UDPFlowTransport；UDP over TLS/mux 均可；真实 gost v3 服务端 E2E，`scripts/run-gost-relay-selftest.sh` 44 PASS）
 - [x] GostRelay mux（smux v1 客户端；服务端须 mux 监听器：`relay+mtls` 或 `relay+mtcp?mux.version=1`；普通 relay:// 不认 smux，明确失败；单连接多流计数断言 4 TCP 流/3 UDP 关联=1 条 TCP）
@@ -200,7 +200,7 @@
 - [x] JLS 全协议接线（AnyTLS/VLESS/Trojan/VMess 全部接线并真实 mihomo jls-config E2E）
 - [x] ECH（通用 TLS：BoringTLS 层 + QUIC ECH（QUIC TLS 桥 SSL_set1_ech_config_list）；真实 E2E 覆盖 Trojan/AnyTLS/HTTPS/VLESS/VMess（TCP）+ TUIC/Hysteria2（QUIC，mihomo `ech-key`）；Hysteria v1（无服务端 ech-key）与 ShadowQUIC（JLS 握手无 SSL 对象）不可行，TrustTunnel H3 可复用 QUIC 桥但缺服务端 E2E 工具）
 - [x] VLESS/VMess 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify；仅 `tls: true` 链路；真实协议头 E2E + 默认系统 TLS 回归）
-- [x] client-fingerprint / uTLS（chrome：自建 Chrome 120 形态 ClientHello + Trojan 接线与 E2E；firefox/safari/ios 等明确拒绝；注：mihomo 的 chrome 现为 Chrome133/PQ，本项目为 Chrome120）
+- [x] client-fingerprint / uTLS（chrome：自建 Chrome 120 形态 ClientHello；已接线并 E2E：Trojan、TrustTunnel H2、VLESS、AnyTLS；firefox/safari/ios 等明确拒绝；注：mihomo 的 chrome 现为 Chrome133/PQ，本项目为 Chrome120）
 - [x] TLSMirror（VMess 已接并真实 E2E；mihomo v1.19.34 只有 vmess 支持 tlsmirror-config/opts，VLESS/Trojan 等有服务端再接线）
 - [x] 通用 `smux` / `singmux`（sing-mux v1 协议 + padding + 会话池；VLESS 接线；真实 sing-box multiplex E2E；见 §1）
 - [x] mTLS `certificate` / `private-key`（TCP：BoringTLS 层在 Trojan/AnyTLS/HTTPS/VLESS/VMess 有真实 E2E；QUIC：TUIC/Hysteria2 经 QUICTLSBridge 设置客户端证书，真实 mihomo `client-auth-type: require-and-verify` + `client-auth-cert` E2E，PEM/路径、必须成对、加密私钥拒绝；TLS1.3 客户端证书拒绝以 QUIC CRYPTO_ERROR 到达时解码 alert 116/48 等并 0.01s 有界失败，不伪装成超时；关闭后新建流/DATAGRAM 立即失败；`scripts/run-quic-mtls-selftest.sh`）
@@ -277,6 +277,7 @@
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
 - [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
 - [!] **TrustTunnel H3 并发半关闭**：10 条并发 finishSend 后偶发 1~4 条收不到服务端 EOF（单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常）；已定位到客户端 stream FINQUEUED/FINSEND 但无 FINLOST/FINRESEND，初判 SwiftQUIC FIN 发送/重传路径，待单独修复。
+- [!] **RealityTLS 握手失败时 pendingPayloads 的 send completion**：`ne/Proxy/Reality/RealityTLS.mm` 的 fail()/cancel() 目前只对已入队 `sends` 调 completeSends，握手完成前排队在 `pendingPayloads` 里的 send completion 不会被回调（当前所有调用方都是 whenReady 成功后才发数据，未触发；若将来有协议在握手前 send 并依赖 completion 会挂到超时）。
 - [!] **App/NE 快速重启竞态**：VM 验收发现——快速 stop/start 或外部 `scutil --nc stop` 后立即重启 App，隧道可能长时间停在 Connecting（NEVPNStatus=2，无新 NE 会话），需彻底 kill App+NE 等 ~8s 再启动才恢复；根因未定位（会话拆除/重启竞态 + App 只调用一次 setWanted 无重试），已记待修。
 - [!] **VM 截图受 TCC 限制**：Parallels macOS VM 内 `screencapture` 被拒（could not create image from display），宿主机 `prlctl capture` 需 Parallels Pro；App/NE 验收证据用系统状态/日志/服务端记录替代。
 - [!] **部分服务端需要自建**：ShadowQUIC ECH、Hysteria/TUIC/TrustTunnel ECH 等需要对应服务端能力或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
@@ -304,6 +305,11 @@
 > gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
 > Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
 > （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
+>
+> 2026-11-19 第十二轮收口：client-fingerprint: chrome 接线 VLESS（tcp/ws/grpc/h2/httpupgrade）
+> 与 AnyTLS（含 UOT），ClientHello 与 uTLS HelloChrome_120 逐字段/JA3/归一化逐字节一致，
+> 真实 mihomo vless/anytls inbound TLS E2E + 拒绝矩阵。至此除 MITM 系列（按要求暂缓）外，
+> CHECKLIST 已全部完成。
 >
 > 2026-11-19 第十一轮收口：REALITY 链式拨号（REALITY over 任意 ProxyStream，VLESS/Trojan/VMess，
 > 修 RealityOverStream ARC 崩溃与 ProxyTransport ECONNREFUSED 永不失败两个真 bug）、TrustTunnel
