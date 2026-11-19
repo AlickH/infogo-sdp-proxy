@@ -334,7 +334,7 @@ struct WGWireguardSelfTestMain {
                         pkts.reserveCapacity(upper - sent)
                         for seq in sent..<upper { pkts.append(makePacket(seq)) }
                         let t0 = DispatchTime.now().uptimeNanoseconds
-                        _ = engine.deliverBatch(pkts)
+                        _ = engine.deliverBatchPackets(pkts)
                         deliverNS += DispatchTime.now().uptimeNanoseconds - t0
                     }
                     sent = upper

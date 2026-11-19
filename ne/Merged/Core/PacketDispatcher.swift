@@ -1194,6 +1194,37 @@ final class PacketDispatcher {
             let rules = self.lock.withLock { self.ruleEngine }
             let defaultOut = self.lock.withLock { self.defaultOutbound }
             let directEngine = self.lock.withLock { self.directEngine }
+            // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
+            // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
+            // 引擎支持（WG 的内存 TUN 一次 cgo 送多包）；流式引擎按连接处理，
+            // 必须逐包，domain/policy/rule 也只在逐包路径上有意义。
+            // 回程 NAT 的映射也攒到批次末尾一次加锁提交：原先每个包都要拿
+            // flowSourceLock / 主锁。这里把「投递」也推迟到批次末尾（见下面
+            // deliverTo 的 flush），所以提交发生在任何包交给引擎之前，
+            // 不存在「先投递、后登记」的可见性空窗。
+            var pendingFlowOps: [FlowOp] = []
+            var pendingKernelSources: [(String, UInt32)] = []
+            var pendingKernelSources6: [(String, String)] = []
+            var batchEngines: [TunnelEngine] = []
+            var batchPackets: [[Data]] = []
+            var batchIndex: [ObjectIdentifier: Int] = [:]
+            func deliverTo(_ engine: TunnelEngine, _ packet: Data,
+                           domain: String?, policy: String?,
+                           rule: String?, realIP: String?) {
+                guard engine.supportsBatchedDeliver else {
+                    engine.deliver(packet, domain: domain, policy: policy,
+                                   rule: rule, realIP: realIP)
+                    return
+                }
+                let id = ObjectIdentifier(engine)
+                if let idx = batchIndex[id] {
+                    batchPackets[idx].append(packet)
+                } else {
+                    batchIndex[id] = batchEngines.count
+                    batchEngines.append(engine)
+                    batchPackets.append([packet])
+                }
+            }
             // 序号在本地累加，整批只写回一次锁：
             // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
             var seq = self.inboundSeq
@@ -1262,16 +1293,19 @@ final class PacketDispatcher {
                         if let tunnelAddr = engine.tunnelSourceAddress6 {
                             if let kernelSrc = IPv6Prefix.source(of: packet)
                                 .map(IPv6Prefix.string) {
-                                self.setKernelSource6(engine.name, kernelSrc)
+                                pendingKernelSources6.append((engine.name, kernelSrc))
                             }
                             if let fixed = SourceRewriter.rewriteIPv6(packet,
                                                                       source: tunnelAddr) {
-                                engine.deliver(fixed, domain: nil, policy: policyName)
+                                deliverTo(engine, fixed, domain: nil, policy: policyName,
+                                          rule: nil, realIP: nil)
                             } else {
-                                engine.deliver(packet, domain: nil, policy: policyName)
+                                deliverTo(engine, packet, domain: nil, policy: policyName,
+                                          rule: nil, realIP: nil)
                             }
                         } else {
-                            engine.deliver(packet, domain: nil, policy: policyName)
+                            deliverTo(engine, packet, domain: nil, policy: policyName,
+                                      rule: nil, realIP: nil)
                         }
                     }
                     continue
@@ -1443,14 +1477,14 @@ final class PacketDispatcher {
                     let tunnelAddrV4 = engine.tunnelSourceV4
                     if tunnelAddrV4 != nil || tunnelAddrText != nil {
                         if let kernelSrc = IPPrefix.source(of: packet) {
-                            setKernelSource(engine.name, kernelSrc)
+                            pendingKernelSources.append((engine.name, kernelSrc))
                             if let key = flowKey(packet: outgoing,
                                                  engineID: ObjectIdentifier(engine),
                                                  outbound: true) {
                                 if IPPrefix.isConnectionEnd(of: packet) {
-                                    removeFlowKernelSource(key)
+                                    pendingFlowOps.append(.remove(key))
                                 } else {
-                                    setFlowKernelSource(key, kernelSrc)
+                                    pendingFlowOps.append(.set(key, kernelSrc))
                                 }
                             }
                         }
@@ -1463,20 +1497,40 @@ final class PacketDispatcher {
                             rewritten = nil
                         }
                         if let fixed = rewritten {
-                            engine.deliver(fixed, domain: domain, policy: policyName,
-                                           rule: matchedRuleSource,
-                                           realIP: realIPString)
+                            deliverTo(engine, fixed, domain: domain, policy: policyName,
+                                      rule: matchedRuleSource, realIP: realIPString)
                         } else {
-                            engine.deliver(outgoing, domain: domain, policy: policyName,
-                                           rule: matchedRuleSource,
-                                           realIP: realIPString)
+                            deliverTo(engine, outgoing, domain: domain, policy: policyName,
+                                      rule: matchedRuleSource, realIP: realIPString)
                         }
                     } else {
-                        engine.deliver(outgoing, domain: domain, policy: policyName,
-                                       rule: matchedRuleSource,
-                                       realIP: realIPString)
+                        deliverTo(engine, outgoing, domain: domain, policy: policyName,
+                                  rule: matchedRuleSource, realIP: realIPString)
                     }
                 }
+            }
+            if !pendingKernelSources.isEmpty {
+                self.lock.lock()
+                for (name, src) in pendingKernelSources { kernelSources[name] = src }
+                self.lock.unlock()
+            }
+            if !pendingKernelSources6.isEmpty {
+                self.lock.lock()
+                for (name, src) in pendingKernelSources6 { kernelSources6[name] = src }
+                self.lock.unlock()
+            }
+            if !pendingFlowOps.isEmpty {
+                flowSourceLock.lock()
+                for op in pendingFlowOps {
+                    switch op {
+                    case .set(let key, let src): flowKernelSources[key] = src
+                    case .remove(let key): flowKernelSources.removeValue(forKey: key)
+                    }
+                }
+                flowSourceLock.unlock()
+            }
+            for idx in batchEngines.indices where !batchPackets[idx].isEmpty {
+                batchEngines[idx].deliverBatch(batchPackets[idx])
             }
             self.lock.lock()
             if seq > self.inboundSeq { self.inboundSeq = seq }
@@ -1516,6 +1570,12 @@ final class PacketDispatcher {
     /// `engine` 用 `ObjectIdentifier`：引擎对象在隧道生命周期内稳定，且不必给
     /// 每个引擎类型加字段（TunnelEngine 有很多实现）——只用于区分引擎，
     /// 不参与生命周期管理。
+    /// 批次内累积的 flow 映射操作（末尾一次加锁提交）。
+    enum FlowOp {
+        case set(FlowKey, UInt32)
+        case remove(FlowKey)
+    }
+
     struct FlowKey: Hashable {
         let engine: ObjectIdentifier
         let proto: UInt8

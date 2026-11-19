@@ -771,7 +771,7 @@ final class WGEngine: TunnelEngine {
     /// （`scripts/run-wg-bench.sh` 的 deliver 指标），批量化把这次调用摊到
     /// 每个包几十 ns。只在分类器能一次攒多包时使用；队列满时 Go 侧返回
     /// 已入队数量，剩余包计入 in_dropped，这里按采样打日志。
-    func deliverBatch(_ packets: [Data]) -> Int {
+    func deliverBatchPackets(_ packets: [Data]) -> Int {
         guard !packets.isEmpty else { return 0 }
         var blob = Data()
         blob.reserveCapacity(packets.reduce(0) { $0 + $1.count + 4 })
@@ -820,6 +820,15 @@ final class WGEngine: TunnelEngine {
             off += size
         }
         return out
+    }
+
+    // MARK: - 批量投递（TunnelEngine）
+
+    /// WG 的内存 TUN 支持一次 cgo 送多包；包序由 Go 侧队列保证。
+    var supportsBatchedDeliver: Bool { true }
+
+    func deliverBatch(_ packets: [Data]) {
+        _ = deliverBatchPackets(packets)
     }
 
     func deliver(_ packet: Data, domain: String?, policy: String?) {

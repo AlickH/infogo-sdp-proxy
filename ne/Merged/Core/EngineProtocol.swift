@@ -264,6 +264,18 @@ protocol TunnelEngine: AnyObject {
     func deliver(_ packet: Data, domain: String?, policy: String?,
                  rule: String?, realIP: String?)
 
+    /// 是否支持批量投递（一次跨语言调用送多包）。
+    ///
+    /// 只有纯 L3 透传引擎能覆盖：它们忽略 domain/policy/rule/realIP，把裸 IP
+    /// 包交给自己的用户态隧道即可（WG 的内存 TUN 一次 cgo 送多包）。终结型
+    /// 引擎按连接处理，一包一次是语义要求，保持默认 false。
+    var supportsBatchedDeliver: Bool { get }
+
+    /// 批量投递（仅当 `supportsBatchedDeliver` 为 true 时调用）。
+    ///
+    /// 默认逐包 deliver；覆盖者负责保持同引擎内的包序。
+    func deliverBatch(_ packets: [Data])
+
     /// 引擎当前是否处于「能转发流量」的状态。
     ///
     /// 供策略组的 fallback 使用。判定依据是各协议自己的可靠信号，
@@ -347,6 +359,14 @@ extension TunnelEngine {
     func deliver(_ packet: Data, domain: String?, policy: String?,
                  rule: String?, realIP: String?) {
         deliver(packet, domain: domain, policy: policy)
+    }
+
+    var supportsBatchedDeliver: Bool { false }
+
+    func deliverBatch(_ packets: [Data]) {
+        for packet in packets {
+            deliver(packet, domain: nil, policy: nil)
+        }
     }
 
     var magicDNSZones: [String] { [] }
