@@ -249,6 +249,7 @@ targets:
       - path: "ne/Proxy/HTTP2/HTTP2TLS.mm"
       - path: "ne/Proxy/MASQUE/MASQUEDialer.swift"
       - path: "ne/Proxy/TrustTunnel/TrustTunnelDialer.swift"
+      - path: "ne/Proxy/TrustTunnel/H2TLSBridge.swift"
       - path: "ne/Proxy/TrustTunnel/TrustTunnelProtocol.swift"
       - path: "ne/Proxy/MASQUE/MASQUEEngine.swift"
       - path: "Vendor/SpotierCore/Runtime/MagicDNSResponder.swift"

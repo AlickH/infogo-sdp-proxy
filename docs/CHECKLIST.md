@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `07aaf24`（2026-11-19）。
+> 最后更新：HEAD `36a156f`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -33,8 +33,8 @@
 - [x] H2 本地 CA 证书链校验（`skip-cert-verify=false`）
 - [x] H2/H3 公网受信证书 E2E（Let's Encrypt 真证书 `test.663407.xyz`、AWS 公网 endpoint）：正向 CONNECT 204、错误 SNI 必须 `CERTIFICATE_VERIFY_FAILED`、`skip-cert-verify=true` 对照；`scripts/run-trusttunnel-h3-cert-selftest.sh`
 - [x] H2 主机名校验修复（BoringSSL `SSL_VERIFY_PEER` 只验链不验名，补 `SSL_set1_host` / IP SAN 校验）
-- [ ] `client-fingerprint`
-- [ ] `ech-opts`
+- [x] client-fingerprint: chrome（H2 走 RealityTLS Chrome120 通用 init，ClientHello 与 uTLS 参考 46 项/JA3/归一化逐字节一致 + 真实 mihomo trusttunnel E2E；H3/QUIC 明确拒绝：QUIC CH 由 QUICTLSBridge 生成，无 uTLS 入口；其它指纹与 chrome+ECH/mTLS/pinning/name-cert 叠加注册期拒绝；`scripts/run-trusttunnel-ech-selftest.sh`）
+- [x] ech-opts（H2 BoringTLS + H3 QUICTLSBridge；真实 mihomo trusttunnel inbound `ech-key` E2E：ECH_ACCEPTED=1 + CONNECT 1200/8192B 回显；错误 config/服务端未配 ech-key → ECH_REJECTED 0.01s 有界；对照/关闭 ECH 能连；mihomo inbound 不协商 ALPN → H2 以 allowMissingALPN 按 h2 继续（官方 endpoint 会协商 h2，语义不回归；默认 NO 仅 TrustTunnel H2 opt-in））
 - [x] TrustTunnel H2/H3 pool/health 大并发压测（Ali VPS 公网官方 endpoint + LE 真证书）：H2/H3 各 200 并发 1KB 回显 0 失败；maxc=2 下 H2 客户端/服务端 TCP 连接数均=2、H3 单 QUIC 连接承载 20 stream（endpoint debug 日志证据）；`_check` 200×3 波全成功并输出 P50/P95；100 正常+30 不可达混合失败隔离；长连接 10×23s 0 失败；fd 前后差 5~6、RSS 峰值 <30MB；`scripts/run-trusttunnel-pool-selftest.sh` 可重复
 - [!] TrustTunnel H3 并发半关闭偶发收不到 EOF（10 条并发 6~9/10；单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常；客户端 stream 已 FINQUEUED/FINSEND 且无 FINLOST/FINRESEND，初判 SwiftQUIC 客户端→服务端 FIN 发送/重传路径，待单独定位；脚本按 KNOWN 标注，<5/10 才判 FAIL）
 
@@ -94,7 +94,7 @@
 - [x] JLS（tcp/ws/grpc + UDP associate over JLS 真实 mihomo jls-config E2E；quic/网络选项/REALITY/ShadowTLS/Restls/mTLS·ECH·pinning/链式拒绝；h2/httpupgrade 接线无服务端）
 - [!] TLSMirror：N/A（上游只有 vmess 有该选项，见 VLESS 处说明）
 - [x] client-fingerprint: chrome（普通 TLS 链路：自建 Chrome 120 形态 ClientHello，与 uTLS Chrome120 参考逐字段/JA3/归一化逐字节一致 46 项断言；真实 mihomo trojan inbound tcp/ws E2E 64~65536B + 负向；firefox/safari/ios/未知指纹、ShadowTLS/Restls/JLS/mTLS·ECH·pinning/QUIC/网络选项/gRPC 池/链式明确拒绝；`scripts/run-client-fingerprint-selftest.sh`；注：mihomo 的 `chrome` 现为 Chrome133（含 PQ），本项目为 Chrome120 形态）
-- [ ] REALITY 链式拨号
+- [x] REALITY 链式拨号（REALITY over 任意 ProxyStream：VLESS/Trojan/VMess × REALITY over SS 前置，tcp/ws/grpc/vision，64~65536B 逐字节；认证双向证据 AuthKey/short-id/err=nil；错误 public-key/short-id/前置密码/前置断开 0.0s 有界失败 + forwarded SNI 回落；链式 UDP 明确拒绝；无链式默认路径回归；`scripts/run-reality-chain-selftest.sh` 74 PASS；顺带修 RealityOverStream 生命周期 ARC 崩溃与 ProxyTransport ECONNREFUSED 永不失败两个真 bug）
 
 ### Shadowsocks / SSR / Snell
 
@@ -154,7 +154,8 @@
 - [x] AnyTLS ShadowTLS（v3 接管底层建连；会话池/UOT 复用；真实 mihomo anytls inbound shadow-tls E2E）
 - [x] AnyTLS Restls（restls-opts：password/version-hint=tls13/restls-script；TLS1.3 客户端认证 + 服务端记录 mask + 12B 认证头/双向计数器；真实 mihomo anytls inbound `res-tls` E2E 64/1200/8192/65536B + UOT + 负向，`scripts/run-restls-selftest.sh`；tls12 明确拒绝）
 - [x] AnyTLS JLS（jls-opts username/password；ClientHello/ServerHello.random AES-256-GCM 认证；真实 mihomo anytls inbound jls-config E2E 64/1200/8192/65536B + 默认 SNI + UOT + 负向，`scripts/run-jls-selftest.sh` 16 PASS；与 ShadowTLS/Restls 互斥）
-- [ ] AnyTLS ECH 独立 E2E / client-fingerprint
+- [x] AnyTLS ECH（ech-opts enable/config → BoringTLS SSL_set1_ech_config_list；真实 mihomo anytls inbound + ech-key E2E：ECH_ACCEPTED=1、64/1200/8192B、UOT 32/1200B、错误 config/无 ech-key 有界失败、对照、注册期拒绝矩阵；`scripts/run-anytls-ech-selftest.sh` 44 PASS）
+- [ ] AnyTLS client-fingerprint（等 VLESS cf 接线后同批做）
 - [x] GostRelay 基础 relay
 - [x] GostRelay TLS / UDP（TLS 含 sni/skip-cert-verify/alpn 与 BoringTLS 的 mTLS/ECH/pinning/name-cert-verify；relay UDP 关联 2B BE 帧接 UDPFlowTransport；UDP over TLS/mux 均可；真实 gost v3 服务端 E2E，`scripts/run-gost-relay-selftest.sh` 44 PASS）
 - [x] GostRelay mux（smux v1 客户端；服务端须 mux 监听器：`relay+mtls` 或 `relay+mtcp?mux.version=1`；普通 relay:// 不认 smux，明确失败；单连接多流计数断言 4 TCP 流/3 UDP 关联=1 条 TCP）
@@ -202,7 +203,7 @@
 - [x] client-fingerprint / uTLS（chrome：自建 Chrome 120 形态 ClientHello + Trojan 接线与 E2E；firefox/safari/ios 等明确拒绝；注：mihomo 的 chrome 现为 Chrome133/PQ，本项目为 Chrome120）
 - [x] TLSMirror（VMess 已接并真实 E2E；mihomo v1.19.34 只有 vmess 支持 tlsmirror-config/opts，VLESS/Trojan 等有服务端再接线）
 - [x] 通用 `smux` / `singmux`（sing-mux v1 协议 + padding + 会话池；VLESS 接线；真实 sing-box multiplex E2E；见 §1）
-- [ ] mTLS `certificate` / `private-key`（BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS/VLESS 有真实 E2E；其它 TLS 协议未接线）
+- [x] mTLS `certificate` / `private-key`（TCP：BoringTLS 层在 Trojan/AnyTLS/HTTPS/VLESS/VMess 有真实 E2E；QUIC：TUIC/Hysteria2 经 QUICTLSBridge 设置客户端证书，真实 mihomo `client-auth-type: require-and-verify` + `client-auth-cert` E2E，PEM/路径、必须成对、加密私钥拒绝；TLS1.3 客户端证书拒绝以 QUIC CRYPTO_ERROR 到达时解码 alert 116/48 等并 0.01s 有界失败，不伪装成超时；关闭后新建流/DATAGRAM 立即失败；`scripts/run-quic-mtls-selftest.sh`）
 - [x] mKCP（VMess 完整 + VLESS network=kcp；见 §1 两处说明；`scripts/run-mkcp-selftest.sh` 31 PASS）
 - [x] `udp-over-tcp`（SS；UOT v1/v2，经典 AEAD 与 SS2022 都验证；SS2022+插件叠加已验证）
 - [x] TUIC `udp-over-stream`
@@ -258,10 +259,10 @@
 
 ## 5. 架构 / 产品
 
-- [ ] `proxyFirst + L3` 目标 403（产品取舍 / PAC / 流式兜底）
+- [x] `proxyFirst + L3` 目标 403（产品决定：不做 PAC、不做流式兜底，命中 wg/ts/zt/et/openvpn/masque-L3 明确 403；SOCKS5 REP=0x02；映射集中到 `LocalProxyServer.httpStatus/socks5Reply` 并有 REJECT/needsTunnel/拨号失败三分支回归；见 ARCHITECTURE「proxyFirst + L3 目标的决定」与 `scripts/run-local-socks-udp-selftest.sh`）
 - [x] DoT 连接池（按上游复用 + 并发 pipelining + 16-bit ID 重映射 + question 校验 + 单飞/空闲关闭/失败重连；`scripts/run-dot-pool-selftest.sh` 34 PASS）
 - [x] 四个 Refresher 统一调度（`ne/Merged/Core/RefresherScheduler.swift` 统一 timer/首延迟/取消/防重复 start/错误记录；MergedProvider 单一启停入口；`scripts/run-refresher-scheduler-selftest.sh` 33 PASS）
-- [ ] 真机 App/NE 端到端验收
+- [x] App/NE 端到端验收（Parallels macOS 27.2.1 arm64 VM 内：dev 签名 App+NE Release 构建 → 安装 → 启动 → 扩展加载 → 隧道 Connected（NEStatus=3/utun/路由/DNS）→ 真实流量经原生 SS dialer 到 mihomo SS inbound，canary 标记只在经 SS 时返回；停 VPN 对照同请求超时且服务端日志新增 0 行；重启复核成功；证据 `build/vm-e2e/REPORT.md` + `build/vm-e2e/evidence/`；宿主网络全程未动）
 - [x] 大并发 / 长连接 / 半关闭稳定性（VLESS/SS 各 200 并发 1KB 回显、健康探测 200×3 波、100 混合失败隔离、150/50 长连接、双向半关闭各 20 并发、50×64KB×2 轮 sha256；0 失败、fd 前后差 ≤1、无 crash；mihomo fd 15→15、echo 服务端 peak_active=156/active=0；`scripts/run-stability-selftest.sh`）
 - [x] 原生 pool/health 大并发压测（Dialer 健康探测 200×3 波 + 200 并发拨号 × VLESS/SS，0 失败、fd 差 ≤8、RSS 峰值 ≤512MB；本轮顺带修了 NWConnectionStream 半关闭误报 ENETDOWN 与 SS 流并发 receive/EOF 后禁写两个真实 bug）
 - [x] 受信证书 / 公网 endpoint 验收清单（`docs/ACCEPTANCE-ENDPOINTS.md`：资源/规矩/逐协议矩阵/执行步骤/台账；已执行 TrustTunnel H2/H3 公网 LE 证书 6 PASS、ShadowTLS 真证书链 4/4 PASS；其余协议按模板待部署，矩阵里逐项标 ⏳）
@@ -276,12 +277,13 @@
 - [!] **TUIC `quic-stack=network` 的独立 SNI**：Network.framework QUIC/TLS 没有 server_name 配置入口（macOS 26 SDK 实测：Swift `QUIC.TLS` 仅 certificateValidator/ALPN，C `quic_options.h` 仅 ALPN），SNI 只能是 endpoint host；独立 SNI 由 `quic-stack=swift` 覆盖。
 - [!] **MASQUE `bbr`/`bbr-profile`**：SwiftQUIC 只有 newreno/brutal，没有 BBR；`bbr-profile` 与非 brutal 的拥塞控制取值在注册/启动阶段明确拒绝，不能假装支持。
 - [!] **TrustTunnel H3 并发半关闭**：10 条并发 finishSend 后偶发 1~4 条收不到服务端 EOF（单条 10/10、全双工长连接 10/10、H2 并发 10/10 正常）；已定位到客户端 stream FINQUEUED/FINSEND 但无 FINLOST/FINRESEND，初判 SwiftQUIC FIN 发送/重传路径，待单独修复。
+- [!] **App/NE 快速重启竞态**：VM 验收发现——快速 stop/start 或外部 `scutil --nc stop` 后立即重启 App，隧道可能长时间停在 Connecting（NEVPNStatus=2，无新 NE 会话），需彻底 kill App+NE 等 ~8s 再启动才恢复；根因未定位（会话拆除/重启竞态 + App 只调用一次 setWanted 无重试），已记待修。
+- [!] **VM 截图受 TCC 限制**：Parallels macOS VM 内 `screencapture` 被拒（could not create image from display），宿主机 `prlctl capture` 需 Parallels Pro；App/NE 验收证据用系统状态/日志/服务端记录替代。
 - [!] **部分服务端需要自建**：ShadowQUIC ECH、Hysteria/TUIC/TrustTunnel ECH 等需要对应服务端能力或自建测试端。现在有可用的真实 VPS（见 §8），「没有端点」只表示服务端还没搭，不能当作免验；没验证前仍然不能算完成。
 
 ## 7. 剩余主项（截至本轮）
 
-- [ ] TrustTunnel `client-fingerprint` / `ech-opts`（BoringTLS 通用层已就绪，TrustTunnel 的 H2/H3 TLS 栈未接线；ECH 还缺支持 ECH 的官方 endpoint）
-- [ ] TrustTunnel client-fingerprint / ech-opts（H3 可复用 QUIC ECH 桥，但缺支持 ECH 的 TrustTunnel 服务端 E2E 工具；H2 是 HTTP2Client 自带 BoringTLS 需另一套接线）
+- [x] TrustTunnel client-fingerprint / ech-opts（H2 chrome + H2/H3 ECH 已完成并真实 mihomo trusttunnel E2E，见 §1 TrustTunnel 两行；官方 endpoint 仍会协商 h2，不回归）
 - [ ] MITM 数据面接入（按要求暂缓）
 
 > 2026-11-19 第一轮收口：VMess UDP（CommandUDP + xudp）、Sudoku UDP（UoT）、SS `udp-over-tcp`（UOT v1/v2）、
@@ -302,6 +304,12 @@
 > gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
 > Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
 > （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
+>
+> 2026-11-19 第十一轮收口：REALITY 链式拨号（REALITY over 任意 ProxyStream，VLESS/Trojan/VMess，
+> 修 RealityOverStream ARC 崩溃与 ProxyTransport ECONNREFUSED 永不失败两个真 bug）、TrustTunnel
+> ECH（H2/H3）+ client-fingerprint（H2）、AnyTLS ECH 独立 E2E、QUIC mTLS（TUIC/Hysteria2 +
+> 关闭后开流语义/CRYPTO_ERROR 归因修复）、proxyFirst + L3 明确 403 产品决定、App/NE 端到端
+> 验收（Parallels macOS VM 内完成，宿主网络未动；顺带发现快速重启 Connecting 竞态记 [!]）。
 >
 > 2026-11-19 第十轮收口：JLS 接线 VMess、通用 client-fingerprint(chrome)/uTLS（Chrome120
 > 形态 + Trojan E2E）、通用 smux/sing-mux（VLESS + sing-box multiplex E2E）、QUIC ECH
