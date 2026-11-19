@@ -107,9 +107,19 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 4 Swift 热路径去锁/去分配（P1，可与 3 合并测）
 
-- [ ] 4.1 `bumpOutbound()` 主锁 → 读线程本地计数 + 原子发布
+- [x] 4.1 `bumpOutbound()` 主锁 → 复用写回队列自己的锁返回序号
+  - 出向每包一次 PacketDispatcher 主锁已去掉；`state.json` 的
+    `outboundPackets` 改读 `writeback` 累计值；删掉从未调用的 `bumpInbound`。
+  - 提交 `2f897be`，SDPNE 构建通过。
 - [ ] 4.2 `kernelSource(for:)` 每包主锁 → 启动时不可变快照
+  - 未做。当前出向还原只有在「flow 表里没有该连接」时才回退到
+    `kernelSource(for:)`（主锁）；主流路径已经是 UInt32 + flowSourceLock。
+    再做需要无锁读快照（Swift 无内置 Atomic），计划与 4.3 一起做。
 - [ ] 4.3 `flowKey()` 每包 3 个字符串 → 结构化 key 或 `UInt64` 组合
+  - 未做。flowKey 是入向/出向各一次、每次拼 srcIP/dstIP/复合 key 三个
+    String；改成结构化 Hashable key 会同时影响 `flowKernelSources` /
+    `fakeFlowNAT` / `pinnedFlows` 三张表，需要一次成体系的改动，
+    且只能在 NE 内验证。"
 - [x] 4.4 `SourceRewriter` 接受预解析地址，避免每包字符串解析
   - `rewrite(sourceAddress:)` / `rewrite(destinationAddress:)` / `parseAddress`
   - `WGEngine.tunnelSourceAddress` / `tunnelSourceV4` 从计算属性改为 apply()
@@ -196,3 +206,5 @@ P50/P99 回显 RTT、TCP 重传数。
 | 2026-11-20 | 3.1–3.3 | 写回合并 `FlowWriteback`（去逐包 dispatch、单次≤64） | `e4a46b2`；SDPNE 构建通过；合并比/P99 待 NE 实测 |
 | 2026-11-20 | 3.4 / 4.1–4.3 / 6.3 | 未完成 | 原因见各条 |
 | 2026-11-20 | 4.4 | 预解析地址改写 + 隧道地址缓存 | `d899a1a`；389.7→337.0 ns/包，等价断言 PASS，selftest 15/15 |
+| 2026-11-20 | 4.1 | 出向序号复用写回锁，去掉每包主锁 | `2f897be`，SDPNE 构建通过 |
+| 2026-11-20 | 4.2 / 4.3 | 未完成 | 需要结构化 key + 无锁快照，属一次成体系改动，见条目 |
