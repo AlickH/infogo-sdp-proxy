@@ -38,6 +38,13 @@ type wgPacketDevice struct {
 	events chan wgTun.Event
 	wmu    sync.Mutex
 	once   sync.Once
+
+	// 数据面计数（诊断用）。per-device，避免多实例互相污染；
+	// 只用原子操作，不加锁、不进热路径日志。
+	inEnqueued  atomic.Int64 // Swift → 内存 tun 成功入队
+	inDropped   atomic.Int64 // Swift → 内存 tun 队列满丢弃
+	outEnqueued atomic.Int64 // 解密完成、投进 out 队列
+	outDropped  atomic.Int64 // out 队列满丢弃
 }
 
 var (
@@ -196,10 +203,10 @@ func (d *wgPacketDevice) Write(bufs [][]byte, offset int) (int, error) {
 		select {
 		case d.out <- pkt:
 			count++
-			wgOutCount.Add(1)
+			d.outEnqueued.Add(1)
 		default:
 			// 队列满：丢弃单包，不阻塞 wireguard-go 的接收协程
-			wgOutDropped.Add(1)
+			d.outDropped.Add(1)
 		}
 	}
 	return count, nil
@@ -237,23 +244,80 @@ func WgDeliverInboundPacketOn(handle int32, pkt []byte) error {
 	}
 	select {
 	case d.in <- append([]byte(nil), pkt...):
+		d.inEnqueued.Add(1)
 		return nil
 	case <-d.closed:
 		return errors.New("sdbridge: device closed")
 	default:
+		d.inDropped.Add(1)
 		return errors.New("sdbridge: inbound queue full")
 	}
 }
 
-// 解密产出计数：Write 由 wireguard-go 收到并解密成功才会被调用，
-// 用它区分「对端没回包」和「回了但写不回系统」。
-var wgOutCount, wgOutDropped atomic.Int64
+// wgAllDevices 返回当前所有设备的快照（含句柄 0）。只用于统计，不创建设备。
+func wgAllDevices() []*wgPacketDevice {
+	wgDeviceMu.Lock()
+	defer wgDeviceMu.Unlock()
+	list := make([]*wgPacketDevice, 0, len(wgDevices)+1)
+	if wgGlobalDev != nil {
+		list = append(list, wgGlobalDev)
+	}
+	for _, d := range wgDevices {
+		list = append(list, d)
+	}
+	return list
+}
+
+// wgDeviceSnapshot 按句柄取设备但不创建；句柄不存在返回 nil。
+func wgDeviceSnapshot(handle int32) *wgPacketDevice {
+	wgDeviceMu.Lock()
+	defer wgDeviceMu.Unlock()
+	if handle == 0 {
+		return wgGlobalDev
+	}
+	return wgDevices[handle]
+}
 
 // WgDecryptedCount 已解密并投进 out 队列的包数（wireguard-go 解密成功才会累加）。
-func WgDecryptedCount() int64 { return wgOutCount.Load() }
+//
+// Write 由 wireguard-go 收到并解密成功才会被调用，用它区分「对端没回包」
+// 和「回了但写不回系统」。历史 API 无 handle 参数，这里对全部设备求和。
+func WgDecryptedCount() int64 {
+	var total int64
+	for _, d := range wgAllDevices() {
+		total += d.outEnqueued.Load()
+	}
+	return total
+}
 
-// WgDroppedCount out 队列满被丢弃的包数。
-func WgDroppedCount() int64 { return wgOutDropped.Load() }
+// WgDroppedCount out 队列满被丢弃的包数（全部设备求和，兼容旧 API）。
+func WgDroppedCount() int64 {
+	var total int64
+	for _, d := range wgAllDevices() {
+		total += d.outDropped.Load()
+	}
+	return total
+}
+
+// WgStatsOn 返回指定句柄设备的数据面计数（`key=value` 行）。
+//
+// 为什么要单独暴露：吞吐下降时首先要能区分「对端没回包」和「回了但队列满
+// 丢包」。队列满丢包目前是静默的（入方向的 error 在 Swift 侧只被采样日志
+// 消费），没有这组计数就无法归因。设备不存在返回空串，与 WgStatusOn 一致。
+func WgStatsOn(handle int32) string {
+	d := wgDeviceSnapshot(handle)
+	if d == nil {
+		return ""
+	}
+	return fmt.Sprintf(
+		"in_enqueued=%d\nin_dropped=%d\nin_queue=%d\n"+
+			"out_enqueued=%d\nout_dropped=%d\nout_queue=%d\n"+
+			"queue_depth=%d\n",
+		d.inEnqueued.Load(), d.inDropped.Load(), len(d.in),
+		d.outEnqueued.Load(), d.outDropped.Load(), len(d.out),
+		wgQueueDepth,
+	)
+}
 
 // WgReadOutboundPacket 阻塞取出一个已解密的裸 IP 包；设备关闭后返回 nil。
 func WgReadOutboundPacket() []byte { return WgReadOutboundPacketOn(0) }

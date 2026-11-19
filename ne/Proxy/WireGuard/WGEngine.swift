@@ -702,6 +702,19 @@ final class WGEngine: TunnelEngine {
         // 解密产出计数：区分「对端没回包」和「回了但没写回系统」。
         Diag.log("wg", "解密产出=\(TsbridgeWgDecryptedCount()) 队列丢弃=\(TsbridgeWgDroppedCount())")
 
+        // per-device 数据面计数：之前只有出方向、且是全局的，多节点时
+        // 「哪个节点在丢包」看不出来。入方向队列满目前是静默丢包，
+        // 这组计数是唯一能在线上看到它的地方。
+        let stats = Self.parseKV(TsbridgeWgStatsOn(handle))
+        if !stats.isEmpty {
+            Diag.log("wg", "数据面 in_enq=\(stats["in_enqueued"] ?? "?")"
+                    + " in_drop=\(stats["in_dropped"] ?? "?")"
+                    + " in_q=\(stats["in_queue"] ?? "?")"
+                    + " out_enq=\(stats["out_enqueued"] ?? "?")"
+                    + " out_drop=\(stats["out_dropped"] ?? "?")"
+                    + " out_q=\(stats["out_queue"] ?? "?")")
+        }
+
         let drained = TsbridgeWgDrainLog()
         guard !drained.isEmpty else { return }
         for line in drained.split(separator: "\n") {
@@ -737,6 +750,17 @@ final class WGEngine: TunnelEngine {
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         // App 侧解析 last_handshake_time_sec / rx_bytes / tx_bytes 的格式不变
         completion(TsbridgeWgStatus().data(using: .utf8))
+    }
+
+    /// 把 `key=value` 行（UAPI / WgStatsOn 风格）解析成字典。
+    static func parseKV(_ text: String) -> [String: String] {
+        guard !text.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            out[String(line[line.startIndex..<eq])] = String(line[line.index(after: eq)...])
+        }
+        return out
     }
 
     enum WGEngineError: LocalizedError {

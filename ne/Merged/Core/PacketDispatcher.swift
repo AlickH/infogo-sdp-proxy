@@ -100,6 +100,15 @@ final class PacketDispatcher {
     private(set) var outboundCount: UInt64 = 0
     private let counters = DispatchQueue(label: "sdp.dispatcher.counters", attributes: .concurrent)
 
+    /// 写回系统失败次数（per-engine）。
+    ///
+    /// `writePackets` 返回 false 表示系统把这个包静默丢弃了。排查吞吐/丢包时，
+    /// 它和 Go 侧的队列满丢包是两个独立的归因入口，必须分开计数：
+    /// 只看带宽分不清「引擎没产出」和「产出了但系统拒收」。
+    private var writeFailCounts: [String: Int] = [:]
+    private var writeFailReported: [String: Int] = [:]
+    private let writeFailLock = NSLock()
+
     init(flow: NEPacketTunnelFlow) { self.flow = flow }
 
     /// 运行中替换引擎集合（热更新）。
@@ -680,8 +689,33 @@ final class PacketDispatcher {
             // 而日志上看起来一切正常。
             let ok = self.flow.writePackets([restored], withProtocols: [af])
             if !ok {
+                self.bumpWriteFail(name)
                 Diag.log("outbound", "FAIL #\(seq) \(name) \(restored.count)B 写回被拒")
             }
+        }
+    }
+
+    /// 写回失败计数 +1。失败是冷路径，用锁即可，不进热路径原子操作。
+    private func bumpWriteFail(_ engine: String) {
+        writeFailLock.lock()
+        writeFailCounts[engine, default: 0] += 1
+        writeFailLock.unlock()
+    }
+
+    /// 周期诊断：只打印自上次以来的增量，避免每 2 秒刷同一行。
+    func logWriteFailures() {
+        writeFailLock.lock()
+        var deltas: [(String, Int)] = []
+        for (engine, total) in writeFailCounts {
+            let seen = writeFailReported[engine] ?? 0
+            if total > seen {
+                deltas.append((engine, total - seen))
+                writeFailReported[engine] = total
+            }
+        }
+        writeFailLock.unlock()
+        for (engine, delta) in deltas.sorted(by: { $0.0 < $1.0 }) {
+            Diag.log("flow", "writePackets 失败 engine=\(engine) +\(delta)")
         }
     }
 

@@ -319,6 +319,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             }
             self.refreshRuleTable()
             self.dispatcher?.sweepFakeIPs()
+            // 写回系统失败（writePackets 返回 false）只能在这里看到：
+            // 它发生在分类器里，不在任何引擎的 logStatus 路径上。
+            self.dispatcher?.logWriteFailures()
             // 延迟探测：每 30 秒一次（这里每 2 秒进来，用计数控制）
         }
         diagTimer?.resume()
