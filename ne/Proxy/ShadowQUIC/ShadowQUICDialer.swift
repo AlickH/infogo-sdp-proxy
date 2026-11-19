@@ -6,9 +6,12 @@ import Foundation
 /// 握手完成前会把请求排队），每条 TCP 流对应一条 QUIC 流。连接失效
 /// （usable == false）时下一次拨号自动重建。
 ///
-/// 协议：TCP 是流首字节 0x01 + SOCKS5 地址；UDP 走 0x04 关联（控制流
-/// 「地址 + id」映射，数据用单向流）。QUIC 由 SwiftQUIC 承载，JLS 认证由
-/// QUICJLSHandshakeProvider 在握手层完成。
+/// 协议：TCP 是流首字节 0x01 + SOCKS5 地址；UDP 关联按 mihomo 语义有两种：
+///   - 默认（`udp-over-stream` 未设/false）：CommandAssociateDatagram 0x03，
+///     数据走 QUIC DATAGRAM（载荷前 u16 id）；
+///   - `udp-over-stream: true`：CommandAssociateStream 0x04，控制流「地址 + id」
+///     映射，数据走单向流（u16 id 头 + 每包 u16 len + payload）。
+/// QUIC 由 SwiftQUIC 承载，JLS 认证由 QUICJLSHandshakeProvider 在握手层完成。
 final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["shadowquic"] }
 
@@ -26,6 +29,13 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private let congestionControl: QUICCongestionControlKind
     private let zeroRTT: Bool
     private let configError: String?
+    /// true = UDP over stream（CommandAssociateStream 0x04）；
+    /// false = QUIC DATAGRAM（CommandAssociateDatagram 0x03，mihomo 默认）。
+    private let udpOverStream: Bool
+    /// 本端接收 DATAGRAM 帧上限（transport parameter，mihomo 同名选项默认 1400）。
+    private let maxDatagramFrameSize: UInt64
+    /// 最近一次 UDP transport 创建失败的原因（自检/诊断用）。
+    private var udpFailure: String?
 
     /// TLS session ticket 缓存：App Group 容器内落盘，进程重启后仍可 0-RTT。
     /// 自检通过 `SDP_SHADOWQUIC_SESSION_DIR` 指定目录；容器不可用时退内存池。
@@ -54,7 +64,16 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     /// UDP 关联的 id 与传输对象。id 在一条 QUIC 连接内全局唯一。
     private var nextUDPID: UInt16 = 0
     private var udpRegistry: [UInt16: (conn: ShadowQUICConnection,
-                                       transport: ShadowQUICUDPTransport)] = [:]
+                                       transport: UDPFlowTransport)] = [:]
+    /// udp-over-stream 下行单向流的首 2 字节 id 是服务端分配的 id（不是
+    /// 客户端的关联 id），按控制流通告的映射路由到对应关联。
+    private var streamRoutes: [UInt16: (conn: ShadowQUICConnection,
+                                        clientID: UInt16,
+                                        transport: ShadowQUICUDPTransport)] = [:]
+    /// 下行单向流可能比控制流映射先到（两条流独立排序）：按服务端 id 暂存，
+    /// 等控制流通告后交付（与 mihomo 客户端 waitRecvTarget 的语义一致）。
+    private var pendingUniStreams: [UInt16: [(conn: ShadowQUICConnection,
+                                              stream: SwiftQUICStream)]] = [:]
     private var uniHandlerConnection: ShadowQUICConnection?
 
     init(name: String, config: [String: String],
@@ -69,6 +88,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let keepAlive = UInt64((config["keep-alive-interval"] ?? "")
             .trimmingCharacters(in: .whitespaces)) ?? 0
         let zeroRTT = config.bool("zero-rtt")
+        let udpOptions = Self.parseUDPOptions(config)
         let upRaw = (config["up"] ?? "").trimmingCharacters(in: .whitespaces)
         let downRaw = (config["down"] ?? "").trimmingCharacters(in: .whitespaces)
         let up = Self.bandwidth(upRaw)
@@ -98,6 +118,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                 error = "shadowquic congestion-controller=newreno 与 up/down 冲突"
             }
         }
+        if let udpError = udpOptions.error {
+            error = udpError
+        }
 
         var congestionControl = cc ?? .newReno
         if (up > 0 && down > 0) || cc == .brutal {
@@ -115,6 +138,8 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         self.downBps = down
         self.congestionControl = congestionControl
         self.zeroRTT = zeroRTT
+        self.udpOverStream = udpOptions.overStream
+        self.maxDatagramFrameSize = udpOptions.maxDatagramFrameSize
         self.configError = error
     }
 
@@ -141,7 +166,45 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         } else if ccRaw == "brutal" {
             return false
         }
+        if Self.parseUDPOptions(config).error != nil { return false }
         return true
+    }
+
+    /// 解析与 mihomo `adapter/outbound/shadowquic.go` 对齐的 UDP 选项：
+    ///   - `udp-over-stream`（bool，默认 false）：false = QUIC DATAGRAM（0x03），
+    ///     true = UDP over stream（0x04）；
+    ///   - `max-datagram-frame-size`（int，默认 1400，与 mihomo 一致）：本端
+    ///     接收 DATAGRAM 帧上限，写进 transport parameter。
+    /// 非法值/不存在的 `datagram` 开关都返回明确错误，不静默忽略。
+    private static func parseUDPOptions(_ config: [String: String])
+        -> (overStream: Bool, maxDatagramFrameSize: UInt64, error: String?) {
+        if config["datagram"] != nil {
+            return (false, 1400, "shadowquic 没有 datagram 开关：DATAGRAM 是默认模式，"
+                + "要改回 UDP over stream 请设 udp-over-stream: true")
+        }
+        let overStreamRaw = (config["udp-over-stream"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let overStream: Bool
+        switch overStreamRaw {
+        case "", "false", "0", "no":
+            overStream = false
+        case "true", "1", "yes":
+            overStream = true
+        default:
+            return (false, 1400, "shadowquic udp-over-stream 取值无效: \(overStreamRaw)"
+                + "（可选 true / false）")
+        }
+        let frameRaw = (config["max-datagram-frame-size"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        var maxDatagramFrameSize: UInt64 = 1400
+        if !frameRaw.isEmpty {
+            guard let value = Int(frameRaw), value > 0, value <= 65535 else {
+                return (overStream, 1400, "shadowquic max-datagram-frame-size 取值无效: "
+                    + "\(frameRaw)（1...65535 的整数，0/空表示默认 1400）")
+            }
+            maxDatagramFrameSize = UInt64(value)
+        }
+        return (overStream, maxDatagramFrameSize, nil)
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -171,29 +234,125 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil else { return nil }
         let conn = preparedConnection()
-        installUniHandler(for: conn)
+        if udpOverStream {
+            // udp-over-stream 的下行是服务端新开的单向流（首 2 字节 id），
+            // 必须装 uni stream handler 才能分发；DATAGRAM 模式走连接级
+            // 数据报路由器，不需要单向流。
+            installUniHandler(for: conn)
+        }
         lock.lock()
         nextUDPID &+= 1
         if nextUDPID == 0 { nextUDPID = 1 }
         let id = nextUDPID
         lock.unlock()
-        guard let transport = ShadowQUICUDPTransport.make(
-            conn: conn, id: id, host: host, port: port,
-            onClose: { [weak self] in self?.removeUDP(id: id) }) else {
+        let onClose: () -> Void = { [weak self] in self?.removeUDP(id: id) }
+        let transport: UDPFlowTransport?
+        if udpOverStream {
+            transport = ShadowQUICUDPTransport.make(
+                conn: conn, id: id, host: host, port: port,
+                onServerID: { [weak self] serverID in
+                    self?.registerStreamServerID(serverID, clientID: id)
+                },
+                onClose: onClose)
+        } else {
+            transport = ShadowQUICDatagramTransport.make(
+                conn: conn, id: id, host: host, port: port, onClose: onClose)
+        }
+        guard let transport else {
+            let message = "shadowquic UDP transport 创建失败（"
+                + (udpOverStream ? "udp-over-stream" : "DATAGRAM") + " 模式）"
+            lock.lock()
+            udpFailure = message
+            lock.unlock()
+            SDPDialerLog.log(message)
             return nil
         }
         lock.lock()
+        udpFailure = nil
         udpRegistry[id] = (conn, transport)
         lock.unlock()
-        SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port)")
+        SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port)"
+            + " mode=\(udpOverStream ? "udp-over-stream" : "datagram")")
         _ = queue
         return transport
+    }
+
+    /// 自检/诊断：最近一次 UDP transport 创建失败的原因。
+    func lastUDPFailure() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return udpFailure
+    }
+
+    /// 自检/诊断：当前连接协商出的 DATAGRAM 载荷上限（含 2B id 头）。
+    /// 0 表示对端没有启用 DATAGRAM。
+    func datagramFramePayloadLimit() -> Int {
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        return conn?.datagramPayloadLimit ?? 0
+    }
+
+    /// 自检/诊断：收到但无匹配关联的数据报数量。
+    func unknownDatagramCount() -> Int {
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        return conn?.unknownDatagramCount ?? 0
+    }
+
+    /// 服务端在控制流上通告「回包 id」后，把该 id 路由到对应关联。
+    private func registerStreamServerID(_ serverID: UInt16, clientID: UInt16) {
+        lock.lock()
+        guard let entry = udpRegistry[clientID],
+              let streamTransport = entry.transport as? ShadowQUICUDPTransport else {
+            // 关联刚建立就收到映射时 registry 可能还没写入；正常流程下
+            // 映射只会在客户端发出首个报文后出现，registry 已就绪。
+            lock.unlock()
+            SDPDialerLog.log("shadowquic udp 下行映射 id=\(serverID)"
+                + " 找不到关联 \(clientID)")
+            return
+        }
+        streamRoutes[serverID] = (entry.conn, clientID, streamTransport)
+        let pending = pendingUniStreams.removeValue(forKey: serverID) ?? []
+        lock.unlock()
+        for item in pending where item.conn === entry.conn {
+            SDPDialerLog.log("shadowquic udp 下行流 id=\(serverID) 等映射后交付")
+            streamTransport.attachIncoming(item.stream)
+        }
     }
 
     private func removeUDP(id: UInt16) {
         lock.lock()
         udpRegistry.removeValue(forKey: id)
+        for (serverID, route) in streamRoutes where route.clientID == id {
+            streamRoutes.removeValue(forKey: serverID)
+        }
         lock.unlock()
+    }
+
+    /// 放弃一条连接时，把它名下「等控制流映射」的下行流一并取消。
+    /// 调用方必须持有 lock；返回需要在解锁后 cancel 的流。
+    private func takePendingStreamsLocked(
+        for conn: ShadowQUICConnection
+    ) -> [SwiftQUICStream] {
+        var orphaned: [SwiftQUICStream] = []
+        for serverID in Array(pendingUniStreams.keys) {
+            let items = pendingUniStreams[serverID] ?? []
+            var kept: [(conn: ShadowQUICConnection, stream: SwiftQUICStream)] = []
+            for item in items {
+                if item.conn === conn {
+                    orphaned.append(item.stream)
+                } else {
+                    kept.append(item)
+                }
+            }
+            if kept.isEmpty {
+                pendingUniStreams.removeValue(forKey: serverID)
+            } else {
+                pendingUniStreams[serverID] = kept
+            }
+        }
+        return orphaned
     }
 
     /// 服务端为 UDP 目标新开的单向流：首 2 字节是 id，按 id 交给对应传输。
@@ -234,12 +393,22 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                 let bytes = [UInt8](buffer as Data)
                 let id = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
                 self.lock.lock()
-                let entry = self.udpRegistry[id]
-                self.lock.unlock()
+                let entry = self.streamRoutes[id]
                 if let entry, entry.conn === conn {
+                    self.lock.unlock()
                     entry.transport.attachIncoming(stream)
                 } else {
-                    stream.cancel()
+                    // 映射还没读到：暂存有限条，等控制流映射到达后交付。
+                    var waiting = self.pendingUniStreams[id] ?? []
+                    if waiting.count < 16 {
+                        waiting.append((conn, stream))
+                        self.pendingUniStreams[id] = waiting
+                        self.lock.unlock()
+                        SDPDialerLog.log("shadowquic udp 下行流 id=\(id) 先到，等待控制流映射")
+                    } else {
+                        self.lock.unlock()
+                        stream.cancel()
+                    }
                 }
             }
         }
@@ -256,7 +425,8 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                                          upBps: upBps, downBps: downBps,
                                          congestionControl: congestionControl,
                                          sessionCache: Self.sessionCache,
-                                         enableEarlyData: zeroRTT)
+                                         enableEarlyData: zeroRTT,
+                                         maxDatagramFrameSize: maxDatagramFrameSize)
         if keepAliveMillis > 0 {
             fresh.setKeepAliveInterval(keepAliveMillis)
         }
@@ -267,7 +437,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
     private func discard(_ conn: ShadowQUICConnection) {
         lock.lock()
         if connection === conn { connection = nil }
+        let orphaned = takePendingStreamsLocked(for: conn)
         lock.unlock()
+        for stream in orphaned { stream.cancel() }
     }
 
     /// 自检/诊断用：当前连接的 QUIC 统计；未建连时为 nil。
@@ -284,7 +456,10 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let conn = connection
         connection = nil
         udpRegistry.removeAll()
+        streamRoutes.removeAll()
+        let orphaned = conn.map { takePendingStreamsLocked(for: $0) } ?? []
         lock.unlock()
+        for stream in orphaned { stream.cancel() }
         conn?.cancel()
     }
 

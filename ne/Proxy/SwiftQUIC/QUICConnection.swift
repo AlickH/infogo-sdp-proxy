@@ -138,6 +138,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var qlogPath: String?
         /// 单个 UDP 数据报的目标上限（QUIC 要求至少 1200）。
         var maxDatagramSize: Int = 1200
+        /// 本端接收 DATAGRAM 帧的上限，写进 transport parameter
+        /// `max_datagram_frame_size`（RFC 9221 §3）。0 表示不接收 DATAGRAM。
+        var maxDatagramFrameSize: UInt64 = 65535
         /// 本端接收窗口。
         var initialMaxData: UInt64 = 4 * 1024 * 1024
         var initialMaxStreamData: UInt64 = 1024 * 1024
@@ -1269,6 +1272,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         parameters.initialMaxStreamDataBidiLocal = configuration.initialMaxStreamData
         parameters.initialMaxStreamDataBidiRemote = configuration.initialMaxStreamData
         parameters.initialMaxStreamDataUni = configuration.initialMaxStreamData
+        parameters.maxDatagramFrameSize = configuration.maxDatagramFrameSize
         if role == .server {
             // 服务端必须回显客户端首个 Initial 的 DCID（RFC 9000 §7.3）。
             parameters.originalDestinationConnectionID = originalDestinationConnectionID

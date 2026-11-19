@@ -1,96 +1,61 @@
 import Foundation
 
-/// ShadowQuic 的 UDP 承载（`CommandAssociateStream`，0x04）。
+/// ShadowQuic UDP 的两种承载。协议依据：mihomo `transport/shadowquic`（v1.19.34）。
 ///
-/// 控制流（双向）写「SOCKS5 目标地址 + u16 id」；数据走单向流：
+/// 公共部分：一条双向控制流承载「SOCKS5 目标地址 + u16 id」映射
+/// （`WriteUDPControl` / `ReadUDPControl`），关联命令字决定数据走哪条路：
 ///
-///     客户端 → 服务端：u16 id 头，之后每包 u16 len + payload
-///     服务端 → 客户端：服务端为每个目标新开一条单向流，首 2 字节是 id，
-///                      之后同样是 u16 len + payload
+///   - `CommandAssociateDatagram`（0x03，mihomo 默认）：数据走 QUIC DATAGRAM
+///     （RFC 9221），载荷 = u16 大端 id + UDP payload（`EncodeDatagram`）；
+///   - `CommandAssociateStream`（0x04，`udp-over-stream: true`）：每个方向各开
+///     单向流，首 2 字节是 id，之后每包 `u16 len + payload`
+///     （`WritePacketStreamHeader` / `WritePacketStreamPayload`）。
 ///
-/// 与 mihomo transport/shadowquic 的 udpModeStream 一致；DATAGRAM 模式
-/// 不在原生实现范围内（服务端默认 stream 模式）。
-final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
-    let id: UInt16
-    private let conn: ShadowQUICConnection
-    private let control: SwiftQUICStream
-    private let dataStream: SwiftQUICStream
-    private let targetHost: String
-    private let targetPort: UInt16
-    private let onClose: () -> Void
+/// 控制流上的映射两个方向都有：客户端写「目标地址 + 自己发送用的 id」，
+/// 服务端写「目标地址 + 服务端回包用的 id」。DATAGRAM 模式下回包 id 必须先
+/// 经控制流通告，客户端据此把数据报分发给对应关联。
 
-    private let state = NSCondition()
-    private var replies: [Data] = []
-    private var closed = false
-    private var incoming: SwiftQUICStream?
-    private let readQueue = DispatchQueue(label: "shadowquic.udp.read")
-    private let sendLock = NSLock()
-
-    private init(conn: ShadowQUICConnection, control: SwiftQUICStream,
-                 dataStream: SwiftQUICStream, id: UInt16,
-                 host: String, port: UInt16, onClose: @escaping () -> Void) {
-        self.conn = conn
-        self.control = control
-        self.dataStream = dataStream
-        self.id = id
-        self.targetHost = host
-        self.targetPort = port
-        self.onClose = onClose
+/// 基于回调的 SwiftQUICStream 的同步读写工具（控制流/单向流都在专用线程串行使用）。
+private enum SQStreamIO {
+    /// 打开 UDP 关联控制流（command 0x03/0x04 + UnspecifiedAddr 0.0.0.0:0）。
+    static func openAssociation(_ conn: ShadowQUICConnection,
+                                overStream: Bool) -> SwiftQUICStream? {
+        syncOpen({ completion in
+            conn.openUDPAssociation(overStream: overStream, completion: completion)
+        }, label: "控制流")
     }
 
-    /// 建立关联：控制流 + 上行单向流，并写入目标地址映射与 id 头。
-    static func make(conn: ShadowQUICConnection, id: UInt16, host: String, port: UInt16,
-                     onClose: @escaping () -> Void) -> ShadowQUICUDPTransport? {
-        guard let control = open(conn, association: true),
-              let dataStream = open(conn, association: false) else { return nil }
-        let transport = ShadowQUICUDPTransport(
-            conn: conn, control: control, dataStream: dataStream, id: id,
-            host: host, port: port, onClose: onClose)
-        guard transport.writeControl(host: host, port: port) else {
-            control.cancel()
-            dataStream.cancel()
-            return nil
-        }
-        var header = Data()
-        header.append(UInt8(id >> 8))
-        header.append(UInt8(id & 0xFF))
-        if let error = syncSend(dataStream, header) {
-            SDPDialerLog.log("shadowquic udp id 头写入失败: \(error)")
-            control.cancel()
-            dataStream.cancel()
-            return nil
-        }
-        return transport
+    /// 打开客户端→服务端的单向流（udp-over-stream 数据流）。
+    static func openUniStream(_ conn: ShadowQUICConnection) -> SwiftQUICStream? {
+        syncOpen({ completion in conn.openUniStream(completion: completion) },
+                 label: "单向流")
     }
 
-    private static func open(_ conn: ShadowQUICConnection,
-                             association: Bool) -> SwiftQUICStream? {
+    private static func syncOpen(
+        _ start: (@escaping (SwiftQUICStream?, Error?) -> Void) -> Void,
+        label: String
+    ) -> SwiftQUICStream? {
         let sem = DispatchSemaphore(value: 0)
-        let box = SQBox<(SwiftQUICStream?, Error?)>((nil, nil))
-        let completion: (SwiftQUICStream?, Error?) -> Void = { stream, error in
+        let box = SQStreamBox<(SwiftQUICStream?, Error?)>((nil, nil))
+        start { stream, error in
             box.set((stream, error))
             sem.signal()
         }
-        if association {
-            conn.openAssociation(completion: completion)
-        } else {
-            conn.openUniStream(completion: completion)
-        }
         guard sem.wait(timeout: .now() + 20) == .success else {
-            SDPDialerLog.log("shadowquic udp 打开\(association ? "控制流" : "单向流")超时")
+            SDPDialerLog.log("shadowquic udp 打开\(label)超时")
             return nil
         }
         let (stream, error) = box.get
         if let error {
-            SDPDialerLog.log("shadowquic udp 打开流失败: \(error.localizedDescription)")
+            SDPDialerLog.log("shadowquic udp 打开\(label)失败: \(error.localizedDescription)")
         }
         return stream
     }
 
-    private static func syncSend(_ stream: SwiftQUICStream, _ data: Data,
-                                 timeout: TimeInterval = 15) -> Error? {
+    static func send(_ stream: SwiftQUICStream, _ data: Data,
+                     timeout: TimeInterval = 15) -> Error? {
         let sem = DispatchSemaphore(value: 0)
-        let box = SQBox<Error?>(nil)
+        let box = SQStreamBox<Error?>(nil)
         stream.send(data) { error in
             box.set(error)
             sem.signal()
@@ -101,6 +66,161 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         return box.get
     }
 
+    static func readExactly(_ stream: SwiftQUICStream, _ n: Int) -> Data? {
+        guard n > 0 else { return Data() }
+        var out = Data()
+        while out.count < n {
+            let sem = DispatchSemaphore(value: 0)
+            let box = SQStreamBox<(Data?, Bool, Error?)>((nil, false, nil))
+            stream.receive(maximumLength: n - out.count) { data, eof, error in
+                box.set((data, eof, error))
+                sem.signal()
+            }
+            sem.wait()
+            let (data, eof, error) = box.get
+            if error != nil { return nil }
+            if let data, !data.isEmpty {
+                out.append(data)
+                continue
+            }
+            if eof { return nil }
+        }
+        return out
+    }
+
+    /// 从控制流读一个 SOCKS5 地址（ATYP + 地址 + 端口），返回 "host:port"。
+    static func readSocksAddress(_ stream: SwiftQUICStream) -> String? {
+        guard let atypData = readExactly(stream, 1) else { return nil }
+        let atyp = [UInt8](atypData)[0]
+        let host: String
+        switch atyp {
+        case 0x01:
+            guard let raw = readExactly(stream, 4) else { return nil }
+            host = [UInt8](raw).map(String.init).joined(separator: ".")
+        case 0x03:
+            guard let lengthData = readExactly(stream, 1) else { return nil }
+            let length = Int([UInt8](lengthData)[0])
+            guard let raw = readExactly(stream, length),
+                  let text = String(data: raw, encoding: .utf8) else { return nil }
+            host = text
+        case 0x04:
+            guard let raw = readExactly(stream, 16) else { return nil }
+            var addr = in6_addr()
+            withUnsafeMutableBytes(of: &addr) { $0.copyBytes(from: raw) }
+            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN))
+            host = String(cString: buffer)
+        default:
+            return nil
+        }
+        guard let portBytes = readExactly(stream, 2) else { return nil }
+        let port = Int(portBytes[portBytes.startIndex]) << 8
+            | Int(portBytes[portBytes.startIndex + 1])
+        return host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+    }
+}
+
+// MARK: - udp-over-stream（CommandAssociateStream 0x04）
+
+/// ShadowQuic 的 UDP over stream 承载（`CommandAssociateStream`，0x04）。
+///
+/// 控制流（双向）写「SOCKS5 目标地址 + u16 id」；数据走单向流：
+///
+///     客户端 → 服务端：u16 id 头，之后每包 u16 len + payload
+///     服务端 → 客户端：服务端为每个目标新开一条单向流，首 2 字节是 id，
+///                      之后同样是 u16 len + payload
+///
+/// 与 mihomo `udpModeStream`（`udp-over-stream: true`）一致。
+final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    let id: UInt16
+    private let conn: ShadowQUICConnection
+    private let control: SwiftQUICStream
+    private let dataStream: SwiftQUICStream
+    private let targetHost: String
+    private let targetPort: UInt16
+    /// 控制流读到服务端回包 id 时回调（服务端为下行单向流分配的 id）。
+    private let onServerID: (UInt16) -> Void
+    private let onClose: () -> Void
+
+    private let state = NSCondition()
+    private var replies: [Data] = []
+    private var closed = false
+    private var incoming: SwiftQUICStream?
+    private let readQueue = DispatchQueue(label: "shadowquic.udp.read")
+    /// 控制流读取是长期阻塞循环，必须和数据流读取分开队列，
+    /// 否则 attachIncoming 排在同一条串行队列上永远轮不到。
+    private let controlQueue = DispatchQueue(label: "shadowquic.udp.control")
+    private let sendLock = NSLock()
+
+    private init(conn: ShadowQUICConnection, control: SwiftQUICStream,
+                 dataStream: SwiftQUICStream, id: UInt16,
+                 host: String, port: UInt16,
+                 onServerID: @escaping (UInt16) -> Void,
+                 onClose: @escaping () -> Void) {
+        self.conn = conn
+        self.control = control
+        self.dataStream = dataStream
+        self.id = id
+        self.targetHost = host
+        self.targetPort = port
+        self.onServerID = onServerID
+        self.onClose = onClose
+    }
+
+    /// 建立关联：控制流 + 上行单向流，并写入目标地址映射与 id 头。
+    static func make(conn: ShadowQUICConnection, id: UInt16, host: String, port: UInt16,
+                     onServerID: @escaping (UInt16) -> Void,
+                     onClose: @escaping () -> Void) -> ShadowQUICUDPTransport? {
+        guard let control = SQStreamIO.openAssociation(conn, overStream: true),
+              let dataStream = SQStreamIO.openUniStream(conn) else { return nil }
+        let transport = ShadowQUICUDPTransport(
+            conn: conn, control: control, dataStream: dataStream, id: id,
+            host: host, port: port, onServerID: onServerID, onClose: onClose)
+        guard transport.writeControl(host: host, port: port) else {
+            control.cancel()
+            dataStream.cancel()
+            return nil
+        }
+        var header = Data()
+        header.append(UInt8(id >> 8))
+        header.append(UInt8(id & 0xFF))
+        if let error = SQStreamIO.send(dataStream, header) {
+            SDPDialerLog.log("shadowquic udp id 头写入失败: \(error)")
+            control.cancel()
+            dataStream.cancel()
+            return nil
+        }
+        transport.startControlRead()
+        return transport
+    }
+
+    /// 读控制流：服务端为下行单向流分配 id 时先写「目标地址 + u16 id」。
+    /// 不读的话，下行单向流首个 id 是服务端自己的 id，客户端无从对应。
+    private func startControlRead() {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            while true {
+                guard let address = SQStreamIO.readSocksAddress(self.control),
+                      let idBytes = SQStreamIO.readExactly(self.control, 2) else { break }
+                let bytes = [UInt8](idBytes)
+                let serverID = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+                self.state.lock()
+                let isClosed = self.closed
+                self.state.unlock()
+                if isClosed { return }
+                let expected = "\(self.targetHost):\(self.targetPort)"
+                if address != expected {
+                    SDPDialerLog.log("shadowquic udp 回包地址 \(address)"
+                        + " 与关联目标 \(expected) 不一致，仍按关联目标交付")
+                }
+                SDPDialerLog.log("shadowquic udp 下行映射 id=\(serverID) \(address)")
+                self.onServerID(serverID)
+            }
+            // 控制流结束：服务端关闭关联/连接断开，唤醒 receive() 收尾。
+            self.close()
+        }
+    }
+
     private func writeControl(host: String, port: UInt16) -> Bool {
         guard let address = SOCKS5Address.encode(host: host, port: port) else {
             return false
@@ -108,7 +228,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         var frame = Data(address)
         frame.append(UInt8(id >> 8))
         frame.append(UInt8(id & 0xFF))
-        if let error = ShadowQUICUDPTransport.syncSend(control, frame) {
+        if let error = SQStreamIO.send(control, frame) {
             SDPDialerLog.log("shadowquic udp 控制帧写入失败: \(error)")
             return false
         }
@@ -131,7 +251,7 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         frame.append(payload)
         sendLock.lock()
         defer { sendLock.unlock() }
-        if let error = ShadowQUICUDPTransport.syncSend(dataStream, frame, timeout: 10) {
+        if let error = SQStreamIO.send(dataStream, frame, timeout: 10) {
             fail(error)
             return error
         }
@@ -188,10 +308,10 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     private func readLoop(_ stream: SwiftQUICStream) {
         while true {
-            guard let lengthBytes = readExactly(stream, 2) else { break }
+            guard let lengthBytes = SQStreamIO.readExactly(stream, 2) else { break }
             let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
                 | Int(lengthBytes[lengthBytes.startIndex + 1])
-            guard let payload = readExactly(stream, length) else { break }
+            guard let payload = SQStreamIO.readExactly(stream, length) else { break }
             state.lock()
             if closed {
                 state.unlock()
@@ -205,28 +325,6 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         close()
     }
 
-    private func readExactly(_ stream: SwiftQUICStream, _ n: Int) -> Data? {
-        guard n > 0 else { return Data() }
-        var out = Data()
-        while out.count < n {
-            let sem = DispatchSemaphore(value: 0)
-            let box = SQBox<(Data?, Bool, Error?)>((nil, false, nil))
-            stream.receive(maximumLength: n - out.count) { data, eof, error in
-                box.set((data, eof, error))
-                sem.signal()
-            }
-            sem.wait()
-            let (data, eof, error) = box.get
-            if error != nil { return nil }
-            if let data, !data.isEmpty {
-                out.append(data)
-                continue
-            }
-            if eof { return nil }
-        }
-        return out
-    }
-
     private var isClosed: Bool {
         state.lock(); defer { state.unlock() }
         return closed
@@ -236,11 +334,237 @@ final class ShadowQUICUDPTransport: UDPFlowTransport, @unchecked Sendable {
         SDPDialerLog.log("shadowquic udp 失败: \(error)")
         close()
     }
+}
 
+// MARK: - DATAGRAM（CommandAssociateDatagram 0x03）
+
+/// ShadowQuic 的 QUIC DATAGRAM 承载（`CommandAssociateDatagram`，0x03）。
+///
+/// 控制流（双向）写「SOCKS5 目标地址 + u16 id」：
+///   - 客户端写自己发送用的 id，随后发 DATAGRAM = u16 id + payload；
+///   - 服务端回包前先把「目标地址 + 服务端回包 id」写回控制流，再发 DATAGRAM。
+///
+/// DATAGRAM 不可靠、不分片：载荷超过协商的 `max_datagram_frame_size`
+/// （RFC 9221 transport parameter）时明确报错，与上游 quic-go 的
+/// `DatagramTooLargeError` 语义一致，不做截断或应用层分片。
+final class ShadowQUICDatagramTransport: UDPFlowTransport, @unchecked Sendable {
+    let id: UInt16
+    private let conn: ShadowQUICConnection
+    private let control: SwiftQUICStream
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let onClose: () -> Void
+    /// 单个 UDP payload 的上限（已扣掉 u16 id 头）。
+    let maxPayloadSize: Int
+
+    private let state = NSCondition()
+    private var replies: [Data] = []
+    private var closed = false
+    /// 服务端分配的回包 id（控制流上通告），关闭时全部注销。
+    private var routeIDs: Set<UInt16> = []
+    private let controlQueue = DispatchQueue(label: "shadowquic.udp.datagram.control")
+    private let sendLock = NSLock()
+
+    private init(conn: ShadowQUICConnection, control: SwiftQUICStream, id: UInt16,
+                 host: String, port: UInt16, maxPayloadSize: Int,
+                 onClose: @escaping () -> Void) {
+        self.conn = conn
+        self.control = control
+        self.id = id
+        self.targetHost = host
+        self.targetPort = port
+        self.maxPayloadSize = maxPayloadSize
+        self.onClose = onClose
+    }
+
+    /// 建立 DATAGRAM 关联。对端没有启用 DATAGRAM 时返回 nil 并记录原因
+    /// （调用方拿不到 transport 会立即失败，不会挂死）。
+    static func make(conn: ShadowQUICConnection, id: UInt16, host: String,
+                     port: UInt16, onClose: @escaping () -> Void)
+        -> ShadowQUICDatagramTransport? {
+        // 上限来自对端 transport parameter，必须等握手完成才可信。
+        if let error = conn.waitForHandshake() {
+            SDPDialerLog.log("shadowquic DATAGRAM 不可用：\(error.localizedDescription)")
+            return nil
+        }
+        let frameLimit = conn.datagramPayloadLimit
+        guard frameLimit > 0 else {
+            SDPDialerLog.log("shadowquic DATAGRAM 不可用：服务端未启用 DATAGRAM"
+                + "（transport parameter max_datagram_frame_size=0），"
+                + "需要服务端 EnableDatagrams 或改用 udp-over-stream=true")
+            return nil
+        }
+        guard frameLimit > 2 else {
+            SDPDialerLog.log("shadowquic DATAGRAM 不可用：对端 frame 上限 \(frameLimit)B"
+                + " 放不下 u16 id 头")
+            return nil
+        }
+        guard let control = SQStreamIO.openAssociation(conn, overStream: false) else {
+            return nil
+        }
+        let transport = ShadowQUICDatagramTransport(
+            conn: conn, control: control, id: id, host: host, port: port,
+            maxPayloadSize: frameLimit - 2, onClose: onClose)
+        guard transport.writeControl(host: host, port: port) else {
+            control.cancel()
+            return nil
+        }
+        transport.startControlRead()
+        return transport
+    }
+
+    private func writeControl(host: String, port: UInt16) -> Bool {
+        guard let address = SOCKS5Address.encode(host: host, port: port) else {
+            return false
+        }
+        var frame = Data(address)
+        frame.append(UInt8(id >> 8))
+        frame.append(UInt8(id & 0xFF))
+        if let error = SQStreamIO.send(control, frame) {
+            SDPDialerLog.log("shadowquic DATAGRAM 控制帧写入失败: \(error)")
+            return false
+        }
+        return true
+    }
+
+    // MARK: UDPFlowTransport
+
+    func send(_ payload: Data, host: String, port: UInt16) -> Error? {
+        if host != targetHost || port != targetPort {
+            return DialerError.badConfig("shadowquic UDP 目标与关联不一致")
+        }
+        guard payload.count <= maxPayloadSize else {
+            let message = "shadowquic DATAGRAM 载荷 \(payload.count)B 超过协商上限"
+                + " \(maxPayloadSize)B（u16 id 头 2B + payload；"
+                + "DATAGRAM 必须放进单个 QUIC 包，协议不分片，不做截断）"
+            SDPDialerLog.log(message)
+            return DialerError.transport(message)
+        }
+        if isClosed { return nil }
+        var frame = Data()
+        frame.reserveCapacity(payload.count + 2)
+        frame.append(UInt8(id >> 8))
+        frame.append(UInt8(id & 0xFF))
+        frame.append(payload)
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let sem = DispatchSemaphore(value: 0)
+        let box = SQStreamBox<Error?>(nil)
+        conn.sendDatagram(frame) { error in
+            box.set(error)
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            fail(DialerError.transport("shadowquic DATAGRAM 发送超时"))
+            return DialerError.transport("shadowquic DATAGRAM 发送超时")
+        }
+        if let error = box.get {
+            fail(error)
+            return error
+        }
+        return nil
+    }
+
+    func receive() -> (payload: Data, address: String)? {
+        state.lock()
+        while replies.isEmpty && !closed {
+            state.wait()
+        }
+        if replies.isEmpty {
+            state.unlock()
+            return nil
+        }
+        let payload = replies.removeFirst()
+        state.unlock()
+        return (payload, "\(targetHost):\(targetPort)")
+    }
+
+    func close() {
+        state.lock()
+        if closed {
+            state.unlock()
+            return
+        }
+        closed = true
+        let ids = routeIDs
+        routeIDs.removeAll()
+        state.broadcast()
+        state.unlock()
+        for routeID in ids {
+            conn.unregisterDatagramRoute(id: routeID)
+        }
+        control.cancel()
+        onClose()
+    }
+
+    // MARK: 下行
+
+    /// 控制流读取循环：服务端每发一个新目标回包，先写「地址 + u16 id」。
+    /// 读到后把该 id 注册到连接级 DATAGRAM 路由器。
+    private func startControlRead() {
+        controlQueue.async { [weak self] in
+            self?.readControlLoop()
+        }
+    }
+
+    private func readControlLoop() {
+        while true {
+            guard let address = SQStreamIO.readSocksAddress(control),
+                  let idBytes = SQStreamIO.readExactly(control, 2) else { break }
+            let bytes = [UInt8](idBytes)
+            let serverID = UInt16(bytes[0]) << 8 | UInt16(bytes[1])
+            state.lock()
+            if closed {
+                state.unlock()
+                return
+            }
+            routeIDs.insert(serverID)
+            state.unlock()
+            let expected = "\(targetHost):\(targetPort)"
+            if address != expected {
+                // 上游把回包源地址原样交给上层；我们的 UDPFlowTransport 接口
+                // 只能表达「关联目标」一个地址，这里记录不一致但不改语义。
+                SDPDialerLog.log("shadowquic DATAGRAM 回包地址 \(address)"
+                    + " 与关联目标 \(expected) 不一致，仍按关联目标交付")
+            }
+            conn.registerDatagramRoute(id: serverID) { [weak self] payload in
+                guard let self else { return }
+                guard let payload else {
+                    self.close()
+                    return
+                }
+                self.appendReply(payload)
+            }
+            SDPDialerLog.log("shadowquic DATAGRAM 下行映射 id=\(serverID) \(address)")
+        }
+        // 控制流结束（服务端关闭关联/连接断开）：唤醒 receive() 收尾。
+        close()
+    }
+
+    private func appendReply(_ payload: Data) {
+        state.lock()
+        if closed {
+            state.unlock()
+            return
+        }
+        replies.append(payload)
+        state.broadcast()
+        state.unlock()
+    }
+
+    private var isClosed: Bool {
+        state.lock(); defer { state.unlock() }
+        return closed
+    }
+
+    private func fail(_ error: Error) {
+        SDPDialerLog.log("shadowquic DATAGRAM 失败: \(error)")
+        close()
+    }
 }
 
 /// 自检/回调里跨线程传值用的最小盒子。
-private final class SQBox<T>: @unchecked Sendable {
+private final class SQStreamBox<T>: @unchecked Sendable {
     private let lock = NSLock()
     private var value: T
 

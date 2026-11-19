@@ -15,9 +15,12 @@ struct ShadowQUICUDPTest {
             exit(1)
         }
         let keepAlive = (env["SQ_KEEP_ALIVE_MS"] ?? "").trimmingCharacters(in: .whitespaces)
+        // 这个探针专门验证 CommandAssociateStream（udp-over-stream）路径；
+        // 默认模式（未设 udp-over-stream）是 QUIC DATAGRAM 0x03。
         var config: [String: String] = [
             "server": "127.0.0.1", "port": portText,
             "username": user, "password": password,
+            "udp-over-stream": "true",
         ]
         if !keepAlive.isEmpty { config["keep-alive-interval"] = keepAlive }
         for (key, variable) in [("up", "SQ_UP"), ("down", "SQ_DOWN"),

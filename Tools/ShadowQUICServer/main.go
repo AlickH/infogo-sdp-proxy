@@ -24,6 +24,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -218,17 +219,54 @@ func readSocksAddr(reader io.Reader) (string, error) {
 	return net.JoinHostPort(host, fmt.Sprintf("%d", binary.BigEndian.Uint16(portBytes[:]))), nil
 }
 
+// writeSocksAddr writes a SOCKS5 address (ATYP + addr + u16 port) to the control
+// stream, matching mihomo's WriteUDPControl.
+func writeSocksAddr(w io.Writer, address string) error {
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("bad port %q", portText)
+	}
+	var out []byte
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			out = append(out, 0x01)
+			out = append(out, ip4...)
+		} else {
+			out = append(out, 0x04)
+			out = append(out, ip.To16()...)
+		}
+	} else {
+		if len(host) > 255 {
+			return fmt.Errorf("host too long: %s", host)
+		}
+		out = append(out, 0x03, byte(len(host)))
+		out = append(out, []byte(host)...)
+	}
+	var portBytes [2]byte
+	binary.BigEndian.PutUint16(portBytes[:], uint16(port))
+	out = append(out, portBytes[:]...)
+	_, err = w.Write(out)
+	return err
+}
+
 // handleUDPAssociation implements the ShadowQuic UDP "stream" association used
-// by the native client: the control stream carries (socks5 addr, id) pairs, the
-// client sends datagrams on unidirectional streams as u16 len + payload, and the
-// server returns each reply on its own unidirectional stream (u16 id header,
-// then u16 len + payload).
+// by the native client: the control stream carries (socks5 addr, id) pairs and
+// the client sends datagrams on unidirectional streams as u16 len + payload.
+// Replies use a server-allocated id, mirroring mihomo: the server first writes
+// (reply addr, id) on the control stream, then returns each reply on its own
+// unidirectional stream (u16 id header, then u16 len + payload).
 func handleUDPAssociation(conn *quic.Conn, control *quic.Stream) {
 	assoc := &udpAssociation{
 		conn:    conn,
+		control: control,
 		targets: make(map[uint16]string),
 		udp:     make(map[uint16]*net.UDPConn),
 		send:    make(map[uint16]*quic.SendStream),
+		sendIDs: make(map[string]uint16),
 	}
 	defer assoc.close()
 
@@ -249,6 +287,13 @@ type udpAssociation struct {
 	targets map[uint16]string
 	udp     map[uint16]*net.UDPConn
 	send    map[uint16]*quic.SendStream
+
+	// 与 mihomo transport/shadowquic 一致：服务端回包使用自己分配的 u16 id，
+	// 先把「目标地址 + id」写到控制流，再在单向流首 2 字节写同一个 id。
+	control    *quic.Stream
+	controlMu  sync.Mutex
+	nextSendID uint16
+	sendIDs    map[string]uint16
 }
 
 func (a *udpAssociation) controlLoop(control *quic.Stream) {
@@ -328,29 +373,51 @@ func (a *udpAssociation) readReplies(id uint16, remote *net.UDPConn) {
 		if err != nil {
 			return
 		}
-		if err := a.sendReply(id, buf[:n]); err != nil {
+		a.mu.Lock()
+		addr := a.targets[id]
+		a.mu.Unlock()
+		if err := a.sendReply(addr, buf[:n]); err != nil {
 			return
 		}
 	}
 }
 
-func (a *udpAssociation) sendReply(id uint16, payload []byte) error {
+func (a *udpAssociation) sendReply(addr string, payload []byte) error {
 	a.mu.Lock()
-	stream := a.send[id]
+	serverID, ok := a.sendIDs[addr]
+	if !ok {
+		serverID = a.nextSendID
+		a.nextSendID++
+		a.sendIDs[addr] = serverID
+	}
+	stream := a.send[serverID]
 	if stream == nil {
 		var err error
+		// 先通告映射（服务端回包 id），再开单向流，保证客户端能按 id 路由。
+		a.controlMu.Lock()
+		err = writeSocksAddr(a.control, addr)
+		if err == nil {
+			var idBytes [2]byte
+			binary.BigEndian.PutUint16(idBytes[:], serverID)
+			_, err = a.control.Write(idBytes[:])
+		}
+		a.controlMu.Unlock()
+		if err != nil {
+			a.mu.Unlock()
+			return err
+		}
 		stream, err = a.conn.OpenUniStreamSync(context.Background())
 		if err != nil {
 			a.mu.Unlock()
 			return err
 		}
 		var header [2]byte
-		binary.BigEndian.PutUint16(header[:], id)
+		binary.BigEndian.PutUint16(header[:], serverID)
 		if _, err = stream.Write(header[:]); err != nil {
 			a.mu.Unlock()
 			return err
 		}
-		a.send[id] = stream
+		a.send[serverID] = stream
 	}
 	a.mu.Unlock()
 
