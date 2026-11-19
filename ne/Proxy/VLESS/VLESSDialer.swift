@@ -8,6 +8,12 @@ import Network
 ///      裸 VLESS、vision，或 ws / grpc
 ///   3. REALITY + `flow: xtls-rprx-vision`（见 RealityVision.swift）
 ///
+/// 普通 TLS 链路还可以 opt-in `client-fingerprint: chrome`：外层 TLS 改走
+/// RealityTLS.mm 的通用 Chrome 指纹引擎（自建 Chrome 120 形态 ClientHello），
+/// 握手后仍是普通 TLS 记录层，ws/grpc/h2/httpupgrade 与系统 TLS 路径共用。
+/// REALITY 已自带同一份 Chrome 形态，不重复接线；其它指纹与互斥项见
+/// `clientFingerprintError`。
+///
 /// ws / grpc 只是叠在外层字节流上的封装（WebSocket.swift / GRPCTransport.swift），
 /// 所以 REALITY 与非 REALITY 走同一份传输代码，差别只在字节流是谁实现的
 /// （NWConnectionStream vs RealityTLSProxyStream）。
@@ -306,6 +312,80 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         return nil
     }
 
+    /// `client-fingerprint` 的解析与组合校验；返回错误说明，nil = 没配置或可用。
+    ///
+    /// 本轮只实现 `chrome`：非 REALITY 的普通 TLS 链路改走 RealityTLS.mm 的
+    /// opt-in 通用路径（自建 Chrome 120 形态 ClientHello + 普通 TLS 记录层）。
+    /// REALITY 已经在用同一份引擎的 Chrome 形态，`client-fingerprint: chrome`
+    /// 是既有语义（不重复接线，仍接受）；其它浏览器指纹明确拒绝，绝不静默
+    /// 退回系统 TLS。
+    ///
+    /// 互斥项的依据：
+    ///   - ShadowTLS / Restls / JLS：mihomo 把它们和 REALITY 放在同一个
+    ///     `securityModes` 列表里，各自取代外层 TLS，叠加没有语义；
+    ///   - mTLS / ECH / pinning / name-cert-verify：这些修饰器要在 BoringTLS 的
+    ///     ClientHello 上生效，而 Chrome 指纹由自建 TLS 引擎构造 ClientHello，
+    ///     两者不是同一条 client hello；
+    ///   - mKCP：Chrome 指纹是 TCP 上的 TLS 1.3 ClientHello，mKCP 的字节流由
+    ///     UDP 承载，自建引擎只开 TCP socket；
+    ///   - xhttp / xmux：xhttp 的每个请求与池化连接由 HTTP/2 池建立/复用，
+    ///     与自建 TLS 引擎的「一条连接一次握手」不兼容，未接池化路径；
+    ///   - vision：XTLS 的 Direct 需要真实 TLS 记录层且只认 REALITY 组合，
+    ///     非 REALITY 的 vision 本身已不支持（这里给出明确原因）；
+    ///   - gRPC 连接池：池的建连工厂走 ProxyTransport，那条路径不经过本引擎。
+    /// 链式拨号（connectOver）另由 `supportsChaining` / `connectOver` 拒绝：
+    /// 自建引擎自己开裸 socket，不接受现成 fd（与 REALITY 的 fd 模式不同）。
+    static func clientFingerprintError(config: [String: String],
+                                       maps: [String: [String: String]],
+                                       reality: RealityConfig?, network: String,
+                                       tls: ProxyTLS, grpcPooled: Bool) -> String? {
+        let raw = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { return nil }
+        let value = raw.lowercased()
+        guard value == "chrome" else {
+            return "client-fingerprint=\(raw) 未实现（本轮只支持 chrome）"
+        }
+        // REALITY 的 ClientHello 本来就是同一份自建引擎的 Chrome 形态，
+        // chrome 是既有语义；其它名字上面已经拒绝。
+        if reality != nil { return nil }
+        if ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "").options != nil {
+            return "client-fingerprint 与 ShadowTLS 互斥（两者都占外层 TLS）"
+        }
+        if RestlsClientOptions.parse(config: config, maps: maps).options != nil {
+            return "client-fingerprint 与 Restls 互斥（两者都占外层 TLS）"
+        }
+        if JLSClientOptions.parse(config: config, maps: maps).options != nil {
+            return "client-fingerprint 与 JLS 互斥（两者都占外层 TLS）"
+        }
+        if tls.needsBoringTLS {
+            return "client-fingerprint 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+                + "（这些修饰器在 BoringTLS 的 ClientHello 上生效，指纹由自建引擎构造）"
+        }
+        if !config.bool("tls") {
+            return "client-fingerprint 需要 tls: true（指纹是 TLS 1.3 ClientHello 的形态）"
+        }
+        if MKCP.isKCPNetwork(network) {
+            return "client-fingerprint 是 TCP 上的 TLS 1.3 ClientHello，"
+                + "不支持 network=\(network)（mKCP 的字节流由 UDP 承载）"
+        }
+        if network == "xhttp" {
+            return "client-fingerprint + xhttp/xmux 未实现（xhttp 的请求与池化连接"
+                + "由 HTTP/2 池建立/复用，不经过自建 TLS 引擎）"
+        }
+        let flow = (config["flow"] ?? "").lowercased()
+        if flow == "xtls-rprx-vision" || flow == "xtls-rprx-vision-udp443" {
+            return "client-fingerprint 与 flow=\(flow) 互斥（vision 的 Direct 只认"
+                + " REALITY 后面的真实 TLS 记录层）"
+        }
+        if grpcPooled {
+            return "client-fingerprint + gRPC 连接池未实现（池的建连工厂走"
+                + " ProxyTransport，不经过自建 TLS 引擎）"
+        }
+        return nil
+    }
+
     /// `network: kcp` / `mkcp` 的参数与组合校验：返回 `(nil, nil)` = 不是
     /// mKCP 节点；`(nil, error)` = 是 mKCP 节点但参数/组合不支持；
     /// `(options, nil)` = 可用。supports()/init/connect 共用同一套判定。
@@ -383,6 +463,18 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if shadowTLSError(config: config, maps: maps) != nil { return false }
         if restlsError(config: config, maps: maps) != nil { return false }
         if jlsError(config: config, maps: maps) != nil { return false }
+        // client-fingerprint：只支持 chrome；与 REALITY（既有语义）、
+        // ShadowTLS/Restls/JLS、BoringTLS 修饰器、mKCP、xhttp/xmux、vision、
+        // gRPC 连接池互斥/拒绝（见 clientFingerprintError）。配置非法或组合
+        // 不支持都必须在注册阶段明确拒绝（不能静默退回系统 TLS）。
+        if clientFingerprintError(
+            config: config, maps: maps,
+            reality: realityConfig(config: config, maps: maps),
+            network: network, tls: tlsModifiers,
+            grpcPooled: network == "grpc"
+                && TransportLayer.grpcPoolingEnabled(config: config, maps: maps)) != nil {
+            return false
+        }
         // early data 只在 ws 传输层实现；其它 network（tcp/h2/grpc/httpupgrade/
         // xhttp）上没有对应语义，配了就必须拒绝而不是静默忽略。
         let early = earlyData(config: config, maps: maps)
@@ -693,6 +785,11 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let mkcpOptions: MKCPOptions?
     /// mKCP 参数/组合错误（connect 时明确失败）。
     private let mkcpConfigError: String?
+    /// `client-fingerprint`（只支持 "chrome"）。非 nil 时普通 TLS 链路改走
+    /// RealityTLS.mm 的通用 Chrome 指纹路径；REALITY 已自带同一形态，不重复。
+    private let clientFingerprint: String?
+    /// client-fingerprint 的解析/组合错误（connect 时明确失败）。
+    private let clientFingerprintConfigError: String?
 
     private let muxPoolLock = NSLock()
     private var muxPoolStorage: VLESSMuxPool?
@@ -760,6 +857,18 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let mkcp = Self.mkcpConfig(config: config, maps: maps)
         self.mkcpOptions = mkcp.options
         self.mkcpConfigError = mkcp.error
+        let rawFingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        self.clientFingerprint = rawFingerprint.isEmpty
+            ? nil : rawFingerprint.lowercased()
+        let rawNetwork = (config["network"] ?? "tcp").lowercased()
+        let networkValue = rawNetwork.isEmpty ? "tcp" : rawNetwork
+        self.clientFingerprintConfigError = Self.clientFingerprintError(
+            config: config, maps: maps, reality: realityValue,
+            network: networkValue, tls: tlsModifiers,
+            grpcPooled: networkValue == "grpc"
+                && TransportLayer.grpcPoolingEnabled(config: config, maps: maps))
+            .map { "vless \($0)" }
     }
 
     /// 会话池按需创建：只有真正要拨 mux 时才建，避免给不用 mux 的节点留线程/队列。
@@ -856,6 +965,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if let mkcpConfigError {
             completion(.failure(DialerError.badConfig(mkcpConfigError)))
+            return
+        }
+        if let clientFingerprintConfigError {
+            completion(.failure(DialerError.badConfig(clientFingerprintConfigError)))
             return
         }
         let allowed = ["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp",
@@ -990,6 +1103,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             // 非 REALITY 的链式范围与原来一致（TLS over stream + 传输封装）。
             guard flow.isEmpty else { return false }
             guard ["tcp", "ws", "grpc", "h2"].contains(network) else { return false }
+            // client-fingerprint 的外层 TLS 由自建引擎自己开裸 socket 完成，
+            // 不接受现成的前置流（与 REALITY 的 fd 模式不同）。
+            guard clientFingerprint == nil else { return false }
         } else {
             guard ["", "tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"]
                 .contains(network) else { return false }
@@ -1028,6 +1144,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
                 reject("JLS 自己开裸 socket 做 TLS 1.3 握手，无法在链式流上执行")
             } else if shadowTLS != nil || shadowTLSConfigError != nil {
                 reject("ShadowTLS 自己开裸 socket 做握手，无法在链式流上执行")
+            } else if clientFingerprint != nil {
+                reject("client-fingerprint 自己开裸 socket 做 Chrome 指纹 TLS 1.3"
+                    + " 握手，无法在链式流上执行")
             } else {
                 reject("network=\(network) / mux / vision 形态不支持")
             }
@@ -1247,6 +1366,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig(mkcpConfigError)))
             return
         }
+        if let clientFingerprintConfigError {
+            completion(.failure(DialerError.badConfig(clientFingerprintConfigError)))
+            return
+        }
         guard let header = VLESSRequest.encodeMux(uuid: uuidBytes,
                                                  addons: addons) else {
             completion(.failure(DialerError.badConfig("mux 请求头编码失败")))
@@ -1261,6 +1384,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if let reality {
             connectReality(reality: reality, header: header, queue: queue,
                            completion: completion)
+            return
+        }
+        // client-fingerprint: chrome：普通 TLS 链路的外层改走自建 Chrome 指纹
+        // 引擎（REALITY 在更上面已经 return，用的是同一份 Chrome 形态）。
+        if clientFingerprint != nil {
+            connectChromeTLS(header: Data(header), queue: queue,
+                             completion: completion)
             return
         }
         connectLegacy(header: Data(header), queue: queue, completion: completion)
@@ -1805,6 +1935,77 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if network == "httpupgrade" { tls.alpn = ["http/1.1"] }
         return tls
+    }
+
+    /// `client-fingerprint: chrome`：用 RealityTLS.mm 的通用 Chrome 指纹引擎
+    /// 做外层 TLS 1.3 握手（自建 Chrome 120 形态 ClientHello），握手后仍是普通
+    /// TLS 记录层；ws/grpc/h2/httpupgrade 与普通 TLS 路径共用 finishLegacy。
+    ///
+    /// ALPN 与 REALITY 路径同一套映射（RealityTransportALPN）：tcp 默认
+    /// ["h2","http/1.1"]（就是 Chrome 的默认值），ws/httpupgrade 必须
+    /// http/1.1、grpc/h2 必须 h2；服务端选了别的协议明确失败。
+    /// SNI 与普通 TLS 路径一致（ProxyTLS：ws 的 Host 覆盖 SNI、IP 字面量不设
+    /// SNI，证书校验按 SNI 主机名 / IP SAN）；证书校验走普通 TLS 语义
+    /// （skip-cert-verify / 系统信任链），与 BoringTLS 路径的 mTLS/ECH/pinning
+    /// 组合在配置阶段已经拒绝。
+    private func connectChromeTLS(header: Data, queue: DispatchQueue,
+                                  completion: @escaping @Sendable
+                                  (Result<ProxyStream, Error>) -> Void) {
+        let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                          network: network)
+        if alpnResolution.error != nil {
+            // 复用 REALITY 路径的 ALPN 判定（与现有路径一致），只把错误文案
+            // 换成 client-fingerprint 的语义（RealityTransportALPN 的默认
+            // 说明是 REALITY）。
+            let configured = (config["alpn"] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ",")
+            completion(.failure(DialerError.badConfig(
+                "client-fingerprint 的 alpn 与 network 不符：network \(network)"
+                + " 需要 ALPN \(alpnResolution.required ?? "?")，配置里是 \(configured)")))
+            return
+        }
+        var tlsOptions = ProxyTLS.from(config: config, server: server, maps: maps)
+        if network == "ws",
+           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+            tlsOptions.serverName = hostHeader
+        }
+        // IP 字面量保持空 SNI（由引擎按 IP SAN 校验），与普通 TLS 路径一致。
+        let sni = tlsOptions.serverName
+        let stream = RealityTLSStream(host: server, port: port, sni: sni,
+                                      alpn: alpnResolution.alpn,
+                                      skipVerify: tlsOptions.skipVerify)
+        let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
+        let finish = ConnectCompletion(queue: queue, completion: completion)
+        stream.whenReady { [weak self] error in
+            guard let self else {
+                stream.cancel()
+                finish(.failure(DialerError.badConfig("vless dialer 已释放")))
+                return
+            }
+            if let error {
+                finish(.failure(error))
+                return
+            }
+            if let required = alpnResolution.required {
+                let negotiated = stream.negotiatedALPN
+                if !negotiated.isEmpty, negotiated != required {
+                    stream.cancel()
+                    finish(.failure(DialerError.badConfig(
+                        "client-fingerprint TLS 服务端选中的 ALPN 是 "
+                        + "\(negotiated)，network \(self.network) 需要 \(required)")))
+                    return
+                }
+            }
+            // 外层 TLS 已由自建引擎完成；finishLegacy 的 tls 参数只被 xhttp 的
+            // 池化建连使用，而 xhttp 在配置阶段已被指纹拒绝，所以传 nil。
+            self.finishLegacy(base: adapter, tls: nil, sni: sni,
+                              scheme: "https", header: header,
+                              queue: finish.queue,
+                              completion: { result in finish(result) })
+        }
     }
 
     /// 非 REALITY 路径：TLS（默认系统 TLS；带 mTLS/ECH/pinning 等修饰器时由
