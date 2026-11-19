@@ -40,7 +40,9 @@ scripts/wg-vm-ab/run_ab.sh /tmp/wgperf-base/Products/Flame.app base
 1200B 跑 6 秒 UDP 回显 → 用 `ps -o time` 前后差算 NE CPU 秒，与服务端
 `decrypted/echoed` 计数一起输出 `RESULT_JSON`。
 
-指标口径：`ne_us_per_packet = NE CPU 秒 / 发包数`（双向都算在 NE 里）。
+指标口径：`ne_us_per_packet = NE CPU 秒 / 发包数`（双向都算在 NE 里）；
+`rtt_p50_ms / rtt_p99_ms` 来自回包时间戳（吞吐持平时延迟先坏，清单 3.x 要求
+P99 必须并列报告）。
 绝对值受 VM 影响，只用于同机 A/B；`recv` 必须接近 `sent`，否则说明回程不通
 （`docs/WG-PERF-CHECKLIST.md` 记录过一次字节序回归就是这样被抓到的）。
 
@@ -55,6 +57,20 @@ scripts/wg-vm-ab/run_ab.sh /tmp/wgperf-base/Products/Flame.app base
 | 120B @20k pps | 83.3 / 83.9 / 84.5（中位 83.9） | 73.7 / 77.1 / 79.2（中位 77.1） | **-8.1%** |
 
 回包率两版本都在 99.6–99.8%，pps 无变化。绝对值受 VM 影响，只做同机 A/B。
+
+## 等宿主空闲再跑全套
+
+宿主有重负载时（视频会议、iOS 模拟器等），VM 时间片被抢，同一份构建的
+µs/包 会漂 20%+，selftest 还会出现「udp-stream 缺 1–2 包」的假失败。用：
+
+```bash
+MAX_WAIT_MIN=60 scripts/wg-vm-ab/run_full_validation.sh \
+    build/vm-e2e/Products-final/Flame.app /tmp/wgperf-base/Products/Flame.app
+```
+
+它会等宿主 1 分钟 load < 40（`MAX_LOAD` 可覆盖），然后跑全量 selftest ×3
+与「基线/当前交替 3 轮」A/B，输出中位数与降幅；负载一直不降就打印
+`ABORT` 并说明原因，不会编造数字。
 
 ## 注意
 
