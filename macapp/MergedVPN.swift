@@ -73,6 +73,29 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     /// 0.5 秒一次的开销可忽略，且与系统设置面板同源。
     private var statusTimer: Timer?
 
+    /// 启动看门狗：发出启动请求后迟迟没有进入 `.connected` 时的有界恢复。
+    ///
+    /// 为什么需要：`startVPNTunnel()` 只是**请求**，不是结果。实测（VM）在
+    /// 快速 stop/start、或上一次会话还在拆除时重启 App，系统会接受请求并把
+    /// 状态置为 `.connecting`，但 provider 进程根本没被拉起（NE 日志无任何
+    /// 新会话、无 SDPNE 进程），状态可以停在 Connecting 数分钟。本进程原先
+    /// 什么都不做，用户看到的就是永久「正在连接…」。
+    ///
+    /// 恢复手段只有「stop 后重新 start」，但必须有界：首次请求后 6 秒仍未
+    /// connected 才判定卡死；最多重试 2 次（日志写明第几次）；用户主动关闭
+    /// （autoStart=false）绝不拉起；正常连接路径不产生任何额外延迟或重试。
+    private static let connectWatchdog: TimeInterval = 6
+    private static let stopWaitLimit: TimeInterval = 5
+    private let maxStartAttempts = 3   // 首次 + 最多 2 次重试
+    /// 每次布防/撤销都自增；异步回调只在代数匹配时生效，避免过期看门狗动手。
+    private var watchdogGeneration = 0
+    /// 本轮「用户想连」意图里已发出的启动请求次数（连接成功后清零）。
+    private var startAttempts = 0
+    /// 重试耗尽后给 UI 的明确文案；下一次启动成功后清除。
+    private var failureText: String?
+    /// 上一次 apply 的原始状态，用来只在「刚变成 connected」时清计数器。
+    private var lastAppliedStatus: NEVPNStatus?
+
     override init() {
         autoStart = UserDefaults.standard.object(forKey: Self.autoStartKey) == nil
             ? true
@@ -136,13 +159,28 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
                 return
             }
             self.applyOnDemandSetting(to: mgr)
-            guard mgr.connection.status != .connected,
-                  mgr.connection.status != .connecting else {
+            switch mgr.connection.status {
+            case .connected:
                 self.note("隧道已在运行，仅显示状态")
                 return
+            case .connecting:
+                // 可能是上一次实例留下的卡死会话：状态是 connecting，但
+                // provider 根本没起来，本进程也收不到任何后续事件。
+                // 这里不能直接「仅显示状态」，要布防看门狗做有界恢复。
+                self.note("恢复时隧道处于 connecting，布防看门狗判定是否卡死")
+                self.startAttempts = 0
+                self.armWatchdog(mgr, reason: "restore 时已在 connecting")
+                return
+            case .disconnecting:
+                self.note("恢复时上一次会话仍在拆除，等它结束后再拉起")
+                self.startAttempts = 0
+                self.startTunnel(mgr)
+                return
+            default:
+                self.note("隧道未运行且已开启自动启动，拉起")
+                self.startAttempts = 0
+                self.startTunnel(mgr)
             }
-            self.note("隧道未运行且已开启自动启动，拉起")
-            self.startTunnel(mgr)
         }
     }
 
@@ -164,6 +202,11 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         }
         note("setWanted(\(value))")
         proxyRestartToken += 1
+        // 用户动作是新的意图：撤销上一次布防，重置重试计数。
+        // 关闭方向撤销后，看门狗不会再把手动断开误拉起。
+        clearWatchdog()
+        startAttempts = 0
+        failureText = nil
         let previousWanted = autoStart
         autoStart = value
         wantedSaveGeneration += 1
@@ -318,6 +361,13 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 把 NEVPNStatus 映射到界面状态。**唯一**改变 `on` 的地方。
     private func apply(status: NEVPNStatus) {
+        // 刚连上：结束本轮恢复，撤销看门狗、清重试计数与失败文案。
+        if status == .connected, lastAppliedStatus != .connected {
+            clearWatchdog()
+            startAttempts = 0
+            failureText = nil
+        }
+        lastAppliedStatus = status
         let connected: Bool
         let text: String
         switch status {
@@ -338,7 +388,12 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
             on = connected
             note("状态 → on=\(connected) (\(text)) NEVPNStatus=\(status.rawValue)")
         }
-        if statusText != text { statusText = text }
+        // 重试耗尽后状态会回到 disconnected：给用户明确文案而不是只说「未连接」。
+        if let failureText, status != .connecting {
+            if statusText != failureText { statusText = failureText }
+        } else if statusText != text {
+            statusText = text
+        }
     }
 
     // MARK: - NE 操作
@@ -359,19 +414,149 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     /// 启动隧道。**不碰配置**，这是隧道不被重建的前提。
+    ///
+    /// 三种不直接发请求的状态：
+    /// - `.connected`：已经在跑，只显示状态；
+    /// - `.connecting`：可能是卡死会话，交给看门狗判定，不重复发请求；
+    /// - `.disconnecting`：会话还在拆，此时 `startVPNTunnel()` 会被系统
+    ///   静默丢弃（实测 NE 不报错、状态回到 disconnected）。必须等拆除完成
+    ///   再启动，否则就是「点了开关没反应」。
     private func startTunnel(_ mgr: NETunnelProviderManager) {
         let status = mgr.connection.status
-        if status == .connected || status == .connecting {
-            note("隧道已在运行(status=\(status.rawValue))，不重复启动")
+        switch status {
+        case .connected:
+            note("隧道已连接，不重复启动")
             apply(status: status)
             return
+        case .connecting:
+            note("隧道处于 connecting(status=2)，交给看门狗判定是否卡死")
+            apply(status: status)
+            armWatchdog(mgr, reason: "已在 connecting")
+            return
+        case .disconnecting:
+            note("上一次会话仍在拆除(status=5)，等它变成 disconnected 再启动")
+            nonisolated(unsafe) let target = mgr
+            waitForDisconnected(target, deadline: Self.stopWaitLimit) { [weak self] ok in
+                guard let self else { return }
+                guard self.autoStart else {
+                    self.note("等待拆除期间用户已关闭 VPN，放弃启动")
+                    return
+                }
+                if ok {
+                    self.startTunnel(target)
+                } else if target.connection.status == .connected {
+                    self.note("等待期间隧道已连接，无需再启动")
+                } else {
+                    self.note("等待会话拆除超时，放弃本次启动（请手动重连）")
+                    self.failureText = "连接失败，请手动重连"
+                    self.apply(status: target.connection.status)
+                }
+            }
+            return
+        default:
+            break
         }
+        issueStart(mgr)
+    }
+
+    /// 真正发出一次 `startVPNTunnel()` 并布防看门狗。
+    private func issueStart(_ mgr: NETunnelProviderManager) {
+        startAttempts += 1
+        failureText = nil
         do {
             try mgr.connection.startVPNTunnel()
-            note("已请求启动")
+            note("已请求启动（第 \(startAttempts) 次）")
+            armWatchdog(mgr, reason: "启动请求")
         } catch {
-            note("启动失败: \(error.localizedDescription)")
+            note("启动失败（第 \(startAttempts) 次）: \(error.localizedDescription)")
             apply(status: mgr.connection.status)
+        }
+    }
+
+    // MARK: - 启动看门狗（有界恢复）
+
+    private func armWatchdog(_ mgr: NETunnelProviderManager, reason: String) {
+        watchdogGeneration += 1
+        let generation = watchdogGeneration
+        let deadline = Self.connectWatchdog
+        note("看门狗布防（\(reason)）：\(Int(deadline))s 内未连接则 stop 后重试，最多重试 \(maxStartAttempts - 1) 次")
+        nonisolated(unsafe) let target = mgr
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline) { [weak self] in
+            guard let self, generation == self.watchdogGeneration else { return }
+            self.watchdogFired(target)
+        }
+    }
+
+    /// 撤销布防（代数自增即让已排队的回调失效）。
+    private func clearWatchdog() {
+        watchdogGeneration += 1
+    }
+
+    /// 看门狗到期：仍没进入 `.connected` 就做一次有界恢复。
+    private func watchdogFired(_ mgr: NETunnelProviderManager) {
+        let status = mgr.connection.status
+        if status == .connected {
+            note("看门狗：已连接，无需恢复")
+            return
+        }
+        // 用户主动关闭后不得拉起（setWanted(false) 也会撤销布防，这里是双保险）。
+        guard autoStart else {
+            note("看门狗：用户意图为关闭，不恢复")
+            return
+        }
+        if startAttempts >= maxStartAttempts {
+            note("看门狗：已启动 \(startAttempts) 次仍未连接（status=\(status.rawValue)），停止重试，请手动重连")
+            failureText = "连接失败，请手动重连"
+            if status != .disconnected && status != .invalid {
+                mgr.connection.stopVPNTunnel()
+            }
+            return
+        }
+        let nextAttempt = startAttempts + 1
+        note("看门狗：启动后 \(Int(Self.connectWatchdog))s 仍无进展（status=\(status.rawValue)），stop 后重试（第 \(nextAttempt) 次）")
+        if status == .disconnected || status == .invalid {
+            // 请求被系统丢弃、状态已经自行回落：不必 stop，直接重试。
+            startTunnel(mgr)
+            return
+        }
+        mgr.connection.stopVPNTunnel()
+        nonisolated(unsafe) let target = mgr
+        waitForDisconnected(target, deadline: Self.stopWaitLimit) { [weak self] ok in
+            guard let self else { return }
+            guard self.autoStart else {
+                self.note("看门狗：等待拆除期间用户已关闭 VPN，放弃重试")
+                return
+            }
+            if target.connection.status == .connected {
+                self.note("看门狗：stop 过程中隧道已连接，放弃重试")
+                return
+            }
+            if ok {
+                self.startTunnel(target)
+            } else {
+                self.note("看门狗：stop 未能在 \(Int(Self.stopWaitLimit))s 内拆除会话，放弃本次恢复，请手动重连")
+                self.failureText = "连接失败，请手动重连"
+                self.apply(status: target.connection.status)
+            }
+        }
+    }
+
+    /// 轮询等待会话回到 disconnected/invalid，带总时限。
+    private func waitForDisconnected(_ mgr: NETunnelProviderManager,
+                                     deadline: TimeInterval,
+                                     completion: @escaping (Bool) -> Void) {
+        let deadlineDate = Date().addingTimeInterval(deadline)
+        nonisolated(unsafe) let target = mgr
+        nonisolated(unsafe) let done = completion
+        nonisolated(unsafe) var timer: Timer?
+        timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { t in
+            let status = target.connection.status
+            if status == .disconnected || status == .invalid {
+                t.invalidate(); timer = nil; done(true); return
+            }
+            if Date() >= deadlineDate {
+                t.invalidate(); timer = nil; done(false); return
+            }
         }
     }
 
