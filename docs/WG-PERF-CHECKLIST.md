@@ -39,10 +39,19 @@ P50/P99 回显 RTT、TCP 重传数。
 
 - [x] 0.1 `./scripts/run-wireguard-options-selftest.sh` 全绿（功能基线）
   —— 2026-11-20 基线 `PASS=15 FAIL=0`（`build/wg-perf/baseline-selftest.log`）
-- [ ] 0.2 `WGWireguardSelfTest` 加 `bench` 模式，输出 `RESULT_JSON`（含 pps / decrypted / dropped /
-  in-out 双向丢包）
-- [ ] 0.3 真机/本机跑 `iperf3` 大包 1400B、小包 120B 各一组，记录基线数字
-- [ ] 0.4 记录 `WgDecryptedCount()` / `WgDroppedCount()` 基线（当前仅 out 方向且为全局）
+- [x] 0.2 `WGWireguardSelfTest` 加 `bench` 模式，输出 `RESULT_JSON`
+  （pps / 每包 `deliver` 耗时 / RTT p50/p99 / decrypted / 双向丢包 / 队列深度）
+  —— 新增 `scripts/run-wg-bench.sh`（本机回环，真实握手 + UDP 回显）。
+- [x] 0.3 基线数字（本机 macOS arm64 Release 级 `-O`，回环，2026-11-20）：
+  | 负载 | 收/发 | 丢包 | 往返 pps | `deliver` 每包 | RTT p50 / p99 |
+  |---|---|---|---|---|---|
+  | 64B × 20000 | 20000/20000 | 0 | 42,501 | 1.88 µs | 1.47 / 2.40 ms |
+  | 1200B × 5000 | 5000/5000 | 0 | 41,064 | 2.36 µs | 1.48 / 3.33 ms |
+  - 未做项：真机 App + `iperf3` 端到端（要装 NE、配真实节点，见「未完成原因」）。
+  - 无窗口灌包的对照：64B 瞬间灌 20000 个 → in 队列满丢 15346，RTT p50 49ms，
+    证明「不设 in-flight 窗口的压测量到的是溢出速率，不是吞吐」。
+- [x] 0.4 基线计数：上述两组 `in_dropped=0 / out_dropped=0 / writePackets false`（基准内无丢包），
+  `WgDecryptedCount()` 与收包数一致（20000 / 5000）。
 
 ## 阶段 1 可观测性（P0，先于任何优化）
 
@@ -143,3 +152,4 @@ P50/P99 回显 RTT、TCP 重传数。
 | 2026-11-20 | 0.1 | 功能基线全绿 | `build/wg-perf/baseline-selftest.log`：PASS=15 FAIL=0 |
 | 2026-11-20 | 1.1–1.4 | per-device 计数 + `WgStatsOn` + writePackets 失败计数 + 周期日志 | 提交 `e187239`；探针打印 stats 行 |
 | 2026-11-20 | 2.1–2.3 | 核查关闭路径（原假设证伪）+ 修热重启重复消费者 | 提交 `22aba0b`；hot 20 轮：峰值 2→1，nil 19→0 |
+| 2026-11-20 | 0.2–0.4 | 增加 bench 模式 + `scripts/run-wg-bench.sh`，记录基线 | 见上方基线表；`build/wg-bench/result.json` |

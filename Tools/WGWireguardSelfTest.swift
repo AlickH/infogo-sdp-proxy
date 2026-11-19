@@ -13,6 +13,8 @@ import Tsbridge
 /// 用法：
 ///   WGWireguardSelfTest unit <cases.json>
 ///   WGWireguardSelfTest echo <engine-config.json> <spec.json>
+///   WGWireguardSelfTest bench <engine-config.json> <bench-spec.json>
+///   WGWireguardSelfTest restart <engine-config.json> <cycles> [hot]
 ///
 /// 输出：人类可读的 PASS/FAIL 行 + 最后一行 `RESULT_JSON {...}` 供脚本断言。
 @main
@@ -36,6 +38,13 @@ struct WGWireguardSelfTestMain {
                 exit(2)
             }
             code = runEcho(configPath: args[2], specPath: args[3])
+        case "bench":
+            // 通过生产 WGEngine + 真实 WG 服务端的 round-trip 吞吐基准。
+            guard args.count >= 4 else {
+                FileHandle.standardError.write(Data("bench 模式需要 <client.json> <bench-spec.json>\n".utf8))
+                exit(2)
+            }
+            code = runBench(configPath: args[2], specPath: args[3])
         case "restart":
             // 生命周期回归：反复 start/stop 生产 WGEngine，统计读循环
             // 「开始 vs 结束」是否平衡。不平衡 = 读线程永久卡在旧设备上。
@@ -62,6 +71,204 @@ struct WGWireguardSelfTestMain {
             exit(2)
         }
         exit(code)
+    }
+
+    // MARK: - 吞吐基准
+
+    /// Round-trip 基准：通过生产 WGEngine 和真实 WG 服务端发 count 个 UDP 包，
+    /// 用 payload 前 8 字节的 seq 匹配回显，量「Swift 投递 → Go 加解密/队列 →
+    /// Swift 读回」这条桥接 + WG 路径的 pps 与 RTT。
+    ///
+    /// 与 NE 内的区别：没有 packetFlow 和分类器（那部分只能在真机 App 上量），
+    /// 也不经系统路由。因此它专门用来做「桥接 / 内存 TUN」相关改动的 A/B，
+    /// 不能直接当产品的端到端吞吐数字。
+    static func runBench(configPath: String, specPath: String) -> Int32 {
+        guard let config = readJSON(configPath), let spec = readJSON(specPath) else {
+            warn("bench: 读配置失败")
+            return 2
+        }
+        let name = (spec["name"] as? String) ?? "bench"
+        guard let dstStr = spec["dst"] as? String, let dstIP = IPv4.parse(dstStr),
+              let echoPort = spec["dst_port"] as? Int else {
+            warn("bench: spec 缺 dst / dst_port")
+            return 2
+        }
+        let handle: Int32 = TsbridgeWgNewDevice()
+        currentHandle = handle
+        let collector = PacketCollector()
+        let engine = WGEngine(name: name, handle: handle)
+        engine.onOutbound { data in collector.append(data) }
+
+        var startError: Error?
+        let startSem = DispatchSemaphore(value: 0)
+        engine.start(config: config) { err in
+            startError = err
+            startSem.signal()
+        }
+        _ = startSem.wait(timeout: .now() + 10)
+        if let startError {
+            print("FAIL \(name)/start \(startError.localizedDescription)")
+            emitResult(["mode": "bench", "name": name, "pass": false,
+                        "errors": ["start: \(startError.localizedDescription)"], "cases": []])
+            engine.stop()
+            return 1
+        }
+        // 等握手完成（数据面就绪的唯一可靠信号，与 echo 模式同一判据）。
+        let readyDeadline = Date().addingTimeInterval(Double((spec["ready_timeout_ms"] as? Int) ?? 3000) / 1000.0)
+        var ready = false
+        while Date() < readyDeadline {
+            if (WGEngine.parseKV(TsbridgeWgStatusOn(handle))["last_handshake_time_sec"] ?? "0") != "0" {
+                ready = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard ready else {
+            print("FAIL \(name)/start 未完成握手（bench 需要真实回显服务端）")
+            emitResult(["mode": "bench", "name": name, "pass": false,
+                        "errors": ["handshake timeout"], "cases": []])
+            engine.stop()
+            return 1
+        }
+        guard let srcIP = IPv4.parse(engine.tunnelSourceAddress ?? "") else {
+            print("FAIL \(name)/start 无 tunnel source address")
+            engine.stop()
+            return 1
+        }
+        // 数据面同步：同 echo 模式，重复丢小包直到回显。
+        do {
+            let srcPort = UInt16.random(in: 40000...48000)
+            let payload = Data("bench-warmup".utf8)
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                let assembler = DatagramAssembler()
+                collector.reset()
+                engine.deliver(IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: srcPort,
+                                             dstPort: UInt16(echoPort), payload: payload),
+                               domain: nil, policy: nil)
+                let waitUntil = Date().addingTimeInterval(0.2)
+                var synced = false
+                while Date() < waitUntil && !synced {
+                    for raw in collector.drain() {
+                        for dg in assembler.ingest(raw)
+                        where dg.dstPort == srcPort && dg.payload == payload { synced = true }
+                    }
+                    if !synced { Thread.sleep(forTimeInterval: 0.01) }
+                }
+                if synced { break }
+            }
+        }
+
+        let cases = (spec["cases"] as? [[String: Any]]) ?? []
+        var out: [[String: Any]] = []
+        var failures = 0
+        for c in cases {
+            let size = (c["size"] as? Int) ?? 64
+            let count = max(1, (c["count"] as? Int) ?? 10000)
+            let timeoutMS = (c["timeout_ms"] as? Int) ?? 15000
+            guard size >= 8, size + 28 <= maxIPPacket else {
+                print("FAIL \(name)/case size=\(size) 非法（需要 8 ≤ size ≤ 65507，按 UDP 负载计）")
+                failures += 1
+                continue
+            }
+            let srcPort = UInt16.random(in: 40000...50000)
+            let assembler = DatagramAssembler()
+            collector.reset()
+            let decBefore = TsbridgeWgDecryptedCount()
+            let dropBefore = TsbridgeWgDroppedCount()
+            let statsBefore = WGEngine.parseKV(TsbridgeWgStatsOn(handle))
+
+            var sendTimes = [UInt64](repeating: 0, count: count)
+            var rttUS: [Double] = []
+            rttUS.reserveCapacity(count)
+            var received = 0
+
+            // 滑动窗口发送：保持 sent - received ≤ window。
+            //
+            // 不能一次性灌完：内存 tun 的 in 队列只有 512，瞬间灌 20000 个包
+            // 会丢 3/4（实测 64B 丢 15346/20000），量到的是「溢出速率」而不是
+            // 可持续吞吐，RTT 也会被排队时间污染（p50 49ms）。
+            let window = max(1, (c["window"] as? Int) ?? 64)
+            /// 累计花在 engine.deliver 里的时间：这是 Swift → Go 这一跳
+            /// （cgo + 查表/加锁 + channel + 拷贝）的真实成本，与回显无关。
+            var deliverNS: UInt64 = 0
+            func sendOne(_ seq: Int) {
+                var payload = Data()
+                let be = UInt64(seq).bigEndian
+                withUnsafeBytes(of: be) { payload.append(contentsOf: $0) }
+                if size > 8 { payload.append(Data(repeating: 0x5a, count: size - 8)) }
+                let pkt = IPv4.buildUDP(src: srcIP, dst: dstIP, srcPort: srcPort,
+                                        dstPort: UInt16(echoPort), payload: payload)
+                sendTimes[seq] = DispatchTime.now().uptimeNanoseconds
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                engine.deliver(pkt, domain: nil, policy: nil)
+                deliverNS += DispatchTime.now().uptimeNanoseconds - t0
+            }
+
+            let totalStart = DispatchTime.now().uptimeNanoseconds
+            var sent = 0
+            let deadline = Date().addingTimeInterval(Double(timeoutMS) / 1000.0)
+            while received < count && Date() < deadline {
+                let idleBefore = received
+                while sent < count && sent - received < window {
+                    sendOne(sent); sent += 1
+                }
+                for raw in collector.drain() {
+                    for dg in assembler.ingest(raw) where dg.dstPort == srcPort && dg.payload.count >= 8 {
+                        let seq = dg.payload.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                        guard seq < UInt64(count) else { continue }
+                        let sentAt = sendTimes[Int(seq)]
+                        guard sentAt != 0 else { continue } // 重复回显只算一次
+                        sendTimes[Int(seq)] = 0
+                        rttUS.append(Double(DispatchTime.now().uptimeNanoseconds - sentAt) / 1000.0)
+                        received += 1
+                    }
+                }
+                if sent == count && received == idleBefore {
+                    // 全部发完且这一轮没有新回包：等最后一批
+                    Thread.sleep(forTimeInterval: 0.0005)
+                }
+            }
+            let totalNS = DispatchTime.now().uptimeNanoseconds - totalStart
+            let decAfter = TsbridgeWgDecryptedCount()
+            let dropAfter = TsbridgeWgDroppedCount()
+            let statsAfter = WGEngine.parseKV(TsbridgeWgStatsOn(handle))
+            func delta(_ key: String) -> Int {
+                (Int(statsAfter[key] ?? "0") ?? 0) - (Int(statsBefore[key] ?? "0") ?? 0)
+            }
+
+            rttUS.sort()
+            func percentile(_ p: Double) -> Double {
+                guard !rttUS.isEmpty else { return -1 }
+                let idx = min(rttUS.count - 1, max(0, Int(Double(rttUS.count - 1) * p)))
+                return rttUS[idx]
+            }
+            let pps = Double(count) / (Double(totalNS) / 1e9)
+            let deliverUS = Double(deliverNS) / Double(max(1, count)) / 1000.0
+            let caseResult: [String: Any] = [
+                "size": size, "count": count, "received": received,
+                "lost": count - received,
+                "pps": pps, "deliverUsAvg": deliverUS,
+                "rttP50us": percentile(0.5), "rttP99us": percentile(0.99),
+                "encryptedDelta": decAfter - decBefore,
+                "outDroppedDelta": dropAfter - dropBefore,
+                "inDropped": delta("in_dropped"), "outDropped": delta("out_dropped"),
+                "inQueue": Int(statsAfter["in_queue"] ?? "0") ?? 0,
+                "outQueue": Int(statsAfter["out_queue"] ?? "0") ?? 0,
+            ]
+            out.append(caseResult)
+            print("INFO bench size=\(size) recv=\(received)/\(count) lost=\(count - received) "
+                  + String(format: "pps=%.0f deliver=%.2fus rtt_p50=%.0fus rtt_p99=%.0fus ",
+                           pps, deliverUS, percentile(0.5), percentile(0.99))
+                  + "out_enq_delta=\(decAfter - decBefore) out_drop=\(delta("out_dropped")) "
+                  + "in_drop=\(delta("in_dropped"))")
+            if received < count { failures += 1 }
+        }
+        let pass = failures == 0 && !out.isEmpty
+        emitResult(["mode": "bench", "name": name, "pass": pass, "cases": out,
+                    "status": WGEngine.parseKV(TsbridgeWgStatusOn(handle))])
+        engine.stop()
+        return pass ? 0 : 1
     }
 
     // MARK: - 生命周期回归
