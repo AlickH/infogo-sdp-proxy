@@ -25,6 +25,12 @@ import (
 
 const (
 	wgQueueDepth = 512
+	// wgBatchSize 是内存 TUN 每轮最多交接的包数。
+	//
+	// wireguard-go 的 Device.BatchSize() = max(bind.BatchSize(), tun.BatchSize())。
+	// 这里原来是 1：TUN reader 每轮只读一个包，每包一次 channel 接收 + 一次
+	// 循环开销。批量后一轮把队列里已就绪的包一起交出去。
+	wgBatchSize = 32
 	// 与 Swift 侧 NEPacketTunnelNetworkSettings.mtu 保持一致
 	wgTunnelMTU = 1420
 )
@@ -196,9 +202,11 @@ func (d *wgPacketDevice) primeTUNReader() {
 	}
 }
 
-// Read 阻塞等待 Swift 投递的一个裸 IP 包（待加密）。
-// 当前 wireguard-go 的 tun.Device 是批量接口；BatchSize() 返回 1，
-// 所以每次只会读写 bufs[0]。
+// Read 阻塞等待第一个待加密包，之后非阻塞地尽量多取（最多 len(bufs) 个）。
+//
+// wireguard-go 的 tun.Device 是批量接口，Device.BatchSize() 取 bind 与 tun
+// 的最大值；这里返回 wgBatchSize，TUN reader 每轮就能把已就绪的包一起处理，
+// 而不是每包醒一次。
 func (d *wgPacketDevice) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	// 先做一次非阻塞检查：Close 后 in 可能仍可写，select 会随机选中写入分支
 	select {
@@ -206,18 +214,35 @@ func (d *wgPacketDevice) Read(bufs [][]byte, sizes []int, offset int) (int, erro
 		return 0, io.EOF
 	default:
 	}
+	if len(bufs) == 0 || len(sizes) == 0 {
+		return 0, errors.New("sdbridge: empty read buffers")
+	}
+	limit := len(bufs)
+	if len(sizes) < limit {
+		limit = len(sizes)
+	}
 	var pkt []byte
 	select {
 	case <-d.closed:
 		return 0, io.EOF
 	case pkt = <-d.in:
 	}
-	if len(bufs) == 0 || len(sizes) == 0 {
-		return 0, errors.New("sdbridge: empty read buffers")
+	count := 0
+	for count < limit {
+		if len(pkt) > 0 {
+			sizes[count] = copy(bufs[count][offset:], pkt)
+			count++
+		}
+		pkt = nil
+		select {
+		case <-d.closed:
+			return count, nil
+		case pkt = <-d.in:
+		default:
+			return count, nil
+		}
 	}
-	n := copy(bufs[0][offset:], pkt)
-	sizes[0] = n
-	return 1, nil
+	return count, nil
 }
 
 // Write 由 wireguard-go 的接收协程调用，必须线程安全。
@@ -251,7 +276,7 @@ func (d *wgPacketDevice) File() *os.File             { return nil }
 func (d *wgPacketDevice) MTU() (int, error)          { return wgTunnelMTU, nil }
 func (d *wgPacketDevice) Name() (string, error)      { return "sdp-wireguard", nil }
 func (d *wgPacketDevice) Events() <-chan wgTun.Event { return d.events }
-func (d *wgPacketDevice) BatchSize() int             { return 1 }
+func (d *wgPacketDevice) BatchSize() int             { return wgBatchSize }
 
 func (d *wgPacketDevice) Close() error {
 	d.once.Do(func() {
