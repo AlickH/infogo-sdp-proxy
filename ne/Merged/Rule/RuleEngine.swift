@@ -24,6 +24,12 @@ struct MatchContext {
     /// IP-CIDR / GEOIP 规则必须用它而不是 `destination`：假 IP 流量下
     /// `destination` 是 198.18.x.x，拿它查国家或网段只会得到错误结果。
     var realIP: UInt32? = nil
+    /// rematch 出站写入的 `rematch-name`（mihomo metadata.RematchName）。
+    /// 只有 REMATCH-NAME 规则读它；普通规则不关心。
+    var rematchName: String? = nil
+    /// rematch 出站写入的子规则名（mihomo metadata.SpecialRules）。
+    /// 非 nil 时，匹配列表切换成顶层 `sub-rules` 里同名的那张表。
+    var specialRules: String? = nil
 
     /// 供 PROTOCOL 规则使用的协议名。
     var protocolName: String? {
@@ -122,6 +128,106 @@ enum WildcardPattern {
     }
 }
 
+/// mihomo `rematch` 出站的配置（adapter/outbound/rematch.go）。
+///
+/// rematch **不是真的出站**：mihomo 的 DialContext / ListenPacketContext 只把
+/// 两个值写进 metadata 后返回 nop 连接，由 tunnel 的规则匹配循环重新匹配。
+/// 这里同样只保存「命中后要写进匹配上下文的两个值」，由 `RuleEngine` 完成
+/// 重匹配——没有连接、没有拨号器，TCP/UDP 走同一条规则判定路径。
+struct RematchTarget: Equatable, Sendable {
+    /// 配置里的出站名（规则第三段引用它）
+    let proxyName: String
+    /// `target-rematch-name`：写入 RematchName，供 REMATCH-NAME 规则匹配
+    let rematchName: String?
+    /// `target-sub-rule`：写入 SpecialRules，切换要匹配的子规则列表
+    let subRule: String?
+
+    static let typeName = "rematch"
+
+    /// 从配置档案的 proxies 抽出全部 rematch 出站。
+    /// 键用小写出站名：与本仓库「策略名不区分大小写」的匹配口径一致。
+    static func table(from proxies: [Profile.Proxy]) -> [String: RematchTarget] {
+        var out: [String: RematchTarget] = [:]
+        for proxy in proxies where proxy.type.lowercased() == typeName {
+            out[proxy.name.lowercased()] = RematchTarget(
+                proxyName: proxy.name,
+                rematchName: value(proxy.fields["target-rematch-name"]),
+                subRule: value(proxy.fields["target-sub-rule"]))
+        }
+        return out
+    }
+
+    /// 空值按「未配置」处理：mihomo 用 *string 区分 nil / ""，而后者的语义
+    /// 是「写一个空名字」——没有任何规则能匹配空串，等于静默失效。这里把
+    /// 空串归一成 nil，再由校验拒绝「两个都没有」的配置。
+    static func value(_ raw: String?) -> String? {
+        let v = raw?.trimmingCharacters(in: .whitespaces) ?? ""
+        return v.isEmpty ? nil : v
+    }
+}
+
+extension RematchTarget {
+    /// rematch 配置的加载期校验（返回 nil = 合法）。
+    ///
+    /// 这些错误必须在启动阶段暴露：静默丢弃一条规则会让流量落到下一条
+    /// （通常是 MATCH/DIRECT），用户完全看不出「rematch 没生效」。
+    ///
+    /// 规则来自 mihomo 源码与任务要求：
+    /// 1. 每个 rematch 出站至少要有 target-rematch-name / target-sub-rule 之一
+    ///    （adapter/outbound/rematch.go: NewRematch）；
+    /// 2. target-sub-rule 引用的名字必须存在（mihomo 运行期会回退主规则，
+    ///    那是错误配置被吞掉；这里按任务要求明确报错）；
+    /// 3. REMATCH-NAME 的名字必须由某个 rematch 出站的 target-rematch-name
+    ///    产生，否则这条规则永远不可能命中；
+    /// 4. rematch 出站重名会让规则引用无法确定指向哪一个。
+    static func validationError(proxies: [Profile.Proxy], rules: [String],
+                                subRules: [String: [String]]) -> String? {
+        var seen = Set<String>()
+        var produced = Set<String>()
+        for proxy in proxies where proxy.type.lowercased() == typeName {
+            guard seen.insert(proxy.name.lowercased()).inserted else {
+                return "rematch 出站重名：「\(proxy.name)」，规则第三段引用它时无法确定指向哪一个"
+            }
+            let rematchName = value(proxy.fields["target-rematch-name"])
+            let subRule = value(proxy.fields["target-sub-rule"])
+            if rematchName == nil, subRule == nil {
+                return "rematch 出站「\(proxy.name)」的 target-rematch-name 与 "
+                    + "target-sub-rule 都为空（mihomo 要求至少配置一个）"
+            }
+            if let subRule, subRules[subRule] == nil {
+                return "rematch 出站「\(proxy.name)」的 target-sub-rule=\(subRule) "
+                    + "在顶层 sub-rules 里不存在（已声明："
+                    + "\(subRules.keys.sorted().joined(separator: "/"))）"
+            }
+            if let rematchName { produced.insert(rematchName) }
+        }
+
+        var lists: [(label: String, lines: [String])] = [("rules", rules)]
+        for name in subRules.keys.sorted() {
+            lists.append(("sub-rules[\(name)]", subRules[name] ?? []))
+        }
+        for (label, lines) in lists {
+            for line in lines {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.uppercased().hasPrefix("REMATCH-NAME") else { continue }
+                guard let r = ProfileRule.parse(trimmed), r.kind == .rematchName else {
+                    return "\(label) 里的 REMATCH-NAME 规则格式非法：\(line)"
+                }
+                let names = ProfileRule.rematchNames(r.value)
+                // 多个名字用 `/` 分隔：只要有一个名字可能被产生，这条规则就
+                // 有意义（其余名字永远不命中是用户自己的配置冗余）。全部
+                // 都不可达时才是真正配错。
+                guard names.allSatisfy({ !produced.contains($0) }) else { continue }
+                return "\(label) 里的 REMATCH-NAME 规则引用的名字「"
+                    + "\(names.joined(separator: "/"))」不会被任何 rematch 出站的 "
+                    + "target-rematch-name 产生"
+                    + "（已声明：\(produced.sorted().joined(separator: "/"))）"
+            }
+        }
+        return nil
+    }
+}
+
 /// 一条分流规则。
 ///
 /// 与 `RouteTable`（纯前缀树）的区别：RouteTable 只能按目的 IP 匹配，
@@ -153,6 +259,8 @@ struct RoutingRule {
         case domainWildcard(NSRegularExpression, pattern: String)
         /// 连接协议（TCP / UDP / DNS）
         case `protocol`(String)
+        /// 按 rematch 出站写入的 metadata.RematchName 匹配（mihomo REMATCH-NAME）
+        case rematchName([String])
         /// 兜底：永远命中（只能出现在最后）
         case final
     }
@@ -166,12 +274,18 @@ struct RoutingRule {
     /// 第三段写的策略名。DIRECT/REJECT 不需要重解析；策略组需要在每次
     /// 命中时重新解析，才能让成员状态、故障冷却立刻生效。
     let policy: String?
+    /// 该规则的目标是 rematch 出站时非 nil：命中后不建连，只更新匹配上下文
+    /// 并让规则列表**从头重新匹配**（mihomo tunnel.go 的 match 循环）。
+    /// 此时 `outbound` 只是占位，永远不会被投递。
+    let rematch: RematchTarget?
 
-    init(match: Match, outbound: Outbound, source: String, policy: String? = nil) {
+    init(match: Match, outbound: Outbound, source: String, policy: String? = nil,
+         rematch: RematchTarget? = nil) {
         self.match = match
         self.outbound = outbound
         self.source = source
         self.policy = policy
+        self.rematch = rematch
     }
 
     func matches(_ ctx: MatchContext) -> Bool {
@@ -220,6 +334,10 @@ struct RoutingRule {
             default:
                 return actual == want
             }
+        case .rematchName(let names):
+            guard let current = ctx.rematchName else { return false }
+            // mihomo 是精确字符串比较（RematchName == name），不做大小写归一。
+            return names.contains(current)
         case .final:
             return true
         }
@@ -236,16 +354,34 @@ struct RoutingRule {
 /// 无法表达这种顺序语义。规则数量通常在几十到几百，线性扫描足够，
 /// 且可以按首次命中提前退出。
 final class RuleEngine {
-    private let rules: [RoutingRule]
-    /// FINAL：**所有用户规则都未命中**、且引擎自带路由也没有覆盖时的
-    /// 兜底出站。
-    ///
-    /// 单独存放而不是混进 rules 数组，是因为它的语义层级不同：
-    /// 引擎自带路由（WG 的 allowedIPs、TS 的网段）代表「这条隧道本来
-    /// 就负责这些地址」，不该被 FINAL 抢走。若把 FINAL 当普通规则，
-    /// 它会无条件命中并短路掉引擎路由——实测表现为 WG 的对端地址被判
-    /// 成 DIRECT，包写回 flow 后又被送回 utun，死循环。
-    private let finalRule: RoutingRule?
+    /// 一张规则列表。主 rules 与每张 sub-rules 表各是一个实例：
+    /// mihomo 的 MATCH 是**列表内部**的最后一条规则，不是引擎全局状态，
+    /// 所以子规则列表必须有自己的兜底（没有兜底时该列表耗尽即直连）。
+    private struct RuleList {
+        /// 子规则表的名字；nil 表示主规则列表
+        let name: String?
+        let rules: [RoutingRule]
+        let finalRule: RoutingRule?
+
+        var isSubRule: Bool { name != nil }
+
+        /// 该列表里是否有需要真实 IP 的规则（IP-CIDR / GEOIP）。
+        var needsResolvedIP: Bool {
+            func needs(_ rule: RoutingRule) -> Bool {
+                switch rule.match {
+                case .ipCIDR, .geoip: return true
+                default: return false
+                }
+            }
+            return rules.contains(where: needs) || (finalRule.map(needs) ?? false)
+        }
+    }
+
+    private let mainList: RuleList
+    /// 子规则表：名字 → 规则列表（配置名是精确字符串，不做大小写归一）。
+    private let subRuleTables: [String: RuleList]
+    /// rematch 出站表：小写出站名 → 目标。
+    private let rematchTargets: [String: RematchTarget]
     /// 没有 final 规则时的默认出站
     private let defaultOutbound: Outbound?
 
@@ -259,25 +395,38 @@ final class RuleEngine {
     private var resolveCache: [String: (Outbound, Date)] = [:]
     private static let resolveCacheTTL: TimeInterval = 3
 
+    /// 构造引擎。`rules` 里的 MATCH 会被摘成该列表的兜底；`subRules` 的每一项
+    /// 是「子规则名 → 规则原文」，与主 rules 用同一套解析/策略解析。
     init(rules: [RoutingRule], defaultOutbound: Outbound?,
+         subRules: [String: [RoutingRule]] = [:],
+         subRuleFinals: [String: RoutingRule] = [:],
+         rematchTargets: [String: RematchTarget] = [:],
          resolvePolicy: @escaping (String) -> Outbound? = { _ in nil },
          dynamicPolicies: Set<String> = []) {
-        self.rules = rules.filter { if case .final = $0.match { return false } else { return true } }
-        self.finalRule = rules.first { if case .final = $0.match { return true } else { return false } }
+        self.mainList = RuleList(
+            name: nil,
+            rules: rules.filter { if case .final = $0.match { return false } else { return true } },
+            finalRule: rules.first { if case .final = $0.match { return true } else { return false } })
+        var tables: [String: RuleList] = [:]
+        for (name, list) in subRules {
+            tables[name] = RuleList(name: name, rules: list,
+                                    finalRule: subRuleFinals[name])
+        }
+        self.subRuleTables = tables
+        self.rematchTargets = rematchTargets
         self.defaultOutbound = defaultOutbound
         self.resolvePolicy = resolvePolicy
         self.dynamicPolicies = dynamicPolicies
     }
 
+    /// 主规则列表的 FINAL 规则（可能为 nil，表示用户没配）。
+    private var finalRule: RoutingRule? { mainList.finalRule }
+
     /// 规则里是否有需要真实 IP 的类型（IP-CIDR / GEOIP）。
     /// 本地代理入口没有假 IP；只有确实存在这类规则时才值得做一次 DNS。
     var needsResolvedIP: Bool {
-        rules.contains { rule in
-            switch rule.match {
-            case .ipCIDR, .geoip: return true
-            default: return false
-            }
-        }
+        mainList.needsResolvedIP
+            || subRuleTables.values.contains(where: { $0.needsResolvedIP })
     }
 
     /// 命中规则后按策略名重新解析；解析不到就退回构建时的结果。
@@ -304,13 +453,82 @@ final class RuleEngine {
         return out
     }
 
-    /// 按规则顺序匹配出的**规则**，不做计数。
+    /// 匹配一条连接/数据报，完成 mihomo 的 rematch 重匹配循环后返回
+    /// **最终**命中的规则。
     ///
-    /// 计数必须按连接而不是按包，而「哪条连接」只有调用方知道（要用
-    /// 五元组），所以这里只负责匹配，命中记在哪条规则由调用方拿去
-    /// `RuleHitStore` 记账。
+    /// 与 mihomo `tunnel/tunnel.go` 的 `match()` 对齐：
+    /// - 命中 rematch 出站：把 target-rematch-name / target-sub-rule 写进
+    ///   匹配上下文，然后**从规则列表开头重新匹配**；
+    /// - 每次重匹配按当前 `specialRules` 选列表（子规则表优先，名字不存在
+    ///   回退主规则——与 mihomo `getRules` 一致，配置期错误由
+    ///   `RematchTarget.validationError` 拦截）；
+    /// - rematch 链成环时停止并明确记录，兜底为 REJECT（mihomo 返回 nop
+    ///   适配器，效果是连接立即关闭；这里选择显式拒绝而不是静默直连）；
+    /// - 子规则列表耗尽且自身没有 MATCH 时按 mihomo 语义直连。
+    ///
+    /// 没经过 rematch 且没有任何规则命中时返回 nil：调用方保持原有
+    /// 「FINAL / 引擎路由 / 默认出站」的兜底顺序。经过 rematch 之后 FINAL
+    /// 必须参与判定（mihomo 的 MATCH 就在规则列表里）。
+    ///
+    /// 计数必须按连接而不是按包，「哪条连接」只有调用方知道，所以这里
+    /// 只负责匹配，命中记在哪条规则由调用方拿去 `RuleHitStore` 记账。
     func matchedRule(for ctx: MatchContext) -> RoutingRule? {
-        rules.first { $0.matches(ctx) }
+        var context = ctx
+        var chain: [String] = []
+        /// rematch 链在日志里显示配置原名（键是小写名）。
+        var displayNames: [String: String] = [:]
+        while true {
+            let list = ruleList(for: context.specialRules)
+            let first = list.rules.first { $0.matches(context) }
+            // 普通 FINAL 在「没经过 rematch 的主列表」里不在这里判定：
+            // 调用方的兜底顺序（如 IPv6 路径里引擎路由先于 FINAL）要保持。
+            let finalCandidate: RoutingRule?
+            if list.isSubRule || !chain.isEmpty {
+                finalCandidate = list.finalRule
+            } else if let final = list.finalRule, final.rematch != nil {
+                // FINAL 自己就是 rematch：必须先应用 metadata 再重匹配。
+                finalCandidate = final
+            } else {
+                finalCandidate = nil
+            }
+            if let rule = first ?? finalCandidate {
+                guard let target = rule.rematch else { return rule }
+                let key = target.proxyName.lowercased()
+                if chain.contains(key) {
+                    let path = (chain + [key]).map { displayNames[$0] ?? $0 }
+                        .joined(separator: " → ")
+                    Diag.log("rule", "[REMATCH] 环检测：\(path)；按兜底拒绝"
+                             + "（mihomo 返回 nop 适配器，效果同样是连接立即关闭）")
+                    return RoutingRule(match: .final, outbound: .reject,
+                                       source: "REMATCH-CYCLE(\(path))")
+                }
+                chain.append(key)
+                displayNames[key] = target.proxyName
+                // mihomo 的指针语义：选项为 nil 时保留上一轮的值，
+                // 只有显式配置了才覆盖。
+                if let name = target.rematchName { context.rematchName = name }
+                if let sub = target.subRule { context.specialRules = sub }
+                Diag.log("rule", "[REMATCH] \(target.proxyName) → rematch-name="
+                         + "\(context.rematchName ?? "-") sub-rule="
+                         + "\(context.specialRules ?? "-")，从头重新匹配")
+                continue
+            }
+            if list.isSubRule {
+                return RoutingRule(match: .final, outbound: .direct,
+                                   source: "SUB-RULE[\(list.name ?? "?")]:列表无命中→DIRECT")
+            }
+            return nil
+        }
+    }
+
+    /// 按当前 `specialRules` 选规则列表：子规则表优先，名字不存在回退主规则。
+    private func ruleList(for specialRules: String?) -> RuleList {
+        guard let specialRules, !specialRules.isEmpty else { return mainList }
+        if let list = subRuleTables[specialRules] { return list }
+        // 配置期校验已拦截「引用了不存在的 sub-rule」；运行期仍按 mihomo
+        // getRules 的语义回退主规则，而不是把流量丢进不存在的表。
+        Diag.log("rule", "[REMATCH] sub-rule「\(specialRules)」不存在，回退主规则")
+        return mainList
     }
 
     /// 兼容旧调用：只要出站，不要命中信息。
@@ -348,9 +566,21 @@ final class RuleEngine {
         //
         // 规则内容变化（改了配置、订阅刷新）才需要重建。
         var parts: [String] = []
-        parts.reserveCapacity(rules.count + 1)
-        for r in rules { parts.append(r.source) }
+        parts.reserveCapacity(mainList.rules.count + 1)
+        for r in mainList.rules { parts.append(r.source) }
         if let f = finalRule { parts.append("FINAL:" + f.source) }
+        // 子规则表与 rematch 出站同样影响匹配结果，必须进签名：否则改了
+        // sub-rules / target 之后规则表不会重建，热更新看起来「没生效」。
+        for name in subRuleTables.keys.sorted() {
+            guard let list = subRuleTables[name] else { continue }
+            parts.append("SUB[\(name)]")
+            for r in list.rules { parts.append(r.source) }
+            if let f = list.finalRule { parts.append("FINAL:" + f.source) }
+        }
+        for key in rematchTargets.keys.sorted() {
+            guard let t = rematchTargets[key] else { continue }
+            parts.append("REMATCH:\(key)=\(t.rematchName ?? "-")/\(t.subRule ?? "-")")
+        }
         return parts.joined(separator: "|")
     }
 
@@ -359,32 +589,81 @@ final class RuleEngine {
     /// 从配置档案的规则列表构建。
     ///
     /// 规则形如 `DOMAIN-SUFFIX,google.com,SDP`，第三段是**策略名**：
-    /// 代理名、策略组名，或 DIRECT / REJECT。策略名到实际出站的映射
-    /// 由调用方给出——这样加新的代理类型不用改这里。
+    /// 代理名、策略组名、rematch 出站名，或 DIRECT / REJECT。策略名到实际
+    /// 出站的映射由调用方给出——这样加新的代理类型不用改这里。
     ///
     /// 规则按书写顺序生效，首条命中即决定出站。`MATCH` 是兜底。
+    /// `sub-rules` 的每一项是一张独立的规则表（可被 rematch 的
+    /// `target-sub-rule` 切换进去），用同一套解析与策略解析。
     static func build(ruleLines: [String],
                       engines: [TunnelEngine],
                       providers: [String: RuleProvider] = [:],
+                      subRules: [String: [String]] = [:],
+                      rematchProxies: [String: RematchTarget] = [:],
                       resolvePolicy: @escaping (String) -> Outbound?,
                       dynamicPolicies: Set<String> = []) -> RuleEngine? {
+        let main = buildList(name: nil, lines: ruleLines, engines: engines,
+                             providers: providers, rematchProxies: rematchProxies,
+                             resolvePolicy: resolvePolicy)
+        // 子规则表：同一套解析，但没有引擎路由；空表也是合法配置
+        // （mihomo 允许 `sub1: []`，命中后列表耗尽即直连）。
+        var subTables: [String: [RoutingRule]] = [:]
+        var subFinals: [String: RoutingRule] = [:]
+        for (name, lines) in subRules {
+            let list = buildList(name: name, lines: lines, engines: [],
+                                 providers: providers, rematchProxies: rematchProxies,
+                                 resolvePolicy: resolvePolicy)
+            subTables[name] = list.list.rules
+            if let final = list.list.finalRule { subFinals[name] = final }
+        }
+
+        let all = main.list.rules + (main.list.finalRule.map { [$0] } ?? [])
+        guard !all.isEmpty else { return nil }
+        Diag.log("rule", "规则 \(all.count) 条（用户 \(all.count - main.engineCount)"
+                 + " / 引擎 \(main.engineCount)）: "
+                 + all.prefix(12).map(\.source).joined(separator: " | ")
+                 + (all.count > 12 ? " …" : ""))
+        if !subTables.isEmpty {
+            Diag.log("rule", "子规则表 " + subTables.keys.sorted()
+                .map { "\($0)(\(subTables[$0]?.count ?? 0)条)" }
+                .joined(separator: " "))
+        }
+        if !rematchProxies.isEmpty {
+            Diag.log("rule", "rematch 出站 " + rematchProxies.keys.sorted()
+                .map { "\($0)→(\(rematchProxies[$0]?.rematchName ?? "-")/"
+                    + "\(rematchProxies[$0]?.subRule ?? "-"))" }
+                .joined(separator: " "))
+        }
+        return RuleEngine(rules: all, defaultOutbound: nil,
+                          subRules: subTables, subRuleFinals: subFinals,
+                          rematchTargets: rematchProxies,
+                          resolvePolicy: resolvePolicy,
+                          dynamicPolicies: dynamicPolicies)
+    }
+
+    /// 把一批规则原文编译成一张规则列表。
+    ///
+    /// MATCH 单独摘出来作为该列表自己的兜底（mihomo 里它就是列表最后一条）；
+    /// RULE-SET 在这里展开；策略解析与 rematch 出站识别共用一条路径。
+    private static func buildList(name: String?, lines: [String],
+                                  engines: [TunnelEngine],
+                                  providers: [String: RuleProvider],
+                                  rematchProxies: [String: RematchTarget],
+                                  resolvePolicy: (String) -> Outbound?)
+        -> (list: RuleList, engineCount: Int) {
         var rules: [RoutingRule] = []
         var finalRule: RoutingRule?
 
-        for line in ruleLines {
+        for line in lines {
             guard let r = ProfileRule.parse(line) else {
                 Diag.log("rule", "忽略无法解析的规则: \(line)")
                 continue
             }
-            guard let outbound = resolvePolicy(r.policy) else {
+            // rematch 出站没有 Outbound：命中后不建连，只改匹配上下文。
+            let rematch = rematchProxies[r.policy.lowercased()]
+            let outbound = resolvePolicy(r.policy)
+            if outbound == nil, rematch == nil {
                 Diag.log("rule", "忽略规则(未知策略 \(r.policy)): \(line)")
-                continue
-            }
-
-            // MATCH 是兜底：单独存放，不参与常规匹配
-            if r.kind == .match {
-                finalRule = RoutingRule(match: .final, outbound: outbound,
-                                        source: line, policy: r.policy)
                 continue
             }
 
@@ -400,7 +679,8 @@ final class RuleEngine {
                 var expanded = 0
                 for entry in entries {
                     guard let sub = ProfileRule.parse(entry + "," + r.policy) else { continue }
-                    if let rule = makeRule(sub, outbound: outbound, policy: r.policy,
+                    if let rule = makeRule(sub, outbound: outbound, rematch: rematch,
+                                           policy: r.policy,
                                            source: "\(entry),\(r.policy)") {
                         rules.append(rule)
                         expanded += 1
@@ -413,8 +693,13 @@ final class RuleEngine {
             // 单条解析与规则集展开共用 makeRule，避免两处逻辑分叉
             // ——之前两条路径各写一套 switch，加类型时必须同时改两处，
             // 漏一处该类型就静默失效。
-            if let rule = makeRule(r, outbound: outbound, policy: r.policy, source: line) {
-                rules.append(rule)
+            if let rule = makeRule(r, outbound: outbound, rematch: rematch,
+                                   policy: r.policy, source: line) {
+                if case .final = rule.match {
+                    finalRule = rule
+                } else {
+                    rules.append(rule)
+                }
             } else {
                 Diag.log("rule", "忽略无效规则: \(line)")
             }
@@ -438,15 +723,10 @@ final class RuleEngine {
                                                source: "\(engine.name):\(cidr)"))
             }
         }
-
-        let all = rules + engineRules + (finalRule.map { [$0] } ?? [])
-        guard !all.isEmpty else { return nil }
-        Diag.log("rule", "规则 \(all.count) 条（用户 \(rules.count) / 引擎 \(engineRules.count)）: " +
-                 all.prefix(12).map(\.source).joined(separator: " | ")
-                 + (all.count > 12 ? " …" : ""))
-        return RuleEngine(rules: all, defaultOutbound: nil,
-                          resolvePolicy: resolvePolicy,
-                          dynamicPolicies: dynamicPolicies)
+        return (RuleList(name: name,
+                         rules: rules + engineRules,
+                         finalRule: finalRule),
+                engineRules.count)
     }
 
     /// PROTOCOL 支持的取值。
@@ -461,31 +741,45 @@ final class RuleEngine {
 
     /// 把一条解析好的规则转成 RoutingRule。
     /// 单条解析与规则集展开共用，避免两处逻辑分叉。
-    private static func makeRule(_ r: ProfileRule, outbound: Outbound,
+    ///
+    /// `outbound` 与 `rematch` 至少一个非 nil：rematch 出站不建连，命中后
+    /// 只更新匹配上下文，所以没有真实 Outbound（`outbound` 只是占位）。
+    private static func makeRule(_ r: ProfileRule, outbound: Outbound?,
+                                 rematch: RematchTarget? = nil,
                                  policy: String? = nil,
                                  source: String) -> RoutingRule? {
+        guard let match = matchCondition(r) else { return nil }
+        if let rematch {
+            return RoutingRule(match: match, outbound: .direct,
+                               source: source, rematch: rematch)
+        }
+        guard let outbound else { return nil }
+        return RoutingRule(match: match, outbound: outbound,
+                           source: source, policy: policy)
+    }
+
+    /// 编译规则的匹配条件（与出站无关）。nil 表示该规则无法在连接层判定。
+    private static func matchCondition(_ r: ProfileRule) -> RoutingRule.Match? {
         switch r.kind {
         case .domain:
-            return RoutingRule(match: .domain(r.value.lowercased()),
-                               outbound: outbound, source: source, policy: policy)
+            return .domain(r.value.lowercased())
         case .domainSuffix:
             let v = r.value.lowercased().hasPrefix(".")
                 ? String(r.value.lowercased().dropFirst()) : r.value.lowercased()
-            return RoutingRule(match: .domainSuffix(v), outbound: outbound, source: source, policy: policy)
+            return .domainSuffix(v)
         case .domainKeyword:
             guard !r.value.isEmpty else { return nil }
-            return RoutingRule(match: .domainKeyword(r.value.lowercased()),
-                               outbound: outbound, source: source, policy: policy)
+            return .domainKeyword(r.value.lowercased())
         case .ipCIDR:
             guard let prefix = IPPrefix(cidr: r.value) else { return nil }
-            return RoutingRule(match: .ipCIDR(prefix), outbound: outbound, source: source, policy: policy)
+            return .ipCIDR(prefix)
         case .port:
             guard let cond = PortCondition.parse(r.value) else { return nil }
-            return RoutingRule(match: .port(cond), outbound: outbound, source: source, policy: policy)
+            return .port(cond)
         case .geoip:
             let code = r.value.uppercased()
             guard !code.isEmpty else { return nil }
-            return RoutingRule(match: .geoip(code), outbound: outbound, source: source, policy: policy)
+            return .geoip(code)
         case .domainWildcard:
             let pattern = r.value.lowercased()
             guard !pattern.isEmpty,
@@ -493,11 +787,10 @@ final class RuleEngine {
                 Diag.log("rule", "通配符模式无效：\(r.value)")
                 return nil
             }
-            return RoutingRule(match: .domainWildcard(regex, pattern: pattern),
-                               outbound: outbound, source: source, policy: policy)
+            return .domainWildcard(regex, pattern: pattern)
         case .ipCIDR6:
             guard let prefix = IPv6Prefix(cidr: r.value) else { return nil }
-            return RoutingRule(match: .ipCIDR6(prefix), outbound: outbound, source: source, policy: policy)
+            return .ipCIDR6(prefix)
         case .protocol:
             let name = r.value.uppercased()
             // 应用层协议（HTTP/HTTPS/MTProto 等）需要解析流量才能判断，
@@ -507,13 +800,22 @@ final class RuleEngine {
                          + Self.supportedProtocols.joined(separator: "/") + "）")
                 return nil
             }
-            return RoutingRule(match: .protocol(name), outbound: outbound, source: source, policy: policy)
+            return .protocol(name)
+        case .rematchName:
+            let names = ProfileRule.rematchNames(r.value)
+            guard !names.isEmpty else {
+                Diag.log("rule", "REMATCH-NAME 规则缺少名字：\(r.value)")
+                return nil
+            }
+            return .rematchName(names)
+        case .match:
+            return .final
         case .userAgent:
             // UA 只能由本地 HTTP 代理判定（CONNECT 里的明文头）。TUN 路径
             // 拿到的是裸 IP 包，HTTPS 是密文，这里明确跳过而不是当成别的类型。
             // 判定在 LocalProxyServer 里，用同一份 ProfileRule 解析。
             return nil
-        case .ruleSet, .match:
+        case .ruleSet:
             return nil
         }
     }

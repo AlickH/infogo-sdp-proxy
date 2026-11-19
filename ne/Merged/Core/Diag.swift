@@ -27,6 +27,12 @@ enum Diag {
     private static let sizeCheckInterval = 4096
     private static let maxLogSize = 4 * 1024 * 1024
 
+    /// 自检/诊断注入点：非 nil 时每条日志额外投递给它（生产恒为 nil）。
+    ///
+    /// 只由自检（Tools/ 下的探针）设置，用来断言「rematch 环检测」这类
+    /// 只出现在日志里的结论；生产路径不设置，等于零开销。
+    nonisolated(unsafe) static var sink: (@Sendable (String, String) -> Void)?
+
     /// App Group 容器内的日志文件；容器不可用时退回统一日志。
     static var path: String? {
         guard let base = FileManager.default
@@ -39,6 +45,8 @@ enum Diag {
         // 统一日志是异步排队的，先写；它不依赖文件队列。
         os_log("%{public}@", log: OSLog(subsystem: "com.alick.sdp-proxy.tunnel", category: tag),
                type: .default, message)
+        // 自检探针：同步投递一份原文（生产为 nil）。
+        if let sink { sink(tag, message) }
 
         queue.async {
             let line = "\(formatter.string(from: Date())) [\(tag)] \(message)\n"

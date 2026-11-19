@@ -15,7 +15,7 @@ enum ProfileYAML {
     private static let nestedMapKeys: Set<String> = [
         "reality-opts", "ws-opts", "grpc-opts",
         "http-opts", "xhttp-opts", "h2-opts", "httpupgrade-opts", "plugin-opts",
-        "ech-opts", "realm-opts",
+        "ech-opts", "realm-opts", "mkcp-opts", "kcp-opts",
     ]
 
     // MARK: - 读
@@ -48,6 +48,9 @@ enum ProfileYAML {
         /// proxies / proxy-groups 段里条目的缩进层级，用于区分条目与列表值
         var itemIndent: Int? = nil
         var providerIndent = Int.max
+        /// 顶层 `sub-rules:` 段里正在收集的子规则名
+        var subRuleName = ""
+        var subRuleNames = Set<String>()
 
         func flushNestedList() {
             if let listKey = nestedListKey, !nestedListValues.isEmpty {
@@ -140,6 +143,39 @@ enum ProfileYAML {
                 } else if trimmed.hasPrefix("-") {
                     // 允许 `-` 单独一行表示空项，直接跳过
                     continue
+                }
+            case "sub-rules", "sub_rules":
+                // mihomo 顶层子规则表：
+                //   sub-rules:
+                //     sub1:
+                //       - MATCH,REJECT
+                //     sub2: [DOMAIN,example.com,DIRECT, MATCH,DIRECT]
+                //
+                // 名字是精确字符串（区分大小写），重复声明在 YAML 语义里是
+                // 非法配置——不静默合并，记进 parseIssues 由上层明确报错。
+                if trimmed.hasPrefix("- ") {
+                    let line = unquote(String(trimmed.dropFirst(2))
+                        .trimmingCharacters(in: .whitespaces))
+                    guard !subRuleName.isEmpty, !line.isEmpty else { continue }
+                    profile.subRules[subRuleName, default: []].append(line)
+                } else if let colon = trimmed.firstIndex(of: ":") {
+                    let key = unquote(String(trimmed[..<colon])
+                        .trimmingCharacters(in: .whitespaces))
+                    let rest = String(trimmed[trimmed.index(after: colon)...])
+                        .trimmingCharacters(in: .whitespaces)
+                    guard !key.isEmpty else { continue }
+                    subRuleName = key
+                    if subRuleNames.insert(key).inserted {
+                        profile.subRules[key] = []
+                    } else {
+                        profile.parseIssues.append("sub-rules 名字重复：\(key)")
+                    }
+                    if rest.hasPrefix("[") {
+                        profile.subRules[key] = parseFlowList(rest)
+                    } else if !rest.isEmpty {
+                        profile.parseIssues.append(
+                            "sub-rules「\(key)」应为规则列表（块列表或 [..]），实际是「\(rest)」")
+                    }
                 }
             case "rule-providers", "rule_providers":
                 // 形如：
@@ -776,6 +812,20 @@ enum ProfileYAML {
         out.append("rules:")
         for r in profile.rules {
             out.append("  - \(r)")
+        }
+        // 子规则表整体输出在 rules 之后。空表时一行都不写，保持与旧版本
+        // 完全相同的落盘结果（sub-rules 未出现的配置序列化结果不变）。
+        if !profile.subRules.isEmpty {
+            out.append("sub-rules:")
+            for name in profile.subRules.keys.sorted() {
+                let rules = profile.subRules[name] ?? []
+                if rules.isEmpty {
+                    out.append("  \(name): []")
+                    continue
+                }
+                out.append("  \(name):")
+                for r in rules { out.append("    - \(r)") }
+            }
         }
         return out.joined(separator: "\n") + "\n"
     }

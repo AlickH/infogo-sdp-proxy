@@ -108,6 +108,14 @@ final class MergedProvider: NEPacketTunnelProvider {
             ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             ?? [:]
         let profile = Self.loadProfile()
+        // rematch / sub-rules 配置写错必须在启动阶段失败：静默丢掉一条规则
+        // 会让流量落到下一条（通常是 MATCH/DIRECT），用户看不出没生效。
+        if let rematchError = Self.rematchConfigError(profile: profile) {
+            Diag.log("rule", "rematch 配置无效：\(rematchError)")
+            DialerRegistry.shared.removeAll()
+            completionHandler(MergedProviderError.invalidRematch(rematchError))
+            return
+        }
         if let mismatch = DialerRegistry.catalogMismatch() {
             Diag.log("proxy", mismatch)
         }
@@ -417,6 +425,13 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
         // 否则热更新会漏掉第二个同类型节点。
         let profile = Self.loadProfile()
+        // 热更新同样先校验：配置写错时保留当前规则表并明确报错，不要把
+        // 全表替换成空。
+        if let rematchError = Self.rematchConfigError(profile: profile) {
+            Diag.log("rule", "热更新：rematch 配置无效，保留当前规则表：\(rematchError)")
+            completion("error:invalid-rematch")
+            return
+        }
         let nodeSpecs = Self.resolveNodes(profile: profile, cfg: cfg)
         var engineConfigs: [String: [String: Any]] = [:]
         for spec in nodeSpecs { engineConfigs[spec.id] = spec.config }
@@ -806,7 +821,10 @@ final class MergedProvider: NEPacketTunnelProvider {
             .filter { $0.type.lowercased() == "load-balance" }
             .map { $0.name.lowercased() })
         return RuleEngine.build(ruleLines: lines, engines: engines,
-                                providers: profile.ruleProviders, resolvePolicy: resolve,
+                                providers: profile.ruleProviders,
+                                subRules: profile.subRules,
+                                rematchProxies: RematchTarget.table(from: profile.proxies),
+                                resolvePolicy: resolve,
                                 dynamicPolicies: dynamicPolicies)
     }
 
@@ -944,10 +962,13 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 三万条规则（含通配符正则编译）——无条件重建会把 CPU 打满，表现就是
     /// VPN 卡死。这里先比输入指纹，没变就完全跳过构建。
     private var lastRuleInputs: String = ""
+    /// 上次记录的 rematch 配置错误：避免每 2 秒刷同一条日志。
+    private var lastRematchError: String?
 
     private func ruleInputFingerprint(profile: Profile, cfg: [String: Any]) -> String {
         // 只取影响规则表内容的输入：规则原文、策略组定义、组的手动选择、
-        // 引擎名称（引擎路由会变成规则）。
+        // 引擎名称（引擎路由会变成规则）、子规则表与 rematch 出站
+        // （两者都直接改变规则命中结果）。
         //
         // **不包含**策略组当前选中的节点：出站在每次命中时重新解析，
         // 组切换不需要重建规则表。
@@ -958,7 +979,15 @@ final class MergedProvider: NEPacketTunnelProvider {
             .map { "\($0.name):\($0.type):\($0.proxies.joined(separator: "+")):\($0.use.joined(separator: "+"))" }
             .joined(separator: ";")
         let enginePart = engines.map(\.name).sorted().joined(separator: ",")
+        let subRulePart = profile.subRules.keys.sorted()
+            .map { "\($0)=\((profile.subRules[$0] ?? []).joined(separator: "/"))" }
+            .joined(separator: ";")
+        let rematchPart = RematchTarget.table(from: profile.proxies)
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\($0.value.rematchName ?? "-")/\($0.value.subRule ?? "-")" }
+            .joined(separator: ",")
         return "\(profile.rules.count)|\(profile.rules.hashValue)|"
+             + "\(subRulePart.hashValue)|\(rematchPart)|"
              + "\(groupPart.hashValue)|\(selPart)|\(enginePart)"
     }
 
@@ -968,6 +997,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         let engineList = engines
         guard !engineList.isEmpty else { return }
         let cfg = SharedStore.readConfig() ?? [:]
+
+        // rematch / sub-rules 写错时保留当前规则表（不要把全表换空），
+        // 日志只在错误变化时打一次。
+        if let error = Self.rematchConfigError(profile: profile) {
+            if lastRematchError != error {
+                lastRematchError = error
+                Diag.log("rule", "规则表重建跳过：rematch 配置无效：\(error)")
+            }
+            return
+        }
+        lastRematchError = nil
 
         // 输入没变就跳过：省掉三万条规则的重建与日志
         let fingerprint = ruleInputFingerprint(profile: profile, cfg: cfg)
@@ -984,6 +1024,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             .map { $0.name.lowercased() })
         guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
                                              providers: profile.ruleProviders,
+                                             subRules: profile.subRules,
+                                             rematchProxies: RematchTarget.table(
+                                                 from: profile.proxies),
                                              resolvePolicy: resolve) else { return }
         // 与当前生效的规则表比较，变了才替换
         let signature = rebuilt.signature()
@@ -1364,6 +1407,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
+    /// rematch / sub-rules 的加载期校验。返回 nil 表示合法。
+    ///
+    /// 判定规则集中在 `RematchTarget.validationError`（与 `RuleEngine.build`
+    /// 使用同一份定义），这里只补上 YAML 解析器记录的结构性问题。
+    private static func rematchConfigError(profile: Profile) -> String? {
+        if let issue = profile.parseIssues.first { return issue }
+        return RematchTarget.validationError(proxies: profile.proxies,
+                                             rules: profile.rules,
+                                             subRules: profile.subRules)
+    }
+
     /// 启动期链式配置校验：返回第一个明确原因，nil 表示没问题。
     ///
     /// 两类问题：
@@ -1556,6 +1610,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         var out: [NodeSpec] = []
         var seenKind = Set<String>()
         for proxy in profile.proxies {
+            // rematch 不是引擎：它不建连、没有节点规格。规则命中后由
+            // RuleEngine 的重匹配循环消费（规则表里照常引用它的名字）。
+            if proxy.type.lowercased() == RematchTarget.typeName {
+                Diag.log("merged", "rematch 出站「\(proxy.name)」不建连（仅规则重匹配）")
+                continue
+            }
             // 配置文件用的是 Clash 的类型名（wireguard / tailscale），
             // 内部引擎按短名注册（wg / ts）。这一步转换不能省——
             // 少了它引擎匹配不上，表现是「配了三个代理只建出一个」。
@@ -1653,8 +1713,17 @@ final class MergedProvider: NEPacketTunnelProvider {
                 out["peers"] = peers.map { p -> [String: Any] in
                     var item: [String: Any] = [:]
                     if let v = p["public-key"] ?? p["publicKey"] { item["publicKey"] = v }
-                    if let v = p["preshared-key"] ?? p["presharedKey"] { item["presharedKey"] = v }
-                    if let v = p["endpoint"] { item["endpoint"] = v }
+                    if let v = p["pre-shared-key"] ?? p["preshared-key"]
+                        ?? p["presharedKey"] { item["presharedKey"] = v }
+                    // mihomo 的 peer 用 server/port 两个字段，wg-quick 用 endpoint；
+                    // 两种写法都接受，server+port 拼成 endpoint。
+                    if let v = p["endpoint"], !v.isEmpty {
+                        item["endpoint"] = v
+                    } else if let host = p["server"] ?? p["host"], !host.isEmpty {
+                        let port = (p["port"] ?? "").trimmingCharacters(in: .whitespaces)
+                        let endpoint = port.isEmpty ? host : "\(host):\(port)"
+                        item["endpoint"] = endpoint
+                    }
                     if let raw = p["allowed-ips"] ?? p["allowedIPs"] {
                         item["allowedIPs"] = raw.split(separator: ",")
                             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1663,6 +1732,14 @@ final class MergedProvider: NEPacketTunnelProvider {
                     if let raw = p["keepalive"] ?? p["persistent-keepalive"],
                        let n = Int(raw.trimmingCharacters(in: .whitespaces)) {
                         item["keepalive"] = n
+                    }
+                    // per-peer reserved（mihomo 写法）：engine 会明确拒绝
+                    // （Go 桥的 reserved 是 per-device 全局改写），这里原样
+                    // 传递，绝不静默丢掉。
+                    if let raw = p["reserved"], !raw.isEmpty {
+                        let parts = raw.split(whereSeparator: { $0 == "," || $0 == " " })
+                            .compactMap { Int($0) }.filter { (0...255).contains($0) }
+                        if parts.count == 3 { item["reserved"] = parts }
                     }
                     return item
                 }.filter { ($0["publicKey"] as? String)?.isEmpty == false }
@@ -1675,6 +1752,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("keepalive") { out["persistentKeepalive"] = v }
+            // ip-stack：本引擎只有 system 语义，其余取值由引擎明确拒绝；
+            // 这里必须透传，否则 YAML 里写了会被上游静默忽略。
+            if let v = fields["ip-stack"], !v.isEmpty {
+                out["ip-stack"] = v
+            } else if let mode = maps["ip-stack"]?["mode"], !mode.isEmpty {
+                out["ip-stack"] = mode
+            }
             // WARP 的 reserved：三个字节，Clash 写法是 `reserved: [1, 2, 3]`
             if let raw = fields["reserved"], !raw.isEmpty {
                 let parts = raw.split(whereSeparator: { $0 == "," || $0 == " " })
@@ -1940,12 +2024,15 @@ final class MergedProvider: NEPacketTunnelProvider {
     enum MergedProviderError: LocalizedError {
         case noNodes
         case invalidChain(String)
+        case invalidRematch(String)
         var errorDescription: String? {
             switch self {
             case .noNodes:
                 return "配置档案里没有可用的节点"
             case .invalidChain(let reason):
                 return "链式代理配置无效：\(reason)"
+            case .invalidRematch(let reason):
+                return "rematch 配置无效：\(reason)"
             }
         }
     }

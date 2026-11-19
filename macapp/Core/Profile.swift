@@ -62,6 +62,19 @@ struct Profile: Equatable {
     /// 保留字符串而不是解析后的结构，是因为要支持用户在文本框里直接编辑。
     var rules: [String] = []
 
+    /// 子规则列表（mihomo 顶层 `sub-rules:`）：名字 → 规则原文列表。
+    ///
+    /// 与 mihomo 一致，这是一张**独立**的规则表：`rematch` 出站的
+    /// `target-sub-rule` 命中后，重匹配改用这张表里的规则，而不是主 rules。
+    /// 名字在配置里是精确字符串（不区分大小写的按键归一化会改变引用语义）。
+    var subRules: [String: [String]] = [:]
+
+    /// YAML 解析时发现的结构性问题（如重复的 `sub-rules` 名字）。
+    ///
+    /// 解析器对订阅这种不可信输入不抛错（整份丢弃比跳过一行更糟），
+    /// 但问题必须有去处：扩展侧启动时据此明确失败，App 侧保存校验也会读。
+    var parseIssues: [String] = []
+
     /// 展开 proxy-providers：把远端订阅里的节点并入 proxies，
     /// 并把组的 `use:` 展开成具体的成员名。
     ///
@@ -805,6 +818,9 @@ struct ProfileRule: Equatable {
         /// 引用一个规则集。VALUE 是 URL（Surge 风格）或 rule-providers
         /// 里定义的名称（Clash 风格）。
         case ruleSet = "RULE-SET"
+        /// 按 rematch 出站写入 metadata 的 `rematch-name` 匹配（mihomo）。
+        /// VALUE 是名字，可用 `/` 分隔多个名字（任一命中）。
+        case rematchName = "REMATCH-NAME"
         case match = "MATCH"
     }
 
@@ -833,9 +849,26 @@ struct ProfileRule: Equatable {
             guard parts.count >= 2 else { return nil }
             return ProfileRule(kind: .match, value: "", policy: parts[1], noResolve: false)
         }
+        // REMATCH-NAME 的名字不能为空；`/` 分隔多个名字（mihomo 语义）。
+        // 空名字在 mihomo 里是加载期错误，这里按「无法解析」处理，让
+        // 配置校验和规则构建都能明确报出来，而不是静默不命中。
+        if kind == .rematchName {
+            guard parts.count >= 3, !rematchNames(parts[1]).isEmpty else { return nil }
+            return ProfileRule(kind: .rematchName, value: parts[1],
+                               policy: parts[2], noResolve: false)
+        }
         guard parts.count >= 3 else { return nil }
         let noResolve = parts.count >= 4 && parts[3].lowercased() == "no-resolve"
         return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve)
+    }
+
+    /// REMATCH-NAME 的 VALUE 拆成名字列表：`alpha/beta` → ["alpha", "beta"]。
+    /// 任一段为空（`alpha//beta`、空串）返回空数组，调用方据此判为非法。
+    static func rematchNames(_ raw: String) -> [String] {
+        let names = raw.split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !names.isEmpty, names.allSatisfy({ !$0.isEmpty }) else { return [] }
+        return names
     }
 }
 
