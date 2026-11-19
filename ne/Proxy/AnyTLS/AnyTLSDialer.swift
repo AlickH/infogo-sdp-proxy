@@ -20,16 +20,17 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
 
     /// 支持的修饰器：`shadow-tls-opts` / `restls-opts` / `jls-opts`（都取代
     /// TLS 外层）、通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify，
-    /// 仅普通 TLS 路径）。三个外层修饰器互斥。
-    /// 明确拒绝：REALITY / mux / client-fingerprint / client-metadata
+    /// 仅普通 TLS 路径）、`client-fingerprint: chrome`（普通 TLS 路径改走
+    /// RealityTLS.mm 的 Chrome 120 形态自建 ClientHello，握手后仍是普通 TLS
+    /// 记录层）。三个外层修饰器互斥。
+    /// 明确拒绝：REALITY / mux / client-metadata、chrome 以外的浏览器指纹
     /// 以及会话复用调优参数；Restls / ShadowTLS / JLS 不接受 mTLS/ECH/
     /// pinning（与 mihomo 一样，这些选项是给普通 TLS 路径的，叠加没有语义）。
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         let mapKeys = ["reality-opts", "mux"]
         for key in mapKeys where !(maps[key] ?? [:]).isEmpty { return false }
-        let flatKeys = ["jls", "reality", "mux",
-                        "client-fingerprint", "client-metadata",
+        let flatKeys = ["jls", "reality", "mux", "client-metadata",
                         "idle-session-check-interval", "idle-session-timeout",
                         "min-idle-session", "disable-reuse"]
         for key in flatKeys {
@@ -51,10 +52,52 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let securityModes = [shadow.options != nil, restls.options != nil,
                              jls.options != nil].filter { $0 }.count
         if securityModes > 1 { return false }
+        // client-fingerprint=chrome：只接普通 TLS 路径；只支持 chrome，其它
+        // 指纹、以及需要另一条 TLS 引擎的修饰器组合在注册期明确拒绝。
+        if clientFingerprintError(config: config, maps: maps, tls: tls) != nil {
+            return false
+        }
         if restls.options != nil, tls.needsBoringTLS { return false }
         if shadow.options != nil, tls.needsBoringTLS { return false }
         if jls.options != nil, tls.needsBoringTLS { return false }
         return true
+    }
+
+    /// `client-fingerprint` 的解析与组合校验；返回错误说明，nil = 没配置或可用。
+    ///
+    /// 本轮只实现 `chrome`：普通 TLS 链路用 RealityTLS.mm 的 opt-in 通用路径
+    /// （Chrome 120 形态自建 ClientHello，握手后保留 TLS 记录层）。其它浏览器
+    /// 指纹明确拒绝，绝不静默退回系统 TLS。互斥项的依据：
+    ///   - ShadowTLS / Restls / JLS：各自取代外层 TLS（mihomo 把它们放在同一个
+    ///     `securityModes` 列表里），叠加没有语义；
+    ///   - mTLS / ECH / pinning / name-cert-verify：这些修饰器要在 BoringTLS 的
+    ///     ClientHello 上生效，而 Chrome 指纹由自建引擎构造 ClientHello。
+    /// 节点级网络选项由注册层的 `NetOptions.registrationRejection` 统一拒绝
+    /// （AnyTLS 未接线），与是否配指纹无关，这里不重复。
+    static func clientFingerprintError(config: [String: String],
+                                       maps: [String: [String: String]],
+                                       tls: ProxyTLS) -> String? {
+        let raw = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard !raw.isEmpty else { return nil }
+        guard raw.lowercased() == "chrome" else {
+            return "anytls client-fingerprint=\(raw) 未实现（本轮只支持 chrome）"
+        }
+        if ShadowTLSClientOptions.parse(
+            config: config, maps: maps, server: config["server"] ?? "").options != nil {
+            return "anytls client-fingerprint 与 ShadowTLS 互斥（两者都占外层 TLS）"
+        }
+        if RestlsClientOptions.parse(config: config, maps: maps).options != nil {
+            return "anytls client-fingerprint 与 Restls 互斥（两者都占外层 TLS）"
+        }
+        if JLSClientOptions.parse(config: config, maps: maps).options != nil {
+            return "anytls client-fingerprint 与 JLS 互斥（两者都占外层 TLS）"
+        }
+        if tls.needsBoringTLS {
+            return "anytls client-fingerprint 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
+                + "（这些修饰器在 BoringTLS 的 ClientHello 上生效，指纹由自建引擎构造）"
+        }
+        return nil
     }
 
     private let name: String
@@ -71,8 +114,11 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     private let restls: RestlsClientOptions?
     /// jls-opts（nil = 普通 TLS / ShadowTLS / Restls 路径）。
     private let jls: JLSClientOptions?
-    /// shadow-tls-opts / restls-opts / jls-opts 的解析/组合错误
-    /// （supports 之外再兜一层明确失败）。
+    /// `client-fingerprint: chrome`（普通 TLS 链路改走 RealityTLS.mm 的
+    /// Chrome 120 形态自建 ClientHello；nil 以外的指纹在注册期已拒绝）。
+    private let chromeFingerprint: Bool
+    /// shadow-tls-opts / restls-opts / jls-opts / client-fingerprint 的解析/
+    /// 组合错误（supports 之外再兜一层明确失败）。
     private let configError: String?
     /// 在 init 里建好：lazy 初始化在多线程同时 connect 时不是线程安全的
     private let client: AnyTLSClient
@@ -97,6 +143,8 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.restls = restls.options
         let jls = JLSClientOptions.parse(config: config, maps: maps)
         self.jls = jls.options
+        self.chromeFingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased() == "chrome"
         let modes = [shadow.options != nil, restls.options != nil,
                      jls.options != nil].filter { $0 }.count
         if let error = shadow.error {
@@ -107,6 +155,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
             self.configError = "anytls jls-opts 配置无效：\(error)"
         } else if modes > 1 {
             self.configError = "anytls ShadowTLS / Restls / JLS 互斥（都取代 TLS 外层）"
+        } else if let error = Self.clientFingerprintError(config: config,
+                                                          maps: maps, tls: tls) {
+            self.configError = error
         } else if restls.options != nil, tls.needsBoringTLS {
             self.configError = "anytls Restls 不能与 mTLS/ECH/pinning/name-cert-verify 叠加"
         } else if shadow.options != nil, tls.needsBoringTLS {
@@ -118,6 +169,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         }
         self.client = AnyTLSClient(server: server, port: port,
                                    passwordDigest: passwordDigest, tls: tls,
+                                   chromeFingerprint: chromeFingerprint,
                                    shadowTLS: shadow.options,
                                    restls: restls.options,
                                    jls: jls.options)
@@ -127,9 +179,10 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
 
     /// 链式拨号：TLS 之上的会话/流逻辑不变，只是底层连接由前置代理提供。
     /// 通用 TLS 修饰器（mTLS/ECH/pinning）走 BoringSSL、ShadowTLS / Restls /
-    /// JLS 自己开裸 socket 做握手，都不能叠在已有流上，这类节点明确不支持链式。
+    /// JLS / `client-fingerprint: chrome` 自己开裸 socket 做握手，都不能叠在
+    /// 已有流上，这类节点明确不支持链式。
     var supportsChaining: Bool {
-        !tls.needsBoringTLS && tls.configError == nil
+        !tls.needsBoringTLS && tls.configError == nil && !chromeFingerprint
             && shadowTLS == nil && restls == nil && jls == nil
     }
 
@@ -152,6 +205,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
                 reject("JLS 自己开裸 socket 做 TLS 1.3 握手，无法在链式流上执行")
             } else if shadowTLS != nil {
                 reject("ShadowTLS 自己开裸 socket 做握手，无法在链式流上执行")
+            } else if chromeFingerprint {
+                reject("client-fingerprint 的连接由自建 TLS 引擎建立"
+                       + "（自己开裸 socket 做握手），无法在链式流上执行")
             } else {
                 reject("TLS 修饰器无法在链式流上执行")
             }
@@ -245,12 +301,58 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     }
 }
 
+/// 把 `RealityTLSStream`（Chrome 形态自建 ClientHello 的 TLS 1.3 记录层）
+/// 适配成 `ProxyStream`，作为 AnyTLS 会话的底层连接。
+///
+/// 语义与 `Reality/RealityVision.swift` 的 `RealityTLSProxyStream` 相同；这里
+/// 内联一份的原因是自检脚本按手写源文件清单编译 AnyTLS（不额外拉入
+/// RealityVision.swift），避免 AnyTLS 的接线把 REALITY vision 一起拖进每个
+/// 自检的最小构建。
+private final class AnyTLSChromeTLSStream: ProxyStream, @unchecked Sendable {
+    private let stream: RealityTLSStream
+    private let queue: DispatchQueue
+
+    var onFailure: ((Error) -> Void)? {
+        didSet {
+            guard onFailure != nil else { return }
+            stream.failureHandler = { [weak self] error in
+                guard let self else { return }
+                self.queue.async { self.onFailure?(error) }
+            }
+        }
+    }
+
+    init(stream: RealityTLSStream, queue: DispatchQueue) {
+        self.stream = stream
+        self.queue = queue
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.sendBytes(data) { [queue] error in
+            queue.async { completion(error) }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        stream.receiveMaximumLength(UInt(maximumLength)) { [queue] data, eof, error in
+            queue.async { completion(data, eof, error) }
+        }
+    }
+
+    func finishSend() { stream.finishSend() }
+    func cancel() { stream.cancel() }
+}
+
 /// 一个节点上的会话池：优先复用已有会话，没有可用的才新建 TLS。
 final class AnyTLSClient: @unchecked Sendable {
     private let server: String
     private let port: UInt16
     private let passwordDigest: Data
     private let tls: ProxyTLS
+    /// `client-fingerprint: chrome`：普通 TLS 外层改走 RealityTLS.mm 的
+    /// Chrome 120 形态自建 ClientHello（握手后仍是普通 TLS 记录层）。
+    private let chromeFingerprint: Bool
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
     private let shadowTLS: ShadowTLSClientOptions?
     /// Restls 外层（nil = 普通 TLS / ShadowTLS / JLS）。
@@ -262,12 +364,14 @@ final class AnyTLSClient: @unchecked Sendable {
     private var sweepTimer: DispatchSourceTimer?
 
     init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS,
+         chromeFingerprint: Bool,
          shadowTLS: ShadowTLSClientOptions?, restls: RestlsClientOptions?,
          jls: JLSClientOptions?) {
         self.server = server
         self.port = port
         self.passwordDigest = passwordDigest
         self.tls = tls
+        self.chromeFingerprint = chromeFingerprint
         self.shadowTLS = shadowTLS
         self.restls = restls
         self.jls = jls
@@ -334,6 +438,30 @@ final class AnyTLSClient: @unchecked Sendable {
             return
         }
         guard let shadowTLS else {
+            if chromeFingerprint {
+                // 通用 Chrome 120 形态自建 ClientHello（RealityTLS.mm 的 opt-in
+                // plain 引擎）：握手后保留 TLS 记录层。证书校验走普通 TLS 语义
+                // ——skip-cert-verify，以及 sni 主机名（节点 server 是 IP 时
+                // 引擎按 IP SAN 校验）。ALPN 按 AnyTLS 现有语义把节点的 `alpn`
+                // 原样交给引擎；未配置时引擎用 Chrome 默认 ["h2","http/1.1"]。
+                //
+                // 等 whenReady 再交出连接：握手失败（证书/协议错误）必须在
+                // connect 阶段明确失败；普通 TLS 路径的 connectStream 也是
+                // 握手完成才返回。
+                let stream = RealityTLSStream(host: server, port: port,
+                                              sni: tls.serverName,
+                                              alpn: tls.alpn,
+                                              skipVerify: tls.skipVerify)
+                let adapter = AnyTLSChromeTLSStream(stream: stream, queue: queue)
+                stream.whenReady { error in
+                    if let error {
+                        completion(.failure(error))
+                        return
+                    }
+                    completion(.success(adapter))
+                }
+                return
+            }
             // ECH 证据：ECH 请求了但服务端没接受时 BoringTLS 直接让握手失败，
             // 能走到这里说明 ECH 结果已确定；把 ECH_ACCEPTED 写进诊断日志供
             // 自检断言（与 TUIC / Hysteria2 的 ECH 证据同语义）。只在配了

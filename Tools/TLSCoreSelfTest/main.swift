@@ -779,8 +779,11 @@ func runSupports() -> Never {
         config: anyBase, maps: ["ech-opts": echConfig]), true)
     check("anytls REALITY", AnyTLSDialer.supports(
         config: anyBase, maps: ["reality-opts": ["public-key": "x"]]), false)
-    check("anytls client-fingerprint", AnyTLSDialer.supports(
+    check("anytls client-fingerprint=chrome", AnyTLSDialer.supports(
         config: anyBase.merging(["client-fingerprint": "chrome"]) { _, b in b },
+        maps: [:]), true)
+    check("anytls client-fingerprint=firefox 拒绝", AnyTLSDialer.supports(
+        config: anyBase.merging(["client-fingerprint": "firefox"]) { _, b in b },
         maps: [:]), false)
     check("anytls client-metadata", AnyTLSDialer.supports(
         config: anyBase.merging(["client-metadata": "x"]) { _, b in b },

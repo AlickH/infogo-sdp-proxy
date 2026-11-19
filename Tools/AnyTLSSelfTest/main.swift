@@ -62,6 +62,11 @@ struct Options {
     var configOnly = false
     /// 追加的块选项（例如与 shadow-tls-opts / restls-opts / jls-opts 组合）。
     var extraMaps: [String: [String: String]] = [:]
+    /// `client-fingerprint`（空 = 不配置；只支持 chrome）。
+    var clientFingerprint = ""
+    /// 追加的节点平铺字段（例如 mTLS 的 certificate/private-key、pinning、
+    /// name-cert-verify；--map 只能给块选项）。
+    var extraConfig: [String: String] = [:]
 }
 
 func badArgs(_ message: String) -> Never {
@@ -123,6 +128,14 @@ func parseOptions(_ args: [String]) -> Options {
             options.extraMaps[parts[0], default: [:]][parts[1]] =
                 String(pair[pair.index(after: eq)...])
         case "--config-only": options.configOnly = true
+        case "--client-fingerprint": options.clientFingerprint = nextValue(arg)
+        case "--config":
+            let pair = nextValue(arg)
+            guard let eq = pair.firstIndex(of: "=") else {
+                badArgs("--config 需要 key=value")
+            }
+            options.extraConfig[String(pair[..<eq])] =
+                String(pair[pair.index(after: eq)...])
         default: badArgs("未知参数 \(arg)")
         }
         index += 1
@@ -248,6 +261,10 @@ func dialerConfig(_ options: Options) -> [String: String] {
         "skip-cert-verify": options.skipCertVerify ? "true" : "false",
     ]
     if let sni = options.sni { config["sni"] = sni }
+    if !options.clientFingerprint.isEmpty {
+        config["client-fingerprint"] = options.clientFingerprint
+    }
+    for (key, value) in options.extraConfig { config[key] = value }
     return config
 }
 
@@ -456,6 +473,36 @@ func runExpectFail(_ options: Options) -> Never {
     exit(0)
 }
 
+// ── 子命令：hello（把 ClientHello 发到抓包服务端）──────────────────────
+
+/// 只做「连到抓包服务端并把第一份 ClientHello 发出去」：抓包服务端收完
+/// ClientHello 会回一条 fatal alert，因此连接通常以 TLS 失败结束；只要
+/// supports() 放行且我们拿到了结果，就证明 ClientHello 已上线（原始字节由
+/// 脚本拿去和 uTLS 参考对比）。
+func runHello(_ options: Options) -> Never {
+    let config = dialerConfig(options)
+    let maps = dialerMaps(options)
+    guard AnyTLSDialer.supports(config: config, maps: maps) else {
+        failTest("supports() 拒绝了该节点配置（config=\(config) maps=\(maps)）")
+    }
+    let dialer = AnyTLSDialer(name: "anytls-fingerprint-selftest", config: config,
+                              maps: maps)
+    let queue = DispatchQueue(label: "anytls.fp.hello.\(UUID().uuidString)")
+    let box = ResultBox<ProxyStream>()
+    dialer.connect(host: options.targetHost, port: options.targetPort,
+                   queue: queue) { box.set($0) }
+    switch waitFor(box, timeout: max(options.timeout, 15),
+                   what: "AnyTLS 建流（抓包）") {
+    case .failure(let error):
+        print("HELLO_RESULT=failure \(error.localizedDescription)")
+    case .success(let stream):
+        stream.cancel()
+        print("HELLO_RESULT=success")
+    }
+    print("PASS hello sent")
+    exit(0)
+}
+
 // ── 子命令：supports ─────────────────────────────────────────────────
 
 func runSupports() -> Never {
@@ -522,13 +569,76 @@ func runSupports() -> Never {
     check("anytls ech-opts 与 client-fingerprint 拒绝", !AnyTLSDialer.supports(
         config: base.merging(["client-fingerprint": "chrome"]) { _, b in b },
         maps: echMaps))
-    // 链式：ECH 必须走 BoringSSL 裸 socket，不能在已有流上做 TLS。
+
+    // client-fingerprint=chrome：普通 TLS 链路改走 RealityTLS.mm 的 opt-in
+    // Chrome 120 形态自建 ClientHello；只支持 chrome，且与其它 TLS 层/
+    // BoringTLS 修饰器/链式互斥。
+    let chromeBase = base.merging(["client-fingerprint": "chrome"]) { _, b in b }
+    let mtlsConfig: [String: String] = [
+        "certificate": "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n",
+        "private-key": "-----BEGIN PRIVATE KEY-----\nX\n-----END PRIVATE KEY-----\n",
+    ]
+    check("anytls client-fingerprint=chrome", AnyTLSDialer.supports(
+        config: chromeBase, maps: [:]))
+    check("anytls client-fingerprint=chrome + alpn", AnyTLSDialer.supports(
+        config: chromeBase.merging(["alpn": "h2,http/1.1"]) { _, b in b },
+        maps: [:]))
+    check("anytls client-fingerprint=chrome + skip-cert-verify",
+          AnyTLSDialer.supports(
+            config: chromeBase.merging(["skip-cert-verify": "false"]) { _, b in b },
+            maps: [:]))
+    check("anytls client-fingerprint=「 Chrome 」（大小写/空白不敏感）",
+          AnyTLSDialer.supports(
+            config: base.merging(["client-fingerprint": " Chrome "]) { _, b in b },
+            maps: [:]))
+    check("anytls mTLS（无指纹，默认路径不变）", AnyTLSDialer.supports(
+        config: base.merging(mtlsConfig) { _, b in b }, maps: [:]))
+    for name in ["firefox", "safari", "ios", "android", "edge", "random",
+                 "netscape"] {
+        check("anytls client-fingerprint=\(name) 拒绝", !AnyTLSDialer.supports(
+            config: base.merging(["client-fingerprint": name]) { _, b in b },
+            maps: [:]))
+    }
+    check("anytls client-fingerprint + ShadowTLS 互斥", !AnyTLSDialer.supports(
+        config: chromeBase, maps: shadowMaps))
+    check("anytls client-fingerprint + Restls 互斥", !AnyTLSDialer.supports(
+        config: chromeBase, maps: restlsMaps))
+    check("anytls client-fingerprint + JLS 互斥", !AnyTLSDialer.supports(
+        config: chromeBase, maps: jlsMaps))
+    check("anytls client-fingerprint + ECH 互斥", !AnyTLSDialer.supports(
+        config: chromeBase, maps: echMaps))
+    check("anytls client-fingerprint + mTLS 互斥", !AnyTLSDialer.supports(
+        config: chromeBase.merging(mtlsConfig) { _, b in b }, maps: [:]))
+    check("anytls client-fingerprint + pinning 互斥", !AnyTLSDialer.supports(
+        config: chromeBase.merging(
+            ["fingerprint": String(repeating: "ab", count: 32)]) { _, b in b },
+        maps: [:]))
+    check("anytls client-fingerprint + name-cert-verify 互斥",
+          !AnyTLSDialer.supports(
+            config: chromeBase.merging(["name-cert-verify": "verify.example"]) { _, b in b },
+            maps: [:]))
+    check("anytls client-fingerprint + REALITY 拒绝", !AnyTLSDialer.supports(
+        config: chromeBase,
+        maps: ["reality-opts": ["public-key": "x"]]))
+    check("anytls client-fingerprint + mux 拒绝", !AnyTLSDialer.supports(
+        config: chromeBase.merging(["mux": "true"]) { _, b in b }, maps: [:]))
+    check("anytls client-fingerprint + client-metadata 拒绝",
+          !AnyTLSDialer.supports(
+            config: chromeBase.merging(["client-metadata": "x"]) { _, b in b },
+            maps: [:]))
+
+    // 链式：ECH 必须走 BoringSSL 裸 socket、chrome 由自建引擎开裸 socket，
+    // 都不能在已有流上做 TLS。
     let echDialer = AnyTLSDialer(name: "anytls-ech-selftest", config: base,
                                  maps: echMaps)
     check("anytls ech-opts 不支持链式拨号", !echDialer.supportsChaining)
     let plainDialer = AnyTLSDialer(name: "anytls-ech-selftest", config: base,
                                    maps: [:])
     check("anytls 普通 TLS 支持链式拨号", plainDialer.supportsChaining)
+    let chromeDialer = AnyTLSDialer(name: "anytls-ech-selftest",
+                                    config: chromeBase, maps: [:])
+    check("anytls client-fingerprint=chrome 不支持链式拨号",
+          !chromeDialer.supportsChaining)
     if failures > 0 {
         failTest("supports 矩阵有 \(failures) 项不符合预期")
     }
@@ -540,7 +650,7 @@ func runSupports() -> Never {
 
 let arguments = CommandLine.arguments
 guard arguments.count >= 2 else {
-    print("用法：anytls-ech-probe <tcp|udp|expect-fail|supports> [选项]")
+    print("用法：anytls-selftest-probe <tcp|udp|expect-fail|supports|hello> [选项]")
     exit(2)
 }
 let mode = arguments[1]
@@ -551,6 +661,7 @@ case "tcp": runTCP(options)
 case "udp": runUDP(options)
 case "expect-fail": runExpectFail(options)
 case "supports": runSupports()
+case "hello": runHello(options)
 default:
     print("未知子命令 \(mode)")
     exit(2)
