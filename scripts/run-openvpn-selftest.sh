@@ -51,6 +51,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTES
     -Xcc -Ine/Merged \
     -Xcc -IVendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
     ne/Merged/Core/Diag.swift ne/Merged/Core/EngineProtocol.swift ne/Merged/Core/LatencyStore.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/OpenVPN/OVPNLZO.swift ne/Proxy/OpenVPN/OpenVPNProtocol.swift ne/Proxy/OpenVPN/OpenVPNEngine.swift \
     Tools/OpenVPNNativeSelfTest.swift "$D/OpenVPNTLS.o" \
     -framework NetworkExtension -framework Security -framework CryptoKit -framework Network \

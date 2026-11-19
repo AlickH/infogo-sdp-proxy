@@ -25,6 +25,12 @@
 #     双向回显、PUSH_REPLY 压缩设置覆盖本地配置、不匹配明确失败
 #   - data-ciphers-fallback：NCP 正常协商时 fallback 不生效、无交集时服务端
 #     在 PUSH 阶段直接 AUTH_FAILED（pre-2.5 fallback 分支不可构造，见报告）
+#   - mihomo BasicOption：interface-name（主网卡真实绑定 / lo0 不在 path 明确失败
+#     / 回环目标按 mihomo 语义跳过绑定）、ip-version（dual/ipv4/ipv4-prefer
+#     /ipv6 无 v4 端点明确失败 + ::1 服务端 v6 成功）、tfo/mptcp/routing-mark
+#     平台拒绝、tun-mtu 别名
+#   - client.ovpn 已知未实现指令（fragment/route-nopull/redirect-gateway/route/
+#     auth-user-pass/ncp-disable）逐个明确拒绝并给出原因
 #
 #   负向（配置必须明确拒绝，不能静默忽略）：
 #   - dev tap / ip-stack gvisor / remote-dns-resolve=true / 负的
@@ -63,6 +69,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal -D OVPN_TLS_SELFTES
     -Xcc -Ine/Merged \
     -Xcc -IVendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers \
     ne/Merged/Core/Diag.swift ne/Merged/Core/EngineProtocol.swift ne/Merged/Core/LatencyStore.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/OpenVPN/OVPNLZO.swift ne/Proxy/OpenVPN/OpenVPNProtocol.swift ne/Proxy/OpenVPN/OpenVPNEngine.swift \
     Tools/OpenVPNNativeSelfTest.swift "$D/OpenVPNTLS.o" \
     -framework NetworkExtension -framework Security -framework CryptoKit -framework Network \
@@ -112,6 +119,24 @@ print(s.getsockname()[1])
 s.close()
 PY
 }
+
+free_port6() {
+    python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind(("::1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+# 主网卡 / 主网卡 IPv4 地址：interface-name 的真实绑定用例需要它。
+LAN_IF=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+LAN_IP=""
+if [ -n "$LAN_IF" ]; then
+    LAN_IP=$(ipconfig getifaddr "$LAN_IF" 2>/dev/null || true)
+fi
+echo "==> 主网卡：${LAN_IF:-<无>} ${LAN_IP:-<无 IPv4 地址>}"
 
 SERVER_PID=""
 cleanup() {
@@ -164,6 +189,11 @@ S_AUTH="SHA256"
 S_KEEPALIVE="10 60"
 S_VERB=6
 S_EXTRA=""
+# 服务端监听地址 / 传输协议 / 客户端要连的地址（interface-name、ip-version
+# 与 IPv6 loopback 用例会覆盖这些）。
+S_LOCAL="127.0.0.1"
+S_PROTO="udp"
+C_SERVER="127.0.0.1"
 # 客户端
 C_CIPHER="AES-256-GCM"
 C_AUTH="SHA256"
@@ -193,6 +223,9 @@ reset_case() {
     S_KEEPALIVE="10 60"
     S_VERB=6
     S_EXTRA=""
+    S_LOCAL="127.0.0.1"
+    S_PROTO="udp"
+    C_SERVER="127.0.0.1"
     C_CIPHER="AES-256-GCM"
     C_AUTH="SHA256"
     C_EXTRA="{}"
@@ -212,7 +245,7 @@ reset_case() {
 
 write_client_json() {
     local path="$1" port="$2"
-    PORT="$port" \
+    PORT="$port" SERVER_ADDR="$C_SERVER" \
     CLIENT_EXTRA="$C_EXTRA" PROBE_EXTRA="$P_EXTRA" \
     CLIENT_CIPHER="$C_CIPHER" CLIENT_AUTH="$C_AUTH" \
     python3 - "$path" "$D" <<'PY'
@@ -222,7 +255,7 @@ import sys
 
 path, d = sys.argv[1], sys.argv[2]
 cfg = {
-    "server": "127.0.0.1",
+    "server": os.environ["SERVER_ADDR"],
     "port": int(os.environ["PORT"]),
     "proto": "udp",
     "cipher": os.environ["CLIENT_CIPHER"],
@@ -302,7 +335,10 @@ check_auth_calls() {
 run_case() {
     local name="$1"
     local port
-    port=$(free_port)
+    case "$S_PROTO" in
+        udp6|tcp6) port=$(free_port6) ;;
+        *) port=$(free_port) ;;
+    esac
 
     write_tun "$name"
     cat > "$D/server-$name.conf" <<EOF
@@ -310,8 +346,8 @@ mode server
 tls-server
 dev tun
 dev-node unix:$D/tun-$name.sh
-proto udp
-local 127.0.0.1
+proto $S_PROTO
+local $S_LOCAL
 port $port
 topology subnet
 server 10.79.0.0 255.255.255.0
@@ -337,7 +373,8 @@ EOF
     write_client_json "$probe_json" "$port"
 
     rm -f "$D/tun-$name.log" "$D/server-$name.log" "$D/probe-$name.log"
-    echo "==> 用例 ${name}（服务端 cipher=$S_CIPHER data=$S_DATA auth=${S_AUTH}）"
+    echo "==> 用例 ${name}（服务端 cipher=$S_CIPHER data=$S_DATA auth=${S_AUTH}"
+    echo "    server=${C_SERVER}:$port proto=${S_PROTO} local=${S_LOCAL}）"
     start_server "$name"
 
     local rc=0
@@ -747,6 +784,114 @@ FAIL_MAX_ELAPSED=10
 SERVER_GREPS=("SENT CONTROL [client]: 'AUTH_FAILED")
 run_case data-ciphers-fallback-no-overlap
 
+# ── mihomo BasicOption：interface-name / ip-version / tfo / mptcp / routing-mark
+# interface-name 与其它协议共用 NetOptions 语义（mihomo component/dialer/
+# bind_darwin.go）：非 global unicast 目的地（回环）跳过绑定；物理网卡目标
+# 真的设置 NWParameters.requiredInterface。
+if [ -n "$LAN_IP" ]; then
+    # 真实绑定：服务端监听主网卡 LAN 地址，客户端指定 interface-name=主网卡。
+    reset_case
+    S_LOCAL="$LAN_IP"
+    C_SERVER="$LAN_IP"
+    C_EXTRA="{\"interface-name\":\"$LAN_IF\"}"
+    run_case interface-name-bound-lan
+
+    # 同一个 LAN 目标绑 lo0：lo0 不在当前 NWPath 上 → 明确失败（不是挂死）。
+    reset_case
+    S_LOCAL="$LAN_IP"
+    C_SERVER="$LAN_IP"
+    C_EXTRA='{"interface-name":"lo0","handshake-timeout":5}'
+    EXPECT="fail"
+    # lo0 不在 NWPath 上时是「无法绑定」；若某次 lo0 恰好出现在 path 上，
+    # 绑定到 lo0 连 LAN 地址会等到超时，错误里同样带 interface-name=lo0。
+    EXPECT_ERROR="interface-name=lo0"
+    FAIL_MAX_ELAPSED=10
+    run_case interface-name-lo0-not-on-path
+else
+    echo "==> 跳过 interface-name LAN 用例：本机没有默认路由网卡的 IPv4 地址"
+fi
+
+# 回环目标 + interface-name：mihomo 语义跳过绑定，所以配 en0 / lo0 都应成功
+# （而不是因为配错网卡把回环连接弄坏）。
+reset_case
+C_EXTRA="{\"interface-name\":\"$LAN_IF\"}"
+run_case interface-name-loopback-skips-binding-primary
+reset_case
+C_EXTRA='{"interface-name":"lo0"}'
+run_case interface-name-loopback-skips-binding-lo0
+
+# ip-version：服务端只在 127.0.0.1 上。dual / ipv4 / ipv4-prefer 成功；
+# ipv6 在解析阶段就明确失败（无 v6 端点，不改地址族）。
+reset_case
+C_EXTRA='{"ip-version":"dual"}'
+run_case ip-version-dual
+reset_case
+C_EXTRA='{"ip-version":"ipv4"}'
+run_case ip-version-ipv4
+reset_case
+C_EXTRA='{"ip-version":"ipv4-prefer"}'
+run_case ip-version-ipv4-prefer
+reset_case
+C_EXTRA='{"ip-version":"ipv6"}'
+EXPECT="fail"
+EXPECT_ERROR="ip-version=ipv6 与 IPv4 目标 127.0.0.1 冲突"
+FAIL_MAX_ELAPSED=6
+run_case ip-version-ipv6-no-endpoint
+
+# IPv6 loopback 服务端（::1 + proto udp6）：ipv6 / dual 成功，ipv4 明确失败。
+reset_case
+S_LOCAL="::1"
+S_PROTO="udp6"
+C_SERVER="::1"
+C_EXTRA='{"ip-version":"ipv6"}'
+SERVER_GREPS=("udp6:")
+run_case ip-version-ipv6-loopback
+reset_case
+S_LOCAL="::1"
+S_PROTO="udp6"
+C_SERVER="::1"
+C_EXTRA='{"ip-version":"dual"}'
+run_case ip-version-dual-loopback
+reset_case
+S_LOCAL="::1"
+S_PROTO="udp6"
+C_SERVER="::1"
+C_EXTRA='{"ip-version":"ipv4"}'
+EXPECT="fail"
+EXPECT_ERROR="ip-version=ipv4 与 IPv6 目标 ::1 冲突"
+FAIL_MAX_ELAPSED=6
+run_case ip-version-ipv4-vs-ipv6-loopback
+
+# tun-mtu 是 client.ovpn 的标准写法，与 mtu 同义；OCC/引擎 MTU 都要跟随。
+reset_case
+S_EXTRA="tun-mtu 1400"
+C_EXTRA='{"tun-mtu":1400}'
+P_EXTRA='{"expect-mtu":1400,"expect-occ":"link-mtu 1449,tun-mtu 1400"}'
+SERVER_GREPS=("tun_mtu:1400")
+run_case tun-mtu-alias
+
+# tfo=false / mptcp=false / routing-mark=0 是 mihomo 默认值：必须被接受且
+# 不影响建连（只有非默认值才拒绝）。
+reset_case
+C_EXTRA='{"tfo":false,"mptcp":false,"routing-mark":0}'
+run_case basicoption-defaults-accepted
+
+# 平台不支持的取值：注册/启动阶段明确拒绝，错误文案带实测结论。
+run_reject tfo '{"tfo":true}' "tfo=true 未实现"
+run_reject mptcp '{"mptcp":true}' "mptcp=true 未实现"
+run_reject routing-mark '{"routing-mark":123}' "routing-mark=123 在 macOS 上不支持"
+run_reject interface-name-missing '{"interface-name":"en4242"}' "interface-name=en4242 不存在"
+run_reject ip-version-invalid '{"ip-version":"ipv4only"}' "ip-version=ipv4only 非法"
+run_reject tfo-bad-type '{"tfo":"maybe"}' "tfo 必须是布尔值"
+
+# client.ovpn 已知未实现的指令：明确拒绝并给出语义原因（不能静默忽略）。
+run_reject fragment '{"fragment":"1300"}' "client.ovpn 指令「fragment」不可用"
+run_reject route-nopull '{"route-nopull":true}' "client.ovpn 指令「route-nopull」不可用"
+run_reject redirect-gateway '{"redirect-gateway":"def1"}' "client.ovpn 指令「redirect-gateway」不可用"
+run_reject route-directive '{"route":"10.0.0.0 255.0.0.0"}' "client.ovpn 指令「route」不可用"
+run_reject auth-user-pass-file '{"auth-user-pass":"/tmp/creds"}' "client.ovpn 指令「auth-user-pass」不可用"
+run_reject ncp-disable '{"ncp-disable":true}' "client.ovpn 指令「ncp-disable」不可用"
+
 # ── 配置拒绝（不能静默忽略）──────────────────────────────────────────
 run_reject dev-tap '{"dev":"tap0"}' "不支持的 dev"
 run_reject ip-stack-gvisor '{"ip-stack":"gvisor"}' "不支持的 ip-stack"
@@ -763,4 +908,5 @@ echo
 echo "RESULT PASS：cipher 协商 + CBC + 无交集拒绝 + peer-info + handshake-timeout" \
      "+ tran-window + tun-mtu + ping/ping-restart + auth-user-pass/auth-token" \
      "+ compress lzo/stub/push/mismatch + data-ciphers-fallback 不可构造确认" \
-     "+ 拒绝清单 全部通过"
+     "+ BasicOption（interface-name/ip-version/tfo/mptcp/routing-mark）" \
+     "+ client.ovpn 指令拒绝矩阵 + 拒绝清单 全部通过"

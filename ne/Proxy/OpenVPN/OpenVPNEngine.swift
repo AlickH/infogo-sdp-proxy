@@ -47,6 +47,9 @@ struct OVPNClientConfiguration {
     /// mihomo `tran-window`（秒）：重协商后旧数据密钥的过渡窗口；
     /// nil 表示用 OpenVPN 默认值（3600s）。
     var transitionWindow: TimeInterval?
+    /// mihomo BasicOption 的网络子集：`interface-name` / `ip-version` 生效，
+    /// `tfo` / `mptcp` / `routing-mark` 在解析时按平台结论明确拒绝。
+    var netOptions: NetOptions = NetOptions()
 
     /// 控制通道连接用的 proto 名（OCC 里的 proto 字段）。
     var remoteAddress: String { "\(host):\(port)" }
@@ -62,7 +65,8 @@ struct OVPNClientConfiguration {
         "tls-auth", "tlsAuth", "tls-crypt", "tlsCrypt", "tls-crypt-v2", "tlsCryptV2",
         "key-direction", "keyDirection", "username", "password",
         "routes", "addresses", "address", "dns",
-        "mtu", "ping", "ping-restart", "pingRestart",
+        // `tun-mtu` 是 client.ovpn 里的标准写法，语义与本引擎的 `mtu` 相同
+        "mtu", "tun-mtu", "tunMTU", "ping", "ping-restart", "pingRestart",
         "comp-lzo", "compLZO", "compress",
         "tls-version-min", "tlsVersionMin",
         "remote-cert-tls", "remoteCertTLS",
@@ -75,6 +79,53 @@ struct OVPNClientConfiguration {
         "dev", "ip-stack", "ipStack",
         "remote-dns-resolve", "remoteDnsResolve",
         "udp",
+        // mihomo BasicOption 的网络子集
+        "interface-name", "interfaceName", "ip-version", "ipVersion",
+        "tfo", "mptcp", "routing-mark", "routingMark",
+    ]
+
+    /// client.ovpn 常见指令里明确「认识但没实现」的那些。
+    ///
+    /// 这些键若走通用「不支持的 openvpn 选项」报错，用户看不出是平台限制、
+    /// 语义冲突还是写错了字段；这里按指令给出原因和替代写法。未列出的键
+    /// 仍然由通用分支明确拒绝（绝不静默忽略）。
+    static let unsupportedDirectives: [String: String] = [
+        "fragment": "数据通道分片（--fragment）会改变数据通道的帧格式；引擎让 IP 层"
+            + "按 mtu/mssfix 自己分片，不实现 OpenVPN 的 fragment 子协议。"
+            + "请去掉该指令或调小 mtu。",
+        "route-nopull": "需要「忽略 PUSH_REPLY 路由」的语义，但引擎总是应用"
+            + " PUSH_REPLY 里的路由（配置了 routes 时用配置路由替代 IPv4 pushed 路由）。"
+            + "请用 routes 显式列出需要的网段。",
+        "redirect-gateway": "引擎只认服务端 PUSH_REPLY 里的 redirect-gateway"
+            + "（决定是否装 0.0.0.0/1 + 128.0.0.0/1）；客户端配置里写它不会生效。"
+            + "需要全隧道请让服务端推送它。",
+        "route": "请用 mihomo 的 routes 列表（CIDR 形式，引擎会下发并加入分类表）；"
+            + "client.ovpn 的「route network netmask」参数格式没有映射。",
+        "remote": "请用 mihomo 的 server / port 字段（只支持单一远端，没有 remote 轮询）。",
+        "remote-random": "只支持单一远端，没有多 remote 随机选择。",
+        "auth-user-pass": "请用 username / password 字段，引擎在 key-method-2 里发送它们。",
+        "auth-nocache": "凭据由引擎在内存中持有用于重协商（auth-token 场景下用服务端"
+            + "令牌替换密码），不会落盘，没有额外开关。",
+        "client": "结构性指令：mihomo 的 openvpn 出站本身就是 client 模式，不需要该行。",
+        "tls-client": "结构性指令：引擎固定以 TLS client 角色连接"
+            + "（key-method 2 + PULL），不需要该行。",
+        "pull": "结构性指令：引擎固定发送 PUSH_REQUEST 拉取 PUSH_REPLY，不需要该行。",
+        "reneg-sec": "重协商由服务端发起（引擎接受 soft reset）；"
+            + "不支持客户端配置重协商周期。",
+        "ping-exit": "只支持 ping / ping-restart（超时后按 ping-restart 重连）。",
+        "inactive": "空闲断连阈值不参与隧道生命周期管理。",
+        "bind-dev": "请用 mihomo 的 interface-name"
+            + "（Network.framework 通过 requiredInterface 表达）。",
+        "fast-io": "Network.framework 已经做了 UDP 收发批处理，没有对应的可调开关。",
+        "mtu-disc": "不实现 PMTU 发现选项，MTU 由 mtu / PUSH_REPLY tun-mtu 决定。",
+        "tun-mtu-extra": "链路开销由引擎按 cipher/auth/压缩自行计算（OCC link-mtu），"
+            + "不开放额外调整。",
+        "persist-key": "密钥常驻内存、重连复用，没有对应的可配置行为。",
+        "persist-tun": "utun 由 NE 管理，重连时由系统保留设备。",
+        "ncp-disable": "引擎始终宣告 IV_CIPHERS 参与 NCP，不支持关闭协商"
+            + "（关闭后只能退回 pre-2.5 的 cipher 行为）。",
+        "comp-noadapt": "压缩模式由 comp-lzo / compress 决定。",
+        "explicit-exit-notify": "退出由 NE 关闭隧道完成，不发送 OpenVPN 的退出通知包。",
     ]
 
     /// 只接受 mihomo adapter 支持的那些 cipher/auth；其余明确报错而不是走到
@@ -106,7 +157,11 @@ struct OVPNClientConfiguration {
         }
 
         for key in config.keys where !supportedKeys.contains(key) {
-            throw OVPNError.config("不支持的 openvpn 选项「\(key)」")
+            if let reason = unsupportedDirectives[key] {
+                throw OVPNError.config("client.ovpn 指令「\(key)」不可用：\(reason)")
+            }
+            throw OVPNError.config("不支持的 openvpn 选项「\(key)」"
+                                   + "（只接受 mihomo OpenVPNOption 字段与已实现的客户端选项）")
         }
 
         guard let host = str("server"), !host.isEmpty else {
@@ -254,8 +309,9 @@ struct OVPNClientConfiguration {
         let routes = list("routes")
         let addresses = list("addresses") + list("address")
         let dns = list("dns")
-        let mtu = int("mtu")
-        if let mtu, mtu < 576 { throw OVPNError.config("mtu 不能小于 576") }
+        // `tun-mtu` 与 `mtu` 同义（client.ovpn 的标准写法是 tun-mtu）。
+        let mtu = int("mtu") ?? int("tun-mtu") ?? int("tunMTU")
+        if let mtu, mtu < 576 { throw OVPNError.config("mtu/tun-mtu 不能小于 576") }
         let ping = int("ping")
         let pingRestart = int("ping-restart") ?? int("pingRestart")
 
@@ -316,6 +372,49 @@ struct OVPNClientConfiguration {
             transitionWindow = TimeInterval(raw)
         }
 
+        // mihomo BasicOption 网络子集：解析/拒绝语义复用共享的 NetOptions
+        // （interface-name / ip-version 生效；tfo / mptcp / routing-mark 按
+        // 平台实测结论明确拒绝，不静默忽略）。
+        var netConfig: [String: String] = [:]
+        for key in ["interface-name", "interfaceName"] {
+            guard let raw = config[key] else { continue }
+            guard let text = raw as? String else {
+                throw OVPNError.config("\(key) 必须是字符串")
+            }
+            let value = text.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { netConfig["interface-name"] = value; break }
+        }
+        for key in ["ip-version", "ipVersion"] {
+            guard let raw = config[key] else { continue }
+            guard let text = raw as? String else {
+                throw OVPNError.config("\(key) 必须是字符串")
+            }
+            let value = text.trimmingCharacters(in: .whitespaces)
+            if !value.isEmpty { netConfig["ip-version"] = value; break }
+        }
+        for key in ["tfo", "mptcp"] {
+            guard config[key] != nil else { continue }
+            guard let value = bool(key) else {
+                throw OVPNError.config("\(key) 必须是布尔值")
+            }
+            netConfig[key] = value ? "true" : "false"
+        }
+        for key in ["routing-mark", "routingMark"] {
+            guard let raw = config[key] else { continue }
+            if let value = raw as? String {
+                netConfig["routing-mark"] = value
+            } else if let value = raw as? Int {
+                netConfig["routing-mark"] = String(value)
+            } else {
+                throw OVPNError.config("\(key) 必须是整数")
+            }
+            break
+        }
+        let netParsed = NetOptions.parse(config: netConfig)
+        if let error = netParsed.error {
+            throw OVPNError.config(error)
+        }
+
         return OVPNClientConfiguration(host: host, port: UInt16(port), proto: proto,
                                        cipher: cipher, dataCiphers: dataCiphers,
                                        fallbackCipher: fallback, auth: auth,
@@ -332,7 +431,8 @@ struct OVPNClientConfiguration {
                                        verifyX509NameType: verifyX509NameType,
                                        peerInfo: peerInfo,
                                        handshakeTimeout: handshakeTimeout,
-                                       transitionWindow: transitionWindow)
+                                       transitionWindow: transitionWindow,
+                                       netOptions: netParsed.options)
     }
 
     /// 内联 PEM 优先；否则当成文件路径。NE 是沙箱进程，只能读到容器/用户授权路径，
@@ -415,6 +515,10 @@ final class OVPNTransport: @unchecked Sendable {
     private let host: String
     private let port: UInt16
     private let proto: String
+    /// mihomo BasicOption 网络子集：ip-version 决定连接目标族，interface-name
+    /// 按共享 NetOptions 语义绑定到 NWParameters.requiredInterface
+    ///（回环 / 未指定目的地跳过绑定，与其它协议一致）。
+    private let net: NetOptions
     private let queue = DispatchQueue(label: "sdp.ovpn.transport")
     private let condition = NSCondition()
 
@@ -424,20 +528,42 @@ final class OVPNTransport: @unchecked Sendable {
     private var closed = false
     private var tcpBuffer: [UInt8] = []
     private var udpSendErrors = 0
+    /// NWConnection 进入 waiting 时的原因。waitReady 超时后用它给出具体失败
+    /// 原因（例如绑定网卡后目标不可达时是 "Network is down"），而不是只报
+    /// 一句「超时」。
+    private var lastWaitingReason: String?
 
     /// 在 transport queue 上调用。data 是完整的 OpenVPN 包。
     var onPacket: ((Data) -> Void)?
     var onFailure: ((Error) -> Void)?
 
-    init(host: String, port: UInt16, proto: String) {
+    init(host: String, port: UInt16, proto: String, net: NetOptions = NetOptions()) {
         self.host = host
         self.port = port
         self.proto = proto
+        self.net = net
     }
 
     var isTCP: Bool { proto == "tcp" }
 
     func start() {
+        // ip-version：dual 保持原来的「主机名交给 Network.framework」行为；
+        // 单一族 / prefer 先按族解析（字面量族冲突在这里明确失败）。
+        let connectHost: String
+        switch net.dialAddress(for: host) {
+        case .success(let address):
+            connectHost = address
+        case .failure(let error):
+            // DialerError.badConfig 的文案自带「配置无效：」前缀，这里取内层
+            // 原因再拼 OVPNError，避免「配置无效：配置无效：…」。
+            if case DialerError.badConfig(let message) = error {
+                setFailure(OVPNError.config(message))
+            } else {
+                setFailure(OVPNError.config(error.localizedDescription))
+            }
+            return
+        }
+
         let params: NWParameters
         if isTCP {
             let tcp = NWProtocolTCP.Options()
@@ -446,11 +572,28 @@ final class OVPNTransport: @unchecked Sendable {
         } else {
             params = NWParameters(dtls: nil, udp: NWProtocolUDP.Options())
         }
+        if net.ipVersion != .dual,
+           let ip = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            // 解析后的目标已经是字面量；这里再把 IP 协议版本显式压到该族，
+            // 双栈主机上不会因系统偏好走到另一族。
+            switch net.ipVersion {
+            case .ipv4, .ipv4Prefer: ip.version = .v4
+            case .ipv6, .ipv6Prefer: ip.version = .v6
+            case .dual: break
+            }
+        }
+        // interface-name 与其它协议共用 NetOptions 语义：回环 / 未指定目的地
+        // 跳过绑定（mihomo component/dialer/bind_darwin.go 的行为），其余目标
+        // 真的设置 requiredInterface；网卡不在当前 NWPath 上明确失败。
+        if let error = net.applyInterface(to: params, destination: connectHost) {
+            setFailure(OVPNError.config(error))
+            return
+        }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             setFailure(OVPNError.config("端口无效 \(port)"))
             return
         }
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+        let conn = NWConnection(host: NWEndpoint.Host(connectHost), port: nwPort, using: params)
         condition.lock(); self.conn = conn; condition.unlock()
         conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -466,7 +609,11 @@ final class OVPNTransport: @unchecked Sendable {
             case .cancelled:
                 self.setFailure(OVPNError.closed)
             case .waiting(let error):
-                Diag.log("openvpn", "\(self.host):\(self.port) 等待网络：\(error)")
+                let reason = "\(error)"
+                self.condition.lock()
+                self.lastWaitingReason = reason
+                self.condition.unlock()
+                Diag.log("openvpn", "\(self.host):\(self.port) 等待网络：\(reason)")
             default:
                 break
             }
@@ -484,6 +631,13 @@ final class OVPNTransport: @unchecked Sendable {
         }
         if let failure { return failure }
         if ready { return nil }
+        let waiting = lastWaitingReason
+        if let waiting {
+            return OVPNError.timeout("连接 \(host):\(port) 超时"
+                + "（最近一次等待原因：\(waiting)"
+                + (net.interfaceName.isEmpty ? "" : "；interface-name=\(net.interfaceName)")
+                + "）")
+        }
         return OVPNError.timeout("连接 \(host):\(port) 超时")
     }
 
@@ -1491,7 +1645,8 @@ final class OVPNClient: @unchecked Sendable {
 
     private func runSession() throws {
         handshakeHardDeadline = config.handshakeTimeout.map { Date().addingTimeInterval($0) }
-        let transport = OVPNTransport(host: config.host, port: config.port, proto: config.proto)
+        let transport = OVPNTransport(host: config.host, port: config.port,
+                                      proto: config.proto, net: config.netOptions)
         self.transport = transport
         let cryptor = try config.controlCryptor()
         let control = OVPNControlChannel(transport: transport, cryptor: cryptor)
@@ -1620,6 +1775,13 @@ final class OVPNClient: @unchecked Sendable {
     /// 总超时已到点时抛出明确的 handshake-timeout 错误；否则原样抛底层错误
     /// （证书/协议错误不能被伪装成超时）。返回 Never，调用点不用再兜一层。
     private func handshakeFailed(_ error: Error) throws -> Never {
+        // 传输层已经给出「连接为什么建不起来」的具体原因（例如
+        // interface-name 绑到不可达网卡时的 NWConnection waiting 原因）：
+        // 即使恰好撞上 handshake-timeout 截止时间，也要把根因报出来，
+        // 不能换成一句笼统的「握手超时」。
+        if case OVPNError.timeout(let message) = error, message.contains("等待原因") {
+            throw error
+        }
         if let hard = handshakeHardDeadline, Date() >= hard {
             throw handshakeTimeoutError
         }
