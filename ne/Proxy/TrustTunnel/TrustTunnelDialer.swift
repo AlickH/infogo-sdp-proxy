@@ -18,7 +18,10 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     private let alpn: String
     private let udpEnabled: Bool
     private let clientFingerprint: String
-    private let echOptions: String
+    /// 已解码的 ECHConfigList（H2 与 H3 共用同一份配置）。
+    private let echConfigList: Data?
+    /// H2 的 ECH 走 BoringTLS：这里存好 ProxyTLS（只在 H2 + ech-opts 时非 nil）。
+    private let h2ECH: ProxyTLS?
     private let configError: String?
 
     private let lock = NSLock()
@@ -51,22 +54,29 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         // 与 mihomo/base 的零值一致：没有显式 udp: true 就不启用 UDP。
         let udpEnabled = config.bool("udp")
         let fingerprint = (config["client-fingerprint"] ?? "")
-            .trimmingCharacters(in: .whitespaces)
-        let ech = (config["ech-opts"] ?? "").trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: .whitespaces).lowercased()
 
         var error: String?
         if server.isEmpty {
             error = "trusttunnel 需要 server"
         } else if port == 0 {
             error = "trusttunnel 需要 port"
-        } else if !fingerprint.isEmpty {
-            // 不静默忽略：传了指纹但没实现，节点会按系统 TLS 连接，行为不符。
-            error = "trusttunnel client-fingerprint=\(fingerprint) 尚未实现"
-        } else if !ech.isEmpty {
-            error = "trusttunnel ech-opts 尚未实现"
         } else {
-            error = TrustTunnelProtocol.alpnValidationError(
-                configured: alpn, quic: quic)
+            error = TrustTunnelProtocol.alpnValidationError(configured: alpn,
+                                                            quic: quic)
+        }
+        var echConfigList: Data?
+        var h2ECH: ProxyTLS?
+        var chrome = false
+        if error == nil {
+            let parsed = Self.parseTLSModifiers(
+                config: config, maps: maps, server: server,
+                sni: sni.isEmpty ? server : sni,
+                skipVerify: config.bool("skip-cert-verify"), quic: quic)
+            echConfigList = parsed.ech.configList
+            h2ECH = parsed.h2ECH
+            chrome = parsed.chrome
+            error = parsed.error
         }
 
         self.server = server
@@ -78,8 +88,9 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         self.quic = quic
         self.alpn = alpn
         self.udpEnabled = udpEnabled
-        self.clientFingerprint = fingerprint
-        self.echOptions = ech
+        self.clientFingerprint = chrome ? "chrome" : ""
+        self.echConfigList = echConfigList
+        self.h2ECH = h2ECH
         self.configError = error
         var maxConnections = Int((config["max-connections"] ?? "")
             .trimmingCharacters(in: .whitespaces)) ?? 0
@@ -127,15 +138,87 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             Diag.log("trusttunnel", error + "；节点拒绝注册")
             return false
         }
-        if !(config["client-fingerprint"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
-            Diag.log("trusttunnel", "client-fingerprint 尚未实现；节点拒绝注册")
-            return false
-        }
-        if !(config["ech-opts"] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
-            Diag.log("trusttunnel", "ech-opts 尚未实现；节点拒绝注册")
+        let sni = (config["sni"] ?? config["servername"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        let parsed = parseTLSModifiers(
+            config: config, maps: maps, server: server,
+            sni: sni.isEmpty ? server : sni,
+            skipVerify: config.bool("skip-cert-verify"), quic: quic)
+        if let error = parsed.error {
+            Diag.log("trusttunnel", error + "；节点拒绝注册")
             return false
         }
         return true
+    }
+
+    /// `ech-opts` / `client-fingerprint` 的解析与组合校验。
+    ///
+    /// `supports()` 与 `init` 共用这一份判断，避免「注册放行、连的时候才报错」
+    /// 或两处语义漂移。ECH 语义与 mihomo `adapter/outbound/ech.go` 一致：
+    /// `enable=true` 必须有 `config`（直接给 base64 ECHConfigList；不做 DNS
+    /// HTTPS 记录查询），非法 base64/未知字段/query-server-name 明确拒绝。
+    private static func parseTLSModifiers(
+        config: [String: String], maps: [String: [String: String]],
+        server: String, sni: String, skipVerify: Bool, quic: Bool
+    ) -> (ech: QUICEchOptions, chrome: Bool, h2ECH: ProxyTLS?, error: String?) {
+        let ech = QUICEchOptions.parse(maps: maps)
+        if let error = ech.configError {
+            return (ech, false, nil, "trusttunnel \(error)")
+        }
+        let rawFingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if !rawFingerprint.isEmpty {
+            if quic {
+                // QUIC 的 ClientHello 由 QUICTLSBridge 生成，没有 uTLS 入口：
+                // 配了指纹只能忽略或明确拒绝，忽略等于静默降级。
+                return (ech, false, nil,
+                        "trusttunnel client-fingerprint=\(rawFingerprint) 不支持 "
+                        + "quic=true/H3：QUIC ClientHello 由 QUICTLSBridge 生成，"
+                        + "没有 uTLS 指纹入口")
+            }
+            guard rawFingerprint == "chrome" else {
+                return (ech, false, nil,
+                        "trusttunnel client-fingerprint=\(rawFingerprint) 未实现"
+                        + "（只支持 chrome）")
+            }
+            if ech.configList != nil {
+                return (ech, false, nil,
+                        "trusttunnel client-fingerprint 不能与 ech-opts 叠加："
+                        + "chrome Profile 走自建 ClientHello，ECH 走 BoringTLS，"
+                        + "两者占同一条 ClientHello")
+            }
+            // chrome Profile 是独立的 TLS 引擎（没有 BoringTLS 的证书/校验
+            // 修饰器入口）：这些选项若被静默忽略，mTLS/pinning/名字校验就形同
+            // 虚设，必须在注册期明确拒绝。
+            let conflicting = ["certificate", "private-key", "fingerprint",
+                               "name-cert-verify"]
+            if let key = conflicting.first(where: {
+                !(config[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty
+            }) {
+                return (ech, false, nil,
+                        "trusttunnel client-fingerprint 不能与 \(key) 叠加："
+                        + "chrome Profile 是独立 TLS 引擎，没有 BoringTLS 的"
+                        + " mTLS/pinning/name-cert-verify 修饰器入口")
+            }
+            return (ech, true, nil, nil)
+        }
+        guard !quic, let list = ech.configList else {
+            return (ech, false, nil, nil)
+        }
+#if BORING_TLS
+        var tls = ProxyTLS.from(
+            config: ["sni": sni,
+                     "skip-cert-verify": skipVerify ? "true" : "false"],
+            server: server)
+        tls.alpn = TrustTunnelProtocol.alpn(quic: false)
+        tls.echConfigList = list
+        return (ech, false, tls, nil)
+#else
+        return (ech, false, nil,
+                "trusttunnel ech-opts 需要启用 BoringTLS 的构建"
+                + "（当前构建未定义 BORING_TLS）")
+#endif
     }
 
     func connect(host: String, port targetPort: UInt16,
@@ -270,12 +353,97 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
     }
 
     private func makeH2Client() -> HTTP2Client {
+        let bridgeFactory = makeH2TLSBridgeFactory()
         let fresh = HTTP2Client(host: server, port: port, sni: sni,
                                 privateKeyDER: nil, certificateDER: nil,
                                 pinnedServerKeyDER: nil,
-                                skipVerify: skipCertVerify)
+                                skipVerify: skipCertVerify,
+                                allowMissingALPN: true,
+                                bridgeFactory: bridgeFactory)
         fresh.onFailure = { [weak self] _ in self?.dropH2(fresh) }
         return fresh
+    }
+
+    /// H2 的 TLS 后端选择：
+    ///   - 默认（无修饰器）：nil → HTTP2Client 自己的 HTTP2TLSStream，行为不变；
+    ///   - ech-opts：BoringTLS（TLS 记录层在 ProxyStream 上，ECH 由 BoringTLS 走）；
+    ///   - client-fingerprint=chrome：RealityTLS 通用 Chrome ClientHello 引擎。
+    private func makeH2TLSBridgeFactory() -> ((DispatchQueue) -> H2TLSBridge)? {
+        if let h2ECH {
+#if BORING_TLS
+            return { [weak self] queue in
+                // 先把 weak 捕获的 self 取出成不可变局部：Swift 6 不允许 @Sendable
+                // 内层闭包直接引用外层捕获的 weak var。
+                let dialer = self
+                return H2ProxyStreamTLSBridge(queue: queue) { done in
+                    guard let dialer else {
+                        done(.failure(DialerError.transport(
+                            "trusttunnel dialer 已释放")))
+                        return
+                    }
+                    ProxyTransport.connectStream(server: dialer.server,
+                                                 port: dialer.port,
+                                                 tls: h2ECH, queue: queue) { result in
+                        if case .success(let stream) = result,
+                           let boring = stream as? BoringTLSStream {
+                            Diag.log(Self.logPrefix,
+                                     "H2 ECH_ACCEPTED=\(boring.echAccepted ? 1 : 0)")
+                        }
+                        done(result)
+                    }
+                }
+            }
+#else
+            return nil
+#endif
+        }
+        guard clientFingerprint == "chrome" else { return nil }
+        return { [weak self] queue in
+            // 同上：先把 weak self 取出成不可变局部，内层 @Sendable 闭包才合法。
+            let dialer = self
+            return H2ProxyStreamTLSBridge(queue: queue) { done in
+                guard let dialer else {
+                    done(.failure(DialerError.transport(
+                        "trusttunnel dialer 已释放")))
+                    return
+                }
+                var sniValue: String? = dialer.sni
+                var v4 = in_addr()
+                var v6 = in6_addr()
+                if inet_pton(AF_INET, dialer.sni, &v4) == 1
+                    || inet_pton(AF_INET6, dialer.sni, &v6) == 1 {
+                    sniValue = nil
+                }
+                // ALPN 用 Chrome 的默认列表（与 uTLS HelloChrome_120 逐字段一致，
+                // 才能通过 ClientHello 对比）；握手后再按 TrustTunnel 需要校验
+                // 服务端选中的协议：h2 或「未协商」（mihomo trusttunnel inbound 用
+                // Go net/http 强制 h2 但不协商 ALPN）都可用，其它明确失败。
+                let reality = RealityTLSStream(
+                    host: dialer.server, port: dialer.port, sni: sniValue,
+                    alpn: ["h2", "http/1.1"],
+                    skipVerify: dialer.skipCertVerify)
+                let stream = RealityTLSProxyStream(stream: reality, queue: queue)
+                reality.whenReady { error in
+                    queue.async {
+                        if let error {
+                            stream.cancel()
+                            done(.failure(error))
+                            return
+                        }
+                        let negotiated = reality.negotiatedALPN
+                        if !negotiated.isEmpty, negotiated != "h2" {
+                            stream.cancel()
+                            done(.failure(DialerError.badConfig(
+                                "trusttunnel client-fingerprint 握手协商的 ALPN 是 "
+                                + "\(negotiated)，H2 需要 h2")))
+                            return
+                        }
+                        Diag.log(Self.logPrefix, "H2 CLIENT_FINGERPRINT=chrome")
+                        done(.success(stream))
+                    }
+                }
+            }
+        }
     }
 
     /// H3 先保持单连接多 stream；池化只在 H2 做，避免 QUIC 连接数不可控。
@@ -286,7 +454,8 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             return existing
         }
         let fresh = TrustTunnelH3Client(server: server, port: port, sni: sni,
-                                        skipVerify: skipCertVerify)
+                                        skipVerify: skipCertVerify,
+                                        echConfigList: echConfigList)
         fresh.onFailure = { [weak self] _ in self?.dropH3(fresh) }
         h3Clients.append(fresh)
         lock.unlock()
@@ -482,7 +651,10 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(server: String, port: UInt16, sni: String, skipVerify: Bool) {
+    private let echRequested: Bool
+
+    init(server: String, port: UInt16, sni: String, skipVerify: Bool,
+         echConfigList: Data?) {
         var configuration = SwiftQUICConnection.Configuration(
             alpn: TrustTunnelProtocol.alpn(quic: true))
         // rustls 会把 IP 当 SNI 视为非法扩展；只有域名形态才发送。
@@ -495,6 +667,9 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
         configuration.keepAliveInterval = 20
         configuration.initialMaxData = 16 * 1024 * 1024
         configuration.initialMaxStreamData = 4 * 1024 * 1024
+        // ECH：与 QUICTLSBridge 的 echConfigList 走同一条 BoringSSL 路径。
+        configuration.echConfigList = echConfigList
+        self.echRequested = echConfigList != nil
         self.connection = SwiftQUICConnection(host: server, port: port,
                                               configuration: configuration)
         self.queue = connection.queue
@@ -530,6 +705,11 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
                 if let error {
                     self.fail(error)
                 } else {
+                    if self.echRequested {
+                        let accepted = self.connection.statistics().echAccepted
+                        Diag.log("trusttunnel",
+                                 "H3 ECH_ACCEPTED=\(accepted ? 1 : 0)")
+                    }
                     self.ready = true
                     self.flush()
                 }

@@ -1,5 +1,63 @@
 import Foundation
 
+/// HTTP/2 客户端的 TLS 传输抽象。
+///
+/// TrustTunnel 的 H2 默认走 `HTTP2TLSStream`（BoringSSL + 自持 TCP socket，
+/// 只支持 sni/alpn/skip-verify 与证书 pin）。mihomo 的 TrustTunnel 还支持
+/// 通用 TLS 修饰器：`ech-opts`（ECH）需要 `BoringTLSStream`（TLS 记录层跑在
+/// 一条 ProxyStream 上），`client-fingerprint: chrome` 需要 `RealityTLSStream`
+/// 的通用 Chrome ClientHello 引擎。两者都不是 `HTTP2TLSStream`，所以 HTTP/2
+/// 帧层只依赖这个「字节流 + 握手回调」抽象。
+///
+/// 默认实现 `H2DefaultTLSBridge` 是对 `HTTP2TLSStream` 的纯转发：未配置
+/// ECH/fingerprint 的节点行为与实现本抽象之前逐字节一致。
+protocol H2TLSBridge: AnyObject, Sendable {
+    var handshakeMilliseconds: Double { get }
+    var handshakeHandler: ((Error?) -> Void)? { get set }
+    var dataHandler: ((Data) -> Void)? { get set }
+    var failureHandler: ((Error) -> Void)? { get set }
+    /// 开始 TLS 握手（TCP 连接由实现自己建立）。
+    func start()
+    /// 发送明文字节；进入发送队列即回调 nil（不表示对端已收到）。
+    func write(_ data: Data, completion: @escaping (Error?) -> Void)
+    /// 本地关闭，不再触发回调。
+    func close()
+}
+
+/// 默认路径：`HTTP2TLSStream` 的零逻辑适配（行为与旧实现完全一致）。
+final class H2DefaultTLSBridge: H2TLSBridge, @unchecked Sendable {
+    private let stream: HTTP2TLSStream
+
+    init(stream: HTTP2TLSStream) {
+        self.stream = stream
+    }
+
+    var handshakeMilliseconds: Double { stream.handshakeMilliseconds }
+
+    var handshakeHandler: ((Error?) -> Void)? {
+        get { stream.handshakeHandler }
+        set { stream.handshakeHandler = newValue }
+    }
+
+    var dataHandler: ((Data) -> Void)? {
+        get { stream.dataHandler }
+        set { stream.dataHandler = newValue }
+    }
+
+    var failureHandler: ((Error) -> Void)? {
+        get { stream.failureHandler }
+        set { stream.failureHandler = newValue }
+    }
+
+    func start() { stream.start() }
+
+    func write(_ data: Data, completion: @escaping (Error?) -> Void) {
+        stream.write(data, completion: completion)
+    }
+
+    func close() { stream.close() }
+}
+
 /// 最小 HTTP/2 客户端（RFC 9113），只覆盖 MASQUE `network: h2` 需要的部分：
 ///   - TLS + ALPN h2（由 `HTTP2TLSStream` 完成）；
 ///   - HPACK（静态表 + literal + 动态表解码，Huffman 只解不压）；
@@ -449,7 +507,10 @@ final class HTTP2Request: @unchecked Sendable {
 
 final class HTTP2Client: @unchecked Sendable {
     private let queue = DispatchQueue(label: "masque.h2.client")
-    private let bridge: HTTP2TLSStream
+    /// TLS 传输抽象：默认实现是 HTTP2TLSStream 的零逻辑适配（行为不变）；
+    /// TrustTunnel 的 ech-opts/client-fingerprint 会注入 BoringTLS/RealityTLS
+    /// 的 ProxyStream 桥（见 ne/Proxy/TrustTunnel/H2TLSBridge.swift）。
+    private let bridge: H2TLSBridge
     private let host: String
     private let port: UInt16
 
@@ -498,14 +559,20 @@ final class HTTP2Client: @unchecked Sendable {
 
     init(host: String, port: UInt16, sni: String, privateKeyDER: Data?,
          certificateDER: Data?, pinnedServerKeyDER: Data?,
-         skipVerify: Bool) {
+         skipVerify: Bool,
+         allowMissingALPN: Bool = false,
+         bridgeFactory: ((DispatchQueue) -> H2TLSBridge)? = nil) {
         self.host = host
         self.port = port
-        self.bridge = HTTP2TLSStream(
-            host: host, port: port, sni: sni.isEmpty ? nil : sni,
-            privateKeyDER: privateKeyDER, certificateDER: certificateDER,
-            pinnedServerKeyDER: pinnedServerKeyDER, skipVerify: skipVerify,
-            queue: queue)
+        if let bridgeFactory {
+            self.bridge = bridgeFactory(queue)
+        } else {
+            self.bridge = H2DefaultTLSBridge(stream: HTTP2TLSStream(
+                host: host, port: port, sni: sni.isEmpty ? nil : sni,
+                privateKeyDER: privateKeyDER, certificateDER: certificateDER,
+                pinnedServerKeyDER: pinnedServerKeyDER, skipVerify: skipVerify,
+                allowMissingALPN: allowMissingALPN, queue: queue))
+        }
     }
 
     var handshakeMilliseconds: Double {

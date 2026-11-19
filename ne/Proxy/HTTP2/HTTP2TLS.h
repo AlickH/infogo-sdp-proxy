@@ -33,7 +33,14 @@ FOUNDATION_EXPORT NSData * _Nullable HTTP2TLSCreateClientCertificate(
                       certificateDER:(nullable NSData *)certificateDER
                  pinnedServerKeyDER:(nullable NSData *)pinnedServerKeyDER
                            skipVerify:(BOOL)skipVerify
+                     allowMissingALPN:(BOOL)allowMissingALPN
                                 queue:(dispatch_queue_t)queue;
+
+/// allowMissingALPN：服务端未协商 ALPN 是否按 HTTP/2 继续。
+/// 默认 NO（行为/错误文案与实现该参数前一致）。YES 只给 TrustTunnel 用：
+/// mihomo 的 trusttunnel inbound 用 Go net/http 强制 h2，但服务端
+/// tls.Config.NextProtos 为空、不协商 ALPN；官方 trusttunnel endpoint 会协商
+/// h2。允许缺失时仍要求「若服务端显式协商了非 h2，就明确失败」。
 
 @property (nonatomic, readonly) double handshakeMilliseconds;
 @property (nonatomic, copy, nullable) void (^handshakeHandler)(NSError * _Nullable error);

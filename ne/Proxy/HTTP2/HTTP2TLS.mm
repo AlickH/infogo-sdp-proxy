@@ -134,6 +134,7 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
                                      NSData *privateKeyDER,
                                      NSData *certificateDER,
                                      NSData *pinnedKeyDER, bool skipVerify,
+                                     bool allowMissingALPN,
                                      H2TLSHandshakeResult *result) {
     auto failWith = [&](NSInteger code, NSString *message) {
         result->ok = false;
@@ -341,9 +342,27 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
     const unsigned char *proto = nullptr;
     unsigned int protoLength = 0;
     SSL_get0_alpn_selected(ssl, &proto, &protoLength);
-    if (!proto || protoLength != 2 || memcmp(proto, "h2", 2) != 0) {
-        failWith(HTTP2TLSErrorHandshake, @"服务端没有协商 h2 ALPN");
-        return;
+    BOOL negotiatedH2 = proto != nullptr && protoLength == 2
+        && memcmp(proto, "h2", 2) == 0;
+    if (!negotiatedH2) {
+        BOOL noALPN = proto == nullptr || protoLength == 0;
+        if (noALPN && allowMissingALPN) {
+            // mihomo trusttunnel inbound（Go net/http + tls.NewListener，服务端
+            // NextProtos 为空）不协商 ALPN，但只会说 h2；仅 TrustTunnel 显式
+            // 允许时按 h2 继续。官方 endpoint 会协商 h2，走不到这里。
+        } else if (allowMissingALPN && !noALPN) {
+            NSString *negotiated = [[NSString alloc]
+                initWithBytes:proto length:protoLength
+                     encoding:NSUTF8StringEncoding];
+            failWith(HTTP2TLSErrorHandshake,
+                     [NSString stringWithFormat:@"服务端显式协商了非 h2 ALPN"
+                                                @"（%@），HTTP/2 无法继续",
+                                                negotiated ?: @"?"]);
+            return;
+        } else {
+            failWith(HTTP2TLSErrorHandshake, @"服务端没有协商 h2 ALPN");
+            return;
+        }
     }
     if (result->pinnedKey) {
         X509 *peer = SSL_get_peer_certificate(ssl);
@@ -373,6 +392,7 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
     NSData *_certificateDER;
     NSData *_pinnedKeyDER;
     BOOL _skipVerify;
+    BOOL _allowMissingALPN;
     int _fd;
     SSL_CTX *_sslCtx;
     SSL *_ssl;
@@ -394,10 +414,12 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
                       certificateDER:(nullable NSData *)certificateDER
                  pinnedServerKeyDER:(nullable NSData *)pinnedServerKeyDER
                            skipVerify:(BOOL)skipVerify
+                     allowMissingALPN:(BOOL)allowMissingALPN
                                 queue:(dispatch_queue_t)queue {
     self = [super init];
     if (self) {
         _tlsQueue = queue;
+        _allowMissingALPN = allowMissingALPN;
         _host = host.UTF8String ?: "";
         _port = port;
         _sni = sni.UTF8String ?: "";
@@ -454,7 +476,7 @@ static void h2_connect_and_handshake(const std::string &host, uint16_t port,
         __block H2TLSHandshakeResult *result = new H2TLSHandshakeResult();
         h2_connect_and_handshake(_host, _port, _sni, _privateKeyDER,
                                  _certificateDER, _pinnedKeyDER, _skipVerify,
-                                 result);
+                                 _allowMissingALPN, result);
         dispatch_async(_tlsQueue, ^{
             HTTP2TLSStream *strongSelf = weakSelf;
             if (!strongSelf) {
