@@ -88,7 +88,7 @@ swiftc -swift-version 6 -O -suppress-warnings \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift ne/Proxy/Core/JLS.swift \
-    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/SingMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/SSRDialer.swift \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \

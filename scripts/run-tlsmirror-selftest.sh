@@ -103,10 +103,13 @@ retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Core/BoringTLS.mm \
     -o "$D/obj/BoringTLS.o" || fail "BoringTLS.mm 编译失败"
 retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
     -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败（VMess 的 Restls/ShadowTLS 依赖）"
+retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
+    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败（JLS.swift 的 AES-GCM 依赖）"
 cat > "$D/bridge.h" <<'BRIDGE'
 #import <Foundation/Foundation.h>
 #import "Proxy/Core/BoringTLS.h"
 #import "Proxy/Reality/RealityTLS.h"
+#import "QUICTLSBridge.h"
 BRIDGE
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
@@ -123,6 +126,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/Restls.swift \
     ne/Proxy/Core/Blake3.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
+    ne/Proxy/Core/JLS.swift \
     ne/Proxy/SSRDialer.swift \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
@@ -136,7 +140,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
-    "$D/obj/RealityTLS.o" "$D/obj/BoringTLS.o" \
+    "$D/obj/RealityTLS.o" "$D/obj/BoringTLS.o" "$D/obj/QUICTLSBridge.o" \
     -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation \
     -framework CryptoKit -lc++ \

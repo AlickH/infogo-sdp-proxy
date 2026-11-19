@@ -126,7 +126,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
-    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/SingMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Trojan/TrojanDialer.swift \
     ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \

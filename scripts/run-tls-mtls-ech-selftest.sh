@@ -153,7 +153,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
-    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/SingMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
@@ -270,7 +270,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
-    ne/Proxy/VLESS/VLESSDialer.swift \
+    ne/Proxy/Core/SingMux.swift ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessCrypto.swift \

@@ -21,6 +21,19 @@ fi
 D="$ROOT/build/vmess-h2-httpupgrade"
 mkdir -p "$D"
 
+# JLS.swift（VMessDialer 的 jls-opts 依赖）用 QUICTLSBridge 的 AES-256-GCM。
+# 本探针不跑 JLS，但生产代码编译/链接需要这份桥与符号（与 run-jls-vmess 一致）。
+FW="$SELFTEST_TRANSPORT_FW"
+mkdir -p "$D"
+cat > "$D/jls-bridge.h" <<'JLSBRIDGE'
+#import <Foundation/Foundation.h>
+#import "QUICTLSBridge.h"
+JLSBRIDGE
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
+    -I "$FW/SDPTransport.framework/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
+
+
 PY="${PYTHON:-python3}"
 free_port() {
     "$PY" - <<'PYPORT'
@@ -35,12 +48,15 @@ PYPORT
 echo "==> 编译 VMess 传输探针"
 swiftc -swift-version 6 -O -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
+    -import-objc-header "$D/jls-bridge.h" \
+    -I "$FW/SDPTransport.framework/Headers" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/SSRDialer.swift ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
@@ -50,7 +66,10 @@ swiftc -swift-version 6 -O -suppress-warnings \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/RestlsSelfTestStub.swift \
     Tools/VMessSelfTest/main.swift \
+    "$D/QUICTLSBridge.o" \
+    -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation \
+    -Xlinker -rpath -Xlinker "$FW" -lc++ \
     -o "$D/probe"
 
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$D/tls.key" \

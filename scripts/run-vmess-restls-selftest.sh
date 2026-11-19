@@ -94,9 +94,12 @@ CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
           -I "$FW/SDPTransport.framework/Headers")
 retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
     -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
+retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
+    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败（JLS.swift 的 AES-GCM 依赖）"
 cat > "$D/bridge.h" <<'BRIDGE'
 #import <Foundation/Foundation.h>
 #import "RealityTLS.h"
+#import "QUICTLSBridge.h"
 BRIDGE
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
@@ -109,6 +112,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/Restls.swift \
     ne/Proxy/Core/ShadowTLS.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
+    ne/Proxy/Core/JLS.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
     ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Reality/RealityVision.swift \
@@ -124,7 +128,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
     Tools/VMessSelfTest/main.swift \
-    "$D/obj/RealityTLS.o" \
+    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
     -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation -framework CryptoKit \
     -lc++ -Xlinker -rpath -Xlinker "$FW" \

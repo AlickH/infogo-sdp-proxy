@@ -9,7 +9,7 @@
 > - `[!]`：环境/协议/产品限制，当前无法验证或不能承诺；必须在文档中写清原因，不能算“完成”。
 >
 > 基线：`docs/COMPATIBILITY.md` 是能力矩阵；本清单是收口工单。
-> 最后更新：HEAD `5c06212`（2026-11-19）。
+> 最后更新：HEAD `07aaf24`（2026-11-19）。
 
 ## 0. 子智能体任务模板（必须包含）
 
@@ -53,10 +53,10 @@
 - [x] Mekya（mihomo Mekya = mKCP over HTTPS 会话：TLS→http.Server→X-Session-ID POST 会话，bundle = u16 BE 长度+payload，复用 MKCP.swift 的段格式/ARQ/seed/header；`network: mekya` 仅 VMess、TLS only、无 h2c/REALITY 等；真实 mihomo vmess mekya inbound E2E 30 PASS：64~65536B、参数矩阵、UDP CommandUDP/xudp、8 并发、稳定性；`scripts/run-mekya-selftest.sh`；已知限制 h2-pool-size 仅校验）
 - [x] Restls（restls-opts：password/version-hint=tls13/restls-script 接管节点 TLS；真实 mihomo vmess inbound res-tls E2E：tcp/ws/grpc 64/1200/8192/65536B + 自定义脚本 + CommandUDP/xudp over Restls + 错误密码/证书校验失败/tls12/互斥矩阵负向，`scripts/run-vmess-restls-selftest.sh` 21 PASS；h2/http/httpupgrade 已接线但无支持 res-tls 的上游服务端，未 E2E）
 - [x] TLSMirror（tlsmirror-opts：primary-key/transport-layer-padding/defer-*；真 TLS1.3 载体（BoringTLS）+ record 镜像 + hidden AES-128-GCM 记录流；真实 mihomo vmess inbound tlsmirror-config E2E 21 PASS：tcp 64/1200/8192/65536B、padding/defer 矩阵、载体 pinning、ws、Profile YAML 块式/行内/往返；负向 primary-key/普通 TLS/TLS1.2 载体/pin 不匹配 25s 有界失败；explicit-nonce-ciphersuites/connection-enrolment/sequence-watermarking/embedded-traffic-generator/client-fingerprint 明确拒绝；`scripts/run-tlsmirror-selftest.sh`）
-- [ ] JLS
+- [x] JLS（jls-opts username/password + tls:true；tcp/ws/grpc + 默认 SNI + UDP CommandUDP/xudp 真实 mihomo vmess jls-config E2E 64/1200/8192/65536B + 负向 + 链式拒绝，`scripts/run-jls-vmess-selftest.sh` 30 PASS；h2/http/httpupgrade 已接线无服务端；ShadowTLS/Restls/TLSMirror/REALITY/mKCP/Mekya/mTLS·ECH·pinning/gRPC 池/链式明确拒绝）
 - [x] xudp（CommandMux + mux.cool XUDP；IPv4/域名目标）
 - [x] VMess UDP（默认 CommandUDP + `xudp: true`；tcp/ws；alterId 0/8；IPv4/域名；32/1200/8192B；`scripts/run-vmess-udp-selftest.sh`）
-- [ ] 通用 mux（mihomo `smux`/sing-mux wrapper；`mux: true` 仍明确拒绝）
+- [x] 通用 mux（mihomo `smux`/sing-mux wrapper；VLESS 已接 smux 协议 + padding + 会话池 max-connections/min-streams/max-streams，真实 sing-box 1.14.4 inbound `multiplex` E2E：64~1MB、8 并发、800 条逻辑连接只建 1 条底层 TCP、会话选择矩阵、padding、TLS、负向；`scripts/run-smux-selftest.sh`；h2mux/yamux/UDP/brutal 明确拒绝；`mux: true` 仍明确拒绝）
 - [x] h2 / http / httpupgrade 下的 UDP（CommandUDP + xudp；真实 sing-box v1.14.4 v2ray transport http/httpupgrade 服务端 E2E：32/1200/8192B 逐字节 + 回包地址；负向 4 项明确失败；`scripts/run-vmess-udp-transport-selftest.sh` 34 PASS；注：mihomo vmess inbound 无这些 transport。VLESS 的 xudp 在这些 transport 下未单独 E2E）
 
 ### VLESS
@@ -77,7 +77,7 @@
 - [x] network: kcp（mKCP；`mkcp-opts` 嵌套/平铺；mux.cool 与 XUDP over mKCP、系统 TLS over mKCP；VLESS E2E 用真实 Xray 26.3.27 `network=kcp` + finalmask mkcp-original——mihomo v1.19.34 VLESS 不支持 mKCP、Xray 26.3 已移除 seed/header，故只覆盖明文 mKCP，seed/header 组合由 VMess 侧验证；`scripts/run-mkcp-selftest.sh`；REALITY/vision/ShadowTLS+kcp 明确拒绝）
 - [x] Restls（restls-opts 要求 tls:true；接管节点 TLS；tcp/ws/grpc + mux 真实 mihomo res-tls E2E 64/1200/8192/65536B，`scripts/run-restls-wiring-selftest.sh` 26 PASS；h2/httpupgrade 已接线无服务端 E2E；vision/xhttp/REALITY/ShadowTLS/mTLS·ECH·pinning/mKCP/gRPC 池/链式明确拒绝）
 - [x] JLS（jls-opts username/password；tcp/ws/grpc + mux 真实 mihomo jls-config E2E 64/1200/8192/65536B + 默认 SNI + 负向，`scripts/run-jls-wiring-selftest.sh`；h2/httpupgrade 已接线无服务端；vision/xhttp/REALITY/ShadowTLS/Restls/mTLS·ECH·pinning/mKCP/gRPC 池/链式明确拒绝）
-- [ ] TLSMirror
+- [!] TLSMirror：N/A —— mihomo v1.19.34 只有 vmess outbound/inbound 有 TLSMirrorOpts/TLSMirrorConfig（`grep TLSMirror adapter/outbound/{vless,trojan,anytls}.go` 无字段）；本项目已接 VMess 并 E2E，VLESS/Trojan 无对应客户端语义
 - [x] vision 下 UDP（按 Xray 语义走 XUDP over mux.cool；flow=xtls-rprx-vision-udp443 放行 UDP/443；真实 Xray E2E 32/1200/8192B + UDPFlow 回程 + 负向，`scripts/run-vless-vision-udp-selftest.sh`）
 - [x] XHTTP 自定义 headers（同上 `xhttp-opts.headers`；明文 h2c 也放行并做了可观测性 E2E）
 
@@ -92,8 +92,8 @@
 - [x] ShadowTLS（v3 接管外层 TLS；tcp/ws/grpc/h2/httpupgrade；Trojan UDP associate 复用；真实 mihomo trojan inbound shadow-tls E2E）
 - [x] Restls（tcp/ws/grpc + UDP associate 真实 mihomo res-tls E2E；quic/REALITY/ShadowTLS/mTLS·ECH·pinning/网络选项/gRPC 池/链式明确拒绝；h2/httpupgrade 接线无服务端 E2E）
 - [x] JLS（tcp/ws/grpc + UDP associate over JLS 真实 mihomo jls-config E2E；quic/网络选项/REALITY/ShadowTLS/Restls/mTLS·ECH·pinning/链式拒绝；h2/httpupgrade 接线无服务端）
-- [ ] TLSMirror
-- [ ] client-fingerprint（目前仅 REALITY + chrome）
+- [!] TLSMirror：N/A（上游只有 vmess 有该选项，见 VLESS 处说明）
+- [x] client-fingerprint: chrome（普通 TLS 链路：自建 Chrome 120 形态 ClientHello，与 uTLS Chrome120 参考逐字段/JA3/归一化逐字节一致 46 项断言；真实 mihomo trojan inbound tcp/ws E2E 64~65536B + 负向；firefox/safari/ios/未知指纹、ShadowTLS/Restls/JLS/mTLS·ECH·pinning/QUIC/网络选项/gRPC 池/链式明确拒绝；`scripts/run-client-fingerprint-selftest.sh`；注：mihomo 的 `chrome` 现为 Chrome133（含 PQ），本项目为 Chrome120 形态）
 - [ ] REALITY 链式拨号
 
 ### Shadowsocks / SSR / Snell
@@ -112,11 +112,11 @@
 - [x] SSR auth_chain_a / auth_chain_b / auth_chain_c / auth_chain_d（TCP+UDP；`run-ssr-auth-selftest.sh` 120 PASS、`run-ssr-udp-selftest.sh` 114 PASS；另与上游 ssr-native 服务端交叉验证 a/b/c/d TCP 36/36）
 - [x] SSR tls1.2_ticket_fastauth
 - [!] SSR `auth_chain_b/c/d + tls1.2_ticket_fastauth`：上游随机填充 overhead 未对齐，明确拒绝（a+fastauth 可用）
-- [ ] SSR auth_chain_e/f（未实现，`supports()` 明确拒绝）
+- [!] SSR auth_chain_e/f：N/A —— 上游 mihomo v1.19.34 `transport/ssr/protocol` 只注册 origin/auth_sha1_v4/auth_aes128_md5/auth_aes128_sha1/auth_chain_a/auth_chain_b（c/d 由 b 的参数覆盖），代码库里不存在 e/f 协议；本题材无任何可互操作实现，`supports()` 明确拒绝
 - [x] SSR UDP（8 protocol × 3 cipher × 域名/多用户；真实 Python 参考服务端 + UDP echo，`scripts/run-ssr-udp-selftest.sh` 114 PASS；另用 mihomo SSR 解码器交叉校验请求/回包）
 - [x] Snell v1–6 plain / http/tls obfs / v6 unshaped
 - [x] Snell ShadowTLS v3（需 `skip-cert-verify`；目标站点证书链未实现）
-- [!] Snell Restls（obfs-opts.mode=restls 已实现，显式 restls-script 全尺寸 E2E PASS；但 mihomo snell inbound + 默认 restls-script 的 `<n` 写挂起与 Snell 首帧多次写交互间歇失败：我方客户端 20 次 fail 7，同环境 mihomo Go 参考客户端 20/20 通过 → 已确认客户端侧缺陷，根因待记录级对比（Restls.swift + Snell 接线）；默认脚本可用性不假装通过）
+- [!] Snell Restls（obfs-opts.mode=restls 已实现，显式 restls-script 全尺寸 E2E PASS；默认脚本间歇失败根因已用记录级对比定位到 **mihomo 上游 tunnel 的 inbound Peek**：`tunnel/tunnel.go` 对分层 inbound conn 先 `SetReadDeadline(now+200ms)` 再拨号后 `SetReadDeadline(now)` 打断 peek，deadline 穿透 Snell v4 帧层与 Restls 记录层，被打断时半个 Snell 帧被消费且**不可回滚** → v4 nonce 错位 → `cipher: message authentication failed` → 服务端 `CommandError(101, Remote EOF)`；同环境 mihomo Go 参考客户端加 0.3ms relay 时延后同样失败、错误逐字相同，我方 Restls 记录逐条被服务端接受/relay 独立解码 MAC+计数器全对 → **非客户端缺陷**；复现 `scripts/run-snell-restls-default-script-stability.sh`（RESTLS_REF=go / RESTLS_TAP=1），证据 `build/snell-restls-default/EVIDENCE.md`；上游修复前不假装通过）
 - [!] Snell UUID over ShadowTLS：N/A —— mihomo v1.19.34 无 Snell UUID 概念（snell 只认 psk；shadow-tls v3 用 users/password；唯一 UUID 命中是 listener 内部 localAddr 标识，不参与握手/认证）
 - [x] Snell obfs（v1–v5 × simple-obfs http/tls 64KB 回显 + obfs 不匹配负向；`scripts/run-snell-flow-selftest.sh` 含大流量/半关闭/obfs 矩阵）
 - [!] Snell v6 mode=default / unsafe-raw：mihomo 支持但本实现只做 unshaped（流量整形/帧格式差异大），配置在 supports() 明确拒绝
@@ -126,18 +126,18 @@
 
 - [x] Hysteria v1 UDP/wechat/wechat-video/ports/hop
 - [!] Hysteria v1 faketcp：官方 v1 macOS 构建里 `core/pktconns/faketcp/tcp_stub.go` 对 `!linux` 返回 not supported，平台无法实现；`Hysteria1Dialer` 配置阶段明确报错
-- [ ] Hysteria v1 ECH / client-fingerprint
+- [!] Hysteria v1 ECH / client-fingerprint：QUIC ECH 客户端能力已在 SwiftQUIC/BoringSSL 桥实现（见 TUIC/Hysteria2），但官方 hysteria v1 与 mihomo hysteria inbound 没有 ech-key 配置 → 无真实可互操作服务端；client-fingerprint 在 QUIC 栈需另一套改造，均未接线
 - [x] Hysteria2 salamander/gecko/ports/hop
 - [x] Hysteria2 realm（STUN 发现 + punch + 控制面 HTTP/1.1(S)；真实 mihomo realm 服务端闭环 E2E，失败不回退直连；`scripts/run-hysteria2-realm-selftest.sh`；仅 IPv4，真实 NAT/双栈未验证）
-- [ ] Hysteria2 ECH / client-fingerprint
+- [x] Hysteria2 ECH（ech-opts enable/config → SwiftQUIC+BoringSSL SSL_set1_ech_config_list；真实 mihomo hysteria2 inbound `ech-key` E2E：ECH_ACCEPTED=1 + TCP/UDP 32/1200B 回显；负向 ECH_REJECTED 0.01s 有界；`scripts/run-quic-ech-selftest.sh` 27 PASS；client-fingerprint 仍拒绝）
 - [x] TUIC TCP/UDP
 - [x] TUIC udp-over-stream v1/v2
 - [x] TUIC v5 UDP 分片修复
 - [!] TUIC `quic-stack=network` + SNI≠server：Network.framework 的 QUIC/TLS 选项不暴露 server_name（macOS 26 Swift API：`QUIC.TLS` 只有 certificateValidator/ALPN；C 头 `quic_options.h` 只有 ALPN），SNI 只能取 endpoint host；需要独立 SNI 请用 `quic-stack=swift`（SwiftQUIC 原生支持）
-- [ ] TUIC ECH / client-fingerprint
+- [x] TUIC ECH（同上；swift 栈；network 栈明确拒绝；真实 mihomo tuic inbound `ech-key` E2E 正向/负向/对照全 PASS；client-fingerprint 仍拒绝）
 - [x] ShadowQUIC TCP/UDP stream
 - [x] ShadowQUIC DATAGRAM / udp-over-stream（按 mihomo wire：CommandAssociateDatagram=0x03 / CommandAssociateStream=0x04、控制流 socks5 addr + u16 id、EncodeDatagram u16 id+payload；真实 mihomo inbound E2E：DATAGRAM 32/1200B + 边界 + 超限明确拒绝（协议不分片）+ 多关联 id 路由 + 1000 报文 0 丢 0 乱序；udp-over-stream 32/1200/8192B + 1000 报文 0 丢；`udp-over-stream`/`max-datagram-frame-size` 解析与拒绝矩阵；`scripts/run-shadowquic-datagram-selftest.sh`）
-- [ ] ShadowQUIC ECH / fingerprint
+- [!] ShadowQUIC ECH / fingerprint：ShadowQUIC 强制 QUICJLS 自定义握手（无 BoringSSL SSL 对象），ECH 需在 JLS 内重做 TLS1.3 ECH；上游也无 ECH 服务端 → 不可行，明确拒绝
 - [x] MASQUE L3 CONNECT-IP（h3/h2）
 - [x] MASQUE h3-l4proxy
 - [x] MASQUE `mtu`（576...1280 校验，CONNECT-IP IPv4 分片回归）
@@ -174,13 +174,13 @@
 - [x] WireGuard s4>0 传输填充（修复 tsbridge 两处时序真 bug：device 在 IpcSet 前 Up、TUN reader 首轮 offset 快照早于 s4 生效；重建 framework 后严格正向断言：c2s/s2c 传输包均带 s4 前缀、Up 在 IpcSet 之后，任一不满足即 FAIL）
 - [x] WireGuard header_protection_key（S1-S4≥12 + h1-h4 + 32B key；ChaCha20(key,padding[0:12]) 抓包解出 h1/h2/h4；服务端无 key/客户端有、反向、key 不同、s1=8 四种负向明确失败）
 - [x] WireGuard s3 cookie 填充（客户端 under-load 触发 cookie reply：4289 个 80B = s3(16B 前缀)+64B，h3 与 receiver marker 逐字节吻合；`scripts/run-wireguard-options-selftest.sh` PASS=15 FAIL=0 KNOWN=0，50 项配置矩阵 + 14 组数据面/负向）
-- [ ] Tailscale exit node / accept-routes 选项
-- [ ] ZeroTier orbit / identity 选项
+- [x] Tailscale exit node / accept-routes（exit-node/exit-node-allow-lan-access/accept-routes/accept-dns 语义按 mihomo：LocalClient EditPrefs + IPN bus 状态刷新；真实自建 headscale E2E：两节点、exit node 广告+批准、accept-routes 路由、数据面 A→B/TCP 回程/子网路由、未批准/不存在 exit node 负向、accept-routes=false；`scripts/run-tailscale-options-selftest.sh`（RUN_HEADSCALE_E2E=1）；已知限制：IPv6 exit 全量路由未接入（NEIPv6 includedRoutes 未实现），只装 IPv4 0.0.0.0/1+128.0.0.0/1）
+- [x] ZeroTier orbit / identity（orbit 数组 world:seed 解析/校验/Go 桥语义（transport.Start→Orbit→Join 与 mihomo 一致）、非法/重复 world 拒绝；identity-secret/planet/primary-port/tcp-fallback 已有；真实 moon/controller 网络 E2E 未做——本机无可用 ZeroTier controller/moon，标 [!]；`scripts/run-zerotier-orbit-selftest.sh`）
 - [x] OpenVPN cipher/data-ciphers 协商 + CBC 数据通道（AES-256-CBC + SHA1，真实 OpenVPN 2.7.9 服务端 E2E）
 - [x] OpenVPN peer-info / handshake-timeout / tran-window / tun-mtu（OCC）真实 E2E；dev/ip-stack/remote-dns-resolve/未知键明确拒绝（`scripts/run-openvpn-options-selftest.sh` 20 项 + `run-openvpn-selftest.sh` 42 PASS）
 - [x] OpenVPN ping / ping-restart、auth-user-pass（含无证书、auth-token）、compress lzo/stub（含 2.6+ COMP_F_SWAP 帧互操作 bug 修复；server push 覆盖、mismatch 负向）真实 2.7.9 服务端 E2E（`scripts/run-openvpn-options-selftest.sh` 36 项 + `run-openvpn-selftest.sh` 42 PASS）
 - [!] OpenVPN data-ciphers-fallback：实现存在但 2.5+ NCP 服务端不可达（2.7.9 始终广告 IV_CIPHERS 走 NCP；compat-mode 2.3.0 也无法模拟 pre-2.5 服务端），需要真 2.3-era 服务端才能验证
-- [ ] OpenVPN mihomo BasicOption（interface-name/tfo/mptcp/routing-mark/ip-version）与 client.ovpn 其它指令（fragment/route-nopull 等）：未实现，配置键明确拒绝
+- [x] OpenVPN mihomo BasicOption：interface-name（NWParameters.requiredInterface；主网卡 LAN 真实绑定 E2E、lo0 不在 NWPath 明确失败、回环目标按 mihomo 语义跳过绑定）与 ip-version（5 值；v4/v6 loopback 服务端族冲突明确失败）已实现；tfo/mptcp/routing-mark 平台原因明确拒绝；tun-mtu 作为 mtu 别名；fragment/route-nopull/redirect-gateway/route/remote/auth-user-pass/ncp-disable 等 23 个 client.ovpn 指令逐个明确拒绝并说明语义（`scripts/run-openvpn-options-selftest.sh` 61 PASS）
 - [x] direct / dns / reject 控制面等价
 - [x] rematch outbound（`type: rematch` + target-rematch-name/target-sub-rule + REMATCH-NAME 规则 + 顶层 sub-rules；规则层重匹配、环检测显式 REJECT；生产 Profile/RuleEngine/LocalProxyServer 真实 TCP/UDP E2E，`scripts/run-rematch-selftest.sh` 61 PASS；限制：暂不能作为策略组成员）
 
@@ -196,12 +196,12 @@
 - [x] ShadowTLS v1/v2（SS 与 Snell 插件共用；v1 需 BORING_TLS 构建（生产 SDPNE 已定义），v1 是无认证的历史协议；真实 mihomo v1/v2/v3 E2E）
 - [x] Restls 全协议接线（AnyTLS/VLESS/VMess/Trojan 全部接线并真实 mihomo res-tls E2E：AnyTLS `run-restls-selftest.sh`、VLESS/Trojan `run-restls-wiring-selftest.sh`、VMess `run-vmess-restls-selftest.sh`；仅 version-hint=tls13，tls12 明确拒绝；与 ShadowTLS/REALITY/mTLS·ECH·pinning/链式互斥；h2/http/httpupgrade 已接线但无支持 res-tls 的上游服务端）
 - [x] JLS（TLS 层：mihomo jls-opts/jls-config；AnyTLS 已接并真实 E2E，核心 `ne/Proxy/Core/JLS.swift` + RealityTLS 2 个 additive hook；VLESS/VMess/Trojan 后续可复用）
-- [x] JLS 全协议接线（AnyTLS/VLESS/Trojan 已接并真实 mihomo jls-config E2E；VMess 仍待接线）
-- [ ] ECH（通用 TLS；BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS/VLESS/VMess 有真实 E2E；Hysteria/TUIC/TrustTunnel 等其它 TLS 协议未接线）
+- [x] JLS 全协议接线（AnyTLS/VLESS/Trojan/VMess 全部接线并真实 mihomo jls-config E2E）
+- [x] ECH（通用 TLS：BoringTLS 层 + QUIC ECH（QUIC TLS 桥 SSL_set1_ech_config_list）；真实 E2E 覆盖 Trojan/AnyTLS/HTTPS/VLESS/VMess（TCP）+ TUIC/Hysteria2（QUIC，mihomo `ech-key`）；Hysteria v1（无服务端 ech-key）与 ShadowQUIC（JLS 握手无 SSL 对象）不可行，TrustTunnel H3 可复用 QUIC 桥但缺服务端 E2E 工具）
 - [x] VLESS/VMess 通用 TLS 修饰器（mTLS/ECH/pinning/name-cert-verify；仅 `tls: true` 链路；真实协议头 E2E + 默认系统 TLS 回归）
-- [ ] client-fingerprint / uTLS（通用）
+- [x] client-fingerprint / uTLS（chrome：自建 Chrome 120 形态 ClientHello + Trojan 接线与 E2E；firefox/safari/ios 等明确拒绝；注：mihomo 的 chrome 现为 Chrome133/PQ，本项目为 Chrome120）
 - [x] TLSMirror（VMess 已接并真实 E2E；mihomo v1.19.34 只有 vmess 支持 tlsmirror-config/opts，VLESS/Trojan 等有服务端再接线）
-- [ ] 通用 `smux` / `singmux`
+- [x] 通用 `smux` / `singmux`（sing-mux v1 协议 + padding + 会话池；VLESS 接线；真实 sing-box multiplex E2E；见 §1）
 - [ ] mTLS `certificate` / `private-key`（BoringTLS 层已实现并在 Trojan/AnyTLS/HTTPS/VLESS 有真实 E2E；其它 TLS 协议未接线）
 - [x] mKCP（VMess 完整 + VLESS network=kcp；见 §1 两处说明；`scripts/run-mkcp-selftest.sh` 31 PASS）
 - [x] `udp-over-tcp`（SS；UOT v1/v2，经典 AEAD 与 SS2022 都验证；SS2022+插件叠加已验证）
@@ -281,10 +281,7 @@
 ## 7. 剩余主项（截至本轮）
 
 - [ ] TrustTunnel `client-fingerprint` / `ech-opts`（BoringTLS 通用层已就绪，TrustTunnel 的 H2/H3 TLS 栈未接线；ECH 还缺支持 ECH 的官方 endpoint）
-- [ ] JLS · VMess 接线（AnyTLS/VLESS/Trojan 已完成；VMess 未接）
-- [ ] client-fingerprint / uTLS（通用）
-- [ ] 通用 `smux` / `singmux`
-- [ ] ECH 其余 TLS 协议接线（Hysteria v1/Hysteria2/TUIC/TrustTunnel/ShadowQUIC；BoringTLS/QUIC 栈未接 ECH，且缺支持 ECH 的服务端）
+- [ ] TrustTunnel client-fingerprint / ech-opts（H3 可复用 QUIC ECH 桥，但缺支持 ECH 的 TrustTunnel 服务端 E2E 工具；H2 是 HTTP2Client 自带 BoringTLS 需另一套接线）
 - [ ] MITM 数据面接入（按要求暂缓）
 
 > 2026-11-19 第一轮收口：VMess UDP（CommandUDP + xudp）、Sudoku UDP（UoT）、SS `udp-over-tcp`（UOT v1/v2）、
@@ -305,6 +302,13 @@
 > gRPC gun 连接池（max-connections/min-streams/max-streams，VLESS+VMess 计数 E2E）、
 > Sudoku http-mask-host 与 multiplex off/auto/on 完整化、大并发/长连接/半关闭稳定性压测
 > （并修复 NWConnectionStream 半关闭误报 ENETDOWN、SS 流并发 receive 撕帧、EOF 后禁写三个真实 bug）。
+>
+> 2026-11-19 第十轮收口：JLS 接线 VMess、通用 client-fingerprint(chrome)/uTLS（Chrome120
+> 形态 + Trojan E2E）、通用 smux/sing-mux（VLESS + sing-box multiplex E2E）、QUIC ECH
+> （TUIC/Hysteria2 + mihomo ech-key E2E）、Tailscale exit-node/accept-routes（自建
+> headscale 双节点 E2E）与 ZeroTier orbit、OpenVPN interface-name/ip-version + 23 个
+> client.ovpn 指令矩阵、Snell 默认 restls-script 间歇失败根因（定位到 mihomo 上游
+> inbound Peek 竞态，非客户端缺陷）。
 >
 > 2026-11-19 第九轮收口：JLS 接线 VLESS/Trojan（真实 mihomo jls-config E2E）、
 > SS/Snell 的 Restls・JLS 插件 obfs（含 Snell 默认 restls-script 客户端缺陷标 [!]、

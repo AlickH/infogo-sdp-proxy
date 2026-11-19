@@ -68,6 +68,7 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift ne/Proxy/Core/JLS.swift \
+    ne/Proxy/Core/SingMux.swift \
     "$VLESS_SOURCE" \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
     ne/Proxy/Core/TLSMirror.swift \

@@ -1792,6 +1792,14 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let v = fields["authKey"] { out["authKey"] = v }
             out["routes"] = list("routes")
             if let v = int("mtu") { out["mtu"] = v }
+            // mihomo TailscaleOption：exit node / 接受对端子网路由 / DNS。
+            // YAML 是连字符，但设置 UI 可能写 camelCase，两种都认。
+            for (yaml, camel) in [("exit-node", "exitNode"),
+                                  ("exit-node-allow-lan-access", "exitNodeAllowLANAccess"),
+                                  ("accept-routes", "acceptRoutes"),
+                                  ("accept-dns", "acceptDNS")] {
+                if let v = fields[yaml] ?? fields[camel] { out[yaml] = v }
+            }
         case "et":
             if let v = fields["network-name"] ?? fields["networkName"] { out["networkName"] = v }
             if let v = fields["network-secret"] ?? fields["networkSecret"] {
@@ -1839,6 +1847,13 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let raw = fields["tcp-fallback"] ?? fields["tcpFallback"] {
                 out["tcpFallback"] = raw.lowercased() == "true" || raw == "1"
             }
+            // mihomo ZeroTierOption.Orbit：[[{world,seed}]] 嵌套列表。
+            // 块式 YAML 由 mapLists 收集；行内 "world:seed,..." 字符串由引擎解析。
+            if let orbit = mapLists["orbit"], !orbit.isEmpty {
+                out["orbit"] = orbit
+            } else if let raw = fields["orbit"] ?? fields["orbits"], !raw.isEmpty {
+                out["orbit"] = raw
+            }
         case "sdp":
             // SDP 的网关/令牌由登录流程维护，配置文件里通常留空；
             // 用户显式写了就用用户的。
@@ -1856,7 +1871,11 @@ final class MergedProvider: NEPacketTunnelProvider {
                         // 本轮新增选项（引擎已实现并有 E2E）：
                         "peer-info", "handshake-timeout", "tran-window",
                         "dev", "ip-stack", "remote-dns-resolve", "udp",
-                        "mtu", "tun-mtu", "compress"] {
+                        "mtu", "tun-mtu", "compress",
+                        // mihomo BasicOption 网络子集：interface-name / ip-version
+                        // 真正生效；tfo / mptcp / routing-mark 由引擎按平台结论拒绝。
+                        "interface-name", "ip-version", "tfo", "mptcp",
+                        "routing-mark"] {
                 if let v = fields[key], !v.isEmpty { out[key] = v }
             }
             // 常见的 camelCase 别名

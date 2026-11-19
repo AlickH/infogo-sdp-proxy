@@ -189,6 +189,7 @@ targets:
       - path: "ne/Proxy/Core/TLSMirror.swift"
       - path: "ne/Proxy/Core/GostRelayDialer.swift"
       - path: "ne/Proxy/Core/GostRelayMux.swift"
+      - path: "ne/Proxy/Core/SingMux.swift"
       - path: "ne/Proxy/Core/GostRelayUDPTransport.swift"
       - path: "ne/Merged/Net/DirectEgress.swift"
       - path: "ne/Merged/Net/DnsMessage.swift"
