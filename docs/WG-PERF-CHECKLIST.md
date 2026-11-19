@@ -119,7 +119,11 @@ P50/P99 回显 RTT、TCP 重传数。
   - **NE 内实测（2026-11-20，VM）**：
     - 生产 NE 日志直接可读合并比：`写回 10900 包 / 6578 次调用（合并比 1.7）`；
       小包/突发下最高见到 `合并比 5.0`。说明批量写回在真实路径生效。
-    - VM 内 A/B（`19ddefe` vs 基线 `cde44fe`，各 6 次/3 次中位）：
+    - **最新 HEAD 复测**（修复批量 Read 后、宿主 load 16，交替 3 轮中位）：
+      1200B@10kpps 基线 113.0 → 100.2 µs/包（**-11.3%**）；
+      120B@20kpps 89.8 → 80.5 µs/包（**-10.4%**）；回显率持平或更好
+      （小包 95.9–97.5k → 99.7–99.8k / 100k），1200B p99 22.0 vs 21.8 ms 持平。
+    - 早期 VM 内 A/B（`19ddefe` vs 基线 `cde44fe`，各 6 次/3 次中位）：
       1200B@10kpps 101.1 → 90.3 µs/包（**-10.6%**）；
       120B@20kpps 83.9 → 77.1 µs/包（**-8.1%**）；回包率 99.6–99.8% 不变。
     - P99 未单独统计（当前脚手架测的是 CPU 与收发计数），记为待补。
@@ -194,17 +198,16 @@ P50/P99 回显 RTT、TCP 重传数。
     「阻塞等第一个包、之后非阻塞尽量多取」，**不凑批、不引入延迟**。
   - 切分用 `blob.subdata(in:)`（还有一次复制）；`bytesNoCopy` 版本需要
     保证底层 buffer 生命周期活到 `writePackets` 完成，当前不做。
-- [~] 6.3 内存 TUN 批化：`BatchSize()>1`、`Read` 填多 buf、`Write` 批量
+- [x] 6.3 内存 TUN 批化：`BatchSize()>1`、`Read` 填多 buf、`Write` 批量
   - 已实现（`8b4b5ab`）：`BatchSize()=32`；`Read` 阻塞等第一个包、之后非阻塞
     填满已就绪的包；`Write` 本来就遍历多 buf。Go 单测（-race）覆盖批量读/写
     顺序与 BatchSize。
-  - **验证未收口**：全量 WG options selftest 第一轮出现 1 项 flake
-    （udp-stream-65536 收到 64/66，重试 3 次仍缺 1–2 个），第二轮 PASS=15/0。
-    当时宿主 load 200–480（用户在开视频会议 + 跑 iOS 模拟器）。后续又测到
-    宿主 load 300+ 时**单包投递（batch=1）也会丢 1/200**（`in_drop=0`、
-    服务端只解密 199），说明丢包来自宿主过载而非批量读；但仍需空闲窗口
-    连跑 3 轮确认后才能勾。空闲窗口验证已脚本化：
-    `scripts/wg-vm-ab/run_full_validation.sh`（load<40 才开跑，不降则 ABORT）。
+  - **验证中真抓到一个 bug**：批量 `Read` 先在 select 里取下个包再判
+    `count<limit`，每个读满的批次把「已取出但没位置放」的包丢掉——表现正是
+    udp-stream 66 包只回显 64–65 个（selftest 3/3 FAIL）。新增 Go 单测
+    `TestWgPacketDeviceBatchReadNoLoss`（100 个带序号包循环读到取满，旧实现
+    直接卡死）抓出并修复（`39f68d4`）。
+  - 修复后空闲窗口（宿主 load 16）全量 selftest **3/3 全绿**（PASS=15 FAIL=0）。
   - 收益预期：只省 Go 核心与内存 TUN 之间的调用次数，不减少拷贝，
     因此低于 3.x/4.x 的优先级；NE A/B 一并待补。
 - 验收：cgo 调用数/包数 < 1/8；小包 PPS 明显提升；零丢包。
@@ -232,9 +235,9 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 回归门槛（每个阶段结束都跑）
 
-- [ ] `./scripts/run-wireguard-options-selftest.sh` 全绿（待无负载窗口连跑 3 轮；
-  最近一轮 `PASS=15 FAIL=0`，但批量内存 TUN 后出现过一次 udp-stream flake，
-  需 3 连绿才勾）
+- [x] `./scripts/run-wireguard-options-selftest.sh` 全绿
+  - 修复批量 Read 泄漏后，无负载窗口连跑 3 轮均 `PASS=15 FAIL=0`
+    （`scripts/wg-vm-ab/run_full_validation.sh` 自动执行并归档日志）。
 - [x] `WGWireguardSelfTest bench` 大包/小包各一组，结果存档
   - 本机回环基线：64B×20000 42.5k pps / deliver 1.88µs；1200B×5000 41.1k /
     2.36µs（`build/wg-bench/result.json`）。批量投递(batch=64)：deliver
