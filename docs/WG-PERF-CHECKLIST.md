@@ -37,7 +37,8 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 0 基线（只测不改）
 
-- [ ] 0.1 `./scripts/run-wireguard-options-selftest.sh` 全绿（功能基线）
+- [x] 0.1 `./scripts/run-wireguard-options-selftest.sh` 全绿（功能基线）
+  —— 2026-11-20 基线 `PASS=15 FAIL=0`（`build/wg-perf/baseline-selftest.log`）
 - [ ] 0.2 `WGWireguardSelfTest` 加 `bench` 模式，输出 `RESULT_JSON`（含 pps / decrypted / dropped /
   in-out 双向丢包）
 - [ ] 0.3 真机/本机跑 `iperf3` 大包 1400B、小包 120B 各一组，记录基线数字
@@ -45,20 +46,37 @@ P50/P99 回显 RTT、TCP 重传数。
 
 ## 阶段 1 可观测性（P0，先于任何优化）
 
-- [ ] 1.1 Go：`wgPacketDevice` 增加 per-device 计数 `inDropped / inEnqueued / outEnqueued`
-- [ ] 1.2 Go：导出 `WgStatsOn(handle) string`（`key=value` 行，gobind 支持 string）
-- [ ] 1.3 Swift：`PacketDispatcher` 增加 per-engine `writePackets` 失败计数
-- [ ] 1.4 诊断输出：秒级一行，含双向丢包/成功/false/队列占用；计数用原子，不进热路径日志
+- [x] 1.1 Go：`wgPacketDevice` 增加 per-device 计数 `inDropped / inEnqueued / outEnqueued`
+- [x] 1.2 Go：导出 `WgStatsOn(handle) string`（`key=value` 行，gobind 支持 string）
+- [x] 1.3 Swift：`PacketDispatcher` 增加 per-engine `writePackets` 失败计数
+- [x] 1.4 诊断输出：秒级一行，含双向丢包/成功/false/队列占用；计数用原子，不进热路径日志
 - 验收：压测时能看到 in/out 丢包与 false；空载全 0；日志不增加可测 CPU。
+- 证据（2026-11-20）：`restart` 探针首周期打印
+  `in_enqueued=0 in_dropped=0 in_queue=0 out_enqueued=0 out_dropped=0 out_queue=0 queue_depth=512`；
+  `logStatus` 每 2 秒输出 `数据面 in_enq/in_drop/in_q out_enq/out_drop/out_q`；
+  `writePackets` false 由 dispatcher 每 2 秒打增量（仅失败时）。
+  提交 `e187239`。注意：dispatcher 的 false 计数无法在本地探针里构造（需要
+  真实 `NEPacketTunnelFlow`），只能靠 NE 内运行验证，代码已编译通过。
 
 ## 阶段 2 设备生命周期（P0，必须先于批量和锁）
 
-- [ ] 2.1 修 handle 0 不关设备：`wgReleaseDevice(0)` 与 `WgStartOn` 重启分支都只
-  `wgResetDevice()` 丢指针不 `Close()`（`wgdevice.go:90`、`wgbridge.go:47`）
-- [ ] 2.2 关闭顺序：先让阻塞 `Read` 返回 EOF，再关 wireguard-go device
-- [ ] 2.3 回归：连续 `stop → start` 20 次，线程数/内存不增长
-- 验收：重启后阻塞读线程退出，线程数回基线；日志无 `device closed` 风暴。
-- 原因：不做这步，阶段 5 的原子快照会让「卡死线程」稳定复现。
+- [x] 2.1 设备关闭路径核查（原假设已证伪，改为实际缺陷）
+  - 核查结论：`wireguard-go` 的 `Device.Close()` 第 383 行会调用
+    `device.tun.device.Close()`，也就是说 `WgStopOn` / `WgStartOn` 里的
+    `old.Close()` 已经关掉了内存 TUN（阻塞读会返回 EOF）。原先「handle 0
+    不关设备导致线程泄漏」的假设**不成立**，不需要额外改 Go。
+  - 实际发现的缺陷：热重启（`stop` 后不等旧循环退出就 `start`）时，
+    `start()` 先复位 `stopped=false`，旧循环被旧设备关闭唤醒后看到
+    `stopped==false` 就继续运行，可能抢建设备或接上新设备，变成
+    **两个读循环同时消费同一条 out 队列**；`start` 失败时旧循环还会在
+    已关闭设备上以 20ms 间隔空转。已用代次判定修复（提交 `22aba0b`）。
+- [x] 2.2 关闭顺序：无需调整——关闭的是 wireguard-go device，由它先关 TUN
+  再等 goroutine 退出（`tun.device.Close()` 在 `Wait()` 之前），顺序本身正确。
+- [x] 2.3 回归：`WGWireguardSelfTest restart` 20 轮热重启，读循环开始=39 /
+  结束=39，并发峰值=1（修复前 2），`nil未停止`=0（修复前 19）。
+- 验收：重启后阻塞读循环全部退出；修复前后对比见提交 `22aba0b` 的说明。
+- 证据：`build/wg-perf/wg-probe-restart`（修复后）/ `wg-probe-restart-before`
+  （HEAD 版引擎）对照运行。
 
 ## 阶段 3 写回合并（P1）
 
@@ -122,3 +140,6 @@ P50/P99 回显 RTT、TCP 重传数。
 | 日期 | 项 | 结果 | 证据 |
 |---|---|---|---|
 | 2026-11-20 | — | 清单建立 | 本文件 |
+| 2026-11-20 | 0.1 | 功能基线全绿 | `build/wg-perf/baseline-selftest.log`：PASS=15 FAIL=0 |
+| 2026-11-20 | 1.1–1.4 | per-device 计数 + `WgStatsOn` + writePackets 失败计数 + 周期日志 | 提交 `e187239`；探针打印 stats 行 |
+| 2026-11-20 | 2.1–2.3 | 核查关闭路径（原假设证伪）+ 修热重启重复消费者 | 提交 `22aba0b`；hot 20 轮：峰值 2→1，nil 19→0 |
