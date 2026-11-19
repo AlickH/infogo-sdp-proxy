@@ -95,9 +95,12 @@ CXXFLAGS=(-O2 -fobjc-arc -fblocks -std=gnu++17
           -I "$FW/SDPTransport.framework/Headers")
 retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/Reality/RealityTLS.mm \
     -o "$D/obj/RealityTLS.o" || fail "RealityTLS.mm 编译失败"
+retry_build clang++ "${CXXFLAGS[@]}" -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm \
+    -o "$D/obj/QUICTLSBridge.o" || fail "QUICTLSBridge.mm 编译失败"
 cat > "$D/bridge.h" <<'BRIDGE'
 #import <Foundation/Foundation.h>
 #import "RealityTLS.h"
+#import "QUICTLSBridge.h"
 BRIDGE
 retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal \
@@ -108,7 +111,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/Blake3.swift \
     ne/Proxy/Core/Restls.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift \
@@ -118,6 +121,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
@@ -126,7 +130,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/Trojan/TrojanDialer.swift \
     ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
-    "$D/obj/RealityTLS.o" \
+    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
     -F "$FW" -framework SDPTransport \
     -framework Network -framework Security -framework Foundation -lc++ \
     -Xlinker -rpath -Xlinker "$FW" \

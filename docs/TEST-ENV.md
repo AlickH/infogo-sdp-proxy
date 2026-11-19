@@ -156,3 +156,9 @@ ssh -p 22384 root@10.0.0.2 -i ~/.ssh/id_rsa \
 - 自检脚本的编译参数集中在 `scripts/selftest-env.sh`
 - 各协议自检清单见 `docs/NATIVE-PROXY-CHECKLIST.md`
 - 构建与真机验证见 `docs/SHIPPING.md`
+
+## 受信证书 / 公网 endpoint 验收
+
+需要「真 LE 证书 + 公网路径」才能证明的验收项（TrustTunnel H2/H3、ShadowTLS 证书链、
+按协议的公网 endpoint 矩阵）统一记录在 [`ACCEPTANCE-ENDPOINTS.md`](ACCEPTANCE-ENDPOINTS.md)：
+里面有用资源、执行规矩、逐协议验收矩阵、步骤模板与已执行台账。新增公网服务端验收时先读它。

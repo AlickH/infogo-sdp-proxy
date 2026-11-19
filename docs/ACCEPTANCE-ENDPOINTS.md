@@ -1,0 +1,80 @@
+# 公网 endpoint / 受信证书验收清单
+
+本文件是「受信证书 + 公网 endpoint」类验收的执行清单与结果台账。凡是**必须真实公网路径**
+或**必须用系统信任链真证书**才能证明的行为，都在这里逐项记录：用什么服务端、什么证书、
+什么客户端断言、由哪个脚本执行、最近一次结果。
+
+> 本地自签证书 + `skip-cert-verify` 的自检（如 `run-tls-mtls-ech-selftest.sh` 的大部分用例）
+> **不能**替代本清单：它们证明的是协议正确性，不证明「系统信任链 + 主机名校验」在真实
+> 公网路径上工作。
+
+## 1. 可用资源
+
+| 资源 | 登录 | 用途 |
+|---|---|---|
+| Ali VPS `101.132.140.150` | `ssh -i ~/.ssh/ali_rsa root@101.132.140.150` | 公网入站；Caddy 持有 Let's Encrypt 真证书（`/etc/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/<host>/`）；官方 TrustTunnel endpoint 在 `/root/sdp-test/tt-official/` |
+| AWS VPS `54.172.152.193` | `ssh -i ~/.ssh/Free.pem admin@54.172.152.193`（sudo 免密） | 干净 Debian 13，适合起一次性公网服务端 / 公网 echo |
+| 测试机 `10.0.0.2` | `ssh -p 22384 -i ~/.ssh/id_rsa root@10.0.0.2` | 内网拓扑（非公网证书验收），有 mihomo / mihomo / easytier-core |
+
+**证书真值来源**：`test.663407.xyz` 的 Let's Encrypt 证书由 Ali VPS 的 Caddy 管理。
+验收脚本只**只读拷贝**证书/私钥到独立临时目录，不修改 Caddy 配置、不复用其 80/443 服务。
+
+## 2. 通用规矩
+
+1. **独立目录**：服务端文件放 `/root/sdp-test/<用途>/` 或 `/home/admin/sdp-test/<用途>/`，不放在
+   别人的目录、不覆盖别人的配置。
+2. **高位空闲端口**：起服务前 `ss -tlnp`/`ss -ulnp` 确认；端口写进脚本参数，禁止写死。
+3. **真证书语义**：正向必须 `skip-cert-verify=false` 且 SNI = 证书 DNS SAN；必须同时跑
+   「错误 SNI → 必须 CERTIFICATE_VERIFY_FAILED」负向与「错误 SNI + skip=true → 能通」对照，
+   证明失败来自证书校验而不是服务端拒绝 SNI。
+4. **公网 RTT 断言**：超时要按公网 RTT 放宽（≥10s），但不能靠重试掩盖首次失败。
+5. **清理**：跑完 kill 进程、删临时目录、确认端口释放；脚本内自带 cleanup 与「无残留」断言。
+6. **证据落盘**：脚本输出（含服务端日志关键行）保留在 `build/<name>/` 或脚本指定的 work 目录，
+   本文件只记结论 + 命令 + 日期。
+
+## 3. 验收矩阵
+
+状态说明：✅ 已用真 LE 证书 + 公网路径验收；🟡 内网/自签已验，公网真证书待部署；
+⏳ 未验收。
+
+| 协议 / 特性 | 服务端 | 证书/拓扑 | 断言 | 脚本 | 状态 |
+|---|---|---|---|---|---|
+| TrustTunnel H2 CONNECT | 官方 `trusttunnel_endpoint`（AWS 公网） | Let's Encrypt `test.663407.xyz`（真实 DNS SAN） | 正向 204；错误 SNI 必须 `CERTIFICATE_VERIFY_FAILED`；错误 SNI + skip 对照 204 | `scripts/run-trusttunnel-h3-cert-selftest.sh` | ✅ |
+| TrustTunnel H3 CONNECT | 同上（QUIC/H3） | 同上 | 同上 | 同上 | ✅ |
+| TrustTunnel H2/H3 pool/health 大并发 | Ali VPS 公网官方 endpoint | 同上 + `skip-cert-verify=false` | 200 并发 × H2/H3、`_check` 200×3、mixed 失败隔离、长连接、fd/RSS 无泄漏 | `scripts/run-trusttunnel-pool-selftest.sh` | ✅ |
+| ShadowTLS v3 目标站点证书链 | 伪装站点 = 真站点（真 LE 证书链） | 真证书 / 错误 SNI / 自签链 / skip 对照 | 正向握手通过；错误 SNI 失败；自签链失败；skip 对照通过 | `scripts/run-shadowtls-cert-selftest.sh` | ✅ |
+| TLS 通用修饰器（mTLS/ECH/pinning/name-cert-verify） | 本机 BoringSSL 测试服务端 | 自签/ECH 专用 | 协议头字节 + 负向 | `scripts/run-tls-mtls-ech-selftest.sh` | 🟡（协议正确性已验；公网真证书链路不需要，生产走多协议公网验收） |
+| VLESS + TLS（真证书） | 公网 mihomo/v2ray 服务端（待部署） | LE 真证书（Ali Caddy 或 Let's Encrypt） | 64~65536B 回显 + 错误 SNI 负向 + skip 对照 | 待写 `run-public-endpoint-acceptance.sh` | ⏳ |
+| Trojan + TLS（真证书） | 同上 | 同上 | 同上 | 同上 | ⏳ |
+| VMess + TLS / ShadowTLS / REALITY（真证书或公网 REALITY） | 公网服务端 | REALITY 用公网 dest；TLS 用真证书 | 同上 | 同上 | ⏳ |
+| Hysteria2 / TUIC（QUIC 公网） | 公网服务端 | 真证书（QUIC TLS） | 上行/下行回显 + 错误 SNI 负向 | 待写 | ⏳ |
+| HTTP/2 (`h2`) 传输 + 真证书 | 公网 Caddy/NGINX 反代 + 后端代理 | 真证书 | 负向 SNI + skip 对照 | 待写 | ⏳ |
+| REALITY 链式拨号（公网） | 公网前置 + REALITY 出口 | 无证书（REALITY 用公钥指纹） | 回显 + 前置断开负向 | 待写 | ⏳ |
+| ShadowTLS v3 全协议（VLESS/VMess/Trojan/AnyTLS） | 本机 mihomo inbound + 真站点证书 | 本机自签目标站点 | 协议级 E2E | `scripts/run-protocol-security-selftest.sh` | 🟡（协议级；公网证书语义由 ShadowTLS 证书链用例覆盖） |
+
+## 4. 已执行记录
+
+| 日期 | 脚本 / 拓扑 | 结果 | 证据 |
+|---|---|---|---|
+| 2026-11-19 | `run-trusttunnel-h3-cert-selftest.sh`（AWS 公网 endpoint + Ali LE 证书） | `PASS=6 FAIL=0`：H2/H3 正向 204、错误 SNI `CERTIFICATE_VERIFY_FAILED`、skip 对照 204 | `build/verify9-tt-cert.log` |
+| 2026-11-19 | `run-trusttunnel-pool-selftest.sh`（Ali VPS 公网） | PASS=60 FAIL=0：H2/H3 200 并发、pool 计数、health 200×3、mixed、长连接；H3 并发半关闭已知限制见 CHECKLIST §0/§6 | `build/verify5-…`/脚本输出 |
+| 2026-11-19 | `run-shadowtls-cert-selftest.sh`（真 LE 证书链 / 错误 SNI / 自签链 / skip 对照） | 4/4 PASS | `build/verify9-shadowtls-cert.log` |
+| 2026-11-19 | TrustTunnel H3 受信证书（早期） | 见 CHECKLIST §0 `[x] H2/H3 公网受信证书 E2E` | `docs/CHECKLIST.md` |
+
+## 5. 新增公网协议验收的执行步骤（模板）
+
+1. 在 Ali VPS 的独立目录准备服务端二进制与配置（端口高位、日志 `/root/sdp-test/<x>/server.log`）。
+2. 证书：从 Caddy 目录**只读拷贝** `fullchain.pem` / `privkey.pem` 到服务端目录；确认证书 SAN 覆盖
+   客户端使用的 `sni`。
+3. 客户端配置：`server` = VPS 公网 IP，`sni` = 证书 SAN，`skip-cert-verify=false`。
+4. 正向：跑对应协议探针 64/1200/8192/65536B 回显（逐字节）。
+5. 负向：错误 SNI → 必须 `CERTIFICATE_VERIFY_FAILED`（不允许变成别的错误或超时）。
+6. 对照：错误 SNI + `skip-cert-verify=true` → 能通（证明负向来自证书校验）。
+7. 清理：kill 服务端、删临时目录、`ss` 确认端口释放；把输出保存到 `build/`。
+8. 在本文件 §3 把该项状态改为 ✅ 并补 §4 记录。
+
+## 6. 不在本清单范围
+
+- MITM 证书信任/安装（`CHECKLIST §4`，按要求暂缓）。
+- 真机 App/NE 端到端验收（需要真机与签名，见 `CHECKLIST §5`）。
+- 自签证书协议正确性（本地脚本矩阵已覆盖，见各 `scripts/run-*-selftest.sh`）。

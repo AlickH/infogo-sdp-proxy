@@ -35,20 +35,24 @@ FW="$ROOT/Vendor/SDPTransport.xcframework/macos-arm64"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
     -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 # 说明：这里显式列出源码，与 run-trojan-transport-selftest.sh 的
 # TrojanDialer 依赖一致（TrojanDialer 的 ws/grpc/h2 传输层会牵出这些文件）；
 # 额外加入 DirectEgress / SOCKS5Dialer / HTTPProxyDialer 与本探针。
 swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     -D SHADOWTLS_DISABLED \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy/Reality -I ne/Proxy -F "$FW" \
+    -I ne/Proxy/Reality -I ne/Proxy -I ne/Proxy/SwiftQUIC -F "$FW" \
     ne/Merged/Core/EngineProtocol.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Merged/Core/Diag.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/Blake3.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift ne/Proxy/SSRDialer.swift \
@@ -65,7 +69,7 @@ swiftc -swift-version 5 -O -suppress-warnings -parse-as-library \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
     ne/Proxy/HTTPProxyDialer.swift ne/Proxy/SOCKS5Dialer.swift \
     ne/Merged/Net/DirectEgress.swift \
-    "$D/RealityTLS.o" Tools/NetOptionsSelfTest.swift \
+    "$D/RealityTLS.o" "$D/QUICTLSBridge.o" Tools/NetOptionsSelfTest.swift \
     -framework SDPTransport -framework Network -framework NetworkExtension \
     -framework SystemConfiguration -framework Security -framework Foundation \
     -lc++ -o "$PROBE"

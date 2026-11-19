@@ -190,13 +190,17 @@ retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$D/obj/RealityTLS.o" \
     || fail "RealityTLS.mm 编译失败"
+retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/obj/QUICTLSBridge.o" \
+    || fail "QUICTLSBridge.mm 编译失败"
 
 VLESS_PROBE="$D/vless-stability"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
@@ -206,7 +210,7 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-war
     ne/Merged/Net/UDPFlow.swift \
     Tools/StabilitySelfTest/ProbeStub.swift \
     Tools/StabilitySelfTest/StabilitySelfTest.swift \
-    "$D/obj/RealityTLS.o" \
+    "$D/obj/RealityTLS.o" "$D/obj/QUICTLSBridge.o" \
     -F "$(dirname "$FW")" -framework SDPTransport \
     -framework Foundation -framework Network -framework Security -lc++ \
     -o "$VLESS_PROBE" || fail "VLESS 探针编译失败"
@@ -214,7 +218,7 @@ note "VLESS 探针：$VLESS_PROBE"
 
 SS_PROBE="$D/ss-stability"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
-    -D PROXY_SS -D SHADOWTLS_DISABLED \
+    -D PROXY_SS -D SHADOWTLS_DISABLED -D RESTLS_JLS_DISABLED \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/SOCKS5Address.swift \

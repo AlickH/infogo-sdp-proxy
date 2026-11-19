@@ -28,7 +28,18 @@ cd "$(dirname "$0")/.."
 source scripts/selftest-env.sh
 ROOT="$PWD"
 WORK="$ROOT/build/ws-grpc"
+
 mkdir -p "$WORK"
+
+# JLS.swift（VLESS/Trojan 的 jls-opts）用 QUICTLSBridge 的 AES-256-GCM。
+FW="$SELFTEST_TRANSPORT_FW"
+cat > "$WORK/jls-bridge.h" <<'JLSBRIDGE'
+#import <Foundation/Foundation.h>
+#import "QUICTLSBridge.h"
+JLSBRIDGE
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
+    -I "$FW/SDPTransport.framework/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 
 MIHOMO="${MIHOMO:-$ROOT/build/servers/mihomo/mihomo}"
 [ -x "$MIHOMO" ] || { echo "缺少 mihomo：$MIHOMO" >&2; exit 1; }
@@ -72,15 +83,18 @@ wait_for_ready() {
 VLESS_SOURCE="${VLESS_SOURCE:-ne/Proxy/VLESS/VLESSDialer.swift}"
 echo "==> 编译传输层探针（ne/Proxy 真实实现 + ProfileYAML）"
 swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
+    -import-objc-header "$WORK/jls-bridge.h" \
+    -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/WebSocket.swift ne/Proxy/Core/GRPCTransport.swift \
     ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
-    ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
+    ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift ne/Proxy/Core/JLS.swift \
     "$VLESS_SOURCE" \
     ne/Proxy/VMess/VMessCrypto.swift ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
@@ -88,8 +102,8 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/TransportOptsSelfTest/Support.swift Tools/TransportOptsSelfTest/main.swift \
-    -framework Network -framework Foundation -framework Security \
-    -o "$WORK/transport-opts-selftest"
+    "$WORK/QUICTLSBridge.o" -F "$FW" -framework SDPTransport -framework Network -framework Foundation -framework Security \
+    -Xlinker -rpath -Xlinker "$FW" -lc++ -o "$WORK/transport-opts-selftest"
 PROBE="$WORK/transport-opts-selftest"
 
 echo "==> 编译 Go h2c 服务端（仅标准库）"

@@ -291,7 +291,7 @@ extension ProxyDialer {
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
 SWIFT
-swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
+swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED -D RESTLS_JLS_DISABLED \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \

@@ -53,6 +53,9 @@ FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
     -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    -I ne/Proxy/Reality -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o"
 cat > "$D/ProbeStub.swift" <<'EOF'
 import Foundation
 protocol ProxyDialer: AnyObject {
@@ -74,9 +77,9 @@ extension ProxyDialer {
 EOF
 swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
-    -I ne/Proxy/Reality -F "$FW" \
+    -I ne/Proxy/Reality -I ne/Proxy/SwiftQUIC -F "$FW" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
     ne/Proxy/Core/SOCKS5Address.swift ne/Proxy/Core/WebSocket.swift \
@@ -87,6 +90,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/Shadowsocks/ShadowsocksUDPTransport.swift ne/Proxy/Shadowsocks/Shadowsocks2022UDPTransport.swift \
     ne/Proxy/Core/GRPCTransport.swift ne/Proxy/Core/TransportLayer.swift \
     ne/Proxy/VMess/VMessDialer.swift ne/Proxy/VMess/VMessUDPTransport.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/Core/MKCP.swift \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/SSRDialer.swift \
@@ -94,7 +98,7 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
     ne/Proxy/Trojan/TrojanUDPFrame.swift ne/Proxy/Trojan/TrojanUDPTransport.swift \
     ne/Proxy/Core/Restls.swift \
     ne/Proxy/Trojan/TrojanDialer.swift ne/Proxy/Reality/RealityVision.swift \
-    "$D/RealityTLS.o" \
+    "$D/RealityTLS.o" "$D/QUICTLSBridge.o" \
     Tools/TrojanTransportSelfTest.swift \
     -framework SDPTransport -framework Foundation -framework Network -framework Security -lc++ \
     -o "$D/probe"

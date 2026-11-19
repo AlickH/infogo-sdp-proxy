@@ -113,13 +113,17 @@ retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$D/RealityTLS.o" \
     || fail "RealityTLS.mm 编译失败"
+retry_build clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 \
+    "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$D/QUICTLSBridge.o" \
+    || fail "QUICTLSBridge.mm 编译失败"
 retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     -suppress-warnings -parse-as-library \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/SDPTransport.framework/Headers" \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/Core/SOCKS5Address.swift \
     ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
@@ -130,6 +134,7 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     ne/Proxy/Core/AESECB.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Proxy/SSRDialer.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift \
@@ -141,7 +146,7 @@ retry_build swiftc -O -swift-version 6 -strict-concurrency=minimal \
     ne/Proxy/Trojan/TrojanUDPFrame.swift \
     ne/Proxy/Reality/RealityVision.swift \
     ne/Merged/Net/UDPFlow.swift \
-    "$D/ProbeStub.swift" "$D/RealityTLS.o" \
+    "$D/ProbeStub.swift" "$D/RealityTLS.o" "$D/QUICTLSBridge.o" \
     Tools/RealityTransportSelfTest.swift \
     -F "$FW" -framework SDPTransport -framework Foundation \
     -framework Network -framework Security -lc++ \

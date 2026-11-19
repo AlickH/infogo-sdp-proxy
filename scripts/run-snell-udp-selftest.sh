@@ -75,7 +75,7 @@ extension ProxyDialer {
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
 EOF
-swiftc -O -swift-version 5 -parse-as-library \
+swiftc -O -swift-version 5 -parse-as-library -D RESTLS_JLS_DISABLED \
     ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" ne/Proxy/Snell/SnellCrypto.swift ne/Proxy/Snell/SnellDialer.swift \
     Tools/SnellUDPSelfTest.swift \

@@ -129,6 +129,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     ne/Proxy/VLESS/VLESSDialer.swift \
     ne/Proxy/VMess/VMessCrypto.swift \
     ne/Proxy/VMess/VMessDialer.swift \
+    ne/Proxy/Core/TLSMirror.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Proxy/Core/AESECB.swift \
     ne/Proxy/Core/TransportLayer.swift \

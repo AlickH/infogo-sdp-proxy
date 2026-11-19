@@ -81,7 +81,7 @@ REALITY_OBJ="$D/RealityTLS.o"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
     -I "$SELFTEST_TRANSPORT_FW/SDPTransport.framework/Headers" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$REALITY_OBJ"
-xcrun swiftc -O -swift-version 6 -suppress-warnings \
+xcrun swiftc -O -swift-version 6 -suppress-warnings -D RESTLS_JLS_DISABLED \
     -Xfrontend -strict-concurrency=minimal \
     -import-objc-header Tools/ShadowTLSProbe-Bridging.h \
     "${SELFTEST_INCLUDES[@]}" \

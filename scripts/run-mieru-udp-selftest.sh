@@ -42,7 +42,7 @@ swiftc -O -swift-version 5 -parse-as-library \
     ne/Proxy/Sudoku/SudokuUDP.swift \
     ne/Proxy/Sudoku/SudokuEd25519.swift ne/Proxy/Mieru/MieruDialer.swift ne/Proxy/Mieru/MieruLowEntropy.swift \
     ne/Proxy/Mieru/MieruTrafficPattern.swift \
-    ne/Proxy/Mieru/MieruUDPTransport.swift \
+    ne/Proxy/Mieru/MieruUDPTransport.swift ne/Proxy/Mieru/MieruPacketUnderlay.swift \
     Tools/MieruUDPSelfTest.swift \
     -framework Foundation -framework Network -framework Security -framework CryptoKit \
     -o "$D/probe"

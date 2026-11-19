@@ -308,6 +308,36 @@ if let bme = mods.first(where: { $0.name == "BME" }) {
           "实际=\(bme.fields["url"] ?? "")")
 } else { out("FAIL 解析不出块式节点 BME"); failures += 1 }
 
+// MARK: - Snell obfs-opts（restls/jls/shadow-tls 的嵌套配置）
+//
+// mihomo 的 Snell 客户端把 restls/jls/shadow-tls 的参数写在 obfs-opts 里
+// （`obfs-opts.mode: restls` 等）。obfs-opts 不在 nestedMapKeys 时会被摊平成
+// 节点字段（mode/host/password 落到 fields），mode: restls 会被当成 Snell 的
+// v6 mode，订阅里的配置静默失效。
+let snellObfs = """
+proxies:
+  - name: SO
+    type: snell
+    server: 1.1.1.1
+    port: 44046
+    psk: node-psk
+    obfs-opts:
+      mode: restls
+      host: bing.com
+      password: restls-pass
+      version-hint: tls13
+"""
+if let so = ProfileYAML.parse(snellObfs).proxies.first(where: { $0.name == "SO" }) {
+    check("块式 obfs-opts.mode", so.maps["obfs-opts"]?["mode"] == "restls",
+          "\(so.maps["obfs-opts"] ?? [:])")
+    check("块式 obfs-opts.password", so.maps["obfs-opts"]?["password"] == "restls-pass",
+          "\(so.maps["obfs-opts"] ?? [:])")
+    check("块式 obfs-opts 不漏到节点字段", so.fields["mode"] == nil && so.fields["version-hint"] == nil,
+          "fields mode=\(so.fields["mode"] ?? "")")
+    check("块式 obfs-opts 不覆盖节点 psk", so.fields["psk"] == "node-psk",
+          "实际=\(so.fields["psk"] ?? "")")
+} else { out("FAIL 解析不出块式节点 SO"); failures += 1 }
+
 // MARK: - CRLF：订阅文本用 Windows 换行时不能把 \r 留在字段值里
 let crlf = reality.replacingOccurrences(of: "\n", with: "\r\n")
 let crlfProxies = ProfileYAML.parse(crlf).proxies

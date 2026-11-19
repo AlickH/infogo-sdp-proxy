@@ -53,7 +53,7 @@ BORING_OBJ="$D/BoringTLS.o"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" \
     -I "$SELFTEST_TRANSPORT_FW/SDPTransport.framework/Headers" \
     -c ne/Proxy/Core/BoringTLS.mm -o "$BORING_OBJ"
-xcrun swiftc -O -swift-version 6 -suppress-warnings \
+xcrun swiftc -O -swift-version 6 -suppress-warnings -D RESTLS_JLS_DISABLED \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
     -import-objc-header Tools/ShadowTLSProbe-Bridging.h \
     "${SELFTEST_INCLUDES[@]}" \

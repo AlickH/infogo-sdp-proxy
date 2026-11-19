@@ -73,11 +73,13 @@ enum SSRandom {
 EOF
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     -c ne/Proxy/Reality/RealityTLS.mm -o "$WORK/RealityTLS.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
+    -c ne/Proxy/SwiftQUIC/QUICTLSBridge.mm -o "$WORK/QUICTLSBridge.o"
 swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     -import-objc-header Tools/RealitySelfTest/bridge.h \
     "${SELFTEST_INCLUDES[@]}" -I "$FW/Headers" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
-    ne/Proxy/Core/ShadowTLS.swift \
+    ne/Proxy/Core/ShadowTLS.swift ne/Proxy/Core/JLS.swift \
     ne/Proxy/VLESS/VLESSProtocol.swift ne/Proxy/VLESS/VLESSMux.swift \
     ne/Proxy/Core/Restls.swift ne/Proxy/Core/Blake3.swift \
     ne/Proxy/VLESS/VLESSDialer.swift \
@@ -86,7 +88,7 @@ swiftc -O -swift-version 6 -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Core/TransportLayer.swift ne/Proxy/Core/WebSocket.swift \
     ne/Proxy/Core/GRPCTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
-    "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" \
+    "$WORK/ProbeStub.swift" "$WORK/RealityTLS.o" "$WORK/QUICTLSBridge.o" \
     Tools/VLESSMuxSelfTest/main.swift \
     -F "$(dirname "$FW")" -framework SDPTransport -framework Foundation \
     -framework Network -framework Security -lc++ -o "$WORK/vless-xhttp-selftest"
