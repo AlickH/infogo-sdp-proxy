@@ -103,6 +103,7 @@ xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+    ne/Proxy/Core/SOCKS5Address.swift \
     ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" ne/Proxy/TUICDialer.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \

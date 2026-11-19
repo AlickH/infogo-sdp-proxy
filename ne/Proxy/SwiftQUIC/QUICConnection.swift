@@ -91,6 +91,8 @@ struct QUICStats {
     var earlyDataOffered = false
     var earlyDataAccepted = false
     var earlyDataRejected = false
+    /// 本次握手是否协商了 ECH（仅开了 ECH 的连接可能为 true）。
+    var echAccepted = false
     var earlyDataBytesSent = 0
     var sessionTicketsReceived = 0
     var keyUpdates = 0
@@ -170,6 +172,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         var clientPrivateKeyDER: Data?
         /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后逐字节比对。
         var pinnedServerPublicKeyDER: Data?
+        /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀，见 QUICEchOptions）。
+        /// nil 表示不开 ECH，ClientHello 与实现 ECH 之前完全一致。
+        var echConfigList: Data?
         /// 自定义 TLS 握手。nil 时用 BoringSSL（QUICBoringSSLHandshakeProvider）。
         var handshakeProvider: ((QUICHandshakeParameters) throws -> QUICHandshakeProvider)?
         /// EasyTier `quic://` 的 plaintext 模式（quinn-plaintext 0.3.0）：
@@ -1290,7 +1295,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 && configuration.enableEarlyData,
             clientCertificateChainDER: configuration.clientCertificateChainDER,
             clientPrivateKeyDER: configuration.clientPrivateKeyDER,
-            pinnedServerPublicKeyDER: configuration.pinnedServerPublicKeyDER)
+            pinnedServerPublicKeyDER: configuration.pinnedServerPublicKeyDER,
+            echConfigList: configuration.echConfigList)
 
         do {
             let client: any QUICHandshakeProvider
@@ -1968,6 +1974,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         peerMaxDatagramFrameSize = parameters.maxDatagramFrameSize
         stats.sessionResumed = tls.isSessionReused
         stats.earlyDataAccepted = tls.isEarlyDataAccepted
+        stats.echAccepted = tls.echAccepted
         earlyDataKeys = QUICKeySet()
         maxAckDelay = Double(parameters.maxAckDelay) / 1000
         stats.peerMaxData = peerMaxData

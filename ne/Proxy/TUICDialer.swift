@@ -58,16 +58,31 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let skipVerify = config.bool("skip-cert-verify")
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             let stack = (config["quic-stack"] ?? "swift").lowercased()
-            if stack == "network" {
-                created = TUICNetworkCore(host: server, port: port, uuid: uuid,
-                                          password: password, alpn: alpnList,
-                                          skipVerify: skipVerify)
-            } else if stack == "swift" {
-                created = TUICSwiftCore(host: server, port: port, sni: sni, uuid: uuid,
-                                        password: password, alpn: alpnList,
-                                        skipVerify: skipVerify)
-            } else {
-                error = "tuic 不支持的 quic-stack=\(stack)"
+            // ECH（mihomo ech-opts）：QUIC TLS 走 QUICTLSBridge 时才能设置
+            // SSL_set1_ech_config_list；Network.framework 的 QUIC 没有自定义
+            // ClientHello 的入口，配了 ECH 必须明确拒绝。
+            let ech = QUICEchOptions.parse(maps: maps)
+            if let echError = ech.configError {
+                error = "tuic \(echError)"
+            } else if ech.enabled, stack == "network" {
+                error = "tuic quic-stack=network 不支持 ech-opts："
+                    + "Network.framework 的 QUIC 不暴露 ClientHello，无法设置 "
+                    + "ECHConfigList；请用 quic-stack=swift"
+            }
+            if error == nil {
+                if stack == "network" {
+                    created = TUICNetworkCore(host: server, port: port, uuid: uuid,
+                                              password: password, alpn: alpnList,
+                                              skipVerify: skipVerify)
+                } else if stack == "swift" {
+                    created = TUICSwiftCore(host: server, port: port, sni: sni,
+                                            uuid: uuid, password: password,
+                                            alpn: alpnList,
+                                            skipVerify: skipVerify,
+                                            echConfigList: ech.configList)
+                } else {
+                    error = "tuic 不支持的 quic-stack=\(stack)"
+                }
             }
             // Network.framework 的 QUIC 没有独立 SNI 配置，显式拒绝而不是
             // 悄悄用 server 当 SNI。
@@ -86,7 +101,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             error = "tuic udp-over-stream-version=\(rawUOTVersion) 不支持（只支持 1/2）"
         }
         // 这些 TLS 选项当前没有接入；不能静默当普通 TLS 连接。
-        for key in ["fingerprint", "client-fingerprint", "ech-opts"] {
+        // ech-opts 已接线（见上面的 QUICEchOptions），不在这个列表里。
+        for key in ["fingerprint", "client-fingerprint"] {
             if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
                 error = "tuic 尚未实现 \(key)"
                 break
@@ -166,11 +182,14 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             if !sni.isEmpty, sni != server { return false }
         }
-        for key in ["fingerprint", "client-fingerprint", "ech-opts"] {
+        for key in ["fingerprint", "client-fingerprint"] {
             if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {
                 return false
             }
         }
+        // ech-opts 已实现（swift 栈生效；network 栈/非法字段由 init 给出明确
+        // 拒绝原因，这里返回 true 让节点注册、拨号时报错，而不是泛泛地说
+        // 「该变体没有原生实现」）。
         if config.bool("udp-over-stream") {
             let raw = Int((config["udp-over-stream-version"] ?? "")
                 .trimmingCharacters(in: .whitespaces)) ?? 1
@@ -215,6 +234,8 @@ actor TUICSwiftCore: TUICCoreHandle {
     private let password: Data
     private let alpn: [String]
     private let skipVerify: Bool
+    /// ECHConfigList（已解码）；nil 表示不开 ECH。
+    private let echConfigList: Data?
     private var connection: SwiftQUICConnection?
     private var authenticated = false
     /// 并发 connect 只允许一个在建立连接，其他人等它的结果
@@ -228,7 +249,7 @@ actor TUICSwiftCore: TUICCoreHandle {
     private var nextAssoc: UInt16 = 1
 
     init(host: String, port: UInt16, sni: String, uuid: Data, password: String,
-         alpn: [String], skipVerify: Bool) {
+         alpn: [String], skipVerify: Bool, echConfigList: Data?) {
         self.host = host
         self.port = port
         self.serverName = TUICSwiftCore.serverName(server: host, sni: sni)
@@ -236,6 +257,7 @@ actor TUICSwiftCore: TUICCoreHandle {
         self.password = Data(password.utf8)
         self.alpn = alpn
         self.skipVerify = skipVerify
+        self.echConfigList = echConfigList
     }
 
     /// TUIC 的 SNI 独立于 server：显式 sni 优先；没配时域名用 server、
@@ -431,6 +453,7 @@ actor TUICSwiftCore: TUICCoreHandle {
         var config = SwiftQUICConnection.Configuration(alpn: alpn)
         config.serverName = serverName
         config.insecure = skipVerify
+        config.echConfigList = echConfigList
         config.initialMaxData = 64 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.idleTimeout = 60
@@ -442,6 +465,13 @@ actor TUICSwiftCore: TUICCoreHandle {
         try await withCheckedThrowingContinuation { continuation in
             let box = TUICReadyBox(continuation)
             conn.start { result in box.finish(result) }
+        }
+        if echConfigList != nil {
+            // ECH 证据：ECH 请求了但服务端没接受，桥会直接让握手失败；
+            // 到达这里说明结果确定，把 ECH_ACCEPTED 写进诊断日志供自检断言。
+            let stats = conn.statistics()
+            Diag.log("tuic", "ECH_ACCEPTED=\(stats.echAccepted ? 1 : 0) "
+                     + "server=\(host):\(port) sni=\(serverName ?? "")")
         }
         guard let token = conn.exportKeyingMaterial(label: uuid, context: password,
                                                     length: 32), token.count == 32 else {

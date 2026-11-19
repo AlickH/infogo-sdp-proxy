@@ -37,6 +37,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let configError: String?
     /// realm 打洞参数；nil 表示直连服务端。
     private let realmOptions: Hysteria2RealmOptions?
+    /// ECH：已解码的 ECHConfigList（mihomo ech-opts）；nil 表示不开 ECH。
+    private let echConfigList: Data?
 
     private let lock = NSLock()
     private var client: (any Hysteria2ClientBackend)?
@@ -99,6 +101,13 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             // realm 打洞得到的是固定对端地址，换端口就打到别处了。
             error = "hysteria2 realm 与 ports/端口跳跃互斥"
         }
+        // ECH（mihomo ech-opts）：Hysteria2 的 QUIC TLS 走 QUICTLSBridge，
+        // 可以直接 SSL_set1_ech_config_list。配置错误必须明确失败，不能
+        // 静默当成普通 TLS 连接。
+        let ech = QUICEchOptions.parse(maps: maps)
+        if error == nil, let echError = ech.configError {
+            error = "hysteria2 \(echError)"
+        }
 
         self.server = server
         self.port = port
@@ -114,6 +123,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.ports = parsedPorts.map { NSNumber(value: $0) }
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
         self.realmOptions = realmOptions
+        self.echConfigList = error == nil ? ech.configList : nil
         self.configError = error
     }
 
@@ -300,7 +310,8 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             auth: auth, downBps: downBps, upBps: upBps,
             obfsType: obfsType, obfsPassword: obfsPassword,
             geckoMin: geckoMin, geckoMax: geckoMax,
-            ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds)
+            ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds,
+            echConfigList: echConfigList)
         client = fresh
         clientEndpoint = endpoint
         return fresh

@@ -18,6 +18,9 @@ struct QUICHandshakeParameters {
     var clientPrivateKeyDER: Data?
     /// 固定服务端 leaf 证书的 SPKI（DER）。非空时握手完成后必须逐字节一致。
     var pinnedServerPublicKeyDER: Data?
+    /// ECH：已解码的 ECHConfigList（含 2 字节长度前缀）。nil 表示不开 ECH，
+    /// ClientHello 与实现 ECH 之前完全一致。
+    var echConfigList: Data?
 }
 
 /// QUIC 的 TLS 握手提供者。
@@ -58,6 +61,73 @@ protocol QUICHandshakeProvider: AnyObject {
     var isEarlyDataOffered: Bool { get }
     var isEarlyDataAccepted: Bool { get }
     var isEarlyDataRejected: Bool { get }
+    /// 本次握手是否真的协商了 ECH（服务端接受）。只有开了 ECH 才可能为 true；
+    /// 没走 TLS 的提供者（plaintext/JLS）恒为 false。
+    var echAccepted: Bool { get }
+}
+
+extension QUICHandshakeProvider {
+    var echAccepted: Bool { false }
+}
+
+/// QUIC 客户端的 ECH 配置（mihomo 的 `ech-opts`）。
+///
+/// 字段语义按 mihomo `adapter/outbound/ech.go`：
+///   - `enable`：开关，缺省 false；false 时即使给了 config 也不开 ECH。
+///   - `config`：base64(ECHConfigList)。
+///   - `query-server-name`：mihomo 在没给 config 时会去查该域名的 HTTPS DNS
+///     记录来取 ECHConfigList。本仓库不做 DNS HTTPS 记录查询，开了 ECH 却没给
+///     config、或配了这个覆盖域名，都明确拒绝，不猜、不降级。
+///
+/// 与 TCP 的 ProxyTLS 不同，QUIC 的 ECHConfigList 由 QUICTLSBridge 在
+/// SSL_set1_ech_config_list 时使用；Network.framework 的 QUIC 没有自定义
+/// ClientHello 的入口，调用方（TUIC/Hysteria2 拨号器）必须自己拒绝该组合。
+struct QUICEchOptions {
+    /// 是否要求开启 ECH（enable=true 且解析成功）。
+    var enabled = false
+    /// 已解码的 ECHConfigList（含 2 字节长度前缀）；nil 表示不开 ECH。
+    var configList: Data?
+    /// 非 nil = 该节点的 ech-opts 必须被拒绝，内容是明确原因。
+    var configError: String?
+
+    static let none = QUICEchOptions()
+
+    /// 从节点配置的块选项里解析 `ech-opts`。
+    static func parse(maps: [String: [String: String]]) -> QUICEchOptions {
+        guard let ech = maps["ech-opts"], !ech.isEmpty else { return .none }
+        let allowed: Set<String> = ["enable", "config", "query-server-name"]
+        if let unknown = ech.keys.first(where: { !allowed.contains($0) }) {
+            return QUICEchOptions(enabled: false, configList: nil,
+                                  configError: "ech-opts 不支持字段「\(unknown)」")
+        }
+        let enabled = ["true", "1", "yes"].contains(
+            (ech["enable"] ?? "").lowercased())
+        if !enabled {
+            // mihomo：enable=false 时即使带了 config 也不开 ECH。
+            return .none
+        }
+        let query = (ech["query-server-name"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            return QUICEchOptions(
+                enabled: true, configList: nil,
+                configError: "ech-opts.query-server-name 未实现（不做 DNS HTTPS "
+                    + "记录查询，请直接给 config）")
+        }
+        let encoded = (ech["config"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if encoded.isEmpty {
+            return QUICEchOptions(
+                enabled: true, configList: nil,
+                configError: "ech-opts.enable=true 需要 ech-opts.config（base64 "
+                    + "ECHConfigList；未实现 HTTPS 记录自动查询）")
+        }
+        guard let list = Data(base64Encoded: encoded), !list.isEmpty else {
+            return QUICEchOptions(enabled: true, configList: nil,
+                                  configError: "ech-opts.config 不是合法 base64")
+        }
+        return QUICEchOptions(enabled: true, configList: list, configError: nil)
+    }
 }
 
 /// 默认提供者：BoringSSL 的 SSL_set_quic_method。
@@ -74,7 +144,8 @@ final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
             enableEarlyData: parameters.enableEarlyData,
             clientCertificateChain: parameters.clientCertificateChainDER,
             clientPrivateKey: parameters.clientPrivateKeyDER,
-            pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER)
+            pinnedServerPublicKey: parameters.pinnedServerPublicKeyDER,
+            echConfigList: parameters.echConfigList)
     }
 
     var handshakeDataHandler: ((Int, Data) -> Void)? {
@@ -132,4 +203,5 @@ final class QUICBoringSSLHandshakeProvider: QUICHandshakeProvider {
     var isEarlyDataOffered: Bool { client.isEarlyDataOffered }
     var isEarlyDataAccepted: Bool { client.isEarlyDataAccepted }
     var isEarlyDataRejected: Bool { client.isEarlyDataRejected }
+    var echAccepted: Bool { client.isECHAccepted }
 }

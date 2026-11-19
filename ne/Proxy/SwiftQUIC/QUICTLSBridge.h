@@ -105,6 +105,12 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
 /// clientCertificateChain 是 leaf 在前的 DER 证书链；clientPrivateKey 是
 /// SEC1/PKCS#8 DER 私钥。pinnedServerPublicKey 非空时，握手完成后比对服务端
 /// leaf 证书的 SubjectPublicKeyInfo（DER），不一致按握手失败处理。
+/// echConfigList 是已解码的 ECHConfigList（含 2 字节长度前缀；mihomo 的
+/// `ech-opts.config` base64 解码结果），nil 表示不开 ECH（ClientHello 与
+/// 实现 ECH 之前逐字节一致）。开了 ECH 后 SSL_set_reject_unusable_ech_config
+/// 会让「配置里没有本实现支持的 HPKE 套件」直接失败，而不是悄悄退回明文
+/// ClientHello；服务端拒绝 ECH（SSL_R_ECH_REJECTED）同样按握手失败上报，
+/// 绝不降级成明文 SNI 继续连接。
 - (nullable instancetype)initWithServerName:(nullable NSString *)serverName
                                        alpn:(NSArray<NSString *> *)alpn
                                    insecure:(BOOL)insecure
@@ -114,6 +120,7 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
                    clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
                            clientPrivateKey:(nullable NSData *)clientPrivateKey
                       pinnedServerPublicKey:(nullable NSData *)pinnedServerPublicKey
+                              echConfigList:(nullable NSData *)echConfigList
                                       error:(NSError **)error;
 
 /// set_read_secret/set_write_secret 回调。某一侧尚未派生时传 nil。
@@ -148,6 +155,11 @@ typedef void (^QUICEarlyDataRejectedBlock)(void);
                                            context:(NSData *)context
                                             length:(NSUInteger)length;
 
+/// 本次握手是否请求了 ECH（构造时传了非空 ECHConfigList）。
+@property (nonatomic, readonly, getter=isECHRequested) BOOL echRequested;
+/// 服务端是否接受了 ECH（BoringSSL SSL_ech_accepted）。只有握手成功且
+/// echRequested 为 YES 时才可能为 YES。
+@property (nonatomic, readonly, getter=isECHAccepted) BOOL echAccepted;
 @property (nonatomic, readonly, getter=isHandshakeComplete) BOOL handshakeComplete;
 @property (nonatomic, readonly) NSData *peerTransportParams;
 @property (nonatomic, readonly) NSString *negotiatedALPN;

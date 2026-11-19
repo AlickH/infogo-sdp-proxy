@@ -35,6 +35,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let geckoMax: Int
     private let hopPorts: [UInt16]
     private let hopSeconds: Double
+    /// ECH：已解码的 ECHConfigList；nil 表示不开 ECH。
+    private let echConfigList: Data?
 
     private let queue: DispatchQueue = {
         let queue = DispatchQueue(label: "com.alick.sdp.hysteria2.swift")
@@ -67,7 +69,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
     init(server: String, port: UInt16, sni: String, insecure: Bool, auth: String,
          downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
-         geckoMin: Int, geckoMax: Int, ports: [UInt16], hopSeconds: Double) {
+         geckoMin: Int, geckoMax: Int, ports: [UInt16], hopSeconds: Double,
+         echConfigList: Data?) {
         self.server = server
         self.port = port
         self.sni = sni
@@ -81,6 +84,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         self.geckoMax = geckoMax
         self.hopPorts = ports
         self.hopSeconds = hopSeconds
+        self.echConfigList = echConfigList
         self.currentPort = port
         var id = UInt32.random(in: 1...UInt32.max)
         if id == 0 { id = 1 }
@@ -142,6 +146,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
         config.serverName = sni.isEmpty ? nil : sni
         config.insecure = insecure
+        config.echConfigList = echConfigList
         config.initialMaxData = 32 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.maxDatagramSize = 1400
@@ -181,6 +186,13 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         connection.start { result in
             switch result {
             case .success:
+                if self.echConfigList != nil {
+                    // ECH 证据：ECH 请求了但服务端没接受时桥会让握手直接失败，
+                    // 到这里说明 ECH 协商结果确定，写日志供自检断言。
+                    let stats = connection.statistics()
+                    Diag.log("hysteria", "ECH_ACCEPTED=\(stats.echAccepted ? 1 : 0) "
+                             + "server=\(self.server):\(self.port) sni=\(self.sni)")
+                }
                 self.beginAuthentication()
             case .failure(let error):
                 self.fail(DialerError.transport("QUIC 握手失败：\(error)"))

@@ -47,6 +47,25 @@ static NSString *QUICLastError(void) {
     return [NSString stringWithUTF8String:buffer] ?: @"BoringSSL 错误";
 }
 
+/// 把 BoringSSL 错误队列里的内容拼成一行，并报告其中是否有 ECH 被拒
+/// （SSL_R_ECH_REJECTED）。调用方负责在 SSL 调用前 ERR_clear_error。
+/// 与 TCP 的 BoringTLS.mm 同源：ECH 拒绝恢复握手完成后 BoringSSL 用
+/// SSL_R_ECH_REJECTED 结束握手，必须在这里识别出来，不能当普通 TLS 错误。
+static NSString *QUICDrainErrorQueue(BOOL *hasECHRejected) {
+    NSMutableString *text = [NSMutableString string];
+    unsigned long e;
+    while ((e = ERR_get_error()) != 0) {
+        if (ERR_GET_REASON(e) == SSL_R_ECH_REJECTED) {
+            if (hasECHRejected != NULL) { *hasECHRejected = YES; }
+        }
+        char buffer[256];
+        ERR_error_string_n(e, buffer, sizeof(buffer));
+        if (text.length > 0) { [text appendString:@"; "]; }
+        [text appendString:[NSString stringWithUTF8String:buffer] ?: @"?"];
+    }
+    return text;
+}
+
 static const EVP_MD *QUICDigest(QUICHash hash) {
     return hash == QUICHashSHA384 ? EVP_sha384() : EVP_sha256();
 }
@@ -427,6 +446,9 @@ static const SSL_QUIC_METHOD kQUICMethods = {
     BOOL _earlyDataRejected;
     NSData *_pinnedServerPublicKey;
     BOOL _pinVerified;
+    BOOL _echRequested;
+    BOOL _echRejected;
+    NSData *_echRetryConfigs;
 }
 
 - (enum ssl_verify_result_t)verifyPeer:(SSL *)ssl outAlert:(uint8_t *)outAlert;
@@ -437,6 +459,8 @@ static const SSL_QUIC_METHOD kQUICMethods = {
 - (void)noteNewSession:(SSL_SESSION *)session;
 - (BOOL)failWithError:(NSError **)error message:(NSString *)message;
 - (BOOL)checkHandshakeResult:(int)result error:(NSError **)error;
+- (NSError *)handshakeError:(int)sslError;
+- (BOOL)finishHandshakeWithError:(NSError **)error;
 - (BOOL)verifyPinnedPublicKeyWithError:(NSError **)error;
 
 @end
@@ -521,12 +545,14 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
           clientCertificateChain:(NSArray<NSData *> *)clientCertificateChain
                   clientPrivateKey:(NSData *)clientPrivateKey
              pinnedServerPublicKey:(NSData *)pinnedServerPublicKey
+                     echConfigList:(NSData *)echConfigList
                              error:(NSError **)error {
     self = [super init];
     if (self == nil) { return nil; }
     _serverName = [serverName copy] ?: @"";
     _insecure = insecure;
     _pinnedServerPublicKey = [pinnedServerPublicKey copy];
+    _echRequested = echConfigList.length > 0;
     _readSecrets = [NSMutableDictionary dictionary];
     _writeSecrets = [NSMutableDictionary dictionary];
 
@@ -628,6 +654,21 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         }
     }
 
+    if (echConfigList.length > 0) {
+        // QUIC 的 TLS 已经是纯 TLS 1.3，ECH 只存在于 TLS 1.3，不需要抬版本。
+        if (SSL_set1_ech_config_list(_ssl,
+                                     (const uint8_t *)echConfigList.bytes,
+                                     (size_t)echConfigList.length) != 1) {
+            [self failWithError:error
+                        message:@"ECHConfigList 无法解析（ech-opts.config 不是合法 "
+                                @"base64 ECHConfigList）"];
+            return nil;
+        }
+        // 配置合法但里面没有本实现支持的 HPKE 套件时直接失败，不能悄悄
+        // 退回明文 ClientHello（与 TCP BoringTLS 的语义一致）。
+        SSL_set_reject_unusable_ech_config(_ssl, 1);
+    }
+
     NSMutableData *alpnWire = [NSMutableData data];
     for (NSString *proto in alpn) {
         NSData *bytes = [proto dataUsingEncoding:NSUTF8StringEncoding];
@@ -684,8 +725,22 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         if (certificate == NULL) { return ssl_verify_invalid; }
         [certificates addObject:(__bridge_transfer id)certificate];
     }
-    CFStringRef hostname = _serverName.length > 0
-        ? (__bridge CFStringRef)_serverName : NULL;
+    // ECH 被服务端拒绝时，BoringSSL 会用 ECHConfig 里的 public name 完成一次
+    // 恢复握手（这次握手只用于认证 retry configs，随后握手会以
+    // SSL_R_ECH_REJECTED 失败）。恢复握手必须按 public name 验证证书，而不是
+    // 真实 SNI，否则会拿真实名字去校验一张 public name 的证书。
+    NSString *verifyName = _serverName;
+    const char *echName = NULL;
+    size_t echNameLen = 0;
+    SSL_get0_ech_name_override(ssl, &echName, &echNameLen);
+    if (echName != NULL && echNameLen > 0) {
+        NSString *override = [[NSString alloc] initWithBytes:echName
+                                                      length:echNameLen
+                                                    encoding:NSUTF8StringEncoding];
+        if (override.length > 0) { verifyName = override; }
+    }
+    CFStringRef hostname = verifyName.length > 0
+        ? (__bridge CFStringRef)verifyName : NULL;
     SecPolicyRef policy = SecPolicyCreateSSL(true, hostname);
     if (policy == NULL) { return ssl_verify_invalid; }
     SecTrustRef trust = NULL;
@@ -747,19 +802,62 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
     block(level, read, write, _cipherID);
 }
 
+- (NSError *)handshakeError:(int)sslError {
+    BOOL echRejected = NO;
+    NSString *queue = QUICDrainErrorQueue(&echRejected);
+    if (echRejected) {
+        // 服务端拒绝 ECH：BoringSSL 已经用 public name 完成过一次恢复握手。
+        // 不允许降级成明文 SNI 继续用，必须失败；retry configs 也只交给
+        // 调用方诊断，不自动重试（与 TCP BoringTLS 的行为一致）。
+        _echRejected = YES;
+        const uint8_t *retry = NULL;
+        size_t retryLen = 0;
+        SSL_get0_ech_retry_configs(_ssl, &retry, &retryLen);
+        if (retry != NULL && retryLen > 0) {
+            _echRetryConfigs = [NSData dataWithBytes:retry length:retryLen];
+        }
+        NSString *hint = _echRetryConfigs != nil
+            ? @"服务端提供了 retry configs（本实现不自动重试，需要更新 ech-opts.config）"
+            : @"服务端未接受 ECH（没有 retry configs：服务端没配 ech-key，"
+              @"或 ech-opts.config 与服务端密钥不匹配）";
+        return QUICTLError([NSString stringWithFormat:@"ECH_REJECTED：%@%@", hint,
+                            queue.length > 0
+                                ? [NSString stringWithFormat:@"（%@）", queue] : @""]);
+    }
+    if (queue.length > 0) {
+        return QUICTLError([NSString stringWithFormat:
+            @"TLS 握手失败（SSL_get_error=%d，alert=%u）：%@",
+            sslError, (unsigned)_alert, queue]);
+    }
+    return QUICTLError([NSString stringWithFormat:
+        @"TLS 握手失败（SSL_get_error=%d，alert=%u）：%@",
+        sslError, (unsigned)_alert, QUICLastError()]);
+}
+
+/// 握手进入「TLS 已完成」状态时的统一收尾：ECH 是否真的被接受、公钥 pin。
+/// ECH 请求了但服务端没接受时不能继续（那就是静默降级成明文 SNI）。
+- (BOOL)finishHandshakeWithError:(NSError **)error {
+    _handshakeComplete = YES;
+    if (_echRequested && SSL_ech_accepted(_ssl) != 1) {
+        if (error != NULL) {
+            *error = QUICTLError(@"ECH_REJECTED：服务端没有接受 ECH（握手不能继续）");
+        }
+        return NO;
+    }
+    return [self verifyPinnedPublicKeyWithError:error];
+}
+
 - (BOOL)checkHandshakeResult:(int)result error:(NSError **)error {
     // 0-RTT 时 SSL_do_handshake 会在客户端被允许发 early data 后提前返回 1，
     // 此时握手并未完成，不能把 _handshakeComplete 置为 YES。
     if (result == 1) {
         if (SSL_is_init_finished(_ssl)) {
-            _handshakeComplete = YES;
-            return [self verifyPinnedPublicKeyWithError:error];
+            return [self finishHandshakeWithError:error];
         }
         return YES;
     }
     if (SSL_is_init_finished(_ssl)) {
-        _handshakeComplete = YES;
-        return [self verifyPinnedPublicKeyWithError:error];
+        return [self finishHandshakeWithError:error];
     }
     int code = SSL_get_error(_ssl, result);
     switch (code) {
@@ -776,10 +874,7 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
         case SSL_ERROR_SSL:
         case SSL_ERROR_SYSCALL:
         default: {
-            NSString *message = [NSString stringWithFormat:
-                @"TLS 握手失败（SSL_get_error=%d，alert=%u）：%@",
-                code, (unsigned)_alert, QUICLastError()];
-            if (error != NULL) { *error = QUICTLError(message); }
+            if (error != NULL) { *error = [self handshakeError:code]; }
             return NO;
         }
     }
@@ -859,6 +954,13 @@ static int QUICCbSendAlert(SSL *ssl, enum ssl_encryption_level_t level, uint8_t 
 
 - (BOOL)isHandshakeComplete {
     return _handshakeComplete || SSL_is_init_finished(_ssl);
+}
+
+- (BOOL)isECHRequested { return _echRequested; }
+
+- (BOOL)isECHAccepted {
+    if (!self.isHandshakeComplete || !_echRequested || _ssl == NULL) { return NO; }
+    return SSL_ech_accepted(_ssl) == 1;
 }
 
 - (NSData *)peerTransportParams {
