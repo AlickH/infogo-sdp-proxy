@@ -89,35 +89,6 @@ static void MITMSetRandomSerial(X509 *cert) {
     BN_free(bn);
 }
 
-/// 用「已编码的 DER」建立 X509 扩展。
-///
-/// 为什么不走 `X509V3_EXT_conf_nid("DNS:...")` 那套：这个 BoringSSL 构建里
-/// 头文件声明了它，但**符号没有导出**（`nm` 查不到），链接直接失败。可用的
-/// 只有 `X509_add1_ext_i2d` / `X509V3_EXT_i2d` / `X509_EXTENSION_create_by_NID`。
-/// 扩展的 DER 结构极简单（几个固定标签），手写比引入 CONF 解析器更可控。
-static bool MITMAddRawExtension(X509 *cert, int nid,
-                                const std::vector<unsigned char> &der,
-                                bool critical) {
-    ASN1_OCTET_STRING *octets = ASN1_OCTET_STRING_new();
-    if (octets == nullptr) { return false; }
-    bool ok = ASN1_OCTET_STRING_set(octets, der.data(), (int)der.size()) == 1;
-    if (ok) {
-        X509_EXTENSION *ext = X509_EXTENSION_create_by_NID(
-            nullptr, nid, critical ? 1 : 0, octets);
-        if (ext == nullptr) {
-            ok = false;
-        } else {
-            X509_add_ext(cert, ext, -1);
-            X509_EXTENSION_free(ext);
-        }
-    }
-    ASN1_OCTET_STRING_free(octets);
-    if (!ok) {
-        NSLog(@"MITM: 建立扩展 nid=%d 失败：%@", nid, MITMLastSSLError());
-    }
-    return ok;
-}
-
 /// 追加一段 DER 的 TLV（短格式长度足够：主机名 <= 255）。
 static void MITMPushTLV(std::vector<unsigned char> &out, unsigned char tag,
                         const std::vector<unsigned char> &body) {
@@ -129,6 +100,58 @@ static void MITMPushTLV(std::vector<unsigned char> &out, unsigned char tag,
         out.push_back((unsigned char)body.size());
     }
     out.insert(out.end(), body.begin(), body.end());
+}
+
+/// 用「已编码的 DER」建立 X509 扩展。
+///
+/// 为什么不走 `X509V3_EXT_conf_nid("DNS:...")` 那套：这个 BoringSSL 构建里
+/// 头文件声明了它，但**符号没有导出**，链接直接失败。
+///
+/// 也不走 `X509_EXTENSION_create_by_NID`：它对传入的 OCTET STRING 的**所有权
+/// 语义没有写清楚**，实测「创建 + add_ext + 两边都 free」会造成 double free，
+/// 表现为 malloc 在几十毫秒后报 heap corruption，栈已经离现场很远。
+/// 这里按 RFC 5280 的 Extension 结构自己拼 DER 再用 `d2i_X509_EXTENSION` 解析，
+/// 所有权完全可控：DER 缓冲由我们管，解析出的对象由 `X509_EXTENSION_free` 管。
+static bool MITMAddRawExtension(X509 *cert, int nid,
+                                const std::vector<unsigned char> &der,
+                                bool critical) {
+    const ASN1_OBJECT *oid = OBJ_nid2obj(nid);
+    if (oid == nullptr) {
+        NSLog(@"MITM: 未知扩展 nid=%d", nid);
+        return false;
+    }
+    unsigned char *oidDER = nullptr;
+    int oidLength = i2d_ASN1_OBJECT((ASN1_OBJECT *)oid, &oidDER);
+    if (oidLength <= 0 || oidDER == nullptr) { return false; }
+
+    // Extension ::= SEQUENCE {
+    //   extnID    OBJECT IDENTIFIER,
+    //   critical  BOOLEAN DEFAULT FALSE,
+    //   extnValue OCTET STRING }
+    std::vector<unsigned char> body(oidDER, oidDER + oidLength);
+    OPENSSL_free(oidDER);
+    if (critical) {
+        body.push_back(0x01);   // BOOLEAN
+        body.push_back(0x01);
+        body.push_back(0xFF);
+    }
+    std::vector<unsigned char> octets;
+    MITMPushTLV(octets, 0x04, der);          // OCTET STRING
+    body.insert(body.end(), octets.begin(), octets.end());
+
+    std::vector<unsigned char> extensionDER;
+    MITMPushTLV(extensionDER, 0x30, body);   // SEQUENCE
+
+    const unsigned char *cursor = extensionDER.data();
+    X509_EXTENSION *ext = d2i_X509_EXTENSION(nullptr, &cursor,
+                                             (long)extensionDER.size());
+    if (ext == nullptr) {
+        NSLog(@"MITM: 扩展 nid=%d 的 DER 解析失败：%@", nid, MITMLastSSLError());
+        return false;
+    }
+    int ok = X509_add_ext(cert, ext, -1);
+    X509_EXTENSION_free(ext);
+    return ok == 1;
 }
 
 /// subjectAltName：SEQUENCE { [2] IA5String "host" }，IP 用 [7]。

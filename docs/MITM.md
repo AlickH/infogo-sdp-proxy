@@ -361,6 +361,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/HARExport.swift` | HAR 1.2 导出：URL/状态/耗时/TTFB/自定义 `_rule` `_policy` 字段 | 同上（导出后重新解析校验） |
 | `ne/Capture/BodyStore.swift` | body 落盘：单条/会话限额、超限截断、文本判定、重启恢复已用量、保留期清理 | 同上 + 端到端自检（真实响应 body 回读） |
 | `ne/Capture/HeaderStore.swift` | 头存储与脱敏：默认关闭、默认对 Authorization/Cookie/Set-Cookie 等替换为 `***`、超限整侧不存 | 同上 + 端到端自检（真实凭证头脱敏，导出无明文） |
+| `ne/MITM/MITMInterceptor.swift` | 数据路径：客户端 TLS → HTTP 引擎 → 上游 TLS（BoringTLS）→ 源站；`ProxyStream` → 引擎闭包流适配 | `run-mitm-datapath-selftest.sh`（11 项，两段真实 TLS） |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
 | `ne/MITM/MITMConfig.swift` | `mitm` 配置解析与校验：host list、h2、QUIC 阻断、capture override；空 hostname / 非法条目 / 类型错误全部报出 | `run-mitm-selftest.sh`（配置解析 20 项） |
 | `ne/Capture/CaptureConfig.swift` | `capture` 配置：filter/limits/bodies/headers/retention；交叉校验矛盾限额 | 同上 |
@@ -372,6 +373,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 ./scripts/run-mitm-selftest.sh         # 150 项纯逻辑断言
 ./scripts/run-mitm-tls-selftest.sh     # 7 项，真实 TLS 握手 + 证书链校验 + 超时
 ./scripts/run-mitm-proxy-selftest.sh   # 20 项，端到端 + 规则拒绝 + 事务 + body 落盘 + 头脱敏
+./scripts/run-mitm-datapath-selftest.sh  # 11 项，客户端 TLS → MITM → 上游 TLS → 源站
 ```
 
 端到端自检的链路：`Python 客户端 —HTTPS(本项目 CA)— MITM 代理 —HTTP— Python 源站`。
@@ -380,6 +382,18 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 
 两个脚本都用 swiftc/clang++ 直接编译，不启动 VPN、不经过 `project.yml`。
 这些文件**还没有加进 NE target**，等接入阶段再登记工程。
+
+数据路径的实测结论（2026-11-21）：
+
+- 两段 TLS 全链路跑通：客户端证书由 MITM CA 签发、上游用 BoringTLS 重新握手，
+  事务/body/头全部按预期落到抓包层；
+- **`MITMConnection` 的所有权只能有一处**：`MITMTLSStream` 的 deinit 已经负责
+  `MITMTLSCloseConnection`，调用方再 defer 关一次就是 double free。ASAN 报
+  heap-use-after-free，但无 ASAN 时表现为几十毫秒后的 malloc heap corruption，
+  栈已远离现场——新增数据路径时**先跑一遍 ASAN** 比读代码快；
+- X509 扩展改为按 RFC 5280 自己拼 DER 再 `d2i_X509_EXTENSION`：所有权明确
+  （DER 缓冲归我们，解析出的对象归 `X509_EXTENSION_free`），不依赖
+  `X509_EXTENSION_create_by_NID` 未写明的 OCTET STRING 所有权语义。
 
 TLS 桥的实测结论（2026-11-18）：
 

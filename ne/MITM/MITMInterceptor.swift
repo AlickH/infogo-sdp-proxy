@@ -1,0 +1,185 @@
+import Foundation
+
+/// 一条**已确定要 MITM** 的连接的数据路径。
+///
+/// ```text
+/// 客户端 TLS
+///   → MITMTLSServer（per-SNI 现场签证书）
+///     → HTTP1Engine（解析请求、跑 HTTP 规则、抓包）
+///       → 上游 TLS（BoringTLS，SNI=目标域名）
+///         → 上游字节流（DIRECT 或代理拨号器给的 ProxyStream）
+/// ```
+///
+/// ## 为什么把上游 TLS 也放在这里
+///
+/// MITM 是「两段 TLS」：客户端到我们是第一段（我们当服务端），我们到源站是
+/// 第二段（我们当客户端）。只做第一段会把明文 HTTP 发给一个期待 TLS 的源站，
+/// 表现是源站直接断开。`BoringTLSStream` 正好是「在任意 ProxyStream 上跑
+/// TLS 客户端」，所以上游用同一条代理路径也能解密（DIRECT 或任何原生协议）。
+///
+/// ## 线程模型
+///
+/// `run` 是 async，但 TLS 服务端握手用的是阻塞 + poll 的包装：调用方必须
+/// 在**每条连接独立**的并发队列上调用（`StreamProxyEngine` 的每条 SOCKS
+/// 连接本来就是独立队列）。不要在一个串行队列上并发跑多条连接，否则慢
+/// 客户端会把后面的连接一起卡住。
+enum MITMInterceptor {
+    struct Context {
+        /// 连接目标（fake-IP 反查出的域名，或 SOCKS 请求里的域名）。
+        let host: String
+        let port: UInt16
+        /// `MITMTLSCreateServer` 创建的服务端句柄；生命周期由调用方持有，
+        /// 本函数不释放。
+        let tlsServer: UnsafeMutableRawPointer
+        /// 事务记录；nil 表示不记录。
+        let store: TransactionStore?
+        /// body/头抓取；nil 表示不抓。
+        let bodyStore: BodyStore?
+        let headerStore: HeaderStore?
+        /// HTTP 规则（USER-AGENT / URL-REGEX）。
+        let rules: HTTPRuleEngine.Compiled?
+        /// 上游拨号：返回一条到目标 host:port 的**明文**字节流。
+        /// DIRECT 走 DirectEgress，代理策略走 DialerRegistry，由调用方决定。
+        let dialUpstream: @Sendable (_ host: String, _ port: UInt16) async throws -> ProxyStream
+        /// 上游 TLS 是否跳过证书校验。**默认必须为 false**；测试自签源站时
+        /// 才开，生产路径不该暴露这个开关。
+        let skipUpstreamVerify: Bool
+        let log: @Sendable (String) -> Void
+    }
+
+    /// 在已 accept 的客户端 fd 上跑完整 MITM。返回时 fd 仍由调用方关闭。
+    ///
+    /// - Returns: 是否至少完成了一次 TLS 握手并进了 HTTP 引擎。false 表示
+    ///   这条连接应该在调用方那边回退为透传——但注意：TLS 握手已经开始时
+    ///   客户端字节已被消费，无法再透传，此时只能关闭连接。
+    @discardableResult
+    static func run(clientFD: Int32, context: Context) async -> Bool {
+        // 1. 客户端侧 TLS 服务端握手（按 SNI 签证书；只接受 http/1.1）。
+        //
+        // 阻塞 + poll 的包装要放在后台队列上跑：调用方本身可能是事件循环的
+        // 队列，不能在它上面等。
+        let handshake = HandshakeOutcome()
+        let connection = await withCheckedContinuation {
+            (continuation: CheckedContinuation<UnsafeMutableRawPointer?, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var error: NSError?
+                let result = MITMTLSAccept(context.tlsServer, clientFD, 10, &error)
+                handshake.set(result, error: error)
+                continuation.resume(returning: result)
+            }
+        }
+        guard let connection else {
+            context.log("TLS 握手失败（目标 \(context.host):\(context.port)）："
+                        + (handshake.error?.localizedDescription ?? "unknown"))
+            return false
+        }
+        // 所有权交给 MITMTLSStream：它的 deinit 负责 MITMTLSCloseConnection。
+        // 这里不能再 defer 关一次——那会 double free，ASAN 直接报
+        // heap-use-after-free（表现为很久之后的 malloc heap corruption）。
+
+        let sni = MITMTLSConnectionSNI(connection) ?? context.host
+        let alpn = MITMTLSConnectionALPN(connection) ?? "-"
+        context.log("MITM \(sni):\(context.port) alpn=\(alpn)")
+
+        // 2. 客户端流：TLS 明文 → 引擎的闭包流。它持有 connection 的生命周期。
+        let clientStream = MITMTLSStream(connection: connection, fd: clientFD)
+
+        // 3. 上游：拨号 → 在其上跑 TLS 客户端 → 转成引擎的闭包流。
+        let host = context.host
+        let port = context.port
+        let dial = context.dialUpstream
+        let skipVerify = context.skipUpstreamVerify
+        let log = context.log
+        let upstream: HTTP1Engine.UpstreamFactory = { _, _ in
+            let base = try await dial(host, port)
+            let options = BoringTLSOptions()
+            options.serverName = host
+            options.skipVerify = skipVerify
+            options.alpn = ["http/1.1"]
+            let tls = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<BoringTLSStream, Error>) in
+                BoringTLSStream.connect(base: base, options: options,
+                                        queue: .global()) { result in
+                    continuation.resume(with: result)
+                }
+            }
+            return tls.asEngineStream()
+        }
+
+        // 4. HTTP 引擎。
+        let options = HTTP1Engine.Options(
+            rules: context.rules,
+            scheme: "https",
+            defaultHost: sni,
+            defaultPort: port,
+            connectionID: UUID(),
+            store: context.store,
+            bodyStore: context.bodyStore,
+            headerStore: context.headerStore,
+            log: { message in log("\(sni) \(message)") })
+
+        await HTTP1Engine.run(client: clientStream.asEngineStream(),
+                              options: options,
+                              upstream: upstream)
+        return true
+    }
+}
+
+/// 跨线程传握手结果（异步队列里写、调用方读）。
+private final class HandshakeOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var error: NSError?
+    private var connection: UnsafeMutableRawPointer?
+
+    func set(_ connection: UnsafeMutableRawPointer?, error: NSError?) {
+        lock.lock()
+        self.connection = connection
+        self.error = error
+        lock.unlock()
+    }
+}
+
+extension MITMInterceptor.Context: @unchecked Sendable {
+    // `tlsServer` 是 C 指针，生命周期由调用方保证；store 都是内部加锁的类型。
+    // 这里显式声明而不是加锁，是因为 Context 只读。
+}
+
+extension ProxyStream {
+    /// 把回调式 `ProxyStream` 适配成引擎需要的闭包流。
+    ///
+    /// 约定与 `ProxyStream` 一致：同一时刻只有一个在途 receive、send 串行；
+    /// 引擎正好按这个方式使用（读循环、写循环各一条）。
+    func asEngineStream() -> HTTP1Engine.Stream {
+        HTTP1Engine.Stream(
+            receive: { max in
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<Data?, Error>) in
+                    self.receive(maximumLength: max) { data, isDone, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let data, !data.isEmpty {
+                            continuation.resume(returning: data)
+                        } else if isDone {
+                            continuation.resume(returning: nil)
+                        } else {
+                            continuation.resume(returning: Data())
+                        }
+                    }
+                }
+            },
+            send: { data in
+                try await withCheckedThrowingContinuation {
+                    (continuation: CheckedContinuation<Void, Error>) in
+                    self.send(data) { error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    }
+                }
+            },
+            closeWrite: { self.finishSend() },
+            cancel: { self.cancel() })
+    }
+}
