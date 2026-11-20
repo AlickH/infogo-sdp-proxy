@@ -33,6 +33,12 @@ FOUNDATION_EXPORT void * _Nullable MITMTLSCreateServer(NSData *caCertDER,
                                                        NSData *caKeyDER,
                                                        NSError **error);
 
+/// 同上，但接受 PEM 文本。CA 由主 App 生成后以文件形式放在共享容器里，
+/// NE 读到的是 PEM；DER 转换放在 C 层，Swift 不需要自己解 PEM。
+FOUNDATION_EXPORT void * _Nullable MITMTLSCreateServerFromPEM(NSData *caCertPEM,
+                                                              NSData *caKeyPEM,
+                                                              NSError **error);
+
 FOUNDATION_EXPORT void MITMTLSFreeServer(void *server);
 
 /// 握手/读写进度。非阻塞接口用它告诉调用方接下来等哪一侧。

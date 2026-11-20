@@ -43,6 +43,10 @@ struct MITMConfig: Equatable {
     var autoQUICBlock = true
     /// 抓包会话期间额外解密的 host。会话结束即失效。
     var captureOverrideHosts: [String] = []
+    /// CA 证书 PEM 文件路径（主 App 写入共享容器）。
+    var caCertificatePath: String?
+    /// CA 私钥 PEM 文件路径。只在 NE 内部使用，不进日志。
+    var caKeyPath: String?
 
     /// 编译后的解密范围。每次访问都重编译：条目通常只有几十条，
     /// 而配置热更新频繁，缓存反而要处理失效。
@@ -72,6 +76,12 @@ struct MITMConfig: Equatable {
                                                  path: "mitm.hostname", issues: &issues)
         config.captureOverrideHosts = ConfigValue.stringList(
             raw, "capture-override", path: "mitm.capture-override", issues: &issues)
+        config.caCertificatePath = ConfigValue.string(raw, "ca-cert-path",
+                                                      path: "mitm.ca-cert-path",
+                                                      issues: &issues)
+        config.caKeyPath = ConfigValue.string(raw, "ca-key-path",
+                                              path: "mitm.ca-key-path",
+                                              issues: &issues)
 
         // 开了 MITM 却没有解密名单：功能上等于没开。这是最常见的配置错误，
         // 必须明确提示，否则用户会一直在等「为什么没有 URL」。
@@ -109,6 +119,16 @@ enum ConfigValue {
         }
         issues.append(.error(path, "期望布尔值，得到 \(type(of: value))；使用默认值 \(fallback)"))
         return fallback
+    }
+
+    static func string(_ raw: [String: Any], _ key: String, path: String,
+                       issues: inout [ConfigIssue]) -> String? {
+        guard let value = raw[key] else { return nil }
+        guard let text = value as? String, !text.isEmpty else {
+            issues.append(.error(path, "期望非空字符串，得到 \(type(of: value))；已忽略"))
+            return nil
+        }
+        return text
     }
 
     static func int(_ raw: [String: Any], _ key: String, path: String,

@@ -362,6 +362,9 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/BodyStore.swift` | body 落盘：单条/会话限额、超限截断、文本判定、重启恢复已用量、保留期清理 | 同上 + 端到端自检（真实响应 body 回读） |
 | `ne/Capture/HeaderStore.swift` | 头存储与脱敏：默认关闭、默认对 Authorization/Cookie/Set-Cookie 等替换为 `***`、超限整侧不存 | 同上 + 端到端自检（真实凭证头脱敏，导出无明文） |
 | `ne/MITM/MITMInterceptor.swift` | 数据路径：客户端 TLS → HTTP 引擎 → 上游 TLS（BoringTLS）→ 源站；`ProxyStream` → 引擎闭包流适配 | `run-mitm-datapath-selftest.sh`（11 项，两段真实 TLS） |
+| `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
+| `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
+| `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
 | `ne/MITM/MITMConfig.swift` | `mitm` 配置解析与校验：host list、h2、QUIC 阻断、capture override；空 hostname / 非法条目 / 类型错误全部报出 | `run-mitm-selftest.sh`（配置解析 20 项） |
 | `ne/Capture/CaptureConfig.swift` | `capture` 配置：filter/limits/bodies/headers/retention；交叉校验矛盾限额 | 同上 |
@@ -944,6 +947,13 @@ P0 先做三个 spike，任何一个不通就先停下：
 
 - 上游证书校验不可跳过；CA 私钥不落日志。
 - 解析器 fuzz；超长 header/body；慢速攻击；正则回溯。
+
+**数据面接入的验证边界（2026-11-21）**
+
+- 全量 SDPNE 源码（229 个已登记 .swift + 新增 2 个）用 `swiftc -typecheck` 通过：
+  `-DBORING_TLS -import-objc-header ne/bridge.h -Ine -F SDPTransport -F Tsbridge`；
+- 但这只是类型检查：**尚未在真实工程里 xcodebuild，也没有真机/NE 冒烟**。
+  真实验收要等合并登记后再做（构建两个 target + 起隧道 + 浏览器访问 https 站点）。
 
 **工程文件**
 

@@ -132,6 +132,18 @@ final class StreamProxyEngine: TunnelEngine {
         return nil
     }
 
+    /// MITM 运行时。nil 表示没配 MITM 或配置不可用，走原路径。
+    ///
+    /// 由 `MergedProvider` 在隧道启动/热更新时注入；它与本地代理入口共用同一份
+    /// 配置（见 `LocalProxyServer` 的同类注入），避免 TUN 与系统代理两条入口
+    /// 对同一个站点一个解密、一个不解密。
+    private var mitmRuntime: MITMRuntime?
+
+    /// 注入 MITM 运行时。传 nil 关闭。
+    func setMITMRuntime(_ runtime: MITMRuntime?) {
+        mitmRuntime = runtime
+    }
+
     private var hevFD: Int32 = -1
     private var bridgeFD: Int32 = -1
     private var bridgeSource: DispatchSourceRead?
@@ -811,6 +823,57 @@ final class StreamProxyEngine: TunnelEngine {
         //  去解析才能拿到就近节点，也让代理端能按域名做策略。
         let h = hint(host: host, port: port)
         let target = h?.domain ?? h?.realIP ?? host
+
+        // MITM：命中解密名单就由拦截器接管，**不进入任何上游拨号**。
+        //
+        // 时机很关键：必须在回 SOCKS 成功之后（客户端收到成功才开始 TLS），
+        // 又必须在任何拨号之前（否则连接已被上游占用，解密没有意义）。
+        // 一旦进了 TLS 握手，客户端字节会被消费掉，失败也只能关闭连接，
+        // 不能再回退成透传。
+        if let mitm = mitmRuntime, mitm.shouldIntercept(host: host, port: port) {
+            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            let mitmHost = h?.domain ?? host
+            let policy = h?.policy
+            let realIP = h?.realIP
+            let net = directNetOptions
+            let engineName = name
+            let dial: @Sendable (String, UInt16) async throws -> ProxyStream = {
+                upstreamHost, upstreamPort in
+                if policy == Self.directPolicy {
+                    // DIRECT 必须用真实 IP：域名会走系统解析器，而它指向我们
+                    // 自己的 DNS 代理，会再绕回 utun。
+                    let dialHost = realIP ?? upstreamHost
+                    return try await withCheckedThrowingContinuation { continuation in
+                        DirectEgress.dial(host: dialHost, port: upstreamPort,
+                                          queue: .global(), net: net) { result in
+                            continuation.resume(with: result)
+                        }
+                    }
+                }
+                guard let native = DialerRegistry.shared.dialer(for: policy) else {
+                    throw DialerError.transport(
+                        "MITM 上游没有原生实现（策略 \(policy ?? "nil")）")
+                }
+                return try await withCheckedThrowingContinuation { continuation in
+                    native.connectTimed(host: upstreamHost, port: upstreamPort,
+                                        queue: .global(), timing: { _ in }) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            }
+            let done = DispatchSemaphore(value: 0)
+            Task { [mitmHost] in
+                let ok = await mitm.intercept(clientFD: client, host: mitmHost,
+                                              port: port, dialUpstream: dial)
+                if !ok {
+                    Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
+                }
+                done.signal()
+            }
+            done.wait()
+            return
+        }
+
 
         // DIRECT：在用户态终结后直接用绑定物理网卡的 socket 拨号。
         // 用包里的目的地址（host）而不是域名：域名要走系统解析器，

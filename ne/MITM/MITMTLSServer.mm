@@ -510,6 +510,46 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
     return server;
 }
 
+void * MITMTLSCreateServerFromPEM(NSData *caCertPEM, NSData *caKeyPEM,
+                                  NSError **error) {
+    if (caCertPEM.length == 0 || caKeyPEM.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"CA PEM 为空"); }
+        return nullptr;
+    }
+    BIO *certBIO = BIO_new_mem_buf(caCertPEM.bytes, (int)caCertPEM.length);
+    BIO *keyBIO = BIO_new_mem_buf(caKeyPEM.bytes, (int)caKeyPEM.length);
+    if (certBIO == nullptr || keyBIO == nullptr) {
+        if (certBIO) { BIO_free(certBIO); }
+        if (keyBIO) { BIO_free(keyBIO); }
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"BIO 创建失败"); }
+        return nullptr;
+    }
+    X509 *caCert = PEM_read_bio_X509(certBIO, nullptr, nullptr, nullptr);
+    EVP_PKEY *caKey = PEM_read_bio_PrivateKey(keyBIO, nullptr, nullptr, nullptr);
+    BIO_free(certBIO);
+    BIO_free(keyBIO);
+    if (caCert == nullptr || caKey == nullptr) {
+        if (caCert) { X509_free(caCert); }
+        if (caKey) { EVP_PKEY_free(caKey); }
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"CA PEM 解析失败：%@",
+                                                          MITMLastSSLError()]);
+        }
+        return nullptr;
+    }
+    // 转成 DER 后复用 DER 入口，避免两份上下文初始化逻辑。
+    NSData *certDER = MITMCertDER(caCert);
+    NSData *keyDER = MITMKeyDER(caKey);
+    X509_free(caCert);
+    EVP_PKEY_free(caKey);
+    if (certDER == nil || keyDER == nil) {
+        if (error) { *error = MITMError(MITMTLSErrorCertificate, @"CA 编码失败"); }
+        return nullptr;
+    }
+    return MITMTLSCreateServer(certDER, keyDER, error);
+}
+
 void MITMTLSFreeServer(void *raw) {
     if (raw == nullptr) { return; }
     delete static_cast<MITMServer *>(raw);

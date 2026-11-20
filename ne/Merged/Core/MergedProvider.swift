@@ -32,6 +32,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var lastConfigStamp: Date?
     /// 各引擎自述状态
     private var engineStatus: [String: [String: Any]] = [:]
+    /// MITM 运行时。统一创建一次、注入给共享流式引擎，供 state.json 报告状态。
+    private var mitmRuntime: MITMRuntime?
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
     private var appliedFingerprint: String?
     /// 运行中 tunnel network settings 实际生效的代理接管状态。
@@ -241,6 +243,16 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 本地代理与 TUN 共用同一份规则引擎：两条路径判定必须一致。
         // 它在 NE 里，主 App 退出不影响；自身出站在隧道之外，不会回环。
         let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
+        // MITM 运行时：解析配置、加载 CA、按需创建抓包存储。
+        // 任何一步失败都降级为「未启用」，不能让隧道起不来。
+        let runtime = MITMRuntime(
+            cfg: cfg,
+            ruleLines: ruleLines,
+            sessionsRoot: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm-capture", isDirectory: true),
+            log: { message in Diag.log("mitm", message) })
+        mitmRuntime = runtime
+        streamEngine?.setMITMRuntime(runtime)
         LocalProxyServer.shared.configure(
             ruleEngine: ruleEngine,
             uaRules: UserAgentRules.compile(from: ruleLines),
@@ -515,6 +527,17 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setRuleEngine(newRuleEngine)
         let newSkipProxy = (cfg["skipProxy"] as? [String]) ?? []
         let newDirectRoutes = (cfg["directRoutes"] as? [String]) ?? []
+        let newRuleLines = Self.ruleLines(profile: profile, cfg: cfg)
+        // 热更新重建 MITM 运行时：配置/CA 可能都变了。旧运行时的 TLS 服务端
+        // 由 ARC 释放（MITMRuntime.deinit 负责 free），已建立的 MITM 连接不受影响。
+        let newRuntime = MITMRuntime(
+            cfg: cfg,
+            ruleLines: newRuleLines,
+            sessionsRoot: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm-capture", isDirectory: true),
+            log: { message in Diag.log("mitm", message) })
+        mitmRuntime = newRuntime
+        stream?.setMITMRuntime(newRuntime)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
@@ -833,6 +856,20 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
     /// 规则表重建必须用同一份，否则后一次会把前一次补上的规则覆盖掉。
+    /// 供 state.json 的 MITM 状态。界面据此显示「MITM 未生效」及原因。
+    private static func mitmState(_ runtime: MITMRuntime?) -> [String: Any] {
+        guard let runtime else { return ["active": false] }
+        var state: [String: Any] = [
+            "active": runtime.isActive,
+            "transactions": runtime.transactions.totalCount,
+            "issues": runtime.issues.map(\.description),
+        ]
+        if runtime.isActive {
+            state["hosts"] = runtime.mitm.hostname.count
+        }
+        return state
+    }
+
     private static func ruleLines(profile: Profile, cfg: [String: Any]) -> [String] {
         var lines = profile.rules
         let streamRules = Self.streamRouteRules(profile: profile, cfg: cfg)
@@ -1192,6 +1229,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 与日志分开——日志是给人读的排查材料，这里每条都带齐
             // 目标/规则/策略/节点/流量，不需要界面再去解析文本。
             "requests": RequestLog.shared.snapshot(),
+            "mitm": Self.mitmState(mitmRuntime),
             // 数据面指标：连接/fake-IP/NAT/上游状态，供诊断页和日志对账。
             "metrics": dispatcher?.metrics() ?? [:],
             "dns": dispatcher?.dnsMetrics() ?? [:],
