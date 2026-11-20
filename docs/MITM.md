@@ -962,6 +962,8 @@ P0 先做三个 spike，任何一个不通就先停下：
 
 ```bash
 ./scripts/check-pbxproj.py        # 只读；0 = 无错误
+./scripts/register-pbxproj.py ne/MITM/A.swift ne/MITM/B.swift
+                                  # 按确定性 UUID 登记（幂等；不会覆盖别人）
 ```
 
 它检查重复对象 ID、文件引用指向不存在的文件、`project.yml` 的源文件没进
