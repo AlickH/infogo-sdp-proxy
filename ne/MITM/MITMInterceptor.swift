@@ -44,7 +44,9 @@ enum MITMInterceptor {
         let rules: HTTPRuleEngine.Compiled?
         /// 上游拨号：返回一条到目标 host:port 的**明文**字节流。
         /// DIRECT 走 DirectEgress，代理策略走 DialerRegistry，由调用方决定。
-        let dialUpstream: @Sendable (_ host: String, _ port: UInt16) async throws -> ProxyStream
+        /// 上游拨号。第三个参数是请求级出口覆盖（规则命中的策略），nil = 连接默认。
+        let dialUpstream: @Sendable (_ host: String, _ port: UInt16,
+                                     _ egressOverride: String?) async throws -> ProxyStream
         /// 上游 TLS 是否跳过证书校验。**默认必须为 false**；测试自签源站时
         /// 才开，生产路径不该暴露这个开关。
         let skipUpstreamVerify: Bool
@@ -94,10 +96,13 @@ enum MITMInterceptor {
         let dial = context.dialUpstream
         let skipVerify = context.skipUpstreamVerify
         let log = context.log
-        let upstream: HTTP1Engine.UpstreamFactory = { _, _ in
-            let base = try await dial(host, port)
+        // 必须用工厂传进来的 host/port，而不是 context 里的：URL 改写可能已经把
+        // 请求指向另一个域名（`https://a.com/x` → `https://b.com/y`）。
+        let upstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort,
+                                                      egressOverride in
+            let base = try await dial(upstreamHost, upstreamPort, egressOverride)
             let options = BoringTLSOptions()
-            options.serverName = host
+            options.serverName = upstreamHost
             options.skipVerify = skipVerify
             options.alpn = ["http/1.1"]
             let tls = try await withCheckedThrowingContinuation {

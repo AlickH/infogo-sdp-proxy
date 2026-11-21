@@ -77,6 +77,10 @@ struct MITMDataPathSelfTest {
                  "match": "^https://spike\\.example\\.com/orig$",
                  "replace": "https://spike.example.com/index.html",
                  "hosts": ["spike.example.com"]],
+                ["id": "url2", "type": "url",
+                 "match": "^https://spike\\.example\\.com/other$",
+                 "replace": "https://other.example.com/other-path",
+                 "hosts": ["spike.example.com"]],
                 ["id": "hdr1", "type": "header-request",
                  "match": "^https://spike\\.example\\.com/",
                  "replace": "X-Mitm-Test: 1", "hosts": ["spike.example.com"]],
@@ -96,7 +100,9 @@ struct MITMDataPathSelfTest {
                 "retention-days": 1,
             ],
         ]
-        let runtime = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: captureRoot,
+        // 请求级出口覆盖：这条规则命中后，上游工厂必须收到 "DIRECT"。
+        let ruleLines = ["URL-REGEX,^https://spike\\.example\\.com/orig$,DIRECT"]
+        let runtime = MITMRuntime(cfg: cfg, ruleLines: ruleLines, sessionsRoot: captureRoot,
                                   skipUpstreamVerify: true,
                                   log: { message in print("    [mitm] \(message)") })
         check("运行时可用", runtime.isActive,
@@ -112,6 +118,8 @@ struct MITMDataPathSelfTest {
 
         let upstreamCount = Counter()
         let serverResults = ResultsList()
+        let egressOverrides = StringList()
+        let dialedHosts = StringList()
 
         /// 服务端接一条连接并跑 MITM；返回 Python 客户端的 JSON。
         func serveOnce(path: String) -> [String: Any]? {
@@ -128,8 +136,10 @@ struct MITMDataPathSelfTest {
                 Task {
                     let ok = await runtime.intercept(
                         clientFD: clientFD, host: "spike.example.com", port: 443,
-                        dialUpstream: { _, _ in
+                        dialUpstream: { upstreamHost, _, override in
                             upstreamCount.increment()
+                            dialedHosts.append(upstreamHost)
+                            egressOverrides.append(override ?? "-")
                             return try TestTCPProxyStream.connect(host: "127.0.0.1",
                                                                   port: origin.port)
                         })
@@ -173,6 +183,9 @@ struct MITMDataPathSelfTest {
         let firstUpstreamCount = upstreamCount.value
         check("放行的请求走了上游", firstUpstreamCount == 1,
               "count=\(firstUpstreamCount)")
+        check("URL 规则的 DIRECT 策略传到上游工厂",
+              egressOverrides.values.first == "DIRECT",
+              "\(egressOverrides.values)")
 
         // Map Local：不建上游连接，直接回本地内容
         let second = serveOnce(path: "/local")
@@ -183,8 +196,17 @@ struct MITMDataPathSelfTest {
               upstreamCount.value == firstUpstreamCount,
               "count=\(upstreamCount.value)")
 
+        // 跨域 URL 改写：上游必须拨到改写后的域名（而不是连接时的 SNI）
+        let third = serveOnce(path: "/other")
+        check("跨域改写后源站收到新路径",
+              (third?["body"] as? String)?.contains("path=/other-path") == true,
+              "\(String(describing: third?["body"]))")
+        check("跨域改写后拨号目标是新域名",
+              dialedHosts.values.last == "other.example.com",
+              "\(dialedHosts.values)")
+
         let transactions = runtime.transactions.all()
-        check("事务已记录", transactions.count == 2, "count=\(transactions.count)")
+        check("事务已记录", transactions.count == 3, "count=\(transactions.count)")
         if let transaction = transactions.first {
             check("事务状态码 200", transaction.response?.status == 200,
                   "\(String(describing: transaction.response?.status))")
@@ -199,7 +221,7 @@ struct MITMDataPathSelfTest {
         // 磁盘会话：通过读侧把记录/body/头读回来——写入→读回的完整闭环
         if let sessionDir = runtime.captureSessionDirectory {
             let records = CaptureReader.records(in: sessionDir)
-            check("会话落盘两条记录", records.count == 2, "count=\(records.count)")
+            check("会话落盘三条记录", records.count == 3, "count=\(records.count)")
             let upstreamRecord = records.first { $0.url.contains("/index.html") }
             if let record = upstreamRecord {
                 let detail = CaptureReader.detail(of: record, in: sessionDir)
@@ -581,6 +603,13 @@ print(json.dumps(out))
         private var storage: [Bool] = []
         var values: [Bool] { lock.lock(); defer { lock.unlock() }; return storage }
         func append(_ value: Bool) { lock.lock(); storage.append(value); lock.unlock() }
+    }
+
+    final class StringList: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [String] = []
+        var values: [String] { lock.lock(); defer { lock.unlock() }; return storage }
+        func append(_ value: String) { lock.lock(); storage.append(value); lock.unlock() }
     }
 
     final class Counter: @unchecked Sendable {

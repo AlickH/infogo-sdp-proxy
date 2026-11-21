@@ -31,7 +31,13 @@ enum HTTP1Engine {
     }
 
     /// 上游拨号。测试里可以指向本地源站，生产里接 DirectEgress / DialerRegistry。
-    typealias UpstreamFactory = @Sendable (_ host: String, _ port: UInt16) async throws -> Stream
+    /// 上游工厂。第三个参数是**请求级出口覆盖**（来自 URL/UA 规则命中的策略）：
+    /// nil 表示按连接级默认出口；"DIRECT" 表示强制直连；其它值是代理名。
+    ///
+    /// 为什么不在引擎里直接拨号：MITM 的上游可能要走任意代理协议，
+    /// 而引擎只认识「给 host/port 拿一条字节流」。
+    typealias UpstreamFactory = @Sendable (_ host: String, _ port: UInt16,
+                                          _ egressOverride: String?) async throws -> Stream
 
     struct Options {
         /// 规则为 nil 表示没有 HTTP 规则，全部按连接默认出口。
@@ -123,6 +129,7 @@ enum HTTP1Engine {
         }
 
         // 2. HTTP 规则：命中 REJECT 就不建上游连接。
+        var egressOverride: String?
         if let hit = options.rules?.match(url: url, userAgent: head.userAgent) {
             options.log("命中规则 \(hit.source)")
             if let transactionID {
@@ -152,11 +159,10 @@ enum HTTP1Engine {
                 client.cancel()
                 return
             }
-            // 首期只把规则当「阻断/放行」用。按请求换出口需要 EgressResolver
-            // 接进 DialerRegistry，等接入阶段再做，先明确不假装支持。
-            if hit.policy.uppercased() != "DIRECT" {
-                options.log("规则策略 \(hit.policy) 暂不支持请求级换出口，按连接默认出口继续")
-            }
+            // 规则策略作为请求级出口覆盖传给上游工厂：DIRECT 强制直连，
+            // 代理名由工厂按 DialerRegistry 解析；解析不到时工厂回退连接默认
+            // 出口并记日志——不在这里假装支持。
+            egressOverride = hit.policy.uppercased()
         }
 
         // 2.5 改写：Map Local → URL 改写 → 请求头改写。
@@ -229,7 +235,7 @@ enum HTTP1Engine {
         // 3. 建上游连接。
         let server: Stream
         do {
-            server = try await upstream(dialHost, dialPort)
+            server = try await upstream(dialHost, dialPort, egressOverride)
         } catch {
             options.log("上游连接失败 \(dialHost):\(dialPort)：\(error)")
             _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))

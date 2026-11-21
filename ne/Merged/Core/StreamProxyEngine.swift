@@ -847,9 +847,13 @@ final class StreamProxyEngine: TunnelEngine {
                 let realIP = h?.realIP
                 let net = directNetOptions
                 let engineName = name
-                let dial: @Sendable (String, UInt16) async throws -> ProxyStream = {
-                    upstreamHost, upstreamPort in
-                    if policy == Self.directPolicy {
+                let dial: @Sendable (String, UInt16, String?) async throws -> ProxyStream = {
+                    upstreamHost, upstreamPort, override in
+                    // 出口优先级：请求级规则覆盖 > 连接级策略。
+                    // 规则写 DIRECT 就强制直连——这正是「URL 规则换出口」的用法。
+                    let isDirect = override == "DIRECT"
+                        || (override == nil && policy == Self.directPolicy)
+                    if isDirect {
                         // DIRECT 必须用真实 IP：域名会走系统解析器，而它指向
                         // 我们自己的 DNS 代理，会再绕回 utun。
                         let dialHost = realIP ?? upstreamHost
@@ -860,9 +864,10 @@ final class StreamProxyEngine: TunnelEngine {
                             }
                         }
                     }
-                    guard let native = DialerRegistry.shared.dialer(for: policy) else {
+                    let effective = override ?? policy
+                    guard let native = DialerRegistry.shared.dialer(for: effective) else {
                         throw DialerError.transport(
-                            "MITM 上游没有原生实现（策略 \(policy ?? "nil")）")
+                            "MITM 上游没有原生实现（策略 \(effective ?? "nil")）")
                     }
                     return try await withCheckedThrowingContinuation { continuation in
                         native.connectTimed(host: upstreamHost, port: upstreamPort,

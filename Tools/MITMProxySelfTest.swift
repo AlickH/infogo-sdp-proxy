@@ -240,7 +240,7 @@ struct MITMProxySelfTest {
             // 上游：本案里是本地明文源站。真实接入时这里是 DirectEgress /
             // DialerRegistry，引擎本身不关心。
             let originPort = originPort
-            let upstream: HTTP1Engine.UpstreamFactory = { _, _ in
+            let upstream: HTTP1Engine.UpstreamFactory = { _, _, _ in
                 MITMProxySelfTest.upstreamCounter.increment()
                 return try await TestTCPStream.connect(host: "127.0.0.1",
                                                        port: originPort).asEngineStream()

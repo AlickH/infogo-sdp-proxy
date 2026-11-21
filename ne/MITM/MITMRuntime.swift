@@ -271,7 +271,8 @@ final class MITMRuntime: @unchecked Sendable {
     func intercept(clientFD: Int32,
                    host: String,
                    port: UInt16,
-                   dialUpstream: @escaping @Sendable (String, UInt16) async throws -> ProxyStream) async -> Bool {
+                   dialUpstream: @escaping @Sendable (String, UInt16,
+                                                       String?) async throws -> ProxyStream) async -> Bool {
         guard let tlsServer else { return false }
         let context = MITMInterceptor.Context(
             host: host,

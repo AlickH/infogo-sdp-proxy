@@ -269,7 +269,13 @@ final class LocalProxyServer: @unchecked Sendable {
                     nonisolated(unsafe) let opener = self
                     let ok = await mitm.intercept(
                         clientFD: bridge.fd, host: host, port: port,
-                        dialUpstream: { upstreamHost, upstreamPort in
+                        dialUpstream: { upstreamHost, upstreamPort, override in
+                            // 请求级规则写 DIRECT 时强制直连（绕过连接级策略）。
+                            if override == "DIRECT" {
+                                let stream = try await opener.direct(host: upstreamHost,
+                                                                     port: upstreamPort)
+                                return ByteStreamProxyStream(stream)
+                            }
                             let stream = try await opener.openUpstream(
                                 host: upstreamHost, port: upstreamPort, userAgent: ua)
                             return ByteStreamProxyStream(stream)

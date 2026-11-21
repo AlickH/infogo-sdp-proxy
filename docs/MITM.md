@@ -369,6 +369,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
 | 系统代理入口 | `LocalProxyServer` 的 CONNECT 在回 200 后用 socketpair 把 `NWConnection` 桥到 fd，复用同一套裁决与拦截器；透传时字节不丢 | `run-mitm-bridge-selftest.sh`（9 项：双向搬运 / peek 不消费 / 适配层保序） |
 | 开关与名单 | `MITMSettings`（UserDefaults）→ `MergedTunnel` 写 `ne-config.json` 的 `mitm` / `capture` 段；设置页可开关、编辑解密名单、开抓包 | 构建通过；NE 侧 `MITMConfig` 解析已有 150 项自检覆盖 |
+| 请求级换出口 | URL/UA 规则命中的策略传上游工厂：`DIRECT` 强制直连，代理名按 `DialerRegistry` / `openUpstream` 解析；解析不到回退连接默认并记日志 | datapath 自检：规则 `DIRECT` 传到工厂的断言 |
 | 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
@@ -988,6 +989,24 @@ peek。解法是 socketpair 桥：
 - fd 上的字节用 `MSG_PEEK` 读，判为透传时一个不少地交给 `FDByteStream` 继续
   relay；判为接管时 fd 直接交给 TLS 层；
 - pump 有背压：fd→conn 方向等上一块 `NWConnection.send` 完成再读下一块。
+
+**请求级换出口（2026-11-21）**
+
+HTTP 规则（`URL-REGEX` / `USER-AGENT`）命中的策略不再只写日志，而是作为
+「请求级出口覆盖」传给上游工厂：
+
+```text
+HTTP 规则命中 policy
+  → HTTP1Engine 把 policy.uppercased() 传给 upstream(host, port, override)
+  → 上游工厂：
+       override == "DIRECT"      → 强制直连（绕过连接级策略）
+       override == 代理/节点名   → DialerRegistry 找原生实现（TUN）/ openUpstream（系统代理）
+       解析不到                  → 回退连接默认出口并记日志
+```
+
+**同时修了一个跨域改写的 bug**：拦截器的上游工厂原来用连接建立时的
+SNI/host 拨号，URL 改写把请求换到另一个域名时仍会连旧域名。现在用工厂传入的
+host/port（也是上游 TLS 的 SNI），datapath 自检里加了跨域改写断言。
 
 **配置从哪来（2026-11-21）**
 
