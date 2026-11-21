@@ -118,6 +118,28 @@ enum HTTP1HeadParser {
         case response(HTTP1ResponseHead)
     }
 
+    /// 状态码对应的原因短语。只用于我们重新编码响应头；未知码给空串，
+    /// 不影响客户端解析（客户端只看数字）。
+    static func statusText(_ status: Int) -> String {
+        switch status {
+        case 100: return "Continue"
+        case 200: return "OK"
+        case 204: return "No Content"
+        case 206: return "Partial Content"
+        case 301: return "Moved Permanently"
+        case 302: return "Found"
+        case 304: return "Not Modified"
+        case 400: return "Bad Request"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 500: return "Internal Server Error"
+        case 502: return "Bad Gateway"
+        case 503: return "Service Unavailable"
+        case 504: return "Gateway Timeout"
+        default: return ""
+        }
+    }
+
     /// 解析状态行里的状态码。响应侧的其余部分由完整的 response codec 负责。
     static func parseStatusCode(_ line: String) -> Int? {
         // "HTTP/1.1 200 OK"
@@ -246,6 +268,23 @@ struct HTTP1Request: Equatable {
         return "\(scheme)://\(displayHost)\(path)"
     }
 
+    /// 替换请求行里的 target（URL 改写后要改这里）。
+    func replacingTarget(_ newTarget: String) -> HTTP1Request {
+        HTTP1Request(method: method, target: newTarget, version: version,
+                     headers: headers, headLength: headLength)
+    }
+
+    /// 设置头：同名（忽略大小写）替换，不存在则追加。
+    ///
+    /// 只允许 set/add，不提供删除：删掉 `Content-Length` / `Transfer-Encoding`
+    /// 会让上游无法判断 body 边界，属于必须显式设计的能力。
+    func settingHeader(_ name: String, _ value: String) -> HTTP1Request {
+        var updated = headers.filter { $0.name.lowercased() != name.lowercased() }
+        updated.append(HTTP1Field(name: name, value: value))
+        return HTTP1Request(method: method, target: target, version: version,
+                            headers: updated, headLength: headLength)
+    }
+
     /// 序列化回头部字节（不含 body）。改写后要按原样发出去。
     func serialized() -> Data {
         var out = "\(method) \(target) \(version)\r\n"
@@ -275,5 +314,24 @@ struct HTTP1ResponseHead: Equatable {
     var declaredLength: Int? { value("Content-Length").flatMap(Int.init) }
     var isChunked: Bool {
         value("Transfer-Encoding")?.lowercased().contains("chunked") == true
+    }
+
+    /// 设置头：同名替换，不存在则追加。与请求侧同样的限制：不删除。
+    func settingHeader(_ name: String, _ value: String) -> HTTP1ResponseHead {
+        var updated = headers.filter { $0.name.lowercased() != name.lowercased() }
+        updated.append(HTTP1Field(name: name, value: value))
+        return HTTP1ResponseHead(status: status, version: version,
+                                 headers: updated, headLength: headLength)
+    }
+
+    /// 序列化响应头（状态行 + 头 + 空行）。响应头改写后必须重新编码，
+    /// 不能再转发原始字节。
+    func serialized() -> Data {
+        var out = "\(version) \(status) \(HTTP1HeadParser.statusText(status))\r\n"
+        for field in headers {
+            out += "\(field.name): \(field.value)\r\n"
+        }
+        out += "\r\n"
+        return Data(out.utf8)
     }
 }

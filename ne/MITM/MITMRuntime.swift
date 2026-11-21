@@ -20,6 +20,8 @@ final class MITMRuntime: @unchecked Sendable {
     let rewrite: RewriteConfig
     /// 编译后的 HTTP 规则（UA / URL-REGEX）。
     let httpRules: HTTPRuleEngine.Compiled?
+    /// 编译后的改写规则。
+    private let rewriteRules: RewriteRuleSet?
     /// 最近事务。没有启用抓包也保留，用于「最近请求」列表。
     let transactions = TransactionStore()
 
@@ -71,6 +73,8 @@ final class MITMRuntime: @unchecked Sendable {
 
         let (compiled, ruleErrors) = HTTPRuleEngine.compile(lines: ruleLines)
         self.httpRules = compiled.isEmpty ? nil : compiled
+        let compiledRewrites = rewrite.compiled()
+        self.rewriteRules = compiledRewrites.isEmpty ? nil : compiledRewrites
         for error in ruleErrors {
             issues.append(.error("rules.http", error.description))
         }
@@ -256,6 +260,7 @@ final class MITMRuntime: @unchecked Sendable {
             bodyStore: bodyStore,
             headerStore: headerStore,
             capture: captureRecorder,
+            rewrites: rewriteRules,
             rules: httpRules,
             dialUpstream: dialUpstream,
             skipUpstreamVerify: skipUpstreamVerify,

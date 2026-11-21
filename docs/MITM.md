@@ -365,6 +365,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
 | `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
+| 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
 | `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
@@ -965,6 +966,26 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
 | 无 SNI | 透传 |
 | SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
 | 非 TLS / 首包超时 | 透传 |
+
+**改写的执行语义（2026-11-21）**
+
+`rewrite` 规则在 HTTP 引擎里按固定阶段执行，不参与「改写顺序」这种用户配置：
+
+```text
+Map Local（命中就回本地内容，不建上游）
+  → URL 改写（改变拨号目标 + Host + 请求行 target）
+    → 请求头改写（set/add，不删除）
+      → 上游
+        → 响应头改写（改了头就重新编码，不再转发原始字节）
+```
+
+- 事务记录在 URL 改写后同步更新 host/port/path：抓包记录要反映**实际发出去**
+  的请求，否则和源站收到的对不上；
+- Map Local 支持 `inline:文本` 与文件路径（按扩展名给 Content-Type）；
+- 头改写只支持 set/add，不提供删除：删掉 `Content-Length`/`Transfer-Encoding`
+  会让上游无法判断 body 边界，属于要显式设计的能力；
+- `RewriteRuleSet` 暴露 `replacing(_:in:)`，用 `NSRegularExpression` 的模板
+  替换（`$1` 等写法与常见工具一致）。
 
 **抓包会话的接线方式（2026-11-21）**
 

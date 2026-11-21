@@ -38,6 +38,8 @@ enum MITMInterceptor {
         let headerStore: HeaderStore?
         /// 磁盘抓包会话；nil 表示只留内存最近事务。
         let capture: CaptureRecorder?
+        /// 改写规则；nil 表示不改写。
+        let rewrites: RewriteRuleSet?
         /// HTTP 规则（USER-AGENT / URL-REGEX）。
         let rules: HTTPRuleEngine.Compiled?
         /// 上游拨号：返回一条到目标 host:port 的**明文**字节流。
@@ -119,6 +121,7 @@ enum MITMInterceptor {
             bodyStore: context.bodyStore,
             headerStore: context.headerStore,
             capture: context.capture,
+            rewrites: context.rewrites,
             log: { message in log("\(sni) \(message)") })
 
         await HTTP1Engine.run(client: clientStream.asEngineStream(),

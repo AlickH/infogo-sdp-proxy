@@ -27,10 +27,12 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     -I"$FW/Headers" -F"$FWDIR" \
     ne/MITM/MITMTLSStream.swift \
     ne/MITM/MITMHostList.swift \
+    ne/MITM/MITMConfig.swift \
     ne/Merged/Rule/WildcardMatch.swift \
     ne/Merged/Rule/HTTPRuleEngine.swift \
     ne/HTTP/HTTP1Head.swift \
     ne/HTTP/HTTP1Engine.swift \
+    ne/Pipeline/RewriteConfig.swift \
     ne/HTTP/HTTPTransaction.swift \
     ne/Capture/TransactionStore.swift \
     ne/Capture/CaptureFilter.swift \

@@ -72,6 +72,21 @@ struct MITMDataPathSelfTest {
                 "ca-cert-path": trustPath,
                 "ca-key-path": keyPEMPath,
             ],
+            "rewrite": [
+                ["id": "url1", "type": "url",
+                 "match": "^https://spike\\.example\\.com/orig$",
+                 "replace": "https://spike.example.com/index.html",
+                 "hosts": ["spike.example.com"]],
+                ["id": "hdr1", "type": "header-request",
+                 "match": "^https://spike\\.example\\.com/",
+                 "replace": "X-Mitm-Test: 1", "hosts": ["spike.example.com"]],
+                ["id": "rh1", "type": "header-response",
+                 "match": "^https://spike\\.example\\.com/",
+                 "replace": "X-Rewritten: yes", "hosts": ["spike.example.com"]],
+                ["id": "local1", "type": "map-local",
+                 "match": "^https://spike\\.example\\.com/local$",
+                 "replace": "inline:LOCAL-OK", "hosts": ["spike.example.com"]],
+            ],
             "capture": [
                 "enabled": true,
                 "limits": ["seconds": 60, "requests": 10, "bytes": 1048576],
@@ -95,59 +110,98 @@ struct MITMDataPathSelfTest {
         defer { listener.close() }
         check("拦截器监听就绪 :\(listener.port)", true)
 
-        let sem = DispatchSemaphore(value: 0)
-        let serverOK = ResultBox()
-        DispatchQueue.global().async {
-            defer { sem.signal() }
-            var addr = sockaddr()
-            var length = socklen_t(MemoryLayout<sockaddr>.size)
-            let clientFD = accept(listener.fd, &addr, &length)
-            guard clientFD >= 0 else { return }
-            defer { close(clientFD) }
+        let upstreamCount = Counter()
+        let serverResults = ResultsList()
 
-            let originPort = origin.port
-            let semaphore = DispatchSemaphore(value: 0)
-            Task {
-                let ok = await runtime.intercept(clientFD: clientFD,
-                                                 host: "spike.example.com", port: 443,
-                                                 dialUpstream: { _, _ in
-                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
-                })
-                serverOK.set(ok)
-                semaphore.signal()
+        /// 服务端接一条连接并跑 MITM；返回 Python 客户端的 JSON。
+        func serveOnce(path: String) -> [String: Any]? {
+            let sem = DispatchSemaphore(value: 0)
+            let box = ResultBox()
+            DispatchQueue.global().async {
+                defer { sem.signal() }
+                var addr = sockaddr()
+                var length = socklen_t(MemoryLayout<sockaddr>.size)
+                let clientFD = accept(listener.fd, &addr, &length)
+                guard clientFD >= 0 else { return }
+                defer { close(clientFD) }
+                let inner = DispatchSemaphore(value: 0)
+                Task {
+                    let ok = await runtime.intercept(
+                        clientFD: clientFD, host: "spike.example.com", port: 443,
+                        dialUpstream: { _, _ in
+                            upstreamCount.increment()
+                            return try TestTCPProxyStream.connect(host: "127.0.0.1",
+                                                                  port: origin.port)
+                        })
+                    box.set(ok)
+                    inner.signal()
+                }
+                inner.wait()
             }
-            semaphore.wait()
+            let client = workspace.runClient(port: listener.port, trustPath: trustPath,
+                                             serverName: "spike.example.com", path: path)
+            sem.wait()
+            serverResults.append(box.value)
+            return client
         }
 
-        print("== 两段 TLS 全链路 ==")
-        let client = workspace.runClient(port: listener.port, trustPath: trustPath,
-                                         serverName: "spike.example.com",
-                                         path: "/index.html")
-        sem.wait()
-
+        print("== 两段 TLS 全链路 + 改写 ==")
+        let first = serveOnce(path: "/orig")
         check("客户端拿到源站响应",
-              client?["ok"] as? Bool == true
-                && (client?["body"] as? String)?.contains("ORIGIN-OK") == true,
-              "\(String(describing: client))")
+              first?["ok"] as? Bool == true
+                && (first?["body"] as? String)?.contains("ORIGIN-OK") == true,
+              "\(String(describing: first))")
         check("客户端看到的证书由 MITM CA 签发",
-              (client?["issuer"] as? String)?.contains("SDP MITM") == true,
-              "\(String(describing: client?["issuer"]))")
-        check("拦截器报告成功", serverOK.value)
+              (first?["issuer"] as? String)?.contains("SDP MITM") == true,
+              "\(String(describing: first?["issuer"]))")
+        check("拦截器报告成功", serverResults.values.first == true,
+              "\(serverResults.values)")
+
+        // URL 改写：/orig → /index.html，源站侧应看到改写后的路径
+        check("URL 改写生效",
+              (first?["body"] as? String)?.contains("path=/index.html") == true,
+              "\(String(describing: first?["body"]))")
+        // 请求头改写：源站应收到 X-Mitm-Test: 1
+        check("请求头改写生效",
+              (first?["body"] as? String)?.contains("hdr=1") == true,
+              "\(String(describing: first?["body"]))")
+        // 响应头改写：客户端应看到 X-Rewritten
+        let headers = first?["headers"] as? [String: String]
+        check("响应头改写生效", headers?["x-rewritten"] == "yes",
+              "\(String(describing: headers))")
+
+        let firstUpstreamCount = upstreamCount.value
+        check("放行的请求走了上游", firstUpstreamCount == 1,
+              "count=\(firstUpstreamCount)")
+
+        // Map Local：不建上游连接，直接回本地内容
+        let second = serveOnce(path: "/local")
+        check("Map Local 返回本地内容",
+              (second?["body"] as? String) == "LOCAL-OK",
+              "\(String(describing: second?["body"]))")
+        check("Map Local 不建立上游连接",
+              upstreamCount.value == firstUpstreamCount,
+              "count=\(upstreamCount.value)")
 
         let transactions = runtime.transactions.all()
-        check("事务已记录", transactions.count == 1, "count=\(transactions.count)")
+        check("事务已记录", transactions.count == 2, "count=\(transactions.count)")
         if let transaction = transactions.first {
             check("事务状态码 200", transaction.response?.status == 200,
                   "\(String(describing: transaction.response?.status))")
             check("事务字节非零", transaction.bytesDown > 0 && transaction.bytesUp > 0,
                   "up=\(transaction.bytesUp) down=\(transaction.bytesDown)")
+            check("事务记录改写备注",
+                  transaction.notes.contains { $0.hasPrefix("url-rewrite:url1") }
+                    && transaction.notes.contains { $0.hasPrefix("header-rewrite:hdr1") },
+                  "\(transaction.notes)")
         }
 
         // 磁盘会话：通过读侧把记录/body/头读回来——写入→读回的完整闭环
         if let sessionDir = runtime.captureSessionDirectory {
             let records = CaptureReader.records(in: sessionDir)
-            check("会话落盘一条记录", records.count == 1, "count=\(records.count)")
-            if let record = records.first {
+            check("会话落盘两条记录", records.count == 2, "count=\(records.count)")
+            let upstreamRecord = records.first { $0.url.contains("/index.html") }
+            if let record = upstreamRecord {
                 let detail = CaptureReader.detail(of: record, in: sessionDir)
                 check("记录状态码 200", record.status == 200,
                       "\(String(describing: record.status))")
@@ -157,6 +211,8 @@ struct MITMDataPathSelfTest {
                 check("落盘请求头可回读",
                       detail.headers?.requestValue("Host") == "spike.example.com",
                       "\(String(describing: detail.headers?.requestValue("Host")))")
+            } else {
+                check("记录状态码 200", false, "找不到 /index.html 的记录")
             }
             let files = (try? FileManager.default.contentsOfDirectory(atPath: sessionDir.path)) ?? []
             check("会话目录含 meta.json", files.contains("meta.json"), "\(files)")
@@ -219,9 +275,11 @@ import http.server, ssl, sys
 cert, key, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b'ORIGIN-OK'
+        hdr = self.headers.get('X-Mitm-Test') or '-'
+        body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('X-Origin', 'yes')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -285,7 +343,14 @@ try:
         chunks.append(data)
     raw_response = b''.join(chunks).decode('utf-8', 'replace')
     head, _, body = raw_response.partition('\\r\\n\\r\\n')
-    out['status'] = int(head.split('\\r\\n', 1)[0].split(' ')[1]) if head else 0
+    lines = head.split('\\r\\n')
+    out['status'] = int(lines[0].split(' ')[1]) if lines and ' ' in lines[0] else 0
+    headers = {}
+    for line in lines[1:]:
+        if ':' in line:
+            key, _, value = line.partition(':')
+            headers[key.strip().lower()] = value.strip()
+    out['headers'] = headers
     out['body'] = body
     s.close()
     out['ok'] = True
@@ -469,6 +534,20 @@ print(json.dumps(out))
     }
 
     // MARK: - 测试辅助
+
+    final class ResultsList: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: [Bool] = []
+        var values: [Bool] { lock.lock(); defer { lock.unlock() }; return storage }
+        func append(_ value: Bool) { lock.lock(); storage.append(value); lock.unlock() }
+    }
+
+    final class Counter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+        func increment() { lock.lock(); count += 1; lock.unlock() }
+    }
 
     final class ResultBox: @unchecked Sendable {
         private let lock = NSLock()

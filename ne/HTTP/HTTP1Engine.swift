@@ -53,6 +53,8 @@ enum HTTP1Engine {
         /// 磁盘抓包会话；nil 表示只留内存最近事务。事务结束（含 body/头落盘）
         /// 之后整条记录交给它，由它决定过滤、限额与落盘。
         var capture: CaptureRecorder?
+        /// 改写规则（URL / 请求头 / 响应头 / Map Local）；nil 表示不改写。
+        var rewrites: RewriteRuleSet?
         var log: @Sendable (String) -> Void
     }
 
@@ -157,12 +159,79 @@ enum HTTP1Engine {
             }
         }
 
+        // 2.5 改写：Map Local → URL 改写 → 请求头改写。
+        // 顺序是固定的：Map Local 命中就不再请求上游；URL 改写会改变拨号目标，
+        // 必须发生在建连之前；请求头改写跟着最终 target 走。
+        var requestHead = head
+        var dialHost = host
+        var dialPort = port
+        var responseHeaderRules: [RewriteRule] = []
+        if let rewrites = options.rewrites, !rewrites.isEmpty, let requestURL = url {
+            let outcome = Self.applyRewrites(rewrites: rewrites, url: requestURL,
+                                             head: head, host: host, port: port,
+                                             log: options.log)
+            requestHead = outcome.request
+            dialHost = outcome.dialHost
+            dialPort = outcome.dialPort
+            responseHeaderRules = outcome.responseHeaders
+            if let transactionID, !outcome.notes.isEmpty {
+                // 事务记录要反映**实际发出去**的请求：URL 改写后记录里还是旧 URL
+                // 的话，抓包里看到的和源站收到的不一致，排查会被带偏。
+                options.store?.update(transactionID) { transaction in
+                    transaction.notes += outcome.notes
+                    if let rewrittenPath = outcome.rewrittenPath {
+                        transaction.request = HTTPTransaction.Request(
+                            method: transaction.request.method,
+                            scheme: transaction.request.scheme,
+                            host: outcome.dialHost,
+                            port: outcome.dialPort,
+                            path: rewrittenPath,
+                            userAgent: transaction.request.userAgent,
+                            declaredBodyLength: transaction.request.declaredBodyLength)
+                    }
+                }
+            }
+            if let local = outcome.mapLocal {
+                let body = local.body
+                // Map Local 的响应头：显式给 Content-Length，连接随后关闭。
+                let headerLines = [
+                    "HTTP/1.1 \(local.status) \(HTTP1HeadParser.statusText(local.status))",
+                    "Content-Type: \(local.contentType)",
+                    "Content-Length: \(body.count)",
+                    "Connection: close",
+                    "",
+                    "",
+                ]
+                let headData = Data(headerLines.joined(separator: "\r\n").utf8)
+                try? await client.send(headData + body)
+                if let transactionID {
+                    storeHeaders(transactionID: transactionID, store: options.store,
+                                 headerStore: options.headerStore,
+                                 request: requestHead.headers.map {
+                                     (name: $0.name, value: $0.value)
+                                 },
+                                 response: [])
+                    options.store?.finish(
+                        transactionID,
+                        response: .init(status: local.status,
+                                        contentType: local.contentType,
+                                        declaredLength: body.count, isChunked: false),
+                        bytesUp: UInt64(headData.count),
+                        bytesDown: UInt64(headData.count + body.count))
+                    storeCapture(transactionID: transactionID, store: options.store,
+                                 capture: options.capture, log: options.log)
+                }
+                client.cancel()
+                return
+            }
+        }
+
         // 3. 建上游连接。
         let server: Stream
         do {
-            server = try await upstream(host, port)
+            server = try await upstream(dialHost, dialPort)
         } catch {
-            options.log("上游连接失败 \(host):\(port)：\(error)")
+            options.log("上游连接失败 \(dialHost):\(dialPort)：\(error)")
             _ = try? await client.send(Data("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
             if let transactionID {
                 storeHeaders(transactionID: transactionID,
@@ -185,14 +254,14 @@ enum HTTP1Engine {
         }
         // 首期强制单事务：告诉上游请求完就关，避免 keep-alive 下第二个请求
         // 被我们当成「同一条连接的剩余字节」无脑转发。
-        let requestHeadBytes = UInt64(head.serializedWithConnectionClose().count)
+        let requestHeadBytes = UInt64(requestHead.serializedWithConnectionClose().count)
         let earlyBodyBytes = UInt64(earlyBody.count)
         let requestBytesUp = requestHeadBytes
         if let requestBodyBuffer, !earlyBody.isEmpty {
             requestBodyBuffer.append(earlyBody)
         }
         do {
-            try await server.send(head.serializedWithConnectionClose())
+            try await server.send(requestHead.serializedWithConnectionClose())
             if !earlyBody.isEmpty {
                 try await server.send(earlyBody)
             }
@@ -205,7 +274,7 @@ enum HTTP1Engine {
         // 5. 先读响应头：最近请求列表要状态码/Content-Type，body 策略也要
         // 知道长度。转发仍然是原始字节——首期不做 body 改写，不需要重新分帧。
         let (responseHead, headBytesDown, responseBodyPrefix) = await readAndForwardResponseHead(
-            client: client, server: server,
+            client: client, server: server, rewrites: responseHeaderRules,
             onFirstByte: {
                 if let transactionID { options.store?.markFirstByte(transactionID) }
             },
@@ -236,7 +305,7 @@ enum HTTP1Engine {
             storeHeaders(transactionID: transactionID,
                          store: options.store,
                          headerStore: options.headerStore,
-                         request: head.headers.map { (name: $0.name, value: $0.value) },
+                         request: requestHead.headers.map { (name: $0.name, value: $0.value) },
                          response: (responseHead?.headers ?? []).map {
                              (name: $0.name, value: $0.value)
                          })
@@ -245,8 +314,8 @@ enum HTTP1Engine {
                         bodyStore: options.bodyStore,
                         request: requestBodyBuffer,
                         response: responseBodyBuffer,
-                        requestContentType: head.value("Content-Type"),
-                        requestContentEncoding: head.value("Content-Encoding"),
+                        requestContentType: requestHead.value("Content-Type"),
+                        requestContentEncoding: requestHead.value("Content-Encoding"),
                         responseContentType: responseHead?.contentType,
                         responseContentEncoding: responseHead?.value("Content-Encoding"))
             storeCapture(transactionID: transactionID, store: options.store,
@@ -260,6 +329,7 @@ enum HTTP1Engine {
     /// 事务记录里；同时避免把头部和 body 切开时丢字节。
     private static func readAndForwardResponseHead(
         client: Stream, server: Stream,
+        rewrites: [RewriteRule] = [],
         onFirstByte: @escaping @Sendable () -> Void,
         log: @escaping @Sendable (String) -> Void)
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64, bodyPrefix: Data) {
@@ -290,20 +360,39 @@ enum HTTP1Engine {
                 try? await client.send(buffer)
                 return (nil, UInt64(buffer.count), Data())
             case .response(let head):
-                let type = head.contentType ?? "-"
-                let length = head.declaredLength.map(String.init)
-                    ?? (head.isChunked ? "chunked" : "-")
-                log("响应 \(head.status) type=\(type) len=\(length)")
+                let bodyPrefix = buffer.count > head.headLength
+                    ? buffer.subdata(in: head.headLength..<buffer.count)
+                    : Data()
+
+                // 响应头改写：改了头就必须重新编码，不能再转发原始字节。
+                var finalHead = head
+                var rewritten = false
+                for rule in rewrites where rule.enabled {
+                    guard let pair = headerPair(from: rule.replace) else {
+                        log("响应头规则 \(rule.id) 的 replace 不是 Name: Value，已跳过")
+                        continue
+                    }
+                    finalHead = finalHead.settingHeader(pair.name, pair.value)
+                    rewritten = true
+                }
+                let type = finalHead.contentType ?? "-"
+                let length = finalHead.declaredLength.map(String.init)
+                    ?? (finalHead.isChunked ? "chunked" : "-")
+                log("响应 \(finalHead.status) type=\(type) len=\(length)"
+                    + (rewritten ? "（头已改写）" : ""))
                 do {
+                    if rewritten {
+                        let headData = finalHead.serialized()
+                        try await client.send(headData)
+                        if !bodyPrefix.isEmpty { try await client.send(bodyPrefix) }
+                        return (finalHead, UInt64(headData.count + bodyPrefix.count),
+                                bodyPrefix)
+                    }
                     try await client.send(buffer)
-                    // 头之后的部分属于 body，交给抓包缓冲
-                    let bodyPrefix = buffer.count > head.headLength
-                        ? buffer.subdata(in: head.headLength..<buffer.count)
-                        : Data()
-                    return (head, UInt64(buffer.count), bodyPrefix)
+                    return (finalHead, UInt64(buffer.count), bodyPrefix)
                 } catch {
                     log("转发响应头失败：\(error)")
-                    return (head, 0, Data())
+                    return (finalHead, 0, Data())
                 }
             }
         }
@@ -347,6 +436,113 @@ enum HTTP1Engine {
         server.cancel()
         client.cancel()
         return counter.totals()
+    }
+
+    // MARK: - 改写
+
+    struct RewriteOutcome {
+        var request: HTTP1Request
+        var dialHost: String
+        var dialPort: UInt16
+        var responseHeaders: [RewriteRule]
+        var notes: [String]
+        /// URL 改写后的 path（含 query）；nil 表示没有改写。
+        var rewrittenPath: String?
+        var mapLocal: (status: Int, body: Data, contentType: String, rule: String)?
+    }
+
+    /// 按固定阶段应用改写：Map Local → URL → 请求头。
+    ///
+    /// Map Local 命中就返回，不再请求上游；URL 改写会改变拨号目标，必须在建连
+    /// 之前；响应头规则只收集，等响应到达时再应用。
+    static func applyRewrites(rewrites: RewriteRuleSet, url: String,
+                              head: HTTP1Request, host: String, port: UInt16,
+                              log: @escaping @Sendable (String) -> Void) -> RewriteOutcome {
+        var outcome = RewriteOutcome(request: head, dialHost: host, dialPort: port,
+                                     responseHeaders: [], notes: [], mapLocal: nil)
+        let matched = rewrites.matched(url: url, host: host)
+
+        // 1. Map Local
+        for rule in matched where rule.kind == .mapLocal {
+            guard let payload = loadLocalPayload(rule.replace, log: log) else {
+                log("Map Local 规则 \(rule.id) 读取失败：\(rule.replace)")
+                continue
+            }
+            outcome.mapLocal = (status: 200, body: payload.body,
+                                contentType: payload.contentType, rule: rule.id)
+            outcome.notes.append("map-local:\(rule.id)")
+            return outcome
+        }
+
+        // 2. URL 改写（可能多条依次生效）
+        var currentURL = url
+        for rule in matched where rule.kind == .url {
+            guard let replaced = rewrites.replacing(rule, in: currentURL),
+                  let parsed = ParsedURL(replaced) else {
+                log("URL 改写规则 \(rule.id) 未产生合法 URL，已跳过")
+                continue
+            }
+            currentURL = replaced
+            outcome.request = outcome.request
+                .replacingTarget(parsed.pathAndQuery)
+                .settingHeader("Host", parsed.authority)
+            outcome.dialHost = parsed.host
+            outcome.dialPort = parsed.port
+            outcome.rewrittenPath = parsed.pathAndQuery
+            outcome.notes.append("url-rewrite:\(rule.id)")
+        }
+
+        // 3. 请求头改写
+        for rule in matched where rule.kind == .requestHeader {
+            guard let pair = headerPair(from: rule.replace) else {
+                log("请求头规则 \(rule.id) 的 replace 不是 Name: Value，已跳过")
+                continue
+            }
+            outcome.request = outcome.request.settingHeader(pair.name, pair.value)
+            outcome.notes.append("header-rewrite:\(rule.id)")
+        }
+
+        outcome.responseHeaders = matched.filter { $0.kind == .responseHeader }
+        return outcome
+    }
+
+    /// `Name: Value` → 字段对。响应/请求头改写共用同一套语法。
+    static func headerPair(from text: String) -> (name: String, value: String)? {
+        guard let colon = text.firstIndex(of: ":") else { return nil }
+        let name = String(text[..<colon]).trimmingCharacters(in: .whitespaces)
+        let value = String(text[text.index(after: colon)...])
+            .trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        return (name, value)
+    }
+
+    /// Map Local 的内容：`inline:` 前缀是内联文本，否则按文件路径读。
+    static func loadLocalPayload(_ spec: String,
+                                 log: @escaping @Sendable (String) -> Void)
+        -> (body: Data, contentType: String)? {
+        if spec.hasPrefix("inline:") {
+            let text = String(spec.dropFirst("inline:".count))
+            return (Data(text.utf8), "text/plain; charset=utf-8")
+        }
+        let path = spec.hasPrefix("file:") ? String(spec.dropFirst(5)) : spec
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return nil
+        }
+        return (data, contentType(for: path))
+    }
+
+    static func contentType(for path: String) -> String {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "html", "htm": return "text/html; charset=utf-8"
+        case "json": return "application/json"
+        case "js": return "application/javascript"
+        case "css": return "text/css"
+        case "txt": return "text/plain; charset=utf-8"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "svg": return "image/svg+xml"
+        default: return "application/octet-stream"
+        }
     }
 
     /// 事务收尾后交给磁盘抓包会话。
@@ -481,6 +677,67 @@ extension HTTP1Engine {
             return "/"
         }
         return request.target
+    }
+}
+
+/// 绝对 URL 的最小解析：`scheme://[userinfo@]host[:port]/path?query`。
+///
+/// 只服务于改写：拿到 scheme/host/port/path 四件事就够。fragment 直接忽略
+/// （HTTP 请求里本来也不带）。
+struct ParsedURL: Equatable {
+    let scheme: String
+    let host: String
+    let port: UInt16
+    /// 以 `/` 开头，含 query。
+    let pathAndQuery: String
+
+    /// authority 的规范形态：默认端口省略，IPv6 带方括号。
+    var authority: String {
+        let defaultPort: UInt16 = scheme == "https" ? 443 : 80
+        let displayHost = host.contains(":") ? "[\(host)]" : host
+        return port == defaultPort ? displayHost : "\(displayHost):\(port)"
+    }
+
+    init?(_ url: String) {
+        guard let schemeRange = url.range(of: "://") else { return nil }
+        let scheme = String(url[url.startIndex..<schemeRange.lowerBound]).lowercased()
+        guard scheme == "http" || scheme == "https" else { return nil }
+        let rest = url[schemeRange.upperBound...]
+        let authorityEnd = rest.firstIndex(of: "/") ?? rest.endIndex
+        var authority = String(rest[rest.startIndex..<authorityEnd])
+        let path = authorityEnd < rest.endIndex ? String(rest[authorityEnd...]) : "/"
+
+        // 去掉 userinfo（改写场景里没有意义，也不该出现在 Host 头里）。
+        if let at = authority.lastIndex(of: "@") {
+            authority = String(authority[authority.index(after: at)...])
+        }
+        let hostPart: String
+        let portPart: String?
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return nil }
+            hostPart = String(authority[authority.index(after: authority.startIndex)..<close])
+            let after = authority[authority.index(after: close)...]
+            portPart = after.hasPrefix(":") ? String(after.dropFirst()) : nil
+        } else if let colon = authority.lastIndex(of: ":") {
+            hostPart = String(authority[..<colon])
+            portPart = String(authority[authority.index(after: colon)...])
+        } else {
+            hostPart = authority
+            portPart = nil
+        }
+        guard !hostPart.isEmpty else { return nil }
+        let defaultPort: UInt16 = scheme == "https" ? 443 : 80
+        let port: UInt16
+        if let portPart {
+            guard let parsed = UInt16(portPart) else { return nil }
+            port = parsed
+        } else {
+            port = defaultPort
+        }
+        self.scheme = scheme
+        self.host = hostPart.lowercased()
+        self.port = port
+        self.pathAndQuery = path.hasPrefix("/") ? path : "/" + path
     }
 }
 

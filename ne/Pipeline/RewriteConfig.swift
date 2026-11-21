@@ -117,8 +117,12 @@ struct RewriteRuleSet {
     }
 
     private let items: [Compiled]
+    private let regexes: [String: NSRegularExpression]
 
     init(rules: [RewriteRule]) {
+        self.regexes = Dictionary(uniqueKeysWithValues: rules.compactMap { rule in
+            (try? NSRegularExpression(pattern: rule.match)).map { (rule.id, $0) }
+        })
         self.items = rules.map { rule in
             // 解析阶段已经保证能编译；这里再失败说明有人绕过 parse 构造了
             // 非法规则，按不命中处理而不是崩溃。
@@ -127,6 +131,20 @@ struct RewriteRuleSet {
     }
 
     var isEmpty: Bool { items.isEmpty }
+
+    /// 用规则的正则把 URL 替换成新 URL；规则没命中返回 nil。
+    ///
+    /// 用 `stringByReplacingMatches` 而不是手工拼：`$1` 这类模板语法交给
+    /// `NSRegularExpression`，和用户从其它工具迁移过来的写法一致。
+    func replacing(_ rule: RewriteRule, in url: String) -> String? {
+        guard let regex = regexes[rule.id] else { return nil }
+        let range = NSRange(url.startIndex..<url.endIndex, in: url)
+        guard regex.firstMatch(in: url, options: [], range: range) != nil else {
+            return nil
+        }
+        return regex.stringByReplacingMatches(in: url, options: [], range: range,
+                                              withTemplate: rule.replace)
+    }
 
     /// 找出对某个 URL/host 生效的规则，按书写顺序。
     ///
