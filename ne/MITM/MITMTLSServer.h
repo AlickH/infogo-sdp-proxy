@@ -39,6 +39,11 @@ FOUNDATION_EXPORT void * _Nullable MITMTLSCreateServerFromPEM(NSData *caCertPEM,
                                                               NSData *caKeyPEM,
                                                               NSError **error);
 
+/// PEM 证书 → DER（单张）。给 `BoringTLSOptions.rootCADER` 这类只接受 DER 的
+/// 调用方用；PEM 解析留在 C 层，Swift 不重复实现。
+FOUNDATION_EXPORT NSData * _Nullable MITMTLSCertificateDERFromPEM(NSData *pem,
+                                                                  NSError **error);
+
 FOUNDATION_EXPORT void MITMTLSFreeServer(void *server);
 
 /// 握手/读写进度。非阻塞接口用它告诉调用方接下来等哪一侧。

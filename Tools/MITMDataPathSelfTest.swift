@@ -71,6 +71,10 @@ struct MITMDataPathSelfTest {
                 "hostname": ["spike.example.com"],
                 "ca-cert-path": trustPath,
                 "ca-key-path": keyPEMPath,
+                // 源站是自签证书：显式信任它作为上游根（不 skip-verify），
+                // 这条同时覆盖 upstream-ca-path 的实现。
+                "upstream-ca-path": workspace.root
+                    .appendingPathComponent("origin.pem").path,
             ],
             "rewrite": [
                 ["id": "url1", "type": "url",
@@ -103,7 +107,7 @@ struct MITMDataPathSelfTest {
         // 请求级出口覆盖：这条规则命中后，上游工厂必须收到 "DIRECT"。
         let ruleLines = ["URL-REGEX,^https://spike\\.example\\.com/orig$,DIRECT"]
         let runtime = MITMRuntime(cfg: cfg, ruleLines: ruleLines, sessionsRoot: captureRoot,
-                                  skipUpstreamVerify: true,
+                                  skipUpstreamVerify: false,
                                   log: { message in print("    [mitm] \(message)") })
         check("运行时可用", runtime.isActive,
               "\(runtime.issues.map(\.description))")
@@ -253,6 +257,33 @@ struct MITMDataPathSelfTest {
             check("HAR 含响应 body", hasBody)
         }
 
+        // BoringTLS 的「自定义上游根」单独验一次：这条路径不走 MITM，
+        // 出问题时能直接定位到 TLS 层（VM 验收里它报过 verify context 错误）。
+        print("== 上游根证书 ==")
+        if let originPEM = try? Data(contentsOf: workspace.root
+            .appendingPathComponent("origin.pem")),
+           let originCA = MITMTLSCertificateDERFromPEM(originPEM, nil) {
+            let options = BoringTLSOptions()
+            options.serverName = "spike.example.com"
+            options.alpn = ["http/1.1"]
+            options.rootCADER = originCA
+            let semaphore = DispatchSemaphore(value: 0)
+            let connected = ResultBox()
+            let base = try? TestTCPProxyStream.connect(host: "127.0.0.1",
+                                                        port: origin.port)
+            if let base {
+                BoringTLSStream.connect(base: base, options: options,
+                                        queue: .global()) { result in
+                    if case .success = result { connected.set(true) }
+                    semaphore.signal()
+                }
+                semaphore.wait()
+            }
+            check("BoringTLS 用自定义根握手成功", connected.value)
+        } else {
+            check("BoringTLS 用自定义根握手成功", false, "origin.pem 读取失败")
+        }
+
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
         testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
         testCABootstrap(workspace: workspace)
@@ -291,7 +322,8 @@ struct MITMDataPathSelfTest {
                 "-pkeyopt", "ec_paramgen_curve:P-256",
                 "-keyout", key, "-out", cert, "-days", "1", "-nodes",
                 "-subj", "/O=SDP Test/CN=origin.example.com",
-                "-addext", "subjectAltName=DNS:spike.example.com",
+                // 跨域改写测试会拨 other.example.com，SAN 里要能验过。
+                "-addext", "subjectAltName=DNS:spike.example.com,DNS:other.example.com",
             ]
             process.standardOutput = Pipe()
             process.standardError = Pipe()

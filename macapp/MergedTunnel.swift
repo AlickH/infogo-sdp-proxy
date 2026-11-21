@@ -139,10 +139,15 @@ final class MergedTunnel: @unchecked Sendable {
         out["geoipCustomURL"] = GeoIPSource.customURL
         // MITM / 抓包：本机能力开关，不随配置档案走（见 MITMSettings）。
         // 证书路径不在这里写：由 NE 在共享容器里生成并回报到 state.json。
-        out["mitm"] = [
+        var mitmPayload: [String: Any] = [
             "enabled": MITMSettings.isEnabled,
             "hostname": MITMSettings.hostnames,
         ]
+        let upstreamCA = MITMSettings.upstreamCAPath.trimmingCharacters(in: .whitespaces)
+        if !upstreamCA.isEmpty {
+            mitmPayload["upstream-ca-path"] = upstreamCA
+        }
+        out["mitm"] = mitmPayload
         // 改写规则：JSON 原文解析后直接给 NE；解析失败时不写（界面会提示），
         // 避免把一个「看起来配了、实际没生效」的配置下发下去。
         if let rules = MITMSettings.parseRewrites().rules {

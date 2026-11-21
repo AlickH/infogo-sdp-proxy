@@ -830,19 +830,26 @@ final class StreamProxyEngine: TunnelEngine {
         // 又必须在任何拨号之前（否则连接已被上游占用，解密没有意义）。
         // 一旦进了 TLS 握手，客户端字节会被消费掉，失败也只能关闭连接，
         // 不能再回退成透传。
-        if let mitm = mitmRuntime, mitm.shouldIntercept(host: host, port: port) {
-            // 先读一眼 ClientHello 再决定：只支持 h2、带 ECH、或根本不是 TLS
+        // 判定用**域名**：fake-IP 连接里 SOCKS 目标是 198.18.x.x，域名只在
+        // hint 里（DNS 反查）。用 host 直接判会永远不命中解密名单。
+        let mitmHost = h?.domain ?? host
+        /// MITM 分支是否已经回过 SOCKS 成功。回过了，透传路径不能再回一次。
+        var socksSuccessSent = false
+        if let mitm = mitmRuntime, mitm.shouldIntercept(host: mitmHost, port: port) {
+            // **必须先回 SOCKS 成功**：hev 收到成功后才把客户端字节转给我们，
+            // 否则下面的 MSG_PEEK 永远看不到 ClientHello（VM 里实测过：一直
+            // 「未收到 ClientHello」，随后透传把 TLS 直连给上游）。
+            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            socksSuccessSent = true
+            // 再读一眼 ClientHello 决定：只支持 h2、带 ECH、或根本不是 TLS
             // 的客户端必须原样透传。用 MSG_PEEK 读，不消费字节，所以透传时
             // 后续 relay 从第一个字节开始搬。
-            let decision = mitm.decideInterception(clientFD: client, host: host, port: port)
+            let decision = mitm.decideInterception(clientFD: client, host: mitmHost, port: port)
             if case .passthrough(let reason) = decision {
-                Diag.log("mitm", "\(name) 跳过 \(host):\(port)：\(reason)")
+                Diag.log("mitm", "\(name) 跳过 \(mitmHost):\(port)：\(reason)")
                 // 不 return：落到下面的既有拨号路径。
             } else {
-                // 回 SOCKS 成功之后客户端才开始 TLS；此后的字节由拦截器消费，
-                // 失败也不再回退透传。
-                _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                let mitmHost = h?.domain ?? host
+                // 此后的字节由拦截器消费，失败也不再回退透传。
                 let policy = h?.policy
                 let realIP = h?.realIP
                 let net = directNetOptions
@@ -927,13 +934,17 @@ final class StreamProxyEngine: TunnelEngine {
                 host: target, port: port, rule: h?.rule,
                 group: Self.groupName(fromRule: h?.rule),
                 policy: Self.directPolicy, kind: "direct")
+            // MITM 判定阶段可能已经回过 SOCKS 成功；闭包里只能捕获 let。
+            let alreadySent = socksSuccessSent
             DirectEgress.dial(host: directHost, port: port, queue: connQueue,
                               net: directNetOptions) { result in
                 switch result {
                 case .success(let stream):
                     RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0, error: nil)
                     LatencyStore.shared.recordSuccess(h?.policy ?? "")
-                    _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    if !alreadySent {
+                        _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                    }
                     let relay = NativeRelay(fd: relayFD, stream: stream,
                                             queue: connQueue)
                     // **连接真正结束时**才补流量并标记完成。之前在这里就
@@ -976,7 +987,7 @@ final class StreamProxyEngine: TunnelEngine {
         // 用域名去查资源——这就是旧 L3 实现能连通、流式实现却失败的差别。
         var dialHost = target
         var sniffed = Data()
-        var replied = false
+        var replied = socksSuccessSent
         if h?.domain == nil, Self.isIPLiteral(target), native is SDPDialer {
             _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
             replied = true

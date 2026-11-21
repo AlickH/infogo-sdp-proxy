@@ -266,6 +266,7 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
     NSString *_fingerprintHex;
     NSString *_nameCertVerify;
     NSString *_serverName;
+    X509 *_rootCA;
 }
 
 - (nullable instancetype)initWithOptions:(BoringTLSOptions *)options
@@ -288,6 +289,17 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
 
     BOOL hasPin = _fingerprintHex.length > 0;
     BOOL hasNameVerify = _nameCertVerify.length > 0;
+    if (options.rootCADER.length > 0) {
+        const unsigned char *cursor = (const unsigned char *)options.rootCADER.bytes;
+        _rootCA = d2i_X509(NULL, &cursor, (long)options.rootCADER.length);
+        if (_rootCA == NULL) {
+            ERR_clear_error();
+            if (error) {
+                *error = BTLError(BoringTLSErrorConfig, @"自定义上游根证书解析失败");
+            }
+            return nil;
+        }
+    }
     if (_fingerprintHex.length > 0) {
         NSData *pin = BTLDataFromHex(_fingerprintHex);
         if (pin.length != 32) {
@@ -307,6 +319,10 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
         SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, BTLAcceptAllVerifyCallback);
     } else if (options.skipVerify) {
         SSL_CTX_set_verify(_ctx, SSL_VERIFY_NONE, NULL);
+    } else if (_rootCA != NULL) {
+        // 自定义根：先让链建立（不因「不在系统信任库」提前掐断），
+        // 握手后再用 _rootCA 做完整链校验 + 主机名校验。
+        SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, BTLAcceptAllVerifyCallback);
     } else {
         SSL_CTX_set_verify(_ctx, SSL_VERIFY_PEER, NULL);
         if (SSL_CTX_set_default_verify_paths(_ctx) != 1) {
@@ -462,6 +478,7 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
 }
 
 - (void)dealloc {
+    if (_rootCA != NULL) { X509_free(_rootCA); }
     if (_ssl != NULL) { SSL_free(_ssl); }
     if (_ctx != NULL) { SSL_CTX_free(_ctx); }
 }
@@ -557,6 +574,21 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
                               @"CERTIFICATE_VERIFY_FAILED：服务端没有提供证书");
         }
         return NO;
+    }
+
+    if (_rootCA != NULL) {
+        NSString *reason = nil;
+        if (!BTLVerifyChain(certs, _rootCA,
+                            _serverName.length > 0 ? _serverName : nil, &reason)) {
+            if (error) {
+                *error = BTLError(BoringTLSErrorCertificate,
+                                  [NSString stringWithFormat:
+                                      @"CERTIFICATE_VERIFY_FAILED：自定义上游根校验失败（%@）",
+                                      reason ?: @"未知原因"]);
+            }
+            return NO;
+        }
+        return YES;
     }
 
     if (_fingerprintHex.length > 0) {

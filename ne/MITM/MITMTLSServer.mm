@@ -510,6 +510,34 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
     return server;
 }
 
+NSData * MITMTLSCertificateDERFromPEM(NSData *pem, NSError **error) {
+    if (pem.length == 0) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"PEM 为空"); }
+        return nil;
+    }
+    BIO *bio = BIO_new_mem_buf(pem.bytes, (int)pem.length);
+    if (bio == nullptr) {
+        if (error) { *error = MITMError(MITMTLSErrorConfig, @"BIO 创建失败"); }
+        return nil;
+    }
+    X509 *cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+    if (cert == nullptr) {
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               [NSString stringWithFormat:@"PEM 解析失败：%@",
+                                                          MITMLastSSLError()]);
+        }
+        return nil;
+    }
+    NSData *der = MITMCertDER(cert);
+    X509_free(cert);
+    if (der == nil && error) {
+        *error = MITMError(MITMTLSErrorCertificate, @"证书编码失败");
+    }
+    return der;
+}
+
 void * MITMTLSCreateServerFromPEM(NSData *caCertPEM, NSData *caKeyPEM,
                                   NSError **error) {
     if (caCertPEM.length == 0 || caKeyPEM.length == 0) {

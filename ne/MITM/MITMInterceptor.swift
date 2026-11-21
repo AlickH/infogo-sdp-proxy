@@ -40,6 +40,8 @@ enum MITMInterceptor {
         let capture: CaptureRecorder?
         /// 改写规则；nil 表示不改写。
         let rewrites: RewriteRuleSet?
+        /// 上游信任根（DER）。nil 表示用系统信任库。
+        let upstreamRootCA: Data?
         /// HTTP 规则（USER-AGENT / URL-REGEX）。
         let rules: HTTPRuleEngine.Compiled?
         /// 上游拨号：返回一条到目标 host:port 的**明文**字节流。
@@ -104,6 +106,7 @@ enum MITMInterceptor {
             let options = BoringTLSOptions()
             options.serverName = upstreamHost
             options.skipVerify = skipVerify
+            options.rootCADER = context.upstreamRootCA
             options.alpn = ["http/1.1"]
             let tls = try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<BoringTLSStream, Error>) in

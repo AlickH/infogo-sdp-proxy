@@ -35,6 +35,8 @@ final class MITMRuntime: @unchecked Sendable {
     let captureSessionDirectory: URL?
     /// 自检/自签源站才允许跳过上游证书校验。生产路径必须是 false。
     private let skipUpstreamVerify: Bool
+    /// 上游信任根（DER）；nil 用系统信任库。
+    private let upstreamRootCA: Data?
     /// NE 实际使用的 CA 证书 PEM 路径（App 读它来引导安装）。
     let caCertificatePath: String?
     private let bodyStore: BodyStore?
@@ -151,6 +153,22 @@ final class MITMRuntime: @unchecked Sendable {
         self.bodyStore = bodyStore
         self.headerStore = headerStore
         self.skipUpstreamVerify = skipUpstreamVerify
+        // 上游信任根：显式信任指定 CA，而不是 skip-verify。
+        var rootCA: Data?
+        if let path = mitm.upstreamCAPath {
+            if let pem = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+                var error: NSError?
+                rootCA = MITMTLSCertificateDERFromPEM(pem, &error)
+                if rootCA == nil {
+                    issues.append(.error("mitm.upstream-ca-path",
+                                         "上游信任根加载失败：\(error?.localizedDescription ?? "unknown")"))
+                }
+            } else {
+                issues.append(.error("mitm.upstream-ca-path",
+                                     "读取上游信任根失败：\(path)"))
+            }
+        }
+        self.upstreamRootCA = rootCA
 
         self.issues = issues
         if !issues.isEmpty {
@@ -283,6 +301,7 @@ final class MITMRuntime: @unchecked Sendable {
             headerStore: headerStore,
             capture: captureRecorder,
             rewrites: rewriteRules,
+            upstreamRootCA: upstreamRootCA,
             rules: httpRules,
             dialUpstream: dialUpstream,
             skipUpstreamVerify: skipUpstreamVerify,

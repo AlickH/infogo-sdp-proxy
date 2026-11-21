@@ -47,6 +47,8 @@ struct MITMConfig: Equatable {
     var caCertificatePath: String?
     /// CA 私钥 PEM 文件路径。只在 NE 内部使用，不进日志。
     var caKeyPath: String?
+    /// 上游信任根（PEM 文件路径）。上游是内网/自签证书时用它，而不是跳过校验。
+    var upstreamCAPath: String?
 
     /// 编译后的解密范围。每次访问都重编译：条目通常只有几十条，
     /// 而配置热更新频繁，缓存反而要处理失效。
@@ -82,6 +84,9 @@ struct MITMConfig: Equatable {
         config.caKeyPath = ConfigValue.string(raw, "ca-key-path",
                                               path: "mitm.ca-key-path",
                                               issues: &issues)
+        config.upstreamCAPath = ConfigValue.string(raw, "upstream-ca-path",
+                                                   path: "mitm.upstream-ca-path",
+                                                   issues: &issues)
 
         // 开了 MITM 却没有解密名单：功能上等于没开。这是最常见的配置错误，
         // 必须明确提示，否则用户会一直在等「为什么没有 URL」。

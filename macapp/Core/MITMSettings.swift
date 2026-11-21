@@ -16,6 +16,7 @@ enum MITMSettings {
         static let hostnames = "mitm.hostnames"
         static let capture = "mitm.capture"
         static let rewrite = "mitm.rewrite"
+        static let upstreamCAPath = "mitm.upstreamCAPath"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
@@ -50,6 +51,14 @@ enum MITMSettings {
         UserDefaults.standard.string(forKey: Key.rewrite) ?? ""
     }
 
+    /// 上游信任根（PEM 文件路径）。留空表示用系统信任库。
+    ///
+    /// 上游是自签/内网证书时用它——不提供「跳过校验」开关：显式信任一个根，
+    /// 链校验与主机名校验仍然照常做。
+    static var upstreamCAPath: String {
+        UserDefaults.standard.string(forKey: Key.upstreamCAPath) ?? ""
+    }
+
     /// 解析改写规则。返回 nil 表示没配；返回 (nil, 错误) 表示 JSON 不合法。
     static func parseRewrites() -> (rules: [[String: Any]]?, error: String?) {
         let text = rewriteText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,11 +90,12 @@ enum MITMSettings {
     }
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
-                     rewriteText: String) {
+                     rewriteText: String, upstreamCAPath: String) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
         defaults.set(capture, forKey: Key.capture)
         defaults.set(rewriteText, forKey: Key.rewrite)
+        defaults.set(upstreamCAPath, forKey: Key.upstreamCAPath)
     }
 }

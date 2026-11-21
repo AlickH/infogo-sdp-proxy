@@ -19,6 +19,7 @@ struct SettingsPane: View {
     @State private var mitmCapture = MITMSettings.isCaptureEnabled
     @State private var rewriteText = MITMSettings.rewriteText
     @State private var rewriteError: String?
+    @State private var upstreamCAPath = MITMSettings.upstreamCAPath
 
     var body: some View {
         Form {
@@ -77,6 +78,7 @@ struct SettingsPane: View {
                     mitmHosts = MITMSettings.hostnameText
                     mitmCapture = MITMSettings.isCaptureEnabled
                     rewriteText = MITMSettings.rewriteText
+                    upstreamCAPath = MITMSettings.upstreamCAPath
                 }
                 if let caError {
                     Text(caError)
@@ -131,6 +133,15 @@ struct SettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("上游信任根（PEM 文件路径，可留空）")
+                        .font(.system(size: 11))
+                    TextField("/path/to/upstream-ca.pem", text: $upstreamCAPath)
+                        .font(.system(size: 10, design: .monospaced))
+                    Text("上游是自签/内网证书时显式信任它的根；不提供「跳过校验」。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("改写规则（JSON 数组）")
                         .font(.system(size: 11))
@@ -262,7 +273,8 @@ struct SettingsPane: View {
         }
         rewriteError = nil
         MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
-                          capture: mitmCapture, rewriteText: rewriteText)
+                          capture: mitmCapture, rewriteText: rewriteText,
+                          upstreamCAPath: upstreamCAPath)
         // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
         MergedTunnel.shared.refreshMITMConfig()
         caStatus = MITMCA.status()

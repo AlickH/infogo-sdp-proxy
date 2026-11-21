@@ -365,6 +365,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
 | `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
+| 上游信任根 | `mitm.upstream-ca-path`：显式信任自签/内网上游的根（链校验与主机名校验照常），**不提供 skip-verify**；`BoringTLSOptions.rootCADER` + `MITMTLSCertificateDERFromPEM` | datapath 50 项（含自签源站直连握手）；VM 端到端 |
 | CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时，用共享容器的 `mitm/` 目录自动生成 CA（私钥 0600）；半边缺失时整对重生成 | datapath 自检 7 项（生成/复用/重生成/权限） |
 | 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
 | 抓包页 | 主 App `CapturePane`：会话选择、记录列表、详情（头/body/规则/耗时）、打开目录、导出 HAR；设置页入口 | `xcodebuild` 通过；HAR 导出走读侧 API，datapath 自检断言导出行数与 body |
@@ -1104,6 +1105,34 @@ Map Local（命中就回本地内容，不建上游）
 
 **限制**：目前会话在隧道启动时自动开始、在运行时释放时结束，还没有 UI 的
 「开始/结束抓包」入口；会话切换（手动重启）要等 UI 接入。
+
+**VM 端到端验收（2026-11-21）**
+
+在 Parallels 的 macOS 27.2.1 VM 里装 dev 签名 App + NE 扩展，跑真实数据面：
+
+| 项 | 结果 |
+|---|---|
+| 隧道 Connected、MITM 启用、CA 在 NE 内生成 | ✅ |
+| TUN 路径：curl 信任 MITM CA → 200，源站回显（上游 TLS 用 `upstream-ca-path` 信任测试 CA） | ✅ |
+| 客户端看到的证书 issuer = `SDP MITM CA` | ✅ |
+| 不信任 MITM CA 时 curl 失败（证明确实被解密） | ✅ |
+| Map Local 改写（不建上游连接） | ✅ |
+| URL 改写（源站收到改写后的 `/index.html`） | ✅ |
+| 响应头改写（客户端看到 `X-Mitm-E2E: yes`） | ✅ |
+| 抓包落盘 3 条（body/头/notes 完整） | ✅ |
+| 系统代理入口（`curl -x 127.0.0.1:11096`） | ❌ 502：上游 TLS 握手 12s 超时，待查（见下） |
+
+VM 里踩到并修掉的产品 bug：
+
+1. **TUN 路径 MITM 永不命中**：判定用的是 SOCKS 目标（fake-IP 198.18.x），域名只在
+   hint 里；改成 `h?.domain ?? host`；
+2. **先 peek 后回 SOCKS 成功 → 永远「未收到 ClientHello」**：hev 要收到 SOCKS
+   成功才转发客户端字节，顺序必须是「回成功 → peek → 裁决」；
+3. 顺带修了 `socksSuccessSent` 的量：透传路径不能重复回 SOCKS 成功。
+
+环境坑（写进脚本注释）：VM 自带 Python 3.9/LibreSSL 2.8 当 HTTPS 服务端时
+**ECDSA 证书握手直接 alert handshake_failure**，测试源站改用 RSA 2048 + TLS1.2；
+每次跑必须重建 PKI（证书 SAN 要跟当次测试域名一致）且用新域名（清不了 DNS 缓存）。
 
 **数据面接入的验证边界（2026-11-21）**
 

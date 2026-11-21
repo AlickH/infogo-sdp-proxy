@@ -71,6 +71,11 @@ typedef NS_ENUM(NSInteger, BoringTLSStatus) {
 @property(nonatomic, copy, nullable) NSString *fingerprintHex;
 /// 显式证书名字校验；为空时用 serverName。
 @property(nonatomic, copy, nullable) NSString *nameCertVerify;
+/// 自定义上游信任根（单张 DER 证书）。
+///
+/// 用于「上游是内网/自签证书」的场景：不跳过校验，而是显式信任指定根，
+/// 链校验与主机名校验仍然照常做。MITM 的 `upstream-ca-path` 走这里。
+@property(nonatomic, copy, nullable) NSData *rootCADER;
 /// 强制 TLS 版本上限（@"1.2" / @"1.3"）。nil 表示库默认。
 /// ShadowTLS v1 需要 TLS 1.2：mihomo 的 v1 中继靠 ChangeCipherSpec 判断
 /// 握手结束，TLS 1.3 的加密 ClientHello 后续记录会让它直接报错。

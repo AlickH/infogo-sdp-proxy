@@ -1,0 +1,279 @@
+#!/bin/bash
+# VM 内 MITM 端到端验收（在 macOS 虚拟机里跑，由 run-mitm-vm-e2e.sh 推送执行）。
+#
+# 验证的是**真实 NE 数据面**里的 MITM：TUN 路径解密 + 系统代理路径解密 +
+# 改写（Map Local / URL / 响应头）+ 抓包落盘，客户端用 curl 显式信任 NE
+# 生成的 CA（不往系统信任域写任何东西）。
+#
+# 参数：
+#   $1  App zip（Flame.app 打包）
+#   $2  rewrite 规则 JSON 文件
+set -uo pipefail
+
+ZIP="${1:?缺少 App zip}"
+REWRITE_JSON="${2:?缺少 rewrite JSON}"
+TEST_HOST="${3:-example.org}"
+# 后面的 python 注入设置时通过环境变量读它
+export TEST_HOST
+WORK="$HOME/mitm-e2e"
+GROUP="$HOME/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy"
+DATA="$GROUP/data"
+PREFS="$HOME/Library/Containers/com.alick.sdp-proxy/Data/Library/Preferences/com.alick.sdp-proxy.plist"
+EVID="$WORK/evidence"
+
+rm -rf "$WORK/app" "$EVID"
+mkdir -p "$WORK/app" "$EVID"
+
+log() { echo "$*" | tee -a "$EVID/run.log"; }
+# 结果行：RESULT key=value（value 里可能有空格，所以只用一个参数）。
+result() { echo "RESULT $1" | tee -a "$EVID/run.log"; }
+
+log "== 1. 停止旧实例 =="
+scutil --nc stop "SDP" >/dev/null 2>&1 || true
+pkill -x Flame >/dev/null 2>&1 || true
+sleep 2
+scutil --nc list > "$EVID/01-vpn-before.txt" 2>&1 || true
+
+log "== 2. 安装 App（先备份首次见到的旧版本）=="
+if [ ! -d "$HOME/sdp-mitm-backup/SDP.app" ] && [ -d /Applications/SDP.app ]; then
+    mkdir -p "$HOME/sdp-mitm-backup"
+    cp -R /Applications/SDP.app "$HOME/sdp-mitm-backup/" || true
+fi
+unzip -q "$ZIP" -d "$WORK/app"
+rm -rf /Applications/SDP.app
+ditto "$WORK/app/Flame.app" /Applications/SDP.app
+codesign --verify --deep --strict /Applications/SDP.app && result install_signed=ok || result install_signed=fail
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/SDP.app/Contents/Info.plist > "$EVID/02-version.txt" 2>&1 || true
+
+log "== 2.5 本地测试 CA / 源站 / SOCKS5 中继 =="
+# 每次重建 PKI：证书 CN/SAN 必须跟本次 TEST_HOST 一致，复用旧证书会
+# 变成「证书是 example.org、访问的是 mitm-xxx」的主机名不匹配。
+rm -rf "$WORK/pki"
+mkdir -p "$WORK/pki"
+if [ ! -f "$WORK/pki/ca.pem" ]; then
+    # RSA 而不是 EC：VM 自带的 Python 3.9（LibreSSL 2.8）当 TLS 服务端时，
+    # ECDSA 证书会导致握手直接 alert handshake_failure（实测）。RSA 正常。
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$WORK/pki/ca-key.pem" -out "$WORK/pki/ca.pem" -days 2 \
+        -subj "/O=SDP E2E/CN=SDP E2E Origin CA" >/dev/null 2>&1
+fi
+if [ ! -f "$WORK/pki/origin.pem" ]; then
+    openssl req -newkey rsa:2048 -nodes \
+        -keyout "$WORK/pki/origin-key.pem" -out "$WORK/pki/origin.csr" \
+        -subj "/CN=$TEST_HOST" >/dev/null 2>&1
+    printf "subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n" "$TEST_HOST" > "$WORK/pki/origin.ext"
+    openssl x509 -req -in "$WORK/pki/origin.csr" -CA "$WORK/pki/ca.pem" \
+        -CAkey "$WORK/pki/ca-key.pem" -CAcreateserial -days 2 \
+        -extfile "$WORK/pki/origin.ext" -out "$WORK/pki/origin.pem" >/dev/null 2>&1
+fi
+openssl verify -CAfile "$WORK/pki/ca.pem" "$WORK/pki/origin.pem" > "$EVID/02-origin-verify.txt" 2>&1 \
+    && result origin_cert=ok || result origin_cert=fail
+
+# NE 只能读 App Group 里的文件：把测试 CA 放进共享容器
+mkdir -p "$DATA/mitm"
+cp "$WORK/pki/ca.pem" "$DATA/mitm/upstream-ca.pem"
+
+pkill -f mitm-vm-origin.py >/dev/null 2>&1 || true
+python3 /tmp/mitm-vm-origin.py 18443 "$WORK/pki/origin.pem" "$WORK/pki/origin-key.pem" \
+    "$EVID/02-origin-requests.log" > "$EVID/02-origin.log" 2>&1 &
+ORIGIN_PID=$!
+
+pkill -f mitm-vm-socks5-relay.py >/dev/null 2>&1 || true
+REMAP="$TEST_HOST:443=127.0.0.1:18443" \
+    python3 /tmp/mitm-vm-socks5-relay.py 18888 > "$EVID/02-socks5-relay.log" 2>&1 &
+RELAY_PID=$!
+sleep 1
+kill -0 "$ORIGIN_PID" 2>/dev/null && result origin_server=ok || result origin_server=fail
+kill -0 "$RELAY_PID" 2>/dev/null && result socks5_relay=ok || result socks5_relay=fail
+
+log "== 3. 配置档案：规则全部走 SOCKS5 节点（这样域名才会被分配 fake-IP）=="
+cat > "$DATA/profiles/e2e.yaml" <<YAML
+proxies:
+  - name: LOCAL
+    type: socks5
+    server: 127.0.0.1
+    port: 18888
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [LOCAL]
+rules:
+  - DOMAIN,$TEST_HOST,PROXY
+  - MATCH,DIRECT
+YAML
+cp "$DATA/profiles/e2e.yaml" "$DATA/profile.yaml"
+# 只清抓包现场；**不能删 mitm/**：上面刚把测试 CA 放进 mitm/upstream-ca.pem，
+# 删掉会让 NE 报「读取上游信任根失败」，上游 TLS 就回 502。
+rm -rf "$DATA/mitm-capture"
+
+log "== 4. 注入 MITM 设置（UserDefaults）=="
+# App 是沙盒应用：偏好设置在该容器里，直接改 plist + 杀 cfprefsd。
+python3 - "$PREFS" "$REWRITE_JSON" <<'PY'
+import os, plistlib, sys
+prefs_path, rewrite_path = sys.argv[1], sys.argv[2]
+with open(prefs_path, "rb") as fh:
+    prefs = plistlib.load(fh)
+with open(rewrite_path) as fh:
+    prefs["mitm.rewrite"] = fh.read()
+prefs["mitm.enabled"] = True
+prefs["mitm.hostnames"] = __import__("os").environ.get("TEST_HOST", "example.org")
+prefs["mitm.capture"] = True
+prefs["mitm.upstreamCAPath"] = os.path.expanduser(
+    "~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/data/mitm/upstream-ca.pem")
+# fake-IP 模式：DnsProxy 只有拿到上游列表才启动；没有它，域名在 TUN 路径
+# 里退化成真实 IP，NE 只看到 IP 字面量，MITM 就无从按域名决策。
+# 分流规则：只有测试域名走节点（这样它才被分配 fake-IP），其余直连。
+# App 把 sdp.merged.rules 原样写进 ne-config.json 的 rules。
+host = os.environ.get("TEST_HOST", "example.org")
+prefs["sdp.merged.rules"] = [
+    {"type": "domain", "value": host, "outbound": "PROXY", "comment": "mitm-e2e",
+     "enabled": "true", "extended": "false"},
+    {"type": "final", "value": "", "outbound": "direct", "comment": "",
+     "enabled": "true", "extended": "false"},
+]
+# 清掉历史测试残留的节点/选择，避免旧规则与旧节点混进来
+for stale in ("sdp.merged.configs", "sdp.merged.selections"):
+    prefs.pop(stale, None)
+prefs["sdp.merged.dnsMode"] = "custom"
+prefs["sdp.merged.dnsServers"] = ["223.5.5.5", "192.168.64.1"]
+with open(prefs_path, "wb") as fh:
+    plistlib.dump(prefs, fh)
+print("prefs updated:", prefs.get("mitm.enabled"), prefs.get("mitm.hostnames").splitlines())
+PY
+killall -u "$(id -un)" cfprefsd >/dev/null 2>&1 || true
+sleep 1
+
+log "== 5. 启动 App + 等隧道 Connected =="
+open -a /Applications/SDP.app --args --vpn-on
+CONNECTED=0
+for _ in $(seq 1 90); do
+    if scutil --nc list 2>/dev/null | grep -q "(Connected).*com.alick.sdp-proxy"; then
+        CONNECTED=1; break
+    fi
+    sleep 1
+done
+result tunnel_connected="$CONNECTED"
+scutil --nc list > "$EVID/03-vpn-connected.txt" 2>&1 || true
+if [ "$CONNECTED" != "1" ]; then
+    pgrep -fl Flame > "$EVID/03-process.txt" 2>&1 || true
+    tail -40 "$GROUP/sdpne.log" > "$EVID/03-ne-tail.txt" 2>&1 || true
+    log "隧道未连上，终止"
+    exit 1
+fi
+sleep 3
+
+# 等 DNS 走隧道：新域名的首次解析应该拿到 fake-IP（198.18.0.0/16），
+# 否则请求会绕过隧道直连，测不到 MITM。
+FAKE_IP_OK=0
+for _ in $(seq 1 30); do
+    ip=$(dscacheutil -q host -a name $TEST_HOST 2>/dev/null | awk '/ip_address/{print $2; exit}')
+    case "$ip" in
+        198.18.*) FAKE_IP_OK=1; break ;;
+    esac
+    sleep 1
+done
+result dns_fake_ip="$FAKE_IP_OK ($TEST_HOST → ${ip:-none})"
+
+CA="$DATA/mitm/ca-cert.pem"
+if [ -f "$CA" ]; then
+    result ca_generated=ok
+    cp "$CA" "$EVID/ca-cert.pem"
+    openssl x509 -in "$CA" -noout -subject -issuer > "$EVID/04-ca.txt" 2>&1 || true
+else
+    result ca_generated=fail
+    log "CA 没有生成"
+    tail -60 "$GROUP/sdpne.log" > "$EVID/04-ne-tail.txt" 2>&1 || true
+    exit 1
+fi
+
+# CA 路径里有空格（Group Containers），必须每次都带引号传参。
+curl_mitm() { curl --cacert "$CA" --max-time 30 -sS "$@"; }
+curl_mitm_plain() { curl --cacert "$CA" --max-time 15 -sS "$@"; }
+
+log "== 6. TUN 路径：MITM 解密 =="
+code=$(curl_mitm -o "$EVID/10-tun-body.html" -w '%{http_code}' https://$TEST_HOST/hello 2>"$EVID/10-tun-curl.err")
+result tun_https_status="$code"
+grep -q "SDP-ORIGIN path=/hello" "$EVID/10-tun-body.html" 2>/dev/null \
+    && result tun_upstream_body=ok || result tun_upstream_body=mismatch
+head -c 200 "$EVID/10-tun-body.html" > "$EVID/10-tun-body-head.txt" 2>/dev/null || true
+
+grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/sdpne.log" | tail -30 > "$EVID/10b-ne-after-tun.txt" 2>&1 || true
+log "== 7. 客户端看到的证书 issuer =="
+printf '' | openssl s_client -connect $TEST_HOST:443 -servername $TEST_HOST -CAfile "$CA" >"$EVID/11-sclient.txt" 2>&1
+ISSUER=$(openssl x509 -in <(printf '' | openssl s_client -connect $TEST_HOST:443 -servername $TEST_HOST 2>/dev/null) -noout -issuer 2>/dev/null || true)
+echo "issuer: $ISSUER" > "$EVID/11-issuer.txt"
+case "$ISSUER" in
+    *"SDP MITM"*) result mitm_issuer=ok ;;
+    *) result mitm_issuer="$ISSUER" ;;
+esac
+
+log "== 8. 不信任 MITM CA 时必须失败（证明真的被解密）=="
+if curl --max-time 15 -sS -o /dev/null https://$TEST_HOST/ 2>"$EVID/12-untrusted.err"; then
+    result untrusted_curl=unexpected-success
+else
+    result untrusted_curl=failed-as-expected
+fi
+
+log "== 9. Map Local 改写 =="
+local_body=$(curl_mitm_plain https://$TEST_HOST/mitm-local 2>"$EVID/13-local.err" || true)
+echo "$local_body" > "$EVID/13-local-body.txt"
+if [ "$local_body" = "SDP-MITM-LOCAL-OK" ]; then result map_local=ok; else result map_local="$local_body"; fi
+
+log "== 10. URL 改写 + 响应头改写 =="
+hooks=$(curl_mitm -D "$EVID/14-rewrite-headers.txt" -o "$EVID/14-rewrite-body.txt" -w '%{http_code}' https://$TEST_HOST/rewritten 2>"$EVID/14-rewrite.err")
+result url_rewrite_status="$hooks"
+grep -q "SDP-ORIGIN path=/index.html" "$EVID/14-rewrite-body.txt" 2>/dev/null \
+    && result url_rewrite_seen_by_origin=ok || result url_rewrite_seen_by_origin=mismatch
+if grep -qi "X-Mitm-E2E: yes" "$EVID/14-rewrite-headers.txt"; then
+    result response_header_rewrite=ok
+else
+    result response_header_rewrite=missing
+fi
+grep -i "x-mitm-e2e" "$EVID/14-rewrite-headers.txt" > "$EVID/14-x-mitm.txt" 2>/dev/null || true
+
+log "== 11. 系统代理入口（LocalProxyServer CONNECT → MITM）=="
+proxy_code=$(curl -x http://127.0.0.1:11096 --cacert "$CA" --max-time 30 -sS \
+    -o "$EVID/15-sysproxy-body.html" -w '%{http_code}' https://$TEST_HOST/sysproxy 2>"$EVID/15-sysproxy.err")
+result sysproxy_status="$proxy_code"
+
+grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/sdpne.log" | tail -40 > "$EVID/15b-ne-after-proxy.txt" 2>&1 || true
+log "== 12. 抓包落盘 =="
+python3 - "$DATA/mitm-capture" > "$EVID/16-capture.txt" 2>&1 <<'PY'
+import glob, json, os, sys
+root = sys.argv[1]
+sessions = sorted(glob.glob(os.path.join(root, "*")))
+print("sessions:", len(sessions))
+for session in sessions:
+    records = [p for p in glob.glob(os.path.join(session, "*.json"))
+               if os.path.basename(p) != "meta.json"]
+    print("session", os.path.basename(session), "records:", len(records))
+    for path in sorted(records):
+        with open(path) as fh:
+            record = json.load(fh)
+        print(" ", record.get("sequence"), record.get("host"), record.get("path"),
+              "status=", record.get("status"),
+              "headers=", bool(record.get("headersKey")),
+              "respBody=", bool(record.get("responseBody")),
+              "notes=", record.get("notes"))
+PY
+cat "$EVID/16-capture.txt"
+recs=$(grep -c "status=" "$EVID/16-capture.txt" 2>/dev/null || echo 0)
+result capture_records="$recs"
+
+log "== 13. NE 日志里的 MITM 行 =="
+grep -a "mitm\|MITM" "$GROUP/sdpne.log" 2>/dev/null | tail -40 > "$EVID/17-ne-mitm.log" || true
+
+tail -600 "$GROUP/sdpne.log" > "$EVID/19-ne-tail.txt" 2>&1 || true
+pkill -f mitm-vm-socks5-relay.py >/dev/null 2>&1 || true
+sleep 1
+
+log "== 14. 收尾：停隧道，保留 App/证书现场供复查 =="
+scutil --nc stop "SDP" >/dev/null 2>&1 || true
+sleep 1
+scutil --nc list > "$EVID/18-vpn-after.txt" 2>&1 || true
+kill "$RELAY_PID" "$ORIGIN_PID" >/dev/null 2>&1 || true
+pkill -f mitm-vm-socks5-relay.py >/dev/null 2>&1 || true
+pkill -f mitm-vm-origin.py >/dev/null 2>&1 || true
+
+log "== 完成 =="
+echo "EVIDENCE_DIR=$EVID"
