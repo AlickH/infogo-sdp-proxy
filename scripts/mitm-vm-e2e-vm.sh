@@ -99,6 +99,7 @@ proxy-groups:
     proxies: [LOCAL]
 rules:
   - DOMAIN,$TEST_HOST,PROXY
+  - URL-REGEX,^https://$TEST_HOST/blocked$,REJECT
   - MATCH,DIRECT
 YAML
 cp "$DATA/profiles/e2e.yaml" "$DATA/profile.yaml"
@@ -128,6 +129,8 @@ host = os.environ.get("TEST_HOST", "example.org")
 prefs["sdp.merged.rules"] = [
     {"type": "domain", "value": host, "outbound": "PROXY", "comment": "mitm-e2e",
      "enabled": "true", "extended": "false"},
+    {"type": "url-regex", "value": f"^https://{host}/blocked$", "outbound": "REJECT",
+     "comment": "mitm-e2e", "enabled": "true", "extended": "false"},
     {"type": "final", "value": "", "outbound": "direct", "comment": "",
      "enabled": "true", "extended": "false"},
 ]
@@ -283,6 +286,23 @@ done
 for pid in "${CURL_PIDS[@]}"; do wait "$pid"; done
 ok_count=$(grep -c "^200$" "$EVID/23-concurrent-codes.txt" || true)
 if [ "$ok_count" = "8" ]; then result concurrent_8_ok=ok; else result concurrent_8_ok="$ok_count/8"; fi
+
+# 4.5) 请求头改写：源站日志应看到 X-Mitm-E2E-Request: 1
+if grep -q "hdr=1" "$EVID/02-origin-requests.log" 2>/dev/null; then
+    result request_header_rewrite=ok
+else
+    result request_header_rewrite="missing"
+fi
+
+# 4.6) HTTP 规则 REJECT：应回 403 且不建上游连接
+blocked_before=$(grep -c " /blocked " "$EVID/02-origin-requests.log" 2>/dev/null || echo 0)
+blocked_code=$(curl_mitm -o /dev/null -w '%{http_code}' "https://$TEST_HOST/blocked" 2>"$EVID/26-blocked.err" || true)
+blocked_after=$(grep -c " /blocked " "$EVID/02-origin-requests.log" 2>/dev/null || echo 0)
+if [ "$blocked_code" = "403" ] && [ "$blocked_before" = "$blocked_after" ]; then
+    result http_rule_reject=ok
+else
+    result http_rule_reject="code=$blocked_code upstream=$blocked_before->$blocked_after"
+fi
 
 # 5) 流式响应（chunked / SSE 同形）
 stream_body=$(curl_mitm "https://$TEST_HOST/stream" 2>"$EVID/24-stream.err" || true)

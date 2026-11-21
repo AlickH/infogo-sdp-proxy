@@ -1127,6 +1127,9 @@ Map Local（命中就回本地内容，不建上游）
 | 并发 8 条 HTTPS | ✅ 8/8 200，抓包 15 条记录（事务存储/抓包写入并发安全） |
 | chunked/流式响应（SSE 同形） | ✅ 3 个事件块完整到达 |
 | WebSocket 升级 + 回显 | ✅ `101 Switching Protocols`，文本帧回显 `WS-OK` |
+| 请求头改写 | ✅ 源站日志看到 `X-Mitm-E2E-Request: 1` |
+| HTTP 规则 REJECT | ✅ 403，且源站没有收到该请求（不建上游连接） |
+| 抓包落盘 | ✅ 17 条（含 REJECT 事务） |
 
 VM 里踩到并修掉的产品 bug：
 
