@@ -786,6 +786,7 @@ URL-REGEX,^https://example\.com/(ad|track),DIRECT
 | QUIC/HTTP3 | 对 MITM host 阻断，逼回 TCP；不做 h3 MITM |
 | L3 隧道（WG/TS/ZeroTier/OpenVPN/MASQUE） | 无流接口；连接级 bypass |
 | SOCKS5 入口 | 没有 HTTP 语义；不做 UA/URL 规则 |
+| WebSocket / SSE 升级 | 未在 VM 里验证（引擎对 101 之后按原始字节透传，逻辑上支持，但没测试） |
 | h2-only 客户端（首期） | 用 `MSG_PEEK` 读到 ALPN 后**透传**（不消费字节）——已实现，见 `decideInterception` |
 | 非标准端口 HTTP | 需 `force-http-engine-hosts`；否则按 raw TCP |
 | 裸 IP + 无 SNI | 用 IP SAN 或 bypass；不猜域名 |
@@ -1121,6 +1122,10 @@ Map Local（命中就回本地内容，不建上游）
 | 响应头改写（客户端看到 `X-Mitm-E2E: yes`） | ✅ |
 | 抓包落盘 3 条（body/头/notes 完整） | ✅ |
 | 系统代理入口（`curl -x 127.0.0.1:11096`） | ✅ 200，抓包里也有一条 `/sysproxy` 记录 |
+| 大 body（200KB）完整性 | ✅ 客户端 sha256 与源站 `X-Sha256` 一致 |
+| POST 300KB 上传 | ✅ 源站回显 `len=300000 sha=…` 一致 |
+| gzip 响应透传 | ✅ 客户端解压后内容正确（引擎原样转发，不解压） |
+| 并发 8 条 HTTPS | ✅ 8/8 200，抓包 15 条记录（事务存储/抓包写入并发安全） |
 
 VM 里踩到并修掉的产品 bug：
 
@@ -1134,6 +1139,12 @@ VM 里踩到并修掉的产品 bug：
    再包回 `ProxyStream`，`ProxyStream→ByteStream→ProxyStream` 两层适配把数据卡住。
    改成「与 TUN 路径一致」：先规划出口（`plan`），MITM 上游直接拿原生 dialer 的
    `ProxyStream`；两条路径共用同一份出口规划，避免规则判定各自演化。
+
+5. **大 body / `Expect: 100-continue` 死锁**：引擎原来「先读完响应头，再搬
+   剩余请求 body」。大 POST 时客户端等上游 `100 Continue`、上游等 body，
+   互相卡死（VM 表现为 `Empty reply from server`）。修成两个方向并发推进：
+   请求方向起 upload pump，主流程读响应头（**1xx 临时响应原样转给客户端后
+   继续读下一个头**），响应方向再 pump 回来。
 
 环境坑（写进脚本注释）：VM 自带 Python 3.9/LibreSSL 2.8 当 HTTPS 服务端时
 **ECDSA 证书握手直接 alert handshake_failure**，测试源站改用 RSA 2048 + TLS1.2；

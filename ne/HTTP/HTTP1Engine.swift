@@ -277,8 +277,25 @@ enum HTTP1Engine {
             return
         }
 
-        // 5. 先读响应头：最近请求列表要状态码/Content-Type，body 策略也要
-        // 知道长度。转发仍然是原始字节——首期不做 body 改写，不需要重新分帧。
+        // 5. 请求体和响应头必须**并发**推进。
+        //
+        // 大 body 或 `Expect: 100-continue` 时：客户端要等上游的 100 才发 body，
+        // 上游要等 body 才回最终响应。先读完响应头再搬 body 会互相卡死
+        // （VM 里表现为 POST 300KB 收到 Empty reply）。
+        let uploadCounter = ByteCounter()
+        let uploadPump = Task { () -> Void in
+            do {
+                while let data = try await client.receive(64 * 1024) {
+                    try await server.send(data)
+                    uploadCounter.addUp(UInt64(data.count))
+                    requestBodyBuffer?.append(data)
+                }
+            } catch {
+                options.log("客户端→上游中断：\(error)")
+            }
+            await server.closeWrite()
+        }
+
         let (responseHead, headBytesDown, responseBodyPrefix) = await readAndForwardResponseHead(
             client: client, server: server, rewrites: responseHeaderRules,
             onFirstByte: {
@@ -290,12 +307,27 @@ enum HTTP1Engine {
             responseBodyBuffer.append(responseBodyPrefix)
         }
 
-        // 6. 双向搬运剩余字节（客户端可能还在发 POST body）。
-        let (bytesUp, bytesDown) = await relayBoth(
-            client: client, server: server,
-            onUp: { data in requestBodyBuffer?.append(data) },
-            onDown: { data in responseBodyBuffer?.append(data) },
-            log: options.log)
+        // 6. 上游→客户端。请求方向由 uploadPump 并行推进。
+        let downloadCounter = ByteCounter()
+        do {
+            while let data = try await server.receive(64 * 1024) {
+                try await client.send(data)
+                downloadCounter.addDown(UInt64(data.count))
+                responseBodyBuffer?.append(data)
+            }
+        } catch {
+            options.log("上游→客户端中断：\(error)")
+        }
+        await client.closeWrite()
+        // 响应已发完，先关客户端让 uploadPump 的 receive 立刻返回，再等它收尾，
+        // 这样事务里的请求字节/body 不会漏记（竞态）。
+        client.cancel()
+        uploadPump.cancel()
+        _ = await uploadPump.value
+        server.cancel()
+        let bytesUp = uploadCounter.totals().up
+        let bytesDown = downloadCounter.totals().down
+
         if let transactionID {
             let snapshot = responseHead.map {
                 HTTPTransaction.Response(status: $0.status,
@@ -340,6 +372,8 @@ enum HTTP1Engine {
         log: @escaping @Sendable (String) -> Void)
         async -> (head: HTTP1ResponseHead?, bytesDown: UInt64, bodyPrefix: Data) {
         var buffer = Data()
+        // 已转发给客户端的临时响应字节（1xx），最终返回时要算进 bytesDown。
+        var forwardedBytes: UInt64 = 0
         while true {
             let chunk: Data?
             do {
@@ -352,9 +386,9 @@ enum HTTP1Engine {
                 // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
                 if !buffer.isEmpty {
                     try? await client.send(buffer)
-                    return (nil, UInt64(buffer.count), Data())
+                    return (nil, forwardedBytes + UInt64(buffer.count), Data())
                 }
-                return (nil, 0, Data())
+                return (nil, forwardedBytes, Data())
             }
             if buffer.isEmpty { onFirstByte() }
             buffer.append(chunk)
@@ -366,6 +400,22 @@ enum HTTP1Engine {
                 try? await client.send(buffer)
                 return (nil, UInt64(buffer.count), Data())
             case .response(let head):
+                // 1xx 是**临时响应**，不是最终响应。最典型的是 100 Continue：
+                // 客户端（curl 传大 body 时）会等它才继续发 body。必须原样转给
+                // 客户端，然后接着读下一个响应头；当成最终响应处理会让
+                // 「客户端等 100 / 引擎等 body」互相卡死，客户端最终收到空响应。
+                if head.status >= 100 && head.status < 200 {
+                    let interim = buffer
+                    buffer.removeAll()
+                    do {
+                        try await client.send(interim)
+                        forwardedBytes += UInt64(interim.count)
+                    } catch {
+                        log("转发临时响应失败：\(error)")
+                        return (nil, forwardedBytes, Data())
+                    }
+                    continue
+                }
                 let bodyPrefix = buffer.count > head.headLength
                     ? buffer.subdata(in: head.headLength..<buffer.count)
                     : Data()
@@ -391,11 +441,12 @@ enum HTTP1Engine {
                         let headData = finalHead.serialized()
                         try await client.send(headData)
                         if !bodyPrefix.isEmpty { try await client.send(bodyPrefix) }
-                        return (finalHead, UInt64(headData.count + bodyPrefix.count),
+                        return (finalHead,
+                                forwardedBytes + UInt64(headData.count + bodyPrefix.count),
                                 bodyPrefix)
                     }
                     try await client.send(buffer)
-                    return (finalHead, UInt64(buffer.count), bodyPrefix)
+                    return (finalHead, forwardedBytes + UInt64(buffer.count), bodyPrefix)
                 } catch {
                     log("转发响应头失败：\(error)")
                     return (finalHead, 0, Data())

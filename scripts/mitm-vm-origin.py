@@ -6,9 +6,12 @@
 
 用法：python3 mitm-vm-origin.py 18443 cert.pem key.pem [logfile]
 """
+import gzip
+import hashlib
 import http.server
 import ssl
 import sys
+from urllib.parse import urlparse
 
 
 def main():
@@ -17,24 +20,54 @@ def main():
     log_path = sys.argv[4] if len(sys.argv) > 4 else ""
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
+        def _record(self):
             if log_path:
                 with open(log_path, "a") as fh:
                     fh.write(f"{self.command} {self.path} "
+                             f"len={self.headers.get('Content-Length') or 0} "
                              f"hdr={self.headers.get('X-Mitm-E2E-Request') or '-'}\n")
-            body = ("SDP-ORIGIN path=" + self.path
-                    + " hdr=" + (self.headers.get("X-Mitm-E2E-Request") or "-")).encode()
+
+        def _send(self, body, content_type="text/plain; charset=utf-8", extra=None):
             self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("X-Origin", "yes")
+            for name, value in (extra or {}).items():
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            self._record()
+            parsed = urlparse(self.path)
+            if parsed.path == "/large":
+                # 大 body：客户端按 X-Sha256 校验完整性
+                size = int(parsed.query.split("size=")[-1]) if "size=" in parsed.query else 200_000
+                body = (b"0123456789abcdef" * (size // 16 + 1))[:size]
+                self._send(body, extra={"X-Sha256": hashlib.sha256(body).hexdigest()})
+                return
+            if parsed.path == "/gzip":
+                raw = b"GZIP-OK " * 2000
+                body = gzip.compress(raw)
+                self._send(body, extra={"Content-Encoding": "gzip",
+                                        "X-Uncompressed": str(len(raw))})
+                return
+            self._send(("SDP-ORIGIN path=" + self.path
+                        + " hdr=" + (self.headers.get("X-Mitm-E2E-Request") or "-")).encode())
+
+        def do_POST(self):
+            self._record()
+            length = int(self.headers.get("Content-Length") or 0)
+            data = self.rfile.read(length) if length else b""
+            digest = hashlib.sha256(data).hexdigest()
+            self._send(("SDP-ECHO len=" + str(len(data)) + " sha=" + digest).encode())
+
         def log_message(self, *args):
             pass
 
-    server = http.server.HTTPServer(("127.0.0.1", port), Handler)
+    # ThreadingHTTPServer：并发场景下串行服务器会把请求排队到超时，
+    # 会污染「并发 8 条」的验收结论。
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     # VM 里的 Python 是 macOS 自带的 3.9（LibreSSL 2.8）。它对 TLS 1.3 的

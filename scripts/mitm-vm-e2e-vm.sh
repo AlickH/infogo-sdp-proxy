@@ -237,6 +237,53 @@ proxy_code=$(curl -x http://127.0.0.1:11096 --cacert "$CA" --max-time 30 -sS \
 result sysproxy_status="$proxy_code"
 
 grep -aE "\[mitm\]|\[timing\]|SOCKS|socks" "$GROUP/sdpne.log" | tail -40 > "$EVID/15b-ne-after-proxy.txt" 2>&1 || true
+
+log "== 11.5 长尾场景（大 body / POST / gzip / 并发）=="
+# 1) 大 body：完整性用源站给的 X-Sha256 校验
+curl_mitm -D "$EVID/20-large-head.txt" -o "$EVID/20-large.bin" \
+    "https://$TEST_HOST/large?size=200000" 2>"$EVID/20-large.err"
+expected=$(grep -i "x-sha256:" "$EVID/20-large-head.txt" | awk '{print $2}' | tr -d '\r')
+actual=$(shasum -a 256 "$EVID/20-large.bin" | awk '{print $1}')
+if [ "$expected" = "$actual" ] && [ -n "$expected" ]; then
+    result large_body_integrity=ok
+else
+    result large_body_integrity="mismatch expected=$expected actual=$actual"
+fi
+
+# 2) POST 300KB：源站回显长度与 sha，证明请求 body 被完整转发
+head -c 300000 /dev/urandom > "$WORK/upload.bin"
+upload_sha=$(shasum -a 256 "$WORK/upload.bin" | awk '{print $1}')
+upload_body=$(curl_mitm -X POST --data-binary "@$WORK/upload.bin" \
+    "https://$TEST_HOST/echo" 2>"$EVID/21-upload.err")
+echo "$upload_body" > "$EVID/21-upload.txt"
+if [ "$upload_body" = "SDP-ECHO len=300000 sha=$upload_sha" ]; then
+    result post_body_forward=ok
+else
+    result post_body_forward="mismatch $upload_body"
+fi
+
+# 3) gzip：客户端解压后内容正确（引擎不解除压缩，原样转发）
+gzip_body=$(curl_mitm --compressed "https://$TEST_HOST/gzip" 2>"$EVID/22-gzip.err" || true)
+if printf '%s' "$gzip_body" | head -c 8 | grep -q "GZIP-OK"; then
+    result gzip_passthrough=ok
+else
+    result gzip_passthrough="mismatch ${#gzip_body} bytes"
+fi
+
+# 4) 并发 8 条：验证 MITM 服务端/事务存储/抓包写入的并发安全
+: > "$EVID/23-concurrent-codes.txt"
+# 只等 curl：脚本里 origin/relay 也是后台进程，裸 wait 会一直等到它们退出。
+CURL_PIDS=()
+for i in $(seq 1 8); do
+    curl --cacert "$CA" --max-time 30 -sS -o /dev/null \
+        -w "%{http_code}\n" "https://$TEST_HOST/hello?i=$i" \
+        >> "$EVID/23-concurrent-codes.txt" 2>/dev/null &
+    CURL_PIDS+=($!)
+done
+for pid in "${CURL_PIDS[@]}"; do wait "$pid"; done
+ok_count=$(grep -c "^200$" "$EVID/23-concurrent-codes.txt" || true)
+if [ "$ok_count" = "8" ]; then result concurrent_8_ok=ok; else result concurrent_8_ok="$ok_count/8"; fi
+
 log "== 12. 抓包落盘 =="
 python3 - "$DATA/mitm-capture" > "$EVID/16-capture.txt" 2>&1 <<'PY'
 import glob, json, os, sys
