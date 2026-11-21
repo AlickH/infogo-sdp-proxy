@@ -238,6 +238,19 @@ struct MITMDataPathSelfTest {
             }
             let files = (try? FileManager.default.contentsOfDirectory(atPath: sessionDir.path)) ?? []
             check("会话目录含 meta.json", files.contains("meta.json"), "\(files)")
+
+            // HAR 导出走读侧 API（主 App 的抓包页用的就是这条路），
+            // 顺带确认 body 也进了 HAR。
+            let details = CaptureReader.details(in: sessionDir)
+            let har = HARExport.export(details: details)
+            let harJSON = (try? JSONSerialization.jsonObject(with: har)) as? [String: Any]
+            let entries = (harJSON?["log"] as? [String: Any])?["entries"] as? [[String: Any]]
+            check("HAR 导出行数", entries?.count == 3, "count=\(entries?.count ?? -1)")
+            let hasBody = entries?.contains { entry in
+                ((entry["response"] as? [String: Any])?["content"] as? [String: Any])?["text"]
+                    != nil
+            } ?? false
+            check("HAR 含响应 body", hasBody)
         }
 
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")

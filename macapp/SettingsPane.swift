@@ -87,6 +87,33 @@ struct SettingsPane: View {
             }
 
             Section {
+                Button {
+                    nav.push(.capture)
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "square.stack.3d.down.right")
+                            .frame(width: 20)
+                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("解密抓包")
+                                .font(.system(size: 12))
+                            Text("浏览解密的请求、响应头与 body，导出 HAR")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("抓包记录")
+            }
+
+            Section {
                 Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("解密名单")

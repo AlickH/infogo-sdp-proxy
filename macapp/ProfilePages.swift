@@ -12,6 +12,8 @@ enum ProfileRoute: Hashable {
     case dns
     /// GeoIP 数据库设置：更新、自定义来源、自动刷新。
     case geoip
+    /// 解密抓包：浏览 MITM 落盘会话、导出 HAR。
+    case capture
 }
 
 /// 主窗口的导航栈。设置页与列表页都要往里 push，所以放到环境里。

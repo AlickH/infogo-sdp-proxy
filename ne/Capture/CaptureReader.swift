@@ -71,6 +71,22 @@ struct CaptureRecord: Codable, Equatable {
 }
 
 /// 一条记录的完整详情（头 + 可选 body 字节）。
+/// 会话的**读侧投影**：只解界面需要的字段。
+///
+/// 写侧 `CaptureSessionMeta` 还带限额等运行态信息；界面不需要，也不必让主 App
+/// 依赖写侧的整套类型。多出来的 JSON 字段会被 Codable 忽略。
+struct CaptureSessionSummary: Codable, Equatable, Identifiable {
+    let name: String
+    let startedAt: Date
+    var endedAt: Date?
+    var endReason: String?
+    var requestCount: Int
+    var bytes: UInt64
+    var filteredCount: Int
+
+    var id: String { name }
+}
+
 struct CaptureDetail {
     let record: CaptureRecord
     var headers: StoredHeaders?
@@ -98,6 +114,41 @@ enum CaptureReader {
     ///
     /// 正在写入的会话也能读：只取已经落盘完整的条目，坏文件跳过而不是
     /// 让整个列表失败（用户至少要能看到能看的部分）。
+    /// 列出根目录下的所有会话，最新的在前。
+    static func sessions(root: URL) -> [CaptureSessionSummary] {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var sessions: [CaptureSessionSummary] = []
+        for name in entries {
+            let metaURL = root.appendingPathComponent(name).appendingPathComponent("meta.json")
+            guard let data = try? Data(contentsOf: metaURL),
+                  var summary = try? decoder.decode(CaptureSessionSummary.self, from: data)
+            else { continue }
+            summary.endReason = CapturedEndReason.decode(summary.endReason)
+            sessions.append(summary)
+        }
+        return sessions.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// 把 meta.json 里 encoded 的结束原因映射成中文说明。
+    ///
+    /// 写侧是枚举原始值（`stopped` / `limit-requests` …）；映射放在读侧，
+    /// 避免界面各自硬编码一遍。
+    enum CapturedEndReason {
+        static func decode(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            switch raw {
+            case "stopped": return "手动结束"
+            case "limit-requests": return "达到条数上限"
+            case "limit-bytes": return "达到体积上限"
+            case "limit-seconds": return "达到时长上限"
+            case "crashed": return "进程退出"
+            default: return raw
+            }
+        }
+    }
+
     static func records(in sessionDirectory: URL) -> [CaptureRecord] {
         let files = (try? FileManager.default.contentsOfDirectory(atPath: sessionDirectory.path))
             ?? []

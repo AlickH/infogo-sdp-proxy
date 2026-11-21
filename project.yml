@@ -102,6 +102,7 @@ targets:
       - path: "macapp/Core/SharedStore.swift"
       - path: "macapp/Core/MITMCA.swift"
       - path: "macapp/Core/MITMSettings.swift"
+      - path: "macapp/CapturePane.swift"
       - path: "macapp/Core/SharedToken.swift"
       - path: "macapp/SnapshotTour.swift"
       - path: "macapp/Core/Streams.swift"

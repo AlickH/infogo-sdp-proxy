@@ -38,6 +38,88 @@ enum HARExport {
             ?? Data("{\"log\":{\"version\":\"1.2\",\"entries\":[]}}".utf8)
     }
 
+    /// 从磁盘会话导出 HAR（主 App 的抓包页用）。
+    ///
+    /// 与 `export(_ transactions:)` 的区别：这条路的数据源是落盘记录，
+    /// 头/body 通过 `CaptureReader` 读回，所以导出的依旧是**脱敏后**的内容。
+    static func export(details: [CaptureDetail],
+                       creatorName: String = "SDP",
+                       creatorVersion: String = "1.0") -> Data {
+        let entries = details.map { self.entry($0) }
+        let log: [String: Any] = [
+            "version": "1.2",
+            "creator": ["name": creatorName, "version": creatorVersion],
+            "entries": entries,
+        ]
+        let root: [String: Any] = ["log": log]
+        return (try? JSONSerialization.data(withJSONObject: root,
+                                            options: [.prettyPrinted, .sortedKeys]))
+            ?? Data("{\"log\":{\"version\":\"1.2\",\"entries\":[]}}".utf8)
+    }
+
+    private static func entry(_ detail: CaptureDetail) -> [String: Any] {
+        let record = detail.record
+        let url = "\(record.scheme)://\(record.host)"
+            + (record.port == 443 || record.port == 80 ? "" : ":\(record.port)")
+            + record.path
+        var request: [String: Any] = [
+            "method": record.method,
+            "url": url,
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": detail.headers?.request.map {
+                ["name": $0.name, "value": $0.value]
+            } ?? [],
+            "queryString": queryItems(url),
+            "headersSize": -1,
+            "bodySize": record.requestBody?.size ?? 0,
+        ]
+        if let body = detail.requestBodyText {
+            request["postData"] = ["mimeType": record.contentType ?? "application/octet-stream",
+                                   "text": body]
+        }
+        var content: [String: Any] = [
+            "size": record.responseBody?.size ?? 0,
+            "mimeType": record.contentType ?? "",
+        ]
+        if let text = detail.responseBodyText {
+            content["text"] = text
+        } else if let data = detail.responseBody, !data.isEmpty {
+            content["text"] = data.base64EncodedString()
+            content["encoding"] = "base64"
+        }
+        let response: [String: Any] = [
+            "status": record.status ?? 0,
+            "statusText": statusText(record.status),
+            "httpVersion": "HTTP/1.1",
+            "cookies": [],
+            "headers": detail.headers?.response.map {
+                ["name": $0.name, "value": $0.value]
+            } ?? [],
+            "content": content,
+            "redirectURL": "",
+            "headersSize": -1,
+            "bodySize": record.responseBody?.size ?? 0,
+        ]
+        let duration = record.durationMs ?? 0
+        let wait = record.ttfbMs ?? 0
+        var entry: [String: Any] = [
+            "startedDateTime": ISO8601DateFormatter().string(from: record.startedAt),
+            "time": duration,
+            "request": request,
+            "response": response,
+            "cache": [:],
+            "timings": [
+                "send": 0,
+                "wait": wait,
+                "receive": max(0, duration - wait),
+            ],
+        ]
+        if let rule = record.rule { entry["_rule"] = rule }
+        if let error = record.error { entry["_error"] = error }
+        return entry
+    }
+
     // MARK: - 单条
 
     private static func entry(_ transaction: HTTPTransaction,

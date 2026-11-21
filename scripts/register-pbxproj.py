@@ -115,32 +115,52 @@ def register(project_path, rel_paths, target, dry_run):
             name = attr(body, "path") or attr(body, "name") or comment
             group_by_name.setdefault(name, (start, end, object_id))
 
+    # 该 target 已经编译的 fileRef 集合：同一个文件可以同时属于多个 target，
+    # 幂等判断必须按 target 看，不能只看「文件引用是否存在」。
+    build_to_fileref = {}
+    for start, end, object_id, comment, body in blocks:
+        if attr(body, "isa") == "PBXBuildFile":
+            ref = ref_id(body, "fileRef")
+            if ref:
+                build_to_fileref[object_id] = ref
+    target_phase_id = target_sources[2]
+    target_build_ids = []
+    for start, end, object_id, comment, body in blocks:
+        if object_id == target_phase_id:
+            target_build_ids = id_list(body, "files")
+            break
+    target_files = {build_to_fileref[build_id]
+                    for build_id in target_build_ids if build_id in build_to_fileref}
+
     insertions = {"build": [], "fileref": [], "group": [], "sources": []}
     skipped = []
     for rel_path in rel_paths:
         filename = os.path.basename(rel_path)
         parent = os.path.basename(os.path.dirname(rel_path))
-        if filename in existing_paths:
+        file_id = existing_paths.get(filename) or stable_uuid(f"file:{rel_path}")
+        if file_id in target_files:
             skipped.append(rel_path)
             continue
-        if parent not in group_by_name:
+        needs_fileref = filename not in existing_paths
+        if needs_fileref and parent not in group_by_name:
             print(f"找不到分组 {parent}（文件 {rel_path}）", file=sys.stderr)
             return 2
-        file_id = stable_uuid(f"file:{rel_path}")
-        build_id = stable_uuid(f"build:{rel_path}")
-        if any(file_id == object_id for _, _, object_id, _, _ in blocks):
-            print(f"确定性 UUID 撞号：{file_id} 已存在（{rel_path}）", file=sys.stderr)
+        build_id = stable_uuid(f"build:{target}:{rel_path}")
+        if any(build_id == object_id for _, _, object_id, _, _ in blocks):
+            print(f"确定性 UUID 撞号：{build_id} 已存在（{rel_path}）", file=sys.stderr)
             return 2
 
         insertions["build"].append(
             f"\t\t{build_id} /* {filename} in Sources */ = "
             f"{{isa = PBXBuildFile; fileRef = {file_id} /* {filename} */; }};")
-        insertions["fileref"].append(
-            f"\t\t{file_id} /* {filename} */ = {{isa = PBXFileReference; "
-            f"lastKnownFileType = sourcecode.swift; path = {filename}; "
-            f'sourceTree = "<group>"; }};')
-        group_start, _, _ = group_by_name[parent]
-        insertions["group"].append((group_start, f"\t\t\t\t{file_id} /* {filename} */,"))
+        if needs_fileref:
+            insertions["fileref"].append(
+                f"\t\t{file_id} /* {filename} */ = {{isa = PBXFileReference; "
+                f"lastKnownFileType = sourcecode.swift; path = {filename}; "
+                f'sourceTree = "<group>"; }};')
+            group_start, _, _ = group_by_name[parent]
+            insertions["group"].append(
+                (group_start, f"\t\t\t\t{file_id} /* {filename} */,"))
         insertions["sources"].append(
             (target_sources[0], f"\t\t\t\t{build_id} /* {filename} in Sources */,"))
 

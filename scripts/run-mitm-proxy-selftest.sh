@@ -38,6 +38,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/CaptureFilter.swift \
     ne/Capture/CaptureSession.swift \
     ne/Capture/HARExport.swift \
+    ne/Capture/CaptureReader.swift \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
     Tools/MITMProxySelfTest.swift \

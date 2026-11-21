@@ -1,0 +1,345 @@
+import SwiftUI
+import AppKit
+
+/// 解密抓包：浏览 MITM 落盘会话、查看单条事务、导出 HAR。
+///
+/// ## 数据从哪来
+///
+/// 落盘会话由 NE 写在共享容器（`mitm-capture/<时间戳>/`），主 App 只读。
+/// 复用 `CaptureReader` 的读侧，不重新实现目录格式；头/body 的脱敏发生在
+/// 写入时，所以这里看到的、导出的都是脱敏后的内容。
+///
+/// ## 为什么不做「实时滚动」
+///
+/// 会话文件是按条追加的，边抓边读要处理半写状态。首期选择「刷新按钮 +
+/// 每次进入页面读一次」：抓包本来就是事后分析，实时性不是瓶颈；等有需求
+/// 再加文件监听，接口不用变。
+struct CapturePane: View {
+    @State private var sessions: [CaptureSessionSummary] = []
+    @State private var sessionName = ""
+    @State private var records: [CaptureRecord] = []
+    @State private var selection: Int?
+    @State private var detail: CaptureDetail?
+    @State private var notice: String?
+
+    private var root: URL? {
+        SharedStore.dataDirectory?.appendingPathComponent("mitm-capture", isDirectory: true)
+    }
+
+    private var sessionDirectory: URL? {
+        guard let root, !sessionName.isEmpty else { return nil }
+        return root.appendingPathComponent(sessionName, isDirectory: true)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if sessions.isEmpty {
+                emptyState
+            } else {
+                HSplitView {
+                    recordList
+                        .frame(minWidth: 340, idealWidth: 440)
+                    detailPane
+                        .frame(minWidth: 420)
+                }
+            }
+        }
+        .navigationTitle("解密抓包")
+        .onAppear { reloadSessions() }
+    }
+
+    // MARK: - 顶部
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Picker("会话", selection: $sessionName) {
+                ForEach(sessions) { session in
+                    Text(label(for: session)).tag(session.name)
+                }
+            }
+            .frame(maxWidth: 340)
+            .onChange(of: sessionName) { _, _ in loadRecords() }
+
+            if let summary = sessions.first(where: { $0.name == sessionName }) {
+                Text(summaryText(summary))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let notice {
+                Text(notice)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Button("刷新") { reloadSessions() }
+            Button("打开目录") { openSessionDirectory() }
+                .disabled(sessionDirectory == nil)
+            Button("导出 HAR") { exportHAR() }
+                .disabled(records.isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - 记录列表
+
+    private var recordList: some View {
+        List(records, id: \.sequence, selection: $selection) { record in
+            HStack(spacing: 10) {
+                Text(record.status.map(String.init) ?? "-")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(statusColor(record.status))
+                    .frame(width: 32, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(record.method) \(record.host)\(record.path)")
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(subtitle(record))
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Text(record.durationMs.map { "\($0)ms" } ?? "-")
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .tag(record.sequence)
+            .contentShape(Rectangle())
+        }
+        .onChange(of: selection) { _, _ in loadDetail() }
+        .overlay {
+            if records.isEmpty {
+                Text("这个会话没有记录")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func subtitle(_ record: CaptureRecord) -> String {
+        var parts = ["↗ \(byteText(record.bytesUp))", "↘ \(byteText(record.bytesDown))"]
+        if let rule = record.rule { parts.append(rule) }
+        if let error = record.error { parts.append("错误：\(error)") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - 详情
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let detail {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    detailHeader(detail)
+                    headerSection("请求头", detail.headers?.request ?? [])
+                    headerSection("响应头", detail.headers?.response ?? [])
+                    bodySection("请求 body", data: detail.requestBody,
+                                text: detail.requestBodyText,
+                                truncated: detail.record.requestBody?.truncated ?? false)
+                    bodySection("响应 body", data: detail.responseBody,
+                                text: detail.responseBodyText,
+                                truncated: detail.record.responseBody?.truncated ?? false)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            Text("选择左侧一条记录查看详情")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func detailHeader(_ detail: CaptureDetail) -> some View {
+        let record = detail.record
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("\(record.method) \(url(of: record))")
+                .font(.system(size: 12, weight: .semibold))
+                .textSelection(.enabled)
+            HStack(spacing: 10) {
+                if let status = record.status {
+                    Text("状态 \(status)").font(.system(size: 10))
+                }
+                if let duration = record.durationMs {
+                    Text("耗时 \(duration)ms").font(.system(size: 10))
+                }
+                if let ttfb = record.ttfbMs {
+                    Text("首字节 \(ttfb)ms").font(.system(size: 10))
+                }
+                if let type = record.contentType {
+                    Text(type).font(.system(size: 10))
+                }
+            }
+            .foregroundStyle(.secondary)
+            if let notes = record.notes, !notes.isEmpty {
+                Text(notes.joined(separator: " · "))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            if let error = record.error {
+                Text(error)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func headerSection(_ title: String, _ fields: [HeaderField]) -> some View {
+        if !fields.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 11, weight: .semibold))
+                ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(field.name + ":")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text(field.value)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bodySection(_ title: String, data: Data?,
+                             text: String?, truncated: Bool) -> some View {
+        if let data, !data.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(title).font(.system(size: 11, weight: .semibold))
+                    if truncated {
+                        Text("已截断").font(.system(size: 9)).foregroundStyle(.orange)
+                    }
+                }
+                if let text {
+                    Text(text)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("（二进制内容 \(byteText(data.count))，未在界面展开）")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    // MARK: - 空态
+
+    private var emptyState: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 28))
+                .foregroundStyle(.secondary)
+            Text("还没有抓包会话")
+                .font(.system(size: 12, weight: .semibold))
+            Text("在「设置 → HTTPS 解密（MITM）」里启用 MITM 与「落盘保存请求/响应内容」，\n然后访问一次命中解密名单的站点。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(40)
+    }
+
+    // MARK: - 动作
+
+    private func reloadSessions() {
+        guard let root else {
+            sessions = []
+            return
+        }
+        sessions = CaptureReader.sessions(root: root)
+        if !sessions.contains(where: { $0.name == sessionName }) {
+            sessionName = sessions.first?.name ?? ""
+        }
+        loadRecords()
+    }
+
+    private func loadRecords() {
+        guard let sessionDirectory else {
+            records = []
+            selection = nil
+            detail = nil
+            return
+        }
+        records = CaptureReader.records(in: sessionDirectory)
+            .sorted { $0.sequence < $1.sequence }
+        selection = records.first?.sequence
+        loadDetail()
+    }
+
+    private func loadDetail() {
+        guard let sessionDirectory, let selection,
+              let record = records.first(where: { $0.sequence == selection }) else {
+            detail = nil
+            return
+        }
+        detail = CaptureReader.detail(of: record, in: sessionDirectory)
+    }
+
+    private func openSessionDirectory() {
+        guard let sessionDirectory else { return }
+        NSWorkspace.shared.open(sessionDirectory)
+    }
+
+    private func exportHAR() {
+        guard let sessionDirectory, !records.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "sdp-capture-\(sessionName).har"
+        panel.allowedContentTypes = []
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let details = CaptureReader.details(in: sessionDirectory)
+        do {
+            try HARExport.export(details: details).write(to: url)
+            notice = "已导出 \(details.count) 条"
+        } catch {
+            notice = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - 格式化
+
+    private func label(for session: CaptureSessionSummary) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm:ss"
+        let time = formatter.string(from: session.startedAt)
+        return "\(time) · \(session.requestCount) 条"
+    }
+
+    private func summaryText(_ session: CaptureSessionSummary) -> String {
+        var parts = ["\(session.requestCount) 条", byteText(Int(session.bytes))]
+        if let reason = session.endReason { parts.append(reason) } else { parts.append("进行中") }
+        if session.filteredCount > 0 { parts.append("过滤 \(session.filteredCount)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func url(of record: CaptureRecord) -> String {
+        let port = (record.port == 443 || record.port == 80) ? "" : ":\(record.port)"
+        return "\(record.scheme)://\(record.host)\(port)\(record.path)"
+    }
+
+    private func statusColor(_ status: Int?) -> Color {
+        guard let status else { return .secondary }
+        switch status {
+        case 200..<300: return .green
+        case 300..<400: return .blue
+        case 400..<500: return .orange
+        default: return .red
+        }
+    }
+
+    private func byteText(_ bytes: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
+    }
+}
