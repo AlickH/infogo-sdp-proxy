@@ -1120,7 +1120,7 @@ Map Local（命中就回本地内容，不建上游）
 | URL 改写（源站收到改写后的 `/index.html`） | ✅ |
 | 响应头改写（客户端看到 `X-Mitm-E2E: yes`） | ✅ |
 | 抓包落盘 3 条（body/头/notes 完整） | ✅ |
-| 系统代理入口（`curl -x 127.0.0.1:11096`） | ❌ 502：上游 TLS 握手 12s 超时，待查（见下） |
+| 系统代理入口（`curl -x 127.0.0.1:11096`） | ✅ 200，抓包里也有一条 `/sysproxy` 记录 |
 
 VM 里踩到并修掉的产品 bug：
 
@@ -1129,6 +1129,11 @@ VM 里踩到并修掉的产品 bug：
 2. **先 peek 后回 SOCKS 成功 → 永远「未收到 ClientHello」**：hev 要收到 SOCKS
    成功才转发客户端字节，顺序必须是「回成功 → peek → 裁决」；
 3. 顺带修了 `socksSuccessSent` 的量：透传路径不能重复回 SOCKS 成功。
+
+4. **系统代理入口上游 TLS 12s 超时**：MITM 上游走 `openUpstream`（ByteStream）
+   再包回 `ProxyStream`，`ProxyStream→ByteStream→ProxyStream` 两层适配把数据卡住。
+   改成「与 TUN 路径一致」：先规划出口（`plan`），MITM 上游直接拿原生 dialer 的
+   `ProxyStream`；两条路径共用同一份出口规划，避免规则判定各自演化。
 
 环境坑（写进脚本注释）：VM 自带 Python 3.9/LibreSSL 2.8 当 HTTPS 服务端时
 **ECDSA 证书握手直接 alert handshake_failure**，测试源站改用 RSA 2048 + TLS1.2；

@@ -7,7 +7,7 @@ import Network
 ///
 /// 1. 客户端数据能从 NWConnection 流到 fd（MITM 侧读得到）；
 /// 2. fd 上的字节可以 `MSG_PEEK` 而不消费（接管裁决的前提）；
-/// 3. `FDByteStream` / `ByteStreamProxyStream` 两个适配层的收发与顺序。
+/// 3. `FDByteStream` 的收发。
 @main
 struct NWBridgeSelfTest {
     nonisolated(unsafe) static var passed = 0
@@ -81,38 +81,6 @@ struct NWBridgeSelfTest {
         let echoed = try? awaitReceive(fdStream)
         check("FDByteStream 收发", echoed == Data("DF".utf8),
               "\(String(describing: echoed))")
-
-        print("== ByteStreamProxyStream ==")
-        var fds: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
-            print("  FAIL  创建适配层测试 socketpair"); exit(1)
-        }
-        defer { Darwin.close(fds[0]); Darwin.close(fds[1]) }
-        let proxy = ByteStreamProxyStream(FDByteStream(fd: fds[0]))
-        defer { proxy.cancel() }
-
-        // 对端先写，适配层的 receive 必须拿到
-        writeAll(fds[1], Data("ADAPTER".utf8))
-        let receiveSemaphore = DispatchSemaphore(value: 0)
-        let received = MITMBox2<Data>()
-        proxy.receive(maximumLength: 4096) { data, _, error in
-            if let data { received.value = data }
-            _ = error
-            receiveSemaphore.signal()
-        }
-        receiveSemaphore.wait()
-        check("适配层 receive", received.value == Data("ADAPTER".utf8),
-              "\(String(describing: received.value))")
-
-        // 连续两次 send 必须按顺序落到对端
-        let firstSemaphore = DispatchSemaphore(value: 0)
-        let secondSemaphore = DispatchSemaphore(value: 0)
-        proxy.send(Data("ONE".utf8)) { _ in firstSemaphore.signal() }
-        proxy.send(Data("TWO".utf8)) { _ in secondSemaphore.signal() }
-        firstSemaphore.wait()
-        secondSemaphore.wait()
-        check("适配层 send 保序",
-              readFully(fds[1], count: 6) == Data("ONETWO".utf8))
 
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")

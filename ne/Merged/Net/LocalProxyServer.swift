@@ -272,13 +272,19 @@ final class LocalProxyServer: @unchecked Sendable {
                         dialUpstream: { upstreamHost, upstreamPort, override in
                             // 请求级规则写 DIRECT 时强制直连（绕过连接级策略）。
                             if override == "DIRECT" {
-                                let stream = try await opener.direct(host: upstreamHost,
+                                return try await opener.directStream(host: upstreamHost,
                                                                      port: upstreamPort)
-                                return ByteStreamProxyStream(stream)
                             }
-                            let stream = try await opener.openUpstream(
+                            // 具名策略优先用原生拨号器（与 TUN 路径一致），
+                            // 拿到的就是 ProxyStream，不经过 ByteStream 适配。
+                            if let override,
+                               DialerRegistry.shared.dialer(for: override) != nil {
+                                return try await opener.dialStreamProxy(
+                                    policy: override, host: upstreamHost,
+                                    port: upstreamPort)
+                            }
+                            return try await opener.openUpstreamStream(
                                 host: upstreamHost, port: upstreamPort, userAgent: ua)
-                            return ByteStreamProxyStream(stream)
                         })
                     if !ok {
                         Diag.log("proxy", "[CONNECT] MITM 接管失败 \(host):\(port)")
@@ -1082,8 +1088,17 @@ final class LocalProxyServer: @unchecked Sendable {
         return mitmRuntime
     }
 
-    private func openUpstream(host: String, port: UInt16,
-                              userAgent: String? = nil) async throws -> ByteStream {
+    /// 出口规划：只决定「走哪条出口」，不做拨号。
+    ///
+    /// 本地代理转发（ByteStream）与 MITM 上游（ProxyStream）共用这一份判定——
+    /// 两套各写一遍的话，规则一改就会出现「TUN 解密走 A 出口、系统代理走 B 出口」。
+    private enum UpstreamPlan {
+        case direct
+        case stream(policy: String)
+    }
+
+    private func plan(host: String, port: UInt16,
+                      userAgent: String?) async throws -> UpstreamPlan {
         // 1) UA 规则优先：它只有这条路径能判定。
         let (uaRules, engine, skip, directRoutes): ([UserAgentRules.Rule]?, RuleEngine?, [String], [String]) = {
             lock.lock(); defer { lock.unlock() }
@@ -1094,7 +1109,7 @@ final class LocalProxyServer: @unchecked Sendable {
         // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
         if Self.isSkipped(host, skipProxy: skip, directRoutes: directRoutes) {
             Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
-            return try await direct(host: host, port: port)
+            return .direct
         }
 
         if let uaRules,
@@ -1105,7 +1120,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 throw LocalProxyError.rejected
             case .direct:
                 Diag.log("proxy", "[UA规则] \(host):\(port) → 直连")
-                return try await direct(host: host, port: port)
+                return .direct
             case .tunnel:
                 Diag.log("proxy", "[UA规则] \(host):\(port) → 按规则选出口")
             }
@@ -1120,33 +1135,79 @@ final class LocalProxyServer: @unchecked Sendable {
         let ctx = MatchContext(destination: ip ?? 0,
                                port: port, domain: host, ipProtocol: 6,
                                realIP: ip)
-        guard let engine else {
-            return try await direct(host: host, port: port)
-        }
+        guard let engine else { return .direct }
         guard let matched = engine.matchedRule(for: ctx) else {
             // 未命中任何规则 → FINAL
-            guard let final = engine.finalOutbound else {
-                return try await direct(host: host, port: port)
-            }
-            return try await route(final, host: host, port: port)
+            guard let final = engine.finalOutbound else { return .direct }
+            return try Self.plan(for: final)
         }
-        return try await route(engine.outbound(for: matched), host: host, port: port)
+        return try Self.plan(for: engine.outbound(for: matched))
     }
 
-    private func route(_ outbound: Outbound, host: String, port: UInt16) async throws -> ByteStream {
+    private static func plan(for outbound: Outbound) throws -> UpstreamPlan {
         switch outbound {
         case .direct:
-            return try await direct(host: host, port: port)
+            return .direct
         case .reject:
             throw LocalProxyError.rejected
         case .stream(_, let policy):
-            // 流式代理：走统一的拨号接口，18 种协议都在这条路上
-            return try await dialStream(policy: policy, host: host, port: port)
+            return .stream(policy: policy)
         case .tunnel(let engine):
             // 隧道类引擎没有流式接口。让它的流量继续走 TUN（系统代理不覆盖
             // 这些网段），而不是在这里猜一个能用的连接方式。
-            Diag.log("proxy", "\(host):\(port) 归属隧道「\(engine.name)」，请由 TUN 处理")
+            Diag.log("proxy", "归属隧道「\(engine.name)」，请由 TUN 处理")
             throw LocalProxyError.needsTunnel
+        }
+    }
+
+    private func openUpstream(host: String, port: UInt16,
+                              userAgent: String? = nil) async throws -> ByteStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent) {
+        case .direct:
+            return try await direct(host: host, port: port)
+        case .stream(let policy):
+            return try await dialStream(policy: policy, host: host, port: port)
+        }
+    }
+
+    /// 与 `openUpstream` 同一判定，但直接返回 `ProxyStream`。
+    ///
+    /// MITM 的上游 TLS 只接受 ProxyStream；走 ByteStream 再包回去会多两层适配，
+    /// 真实环境里出现过「上游 TLS 握手 12s 超时」——数据被卡在适配层。
+    private func openUpstreamStream(host: String, port: UInt16,
+                                    userAgent: String? = nil) async throws -> ProxyStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent) {
+        case .direct:
+            return try await directStream(host: host, port: port)
+        case .stream(let policy):
+            return try await dialStreamProxy(policy: policy, host: host, port: port)
+        }
+    }
+
+    private func directStream(host: String, port: UInt16) async throws -> ProxyStream {
+        try await withCheckedThrowingContinuation { cont in
+            DirectEgress.dial(host: host, port: port, queue: .global()) { result in
+                cont.resume(with: result)
+            }
+        }
+    }
+
+    private func dialStreamProxy(policy: String, host: String, port: UInt16) async throws -> ProxyStream {
+        guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
+            Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
+            throw LocalProxyError.noDialer
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            dialer.connect(host: host, port: port, queue: .global()) { result in
+                switch result {
+                case .success(let stream):
+                    LatencyStore.shared.recordSuccess(policy)
+                    cont.resume(returning: stream)
+                case .failure(let error):
+                    LatencyStore.shared.recordFailure(policy)
+                    cont.resume(throwing: error)
+                }
+            }
         }
     }
 
