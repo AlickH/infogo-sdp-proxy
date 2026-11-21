@@ -128,6 +128,92 @@ final class MITMRuntime: @unchecked Sendable {
         return mitm.shouldIntercept(host: host, port: port)
     }
 
+    /// 接管前的最终裁决。
+    ///
+    /// `shouldIntercept` 只看目标域名（来自 fake-IP 反查）。真正的 TLS 能力
+    /// 要看客户端自己的 ClientHello：它可能只支持 h2、可能开了 ECH、可能根本
+    /// 不是 TLS。**用 `MSG_PEEK` 读，不消费字节**——裁决为透传时那些字节
+    /// 必须原样留给后续 relay，否则连接直接被削掉一段。
+    enum Decision: Equatable {
+        case intercept
+        case passthrough(String)
+
+        var isIntercept: Bool { self == .intercept }
+    }
+
+    /// 读一眼 ClientHello 再决定。超时/不完整一律按透传处理——宁可不解密，
+    /// 也不能让用户打不开网站。
+    ///
+    /// - Parameter timeout: 等首包的时间。取值要小（默认 0.5s）：这是在
+    ///   连接建立路径上，等太久会拖慢所有 HTTPS 连接的首字节。
+    func decideInterception(clientFD: Int32, host: String, port: UInt16,
+                            timeout: TimeInterval = 0.5) -> Decision {
+        guard tlsServer != nil else { return .passthrough("MITM 未启用") }
+        guard let data = Self.peekPrefix(clientFD: clientFD, timeout: timeout) else {
+            return .passthrough("未收到 ClientHello")
+        }
+        switch ClientHelloParser.parse(data) {
+        case .hello(let hello):
+            if hello.hasECH {
+                // ECH 隐藏真实 SNI，无法为未知域名签证书。
+                return .passthrough("ClientHello 带 ECH，看不到真实 SNI")
+            }
+            guard let sni = hello.serverName else {
+                return .passthrough("ClientHello 没有 SNI")
+            }
+            // 按 SNI 再确认一次：目标域名来自 fake-IP，SNI 才是客户端真正要
+            // 访问的主机。两者不一致时以 SNI 为准，避免解密不该解密的站点。
+            guard mitm.hostList.shouldIntercept(host: sni, port: port) else {
+                return .passthrough("SNI \(sni) 不在解密名单")
+            }
+            guard hello.supportsHTTP11 else {
+                let alpn = hello.alpn.isEmpty ? "无 ALPN" : hello.alpn.joined(separator: ",")
+                // 首期 MITM 只实现 HTTP/1.1 服务端；只给 h2 的客户端必须透传，
+                // 而不是被我们拒掉握手。
+                return .passthrough("客户端不支持 HTTP/1.1（ALPN=\(alpn)）")
+            }
+            return .intercept
+        case .needMore:
+            return .passthrough("ClientHello 未收全")
+        case .notClientHello:
+            return .passthrough("不是 TLS 连接")
+        case .malformed(let reason):
+            return .passthrough("ClientHello 无法解析：\(reason)")
+        }
+    }
+
+    /// 用 `MSG_PEEK` 读连接开头的字节，读完不消费。
+    ///
+    /// 只读到能判断出结果为止；上限 16 KiB（SNI/ALPN 在 ClientHello 前部，
+    /// 后量子 key share 会把整体撑大，但扩展区仍在前面）。
+    private static func peekPrefix(clientFD: Int32, timeout: TimeInterval) -> Data? {
+        let deadline = Date().addingTimeInterval(timeout)
+        let bufferSize = 16 * 1024
+        while true {
+            var buffer = [UInt8](repeating: 0, count: bufferSize)
+            let count = recv(clientFD, &buffer, buffer.count, MSG_PEEK | MSG_DONTWAIT)
+            if count > 0 {
+                let data = Data(buffer[0..<count])
+                // 已经有结论（或明显不够）就返回；needMore 继续等更多字节。
+                switch ClientHelloParser.parse(data) {
+                case .needMore:
+                    if data.count >= bufferSize { return data }
+                default:
+                    return data
+                }
+            } else if count == 0 {
+                return nil       // 对端已关闭
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                return count > 0 ? Data(buffer[0..<count]) : nil
+            }
+            var descriptor = pollfd(fd: clientFD, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&descriptor, 1, Int32(remaining * 1000))
+            if ready < 0, errno != EINTR { return nil }
+        }
+    }
+
     /// 跑完整 MITM 数据路径。返回 false 表示不应再走原路径（握手已消费字节）。
     ///
     /// - Parameter dialUpstream: 到目标 host:port 的**明文**字节流（DIRECT 或代理）。

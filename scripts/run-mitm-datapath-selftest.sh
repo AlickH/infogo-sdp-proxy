@@ -31,7 +31,10 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Proxy/Core/BoringTLSStream.swift \
     ne/MITM/MITMTLSStream.swift \
     ne/MITM/MITMInterceptor.swift \
+    ne/MITM/MITMRuntime.swift \
+    ne/MITM/MITMConfig.swift \
     ne/MITM/MITMHostList.swift \
+    ne/MITM/ClientHello.swift \
     ne/Merged/Rule/WildcardMatch.swift \
     ne/Merged/Rule/HTTPRuleEngine.swift \
     ne/HTTP/HTTP1Head.swift \
@@ -43,6 +46,8 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/HARExport.swift \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
+    ne/Capture/CaptureConfig.swift \
+    ne/Pipeline/RewriteConfig.swift \
     Tools/MITMDataPathSelfTest.swift \
     "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \

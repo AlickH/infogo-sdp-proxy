@@ -831,47 +831,58 @@ final class StreamProxyEngine: TunnelEngine {
         // 一旦进了 TLS 握手，客户端字节会被消费掉，失败也只能关闭连接，
         // 不能再回退成透传。
         if let mitm = mitmRuntime, mitm.shouldIntercept(host: host, port: port) {
-            _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-            let mitmHost = h?.domain ?? host
-            let policy = h?.policy
-            let realIP = h?.realIP
-            let net = directNetOptions
-            let engineName = name
-            let dial: @Sendable (String, UInt16) async throws -> ProxyStream = {
-                upstreamHost, upstreamPort in
-                if policy == Self.directPolicy {
-                    // DIRECT 必须用真实 IP：域名会走系统解析器，而它指向我们
-                    // 自己的 DNS 代理，会再绕回 utun。
-                    let dialHost = realIP ?? upstreamHost
+            // 先读一眼 ClientHello 再决定：只支持 h2、带 ECH、或根本不是 TLS
+            // 的客户端必须原样透传。用 MSG_PEEK 读，不消费字节，所以透传时
+            // 后续 relay 从第一个字节开始搬。
+            let decision = mitm.decideInterception(clientFD: client, host: host, port: port)
+            if case .passthrough(let reason) = decision {
+                Diag.log("mitm", "\(name) 跳过 \(host):\(port)：\(reason)")
+                // 不 return：落到下面的既有拨号路径。
+            } else {
+                // 回 SOCKS 成功之后客户端才开始 TLS；此后的字节由拦截器消费，
+                // 失败也不再回退透传。
+                _ = send(client, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                let mitmHost = h?.domain ?? host
+                let policy = h?.policy
+                let realIP = h?.realIP
+                let net = directNetOptions
+                let engineName = name
+                let dial: @Sendable (String, UInt16) async throws -> ProxyStream = {
+                    upstreamHost, upstreamPort in
+                    if policy == Self.directPolicy {
+                        // DIRECT 必须用真实 IP：域名会走系统解析器，而它指向
+                        // 我们自己的 DNS 代理，会再绕回 utun。
+                        let dialHost = realIP ?? upstreamHost
+                        return try await withCheckedThrowingContinuation { continuation in
+                            DirectEgress.dial(host: dialHost, port: upstreamPort,
+                                              queue: .global(), net: net) { result in
+                                continuation.resume(with: result)
+                            }
+                        }
+                    }
+                    guard let native = DialerRegistry.shared.dialer(for: policy) else {
+                        throw DialerError.transport(
+                            "MITM 上游没有原生实现（策略 \(policy ?? "nil")）")
+                    }
                     return try await withCheckedThrowingContinuation { continuation in
-                        DirectEgress.dial(host: dialHost, port: upstreamPort,
-                                          queue: .global(), net: net) { result in
+                        native.connectTimed(host: upstreamHost, port: upstreamPort,
+                                            queue: .global(), timing: { _ in }) { result in
                             continuation.resume(with: result)
                         }
                     }
                 }
-                guard let native = DialerRegistry.shared.dialer(for: policy) else {
-                    throw DialerError.transport(
-                        "MITM 上游没有原生实现（策略 \(policy ?? "nil")）")
-                }
-                return try await withCheckedThrowingContinuation { continuation in
-                    native.connectTimed(host: upstreamHost, port: upstreamPort,
-                                        queue: .global(), timing: { _ in }) { result in
-                        continuation.resume(with: result)
+                let done = DispatchSemaphore(value: 0)
+                Task { [mitmHost] in
+                    let ok = await mitm.intercept(clientFD: client, host: mitmHost,
+                                                  port: port, dialUpstream: dial)
+                    if !ok {
+                        Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
                     }
+                    done.signal()
                 }
+                done.wait()
+                return
             }
-            let done = DispatchSemaphore(value: 0)
-            Task { [mitmHost] in
-                let ok = await mitm.intercept(clientFD: client, host: mitmHost,
-                                              port: port, dialUpstream: dial)
-                if !ok {
-                    Diag.log("mitm", "\(engineName) 接管失败 \(mitmHost):\(port)")
-                }
-                done.signal()
-            }
-            done.wait()
-            return
         }
 
 

@@ -363,6 +363,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/Capture/HeaderStore.swift` | 头存储与脱敏：默认关闭、默认对 Authorization/Cookie/Set-Cookie 等替换为 `***`、超限整侧不存 | 同上 + 端到端自检（真实凭证头脱敏，导出无明文） |
 | `ne/MITM/MITMInterceptor.swift` | 数据路径：客户端 TLS → HTTP 引擎 → 上游 TLS（BoringTLS）→ 源站；`ProxyStream` → 引擎闭包流适配 | `run-mitm-datapath-selftest.sh`（11 项，两段真实 TLS） |
 | `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
+| `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
 | `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
@@ -774,7 +775,7 @@ URL-REGEX,^https://example\.com/(ad|track),DIRECT
 | QUIC/HTTP3 | 对 MITM host 阻断，逼回 TCP；不做 h3 MITM |
 | L3 隧道（WG/TS/ZeroTier/OpenVPN/MASQUE） | 无流接口；连接级 bypass |
 | SOCKS5 入口 | 没有 HTTP 语义；不做 UA/URL 规则 |
-| h2-only 客户端（首期） | 透传，不 MITM |
+| h2-only 客户端（首期） | 用 `MSG_PEEK` 读到 ALPN 后**透传**（不消费字节）——已实现，见 `decideInterception` |
 | 非标准端口 HTTP | 需 `force-http-engine-hosts`；否则按 raw TCP |
 | 裸 IP + 无 SNI | 用 IP SAN 或 bypass；不猜域名 |
 | 按进程归因 | packet tunnel 没有 PID；需要 `NEFilterDataProvider` 或别的机制，首期不做 |
@@ -947,6 +948,21 @@ P0 先做三个 spike，任何一个不通就先停下：
 
 - 上游证书校验不可跳过；CA 私钥不落日志。
 - 解析器 fuzz；超长 header/body；慢速攻击；正则回溯。
+
+**接管裁决（2026-11-21）**
+
+MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2、可能带 ECH、
+可能根本不是 TLS。进入 TLS 握手前用 `MSG_PEEK` 读一眼 ClientHello（**不消费
+字节**），不满足条件就原样透传：
+
+| 情况 | 处理 |
+|---|---|
+| SNI 有、ALPN 含 `http/1.1` | 接管 |
+| ALPN 只有 `h2` | 透传（首期没有 h2 服务端，不能把握手续掉） |
+| 带 ECH | 透传（看不到真实 SNI，无法签对应证书） |
+| 无 SNI | 透传 |
+| SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
+| 非 TLS / 首包超时 | 透传 |
 
 **数据面接入的验证边界（2026-11-21）**
 

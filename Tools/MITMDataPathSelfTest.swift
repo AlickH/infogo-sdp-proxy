@@ -148,6 +148,11 @@ struct MITMDataPathSelfTest {
             }
         }
 
+        print("== 接管裁决（MSG_PEEK，不消费字节） ==")
+        testDecision(workspace: workspace, certPEM: caPEM,
+                     certPath: workspace.root.appendingPathComponent("mitm-ca.pem").path,
+                     keyPath: workspace.root.appendingPathComponent("mitm-ca-key.pem").path)
+
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
         exit(failed == 0 ? 0 : 1)
@@ -297,6 +302,180 @@ print(json.dumps(out))
             for process in processes { process.terminate() }
             try? FileManager.default.removeItem(at: root)
         }
+    }
+
+    // MARK: - 接管裁决
+
+    /// 用 socketpair 模拟「客户端已发首包」：写进去，再对读端做裁决。
+    /// 裁决必须只读不消费——否则透传时连接会被削掉开头一段。
+    private static func testDecision(workspace: Workspace, certPEM: Data,
+                                     certPath: String, keyPath: String) {
+        // 运行时需要 PEM 文件路径；证书已写在 certPath，私钥这里补一份。
+        guard let ca = MITMTLSGenerateCA(nil) as? [String: Data],
+              let keyPEM = ca["keyDER"] != nil ? caPEMWithKey(ca) : nil,
+              let keyData = keyPEM as Data? else {
+            check("裁决用 CA 就绪", false)
+            return
+        }
+        let privateKeyPEM = keyData
+        _ = try? privateKeyPEM.write(to: URL(fileURLWithPath: keyPath))
+        _ = try? certPEM.write(to: URL(fileURLWithPath: certPath))
+
+        let cfg: [String: Any] = [
+            "mitm": [
+                "enabled": true,
+                "hostname": ["spike.example.com"],
+                "ca-cert-path": certPath,
+                "ca-key-path": keyPath,
+            ],
+        ]
+        let runtime = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
+                                  log: { _ in })
+        check("裁决运行时可用", runtime.isActive,
+              "\(runtime.issues.map(\.description))")
+        guard runtime.isActive else { return }
+
+        func decide(_ bytes: Data, host: String = "spike.example.com",
+                    expectConserved: Bool = true) -> MITMRuntime.Decision? {
+            var fds: [Int32] = [-1, -1]
+            guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
+            defer { close(fds[0]); close(fds[1]) }
+            _ = bytes.withUnsafeBytes { raw in
+                send(fds[0], raw.baseAddress, bytes.count, 0)
+            }
+            let decision = runtime.decideInterception(clientFD: fds[1],
+                                                      host: host, port: 443,
+                                                      timeout: 0.2)
+            if expectConserved, !bytes.isEmpty {
+                var buffer = [UInt8](repeating: 0, count: bytes.count)
+                let got = recv(fds[1], &buffer, buffer.count, 0)
+                check("裁决不消费字节", got == bytes.count
+                        && Data(buffer[0..<max(0, got)]) == bytes)
+            }
+            return decision
+        }
+
+        // h1.1 → 接管
+        let h11 = buildClientHello(sni: "spike.example.com", alpn: ["http/1.1"])
+        if let decision = decide(h11) {
+            check("h1.1 客户端被接管", decision.isIntercept, "\(decision)")
+        } else {
+            check("h1.1 客户端被接管", false)
+        }
+
+        // 只给 h2 → 透传（首期没有 h2 服务端，必须回落而不是拒掉握手）
+        let h2 = buildClientHello(sni: "spike.example.com", alpn: ["h2"])
+        if let decision = decide(h2), case .passthrough(let reason) = decision {
+            check("仅 h2 客户端透传", reason.contains("HTTP/1.1"), reason)
+        } else {
+            check("仅 h2 客户端透传", false)
+        }
+
+        // ECH → 透传（看不到真实 SNI）
+        let ech = buildClientHello(sni: nil, alpn: ["http/1.1"], ech: true)
+        if let decision = decide(ech), case .passthrough(let reason) = decision {
+            check("ECH 客户端透传", reason.contains("ECH"), reason)
+        } else {
+            check("ECH 客户端透传", false)
+        }
+
+        // 没有 SNI → 透传
+        let noSNI = buildClientHello(sni: nil, alpn: ["http/1.1"])
+        if let decision = decide(noSNI), case .passthrough(let reason) = decision {
+            check("无 SNI 客户端透传", reason.contains("SNI"), reason)
+        } else {
+            check("无 SNI 客户端透传", false)
+        }
+
+        // SNI 不在名单 → 透传（目标域名可能来自 fake-IP，SNI 才是真的）
+        let otherSNI = buildClientHello(sni: "other.example.com", alpn: ["http/1.1"])
+        if let decision = decide(otherSNI), case .passthrough(let reason) = decision {
+            check("SNI 不在名单时透传", reason.contains("解密名单"), reason)
+        } else {
+            check("SNI 不在名单时透传", false)
+        }
+
+        // 明文 HTTP → 透传
+        let plain = Data("GET / HTTP/1.1\r\nHost: spike.example.com\r\n\r\n".utf8)
+        if let decision = decide(plain, expectConserved: true),
+           case .passthrough(let reason) = decision {
+            check("非 TLS 连接透传", reason.contains("不是 TLS"), reason)
+        } else {
+            check("非 TLS 连接透传", false)
+        }
+
+        // 没数据 → 超时后透传
+        if let decision = decide(Data(), expectConserved: false),
+           case .passthrough(let reason) = decision {
+            check("无首包超时透传", reason.contains("未收到"), reason)
+        } else {
+            check("无首包超时透传", false)
+        }
+    }
+
+    /// 从 CA 生成结果里还原私钥 PEM。MITMTLSGenerateCA 只返回 DER 私钥，
+    /// 裁决测试需要 PEM 给运行时读文件。
+    private static func caPEMWithKey(_ ca: [String: Data]) -> Data? {
+        guard let keyDER = ca["keyDER"] else { return nil }
+        let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
+                                                          .endLineWithLineFeed])
+        // i2d_PrivateKey 对 EC 私钥输出的是 SEC1（EC PRIVATE KEY），不是 PKCS#8；
+        // PEM 标签必须与内容匹配，否则 PEM_read_bio_PrivateKey 报 DECODE_ERROR。
+        return Data("-----BEGIN EC PRIVATE KEY-----\n\(base64)\n-----END EC PRIVATE KEY-----\n".utf8)
+    }
+
+    /// 手搓 ClientHello（与 run-mitm-selftest 里的构造器同形，测试专用）。
+    private static func buildClientHello(sni: String?, alpn: [String],
+                                         ech: Bool = false) -> Data {
+        var extensions = Data()
+        func tlsExtension(type: UInt16, body: Data) -> Data {
+            var out = Data([UInt8(type >> 8), UInt8(type & 0xff),
+                            UInt8(body.count >> 8), UInt8(body.count & 0xff)])
+            out.append(body)
+            return out
+        }
+        if let sni {
+            var entry = Data([0x00])
+            let name = Data(sni.utf8)
+            entry.append(contentsOf: [UInt8(name.count >> 8), UInt8(name.count & 0xff)])
+            entry.append(name)
+            var ext = Data([UInt8(entry.count >> 8), UInt8(entry.count & 0xff)])
+            ext.append(entry)
+            extensions.append(tlsExtension(type: 0x0000, body: ext))
+        }
+        if !alpn.isEmpty {
+            var list = Data()
+            for proto in alpn {
+                let bytes = Data(proto.utf8)
+                list.append(UInt8(bytes.count))
+                list.append(bytes)
+            }
+            var ext = Data([UInt8(list.count >> 8), UInt8(list.count & 0xff)])
+            ext.append(list)
+            extensions.append(tlsExtension(type: 0x0010, body: ext))
+        }
+        if ech {
+            extensions.append(tlsExtension(type: 0xfe0d,
+                                           body: Data(repeating: 0, count: 8)))
+        }
+        var body = Data([0x03, 0x03])
+        body.append(Data(repeating: 0, count: 32))
+        body.append(0x00)
+        body.append(contentsOf: [0x00, 0x02, 0x13, 0x01])
+        body.append(contentsOf: [0x01, 0x00])
+        body.append(contentsOf: [UInt8(extensions.count >> 8),
+                                 UInt8(extensions.count & 0xff)])
+        body.append(extensions)
+        var handshake = Data([0x01])
+        handshake.append(contentsOf: [UInt8((body.count >> 16) & 0xff),
+                                      UInt8((body.count >> 8) & 0xff),
+                                      UInt8(body.count & 0xff)])
+        handshake.append(body)
+        var record = Data([0x16, 0x03, 0x01,
+                           UInt8(handshake.count >> 8),
+                           UInt8(handshake.count & 0xff)])
+        record.append(handshake)
+        return record
     }
 
     // MARK: - 测试辅助
