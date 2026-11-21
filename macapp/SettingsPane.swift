@@ -17,6 +17,8 @@ struct SettingsPane: View {
     @State private var mitmEnabled = MITMSettings.isEnabled
     @State private var mitmHosts = MITMSettings.hostnameText
     @State private var mitmCapture = MITMSettings.isCaptureEnabled
+    @State private var rewriteText = MITMSettings.rewriteText
+    @State private var rewriteError: String?
 
     var body: some View {
         Form {
@@ -74,6 +76,7 @@ struct SettingsPane: View {
                     mitmEnabled = MITMSettings.isEnabled
                     mitmHosts = MITMSettings.hostnameText
                     mitmCapture = MITMSettings.isCaptureEnabled
+                    rewriteText = MITMSettings.rewriteText
                 }
                 if let caError {
                     Text(caError)
@@ -128,6 +131,23 @@ struct SettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("改写规则（JSON 数组）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $rewriteText)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 96)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"[{"type":"url","match":"^https://a\.com/x$","replace":"https://b.com/y","hosts":["a.com"]}]"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    if let rewriteError {
+                        Text(rewriteError)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                    }
+                }
                 Button("应用 MITM 设置") { applyMITMSettings() }
             } header: {
                 Text("解密范围")
@@ -234,8 +254,15 @@ struct SettingsPane: View {
     }
 
     private func applyMITMSettings() {
+        // 改写规则是 JSON：语法错了就不下发（否则会出现「配了但没生效」）。
+        let parsed = MITMSettings.parseRewrites()
+        if let error = parsed.error {
+            rewriteError = error
+            return
+        }
+        rewriteError = nil
         MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
-                          capture: mitmCapture)
+                          capture: mitmCapture, rewriteText: rewriteText)
         // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
         MergedTunnel.shared.refreshMITMConfig()
         caStatus = MITMCA.status()

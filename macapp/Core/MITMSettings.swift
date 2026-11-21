@@ -15,6 +15,7 @@ enum MITMSettings {
         static let enabled = "mitm.enabled"
         static let hostnames = "mitm.hostnames"
         static let capture = "mitm.capture"
+        static let rewrite = "mitm.rewrite"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
@@ -40,10 +41,51 @@ enum MITMSettings {
         UserDefaults.standard.bool(forKey: Key.capture)
     }
 
-    static func save(enabled: Bool, hostnameText: String, capture: Bool) {
+    /// 改写规则的 JSON 原文。
+    ///
+    /// 为什么不发明一种行语法：规则里同时有正则、替换模板和 host 列表，
+    /// 自定义分隔符迟早和用户的正则冲突。JSON 直接对应 NE 侧的
+    /// `[[String: Any]]`，解析失败还能给出准确错误位置。
+    static var rewriteText: String {
+        UserDefaults.standard.string(forKey: Key.rewrite) ?? ""
+    }
+
+    /// 解析改写规则。返回 nil 表示没配；返回 (nil, 错误) 表示 JSON 不合法。
+    static func parseRewrites() -> (rules: [[String: Any]]?, error: String?) {
+        let text = rewriteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return (nil, nil) }
+        guard let data = text.data(using: .utf8) else {
+            return (nil, "文本编码无效")
+        }
+        do {
+            let value = try JSONSerialization.jsonObject(with: data)
+            guard let list = value as? [[String: Any]] else {
+                return (nil, "顶层必须是数组，元素是对象")
+            }
+            for (index, rule) in list.enumerated() {
+                guard let type = rule["type"] as? String, !type.isEmpty else {
+                    return (nil, "第 \(index + 1) 条缺少 type")
+                }
+                guard let match = rule["match"] as? String, !match.isEmpty else {
+                    return (nil, "第 \(index + 1) 条缺少 match")
+                }
+                let regex = try? NSRegularExpression(pattern: match)
+                guard regex != nil || type == "map-local" else {
+                    return (nil, "第 \(index + 1) 条的 match 不是合法正则")
+                }
+            }
+            return (list, nil)
+        } catch {
+            return (nil, "JSON 解析失败：\(error.localizedDescription)")
+        }
+    }
+
+    static func save(enabled: Bool, hostnameText: String, capture: Bool,
+                     rewriteText: String) {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
         defaults.set(capture, forKey: Key.capture)
+        defaults.set(rewriteText, forKey: Key.rewrite)
     }
 }

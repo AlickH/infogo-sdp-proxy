@@ -143,6 +143,13 @@ final class MergedTunnel: @unchecked Sendable {
             "enabled": MITMSettings.isEnabled,
             "hostname": MITMSettings.hostnames,
         ]
+        // 改写规则：JSON 原文解析后直接给 NE；解析失败时不写（界面会提示），
+        // 避免把一个「看起来配了、实际没生效」的配置下发下去。
+        if let rules = MITMSettings.parseRewrites().rules {
+            out["rewrite"] = rules
+        } else {
+            out["rewrite"] = []
+        }
         out["capture"] = MITMSettings.isCaptureEnabled
             ? ["enabled": true,
                "limits": ["seconds": 900, "requests": 500, "bytes": 100 * 1024 * 1024],

@@ -367,6 +367,8 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
 | CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时，用共享容器的 `mitm/` 目录自动生成 CA（私钥 0600）；半边缺失时整对重生成 | datapath 自检 7 项（生成/复用/重生成/权限） |
 | 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
+| 抓包页 | 主 App `CapturePane`：会话选择、记录列表、详情（头/body/规则/耗时）、打开目录、导出 HAR；设置页入口 | `xcodebuild` 通过；HAR 导出走读侧 API，datapath 自检断言导出行数与 body |
+| 改写规则配置 | 设置页 JSON 编辑器 → `MITMSettings.parseRewrites()` 校验（JSON 结构 + 正则合法性）→ 写 `ne-config.json` 的 `rewrite` | 构建通过；解析失败不下发、界面报错 |
 | 系统代理入口 | `LocalProxyServer` 的 CONNECT 在回 200 后用 socketpair 把 `NWConnection` 桥到 fd，复用同一套裁决与拦截器；透传时字节不丢 | `run-mitm-bridge-selftest.sh`（9 项：双向搬运 / peek 不消费 / 适配层保序） |
 | 开关与名单 | `MITMSettings`（UserDefaults）→ `MergedTunnel` 写 `ne-config.json` 的 `mitm` / `capture` 段；设置页可开关、编辑解密名单、开抓包 | 构建通过；NE 侧 `MITMConfig` 解析已有 150 项自检覆盖 |
 | 请求级换出口 | URL/UA 规则命中的策略传上游工厂：`DIRECT` 强制直连，代理名按 `DialerRegistry` / `openUpstream` 解析；解析不到回退连接默认并记日志 | datapath 自检：规则 `DIRECT` 传到工厂的断言 |
@@ -971,6 +973,30 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
 | 无 SNI | 透传 |
 | SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
 | 非 TLS / 首包超时 | 透传 |
+
+**改写规则怎么配（2026-11-21）**
+
+设置页「解密范围」里的「改写规则」是一个 JSON 数组编辑器，内容直接对应 NE 侧
+`RewriteConfig.parse` 的 `[[String: Any]]`：
+
+```json
+[
+  {"id": "url1", "type": "url",
+   "match": "^https://a\\.com/x$", "replace": "https://b.com/y",
+   "hosts": ["a.com"]},
+  {"id": "h1", "type": "header-request",
+   "match": "^https://a\\.com/", "replace": "X-Test: 1"},
+  {"id": "m1", "type": "map-local",
+   "match": "^https://a\\.com/local$", "replace": "inline:OK"},
+  {"id": "rh1", "type": "header-response",
+   "match": "^https://a\\.com/", "replace": "X-Rewritten: yes"}
+]
+```
+
+为什么是 JSON 而不是自造行语法：规则里同时有正则、替换模板和 host 列表，
+自定义分隔符迟早和用户的正则冲突；JSON 直接对应 NE 的结构，解析失败还能指出
+是第几条。校验包含「JSON 结构」与「正则合法」两层，不合法就不下发——
+避免出现「看起来配了、实际没生效」。
 
 **系统代理入口怎么接（2026-11-21）**
 
