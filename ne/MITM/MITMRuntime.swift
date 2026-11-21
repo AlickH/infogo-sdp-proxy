@@ -35,6 +35,8 @@ final class MITMRuntime: @unchecked Sendable {
     let captureSessionDirectory: URL?
     /// 自检/自签源站才允许跳过上游证书校验。生产路径必须是 false。
     private let skipUpstreamVerify: Bool
+    /// NE 实际使用的 CA 证书 PEM 路径（App 读它来引导安装）。
+    let caCertificatePath: String?
     private let bodyStore: BodyStore?
     private let headerStore: HeaderStore?
     private let log: @Sendable (String) -> Void
@@ -51,9 +53,13 @@ final class MITMRuntime: @unchecked Sendable {
     ///   - cfg: `ne-config.json` 的完整字典。
     ///   - ruleLines: profile 的规则原文（用于提取 `USER-AGENT` / `URL-REGEX`）。
     ///   - sessionsRoot: 抓包会话根目录；nil 表示不落盘（只留内存最近事务）。
+    /// - Parameter caDirectory: CA 的默认存放目录。配置里显式给了路径就用配置的，
+    ///   否则用这里的 `ca-cert.pem` / `ca-key.pem`，缺失时自动生成。传 nil 表示
+    ///   不允许自动生成（自检里需要显式控制）。
     init(cfg: [String: Any],
          ruleLines: [String],
          sessionsRoot: URL?,
+         caDirectory: URL? = nil,
          skipUpstreamVerify: Bool = false,
          log: @escaping @Sendable (String) -> Void) {
         self.log = log
@@ -84,18 +90,33 @@ final class MITMRuntime: @unchecked Sendable {
                                    "host 不在 MITM 解密名单里，这条改写不会生效"))
         }
 
-        // CA：由主 App 写在共享容器，路径来自配置。任一缺失就整体关闭。
+        // CA 来源：配置显式路径 → 默认目录自举生成。
+        //
+        // 为什么 NE 自己生成：CA 只是本地工具，不需要用户交互；放在 NE 里生成
+        // 可以保证「配置一开就有证书」，App 只负责引导信任，不必在两个进程里
+        // 各写一套证书逻辑。
         var server: UnsafeMutableRawPointer?
+        var caPathUsed: String?
         if mitm.enabled {
             if let certPath = mitm.caCertificatePath, let keyPath = mitm.caKeyPath {
                 server = Self.loadServer(certPath: certPath, keyPath: keyPath,
                                          issues: &issues, log: log)
+                caPathUsed = certPath
+            } else if let caDirectory {
+                let certURL = caDirectory.appendingPathComponent("ca-cert.pem")
+                let keyURL = caDirectory.appendingPathComponent("ca-key.pem")
+                Self.ensureCA(certURL: certURL, keyURL: keyURL,
+                              issues: &issues, log: log)
+                server = Self.loadServer(certPath: certURL.path, keyPath: keyURL.path,
+                                         issues: &issues, log: log)
+                caPathUsed = certURL.path
             } else {
                 issues.append(.error("mitm.ca-cert-path",
-                                     "MITM 已启用但缺少 CA 证书/私钥路径；MITM 不会生效"))
+                                     "MITM 已启用但既没有 CA 路径也没有可用目录；MITM 不会生效"))
             }
         }
         self.tlsServer = server
+        self.caCertificatePath = caPathUsed
 
         // 抓包：显式开启才落盘。顺序很重要——先开会话拿到目录，body/头
         // 的 store 再建在该会话目录下，这样「按会话浏览/删除」是一个整体。
@@ -269,6 +290,49 @@ final class MITMRuntime: @unchecked Sendable {
     }
 
     // MARK: - CA 加载
+
+    /// 确保证书与私钥都存在；缺失时生成一对（权限 0600）。
+    ///
+    /// 只补缺失的那一半会得到不匹配的 CA（证书和私钥来自两次生成），所以
+    /// 任一侧缺失都必须整对重新生成；外层用 `X509_check_private_key` 校验，
+    /// 错配会明确报错而不是等握手失败。
+    private static func ensureCA(certURL: URL, keyURL: URL,
+                                 issues: inout [ConfigIssue],
+                                 log: @Sendable (String) -> Void) {
+        let fm = FileManager.default
+        let hasCert = fm.fileExists(atPath: certURL.path)
+        let hasKey = fm.fileExists(atPath: keyURL.path)
+        if hasCert && hasKey { return }
+        if hasCert != hasKey {
+            log("CA 只剩一半（证书 \(hasCert) / 私钥 \(hasKey)），重新生成一对")
+            try? fm.removeItem(at: certURL)
+            try? fm.removeItem(at: keyURL)
+        }
+        var error: NSError?
+        guard let generated = MITMTLSGenerateCA(&error) as? [String: Data],
+              let certPEM = generated["certPEM"],
+              let keyDER = generated["keyDER"] else {
+            issues.append(.error("mitm.ca-cert-path",
+                                 "CA 生成失败：\(error?.localizedDescription ?? "unknown")"))
+            return
+        }
+        // i2d_PrivateKey 对 EC 私钥输出 SEC1。
+        let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
+                                                          .endLineWithLineFeed])
+        let keyPEM = Data("-----BEGIN EC PRIVATE KEY-----\n\(base64)\n-----END EC PRIVATE KEY-----\n".utf8)
+        do {
+            try fm.createDirectory(at: certURL.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            try certPEM.write(to: certURL)
+            try keyPEM.write(to: keyURL)
+            // 私钥必须只有当前用户可读。
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+            log("已生成 MITM CA：\(certURL.path)")
+        } catch {
+            issues.append(.error("mitm.ca-cert-path", "CA 落盘失败：\(error.localizedDescription)"))
+        }
+    }
 
     private static func loadServer(certPath: String, keyPath: String,
                                    issues: inout [ConfigIssue],

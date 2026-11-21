@@ -365,6 +365,8 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
 | `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
+| CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时，用共享容器的 `mitm/` 目录自动生成 CA（私钥 0600）；半边缺失时整对重生成 | datapath 自检 7 项（生成/复用/重生成/权限） |
+| 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
 | 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
@@ -966,6 +968,29 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
 | 无 SNI | 透传 |
 | SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
 | 非 TLS / 首包超时 | 透传 |
+
+**CA 的生命周期（2026-11-21）**
+
+```text
+用户在配置里开 MITM
+  → NE 启动：共享容器 mitm/ 下有 ca-cert.pem + ca-key.pem？
+      有 → 直接加载（X509_check_private_key 校验匹配）
+      缺 → 生成一对，私钥 0600，再加载
+  → NE 写 state.json 的 caCertificatePath
+  → 主 App 设置页读 state.json / 证书文件：
+      未生成 → 提示先连一次隧道
+      已生成未信任 → 「安装证书」→ security add-trusted-cert（用户信任域）
+      已信任 → 可「移除信任」
+```
+
+要点：
+
+- **生成放 NE、安装放 App**：CA 不需要交互，NE 生成能保证「配置一开就有证书」；
+  安装必须用户知情（会弹系统确认），只能由 App 引导。
+- 不自动信任：没有任何代码路径会静默写信任域；用户不点安装，MITM 就不生效，
+  普通上网不受影响。
+- 只写用户信任域，不碰系统钥匙串，不需要 root。
+- 私钥只在共享容器里，权限 0600；App 只做存在性检查，不读内容。
 
 **改写的执行语义（2026-11-21）**
 

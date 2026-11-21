@@ -250,6 +250,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             ruleLines: ruleLines,
             sessionsRoot: SharedStore.dataDirectory?
                 .appendingPathComponent("mitm-capture", isDirectory: true),
+            caDirectory: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm", isDirectory: true),
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = runtime
         streamEngine?.setMITMRuntime(runtime)
@@ -535,6 +537,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             ruleLines: newRuleLines,
             sessionsRoot: SharedStore.dataDirectory?
                 .appendingPathComponent("mitm-capture", isDirectory: true),
+            caDirectory: SharedStore.dataDirectory?
+                .appendingPathComponent("mitm", isDirectory: true),
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = newRuntime
         stream?.setMITMRuntime(newRuntime)
@@ -866,6 +870,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         ]
         if runtime.isActive {
             state["hosts"] = runtime.mitm.hostname.count
+        }
+        // App 需要证书路径来引导用户安装信任。
+        if let caPath = runtime.caCertificatePath {
+            state["caCertificatePath"] = caPath
         }
         return state
     }

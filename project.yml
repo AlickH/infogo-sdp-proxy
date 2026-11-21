@@ -100,6 +100,7 @@ targets:
       - path: "macapp/Core/SessionNum.swift"
       - path: "macapp/SettingsPane.swift"
       - path: "macapp/Core/SharedStore.swift"
+      - path: "macapp/Core/MITMCA.swift"
       - path: "macapp/Core/SharedToken.swift"
       - path: "macapp/SnapshotTour.swift"
       - path: "macapp/Core/Streams.swift"

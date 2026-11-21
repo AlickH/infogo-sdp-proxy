@@ -220,6 +220,7 @@ struct MITMDataPathSelfTest {
 
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
         testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
+        testCABootstrap(workspace: workspace)
 
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
@@ -385,6 +386,46 @@ print(json.dumps(out))
 
     /// 用 socketpair 模拟「客户端已发首包」：写进去，再对读端做裁决。
     /// 裁决必须只读不消费——否则透传时连接会被削掉开头一段。
+    // MARK: - CA 自举
+
+    /// NE 侧 CA 自动生成：缺失就生成、存在就复用、只剩一半就整对重生成。
+    /// 这一条覆盖「用户启用 MITM 后不用手动准备证书」的路径。
+    private static func testCABootstrap(workspace: Workspace) {
+        print("== CA 自举 ==")
+        let dir = workspace.root.appendingPathComponent("ca-bootstrap", isDirectory: true)
+        let cfg: [String: Any] = ["mitm": ["enabled": true,
+                                           "hostname": ["spike.example.com"]]]
+        let certURL = dir.appendingPathComponent("ca-cert.pem")
+        let keyURL = dir.appendingPathComponent("ca-key.pem")
+
+        let first = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
+                                caDirectory: dir, log: { _ in })
+        check("CA 缺失时自动生成并可用", first.isActive,
+              "\(first.issues.map(\.description))")
+        check("证书已落盘", FileManager.default.fileExists(atPath: certURL.path))
+        check("私钥已落盘", FileManager.default.fileExists(atPath: keyURL.path))
+        let permissions = (try? FileManager.default
+            .attributesOfItem(atPath: keyURL.path)[.posixPermissions]) as? NSNumber
+        check("私钥权限 0600", permissions?.intValue == 0o600,
+              "\(String(describing: permissions))")
+        let certBefore = try? Data(contentsOf: certURL)
+
+        // 二次启动：直接复用，不重新生成（否则用户装好的信任会失效）
+        let second = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
+                                 caDirectory: dir, log: { _ in })
+        check("二次启动复用已有 CA",
+              second.isActive && (try? Data(contentsOf: certURL)) == certBefore)
+
+        // 只剩证书：必须整对重生成，不能拿旧证书配新私钥
+        try? FileManager.default.removeItem(at: keyURL)
+        let third = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
+                                caDirectory: dir, log: { _ in })
+        check("私钥缺失时整对重新生成",
+              third.isActive && (try? Data(contentsOf: certURL)) != certBefore)
+        check("重新生成后私钥存在",
+              FileManager.default.fileExists(atPath: keyURL.path))
+    }
+
     private static func testDecision(workspace: Workspace,
                                      certPath: String, keyPath: String) {
         let cfg: [String: Any] = [

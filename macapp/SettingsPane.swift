@@ -10,6 +10,10 @@ struct SettingsPane: View {
     @ObservedObject var store = ProfileStore.shared
     @ObservedObject var nav: Navigation
     @ObservedObject private var tour = SnapshotTour.shared
+    /// MITM 根证书状态。默认按「未生成」显示，出现时再刷新。
+    @State private var caStatus: MITMCA.Status = .notGenerated
+    @State private var caBusy = false
+    @State private var caError: String?
 
     var body: some View {
         Form {
@@ -38,6 +42,40 @@ struct SettingsPane: View {
                 Text("配置")
             } footer: {
                 Text("每份配置是一套完整的代理、策略组与规则。切换后立即生效。")
+            }
+
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: caStatus.isTrusted
+                            ? "checkmark.seal.fill" : "exclamationmark.shield")
+                        .frame(width: 20)
+                        .foregroundStyle(caStatus.isTrusted ? Color.green : Color.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("MITM 根证书")
+                            .font(.system(size: 12))
+                        Text(caStatus.title)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if caStatus.isTrusted {
+                        Button("移除信任") { removeTrust() }
+                            .disabled(caBusy)
+                    } else {
+                        Button("安装证书") { installCertificate() }
+                            .disabled(caBusy || caStatus == .notGenerated)
+                    }
+                }
+                .onAppear { caStatus = MITMCA.status() }
+                if let caError {
+                    Text(caError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("HTTPS 解密（MITM）")
+            } footer: {
+                Text("只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。不装不会影响正常上网，MITM 只是不生效。证书由 NE 在启用 MITM 后生成。")
             }
 
             Section {
@@ -136,6 +174,43 @@ struct SettingsPane: View {
         let src = GeoIPSource.activeSourceText
         let time = GeoIPUpdater.lastUpdateText()
         return "\(src) · \(time)"
+    }
+
+    /// 安装/移除根证书都在后台跑：`security` 会弹系统确认，阻塞主线程会卡住界面。
+    private func installCertificate() {
+        caBusy = true
+        caError = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String?
+            do {
+                try MITMCA.install()
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                caError = failure
+                caBusy = false
+                caStatus = MITMCA.status()
+            }
+        }
+    }
+
+    private func removeTrust() {
+        caBusy = true
+        caError = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String?
+            do {
+                try MITMCA.removeTrust()
+            } catch {
+                failure = error.localizedDescription
+            }
+            DispatchQueue.main.async {
+                caError = failure
+                caBusy = false
+                caStatus = MITMCA.status()
+            }
+        }
     }
 
     private var dnsSummary: String {
