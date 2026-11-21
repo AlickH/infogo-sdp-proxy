@@ -364,6 +364,8 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `ne/MITM/MITMInterceptor.swift` | 数据路径：客户端 TLS → HTTP 引擎 → 上游 TLS（BoringTLS）→ 源站；`ProxyStream` → 引擎闭包流适配 | `run-mitm-datapath-selftest.sh`（11 项，两段真实 TLS） |
 | `ne/MITM/MITMRuntime.swift` | 运行时组装：解析三段配置、读 PEM 形式的 CA、创建 TLS 服务端与抓包存储；失败降级为关闭并把原因写进 state.json | 全量 SDPNE 源码 `-typecheck`（见下） |
 | `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
+| 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
+| CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
 | `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
@@ -963,6 +965,19 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
 | 无 SNI | 透传 |
 | SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
 | 非 TLS / 首包超时 | 透传 |
+
+**抓包会话的接线方式（2026-11-21）**
+
+`capture.enabled` 为真时，`MITMRuntime` 在初始化里：
+
+1. 清掉超过 `retention-days` 的旧会话（按会话名里的时间，不看目录 mtime）；
+2. 开一个新会话，拿到 `<sessionsRoot>/<yyyy-MM-dd-HHmmss>/`；
+3. 把 `BodyStore` / `HeaderStore` 建在该会话目录下（`bodies/`、`headers/`）；
+4. 事务收尾（body/头都落盘后）把整条记录交给 `CaptureRecorder`，由它做过滤、
+   限额与落盘；到限额会自己结束会话并写 `meta.json`。
+
+**限制**：目前会话在隧道启动时自动开始、在运行时释放时结束，还没有 UI 的
+「开始/结束抓包」入口；会话切换（手动重启）要等 UI 接入。
 
 **数据面接入的验证边界（2026-11-21）**
 

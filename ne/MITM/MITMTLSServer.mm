@@ -538,6 +538,18 @@ void * MITMTLSCreateServerFromPEM(NSData *caCertPEM, NSData *caKeyPEM,
         }
         return nullptr;
     }
+    // 证书与私钥必须匹配。不校验的话，错配要等到第一次握手签证书时才失败，
+    // 现象是「MITM 打开了但所有 HTTPS 都握手失败」，排查成本高得多。
+    if (X509_check_private_key(caCert, caKey) != 1) {
+        X509_free(caCert);
+        EVP_PKEY_free(caKey);
+        if (error) {
+            *error = MITMError(MITMTLSErrorCertificate,
+                               @"CA 证书与私钥不匹配");
+        }
+        return nullptr;
+    }
+
     // 转成 DER 后复用 DER 入口，避免两份上下文初始化逻辑。
     NSData *certDER = MITMCertDER(caCert);
     NSData *keyDER = MITMKeyDER(caKey);

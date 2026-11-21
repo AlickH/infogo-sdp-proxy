@@ -45,13 +45,16 @@ struct MITMDataPathSelfTest {
             print("  FAIL  生成 MITM CA"); exit(1)
         }
         let trustPath = workspace.root.appendingPathComponent("mitm-ca.pem").path
+        let keyPEMPath = workspace.root.appendingPathComponent("mitm-ca-key.pem").path
         try? caPEM.write(to: URL(fileURLWithPath: trustPath))
-        check("MITM CA 就绪", true)
-
-        guard let tlsServer = MITMTLSCreateServer(caCert, caKey, nil) else {
-            print("  FAIL  创建 TLS 服务端"); exit(1)
+        // i2d_PrivateKey 对 EC 私钥输出 SEC1，PEM 标签必须匹配。
+        if let keyDER = ca["keyDER"] {
+            let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
+                                                              .endLineWithLineFeed])
+            let pem = Data("-----BEGIN EC PRIVATE KEY-----\n\(base64)\n-----END EC PRIVATE KEY-----\n".utf8)
+            try? pem.write(to: URL(fileURLWithPath: keyPEMPath))
         }
-        defer { MITMTLSFreeServer(tlsServer) }
+        check("MITM CA 就绪", true)
 
         guard let origin = workspace.startOrigin(port: 0) else {
             print("  FAIL  启动 HTTPS 源站"); exit(1)
@@ -59,14 +62,32 @@ struct MITMDataPathSelfTest {
         defer { origin.stop() }
         check("HTTPS 源站就绪 :\(origin.port)", true)
 
-        let store = TransactionStore(capacity: 50)
-        let bodyRoot = workspace.root.appendingPathComponent("bodies", isDirectory: true)
-        let bodyStore = BodyStore(root: bodyRoot,
-                                  limits: BodyLimits(singleBody: 64 * 1024,
-                                                     sessionTotal: 1024 * 1024))
-        let headerRoot = workspace.root.appendingPathComponent("headers", isDirectory: true)
-        let headerStore = HeaderStore(root: headerRoot,
-                                      policy: HeaderPolicy(enabled: true))
+        // 走 MITMRuntime（而不是直接调拦截器）：这样同时覆盖配置解析、CA 加载、
+        // 抓包会话创建与注入。
+        let captureRoot = workspace.root.appendingPathComponent("capture", isDirectory: true)
+        let cfg: [String: Any] = [
+            "mitm": [
+                "enabled": true,
+                "hostname": ["spike.example.com"],
+                "ca-cert-path": trustPath,
+                "ca-key-path": keyPEMPath,
+            ],
+            "capture": [
+                "enabled": true,
+                "limits": ["seconds": 60, "requests": 10, "bytes": 1048576],
+                "bodies": ["enabled": true, "single-body": 65536,
+                           "session-total": 262144],
+                "headers": ["enabled": true],
+                "retention-days": 1,
+            ],
+        ]
+        let runtime = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: captureRoot,
+                                  skipUpstreamVerify: true,
+                                  log: { message in print("    [mitm] \(message)") })
+        check("运行时可用", runtime.isActive,
+              "\(runtime.issues.map(\.description))")
+        guard runtime.isActive else { exit(1) }
+        check("抓包会话目录已创建", runtime.captureSessionDirectory != nil)
 
         guard let listener = Listener() else {
             print("  FAIL  监听回环端口"); exit(1)
@@ -74,7 +95,6 @@ struct MITMDataPathSelfTest {
         defer { listener.close() }
         check("拦截器监听就绪 :\(listener.port)", true)
 
-        // 服务端：接受一条连接，跑完整 MITM 数据路径
         let sem = DispatchSemaphore(value: 0)
         let serverOK = ResultBox()
         DispatchQueue.global().async {
@@ -86,24 +106,13 @@ struct MITMDataPathSelfTest {
             defer { close(clientFD) }
 
             let originPort = origin.port
-            let context = MITMInterceptor.Context(
-                host: "spike.example.com",
-                port: 443,
-                tlsServer: tlsServer,
-                store: store,
-                bodyStore: bodyStore,
-                headerStore: headerStore,
-                rules: nil,
-                dialUpstream: { host, port in
-                    // 测试里上游是本地源站；生产由 DirectEgress / DialerRegistry 提供。
-                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
-                },
-                skipUpstreamVerify: true,   // 源站用自签证书
-                log: { message in print("    [mitm] \(message)") })
-
             let semaphore = DispatchSemaphore(value: 0)
             Task {
-                let ok = await MITMInterceptor.run(clientFD: clientFD, context: context)
+                let ok = await runtime.intercept(clientFD: clientFD,
+                                                 host: "spike.example.com", port: 443,
+                                                 dialUpstream: { _, _ in
+                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
+                })
                 serverOK.set(ok)
                 semaphore.signal()
             }
@@ -125,33 +134,36 @@ struct MITMDataPathSelfTest {
               "\(String(describing: client?["issuer"]))")
         check("拦截器报告成功", serverOK.value)
 
-        let transactions = store.all()
+        let transactions = runtime.transactions.all()
         check("事务已记录", transactions.count == 1, "count=\(transactions.count)")
         if let transaction = transactions.first {
             check("事务状态码 200", transaction.response?.status == 200,
                   "\(String(describing: transaction.response?.status))")
             check("事务字节非零", transaction.bytesDown > 0 && transaction.bytesUp > 0,
                   "up=\(transaction.bytesUp) down=\(transaction.bytesDown)")
-            if let body = transaction.responseBody {
-                check("响应 body 已抓取",
-                      bodyStore.loadText(body)?.contains("ORIGIN-OK") == true,
-                      String(describing: bodyStore.loadText(body)))
-            } else {
-                check("响应 body 已抓取", false)
+        }
+
+        // 磁盘会话：通过读侧把记录/body/头读回来——写入→读回的完整闭环
+        if let sessionDir = runtime.captureSessionDirectory {
+            let records = CaptureReader.records(in: sessionDir)
+            check("会话落盘一条记录", records.count == 1, "count=\(records.count)")
+            if let record = records.first {
+                let detail = CaptureReader.detail(of: record, in: sessionDir)
+                check("记录状态码 200", record.status == 200,
+                      "\(String(describing: record.status))")
+                check("落盘 body 可回读",
+                      detail.responseBodyText?.contains("ORIGIN-OK") == true,
+                      "\(String(describing: detail.responseBodyText))")
+                check("落盘请求头可回读",
+                      detail.headers?.requestValue("Host") == "spike.example.com",
+                      "\(String(describing: detail.headers?.requestValue("Host")))")
             }
-            if let headers = transaction.headers,
-               let stored = headerStore.load(headers) {
-                check("请求头已抓取", stored.requestValue("Host") == "spike.example.com",
-                      "\(String(describing: stored.requestValue("Host")))")
-            } else {
-                check("请求头已抓取", false)
-            }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: sessionDir.path)) ?? []
+            check("会话目录含 meta.json", files.contains("meta.json"), "\(files)")
         }
 
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
-        testDecision(workspace: workspace, certPEM: caPEM,
-                     certPath: workspace.root.appendingPathComponent("mitm-ca.pem").path,
-                     keyPath: workspace.root.appendingPathComponent("mitm-ca-key.pem").path)
+        testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
 
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
@@ -308,19 +320,8 @@ print(json.dumps(out))
 
     /// 用 socketpair 模拟「客户端已发首包」：写进去，再对读端做裁决。
     /// 裁决必须只读不消费——否则透传时连接会被削掉开头一段。
-    private static func testDecision(workspace: Workspace, certPEM: Data,
+    private static func testDecision(workspace: Workspace,
                                      certPath: String, keyPath: String) {
-        // 运行时需要 PEM 文件路径；证书已写在 certPath，私钥这里补一份。
-        guard let ca = MITMTLSGenerateCA(nil) as? [String: Data],
-              let keyPEM = ca["keyDER"] != nil ? caPEMWithKey(ca) : nil,
-              let keyData = keyPEM as Data? else {
-            check("裁决用 CA 就绪", false)
-            return
-        }
-        let privateKeyPEM = keyData
-        _ = try? privateKeyPEM.write(to: URL(fileURLWithPath: keyPath))
-        _ = try? certPEM.write(to: URL(fileURLWithPath: certPath))
-
         let cfg: [String: Any] = [
             "mitm": [
                 "enabled": true,
@@ -411,17 +412,6 @@ print(json.dumps(out))
         } else {
             check("无首包超时透传", false)
         }
-    }
-
-    /// 从 CA 生成结果里还原私钥 PEM。MITMTLSGenerateCA 只返回 DER 私钥，
-    /// 裁决测试需要 PEM 给运行时读文件。
-    private static func caPEMWithKey(_ ca: [String: Data]) -> Data? {
-        guard let keyDER = ca["keyDER"] else { return nil }
-        let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
-                                                          .endLineWithLineFeed])
-        // i2d_PrivateKey 对 EC 私钥输出的是 SEC1（EC PRIVATE KEY），不是 PKCS#8；
-        // PEM 标签必须与内容匹配，否则 PEM_read_bio_PrivateKey 报 DECODE_ERROR。
-        return Data("-----BEGIN EC PRIVATE KEY-----\n\(base64)\n-----END EC PRIVATE KEY-----\n".utf8)
     }
 
     /// 手搓 ClientHello（与 run-mitm-selftest 里的构造器同形，测试专用）。

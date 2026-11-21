@@ -47,6 +47,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
     ne/Capture/CaptureConfig.swift \
+    ne/Capture/CaptureReader.swift \
     ne/Pipeline/RewriteConfig.swift \
     Tools/MITMDataPathSelfTest.swift \
     "$D/MITMTLSServer.o" "$D/BoringTLS.o" \

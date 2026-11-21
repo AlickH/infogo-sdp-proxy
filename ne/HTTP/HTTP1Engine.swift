@@ -50,6 +50,9 @@ enum HTTP1Engine {
         var bodyStore: BodyStore?
         /// 头存储（含敏感头脱敏）；nil 表示不存头。
         var headerStore: HeaderStore?
+        /// 磁盘抓包会话；nil 表示只留内存最近事务。事务结束（含 body/头落盘）
+        /// 之后整条记录交给它，由它决定过滤、限额与落盘。
+        var capture: CaptureRecorder?
         var log: @Sendable (String) -> Void
     }
 
@@ -141,6 +144,8 @@ enum HTTP1Engine {
                                                           declaredLength: 0, isChunked: false),
                                           bytesUp: 0, bytesDown: 0,
                                           error: "被规则拒绝")
+                    storeCapture(transactionID: transactionID, store: options.store,
+                                 capture: options.capture, log: options.log)
                 }
                 client.cancel()
                 return
@@ -244,6 +249,8 @@ enum HTTP1Engine {
                         requestContentEncoding: head.value("Content-Encoding"),
                         responseContentType: responseHead?.contentType,
                         responseContentEncoding: responseHead?.value("Content-Encoding"))
+            storeCapture(transactionID: transactionID, store: options.store,
+                         capture: options.capture, log: options.log)
         }
     }
 
@@ -340,6 +347,24 @@ enum HTTP1Engine {
         server.cancel()
         client.cancel()
         return counter.totals()
+    }
+
+    /// 事务收尾后交给磁盘抓包会话。
+    ///
+    /// 必须放在 body/头落盘**之后**：记录里带的是它们的引用，先写记录会得到
+    /// 指向不存在文件的 key。
+    private static func storeCapture(transactionID: UUID,
+                                     store: TransactionStore?,
+                                     capture: CaptureRecorder?,
+                                     log: @escaping @Sendable (String) -> Void) {
+        guard let capture, let store, let transaction = store.transaction(transactionID)
+        else { return }
+        switch capture.append(transaction) {
+        case .ended(let reason):
+            log("抓包会话结束：\(reason.rawValue)")
+        case .recorded, .filtered, .inactive:
+            break
+        }
     }
 
     /// 把头落盘并挂到事务上。超限/未启用时什么都不做，不留空引用——

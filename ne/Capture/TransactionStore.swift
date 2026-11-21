@@ -112,6 +112,14 @@ final class TransactionStore: @unchecked Sendable {
         all().filter { !$0.isComplete }
     }
 
+    /// 按 id 取一条事务。抓包落盘时要把「已完成」的事务交给 CaptureRecorder，
+    /// 而引擎手里只有 id。
+    func transaction(_ id: UUID) -> HTTPTransaction? {
+        lock.lock(); defer { lock.unlock() }
+        guard let slot = index[id] else { return nil }
+        return ring[slot]
+    }
+
     func reset() {
         lock.lock(); defer { lock.unlock() }
         ring = Array(repeating: nil, count: capacity)
