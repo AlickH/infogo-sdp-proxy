@@ -59,6 +59,15 @@ final class LocalProxyServer: @unchecked Sendable {
     private var directRoutes: [String] = []
 
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
+    /// MITM 运行时（与 TUN 入口共用同一个实例，见 MergedProvider）。
+    private var mitmRuntime: MITMRuntime?
+
+    /// 注入 MITM 运行时。传 nil 关闭。
+    func setMITMRuntime(_ runtime: MITMRuntime?) {
+        lock.lock(); defer { lock.unlock() }
+        mitmRuntime = runtime
+    }
+
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
                    resolveDirect: ((String) -> UInt32?)? = nil) {
@@ -226,6 +235,51 @@ final class LocalProxyServer: @unchecked Sendable {
                 let host = authority.host
                 let port = authority.port
                 let ua = Self.userAgent(from: lines)
+
+                // MITM：系统代理入口与 TUN 共用同一份 host list。
+                //
+                // 必须在回 200 之后才能拿到 ClientHello（客户端看到 200 才开始
+                // 握手），所以这里先回 200，再用 socketpair 把 NWConnection
+                // 桥到 fd 上做裁决；判为透传时 fd 上字节一个不少，继续走普通隧道。
+                if let mitm = mitmRuntimeSnapshot(),
+                   mitm.shouldIntercept(host: host, port: port) {
+                    try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                    guard let bridge = NWConnectionFD(conn) else {
+                        conn.cancel(); return
+                    }
+                    defer { bridge.close() }
+                    if !earlyBody.isEmpty { bridge.writeFromClient(earlyBody) }
+
+                    let decision = mitm.decideInterception(clientFD: bridge.fd,
+                                                           host: host, port: port)
+                    if case .passthrough(let reason) = decision {
+                        Diag.log("proxy", "[CONNECT] MITM 跳过 \(host):\(port)：\(reason)")
+                        do {
+                            let upstream = try await openUpstream(host: host, port: port,
+                                                                  userAgent: ua)
+                            await relay(FDByteStream(fd: bridge.fd), upstream)
+                        } catch {
+                            Diag.log("proxy", "[CONNECT] 透传拨号失败 \(host):\(port)：\(error)")
+                            conn.cancel()
+                        }
+                        return
+                    }
+
+                    Diag.log("proxy", "[CONNECT] MITM 接管 \(host):\(port)")
+                    nonisolated(unsafe) let opener = self
+                    let ok = await mitm.intercept(
+                        clientFD: bridge.fd, host: host, port: port,
+                        dialUpstream: { upstreamHost, upstreamPort in
+                            let stream = try await opener.openUpstream(
+                                host: upstreamHost, port: upstreamPort, userAgent: ua)
+                            return ByteStreamProxyStream(stream)
+                        })
+                    if !ok {
+                        Diag.log("proxy", "[CONNECT] MITM 接管失败 \(host):\(port)")
+                    }
+                    conn.cancel()
+                    return
+                }
 
                 let upstream = try await openUpstream(host: host, port: port, userAgent: ua)
                 try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
@@ -1015,6 +1069,11 @@ final class LocalProxyServer: @unchecked Sendable {
         resolveLock.lock(); defer { resolveLock.unlock() }
         if resolvedMisses.count > 1024 { resolvedMisses.removeAll() }
         resolvedMisses[key] = Date()
+    }
+
+    private func mitmRuntimeSnapshot() -> MITMRuntime? {
+        lock.lock(); defer { lock.unlock() }
+        return mitmRuntime
     }
 
     private func openUpstream(host: String, port: UInt16,

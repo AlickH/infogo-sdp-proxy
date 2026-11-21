@@ -255,6 +255,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = runtime
         streamEngine?.setMITMRuntime(runtime)
+        LocalProxyServer.shared.setMITMRuntime(runtime)
         LocalProxyServer.shared.configure(
             ruleEngine: ruleEngine,
             uaRules: UserAgentRules.compile(from: ruleLines),
@@ -542,6 +543,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = newRuntime
         stream?.setMITMRuntime(newRuntime)
+        LocalProxyServer.shared.setMITMRuntime(newRuntime)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),

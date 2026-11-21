@@ -328,6 +328,7 @@ targets:
       - path: "ne/MITM/MITMTLSStream.swift"
       - path: "ne/MITM/MITMInterceptor.swift"
       - path: "ne/MITM/MITMRuntime.swift"
+      - path: "ne/MITM/NWBridge.swift"
       - path: "ne/MITM/MITMConfig.swift"
       - path: "ne/MITM/MITMTLSServer.h"
       - path: "ne/Capture/CaptureConfig.swift"
