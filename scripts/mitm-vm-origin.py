@@ -6,8 +6,10 @@
 
 用法：python3 mitm-vm-origin.py 18443 cert.pem key.pem [logfile]
 """
+import base64
 import gzip
 import hashlib
+import time
 import http.server
 import ssl
 import sys
@@ -46,6 +48,12 @@ def main():
                 body = (b"0123456789abcdef" * (size // 16 + 1))[:size]
                 self._send(body, extra={"X-Sha256": hashlib.sha256(body).hexdigest()})
                 return
+            if parsed.path == "/ws":
+                self._websocket()
+                return
+            if parsed.path == "/stream":
+                self._stream()
+                return
             if parsed.path == "/gzip":
                 raw = b"GZIP-OK " * 2000
                 body = gzip.compress(raw)
@@ -54,6 +62,74 @@ def main():
                 return
             self._send(("SDP-ORIGIN path=" + self.path
                         + " hdr=" + (self.headers.get("X-Mitm-E2E-Request") or "-")).encode())
+
+        def _websocket(self):
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key or (self.headers.get("Upgrade") or "").lower() != "websocket":
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            accept = base64.b64encode(hashlib.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            stream = self.connection
+            try:
+                while True:
+                    frame = self._read_ws_frame(stream)
+                    if frame is None:
+                        return
+                    opcode, payload = frame
+                    if opcode == 0x8:      # close
+                        stream.sendall(bytes([0x88, 0x00]))
+                        return
+                    if opcode == 0x9:      # ping → pong
+                        stream.sendall(bytes([0x8A, len(payload)]) + payload)
+                        continue
+                    # text/binary：服务端不回掩码
+                    stream.sendall(bytes([0x80 | opcode, len(payload)]) + payload)
+            except OSError:
+                return
+
+        def _read_ws_frame(self, stream):
+            header = stream.recv(2)
+            if len(header) < 2:
+                return None
+            opcode = header[0] & 0x0F
+            masked = header[1] & 0x80
+            length = header[1] & 0x7F
+            if length == 126:
+                length = int.from_bytes(stream.recv(2), "big")
+            elif length == 127:
+                length = int.from_bytes(stream.recv(8), "big")
+            mask = stream.recv(4) if masked else b""
+            payload = b""
+            while len(payload) < length:
+                chunk = stream.recv(length - len(payload))
+                if not chunk:
+                    return None
+                payload += chunk
+            if masked:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            return opcode, payload
+
+        def _stream(self):
+            # 分块流式响应：验证 chunked/流式透传（SSE 同形）
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for index in range(3):
+                payload = f"data: EVENT-{index}\n\n".encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(payload), payload))
+                self.wfile.flush()
+                time.sleep(0.15)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
         def do_POST(self):
             self._record()

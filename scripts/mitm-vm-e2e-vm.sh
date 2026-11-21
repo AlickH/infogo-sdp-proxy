@@ -284,6 +284,59 @@ for pid in "${CURL_PIDS[@]}"; do wait "$pid"; done
 ok_count=$(grep -c "^200$" "$EVID/23-concurrent-codes.txt" || true)
 if [ "$ok_count" = "8" ]; then result concurrent_8_ok=ok; else result concurrent_8_ok="$ok_count/8"; fi
 
+# 5) 流式响应（chunked / SSE 同形）
+stream_body=$(curl_mitm "https://$TEST_HOST/stream" 2>"$EVID/24-stream.err" || true)
+printf '%s' "$stream_body" > "$EVID/24-stream.txt"
+if printf '%s' "$stream_body" | grep -q "EVENT-2"; then
+    result chunked_stream=ok
+else
+    result chunked_stream="mismatch ${#stream_body} bytes"
+fi
+
+# 6) WebSocket 升级（101 + 文本帧回显）：验证 Upgrade 头没被引擎的
+#    Connection: close 改坏，以及 101 之后按原始字节双向透传。
+ws_out=$(python3 - "$TEST_HOST" "$CA" <<'PYWS' 2>&1
+import base64, os, socket, ssl, sys
+host, ca = sys.argv[1], sys.argv[2]
+ctx = ssl.create_default_context(cafile=ca)
+raw = socket.create_connection((host, 443), timeout=10)
+stream = ctx.wrap_socket(raw, server_hostname=host)
+key = base64.b64encode(os.urandom(16)).decode()
+request = ("GET /ws HTTP/1.1\r\n"
+           f"Host: {host}\r\n"
+           "Upgrade: websocket\r\n"
+           "Connection: Upgrade\r\n"
+           f"Sec-WebSocket-Key: {key}\r\n"
+           "Sec-WebSocket-Version: 13\r\n\r\n")
+stream.sendall(request.encode())
+response = b""
+while b"\r\n\r\n" not in response:
+    chunk = stream.recv(4096)
+    if not chunk:
+        break
+    response += chunk
+head, _, rest = response.partition(b"\r\n\r\n")
+status_line = head.split(b"\r\n")[0]
+payload = b"WS-OK"
+mask = os.urandom(4)
+masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+stream.sendall(bytes([0x81, 0x80 | len(payload)]) + mask + masked)
+frame = rest
+while len(frame) < 2 + len(payload):
+    frame += stream.recv(4096)
+length = frame[1] & 0x7F
+echo = frame[2:2 + length]
+print("WS_STATUS", status_line.decode(errors="replace"))
+print("WS_ECHO", echo.decode(errors="replace"))
+PYWS
+)
+echo "$ws_out" > "$EVID/25-websocket.txt"
+if printf '%s' "$ws_out" | grep -q "101" && printf '%s' "$ws_out" | grep -q "WS_ECHO WS-OK"; then
+    result websocket_echo=ok
+else
+    result websocket_echo="fail $ws_out"
+fi
+
 log "== 12. 抓包落盘 =="
 python3 - "$DATA/mitm-capture" > "$EVID/16-capture.txt" 2>&1 <<'PY'
 import glob, json, os, sys

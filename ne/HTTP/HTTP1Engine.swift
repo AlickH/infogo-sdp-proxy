@@ -404,7 +404,9 @@ enum HTTP1Engine {
                 // 客户端（curl 传大 body 时）会等它才继续发 body。必须原样转给
                 // 客户端，然后接着读下一个响应头；当成最终响应处理会让
                 // 「客户端等 100 / 引擎等 body」互相卡死，客户端最终收到空响应。
-                if head.status >= 100 && head.status < 200 {
+                // 101 例外：Switching Protocols 是最终响应，之后连接变成原始字节
+                // 通道（WebSocket）；把它当临时响应继续等下一个头会直接把升级卡死。
+                if head.status >= 100 && head.status < 200 && head.status != 101 {
                     let interim = buffer
                     buffer.removeAll()
                     do {
@@ -810,15 +812,26 @@ enum HostPort {
 }
 
 extension HTTP1Request {
-    /// 序列化时把 `Connection` 强制改成 close。
+    /// 序列化发给上游的请求头。
+    ///
+    /// 默认把 `Connection` 强制改成 close：首期引擎只做一个事务，不复用上游连接。
+    /// **升级请求（WebSocket 等）例外**：它必须保留客户端原始的
+    /// `Connection: Upgrade` + `Upgrade:` 头，否则上游不会切协议（nginx 这类
+    /// 严格实现直接忽略 Upgrade）。
     func serializedWithConnectionClose() -> Data {
+        let isUpgrade = headers.contains {
+            $0.name.lowercased() == "upgrade" && !$0.value.isEmpty
+        }
         var out = "\(method) \(target) \(version)\r\n"
         for field in headers {
-            if field.name.lowercased() == "connection" { continue }
-            if field.name.lowercased() == "keep-alive" { continue }
+            let name = field.name.lowercased()
+            if !isUpgrade, name == "connection" || name == "keep-alive" { continue }
             out += "\(field.name): \(field.value)\r\n"
         }
-        out += "Connection: close\r\n\r\n"
+        if !isUpgrade {
+            out += "Connection: close\r\n"
+        }
+        out += "\r\n"
         return Data(out.utf8)
     }
 }
