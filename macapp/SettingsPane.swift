@@ -14,6 +14,9 @@ struct SettingsPane: View {
     @State private var caStatus: MITMCA.Status = .notGenerated
     @State private var caBusy = false
     @State private var caError: String?
+    @State private var mitmEnabled = MITMSettings.isEnabled
+    @State private var mitmHosts = MITMSettings.hostnameText
+    @State private var mitmCapture = MITMSettings.isCaptureEnabled
 
     var body: some View {
         Form {
@@ -66,7 +69,12 @@ struct SettingsPane: View {
                             .disabled(caBusy || caStatus == .notGenerated)
                     }
                 }
-                .onAppear { caStatus = MITMCA.status() }
+                .onAppear {
+                    caStatus = MITMCA.status()
+                    mitmEnabled = MITMSettings.isEnabled
+                    mitmHosts = MITMSettings.hostnameText
+                    mitmCapture = MITMSettings.isCaptureEnabled
+                }
                 if let caError {
                     Text(caError)
                         .font(.system(size: 10))
@@ -76,6 +84,28 @@ struct SettingsPane: View {
                 Text("HTTPS 解密（MITM）")
             } footer: {
                 Text("只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。不装不会影响正常上网，MITM 只是不生效。证书由 NE 在启用 MITM 后生成。")
+            }
+
+            Section {
+                Toggle("启用 HTTPS 解密", isOn: $mitmEnabled)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("解密名单")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmHosts)
+                        .font(.system(size: 11, design: .monospaced))
+                        .frame(minHeight: 80)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text("一行一个：域名、* 通配符、减号前缀表示排除、冒号后缀指定端口。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Toggle("落盘保存请求/响应内容", isOn: $mitmCapture)
+                Button("应用 MITM 设置") { applyMITMSettings() }
+            } header: {
+                Text("解密范围")
+            } footer: {
+                Text("只解密名单命中的站点。抓包默认关闭：关闭时只在内存里保留最近请求，不写磁盘。")
             }
 
             Section {
@@ -174,6 +204,14 @@ struct SettingsPane: View {
         let src = GeoIPSource.activeSourceText
         let time = GeoIPUpdater.lastUpdateText()
         return "\(src) · \(time)"
+    }
+
+    private func applyMITMSettings() {
+        MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
+                          capture: mitmCapture)
+        // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
+        MergedTunnel.shared.refreshMITMConfig()
+        caStatus = MITMCA.status()
     }
 
     /// 安装/移除根证书都在后台跑：`security` 会弹系统确认，阻塞主线程会卡住界面。

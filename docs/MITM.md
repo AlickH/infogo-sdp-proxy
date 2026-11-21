@@ -367,6 +367,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
 | CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时，用共享容器的 `mitm/` 目录自动生成 CA（私钥 0600）；半边缺失时整对重生成 | datapath 自检 7 项（生成/复用/重生成/权限） |
 | 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
+| 开关与名单 | `MITMSettings`（UserDefaults）→ `MergedTunnel` 写 `ne-config.json` 的 `mitm` / `capture` 段；设置页可开关、编辑解密名单、开抓包 | 构建通过；NE 侧 `MITMConfig` 解析已有 150 项自检覆盖 |
 | 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
@@ -968,6 +969,21 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
 | 无 SNI | 透传 |
 | SNI 不在解密名单 | 透传（fake-IP 的域名与 SNI 不一致时以 SNI 为准） |
 | 非 TLS / 首包超时 | 透传 |
+
+**配置从哪来（2026-11-21）**
+
+MITM 的两个开关是**本机能力**，不放 profile YAML（换机场配置不该改变这台机器解不解密）：
+
+```text
+设置页「HTTPS 解密（MITM）」
+  → MITMSettings（UserDefaults：enabled / hostnames / capture）
+  → MergedTunnel.providerConfigurationLocked()
+  → ne-config.json 的 "mitm" / "capture"
+  → NE 配置热更新重建 MITMRuntime（不用重连隧道）
+```
+
+随配置档案走的是另外两类：`rules` 里的 `URL-REGEX` / `USER-AGENT`（本来就存在），
+以及之后要接的改写规则。证书路径不进配置：NE 生成后回报到 `state.json`。
 
 **CA 的生命周期（2026-11-21）**
 

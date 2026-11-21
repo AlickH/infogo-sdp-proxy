@@ -137,6 +137,20 @@ final class MergedTunnel: @unchecked Sendable {
         // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
         out["geoipCustomURL"] = GeoIPSource.customURL
+        // MITM / 抓包：本机能力开关，不随配置档案走（见 MITMSettings）。
+        // 证书路径不在这里写：由 NE 在共享容器里生成并回报到 state.json。
+        out["mitm"] = [
+            "enabled": MITMSettings.isEnabled,
+            "hostname": MITMSettings.hostnames,
+        ]
+        out["capture"] = MITMSettings.isCaptureEnabled
+            ? ["enabled": true,
+               "limits": ["seconds": 900, "requests": 500, "bytes": 100 * 1024 * 1024],
+               "bodies": ["enabled": true, "single-body": 4 * 1024 * 1024,
+                          "session-total": 50 * 1024 * 1024],
+               "headers": ["enabled": true],
+               "retention-days": 7]
+            : ["enabled": false]
         return out
     }
 
@@ -253,6 +267,14 @@ final class MergedTunnel: @unchecked Sendable {
     /// GeoIP 的更新策略变了：把新的来源/开关刷进共享配置，NE 下一轮定时
     /// 检查就会读到。不需要重建隧道，所以只写配置、不动网络设置。
     func syncGeoIPSettings() {
+        lock.lock(); defer { lock.unlock() }
+        persistLocked()
+    }
+
+    /// MITM/抓包开关变更后重写 `ne-config.json`。
+    ///
+    /// NE 侧配置热更新会重建 MITMRuntime：改了开关或解密名单，不需要重连隧道。
+    func refreshMITMConfig() {
         lock.lock(); defer { lock.unlock() }
         persistLocked()
     }
