@@ -22,6 +22,8 @@ final class SnapshotTour: ObservableObject {
     @Published var showProfileList = false
     /// 驱动「配置编辑」sheet
     @Published var showProfileEditor = false
+    /// 驱动「解密抓包」二级页面（设置 → 解密抓包）
+    @Published var captureRoute = false
     /// 代理页的作用域（"nodes" / "providers"），巡览要截到「代理组」那一屏
     @Published var proxiesScope: String?
     /// 规则页的作用域（"rules" / "providers"），同上
@@ -67,6 +69,10 @@ final class SnapshotTour: ObservableObject {
         try? FileManager.default.createDirectory(atPath: Self.outDir,
                                                  withIntermediateDirectories: true)
         log("开始巡览")
+        // 设置页整段表单远高于默认窗口，截图前临时放大窗口；抓包页按常规
+        // 尺寸截，否则 HSplitView 会被拉变形。cacheDisplay 渲染 contentView，
+        // 不受屏幕尺寸限制。
+        log("截图窗口策略：设置页 980x2200，其余 843x612")
 
         // (延迟, 动作, 要截的名字)；动作与截图分开排，给 SwiftUI 一次
         // 重新布局的机会，否则截到的是上一页
@@ -74,10 +80,16 @@ final class SnapshotTour: ObservableObject {
         var t = 0.2
 
         for s in MainSection.topLevel {
-            steps.append((t, { SnapshotTour.shared.section = s }, nil))
+            let largeWindow = s == .settings
+            steps.append((t, { SnapshotTour.shared.section = s
+                               Self.resizeWindows(large: largeWindow) }, nil))
             t += 0.7
             steps.append((t, {}, "\(s.rawValue)"))
             t += 0.5
+            if largeWindow {
+                steps.append((t, { Self.resizeWindows(large: false) }, nil))
+                t += 0.4
+            }
         }
 
         // 策略组详情 sheet：成员网格与选中态
@@ -108,6 +120,14 @@ final class SnapshotTour: ObservableObject {
         steps.append((t, { SnapshotTour.shared.rulesScope = "rules" }, nil))
         t += 0.4
 
+        // 解密抓包二级页：会话列表 + 事务详情（需要容器里已有会话）
+        steps.append((t, { SnapshotTour.shared.captureRoute = true }, nil))
+        t += 0.9
+        steps.append((t, {}, "capture"))
+        t += 0.5
+        steps.append((t, { SnapshotTour.shared.captureRoute = false }, nil))
+        t += 0.5
+
         // 配置列表 sheet
         steps.append((t, { SnapshotTour.shared.section = .settings
                            SnapshotTour.shared.showProfileList = true }, nil))
@@ -133,6 +153,16 @@ final class SnapshotTour: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + t) {
             self.running = false
             self.log("巡览完成，输出目录 \(Self.outDir)")
+        }
+    }
+
+    /// 截图窗口尺寸：大窗口让设置页的表单完整入镜，常规窗口避免分栏被拉伸。
+    private static func resizeWindows(large: Bool) {
+        let size = large ? NSSize(width: 980, height: 2200) : NSSize(width: 843, height: 612)
+        for window in NSApplication.shared.windows where window.frame.width > 200 {
+            window.setFrame(NSRect(x: 40, y: 40,
+                                   width: size.width, height: size.height),
+                            display: false)
         }
     }
 

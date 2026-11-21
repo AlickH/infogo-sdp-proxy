@@ -193,6 +193,13 @@ struct MainWindowView: View {
             .onReceive(tour.$showProfileEditor) { want in
                 if want { nav.push(.editor(ProfileStore.shared.activeID)) }
             }
+            .onReceive(tour.$captureRoute) { want in
+                if want {
+                    if nav.path.last != .capture { nav.push(.capture) }
+                } else if nav.path.last == .capture {
+                    nav.back()
+                }
+            }
             .sheet(isPresented: $showWGTextImport) {
                 WGTextImportSheet(
                     text: $wgImportText,
