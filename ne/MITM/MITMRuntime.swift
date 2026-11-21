@@ -235,11 +235,13 @@ final class MITMRuntime: @unchecked Sendable {
             guard mitm.hostList.shouldIntercept(host: sni, port: port) else {
                 return .passthrough("SNI \(sni) 不在解密名单")
             }
-            guard hello.supportsHTTP11 else {
-                let alpn = hello.alpn.isEmpty ? "无 ALPN" : hello.alpn.joined(separator: ",")
-                // 首期 MITM 只实现 HTTP/1.1 服务端；只给 h2 的客户端必须透传，
-                // 而不是被我们拒掉握手。
-                return .passthrough("客户端不支持 HTTP/1.1（ALPN=\(alpn)）")
+            // h2 与 http/1.1 都支持（h2 走 HTTP2MITM，h1 走 HTTP1Engine）。
+            let supported = hello.alpn.isEmpty
+                || hello.alpn.contains("h2")
+                || hello.alpn.contains("http/1.1")
+            guard supported else {
+                let alpn = hello.alpn.joined(separator: ",")
+                return .passthrough("客户端的 ALPN 都不支持（ALPN=\(alpn)）")
             }
             return .intercept
         case .needMore:

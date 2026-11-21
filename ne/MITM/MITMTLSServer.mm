@@ -436,23 +436,26 @@ static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
 
 /// 用 CSSL 的 ALPN 选择回调决定协议。
 ///
-/// 首期只接受 `http/1.1`：h2 服务端还不在范围内。客户端只提供 h2 时
-/// 直接握手失败，让上层回落成透传——不假装能处理。
+/// 支持 `h2` 与 `http/1.1`：`SSL_select_next_proto` 会按**客户端偏好顺序**
+/// 在我们支持的列表里选，浏览器把 h2 排在前面，所以 h2 客户端会拿到 h2。
+/// 两者都不支持时握手失败，让上层回落成透传——不假装能处理。
 static int MITMALPNCallback(SSL *ssl, const unsigned char **out,
                             unsigned char *outLen,
                             const unsigned char *in, unsigned int inLen,
                             void *arg) {
     (void)ssl;
     (void)arg;
-    // ALPN/NPN 的列表是「长度前缀」的线格式，不是裸字符串：
-    // 8 是 "http/1.1" 的字节数。
-    static const unsigned char kHTTP11Wire[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    // ALPN/NPN 的列表是「长度前缀」的线格式，不是裸字符串。
+    static const unsigned char kSupportedWire[] = {
+        2, 'h', '2',
+        8, 'h', 't', 't', 'p', '/', '1', '.', '1',
+    };
     const unsigned char *selected = nullptr;
     unsigned char selectedLen = 0;
     // peer = 客户端提供的列表，supported = 我们支持的列表。
     if (SSL_select_next_proto((unsigned char **)&selected, &selectedLen,
                               in, inLen,
-                              kHTTP11Wire, (unsigned int)sizeof(kHTTP11Wire)) != OPENSSL_NPN_NEGOTIATED) {
+                              kSupportedWire, (unsigned int)sizeof(kSupportedWire)) != OPENSSL_NPN_NEGOTIATED) {
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }
     *out = selected;

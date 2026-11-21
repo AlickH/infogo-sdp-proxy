@@ -357,6 +357,40 @@ else
     result websocket_echo="fail $ws_out"
 fi
 
+log "== 11.7 HTTP/2（下游 h2 → 上游 h1 翻译）=="
+curl --http2 --cacert "$CA" --max-time 30 -sS -D "$EVID/27-h2-headers.txt" \
+    -o "$EVID/27-h2-body.txt" "https://$TEST_HOST/hello" 2>"$EVID/27-h2.err"
+if grep -q "HTTP/2 200" "$EVID/27-h2-headers.txt" 2>/dev/null \
+   && grep -q "SDP-ORIGIN path=/hello" "$EVID/27-h2-body.txt" 2>/dev/null; then
+    result h2_get=ok
+else
+    result h2_get="fail $(head -1 "$EVID/27-h2-headers.txt" 2>/dev/null)"
+fi
+
+h2_local=$(curl --http2 --cacert "$CA" --max-time 30 -sS "https://$TEST_HOST/mitm-local" 2>"$EVID/27b-h2-local.err" || true)
+if [ "$h2_local" = "SDP-MITM-LOCAL-OK" ]; then result h2_map_local=ok; else result h2_map_local="mismatch $h2_local"; fi
+
+head -c 100000 /dev/urandom > "$WORK/upload-h2.bin"
+h2_upload_sha=$(shasum -a 256 "$WORK/upload-h2.bin" | awk '{print $1}')
+h2_upload=$(curl --http2 --cacert "$CA" --max-time 30 -sS -X POST \
+    --data-binary "@$WORK/upload-h2.bin" "https://$TEST_HOST/echo" 2>"$EVID/27c-h2-post.err" || true)
+if [ "$h2_upload" = "SDP-ECHO len=100000 sha=$h2_upload_sha" ]; then
+    result h2_post=ok
+else
+    result h2_post="mismatch $h2_upload"
+fi
+
+# h2 多路复用：同一连接上并发 4 条（curl 8 的 --parallel 走同一 h2 连接）
+: > "$EVID/27d-h2-parallel-codes.txt"
+for i in 1 2 3 4; do
+    curl --http2 --cacert "$CA" --max-time 30 -sS -o /dev/null \
+        -w "%{http_code}\n" "https://$TEST_HOST/hello?h2=$i" \
+        >> "$EVID/27d-h2-parallel-codes.txt" 2>/dev/null &
+done
+sleep 3
+h2_ok=$(grep -c "^200$" "$EVID/27d-h2-parallel-codes.txt" 2>/dev/null || true)
+if [ "$h2_ok" = "4" ]; then result h2_parallel=ok; else result h2_parallel="$h2_ok/4"; fi
+
 log "== 12. 抓包落盘 =="
 python3 - "$DATA/mitm-capture" > "$EVID/16-capture.txt" 2>&1 <<'PY'
 import glob, json, os, sys

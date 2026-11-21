@@ -49,6 +49,8 @@ enum HTTP1Engine {
         var defaultPort: UInt16
         /// 事务记录用的连接 id（与连接级记录关联）。
         var connectionID: UUID
+        /// 同一连接内的事务序号。HTTP/1.1 恒为 0；HTTP/2 每个 stream 递增。
+        var sequence: Int = 0
         /// 最近事务存储；nil 表示不记录（自检里可以只验证转发）。
         var store: TransactionStore?
         /// body 抓取；nil 表示不抓 body。开启后引擎会在内存里缓冲到单条
@@ -103,7 +105,11 @@ enum HTTP1Engine {
                 request = parsed
             }
         }
-        guard let head = request else { return }
+        guard let head = request else {
+            options.log("未收到完整请求头（连接提前结束）")
+            return
+        }
+        options.log("请求 \(head.method) \(head.target)")
 
         let host = head.host ?? options.defaultHost
         let port = HostPort.port(of: head) ?? options.defaultPort
@@ -119,7 +125,7 @@ enum HTTP1Engine {
             userAgent: head.userAgent,
             declaredBodyLength: head.value("Content-Length").flatMap(Int.init))
         let transactionID = options.store?.begin(connectionID: options.connectionID,
-                                                 sequence: 0,
+                                                 sequence: options.sequence,
                                                  request: requestSnapshot)
         let requestBodyBuffer = options.bodyStore.map {
             BodyCaptureBuffer(limit: $0.singleBodyLimit)
@@ -303,6 +309,9 @@ enum HTTP1Engine {
             },
             log: options.log)
 
+        if responseHead == nil {
+            options.log("上游没有响应（连接被关闭或 TLS 未完成）")
+        }
         if let responseBodyBuffer, !responseBodyPrefix.isEmpty {
             responseBodyBuffer.append(responseBodyPrefix)
         }

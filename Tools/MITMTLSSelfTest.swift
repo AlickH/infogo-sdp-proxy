@@ -81,11 +81,11 @@ struct MITMTLSSelfTest {
                        alpn: "http/1.1"))
 
         print("== 拒绝与超时 ==")
-        // 只给 h2：服务端必须拒绝，让上层回落透传，而不是降级
-        check("仅 h2 的客户端被拒绝（回落透传）",
+        // 只给 h2：服务端现在支持 h2，必须协商出 h2 而不是拒绝
+        check("仅 h2 的客户端协商出 h2",
               serveOne(server: server, port: &port, queue: queue,
                        expectedSNI: "h2only.example.com", trustPath: trustPath,
-                       alpn: "h2", expectHandshakeFailure: true))
+                       alpn: "h2", expectedALPN: "h2"))
         check("客户端不发数据时握手超时而不是挂住",
               handshakeTimesOut(server: server, queue: queue))
 
@@ -106,7 +106,8 @@ struct MITMTLSSelfTest {
                                  expectedSNI: String,
                                  trustPath: String,
                                  alpn: String,
-                                 expectHandshakeFailure: Bool = false) -> Bool {
+                                 expectHandshakeFailure: Bool = false,
+                                 expectedALPN: String = "http/1.1") -> Bool {
         guard let listener = listenLoopback() else {
             print("    无法监听回环端口")
             return false
@@ -174,8 +175,8 @@ struct MITMTLSSelfTest {
             print("    SAN 不匹配：\(sans)")
             return false
         }
-        guard client["alpn"] as? String == "http/1.1" else {
-            print("    ALPN 不是 http/1.1：\(String(describing: client["alpn"]))")
+        guard client["alpn"] as? String == expectedALPN else {
+            print("    ALPN 不是 \(expectedALPN)：\(String(describing: client["alpn"]))")
             return false
         }
         guard (client["response"] as? String)?.contains("sni=\(expectedSNI)") == true else {

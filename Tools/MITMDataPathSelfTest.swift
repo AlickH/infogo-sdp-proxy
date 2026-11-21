@@ -259,6 +259,34 @@ struct MITMDataPathSelfTest {
 
         // BoringTLS 的「自定义上游根」单独验一次：这条路径不走 MITM，
         // 出问题时能直接定位到 TLS 层（VM 验收里它报过 verify context 错误）。
+        print("== HTTP/2 下游 ==")
+        let h2Result = testHTTP2(runtime: runtime, listener: listener,
+                                 originPort: origin.port,
+                                 trustPath: trustPath,
+                                 host: "spike.example.com")
+        check("h2: 200 且响应体正确", h2Result.ok, h2Result.detail)
+
+        print("== HTTP/2（curl/nghttp2）==")
+        let curlH2 = testHTTP2WithCurl(runtime: runtime, listener: listener,
+                                       originPort: origin.port,
+                                       trustPath: trustPath,
+                                       host: "spike.example.com")
+        check("h2 curl 200 + 响应体", curlH2.ok, curlH2.detail)
+
+        let h2Large = testHTTP2WithCurl(runtime: runtime, listener: listener,
+                                        originPort: origin.port,
+                                        trustPath: trustPath,
+                                        host: "spike.example.com",
+                                        path: "/large")
+        check("h2 大 body 完整性", h2Large.ok, h2Large.detail)
+        let h2Stream = testHTTP2WithCurl(runtime: runtime, listener: listener,
+                                         originPort: origin.port,
+                                         trustPath: trustPath,
+                                         host: "spike.example.com",
+                                         path: "/stream")
+        check("h2 chunked 流式", h2Stream.detail.contains("EVENT-2"),
+              h2Stream.detail)
+
         print("== 上游根证书 ==")
         if let originPEM = try? Data(contentsOf: workspace.root
             .appendingPathComponent("origin.pem")),
@@ -339,11 +367,44 @@ struct MITMDataPathSelfTest {
         }
 
         static let originScript = """
-import http.server, ssl, sys
+import gzip, hashlib, http.server, ssl, sys, time
 cert, key, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         hdr = self.headers.get('X-Mitm-Test') or '-'
+        if self.path.startswith('/large'):
+            size = 200_000
+            body = (b'0123456789abcdef' * (size // 16 + 1))[:size]
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('X-Sha256', hashlib.sha256(body).hexdigest())
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/gzip':
+            body = gzip.compress(b'GZIP-OK ' * 2000)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/stream':
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+            for index in range(3):
+                payload = ('data: EVENT-%d' % index).encode() + bytes([10, 10])
+                crlf = bytes([13, 10])
+                self.wfile.write((b'%x' % len(payload)) + crlf + payload + crlf)
+                self.wfile.flush()
+                time.sleep(0.05)
+            self.wfile.write(b'0' + bytes([13, 10, 13, 10]))
+            self.wfile.flush()
+            return
         body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
@@ -352,9 +413,11 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def log_message(self, *args): pass
-srv = http.server.HTTPServer(('127.0.0.1', port), H)
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)
+srv.request_queue_size = 128
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
+ctx.maximum_version = ssl.TLSVersion.TLSv1_2
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 print(srv.server_address[1], flush=True)
 srv.serve_forever()
@@ -453,6 +516,196 @@ print(json.dumps(out))
 
     /// 用 socketpair 模拟「客户端已发首包」：写进去，再对读端做裁决。
     /// 裁决必须只读不消费——否则透传时连接会被削掉开头一段。
+    // MARK: - HTTP/2 探针
+
+    /// 用一条真实 TLS（ALPN=h2）连接验证下游 h2：发一个 GET，收 HEADERS+DATA。
+    private static func testHTTP2(runtime: MITMRuntime, listener: Listener,
+                                  originPort: UInt16, trustPath: String,
+                                  host: String) -> (ok: Bool, detail: String) {
+        let serverServed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var addr = sockaddr()
+            var length = socklen_t(MemoryLayout<sockaddr>.size)
+            let clientFD = accept(listener.fd, &addr, &length)
+            guard clientFD >= 0 else { serverServed.signal(); return }
+            defer { close(clientFD) }
+            let inner = DispatchSemaphore(value: 0)
+            Task {
+                _ = await runtime.intercept(clientFD: clientFD, host: host,
+                                            port: 443, dialUpstream: { _, _, _ in
+                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
+                })
+                inner.signal()
+            }
+            inner.wait()
+            serverServed.signal()
+        }
+
+        guard let mitmCA = try? Data(contentsOf: URL(fileURLWithPath: trustPath)),
+              let caDER = MITMTLSCertificateDERFromPEM(mitmCA, nil) else {
+            return (false, "MITM CA 读取失败")
+        }
+        let options = BoringTLSOptions()
+        options.serverName = host
+        options.alpn = ["h2"]
+        options.rootCADER = caDER
+        let connectSem = DispatchSemaphore(value: 0)
+        let streamBox = MITMBoxForTest<BoringTLSStream>()
+        guard let base = try? TestTCPProxyStream.connect(host: "127.0.0.1",
+                                                          port: listener.port) else {
+            return (false, "TCP 连接 listener 失败")
+        }
+        BoringTLSStream.connect(base: base, options: options, queue: .global()) { result in
+            if case .success(let stream) = result { streamBox.value = stream }
+            connectSem.signal()
+        }
+        connectSem.wait()
+        guard let tls = streamBox.value else { return (false, "TLS 握手失败") }
+
+        let engineStream = tls.asEngineStream()
+        let resultBox = MITMBoxForTest<(Bool, String)>()
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            resultBox.value = await h2Exchange(stream: engineStream, host: host,
+                                               path: "/h2test")
+            done.signal()
+        }
+        done.wait()
+        serverServed.wait()
+        return resultBox.value ?? (false, "h2 无结果")
+    }
+
+    /// 用真实 curl（nghttp2）打一条 h2 请求，覆盖真实客户端的帧形态
+    /// （带 SETTINGS 参数、WINDOW_UPDATE、动态表等，自写探针覆盖不到）。
+    private static func testHTTP2WithCurl(runtime: MITMRuntime, listener: Listener,
+                                          originPort: UInt16, trustPath: String,
+                                          host: String,
+                                          path: String = "/curlh2") -> (ok: Bool, detail: String) {
+        let serverServed = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var addr = sockaddr()
+            var length = socklen_t(MemoryLayout<sockaddr>.size)
+            let clientFD = accept(listener.fd, &addr, &length)
+            guard clientFD >= 0 else { serverServed.signal(); return }
+            defer { close(clientFD) }
+            let inner = DispatchSemaphore(value: 0)
+            Task {
+                _ = await runtime.intercept(clientFD: clientFD, host: host,
+                                            port: 443, dialUpstream: { _, _, _ in
+                    try TestTCPProxyStream.connect(host: "127.0.0.1", port: originPort)
+                })
+                inner.signal()
+            }
+            inner.wait()
+            serverServed.signal()
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = [
+            "--http2", "--max-time", "20", "-sS",
+            "--cacert", trustPath,
+            "--connect-to", "\(host):443:127.0.0.1:\(listener.port)",
+            "https://\(host):443\(path)",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do { try process.run() } catch {
+            return (false, "curl 启动失败：\(error)")
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        serverServed.wait()
+        let body = String(decoding: data, as: UTF8.self)
+        var ok = process.terminationStatus == 0
+        if path == "/large" {
+            ok = ok && data.count == 200_000
+            ok = ok && (0..<data.count).allSatisfy { data[data.startIndex + $0]
+                == Array("0123456789abcdef".utf8)[$0 % 16] }
+        } else if path == "/stream" {
+            ok = ok && body.contains("EVENT-2")
+        } else {
+            ok = ok && body.contains("ORIGIN-OK")
+        }
+        return (ok, "rc=\(process.terminationStatus) bytes=\(data.count) body=\(body.prefix(60))")
+    }
+
+    /// 最小 h2 客户端交互：preface → SETTINGS → HEADERS → 读响应。
+    private static func h2Exchange(stream: HTTP1Engine.Stream, host: String,
+                                   path: String) async -> (Bool, String) {
+        var out = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        out.append(h2Frame(type: 0x4, flags: 0, stream: 0, payload: Data()))
+        let headers = HPACKEncoder.encode([
+            (":method", "GET"), (":path", path), (":scheme", "https"),
+            (":authority", host),
+        ])
+        out.append(h2Frame(type: 0x1, flags: 0x5, stream: 1, payload: headers))
+        do {
+            try await stream.send(out)
+        } catch {
+            return (false, "发送失败：\(error)")
+        }
+
+        var status: String?
+        var body = Data()
+        var decoder = HPACKDecoder()
+        var buffer = Data()
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            guard let data = try? await stream.receive(64 * 1024) else {
+                break
+            }
+            buffer.append(data)
+            while buffer.count >= 9 {
+                let header = [UInt8](buffer.prefix(9))
+                let length = (Int(header[0]) << 16) | (Int(header[1]) << 8) | Int(header[2])
+                guard buffer.count >= 9 + length else { break }
+                let type = header[3]
+                let flags = header[4]
+                let streamID = (UInt32(header[5] & 0x7f) << 24)
+                    | (UInt32(header[6]) << 16) | (UInt32(header[7]) << 8)
+                    | UInt32(header[8])
+                let start = buffer.startIndex + 9
+                let payload = Data(buffer[start..<(start + length)])
+                buffer.removeFirst(9 + length)
+                if type == 0x4 && (flags & 0x1) == 0 {
+                    try? await stream.send(h2Frame(type: 0x4, flags: 0x1, stream: 0,
+                                                   payload: Data()))
+                } else if type == 0x1 && streamID == 1 {
+                    if let fields = try? decoder.decode(payload) {
+                        status = fields.first { $0.0 == ":status" }?.1
+                    }
+                } else if type == 0x0 && streamID == 1 {
+                    body.append(payload)
+                }
+                if streamID == 1 && type == 0x0 && (flags & 0x1) != 0 {
+                    let text = String(decoding: body, as: UTF8.self)
+                    let ok = status == "200" && text.contains("ORIGIN-OK")
+                    return (ok, "status=\(status ?? "nil") body=\(text.prefix(60))")
+                }
+            }
+        }
+        return (false, "超时 status=\(status ?? "nil")")
+    }
+
+    static func h2Frame(type: UInt8, flags: UInt8, stream: UInt32,
+                        payload: Data) -> Data {
+        var out = Data()
+        let length = UInt32(payload.count)
+        out.append(UInt8((length >> 16) & 0xff))
+        out.append(UInt8((length >> 8) & 0xff))
+        out.append(UInt8(length & 0xff))
+        out.append(type)
+        out.append(flags)
+        out.append(UInt8((stream >> 24) & 0x7f))
+        out.append(UInt8((stream >> 16) & 0xff))
+        out.append(UInt8((stream >> 8) & 0xff))
+        out.append(UInt8(stream & 0xff))
+        out.append(payload)
+        return out
+    }
+
     // MARK: - CA 自举
 
     /// NE 侧 CA 自动生成：缺失就生成、存在就复用、只剩一半就整对重生成。
@@ -537,12 +790,12 @@ print(json.dumps(out))
             check("h1.1 客户端被接管", false)
         }
 
-        // 只给 h2 → 透传（首期没有 h2 服务端，必须回落而不是拒掉握手）
+        // 只给 h2 → 也要接管（h2 走 HTTP2MITM）
         let h2 = buildClientHello(sni: "spike.example.com", alpn: ["h2"])
-        if let decision = decide(h2), case .passthrough(let reason) = decision {
-            check("仅 h2 客户端透传", reason.contains("HTTP/1.1"), reason)
+        if let decision = decide(h2) {
+            check("仅 h2 客户端被接管", decision.isIntercept, "\(decision)")
         } else {
-            check("仅 h2 客户端透传", false)
+            check("仅 h2 客户端被接管", false)
         }
 
         // ECH → 透传（看不到真实 SNI）
@@ -662,6 +915,10 @@ print(json.dumps(out))
         private var count = 0
         var value: Int { lock.lock(); defer { lock.unlock() }; return count }
         func increment() { lock.lock(); count += 1; lock.unlock() }
+    }
+
+    final class MITMBoxForTest<T>: @unchecked Sendable {
+        var value: T?
     }
 
     final class ResultBox: @unchecked Sendable {

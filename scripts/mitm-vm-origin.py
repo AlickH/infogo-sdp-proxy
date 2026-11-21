@@ -143,9 +143,12 @@ def main():
 
     # ThreadingHTTPServer：并发场景下串行服务器会把请求排队到超时，
     # 会污染「并发 8 条」的验收结论。
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    # 默认 backlog=5：并发 8 条 TLS 握手时可能有一条被拒（CONNECT 返回 5）。
-    server.request_queue_size = 128
+    # backlog 必须在 listen 之前生效：HTTPServer.__init__ 里已经 listen(5)，
+    # 构造完再改 request_queue_size 没用，并发握手仍会被拒（CONNECT 返回 5）。
+    class Server(http.server.ThreadingHTTPServer):
+        request_queue_size = 128
+
+    server = Server(("127.0.0.1", port), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     # VM 里的 Python 是 macOS 自带的 3.9（LibreSSL 2.8）。它对 TLS 1.3 的

@@ -91,15 +91,15 @@ enum MITMInterceptor {
 
         // 2. 客户端流：TLS 明文 → 引擎的闭包流。它持有 connection 的生命周期。
         let clientStream = MITMTLSStream(connection: connection, fd: clientFD)
+        let engineClient = clientStream.asEngineStream()
 
         // 3. 上游：拨号 → 在其上跑 TLS 客户端 → 转成引擎的闭包流。
-        let host = context.host
+        // 必须用工厂传进来的 host/port，而不是 context 里的：URL 改写可能已经把
+        // 请求指向另一个域名（`https://a.com/x` → `https://b.com/y`）。
         let port = context.port
         let dial = context.dialUpstream
         let skipVerify = context.skipUpstreamVerify
         let log = context.log
-        // 必须用工厂传进来的 host/port，而不是 context 里的：URL 改写可能已经把
-        // 请求指向另一个域名（`https://a.com/x` → `https://b.com/y`）。
         let upstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort,
                                                       egressOverride in
             let base = try await dial(upstreamHost, upstreamPort, egressOverride)
@@ -118,22 +118,34 @@ enum MITMInterceptor {
             return tls.asEngineStream()
         }
 
-        // 4. HTTP 引擎。
-        let options = HTTP1Engine.Options(
-            rules: context.rules,
-            scheme: "https",
-            defaultHost: sni,
-            defaultPort: port,
-            connectionID: UUID(),
-            store: context.store,
-            bodyStore: context.bodyStore,
-            headerStore: context.headerStore,
-            capture: context.capture,
-            rewrites: context.rewrites,
-            log: { message in log("\(sni) \(message)") })
+        // 4. 两条路径共用同一份引擎配置（规则/改写/抓包/上游）。
+        let pipeline = MITMHTTPPipeline(
+            makeOptions: { defaultHost, connectionID, sequence in
+                HTTP1Engine.Options(
+                    rules: context.rules,
+                    scheme: "https",
+                    defaultHost: defaultHost,
+                    defaultPort: port,
+                    connectionID: connectionID,
+                    sequence: sequence,
+                    store: context.store,
+                    bodyStore: context.bodyStore,
+                    headerStore: context.headerStore,
+                    capture: context.capture,
+                    rewrites: context.rewrites,
+                    log: { message in log("\(sni) \(message)") })
+            },
+            upstream: upstream)
 
-        await HTTP1Engine.run(client: clientStream.asEngineStream(),
-                              options: options,
+        // 5. 按协商出的 ALPN 选客户端侧引擎：h2 走 HTTP2MITM（上游仍是 h1）。
+        if alpn == "h2" {
+            let ok = await HTTP2MITM.run(client: engineClient, pipeline: pipeline,
+                                         defaultHost: sni, defaultPort: port,
+                                         log: { message in log("\(sni) h2 \(message)") })
+            return ok
+        }
+        await HTTP1Engine.run(client: engineClient,
+                              options: pipeline.makeOptions(sni, UUID(), 0),
                               upstream: upstream)
         return true
     }

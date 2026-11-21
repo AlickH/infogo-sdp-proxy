@@ -250,8 +250,10 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 
 - 用 Surge 风格的 host list：`*`、`?`、`-` 排除；bare host 默认 443；
   `host:port` 或 `:0` 指定端口。
-- 首期 ALPN 只给 `http/1.1`：浏览器同时支持 h1/h2，会降级；只支持 h2 的
-  客户端（gRPC 等）直接透传，不 MITM。
+- 下游 ALPN 支持 `h2` 与 `http/1.1`（服务端偏好按客户端顺序选）：h2 走
+  `HTTP2MITM`，h1 走 `HTTP1Engine`。上游仍是 HTTP/1.1，每个 h2 stream 翻译
+  成一次独立的单事务请求——规则、改写、抓包因此只有一套实现。
+- h2 上游多路复用、trailers、优先级、服务端推送都不做（见 7.8）。
 - 对 MITM 命中的 host **阻断 QUIC**（Surge 的 `auto-quic-block` 默认行为），
   否则浏览器走 HTTP/3 绕过。可以在 UDP 平面按 SNI/端口丢，或封这些 host 的
   UDP 443。QUIC 用 ECH 或没有 SNI 时只能按 IP/端口策略，不能保证只影响目标 host。
@@ -419,8 +421,7 @@ TLS 桥的实测结论（2026-11-18）：
 - OpenSSL 严格校验要求 **SKI 与 AKI 成对**，只加 AKI 会报
   `Missing Authority Key Identifier`；
 - ALPN 列表是「长度前缀」线格式，传裸字符串会导致协商失败；
-- 只给 `h2` 的客户端被 `no_application_protocol` 拒绝，符合「不能 MITM 就
-  透传」的设计；
+- 只给 `h2` 的客户端协商出 `h2`，交给 `HTTP2MITM`；两个协议都不给才拒绝；
 - 握手与读写已经是**非阻塞 + 事件驱动**：`MITMTLSAcceptStart` /
   `MITMTLSHandshakeStep` / `MITMTLSReadTry` / `MITMTLSWriteTry` 返回
   `OK / WantRead / WantWrite / Closed / Error` 五态，由持有 fd 的一方
@@ -569,13 +570,14 @@ struct CaptureSession {
 
 **TLS**
 
-- 最低 TLS 1.2，优先 1.3；ALPN：首期只选 `http/1.1`。
+- 最低 TLS 1.2，优先 1.3；ALPN 提供 `h2` + `http/1.1`（客户端偏好决定）。上游
+  只提供 `http/1.1`。
 - 服务端：SNI 回调选证书；ALPN 回调；握手超时；并发上限。
 - 客户端：SNI/ALPN；用系统根 + `SecTrust` 校验证书和 hostname；失败返回 502/关闭。
 - 不支持 renegotiation；session ticket 可选；OCSP 不做。
 - 客户端证书（mTLS）不代理；bypass。
-- 如果客户端只提供 `h2`、没有 `http/1.1`，服务端不能强行选 h1.1；
-  首期直接透传这条连接，不做 MITM。
+- 只提供 `h2` 的客户端（gRPC 等）现在会被接管并说 h2；不认识 ALPN 的
+  客户端直接透传（不假装能处理）。
 
 **Host list**
 
@@ -775,6 +777,39 @@ URL-REGEX,^https://example\.com/(ad|track),DIRECT
 - SSE：响应体是流；按流式转发，抓包有上限；不要整段缓冲。
 - gRPC：h2 + trailers；默认透传；body 改写不支持；抓包记录 headers/trailers。
 - CONNECT：MITM 内部一般不再出现；若出现，按隧道处理。
+
+### 7.8.1 HTTP/2 下游（已实现）
+
+```text
+客户端 ──TLS(ALPN=h2)──▶ HTTP2MITM ──每 stream 一次──▶ HTTP1Engine ──TLS(h1)──▶ 上游
+```
+
+- **帧层**自己实现（`HTTP2Client` 是 CONNECT 隧道语义，不适用请求/响应）：
+  SETTINGS（含 ACK）/ HEADERS / CONTINUATION / DATA / WINDOW_UPDATE /
+  PING / RST_STREAM / GOAWAY；PADDED、PRIORITY 标志位正确处理。
+- **HPACK** 复用同模块实现（`HPACK.swift`：静态表 + 动态表 + Huffman 解码；
+  编码只用静态表 + literal，不做 Huffman——合规且够快）。
+- **请求翻译**：`:method` / `:path` / `:authority` + 普通头 → 一条
+  `HTTP/1.1` 请求；连接相关头（`connection` / `transfer-encoding` /
+  `upgrade` / `te`）丢掉；`content-length` 由请求体重新计算；
+  `Expect: 100-continue` 在 h2 层直接回 `:status 100`（否则客户端会等 100
+  才发 body，而我们等 END_STREAM 才开始事务，互相死锁）。
+- **响应翻译**：`HTTP1Engine` 写出的 h1 原始字节 → 解析响应头 → h2 HEADERS
+  （**头名必须小写**，否则 nghttp2 判协议错误、客户端 RST_STREAM）→ DATA。
+  上游 `Transfer-Encoding: chunked` 先就地解帧再发 DATA；1xx 先发
+  informational HEADERS 再等最终响应。
+- **流控**：入站 DATA 立即回 WINDOW_UPDATE（连接级 + 流级）；出站按对端
+  SETTINGS 的 `INITIAL_WINDOW_SIZE` 初始化每个 stream 窗口（curl 是 1GB），
+  窗口不足时挂起并等 WINDOW_UPDATE。**不能把 stream 初始窗口写死 65535**，
+  否则大响应第一窗后必卡死。
+- **并发**：每个 stream 一个 Task 跑一次 `HTTP1Engine`，各自独立上游连接。
+- **生命周期**：合成的引擎客户端流在请求字节发完后**不能返回 nil**——那会被
+  h1 引擎当成客户端半关闭，给上游发 close_notify，响应直接丢失；应挂起等
+  `cancel`。响应收尾（closeWrite 与 cancel 两条路径）必须幂等，否则会发两条
+  END_STREAM。
+
+已知边界：不做上游 h2 多路复用（每 stream 一条上游连接）、trailers、
+优先级、服务端推送、h2c；响应体大于窗口时依赖客户端及时回 WINDOW_UPDATE。
 
 ### 7.9 边界
 
