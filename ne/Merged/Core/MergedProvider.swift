@@ -905,6 +905,12 @@ final class MergedProvider: NEPacketTunnelProvider {
         let profile = loadProfile()
         // 初始化 GEOIP 数据：只装 MaxMind 库。文件由 GeoIPRefresher 在 NE 内
         // 定时更新；缺失时 GEOIP 规则不命中（规则表继续走 FINAL），不猜结果。
+        if let configured = (cfg["geositePath"] as? String),
+           !configured.trimmingCharacters(in: .whitespaces).isEmpty {
+            GeoSiteStore.shared.load(path: configured)
+        } else if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
+            GeoSiteStore.shared.load(path: dir.appendingPathComponent("geosite.dat").path)
+        }
         if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
             let country = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
             let asn = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path

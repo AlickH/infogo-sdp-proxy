@@ -821,6 +821,8 @@ struct ProfileRule: Equatable {
         case geoip = "GEOIP"
         /// IP 所属自治系统，如 IP-ASN,AS13335,DIRECT
         case ipASN = "IP-ASN"
+        /// geosite 分类，如 GEOSITE,cn,DIRECT（需要用户提供 geosite.dat）
+        case geosite = "GEOSITE"
         /// 连接协议：TCP / UDP / DNS（应用层协议需要解密，不支持）
         case `protocol` = "PROTOCOL"
         /// User-Agent。只在**系统代理入口**可用：客户端发 CONNECT 时带的

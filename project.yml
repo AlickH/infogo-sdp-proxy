@@ -321,6 +321,7 @@ targets:
       - path: "ne/Merged/Net/RejectResponder.swift"
       - path: "Vendor/SpotierCore/Routing/RouteTable.swift"
       - path: "ne/Merged/Rule/RuleEngine.swift"
+      - path: "ne/Merged/Rule/GeoSite.swift"
       - path: "ne/HTTP/HTTP1Head.swift"
       - path: "ne/HTTP/HTTP1Engine.swift"
       - path: "ne/HTTP/HTTPTransaction.swift"

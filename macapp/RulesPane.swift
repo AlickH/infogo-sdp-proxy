@@ -658,6 +658,7 @@ struct RuleEditSheet: View {
         "IN-PORT",
         "GEOIP",
         "IP-ASN",
+        "GEOSITE",
         "PORT",
         "PROTOCOL",
         "USER-AGENT",
@@ -767,6 +768,7 @@ struct RuleEditSheet: View {
         case "IP-CIDR": return "目的 IP 落在该网段时命中"
         case "GEOIP": return "目的 IP 属于该国家/地区时命中，如 CN"
         case "IP-ASN": return "目的 IP 属于该自治系统时命中，如 AS13335（需要 MaxMind ASN 库）"
+        case "GEOSITE": return "域名属于该 geosite 分类时命中，如 cn / gfw（需要 geosite.dat）"
         case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
         case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
         case "IP-SUFFIX": return "目的 IPv4 的后缀匹配，如 1.2.3.4 命中 10.0.1.2.3.4"
@@ -795,6 +797,7 @@ struct RuleEditSheet: View {
         case "IP-CIDR": return "192.168.1.0/24"
         case "GEOIP": return "CN"
         case "IP-ASN": return "AS13335"
+        case "GEOSITE": return "cn"
         case "PORT", "DEST-PORT": return "8080 或 100-200 或 >=50000"
         case "IP-CIDR6": return "2001:db8::/32"
         case "IP-SUFFIX": return "1.2.3.4"

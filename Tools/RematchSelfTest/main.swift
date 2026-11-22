@@ -412,6 +412,72 @@ struct RematchSelfTestMain {
                      domain: domain, ipProtocol: proto)
     }
 
+    // MARK: - GEOSITE（最小 protobuf 数据）
+
+    static func varint(_ value: UInt64) -> [UInt8] {
+        var v = value; var out: [UInt8] = []
+        repeat {
+            var byte = UInt8(v & 0x7f); v >>= 7
+            if v != 0 { byte |= 0x80 }
+            out.append(byte)
+        } while v != 0
+        return out
+    }
+
+    static func field(_ number: Int, _ bytes: [UInt8]) -> [UInt8] {
+        var out = varint(UInt64((number << 3) | 2))
+        out += varint(UInt64(bytes.count))
+        out += bytes
+        return out
+    }
+
+    static func domain(_ type: Int, _ value: String) -> [UInt8] {
+        var out = varint(UInt64((1 << 3) | 0)) + varint(UInt64(type))
+        out += field(2, Array(value.utf8))
+        return out
+    }
+
+    static func geoSite(_ code: String, _ domains: [[UInt8]]) -> [UInt8] {
+        var out = field(1, Array(code.utf8))
+        for d in domains { out += field(2, d) }
+        return out
+    }
+
+    static func testGeoSite() {
+        print("== GEOSITE ==")
+        let cn = geoSite("cn", [
+            domain(2, "example.cn"), domain(3, "full.example"),
+            domain(0, "keyword"), domain(1, "^regex\\."),
+        ])
+        let gfw = geoSite("gfw", [domain(2, "blocked.test")])
+        var list: [UInt8] = []
+        list += field(1, cn); list += field(1, gfw)
+        let path = NSTemporaryDirectory() + "geosite-\(UUID().uuidString).dat"
+        try? Data(list).write(to: URL(fileURLWithPath: path))
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        _ = GeoSiteStore.shared.load(path: path)
+
+        check("GEOSITE 解析", ProfileRule.parse("GEOSITE,cn,REJECT")?.kind == .geosite)
+        check("GEOSITE 后缀命中", GeoSiteStore.shared.matches("cn", domain: "a.example.cn"))
+        check("GEOSITE 自身命中", GeoSiteStore.shared.matches("cn", domain: "example.cn"))
+        check("GEOSITE 标签边界", !GeoSiteStore.shared.matches("cn", domain: "notexample.cn"))
+        check("GEOSITE Full 命中", GeoSiteStore.shared.matches("cn", domain: "full.example"))
+        check("GEOSITE Plain 命中", GeoSiteStore.shared.matches("cn", domain: "xkeywordy"))
+        check("GEOSITE Regex 命中", GeoSiteStore.shared.matches("cn", domain: "regex.test"))
+        check("GEOSITE 第二个分类", GeoSiteStore.shared.matches("gfw", domain: "a.blocked.test"))
+        check("GEOSITE 未知分类", !GeoSiteStore.shared.matches("none", domain: "a.example.cn"))
+
+        if let e = logicRuleEngine(["GEOSITE,cn,REJECT", "MATCH,DIRECT"]) {
+            let hit = MatchContext(destination: 0, port: 443,
+                                   domain: "a.example.cn", ipProtocol: 6)
+            let miss = MatchContext(destination: 0, port: 443,
+                                    domain: "other.com", ipProtocol: 6)
+            check("GEOSITE 规则命中", e.matchedRule(for: hit)?.policy == "REJECT")
+            check("GEOSITE 规则不命中", e.matchedRule(for: miss) == nil
+                  || e.finalOutbound != nil)
+        } else { check("GEOSITE 规则表构建", false) }
+    }
+
     /// NETWORK / IP-SUFFIX / SRC-IP-CIDR / SRC-IP-CIDR6。
     static func testExtendedMatchRules() {
         print("== 扩展匹配 NETWORK / IP-SUFFIX / SRC-IP-CIDR ==")
@@ -1019,6 +1085,7 @@ struct RematchSelfTestMain {
 
         testLogicalRules()
         testExtendedMatchRules()
+        testGeoSite()
 
         // ── 0. 配置解析：sub-rules / rematch 节点字段 / 序列化往返 ─────────
         let yamlText = subDirectYAML.joined(separator: "\n") + "\n"

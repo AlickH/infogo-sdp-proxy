@@ -267,6 +267,8 @@ struct RoutingRule {
         case geoip(String)
         /// 目的 IP 所属自治系统（AS 号）。
         case ipASN(UInt64)
+        /// 域名属于 geosite 分类（如 cn / gfw）。
+        case geosite(String)
         /// 按端口匹配（TCP/UDP 目的端口），带比较运算符
         case port(PortCondition)
         /// 目的 IPv6 落在该网段
@@ -348,6 +350,9 @@ extension RoutingRule.Match {
             // GEOIP 只能对真实 IP 判定。假 IP 属于 198.18.0.0/16，
             // 拿它查国家只会一律落到「不属于任何国家」。
             return GeoIPStore.shared.contains(code, ip: ctx.realIP ?? ctx.destination)
+        case .geosite(let code):
+            guard let host = ctx.domain else { return false }
+            return GeoSiteStore.shared.matches(code, domain: host)
         case .ipASN(let want):
             guard let asn = GeoIPStore.shared
                 .autonomousSystem(of: ctx.realIP ?? ctx.destination)?.number
@@ -867,6 +872,14 @@ final class RuleEngine {
             let code = r.value.uppercased()
             guard !code.isEmpty else { return nil }
             return .geoip(code)
+        case .geosite:
+            let code = r.value.lowercased().trimmingCharacters(in: .whitespaces)
+            guard !code.isEmpty else { return nil }
+            if !GeoSiteStore.shared.has(code) {
+                Diag.log("rule", "GEOSITE 分类「\(code)」不在已载入数据里"
+                         + "（geosite.dat 未安装或版本不同），规则不会命中")
+            }
+            return .geosite(code)
         case .ipASN:
             let raw = r.value.uppercased().trimmingCharacters(in: .whitespaces)
             let digits = raw.hasPrefix("AS") ? String(raw.dropFirst(2)) : raw
