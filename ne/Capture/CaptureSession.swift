@@ -384,13 +384,14 @@ extension CaptureRecorder {
 
     /// 从会话名解析开始时间；不是合法会话名返回 nil（不碰用户其它目录）。
     static func sessionDate(from name: String) -> Date? {
-        // 名字可能带 `-2` 后缀（同秒内多次开始）；只取时间前缀。
-        guard name.count >= 19 else { return nil }
+        // 基本名是 `yyyy-MM-dd-HHmmss`（17 字符），可能带 `-2` 后缀
+        // （同秒内多次开始）；只取时间前缀。
+        guard name.count >= 17 else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         // 会话目录名不带时区，按本机时区解析——与创建时用的是同一套。
         formatter.timeZone = TimeZone.current
-        return formatter.date(from: String(name.prefix(19)))
+        return formatter.date(from: String(name.prefix(17)))
     }
 }

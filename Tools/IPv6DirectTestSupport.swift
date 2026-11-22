@@ -17,6 +17,10 @@ struct MatchContext {
     let port: UInt16?
     let domain: String?
     var ipProtocol: UInt8? = nil
+    var source: UInt32 = 0
+    var source6: [UInt8]? = nil
+    var inType: String? = nil
+    var inPort: UInt16? = nil
     var sniffedProtocol: String? = nil
     var realIP: UInt32? = nil
 }
@@ -97,4 +101,35 @@ final class GeoIPStore: @unchecked Sendable {
 /// App Group 存储替身：本自检里只有 DnsProxy 需要 dataDirectory（不落盘）。
 enum SharedStore {
     static var dataDirectory: URL? { nil }
+}
+
+
+// HTTP2Client 的 MASQUE/默认 TLS 桩（本自检不链接 MASQUE/H2 C++）。
+enum MASQUERequestKind { case ip, udp, tcp }
+
+struct MASQUEIPRequestURI {
+    let scheme: String
+    let authority: String
+    let path: String
+    init(scheme: String, authority: String, path: String) {
+        self.scheme = scheme
+        self.authority = authority
+        self.path = path
+    }
+}
+
+func masqueLog(_ message: String) {}
+
+final class HTTP2TLSStream {
+    var handshakeMilliseconds: Double = 0
+    var handshakeHandler: ((Error?) -> Void)?
+    var dataHandler: ((Data) -> Void)?
+    var failureHandler: ((Error) -> Void)?
+    init(host: String, port: UInt16, sni: String?,
+         privateKeyDER: Data?, certificateDER: Data?,
+         pinnedServerKeyDER: Data?, skipVerify: Bool,
+         allowMissingALPN: Bool, queue: DispatchQueue) {}
+    func start() {}
+    func write(_ data: Data, completion: @escaping (Error?) -> Void) { completion(nil) }
+    func close() {}
 }

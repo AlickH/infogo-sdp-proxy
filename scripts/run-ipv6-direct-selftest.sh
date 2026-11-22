@@ -32,6 +32,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Rule/ProtocolSniffer.swift \
   ne/Merged/Rule/RuleHitStore.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
+  ne/Capture/PcapRecorder.swift \
   ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/PacketDispatcher.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift \
   ne/Merged/Net/DnsDoTConnection.swift ne/Merged/Net/DnsMessage.swift \
@@ -50,7 +51,10 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Capture/BodyStore.swift ne/Capture/HeaderStore.swift \
   ne/Capture/CaptureConfig.swift ne/Capture/CaptureReader.swift \
   ne/Pipeline/RewriteConfig.swift \
-  ne/Proxy/HTTP2/HPACK.swift ne/Proxy/SwiftQUIC/QUICHuffman.swift \
+  ne/Proxy/HTTP2/HPACK.swift ne/Proxy/HTTP2/HTTP2Client.swift \
+  ne/Proxy/TrustTunnel/H2TLSBridge.swift \
+  ne/MITM/H2UpstreamStream.swift ne/MITM/H2UpstreamPool.swift \
+  ne/Proxy/SwiftQUIC/QUICHuffman.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
   "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
   -framework SDPTransport -lc++ \

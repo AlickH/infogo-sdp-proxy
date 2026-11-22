@@ -18,14 +18,16 @@ PROBE_OBJS=()
 for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
           ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/Reality/RealityTLS.mm \
           ne/Proxy/MASQUE/MASQUEC.mm ne/Proxy/SSH/SSHClient.mm \
+          ne/Proxy/Core/BoringTLS.mm ne/MITM/MITMTLSServer.mm \
           ne/Merged/OpenVPNTLS.mm; do
     obj="build/native-probe-$(basename "$mm" .mm).o"
     clang++ "${CXXFLAGS[@]}" -c "$mm" -o "$obj"
     PROBE_OBJS+=("$obj")
 done
-if ! swiftc -O -swift-version 5 -parse-as-library \
+if ! swiftc -O -swift-version 5 -parse-as-library -DBORING_TLS \
     ${PROXY_SOURCES} \
     "${SELFTEST_NE_SOURCES[@]}" \
+    ne/MITM/*.swift ne/HTTP/*.swift ne/Capture/*.swift ne/Pipeline/RewriteConfig.swift \
     Tools/NativeProbeSelfTest.swift \
     "${PROBE_OBJS[@]}" \
     Vendor/libssh2/lib/libssh2.a \

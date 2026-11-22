@@ -39,6 +39,11 @@ protocol ProxyDialer: AnyObject {
 }
 
 extension ProxyDialer {
+    /// 生产实现里这个 helper 在 Dialer.swift；自检只编译 MASQUEDialer，
+    /// 用一个空实现补齐（自检不配 client-fingerprint/fingerprint）。
+    static func unsupportedTLSModifier(_ config: [String: String],
+                                       type: String) -> String? { nil }
+
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool { true }
     func udpTransport(host: String, port: UInt16,
@@ -307,13 +312,13 @@ func runOptionValidationTests() {
 
     expect("congestion-controller=brutal（无速率来源）",
            ["congestion-controller": "brutal"], accepted: false)
-    expect("congestion-controller=bbr（无 BBR 实现）",
-           ["congestion-controller": "bbr"], accepted: false)
-    expect("congestion-controller=cubic（未实现）",
-           ["congestion-controller": "cubic"], accepted: false)
+    expect("congestion-controller=bbr（BBRv1）",
+           ["congestion-controller": "bbr"], accepted: true)
+    expect("congestion-controller=cubic",
+           ["congestion-controller": "cubic"], accepted: true)
     expect("congestion-controller=quic（未知值）",
            ["congestion-controller": "quic"], accepted: false)
-    expect("bbr-profile=standard（没有 BBR）",
+    expect("bbr-profile=standard（只支持 BBRv1）",
            ["bbr-profile": "standard"], accepted: false)
     expect("cwnd=0", ["cwnd": "0"], accepted: false)
     expect("cwnd=1（小于 RFC 9002 最小窗口）", ["cwnd": "1"], accepted: false)

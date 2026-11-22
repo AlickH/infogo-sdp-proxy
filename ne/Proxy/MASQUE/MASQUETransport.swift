@@ -200,7 +200,7 @@ struct MASQUEOptions: Equatable {
         }
 
         if let profile = trimmed("bbr-profile") {
-            throw MASQUEOptionError("bbr-profile=\(profile)：SwiftQUIC 没有 BBR 实现，"
+            throw MASQUEOptionError("bbr-profile=\(profile)：SwiftQUIC 只实现 BBRv1，"
                 + "该选项无意义，明确拒绝")
         }
 

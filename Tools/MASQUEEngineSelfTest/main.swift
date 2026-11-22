@@ -407,9 +407,7 @@ expectEngineConfigRejected("ip-stack=gvisor（未实现）",
                            overrides: ["ip-stack": "gvisor"])
 expectEngineConfigRejected("congestion-controller=brutal（无速率来源）",
                            overrides: ["congestion-controller": "brutal"])
-expectEngineConfigRejected("congestion-controller=bbr（无 BBR）",
-                           overrides: ["congestion-controller": "bbr"])
-expectEngineConfigRejected("bbr-profile=standard（无 BBR）",
+expectEngineConfigRejected("bbr-profile=standard（只支持 BBRv1）",
                            overrides: ["bbr-profile": "standard"])
 expectEngineConfigRejected("cwnd=0（非法窗口）", overrides: ["cwnd": 0])
 expectEngineConfigRejected("remote-dns-resolve 无 dns",

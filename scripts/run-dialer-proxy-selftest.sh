@@ -196,6 +196,7 @@ PROBE_OBJS=()
 for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
           ne/Proxy/Hysteria/HysteriaQUICC.mm ne/Proxy/Reality/RealityTLS.mm \
           ne/Proxy/MASQUE/MASQUEC.mm ne/Proxy/SSH/SSHClient.mm \
+          ne/Proxy/Core/BoringTLS.mm ne/MITM/MITMTLSServer.mm \
           ne/Merged/OpenVPNTLS.mm; do
     obj="$OBJ_DIR/$(basename "$mm" .mm).o"
     if [ ! -f "$obj" ] || [ "$mm" -nt "$obj" ]; then
@@ -206,9 +207,10 @@ for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
     PROBE_OBJS+=("$obj")
 done
 build_probe() {
-    swiftc -O -swift-version 6 -strict-concurrency=minimal \
+    swiftc -O -swift-version 6 -strict-concurrency=minimal -DBORING_TLS \
         ${PROXY_SOURCES} \
         "${SELFTEST_NE_SOURCES[@]}" \
+        ne/MITM/*.swift ne/HTTP/*.swift ne/Capture/*.swift ne/Pipeline/RewriteConfig.swift \
         "${PROBE_OBJS[@]}" \
         Tools/DialerProxySelfTest/main.swift \
         -import-objc-header ne/bridge.h \
