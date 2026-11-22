@@ -46,7 +46,8 @@ echo "==> 编译/运行 h1→h2 适配自检"
 swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/HTTP2/HTTP2Client.swift ne/Proxy/HTTP2/HPACK.swift \
   ne/Proxy/SwiftQUIC/QUICHuffman.swift \
-  ne/MITM/H2UpstreamStream.swift ne/HTTP/HTTP1Head.swift ne/MITM/MITMHostList.swift \
+  ne/MITM/H2UpstreamStream.swift ne/MITM/H2UpstreamPool.swift \
+  ne/HTTP/HTTP1Head.swift ne/MITM/MITMHostList.swift \
   ne/Merged/Rule/WildcardMatch.swift \
   ne/Proxy/Core/ProxyStream.swift \
   Tools/H2ClientTestSupport.swift Tools/H2UpstreamSelfTest.swift \

@@ -75,6 +75,68 @@ struct H2UpstreamSelfTest {
         return out
     }
 
+    private static func poolStress(port: UInt16, authority: String) async {
+        print("== 连接池并发压测 ==")
+        let pool = H2UpstreamPool(idleTimeout: 0.4)
+        let key = H2UpstreamPool.Key(host: "127.0.0.1", port: port,
+                                     policy: "", skipVerify: true, rootCAHash: 0)
+
+        let results = await withTaskGroup(of: Bool.self) { group in
+            for index in 0..<30 {
+                group.addTask {
+                    do {
+                        let (client, release) = try await pool.acquire(key) {
+                            try await makePlainClient(port: port)
+                        }
+                        defer { release() }
+                        let shim = H2UpstreamStream(
+                            client: client, authority: authority, scheme: "http",
+                            log: { _ in })
+                        if index % 3 == 0 {
+                            shim.cancel()
+                            return true
+                        }
+                        try await shim.send(Data(
+                            ("GET / HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8))
+                        await shim.closeWrite()
+                        var body = Data()
+                        while let chunk = try await shim.receive(max: 65536) {
+                            body.append(chunk)
+                        }
+                        return !body.isEmpty
+                    } catch {
+                        return false
+                    }
+                }
+            }
+            var ok = 0
+            for await result in group where result { ok += 1 }
+            return ok
+        }
+        check("30 个并发请求无失败", results == 30, "ok=\(results)")
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        let remaining = await pool.count()
+        check("压测后池清空", remaining == 0, "\(remaining)")
+    }
+
+    private static func makePlainClient(port: UInt16) async throws -> HTTP2Client {
+        let client = HTTP2Client(
+            host: "127.0.0.1", port: port, sni: "",
+            privateKeyDER: nil, certificateDER: nil, pinnedServerKeyDER: nil,
+            skipVerify: true,
+            bridgeFactory: { q in
+                try! PlainH2Bridge(host: "127.0.0.1", port: port, queue: q)
+            })
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            client.start { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            }
+        }
+        return client
+    }
+
     static func main() async {
         guard CommandLine.arguments.count >= 2,
               let port = UInt16(CommandLine.arguments[1]) else {
@@ -205,6 +267,9 @@ struct H2UpstreamSelfTest {
         }
         check("RST 流显式失败", resetError != nil,
               resetError?.localizedDescription ?? "未报错")
+
+        // 连接池并发压测：30 个请求并发 acquire/使用/释放，其中 1/3 立即取消。
+        await poolStress(port: port, authority: authority)
 
         client.close()
         print("  \(passed) passed, \(failed) failed")
