@@ -16,6 +16,12 @@ FWDIR="$(dirname "$FW")"
 [ -f "$FW/SDPTransport" ] || { echo "缺少 BoringSSL：$FW" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "缺少 python3" >&2; exit 1; }
 
+echo "==> 编译 TLS h2 源站"
+H2_BIN="$PWD/$D/h2-origin"
+( cd Tools/h2-origin && GOPROXY="${GOPROXY:-https://proxy.golang.org}" GOFLAGS=-mod=mod \
+    go build -o "$H2_BIN" . ) || { echo "❌ h2 源站编译失败"; exit 1; }
+export H2_ORIGIN_BIN="$H2_BIN"
+
 echo "==> 编译 ObjC++ 桥"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
     -c ne/MITM/MITMTLSServer.mm -o "$D/MITMTLSServer.o"

@@ -62,6 +62,11 @@ struct MITMDataPathSelfTest {
         defer { origin.stop() }
         check("HTTPS 源站就绪 :\(origin.port)", true)
 
+        let h2Origin = workspace.startH2Origin()
+        defer { h2Origin?.stop() }
+        check("TLS h2 源站就绪", h2Origin != nil,
+              h2Origin.map { ":\($0.port)" } ?? "H2_ORIGIN_BIN 未设置/启动失败")
+
         // 走 MITMRuntime（而不是直接调拦截器）：这样同时覆盖配置解析、CA 加载、
         // 抓包会话创建与注入。
         let captureRoot = workspace.root.appendingPathComponent("capture", isDirectory: true)
@@ -141,7 +146,9 @@ struct MITMDataPathSelfTest {
         let dialedHosts = StringList()
 
         /// 服务端接一条连接并跑 MITM；返回 Python 客户端的 JSON。
-        func serveOnce(path: String, postBody: String? = nil) -> [String: Any]? {
+        func serveOnce(path: String, postBody: String? = nil,
+                       originPort: UInt16? = nil,
+                       host: String = "spike.example.com") -> [String: Any]? {
             let sem = DispatchSemaphore(value: 0)
             let box = ResultBox()
             DispatchQueue.global().async {
@@ -154,13 +161,14 @@ struct MITMDataPathSelfTest {
                 let inner = DispatchSemaphore(value: 0)
                 Task {
                     let ok = await runtime.intercept(
-                        clientFD: clientFD, host: "spike.example.com", port: 443,
+                        clientFD: clientFD, host: host, port: 443,
                         dialUpstream: { upstreamHost, _, override in
                             upstreamCount.increment()
                             dialedHosts.append(upstreamHost)
                             egressOverrides.append(override ?? "-")
-                            return try TestTCPProxyStream.connect(host: "127.0.0.1",
-                                                                  port: origin.port)
+                            return try TestTCPProxyStream.connect(
+                                host: "127.0.0.1",
+                                port: originPort ?? origin.port)
                         })
                     box.set(ok)
                     inner.signal()
@@ -171,11 +179,11 @@ struct MITMDataPathSelfTest {
             if let postBody {
                 client = workspace.runClientPost(
                     port: listener.port, trustPath: trustPath,
-                    serverName: "spike.example.com", path: path, body: postBody)
+                    serverName: host, path: path, body: postBody)
             } else {
                 client = workspace.runClient(
                     port: listener.port, trustPath: trustPath,
-                    serverName: "spike.example.com", path: path)
+                    serverName: host, path: path)
             }
             sem.wait()
             serverResults.append(box.value)
@@ -364,6 +372,23 @@ struct MITMDataPathSelfTest {
             check("BoringTLS 用自定义根握手成功", false, "origin.pem 读取失败")
         }
 
+        print("== 上游 HTTP/2（TLS/ALPN） ==")
+        if let h2Origin {
+            let h2a = serveOnce(path: "/mitm-h2", originPort: h2Origin.port)
+            let bodyA = h2a?["body"] as? String ?? ""
+            check("上游 h2 响应", bodyA.contains("H2-ORIGIN-OK")
+                  && bodyA.contains("proto=HTTP/2.0"), bodyA)
+            check("上游 h2 请求头改写", bodyA.contains("hdr=1"), bodyA)
+            let h2b = serveOnce(path: "/mitm-h2", originPort: h2Origin.port)
+            let bodyB = h2b?["body"] as? String ?? ""
+            let remoteA = bodyA.split(separator: " ").first { $0.hasPrefix("remote=") }
+            let remoteB = bodyB.split(separator: " ").first { $0.hasPrefix("remote=") }
+            check("上游 h2 连接复用", remoteA != nil && remoteA == remoteB,
+                  "\(remoteA ?? "nil") vs \(remoteB ?? "nil")")
+        } else {
+            check("上游 h2 响应", false, "无 h2 源站")
+        }
+
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
         testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
         testCABootstrap(workspace: workspace)
@@ -516,6 +541,39 @@ srv.serve_forever()
                    let text = String(data: buffer[..<newline], encoding: .utf8),
                    let actual = UInt16(text.trimmingCharacters(in: .whitespaces)) {
                     return Origin(port: actual, process: process)
+                }
+            }
+            process.terminate()
+            return nil
+        }
+
+        /// 启动 Go 写的 TLS+ALPN h2 源站（二进制路径由自检脚本传入）。
+        func startH2Origin() -> Origin? {
+            guard let bin = ProcessInfo.processInfo.environment["H2_ORIGIN_BIN"],
+                  !bin.isEmpty else { return nil }
+            let cert = root.appendingPathComponent("origin.pem").path
+            let key = root.appendingPathComponent("origin-key.pem").path
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: bin)
+            process.arguments = ["-port", "0", "-cert", cert, "-key", key]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+            do { try process.run() } catch { return nil }
+            let deadline = Date().addingTimeInterval(5)
+            var buffer = Data()
+            while Date() < deadline {
+                let chunk = pipe.fileHandleForReading.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                if let newline = buffer.firstIndex(of: 0x0A),
+                   let line = String(data: buffer[..<newline], encoding: .utf8),
+                   line.hasPrefix("READY ") {
+                    let text = line.dropFirst("READY ".count)
+                        .trimmingCharacters(in: .whitespaces)
+                    if let actual = UInt16(text) {
+                        return Origin(port: actual, process: process)
+                    }
                 }
             }
             process.terminate()

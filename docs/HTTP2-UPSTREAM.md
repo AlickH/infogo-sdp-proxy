@@ -1,7 +1,7 @@
 # MITM 上游 HTTP/2（进行中）
 
-> 2026-11-23。MITM 上游能协商 h2、走 h1↔h2 适配，并按 origin 复用连接
-> （Round 19）。还没有 TLS+h2 的 MITM 数据面 E2E；h1 站点行为不变。
+> 2026-11-23。MITM 上游能协商 h2、走 h1↔h2 适配、按 origin 复用连接，
+> 并用真实 TLS+h2 源站跑通了完整 MITM 数据面（Round 20）。h1 站点行为不变。
 
 ## 为什么
 
@@ -51,12 +51,25 @@ MITM 现在对每条客户端请求拆一条独立的 **HTTP/1.1** 上游连接
   只建一次、空闲后清空/重建、新对象与旧不同），全部 PASS；MITM 数据面
   回归 77 项仍全绿。
 
+## 已完成（Round 20，TLS 全链路 E2E）
+
+- `Tools/h2-origin` 增加 `-cert/-key` TLS 模式（ALPN 只开 h2），`/mitm-h2`
+  回显 `proto/path/hdr/ua/remote`。
+- MITM 数据面自检新增「上游 HTTP/2（TLS/ALPN）」场景：Python 客户端 →
+  MITM（客户端 TLS）→ BoringTLS（ALPN h2）→ Go TLS h2 源站：
+  - 响应体含 `proto=HTTP/2.0`（证明上游真的走了 h2）；
+  - 请求头改写 `hdr=1` 透传；
+  - 连续两条请求的 `remote=` 相同（**连接复用**，不是每条请求新建）。
+- MITM 数据面总计 81 项全 PASS；h2c 客户端 8 + 适配 10 + 池 7 仍全 PASS。
+- 修掉：h2 适配流 `H2UpstreamStream` 不能声明 `ByteStream`（MITM 测试不编
+  译 `Streams.swift`），改成普通类 + 引擎 `HTTP1Engine.Stream` 包装。
+
 ## 下一步（未完成）
 
-1. **TLS + h2 的 MITM E2E**：现在只有 h2c 源站的适配/池自检，ALPN 分路
-   还没有真实 TLS 源站的端到端验证。
-2. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
-3. 池的并发命中/关闭竞态压测（多请求同 origin 同时取消）。
+1. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
+2. 池的并发命中/关闭竞态压测（多请求同 origin 同时取消）。
+3. h2 上游的 `content-length` 与实际 body 不一致、服务器提前 RST 的
+   错误映射（现在会以 502/EOF 呈现）。
 
 风险：h2 流控/GOAWAY/重连比 h1 复杂；没有连接池时只减少了协议层差距，
 延迟收益有限，因此第 3 步不能省。

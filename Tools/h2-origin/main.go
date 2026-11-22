@@ -5,6 +5,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -17,6 +18,8 @@ import (
 
 func main() {
 	port := flag.Int("port", 0, "监听端口（0 表示随机）")
+	cert := flag.String("cert", "", "TLS 证书（设置后启用 TLS+ALPN h2）")
+	key := flag.String("key", "", "TLS 私钥")
 	flag.Parse()
 
 	mux := http.NewServeMux()
@@ -40,6 +43,14 @@ func main() {
 		_, _ = io.WriteString(w, "with-trailers")
 		w.Header().Set("X-Trailer", "yes")
 	})
+	mux.HandleFunc("/mitm-h2", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Origin", "go-h2")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "H2-ORIGIN-OK proto=%s path=%s hdr=%s ua=%s remote=%s",
+			r.Proto, r.URL.Path, r.Header.Get("X-Mitm-Test"),
+			r.UserAgent(), r.RemoteAddr)
+	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Origin", "go-h2")
 		w.WriteHeader(http.StatusCreated)
@@ -54,6 +65,18 @@ func main() {
 	fmt.Printf("READY %d\n", ln.Addr().(*net.TCPAddr).Port)
 
 	h2s := &http2.Server{}
-	srv := &http.Server{Handler: h2c.NewHandler(mux, h2s)}
-	_ = srv.Serve(ln)
+	if *cert == "" {
+		srv := &http.Server{Handler: h2c.NewHandler(mux, h2s)}
+		_ = srv.Serve(ln)
+		return
+	}
+	tlsConfig := &tls.Config{NextProtos: []string{"h2"}}
+	srv := &http.Server{Handler: mux, TLSConfig: tlsConfig}
+	if err := http2.ConfigureServer(srv, h2s); err != nil {
+		fmt.Println("FAIL http2 configure:", err)
+		return
+	}
+	if err := srv.ServeTLS(ln, *cert, *key); err != nil {
+		fmt.Println("FAIL serve tls:", err)
+	}
 }
