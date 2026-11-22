@@ -41,6 +41,26 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 
 配置文件与缓存是**唯一**的跨进程契约：主 App 写，NE 读。
 
+### 配置来源与优先级
+
+配置分三份，职责不同，不能混写：
+
+| 来源 | 内容 | 写入方 |
+|---|---|---|
+| `profiles/<id>.yaml` / `profile.yaml` | 用户静态配置：proxies、proxy-groups、rules、sub-rules、rule-providers | 主 App（订阅 + 本地编辑） |
+| `secrets.json` | 敏感字段（密码 / 私钥 / token），0600；NE 读后按节点名合并 | 主 App |
+| `ne-config.json` | 运行时状态：DNS / 接管模式 / skip-proxy / selections / MITM / capture / rewrite，以及登录流程写入的节点运行时字段（SDP token/routes、WG endpoint 等） | 主 App |
+
+**优先级**：NE 先用 profile 的静态字段建节点，再用 `ne-config.json` 里同名节点的运行时字段覆盖（`MergedProvider.runtimeConfig`）。运行时配置赢，因为它是登录/探测得到的**更新**状态（例如 SDP 的企业网段、WG 的 endpoint），用户不该也不需要把这些抄回订阅。
+
+代价是同一个字段可能有两个来源：用户改 profile 里的 `server` / `password` 后，如果该节点同时有运行时配置，运行时字段仍会覆盖，直到 App 重新同步 `ne-config.json`。因此：
+
+- 节点字段的权威来源是 `ne-config.json`；profile 里的同名值是初始值/兜底。
+- DNS、接管模式、skip-proxy、抓包开关等**不在 profile 里**，只在 App 设置里；改 profile 的 `dns:` 段当前不会生效（解析器不读）。
+- 运行时字段与静态字段的边界由各协议的 `runtimeConfig` 使用点决定；新增字段时要明确它属于哪一侧。
+
+这解决的是「两套来源」的可见性。若要进一步收敛，应把「运行时专属字段」显式白名单化，而不是让整个字典无条件覆盖。
+
 ## 为什么本地代理必须在 NE
 
 这不只是"职责清晰"的问题，放错位置会造成两个真实故障。

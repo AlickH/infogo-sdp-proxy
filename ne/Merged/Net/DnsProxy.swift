@@ -15,6 +15,10 @@ final class FakeIPPool: @unchecked Sendable {
     static let networkPrefix = "198.18."
     /// DNS 服务器自己占用的地址，不参与分配
     static let dnsAddress = "198.18.0.2"
+    /// 从 198.18.3.0 起分配，避开 .0（网络地址）、.1（网关占位）、
+    /// .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
+    private static let baseOffset: UInt32 = 0x0300
+    static let capacity: UInt32 = 0x10000 - baseOffset
 
     private let lock = NSLock()
     /// 域名 → 假 IP
@@ -37,6 +41,8 @@ final class FakeIPPool: @unchecked Sendable {
     private let saveQueue = DispatchQueue(label: "com.alick.sdp.fakeip.save")
     private var saveScheduled = false
     private var dirty = false
+    /// 用量告警只记一次，避免池接近满时每条查询都写盘。
+    private var warnedUsage = false
 
     init() {
         loadFromDisk()
@@ -58,10 +64,8 @@ final class FakeIPPool: @unchecked Sendable {
 
         if let existing = byDomain[key] { return existing }
 
-        // 从 198.18.3.0 起，避开 .0（网络地址）、.1（网关占位）、
-        // .2（DNS 自己）。可用空间 198.18.3.0 ~ 198.18.255.255。
-        let base: UInt32 = 0x0300
-        let capacity: UInt32 = 0x10000 - base
+        let base = Self.baseOffset
+        let capacity = Self.capacity
         var assigned: String?
         for i in 0..<capacity {
             let idx = (cursor &+ i) % capacity
@@ -80,6 +84,14 @@ final class FakeIPPool: @unchecked Sendable {
 
         byDomain[key] = assigned
         byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
+        // 80% 时提前告警：池满后新域名只能 SERVFAIL，用户会看到「部分站点
+        // 打不开」，日志里必须有一条可追溯的记录。
+        if !warnedUsage, byFakeIP.count * 5 >= Int(Self.capacity) * 4 {
+            warnedUsage = true
+            let used = byFakeIP.count
+            Diag.log("dns", "假 IP 池用量 \(used)/\(Self.capacity)（≥80%）；"
+                     + "池满后新域名会返回 SERVFAIL，已分配的映射不会回收")
+        }
         markDirtyLocked()
         return assigned
     }
@@ -105,8 +117,9 @@ final class FakeIPPool: @unchecked Sendable {
     /// 域名规则全部失效、流量退化成按 IP 匹配假地址，最终落到 FINAL——
     /// 表现就是「明明配了规则，某些站点却走了兜底策略」。
     ///
-    /// 回收由 `evictExpired` 负责，它只在表快满时才清（见 allocate），
-    /// 不会因为过期就立刻抹掉映射。
+    /// 当前**不做任何回收**：池满时 `allocate` 返回 nil（DNS 回 SERVFAIL），
+    /// 也不会把旧地址分给新域名。这是刻意取舍——64k 地址正常使用到不了满，
+    /// 而错误回收会直接破坏活跃连接。`evictExpired` 只保留为诊断入口。
     func lookup(fakeIP: String) -> (domain: String, realIPs: [String])? {
         guard fakeIP.hasPrefix(Self.networkPrefix) else { return nil }
         lock.lock(); defer { lock.unlock() }
@@ -138,7 +151,10 @@ final class FakeIPPool: @unchecked Sendable {
         dirty = true
         guard !saveScheduled else { return }
         saveScheduled = true
-        saveQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+        // 每次都写整张表：1 秒防抖在连续浏览时等于每秒重写几 MB。10 秒把
+        // 写放大压下去，代价是最多丢 10 秒的新映射（应用侧 DNS 缓存本来
+        // 也有 TTL，重启后丢少量映射是可接受的）。
+        saveQueue.asyncAfter(deadline: .now() + 10) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.saveScheduled = false
@@ -176,6 +192,12 @@ final class FakeIPPool: @unchecked Sendable {
               let entries = obj["entries"] as? [[String: Any]] else { return }
         var loaded = 0
         for e in entries {
+            // 文件是持久化输入：损坏/手工放大的条目不能把内存撑过池容量。
+            if byFakeIP.count >= Int(Self.capacity) {
+                Diag.log("dns", "fake-ip 文件条目超过池容量 \(Self.capacity)，"
+                         + "只载入前 \(byFakeIP.count) 条")
+                break
+            }
             guard let domain = e["domain"] as? String, !domain.isEmpty,
                   let fake = e["fake"] as? String, fake.hasPrefix(Self.networkPrefix),
                   let realIPs = e["realIPs"] as? [String] else { continue }
@@ -450,7 +472,9 @@ final class DnsProxy {
         cooling.sort { (($0["server"] as? String) ?? "") < (($1["server"] as? String) ?? "") }
         return ["upstreams": all, "healthy": healthy,
                 "checkedAt": checked, "refreshing": refreshing,
-                "fakeIPCount": pool.count, "cooling": cooling]
+                "fakeIPCount": pool.count,
+                "fakeIPCapacity": FakeIPPool.capacity,
+                "cooling": cooling]
     }
 
     /// 向配置的上游发查询。必须走物理网卡——若查询自己又进隧道会死循环。
