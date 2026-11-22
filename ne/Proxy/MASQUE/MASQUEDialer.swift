@@ -97,6 +97,9 @@ final class MASQUEDialer: ProxyDialer, @unchecked Sendable {
             error = "masque 选项无效：\(optionError)"
         }
 
+        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "masque") {
+            error = modifier
+        }
         self.server = server
         self.port = port
         self.sni = sni.isEmpty ? server : sni

@@ -127,6 +127,9 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             congestionControl = .brutal
         }
 
+        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "shadowquic") {
+            error = modifier
+        }
         self.server = server
         self.port = port
         self.sni = sni.isEmpty ? server : sni

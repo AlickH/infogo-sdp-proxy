@@ -88,6 +88,24 @@ extension ProxyDialer {
     var upstreamServer: (host: String, port: UInt16)? { nil }
 }
 
+extension ProxyDialer {
+    /// 拒绝「会影响握手安全语义、但本协议没有实现」的 TLS 修饰器。
+    ///
+    /// `client-fingerprint`（uTLS）与 `fingerprint`（证书 pinning）都不是
+    /// 可以忽略的选项：前者让用户以为指纹生效，后者是安全承诺（以为锁定了
+    /// 服务端证书，实际没有）。QUIC 系协议没有对应实现，必须注册期失败，
+    /// 不能静默忽略。
+    static func unsupportedTLSModifier(_ config: [String: String],
+                                       type: String) -> String? {
+        for key in ["client-fingerprint", "fingerprint"] {
+            let value = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            return "\(type) 尚未实现 \(key)（不能静默忽略）"
+        }
+        return nil
+    }
+}
+
 
 /// 策略名解析的结论。
 ///

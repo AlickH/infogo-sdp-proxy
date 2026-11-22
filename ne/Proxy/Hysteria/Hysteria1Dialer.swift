@@ -117,6 +117,9 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             error = "hysteria 需要 up/down（例如 \"100 Mbps\"）"
         }
 
+        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria v1") {
+            error = modifier
+        }
         self.server = server
         self.port = port
         self.sni = sni.isEmpty ? server : sni

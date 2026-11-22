@@ -130,6 +130,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.geckoMax = geckoMax
         self.ports = parsedPorts.map { NSNumber(value: $0) }
         self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
+        if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria2") {
+            error = modifier
+        }
         self.realmOptions = realmOptions
         self.echConfigList = error == nil ? ech.configList : nil
         self.clientCertificate = error == nil ? clientCert : .none
