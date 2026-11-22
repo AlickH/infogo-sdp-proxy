@@ -407,6 +407,88 @@ struct RematchSelfTestMain {
                      domain: domain, ipProtocol: proto)
     }
 
+    /// NETWORK / IP-SUFFIX / SRC-IP-CIDR / SRC-IP-CIDR6。
+    static func testExtendedMatchRules() {
+        print("== 扩展匹配 NETWORK / IP-SUFFIX / SRC-IP-CIDR ==")
+
+        check("NETWORK 解析", ProfileRule.parse("NETWORK,UDP,REJECT")?.kind == .network)
+        check("IP-SUFFIX 解析", ProfileRule.parse("IP-SUFFIX,3.4,REJECT")?.kind == .ipSuffix)
+        check("SRC-IP-CIDR 解析",
+              ProfileRule.parse("SRC-IP-CIDR,10.0.0.0/8,REJECT")?.kind == .srcIPCIDR)
+        check("SRC-IP-CIDR6 解析",
+              ProfileRule.parse("SRC-IP-CIDR6,fd00::/8,REJECT")?.kind == .srcIPCIDR6)
+
+        func engine(_ line: String) -> RuleEngine? {
+            logicRuleEngine([line, "MATCH,DIRECT"])
+        }
+        func ctx(proto: UInt8 = 6, dst: UInt32 = 0, source: UInt32 = 0,
+                 source6: [UInt8]? = nil) -> MatchContext {
+            MatchContext(destination: dst, port: 443, domain: nil, ipProtocol: proto,
+                         source: source, source6: source6)
+        }
+        // 兜底 MATCH 规则的 policy 是 nil，不能拿 policy 判断「落到了兜底」；
+        // 直接看命中的出站。
+        func hitsReject(_ e: RuleEngine, _ c: MatchContext) -> Bool {
+            guard let m = e.matchedRule(for: c) else { return false }
+            return isReject(e.outbound(for: m))
+        }
+        func hitsDirect(_ e: RuleEngine, _ c: MatchContext) -> Bool {
+            guard let m = e.matchedRule(for: c) else {
+                // 主列表的普通 MATCH 不由 matchedRule 返回，走 finalOutbound。
+                return e.finalOutbound.map(isDirect) ?? false
+            }
+            return isDirect(e.outbound(for: m))
+        }
+
+        if let e = engine("NETWORK,UDP,REJECT") {
+            check("NETWORK UDP 命中", hitsReject(e, ctx(proto: 17)))
+            check("NETWORK TCP 不命中", hitsDirect(e, ctx(proto: 6)))
+        } else { check("NETWORK 规则表构建", false) }
+
+        if let e = engine("IP-SUFFIX,3.4,REJECT") {
+            let hit = IPPrefix.parseIP("1.2.3.4") ?? 0
+            let miss = IPPrefix.parseIP("1.2.5.6") ?? 0
+            check("IP-SUFFIX 后缀命中", hitsReject(e, ctx(dst: hit)))
+            check("IP-SUFFIX 不命中", hitsDirect(e, ctx(dst: miss)))
+        } else { check("IP-SUFFIX 规则表构建", false) }
+
+        if let e = engine("IP-SUFFIX,1.2.3.4,REJECT") {
+            let hit = IPPrefix.parseIP("1.2.3.4") ?? 0
+            let miss = IPPrefix.parseIP("11.2.3.4") ?? 0
+            check("IP-SUFFIX 精确地址命中", hitsReject(e, ctx(dst: hit)))
+            check("IP-SUFFIX 前缀不同的地址不命中", hitsDirect(e, ctx(dst: miss)))
+        } else { check("IP-SUFFIX 精确规则表构建", false) }
+
+        if let e = engine("SRC-IP-CIDR,10.0.0.0/8,REJECT") {
+            let hit = IPPrefix.parseIP("10.1.2.3") ?? 0
+            let miss = IPPrefix.parseIP("192.168.1.1") ?? 0
+            check("SRC-IP-CIDR 命中", hitsReject(e, ctx(source: hit)))
+            check("SRC-IP-CIDR 不命中", hitsDirect(e, ctx(source: miss)))
+            check("SRC-IP-CIDR 无源地址不命中",
+                  hitsDirect(e, ctx(source: 0)))
+        } else { check("SRC-IP-CIDR 规则表构建", false) }
+
+        if let e = engine("SRC-IP-CIDR6,fd00::/8,REJECT") {
+            let hit: [UInt8] = [0xfd, 0x00] + [UInt8](repeating: 0, count: 13) + [0x01]
+            let miss: [UInt8] = [0x20, 0x01, 0x0d, 0xb8]
+                + [UInt8](repeating: 0, count: 11) + [0x01]
+            check("SRC-IP-CIDR6 命中", hitsReject(e, ctx(source6: hit)))
+            check("SRC-IP-CIDR6 不命中", hitsDirect(e, ctx(source6: miss)))
+        } else { check("SRC-IP-CIDR6 规则表构建", false) }
+
+        if let e = engine("AND,((NETWORK,UDP),(SRC-IP-CIDR,10.0.0.0/8)),REJECT") {
+            let src = IPPrefix.parseIP("10.1.2.3") ?? 0
+            check("NETWORK+SRC 逻辑命中",
+                  hitsReject(e, ctx(proto: 17, source: src)))
+            check("NETWORK+SRC 协议不符不命中",
+                  hitsDirect(e, ctx(proto: 6, source: src)))
+        } else { check("NETWORK+SRC 逻辑规则构建", false) }
+
+        if let e = engine("NETWORK,ICMP,REJECT") {
+            check("非法 NETWORK 被丢弃", hitsDirect(e, ctx(proto: 6)))
+        } else { check("非法 NETWORK 规则表构建", false) }
+    }
+
     static func testLogicalRules() {
         print("== 逻辑规则 AND / OR / NOT ==")
 
@@ -879,6 +961,7 @@ struct RematchSelfTestMain {
         print("== rematch 自检（TCP echo 127.0.0.1:\(tcpPort) / UDP echo 127.0.0.1:\(udpPort)）")
 
         testLogicalRules()
+        testExtendedMatchRules()
 
         // ── 0. 配置解析：sub-rules / rematch 节点字段 / 序列化往返 ─────────
         let yamlText = subDirectYAML.joined(separator: "\n") + "\n"

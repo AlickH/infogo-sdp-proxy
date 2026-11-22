@@ -1045,6 +1045,8 @@ final class LocalProxyServer: @unchecked Sendable {
         let ip = routeIP ?? IPPrefix.parseIP(dialHost)
         let ctx = MatchContext(destination: ip ?? 0,
                                port: port, domain: routeHost, ipProtocol: 17,
+                               source: 0x7F00_0001,
+                               source6: [UInt8](repeating: 0, count: 15) + [1],
                                realIP: ip)
         let outbound: Outbound?
         if let matched = engine.matchedRule(for: ctx) {
@@ -1273,6 +1275,8 @@ final class LocalProxyServer: @unchecked Sendable {
         }
         let ctx = MatchContext(destination: ip ?? 0,
                                port: port, domain: host, ipProtocol: 6,
+                               source: 0x7F00_0001,
+                               source6: [UInt8](repeating: 0, count: 15) + [1],
                                realIP: ip)
         guard let engine else { return .direct }
         guard let matched = engine.matchedRule(for: ctx) else {

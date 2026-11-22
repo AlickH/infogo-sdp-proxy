@@ -804,6 +804,13 @@ struct ProfileRule: Equatable {
         case domainWildcard = "DOMAIN-WILDCARD"
         case ipCIDR = "IP-CIDR"
         case ipCIDR6 = "IP-CIDR6"
+        /// 目的 IPv4 后缀匹配（mihomo IP-SUFFIX）。
+        case ipSuffix = "IP-SUFFIX"
+        /// 源 IPv4 / IPv6 网段（mihomo SRC-IP-CIDR）。
+        case srcIPCIDR = "SRC-IP-CIDR"
+        case srcIPCIDR6 = "SRC-IP-CIDR6"
+        /// 传输层协议：TCP / UDP（mihomo NETWORK）。
+        case network = "NETWORK"
         /// 传为 `DEST-PORT` 的别名，解析时归一化。
         case port = "PORT"
         /// IP 所属国家，如 GEOIP,CN,DIRECT

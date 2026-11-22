@@ -95,7 +95,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `direct` | **等价** | `RuleEngine` 的 `.direct` + `DirectEgress` | 不是 proxy adapter；语义等价 | 任意目标 |
 | `dns` | **等价** | [DnsProxy.swift](../ne/Merged/Net/DnsProxy.swift) | 内部 DNS 解析，不是 outbound adapter | 本机 |
 | `reject` | **等价** | `RuleEngine` 的 `.reject` + [RejectResponder.swift](../ne/Merged/Net/RejectResponder.swift) | 不是 proxy adapter；TCP RST/ICMP 由数据面构造 | 任意目标 |
-| `rematch` | **等价（规则层）** | [RuleEngine.swift](../ne/Merged/Rule/RuleEngine.swift#L475) | `type: rematch` + target-rematch-name/target-sub-rule + REMATCH-NAME 规则 + 顶层 sub-rules；不是 proxy adapter、不建连，在不可变规则引擎内重匹配（含环检测→显式 REJECT、sub-rules 切表、子表耗尽→DIRECT）；生产 Profile/RuleEngine/LocalProxyServer 真实 TCP/UDP E2E，`scripts/run-rematch-selftest.sh` 61 PASS；限制：不能作为策略组成员 | 无（mihomo 特性） |
+| `rematch` | **等价（规则层）** | [RuleEngine.swift](../ne/Merged/Rule/RuleEngine.swift#L475) | `type: rematch` + target-rematch-name/target-sub-rule + REMATCH-NAME 规则 + 顶层 sub-rules；不是 proxy adapter、不建连，在不可变规则引擎内重匹配（含环检测→显式 REJECT、sub-rules 切表、子表耗尽→DIRECT）；生产 Profile/RuleEngine/LocalProxyServer 真实 TCP/UDP E2E，`scripts/run-rematch-selftest.sh` 104 PASS；限制：不能作为策略组成员 | 无（mihomo 特性） |
 
 ### 2.3 不是独立配置 type 的 outbound 文件/能力
 
@@ -119,6 +119,8 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 |---|---|---|
 | DOMAIN / DOMAIN-SUFFIX / DOMAIN-KEYWORD / DOMAIN-WILDCARD | ✅ | 域名规则；依赖假 IP 反查（TUN）或系统代理入口的明文域名 |
 | IP-CIDR / IP-CIDR6 / PORT / GEOIP / PROTOCOL | ✅ | 按真实 IP / 端口 / 传输层协议；GEOIP 走 MMDB，假 IP 流量用反查到的 realIP |
+| NETWORK / IP-SUFFIX | ✅ | `NETWORK,TCP|UDP` 按传输层协议；`IP-SUFFIX` 按目的 IPv4 后缀（假 IP 用 realIP），按点边界比较 |
+| SRC-IP-CIDR / SRC-IP-CIDR6 | ✅ | 源地址网段；系统代理入口固定 127.0.0.1/::1，TUN 是内核选中的源地址（合并隧道下无法还原应用真实源地址） |
 | RULE-SET | ✅ | 名称（rule-providers）或 URL；classical / domain / ipcidr |
 | REMATCH-NAME | ✅ | 读 rematch 出站写入的 metadata；与 sub-rules 重匹配一起工作 |
 | AND / OR / NOT | ✅ | mihomo 逻辑组合：子条件写成括号，可嵌套；子条件不能是 MATCH / RULE-SET；`ProfileRule.parse` 做加载期语法校验，`scripts/run-rematch-selftest.sh` 覆盖解析/匹配/负向 86 PASS |
@@ -126,7 +128,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | PROCESS-NAME / PROCESS-PATH | ❌ | NEPacketTunnelProvider 的包路径没有 PID；macOS 需要 socket→PID 反查（已是另一套能力） |
 | IP-ASN | ❌ | 需要 ASN MMDB 的分发源；当前 GeoIPRefresher 只分发国家/城市库 |
 | GEOSITE | ❌ | 需要 geosite 数据与匹配器 |
-| SRC-IP-CIDR / IN-PORT / IN-TYPE / NETWORK / IP-SUFFIX | ❌ | 未实现；`NETWORK` 的语义由 `PROTOCOL` 部分覆盖 |
+| IN-PORT / IN-TYPE | ❌ | 单 utun + 本地代理入口没有 mihomo 那种多 listener 语义，暂不实现 |
 
 ## 3. Transport / TLS 选项矩阵
 

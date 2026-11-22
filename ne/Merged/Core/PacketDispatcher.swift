@@ -1298,7 +1298,8 @@ final class PacketDispatcher {
                         destination6: dst6,
                         port: IPv6Prefix.destinationPort(of: packet),
                         domain: nil,
-                        ipProtocol: IPv6Prefix.ipProtocol(of: packet)
+                        ipProtocol: IPv6Prefix.ipProtocol(of: packet),
+                        source6: IPv6Prefix.source(of: packet)
                     )
                     if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
                         outbound6 = engine.outbound(for: matched)
@@ -1409,6 +1410,7 @@ final class PacketDispatcher {
                         port: IPPrefix.destinationPort(of: packet),
                         domain: domain,
                         ipProtocol: IPPrefix.ipProtocol(of: packet),
+                        source: IPPrefix.source(of: packet) ?? 0,
                         sniffedProtocol: sniff.proto,
                         realIP: realIP
                     )

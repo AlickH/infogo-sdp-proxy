@@ -650,6 +650,10 @@ struct RuleEditSheet: View {
         "DOMAIN-WILDCARD",
         "IP-CIDR",
         "IP-CIDR6",
+        "IP-SUFFIX",
+        "SRC-IP-CIDR",
+        "SRC-IP-CIDR6",
+        "NETWORK",
         "GEOIP",
         "PORT",
         "PROTOCOL",
@@ -761,6 +765,10 @@ struct RuleEditSheet: View {
         case "GEOIP": return "目的 IP 属于该国家/地区时命中，如 CN"
         case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
         case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
+        case "IP-SUFFIX": return "目的 IPv4 的后缀匹配，如 1.2.3.4 命中 10.0.1.2.3.4"
+        case "SRC-IP-CIDR": return "源 IPv4 落在该网段时命中（TUN 源地址/系统代理 127.0.0.1）"
+        case "SRC-IP-CIDR6": return "源 IPv6 落在该网段时命中"
+        case "NETWORK": return "按传输层协议匹配，仅 TCP / UDP"
         case "PROTOCOL": return "按连接协议匹配，仅 TCP / UDP / DNS"
         case "USER-AGENT": return "按 User-Agent 匹配（大小写敏感，支持 * 和 ?）。仅对走系统代理的流量生效"
         case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
@@ -782,6 +790,10 @@ struct RuleEditSheet: View {
         case "GEOIP": return "CN"
         case "PORT", "DEST-PORT": return "8080 或 100-200 或 >=50000"
         case "IP-CIDR6": return "2001:db8::/32"
+        case "IP-SUFFIX": return "1.2.3.4"
+        case "SRC-IP-CIDR": return "192.168.0.0/16"
+        case "SRC-IP-CIDR6": return "fd00::/8"
+        case "NETWORK": return "TCP"
         case "PROTOCOL": return "TCP"
         case "USER-AGENT": return "Instagram*"
         case "DOMAIN-WILDCARD": return "api-*.example.com"
@@ -841,6 +853,31 @@ struct RuleEditSheet: View {
                     error = "IPv6 网段格式无效，如 2001:db8::/32"
                     return
                 }
+            }
+            if draft.type == "IP-SUFFIX" {
+                guard PublicDNS.isIPv4(v) else {
+                    error = "IP-SUFFIX 需要合法 IPv4，如 1.2.3.4"
+                    return
+                }
+            }
+            if draft.type == "SRC-IP-CIDR" {
+                let parts = v.split(separator: "/")
+                guard parts.count == 2, let len = Int(parts[1]), (0...32).contains(len),
+                      PublicDNS.isIPv4(String(parts[0])) else {
+                    error = "源 CIDR 格式无效，如 192.168.0.0/16"
+                    return
+                }
+            }
+            if draft.type == "SRC-IP-CIDR6" {
+                guard Self.isValidIPv6CIDR(v) else {
+                    error = "源 IPv6 网段格式无效，如 fd00::/8"
+                    return
+                }
+            }
+            if draft.type == "NETWORK",
+               !["TCP", "UDP"].contains(v.uppercased()) {
+                error = "NETWORK 只支持 TCP / UDP"
+                return
             }
             if draft.type == "PROTOCOL",
                !["TCP", "UDP", "DNS"].contains(v.uppercased()) {

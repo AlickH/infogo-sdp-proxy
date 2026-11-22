@@ -15,6 +15,11 @@ struct MatchContext {
     let domain: String?
     /// 传输层协议号（6 = TCP，17 = UDP），解析不到时为 nil
     var ipProtocol: UInt8? = nil
+    /// 源 IPv4（SRC-IP-CIDR）。系统代理入口是 127.0.0.1；TUN 是内核选中的
+    /// 源地址，不一定是应用真实地址（合并隧道下无法还原）。
+    var source: UInt32 = 0
+    /// 源 IPv6（网络序 16 字节）。
+    var source6: [UInt8]? = nil
     /// 连接级协议识别结果（HTTP / HTTPS / QUIC / STUN / TCP / UDP / DNS）。
     /// 由 `ProtocolSniffer` 看首包 payload 得出并在连接表里缓存；
     /// 拿不到时退回按传输层判断。
@@ -266,6 +271,15 @@ struct RoutingRule {
         case `protocol`(String)
         /// 按 rematch 出站写入的 metadata.RematchName 匹配（mihomo REMATCH-NAME）
         case rematchName([String])
+        /// 传输层协议：TCP / UDP（mihomo NETWORK）。
+        case network(String)
+        /// 目的 IPv4 的后缀（mihomo IP-SUFFIX，如 `1.2.3.4` 命中
+        /// `10.0.1.2.3.4` 这种按点边界比较的地址）。
+        case ipSuffix(String)
+        /// 源 IPv4 落在该网段（mihomo SRC-IP-CIDR）。
+        case sourceCIDR(IPPrefix)
+        /// 源 IPv6 落在该网段。
+        case sourceCIDR6(IPv6Prefix)
         /// 逻辑组合：AND/OR/NOT，子条件递归求值。
         case logical(LogicalOp, [Match])
         /// 兜底：永远命中（只能出现在最后）
@@ -351,6 +365,26 @@ extension RoutingRule.Match {
             guard let current = ctx.rematchName else { return false }
             // mihomo 是精确字符串比较（RematchName == name），不做大小写归一。
             return names.contains(current)
+        case .network(let name):
+            guard let proto = ctx.ipProtocol else { return false }
+            switch name.uppercased() {
+            case "TCP": return proto == 6
+            case "UDP": return proto == 17
+            default: return false
+            }
+        case .ipSuffix(let suffix):
+            let ip = ctx.realIP ?? ctx.destination
+            guard ip != 0 else { return false }
+            // parseIP / 包解析都是网络字节序；用 IPPrefix.string 转点分，
+            // 不能直接移位（小端机上会读反）。
+            let text = IPPrefix.string(ip)
+            let want = suffix.lowercased()
+            return text == want || text.hasSuffix("." + want)
+        case .sourceCIDR(let prefix):
+            return ctx.source != 0 && prefix.contains(ctx.source)
+        case .sourceCIDR6(let prefix):
+            guard let v6 = ctx.source6 else { return false }
+            return prefix.contains(v6)
         case .logical(let op, let children):
             switch op {
             case .and:
@@ -394,7 +428,7 @@ final class RuleEngine {
         var needsResolvedIP: Bool {
             func needs(_ match: RoutingRule.Match) -> Bool {
                 switch match {
-                case .ipCIDR, .geoip:
+                case .ipCIDR, .geoip, .ipSuffix:
                     return true
                 case .logical(_, let children):
                     return children.contains(where: needs)
@@ -831,6 +865,32 @@ final class RuleEngine {
                 return nil
             }
             return .protocol(name)
+        case .network:
+            let name = r.value.uppercased()
+            guard name == "TCP" || name == "UDP" else {
+                Diag.log("rule", "NETWORK 只支持 TCP/UDP（收到 \(r.value)）")
+                return nil
+            }
+            return .network(name)
+        case .ipSuffix:
+            let suffix = r.value.trimmingCharacters(in: .whitespaces).lowercased()
+            guard IPPrefix.parseIP(suffix) != 0 else {
+                Diag.log("rule", "IP-SUFFIX 不是合法 IPv4：\(r.value)")
+                return nil
+            }
+            return .ipSuffix(suffix)
+        case .srcIPCIDR:
+            guard let prefix = IPPrefix(cidr: r.value) else {
+                Diag.log("rule", "SRC-IP-CIDR 网段无效：\(r.value)")
+                return nil
+            }
+            return .sourceCIDR(prefix)
+        case .srcIPCIDR6:
+            guard let prefix = IPv6Prefix(cidr: r.value) else {
+                Diag.log("rule", "SRC-IP-CIDR6 网段无效：\(r.value)")
+                return nil
+            }
+            return .sourceCIDR6(prefix)
         case .rematchName:
             let names = ProfileRule.rematchNames(r.value)
             guard !names.isEmpty else {
