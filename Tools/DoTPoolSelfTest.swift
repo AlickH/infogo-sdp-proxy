@@ -200,6 +200,15 @@ struct DoTPoolSelfTest {
         return data
     }
 
+    /// 与 makeQuery 相同，只把 question type 改成 HTTPS(65)。
+    static func httpsQuery(_ name: String, id: UInt16) -> Data {
+        var data = makeQuery(name, id: id)
+        let n = data.count
+        data[n - 4] = 0x00
+        data[n - 3] = 0x41
+        return data
+    }
+
     static func expectedIP(_ name: String) -> String {
         let head = name.split(separator: ".").first.map(String.init) ?? ""
         if head.hasPrefix("q"), let index = Int(head.dropFirst().split(separator: "-")[0]) {
@@ -480,6 +489,9 @@ struct DoTPoolSelfTest {
         let proxy = DnsProxy(pool: fakePool, upstreams: [skippedDotServer])
         proxy.decide = { _, _ in .proxy }
         proxy.setTiming(deadline: 3, cooldown: 30)
+        // 只对解密名单内的域名剥 ECH；下面的 fake.dot.test 不在名单里，仍走
+        // 真实 DoT 上游并分配假 IP。
+        proxy.setECHStripPredicate { $0 == "mitm.dot.test" }
 
         final class Box: @unchecked Sendable {
             let lock = NSLock()
@@ -501,6 +513,19 @@ struct DoTPoolSelfTest {
             check("fake-IP 可反查回域名",
                   fakePool.lookup(fakeIP: fake)?.domain == "fake.dot.test")
         }
+        // ECH：解密名单内的 HTTPS(65) 查询直接 NODATA，不走上游。
+        let httpsBox = Box()
+        let httpsSem = DispatchSemaphore(value: 0)
+        let httpsHandled = proxy.handle(
+            query: httpsQuery("mitm.dot.test", id: 0x7502)) { data in
+            httpsBox.lock.lock(); httpsBox.response = data; httpsBox.lock.unlock()
+            httpsSem.signal()
+        }
+        let httpsDone = httpsSem.wait(timeout: .now() + 2) == .success
+        httpsBox.lock.lock(); let httpsResponse = httpsBox.response; httpsBox.lock.unlock()
+        check("MITM 解密名单的 HTTPS 查询被接管", httpsHandled && httpsDone)
+        check("HTTPS 查询返回 NODATA（剥离 ECH）",
+              answers(httpsResponse).isEmpty, "\(String(describing: httpsResponse))")
         check("本场景连接数仍为 1", stats()?.connections == 1,
               "connections=\(stats()?.connections ?? -1)")
     }

@@ -257,7 +257,11 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 - 对 MITM 命中的 host **阻断 QUIC**（Surge 的 `auto-quic-block` 默认行为），
   否则浏览器走 HTTP/3 绕过。可以在 UDP 平面按 SNI/端口丢，或封这些 host 的
   UDP 443。QUIC 用 ECH 或没有 SNI 时只能按 IP/端口策略，不能保证只影响目标 host。
-- ECH：一期遇到就 bypass；后续可在 DNS 层剥 HTTPS RR 的 ECHConfig。
+- ECH：DNS 层已处理。解密名单内的域名，HTTPS(65) 查询直接回 NODATA——
+  客户端拿不到 ECHConfig 就不会用 ECH，TLS 的 SNI 保持明文。其它 SvcParam
+  （h3 提示等）一并丢掉，MITM 本来就会阻断 QUIC。名单外的域名不受影响。
+  已经在 DNS 缓存里的旧 ECHConfig 仍会让首次连接走 bypass；`decideInterception`
+  的 ECH 透传分支保留，作为兜底。
 - mTLS / 客户端证书：无法代理，bypass。
 - certificate pinning：握手会失败；per-host bypass，并记录“疑似 pinning”提示。
 - L3 引擎：连接级 bypass，不 MITM。

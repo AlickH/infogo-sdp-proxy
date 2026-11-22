@@ -255,6 +255,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = runtime
         streamEngine?.setMITMRuntime(runtime)
+        Self.installECHStrip(runtime: runtime, dispatcher: d)
         LocalProxyServer.shared.setMITMRuntime(runtime)
         LocalProxyServer.shared.configure(
             ruleEngine: ruleEngine,
@@ -567,6 +568,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             log: { message in Diag.log("mitm", message) })
         mitmRuntime = newRuntime
         stream?.setMITMRuntime(newRuntime)
+        Self.installECHStrip(runtime: newRuntime, dispatcher: d)
         LocalProxyServer.shared.setMITMRuntime(newRuntime)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
@@ -886,6 +888,20 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
     /// 规则表重建必须用同一份，否则后一次会把前一次补上的规则覆盖掉。
+    /// 解密名单同时决定 DNS 层是否剥 ECH：不剥的话客户端会用 ECH 加密 SNI，
+    /// MITM 解不开只能透传。未启用 MITM 时清掉判定，避免误伤正常 ECH。
+    private static func installECHStrip(runtime: MITMRuntime,
+                                        dispatcher: PacketDispatcher) {
+        guard runtime.mitm.enabled else {
+            dispatcher.setECHStripPredicate(nil)
+            return
+        }
+        let hosts = runtime.mitm.hostList
+        dispatcher.setECHStripPredicate { host in
+            hosts.shouldIntercept(host: host, port: 443)
+        }
+    }
+
     /// 供 state.json 的 MITM 状态。界面据此显示「MITM 未生效」及原因。
     private static func mitmState(_ runtime: MITMRuntime?) -> [String: Any] {
         guard let runtime else { return ["active": false] }

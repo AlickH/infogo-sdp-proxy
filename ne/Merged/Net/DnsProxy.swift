@@ -258,6 +258,23 @@ final class DnsProxy {
 
     var decide: ((_ domain: String, _ port: UInt16?) -> Decision)?
 
+    /// MITM 解密名单判定：true 表示这个域名会被 MITM 解密。
+    /// 命中时对 HTTPS(65) 查询回 NODATA，剥掉 ECHConfig——否则客户端用
+    /// ECH 加密 SNI，MITM 解不开，只能透传。只影响解密名单内的域名。
+    private var echStripPredicate: ((String) -> Bool)?
+    private let echLock = NSLock()
+
+    func setECHStripPredicate(_ predicate: ((String) -> Bool)?) {
+        echLock.lock(); echStripPredicate = predicate; echLock.unlock()
+    }
+
+    private func shouldStripECH(_ domain: String) -> Bool {
+        echLock.lock()
+        let predicate = echStripPredicate
+        echLock.unlock()
+        return predicate?(domain) ?? false
+    }
+
     /// 连续失败次数达到这个值就熔断。
     /// 取值偏小：宁可误熔断（退回系统 DNS，用户还能上网），
     /// 也不要让整机解析长时间不可用。
@@ -335,6 +352,16 @@ final class DnsProxy {
         if let magicAnswer, let answer = magicAnswer(query) {
             Diag.log("dns", "MagicDNS 命中 \(domain)")
             completion(answer)
+            return true
+        }
+
+        // MITM 解密名单里的域名：HTTPS(65) 查询直接回 NODATA。客户端拿不到
+        // ECHConfig 就不会用 ECH，TLS 握手里的 SNI 保持明文，MITM 才能解密。
+        // 其它 SvcParam（h3 提示等）一并丢掉——MITM 本来就会阻断 QUIC。
+        if qtype == 65, shouldStripECH(domain),
+           let nodata = DnsMessage.noDataResponse(query) {
+            Diag.log("dns", "\(domain) HTTPS → NODATA（MITM 解密名单，剥离 ECH）")
+            completion(nodata)
             return true
         }
 

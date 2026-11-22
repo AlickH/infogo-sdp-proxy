@@ -36,6 +36,9 @@ final class PacketDispatcher {
     /// 假 IP 池与 DNS 代理。域名规则的全部基础。
     let fakeIPPool = FakeIPPool()
     private var dnsProxy: DnsProxy?
+    /// MITM 解密名单判定。DNS 代理可能在它之前创建，所以这里先存一份，
+    /// startDNS 建好代理后立即下发。
+    private var echStripPredicate: ((String) -> Bool)?
     /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
     private var dnsUpstreams: [String] = []
     /// 用户在设置里指定的 DNS 上游（可含 tls:// / https://）；非空时覆盖引擎默认。
@@ -535,6 +538,10 @@ final class PacketDispatcher {
             proxy.magicAnswer = { [weak self] query in
                 self?.answerMagicDNS(query)
             }
+            lock.lock()
+            let strip = echStripPredicate
+            lock.unlock()
+            proxy.setECHStripPredicate(strip)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -646,6 +653,16 @@ final class PacketDispatcher {
         guard !list.isEmpty else { return }
         lock.lock(); dnsUpstreams = list; lock.unlock()
         dnsProxy?.setUpstreams(list)
+    }
+
+    /// 由 MergedProvider 在 MITM 运行时创建/热更新后下发：解密名单内的域名
+    /// 不再返回 HTTPS RR 的 ECHConfig（否则 ECH 会让 MITM 只能透传）。
+    func setECHStripPredicate(_ predicate: ((String) -> Bool)?) {
+        lock.lock()
+        echStripPredicate = predicate
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setECHStripPredicate(predicate)
     }
 
     /// 给一个引擎安装统一的出向 handler：地址还原 → fake NAT → 写回 flow。
