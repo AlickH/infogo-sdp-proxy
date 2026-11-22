@@ -339,6 +339,14 @@ final class HTTP2Client: @unchecked Sendable {
     }
     private var pendingConnects: [PendingConnect] = []
 
+    /// 普通 HTTP/2 请求（非 CONNECT）：MITM 上游 h2 用。
+    private struct PendingRequest {
+        let headers: [(String, String)]
+        let endStream: Bool
+        let completion: (Result<HTTP2Request, Error>) -> Void
+    }
+    private var pendingRequests: [PendingRequest] = []
+
     /// 连接级失败（握手、GOAWAY、TLS 关闭）。只回调一次。
     var onFailure: ((Error) -> Void)?
 
@@ -388,6 +396,7 @@ final class HTTP2Client: @unchecked Sendable {
                 // CONNECT-IP 不依赖服务端 SETTINGS，可以先提交。
                 self.processPendingOpens()
                 self.processPendingConnects()
+                self.processPendingRequests()
             }
             self.bridge.dataHandler = { [weak self] data in
                 guard let self else { return }
@@ -423,6 +432,45 @@ final class HTTP2Client: @unchecked Sendable {
                 completion: completion))
             if !self.started { self.start { _ in } }
             self.processPendingConnects()
+        }
+    }
+
+    /// 普通请求：调用方给完整伪头（:method/:scheme/:authority/:path）与普通头。
+    /// `endStream=true` 表示没有请求体；有请求体时后续用 `HTTP2Request.sendBody`。
+    func openRequest(headers: [(String, String)], endStream: Bool,
+                     completion: @escaping (Result<HTTP2Request, Error>) -> Void) {
+        queue.async {
+            if let failed = self.failed {
+                completion(.failure(failed))
+                return
+            }
+            guard headers.contains(where: { $0.0 == ":method" }),
+                  headers.contains(where: { $0.0 == ":path" }) else {
+                completion(.failure(HTTP2Error.protocolViolation(
+                    "openRequest 缺少 :method/:path")))
+                return
+            }
+            self.pendingRequests.append(PendingRequest(
+                headers: headers, endStream: endStream, completion: completion))
+            if !self.started { self.start { _ in } }
+            self.processPendingRequests()
+        }
+    }
+
+    private func processPendingRequests() {
+        guard ready, failed == nil, !closing else { return }
+        let opens = pendingRequests
+        pendingRequests = []
+        for open in opens {
+            let streamID = nextStreamID
+            nextStreamID += 2
+            let request = HTTP2Request(client: self, streamID: streamID,
+                                       queue: queue,
+                                       initialWindow: remoteInitialWindow)
+            requests[streamID] = request
+            sendHeaders(streamID: streamID, headers: open.headers,
+                        endStream: open.endStream)
+            open.completion(.success(request))
         }
     }
 
