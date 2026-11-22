@@ -27,6 +27,32 @@ enum SSRandom {
 }
 
 // 生产代码依赖的最小桩（Dialer.swift 会带入整个注册表）
+final class ChainBase: ProxyStream, @unchecked Sendable {
+    private let fd: Int32
+    private let queue = DispatchQueue(label: "vmess.chain.base")
+    var onFailure: ((Error) -> Void)?
+    init(fd: Int32) { self.fd = fd }
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        queue.async {
+            let sent = data.withUnsafeBytes {
+                Darwin.send(self.fd, $0.baseAddress, $0.count, 0)
+            }
+            completion(sent == data.count ? nil : DialerError.transport("短写"))
+        }
+    }
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        DispatchQueue.global().async {
+            var buf = [UInt8](repeating: 0, count: maximumLength)
+            let n = Darwin.recv(self.fd, &buf, maximumLength, 0)
+            if n <= 0 { completion(nil, true, nil) }
+            else { completion(Data(buf[0..<n]), false, nil) }
+        }
+    }
+    func finishSend() { shutdown(fd, SHUT_WR) }
+    func cancel() { Darwin.close(fd) }
+}
+
 protocol UDPFlowTransport: AnyObject {
     func send(_ payload: Data, host: String, port: UInt16) -> Error?
     func receive() -> (payload: Data, address: String)?
@@ -471,8 +497,32 @@ func runUDPProbe(_ args: [String]) -> Int32 {
     }
     let dialer = VMessDialer(name: "vmess-udp-selftest", config: config, maps: maps)
     let queue = DispatchQueue(label: "vmess.udp.selftest")
-    guard let udp = dialer.udpTransport(host: targetHost, port: targetPort,
-                                        queue: queue) else {
+    let chained = ProcessInfo.processInfo.environment["VMESS_CHAIN"] == "1"
+    let udp: UDPFlowTransport?
+    if chained {
+        guard let serverPort = UInt16(portText) else {
+            print("FAIL chain server port"); return 1
+        }
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = serverPort.bigEndian
+        inet_pton(AF_INET, server, &addr.sin_addr)
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                   socklen_t(MemoryLayout<timeval>.size))
+        let rc = withUnsafePointer(to: &addr) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0 else { print("FAIL chain connect"); return 2 }
+        udp = dialer.udpTransportOver(base: ChainBase(fd: sock), host: targetHost,
+                                      port: targetPort, queue: queue)
+    } else {
+        udp = dialer.udpTransport(host: targetHost, port: targetPort, queue: queue)
+    }
+    guard let udp else {
         print("FAIL udpTransport 返回 nil")
         return 2
     }

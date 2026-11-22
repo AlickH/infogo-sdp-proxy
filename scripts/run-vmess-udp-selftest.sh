@@ -206,4 +206,13 @@ run_case "xudp cipher=none"           "$VMESS_PORT"    8 none              xudp
 run_case "xudp AEAD over ws"          "$VMESS_WS_PORT" 0 auto              xudp ws /vmessws
 run_case "xudp 旧认证 over ws"        "$VMESS_WS_PORT" 8 auto              xudp ws /vmessws
 
-echo "PASS VMess UDP（CommandUDP + xudp × tcp/ws × AEAD/旧认证/none × IPv4/域名 × 32/1200/8192B）"
+# 链式 UDP：裸 TCP base 到本节点服务器（tcp 传输）。
+for mode in plain xudp; do
+    for target in 127.0.0.1 localhost; do
+        echo "==> 链式 UDP ${mode}（target=${target}）"
+        VMESS_CHAIN=1 "$D/vmess-udp-selftest" --udp 127.0.0.1 "$VMESS_PORT" "$UUID" \
+            0 auto "$target" "$UDP_PORT" 1200 "$mode" "" ""
+    done
+done
+
+echo "PASS VMess UDP（CommandUDP + xudp × tcp/ws × AEAD/旧认证/none × IPv4/域名 × 32/1200/8192B；链式 UDP）"

@@ -1592,6 +1592,69 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         return box.transport
     }
 
+    /// 链式 UDP：base 到达 VMess 服务器后发 CommandUDP / mux 握手，再在
+    /// tunnel 上建 CommandUDP 或 XUDP transport。暂支持 tcp（含普通 TLS），
+    /// REALITY/ws/grpc/h2/httpupgrade/mKCP/Mekya 明确拒绝。
+    func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                          queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil, !server.isEmpty, port > 0,
+              VLESSUUID.bytes(uuid) != nil,
+              reality == nil,
+              network == "tcp" || network.isEmpty
+        else { base.cancel(); return nil }
+
+        let command = xudp ? Self.commandMux : Self.commandUDP
+        let address = xudp ? nil : V2RayAddress.encode(host: host, port: targetPort)
+        if !xudp, address == nil { base.cancel(); return nil }
+        let built: (handshake: Data, requestKey: Data, requestNonce: Data,
+                    responseHeader: UInt8)
+        switch buildHandshake(command: command, address: address) {
+        case .failure:
+            base.cancel(); return nil
+        case .success(let value):
+            built = value
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var transport: UDPFlowTransport? }
+        let box = Box()
+        let finish: @Sendable (ProxyStream) -> Void = { [self] stream in
+            stream.send(built.handshake) { error in
+                if error != nil {
+                    stream.cancel()
+                    sem.signal()
+                    return
+                }
+                let tunnel = self.makeTunnel(stream: stream, built: built)
+                if self.xudp {
+                    box.transport = VMessXUDPTransport.open(
+                        tunnel: tunnel, host: host, port: targetPort, queue: queue)
+                } else {
+                    box.transport = VMessCommandUDPTransport(
+                        tunnel: tunnel, targetHost: host, targetPort: targetPort)
+                }
+                sem.signal()
+            }
+        }
+        if config.bool("tls") {
+            let tls = ProxyTLS.from(config: config, server: server)
+            TLSOverStream.connect(base: base, serverName: tls.serverName,
+                                  skipVerify: tls.skipVerify, alpn: tls.alpn,
+                                  queue: queue) { result in
+                switch result {
+                case .failure:
+                    base.cancel(); sem.signal()
+                case .success(let stream):
+                    finish(stream)
+                }
+            }
+        } else {
+            finish(base)
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return box.transport
+    }
+
     private final class VMessUDPTransportBox: @unchecked Sendable {
         var transport: UDPFlowTransport?
     }
