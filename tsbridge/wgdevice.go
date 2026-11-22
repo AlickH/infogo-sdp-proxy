@@ -17,10 +17,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"sync"
 
 	wgTun "github.com/metacubex/wireguard-go/tun"
+	tsTun "github.com/tailscale/wireguard-go/tun"
 )
 
 const (
@@ -52,6 +54,93 @@ type wgPacketDevice struct {
 	inDropped   atomic.Int64 // Swift → 内存 tun 队列满丢弃
 	outEnqueued atomic.Int64 // 解密完成、投进 out 队列
 	outDropped  atomic.Int64 // out 队列满丢弃
+
+	// 可选的 gVisor netstack（L3 dialStream）。未初始化时零开销：
+	// 热路径只做一次 atomic.Pointer 读。
+	nsState atomic.Pointer[wgNetstackState]
+}
+
+// wgNetstackState 是 netstack 的运行时状态。发布后只读，Close 时置 nil。
+type wgNetstackState struct {
+	dev   tsTun.Device
+	net   *netStack
+	local netip.Addr
+}
+
+// setupNetstack 初始化 netstack；重复调用是幂等的。
+func (d *wgPacketDevice) setupNetstack(local netip.Addr, mtu int) error {
+	if d.nsState.Load() != nil {
+		return nil
+	}
+	dev, stack, err := createNetTUN([]netip.Addr{local}, nil, mtu)
+	if err != nil {
+		return err
+	}
+	d.nsState.Store(&wgNetstackState{dev: dev, net: stack, local: local})
+	go d.pumpNetstack(dev)
+	return nil
+}
+
+// pumpNetstack 把 netstack 出向的包塞进同一个 in 队列，wg 的 Read 不需要
+// 知道包的来源。
+func (d *wgPacketDevice) pumpNetstack(dev tsTun.Device) {
+	const spacing = tsTun.ReadPacketSpacing
+	buf := make([]byte, 65536+2*spacing)
+	pkts := make([]tsTun.ReadPacket, 1)
+	for {
+		n, err := dev.Read(buf, pkts)
+		if err != nil {
+			return
+		}
+		for i := 0; i < n; i++ {
+			off, size := pkts[i].Offset, pkts[i].Size
+			if off < 0 || size <= 0 || off+size > len(buf) {
+				continue
+			}
+			pkt := append([]byte(nil), buf[off:off+size]...)
+			select {
+			case <-d.closed:
+				return
+			case d.in <- pkt:
+				d.inEnqueued.Add(1)
+			default:
+				d.inDropped.Add(1)
+			}
+		}
+	}
+}
+
+func (d *wgPacketDevice) closeNetstack() {
+	state := d.nsState.Swap(nil)
+	if state == nil {
+		return
+	}
+	_ = state.dev.Close()
+}
+
+// isForNetstack 判断包是否该交给 netstack。
+//
+// 只接管目的地址等于隧道接口地址的 TCP/UDP：OS 自己发出的流量目的地址是
+// 远端，继续走 Swift；对端主动连到接口地址的连接由 netstack 处理（客户端
+// 场景很少）。
+func isForNetstack(pkt []byte, local netip.Addr) bool {
+	switch pkt[0] >> 4 {
+	case 4:
+		if len(pkt) < 20 || (pkt[9] != 6 && pkt[9] != 17) {
+			return false
+		}
+		addr := netip.AddrFrom4([4]byte{pkt[16], pkt[17], pkt[18], pkt[19]})
+		return addr == local
+	case 6:
+		if len(pkt) < 40 || (pkt[6] != 6 && pkt[6] != 17) {
+			return false
+		}
+		var raw [16]byte
+		copy(raw[:], pkt[24:40])
+		return netip.AddrFrom16(raw) == local
+	default:
+		return false
+	}
 }
 
 // wgDeviceTable 是设备表的只读快照。
@@ -259,9 +348,16 @@ func (d *wgPacketDevice) Write(bufs [][]byte, offset int) (int, error) {
 	default:
 	}
 	count := 0
+	state := d.nsState.Load()
 	for _, buf := range bufs {
 		pkt := append([]byte(nil), buf[offset:]...)
 		if len(pkt) == 0 {
+			continue
+		}
+		if state != nil && isForNetstack(pkt, state.local) {
+			// netstack 的连接由它自己消费；不能再投给 Swift，否则 OS 会对
+			// 一个并不存在的连接回 RST。
+			_, _ = state.dev.Write([][]byte{pkt}, 0)
 			continue
 		}
 		select {
@@ -284,6 +380,7 @@ func (d *wgPacketDevice) BatchSize() int             { return wgBatchSize }
 
 func (d *wgPacketDevice) Close() error {
 	d.once.Do(func() {
+		d.closeNetstack()
 		close(d.closed)
 		close(d.events)
 	})

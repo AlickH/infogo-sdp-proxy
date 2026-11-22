@@ -66,6 +66,30 @@ WG peer ──解密──▶│ 分发：目的地址 == 隧道地址 ? netstac
   gVisor stack + gonet），而不是用它现成的 `netTun` device；`netTun` 的
   device 语义是独占的。
 
+## 生产实现进度（2026-11-23 Round 11）
+
+Go 侧已完成并验证：
+
+- `tsbridge/netstack.go`：把 `tailscale/wireguard-go` 的 `tun/netstack` 嫁接进
+  tsbridge（gVisor 2026，`PacketBuffer.IsNil()` → `pkt == nil`）。
+- `wgPacketDevice`：可选 netstack。入向按「目的地址 == 隧道接口地址且
+  TCP/UDP」分发给 netstack，其余照旧给 Swift；出向把 netstack 泵出的包合并
+  到同一个 `in` 队列，wireguard-go 的 `Read` 不需要知道来源；`Close` 收尾。
+- 导出 `WgDialSetup` / `WgDialTCP` / `WgDialUDP` / `WgConnRead` /
+  `WgConnWrite` / `WgConnSetDeadline` / `WgConnClose`。gomobile bind 通过，
+  ObjC 头签名正确；本次构建 framework 体积仍为 111M（与改动前相同）。
+- `scripts/run-wg-shared-dial-selftest.sh`：用 `wg-selftest-server` 验证
+  **同一个 device + 共享 netstack** 的 UDP echo，PASS（21B）。
+- `go test -run 'TestWg|TestPacket' ./...` 通过。
+
+尚未接 Swift：
+
+- `WGEngine` 还没有 `dialStream`；`LocalProxyServer` / MITM 请求级出口 /
+  dialer-proxy 链仍未接线，仍按原语义 403 / notProxy。
+- `Vendor/Tsbridge.xcframework` 必须先 `./scripts/build-tsbridge.sh` 重建，
+  Swift 才能调用新 API（当前 App 构建用的是旧 framework）。
+- 目标地址目前必须是 IP；域名解析留给 Swift 侧/引擎 DNS。
+
 ## Swift 接入点（后续）
 
 1. `TunnelEngine` 增加可选 `streamDialer`（或 `dialStream(host:port:)`）；
