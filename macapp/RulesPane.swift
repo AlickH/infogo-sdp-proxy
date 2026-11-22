@@ -657,6 +657,7 @@ struct RuleEditSheet: View {
         "IN-TYPE",
         "IN-PORT",
         "GEOIP",
+        "IP-ASN",
         "PORT",
         "PROTOCOL",
         "USER-AGENT",
@@ -765,6 +766,7 @@ struct RuleEditSheet: View {
         case "DOMAIN-KEYWORD": return "域名包含该子串即命中，如 goog 命中 www.google.com"
         case "IP-CIDR": return "目的 IP 落在该网段时命中"
         case "GEOIP": return "目的 IP 属于该国家/地区时命中，如 CN"
+        case "IP-ASN": return "目的 IP 属于该自治系统时命中，如 AS13335（需要 MaxMind ASN 库）"
         case "PORT", "DEST-PORT": return "目的端口匹配时命中；支持 8080、100-200、>=50000"
         case "IP-CIDR6": return "目的 IPv6 地址落在该网段时命中"
         case "IP-SUFFIX": return "目的 IPv4 的后缀匹配，如 1.2.3.4 命中 10.0.1.2.3.4"
@@ -792,6 +794,7 @@ struct RuleEditSheet: View {
         case "DOMAIN-KEYWORD": return "goog"
         case "IP-CIDR": return "192.168.1.0/24"
         case "GEOIP": return "CN"
+        case "IP-ASN": return "AS13335"
         case "PORT", "DEST-PORT": return "8080 或 100-200 或 >=50000"
         case "IP-CIDR6": return "2001:db8::/32"
         case "IP-SUFFIX": return "1.2.3.4"
@@ -877,6 +880,14 @@ struct RuleEditSheet: View {
             if draft.type == "SRC-IP-CIDR6" {
                 guard Self.isValidIPv6CIDR(v) else {
                     error = "源 IPv6 网段格式无效，如 fd00::/8"
+                    return
+                }
+            }
+            if draft.type == "IP-ASN" {
+                let raw = v.uppercased()
+                let digits = raw.hasPrefix("AS") ? String(raw.dropFirst(2)) : raw
+                guard UInt64(digits) != nil else {
+                    error = "IP-ASN 写成 AS13335 或 13335"
                     return
                 }
             }

@@ -57,7 +57,12 @@ enum RuleSetLoader {
 
 final class GeoIPStore: @unchecked Sendable {
     static let shared = GeoIPStore()
+    /// 自检用的 ASN 表；生产实现从 MaxMind ASN 库查。
+    var asnTable: [UInt32: UInt64] = [:]
     func contains(_ code: String, ip: UInt32) -> Bool { false }
+    func autonomousSystem(of ip: UInt32) -> (number: UInt64, org: String?)? {
+        asnTable[ip].map { ($0, nil) }
+    }
 }
 
 // MARK: - MITM / NWBridge 替身
@@ -418,6 +423,7 @@ struct RematchSelfTestMain {
         check("SRC-IP-CIDR6 解析",
               ProfileRule.parse("SRC-IP-CIDR6,fd00::/8,REJECT")?.kind == .srcIPCIDR6)
         check("IN-TYPE 解析", ProfileRule.parse("IN-TYPE,SOCKS5,REJECT")?.kind == .inType)
+        check("IP-ASN 解析", ProfileRule.parse("IP-ASN,AS13335,REJECT")?.kind == .ipASN)
         check("IN-PORT 解析", ProfileRule.parse("IN-PORT,11095,REJECT")?.kind == .inPort)
 
         func engine(_ line: String) -> RuleEngine? {
@@ -518,6 +524,21 @@ struct RematchSelfTestMain {
             check("IN-TYPE+IN-PORT 端口不符不命中",
                   hitsDirect(e, ctx(inType: "HTTP", inPort: 11095)))
         } else { check("IN-TYPE+IN-PORT 规则表构建", false) }
+
+        let asnIP = IPPrefix.parseIP("1.2.3.4") ?? 0
+        GeoIPStore.shared.asnTable[asnIP] = 13335
+        if let e = engine("IP-ASN,AS13335,REJECT") {
+            check("IP-ASN 命中", hitsReject(e, ctx(dst: asnIP)))
+        } else { check("IP-ASN 规则表构建", false) }
+        if let e = engine("IP-ASN,13335,REJECT") {
+            check("IP-ASN 纯数字写法", hitsReject(e, ctx(dst: asnIP)))
+        } else { check("IP-ASN 纯数字规则表构建", false) }
+        if let e = engine("IP-ASN,AS64500,REJECT") {
+            check("IP-ASN 不同 AS 不命中", hitsDirect(e, ctx(dst: asnIP)))
+        } else { check("IP-ASN 不同 AS 规则表构建", false) }
+        if let e = engine("IP-ASN,not-a-number,REJECT") {
+            check("非法 IP-ASN 被丢弃", hitsDirect(e, ctx(dst: asnIP)))
+        } else { check("非法 IP-ASN 规则表构建", false) }
 
         if let e = engine("IN-TYPE,QUIC,REJECT") {
             check("非法 IN-TYPE 被丢弃",

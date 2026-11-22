@@ -265,6 +265,8 @@ struct RoutingRule {
         case domainKeyword(String)
         /// IP 属于该国家（如 "CN"）
         case geoip(String)
+        /// 目的 IP 所属自治系统（AS 号）。
+        case ipASN(UInt64)
         /// 按端口匹配（TCP/UDP 目的端口），带比较运算符
         case port(PortCondition)
         /// 目的 IPv6 落在该网段
@@ -346,6 +348,11 @@ extension RoutingRule.Match {
             // GEOIP 只能对真实 IP 判定。假 IP 属于 198.18.0.0/16，
             // 拿它查国家只会一律落到「不属于任何国家」。
             return GeoIPStore.shared.contains(code, ip: ctx.realIP ?? ctx.destination)
+        case .ipASN(let want):
+            guard let asn = GeoIPStore.shared
+                .autonomousSystem(of: ctx.realIP ?? ctx.destination)?.number
+            else { return false }
+            return asn == want
         case .port(let cond):
             return cond.matches(ctx.port)
         case .ipCIDR6(let prefix):
@@ -444,7 +451,7 @@ final class RuleEngine {
         var needsResolvedIP: Bool {
             func needs(_ match: RoutingRule.Match) -> Bool {
                 switch match {
-                case .ipCIDR, .geoip, .ipSuffix:
+                case .ipCIDR, .geoip, .ipASN, .ipSuffix:
                     return true
                 case .logical(_, let children):
                     return children.contains(where: needs)
@@ -860,6 +867,14 @@ final class RuleEngine {
             let code = r.value.uppercased()
             guard !code.isEmpty else { return nil }
             return .geoip(code)
+        case .ipASN:
+            let raw = r.value.uppercased().trimmingCharacters(in: .whitespaces)
+            let digits = raw.hasPrefix("AS") ? String(raw.dropFirst(2)) : raw
+            guard let asn = UInt64(digits), asn > 0 else {
+                Diag.log("rule", "IP-ASN 无效：\(r.value)（写 AS13335 或 13335）")
+                return nil
+            }
+            return .ipASN(asn)
         case .domainWildcard:
             let pattern = r.value.lowercased()
             guard !pattern.isEmpty,

@@ -123,10 +123,10 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | SRC-IP-CIDR / SRC-IP-CIDR6 | ✅ | 源地址网段；系统代理入口固定 127.0.0.1/::1，TUN 是内核选中的源地址（合并隧道下无法还原应用真实源地址） |
 | RULE-SET | ✅ | 名称（rule-providers）或 URL；classical / domain / ipcidr |
 | REMATCH-NAME | ✅ | 读 rematch 出站写入的 metadata；与 sub-rules 重匹配一起工作 |
-| AND / OR / NOT | ✅ | mihomo 逻辑组合：子条件写成括号，可嵌套；子条件不能是 MATCH / RULE-SET；`ProfileRule.parse` 做加载期语法校验，`scripts/run-rematch-selftest.sh` 覆盖解析/匹配/负向 86 PASS |
+| AND / OR / NOT | ✅ | mihomo 逻辑组合：子条件写成括号，可嵌套；子条件不能是 MATCH / RULE-SET；`ProfileRule.parse` 做加载期语法校验，`scripts/run-rematch-selftest.sh` 覆盖解析/匹配/负向 121 PASS |
 | USER-AGENT | 部分 | 只在系统代理入口（CONNECT 明文头）或 MITM 解密后可用；TUN 未解密的 HTTPS 读不到 |
 | PROCESS-NAME / PROCESS-PATH | ❌ | NEPacketTunnelProvider 的包路径没有 PID；macOS 需要 socket→PID 反查（已是另一套能力） |
-| IP-ASN | ❌ | 需要 ASN MMDB 的分发源；当前 GeoIPRefresher 只分发国家/城市库 |
+| IP-ASN | ✅ | `IP-ASN,AS13335`（或纯数字）；GeoIPRefresher 已下载 GeoLite2-ASN，假 IP 用反查到的 realIP；ASN 库缺失时规则不命中（不猜） |
 | GEOSITE | ❌ | 需要 geosite 数据与匹配器 |
 | IN-TYPE / IN-PORT | ✅ | `TUN` / `HTTP` / `SOCKS5` / `MITM`（`SOCKS` 是别名）；IN-PORT 是本地代理监听端口，TUN 没有端口（不命中） |
 
