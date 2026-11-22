@@ -159,6 +159,9 @@ struct SettingsPane: View {
                     Text(#"替换响应体：{"type":"body-response","match":"^https://a\.com/api$","replace":"inline:{\"ok\":true}"}"#)
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
+                    Text(#"替换请求体：{"type":"body-request","match":"^https://a\.com/upload$","replace":"inline:REPLACED"}"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
                     if let rewriteError {
                         Text(rewriteError)
                             .font(.system(size: 10))

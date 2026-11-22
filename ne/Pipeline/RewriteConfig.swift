@@ -15,6 +15,9 @@ struct RewriteRule: Identifiable, Equatable {
         case requestHeader = "header-request"
         /// 改写响应头。
         case responseHeader = "header-response"
+        /// 替换请求体（长度已知、≤4MB、未压缩时生效；替换内容用
+        /// `inline:`/`file:` 前缀）。
+        case requestBody = "body-request"
         /// 替换响应体（长度已知、≤4MB、未压缩时生效；替换内容用
         /// `inline:`/`file:` 前缀）。
         case responseBody = "body-response"

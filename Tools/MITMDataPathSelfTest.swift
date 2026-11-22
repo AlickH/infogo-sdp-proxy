@@ -102,6 +102,10 @@ struct MITMDataPathSelfTest {
                  "match": "^https://spike\\.example\\.com/rewrite-body$",
                  "replace": "inline:REWRITTEN-BODY",
                  "hosts": ["spike.example.com"]],
+                ["id": "bq1", "type": "body-request",
+                 "match": "^https://spike\\.example\\.com/rewrite-request$",
+                 "replace": "inline:REWRITTEN-REQUEST",
+                 "hosts": ["spike.example.com"]],
                 ["id": "local1", "type": "map-local",
                  "match": "^https://spike\\.example\\.com/local$",
                  "replace": "inline:LOCAL-OK", "hosts": ["spike.example.com"]],
@@ -137,7 +141,7 @@ struct MITMDataPathSelfTest {
         let dialedHosts = StringList()
 
         /// 服务端接一条连接并跑 MITM；返回 Python 客户端的 JSON。
-        func serveOnce(path: String) -> [String: Any]? {
+        func serveOnce(path: String, postBody: String? = nil) -> [String: Any]? {
             let sem = DispatchSemaphore(value: 0)
             let box = ResultBox()
             DispatchQueue.global().async {
@@ -163,8 +167,16 @@ struct MITMDataPathSelfTest {
                 }
                 inner.wait()
             }
-            let client = workspace.runClient(port: listener.port, trustPath: trustPath,
-                                             serverName: "spike.example.com", path: path)
+            let client: [String: Any]?
+            if let postBody {
+                client = workspace.runClientPost(
+                    port: listener.port, trustPath: trustPath,
+                    serverName: "spike.example.com", path: path, body: postBody)
+            } else {
+                client = workspace.runClient(
+                    port: listener.port, trustPath: trustPath,
+                    serverName: "spike.example.com", path: path)
+            }
             sem.wait()
             serverResults.append(box.value)
             return client
@@ -283,6 +295,19 @@ struct MITMDataPathSelfTest {
         check("替换后 Content-Length 更新",
               bodyHeaders?["content-length"] == "14",
               "\(String(describing: bodyHeaders?["content-length"]))")
+
+        // 请求体替换：POST + Expect: 100-continue，body 必须被替换后发给上游
+        let reqRewrite = serveOnce(path: "/rewrite-request",
+                                   postBody: "ORIGINAL-REQUEST")
+        check("请求体替换生效",
+              (reqRewrite?["body"] as? String)?.contains("body=REWRITTEN-REQUEST") == true,
+              "\(String(describing: reqRewrite?["body"]))")
+        check("请求体替换后长度一致",
+              (reqRewrite?["body"] as? String)?.contains("len=17") == true,
+              "\(String(describing: reqRewrite?["body"]))")
+        check("Expect 100 由引擎先回",
+              (reqRewrite?["interim"] as? String)?.contains("100 Continue") == true,
+              "\(String(describing: reqRewrite?["interim"]))")
 
         // BoringTLS 的「自定义上游根」单独验一次：这条路径不走 MITM，
         // 出问题时能直接定位到 TLS 层（VM 验收里它报过 verify context 错误）。
@@ -449,6 +474,15 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length).decode('utf-8', 'replace')
+        out = ('POST-ECHO len=%d body=%s' % (len(body), body)).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
     def log_message(self, *args): pass
 srv = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)
 srv.request_queue_size = 128
@@ -527,6 +561,60 @@ except Exception as e:
     out['error'] = type(e).__name__ + ': ' + str(e)
 print(json.dumps(out))
 """
+
+        /// POST + Expect: 100-continue：先等 100，再发 body，最后读最终响应。
+        static let postClientScript = """
+import ssl, socket, sys, json
+port = int(sys.argv[1]); cafile = sys.argv[2]
+server = sys.argv[3]; path = sys.argv[4]; body = sys.argv[5].encode()
+out = {}
+try:
+    ctx = ssl.create_default_context(cafile=cafile)
+    raw = socket.create_connection(('127.0.0.1', port), timeout=15)
+    s = ctx.wrap_socket(raw, server_hostname=server)
+    head = ('POST ' + path + ' HTTP/1.1\\r\\nHost: ' + server
+            + '\\r\\nExpect: 100-continue\\r\\nContent-Type: text/plain'
+            + '\\r\\nContent-Length: ' + str(len(body)) + '\\r\\n\\r\\n')
+    s.sendall(head.encode())
+    interim = b''
+    while b'\\r\\n\\r\\n' not in interim:
+        data = s.recv(1)
+        if not data: break
+        interim += data
+    out['interim'] = interim.decode('utf-8', 'replace')
+    s.sendall(body)
+    chunks = []
+    while True:
+        data = s.recv(8192)
+        if not data: break
+        chunks.append(data)
+    raw_response = b''.join(chunks).decode('utf-8', 'replace')
+    head_part, _, resp_body = raw_response.partition('\\r\\n\\r\\n')
+    out['status'] = int(head_part.split(' ')[1]) if head_part and ' ' in head_part else 0
+    out['body'] = resp_body
+    s.close()
+    out['ok'] = True
+except Exception as e:
+    out['ok'] = False
+    out['error'] = type(e).__name__ + ': ' + str(e)
+print(json.dumps(out))
+"""
+
+        func runClientPost(port: UInt16, trustPath: String,
+                           serverName: String, path: String,
+                           body: String) -> [String: Any]? {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = ["python3", "-c", Workspace.postClientScript,
+                                 String(port), trustPath, serverName, path, body]
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            do { try process.run() } catch { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
 
         func runClient(port: UInt16, trustPath: String,
                        serverName: String, path: String) -> [String: Any]? {

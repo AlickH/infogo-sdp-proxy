@@ -178,6 +178,7 @@ enum HTTP1Engine {
         var dialHost = host
         var dialPort = port
         var responseHeaderRules: [RewriteRule] = []
+        var requestBodyRule: RewriteRule?
         var responseBodyRule: RewriteRule?
         if let rewrites = options.rewrites, !rewrites.isEmpty, let requestURL = url {
             let outcome = Self.applyRewrites(rewrites: rewrites, url: requestURL,
@@ -187,6 +188,7 @@ enum HTTP1Engine {
             dialHost = outcome.dialHost
             dialPort = outcome.dialPort
             responseHeaderRules = outcome.responseHeaders
+            requestBodyRule = outcome.requestBody
             responseBodyRule = outcome.responseBody
             if let transactionID, !outcome.notes.isEmpty {
                 // 事务记录要反映**实际发出去**的请求：URL 改写后记录里还是旧 URL
@@ -266,6 +268,40 @@ enum HTTP1Engine {
         if buffer.count > head.headLength {
             earlyBody = buffer.subdata(in: head.headLength..<buffer.count)
         }
+        // 请求体替换：必须在把请求头发给上游之前读完原 body，否则
+        // Content-Length 与 body 对不上。只在长度已知、≤4MiB、未压缩、
+        // 替换内容能读到时做；否则原样走下面的流式转发。
+        var rewrittenRequestBody: Data?
+        if let rule = requestBodyRule,
+           let declared = requestHead.value("Content-Length").flatMap(Int.init),
+           declared >= 0, declared <= Self.bodyRewriteLimit,
+           let payload = loadLocalPayload(rule.replace, log: options.log) {
+            // Expect: 100-continue 时客户端在等我们的 100 才发 body；
+            // 既然 body 由我们接管，就直接回 100，再把 Expect 从上游请求里去掉。
+            if (requestHead.value("Expect") ?? "").lowercased().contains("100-continue") {
+                try? await client.send(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8))
+            }
+            let (original, complete) = await readExactly(
+                client, count: declared, prefix: earlyBody, label: "请求体",
+                log: options.log)
+            guard complete else {
+                options.log("请求体不完整，无法替换（\(rule.id)）")
+                _ = try? await client.send(Data(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8))
+                server.cancel(); client.cancel()
+                return
+            }
+            rewrittenRequestBody = payload.body
+            requestHead = requestHead
+                .settingHeader("Content-Length", "\(payload.body.count)")
+                .removingHeader("Transfer-Encoding")
+                .removingHeader("Content-Encoding")
+                .removingHeader("Expect")
+            earlyBody = Data()
+            options.log("请求体已替换（\(rule.id)）：\(original.count)B"
+                        + " → \(payload.body.count)B")
+        }
+
         // 首期强制单事务：告诉上游请求完就关，避免 keep-alive 下第二个请求
         // 被我们当成「同一条连接的剩余字节」无脑转发。
         let requestHeadBytes = UInt64(requestHead.serializedWithConnectionClose().count)
@@ -291,7 +327,22 @@ enum HTTP1Engine {
         // 上游要等 body 才回最终响应。先读完响应头再搬 body 会互相卡死
         // （VM 里表现为 POST 300KB 收到 Empty reply）。
         let uploadCounter = ByteCounter()
+        // 用 let 快照再进 Task：Swift 6 不允许并发闭包捕获后面还可能被改的 var。
+        let finalRequestBody = rewrittenRequestBody
         let uploadPump = Task { () -> Void in
+            if let finalRequestBody {
+                // body 已在建连前读完并替换；不要再读客户端（多余字节属于
+                // 下一个请求，本引擎是单事务，直接丢弃）。
+                do {
+                    try await server.send(finalRequestBody)
+                    uploadCounter.addUp(UInt64(finalRequestBody.count))
+                    requestBodyBuffer?.append(finalRequestBody)
+                } catch {
+                    options.log("发送替换后的请求体失败：\(error)")
+                }
+                await server.closeWrite()
+                return
+            }
             do {
                 while let data = try await client.receive(64 * 1024) {
                     try await server.send(data)
@@ -480,8 +531,9 @@ enum HTTP1Engine {
                 }
                 if canRewriteBody, let rule = bodyRewrite,
                    let declared = finalHead.declaredLength {
-                    let (originalBody, complete) = await readBody(
-                        server, count: declared, prefix: bodyPrefix, log: log)
+                    let (originalBody, complete) = await readExactly(
+                        server, count: declared, prefix: bodyPrefix,
+                        label: "响应体", log: log)
                     if complete, let payload = loadLocalPayload(rule.replace, log: log) {
                         var newHead = finalHead
                             .settingHeader("Content-Length", "\(payload.body.count)")
@@ -543,20 +595,21 @@ enum HTTP1Engine {
 
     /// 从上游读满 `count` 字节（`prefix` 是响应头同包读到的部分）。
     /// 失败/提前 EOF 返回已读部分与 `complete=false`。
-    private static func readBody(_ server: Stream, count: Int, prefix: Data,
-                                 log: @escaping @Sendable (String) -> Void)
+    private static func readExactly(_ stream: Stream, count: Int, prefix: Data,
+                                    label: String,
+                                    log: @escaping @Sendable (String) -> Void)
         async -> (Data, Bool) {
         var body = prefix
         if body.count > count { body = Data(body.prefix(count)) }
         while body.count < count {
             do {
-                guard let chunk = try await server.receive(
+                guard let chunk = try await stream.receive(
                     min(64 * 1024, count - body.count)) else {
                     return (body, false)
                 }
                 body.append(chunk)
             } catch {
-                log("读响应体失败：\(error)")
+                log("读\(label)失败：\(error)")
                 return (body, false)
             }
         }
@@ -610,7 +663,9 @@ enum HTTP1Engine {
         var dialHost: String
         var dialPort: UInt16
         var responseHeaders: [RewriteRule]
-        /// 响应体替换规则（命中时第一条生效）；nil 表示不改写 body。
+        /// 请求体替换规则（命中时第一条生效）；nil 表示不改写请求 body。
+        var requestBody: RewriteRule?
+        /// 响应体替换规则（命中时第一条生效）；nil 表示不改写响应 body。
         var responseBody: RewriteRule?
         var notes: [String]
         /// URL 改写后的 path（含 query）；nil 表示没有改写。
@@ -626,8 +681,8 @@ enum HTTP1Engine {
                               head: HTTP1Request, host: String, port: UInt16,
                               log: @escaping @Sendable (String) -> Void) -> RewriteOutcome {
         var outcome = RewriteOutcome(request: head, dialHost: host, dialPort: port,
-                                     responseHeaders: [], responseBody: nil,
-                                     notes: [], mapLocal: nil)
+                                     responseHeaders: [], requestBody: nil,
+                                     responseBody: nil, notes: [], mapLocal: nil)
         let matched = rewrites.matched(url: url, host: host)
 
         // 1. Map Local
@@ -676,6 +731,7 @@ enum HTTP1Engine {
         }
 
         outcome.responseHeaders = matched.filter { $0.kind == .responseHeader }
+        outcome.requestBody = matched.first { $0.kind == .requestBody && $0.enabled }
         outcome.responseBody = matched.first { $0.kind == .responseBody && $0.enabled }
         return outcome
     }
