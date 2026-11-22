@@ -58,7 +58,7 @@
 |---|---|---|---|---|
 | **最近请求**（recent） | 内存里的滚动列表：连接 + HTTP 事务；默认不存 body | HTTPS 需要 | 进程内，容量有限 | 看“刚才谁去了哪、为什么走了这个节点” |
 | **HTTP 抓包会话**（capture session） | 落盘的请求/响应、头、可选 body；有过滤和限额 | HTTPS 需要 | 用户显式开始/结束，或到限额 | 调试、导出 HAR、复现问题 |
-| **数据包捕获**（pcap） | TUN 上的原始 IP 包，pcapng | 不需要 | 用户显式开始/结束，有限额 | 看 QUIC/UDP、TLS 握手、非 HTTP 流量 |
+| **数据包捕获**（pcap） | TUN 上的原始 IP 包，pcapng | 不需要 | 用户显式开始/结束；4 MiB 缓冲 / 256 MiB 文件上限 | 看 QUIC/UDP、TLS 握手、非 HTTP 流量 |
 | **连接列表** | TCP/UDP 五元组级别的记录 | 不需要 | 同最近请求 | 看 host、策略、规则、流量、时长 |
 
 对应到 Surge：`Requests` 是“最近请求”，`HTTP Capture` 是“抓包会话”，
@@ -644,13 +644,19 @@ example.com:0        # 所有端口
 - 结束条件：手动、时间、条数、大小；到期通知。
 - 抓包有 CPU/IO 开销，按会话临时开启；不要把全量 body 记录做成常驻功能。
 
-**pcap**
+**pcap（2026-11-23 已实现）**
 
-- TUN 层旁路抓原始 IP 包，pcapng；不需要 MITM。
-- 可按 5-tuple/host/port 过滤；snaplen、文件大小上限；UI 开始/停止。
+- TUN 层旁路抓原始 IP 包，pcapng（SHB + 两个 IDB：`utun-in`/`utun-out`，
+  LINKTYPE_RAW）；不需要 MITM，与 HTTP 抓包会话相互独立。
+- 抓包页有「开始/停止 pcap」，走 provider message；文件写在共享容器
+  `pcap/pcap-<时间>.pcapng`，同秒重复开始加 `-2` 后缀。
+- 数据面只把 EPB 追加到内存缓冲（4 MiB 上限），256 KiB 批量落盘；
+  文件超过 256 MiB 自动停止。缓冲区满时丢新包并计数，不阻塞转发。
 - 能看 QUIC/UDP/TLS 握手；不能看 HTTPS 明文。
 - pcap 看到的是 utun 内地址（可能是假 IP），域名要结合连接记录/DNS 记录还原。
 - 与 HTTP 抓包分开命名，避免用户以为 pcap 里能看到 URL/body。
+- 自检：`scripts/run-pcap-selftest.sh` 9 项（块结构、双向 interface、IPv4/IPv6
+  内容、短包忽略、字节统计）；生成的文件可用 tcpdump 直接读取。
 
 ### 7.4 HTTP 重写
 
@@ -955,11 +961,11 @@ UI 必须能回答“为什么这条请求没有 URL/没有 body”，而不是�
 | **P0 基础设施** | `IngressStream`、ClientHello 解析 ✅、host list ✅、h1 头解析 ✅、HTTP 规则 ✅、TLS 连接/会话拆分、连接/事务双模型、配置骨架 | 非 MITM 透传字节不变；两个入口不回归；纯逻辑部分由 `run-mitm-selftest.sh` 覆盖 |
 | **P1 h1 MITM** | CA/leaf、TLS 服务端/客户端、h1 codec、host list、ALPN h1.1、命中 host 的 QUIC 阻断、上游 h1.1、请求级最近列表（头/状态/耗时）、UA/URL-REGEX | curl/Safari HTTPS 能看到 URL/状态；URL 阻断生效；pinning host bypass 正常 |
 | **P2 h2** | h2 服务端/客户端、HPACK、流控、RST_STREAM、trailers、上游 h2、h2 请求行 | 浏览器 h2 正常；单 stream 阻断不影响其他请求 |
-| **P3 抓包** | 会话 ✅、过滤器 ✅、HAR ✅、body、请求详情、pcap（可选） | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
+| **P3 抓包** | 会话 ✅、过滤器 ✅、HAR ✅、body、请求详情、pcap ✅ | 1000 请求会话稳定；限额/截断/脱敏生效；不拖慢数据面 |
 
 P3 的「会话 / 过滤 / HAR / body 存储 / 头存储 / 读侧详情」已作为纯逻辑模块完成
 （自检覆盖限额、截断、保留期、真实 body 回读、凭证头脱敏、写入→读回→导出闭环）；
-剩下请求详情 UI 与 pcap。
+剩下请求详情 UI（pcap 已实现）。
 
 头的边界：默认**不保存**；开启后默认对 `Authorization` / `Proxy-Authorization` /
 `Cookie` / `Set-Cookie` / `X-Api-Key` 等替换成 `***`，并记录被脱敏的字段名。
@@ -1282,7 +1288,7 @@ VM 里踩到并修掉的产品 bug：
 3. capture 开启时是否主动断开现有连接（Surge 行为）？一期建议不主动断。
 4. HTTP 规则的跨层顺序是否要完全兼容 Surge，还是采用本文的“覆盖层”语义？
 5. 请求级出口切换与策略组选择如何避免每次请求都重选节点？
-6. 是否提供 pcap？如果提供，放在 MITM 之外单独做。
+6. ~~是否提供 pcap？~~ 已实现，放在 MITM 之外（TUN 旁路，见 7.3）。
 7. 是否支持导入 Surge 的 `[MITM]` hostname / `[Rule]` 语法？
 8. 是否支持 per-app 归因（需要 `NEFilterDataProvider` 或别的机制）？
 9. ECH 是否通过 DNS 剥离 ECHConfig 来解决，还是直接 bypass？

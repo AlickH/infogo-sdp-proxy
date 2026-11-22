@@ -36,6 +36,9 @@ final class PacketDispatcher {
     /// 假 IP 池与 DNS 代理。域名规则的全部基础。
     let fakeIPPool = FakeIPPool()
     private var dnsProxy: DnsProxy?
+    /// pcap 写入点。由 MergedProvider 在 start 之前注入；start 之后不再替换，
+    /// 因此不需要每包加锁。录制开关在 PcapSink 内部处理。
+    private var pcapSink: PcapSink?
     /// MITM 解密名单判定。DNS 代理可能在它之前创建，所以这里先存一份，
     /// startDNS 建好代理后立即下发。
     private var echStripPredicate: ((String) -> Bool)?
@@ -655,6 +658,11 @@ final class PacketDispatcher {
         dnsProxy?.setUpstreams(list)
     }
 
+    /// 在 start 之前注入 pcap 写入点。
+    func setPcapSink(_ sink: PcapSink?) {
+        pcapSink = sink
+    }
+
     /// 由 MergedProvider 在 MITM 运行时创建/热更新后下发：解密名单内的域名
     /// 不再返回 HTTPS RR 的 ECHConfig（否则 ECH 会让 MITM 只能透传）。
     func setECHStripPredicate(_ predicate: ((String) -> Bool)?) {
@@ -709,6 +717,7 @@ final class PacketDispatcher {
             // 交给合并器：同一批包只调一次 writePackets。序号复用它已经拿的锁，
             // 不再每包抢一次主锁；写回失败由 FlowWriteback 按引擎计数，
             // 周期诊断里打增量（失败是冷路径，不在热路径上做逐包日志）。
+            self.pcapSink?.append(restored, outbound: true)
             let seq = self.writeback.enqueue(restored, af: af, engine: name)
             if UInt64(seq) <= Self.logSampleFirst || UInt64(seq) % Self.logSampleEvery == 0 {
                 Diag.log("outbound", "#\(seq) \(name) \(packet.count)B -> flow")
@@ -1246,6 +1255,7 @@ final class PacketDispatcher {
             // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
             var seq = self.inboundSeq
             for packet in packets {
+                self.pcapSink?.append(packet, outbound: false)
                 // ── IPv6 ───────────────────────────────────────────────
                 // IPv6 不参与域名/假 IP（那套是 IPv4-only），但 IP-CIDR6 /
                 // PROTOCOL 这类与地址族无关的规则照常匹配；分流顺序与
@@ -1717,6 +1727,7 @@ final class PacketDispatcher {
     }
 
     private func writeToFlow(_ packet: Data) {
+        pcapSink?.append(packet, outbound: true)
         let version = (packet.first ?? 0) >> 4
         let af: NSNumber = version == 6 ? 30 : 2
         let ok = flow.writePackets([packet], withProtocols: [af])

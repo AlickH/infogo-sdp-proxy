@@ -34,6 +34,8 @@ final class MergedProvider: NEPacketTunnelProvider {
     private var engineStatus: [String: [String: Any]] = [:]
     /// MITM 运行时。统一创建一次、注入给共享流式引擎，供 state.json 报告状态。
     private var mitmRuntime: MITMRuntime?
+    /// pcap 录制：数据面每包调用，启停走 App 消息。独立于 HTTP 抓包会话。
+    private let pcapSink = PcapSink()
     /// 上一次成功应用的网络设置指纹，用于跳过无意义的全量重建
     private var appliedFingerprint: String?
     /// 运行中 tunnel network settings 实际生效的代理接管状态。
@@ -214,6 +216,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         Diag.log("merged", "外联排除 " + (extraExcludes.isEmpty ? "无" : extraExcludes.joined(separator: " ")))
 
         let d = PacketDispatcher(flow: packetFlow)
+        d.setPcapSink(pcapSink)
         d.setExtraExcludes(extraExcludes)
         // DNS 熔断后需要重新下发网络设置，才能让系统 DNS 失效我们、
         // 回到引擎自带的那份。这里注入一个「重下发」的入口。
@@ -419,6 +422,23 @@ final class MergedProvider: NEPacketTunnelProvider {
             case "capture-status":
                 let name = mitmRuntime?.activeCaptureSession ?? ""
                 completionHandler?(Self.jsonReply(["session": name]))
+                return
+            case "pcap-start":
+                let directory = SharedStore.dataDirectory?
+                    .appendingPathComponent("pcap", isDirectory: true)
+                let name = directory.flatMap { pcapSink.start(directory: $0) } ?? ""
+                completionHandler?(Self.jsonReply(["file": name]))
+                return
+            case "pcap-stop":
+                let result = pcapSink.stop()
+                completionHandler?(Self.jsonReply([
+                    "file": result.file ?? "",
+                    "bytes": Int(result.bytes),
+                    "dropped": result.dropped,
+                ]))
+                return
+            case "pcap-status":
+                completionHandler?(Self.jsonReply(["file": pcapSink.currentFile ?? ""]))
                 return
             default:
                 break

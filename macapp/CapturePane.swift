@@ -23,6 +23,8 @@ struct CapturePane: View {
     @State private var notice: String?
     @State private var capturing = false
     @State private var captureBusy = false
+    @State private var pcapActive = false
+    @State private var pcapBusy = false
 
     private var root: URL? {
         SharedStore.dataDirectory?.appendingPathComponent("mitm-capture", isDirectory: true)
@@ -52,6 +54,7 @@ struct CapturePane: View {
         .onAppear {
             reloadSessions()
             refreshCaptureStatus()
+            refreshPcapStatus()
         }
     }
 
@@ -80,6 +83,8 @@ struct CapturePane: View {
             }
             Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
                 .disabled(captureBusy)
+            Button(pcapActive ? "停止 pcap" : "开始 pcap") { togglePcap() }
+                .disabled(pcapBusy)
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)
@@ -293,6 +298,53 @@ struct CapturePane: View {
                 notice = "已停止抓包"
             }
         }
+    }
+
+    // MARK: - pcap（原始 IP 包）
+
+    private func refreshPcapStatus() {
+        MergedTunnel.captureCommand("pcap-status") { text in
+            pcapActive = !(Self.jsonString(from: text, key: "file") ?? "").isEmpty
+        }
+    }
+
+    /// pcap 与 HTTP 抓包相互独立：它只写 TUN 上的原始 IP 包，不解密、
+    /// 不解析 HTTP；地址可能是 fake-IP，域名要结合连接记录还原。
+    private func togglePcap() {
+        guard !pcapBusy else { return }
+        pcapBusy = true
+        let start = !pcapActive
+        MergedTunnel.captureCommand(start ? "pcap-start" : "pcap-stop") { text in
+            pcapBusy = false
+            if start {
+                if let name = Self.jsonString(from: text, key: "file"), !name.isEmpty {
+                    pcapActive = true
+                    notice = "pcap 正在写入：\(name)（原始 IP，含 fake-IP）"
+                } else {
+                    pcapActive = false
+                    notice = "pcap 未开始：隧道未连接或目录不可用"
+                }
+            } else {
+                pcapActive = false
+                let bytes = Self.jsonInt(from: text, key: "bytes") ?? 0
+                let dropped = Self.jsonInt(from: text, key: "dropped") ?? 0
+                notice = "pcap 已停止（\(bytes / 1024)KB，丢弃 \(dropped) 包）"
+            }
+        }
+    }
+
+    private static func jsonString(from text: String?, key: String) -> String? {
+        guard let text, let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return obj[key] as? String
+    }
+
+    private static func jsonInt(from text: String?, key: String) -> Int? {
+        guard let text, let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return obj[key] as? Int
     }
 
     private static func sessionName(from text: String?) -> String? {
