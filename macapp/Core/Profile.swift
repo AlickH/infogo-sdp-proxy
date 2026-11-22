@@ -811,6 +811,10 @@ struct ProfileRule: Equatable {
         case srcIPCIDR6 = "SRC-IP-CIDR6"
         /// 传输层协议：TCP / UDP（mihomo NETWORK）。
         case network = "NETWORK"
+        /// 入站类型：TUN / HTTP / SOCKS5 / MITM（mihomo IN-TYPE）。
+        case inType = "IN-TYPE"
+        /// 入站端口（本地代理监听端口；TUN 没有）。
+        case inPort = "IN-PORT"
         /// 传为 `DEST-PORT` 的别名，解析时归一化。
         case port = "PORT"
         /// IP 所属国家，如 GEOIP,CN,DIRECT

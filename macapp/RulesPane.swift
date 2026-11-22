@@ -654,6 +654,8 @@ struct RuleEditSheet: View {
         "SRC-IP-CIDR",
         "SRC-IP-CIDR6",
         "NETWORK",
+        "IN-TYPE",
+        "IN-PORT",
         "GEOIP",
         "PORT",
         "PROTOCOL",
@@ -769,6 +771,8 @@ struct RuleEditSheet: View {
         case "SRC-IP-CIDR": return "源 IPv4 落在该网段时命中（TUN 源地址/系统代理 127.0.0.1）"
         case "SRC-IP-CIDR6": return "源 IPv6 落在该网段时命中"
         case "NETWORK": return "按传输层协议匹配，仅 TCP / UDP"
+        case "IN-TYPE": return "按入站类型匹配：TUN / HTTP / SOCKS5 / MITM"
+        case "IN-PORT": return "按入站端口匹配（本地代理监听端口；TUN 没有端口）"
         case "PROTOCOL": return "按连接协议匹配，仅 TCP / UDP / DNS"
         case "USER-AGENT": return "按 User-Agent 匹配（大小写敏感，支持 * 和 ?）。仅对走系统代理的流量生效"
         case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
@@ -794,6 +798,8 @@ struct RuleEditSheet: View {
         case "SRC-IP-CIDR": return "192.168.0.0/16"
         case "SRC-IP-CIDR6": return "fd00::/8"
         case "NETWORK": return "TCP"
+        case "IN-TYPE": return "SOCKS5"
+        case "IN-PORT": return "11095"
         case "PROTOCOL": return "TCP"
         case "USER-AGENT": return "Instagram*"
         case "DOMAIN-WILDCARD": return "api-*.example.com"
@@ -877,6 +883,15 @@ struct RuleEditSheet: View {
             if draft.type == "NETWORK",
                !["TCP", "UDP"].contains(v.uppercased()) {
                 error = "NETWORK 只支持 TCP / UDP"
+                return
+            }
+            if draft.type == "IN-TYPE",
+               !["TUN", "HTTP", "SOCKS5", "SOCKS", "MITM"].contains(v.uppercased()) {
+                error = "IN-TYPE 只支持 TUN / HTTP / SOCKS5 / MITM"
+                return
+            }
+            if draft.type == "IN-PORT", !Self.isValidPortSpec(v) {
+                error = "端口可写 11095、100-200 或 >=1024"
                 return
             }
             if draft.type == "PROTOCOL",

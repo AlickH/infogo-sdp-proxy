@@ -20,6 +20,10 @@ struct MatchContext {
     var source: UInt32 = 0
     /// 源 IPv6（网络序 16 字节）。
     var source6: [UInt8]? = nil
+    /// 入站类型：TUN / HTTP / SOCKS5 / MITM（mihomo IN-TYPE）。
+    var inType: String? = nil
+    /// 入站端口：本地代理监听端口；TUN 没有端口，保持 nil。
+    var inPort: UInt16? = nil
     /// 连接级协议识别结果（HTTP / HTTPS / QUIC / STUN / TCP / UDP / DNS）。
     /// 由 `ProtocolSniffer` 看首包 payload 得出并在连接表里缓存；
     /// 拿不到时退回按传输层判断。
@@ -280,6 +284,10 @@ struct RoutingRule {
         case sourceCIDR(IPPrefix)
         /// 源 IPv6 落在该网段。
         case sourceCIDR6(IPv6Prefix)
+        /// 入站类型（TUN / HTTP / SOCKS5 / MITM）。
+        case inType(String)
+        /// 入站端口（本地代理监听端口；TUN 没有）。
+        case inPort(PortCondition)
         /// 逻辑组合：AND/OR/NOT，子条件递归求值。
         case logical(LogicalOp, [Match])
         /// 兜底：永远命中（只能出现在最后）
@@ -385,6 +393,14 @@ extension RoutingRule.Match {
         case .sourceCIDR6(let prefix):
             guard let v6 = ctx.source6 else { return false }
             return prefix.contains(v6)
+        case .inType(let want):
+            guard let actual = ctx.inType?.uppercased() else { return false }
+            let want = want.uppercased()
+            // SOCKS 是 SOCKS5 的常见别名；HTTP 不区分 CONNECT/明文。
+            if want == "SOCKS" { return actual == "SOCKS5" }
+            return actual == want
+        case .inPort(let cond):
+            return cond.matches(ctx.inPort)
         case .logical(let op, let children):
             switch op {
             case .and:
@@ -891,6 +907,21 @@ final class RuleEngine {
                 return nil
             }
             return .sourceCIDR6(prefix)
+        case .inType:
+            let name = r.value.uppercased()
+            let allowed = ["TUN", "HTTP", "SOCKS5", "SOCKS", "MITM"]
+            guard allowed.contains(name) else {
+                Diag.log("rule", "IN-TYPE 只支持 \(allowed.joined(separator: "/"))"
+                         + "（收到 \(r.value)）")
+                return nil
+            }
+            return .inType(name)
+        case .inPort:
+            guard let cond = PortCondition.parse(r.value) else {
+                Diag.log("rule", "IN-PORT 端口无效：\(r.value)")
+                return nil
+            }
+            return .inPort(cond)
         case .rematchName:
             let names = ProfileRule.rematchNames(r.value)
             guard !names.isEmpty else {

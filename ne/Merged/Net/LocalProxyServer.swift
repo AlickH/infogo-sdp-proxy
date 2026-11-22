@@ -304,6 +304,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 guard parts.count >= 2 else { conn.cancel(); return }
                 let method = String(parts[0])
                 let target = String(parts[1])
+                let inbound = settingsSnapshot()
 
                 if !authorizedHTTP(lines) {
                     try? await client.send(Self.proxyAuthRequired)
@@ -322,7 +323,9 @@ final class LocalProxyServer: @unchecked Sendable {
                     }
                     let ua = Self.userAgent(from: lines)
                     let upstream = try await openUpstream(host: req.host, port: req.port,
-                                                          userAgent: ua)
+                                                          userAgent: ua,
+                                                          inType: "HTTP",
+                                                          inPort: inbound.httpPort)
                     let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
                                                     authority: req.authority)
                     guard !head.isEmpty else {
@@ -366,7 +369,9 @@ final class LocalProxyServer: @unchecked Sendable {
                         Diag.log("proxy", "[CONNECT] MITM 跳过 \(host):\(port)：\(reason)")
                         do {
                             let upstream = try await openUpstream(host: host, port: port,
-                                                                  userAgent: ua)
+                                                                  userAgent: ua,
+                                                                  inType: "HTTP",
+                                                                  inPort: inbound.httpPort)
                             await relay(FDByteStream(fd: bridge.fd), upstream)
                         } catch {
                             Diag.log("proxy", "[CONNECT] 透传拨号失败 \(host):\(port)：\(error)")
@@ -394,7 +399,8 @@ final class LocalProxyServer: @unchecked Sendable {
                                     port: upstreamPort)
                             }
                             return try await opener.openUpstreamStream(
-                                host: upstreamHost, port: upstreamPort, userAgent: ua)
+                                host: upstreamHost, port: upstreamPort, userAgent: ua,
+                                inType: "MITM", inPort: inbound.httpPort)
                         })
                     if !ok {
                         Diag.log("proxy", "[CONNECT] MITM 接管失败 \(host):\(port)")
@@ -403,7 +409,9 @@ final class LocalProxyServer: @unchecked Sendable {
                     return
                 }
 
-                let upstream = try await openUpstream(host: host, port: port, userAgent: ua)
+                let upstream = try await openUpstream(host: host, port: port, userAgent: ua,
+                                                      inType: "HTTP",
+                                                      inPort: inbound.httpPort)
                 try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
@@ -551,7 +559,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
                 let pb = try await readExactly(client, 2)
                 let port = UInt16(pb[0]) << 8 | UInt16(pb[1])
-                let upstream = try await openUpstream(host: host, port: port)
+                let upstream = try await openUpstream(
+                    host: host, port: port,
+                    inType: "SOCKS5",
+                    inPort: settingsSnapshot().socksPort)
                 try await client.send(Data([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
                 // 握手完成，后面的 relay 不再受 10 秒头超时约束。
                 timeout.cancel()
@@ -1047,6 +1058,8 @@ final class LocalProxyServer: @unchecked Sendable {
                                port: port, domain: routeHost, ipProtocol: 17,
                                source: 0x7F00_0001,
                                source6: [UInt8](repeating: 0, count: 15) + [1],
+                               inType: "SOCKS5",
+                               inPort: settingsSnapshot().socksPort,
                                realIP: ip)
         let outbound: Outbound?
         if let matched = engine.matchedRule(for: ctx) {
@@ -1238,8 +1251,9 @@ final class LocalProxyServer: @unchecked Sendable {
         case stream(policy: String)
     }
 
-    private func plan(host: String, port: UInt16,
-                      userAgent: String?) async throws -> UpstreamPlan {
+    private func plan(host: String, port: UInt16, userAgent: String?,
+                      inType: String? = nil,
+                      inPort: UInt16? = nil) async throws -> UpstreamPlan {
         // 1) UA 规则优先：它只有这条路径能判定。
         let (uaRules, engine, skip, directRoutes): ([UserAgentRules.Rule]?, RuleEngine?, [String], [String]) = {
             lock.lock(); defer { lock.unlock() }
@@ -1277,6 +1291,7 @@ final class LocalProxyServer: @unchecked Sendable {
                                port: port, domain: host, ipProtocol: 6,
                                source: 0x7F00_0001,
                                source6: [UInt8](repeating: 0, count: 15) + [1],
+                               inType: inType, inPort: inPort,
                                realIP: ip)
         guard let engine else { return .direct }
         guard let matched = engine.matchedRule(for: ctx) else {
@@ -1308,8 +1323,11 @@ final class LocalProxyServer: @unchecked Sendable {
     }
 
     private func openUpstream(host: String, port: UInt16,
-                              userAgent: String? = nil) async throws -> ByteStream {
-        switch try await plan(host: host, port: port, userAgent: userAgent) {
+                              userAgent: String? = nil,
+                              inType: String? = nil,
+                              inPort: UInt16? = nil) async throws -> ByteStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent,
+                              inType: inType, inPort: inPort) {
         case .direct:
             return try await direct(host: host, port: port)
         case .stream(let policy):
@@ -1322,8 +1340,11 @@ final class LocalProxyServer: @unchecked Sendable {
     /// MITM 的上游 TLS 只接受 ProxyStream；走 ByteStream 再包回去会多两层适配，
     /// 真实环境里出现过「上游 TLS 握手 12s 超时」——数据被卡在适配层。
     private func openUpstreamStream(host: String, port: UInt16,
-                                    userAgent: String? = nil) async throws -> ProxyStream {
-        switch try await plan(host: host, port: port, userAgent: userAgent) {
+                                    userAgent: String? = nil,
+                                    inType: String? = nil,
+                                    inPort: UInt16? = nil) async throws -> ProxyStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent,
+                              inType: inType, inPort: inPort) {
         case .direct:
             return try await directStream(host: host, port: port)
         case .stream(let policy):

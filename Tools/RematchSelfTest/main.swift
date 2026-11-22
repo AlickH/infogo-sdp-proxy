@@ -417,14 +417,18 @@ struct RematchSelfTestMain {
               ProfileRule.parse("SRC-IP-CIDR,10.0.0.0/8,REJECT")?.kind == .srcIPCIDR)
         check("SRC-IP-CIDR6 解析",
               ProfileRule.parse("SRC-IP-CIDR6,fd00::/8,REJECT")?.kind == .srcIPCIDR6)
+        check("IN-TYPE 解析", ProfileRule.parse("IN-TYPE,SOCKS5,REJECT")?.kind == .inType)
+        check("IN-PORT 解析", ProfileRule.parse("IN-PORT,11095,REJECT")?.kind == .inPort)
 
         func engine(_ line: String) -> RuleEngine? {
             logicRuleEngine([line, "MATCH,DIRECT"])
         }
         func ctx(proto: UInt8 = 6, dst: UInt32 = 0, source: UInt32 = 0,
-                 source6: [UInt8]? = nil) -> MatchContext {
+                 source6: [UInt8]? = nil,
+                 inType: String? = nil, inPort: UInt16? = nil) -> MatchContext {
             MatchContext(destination: dst, port: 443, domain: nil, ipProtocol: proto,
-                         source: source, source6: source6)
+                         source: source, source6: source6,
+                         inType: inType, inPort: inPort)
         }
         // 兜底 MATCH 规则的 policy 是 nil，不能拿 policy 判断「落到了兜底」；
         // 直接看命中的出站。
@@ -487,6 +491,38 @@ struct RematchSelfTestMain {
         if let e = engine("NETWORK,ICMP,REJECT") {
             check("非法 NETWORK 被丢弃", hitsDirect(e, ctx(proto: 6)))
         } else { check("非法 NETWORK 规则表构建", false) }
+
+        if let e = engine("IN-TYPE,SOCKS5,REJECT") {
+            check("IN-TYPE SOCKS5 命中",
+                  hitsReject(e, ctx(inType: "SOCKS5")))
+            check("IN-TYPE TUN 不命中", hitsDirect(e, ctx(inType: "TUN")))
+            check("IN-TYPE 无值不命中", hitsDirect(e, ctx()))
+        } else { check("IN-TYPE 规则表构建", false) }
+
+        if let e = engine("IN-TYPE,SOCKS,REJECT") {
+            check("IN-TYPE SOCKS 是 SOCKS5 别名",
+                  hitsReject(e, ctx(inType: "SOCKS5")))
+        } else { check("IN-TYPE 别名规则表构建", false) }
+
+        if let e = engine("IN-PORT,11095,REJECT") {
+            check("IN-PORT 精确命中",
+                  hitsReject(e, ctx(inPort: 11095)))
+            check("IN-PORT 不同端口不命中",
+                  hitsDirect(e, ctx(inPort: 11096)))
+            check("IN-PORT 无端口不命中", hitsDirect(e, ctx()))
+        } else { check("IN-PORT 规则表构建", false) }
+
+        if let e = engine("AND,((IN-TYPE,HTTP),(IN-PORT,11096)),REJECT") {
+            check("IN-TYPE+IN-PORT 逻辑命中",
+                  hitsReject(e, ctx(inType: "HTTP", inPort: 11096)))
+            check("IN-TYPE+IN-PORT 端口不符不命中",
+                  hitsDirect(e, ctx(inType: "HTTP", inPort: 11095)))
+        } else { check("IN-TYPE+IN-PORT 规则表构建", false) }
+
+        if let e = engine("IN-TYPE,QUIC,REJECT") {
+            check("非法 IN-TYPE 被丢弃",
+                  hitsDirect(e, ctx(inType: "QUIC")))
+        } else { check("非法 IN-TYPE 规则表构建", false) }
     }
 
     static func testLogicalRules() {
