@@ -6,6 +6,8 @@ enum QUICCongestionControlKind: String {
     case brutal = "brutal"
     /// RFC 9438 CUBIC。比 NewReno 在高 BDP 链路上更激进，丢包反应更温和。
     case cubic = "cubic"
+    /// BBRv1：按投递速率与最小 RTT 建模 BDP，pacing 发送。
+    case bbr = "bbr"
 }
 
 /// QUIC 拥塞控制接口。
@@ -336,5 +338,231 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
 
     private func cubeRoot(_ value: Double) -> Double {
         value <= 0 ? 0 : pow(value, 1.0 / 3.0)
+    }
+}
+
+/// BBRv1（draft-cardwell-iccrg-bbr-congestion-control）的 Swift 实现。
+///
+/// 与 NewReno/CUBIC 的区别：不看丢包，靠**投递速率**与**最小 RTT** 建模
+/// 带宽时延积（BDP），用 pacing 控制发送节奏。状态机：
+/// Startup（2.885 增益）→ Drain（排空排队）→ ProbeBW（1.25/0.75/1… 轮转）
+/// → 每 10s 一次 ProbeRTT（200ms 低窗测真实 RTT）。
+///
+/// 已知边界：没有 ECN、没有 BBRv2 的 loss/ECN 响应、没有 per-packet 投递
+/// 速率采样（用 50ms 的 ACK 批量采样近似）。丢包时不减窗——这是 BBR 的
+/// 设计，不是遗漏。
+final class QUICBBRCongestionControl: QUICCongestionControl {
+    let name = "bbr"
+    let ackRate: Double = 1
+
+    private let mss = 1200
+    private let maxWindow = 16 * 1024 * 1024
+    private let highGain = 2.885
+    private let drainGain = 1.0 / 2.885
+    private let cwndGain = 2.0
+    private static let probeBWGains: [Double] = [1.25, 0.75, 1, 1, 1, 1, 1, 1]
+    private static let bwSampleInterval = 0.05
+    private static let window10s = 10.0
+    private static let probeRTTInterval = 10.0
+    private static let probeRTTDuration = 0.2
+
+    private enum State: String {
+        case startup, drain, probeBW, probeRTT
+    }
+
+    private var window: Int
+    private(set) var pacingRate: Double = 0
+
+    private var state: State = .startup
+    private var pacingGain = 2.885
+    private var currentCwndGain = 2.0
+    private var maxBandwidth: Double = 0
+    private var bandwidthSamples: [(time: Double, value: Double)] = []
+    private var minRTT: Double = .infinity
+    private var minRTTSamples: [(time: Double, value: Double)] = []
+    private var delivered: Int = 0
+    private var lastSampleDelivered: Int = 0
+    private var lastSampleTime: Double = -1
+    private var inflight: Int = 0
+    private var roundTarget: Int = 0
+    private var bandwidthAtRoundStart: Double = 0
+    private var roundsWithoutGrowth = 0
+    private var probeBWIndex = 0
+    private var lastPhaseTime: Double = 0
+    private var probeRTTUntil: Double = 0
+    private var lastProbeRTT: Double = -1
+    private var pacingBudget: Double = 0
+    private var lastBudgetTime: Double = -1
+    private var nowRef: Double = 0
+
+    init(initialCongestionWindow: Int = 0) {
+        window = initialCongestionWindow > 0
+            ? max(initialCongestionWindow, 4 * 1200) : 10 * 1200
+        roundTarget = window
+    }
+
+    /// 自检/诊断用；生产路径不读。
+    var debugState: String { state.rawValue }
+    var debugPacingGain: Double { pacingGain }
+    var debugMaxBandwidth: Double { maxBandwidth }
+    var debugMinRTT: Double { minRTT }
+
+    var congestionWindow: Int { window }
+
+    func nextSendTime(now: Double) -> Double {
+        guard pacingRate > 0 else { return 0 }
+        if lastBudgetTime < 0 { lastBudgetTime = now }
+        let elapsed = max(0, now - lastBudgetTime)
+        pacingBudget = min(pacingBudget + elapsed * pacingRate, 2 * Double(mss))
+        lastBudgetTime = now
+        guard pacingBudget < Double(mss) else { return 0 }
+        return now + (Double(mss) - pacingBudget) / pacingRate
+    }
+
+    func onPacketSent(bytes: Int, now: Double) {
+        nowRef = now
+        inflight += bytes
+        if lastBudgetTime >= 0 { pacingBudget -= Double(bytes) }
+    }
+
+    func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double) {
+        guard ackedBytes > 0 else { return }
+        nowRef = now
+        delivered += ackedBytes
+        inflight = max(0, inflight - ackedBytes)
+
+        if lastSampleTime < 0 {
+            lastSampleTime = now
+            lastSampleDelivered = delivered - ackedBytes
+        }
+        if now - lastSampleTime >= Self.bwSampleInterval {
+            let interval = now - lastSampleTime
+            if interval > 0 {
+                let sample = Double(delivered - lastSampleDelivered) / interval
+                bandwidthSamples.append((now, sample))
+                bandwidthSamples.removeAll { now - $0.time > Self.window10s }
+                maxBandwidth = bandwidthSamples.map(\.value).max() ?? 0
+            }
+            lastSampleTime = now
+            lastSampleDelivered = delivered
+        }
+
+        if delivered >= roundTarget {
+            roundTarget = delivered + max(window, 4 * mss)
+            onRoundStart(now)
+        }
+        maybeProbeRTT(now)
+        updateModel(now)
+    }
+
+    func onPacketsLost(bytes: Int, packets: Int, now: Double) {
+        // BBRv1 不用丢包定义拥塞；重传由 PTO/快速重传负责。
+        _ = (bytes, packets, now)
+    }
+
+    func onRTTUpdate(smoothedRTT: Double) {
+        guard smoothedRTT > 0, smoothedRTT.isFinite else { return }
+        minRTTSamples.append((nowRef, smoothedRTT))
+        let cutoff = nowRef - Self.window10s
+        minRTTSamples.removeAll { $0.time < cutoff }
+        minRTT = minRTTSamples.map(\.value).min() ?? smoothedRTT
+    }
+
+    func onPTO(now: Double) {
+        // BBR 保持 pacing/window；PTO 由连接层重传。
+        _ = now
+    }
+
+    private func bdp() -> Int {
+        guard maxBandwidth > 0, minRTT.isFinite, minRTT > 0 else { return 4 * mss }
+        return max(Int(maxBandwidth * minRTT), 4 * mss)
+    }
+
+    private func onRoundStart(_ now: Double) {
+        switch state {
+        case .startup:
+            if bandwidthAtRoundStart == 0 {
+                bandwidthAtRoundStart = maxBandwidth
+                return
+            }
+            if maxBandwidth > bandwidthAtRoundStart * 1.25 {
+                bandwidthAtRoundStart = maxBandwidth
+                roundsWithoutGrowth = 0
+            } else {
+                roundsWithoutGrowth += 1
+            }
+            if roundsWithoutGrowth >= 3 {
+                state = .drain
+                pacingGain = drainGain
+                currentCwndGain = highGain
+            }
+        case .drain:
+            if inflight <= bdp() {
+                state = .probeBW
+                probeBWIndex = 0
+                lastPhaseTime = now
+                pacingGain = Self.probeBWGains[0]
+                currentCwndGain = cwndGain
+            }
+        case .probeBW:
+            advanceProbeBW(now)
+        case .probeRTT:
+            break
+        }
+    }
+
+    private func advanceProbeBW(_ now: Double) {
+        probeBWIndex = (probeBWIndex + 1) % Self.probeBWGains.count
+        lastPhaseTime = now
+        pacingGain = Self.probeBWGains[probeBWIndex]
+        currentCwndGain = cwndGain
+    }
+
+    private func maybeProbeRTT(_ now: Double) {
+        if state != .probeRTT {
+            let reference = lastProbeRTT < 0 ? 0 : lastProbeRTT
+            if now - reference >= Self.probeRTTInterval, minRTT.isFinite {
+                state = .probeRTT
+                probeRTTUntil = now + Self.probeRTTDuration
+                lastProbeRTT = now
+                window = 4 * mss
+                pacingGain = 1
+            }
+            return
+        }
+        if now >= probeRTTUntil {
+            state = .probeBW
+            probeBWIndex = 0
+            lastPhaseTime = now
+            pacingGain = Self.probeBWGains[0]
+            currentCwndGain = cwndGain
+        }
+    }
+
+    private func updateModel(_ now: Double) {
+        if state == .probeBW, now - lastPhaseTime >= max(minRTT, 0.02) {
+            advanceProbeBW(now)
+        }
+        if state == .drain, inflight <= bdp() {
+            state = .probeBW
+            probeBWIndex = 0
+            lastPhaseTime = now
+            pacingGain = Self.probeBWGains[0]
+            currentCwndGain = cwndGain
+        }
+        let target = min(max(Int(Double(bdp()) * currentCwndGain), 4 * mss), maxWindow)
+        switch state {
+        case .startup:
+            window = min(max(window, target), maxWindow)
+        case .drain:
+            window = min(max(4 * mss, min(target, window)), maxWindow)
+        case .probeBW:
+            window = min(max(4 * mss, target), maxWindow)
+        case .probeRTT:
+            // ProbeRTT 期间窗口固定压到 4×MSS，用来量到真实最小 RTT。
+            window = 4 * mss
+        }
+        pacingRate = maxBandwidth * pacingGain
+        _ = now
     }
 }

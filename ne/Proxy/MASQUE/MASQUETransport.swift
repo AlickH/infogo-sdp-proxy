@@ -119,7 +119,7 @@ struct MASQUEOptionError: LocalizedError {
 ///
 /// 语义对齐 mihomo `adapter/outbound/masque.go` 的 MasqueOption：
 ///   - `congestion-controller`：QUIC 拥塞控制算法。SwiftQUIC 支持 newreno /
-///     cubic / brutal；brutal 需要恒定发送速率（mihomo 从 Hysteria2 的 up/down
+///     newreno / cubic / bbr / brutal；brutal 需要恒定发送速率（mihomo 从 Hysteria2 的 up/down
 ///     拿），MASQUE 节点没有速率字段，所以 brutal 明确拒绝。
 ///   - `cwnd`：初始拥塞窗口，单位是包（mihomo 把 cwnd 当包数交给 quic-go）。
 ///     本实现换算成字节（×1200，QUIC 初始包长）作为 newreno 的起窗，只影响
@@ -174,9 +174,12 @@ struct MASQUEOptions: Equatable {
         case "cubic":
             options.congestionControl = .cubic
             options.congestionControlConfigured = true
-        case "bbr", "bbr_meta_v1", "bbr_meta_v2":
-            throw MASQUEOptionError("congestion-controller=\(rawCC ?? "") 需要 BBR，"
-                + "SwiftQUIC 没有 BBR 实现")
+        case "bbr":
+            options.congestionControl = .bbr
+            options.congestionControlConfigured = true
+        case "bbr_meta_v1", "bbr_meta_v2":
+            throw MASQUEOptionError("congestion-controller=\(rawCC ?? "") 是 mihomo "
+                + "的 BBR 变体；SwiftQUIC 只实现 BBRv1，请用 bbr")
         case let other?:
             throw MASQUEOptionError("congestion-controller=\(other) 不是支持的值"
                 + "（newreno）")

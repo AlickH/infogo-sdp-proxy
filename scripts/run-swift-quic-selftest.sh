@@ -230,6 +230,38 @@ elif [ "${LOSS:-0}" = "1" ]; then
 else
     run_bench newreno 0 QUIC_TEST_CC=newreno
     run_bench brutal "$BRUTAL_TX" QUIC_TEST_CC=brutal QUIC_TEST_TX_RATE="$BRUTAL_TX"
+
+    echo "==> 吞吐基准 cc=bbr"
+    BBR_QLOG="$D/qlog-bench-bbr.jsonl"
+    rm -f "$BBR_QLOG"
+    QUIC_TEST_HOST=127.0.0.1 QUIC_TEST_PORT="$TEST_PORT" \
+        QUIC_TEST_ALPN="${ALPN:-echo}" QUIC_TEST_SNI="${SNI:-localhost}" \
+        QUIC_TEST_BENCH=1 QUIC_TEST_BENCH_BYTES="$BENCH_BYTES" \
+        QUIC_TEST_CC=bbr QUIC_QLOG="$BBR_QLOG" \
+        "$D/probe"
+    "$PY" - "$BBR_QLOG" <<'PY'
+import json, sys
+first = last = None
+stream_bytes = 0
+for line in open(sys.argv[1]):
+    event = json.loads(line)
+    if event.get("name") != "transport:packet_sent":
+        continue
+    size = sum(int(f[7:-1].split(",")[2]) for f in event["data"].get("frames", [])
+               if f.startswith("stream("))
+    if size:
+        if first is None:
+            first = event["time"]
+        last = event["time"]
+        stream_bytes += size
+if first is None or last is None or last <= first:
+    raise SystemExit("FAIL BBR 没有发送数据")
+duration = (last - first) / 1000  # qlog time 是 Unix 毫秒
+rate = stream_bytes / duration if duration > 0 else 0
+print("  BBR 发送速率 %.2f MiB/s" % (rate / 1048576))
+if rate < 5 * 1048576:
+    raise SystemExit("FAIL BBR 发送速率低于 5MiB/s")
+PY
 fi
 # 0-RTT / 会话恢复：accept 用主服务端（会签发 ticket），reject 另起一个
 # 恢复会话但拒绝 0-RTT 的服务端。
