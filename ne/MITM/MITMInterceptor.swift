@@ -107,7 +107,8 @@ enum MITMInterceptor {
             options.serverName = upstreamHost
             options.skipVerify = skipVerify
             options.rootCADER = context.upstreamRootCA
-            options.alpn = ["http/1.1"]
+            // 先问服务端要 h2；不支持 h2 的站会回落到 http/1.1，行为不变。
+            options.alpn = ["h2", "http/1.1"]
             let tls = try await withCheckedThrowingContinuation {
                 (continuation: CheckedContinuation<BoringTLSStream, Error>) in
                 BoringTLSStream.connect(base: base, options: options,
@@ -115,7 +116,43 @@ enum MITMInterceptor {
                     continuation.resume(with: result)
                 }
             }
-            return tls.asEngineStream()
+            guard tls.negotiatedALPN == "h2" else {
+                return tls.asEngineStream()
+            }
+            // h2：同一份 TLS 字节流之上跑 HTTP2Client，再套 h1↔h2 适配。
+            // 目前一条请求一条 h2 连接；连接池是下一步。
+            let h2Queue = DispatchQueue(label: "mitm.h2.upstream")
+            let bridge = H2ProxyStreamTLSBridge(queue: h2Queue) { done in
+                done(.success(tls))
+            }
+            let client = HTTP2Client(
+                host: upstreamHost, port: upstreamPort, sni: upstreamHost,
+                privateKeyDER: nil, certificateDER: nil,
+                pinnedServerKeyDER: nil, skipVerify: skipVerify,
+                bridgeFactory: { _ in bridge })
+            var startError: Error?
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                client.start { error in
+                    startError = error
+                    continuation.resume()
+                }
+            }
+            if let startError {
+                client.close()
+                throw startError
+            }
+            log("上游 \(upstreamHost):\(upstreamPort) 协商 h2")
+            let shim = H2UpstreamStream(
+                client: client,
+                authority: upstreamPort == 443
+                    ? upstreamHost : "\(upstreamHost):\(upstreamPort)",
+                scheme: "https",
+                log: { message in log("h2 上游 \(message)") })
+            return HTTP1Engine.Stream(
+                receive: { try await shim.receive(max: $0) },
+                send: { try await shim.send($0) },
+                closeWrite: { await shim.closeWrite() },
+                cancel: { shim.cancel() })
         }
 
         // 4. 两条路径共用同一份引擎配置（规则/改写/抓包/上游）。

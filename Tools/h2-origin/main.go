@@ -34,6 +34,9 @@ func main() {
 	mux.HandleFunc("/trailers", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Trailer", "X-Trailer")
 		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 		_, _ = io.WriteString(w, "with-trailers")
 		w.Header().Set("X-Trailer", "yes")
 	})

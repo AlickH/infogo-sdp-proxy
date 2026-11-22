@@ -39,5 +39,23 @@ RC=$?
 set -e
 if [ "$RC" -ne 0 ]; then
   echo "==> 源站日志"; cat "$WORK/origin.log" || true
+  exit "$RC"
+fi
+
+echo "==> 编译/运行 h1→h2 适配自检"
+swiftc -O -swift-version 5 -parse-as-library \
+  ne/Proxy/HTTP2/HTTP2Client.swift ne/Proxy/HTTP2/HPACK.swift \
+  ne/Proxy/SwiftQUIC/QUICHuffman.swift \
+  ne/MITM/H2UpstreamStream.swift ne/HTTP/HTTP1Head.swift ne/MITM/MITMHostList.swift \
+  ne/Merged/Rule/WildcardMatch.swift \
+  ne/Proxy/Core/ProxyStream.swift \
+  Tools/H2ClientTestSupport.swift Tools/H2UpstreamSelfTest.swift \
+  -framework Network -framework Foundation \
+  -o "$BUILD/h2-upstream-selftest" || { echo "❌ 适配自检编译失败"; exit 1; }
+"$BUILD/h2-upstream-selftest" "$PORT"
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  echo "==> 源站日志"; cat "$WORK/origin.log" || true
 fi
 exit "$RC"

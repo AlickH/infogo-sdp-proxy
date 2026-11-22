@@ -51,7 +51,11 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/CaptureReader.swift \
     ne/Pipeline/RewriteConfig.swift \
     ne/Proxy/HTTP2/HPACK.swift \
+    ne/Proxy/HTTP2/HTTP2Client.swift \
+    ne/Proxy/TrustTunnel/H2TLSBridge.swift \
+    ne/MITM/H2UpstreamStream.swift \
     ne/Proxy/SwiftQUIC/QUICHuffman.swift \
+    Tools/H2ClientTestSupport.swift \
     Tools/MITMDataPathSelfTest.swift \
     "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \

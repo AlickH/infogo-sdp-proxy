@@ -1,8 +1,8 @@
 # MITM 上游 HTTP/2（进行中）
 
-> 2026-11-23。**这不是已完成功能**：本轮只完成「通用 h2 请求」组件与其
-> 帧/HPACK 自检；MITM 上游接线（ALPN 切换、h1↔h2 适配、连接池）还没做。
-> `docs/COMPATIBILITY.md` 里上游仍是 h1。
+> 2026-11-23。MITM 上游已经能协商 h2 并走 h1↔h2 适配（Round 18），
+> 但仍是**每条请求一条 h2 连接**（连接池未做），也还没有 TLS+h2 的
+> MITM 数据面 E2E。h1 站点与原来完全一致。
 
 ## 为什么
 
@@ -26,17 +26,27 @@ MITM 现在对每条客户端请求拆一条独立的 **HTTP/1.1** 上游连接
   - 自检暴露过一个真实问题：读循环跑在 `HTTP2Client` 的串行队列上会
     阻塞 `openRequest`；已改为独立读队列，handler 再投回客户端队列。
 
+## 已完成（Round 18）
+
+- MITM 上游 `alpn` 改为 `["h2","http/1.1"]`；`BoringTLSStream.negotiatedALPN`
+  为 h2 时，在同一份 TLS 字节流上跑 `HTTP2Client`，返回 `H2UpstreamStream`；
+  否则走原来的 h1 路径（行为逐字节不变）。
+- `ne/MITM/H2UpstreamStream.swift`：h1 请求头 → h2 伪头/普通头；
+  content-length 转发、chunked 请求体解帧；h2 响应 → h1 头 +
+  content-length/chunked body；trailers 透传到 chunked 尾部。
+- 自检：`run-h2-client-selftest.sh` 先跑通用请求 8 项，再跑 h1→h2 适配
+  10 项（GET/POST 8KB/chunked 请求/trailers），全部 PASS；MITM 数据面
+  回归 77 项仍全绿。
+- 修掉两个真实问题：读循环占用串行队列导致请求饿死；HEADERS 已带
+  END_STREAM 后又发空 DATA，服务端回 RST_STREAM(5)。
+
 ## 下一步（未完成）
 
-1. **ALPN 协商**：MITM 上游工厂把 `alpn` 改成 `["h2","http/1.1"]`，
-   用 `BoringTLSStream.negotiatedALPN` 判断；h1 路径保持不变。
-2. **h1↔h2 适配流**：`HTTP1Engine` 仍按 h1 收发，适配流把请求头映射成
-   伪头 + 普通头，把 h2 响应按 `content-length` 或 chunked 序列化回 h1；
-   请求侧 chunked 需要去帧。
-3. **连接池**：按（策略, origin）复用 `HTTP2Client`，引用计数关闭；
+1. **连接池**：按（策略, origin）复用 `HTTP2Client`，引用计数关闭；
    这是「每条流一条连接」真正消失的地方。
-4. **trailers**：h1 chunked 尾部透传（客户端 h1 是否消费由客户端决定）。
-5. 真实 h2 源站 + MITM 数据面 E2E（现有 MITM 自检只有 h1 源站）。
+2. **TLS + h2 的 MITM E2E**：现在只有 h2c 源站的适配自检，ALPN 分路
+   还没有真实 TLS 源站的端到端验证。
+3. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
 
 风险：h2 流控/GOAWAY/重连比 h1 复杂；没有连接池时只减少了协议层差距，
 延迟收益有限，因此第 3 步不能省。
