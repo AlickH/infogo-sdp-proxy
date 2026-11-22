@@ -128,7 +128,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `network: mekya` | Mekya（mKCP over HTTPS 会话） | ✅ | VMess：TLS only（默认 ALPN h2,http/1.1）、X-Session-ID POST 会话、bundle u16+payload、kcp.* 参数全支持、UDP CommandUDP/xudp；真实 mihomo vmess mekya inbound E2E 30 PASS，`scripts/run-mekya-selftest.sh`；无 h2c、h2-pool-size 仅校验（每条连接独立 URLSession） |
 | `reality-opts` | REALITY TLS 外层 | **部分** | 只有 VLESS 原生支持（[VLESSDialer.swift](../ne/Proxy/VLESS/VLESSDialer.swift#L80)、`RealityTLS.mm`）；VMess/Trojan/AnyTLS 等忽略 |
 | `ech-opts` / ECH | Encrypted ClientHello | **部分** | TCP BoringTLS 层已实现（ECH accepted/对照/负向 E2E，Trojan/AnyTLS/HTTPS/VLESS/VMess）；QUIC 栈 QUICTLSBridge 也已实现（TUIC/Hysteria2 真实 mihomo `ech-key` E2E，ECH_ACCEPTED=1，`scripts/run-quic-ech-selftest.sh`）；Hysteria v1 无服务端 ech-key、ShadowQUIC 用 QUICJLS 无 SSL 对象（不可行）、TrustTunnel H3 可复用 QUIC 桥但缺 E2E 工具；见 [BoringTLS.mm](../ne/Proxy/Core/BoringTLS.mm)、[QUICTLSBridge.mm](../ne/Proxy/SwiftQUIC/QUICTLSBridge.mm) |
-| `client-fingerprint` / uTLS | 模拟 Chrome/Safari 等 ClientHello | ❌ | 系统 TLS 无法定制；BoringTLS 也未做指纹表（仅 ECH/mTLS/pin）；Trojan/TrustTunnel 明确拒绝 |
+| `client-fingerprint` / uTLS | 模拟 Chrome/Safari 等 ClientHello | **部分** | 只实现 `chrome`（Chrome 120 形态自建 ClientHello）：Trojan / VLESS / AnyTLS / VMess（REALITY、Restls）/ TrustTunnel H2 已接；firefox/safari/ios 等其它指纹、与 ShadowTLS/Restls/JLS/ECH/mTLS/链式叠加均注册期明确拒绝；QUIC 协议不支持指纹（TUIC 明确拒绝，HY2/MASQUE/ShadowQUIC 尚未显式校验）；见 `ne/Proxy/Reality/RealityTLS.mm`、`scripts/run-client-fingerprint-selftest.sh` |
 | `fingerprint` / `name-cert-verify` | 证书 pinning / 名称校验目标 | **部分** | BoringTLS 层已实现（mihomo 语义：整张证书 DER 的 SHA-256；name-cert-verify 显式名字），Trojan/AnyTLS/HTTPS E2E；其它协议未接 |
 | `certificate` / `private-key` | mTLS 客户端证书 | **部分** | BoringTLS 层已实现（PEM 文本/文件路径，Trojan/AnyTLS/HTTPS/VLESS 真实 E2E）；其它 TLS 协议未接；MASQUE 用自己的 private/public key |
 | `shadow-tls-opts` | ShadowTLS v1/v2/v3 | **部分** | Shadowsocks `plugin: shadow-tls` 与 Snell 已接 v1/v2/v3（v3 目标站点证书链/主机名/CertificateVerify 校验已实现、可 skip；v1 需 BORING_TLS 构建、TLS 1.2 握手后裸透传）；其它协议接线、UDP over ShadowTLS 未实现；[ShadowTLS.swift](../ne/Proxy/Core/ShadowTLS.swift) |
@@ -240,7 +240,8 @@ UDP：
 - App 侧 NE 启动恢复：`startVPNTunnel()` 只是请求，系统在会话拆卸/provider 启动失败时会接受并停在 `.connecting`（且 `.disconnecting` 期间的 start 会被静默丢弃，不抛错）。App 现以 6s 看门狗判定卡死 → stopVPNTunnel 后重试（首次 + 最多 2 次），`.disconnecting` 先等拆除完成再启动；用户主动关闭不误拉起，正常启动路径无额外延迟/重试；耗尽后 UI 显示「连接失败，请手动重连」。
 - RealityTLS `sendBytes` 生命周期：握手完成前排队在 `pendingPayloads`；握手失败/对端在握手阶段断开/ready 前 cancel 时全部以对应错误回调且恰好一次（≤5s），握手完成前 EOF 立即以 `RTLErrorConnectionClosed` 失败（不再干等 15s 握手超时）；正常路径发送字节/时序不变。
 - 代理拨号对 `ECONNREFUSED` 现在快速明确失败（Network.framework 之前报成 .waiting 永不失败，导致挂死），错误文案「连接被拒绝（对端端口没有监听）」。
-- 典型失败：`VMess/SSR/SSH/Sudoku/Mieru/ShadowQUIC/Hysteria/TUIC/TrustTunnel/MASQUE/SDP` 作为内层；`SS+kcptun/插件/ShadowTLS`；`Trojan ws/grpc/h2/quic/REALITY/mTLS-ECH`；`VLESS REALITY/vision/mux/gun 池`；L3 隧道节点（wg/ts/zt/et/openvpn/masque-CONNECT-IP）配前置会启动期 fail-fast。链式 UDP 未实现（明确丢弃不直连）。
+- 可作为内层的协议：SOCKS5 / HTTP / Trojan（REALITY 或普通 TLS tcp）/ VLESS（非 mux、非 ShadowTLS/Restls/JLS）/ AnyTLS / VMess（仅 REALITY tcp）/ Snell（无 ShadowTLS/obfsTLS）/ Shadowsocks / Gost relay。
+- 典型失败：**非 REALITY 的 VMess**、SSR/SSH/Sudoku/Mieru/ShadowQUIC/Hysteria/TUIC/TrustTunnel/MASQUE/SDP 作为内层；`SS+kcptun/插件/ShadowTLS`；`Trojan ws/grpc/h2/quic/mTLS-ECH`；`VLESS REALITY/vision/mux/gun 池`；L3 隧道节点（wg/ts/zt/et/openvpn/masque-CONNECT-IP）配前置会启动期 fail-fast。链式 UDP 未实现（明确丢弃不直连）。
 
 ### 5.2 mihomo `dialer-proxy`
 

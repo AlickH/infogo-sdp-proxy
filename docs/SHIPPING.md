@@ -36,9 +36,10 @@ NOTARIZE=0 ./scripts/sign-app-lite.sh
 > 公网 E2E：官方 endpoint（Ali VPS）→ AWS echo，H3 TCP/UDP 均通过。
 > SDPNE Release `metacubex/mihomo` = 0，`TsbridgeProxy*` = 0。
 
-未原生化、会明确报错/不注册的变体：VMess http-upgrade/early data、
-VLESS XHTTP、SSR 非 origin/plain、Snell 部分 obfs/v6 模式、部分 SS plugin、
-Mieru 非 TCP、TUIC 部分变体。
+未原生化、会明确报错/不注册的变体：SSR 非 origin/plain、Snell 部分 obfs/v6 模式、
+部分 SS plugin、Mieru 非 TCP、TUIC 部分变体、mihomo 的 h2mux/yamux、ECH+fingerprint
+叠加等。VMess http-upgrade/early data 与 VLESS XHTTP（stream-one/packet-up/stream-up）
+均已原生，能力矩阵以 `docs/COMPATIBILITY.md` 为准。
 
 ## 2. 签名 / 分发
 

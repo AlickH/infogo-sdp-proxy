@@ -209,9 +209,12 @@
 
 ### 4.7 NE 内存预算
 
-实测扩展 RSS 47–51MB（101 个节点）。框架 234MB 但只有被触及的代码页计入。
+实测扩展空载 RSS 47–51MB（101 个节点）；WireGuard 满载 soak 会到 75–111MB（见
+`WG-PERF-CHECKLIST.md`）。框架 234MB 但只有被触及的代码页计入。
 
-iOS 的 `NEPacketTunnelProvider` 预算约 15MB，47MB 会被 jetsam 杀掉——**只做 macOS 才是安全的**。
+iOS 的 packet tunnel provider 上限约 50MiB（15MiB 是 app proxy / DNS proxy 的限制，
+不适用于 packet tunnel）。当前空载已贴近 50MiB、满载更高，直接移植会被 jetsam
+杀掉——**当前只做 macOS**。
 
 ### 4.8 GPL 现状
 
