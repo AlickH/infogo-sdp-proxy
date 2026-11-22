@@ -478,6 +478,30 @@ struct DoTPoolSelfTest {
               "connections=\(statsAfter?.connections ?? -1)")
     }
 
+    /// 场景 9：域名分流策略的解析与最长后缀匹配（纯逻辑）。
+    static func scenarioDNSPolicy() {
+        print("\n== 9. 域名分流 DNS（nameserver-policy） ==")
+        let (policy, issues) = DNSPolicy.parse([
+            "corp.example.com tls://10.0.0.53",
+            "example.com 1.1.1.1, tls://1.0.0.1",
+            "badline-without-upstream",
+            "# 注释行",
+            "",
+        ])
+        check("非法策略行被报出", issues.count == 1, "\(issues)")
+        check("最长后缀优先",
+              policy.servers(for: "a.corp.example.com") == ["tls://10.0.0.53"],
+              "\(String(describing: policy.servers(for: "a.corp.example.com")))")
+        check("后缀自身命中",
+              policy.servers(for: "corp.example.com") == ["tls://10.0.0.53"])
+        check("短后缀仍可用",
+              policy.servers(for: "www.example.com") == ["1.1.1.1", "tls://1.0.0.1"],
+              "\(String(describing: policy.servers(for: "www.example.com")))")
+        check("未命中返回 nil", policy.servers(for: "other.com") == nil)
+        let (empty, _) = DNSPolicy.parse(["# nothing"])
+        check("空策略", empty.isEmpty)
+    }
+
     /// 场景 8：完整生产入口 `DnsProxy.handle` → 上游查询 → fake-IP 改写。
     ///
     /// 连接池改动不能破坏「三态决策 / 假 IP 分配 / 响应改写」这条既有链路；
@@ -615,6 +639,7 @@ struct DoTPoolSelfTest {
         scenarioCertificate()
         scenarioIdleClose()
         scenarioFullDnsProxyPath()
+        scenarioDNSPolicy()
         if online { scenarioProtocolRegression() }
         _ = control("SHUTDOWN")
 

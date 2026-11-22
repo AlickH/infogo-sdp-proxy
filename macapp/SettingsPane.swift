@@ -360,6 +360,7 @@ struct DnsSettingsPage: View {
     @State private var deadline = String(MergedTunnel.shared.dnsDeadline)
     @State private var cooldown = String(MergedTunnel.shared.dnsCooldown)
     @State private var fallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
+    @State private var policyText = MergedTunnel.shared.dnsPolicy.joined(separator: "\n")
     @State private var newPlain = ""
     @State private var newEncrypted = ""
 
@@ -453,6 +454,24 @@ struct DnsSettingsPage: View {
             }
 
             Section {
+                TextEditor(text: $policyText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(minHeight: 72)
+                    .overlay(RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25)))
+                Text("一行一条：<域名后缀> <上游>，如 corp.example.com tls://10.0.0.53。多个上游用逗号分隔，最长后缀优先；# 开头忽略。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("域名分流 DNS")
+            } footer: {
+                Text("命中的域名只问这里列的上游（不再混用默认列表），适合企业内网域名。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
                 LabeledContent("查询 deadline") {
                     HStack(spacing: 6) {
                         TextField("2.0", text: $deadline)
@@ -506,5 +525,11 @@ struct DnsSettingsPage: View {
         MergedTunnel.shared.setDNSTiming(deadline: Double(deadline) ?? 2,
                                          cooldown: Double(cooldown) ?? 30)
         MergedTunnel.shared.setDNSFallbackPhysical(fallbackPhysical)
+        let policy = policyText
+            .split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        MergedTunnel.shared.setDNSPolicy(policy)
     }
 }

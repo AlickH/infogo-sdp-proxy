@@ -219,6 +219,68 @@ final class FakeIPPool: @unchecked Sendable {
     }
 }
 
+/// 域名分流 DNS（mihomo `nameserver-policy` 的轻量版）。
+///
+/// 一行一条：`<域名后缀> <上游>[,<上游>...]`，例如
+/// `corp.example.com tls://10.0.0.53`。最长后缀优先；`#` 开头忽略。
+/// 只做域名分流，不做 geosite/fallback 过滤。
+struct DNSPolicy: Sendable {
+    struct Rule: Sendable {
+        let suffix: String
+        let servers: [String]
+    }
+
+    let rules: [Rule]
+
+    static func parse(_ lines: [String]) -> (policy: DNSPolicy, issues: [String]) {
+        var merged: [String: [String]] = [:]
+        var issues: [String] = []
+        for raw in lines {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            // 只按第一个空白切：上游列表里允许逗号后带空格。
+            guard let split = line.firstIndex(where: { $0 == " " || $0 == "\t" })
+            else {
+                issues.append("策略行格式应为「域名后缀 上游[,上游]」：\(line)")
+                continue
+            }
+            let suffix = String(line[..<split]).lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !suffix.isEmpty else {
+                issues.append("策略域名后缀为空：\(line)")
+                continue
+            }
+            let serverList = String(line[line.index(after: split)...])
+            let servers = serverList.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !servers.isEmpty else {
+                issues.append("策略没有上游：\(line)")
+                continue
+            }
+            // 同一后缀多行按书写顺序合并，先写的优先尝试。
+            merged[suffix, default: []].append(contentsOf: servers)
+        }
+        let rules = merged.map { Rule(suffix: $0.key, servers: $0.value) }
+            .sorted { $0.suffix.count > $1.suffix.count }
+        return (DNSPolicy(rules: rules), issues)
+    }
+
+    /// 最长后缀命中；没有命中返回 nil（调用方用默认上游）。
+    func servers(for domain: String) -> [String]? {
+        let name = domain.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        for rule in rules {
+            if name == rule.suffix || name.hasSuffix("." + rule.suffix) {
+                return rule.servers
+            }
+        }
+        return nil
+    }
+
+    var isEmpty: Bool { rules.isEmpty }
+}
+
 /// DNS 代理逻辑：处理一个 DNS 查询报文，返回要回给应用的响应。
 ///
 /// **不是**自己 bind 53 端口——扩展是沙箱进程，绑定特权的 <1024 端口
@@ -263,6 +325,21 @@ final class DnsProxy {
     /// ECH 加密 SNI，MITM 解不开，只能透传。只影响解密名单内的域名。
     private var echStripPredicate: ((String) -> Bool)?
     private let echLock = NSLock()
+
+    /// 域名分流策略（最长后缀优先）；nil/空表示全部用默认上游。
+    private var policy: DNSPolicy?
+    private let policyLock = NSLock()
+
+    func setPolicy(_ policy: DNSPolicy?) {
+        policyLock.lock(); self.policy = policy; policyLock.unlock()
+    }
+
+    private func policyServers(for domain: String) -> [String]? {
+        policyLock.lock()
+        let snapshot = policy
+        policyLock.unlock()
+        return snapshot?.servers(for: domain)
+    }
 
     func setECHStripPredicate(_ predicate: ((String) -> Bool)?) {
         echLock.lock(); echStripPredicate = predicate; echLock.unlock()
@@ -461,7 +538,7 @@ final class DnsProxy {
     /// requiredInterface，避免规则解析被自己的 utun 吸回。
     func resolveDirectIPv4(_ host: String, timeout: Int = 1) -> UInt32? {
         guard !host.isEmpty else { return nil }
-        let servers = activeUpstreams()
+        let servers = policyServers(for: host) ?? activeUpstreams()
         guard !servers.isEmpty else { return nil }
         let query = DnsMessage.buildQuery(host)
         let deadline = Date().addingTimeInterval(1.5)
@@ -606,7 +683,8 @@ final class DnsProxy {
     private func queryUpstream(_ query: Data, domain: String,
                                rejectFakeAnswers: Bool,
                                completion: @escaping (Data?) -> Void) {
-        let all = activeUpstreams()
+        // 域名分流：命中策略就只问策略里的上游，不再混用默认列表。
+        let all = policyServers(for: domain) ?? activeUpstreams()
         let cooled = all.filter { upstreamAllowed($0) }
         // 全部在冷却中时只放一个“最早到期”的上游做半开探测，避免每次
         // 查询都把整组冷却中的上游全部重试。

@@ -233,6 +233,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setSkipProxy(skipProxy)
         d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
+        d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         d.setDNSMode((cfg["dnsMode"] as? String) ?? (((cfg["dnsUpstreams"] as? [String]) ?? []).isEmpty ? "system" : "custom"))
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
@@ -562,6 +563,7 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
+        d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
         let removed = d.swapEngines(next)
         engines = next

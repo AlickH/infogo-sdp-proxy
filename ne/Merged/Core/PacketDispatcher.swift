@@ -42,6 +42,8 @@ final class PacketDispatcher {
     /// MITM 解密名单判定。DNS 代理可能在它之前创建，所以这里先存一份，
     /// startDNS 建好代理后立即下发。
     private var echStripPredicate: ((String) -> Bool)?
+    /// 域名分流 DNS；同样可能在 DNS 代理创建前就下发。
+    private var dnsPolicy: DNSPolicy?
     /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
     private var dnsUpstreams: [String] = []
     /// 用户在设置里指定的 DNS 上游（可含 tls:// / https://）；非空时覆盖引擎默认。
@@ -543,8 +545,10 @@ final class PacketDispatcher {
             }
             lock.lock()
             let strip = echStripPredicate
+            let policy = dnsPolicy
             lock.unlock()
             proxy.setECHStripPredicate(strip)
+            proxy.setPolicy(policy)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -661,6 +665,22 @@ final class PacketDispatcher {
     /// 在 start 之前注入 pcap 写入点。
     func setPcapSink(_ sink: PcapSink?) {
         pcapSink = sink
+    }
+
+    /// 由 MergedProvider 在冷启动/热更新时下发域名分流 DNS。
+    func setDNSPolicy(_ lines: [String]) {
+        let (parsed, issues) = DNSPolicy.parse(lines)
+        for issue in issues { Diag.log("dns", issue) }
+        lock.lock()
+        dnsPolicy = parsed.isEmpty ? nil : parsed
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setPolicy(parsed.isEmpty ? nil : parsed)
+        if !parsed.isEmpty {
+            Diag.log("dns", "域名分流策略 " + parsed.rules
+                .map { "\($0.suffix)→\($0.servers.joined(separator: ","))" }
+                .joined(separator: "；"))
+        }
     }
 
     /// 由 MergedProvider 在 MITM 运行时创建/热更新后下发：解密名单内的域名

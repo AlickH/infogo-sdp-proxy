@@ -45,6 +45,8 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsDeadlineKey = "sdp.merged.dnsDeadline"
     private static let dnsCooldownKey = "sdp.merged.dnsCooldown"
     private static let dnsFallbackPhysicalKey = "sdp.merged.dnsFallbackPhysical"
+    /// 域名分流 DNS：一行一条 `<后缀> <上游[,上游]>`。
+    private static let dnsPolicyKey = "sdp.merged.dnsPolicy"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -59,6 +61,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsDeadline: Double
     private var _dnsCooldown: Double
     private var _dnsFallbackPhysical: Bool
+    private var _dnsPolicy: [String]
 
     private init() {
         let d = UserDefaults.standard
@@ -83,6 +86,7 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsDeadline = d.object(forKey: Self.dnsDeadlineKey) as? Double ?? 2
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
         _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
+        _dnsPolicy = d.stringArray(forKey: Self.dnsPolicyKey) ?? []
     }
 
     private func persistLocked() {
@@ -99,6 +103,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsDeadline, forKey: Self.dnsDeadlineKey)
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
+        d.set(_dnsPolicy, forKey: Self.dnsPolicyKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -133,6 +138,7 @@ final class MergedTunnel: @unchecked Sendable {
         out["dnsDeadline"] = _dnsDeadline
         out["dnsCooldown"] = _dnsCooldown
         out["dnsFallbackPhysical"] = _dnsFallbackPhysical
+        out["dnsPolicy"] = _dnsPolicy
         // GeoIP 的自动更新与来源：读的是主 App 的 UserDefaults，但下载由 NE
         // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
@@ -341,6 +347,21 @@ final class MergedTunnel: @unchecked Sendable {
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
+    /// 域名分流 DNS（原始文本行）。
+    var dnsPolicy: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return _dnsPolicy
+    }
+
+    func setDNSPolicy(_ lines: [String]) {
+        lock.lock()
+        _dnsPolicy = lines
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        persistLocked()
+        lock.unlock()
+    }
+
     var dnsMode: String {
         lock.lock(); defer { lock.unlock() }
         return _dnsMode
