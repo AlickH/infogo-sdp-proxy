@@ -305,7 +305,15 @@ final class H2UpstreamStream: @unchecked Sendable {
             return
         }
         let status = Int(fields.first { $0.0 == ":status" }?.1 ?? "502") ?? 502
-        bodyForbidden = (status >= 100 && status < 200) || status == 204 || status == 304
+        if status >= 100 && status < 200 {
+            // 1xx 是临时响应，后面还有最终 HEADERS。h1 引擎只吃一个响应头，
+            // 这里丢弃 Early Hints（记录一下），不把它当成最终状态。
+            headersSeen -= 1
+            lock.unlock()
+            log("h2 上游忽略临时响应 \(status)")
+            return
+        }
+        bodyForbidden = status == 204 || status == 304
             || parsed?.method.uppercased() == "HEAD"
         var headers: [HTTP1Field] = fields.filter { !$0.0.hasPrefix(":") }
             .filter { !["connection", "keep-alive", "transfer-encoding",

@@ -43,6 +43,28 @@ func main() {
 		_, _ = io.WriteString(w, "with-trailers")
 		w.Header().Set("X-Trailer", "yes")
 	})
+	mux.HandleFunc("/head", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Origin", "go-h2")
+		w.Header().Set("Content-Length", "9")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "head-body")
+	})
+	mux.HandleFunc("/no-content", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/not-modified", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotModified)
+	})
+	mux.HandleFunc("/early", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", "</x>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Set("X-Final", "yes")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "early-final")
+	})
+	mux.HandleFunc("/reset", func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
 	mux.HandleFunc("/mitm-h2", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("X-Origin", "go-h2")

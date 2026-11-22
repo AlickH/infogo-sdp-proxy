@@ -64,12 +64,19 @@ MITM 现在对每条客户端请求拆一条独立的 **HTTP/1.1** 上游连接
 - 修掉：h2 适配流 `H2UpstreamStream` 不能声明 `ByteStream`（MITM 测试不编
   译 `Streams.swift`），改成普通类 + 引擎 `HTTP1Engine.Stream` 包装。
 
+## 已完成（Round 26，边界用例）
+
+- HEAD / 204 / 304：只回 h1 头、不产生 body，收到 HEADERS 即结束。
+- 1xx 临时响应：丢弃 Early Hints，只把最终 HEADERS 交给 h1 引擎
+  （h1 引擎只吃一个响应头）。
+- RST_STREAM：流级失败显式抛错，不挂死、不静默成功。
+- h2c 适配自检从 10 项扩到 19 项；MITM TLS+h2 数据面 81 项仍全绿。
+
 ## 下一步（未完成）
 
-1. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
-2. 池的并发命中/关闭竞态压测（多请求同 origin 同时取消）。
-3. h2 上游的 `content-length` 与实际 body 不一致、服务器提前 RST 的
-   错误映射（现在会以 502/EOF 呈现）。
+1. 池的并发命中/关闭竞态压测（多请求同 origin 同时取消）。
+2. h2 上游的 `content-length` 与实际 body 不一致的错误映射。
+3. GOAWAY 后池内连接的重建策略（现在靠 `onFailure` 摘除）。
 
 风险：h2 流控/GOAWAY/重连比 h1 复杂；没有连接池时只减少了协议层差距，
 延迟收益有限，因此第 3 步不能省。

@@ -154,6 +154,58 @@ struct H2UpstreamSelfTest {
             check("trailers 字段", fields["x-trailer"] == "yes", "\(fields)")
         } else { check("trailers 响应可解析", false) }
 
+        // HEAD：只回头，不发 body。
+        let headResp = await roundTrip(
+            newShim(),
+            Data(("HEAD /head HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8),
+            withBody: false)
+        if let (head, body) = splitHead(headResp) {
+            check("HEAD 状态 200", head.hasPrefix("HTTP/1.1 200"), head)
+            check("HEAD 没有 body", body.isEmpty, "len=\(body.count)")
+        } else { check("HEAD 响应可解析", false) }
+
+        // 204 / 304：没有 body，收到头即结束。
+        let noContent = await roundTrip(
+            newShim(),
+            Data(("GET /no-content HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8),
+            withBody: false)
+        if let (head, body) = splitHead(noContent) {
+            check("204 状态", head.hasPrefix("HTTP/1.1 204"), head)
+            check("204 没有 body", body.isEmpty, "len=\(body.count)")
+        } else { check("204 响应可解析", false) }
+
+        let notModified = await roundTrip(
+            newShim(),
+            Data(("GET /not-modified HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8),
+            withBody: false)
+        if let (head, body) = splitHead(notModified) {
+            check("304 状态", head.hasPrefix("HTTP/1.1 304"), head)
+            check("304 没有 body", body.isEmpty, "len=\(body.count)")
+        } else { check("304 响应可解析", false) }
+
+        // 1xx：丢弃临时响应，只把最终 200 交给 h1 引擎。
+        let early = await roundTrip(
+            newShim(),
+            Data(("GET /early HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8),
+            withBody: false)
+        if let (head, body) = splitHead(early) {
+            check("1xx 后收到最终 200", head.hasPrefix("HTTP/1.1 200"), head)
+            check("1xx 后的最终 body", !body.isEmpty, "len=\(body.count)")
+        } else { check("1xx 响应可解析", false) }
+
+        // RST_STREAM：流级失败必须显式报错，不能挂死。
+        let resetShim = newShim()
+        var resetError: Error?
+        do {
+            try await resetShim.send(Data(("GET /reset HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8))
+            await resetShim.closeWrite()
+            while let _ = try await resetShim.receive(max: 65536) {}
+        } catch {
+            resetError = error
+        }
+        check("RST 流显式失败", resetError != nil,
+              resetError?.localizedDescription ?? "未报错")
+
         client.close()
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
