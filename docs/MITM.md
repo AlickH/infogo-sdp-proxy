@@ -375,7 +375,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | 系统代理入口 | `LocalProxyServer` 的 CONNECT 在回 200 后用 socketpair 把 `NWConnection` 桥到 fd，复用同一套裁决与拦截器；透传时字节不丢 | `run-mitm-bridge-selftest.sh`（9 项：双向搬运 / peek 不消费 / 适配层保序） |
 | 开关与名单 | `MITMSettings`（UserDefaults）→ `MergedTunnel` 写 `ne-config.json` 的 `mitm` / `capture` 段；设置页可开关、编辑解密名单、开抓包 | 构建通过；NE 侧 `MITMConfig` 解析已有 150 项自检覆盖 |
 | 请求级换出口 | URL/UA 规则命中的策略传上游工厂：`DIRECT` 强制直连，代理名按 `DialerRegistry` / `openUpstream` 解析；解析不到回退连接默认并记日志 | datapath 自检：规则 `DIRECT` 传到工厂的断言 |
-| 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；`Name:`（空值）删除指定请求/响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、删头后源站/客户端均看不到、Map Local 不建上游连接 |
+| 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；`Name:`（空值）删除指定请求/响应头；响应体替换在长度已知、≤4MB、未压缩时生效（否则流式透传并记日志）；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、删头后源站/客户端均看不到、body 替换后 Content-Length 同步、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
 | `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | VM 端到端 59 项通过（真实工程 xcodebuild + 起隧道，见下文）；真机（非 VM）待验证 |
 | `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
@@ -657,7 +657,7 @@ example.com:0        # 所有端口
 | URL 重写 | 改写请求 URL（host/path/query），可重定向 | P4 |
 | Header 重写 | 增删改请求/响应头 | P4 |
 | Map Local | 命中规则直接返回本地文件/响应 | P4 |
-| Body 重写 | 文本替换/正则替换，需解压/重压 | P5 |
+| Body 重写 | 文本替换/正则替换，需解压/重压 | **部分（响应体）** |
 | 脚本 | JS 请求/响应脚本 | P5 |
 
 **顺序**
@@ -667,6 +667,16 @@ capture 请求 → filter/block → Map Local → URL rewrite → header rewrite
 → body rewrite（请求）→ egress → upstream
 → capture 响应 → header rewrite（响应）→ body rewrite（响应）→ 客户端
 ```
+
+**现状（2026-11-23）**
+
+- 响应体：`body-response` 已实现。只在 `Content-Length` 已知且 ≤ 4 MiB、
+  `Content-Encoding` 为空或 identity、非 HEAD/204/304/101 时替换；替换后
+  重写 `Content-Length`、去掉 `Transfer-Encoding` / `Content-Encoding`。
+  chunked、gzip/br、超大响应按原样流式转发并记日志（不假装改写）。
+- 请求体：`body-request` 尚未实现；GET/HEAD 之外的上传仍是原样转发。
+- h2 下游的请求/响应最终都收敛到 `HTTP1Engine`，因此 h2 stream 也走同一套
+  响应头/体改写；h2 上游仍是 h1（见 7.8）。
 
 **约束**
 
@@ -1044,7 +1054,9 @@ MITM 不是「命中 host list 就一定能解」：客户端可能只支持 h2�
   {"id": "m1", "type": "map-local",
    "match": "^https://a\\.com/local$", "replace": "inline:OK"},
   {"id": "rh1", "type": "header-response",
-   "match": "^https://a\\.com/", "replace": "X-Rewritten: yes"}
+   "match": "^https://a\\.com/", "replace": "X-Rewritten: yes"},
+  {"id": "b1", "type": "body-response",
+   "match": "^https://a\\.com/api$", "replace": "inline:{\"ok\":true}"}
 ]
 ```
 
@@ -1137,6 +1149,7 @@ Map Local（命中就回本地内容，不建上游）
     → 请求头改写（set/add；Value 为空则删除该头）
       → 上游
         → 响应头改写（set/add/删除；改了头就重新编码，不再转发原始字节）
+          → 响应体替换（Content-Length 已知、≤4MB、未压缩时）
 ```
 
 - 事务记录在 URL 改写后同步更新 host/port/path：抓包记录要反映**实际发出去**

@@ -156,6 +156,9 @@ struct SettingsPane: View {
                     Text(#"删除头：{"type":"header-request","match":"^https://a\.com/","replace":"User-Agent:"}"#)
                         .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(.secondary)
+                    Text(#"替换响应体：{"type":"body-response","match":"^https://a\.com/api$","replace":"inline:{\"ok\":true}"}"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
                     if let rewriteError {
                         Text(rewriteError)
                             .font(.system(size: 10))

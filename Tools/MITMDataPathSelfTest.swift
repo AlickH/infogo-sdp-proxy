@@ -98,6 +98,10 @@ struct MITMDataPathSelfTest {
                 ["id": "rh-del", "type": "header-response",
                  "match": "^https://spike\\.example\\.com/",
                  "replace": "X-Origin:", "hosts": ["spike.example.com"]],
+                ["id": "br1", "type": "body-response",
+                 "match": "^https://spike\\.example\\.com/rewrite-body$",
+                 "replace": "inline:REWRITTEN-BODY",
+                 "hosts": ["spike.example.com"]],
                 ["id": "local1", "type": "map-local",
                  "match": "^https://spike\\.example\\.com/local$",
                  "replace": "inline:LOCAL-OK", "hosts": ["spike.example.com"]],
@@ -270,6 +274,16 @@ struct MITMDataPathSelfTest {
             check("HAR 含响应 body", hasBody)
         }
 
+        // 响应体替换：长度已知、未压缩的正文被替换，Content-Length 同步更新
+        let bodyRewrite = serveOnce(path: "/rewrite-body")
+        check("响应体替换生效",
+              bodyRewrite?["body"] as? String == "REWRITTEN-BODY",
+              "\(String(describing: bodyRewrite?["body"]))")
+        let bodyHeaders = bodyRewrite?["headers"] as? [String: String]
+        check("替换后 Content-Length 更新",
+              bodyHeaders?["content-length"] == "14",
+              "\(String(describing: bodyHeaders?["content-length"]))")
+
         // BoringTLS 的「自定义上游根」单独验一次：这条路径不走 MITM，
         // 出问题时能直接定位到 TLS 层（VM 验收里它报过 verify context 错误）。
         print("== HTTP/2 下游 ==")
@@ -401,6 +415,14 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
             self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == '/rewrite-body':
+            body = b'ORIGINAL-BODY'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)

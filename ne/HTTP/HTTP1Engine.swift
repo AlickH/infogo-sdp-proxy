@@ -178,6 +178,7 @@ enum HTTP1Engine {
         var dialHost = host
         var dialPort = port
         var responseHeaderRules: [RewriteRule] = []
+        var responseBodyRule: RewriteRule?
         if let rewrites = options.rewrites, !rewrites.isEmpty, let requestURL = url {
             let outcome = Self.applyRewrites(rewrites: rewrites, url: requestURL,
                                              head: head, host: host, port: port,
@@ -186,6 +187,7 @@ enum HTTP1Engine {
             dialHost = outcome.dialHost
             dialPort = outcome.dialPort
             responseHeaderRules = outcome.responseHeaders
+            responseBodyRule = outcome.responseBody
             if let transactionID, !outcome.notes.isEmpty {
                 // 事务记录要反映**实际发出去**的请求：URL 改写后记录里还是旧 URL
                 // 的话，抓包里看到的和源站收到的不一致，排查会被带偏。
@@ -302,8 +304,11 @@ enum HTTP1Engine {
             await server.closeWrite()
         }
 
-        let (responseHead, headBytesDown, responseBodyPrefix) = await readAndForwardResponseHead(
+        let (responseHead, headBytesDown, responseBodyPrefix, bodyHandled)
+            = await readAndForwardResponseHead(
             client: client, server: server, rewrites: responseHeaderRules,
+            bodyRewrite: responseBodyRule,
+            isHeadRequest: requestHead.method.uppercased() == "HEAD",
             onFirstByte: {
                 if let transactionID { options.store?.markFirstByte(transactionID) }
             },
@@ -317,15 +322,19 @@ enum HTTP1Engine {
         }
 
         // 6. 上游→客户端。请求方向由 uploadPump 并行推进。
+        // 响应体被替换时头+body 已经全部发出（`bodyHandled`），不能再读上游；
+        // 否则会把替换后的 body 后面再拼一段原始流。
         let downloadCounter = ByteCounter()
-        do {
-            while let data = try await server.receive(64 * 1024) {
-                try await client.send(data)
-                downloadCounter.addDown(UInt64(data.count))
-                responseBodyBuffer?.append(data)
+        if !bodyHandled {
+            do {
+                while let data = try await server.receive(64 * 1024) {
+                    try await client.send(data)
+                    downloadCounter.addDown(UInt64(data.count))
+                    responseBodyBuffer?.append(data)
+                }
+            } catch {
+                options.log("上游→客户端中断：\(error)")
             }
-        } catch {
-            options.log("上游→客户端中断：\(error)")
         }
         await client.closeWrite()
         // 响应已发完，先关客户端让 uploadPump 的 receive 立刻返回，再等它收尾，
@@ -370,16 +379,25 @@ enum HTTP1Engine {
         }
     }
 
-    /// 读响应头、记日志、原样转给客户端。
+    /// 读响应头、应用头改写、按需替换响应体，然后把响应交给客户端。
     ///
     /// 在双向搬运之前做，是为了让「响应状态」先于 body 出现在日志和后续的
     /// 事务记录里；同时避免把头部和 body 切开时丢字节。
+    ///
+    /// `bodyRewrite` 只在「长度已知、不超过上限、未压缩、非 HEAD/204/304」
+    /// 时生效；其它情况原样流式转发。宁可不改写，也不能把半截 body 换掉。
+    ///
+    /// 返回的 `bodyHandled == true` 表示响应头 + body 已全部发给客户端，
+    /// 调用方不要再读上游 body。
     private static func readAndForwardResponseHead(
         client: Stream, server: Stream,
         rewrites: [RewriteRule] = [],
+        bodyRewrite: RewriteRule? = nil,
+        isHeadRequest: Bool = false,
         onFirstByte: @escaping @Sendable () -> Void,
         log: @escaping @Sendable (String) -> Void)
-        async -> (head: HTTP1ResponseHead?, bytesDown: UInt64, bodyPrefix: Data) {
+        async -> (head: HTTP1ResponseHead?, bytesDown: UInt64,
+                  bodyPrefix: Data, bodyHandled: Bool) {
         var buffer = Data()
         // 已转发给客户端的临时响应字节（1xx），最终返回时要算进 bytesDown。
         var forwardedBytes: UInt64 = 0
@@ -389,15 +407,15 @@ enum HTTP1Engine {
                 chunk = try await server.receive(16 * 1024)
             } catch {
                 log("读响应头失败：\(error)")
-                return (nil, 0, Data())
+                return (nil, 0, Data(), false)
             }
             guard let chunk else {
                 // 上游没发任何响应就关了：把已有字节（通常是空）转出去即可。
                 if !buffer.isEmpty {
                     try? await client.send(buffer)
-                    return (nil, forwardedBytes + UInt64(buffer.count), Data())
+                    return (nil, forwardedBytes + UInt64(buffer.count), Data(), false)
                 }
-                return (nil, forwardedBytes, Data())
+                return (nil, forwardedBytes, Data(), false)
             }
             if buffer.isEmpty { onFirstByte() }
             buffer.append(chunk)
@@ -407,7 +425,7 @@ enum HTTP1Engine {
             case .malformed(let reason):
                 log("响应头非法：\(reason)")
                 try? await client.send(buffer)
-                return (nil, UInt64(buffer.count), Data())
+                return (nil, UInt64(buffer.count), Data(), false)
             case .response(let head):
                 // 1xx 是**临时响应**，不是最终响应。最典型的是 100 Continue：
                 // 客户端（curl 传大 body 时）会等它才继续发 body。必须原样转给
@@ -423,7 +441,7 @@ enum HTTP1Engine {
                         forwardedBytes += UInt64(interim.count)
                     } catch {
                         log("转发临时响应失败：\(error)")
-                        return (nil, forwardedBytes, Data())
+                        return (nil, forwardedBytes, Data(), false)
                     }
                     continue
                 }
@@ -449,6 +467,56 @@ enum HTTP1Engine {
                     ?? (finalHead.isChunked ? "chunked" : "-")
                 log("响应 \(finalHead.status) type=\(type) len=\(length)"
                     + (rewritten ? "（头已改写）" : ""))
+
+                // 响应体替换：chunked（长度未知）、gzip/br（压缩）、超大 body
+                // 一律不做；这些情况下缓冲会破坏流式语义或撑爆内存。
+                var canRewriteBody = false
+                if let rule = bodyRewrite, rule.enabled, !isHeadRequest,
+                   head.status != 204, head.status != 304,
+                   let declared = finalHead.declaredLength,
+                   declared >= 0, declared <= Self.bodyRewriteLimit {
+                    let encoding = (finalHead.value("Content-Encoding") ?? "").lowercased()
+                    canRewriteBody = encoding.isEmpty || encoding == "identity"
+                }
+                if canRewriteBody, let rule = bodyRewrite,
+                   let declared = finalHead.declaredLength {
+                    let (originalBody, complete) = await readBody(
+                        server, count: declared, prefix: bodyPrefix, log: log)
+                    if complete, let payload = loadLocalPayload(rule.replace, log: log) {
+                        var newHead = finalHead
+                            .settingHeader("Content-Length", "\(payload.body.count)")
+                            .removingHeader("Transfer-Encoding")
+                            .removingHeader("Content-Encoding")
+                        let headData = newHead.serialized()
+                        do {
+                            try await client.send(headData)
+                            try await client.send(payload.body)
+                            log("响应体已替换（\(rule.id)）：\(originalBody.count)B"
+                                + " → \(payload.body.count)B")
+                            return (newHead,
+                                    forwardedBytes + UInt64(headData.count + payload.body.count),
+                                    payload.body, true)
+                        } catch {
+                            log("转发替换后的响应失败：\(error)")
+                            return (newHead, 0, Data(), true)
+                        }
+                    }
+                    // 上游 body 截断或替换内容读不到：按原头 + 已读字节转发，
+                    // 不能再把 Content-Length 改成新 body 的长度。
+                    log("响应体替换跳过：正文不完整或替换内容不可用（\(rule.id)）")
+                    do {
+                        let headData = finalHead.serialized()
+                        try await client.send(headData)
+                        if !originalBody.isEmpty { try await client.send(originalBody) }
+                        return (finalHead,
+                                forwardedBytes + UInt64(headData.count + originalBody.count),
+                                originalBody, true)
+                    } catch {
+                        log("转发响应失败：\(error)")
+                        return (finalHead, 0, Data(), true)
+                    }
+                }
+
                 do {
                     if rewritten {
                         let headData = finalHead.serialized()
@@ -456,16 +524,43 @@ enum HTTP1Engine {
                         if !bodyPrefix.isEmpty { try await client.send(bodyPrefix) }
                         return (finalHead,
                                 forwardedBytes + UInt64(headData.count + bodyPrefix.count),
-                                bodyPrefix)
+                                bodyPrefix, false)
                     }
                     try await client.send(buffer)
-                    return (finalHead, forwardedBytes + UInt64(buffer.count), bodyPrefix)
+                    return (finalHead, forwardedBytes + UInt64(buffer.count),
+                            bodyPrefix, false)
                 } catch {
                     log("转发响应头失败：\(error)")
-                    return (finalHead, 0, Data())
+                    return (finalHead, 0, Data(), false)
                 }
             }
         }
+    }
+
+    /// 响应的缓冲上限。超过就继续流式转发，不改写——与 Anywhere 的
+    /// 「超过上限降级为透传」同一取舍，避免慢 peer 把内存堆在中间。
+    static let bodyRewriteLimit = 4 * 1024 * 1024
+
+    /// 从上游读满 `count` 字节（`prefix` 是响应头同包读到的部分）。
+    /// 失败/提前 EOF 返回已读部分与 `complete=false`。
+    private static func readBody(_ server: Stream, count: Int, prefix: Data,
+                                 log: @escaping @Sendable (String) -> Void)
+        async -> (Data, Bool) {
+        var body = prefix
+        if body.count > count { body = Data(body.prefix(count)) }
+        while body.count < count {
+            do {
+                guard let chunk = try await server.receive(
+                    min(64 * 1024, count - body.count)) else {
+                    return (body, false)
+                }
+                body.append(chunk)
+            } catch {
+                log("读响应体失败：\(error)")
+                return (body, false)
+            }
+        }
+        return (body, true)
     }
 
     /// 双向转发，直到两侧都结束。任一侧结束时通知另一侧半关闭，而不是
@@ -515,6 +610,8 @@ enum HTTP1Engine {
         var dialHost: String
         var dialPort: UInt16
         var responseHeaders: [RewriteRule]
+        /// 响应体替换规则（命中时第一条生效）；nil 表示不改写 body。
+        var responseBody: RewriteRule?
         var notes: [String]
         /// URL 改写后的 path（含 query）；nil 表示没有改写。
         var rewrittenPath: String?
@@ -529,7 +626,8 @@ enum HTTP1Engine {
                               head: HTTP1Request, host: String, port: UInt16,
                               log: @escaping @Sendable (String) -> Void) -> RewriteOutcome {
         var outcome = RewriteOutcome(request: head, dialHost: host, dialPort: port,
-                                     responseHeaders: [], notes: [], mapLocal: nil)
+                                     responseHeaders: [], responseBody: nil,
+                                     notes: [], mapLocal: nil)
         let matched = rewrites.matched(url: url, host: host)
 
         // 1. Map Local
@@ -578,6 +676,7 @@ enum HTTP1Engine {
         }
 
         outcome.responseHeaders = matched.filter { $0.kind == .responseHeader }
+        outcome.responseBody = matched.first { $0.kind == .responseBody && $0.enabled }
         return outcome
     }
 
