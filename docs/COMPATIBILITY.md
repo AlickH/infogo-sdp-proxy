@@ -157,7 +157,7 @@ mihomo `adapter/parser.go` 的独立 outbound 类型共 **28** 个。按本文�
 | `udp-over-tcp` | SS UDP over TCP（sing-box UOT v1/v2） | ✅ | [ShadowsocksDialer.swift](../ne/Proxy/Shadowsocks/ShadowsocksDialer.swift)；经典 AEAD；SS2022+UOT 明确拒绝 |
 | `udp-over-stream` | TUIC/ShadowQUIC UDP over stream | **部分** | ShadowQUIC UDP 只有 stream 模式；TUIC 未接该选项 |
 | `tls` / `sni` / `alpn` / `skip-cert-verify` | 常规 TLS 参数 | ✅ | [ProxyTLS.from](../ne/Proxy/Core/ProxyTransport.swift#L13) |
-| `dialer-proxy` | mihomo 节点前置代理 | ✅ | 节点级 + 组级继承（本项目兼容扩展；mihomo 上游禁止组级）；值可指向策略组、连接时按当前选中成员展开、递归 + 环路/深度检测；真实 mihomo 3 进程 E2E（见 §5.2）；**链式 UDP**：内层实现 `udpTransportOver` 的协议可链式——Trojan 标准 TLS（独立 E2E `scripts/run-trojan-chain-udp-selftest.sh`）、SS UOT、AnyTLS UOT（后两者复用已验证的 connectOver/UOT 路径，尚无独立 E2E）；其余明确丢弃并记日志，不回退直连 |
+| `dialer-proxy` | mihomo 节点前置代理 | ✅ | 节点级 + 组级继承（本项目兼容扩展；mihomo 上游禁止组级）；值可指向策略组、连接时按当前选中成员展开、递归 + 环路/深度检测；真实 mihomo 3 进程 E2E（见 §5.2）；**链式 UDP**：内层实现 `udpTransportOver` 的协议可链式——Trojan 标准 TLS（`run-trojan-chain-udp-selftest.sh`）、SS UOT（`run-ss-chain-udp-selftest.sh`，真实 sing-box 服务端）、AnyTLS UOT（`run-anytls-chain-udp-selftest.sh`，真实 sing-box 服务端），三者均有独立 E2E；其余明确丢弃并记日志，不回退直连 |
 | `interface-name` / `tfo` / `mptcp` / `routing-mark` / `ip-version` | 底层拨号参数 | **部分** | `interface-name`/`ip-version` 已实现且真实 E2E（socks5/http/trojan + DIRECT；`NetOptions` 在 [ProxyTransport.swift](../ne/Proxy/Core/ProxyTransport.swift)、[DirectEgress.swift](../ne/Merged/Net/DirectEgress.swift)，`scripts/run-net-options-selftest.sh`）；`tfo`/`mptcp`/`routing-mark` 平台不支持，注册期明确拒绝并附实测证据；其它协议未接线（合法选项会注册期拒绝，不静默忽略） |
 
 ## 4. 协议变体矩阵
