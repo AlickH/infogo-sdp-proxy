@@ -47,6 +47,12 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsFallbackPhysicalKey = "sdp.merged.dnsFallbackPhysical"
     /// 域名分流 DNS：一行一条 `<后缀> <上游[,上游]>`。
     private static let dnsPolicyKey = "sdp.merged.dnsPolicy"
+    /// 本地代理：端口、LAN、认证。
+    private static let localHTTPPortKey = "sdp.merged.localProxy.httpPort"
+    private static let localSOCKSPortKey = "sdp.merged.localProxy.socksPort"
+    private static let localAllowLANKey = "sdp.merged.localProxy.allowLAN"
+    private static let localUserKey = "sdp.merged.localProxy.username"
+    private static let localPassKey = "sdp.merged.localProxy.password"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -62,6 +68,11 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsCooldown: Double
     private var _dnsFallbackPhysical: Bool
     private var _dnsPolicy: [String]
+    private var _localHTTPPort: Int
+    private var _localSOCKSPort: Int
+    private var _localAllowLAN: Bool
+    private var _localUser: String
+    private var _localPass: String
 
     private init() {
         let d = UserDefaults.standard
@@ -87,6 +98,11 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
         _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
         _dnsPolicy = d.stringArray(forKey: Self.dnsPolicyKey) ?? []
+        _localHTTPPort = d.object(forKey: Self.localHTTPPortKey) as? Int ?? 11096
+        _localSOCKSPort = d.object(forKey: Self.localSOCKSPortKey) as? Int ?? 11095
+        _localAllowLAN = d.bool(forKey: Self.localAllowLANKey)
+        _localUser = d.string(forKey: Self.localUserKey) ?? ""
+        _localPass = d.string(forKey: Self.localPassKey) ?? ""
     }
 
     private func persistLocked() {
@@ -104,6 +120,11 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
         d.set(_dnsPolicy, forKey: Self.dnsPolicyKey)
+        d.set(_localHTTPPort, forKey: Self.localHTTPPortKey)
+        d.set(_localSOCKSPort, forKey: Self.localSOCKSPortKey)
+        d.set(_localAllowLAN, forKey: Self.localAllowLANKey)
+        d.set(_localUser, forKey: Self.localUserKey)
+        d.set(_localPass, forKey: Self.localPassKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -139,6 +160,13 @@ final class MergedTunnel: @unchecked Sendable {
         out["dnsCooldown"] = _dnsCooldown
         out["dnsFallbackPhysical"] = _dnsFallbackPhysical
         out["dnsPolicy"] = _dnsPolicy
+        out["localProxy"] = [
+            "httpPort": _localHTTPPort,
+            "socksPort": _localSOCKSPort,
+            "allowLAN": _localAllowLAN,
+            "username": _localUser,
+            "password": _localPass,
+        ]
         // GeoIP 的自动更新与来源：读的是主 App 的 UserDefaults，但下载由 NE
         // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
@@ -347,6 +375,32 @@ final class MergedTunnel: @unchecked Sendable {
     ///
     /// 不再通过 `saveToPreferences` 改 VPN 配置：那会重建会话。provider
     /// 读这份配置，在下一次 `setTunnelNetworkSettings` 里应用/撤销系统代理。
+    struct LocalProxyConfig {
+        var httpPort: Int
+        var socksPort: Int
+        var allowLAN: Bool
+        var username: String
+        var password: String
+    }
+
+    var localProxyConfig: LocalProxyConfig {
+        lock.lock(); defer { lock.unlock() }
+        return LocalProxyConfig(httpPort: _localHTTPPort, socksPort: _localSOCKSPort,
+                                allowLAN: _localAllowLAN,
+                                username: _localUser, password: _localPass)
+    }
+
+    func setLocalProxyConfig(_ config: LocalProxyConfig) {
+        lock.lock()
+        _localHTTPPort = config.httpPort
+        _localSOCKSPort = config.socksPort
+        _localAllowLAN = config.allowLAN
+        _localUser = config.username
+        _localPass = config.password
+        persistLocked()
+        lock.unlock()
+    }
+
     /// 域名分流 DNS（原始文本行）。
     var dnsPolicy: [String] {
         lock.lock(); defer { lock.unlock() }

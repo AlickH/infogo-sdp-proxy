@@ -20,6 +20,12 @@ struct SettingsPane: View {
     @State private var rewriteText = MITMSettings.rewriteText
     @State private var rewriteError: String?
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
+    @State private var localHTTPPort = String(MergedTunnel.shared.localProxyConfig.httpPort)
+    @State private var localSOCKSPort = String(MergedTunnel.shared.localProxyConfig.socksPort)
+    @State private var localAllowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
+    @State private var localUser = MergedTunnel.shared.localProxyConfig.username
+    @State private var localPass = MergedTunnel.shared.localProxyConfig.password
+    @State private var localProxyError: String?
 
     var body: some View {
         Form {
@@ -89,6 +95,43 @@ struct SettingsPane: View {
                 Text("HTTPS 解密（MITM）")
             } footer: {
                 Text("只有装了根证书，配置里 hostname 命中的 HTTPS 才能被解密（抓包、URL 改写、USER-AGENT 规则）。不装不会影响正常上网，MITM 只是不生效。证书由 NE 在启用 MITM 后生成。")
+            }
+
+            Section {
+                LabeledContent("HTTP 端口") {
+                    TextField("11096", text: $localHTTPPort)
+                        .frame(width: 72)
+                        .multilineTextAlignment(.trailing)
+                }
+                LabeledContent("SOCKS5 端口") {
+                    TextField("11095", text: $localSOCKSPort)
+                        .frame(width: 72)
+                        .multilineTextAlignment(.trailing)
+                }
+                Toggle("允许局域网连接", isOn: $localAllowLAN)
+                if localAllowLAN {
+                    LabeledContent("用户名") {
+                        TextField("user", text: $localUser)
+                            .frame(width: 150)
+                    }
+                    LabeledContent("密码") {
+                        SecureField("password", text: $localPass)
+                            .frame(width: 150)
+                    }
+                }
+                if let localProxyError {
+                    Text(localProxyError)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.red)
+                }
+                Button("应用本地代理设置") { applyLocalProxy() }
+            } header: {
+                Text("本地代理")
+            } footer: {
+                Text("系统代理指向本机 HTTP 端口。允许局域网时必须设置用户名/密码（HTTP Basic / SOCKS5 username-password），否则会退回仅回环。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section {
@@ -271,6 +314,29 @@ struct SettingsPane: View {
         let src = GeoIPSource.activeSourceText
         let time = GeoIPUpdater.lastUpdateText()
         return "\(src) · \(time)"
+    }
+
+    private func applyLocalProxy() {
+        guard let http = Int(localHTTPPort.trimmingCharacters(in: .whitespaces)),
+              (1024...65535).contains(http),
+              let socks = Int(localSOCKSPort.trimmingCharacters(in: .whitespaces)),
+              (1024...65535).contains(socks) else {
+            localProxyError = "端口必须是 1024...65535 的整数"
+            return
+        }
+        guard http != socks else {
+            localProxyError = "HTTP 与 SOCKS5 端口不能相同"
+            return
+        }
+        let user = localUser.trimmingCharacters(in: .whitespaces)
+        if localAllowLAN && user.isEmpty {
+            localProxyError = "允许局域网连接时必须设置用户名/密码"
+            return
+        }
+        localProxyError = nil
+        MergedTunnel.shared.setLocalProxyConfig(.init(
+            httpPort: http, socksPort: socks, allowLAN: localAllowLAN,
+            username: user, password: localPass))
     }
 
     private func applyMITMSettings() {

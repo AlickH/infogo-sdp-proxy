@@ -28,10 +28,86 @@ import Darwin
 /// 隧道类引擎（WG / Tailscale）没有「给我一条流」的接口，只能收发包。
 /// 它们的网段由系统代理的 exceptionList 排除，让流量继续走 TUN——功能不受
 /// 影响，只是没经过这个入口。
+/// 本地代理的本机设置：端口、是否允许 LAN、认证。
+///
+/// LAN 监听必须配认证：否则同网段任何人都能把它当开放代理。没有凭据时
+/// 强制退回回环，并把原因交给调用方记日志。
+struct LocalProxySettings: Equatable, Sendable {
+    var httpPort: UInt16 = 11096
+    var socksPort: UInt16 = 11095
+    var allowLAN = false
+    var username = ""
+    var password = ""
+
+    var requiresAuth: Bool { !username.isEmpty }
+
+    static func parse(_ raw: [String: Any]?) -> (settings: LocalProxySettings,
+                                                   issues: [String]) {
+        var settings = LocalProxySettings()
+        var issues: [String] = []
+        guard let raw else { return (settings, issues) }
+
+        func port(_ key: String, fallback: UInt16) -> UInt16 {
+            guard let value = raw[key] else { return fallback }
+            let number: Int?
+            if let n = value as? Int { number = n }
+            else if let s = value as? String { number = Int(s) }
+            else { number = nil }
+            guard let number, (1024...65535).contains(number) else {
+                issues.append("\(key) 端口无效：\(value)（1024...65535）")
+                return fallback
+            }
+            return UInt16(number)
+        }
+        settings.httpPort = port("httpPort", fallback: 11096)
+        settings.socksPort = port("socksPort", fallback: 11095)
+        if settings.httpPort == settings.socksPort {
+            issues.append("HTTP 与 SOCKS 端口不能相同（\(settings.httpPort)）")
+            settings.socksPort = settings.httpPort == 11095 ? 11096 : 11095
+        }
+        if let value = raw["allowLAN"] as? Bool { settings.allowLAN = value }
+        settings.username = (raw["username"] as? String ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        settings.password = raw["password"] as? String ?? ""
+        if settings.allowLAN && settings.username.isEmpty {
+            issues.append("允许局域网连接必须设置用户名/密码；已退回仅回环")
+            settings.allowLAN = false
+        }
+        return (settings, issues)
+    }
+}
+
 final class LocalProxyServer: @unchecked Sendable {
     static let shared = LocalProxyServer()
 
-    static let port: UInt16 = 11096
+    private var settings = LocalProxySettings()
+
+    /// 当前 HTTP 端口（系统代理设置与 UI 读取）。
+    var httpPort: UInt16 {
+        lock.lock(); defer { lock.unlock() }
+        return settings.httpPort
+    }
+
+    var currentSettings: LocalProxySettings {
+        lock.lock(); defer { lock.unlock() }
+        return settings
+    }
+
+    /// 更新设置；监听中且端口/绑定/认证变化时自动重启监听。
+    func setLocalProxySettings(_ new: LocalProxySettings) {
+        lock.lock()
+        let changed = new != settings
+        settings = new
+        let wasRunning = running
+        lock.unlock()
+        guard changed else { return }
+        if wasRunning { stop(); start() }
+    }
+
+    private func settingsSnapshot() -> LocalProxySettings {
+        lock.lock(); defer { lock.unlock() }
+        return settings
+    }
 
     private var listeners: [NWListener] = []
     private var socksListener: NWListener?
@@ -82,26 +158,51 @@ final class LocalProxyServer: @unchecked Sendable {
 
     private init() {}
 
+    /// 407 响应：LAN 模式必须带凭据。
+    private static let proxyAuthRequired = Data(
+        ("HTTP/1.1 407 Proxy Authentication Required\r\n"
+         + "Proxy-Authenticate: Basic realm=\"SDP\"\r\n"
+         + "Content-Length: 0\r\nConnection: close\r\n\r\n").utf8)
+
+    /// 配置了凭据就校验 `Proxy-Authorization: Basic ...`。
+    private func authorizedHTTP(_ lines: [String]) -> Bool {
+        let box = settingsSnapshot()
+        guard box.requiresAuth else { return true }
+        let expected = "Basic " + Data("\(box.username):\(box.password)".utf8)
+            .base64EncodedString()
+        for line in lines {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "proxy-authorization" else { continue }
+            let value = line[line.index(after: colon)...]
+                .trimmingCharacters(in: .whitespaces)
+            return value == expected
+        }
+        return false
+    }
+
     // MARK: - 生命周期
 
     func start() {
         lock.lock()
         guard !running else { lock.unlock(); return }
         running = true
+        let box = settings
         lock.unlock()
 
-        guard let p = NWEndpoint.Port(rawValue: Self.port) else {
+        guard let p = NWEndpoint.Port(rawValue: box.httpPort) else {
             lock.lock(); running = false; lock.unlock()
             return
         }
-        // 残留的 SDP 2 服务可能指向 ::1:11096，而新配置可能用
-        // 127.0.0.1；两个回环族都监听，避免“只改一边”把代理打断。
-        for host in ["127.0.0.1", "::1"] {
+        // 回环默认同时监听 v4/v6（残留的 SDP 2 服务可能指向 ::1）；允许 LAN
+        // 时绑通配地址，并强制要求认证（parse 已保证）。
+        let hosts = box.allowLAN ? ["0.0.0.0", "::"] : ["127.0.0.1", "::1"]
+        for host in hosts {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
             params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: p)
             guard let listener = try? NWListener(using: params) else {
-                Diag.log("proxy", "本地代理监听 \(host):\(Self.port) 失败")
+                Diag.log("proxy", "本地代理监听 \(host):\(box.httpPort) 失败")
                 continue
             }
             listener.stateUpdateHandler = { state in
@@ -110,9 +211,10 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
             }
             listener.newConnectionHandler = { [weak self] conn in
-                // 双保险：即使系统/API 最终仍把 socket 绑到通配地址，
-                // 也只接受回环来源，避免 11096 变成 LAN 开放代理。
-                guard Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) else {
+                // 仅回环模式下的双保险：即使 bind 落到了通配地址，也拒绝
+                // 非回环来源。允许 LAN 时由认证把关。
+                if !box.allowLAN,
+                   !Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) {
                     Diag.log("proxy", "拒绝非回环来源：\(conn.endpoint)")
                     conn.cancel()
                     return
@@ -122,7 +224,8 @@ final class LocalProxyServer: @unchecked Sendable {
             }
             listener.start(queue: .global())
             lock.lock(); listeners.append(listener); lock.unlock()
-            Diag.log("proxy", "本地 HTTP 代理监听 \(host):\(Self.port)")
+            Diag.log("proxy", "本地 HTTP 代理监听 \(host):\(box.httpPort)"
+                     + (box.allowLAN ? "（LAN）" : ""))
         }
         lock.lock()
         let up = !listeners.isEmpty
@@ -201,6 +304,13 @@ final class LocalProxyServer: @unchecked Sendable {
                 guard parts.count >= 2 else { conn.cancel(); return }
                 let method = String(parts[0])
                 let target = String(parts[1])
+
+                if !authorizedHTTP(lines) {
+                    try? await client.send(Self.proxyAuthRequired)
+                    Diag.log("proxy", "[HTTP] 认证失败：\(target)")
+                    conn.cancel()
+                    return
+                }
 
                 if method != "CONNECT" {
                     methodLabel = "HTTP"
@@ -312,32 +422,40 @@ final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - SOCKS5（P2，可选）
 
-    static let socksPort: UInt16 = 11095
-
     private func startSocks5() {
-        guard let p = NWEndpoint.Port(rawValue: Self.socksPort) else { return }
-        let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: p)
-        guard let listener = try? NWListener(using: params) else {
-            Diag.log("proxy", "SOCKS5 监听 127.0.0.1:\(Self.socksPort) 失败")
-            return
-        }
-        listener.stateUpdateHandler = { state in
-            if case .failed(let e) = state {
-                Diag.log("proxy", "SOCKS5 监听失败：\(e.localizedDescription)")
+        let box = settingsSnapshot()
+        guard let p = NWEndpoint.Port(rawValue: box.socksPort) else { return }
+        let hosts = box.allowLAN ? ["0.0.0.0", "::"] : ["127.0.0.1"]
+        var bound = false
+        for host in hosts {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: p)
+            guard let listener = try? NWListener(using: params) else {
+                Diag.log("proxy", "SOCKS5 监听 \(host):\(box.socksPort) 失败")
+                continue
             }
-        }
-        listener.newConnectionHandler = { [weak self] conn in
-            guard Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) else {
-                conn.cancel(); return
+            listener.stateUpdateHandler = { state in
+                if case .failed(let e) = state {
+                    Diag.log("proxy", "SOCKS5 监听失败：\(e.localizedDescription)")
+                }
             }
-            conn.start(queue: .global())
-            self?.handleSocks5(conn)
+            listener.newConnectionHandler = { [weak self] conn in
+                if !box.allowLAN,
+                   !Self.isLoopback(conn.currentPath?.remoteEndpoint ?? conn.endpoint) {
+                    conn.cancel(); return
+                }
+                conn.start(queue: .global())
+                self?.handleSocks5(conn)
+            }
+            listener.start(queue: .global())
+            lock.lock(); socksListener = listener; lock.unlock()
+            Diag.log("proxy", "本地 SOCKS5 代理监听 \(host):\(box.socksPort)"
+                     + (box.allowLAN ? "（LAN）" : ""))
+            bound = true
+            break
         }
-        listener.start(queue: .global())
-        lock.lock(); socksListener = listener; lock.unlock()
-        Diag.log("proxy", "本地 SOCKS5 代理监听 127.0.0.1:\(Self.socksPort)")
+        if !bound { Diag.log("proxy", "SOCKS5 没有可用的监听地址") }
     }
 
     /// RFC 1928 最小实现：no-auth + CONNECT/IPv4/IPv6/域名。
@@ -364,11 +482,32 @@ final class LocalProxyServer: @unchecked Sendable {
                 let n = Int(greeting[1])
                 guard n > 0 else { throw LocalProxyError.badRequest }
                 let methods = try await readExactly(client, n)
-                guard methods.contains(0) else {
-                    try? await client.send(Data([5, 0xFF]))
-                    throw LocalProxyError.rejected
+                let box = settingsSnapshot()
+                if box.requiresAuth {
+                    guard methods.contains(2) else {
+                        try? await client.send(Data([5, 0xFF]))
+                        throw LocalProxyError.rejected
+                    }
+                    try await client.send(Data([5, 2]))
+                    // RFC 1929：VER(1) ULEN USER PLEN PASS
+                    let head = try await readExactly(client, 2)
+                    guard head[0] == 1 else { throw LocalProxyError.badRequest }
+                    let userData = try await readExactly(client, Int(head[1]))
+                    let passLen = try await readExactly(client, 1)
+                    let passData = try await readExactly(client, Int(passLen[0]))
+                    guard String(data: userData, encoding: .utf8) == box.username,
+                          String(data: passData, encoding: .utf8) == box.password else {
+                        try? await client.send(Data([1, 1]))
+                        throw LocalProxyError.rejected
+                    }
+                    try await client.send(Data([1, 0]))
+                } else {
+                    guard methods.contains(0) else {
+                        try? await client.send(Data([5, 0xFF]))
+                        throw LocalProxyError.rejected
+                    }
+                    try await client.send(Data([5, 0]))
                 }
-                try await client.send(Data([5, 0]))
                 let req = try await readExactly(client, 4)
                 guard req[0] == 5 else {
                     try? await client.send(Data([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))

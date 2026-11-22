@@ -61,6 +61,16 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 
 这解决的是「两套来源」的可见性。若要进一步收敛，应把「运行时专属字段」显式白名单化，而不是让整个字典无条件覆盖。
 
+### 本地代理
+
+- HTTP / SOCKS5 端口可在设置页改（默认 11096 / 11095），系统代理的
+  `proxySettings` 用 HTTP 端口；端口变化在热更新时重建网络设置。
+- 默认只绑回环（v4/v6）。「允许局域网连接」绑 `0.0.0.0` / `::`，并**强制**
+  要求用户名/密码：HTTP 走 `Proxy-Authorization: Basic`，SOCKS5 走 RFC 1929
+  用户名密码子协商。没有凭据时会退回仅回环并记日志，绝不静默开成开放代理。
+- 设置来自 ne-config 的 `localProxy`（`httpPort` / `socksPort` / `allowLAN` /
+  `username` / `password`）；端口、绑定或凭据变化时自动重启监听。
+
 ### DNS 分流
 
 - 默认上游：App 设置里的明文/加密 DNS（DoH / DoT / DoQ），带健康探测、失败冷却和可选的物理 DNS 回落。

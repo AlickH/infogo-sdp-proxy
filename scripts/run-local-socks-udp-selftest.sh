@@ -139,7 +139,9 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Core/LatencyStore.swift ne/Merged/Core/EngineProtocol.swift \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
-  macapp/Core/Streams.swift ne/Merged/Net/LocalProxyServer.swift \
+  macapp/Core/Streams.swift ne/MITM/NWBridge.swift \
+  Tools/MITMRuntimeTestStub.swift \
+  ne/Merged/Net/LocalProxyServer.swift \
   Tools/LocalSocksUDPSelfTest.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration -framework Security \
   -o "$BUILD_DIR/local-socks-udp-selftest"
@@ -151,3 +153,27 @@ if [ -n "$PHYS_ARGS" ]; then
   PROBE_ARGS+=($PHYS_ARGS)
 fi
 "$BUILD_DIR/local-socks-udp-selftest" "${PROBE_ARGS[@]}"
+
+echo ""
+echo "==> 编译/运行本地代理端口与认证自检"
+read -r HTTP_PORT SOCKS_PORT < <(python3 -c '
+import socket
+ports = []
+for _ in range(2):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    ports.append(s.getsockname()[1])
+    s.close()
+print(ports[0], ports[1])')
+swiftc -O -swift-version 5 -parse-as-library \
+  ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
+  ne/Merged/Core/Diag.swift ne/Merged/Core/LatencyStore.swift ne/Merged/Core/EngineProtocol.swift \
+  ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
+  macapp/Core/Streams.swift ne/MITM/NWBridge.swift \
+  Tools/MITMRuntimeTestStub.swift \
+  Tools/LocalProxyTestSupport.swift \
+  ne/Merged/Net/LocalProxyServer.swift \
+  Tools/LocalProxyAuthSelfTest.swift \
+  -framework Network -framework NetworkExtension -framework SystemConfiguration -framework Security \
+  -o "$BUILD_DIR/local-proxy-auth-selftest"
+"$BUILD_DIR/local-proxy-auth-selftest" "$HTTP_PORT" "$SOCKS_PORT" "$TCP4"

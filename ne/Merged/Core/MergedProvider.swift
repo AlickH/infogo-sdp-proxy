@@ -272,6 +272,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             directRoutes: directRoutes,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
+        let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
+        for issue in localProxy.issues { Diag.log("proxy", issue) }
+        LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.start()
         // 四个定时刷新器统一交给 RefresherScheduler：注册与启停只有一个入口，
         // 重复调用幂等（不会出现双份 timer），stop 时统一取消。
@@ -597,6 +600,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         stream?.setMITMRuntime(newRuntime)
         Self.installECHStrip(runtime: newRuntime, dispatcher: d)
         LocalProxyServer.shared.setMITMRuntime(newRuntime)
+        let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
+        for issue in localProxy.issues { Diag.log("proxy", issue) }
+        LocalProxyServer.shared.setLocalProxySettings(localProxy.settings)
         LocalProxyServer.shared.configure(
             ruleEngine: newRuleEngine,
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
@@ -1235,7 +1241,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             // 本地 listener 同时绑 127.0.0.1 和 ::1；优先写 IPv4，兼容只认
             // IPv4 的客户端。地址必须与 LocalProxyServer 的实际监听一致。
             let server = NEProxyServer(address: "127.0.0.1",
-                                       port: Int(LocalProxyServer.port))
+                                       port: Int(LocalProxyServer.shared.httpPort))
             proxy.httpEnabled = true
             proxy.httpServer = server
             proxy.httpsEnabled = true
