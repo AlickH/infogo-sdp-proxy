@@ -25,6 +25,9 @@ final class LatencyStore: @unchecked Sendable {
     /// 最近一次拨号失败的节点与时间。自动选择组要跳过这些成员，
     /// 否则冷启动选中一个挂掉的节点后，后续请求会一直撞同一个。
     private var failures: [String: Date] = [:]
+    /// 最近一次真实拨号成功的时间。Smart 组用它区分「样本旧了但一直能用」
+    /// 和「从未成功过」的节点。
+    private var lastSuccess: [String: Date] = [:]
     private let lock = NSLock()
 
     /// 失败标记的有效期：网络恢复后应尽快让节点重新参与选择。
@@ -70,6 +73,13 @@ final class LatencyStore: @unchecked Sendable {
         guard !engine.isEmpty else { return }
         lock.lock(); defer { lock.unlock() }
         failures.removeValue(forKey: engine)
+        lastSuccess[engine] = Date()
+    }
+
+    /// 最近一次真实拨号成功的时间；nil 表示从未成功过。
+    func lastSuccess(for engine: String) -> Date? {
+        lock.lock(); defer { lock.unlock() }
+        return lastSuccess[engine]
     }
 
     /// 当前所有未过期样本的快照（策略名 → 秒）。
@@ -95,5 +105,41 @@ final class LatencyStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         samples.removeValue(forKey: engine)
         failures.removeValue(forKey: engine)
+        lastSuccess.removeValue(forKey: engine)
+    }
+}
+
+/// Smart 策略组的打分与防抖。
+///
+/// 与 url-test 的区别：url-test 只在「有样本且健康」的成员里取最低延迟，
+/// 没样本的成员永远选不上；Smart 给没样本/从未成功/很久没成功的成员加
+/// 惩罚后再排序，并用防抖避免延迟抖动导致来回切。这把「最近真实拨号
+/// 是否成功」也纳入了选择——拨号失败节点已经在 `LatencyStore` 里冷却。
+enum SmartGroupRanking {
+    /// 没有任何延迟样本时的默认值（秒）。比正常节点差，但保留参与排序的
+    /// 资格，否则新节点/懒测速的节点永远没机会。
+    static let untestedLatency: Double = 0.8
+    /// 从未成功拨号过的节点额外惩罚（秒）。
+    static let neverSucceededPenalty: Double = 0.15
+    /// 距离上次成功超过这个时间，认为样本可能已经失效（秒）。
+    static let staleSuccessInterval: TimeInterval = 300
+    static let stalePenalty: Double = 0.1
+
+    /// 越小越好。`lastSuccess` 为 nil 表示从未成功。
+    static func score(latency: Double?, lastSuccess: Date?, now: Date) -> Double {
+        var score = latency ?? untestedLatency
+        if let lastSuccess {
+            if now.timeIntervalSince(lastSuccess) > staleSuccessInterval {
+                score += stalePenalty
+            }
+        } else {
+            score += neverSucceededPenalty
+        }
+        return score
+    }
+
+    /// 防抖：新候选要比当前快 15%，且至少快 10ms，两个条件都满足才切换。
+    static func shouldSwitch(current: Double, candidate: Double) -> Bool {
+        candidate < current * 0.85 && candidate < current - 0.01
     }
 }

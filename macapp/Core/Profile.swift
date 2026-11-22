@@ -771,8 +771,8 @@ struct Profile: Equatable {
         var dialerProxy: String = ""
         var id: String { name }
 
-        /// smart 是 mihomo 的「智能选择」，语义上等价于按延迟自动选，
-        /// 归到 url-test 处理。不另造一套。
+        /// smart 是动态评分组：延迟 + 最近真实拨号成功 + 防抖，见
+        /// `SmartGroupRanking`。它不再是 url-test 的别名。
         var isAutoSelect: Bool {
             let t = type.lowercased()
             return t == "url-test" || t == "smart"
@@ -780,13 +780,11 @@ struct Profile: Equatable {
 
         /// 界面上显示的组类型标签。
         ///
-        /// `smart` 要标注真实行为：mihomo 上游没有这个类型，它是
-        /// vernesong 分支独有的一套实现（LightGBM 模型 + 历史统计 + 按 ASN
-        /// 分别排名），我们没有、也不打算仿制。这里按 url-test 的「取最低
-        /// 延迟」处理，界面上直说，避免「智能」二字误导用户以为有更复杂的
-        /// 选路逻辑。
+        /// `smart` 标注真实行为：不是 vernesong 分支的 LightGBM 模型，而是
+        /// 「延迟 + 最近拨号成功 + 防抖」的轻量评分；界面上直说，避免用户
+        /// 以为有更复杂的选路逻辑。
         var typeLabel: String {
-            type.lowercased() == "smart" ? "SMART(按延迟)" : type.uppercased()
+            type.lowercased() == "smart" ? "SMART(动态评分)" : type.uppercased()
         }
     }
 }

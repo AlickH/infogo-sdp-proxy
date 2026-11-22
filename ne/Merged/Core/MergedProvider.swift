@@ -670,6 +670,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
         let lbLock = NSLock()
         var lbCursor = 0
+        /// Smart 组上一次选中的成员：用于防抖，避免延迟抖动导致来回切。
+        var smartSelection: [String: String] = [:]
 
         // 策略解析只有一条规则：从被引用的策略一路递归到最终出站。
         // 组可以选择另一个组，组也可以选择具体节点；不再在解析失败时
@@ -783,7 +785,46 @@ final class MergedProvider: NEPacketTunnelProvider {
                 Diag.log("rule", "fallback「\(group.name)」没有健康成员")
                 return nil
 
-            case "url-test", "smart":
+            case "smart":
+                var ranked: [(member: String, out: Outbound, score: Double)] = []
+                var fallback: (String, Outbound)?
+                for member in members {
+                    guard let out = resolveMember(member, &path) else { continue }
+                    if fallback == nil { fallback = (member, out) }
+                    // Smart 组只允许代理成员（与服务端语义一致）：DIRECT/
+                    // REJECT 没有可比较的延迟与失败状态。
+                    guard let name = policyName(of: out) else { continue }
+                    guard !LatencyStore.shared.isFailing(name) else { continue }
+                    let score = SmartGroupRanking.score(
+                        latency: LatencyStore.shared.latency(for: name),
+                        lastSuccess: LatencyStore.shared.lastSuccess(for: name),
+                        now: Date())
+                    ranked.append((member, out, score))
+                }
+                guard let best = ranked.min(by: { $0.score < $1.score }) else {
+                    if let fallback {
+                        Diag.log("rule", "smart「\(group.name)」没有健康成员，回退「\(fallback.0)」")
+                        return fallback.1
+                    }
+                    Diag.log("rule", "smart「\(group.name)」没有可用成员")
+                    return nil
+                }
+                lbLock.lock()
+                let previous = smartSelection[key]
+                lbLock.unlock()
+                var chosen = best
+                if let previous,
+                   let current = ranked.first(where: { $0.member == previous }),
+                   !SmartGroupRanking.shouldSwitch(current: current.score,
+                                                   candidate: best.score) {
+                    chosen = current
+                }
+                lbLock.lock(); smartSelection[key] = chosen.member; lbLock.unlock()
+                Diag.log("rule", "smart「\(group.name)」→「\(chosen.member)」"
+                         + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                return chosen.out
+
+            case "url-test":
                 var best: (String, Outbound, Double)?
                 var first: (String, Outbound)?
                 for member in members {

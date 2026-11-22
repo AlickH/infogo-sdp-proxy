@@ -281,6 +281,12 @@ mihomo 的 group 类型（select/url-test/fallback/load-balance）不是 outboun
 adapter；本项目在 `Profile`/`MergedProvider` 侧有对应选择逻辑。本文不展开，
 `rematch` 已在规则层实现（不是 outbound adapter）；作为策略组成员仍不支持。
 
+Surge 风格的 `smart` 已实现（不是 url-test 别名）：按「延迟 + 最近真实拨号
+成功 + 从未成功/样本过期惩罚」打分，并带防抖（新候选需快 15% 且至少快 10ms
+才切换）；拨号失败节点沿用 `LatencyStore` 的 45s 冷却。打分与防抖的纯逻辑
+见 `ne/Merged/Core/LatencyStore.swift` 的 `SmartGroupRanking`，
+`scripts/run-smart-group-selftest.sh` 覆盖 11 项。
+
 ## 6. UDP 矩阵
 
 | 类型 | 原生 `udpTransport` | 说明 | 证据 |
