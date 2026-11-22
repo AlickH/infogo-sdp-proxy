@@ -1230,9 +1230,9 @@ final class PacketDispatcher {
             var seq = self.inboundSeq
             for packet in packets {
                 // ── IPv6 ───────────────────────────────────────────────
-                // IPv6 不参与域名/假 IP（那套是 IPv4-only），分流顺序
-                // 与 IPv4 的「引擎路由 → FINAL」一致，只是没有用户规则：
-                // 规则引擎目前只表达 IPv4 网段。
+                // IPv6 不参与域名/假 IP（那套是 IPv4-only），但 IP-CIDR6 /
+                // PROTOCOL 这类与地址族无关的规则照常匹配；分流顺序与
+                // IPv4 的「规则 → 引擎路由 → FINAL」一致。
                 if (packet.first ?? 0) >> 4 == 6 {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
@@ -1273,11 +1273,25 @@ final class PacketDispatcher {
                             + "\(outbound6?.displayName ?? "无出站,丢弃")")
                     }
                     guard let outbound6 else { continue }
+                    // 与 IPv4 同一条策略：代理域的 QUIC（UDP 443）回 ICMPv6
+                    // unreachable，让客户端立刻回退 TCP，别等 QUIC 超时。
+                    if case .stream = outbound6,
+                       IPv6Prefix.ipProtocol(of: packet) == 17,
+                       IPv6Prefix.destinationPort(of: packet) == 443 {
+                        if let reply = RejectResponder.response(for: packet) {
+                            self.writeToFlow(reply)
+                        }
+                        Diag.log("quic", "阻断代理域 QUICv6 "
+                                 + "\(IPv6Prefix.string(dst6)):443")
+                        continue
+                    }
                     switch outbound6 {
                     case .reject:
-                        // RejectResponder 只构造 IPv4 的 RST/ICMP；
-                        // IPv6 的拒绝暂时只能丢弃（应用按超时处理）。
-                        break
+                        // IPv4/IPv6 都回 RST / ICMP，客户端立刻断开，
+                        // 不会一直重试到自己的超时。
+                        if let reply = RejectResponder.response(for: packet) {
+                            self.writeToFlow(reply)
+                        }
                     case .direct:
                         // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
                         // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。

@@ -8,9 +8,20 @@ import Foundation
 enum RejectResponder {
 
     /// 为被拒绝的包构造响应。返回 nil 表示无需/无法响应
-    /// （比如包太短、不是 TCP/UDP）。
+    /// （比如包太短、不是 TCP/UDP、IPv6 带扩展头）。
     static func response(for packet: Data) -> Data? {
-        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
+        guard packet.count >= 20 else { return nil }
+        switch packet[0] >> 4 {
+        case 4:  return response4(for: packet)
+        case 6:  return response6(for: packet)
+        default: return nil
+        }
+    }
+
+    // MARK: - IPv4
+
+    private static func response4(for packet: Data) -> Data? {
+        guard (packet[0] >> 4) == 4 else { return nil }
         let ihl = Int(packet[0] & 0x0F) * 4
         guard packet.count >= ihl else { return nil }
 
@@ -166,6 +177,129 @@ enum RejectResponder {
         out[11] = UInt8(ipCk & 0xFF)
 
         return Data(out)
+    }
+
+    // MARK: - IPv6
+
+    /// IPv6 版本。
+    ///
+    /// 只处理「下一个头就是 TCP/UDP」的包：扩展头会移动传输层偏移，
+    /// 当前按固定偏移取会读到错误端口，因此明确返回 nil（与
+    /// `IPv6Prefix.destinationPort` 的口径一致），而不是猜。
+    private static func response6(for packet: Data) -> Data? {
+        guard packet.count >= 48, (packet[0] >> 4) == 6 else { return nil }
+        let payloadLength = Int(packet[4]) << 8 | Int(packet[5])
+        guard payloadLength >= 8 else { return nil }
+        // 以 IPv6 头声明的长度为准：抓包/回注的 Data 可能带 padding。
+        let total = min(packet.count, 40 + payloadLength)
+        guard total >= 48 else { return nil }
+        switch packet[6] {
+        case 6:  return tcpReset6(packet, total: total)
+        case 17: return icmp6PortUnreachable(packet, total: total)
+        default: return nil
+        }
+    }
+
+    private static func tcpReset6(_ packet: Data, total: Int) -> Data? {
+        let src = Array(packet[8..<24])
+        let dst = Array(packet[24..<40])
+        let t = 40
+        let srcPort = (UInt16(packet[t]) << 8) | UInt16(packet[t + 1])
+        let dstPort = (UInt16(packet[t + 2]) << 8) | UInt16(packet[t + 3])
+        let seq = be32(packet, t + 4)
+        let ack = be32(packet, t + 8)
+        let dataOffset = Int(packet[t + 12] >> 4) * 4
+        let flags = packet[t + 13]
+        let payloadLen = total - t - max(dataOffset, 20)
+
+        let hasAck = (flags & 0x10) != 0
+        let syn = (flags & 0x02) != 0
+        let fin = (flags & 0x01) != 0
+        let segmentLength = UInt32(max(payloadLen, 0))
+            &+ (syn ? 1 : 0) &+ (fin ? 1 : 0)
+        let rstSeq = hasAck ? ack : 0
+        let rstAck = hasAck ? 0 : seq &+ segmentLength
+
+        var seg: [UInt8] = []
+        seg.append(contentsOf: [UInt8(dstPort >> 8), UInt8(dstPort & 0xFF)])
+        seg.append(contentsOf: [UInt8(srcPort >> 8), UInt8(srcPort & 0xFF)])
+        appendBE32(&seg, rstSeq)
+        appendBE32(&seg, rstAck)
+        seg.append(0x50)                       // data offset = 5 (20 字节)
+        seg.append(hasAck ? 0x04 : 0x14)       // 已建立连接纯 RST；SYN 回 RST|ACK
+        seg.append(contentsOf: [0x00, 0x00])   // window
+        seg.append(contentsOf: [0x00, 0x00])   // checksum 占位
+        seg.append(contentsOf: [0x00, 0x00])   // urgent
+        let ck = transportChecksum6(src: dst, dst: src, next: 6, payload: seg)
+        seg[16] = UInt8(ck >> 8)
+        seg[17] = UInt8(ck & 0xFF)
+
+        return ipv6Packet(src: dst, dst: src, next: 6, payload: seg)
+    }
+
+    /// UDP 目标不可达：ICMPv6 type=1 (destination unreachable) code=4
+    /// (port unreachable)，并尽量多地带回原包（RFC 4443）。
+    private static func icmp6PortUnreachable(_ packet: Data, total: Int) -> Data? {
+        let src = Array(packet[8..<24])
+        let dst = Array(packet[24..<40])
+
+        // 报文总长不得超过 IPv6 最小 MTU 1280，否则中间设备会丢。
+        let maxQuote = 1280 - 40 - 8
+        let quoteLen = min(total, maxQuote)
+        guard quoteLen >= 40 else { return nil }
+
+        var msg: [UInt8] = []
+        msg.append(1)                          // type = destination unreachable
+        msg.append(4)                          // code = port unreachable
+        msg.append(contentsOf: [0x00, 0x00])   // checksum 占位
+        msg.append(contentsOf: [0x00, 0x00, 0x00, 0x00])  // unused
+        msg.append(contentsOf: packet[0..<quoteLen])
+
+        let ck = transportChecksum6(src: dst, dst: src, next: 58, payload: msg)
+        msg[2] = UInt8(ck >> 8)
+        msg[3] = UInt8(ck & 0xFF)
+
+        return ipv6Packet(src: dst, dst: src, next: 58, payload: msg)
+    }
+
+    private static func ipv6Packet(src: [UInt8], dst: [UInt8],
+                                   next: UInt8, payload: [UInt8]) -> Data {
+        var out: [UInt8] = []
+        out.reserveCapacity(40 + payload.count)
+        out.append(0x60)                       // version 6, TC 0, flow 0
+        out.append(contentsOf: [0x00, 0x00, 0x00])
+        let len = payload.count
+        out.append(contentsOf: [UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+        out.append(next)
+        out.append(64)                         // hop limit
+        out.append(contentsOf: src)
+        out.append(contentsOf: dst)
+        out.append(contentsOf: payload)
+        return Data(out)
+    }
+
+    /// IPv6 伪首部 + 传输层载荷的校验和（RFC 8200 §8.1）。
+    private static func transportChecksum6(src: [UInt8], dst: [UInt8],
+                                           next: UInt8,
+                                           payload: [UInt8]) -> UInt16 {
+        var sum: UInt32 = 0
+        func add(_ bytes: [UInt8]) {
+            var i = 0
+            while i + 1 < bytes.count {
+                sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+                i += 2
+            }
+            if i < bytes.count { sum += UInt32(bytes[i]) << 8 }
+        }
+        add(src)
+        add(dst)
+        let len = UInt32(payload.count)
+        sum += len >> 16
+        sum += len & 0xFFFF
+        sum += UInt32(next)                    // 3 个零字节 + next header
+        add(payload)
+        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
+        return UInt16(~sum & 0xFFFF)
     }
 
     // MARK: - 工具

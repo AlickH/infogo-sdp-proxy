@@ -19,7 +19,7 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 - **配色**：蓝底是 App，黄底是 NE，绿底是引擎，紫底是协议/传输；橙色是流式代理特有的 socketpair / SOCKS 交接，虚线是控制、回程或外部节点。
 - **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，所以两条入口的分流结果一致。
 - **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；SDP 等流式协议由共享引擎承载。`RouteTable` 按引擎声明的网段做最长前缀兜底。
-- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；没有原生实现就没有回退，未支持的类型/变体在注册阶段明确失败。
+- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。并发流有全局上限 256（hev 每条连接 256KB 缓冲 + 一个 fd + 一个私有队列，不设限会线性吃内存）；超限直接关闭内部 SOCKS 连接，由 hev 把应用侧连接重置，并计入 `rejectedTcpConnections`。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；没有原生实现就没有回退，未支持的类型/变体在注册阶段明确失败。
 - **假 IP 的去向**：流式 / DIRECT 出口**保留假 IP** 进入 hev，SOCKS 交接按假 IP 反查域名、策略和真实 IP；回程由 hev 直接以假 IP 作源地址，不需要反向 NAT。只有 L3 隧道在投递前还原真实 IP，并保留 `SourceRewriter` 与回程映射。
 - **决策输入**：假 IP 流量会把反查到的真实 IP 放进 `MatchContext.realIP`；`IP-CIDR` / `GEOIP` 用真实 IP 匹配，避免拿 198.18/16 去查。
 - **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置、读状态。

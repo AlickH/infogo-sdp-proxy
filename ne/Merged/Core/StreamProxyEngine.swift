@@ -41,6 +41,23 @@ final class StreamProxyEngine: TunnelEngine {
     private var udpFlows: [String: UDPFlow] = [:]
     private let udpLock = NSLock()
     private var activeConnections = 0
+    /// 因并发上限被拒绝的连接数（自进程启动起累计，metric 用）。
+    private var rejectedConnections = 0
+    /// 超限日志限频：连接风暴时不能每条拒绝都写一次盘。
+    private var lastOverloadLog = Date.distantPast
+
+    /// 同时处理的 TCP 流上限。
+    ///
+    /// 为什么必须有上限：hev 每条连接带 256KB 的 lwIP 缓冲（见
+    /// `startHevBridge` 的 `tcp-buffer-size`），每条连接还会占一个 fd 和一个
+    /// 私有串行队列。原先只统计不限制，一个并发高的客户端（浏览器、P2P、
+    /// 重试风暴）就能把 NE 的内存和线程数线性推到系统上限；iOS 的 packet
+    /// tunnel 进程上限约 50MiB，超了直接被 jetsam 杀掉。
+    ///
+    /// 256 与 `LocalProxyServer` 的入口上限一致。超限时关闭内部 SOCKS 连接，
+    /// hev 会把应用侧连接重置——客户端立刻失败，不会排队等到超时。
+    private static let maxConcurrentStreams = 256
+
     private var udpSweep: DispatchSourceTimer?
     private static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)
@@ -616,15 +633,45 @@ final class StreamProxyEngine: TunnelEngine {
     func metrics() -> [String: Any] {
         lock.lock()
         let tcp = activeConnections
+        let rejected = rejectedConnections
         lock.unlock()
         udpLock.lock()
         let udp = udpFlows.count
         udpLock.unlock()
-        return ["activeTcpConnections": tcp, "activeUDPFlows": udp,
+        return ["activeTcpConnections": tcp,
+                "maxTcpConnections": Self.maxConcurrentStreams,
+                "rejectedTcpConnections": rejected,
+                "activeUDPFlows": udp,
                 "socksPort": socksPort]
     }
 
     static let relayQueue = DispatchQueue(label: "com.alick.sdp.proxy.relay")
+
+    /// 尝试占用一个流槽位；false 表示已达上限。
+    ///
+    /// 计数与日志分开：日志要写盘，不能拿着锁等 I/O。
+    private func admitStream() -> Bool {
+        lock.lock()
+        if activeConnections < Self.maxConcurrentStreams {
+            activeConnections += 1
+            lock.unlock()
+            return true
+        }
+        rejectedConnections += 1
+        let total = rejectedConnections
+        let shouldLog = Date().timeIntervalSince(lastOverloadLog) >= 5
+        if shouldLog { lastOverloadLog = Date() }
+        lock.unlock()
+        if shouldLog {
+            DiagLog("拒绝新连接：并发流已达上限 \(Self.maxConcurrentStreams)"
+                    + "（累计拒绝 \(total)）")
+        }
+        return false
+    }
+
+    private func releaseStream() {
+        lock.lock(); activeConnections -= 1; lock.unlock()
+    }
 
     // MARK: - 接收 hev 交出的 SOCKS5 连接
 
@@ -655,6 +702,12 @@ final class StreamProxyEngine: TunnelEngine {
                 var one: Int32 = 1
                 setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one,
                            socklen_t(MemoryLayout<Int32>.size))
+                // 槽位在 accept 处就占，超限直接关掉——不要在拒绝路径上
+                // 再起一个任务去跑握手，那正好是连接风暴时要避免的。
+                guard admitStream() else {
+                    close(client)
+                    continue
+                }
                 DispatchQueue.global().async { [weak self] in
                     self?.handleSocks(client)
                 }
@@ -758,15 +811,28 @@ final class StreamProxyEngine: TunnelEngine {
 
     private func handleSocks(_ client: Int32) {
         let requestStart = Date()
-        lock.lock(); activeConnections += 1; lock.unlock()
         defer {
             close(client)
-            lock.lock(); activeConnections -= 1; lock.unlock()
+            releaseStream()
         }
+
+        /// 握手阶段的总预算。没有它，一个本地进程开满上限个连接、每次只发
+        /// 半个 SOCKS 问候，就能把 256 个槽位全部占死，正常流量被拒。
+        /// 握手完成后 relay 不受这个 deadline 影响（长连接可以空闲）。
+        let handshakeDeadline = requestStart.addingTimeInterval(15)
 
         func readExactly(_ n: Int) -> Data? {
             var out = Data()
             while out.count < n {
+                let remaining = handshakeDeadline.timeIntervalSinceNow
+                guard remaining > 0 else { return nil }
+                var pfd = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, Int32(remaining * 1000))
+                if ready == 0 { return nil }
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    return nil
+                }
                 var buf = [UInt8](repeating: 0, count: n - out.count)
                 let got = recv(client, &buf, buf.count, 0)
                 guard got > 0 else { return nil }

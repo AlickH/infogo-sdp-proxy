@@ -263,10 +263,10 @@ QUIC 不复用 TLS 记录层，而是把**握手消息**直接映射到 CRYPTO �
 |---|---|---|
 | TCP 栈 | 自研 `AnywhereIP` 4,089 行（**无拥塞控制**） | hev / lwIP（C 库） |
 | 连接交接 | 直接给 `Stream` 对象 | 内部 SOCKS5 + socketpair |
-| 握手前判定 | 栈内 `synFilter` 三态 | 可在包层按已知信息拒绝 SYN；不是栈内准入钩子 |
+| 握手前判定 | 栈内 `synFilter` 三态 | 可在包层按已知信息拒绝 SYN，IPv4/IPv6 都回 RST/ICMP；不是栈内准入钩子 |
 | 假 IP | 偏移编码 + LRU | 顺序探测 + 不回收 |
 | 缓冲账本 | 两套（16 MiB + 6 MiB，互相独立） | 无全局账本 |
-| 连接上限 | 128（TCP/UDP 各） | 本地代理 256；流式引擎**只统计不限制** |
+| 连接上限 | 128（TCP/UDP 各） | 本地代理 256；流式引擎 256（超限关闭内部 SOCKS 连接，计入 `rejectedTcpConnections`） |
 | TLS | 自研 7,701 行（35 文件），含 ECH + ML-KEM | 系统 Security + 静态链接的 BoringSSL（`Vendor/SDPTransport`，35MB）；`ne/` 内自写 TLS 相关仅 610 行 |
 | QUIC | 自研 11,383 行（Sources 11,359），BBR/CUBIC/Brutal | SwiftQUIC 目录 8,260 行 |
 | MITM | 有（16,178 行） | **无** |

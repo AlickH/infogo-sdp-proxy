@@ -9,9 +9,23 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
 
+D="build/ipv6-direct"
+mkdir -p "$D"
+FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework"
+FWDIR="$(dirname "$FW")"
+[ -f "$FW/SDPTransport" ] || { echo "缺少 BoringSSL：$FW" >&2; exit 1; }
+
+echo "==> 编译 ObjC++ 桥"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
+    -c ne/MITM/MITMTLSServer.mm -o "$D/MITMTLSServer.o"
+clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
+    -c ne/Proxy/Core/BoringTLS.mm -o "$D/BoringTLS.o"
+
 echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
-  -import-objc-header Tools/hev_test_bridge.h -Xcc -Ine \
+  -DBORING_TLS \
+  -import-objc-header Tools/IPv6DirectBridge.h \
+  -I"$FW/Headers" -Ine -F"$FWDIR" \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
   macapp/Core/TakeoverMode.swift \
   ne/Merged/Net/RequestLog.swift \
@@ -25,7 +39,22 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Core/LatencyStore.swift \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Proxy/Core/NativeRelay.swift \
+  ne/Proxy/Core/BoringTLSStream.swift \
+  ne/MITM/MITMTLSStream.swift ne/MITM/MITMInterceptor.swift ne/MITM/MITMRuntime.swift \
+  ne/MITM/HTTP2MITM.swift ne/MITM/MITMConfig.swift ne/MITM/MITMHostList.swift \
+  ne/MITM/ClientHello.swift \
+  ne/Merged/Rule/WildcardMatch.swift ne/Merged/Rule/HTTPRuleEngine.swift \
+  ne/HTTP/HTTP1Head.swift ne/HTTP/HTTP1Engine.swift ne/HTTP/HTTPTransaction.swift \
+  ne/Capture/TransactionStore.swift ne/Capture/CaptureFilter.swift \
+  ne/Capture/CaptureSession.swift ne/Capture/HARExport.swift \
+  ne/Capture/BodyStore.swift ne/Capture/HeaderStore.swift \
+  ne/Capture/CaptureConfig.swift ne/Capture/CaptureReader.swift \
+  ne/Pipeline/RewriteConfig.swift \
+  ne/Proxy/HTTP2/HPACK.swift ne/Proxy/SwiftQUIC/QUICHuffman.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
+  "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
+  -framework SDPTransport -lc++ \
+  -Xlinker -rpath -Xlinker "$FWDIR" \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
   -F Vendor/Tsbridge.xcframework/macos-arm64_x86_64 -framework Tsbridge \
   -L third_party/hev/lib -lhev-socks5-tunnel -lhev-task-system -llwip -lyaml \
