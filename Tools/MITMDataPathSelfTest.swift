@@ -708,42 +708,65 @@ print(json.dumps(out))
 
     // MARK: - CA 自举
 
-    /// NE 侧 CA 自动生成：缺失就生成、存在就复用、只剩一半就整对重生成。
+    /// NE 侧 CA 自举：证书落盘、私钥进 Keychain、旧文件迁移、半缺失重生成。
     /// 这一条覆盖「用户启用 MITM 后不用手动准备证书」的路径。
     private static func testCABootstrap(workspace: Workspace) {
         print("== CA 自举 ==")
         let dir = workspace.root.appendingPathComponent("ca-bootstrap", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
         let cfg: [String: Any] = ["mitm": ["enabled": true,
                                            "hostname": ["spike.example.com"]]]
         let certURL = dir.appendingPathComponent("ca-cert.pem")
         let keyURL = dir.appendingPathComponent("ca-key.pem")
+        let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
+        MITMRuntimeCAKeychain.delete(account: account)
 
         let first = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
                                 caDirectory: dir, log: { _ in })
         check("CA 缺失时自动生成并可用", first.isActive,
               "\(first.issues.map(\.description))")
         check("证书已落盘", FileManager.default.fileExists(atPath: certURL.path))
-        check("私钥已落盘", FileManager.default.fileExists(atPath: keyURL.path))
-        let permissions = (try? FileManager.default
-            .attributesOfItem(atPath: keyURL.path)[.posixPermissions]) as? NSNumber
-        check("私钥权限 0600", permissions?.intValue == 0o600,
-              "\(String(describing: permissions))")
+        check("私钥不落盘", !FileManager.default.fileExists(atPath: keyURL.path))
+        let keyBefore = (try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil
+        check("私钥已进 Keychain", keyBefore?.isEmpty == false)
         let certBefore = try? Data(contentsOf: certURL)
 
         // 二次启动：直接复用，不重新生成（否则用户装好的信任会失效）
         let second = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
                                  caDirectory: dir, log: { _ in })
+        let keyAgain = (try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil
         check("二次启动复用已有 CA",
               second.isActive && (try? Data(contentsOf: certURL)) == certBefore)
+        check("二次启动复用同一把私钥", keyAgain == keyBefore)
 
-        // 只剩证书：必须整对重生成，不能拿旧证书配新私钥
-        try? FileManager.default.removeItem(at: keyURL)
+        // Keychain 私钥丢失：不能拿旧证书配新私钥，必须整对重生成
+        MITMRuntimeCAKeychain.delete(account: account)
         let third = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
                                 caDirectory: dir, log: { _ in })
         check("私钥缺失时整对重新生成",
               third.isActive && (try? Data(contentsOf: certURL)) != certBefore)
-        check("重新生成后私钥存在",
-              FileManager.default.fileExists(atPath: keyURL.path))
+        check("重新生成后私钥回到 Keychain",
+              ((try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil)?.isEmpty == false)
+        check("重新生成后私钥仍不落盘",
+              !FileManager.default.fileExists(atPath: keyURL.path))
+
+        // 旧版本升级：私钥在文件里 → 迁进 Keychain 并删文件，CA 不变
+        let certMigrated = try? Data(contentsOf: certURL)
+        let keyPEM = (try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil
+        if let keyPEM {
+            try? keyPEM.write(to: keyURL)
+        }
+        MITMRuntimeCAKeychain.delete(account: account)
+        let fourth = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: nil,
+                                 caDirectory: dir, log: { _ in })
+        check("旧私钥文件迁移后 CA 不变",
+              fourth.isActive && (try? Data(contentsOf: certURL)) == certMigrated)
+        check("迁移后私钥文件已删除",
+              !FileManager.default.fileExists(atPath: keyURL.path))
+        check("迁移后私钥在 Keychain",
+              ((try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil) == keyPEM)
+
+        MITMRuntimeCAKeychain.delete(account: account)
     }
 
     private static func testDecision(workspace: Workspace,

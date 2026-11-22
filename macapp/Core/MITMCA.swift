@@ -51,12 +51,6 @@ enum MITMCA {
             .appendingPathComponent("ca-cert.pem")
     }
 
-    /// 私钥路径。App 只做存在性检查，绝不读取内容。
-    static var privateKeyURL: URL? {
-        SharedStore.dataDirectory?
-            .appendingPathComponent("mitm", isDirectory: true)
-            .appendingPathComponent("ca-key.pem")
-    }
 
     // MARK: - 状态
 
@@ -105,10 +99,6 @@ enum MITMCA {
         else {
             throw MITMCAError.notGenerated
         }
-        // 私钥缺失说明 NE 只写了一半，装一个没有私钥的 CA 没有意义。
-        if let keyURL = privateKeyURL, !FileManager.default.fileExists(atPath: keyURL.path) {
-            throw MITMCAError.missingPrivateKey
-        }
         try runSecurity(["add-trusted-cert", "-r", "trustRoot", url.path])
         guard status() == .trusted else {
             throw MITMCAError.notEffective
@@ -147,7 +137,6 @@ enum MITMCA {
 
 enum MITMCAError: LocalizedError {
     case notGenerated
-    case missingPrivateKey
     case notEffective
     case stillTrusted
     case commandFailed(Int32, String)
@@ -156,8 +145,6 @@ enum MITMCAError: LocalizedError {
         switch self {
         case .notGenerated:
             return "还没有 CA 证书。请先启用 MITM 并连接一次隧道，NE 会生成证书。"
-        case .missingPrivateKey:
-            return "CA 私钥缺失，证书不完整。删掉证书后重新连接隧道让 NE 重新生成。"
         case .notEffective:
             return "已执行安装命令，但证书仍未进入信任域。请检查系统弹窗是否被取消。"
         case .stillTrusted:

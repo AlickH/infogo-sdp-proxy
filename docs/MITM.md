@@ -278,7 +278,7 @@ MITM 之后，每条 HTTP 事务都要能回答“这条请求走哪个出口”
 ### 4.6 安全底线
 
 - 上游证书必须校验；不提供 `skip-server-cert-verify`。
-- CA 私钥进 Keychain；不写日志、不进网络、不导出。
+- CA 私钥进 Keychain（NE 自动生成的 CA；显式 `ca-key-path` 时由用户自行管理文件）；不写日志、不进网络、不导出。证书 PEM 是公开材料，留在共享容器里供用户安装信任。
 - 抓包 body 默认关闭；开启后脱敏、截断、限容量。
 - CA 未信任时 MITM 关闭并暴露状态，不能假装工作。
 - rewrite/filter 规则加载时校验；非法正则不能静默跳过。
@@ -368,7 +368,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | `MITMRuntime.decideInterception` | `MSG_PEEK` 读 ClientHello 后裁决：只支持 h2 / 带 ECH / 无 SNI / SNI 不在名单 / 非 TLS / 无首包，全部**透传且不消费字节** | `run-mitm-datapath-selftest.sh`（裁决 14 项） |
 | 抓包会话接线 | 运行时按 `capture` 配置开会话目录（先清过期会话）、body/头 store 建在会话目录下；事务收尾后整条记录交给 `CaptureRecorder` | datapath 自检通过 `CaptureReader` 读回记录/body/头/meta.json |
 | 上游信任根 | `mitm.upstream-ca-path`：显式信任自签/内网上游的根（链校验与主机名校验照常），**不提供 skip-verify**；`BoringTLSOptions.rootCADER` + `MITMTLSCertificateDERFromPEM` | datapath 50 项（含自签源站直连握手）；VM 端到端 |
-| CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时，用共享容器的 `mitm/` 目录自动生成 CA（私钥 0600）；半边缺失时整对重生成 | datapath 自检 7 项（生成/复用/重生成/权限） |
+| CA 自举 | NE 在 `mitm.enabled` 且没有显式 CA 路径时自动生成 CA：证书 PEM 落共享容器，私钥进 NE 自己的 Keychain（不落盘）；旧版本的 `ca-key.pem` 首次启动迁入 Keychain 并删除；半边缺失时整对重生成 | datapath 自检 12 项（生成/复用/Keychain/迁移/重生成） |
 | 证书安装引导 | 主 App `MITMCA`：读共享容器的证书、查用户信任域、`security add-trusted-cert` 安装/移除；设置页有状态与按钮 | `xcodebuild` 通过（SDP + SDPNE） |
 | 抓包页 | 主 App `CapturePane`：会话选择、记录列表、详情（头/body/规则/耗时）、打开目录、导出 HAR；设置页入口 | `xcodebuild` 通过；HAR 导出走读侧 API，datapath 自检断言导出行数与 body |
 | 改写规则配置 | 设置页 JSON 编辑器 → `MITMSettings.parseRewrites()` 校验（JSON 结构 + 正则合法性）→ 写 `ne-config.json` 的 `rewrite` | 构建通过；解析失败不下发、界面报错 |
@@ -377,7 +377,7 @@ UA/URL-REGEX；h2、会话、重写按阶段加。
 | 请求级换出口 | URL/UA 规则命中的策略传上游工厂：`DIRECT` 强制直连，代理名按 `DialerRegistry` / `openUpstream` 解析；解析不到回退连接默认并记日志 | datapath 自检：规则 `DIRECT` 传到工厂的断言 |
 | 改写执行 | `Map Local → URL 改写 → 请求头改写` 在建连前执行；响应头改写重编码响应头；事务记录反映改写后的实际目标 | datapath 自检：源站回显改写后的路径/请求头、客户端看到改写的响应头、Map Local 不建上游连接 |
 | CA 与私钥匹配校验 | `MITMTLSCreateServerFromPEM` 用 `X509_check_private_key` 拒绝错配的 CA（否则要等第一次握手才发现） | 自检运行时可用性断言 |
-| `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | 同上（尚未在真实工程构建/真机验证） |
+| `StreamProxyEngine` 接入 | `handleSocks` 在「回 SOCKS 成功之后、任何拨号之前」判定 MITM；命中则由拦截器接管，上游走 `DirectEgress` 或原生拨号器 | VM 端到端 59 项通过（真实工程 xcodebuild + 起隧道，见下文）；真机（非 VM）待验证 |
 | `MergedProvider` 接入 | 启动与热更新各创建一次 `MITMRuntime` 并注入共享流式引擎；state.json 增加 `mitm` 状态（active / transactions / issues） | 同上 |
 | `ne/Capture/CaptureReader.swift` | 读侧：按记录读回头/body 详情，供会话浏览与 HAR 导出；坏文件跳过不拖垮整表 | 同上（写入→读回→导出闭环） |
 | `ne/MITM/MITMConfig.swift` | `mitm` 配置解析与校验：host list、h2、QUIC 阻断、capture override；空 hostname / 非法条目 / 类型错误全部报出 | `run-mitm-selftest.sh`（配置解析 20 项） |
@@ -444,7 +444,7 @@ TLS 桥的实测结论（2026-11-18）：
 | `MergedProvider` | 起 `MITMCoordinator`；CA/配置热更新；状态上报 |
 | `HTTP2Client` | 抽出 HPACK/帧共享；h2 服务端另写；上游 h2 后续 |
 | `HTTP2TLS.mm` | 拆连接/会话；加服务端；支持 over-stream |
-| `project.yml` | 新增文件同步到 NE target；Keychain access group 同步到 App/NE；验证两个 target 编译 |
+| `project.yml` | 新增文件同步到 NE target；不需要共享 Keychain access group（CA 私钥只由 NE 读写，App 只读证书文件）；验证两个 target 编译 |
 
 ### 5.4 依赖方向
 
@@ -550,11 +550,12 @@ struct CaptureSession {
 
 **CA**
 
-- 主 App 生成 CA（EC P-256），私钥进 Keychain（App 与 NE 共享 access group）；
-  证书写 App Group 供安装。
+- NE 生成 CA（EC P-256）：证书 PEM 写 App Group 供安装，私钥进 NE 自己的
+  Keychain（不共享 access group、不落盘；旧版本的 `ca-key.pem` 首次启动迁移）。
 - macOS 安装/信任需要用户确认；不静默改系统信任，不做 admin 提权脚本。
-- 主 App 负责安装/信任检查，并把 `caTrusted` 写入共享状态；NE 只读私钥和
-  这个状态，不自行弹窗或改信任设置。
+- 主 App 负责安装/信任检查，并把 `caTrusted` 写入共享状态；NE 只读自己的
+  Keychain 和这个状态，不自行弹窗或改信任设置。App 不读私钥、也不检查私钥
+  文件（私钥只在 NE 的 Keychain 里）；证书文件在就允许安装。
 - CA 未信任：不启用 MITM，流量按原路径透传，UI 明确提示。
 - 轮换：新 CA → 清 leaf 缓存 → 提示用户重新信任 → 删除旧信任。
 - 首期 Keychain 软件密钥；Secure Enclave 作为后续加固。
@@ -564,7 +565,7 @@ struct CaptureSession {
 - 每个 host 一张证书；SAN 为 DNS 或 IP；EKU serverAuth；ECDSA-SHA256。
 - 只保留一把 leaf 私钥（按 CA/安装），证书按 host 缓存（LRU）。
   复用一把 key 降低握手 CPU，但泄露会影响所有 host；这是明确的取舍。
-  leaf 私钥与 CA 一起存 Keychain，NE 只在内存使用。
+  leaf 私钥只存在内存，不落盘；CA 私钥在 NE 的 Keychain。
 - 证书链：leaf + CA；有效期 30–365 天；序列号随机。
 - host 规范化：小写、去尾点、IDN punycode。
 
@@ -1209,12 +1210,12 @@ VM 里踩到并修掉的产品 bug：
 **ECDSA 证书握手直接 alert handshake_failure**，测试源站改用 RSA 2048 + TLS1.2；
 每次跑必须重建 PKI（证书 SAN 要跟当次测试域名一致）且用新域名（清不了 DNS 缓存）。
 
-**数据面接入的验证边界（2026-11-21）**
+**数据面接入的验证边界（2026-11-22）**
 
-- 全量 SDPNE 源码（229 个已登记 .swift + 新增 2 个）用 `swiftc -typecheck` 通过：
-  `-DBORING_TLS -import-objc-header ne/bridge.h -Ine -F SDPTransport -F Tsbridge`；
-- 但这只是类型检查：**尚未在真实工程里 xcodebuild，也没有真机/NE 冒烟**。
-  真实验收要等合并登记后再做（构建两个 target + 起隧道 + 浏览器访问 https 站点）。
+- VM 里用真实工程 `xcodebuild` 构建 SDP + SDPNE，装上 dev 签名 App 并起隧道，
+  上述 59 项通过（见上一节的 VM 端到端验收）；
+- **真机（非 VM）尚未做长期验证**：睡眠/唤醒、Wi-Fi ↔ 有线切换、真实宿主上的
+  并发与内存，仍需按 `docs/SHIPPING.md` 的真机清单走一遍。
 
 **工程文件**
 

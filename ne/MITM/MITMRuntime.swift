@@ -1,12 +1,13 @@
 import Foundation
+import Security
 
 /// MITM 子系统的运行时：把配置、CA、TLS 服务端、抓包存储组装成数据面可用的对象。
 ///
 /// ## 谁是唯一的写者
 ///
-/// 主 App 负责生成 CA 并写进共享容器（PEM 文件，权限 0600），同时也把
-/// `ne-config.json` 里的 `mitm` / `capture` / `rewrite` 段写好。NE 只读：
-/// 这里不生成证书、不弹窗、不改系统信任。
+/// 主 App 把 `ne-config.json` 里的 `mitm` / `capture` / `rewrite` 段写好，
+/// NE 只读。CA 由 NE 在首次启用时自举：证书（公开材料）落共享容器供用户
+/// 安装信任，私钥进 Keychain、不落盘。NE 不弹窗、不改系统信任。
 ///
 /// ## 为什么运行时失败要“降级成关闭”而不是报错中断
 ///
@@ -106,12 +107,16 @@ final class MITMRuntime: @unchecked Sendable {
                 caPathUsed = certPath
             } else if let caDirectory {
                 let certURL = caDirectory.appendingPathComponent("ca-cert.pem")
-                let keyURL = caDirectory.appendingPathComponent("ca-key.pem")
-                Self.ensureCA(certURL: certURL, keyURL: keyURL,
-                              issues: &issues, log: log)
-                server = Self.loadServer(certPath: certURL.path, keyPath: keyURL.path,
-                                         issues: &issues, log: log)
-                caPathUsed = certURL.path
+                let legacyKeyURL = caDirectory.appendingPathComponent("ca-key.pem")
+                if let keyPEM = Self.ensureCA(certURL: certURL,
+                                              legacyKeyURL: legacyKeyURL,
+                                              issues: &issues, log: log),
+                   let certPEM = try? Data(contentsOf: certURL) {
+                    server = Self.loadServer(certPEM: certPEM, keyPEM: keyPEM,
+                                             label: certURL.path,
+                                             issues: &issues)
+                    caPathUsed = certURL.path
+                }
             } else {
                 issues.append(.error("mitm.ca-cert-path",
                                      "MITM 已启用但既没有 CA 路径也没有可用目录；MITM 不会生效"))
@@ -313,30 +318,65 @@ final class MITMRuntime: @unchecked Sendable {
 
     // MARK: - CA 加载
 
-    /// 确保证书与私钥都存在；缺失时生成一对（权限 0600）。
+    /// 确保证书与私钥都存在；返回私钥 PEM（自动生成时私钥进 Keychain）。
     ///
     /// 只补缺失的那一半会得到不匹配的 CA（证书和私钥来自两次生成），所以
     /// 任一侧缺失都必须整对重新生成；外层用 `X509_check_private_key` 校验，
     /// 错配会明确报错而不是等握手失败。
-    private static func ensureCA(certURL: URL, keyURL: URL,
+    ///
+    /// 自动路径的私钥**不落盘**：证书是公开材料，留在文件里供用户安装信任；
+    /// 私钥放 Keychain。旧版本写在共享容器里的 `ca-key.pem` 会在首次启动时
+    /// 迁进 Keychain 并删除文件，保证已安装的信任不失效。显式配置
+    /// `ca-key-path` 时仍按文件读取（由用户自己管理）。
+    private static func ensureCA(certURL: URL, legacyKeyURL: URL,
                                  issues: inout [ConfigIssue],
-                                 log: @Sendable (String) -> Void) {
+                                 log: @Sendable (String) -> Void) -> Data? {
         let fm = FileManager.default
+        let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
         let hasCert = fm.fileExists(atPath: certURL.path)
-        let hasKey = fm.fileExists(atPath: keyURL.path)
-        if hasCert && hasKey { return }
-        if hasCert != hasKey {
-            log("CA 只剩一半（证书 \(hasCert) / 私钥 \(hasKey)），重新生成一对")
-            try? fm.removeItem(at: certURL)
-            try? fm.removeItem(at: keyURL)
+
+        let storedKey: Data?
+        switch MITMRuntimeCAKeychain.load(account: account) {
+        case .success(let data):
+            storedKey = data
+        case .failure(let error):
+            issues.append(.error("mitm.ca-keychain",
+                                 "读取 CA 私钥失败（Keychain）：\(error.localizedDescription)"))
+            return nil
         }
+
+        if hasCert, let storedKey { return storedKey }
+
+        // 旧版本把私钥写在共享容器：迁进 Keychain 后删文件，不改变 CA。
+        if hasCert, storedKey == nil, fm.fileExists(atPath: legacyKeyURL.path) {
+            if let data = try? Data(contentsOf: legacyKeyURL), !data.isEmpty {
+                do {
+                    try MITMRuntimeCAKeychain.save(data, account: account)
+                    try? fm.removeItem(at: legacyKeyURL)
+                    log("CA 私钥已从文件迁入 Keychain")
+                    return data
+                } catch {
+                    issues.append(.error("mitm.ca-keychain",
+                                         "CA 私钥迁入 Keychain 失败：\(error.localizedDescription)"))
+                    return nil
+                }
+            }
+        }
+
+        if hasCert || storedKey != nil {
+            log("CA 不完整（证书 \(hasCert) / Keychain 私钥 \(storedKey != nil)），重新生成一对")
+        }
+        MITMRuntimeCAKeychain.delete(account: account)
+        try? fm.removeItem(at: certURL)
+        try? fm.removeItem(at: legacyKeyURL)
+
         var error: NSError?
         guard let generated = MITMTLSGenerateCA(&error) as? [String: Data],
               let certPEM = generated["certPEM"],
               let keyDER = generated["keyDER"] else {
             issues.append(.error("mitm.ca-cert-path",
                                  "CA 生成失败：\(error?.localizedDescription ?? "unknown")"))
-            return
+            return nil
         }
         // i2d_PrivateKey 对 EC 私钥输出 SEC1。
         let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
@@ -346,13 +386,16 @@ final class MITMRuntime: @unchecked Sendable {
             try fm.createDirectory(at: certURL.deletingLastPathComponent(),
                                    withIntermediateDirectories: true,
                                    attributes: [.posixPermissions: 0o700])
-            try certPEM.write(to: certURL)
-            try keyPEM.write(to: keyURL)
-            // 私钥必须只有当前用户可读。
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
-            log("已生成 MITM CA：\(certURL.path)")
+            try certPEM.write(to: certURL, options: .atomic)
+            try MITMRuntimeCAKeychain.save(keyPEM, account: account)
+            log("已生成 MITM CA（私钥在 Keychain）：\(certURL.path)")
+            return keyPEM
         } catch {
-            issues.append(.error("mitm.ca-cert-path", "CA 落盘失败：\(error.localizedDescription)"))
+            issues.append(.error("mitm.ca-cert-path", "CA 保存失败：\(error.localizedDescription)"))
+            // 不留半个 CA：证书和刚写入的 Keychain 项一起撤销。
+            try? fm.removeItem(at: certURL)
+            MITMRuntimeCAKeychain.delete(account: account)
+            return nil
         }
     }
 
@@ -364,18 +407,92 @@ final class MITMRuntime: @unchecked Sendable {
             issues.append(.error("mitm.ca-cert-path", "不是文件路径：\(certPath)"))
             return nil
         }
-        guard let certPEM = try? Data(contentsOf: URL(fileURLWithPath: certPath)),
+        guard let certPEM = try? Data(contentsOf: url),
               let keyPEM = try? Data(contentsOf: URL(fileURLWithPath: keyPath)) else {
             issues.append(.error("mitm.ca-cert-path",
                                  "读取 CA 失败（证书：\(certPath)，私钥：\(keyPath)）"))
             return nil
         }
+        return loadServer(certPEM: certPEM, keyPEM: keyPEM,
+                          label: "\(certPath) + \(keyPath)", issues: &issues)
+    }
+
+    private static func loadServer(certPEM: Data, keyPEM: Data, label: String,
+                                   issues: inout [ConfigIssue]) -> UnsafeMutableRawPointer? {
         var error: NSError?
         let server = MITMTLSCreateServerFromPEM(certPEM, keyPEM, &error)
         if server == nil {
             issues.append(.error("mitm.ca-cert-path",
-                                 "CA 无法用于 MITM：\(error?.localizedDescription ?? "unknown")"))
+                                 "CA 无法用于 MITM（\(label)）：\(error?.localizedDescription ?? "unknown")"))
         }
         return server
+    }
+}
+
+/// 自动生成的 MITM CA 私钥在 Keychain 里的存取。
+///
+/// 为什么放 Keychain 而不是文件：私钥泄露可以伪造任意站点证书；共享容器
+/// 里的 0600 文件只做到「同用户可读」，没有 Keychain 的访问控制。证书本身
+/// 是公开材料，仍以 PEM 文件留在共享容器里供用户安装信任。
+///
+/// account 用证书文件路径：同一份 CA 目录对应同一把钥匙；自检用临时目录
+/// 时也不会碰到用户真实的 CA。
+enum MITMRuntimeCAKeychain {
+    static let service = "com.alick.sdp.mitm.ca"
+
+    static func account(forCertificate certURL: URL) -> String {
+        certURL.standardizedFileURL.path
+    }
+
+    static func load(account: String) -> Result<Data?, Error> {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return .success(nil) }
+        guard status == errSecSuccess else {
+            return .failure(error(status))
+        }
+        guard let data = item as? Data, !data.isEmpty else {
+            return .failure(NSError(
+                domain: NSOSStatusErrorDomain, code: Int(errSecDecode),
+                userInfo: [NSLocalizedDescriptionKey: "Keychain 返回的私钥为空"]))
+        }
+        return .success(data)
+    }
+
+    static func save(_ keyPEM: Data, account: String) throws {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = keyPEM
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw error(status) }
+    }
+
+    static func delete(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private static func error(_ status: OSStatus) -> NSError {
+        let text = SecCopyErrorMessageString(status, nil) as String?
+            ?? "OSStatus \(status)"
+        return NSError(domain: NSOSStatusErrorDomain, code: Int(status),
+                       userInfo: [NSLocalizedDescriptionKey: text])
     }
 }
