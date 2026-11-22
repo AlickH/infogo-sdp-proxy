@@ -30,18 +30,23 @@ final class MITMRuntime: @unchecked Sendable {
     private let tlsServer: UnsafeMutableRawPointer?
     /// 抓包落盘根目录（会话目录在它下面）。nil 表示不抓 body/头。
     private let sessionsRoot: URL?
-    /// 进行中的磁盘抓包会话。capture.enabled 时在初始化里自动开一个。
-    private let captureRecorder: CaptureRecorder?
+    /// 进行中的磁盘抓包会话。`capture.enabled` 时在初始化里自动开一个；
+    /// 运行中也可以由 App 的「开始/停止抓包」显式开关。
+    private var captureRecorder: CaptureRecorder?
     /// 当前会话目录（`<sessionsRoot>/<name>`），供自检与 UI 展示。
-    let captureSessionDirectory: URL?
+    private(set) var captureSessionDirectory: URL?
+    /// 当前会话名。限额到点后 recorder 会自己收尾，这里在下一次查询时清空。
+    private var activeCaptureName: String?
+    /// 会话启停与 `intercept` 的快照读取共用一把锁。
+    private let captureLock = NSLock()
     /// 自检/自签源站才允许跳过上游证书校验。生产路径必须是 false。
     private let skipUpstreamVerify: Bool
     /// 上游信任根（DER）；nil 用系统信任库。
     private let upstreamRootCA: Data?
     /// NE 实际使用的 CA 证书 PEM 路径（App 读它来引导安装）。
     let caCertificatePath: String?
-    private let bodyStore: BodyStore?
-    private let headerStore: HeaderStore?
+    private var bodyStore: BodyStore?
+    private var headerStore: HeaderStore?
     private let log: @Sendable (String) -> Void
 
     /// 配置问题，原样交给主 App 展示。
@@ -125,38 +130,14 @@ final class MITMRuntime: @unchecked Sendable {
         self.tlsServer = server
         self.caCertificatePath = caPathUsed
 
-        // 抓包：显式开启才落盘。顺序很重要——先开会话拿到目录，body/头
-        // 的 store 再建在该会话目录下，这样「按会话浏览/删除」是一个整体。
-        var recorder: CaptureRecorder?
-        var sessionDirectory: URL?
-        var bodyStore: BodyStore?
-        var headerStore: HeaderStore?
-        if let sessionsRoot, capture.enabled {
-            // 先清过期会话（按会话名里的时间判断，不依赖目录 mtime）。
-            _ = CaptureRecorder.purgeOldSessions(root: sessionsRoot,
-                                                 keepingDays: capture.retentionDays)
-            let created = CaptureRecorder(root: sessionsRoot, filter: capture.filter)
-            if let meta = try? created.start(limits: capture.limits) {
-                recorder = created
-                let dir = sessionsRoot.appendingPathComponent(meta.name)
-                sessionDirectory = dir
-                if capture.isBodyCaptureEnabled {
-                    bodyStore = BodyStore(root: dir.appendingPathComponent("bodies"),
-                                          limits: capture.bodyLimits)
-                }
-                if capture.isHeaderCaptureEnabled {
-                    headerStore = HeaderStore(root: dir.appendingPathComponent("headers"),
-                                              policy: capture.headerPolicy)
-                }
-                log("抓包会话已开始：\(meta.name)")
-            } else {
-                issues.append(.error("capture.enabled", "抓包会话目录创建失败；本次只保留内存记录"))
-            }
-        }
-        self.captureRecorder = recorder
-        self.captureSessionDirectory = sessionDirectory
-        self.bodyStore = bodyStore
-        self.headerStore = headerStore
+        // 抓包：显式开启才在启动时自动开会话。顺序很重要——先开会话拿到
+        // 目录，body/头 store 再建在该会话目录下，这样「按会话浏览/删除」
+        // 是一个整体。运行中的手动启停见 startCaptureSession/stopCaptureSession。
+        self.captureRecorder = nil
+        self.captureSessionDirectory = nil
+        self.activeCaptureName = nil
+        self.bodyStore = nil
+        self.headerStore = nil
         self.skipUpstreamVerify = skipUpstreamVerify
         // 上游信任根：显式信任指定 CA，而不是 skip-verify。
         var rootCA: Data?
@@ -182,12 +163,99 @@ final class MITMRuntime: @unchecked Sendable {
         }
         log(server != nil ? "MITM 已启用（\(mitm.hostname.count) 条解密规则）"
                           : "MITM 未启用")
+        if capture.enabled {
+            _ = startCaptureSession()
+        }
     }
 
     deinit {
         // 会话在隧道停止时收尾：写最终 meta.json（结束原因 stopped）。
-        captureRecorder?.stop()
+        _ = captureRecorder?.stop()
         if let tlsServer { MITMTLSFreeServer(tlsServer) }
+    }
+
+    // MARK: - 抓包会话
+
+    /// 当前活动会话名；nil 表示没有在抓包。
+    var activeCaptureSession: String? {
+        captureLock.lock(); defer { captureLock.unlock() }
+        clearCaptureIfEndedLocked()
+        return activeCaptureName
+    }
+
+    /// 显式开始一个落盘会话。已经在抓包时返回当前会话名（幂等）。
+    ///
+    /// 与初始化时的自动开始共用同一套目录/存储创建逻辑；限额、过滤器仍
+    /// 来自 `ne-config.json` 的 `capture` 段（设置页的抓包开关只决定
+    /// 启动时是否自动开，以及在开关里下发哪些 body/header 限额）。
+    @discardableResult
+    func startCaptureSession() -> String? {
+        captureLock.lock(); defer { captureLock.unlock() }
+        clearCaptureIfEndedLocked()
+        if let activeCaptureName { return activeCaptureName }
+        guard let created = makeCaptureSession() else {
+            log("抓包会话目录创建失败；本次只保留内存记录")
+            return nil
+        }
+        captureRecorder = created.recorder
+        captureSessionDirectory = created.directory
+        bodyStore = created.bodyStore
+        headerStore = created.headerStore
+        activeCaptureName = created.name
+        log("抓包会话已开始：\(created.name)")
+        return created.name
+    }
+
+    /// 结束当前会话并写最终 meta.json。没有活动会话时是幂等的。
+    @discardableResult
+    func stopCaptureSession(reason: CaptureEndReason = .stopped) -> String? {
+        captureLock.lock(); defer { captureLock.unlock() }
+        guard let name = activeCaptureName else { return nil }
+        _ = captureRecorder?.stop(reason: reason)
+        captureRecorder = nil
+        captureSessionDirectory = nil
+        bodyStore = nil
+        headerStore = nil
+        activeCaptureName = nil
+        log("抓包会话已结束：\(name)")
+        return name
+    }
+
+    /// 限额到点后 recorder 会自己收尾；把 runtime 侧的引用一起清掉，
+    /// 否则界面会一直显示「正在抓包」，下一次 start 也会被旧名字挡住。
+    private func clearCaptureIfEndedLocked() {
+        guard activeCaptureName != nil, captureRecorder?.current == nil else { return }
+        captureRecorder = nil
+        captureSessionDirectory = nil
+        bodyStore = nil
+        headerStore = nil
+        activeCaptureName = nil
+    }
+
+    private func makeCaptureSession()
+        -> (recorder: CaptureRecorder, directory: URL,
+            bodyStore: BodyStore?, headerStore: HeaderStore?, name: String)? {
+        guard let sessionsRoot else { return nil }
+        // 先清过期会话（按会话名里的时间判断，不依赖目录 mtime）。
+        _ = CaptureRecorder.purgeOldSessions(root: sessionsRoot,
+                                             keepingDays: capture.retentionDays)
+        let recorder = CaptureRecorder(root: sessionsRoot, filter: capture.filter)
+        guard let meta = try? recorder.start(limits: capture.limits) else { return nil }
+        let dir = sessionsRoot.appendingPathComponent(meta.name)
+        let bodies = capture.isBodyCaptureEnabled
+            ? BodyStore(root: dir.appendingPathComponent("bodies"),
+                        limits: capture.bodyLimits) : nil
+        let headers = capture.isHeaderCaptureEnabled
+            ? HeaderStore(root: dir.appendingPathComponent("headers"),
+                          policy: capture.headerPolicy) : nil
+        return (recorder, dir, bodies, headers, meta.name)
+    }
+
+    /// 数据面在连接开始时取一次快照：会话中途被停止/重开时，已经在跑的
+    /// 连接继续写完旧会话，不会把记录混到新目录。
+    private func captureSnapshot() -> (CaptureRecorder?, BodyStore?, HeaderStore?) {
+        captureLock.lock(); defer { captureLock.unlock() }
+        return (captureRecorder, bodyStore, headerStore)
     }
 
     // MARK: - 数据面
@@ -299,14 +367,15 @@ final class MITMRuntime: @unchecked Sendable {
                    dialUpstream: @escaping @Sendable (String, UInt16,
                                                        String?) async throws -> ProxyStream) async -> Bool {
         guard let tlsServer else { return false }
+        let capture = captureSnapshot()
         let context = MITMInterceptor.Context(
             host: host,
             port: port,
             tlsServer: tlsServer,
             store: transactions,
-            bodyStore: bodyStore,
-            headerStore: headerStore,
-            capture: captureRecorder,
+            bodyStore: capture.1,
+            headerStore: capture.2,
+            capture: capture.0,
             rewrites: rewriteRules,
             upstreamRootCA: upstreamRootCA,
             rules: httpRules,

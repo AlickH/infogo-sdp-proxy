@@ -110,8 +110,18 @@ final class CaptureRecorder: @unchecked Sendable {
         guard let valid = limits.validated() else { throw CaptureError.invalidLimits }
         stop()
         let now = clock()
-        let name = Self.sessionName(now)
-        let dir = root.appendingPathComponent(name, isDirectory: true)
+        // 会话名精确到秒。手动「停止 → 开始」或配置热更新可能在同一秒内
+        // 再开一个；直接复用同名目录会把上一次的 meta 覆盖掉，所以这里
+        // 加序号后缀，时间前缀仍供 purgeOldSessions 解析。
+        let base = Self.sessionName(now)
+        var name = base
+        var dir = root.appendingPathComponent(name, isDirectory: true)
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: dir.path) {
+            name = "\(base)-\(suffix)"
+            dir = root.appendingPathComponent(name, isDirectory: true)
+            suffix += 1
+        }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         let session = CaptureSessionMeta(name: name, startedAt: now, limits: valid)
@@ -374,11 +384,13 @@ extension CaptureRecorder {
 
     /// 从会话名解析开始时间；不是合法会话名返回 nil（不碰用户其它目录）。
     static func sessionDate(from name: String) -> Date? {
+        // 名字可能带 `-2` 后缀（同秒内多次开始）；只取时间前缀。
+        guard name.count >= 19 else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd-HHmmss"
         // 会话目录名不带时区，按本机时区解析——与创建时用的是同一套。
         formatter.timeZone = TimeZone.current
-        return formatter.date(from: name)
+        return formatter.date(from: String(name.prefix(19)))
     }
 }

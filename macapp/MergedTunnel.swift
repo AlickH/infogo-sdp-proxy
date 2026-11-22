@@ -461,6 +461,29 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 抓包会话的运行时启停：`capture-start` / `capture-stop` / `capture-status`。
+    ///
+    /// 走 provider message 而不是写配置 + 热更新：后者会重建引擎/网络设置，
+    /// 为了开关抓包不值得。回调是扩展返回的 JSON 原文，隧道没连时回调 nil。
+    static func captureCommand(_ body: String,
+                               completion: @escaping (String?) -> Void) {
+        nonisolated(unsafe) let reply = completion
+        NETunnelProviderManager.loadAllFromPreferences { managers, _ in
+            guard let mgr = managers?.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?
+                    .providerBundleIdentifier == extensionID
+            }), let session = mgr.connection as? NETunnelProviderSession,
+               mgr.connection.status == .connected else {
+                DispatchQueue.main.async { reply(nil) }
+                return
+            }
+            try? session.sendProviderMessage(Data(body.utf8)) { data in
+                let text = data.flatMap { String(data: $0, encoding: .utf8) }
+                DispatchQueue.main.async { reply(text) }
+            }
+        }
+    }
+
     /// 查询规则命中次数（规则原文 → 次数）。隧道没连时回调空字典。
     ///
     /// 计数存在 NE 进程里，一直累计；只有 `resetRuleHits()` 才清零，

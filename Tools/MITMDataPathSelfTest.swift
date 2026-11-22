@@ -315,6 +315,7 @@ struct MITMDataPathSelfTest {
         print("== 接管裁决（MSG_PEEK，不消费字节） ==")
         testDecision(workspace: workspace, certPath: trustPath, keyPath: keyPEMPath)
         testCABootstrap(workspace: workspace)
+        testCaptureLifecycle(workspace: workspace)
 
         print("")
         print(failed == 0 ? "全部通过（\(passed)）" : "失败 \(failed) / 通过 \(passed)")
@@ -767,6 +768,60 @@ print(json.dumps(out))
               ((try? MITMRuntimeCAKeychain.load(account: account).get()) ?? nil) == keyPEM)
 
         MITMRuntimeCAKeychain.delete(account: account)
+    }
+
+    // MARK: - 抓包会话启停
+
+    /// 抓包不再只能「随隧道启动自动开始」：运行时可以显式开/停，且同秒内
+    /// 再次开始不会覆盖上一个会话的 meta。
+    private static func testCaptureLifecycle(workspace: Workspace) {
+        print("== 抓包会话运行时启停 ==")
+        let root = workspace.root
+            .appendingPathComponent("capture-lifecycle/sessions", isDirectory: true)
+        try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+        let cfg: [String: Any] = [
+            "mitm": ["enabled": false],
+            "capture": [
+                "enabled": true,
+                "limits": ["seconds": 60, "requests": 5, "bytes": 1_048_576],
+                "bodies": ["enabled": true, "single-body": 4096,
+                           "session-total": 32768],
+                "headers": ["enabled": true],
+                "retention-days": 1,
+            ],
+        ]
+        let runtime = MITMRuntime(cfg: cfg, ruleLines: [], sessionsRoot: root,
+                                  caDirectory: nil, log: { _ in })
+        let first = runtime.activeCaptureSession
+        let firstDir = runtime.captureSessionDirectory
+        check("启动时自动开会话", first != nil)
+        check("会话目录存在", firstDir != nil)
+        guard let first else { return }
+
+        check("重复开始是幂等的", runtime.startCaptureSession() == first)
+        check("停止返回会话名", runtime.stopCaptureSession() == first)
+        check("停止后无活动会话", runtime.activeCaptureSession == nil)
+        check("停止后目录字段清空", runtime.captureSessionDirectory == nil)
+        check("停止后 meta 有结束原因", metaEnded(firstDir))
+
+        // 同秒内再开：名字必须不同，不能覆盖上一个会话。
+        let second = runtime.startCaptureSession()
+        check("再次开始新会话", second != nil && second != first)
+        check("新会话目录不同", runtime.captureSessionDirectory != firstDir)
+        if let second {
+            check("新会话目录存在", FileManager.default.fileExists(
+                atPath: root.appendingPathComponent(second).path))
+            check("旧会话 meta 未被覆盖", metaEnded(firstDir))
+        }
+        _ = runtime.stopCaptureSession()
+    }
+
+    private static func metaEnded(_ dir: URL?) -> Bool {
+        guard let dir,
+              let data = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        return obj["endedAt"] != nil && obj["endReason"] != nil
     }
 
     private static func testDecision(workspace: Workspace,

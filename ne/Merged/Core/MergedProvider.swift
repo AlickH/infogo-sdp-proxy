@@ -403,6 +403,26 @@ final class MergedProvider: NEPacketTunnelProvider {
             completionHandler?(Data(json.utf8))
             return
         }
+        // 抓包会话的运行时启停。单独走消息，不复用 apply: 配置热更新——
+        // 后者会重建引擎/网络设置，为了开关抓包不值得。
+        if let text = String(data: messageData, encoding: .utf8) {
+            switch text {
+            case "capture-start":
+                let name = mitmRuntime?.startCaptureSession() ?? ""
+                completionHandler?(Self.jsonReply(["session": name]))
+                return
+            case "capture-stop":
+                _ = mitmRuntime?.stopCaptureSession()
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
+            case "capture-status":
+                let name = mitmRuntime?.activeCaptureSession ?? ""
+                completionHandler?(Self.jsonReply(["session": name]))
+                return
+            default:
+                break
+            }
+        }
         guard let d = dispatcher else { completionHandler?(nil); return }
         d.handleMessage(messageData) { reply in
             completionHandler?(reply)
@@ -411,6 +431,10 @@ final class MergedProvider: NEPacketTunnelProvider {
 
     private static let applyPrefix = "apply:"
     private static let statusCommand = "tunnel-status"
+
+    private static func jsonReply(_ dict: [String: Any]) -> Data {
+        (try? JSONSerialization.data(withJSONObject: dict)) ?? Data("{}".utf8)
+    }
 
     /// 隧道自述状态：UI 只读这个，不访问 NetworkExtension。
     private func statusJSON() -> String {

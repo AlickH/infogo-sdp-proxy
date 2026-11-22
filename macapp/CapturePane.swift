@@ -21,6 +21,8 @@ struct CapturePane: View {
     @State private var selection: Int?
     @State private var detail: CaptureDetail?
     @State private var notice: String?
+    @State private var capturing = false
+    @State private var captureBusy = false
 
     private var root: URL? {
         SharedStore.dataDirectory?.appendingPathComponent("mitm-capture", isDirectory: true)
@@ -47,7 +49,10 @@ struct CapturePane: View {
             }
         }
         .navigationTitle("解密抓包")
-        .onAppear { reloadSessions() }
+        .onAppear {
+            reloadSessions()
+            refreshCaptureStatus()
+        }
     }
 
     // MARK: - 顶部
@@ -73,6 +78,8 @@ struct CapturePane: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
+            Button(capturing ? "停止抓包" : "开始抓包") { toggleCapture() }
+                .disabled(captureBusy)
             Button("刷新") { reloadSessions() }
             Button("打开目录") { openSessionDirectory() }
                 .disabled(sessionDirectory == nil)
@@ -252,6 +259,48 @@ struct CapturePane: View {
     }
 
     // MARK: - 动作
+
+    // MARK: - 抓包会话启停
+
+    /// 进入页面时问一次扩展：是否有活动会话（隧道重启/限额结束都会变）。
+    private func refreshCaptureStatus() {
+        MergedTunnel.captureCommand("capture-status") { text in
+            capturing = !(Self.sessionName(from: text) ?? "").isEmpty
+        }
+    }
+
+    /// 运行时开始/停止一个落盘会话，不重连隧道，也不重建引擎。
+    private func toggleCapture() {
+        guard !captureBusy else { return }
+        captureBusy = true
+        let start = !capturing
+        MergedTunnel.captureCommand(start ? "capture-start" : "capture-stop") { text in
+            captureBusy = false
+            if start {
+                if let name = Self.sessionName(from: text), !name.isEmpty {
+                    capturing = true
+                    reloadSessions()
+                    sessionName = name
+                    loadRecords()
+                    notice = "正在抓包：\(name)"
+                } else {
+                    capturing = false
+                    notice = "抓包未开始：隧道未连接或会话目录不可用"
+                }
+            } else {
+                capturing = false
+                reloadSessions()
+                notice = "已停止抓包"
+            }
+        }
+    }
+
+    private static func sessionName(from text: String?) -> String? {
+        guard let text, let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = obj["session"] as? String else { return nil }
+        return name
+    }
 
     private func reloadSessions() {
         guard let root else {
