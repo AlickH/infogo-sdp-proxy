@@ -59,6 +59,10 @@ protocol ProxyDialer: AnyObject {
     /// 默认没有；有 UDP 的协议在自己的文件里实现。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport?
+
+    /// 可选：在一条已经到达本节点服务器的前置流上建立 UDP transport
+    /// （链式 UDP）。默认没有；实现它的协议负责在 base 上完成本协议握手。
+    func udpTransportOver(base: ProxyStream, queue: DispatchQueue) -> UDPFlowTransport?
 }
 
 extension ProxyDialer {
@@ -67,6 +71,9 @@ extension ProxyDialer {
 
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
+
+    func udpTransportOver(base: ProxyStream,
+                          queue: DispatchQueue) -> UDPFlowTransport? { nil }
 
     /// 默认不支持链式；实现 connectOver 的协议在自己的文件里覆盖成 true。
     var supportsChaining: Bool { false }
@@ -706,11 +713,33 @@ final class ChainedProxyDialer: ProxyDialer, ChainableDialer, ChainProbeDialer,
         }
     }
 
-    /// UDP 的链式转发没有实现：前置流是 TCP，而 QUIC/UDP 协议的数据面
-    /// 无法塞进它。明确丢弃（日志可查），不回退直连。
+    /// 链式 UDP：前置流到本节点服务器后，由内层协议在 base 上建立
+    /// UDP transport（目前 Trojan 的标准 TLS 路径支持）。内层不支持时
+    /// 明确丢弃，不回退直连。
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
-        Diag.log("proxy", "\(name) 的 UDP 不能链式转发（\(source)=\(target)），丢弃该 flow 而不是直连")
-        return nil
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var transport: UDPFlowTransport? }
+        let box = Box()
+        openBaseToServer(queue: queue, hop: ChainHop()) { [weak self] result in
+            guard let self else { sem.signal(); return }
+            switch result {
+            case .failure(let error):
+                Diag.log("proxy", "\(self.name) 链式 UDP 到服务器失败：\(error.localizedDescription)")
+                sem.signal()
+            case .success(let base):
+                if let transport = self.inner.udpTransportOver(base: base,
+                                                              queue: queue) {
+                    box.transport = transport
+                } else {
+                    Diag.log("proxy", "\(self.name) 的 UDP 不能链式转发"
+                             + "（\(self.source)=\(self.target)），丢弃该 flow 而不是直连")
+                    base.cancel()
+                }
+                sem.signal()
+            }
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return box.transport
     }
 }

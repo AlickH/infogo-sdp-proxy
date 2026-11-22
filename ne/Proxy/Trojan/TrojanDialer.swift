@@ -699,6 +699,53 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         return TrojanUDPTransport(stream: stream, queue: queue)
     }
 
+    /// 链式 UDP：base 已经连到本节点服务器，做普通 TLS 后发 UDP ASSOCIATE。
+    /// 只支持普通 TLS；REALITY/ShadowTLS/Restls/JLS/指纹/ws/grpc/h2 暂不支持。
+    func udpTransportOver(base: ProxyStream,
+                          queue: DispatchQueue) -> UDPFlowTransport? {
+        if configError != nil || net.hasOptions || network != "tcp" && !network.isEmpty
+            || shadowTLS != nil || restls != nil || jls != nil
+            || reality != nil || clientFingerprint != nil || tls.needsBoringTLS {
+            base.cancel()
+            return nil
+        }
+        guard !server.isEmpty, port > 0, !password.isEmpty else {
+            base.cancel(); return nil
+        }
+        var header = passwordHeader()
+        header.append(0x03)              // CMD = UDP ASSOCIATE
+        header.append(contentsOf: [0x01, 0, 0, 0, 0, 0, 0])
+        header.append(contentsOf: [0x0D, 0x0A])
+        let headerData = Data(header)
+        let tls = ProxyTLS.from(config: config, server: server)
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var stream: ProxyStream? }
+        let box = Box()
+        TLSOverStream.connect(base: base, serverName: tls.serverName,
+                              skipVerify: tls.skipVerify, alpn: tls.alpn,
+                              queue: queue) { result in
+            switch result {
+            case .failure:
+                base.cancel()
+            case .success(let stream):
+                stream.send(headerData) { error in
+                    if let error {
+                        stream.cancel()
+                    } else {
+                        box.stream = stream
+                    }
+                    sem.signal()
+                }
+                return
+            }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 5) == .success, let stream = box.stream else {
+            return nil
+        }
+        return TrojanUDPTransport(stream: stream, queue: queue)
+    }
+
     private func passwordHeader() -> [UInt8] {
         var header = Array(Self.sha224Hex(password).utf8)
         header.append(contentsOf: [0x0D, 0x0A])
