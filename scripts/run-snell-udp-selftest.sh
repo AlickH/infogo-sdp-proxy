@@ -74,6 +74,16 @@ extension ProxyDialer {
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
+
+// Snell 的 ShadowTLS 分支只需要类型存在；本自检不配置 ShadowTLS。
+final class ShadowTLSStream {
+    static func connect(host: String, port: UInt16, sni: String,
+                        password: String, version: Int, skipVerify: Bool,
+                        queue: DispatchQueue,
+                        completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        completion(.failure(DialerError.transport("snell-udp 自检不支持 ShadowTLS")))
+    }
+}
 EOF
 swiftc -O -swift-version 5 -parse-as-library -D RESTLS_JLS_DISABLED \
     ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
