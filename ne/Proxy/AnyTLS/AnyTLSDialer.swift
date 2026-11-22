@@ -280,6 +280,55 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     /// `sp.v2.udp-over-tcp.arpa:0` 的 AnyTLS 流，再按 sing-box 的 UOT 帧承载
     /// 目标地址和载荷。服务端（mihomo / sing-box / anytls-go）在 sing handler
     /// 里识别这个 magic host。
+    /// 链式 UDP：base 到达 AnyTLS 服务器后建会话，开一条到 UOT magic
+    /// 目标的流，再交给 UOT 帧层。TLS 修饰器由 supportsChaining 拦截。
+    func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                          queue: DispatchQueue) -> UDPFlowTransport? {
+        guard configError == nil, supportsChaining, !password.isEmpty else {
+            base.cancel(); return nil
+        }
+        guard let target = SOCKS5Address.encode(host: AnyTLSUOT.magicAddress,
+                                                port: 0) else {
+            base.cancel(); return nil
+        }
+        let tls = self.tls
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var stream: ProxyStream? }
+        let box = Box()
+        TLSOverStream.connect(base: base, serverName: tls.serverName,
+                              skipVerify: tls.skipVerify, alpn: tls.alpn,
+                              queue: queue) { result in
+            switch result {
+            case .failure:
+                base.cancel()
+                sem.signal()
+            case .success(let stream):
+                let session = AnyTLSMultiplexSession(
+                    conn: stream, passwordDigest: self.passwordDigest,
+                    queue: queue, onClosed: { _ in })
+                session.start { error in
+                    if let error {
+                        stream.cancel(); sem.signal(); return
+                    }
+                    session.openStream(target: target) { opened in
+                        switch opened {
+                        case .success(let mux):
+                            box.stream = AnyTLSChainedStream(
+                                inner: mux, close: { session.closeIdle() })
+                        case .failure:
+                            stream.cancel()
+                        }
+                        sem.signal()
+                    }
+                }
+            }
+        }
+        guard sem.wait(timeout: .now() + 10) == .success,
+              let stream = box.stream else { return nil }
+        return AnyTLSUDPTransport(stream: stream, initialHost: host,
+                                  initialPort: targetPort, queue: queue)
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard configError == nil else { return nil }

@@ -701,7 +701,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
 
     /// 链式 UDP：base 已经连到本节点服务器，做普通 TLS 后发 UDP ASSOCIATE。
     /// 只支持普通 TLS；REALITY/ShadowTLS/Restls/JLS/指纹/ws/grpc/h2 暂不支持。
-    func udpTransportOver(base: ProxyStream,
+    func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
                           queue: DispatchQueue) -> UDPFlowTransport? {
         if configError != nil || net.hasOptions || network != "tcp" && !network.isEmpty
             || shadowTLS != nil || restls != nil || jls != nil

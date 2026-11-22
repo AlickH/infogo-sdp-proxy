@@ -62,7 +62,8 @@ protocol ProxyDialer: AnyObject {
 
     /// 可选：在一条已经到达本节点服务器的前置流上建立 UDP transport
     /// （链式 UDP）。默认没有；实现它的协议负责在 base 上完成本协议握手。
-    func udpTransportOver(base: ProxyStream, queue: DispatchQueue) -> UDPFlowTransport?
+    func udpTransportOver(base: ProxyStream, host: String, port: UInt16,
+                          queue: DispatchQueue) -> UDPFlowTransport?
 }
 
 extension ProxyDialer {
@@ -72,7 +73,7 @@ extension ProxyDialer {
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 
-    func udpTransportOver(base: ProxyStream,
+    func udpTransportOver(base: ProxyStream, host: String, port: UInt16,
                           queue: DispatchQueue) -> UDPFlowTransport? { nil }
 
     /// 默认不支持链式；实现 connectOver 的协议在自己的文件里覆盖成 true。
@@ -728,8 +729,8 @@ final class ChainedProxyDialer: ProxyDialer, ChainableDialer, ChainProbeDialer,
                 Diag.log("proxy", "\(self.name) 链式 UDP 到服务器失败：\(error.localizedDescription)")
                 sem.signal()
             case .success(let base):
-                if let transport = self.inner.udpTransportOver(base: base,
-                                                              queue: queue) {
+                if let transport = self.inner.udpTransportOver(
+                    base: base, host: host, port: port, queue: queue) {
                     box.transport = transport
                 } else {
                     Diag.log("proxy", "\(self.name) 的 UDP 不能链式转发"

@@ -53,7 +53,8 @@ struct TrojanChainUDPTest {
         }
         guard rc == 0 else { print("FAIL connect"); exit(1) }
         let base = Base(fd: sock)
-        guard let transport = dialer.udpTransportOver(base: base, queue: .global()) else {
+        guard let transport = dialer.udpTransportOver(base: base, host: "127.0.0.1", port: target,
+                                       queue: .global()) else {
             print("FAIL udpTransportOver")
             exit(1)
         }

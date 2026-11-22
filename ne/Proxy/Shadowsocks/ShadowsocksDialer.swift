@@ -406,6 +406,27 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                          queue: queue, completion: completion)
     }
 
+    /// 链式 UDP：base 到达 SS 服务器后，用同一套 SS 加密开一条到 UOT
+    /// magic 目标的流，再交给 UOT 帧层。插件/kcptun 由 connectOver 拒绝。
+    func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                          queue: DispatchQueue) -> UDPFlowTransport? {
+        guard uot.enabled, uot.error == nil,
+              let magic = ShadowsocksUOT.magicHost(version: uot.version) else {
+            base.cancel(); return nil
+        }
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var stream: ProxyStream? }
+        let box = Box()
+        connectOver(base: base, host: magic, port: 0, queue: queue) { result in
+            if case .success(let stream) = result { box.stream = stream }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 10) == .success,
+              let stream = box.stream else { return nil }
+        return ShadowsocksUOTTransport(stream: stream, version: uot.version,
+                                       initialHost: host, initialPort: targetPort)
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, self.port > 0, !password.isEmpty else { return nil }
