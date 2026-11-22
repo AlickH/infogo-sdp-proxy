@@ -91,6 +91,13 @@ struct MITMDataPathSelfTest {
                 ["id": "rh1", "type": "header-response",
                  "match": "^https://spike\\.example\\.com/",
                  "replace": "X-Rewritten: yes", "hosts": ["spike.example.com"]],
+                // 值为空 = 删除头：请求侧删 User-Agent，响应侧删源站的 X-Origin
+                ["id": "hdr-del", "type": "header-request",
+                 "match": "^https://spike\\.example\\.com/",
+                 "replace": "User-Agent:", "hosts": ["spike.example.com"]],
+                ["id": "rh-del", "type": "header-response",
+                 "match": "^https://spike\\.example\\.com/",
+                 "replace": "X-Origin:", "hosts": ["spike.example.com"]],
                 ["id": "local1", "type": "map-local",
                  "match": "^https://spike\\.example\\.com/local$",
                  "replace": "inline:LOCAL-OK", "hosts": ["spike.example.com"]],
@@ -182,6 +189,12 @@ struct MITMDataPathSelfTest {
         // 响应头改写：客户端应看到 X-Rewritten
         let headers = first?["headers"] as? [String: String]
         check("响应头改写生效", headers?["x-rewritten"] == "yes",
+              "\(String(describing: headers))")
+        // 值为空的头改写 = 删除：请求头在源站侧消失，响应头在客户端侧消失
+        check("请求头删除生效",
+              (first?["body"] as? String)?.contains("ua=-") == true,
+              "\(String(describing: first?["body"]))")
+        check("响应头删除生效", headers?["x-origin"] == nil,
               "\(String(describing: headers))")
 
         let firstUpstreamCount = upstreamCount.value
@@ -406,7 +419,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'0' + bytes([13, 10, 13, 10]))
             self.wfile.flush()
             return
-        body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr).encode()
+        ua = self.headers.get('User-Agent') or '-'
+        body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr + ' ua=' + ua).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('X-Origin', 'yes')

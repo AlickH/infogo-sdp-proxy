@@ -285,6 +285,15 @@ struct HTTP1Request: Equatable {
                             headers: updated, headLength: headLength)
     }
 
+    /// 删除指定请求头（不区分大小写，重复同名头一并删除）。
+    func removingHeader(_ name: String) -> HTTP1Request {
+        HTTP1Request(method: method, target: target, version: version,
+                     headers: headers.filter {
+                         $0.name.lowercased() != name.lowercased()
+                     },
+                     headLength: headLength)
+    }
+
     /// 序列化回头部字节（不含 body）。改写后要按原样发出去。
     func serialized() -> Data {
         var out = "\(method) \(target) \(version)\r\n"
@@ -322,6 +331,15 @@ struct HTTP1ResponseHead: Equatable {
         updated.append(HTTP1Field(name: name, value: value))
         return HTTP1ResponseHead(status: status, version: version,
                                  headers: updated, headLength: headLength)
+    }
+
+    /// 删除指定响应头（不区分大小写，重复同名头一并删除）。
+    func removingHeader(_ name: String) -> HTTP1ResponseHead {
+        HTTP1ResponseHead(status: status, version: version,
+                          headers: headers.filter {
+                              $0.name.lowercased() != name.lowercased()
+                          },
+                          headLength: headLength)
     }
 
     /// 序列化响应头（状态行 + 头 + 空行）。响应头改写后必须重新编码，

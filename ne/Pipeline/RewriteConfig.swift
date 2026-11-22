@@ -26,7 +26,8 @@ struct RewriteRule: Identifiable, Equatable {
     /// 匹配用的正则（对完整 URL）。
     let match: String
     /// 替换目标：URL 重写是替换模板（支持 `$1`），header 改写成 `Name: Value`，
-    /// map-local 是本地文件路径或 `inline:` 前缀的内联内容。
+    /// **Value 为空（`Name:`）表示删除该头**；map-local 是本地文件路径或
+    /// `inline:` 前缀的内联内容。
     let replace: String
     /// 只对这些 host 生效；空表示全部。空 hosts 需要 MITM 覆盖才能生效。
     let hosts: [String]

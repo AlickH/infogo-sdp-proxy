@@ -439,7 +439,9 @@ enum HTTP1Engine {
                         log("响应头规则 \(rule.id) 的 replace 不是 Name: Value，已跳过")
                         continue
                     }
-                    finalHead = finalHead.settingHeader(pair.name, pair.value)
+                    finalHead = pair.value.isEmpty
+                        ? finalHead.removingHeader(pair.name)
+                        : finalHead.settingHeader(pair.name, pair.value)
                     rewritten = true
                 }
                 let type = finalHead.contentType ?? "-"
@@ -566,7 +568,12 @@ enum HTTP1Engine {
                 log("请求头规则 \(rule.id) 的 replace 不是 Name: Value，已跳过")
                 continue
             }
-            outcome.request = outcome.request.settingHeader(pair.name, pair.value)
+            // 值为空表示删除该头（`X-Tracking:`）。这比造一个
+            // `delete-header` 类型少一层配置，且与 Surge 的 header 语法
+            // 自然对应。
+            outcome.request = pair.value.isEmpty
+                ? outcome.request.removingHeader(pair.name)
+                : outcome.request.settingHeader(pair.name, pair.value)
             outcome.notes.append("header-rewrite:\(rule.id)")
         }
 
@@ -574,7 +581,8 @@ enum HTTP1Engine {
         return outcome
     }
 
-    /// `Name: Value` → 字段对。响应/请求头改写共用同一套语法。
+    /// `Name: Value` → 字段对。响应/请求头改写共用同一套语法；
+    /// Value 为空（`Name:`）表示删除该头。
     static func headerPair(from text: String) -> (name: String, value: String)? {
         guard let colon = text.firstIndex(of: ":") else { return nil }
         let name = String(text[..<colon]).trimmingCharacters(in: .whitespaces)
