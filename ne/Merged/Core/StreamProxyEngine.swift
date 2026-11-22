@@ -58,6 +58,20 @@ final class StreamProxyEngine: TunnelEngine {
     /// hev 会把应用侧连接重置——客户端立刻失败，不会排队等到超时。
     private static let maxConcurrentStreams = 256
 
+    /// 同时活跃的 UDP 5-tuple 会话上限。
+    ///
+    /// 每个 UDP 流在上游侧可能是一整条 QUIC 会话（HY2 每个 flow 一条
+    /// `Hysteria2SwiftUDPSession`：socket + 定时器 + 发送队列），比 TCP 流
+    /// 贵得多。不设限时一个 UDP 扫描/视频客户端就能把 fd 和内存吃光。
+    /// 只拦**新流**，已有流不受影响；被拦的包回 ICMP unreachable，让发送方
+    /// 立刻失败而不是等自己的超时。
+    private static let maxUDPFlows = 256
+    /// 已预留但尚未插入 `udpFlows` 的新流。创建 transport 在锁外，没有这个
+    /// 计数时并发首包会同时看到「未满」并各自建一条流，上限形同虚设。
+    private var pendingUDPFlows = 0
+    private var rejectedUDPFlows = 0
+    private var lastUDPOverloadLog = Date.distantPast
+
     private var udpSweep: DispatchSourceTimer?
     private static let udpTransportQueue = DispatchQueue(
         label: "sdp.udp.transport", qos: .utility)
@@ -354,7 +368,7 @@ final class StreamProxyEngine: TunnelEngine {
         // DIRECT 也要走这条：它的 UDP 出口同样是绑定物理网卡的 socket。
         if let policy, let udp = UDPPacket.parse(packet),
            policy == Self.directPolicy || DialerRegistry.shared.dialer(for: policy) != nil {
-            deliverUDP(udp, domain: domain, policy: policy, realIP: realIP)
+            deliverUDP(packet, udp, domain: domain, policy: policy, realIP: realIP)
             return
         }
         ensureHevStarted()
@@ -637,11 +651,14 @@ final class StreamProxyEngine: TunnelEngine {
         lock.unlock()
         udpLock.lock()
         let udp = udpFlows.count
+        let rejectedUDP = rejectedUDPFlows
         udpLock.unlock()
         return ["activeTcpConnections": tcp,
                 "maxTcpConnections": Self.maxConcurrentStreams,
                 "rejectedTcpConnections": rejected,
                 "activeUDPFlows": udp,
+                "maxUDPFlows": Self.maxUDPFlows,
+                "rejectedUDPFlows": rejectedUDP,
                 "socksPort": socksPort]
     }
 
@@ -717,7 +734,8 @@ final class StreamProxyEngine: TunnelEngine {
     }
 
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
-    private func deliverUDP(_ udp: UDPPacket.Parsed, domain: String?,
+    private func deliverUDP(_ packet: Data, _ udp: UDPPacket.Parsed,
+                            domain: String?,
                             policy: String, realIP: String?) {
         let source = udp.sourceString
         let destination = udp.destinationString
@@ -733,11 +751,36 @@ final class StreamProxyEngine: TunnelEngine {
         }
 
         udpLock.lock()
-        let existing = udpFlows[key]
-        udpLock.unlock()
-        if let existing {
+        if let existing = udpFlows[key] {
+            udpLock.unlock()
             _ = existing.send(udp.payload)
             return
+        }
+        // 预留一个槽位。transport 的创建在锁外（可能要建 QUIC 会话），
+        // 没有预留计数时并发首包会各自认为「还没满」，一起越过上限。
+        guard udpFlows.count + pendingUDPFlows < Self.maxUDPFlows else {
+            rejectedUDPFlows += 1
+            let total = rejectedUDPFlows
+            let shouldLog = Date().timeIntervalSince(lastUDPOverloadLog) >= 5
+            if shouldLog { lastUDPOverloadLog = Date() }
+            udpLock.unlock()
+            if shouldLog {
+                DiagLog("UDP 流已达上限 \(Self.maxUDPFlows)，丢弃新流（累计 \(total)）")
+            }
+            // 明确回 ICMP unreachable：UDP 没有连接可以 reset，静默丢包
+            // 会让客户端一直重试到自己的超时。
+            if let reply = RejectResponder.response(for: packet) {
+                outbound?(reply)
+            }
+            return
+        }
+        pendingUDPFlows += 1
+        udpLock.unlock()
+        // 无论是成功插入、提前返回还是创建失败，预留都要归还。
+        defer {
+            udpLock.lock()
+            pendingUDPFlows -= 1
+            udpLock.unlock()
         }
 
         let transport: UDPFlowTransport?
