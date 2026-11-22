@@ -102,6 +102,36 @@ enum MITMInterceptor {
         let log = context.log
         let upstream: HTTP1Engine.UpstreamFactory = { upstreamHost, upstreamPort,
                                                       egressOverride in
+            let poolKey = H2UpstreamPool.Key(
+                host: upstreamHost, port: upstreamPort,
+                policy: egressOverride ?? "",
+                skipVerify: skipVerify,
+                rootCAHash: context.upstreamRootCA?.hashValue ?? 0)
+
+            /// 把复用/新建的 h2 连接包成引擎的 Stream。
+            func makeShim(_ client: HTTP2Client,
+                          _ release: @escaping @Sendable () -> Void)
+                -> HTTP1Engine.Stream {
+                let shim = H2UpstreamStream(
+                    client: client,
+                    authority: upstreamPort == 443
+                        ? upstreamHost : "\(upstreamHost):\(upstreamPort)",
+                    scheme: "https",
+                    log: { message in log("h2 上游 \(message)") },
+                    onRelease: release)
+                return HTTP1Engine.Stream(
+                    receive: { try await shim.receive(max: $0) },
+                    send: { try await shim.send($0) },
+                    closeWrite: { await shim.closeWrite() },
+                    cancel: { shim.cancel() })
+            }
+
+            // 池命中就完全跳过 TCP+TLS：这是连续请求不再重握手的关键。
+            if let hit = await H2UpstreamPool.shared.checkoutIfPresent(poolKey) {
+                log("上游 \(upstreamHost):\(upstreamPort) 复用 h2 连接")
+                return makeShim(hit.client, hit.release)
+            }
+
             let base = try await dial(upstreamHost, upstreamPort, egressOverride)
             let options = BoringTLSOptions()
             options.serverName = upstreamHost
@@ -141,18 +171,15 @@ enum MITMInterceptor {
                 client.close()
                 throw startError
             }
-            log("上游 \(upstreamHost):\(upstreamPort) 协商 h2")
-            let shim = H2UpstreamStream(
-                client: client,
-                authority: upstreamPort == 443
-                    ? upstreamHost : "\(upstreamHost):\(upstreamPort)",
-                scheme: "https",
-                log: { message in log("h2 上游 \(message)") })
-            return HTTP1Engine.Stream(
-                receive: { try await shim.receive(max: $0) },
-                send: { try await shim.send($0) },
-                closeWrite: { await shim.closeWrite() },
-                cancel: { shim.cancel() })
+            client.onFailure = { _ in
+                Task { await H2UpstreamPool.shared.invalidate(client) }
+            }
+            let (shared, release) = try await H2UpstreamPool.shared.acquire(poolKey) {
+                client
+            }
+            log("上游 \(upstreamHost):\(upstreamPort) 协商 h2"
+                + (shared === client ? "" : "（采用池中已有连接）"))
+            return makeShim(shared, release)
         }
 
         // 4. 两条路径共用同一份引擎配置（规则/改写/抓包/上游）。

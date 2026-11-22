@@ -54,6 +54,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Proxy/HTTP2/HTTP2Client.swift \
     ne/Proxy/TrustTunnel/H2TLSBridge.swift \
     ne/MITM/H2UpstreamStream.swift \
+    ne/MITM/H2UpstreamPool.swift \
     ne/Proxy/SwiftQUIC/QUICHuffman.swift \
     Tools/H2ClientTestSupport.swift \
     Tools/MITMDataPathSelfTest.swift \

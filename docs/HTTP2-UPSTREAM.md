@@ -1,8 +1,7 @@
 # MITM 上游 HTTP/2（进行中）
 
-> 2026-11-23。MITM 上游已经能协商 h2 并走 h1↔h2 适配（Round 18），
-> 但仍是**每条请求一条 h2 连接**（连接池未做），也还没有 TLS+h2 的
-> MITM 数据面 E2E。h1 站点与原来完全一致。
+> 2026-11-23。MITM 上游能协商 h2、走 h1↔h2 适配，并按 origin 复用连接
+> （Round 19）。还没有 TLS+h2 的 MITM 数据面 E2E；h1 站点行为不变。
 
 ## 为什么
 
@@ -40,13 +39,24 @@ MITM 现在对每条客户端请求拆一条独立的 **HTTP/1.1** 上游连接
 - 修掉两个真实问题：读循环占用串行队列导致请求饿死；HEADERS 已带
   END_STREAM 后又发空 DATA，服务端回 RST_STREAM(5)。
 
+## 已完成（Round 19，连接池）
+
+- `H2UpstreamPool`（actor）：key =（origin, 请求级出口覆盖, skipVerify,
+  root CA 哈希），引用计数；归零后空闲 30s 关闭。命中池时**完全跳过
+  TCP+TLS**，直接复用 `HTTP2Client`；并发下两个请求同时未命中时只保留
+  先提交的连接，后建的关闭。
+- `H2UpstreamStream` 在响应结束/取消/deinit 时归还池引用（只归还一次）；
+  连接级失败通过 `onFailure` 把整条连接从池里摘掉。
+- 自检：`run-h2-client-selftest.sh` 增加连接池 7 项（同 key 复用同一对象、
+  只建一次、空闲后清空/重建、新对象与旧不同），全部 PASS；MITM 数据面
+  回归 77 项仍全绿。
+
 ## 下一步（未完成）
 
-1. **连接池**：按（策略, origin）复用 `HTTP2Client`，引用计数关闭；
-   这是「每条流一条连接」真正消失的地方。
-2. **TLS + h2 的 MITM E2E**：现在只有 h2c 源站的适配自检，ALPN 分路
+1. **TLS + h2 的 MITM E2E**：现在只有 h2c 源站的适配/池自检，ALPN 分路
    还没有真实 TLS 源站的端到端验证。
-3. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
+2. HEAD/无 body 响应、101/GOAWAY、h2 流控窗口的边界用例。
+3. 池的并发命中/关闭竞态压测（多请求同 origin 同时取消）。
 
 风险：h2 流控/GOAWAY/重连比 h1 复杂；没有连接池时只减少了协议层差距，
 延迟收益有限，因此第 3 步不能省。

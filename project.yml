@@ -333,6 +333,7 @@ targets:
       - path: "ne/MITM/NWBridge.swift"
       - path: "ne/MITM/HTTP2MITM.swift"
       - path: "ne/MITM/H2UpstreamStream.swift"
+      - path: "ne/MITM/H2UpstreamPool.swift"
       - path: "ne/MITM/MITMConfig.swift"
       - path: "ne/MITM/MITMTLSServer.h"
       - path: "ne/Capture/CaptureConfig.swift"

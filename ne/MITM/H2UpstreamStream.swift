@@ -14,7 +14,9 @@ final class H2UpstreamStream: @unchecked Sendable {
     private let authority: String
     private let scheme: String
     private let log: (String) -> Void
+    private let onRelease: (() -> Void)?
     private let lock = NSLock()
+    private var released = false
 
     private var requestBuffer = Data()
     private var parsed: HTTP1Request?
@@ -43,11 +45,27 @@ final class H2UpstreamStream: @unchecked Sendable {
     }
 
     init(client: HTTP2Client, authority: String, scheme: String,
-         log: @escaping (String) -> Void) {
+         log: @escaping (String) -> Void,
+         onRelease: (() -> Void)? = nil) {
         self.client = client
         self.authority = authority
         self.scheme = scheme
         self.log = log
+        self.onRelease = onRelease
+    }
+
+    deinit {
+        releaseOnce()
+    }
+
+    /// 归还池引用；只执行一次（正常结束、取消、deinit 三条路都汇到这里）。
+    private func releaseOnce() {
+        lock.lock()
+        if released { lock.unlock(); return }
+        released = true
+        let callback = onRelease
+        lock.unlock()
+        callback?()
     }
 
     // MARK: - 发送（h1 → h2）
@@ -109,6 +127,7 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.unlock()
         req?.cancel()
         for waiter in waiters { waiter.resume(throwing: error) }
+        releaseOnce()
     }
 
     private func parseBodyMode(_ req: HTTP1Request) throws {
@@ -353,6 +372,7 @@ final class H2UpstreamStream: @unchecked Sendable {
             }
             index += 1
         }
+        releaseOnce()
     }
 
     private func fail(_ error: Error) {
@@ -364,6 +384,7 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.unlock()
         for waiter in waiters { waiter.resume(throwing: error) }
         log("h2 上游失败：\(error.localizedDescription)")
+        releaseOnce()
     }
 
     private func deliver(_ data: Data) {

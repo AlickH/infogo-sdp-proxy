@@ -57,5 +57,20 @@ RC=$?
 set -e
 if [ "$RC" -ne 0 ]; then
   echo "==> 源站日志"; cat "$WORK/origin.log" || true
+  exit "$RC"
+fi
+
+echo "==> 编译/运行连接池自检"
+swiftc -O -swift-version 5 -parse-as-library \
+  ne/Proxy/HTTP2/HTTP2Client.swift ne/Proxy/HTTP2/HPACK.swift \
+  ne/Proxy/SwiftQUIC/QUICHuffman.swift ne/MITM/H2UpstreamPool.swift \
+  Tools/H2ClientTestSupport.swift Tools/H2PoolSelfTest.swift \
+  -framework Network -framework Foundation \
+  -o "$BUILD/h2-pool-selftest" || { echo "❌ 连接池自检编译失败"; exit 1; }
+"$BUILD/h2-pool-selftest" "$PORT"
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  echo "==> 源站日志"; cat "$WORK/origin.log" || true
 fi
 exit "$RC"
