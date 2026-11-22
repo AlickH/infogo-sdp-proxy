@@ -655,6 +655,9 @@ struct RuleEditSheet: View {
         "PROTOCOL",
         "USER-AGENT",
         "RULE-SET",
+        "AND",
+        "OR",
+        "NOT",
         "MATCH",
     ]
 
@@ -762,6 +765,9 @@ struct RuleEditSheet: View {
         case "USER-AGENT": return "按 User-Agent 匹配（大小写敏感，支持 * 和 ?）。仅对走系统代理的流量生效"
         case "DOMAIN-WILDCARD": return "主机名整串匹配通配符：* 任意多字符、? 单字符、[abc] 字符类"
         case "RULE-SET": return "引用 rule-providers 里的规则集，值填名称或规则集 URL"
+        case "AND": return "所有子条件都命中才命中，如 ((DOMAIN-SUFFIX,a.com),(PROTOCOL,TCP))"
+        case "OR": return "任一子条件命中即命中，如 ((DOMAIN,a.com),(DOMAIN,b.com))"
+        case "NOT": return "子条件不命中时命中（恰好一个子条件），如 ((DOMAIN,ads.com))"
         case "MATCH": return "兜底：其余全部流量都走它，始终排在最后"
         default: return ""
         }
@@ -780,6 +786,8 @@ struct RuleEditSheet: View {
         case "USER-AGENT": return "Instagram*"
         case "DOMAIN-WILDCARD": return "api-*.example.com"
         case "RULE-SET": return "规则集名称，或 https://…/rules.yaml"
+        case "AND", "OR": return "((DOMAIN-SUFFIX,example.com),(PROTOCOL,TCP))"
+        case "NOT": return "((DOMAIN,ads.example.com))"
         default: return ""
         }
     }
@@ -837,6 +845,11 @@ struct RuleEditSheet: View {
             if draft.type == "PROTOCOL",
                !["TCP", "UDP", "DNS"].contains(v.uppercased()) {
                 error = "只支持 TCP / UDP / DNS（其它协议需要解析流量）"
+                return
+            }
+            if ["AND", "OR", "NOT"].contains(draft.type.uppercased()),
+               ProfileRule.parse(draft.asRuleLine()) == nil {
+                error = "逻辑规则格式无效，例：((DOMAIN-SUFFIX,a.com),(PROTOCOL,TCP))"
                 return
             }
             draft.value = v

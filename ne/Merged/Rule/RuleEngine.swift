@@ -240,6 +240,11 @@ extension RematchTarget {
 /// 后续扩展点：`domainSuffix` / `geoIP` / `port` 等，只需在 `matches` 里
 /// 增加分支，`RuleEngine` 的调度逻辑不必改动。
 struct RoutingRule {
+    /// 逻辑组合的操作符（mihomo AND/OR/NOT）。
+    enum LogicalOp: Equatable {
+        case and, or, not
+    }
+
     enum Match {
         /// 目的 IPv4 落在该网段
         case ipCIDR(IPPrefix)
@@ -261,6 +266,8 @@ struct RoutingRule {
         case `protocol`(String)
         /// 按 rematch 出站写入的 metadata.RematchName 匹配（mihomo REMATCH-NAME）
         case rematchName([String])
+        /// 逻辑组合：AND/OR/NOT，子条件递归求值。
+        case logical(LogicalOp, [Match])
         /// 兜底：永远命中（只能出现在最后）
         case final
     }
@@ -288,8 +295,14 @@ struct RoutingRule {
         self.rematch = rematch
     }
 
+    func matches(_ ctx: MatchContext) -> Bool { match.matches(ctx) }
+}
+
+extension RoutingRule.Match {
+    /// 单个匹配条件的求值。抽成 `Match` 的方法，逻辑规则（AND/OR/NOT）
+    /// 才能递归求值子条件；`RoutingRule` 只做一层转发。
     func matches(_ ctx: MatchContext) -> Bool {
-        switch match {
+        switch self {
         case .ipCIDR(let prefix):
             // 有真实 IP 时按真实 IP 匹配：假 IP 段没有任何 IP 规则语义。
             return prefix.contains(ctx.realIP ?? ctx.destination)
@@ -338,6 +351,18 @@ struct RoutingRule {
             guard let current = ctx.rematchName else { return false }
             // mihomo 是精确字符串比较（RematchName == name），不做大小写归一。
             return names.contains(current)
+        case .logical(let op, let children):
+            switch op {
+            case .and:
+                return children.allSatisfy { $0.matches(ctx) }
+            case .or:
+                return children.contains { $0.matches(ctx) }
+            case .not:
+                // NOT 在解析期就保证恰好一个子条件；这里再兜一层，
+                // 空列表按「不命中」处理，避免构造出恒真规则。
+                guard let child = children.first else { return false }
+                return !child.matches(ctx)
+            }
         case .final:
             return true
         }
@@ -367,13 +392,18 @@ final class RuleEngine {
 
         /// 该列表里是否有需要真实 IP 的规则（IP-CIDR / GEOIP）。
         var needsResolvedIP: Bool {
-            func needs(_ rule: RoutingRule) -> Bool {
-                switch rule.match {
-                case .ipCIDR, .geoip: return true
-                default: return false
+            func needs(_ match: RoutingRule.Match) -> Bool {
+                switch match {
+                case .ipCIDR, .geoip:
+                    return true
+                case .logical(_, let children):
+                    return children.contains(where: needs)
+                default:
+                    return false
                 }
             }
-            return rules.contains(where: needs) || (finalRule.map(needs) ?? false)
+            return rules.contains { needs($0.match) }
+                || (finalRule.map { needs($0.match) } ?? false)
         }
     }
 
@@ -808,6 +838,31 @@ final class RuleEngine {
                 return nil
             }
             return .rematchName(names)
+        case .and, .or, .not:
+            let op: RoutingRule.LogicalOp
+            switch r.kind {
+            case .and: op = .and
+            case .or: op = .or
+            default: op = .not
+            }
+            var children: [RoutingRule.Match] = []
+            for child in r.children {
+                guard let match = matchCondition(child) else {
+                    Diag.log("rule", "逻辑规则的子条件无法在连接层判定："
+                             + "\(child.kind.rawValue),\(child.value)")
+                    return nil
+                }
+                children.append(match)
+            }
+            if r.kind == .not, children.count != 1 {
+                Diag.log("rule", "NOT 规则必须恰好一个子条件：\(r.value)")
+                return nil
+            }
+            guard !children.isEmpty else {
+                Diag.log("rule", "逻辑规则没有子条件：\(r.value)")
+                return nil
+            }
+            return .logical(op, children)
         case .match:
             return .final
         case .userAgent:

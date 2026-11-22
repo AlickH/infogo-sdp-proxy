@@ -183,7 +183,7 @@
 - [!] OpenVPN data-ciphers-fallback：实现存在但 2.5+ NCP 服务端不可达（2.7.9 始终广告 IV_CIPHERS 走 NCP；compat-mode 2.3.0 也无法模拟 pre-2.5 服务端），需要真 2.3-era 服务端才能验证
 - [x] OpenVPN mihomo BasicOption：interface-name（NWParameters.requiredInterface；主网卡 LAN 真实绑定 E2E、lo0 不在 NWPath 明确失败、回环目标按 mihomo 语义跳过绑定）与 ip-version（5 值；v4/v6 loopback 服务端族冲突明确失败）已实现；tfo/mptcp/routing-mark 平台原因明确拒绝；tun-mtu 作为 mtu 别名；fragment/route-nopull/redirect-gateway/route/remote/auth-user-pass/ncp-disable 等 23 个 client.ovpn 指令逐个明确拒绝并说明语义（`scripts/run-openvpn-options-selftest.sh` 61 PASS）
 - [x] direct / dns / reject 控制面等价
-- [x] rematch outbound（`type: rematch` + target-rematch-name/target-sub-rule + REMATCH-NAME 规则 + 顶层 sub-rules；规则层重匹配、环检测显式 REJECT；生产 Profile/RuleEngine/LocalProxyServer 真实 TCP/UDP E2E，`scripts/run-rematch-selftest.sh` 61 PASS；限制：暂不能作为策略组成员）
+- [x] rematch outbound（`type: rematch` + target-rematch-name/target-sub-rule + REMATCH-NAME 规则 + 顶层 sub-rules；规则层重匹配、环检测显式 REJECT；生产 Profile/RuleEngine/LocalProxyServer 真实 TCP/UDP E2E，`scripts/run-rematch-selftest.sh` 86 PASS（含 AND/OR/NOT 逻辑规则）；限制：暂不能作为策略组成员）
 
 ## 2. Transport / TLS 修饰器
 

@@ -821,6 +821,11 @@ struct ProfileRule: Equatable {
         /// 按 rematch 出站写入 metadata 的 `rematch-name` 匹配（mihomo）。
         /// VALUE 是名字，可用 `/` 分隔多个名字（任一命中）。
         case rematchName = "REMATCH-NAME"
+        /// 逻辑组合（mihomo 的 AND/OR/NOT）：子条件写在括号里，各自不带策略。
+        /// 例：`AND,((DOMAIN-SUFFIX,example.com),(PROTOCOL,TCP)),PROXY`
+        case and = "AND"
+        case or = "OR"
+        case not = "NOT"
         case match = "MATCH"
     }
 
@@ -831,17 +836,25 @@ struct ProfileRule: Equatable {
     let policy: String
     /// clash 的 no-resolve 选项，当前不影响行为（我们本来就不预解析）
     let noResolve: Bool
+    /// 逻辑规则的子条件（只有 AND/OR/NOT 有）。子条件由同一套解析器递归
+    /// 解析，因此可以嵌套；子条件不能再带策略。
+    var children: [ProfileRule] = []
 
     /// 解析一行规则。格式非法返回 nil。
     static func parse(_ line: String) -> ProfileRule? {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { return nil }
-        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
-                     .map { $0.trimmingCharacters(in: .whitespaces) }
+        // 逻辑规则的子条件里带逗号，不能按裸逗号切：括号内的逗号属于 payload。
+        let parts = splitFields(trimmed)
         guard let first = parts.first else { return nil }
+        let upper = first.uppercased()
+        if upper == "AND" || upper == "OR" || upper == "NOT" {
+            guard parts.count == 3, !parts[2].isEmpty,
+                  let kind = Kind(rawValue: upper) else { return nil }
+            return parseLogical(kind: kind, payload: parts[1], policy: parts[2])
+        }
         // DST-PORT 与 PORT 同义，两种写法都出现在真实配置里，统一成 PORT。
         // 归一化放在解析入口，避免在匹配侧为了等价类型多写一套分支。
-        let upper = first.uppercased()
         let rawKind = (upper == "DST-PORT" || upper == "PORT") ? "PORT" : upper
         guard let kind = Kind(rawValue: rawKind) else { return nil }
 
@@ -860,6 +873,73 @@ struct ProfileRule: Equatable {
         guard parts.count >= 3 else { return nil }
         let noResolve = parts.count >= 4 && parts[3].lowercased() == "no-resolve"
         return ProfileRule(kind: kind, value: parts[1], policy: parts[2], noResolve: noResolve)
+    }
+
+    /// 顶层逗号切分：括号内的逗号不切。
+    ///
+    /// 只按括号深度切分，不处理引号——规则值（域名/CIDR/端口/正则）不写
+    /// 引号；逻辑规则的 payload 用括号分组。
+    private static func splitFields(_ line: String) -> [String] {
+        var parts: [String] = []
+        var buf = ""
+        var depth = 0
+        for ch in line {
+            if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                depth = max(0, depth - 1)
+            } else if ch == ",", depth == 0 {
+                parts.append(buf.trimmingCharacters(in: .whitespaces))
+                buf = ""
+                continue
+            }
+            buf.append(ch)
+        }
+        parts.append(buf.trimmingCharacters(in: .whitespaces))
+        return parts
+    }
+
+    /// 逻辑规则的 payload：`((DOMAIN,a),(PROTOCOL,TCP))`。
+    ///
+    /// 与 mihomo 的语义一致：payload 必须整体带括号；每个子条件是
+    /// `(TYPE,VALUE...)`，内部可以再嵌套一层逻辑规则；MATCH / RULE-SET
+    /// 不能作为子条件（前者是兜底、后者要先展开成多条规则）。
+    private static func parseLogical(kind: Kind, payload: String,
+                                     policy: String) -> ProfileRule? {
+        guard payload.hasPrefix("("), payload.hasSuffix(")") else { return nil }
+        let inner = String(payload.dropFirst().dropLast())
+        let elements = splitFields(inner)
+        guard !elements.isEmpty, !(elements.count == 1 && elements[0].isEmpty)
+        else { return nil }
+        var children: [ProfileRule] = []
+        for element in elements {
+            guard element.hasPrefix("("), element.hasSuffix(")") else { return nil }
+            let body = String(element.dropFirst().dropLast())
+            guard let child = parseCondition(body) else { return nil }
+            children.append(child)
+        }
+        if kind == .not, children.count != 1 { return nil }
+        if (kind == .and || kind == .or), children.isEmpty { return nil }
+        return ProfileRule(kind: kind, value: payload, policy: policy,
+                           noResolve: false, children: children)
+    }
+
+    /// 子条件：`TYPE,VALUE[,no-resolve]` 或嵌套的逻辑规则，不带策略。
+    private static func parseCondition(_ body: String) -> ProfileRule? {
+        let parts = splitFields(body)
+        guard let first = parts.first, !first.isEmpty else { return nil }
+        let upper = first.uppercased()
+        if upper == "AND" || upper == "OR" || upper == "NOT" {
+            guard parts.count == 2, let kind = Kind(rawValue: upper) else { return nil }
+            return parseLogical(kind: kind, payload: parts[1], policy: "")
+        }
+        let rawKind = (upper == "DST-PORT" || upper == "PORT") ? "PORT" : upper
+        guard let kind = Kind(rawValue: rawKind),
+              kind != .match, kind != .ruleSet else { return nil }
+        guard parts.count >= 2, !parts[1].isEmpty else { return nil }
+        let noResolve = parts.count >= 3 && parts[2].lowercased() == "no-resolve"
+        return ProfileRule(kind: kind, value: parts[1], policy: "",
+                           noResolve: noResolve)
     }
 
     /// REMATCH-NAME 的 VALUE 拆成名字列表：`alpha/beta` → ["alpha", "beta"]。

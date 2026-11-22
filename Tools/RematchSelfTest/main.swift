@@ -60,6 +60,41 @@ final class GeoIPStore: @unchecked Sendable {
     func contains(_ code: String, ip: UInt32) -> Bool { false }
 }
 
+// MARK: - MITM / NWBridge 替身
+
+/// `LocalProxyServer` 现在会引用 MITM 运行时与 NWConnection→fd 桥。本自检
+/// 只验证规则与 UDP/TCP 出口，MITM 分支不会执行；给最小替身，避免把整条
+/// BoringSSL/HTTP 依赖拖进探针（与上面的 RuleSetLoader/GeoIPStore 同一做法）。
+final class MITMRuntime: @unchecked Sendable {
+    enum Decision: Equatable {
+        case intercept
+        case passthrough(String)
+    }
+    func shouldIntercept(host: String, port: UInt16) -> Bool { false }
+    func decideInterception(clientFD: Int32, host: String, port: UInt16) -> Decision {
+        .passthrough("selftest")
+    }
+    func intercept(clientFD: Int32, host: String, port: UInt16,
+                   dialUpstream: @escaping @Sendable (String, UInt16,
+                                                       String?) async throws -> ProxyStream) async -> Bool {
+        false
+    }
+}
+
+final class NWConnectionFD: @unchecked Sendable {
+    let fd: Int32 = -1
+    init?(_ conn: NWConnection) { nil }
+    func close() {}
+    func writeFromClient(_ data: Data) {}
+}
+
+final class FDByteStream: ByteStream, @unchecked Sendable {
+    init(fd: Int32) {}
+    func send(_ data: Data) async throws {}
+    func receive(max: Int) async throws -> Data? { nil }
+    func cancel() {}
+}
+
 // MARK: - 日志收集
 
 /// rematch 环检测这类结论只出现在日志里，这里接住 Diag 的日志做断言。
@@ -352,6 +387,130 @@ struct RematchSelfTestMain {
         let loopback = IPPrefix.parseIP("127.0.0.1")
         return MatchContext(destination: loopback ?? 0, port: port, domain: domain,
                             ipProtocol: 6, realIP: loopback)
+    }
+
+    // MARK: 逻辑规则（AND / OR / NOT）
+
+    static func logicRuleEngine(_ lines: [String]) -> RuleEngine? {
+        RuleEngine.build(ruleLines: lines, engines: [], providers: [:],
+                         resolvePolicy: { name in
+                             switch name.uppercased() {
+                             case "DIRECT": return .direct
+                             case "REJECT": return .reject
+                             default: return .direct
+                             }
+                         })
+    }
+
+    static func logicContext(_ domain: String, _ proto: UInt8) -> MatchContext {
+        MatchContext(destination: 0, port: proto == 6 ? 443 : 443,
+                     domain: domain, ipProtocol: proto)
+    }
+
+    static func testLogicalRules() {
+        print("== 逻辑规则 AND / OR / NOT ==")
+
+        // 解析：括号里的逗号不能被当成分段
+        let and = ProfileRule.parse("AND,((DOMAIN-SUFFIX,example.com),(PROTOCOL,TCP)),PROXY")
+        check("AND 解析", and?.kind == .and && and?.children.count == 2
+              && and?.policy == "PROXY")
+        check("AND 子条件保留类型",
+              and?.children.first?.kind == .domainSuffix
+              && and?.children.first?.value == "example.com")
+
+        // 匹配：AND 要求全部子条件命中
+        if let engine = logicRuleEngine([
+            "AND,((DOMAIN-SUFFIX,example.com),(PROTOCOL,TCP)),PROXY",
+        ]) {
+            check("AND 命中", engine.matchedRule(for: logicContext("www.example.com", 6))?
+                  .policy == "PROXY")
+            check("AND 协议不符不命中",
+                  engine.matchedRule(for: logicContext("www.example.com", 17)) == nil)
+            check("AND 域名不符不命中",
+                  engine.matchedRule(for: logicContext("other.com", 6)) == nil)
+        } else {
+            check("AND 引擎构建", false)
+        }
+
+        // OR：任一命中
+        if let engine = logicRuleEngine([
+            "OR,((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT",
+        ]) {
+            check("OR 命中 a", engine.matchedRule(for: logicContext("a.com", 6))?
+                  .policy == "DIRECT")
+            check("OR 命中 b", engine.matchedRule(for: logicContext("b.com", 6))?
+                  .policy == "DIRECT")
+            check("OR 都不命中", engine.matchedRule(for: logicContext("c.com", 6)) == nil)
+        } else {
+            check("OR 引擎构建", false)
+        }
+
+        // NOT：恰好一个子条件，取反
+        if let engine = logicRuleEngine(["NOT,((DOMAIN,ads.com)),REJECT"]) {
+            check("NOT 对非目标命中",
+                  engine.matchedRule(for: logicContext("news.com", 6))?.policy == "REJECT")
+            check("NOT 对目标不命中",
+                  engine.matchedRule(for: logicContext("ads.com", 6)) == nil)
+        } else {
+            check("NOT 引擎构建", false)
+        }
+
+        // 嵌套：AND(OR(...), PROTOCOL)
+        if let engine = logicRuleEngine([
+            "AND,((OR,((DOMAIN,a.com),(DOMAIN,b.com))),(PROTOCOL,TCP)),PROXY",
+        ]) {
+            check("嵌套逻辑命中", engine.matchedRule(for: logicContext("b.com", 6))?
+                  .policy == "PROXY")
+            check("嵌套逻辑协议不符",
+                  engine.matchedRule(for: logicContext("b.com", 17)) == nil)
+            check("嵌套逻辑域名不符",
+                  engine.matchedRule(for: logicContext("c.com", 6)) == nil)
+        } else {
+            check("嵌套逻辑引擎构建", false)
+        }
+
+        // 逻辑规则里的 IP 条件必须让引擎要求 DNS 解析真实 IP
+        if let engine = logicRuleEngine([
+            "AND,((IP-CIDR,10.0.0.0/8),(PROTOCOL,TCP)),DIRECT",
+        ]) {
+            check("逻辑规则触发 needsResolvedIP", engine.needsResolvedIP)
+            check("逻辑 IP-CIDR 命中",
+                  engine.matchedRule(for: MatchContext(
+                    destination: IPPrefix.parseIP("10.1.2.3") ?? 0, port: 443,
+                    domain: nil, ipProtocol: 6,
+                    realIP: IPPrefix.parseIP("10.1.2.3"))) != nil)
+        } else {
+            check("逻辑 IP 引擎构建", false)
+        }
+
+        // 非法语法必须在解析期拒绝，不能静默变成别的规则
+        let invalid = [
+            "NOT,((DOMAIN,a),(DOMAIN,b)),X",          // NOT 只能一个子条件
+            "AND,(DOMAIN,a),X",                        // payload 必须整体带括号
+            "AND,((MATCH),(DOMAIN,a)),X",              // MATCH 不能作子条件
+            "AND,((RULE-SET,foo),(DOMAIN,a)),X",       // RULE-SET 不能作子条件
+            "AND,((DOMAIN,a),(PROTOCOL,TCP),X",        // 缺右括号
+            "AND,((DOMAIN,a),(DOMAIN,b))",             // 缺策略
+            "NOT,((DOMAIN,a),),X",                     // 空子条件
+            "AND,(),X",                                // 空 payload
+        ]
+        for line in invalid {
+            check("非法逻辑规则被拒绝：\(line)", ProfileRule.parse(line) == nil)
+        }
+
+        // 子条件无法在连接层判定（UA）时，整条规则必须明确失效
+        check("UA 子条件的逻辑规则不生效",
+              logicRuleEngine(["AND,((USER-AGENT,foo*),(PROTOCOL,TCP)),PROXY"]) == nil)
+
+        // YAML 解析不能把逻辑规则按逗号拆开
+        let yaml = ProfileYAML.parse("""
+        proxies: []
+        rules:
+          - AND,((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT
+        """)
+        check("YAML 保留逻辑规则原文",
+              yaml.rules == ["AND,((DOMAIN,a.com),(DOMAIN,b.com)),DIRECT"],
+              "\(yaml.rules)")
     }
 
     static func isDirect(_ outbound: Outbound) -> Bool {
@@ -718,6 +877,8 @@ struct RematchSelfTestMain {
         }
         Diag.sink = { tag, message in capture.append(tag, message) }
         print("== rematch 自检（TCP echo 127.0.0.1:\(tcpPort) / UDP echo 127.0.0.1:\(udpPort)）")
+
+        testLogicalRules()
 
         // ── 0. 配置解析：sub-rules / rematch 节点字段 / 序列化往返 ─────────
         let yamlText = subDirectYAML.joined(separator: "\n") + "\n"
