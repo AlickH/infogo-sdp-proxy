@@ -23,7 +23,7 @@ MASQUE 同样已切到本栈，并补齐了 HTTP/3 客户端（`QUICH3.swift`）
 ne/Proxy/SwiftQUIC/
   QUICVarint.swift            varint、读写游标、区间集合
   QUICCrypto.swift            HKDF-Expand-Label、Initial 密钥、AEAD、头保护
-  QUICCongestionControl.swift NewReno / Brutal 可插拔拥塞控制 + pacing
+  QUICCongestionControl.swift NewReno / CUBIC / Brutal 可插拔拥塞控制 + pacing
   QUICSessionCache.swift      TLS session ticket + transport params 缓存
   QUICPacket.swift            长/短包头、包号编解码、头保护、AEAD 保护
   QUICFrames.swift            QUIC v1 帧编解码
@@ -199,7 +199,7 @@ let connection = SwiftQUICConnection(host: "127.0.0.1", port: 21250,
   `ack_delay_exponent` 与 `max_ack_delay`；
 - 丢包恢复：包阈值 3、时间阈值 9/8 RTT、PTO（指数退避），按 sent packet
   里记录的帧精确重传 CRYPTO/STREAM，控制帧按最新值重发；
-- 拥塞控制：可插拔接口 `QUICCongestionControl`，内置 NewReno 与 Brutal；
+- 拥塞控制：可插拔接口 `QUICCongestionControl`，内置 NewReno、CUBIC 与 Brutal；
   Brutal 按配置速率做 token bucket pacing，`cwnd = 2 × BDP / ackRate`；
 - 流控：连接级 + 流级收发窗口，接收侧按消费量补发 `MAX_DATA` /
   `MAX_STREAM_DATA`，发送侧受对端窗口限制；
@@ -261,17 +261,21 @@ datagrams.receive { data, error in ... }
 - 接收端在无等待者时缓存最近 64 条，超出丢弃最旧的；连接关闭时把在途
   `receive` 以错误唤醒。
 
-### 拥塞控制（NewReno / Brutal）
+### 拥塞控制（NewReno / CUBIC / Brutal）
 
 ```swift
 var config = SwiftQUICConnection.Configuration(alpn: ["h3"])
-config.congestionControl = .brutal   // 默认 .newReno
+config.congestionControl = .brutal   // 默认 .newReno；可选 .cubic
 config.brutalTXRate = 20_000_000     // bit/s，客户端发往服务端
 config.brutalRXRate = 100_000_000    // bit/s，服务端发往客户端（对称配置）
 ```
 
 - `QUICCongestionControl` 只暴露窗口、pacing 放行时间与 ack/loss/RTT/PTO
   事件；发送路径不区分算法；
+- CUBIC（RFC 9438）：慢启动同 NewReno；拥塞避免按 `W(t)=C·MSS·(t-K)^3+W_max`
+  增长（C=0.4，beta=0.7），并与 Reno 友好估计取较大值。不做 pacing。
+  适用 MASQUE / ShadowQUIC 的 `congestion-controller=cubic`；本机 SwiftQUIC
+  自检用 `QUIC_TEST_CC=cubic` 跑过 1-RTT 双向回显与迁移用例。
 - NewReno：初始窗口 12000 字节，慢启动/拥塞避免，一次拥塞事件（同一 RTT）
   只减半一次；PTO 也会减窗；
 - Brutal（Hysteria2 算法）：发送速率固定为 `txRate`，丢包不改变速率与窗口；

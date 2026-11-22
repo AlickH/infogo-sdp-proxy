@@ -106,7 +106,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = "shadowquic 需要 username 与 password"
         } else if !ccRaw.isEmpty && cc == nil {
             error = "shadowquic 不支持 congestion-controller=\(ccRaw)"
-                + "（可选 newreno / brutal）"
+                + "（可选 newreno / cubic / brutal）"
         } else if !upRaw.isEmpty && up == 0 {
             error = "shadowquic up 速率无效: \(upRaw)"
         } else if !downRaw.isEmpty && down == 0 {

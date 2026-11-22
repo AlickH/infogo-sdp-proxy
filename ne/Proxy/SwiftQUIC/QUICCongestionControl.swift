@@ -4,6 +4,8 @@ import Foundation
 enum QUICCongestionControlKind: String {
     case newReno = "newreno"
     case brutal = "brutal"
+    /// RFC 9438 CUBIC。比 NewReno 在高 BDP 链路上更激进，丢包反应更温和。
+    case cubic = "cubic"
 }
 
 /// QUIC 拥塞控制接口。
@@ -224,5 +226,115 @@ final class QUICBrutalCongestionControl: QUICCongestionControl {
         }
         let rate = Double(acknowledged) / Double(acknowledged + lost)
         currentAckRate = max(Self.minimumAckRate, rate)
+    }
+}
+
+
+/// RFC 9438 的 CUBIC。
+///
+/// 慢启动阶段与 NewReno 相同（每个 ACK 窗口 +acked）；进入拥塞避免后按
+/// 三次函数 `W(t) = C·MSS·(t-K)^3 + W_max` 增长，同时维护一条 Reno 友好
+/// 的线性估计 `W_est`，取两者较大值——这样在低 BDP 链路上不会比 Reno 差。
+///
+/// 参数：C=0.4、beta=0.7（丢包后窗口乘 0.7，比 NewReno 的 0.5 温和）。
+/// 不做 pacing（nextSendTime 恒为 0），与 NewReno 一致；QUIC 的发送路径
+/// 仍按 congestionWindow 控制。
+final class QUICCubicCongestionControl: QUICCongestionControl {
+    let name = "cubic"
+    let pacingRate: Double = 0
+    let ackRate: Double = 1
+
+    private let maximumSegmentSize = 1200
+    private let maximumWindow = 16 * 1024 * 1024
+    private static let beta = 0.7
+    private static let c = 0.4
+
+    private var window: Int
+    private var slowStartThreshold = Int.max
+    private var smoothedRTT = 0.1
+    /// 上一次丢包前的窗口（字节），CUBIC 三次曲线的平台。
+    private var windowMax: Double = 0
+    /// 曲线从 windowMax 回落到当前窗口所需的时间（秒）。
+    private var k: Double = 0
+    private var epochStart: Double?
+    /// Reno 友好估计（字节）。
+    private var windowEstimate: Double = 0
+    private var lastReduction = -Double.infinity
+
+    init(initialCongestionWindow: Int = 0) {
+        if initialCongestionWindow > 0 {
+            window = max(initialCongestionWindow, 2 * 1200)
+        } else {
+            window = 12_000
+        }
+    }
+
+    var congestionWindow: Int { window }
+
+    func nextSendTime(now: Double) -> Double { 0 }
+
+    func onPacketSent(bytes: Int, now: Double) {}
+
+    func onPacketsAcked(ackedBytes: Int, packets: Int, now: Double) {
+        guard ackedBytes > 0 else { return }
+        // 慢启动：与 RFC 9002 NewReno 相同。
+        guard window >= slowStartThreshold else {
+            window = min(window + ackedBytes, maximumWindow)
+            return
+        }
+        if epochStart == nil {
+            epochStart = now
+            windowMax = max(windowMax, Double(window))
+            k = cubeRoot(max(0, (windowMax - Double(window))
+                             / (Self.c * Double(maximumSegmentSize))))
+            windowEstimate = Double(window)
+        }
+        let elapsed = now - (epochStart ?? now) + smoothedRTT
+        let cubicTarget = Self.c * Double(maximumSegmentSize)
+            * pow(max(0, elapsed - k), 3) + windowMax
+
+        // Reno 友好区：alpha = 3(1-beta)/(1+beta)，保证不劣于 Reno。
+        let alpha = 3 * (1 - Self.beta) / (1 + Self.beta)
+        windowEstimate += alpha * Double(maximumSegmentSize)
+            * Double(ackedBytes) / Double(max(window, maximumSegmentSize))
+        windowEstimate = min(max(windowEstimate, Double(window)),
+                             Double(maximumWindow))
+
+        let desired = max(cubicTarget, windowEstimate)
+        let increment = max(1, Int((desired - Double(window))
+                                   * Double(ackedBytes) / Double(max(window, maximumSegmentSize))))
+        window = min(window + increment, maximumWindow)
+    }
+
+    func onPacketsLost(bytes: Int, packets: Int, now: Double) {
+        guard packets > 0 else { return }
+        // 一个 RTT 内只减一次窗，避免同一拥塞事件重复惩罚。
+        guard now - lastReduction >= max(smoothedRTT, 0.001) else { return }
+        reduceWindow(now: now)
+    }
+
+    func onRTTUpdate(smoothedRTT: Double) {
+        guard smoothedRTT > 0 else { return }
+        self.smoothedRTT = smoothedRTT
+    }
+
+    func onPTO(now: Double) {
+        guard now - lastReduction >= max(smoothedRTT, 0.001) else { return }
+        reduceWindow(now: now)
+    }
+
+    private func reduceWindow(now: Double) {
+        lastReduction = now
+        windowMax = max(windowMax, Double(window))
+        window = max(Int(Double(window) * Self.beta), 2 * maximumSegmentSize)
+        slowStartThreshold = window
+        windowEstimate = Double(window)
+        epochStart = now
+        k = cubeRoot(max(0, (windowMax - Double(window))
+                         / (Self.c * Double(maximumSegmentSize))))
+    }
+
+    private func cubeRoot(_ value: Double) -> Double {
+        value <= 0 ? 0 : pow(value, 1.0 / 3.0)
     }
 }

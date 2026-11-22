@@ -1137,6 +1137,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .newReno:
             return QUICNewRenoCongestionControl(
                 initialCongestionWindow: configuration.initialCongestionWindow)
+        case .cubic:
+            return QUICCubicCongestionControl(
+                initialCongestionWindow: configuration.initialCongestionWindow)
         case .brutal:
             // 配置用 bit/s，算法内部用字节/秒。
             return QUICBrutalCongestionControl(
