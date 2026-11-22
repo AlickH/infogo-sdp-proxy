@@ -47,6 +47,11 @@ final class MergedTunnel: @unchecked Sendable {
     private static let dnsFallbackPhysicalKey = "sdp.merged.dnsFallbackPhysical"
     /// 域名分流 DNS：一行一条 `<后缀> <上游[,上游]>`。
     private static let dnsPolicyKey = "sdp.merged.dnsPolicy"
+    /// fallback DNS + 污染过滤。
+    private static let dnsFallbackKey = "sdp.merged.dnsFallback"
+    private static let dnsFallbackGeoIPKey = "sdp.merged.dnsFallback.geoip"
+    private static let dnsFallbackCIDRsKey = "sdp.merged.dnsFallback.cidrs"
+    private static let dnsFallbackDomainsKey = "sdp.merged.dnsFallback.domains"
     /// 本地代理：端口、LAN、认证。
     private static let localHTTPPortKey = "sdp.merged.localProxy.httpPort"
     private static let localSOCKSPortKey = "sdp.merged.localProxy.socksPort"
@@ -68,6 +73,10 @@ final class MergedTunnel: @unchecked Sendable {
     private var _dnsCooldown: Double
     private var _dnsFallbackPhysical: Bool
     private var _dnsPolicy: [String]
+    private var _dnsFallback: [String]
+    private var _dnsFallbackGeoIP: Bool
+    private var _dnsFallbackCIDRs: [String]
+    private var _dnsFallbackDomains: [String]
     private var _localHTTPPort: Int
     private var _localSOCKSPort: Int
     private var _localAllowLAN: Bool
@@ -98,6 +107,10 @@ final class MergedTunnel: @unchecked Sendable {
         _dnsCooldown = d.object(forKey: Self.dnsCooldownKey) as? Double ?? 30
         _dnsFallbackPhysical = d.bool(forKey: Self.dnsFallbackPhysicalKey)
         _dnsPolicy = d.stringArray(forKey: Self.dnsPolicyKey) ?? []
+        _dnsFallback = d.stringArray(forKey: Self.dnsFallbackKey) ?? []
+        _dnsFallbackGeoIP = d.bool(forKey: Self.dnsFallbackGeoIPKey)
+        _dnsFallbackCIDRs = d.stringArray(forKey: Self.dnsFallbackCIDRsKey) ?? []
+        _dnsFallbackDomains = d.stringArray(forKey: Self.dnsFallbackDomainsKey) ?? []
         _localHTTPPort = d.object(forKey: Self.localHTTPPortKey) as? Int ?? 11096
         _localSOCKSPort = d.object(forKey: Self.localSOCKSPortKey) as? Int ?? 11095
         _localAllowLAN = d.bool(forKey: Self.localAllowLANKey)
@@ -120,6 +133,10 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_dnsCooldown, forKey: Self.dnsCooldownKey)
         d.set(_dnsFallbackPhysical, forKey: Self.dnsFallbackPhysicalKey)
         d.set(_dnsPolicy, forKey: Self.dnsPolicyKey)
+        d.set(_dnsFallback, forKey: Self.dnsFallbackKey)
+        d.set(_dnsFallbackGeoIP, forKey: Self.dnsFallbackGeoIPKey)
+        d.set(_dnsFallbackCIDRs, forKey: Self.dnsFallbackCIDRsKey)
+        d.set(_dnsFallbackDomains, forKey: Self.dnsFallbackDomainsKey)
         d.set(_localHTTPPort, forKey: Self.localHTTPPortKey)
         d.set(_localSOCKSPort, forKey: Self.localSOCKSPortKey)
         d.set(_localAllowLAN, forKey: Self.localAllowLANKey)
@@ -160,6 +177,12 @@ final class MergedTunnel: @unchecked Sendable {
         out["dnsCooldown"] = _dnsCooldown
         out["dnsFallbackPhysical"] = _dnsFallbackPhysical
         out["dnsPolicy"] = _dnsPolicy
+        out["dnsFallback"] = _dnsFallback
+        out["fallbackFilter"] = [
+            "geoip": _dnsFallbackGeoIP,
+            "ipcidr": _dnsFallbackCIDRs,
+            "domain": _dnsFallbackDomains,
+        ]
         out["localProxy"] = [
             "httpPort": _localHTTPPort,
             "socksPort": _localSOCKSPort,
@@ -397,6 +420,30 @@ final class MergedTunnel: @unchecked Sendable {
         _localAllowLAN = config.allowLAN
         _localUser = config.username
         _localPass = config.password
+        persistLocked()
+        lock.unlock()
+    }
+
+    struct DNSFallbackConfig {
+        var servers: [String]
+        var geoip: Bool
+        var cidrs: [String]
+        var domains: [String]
+    }
+
+    var dnsFallbackConfig: DNSFallbackConfig {
+        lock.lock(); defer { lock.unlock() }
+        return DNSFallbackConfig(servers: _dnsFallback, geoip: _dnsFallbackGeoIP,
+                                 cidrs: _dnsFallbackCIDRs,
+                                 domains: _dnsFallbackDomains)
+    }
+
+    func setDNSFallback(_ config: DNSFallbackConfig) {
+        lock.lock()
+        _dnsFallback = config.servers
+        _dnsFallbackGeoIP = config.geoip
+        _dnsFallbackCIDRs = config.cidrs
+        _dnsFallbackDomains = config.domains
         persistLocked()
         lock.unlock()
     }

@@ -238,6 +238,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
+        Self.applyDNSFallback(d, cfg: cfg)
         d.setDNSMode((cfg["dnsMode"] as? String) ?? (((cfg["dnsUpstreams"] as? [String]) ?? []).isEmpty ? "system" : "custom"))
         d.register(engineList)
         // 用户规则优先于引擎自带路由。
@@ -571,6 +572,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
+        Self.applyDNSFallback(d, cfg: cfg)
         d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
         let removed = d.swapEngines(next)
         engines = next
@@ -974,6 +976,18 @@ final class MergedProvider: NEPacketTunnelProvider {
         dispatcher.setECHStripPredicate { host in
             hosts.shouldIntercept(host: host, port: 443)
         }
+    }
+
+    /// ne-config 的 fallback DNS + fallback-filter。
+    private static func applyDNSFallback(_ d: PacketDispatcher,
+                                         cfg: [String: Any]) {
+        let servers = (cfg["dnsFallback"] as? [String]) ?? []
+        let raw = (cfg["fallbackFilter"] as? [String: Any]) ?? [:]
+        let geoip = (raw["geoip"] as? Bool) ?? false
+        let cidrs = (raw["ipcidr"] as? [String]) ?? []
+        let domains = (raw["domain"] as? [String]) ?? []
+        d.setDNSFallback(servers: servers, geoip: geoip,
+                         cidrs: cidrs, domains: domains)
     }
 
     /// 把有 netstack 的隧道引擎注册成流式拨号器；移除的引擎同步注销。

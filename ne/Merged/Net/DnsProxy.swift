@@ -219,6 +219,49 @@ final class FakeIPPool: @unchecked Sendable {
     }
 }
 
+/// mihomo `fallback-filter` 的轻量版：判断一个上游应答是否像被污染。
+///
+/// 只处理 A 记录（和 DnsMessage 的解析范围一致）：
+///   - `domain` 命中：直接认为需要 fallback；
+///   - `ipcidr` 命中：应答里有地址落在这些网段 → 需要 fallback；
+///   - `geoip`：应答里有非 CN 地址 → 需要 fallback（`geoipIsCN` 由
+///     PacketDispatcher 注入 GeoIPStore；数据库不可用时该规则关闭）。
+struct DNSFallbackFilter: Sendable {
+    var domains: [String] = []
+    var cidrs: [IPPrefix] = []
+    var geoip: Bool = false
+
+    static func make(geoip: Bool, cidrs: [String], domains: [String])
+        -> (filter: DNSFallbackFilter, issues: [String]) {
+        var filter = DNSFallbackFilter()
+        var issues: [String] = []
+        filter.geoip = geoip
+        filter.domains = domains.map {
+            $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        }.filter { !$0.isEmpty }
+        for raw in cidrs {
+            let text = raw.trimmingCharacters(in: .whitespaces)
+            guard let prefix = IPPrefix(cidr: text) else {
+                issues.append("fallback-filter ipcidr 无效：\(text)")
+                continue
+            }
+            filter.cidrs.append(prefix)
+        }
+        return (filter, issues)
+    }
+
+    func matchesDomain(_ domain: String) -> Bool {
+        let name = domain.lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return domains.contains { name == $0 || name.hasSuffix("." + $0) }
+    }
+
+    func contains(ip: String) -> Bool {
+        guard let value = IPPrefix.parseIP(ip) else { return false }
+        return cidrs.contains { $0.contains(value) }
+    }
+}
+
 /// 域名分流 DNS（mihomo `nameserver-policy` 的轻量版）。
 ///
 /// 一行一条：`<域名后缀> <上游>[,<上游>...]`，例如
@@ -329,6 +372,63 @@ final class DnsProxy {
     /// 域名分流策略（最长后缀优先）；nil/空表示全部用默认上游。
     private var policy: DNSPolicy?
     private let policyLock = NSLock()
+
+    /// fallback 上游与污染判定；空/关闭时不影响原路径。
+    private var fallbackServers: [String] = []
+    private var fallbackFilter = DNSFallbackFilter()
+    private var geoipIsCN: ((String) -> Bool)?
+    private let fallbackLock = NSLock()
+
+    func setFallback(servers: [String], filter: DNSFallbackFilter,
+                     geoipIsCN: ((String) -> Bool)?) {
+        fallbackLock.lock()
+        fallbackServers = servers
+        fallbackFilter = filter
+        self.geoipIsCN = geoipIsCN
+        fallbackLock.unlock()
+    }
+
+    private func fallbackSnapshot()
+        -> (servers: [String], filter: DNSFallbackFilter,
+            geoipIsCN: ((String) -> Bool)?) {
+        fallbackLock.lock(); defer { fallbackLock.unlock() }
+        return (fallbackServers, fallbackFilter, geoipIsCN)
+    }
+
+    /// 应答是否像被污染；调用方只在没有命中 nameserver-policy 时调用。
+    private func shouldFallback(domain: String, response: Data) -> Bool {
+        let snapshot = fallbackSnapshot()
+        guard !snapshot.servers.isEmpty else { return false }
+        if snapshot.filter.matchesDomain(domain) { return true }
+        let answers = DnsMessage.parseAnswers(response)
+        guard !answers.isEmpty else { return false }
+        if answers.contains(where: { snapshot.filter.contains(ip: $0.ip) }) {
+            return true
+        }
+        if snapshot.filter.geoip, let isCN = snapshot.geoipIsCN {
+            return answers.contains { !isCN($0.ip) }
+        }
+        return false
+    }
+
+    /// 依次问 fallback 上游；全失败返回 nil，调用方保留主应答。
+    private func askFallback(query: Data, domain: String) -> Data? {
+        let servers = fallbackSnapshot().servers
+        for server in servers {
+            guard let data = Self.ask(server: server, query: query,
+                                      timeout: max(1, Int(ceil(queryDeadline))))
+            else {
+                noteUpstream(server, success: false, domain: domain)
+                continue
+            }
+            noteUpstream(server, success: true, domain: domain)
+            if Self.containsFakeAddress(data) { continue }
+            Diag.log("dns", "污染判定命中，改用 fallback \(server)（域名 \(domain)）")
+            return data
+        }
+        Diag.log("dns", "fallback 全部失败，保留主应答（域名 \(domain)）")
+        return nil
+    }
 
     func setPolicy(_ policy: DNSPolicy?) {
         policyLock.lock(); self.policy = policy; policyLock.unlock()
@@ -684,7 +784,9 @@ final class DnsProxy {
                                rejectFakeAnswers: Bool,
                                completion: @escaping (Data?) -> Void) {
         // 域名分流：命中策略就只问策略里的上游，不再混用默认列表。
-        let all = policyServers(for: domain) ?? activeUpstreams()
+        let policyTargets = policyServers(for: domain)
+        let policyMatched = policyTargets != nil
+        let all = policyTargets ?? activeUpstreams()
         let cooled = all.filter { upstreamAllowed($0) }
         // 全部在冷却中时只放一个“最早到期”的上游做半开探测，避免每次
         // 查询都把整组冷却中的上游全部重试。
@@ -717,6 +819,13 @@ final class DnsProxy {
                 self.noteUpstream(server, success: true, domain: domain)
                 if rejectFakeAnswers, Self.containsFakeAddress(data) {
                     Diag.log("dns", "上游 \(server) 对 \(domain) 返回假 IP 段地址，丢弃")
+                    return
+                }
+                if !policyMatched,
+                   self.shouldFallback(domain: domain, response: data) {
+                    let fallback = self.askFallback(query: query, domain: domain)
+                    guard once.claim() else { return }
+                    completion(fallback ?? data)
                     return
                 }
                 guard once.claim() else { return }

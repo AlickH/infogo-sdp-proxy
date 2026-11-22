@@ -70,6 +70,12 @@ final class GeoIPStore: @unchecked Sendable {
     ///
     /// 数据库缺失时返回 false——规则不命中，规则表继续往下走。这是有意的：
     /// 猜一个结果会让流量走错出口，比不命中更危险。
+    /// 国家库是否已加载；DNS fallback 的 geoip 判定依赖它。
+    var hasCountryDB: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return countryDB != nil
+    }
+
     func contains(_ code: String, ip: UInt32) -> Bool {
         lock.lock(); let db = countryDB; lock.unlock()
         guard let db else { return false }

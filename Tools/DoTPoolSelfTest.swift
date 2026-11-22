@@ -109,6 +109,7 @@ final class PhysicalPath: @unchecked Sendable {
 @main
 struct DoTPoolSelfTest {
     static var dotPort: UInt16 = 0
+    static var fallbackDotPort: UInt16 = 0
     static var controlPort: UInt16 = 0
     static var online = true
     static var passed = 0
@@ -502,6 +503,25 @@ struct DoTPoolSelfTest {
         check("空策略", empty.isEmpty)
     }
 
+    /// 场景 10：fallback-filter 的解析与匹配（纯逻辑）。
+    static func scenarioDNSFallbackFilter() {
+        print("\n== 10. fallback 污染过滤 ==")
+        let (filter, issues) = DNSFallbackFilter.make(
+            geoip: true,
+            cidrs: ["203.0.113.0/24", "bogus", "10.0.0.0/8"],
+            domains: ["corp.example.com", ".Example.ORG."])
+        check("非法 CIDR 被报出", issues.count == 1, "\(issues)")
+        check("域名后缀命中", filter.matchesDomain("a.corp.example.com"))
+        check("域名自身命中", filter.matchesDomain("corp.example.com"))
+        check("域名大小写/点归一化", filter.matchesDomain("x.example.org"))
+        check("未命中域名", !filter.matchesDomain("other.com"))
+        check("CIDR 命中", filter.contains(ip: "203.0.113.7"))
+        check("CIDR 命中第二个网段", filter.contains(ip: "10.1.2.3"))
+        check("CIDR 未命中", !filter.contains(ip: "1.1.1.1"))
+        check("非 IP 不命中", !filter.contains(ip: "not-an-ip"))
+        check("GEOIP 开关保留", filter.geoip)
+    }
+
     /// 场景 8：完整生产入口 `DnsProxy.handle` → 上游查询 → fake-IP 改写。
     ///
     /// 连接池改动不能破坏「三态决策 / 假 IP 分配 / 响应改写」这条既有链路；
@@ -552,6 +572,55 @@ struct DoTPoolSelfTest {
               answers(httpsResponse).isEmpty, "\(String(describing: httpsResponse))")
         check("本场景连接数仍为 1", stats()?.connections == 1,
               "connections=\(stats()?.connections ?? -1)")
+    }
+
+    /// 场景 11：主上游返回非 CN 地址 → 自动改用 fallback 的真实 E2E。
+    static func scenarioDNSFallbackE2E() {
+        print("\n== 11. fallback 污染过滤 E2E ==")
+        guard fallbackDotPort != 0 else {
+            check("fallback E2E（未提供 --fallback-dot-port）", false)
+            return
+        }
+        let proxy = DnsProxy(pool: FakeIPPool(), upstreams: [skippedDotServer])
+        proxy.decide = { _, _ in .pass }
+        proxy.setTiming(deadline: 3, cooldown: 30)
+        let (filter, issues) = DNSFallbackFilter.make(
+            geoip: true, cidrs: [], domains: [])
+        check("fallback 过滤器就绪", issues.isEmpty, "\(issues)")
+        proxy.setFallback(
+            servers: ["tls://127.0.0.1:\(fallbackDotPort)#skip-cert-verify=true"],
+            filter: filter,
+            geoipIsCN: { ip in ip == "198.51.100.9" })
+
+        let sem = DispatchSemaphore(value: 0)
+        var response: Data?
+        _ = proxy.handle(query: makeQuery("same.dot.test", id: 0x7601)) { data in
+            response = data
+            sem.signal()
+        }
+        let done = sem.wait(timeout: .now() + 6) == .success
+        let ips = answers(response)
+        check("污染应答改用 fallback", done && ips.first == "198.51.100.9",
+              "\(ips) done=\(done)")
+
+        // 反向：GEOIP 认为主应答是 CN 时不能触发 fallback。
+        let cleanProxy = DnsProxy(pool: FakeIPPool(), upstreams: [skippedDotServer])
+        cleanProxy.decide = { _, _ in .pass }
+        cleanProxy.setTiming(deadline: 3, cooldown: 30)
+        cleanProxy.setFallback(
+            servers: ["tls://127.0.0.1:\(fallbackDotPort)#skip-cert-verify=true"],
+            filter: filter,
+            geoipIsCN: { _ in true })
+        let cleanSem = DispatchSemaphore(value: 0)
+        var cleanResponse: Data?
+        _ = cleanProxy.handle(query: makeQuery("same.dot.test", id: 0x7602)) { data in
+            cleanResponse = data
+            cleanSem.signal()
+        }
+        let cleanDone = cleanSem.wait(timeout: .now() + 6) == .success
+        let cleanIPs = answers(cleanResponse)
+        check("未污染不使用 fallback", cleanDone && cleanIPs.first == "203.0.113.7",
+              "\(cleanIPs) done=\(cleanDone)")
     }
 
     /// 场景 7：回归——未被本次改动触碰的 UDP / TCP / DoH / DoQ / 公网 DoT。
@@ -614,6 +683,8 @@ struct DoTPoolSelfTest {
                 dotPort = args.popFirst().flatMap(UInt16.init) ?? 0
             case "--control-port":
                 controlPort = args.popFirst().flatMap(UInt16.init) ?? 0
+            case "--fallback-dot-port":
+                fallbackDotPort = args.popFirst().flatMap(UInt16.init) ?? 0
             case "--offline-only":
                 online = false
             default:
@@ -640,6 +711,8 @@ struct DoTPoolSelfTest {
         scenarioIdleClose()
         scenarioFullDnsProxyPath()
         scenarioDNSPolicy()
+        scenarioDNSFallbackFilter()
+        scenarioDNSFallbackE2E()
         if online { scenarioProtocolRegression() }
         _ = control("SHUTDOWN")
 

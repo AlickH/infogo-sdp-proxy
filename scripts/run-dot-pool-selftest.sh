@@ -77,6 +77,30 @@ python3 -u Tools/DoTPoolTestServer.py \
   > "$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
+echo "==> 启动 fallback DoT 服务端（198.51.100.9）"
+FALLBACK_LOG="$BUILD/fallback-server.log"
+: > "$FALLBACK_LOG"
+python3 -u Tools/DoTPoolTestServer.py \
+  --cert "$BUILD/dot-cert.pem" --key "$BUILD/dot-key.pem" \
+  --answer-ip 198.51.100.9 > "$FALLBACK_LOG" 2>&1 &
+FALLBACK_PID=$!
+cleanup() {
+  kill "$SERVER_PID" "$FALLBACK_PID" ${LOG_PID:-} >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+FALLBACK_DOT=""
+for _ in $(seq 1 100); do
+  if grep -q "^READY " "$FALLBACK_LOG" 2>/dev/null; then
+    FALLBACK_DOT="$(grep '^READY ' "$FALLBACK_LOG" | head -1 \
+      | sed -E 's/^READY dot=([0-9]+).*/\1/')"
+    break
+  fi
+  sleep 0.05
+done
+[ -n "$FALLBACK_DOT" ] || { echo "❌ fallback DoT 未就绪"; cat "$FALLBACK_LOG"; exit 1; }
+echo "    fallback DoT 127.0.0.1:$FALLBACK_DOT"
+
 DOT=""; CONTROL=""
 for _ in $(seq 1 100); do
   if grep -q "^READY " "$SERVER_LOG" 2>/dev/null; then
@@ -93,7 +117,8 @@ echo "    DoT 127.0.0.1:$DOT  控制口 127.0.0.1:$CONTROL"
 
 echo "==> 运行自检"
 set +e
-"$BIN" --dot-port "$DOT" --control-port "$CONTROL"
+"$BIN" --dot-port "$DOT" --control-port "$CONTROL" \
+  --fallback-dot-port "$FALLBACK_DOT"
 rc=$?
 set -e
 

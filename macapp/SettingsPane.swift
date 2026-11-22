@@ -427,8 +427,15 @@ struct DnsSettingsPage: View {
     @State private var cooldown = String(MergedTunnel.shared.dnsCooldown)
     @State private var fallbackPhysical = MergedTunnel.shared.dnsFallbackPhysical
     @State private var policyText = MergedTunnel.shared.dnsPolicy.joined(separator: "\n")
+    @State private var fallback = MergedTunnel.shared.dnsFallbackConfig.servers
+    @State private var fallbackGeoIP = MergedTunnel.shared.dnsFallbackConfig.geoip
+    @State private var fallbackDomainsText = MergedTunnel.shared.dnsFallbackConfig.domains
+        .joined(separator: "\n")
+    @State private var fallbackCIDRsText = MergedTunnel.shared.dnsFallbackConfig.cidrs
+        .joined(separator: "\n")
     @State private var newPlain = ""
     @State private var newEncrypted = ""
+    @State private var newFallback = ""
 
     var body: some View {
         Form {
@@ -538,6 +545,63 @@ struct DnsSettingsPage: View {
             }
 
             Section {
+                if fallback.isEmpty {
+                    Text("未配置 fallback DNS")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(fallback.indices, id: \.self) { i in
+                    HStack(spacing: 8) {
+                        TextField("tls://1.1.1.1", text: Binding(
+                            get: { i < fallback.count ? fallback[i] : "" },
+                            set: { if i < fallback.count { fallback[i] = $0 } }))
+                        Button {
+                            if i < fallback.count { fallback.remove(at: i) }
+                        } label: {
+                            Image(systemName: "minus.circle.fill").foregroundStyle(.red)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("增加 fallback DNS…", text: $newFallback)
+                        .onSubmit { add(&fallback, newFallback); newFallback = "" }
+                    Button("增加") {
+                        add(&fallback, newFallback); newFallback = ""
+                    }
+                    .disabled(newFallback.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                Toggle("GEOIP 污染检测（应答里出现非 CN 地址时改用 fallback）",
+                       isOn: $fallbackGeoIP)
+                Text("触发条件（可组合）：上面域名后缀命中、应答 IP 落在下面 CIDR、或 GEOIP 检测到非 CN。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $fallbackDomainsText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(minHeight: 44)
+                    .overlay(RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25)))
+                Text("触发 fallback 的域名后缀，一行一个（可空）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                TextEditor(text: $fallbackCIDRsText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(minHeight: 44)
+                    .overlay(RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25)))
+                Text("触发 fallback 的 IP 网段，一行一个，如 203.0.113.0/24（可空）")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("Fallback / 污染过滤")
+            } footer: {
+                Text("主上游的应答像被污染时才问 fallback；fallback 全部失败会保留主应答。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section {
                 LabeledContent("查询 deadline") {
                     HStack(spacing: 6) {
                         TextField("2.0", text: $deadline)
@@ -597,5 +661,17 @@ struct DnsSettingsPage: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         MergedTunnel.shared.setDNSPolicy(policy)
+        let lines = { (text: String) -> [String] in
+            text.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                .map(String.init)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        MergedTunnel.shared.setDNSFallback(.init(
+            servers: fallback.map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty },
+            geoip: fallbackGeoIP,
+            cidrs: lines(fallbackCIDRsText),
+            domains: lines(fallbackDomainsText)))
     }
 }

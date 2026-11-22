@@ -44,6 +44,10 @@ final class PacketDispatcher {
     private var echStripPredicate: ((String) -> Bool)?
     /// 域名分流 DNS；同样可能在 DNS 代理创建前就下发。
     private var dnsPolicy: DNSPolicy?
+    /// fallback 上游与污染过滤；同样可能在 DNS 代理创建前下发。
+    private var dnsFallbackServers: [String] = []
+    private var dnsFallbackFilter = DNSFallbackFilter()
+    private var dnsGeoIPCheck: ((String) -> Bool)?
     /// 上游 DNS。启动时由引擎配置决定，之后可被界面覆盖。
     private var dnsUpstreams: [String] = []
     /// 用户在设置里指定的 DNS 上游（可含 tls:// / https://）；非空时覆盖引擎默认。
@@ -549,6 +553,13 @@ final class PacketDispatcher {
             lock.unlock()
             proxy.setECHStripPredicate(strip)
             proxy.setPolicy(policy)
+            lock.lock()
+            let fbServers = dnsFallbackServers
+            let fbFilter = dnsFallbackFilter
+            let fbGeo = dnsGeoIPCheck
+            lock.unlock()
+            proxy.setFallback(servers: fbServers, filter: fbFilter,
+                              geoipIsCN: fbGeo)
             dnsProxy = proxy
             Diag.log("dns", "DNS 代理就绪 @ \(FakeIPPool.dnsAddress):53 上游=\(upstreams.joined(separator: ","))")
             // 自检：立刻解析一个域名，确认「假IP ↔ 真实IP」双向映射建立，
@@ -665,6 +676,39 @@ final class PacketDispatcher {
     /// 在 start 之前注入 pcap 写入点。
     func setPcapSink(_ sink: PcapSink?) {
         pcapSink = sink
+    }
+
+    /// 由 MergedProvider 在冷启动/热更新时下发 fallback DNS。
+    func setDNSFallback(servers: [String], geoip: Bool, cidrs: [String],
+                        domains: [String]) {
+        var useGeoIP = geoip
+        var geoCheck: ((String) -> Bool)?
+        if geoip {
+            if GeoIPStore.shared.hasCountryDB {
+                geoCheck = { ip in
+                    guard let v = IPPrefix.parseIP(ip) else { return true }
+                    return GeoIPStore.shared.contains("CN", ip: v)
+                }
+            } else {
+                useGeoIP = false
+                Diag.log("dns", "fallback-filter.geoip 已配置但 GeoIP 库未加载，该规则关闭")
+            }
+        }
+        let (filter, issues) = DNSFallbackFilter.make(
+            geoip: useGeoIP, cidrs: cidrs, domains: domains)
+        for issue in issues { Diag.log("dns", issue) }
+        lock.lock()
+        dnsFallbackServers = servers
+        dnsFallbackFilter = filter
+        dnsGeoIPCheck = geoCheck
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setFallback(servers: servers, filter: filter, geoipIsCN: geoCheck)
+        if !servers.isEmpty {
+            Diag.log("dns", "fallback DNS " + servers.joined(separator: ",")
+                     + (filter.geoip ? "（GEOIP 污染检测）" : "")
+                     + (filter.cidrs.isEmpty ? "" : "（\(filter.cidrs.count) 个 CIDR）"))
+        }
     }
 
     /// 由 MergedProvider 在冷启动/热更新时下发域名分流 DNS。

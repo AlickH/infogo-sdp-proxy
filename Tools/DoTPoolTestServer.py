@@ -121,6 +121,9 @@ def encode_qname(name):
     return out + b"\x00"
 
 
+ANSWER_IP = "203.0.113.7"
+
+
 def ip_for(name):
     """查询名 → 应答 A 记录。q<N> 的地址编码 N，方便逐查询校验正确性。"""
     if name.startswith("q") and ".dot.test" in name:
@@ -130,8 +133,8 @@ def ip_for(name):
             idx = int(digits)
             return "10.9.%d.%d" % (idx >> 8, idx & 0xFF)
     if ".dot.test" in name and name.endswith(".dot.test"):
-        return "203.0.113.7"
-    return "203.0.113.7"
+        return ANSWER_IP
+    return ANSWER_IP
 
 
 def delay_for(name):
@@ -324,7 +327,10 @@ def main():
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
     parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--answer-ip", default="203.0.113.7")
     args = parser.parse_args()
+    global ANSWER_IP
+    ANSWER_IP = args.answer_ip
 
     cert_dir = __import__("os").path.dirname(args.cert) or "."
     if not __import__("os").path.isdir(cert_dir):

@@ -79,6 +79,15 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
   不再混用默认列表。适合企业内网域名。不支持 geosite / fallback 过滤。
 - 代理域名的 AAAA 查询回 NODATA（只伪造 IPv4 fake-IP）；解密名单内的
   HTTPS(65) 查询也回 NODATA，用于剥离 ECHConfig（见 `docs/MITM.md`）。
+### DNS fallback / 污染过滤
+
+- 主上游应答像被污染时才问 `fallback` 上游；fallback 全失败保留主应答。
+- 触发条件（可组合）：`fallback-filter.domain` 域名后缀命中、
+  应答 A 记录落在 `ipcidr`、或 `geoip: true` 时出现非 CN 地址
+  （GeoIP 库未加载则 geoip 规则关闭并记日志）。
+- nameserver-policy 命中的域名不走 fallback（策略是权威的）。
+- 设置页「Fallback / 污染过滤」配置；自检覆盖过滤器纯逻辑与
+  两个真实 DoT 源站（主 203.0.113.7 非 CN → fallback 198.51.100.9）的 E2E。
 
 ## 为什么本地代理必须在 NE
 
