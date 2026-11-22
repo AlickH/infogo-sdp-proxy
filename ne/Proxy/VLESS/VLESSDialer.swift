@@ -1251,6 +1251,71 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
+    /// 链式 UDP：base 到达 VLESS 服务器后，普通 TLS（暂不支持 REALITY/
+    /// ShadowTLS/Restls/JLS/指纹/传输层）发 mux 请求，再在 mux 会话上
+    /// openXUDP。vision 的 UDP 仍是 XUDP over mux.cool，语义不变。
+    func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
+                          queue: DispatchQueue) -> UDPFlowTransport? {
+        guard !server.isEmpty, port > 0,
+              muxConfigError == nil,
+              !smuxEnabled || (smuxOption?.onlyTCP ?? false),
+              // vision 的数据面要过 RealityVision 层，链式 UDP 暂不支持。
+              flow.isEmpty,
+              xudpEnabled,
+              reality == nil, shadowTLS == nil, restls == nil, jls == nil,
+              clientFingerprint == nil, tlsModifiersError == nil,
+              network == "tcp" || network.isEmpty,
+              let uuidBytes = VLESSUUID.bytes(uuid),
+              let header = VLESSRequest.encodeMux(uuid: uuidBytes,
+                                                  addons: VLESSAddons.none)
+        else { base.cancel(); return nil }
+
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable { var transport: UDPFlowTransport? }
+        let box = Box()
+        let muxQueue = DispatchQueue(label: "vless.xudp.chain")
+        let finish: @Sendable (ProxyStream) -> Void = { stream in
+            let stripped = VLESSStream(inner: stream)
+            let session = VLESSMuxSession(inner: stripped, queue: muxQueue,
+                                          maxConcurrency: 1, idleTimeout: 60)
+            session.start()
+            if let transport = session.openXUDP(host: host, port: targetPort,
+                                                ownsSession: true) {
+                box.transport = transport
+            } else {
+                stream.cancel()
+            }
+            sem.signal()
+        }
+        let sendHeader: @Sendable (ProxyStream) -> Void = { stream in
+            stream.send(Data(header)) { error in
+                if error != nil {
+                    stream.cancel()
+                    sem.signal()
+                } else {
+                    finish(stream)
+                }
+            }
+        }
+        if config.bool("tls") {
+            let tls = ProxyTLS.from(config: config, server: server, maps: maps)
+            TLSOverStream.connect(base: base, serverName: tls.serverName,
+                                  skipVerify: tls.skipVerify, alpn: tls.alpn,
+                                  queue: queue) { result in
+                switch result {
+                case .failure:
+                    base.cancel(); sem.signal()
+                case .success(let stream):
+                    sendHeader(stream)
+                }
+            }
+        } else {
+            sendHeader(base)
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return box.transport
+    }
+
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, port > 0 else { return nil }
