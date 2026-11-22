@@ -39,6 +39,10 @@ struct MatchContext {
     let port: UInt16?
     let domain: String?
     var ipProtocol: UInt8? = nil
+    var source: UInt32 = 0
+    var source6: [UInt8]? = nil
+    var inType: String? = nil
+    var inPort: UInt16? = nil
     var sniffedProtocol: String? = nil
     var realIP: UInt32? = nil
 }

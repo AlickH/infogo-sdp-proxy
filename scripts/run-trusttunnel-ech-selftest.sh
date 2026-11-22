@@ -254,6 +254,9 @@ done
 retry_build swiftc -O -swift-version 5 -D BORING_TLS \
     ${PROXY_SOURCES} \
     "${SELFTEST_NE_SOURCES[@]}" \
+    Tools/MITMRuntimeTestStub.swift \
+    ne/MITM/NWBridge.swift \
+    ne/Capture/PcapRecorder.swift \
     "${OBJS[@]}" \
     Tools/TrustTunnelECHSelfTest/main.swift \
     -import-objc-header ne/bridge.h \

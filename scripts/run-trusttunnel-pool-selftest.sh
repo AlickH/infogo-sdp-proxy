@@ -196,6 +196,9 @@ build_harness() {
     swiftc -O -swift-version 5 \
         ${PROXY_SOURCES} \
         "${SELFTEST_NE_SOURCES[@]}" \
+    Tools/MITMRuntimeTestStub.swift \
+    ne/MITM/NWBridge.swift \
+    ne/Capture/PcapRecorder.swift \
         "${objects[@]}" \
         Tools/TrustTunnelPoolSelfTest/main.swift \
         -import-objc-header ne/bridge.h \

@@ -38,6 +38,9 @@ done
 swiftc -O -swift-version 5 \
     ${PROXY_SOURCES} \
     "${SELFTEST_NE_SOURCES[@]}" \
+    Tools/MITMRuntimeTestStub.swift \
+    ne/MITM/NWBridge.swift \
+    ne/Capture/PcapRecorder.swift \
     "${PROBE_OBJS[@]}" \
     Tools/RelayBench/main.swift \
     -import-objc-header ne/bridge.h \
