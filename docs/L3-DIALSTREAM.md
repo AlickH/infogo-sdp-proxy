@@ -97,13 +97,28 @@ Swift 侧（Round 12 已接）：
 - 目标地址可以是域名：`WgDialSetup` 接收隧道 DNS，Go 侧用 netstack 的
   `LookupHost` 解析（失败不回落到系统 DNS，避免绕回自己的 DNS 代理）。
 
-验证边界：
+验证（本机已全绿）：
 
-- `scripts/run-wg-stream-selftest.sh`：Swift ↔ Go 桥 + `WGStream` 收发在真实
-  WG 服务端上 PASS（UDP echo；服务端只回显 UDP/ICMP）。
-- TCP 端到端还没有本地服务端（wg-selftest-server 没有 TCP 栈），需要真机/
-  远端 WG 对端补测；`WgDialTCP` 走的是同一 netstack 路径。
-- 真机长稳（睡眠唤醒、WG 重握手后的连接恢复）待验证。
+- `scripts/run-wg-stream-selftest.sh`：Swift ↔ Go 桥 + `WGStream` 收发，
+  UDP echo PASS。
+- `scripts/run-wg-tcp-selftest.sh`：服务端 `Tools/wg-netstack-server` 在
+  gVisor netstack 上跑 TCP echo；客户端走生产 `WgDialTCP` + `WGStream`，
+  64B / 1200B / 8192B 逐字节回显 + **半关闭后读到 EOF**，7 项 PASS。
+- 测试服务端用的是 tailscale/wireguard-go fork，它**不会**从入站握手学习
+  peer endpoint；脚本固定客户端 UDP 端口并通过 `-client-endpoint` 显式告诉
+  服务端。生产 WireGuard 服务端正常学习 endpoint，不需要这一步。
+
+实现中修掉的两个真实 bug：
+
+- netstack 的 `Write` 与 `Close` 竞态：Close 关闭 channel 时 WG 还在投递包，
+  会 `send on closed channel` 直接崩溃。用 `nsMu` RWMutex 保护「注入 vs 关闭」。
+- Go 的 `io.EOF` 被原样当错误返回，Swift 侧会把正常关闭误判为失败；现在
+  `WgConnRead` 把 EOF 映射成 `(nil, nil)`，Swift 侧才分得清 EOF 与真错误。
+
+仍待：
+
+- 真机长稳（睡眠唤醒、WG 重握手后的连接恢复、MTU/分片）。
+- 域名目标的隧道 DNS 解析已有代码，但还没有真实内网 DNS 的 E2E。
 
 ## Swift 接入点（后续）
 

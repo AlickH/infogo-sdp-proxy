@@ -23,6 +23,51 @@ struct WGStreamSelfTest {
         }
     }
 
+    /// 一次 receive；返回 (数据, 是否 EOF, 错误)。
+    private static func receiveOnce(_ stream: WGStream, max: Int)
+        -> (Data?, Bool, Error?) {
+        let sem = DispatchSemaphore(value: 0)
+        var data: Data?
+        var done = false
+        var failure: Error?
+        stream.receive(maximumLength: max) { d, eof, error in
+            data = d
+            done = eof
+            failure = error
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 10) == .success else {
+            return (nil, false, DialerError.transport("receive 超时"))
+        }
+        return (data, done, failure)
+    }
+
+    /// 一次 send → 读满 payload 的往返（TCP 是字节流，一次 Read 可能只返回一段）。
+    private static func roundTrip(_ stream: WGStream,
+                                  _ payload: Data) -> (Data?, Error?) {
+        let sem = DispatchSemaphore(value: 0)
+        var sendError: Error?
+        stream.send(payload) { error in
+            sendError = error
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) != .success {
+            return (nil, DialerError.transport("send 超时"))
+        }
+        if let sendError { return (nil, sendError) }
+        var reply = Data()
+        while reply.count < payload.count {
+            let (chunk, eof, error) = receiveOnce(stream, max: 65536)
+            if let error { return (reply.isEmpty ? nil : reply, error) }
+            guard let chunk, !chunk.isEmpty else {
+                _ = eof
+                break
+            }
+            reply.append(chunk)
+        }
+        return (reply, nil)
+    }
+
     static func main() {
         var args = CommandLine.arguments.dropFirst()
         var values: [String: String] = [:]
@@ -30,6 +75,7 @@ struct WGStreamSelfTest {
             guard key.hasPrefix("--"), let value = args.popFirst() else { continue }
             values[String(key.dropFirst(2))] = value
         }
+        let listenPort = Int(values["listen-port"] ?? "0") ?? 0
         guard let privateKey = values["private-key"],
               let peerKey = values["peer-public-key"],
               let endpoint = values["endpoint"],
@@ -43,6 +89,7 @@ struct WGStreamSelfTest {
             print("FAIL target")
             exit(2)
         }
+        let proto = values["protocol"] ?? "udp"
 
         func hexKey(_ b64: String) -> String? {
             guard let data = Data(base64Encoded: b64), data.count == 32 else { return nil }
@@ -56,6 +103,7 @@ struct WGStreamSelfTest {
         let handle = TsbridgeWgNewDevice()
         let uapi = """
         private_key=\(priv)
+        listen_port=\(listenPort)
         public_key=\(pub)
         endpoint=\(endpoint)
         persistent_keepalive_interval=1
@@ -76,31 +124,39 @@ struct WGStreamSelfTest {
         check("netstack 初始化", true)
 
         var connection: Int64 = 0
-        guard TsbridgeWgDialUDP(handle, String(parts[0]), port, &connection, &nsError) else {
-            print("FAIL WgDialUDP: \(nsError?.localizedDescription ?? "?")")
-            exit(1)
+        if proto == "tcp" {
+            guard TsbridgeWgDialTCP(handle, String(parts[0]), port, &connection, &nsError) else {
+                print("FAIL WgDialTCP: \(nsError?.localizedDescription ?? "?")")
+                exit(1)
+            }
+            check("WgDialTCP 成功", connection > 0)
+        } else {
+            guard TsbridgeWgDialUDP(handle, String(parts[0]), port, &connection, &nsError) else {
+                print("FAIL WgDialUDP: \(nsError?.localizedDescription ?? "?")")
+                exit(1)
+            }
+            check("WgDialUDP 成功", connection > 0)
         }
-        check("WgDialUDP 成功", connection > 0)
 
         let stream = WGStream(connection: connection)
-        let payload = Data("hello-swift-wg-stream".utf8)
-        let sem = DispatchSemaphore(value: 0)
-        var reply: Data?
-        var sendError: Error?
-        stream.send(payload) { error in
-            sendError = error
-            guard error == nil else { sem.signal(); return }
-            stream.receive(maximumLength: 256) { data, _, _ in
-                reply = data
-                sem.signal()
-            }
+        let sizes: [Int] = proto == "tcp" ? [64, 1200, 8192] : [21]
+        for size in sizes {
+            let payload = Data((0..<size).map { UInt8($0 % 251) })
+            let (reply, error) = roundTrip(stream, payload)
+            check("\(proto) \(size)B echo 一致", reply == payload,
+                  "\(error?.localizedDescription ?? "len=\(reply?.count ?? -1)")")
         }
-        let done = sem.wait(timeout: .now() + 10) == .success
-        check("send/receive 完成", done)
-        check("send 无错误", sendError == nil,
-              sendError?.localizedDescription ?? "")
-        check("echo 内容一致", reply == payload,
-              "\(String(describing: reply.map { String(data: $0, encoding: .utf8) }))")
+
+        if proto == "tcp" {
+            stream.finishSend()
+            var sawEOF = false
+            for _ in 0..<8 {
+                let (data, done, error) = receiveOnce(stream, max: 1024)
+                if error != nil { break }
+                if done || (data == nil) { sawEOF = true; break }
+            }
+            check("TCP 半关闭后读到 EOF", sawEOF)
+        }
 
         stream.cancel()
         _ = TsbridgeWgStopOn(handle, &nsError)

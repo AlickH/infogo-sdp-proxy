@@ -56,7 +56,9 @@ type wgPacketDevice struct {
 	outDropped  atomic.Int64 // out 队列满丢弃
 
 	// 可选的 gVisor netstack（L3 dialStream）。未初始化时零开销：
-	// 热路径只做一次 atomic.Pointer 读。
+	// 热路径只做一次 atomic.Pointer 读。nsMu 保护「Write 正在注入」与
+	// Close 关闭 netstack 之间的竞态（否则 Close 会 send on closed channel）。
+	nsMu    sync.RWMutex
 	nsState atomic.Pointer[wgNetstackState]
 }
 
@@ -69,6 +71,8 @@ type wgNetstackState struct {
 
 // setupNetstack 初始化 netstack；重复调用是幂等的。
 func (d *wgPacketDevice) setupNetstack(local netip.Addr, dns []netip.Addr, mtu int) error {
+	d.nsMu.Lock()
+	defer d.nsMu.Unlock()
 	if d.nsState.Load() != nil {
 		return nil
 	}
@@ -111,6 +115,8 @@ func (d *wgPacketDevice) pumpNetstack(dev tsTun.Device) {
 }
 
 func (d *wgPacketDevice) closeNetstack() {
+	d.nsMu.Lock()
+	defer d.nsMu.Unlock()
 	state := d.nsState.Swap(nil)
 	if state == nil {
 		return
@@ -348,6 +354,7 @@ func (d *wgPacketDevice) Write(bufs [][]byte, offset int) (int, error) {
 	default:
 	}
 	count := 0
+	d.nsMu.RLock()
 	state := d.nsState.Load()
 	for _, buf := range bufs {
 		pkt := append([]byte(nil), buf[offset:]...)
@@ -369,6 +376,7 @@ func (d *wgPacketDevice) Write(bufs [][]byte, offset int) (int, error) {
 			d.outDropped.Add(1)
 		}
 	}
+	d.nsMu.RUnlock()
 	return count, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -132,6 +133,10 @@ func WgConnRead(handle int64, max int32) ([]byte, error) {
 	}
 	buf := make([]byte, int(max))
 	n, err := conn.Read(buf)
+	if err == io.EOF {
+		// 对端正常关闭：返回 (nil, nil)，Swift 侧据此区分 EOF 与真错误。
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
