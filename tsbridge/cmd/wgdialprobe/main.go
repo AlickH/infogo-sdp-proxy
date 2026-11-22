@@ -56,7 +56,7 @@ func main() {
 		fmt.Println("FAIL WgStartOn:", err)
 		os.Exit(1)
 	}
-	if err := tsbridge.WgDialSetup(handle, *local, 1420); err != nil {
+	if err := tsbridge.WgDialSetup(handle, *local, "", 1420); err != nil {
 		fmt.Println("FAIL WgDialSetup:", err)
 		os.Exit(1)
 	}

@@ -337,6 +337,23 @@ final class DialerRegistry: @unchecked Sendable {
     }
 
     /// 注入「策略名/组名 → 具体节点」的解析器（MergedProvider 调用）。
+    /// 注册一个「不是按类型创建」的拨号器（例如 WG 的共享 netstack）。
+    ///
+    /// 它同时参与 LocalProxyServer/MITM 的策略解析和 dialer-proxy 链；
+    /// TUN 路径仍由 `MergedProvider` 的 Outbound 决定，互不影响。
+    func registerCustom(policy: String, dialer: ProxyDialer) {
+        lock.lock()
+        dialers[policy] = dialer
+        lock.unlock()
+        Diag.log("proxy", "注册隧道流式拨号器「\(policy)」")
+    }
+
+    func unregisterCustom(policy: String) {
+        lock.lock()
+        dialers.removeValue(forKey: policy)
+        lock.unlock()
+    }
+
     func setPolicyResolver(_ resolver: (@Sendable (String) -> ChainPolicy)?) {
         lock.lock(); policyResolver = resolver; lock.unlock()
     }

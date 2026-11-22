@@ -82,13 +82,28 @@ Go 侧已完成并验证：
   **同一个 device + 共享 netstack** 的 UDP echo，PASS（21B）。
 - `go test -run 'TestWg|TestPacket' ./...` 通过。
 
-尚未接 Swift：
+Swift 侧（Round 12 已接）：
 
-- `WGEngine` 还没有 `dialStream`；`LocalProxyServer` / MITM 请求级出口 /
-  dialer-proxy 链仍未接线，仍按原语义 403 / notProxy。
-- `Vendor/Tsbridge.xcframework` 必须先 `./scripts/build-tsbridge.sh` 重建，
-  Swift 才能调用新 API（当前 App 构建用的是旧 framework）。
-- 目标地址目前必须是 IP；域名解析留给 Swift 侧/引擎 DNS。
+- `WGEngine.makeStreamDialer()` 用隧道地址/MTU/DNS 建 `WGStreamDialer`；
+  `MergedProvider` 在引擎 `prepare` 之后按节点名注册到 `DialerRegistry`
+  （自定义 dialer，不参与按类型注册）。
+- `WGStream` 实现 `ProxyStream`：读/写各用独立队列（Go 的 Read 会阻塞），
+  支持半关闭（`WgConnCloseWrite`）与 cancel 唤醒阻塞读。
+- `LocalProxyServer.plan` 对 `.tunnel` 先查同名自定义 dialer：WG 现在可以走
+  system proxy / MITM 请求级出口 / dialer-proxy 链；其它 L3 引擎仍是 403 /
+  notProxy。
+- `Vendor/Tsbridge.xcframework` 已用 `scripts/build-tsbridge.sh` 重建，
+  ObjC 头含 WgDial*/WgConn*；framework 体积仍 111M。
+- 目标地址可以是域名：`WgDialSetup` 接收隧道 DNS，Go 侧用 netstack 的
+  `LookupHost` 解析（失败不回落到系统 DNS，避免绕回自己的 DNS 代理）。
+
+验证边界：
+
+- `scripts/run-wg-stream-selftest.sh`：Swift ↔ Go 桥 + `WGStream` 收发在真实
+  WG 服务端上 PASS（UDP echo；服务端只回显 UDP/ICMP）。
+- TCP 端到端还没有本地服务端（wg-selftest-server 没有 TCP 栈），需要真机/
+  远端 WG 对端补测；`WgDialTCP` 走的是同一 netstack 路径。
+- 真机长稳（睡眠唤醒、WG 重握手后的连接恢复）待验证。
 
 ## Swift 接入点（后续）
 

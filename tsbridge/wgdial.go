@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,8 +28,9 @@ var (
 )
 
 // WgDialSetup 初始化指定 device 的 netstack。mtu<=0 时用 1420。
-// 重复调用是幂等的；localAddr 是该节点的隧道接口地址（如 10.66.0.9）。
-func WgDialSetup(handle int32, localAddr string, mtu int32) error {
+// 重复调用是幂等的；localAddr 是该节点的隧道接口地址（如 10.66.0.9），
+// dnsCSV 是隧道内 DNS（逗号分隔的 IP，可空），用于解析目标域名。
+func WgDialSetup(handle int32, localAddr, dnsCSV string, mtu int32) error {
 	d := wgDeviceFor(handle)
 	if d == nil {
 		return fmt.Errorf("tsbridge/wg: no such device %d", handle)
@@ -40,7 +42,17 @@ func WgDialSetup(handle int32, localAddr string, mtu int32) error {
 	if mtu <= 0 {
 		mtu = 1420
 	}
-	return d.setupNetstack(addr, int(mtu))
+	var dns []netip.Addr
+	for _, item := range strings.Split(dnsCSV, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if a, err := netip.ParseAddr(item); err == nil {
+			dns = append(dns, a)
+		}
+	}
+	return d.setupNetstack(addr, dns, int(mtu))
 }
 
 // WgDialTCP 通过 netstack 拨一条 TCP 流，返回连接句柄。
@@ -67,7 +79,17 @@ func wgDial(handle int32, network, host string, port int32) (int64, error) {
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		return 0, fmt.Errorf("tsbridge/wg: 目标必须是 IP（不做域名解析）: %s", host)
+		// 走隧道内 DNS（WgDialSetup 传入）。解析失败就明确失败，不回落系统 DNS
+		// ——系统 DNS 在 NE 里指向我们自己的 DNS 代理，会绕回隧道。
+		addrs, err := state.net.LookupHost(host)
+		if err != nil || len(addrs) == 0 {
+			return 0, fmt.Errorf("tsbridge/wg: 隧道 DNS 解析 %s 失败: %v", host, err)
+		}
+		host = addrs[0]
+		ip = net.ParseIP(host)
+		if ip == nil {
+			return 0, fmt.Errorf("tsbridge/wg: 隧道 DNS 返回非 IP: %s", host)
+		}
 	}
 	target, err := netip.ParseAddrPort(net.JoinHostPort(host, fmt.Sprint(port)))
 	if err != nil {
@@ -137,6 +159,19 @@ func WgConnSetDeadline(handle int64, unixMilli int64) error {
 		return conn.SetDeadline(time.Time{})
 	}
 	return conn.SetDeadline(time.UnixMilli(unixMilli))
+}
+
+// WgConnCloseWrite 半关闭写侧（TCP FIN），读侧继续可用。
+func WgConnCloseWrite(handle int64) error {
+	conn := wgDialConn(handle)
+	if conn == nil {
+		return fmt.Errorf("tsbridge/wg: no such conn %d", handle)
+	}
+	type closeWriter interface{ CloseWrite() error }
+	if cw, ok := conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("tsbridge/wg: 该连接不支持半关闭")
 }
 
 // WgConnClose 关闭并释放连接句柄。重复调用是幂等的。

@@ -68,11 +68,11 @@ type wgNetstackState struct {
 }
 
 // setupNetstack 初始化 netstack；重复调用是幂等的。
-func (d *wgPacketDevice) setupNetstack(local netip.Addr, mtu int) error {
+func (d *wgPacketDevice) setupNetstack(local netip.Addr, dns []netip.Addr, mtu int) error {
 	if d.nsState.Load() != nil {
 		return nil
 	}
-	dev, stack, err := createNetTUN([]netip.Addr{local}, nil, mtu)
+	dev, stack, err := createNetTUN([]netip.Addr{local}, dns, mtu)
 	if err != nil {
 		return err
 	}

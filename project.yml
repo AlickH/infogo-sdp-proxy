@@ -404,6 +404,8 @@ targets:
       - path: "ne/Proxy/VMess/VMessUDPTransport.swift"
       - path: "Vendor/SpotierCore/Routing/VirtualRoute.swift"
       - path: "ne/Proxy/WireGuard/WGEngine.swift"
+      - path: "ne/Proxy/WireGuard/WGStreamDialer.swift"
+      - path: "ne/Proxy/WireGuard/WGStream.swift"
       - path: "ne/Proxy/WireGuard/WGProbe.swift"
       - path: "ne/Proxy/Core/WebSocket.swift"
       - path: "Vendor/SpotierCore/Transport/WebSocketTransport.swift"

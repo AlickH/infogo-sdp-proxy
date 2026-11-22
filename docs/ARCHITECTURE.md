@@ -433,9 +433,12 @@ TUN 的条件下单独验证分流结果。
 
 ### proxyFirst + L3 目标的决定：明确 403，不做 PAC / 不做流式兜底
 
-`proxyFirst` 下系统代理只覆盖「显式走代理」的程序，而 L3 隧道（WireGuard /
-Tailscale / ZeroTier / EasyTier / OpenVPN / MASQUE-CONNECT-IP）没有流式拨号
-接口——一条 `connect(host, port)` 无法表达「把包塞进某条隧道」。规则命中这些
+`proxyFirst` 下系统代理只覆盖「显式走代理」的程序，而大部分 L3 隧道
+（Tailscale / ZeroTier / EasyTier / OpenVPN / MASQUE-CONNECT-IP）没有流式
+拨号接口——一条 `connect(host, port)` 无法表达「把包塞进某条隧道」。
+**WireGuard 是例外**：它在自己的 device 上挂了 gVisor netstack（见
+`docs/L3-DIALSTREAM.md`），`LocalProxyServer` 会按节点名找到自定义 dialer，
+可以走系统代理 / MITM / dialer-proxy 链。规则命中这些
 引擎时，`LocalProxyServer` 抛 `needsTunnel`：
 
 - HTTP(S)：回 `403 Forbidden`；SOCKS5：`REP=0x02`（connection not allowed by

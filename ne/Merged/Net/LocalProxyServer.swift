@@ -1153,8 +1153,12 @@ final class LocalProxyServer: @unchecked Sendable {
         case .stream(_, let policy):
             return .stream(policy: policy)
         case .tunnel(let engine):
-            // 隧道类引擎没有流式接口。让它的流量继续走 TUN（系统代理不覆盖
-            // 这些网段），而不是在这里猜一个能用的连接方式。
+            // 有的隧道引擎（WireGuard）在自己的 device 上挂了 netstack，
+            // 注册了同名流式拨号器。此时可以像普通代理一样从这条路径拨；
+            // 没有拨号器的（TS/ZT/OpenVPN/...）保持原语义交给 TUN。
+            if DialerRegistry.shared.dialer(for: engine.name) != nil {
+                return .stream(policy: engine.name)
+            }
             Diag.log("proxy", "归属隧道「\(engine.name)」，请由 TUN 处理")
             throw LocalProxyError.needsTunnel
         }

@@ -12,6 +12,8 @@ import Tsbridge
 final class MergedProvider: NEPacketTunnelProvider {
     private var dispatcher: PacketDispatcher?
     private var engines: [TunnelEngine] = []
+    /// 已注册成流式拨号器的隧道引擎名（目前只有 WG）。热更新时按差集增删。
+    private var tunnelDialerNames: Set<String> = []
     /// 引擎名 → kind（sdp / wg / ts / …）。UI 靠它区分「扩展里到底有哪些
     /// 类型的引擎」，例如判断 Tailscale 引擎是否真的在跑。
     private var engineKinds: [String: String] = [:]
@@ -176,6 +178,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("merged", "引擎 \(engine.name) 配置: \(safe)")
             engine.prepare(config: c)
         }
+        // prepare 之后才有 tunnel 地址 / MTU / DNS；流式拨号器必须在这之后注册。
+        syncTunnelStreamDialers(engineList)
         Diag.log("merged", "路由规划 " +
                  engineList.map { "\($0.name)=\($0.routes.count)/排除\($0.excludeRoutes.count)" }
                      .joined(separator: " "))
@@ -567,6 +571,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         d.setDNSMode((cfg["dnsMode"] as? String) ?? "system")
         let removed = d.swapEngines(next)
         engines = next
+        syncTunnelStreamDialers(next)
         // DIRECT 也由同一个流式引擎终结连接；引擎集合变了要同步，
         // 否则显式规则/兜底直连会继续往已经停掉的实例投包。
         d.setDirectEngine(stream)
@@ -963,6 +968,21 @@ final class MergedProvider: NEPacketTunnelProvider {
         dispatcher.setECHStripPredicate { host in
             hosts.shouldIntercept(host: host, port: 443)
         }
+    }
+
+    /// 把有 netstack 的隧道引擎注册成流式拨号器；移除的引擎同步注销。
+    private func syncTunnelStreamDialers(_ engines: [TunnelEngine]) {
+        var current: Set<String> = []
+        for engine in engines {
+            guard let wg = engine as? WGEngine, let dialer = wg.makeStreamDialer()
+            else { continue }
+            current.insert(wg.name)
+            DialerRegistry.shared.registerCustom(policy: wg.name, dialer: dialer)
+        }
+        for name in tunnelDialerNames.subtracting(current) {
+            DialerRegistry.shared.unregisterCustom(policy: name)
+        }
+        tunnelDialerNames = current
     }
 
     /// 供 state.json 的 MITM 状态。界面据此显示「MITM 未生效」及原因。
@@ -2097,6 +2117,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 解析器持有 profile 与引擎；隧道停止后不应再被拨号路径使用。
         DialerRegistry.shared.setPolicyResolver(nil)
         engines = []
+        syncTunnelStreamDialers([])
         completionHandler()
     }
 

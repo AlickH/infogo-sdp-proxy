@@ -521,6 +521,19 @@ final class WGEngine: TunnelEngine {
         apply(plan)
     }
 
+    /// 用本引擎的隧道地址/MTU/DNS 建一个流式拨号器（共享同一个 WG device 的
+    /// netstack）。地址还没准备好时返回 nil，由调用方跳过注册。
+    func makeStreamDialer() -> ProxyDialer? {
+        guard let raw = localAddresses.first(where: { !$0.contains(":") }) else {
+            return nil
+        }
+        let address = raw.split(separator: "/").first.map(String.init) ?? raw
+        guard !address.isEmpty else { return nil }
+        return WGStreamDialer(name: name, handle: handle,
+                              localAddress: address,
+                              dnsServers: dnsServers, mtu: mtu)
+    }
+
     private func apply(_ plan: WGPlan) {
         routes = plan.routes
         localAddresses = plan.addresses
