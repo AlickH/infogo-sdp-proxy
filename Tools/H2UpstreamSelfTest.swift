@@ -255,6 +255,17 @@ struct H2UpstreamSelfTest {
             check("1xx 后的最终 body", !body.isEmpty, "len=\(body.count)")
         } else { check("1xx 响应可解析", false) }
 
+        // 短 body：声明 100B 实际 10B，必须正常结束而不是挂死。
+        let short = await roundTrip(
+            newShim(),
+            Data(("GET /short HTTP/1.1\r\nHost: \(authority)\r\n\r\n").utf8),
+            withBody: false)
+        if let (head, body) = splitHead(short) {
+            check("短 body 状态 200", head.hasPrefix("HTTP/1.1 200"), head)
+            check("短 body 原样返回", body == Data("short-body".utf8),
+                  "len=\(body.count)")
+        } else { check("短 body 响应可解析", false) }
+
         // RST_STREAM：流级失败必须显式报错，不能挂死。
         let resetShim = newShim()
         var resetError: Error?

@@ -36,6 +36,8 @@ final class H2UpstreamStream: @unchecked Sendable {
     private var headersSeen = 0
     private var responseChunked = false
     private var bodyForbidden = false
+    /// 响应声明了 content-length 时剩余的字节数；用于识别短/超长 body。
+    private var responseRemaining: Int?
     private var trailers: [HTTP1Field] = []
 
     private enum BodyMode: Equatable {
@@ -323,6 +325,10 @@ final class H2UpstreamStream: @unchecked Sendable {
         if !bodyForbidden && !hasLength {
             responseChunked = true
             headers.append(HTTP1Field(name: "Transfer-Encoding", value: "chunked"))
+        } else if let text = headers.first(where: {
+            $0.name.lowercased() == "content-length"
+        })?.value, let n = Int(text), n >= 0 {
+            responseRemaining = n
         }
         let head = HTTP1ResponseHead(status: status, version: "HTTP/1.1",
                                      headers: headers, headLength: 0)
@@ -334,14 +340,27 @@ final class H2UpstreamStream: @unchecked Sendable {
 
     private func receiveBody(_ data: Data) {
         lock.lock()
+        var payload = data
+        if let remaining = responseRemaining {
+            if remaining <= 0 {
+                lock.unlock()
+                log("h2 上游 body 超过 Content-Length，丢弃多余 \(data.count)B")
+                return
+            }
+            if data.count > remaining {
+                log("h2 上游 body 超过 Content-Length，截断 \(data.count - remaining)B")
+                payload = Data(data.prefix(remaining))
+            }
+            responseRemaining = remaining - payload.count
+        }
         let framed: Data
         if responseChunked {
-            var out = Data("\(String(data.count, radix: 16))\r\n".utf8)
-            out.append(data)
+            var out = Data("\(String(payload.count, radix: 16))\r\n".utf8)
+            out.append(payload)
             out.append(Data("\r\n".utf8))
             framed = out
         } else {
-            framed = data
+            framed = payload
         }
         lock.unlock()
         deliver(framed)
@@ -350,6 +369,9 @@ final class H2UpstreamStream: @unchecked Sendable {
     private func receiveFinish() {
         lock.lock()
         guard !responseFinished else { lock.unlock(); return }
+        if let remaining = responseRemaining, remaining > 0 {
+            log("h2 上游 body 短于 Content-Length（少 \(remaining)B）")
+        }
         var tail = Data()
         if responseChunked {
             tail.append(Data("0\r\n".utf8))
