@@ -47,7 +47,8 @@
 | VLESS + TLS（真证书） | Ali VPS 上一次性 sing-box inbound | LE `test.663407.xyz`（真实 DNS SAN） | 1200B 回显；错误 SNI 必须证书名不匹配；skip 对照通过；PQ 指纹（firefox-148/safari-26）也通过 | 一次性探针（`build/client-fingerprint/probe-vless`） | ✅（2026-11-23） |
 | Trojan + TLS（真证书） | 同上（sing-box trojan inbound） | 同上 | 同上 | 一次性探针（`build/client-fingerprint/probe`） | ✅（2026-11-23） |
 | VLESS + REALITY（公网 dest） | Ali VPS 一次性 sing-box REALITY inbound | dest `www.apple.com:443`，无证书（REALITY 公钥指纹） | 1200B/65536B 回显；错误 public-key 必须 REALITY 认证失败 | 一次性探针（`build/reality-transport/probe`） | ✅（2026-11-23，直连；链式公网仍 ⏳） |
-| VMess + TLS / ShadowTLS（真证书） | 未起公网服务端 | — | — | — | ⏳ |
+| VMess + TLS（真证书） | Ali VPS 一次性 sing-box VMess inbound + Python echo | LE `test.663407.xyz` | 1200B/65536B 回显；错误 SNI 必须证书校验失败；skip 对照通过 | 一次性探针（`build/vmess/vmess-selftest`） | ✅（2026-11-23） |
+| ShadowTLS v3（真证书链路） | 未起公网服务端 | — | — | — | ⏳ |
 | Hysteria2（QUIC 公网） | Ali VPS 一次性官方 hysteria2 v2.14.0 + Python echo | LE `test.663407.xyz` | 64B/1MB TCP 双向 + UDP 回显，`skip-cert-verify=false` | 一次性探针（`build/hysteria-selftest/probe`） | ✅（2026-11-23） |
 | TUIC（QUIC 公网） | Ali VPS 一次性 sing-box TUIC inbound + Python echo | LE `test.663407.xyz` | 64B/64KB/1MB TCP 双向 + UDP 回显；错误 SNI → `CERTIFICATE_VERIFY_FAILED`；skip 对照通过 | 一次性探针（`build/tuic-selftest/probe`） | ✅（2026-11-23） |
 | HTTP/2 (`h2`) 传输 + 真证书 | 公网 Caddy/NGINX 反代 + 后端代理 | 真证书 | 负向 SNI + skip 对照 | 待写 | ⏳ |
@@ -67,6 +68,7 @@
 | 2026-11-23 | Ali VPS 官方 hysteria2 v2.14.0（LE `test.663407.xyz`，VPS 本地 Python TCP/UDP echo） | 64B/1MB TCP 双向 + UDP 回显全部 PASS（公网 RTT，1MB 1.11s）；`HY_INSECURE=0`。错误 SNI 时服务端直接 `internal_error` 拒绝，无法在本服务端上演示客户端证书名校验负向（该负向已由 sing-box Trojan/VLESS 公网用例覆盖） | 本地探针输出；VPS 目录已删除 |
 | 2026-11-23 | Ali VPS 一次性 sing-box TUIC inbound（LE `test.663407.xyz`，VPS 本地 Python TCP/UDP echo） | 64B/64KB/1MB TCP 双向 + UDP 回显 PASS（1MB 3.62s，`skip-cert-verify=false`）；错误 SNI → `CERTIFICATE_VERIFY_FAILED`（客户端证书名校验）；错误 SNI + skip 对照 PASS；清理后无残留 | 本地探针输出 |
 | 2026-11-23 | Ali VPS 一次性 sing-box VLESS REALITY（dest `www.apple.com:443`，VPS 本地 echo） | 1200B/65536B 回显 PASS；错误 public-key 明确「REALITY 认证参数计算失败」；清理后无残留 | 本地探针输出 |
+| 2026-11-23 | Ali VPS 一次性 sing-box VMess + TLS（LE `test.663407.xyz`，VPS 本地 Python echo） | 1200B/65536B 回显 PASS；错误 SNI → `TLS -9808: bad certificate format`（证书校验失败）；错误 SNI + skip 对照 PASS；清理后无残留 | 本地探针输出 |
 
 ## 5. 新增公网协议验收的执行步骤（模板）
 
