@@ -9,6 +9,10 @@ import Network
 ///   - UDP associate 回显（DATAGRAM）。
 /// 服务端地址固定 127.0.0.1，sni 故意配成 localhost：旧栈只有在 sni 等于
 /// server 时才能工作，新栈则把它单独交给 TLS（独立 SNI）。
+let tuicEchoHost = ProcessInfo.processInfo.environment["TUIC_TEST_ECHO_HOST"] ?? "127.0.0.1"
+let tuicEchoPort = UInt16(ProcessInfo.processInfo.environment["TUIC_TEST_ECHO_PORT"] ?? "19999") ?? 19999
+let tuicEchoUDPPort = UInt16(ProcessInfo.processInfo.environment["TUIC_TEST_ECHO_UDP_PORT"] ?? "") ?? tuicEchoPort
+
 @main
 struct TUICUDPSelfTest {
     static func main() async {
@@ -23,7 +27,7 @@ struct TUICUDPSelfTest {
             "port": env["TUIC_TEST_PORT"] ?? "14520",
             "uuid": uuid,
             "password": "testpass",
-            "skip-cert-verify": "true",
+            "skip-cert-verify": env["TUIC_TEST_SKIP_VERIFY"] ?? "true",
             "alpn": "h3",
             "sni": env["TUIC_TEST_SNI"] ?? "localhost",
             "quic-stack": stack,
@@ -63,7 +67,7 @@ struct TUICUDPSelfTest {
     private static func dialEcho(_ dialer: TUICDialer) -> ProxyStream {
         let semaphore = DispatchSemaphore(value: 0)
         let box = Box<Result<ProxyStream, Error>>()
-        dialer.connect(host: "127.0.0.1", port: 19999, queue: .global()) { result in
+        dialer.connect(host: tuicEchoHost, port: tuicEchoPort, queue: .global()) { result in
             box.set(result)
             semaphore.signal()
         }
@@ -77,12 +81,12 @@ struct TUICUDPSelfTest {
     }
 
     private static func udpRoundTrip(_ dialer: TUICDialer) async {
-        guard let transport = dialer.udpTransport(host: "127.0.0.1", port: 19999,
+        guard let transport = dialer.udpTransport(host: tuicEchoHost, port: tuicEchoUDPPort,
                                                   queue: .global()) else {
             print("FAIL 无法创建 UDP transport"); exit(1)
         }
         let payload = Data("hello-tuic-udp".utf8)
-        if let error = transport.send(payload, host: "127.0.0.1", port: 19999) {
+        if let error = transport.send(payload, host: tuicEchoHost, port: tuicEchoUDPPort) {
             print("FAIL send: \(error)"); exit(1)
         }
         let result = await waitTimeout(seconds: 10) { transport.receive() }

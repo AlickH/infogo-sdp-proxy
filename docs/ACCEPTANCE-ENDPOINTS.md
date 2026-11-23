@@ -48,7 +48,7 @@
 | Trojan + TLS（真证书） | 同上（sing-box trojan inbound） | 同上 | 同上 | 一次性探针（`build/client-fingerprint/probe`） | ✅（2026-11-23） |
 | VMess + TLS / ShadowTLS / REALITY（真证书或公网 REALITY） | 公网服务端 | REALITY 用公网 dest；TLS 用真证书 | 同上 | 同上 | ⏳ |
 | Hysteria2（QUIC 公网） | Ali VPS 一次性官方 hysteria2 v2.14.0 + Python echo | LE `test.663407.xyz` | 64B/1MB TCP 双向 + UDP 回显，`skip-cert-verify=false` | 一次性探针（`build/hysteria-selftest/probe`） | ✅（2026-11-23） |
-| TUIC（QUIC 公网） | 未起公网服务端 | — | — | — | ⏳ |
+| TUIC（QUIC 公网） | Ali VPS 一次性 sing-box TUIC inbound + Python echo | LE `test.663407.xyz` | 64B/64KB/1MB TCP 双向 + UDP 回显；错误 SNI → `CERTIFICATE_VERIFY_FAILED`；skip 对照通过 | 一次性探针（`build/tuic-selftest/probe`） | ✅（2026-11-23） |
 | HTTP/2 (`h2`) 传输 + 真证书 | 公网 Caddy/NGINX 反代 + 后端代理 | 真证书 | 负向 SNI + skip 对照 | 待写 | ⏳ |
 | REALITY 链式拨号（公网） | 公网前置 + REALITY 出口 | 无证书（REALITY 用公钥指纹） | 回显 + 前置断开负向 | 待写 | ⏳ |
 | ShadowTLS v3 全协议（VLESS/VMess/Trojan/AnyTLS） | 本机 mihomo inbound + 真站点证书 | 本机自签目标站点 | 协议级 E2E | `scripts/run-protocol-security-selftest.sh` | 🟡（协议级；公网证书语义由 ShadowTLS 证书链用例覆盖） |
@@ -64,6 +64,7 @@
 | 2026-11-23 | Ali VPS 一次性 sing-box：Trojan/VLESS TLS（LE `test.663407.xyz`，高位数端口，Python echo） | Trojan 1200B、VLESS 1200B 均 PASS；错误 SNI → `certificate name does not match input`；skip 对照 PASS；firefox-148/safari-26 PQ 指纹也 PASS；清理后端口无残留 | 本地探针输出；VPS 目录已删除 |
 | 2026-11-23 | `run-trusttunnel-pool-selftest.sh`（Ali VPS 公网） | PASS=59 FAIL=0 KNOWN=1：H2/H3 200 并发、pool、health 3 波、mixed、长连接、半关闭 | `build/` 下脚本输出 |
 | 2026-11-23 | Ali VPS 官方 hysteria2 v2.14.0（LE `test.663407.xyz`，VPS 本地 Python TCP/UDP echo） | 64B/1MB TCP 双向 + UDP 回显全部 PASS（公网 RTT，1MB 1.11s）；`HY_INSECURE=0`。错误 SNI 时服务端直接 `internal_error` 拒绝，无法在本服务端上演示客户端证书名校验负向（该负向已由 sing-box Trojan/VLESS 公网用例覆盖） | 本地探针输出；VPS 目录已删除 |
+| 2026-11-23 | Ali VPS 一次性 sing-box TUIC inbound（LE `test.663407.xyz`，VPS 本地 Python TCP/UDP echo） | 64B/64KB/1MB TCP 双向 + UDP 回显 PASS（1MB 3.62s，`skip-cert-verify=false`）；错误 SNI → `CERTIFICATE_VERIFY_FAILED`（客户端证书名校验）；错误 SNI + skip 对照 PASS；清理后无残留 | 本地探针输出 |
 
 ## 5. 新增公网协议验收的执行步骤（模板）
 
