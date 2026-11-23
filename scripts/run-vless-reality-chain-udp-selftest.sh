@@ -40,6 +40,7 @@ for _ in $(seq 1 100); do [ -s "$WORK/echo.port" ] && break; sleep 0.05; done
 ECHO_PORT=$(cat "$WORK/echo.port")
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 UUID=$("$XRAY" uuid)
+UUID_VISION=$("$XRAY" uuid)
 KEYS=$("$XRAY" x25519)
 PRIVATE_KEY=$(echo "$KEYS" | awk -F': ' '/PrivateKey/{print $2}')
 PUBLIC_KEY=$(echo "$KEYS" | awk -F': ' '/Password \(PublicKey\)/{print $2}')
@@ -49,7 +50,8 @@ cat > "$WORK/server.json" <<JSON
   "log": {"loglevel": "warning"},
   "inbounds": [{
     "listen": "127.0.0.1", "port": $PORT, "protocol": "vless",
-    "settings": {"clients": [{"id": "$UUID"}], "decryption": "none"},
+    "settings": {"clients": [{"id": "$UUID"},
+      {"id": "$UUID_VISION", "flow": "xtls-rprx-vision"}], "decryption": "none"},
     "streamSettings": {"network": "tcp", "security": "reality",
       "realitySettings": {"show": false, "dest": "127.0.0.1:$DEST_PORT",
         "serverNames": ["www.apple.com"], "privateKey": "$PRIVATE_KEY",
@@ -104,4 +106,11 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED \
 VLESS_REALITY_PUBKEY="$PUBLIC_KEY" VLESS_REALITY_SHORTID="$SHORT_ID" \
   VLESS_REALITY_SNI="www.apple.com" \
   "$D/probe" "$PORT" "$ECHO_PORT" "$UUID" www.apple.com || {
+  echo "==> Xray 日志"; tail -20 "$WORK/xray.log"; exit 1; }
+
+echo "  vision 链式 UDP"
+VLESS_FLOW="xtls-rprx-vision" \
+  VLESS_REALITY_PUBKEY="$PUBLIC_KEY" VLESS_REALITY_SHORTID="$SHORT_ID" \
+  VLESS_REALITY_SNI="www.apple.com" \
+  "$D/probe" "$PORT" "$ECHO_PORT" "$UUID_VISION" www.apple.com || {
   echo "==> Xray 日志"; tail -20 "$WORK/xray.log"; exit 1; }

@@ -42,6 +42,10 @@ struct VLESSChainUDPTest {
             "uuid": uuid, "tls": "true", "skip-cert-verify": "true",
             "sni": sni, "xudp": "true", "network": "tcp",
         ]
+        if let flow = ProcessInfo.processInfo.environment["VLESS_FLOW"],
+           !flow.isEmpty {
+            config["flow"] = flow
+        }
         var maps: [String: [String: String]] = [:]
         let env = ProcessInfo.processInfo.environment
         if let pub = env["VLESS_REALITY_PUBKEY"], !pub.isEmpty {

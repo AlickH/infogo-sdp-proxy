@@ -1259,15 +1259,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         guard !server.isEmpty, port > 0,
               muxConfigError == nil,
               !smuxEnabled || (smuxOption?.onlyTCP ?? false),
-              // vision 的数据面要过 RealityVision 层，链式 UDP 暂不支持。
-              flow.isEmpty,
+              // vision 只在 REALITY 链式分支支持；普通 TLS + vision 明确拒绝。
+              flow.isEmpty || (visionEnabled && reality != nil),
               xudpEnabled,
               shadowTLS == nil, restls == nil, jls == nil,
               clientFingerprint == nil, tlsModifiersError == nil,
               network == "tcp" || network.isEmpty,
               let uuidBytes = VLESSUUID.bytes(uuid),
-              let header = VLESSRequest.encodeMux(uuid: uuidBytes,
-                                                  addons: VLESSAddons.none)
+              let header = VLESSRequest.encodeMux(
+                uuid: uuidBytes,
+                addons: visionEnabled ? VLESSAddons.vision : VLESSAddons.none)
         else { base.cancel(); return nil }
 
         let sem = DispatchSemaphore(value: 0)
