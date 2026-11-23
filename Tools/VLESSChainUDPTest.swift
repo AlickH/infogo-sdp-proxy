@@ -37,11 +37,19 @@ struct VLESSChainUDPTest {
         }
         let uuid = CommandLine.arguments[3]
         let sni = CommandLine.arguments[4]
-        let dialer = VLESSDialer(name: "test", config: [
+        var config: [String: String] = [
             "server": "127.0.0.1", "port": "\(serverPort)",
             "uuid": uuid, "tls": "true", "skip-cert-verify": "true",
             "sni": sni, "xudp": "true", "network": "tcp",
-        ])
+        ]
+        var maps: [String: [String: String]] = [:]
+        let env = ProcessInfo.processInfo.environment
+        if let pub = env["VLESS_REALITY_PUBKEY"], !pub.isEmpty {
+            config["sni"] = env["VLESS_REALITY_SNI"] ?? sni
+            maps["reality-opts"] = ["public-key": pub,
+                                    "short-id": env["VLESS_REALITY_SHORTID"] ?? ""]
+        }
+        let dialer = VLESSDialer(name: "test", config: config, maps: maps)
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
