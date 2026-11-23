@@ -1296,15 +1296,17 @@ VM 里踩到并修掉的产品 bug：
 
 ---
 
-## 15. 脚本引擎（QuickJS，组件阶段）
+## 15. 脚本引擎（QuickJS）
 
-mihomo 的 MITM 支持 `script` 重写；本项目先落地一个**受限脚本引擎**组件：
+mihomo 的 MITM 支持 `script` 重写；本项目用受限 QuickJS 实现：
 
 - 引擎：vendored QuickJS-ng 0.10.1（MIT，`Vendor/QuickJS`），C 包装
-  `sdp_js.c` 暴露 create/eval/call 三个入口。
-- 限制：内存上限（默认 8MiB）+ 每次调用 CPU 时间上限（默认 100ms），
-  死循环/大分配会返回错误而不是拖死 NE。
-- 脚本 API（草案）：
+  `sdp_js.c` 暴露 create/eval/call；Swift 封装 `MITMScriptEngine`。
+- 限制：内存上限 8MiB + 每次调用 CPU 时间上限 100ms，死循环/大分配
+  返回错误而不是拖死 NE；脚本报错时 fail-open 并记日志。
+- 配置：`mitm.script-request` / `mitm.script-response`（App「解密范围」
+  页有编辑器），随 ne-config 热更新。
+- 脚本 API：
   ```js
   function processRequest(ctx) {
     ctx.url = ...; ctx.method = ...;
@@ -1316,10 +1318,14 @@ mihomo 的 MITM 支持 `script` 重写；本项目先落地一个**受限脚本�
     return ctx;
   }
   ```
-- 自检：`scripts/run-mitm-script-selftest.sh` 覆盖 URL/头/状态改写、
-  语法错误、死循环超时、内存上限（8 项 PASS）。
-- **尚未接入 MITM 数据面**：`HTTP1Engine` 还没有调用脚本；配置/UI/
-  请求响应 hook 是下一步。当前不要把它当已完成功能。
+- 接入点：`HTTP1Engine` 在 URL/头改写之后、建上游之前跑请求脚本；
+  响应头改写之后、发给客户端之前跑响应脚本。**body 不进入脚本**
+  （流式 body 不缓冲，避免破坏语义）。
+- 自检：
+  - `scripts/run-mitm-script-selftest.sh`（8 项：URL/头/状态改写、
+    语法错误、死循环超时、内存上限）。
+  - `scripts/run-mitm-script-engine-selftest.sh`（Swift 封装 8 项）。
+  - MITM 数据面自检新增 QuickJS 请求/响应脚本断言（总计 83 PASS）。
 
 ## 16. 参考
 

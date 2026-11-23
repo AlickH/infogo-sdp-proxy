@@ -204,6 +204,12 @@ final class MergedTunnel: @unchecked Sendable {
         if !upstreamCA.isEmpty {
             mitmPayload["upstream-ca-path"] = upstreamCA
         }
+        let scriptRequest = MITMSettings.scriptRequestText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let scriptResponse = MITMSettings.scriptResponseText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !scriptRequest.isEmpty { mitmPayload["script-request"] = scriptRequest }
+        if !scriptResponse.isEmpty { mitmPayload["script-response"] = scriptResponse }
         out["mitm"] = mitmPayload
         // 改写规则：JSON 原文解析后直接给 NE；解析失败时不写（界面会提示），
         // 避免把一个「看起来配了、实际没生效」的配置下发下去。

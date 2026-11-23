@@ -28,7 +28,7 @@ mihomo（GPLv3）已从本项目移除，不再提供 full GPL 构建：
 | BoringSSL | 0.20261105.0 | OpenSSL/SSLeay | SDPTransport 静态库 |
 | ngtcp2 / nghttp3 / nghttp2 | 1.26.0 / 1.19.0 / 1.71.0 | MIT | SwiftQUIC 迁移后不再编入 |
 | SpotierCore | vendored | MIT | EasyTier Swift 内核 |
-| QuickJS-ng | 0.10.1 | MIT | MITM 脚本引擎（`Vendor/QuickJS`；目前只用于独立自检，尚未编入 App 产物） |
+| QuickJS-ng | 0.10.1 | MIT | MITM 脚本引擎（`Vendor/QuickJS`，已编入 SDPNE） |
 | TrustTunnel 协议 | 公开协议（[trusttunnel/trusttunnel](https://github.com/trusttunnel/trusttunnel)） | Apache-2.0 | 原生实现只依据公开协议；未复制 mihomo/GPL 代码 |
 | mihomo | — | — | **已移除**，不再链接 |
 | Go stdlib | 1.27.x | BSD-3 | lite |

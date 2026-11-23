@@ -47,6 +47,8 @@ final class MITMRuntime: @unchecked Sendable {
     let caCertificatePath: String?
     private var bodyStore: BodyStore?
     private var headerStore: HeaderStore?
+    /// QuickJS 脚本；两段都空时为 nil。
+    private let script: MITMScriptEngine?
     private let log: @Sendable (String) -> Void
 
     /// 配置问题，原样交给主 App 展示。
@@ -156,6 +158,12 @@ final class MITMRuntime: @unchecked Sendable {
         }
         self.upstreamRootCA = rootCA
 
+        self.script = MITMScriptEngine(requestSource: mitm.scriptRequest,
+                                       responseSource: mitm.scriptResponse,
+                                       log: { [log] message in log(message) })
+        if script?.isActive == true {
+            log("MITM QuickJS 脚本已启用")
+        }
         self.issues = issues
         if !issues.isEmpty {
             log("MITM 配置问题 \(issues.count) 条："
@@ -377,6 +385,7 @@ final class MITMRuntime: @unchecked Sendable {
             headerStore: capture.2,
             capture: capture.0,
             rewrites: rewriteRules,
+            script: script,
             upstreamRootCA: upstreamRootCA,
             rules: httpRules,
             dialUpstream: dialUpstream,

@@ -335,6 +335,13 @@ targets:
       - path: "ne/MITM/HTTP2MITM.swift"
       - path: "ne/MITM/H2UpstreamStream.swift"
       - path: "ne/MITM/H2UpstreamPool.swift"
+      - path: "ne/MITM/MITMScriptEngine.swift"
+      - path: "Vendor/QuickJS/quickjs.c"
+      - path: "Vendor/QuickJS/libregexp.c"
+      - path: "Vendor/QuickJS/libunicode.c"
+      - path: "Vendor/QuickJS/cutils.c"
+      - path: "Vendor/QuickJS/xsum.c"
+      - path: "Vendor/QuickJS/sdp_js.c"
       - path: "ne/MITM/MITMConfig.swift"
       - path: "ne/MITM/MITMTLSServer.h"
       - path: "ne/Capture/CaptureConfig.swift"
@@ -434,11 +441,13 @@ targets:
         # BoringTLS（mTLS/ECH/pinning）只在定义该条件时编译；未定义时
         # ProxyTransport 保持纯 Network.framework TLS（自检脚本不必编 .mm）。
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) BORING_TLS"
+        OTHER_CFLAGS: "$(inherited) -D_GNU_SOURCE"
         # ShadowQUICC.mm 需要 C++17（Vendor 里的 BoringSSL span.h 用了
         # std::is_const_v 等 C++17 模板变量）；其余源码没有 C++ 文件。
         CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         HEADER_SEARCH_PATHS:
           - "ne"
+          - "Vendor/QuickJS"
           - "third_party/hev/lib"
           - "Vendor/libssh2/include"
           - "Vendor/SDPTransport.xcframework/macos-arm64/SDPTransport.framework/Headers"

@@ -49,6 +49,9 @@ struct MITMConfig: Equatable {
     var caKeyPath: String?
     /// 上游信任根（PEM 文件路径）。上游是内网/自签证书时用它，而不是跳过校验。
     var upstreamCAPath: String?
+    /// MITM 脚本（QuickJS）：请求/响应各一段源码。空表示不启用。
+    var scriptRequest: String = ""
+    var scriptResponse: String = ""
 
     /// 编译后的解密范围。每次访问都重编译：条目通常只有几十条，
     /// 而配置热更新频繁，缓存反而要处理失效。
@@ -87,6 +90,12 @@ struct MITMConfig: Equatable {
         config.upstreamCAPath = ConfigValue.string(raw, "upstream-ca-path",
                                                    path: "mitm.upstream-ca-path",
                                                    issues: &issues)
+        config.scriptRequest = ConfigValue.string(raw, "script-request",
+                                                  path: "mitm.script-request",
+                                                  issues: &issues) ?? ""
+        config.scriptResponse = ConfigValue.string(raw, "script-response",
+                                                   path: "mitm.script-response",
+                                                   issues: &issues) ?? ""
 
         // 开了 MITM 却没有解密名单：功能上等于没开。这是最常见的配置错误，
         // 必须明确提示，否则用户会一直在等「为什么没有 URL」。

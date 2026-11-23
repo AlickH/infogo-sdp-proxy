@@ -40,6 +40,8 @@ enum MITMInterceptor {
         let capture: CaptureRecorder?
         /// 改写规则；nil 表示不改写。
         let rewrites: RewriteRuleSet?
+        /// MITM 脚本；nil 表示不跑。
+        let script: MITMScriptEngine?
         /// 上游信任根（DER）。nil 表示用系统信任库。
         let upstreamRootCA: Data?
         /// HTTP 规则（USER-AGENT / URL-REGEX）。
@@ -197,6 +199,7 @@ enum MITMInterceptor {
                     headerStore: context.headerStore,
                     capture: context.capture,
                     rewrites: context.rewrites,
+                    script: context.script,
                     log: { message in log("\(sni) \(message)") })
             },
             upstream: upstream)

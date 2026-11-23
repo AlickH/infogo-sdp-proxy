@@ -28,11 +28,19 @@ clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
     -c ne/Proxy/Core/BoringTLS.mm -o "$D/BoringTLS.o"
 
+echo "==> 编译 QuickJS"
+QJS_OBJS=()
+for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
+  o="$D/qjs-${f%.c}.o"
+  clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$o"
+  QJS_OBJS+=("$o")
+done
+
 echo "==> 编译并链接自检"
 xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     -DBORING_TLS \
     -import-objc-header Tools/MITMDataPathBridge.h \
-    -I"$FW/Headers" -Ine -F"$FWDIR" \
+    -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/BoringTLSStream.swift \
     ne/MITM/MITMTLSStream.swift \
@@ -61,10 +69,11 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Proxy/TrustTunnel/H2TLSBridge.swift \
     ne/MITM/H2UpstreamStream.swift \
     ne/MITM/H2UpstreamPool.swift \
+    ne/MITM/MITMScriptEngine.swift \
     ne/Proxy/SwiftQUIC/QUICHuffman.swift \
     Tools/H2ClientTestSupport.swift \
     Tools/MITMDataPathSelfTest.swift \
-    "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
+    "$D/MITMTLSServer.o" "$D/BoringTLS.o" "${QJS_OBJS[@]}" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \
     -Xlinker -rpath -Xlinker "$FWDIR" \
     -o "$D/MITMDataPathSelfTest"

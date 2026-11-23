@@ -20,6 +20,8 @@ struct SettingsPane: View {
     @State private var rewriteText = MITMSettings.rewriteText
     @State private var rewriteError: String?
     @State private var upstreamCAPath = MITMSettings.upstreamCAPath
+    @State private var mitmScriptRequest = MITMSettings.scriptRequestText
+    @State private var mitmScriptResponse = MITMSettings.scriptResponseText
     @State private var localHTTPPort = String(MergedTunnel.shared.localProxyConfig.httpPort)
     @State private var localSOCKSPort = String(MergedTunnel.shared.localProxyConfig.socksPort)
     @State private var localAllowLAN = MergedTunnel.shared.localProxyConfig.allowLAN
@@ -85,6 +87,8 @@ struct SettingsPane: View {
                     mitmCapture = MITMSettings.isCaptureEnabled
                     rewriteText = MITMSettings.rewriteText
                     upstreamCAPath = MITMSettings.upstreamCAPath
+                    mitmScriptRequest = MITMSettings.scriptRequestText
+                    mitmScriptResponse = MITMSettings.scriptResponseText
                 }
                 if let caError {
                     Text(caError)
@@ -210,6 +214,33 @@ struct SettingsPane: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.red)
                     }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("请求脚本（QuickJS）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmScriptRequest)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 72)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"function processRequest(ctx) { ctx.headers["X-Foo"]="1"; return ctx; }"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("响应脚本（QuickJS）")
+                        .font(.system(size: 11))
+                    TextEditor(text: $mitmScriptResponse)
+                        .font(.system(size: 10, design: .monospaced))
+                        .frame(minHeight: 72)
+                        .overlay(RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25)))
+                    Text(#"function processResponse(ctx) { ctx.status=201; return ctx; }"#)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text("脚本只能改 URL/方法/请求头/状态码/响应头；body 暂不进入脚本。脚本有 8MiB 内存与 100ms/次 CPU 上限。")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
                 }
                 Button("应用 MITM 设置") { applyMITMSettings() }
             } header: {
@@ -349,7 +380,9 @@ struct SettingsPane: View {
         rewriteError = nil
         MITMSettings.save(enabled: mitmEnabled, hostnameText: mitmHosts,
                           capture: mitmCapture, rewriteText: rewriteText,
-                          upstreamCAPath: upstreamCAPath)
+                          upstreamCAPath: upstreamCAPath,
+                          scriptRequest: mitmScriptRequest,
+                          scriptResponse: mitmScriptResponse)
         // 写 ne-config.json：NE 热更新会重建 MITM 运行时，不必重连隧道。
         MergedTunnel.shared.refreshMITMConfig()
         caStatus = MITMCA.status()

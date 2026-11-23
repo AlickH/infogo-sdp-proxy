@@ -63,6 +63,8 @@ enum HTTP1Engine {
         var capture: CaptureRecorder?
         /// 改写规则（URL / 请求头 / 响应头 / Map Local）；nil 表示不改写。
         var rewrites: RewriteRuleSet?
+        /// MITM 脚本（QuickJS）；nil 表示不跑脚本。
+        var script: MITMScriptEngine?
         var log: @Sendable (String) -> Void
     }
 
@@ -242,6 +244,33 @@ enum HTTP1Engine {
             }
         }
 
+        // 2.6 脚本：URL/方法/请求头。body 暂不进脚本（流式 body 不缓冲）。
+        if let script = options.script {
+            let hostHeader = requestHead.value("Host") ?? dialHost
+            let currentURL = "\(options.scheme)://\(hostHeader)\(requestHead.target)"
+            var headers: [String: String] = [:]
+            for field in requestHead.headers { headers[field.name] = field.value }
+            if let updated = script.processRequest(.init(
+                url: currentURL, method: requestHead.method, headers: headers)) {
+                if let parsed = ParsedURL(updated.url) {
+                    var newHead = HTTP1Request(
+                        method: updated.method, target: parsed.pathAndQuery,
+                        version: requestHead.version,
+                        headers: updated.headers.map { HTTP1Field(name: $0.key, value: $0.value) },
+                        headLength: requestHead.headLength)
+                    if newHead.value("Host") == nil {
+                        newHead = newHead.settingHeader("Host", parsed.authority)
+                    }
+                    requestHead = newHead
+                    dialHost = parsed.host
+                    dialPort = parsed.port
+                    options.log("MITM 脚本改写请求：\(updated.method) \(updated.url)")
+                } else {
+                    options.log("MITM 脚本返回的 URL 非法，忽略：\(updated.url)")
+                }
+            }
+        }
+
         // 3. 建上游连接。
         let server: Stream
         do {
@@ -359,6 +388,7 @@ enum HTTP1Engine {
             = await readAndForwardResponseHead(
             client: client, server: server, rewrites: responseHeaderRules,
             bodyRewrite: responseBodyRule,
+            script: options.script,
             isHeadRequest: requestHead.method.uppercased() == "HEAD",
             onFirstByte: {
                 if let transactionID { options.store?.markFirstByte(transactionID) }
@@ -444,6 +474,7 @@ enum HTTP1Engine {
         client: Stream, server: Stream,
         rewrites: [RewriteRule] = [],
         bodyRewrite: RewriteRule? = nil,
+        script: MITMScriptEngine? = nil,
         isHeadRequest: Bool = false,
         onFirstByte: @escaping @Sendable () -> Void,
         log: @escaping @Sendable (String) -> Void)
@@ -512,6 +543,21 @@ enum HTTP1Engine {
                         ? finalHead.removingHeader(pair.name)
                         : finalHead.settingHeader(pair.name, pair.value)
                     rewritten = true
+                }
+                if let script {
+                    var headers: [String: String] = [:]
+                    for field in finalHead.headers { headers[field.name] = field.value }
+                    if let updated = script.processResponse(.init(
+                        status: finalHead.status, headers: headers)) {
+                        finalHead = HTTP1ResponseHead(
+                            status: updated.status, version: finalHead.version,
+                            headers: updated.headers.map {
+                                HTTP1Field(name: $0.key, value: $0.value)
+                            },
+                            headLength: finalHead.headLength)
+                        rewritten = true
+                        log("MITM 脚本改写响应：status=\(updated.status)")
+                    }
                 }
                 let type = finalHead.contentType ?? "-"
                 let length = finalHead.declaredLength.map(String.init)

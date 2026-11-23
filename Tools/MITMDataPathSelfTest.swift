@@ -80,6 +80,8 @@ struct MITMDataPathSelfTest {
                 // 这条同时覆盖 upstream-ca-path 的实现。
                 "upstream-ca-path": workspace.root
                     .appendingPathComponent("origin.pem").path,
+                "script-request": "function processRequest(ctx) { ctx.headers['X-Script'] = 'yes'; return ctx; }",
+                "script-response": "function processResponse(ctx) { ctx.headers['X-Script-Resp'] = 'yes'; return ctx; }",
             ],
             "rewrite": [
                 ["id": "url1", "type": "url",
@@ -213,6 +215,12 @@ struct MITMDataPathSelfTest {
         // 响应头改写：客户端应看到 X-Rewritten
         let headers = first?["headers"] as? [String: String]
         check("响应头改写生效", headers?["x-rewritten"] == "yes",
+              "\(String(describing: headers))")
+        check("QuickJS 请求脚本生效",
+              (first?["body"] as? String)?.contains("script=yes") == true,
+              "\(String(describing: first?["body"]))")
+        check("QuickJS 响应脚本生效",
+              headers?["x-script-resp"] == "yes",
               "\(String(describing: headers))")
         // 值为空的头改写 = 删除：请求头在源站侧消失，响应头在客户端侧消失
         check("请求头删除生效",
@@ -492,7 +500,9 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
             return
         ua = self.headers.get('User-Agent') or '-'
-        body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr + ' ua=' + ua).encode()
+        script = self.headers.get('X-Script') or '-'
+        body = ('ORIGIN-OK path=' + self.path + ' hdr=' + hdr
+                + ' script=' + script + ' ua=' + ua).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/plain; charset=utf-8')
         self.send_header('X-Origin', 'yes')

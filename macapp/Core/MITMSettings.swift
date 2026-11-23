@@ -17,6 +17,8 @@ enum MITMSettings {
         static let capture = "mitm.capture"
         static let rewrite = "mitm.rewrite"
         static let upstreamCAPath = "mitm.upstreamCAPath"
+        static let scriptRequest = "mitm.scriptRequest"
+        static let scriptResponse = "mitm.scriptResponse"
     }
 
     /// 是否启用 HTTPS 解密。默认关闭——解密是侵入性能力，必须显式打开。
@@ -49,6 +51,15 @@ enum MITMSettings {
     /// `[[String: Any]]`，解析失败还能给出准确错误位置。
     static var rewriteText: String {
         UserDefaults.standard.string(forKey: Key.rewrite) ?? ""
+    }
+
+    /// MITM QuickJS 脚本源码（请求/响应各一段）。空表示不启用。
+    static var scriptRequestText: String {
+        UserDefaults.standard.string(forKey: Key.scriptRequest) ?? ""
+    }
+
+    static var scriptResponseText: String {
+        UserDefaults.standard.string(forKey: Key.scriptResponse) ?? ""
     }
 
     /// 上游信任根（PEM 文件路径）。留空表示用系统信任库。
@@ -90,12 +101,15 @@ enum MITMSettings {
     }
 
     static func save(enabled: Bool, hostnameText: String, capture: Bool,
-                     rewriteText: String, upstreamCAPath: String) {
+                     rewriteText: String, upstreamCAPath: String,
+                     scriptRequest: String = "", scriptResponse: String = "") {
         let defaults = UserDefaults.standard
         defaults.set(enabled, forKey: Key.enabled)
         defaults.set(hostnameText, forKey: Key.hostnames)
         defaults.set(capture, forKey: Key.capture)
         defaults.set(rewriteText, forKey: Key.rewrite)
         defaults.set(upstreamCAPath, forKey: Key.upstreamCAPath)
+        defaults.set(scriptRequest, forKey: Key.scriptRequest)
+        defaults.set(scriptResponse, forKey: Key.scriptResponse)
     }
 }
