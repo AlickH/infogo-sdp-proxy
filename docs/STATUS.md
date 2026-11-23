@@ -6,8 +6,9 @@
 
 > 截至提交 `b91be87`（`build: lite Developer ID 签名/安装脚本；公证受 ASC 团队协议阻塞`）。
 
-> **范围排除（2026-11-23，用户明确）**：Windows 旧 Go CLI 不在本轮审查修复
-> 范围内，不再投入；本文/README 里的 Windows 说明仅作历史发行物记录。
+> **范围排除（2026-11-23，用户明确）**：Windows 旧 Go CLI、iOS/tvOS 端口
+> 不在本轮审查修复范围内，不再投入（iOS/tvOS 仅保留在计划中）；本文/README
+> 里的 Windows 说明仅作历史发行物记录。
 > 详细的技术计划、可行性边界与坑见 [NATIVE-PROXY.md](NATIVE-PROXY.md)，本文只做状态汇总。
 
 ---
