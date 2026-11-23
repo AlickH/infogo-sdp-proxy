@@ -95,7 +95,9 @@ final class SDPDialer: ProxyDialer {
 /// GEOIP 数据源替身：自检只驱动 DIRECT 出口，不需要国家判定。
 final class GeoIPStore: @unchecked Sendable {
     static let shared = GeoIPStore()
+    var hasCountryDB: Bool { false }
     func country(of ip: UInt32) -> String? { nil }
+    func contains(_ code: String, ip: UInt32) -> Bool { false }
 }
 
 /// App Group 存储替身：本自检里只有 DnsProxy 需要 dataDirectory（不落盘）。

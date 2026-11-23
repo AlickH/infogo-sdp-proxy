@@ -21,11 +21,19 @@ clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
     -c ne/Proxy/Core/BoringTLS.mm -o "$D/BoringTLS.o"
 
+echo "==> 编译 QuickJS"
+QJS_OBJS=()
+for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
+  o="$D/qjs-${f%.c}.o"
+  clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$o"
+  QJS_OBJS+=("$o")
+done
+
 echo "==> 编译"
 swiftc -O -swift-version 5 -parse-as-library \
   -DBORING_TLS \
   -import-objc-header Tools/IPv6DirectBridge.h \
-  -I"$FW/Headers" -Ine -F"$FWDIR" \
+  -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
   macapp/Core/TakeoverMode.swift \
   ne/Merged/Net/RequestLog.swift \
@@ -42,6 +50,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/Core/NativeRelay.swift \
   ne/Proxy/Core/BoringTLSStream.swift \
   ne/MITM/MITMTLSStream.swift ne/MITM/MITMInterceptor.swift ne/MITM/MITMRuntime.swift \
+  ne/MITM/MITMScriptEngine.swift \
   ne/MITM/HTTP2MITM.swift ne/MITM/MITMConfig.swift ne/MITM/MITMHostList.swift \
   ne/MITM/ClientHello.swift \
   ne/Merged/Rule/WildcardMatch.swift ne/Merged/Rule/HTTPRuleEngine.swift \
@@ -56,7 +65,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/MITM/H2UpstreamStream.swift ne/MITM/H2UpstreamPool.swift \
   ne/Proxy/SwiftQUIC/QUICHuffman.swift \
   Tools/IPv6DirectTestSupport.swift Tools/IPv6DirectSelfTest.swift \
-  "$D/MITMTLSServer.o" "$D/BoringTLS.o" \
+  "$D/MITMTLSServer.o" "$D/BoringTLS.o" "${QJS_OBJS[@]}" \
   -framework SDPTransport -lc++ \
   -Xlinker -rpath -Xlinker "$FWDIR" \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \

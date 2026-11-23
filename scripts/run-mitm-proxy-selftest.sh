@@ -21,11 +21,20 @@ echo "==> 编译 BoringSSL 服务端桥"
 clang++ -O2 -fobjc-arc -fblocks -std=gnu++17 -I"$FW/Headers" \
     -c ne/MITM/MITMTLSServer.mm -o "$D/MITMTLSServer.o"
 
+echo "==> 编译 QuickJS"
+QJS_OBJS=()
+for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
+  o="$D/qjs-${f%.c}.o"
+  clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$o"
+  QJS_OBJS+=("$o")
+done
+
 echo "==> 编译并链接自检"
 xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
-    -import-objc-header ne/MITM/MITMTLSServer.h \
-    -I"$FW/Headers" -F"$FWDIR" \
+    -import-objc-header Tools/MITMProxyBridge.h \
+    -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
     ne/MITM/MITMTLSStream.swift \
+    ne/MITM/MITMScriptEngine.swift \
     ne/MITM/MITMHostList.swift \
     ne/MITM/MITMConfig.swift \
     ne/Merged/Rule/WildcardMatch.swift \
@@ -42,7 +51,7 @@ xcrun swiftc -swift-version 6 -O -suppress-warnings -parse-as-library \
     ne/Capture/BodyStore.swift \
     ne/Capture/HeaderStore.swift \
     Tools/MITMProxySelfTest.swift \
-    "$D/MITMTLSServer.o" \
+    "$D/MITMTLSServer.o" "${QJS_OBJS[@]}" \
     -framework SDPTransport -framework Foundation -framework Network -lc++ \
     -Xlinker -rpath -Xlinker "$FWDIR" \
     -o "$D/MITMProxySelfTest"
