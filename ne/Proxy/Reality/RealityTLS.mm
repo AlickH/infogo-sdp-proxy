@@ -62,6 +62,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include "HybridKEM.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -494,6 +495,10 @@ struct HelloPlan {
     Bytes random;
     Bytes publicKey;
     Bytes privateKey;
+    // Chrome 133（PQ）：X25519MLKEM768 的客户端 key pair 与 1216B share。
+    bool hybrid = false;
+    std::vector<uint8_t> hybridShare;
+    HybridKEMKeyPair hybridKeyPair{};
 };
 
 /// Chrome 形态的扩展表。顺序取自 uTLS `HelloChrome_120`（Chrome 会随机打乱
@@ -1106,9 +1111,193 @@ bool build_safari_client_hello(const std::string &sni,
     return true;
 }
 
+/// Chrome 133（uTLS `HelloChrome_133`）形态：带 X25519MLKEM768 混合
+/// key share。扩展顺序与 Chrome 120 不同，ALPS 用新的 0x44cd codepoint。
+bool build_chrome133_client_hello(const std::string &sni,
+                                  const std::vector<std::string> &alpn,
+                                  HelloPlan &plan) {
+    plan.hybrid = true;
+    if (!hybrid_client_generate(plan.hybridKeyPair, plan.hybridShare)) {
+        return false;
+    }
+    Bytes body;
+    put16(body, 0x0303);
+    body.insert(body.end(), plan.random.begin(), plan.random.end());
+    Bytes sessionId = random_bytes(32);
+    if (sessionId.size() != 32) { return false; }
+    put8(body, 32);
+    body.insert(body.end(), sessionId.begin(), sessionId.end());
+
+    uint8_t pick[3] = {0, 0, 0};
+    if (RAND_bytes(pick, 3) != 1) { return false; }
+    auto greaseValue = [](uint8_t k) -> uint16_t {
+        return (uint16_t)(0x0a0a + 0x1010 * (k & 0x0f));
+    };
+    uint16_t grease = greaseValue(pick[0]);
+    uint16_t greaseExt = greaseValue(pick[1]);
+    uint16_t greaseExtLast = greaseValue(pick[2]);
+    if (greaseExtLast == greaseExt) {
+        greaseExtLast = greaseValue((uint8_t)(pick[2] + 1));
+    }
+
+    static const uint16_t suites[] = {
+        0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9,
+        0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+    };
+    put16(body, (uint16_t)((1 + sizeof(suites) / sizeof(suites[0])) * 2));
+    put16(body, grease);
+    for (uint16_t suite : suites) { put16(body, suite); }
+    put8(body, 1);
+    put8(body, 0);
+
+    Bytes ext;
+    // 1. GREASE 扩展
+    put16(ext, greaseExt);
+    put16(ext, 0);
+    // 2. ALPS（新 codepoint 0x44cd）：protocols ["h2"]
+    {
+        Bytes protos;
+        for (const std::string &proto : {"h2"}) {
+            put8(protos, (uint8_t)proto.size());
+            protos.insert(protos.end(), proto.begin(), proto.end());
+        }
+        put16(ext, 0x44cd);
+        put16(ext, (uint16_t)(protos.size() + 2));
+        put16(ext, (uint16_t)protos.size());
+        ext.insert(ext.end(), protos.begin(), protos.end());
+    }
+    // 3. ALPN
+    {
+        Bytes protos;
+        for (const auto &proto : alpn) {
+            put8(protos, (uint8_t)proto.size());
+            protos.insert(protos.end(), proto.begin(), proto.end());
+        }
+        put16(ext, 0x0010);
+        put16(ext, (uint16_t)(protos.size() + 2));
+        put16(ext, (uint16_t)protos.size());
+        ext.insert(ext.end(), protos.begin(), protos.end());
+    }
+    // 4. supported_groups: GREASE, X25519MLKEM768, X25519, P256, P384
+    {
+        Bytes groups;
+        for (uint16_t group : {grease, (uint16_t)0x11ec, (uint16_t)0x001d,
+                               (uint16_t)0x0017, (uint16_t)0x0018}) {
+            put16(groups, group);
+        }
+        put16(ext, 0x000a);
+        put16(ext, (uint16_t)(groups.size() + 2));
+        put16(ext, (uint16_t)groups.size());
+        ext.insert(ext.end(), groups.begin(), groups.end());
+    }
+    // 5. EMS
+    put16(ext, 0x0017);
+    put16(ext, 0);
+    // 6. reneg
+    put16(ext, 0xff01);
+    put16(ext, 1);
+    put8(ext, 0);
+    // 7. key_share: GREASE(1B0), X25519MLKEM768(1216), X25519(32)
+    {
+        Bytes shares;
+        put16(shares, grease);
+        put16(shares, 1);
+        put8(shares, 0);
+        put16(shares, 0x11ec);
+        put16(shares, (uint16_t)plan.hybridShare.size());
+        shares.insert(shares.end(), plan.hybridShare.begin(), plan.hybridShare.end());
+        put16(shares, 0x001d);
+        put16(shares, 32);
+        shares.insert(shares.end(), plan.publicKey.begin(), plan.publicKey.end());
+        put16(ext, 0x0033);
+        put16(ext, (uint16_t)(shares.size() + 2));
+        put16(ext, (uint16_t)shares.size());
+        ext.insert(ext.end(), shares.begin(), shares.end());
+    }
+    // 8. SNI
+    {
+        Bytes name(1, 0);
+        put16(name, (uint16_t)sni.size());
+        name.insert(name.end(), sni.begin(), sni.end());
+        put16(ext, 0x0000);
+        put16(ext, (uint16_t)(name.size() + 2));
+        put16(ext, (uint16_t)name.size());
+        ext.insert(ext.end(), name.begin(), name.end());
+    }
+    // 9. status_request
+    put16(ext, 0x0005);
+    put16(ext, 5);
+    put8(ext, 1);
+    put16(ext, 0);
+    put16(ext, 0);
+    // 10. ECH GREASE
+    append_grease_ech(ext);
+    // 11. session_ticket
+    put16(ext, 0x0023);
+    put16(ext, 0);
+    // 12. points
+    put16(ext, 0x000b);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 0);
+    // 13. supported_versions: GREASE, 1.3, 1.2
+    {
+        Bytes versions;
+        for (uint16_t version : {grease, (uint16_t)0x0304, (uint16_t)0x0303}) {
+            put16(versions, version);
+        }
+        put16(ext, 0x002b);
+        put16(ext, (uint16_t)(versions.size() + 1));
+        put8(ext, (uint8_t)versions.size());
+        ext.insert(ext.end(), versions.begin(), versions.end());
+    }
+    // 14. sigalgs（8 项）
+    {
+        static const uint16_t schemes[] = {0x0403, 0x0804, 0x0401, 0x0503,
+                                           0x0805, 0x0501, 0x0806, 0x0601};
+        Bytes sigs;
+        for (uint16_t scheme : schemes) { put16(sigs, scheme); }
+        put16(ext, 0x000d);
+        put16(ext, (uint16_t)(sigs.size() + 2));
+        put16(ext, (uint16_t)sigs.size());
+        ext.insert(ext.end(), sigs.begin(), sigs.end());
+    }
+    // 15. SCT
+    put16(ext, 0x0012);
+    put16(ext, 0);
+    // 16. compress_certificate（brotli）
+    {
+        Bytes algos;
+        put16(algos, 2);
+        put16(ext, 0x001b);
+        put16(ext, (uint16_t)(algos.size() + 1));
+        put8(ext, (uint8_t)algos.size());
+        ext.insert(ext.end(), algos.begin(), algos.end());
+    }
+    // 17. psk_modes
+    put16(ext, 0x002d);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 1);
+    // 18. GREASE 收尾（单字节 0）
+    put16(ext, greaseExtLast);
+    put16(ext, 1);
+    put8(ext, 0);
+
+    put16(body, (uint16_t)ext.size());
+    body.insert(body.end(), ext.begin(), ext.end());
+    Bytes message;
+    put8(message, 0x01);
+    put24(message, (uint32_t)body.size());
+    message.insert(message.end(), body.begin(), body.end());
+    plan.message = message;
+    return true;
+}
+
 bool build_client_hello(const std::string &sni, const std::vector<std::string> &alpn,
                         bool chromeProfile, bool firefoxProfile,
-                        bool safariProfile, HelloPlan &plan) {
+                        bool safariProfile, bool chrome133Profile,
+                        HelloPlan &plan) {
     uint8_t publicKey[32];
     uint8_t privateKey[32];
     X25519_keypair(publicKey, privateKey);
@@ -1118,6 +1307,9 @@ bool build_client_hello(const std::string &sni, const std::vector<std::string> &
     if (plan.random.size() != 32) { return false; }
     if (firefoxProfile) {
         return build_firefox_client_hello(sni, alpn, plan);
+    }
+    if (chrome133Profile) {
+        return build_chrome133_client_hello(sni, alpn, plan);
     }
     if (safariProfile) {
         uint8_t pick[3] = {0, 0, 0};
@@ -1325,6 +1517,10 @@ public:
     bool firefoxProfile = false;
     /// Safari 16 指纹（opt-in，`client-fingerprint: safari-16`）。
     bool safariProfile = false;
+    /// Chrome 133 指纹（PQ，`client-fingerprint: chrome-133`）。
+    bool chrome133Profile = false;
+    HybridKEMKeyPair hybridKeyPair{};
+    bool hybridKeyShare = false;
 
     // ── Restls 客户端（可选；三个 block 都为 nil 时与原来逐字节一致）──
     /// Restls 模式：握手前用 provider 算并写回 session_id；第一条服务端加密
@@ -1387,6 +1583,12 @@ public:
         plainPassword.clear();
     }
 
+    void enableChrome133Profile() {
+        chrome133Profile = true;
+        plainMode = true;
+        plainPassword.clear();
+    }
+
     RTLSClient(std::string hostValue, uint16_t portValue, std::string sniValue,
                Bytes publicKey, Bytes shortIdValue, std::vector<std::string> alpnValue,
                bool plainModeValue = false, std::string plainPasswordValue = "",
@@ -1402,6 +1604,7 @@ public:
 
     ~RTLSClient() {
         teardown();
+        hybrid_keypair_free(hybridKeyPair);
         if (plainLeaf) {
             X509_free(plainLeaf);
             plainLeaf = nullptr;
@@ -1581,13 +1784,18 @@ void RTLSClient::setupTransport() {
 void RTLSClient::beginHandshake() {
     HelloPlan plan;
     if (!build_client_hello(sni, alpn, chromeProfile, firefoxProfile,
-                            safariProfile, plan)) {
+                            safariProfile, chrome133Profile, plan)) {
         fail(RTLErrorHandshake, @"生成 ClientHello 失败");
         return;
     }
     hello = plan.message;
     helloRandom = plan.random;
     clientPrivateKey = plan.privateKey;
+    if (plan.hybrid) {
+        hybridKeyPair = plan.hybridKeyPair;
+        plan.hybridKeyPair.mlkemPrivate = nullptr;
+        hybridKeyShare = true;
+    }
     if (restlsMode) {
         // Restls 客户端认证：session_id 前 16 字节 = BLAKE3 派生密钥对 key_share
         // 列表的 keyed hash。由调用方（Swift 侧）算好后写回；写回后的 hello 才是
@@ -2181,6 +2389,7 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         return;
     }
     Bytes serverShare;
+    Bytes serverHybridShare;
     bool versionOk = false;
     size_t end = extOff + extLen;
     while (extOff + 4 <= end) {
@@ -2190,12 +2399,16 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         if (extOff + len > end) { break; }
         if (extType == 0x002b && len == 2) {
             versionOk = get16(body.data() + extOff) == 0x0304;
-        } else if (extType == 0x0033 && len >= 36) {
-            if (get16(body.data() + extOff) == 0x001d) {
-                size_t shareLen = get16(body.data() + extOff + 2);
-                if (shareLen == 32) {
+        } else if (extType == 0x0033 && len >= 4) {
+            const uint16_t group = get16(body.data() + extOff);
+            const size_t shareLen = get16(body.data() + extOff + 2);
+            if (extOff + 4 + shareLen <= end) {
+                if (group == 0x001d && shareLen == 32) {
                     serverShare.assign(body.data() + extOff + 4,
                                        body.data() + extOff + 4 + 32);
+                } else if (group == 0x11ec && shareLen == 1120) {
+                    serverHybridShare.assign(body.data() + extOff + 4,
+                                             body.data() + extOff + 4 + 1120);
                 }
             }
         }
@@ -2205,15 +2418,27 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         fail(RTLErrorHandshake, @"服务端未选择 TLS 1.3");
         return;
     }
-    if (serverShare.size() != 32) {
-        fail(RTLErrorHandshake, @"服务端未提供 X25519 key share");
-        return;
-    }
-
-    Bytes shared(32);
-    if (X25519(shared.data(), clientPrivateKey.data(), serverShare.data()) != 1) {
-        fail(RTLErrorHandshake, @"X25519 计算失败");
-        return;
+    Bytes shared;
+    if (hybridKeyShare) {
+        if (serverHybridShare.size() != 1120) {
+            fail(RTLErrorHandshake, @"服务端未提供 X25519MLKEM768 key share");
+            return;
+        }
+        if (!hybrid_client_shared(hybridKeyPair, serverHybridShare.data(),
+                                  serverHybridShare.size(), shared)) {
+            fail(RTLErrorHandshake, @"X25519MLKEM768 解封失败");
+            return;
+        }
+    } else {
+        if (serverShare.size() != 32) {
+            fail(RTLErrorHandshake, @"服务端未提供 X25519 key share");
+            return;
+        }
+        shared.resize(32);
+        if (X25519(shared.data(), clientPrivateKey.data(), serverShare.data()) != 1) {
+            fail(RTLErrorHandshake, @"X25519 计算失败");
+            return;
+        }
     }
     transcript.insert(transcript.end(), hello.begin(), hello.end());
     transcript.insert(transcript.end(), raw.begin(), raw.end());
@@ -2303,10 +2528,12 @@ void RTLSClient::onCertificate(const Bytes &body) {
             RTLLog(@"JLS 跳过伪装证书校验（JLS 已认证）");
             return;
         }
-        const char *purposeLabel = (chromeProfile || firefoxProfile || safariProfile)
+        const char *purposeLabel = (chromeProfile || firefoxProfile
+                                    || safariProfile || chrome133Profile)
             ? (chromeProfile ? "client-fingerprint(chrome)"
                : firefoxProfile ? "client-fingerprint(firefox-120)"
-                                : "client-fingerprint(safari-16)")
+               : safariProfile ? "client-fingerprint(safari-16)"
+                               : "client-fingerprint(chrome-133)")
             : (restlsMode ? "Restls" : "ShadowTLS");
         if (plainSkipVerify) {
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
@@ -2343,7 +2570,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
         // 的既有语义保持不变（它们只有掩蔽站点 SNI）；Chrome 指纹路径是真正的
         // 普通 TLS，所以用 server 补上。
         std::string verifyHost = sni;
-        if ((chromeProfile || firefoxProfile || safariProfile)
+        if ((chromeProfile || firefoxProfile || safariProfile || chrome133Profile)
             && verifyHost.empty()) { verifyHost = host; }
         std::string reason;
         if (!plain_verify_chain(ders, verifyHost, reason)) {
@@ -2498,7 +2725,8 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
         // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
         // JLS / 通用 Chrome 指纹例外：它们的记录层就是普通 TLS 1.3，
         // 继续留在 TLS 记录层（业务数据照常加解密）。
-        if (!jlsMode && !chromeProfile && !firefoxProfile && !safariProfile) {
+        if (!jlsMode && !chromeProfile && !firefoxProfile && !safariProfile
+            && !chrome133Profile) {
             rawRead = true;
             rawWrite = true;
         }
@@ -2824,8 +3052,9 @@ void RTLSClient::drainRead() {
                      profile:(NSString *)profile {
     const bool firefox = [profile.lowercaseString isEqualToString:@"firefox-120"];
     const bool safari = [profile.lowercaseString isEqualToString:@"safari-16"];
+    const bool chrome133 = [profile.lowercaseString isEqualToString:@"chrome-133"];
     const bool chrome = [profile.lowercaseString isEqualToString:@"chrome"];
-    if (!firefox && !safari && !chrome) { return nil; }
+    if (!firefox && !safari && !chrome133 && !chrome) { return nil; }
     self = [super init];
     if (self) {
         std::vector<std::string> protos;
@@ -2844,6 +3073,7 @@ void RTLSClient::drainRead() {
             Bytes(), Bytes(), protos, true, "", skipVerify ? true : false);
         if (firefox) { _impl->enableFirefoxProfile(); }
         else if (safari) { _impl->enableSafariProfile(); }
+        else if (chrome133) { _impl->enableChrome133Profile(); }
         else { _impl->enableChromeProfile(); }
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });

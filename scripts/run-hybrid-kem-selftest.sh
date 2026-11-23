@@ -7,6 +7,6 @@ mkdir -p "$D"
 FW="$PWD/Vendor/SDPTransport.xcframework/macos-arm64"
 clang++ -std=c++17 -O2 -I ne/Proxy/Reality \
     -I "$FW/SDPTransport.framework/Headers" -F "$FW" \
-    ne/Proxy/Reality/HybridKEM.cc Tools/HybridKEMSelfTest.cc \
+    Tools/HybridKEMSelfTest.cc \
     -framework SDPTransport -o "$D/probe"
 "$D/probe"

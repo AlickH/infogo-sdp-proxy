@@ -48,6 +48,15 @@
   归一后逐字节）、真实 mihomo anytls TLS 1.3 的 TCP 64/1200/8192/65536B
   与 UOT 32/1200B，全部 PASS（`scripts/run-anytls-fingerprint-selftest.sh`）。
 
+## Chrome 133（PQ，已完成）
+
+- `client-fingerprint: chrome-133`：Chrome 133 的完整 ClientHello（含
+  X25519MLKEM768 混合 key share、ALPS 新 0x44cd、ECH GREASE）。
+- 与 uTLS `HelloChrome_133` 的 cipher/扩展集合/key_share/归一化逐字节
+  对比一致；真实 mihomo（Go 1.27）Trojan/VLESS tcp/ws E2E 全 PASS。
+- Chrome 真实连接会随机打乱扩展顺序；本项目固定发一个合法排列，对比时
+  按类型排序。
+
 ## 为什么不做现代 Firefox/Safari（PQ）
 
 现代 Firefox（uTLS 148）/Safari 26 的 ClientHello 带
