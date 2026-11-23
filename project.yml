@@ -317,6 +317,7 @@ targets:
       - path: "ne/Proxy/SwiftQUIC/QUICTransportParameters.swift"
       - path: "ne/Proxy/SwiftQUIC/QUICVarint.swift"
       - path: "ne/Proxy/Reality/RealityTLS.mm"
+      - path: "ne/Proxy/Reality/HybridKEM.cc"
       - path: "ne/Proxy/Reality/RealityVision.swift"
       - path: "ne/Merged/Net/RejectResponder.swift"
       - path: "Vendor/SpotierCore/Routing/RouteTable.swift"
