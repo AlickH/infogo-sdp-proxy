@@ -430,6 +430,25 @@ for size in 64 1200 8192 65536; do
         || fail "client-fingerprint=chrome vless/ws ${size}B 回显失败"
 done
 
+info "Firefox 120 指纹：真实握手 + 回显（Trojan / VLESS，tcp/ws）"
+for size in 64 1200 8192 65536; do
+    CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com         CF_PASSWORD=testpass \
+        "$PROBE" echo "$TROJAN_PORT" "$ECHO_PORT" "$size" \
+        || { echo "--- mihomo log"; tail -20 "$D/mihomo.log"; fail "client-fingerprint=firefox-120 trojan/tcp ${size}B 回显失败"; }
+done
+CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_PASSWORD=testpass CF_NETWORK=ws CF_WS_PATH=/ws \
+    "$PROBE" echo "$TROJAN_WS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=firefox-120 trojan/ws 1200B 回显失败"
+CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_UUID="$VLESS_UUID" \
+    "$VPROBE" echo "$VLESS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=firefox-120 vless/tcp 1200B 回显失败"
+CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_UUID="$VLESS_UUID" CF_NETWORK=ws CF_WS_PATH=/ws \
+    "$VPROBE" echo "$VLESS_WS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=firefox-120 vless/ws 1200B 回显失败"
+
 info "负向：skip-cert-verify=false 时自签证书必须明确失败"
 CF_SERVER=127.0.0.1 CF_SNI=example.com CF_PASSWORD=testpass CF_SKIP_VERIFY=0 \
     "$PROBE" expect-fail "$TROJAN_PORT" "$ECHO_PORT" "证书" \

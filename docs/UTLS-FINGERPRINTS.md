@@ -13,17 +13,20 @@
 ## 组件阶段
 
 - **Firefox 120**（uTLS `HelloFirefox_120`）：
-  - `build_firefox_client_hello` 已实现：17 个 cipher、无 GREASE、
-    P256 第二 key share、delegated_credentials、record_size_limit、
-    ECH GREASE；扩展顺序按 uTLS 规格。
-  - `RealityTLSStream` 增加
-    `init(host:port:sni:alpn:skipVerify:profile:)`，`profile` 支持
-    `chrome` / `firefox-120`；旧 initializer 行为不变（仍走 Chrome）。
-  - **尚未接线**：AnyTLS/Trojan/VLESS 的 `client-fingerprint` 仍只接受
-    `chrome`；还没有 Firefox 的 uTLS 对比测试与真实 E2E。
-  - 下一步：dialer 接受 `firefox-120`、复用 `RealityTLSStream` profile
-    初始化器；把 `ClientFingerprintReference` 扩展成 Firefox 参考并做
-    字段对比；真实 Trojan/VLESS TLS E2E。
+  - `build_firefox_client_hello`：17 个 cipher、无 GREASE、P256 第二
+    key share、delegated_credentials、record_size_limit、ECH GREASE；
+    扩展顺序按 uTLS 规格。
+  - `RealityTLSStream` 的 `init(host:port:sni:alpn:skipVerify:profile:)`
+    支持 `chrome` / `firefox-120`；旧 initializer 行为不变（仍走 Chrome）。
+  - **已接线**：Trojan / VLESS / AnyTLS 的普通 TLS 链路接受
+    `client-fingerprint: firefox-120`（REALITY 不能叠加，仍用 Chrome）。
+  - **已验证**：真实 mihomo TLS 1.3 inbound 的 Trojan/VLESS E2E
+    （tcp/ws，64/1200/8192/65536B）全 PASS；`firefox` 别名、未知指纹仍
+    明确拒绝。
+  - **尚未做**：与 uTLS `HelloFirefox_120` 的逐字段/JA3 对比（当前只
+    验证了真实握手与回显，未证明每个字段都与参考一致）。
+  - 修复了一个通用 bug：`plainMode` 收尾原先把非 `chromeProfile` 的
+    指纹误切到 raw record 层；现在 chrome/firefox-120 都保留 TLS 记录层。
 
 ## 为什么不做现代 Firefox/Safari（PQ）
 

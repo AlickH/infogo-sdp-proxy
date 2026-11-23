@@ -45,7 +45,7 @@ private func chromeConfig(server: String, port: String, network: String) -> [Str
         "port": port,
         "password": env("CF_PASSWORD", default: "testpass"),
         "network": network,
-        "client-fingerprint": "chrome",
+        "client-fingerprint": env("CF_FINGERPRINT", default: "chrome"),
         "skip-cert-verify": "true",
     ]
     let sni = env("CF_SNI", default: "example.com")
@@ -73,7 +73,8 @@ private func runHello(_ args: [String]) {
         .filter { !$0.isEmpty }
     let stream = RealityTLSStream(host: env("CF_SERVER", default: "127.0.0.1"),
                                   port: port, sni: sni, alpn: alpn,
-                                  skipVerify: env("CF_SKIP_VERIFY", default: "1") != "0")
+                                  skipVerify: env("CF_SKIP_VERIFY", default: "1") != "0",
+                                  profile: env("CF_FINGERPRINT", default: "chrome"))
     let sem = DispatchSemaphore(value: 0)
     let outcome = Box<String>()
     stream.failureHandler = { error in
@@ -174,6 +175,10 @@ private func echo(_ stream: ProxyStream, _ data: Data, label: String,
             return nil
         }
     }
+    if received.count != data.count {
+        print("  DIAG sent=\(data.count) recv=\(received.count)"
+            + " hex=\(received.prefix(24).map { String(format: "%02x", $0) }.joined())")
+    }
     return received
 }
 
@@ -198,13 +203,14 @@ private func runEcho(_ args: [String]) {
     let dialer = TrojanDialer(name: "client-fingerprint-selftest",
                               config: config, maps: [:])
     let queue = DispatchQueue(label: "cf.selftest.echo")
+    let fingerprint = env("CF_FINGERPRINT", default: "chrome")
     switch connect(dialer, host: "127.0.0.1", port: targetPort, queue: queue) {
     case .failure(let error):
-        fail("client-fingerprint=chrome trojan/\(network) 连接失败：\(error.localizedDescription)")
+        fail("client-fingerprint=\(fingerprint) trojan/\(network) 连接失败：\(error.localizedDescription)")
     case .success(let stream):
         defer { stream.cancel() }
         let data = makePayload(size: bytes, seed: 0x5c)
-        let label = "client-fingerprint=chrome trojan/\(network) \(bytes)B"
+        let label = "client-fingerprint=\(fingerprint) trojan/\(network) \(bytes)B"
         guard let reply = echo(stream, data, label: label, queue: queue) else {
             fail("\(label) 回显失败")
         }

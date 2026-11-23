@@ -2121,7 +2121,9 @@ void RTLSClient::onCertificate(const Bytes &body) {
             RTLLog(@"JLS 跳过伪装证书校验（JLS 已认证）");
             return;
         }
-        const char *purposeLabel = chromeProfile ? "client-fingerprint(chrome)"
+        const char *purposeLabel = (chromeProfile || firefoxProfile)
+            ? (chromeProfile ? "client-fingerprint(chrome)"
+                             : "client-fingerprint(firefox-120)")
             : (restlsMode ? "Restls" : "ShadowTLS");
         if (plainSkipVerify) {
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
@@ -2158,7 +2160,7 @@ void RTLSClient::onCertificate(const Bytes &body) {
         // 的既有语义保持不变（它们只有掩蔽站点 SNI）；Chrome 指纹路径是真正的
         // 普通 TLS，所以用 server 补上。
         std::string verifyHost = sni;
-        if (chromeProfile && verifyHost.empty()) { verifyHost = host; }
+        if ((chromeProfile || firefoxProfile) && verifyHost.empty()) { verifyHost = host; }
         std::string reason;
         if (!plain_verify_chain(ders, verifyHost, reason)) {
             fail(RTLErrorHandshake,
@@ -2312,7 +2314,7 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
         // 不能再把这些记录交给 TLS 解密，否则会报 record 解密失败。
         // JLS / 通用 Chrome 指纹例外：它们的记录层就是普通 TLS 1.3，
         // 继续留在 TLS 记录层（业务数据照常加解密）。
-        if (!jlsMode && !chromeProfile) {
+        if (!jlsMode && !chromeProfile && !firefoxProfile) {
             rawRead = true;
             rawWrite = true;
         }

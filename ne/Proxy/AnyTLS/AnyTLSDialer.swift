@@ -80,8 +80,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         let raw = (config["client-fingerprint"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
-        guard raw.lowercased() == "chrome" else {
-            return "anytls client-fingerprint=\(raw) 未实现（本轮只支持 chrome）"
+        let value = raw.lowercased()
+        guard value == "chrome" || value == "firefox-120" else {
+            return "anytls client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120）"
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
@@ -117,6 +118,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
     /// `client-fingerprint: chrome`（普通 TLS 链路改走 RealityTLS.mm 的
     /// Chrome 120 形态自建 ClientHello；nil 以外的指纹在注册期已拒绝）。
     private let chromeFingerprint: Bool
+    private let fingerprintProfile: String?
     /// shadow-tls-opts / restls-opts / jls-opts / client-fingerprint 的解析/
     /// 组合错误（supports 之外再兜一层明确失败）。
     private let configError: String?
@@ -143,8 +145,10 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.restls = restls.options
         let jls = JLSClientOptions.parse(config: config, maps: maps)
         self.jls = jls.options
-        self.chromeFingerprint = (config["client-fingerprint"] ?? "")
-            .trimmingCharacters(in: .whitespaces).lowercased() == "chrome"
+        let rawFingerprint = (config["client-fingerprint"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        self.fingerprintProfile = rawFingerprint.isEmpty ? nil : rawFingerprint
+        self.chromeFingerprint = fingerprintProfile != nil
         let modes = [shadow.options != nil, restls.options != nil,
                      jls.options != nil].filter { $0 }.count
         if let error = shadow.error {
@@ -170,6 +174,7 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
         self.client = AnyTLSClient(server: server, port: port,
                                    passwordDigest: passwordDigest, tls: tls,
                                    chromeFingerprint: chromeFingerprint,
+                                   fingerprintProfile: fingerprintProfile,
                                    shadowTLS: shadow.options,
                                    restls: restls.options,
                                    jls: jls.options)
@@ -402,6 +407,7 @@ final class AnyTLSClient: @unchecked Sendable {
     /// `client-fingerprint: chrome`：普通 TLS 外层改走 RealityTLS.mm 的
     /// Chrome 120 形态自建 ClientHello（握手后仍是普通 TLS 记录层）。
     private let chromeFingerprint: Bool
+    private let fingerprintProfile: String?
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS）。
     private let shadowTLS: ShadowTLSClientOptions?
     /// Restls 外层（nil = 普通 TLS / ShadowTLS / JLS）。
@@ -413,7 +419,7 @@ final class AnyTLSClient: @unchecked Sendable {
     private var sweepTimer: DispatchSourceTimer?
 
     init(server: String, port: UInt16, passwordDigest: Data, tls: ProxyTLS,
-         chromeFingerprint: Bool,
+         chromeFingerprint: Bool, fingerprintProfile: String?,
          shadowTLS: ShadowTLSClientOptions?, restls: RestlsClientOptions?,
          jls: JLSClientOptions?) {
         self.server = server
@@ -421,6 +427,7 @@ final class AnyTLSClient: @unchecked Sendable {
         self.passwordDigest = passwordDigest
         self.tls = tls
         self.chromeFingerprint = chromeFingerprint
+        self.fingerprintProfile = fingerprintProfile
         self.shadowTLS = shadowTLS
         self.restls = restls
         self.jls = jls
@@ -500,7 +507,8 @@ final class AnyTLSClient: @unchecked Sendable {
                 let stream = RealityTLSStream(host: server, port: port,
                                               sni: tls.serverName,
                                               alpn: tls.alpn,
-                                              skipVerify: tls.skipVerify)
+                                              skipVerify: tls.skipVerify,
+                                              profile: fingerprintProfile ?? "chrome")
                 let adapter = AnyTLSChromeTLSStream(stream: stream, queue: queue)
                 stream.whenReady { error in
                     if let error {

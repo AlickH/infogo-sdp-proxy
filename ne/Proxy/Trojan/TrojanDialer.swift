@@ -214,12 +214,14 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
         let value = raw.lowercased()
-        guard value == "chrome" else {
-            return "client-fingerprint=\(raw) 未实现（本轮只支持 chrome）"
+        guard value == "chrome" || value == "firefox-120" else {
+            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120）"
         }
-        // REALITY 的 ClientHello 本来就是同一份自建引擎的 Chrome 形态，
-        // chrome 是既有语义；其它名字上面已经拒绝。
-        if reality != nil { return nil }
+        // REALITY 自带 Chrome 形态的 ClientHello；firefox-120 不能叠加。
+        if reality != nil {
+            return value == "chrome" ? nil
+                : "client-fingerprint=firefox-120 不能与 REALITY 叠加（REALITY 使用自己的 Chrome 形态）"
+        }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
             return "client-fingerprint 与 ShadowTLS 互斥（两者都占外层 TLS）"
@@ -1089,7 +1091,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         let sni = tls.serverName.isEmpty ? server : tls.serverName
         let stream = RealityTLSStream(host: server, port: port, sni: sni,
                                       alpn: alpnResolution.alpn,
-                                      skipVerify: tls.skipVerify)
+                                      skipVerify: tls.skipVerify,
+                                      profile: clientFingerprint ?? "chrome")
         let adapter = RealityTLSProxyStream(stream: stream, queue: queue)
         let once = OnceFlag()
         stream.whenReady { [weak self] error in
