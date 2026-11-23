@@ -46,8 +46,15 @@ final class RealityTLSStream: @unchecked Sendable {
     /// `RealityTLS.h` 的 `init(host:port:sni:alpn:skipVerify:)`。
     /// 只编译 VLESS/Trojan 拨号器的探针需要这个签名；运行时若真走 chrome
     /// 握手会明确报错（探针不链接 RealityTLS.mm）。
+    convenience init(host: String, port: UInt16, sni: String?, alpn: [String]?,
+                     skipVerify: Bool) {
+        self.init(host: host, port: port, sni: sni, alpn: alpn,
+                  skipVerify: skipVerify, profile: "chrome")
+    }
+
+    /// 通用指纹（chrome / firefox-120 / safari-16 / …）。
     init(host: String, port: UInt16, sni: String?, alpn: [String]?,
-         skipVerify: Bool) {}
+         skipVerify: Bool, profile: String) {}
 
     func whenReady(_ handler: @escaping @Sendable (Error?) -> Void) {
         handler(DialerError.transport("REALITY/plain TLS 在自检探针里未实现"))

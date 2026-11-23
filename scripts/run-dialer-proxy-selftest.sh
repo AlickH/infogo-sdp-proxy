@@ -206,6 +206,15 @@ for mm in ne/Proxy/SwiftQUIC/QUICTLSBridge.mm ne/Proxy/HTTP2/HTTP2TLS.mm \
     fi
     PROBE_OBJS+=("$obj")
 done
+QJS_DIR="$D/qjs"
+mkdir -p "$QJS_DIR"
+for f in quickjs.c libregexp.c libunicode.c cutils.c xsum.c sdp_js.c; do
+    obj="$QJS_DIR/${f%.c}.o"
+    if [ ! -f "$obj" ] || [ "Vendor/QuickJS/$f" -nt "$obj" ]; then
+        clang -O2 -D_GNU_SOURCE -I Vendor/QuickJS -c "Vendor/QuickJS/$f" -o "$obj"
+    fi
+    PROBE_OBJS+=("$obj")
+done
 build_probe() {
     swiftc -O -swift-version 6 -strict-concurrency=minimal -DBORING_TLS \
         ${PROXY_SOURCES} \
