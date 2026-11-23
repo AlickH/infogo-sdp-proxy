@@ -44,7 +44,9 @@
 - 已验证：与 uTLS `HelloSafari_16_0` 的 cipher（21）/扩展（16）/顺序，
   以及 GREASE/随机字段归一化后**逐字节一致**；真实 mihomo TLS 的
   Trojan/VLESS tcp/ws E2E 全 PASS（`scripts/run-client-fingerprint-selftest.sh`）。
-- AnyTLS 的 `safari-16` 只有编译接线，尚无独立 E2E。
+- AnyTLS 的 `safari-16` 也有独立 E2E：抓包 vs uTLS（GREASE/随机字段
+  归一后逐字节）、真实 mihomo anytls TLS 1.3 的 TCP 64/1200/8192/65536B
+  与 UOT 32/1200B，全部 PASS（`scripts/run-anytls-fingerprint-selftest.sh`）。
 
 ## 为什么不做现代 Firefox/Safari（PQ）
 

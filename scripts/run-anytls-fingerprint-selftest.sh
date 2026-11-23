@@ -221,6 +221,7 @@ capture_hello() { # label outhex [probe options...]
 
 capture_hello chrome "$D/ours-chrome.hex" --client-fingerprint chrome
 capture_hello firefox "$D/ours-firefox.hex" --client-fingerprint firefox-120
+capture_hello safari "$D/ours-safari.hex" --client-fingerprint safari-16
 capture_hello default "$D/ours-default.hex"
 
 info "AnyTLS + chrome ClientHello vs uTLS HelloChrome_120（逐字段/JA3/归一化逐字节）"
@@ -238,6 +239,14 @@ FF_TAG=$("$PY" Tools/firefox_fingerprint_compare.py --ours "$D/ours-firefox.hex"
 "$PY" Tools/firefox_fingerprint_compare.py --ours "$D/ours-firefox.hex" \
     --reference "$D/firefox-reference.json" \
     || fail "AnyTLS + firefox-120 的 ClientHello 与 uTLS 参考对比失败"
+
+info "AnyTLS + safari-16 ClientHello vs uTLS HelloSafari_16_0"
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --safari example.com) \
+    > "$D/safari-reference.json" || fail "Safari uTLS 参考生成失败"
+"$PY" Tools/safari_fingerprint_compare.py "$D/ours-safari.hex" \
+    "$D/safari-reference.json" \
+    || fail "AnyTLS + safari-16 的 ClientHello 与 uTLS 参考对比失败"
 
 info "默认路径（无 client-fingerprint）ClientHello 回归：不得带 chrome 特征"
 "$PY" - "$D/ours-default.hex" <<'PYDEFAULT' \
@@ -542,12 +551,18 @@ run_case "AnyTLS + firefox-120 TCP 64/1200/8192/65536B" "$ANYTLS_PORT" -- \
 run_case "AnyTLS + firefox-120 UOT 32/1200B" "$ANYTLS_PORT" -- \
     udp --client-fingerprint firefox-120 --sizes 32,1200 --timeout 20
 
-info "5. 默认路径回归（无 client-fingerprint）TCP 1200B"
+info "5. AnyTLS + safari-16 正向（TCP / UOT）"
+run_case "AnyTLS + safari-16 TCP 64/1200/8192/65536B" "$ANYTLS_PORT" -- \
+    tcp --client-fingerprint safari-16 --sizes 64,1200,8192,65536 --timeout 20
+run_case "AnyTLS + safari-16 UOT 32/1200B" "$ANYTLS_PORT" -- \
+    udp --client-fingerprint safari-16 --sizes 32,1200 --timeout 20
+
+info "6. 默认路径回归（无 client-fingerprint）TCP 1200B"
 run_case "AnyTLS 默认路径 TCP 1200B" "$ANYTLS_PORT" -- \
     tcp --sizes 1200 --timeout 20
 
 # ── 6) 负向：证书校验 / 指纹拒绝 / 组合互斥 ────────────────────────
-info "6. 负向：skip-cert-verify=false 时自签证书必须明确失败"
+info "7. 负向：skip-cert-verify=false 时自签证书必须明确失败"
 expect_fail "chrome + 自签证书 + skip-cert-verify=false" "证书" 25 \
     "$ANYTLS_PORT" -- \
     expect-fail --client-fingerprint chrome --skip-cert-verify false \
