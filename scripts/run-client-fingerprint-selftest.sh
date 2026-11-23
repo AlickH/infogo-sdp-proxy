@@ -430,6 +430,20 @@ for size in 64 1200 8192 65536; do
         || fail "client-fingerprint=chrome vless/ws ${size}B 回显失败"
 done
 
+info "Firefox 120：抓 ClientHello + 与 uTLS HelloFirefox_120 结构对比"
+FF_HEX="$D/ours-firefox.hex"
+rm -f "$FF_HEX"
+capture_port "firefox" "$FF_HEX"
+CF_FINGERPRINT=firefox-120 CF_SNI=example.com "$PROBE" hello "$CAP_PORT" \
+    || fail "Firefox 120 抓包用例失败"
+wait_capture "$FF_HEX" "firefox"
+kill "$CAP_PID" 2>/dev/null || true
+(cd Tools/ClientFingerprintReference && GOPROXY=off "$GO" run . --firefox example.com) \
+    > "$D/firefox-reference.json" || fail "Firefox uTLS 参考生成失败"
+"$PY" Tools/firefox_fingerprint_compare.py --ours "$FF_HEX" \
+    --reference "$D/firefox-reference.json" \
+    || fail "Firefox 120 ClientHello 与 uTLS 参考不一致"
+
 info "Firefox 120 指纹：真实握手 + 回显（Trojan / VLESS，tcp/ws）"
 for size in 64 1200 8192 65536; do
     CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com         CF_PASSWORD=testpass \

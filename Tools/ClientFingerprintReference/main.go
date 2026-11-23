@@ -157,7 +157,50 @@ func buildStock(sni string) ([]byte, error) {
 	return append([]byte(nil), uconn.HandshakeState.Hello.Raw...), nil
 }
 
+// buildFirefoxReference 渲染 uTLS HelloFirefox_120 的 canonical ClientHello。
+//
+// 扩展顺序取 UTLSIdToSpec 的声明顺序；ECH GREASE 的 payload 长度固定为
+// 128+16（便于与线上随机长度做"长度属于候选集"的结构对比）。
+func buildFirefoxReference() {
+	sni := defaultSNI
+	if len(os.Args) > 2 && os.Args[2] != "" {
+		sni = os.Args[2]
+	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_120)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "UTLSIdToSpec: %v\n", err)
+		os.Exit(1)
+	}
+	for index, extension := range spec.Extensions {
+		if _, ok := extension.(*utls.GREASEEncryptedClientHelloExtension); ok {
+			spec.Extensions[index] = &utls.GREASEEncryptedClientHelloExtension{
+				CandidatePayloadLens: []uint16{128},
+			}
+		}
+	}
+	raw, err := buildCanonical(&spec, sni)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "buildCanonical: %v\n", err)
+		os.Exit(1)
+	}
+	out := map[string]string{
+		"profile": "firefox",
+		"sni":     sni,
+		"hello":   hex.EncodeToString(raw),
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "json: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(encoded))
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--firefox" {
+		buildFirefoxReference()
+		return
+	}
 	sni := defaultSNI
 	if len(os.Args) > 1 && os.Args[1] != "" {
 		sni = os.Args[1]
