@@ -104,6 +104,15 @@ protocol ProxyDialer: AnyObject {
 extension ProxyDialer {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool { true }
+    static func unsupportedTLSModifier(_ config: [String: String],
+                                       type: String) -> String? {
+        for key in ["client-fingerprint", "fingerprint"] {
+            let value = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            return "\(type) 尚未实现 \(key)（不能静默忽略）"
+        }
+        return nil
+    }
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
@@ -112,10 +121,11 @@ EOF
 xcrun swiftc -O -swift-version 5 -strict-concurrency=minimal \
     -import-objc-header "$D/bridge.h" \
     "${SELFTEST_INCLUDES[@]}" -I "$FW_HEADERS" \
-    ne/Proxy/Core/ProxyStream.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
+    ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift ne/Merged/Core/Diag.swift ne/Merged/Net/UDPFlow.swift \
     "$D/ProbeStub.swift" \
     ne/Proxy/Hysteria/Hysteria2Dialer.swift ne/Proxy/Hysteria/Hysteria1Dialer.swift \
     ne/Proxy/Hysteria/Hysteria2H3.swift ne/Proxy/Hysteria/Hysteria2SwiftClient.swift \
+    ne/Proxy/Hysteria/Hysteria2Realm.swift \
     ne/Proxy/Hysteria/Hysteria1SwiftClient.swift \
     ne/Proxy/SwiftQUIC/QUICVarint.swift ne/Proxy/SwiftQUIC/QUICCrypto.swift \
     ne/Proxy/SwiftQUIC/QUICCongestionControl.swift ne/Proxy/SwiftQUIC/QUICDatagram.swift \
