@@ -150,8 +150,16 @@ func echoCases(_ policy: String, label: String) {
 }
 
 func exitConfig() -> [String: String] {
-    ["server": opt("exit-server"), "port": opt("exit-port"),
-     "uuid": opt("exit-uuid")]
+    var config: [String: String] = ["server": opt("exit-server"),
+                                    "port": opt("exit-port"),
+                                    "uuid": opt("exit-uuid")]
+    let env = ProcessInfo.processInfo.environment
+    if env["EXIT_TLS"] == "1" {
+        config["tls"] = "true"
+        if let sni = env["EXIT_SNI"], !sni.isEmpty { config["sni"] = sni }
+        if env["EXIT_SKIP_VERIFY"] == "1" { config["skip-cert-verify"] = "true" }
+    }
+    return config
 }
 
 func midConfig() -> [String: String] {

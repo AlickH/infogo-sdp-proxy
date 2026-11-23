@@ -46,6 +46,7 @@
 | TLS 通用修饰器（mTLS/ECH/pinning/name-cert-verify） | 本机 BoringSSL 测试服务端 | 自签/ECH 专用 | 协议头字节 + 负向 | `scripts/run-tls-mtls-ech-selftest.sh` | 🟡（协议正确性已验；公网真证书链路不需要，生产走多协议公网验收） |
 | VLESS + TLS（真证书） | Ali VPS 上一次性 sing-box inbound | LE `test.663407.xyz`（真实 DNS SAN） | 1200B 回显；错误 SNI 必须证书名不匹配；skip 对照通过；PQ 指纹（firefox-148/safari-26）也通过 | 一次性探针（`build/client-fingerprint/probe-vless`） | ✅（2026-11-23） |
 | Trojan + TLS（真证书） | 同上（sing-box trojan inbound） | 同上 | 同上 | 一次性探针（`build/client-fingerprint/probe`） | ✅（2026-11-23） |
+| dialer-proxy 公网链式（SS 前置 → VLESS TLS 出口） | Ali VPS 一次性 sing-box 双 inbound + Python echo | 出口 LE `test.663407.xyz` | 64/1200/8192B 回显；错误出口 SNI 必须失败；skip 对照通过 | 一次性探针（`build/dialer-proxy/probe`） | ✅（2026-11-23） |
 | VLESS + REALITY（公网 dest） | Ali VPS 一次性 sing-box REALITY inbound | dest `www.apple.com:443`，无证书（REALITY 公钥指纹） | 1200B/65536B 回显；错误 public-key 必须 REALITY 认证失败 | 一次性探针（`build/reality-transport/probe`） | ✅（2026-11-23，直连；链式公网仍 ⏳） |
 | VMess + TLS（真证书） | Ali VPS 一次性 sing-box VMess inbound + Python echo | LE `test.663407.xyz` | 1200B/65536B 回显；错误 SNI 必须证书校验失败；skip 对照通过 | 一次性探针（`build/vmess/vmess-selftest`） | ✅（2026-11-23） |
 | ShadowTLS v3（真证书链路） | 未起公网服务端 | — | — | — | ⏳ |
@@ -69,6 +70,7 @@
 | 2026-11-23 | Ali VPS 一次性 sing-box TUIC inbound（LE `test.663407.xyz`，VPS 本地 Python TCP/UDP echo） | 64B/64KB/1MB TCP 双向 + UDP 回显 PASS（1MB 3.62s，`skip-cert-verify=false`）；错误 SNI → `CERTIFICATE_VERIFY_FAILED`（客户端证书名校验）；错误 SNI + skip 对照 PASS；清理后无残留 | 本地探针输出 |
 | 2026-11-23 | Ali VPS 一次性 sing-box VLESS REALITY（dest `www.apple.com:443`，VPS 本地 echo） | 1200B/65536B 回显 PASS；错误 public-key 明确「REALITY 认证参数计算失败」；清理后无残留 | 本地探针输出 |
 | 2026-11-23 | Ali VPS 一次性 sing-box VMess + TLS（LE `test.663407.xyz`，VPS 本地 Python echo） | 1200B/65536B 回显 PASS；错误 SNI → `TLS -9808: bad certificate format`（证书校验失败）；错误 SNI + skip 对照 PASS；清理后无残留 | 本地探针输出 |
+| 2026-11-23 | Ali VPS 一次性 sing-box：SS 公网前置 → VLESS TLS 出口（LE `test.663407.xyz`）→ VPS 本地 echo | 链式 64/1200/8192B 回显 PASS；错误出口 SNI 明确失败（`TLS over stream 超时`，未静默成功）；错误 SNI + skip 对照 PASS；清理后无残留。**注意：本次是 SS→VLESS TLS 链，不是 REALITY 链** | 本地探针输出 |
 
 ## 5. 新增公网协议验收的执行步骤（模板）
 
