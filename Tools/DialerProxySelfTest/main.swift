@@ -58,8 +58,10 @@ func optUInt16(_ key: String) -> UInt16 {
 /// 注册一个节点；失败直接打印原因并退出（注册失败本身就是被测行为时，
 /// 由 negative-* 分支自己判断）。
 @discardableResult
-func register(_ policy: String, _ type: String, _ config: [String: String]) -> Bool {
-    let ok = DialerRegistry.shared.register(policy: policy, type: type, config: config)
+func register(_ policy: String, _ type: String, _ config: [String: String],
+              maps: [String: [String: String]] = [:]) -> Bool {
+    let ok = DialerRegistry.shared.register(policy: policy, type: type,
+                                            config: config, maps: maps)
     if !ok, let reason = DialerRegistry.shared.registrationError(for: policy) {
         print("REGISTER-REJECT \(policy)：\(reason)")
     }
@@ -162,6 +164,13 @@ func exitConfig() -> [String: String] {
     return config
 }
 
+func exitMaps() -> [String: [String: String]] {
+    let env = ProcessInfo.processInfo.environment
+    guard let pub = env["EXIT_REALITY_PUBKEY"], !pub.isEmpty else { return [:] }
+    return ["reality-opts": ["public-key": pub,
+                             "short-id": env["EXIT_REALITY_SHORT_ID"] ?? ""]]
+}
+
 func midConfig() -> [String: String] {
     ["server": opt("mid-server"), "port": opt("mid-port"),
      "uuid": opt("mid-uuid")]
@@ -204,21 +213,21 @@ func expectConnectFailure(_ policy: String, contains needle: String) {
 switch mode {
 case "direct":
     // 对照：出口 inbound 本身可达，没有前置也能通。
-    guard register("exit", "vless", exitConfig()) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exitConfig(), maps: exitMaps()) else { fail("注册 exit 失败") }
     echoCases("exit", label: "对照直连")
 
 case "dialer":
     guard register("front", "shadowsocks", frontConfig()) else { fail("注册 front 失败") }
     var exit = exitConfig()
     exit["dialer-proxy"] = "front"
-    guard register("exit", "vless", exit) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     echoCases("exit", label: "dialer-proxy")
 
 case "underlying":
     guard register("front", "shadowsocks", frontConfig()) else { fail("注册 front 失败") }
     var exit = exitConfig()
     exit["underlying-proxy"] = "front"
-    guard register("exit", "vless", exit) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     echoCases("exit", label: "underlying-proxy")
 
 case "group":
@@ -233,7 +242,7 @@ case "group":
     }
     var exit = exitConfig()
     exit["dialer-proxy"] = "Exit-Group"
-    guard register("exit", "vless", exit) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     echoCases("exit", label: "组级 dialer-proxy(exit→Exit-Group→mid→front)")
 
 case "group-inherit":
@@ -252,7 +261,7 @@ case "group-inherit":
     }
     var exit = exitConfig()
     exit["dialer-proxy"] = inherited
-    guard register("exit", "vless", exit) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     echoCases("exit", label: "组级 dialer-proxy 继承")
 
 case "anytls-chain":
@@ -282,7 +291,7 @@ case "probe":
     guard register("front", "shadowsocks", frontConfig()) else { fail("注册 front 失败") }
     var exit = exitConfig()
     exit["dialer-proxy"] = "front"
-    guard register("exit", "vless", exit) else { fail("注册 exit 失败") }
+    guard register("exit", "vless", exit, maps: exitMaps()) else { fail("注册 exit 失败") }
     let semaphore = DispatchSemaphore(value: 0)
     let box = EchoResultBox()
     let started = DialerRegistry.shared.probe(policy: "exit", host: "127.0.0.1",
