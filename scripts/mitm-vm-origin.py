@@ -27,7 +27,8 @@ def main():
                 with open(log_path, "a") as fh:
                     fh.write(f"{self.command} {self.path} "
                              f"len={self.headers.get('Content-Length') or 0} "
-                             f"hdr={self.headers.get('X-Mitm-E2E-Request') or '-'}\n")
+                             f"hdr={self.headers.get('X-Mitm-E2E-Request') or '-'} "
+                             f"script={self.headers.get('X-Mitm-Script-Req') or '-'}\n")
 
         def _send(self, body, content_type="text/plain; charset=utf-8", extra=None):
             self.send_response(200)
@@ -61,7 +62,8 @@ def main():
                                         "X-Uncompressed": str(len(raw))})
                 return
             self._send(("SDP-ORIGIN path=" + self.path
-                        + " hdr=" + (self.headers.get("X-Mitm-E2E-Request") or "-")).encode())
+                        + " hdr=" + (self.headers.get("X-Mitm-E2E-Request") or "-")
+                        + " script=" + (self.headers.get("X-Mitm-Script-Req") or "-")).encode())
 
         def _websocket(self):
             key = self.headers.get("Sec-WebSocket-Key")

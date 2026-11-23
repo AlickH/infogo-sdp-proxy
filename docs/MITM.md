@@ -1327,7 +1327,7 @@ mihomo 的 MITM 支持 `script` 重写；本项目用受限 QuickJS 实现：
   - `scripts/run-mitm-script-engine-selftest.sh`（Swift 封装 8 项）。
   - MITM 数据面自检新增 QuickJS 请求/响应脚本断言（总计 83 PASS）。
 
-> **2026-11-23 macOS VM 真实 NE 验收**：`scripts/run-mitm-vm-e2e.sh` 全部通过（TUN HTTPS、系统代理、Map Local、URL/请求/响应头改写、POST、gzip、chunked、WebSocket、HTTP/2、8 并发、抓包 25 条记录）。
+> **2026-11-23 macOS VM 真实 NE 验收**：`scripts/run-mitm-vm-e2e.sh` 全部通过（TUN HTTPS、系统代理、Map Local、URL/请求/响应头改写、POST、gzip、chunked、WebSocket、HTTP/2、8 并发、抓包 26 条记录；QuickJS 请求/响应脚本头均生效）。
 
 ## 16. 参考
 

@@ -119,6 +119,10 @@ with open(rewrite_path) as fh:
 prefs["mitm.enabled"] = True
 prefs["mitm.hostnames"] = __import__("os").environ.get("TEST_HOST", "example.org")
 prefs["mitm.capture"] = True
+prefs["mitm.scriptRequest"] = ("function processRequest(ctx) {"
+                               " ctx.headers['X-Mitm-Script-Req'] = '1'; return ctx; }")
+prefs["mitm.scriptResponse"] = ("function processResponse(ctx) {"
+                                " ctx.headers['X-Mitm-Script-Resp'] = 'yes'; return ctx; }")
 prefs["mitm.upstreamCAPath"] = os.path.expanduser(
     "~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/data/mitm/upstream-ca.pem")
 # fake-IP 模式：DnsProxy 只有拿到上游列表才启动；没有它，域名在 TUN 路径
@@ -233,6 +237,20 @@ else
     result response_header_rewrite=missing
 fi
 grep -i "x-mitm-e2e" "$EVID/14-rewrite-headers.txt" > "$EVID/14-x-mitm.txt" 2>/dev/null || true
+
+log "== 10.5 QuickJS 脚本（请求/响应头）=="
+curl_mitm -D "$EVID/14b-script-headers.txt" -o "$EVID/14b-script-body.txt" \
+    "https://$TEST_HOST/script" 2>"$EVID/14b-script.err" || true
+if grep -qi "x-mitm-script-resp: yes" "$EVID/14b-script-headers.txt" 2>/dev/null; then
+    result script_response_header=ok
+else
+    result script_response_header=missing
+fi
+if grep -q "script=1" "$EVID/14b-script-body.txt" 2>/dev/null; then
+    result script_request_header=ok
+else
+    result script_request_header=missing
+fi
 
 log "== 11. 系统代理入口（LocalProxyServer CONNECT → MITM）=="
 proxy_code=$(curl -x http://127.0.0.1:11096 --cacert "$CA" --max-time 30 -sS \
