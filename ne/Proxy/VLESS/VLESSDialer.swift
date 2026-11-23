@@ -1262,7 +1262,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
               // vision 的数据面要过 RealityVision 层，链式 UDP 暂不支持。
               flow.isEmpty,
               xudpEnabled,
-              reality == nil, shadowTLS == nil, restls == nil, jls == nil,
+              shadowTLS == nil, restls == nil, jls == nil,
               clientFingerprint == nil, tlsModifiersError == nil,
               network == "tcp" || network.isEmpty,
               let uuidBytes = VLESSUUID.bytes(uuid),
@@ -1274,18 +1274,58 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         final class Box: @unchecked Sendable { var transport: UDPFlowTransport? }
         let box = Box()
         let muxQueue = DispatchQueue(label: "vless.xudp.chain")
-        let finish: @Sendable (ProxyStream) -> Void = { stream in
-            let stripped = VLESSStream(inner: stream)
-            let session = VLESSMuxSession(inner: stripped, queue: muxQueue,
+        let startMux: @Sendable (ProxyStream) -> Void = { body in
+            let session = VLESSMuxSession(inner: body, queue: muxQueue,
                                           maxConcurrency: 1, idleTimeout: 60)
             session.start()
             if let transport = session.openXUDP(host: host, port: targetPort,
                                                 ownsSession: true) {
                 box.transport = transport
             } else {
-                stream.cancel()
+                body.cancel()
             }
             sem.signal()
+        }
+        let finish: @Sendable (ProxyStream) -> Void = { stream in
+            startMux(VLESSStream(inner: stream))
+        }
+        if let reality {
+            let sni = reality.serverName.isEmpty ? server : reality.serverName
+            let alpnResolution = RealityTransportALPN.resolve(config: config,
+                                                              network: network)
+            if let error = alpnResolution.error {
+                base.cancel()
+                _ = error
+                return nil
+            }
+            RealityOverStream.connect(base: base, sni: sni,
+                                      publicKey: Data(reality.publicKey),
+                                      shortId: Data(reality.shortId),
+                                      alpn: alpnResolution.alpn,
+                                      queue: queue) { [self] result in
+                switch result {
+                case .failure:
+                    base.cancel(); sem.signal()
+                case .success(let realityStream):
+                    let completion = ConnectCompletion(queue: queue) { result in
+                        switch result {
+                        case .failure:
+                            sem.signal()
+                        case .success(let body):
+                            // finishReality 已经把请求头写出去，body 就是
+                            // 剥过 VLESS 响应头的流，可直接交给 mux。
+                            startMux(body)
+                        }
+                    }
+                    finishReality(stream: realityStream.tls,
+                                  adapter: realityStream, header: header,
+                                  sni: sni,
+                                  requiredALPN: alpnResolution.required,
+                                  handshakeError: nil, finish: completion)
+                }
+            }
+            _ = sem.wait(timeout: .now() + 10)
+            return box.transport
         }
         let sendHeader: @Sendable (ProxyStream) -> Void = { stream in
             stream.send(Data(header)) { error in
