@@ -28,7 +28,9 @@
     - 真实 mihomo TLS 1.3 inbound 的 Trojan/VLESS E2E（tcp/ws，
       64/1200/8192/65536B）全 PASS；
     - `firefox` 别名、未知指纹仍明确拒绝。
-  - **尚未做**：AnyTLS 的 `firefox-120` 只有编译接线，尚无独立 E2E。
+  - AnyTLS 的 `firefox-120` 也有独立 E2E：抓包 vs uTLS（结构 + 归一化
+    逐字节）、真实 mihomo anytls TLS 1.3 的 TCP 64/1200/8192/65536B 与
+    UOT 32/1200B，全部 PASS（`scripts/run-anytls-fingerprint-selftest.sh`）。
   - 修复了一个通用 bug：`plainMode` 收尾原先把非 `chromeProfile` 的
     指纹误切到 raw record 层；现在 chrome/firefox-120 都保留 TLS 记录层。
 
