@@ -218,6 +218,15 @@ protocol ProxyDialer: AnyObject {
 extension ProxyDialer {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool { true }
+    static func unsupportedTLSModifier(_ config: [String: String],
+                                       type: String) -> String? {
+        for key in ["client-fingerprint", "fingerprint"] {
+            let value = (config[key] ?? "").trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty else { continue }
+            return "\(type) 尚未实现 \(key)（不能静默忽略）"
+        }
+        return nil
+    }
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? { nil }
 }
