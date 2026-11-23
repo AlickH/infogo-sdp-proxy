@@ -72,6 +72,8 @@
   （GREASE、X25519MLKEM768 1216B + X25519、SCT、compress_cert）。
 - 与 uTLS `HelloSafari_26_3` 的 cipher/扩展顺序/key_share/归一化
   逐字节一致；真实 mihomo Trojan/VLESS tcp/ws E2E 全 PASS。
+- AnyTLS 对 chrome-133 / firefox-148 / safari-26 也有抓包对比 + 真实
+  anytls TCP/UOT E2E（`scripts/run-anytls-fingerprint-selftest.sh`）。
 
 ## 参考
 

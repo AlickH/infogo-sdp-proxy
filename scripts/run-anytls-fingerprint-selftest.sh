@@ -222,6 +222,9 @@ capture_hello() { # label outhex [probe options...]
 capture_hello chrome "$D/ours-chrome.hex" --client-fingerprint chrome
 capture_hello firefox "$D/ours-firefox.hex" --client-fingerprint firefox-120
 capture_hello safari "$D/ours-safari.hex" --client-fingerprint safari-16
+capture_hello chrome133 "$D/ours-chrome133.hex" --client-fingerprint chrome-133
+capture_hello firefox148 "$D/ours-firefox148.hex" --client-fingerprint firefox-148
+capture_hello safari26 "$D/ours-safari26.hex" --client-fingerprint safari-26
 capture_hello default "$D/ours-default.hex"
 
 info "AnyTLS + chrome ClientHello vs uTLS HelloChrome_120（逐字段/JA3/归一化逐字节）"
@@ -247,6 +250,34 @@ info "AnyTLS + safari-16 ClientHello vs uTLS HelloSafari_16_0"
 "$PY" Tools/safari_fingerprint_compare.py "$D/ours-safari.hex" \
     "$D/safari-reference.json" \
     || fail "AnyTLS + safari-16 的 ClientHello 与 uTLS 参考对比失败"
+
+info "AnyTLS + chrome-133 ClientHello vs uTLS HelloChrome_133"
+C133_TAG=$("$PY" Tools/firefox_fingerprint_compare.py --ours "$D/ours-chrome133.hex" \
+    --print-payload-before-tag)
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --chrome133 example.com "$C133_TAG") \
+    > "$D/chrome133-reference.json" || fail "Chrome 133 uTLS 参考生成失败"
+"$PY" Tools/chrome133_fingerprint_compare.py "$D/ours-chrome133.hex" \
+    "$D/chrome133-reference.json" \
+    || fail "AnyTLS + chrome-133 的 ClientHello 与 uTLS 参考对比失败"
+
+info "AnyTLS + firefox-148 ClientHello vs uTLS HelloFirefox_148"
+FF148_TAG=$("$PY" Tools/firefox_fingerprint_compare.py --ours "$D/ours-firefox148.hex" \
+    --print-payload-before-tag)
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --firefox148 example.com "$FF148_TAG") \
+    > "$D/firefox148-reference.json" || fail "Firefox 148 uTLS 参考生成失败"
+"$PY" Tools/firefox148_fingerprint_compare.py "$D/ours-firefox148.hex" \
+    "$D/firefox148-reference.json" \
+    || fail "AnyTLS + firefox-148 的 ClientHello 与 uTLS 参考对比失败"
+
+info "AnyTLS + safari-26 ClientHello vs uTLS HelloSafari_26_3"
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --safari26 example.com) \
+    > "$D/safari26-reference.json" || fail "Safari 26 uTLS 参考生成失败"
+"$PY" Tools/safari_fingerprint_compare.py "$D/ours-safari26.hex" \
+    "$D/safari26-reference.json" \
+    || fail "AnyTLS + safari-26 的 ClientHello 与 uTLS 参考对比失败"
 
 info "默认路径（无 client-fingerprint）ClientHello 回归：不得带 chrome 特征"
 "$PY" - "$D/ours-default.hex" <<'PYDEFAULT' \
@@ -557,12 +588,20 @@ run_case "AnyTLS + safari-16 TCP 64/1200/8192/65536B" "$ANYTLS_PORT" -- \
 run_case "AnyTLS + safari-16 UOT 32/1200B" "$ANYTLS_PORT" -- \
     udp --client-fingerprint safari-16 --sizes 32,1200 --timeout 20
 
-info "6. 默认路径回归（无 client-fingerprint）TCP 1200B"
+info "6. AnyTLS + PQ 指纹正向（chrome-133 / firefox-148 / safari-26）"
+for fp in chrome-133 firefox-148 safari-26; do
+    run_case "AnyTLS + ${fp} TCP 1200B" "$ANYTLS_PORT" -- \
+        tcp --client-fingerprint "$fp" --sizes 1200 --timeout 20
+    run_case "AnyTLS + ${fp} UOT 32B" "$ANYTLS_PORT" -- \
+        udp --client-fingerprint "$fp" --sizes 32 --timeout 20
+done
+
+info "7. 默认路径回归（无 client-fingerprint）TCP 1200B"
 run_case "AnyTLS 默认路径 TCP 1200B" "$ANYTLS_PORT" -- \
     tcp --sizes 1200 --timeout 20
 
 # ── 6) 负向：证书校验 / 指纹拒绝 / 组合互斥 ────────────────────────
-info "7. 负向：skip-cert-verify=false 时自签证书必须明确失败"
+info "8. 负向：skip-cert-verify=false 时自签证书必须明确失败"
 expect_fail "chrome + 自签证书 + skip-cert-verify=false" "证书" 25 \
     "$ANYTLS_PORT" -- \
     expect-fail --client-fingerprint chrome --skip-cert-verify false \

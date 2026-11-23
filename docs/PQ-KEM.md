@@ -31,10 +31,12 @@
   GREASE + X25519MLKEM768（1216B）+ X25519，与 uTLS
   `HelloSafari_26_3` 归一化逐字节一致，真实 mihomo E2E 全 PASS。
 
+- AnyTLS 的 chrome-133 / firefox-148 / safari-26 也有独立 E2E：
+  抓包 vs uTLS + 真实 mihomo anytls TLS 的 TCP 1200B 与 UOT 32B，
+  全部 PASS（`scripts/run-anytls-fingerprint-selftest.sh`）。
+
 ## 尚未做
 
-- AnyTLS 的 chrome-133 / firefox-148 / safari-26 只有编译接线，
-  尚无独立 E2E。
 - Chrome 133 的扩展顺序固定为一个合法排列；真实 Chrome 会随机打乱，
   如需顺序也随机，需要实现 Chrome 的 shuffle 规则。
 
