@@ -44,8 +44,8 @@
 | TrustTunnel H2/H3 pool/health 大并发 | Ali VPS 公网官方 endpoint | 同上 + `skip-cert-verify=false` | 200 并发 × H2/H3、`_check` 200×3、mixed 失败隔离、长连接、fd/RSS 无泄漏 | `scripts/run-trusttunnel-pool-selftest.sh` | ✅ |
 | ShadowTLS v3 目标站点证书链 | 伪装站点 = 真站点（真 LE 证书链） | 真证书 / 错误 SNI / 自签链 / skip 对照 | 正向握手通过；错误 SNI 失败；自签链失败；skip 对照通过 | `scripts/run-shadowtls-cert-selftest.sh` | ✅ |
 | TLS 通用修饰器（mTLS/ECH/pinning/name-cert-verify） | 本机 BoringSSL 测试服务端 | 自签/ECH 专用 | 协议头字节 + 负向 | `scripts/run-tls-mtls-ech-selftest.sh` | 🟡（协议正确性已验；公网真证书链路不需要，生产走多协议公网验收） |
-| VLESS + TLS（真证书） | 公网 mihomo/v2ray 服务端（待部署） | LE 真证书（Ali Caddy 或 Let's Encrypt） | 64~65536B 回显 + 错误 SNI 负向 + skip 对照 | 待写 `run-public-endpoint-acceptance.sh` | ⏳ |
-| Trojan + TLS（真证书） | 同上 | 同上 | 同上 | 同上 | ⏳ |
+| VLESS + TLS（真证书） | Ali VPS 上一次性 sing-box inbound | LE `test.663407.xyz`（真实 DNS SAN） | 1200B 回显；错误 SNI 必须证书名不匹配；skip 对照通过；PQ 指纹（firefox-148/safari-26）也通过 | 一次性探针（`build/client-fingerprint/probe-vless`） | ✅（2026-11-23） |
+| Trojan + TLS（真证书） | 同上（sing-box trojan inbound） | 同上 | 同上 | 一次性探针（`build/client-fingerprint/probe`） | ✅（2026-11-23） |
 | VMess + TLS / ShadowTLS / REALITY（真证书或公网 REALITY） | 公网服务端 | REALITY 用公网 dest；TLS 用真证书 | 同上 | 同上 | ⏳ |
 | Hysteria2 / TUIC（QUIC 公网） | 公网服务端 | 真证书（QUIC TLS） | 上行/下行回显 + 错误 SNI 负向 | 待写 | ⏳ |
 | HTTP/2 (`h2`) 传输 + 真证书 | 公网 Caddy/NGINX 反代 + 后端代理 | 真证书 | 负向 SNI + skip 对照 | 待写 | ⏳ |
@@ -60,6 +60,8 @@
 | 2026-11-19 | `run-trusttunnel-pool-selftest.sh`（Ali VPS 公网） | PASS=60 FAIL=0：H2/H3 200 并发、pool 计数、health 200×3、mixed、长连接；H3 并发半关闭已知限制见 CHECKLIST §0/§6 | `build/verify5-…`/脚本输出 |
 | 2026-11-19 | `run-shadowtls-cert-selftest.sh`（真 LE 证书链 / 错误 SNI / 自签链 / skip 对照） | 4/4 PASS | `build/verify9-shadowtls-cert.log` |
 | 2026-11-19 | TrustTunnel H3 受信证书（早期） | 见 CHECKLIST §0 `[x] H2/H3 公网受信证书 E2E` | `docs/CHECKLIST.md` |
+| 2026-11-23 | Ali VPS 一次性 sing-box：Trojan/VLESS TLS（LE `test.663407.xyz`，高位数端口，Python echo） | Trojan 1200B、VLESS 1200B 均 PASS；错误 SNI → `certificate name does not match input`；skip 对照 PASS；firefox-148/safari-26 PQ 指纹也 PASS；清理后端口无残留 | 本地探针输出；VPS 目录已删除 |
+| 2026-11-23 | `run-trusttunnel-pool-selftest.sh`（Ali VPS 公网） | PASS=59 FAIL=0 KNOWN=1：H2/H3 200 并发、pool、health 3 波、mixed、长连接、半关闭 | `build/` 下脚本输出 |
 
 ## 5. 新增公网协议验收的执行步骤（模板）
 
