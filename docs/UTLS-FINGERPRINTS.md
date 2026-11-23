@@ -23,12 +23,12 @@
   - **已验证**：
     - 与 uTLS `HelloFirefox_120` 的逐字段对比：cipher 列表、扩展顺序、
       13 个确定性扩展内容、key_share 组/长度、ECH GREASE 结构、JA3、
-      无 GREASE——全部一致（`Tools/firefox_fingerprint_compare.py`）；
+      无 GREASE——全部一致；随机字段归一化后**逐字节一致**
+      （`Tools/firefox_fingerprint_compare.py`）；
     - 真实 mihomo TLS 1.3 inbound 的 Trojan/VLESS E2E（tcp/ws，
       64/1200/8192/65536B）全 PASS；
     - `firefox` 别名、未知指纹仍明确拒绝。
-  - **尚未做**：归一化随机字段后的逐字节对比（当前是结构 + JA3 级）；
-    AnyTLS 的 `firefox-120` 只有编译接线，尚无独立 E2E。
+  - **尚未做**：AnyTLS 的 `firefox-120` 只有编译接线，尚无独立 E2E。
   - 修复了一个通用 bug：`plainMode` 收尾原先把非 `chromeProfile` 的
     指纹误切到 raw record 层；现在 chrome/firefox-120 都保留 TLS 记录层。
 

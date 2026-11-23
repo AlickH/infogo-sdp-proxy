@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 
 	utls "github.com/metacubex/utls"
 )
@@ -166,6 +167,12 @@ func buildFirefoxReference() {
 	if len(os.Args) > 2 && os.Args[2] != "" {
 		sni = os.Args[2]
 	}
+	payloadBeforeTag := uint16(128)
+	if len(os.Args) > 3 {
+		if parsed, err := strconv.ParseUint(os.Args[3], 10, 16); err == nil {
+			payloadBeforeTag = uint16(parsed)
+		}
+	}
 	spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_120)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "UTLSIdToSpec: %v\n", err)
@@ -174,7 +181,7 @@ func buildFirefoxReference() {
 	for index, extension := range spec.Extensions {
 		if _, ok := extension.(*utls.GREASEEncryptedClientHelloExtension); ok {
 			spec.Extensions[index] = &utls.GREASEEncryptedClientHelloExtension{
-				CandidatePayloadLens: []uint16{128},
+				CandidatePayloadLens: []uint16{payloadBeforeTag},
 			}
 		}
 	}

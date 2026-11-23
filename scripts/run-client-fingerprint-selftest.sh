@@ -438,7 +438,11 @@ CF_FINGERPRINT=firefox-120 CF_SNI=example.com "$PROBE" hello "$CAP_PORT" \
     || fail "Firefox 120 抓包用例失败"
 wait_capture "$FF_HEX" "firefox"
 kill "$CAP_PID" 2>/dev/null || true
-(cd Tools/ClientFingerprintReference && GOPROXY=off "$GO" run . --firefox example.com) \
+# 参考的 ECH payload 长度必须与线上抓到的样本一致，归一化逐字节比较才有意义。
+FF_TAG=$("$PY" Tools/firefox_fingerprint_compare.py --ours "$FF_HEX" \
+    --print-payload-before-tag)
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --firefox example.com "$FF_TAG") \
     > "$D/firefox-reference.json" || fail "Firefox uTLS 参考生成失败"
 "$PY" Tools/firefox_fingerprint_compare.py --ours "$FF_HEX" \
     --reference "$D/firefox-reference.json" \

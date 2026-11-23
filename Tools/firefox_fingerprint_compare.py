@@ -80,12 +80,91 @@ def ja3(ciphers, extensions):
     ])
 
 
+def parse_full(data: bytes):
+    if data[0] == 0x16:
+        data = data[5:]
+    assert data[0] == 1
+    length = int.from_bytes(data[1:4], "big")
+    body = data[4:4 + length]
+    pos = 0
+    version = body[pos:pos + 2]
+    pos += 2
+    random = body[pos:pos + 32]
+    pos += 32
+    sid_len = body[pos]
+    pos += 1
+    sid = body[pos:pos + sid_len]
+    pos += sid_len
+    cs_len = int.from_bytes(body[pos:pos + 2], "big")
+    pos += 2
+    ciphers = body[pos:pos + cs_len]
+    pos += cs_len
+    comp_len = body[pos]
+    pos += 1
+    comp = body[pos:pos + comp_len]
+    pos += comp_len
+    ext_len = int.from_bytes(body[pos:pos + 2], "big")
+    pos += 2
+    end = pos + ext_len
+    exts = []
+    while pos < end:
+        ext_type = int.from_bytes(body[pos:pos + 2], "big")
+        size = int.from_bytes(body[pos + 2:pos + 4], "big")
+        exts.append((ext_type, body[pos + 4:pos + 4 + size]))
+        pos += 4 + size
+    return version, random, sid, ciphers, comp, exts
+
+
+def normalize(data: bytes) -> bytes:
+    version, random, sid, ciphers, comp, exts = parse_full(data)
+    norm_exts = b""
+    for ext_type, body in exts:
+        if ext_type == 0x0033:
+            # client_shares_len(2) + [group(2) len(2) key]
+            out = bytearray(body)
+            pos = 2
+            while pos < len(out):
+                size = int.from_bytes(out[pos + 2:pos + 4], "big")
+                out[pos + 4:pos + 4 + size] = b"\x00" * size
+                pos += 4 + size
+            body = bytes(out)
+        elif ext_type == 0xFE0D:
+            out = bytearray(body)
+            out[5] = 0  # config_id
+            encap_len = int.from_bytes(out[6:8], "big")
+            out[8:8 + encap_len] = b"\x00" * encap_len
+            payload_start = 10 + encap_len
+            payload_len = int.from_bytes(out[8 + encap_len:payload_start], "big")
+            out[payload_start:payload_start + payload_len] = b"\x00" * payload_len
+            body = bytes(out)
+        norm_exts += ext_type.to_bytes(2, "big") + len(body).to_bytes(2, "big") + body
+    body = (version + b"\x00" * 32 + bytes([len(sid)]) + b"\x00" * len(sid)
+            + len(ciphers).to_bytes(2, "big") + ciphers
+            + bytes([len(comp)]) + comp
+            + len(norm_exts).to_bytes(2, "big") + norm_exts)
+    return b"\x01" + len(body).to_bytes(3, "big") + body
+
+
+def ech_payload_before_tag(data: bytes) -> int:
+    _, exts = parse(data)
+    body = ext_map(exts)[0xFE0D]
+    encap_len = int.from_bytes(body[6:8], "big")
+    wire = int.from_bytes(body[8 + encap_len:10 + encap_len], "big")
+    return wire - 16
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ours", required=True)
-    parser.add_argument("--reference", required=True)
+    parser.add_argument("--reference")
+    parser.add_argument("--print-payload-before-tag", action="store_true")
     args = parser.parse_args()
     ours = bytes.fromhex(open(args.ours).read().strip())
+    if args.print_payload_before_tag:
+        print(ech_payload_before_tag(ours))
+        return 0
+    if not args.reference:
+        parser.error("--reference is required")
     reference = json.load(open(args.reference))
     theirs = bytes.fromhex(reference["hello"])
     ours_ciphers, ours_exts = parse(ours)
@@ -129,11 +208,15 @@ def main() -> int:
               else f"{ech_head(ours_ech)} != {ech_head(ref_ech)}")
         ours_payload = int.from_bytes(ours_ech[8 + ech_head(ours_ech)[1]:10 + ech_head(ours_ech)[1]], "big")
         check(ours_payload in ECH_LENGTHS, "ECH payload 长度属于候选集", str(ours_payload))
-    check(ja3(ours_ciphers, ours_exts) == ja3(ref_ciphers, ref_exts), "JA3",
-          ja3(ours_ciphers, ours_exts) + " != " + ja3(ref_ciphers, ref_exts))
+    ours_ja3, ref_ja3 = ja3(ours_ciphers, ours_exts), ja3(ref_ciphers, ref_exts)
+    check(ours_ja3 == ref_ja3, "JA3",
+          "" if ours_ja3 == ref_ja3 else ours_ja3 + " != " + ref_ja3)
     check(all((c & 0x0F0F) != 0x0A0A for c in ours_ciphers), "无 GREASE cipher")
     check(all((t & 0x0F0F) != 0x0A0A for t in ours_types), "无 GREASE 扩展")
 
+    normalized_equal = normalize(ours) == normalize(theirs)
+    check(normalized_equal, "归一化后逐字节",
+          "" if normalized_equal else "随机字段归一化后仍有差异")
     print(f"\n{len(ours_exts)} 个扩展，{len(ours_ciphers)} 个 cipher，"
           + (f"{len(failures)} 项失败" if failures else "全部通过"))
     return 1 if failures else 0
