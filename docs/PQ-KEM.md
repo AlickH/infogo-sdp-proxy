@@ -27,11 +27,14 @@
 - 真实 mihomo（Go 1.27，支持 X25519MLKEM768）E2E：Trojan/VLESS
   tcp/ws，64/1200/8192/65536B 回显全 PASS。
 
+- Safari 26（PQ）也已实现：`client-fingerprint: safari-26`，
+  GREASE + X25519MLKEM768（1216B）+ X25519，与 uTLS
+  `HelloSafari_26_3` 归一化逐字节一致，真实 mihomo E2E 全 PASS。
+
 ## 尚未做
 
-- 现代 Safari 26（PQ）的完整 ClientHello 形态；当前 PQ 指纹为
-  chrome-133 与 firefox-148。
-- AnyTLS 的 chrome-133 / firefox-148 只有编译接线，尚无独立 E2E。
+- AnyTLS 的 chrome-133 / firefox-148 / safari-26 只有编译接线，
+  尚无独立 E2E。
 - Chrome 133 的扩展顺序固定为一个合法排列；真实 Chrome 会随机打乱，
   如需顺序也随机，需要实现 Chrome 的 shuffle 规则。
 

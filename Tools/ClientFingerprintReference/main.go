@@ -203,6 +203,35 @@ func buildFirefoxReference() {
 	fmt.Println(string(encoded))
 }
 
+// buildSafari26Reference 渲染 uTLS HelloSafari_26_3（PQ）。
+func buildSafari26Reference() {
+	sni := defaultSNI
+	if len(os.Args) > 2 && os.Args[2] != "" {
+		sni = os.Args[2]
+	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloSafari_26_3)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "UTLSIdToSpec: %v\n", err)
+		os.Exit(1)
+	}
+	raw, err := buildCanonical(&spec, sni)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "buildCanonical: %v\n", err)
+		os.Exit(1)
+	}
+	out := map[string]string{
+		"profile": "safari-26",
+		"sni":     sni,
+		"hello":   hex.EncodeToString(raw),
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "json: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(encoded))
+}
+
 // buildFirefox148Reference 渲染 uTLS HelloFirefox_148（PQ）的 canonical
 // ClientHello；ECH payload 长度可指定。
 func buildFirefox148Reference() {
@@ -333,6 +362,10 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "--firefox148" {
 		buildFirefox148Reference()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--safari26" {
+		buildSafari26Reference()
 		return
 	}
 	sni := defaultSNI

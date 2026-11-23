@@ -66,11 +66,12 @@
   归一化后逐字节一致；真实 mihomo（Go 1.27）Trojan/VLESS tcp/ws E2E
   全 PASS。
 
-## Safari 26（PQ，未做）
+## Safari 26（PQ，已完成）
 
-现代 Safari（uTLS 26.3）也带 X25519MLKEM768，但 ClientHello 形态与
-Chrome/Firefox 又不同；目前未实现，`safari` 别名仍明确拒绝，避免发出
-与名字不符的指纹。
+- `client-fingerprint: safari-26`：现代 Safari 的完整 ClientHello
+  （GREASE、X25519MLKEM768 1216B + X25519、SCT、compress_cert）。
+- 与 uTLS `HelloSafari_26_3` 的 cipher/扩展顺序/key_share/归一化
+  逐字节一致；真实 mihomo Trojan/VLESS tcp/ws E2E 全 PASS。
 
 ## 参考
 

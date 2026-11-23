@@ -1111,6 +1111,178 @@ bool build_safari_client_hello(const std::string &sni,
     return true;
 }
 
+/// Safari 26.3（uTLS `HelloSafari_26_3`）形态：PQ 版 Safari。
+///
+/// 特点：GREASE cipher/扩展/groups/versions/key_share；AES256 在 AES128 前；
+/// key_share 带 X25519MLKEM768(1216) + X25519(32)；无 padding、无 ECH。
+bool build_safari26_client_hello(const std::string &sni,
+                                 const std::vector<std::string> &alpn,
+                                 HelloPlan &plan) {
+    plan.hybrid = true;
+    if (!hybrid_client_generate(plan.hybridKeyPair, plan.hybridShare)) {
+        return false;
+    }
+    Bytes body;
+    put16(body, 0x0303);
+    body.insert(body.end(), plan.random.begin(), plan.random.end());
+    Bytes sessionId = random_bytes(32);
+    if (sessionId.size() != 32) { return false; }
+    put8(body, 32);
+    body.insert(body.end(), sessionId.begin(), sessionId.end());
+
+    uint8_t pick[3] = {0, 0, 0};
+    if (RAND_bytes(pick, 3) != 1) { return false; }
+    auto greaseValue = [](uint8_t k) -> uint16_t {
+        return (uint16_t)(0x0a0a + 0x1010 * (k & 0x0f));
+    };
+    uint16_t grease = greaseValue(pick[0]);
+    uint16_t greaseExt = greaseValue(pick[1]);
+    uint16_t greaseExtLast = greaseValue(pick[2]);
+    if (greaseExtLast == greaseExt) {
+        greaseExtLast = greaseValue((uint8_t)(pick[2] + 1));
+    }
+
+    static const uint16_t suites[] = {
+        0x1302, 0x1303, 0x1301, 0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f,
+        0xcca8, 0xc00a, 0xc009, 0xc014, 0xc013, 0x009d, 0x009c, 0x0035,
+        0x002f, 0xc008, 0xc012, 0x000a,
+    };
+    put16(body, (uint16_t)((1 + sizeof(suites) / sizeof(suites[0])) * 2));
+    put16(body, grease);
+    for (uint16_t suite : suites) { put16(body, suite); }
+    put8(body, 1);
+    put8(body, 0);
+
+    Bytes ext;
+    // GREASE
+    put16(ext, greaseExt);
+    put16(ext, 0);
+    // SNI
+    {
+        Bytes name(1, 0);
+        put16(name, (uint16_t)sni.size());
+        name.insert(name.end(), sni.begin(), sni.end());
+        put16(ext, 0x0000);
+        put16(ext, (uint16_t)(name.size() + 2));
+        put16(ext, (uint16_t)name.size());
+        ext.insert(ext.end(), name.begin(), name.end());
+    }
+    // EMS
+    put16(ext, 0x0017);
+    put16(ext, 0);
+    // reneg
+    put16(ext, 0xff01);
+    put16(ext, 1);
+    put8(ext, 0);
+    // groups: GREASE, X25519MLKEM768, X25519, P256, P384, P521
+    {
+        Bytes groups;
+        for (uint16_t group : {grease, (uint16_t)0x11ec, (uint16_t)0x001d,
+                               (uint16_t)0x0017, (uint16_t)0x0018,
+                               (uint16_t)0x0019}) {
+            put16(groups, group);
+        }
+        put16(ext, 0x000a);
+        put16(ext, (uint16_t)(groups.size() + 2));
+        put16(ext, (uint16_t)groups.size());
+        ext.insert(ext.end(), groups.begin(), groups.end());
+    }
+    // points
+    put16(ext, 0x000b);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 0);
+    // ALPN
+    {
+        Bytes protos;
+        for (const auto &proto : alpn) {
+            put8(protos, (uint8_t)proto.size());
+            protos.insert(protos.end(), proto.begin(), proto.end());
+        }
+        put16(ext, 0x0010);
+        put16(ext, (uint16_t)(protos.size() + 2));
+        put16(ext, (uint16_t)protos.size());
+        ext.insert(ext.end(), protos.begin(), protos.end());
+    }
+    // status_request
+    put16(ext, 0x0005);
+    put16(ext, 5);
+    put8(ext, 1);
+    put16(ext, 0);
+    put16(ext, 0);
+    // sigalgs（10 项）
+    {
+        static const uint16_t schemes[] = {
+            0x0403, 0x0804, 0x0401, 0x0503, 0x0805,
+            0x0805, 0x0501, 0x0806, 0x0601, 0x0201,
+        };
+        Bytes sigs;
+        for (uint16_t scheme : schemes) { put16(sigs, scheme); }
+        put16(ext, 0x000d);
+        put16(ext, (uint16_t)(sigs.size() + 2));
+        put16(ext, (uint16_t)sigs.size());
+        ext.insert(ext.end(), sigs.begin(), sigs.end());
+    }
+    // SCT
+    put16(ext, 0x0012);
+    put16(ext, 0);
+    // key_share: GREASE(1B0), hybrid(1216), X25519(32)
+    {
+        Bytes shares;
+        put16(shares, grease);
+        put16(shares, 1);
+        put8(shares, 0);
+        put16(shares, 0x11ec);
+        put16(shares, (uint16_t)plan.hybridShare.size());
+        shares.insert(shares.end(), plan.hybridShare.begin(), plan.hybridShare.end());
+        put16(shares, 0x001d);
+        put16(shares, 32);
+        shares.insert(shares.end(), plan.publicKey.begin(), plan.publicKey.end());
+        put16(ext, 0x0033);
+        put16(ext, (uint16_t)(shares.size() + 2));
+        put16(ext, (uint16_t)shares.size());
+        ext.insert(ext.end(), shares.begin(), shares.end());
+    }
+    // psk_modes
+    put16(ext, 0x002d);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 1);
+    // versions: GREASE, 1.3, 1.2
+    {
+        Bytes versions;
+        for (uint16_t version : {grease, (uint16_t)0x0304, (uint16_t)0x0303}) {
+            put16(versions, version);
+        }
+        put16(ext, 0x002b);
+        put16(ext, (uint16_t)(versions.size() + 1));
+        put8(ext, (uint8_t)versions.size());
+        ext.insert(ext.end(), versions.begin(), versions.end());
+    }
+    // compress_certificate: zlib
+    {
+        Bytes algos;
+        put16(algos, 1);
+        put16(ext, 0x001b);
+        put16(ext, (uint16_t)(algos.size() + 1));
+        put8(ext, (uint8_t)algos.size());
+        ext.insert(ext.end(), algos.begin(), algos.end());
+    }
+    // GREASE 收尾（单字节 0）
+    put16(ext, greaseExtLast);
+    put16(ext, 1);
+    put8(ext, 0);
+
+    put16(body, (uint16_t)ext.size());
+    body.insert(body.end(), ext.begin(), ext.end());
+    Bytes message;
+    put8(message, 0x01);
+    put24(message, (uint32_t)body.size());
+    message.insert(message.end(), body.begin(), body.end());
+    plan.message = message;
+    return true;
+}
+
 /// Firefox 148（uTLS `HelloFirefox_148`）形态：PQ 版 Firefox。
 ///
 /// 与 Firefox 120 的差别：groups/key_share 加 X25519MLKEM768（P256 第三
@@ -1460,7 +1632,8 @@ bool build_chrome133_client_hello(const std::string &sni,
 bool build_client_hello(const std::string &sni, const std::vector<std::string> &alpn,
                         bool chromeProfile, bool firefoxProfile,
                         bool safariProfile, bool chrome133Profile,
-                        bool firefox148Profile, HelloPlan &plan) {
+                        bool firefox148Profile, bool safari26Profile,
+                        HelloPlan &plan) {
     uint8_t publicKey[32];
     uint8_t privateKey[32];
     X25519_keypair(publicKey, privateKey);
@@ -1473,6 +1646,9 @@ bool build_client_hello(const std::string &sni, const std::vector<std::string> &
     }
     if (firefox148Profile) {
         return build_firefox148_client_hello(sni, alpn, plan);
+    }
+    if (safari26Profile) {
+        return build_safari26_client_hello(sni, alpn, plan);
     }
     if (chrome133Profile) {
         return build_chrome133_client_hello(sni, alpn, plan);
@@ -1687,6 +1863,8 @@ public:
     bool chrome133Profile = false;
     /// Firefox 148（PQ，`client-fingerprint: firefox-148`）。
     bool firefox148Profile = false;
+    /// Safari 26.3（PQ，`client-fingerprint: safari-26`）。
+    bool safari26Profile = false;
     HybridKEMKeyPair hybridKeyPair{};
     bool hybridKeyShare = false;
 
@@ -1759,6 +1937,12 @@ public:
 
     void enableFirefox148Profile() {
         firefox148Profile = true;
+        plainMode = true;
+        plainPassword.clear();
+    }
+
+    void enableSafari26Profile() {
+        safari26Profile = true;
         plainMode = true;
         plainPassword.clear();
     }
@@ -1959,7 +2143,7 @@ void RTLSClient::beginHandshake() {
     HelloPlan plan;
     if (!build_client_hello(sni, alpn, chromeProfile, firefoxProfile,
                             safariProfile, chrome133Profile,
-                            firefox148Profile, plan)) {
+                            firefox148Profile, safari26Profile, plan)) {
         fail(RTLErrorHandshake, @"生成 ClientHello 失败");
         return;
     }
@@ -2710,7 +2894,8 @@ void RTLSClient::onCertificate(const Bytes &body) {
                : firefoxProfile ? "client-fingerprint(firefox-120)"
                : safariProfile ? "client-fingerprint(safari-16)"
                : chrome133Profile ? "client-fingerprint(chrome-133)"
-                                  : "client-fingerprint(firefox-148)")
+               : firefox148Profile ? "client-fingerprint(firefox-148)"
+                                  : "client-fingerprint(safari-26)")
             : (restlsMode ? "Restls" : "ShadowTLS");
         if (plainSkipVerify) {
             RTLLog(@"%s 跳过目标证书校验（skip-cert-verify）", purposeLabel);
@@ -2748,7 +2933,8 @@ void RTLSClient::onCertificate(const Bytes &body) {
         // 普通 TLS，所以用 server 补上。
         std::string verifyHost = sni;
         if ((chromeProfile || firefoxProfile || safariProfile || chrome133Profile
-             || firefox148Profile) && verifyHost.empty()) { verifyHost = host; }
+             || firefox148Profile || safari26Profile)
+            && verifyHost.empty()) { verifyHost = host; }
         std::string reason;
         if (!plain_verify_chain(ders, verifyHost, reason)) {
             fail(RTLErrorHandshake,
@@ -2903,7 +3089,7 @@ void RTLSClient::onFinished(const Bytes &body, const Bytes &raw) {
         // JLS / 通用 Chrome 指纹例外：它们的记录层就是普通 TLS 1.3，
         // 继续留在 TLS 记录层（业务数据照常加解密）。
         if (!jlsMode && !chromeProfile && !firefoxProfile && !safariProfile
-            && !chrome133Profile && !firefox148Profile) {
+            && !chrome133Profile && !firefox148Profile && !safari26Profile) {
             rawRead = true;
             rawWrite = true;
         }
@@ -3230,9 +3416,12 @@ void RTLSClient::drainRead() {
     const bool firefox = [profile.lowercaseString isEqualToString:@"firefox-120"];
     const bool safari = [profile.lowercaseString isEqualToString:@"safari-16"];
     const bool firefox148 = [profile.lowercaseString isEqualToString:@"firefox-148"];
+    const bool safari26 = [profile.lowercaseString isEqualToString:@"safari-26"];
     const bool chrome133 = [profile.lowercaseString isEqualToString:@"chrome-133"];
     const bool chrome = [profile.lowercaseString isEqualToString:@"chrome"];
-    if (!firefox && !firefox148 && !safari && !chrome133 && !chrome) { return nil; }
+    if (!firefox && !firefox148 && !safari && !safari26 && !chrome133 && !chrome) {
+        return nil;
+    }
     self = [super init];
     if (self) {
         std::vector<std::string> protos;
@@ -3252,6 +3441,7 @@ void RTLSClient::drainRead() {
         if (firefox) { _impl->enableFirefoxProfile(); }
         else if (firefox148) { _impl->enableFirefox148Profile(); }
         else if (safari) { _impl->enableSafariProfile(); }
+        else if (safari26) { _impl->enableSafari26Profile(); }
         else if (chrome133) { _impl->enableChrome133Profile(); }
         else { _impl->enableChromeProfile(); }
         auto impl = _impl;
