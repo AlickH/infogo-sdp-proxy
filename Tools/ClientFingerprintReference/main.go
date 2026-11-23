@@ -203,6 +203,49 @@ func buildFirefoxReference() {
 	fmt.Println(string(encoded))
 }
 
+// buildFirefox148Reference 渲染 uTLS HelloFirefox_148（PQ）的 canonical
+// ClientHello；ECH payload 长度可指定。
+func buildFirefox148Reference() {
+	sni := defaultSNI
+	if len(os.Args) > 2 && os.Args[2] != "" {
+		sni = os.Args[2]
+	}
+	payloadBeforeTag := uint16(128)
+	if len(os.Args) > 3 {
+		if parsed, err := strconv.ParseUint(os.Args[3], 10, 16); err == nil {
+			payloadBeforeTag = uint16(parsed)
+		}
+	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloFirefox_148)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "UTLSIdToSpec: %v\n", err)
+		os.Exit(1)
+	}
+	for index, extension := range spec.Extensions {
+		if _, ok := extension.(*utls.GREASEEncryptedClientHelloExtension); ok {
+			spec.Extensions[index] = &utls.GREASEEncryptedClientHelloExtension{
+				CandidatePayloadLens: []uint16{payloadBeforeTag},
+			}
+		}
+	}
+	raw, err := buildCanonical(&spec, sni)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "buildCanonical: %v\n", err)
+		os.Exit(1)
+	}
+	out := map[string]string{
+		"profile": "firefox-148",
+		"sni":     sni,
+		"hello":   hex.EncodeToString(raw),
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "json: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(encoded))
+}
+
 // buildChrome133Reference 渲染 uTLS HelloChrome_133（PQ）的 canonical
 // ClientHello；ECH payload 长度可指定，便于和线上样本做归一化逐字节对比。
 func buildChrome133Reference() {
@@ -286,6 +329,10 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "--chrome133" {
 		buildChrome133Reference()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--firefox148" {
+		buildFirefox148Reference()
 		return
 	}
 	sni := defaultSNI

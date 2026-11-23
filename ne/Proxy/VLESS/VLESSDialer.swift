@@ -344,8 +344,9 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         guard !raw.isEmpty else { return nil }
         let value = raw.lowercased()
         guard value == "chrome" || value == "firefox-120"
-            || value == "safari-16" || value == "chrome-133" else {
-            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16 / chrome-133）"
+            || value == "safari-16" || value == "chrome-133"
+            || value == "firefox-148" else {
+            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16 / chrome-133 / firefox-148）"
         }
         // REALITY 自带 Chrome 形态的 ClientHello；firefox-120 不能叠加。
         if reality != nil {
