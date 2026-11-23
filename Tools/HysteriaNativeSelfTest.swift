@@ -29,6 +29,9 @@ let obfsPassword = selftestEnv("HY_OBFS_PASSWORD")
 let ports = selftestEnv("HY_PORTS")
 let hop = Double(selftestEnv("HY_HOP")) ?? 0
 let hold = Double(selftestEnv("HY_HOLD")) ?? 0
+let targetHost = selftestEnv("HY_TARGET_HOST", "127.0.0.1")
+let tcpTargetPort = UInt16(selftestEnv("HY_TCP_TARGET_PORT")) ?? 0
+let udpTargetPort = UInt16(selftestEnv("HY_UDP_TARGET_PORT")) ?? 0
 let queue = DispatchQueue(label: "hy.selftest")
 nonisolated(unsafe) var dialer: ProxyDialer!
 nonisolated(unsafe) var echo: EchoServers!
@@ -36,7 +39,8 @@ nonisolated(unsafe) var echo: EchoServers!
 func dialEcho(_ label: String) -> ProxyStream {
     let semaphore = DispatchSemaphore(value: 0)
     let box = LockedBox<Result<ProxyStream, Error>>()
-    dialer.connect(host: "127.0.0.1", port: echo.tcpPort, queue: queue) { value in
+    let port = tcpTargetPort > 0 ? tcpTargetPort : echo.tcpPort
+    dialer.connect(host: targetHost, port: port, queue: queue) { value in
         box.set(value)
         semaphore.signal()
     }
@@ -142,14 +146,15 @@ struct HysteriaNativeSelfTest {
         roundTrip("TCP 1MB", size: 1024 * 1024)
 
         // UDP：直接测 transport（UDPFlow 的 IP 包封装由引擎覆盖）。
-        guard let transport = dialer.udpTransport(host: "127.0.0.1",
-                                                  port: echo.udpPort,
+        let udpPort = udpTargetPort > 0 ? udpTargetPort : echo.udpPort
+        guard let transport = dialer.udpTransport(host: targetHost,
+                                                  port: udpPort,
                                                   queue: queue) else {
             selftestFail("UDP: 无法创建会话")
         }
         defer { transport.close() }
-        if let error = transport.send(Data("hello-udp".utf8), host: "127.0.0.1",
-                                      port: echo.udpPort) {
+        if let error = transport.send(Data("hello-udp".utf8), host: targetHost,
+                                      port: udpPort) {
             selftestFail("UDP: 发送失败 \(error)")
         }
         guard let reply = transport.receive() else { selftestFail("UDP: 等待回显超时") }
