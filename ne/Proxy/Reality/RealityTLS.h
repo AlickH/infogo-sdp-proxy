@@ -186,6 +186,15 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
     NS_DESIGNATED_INITIALIZER
     NS_SWIFT_NAME(init(host:port:sni:alpn:jlsClientHelloRandom:jlsServerHelloAuthenticator:));
 
+/// 通用浏览器指纹（目前 chrome / firefox-120）。`profile` 非法返回 nil。
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+                     profile:(NSString *)profile
+    NS_SWIFT_NAME(init(host:port:sni:alpn:skipVerify:profile:));
+
 /// ShadowTLS 握手拿到的 ServerHello random（32 字节）。
 @property (nonatomic, readonly, copy, nullable) NSData *serverRandom;
 

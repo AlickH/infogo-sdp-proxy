@@ -56,6 +56,8 @@
 #include <openssl/curve25519.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/ec.h>
+#include <openssl/obj_mac.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -751,8 +753,204 @@ void append_chrome_padding(Bytes &ext, size_t fixedBodyLen) {
     ext.insert(ext.end(), paddingLen, 0);
 }
 
+bool p256_public_key(Bytes &out) {
+    EC_KEY *key = EC_KEY_new_by_curve_name(NID_X9_62_prime256v1);
+    if (!key) { return false; }
+    if (EC_KEY_generate_key(key) != 1) { EC_KEY_free(key); return false; }
+    const EC_GROUP *group = EC_KEY_get0_group(key);
+    const EC_POINT *point = EC_KEY_get0_public_key(key);
+    const size_t len = EC_POINT_point2oct(group, point,
+                                           POINT_CONVERSION_UNCOMPRESSED,
+                                           nullptr, 0, nullptr);
+    if (len == 0) { EC_KEY_free(key); return false; }
+    out.resize(len);
+    const size_t written = EC_POINT_point2oct(group, point,
+                                               POINT_CONVERSION_UNCOMPRESSED,
+                                               out.data(), len, nullptr);
+    EC_KEY_free(key);
+    if (written != len) { out.clear(); return false; }
+    return true;
+}
+
+void append_grease_ech(Bytes &list) {
+    static const uint16_t kPayloadLens[] = {144, 176, 208, 240};
+    uint8_t pick = 0;
+    if (RAND_bytes(&pick, 1) != 1) { pick = 0; }
+    const uint16_t payloadLen =
+        kPayloadLens[pick & (sizeof(kPayloadLens) / sizeof(kPayloadLens[0]) - 1)];
+    Bytes ech;
+    put8(ech, 0x00);
+    put16(ech, 0x0001);
+    put16(ech, 0x0001);
+    uint8_t configId = 0;
+    if (RAND_bytes(&configId, 1) != 1) { configId = 0; }
+    put8(ech, configId);
+    uint8_t encapPub[32];
+    uint8_t encapPriv[32];
+    X25519_keypair(encapPub, encapPriv);
+    put16(ech, 32);
+    ech.insert(ech.end(), encapPub, encapPub + 32);
+    put16(ech, payloadLen);
+    Bytes payload = random_bytes(payloadLen);
+    if (payload.size() != payloadLen) { payload.assign(payloadLen, 0); }
+    ech.insert(ech.end(), payload.begin(), payload.end());
+    put16(list, 0xfe0d);
+    put16(list, (uint16_t)ech.size());
+    list.insert(list.end(), ech.begin(), ech.end());
+}
+
+/// Firefox 120（uTLS `HelloFirefox_120`）形态的 ClientHello。
+///
+/// 与 Chrome 的关键差别：没有 GREASE cipher/扩展、没有 ALPS/padding/
+/// compress_certificate；带 P256 的第二个 key share、delegated_credentials、
+/// record_size_limit；扩展顺序按 uTLS 规格。
+bool build_firefox_client_hello(const std::string &sni,
+                                const std::vector<std::string> &alpn,
+                                HelloPlan &plan) {
+    Bytes body;
+    put16(body, 0x0303);
+    body.insert(body.end(), plan.random.begin(), plan.random.end());
+    Bytes sessionId = random_bytes(32);
+    if (sessionId.size() != 32) { return false; }
+    put8(body, 32);
+    body.insert(body.end(), sessionId.begin(), sessionId.end());
+
+    static const uint16_t suites[] = {
+        0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c,
+        0xc030, 0xc00a, 0xc009, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f,
+        0x0035,
+    };
+    put16(body, (uint16_t)(sizeof(suites) / sizeof(suites[0]) * 2));
+    for (uint16_t suite : suites) { put16(body, suite); }
+    put8(body, 1);
+    put8(body, 0);
+
+    Bytes ext;
+    // server_name
+    {
+        Bytes name(1, 0);
+        put16(name, (uint16_t)sni.size());
+        name.insert(name.end(), sni.begin(), sni.end());
+        put16(ext, 0x0000);
+        put16(ext, (uint16_t)(name.size() + 2));
+        put16(ext, (uint16_t)name.size());
+        ext.insert(ext.end(), name.begin(), name.end());
+    }
+    // extended_master_secret
+    put16(ext, 0x0017);
+    put16(ext, 0);
+    // renegotiation_info
+    put16(ext, 0xff01);
+    put16(ext, 1);
+    put8(ext, 0);
+    // supported_groups: X25519, P256, P384, P521, ffdhe2048, ffdhe3072
+    {
+        static const uint16_t groups[] = {0x001d, 0x0017, 0x0018, 0x0019,
+                                          0x0100, 0x0101};
+        Bytes list;
+        for (uint16_t group : groups) { put16(list, group); }
+        put16(ext, 0x000a);
+        put16(ext, (uint16_t)(list.size() + 2));
+        put16(ext, (uint16_t)list.size());
+        ext.insert(ext.end(), list.begin(), list.end());
+    }
+    // ec_point_formats
+    put16(ext, 0x000b);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 0);
+    // session_ticket（空）
+    put16(ext, 0x0023);
+    put16(ext, 0);
+    // ALPN
+    {
+        Bytes protos;
+        for (const auto &proto : alpn) {
+            put8(protos, (uint8_t)proto.size());
+            protos.insert(protos.end(), proto.begin(), proto.end());
+        }
+        put16(ext, 0x0010);
+        put16(ext, (uint16_t)(protos.size() + 2));
+        put16(ext, (uint16_t)protos.size());
+        ext.insert(ext.end(), protos.begin(), protos.end());
+    }
+    // status_request
+    put16(ext, 0x0005);
+    put16(ext, 5);
+    put8(ext, 1);
+    put16(ext, 0);
+    put16(ext, 0);
+    // delegated_credentials（fake）：ECDSA P256/P384/P521/SHA1
+    {
+        Bytes sigs;
+        for (uint16_t scheme : {0x0403, 0x0503, 0x0603, 0x0201}) {
+            put16(sigs, scheme);
+        }
+        put16(ext, 0x0022);
+        put16(ext, (uint16_t)(sigs.size() + 2));
+        put16(ext, (uint16_t)sigs.size());
+        ext.insert(ext.end(), sigs.begin(), sigs.end());
+    }
+    // key_share: X25519 + P256
+    {
+        Bytes shares;
+        put16(shares, 0x001d);
+        put16(shares, 32);
+        shares.insert(shares.end(), plan.publicKey.begin(), plan.publicKey.end());
+        Bytes p256;
+        if (!p256_public_key(p256)) { return false; }
+        put16(shares, 0x0017);
+        put16(shares, (uint16_t)p256.size());
+        shares.insert(shares.end(), p256.begin(), p256.end());
+        put16(ext, 0x0033);
+        put16(ext, (uint16_t)(shares.size() + 2));
+        put16(ext, (uint16_t)shares.size());
+        ext.insert(ext.end(), shares.begin(), shares.end());
+    }
+    // supported_versions: TLS1.3, TLS1.2
+    put16(ext, 0x002b);
+    put16(ext, 5);
+    put8(ext, 4);
+    put16(ext, 0x0304);
+    put16(ext, 0x0303);
+    // signature_algorithms
+    {
+        static const uint16_t schemes[] = {
+            0x0403, 0x0503, 0x0603, 0x0804, 0x0805,
+            0x0806, 0x0401, 0x0501, 0x0601, 0x0201,
+        };
+        Bytes sigs;
+        for (uint16_t scheme : schemes) { put16(sigs, scheme); }
+        put16(ext, 0x000d);
+        put16(ext, (uint16_t)(sigs.size() + 2));
+        put16(ext, (uint16_t)sigs.size());
+        ext.insert(ext.end(), sigs.begin(), sigs.end());
+    }
+    // psk_key_exchange_modes（psk_dhe_ke）
+    put16(ext, 0x002d);
+    put16(ext, 2);
+    put8(ext, 1);
+    put8(ext, 1);
+    // record_size_limit
+    put16(ext, 0x001c);
+    put16(ext, 2);
+    put16(ext, 16385);
+    // ECH GREASE
+    append_grease_ech(ext);
+
+    put16(body, (uint16_t)ext.size());
+    body.insert(body.end(), ext.begin(), ext.end());
+
+    Bytes message;
+    put8(message, 0x01);
+    put24(message, (uint32_t)body.size());
+    message.insert(message.end(), body.begin(), body.end());
+    plan.message = message;
+    return true;
+}
+
 bool build_client_hello(const std::string &sni, const std::vector<std::string> &alpn,
-                        bool chromeProfile, HelloPlan &plan) {
+                        bool chromeProfile, bool firefoxProfile, HelloPlan &plan) {
     uint8_t publicKey[32];
     uint8_t privateKey[32];
     X25519_keypair(publicKey, privateKey);
@@ -760,6 +958,9 @@ bool build_client_hello(const std::string &sni, const std::vector<std::string> &
     plan.privateKey.assign(privateKey, privateKey + 32);
     plan.random = random_bytes(32);
     if (plan.random.size() != 32) { return false; }
+    if (firefoxProfile) {
+        return build_firefox_client_hello(sni, alpn, plan);
+    }
 
     // GREASE 值：0x0a0a + 0x1010 * k（RFC 8701）。
     // 两个 GREASE **扩展**必须是不同值，否则会与"拒绝重复扩展"的解析器冲突。
@@ -947,6 +1148,8 @@ public:
     /// 记录层**（不像 ShadowTLS/Restls 切裸流）。默认 false 时既有四种 TLS
     /// 层（REALITY/ShadowTLS/Restls/JLS）的 ClientHello 与行为逐字节不变。
     bool chromeProfile = false;
+    /// Firefox 120 指纹（opt-in，`client-fingerprint: firefox-120`）。
+    bool firefoxProfile = false;
 
     // ── Restls 客户端（可选；三个 block 都为 nil 时与原来逐字节一致）──
     /// Restls 模式：握手前用 provider 算并写回 session_id；第一条服务端加密
@@ -992,6 +1195,13 @@ public:
     /// 使用方必须已经让构造参数 plainMode=true（普通 TLS 1.3 证书校验路径）。
     void enableChromeProfile() {
         chromeProfile = true;
+        plainMode = true;
+        plainPassword.clear();
+    }
+
+    /// 打开 Firefox 120 指纹模式。
+    void enableFirefoxProfile() {
+        firefoxProfile = true;
         plainMode = true;
         plainPassword.clear();
     }
@@ -1189,7 +1399,7 @@ void RTLSClient::setupTransport() {
 
 void RTLSClient::beginHandshake() {
     HelloPlan plan;
-    if (!build_client_hello(sni, alpn, chromeProfile, plan)) {
+    if (!build_client_hello(sni, alpn, chromeProfile, firefoxProfile, plan)) {
         fail(RTLErrorHandshake, @"生成 ClientHello 失败");
         return;
     }
@@ -2416,6 +2626,19 @@ void RTLSClient::drainRead() {
                          sni:(nullable NSString *)sni
                         alpn:(nullable NSArray<NSString *> *)alpn
                   skipVerify:(BOOL)skipVerify {
+    return [self initWithHost:host port:port sni:sni alpn:alpn
+                   skipVerify:skipVerify profile:@"chrome"];
+}
+
+- (instancetype)initWithHost:(NSString *)host
+                        port:(uint16_t)port
+                         sni:(nullable NSString *)sni
+                        alpn:(nullable NSArray<NSString *> *)alpn
+                  skipVerify:(BOOL)skipVerify
+                     profile:(NSString *)profile {
+    const bool firefox = [profile.lowercaseString isEqualToString:@"firefox-120"];
+    const bool chrome = [profile.lowercaseString isEqualToString:@"chrome"];
+    if (!firefox && !chrome) { return nil; }
     self = [super init];
     if (self) {
         std::vector<std::string> protos;
@@ -2426,12 +2649,14 @@ void RTLSClient::drainRead() {
             protos.push_back("h2");
             protos.push_back("http/1.1");
         }
-        // plain TLS 1.3 路径（无密码 = 随机 session_id、普通证书校验），
-        // 再加 Chrome 指纹特有的两条扩展；握手后继续走 TLS 记录层。
+        // plain TLS 1.3 路径（无密码 = 随机 session_id、普通证书校验）；
+        // 按 profile 选 Chrome 120 或 Firefox 120 的 ClientHello 形态，
+        // 握手后都继续走 TLS 记录层。
         _impl = std::make_shared<RTLSClient>(
             host.UTF8String ?: "", port, sni.UTF8String ?: "",
             Bytes(), Bytes(), protos, true, "", skipVerify ? true : false);
-        _impl->enableChromeProfile();
+        if (firefox) { _impl->enableFirefoxProfile(); }
+        else { _impl->enableChromeProfile(); }
         auto impl = _impl;
         dispatch_async(impl->queue, ^{ impl->start(); });
     }
