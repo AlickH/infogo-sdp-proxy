@@ -49,7 +49,7 @@
 | dialer-proxy 公网链式（SS 前置 → VLESS TLS 出口） | Ali VPS 一次性 sing-box 双 inbound + Python echo | 出口 LE `test.663407.xyz` | 64/1200/8192B 回显；错误出口 SNI 必须失败；skip 对照通过 | 一次性探针（`build/dialer-proxy/probe`） | ✅（2026-11-23） |
 | VLESS + REALITY（公网 dest） | Ali VPS 一次性 sing-box REALITY inbound | dest `www.apple.com:443`，无证书（REALITY 公钥指纹） | 1200B/65536B 回显；错误 public-key 必须 REALITY 认证失败 | 一次性探针（`build/reality-transport/probe`） | ✅（2026-11-23，直连；链式公网仍 ⏳） |
 | VMess + TLS（真证书） | Ali VPS 一次性 sing-box VMess inbound + Python echo | LE `test.663407.xyz` | 1200B/65536B 回显；错误 SNI 必须证书校验失败；skip 对照通过 | 一次性探针（`build/vmess/vmess-selftest`） | ✅（2026-11-23） |
-| ShadowTLS v3（真证书链路） | Ali VPS mihomo 1.19.34 linux + shadow-tls v3（dest `www.apple.com:443` / 本机 Caddy LE `test.663407.xyz`） | Apple / LE 真证书 | 公网未打通：Apple dest → 服务端 authenticated/relay 完成后客户端 reset；Caddy LE dest → 客户端「ShadowTLS HMAC 校验失败」。本机 mihomo 1.19.34 + Python 自签 dest 通过。疑点：真实站点在握手后立即发 application data（如 h2 SETTINGS/响应）与 v3 HMAC 首记录的顺序/ALPN 相关；待查 | 一次性探针（`build/shadowtls-v12/probe`） | ⏳（待查真实 dest / ALPN） |
+| ShadowTLS v3（真证书链路） | Ali VPS mihomo 1.19.34 linux + shadow-tls v3（dest `www.apple.com:443` / 本机 Caddy LE `test.663407.xyz`） | Apple / LE 真证书 | 公网未打通：Apple dest → authenticated/relay 后客户端 reset；Caddy LE dest → `ShadowTLS HMAC 校验失败`（已排除 SS 密码；skip=0）。本机 mihomo 1.19.34 + Python TLS dest（含 h2 SETTINGS）通过，说明不是单纯 h2/ALPN。下一步需在 VPS loopback 抓 TLS 记录顺序对比 Caddy 与 Python dest | 一次性探针（`build/shadowtls-v12/probe`） | ⏳（待抓包定位 Caddy 差异） |
 | Hysteria2（QUIC 公网） | Ali VPS 一次性官方 hysteria2 v2.14.0 + Python echo | LE `test.663407.xyz` | 64B/1MB TCP 双向 + UDP 回显，`skip-cert-verify=false` | 一次性探针（`build/hysteria-selftest/probe`） | ✅（2026-11-23） |
 | TUIC（QUIC 公网） | Ali VPS 一次性 sing-box TUIC inbound + Python echo | LE `test.663407.xyz` | 64B/64KB/1MB TCP 双向 + UDP 回显；错误 SNI → `CERTIFICATE_VERIFY_FAILED`；skip 对照通过 | 一次性探针（`build/tuic-selftest/probe`） | ✅（2026-11-23） |
 | HTTP/2 (`h2`) 传输 + 真证书 | 公网 Caddy/NGINX 反代 + 后端代理 | 真证书 | 负向 SNI + skip 对照 | 待写 | ⏳ |
@@ -73,7 +73,7 @@
 | 2026-11-23 | Ali VPS 一次性 sing-box：SS 公网前置 → VLESS TLS 出口（LE `test.663407.xyz`）→ VPS 本地 echo | 链式 64/1200/8192B 回显 PASS；错误出口 SNI 明确失败（`TLS over stream 超时`，未静默成功）；错误 SNI + skip 对照 PASS；清理后无残留。**注意：本次是 SS→VLESS TLS 链，不是 REALITY 链** | 本地探针输出 |
 | 2026-11-23 | Ali VPS 一次性 sing-box：SS 公网前置 → VLESS REALITY 出口（dest `www.apple.com:443`）→ VPS 本地 echo | 链式 64/1200/8192B 回显 PASS；错误 public-key 明确「REALITY 认证参数计算失败」；清理后无残留 | 本地探针输出 |
 | 2026-11-23 | Ali VPS mihomo 1.19.34 + shadow-tls v3（dest `www.apple.com:443`） | **未通过**：服务端 `client hello verify success` → `client authenticated` → `handshake relay finished`，随后客户端 `读取失败: Connection reset by peer`；同配置本机 mihomo 1.10 通过。需单独排查 1.19 服务端的 shadow-tls 行为（记录，不计 PASS） | VPS 日志 + 本地探针输出；VPS 已清理 |
-| 2026-11-23 | Ali VPS mihomo 1.19.34 + shadow-tls v3（dest 本机 Caddy LE `test.663407.xyz:443`，SNI 匹配、skip=0） | **未通过**：服务端 `client authenticated` / `handshake relay finished` 后客户端 `ShadowTLS HMAC 校验失败`；本机同版本 mihomo + Python 自签 dest 通过。疑与真实站点握手后立即发 application data（h2 SETTINGS/响应）或 ALPN 有关（记录，待查） | VPS 日志 + 本地探针输出；VPS 已清理 |
+| 2026-11-23 | Ali VPS mihomo 1.19.34 + shadow-tls v3（dest 本机 Caddy LE `test.663407.xyz:443`，SNI 匹配、skip=0） | **未通过**：服务端 authenticated/relay 后客户端 `ShadowTLS HMAC 校验失败`；已确认 SS 密码正确，客户端 ALPN 无论 `h2,http/1.1` 还是 `http/1.1` 都失败。本机同版本 mihomo + Python TLS dest（会发 h2 SETTINGS）通过，说明不是单纯 h2/ALPN；需抓 VPS loopback 对比 Caddy 与 Python dest 的记录顺序 | VPS 日志 + 本地探针输出；VPS 已清理 |
 
 ## 5. 新增公网协议验收的执行步骤（模板）
 
