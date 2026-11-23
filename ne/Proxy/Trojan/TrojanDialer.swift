@@ -214,13 +214,14 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
         let value = raw.lowercased()
-        guard value == "chrome" || value == "firefox-120" else {
-            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120）"
+        guard value == "chrome" || value == "firefox-120"
+            || value == "safari-16" else {
+            return "client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16）"
         }
         // REALITY 自带 Chrome 形态的 ClientHello；firefox-120 不能叠加。
         if reality != nil {
             return value == "chrome" ? nil
-                : "client-fingerprint=firefox-120 不能与 REALITY 叠加（REALITY 使用自己的 Chrome 形态）"
+                : "client-fingerprint=\(value) 不能与 REALITY 叠加（REALITY 使用自己的 Chrome 形态）"
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {

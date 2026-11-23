@@ -203,9 +203,42 @@ func buildFirefoxReference() {
 	fmt.Println(string(encoded))
 }
 
+// buildSafariReference 渲染 uTLS HelloSafari_16_0 的 canonical ClientHello。
+func buildSafariReference() {
+	sni := defaultSNI
+	if len(os.Args) > 2 && os.Args[2] != "" {
+		sni = os.Args[2]
+	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloSafari_16_0)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "UTLSIdToSpec: %v\n", err)
+		os.Exit(1)
+	}
+	raw, err := buildCanonical(&spec, sni)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "buildCanonical: %v\n", err)
+		os.Exit(1)
+	}
+	out := map[string]string{
+		"profile": "safari",
+		"sni":     sni,
+		"hello":   hex.EncodeToString(raw),
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "json: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println(string(encoded))
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--firefox" {
 		buildFirefoxReference()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--safari" {
+		buildSafariReference()
 		return
 	}
 	sni := defaultSNI

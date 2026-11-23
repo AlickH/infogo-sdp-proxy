@@ -34,6 +34,18 @@
   - 修复了一个通用 bug：`plainMode` 收尾原先把非 `chromeProfile` 的
     指纹误切到 raw record 层；现在 chrome/firefox-120 都保留 TLS 记录层。
 
+## Safari 16（已完成）
+
+- `build_safari_client_hello`：uTLS `HelloSafari_16_0` 形态——GREASE
+  cipher/扩展/groups/versions/key_share、AES256 在 AES128 前、11 项
+  sigalgs（含重复 PSS384）、SCT、compress_certificate(zlib)、padding。
+- 已接 Trojan / VLESS / AnyTLS 的普通 TLS 链路
+  （`client-fingerprint: safari-16`）；REALITY 不能叠加。
+- 已验证：与 uTLS `HelloSafari_16_0` 的 cipher（21）/扩展（16）/顺序，
+  以及 GREASE/随机字段归一化后**逐字节一致**；真实 mihomo TLS 的
+  Trojan/VLESS tcp/ws E2E 全 PASS（`scripts/run-client-fingerprint-selftest.sh`）。
+- AnyTLS 的 `safari-16` 只有编译接线，尚无独立 E2E。
+
 ## 为什么不做现代 Firefox/Safari（PQ）
 
 现代 Firefox（uTLS 148）/Safari 26 的 ClientHello 带

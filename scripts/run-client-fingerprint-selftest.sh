@@ -448,6 +448,20 @@ FF_TAG=$("$PY" Tools/firefox_fingerprint_compare.py --ours "$FF_HEX" \
     --reference "$D/firefox-reference.json" \
     || fail "Firefox 120 ClientHello 与 uTLS 参考不一致"
 
+info "Safari 16：抓 ClientHello + 与 uTLS HelloSafari_16_0 结构对比"
+SF_HEX="$D/ours-safari.hex"
+rm -f "$SF_HEX"
+capture_port "safari" "$SF_HEX"
+CF_FINGERPRINT=safari-16 CF_SNI=example.com "$PROBE" hello "$CAP_PORT" \
+    || fail "Safari 16 抓包用例失败"
+wait_capture "$SF_HEX" "safari"
+kill "$CAP_PID" 2>/dev/null || true
+(cd Tools/ClientFingerprintReference \
+    && GOPROXY=off "$GO" run . --safari example.com) \
+    > "$D/safari-reference.json" || fail "Safari uTLS 参考生成失败"
+"$PY" Tools/safari_fingerprint_compare.py "$SF_HEX" "$D/safari-reference.json" \
+    || fail "Safari 16 ClientHello 与 uTLS 参考不一致"
+
 info "Firefox 120 指纹：真实握手 + 回显（Trojan / VLESS，tcp/ws）"
 for size in 64 1200 8192 65536; do
     CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com         CF_PASSWORD=testpass \
@@ -466,6 +480,26 @@ CF_FINGERPRINT=firefox-120 CF_SERVER=127.0.0.1 CF_SNI=example.com \
     CF_UUID="$VLESS_UUID" CF_NETWORK=ws CF_WS_PATH=/ws \
     "$VPROBE" echo "$VLESS_WS_PORT" "$ECHO_PORT" 1200 \
     || fail "client-fingerprint=firefox-120 vless/ws 1200B 回显失败"
+
+info "Safari 16 指纹：真实握手 + 回显（Trojan / VLESS，tcp/ws）"
+for size in 64 1200 8192 65536; do
+    CF_FINGERPRINT=safari-16 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+        CF_PASSWORD=testpass \
+        "$PROBE" echo "$TROJAN_PORT" "$ECHO_PORT" "$size" \
+        || fail "client-fingerprint=safari-16 trojan/tcp ${size}B 回显失败"
+done
+CF_FINGERPRINT=safari-16 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_PASSWORD=testpass CF_NETWORK=ws CF_WS_PATH=/ws \
+    "$PROBE" echo "$TROJAN_WS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=safari-16 trojan/ws 1200B 回显失败"
+CF_FINGERPRINT=safari-16 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_UUID="$VLESS_UUID" \
+    "$VPROBE" echo "$VLESS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=safari-16 vless/tcp 1200B 回显失败"
+CF_FINGERPRINT=safari-16 CF_SERVER=127.0.0.1 CF_SNI=example.com \
+    CF_UUID="$VLESS_UUID" CF_NETWORK=ws CF_WS_PATH=/ws \
+    "$VPROBE" echo "$VLESS_WS_PORT" "$ECHO_PORT" 1200 \
+    || fail "client-fingerprint=safari-16 vless/ws 1200B 回显失败"
 
 info "负向：skip-cert-verify=false 时自签证书必须明确失败"
 CF_SERVER=127.0.0.1 CF_SNI=example.com CF_PASSWORD=testpass CF_SKIP_VERIFY=0 \

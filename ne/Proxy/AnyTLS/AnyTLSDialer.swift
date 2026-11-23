@@ -81,8 +81,9 @@ final class AnyTLSDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         guard !raw.isEmpty else { return nil }
         let value = raw.lowercased()
-        guard value == "chrome" || value == "firefox-120" else {
-            return "anytls client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120）"
+        guard value == "chrome" || value == "firefox-120"
+            || value == "safari-16" else {
+            return "anytls client-fingerprint=\(raw) 未实现（只支持 chrome / firefox-120 / safari-16）"
         }
         if ShadowTLSClientOptions.parse(
             config: config, maps: maps, server: config["server"] ?? "").options != nil {
