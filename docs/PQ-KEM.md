@@ -14,14 +14,26 @@
 - 自检 `scripts/run-hybrid-kem-selftest.sh`：两侧 shared secret 逐字节
   一致，长度 64B。
 
+## 已接入
+
+- TLS 引擎：ClientHello 的 supported_groups 加 0x11ec、key_share 加
+  1216B share；ServerHello 解析 1120B share；key schedule 用 64B 混合
+  secret。
+- `client-fingerprint: chrome-133` 与 `firefox-148`（Trojan / VLESS /
+  AnyTLS 的普通 TLS 链路）；REALITY 不能叠加。
+- 与 uTLS `HelloChrome_133` / `HelloFirefox_148` 的 cipher/扩展/
+  key_share 及随机字段归一化后逐字节一致（Chrome 扩展顺序随机，对比时
+  排序；Firefox 顺序稳定）。
+- 真实 mihomo（Go 1.27，支持 X25519MLKEM768）E2E：Trojan/VLESS
+  tcp/ws，64/1200/8192/65536B 回显全 PASS。
+
 ## 尚未做
 
-- TLS 引擎集成：ClientHello 增加 group 0x11ec + 1216 字节 key_share；
-  ServerHello 解析 1120 字节 share；key schedule 使用 64 字节 secret。
-- 浏览器指纹：现代 Firefox/Safari/Chrome 的完整 ClientHello 形态
-  （cipher/扩展/顺序）需要各自的 profile builder；仅加一个 key_share
-  不会变成“现代浏览器”。
-- 真实服务端 E2E（mihomo/Go 1.24+ 支持 X25519MLKEM768）。
+- 现代 Safari 26（PQ）的完整 ClientHello 形态；当前 PQ 指纹为
+  chrome-133 与 firefox-148。
+- AnyTLS 的 chrome-133 / firefox-148 只有编译接线，尚无独立 E2E。
+- Chrome 133 的扩展顺序固定为一个合法排列；真实 Chrome 会随机打乱，
+  如需顺序也随机，需要实现 Chrome 的 shuffle 规则。
 
 ## 参考
 

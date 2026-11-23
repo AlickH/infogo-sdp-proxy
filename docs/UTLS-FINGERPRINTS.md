@@ -57,13 +57,19 @@
 - Chrome 真实连接会随机打乱扩展顺序；本项目固定发一个合法排列，对比时
   按类型排序。
 
-## 为什么不做现代 Firefox/Safari（PQ）
+## Firefox 148（PQ，已完成）
 
-现代 Firefox（uTLS 148）/Safari 26 的 ClientHello 带
-**X25519MLKEM768**。BoringSSL 已提供 ML-KEM 原语，但自建 TLS 1.3 引擎
-需要：生成/封装 ML-KEM、把 32B ML-KEM ss 与 32B X25519 ss 拼成 64B
-混合密钥、修改 key schedule；这是独立的多轮密码学工程，不是加一个
-扩展就能完成。当前明确不提供 `firefox`/`safari` 别名，避免发出一个
+- `client-fingerprint: firefox-148`：现代 Firefox 的完整 ClientHello，
+  带 X25519MLKEM768（1216B）、X25519 32B、P256 65B 三个 key share、
+  SCT、compress_cert zlib/brotli/zstd。
+- 与 uTLS `HelloFirefox_148` 的 cipher/扩展顺序/key_share/随机字段
+  归一化后逐字节一致；真实 mihomo（Go 1.27）Trojan/VLESS tcp/ws E2E
+  全 PASS。
+
+## Safari 26（PQ，未做）
+
+现代 Safari（uTLS 26.3）也带 X25519MLKEM768，但 ClientHello 形态与
+Chrome/Firefox 又不同；目前未实现，`safari` 别名仍明确拒绝，避免发出
 与名字不符的指纹。
 
 ## 参考
