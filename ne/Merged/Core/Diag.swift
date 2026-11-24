@@ -36,14 +36,14 @@ enum Diag {
     /// App Group 容器内的日志文件；容器不可用时退回统一日志。
     static var path: String? {
         guard let base = FileManager.default
-            .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy")
+            .containerURL(forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
         else { return nil }
         return base.appendingPathComponent("sdpne.log").path
     }
 
     static func log(_ tag: String, _ message: String) {
         // 统一日志是异步排队的，先写；它不依赖文件队列。
-        os_log("%{public}@", log: OSLog(subsystem: "com.alick.sdp-proxy.tunnel", category: tag),
+        os_log("%{public}@", log: OSLog(subsystem: "com.alick.flame.tunnel", category: tag),
                type: .default, message)
         // 自检探针：同步投递一份原文（生产为 nil）。
         if let sink { sink(tag, message) }

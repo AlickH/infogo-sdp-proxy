@@ -230,7 +230,7 @@ final class ZeroTierEngine: TunnelEngine {
     private static func stateDirectory(network: String) -> String {
         let fm = FileManager.default
         let base = fm.containerURL(
-            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy")
+            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let dir = base.appendingPathComponent("zerotier", isDirectory: true)
             .appendingPathComponent(network, isDirectory: true)

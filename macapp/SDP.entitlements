@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>com.apple.application-identifier</key>
-	<string>KLU8GF65GP.com.alick.sdp-proxy</string>
+	<string>KLU8GF65GP.com.alick.flame</string>
 	<!-- 宿主 App 需要 packet-tunnel-provider 才能把 NETunnelProviderManager
 	     配置存进系统偏好（saveToPreferences 会校验这个 entitlement）。 -->
 	<key>com.apple.developer.networking.networkextension</key>
@@ -19,7 +19,7 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>KLU8GF65GP.com.alick.sdp-proxy</string>
+		<string>KLU8GF65GP.com.alick.flame</string>
 	</array>
 	<!-- 沙箱下必须显式声明网络权限：client 用于连 SDP 网关，
 	     server 用于本地 SOCKS/HTTP 代理监听 -->

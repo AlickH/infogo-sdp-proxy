@@ -449,7 +449,7 @@ struct OVPNClientConfiguration {
         // 但 App 与扩展都能访问 Group Containers。
         if !path.hasPrefix("/"),
            let base = FileManager.default.containerURL(
-               forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy") {
+               forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame") {
             candidates.append(base.appendingPathComponent(path).path)
         }
         for candidate in candidates {

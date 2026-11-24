@@ -41,6 +41,6 @@ xcodebuild build \
 
 echo "== 产物"
 ls -lh "$OUT/Flame.app/Contents/MacOS/Flame" \
-       "$OUT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null || true
+       "$OUT/Flame.app/Contents/PlugIns/FlameNE.appex/Contents/MacOS/FlameNE" 2>/dev/null || true
 echo "lite 构建完成（未签名）：$OUT/Flame.app"
-echo "mihomo strings: $(strings "$OUT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" 2>/dev/null | grep -c 'metacubex/mihomo' || true)"
+echo "mihomo strings: $(strings "$OUT/Flame.app/Contents/PlugIns/FlameNE.appex/Contents/MacOS/FlameNE" 2>/dev/null | grep -c 'metacubex/mihomo' || true)"

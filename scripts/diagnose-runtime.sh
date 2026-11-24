@@ -5,7 +5,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 APP="${APP:-/Applications/Flame.app}"
-EXT_ID="com.alick.sdp-proxy.tunnel"
+EXT_ID="com.alick.flame.tunnel"
 
 section() { printf '\n== %s ==\n' "$1"; }
 
@@ -13,7 +13,7 @@ section "VPN 服务"
 scutil --nc list | grep -i 'SDP' || echo "未找到 SDP VPN 配置"
 
 section "进程"
-pgrep -alf 'Flame.app/Contents/MacOS/Flame|SDPNE' || echo "Flame/SDPNE 未运行"
+pgrep -alf 'Flame.app/Contents/MacOS/Flame|FlameNE' || echo "Flame/FlameNE 未运行"
 
 section "应用签名/位置"
 if [ -d "$APP" ]; then
@@ -23,7 +23,7 @@ else
 fi
 
 section "LaunchServices 多副本"
-mdfind "kMDItemCFBundleIdentifier == 'com.alick.sdp-proxy'" 2>/dev/null | sed 's/^/  /' || true
+mdfind "kMDItemCFBundleIdentifier == 'com.alick.flame'" 2>/dev/null | sed 's/^/  /' || true
 echo "（多于一条时重点检查旧副本是否仍被注册）"
 
 section "PlugInKit 注册"

@@ -13,7 +13,7 @@ import CryptoKit
 /// `~/.sdp-proxy/` 或 `/tmp/`，只有 group container 两边都能访问。
 enum SharedStore {
     /// App Group 标识。entitlement 里声明的值必须与此完全一致。
-    static let groupID = "KLU8GF65GP.com.alick.sdp-proxy"
+    static let groupID = "KLU8GF65GP.com.alick.flame"
 
     /// App Group 容器根目录（UI 沙箱与扩展沙箱都能访问）。
     ///

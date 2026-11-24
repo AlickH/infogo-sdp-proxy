@@ -46,7 +46,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                                                    isDirectory: true))
         }
         if let base = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy") {
+            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame") {
             let directory = base.appendingPathComponent(
                 "shadowquic-sessions", isDirectory: true)
             // ticket/PSK 是密钥材料，目录按 0700 建。

@@ -20,7 +20,7 @@ command -v xcodegen >/dev/null 2>&1 || { echo "缺少 xcodegen：brew install xc
 echo "==> 生成 SDP.xcodeproj"
 xcodegen generate
 
-echo "==> 构建 Release（2 个 target：SDP + SDPNE）"
+echo "==> 构建 Release（2 个 target：SDP + FlameNE）"
 xcodebuild build \
   -project SDP.xcodeproj \
   -scheme SDP \
@@ -31,13 +31,13 @@ xcodebuild build \
 APP="$DD/Build/Products/Release/Flame.app"
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }
 
-# 硬性门禁：SDPNE 里不允许出现 mihomo（GPLv3）。少了这道检查，
+# 硬性门禁：FlameNE 里不允许出现 mihomo（GPLv3）。少了这道检查，
 # 有人拿 full framework 也能编出闭源产物。
-NE_BIN="$APP/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE"
-[ -f "$NE_BIN" ] || { echo "SDPNE 产物不存在: $NE_BIN" >&2; exit 1; }
+NE_BIN="$APP/Contents/PlugIns/FlameNE.appex/Contents/MacOS/FlameNE"
+[ -f "$NE_BIN" ] || { echo "FlameNE 产物不存在: $NE_BIN" >&2; exit 1; }
 MIHOMO_STRINGS=$(strings -a "$NE_BIN" | grep -c 'metacubex/mihomo' || true)
 if [ "$MIHOMO_STRINGS" -ne 0 ]; then
-    echo "错误：SDPNE 含 $MIHOMO_STRINGS 处 mihomo 符号。只能使用 nomihomo framework。" >&2
+    echo "错误：FlameNE 含 $MIHOMO_STRINGS 处 mihomo 符号。只能使用 nomihomo framework。" >&2
     exit 1
 fi
 echo "==> mihomo 检查通过（0 处）"

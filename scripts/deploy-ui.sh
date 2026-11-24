@@ -32,7 +32,7 @@ xattr -cr "$DST"
 $LSREG -f "$DST" 2>/dev/null || true
 
 # 总开关置 false：App 启动后不会自己拉起隧道
-defaults write com.alick.sdp-proxy "sdp.merged.vpnWanted" -bool false
+defaults write com.alick.flame "sdp.merged.vpnWanted" -bool false
 
 echo "==> 打开界面（不启动通道）"
 open -a "$DST"
@@ -41,4 +41,4 @@ sleep 3
 echo "==> 状态"
 pgrep -lf "$DST/Contents/MacOS/Flame" | head -1 || echo "(界面未运行)"
 echo "--- 通道（应保持原状，不由此脚本改变）---"
-scutil --nc list | grep -i "com.alick.sdp-proxy" || echo "(无配置)"
+scutil --nc list | grep -i "com.alick.flame" || echo "(无配置)"

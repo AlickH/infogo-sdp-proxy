@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleExecutable</key>
-	<string>SDPNE</string>
+	<string>FlameNE</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.alick.sdp-proxy.tunnel</string>
+	<string>com.alick.flame.tunnel</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>SDP Proxy NE</string>
+	<string>Flame NE</string>
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<!-- app extension 的版本必须与宿主 App 完全一致（Xcode 会校验，
@@ -28,7 +28,7 @@
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.networkextension.packet-tunnel</string>
 		<key>NSExtensionPrincipalClass</key>
-		<string>SDPNE.MergedProvider</string>
+		<string>FlameNE.MergedProvider</string>
 	</dict>
 </dict>
 </plist>

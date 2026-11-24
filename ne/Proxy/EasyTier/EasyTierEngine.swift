@@ -364,7 +364,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private static func loadOrCreateDeviceSeed() -> Data {
         let fm = FileManager.default
         let base = fm.containerURL(
-            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.sdp-proxy")
+            forSecurityApplicationGroupIdentifier: "KLU8GF65GP.com.alick.flame")
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let directory = base.appendingPathComponent("easytier", isDirectory: true)
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true,

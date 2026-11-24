@@ -6,7 +6,7 @@
 # 把 NetworkExtension 必需的 NSExtension / NEProviderClasses 键覆盖掉。
 name: SDP
 options:
-  bundleIdPrefix: com.alick.sdp-proxy
+  bundleIdPrefix: com.alick.flame
   createIntermediateGroups: true
   deploymentTarget:
     macOS: "26.0"
@@ -127,8 +127,8 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy
-        PROVISIONING_PROFILE_SPECIFIER: "SDP Dev VM App2"
+        PRODUCT_BUNDLE_IDENTIFIER: com.alick.flame
+        PROVISIONING_PROFILE_SPECIFIER: "Flame Dev VM App"
         PRODUCT_NAME: Flame
         INFOPLIST_FILE: assets/SDP-Info.plist
         CODE_SIGN_ENTITLEMENTS: macapp/SDP.entitlements
@@ -151,13 +151,13 @@ targets:
     # 用普通 app extension（.appex）而不是 SystemExtension —— 后者会在
     # 「系统设置 > 登录项与扩展」按 bundle ID 永久留一个开关，还要求用户批准/重启。
     dependencies:
-      - target: SDPNE
+      - target: FlameNE
         embed: true
 
   # ---------------------------------------------------------------------------
-  # SDPNE: 透明代理 NetworkExtension app extension（基于 hev 静态库）
+  # FlameNE: 透明代理 NetworkExtension app extension（基于 hev 静态库）
   # ---------------------------------------------------------------------------
-  SDPNE:
+  FlameNE:
     type: app-extension
     platform: macOS
     sources:
@@ -434,14 +434,14 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.alick.sdp-proxy.tunnel
-        PROVISIONING_PROFILE_SPECIFIER: "SDP Dev VM NE3"
-        # app extension 的 wrapper 是 Contents/PlugIns/SDPNE.appex
-        PRODUCT_NAME: SDPNE
-        EXECUTABLE_NAME: SDPNE
-        PRODUCT_MODULE_NAME: SDPNE
+        PRODUCT_BUNDLE_IDENTIFIER: com.alick.flame.tunnel
+        PROVISIONING_PROFILE_SPECIFIER: "Flame Dev VM NE"
+        # app extension 的 wrapper 是 Contents/PlugIns/FlameNE.appex
+        PRODUCT_NAME: FlameNE
+        EXECUTABLE_NAME: FlameNE
+        PRODUCT_MODULE_NAME: FlameNE
         INFOPLIST_FILE: ne/Info.plist
-        CODE_SIGN_ENTITLEMENTS: ne/SDPNE.entitlements
+        CODE_SIGN_ENTITLEMENTS: ne/FlameNE.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: ne/bridge.h
         # BoringTLS（mTLS/ECH/pinning）只在定义该条件时编译；未定义时
         # ProxyTransport 保持纯 Network.framework TLS（自检脚本不必编 .mm）。

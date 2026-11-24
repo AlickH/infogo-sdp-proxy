@@ -24,7 +24,7 @@ import Combine
 final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
     static let shared = MergedVPN()
 
-    static let extensionID = "com.alick.sdp-proxy.tunnel"
+    static let extensionID = "com.alick.flame.tunnel"
     private static let autoStartKey = "sdp.merged.vpnWanted"
 
     /// **唯一状态源**：隧道是否连着。开关、图标、文字全部读它。
@@ -572,9 +572,9 @@ final class MergedVPN: NSObject, ObservableObject, @unchecked Sendable {
         let mgr = NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = Self.extensionID
-        proto.serverAddress = "SDP"
+        proto.serverAddress = "Flame"
         mgr.protocolConfiguration = proto
-        mgr.localizedDescription = "SDP"
+        mgr.localizedDescription = "Flame"
         mgr.isEnabled = true
         Self.applyOnDemandRule(to: mgr, enabled: onDemand)
         // 系统代理改由 provider 在 setTunnelNetworkSettings 里运行时应用；

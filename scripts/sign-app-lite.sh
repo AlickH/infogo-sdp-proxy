@@ -45,7 +45,7 @@ PLIST
 xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" \
     -exportOptionsPlist "$WORK/ExportOptions.plist" \
     -allowProvisioningUpdates >/dev/null
-echo "mihomo strings in lite NE: $(strings "$EXPORT/Flame.app/Contents/PlugIns/SDPNE.appex/Contents/MacOS/SDPNE" | grep -c 'metacubex/mihomo' || true)"
+echo "mihomo strings in lite NE: $(strings "$EXPORT/Flame.app/Contents/PlugIns/FlameNE.appex/Contents/MacOS/FlameNE" | grep -c 'metacubex/mihomo' || true)"
 
 if [ "${NOTARIZE:-1}" = "1" ]; then
     echo "== 3/4 公证（asc，需要团队协议已生效）"

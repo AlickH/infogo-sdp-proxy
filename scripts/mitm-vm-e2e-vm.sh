@@ -16,9 +16,9 @@ TEST_HOST="${3:-example.org}"
 # 后面的 python 注入设置时通过环境变量读它
 export TEST_HOST
 WORK="$HOME/mitm-e2e"
-GROUP="$HOME/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy"
+GROUP="$HOME/Library/Group Containers/KLU8GF65GP.com.alick.flame"
 DATA="$GROUP/data"
-PREFS="$HOME/Library/Containers/com.alick.sdp-proxy/Data/Library/Preferences/com.alick.sdp-proxy.plist"
+PREFS="$HOME/Library/Containers/com.alick.flame/Data/Library/Preferences/com.alick.flame.plist"
 EVID="$WORK/evidence"
 
 rm -rf "$WORK/app" "$EVID"
@@ -29,21 +29,23 @@ log() { echo "$*" | tee -a "$EVID/run.log"; }
 result() { echo "RESULT $1" | tee -a "$EVID/run.log"; }
 
 log "== 1. 停止旧实例 =="
+scutil --nc stop "Flame" >/dev/null 2>&1 || true
 scutil --nc stop "SDP" >/dev/null 2>&1 || true
+scutil --nc stop "SDP 2" >/dev/null 2>&1 || true
 pkill -x Flame >/dev/null 2>&1 || true
 sleep 2
 scutil --nc list > "$EVID/01-vpn-before.txt" 2>&1 || true
 
 log "== 2. 安装 App（先备份首次见到的旧版本）=="
-if [ ! -d "$HOME/sdp-mitm-backup/SDP.app" ] && [ -d /Applications/SDP.app ]; then
+if [ ! -d "$HOME/sdp-mitm-backup/Flame.app" ] && [ -d /Applications/Flame.app ]; then
     mkdir -p "$HOME/sdp-mitm-backup"
-    cp -R /Applications/SDP.app "$HOME/sdp-mitm-backup/" || true
+    cp -R /Applications/Flame.app "$HOME/sdp-mitm-backup/" || true
 fi
 unzip -q "$ZIP" -d "$WORK/app"
-rm -rf /Applications/SDP.app
-ditto "$WORK/app/Flame.app" /Applications/SDP.app
-codesign --verify --deep --strict /Applications/SDP.app && result install_signed=ok || result install_signed=fail
-/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/SDP.app/Contents/Info.plist > "$EVID/02-version.txt" 2>&1 || true
+rm -rf /Applications/Flame.app /Applications/SDP.app
+ditto "$WORK/app/Flame.app" /Applications/Flame.app
+codesign --verify --deep --strict /Applications/Flame.app && result install_signed=ok || result install_signed=fail
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /Applications/Flame.app/Contents/Info.plist > "$EVID/02-version.txt" 2>&1 || true
 
 log "== 2.5 本地测试 CA / 源站 / SOCKS5 中继 =="
 # 每次重建 PKI：证书 CN/SAN 必须跟本次 TEST_HOST 一致，复用旧证书会
@@ -87,6 +89,7 @@ kill -0 "$ORIGIN_PID" 2>/dev/null && result origin_server=ok || result origin_se
 kill -0 "$RELAY_PID" 2>/dev/null && result socks5_relay=ok || result socks5_relay=fail
 
 log "== 3. 配置档案：规则全部走 SOCKS5 节点（这样域名才会被分配 fake-IP）=="
+mkdir -p "$DATA/profiles" "$DATA/mitm" "$(dirname "$PREFS")"
 cat > "$DATA/profiles/e2e.yaml" <<YAML
 proxies:
   - name: LOCAL
@@ -103,6 +106,20 @@ rules:
   - MATCH,DIRECT
 YAML
 cp "$DATA/profiles/e2e.yaml" "$DATA/profile.yaml"
+cat > "$DATA/profiles.json" <<'JSON'
+{
+  "entries": [
+    {
+      "name": "E2E",
+      "id": "e2e",
+      "mode": "text",
+      "url": "",
+      "updatedAt": 816600000.0
+    }
+  ],
+  "activeID": "e2e"
+}
+JSON
 # 只清抓包现场；**不能删 mitm/**：上面刚把测试 CA 放进 mitm/upstream-ca.pem，
 # 删掉会让 NE 报「读取上游信任根失败」，上游 TLS 就回 502。
 rm -rf "$DATA/mitm-capture"
@@ -112,8 +129,11 @@ log "== 4. 注入 MITM 设置（UserDefaults）=="
 python3 - "$PREFS" "$REWRITE_JSON" <<'PY'
 import os, plistlib, sys
 prefs_path, rewrite_path = sys.argv[1], sys.argv[2]
-with open(prefs_path, "rb") as fh:
-    prefs = plistlib.load(fh)
+if os.path.exists(prefs_path):
+    with open(prefs_path, "rb") as fh:
+        prefs = plistlib.load(fh)
+else:
+    prefs = {}
 with open(rewrite_path) as fh:
     prefs["mitm.rewrite"] = fh.read()
 prefs["mitm.enabled"] = True
@@ -124,7 +144,7 @@ prefs["mitm.scriptRequest"] = ("function processRequest(ctx) {"
 prefs["mitm.scriptResponse"] = ("function processResponse(ctx) {"
                                 " ctx.headers['X-Mitm-Script-Resp'] = 'yes'; return ctx; }")
 prefs["mitm.upstreamCAPath"] = os.path.expanduser(
-    "~/Library/Group Containers/KLU8GF65GP.com.alick.sdp-proxy/data/mitm/upstream-ca.pem")
+    "~/Library/Group Containers/KLU8GF65GP.com.alick.flame/data/mitm/upstream-ca.pem")
 # fake-IP 模式：DnsProxy 只有拿到上游列表才启动；没有它，域名在 TUN 路径
 # 里退化成真实 IP，NE 只看到 IP 字面量，MITM 就无从按域名决策。
 # 分流规则：只有测试域名走节点（这样它才被分配 fake-IP），其余直连。
@@ -151,10 +171,10 @@ killall -u "$(id -un)" cfprefsd >/dev/null 2>&1 || true
 sleep 1
 
 log "== 5. 启动 App + 等隧道 Connected =="
-open -a /Applications/SDP.app --args --vpn-on
+open -a /Applications/Flame.app --args --vpn-on
 CONNECTED=0
 for _ in $(seq 1 90); do
-    if scutil --nc list 2>/dev/null | grep -q "(Connected).*com.alick.sdp-proxy"; then
+    if scutil --nc list 2>/dev/null | grep -q "(Connected).*com.alick.flame"; then
         CONNECTED=1; break
     fi
     sleep 1

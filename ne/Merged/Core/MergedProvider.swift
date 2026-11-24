@@ -87,7 +87,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] {
             signal(sig) { signo in
                 // 信号 handler 里不能做锁/文件/日期格式化；只写 stderr。
-                let message = "SDPNE received terminating signal\n"
+                let message = "FlameNE received terminating signal\n"
                 _ = message.withCString {
                     write(STDERR_FILENO, $0, strlen($0))
                 }
@@ -771,7 +771,7 @@ final class MergedProvider: NEPacketTunnelProvider {
             switch group.type.lowercased() {
             case "persistent":
                 let persistedKey = "sdp.merged.persistent." + key
-                let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.sdp-proxy")
+                let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
                 if let saved = defaults?.string(forKey: persistedKey),
                    let out = resolveMember(saved, &path) {
                     return out
