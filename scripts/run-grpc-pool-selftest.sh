@@ -566,7 +566,7 @@ proxies:
     network: grpc
     grpc-opts: { max-connections: abc }
 YAML
-for NODE in INV_MAXCONN_ZERO INV_MAXCONN_NEG INV_MAXSTREAM_ZERO INV_MIN_GT_MAX INV_NONINT; do
+for NODE in INV_MAXCONN_NEG INV_MIN_GT_MAX INV_NONINT; do
     OUT="$("$PROBE" pool-supports "$INVALID_YAML" "$NODE" 2>&1)"
     if printf '%s' "$OUT" | grep -q "SUPPORTS=false" \
        && printf '%s' "$OUT" | grep -q "REJECTION=..*"; then

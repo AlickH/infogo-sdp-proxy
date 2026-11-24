@@ -527,15 +527,31 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
               let publicKey = text(config["public-key"]), !publicKey.isEmpty else {
             throw MASQUEEngineError.config("masque 需要 private-key 与 public-key")
         }
-        let sni = text(config["sni"]) ?? text(config["servername"]) ?? server
+        // 只有 "h2" 换传输；其余值沿用 mihomo 语义（CONNECT-IP over HTTP/3）。
+        let network = (text(config["network"]) ?? "").lowercased()
+        let configuredSNI = text(config["sni"]) ?? text(config["servername"])
+        let sni: String
+        if let configuredSNI, !configuredSNI.isEmpty {
+            sni = configuredSNI
+        } else if masqueIsIPLiteral(server) {
+            sni = network == "h3-l4proxy"
+                ? "consumer-masque-proxy.cloudflareclient.com"
+                : "consumer-masque.cloudflareclient.com"
+        } else {
+            sni = server
+        }
         let skip = ["true", "1", "yes"].contains(
             (text(config["skip-cert-verify"]) ?? "").lowercased())
         let uri = text(config["uri"]).flatMap { $0.isEmpty ? nil : $0 }
             ?? "https://cloudflareaccess.com"
-        // 只有 "h2" 换传输；其余值沿用 mihomo 语义（CONNECT-IP over HTTP/3）。
-        let network = (text(config["network"]) ?? "").lowercased()
-        let ipv4 = text(config["ip"]).flatMap { $0.isEmpty ? nil : $0 }
-        let ipv6 = text(config["ipv6"]).flatMap { $0.isEmpty ? nil : $0 }
+        let ipv4 = text(config["ip"]).flatMap { raw -> String? in
+            guard !raw.isEmpty else { return nil }
+            return raw.contains("/") ? raw : "\(raw)/32"
+        }
+        let ipv6 = text(config["ipv6"]).flatMap { raw -> String? in
+            guard !raw.isEmpty else { return nil }
+            return raw.contains("/") ? raw : "\(raw)/128"
+        }
         let routes = stringList(config["routes"])
 
         // 与 MASQUEDialer 共用同一套选项解析/校验：非法值在 prepare/start

@@ -270,6 +270,7 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
     private let queue: DispatchQueue
     private let serverAuthority: String
     private let options: MASQUEOptions
+    private let failureLock = NSLock()
     private var failure: Error?
     var onFailure: ((Error) -> Void)?
 
@@ -304,7 +305,9 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
         self.serverAuthority = masqueAuthority(host, port)
         h3.onFailure = { [weak self] error in
             guard let self else { return }
+            self.failureLock.lock()
             self.failure = error
+            self.failureLock.unlock()
             self.onFailure?(error)
         }
     }
@@ -334,8 +337,11 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
     func open(kind: MASQUERequestKind, host: String, port: UInt16,
               uri: MASQUEIPRequestURI?,
               completion: @escaping (Result<MASQUETransportRequest, Error>) -> Void) {
-        guard failure == nil else {
-            completion(.failure(failure ?? HTTP3Error.streamClosed("连接已关闭")))
+        failureLock.lock()
+        let currentFailure = failure
+        failureLock.unlock()
+        guard currentFailure == nil else {
+            completion(.failure(currentFailure ?? HTTP3Error.streamClosed("连接已关闭")))
             return
         }
         let headers = requestHeaders(kind: kind, host: host, port: port, uri: uri)
@@ -463,9 +469,8 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
         guard !opened else { return }  // trailers
         if status >= 100 && status < 200 { return }
         if status >= 200 && status < 300 {
-            if kind != .tcp && !capsuleProtocol {
-                let label = kind == .ip ? "CONNECT-IP" : "CONNECT-UDP"
-                failOpen(masqueError(.protocol, "\(label) 响应缺少 capsule-protocol: ?1"))
+            if kind == .udp && !capsuleProtocol {
+                failOpen(masqueError(.protocol, "CONNECT-UDP 响应缺少 capsule-protocol: ?1"))
                 return
             }
             if kind == .ip && request.maxDatagramPayload == 0 {
@@ -475,8 +480,7 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
                     + "（SETTINGS_H3_DATAGRAM=1）"))
                 return
             }
-            opened = true
-            completion(.success(self))
+            finishOpen(.success(self))
             flushBuffered()
             return
         }

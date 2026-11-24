@@ -393,7 +393,8 @@ final class VLESSMuxSession: @unchecked Sendable {
                         return
                     }
                     let length = Int(data[data.startIndex]) << 8 | Int(data[data.startIndex + 1])
-                    guard length <= VLESSMuxFrame.maxPayload else {
+                    // 入站载荷长度放开至 UInt16.max（65535），兼容服务端大于 8192B 的 mux 帧。
+                    guard length <= Int(UInt16.max) else {
                         self.fail(DialerError.transport("mux 载荷过长：\(length)"))
                         return
                     }
@@ -430,6 +431,13 @@ final class VLESSMuxSession: @unchecked Sendable {
             break
         case .end:
             guard let consumer = consumers[meta.sessionID] else { return }
+            if let payload, !payload.isEmpty {
+                let dest = meta.target.map { target -> String in
+                    target.host.contains(":") ? "[\(target.host)]:\(target.port)"
+                                              : "\(target.host):\(target.port)"
+                }
+                consumer.deliverMuxPayload(payload, dest: dest)
+            }
             removeConsumer(meta.sessionID)
             consumer.deliverMuxEOF()
         case .keep:
@@ -735,7 +743,9 @@ final class VLESSXUDPTransport: UDPFlowTransport, VLESSMuxConsumer, @unchecked S
             if self.started {
                 frame = VLESSMuxFrame.frame(
                     VLESSMuxFrame.Metadata(sessionID: self.sessionID, status: .keep,
-                                           option: VLESSMuxFrame.optionData),
+                                           option: VLESSMuxFrame.optionData,
+                                           network: VLESSMuxFrame.networkUDP,
+                                           target: (hostText, portValue)),
                     payload: payload)
             } else {
                 self.started = true

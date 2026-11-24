@@ -102,8 +102,8 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         guard let plain = try? method.cipher.open(key: subkey, nonce: nonce,
                                                   sealed: Data(sealed)),
               let parsed = SOCKS5Address.decode(plain) else { return nil }
-        let address = parsed.host.contains(":") ? "[\\(parsed.host)]:\\(parsed.port)"
-                                                : "\\(parsed.host):\\(parsed.port)"
+        let address = parsed.host.contains(":") ? "[\(parsed.host)]:\(parsed.port)"
+                                                : "\(parsed.host):\(parsed.port)"
         return (parsed.payload, address)
     }
 }

@@ -32,8 +32,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     private let obfsPassword: String
     private let geckoMin: Int
     private let geckoMax: Int
-    private let ports: [NSNumber]
-    private let hopSeconds: Double
+    private let portRanges: [ClosedRange<UInt16>]
+    private let hopMinSeconds: Double
+    private let hopMaxSeconds: Double
     private let configError: String?
     /// realm 打洞参数；nil 表示直连服务端。
     private let realmOptions: Hysteria2RealmOptions?
@@ -63,11 +64,23 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         let insecure = config.bool("skip-cert-verify") || config.bool("insecure")
         let obfs = Hysteria2Dialer.trimmed(config["obfs"]).lowercased()
         let obfsPassword = Hysteria2Dialer.trimmed(config["obfs-password"])
-        let geckoMin = Int(Hysteria2Dialer.trimmed(config["obfs-min-packet-size"])) ?? 0
-        let geckoMax = Int(Hysteria2Dialer.trimmed(config["obfs-max-packet-size"])) ?? 0
+        let rawGeckoMinStr = Hysteria2Dialer.trimmed(config["obfs-min-packet-size"])
+        let rawGeckoMaxStr = Hysteria2Dialer.trimmed(config["obfs-max-packet-size"])
+        let parsedGeckoMin = rawGeckoMinStr.isEmpty ? nil : Int(rawGeckoMinStr)
+        let parsedGeckoMax = rawGeckoMaxStr.isEmpty ? nil : Int(rawGeckoMaxStr)
+        let geckoMin: Int
+        let geckoMax: Int
+        if obfs == "gecko" {
+            geckoMin = (parsedGeckoMin ?? 0) > 0 ? (parsedGeckoMin ?? 512) : 512
+            geckoMax = (parsedGeckoMax ?? 0) > 0 ? (parsedGeckoMax ?? 1200) : 1200
+        } else {
+            geckoMin = parsedGeckoMin ?? 0
+            geckoMax = parsedGeckoMax ?? 0
+        }
         let downBps = Hysteria2Dialer.bandwidth(config["down"])
         let upBps = Hysteria2Dialer.bandwidth(config["up"])
-        let hopSeconds = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
+        let rawHopInterval = Hysteria2Dialer.trimmed(config["hop-interval"])
+        let parsedHop = Hysteria2Dialer.parseHopInterval(rawHopInterval)
 
         var error: String?
         let realmParsed = Hysteria2RealmOptions.parse(config: config, maps: maps)
@@ -76,29 +89,33 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         if let realmError = realmParsed.error { error = realmError }
         let realmOptions = realmParsed.error == nil ? realmParsed.options : nil
 
-        var parsedPorts: [UInt16] = []
-        if server.isEmpty { error = "hysteria2 需要 server" }
-        else if port == 0 { error = "hysteria2 需要 port" }
-        else if auth.isEmpty { error = "hysteria2 需要 password/auth" }
-        else if !["", "salamander", "gecko"].contains(obfs) {
-            error = "hysteria2 不支持 obfs=\(obfs)"
-        } else if !obfs.isEmpty && obfsPassword.isEmpty {
-            error = "hysteria2 obfs=\(obfs) 需要 obfs-password"
-        } else if geckoMin < 0 || geckoMax < 0 || geckoMin > geckoMax
-                    || geckoMax > 2048 {
-            error = "hysteria2 gecko 包长无效 min=\(geckoMin) max=\(geckoMax)"
-        } else if let raw = config["ports"],
-                  !Hysteria2Dialer.trimmed(raw).isEmpty {
-            if let values = Hysteria2Dialer.parsePorts(raw) {
-                parsedPorts = values
-            } else {
+        var parsedRanges: [ClosedRange<UInt16>] = []
+        if let raw = config["ports"], !Hysteria2Dialer.trimmed(raw).isEmpty {
+            if let ranges = Hysteria2Dialer.parsePortRanges(raw) {
+                parsedRanges = ranges
+            } else if error == nil {
                 error = "hysteria2 ports 无效: \(raw)"
             }
-            if parsedPorts.count > 1 && hopSeconds > 0 && hopSeconds < 5 {
-                error = "hysteria2 hop-interval 最小 5 秒，收到 \(hopSeconds)"
+        }
+
+        if error == nil {
+            if server.isEmpty { error = "hysteria2 需要 server" }
+            else if port == 0 && parsedRanges.isEmpty { error = "hysteria2 需要 port 或 ports" }
+            else if auth.isEmpty { error = "hysteria2 需要 password/auth" }
+            else if !["", "salamander", "gecko"].contains(obfs) {
+                error = "hysteria2 不支持 obfs=\(obfs)"
+            } else if !obfs.isEmpty && obfsPassword.isEmpty {
+                error = "hysteria2 obfs=\(obfs) 需要 obfs-password"
+            } else if (!rawGeckoMinStr.isEmpty && (parsedGeckoMin == nil || parsedGeckoMin! < 0))
+                        || (!rawGeckoMaxStr.isEmpty && (parsedGeckoMax == nil || parsedGeckoMax! < 0))
+                        || (obfs == "gecko" && (geckoMin <= 0 || geckoMin > geckoMax || geckoMax > 2048))
+                        || (obfs != "gecko" && (geckoMin < 0 || geckoMax < 0 || geckoMin > geckoMax || geckoMax > 2048)) {
+                error = "hysteria2 gecko 包长无效 min=\(geckoMin) max=\(geckoMax)"
+            } else if !rawHopInterval.isEmpty && parsedHop == nil {
+                error = "hysteria2 hop-interval 无效: \(rawHopInterval)"
             }
         }
-        if let _ = realmOptions, !parsedPorts.isEmpty {
+        if error == nil, realmOptions != nil, !parsedRanges.isEmpty {
             // 上游 hysteria2 client 同样禁止 realm 与端口跳跃同时配置：
             // realm 打洞得到的是固定对端地址，换端口就打到别处了。
             error = "hysteria2 realm 与 ports/端口跳跃互斥"
@@ -118,7 +135,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         }
 
         self.server = server
-        self.port = port
+        self.port = port > 0 ? port : (parsedRanges.first?.lowerBound ?? 0)
         self.sni = sni.isEmpty ? server : sni
         self.insecure = insecure
         self.auth = auth
@@ -128,8 +145,9 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         self.obfsPassword = obfsPassword
         self.geckoMin = geckoMin
         self.geckoMax = geckoMax
-        self.ports = parsedPorts.map { NSNumber(value: $0) }
-        self.hopSeconds = hopSeconds > 0 ? hopSeconds : 30
+        self.portRanges = parsedRanges
+        self.hopMinSeconds = parsedHop?.min ?? 30
+        self.hopMaxSeconds = parsedHop?.max ?? 30
         if error == nil, let modifier = Self.unsupportedTLSModifier(config, type: "hysteria2") {
             error = modifier
         }
@@ -147,8 +165,10 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
         let server = trimmed(config["server"])
+        let port = UInt16(trimmed(config["port"])) ?? 0
+        let hasPorts = !trimmed(config["ports"]).isEmpty
         guard !server.isEmpty,
-              let port = UInt16(trimmed(config["port"])), port > 0,
+              (port > 0 || hasPorts),
               !first(config, ["password", "auth"]).isEmpty else { return false }
         // 结构性错误只影响这一个节点：返回 true 让 DialerRegistry 接管，
         // 拨号时给出明确错误，而不是静默交给已删除的 Go 实现。
@@ -322,7 +342,7 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
             auth: auth, downBps: downBps, upBps: upBps,
             obfsType: obfsType, obfsPassword: obfsPassword,
             geckoMin: geckoMin, geckoMax: geckoMax,
-            ports: ports.map { $0.uint16Value }, hopSeconds: hopSeconds,
+            portRanges: portRanges, hopMinSeconds: hopMinSeconds, hopMaxSeconds: hopMaxSeconds,
             echConfigList: echConfigList, clientCertificate: clientCertificate)
         client = fresh
         clientEndpoint = endpoint
@@ -331,8 +351,16 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
 
     private func discard(_ old: any Hysteria2ClientBackend) {
         lock.lock()
-        if client === old { client = nil }
+        let matched = client === old
+        if matched { client = nil }
         lock.unlock()
+        if matched && realmOptions != nil {
+            realmLock.lock()
+            let staleTunnel = realmTunnel
+            realmTunnel = nil
+            realmLock.unlock()
+            staleTunnel?.close()
+        }
     }
 
     // MARK: - 配置解析
@@ -349,60 +377,128 @@ final class Hysteria2Dialer: ProxyDialer, @unchecked Sendable {
         return ""
     }
 
-    /// mihomo 的 up/down：纯数字按 Mbps 解释，带单位时按 bit/byte 换算。
+    /// mihomo 的 up/down（返回 bytes/sec）：纯数字按 Mbps 解释，带单位时严格区分 B（字节）与 b（比特），
+    /// 支持可选空白与 K/M/G/T 前缀；非法字符串返回 0。
     static func bandwidth(_ raw: String?) -> UInt64 {
-        let text = trimmed(raw).lowercased()
+        let text = trimmed(raw)
         guard !text.isEmpty else { return 0 }
-        let fields = text.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            .map(String.init)
-        guard let first = fields.first, let value = Double(first), value > 0 else {
+        // 拆出前导数字（整数或小数）与尾部单位（允许无空格或任意水平空白）。
+        var idx = text.startIndex
+        var seenDot = false
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch >= "0" && ch <= "9" {
+                idx = text.index(after: idx)
+            } else if ch == "." && !seenDot {
+                seenDot = true
+                idx = text.index(after: idx)
+            } else {
+                break
+            }
+        }
+        let numPart = String(text[..<idx])
+        guard !numPart.isEmpty, numPart != ".",
+              let value = Double(numPart), value.isFinite, value > 0 else {
             return 0
         }
-        let unit = fields.count > 1 ? fields[1] : ""
-        let multiplier: Double
-        switch true {
-        case unit.isEmpty:                 multiplier = 125_000
-        case unit.hasPrefix("mb/s") || unit == "mB/s".lowercased():
-            multiplier = 1_000_000
-        case unit.hasPrefix("kb/s"):       multiplier = 1_000
-        case unit.hasPrefix("gb/s"):       multiplier = 1_000_000_000
-        case unit.hasPrefix("mbps"), unit.hasPrefix("mbit"):
-            multiplier = 125_000
-        case unit.hasPrefix("kbps"), unit.hasPrefix("kbit"):
-            multiplier = 125
-        case unit.hasPrefix("gbps"), unit.hasPrefix("gbit"):
-            multiplier = 125_000_000
-        case unit.hasPrefix("bps"), unit.hasPrefix("bit"):
-            multiplier = 1.0 / 8.0
-        default:                           multiplier = 125_000
+        let unit = String(text[idx...]).trimmingCharacters(in: .whitespaces)
+        if unit.isEmpty {
+            return UInt64(value * 125_000.0)
         }
-        return UInt64(value * multiplier)
+        // 不允许单位里还有多余空白段
+        if unit.contains(where: { $0.isWhitespace }) { return 0 }
+
+        var prefixScale: Double = 1.0
+        var base = unit
+        if let first = unit.first {
+            switch first {
+            case "k", "K": prefixScale = 1_000.0; base = String(unit.dropFirst())
+            case "m", "M": prefixScale = 1_000_000.0; base = String(unit.dropFirst())
+            case "g", "G": prefixScale = 1_000_000_000.0; base = String(unit.dropFirst())
+            case "t", "T": prefixScale = 1_000_000_000_000.0; base = String(unit.dropFirst())
+            default: break
+            }
+        }
+        let multiplier: Double
+        switch base {
+        case "Bps", "B/s":
+            multiplier = prefixScale
+        case "bps", "b/s":
+            multiplier = prefixScale / 8.0
+        default:
+            let lowerBase = base.lowercased()
+            if lowerBase == "bit" || lowerBase == "bits" || lowerBase == "bit/s" || lowerBase == "bits/s" {
+                multiplier = prefixScale / 8.0
+            } else {
+                return 0
+            }
+        }
+        let result = value * multiplier
+        guard result.isFinite, result > 0, result < Double(UInt64.max) else { return 0 }
+        return UInt64(result)
     }
 
-    /// "20000-20002,30000" → [20000, 20001, 20002, 30000]。
-    /// 返回 nil 表示格式错误（而不是静默丢掉端口）。
-    static func parsePorts(_ raw: String) -> [UInt16]? {
-        var values: [UInt16] = []
-        for part in raw.split(separator: ",") {
+    /// 解析 ports（支持 `,` 与 `/` 分隔，如 "20000-50000/10000,30000"），以闭区间数组存储不占内存。
+    static func parsePortRanges(_ raw: String) -> [ClosedRange<UInt16>]? {
+        var ranges: [ClosedRange<UInt16>] = []
+        for part in raw.split(whereSeparator: { $0 == "," || $0 == "/" }) {
             let item = part.trimmingCharacters(in: .whitespaces)
             if item.isEmpty { continue }
             if item.contains("-") {
                 let bounds = item.split(separator: "-", omittingEmptySubsequences: false)
                 guard bounds.count == 2,
-                      let lower = UInt16(bounds[0]), let upper = UInt16(bounds[1]),
+                      let lower = UInt16(bounds[0].trimmingCharacters(in: .whitespaces)),
+                      let upper = UInt16(bounds[1].trimmingCharacters(in: .whitespaces)),
                       lower > 0, upper >= lower else { return nil }
-                // 限制展开规模，避免 "1-65535" 之类的配置占用大量内存。
-                guard Int(upper) - Int(lower) <= 4096 else { return nil }
-                values.append(contentsOf: (lower...upper).filter { $0 > 0 })
+                ranges.append(lower...upper)
             } else {
                 guard let value = UInt16(item), value > 0 else { return nil }
-                values.append(value)
+                ranges.append(value...value)
             }
         }
-        // 机场常用 35000-39000 这类大端口段（4001 个端口），
-        // 256 的上限会把合法配置判为无效。上限与实际展开后的内存占用对齐。
-        if values.count > 8192 { return nil }
-        return values.isEmpty ? nil : values
+        return ranges.isEmpty ? nil : ranges
+    }
+
+    /// 解析 hop-interval（支持单值如 "10" 或区间如 "30-60"；小于 5 秒夹紧到 5 秒）。
+    static func parseHopInterval(_ raw: String) -> (min: Double, max: Double)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return nil }
+        if trimmed.contains("-") {
+            let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let lo = Double(parts[0].trimmingCharacters(in: .whitespaces)),
+                  let hi = Double(parts[1].trimmingCharacters(in: .whitespaces)),
+                  lo > 0, hi >= lo else { return nil }
+            let clampedLo = max(5.0, lo)
+            let clampedHi = max(clampedLo, hi)
+            return (clampedLo, clampedHi)
+        }
+        guard let v = Double(trimmed), v > 0 else { return nil }
+        let clamped = max(5.0, v)
+        return (clamped, clamped)
+    }
+
+    /// 按区间均匀随机选取端口（支持任意大范围）。
+    static func randomPort(in ranges: [ClosedRange<UInt16>], excluding: UInt16? = nil) -> UInt16? {
+        let total = ranges.reduce(0) { $0 + Int($1.upperBound) - Int($1.lowerBound) + 1 }
+        guard total > 0 else { return nil }
+        for _ in 0..<8 {
+            var offset = Int.random(in: 0..<total)
+            for range in ranges {
+                let span = Int(range.upperBound) - Int(range.lowerBound) + 1
+                if offset < span {
+                    let chosen = UInt16(Int(range.lowerBound) + offset)
+                    if chosen != excluding || total == 1 { return chosen }
+                    break
+                }
+                offset -= span
+            }
+        }
+        for range in ranges {
+            if range.lowerBound != excluding { return range.lowerBound }
+            if range.upperBound != excluding { return range.upperBound }
+        }
+        return ranges.first?.lowerBound
     }
 }
 

@@ -278,7 +278,8 @@ func runStream(_ options: Options) -> Never {
 }
 
 func runUDP(_ options: Options) -> Never {
-    let (config, maps) = dialerConfig(options)
+    var (config, maps) = dialerConfig(options)
+    config["udp"] = "true"
     guard AnyTLSDialer.supports(config: config, maps: maps) else {
         expectFailure("supports() 判定该 Restls 节点不可用")
     }

@@ -268,7 +268,7 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         var earlyData = false
         if let ext = extensions[0x002a]?.first {
             var value = TLSReader(ext)
-            earlyData = try value.u32() > 0
+            earlyData = try value.u32() == 0xffffffff
         }
         guard lifetime > 0, !ticket.isEmpty,
               jlsAuthenticated, !resumptionMasterSecret.isEmpty else {
@@ -280,6 +280,7 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         let session = JLSSession(ticket: Data(ticket), psk: psk, ageAdd: ageAdd,
                                  receivedAtMillis: UInt64(
                                     Date().timeIntervalSince1970 * 1000),
+                                 lifetimeSeconds: lifetime,
                                  earlyData: earlyData)
         let blob = JLSSessionBlob(
             cipherSuite: 0x1301, alpn: configuration.alpn.first ?? "",
@@ -622,18 +623,29 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         // supported_versions: TLS 1.3
         extensions += Self.tlsExtension(0x002b, [0x02, 0x03, 0x04])
 
-        // 0-RTT / 会话恢复：early_data（42）必须在 pre_shared_key（41）之前，
+        // 0-RTT / 会话恢复：过期 ticket 不发 PSK 与 early_data（RFC 8446 §4.6.1）。
+        let nowMillis = UInt64(Date().timeIntervalSince1970 * 1000)
+        let activeResumption: JLSSession? = {
+            guard let session = resumption else { return nil }
+            if session.lifetimeSeconds > 0 {
+                let expiryMillis = session.receivedAtMillis &+ UInt64(session.lifetimeSeconds) * 1000
+                if nowMillis >= expiryMillis {
+                    return nil
+                }
+            }
+            return session
+        }()
+        // early_data（42）必须在 pre_shared_key（41）之前，
         // pre_shared_key 必须是最后一个扩展。
-        let offeringEarlyData = resumption?.earlyData == true && enableEarlyData
+        let offeringEarlyData = activeResumption?.earlyData == true && enableEarlyData
         if offeringEarlyData {
             extensions += Self.tlsExtension(0x002a, [])
         }
         var binderOffsetFromEnd = 0
-        if let session = resumption {
+        if let session = activeResumption {
             guard session.ticket.count > 0, session.ticket.count <= Int(UInt16.max) else {
                 throw QUICJLSError.configuration("缓存会话的 ticket 长度非法")
             }
-            let nowMillis = UInt64(Date().timeIntervalSince1970 * 1000)
             let ageMillis = nowMillis >= session.receivedAtMillis
                 ? nowMillis - session.receivedAtMillis : 0
             // obfuscated_ticket_age = ticket_age + ticket_age_add (mod 2^32)。
@@ -685,7 +697,7 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
         }
         hello.replaceSubrange(6..<38, with: [UInt8](fakeRandom))
 
-        if let session = resumption {
+        if let session = activeResumption {
             // binder 覆盖「random 已被 JLS 替换后」的整条 ClientHello，但按
             // RFC 8446 §4.2.11.2 截断 binders 向量（2 + 1 + 32 字节）。
             let truncated = Data(hello[0..<(hello.count - binderOffsetFromEnd)])
@@ -779,13 +791,14 @@ private struct JLSSession {
     let psk: Data
     let ageAdd: UInt32
     let receivedAtMillis: UInt64
+    let lifetimeSeconds: UInt32
     let earlyData: Bool
 }
 
 /// JLS 会话缓存 blob 的线格式（magic 即版本号，没有旧版本需要兼容）。
 ///
 ///     "JLSQ" | flags(1) | cipher(2) | ageAdd(4) | receivedAtMillis(8)
-///            | username<u16> | alpn<u16> | psk<u8> | ticket<u16>
+///            | username<u16> | alpn<u16> | psk<u8> | ticket<u16> | lifetimeSeconds(4)
 ///
 /// 身份（username）与 ALPN 一起入 blob：换了节点身份就不复用旧票。
 private struct JLSSessionBlob {
@@ -807,6 +820,7 @@ private struct JLSSessionBlob {
         bytes.append(UInt8(clamping: session.psk.count))
         bytes.append(contentsOf: session.psk)
         Self.appendLengthPrefixed16(session.ticket, to: &bytes)
+        Self.appendU32(session.lifetimeSeconds, to: &bytes)
         return Data(bytes)
     }
 
@@ -823,10 +837,17 @@ private struct JLSSessionBlob {
               let alpn = Self.readLengthPrefixed16(bytes, &offset),
               let psk = Self.readLengthPrefixed8(bytes, &offset),
               let ticket = Self.readLengthPrefixed16(bytes, &offset),
-              offset == bytes.count,
               psk.count == 32, !ticket.isEmpty,
               let usernameText = String(bytes: username, encoding: .utf8),
               let alpnText = String(bytes: alpn, encoding: .utf8) else {
+            return nil
+        }
+        let lifetime: UInt32
+        if offset + 4 == bytes.count, let parsed = Self.readU32(bytes, &offset) {
+            lifetime = parsed
+        } else if offset == bytes.count {
+            lifetime = 0
+        } else {
             return nil
         }
         cipherSuite = cipher
@@ -834,6 +855,7 @@ private struct JLSSessionBlob {
         self.alpn = alpnText
         session = JLSSession(ticket: ticket, psk: psk, ageAdd: ageAdd,
                              receivedAtMillis: receivedAt,
+                             lifetimeSeconds: lifetime,
                              earlyData: flags & 1 == 1)
     }
 

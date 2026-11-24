@@ -83,7 +83,8 @@ final class KCPTunSnappyReader {
                     throw KCPTunProtocolError(message: "snappy 流标识不匹配")
                 }
                 sawIdentifier = true
-            case 0xfe:
+            case 0x80...0xfd, 0xfe:
+                // Snappy framed 规范：0x80..0xfd 为保留可跳过块，0xfe 为填充块。
                 break
             case 0x00, 0x01:
                 guard sawIdentifier else {

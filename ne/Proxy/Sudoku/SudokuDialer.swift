@@ -790,13 +790,22 @@ enum SudokuCrypto {
     }
 
     /// ClientAEADSeed：
-    /// - 32 字节十六进制按（压缩点）公钥原样保留；
+    /// - 32 字节十六进制：若为合法 Ed25519 压缩点则原样保留，否则视为私钥标量推导 scalar * G 公钥；
     /// - 64 字节十六进制是拆分私钥 r||k，用 edwards25519 恢复公钥；
     /// - 其余（UUID/口令）原样返回。
     static func clientSeed(_ key: String) throws -> String {
         let trimmed = key.trimmingCharacters(in: .whitespaces)
         guard let b = sudokuHexData(trimmed) else { return key }
-        if b.count == 32 { return trimmed.lowercased() }
+        if b.count == 32 {
+            let bytes = Array(b)
+            if SudokuEd25519.isValidCompressedPoint(bytes) {
+                return trimmed.lowercased()
+            }
+            if let pub = SudokuEd25519.publicKey(fromScalar: bytes) {
+                return pub
+            }
+            return trimmed.lowercased()
+        }
         if b.count == 64 {
             guard let pub = SudokuEd25519.publicKey(fromSplitKey: trimmed) else {
                 throw SudokuCoreError.message("非法的 64 字节拆分私钥（两半必须 < L）")
@@ -964,6 +973,12 @@ final class SudokuRecordLayer {
     }
 
     func open(_ body: Data) throws -> Data {
+        if method == .none {
+            return body
+        }
+        guard body.count >= Self.headerSize + 16 else {
+            throw SudokuCoreError.message("short record body \(body.count)")
+        }
         let header = body.prefix(Self.headerSize)
         let cipher = body.subdata(in: Self.headerSize..<body.count)
         let epoch = header.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
@@ -1202,9 +1217,7 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
             failure.value = error
             sem.signal()
         }
-        if sem.wait(timeout: .now() + 60) == .timedOut {
-            throw SudokuCoreError.message("tcp receive timeout")
-        }
+        sem.wait()
         if let error = failure.value { throw error }
         return (got.value ?? Data(), complete.value)
     }
@@ -1345,7 +1358,7 @@ final class SudokuSession: @unchecked Sendable {
         while app.count - appOffset == 0 {
             let lenBytes = try readObfsExactly(2)
             let bodyLen = Int(lenBytes[0]) << 8 | Int(lenBytes[1])
-            guard bodyLen >= SudokuRecordLayer.headerSize,
+            guard bodyLen >= SudokuRecordLayer.headerSize + 16,
                   bodyLen <= SudokuRecordLayer.maxBody else {
                 throw SudokuCoreError.message("invalid frame length \(bodyLen)")
             }
@@ -1404,7 +1417,7 @@ enum SudokuKIPWire {
         return (header[3], Data(payload))
     }
 
-    static func address(host: String, port: UInt16) -> Data {
+    static func address(host: String, port: UInt16) throws -> Data {
         var out = Data()
         if let v4 = sudokuIPv4(host) {
             out.append(0x01); out.append(contentsOf: v4)
@@ -1412,6 +1425,9 @@ enum SudokuKIPWire {
             out.append(0x04); out.append(contentsOf: v6)
         } else {
             let bytes = Array(host.utf8)
+            guard bytes.count <= 255 else {
+                throw SudokuCoreError.message("sudoku 域名长度超过 255 字节：\(bytes.count)")
+            }
             out.append(0x03); out.append(UInt8(bytes.count)); out.append(contentsOf: bytes)
         }
         out.append(UInt8(port >> 8)); out.append(UInt8(port & 0xff))
@@ -1453,7 +1469,7 @@ enum SudokuClient {
     static func connect(_ cfg: SudokuClientConfig, targetHost: String,
                         targetPort: UInt16, timeout: TimeInterval = 15) throws -> SudokuSession {
         let session = try handshake(cfg, timeout: timeout)
-        let address = SudokuKIPWire.address(host: targetHost, port: targetPort)
+        let address = try SudokuKIPWire.address(host: targetHost, port: targetPort)
         try session.writeApp(Array(SudokuKIPWire.frame(type: SudokuKIPWire.openTCP,
                                                        payload: address)))
         return session
@@ -1549,9 +1565,11 @@ enum SudokuClient {
     private static func openTransport(_ cfg: SudokuClientConfig, seed: String,
                                       timeout: TimeInterval) throws -> SudokuByteStream {
         if cfg.mask.enabled && cfg.mask.mode.usesHTTPTunnel {
+            let rawHost = cfg.mask.host.isEmpty ? cfg.server : cfg.mask.host
             let opts = SudokuTunnelOptions(
                 host: cfg.server, port: cfg.port, tls: cfg.mask.tls,
-                hostHeader: sudokuCanonicalHost(cfg.mask.host.isEmpty ? cfg.server : cfg.mask.host,
+                serverName: sudokuStripPort(rawHost),
+                hostHeader: sudokuCanonicalHost(rawHost,
                                                 port: cfg.port, tls: cfg.mask.tls),
                 pathRoot: cfg.mask.pathRoot, mode: cfg.mask.mode,
                 authKey: seed, timeout: timeout)
@@ -1563,13 +1581,15 @@ enum SudokuClient {
         let tcp = try ByteTCP(host: cfg.server, port: cfg.port)
         try tcp.start(timeout: timeout)
         if cfg.mask.enabled {
-            try tcp.send(httpMaskHeader(host: sudokuCanonicalHost(cfg.server, port: cfg.port,
-                                                                  tls: false)))
+            let legacyHost = cfg.mask.host.isEmpty ? cfg.server : cfg.mask.host
+            try tcp.send(httpMaskHeader(host: sudokuCanonicalHost(legacyHost, port: cfg.port,
+                                                                  tls: false),
+                                        pathRoot: cfg.mask.pathRoot))
         }
         return tcp
     }
 
-    private static func httpMaskHeader(host: String) -> Data {
+    private static func httpMaskHeader(host: String, pathRoot: String = "") -> Data {
         let paths = ["/api/v1/upload", "/data/sync", "/uploads/raw", "/api/report",
                      "/feed/update", "/v2/events", "/v1/telemetry", "/session",
                      "/stream", "/ws"]
@@ -1579,7 +1599,8 @@ enum SudokuClient {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         ]
         var rng = SystemRandomNumberGenerator()
-        let path = paths.randomElement(using: &rng) ?? "/api/v1/upload"
+        let basePath = paths.randomElement(using: &rng) ?? "/api/v1/upload"
+        let path = pathRoot.isEmpty ? basePath : pathRoot + basePath
         let agent = agents.randomElement(using: &rng) ?? agents[0]
         let length = Int.random(in: 4096...1_048_576, using: &rng)
         let text = "POST \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: \(agent)\r\n"
@@ -1634,6 +1655,39 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         muxSession?.close(with: nil)
     }
 
+    /// 对齐 mihomo `ResolvePadding`：单边配置 padding-min 或 padding-max 时自动夹紧另一边。
+    static func resolvePadding(_ config: [String: String]) -> (min: Int, max: Int)? {
+        let rawMin = config["padding-min"]?.trimmingCharacters(in: .whitespaces)
+        let rawMax = config["padding-max"]?.trimmingCharacters(in: .whitespaces)
+        let hasMin = rawMin != nil && !rawMin!.isEmpty
+        let hasMax = rawMax != nil && !rawMax!.isEmpty
+        let parsedMin: Int? = hasMin ? Int(rawMin!) : nil
+        let parsedMax: Int? = hasMax ? Int(rawMax!) : nil
+        if (hasMin && parsedMin == nil) || (hasMax && parsedMax == nil) {
+            return nil
+        }
+        var pMin = parsedMin ?? 10
+        var pMax = parsedMax ?? 30
+        if hasMin && !hasMax {
+            if pMax < pMin { pMax = pMin }
+        } else if !hasMin && hasMax {
+            if pMin > pMax { pMin = pMax }
+        }
+        guard pMin >= 0, pMin <= 100, pMax >= pMin, pMax <= 100 else { return nil }
+        return (pMin, pMax)
+    }
+
+    private static func hasCustomTables(_ config: [String: String],
+                                        maps: [String: [String: String]]) -> Bool {
+        if let v = config["custom-tables"], !v.trimmingCharacters(in: .whitespaces).isEmpty {
+            return true
+        }
+        if let m = maps["custom-tables"], !m.isEmpty {
+            return true
+        }
+        return false
+    }
+
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
@@ -1641,8 +1695,7 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         let key = (config["key"] ?? "").trimmingCharacters(in: .whitespaces)
         let aead = config["aead-method"] ?? "chacha20-poly1305"
         let tableType = config["table-type"] ?? "prefer_entropy"
-        let paddingMin = Int(config["padding-min"] ?? "") ?? 10
-        let paddingMax = Int(config["padding-max"] ?? "") ?? 30
+        let padding = Self.resolvePadding(config)
         let pureDownlink: Bool = config["enable-pure-downlink"] == nil
             ? true : config.bool("enable-pure-downlink")
         let mask = SudokuHTTPMaskConfig(config: config, maps: maps)
@@ -1656,8 +1709,12 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
             error = "sudoku 不支持 aead-method=\(aead)"
         } else if SudokuASCIIMode.parse(tableType) == nil {
             error = "sudoku 不支持 table-type=\(tableType)"
-        } else if paddingMin < 0 || paddingMin > 100 || paddingMax < paddingMin || paddingMax > 100 {
+        } else if padding == nil {
             error = "sudoku 的 padding 必须在 0...100 且 max >= min"
+        } else if Self.hasCustomTables(config, maps: maps) {
+            error = "sudoku 不支持 custom-tables 表轮换"
+        } else if !mask.validMode {
+            error = "sudoku 不支持该 http-mask-mode"
         } else if let bytes = sudokuHexData(key), bytes.count == 64,
                   !SudokuEd25519.isValidSplitKey(key) {
             error = "sudoku 的 64 字节拆分私钥不合法（两半必须 < L）"
@@ -1678,7 +1735,7 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
                 server: server, port: port, key: key,
                 aeadMethod: aead, tableType: tableType,
                 customTable: config["custom-table"] ?? "",
-                paddingMin: paddingMin, paddingMax: paddingMax,
+                paddingMin: padding!.min, paddingMax: padding!.max,
                 pureDownlink: pureDownlink, mask: mask)
         }
     }
@@ -1696,12 +1753,11 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
         let tableType = config["table-type"] ?? "prefer_entropy"
         guard SudokuASCIIMode.parse(tableType) != nil else { return false }
 
-        let paddingMin = Int(config["padding-min"] ?? "") ?? 10
-        let paddingMax = Int(config["padding-max"] ?? "") ?? 30
-        guard paddingMin >= 0, paddingMin <= 100,
-              paddingMax >= paddingMin, paddingMax <= 100 else { return false }
+        guard resolvePadding(config) != nil else { return false }
+        guard !hasCustomTables(config, maps: maps) else { return false }
 
         let mask = SudokuHTTPMaskConfig(config: config, maps: maps)
+        guard mask.validMode else { return false }
         guard mask.validPathRoot else { return false }
         guard SudokuDialer.multiplexSupported(mask.multiplex) else { return false }
 
@@ -1799,7 +1855,7 @@ final class SudokuDialer: ProxyDialer, @unchecked Sendable {
 
     private func dialMultiplex(_ cfg: SudokuClientConfig, host: String, port: UInt16,
                                queue: DispatchQueue) throws -> ProxyStream {
-        let address = SudokuKIPWire.address(host: host, port: port)
+        let address = try SudokuKIPWire.address(host: host, port: port)
         var lastError: Error?
         for _ in 0..<2 {
             let mux = try obtainMux(cfg)

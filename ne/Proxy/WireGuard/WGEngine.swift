@@ -127,7 +127,9 @@ final class WGEngine: TunnelEngine {
     ///     只接受 `system`，其它取值明确拒绝，不静默忽略。
     static func buildPlan(config: [String: Any]) throws -> WGPlan {
         // ---- private key ----
-        guard let privateKeyB64 = config["privateKey"] as? String, !privateKeyB64.isEmpty else {
+        guard let privateKeyB64 = (config["privateKey"] as? String)
+                ?? (config["private-key"] as? String),
+              !privateKeyB64.isEmpty else {
             throw WGConfigError.invalid("缺 privateKey")
         }
         guard let privateHex = hex(fromBase64: privateKeyB64) else {
@@ -157,14 +159,24 @@ final class WGEngine: TunnelEngine {
         }
 
         // ---- 地址 / 路由 / DNS ----
-        let addresses = (config["addresses"] as? [String]) ?? []
+        var addresses = (config["addresses"] as? [String]) ?? []
+        if addresses.isEmpty {
+            if let ip = config["ip"] as? String, !ip.isEmpty {
+                addresses.append(ip.contains("/") ? ip : "\(ip)/32")
+            }
+            if let ip6 = config["ipv6"] as? String, !ip6.isEmpty {
+                addresses.append(ip6.contains("/") ? ip6 : "\(ip6)/128")
+            }
+        }
         guard !addresses.isEmpty else {
             throw WGConfigError.invalid("缺 addresses（本机在该隧道的地址，如 10.0.0.3/32）")
         }
         for cidr in addresses where !isValidCIDR(cidr) {
             throw WGConfigError.invalid("address 不是合法 CIDR: \(cidr)")
         }
-        let routes = (config["allowedIPs"] as? [String]) ?? []
+        let routes = (config["allowedIPs"] as? [String])
+            ?? (config["allowed-ips"] as? [String])
+            ?? []
         guard !routes.isEmpty else {
             throw WGConfigError.invalid("缺 allowedIPs（空值会让隧道接管全部流量却没有任何对端可路由）")
         }
@@ -190,7 +202,7 @@ final class WGEngine: TunnelEngine {
 
         // ---- keepalive：缺省 25（NAT 保活）；显式 0 表示关闭 ----
         var keepalive = 25
-        if let raw = config["persistentKeepalive"] {
+        if let raw = config["persistentKeepalive"] ?? config["persistent-keepalive"] {
             guard let ka = asInt(raw) else {
                 throw WGConfigError.invalid("persistentKeepalive 必须是整数")
             }
@@ -213,7 +225,7 @@ final class WGEngine: TunnelEngine {
         }
 
         // ---- AmneziaWG 混淆参数 ----
-        let amneziaLines = try buildAmneziaLines(config["amnezia"])
+        let amneziaLines = try buildAmneziaLines(config["amnezia"] ?? config["amnezia-wg-option"])
 
         // ---- peers ----
         let rawPeers = (config["peers"] as? [[String: Any]]) ?? []
@@ -291,14 +303,39 @@ final class WGEngine: TunnelEngine {
                 peerUAPI.append(lines.joined(separator: "\n"))
             }
         } else {
-            // 单 peer（旧写法）：peerPublicKey + 全局 allowedIPs。
-            let peerKeyB64 = (config["peerPublicKey"] as? String) ?? ""
+            // 单 peer（旧写法 / mihomo kebab-case）：peerPublicKey/public-key + 全局 allowedIPs。
+            let peerKeyB64 = (config["peerPublicKey"] as? String)
+                ?? (config["public-key"] as? String)
+                ?? (config["publicKey"] as? String) ?? ""
             guard let peerHex = hex(fromBase64: peerKeyB64) else {
                 throw WGConfigError.invalid("缺对端公钥：peerPublicKey 或 peers[] 二选一必填")
             }
             var lines = ["public_key=\(peerHex)"]
+            if let psk = (config["presharedKey"] as? String)
+                ?? (config["pre-shared-key"] as? String)
+                ?? (config["preshared-key"] as? String),
+               !psk.isEmpty {
+                guard let pskHex = hex(fromBase64: psk) else {
+                    throw WGConfigError.invalid("presharedKey 不是 32 字节 base64")
+                }
+                lines.append("preshared_key=\(pskHex)")
+            }
             for cidr in routes { lines.append("allowed_ip=\(cidr)") }
-            let endpoint = (config["endpoint"] as? String) ?? ""
+            var endpoint = (config["endpoint"] as? String) ?? ""
+            if endpoint.isEmpty, let server = config["server"] as? String, !server.isEmpty {
+                let portStr: String
+                if let p = config["port"] as? Int {
+                    portStr = String(p)
+                } else if let p = config["port"] as? String {
+                    portStr = p.trimmingCharacters(in: .whitespaces)
+                } else {
+                    portStr = ""
+                }
+                if !portStr.isEmpty {
+                    let host = server.contains(":") && !server.hasPrefix("[") ? "[\(server)]" : server
+                    endpoint = "\(host):\(portStr)"
+                }
+            }
             if !endpoint.isEmpty {
                 try appendEndpoint(endpoint)
                 lines.append("endpoint=\(endpoint)")
@@ -356,10 +393,15 @@ final class WGEngine: TunnelEngine {
         }
         var out = ""
         var numeric: [String: Int] = [:]
-        // 按 key 排序，保证 UAPI 文本可复现（便于对比/诊断），不影响语义。
-        for key in map.keys.sorted() {
-            guard let value = map[key] else { continue }
-            let s = try amneziaString(key, value)
+        // 按规范化后的 snake_case 排序，保证 kebab-case 与 snake_case 产生一致的 UAPI。
+        var normalizedMap: [String: (rawKey: String, value: Any)] = [:]
+        for (rawKey, value) in map {
+            let norm = rawKey.replacingOccurrences(of: "-", with: "_").lowercased()
+            normalizedMap[norm] = (rawKey, value)
+        }
+        for key in normalizedMap.keys.sorted() {
+            guard let entry = normalizedMap[key] else { continue }
+            let s = try amneziaString(entry.rawKey, entry.value)
             if key == "version" {
                 guard let v = Int(s) else {
                     throw WGConfigError.invalid("amnezia-wg-option.version 必须是整数")
@@ -718,10 +760,15 @@ final class WGEngine: TunnelEngine {
             return String(line.dropFirst(key.count + 1))
         }
         for line in uapi.split(separator: "\n") {
-            if let v = value(line, key: "last_handshake_time_sec") { handshake = Int(v) ?? 0 }
-            else if let v = value(line, key: "rx_bytes") { rx = Int(v) ?? 0 }
-            else if let v = value(line, key: "tx_bytes") { tx = Int(v) ?? 0 }
-            else if let v = value(line, key: "endpoint") { endpoint = v }
+            if let v = value(line, key: "last_handshake_time_sec") {
+                handshake = max(handshake, Int(v) ?? 0)
+            } else if let v = value(line, key: "rx_bytes") {
+                rx += Int(v) ?? 0
+            } else if let v = value(line, key: "tx_bytes") {
+                tx += Int(v) ?? 0
+            } else if let v = value(line, key: "endpoint") {
+                if endpoint.isEmpty { endpoint = v }
+            }
         }
         // 握手是否仍然有效，才是「隧道能不能用」的唯一判据。
         // tx 涨而 rx 不涨 = 对端收不到或回不来；握手不刷新 = 会话已过期。
@@ -863,7 +910,7 @@ final class WGEngine: TunnelEngine {
 
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         // App 侧解析 last_handshake_time_sec / rx_bytes / tx_bytes 的格式不变
-        completion(TsbridgeWgStatus().data(using: .utf8))
+        completion(TsbridgeWgStatusOn(handle).data(using: .utf8))
     }
 
     /// 把 `key=value` 行（UAPI / WgStatsOn 风格）解析成字典。

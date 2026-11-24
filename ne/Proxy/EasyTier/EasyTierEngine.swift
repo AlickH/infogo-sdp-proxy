@@ -49,6 +49,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         magicDNSEnabled ? MeshEngineConfiguration.magicDNSResolver : nil
     }
 
+    private let stateLock = NSLock()
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
     private var lastConfig: [String: Any] = [:]
@@ -78,22 +79,28 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     }
 
     func prepare(config: [String: Any]) {
+        stateLock.lock()
+        prepareLocked(config: config)
+        stateLock.unlock()
+    }
+
+    private func prepareLocked(config: [String: Any]) {
         lastConfig = config
-        virtualIPv4 = Self.hostPart(Self.string(config, "virtualIPv4", "virtual-ipv4"))
-        magicDNSEnabled = Self.bool(config, "magicDNS", "magic-dns")
-        dnsMatchDomain = Self.string(config, "magicDNSZone", "magic-dns-zone")
+        virtualIPv4 = Self.hostPart(Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4"))
+        magicDNSEnabled = Self.bool(config, "magicDNS", "magic-dns", "accept-dns")
+        dnsMatchDomain = Self.string(config, "magicDNSZone", "magic-dns-zone", "tld-dns-zone")
             ?? MeshEngineConfiguration.defaultMagicDNSZone
         dnsServers = magicDNSEnabled ? [MeshEngineConfiguration.magicDNSResolver] : []
 
         var merged: [String] = []
         for raw in Self.stringList(config, "routes")
-            + Self.stringList(config, "advertisedRoutes", "advertised-routes")
+            + Self.stringList(config, "advertisedRoutes", "advertised-routes", "proxy-networks")
             + runtimeRoutes {
             if let cidr = Self.normalizedCIDR(raw), !cidr.contains(":") {
                 merged.append(cidr)
             }
         }
-        if let cidr = Self.normalizedCIDR(Self.string(config, "virtualIPv4", "virtual-ipv4") ?? ""),
+        if let cidr = Self.normalizedCIDR(Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4") ?? ""),
            !cidr.contains(":") {
             merged.append(cidr)
         }
@@ -221,7 +228,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         let networkSecret = Self.string(config, "networkSecret", "network-secret") ?? ""
         guard !networkName.isEmpty, !networkSecret.isEmpty else { return nil }
 
-        var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4")
+        var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4")
         if virtualIPv4 == nil {
             virtualIPv4 = Self.defaultVirtualIPv4(seed: networkName + networkSecret,
                                                   deviceSeed: deviceSeed)
@@ -243,7 +250,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             peers: Self.stringList(config, "peers"),
             listeners: listeners,
             mappedListeners: Self.stringList(config, "mappedListeners", "mapped-listeners"),
-            advertisedRoutes: Self.stringList(config, "advertisedRoutes", "advertised-routes"),
+            advertisedRoutes: Self.stringList(config, "advertisedRoutes", "advertised-routes", "proxy-networks"),
             exitNodes: Self.stringList(config, "exitNodes", "exit-nodes"),
             enableExitNode: Self.bool(config, "enableExitNode", "enable-exit-node"),
             mtu: Self.int(config, "mtu") ?? 1380,
@@ -251,15 +258,15 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             p2pOnly: Self.bool(config, "p2pOnly", "p2p-only"),
             disableUDPHolePunching: Self.bool(config, "disableUDPHolePunching",
                                               "disable-udp-hole-punching"),
-            magicDNS: Self.bool(config, "magicDNS", "magic-dns"),
-            magicDNSZone: Self.string(config, "magicDNSZone", "magic-dns-zone")
+            magicDNS: Self.bool(config, "magicDNS", "magic-dns", "accept-dns"),
+            magicDNSZone: Self.string(config, "magicDNSZone", "magic-dns-zone", "tld-dns-zone")
                 ?? MeshEngineConfiguration.defaultMagicDNSZone,
             stunServers: Self.stringList(config, "stunServers", "stun-servers").isEmpty
                 ? Self.defaultSTUNServers
                 : Self.stringList(config, "stunServers", "stun-servers"),
             secureMode: Self.bool(config, "secureMode", "secure-mode"),
             secureModePrivateKey: Self.string(config, "secureModePrivateKey",
-                                              "secure-mode-private-key"),
+                                              "secure-mode-private-key", "local-private-key"),
             enableKCPProxy: Self.bool(config, "enableKCPProxy", "enable-kcp-proxy"),
             disableKCPInput: Self.bool(config, "disableKCPInput", "disable-kcp-input"),
             disableRelayKCP: Self.bool(config, "disableRelayKCP", "disable-relay-kcp")
@@ -273,9 +280,10 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
             return
         }
         var discovered: [String] = []
+        var discoveredIPv4: String?
         if let ipv4 = snapshot.myNodeInfo?.virtualIPv4 {
             let address = Self.ipv4String(ipv4.address)
-            virtualIPv4 = address
+            discoveredIPv4 = address
             discovered.append("\(address)/\(ipv4.networkLength)")
         }
         for route in snapshot.routes {
@@ -290,8 +298,11 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
                 }
             }
         }
+        stateLock.lock()
+        if let discoveredIPv4 { virtualIPv4 = discoveredIPv4 }
         runtimeRoutes = discovered
-        prepare(config: lastConfig)
+        prepareLocked(config: lastConfig)
+        stateLock.unlock()
     }
 
     // MARK: - 工具
@@ -335,11 +346,13 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
         return nil
     }
 
-    private static func bool(_ config: [String: Any], _ camel: String, _ hyphen: String) -> Bool {
-        if let value = config[camel] as? Bool { return value }
-        if let value = config[hyphen] as? Bool { return value }
-        if let value = config[camel] as? String { return value.lowercased() == "true" }
-        if let value = config[hyphen] as? String { return value.lowercased() == "true" }
+    private static func bool(_ config: [String: Any], _ keys: String...) -> Bool {
+        for key in keys {
+            if let value = config[key] as? Bool { return value }
+            if let value = config[key] as? String, !value.isEmpty {
+                return value.lowercased() == "true"
+            }
+        }
         return false
     }
 

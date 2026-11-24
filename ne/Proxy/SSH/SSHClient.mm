@@ -193,6 +193,7 @@ static void *SSHClientThreadMain(void *context);
 
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
                 pthread_attr_setstacksize(&attr, SSHThreadStackSize);
                 void *context = (__bridge_retained void *)self;
                 int rc = pthread_create(&_thread, &attr, SSHClientThreadMain, context);
@@ -259,8 +260,8 @@ static void *SSHClientThreadMain(void *context);
     NSError *failure = nil;
     {
         std::lock_guard<std::mutex> guard(_mutex);
-        if (_finished || _cancelled) {
-            failure = SSHError(@"SSH 连接已关闭");
+        if (_cancelled) {
+            failure = SSHError(@"SSH 连接已取消");
         } else if (_inbox.length > 0) {
             NSUInteger take = MIN(maximumLength, _inbox.length);
             data = [_inbox subdataWithRange:NSMakeRange(0, take)];
@@ -269,6 +270,8 @@ static void *SSHClientThreadMain(void *context);
             [self wakeIOLocked];
         } else if (_eofReceived) {
             eof = YES;
+        } else if (_finished) {
+            failure = SSHError(@"SSH 连接已关闭");
         } else if (_pendingReceive != nil) {
             failure = SSHError(@"SSH 同时只能有一个未完成的 receive");
         } else {
@@ -726,11 +729,9 @@ static void *SSHClientThreadMain(void *context) {
                     (_outgoing.length > 0 || (_sendEOFRequested && !_sentEOF)) &&
                     (_blockDirections & LIBSSH2_SESSION_BLOCK_INBOUND) != 0;
 
-                if (!_eofReceived) {
-                    wantRead = _pendingReceive != nil ||
-                               _inbox.length < SSHInboxHighWatermark ||
-                               needReadToUnblockWrite;
-                }
+                wantRead = (!_eofReceived && (_pendingReceive != nil ||
+                                              _inbox.length < SSHInboxHighWatermark)) ||
+                           needReadToUnblockWrite;
                 wantWrite = _outgoing.length > 0 || (_sendEOFRequested && !_sentEOF);
                 if ((_blockDirections & LIBSSH2_SESSION_BLOCK_INBOUND) != 0 &&
                     (_blockDirections & LIBSSH2_SESSION_BLOCK_OUTBOUND) == 0) {
@@ -768,6 +769,18 @@ static void *SSHClientThreadMain(void *context) {
 
             if (wakeIndex >= 0 && (fds[wakeIndex].revents & POLLIN)) {
                 [self drainWake];
+                BOOL shouldDrain = NO;
+                {
+                    std::lock_guard<std::mutex> guard(_mutex);
+                    shouldDrain = !_cancelled && !_eofReceived &&
+                                  (_pendingReceive != nil || _inbox.length < SSHInboxHighWatermark);
+                }
+                if (shouldDrain) {
+                    NSError *readError = [self readAvailableWithSession:session
+                                                                channel:channel
+                                                                 buffer:readBuffer];
+                    if (readError) return readError;
+                }
             }
 
             if (socketIndex >= 0) {
@@ -781,15 +794,30 @@ static void *SSHClientThreadMain(void *context) {
                                                                  buffer:readBuffer];
                     if (readError) return readError;
                 }
-                if (revents & POLLOUT) {
+                BOOL hasPendingWrite = NO;
+                {
+                    std::lock_guard<std::mutex> guard(_mutex);
+                    hasPendingWrite = _outgoing.length > 0;
+                }
+                if ((revents & POLLOUT) || ((revents & POLLIN) && hasPendingWrite)) {
                     NSError *writeError = [self writeAvailableWithSession:session
                                                                   channel:channel];
                     if (writeError) return writeError;
                 }
-                if (revents & (POLLHUP | POLLERR)) {
-                    // 通道 EOF 之后传输层断开，写侧也不可能再工作；按连接
-                    // 失败处理，让转发层收尾。正常半关闭不会走到这里。
+                if (revents & POLLERR) {
                     return SSHError(@"SSH 连接已断开");
+                }
+                if (revents & POLLHUP) {
+                    // 读尽缓冲后再判定：若已收到通道 EOF 或无更多可读数据，仅标记 EOF
+                    // 保留 _inbox 让调用方排空，不把正常 POLLIN|POLLHUP 当成硬错。
+                    BOOL isEOF = NO;
+                    {
+                        std::lock_guard<std::mutex> guard(_mutex);
+                        isEOF = _eofReceived;
+                    }
+                    if (!isEOF && !(revents & POLLIN)) {
+                        [self markEOF];
+                    }
                 }
             }
 
@@ -830,7 +858,6 @@ static void *SSHClientThreadMain(void *context) {
 
         ssize_t n = libssh2_channel_read(channel, (char *)buffer.mutableBytes, want);
         if (n > 0) {
-            _blockDirections = 0;
             [self deliverReadData:buffer.bytes length:(NSUInteger)n];
             continue;
         }
@@ -839,7 +866,6 @@ static void *SSHClientThreadMain(void *context) {
             return nil;
         }
         if (n == LIBSSH2_ERROR_EAGAIN) {
-            _blockDirections = libssh2_session_block_directions(session);
             return nil;
         }
         if (libssh2_channel_eof(channel)) {

@@ -21,11 +21,13 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
         if isClosed { return nil }
-        guard let frame = TrojanUDPFrame.encode(host: host, port: port, payload: payload) else {
+        guard let frames = TrojanUDPFrame.encodeFrames(host: host, port: port, payload: payload) else {
             return DialerError.badConfig("Trojan UDP 目标地址过长")
         }
-        stream.send(frame) { [weak self] error in
-            if error != nil { self?.close() }
+        for frame in frames {
+            stream.send(frame) { [weak self] error in
+                if error != nil { self?.close() }
+            }
         }
         return nil
     }
@@ -55,20 +57,29 @@ final class TrojanUDPTransport: UDPFlowTransport, @unchecked Sendable {
         if isClosed { return }
         stream.receive(maximumLength: 16 * 1024) { [weak self] data, isDone, error in
             guard let self else { return }
-            if error != nil || isDone {
-                self.close()
-                return
-            }
+            var malformed = false
             if let data, !data.isEmpty {
                 self.lock.lock()
                 self.buffer.append(data)
-                while let frame = TrojanUDPFrame.parse(&self.buffer) {
-                    let address = frame.host.contains(":") ? "[\(frame.host)]:\(frame.port)"
-                                                            : "\(frame.host):\(frame.port)"
-                    self.replies.append((frame.payload, address))
-                    self.semaphore.signal()
+                loop: while true {
+                    switch TrojanUDPFrame.parseResult(&self.buffer) {
+                    case .frame(let host, let port, let payload):
+                        let address = host.contains(":") ? "[\(host)]:\(port)"
+                                                         : "\(host):\(port)"
+                        self.replies.append((payload, address))
+                        self.semaphore.signal()
+                    case .needMore:
+                        break loop
+                    case .malformed:
+                        malformed = true
+                        break loop
+                    }
                 }
                 self.lock.unlock()
+            }
+            if malformed || error != nil || isDone {
+                self.close()
+                return
             }
             self.readNext()
         }

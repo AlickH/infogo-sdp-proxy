@@ -223,7 +223,7 @@ enum SudokuEd25519 {
 
     static func scalarMultBase(_ scalar: [UInt8]) -> Point {
         var result = identity
-        for bit in stride(from: 252, through: 0, by: -1) {
+        for bit in stride(from: 255, through: 0, by: -1) {
             result = pointDouble(result)
             if (scalar[bit / 8] >> UInt8(bit % 8)) & 1 == 1 {
                 result = pointAdd(result, basePoint)
@@ -307,6 +307,67 @@ enum SudokuEd25519 {
             }
         }
         return wordsToBytes(sum)
+    }
+
+    private static let dConst: Fe = mul(twoD, invert(two))
+    private static let sqrtM1: Fe = {
+        // (p - 1) / 4 = 2^253 - 5
+        var exp = [UInt8](repeating: 0xFF, count: 32)
+        exp[0] = 0xFB
+        exp[31] = 0x1F
+        return pow(two, exponent: exp)
+    }()
+    private static let pMinus5Div8: [UInt8] = {
+        // (p - 5) / 8 = 2^252 - 3
+        var exp = [UInt8](repeating: 0xFF, count: 32)
+        exp[0] = 0xFD
+        exp[31] = 0x0F
+        return exp
+    }()
+
+    /// 检查 32 字节是否是合法的 Ed25519 压缩点（等价于 edwards25519.Point.SetBytes）。
+    static func isValidCompressedPoint(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 32 else { return false }
+        let sign = (bytes[31] >> 7) & 1
+        var yBytes = bytes
+        yBytes[31] &= 0x7F
+        // 检查 y < p = 2^255 - 19（规范编码）
+        let isMaxHigh = yBytes[31] == 0x7F && yBytes[1..<31].allSatisfy { $0 == 0xFF }
+        if isMaxHigh && yBytes[0] >= 0xED { return false }
+
+        let y = feFromLE32(yBytes)
+        let y2 = square(y)
+        let u = sub(y2, one)
+        let v = add(mul(dConst, y2), one)
+
+        // 候选平方根 x = u * v^3 * (u * v^7)^((p - 5) / 8)
+        let v2 = square(v)
+        let v3 = mul(v2, v)
+        let v7 = mul(square(v3), v)
+        let uv7 = mul(u, v7)
+        let uv3 = mul(u, v3)
+        var x = mul(uv3, pow(uv7, exponent: pMinus5Div8))
+
+        let check1 = feToLE32(sub(mul(v, square(x)), u))
+        if check1.contains(where: { $0 != 0 }) {
+            x = mul(x, sqrtM1)
+            let check2 = feToLE32(sub(mul(v, square(x)), u))
+            if check2.contains(where: { $0 != 0 }) {
+                return false
+            }
+        }
+        let xBytes = feToLE32(x)
+        if xBytes.allSatisfy({ $0 == 0 }) && sign == 1 {
+            return false
+        }
+        return true
+    }
+
+    /// 32 字节私钥标量（小端）→ 32 字节压缩公钥（hex）。
+    static func publicKey(fromScalar bytes: [UInt8]) -> String? {
+        guard bytes.count == 32 else { return nil }
+        let point = scalarMultBase(bytes)
+        return encode(point).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: 对外

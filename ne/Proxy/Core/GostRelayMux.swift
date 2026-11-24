@@ -66,6 +66,12 @@ final class GostRelayMuxSession: @unchecked Sendable {
         readNext()
     }
 
+    deinit {
+        keepAlive?.cancel()
+        keepAlive = nil
+        stream.cancel()
+    }
+
     var isClosed: Bool {
         lock.lock(); defer { lock.unlock() }
         return closed
@@ -78,6 +84,7 @@ final class GostRelayMuxSession: @unchecked Sendable {
 
     /// 开一条逻辑流。成功回调在会话传入的 queue 上。
     func openStream(queue: DispatchQueue,
+                    ownsSession: Bool = false,
                     completion: @escaping @Sendable (Result<GostRelayMuxStream, Error>) -> Void) {
         let sid: UInt32
         lock.lock()
@@ -89,7 +96,7 @@ final class GostRelayMuxSession: @unchecked Sendable {
         }
         nextStreamID += 2
         sid = nextStreamID
-        let muxStream = GostRelayMuxStream(id: sid, session: self)
+        let muxStream = GostRelayMuxStream(id: sid, session: self, ownsSession: ownsSession)
         streams[sid] = muxStream
         lock.unlock()
 
@@ -297,6 +304,7 @@ final class GostRelayMuxSession: @unchecked Sendable {
 final class GostRelayMuxStream: ProxyStream, @unchecked Sendable {
     let id: UInt32
     private let session: GostRelayMuxSession
+    private let ownsSession: Bool
 
     private let lock = NSLock()
     private var buffer = Data()
@@ -308,9 +316,16 @@ final class GostRelayMuxStream: ProxyStream, @unchecked Sendable {
 
     var onFailure: ((Error) -> Void)?
 
-    init(id: UInt32, session: GostRelayMuxSession) {
+    init(id: UInt32, session: GostRelayMuxSession, ownsSession: Bool = false) {
         self.id = id
         self.session = session
+        self.ownsSession = ownsSession
+    }
+
+    deinit {
+        if ownsSession {
+            session.close()
+        }
     }
 
     // MARK: ProxyStream
@@ -403,6 +418,9 @@ final class GostRelayMuxStream: ProxyStream, @unchecked Sendable {
             session.enqueue(GostRelayMuxSession.finFrame(id: id))
         }
         session.removeStream(id)
+        if ownsSession {
+            session.close()
+        }
     }
 
     // MARK: 会话投递

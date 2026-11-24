@@ -146,6 +146,7 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     /// identityPSK + salt)。
     private func identityHeaders(salt: Data) -> Data? {
         guard psks.count > 1 else { return Data() }
+        guard case .aesGCM = method.cipher else { return nil }
         var out = Data()
         for i in 0..<(psks.count - 1) {
             var material = psks[i]
@@ -276,12 +277,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 }
             }
         case .payload(let n):
-            if n == 0 {
-                state = .length
-                reading = false
-                pump()
-                return
-            }
+            // SIP022：即使 n == 0 也必须读取 16 字节 AEAD tag 并调用 open 递增 recvNonce，
+            // 否则后续块 nonce 与流边界永久失步。
             beginRead(n + method.cipher.tagLength) { [weak self] result in
                 guard let self else { return }
                 switch result {
@@ -292,7 +289,10 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                     self.deliver()
                 case .success(.some(let sealed)):
                     do {
-                        self.inbound.append(try self.open(sealed))
+                        let plain = try self.open(sealed)
+                        if !plain.isEmpty {
+                            self.inbound.append(plain)
+                        }
                         self.state = .length
                         self.deliver()
                         self.pump()
@@ -474,6 +474,7 @@ enum Shadowsocks2022Method {
     func decodePSKs(_ text: String) -> [Data]? {
         let parts = text.split(separator: ":", omittingEmptySubsequences: false)
         guard !parts.isEmpty else { return nil }
+        if self == .chacha20poly1305 && parts.count > 1 { return nil }
         var out: [Data] = []
         for part in parts {
             var s = String(part).trimmingCharacters(in: .whitespacesAndNewlines)

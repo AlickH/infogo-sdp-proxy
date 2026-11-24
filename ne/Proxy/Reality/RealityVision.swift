@@ -155,6 +155,11 @@ final class RealityVision: @unchecked Sendable {
     private func frameOutbound(_ data: [UInt8]) -> (Data, Bool) {
         var out: [UInt8] = []
         var offset = 0
+        // 整段若是完整的 TLS 1.3 ApplicationData 记录（含 >8171B 需分片发送的大记录），
+        // 在最后一个分片处触发 CommandPaddingDirect / CommandPaddingEnd。
+        let wholeIsCompleteAppData = data.count >= 6
+            && data[0] == 0x17 && data[1] == 0x03 && data[2] == 0x03
+            && isCompleteRecord(data)
         while offset < data.count {
             let end = min(offset + Self.maxChunk, data.count)
             let chunk = Array(data[offset..<end])
@@ -162,18 +167,23 @@ final class RealityVision: @unchecked Sendable {
             let isLast = offset >= data.count
 
             filterTLS(chunk)
-            // xray：longPadding = trafficState.IsTLS；内容不足 900 字节才补长 padding
+            // xray/mihomo：contentLen >= 900 时 padding 必须为 0（不超过 8192B 单块上限）；
+            // 仅 contentLen < 900 时按 Vision 规则添加长/短 padding。
             let longPadding = isTLS
             var padding: Int
-            if longPadding, chunk.count < Self.longPaddingThreshold {
+            if chunk.count >= Self.longPaddingThreshold {
+                padding = 0
+            } else if longPadding {
                 padding = Int.random(in: 0..<Self.longPaddingRandom) + Self.longPaddingBase - chunk.count
             } else {
                 padding = Int.random(in: 0..<Self.shortPaddingRandom)
             }
             var command: UInt8 = 0x00
             var stopPadding = false
-            if isTLS, chunk.count >= 6, chunk[0] == 0x17, chunk[1] == 0x03, chunk[2] == 0x03,
-               isCompleteRecord(chunk) {
+            let chunkIsCompleteAppData = chunk.count >= 6
+                && chunk[0] == 0x17 && chunk[1] == 0x03 && chunk[2] == 0x03
+                && isCompleteRecord(chunk)
+            if isTLS, (chunkIsCompleteAppData || wholeIsCompleteAppData) {
                 if isLast {
                     command = enableXtls ? 0x02 : 0x01
                 }
@@ -306,7 +316,12 @@ final class RealityVision: @unchecked Sendable {
             return
         }
         if !uuidChecked {
-            guard frame.count >= 16 else { return }
+            guard frame.count >= 16 else {
+                if innerEOF && !frame.isEmpty {
+                    failRead(DialerError.transport("reality vision UUID 截断（剩余 \(frame.count)B）"))
+                }
+                return
+            }
             if Array(frame.prefix(16)) != Array(userUUID.prefix(16)) {
                 let got = frame.prefix(32).map { String(format: "%02x", $0) }.joined()
                 let want = userUUID.map { String(format: "%02x", $0) }.joined()
@@ -318,10 +333,19 @@ final class RealityVision: @unchecked Sendable {
         }
         while frame.count >= 5 {
             let command = frame[0]
+            guard command == 0x00 || command == 0x01 || command == 0x02 else {
+                failRead(DialerError.transport("reality vision 未知命令：\(command)"))
+                return
+            }
             let contentLen = Int(frame[1]) << 8 | Int(frame[2])
             let paddingLen = Int(frame[3]) << 8 | Int(frame[4])
             let total = 5 + contentLen + paddingLen
-            guard frame.count >= total else { return }
+            guard frame.count >= total else {
+                if innerEOF {
+                    failRead(DialerError.transport("reality vision 帧载荷截断（需要 \(total)B，剩余 \(frame.count)B）"))
+                }
+                return
+            }
             let content = Array(frame[5..<(5 + contentLen)])
             if Self.debug {
                 print("[vision] rx block cmd=\(command) content=\(contentLen) padding=\(paddingLen)")
@@ -349,6 +373,9 @@ final class RealityVision: @unchecked Sendable {
                 return
             }
         }
+        if innerEOF && !frame.isEmpty {
+            failRead(DialerError.transport("reality vision 帧头截断（剩余 \(frame.count)B）"))
+        }
     }
 
     // MARK: - 内层 TLS 识别（xray proxy.XtlsFilterTls 的移植）
@@ -356,24 +383,37 @@ final class RealityVision: @unchecked Sendable {
     private static let tlsClientHelloPrefix: [UInt8] = [0x16, 0x03]
     private static let tlsServerHelloPrefix: [UInt8] = [0x16, 0x03, 0x03]
     private static let tls13SupportedVersions: [UInt8] = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]
+    /// 允许切换 Vision Direct 的 TLS 1.3 套件白名单（排除 0 与 0x1305 TLS_AES_128_CCM_8_SHA256）。
+    private static let tls13DirectCiphers: Set<UInt16> = [0x1301, 0x1302, 0x1303, 0x1304]
 
     private func filterTLS(_ data: [UInt8]) {
         guard numberOfPacketToFilter > 0 else { return }
         numberOfPacketToFilter -= 1
         if data.count >= 6 {
-            let start = Array(data[0..<6])
-            if Array(start.prefix(3)) == Self.tlsServerHelloPrefix, start[5] == 0x02 {
-                remainingServerHello = (Int(start[3]) << 8 | Int(start[4])) + 5
+            // 在缓冲中查找 ServerHello（通常位于偏移 0，也兼容前置记录合并场景）。
+            var shOffset: Int?
+            var pos = 0
+            while pos + 6 <= data.count {
+                if data[pos] == 0x16 && data[pos + 1] == 0x03 && data[pos + 2] == 0x03
+                    && data[pos + 5] == 0x02 {
+                    shOffset = pos
+                    break
+                }
+                pos += 1
+            }
+            if let off = shOffset {
+                let slice = off == 0 ? data : Array(data[off...])
+                remainingServerHello = (Int(slice[3]) << 8 | Int(slice[4])) + 5
                 isTLS12orAbove = true
                 isTLS = true
-                if data.count >= 79, remainingServerHello >= 79 {
-                    let sessionIdLen = Int(data[43])
+                if slice.count >= 79, remainingServerHello >= 79 {
+                    let sessionIdLen = Int(slice[43])
                     let cipherOffset = 43 + sessionIdLen + 1
-                    if cipherOffset + 1 < data.count {
-                        cipher = UInt16(data[cipherOffset]) << 8 | UInt16(data[cipherOffset + 1])
+                    if cipherOffset + 1 < slice.count {
+                        cipher = UInt16(slice[cipherOffset]) << 8 | UInt16(slice[cipherOffset + 1])
                     }
                 }
-            } else if Array(start.prefix(2)) == Self.tlsClientHelloPrefix, start[5] == 0x01 {
+            } else if data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01 {
                 isTLS = true
             }
         }
@@ -381,8 +421,8 @@ final class RealityVision: @unchecked Sendable {
             let end = min(remainingServerHello, data.count)
             remainingServerHello -= data.count
             if contains(data, Self.tls13SupportedVersions, limit: end) {
-                // TLS_AES_128_CCM_8_SHA256 不支持 direct
-                if cipher != 0x1305 { enableXtls = true }
+                // 仅当套件在已知 TLS 1.3 白名单内时才启用 Direct（避免 cipher == 0 或 0x1305 误开）。
+                if Self.tls13DirectCiphers.contains(cipher) { enableXtls = true }
                 numberOfPacketToFilter = 0
                 return
             } else if remainingServerHello <= 0 {

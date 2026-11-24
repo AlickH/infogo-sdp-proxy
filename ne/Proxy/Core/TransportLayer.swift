@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 传输层选择：纯 TCP/TLS、WebSocket、gRPC 或 HTTP/2。
@@ -70,11 +71,17 @@ enum TransportLayer {
         let boring = tls.needsBoringTLS
         let fingerprintText = tls.fingerprint
         let nameCert = tls.nameCertVerify
-        let echLength = tls.echConfigList?.count ?? 0
-        let certLength = tls.clientCertificatePEM.utf8.count
+        let echDigest = tls.echConfigList.flatMap { $0.isEmpty ? nil : sha256Hex($0) } ?? "none"
+        let certDigest = tls.clientCertificatePEM.isEmpty
+            ? "none"
+            : sha256Hex(Data(tls.clientCertificatePEM.utf8))
         return "\(server):\(port)|\(serverName)|skip=\(skip)|alpn=\(alpn)"
             + "|boring=\(boring)|fp=\(fingerprintText)|name=\(nameCert)"
-            + "|ech=\(echLength)|cert=\(certLength)"
+            + "|ech=\(echDigest)|cert=\(certDigest)"
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private static let grpcPoolLock = NSLock()

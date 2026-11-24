@@ -263,6 +263,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
     /// 每个包号空间最老的未确认包号。包号按发送顺序单调递增、发送时刻也随包号
     /// 单调不减，所以「最老的未确认包」就是仍存在的最小包号，定时器只要看它。
     private var oldestSentNumber: [QUICPacketSpace: UInt64] = [:]
+    /// 每个包号空间收到的最大已确认包号（RFC 9002 §6.1）。
+    private var largestAckedPacketNumber: [QUICPacketSpace: UInt64] = [:]
+    /// 每个包号空间最近一次发出 ack-eliciting 包的时间（RFC 9002 §6.2.1 PTO 基准）。
+    private var lastAckElicitingTime: [QUICPacketSpace: Double] = [:]
 
     private var smoothedRTT = 0.1
     private var rttVariance = 0.05
@@ -304,6 +308,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private var peerOpenedStreamsBidi: UInt64 = 0
     private var peerOpenedStreamsUni: UInt64 = 0
     private var receivedDataTotal: UInt64 = 0
+    private var consumedDataTotal: UInt64 = 0
+    private var streamsBlockedBidiSentAt: UInt64?
+    private var streamsBlockedUniSentAt: UInt64?
     private var flowControlDirty = false
     private var pendingControlFrames: [QUICFrame] = []
     private var pendingReliableControls: [QUICFrame] = []
@@ -690,6 +697,43 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
+    /// 握手/协商完成后动态切换拥塞控制器（Hysteria2 `hysteria-cc-rx`、ShadowQUIC Brutal `0xff`）。
+    func switchCongestionControl(to kind: QUICCongestionControlKind,
+                                 brutalTXBitsPerSecond: UInt64 = 0) {
+        onQueue {
+            if kind == .brutal {
+                let effectiveBits = brutalTXBitsPerSecond > 0
+                    ? brutalTXBitsPerSecond : self.configuration.brutalTXRate
+                guard effectiveBits > 0 else { return }
+                if let brutal = self.congestionControl as? QUICBrutalCongestionControl {
+                    brutal.updateRate(bytesPerSecond: Double(effectiveBits) / 8)
+                    self.syncCongestionStats()
+                    self.sendPending()
+                    self.scheduleTimer()
+                    return
+                }
+                let next = self.makeCongestionControl(kind: .brutal,
+                                                      brutalTXBitsPerSecond: effectiveBits)
+                if !self.minRTT.isInfinite && self.smoothedRTT > 0 {
+                    next.onRTTUpdate(smoothedRTT: self.smoothedRTT)
+                }
+                self.congestionControl = next
+                self.syncCongestionStats()
+                self.sendPending()
+                self.scheduleTimer()
+                return
+            }
+            let next = self.makeCongestionControl(kind: kind, brutalTXBitsPerSecond: 0)
+            if !self.minRTT.isInfinite && self.smoothedRTT > 0 {
+                next.onRTTUpdate(smoothedRTT: self.smoothedRTT)
+            }
+            self.congestionControl = next
+            self.syncCongestionStats()
+            self.sendPending()
+            self.scheduleTimer()
+        }
+    }
+
     // MARK: - 队列工具
 
     private func onQueue(_ body: @escaping () -> Void) {
@@ -958,7 +1002,6 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func handleRetireConnectionID(_ sequence: UInt64) {
         qlog?.event("transport:retire_connection_id_received",
                     ["sequence": sequence])
-        guard sequence != 0 else { return }
         localConnectionIDs.removeValue(forKey: sequence)
         issueLocalConnectionIDs()
     }
@@ -993,6 +1036,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         QUICFrame.pathChallenge(migration.challenge).append(to: &writer)
         let number = nextPacketNumber[.application] ?? 0
         nextPacketNumber[.application] = number + 1
+        // RFC 9000 §8.2.1：PATH_CHALLENGE 所在数据报必须至少 1200 字节。
+        let overhead = 1 + migration.connectionID.count + 2 + write.tagLength
+        let minPayload = max(0, 1200 - overhead)
+        if writer.bytes.count < minPayload {
+            QUICFrame.padding(minPayload - writer.bytes.count).append(to: &writer)
+        }
         let bytes = QUICPacketCodec.buildShort(
             destinationConnectionID: migration.connectionID,
             packetNumber: number, frames: writer.bytes, keys: write,
@@ -1006,6 +1055,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         migration.nextChallengeAt = SwiftQUICConnection.now() + 0.5
         qlog?.event("connectivity:path_challenge_sent", [
             "new_cid_sequence": migration.connectionIDSequence.map { Int($0) } ?? -1,
+            "size": bytes.count,
         ])
         scheduleTimer()
     }
@@ -1016,8 +1066,15 @@ final class SwiftQUICConnection: @unchecked Sendable {
         QUICFrame.pathResponse(data).append(to: &writer)
         let number = nextPacketNumber[.application] ?? 0
         nextPacketNumber[.application] = number + 1
+        let dcid = serverConnectionID ?? destinationConnectionID
+        // RFC 9000 §8.2.2：PATH_RESPONSE 所在数据报必须至少 1200 字节。
+        let overhead = 1 + dcid.count + 2 + write.tagLength
+        let minPayload = max(0, 1200 - overhead)
+        if writer.bytes.count < minPayload {
+            QUICFrame.padding(minPayload - writer.bytes.count).append(to: &writer)
+        }
         let bytes = QUICPacketCodec.buildShort(
-            destinationConnectionID: serverConnectionID ?? destinationConnectionID,
+            destinationConnectionID: dcid,
             packetNumber: number, frames: writer.bytes, keys: write,
             keyPhase: applicationWritePhase)
         // PATH_RESPONSE 必须走收到 PATH_CHALLENGE 的那条路径。
@@ -1133,7 +1190,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func makeCongestionControl() -> QUICCongestionControl {
-        switch configuration.congestionControl {
+        makeCongestionControl(kind: configuration.congestionControl,
+                              brutalTXBitsPerSecond: configuration.brutalTXRate)
+    }
+
+    private func makeCongestionControl(kind: QUICCongestionControlKind,
+                                       brutalTXBitsPerSecond: UInt64) -> QUICCongestionControl {
+        switch kind {
         case .newReno:
             return QUICNewRenoCongestionControl(
                 initialCongestionWindow: configuration.initialCongestionWindow)
@@ -1146,7 +1209,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .brutal:
             // 配置用 bit/s，算法内部用字节/秒。
             return QUICBrutalCongestionControl(
-                bytesPerSecond: Double(configuration.brutalTXRate) / 8,
+                bytesPerSecond: Double(brutalTXBitsPerSecond) / 8,
                 initialCongestionWindow: configuration.initialCongestionWindow)
         }
     }
@@ -1181,6 +1244,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         peerTransportParameters = cached
         peerMaxData = cached.initialMaxData
         peerMaxStreamsBidi = cached.initialMaxStreamsBidi
+        peerMaxStreamsUni = cached.initialMaxStreamsUni
+        peerMaxDatagramFrameSize = cached.maxDatagramFrameSize
         maxAckDelay = Double(cached.maxAckDelay) / 1000
         qlog?.event("connectivity:session_resumption_loaded", [
             "session_bytes": entry.session.count,
@@ -1203,7 +1268,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     serverName: key.serverName)
     }
 
-    /// 服务端拒绝 0-RTT：丢弃已发的 0-RTT 包，把流数据排回重传队列，
+    /// 服务端拒绝 0-RTT：丢弃已发的 0-RTT 包，把流数据回退到正常发送队列（受新 1-RTT 流控约束），
     /// 重置 TLS 后按 1-RTT 继续握手并重发。
     private func handleEarlyDataRejection() {
         stats.earlyDataRejected = true
@@ -1214,24 +1279,33 @@ final class SwiftQUICConnection: @unchecked Sendable {
             releasedBytes += packet.size
             for frame in packet.frames {
                 switch frame {
-                case .stream(let id, let offset, let length, let fin):
-                    guard let stream = streams[id] else { continue }
-                    if fin { stream.finSent = false }
-                    if length > 0 {
-                        stream.retransmit.append(
-                            offset..<(offset + UInt64(length)))
-                    }
+                case .stream:
+                    break
                 case .control:
                     flowControlDirty = true
+                case .reliableControl(let ctrl):
+                    enqueueReliableControl(ctrl)
                 case .datagram:
                     stats.datagramsDropped += 1
-                case .crypto, .ping, .reliableControl:
+                case .crypto, .ping:
                     break
                 }
             }
         }
+        // RFC 9000 §7.4.1：0-RTT 被拒后服务端可能给更小的 1-RTT limits，
+        // 必须回退 sentOffset 走正常发送路径，而不是塞进绕过流控的 retransmit。
+        for stream in streams.values {
+            stream.sentOffset = stream.sendBaseOffset
+            stream.retransmit.removeAll()
+            stream.finSent = false
+            stream.streamDataBlockedSentAt = nil
+        }
+        streamsBlockedBidiSentAt = nil
+        streamsBlockedUniSentAt = nil
         sentPackets[.application] = [:]
         oldestSentNumber[.application] = nil
+        largestAckedPacketNumber[.application] = nil
+        lastAckElicitingTime[.application] = nil
         bytesInFlight = max(0, bytesInFlight - releasedBytes)
         ackStates[.application] = QUICAckState()
         guard let tls else { return }
@@ -1281,6 +1355,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                      .application: QUICAckState()]
         sentPackets = [.initial: [:], .handshake: [:], .application: [:]]
         oldestSentNumber = [:]
+        largestAckedPacketNumber = [:]
+        lastAckElicitingTime = [:]
         bytesInFlight = 0
         pendingLossCount = 0
         pendingLossBytes = 0
@@ -1454,7 +1530,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     datagram: bytes, offset: offset,
                     destinationConnectionIDLength: sourceConnectionID.count)
             } catch {
-                fail(.protocolViolation("\(error)"), code: .frameEncodingError)
+                // RFC 9000 §10.2.1：未认证或畸形 UDP 包静默丢弃，不终止活跃连接。
+                qlog?.event("transport:packet_dropped", ["reason": "parse_header"])
                 return
             }
             switch header.kind {
@@ -1478,11 +1555,11 @@ final class SwiftQUICConnection: @unchecked Sendable {
             }
             if case .short = header.kind {
                 if let decrypted = decryptApplicationPacket(header: header) {
-                    processPacket(decrypted, space: .application, from: path)
                     if pendingPeerKeyUpdate {
                         pendingPeerKeyUpdate = false
-                        performKeyUpdate()
+                        switchWriteKeysForPeerUpdate()
                     }
+                    processPacket(decrypted, space: .application, from: path)
                 } else {
                     log("decrypt failed pn-space=application size=\(header.bytes.count)")
                 }
@@ -1493,11 +1570,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
             switch header.kind {
             case .long(.initial):
                 space = .initial
-                guard let read = initialKeys?.read else { return }
+                guard let read = initialKeys?.read else {
+                    offset += header.bytes.count
+                    continue
+                }
                 key = read
             case .long(.handshake):
                 space = .handshake
-                guard let read = handshakeKeys.read else { return }
+                guard let read = handshakeKeys.read else {
+                    offset += header.bytes.count
+                    continue
+                }
                 key = read
             default:
                 return
@@ -1552,6 +1635,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     largestReceived: largest,
                     expectedKeyPhase: candidate.phase) else { continue }
                 if candidate.isNew {
+                    guard handshakeConfirmed else {
+                        fail(.protocolViolation("握手确认前收到 Key Update"), code: .keyUpdateError)
+                        return nil
+                    }
                     promoteReadKeys()
                 }
                 return packet
@@ -1583,7 +1670,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
-    private func performKeyUpdate() {
+    /// 对端先发起 Key Update 时，在处理该包/发送 ACK 之前先切换写密钥。
+    private func switchWriteKeysForPeerUpdate() {
         guard connectedOnce, handshakeConfirmed, !keyUpdatePendingAck,
               let current = applicationKeys.write else { return }
         applicationKeys.write = current.nextPhase()
@@ -1591,11 +1679,14 @@ final class SwiftQUICConnection: @unchecked Sendable {
         keyUpdatePendingAck = true
         lastKeyUpdateTime = SwiftQUICConnection.now()
         stats.keyUpdates += 1
-        // 保证新阶段至少有一个 ack-eliciting 包，ACK 回来后才允许再次更新。
         pendingControlFrames.append(.ping)
         qlog?.event("connectivity:key_update", [
             "direction": "write", "phase": Int(applicationWritePhase),
         ])
+    }
+
+    private func performKeyUpdate() {
+        switchWriteKeysForPeerUpdate()
         sendPending()
     }
 
@@ -1613,7 +1704,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func processPacket(_ packet: QUICDecryptedPacket, space: QUICPacketSpace,
                                from path: QUICPath) {
         if space == .initial, serverConnectionID == nil,
-           let source = packet.sourceConnectionID, !source.isEmpty {
+           let source = packet.sourceConnectionID {
             serverConnectionID = source
         }
         let isDuplicate = ackStates[space]?.ranges.contains(packet.packetNumber) ?? false
@@ -1683,22 +1774,42 @@ final class SwiftQUICConnection: @unchecked Sendable {
         case .maxStreamData(let id, let maximum):
             if let stream = streams[id], maximum > stream.maxStreamData {
                 stream.maxStreamData = maximum
+                stream.streamDataBlockedSentAt = nil
                 sendPending()
             }
         case .maxStreams(let bidirectional, let maximum):
             if bidirectional {
-                peerMaxStreamsBidi = max(peerMaxStreamsBidi, maximum)
-                stats.peerMaxStreamsBidi = peerMaxStreamsBidi
+                if maximum > peerMaxStreamsBidi {
+                    peerMaxStreamsBidi = maximum
+                    stats.peerMaxStreamsBidi = peerMaxStreamsBidi
+                    streamsBlockedBidiSentAt = nil
+                    sendPending()
+                }
             } else {
-                peerMaxStreamsUni = max(peerMaxStreamsUni, maximum)
+                if maximum > peerMaxStreamsUni {
+                    peerMaxStreamsUni = maximum
+                    streamsBlockedUniSentAt = nil
+                    sendPending()
+                }
             }
         case .newConnectionID(let sequence, let retire, let cid, let token):
             handleNewConnectionID(sequence: sequence, retirePriorTo: retire,
                                   cid: cid, token: token)
         case .retireConnectionID(let sequence):
             handleRetireConnectionID(sequence)
-        case .newToken, .dataBlocked, .streamDataBlocked,
-             .streamsBlocked:
+        case .dataBlocked:
+            enqueueReliableControl(.maxData(localMaxData))
+            sendPending()
+        case .streamDataBlocked(let id, _):
+            if let stream = streams[id] {
+                enqueueReliableControl(.maxStreamData(streamID: id, maximum: stream.recvLimit))
+                sendPending()
+            }
+        case .streamsBlocked(let bidirectional, _):
+            let limit = bidirectional ? localMaxStreamsBidi : localMaxStreamsUni
+            enqueueReliableControl(.maxStreams(bidirectional: bidirectional, maximum: limit))
+            sendPending()
+        case .newToken:
             break
         case .pathResponse(let data):
             handlePathResponse(data, from: path)
@@ -1726,6 +1837,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             discardHandshakeKeys = true
             handshakeConfirmed = true
             lastKeyUpdateTime = SwiftQUICConnection.now()
+            updatePTO()
             qlog?.event("connectivity:handshake_confirmed", [:])
         }
     }
@@ -1744,10 +1856,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ackedPackets.append((number, packet))
             }
         }
-        let largestAcked = ackedPackets.map { $0.0 }.max()
-        if let largestAcked, let packet = sentPackets[space]?[largestAcked] {
-            updateRTT(sample: now - packet.time, ackDelay: ack.ackDelay, space: space)
+        // RFC 9002 §5.1：仅当新确认包中包含 ack.largestAcknowledged（且至少含 1 个
+        // ack-eliciting 包；sentPackets 仅记录 ack-eliciting 包）时采样 RTT。
+        if let largestPacket = ackedPackets.first(where: { $0.0 == ack.largestAcknowledged })?.1 {
+            updateRTT(sample: max(0, now - largestPacket.time), ackDelay: ack.ackDelay, space: space)
         }
+        let spaceLargestAcked = max(largestAckedPacketNumber[space] ?? 0, ack.largestAcknowledged)
+        largestAckedPacketNumber[space] = spaceLargestAcked
         for (number, packet) in ackedPackets {
             _ = removeSentPacket(number, space: space)
             ackedBytes += packet.size
@@ -1770,16 +1885,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
             ptoCount = 0
             updatePTO()
         }
-        if let largestAcked {
-            let threshold = largestAcked >= 3 ? largestAcked - 3 : 0
-            for (number, packet) in sentPackets[space] ?? [:] where number <= threshold {
-                markLost(packet, space: space)
-            }
-        }
-        let lossDelay = lossDetectionDelay()
-        for (_, packet) in sentPackets[space] ?? [:] where now - packet.time > lossDelay {
-            markLost(packet, space: space)
-        }
+        detectLostPackets(space: space, now: now)
         flushCongestionLoss(now: now)
         qlog?.event("recovery:metrics_updated", [
             "space": "\(space)",
@@ -1823,22 +1929,39 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
     }
 
+    /// RFC 9002 §6.1.1 & §6.1.2：包阈值（largestAcked >= 3）与时间阈值（packet.number < largestAcked）。
+    private func detectLostPackets(space: QUICPacketSpace, now: Double) {
+        guard let largestAcked = largestAckedPacketNumber[space] else { return }
+        let lossDelay = lossDetectionDelay()
+        let packetThreshold: UInt64? = largestAcked >= 3 ? (largestAcked - 3) : nil
+        for (number, packet) in sentPackets[space] ?? [:] {
+            if let threshold = packetThreshold, number <= threshold {
+                markLost(packet, space: space)
+            } else if number < largestAcked && now - packet.time >= lossDelay {
+                markLost(packet, space: space)
+            }
+        }
+    }
+
     private func markLost(_ packet: QUICSentPacket, space: QUICPacketSpace) {
         guard removeSentPacket(packet.number, space: space) != nil else { return }
-        bytesInFlight -= packet.size
+        bytesInFlight = max(0, bytesInFlight - packet.size)
         stats.packetsLost += 1
         stats.bytesInFlight = bytesInFlight
         for frame in packet.frames {
             switch frame {
             case .crypto(let level, let offset, let length):
-                if !(cryptoStreams[level]?.acked.contains(offset) ?? false) {
-                    cryptoStreams[level]?.retransmit.append(offset..<(offset + UInt64(length)))
+                let end = offset + UInt64(length)
+                if length > 0, let cs = cryptoStreams[level],
+                   cs.acked.nextMissing(from: offset) < end {
+                    cs.retransmit.append(offset..<end)
                 }
             case .stream(let id, let offset, let length, let fin):
                 guard let stream = streams[id] else { continue }
-                if fin { stream.finSent = false }  // FIN 丢了也要重发
-                if !stream.acked.contains(offset), length > 0 {
-                    stream.retransmit.append(offset..<(offset + UInt64(length)))
+                if fin && !stream.finAcked { stream.finSent = false }  // FIN 丢了也要重发
+                let end = offset + UInt64(length)
+                if length > 0, stream.acked.nextMissing(from: offset) < end {
+                    stream.retransmit.append(offset..<end)
                 }
             case .control:
                 flowControlDirty = true
@@ -1923,8 +2046,9 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func updatePTO() {
-        let base = smoothedRTT + max(4 * rttVariance, 0.001)
-        ptoDuration = base * pow(2, Double(ptoCount)) + maxAckDelay
+        let ackDelayTerm = handshakeConfirmed ? maxAckDelay : 0
+        let base = smoothedRTT + max(4 * rttVariance, 0.001) + ackDelayTerm
+        ptoDuration = base * pow(2, Double(ptoCount))
         stats.smoothedRTT = smoothedRTT
         stats.latestRTT = latestRTT
     }
@@ -2202,12 +2326,12 @@ final class SwiftQUICConnection: @unchecked Sendable {
         stream.peerClosed = true
         if stream.unidirectional {
             localMaxStreamsUni += 1
-            pendingControlFrames.append(.maxStreams(bidirectional: false,
-                                                    maximum: localMaxStreamsUni))
+            enqueueReliableControl(.maxStreams(bidirectional: false,
+                                               maximum: localMaxStreamsUni))
         } else {
             localMaxStreamsBidi += 1
-            pendingControlFrames.append(.maxStreams(bidirectional: true,
-                                                    maximum: localMaxStreamsBidi))
+            enqueueReliableControl(.maxStreams(bidirectional: true,
+                                               maximum: localMaxStreamsBidi))
         }
         qlog?.event("transport:stream_closed", [
             "stream_id": stream.id, "peer_initiated": true,
@@ -2232,8 +2356,30 @@ final class SwiftQUICConnection: @unchecked Sendable {
 
     private func handleResetStream(id: UInt64, finalSize: UInt64) {
         guard let stream = streams[id] else { return }
+        if finalSize < stream.maxReceivedOffset {
+            fail(.protocolViolation("RESET_STREAM finalSize 小于已收偏移"),
+                 code: .finalSizeError)
+            return
+        }
+        if finalSize > stream.recvLimit {
+            fail(.protocolViolation("RESET_STREAM finalSize 超过流接收流控上限"),
+                 code: .flowControlError)
+            return
+        }
+        let delta = finalSize - stream.maxReceivedOffset
+        if receivedDataTotal + delta > localMaxData {
+            fail(.protocolViolation("RESET_STREAM finalSize 超过连接接收流控上限"),
+                 code: .flowControlError)
+            return
+        }
+        receivedDataTotal += delta
+        stream.maxReceivedOffset = finalSize
+        if finalSize > stream.receiveBuffer.readOffset {
+            consumedDataTotal += finalSize - stream.receiveBuffer.readOffset
+        }
         stream.failure = QUICError.closed("对端重置了流（final size \(finalSize)）")
         if stream.peerInitiated { recyclePeerStream(stream) }
+        maybeUpdateFlowControl(stream: stream)
         deliverStreamData(stream)
     }
 
@@ -2247,6 +2393,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         }
         let chunk = stream.receiveBuffer.read(maximumLength: pending.maximumLength)
         if !chunk.isEmpty {
+            consumedDataTotal += UInt64(chunk.count)
             stream.pendingReceive = nil
             pending.completion(chunk, false, nil)
             maybeUpdateFlowControl(stream: stream)
@@ -2262,16 +2409,17 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func maybeUpdateFlowControl(stream: QUICStreamState) {
         let consumed = stream.receiveBuffer.readOffset
         let window = max(configuration.initialMaxStreamData, 1)
-        if consumed + window / 2 > stream.recvLimit {
-            stream.recvLimit += window
-            pendingControlFrames.append(.maxStreamData(streamID: stream.id,
-                                                       maximum: stream.recvLimit))
+        if stream.recvLimit <= consumed || stream.recvLimit - consumed <= window / 2 {
+            stream.recvLimit = consumed + window
+            enqueueReliableControl(.maxStreamData(streamID: stream.id,
+                                                  maximum: stream.recvLimit))
         }
-        if receivedDataTotal + localMaxData / 2 > localMaxData {
-            localMaxData += configuration.initialMaxData
-            pendingControlFrames.append(.maxData(localMaxData))
+        let connWindow = max(configuration.initialMaxData, 1)
+        if localMaxData <= consumedDataTotal || localMaxData - consumedDataTotal <= connWindow / 2 {
+            localMaxData = consumedDataTotal + connWindow
+            enqueueReliableControl(.maxData(localMaxData))
         }
-        if !pendingControlFrames.isEmpty {
+        if !pendingReliableControls.isEmpty || !pendingControlFrames.isEmpty {
             sendPending()
         }
     }
@@ -2331,6 +2479,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if !stream.receiveBuffer.isEmpty {
             let chunk = stream.receiveBuffer.read(maximumLength: max(1, maximumLength))
             if !chunk.isEmpty {
+                consumedDataTotal += UInt64(chunk.count)
                 completion(chunk, false, nil)
                 maybeUpdateFlowControl(stream: stream)
                 return
@@ -2355,13 +2504,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
         let error = QUICError.closed("流已取消")
         stream.failure = error
         if stream.canSend, !stream.finSent {
-            pendingControlFrames.append(.resetStream(streamID: stream.id,
-                                                     applicationError: 0,
-                                                     finalSize: stream.sentOffset))
+            enqueueReliableControl(.resetStream(streamID: stream.id,
+                                                applicationError: 0,
+                                                finalSize: stream.sentOffset))
         }
         if stream.canReceive, !stream.receiveBuffer.isFinished {
-            pendingControlFrames.append(.stopSending(streamID: stream.id,
-                                                     applicationError: 0))
+            enqueueReliableControl(.stopSending(streamID: stream.id,
+                                                applicationError: 0))
         }
         if stream.peerInitiated { recyclePeerStream(stream) }
         if let pending = stream.pendingReceive {
@@ -2541,6 +2690,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 self.initialKeys = nil
                 sentPackets[.initial] = [:]
                 oldestSentNumber[.initial] = nil
+                largestAckedPacketNumber[.initial] = nil
+                lastAckElicitingTime[.initial] = nil
                 ackStates[.initial] = QUICAckState()
                 cryptoStreams[.initial] = nil
                 return
@@ -2577,6 +2728,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             self.initialKeys = nil
             sentPackets[.initial] = [:]
             oldestSentNumber[.initial] = nil
+            largestAckedPacketNumber[.initial] = nil
+            lastAckElicitingTime[.initial] = nil
             ackStates[.initial] = QUICAckState()
             cryptoStreams[.initial] = nil
         }
@@ -2587,6 +2740,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             handshakeKeys = QUICKeySet()
             sentPackets[.handshake] = [:]
             oldestSentNumber[.handshake] = nil
+            largestAckedPacketNumber[.handshake] = nil
+            lastAckElicitingTime[.handshake] = nil
             ackStates[.handshake] = QUICAckState()
             cryptoStreams[.handshake] = nil
             return
@@ -2714,6 +2869,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
             packetNumber: number, frames: writer.bytes, keys: write,
             keyPhase: applicationWritePhase)
         sendDatagram(bytes)
+        largestSentPacketNumber[space] = max(
+            largestSentPacketNumber[space] ?? 0, number)
         stats.packetsSent += 1
         qlog?.event("transport:packet_sent", [
             "packet_number": number, "space": "\(space)",
@@ -2725,19 +2882,20 @@ final class SwiftQUICConnection: @unchecked Sendable {
                                frames: [QUICSentFrame], ackEliciting: Bool,
                                on path: QUICPath? = nil) {
         sendDatagram(packet, on: path)
+        let now = SwiftQUICConnection.now()
         if ackEliciting {
-            lastAckElicitingSentAt = SwiftQUICConnection.now()
+            lastAckElicitingSentAt = now
+            lastAckElicitingTime[space] = now
             noteActivity()
         }
         stats.packetsSent += 1
         if space == .application {
-            congestionControl.onPacketSent(bytes: packet.count,
-                                           now: SwiftQUICConnection.now())
+            congestionControl.onPacketSent(bytes: packet.count, now: now)
         }
         largestSentPacketNumber[space] = max(largestSentPacketNumber[space] ?? 0, number)
         if ackEliciting {
             sentPackets[space]?[number] = QUICSentPacket(
-                number: number, time: SwiftQUICConnection.now(),
+                number: number, time: now,
                 size: packet.count, frames: frames,
                 keyPhase: space == .application ? applicationWritePhase : nil)
             if oldestSentNumber[space] == nil { oldestSentNumber[space] = number }
@@ -2796,6 +2954,25 @@ final class SwiftQUICConnection: @unchecked Sendable {
             guard let stream = streams[id], !stream.cancelled, !stream.sendStopped else {
                 continue
             }
+            // RFC 9000 §4.6：本端发起的流编号超出对端 MAX_STREAMS 上限时，排队等待而不发非法 STREAM 帧。
+            if !stream.peerInitiated {
+                let streamIndex = id / 4
+                let limit = stream.unidirectional ? peerMaxStreamsUni : peerMaxStreamsBidi
+                if streamIndex >= limit {
+                    if stream.unidirectional {
+                        if streamsBlockedUniSentAt != limit {
+                            streamsBlockedUniSentAt = limit
+                            pendingControlFrames.append(.streamsBlocked(bidirectional: false, maximum: limit))
+                        }
+                    } else {
+                        if streamsBlockedBidiSentAt != limit {
+                            streamsBlockedBidiSentAt = limit
+                            pendingControlFrames.append(.streamsBlocked(bidirectional: true, maximum: limit))
+                        }
+                    }
+                    continue
+                }
+            }
             if let chunk = retransmitStreamChunk(stream: stream, maxBytes: maxBytes) {
                 return chunk
             }
@@ -2811,7 +2988,8 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 ? peerMaxData - connectionSent : 0
             let allowed = min(streamRoom, connectionRoom, UInt64(maxBytes))
             guard allowed > 0 else {
-                if streamRoom == 0 {
+                if streamRoom == 0, stream.streamDataBlockedSentAt != stream.maxStreamData {
+                    stream.streamDataBlockedSentAt = stream.maxStreamData
                     pendingControlFrames.append(.streamDataBlocked(
                         streamID: id, maximum: stream.maxStreamData))
                 }
@@ -2911,15 +3089,19 @@ final class SwiftQUICConnection: @unchecked Sendable {
     private func scheduleTimer() {
         let now = SwiftQUICConnection.now()
         var deadline = idleDeadline
-        // 同一个包号空间里所有未确认包共用 lossDetectionDelay/ptoDuration，
-        // 所以最早的截止时间只取决于最老的未确认包，不必扫描全部在途包。
+        // RFC 9002 §6.2.1：
+        // - 时间阈值丢包闹钟仅在存在比 largestAcked 更老的未确认包时设置；
+        // - PTO 闹钟基于该空间最近一次 ack-eliciting 包发送时刻 + ptoDuration。
         let lossDelay = lossDetectionDelay()
         let pto = ptoDuration
         for space in QUICPacketSpace.allCases {
             guard let oldest = oldestSentNumber[space],
-                  let packet = sentPackets[space]?[oldest] else { continue }
-            deadline = min(deadline, packet.time + lossDelay)
-            deadline = min(deadline, packet.time + pto)
+                  let oldestPacket = sentPackets[space]?[oldest] else { continue }
+            if let largestAcked = largestAckedPacketNumber[space], oldest < largestAcked {
+                deadline = min(deadline, oldestPacket.time + lossDelay)
+            }
+            let ptoBase = lastAckElicitingTime[space] ?? oldestPacket.time
+            deadline = min(deadline, ptoBase + pto)
         }
         let pacingDeadline = congestionControl.nextSendTime(now: now)
         if pacingDeadline > now {
@@ -2968,12 +3150,23 @@ final class SwiftQUICConnection: @unchecked Sendable {
             closeWithError(error, code: .noError, application: connectedOnce)
             return
         }
-        // 时间阈值丢包由 ACK 驱动（handleAck）。没有 ACK 时只走 PTO，
-        // 避免把“对端还没回 ACK”误判成丢包。
+        // RFC 9002 §6.2.1：先触发到期的时间阈值丢包，再检查 PTO。
+        var lossDetected = false
+        for space in QUICPacketSpace.allCases {
+            let before = pendingLossCount
+            detectLostPackets(space: space, now: now)
+            if pendingLossCount > before {
+                lossDetected = true
+            }
+        }
+        if lossDetected {
+            flushCongestionLoss(now: now)
+        }
         for space in QUICPacketSpace.allCases {
             guard let oldest = oldestSentNumber[space],
-                  let packet = sentPackets[space]?[oldest] else { continue }
-            if now >= packet.time + ptoDuration {
+                  let oldestPacket = sentPackets[space]?[oldest] else { continue }
+            let ptoBase = lastAckElicitingTime[space] ?? oldestPacket.time
+            if now >= ptoBase + ptoDuration {
                 handlePTO(space: space)
             }
         }
@@ -3004,22 +3197,164 @@ final class SwiftQUICConnection: @unchecked Sendable {
         scheduleTimer()
     }
 
+    /// RFC 9002 §6.2.4：PTO 到期不将全部在途包标丢，而是绕过拥塞窗口发送 1–2 个探测包。
     private func handlePTO(space: QUICPacketSpace) {
         ptoCount += 1
         stats.ptoCount = ptoCount
         updatePTO()
-        let probes = Array((sentPackets[space] ?? [:]).values)
-        for packet in probes {
-            markLost(packet, space: space)
-        }
-        flushCongestionLoss(now: SwiftQUICConnection.now())
         congestionControl.onPTO(now: SwiftQUICConnection.now())
         qlog?.event("recovery:loss_timer_expired", [
             "space": "\(space)", "pto_count": ptoCount,
         ])
-        if probes.isEmpty, connectedOnce {
-            pendingControlFrames.append(.ping)
+        sendPTOProbes(space: space)
+    }
+
+    private func sendPTOProbes(space: QUICPacketSpace) {
+        switch space {
+        case .initial:
+            guard let initialKeys else { return }
+            var writer = QUICWriter()
+            var sentFrames: [QUICSentFrame] = []
+            if let ack = ackStates[space]?.frameForSending() {
+                QUICFrame.ack(ack).append(to: &writer)
+            }
+            if let probe = findUnackedCryptoProbe(space: .initial, level: .initial, maxBytes: 900) {
+                QUICFrame.crypto(offset: probe.offset, data: probe.data).append(to: &writer)
+                sentFrames.append(.crypto(level: .initial, offset: probe.offset, length: probe.data.count))
+            } else {
+                QUICFrame.ping.append(to: &writer)
+                sentFrames.append(.ping)
+            }
+            let number = nextPacketNumber[space] ?? 0
+            nextPacketNumber[space] = number + 1
+            let bytes = QUICPacketCodec.buildLong(
+                type: .initial, destinationConnectionID: currentDestinationConnectionID,
+                sourceConnectionID: sourceConnectionID, token: token,
+                packetNumber: number, frames: writer.bytes, keys: initialKeys.write,
+                padTo: configuration.maxDatagramSize)
+            recordAndSend(packet: bytes, space: space, number: number,
+                          frames: sentFrames, ackEliciting: true)
+
+        case .handshake:
+            guard let write = handshakeKeys.write else { return }
+            var writer = QUICWriter()
+            var sentFrames: [QUICSentFrame] = []
+            if let ack = ackStates[space]?.frameForSending() {
+                QUICFrame.ack(ack).append(to: &writer)
+            }
+            if let probe = findUnackedCryptoProbe(space: .handshake, level: .handshake, maxBytes: 1000) {
+                QUICFrame.crypto(offset: probe.offset, data: probe.data).append(to: &writer)
+                sentFrames.append(.crypto(level: .handshake, offset: probe.offset, length: probe.data.count))
+            } else {
+                QUICFrame.ping.append(to: &writer)
+                sentFrames.append(.ping)
+            }
+            let number = nextPacketNumber[space] ?? 0
+            nextPacketNumber[space] = number + 1
+            let bytes = QUICPacketCodec.buildLong(
+                type: .handshake, destinationConnectionID: currentDestinationConnectionID,
+                sourceConnectionID: sourceConnectionID, token: [],
+                packetNumber: number, frames: writer.bytes, keys: write)
+            recordAndSend(packet: bytes, space: space, number: number,
+                          frames: sentFrames, ackEliciting: true)
+
+        case .application:
+            guard let write = applicationKeys.write else { return }
+            let destination = serverConnectionID ?? destinationConnectionID
+            let payloadLimit = max(configuration.maxDatagramSize - 80, 200)
+            // 发送 1–2 个探测包（首包优先携带未确认流数据或可靠控制帧，次包发 PING 兼探 Key Update）。
+            let probeCount = (sentPackets[space]?.isEmpty ?? true) ? 1 : 2
+            for index in 0..<probeCount {
+                var writer = QUICWriter()
+                var sentFrames: [QUICSentFrame] = []
+                if index == 0, let ack = ackStates[space]?.frameForSending() {
+                    QUICFrame.ack(ack).append(to: &writer)
+                }
+                if index == 0, let control = takePendingControlFrame() {
+                    control.frame.append(to: &writer)
+                    sentFrames.append(control.reliable
+                        ? .reliableControl(control.frame) : .control)
+                } else if index == 0,
+                          let chunk = nextStreamChunk(maxBytes: payloadLimit - writer.count)
+                              ?? findUnackedStreamProbe(maxBytes: payloadLimit - writer.count) {
+                    QUICFrame.stream(streamID: chunk.streamID, offset: chunk.offset,
+                                     fin: chunk.fin, data: chunk.data).append(to: &writer)
+                    sentFrames.append(.stream(id: chunk.streamID, offset: chunk.offset,
+                                              length: chunk.data.count, fin: chunk.fin))
+                } else {
+                    QUICFrame.ping.append(to: &writer)
+                    sentFrames.append(.ping)
+                }
+                let number = nextPacketNumber[space] ?? 0
+                nextPacketNumber[space] = number + 1
+                let bytes = QUICPacketCodec.buildShort(
+                    destinationConnectionID: destination, packetNumber: number,
+                    frames: writer.bytes, keys: write,
+                    keyPhase: applicationWritePhase)
+                recordAndSend(packet: bytes, space: space, number: number,
+                              frames: sentFrames, ackEliciting: true)
+            }
         }
+    }
+
+    private func findUnackedCryptoProbe(space: QUICPacketSpace,
+                                        level: QUICEncryptionLevel,
+                                        maxBytes: Int) -> (offset: UInt64, data: [UInt8])? {
+        guard let stream = cryptoStreams[level] else { return nil }
+        if let chunk = nextCryptoChunk(stream: stream, maxBytes: maxBytes) {
+            return chunk
+        }
+        let sorted = (sentPackets[space] ?? [:]).keys.sorted()
+        for num in sorted {
+            guard let packet = sentPackets[space]?[num] else { continue }
+            for frame in packet.frames {
+                if case .crypto(let frameLevel, let offset, let length) = frame,
+                   frameLevel == level, length > 0 {
+                    let end = offset + UInt64(length)
+                    let start = stream.acked.nextMissing(from: offset)
+                    guard start < end else { continue }
+                    let cursor = min(end, stream.acked.nextAcked(from: start),
+                                     start + UInt64(maxBytes))
+                    let idx = Int(start)
+                    let cnt = Int(cursor - start)
+                    guard idx >= 0, cnt > 0, idx + cnt <= stream.data.count else { continue }
+                    return (start, Array(stream.data[idx..<idx + cnt]))
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findUnackedStreamProbe(maxBytes: Int) -> StreamChunk? {
+        guard maxBytes > 12 else { return nil }
+        let sorted = (sentPackets[.application] ?? [:]).keys.sorted()
+        for num in sorted {
+            guard let packet = sentPackets[.application]?[num] else { continue }
+            for frame in packet.frames {
+                if case .stream(let id, let offset, let length, let fin) = frame,
+                   let stream = streams[id], !stream.cancelled, !stream.sendStopped {
+                    if length > 0 {
+                        let end = offset + UInt64(length)
+                        let start = stream.acked.nextMissing(from: offset)
+                        guard start < end else { continue }
+                        let cursor = min(end, stream.acked.nextAcked(from: start),
+                                         start + UInt64(maxBytes))
+                        let relative = Int(start - stream.sendBaseOffset)
+                        let index = stream.sendDataStart + relative
+                        let count = Int(cursor - start)
+                        guard relative >= 0, count > 0,
+                              index + count <= stream.sendData.count else { continue }
+                        let isFin = fin && cursor == stream.sendEndOffset && !stream.finAcked
+                        return StreamChunk(streamID: id, offset: start,
+                                           data: Array(stream.sendData[index..<index + count]),
+                                           fin: isFin)
+                    } else if fin && !stream.finAcked {
+                        return StreamChunk(streamID: id, offset: offset, data: [], fin: true)
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - Retry / 版本协商
@@ -3468,6 +3803,7 @@ final class QUICStreamState: @unchecked Sendable {
     var finSent = false
     var finAcked = false
     var maxStreamData: UInt64 = 0
+    var streamDataBlockedSentAt: UInt64?
     var sendStopped = false
     var cancelled = false
     /// 流类型是单向流（只有发起方可以发送）。

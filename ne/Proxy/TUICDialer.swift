@@ -57,13 +57,38 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let alpnList = alpn.isEmpty ? ["h3"] : alpn
             let skipVerify = config.bool("skip-cert-verify")
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
+            let connectIP = (config["ip"] ?? "").trimmingCharacters(in: .whitespaces)
+            let connectHost = connectIP.isEmpty ? server : connectIP
+            let udpRelayMode = (config["udp-relay-mode"] ?? "native")
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let relayMode: TUICUDPRelayMode? = {
+                switch udpRelayMode {
+                case "", "native": return .native
+                case "quic": return .quic
+                default: return nil
+                }
+            }()
+            let ccRaw = (config["congestion-controller"] ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased()
+            let ccKind: QUICCongestionControlKind = {
+                switch ccRaw {
+                case "bbr": return .bbr
+                case "cubic": return .cubic
+                default: return .newReno
+                }
+            }()
+            let cwndPackets = Int((config["cwnd"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
+            let heartbeatMs = Double((config["heartbeat-interval"] ?? "").trimmingCharacters(in: .whitespaces))
+            let heartbeatInterval = max(1.0, (heartbeatMs ?? 10_000.0) / 1000.0)
             let stack = (config["quic-stack"] ?? "swift").lowercased()
             // ECH（mihomo ech-opts）：QUIC TLS 走 QUICTLSBridge 时才能设置
             // SSL_set1_ech_config_list；Network.framework 的 QUIC 没有自定义
             // ClientHello 的入口，配了 ECH 必须明确拒绝。
             let ech = QUICEchOptions.parse(maps: maps)
             let clientCert = QUICClientCertificate.parse(config: config)
-            if let echError = ech.configError {
+            if relayMode == nil {
+                error = "tuic 不支持的 udp-relay-mode=\(udpRelayMode)（只支持 native/quic）"
+            } else if let echError = ech.configError {
                 error = "tuic \(echError)"
             } else if let certError = clientCert.error {
                 error = "tuic \(certError)"
@@ -72,18 +97,24 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                     + "Network.framework 的 QUIC 不暴露 ClientHello，无法设置 "
                     + "ECHConfigList；请用 quic-stack=swift"
             }
-            if error == nil {
+            if error == nil, let relayMode {
                 if stack == "network" {
-                    created = TUICNetworkCore(host: server, port: port, uuid: uuid,
+                    created = TUICNetworkCore(host: connectHost, port: port, uuid: uuid,
                                               password: password, alpn: alpnList,
-                                              skipVerify: skipVerify)
+                                              skipVerify: skipVerify,
+                                              heartbeatInterval: heartbeatInterval)
                 } else if stack == "swift" {
-                    created = TUICSwiftCore(host: server, port: port, sni: sni,
+                    created = TUICSwiftCore(host: connectHost, port: port,
+                                            sniHost: server, sni: sni,
                                             uuid: uuid, password: password,
                                             alpn: alpnList,
                                             skipVerify: skipVerify,
                                             echConfigList: ech.configList,
-                                            clientCertificate: clientCert)
+                                            clientCertificate: clientCert,
+                                            udpRelayMode: relayMode,
+                                            congestionControl: ccKind,
+                                            cwndPackets: cwndPackets,
+                                            heartbeatInterval: heartbeatInterval)
                 } else {
                     error = "tuic 不支持的 quic-stack=\(stack)"
                 }
@@ -200,6 +231,11 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let version = raw == 0 ? 1 : raw
             if version != 1 && version != 2 { return false }
         }
+        let relayMode = (config["udp-relay-mode"] ?? "native")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if !relayMode.isEmpty && relayMode != "native" && relayMode != "quic" {
+            return false
+        }
         return true
     }
 }
@@ -219,12 +255,96 @@ protocol TUICUDPBackend: AnyObject, Sendable {
     func closeUDPFlow(assocID: UInt16) async
 }
 
+enum TUICUDPRelayMode: String, Sendable {
+    case native
+    case quic
+}
+
 /// TUIC v5 的 UDP 分片状态。非首片不携带地址（AtypNone=255），
-/// 必须沿用首片地址，否则会误把 payload 当地址解析。
-private struct TUICDefragEntry {
+/// 支持任意乱序到达（frag != 0 先到时 address 为 nil，凑齐后从 frag == 0 取地址），
+/// 并带 10s TTL 与上限淘汰。
+struct TUICDefragEntry {
     var total: UInt8
-    var address: String
+    var address: String?
     var parts: [UInt8: Data]
+    var createdAt: Date = Date()
+}
+
+/// TUIC v5 分片重组器（SwiftQUIC 与 Network.framework 共用，同时便于单测直接覆盖）。
+struct TUICDefragTable {
+    static let ttl: TimeInterval = 10
+    static let maxEntries = 256
+    private(set) var entries: [UInt32: TUICDefragEntry] = [:]
+
+    mutating func removeAssociation(_ assocID: UInt16) {
+        entries = entries.filter { ($0.key >> 16) != UInt32(assocID) }
+    }
+
+    mutating func prune(now: Date = Date()) {
+        entries = entries.filter { now.timeIntervalSince($0.value.createdAt) <= Self.ttl }
+    }
+
+    /// 喂入一条完整 TUIC v5 Packet（0x05 0x02 ...），若已凑齐则返回 (assocID, payload, address)。
+    mutating func ingest(_ data: Data, now: Date = Date()) -> (assoc: UInt16, payload: Data, address: String)? {
+        if data == Data([0x05, 0x04]) { return nil }
+        guard data.count >= 10, data[0] == 0x05, data[1] == 0x02 else { return nil }
+        var offset = 2
+        let assoc = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
+        let pkt = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
+        let total = data[offset]; offset += 1
+        let frag = data[offset]; offset += 1
+        let size = UInt16(data[offset]) << 8 | UInt16(data[offset + 1]); offset += 2
+        guard total > 0, frag < total else { return nil }
+
+        let decodedAddress: String?
+        if frag == 0 {
+            guard let (host, port) = TUICAddress.decode(data, offset: &offset) else { return nil }
+            decodedAddress = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+        } else {
+            // 非首片：只写一个 AtypNone(255)
+            guard offset < data.count, data[offset] == 255 else { return nil }
+            offset += 1
+            decodedAddress = nil
+        }
+        guard offset + Int(size) <= data.count else { return nil }
+        let payload = data.subdata(in: offset..<(offset + Int(size)))
+        if total == 1 {
+            guard let address = decodedAddress else { return nil }
+            return (assoc, payload, address)
+        }
+
+        prune(now: now)
+        let key = UInt32(assoc) << 16 | UInt32(pkt)
+        var entry: TUICDefragEntry
+        if let existing = entries[key], existing.total == total {
+            entry = existing
+        } else {
+            if entries.count >= Self.maxEntries,
+               let oldest = entries.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                entries.removeValue(forKey: oldest)
+            }
+            entry = TUICDefragEntry(total: total, address: nil, parts: [:], createdAt: now)
+        }
+        if let addr = decodedAddress {
+            entry.address = addr
+        }
+        entry.parts[frag] = payload
+
+        if entry.parts.count >= Int(total), let finalAddr = entry.address {
+            var joined = Data()
+            for i in 0..<total {
+                guard let part = entry.parts[i] else {
+                    entries[key] = entry
+                    return nil
+                }
+                joined.append(part)
+            }
+            entries.removeValue(forKey: key)
+            return (assoc, joined, finalAddr)
+        }
+        entries[key] = entry
+        return nil
+    }
 }
 
 // MARK: - SwiftQUIC 实现
@@ -242,6 +362,10 @@ actor TUICSwiftCore: TUICCoreHandle {
     private let echConfigList: Data?
     /// mTLS 客户端证书；空表示不做客户端认证。
     private let clientCertificate: QUICClientCertificate
+    private let udpRelayMode: TUICUDPRelayMode
+    private let congestionControl: QUICCongestionControlKind
+    private let cwndPackets: Int
+    private let heartbeatInterval: TimeInterval
     private var connection: SwiftQUICConnection?
     private var authenticated = false
     /// 并发 connect 只允许一个在建立连接，其他人等它的结果
@@ -251,21 +375,29 @@ actor TUICSwiftCore: TUICCoreHandle {
     private var datagramTask: Task<Void, Never>?
     private var usableDatagram = 1100
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
-    private var defrag: [UInt32: TUICDefragEntry] = [:]
+    private var defrag = TUICDefragTable()
     private var nextAssoc: UInt16 = 1
 
-    init(host: String, port: UInt16, sni: String, uuid: Data, password: String,
+    init(host: String, port: UInt16, sniHost: String, sni: String, uuid: Data, password: String,
          alpn: [String], skipVerify: Bool, echConfigList: Data?,
-         clientCertificate: QUICClientCertificate) {
+         clientCertificate: QUICClientCertificate,
+         udpRelayMode: TUICUDPRelayMode = .native,
+         congestionControl: QUICCongestionControlKind = .newReno,
+         cwndPackets: Int = 0,
+         heartbeatInterval: TimeInterval = 10) {
         self.host = host
         self.port = port
-        self.serverName = TUICSwiftCore.serverName(server: host, sni: sni)
+        self.serverName = TUICSwiftCore.serverName(server: sniHost, sni: sni)
         self.uuid = uuid
         self.password = Data(password.utf8)
         self.alpn = alpn
         self.skipVerify = skipVerify
         self.echConfigList = echConfigList
         self.clientCertificate = clientCertificate
+        self.udpRelayMode = udpRelayMode
+        self.congestionControl = congestionControl
+        self.cwndPackets = cwndPackets
+        self.heartbeatInterval = heartbeatInterval
     }
 
     /// TUIC 的 SNI 独立于 server：显式 sni 优先；没配时域名用 server、
@@ -325,11 +457,35 @@ actor TUICSwiftCore: TUICCoreHandle {
 
     func sendUDP(_ payload: Data, host: String, port: UInt16,
                  assocID: UInt16) async throws {
-        guard let datagrams else {
-            throw DialerError.transport("tuic datagram 未就绪")
-        }
         guard let address = TUICAddress.encode(host: host, port: port) else {
             throw DialerError.badConfig("tuic UDP 目标地址无效")
+        }
+        if udpRelayMode == .quic {
+            let conn = try await ensure()
+            guard payload.count <= Int(UInt16.max) else {
+                throw DialerError.transport("tuic UDP 载荷过大")
+            }
+            let pktID = UInt16.random(in: .min ... .max)
+            var packet = Data([0x05, 0x02])
+            packet.append(contentsOf: [UInt8(assocID >> 8), UInt8(assocID & 0xff)])
+            packet.append(contentsOf: [UInt8(pktID >> 8), UInt8(pktID & 0xff)])
+            packet.append(1) // total
+            packet.append(0) // frag
+            packet.append(contentsOf: [UInt8(payload.count >> 8), UInt8(payload.count & 0xff)])
+            packet.append(address)
+            packet.append(payload)
+            let stream = conn.openUnidirectionalStream()
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                stream.send(packet) { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume() }
+                }
+            }
+            stream.finishSend()
+            return
+        }
+        guard let datagrams else {
+            throw DialerError.transport("tuic datagram 未就绪")
         }
         let headerSize = 10 + address.count
         guard usableDatagram > headerSize + 1 else {
@@ -369,7 +525,7 @@ actor TUICSwiftCore: TUICCoreHandle {
 
     func closeUDPFlow(assocID: UInt16) async {
         udpFlows.removeValue(forKey: assocID)
-        defrag = defrag.filter { ($0.key >> 16) != UInt32(assocID) }
+        defrag.removeAssociation(assocID)
         do {
             let conn = try await ensure()
             let stream = conn.openUnidirectionalStream()
@@ -380,47 +536,42 @@ actor TUICSwiftCore: TUICCoreHandle {
     }
 
     private func handleDatagram(_ data: Data) {
-        if data == Data([0x05, 0x04]) { return }
-        guard data.count >= 2, data[0] == 0x05, data[1] == 0x02 else { return }
-        var offset = 2
-        guard let assoc = readU16(data, &offset),
-              let pkt = readU16(data, &offset),
-              let total = readU8(data, &offset),
-              let frag = readU8(data, &offset),
-              let size = readU16(data, &offset) else { return }
-        let key = UInt32(assoc) << 16 | UInt32(pkt)
-        let address: String
-        if frag == 0 {
-            guard let (host, port) = TUICAddress.decode(data, offset: &offset) else { return }
-            address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
-        } else {
-            // 非首片：只写一个 AtypNone(255)，地址沿用首片。
-            guard offset < data.count, data[offset] == 255 else { return }
-            offset += 1
-            guard let prior = defrag[key], prior.total == total else { return }
-            address = prior.address
+        if let result = defrag.ingest(data) {
+            deliverUDP(result.assoc, result.payload, result.address)
         }
-        guard offset + Int(size) <= data.count else { return }
-        let payload = data.subdata(in: offset..<offset + Int(size))
-        if total <= 1 {
-            deliverUDP(assoc, payload, address)
-            return
-        }
-        var entry = defrag[key] ?? TUICDefragEntry(total: total, address: address, parts: [:])
-        if entry.total != total {
-            entry = TUICDefragEntry(total: total, address: address, parts: [:])
-        }
-        entry.parts[frag] = payload
-        if entry.parts.count >= Int(total) {
-            var joined = Data()
-            for i in 0..<total {
-                guard let part = entry.parts[i] else { return }
-                joined.append(part)
+    }
+
+    private func handlePeerUniStream(_ stream: SwiftQUICStream) {
+        Task { [weak self] in
+            var buf = Data()
+            while buf.count < 65536 {
+                let chunk: (Data?, Bool, Error?) = await withCheckedContinuation { cont in
+                    stream.receive(maximumLength: 16384) { data, eof, error in
+                        cont.resume(returning: (data, eof, error))
+                    }
+                }
+                if let d = chunk.0, !d.isEmpty { buf.append(d) }
+                if chunk.1 || chunk.2 != nil { break }
             }
-            defrag.removeValue(forKey: key)
-            deliverUDP(assoc, joined, entry.address)
-        } else {
-            defrag[key] = entry
+            guard let self, !buf.isEmpty else { return }
+            await self.handleDatagram(buf)
+        }
+    }
+
+    private func handleConnectionLost(for deadConn: SwiftQUICConnection) {
+        guard connection === deadConn else { return }
+        connection = nil
+        authenticated = false
+        datagrams = nil
+        heartbeat?.cancel()
+        heartbeat = nil
+        datagramTask?.cancel()
+        datagramTask = nil
+        let flows = Array(udpFlows.values)
+        udpFlows.removeAll()
+        defrag = TUICDefragTable()
+        for flow in flows {
+            flow.closeLocally()
         }
     }
 
@@ -469,14 +620,39 @@ actor TUICSwiftCore: TUICCoreHandle {
         config.initialMaxData = 64 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.idleTimeout = 60
+        config.congestionControl = congestionControl
+        if cwndPackets > 0 {
+            config.initialCongestionWindow = cwndPackets * 1200
+        }
+        config.keepAliveInterval = heartbeatInterval
         if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
            !qlog.isEmpty {
             config.qlogPath = qlog
         }
         let conn = SwiftQUICConnection(host: host, port: port, configuration: config)
+        conn.onStateChange = { [weak self, weak conn] state in
+            guard let self, let conn else { return }
+            switch state {
+            case .closed:
+                Task { await self.handleConnectionLost(for: conn) }
+            default:
+                break
+            }
+        }
+        if udpRelayMode == .quic {
+            conn.onPeerStream = { [weak self] stream in
+                guard let self else { return }
+                Task { await self.handlePeerUniStream(stream) }
+            }
+        }
         try await withCheckedThrowingContinuation { continuation in
             let box = TUICReadyBox(continuation)
             conn.start { result in box.finish(result) }
+        }
+        if udpRelayMode == .quic {
+            while let pending = conn.takePeerUnidirectionalStream() {
+                handlePeerUniStream(pending)
+            }
         }
         if echConfigList != nil {
             // ECH 证据：ECH 请求了但服务端没接受，桥会直接让握手失败；
@@ -503,43 +679,53 @@ actor TUICSwiftCore: TUICCoreHandle {
         auth.finishSend()
         let datagrams = conn.openDatagramTransport()
         let limit = datagrams.maxDatagramSize
-        guard limit > 0 else {
-            conn.close()
-            throw DialerError.transport("tuic 服务端未启用 QUIC datagram")
+        if udpRelayMode == .native {
+            guard limit > 0 else {
+                conn.close()
+                throw DialerError.transport("tuic 服务端未启用 QUIC datagram")
+            }
         }
-        self.datagrams = datagrams
+        self.datagrams = limit > 0 ? datagrams : nil
         usableDatagram = limit
         datagramTask?.cancel()
-        datagramTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    let message = try await withCheckedThrowingContinuation {
-                        (continuation: CheckedContinuation<Data, Error>) in
-                        datagrams.receive { data, error in
-                            if let error { continuation.resume(throwing: error) }
-                            else if let data { continuation.resume(returning: data) }
-                            else { continuation.resume(throwing: DialerError.transport(
-                                "tuic datagram 空消息")) }
+        if limit > 0 {
+            datagramTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    do {
+                        let message = try await withCheckedThrowingContinuation {
+                            (continuation: CheckedContinuation<Data, Error>) in
+                            datagrams.receive { data, error in
+                                if let error { continuation.resume(throwing: error) }
+                                else if let data { continuation.resume(returning: data) }
+                                else { continuation.resume(throwing: DialerError.transport(
+                                    "tuic datagram 空消息")) }
+                            }
                         }
+                        guard let self else { return }
+                        await self.handleDatagram(message)
+                    } catch {
+                        if let self {
+                            await self.handleConnectionLost(for: conn)
+                        }
+                        return
                     }
-                    guard let self else { return }
-                    await self.handleDatagram(message)
-                } catch {
-                    return
                 }
             }
         }
         heartbeat?.cancel()
-        heartbeat = Task {
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(nanoseconds: 10_000_000_000)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else { return }
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    datagrams.send(Data([0x05, 0x04])) { _ in continuation.resume() }
+        if limit > 0 {
+            let intervalNs = UInt64(heartbeatInterval * 1_000_000_000)
+            heartbeat = Task {
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: intervalNs)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        datagrams.send(Data([0x05, 0x04])) { _ in continuation.resume() }
+                    }
                 }
             }
         }
@@ -609,6 +795,7 @@ actor TUICNetworkCore: TUICCoreHandle {
     private let password: Data
     private let alpn: [String]
     private let skipVerify: Bool
+    private let heartbeatInterval: TimeInterval
     private var connection: NetworkConnection<QUIC>?
     private var authenticated = false
     private var creating: Task<NetworkConnection<QUIC>, Error>?
@@ -617,17 +804,19 @@ actor TUICNetworkCore: TUICCoreHandle {
     private var datagramTask: Task<Void, Never>?
     private var usableDatagram = 1200
     private var udpFlows: [UInt16: TUICUDPFlow] = [:]
-    private var defrag: [UInt32: TUICDefragEntry] = [:]
+    private var defrag = TUICDefragTable()
     private var nextAssoc: UInt16 = 1
 
     init(host: String, port: UInt16, uuid: Data, password: String,
-         alpn: [String], skipVerify: Bool) {
+         alpn: [String], skipVerify: Bool,
+         heartbeatInterval: TimeInterval = 10) {
         self.host = host
         self.port = port
         self.uuid = uuid
         self.password = Data(password.utf8)
         self.alpn = alpn
         self.skipVerify = skipVerify
+        self.heartbeatInterval = heartbeatInterval
     }
 
     func openTCP(address: Data, queue: DispatchQueue) async throws -> ProxyStream {
@@ -705,7 +894,7 @@ actor TUICNetworkCore: TUICCoreHandle {
 
     func closeUDPFlow(assocID: UInt16) async {
         udpFlows.removeValue(forKey: assocID)
-        defrag = defrag.filter { ($0.key >> 16) != UInt32(assocID) }
+        defrag.removeAssociation(assocID)
         do {
             let conn = try await ensure()
             let stream = try await conn.openStream(directionality: .unidirectional)
@@ -716,47 +905,24 @@ actor TUICNetworkCore: TUICCoreHandle {
     }
 
     private func handleDatagram(_ data: Data) {
-        if data == Data([0x05, 0x04]) { return }
-        guard data.count >= 2, data[0] == 0x05, data[1] == 0x02 else { return }
-        var offset = 2
-        guard let assoc = readU16(data, &offset),
-              let pkt = readU16(data, &offset),
-              let total = readU8(data, &offset),
-              let frag = readU8(data, &offset),
-              let size = readU16(data, &offset) else { return }
-        let key = UInt32(assoc) << 16 | UInt32(pkt)
-        let address: String
-        if frag == 0 {
-            guard let (host, port) = TUICAddress.decode(data, offset: &offset) else { return }
-            address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
-        } else {
-            // 非首片：只写一个 AtypNone(255)，地址沿用首片。
-            guard offset < data.count, data[offset] == 255 else { return }
-            offset += 1
-            guard let prior = defrag[key], prior.total == total else { return }
-            address = prior.address
+        if let result = defrag.ingest(data) {
+            deliverUDP(result.assoc, result.payload, result.address)
         }
-        guard offset + Int(size) <= data.count else { return }
-        let payload = data.subdata(in: offset..<offset + Int(size))
-        if total <= 1 {
-            deliverUDP(assoc, payload, address)
-            return
-        }
-        var entry = defrag[key] ?? TUICDefragEntry(total: total, address: address, parts: [:])
-        if entry.total != total {
-            entry = TUICDefragEntry(total: total, address: address, parts: [:])
-        }
-        entry.parts[frag] = payload
-        if entry.parts.count >= Int(total) {
-            var joined = Data()
-            for i in 0..<total {
-                guard let part = entry.parts[i] else { return }
-                joined.append(part)
-            }
-            defrag.removeValue(forKey: key)
-            deliverUDP(assoc, joined, entry.address)
-        } else {
-            defrag[key] = entry
+    }
+
+    private func handleConnectionLost() {
+        connection = nil
+        authenticated = false
+        datagrams = nil
+        heartbeat?.cancel()
+        heartbeat = nil
+        datagramTask?.cancel()
+        datagramTask = nil
+        let flows = Array(udpFlows.values)
+        udpFlows.removeAll()
+        defrag = TUICDefragTable()
+        for flow in flows {
+            flow.closeLocally()
         }
     }
 
@@ -829,15 +995,19 @@ actor TUICNetworkCore: TUICCoreHandle {
                     guard let self else { return }
                     await self.handleDatagram(message.content)
                 } catch {
+                    if let self {
+                        await self.handleConnectionLost()
+                    }
                     return
                 }
             }
         }
         heartbeat?.cancel()
+        let intervalNs = UInt64(heartbeatInterval * 1_000_000_000)
         heartbeat = Task {
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                    try await Task.sleep(nanoseconds: intervalNs)
                 } catch {
                     return
                 }
@@ -925,6 +1095,14 @@ final class TUICUDPFlow: UDPFlowTransport, @unchecked Sendable {
         lock.unlock()
         let backend = self.backend
         Task { await backend?.closeUDPFlow(assocID: assocID) }
+    }
+
+    func closeLocally() {
+        lock.lock()
+        if closed { lock.unlock(); return }
+        closed = true
+        lock.broadcast()
+        lock.unlock()
     }
 
     func deliver(_ payload: Data, address: String) {

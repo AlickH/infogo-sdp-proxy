@@ -400,6 +400,58 @@ func runEcho(_ stream: ProxyStream, options: Options, label: String,
     }
 }
 
+func runCancelWrites(_ options: Options) -> Never {
+    guard !options.server.isEmpty, options.port > 0 else {
+        badArgs("cancel-writes 需要 --server/--port")
+    }
+    let tls = ProxyTLS.from(config: options.config, server: options.server,
+                            maps: options.maps)
+    let queue = DispatchQueue(label: "tls-core-cancel-writes")
+    let box = ResultBox<ProxyStream>()
+    ProxyTransport.connectStream(server: options.server, port: options.port,
+                                 tls: tls, queue: queue) { result in
+        box.set(result)
+    }
+    let result = waitFor(box, timeout: 15, what: "TLS 建连")
+    guard case .success(let stream) = result else {
+        failTest("cancel-writes 建连失败：\(describe(result))")
+    }
+    // 连续入队多条大块写后立即 cancel()：验证 writeQueue 中的所有 completion
+    // 都恰好被回调一次，绝不悬挂或二次回调。
+    let count = 16
+    let chunk = Data(repeating: 0x5A, count: 256 * 1024)
+    let lock = NSLock()
+    var calls = Array(repeating: 0, count: count)
+    var totalCallbacks = 0
+    let sem = DispatchSemaphore(value: 0)
+    for i in 0..<count {
+        stream.send(chunk) { _ in
+            lock.lock()
+            calls[i] += 1
+            totalCallbacks += 1
+            let done = (totalCallbacks == count)
+            lock.unlock()
+            if done { sem.signal() }
+        }
+    }
+    stream.cancel()
+    guard sem.wait(timeout: .now() + 3) == .success else {
+        lock.lock()
+        let got = totalCallbacks
+        lock.unlock()
+        failTest("cancel-writes：3s 内仅收到 \(got)/\(count) 次写回调（cancel() 漏排空 writeQueue）")
+    }
+    Thread.sleep(forTimeInterval: 0.2)
+    lock.lock()
+    let snapshot = calls
+    lock.unlock()
+    for (idx, c) in snapshot.enumerated() where c != 1 {
+        failTest("cancel-writes：send#\(idx) 回调次数 \(c) != 1")
+    }
+    print("PASS cancel-writes：\(count) 条排队写全部恰好回调 1 次")
+    exit(0)
+}
+
 func runRawEcho(_ options: Options) -> Never {
     guard !options.server.isEmpty, options.port > 0 else {
         badArgs("raw-echo 需要 --server/--port")
@@ -937,6 +989,7 @@ if mode == "supports" { runSupports() }
 let options = parseOptions(arguments)
 switch mode {
 case "raw-echo": runRawEcho(options)
+case "cancel-writes": runCancelWrites(options)
 case "trojan": runTrojan(options)
 case "https": runHTTPS(options)
 case "anytls": runAnyTLS(options)

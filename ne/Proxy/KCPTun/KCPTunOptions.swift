@@ -63,20 +63,27 @@ struct KCPTunOptions {
         let pluginOptions = maps["plugin-opts"] ?? [:]
         let explicit = isExplicit(config: config)
 
-        let serverText = explicit
-            ? (config["kcptun-server"] ?? "")
-            : "\(pluginOptions["host"] ?? config["server"] ?? ""):\(pluginOptions["port"] ?? "")"
+        let serverText: String
+        if explicit {
+            serverText = config["kcptun-server"] ?? ""
+        } else {
+            let host = pluginOptions["host"] ?? config["server"] ?? ""
+            let port = pluginOptions["port"] ?? config["port"] ?? ""
+            if host.contains(":") && !host.hasPrefix("[") {
+                serverText = "[\(host)]:\(port)"
+            } else {
+                serverText = "\(host):\(port)"
+            }
+        }
         guard let endpoint = parseEndpoint(serverText) else {
             throw DialerError.badConfig(
-                "kcptun 需要 host:port（界面字段 kcptun-server，订阅写 plugin-opts.port）")
+                "kcptun 需要 host:port（界面字段 kcptun-server，订阅写 plugin-opts.port 或节点 port）")
         }
 
-        let key = explicit
+        let rawKey = explicit
             ? (config["kcptun-key"] ?? "")
             : (pluginOptions["key"] ?? "")
-        guard !key.isEmpty else {
-            throw DialerError.badConfig("kcptun 需要 key（kcptun-key / plugin-opts.key）")
-        }
+        let key = rawKey.isEmpty ? "it's a secrect" : rawKey
 
         let cryptName = explicit
             ? (config["kcptun-crypt"] ?? "aes")
@@ -87,22 +94,30 @@ struct KCPTunOptions {
                     + KCPTunCipher.supportedNames.joined(separator: "/"))
         }
 
-        let modeName = explicit
-            ? (config["kcptun-mode"] ?? "fast3")
-            : (pluginOptions["mode"] ?? "fast3")
+        let rawMode = explicit
+            ? (config["kcptun-mode"] ?? "")
+            : (pluginOptions["mode"] ?? "")
+        let modeName = rawMode.isEmpty ? "fast" : rawMode
         guard let mode = KCPTunMode.named(modeName) else {
             throw DialerError.badConfig(
                 "kcptun 不支持 mode=\(modeName)；可选 "
                     + KCPTunMode.presets.keys.sorted().joined(separator: "/"))
         }
 
-        // FEC（datashard/parityshard）与 smux v1 没有实现：订阅里出现这些
-        // 字段时 supports() 会交给 Go，不要用错参数硬连。
-        if let ds = Int(pluginOptions["datashard"] ?? "0"), ds > 0 {
-            throw DialerError.badConfig("kcptun 原生实现未实现 FEC（datashard=\(ds)）")
-        }
-        if let ps = Int(pluginOptions["parityshard"] ?? "0"), ps > 0 {
-            throw DialerError.badConfig("kcptun 原生实现未实现 FEC（parityshard=\(ps)）")
+        // FEC（datashard/parityshard）与 smux v1 没有实现：mihomo 订阅缺省为
+        // datashard=10 / parityshard=3，因此订阅模式省略或非零均明确拒绝，
+        // 避免静默按 0/0 拨号造成对端解不开。
+        if !explicit {
+            let dsText = (pluginOptions["datashard"] ?? "").trimmingCharacters(in: .whitespaces)
+            let psText = (pluginOptions["parityshard"] ?? "").trimmingCharacters(in: .whitespaces)
+            let ds = dsText.isEmpty ? 10 : (Int(dsText) ?? -1)
+            let ps = psText.isEmpty ? 3 : (Int(psText) ?? -1)
+            if ds != 0 {
+                throw DialerError.badConfig("kcptun 原生实现未实现 FEC（datashard=\(dsText.isEmpty ? "缺省10" : dsText)）")
+            }
+            if ps != 0 {
+                throw DialerError.badConfig("kcptun 原生实现未实现 FEC（parityshard=\(psText.isEmpty ? "缺省3" : psText)）")
+            }
         }
         if let version = Int(pluginOptions["smuxver"] ?? "2"), version != 2 {
             throw DialerError.badConfig("kcptun 原生实现只支持 smuxver=2（收到 \(version)）")

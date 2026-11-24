@@ -292,8 +292,8 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
             windowEstimate = Double(window)
         }
         let elapsed = now - (epochStart ?? now) + smoothedRTT
-        let cubicTarget = Self.c * Double(maximumSegmentSize)
-            * pow(max(0, elapsed - k), 3) + windowMax
+        let dt = elapsed - k
+        let cubicTarget = Self.c * Double(maximumSegmentSize) * (dt * dt * dt) + windowMax
 
         // Reno 友好区：alpha = 3(1-beta)/(1+beta)，保证不劣于 Reno。
         let alpha = 3 * (1 - Self.beta) / (1 + Self.beta)
@@ -327,7 +327,11 @@ final class QUICCubicCongestionControl: QUICCongestionControl {
 
     private func reduceWindow(now: Double) {
         lastReduction = now
-        windowMax = max(windowMax, Double(window))
+        if Double(window) < windowMax {
+            windowMax = Double(window) * (1 + Self.beta) / 2
+        } else {
+            windowMax = Double(window)
+        }
         window = max(Int(Double(window) * Self.beta), 2 * maximumSegmentSize)
         slowStartThreshold = window
         windowEstimate = Double(window)
@@ -456,16 +460,22 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
     }
 
     func onPacketsLost(bytes: Int, packets: Int, now: Double) {
-        // BBRv1 不用丢包定义拥塞；重传由 PTO/快速重传负责。
-        _ = (bytes, packets, now)
+        // BBRv1 不用丢包定义拥塞，但必须从 inflight 扣减丢失字节，否则可能永久卡在 Drain。
+        nowRef = now
+        inflight = max(0, inflight - bytes)
+        _ = packets
     }
 
     func onRTTUpdate(smoothedRTT: Double) {
         guard smoothedRTT > 0, smoothedRTT.isFinite else { return }
-        minRTTSamples.append((nowRef, smoothedRTT))
-        let cutoff = nowRef - Self.window10s
-        minRTTSamples.removeAll { $0.time < cutoff }
-        minRTT = minRTTSamples.map(\.value).min() ?? smoothedRTT
+        if nowRef > 0 {
+            minRTTSamples.append((nowRef, smoothedRTT))
+            let cutoff = nowRef - Self.window10s
+            minRTTSamples.removeAll { $0.time < cutoff }
+            minRTT = minRTTSamples.map(\.value).min() ?? smoothedRTT
+        } else {
+            minRTT = min(minRTT, smoothedRTT)
+        }
     }
 
     func onPTO(now: Double) {
@@ -520,8 +530,11 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
 
     private func maybeProbeRTT(_ now: Double) {
         if state != .probeRTT {
-            let reference = lastProbeRTT < 0 ? 0 : lastProbeRTT
-            if now - reference >= Self.probeRTTInterval, minRTT.isFinite {
+            if lastProbeRTT < 0 {
+                lastProbeRTT = now
+                return
+            }
+            if now - lastProbeRTT >= Self.probeRTTInterval, minRTT.isFinite {
                 state = .probeRTT
                 probeRTTUntil = now + Self.probeRTTDuration
                 lastProbeRTT = now

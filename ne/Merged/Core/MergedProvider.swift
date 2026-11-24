@@ -1906,7 +1906,7 @@ final class MergedProvider: NEPacketTunnelProvider {
         var out: [String: Any] = [:]
         switch kind {
         case "wg":
-            if let v = fields["privateKey"] { out["privateKey"] = v }
+            if let v = fields["privateKey"] ?? fields["private-key"] { out["privateKey"] = v }
             // 多 peer：`peers: [{public-key: x, endpoint: a:1, allowed-ips: ...}]`
             // 每项字段名沿用 wg-quick 的连字符写法，和 mihomo 一致。
             if let peers = mapLists["peers"], !peers.isEmpty {
@@ -1944,14 +1944,37 @@ final class MergedProvider: NEPacketTunnelProvider {
                     return item
                 }.filter { ($0["publicKey"] as? String)?.isEmpty == false }
             }
-            // 单 peer 的老写法继续支持（等价于只有一个 peer）
-            if let v = fields["peerPublicKey"] { out["peerPublicKey"] = v }
-            if let v = fields["endpoint"] { out["endpoint"] = v }
-            out["allowedIPs"] = list("allowedIPs")
-            out["addresses"] = list("address")
+            // 单 peer 的老写法与 mihomo kebab-case 写法均支持
+            if let v = fields["peerPublicKey"] ?? fields["public-key"] ?? fields["publicKey"] {
+                out["peerPublicKey"] = v
+            }
+            if let v = fields["presharedKey"] ?? fields["pre-shared-key"] ?? fields["preshared-key"] {
+                out["presharedKey"] = v
+            }
+            if let v = fields["endpoint"], !v.isEmpty {
+                out["endpoint"] = v
+            } else if let host = fields["server"], !host.isEmpty,
+                      let port = fields["port"]?.trimmingCharacters(in: .whitespaces), !port.isEmpty {
+                let formatted = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+                out["endpoint"] = "\(formatted):\(port)"
+            }
+            let allowedIPs = list("allowedIPs")
+            out["allowedIPs"] = allowedIPs.isEmpty ? list("allowed-ips") : allowedIPs
+            var addresses = list("address")
+            if addresses.isEmpty {
+                for ip in list("ip") {
+                    addresses.append(ip.contains("/") ? ip : "\(ip)/32")
+                }
+                for ip6 in list("ipv6") {
+                    addresses.append(ip6.contains("/") ? ip6 : "\(ip6)/128")
+                }
+            }
+            out["addresses"] = addresses
             out["dns"] = list("dns")
             if let v = int("mtu") { out["mtu"] = v }
-            if let v = int("keepalive") { out["persistentKeepalive"] = v }
+            if let v = int("keepalive") ?? int("persistent-keepalive") {
+                out["persistentKeepalive"] = v
+            }
             // ip-stack：本引擎只有 system 语义，其余取值由引擎明确拒绝；
             // 这里必须透传，否则 YAML 里写了会被上游静默忽略。
             if let v = fields["ip-stack"], !v.isEmpty {
@@ -1987,9 +2010,13 @@ final class MergedProvider: NEPacketTunnelProvider {
                 out["ip-stack"] = mode
             }
         case "ts":
-            if let v = fields["controlURL"] { out["controlURL"] = v }
+            if let v = fields["controlURL"] ?? fields["control-url"] { out["controlURL"] = v }
             if let v = fields["hostname"] { out["hostname"] = v }
-            if let v = fields["authKey"] { out["authKey"] = v }
+            if let v = fields["authKey"] ?? fields["auth-key"] { out["authKey"] = v }
+            if let v = fields["stateDir"] ?? fields["state-dir"] { out["stateDir"] = v }
+            if let raw = fields["ephemeral"] {
+                out["ephemeral"] = raw.lowercased() == "true" || raw == "1"
+            }
             out["routes"] = list("routes")
             if let v = int("mtu") { out["mtu"] = v }
             // mihomo TailscaleOption：exit node / 接受对端子网路由 / DNS。
@@ -2006,17 +2033,24 @@ final class MergedProvider: NEPacketTunnelProvider {
                 out["networkSecret"] = v
             }
             if let v = fields["instance-name"] ?? fields["instanceName"] { out["instanceName"] = v }
-            if let v = fields["virtual-ipv4"] ?? fields["virtualIPv4"] { out["virtualIPv4"] = v }
+            if let v = fields["virtual-ipv4"] ?? fields["virtualIPv4"] ?? fields["ipv4"] {
+                out["virtualIPv4"] = v
+            }
             if let v = fields["virtual-ipv6"] ?? fields["virtualIPv6"] { out["virtualIPv6"] = v }
             out["peers"] = list("peers")
             out["listeners"] = list("listeners")
             out["mappedListeners"] = list("mapped-listeners")
             out["routes"] = list("routes")
-            out["advertisedRoutes"] = list("advertised-routes")
+            let adv = list("advertised-routes")
+            out["advertisedRoutes"] = adv.isEmpty ? list("proxy-networks") : adv
             out["exitNodes"] = list("exit-nodes")
             if let v = int("mtu") { out["mtu"] = v }
-            if let raw = fields["magic-dns-zone"] ?? fields["magicDNSZone"] {
+            if let raw = fields["magic-dns-zone"] ?? fields["magicDNSZone"] ?? fields["tld-dns-zone"] {
                 out["magicDNSZone"] = raw
+            }
+            if let raw = fields["secure-mode-private-key"] ?? fields["secureModePrivateKey"]
+                ?? fields["local-private-key"] {
+                out["secureModePrivateKey"] = raw
             }
             for (key, camel, hyphen) in [
                 ("enable-exit-node", "enableExitNode", "enable-exit-node"),
@@ -2024,6 +2058,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                 ("p2p-only", "p2pOnly", "p2p-only"),
                 ("disable-udp-hole-punching", "disableUDPHolePunching", "disable-udp-hole-punching"),
                 ("magic-dns", "magicDNS", "magic-dns"),
+                ("secure-mode", "secureMode", "secure-mode"),
                 ("enable-kcp-proxy", "enableKCPProxy", "enable-kcp-proxy"),
                 ("disable-kcp-input", "disableKCPInput", "disable-kcp-input"),
                 ("disable-relay-kcp", "disableRelayKCP", "disable-relay-kcp"),
@@ -2032,6 +2067,9 @@ final class MergedProvider: NEPacketTunnelProvider {
                     out[camel] = raw.lowercased() == "true" || raw == "1"
                 }
                 _ = key
+            }
+            if out["magicDNS"] == nil, let raw = fields["accept-dns"] {
+                out["magicDNS"] = raw.lowercased() == "true" || raw == "1"
             }
         case "zt":
             if let v = fields["network"] { out["network"] = v }
@@ -2091,6 +2129,9 @@ final class MergedProvider: NEPacketTunnelProvider {
             if let v = int("mtu") { out["mtu"] = v }
             if let v = int("ping") { out["ping"] = v }
             if let v = int("ping-restart") ?? int("pingRestart") { out["ping-restart"] = v }
+            if let peerInfoMap = maps["peer-info"], !peerInfoMap.isEmpty {
+                out["peer-info"] = peerInfoMap
+            }
             if let v = fields["comp-lzo"] ?? fields["compLZO"] { out["comp-lzo"] = v }
             out["routes"] = list("routes")
             out["addresses"] = list("address") + list("addresses")

@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// mihomo 的 Restls 客户端（`restls-opts`），AnyTLS 用它取代普通 TLS 建连。
 ///
@@ -765,7 +766,11 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
                 case .payload(let payload):
                     pendingOutput.append(payload)
                 case .consumed:
-                    continue
+                    if failure != nil || closed {
+                        needMore = true
+                    } else {
+                        continue
+                    }
                 case .needMore:
                     needMore = true
                 }
@@ -816,9 +821,29 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
                 return decoded.data.isEmpty ? .consumed : .payload(decoded.data)
             }
             // 不是 Restls 记录：mihomo listener 会把目标站点的握手后记录
-            // （NewSessionTicket / 加密 alert 等）原样转发过来。Go 客户端用
-            // TLS 应用层密钥解密后丢弃，这里直接丢弃；下行计数器必须同步前进。
-            RestlsLog.write("recv foreign record \(record.count)B type=\(type)")
+            // （NewSessionTicket / 加密 alert 等）原样转发过来。用握手期导出的
+            // TLS 1.3 serverApp 密钥做 AEAD 解密验真：MAC 不匹配必须报错断连
+            // （alertBadRecordMAC），加密 close_notify 触发 EOF，其余真实外源记录
+            // 才推进下行计数器并忽略。
+            var innerType: UInt8 = 0
+            guard let plain = tls.decryptServerAppRecord(record, innerType: &innerType) else {
+                fail(DialerError.transport("Restls: 外源 TLS 记录解密失败 (alertBadRecordMAC)"))
+                return .consumed
+            }
+            if innerType == 0x15 {
+                if plain.count >= 2 {
+                    let desc = plain[plain.startIndex + 1]
+                    if desc == 0 {
+                        closed = true
+                    } else {
+                        fail(DialerError.transport("Restls: 收到加密 alert desc=\(desc)"))
+                    }
+                } else {
+                    closed = true
+                }
+                return .consumed
+            }
+            RestlsLog.write("recv foreign record \(record.count)B type=\(type) inner=\(innerType)")
             layer.noteForeignRecord()
             return .consumed
         case 0x15:
@@ -965,7 +990,11 @@ enum RestlsSessionId {
         }
         let digest = Blake3.keyed(key: secret, data: materials)
         var sessionId = Data(digest[0..<16])
-        sessionId.append(Data(repeating: 0, count: 16))
+        var tail = [UInt8](repeating: 0, count: 16)
+        if SecRandomCopyBytes(kSecRandomDefault, tail.count, &tail) != errSecSuccess {
+            for i in 0..<tail.count { tail[i] = UInt8.random(in: 0...255) }
+        }
+        sessionId.append(contentsOf: tail)
         return sessionId
     }
 }

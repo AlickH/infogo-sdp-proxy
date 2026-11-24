@@ -76,6 +76,33 @@ struct BBRSelfTest {
         check("ProbeRTT 窗口 4×MSS", rttCC.congestionWindow == 4 * 1200,
               "\(rttCC.congestionWindow)")
 
+        // 真实 uptime 起点（now = 50_000.0）：前几包不得跳过 Startup 进入 ProbeRTT。
+        let uptimeCC = QUICBBRCongestionControl()
+        var t = 50_000.0
+        uptimeCC.onRTTUpdate(smoothedRTT: 0.05)
+        t = feed(uptimeCC, from: t, rounds: 2)
+        check("uptime=50000 首两包保持 Startup", uptimeCC.debugState == "startup",
+              uptimeCC.debugState)
+        // 完整经历 Startup -> Drain -> ProbeBW（10s 内不应触发 ProbeRTT）
+        var sawStates = Set<String>([uptimeCC.debugState])
+        for _ in 0..<120 {
+            t = feed(uptimeCC, from: t, rounds: 1)
+            sawStates.insert(uptimeCC.debugState)
+        }
+        check("uptime=50000 10s 内不误进 ProbeRTT", !sawStates.contains("probeRTT"),
+              "saw=\(sawStates.sorted())")
+        check("uptime=50000 正常进入 ProbeBW", uptimeCC.debugState == "probeBW",
+              "state=\(uptimeCC.debugState) saw=\(sawStates.sorted())")
+
+        // 丢包应扣减 inflight，不能永久卡死在 Drain。
+        let drainCC = QUICBBRCongestionControl()
+        var dt = 50_000.0
+        drainCC.onPacketSent(bytes: 100_000, now: dt)
+        drainCC.onPacketsLost(bytes: 100_000, packets: 80, now: dt + 0.01)
+        dt = feed(drainCC, from: dt + 0.02, rounds: 100)
+        check("丢包后不卡死 Drain", drainCC.debugState == "probeBW",
+              drainCC.debugState)
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

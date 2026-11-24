@@ -13,6 +13,19 @@ import Foundation
 final class SSHDialer: ProxyDialer, @unchecked Sendable {
     static var types: [String] { ["ssh"] }
 
+    static func supports(config: [String: String],
+                         maps: [String: [String: String]] = [:]) -> Bool {
+        let server = config["server"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let port = UInt16(config["port"] ?? "") ?? 0
+        let username = (config["username"] ?? config["user"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = config["password"] ?? ""
+        let privateKey = (config["private-key"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !server.isEmpty && port > 0 && !username.isEmpty
+            && (!password.isEmpty || !privateKey.isEmpty)
+    }
+
     private let server: String
     private let port: UInt16
     private let username: String
@@ -64,9 +77,24 @@ final class SSHDialer: ProxyDialer, @unchecked Sendable {
             return
         }
 
+        let resolvedKey: String?
+        if privateKey.isEmpty {
+            resolvedKey = nil
+        } else if privateKey.contains("PRIVATE KEY") {
+            resolvedKey = privateKey
+        } else {
+            let path = NSString(string: privateKey).expandingTildeInPath
+            do {
+                resolvedKey = try String(contentsOfFile: path, encoding: .utf8)
+            } catch {
+                completion(.failure(DialerError.badConfig("ssh 无法读取 private-key 文件 \(privateKey)：\(error.localizedDescription)")))
+                return
+            }
+        }
+
         let client = SSHClient(server: server, port: port, username: username,
                                password: password.isEmpty ? nil : password,
-                               privateKey: privateKey.isEmpty ? nil : privateKey,
+                               privateKey: resolvedKey,
                                passphrase: passphrase.isEmpty ? nil : passphrase,
                                hostKeys: hostKeys.isEmpty ? nil : hostKeys,
                                hostKeyAlgorithms: hostKeyAlgorithms.isEmpty ? nil : hostKeyAlgorithms,

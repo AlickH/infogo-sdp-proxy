@@ -273,7 +273,7 @@ enum SSRProtocolKind: Equatable {
     }
 
     func make(key: Data, iv: Data, auth: SSRAuthIdentity,
-              param: String) -> SSRProtocolClient {
+              param: String, obfsOverhead: Int = 0) -> SSRProtocolClient {
         switch self {
         case .origin:
             return SSROriginProtocol()
@@ -287,7 +287,7 @@ enum SSRProtocolKind: Equatable {
                                  hash: .sha1)
         case .authChain(let variant):
             return SSRAuthChain(key: key, iv: iv, auth: auth, param: param,
-                                variant: variant)
+                                variant: variant, obfsOverhead: obfsOverhead)
         }
     }
 }
@@ -909,12 +909,13 @@ struct SSRXorShift128Plus {
 /// a/b/c/d 的规则见 `randDataLength`，其中 b/c/d 读 protocol overhead（=4）。
 final class SSRAuthChain: SSRProtocolClient {
     static let unitLength = 2800
-    static let overhead = 4
+    static let baseOverhead = 4
 
     private let key: Data
     private let iv: Data
     private let auth: SSRAuthIdentity
     private let variant: SSRAuthChainVariant
+    private let overhead: Int
     private let userKey: Data
     private let userID: UInt32
 
@@ -936,11 +937,12 @@ final class SSRAuthChain: SSRProtocolClient {
     private var dataSizeList0: [Int] = []
 
     init(key: Data, iv: Data, auth: SSRAuthIdentity,
-         param: String, variant: SSRAuthChainVariant) {
+         param: String, variant: SSRAuthChainVariant, obfsOverhead: Int = 0) {
         self.key = key
         self.iv = iv
         self.auth = auth
         self.variant = variant
+        self.overhead = Self.baseOverhead + obfsOverhead
         var userKey = key
         var userID = UInt32.random(in: 0...UInt32.max)
         let parts = param.split(separator: ":", maxSplits: 1)
@@ -1086,7 +1088,7 @@ final class SSRAuthChain: SSRProtocolClient {
         encrypted.append(SSRWire.le32(UInt32(truncatingIfNeeded: Int(Date().timeIntervalSince1970))))
         encrypted.append(auth.clientID)
         encrypted.append(SSRWire.le32(auth.connectionID))
-        encrypted.append(SSRWire.le16(UInt16(Self.overhead)))
+        encrypted.append(SSRWire.le16(UInt16(overhead)))
         encrypted.append(SSRWire.le16(0))
         let cipherKey = Self.kdf(userKey: userKey, salt: variant.rawValue)
         if let block = SSRAES128CBC.process(encrypted, key: cipherKey, encrypt: true) {
@@ -1168,17 +1170,17 @@ final class SSRAuthChain: SSRProtocolClient {
         if length >= 1440 { return 0 }
         random.initFromBinAndLength(hash, length)
         if !dataSizeList.isEmpty {
-            let pos = searchLengthList(dataSizeList, length + Self.overhead)
+            let pos = searchLengthList(dataSizeList, length + overhead)
             let finalPos = pos + Int(random.next() % UInt64(dataSizeList.count))
             if finalPos < dataSizeList.count {
-                return dataSizeList[finalPos] - length - Self.overhead
+                return dataSizeList[finalPos] - length - overhead
             }
         }
         if !dataSizeList2.isEmpty {
-            let pos = searchLengthList(dataSizeList2, length + Self.overhead)
+            let pos = searchLengthList(dataSizeList2, length + overhead)
             let finalPos = pos + Int(random.next() % UInt64(dataSizeList2.count))
             if finalPos < dataSizeList2.count {
-                return dataSizeList2[finalPos] - length - Self.overhead
+                return dataSizeList2[finalPos] - length - overhead
             }
             if finalPos < pos + dataSizeList2.count - 1 { return 0 }
         }
@@ -1192,7 +1194,7 @@ final class SSRAuthChain: SSRProtocolClient {
     /// 超出表范围时退回 a 式分档（注意此分支在 init 之后）。
     private func chainCRandLength(_ length: Int, _ hash: Data,
                                   _ random: inout SSRXorShift128Plus) -> Int {
-        let wanted = length + Self.overhead
+        let wanted = length + overhead
         random.initFromBinAndLength(hash, length)
         guard let last = dataSizeList0.last, wanted < last else {
             if length > 1440 { return 0 }
@@ -1209,7 +1211,7 @@ final class SSRAuthChain: SSRProtocolClient {
     /// d：超出表范围直接 0 填充（这一判断发生在 init 之前，不消耗随机数）。
     private func chainDRandLength(_ length: Int, _ hash: Data,
                                   _ random: inout SSRXorShift128Plus) -> Int {
-        let wanted = length + Self.overhead
+        let wanted = length + overhead
         guard let last = dataSizeList0.last, wanted < last else { return 0 }
         random.initFromBinAndLength(hash, length)
         let pos = searchLengthList(dataSizeList0, wanted)
@@ -1273,6 +1275,11 @@ enum SSRObfsKind {
         case "random_head", "random_head_compatible": return .randomHead
         default: return nil
         }
+    }
+
+    /// tls1.2_ticket_auth / tls1.2_ticket_fastauth 的记录层开销为 5 字节，其余为 0。
+    var overhead: Int {
+        self == .tls12TicketAuth ? 5 : 0
     }
 
     func make(param: String, host: String, port: UInt16, key: Data,
@@ -1388,9 +1395,12 @@ final class SSRHTTPObfs: SSRObfsClient {
         head += Self.percentHex(headData)
         head += " HTTP/1.1\r\nHost: \(chosen)\(portSuffix)\r\n"
         if let body {
-            // http_simple 把 \n 和真实换行都转成 CRLF；http_post 只转换 \n。
-            head += post ? body.replacingOccurrences(of: "\\n", with: "\r\n")
-                         : body.replacingOccurrences(of: "\n", with: "\r\n")
+            // http_simple 与 http_post 均同时将字面量 "\n" 与真实换行转换为 CRLF。
+            let normalized = body
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\n", with: "\r\n")
+            head += normalized
             head += "\r\n\r\n"
         } else if post {
             head += "User-Agent: \(Self.userAgents.randomElement()!)\r\n"
@@ -1534,6 +1544,17 @@ final class SSRTLS12TicketAuthObfs: SSRObfsClient {
         guard recvBuffer.count >= handshakeEnd else { return Data() }
         let handshake = recvBuffer.prefix(handshakeEnd)
         let macKey = key + clientID
+        // 同时校验 ServerHello random 末 10 字节 HMAC-SHA1(key+clientID, random[0..<22])[:10]
+        // （偏移 11..<33 为 random 前 22B，33..<43 为后 10B）与末尾 10 字节 Finished HMAC。
+        guard handshake.count >= 43 else {
+            throw SSRObfsError.malformed("tls ServerHello 长度不足")
+        }
+        let sIdx = handshake.startIndex
+        let serverRandomMAC = Data(HMAC<Insecure.SHA1>.authenticationCode(
+            for: handshake[(sIdx + 11)..<(sIdx + 33)], using: SymmetricKey(data: macKey)))
+        guard Data(handshake[(sIdx + 33)..<(sIdx + 43)]) == serverRandomMAC.prefix(10) else {
+            throw SSRObfsError.malformed("tls ServerHello random 校验失败")
+        }
         let mac = Data(HMAC<Insecure.SHA1>.authenticationCode(
             for: handshake.prefix(finishedMACStart), using: SymmetricKey(data: macKey)))
         guard Data(handshake[finishedMACStart..<handshakeEnd]) == mac.prefix(10) else {
@@ -1751,6 +1772,7 @@ final class SSRCFB: @unchecked Sendable {
 final class SSRStream: ProxyStream, @unchecked Sendable {
     private let conn: NWConnection
     private let queue: DispatchQueue
+    private let work = DispatchQueue(label: "ssr.stream.work")
     private let config: SSRStreamConfig
     private let key: Data
 
@@ -1768,6 +1790,7 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
     private var reading = false
+    private var sendClosed = false
     private var closed = false
 
     private static let highWatermark = 256 * 1024
@@ -1780,85 +1803,118 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         self.key = config.key
         self.queue = queue
         conn.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed(let error):
-                self?.fail(DialerError.transport("\(error)"))
-            case .cancelled:
-                self?.fail(DialerError.transport("连接被取消"))
-            default:
-                break
+            guard let self else { return }
+            self.work.async {
+                switch state {
+                case .failed(let error):
+                    self.fail(DialerError.transport("\(error)"))
+                case .cancelled:
+                    self.fail(DialerError.transport("连接被取消"))
+                default:
+                    break
+                }
             }
         }
     }
 
     func start(completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        writeIV = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
-        guard let encryptor = SSRCFB(key: key, iv: writeIV, encrypt: true) else {
-            completion(.failure(DialerError.transport("ssr 初始化加密失败")))
-            return
-        }
-        self.encryptor = encryptor
-        self.protocolLayer = config.protocolKind.make(key: key, iv: writeIV,
-                                                      auth: config.auth,
-                                                      param: config.protocolParam)
-        self.obfs = config.obfsKind.make(param: config.obfsParam,
-                                         host: config.obfsHost,
-                                         port: config.obfsPort,
-                                         key: key, ivLength: 16,
-                                         headLength: config.target.count)
-        // completion 返回前没有别人保留 stream，所以闭包里强持有 self。
-        sendThroughLayers(config.target) { error in
-            if let error {
-                completion(.failure(error))
-            } else {
-                completion(.success(self))
+        work.async {
+            self.writeIV = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
+            guard let encryptor = SSRCFB(key: self.key, iv: self.writeIV, encrypt: true) else {
+                self.queue.async { completion(.failure(DialerError.transport("ssr 初始化加密失败"))) }
+                return
+            }
+            self.encryptor = encryptor
+            self.protocolLayer = self.config.protocolKind.make(
+                key: self.key, iv: self.writeIV,
+                auth: self.config.auth,
+                param: self.config.protocolParam,
+                obfsOverhead: self.config.obfsKind.overhead)
+            self.obfs = self.config.obfsKind.make(param: self.config.obfsParam,
+                                                  host: self.config.obfsHost,
+                                                  port: self.config.obfsPort,
+                                                  key: self.key, ivLength: 16,
+                                                  headLength: self.config.target.count)
+            // completion 返回前没有别人保留 stream，所以闭包里强持有 self。
+            self.sendThroughLayers(self.config.target) { error in
+                self.queue.async {
+                    if let error {
+                        completion(.failure(error))
+                    } else {
+                        completion(.success(self))
+                    }
+                }
             }
         }
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        guard failure == nil, !closed else {
-            completion(failure ?? DialerError.transport("ssr 连接已关闭"))
-            return
-        }
-        guard encryptor != nil else {
-            completion(DialerError.transport("ssr 还没开始"))
-            return
-        }
-        sendThroughLayers(data) { error in
-            completion(error.map { DialerError.transport("ssr 发送失败：\($0)") })
+        work.async {
+            guard self.failure == nil, !self.closed, !self.sendClosed else {
+                let err = self.failure ?? DialerError.transport("ssr 连接已关闭")
+                self.queue.async { completion(err) }
+                return
+            }
+            guard self.encryptor != nil else {
+                self.queue.async { completion(DialerError.transport("ssr 还没开始")) }
+                return
+            }
+            self.sendThroughLayers(data) { error in
+                let mapped = error.map { DialerError.transport("ssr 发送失败：\($0)") }
+                self.queue.async { completion(mapped) }
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            return
+        work.async {
+            if let failure = self.failure {
+                self.queue.async { completion(nil, false, failure) }
+                return
+            }
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, max(1, maximumLength))
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                self.queue.async { completion(chunk, false, nil) }
+                return
+            }
+            if self.eof {
+                self.queue.async { completion(nil, true, nil) }
+                return
+            }
+            if self.closed {
+                self.queue.async { completion(nil, false, DialerError.transport("ssr 连接已取消")) }
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = maximumLength
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     func finishSend() {
-        guard !closed else { return }
-        closed = true
-        conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
-                  completion: .contentProcessed { _ in })
+        work.async {
+            guard !self.closed, !self.sendClosed else { return }
+            self.sendClosed = true
+            self.conn.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                           completion: .contentProcessed { _ in })
+        }
     }
 
     func cancel() {
-        closed = true
-        conn.cancel()
+        work.async {
+            guard !self.closed else { return }
+            self.closed = true
+            self.sendClosed = true
+            let pending = self.pendingReceive
+            self.pendingReceive = nil
+            self.conn.cancel()
+            if let pending {
+                self.queue.async { pending(nil, false, DialerError.transport("ssr 连接已取消")) }
+            }
+        }
     }
 
     // MARK: 发送
@@ -1899,34 +1955,37 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
             [weak self] data, _, isDone, error in
             guard let self else { return }
-            self.reading = false
-            if let error {
-                self.fail(error)
-                return
-            }
-            if let data, !data.isEmpty, let obfs = self.obfs {
-                do {
-                    let decoded = try obfs.decode(data)
-                    if !decoded.isEmpty { self.processCiphertext(decoded) }
-                    let pending = obfs.takePending()
-                    if !pending.isEmpty {
-                        self.sendWire(pending) { [weak self] error in
-                            if let error { self?.fail(error) }
-                        }
-                    }
-                } catch {
+            self.work.async {
+                self.reading = false
+                if let error {
                     self.fail(error)
                     return
                 }
-                self.deliver()
+                if let data, !data.isEmpty, let obfs = self.obfs {
+                    do {
+                        let decoded = try obfs.decode(data)
+                        if !decoded.isEmpty { self.processCiphertext(decoded) }
+                        let pending = obfs.takePending()
+                        if !pending.isEmpty {
+                            self.sendWire(pending) { [weak self] error in
+                                guard let self, let error else { return }
+                                self.work.async { self.fail(error) }
+                            }
+                        }
+                    } catch {
+                        self.fail(error)
+                        return
+                    }
+                    self.deliver()
+                }
+                if self.failure != nil { return }
+                if isDone {
+                    self.eof = true
+                    self.deliver()
+                    return
+                }
+                self.pump()
             }
-            if self.failure != nil { return }
-            if isDone {
-                self.eof = true
-                self.deliver()
-                return
-            }
-            self.pump()
         }
     }
 
@@ -1968,10 +2027,10 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
             let chunk = Data(inbound.prefix(n))
             inbound.removeFirst(n)
             pendingReceive = nil
-            completion(chunk, false, nil)
+            queue.async { completion(chunk, false, nil) }
         } else if eof {
             pendingReceive = nil
-            completion(nil, true, nil)
+            queue.async { completion(nil, true, nil) }
         }
     }
 
@@ -1980,8 +2039,11 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         failure = error
         let pending = pendingReceive
         pendingReceive = nil
-        pending?(nil, false, error)
-        onFailure?(error)
+        let onFail = onFailure
+        queue.async {
+            pending?(nil, false, error)
+            onFail?(error)
+        }
     }
 }
 
@@ -2241,29 +2303,19 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         }
     }
 
-    /// 一个 UDP 数据报 → (payload, 回包目标地址)。协议校验失败返回 nil 并
-    /// 关闭通道（错误已经记进 failure，随后的 send/receive 会看到）。
+    /// 一个 UDP 数据报 → (payload, 回包目标地址)。单个损坏/验签失败包直接丢弃，
+    /// 不杀死整个 UDP 通道（C-5）。
     private func decode(_ packet: Data) -> (payload: Data, address: String)? {
-        guard packet.count > 16 else {
-            fail(SSRProtocolError.invalidLength(packet.count))
-            return nil
-        }
+        guard packet.count > 16 else { return nil }
         let iv = Data(packet.prefix(16))
-        guard let decryptor = SSRCFB(key: key, iv: iv, encrypt: false) else {
-            fail(DialerError.transport("ssr UDP 初始化解密失败"))
-            return nil
-        }
+        guard let decryptor = SSRCFB(key: key, iv: iv, encrypt: false) else { return nil }
         do {
             let plain = try codec.decode(decryptor.process(Data(packet.dropFirst(16))))
-            guard let parsed = SOCKS5Address.decode(plain) else {
-                fail(DialerError.transport("ssr UDP 回包地址非法"))
-                return nil
-            }
+            guard let parsed = SOCKS5Address.decode(plain) else { return nil }
             let address = parsed.host.contains(":")
                 ? "[\(parsed.host)]:\(parsed.port)" : "\(parsed.host):\(parsed.port)"
             return (parsed.payload, address)
         } catch {
-            fail(error)
             return nil
         }
     }

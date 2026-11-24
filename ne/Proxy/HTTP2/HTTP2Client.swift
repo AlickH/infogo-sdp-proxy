@@ -217,6 +217,10 @@ final class HTTP2Request: @unchecked Sendable {
         queue.async {
             guard !self.closed else { return }
             self.closed = true
+            let error = HTTP2Error.streamClosed("请求已取消")
+            let queued = self.pending
+            self.pending.removeAll()
+            for chunk in queued { chunk.completion?(error) }
             self.client?.cancelRequest(self.streamID)
             self.client?.forgetRequest(self.streamID)
         }
@@ -259,7 +263,7 @@ final class HTTP2Request: @unchecked Sendable {
     }
 
     fileprivate func adjustSendWindow(_ delta: Int) {
-        streamSendWindow = max(0, streamSendWindow + delta)
+        streamSendWindow += delta
         flush()
     }
 
@@ -712,9 +716,32 @@ final class HTTP2Client: @unchecked Sendable {
                              streamID: Int, payload: Data) {
         switch type {
         case .data:
-            guard let request = requests[streamID] else { return }
+            guard let request = requests[streamID] else {
+                if !payload.isEmpty {
+                    var wu = Data()
+                    wu.appendBigEndian(UInt32(payload.count))
+                    sendFrame(type: .windowUpdate, flags: 0, streamID: 0,
+                              payload: wu)
+                }
+                return
+            }
+            var data = payload
+            if flags & HTTP2Flag.padded != 0 {
+                guard !payload.isEmpty else {
+                    fail(HTTP2Error.protocolViolation("带 padding 的 DATA 为空"))
+                    return
+                }
+                let pad = Int(payload[payload.startIndex])
+                guard 1 + pad <= payload.count else {
+                    fail(HTTP2Error.protocolViolation("DATA padding 非法"))
+                    return
+                }
+                data = payload.subdata(in: (payload.startIndex + 1)..<(payload.endIndex - pad))
+            }
+            if !data.isEmpty {
+                request.receiveData(data)
+            }
             if !payload.isEmpty {
-                request.receiveData(payload)
                 updateReceiveWindow(streamID: streamID, count: payload.count)
             }
             if flags & HTTP2Flag.endStream != 0 { request.receiveEndStream() }
@@ -728,18 +755,14 @@ final class HTTP2Client: @unchecked Sendable {
                 return
             }
             var offset = 0
+            var padding = 0
             if flags & HTTP2Flag.padded != 0 {
                 guard !payload.isEmpty else {
                     fail(HTTP2Error.protocolViolation("带 padding 的 HEADERS 为空"))
                     return
                 }
-                let padding = Int(payload[payload.startIndex])
+                padding = Int(payload[payload.startIndex])
                 offset = 1
-                guard payload.count >= offset + padding else {
-                    fail(HTTP2Error.protocolViolation("HEADERS padding 非法"))
-                    return
-                }
-                _ = padding
             }
             if flags & HTTP2Flag.priority != 0 {
                 guard payload.count >= offset + 5 else {
@@ -748,7 +771,11 @@ final class HTTP2Client: @unchecked Sendable {
                 }
                 offset += 5
             }
-            let end = payload.count
+            guard payload.count >= offset + padding else {
+                fail(HTTP2Error.protocolViolation("HEADERS padding 非法"))
+                return
+            }
+            let end = payload.count - padding
             let block = payload.subdata(
                 in: (payload.startIndex + offset)..<(payload.startIndex + end))
             pendingHeadersBlock = [UInt8](block)
@@ -810,12 +837,14 @@ final class HTTP2Client: @unchecked Sendable {
             request.fail(HTTP2Error.streamClosed(
                 "流被重置 (code=\(code))"))
         case .goaway:
-            let code = payload.count >= 4
-                ? UInt32(payload[payload.startIndex]) << 24
-                    | UInt32(payload[payload.startIndex + 1]) << 16
-                    | UInt32(payload[payload.startIndex + 2]) << 8
-                    | UInt32(payload[payload.startIndex + 3])
-                : 0
+            guard payload.count >= 8 else {
+                fail(HTTP2Error.protocolViolation("GOAWAY 帧长度非法 (\(payload.count) < 8)"))
+                return
+            }
+            let code = UInt32(payload[payload.startIndex + 4]) << 24
+                | UInt32(payload[payload.startIndex + 5]) << 16
+                | UInt32(payload[payload.startIndex + 6]) << 8
+                | UInt32(payload[payload.startIndex + 7])
             fail(HTTP2Error.connection("收到 GOAWAY (code=\(code))"))
         case .pushPromise:
             fail(HTTP2Error.protocolViolation("服务端发送了 PUSH_PROMISE"))
@@ -920,6 +949,9 @@ final class HTTP2Client: @unchecked Sendable {
         let connects = pendingConnects
         pendingConnects.removeAll()
         for open in connects { open.completion(.failure(error)) }
+        let reqs = pendingRequests
+        pendingRequests.removeAll()
+        for req in reqs { req.completion(.failure(error)) }
         let snapshot = Array(requests.values)
         for request in snapshot { request.fail(error) }
         requests.removeAll()
@@ -945,11 +977,25 @@ final class HTTP2Client: @unchecked Sendable {
             self.pingTimer?.cancel()
             self.pingTimer = nil
             self.bridge.close()
+            let closeError = HTTP2Error.streamClosed("连接已关闭")
+            let pending = self.pendingOpens
+            self.pendingOpens.removeAll()
+            for open in pending { open.completion(.failure(closeError)) }
+            let connects = self.pendingConnects
+            self.pendingConnects.removeAll()
+            for open in connects { open.completion(.failure(closeError)) }
+            let reqs = self.pendingRequests
+            self.pendingRequests.removeAll()
+            for req in reqs { req.completion(.failure(closeError)) }
             let snapshot = Array(self.requests.values)
             for request in snapshot {
-                request.fail(HTTP2Error.streamClosed("连接已关闭"))
+                request.fail(closeError)
             }
             self.requests.removeAll()
+            if let completion = self.startCompletion {
+                self.startCompletion = nil
+                completion(closeError)
+            }
         }
     }
 }

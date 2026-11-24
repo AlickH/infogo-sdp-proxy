@@ -173,13 +173,16 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 case .success(.some(let bytes)):
                     let length = Int(bytes[bytes.startIndex]) << 8
                         | Int(bytes[bytes.startIndex + 1])
+                    if length == 0 {
+                        self.close()
+                        return
+                    }
                     if self.security.dataCipher == nil {
                         // none：长度就是明文长度。
-                        guard length > 0 else { self.close(); return }
                         self.readPayload(length: length)
                     } else {
-                        // AEAD：长度 = 明文长度 + 16 字节 tag。
-                        guard length > 16, length <= 65535 else {
+                        // AEAD：长度 = 明文长度 + 16 字节 tag（允许 length == 16 的 0B 明文块）。
+                        guard length >= 16, length <= 65535 else {
                             self.close(); return
                         }
                         self.readPayload(length: length)

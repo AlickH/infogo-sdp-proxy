@@ -891,11 +891,12 @@ final class TLSMirrorStream: ProxyStream, @unchecked Sendable {
             deliver(completion, DialerError.transport("tlsmirror hidden 记录开销非法"))
             return
         }
+        let base = data.startIndex
         var offset = 0
         var records: [Data] = []
         while offset < data.count {
             let end = min(offset + maxPlaintext, data.count)
-            var plain = Data(data[offset..<end])
+            var plain = Data(data[(base + offset)..<(base + end)])
             if options.transportLayerPadding {
                 plain = TLSMirrorPadding.pack(plain)
             }

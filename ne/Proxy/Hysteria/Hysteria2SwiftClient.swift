@@ -33,8 +33,9 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
     private let obfsPassword: String
     private let geckoMin: Int
     private let geckoMax: Int
-    private let hopPorts: [UInt16]
-    private let hopSeconds: Double
+    private let hopRanges: [ClosedRange<UInt16>]
+    private let hopMinSeconds: Double
+    private let hopMaxSeconds: Double
     /// ECH：已解码的 ECHConfigList；nil 表示不开 ECH。
     private let echConfigList: Data?
     /// mTLS 客户端证书；空表示不做客户端认证。
@@ -71,7 +72,8 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
     init(server: String, port: UInt16, sni: String, insecure: Bool, auth: String,
          downBps: UInt64, upBps: UInt64, obfsType: String, obfsPassword: String,
-         geckoMin: Int, geckoMax: Int, ports: [UInt16], hopSeconds: Double,
+         geckoMin: Int, geckoMax: Int, portRanges: [ClosedRange<UInt16>],
+         hopMinSeconds: Double, hopMaxSeconds: Double,
          echConfigList: Data?, clientCertificate: QUICClientCertificate) {
         self.server = server
         self.port = port
@@ -84,11 +86,13 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         self.obfsPassword = obfsPassword
         self.geckoMin = geckoMin
         self.geckoMax = geckoMax
-        self.hopPorts = ports
-        self.hopSeconds = hopSeconds
+        self.hopRanges = portRanges
+        self.hopMinSeconds = hopMinSeconds
+        self.hopMaxSeconds = hopMaxSeconds
         self.echConfigList = echConfigList
         self.clientCertificate = clientCertificate
-        self.currentPort = port
+        // 首次建连优先从 hopRanges 随机选端口
+        self.currentPort = Hysteria2Dialer.randomPort(in: portRanges) ?? port
         var id = UInt32.random(in: 1...UInt32.max)
         if id == 0 { id = 1 }
         self.nextSessionID = id
@@ -158,10 +162,13 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.maxDatagramSize = 1400
         config.idleTimeout = 30
+        config.keepAliveInterval = 10
         if upBps > 0 {
             config.congestionControl = .brutal
             config.brutalTXRate = upBps * 8
             config.brutalRXRate = downBps * 8
+        } else {
+            config.congestionControl = .bbr
         }
         if !obfsType.isEmpty {
             // 复用 HysteriaQUICC.mm 的 HQObfsCodec（包连接层）。
@@ -177,7 +184,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
            !qlog.isEmpty {
             config.qlogPath = qlog
         }
-        let connection = SwiftQUICConnection(host: server, port: port,
+        let connection = SwiftQUICConnection(host: server, port: currentPort,
                                              configuration: config, queue: queue)
         self.connection = connection
         connection.onStateChange = { [weak self] state in
@@ -272,6 +279,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
         var status = 0
         var udp = false
         var serverRx: UInt64 = 0
+        var ccRxAuto = false
         for (name, value) in fields {
             switch name.lowercased() {
             case ":status":
@@ -279,7 +287,12 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             case "hysteria-udp":
                 udp = value == "true" || value == "1"
             case "hysteria-cc-rx":
-                if value != "auto" { serverRx = UInt64(value) ?? 0 }
+                let trimmed = value.trimmingCharacters(in: .whitespaces).lowercased()
+                if trimmed == "auto" {
+                    ccRxAuto = true
+                } else {
+                    serverRx = UInt64(trimmed) ?? 0
+                }
             default:
                 break
             }
@@ -288,8 +301,17 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
             fail(DialerError.rejected("Hysteria2 认证被拒绝（HTTP \(status)）"))
             return
         }
-        Hysteria2SwiftLog.log("认证通过 udp=\(udp) server_rx=\(serverRx) "
-                              + "tx=\(upBps * 8)bps cc=\(upBps > 0 ? "brutal" : "newreno")")
+        let ccDesc: String
+        if ccRxAuto || upBps == 0 {
+            connection?.switchCongestionControl(to: .bbr)
+            ccDesc = "bbr"
+        } else {
+            let actualTx = serverRx > 0 ? min(upBps, serverRx) : upBps
+            connection?.switchCongestionControl(to: .brutal, brutalTXBitsPerSecond: actualTx * 8)
+            ccDesc = "brutal(\(actualTx * 8)bps)"
+        }
+        Hysteria2SwiftLog.log("认证通过 udp=\(udp) server_rx=\(serverRx) cc_auto=\(ccRxAuto) "
+                              + "tx=\(upBps * 8)bps cc=\(ccDesc)")
         stateLock.lock()
         stateUDPEnabled = udp
         stateLock.unlock()
@@ -410,7 +432,7 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
               let fragCount = readU8(data, &offset),
               let addrLength = readVarint(data, &offset),
               addrLength <= 2048,
-              offset + Int(addrLength) < data.count else { return }
+              offset + Int(addrLength) <= data.count else { return }
         let address = String(data: data[offset..<offset + Int(addrLength)],
                              encoding: .utf8) ?? ""
         offset += Int(addrLength)
@@ -491,20 +513,35 @@ final class Hysteria2SwiftClient: Hysteria2ClientBackend, @unchecked Sendable {
 
     // MARK: - 端口跳跃
 
+    private var totalHopPortCount: Int {
+        hopRanges.reduce(0) { $0 + Int($1.upperBound) - Int($1.lowerBound) + 1 }
+    }
+
     private func startHopTimer() {
-        guard hopPorts.count > 1, hopSeconds > 0 else { return }
+        guard totalHopPortCount > 1, hopMinSeconds > 0 else { return }
+        scheduleNextHop()
+    }
+
+    private func scheduleNextHop() {
+        guard !cancelled, failure == nil, totalHopPortCount > 1, hopMinSeconds > 0 else { return }
         hopTimer?.cancel()
+        let delay = hopMaxSeconds > hopMinSeconds
+            ? Double.random(in: hopMinSeconds...hopMaxSeconds)
+            : hopMinSeconds
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + hopSeconds, repeating: hopSeconds)
-        timer.setEventHandler { [weak self] in self?.performHop() }
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            self?.performHop()
+            self?.scheduleNextHop()
+        }
         timer.resume()
         hopTimer = timer
     }
 
     private func performHop() {
         guard let connection, ready, !migrating else { return }
-        let candidates = hopPorts.filter { $0 != currentPort }
-        guard let target = candidates.randomElement() else { return }
+        guard let target = Hysteria2Dialer.randomPort(in: hopRanges, excluding: currentPort),
+              target != currentPort else { return }
         migrating = true
         connection.migrateToNewPath(port: target, timeout: 5) { result in
             self.queue.async {
@@ -798,7 +835,7 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
     private let lock = NSCondition()
     private var queue: [(payload: Data, address: String)] = []
     private var closed = false
-    private var defrag: [UInt16: (count: UInt8, parts: [UInt8: Data])] = [:]
+    private var defrag: [UInt16: (count: UInt8, address: String?, parts: [UInt8: Data], createdAt: Date)] = [:]
 
     init(client: Hysteria2SwiftClient, sessionID: UInt32) {
         self.client = client
@@ -853,16 +890,34 @@ final class Hysteria2SwiftUDPSession: Hysteria2UDPHandle, @unchecked Sendable {
             return
         }
         guard fragID < fragCount else { return }
-        var entry = defrag[packetID] ?? (fragCount, [:])
+        let now = Date()
+        defrag = defrag.filter { now.timeIntervalSince($0.value.createdAt) <= 10 }
+        var entry: (count: UInt8, address: String?, parts: [UInt8: Data], createdAt: Date)
+        if let existing = defrag[packetID], existing.count == fragCount {
+            entry = existing
+        } else {
+            if defrag.count >= 256,
+               let oldest = defrag.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                defrag.removeValue(forKey: oldest)
+            }
+            entry = (fragCount, nil, [:], now)
+        }
+        if fragID == 0 {
+            entry.address = address
+        }
         entry.parts[fragID] = payload
         if entry.parts.count >= Int(fragCount) {
             var joined = Data()
             for index in 0..<fragCount {
-                guard let part = entry.parts[index] else { return }
+                guard let part = entry.parts[index] else {
+                    defrag[packetID] = entry
+                    return
+                }
                 joined.append(part)
             }
+            let finalAddress = entry.address ?? address
             defrag.removeValue(forKey: packetID)
-            enqueue(joined, address)
+            enqueue(joined, finalAddress)
         } else {
             defrag[packetID] = entry
         }

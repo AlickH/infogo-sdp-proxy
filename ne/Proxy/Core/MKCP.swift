@@ -1329,8 +1329,7 @@ final class MKCPConnection: @unchecked Sendable {
     var onReadStateChanged: (() -> Void)?
 
     var readFinished: Bool {
-        state == .readyToClose || state == .terminating
-            || state == .terminated || state == .peerTerminating
+        state == .readyToClose || state == .terminating || state == .terminated
     }
 
     private func elapsed() -> UInt32 {
@@ -1399,6 +1398,13 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
 
     fileprivate func pumpWrites() {
         guard failure == nil, !closed else { return }
+        if connection.isClosed {
+            let error = DialerError.transport("mKCP 连接已关闭")
+            let writes = pendingWrites
+            pendingWrites = []
+            for write in writes { write.completion(error) }
+            return
+        }
         while var write = pendingWrites.first {
             let available = write.data.count - write.offset
             let count = min(options.mss, available)
@@ -1415,8 +1421,6 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
         if finishRequested, pendingWrites.isEmpty {
             finishRequested = false
             sendClosed = true
-            connection.closeWrite()
-            deliverReceive()
         }
     }
 
@@ -1432,7 +1436,7 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
                 completion(failure)
                 return
             }
-            if closed || sendClosed {
+            if closed || sendClosed || connection.isClosed {
                 completion(DialerError.transport("mKCP 流已关闭"))
                 return
             }
@@ -1456,7 +1460,7 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
                 completion(chunk, false, nil)
                 return
             }
-            if closed || sendClosed || connection.readFinished {
+            if closed || connection.readFinished {
                 completion(nil, true, nil)
                 return
             }
@@ -1466,18 +1470,14 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    /// 关闭写侧：mKCP 的 Close 选项会让服务端停止回写，所以后续
-    /// `receive` 在取完已缓存字节后返回 EOF（与上游 net.Conn.Close 语义一致）。
+    /// 半关闭写侧：mKCP 无独立半关闭帧（Close 会拆除整条双向连接），因此不发
+    /// closeWrite 也不提前让 receive 返回 EOF，只停止接受后续 send。
     func finishSend() {
         queue.async { [self] in
             guard !sendClosed, !closed else { return }
             if pendingWrites.isEmpty {
                 sendClosed = true
-                connection.closeWrite()
-                deliverReceive()
             } else {
-                // 还有数据没排进发送窗口：先推进去（写窗口腾出时 onWritable
-                // 会继续），全部入窗后再发 Close 标记。
                 finishRequested = true
                 pumpWrites()
             }
@@ -1511,7 +1511,7 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
             completion(chunk, false, nil)
             return
         }
-        if failure != nil || closed || sendClosed || connection.readFinished {
+        if failure != nil || closed || connection.readFinished {
             pendingReceive = nil
             pendingMaximum = 0
             completion(nil, true, failure)

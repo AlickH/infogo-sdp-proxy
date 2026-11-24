@@ -1132,8 +1132,13 @@ func ovpnParsePushReply(_ message: String) throws -> OVPNPushReply {
         case "auth-token":
             if fields.count >= 2 { reply.authToken = fields[1] }
         case "auth-token-user":
-            if fields.count >= 2, let data = Data(base64Encoded: fields[1]) {
-                reply.authTokenUser = String(decoding: data, as: UTF8.self)
+            if fields.count >= 2 {
+                var raw = fields[1]
+                let rem = raw.count % 4
+                if rem != 0 { raw += String(repeating: "=", count: 4 - rem) }
+                if let data = Data(base64Encoded: raw) {
+                    reply.authTokenUser = String(decoding: data, as: UTF8.self)
+                }
             }
         case "push-continuation":
             if fields.count >= 2 { reply.pushContinuation = Int(fields[1]) ?? 0 }

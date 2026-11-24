@@ -265,6 +265,127 @@ private func hostKeyMismatchTest(name: String, config: [String: String],
     return true
 }
 
+final class SinkSummaryServer: @unchecked Sendable {
+    let port: UInt16
+    private let listenFD: Int32
+
+    init?() {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 8) == 0 else { close(fd); return nil }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard named == 0 else { close(fd); return nil }
+        listenFD = fd
+        port = UInt16(bigEndian: addr.sin_port)
+        DispatchQueue.global().async { [weak self] in self?.run() }
+    }
+
+    private func run() {
+        while true {
+            let client = accept(listenFD, nil, nil)
+            guard client >= 0 else { return }
+            var one: Int32 = 1
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var buf = [UInt8](repeating: 0, count: 64 * 1024)
+            var total = 0
+            while true {
+                let n = recv(client, &buf, buf.count, 0)
+                if n <= 0 { break }
+                total += n
+            }
+            let reply = Data("OK:\(total)\n".utf8)
+            _ = reply.withUnsafeBytes { raw in
+                send(client, raw.baseAddress, raw.count, 0)
+            }
+            shutdown(client, SHUT_WR)
+            close(client)
+        }
+    }
+
+    deinit { close(listenFD) }
+}
+
+private func oneWayUploadTest(name: String, config: [String: String],
+                              sinkPort: UInt16, totalBytes: Int) -> Bool {
+    let result = ProbeResult()
+    let queue = DispatchQueue(label: "ssh-probe.upload")
+    let dialer = SSHDialer(name: name, config: config)
+    let chunk = Data(repeating: 0x5A, count: 64 * 1024)
+
+    dialer.connect(host: "127.0.0.1", port: sinkPort, queue: queue) { outcome in
+        switch outcome {
+        case .failure(let error):
+            result.finish(false, "connect 失败：\(error)")
+        case .success(let stream):
+            var sent = 0
+            func sendNext() {
+                if sent >= totalBytes {
+                    stream.finishSend()
+                    var reply = Data()
+                    func readReply() {
+                        stream.receive(maximumLength: 4096) { data, isEOF, error in
+                            if let data, !data.isEmpty { reply.append(data) }
+                            if let error {
+                                stream.cancel()
+                                result.finish(false, "读响应失败：\(error)")
+                                return
+                            }
+                            if isEOF {
+                                stream.cancel()
+                                let text = String(decoding: reply, as: UTF8.self)
+                                let expected = "OK:\(totalBytes)\n"
+                                result.finish(text == expected, "got=\(text.debugDescription) expected=\(expected.debugDescription)")
+                                return
+                            }
+                            readReply()
+                        }
+                    }
+                    readReply()
+                    return
+                }
+                let n = min(chunk.count, totalBytes - sent)
+                let slice = n == chunk.count ? chunk : chunk.prefix(n)
+                sent += n
+                stream.send(slice) { error in
+                    if let error {
+                        stream.cancel()
+                        result.finish(false, "send 失败：\(error)")
+                        return
+                    }
+                    sendNext()
+                }
+            }
+            sendNext()
+        }
+    }
+    guard result.wait(30) else {
+        return fail(name, "超时（可能触发 2MB 窗口死锁）")
+    }
+    if !result.ok {
+        return fail(name, result.message)
+    }
+    print("PASS  \(name)")
+    return true
+}
+
 private func fail(_ name: String, _ message: String) -> Bool {
     print("FAIL  \(name)：\(message)")
     return false
@@ -311,6 +432,29 @@ struct SSHStreamProbe {
             name: "SSHDialer：host-key 不匹配（负向）",
             config: config(key: key, hostKey: env("SSH_WRONG_HOST_KEY")),
             echoPort: echo.port) && ok
+
+        // T-34: private-key 文件路径认证
+        ok = echoTest(name: "SSHDialer：private-key 文件路径认证",
+                      config: config(key: env("SSH_KEY_FILE"), hostKey: env("SSH_HOST_KEY")),
+                      echoPort: echo.port) && ok
+
+        // T-34: >4MB 单向上传（突破 2MB 通道窗口不死锁）+ 短响应立关不截断
+        if let sink = SinkSummaryServer() {
+            ok = oneWayUploadTest(name: "SSHDialer：4.5MB 单向上传 + 短响应立关不截断",
+                                  config: config(key: key, hostKey: env("SSH_HOST_KEY")),
+                                  sinkPort: sink.port,
+                                  totalBytes: 4_500_000) && ok
+        } else {
+            ok = fail("SinkSummaryServer", "启动失败") && ok
+        }
+
+        // T-34: SSHDialer.supports() 校验
+        if SSHDialer.supports(config: config(key: env("SSH_KEY_FILE"), hostKey: env("SSH_HOST_KEY")), maps: [:])
+            && !SSHDialer.supports(config: ["server": "127.0.0.1", "port": "22", "username": "u"], maps: [:]) {
+            print("PASS  SSHDialer.supports() 校验")
+        } else {
+            ok = fail("SSHDialer.supports()", "校验不符合预期") && ok
+        }
 
         exit(ok ? 0 : 1)
     }

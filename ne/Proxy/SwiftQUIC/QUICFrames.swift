@@ -83,6 +83,11 @@ enum QUICFrame {
                     ranges.append((end - length, end))
                 }
             }
+            if type == 0x03 {
+                _ = try reader.readVarint() // ECT0 Count
+                _ = try reader.readVarint() // ECT1 Count
+                _ = try reader.readVarint() // ECN-CE Count
+            }
             return .ack(QUICAckFrame(largestAcknowledged: largest,
                                      ackDelay: delay, ranges: ranges))
         case 0x04:

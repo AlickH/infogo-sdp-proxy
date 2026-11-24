@@ -15,6 +15,7 @@ struct AnyTLSPadding {
     private var rules: [UInt32: [Item]] = [:]
     private var stop: UInt32 = 0
     private(set) var md5 = ""
+    private(set) var rawScheme = ""
     private var counter: UInt32 = 0
     private var sendPadding = true
 
@@ -30,9 +31,14 @@ struct AnyTLSPadding {
     7=500-1000
     """
 
-    init() { update(scheme: Self.defaultScheme) }
+    init(scheme: String? = nil) {
+        update(scheme: Self.defaultScheme, resetCounter: true)
+        if let scheme, !scheme.isEmpty {
+            update(scheme: scheme, resetCounter: true)
+        }
+    }
 
-    mutating func update(scheme: String) {
+    mutating func update(scheme: String, resetCounter: Bool = true) {
         var parsed: [UInt32: [Item]] = [:]
         var newStop: UInt32?
         for line in scheme.split(separator: "\n") {
@@ -62,8 +68,11 @@ struct AnyTLSPadding {
         stop = newStop
         rules = parsed
         md5 = Self.md5Hex(scheme)
-        counter = 0
-        sendPadding = true
+        rawScheme = scheme
+        if resetCounter {
+            counter = 0
+            sendPadding = true
+        }
     }
 
     /// 认证阶段的填充长度：规则 0 的第一个区间下限（默认 30）。

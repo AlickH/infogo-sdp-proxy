@@ -52,6 +52,7 @@
 #import "RealityTLS.h"
 #import <Security/Security.h>
 
+#include <openssl/aead.h>
 #include <openssl/asn1.h>
 #include <openssl/curve25519.h>
 #include <openssl/err.h>
@@ -160,6 +161,7 @@ std::string hex_string(const Bytes &b) {
 const EVP_MD *md_for(uint16_t suite) {
     switch (suite) {
         case 0x1301:  // TLS_AES_128_GCM_SHA256
+        case 0x1303:  // TLS_CHACHA20_POLY1305_SHA256
             return EVP_sha256();
         case 0x1302:  // TLS_AES_256_GCM_SHA384
             return EVP_sha384();
@@ -168,11 +170,12 @@ const EVP_MD *md_for(uint16_t suite) {
     }
 }
 
-const EVP_CIPHER *cipher_for(uint16_t suite) {
+const EVP_AEAD *aead_for(uint16_t suite) {
     switch (suite) {
-        case 0x1301: return EVP_aes_128_gcm();
-        case 0x1302: return EVP_aes_256_gcm();
-        default: return nullptr;  // ChaCha20 只有服务端不偏好 AES 时才可能被选，明确报错
+        case 0x1301: return EVP_aead_aes_128_gcm();
+        case 0x1302: return EVP_aead_aes_256_gcm();
+        case 0x1303: return EVP_aead_chacha20_poly1305();
+        default: return nullptr;
     }
 }
 
@@ -230,55 +233,48 @@ Bytes expand_label(const EVP_MD *md, const Bytes &secret, const char *label,
 }
 
 /// TLS 1.3 的 AEAD：nonce = iv XOR seq（seq 放在末 8 字节）。
-bool aead_seal(const EVP_CIPHER *cipher, const Bytes &key, const Bytes &iv, uint64_t seq,
+bool aead_seal(const EVP_AEAD *aead, const Bytes &key, const Bytes &iv, uint64_t seq,
                const uint8_t *aad, size_t aadLen, const uint8_t *in, size_t inLen, Bytes &out) {
-    if (iv.size() != 12 || key.empty()) { return false; }
+    if (!aead || iv.size() != 12 || key.size() != EVP_AEAD_key_length(aead)) { return false; }
     uint8_t nonce[12];
     memcpy(nonce, iv.data(), 12);
     for (int i = 0; i < 8; i++) {
         nonce[11 - i] ^= uint8_t(seq >> (8 * i));
     }
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) { return false; }
-    out.resize(inLen + 16);
-    int len = 0;
-    int flen = 0;
-    bool ok = EVP_EncryptInit_ex(ctx, cipher, nullptr, key.data(), nonce) == 1;
-    if (ok && aadLen > 0) {
-        ok = EVP_EncryptUpdate(ctx, nullptr, &len, aad, (int)aadLen) == 1;
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, aead, key.data(), key.size(), 16, nullptr) != 1) {
+        return false;
     }
-    if (ok) { ok = EVP_EncryptUpdate(ctx, out.data(), &len, in, (int)inLen) == 1; }
-    if (ok) { ok = EVP_EncryptFinal_ex(ctx, out.data() + len, &flen) == 1; }
-    if (ok) { ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.data() + inLen) == 1; }
-    EVP_CIPHER_CTX_free(ctx);
-    return ok && (size_t)(len + flen) == inLen;
+    out.resize(inLen + 16);
+    size_t outLen = 0;
+    bool ok = EVP_AEAD_CTX_seal(&ctx, out.data(), &outLen, out.size(), nonce, 12,
+                                in, inLen, aad, aadLen) == 1;
+    EVP_AEAD_CTX_cleanup(&ctx);
+    if (!ok || outLen != inLen + 16) { return false; }
+    return true;
 }
 
-bool aead_open(const EVP_CIPHER *cipher, const Bytes &key, const Bytes &iv, uint64_t seq,
+bool aead_open(const EVP_AEAD *aead, const Bytes &key, const Bytes &iv, uint64_t seq,
                const uint8_t *aad, size_t aadLen, const uint8_t *in, size_t inLen, Bytes &out) {
-    if (iv.size() != 12 || key.empty() || inLen < 16) { return false; }
+    if (!aead || iv.size() != 12 || key.size() != EVP_AEAD_key_length(aead) || inLen < 16) {
+        return false;
+    }
     uint8_t nonce[12];
     memcpy(nonce, iv.data(), 12);
     for (int i = 0; i < 8; i++) {
         nonce[11 - i] ^= uint8_t(seq >> (8 * i));
     }
     size_t plainLen = inLen - 16;
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) { return false; }
+    EVP_AEAD_CTX ctx;
+    if (EVP_AEAD_CTX_init(&ctx, aead, key.data(), key.size(), 16, nullptr) != 1) {
+        return false;
+    }
     out.resize(plainLen);
-    int len = 0;
-    int flen = 0;
-    bool ok = EVP_DecryptInit_ex(ctx, cipher, nullptr, key.data(), nonce) == 1;
-    if (ok && aadLen > 0) {
-        ok = EVP_DecryptUpdate(ctx, nullptr, &len, aad, (int)aadLen) == 1;
-    }
-    if (ok) { ok = EVP_DecryptUpdate(ctx, out.data(), &len, in, (int)plainLen) == 1; }
-    if (ok) {
-        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)(in + plainLen)) == 1;
-    }
-    if (ok) { ok = EVP_DecryptFinal_ex(ctx, out.data() + len, &flen) == 1; }
-    EVP_CIPHER_CTX_free(ctx);
-    if (!ok || (size_t)(len + flen) != plainLen) { return false; }
+    size_t outLen = 0;
+    bool ok = EVP_AEAD_CTX_open(&ctx, out.data(), &outLen, out.size(), nonce, 12,
+                                in, inLen, aad, aadLen) == 1;
+    EVP_AEAD_CTX_cleanup(&ctx);
+    if (!ok || outLen != plainLen) { return false; }
     return true;
 }
 
@@ -336,7 +332,7 @@ bool reality_seal_session_id(const Bytes &serverPublicKey, const Bytes &shortId,
 
     Bytes iv(random.begin() + 20, random.begin() + 32);
     Bytes sealed;
-    if (!aead_seal(EVP_aes_256_gcm(), authKeyOut, iv, 0, hello.data(), hello.size(),
+    if (!aead_seal(EVP_aead_aes_256_gcm(), authKeyOut, iv, 0, hello.data(), hello.size(),
                    plain.data(), plain.size(), sealed) ||
         sealed.size() != 32) {
         return false;
@@ -448,6 +444,14 @@ bool plain_verify_signature(X509 *cert, uint16_t scheme, const Bytes &content,
     case 0x0403:  // ecdsa_secp256r1_sha256
         if (keyType != EVP_PKEY_EC) { reason = "证书不是 ECDSA"; return false; }
         md = EVP_sha256();
+        break;
+    case 0x0503:  // ecdsa_secp384r1_sha384
+        if (keyType != EVP_PKEY_EC) { reason = "证书不是 ECDSA"; return false; }
+        md = EVP_sha384();
+        break;
+    case 0x0603:  // ecdsa_secp521r1_sha512
+        if (keyType != EVP_PKEY_EC) { reason = "证书不是 ECDSA"; return false; }
+        md = EVP_sha512();
         break;
     case 0x0804:  // rsa_pss_rsae_sha256
         if (keyType != EVP_PKEY_RSA) { reason = "证书不是 RSA"; return false; }
@@ -832,7 +836,7 @@ bool build_firefox_client_hello(const std::string &sni,
 
     Bytes ext;
     // server_name
-    {
+    if (!sni.empty()) {
         Bytes name(1, 0);
         put16(name, (uint16_t)sni.size());
         name.insert(name.end(), sni.begin(), sni.end());
@@ -986,7 +990,7 @@ bool build_safari_client_hello(const std::string &sni,
     put16(ext, greaseExt);
     put16(ext, 0);
     // SNI
-    {
+    if (!sni.empty()) {
         Bytes name(1, 0);
         put16(name, (uint16_t)sni.size());
         name.insert(name.end(), sni.begin(), sni.end());
@@ -1158,7 +1162,7 @@ bool build_safari26_client_hello(const std::string &sni,
     put16(ext, greaseExt);
     put16(ext, 0);
     // SNI
-    {
+    if (!sni.empty()) {
         Bytes name(1, 0);
         put16(name, (uint16_t)sni.size());
         name.insert(name.end(), sni.begin(), sni.end());
@@ -1315,7 +1319,7 @@ bool build_firefox148_client_hello(const std::string &sni,
 
     Bytes ext;
     // SNI
-    {
+    if (!sni.empty()) {
         Bytes name(1, 0);
         put16(name, (uint16_t)sni.size());
         name.insert(name.end(), sni.begin(), sni.end());
@@ -1550,7 +1554,7 @@ bool build_chrome133_client_hello(const std::string &sni,
         ext.insert(ext.end(), shares.begin(), shares.end());
     }
     // 8. SNI
-    {
+    if (!sni.empty()) {
         Bytes name(1, 0);
         put16(name, (uint16_t)sni.size());
         name.insert(name.end(), sni.begin(), sni.end());
@@ -1823,6 +1827,8 @@ public:
     RTLReadCompletion pendingRead = nil;
     NSUInteger pendingReadMax = 0;
     bool rxEOF = false;
+    bool pendingFinishSend = false;
+    bool writeShutDown = false;
     void (^failureHandler)(NSError *) = nil;
 
     // 握手
@@ -1988,7 +1994,7 @@ public:
     }
     void updateReadBackpressure();
     void processHandshake();
-    void shadowUnwrapServerRecords();
+    bool shadowUnwrapOneServerRecord();
     void producePlaintext();
     bool processRecord(bool &progress);
     void onHandshakeMessage(uint8_t type, const Bytes &body, const Bytes &raw);
@@ -2003,6 +2009,7 @@ public:
     void sendEncryptedRecord(uint8_t contentType, Keys &keys, const uint8_t *data, size_t len);
     void appendPayload(const Bytes &data, RTLCompletion completion);
     void flush();
+    void maybeFinishSend();
     void drainRead();
     void compactBuffers();
     void completeSends(NSError *error, bool onlyWritten);
@@ -2370,9 +2377,6 @@ void RTLSClient::onReadable() {
         fail(RTLErrorSocket, [NSString stringWithFormat:@"读取失败: %s", strerror(errno)]);
         return;
     }
-    if (plainMode && !ready && !plainPassword.empty()) {
-        shadowUnwrapServerRecords();
-    }
     if (rawRead) {
         if (rxRawOff < rxRaw.size()) {
             rxPlain.insert(rxPlain.end(), rxRaw.begin() + rxRawOff, rxRaw.end());
@@ -2381,11 +2385,6 @@ void RTLSClient::onReadable() {
         }
     } else if (phase != Phase::Ready) {
         processHandshake();
-        if (plainMode && !ready && serverRandom.size() == 32 &&
-            shadowSocketRawOff < shadowSocketRaw.size()) {
-            shadowUnwrapServerRecords();
-            processHandshake();
-        }
     }
     if (failed) { return; }
     // 握手完成前对端就 EOF：剩余字节已经消费完，握手不可能再推进。必须立刻
@@ -2411,76 +2410,88 @@ void RTLSClient::updateReadBackpressure() {
     }
 }
 
-/// 握手阶段：消费记录直到握手完成或数据不足。
-void RTLSClient::shadowUnwrapServerRecords() {
+/// 握手阶段：仅从 shadowSocketRaw 解包「一条」完整 TLS 记录到 rxRaw，
+/// 避免与 Finished 同段到达的 NewSessionTicket / 应用数据被提前剥去 4B HMAC。
+bool RTLSClient::shadowUnwrapOneServerRecord() {
+    size_t off = shadowSocketRawOff;
+    if (off + 5 > shadowSocketRaw.size()) { return false; }
+    uint8_t type = shadowSocketRaw[off];
+    size_t len = get16(shadowSocketRaw.data() + off + 3);
+    if (off + 5 + len > shadowSocketRaw.size()) { return false; }
+    const uint8_t *body = shadowSocketRaw.data() + off + 5;
+    if (type != 0x17 || len <= 9) {
+        // ServerHello / CCS / 明文握手记录原样交给 TLS 状态机。
+        rxRaw.insert(rxRaw.end(), shadowSocketRaw.begin() + off,
+                     shadowSocketRaw.begin() + off + 5 + len);
+        shadowSocketRawOff = off + 5 + len;
+        if (shadowSocketRawOff == shadowSocketRaw.size()) {
+            shadowSocketRaw.clear();
+            shadowSocketRawOff = 0;
+        }
+        return true;
+    }
+    if (serverRandom.size() != 32) { return false; }  // 等 ServerHello 解析
     Bytes key(32);
     unsigned int keyLen = 0;
     // SHA256(password || serverRandom)，与 mihomo shadowtls.kdf 一致。
     EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
-    if (!mdctx) { return; }
+    if (!mdctx) { return false; }
     if (EVP_DigestInit_ex(mdctx, EVP_sha256(), nullptr) != 1 ||
         EVP_DigestUpdate(mdctx, plainPassword.data(), plainPassword.size()) != 1 ||
         EVP_DigestUpdate(mdctx, serverRandom.data(), serverRandom.size()) != 1 ||
         EVP_DigestFinal_ex(mdctx, key.data(), &keyLen) != 1 || keyLen != 32) {
         EVP_MD_CTX_free(mdctx);
-        return;
+        return false;
     }
     EVP_MD_CTX_free(mdctx);
 
-    size_t off = shadowSocketRawOff;
-    while (off + 5 <= shadowSocketRaw.size()) {
-        uint8_t type = shadowSocketRaw[off];
-        size_t len = get16(shadowSocketRaw.data() + off + 3);
-        if (off + 5 + len > shadowSocketRaw.size()) { break; }
-        const uint8_t *body = shadowSocketRaw.data() + off + 5;
-        if (type != 0x17 || len <= 9) {
-            // ServerHello / CCS / 明文握手记录原样交给 TLS 状态机。
-            rxRaw.insert(rxRaw.end(), shadowSocketRaw.begin() + off,
-                         shadowSocketRaw.begin() + off + 5 + len);
-            off += 5 + len;
-            continue;
-        }
-        if (serverRandom.size() != 32) { break; }  // 等 ServerHello 解析
-        Bytes payload(body + 4, body + len);  // 去掉 4 字节 HMAC
-        unsigned char mac[EVP_MAX_MD_SIZE];
-        unsigned int macLen = 0;
-        HMAC_CTX *hctx = HMAC_CTX_new();
-        if (!hctx) { return; }
-        HMAC_Init_ex(hctx, plainPassword.data(), (int)plainPassword.size(),
-                     EVP_sha1(), nullptr);
-        HMAC_Update(hctx, serverRandom.data(), serverRandom.size());
-        HMAC_Update(hctx, shadowHMACInput.data(), shadowHMACInput.size());
-        HMAC_Update(hctx, payload.data(), payload.size());
-        HMAC_Final(hctx, mac, &macLen);
-        HMAC_CTX_free(hctx);
-        bool matches = macLen >= 4 && CRYPTO_memcmp(mac, body, 4) == 0;
-        if (!matches) {
-            fail(RTLErrorHandshake, @"ShadowTLS v3 握手记录 HMAC 校验失败");
-            return;
-        }
-        shadowHMACInput.insert(shadowHMACInput.end(), payload.begin(), payload.end());
-        for (size_t i = 0; i < payload.size(); i++) {
-            payload[i] ^= key[i % key.size()];
-        }
-        uint8_t hdr[5] = {0x17, 0x03, 0x03,
-                          (uint8_t)(payload.size() >> 8),
-                          (uint8_t)(payload.size() & 0xff)};
-        rxRaw.insert(rxRaw.end(), hdr, hdr + 5);
-        rxRaw.insert(rxRaw.end(), payload.begin(), payload.end());
-        off += 5 + len;
+    Bytes payload(body + 4, body + len);  // 去掉 4 字节 HMAC
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int macLen = 0;
+    HMAC_CTX *hctx = HMAC_CTX_new();
+    if (!hctx) { return false; }
+    HMAC_Init_ex(hctx, plainPassword.data(), (int)plainPassword.size(),
+                 EVP_sha1(), nullptr);
+    HMAC_Update(hctx, serverRandom.data(), serverRandom.size());
+    HMAC_Update(hctx, shadowHMACInput.data(), shadowHMACInput.size());
+    HMAC_Update(hctx, payload.data(), payload.size());
+    HMAC_Final(hctx, mac, &macLen);
+    HMAC_CTX_free(hctx);
+    bool matches = macLen >= 4 && CRYPTO_memcmp(mac, body, 4) == 0;
+    if (!matches) {
+        fail(RTLErrorHandshake, @"ShadowTLS v3 握手记录 HMAC 校验失败");
+        return false;
     }
-    shadowSocketRawOff = off;
+    shadowHMACInput.insert(shadowHMACInput.end(), payload.begin(), payload.end());
+    for (size_t i = 0; i < payload.size(); i++) {
+        payload[i] ^= key[i % key.size()];
+    }
+    uint8_t hdr[5] = {0x17, 0x03, 0x03,
+                      (uint8_t)(payload.size() >> 8),
+                      (uint8_t)(payload.size() & 0xff)};
+    rxRaw.insert(rxRaw.end(), hdr, hdr + 5);
+    rxRaw.insert(rxRaw.end(), payload.begin(), payload.end());
+    shadowSocketRawOff = off + 5 + len;
     if (shadowSocketRawOff == shadowSocketRaw.size()) {
         shadowSocketRaw.clear();
         shadowSocketRawOff = 0;
     }
+    return true;
 }
 
 void RTLSClient::processHandshake() {
     while (!failed && phase != Phase::Ready) {
+        if (plainMode && !plainPassword.empty() && rxRawOff == rxRaw.size()) {
+            if (!shadowUnwrapOneServerRecord()) { break; }
+        }
         bool progress = false;
         if (!processRecord(progress)) { break; }
-        if (!progress) { break; }
+        if (!progress) {
+            if (plainMode && !plainPassword.empty() && shadowUnwrapOneServerRecord()) {
+                continue;
+            }
+            break;
+        }
     }
     compactBuffers();
 }
@@ -2557,7 +2568,7 @@ bool RTLSClient::processRecord(bool &progress) {
             restlsMaskApplied = true;
         }
         Bytes plain;
-        if (!aead_open(cipher_for(suite), keys.key, keys.iv, keys.seq, p, 5, cipherBody,
+        if (!aead_open(aead_for(suite), keys.key, keys.iv, keys.seq, p, 5, cipherBody,
                        length, plain)) {
             fail(RTLErrorHandshake, @"外层 TLS 记录解密失败");
             return false;
@@ -2731,7 +2742,7 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         return;
     }
     md = md_for(suite);
-    if (!md || !cipher_for(suite)) {
+    if (!md || !aead_for(suite)) {
         fail(RTLErrorHandshake,
              [NSString stringWithFormat:@"服务端选了不支持的 cipher suite 0x%04x", suite]);
         return;
@@ -2778,11 +2789,7 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         return;
     }
     Bytes shared;
-    if (hybridKeyShare) {
-        if (serverHybridShare.size() != 1120) {
-            fail(RTLErrorHandshake, @"服务端未提供 X25519MLKEM768 key share");
-            return;
-        }
+    if (hybridKeyShare && serverHybridShare.size() == 1120) {
         if (!hybrid_client_shared(hybridKeyPair, serverHybridShare.data(),
                                   serverHybridShare.size(), shared)) {
             fail(RTLErrorHandshake, @"X25519MLKEM768 解封失败");
@@ -2790,7 +2797,9 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
         }
     } else {
         if (serverShare.size() != 32) {
-            fail(RTLErrorHandshake, @"服务端未提供 X25519 key share");
+            fail(RTLErrorHandshake, hybridKeyShare
+                 ? @"服务端未提供 X25519MLKEM768 或 X25519 key share"
+                 : @"服务端未提供 X25519 key share");
             return;
         }
         shared.resize(32);
@@ -2813,7 +2822,7 @@ void RTLSClient::onServerHello(const Bytes &body, const Bytes &raw) {
     Bytes serverHsSecret = expand_label(md, handshakeSecret, "s hs traffic", chHash, hashLen);
     clientFinishedKey = expand_label(md, clientHsSecret, "finished", {}, hashLen);
     serverFinishedKey = expand_label(md, serverHsSecret, "finished", {}, hashLen);
-    size_t keyLen = (size_t)EVP_CIPHER_key_length(cipher_for(suite));
+    size_t keyLen = EVP_AEAD_key_length(aead_for(suite));
     clientHs.key = expand_label(md, clientHsSecret, "key", {}, keyLen);
     clientHs.iv = expand_label(md, clientHsSecret, "iv", {}, 12);
     serverHs.key = expand_label(md, serverHsSecret, "key", {}, keyLen);
@@ -3133,7 +3142,7 @@ void RTLSClient::deriveApplicationKeys(const Bytes &transcriptHash) {
     Bytes master = hkdf_extract(md, derived, zero);
     Bytes clientAppSecret = expand_label(md, master, "c ap traffic", transcriptHash, hashLen);
     Bytes serverAppSecret = expand_label(md, master, "s ap traffic", transcriptHash, hashLen);
-    size_t keyLen = (size_t)EVP_CIPHER_key_length(cipher_for(suite));
+    size_t keyLen = EVP_AEAD_key_length(aead_for(suite));
     clientApp.key = expand_label(md, clientAppSecret, "key", {}, keyLen);
     clientApp.iv = expand_label(md, clientAppSecret, "iv", {}, 12);
     serverApp.key = expand_label(md, serverAppSecret, "key", {}, keyLen);
@@ -3166,7 +3175,7 @@ void RTLSClient::sendEncryptedRecord(uint8_t contentType, Keys &keys, const uint
         uint8_t header[5] = {0x17, 0x03, 0x03, uint8_t((inner.size() + 16) >> 8),
                              uint8_t(inner.size() + 16)};
         Bytes sealed;
-        if (!aead_seal(cipher_for(suite), keys.key, keys.iv, keys.seq, header, 5, inner.data(),
+        if (!aead_seal(aead_for(suite), keys.key, keys.iv, keys.seq, header, 5, inner.data(),
                        inner.size(), sealed)) {
             fail(RTLErrorHandshake, @"记录加密失败");
             return;
@@ -3223,6 +3232,14 @@ void RTLSClient::flush() {
         return;
     }
     compactBuffers();
+    maybeFinishSend();
+}
+
+void RTLSClient::maybeFinishSend() {
+    if (!pendingFinishSend || writeShutDown || failed || shuttingDown || fd < 0) { return; }
+    if (phase != Phase::Ready || !pendingPayloads.empty() || txRawOff < txRaw.size()) { return; }
+    writeShutDown = true;
+    shutdown(fd, SHUT_WR);
 }
 
 void RTLSClient::compactBuffers() {
@@ -3281,7 +3298,8 @@ void RTLSClient::drainRead() {
         compactBuffers();
         pendingRead = nil;
         pendingReadMax = 0;
-        bool eof = rxPlain.empty() && rxEOF;
+        bool hasPendingRaw = !rawRead && rxRawOff < rxRaw.size();
+        bool eof = rxPlain.empty() && !hasPendingRaw && rxEOF;
         updateReadBackpressure();
         block(data, eof, nil);
         return;
@@ -3537,6 +3555,48 @@ void RTLSClient::drainRead() {
     return value;
 }
 
+- (NSData *)shadowHandshakeHMACInput {
+    auto impl = _impl;
+    if (!impl) { return nil; }
+    __block NSData *value = nil;
+    void (^work)(void) = ^{
+        if (!impl->shadowHMACInput.empty()) {
+            value = [NSData dataWithBytes:impl->shadowHMACInput.data()
+                                   length:impl->shadowHMACInput.size()];
+        }
+    };
+    if (impl->onQueue()) { work(); } else { dispatch_sync(impl->queue, work); }
+    return value;
+}
+
+- (nullable NSData *)decryptServerAppRecord:(NSData *)record innerType:(uint8_t *)innerType {
+    auto impl = _impl;
+    if (!impl || record.length < 5) { return nil; }
+    const uint8_t *raw = (const uint8_t *)record.bytes;
+    size_t totalLen = record.length;
+    uint16_t payloadLen = get16(raw + 3);
+    if (totalLen != (size_t)5 + payloadLen) { return nil; }
+    __block NSData *result = nil;
+    __block uint8_t outType = 0;
+    void (^work)(void) = ^{
+        if (!impl->serverApp.valid) { return; }
+        Bytes plain;
+        if (!aead_open(aead_for(impl->suite), impl->serverApp.key, impl->serverApp.iv,
+                       impl->serverApp.seq, raw, 5, raw + 5, payloadLen, plain)) {
+            return;
+        }
+        impl->serverApp.seq++;
+        size_t end = plain.size();
+        while (end > 0 && plain[end - 1] == 0) { end--; }
+        if (end == 0) { return; }
+        outType = plain[end - 1];
+        result = [NSData dataWithBytes:plain.data() length:end - 1];
+    };
+    if (impl->onQueue()) { work(); } else { dispatch_sync(impl->queue, work); }
+    if (result && innerType) { *innerType = outType; }
+    return result;
+}
+
 - (NSData *)serverRandom {
     auto impl = _impl;
     if (!impl) { return nil; }
@@ -3648,8 +3708,9 @@ void RTLSClient::drainRead() {
     if (!impl) { return; }
     dispatch_async(impl->queue, ^{
         if (impl->failed || impl->shuttingDown) { return; }
+        impl->pendingFinishSend = true;
         impl->flush();
-        if (impl->fd >= 0) { shutdown(impl->fd, SHUT_WR); }
+        impl->maybeFinishSend();
     });
 }
 
@@ -3682,6 +3743,12 @@ void RTLSClient::drainRead() {
                            length:impl->rxRaw.size() - impl->rxRawOff];
             impl->rxRaw.clear();
             impl->rxRawOff = 0;
+        }
+        if (impl->shadowSocketRawOff < impl->shadowSocketRaw.size()) {
+            [leftover appendBytes:impl->shadowSocketRaw.data() + impl->shadowSocketRawOff
+                           length:impl->shadowSocketRaw.size() - impl->shadowSocketRawOff];
+            impl->shadowSocketRaw.clear();
+            impl->shadowSocketRawOff = 0;
         }
         impl->rawRead = true;
         result = [leftover copy];

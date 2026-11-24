@@ -83,7 +83,12 @@ static BOOL QUICIsEncryptedPrivateKeyPEM(NSString *pem) {
 /// 与 BoringTLS（TCP）的 mTLS 语义一致。
 static BOOL QUICUsePEMCertificateChain(SSL_CTX *ctx, NSString *pem,
                                        NSString **errorOut) {
-    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    const char *utf8 = pem.UTF8String;
+    if (utf8 == NULL) {
+        if (errorOut) { *errorOut = @"证书 PEM 编码无效"; }
+        return NO;
+    }
+    BIO *bio = BIO_new_mem_buf(utf8, (int)strlen(utf8));
     if (bio == NULL) {
         if (errorOut) { *errorOut = @"创建证书 PEM BIO 失败"; }
         return NO;
@@ -101,6 +106,7 @@ static BOOL QUICUsePEMCertificateChain(SSL_CTX *ctx, NSString *pem,
             if (errorOut) { *errorOut = @"设置客户端 leaf 证书失败"; }
             break;
         }
+        BOOL chainOk = YES;
         for (;;) {
             X509 *chainCert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
             if (chainCert == NULL) {
@@ -111,11 +117,12 @@ static BOOL QUICUsePEMCertificateChain(SSL_CTX *ctx, NSString *pem,
             if (rc != 1) {
                 X509_free(chainCert);
                 if (errorOut) { *errorOut = @"设置客户端中间证书失败"; }
+                chainOk = NO;
                 break;
             }
             // add_extra_chain_cert 接管所有权。
         }
-        ok = YES;
+        ok = chainOk;
     } while (0);
     X509_free(leaf);
     BIO_free(bio);
@@ -125,7 +132,12 @@ static BOOL QUICUsePEMCertificateChain(SSL_CTX *ctx, NSString *pem,
 /// 把 PEM 私钥（PKCS#8 / SEC1 / PKCS#1）装进 SSL_CTX，并校验与证书匹配。
 static BOOL QUICUsePEMPrivateKey(SSL_CTX *ctx, NSString *pem,
                                  NSString **errorOut) {
-    BIO *bio = BIO_new_mem_buf(pem.UTF8String, (int)pem.length);
+    const char *utf8 = pem.UTF8String;
+    if (utf8 == NULL) {
+        if (errorOut) { *errorOut = @"私钥 PEM 编码无效"; }
+        return NO;
+    }
+    BIO *bio = BIO_new_mem_buf(utf8, (int)strlen(utf8));
     if (bio == NULL) {
         if (errorOut) { *errorOut = @"创建私钥 PEM BIO 失败"; }
         return NO;
@@ -350,9 +362,9 @@ static BOOL QUICSignatureAlgorithm(uint16_t algorithm, const EVP_MD **md,
         case 0x0403: *md = EVP_sha256(); return YES;  // ecdsa_secp256r1_sha256
         case 0x0503: *md = EVP_sha384(); return YES;  // ecdsa_secp384r1_sha384
         case 0x0603: *md = EVP_sha512(); return YES;  // ecdsa_secp521r1_sha512
-        case 0x0804: *md = EVP_sha256(); *pss = YES; return YES;
-        case 0x0805: *md = EVP_sha256(); *pss = YES; return YES;
-        case 0x0806: *md = EVP_sha384(); *pss = YES; return YES;
+        case 0x0804: *md = EVP_sha256(); *pss = YES; return YES;  // rsa_pss_rsae_sha256
+        case 0x0805: *md = EVP_sha384(); *pss = YES; return YES;  // rsa_pss_rsae_sha384
+        case 0x0806: *md = EVP_sha512(); *pss = YES; return YES;  // rsa_pss_rsae_sha512
         case 0x0807: *md = NULL; return YES;  // ed25519
         case 0x0808: *md = NULL; return YES;  // ed448
         default: return NO;

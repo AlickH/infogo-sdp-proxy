@@ -103,3 +103,19 @@ final class PrefixedProxyStream: ProxyStream, @unchecked Sendable {
     func finishSend() { base.finishSend() }
     func cancel() { base.cancel() }
 }
+
+/// 非 VLESS 协议尚未接入 SingMux：配置了 `smux.enabled: true` 时在 `supports()` / `connect()`
+/// 阶段明确拒绝（遵循 C-6），未配置或 `enabled: false` 放行。
+enum UnsupportedSmux {
+    static func isEnabled(maps: [String: [String: String]]) -> Bool {
+        guard let smux = maps["smux"], !smux.isEmpty else { return false }
+        let enabled = (smux["enabled"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        return ["true", "1", "yes"].contains(enabled)
+    }
+
+    static func error(maps: [String: [String: String]], protocolName: String) -> String? {
+        guard isEnabled(maps: maps) else { return nil }
+        return "\(protocolName) 尚未支持 smux"
+    }
+}

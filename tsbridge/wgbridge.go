@@ -345,6 +345,29 @@ type wgReservedBind struct {
 	reserved [3]byte
 }
 
+func (b *wgReservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	fns, actualPort, err := b.Bind.Open(port)
+	if err != nil {
+		return nil, actualPort, err
+	}
+	wrapped := make([]conn.ReceiveFunc, len(fns))
+	for i, fn := range fns {
+		orig := fn
+		wrapped[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+			n, err := orig(packets, sizes, eps)
+			for j := 0; j < n; j++ {
+				if sizes[j] > 3 && len(packets[j]) > 3 {
+					packets[j][1] = 0
+					packets[j][2] = 0
+					packets[j][3] = 0
+				}
+			}
+			return n, err
+		}
+	}
+	return wrapped, actualPort, nil
+}
+
 func (b *wgReservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	for _, pkt := range bufs {
 		if len(pkt) > 3 {

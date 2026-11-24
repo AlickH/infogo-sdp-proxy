@@ -15,6 +15,7 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     private let username: String
     private let password: String
     private let config: [String: String]
+    private let maps: [String: [String: String]]
     /// 节点级 mihomo 网络选项（interface-name / ip-version）；空 = 现行为。
     private let net: NetOptions
     /// 网络选项解析失败的明确原因；有值时建连必须直接失败。
@@ -22,13 +23,20 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
-        NetOptions.parse(config: config).error == nil
+        if UnsupportedSmux.isEnabled(maps: maps) { return false }
+        if NetOptions.parse(config: config).error != nil { return false }
+        let tls = ProxyTLS.from(config: config, server: config["server"] ?? "", maps: maps)
+        if tls.configError != nil { return false }
+        let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
+        if tls.needsBoringTLS && !useTLS { return false }
+        return true
     }
 
     init(name: String, config: [String: String],
          maps: [String: [String: String]] = [:]) {
         self.name = name
         self.config = config
+        self.maps = maps
         self.server = config["server"] ?? ""
         self.port = UInt16(config["port"] ?? "") ?? 0
         self.username = config["username"] ?? ""
@@ -41,6 +49,10 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let smuxErr = UnsupportedSmux.error(maps: maps, protocolName: "socks5") {
+            completion(.failure(DialerError.badConfig(smuxErr)))
+            return
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("socks5 需要 server 与 port")))
             return
@@ -52,15 +64,15 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         // 界面把 SOCKS5 over TLS 单独做成 socks5-tls 类型；mihomo 配置里也可能
         // 写成 socks5 + tls: true。两种都认。
         let useTLS = config.bool("tls") || config["type"] == "socks5-tls"
-        let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
-        ProxyTransport.connect(server: server, port: port, tls: tls, net: net,
-                               queue: queue) { result in
+        let tls = useTLS ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
+        ProxyTransport.connectStream(server: server, port: port, tls: tls, net: net,
+                                     queue: queue) { result in
             switch result {
             case .failure(let e):
                 completion(.failure(e))
-            case .success(let conn):
-                self.handshake(conn: conn, queue: queue, host: host,
-                               port: targetPort, completion: completion)
+            case .success(let stream):
+                self.socksHandshake(base: stream, host: host,
+                                    port: targetPort, completion: completion)
             }
         }
     }
@@ -113,28 +125,28 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
             // UDP ASSOCIATE 会失败，不会退回明文控制连接。
             Diag.log("socks5", "socks5-tls UDP：TLS 控制连接 + plain UDP relay")
         }
-        let tls = useTLS ? ProxyTLS.from(config: config, server: server) : nil
+        let tls = useTLS ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         // 控制连接本身是 TCP，同样应用节点的网络选项；UDP relay 是独立 UDP
         // socket，网络选项在 UDP 路径上不生效（见 CHECKLIST 报告）。
-        ProxyTransport.connect(server: server, port: port, tls: tls, net: net,
-                               queue: queue) { result in
+        ProxyTransport.connectStream(server: server, port: port, tls: tls, net: net,
+                                     queue: queue) { result in
             switch result {
             case .failure(let error):
                 completion(.failure(error))
-            case .success(let conn):
-                self.udpNegotiate(conn: conn, queue: queue, completion: completion)
+            case .success(let stream):
+                self.udpNegotiate(conn: stream, queue: queue, completion: completion)
             }
         }
     }
 
-    private func udpNegotiate(conn: NWConnection, queue: DispatchQueue,
+    private func udpNegotiate(conn: ProxyStream, queue: DispatchQueue,
                               completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         let useAuth = !username.isEmpty
         var greeting: [UInt8] = [0x05, useAuth ? 2 : 1, 0x00]
         if useAuth { greeting.append(0x02) }
-        ProxyTransport.send(conn, Data(greeting)) { error in
+        conn.send(Data(greeting)) { error in
             if let error { conn.cancel(); completion(.failure(error)); return }
-            ProxyTransport.readExactly(conn, 2) { result in
+            ProxyStreamIO.readExactly(conn, 2) { result in
                 switch result {
                 case .failure(let error):
                     conn.cancel(); completion(.failure(error))
@@ -157,7 +169,7 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    private func udpAuth(conn: NWConnection, queue: DispatchQueue,
+    private func udpAuth(conn: ProxyStream, queue: DispatchQueue,
                          completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         let u = Array(username.utf8), p = Array(password.utf8)
         guard u.count <= 255, p.count <= 255 else {
@@ -169,9 +181,9 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         req += u
         req.append(UInt8(p.count))
         req += p
-        ProxyTransport.send(conn, Data(req)) { error in
+        conn.send(Data(req)) { error in
             if let error { conn.cancel(); completion(.failure(error)); return }
-            ProxyTransport.readExactly(conn, 2) { result in
+            ProxyStreamIO.readExactly(conn, 2) { result in
                 switch result {
                 case .failure(let error):
                     conn.cancel(); completion(.failure(error))
@@ -187,7 +199,7 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    private func udpRequest(conn: NWConnection, queue: DispatchQueue,
+    private func udpRequest(conn: ProxyStream, queue: DispatchQueue,
                             completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         // 客户端 UDP 地址未知时发 0.0.0.0:0（RFC 1928 允许）。
         guard let clientAddr = SOCKS5Address.encode(host: "0.0.0.0", port: 0) else {
@@ -195,9 +207,9 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
             completion(.failure(DialerError.badConfig("UDP ASSOCIATE 地址编码失败")))
             return
         }
-        ProxyTransport.send(conn, Data([0x05, 0x03, 0x00] + clientAddr)) { error in
+        conn.send(Data([0x05, 0x03, 0x00] + clientAddr)) { error in
             if let error { conn.cancel(); completion(.failure(error)); return }
-            ProxyTransport.readExactly(conn, 4) { result in
+            ProxyStreamIO.readExactly(conn, 4) { result in
                 switch result {
                 case .failure(let error):
                     conn.cancel(); completion(.failure(error))
@@ -207,14 +219,14 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                         completion(.failure(DialerError.rejected("UDP ASSOCIATE 返回 \(head[1])")))
                         return
                     }
-                    self.readUDPRelay(conn: conn, head: head, queue: queue,
+                    self.readUDPRelay(conn: conn, head: [UInt8](head), queue: queue,
                                       completion: completion)
                 }
             }
         }
     }
 
-    private func readUDPRelay(conn: NWConnection, head: [UInt8], queue: DispatchQueue,
+    private func readUDPRelay(conn: ProxyStream, head: [UInt8], queue: DispatchQueue,
                               completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         let finish: @Sendable ([UInt8]) -> Void = { tail in
             let reply = Data([head[0], head[1], head[2], head[3]] + tail)
@@ -234,12 +246,12 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                               completion: completion)
         }
         let readTail: @Sendable (Int) -> Void = { count in
-            ProxyTransport.readExactly(conn, count) { r in
+            ProxyStreamIO.readExactly(conn, count) { r in
                 switch r {
                 case .failure(let error):
                     conn.cancel(); completion(.failure(error))
                 case .success(let tail):
-                    finish(tail)
+                    finish([UInt8](tail))
                 }
             }
         }
@@ -249,12 +261,19 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         case 0x04:
             readTail(18)
         case 0x03:
-            ProxyTransport.readExactly(conn, 1) { r in
+            ProxyStreamIO.readExactly(conn, 1) { r in
                 switch r {
                 case .failure(let error):
                     conn.cancel(); completion(.failure(error))
                 case .success(let len):
-                    readTail(Int(len[0]) + 2)
+                    ProxyStreamIO.readExactly(conn, Int(len[0]) + 2) { r2 in
+                        switch r2 {
+                        case .failure(let error):
+                            conn.cancel(); completion(.failure(error))
+                        case .success(let tail):
+                            finish([len[0]] + [UInt8](tail))
+                        }
+                    }
                 }
             }
         default:
@@ -263,7 +282,7 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    private func openUDPRelay(control: NWConnection, host: String, port: UInt16,
+    private func openUDPRelay(control: ProxyStream, host: String, port: UInt16,
                               completion: @escaping @Sendable (Result<SOCKS5UDPTransport, Error>) -> Void) {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
@@ -316,29 +335,38 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                 + "底层连接由链式前置拨号器建立，明确拒绝而不是静默忽略")))
             return
         }
+        socksHandshake(base: base, host: host, port: targetPort, completion: completion)
+    }
+
+    private func socksHandshake(base: ProxyStream, host: String, port targetPort: UInt16,
+                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         let useAuth = !username.isEmpty
         var greeting: [UInt8] = [0x05, useAuth ? 2 : 1, 0x00]
         if useAuth { greeting.append(0x02) }
         base.send(Data(greeting)) { err in
-            if let err { completion(.failure(err)); return }
+            if let err { base.cancel(); completion(.failure(err)); return }
             ProxyStreamIO.readExactly(base, 2) { r in
                 switch r {
-                case .failure(let e): completion(.failure(e))
+                case .failure(let e):
+                    base.cancel(); completion(.failure(e))
                 case .success(let head):
                     guard head[0] == 0x05 else {
+                        base.cancel()
                         completion(.failure(DialerError.transport("不是 SOCKS5 服务端"))); return
                     }
-                    if head[1] == 0x02 {
+                    if head[1] == 0x02, useAuth {
                         let u = Array(self.username.utf8), p = Array(self.password.utf8)
                         guard u.count <= 255, p.count <= 255 else {
+                            base.cancel()
                             completion(.failure(DialerError.badConfig("用户名或密码过长"))); return
                         }
                         var req: [UInt8] = [0x01, UInt8(u.count)]; req += u
                         req.append(UInt8(p.count)); req += p
                         base.send(Data(req)) { e2 in
-                            if let e2 { completion(.failure(e2)); return }
+                            if let e2 { base.cancel(); completion(.failure(e2)); return }
                             ProxyStreamIO.readExactly(base, 2) { a in
                                 guard case .success(let ar) = a, ar[1] == 0x00 else {
+                                    base.cancel()
                                     if case .failure(let e) = a { completion(.failure(e)) }
                                     else { completion(.failure(DialerError.rejected("认证失败"))) }
                                     return
@@ -349,6 +377,7 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                     } else if head[1] == 0x00 {
                         self.socksRequest(base: base, host: host, port: targetPort, completion: completion)
                     } else {
+                        base.cancel()
                         completion(.failure(DialerError.rejected("服务端不接受认证方式")))
                     }
                 }
@@ -359,16 +388,19 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
     private func socksRequest(base: ProxyStream, host: String, port: UInt16,
                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         guard let addr = SOCKS5Address.encode(host: host, port: port) else {
+            base.cancel()
             completion(.failure(DialerError.badConfig("域名过长"))); return
         }
         base.send(Data([0x05, 0x01, 0x00] + addr)) { err in
-            if let err { completion(.failure(err)); return }
+            if let err { base.cancel(); completion(.failure(err)); return }
             ProxyStreamIO.readExactly(base, 4) { r in
                 guard case .success(let head) = r else {
+                    base.cancel()
                     if case .failure(let e) = r { completion(.failure(e)) }
                     return
                 }
                 guard head[1] == 0x00 else {
+                    base.cancel()
                     completion(.failure(DialerError.rejected("CONNECT 返回 \(head[1])"))); return
                 }
                 let tailLen: Int
@@ -378,133 +410,30 @@ final class SOCKS5Dialer: ProxyDialer, @unchecked Sendable {
                 case 0x03:
                     ProxyStreamIO.readExactly(base, 1) { l in
                         guard case .success(let lb) = l else {
+                            base.cancel()
                             if case .failure(let e) = l { completion(.failure(e)) }
                             return
                         }
-                        ProxyStreamIO.readExactly(base, Int(lb[0]) + 2) { _ in
-                            completion(.success(base))
+                        ProxyStreamIO.readExactly(base, Int(lb[0]) + 2) { tail in
+                            switch tail {
+                            case .success:
+                                completion(.success(base))
+                            case .failure(let e):
+                                base.cancel(); completion(.failure(e))
+                            }
                         }
                     }
                     return
                 default:
+                    base.cancel()
                     completion(.failure(DialerError.transport("未知地址类型 \(head[3])"))); return
                 }
-                ProxyStreamIO.readExactly(base, tailLen) { _ in completion(.success(base)) }
-            }
-        }
-    }
-
-    // MARK: - 握手
-
-    private func handshake(conn: NWConnection, queue: DispatchQueue,
-                           host: String, port: UInt16,
-                           completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let useAuth = !username.isEmpty
-
-        // 1. 方法协商
-        var greeting: [UInt8] = [0x05, useAuth ? 2 : 1]
-        greeting.append(0x00)                       // 无需认证
-        if useAuth { greeting.append(0x02) }        // 用户名密码
-
-        ProxyTransport.send(conn, Data(greeting)) { err in
-            if let err { completion(.failure(err)); return }
-            ProxyTransport.readExactly(conn, 2) { r in
-                switch r {
-                case .failure(let e):
-                    completion(.failure(e))
-                case .success(let head):
-                    guard head[0] == 0x05 else {
-                        completion(.failure(DialerError.transport("不是 SOCKS5 服务端")))
-                        return
-                    }
-                    let method = head[1]
-                    if method == 0x02 {
-                        self.auth(conn: conn, queue: queue, host: host,
-                                  port: port, completion: completion)
-                    } else if method == 0x00 {
-                        self.request(conn: conn, queue: queue, host: host,
-                                     port: port, completion: completion)
-                    } else {
-                        completion(.failure(DialerError.rejected("服务端不接受认证方式")))
-                    }
-                }
-            }
-        }
-    }
-
-    private func auth(conn: NWConnection, queue: DispatchQueue,
-                      host: String, port: UInt16,
-                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        let u = Array(username.utf8), p = Array(password.utf8)
-        guard u.count <= 255, p.count <= 255 else {
-            completion(.failure(DialerError.badConfig("用户名或密码过长")))
-            return
-        }
-        var req: [UInt8] = [0x01, UInt8(u.count)]
-        req += u
-        req.append(UInt8(p.count))
-        req += p
-
-        ProxyTransport.send(conn, Data(req)) { err in
-            if let err { completion(.failure(err)); return }
-            ProxyTransport.readExactly(conn, 2) { r in
-                switch r {
-                case .failure(let e): completion(.failure(e))
-                case .success(let a):
-                    guard a[1] == 0x00 else {
-                        completion(.failure(DialerError.rejected("认证失败")))
-                        return
-                    }
-                    self.request(conn: conn, queue: queue, host: host,
-                                 port: port, completion: completion)
-                }
-            }
-        }
-    }
-
-    private func request(conn: NWConnection, queue: DispatchQueue,
-                         host: String, port: UInt16,
-                         completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
-        // 目标地址优先用域名：让代理解析，才能按域名选就近节点。
-        guard let addr = SOCKS5Address.encode(host: host, port: port) else {
-            completion(.failure(DialerError.badConfig("域名过长")))
-            return
-        }
-        ProxyTransport.send(conn, Data([0x05, 0x01, 0x00] + addr)) { err in
-            if let err { completion(.failure(err)); return }
-            // 回复：VER REP RSV ATYP + 地址 + 端口，长度随 ATYP 变
-            ProxyTransport.readExactly(conn, 4) { r in
-                switch r {
-                case .failure(let e):
-                    completion(.failure(e))
-                case .success(let head):
-                    guard head[1] == 0x00 else {
-                        completion(.failure(DialerError.rejected("CONNECT 返回 \(head[1])")))
-                        return
-                    }
-                    let tailLen: Int
-                    switch head[3] {
-                    case 0x01: tailLen = 4 + 2
-                    case 0x04: tailLen = 16 + 2
-                    case 0x03: tailLen = 1 + 2   // 先读长度，再补
-                    default:
-                        completion(.failure(DialerError.transport("未知地址类型 \(head[3])")))
-                        return
-                    }
-                    if head[3] == 0x03 {
-                        ProxyTransport.readExactly(conn, 1) { r2 in
-                            guard case .success(let l) = r2 else {
-                                if case .failure(let e) = r2 { completion(.failure(e)) }
-                                return
-                            }
-                            ProxyTransport.readExactly(conn, Int(l[0]) + 2) { _ in
-                                completion(.success(NWConnectionStream(conn)))
-                            }
-                        }
-                    } else {
-                        ProxyTransport.readExactly(conn, tailLen) { _ in
-                            completion(.success(NWConnectionStream(conn)))
-                        }
+                ProxyStreamIO.readExactly(base, tailLen) { tail in
+                    switch tail {
+                    case .success:
+                        completion(.success(base))
+                    case .failure(let e):
+                        base.cancel(); completion(.failure(e))
                     }
                 }
             }
@@ -545,21 +474,25 @@ private final class UDPResultBox: @unchecked Sendable {
 /// SOCKS5 的 UDP 头只在边界出现：`send` 加 `RSV|FRAG|ATYP|ADDR|PORT`，
 /// `receive` 剥掉同样的头。真正 payload 是上层 `UDPFlow` 维护的 5-tuple 数据。
 private final class SOCKS5UDPTransport: UDPFlowTransport, @unchecked Sendable {
-    private let control: NWConnection
+    private let control: ProxyStream
     private let lock = NSLock()
     private var fd: Int32
     private var closed = false
 
-    init(control: NWConnection, fd: Int32) {
+    init(control: ProxyStream, fd: Int32) {
         self.control = control
         self.fd = fd
-        control.stateUpdateHandler = { [weak self] state in
-            switch state {
-            case .failed, .cancelled:
-                self?.close()
-            default:
-                break
+        watchControl()
+    }
+
+    private func watchControl() {
+        control.receive(maximumLength: 256) { [weak self] data, isComplete, error in
+            guard let self else { return }
+            if isComplete || error != nil || data == nil {
+                self.close()
+                return
             }
+            self.watchControl()
         }
     }
 

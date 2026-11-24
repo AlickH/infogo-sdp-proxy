@@ -47,13 +47,13 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
         let port = UInt16(Hysteria2Dialer.trimmed(config["port"])) ?? 0
         let sni = Hysteria2Dialer.trimmed(config["sni"])
         let insecure = config.bool("skip-cert-verify") || config.bool("insecure")
-        let single = Hysteria2Dialer.first(config, ["auth-str"])
         let encoded = Hysteria2Dialer.first(config, ["auth"])
-        let authString = single.isEmpty ? encoded : single
-        var authData = Data(authString.utf8)
+        let single = Hysteria2Dialer.first(config, ["auth-str"])
+        let authString = encoded.isEmpty ? single : encoded
+        var authData = Data(single.utf8)
         var error: String?
 
-        if !encoded.isEmpty && single.isEmpty {
+        if !encoded.isEmpty {
             if let decoded = Data(base64Encoded: encoded) {
                 authData = decoded
             } else {
@@ -64,7 +64,7 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
 
         let up = Hysteria1Dialer.bandwidth(config, ["up", "up-speed"])
         let down = Hysteria1Dialer.bandwidth(config, ["down", "down-speed"])
-        let protocolName = Hysteria2Dialer.first(config, ["protocol", "obfs-protocol"])
+        let protocolName = Hysteria2Dialer.first(config, ["obfs-protocol", "protocol"])
             .lowercased()
         let obfs = Hysteria2Dialer.trimmed(config["obfs"])
         let fastOpen = config.bool("fast-open")
@@ -98,17 +98,14 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             if let values = Hysteria1Dialer.parsePorts(raw) {
                 parsedPorts = values
                 let interval = Double(Hysteria2Dialer.trimmed(config["hop-interval"])) ?? 0
-                hopSeconds = interval == 0 ? 10 : interval
-                if hopSeconds < 8 {
-                    error = "hysteria v1 hop-interval 最小 8 秒，收到 \(hopSeconds)"
-                }
+                hopSeconds = interval > 0 ? interval : 10
             } else {
                 error = "hysteria v1 ports 无效: \(raw)"
             }
         }
 
         if error == nil && server.isEmpty { error = "hysteria 需要 server" }
-        if error == nil && port == 0 { error = "hysteria 需要 port" }
+        if error == nil && port == 0 && parsedPorts.isEmpty { error = "hysteria 需要 port 或 ports" }
         if error == nil && authString.isEmpty { error = "hysteria 需要 auth 或 auth-str" }
         if error == nil && authData.count > Int(UInt16.max) {
             error = "hysteria auth 超过 65535 字节"
@@ -121,7 +118,7 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
             error = modifier
         }
         self.server = server
-        self.port = port
+        self.port = port > 0 ? port : (parsedPorts.first ?? 0)
         self.sni = sni.isEmpty ? server : sni
         self.insecure = insecure
         self.auth = authData
@@ -139,9 +136,11 @@ final class Hysteria1Dialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
         let server = Hysteria2Dialer.trimmed(config["server"])
+        let port = UInt16(Hysteria2Dialer.trimmed(config["port"])) ?? 0
+        let hasPorts = !Hysteria2Dialer.trimmed(config["ports"]).isEmpty
         guard !server.isEmpty,
-              let port = UInt16(Hysteria2Dialer.trimmed(config["port"])), port > 0,
-              !Hysteria2Dialer.first(config, ["auth-str", "auth"]).isEmpty else {
+              (port > 0 || hasPorts),
+              !Hysteria2Dialer.first(config, ["auth", "auth-str"]).isEmpty else {
             return false
         }
         // 结构性问题（例如 faketcp）由本实现接管后明确报错，不回退到 Go。

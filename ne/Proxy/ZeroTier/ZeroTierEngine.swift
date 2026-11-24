@@ -72,8 +72,8 @@ final class ZeroTierEngine: TunnelEngine {
         }
         routes = merged.sorted()
 
-        let configuredDNS = (config["dns"] as? [String])?.filter { !$0.contains(":") } ?? []
-        let statusDNS = (status["dns"] as? [String])?.filter { !$0.contains(":") } ?? []
+        let configuredDNS = ((config["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
+        let statusDNS = ((status["dns"] as? [String]) ?? []).compactMap(Self.ipv4DNSAddress)
         dnsServers = configuredDNS.isEmpty ? statusDNS : configuredDNS
         dnsMatchDomain = (config["dnsDomain"] as? String)
             ?? (status["dnsDomain"] as? String) ?? ""
@@ -177,11 +177,34 @@ final class ZeroTierEngine: TunnelEngine {
         completion(nil)
     }
 
+    /// 从 `"10.0.0.53"`、`"10.0.0.53:53"` 或 `"10.0.0.53:0"` 提取纯 IPv4 地址；IPv6 返回 nil。
+    static func ipv4DNSAddress(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("[") else { return nil }
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        let host: String
+        switch parts.count {
+        case 1:
+            host = trimmed
+        case 2:
+            // "a.b.c.d:port"
+            guard UInt16(parts[1]) != nil else { return nil }
+            host = String(parts[0])
+        default:
+            // 含多个冒号为 IPv6
+            return nil
+        }
+        var addr = in_addr()
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        return host
+    }
+
     func handleMessage(_ message: Data, completion: @escaping (Data?) -> Void) {
         let command = String(data: message, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         switch command {
         case "status":
+            refreshFromStatus()
             completion(transport.statusJSON())
         default:
             completion(nil)
@@ -189,6 +212,7 @@ final class ZeroTierEngine: TunnelEngine {
     }
 
     func logStatus(_ reason: String) {
+        refreshFromStatus()
         guard let data = transport.statusJSON(),
               let text = String(data: data, encoding: .utf8) else { return }
         Diag.log("zerotier", "\(reason) \(text)")

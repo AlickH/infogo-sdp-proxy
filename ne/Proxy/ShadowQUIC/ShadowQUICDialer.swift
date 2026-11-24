@@ -95,7 +95,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let down = Self.bandwidth(downRaw)
         let ccRaw = (config["congestion-controller"] ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
-        let cc = QUICCongestionControlKind(rawValue: ccRaw)
+        let cc = Self.parseCongestionControl(ccRaw)
 
         var error: String?
         if server.isEmpty {
@@ -106,24 +106,22 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = "shadowquic 需要 username 与 password"
         } else if !ccRaw.isEmpty && cc == nil {
             error = "shadowquic 不支持 congestion-controller=\(ccRaw)"
-                + "（可选 newreno / cubic / bbr / brutal）"
+                + "（可选 new_reno / newreno / cubic / bbr / bbr_meta_v1 / bbr_meta_v2 / brutal）"
         } else if !upRaw.isEmpty && up == 0 {
             error = "shadowquic up 速率无效: \(upRaw)"
         } else if !downRaw.isEmpty && down == 0 {
             error = "shadowquic down 速率无效: \(downRaw)"
-        } else if cc == .brutal || !upRaw.isEmpty || !downRaw.isEmpty {
-            if up == 0 || down == 0 {
-                error = "shadowquic 启用 brutal 需要 up 与 down（例如 \"20 Mbps\" / \"100 Mbps\"）"
-            } else if cc == .newReno {
-                error = "shadowquic congestion-controller=newreno 与 up/down 冲突"
-            }
+        } else if cc == .brutal && up == 0 && down == 0 {
+            error = "shadowquic 启用 brutal 需要至少配置 up 或 down（例如 \"20 Mbps\" / \"100 Mbps\"）"
+        } else if (up > 0 || down > 0) && (ccRaw == "newreno" || ccRaw == "new_reno") {
+            error = "shadowquic congestion-controller=\(ccRaw) 与 up/down 冲突"
         }
         if let udpError = udpOptions.error {
             error = udpError
         }
 
         var congestionControl = cc ?? .newReno
-        if (up > 0 && down > 0) || cc == .brutal {
+        if up > 0 || down > 0 || cc == .brutal {
             congestionControl = .brutal
         }
 
@@ -158,14 +156,15 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         let downRaw = (config["down"] ?? "").trimmingCharacters(in: .whitespaces)
         let ccRaw = (config["congestion-controller"] ?? "")
             .trimmingCharacters(in: .whitespaces).lowercased()
-        if !ccRaw.isEmpty && QUICCongestionControlKind(rawValue: ccRaw) == nil {
+        if !ccRaw.isEmpty && parseCongestionControl(ccRaw) == nil {
             return false
         }
         if !upRaw.isEmpty || !downRaw.isEmpty {
-            let up = bandwidth(upRaw)
-            let down = bandwidth(downRaw)
-            guard up > 0, down > 0 else { return false }
-            if ccRaw == "newreno" { return false }
+            let up = upRaw.isEmpty ? 0 : bandwidth(upRaw)
+            let down = downRaw.isEmpty ? 0 : bandwidth(downRaw)
+            if (!upRaw.isEmpty && up == 0) || (!downRaw.isEmpty && down == 0) { return false }
+            guard up > 0 || down > 0 else { return false }
+            if ccRaw == "newreno" || ccRaw == "new_reno" { return false }
         } else if ccRaw == "brutal" {
             return false
         }
@@ -201,11 +200,13 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         var maxDatagramFrameSize: UInt64 = 1400
         if !frameRaw.isEmpty {
-            guard let value = Int(frameRaw), value > 0, value <= 65535 else {
+            guard let value = Int(frameRaw), value >= 0, value <= 65535 else {
                 return (overStream, 1400, "shadowquic max-datagram-frame-size 取值无效: "
                     + "\(frameRaw)（1...65535 的整数，0/空表示默认 1400）")
             }
-            maxDatagramFrameSize = UInt64(value)
+            if value > 0 {
+                maxDatagramFrameSize = UInt64(value)
+            }
         }
         return (overStream, maxDatagramFrameSize, nil)
     }
@@ -243,41 +244,57 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             // 数据报路由器，不需要单向流。
             installUniHandler(for: conn)
         }
-        lock.lock()
-        nextUDPID &+= 1
-        if nextUDPID == 0 { nextUDPID = 1 }
-        let id = nextUDPID
-        lock.unlock()
+        let allocateID: @Sendable () -> UInt16 = { [weak self] in
+            guard let self else { return 1 }
+            self.lock.lock()
+            self.nextUDPID &+= 1
+            if self.nextUDPID == 0 { self.nextUDPID = 1 }
+            let allocated = self.nextUDPID
+            self.lock.unlock()
+            return allocated
+        }
+        let id = allocateID()
         let onClose: () -> Void = { [weak self] in self?.removeUDP(id: id) }
-        let transport: UDPFlowTransport?
         if udpOverStream {
-            transport = ShadowQUICUDPTransport.make(
+            guard let streamTransport = ShadowQUICUDPTransport.make(
                 conn: conn, id: id, host: host, port: port,
+                allocateID: allocateID,
                 onServerID: { [weak self] serverID in
                     self?.registerStreamServerID(serverID, clientID: id)
                 },
-                onClose: onClose)
-        } else {
-            transport = ShadowQUICDatagramTransport.make(
-                conn: conn, id: id, host: host, port: port, onClose: onClose)
-        }
-        guard let transport else {
-            let message = "shadowquic UDP transport 创建失败（"
-                + (udpOverStream ? "udp-over-stream" : "DATAGRAM") + " 模式）"
+                onClose: onClose) else {
+                let message = "shadowquic UDP transport 创建失败（udp-over-stream 模式）"
+                lock.lock(); udpFailure = message; lock.unlock()
+                SDPDialerLog.log(message)
+                return nil
+            }
             lock.lock()
-            udpFailure = message
+            udpFailure = nil
+            udpRegistry[id] = (conn, streamTransport)
             lock.unlock()
-            SDPDialerLog.log(message)
-            return nil
+            // 先注册 udpRegistry 再启动控制流读取，消除启动竞态。
+            streamTransport.startControlRead()
+            SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port) mode=udp-over-stream")
+            _ = queue
+            return streamTransport
+        } else {
+            guard let dgramTransport = ShadowQUICDatagramTransport.make(
+                conn: conn, id: id, host: host, port: port,
+                allocateID: allocateID, onClose: onClose) else {
+                let message = "shadowquic UDP transport 创建失败（DATAGRAM 模式）"
+                lock.lock(); udpFailure = message; lock.unlock()
+                SDPDialerLog.log(message)
+                return nil
+            }
+            lock.lock()
+            udpFailure = nil
+            udpRegistry[id] = (conn, dgramTransport)
+            lock.unlock()
+            dgramTransport.startControlRead()
+            SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port) mode=datagram")
+            _ = queue
+            return dgramTransport
         }
-        lock.lock()
-        udpFailure = nil
-        udpRegistry[id] = (conn, transport)
-        lock.unlock()
-        SDPDialerLog.log("shadowquic udp associate id=\(id) \(host):\(port)"
-            + " mode=\(udpOverStream ? "udp-over-stream" : "datagram")")
-        _ = queue
-        return transport
     }
 
     /// 自检/诊断：最近一次 UDP transport 创建失败的原因。
@@ -320,7 +337,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         lock.unlock()
         for item in pending where item.conn === entry.conn {
             SDPDialerLog.log("shadowquic udp 下行流 id=\(serverID) 等映射后交付")
-            streamTransport.attachIncoming(item.stream)
+            streamTransport.attachIncoming(item.stream, serverID: serverID)
         }
     }
 
@@ -399,7 +416,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
                 let entry = self.streamRoutes[id]
                 if let entry, entry.conn === conn {
                     self.lock.unlock()
-                    entry.transport.attachIncoming(stream)
+                    entry.transport.attachIncoming(stream, serverID: id)
                 } else {
                     // 映射还没读到：暂存有限条，等控制流映射到达后交付。
                     var waiting = self.pendingUniStreams[id] ?? []
@@ -466,34 +483,76 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
         conn?.cancel()
     }
 
-    /// 与 hysteria2 的 `up`/`down` 相同的速率写法：
-    /// 纯数字按 Mbps，或 "100 Mbps" / "12.5 MB/s" / "1 Gbps"。
+    static func parseCongestionControl(_ raw: String) -> QUICCongestionControlKind? {
+        switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "", "newreno", "new_reno":
+            return .newReno
+        case "cubic":
+            return .cubic
+        case "bbr", "bbr_meta_v1", "bbr_meta_v2":
+            return .bbr
+        case "brutal":
+            return .brutal
+        default:
+            return nil
+        }
+    }
+    /// 纯数字按 Mbps，支持可选空白、严格区分 B/b 与 K/M/G/T 前缀；非法字符串返回 0。
     static func bandwidth(_ raw: String) -> UInt64 {
-        let text = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        let text = raw.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return 0 }
-        let fields = text.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            .map(String.init)
-        guard let first = fields.first, let value = Double(first), value > 0 else {
+        var idx = text.startIndex
+        var seenDot = false
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch >= "0" && ch <= "9" {
+                idx = text.index(after: idx)
+            } else if ch == "." && !seenDot {
+                seenDot = true
+                idx = text.index(after: idx)
+            } else {
+                break
+            }
+        }
+        let numPart = String(text[..<idx])
+        guard !numPart.isEmpty, numPart != ".",
+              let value = Double(numPart), value.isFinite, value > 0 else {
             return 0
         }
-        let unit = fields.count > 1 ? fields[1] : ""
-        let multiplier: Double
-        switch true {
-        case unit.isEmpty:                 multiplier = 125_000
-        case unit.hasPrefix("mb/s"):       multiplier = 1_000_000
-        case unit.hasPrefix("kb/s"):       multiplier = 1_000
-        case unit.hasPrefix("gb/s"):       multiplier = 1_000_000_000
-        case unit.hasPrefix("mbps"), unit.hasPrefix("mbit"):
-            multiplier = 125_000
-        case unit.hasPrefix("kbps"), unit.hasPrefix("kbit"):
-            multiplier = 125
-        case unit.hasPrefix("gbps"), unit.hasPrefix("gbit"):
-            multiplier = 125_000_000
-        case unit.hasPrefix("bps"), unit.hasPrefix("bit"):
-            multiplier = 1.0 / 8.0
-        default:                           multiplier = 125_000
+        let unit = String(text[idx...]).trimmingCharacters(in: .whitespaces)
+        if unit.isEmpty {
+            return UInt64(value * 125_000.0)
         }
-        return UInt64(value * multiplier)
+        if unit.contains(where: { $0.isWhitespace }) { return 0 }
+
+        var prefixScale: Double = 1.0
+        var base = unit
+        if let first = unit.first {
+            switch first {
+            case "k", "K": prefixScale = 1_000.0; base = String(unit.dropFirst())
+            case "m", "M": prefixScale = 1_000_000.0; base = String(unit.dropFirst())
+            case "g", "G": prefixScale = 1_000_000_000.0; base = String(unit.dropFirst())
+            case "t", "T": prefixScale = 1_000_000_000_000.0; base = String(unit.dropFirst())
+            default: break
+            }
+        }
+        let multiplier: Double
+        switch base {
+        case "Bps", "B/s":
+            multiplier = prefixScale
+        case "bps", "b/s":
+            multiplier = prefixScale / 8.0
+        default:
+            let lowerBase = base.lowercased()
+            if lowerBase == "bit" || lowerBase == "bits" || lowerBase == "bit/s" || lowerBase == "bits/s" {
+                multiplier = prefixScale / 8.0
+            } else {
+                return 0
+            }
+        }
+        let result = value * multiplier
+        guard result.isFinite, result > 0, result < Double(UInt64.max) else { return 0 }
+        return UInt64(result)
     }
 }
 

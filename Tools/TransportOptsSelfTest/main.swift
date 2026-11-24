@@ -247,12 +247,14 @@ private func runSupports() {
           supports("vmess", grpc, ["grpc-opts": ["max-connections": "2",
                                                   "min-streams": "2",
                                                   "max-streams": "4"]]))
-    check("vmess grpc max-connections=0 → 拒绝（必须 >=1）",
-          !supports("vmess", grpc, ["grpc-opts": ["max-connections": "0"]]))
+    check("vmess grpc max-connections=0 → 支持（视为未设）",
+          supports("vmess", grpc, ["grpc-opts": ["max-connections": "0"]])
+          && !GRPCOptions.make(config: grpc, maps: ["grpc-opts": ["max-connections": "0"]]).poolingRequested)
     check("vmess grpc max-connections=-1 → 拒绝",
           !supports("vmess", grpc, ["grpc-opts": ["max-connections": "-1"]]))
-    check("vmess grpc max-streams=0 → 拒绝（必须 >=1）",
-          !supports("vmess", grpc, ["grpc-opts": ["max-streams": "0"]]))
+    check("vmess grpc max-streams=0 → 支持（视为未设）",
+          supports("vmess", grpc, ["grpc-opts": ["max-streams": "0"]])
+          && !GRPCOptions.make(config: grpc, maps: ["grpc-opts": ["max-streams": "0"]]).poolingRequested)
     check("vmess grpc min-streams=3 > max-streams=2 → 拒绝",
           !supports("vmess", grpc, ["grpc-opts": ["min-streams": "3",
                                                   "max-streams": "2"]]))
@@ -300,6 +302,329 @@ private func runSupports() {
                     ["reality-opts": ["public-key": String(repeating: "A", count: 43),
                                       "short-id": "0123"],
                      "xhttp-opts": ["reuse-settings.max-connections": "1"]]))
+
+    // grpcBaseKey：等长不同 ECH / 客户端证书必须产生不同 key，相同配置保持一致。
+    let echA = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                        echConfigList: Data([0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]))
+    let echB = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                        echConfigList: Data([0x00, 0x04, 0x11, 0x22, 0x33, 0x44]))
+    let echASame = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                            echConfigList: Data([0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD]))
+    let keyEchA = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: echA)
+    let keyEchB = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: echB)
+    let keyEchASame = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: echASame)
+    check("grpcBaseKey 等长不同 echConfigList 生成不同 key 且相同内容一致",
+          keyEchA != keyEchB && keyEchA == keyEchASame,
+          "echA=\(keyEchA) echB=\(keyEchB)")
+
+    let certA = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                         clientCertificatePEM: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----")
+    let certB = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                         clientCertificatePEM: "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----")
+    let certASame = ProxyTLS(serverName: "a.example.com", skipVerify: false, alpn: ["h2"],
+                             clientCertificatePEM: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----")
+    let keyCertA = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: certA)
+    let keyCertB = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: certB)
+    let keyCertASame = TransportLayer.grpcBaseKey(server: "1.2.3.4", port: 443, tls: certASame)
+    check("grpcBaseKey 等长不同 clientCertificatePEM 生成不同 key 且相同内容一致",
+          keyCertA != keyCertB && keyCertA == keyCertASame,
+          "certA=\(keyCertA) certB=\(keyCertB)")
+
+    // GRPCTransport HPACK 7-bit 前缀整数编码（126/127/128/300B）与 8 字节 GOAWAY
+    let s126 = String(repeating: "a", count: 126)
+    let s127 = String(repeating: "b", count: 127)
+    let s128 = String(repeating: "c", count: 128)
+    let s300 = String(repeating: "d", count: 300)
+    var enc126 = Data(); HTTP2Stream.appendHPACKString(s126, to: &enc126)
+    var enc127 = Data(); HTTP2Stream.appendHPACKString(s127, to: &enc127)
+    var enc128 = Data(); HTTP2Stream.appendHPACKString(s128, to: &enc128)
+    var enc300 = Data(); HTTP2Stream.appendHPACKString(s300, to: &enc300)
+    check("HPACK 7-bit 整数 126B 保持单字节前缀 0x7e",
+          enc126.count == 1 + 126 && enc126[0] == 0x7e)
+    check("HPACK 7-bit 整数 127B 编码为 [0x7f, 0x00]",
+          enc127.count == 2 + 127 && enc127[0] == 0x7f && enc127[1] == 0x00)
+    check("HPACK 7-bit 整数 128B 编码为 [0x7f, 0x01]",
+          enc128.count == 2 + 128 && enc128[0] == 0x7f && enc128[1] == 0x01)
+    check("HPACK 7-bit 整数 300B 编码为 [0x7f, 0xad, 0x01]",
+          enc300.count == 3 + 300 && enc300[0] == 0x7f && enc300[1] == 0xad && enc300[2] == 0x01)
+    let hSingle = HTTP2Stream.headersPayload(path: "/\(s127)/Tun", host: "h", scheme: "http",
+                                             method: "POST", headers: [("user-agent", s300)])
+    let hPool = GRPCPoolConnection.headerBlock([( "user-agent", s300 ), (":path", "/\(s128)/Tun")])
+    check("HTTP2Stream.headersPayload 与 GRPCPoolConnection.headerBlock 支持 >=127B/300B header",
+          !hSingle.isEmpty && !hPool.isEmpty)
+    let goaway = GRPCPoolConnection.goawayPayload()
+    check("GRPCPoolConnection.goawayPayload 长度=8 且 ErrorCode=NO_ERROR(0)",
+          goaway.count == 8 && goaway.suffix(4) == Data([0, 0, 0, 0]),
+          "len=\(goaway.count)")
+
+    // T-09: H2Options 逗号多 host 拆分
+    let h2Multi = H2Options.make(config: [:], maps: ["h2-opts": ["host": "a.example.com, b.example.com", "path": "p"]],
+                                 server: "1.2.3.4", sni: "sni.example.com")
+    check("H2Options 逗号多 host 取首个有效项", h2Multi.host == "a.example.com" && h2Multi.path == "/p",
+          "host=\(h2Multi.host) path=\(h2Multi.path)")
+
+    // T-09: HTTP2Stream 内存 mock（.raw 16000 帧不死锁 / 非 200 报错 / 远端半关闭不杀写侧 / cancel 排空）
+    final class MockH2Pipe: ProxyStream, @unchecked Sendable {
+        var onFailure: ((Error) -> Void)?
+        private let lock = NSLock()
+        private var inbound: [Data] = []
+        private var pendingRecv: ((Data?, Bool, Error?) -> Void)?
+        var onSend: ((Data) -> Void)?
+        var closed = false
+
+        func feed(_ data: Data) {
+            lock.lock()
+            if let cb = pendingRecv {
+                pendingRecv = nil
+                lock.unlock()
+                cb(data, false, nil)
+                return
+            }
+            inbound.append(data)
+            lock.unlock()
+        }
+
+        func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+            onSend?(data)
+            completion(nil)
+        }
+        func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
+            lock.lock()
+            if !inbound.isEmpty {
+                let d = inbound.removeFirst()
+                lock.unlock()
+                completion(d, false, nil)
+                return
+            }
+            pendingRecv = completion
+            lock.unlock()
+        }
+        func finishSend() {}
+        func cancel() {
+            lock.lock(); closed = true; let cb = pendingRecv; pendingRecv = nil; lock.unlock()
+            cb?(nil, true, nil)
+        }
+    }
+
+    func makeH2Frame(type: UInt8, flags: UInt8, sid: UInt32, payload: Data) -> Data {
+        var out = Data(capacity: 9 + payload.count)
+        let len = payload.count
+        out.append(UInt8((len >> 16) & 0xff))
+        out.append(UInt8((len >> 8) & 0xff))
+        out.append(UInt8(len & 0xff))
+        out.append(type); out.append(flags)
+        out.append(UInt8((sid >> 24) & 0x7f))
+        out.append(UInt8((sid >> 16) & 0xff))
+        out.append(UInt8((sid >> 8) & 0xff))
+        out.append(UInt8(sid & 0xff))
+        out.append(payload)
+        return out
+    }
+
+    // T-09a: .raw H2 连续发 16,000 个 1B 帧，不因旧 n+5 窗口虚扣而死锁
+    do {
+        let pipe = MockH2Pipe()
+        let q = DispatchQueue(label: "t09.raw.16k")
+        let openSem = DispatchSemaphore(value: 0)
+        let streamBox = Box<ProxyStream>()
+        H2Stream.open(conn: pipe, path: "/h2", host: "h.test", scheme: "http", queue: q) { res in
+            if case .success(let s) = res { streamBox.value = s }
+            openSem.signal()
+        }
+        _ = openSem.wait(timeout: .now() + 2)
+        if let s = streamBox.value {
+            let doneSem = DispatchSemaphore(value: 0)
+            let countBox = Counter()
+            let total = 16000
+            let oneByte = Data([0x41])
+            q.async {
+                for _ in 0..<total {
+                    s.send(oneByte) { err in
+                        if err == nil {
+                            countBox.value += 1
+                            if countBox.value == total { doneSem.signal() }
+                        }
+                    }
+                }
+            }
+            let ok = doneSem.wait(timeout: .now() + 3) == .success
+            check("H2 .raw 连续发 16,000 个 1B 帧不死锁（窗口按真实 body.count 扣减）",
+                  ok && countBox.value == total, "sent=\(countBox.value)/\(total)")
+            q.sync { s.cancel() }
+        } else {
+            check("H2 .raw 16k open", false)
+        }
+    }
+
+    // T-09b: 首个响应 HEADERS :status=404 明确报错
+    do {
+        let pipe = MockH2Pipe()
+        let q = DispatchQueue(label: "t09.status.404")
+        let openSem = DispatchSemaphore(value: 0)
+        let streamBox = Box<ProxyStream>()
+        H2Stream.open(conn: pipe, path: "/bad", host: "h.test", scheme: "http", queue: q) { res in
+            if case .success(let s) = res { streamBox.value = s }
+            openSem.signal()
+        }
+        _ = openSem.wait(timeout: .now() + 2)
+        if let s = streamBox.value {
+            let errSem = DispatchSemaphore(value: 0)
+            let errBox = Box<Error>()
+            q.async {
+                s.receive(maximumLength: 1024) { _, _, err in
+                    errBox.value = err
+                    errSem.signal()
+                }
+            }
+            // HPACK indexed :status=404 is 0x8d (static index 13)
+            pipe.feed(makeH2Frame(type: 0x1, flags: 0x4, sid: 1, payload: Data([0x8d])))
+            let got = errSem.wait(timeout: .now() + 2) == .success && errBox.value != nil
+            check("HTTP2Stream 响应 :status=404 明确报错",
+                  got && (errBox.value?.localizedDescription.contains("404") ?? false),
+                  "err=\(String(describing: errBox.value))")
+            q.sync { s.cancel() }
+        }
+    }
+
+    // T-09c: 远端先发 END_STREAM 半关闭读侧，本端仍可继续 send() 写完
+    do {
+        let pipe = MockH2Pipe()
+        let q = DispatchQueue(label: "t09.halfclose")
+        let openSem = DispatchSemaphore(value: 0)
+        let streamBox = Box<ProxyStream>()
+        H2Stream.open(conn: pipe, path: "/hc", host: "h.test", scheme: "http", queue: q) { res in
+            if case .success(let s) = res { streamBox.value = s }
+            openSem.signal()
+        }
+        _ = openSem.wait(timeout: .now() + 2)
+        if let s = streamBox.value {
+            let eofSem = DispatchSemaphore(value: 0)
+            let eofFlag = Counter()
+            q.async {
+                s.receive(maximumLength: 1024) { _, done, err in
+                    if done && err == nil { eofFlag.value = 1 }
+                    eofSem.signal()
+                }
+            }
+            // :status=200 + END_STREAM
+            pipe.feed(makeH2Frame(type: 0x1, flags: 0x5, sid: 1, payload: Data([0x88])))
+            _ = eofSem.wait(timeout: .now() + 2)
+            let sendSem = DispatchSemaphore(value: 0)
+            let sendErr = Box<Error>()
+            q.async {
+                s.send(Data("after-remote-eof".utf8)) { err in
+                    sendErr.value = err
+                    sendSem.signal()
+                }
+            }
+            let sendOk = sendSem.wait(timeout: .now() + 2) == .success && sendErr.value == nil
+            check("HTTP2Stream 远端 END_STREAM 后本端仍可继续 send()",
+                  eofFlag.value == 1 && sendOk,
+                  "eof=\(eofFlag.value) sendErr=\(String(describing: sendErr.value))")
+            q.sync { s.cancel() }
+        }
+    }
+
+    // T-10: WebSocket 路径规范化 / CRLF 校验 / 去重 / 响应校验 / EarlyData / cancel / HTTPUpgrade
+    do {
+        let normOpts = WebSocketOptions.make(
+            config: [:], maps: ["ws-opts": ["path": "sub/path"]],
+            server: "s.test", sni: "s.test")
+        check("WebSocketOptions 无前导 / 自动补 /", normOpts.path == "/sub/path", normOpts.path)
+
+        let crlfPath = WebSocketOptions(path: "/a\r\nX: 1", host: "h", headers: [],
+                                        maxEarlyData: 0, earlyDataHeaderName: "")
+        let spacePath = WebSocketOptions(path: "/a b", host: "h", headers: [],
+                                         maxEarlyData: 0, earlyDataHeaderName: "")
+        let crlfHost = WebSocketOptions(path: "/", host: "h\r\nX: 1", headers: [],
+                                        maxEarlyData: 0, earlyDataHeaderName: "")
+        check("WebSocketOptions 拒绝 path/host 含 CRLF 或 path 含空格",
+              crlfPath.validationError != nil && spacePath.validationError != nil && crlfHost.validationError != nil)
+
+        let dupOpts = WebSocketOptions(
+            path: "/ws", host: "h.test",
+            headers: [("Connection", "keep-alive"), ("Upgrade", "h2c"),
+                      ("Sec-WebSocket-Key", "evil"), ("X-Keep", "ok")],
+            maxEarlyData: 0, earlyDataHeaderName: "")
+        let reqText = String(data: WebSocket.makeRequest(options: dupOpts, key: "dGVzdC1rZXk=", earlyData: Data()),
+                             encoding: .utf8) ?? ""
+        check("WebSocket.makeRequest 过滤重复 Connection/Upgrade/Sec-WebSocket-* 头",
+              !reqText.contains("keep-alive") && !reqText.contains("h2c")
+              && !reqText.contains("evil") && reqText.contains("X-Keep: ok"))
+
+        let key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let validAccept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        let badResp = Data("HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: \(validAccept)\r\n\r\n".utf8)
+        let goodResp = Data("HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: \(validAccept)\r\n\r\n".utf8)
+        var badRejected = false
+        do { try WebSocket.validateHandshake(head: badResp, key: key) } catch { badRejected = true }
+        var goodAccepted = false
+        do { try WebSocket.validateHandshake(head: goodResp, key: key); goodAccepted = true } catch {}
+        check("WebSocket.validateHandshake 校验 Upgrade 与 Connection 头",
+              badRejected && goodAccepted)
+
+        // EarlyData: receive() 先于 send() 不抢先发空握手，cancel() 排空 pending receive
+        let edPipe = MockH2Pipe()
+        let edSentCount = Counter()
+        edPipe.onSend = { _ in edSentCount.value += 1 }
+        let edOpts = WebSocketOptions(path: "/ed", host: "h.test", headers: [],
+                                      maxEarlyData: 2048, earlyDataHeaderName: "Sec-WebSocket-Protocol")
+        let edStream = WebSocketEarlyDataStream(inner: edPipe, options: edOpts, queue: .global())
+        let cancelSem = DispatchSemaphore(value: 0)
+        let cancelErr = Box<Error>()
+        edStream.receive(maximumLength: 1024) { _, _, err in
+            cancelErr.value = err
+            cancelSem.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+        let noPrematureSend = (edSentCount.value == 0)
+        edStream.cancel()
+        let cancelCalled = cancelSem.wait(timeout: .now() + 1) == .success && cancelErr.value != nil
+        check("WebSocketEarlyDataStream receive 不抢先空早发且 cancel 排空",
+              noPrematureSend && cancelCalled,
+              "sent=\(edSentCount.value) cancelCalled=\(cancelCalled)")
+
+        // 共享 v2ray-http-upgrade 与 fast-open 往返
+        let huPipe = MockH2Pipe()
+        let huSent = Box<Data>(); huSent.value = Data()
+        huPipe.onSend = { d in
+            var cur = huSent.value ?? Data(); cur.append(d); huSent.value = cur
+            if (huSent.value?.count ?? 0) > 0 {
+                huPipe.feed(Data("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nRAW-OK".utf8))
+            }
+        }
+        let huOpts = WebSocketOptions.make(
+            config: [:],
+            maps: ["ws-opts": ["path": "up", "v2ray-http-upgrade": "true",
+                               "v2ray-http-upgrade-fast-open": "true"]],
+            server: "h.test", sni: "h.test")
+        let huOpenSem = DispatchSemaphore(value: 0)
+        let huBox = Box<ProxyStream>()
+        WebSocket.open(conn: huPipe, options: huOpts, queue: .global()) { res in
+            if case .success(let s) = res { huBox.value = s }
+            huOpenSem.signal()
+        }
+        _ = huOpenSem.wait(timeout: .now() + 1)
+        if let huStream = huBox.value {
+            let sSem = DispatchSemaphore(value: 0)
+            huStream.send(Data("FIRST".utf8)) { _ in sSem.signal() }
+            _ = sSem.wait(timeout: .now() + 1)
+            let rSem = DispatchSemaphore(value: 0)
+            let rData = Box<Data>()
+            huStream.receive(maximumLength: 64) { d, _, _ in rData.value = d; rSem.signal() }
+            _ = rSem.wait(timeout: .now() + 1)
+            let wireStr = String(data: huSent.value ?? Data(), encoding: .utf8) ?? ""
+            check("WebSocket 共享 v2ray-http-upgrade-fast-open 首包随发且透传裸流",
+                  huOpts.httpUpgrade && huOpts.httpUpgradeFastOpen
+                  && wireStr.contains("GET /up HTTP/1.1\r\n")
+                  && !wireStr.contains("Sec-WebSocket-Key")
+                  && wireStr.hasSuffix("\r\n\r\nFIRST")
+                  && rData.value == Data("RAW-OK".utf8),
+                  "got=\(String(data: rData.value ?? Data(), encoding: .utf8) ?? "nil")")
+        } else {
+            check("WebSocket 共享 httpupgrade 打开", false)
+        }
+    }
 }
 
 // MARK: - gRPC 传输（h2c 服务端）

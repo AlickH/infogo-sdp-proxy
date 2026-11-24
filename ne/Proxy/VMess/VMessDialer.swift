@@ -64,6 +64,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         for key in flatKeys where config.bool(key) { return key }
         if config.bool("mux") { return "mux" }
         if let mux = maps["mux"], mux.bool("enabled") { return "mux" }
+        if UnsupportedSmux.isEnabled(maps: maps) { return "smux" }
         return nil
     }
 
@@ -565,14 +566,12 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         return (max, header)
     }
 
-    /// `v2ray-http-upgrade` 平铺或在 `ws-opts` 内。
+    /// `v2ray-http-upgrade` 平铺或在 `ws-opts` 内；仅在 `v2ray-http-upgrade: true` 时启用。
     static func httpUpgrade(config: [String: String],
                             maps: [String: [String: String]]) -> Bool {
         if config.bool("v2ray-http-upgrade") { return true }
-        if config.bool("v2ray-http-upgrade-fast-open") { return true }
         guard let ws = maps["ws-opts"] else { return false }
         return ws["v2ray-http-upgrade"]?.lowercased() == "true"
-            || ws["v2ray-http-upgrade-fast-open"]?.lowercased() == "true"
     }
 
     /// Clash 的 `cipher` 字段 → 请求头里的 security 字节。
@@ -1128,8 +1127,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" {
             tls?.alpn = ["h2"]
-        } else if network == "http" {
-            tls?.alpn = ["http/1.1"]
+        } else if network == "ws" || network == "httpupgrade" {
+            if tls?.alpn.isEmpty == true {
+                tls?.alpn = ["http/1.1"]
+            }
         }
         // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值。
         if network == "ws", tls != nil,
@@ -1256,9 +1257,10 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
         switch network {
         case "grpc", "h2":
             tls.alpn = ["h2"]
-        case "http", "httpupgrade":
-            tls.alpn = ["http/1.1"]
+        case "httpupgrade":
+            if tls.alpn.isEmpty { tls.alpn = ["http/1.1"] }
         case "ws":
+            if tls.alpn.isEmpty { tls.alpn = ["http/1.1"] }
             if let hostHeader = WebSocketOptions.hostHeader(config: config,
                                                             maps: maps) {
                 tls.serverName = hostHeader
@@ -1637,7 +1639,7 @@ final class VMessDialer: ProxyDialer, @unchecked Sendable {
             }
         }
         if config.bool("tls") {
-            let tls = ProxyTLS.from(config: config, server: server)
+            let tls = ProxyTLS.from(config: config, server: server, maps: maps)
             TLSOverStream.connect(base: base, serverName: tls.serverName,
                                   skipVerify: tls.skipVerify, alpn: tls.alpn,
                                   queue: queue) { result in
@@ -1852,6 +1854,7 @@ enum VMessResponseHeader {
 /// inner 是下层传输：非 ws 时是系统 TLS / BoringTLS 字节流，ws 时是 WebSocketStream。
 final class VMessStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
+    private let work = DispatchQueue(label: "vmess.stream.work")
     private let requestKey: Data
     private let requestNonce: Data
     private let security: VMessSecurity
@@ -1865,6 +1868,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     private var inbound = Data()
     private var eof = false
+    private var closed = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
@@ -1903,63 +1907,73 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     /// 请求头已经由拨号器写完；这里只启动读循环，响应头在第一次 receive 时读。
     func start() {
-        guard !started else { return }
-        started = true
-        pump()
+        work.async {
+            guard !self.started else { return }
+            self.started = true
+            self.pump()
+        }
     }
 
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failure { completion(failure); return }
-        if eof { completion(DialerError.transport("流已关闭")); return }
-        guard !data.isEmpty else { completion(nil); return }
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            if self.closed { completion(DialerError.transport("流已关闭")); return }
+            guard !data.isEmpty else { completion(nil); return }
 
-        if security == .none {
-            inner.send(data, completion: completion)
-            return
-        }
-        var out = Data()
-        var rest = data
-        do {
-            while !rest.isEmpty {
-                let n = min(rest.count, Self.maxChunk)
-                let chunk = Data(rest.prefix(n))
-                rest.removeFirst(n)
-                let nonce = VMessCrypto.recordNonce(requestNonce, counter: writeCounter)
-                writeCounter &+= 1
-                let sealed = try VMessCrypto.seal(security.dataCipher!, key: requestKey,
-                                                  nonce: nonce, plaintext: chunk)
-                appendUInt16BE(&out, UInt16(sealed.count))
-                out.append(sealed)
+            if self.security == .none {
+                self.inner.send(data, completion: completion)
+                return
             }
-        } catch {
-            completion(DialerError.transport("vmess 加密失败：\(error)"))
-            return
-        }
-        inner.send(out) { err in
-            completion(err.map { DialerError.transport("vmess 发送失败：\($0)") })
+            var out = Data()
+            var rest = data
+            do {
+                while !rest.isEmpty {
+                    let n = min(rest.count, Self.maxChunk)
+                    let chunk = Data(rest.prefix(n))
+                    rest.removeFirst(n)
+                    let nonce = VMessCrypto.recordNonce(self.requestNonce, counter: self.writeCounter)
+                    self.writeCounter &+= 1
+                    let sealed = try VMessCrypto.seal(self.security.dataCipher!, key: self.requestKey,
+                                                      nonce: nonce, plaintext: chunk)
+                    appendUInt16BE(&out, UInt16(sealed.count))
+                    out.append(sealed)
+                }
+            } catch {
+                completion(DialerError.transport("vmess 加密失败：\(error)"))
+                return
+            }
+            self.inner.send(out) { err in
+                completion(err.map { DialerError.transport("vmess 发送失败：\($0)") })
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            pump()
-            return
+        work.async {
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, max(1, maximumLength))
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                completion(chunk, false, nil)
+                self.pump()
+                return
+            }
+            if let failure = self.failure { completion(nil, false, failure); return }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            if self.closed {
+                completion(nil, false, DialerError.transport("流已关闭"))
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = max(1, maximumLength)
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     func finishSend() {
@@ -1967,14 +1981,22 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     func cancel() {
-        inner.cancel()
+        work.async {
+            self.closed = true
+            let pending = self.pendingReceive
+            self.pendingReceive = nil
+            self.pendingMaximum = 0
+            self.inner.cancel()
+            pending?(nil, false, DialerError.transport("流已关闭"))
+        }
     }
 
     // MARK: - 收
 
     private func pump() {
-        guard !reading, failure == nil, !eof else { return }
+        guard !reading, !closed, failure == nil, !eof else { return }
         if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        if responseHeaderRead && security == .none && pendingMaximum <= 0 { return }
         reading = true
         if !responseHeaderRead {
             readResponseHeader()
@@ -1990,78 +2012,96 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                                  legacyHeader: legacyHeader,
                                  responseHeader: responseHeader) { [weak self] result in
             guard let self else { return }
-            self.reading = false
-            switch result {
-            case .failure(let error):
-                self.fail(error)
-            case .success(.eof):
-                self.eof = true
-                self.deliver()
-            case .success(.ok):
-                self.responseHeaderRead = true
-                self.pump()
+            self.work.async {
+                self.reading = false
+                switch result {
+                case .failure(let error):
+                    self.fail(error)
+                case .success(.eof):
+                    self.eof = true
+                    self.deliver()
+                case .success(.ok):
+                    self.responseHeaderRead = true
+                    self.pump()
+                }
             }
         }
     }
 
     private func readData() {
         if security == .none {
-            reading = false
-            inner.receive(maximumLength: pendingMaximum) { [weak self] data, isDone, err in
+            let maxLen = pendingMaximum
+            inner.receive(maximumLength: maxLen) { [weak self] data, isDone, err in
                 guard let self else { return }
-                if let err {
-                    self.fail(err)
-                    return
+                self.work.async {
+                    self.reading = false
+                    if let err {
+                        self.fail(err)
+                        return
+                    }
+                    if let data, !data.isEmpty { self.inbound.append(data) }
+                    if isDone { self.eof = true }
+                    self.deliver()
+                    if !self.eof { self.pump() }
                 }
-                if let data, !data.isEmpty { self.inbound.append(data) }
-                if isDone { self.eof = true }
-                self.deliver()
-                if !self.eof { self.pump() }
             }
             return
         }
         StreamRead.exactly(stream: inner, 2) { [weak self] result in
             guard let self else { return }
-            switch result {
-            case .failure(let e):
-                self.reading = false
-                self.fail(e)
-            case .success(.none):
-                self.reading = false
-                self.eof = true
-                self.deliver()
-            case .success(.some(let lengthBytes)):
-                let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
-                    | Int(lengthBytes[lengthBytes.startIndex + 1])
-                guard length > 16, length <= 65535 else {
+            self.work.async {
+                switch result {
+                case .failure(let e):
                     self.reading = false
-                    self.fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
-                    return
-                }
-                StreamRead.exactly(stream: self.inner, length) { second in
-                    switch second {
-                    case .failure(let e):
-                        self.reading = false
-                        self.fail(e)
-                    case .success(.none):
+                    self.fail(e)
+                case .success(.none):
+                    self.reading = false
+                    self.eof = true
+                    self.deliver()
+                case .success(.some(let lengthBytes)):
+                    let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
+                        | Int(lengthBytes[lengthBytes.startIndex + 1])
+                    if length == 0 {
                         self.reading = false
                         self.eof = true
                         self.deliver()
-                    case .success(.some(let sealed)):
-                        do {
-                            let nonce = VMessCrypto.recordNonce(self.responseNonce,
-                                                                counter: self.readCounter)
-                            self.readCounter &+= 1
-                            let plain = try VMessCrypto.open(self.security.dataCipher!,
-                                                             key: self.responseKey,
-                                                             nonce: nonce, sealed: sealed)
-                            self.inbound.append(plain)
-                            self.reading = false
-                            self.deliver()
-                            self.pump()
-                        } catch {
-                            self.reading = false
-                            self.fail(error)
+                        return
+                    }
+                    guard length >= 16, length <= 65535 else {
+                        self.reading = false
+                        self.fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
+                        return
+                    }
+                    StreamRead.exactly(stream: self.inner, length) { [weak self] second in
+                        guard let self else { return }
+                        self.work.async {
+                            switch second {
+                            case .failure(let e):
+                                self.reading = false
+                                self.fail(e)
+                            case .success(.none):
+                                self.reading = false
+                                self.eof = true
+                                self.deliver()
+                            case .success(.some(let sealed)):
+                                do {
+                                    let nonce = VMessCrypto.recordNonce(self.responseNonce,
+                                                                        counter: self.readCounter)
+                                    self.readCounter &+= 1
+                                    let plain = try VMessCrypto.open(self.security.dataCipher!,
+                                                                     key: self.responseKey,
+                                                                     nonce: nonce, sealed: sealed)
+                                    if !plain.isEmpty {
+                                        self.inbound.append(plain)
+                                    }
+                                    self.reading = false
+                                    self.deliver()
+                                    self.pump()
+                                } catch {
+                                    self.reading = false
+                                    self.fail(error)
+                                }
+                            }
                         }
                     }
                 }
@@ -2076,9 +2116,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             let chunk = Data(inbound.prefix(n))
             inbound.removeFirst(n)
             pendingReceive = nil
+            pendingMaximum = 0
             completion(chunk, false, nil)
         } else if eof {
             pendingReceive = nil
+            pendingMaximum = 0
             completion(nil, true, nil)
         }
     }
@@ -2277,6 +2319,7 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
                     }
                     return
                 }
+                self.readingHead = false
                 self.lock.unlock()
                 self.readHead(maximumLength: maximumLength)
                 return
@@ -2286,6 +2329,7 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
                 self.lock.unlock()
                 self.fail(DialerError.transport("vmess http 响应头不完整"))
             } else {
+                self.readingHead = false
                 self.lock.unlock()
                 self.readHead(maximumLength: maximumLength)
             }

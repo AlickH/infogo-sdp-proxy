@@ -62,6 +62,7 @@ final class TSEngine: TunnelEngine {
     private(set) var prefsError: String?
 
     private let runtime: TSBridgeRuntime
+    private let stateLock = NSLock()
     private var outbound: ((Data) -> Void)?
     private var networkChange: (() -> Void)?
     private var lastConfig: [String: Any] = [:]
@@ -112,38 +113,58 @@ final class TSEngine: TunnelEngine {
         let ips = allIPs.filter { !$0.contains(":") }
         let ips6 = allIPs.filter { $0.contains(":") }
 
-        options = TSOptions.parse(config: config)
-        let acceptDNS = options.acceptDNS
+        let parsedOptions = TSOptions.parse(config: config)
+        let acceptDNS = parsedOptions.acceptDNS
             ?? (config["acceptDNS"] as? Bool)
             ?? true
         let configuredRoutes = (config["routes"] as? [String])?
             .filter { !$0.isEmpty } ?? ["100.64.0.0/10"]
-        peerRoutes = (status["peerRoutes"] as? [String]) ?? []
-        exitNodeActive = (status["exitNode"] as? [String: Any]) != nil
+        let newPeerRoutes = (status["peerRoutes"] as? [String]) ?? []
+        let newExitNodeActive = (status["exitNode"] as? [String: Any]) != nil
+        let newPrefsError: String?
         if let prefs = status["prefs"] as? [String: Any],
            let error = prefs["error"] as? String, !error.isEmpty {
-            prefsError = error
+            newPrefsError = error
         } else {
-            prefsError = nil
+            newPrefsError = nil
         }
-        routes = TSTunnelRoutePolicy.resolve(
+        let newRoutes = TSTunnelRoutePolicy.resolve(
             configured: configuredRoutes,
-            acceptRoutes: options.acceptRoutes ?? false,
-            peerRoutes: peerRoutes,
-            exitNodeActive: exitNodeActive)
+            acceptRoutes: parsedOptions.acceptRoutes ?? false,
+            peerRoutes: newPeerRoutes,
+            exitNodeActive: newExitNodeActive)
 
-        localAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
-        localAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
-        dnsServers = acceptDNS ? ["100.100.100.100"] : []
-        dnsMatchDomain = (status["tailnet"] as? String) ?? ""
-        if let control = config["controlURL"] as? String, !control.isEmpty,
-           let host = URL(string: control)?.host {
-            outboundTargets = [host + ":443"]
+        let newLocalAddresses = ips.isEmpty ? ["100.64.0.254/32"] : ips.map { $0 + "/32" }
+        let newLocalAddresses6 = ips6.map { $0.contains("/") ? $0 : $0 + "/128" }
+        let newDNSServers = acceptDNS ? ["100.100.100.100"] : []
+        let newDNSMatchDomain = (status["tailnet"] as? String) ?? ""
+        let newOutboundTargets: [String]
+        if let control = (config["controlURL"] as? String) ?? (config["control-url"] as? String),
+           !control.isEmpty,
+           let url = URL(string: control),
+           let host = url.host {
+            let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
+            let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            newOutboundTargets = ["\(formattedHost):\(port)"]
         } else {
-            outboundTargets = []
+            newOutboundTargets = []
         }
+        let newTopology = Self.topology(of: status)
+
+        stateLock.lock()
+        options = parsedOptions
+        peerRoutes = newPeerRoutes
+        exitNodeActive = newExitNodeActive
+        prefsError = newPrefsError
+        routes = newRoutes
+        localAddresses = newLocalAddresses
+        localAddresses6 = newLocalAddresses6
+        dnsServers = newDNSServers
+        dnsMatchDomain = newDNSMatchDomain
+        outboundTargets = newOutboundTargets
         if let m = config["mtu"] as? Int, m >= 576 { mtu = m }
-        lastTopology = Self.topology(of: status)
+        lastTopology = newTopology
+        stateLock.unlock()
     }
 
     func start(config: [String: Any], completion: @escaping (Error?) -> Void) {

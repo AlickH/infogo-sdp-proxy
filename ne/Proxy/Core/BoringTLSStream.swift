@@ -277,11 +277,31 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
                 processWrites()
             }
         case .wantRead:
+            if consumed > 0 {
+                if consumed >= UInt(item.data.count) {
+                    writeQueue.removeFirst()
+                    let completion = item.completion
+                    queue.async { completion(nil) }
+                } else {
+                    writeQueue[0] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                }
+            }
             writing = false
             requestInput()
+            pumpFinishSend()
         case .wantWrite:
+            if consumed > 0 {
+                if consumed >= UInt(item.data.count) {
+                    writeQueue.removeFirst()
+                    let completion = item.completion
+                    queue.async { completion(nil) }
+                } else {
+                    writeQueue[0] = (Data(item.data.dropFirst(Int(consumed))), item.completion)
+                }
+            }
             writing = false
             flushOutbox()
+            pumpFinishSend()
         case .closed:
             writing = false
             fail(DialerError.transport("TLS 写入时对端关闭了连接"))
@@ -359,6 +379,8 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
             self.pendingRead = nil
             let handshake = self.handshakeCompletion
             self.handshakeCompletion = nil
+            let writes = self.writeQueue
+            self.writeQueue.removeAll()
             self.base.cancel()
             self.queue.async {
                 if let handshake {
@@ -366,6 +388,9 @@ final class BoringTLSStream: ProxyStream, @unchecked Sendable {
                 } else {
                     pending?(nil, false, error)
                     self.onFailure?(error)
+                }
+                for item in writes {
+                    item.completion(error)
                 }
             }
         }

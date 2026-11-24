@@ -183,6 +183,14 @@ func serve(conn net.Conn, id int) {
 		case 0x1: // HEADERS
 			s.handleHeaders(stream, flags, payload)
 		case 0x0: // DATA
+			if length > 0 {
+				var wu [4]byte
+				binary.BigEndian.PutUint32(wu[:], uint32(length)&0x7fffffff)
+				s.queueFrame(0x8, 0, 0, wu[:])
+				if stream != 0 {
+					s.queueFrame(0x8, 0, stream, wu[:])
+				}
+			}
 			s.handleData(stream, flags, payload)
 		case 0x3: // RST_STREAM
 			s.closeStream(stream)

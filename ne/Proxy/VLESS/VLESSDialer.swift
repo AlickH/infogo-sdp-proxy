@@ -452,6 +452,15 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         if unsupportedModifier(config: config, maps: maps) != nil {
             return false
         }
+        // VLESS encryption 只允许空或 "none"；其它（如 mlkem768x25519plus.*）尚未实现，明确拒绝（C-6）。
+        let encryption = (config["encryption"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        guard encryption.isEmpty || encryption == "none" else { return false }
+        // packet-addr / packet-encoding=packetaddr 尚未实现，明确拒绝（C-6）。
+        let packetEncoding = (config["packet-encoding"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if config.bool("packet-addr") || packetEncoding == "packetaddr" || packetEncoding == "packet" {
+            return false
+        }
         // mKCP：参数/组合校验（同时拒绝「network 不是 kcp 却写了 mkcp-opts」）。
         if mkcpConfig(config: config, maps: maps).error != nil { return false }
         // 通用 TLS 修饰器（mTLS / ECH / pinning / name-cert-verify）由
@@ -773,6 +782,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private let smuxConfigError: String?
     /// 通用 TLS 修饰器与 REALITY/明文链路的组合错误（connect 时明确失败）。
     private let tlsModifiersError: String?
+    private let encryptionError: String?
     /// ShadowTLS v3 外层（nil = 普通系统 TLS / BoringTLS / REALITY 路径）。
     private let shadowTLS: ShadowTLSClientOptions?
     /// shadow-tls-opts 的解析/组合错误（connect 时明确失败）。
@@ -818,7 +828,24 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         let mux = Self.muxConfig(config: config, maps: maps)
         self.muxEnabled = mux.enabled
         self.muxConcurrency = mux.concurrency
-        self.xudpEnabled = config.bool("xudp")
+        // 对齐 mihomo：除非显式配置 xudp: false，否则默认启用 XUDP；
+        // packet-addr / packet-encoding=packetaddr 未实现，直接拒绝。
+        let packetEncoding = (config["packet-encoding"] ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        let explicitXUDP = config["xudp"]?.trimmingCharacters(in: .whitespaces).lowercased()
+        if config.bool("packet-addr") || packetEncoding == "packetaddr" || packetEncoding == "packet" {
+            self.xudpEnabled = false
+        } else if let explicitXUDP, !explicitXUDP.isEmpty {
+            self.xudpEnabled = explicitXUDP != "false" && explicitXUDP != "0"
+        } else {
+            self.xudpEnabled = true
+        }
+        let enc = (config["encryption"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if enc.isEmpty || enc == "none" {
+            self.encryptionError = nil
+        } else {
+            self.encryptionError = "vless encryption=\(enc) 尚未实现（只支持空或 none）"
+        }
         let smuxParsed = SingMuxOption.parse(maps: maps)
         self.smuxEnabled = smuxParsed.enabled
         self.smuxOption = smuxParsed.option
@@ -949,6 +976,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         if let smuxConfigError {
             completion(.failure(DialerError.badConfig(smuxConfigError)))
+            return
+        }
+        if let encryptionError {
+            completion(.failure(DialerError.badConfig(encryptionError)))
             return
         }
         if let tlsModifiersError {
@@ -1203,6 +1234,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             tlsOptions = ProxyTLS.from(config: config, server: server, maps: maps)
             if network == "grpc" || network == "h2" {
                 tlsOptions?.alpn = ["h2"]
+            } else if network == "ws" || network == "httpupgrade" {
+                if tlsOptions?.alpn.isEmpty == true { tlsOptions?.alpn = ["http/1.1"] }
             }
             if network == "ws",
                let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
@@ -1261,11 +1294,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     func udpTransportOver(base: ProxyStream, host: String, port targetPort: UInt16,
                           queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, port > 0,
+              encryptionError == nil,
               muxConfigError == nil,
               !smuxEnabled || (smuxOption?.onlyTCP ?? false),
               // vision 只在 REALITY 链式分支支持；普通 TLS + vision 明确拒绝。
               flow.isEmpty || (visionEnabled && reality != nil),
-              xudpEnabled,
+              xudpEnabled || visionEnabled,
+              !(visionEnabled && targetPort == 443 && !visionAllowsUDP443),
               shadowTLS == nil, restls == nil, jls == nil,
               clientFingerprint == nil, tlsModifiersError == nil,
               network == "tcp" || network.isEmpty,
@@ -1364,6 +1399,7 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     func udpTransport(host: String, port: UInt16,
                       queue: DispatchQueue) -> UDPFlowTransport? {
         guard !server.isEmpty, port > 0 else { return nil }
+        guard encryptionError == nil else { return nil }
         guard muxConfigError == nil else { return nil }
         // smux 的 UDP（sing-mux packet conn）未实现；只有 only-tcp 时 UDP
         // 才按 mihomo 语义绕开 smux、继续走底层 VLESS 的 xudp/mux.cool。
@@ -1454,6 +1490,10 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         }
         guard let uuidBytes = VLESSUUID.bytes(uuid) else {
             completion(.failure(DialerError.badConfig("vless 需要合法 UUID")))
+            return
+        }
+        if let encryptionError {
+            completion(.failure(DialerError.badConfig(encryptionError)))
             return
         }
         if let tlsModifiersError {
@@ -1678,7 +1718,8 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         let opts = Self.xhttpOptions(config: config, maps: maps,
-                                     server: server, sni: config["sni"] ?? "",
+                                     server: server,
+                                     sni: config["sni"] ?? config["servername"] ?? "",
                                      reality: false)
         let scheme = config.bool("tls") ? "https" : "http"
         let pool = xhttpPool(settings: Self.xhttpReuseSettings(maps: maps))
@@ -2039,11 +2080,13 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
     private func jlsHandshakeTLS() -> ProxyTLS {
         var tls = ProxyTLS.from(config: config, server: server, maps: maps)
         if network == "grpc" || network == "h2" { tls.alpn = ["h2"] }
-        if network == "ws",
-           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
-            tls.serverName = hostHeader
+        if network == "ws" {
+            if tls.alpn.isEmpty { tls.alpn = ["http/1.1"] }
+            if let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+                tls.serverName = hostHeader
+            }
         }
-        if network == "httpupgrade" { tls.alpn = ["http/1.1"] }
+        if network == "httpupgrade", tls.alpn.isEmpty { tls.alpn = ["http/1.1"] }
         return tls
     }
 
@@ -2203,13 +2246,16 @@ final class VLESSDialer: ProxyDialer, @unchecked Sendable {
         var tls = config.bool("tls")
             ? ProxyTLS.from(config: config, server: server, maps: maps) : nil
         if network == "grpc" || network == "h2" { tls?.alpn = ["h2"] }
-        // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值。
-        if network == "ws", tls != nil,
-           let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
-            tls?.serverName = hostHeader
+        // mihomo：没有显式 servername 时，ws headers 的 Host 是 TLS SNI 的默认值；
+        // ws/httpupgrade 默认 ALPN 为 http/1.1。
+        if network == "ws", tls != nil {
+            if tls?.alpn.isEmpty == true { tls?.alpn = ["http/1.1"] }
+            if let hostHeader = WebSocketOptions.hostHeader(config: config, maps: maps) {
+                tls?.serverName = hostHeader
+            }
         }
         if network == "xhttp" { tls?.alpn = ["h2"] }
-        if network == "httpupgrade" { tls?.alpn = ["http/1.1"] }
+        if network == "httpupgrade", tls?.alpn.isEmpty == true { tls?.alpn = ["http/1.1"] }
         let tlsOptions = tls
         if network == "grpc",
            TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
@@ -2507,7 +2553,7 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     private let requestLabel: String
     private let lock = NSLock()
     private var sendQueue: [(Data, (Error?) -> Void)] = []
-    private var connWindow = 65535 + 8 * 1024 * 1024
+    private var connWindow = 65535
     private var streamWindow = 65535
     private var peerWindow = 65535
     private var maxFrame = 16384
@@ -2704,11 +2750,26 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         for (type, flags, stream, payload) in frames {
             switch type {
             case 0x0: // DATA
+                var body = payload
+                if flags & 0x8 != 0 {
+                    guard !body.isEmpty else {
+                        fail(DialerError.transport("vless xhttp H2 PADDED DATA 帧为空"))
+                        return
+                    }
+                    let pad = Int(body[body.startIndex])
+                    guard body.count >= 1 + pad else {
+                        fail(DialerError.transport("vless xhttp H2 PADDED DATA 填充越界"))
+                        return
+                    }
+                    body = Data(body.dropFirst(1).dropLast(pad))
+                }
                 lock.lock()
                 if !payload.isEmpty {
-                    inbound.append(payload)
                     sendWindow(stream: 0, n: payload.count)
                     sendWindow(stream: 1, n: payload.count)
+                }
+                if !body.isEmpty {
+                    inbound.append(body)
                 }
                 let end = flags & 0x1 != 0
                 if end { eof = true }
@@ -2722,7 +2783,12 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
                     lock.unlock()
                     if end { deliverEOF() }
                 }
-            case 0x1: // HEADERS; 响应状态不解析（200 才发 DATA）
+            case 0x1: // HEADERS
+                if let status = XHTTPH2Wire.extractStatus(flags: flags, payload: payload),
+                   status != "200" {
+                    fail(DialerError.transport("vless xhttp 响应状态码非 200：\(status)"))
+                    return
+                }
                 if flags & 0x1 != 0 { lock.lock(); eof = true; lock.unlock(); deliverEOF() }
             case 0x4: // SETTINGS
                 lock.lock()
@@ -3049,7 +3115,6 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
             ("referer", referer),
             ("content-length", "\(chunk.count)"),
         ]
-        if !opts.noGRPCHeader { headers.append(("content-type", "application/grpc")) }
         headers = VLESSDialer.mergeXHTTPHeaders(headers, custom: opts.headers)
         let openSem = DispatchSemaphore(value: 0)
         let openedBox = VLESSResultBox<Result<ProxyStream, Error>>()
@@ -3074,16 +3139,34 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
         }
         if let sendError = sendBox.value { request.cancel(); return sendError }
         request.finishSend()
-        let eofSem = DispatchSemaphore(value: 0)
-        let eofBox = VLESSResultBox<Error>()
-        request.receive(maximumLength: 1) { _, done, error in
-            if error != nil || done { eofBox.value = error; eofSem.signal() }
-        }
-        guard eofSem.wait(timeout: .now() + 15) == .success else {
-            request.cancel(); return DialerError.transport("vless xhttp packet-up POST 响应超时")
+        // 循环排空任意非空响应体直到 EOF 或错误，避免只读 1 次时卡死 15s。
+        let deadline = Date().addingTimeInterval(15)
+        var drainError: Error?
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
+                request.cancel()
+                return DialerError.transport("vless xhttp packet-up POST 响应超时")
+            }
+            let eofSem = DispatchSemaphore(value: 0)
+            let resultBox = VLESSResultBox<(Bool, Error?)>()
+            request.receive(maximumLength: 16 * 1024) { _, done, error in
+                resultBox.value = (done, error)
+                eofSem.signal()
+            }
+            guard eofSem.wait(timeout: .now() + remaining) == .success,
+                  let (done, error) = resultBox.value else {
+                request.cancel()
+                return DialerError.transport("vless xhttp packet-up POST 响应超时")
+            }
+            if let error {
+                drainError = error
+                break
+            }
+            if done { break }
         }
         request.cancel()
-        return eofBox.value
+        return drainError
     }
 
     private var referer: String {
@@ -3222,10 +3305,46 @@ enum XHTTPH2Wire {
             | Int(data[base + 2])
         let type = data[base + 3]
         let flags = data[base + 4]
-        let stream = UInt32(data[base + 5]) << 24 | UInt32(data[base + 6]) << 16
-            | UInt32(data[base + 7]) << 8 | UInt32(data[base + 8])
+        let stream = (UInt32(data[base + 5]) << 24 | UInt32(data[base + 6]) << 16
+            | UInt32(data[base + 7]) << 8 | UInt32(data[base + 8])) & 0x7FFF_FFFF
         guard data.count >= 9 + length else { return nil }
         return (9 + length, type, flags, stream)
+    }
+
+    /// 从 HEADERS 帧载荷中提取 `:status`（剥离 PADDED / PRIORITY，兼容静态索引与非压缩字面量）。
+    static func extractStatus(flags: UInt8, payload: Data) -> String? {
+        var slice = payload
+        if flags & 0x8 != 0 {
+            guard !slice.isEmpty else { return nil }
+            let pad = Int(slice[slice.startIndex])
+            guard slice.count >= 1 + pad else { return nil }
+            slice = Data(slice.dropFirst(1).dropLast(pad))
+        }
+        if flags & 0x20 != 0 {
+            guard slice.count >= 5 else { return nil }
+            slice = Data(slice.dropFirst(5))
+        }
+        guard !slice.isEmpty else { return nil }
+        let b0 = slice[slice.startIndex]
+        switch b0 {
+        case 0x88: return "200"
+        case 0x89: return "204"
+        case 0x8a: return "206"
+        case 0x8b: return "304"
+        case 0x8c: return "400"
+        case 0x8d: return "404"
+        case 0x8e: return "500"
+        case 0x48, 0x08, 0x18:
+            guard slice.count >= 2 else { return nil }
+            let lb = slice[slice.startIndex + 1]
+            guard lb & 0x80 == 0 else { return nil }
+            let len = Int(lb & 0x7f)
+            guard slice.count >= 2 + len else { return nil }
+            return String(data: slice[(slice.startIndex + 2)..<(slice.startIndex + 2 + len)],
+                          encoding: .utf8)
+        default:
+            return nil
+        }
     }
 }
 
@@ -3244,16 +3363,17 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         var pendingMax = 0
         var eof = false
         var failure: Error?
-        var sendWindow = 65535
+        var sendWindow: Int
         var sendQueue: [(Data, (Error?) -> Void)] = []
         var sendEof = false
         var endSent = false
         var closed = false
         var onFailure: ((Error) -> Void)?
 
-        init(sessionQueue: DispatchQueue, label: String) {
+        init(sessionQueue: DispatchQueue, label: String, sendWindow: Int = 65535) {
             self.sessionQueue = sessionQueue
             self.label = label
+            self.sendWindow = sendWindow
         }
     }
 
@@ -3324,7 +3444,8 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         }
         let streamID = nextStreamID
         nextStreamID += 2
-        let state = StreamState(sessionQueue: sessionQueue, label: label)
+        let state = StreamState(sessionQueue: sessionQueue, label: label,
+                                sendWindow: peerInitialWindow)
         streams[streamID] = state
         activeRequests += 1
         lock.unlock()
@@ -3520,7 +3641,7 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
             lock.unlock()
             switch type {
             case 0x0: handleData(stream: stream, flags: flags, payload: payload)
-            case 0x1: handleHeaders(stream: stream, flags: flags)
+            case 0x1: handleHeaders(stream: stream, flags: flags, payload: payload)
             case 0x3: handleReset(stream: stream, payload: payload)
             case 0x4: handleSettings(flags: flags, payload: payload)
             case 0x6: handlePing(flags: flags, payload: payload)
@@ -3560,16 +3681,21 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
 
     private func handleData(stream: UInt32, flags: UInt8, payload: Data) {
         var body = payload
-        if flags & 0x8 != 0, !body.isEmpty {
-            let pad = Int(body[body.startIndex])
-            if body.count >= 1 + pad {
-                body = Data(body.dropFirst(1 + pad))
-            } else {
-                body = Data()
+        if flags & 0x8 != 0 {
+            guard !body.isEmpty else {
+                failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 帧为空"))
+                return
             }
+            let pad = Int(body[body.startIndex])
+            guard body.count >= 1 + pad else {
+                failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 填充越界"))
+                return
+            }
+            body = Data(body.dropFirst(1).dropLast(pad))
         }
+        // RFC 9113 §6.9.1：流控窗口按完整 DATA 载荷长度（含 pad length 与 padding）返还。
+        if !payload.isEmpty { sendWindowUpdates(stream: stream, increment: payload.count) }
         let n = body.count
-        if n > 0 { sendWindowUpdates(stream: stream, increment: n) }
         lock.lock()
         if let state = streams[stream] {
             if n > 0 { state.inbound.append(body) }
@@ -3579,7 +3705,12 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         if n > 0 || flags & 0x1 != 0 { deliverData(stream: stream) }
     }
 
-    private func handleHeaders(stream: UInt32, flags: UInt8) {
+    private func handleHeaders(stream: UInt32, flags: UInt8, payload: Data) {
+        if let status = XHTTPH2Wire.extractStatus(flags: flags, payload: payload),
+           status != "200" {
+            failStream(stream, DialerError.transport("vless xhttp 响应状态码非 200：\(status)"))
+            return
+        }
         var done = false
         lock.lock()
         if let state = streams[stream], flags & 0x1 != 0 {
@@ -3662,8 +3793,10 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
     private func handleWindowUpdate(stream: UInt32, payload: Data) {
         guard payload.count >= 4 else { return }
         let b = payload.startIndex
-        let increment = Int(UInt32(payload[b]) << 24 | UInt32(payload[b + 1]) << 16
-            | UInt32(payload[b + 2]) << 8 | UInt32(payload[b + 3]) & 0x7fffffff)
+        let increment = Int(((UInt32(payload[b] & 0x7f) << 24)
+            | (UInt32(payload[b + 1]) << 16)
+            | (UInt32(payload[b + 2]) << 8)
+            | UInt32(payload[b + 3])))
         lock.lock()
         if stream == 0 {
             connSendWindow += increment
@@ -3898,7 +4031,7 @@ final class VLESSXHTTPPool: @unchecked Sendable {
     private var nextEntryID = 0
     /// 有连接正在异步创建时的等待者：创建完成后重试选择（Xray 在锁内
     /// 同步建连，这里必须显式排队，否则并发首连会一人建一条）。
-    private var waiters: [@Sendable () -> Void] = []
+    private var waiters: [@Sendable (Error?) -> Void] = []
 
     init(settings: Settings, stats: VLESSXHTTPStatsBox, queueLabel: String,
          factory: @escaping @Sendable (DispatchQueue, @escaping @Sendable
@@ -3930,7 +4063,13 @@ final class VLESSXHTTPPool: @unchecked Sendable {
             return
         }
         if pendingCreates > 0 {
-            waiters.append { [weak self] in self?.beginSession(completion: completion) }
+            waiters.append { [weak self] error in
+                if let error {
+                    completion(.failure(error))
+                } else {
+                    self?.beginSession(completion: completion)
+                }
+            }
             lock.unlock()
             cancelOutside(victims)
             return
@@ -3942,8 +4081,13 @@ final class VLESSXHTTPPool: @unchecked Sendable {
             guard let self else { return }
             switch result {
             case .failure(let error):
-                self.lock.lock(); self.pendingCreates -= 1; self.lock.unlock()
+                self.lock.lock()
+                self.pendingCreates -= 1
+                let pending = self.waiters
+                self.waiters.removeAll()
+                self.lock.unlock()
                 completion(.failure(error))
+                for waiter in pending { waiter(error) }
             case .success(let entry):
                 self.lock.lock()
                 self.pendingCreates -= 1
@@ -3953,7 +4097,7 @@ final class VLESSXHTTPPool: @unchecked Sendable {
                 self.waiters.removeAll()
                 self.lock.unlock()
                 completion(.success(SessionLease(entry: entry)))
-                for waiter in pending { waiter() }
+                for waiter in pending { waiter(nil) }
             }
         }
     }
@@ -4013,7 +4157,11 @@ final class VLESSXHTTPPool: @unchecked Sendable {
             return
         }
         if pendingCreates > 0 {
-            waiters.append { [weak self] in
+            waiters.append { [weak self] error in
+                if let error {
+                    completion(.failure(error))
+                    return
+                }
                 self?.openRequestAttempt(preferred: nil, method: method,
                                          path: path, scheme: scheme, host: host,
                                          headers: headers,
@@ -4032,8 +4180,13 @@ final class VLESSXHTTPPool: @unchecked Sendable {
             guard let self else { return }
             switch result {
             case .failure(let error):
-                self.lock.lock(); self.pendingCreates -= 1; self.lock.unlock()
+                self.lock.lock()
+                self.pendingCreates -= 1
+                let pending = self.waiters
+                self.waiters.removeAll()
+                self.lock.unlock()
                 completion(.failure(error))
+                for waiter in pending { waiter(error) }
             case .success(let entry):
                 self.lock.lock()
                 self.pendingCreates -= 1
@@ -4041,7 +4194,7 @@ final class VLESSXHTTPPool: @unchecked Sendable {
                 let pending = self.waiters
                 self.waiters.removeAll()
                 self.lock.unlock()
-                for waiter in pending { waiter() }
+                for waiter in pending { waiter(nil) }
                 self.openRequestAttempt(preferred: entry, method: method,
                                         path: path, scheme: scheme, host: host,
                                         headers: headers,
@@ -4062,7 +4215,7 @@ final class VLESSXHTTPPool: @unchecked Sendable {
         lock.unlock()
         let connQueue = DispatchQueue(label: "\(queueLabel).conn.\(id)")
         let holder = EntryHolder()
-        factory(connQueue) { [weak self, weak holder] result in
+        factory(connQueue) { [weak self, holder] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
@@ -4074,19 +4227,20 @@ final class VLESSXHTTPPool: @unchecked Sendable {
                         keepAlivePeriod: self.settings.keepAlivePeriod,
                         maxConcurrency: self.settings.maxConcurrency),
                     stats: self.stats,
-                    onClosed: { [weak self, weak holder] in
-                        guard let self, let entry = holder?.entry else { return }
+                    onClosed: { [weak self, holder] in
+                        guard let self, let entry = holder.entry else { return }
+                        holder.entry = nil
                         self.connectionClosed(entry: entry)
                     })
                 let entry = Entry(connection: connection)
-                holder?.entry = entry
+                holder.entry = entry
                 completion(.success(entry))
             }
         }
     }
 
     private final class EntryHolder: @unchecked Sendable {
-        var entry: Entry?
+        weak var entry: Entry?
     }
 
     private func connectionClosed(entry: Entry) {

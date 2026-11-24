@@ -126,8 +126,8 @@ enum QUICPacketCodec {
 
         let type = QUICLongPacketType(rawValue: (first >> 4) & 0x03) ?? .initial
         if type == .retry {
-            guard datagram.count - offset >= 16 else {
-                throw QUICError.protocolViolation("Retry 包被截断")
+            guard datagram.count > cursor + 16 else {
+                throw QUICError.protocolViolation("Retry 包被截断或空 token")
             }
             let token = Array(datagram[cursor..<(datagram.count - 16)])
             let bytes = Array(datagram[offset...])
@@ -222,24 +222,13 @@ enum QUICPacketCodec {
         let mask = keys.headerMask(sample: sample)
         let firstMask: UInt8 = header.isLong ? 0x0f : 0x1f
         let first = bytes[0] ^ (mask[0] & firstMask)
-        // v1 的保留位必须为 0；短头包的 Key Phase 变化（密钥更新）阶段 1 不支持。
-        if header.isLong {
-            guard first & 0x0c == 0 else {
-                throw QUICError.protocolViolation("长头包保留位非 0")
-            }
-        } else {
-            // 用错阶段的头保护密钥会解出随机比特，视为候选失败而不是协议错误。
-            guard first & 0x18 == 0 else {
-                if expectedKeyPhase != nil { return nil }
-                throw QUICError.protocolViolation("短头包保留位非 0")
-            }
-            let keyPhase = (first >> 2) & 1
-            if let expectedKeyPhase, keyPhase != expectedKeyPhase { return nil }
-        }
         let keyPhase: UInt8? = header.isLong ? nil : (first >> 2) & 1
+        if !header.isLong, let expectedKeyPhase, keyPhase != expectedKeyPhase {
+            return nil
+        }
         let pnLength = Int(first & 0x03) + 1
         guard pnOffset + pnLength <= bytes.count else {
-            throw QUICError.protocolViolation("包号被截断")
+            return nil
         }
         var truncated: UInt64 = 0
         var plainPacketNumber: [UInt8] = []
@@ -259,6 +248,16 @@ enum QUICPacketCodec {
                                         ciphertext: ciphertext) else {
             return nil
         }
+        // RFC 9001 §5.4.1：保留位必须在 AEAD 解密认证成功后才校验，避免损坏包误杀连接。
+        if header.isLong {
+            guard first & 0x0c == 0 else {
+                throw QUICError.protocolViolation("长头包保留位非 0")
+            }
+        } else {
+            guard first & 0x18 == 0 else {
+                throw QUICError.protocolViolation("短头包保留位非 0")
+            }
+        }
         return QUICDecryptedPacket(kind: header.kind, packetNumber: packetNumber,
                                    packetNumberLength: pnLength,
                                    payload: plaintext, bytes: bytes,
@@ -275,9 +274,9 @@ enum QUICPacketCodec {
         let half = window >> 1
         let mask = window - 1
         var candidate = (expected & ~mask) | truncated
-        if candidate &+ half <= expected {
+        if candidate &+ half <= expected && candidate < (UInt64(1) << 62) - window {
             candidate &+= window
-        } else if candidate > expected &+ half {
+        } else if candidate > expected &+ half && candidate >= window {
             candidate &-= window
         }
         return candidate

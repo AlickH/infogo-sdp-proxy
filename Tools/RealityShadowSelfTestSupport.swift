@@ -22,6 +22,7 @@ final class RealityTLSStream: @unchecked Sendable {
     var negotiatedALPN: String { "" }
     var serverRandom: Data? { nil }
     var plainHandshakeReceivedBytes: Data? { nil }
+    var shadowHandshakeHMACInput: Data? { nil }
     var ready: Bool { false }
     var failureHandler: ((Error) -> Void)?
 
@@ -73,6 +74,8 @@ final class RealityTLSStream: @unchecked Sendable {
 
     func switchToRawReadAndTakeLeftover() -> Data { Data() }
     func switchToRawWrite() {}
+    func decryptServerAppRecord(_ record: Data,
+                                innerType: UnsafeMutablePointer<UInt8>?) -> Data? { nil }
     func finishSend() {}
     func cancel() {}
 }

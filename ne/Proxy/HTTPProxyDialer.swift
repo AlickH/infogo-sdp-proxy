@@ -63,6 +63,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
         if tls.configError != nil { return tls.configError }
         let useTLS = config["type"] == "https" || config.bool("tls")
         if tls.needsBoringTLS && !useTLS { return "TLS 修饰器（明文 http 代理没有 TLS）" }
+        if UnsupportedSmux.isEnabled(maps: maps) { return "smux" }
         return nil
     }
 
@@ -91,6 +92,11 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let smuxErr = UnsupportedSmux.error(maps: maps,
+                                               protocolName: config["type"] ?? "http") {
+            completion(.failure(DialerError.badConfig(smuxErr)))
+            return
+        }
         guard !server.isEmpty, port > 0 else {
             completion(.failure(DialerError.badConfig("http 代理需要 server 与 port")))
             return
@@ -160,14 +166,17 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
                                         limit: 32 * 1024) { result in
                     switch result {
                     case .failure(let e):
+                        base.cancel()
                         completion(.failure(e))
                     case .success(let (head, leftover)):
                         guard let status = Self.statusCode(of: head) else {
+                            base.cancel()
                             completion(.failure(DialerError.transport("不是 HTTP 响应")))
                             return
                         }
                         guard (200...299).contains(status) else {
                             Diag.log("chain", "HTTP CONNECT status \(status)")
+                            base.cancel()
                             if status == 407 {
                                 completion(.failure(DialerError.rejected("代理要求认证（407）")))
                             } else {
@@ -189,6 +198,7 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
                 return
             }
             Diag.log("chain", "HTTP send request error \(err)")
+            base.cancel()
             completion(.failure(err))
         }
     }
@@ -196,8 +206,8 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
     /// CONNECT 请求的线上字节。
     ///
     /// 默认头与 mihomo 一致；`headers` 里同名的头覆盖默认值（大小写不敏感，
-    /// 避免出现两个 Host）。Basic 认证最后加，且不允许被 `headers` 覆盖——
-    /// 认证头由 username/password 唯一决定。
+    /// 避免出现两个 Host）。Basic 认证最后加，且覆盖 `headers` 中已有的
+    /// `Proxy-Authorization`（大小写不敏感）——认证头由 username/password 唯一决定。
     static func connectRequest(authority: String, username: String, password: String,
                                headers: [(key: String, value: String)]) -> Data {
         var ordered: [(key: String, value: String)] = [
@@ -216,7 +226,14 @@ final class HTTPProxyDialer: ProxyDialer, @unchecked Sendable {
         }
         if !username.isEmpty && !password.isEmpty {
             let token = Data("\(username):\(password)".utf8).base64EncodedString()
-            ordered.append((key: "Proxy-Authorization", value: "Basic \(token)"))
+            let authHeader = (key: "Proxy-Authorization", value: "Basic \(token)")
+            if let i = ordered.firstIndex(where: {
+                $0.key.caseInsensitiveCompare("Proxy-Authorization") == .orderedSame
+            }) {
+                ordered[i] = authHeader
+            } else {
+                ordered.append(authHeader)
+            }
         }
         var request = "CONNECT \(authority) HTTP/1.1\r\n"
         for header in ordered {

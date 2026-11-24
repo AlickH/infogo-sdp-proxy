@@ -7,6 +7,7 @@ import Foundation
 final class MASQUEH2Transport: MASQUETransport, @unchecked Sendable {
     private let client: HTTP2Client
     private let queue: DispatchQueue
+    private let failureLock = NSLock()
     private var failure: Error?
     var onFailure: ((Error) -> Void)?
 
@@ -20,8 +21,10 @@ final class MASQUEH2Transport: MASQUETransport, @unchecked Sendable {
         self.queue = DispatchQueue(label: "masque.h2.transport")
         client.onFailure = { [weak self] error in
             guard let self else { return }
+            self.failureLock.lock()
+            self.failure = error
+            self.failureLock.unlock()
             self.queue.async {
-                self.failure = error
                 self.onFailure?(error)
             }
         }
@@ -34,8 +37,11 @@ final class MASQUEH2Transport: MASQUETransport, @unchecked Sendable {
     func open(kind: MASQUERequestKind, host: String, port: UInt16,
               uri: MASQUEIPRequestURI?,
               completion: @escaping (Result<MASQUETransportRequest, Error>) -> Void) {
-        guard failure == nil else {
-            completion(.failure(failure ?? HTTP2Error.connection("连接已关闭")))
+        failureLock.lock()
+        let currentFailure = failure
+        failureLock.unlock()
+        guard currentFailure == nil else {
+            completion(.failure(currentFailure ?? HTTP2Error.connection("连接已关闭")))
             return
         }
         client.open(kind: kind, host: host, port: port, uri: uri) { [weak self] result in
@@ -128,8 +134,7 @@ final class MASQUEH2RequestTransport: MASQUETransportRequest, @unchecked Sendabl
             if kind == .ip && !capsule {
                 // 与 mihomo 一致：h2 CONNECT-IP 没有 capsule-protocol 也接受。
             }
-            opened = true
-            completion(.success(self))
+            finishOpen(.success(self))
             flushBuffered()
             return
         }

@@ -55,8 +55,8 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
     }
     private var outgoing: [Outgoing] = []
     private var pumping = false
-    private var numWritten: Int64 = 0
-    private var peerConsumed: Int64 = 0
+    private var numWritten: UInt32 = 0
+    private var peerConsumed: UInt32 = 0
     private var peerWindow: Int64 = KCPTunStream.initialPeerWindow
 
     /// 我们已交付给上层的字节数（smux v2 的 consumed 计数）。
@@ -138,10 +138,10 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
 
     func finishSend() {
         queue.async {
+            // smux v2 的 cmdFIN 是双向关闭而非半关闭（遵循 C-2），这里只停止
+            // 本地继续 send，不发送 cmdFIN，避免提前打断服务端响应。
             guard !self.closed, !self.sendFinished else { return }
             self.sendFinished = true
-            self.outgoing.append(Outgoing(isFin: true))
-            self.pumpWrites()
         }
     }
 
@@ -217,11 +217,12 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
             guard payload.count == 8 else {
                 throw KCPTunProtocolError(message: "UPD 载荷长度 \(payload.count)")
             }
-            let consumedByPeer = Int64(readUInt32(payload, 0))
+            let consumedByPeer = readUInt32(payload, 0)
             let window = Int64(readUInt32(payload, 4))
-            guard consumedByPeer <= numWritten else {
+            let inflight = Int32(bitPattern: numWritten &- consumedByPeer)
+            guard inflight >= 0 else {
                 throw KCPTunProtocolError(
-                    message: "对端报告已消费 \(consumedByPeer) > 已发送 \(numWritten)")
+                    message: "对端报告已消费 \(consumedByPeer) 超前已发送 \(numWritten)")
             }
             peerConsumed = consumedByPeer
             peerWindow = max(0, window)
@@ -272,7 +273,7 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
                 outgoing.removeFirst()
                 continue
             }
-            let inflight = numWritten - peerConsumed
+            let inflight = Int64(Int32(bitPattern: numWritten &- peerConsumed))
             let available = peerWindow - inflight
             if available <= 0 { break }
 
@@ -282,7 +283,7 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
             let chunk = Array(bytes[item.offset..<(item.offset + count)])
             writeFrames([frame(.psh, chunk, sid: Self.streamID)])
             item.offset += count
-            numWritten += Int64(count)
+            numWritten &+= UInt32(count)
             if item.offset == bytes.count {
                 outgoing.removeFirst()
                 if let completion = item.completion { finished.append(completion) }

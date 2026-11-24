@@ -31,7 +31,8 @@ import Network
 enum SSPluginPlan: Equatable {
     case none
     case simpleObfs(mode: String, host: String)
-    case v2ray(host: String, path: String, tls: Bool, skipVerify: Bool, mux: Bool)
+    case v2ray(host: String, sni: String, path: String, tls: Bool, skipVerify: Bool,
+               mux: Bool, headers: [String: String])
     case shadowTLS(host: String, password: String, version: Int, skipVerify: Bool)
 #if !RESTLS_JLS_DISABLED
     /// `plugin: restls`（mihomo `adapter/outbound/shadowsocks.go` 的 restlsOption）。
@@ -43,36 +44,37 @@ enum SSPluginPlan: Equatable {
     case unsupported(String)
 }
 
-/// `udp-over-tcp`（sing-box UOT）配置。版本语义与 mihomo / sing-box 一致：
-/// 省略或 0 → v2（`sp.v2.udp-over-tcp.arpa`），1 → legacy v1
-/// （`sp.udp-over-tcp.arpa`，没有 Request 帧）。其它值明确拒绝。
+/// `udp-over-tcp`（sing-box UOT）配置。版本语义与 mihomo 一致：
+/// 省略或 0 → legacy v1（`sp.udp-over-tcp.arpa`），显式 2 → v2
+/// （`sp.v2.udp-over-tcp.arpa`）。`plugin == "kcptun"` 时自动启用 UoT。
 struct SSUOTSettings {
     let enabled: Bool
     let version: Int
     let error: String?
 
     static func parse(config: [String: String]) -> SSUOTSettings {
-        guard config.bool("udp-over-tcp") else {
-            return SSUOTSettings(enabled: false, version: 2, error: nil)
+        let isKCPTun = (config["plugin"] ?? "").lowercased() == "kcptun"
+        guard config.bool("udp-over-tcp") || isKCPTun else {
+            return SSUOTSettings(enabled: false, version: 1, error: nil)
         }
         let text = (config["udp-over-tcp-version"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         if text.isEmpty {
-            return SSUOTSettings(enabled: true, version: 2, error: nil)
+            return SSUOTSettings(enabled: true, version: 1, error: nil)
         }
         guard let raw = Int(text) else {
-            return SSUOTSettings(enabled: true, version: 2,
+            return SSUOTSettings(enabled: true, version: 1,
                                  error: "ss udp-over-tcp-version=\(text) 不是整数")
         }
         switch raw {
-        case 0, 2:
-            return SSUOTSettings(enabled: true, version: 2, error: nil)
-        case 1:
+        case 0, 1:
             return SSUOTSettings(enabled: true, version: 1, error: nil)
+        case 2:
+            return SSUOTSettings(enabled: true, version: 2, error: nil)
         default:
             return SSUOTSettings(
                 enabled: true, version: raw,
-                error: "ss udp-over-tcp-version=\(raw) 不支持（只支持 1/2，省略或 0 为 v2）")
+                error: "ss udp-over-tcp-version=\(raw) 不支持（只支持 1/2，省略或 0 为 v1）")
         }
     }
 }
@@ -116,17 +118,39 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             if opts.bool("v2ray-http-upgrade") || opts.bool("v2ray-http-upgrade-fast-open") {
                 return .unsupported("v2ray-plugin http-upgrade 尚未实现")
             }
-            if !(opts["fingerprint"] ?? "").isEmpty {
-                return .unsupported("v2ray-plugin fingerprint 尚未实现")
+            for modKey in ["fingerprint", "certificate", "private-key",
+                           "name-cert-verify", "client-fingerprint"] {
+                if !(opts[modKey] ?? "").isEmpty || !(config[modKey] ?? "").isEmpty {
+                    return .unsupported("v2ray-plugin \(modKey) 尚未实现")
+                }
             }
-            let host = (opts["host"] ?? "bing.com").trimmingCharacters(in: .whitespaces)
+            if !(maps["ech-opts"] ?? [:]).isEmpty || !(opts["ech-opts"] ?? "").isEmpty {
+                return .unsupported("v2ray-plugin ech-opts 尚未实现")
+            }
+            var headers: [String: String] = [:]
+            var headerHost = ""
+            for key in opts.keys.sorted() where key.hasPrefix("headers.") {
+                let name = String(key.dropFirst("headers.".count))
+                    .trimmingCharacters(in: .whitespaces)
+                let val = (opts[key] ?? "").trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty, !val.isEmpty else { continue }
+                if name.lowercased() == "host" {
+                    headerHost = val
+                } else {
+                    headers[name] = val
+                }
+            }
+            let optHost = (opts["host"] ?? "").trimmingCharacters(in: .whitespaces)
+            let resolvedHost = !headerHost.isEmpty ? headerHost
+                : (!optHost.isEmpty ? optHost : "bing.com")
+            let resolvedSNI = !headerHost.isEmpty ? headerHost : resolvedHost
             var path = (opts["path"] ?? "/").trimmingCharacters(in: .whitespaces)
             if path.isEmpty { path = "/" }
             if !path.hasPrefix("/") { path = "/" + path }
-            return .v2ray(host: host.isEmpty ? "bing.com" : host, path: path,
+            return .v2ray(host: resolvedHost, sni: resolvedSNI, path: path,
                           tls: opts.bool("tls"),
                           skipVerify: opts.bool("skip-cert-verify"),
-                          mux: mux)
+                          mux: mux, headers: headers)
         }
         if plugin == "shadow-tls" {
             let versionText = (opts["version"] ?? config["version"] ?? "2")
@@ -230,6 +254,7 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
+        if UnsupportedSmux.isEnabled(maps: maps) { return false }
         let plan = pluginPlan(config: config, maps: maps)
         if case .unsupported = plan { return false }
         let name = config["cipher"] ?? config["method"] ?? ""
@@ -471,6 +496,10 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
     func connect(host: String, port targetPort: UInt16,
                  queue: DispatchQueue,
                  completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if let smuxErr = UnsupportedSmux.error(maps: maps, protocolName: "ss") {
+            completion(.failure(DialerError.badConfig(smuxErr)))
+            return
+        }
         guard !password.isEmpty else {
             completion(.failure(DialerError.badConfig("ss 需要 password")))
             return
@@ -505,9 +534,11 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                               targetHost: host, targetPort: targetPort,
                               queue: queue, completion: completion)
             return
-        case .v2ray(let pluginHost, let path, let tls, let skipVerify, let mux):
-            connectV2ray(pluginHost: pluginHost, path: path,
+        case .v2ray(let pluginHost, let sni, let path, let tls, let skipVerify,
+                    let mux, let headers):
+            connectV2ray(pluginHost: pluginHost, sni: sni, path: path,
                          useTLS: tls, skipVerify: skipVerify, mux: mux,
+                         headers: headers,
                          targetHost: host, targetPort: targetPort, queue: queue,
                          completion: completion)
             return
@@ -581,14 +612,15 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
         }
     }
 
-    private func connectV2ray(pluginHost: String, path: String,
+    private func connectV2ray(pluginHost: String, sni: String, path: String,
                               useTLS: Bool, skipVerify: Bool, mux: Bool,
+                              headers: [String: String],
                               targetHost: String, targetPort: UInt16,
                               queue: DispatchQueue,
                               completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         var tls: ProxyTLS?
         if useTLS {
-            var name = pluginHost
+            var name = sni
             if IPv4Address(name) != nil || IPv6Address(name) != nil { name = "" }
             tls = ProxyTLS(serverName: name, skipVerify: skipVerify,
                            alpn: ["http/1.1"])
@@ -599,7 +631,11 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
                 completion(.failure(error))
             case .success(let conn):
                 let base = NWConnectionStream(conn)
-                WebSocket.open(conn: base, path: path, host: pluginHost,
+                let headerList = headers.keys.sorted().map { ($0, headers[$0] ?? "") }
+                let wsOptions = WebSocketOptions(
+                    path: path, host: pluginHost, headers: headerList,
+                    maxEarlyData: 0, earlyDataHeaderName: "")
+                WebSocket.open(conn: base, options: wsOptions,
                                queue: queue) { wrapped in
                     switch wrapped {
                     case .failure(let error):
@@ -1187,14 +1223,9 @@ private final class SimpleObfsHTTPStream: ProxyStream, @unchecked Sendable {
                 case .failure(let error):
                     self.fail(error)
                     box.call(nil, false, error)
-                case .success(let (head, leftover)):
-                    guard let status = Self.statusCode(head), status == 101 else {
-                        let error = DialerError.rejected(
-                            "simple-obfs http 握手失败：\(Self.statusLine(head))")
-                        self.fail(error)
-                        box.call(nil, false, error)
-                        return
-                    }
+                case .success(let (_, leftover)):
+                    // 与 mihomo simple-obfs/http.go 对齐：找到 \r\n\r\n 即剥离响应头，
+                    // 兼容 200 OK 与 101 Switching Protocols。
                     self.lock.lock()
                     self.prefix = leftover
                     self.lock.unlock()

@@ -167,7 +167,7 @@ proxies:
     uuid: b831381d-6324-4d53-ad4f-8cda48b30811
     network: grpc
     grpc-opts:
-      max-connections: 0
+      max-connections: -1
     expected-user-agent: "grpc-swift/1.0"
 YAML
 
@@ -187,9 +187,12 @@ echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc min-streams=2 → 支持（连�
 echo "$SUPPORTS_OUT" | grep -q "^PASS vless grpc max-streams=8 → 支持（连接池）" \
     && pass "vless supports() 接受合法 max-streams" \
     || record_fail "vless supports() 未接受合法 max-streams"
-echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections=0 → 拒绝" \
-    && pass "vmess supports() 拒绝 max-connections=0" \
-    || record_fail "vmess supports() 未拒绝 max-connections=0"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections=0 → 支持（视为未设）" \
+    && pass "vmess supports() 接受 max-connections=0（视为未设）" \
+    || record_fail "vmess supports() 未接受 max-connections=0"
+echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc max-connections=-1 → 拒绝" \
+    && pass "vmess supports() 拒绝 max-connections=-1" \
+    || record_fail "vmess supports() 未拒绝 max-connections=-1"
 echo "$SUPPORTS_OUT" | grep -q "^PASS vmess grpc min-streams=3 > max-streams=2 → 拒绝" \
     && pass "vmess supports() 拒绝 min-streams > max-streams" \
     || record_fail "vmess supports() 未拒绝 min-streams > max-streams"
@@ -245,11 +248,11 @@ fi
 echo ""
 echo "--- 负向：非法连接池参数在 supports()/建连阶段必须明确拒绝"
 if "$PROBE" grpc "$PROFILE" grpc-pool-invalid 64 > "$WORK/grpc-pool.out" 2>&1; then
-    record_fail "max-connections=0 的节点竟然连上了"
+    record_fail "max-connections=-1 的节点竟然连上了"
 else
-    grep -q "max-connections 必须 >= 1" "$WORK/grpc-pool.out" \
-        && pass "max-connections=0 被明确拒绝（必须 >= 1）" \
-        || record_fail "拒绝信息没有点出 max-connections 必须 >= 1"
+    grep -q "max-connections 不能为负" "$WORK/grpc-pool.out" \
+        && pass "max-connections=-1 被明确拒绝（不能为负）" \
+        || record_fail "拒绝信息没有点出 max-connections 不能为负"
 fi
 
 echo ""

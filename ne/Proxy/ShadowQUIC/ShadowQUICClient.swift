@@ -30,6 +30,8 @@ final class ShadowQUICConnection: @unchecked Sendable {
     private var peerStreamHandler: ((SwiftQUICStream) -> Void)?
     /// 已有可用于 0-RTT 的缓存会话：握手完成前也立即开流，数据走 early data。
     private let earlyDataEligible: Bool
+    private let upBps: UInt64
+    private let downBps: UInt64
 
     // MARK: DATAGRAM
 
@@ -78,12 +80,20 @@ final class ShadowQUICConnection: @unchecked Sendable {
         configuration.maxDatagramSize = 1400
         // 本端接收上限写进 transport parameter；mihomo outbound 同名选项
         // 默认也是 1400（服务端据此决定回包 DATAGRAM 帧的上限）。
+        self.upBps = upBps
+        self.downBps = downBps
         configuration.maxDatagramFrameSize = maxDatagramFrameSize
         if congestionControl == .brutal {
-            configuration.congestionControl = .brutal
-            // 配置用字节/秒，SwiftQUIC 内部用 bit/s。
-            configuration.brutalTXRate = upBps * 8
-            configuration.brutalRXRate = downBps * 8
+            if upBps > 0 {
+                configuration.congestionControl = .brutal
+                // 配置用字节/秒，SwiftQUIC 内部用 bit/s。
+                configuration.brutalTXRate = upBps * 8
+                configuration.brutalRXRate = downBps * 8
+            } else {
+                configuration.congestionControl = .bbr
+            }
+        } else {
+            configuration.congestionControl = congestionControl
         }
         if enableEarlyData, let sessionCache {
             configuration.sessionCache = sessionCache
@@ -134,10 +144,78 @@ final class ShadowQUICConnection: @unchecked Sendable {
                 self.pending.removeAll()
                 self.lock.unlock()
                 self.settleHandshake()
+                if self.upBps > 0 || self.downBps > 0 {
+                    self.negotiateBrutalExtension()
+                }
                 for request in requests { self.start(request) }
             case .failure(let error):
                 self.fail(error)
             }
+        }
+    }
+
+    /// ShadowQUIC Brutal 0xff 扩展协商（对齐 mihomo transport/shadowquic/extension_brutal.go）：
+    /// 发送 [0xff][0x6d69686f6d6f0001][v1=1][flags=0][len=8][receiveBPS BE]，
+    /// 读回 [v1][flags][len][serverRx BE]；对端不支持时静默降级不拆主连接。
+    private func negotiateBrutalExtension() {
+        let stream = connection.openStream()
+        var req = Data()
+        req.append(0xff)
+        let extID: UInt64 = 0x6d69686f6d6f0001
+        var extBE = extID.bigEndian
+        withUnsafeBytes(of: &extBE) { req.append(contentsOf: $0) }
+        req.append(0x01) // version 1
+        req.append(0x00) // flags
+        req.append(contentsOf: [0x00, 0x08]) // length = 8
+        var rxBE = downBps.bigEndian
+        withUnsafeBytes(of: &rxBE) { req.append(contentsOf: $0) }
+        stream.send(req) { [weak self] err in
+            guard let self, err == nil else {
+                stream.cancel()
+                return
+            }
+            stream.finishSend()
+            self.readBrutalResponse(stream: stream, buffer: Data())
+        }
+    }
+
+    private func readBrutalResponse(stream: SwiftQUICStream, buffer: Data) {
+        var acc = buffer
+        stream.receive(maximumLength: 64) { [weak self] data, eof, error in
+            guard let self else { stream.cancel(); return }
+            if let data, !data.isEmpty { acc.append(data) }
+            if acc.count >= 4 {
+                let version = acc[0]
+                let flags = acc[1]
+                let payloadLen = Int(acc[2]) << 8 | Int(acc[3])
+                if version != 1 || payloadLen > 64 {
+                    stream.cancel()
+                    return
+                }
+                if acc.count >= 4 + payloadLen {
+                    stream.cancel()
+                    let rxAuto = (flags & 1) != 0
+                    var serverRx: UInt64 = 0
+                    if payloadLen >= 8 {
+                        for i in 0..<8 {
+                            serverRx = (serverRx << 8) | UInt64(acc[4 + i])
+                        }
+                    }
+                    if rxAuto || self.upBps == 0 {
+                        self.connection.switchCongestionControl(to: .bbr)
+                    } else {
+                        let actualTx = serverRx > 0 ? min(self.upBps, serverRx) : self.upBps
+                        self.connection.switchCongestionControl(to: .brutal,
+                                                                brutalTXBitsPerSecond: actualTx * 8)
+                    }
+                    return
+                }
+            }
+            if eof || error != nil {
+                stream.cancel()
+                return
+            }
+            self.readBrutalResponse(stream: stream, buffer: acc)
         }
     }
 

@@ -35,6 +35,11 @@ enum WebSocket {
             completion(.failure(DialerError.badConfig(error)))
             return
         }
+        if options.httpUpgrade {
+            openHTTPUpgrade(conn: conn, options: options, queue: queue,
+                            completion: completion)
+            return
+        }
         if options.maxEarlyData > 0 {
             // 懒握手：等业务层的第一批字节，把它们塞进 Upgrade 请求。
             let stream = WebSocketEarlyDataStream(inner: conn, options: options,
@@ -93,6 +98,94 @@ enum WebSocket {
         }
     }
 
+    /// 共享 `v2ray-http-upgrade` 握手：HTTP/1.1 `Upgrade: websocket` + `Connection: Upgrade`，
+    /// 不发 `Sec-WebSocket-Key`，握手后透传裸字节流。
+    static func openHTTPUpgrade(conn: ProxyStream, options: WebSocketOptions,
+                                queue: DispatchQueue,
+                                completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
+        if options.httpUpgradeFastOpen {
+            let stream = HTTPUpgradeFastOpenStream(inner: conn, options: options, queue: queue)
+            completion(.success(stream))
+            return
+        }
+        let request = makeHTTPUpgradeRequest(options: options)
+        conn.send(request) { err in
+            if let err {
+                conn.cancel()
+                completion(.failure(err))
+                return
+            }
+            StreamRead.until(stream: conn, marker: Data("\r\n\r\n".utf8),
+                             limit: 32 * 1024) { result in
+                switch result {
+                case .failure(let e):
+                    conn.cancel()
+                    completion(.failure(e))
+                case .success(let (head, leftover)):
+                    do {
+                        try validateHTTPUpgradeHandshake(head: head)
+                        let stream = HTTPUpgradeRawStream(inner: conn, prefix: leftover)
+                        completion(.success(stream))
+                    } catch {
+                        conn.cancel()
+                        completion(.failure(error))
+                    }
+                }
+            }
+        }
+    }
+
+    static func makeHTTPUpgradeRequest(options: WebSocketOptions) -> Data {
+        let path = options.path.isEmpty ? "/" : options.path
+        var request = "GET \(path) HTTP/1.1\r\n"
+        request += "Host: \(options.host)\r\n"
+        request += "Connection: Upgrade\r\n"
+        request += "Upgrade: websocket\r\n"
+        var hasUserAgent = false
+        for (name, value) in options.headers {
+            let lower = name.lowercased()
+            if lower == "connection" || lower == "upgrade" || lower == "host" {
+                continue
+            }
+            if lower == "user-agent" { hasUserAgent = true }
+            request += "\(name): \(value)\r\n"
+        }
+        if !hasUserAgent { request += "User-Agent: SDP\r\n" }
+        request += "\r\n"
+        return Data(request.utf8)
+    }
+
+    static func validateHTTPUpgradeHandshake(head: Data) throws {
+        guard let text = String(data: head, encoding: .isoLatin1) else {
+            throw DialerError.transport("httpupgrade 响应不是文本")
+        }
+        let lines = text.components(separatedBy: "\r\n")
+        guard let statusLine = lines.first else {
+            throw DialerError.transport("httpupgrade 响应为空")
+        }
+        let parts = statusLine.split(separator: " ")
+        guard parts.count >= 2, parts[0].hasPrefix("HTTP/"), Int(parts[1]) == 101 else {
+            throw DialerError.rejected("httpupgrade 握手失败：\(statusLine)")
+        }
+        var hasUpgrade = false
+        var hasConnection = false
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let key = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = pair[1].trimmingCharacters(in: .whitespaces).lowercased()
+            if key == "upgrade" && val == "websocket" {
+                hasUpgrade = true
+            } else if key == "connection" {
+                let tokens = val.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                if tokens.contains("upgrade") { hasConnection = true }
+            }
+        }
+        guard hasUpgrade && hasConnection else {
+            throw DialerError.rejected("httpupgrade 响应缺少 Upgrade: websocket 或 Connection: Upgrade")
+        }
+    }
+
     /// Upgrade 请求文本（含 early data 的两种形态）。
     static func makeRequest(options: WebSocketOptions, key: String,
                             earlyData: Data) -> Data {
@@ -120,8 +213,13 @@ enum WebSocket {
         request += "Sec-WebSocket-Version: 13\r\n"
         var hasUserAgent = false
         for (name, value) in options.headers {
-            if name.lowercased() == "user-agent" { hasUserAgent = true }
-            if let earlyHeader, name.lowercased() == earlyHeader.0.lowercased() {
+            let lower = name.lowercased()
+            if lower == "connection" || lower == "upgrade"
+                || lower.hasPrefix("sec-websocket-") {
+                continue
+            }
+            if lower == "user-agent" { hasUserAgent = true }
+            if let earlyHeader, lower == earlyHeader.0.lowercased() {
                 continue
             }
             request += "\(name): \(value)\r\n"
@@ -155,13 +253,25 @@ enum WebSocket {
             throw DialerError.rejected("websocket 握手失败：\(statusLine)")
         }
         var accept: String?
+        var hasUpgrade = false
+        var hasConnection = false
         for line in lines.dropFirst() {
             let pair = line.split(separator: ":", maxSplits: 1)
             guard pair.count == 2 else { continue }
-            if pair[0].trimmingCharacters(in: .whitespaces).lowercased()
-                == "sec-websocket-accept" {
-                accept = pair[1].trimmingCharacters(in: .whitespaces)
+            let headerKey = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let headerVal = pair[1].trimmingCharacters(in: .whitespaces)
+            if headerKey == "sec-websocket-accept" {
+                accept = headerVal
+            } else if headerKey == "upgrade" && headerVal.lowercased() == "websocket" {
+                hasUpgrade = true
+            } else if headerKey == "connection" {
+                let tokens = headerVal.lowercased().split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                if tokens.contains("upgrade") { hasConnection = true }
             }
+        }
+        guard hasUpgrade && hasConnection else {
+            throw DialerError.rejected("websocket 响应缺少 Upgrade: websocket 或 Connection: Upgrade")
         }
         let digest = Data(Insecure.SHA1.hash(data: Data((key + guid).utf8)))
         let expected = digest.base64EncodedString()
@@ -179,9 +289,29 @@ struct WebSocketOptions {
     let headers: [(String, String)]
     let maxEarlyData: Int
     let earlyDataHeaderName: String
+    let httpUpgrade: Bool
+    let httpUpgradeFastOpen: Bool
+
+    init(path: String, host: String, headers: [(String, String)],
+         maxEarlyData: Int, earlyDataHeaderName: String,
+         httpUpgrade: Bool = false, httpUpgradeFastOpen: Bool = false) {
+        self.path = path
+        self.host = host
+        self.headers = headers
+        self.maxEarlyData = maxEarlyData
+        self.earlyDataHeaderName = earlyDataHeaderName
+        self.httpUpgrade = httpUpgrade
+        self.httpUpgradeFastOpen = httpUpgrade ? httpUpgradeFastOpen : false
+    }
 
     /// 配置自洽性检查；nil 表示可用。
     var validationError: String? {
+        if Self.hasLineBreak(path) || path.contains(" ") {
+            return "ws path 含换行或空格：\(path)"
+        }
+        if Self.hasLineBreak(host) {
+            return "ws host 含换行：\(host)"
+        }
         if maxEarlyData < 0 { return "ws max-early-data 不能为负：\(maxEarlyData)" }
         if maxEarlyData > 32 * 1024 {
             return "ws max-early-data=\(maxEarlyData) 过大（Upgrade 请求会超过 32KB 上限）"
@@ -226,6 +356,7 @@ struct WebSocketOptions {
         var path = (ws["path"] ?? config["ws-path"] ?? "/")
             .trimmingCharacters(in: .whitespaces)
         if path.isEmpty { path = "/" }
+        else if !path.hasPrefix("/") { path = "/" + path }
 
         // headers 在 Profile 里是扁平编码（`headers.Host`），这里还原成头列表。
         var headers: [(String, String)] = []
@@ -258,9 +389,18 @@ struct WebSocketOptions {
         (path, maxEarlyData, headerName) = applyEdQuery(
             path: path, maxEarlyData: maxEarlyData, headerName: headerName)
 
+        let httpUpgrade = ["true", "1", "yes"].contains(
+            (ws["v2ray-http-upgrade"] ?? config["v2ray-http-upgrade"] ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased())
+        let httpUpgradeFastOpen = httpUpgrade && ["true", "1", "yes"].contains(
+            (ws["v2ray-http-upgrade-fast-open"] ?? config["v2ray-http-upgrade-fast-open"] ?? "")
+                .trimmingCharacters(in: .whitespaces).lowercased())
+
         return WebSocketOptions(path: path, host: host, headers: headers,
                                 maxEarlyData: maxEarlyData,
-                                earlyDataHeaderName: headerName)
+                                earlyDataHeaderName: headerName,
+                                httpUpgrade: httpUpgrade,
+                                httpUpgradeFastOpen: httpUpgradeFastOpen)
     }
 
     /// 头名/头值里是否含 CR 或 LF（请求头注入）。
@@ -355,11 +495,9 @@ final class WebSocketEarlyDataStream: ProxyStream, @unchecked Sendable {
         if closed { lock.unlock(); completion(nil, true, nil); return }
         if let stream { lock.unlock(); stream.receive(maximumLength: maximumLength,
                                                       completion: completion); return }
+        // 不在首写前抢先用空 Data() 触发握手，等待首次 send()/finishSend() 带上真实 early data。
         queuedReceives.append((maximumLength, completion))
-        let shouldOpen = !opening
-        opening = true
         lock.unlock()
-        if shouldOpen { open() }
     }
 
     func finishSend() {
@@ -376,10 +514,18 @@ final class WebSocketEarlyDataStream: ProxyStream, @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        guard !closed else { lock.unlock(); return }
         closed = true
         let stream = self.stream
+        let sends = queuedSends
+        let receives = queuedReceives
+        queuedSends = []
+        queuedReceives = []
         lock.unlock()
         if let stream { stream.cancel() } else { inner.cancel() }
+        let error = DialerError.transport("websocket 已取消")
+        for (_, completion) in sends { completion(error) }
+        for (_, completion) in receives { completion(nil, false, error) }
     }
 
     // MARK: - 懒握手
@@ -457,6 +603,7 @@ final class WebSocketEarlyDataStream: ProxyStream, @unchecked Sendable {
 final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private let queue: DispatchQueue
+    private let work = DispatchQueue(label: "sdp.ws.stream")
 
     /// 未解析的帧字节（握手后可能已经有第一批）
     private var raw: Data
@@ -479,57 +626,76 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
         self.inner = inner
         self.queue = queue
         self.raw = prefix
-        inner.onFailure = { [weak self] error in self?.fail(error) }
+        inner.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.work.async { self.fail(error) }
+        }
     }
 
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failure { completion(failure); return }
-        if closed || eof { completion(DialerError.transport("websocket 已关闭")); return }
-        guard !data.isEmpty else { completion(nil); return }
-        var out = Data()
-        var rest = data
-        while !rest.isEmpty {
-            let n = min(rest.count, 32 * 1024)
-            out.append(Self.frame(rest.prefix(n)))
-            rest.removeFirst(n)
-        }
-        inner.send(out) { err in
-            completion(err.map { DialerError.transport("websocket 发送失败：\($0)") })
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            if self.closed || self.eof {
+                completion(DialerError.transport("websocket 已关闭")); return
+            }
+            guard !data.isEmpty else { completion(nil); return }
+            var out = Data()
+            var rest = data
+            while !rest.isEmpty {
+                let n = min(rest.count, 32 * 1024)
+                out.append(Self.frame(rest.prefix(n)))
+                rest.removeFirst(n)
+            }
+            self.inner.send(out) { err in
+                completion(err.map { DialerError.transport("websocket 发送失败：\($0)") })
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure { completion(nil, false, failure); return }
-        if !inflow.isEmpty {
-            let n = min(inflow.count, maximumLength)
-            let chunk = Data(inflow.prefix(n))
-            inflow.removeFirst(n)
-            completion(chunk, false, nil)
-            pump()
-            return
+        work.async {
+            if let failure = self.failure { completion(nil, false, failure); return }
+            if self.closed { completion(nil, false, DialerError.transport("websocket 已取消")); return }
+            if !self.inflow.isEmpty {
+                let n = min(self.inflow.count, max(1, maximumLength))
+                let chunk = Data(self.inflow.prefix(n))
+                self.inflow.removeFirst(n)
+                completion(chunk, false, nil)
+                self.pump()
+                return
+            }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = maximumLength
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     func finishSend() {
-        guard !closed else { return }
-        // 先发 close 帧，再 FIN（ProxyStream 的发送保序）
-        inner.send(Self.frame(Data(), opcode: 0x8)) { _ in }
-        inner.finishSend()
+        work.async {
+            guard !self.closed else { return }
+            // 先发 close 帧，再 FIN（ProxyStream 的发送保序）
+            self.inner.send(Self.frame(Data(), opcode: 0x8)) { _ in }
+            self.inner.finishSend()
+        }
     }
 
     func cancel() {
-        closed = true
-        inner.cancel()
+        work.async {
+            guard !self.closed else { return }
+            self.closed = true
+            self.reading = false
+            let pending = self.pendingReceive
+            self.pendingReceive = nil
+            self.inner.cancel()
+            pending?(nil, false, DialerError.transport("websocket 已取消"))
+        }
     }
 
     // MARK: - 收帧
@@ -605,21 +771,24 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private func readMore() {
         inner.receive(maximumLength: Self.readChunk) { [weak self] data, isDone, err in
             guard let self else { return }
-            if let err {
-                self.fail(DialerError.transport("\(err)"))
-                return
-            }
-            if let data, !data.isEmpty {
-                self.raw.append(data)
-                self.parseLoop()
-                return
-            }
-            if isDone {
-                self.eof = true
-                self.reading = false
-                self.deliver()
-            } else {
-                self.parseLoop()
+            self.work.async {
+                guard !self.closed, self.failure == nil else { return }
+                if let err {
+                    self.fail(DialerError.transport("\(err)"))
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.raw.append(data)
+                    self.parseLoop()
+                    return
+                }
+                if isDone {
+                    self.eof = true
+                    self.reading = false
+                    self.deliver()
+                } else {
+                    self.parseLoop()
+                }
             }
         }
     }
@@ -685,5 +854,192 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private func sendControl(opcode: UInt8, payload: Data) {
         guard !closed, !eof else { return }
         inner.send(Self.frame(payload, opcode: opcode)) { _ in }
+    }
+}
+
+/// HTTPUpgrade 握手完成后的裸字节流（保留响应头之后的 leftover 字节）。
+final class HTTPUpgradeRawStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let lock = NSLock()
+    private var prefix: Data
+
+    var onFailure: ((Error) -> Void)? {
+        get { inner.onFailure }
+        set { inner.onFailure = newValue }
+    }
+
+    init(inner: ProxyStream, prefix: Data) {
+        self.inner = inner
+        self.prefix = prefix
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        inner.send(data, completion: completion)
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        lock.lock()
+        if !prefix.isEmpty {
+            let n = min(prefix.count, max(1, maximumLength))
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            lock.unlock()
+            completion(chunk, false, nil)
+            return
+        }
+        lock.unlock()
+        inner.receive(maximumLength: maximumLength, completion: completion)
+    }
+
+    func finishSend() { inner.finishSend() }
+    func cancel() { inner.cancel() }
+}
+
+/// `v2ray-http-upgrade-fast-open` 懒握手流：首包随 HTTPUpgrade 请求一并发出，
+/// 首次 `receive` 时读取并校验 101 响应头后再交付裸字节。
+final class HTTPUpgradeFastOpenStream: ProxyStream, @unchecked Sendable {
+    private let inner: ProxyStream
+    private let options: WebSocketOptions
+    private let queue: DispatchQueue
+    private let work = DispatchQueue(label: "sdp.httpupgrade.fastopen")
+    private var requestSent = false
+    private var responseValidated = false
+    private var validatingResponse = false
+    private var prefix = Data()
+    private var pendingReceives: [(Int, (Data?, Bool, Error?) -> Void)] = []
+    private var closed = false
+    private var failure: Error?
+
+    var onFailure: ((Error) -> Void)?
+
+    init(inner: ProxyStream, options: WebSocketOptions, queue: DispatchQueue) {
+        self.inner = inner
+        self.options = options
+        self.queue = queue
+        inner.onFailure = { [weak self] err in
+            guard let self else { return }
+            self.work.async { self.fail(err) }
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+        work.async {
+            if let failure = self.failure { completion(failure); return }
+            if self.closed { completion(DialerError.transport("httpupgrade 已关闭")); return }
+            if !self.requestSent {
+                self.requestSent = true
+                var packet = WebSocket.makeHTTPUpgradeRequest(options: self.options)
+                packet.append(data)
+                self.inner.send(packet, completion: completion)
+            } else {
+                self.inner.send(data, completion: completion)
+            }
+        }
+    }
+
+    func receive(maximumLength: Int,
+                 completion: @escaping (Data?, Bool, Error?) -> Void) {
+        work.async {
+            if let failure = self.failure { completion(nil, false, failure); return }
+            if self.closed { completion(nil, false, DialerError.transport("httpupgrade 已取消")); return }
+            if self.responseValidated {
+                self.deliverOrForward(maximumLength: maximumLength, completion: completion)
+                return
+            }
+            self.pendingReceives.append((maximumLength, completion))
+            guard !self.validatingResponse else { return }
+            self.validatingResponse = true
+            // 若还没发请求，先发 Upgrade 请求再读 101
+            if !self.requestSent {
+                self.requestSent = true
+                let req = WebSocket.makeHTTPUpgradeRequest(options: self.options)
+                self.inner.send(req) { [weak self] err in
+                    guard let self else { return }
+                    self.work.async {
+                        if let err { self.fail(err); return }
+                        self.readResponseHead()
+                    }
+                }
+            } else {
+                self.readResponseHead()
+            }
+        }
+    }
+
+    func finishSend() {
+        work.async {
+            guard !self.closed else { return }
+            if !self.requestSent {
+                self.requestSent = true
+                let req = WebSocket.makeHTTPUpgradeRequest(options: self.options)
+                self.inner.send(req) { [weak self] _ in
+                    self?.inner.finishSend()
+                }
+            } else {
+                self.inner.finishSend()
+            }
+        }
+    }
+
+    func cancel() {
+        work.async {
+            guard !self.closed else { return }
+            self.closed = true
+            let err = DialerError.transport("httpupgrade 已取消")
+            let receives = self.pendingReceives
+            self.pendingReceives.removeAll()
+            self.inner.cancel()
+            for (_, cb) in receives { cb(nil, false, err) }
+        }
+    }
+
+    private func readResponseHead() {
+        StreamRead.until(stream: inner, marker: Data("\r\n\r\n".utf8),
+                         limit: 32 * 1024) { [weak self] result in
+            guard let self else { return }
+            self.work.async {
+                guard !self.closed, self.failure == nil else { return }
+                switch result {
+                case .failure(let err):
+                    self.fail(err)
+                case .success(let (head, leftover)):
+                    do {
+                        try WebSocket.validateHTTPUpgradeHandshake(head: head)
+                        self.responseValidated = true
+                        self.prefix = leftover
+                        let queued = self.pendingReceives
+                        self.pendingReceives.removeAll()
+                        for (maxLen, cb) in queued {
+                            self.deliverOrForward(maximumLength: maxLen, completion: cb)
+                        }
+                    } catch {
+                        self.fail(error)
+                    }
+                }
+            }
+        }
+    }
+
+    private func deliverOrForward(maximumLength: Int,
+                                  completion: @escaping (Data?, Bool, Error?) -> Void) {
+        if !prefix.isEmpty {
+            let n = min(prefix.count, max(1, maximumLength))
+            let chunk = Data(prefix.prefix(n))
+            prefix.removeFirst(n)
+            completion(chunk, false, nil)
+            return
+        }
+        inner.receive(maximumLength: maximumLength, completion: completion)
+    }
+
+    private func fail(_ error: Error) {
+        guard failure == nil, !closed else { return }
+        failure = error
+        let receives = pendingReceives
+        pendingReceives.removeAll()
+        inner.cancel()
+        for (_, cb) in receives { cb(nil, false, error) }
+        onFailure?(error)
     }
 }

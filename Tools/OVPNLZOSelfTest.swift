@@ -44,6 +44,21 @@ enum LZOSelfTest {
         out.append(("icmpv4-1200", icmpv4EchoRequest(size: 1200)))
         // 真实形态的 IPv6 ICMPv6 echo request（1200 字节）
         out.append(("icmpv6-1200", icmpv6EchoRequest(size: 1200)))
+        // T-40: 触发 firstLiteralRun M1 长偏移（2049..3072）的 3 字节匹配向量
+        var m1Long: [UInt8] = []
+        var lcg2: UInt32 = 0x9e3779b9
+        for _ in 0..<2600 {
+            lcg2 = lcg2 &* 1664525 &+ 1013904223
+            m1Long.append(UInt8((lcg2 >> 24) & 0xFF))
+        }
+        // 在距当前位置 2200 字节处取 3 字节并接在后面，再追加 32 字节不重复随机字节
+        let matchSlice = Array(m1Long[400..<403])
+        m1Long.append(contentsOf: matchSlice)
+        for _ in 0..<32 {
+            lcg2 = lcg2 &* 1664525 &+ 1013904223
+            m1Long.append(UInt8((lcg2 >> 24) & 0xFF))
+        }
+        out.append(("m1-long-offset", m1Long))
         return out
     }
 

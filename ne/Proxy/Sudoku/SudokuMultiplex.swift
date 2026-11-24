@@ -352,7 +352,6 @@ final class SudokuMuxStream: @unchecked Sendable {
         state.broadcast()
         let owner = self.owner
         state.unlock()
-        try? owner?.sendFrame(.reset, streamID: id, payload: Data("closed".utf8))
         try? owner?.sendFrame(.close, streamID: id, payload: Data())
         owner?.removeStream(id)
     }

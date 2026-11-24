@@ -38,7 +38,7 @@ struct AnyTLSChainUDPTest {
         let dialer = AnyTLSDialer(name: "test", config: [
             "server": "127.0.0.1", "port": "\(serverPort)",
             "password": "testpass", "sni": "example.com",
-            "skip-cert-verify": "true",
+            "skip-cert-verify": "true", "udp": "true",
         ])
         let sock = socket(AF_INET, SOCK_STREAM, 0)
         var addr = sockaddr_in()

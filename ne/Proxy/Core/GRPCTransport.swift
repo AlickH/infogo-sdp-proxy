@@ -33,12 +33,13 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         let completion: (Error?) -> Void
     }
     private var sendQueue: [PendingSend] = []
-    private var connWindow = 65535 + HTTP2Stream.connectionWindowIncrement
+    private var connWindow = 65535
     private var streamWindow = 65535
     private var peerInitialWindow = 65535
     private var maxFrameSize = 16384
     private var sendEof = false
     private var endStreamSent = false
+    private var responseHeadersSeen = false
     private var failed: Error?
     private var closed = false
 
@@ -112,9 +113,27 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         return payload
     }
 
-    private static func headersPayload(path: String, host: String, scheme: String,
-                                       method: String,
-                                       headers: [(String, String)]) -> Data {
+    /// RFC 7541 §5.1–§5.2：7-bit 前缀整数（H=0 非 Huffman）+ UTF-8 字节串。
+    static func appendHPACKString(_ value: String, to out: inout Data) {
+        let bytes = Array(value.utf8)
+        let n = bytes.count
+        if n < 127 {
+            out.append(UInt8(n))
+        } else {
+            out.append(0x7f)
+            var rem = n - 127
+            while rem >= 128 {
+                out.append(UInt8((rem & 0x7f) | 0x80))
+                rem >>= 7
+            }
+            out.append(UInt8(rem))
+        }
+        out.append(contentsOf: bytes)
+    }
+
+    static func headersPayload(path: String, host: String, scheme: String,
+                               method: String,
+                               headers: [(String, String)]) -> Data {
         var payload = Data()
         var fields: [(String, String)] = [
             (":method", method),
@@ -126,10 +145,8 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         for (name, value) in fields {
             // HPACK literal header field without indexing, new name
             payload.append(0x00)
-            payload.append(UInt8(name.utf8.count))
-            payload.append(contentsOf: name.utf8)
-            payload.append(UInt8(value.utf8.count))
-            payload.append(contentsOf: value.utf8)
+            appendHPACKString(name, to: &payload)
+            appendHPACKString(value, to: &payload)
         }
         return payload
     }
@@ -138,7 +155,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         if let failed { completion(failed); return }
-        if closed || eof { completion(DialerError.transport("gRPC 流已关闭")); return }
+        if closed || sendEof { completion(DialerError.transport("gRPC 流已关闭")); return }
         guard !data.isEmpty else { completion(nil); return }
         sendQueue.append(PendingSend(data: data, completion: completion))
         flushSend()
@@ -152,34 +169,57 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     func cancel() {
         stopPingTimer()
+        guard !closed else { return }
         closed = true
+        let error = DialerError.transport("gRPC 流已取消")
+        let queued = sendQueue
+        sendQueue.removeAll()
+        let receive = pendingReceive
+        pendingReceive = nil
         inner.cancel()
+        for item in queued { item.completion(error) }
+        receive?(nil, false, error)
     }
 
     private func flushSend() {
         guard failed == nil, !closed, !endStreamSent else { return }
-        while !sendQueue.isEmpty {
+        sendLoop: while !sendQueue.isEmpty {
             var head = sendQueue[0]
-            let n = min(head.data.count, Self.maxSendChunk)
-            let frameLength = n + 5
-            guard connWindow >= frameLength, streamWindow >= frameLength else { break }
+            let avail = min(connWindow, streamWindow)
             let body: Data
+            let n: Int
             switch framing {
             case .grpc:
+                let maxChunk = max(1, min(maxFrameSize - 10, Self.maxSendChunk))
+                var candidate = min(head.data.count, maxChunk)
+                if avail <= 10 {
+                    // 尝试检查最小封装是否能装下
+                    guard avail >= 8 else { break sendLoop }
+                    candidate = min(candidate, avail - 7)
+                } else {
+                    candidate = min(candidate, avail - 10)
+                }
+                guard candidate > 0 else { break sendLoop }
                 // gRPC 消息体是 protobuf Hunk{ data: bytes }：0x0A + varint 长度 + 数据
                 var proto = Data([0x0A])
-                Self.appendVarint(&proto, n)
-                proto.append(head.data.prefix(n))
+                Self.appendVarint(&proto, candidate)
+                proto.append(head.data.prefix(candidate))
                 var message = Data([0x00])
                 Self.appendUInt32BE(&message, UInt32(proto.count))
                 message.append(proto)
+                guard connWindow >= message.count, streamWindow >= message.count else { break sendLoop }
+                n = candidate
                 body = message
             case .raw:
+                let maxChunk = max(1, min(maxFrameSize, Self.maxSendChunk))
+                let candidate = min(head.data.count, min(maxChunk, avail))
+                guard candidate > 0 else { break sendLoop }
+                n = candidate
                 body = Data(head.data.prefix(n))
             }
             let frame = Self.frame(type: 0x0, flags: 0, streamID: streamID, payload: body)
-            connWindow -= frameLength
-            streamWindow -= frameLength
+            connWindow -= body.count
+            streamWindow -= body.count
             inner.send(frame) { [weak self] err in
                 if let err { self?.fail(DialerError.transport("gRPC 发送失败：\(err)")) }
             }
@@ -314,7 +354,15 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             if flags & 0x1 != 0 {   // END_STREAM
                 finishReceive()
             }
-        case 0x1:   // HEADERS：不解析 HPACK；END_STREAM 当 EOF
+        case 0x1:   // HEADERS：首个响应头校验 :status；END_STREAM 仅结束读侧
+            if !responseHeadersSeen {
+                responseHeadersSeen = true
+                if let status = Self.extractStatus(fromHeadersPayload: payload, flags: flags),
+                   status != "200" {
+                    fail(DialerError.transport("HTTP/2 响应状态码非 200：\(status)"))
+                    return
+                }
+            }
             if flags & 0x1 != 0 {
                 finishReceive()
             }
@@ -431,6 +479,101 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             }
         }
         return result
+    }
+
+    /// 从 HTTP/2 响应 HEADERS 帧负载提取 `:status`（RFC 7541 最小解析）。
+    static func extractStatus(fromHeadersPayload payload: Data, flags: UInt8) -> String? {
+        var offset = 0
+        var pad = 0
+        if flags & 0x08 != 0 { // PADDED
+            guard !payload.isEmpty else { return nil }
+            pad = Int(payload[payload.startIndex])
+            offset = 1
+        }
+        if flags & 0x20 != 0 { // PRIORITY
+            offset += 5
+        }
+        guard offset + pad <= payload.count else { return nil }
+        let block = payload[(payload.startIndex + offset)..<(payload.endIndex - pad)]
+        var idx = block.startIndex
+        let end = block.endIndex
+
+        func readInt(prefixBits: Int) -> Int? {
+            guard idx < end else { return nil }
+            let mask = (1 << prefixBits) - 1
+            let first = Int(block[idx]) & mask
+            idx = block.index(after: idx)
+            if first < mask { return first }
+            var val = first
+            var shift = 0
+            while idx < end {
+                let b = Int(block[idx])
+                idx = block.index(after: idx)
+                val += (b & 0x7f) << shift
+                if b & 0x80 == 0 { return val }
+                shift += 7
+                if shift > 28 { return nil }
+            }
+            return nil
+        }
+
+        func readString() -> (text: String?, isHuffman200: Bool)? {
+            guard idx < end else { return nil }
+            let huffman = (block[idx] & 0x80) != 0
+            guard let len = readInt(prefixBits: 7),
+                  block.distance(from: idx, to: end) >= len else { return nil }
+            let sliceEnd = block.index(idx, offsetBy: len)
+            let raw = Data(block[idx..<sliceEnd])
+            idx = sliceEnd
+            if !huffman {
+                return (String(data: raw, encoding: .utf8), false)
+            }
+            // RFC 7541 Appendix B: "200" Huffman 编码为 00010 00000 00000 1 = [0x10, 0x01]
+            let is200 = (raw.count == 2 && raw[0] == 0x10 && raw[1] == 0x01)
+            return (is200 ? "200" : "huffman-non-200", is200)
+        }
+
+        let staticStatus: [Int: String] = [
+            8: "200", 9: "204", 10: "206", 11: "304",
+            12: "400", 13: "404", 14: "500",
+        ]
+
+        while idx < end {
+            let b = block[idx]
+            if b & 0x80 != 0 {
+                // Indexed Header Field
+                guard let index = readInt(prefixBits: 7) else { return nil }
+                if let s = staticStatus[index] { return s }
+            } else if b & 0x40 != 0 {
+                // Literal Header Field with Incremental Indexing
+                guard let nameIdx = readInt(prefixBits: 6) else { return nil }
+                let isStatus: Bool
+                if nameIdx == 0 {
+                    guard let name = readString() else { return nil }
+                    isStatus = (name.text == ":status")
+                } else {
+                    isStatus = (8...14).contains(nameIdx)
+                }
+                guard let val = readString() else { return nil }
+                if isStatus { return val.text }
+            } else if b & 0x20 != 0 {
+                // Dynamic Table Size Update
+                guard readInt(prefixBits: 5) != nil else { return nil }
+            } else {
+                // Literal Header Field without Indexing / Never Indexed
+                guard let nameIdx = readInt(prefixBits: 4) else { return nil }
+                let isStatus: Bool
+                if nameIdx == 0 {
+                    guard let name = readString() else { return nil }
+                    isStatus = (name.text == ":status")
+                } else {
+                    isStatus = (8...14).contains(nameIdx)
+                }
+                guard let val = readString() else { return nil }
+                if isStatus { return val.text }
+            }
+        }
+        return nil
     }
 
     private static func appendVarint(_ data: inout Data, _ value: Int) {
@@ -602,7 +745,9 @@ enum H2Stream {
                      queue: DispatchQueue,
                      completion: @escaping @Sendable (Result<ProxyStream, Error>) -> Void) {
         HTTP2Stream.open(conn: conn, path: path, host: host, scheme: scheme,
-                         method: "PUT", headers: [], framing: .raw,
+                         method: "PUT",
+                         headers: [("accept-encoding", "identity")],
+                         framing: .raw,
                          pingInterval: 0, queue: queue, completion: completion)
     }
 }
@@ -617,9 +762,13 @@ struct H2Options {
         var path = options["path"] ?? config["h2-path"] ?? ""
         if path.isEmpty { path = "/" }
         if !path.hasPrefix("/") { path = "/" + path }
-        // h2-opts.host 在 Clash 里是列表，YAML 解析层只保留字符串值；
-        // 没拿到时用 SNI / 服务器名，行为与 v2ray 的 :authority 一致。
-        var host = options["host"] ?? config["h2-host"] ?? ""
+        // h2-opts.host 在 Clash 里可以是列表（扁平化为逗号分隔字符串），取首个有效 host；
+        // 没拿到时用 SNI / 服务器名，行为与 v2ray/mihomo 的 :authority 一致。
+        let rawHost = options["host"] ?? config["h2-host"] ?? ""
+        var host = rawHost
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? ""
         if host.isEmpty { host = sni }
         if host.isEmpty { host = server }
         return H2Options(path: path, host: host)
@@ -711,17 +860,18 @@ struct GRPCOptions {
         let maxConn = parse("max-connections")
         let minStreams = parse("min-streams")
         let maxStreams = parse("max-streams")
-        let poolingRequested = maxConn.present || minStreams.present || maxStreams.present
+        let anyPoolKey = maxConn.present || minStreams.present || maxStreams.present
 
         var maxConnections = 0
         var minStreamCount = 0
         var maxStreamCount = 0
-        if poolingRequested {
+        var poolingRequested = false
+        if anyPoolKey {
             if let error = maxConn.error ?? minStreams.error ?? maxStreams.error {
                 rejection = error
             } else {
                 if let value = maxConn.value {
-                    if value < 1 { rejection = "grpc max-connections 必须 >= 1：\(value)" }
+                    if value < 0 { rejection = "grpc max-connections 不能为负：\(value)" }
                     else { maxConnections = value }
                 }
                 if rejection == nil, let value = minStreams.value {
@@ -729,17 +879,19 @@ struct GRPCOptions {
                     else { minStreamCount = value }
                 }
                 if rejection == nil, let value = maxStreams.value {
-                    if value < 1 { rejection = "grpc max-streams 必须 >= 1：\(value)" }
+                    if value < 0 { rejection = "grpc max-streams 不能为负：\(value)" }
                     else { maxStreamCount = value }
                 }
-                if rejection == nil, maxConnections == 0, maxStreamCount == 0 {
-                    // 只写了 min-streams（或显式 0 等价空）：默认 1 条连接，
-                    // 避免把「连接数上限」直接放开。
-                    maxConnections = 1
-                }
-                if rejection == nil, maxStreamCount > 0, minStreamCount > maxStreamCount {
-                    rejection = "grpc min-streams=\(minStreamCount) 不能大于"
-                        + " max-streams=\(maxStreamCount)"
+                if rejection == nil {
+                    poolingRequested = maxConnections > 0 || minStreamCount > 0 || maxStreamCount > 0
+                    if poolingRequested, maxConnections == 0, maxStreamCount == 0 {
+                        // 只写了 min-streams > 0：默认 1 条连接，避免放开连接上限。
+                        maxConnections = 1
+                    }
+                    if maxStreamCount > 0, minStreamCount > maxStreamCount {
+                        rejection = "grpc min-streams=\(minStreamCount) 不能大于"
+                            + " max-streams=\(maxStreamCount)"
+                    }
                 }
             }
         }
@@ -803,6 +955,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
     var sendEof = false
     var endStreamSent = false
     var writeFinished = false
+    var responseHeadersSeen = false
     var sendWindow = 65535
     var sendQueue: [(Data, (Error?) -> Void)] = []
     var onFailureStorage: ((Error) -> Void)?
@@ -830,7 +983,7 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
                 box.value(DialerError.transport("gRPC stream 已释放")); return
             }
             if let failure = self.failure { box.value(failure); return }
-            if self.closed || self.eof || self.sendEof {
+            if self.closed || self.sendEof {
                 box.value(DialerError.transport("gRPC 流已关闭")); return
             }
             guard !data.isEmpty else { box.value(nil); return }
@@ -876,7 +1029,17 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         connection.enqueue { [weak self] in
             guard let self, !self.closed else { return }
             self.closed = true
+            let error = DialerError.transport("gRPC 流已取消")
+            let pending = self.pendingReceive
+            self.pendingReceive = nil
+            let queued = self.sendQueue
+            self.sendQueue.removeAll()
+            let queue = self.callerQueue
             connection.cancelStream(self)
+            queue.async {
+                pending?(nil, false, error)
+                for item in queued { item.1(error) }
+            }
         }
     }
 
@@ -926,10 +1089,13 @@ final class GRPCStreamPooled: ProxyStream, @unchecked Sendable {
         failure = error
         let pending = pendingReceive
         pendingReceive = nil
+        let queued = sendQueue
+        sendQueue.removeAll()
         let handler = onFailureStorage
         let queue = callerQueue
         queue.async {
             pending?(nil, false, error)
+            for item in queued { item.1(error) }
             handler?(error)
         }
     }
@@ -1013,7 +1179,7 @@ final class GRPCPoolConnection: @unchecked Sendable {
 
     private var streams: [UInt32: GRPCStreamPooled] = [:]
     private var nextStreamID: UInt32 = 1
-    private var connSendWindow = 65535 + 8 * 1024 * 1024
+    private var connSendWindow = 65535
     private var peerInitialWindow = 65535
     private var maxFrameSize = 16384
     private var raw = Data()
@@ -1138,7 +1304,16 @@ final class GRPCPoolConnection: @unchecked Sendable {
                 queue.async { completion(nil) }
                 continue
             }
-            let wanted = min(head.0.count, Self.maxSendChunk)
+            let maxChunk = max(1, min(maxFrameSize - 10, Self.maxSendChunk))
+            let avail = min(connSendWindow, stream.sendWindow)
+            var wanted = min(head.0.count, maxChunk)
+            if avail <= 10 {
+                guard avail >= 8 else { break }
+                wanted = min(wanted, avail - 7)
+            } else {
+                wanted = min(wanted, avail - 10)
+            }
+            guard wanted > 0 else { break }
             var proto = Data([0x0A])
             Self.appendVarint(&proto, wanted)
             proto.append(head.0.prefix(wanted))
@@ -1166,6 +1341,9 @@ final class GRPCPoolConnection: @unchecked Sendable {
         }
         if stream.endStreamSent, stream.writeFinished == false {
             stream.writeFinished = true
+        }
+        if stream.endStreamSent && stream.eof {
+            removeStream(stream.id)
         }
     }
 
@@ -1297,15 +1475,24 @@ final class GRPCPoolConnection: @unchecked Sendable {
             }
             guard let item = streams[stream] else { return }
             item.deliver(body)
-            if flags & 0x1 != 0 {     // END_STREAM
+            if flags & 0x1 != 0 {     // END_STREAM：仅结束读侧，双向结束再移除
                 item.remoteEnd()
-                removeStream(stream)
+                if item.endStreamSent { removeStream(stream) }
             }
-        case 0x1:   // HEADERS：只关心 END_STREAM
-            if flags & 0x1 != 0 {
-                if let item = streams[stream] {
+        case 0x1:   // HEADERS：首个响应头校验 :status；END_STREAM 仅结束读侧
+            if let item = streams[stream] {
+                if !item.responseHeadersSeen {
+                    item.responseHeadersSeen = true
+                    if let status = HTTP2Stream.extractStatus(fromHeadersPayload: payload, flags: flags),
+                       status != "200" {
+                        item.fail(DialerError.transport("HTTP/2 响应状态码非 200：\(status)"))
+                        removeStream(stream)
+                        return
+                    }
+                }
+                if flags & 0x1 != 0 {
                     item.remoteEnd()
-                    removeStream(stream)
+                    if item.endStreamSent { removeStream(stream) }
                 }
             }
         case 0x3:   // RST_STREAM
@@ -1440,14 +1627,12 @@ final class GRPCPoolConnection: @unchecked Sendable {
         }
     }
 
-    private static func headerBlock(_ fields: [(String, String)]) -> Data {
+    static func headerBlock(_ fields: [(String, String)]) -> Data {
         var payload = Data()
         for (name, value) in fields {
             payload.append(0x00)
-            payload.append(UInt8(name.utf8.count))
-            payload.append(contentsOf: name.utf8)
-            payload.append(UInt8(value.utf8.count))
-            payload.append(contentsOf: value.utf8)
+            HTTP2Stream.appendHPACKString(name, to: &payload)
+            HTTP2Stream.appendHPACKString(value, to: &payload)
         }
         return payload
     }
@@ -1461,9 +1646,10 @@ final class GRPCPoolConnection: @unchecked Sendable {
         return payload
     }
 
-    private static func goawayPayload() -> Data {
+    static func goawayPayload() -> Data {
         var payload = Data()
         appendUInt32BE(&payload, 0x7fff_ffff)
+        appendUInt32BE(&payload, 0)
         return payload
     }
 

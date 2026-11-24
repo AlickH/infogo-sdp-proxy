@@ -237,11 +237,21 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
         openStream(host: host, port: port,
                    authority: TrustTunnelProtocol.udpMagicAddress,
                    queue: openQueue) { result in
-            if case .success(let stream) = result { box.stream = stream }
+            if case .success(let stream) = result {
+                if !box.accept(stream) {
+                    // 超时后才到达的异步回调必须主动 cancel，防止泄漏流。
+                    stream.cancel()
+                    return
+                }
+            }
             semaphore.signal()
         }
-        guard semaphore.wait(timeout: .now() + 5) == .success,
-              let stream = box.stream else {
+        if semaphore.wait(timeout: .now() + 5) == .timedOut {
+            if let late = box.markTimedOut() { late.cancel() }
+            Diag.log(Self.logPrefix, "UDP \(host):\(port) 建立 _udp2 超时")
+            return nil
+        }
+        guard let stream = box.takeStream() else {
             Diag.log(Self.logPrefix, "UDP \(host):\(port) 建立 _udp2 失败")
             return nil
         }
@@ -502,10 +512,11 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
 
     private func runHealthCheck() {
         lock.lock()
-        let h2 = clients
+        // 仅对当前无在途活跃流的空闲 H2 连接发探测，避免探针超时误杀活跃流。
+        let idleH2 = clients.filter { (h2Active[ObjectIdentifier($0)] ?? 0) == 0 }
         let h3 = h3Clients
         lock.unlock()
-        for client in h2 { checkH2(client) }
+        for client in idleH2 { checkH2(client) }
         for client in h3 { checkH3(client) }
     }
 
@@ -755,7 +766,32 @@ private final class TrustTunnelH3Client: @unchecked Sendable {
 }
 
 private final class StreamBox: @unchecked Sendable {
-    var stream: ProxyStream?
+    private let lock = NSLock()
+    private var stream: ProxyStream?
+    private var timedOut = false
+
+    func accept(_ candidate: ProxyStream) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if timedOut { return false }
+        stream = candidate
+        return true
+    }
+
+    func markTimedOut() -> ProxyStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        timedOut = true
+        let late = stream
+        stream = nil
+        return late
+    }
+
+    func takeStream() -> ProxyStream? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stream
+    }
 }
 
 // MARK: - 一条 CONNECT 流
@@ -770,6 +806,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
     private var opened = false
     private var openCompletion: ((Result<ProxyStream, Error>) -> Void)?
     private var waiting: ((Data?, Bool, Error?) -> Void)?
+    private var waitingMax = 0
     private var timeoutWorkItem: DispatchWorkItem?
     private var onClose: (() -> Void)?
     private var didClose = false
@@ -863,9 +900,18 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             self.lock.lock()
             guard !self.finished, self.failure == nil else { self.lock.unlock(); return }
             if let waiting = self.waiting {
+                let maxLen = self.waitingMax
                 self.waiting = nil
-                self.lock.unlock()
-                waiting(data, false, nil)
+                self.waitingMax = 0
+                if data.count <= maxLen {
+                    self.lock.unlock()
+                    waiting(data, false, nil)
+                } else {
+                    let head = Data(data.prefix(maxLen))
+                    self.buffer.append(data.dropFirst(maxLen))
+                    self.lock.unlock()
+                    waiting(head, false, nil)
+                }
             } else {
                 self.buffer.append(data)
                 self.lock.unlock()
@@ -944,6 +990,7 @@ private final class TrustTunnelStream: ProxyStream, @unchecked Sendable {
             return
         }
         waiting = completion
+        waitingMax = max(1, maximumLength)
         lock.unlock()
     }
 
@@ -1040,14 +1087,28 @@ private final class TrustTunnelUDPTransport: UDPFlowTransport, @unchecked Sendab
             if let data, !data.isEmpty {
                 self.lock.lock()
                 self.buffer.append(data)
-                while let frame = TrustTunnelProtocol.decodeUDP(from: &self.buffer) {
-                    let address = frame.address.contains(":")
-                        ? "[\(frame.address)]:\(frame.port)"
-                        : "\(frame.address):\(frame.port)"
-                    self.replies.append((frame.payload, address))
-                    self.semaphore.signal()
+                var malformed = false
+                decodeLoop: while true {
+                    switch TrustTunnelProtocol.decodeUDPResult(from: &self.buffer) {
+                    case .frame(let payload, let addr, let port):
+                        let address = addr.contains(":")
+                            ? "[\(addr)]:\(port)"
+                            : "\(addr):\(port)"
+                        self.replies.append((payload, address))
+                        self.semaphore.signal()
+                    case .needMore:
+                        break decodeLoop
+                    case .malformed(let reason):
+                        Diag.log("trusttunnel", "UDP 帧解码错误：\(reason)")
+                        malformed = true
+                        break decodeLoop
+                    }
                 }
                 self.lock.unlock()
+                if malformed {
+                    self.close()
+                    return
+                }
             }
             self.readNext()
         }

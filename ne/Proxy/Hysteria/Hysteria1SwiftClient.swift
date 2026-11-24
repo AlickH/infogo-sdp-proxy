@@ -762,7 +762,11 @@ final class Hysteria1SwiftStreamHandle: @unchecked Sendable {
     private func deliverPending(maximumLength: Int,
                                 completion: @escaping (Data?, Bool, Error?) -> Void) {
         guard !pendingPayload.isEmpty else {
-            completion(nil, false, nil)
+            // fast-open 下 ServerResponse 单独到达时绝不回调 (nil, false, nil)（遵循 C-1），
+            // 继续向底层流读取真实数据。
+            raw.receive(maximumLength: maximumLength) { data, eof, error in
+                completion(data, eof, error)
+            }
             return
         }
         let take = min(maximumLength, pendingPayload.count)
@@ -830,13 +834,25 @@ final class Hysteria1SwiftUDPSession: @unchecked Sendable {
     private let lock = NSCondition()
     private var queue: [(payload: Data, address: String)] = []
     private var closed = false
-    private var defrag: [UInt16: (count: UInt8, parts: [UInt8: Data])] = [:]
+    private var defrag: [UInt16: (count: UInt8, parts: [UInt8: Data], createdAt: Date)] = [:]
 
     init(client: Hysteria1SwiftClient, sessionID: UInt32,
          associateStream: SwiftQUICStream) {
         self.client = client
         self.sessionID = sessionID
         self.associateStream = associateStream
+        watchAssociateStream()
+    }
+
+    private func watchAssociateStream() {
+        associateStream.receive(maximumLength: 256) { [weak self] _, eof, error in
+            guard let self else { return }
+            if eof || error != nil {
+                self.close()
+                return
+            }
+            self.watchAssociateStream()
+        }
     }
 
     func send(_ payload: Data, host: String, port: UInt16,
@@ -888,12 +904,26 @@ final class Hysteria1SwiftUDPSession: @unchecked Sendable {
             return
         }
         guard fragID < fragCount else { return }
-        var entry = defrag[messageID] ?? (fragCount, [:])
+        let now = Date()
+        defrag = defrag.filter { now.timeIntervalSince($0.value.createdAt) <= 10 }
+        var entry: (count: UInt8, parts: [UInt8: Data], createdAt: Date)
+        if let existing = defrag[messageID], existing.count == fragCount {
+            entry = existing
+        } else {
+            if defrag.count >= 256,
+               let oldest = defrag.min(by: { $0.value.createdAt < $1.value.createdAt })?.key {
+                defrag.removeValue(forKey: oldest)
+            }
+            entry = (fragCount, [:], now)
+        }
         entry.parts[fragID] = payload
         if entry.parts.count >= Int(fragCount) {
             var joined = Data()
             for index in 0..<fragCount {
-                guard let part = entry.parts[index] else { return }
+                guard let part = entry.parts[index] else {
+                    defrag[messageID] = entry
+                    return
+                }
                 joined.append(part)
             }
             defrag.removeValue(forKey: messageID)

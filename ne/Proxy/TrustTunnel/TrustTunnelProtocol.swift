@@ -68,10 +68,13 @@ enum TrustTunnelProtocol {
 
     /// ALPN 校验。返回 nil 表示合法，否则是给日志/配置错误用的说明。
     static func alpnValidationError(configured: String, quic: Bool) -> String? {
-        let alpn = configured.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !alpn.isEmpty else { return nil }
+        let trimmed = configured.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        let items = trimmed.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         let required = quic ? "h3" : "h2"
-        guard alpn.contains(required) else {
+        guard items.contains(required) else {
             return quic
                 ? "trusttunnel quic 模式需要 alpn 包含 h3（当前 alpn=\(configured)）"
                 : "trusttunnel H2 模式需要 alpn 包含 h2（当前 alpn=\(configured)）"
@@ -119,21 +122,38 @@ enum TrustTunnelProtocol {
         return out
     }
 
-    /// 服务端 → 客户端 UDP 帧。成功时从 `buffer` 消费完整一帧。
-    /// 返回载荷、源地址和源端口。
-    static func decodeUDP(from buffer: inout Data)
-        -> (payload: Data, address: String, port: UInt16)? {
-        guard buffer.count >= 4 else { return nil }
+    enum UDPDecodeResult {
+        case frame(payload: Data, address: String, port: UInt16)
+        case needMore
+        case malformed(String)
+    }
+
+    /// 服务端 → 客户端 UDP 帧（区分半帧与坏帧，length < 36 返回 `.malformed` 不卡死流）。
+    static func decodeUDPResult(from buffer: inout Data) -> UDPDecodeResult {
+        guard buffer.count >= 4 else { return .needMore }
         let length = Int(buffer.readBigEndianUInt32(at: 0))
         // 固定头 = 16 + 2 + 16 + 2；短于它一定是坏帧。
-        guard length >= 36, buffer.count >= 4 + length else { return nil }
+        guard length >= 36 else {
+            return .malformed("TrustTunnel UDP 帧长度非法：\(length) < 36")
+        }
+        guard buffer.count >= 4 + length else { return .needMore }
         let start = buffer.startIndex
         let source = Array(buffer[(start + 4)..<(start + 20)])
         let sourcePort = UInt16(buffer[start + 20]) << 8 | UInt16(buffer[start + 21])
         let payloadStart = start + 4 + 36
         let payload = Data(buffer[payloadStart..<(start + 4 + length)])
         buffer.removeFirst(4 + length)
-        return (payload, addressString(source), sourcePort)
+        return .frame(payload: payload, address: addressString(source), port: sourcePort)
+    }
+
+    /// 服务端 → 客户端 UDP 帧。成功时从 `buffer` 消费完整一帧。
+    /// 返回载荷、源地址和源端口。
+    static func decodeUDP(from buffer: inout Data)
+        -> (payload: Data, address: String, port: UInt16)? {
+        if case .frame(let payload, let address, let port) = decodeUDPResult(from: &buffer) {
+            return (payload, address, port)
+        }
+        return nil
     }
 
     // MARK: - 地址

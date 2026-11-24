@@ -1567,11 +1567,13 @@ enum ProxyStreamIO {
                 completion(.success(Data(buf.prefix(count))))
                 return
             }
-            stream.receive(maximumLength: count - buf.count) { data, _, err in
+            stream.receive(maximumLength: count - buf.count) { data, isDone, err in
                 if let err { completion(.failure(err)); return }
                 if let data { buf.append(data) }
                 if buf.count >= count {
                     completion(.success(Data(buf.prefix(count))))
+                } else if isDone || data == nil {
+                    completion(.failure(DialerError.transport("对端提前关闭连接")))
                 } else {
                     loop()
                 }
@@ -1596,10 +1598,20 @@ enum ProxyStreamIO {
                 completion(.failure(DialerError.transport("响应头超过限制")))
                 return
             }
-            stream.receive(maximumLength: 16 * 1024) { data, _, err in
+            stream.receive(maximumLength: 16 * 1024) { data, isDone, err in
                 if let err { completion(.failure(err)); return }
                 if let data { buf.append(data) }
-                loop()
+                if let r = buf.range(of: marker) {
+                    let head = Data(buf[..<r.upperBound])
+                    let leftover = Data(buf[r.upperBound...])
+                    completion(.success((head, leftover)))
+                } else if buf.count > limit {
+                    completion(.failure(DialerError.transport("响应头超过限制")))
+                } else if isDone || data == nil {
+                    completion(.failure(DialerError.transport("对端提前关闭连接")))
+                } else {
+                    loop()
+                }
             }
         }
         loop()

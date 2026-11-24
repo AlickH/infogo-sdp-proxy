@@ -46,6 +46,8 @@ struct SudokuTunnelOptions {
     var host: String
     var port: UInt16
     var tls: Bool
+    /// TLS SNI（优先 http-mask-host 剥离端口后的主机名，回退 host）
+    var serverName: String
     /// HTTP Host 头 / WS 握手里的 host[:port]
     var hostHeader: String
     /// 一级路径前缀，空表示不加（如 "/aabbcc"）
@@ -252,14 +254,14 @@ final class SudokuTunnelConn: SudokuByteStream, @unchecked Sendable {
 
     private func openTCP(timeout: TimeInterval) throws -> ByteTCP {
         let tcp = try ByteTCP(host: opts.host, port: opts.port,
-                              tls: opts.tls, serverName: opts.tls ? opts.host : nil)
+                              tls: opts.tls, serverName: opts.tls ? opts.serverName : nil)
         try tcp.start(timeout: timeout)
         return tcp
     }
 
     private static func authorize(_ opts: SudokuTunnelOptions, kind: Kind) throws -> String {
         let tcp = try ByteTCP(host: opts.host, port: opts.port,
-                              tls: opts.tls, serverName: opts.tls ? opts.host : nil)
+                              tls: opts.tls, serverName: opts.tls ? opts.serverName : nil)
         try tcp.start(timeout: opts.timeout)
         defer { tcp.cancel() }
         let path = opts.pathRoot.isEmpty ? "/session" : opts.pathRoot + "/session"
@@ -468,13 +470,70 @@ final class SudokuTunnelConn: SudokuByteStream, @unchecked Sendable {
             throw SudokuHTTPError.status(head.status)
         }
         var gotAny = false
+        let isChunked = (head.headers["transfer-encoding"] ?? "")
+            .lowercased().contains("chunked")
+
+        func deliverPollLines(_ raw: Data, flushRemainder: Bool, pending: inout Data) throws {
+            pending.append(raw)
+            while let nl = pending.firstIndex(of: 0x0A) {
+                var line = Data(pending[pending.startIndex..<nl])
+                pending.removeSubrange(pending.startIndex...nl)
+                if line.last == 0x0D { line.removeLast() }
+                if line.isEmpty { continue }
+                guard let decoded = Data(base64Encoded: line) else {
+                    throw SudokuCoreError.message("poll 下行 base64 解码失败")
+                }
+                if !decoded.isEmpty {
+                    gotAny = true
+                    deliver([UInt8](decoded))
+                }
+            }
+            if flushRemainder && !pending.isEmpty {
+                var line = pending
+                pending.removeAll(keepingCapacity: false)
+                if line.last == 0x0D { line.removeLast() }
+                if !line.isEmpty {
+                    guard let decoded = Data(base64Encoded: line) else {
+                        throw SudokuCoreError.message("poll 下行 base64 解码失败")
+                    }
+                    if !decoded.isEmpty {
+                        gotAny = true
+                        deliver([UInt8](decoded))
+                    }
+                }
+            }
+        }
+
+        if !isChunked {
+            let body = try reader.readBody(head: head)
+            if !body.isEmpty {
+                switch kind {
+                case .stream:
+                    gotAny = true
+                    deliver([UInt8](body))
+                case .poll:
+                    var pending = Data()
+                    try deliverPollLines(body, flushRemainder: true, pending: &pending)
+                }
+            }
+            if (head.headers["x-sudoku-stream-eof"] ?? "").lowercased().contains("1") {
+                markRemoteEOF()
+            }
+            return gotAny
+        }
+
+        var pollPending = Data()
         while true {
             let sizeLine = try reader.readLine()
-            guard let size = Int(sizeLine.trimmingCharacters(in: .whitespaces), radix: 16) else {
+            let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? sizeLine
+            guard let size = Int(hexPart.trimmingCharacters(in: .whitespaces), radix: 16) else {
                 throw SudokuCoreError.message("bad chunk size \(sizeLine)")
             }
             if size == 0 {
-                var eof = false
+                if kind == .poll {
+                    try deliverPollLines(Data(), flushRemainder: true, pending: &pollPending)
+                }
+                var eof = (head.headers["x-sudoku-stream-eof"] ?? "").lowercased().contains("1")
                 while true {
                     let line = try reader.readLine()
                     if line.isEmpty { break }
@@ -487,24 +546,14 @@ final class SudokuTunnelConn: SudokuByteStream, @unchecked Sendable {
             }
             let payload = try reader.readExactly(size)
             _ = try reader.readExactly(2) // CRLF
-            let bytes = [UInt8](payload)
             switch kind {
             case .stream:
-                if !bytes.isEmpty {
+                if !payload.isEmpty {
                     gotAny = true
-                    deliver(bytes)
+                    deliver([UInt8](payload))
                 }
             case .poll:
-                // 服务器把每个 base64 行作为一个 chunk，行尾换行是独立的 1 字节 chunk。
-                if bytes == [0x0A] { continue }
-                if let decoded = Data(base64Encoded: payload) {
-                    if !decoded.isEmpty {
-                        gotAny = true
-                        deliver([UInt8](decoded))
-                    }
-                } else {
-                    throw SudokuCoreError.message("poll 下行 base64 解码失败")
-                }
+                try deliverPollLines(payload, flushRemainder: false, pending: &pollPending)
             }
         }
     }
@@ -586,7 +635,7 @@ final class SudokuWSConn: SudokuByteStream, @unchecked Sendable {
 
     static func dial(_ opts: SudokuTunnelOptions) throws -> SudokuWSConn {
         let tcp = try ByteTCP(host: opts.host, port: opts.port,
-                              tls: opts.tls, serverName: opts.tls ? opts.host : nil)
+                              tls: opts.tls, serverName: opts.tls ? opts.serverName : nil)
         try tcp.start(timeout: opts.timeout)
         let conn = SudokuWSConn(conn: tcp, opts: opts)
 
@@ -811,7 +860,7 @@ final class SudokuWSConn: SudokuByteStream, @unchecked Sendable {
     }
 
     func finishSend() {
-        try? writeFrame(opcode: 0x8, payload: Data())
+        // 半关闭不发 WS Close (0x8) 帧，保留对端下行继续读完（遵循 C-2）。
     }
 
     func cancel() {
@@ -831,6 +880,7 @@ final class SudokuWSConn: SudokuByteStream, @unchecked Sendable {
 struct SudokuHTTPMaskConfig {
     var enabled: Bool
     var mode: SudokuHTTPMaskMode
+    var validMode: Bool
     var tls: Bool
     var host: String
     var pathRoot: String
@@ -861,15 +911,33 @@ struct SudokuHTTPMaskConfig {
             enabled = true
         }
 
-        mode = SudokuHTTPMaskMode(value("mode", "http-mask-mode") ?? "") ?? .legacy
+        let rawMode = value("mode", "http-mask-mode") ?? ""
+        if let parsed = SudokuHTTPMaskMode(rawMode) {
+            mode = parsed
+            validMode = true
+        } else {
+            mode = .legacy
+            validMode = false
+        }
         tls = flag("tls")
         host = value("host", "http-mask-host") ?? ""
-        var root = value("path-root", "http-mask-path-root") ?? ""
+        var root = value("path-root", "path-root")
+            ?? (config["http-mask-path-root"]?.trimmingCharacters(in: .whitespaces) ?? "")
         root = root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         pathRoot = root.isEmpty ? "" : "/" + root
-        // 兼容旧字段：http-mask-multiplex 设置时优先于 multiplex（与 mihomo 一致）。
-        let legacy = (config["http-mask-multiplex"] ?? "").trimmingCharacters(in: .whitespaces)
-        multiplex = (legacy.isEmpty ? (value("multiplex", "multiplex") ?? "off") : legacy).lowercased()
+        // httpmask.multiplex 优先于顶层 http-mask-multiplex，再回退顶层 multiplex。
+        let nestedMux = (nested["multiplex"] ?? "").trimmingCharacters(in: .whitespaces)
+        let flatMaskMux = (config["http-mask-multiplex"] ?? "").trimmingCharacters(in: .whitespaces)
+        let flatMux = (config["multiplex"] ?? "").trimmingCharacters(in: .whitespaces)
+        if !nestedMux.isEmpty {
+            multiplex = nestedMux.lowercased()
+        } else if !flatMaskMux.isEmpty {
+            multiplex = flatMaskMux.lowercased()
+        } else if !flatMux.isEmpty {
+            multiplex = flatMux.lowercased()
+        } else {
+            multiplex = "off"
+        }
     }
 
     /// 服务端只接受单个 [A-Za-z0-9_-] 路径段。
@@ -888,9 +956,50 @@ struct SudokuHTTPMaskConfig {
     }
 }
 
-/// HTTP Host 头使用的 host[:port]；默认端口省略，IPv6 加方括号。
+/// 剥离 host[:port] 或 [ipv6]:port 中的端口，用于 TLS SNI。
+func sudokuStripPort(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+    if trimmed.hasPrefix("[") {
+        if let end = trimmed.firstIndex(of: "]") {
+            return String(trimmed[trimmed.index(after: trimmed.startIndex)..<end])
+        }
+        return trimmed
+    }
+    if IPv6Address(trimmed) != nil {
+        return trimmed
+    }
+    if let colon = trimmed.lastIndex(of: ":"),
+       trimmed.firstIndex(of: ":") == colon,
+       UInt16(trimmed[trimmed.index(after: colon)...]) != nil {
+        return String(trimmed[..<colon])
+    }
+    return trimmed
+}
+
+/// HTTP Host 头使用的 host[:port]；默认端口省略，仅对合法 IPv6 字面量加方括号。
 func sudokuCanonicalHost(_ host: String, port: UInt16, tls: Bool) -> String {
-    let literal = host.contains(":") ? "[\(host)]" : host
+    let trimmed = host.trimmingCharacters(in: .whitespaces)
     let defaultPort: UInt16 = tls ? 443 : 80
-    return port == defaultPort ? literal : "\(literal):\(port)"
+    // 已有方括号 [ipv6] 或 [ipv6]:port
+    if trimmed.hasPrefix("["), let end = trimmed.firstIndex(of: "]") {
+        let bracketed = String(trimmed[...end])
+        let rest = trimmed[trimmed.index(after: end)...]
+        if rest.hasPrefix(":"), let explicit = UInt16(rest.dropFirst()) {
+            return explicit == defaultPort ? bracketed : "\(bracketed):\(explicit)"
+        }
+        return port == defaultPort ? bracketed : "\(bracketed):\(port)"
+    }
+    // 裸 IPv6 字面量
+    if IPv6Address(trimmed) != nil {
+        let bracketed = "[\(trimmed)]"
+        return port == defaultPort ? bracketed : "\(bracketed):\(port)"
+    }
+    // 显式 domain:port / ipv4:port（恰好一个冒号且后缀是合法端口）
+    if let colon = trimmed.lastIndex(of: ":"),
+       trimmed.firstIndex(of: ":") == colon,
+       let explicit = UInt16(trimmed[trimmed.index(after: colon)...]) {
+        let hostPart = String(trimmed[..<colon])
+        return explicit == defaultPort ? hostPart : "\(hostPart):\(explicit)"
+    }
+    return port == defaultPort ? trimmed : "\(trimmed):\(port)"
 }

@@ -464,6 +464,185 @@ private func reportStats(_ dialer: VLESSDialer, label: String) {
         + "streams-opened=\(stats.streamsOpened) sessions-alive=\(stats.sessionsAlive)")
 }
 
+private func commandUnit() {
+    final class MockPipe: ProxyStream, @unchecked Sendable {
+        var onFailure: ((Error) -> Void)?
+        let lock = NSLock()
+        var sentChunks: [Data] = []
+        var sentAll = Data()
+        var inbound = Data()
+        var pendingRecv: ((Int, (Data?, Bool, Error?) -> Void))?
+
+        func feed(_ d: Data) {
+            lock.lock()
+            inbound.append(d)
+            if let (maxLen, cb) = pendingRecv, !inbound.isEmpty {
+                let n = min(inbound.count, max(1, maxLen))
+                let out = Data(inbound.prefix(n))
+                inbound.removeFirst(n)
+                pendingRecv = nil
+                lock.unlock()
+                cb(out, false, nil)
+                return
+            }
+            lock.unlock()
+        }
+        func send(_ data: Data, completion: @escaping (Error?) -> Void) {
+            lock.lock()
+            sentChunks.append(data)
+            sentAll.append(data)
+            lock.unlock()
+            completion(nil)
+        }
+        func receive(maximumLength: Int, completion: @escaping (Data?, Bool, Error?) -> Void) {
+            lock.lock()
+            if !inbound.isEmpty {
+                let n = min(inbound.count, max(1, maximumLength))
+                let out = Data(inbound.prefix(n))
+                inbound.removeFirst(n)
+                lock.unlock()
+                completion(out, false, nil)
+                return
+            }
+            pendingRecv = (maximumLength, completion)
+            lock.unlock()
+        }
+        func finishSend() {}
+        func cancel() {
+            lock.lock(); let cb = pendingRecv?.1; pendingRecv = nil; lock.unlock()
+            cb?(nil, true, nil)
+        }
+    }
+
+    // 1. SingMuxPaddingStream >65535B 自动分片且还原一致
+    do {
+        let pipe = MockPipe()
+        let padStream = SingMuxPaddingStream(inner: pipe, queue: DispatchQueue(label: "unit.pad"))
+        let big = payload(size: 70000, seed: 0x33)
+        let sem = DispatchSemaphore(value: 0)
+        var errOut: Error?
+        padStream.send(big) { err in errOut = err; sem.signal() }
+        guard sem.wait(timeout: .now() + 2) == .success, errOut == nil else {
+            fail("unit padding >65535B send 失败：\(String(describing: errOut))")
+        }
+        pipe.lock.lock()
+        let chunks = pipe.sentChunks
+        pipe.lock.unlock()
+        guard chunks.count == 2 else {
+            fail("unit padding >65535B 期望分 2 帧，实际 \(chunks.count)")
+        }
+        func unpack(_ frame: Data) -> Data {
+            let dLen = Int(frame[0]) << 8 | Int(frame[1])
+            return Data(frame[4..<(4 + dLen)])
+        }
+        let reconstructed = unpack(chunks[0]) + unpack(chunks[1])
+        guard reconstructed == big else {
+            fail("unit padding >65535B 还原内容不一致（\(reconstructed.count) != \(big.count)）")
+        }
+        // cancel 排空 pendingRead
+        let cSem = DispatchSemaphore(value: 0)
+        var cErr: Error?
+        padStream.receive(maximumLength: 64) { _, _, e in cErr = e; cSem.signal() }
+        padStream.cancel()
+        guard cSem.wait(timeout: .now() + 1) == .success, cErr != nil else {
+            fail("unit SingMuxPaddingStream.cancel() 未回调 pendingRead")
+        }
+        print("PASS unit SingMuxPaddingStream >65535B 分片与 cancel 排空")
+    }
+
+    func openSmuxStreamSync(_ session: SmuxSession) -> SmuxStream {
+        final class StreamBox: @unchecked Sendable { var value: SmuxStream? }
+        let sem = DispatchSemaphore(value: 0)
+        let box = StreamBox()
+        session.openStream(queue: .global()) { res in
+            if case .success(let s) = res { box.value = s }
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 2) == .success, let s = box.value else {
+            fail("unit openStream 失败")
+        }
+        return s
+    }
+
+    // 2. SmuxStream.finishSend() 不发 cmdFIN，半关闭后仍可收到响应
+    do {
+        let pipe = MockPipe()
+        let session = SmuxSession(transport: pipe, queue: .global(), label: "unit", closeMessage: "closed")
+        let stream = openSmuxStreamSync(session)
+        stream.finishSend()
+        Thread.sleep(forTimeInterval: 0.05)
+        pipe.lock.lock()
+        let wire = pipe.sentAll
+        pipe.lock.unlock()
+        // smux 帧头 8B: ver(1), cmd(1), len(2), sid(4). cmdSYN=0, cmdFIN=1
+        var sawFIN = false
+        var off = 0
+        while off + 8 <= wire.count {
+            let cmd = wire[off + 1]
+            let len = Int(wire[off + 2]) | (Int(wire[off + 3]) << 8)
+            if cmd == 1 { sawFIN = true }
+            off += 8 + len
+        }
+        guard !sawFIN else { fail("unit SmuxStream.finishSend() 误发了 cmdFIN") }
+        // 模拟服务端发回 PSH 帧（cmd=2, sid=stream.id, data="RESP"）
+        let reply = Data("RESP".utf8)
+        var psh = Data([1, 2, UInt8(reply.count & 0xff), UInt8((reply.count >> 8) & 0xff)])
+        let sid = stream.id
+        psh.append(UInt8(sid & 0xff)); psh.append(UInt8((sid >> 8) & 0xff))
+        psh.append(UInt8((sid >> 16) & 0xff)); psh.append(UInt8((sid >> 24) & 0xff))
+        psh.append(reply)
+        pipe.feed(psh)
+        let rSem = DispatchSemaphore(value: 0)
+        var got: Data?
+        stream.receive(maximumLength: 64) { d, _, _ in got = d; rSem.signal() }
+        guard rSem.wait(timeout: .now() + 1) == .success, got == reply else {
+            fail("unit SmuxStream 半关闭后未收到响应：\(String(describing: got))")
+        }
+        stream.cancel()
+        print("PASS unit SmuxStream.finishSend() 不发 cmdFIN 且半关闭后正常收响应")
+    }
+
+    // 3. SingMuxStream 并发首读 + 首写时 StreamRequest 永远在首字节且 cancel 排空
+    do {
+        let pipe = MockPipe()
+        let session = SmuxSession(transport: pipe, queue: .global(), label: "unit2", closeMessage: "closed")
+        let smuxStream = openSmuxStreamSync(session)
+        let muxStream = SingMuxStream(inner: smuxStream, host: "example.com", port: 80)
+        let rSem = DispatchSemaphore(value: 0)
+        var rErr: Error?
+        muxStream.receive(maximumLength: 64) { _, _, e in rErr = e; rSem.signal() }
+        let sSem = DispatchSemaphore(value: 0)
+        muxStream.send(Data("HELLO".utf8)) { _ in sSem.signal() }
+        _ = sSem.wait(timeout: .now() + 1)
+        Thread.sleep(forTimeInterval: 0.05)
+        pipe.lock.lock()
+        let wire = pipe.sentAll
+        pipe.lock.unlock()
+        var pshPayload = Data()
+        var off = 0
+        while off + 8 <= wire.count {
+            let cmd = wire[off + 1]
+            let len = Int(wire[off + 2]) | (Int(wire[off + 3]) << 8)
+            if cmd == 2, off + 8 + len <= wire.count {
+                pshPayload.append(wire[(off + 8)..<(off + 8 + len)])
+            }
+            off += 8 + len
+        }
+        guard let addr = SOCKS5Address.encode(host: "example.com", port: 80) else { fail("addr") }
+        var expected = Data([0, 0])
+        expected.append(contentsOf: addr)
+        expected.append(Data("HELLO".utf8))
+        guard pshPayload == expected else {
+            fail("unit SingMuxStream 并发首读首写序错乱：got=\(pshPayload.count)B want=\(expected.count)B")
+        }
+        muxStream.cancel()
+        guard rSem.wait(timeout: .now() + 1) == .success, rErr != nil else {
+            fail("unit SingMuxStream.cancel() 未回调 pendingReceive")
+        }
+        print("PASS unit SingMuxStream 并发读写 StreamRequest 顺序正确且 cancel 排空")
+    }
+}
+
 // MARK: - 入口
 
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -480,5 +659,6 @@ case "hold": commandHold(rest)
 case "read-fail": commandReadFail(rest)
 case "reject": commandReject(rest)
 case "supports": commandSupports(rest)
+case "unit": commandUnit()
 default: fail("未知命令：\(command)")
 }

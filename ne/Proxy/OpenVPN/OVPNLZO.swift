@@ -222,7 +222,7 @@ enum OVPNLZO {
         func firstLiteralRun(_ token: Int) throws -> Step {
             if token >= 16 { return try matchLoop(token) }
             let b = try byte()
-            let offset = 1 + (token >> 2) + (b << 2)
+            let offset = 1 + 0x0800 + (token >> 2) + (b << 2)
             try matchCopy(offset: offset, length: 3)
             let inline = token & 3
             if inline == 0 { return .nextToken(try byte()) }

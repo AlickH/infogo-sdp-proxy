@@ -1,16 +1,12 @@
 #!/bin/bash
-# SS2022 多用户（SIP023 EIH）自检：ChaCha20-Poly1305。
-#
-# sing-box / mihomo 的服务器只实现 AES 方式的多用户（sing-shadowsocks 的
-# MultiService 明确拒绝 ChaCha），所以 ChaCha 的 EIH 只能用按 SIP022/023
-# 自写的参考服务端验证：身份头链用 AES-256-ECB、会话用 ChaCha20-Poly1305。
+# SS2022 多用户（SIP023 EIH）自检：AES-GCM 多用户 EIH + ChaCha20 多 PSK 负向拒绝。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 D="$ROOT/build/ss2022-eih-selftest"
 mkdir -p "$D"
 
-METHOD="${SS2022_METHOD:-2022-blake3-chacha20-poly1305}"
+METHOD="${SS2022_METHOD:-2022-blake3-aes-256-gcm}"
 KEY_BYTES=32
 if [ "$METHOD" = "2022-blake3-aes-128-gcm" ]; then KEY_BYTES=16; fi
 
@@ -82,3 +78,10 @@ swiftc -O -swift-version 5 -parse-as-library -D SHADOWTLS_DISABLED -D RESTLS_JLS
     -o "$D/probe"
 
 SS2022_PSKS="$PSKS" SS2022_PORT="$PORT" SS2022_METHOD="$METHOD" "$D/probe"
+
+# 负向：2022-blake3-chacha20-poly1305 不支持 SIP023 EIH，多 PSK 必须明确拒绝（ErrNoEIH）。
+if SS2022_PSKS="$PSKS" SS2022_PORT="$PORT" SS2022_METHOD="2022-blake3-chacha20-poly1305" "$D/probe" >/dev/null 2>&1; then
+    echo "FAIL 2022-blake3-chacha20-poly1305 多 PSK 未被拒绝"
+    exit 1
+fi
+echo "PASS 2022-blake3-chacha20-poly1305 多 PSK 明确拒绝（ErrNoEIH）"

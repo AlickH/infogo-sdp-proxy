@@ -346,7 +346,14 @@ func (r *ztRunner) onFrame(frame zerotier.Frame) {
 }
 
 func (r *ztRunner) onNetworkConfig(networkConfig zerotier.NetworkConfigData) {
-	if err := r.link.ApplyNetworkConfig(networkConfig); err != nil {
+	r.linkMu.Lock()
+	link := r.link
+	var err error
+	if link != nil {
+		err = link.ApplyNetworkConfig(networkConfig)
+	}
+	r.linkMu.Unlock()
+	if err != nil {
 		r.setLastError(fmt.Sprintf("ZeroTier network config: %v", err))
 		return
 	}
@@ -412,7 +419,11 @@ func (r *ztRunner) statusJSON() string {
 	}
 	dns := make([]string, 0, len(networkConfig.DNSServers))
 	for _, server := range networkConfig.DNSServers {
-		dns = append(dns, server.String())
+		if server.Port() != 0 {
+			dns = append(dns, server.String())
+		} else if server.Addr().IsValid() {
+			dns = append(dns, server.Addr().String())
+		}
 	}
 	networkText := fmt.Sprintf("%016x", r.networkID)
 	nodeText := r.node.Address().String()

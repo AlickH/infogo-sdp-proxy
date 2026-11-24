@@ -182,6 +182,7 @@ static BOOL BTLUseCertificateChain(SSL_CTX *ctx, NSString *pem, NSString **error
             if (errorOut) { *errorOut = @"设置客户端证书失败"; }
             break;
         }
+        BOOL chainOk = YES;
         for (;;) {
             X509 *chainCert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
             if (chainCert == NULL) {
@@ -192,10 +193,11 @@ static BOOL BTLUseCertificateChain(SSL_CTX *ctx, NSString *pem, NSString **error
             X509_free(chainCert);
             if (rc != 1) {
                 if (errorOut) { *errorOut = @"设置客户端证书链失败"; }
+                chainOk = NO;
                 break;
             }
         }
-        ok = YES;
+        ok = chainOk;
     } while (0);
     X509_free(leaf);
     BIO_free(bio);

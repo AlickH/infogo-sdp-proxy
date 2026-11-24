@@ -140,7 +140,17 @@ struct ShadowsocksUOTSelfTest {
             print("FAIL supports() 的 SS2022 语义不对（SS2022 与 SS2022+UOT 都应支持）")
             exit(1)
         }
-        print("PASS supports() 语义：经典 AEAD/SS2022 + UOT 接受，版本 3 明确拒绝")
+        // T-21 断言：省略或 0 默认 v1；kcptun 自动开启 UoT。
+        let parsedOmitted = SSUOTSettings.parse(config: ["udp-over-tcp": "true"])
+        let parsedZero = SSUOTSettings.parse(config: ["udp-over-tcp": "true", "udp-over-tcp-version": "0"])
+        let parsedKcp = SSUOTSettings.parse(config: ["plugin": "kcptun"])
+        guard parsedOmitted.enabled && parsedOmitted.version == 1,
+              parsedZero.enabled && parsedZero.version == 1,
+              parsedKcp.enabled && parsedKcp.version == 1 else {
+            print("FAIL SSUOTSettings 默认版本/kcptun 语义异常")
+            exit(1)
+        }
+        print("PASS supports() 语义：经典 AEAD/SS2022 + UOT 接受，省略/0=v1，kcptun 自动 UoT，版本 3 明确拒绝")
     }
 
     /// SS2022 + UOT 的 supports() 语义：合法组合接受，非法版本与非法 PSK 拒绝。
@@ -300,7 +310,11 @@ struct ShadowsocksUOTSelfTest {
                     print("FAIL 经典 SS UDP \(size)B 回程不一致")
                     exit(1)
                 }
-                print("PASS 经典 SS UDP \(size)B 回程逐字节一致")
+                guard reply.address == "127.0.0.1:\(echoPort)" else {
+                    print("FAIL 经典 SS UDP \(size)B 回包地址异常：\(reply.address)")
+                    exit(1)
+                }
+                print("PASS 经典 SS UDP \(size)B 回程逐字节一致，回包地址 \(reply.address)")
             }
         }
     }

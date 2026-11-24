@@ -302,8 +302,9 @@ private final class SnellObfs {
     private func httpRequest(body: Data) -> Data {
         let key = snellRandomBytes(16).base64EncodedString()
         var out = Data()
-        out.append(contentsOf: "GET http://\(host)/ HTTP/1.1\r\n".utf8)
-        out.append(contentsOf: "Host: \(host):\(port)\r\n".utf8)
+        out.append(contentsOf: "GET / HTTP/1.1\r\n".utf8)
+        let hostHeader = port == 80 ? host : "\(host):\(port)"
+        out.append(contentsOf: "Host: \(hostHeader)\r\n".utf8)
         out.append(contentsOf: "User-Agent: curl/7.\(Int.random(in: 0...53)).\(Int.random(in: 0...1))\r\n".utf8)
         out.append(contentsOf: "Upgrade: websocket\r\n".utf8)
         out.append(contentsOf: "Connection: Upgrade\r\n".utf8)
@@ -400,9 +401,7 @@ private final class SnellObfs {
             box.value = (data, complete, error)
             semaphore.signal()
         }
-        if semaphore.wait(timeout: .now() + 60) == .timedOut {
-            throw SnellError.transport("obfs 接收超时")
-        }
+        semaphore.wait()
         let (data, complete, error) = box.value
         if let error { throw SnellError.transport(error.localizedDescription) }
         if let data, !data.isEmpty { return data }
@@ -598,17 +597,20 @@ final class SnellConnection: @unchecked Sendable {
 
     /// 建立一条 UDP-over-TCP（CommandUDP）会话。服务端先回 ResponseReady（1 字节 0）。
     static func connectUDP(config: SnellConfig, timeout: TimeInterval,
-                           onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
+                           onDatagram: @escaping (Data) -> Void,
+                           autoStartRead: Bool = true) throws -> SnellConnection {
         try connectUDP(config: config,
                        openTransport: { try openTCP(config: config, timeout: timeout) },
-                       onDatagram: onDatagram)
+                       onDatagram: onDatagram,
+                       autoStartRead: autoStartRead)
     }
 
     /// 在指定底层字节流上建 UDP-over-TCP 会话：Snell 的 UDP 帧就跑在同一条
     /// TCP 连接里，所以 restls/jls/shadow-tls 这类外层包装对 UDP 同样适用。
     static func connectUDP(config: SnellConfig,
                            openTransport: () throws -> SnellTransport,
-                           onDatagram: @escaping (Data) -> Void) throws -> SnellConnection {
+                           onDatagram: @escaping (Data) -> Void,
+                           autoStartRead: Bool = true) throws -> SnellConnection {
         guard config.version >= 3 else {
             throw SnellError.config("Snell UDP 需要 version >= 3")
         }
@@ -616,8 +618,14 @@ final class SnellConnection: @unchecked Sendable {
                                          datagramMode: true,
                                          datagramHandler: onDatagram)
         try connection.sendUDPRequest()
-        connection.startReadLoop()
+        if autoStartRead {
+            connection.startReadLoop()
+        }
         return connection
+    }
+
+    func startUDPReadLoop() {
+        startReadLoop()
     }
 
     private static func openTCP(config: SnellConfig, timeout: TimeInterval) throws -> NWConnection {
@@ -803,27 +811,26 @@ final class SnellConnection: @unchecked Sendable {
     }
 
     private func legacySealed(_ payload: Data) throws -> Data {
+        guard !payload.isEmpty else { return Data() }
         guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
         var out = Data()
         var offset = 0
-        repeat {
+        while offset < payload.count {
             let take = min(payload.count - offset, 0x3fff)
             let length = [UInt8((take >> 8) & 0xff), UInt8(take & 0xff)]
             out.append(try aead.seal(Data(length), nonce: sendNonce))
             snellIncrementNonce(&sendNonce)
-            if take > 0 {
-                let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
-                out.append(try aead.seal(slice, nonce: sendNonce))
-                snellIncrementNonce(&sendNonce)
-            }
+            let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
+            out.append(try aead.seal(slice, nonce: sendNonce))
+            snellIncrementNonce(&sendNonce)
             offset += take
-            if payload.isEmpty { break }
-        } while offset < payload.count
+        }
         return out
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
         let payload = data
+        guard !payload.isEmpty else { completion(nil); return }
         sendQueue.async { [self] in
             do {
                 guard !closed else { throw SnellError.eof }
@@ -832,13 +839,12 @@ final class SnellConnection: @unchecked Sendable {
                 } else {
                     var offset = 0
                     let chunkLimit = config.unshaped ? 0xffff : 1200
-                    repeat {
+                    while offset < payload.count {
                         let take = min(payload.count - offset, chunkLimit)
                         let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
                         try sendRaw(v4Frame(payload: slice, padding: 0, includeSalt: false))
                         offset += take
-                        if payload.isEmpty { break }
-                    } while offset < payload.count
+                    }
                 }
                 completion(nil)
             } catch {
@@ -851,16 +857,15 @@ final class SnellConnection: @unchecked Sendable {
         sendQueue.async { [self] in
             guard !closed else { return }
             do {
-                if config.legacy {
-                    // legacy 的零长度块：只加密长度 0。
+                // 仅对已协商 CommandConnectV2（version == 2，reuse）的连接发送 zero chunk；
+                // 普通 CommandConnect(1) 连接只做底层半关闭（C-2）。
+                if config.version == 2 {
                     guard let aead = sendAEAD else { return }
                     var out = Data()
                     let zero = [UInt8](repeating: 0, count: 2)
                     out.append(try aead.seal(Data(zero), nonce: sendNonce))
                     snellIncrementNonce(&sendNonce)
                     try sendRaw(out)
-                } else {
-                    try sendRaw(v4Frame(payload: Data(), padding: 0, includeSalt: false))
                 }
                 conn.finishSend()
             } catch {
@@ -906,9 +911,7 @@ final class SnellConnection: @unchecked Sendable {
                 box.value = (data, complete, error)
                 semaphore.signal()
             }
-            if semaphore.wait(timeout: .now() + 60) == .timedOut {
-                throw SnellError.transport("接收超时")
-            }
+            semaphore.wait()
             let (data, complete, error) = box.value
             if let error { throw SnellError.transport(error.localizedDescription) }
             if let data, !data.isEmpty {
@@ -1059,11 +1062,6 @@ final class SnellConnection: @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if let failure {
-            lock.unlock()
-            completion(nil, true, failure)
-            return
-        }
         if !rx.isEmpty {
             let take = min(maximumLength, rx.count)
             let data = Data(rx.prefix(take))
@@ -1071,6 +1069,11 @@ final class SnellConnection: @unchecked Sendable {
             let finished = rx.isEmpty && eof
             lock.unlock()
             completion(data, finished, nil)
+            return
+        }
+        if let failure {
+            lock.unlock()
+            completion(nil, true, failure)
             return
         }
         if eof {
@@ -1223,6 +1226,8 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let connection: SnellConnection
     private let lock = NSCondition()
     private var replies: [(payload: Data, address: String)] = []
+    private var readyReceived = false
+    private var readyOK = false
     private var failure: Error?
     private var closed = false
 
@@ -1232,23 +1237,26 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     static func make(config: SnellConfig, timeout: TimeInterval) -> SnellUDPTransport? {
-        install { handler in
+        install(timeout: timeout) { handler in
             try SnellConnection.connectUDP(config: config, timeout: timeout,
-                                           onDatagram: handler)
+                                           onDatagram: handler,
+                                           autoStartRead: false)
         }
     }
 
     /// 外层包装（restls/jls）上的 UDP-over-TCP 会话。
     static func make(config: SnellConfig, timeout: TimeInterval,
                      openTransport: @escaping () throws -> SnellTransport) -> SnellUDPTransport? {
-        install { handler in
+        install(timeout: timeout) { handler in
             try SnellConnection.connectUDP(config: config,
                                            openTransport: openTransport,
-                                           onDatagram: handler)
+                                           onDatagram: handler,
+                                           autoStartRead: false)
         }
     }
 
     private static func install(
+        timeout: TimeInterval,
         connect: (@escaping (Data) -> Void) throws -> SnellConnection
     ) -> SnellUDPTransport? {
         let box = TransportBox()
@@ -1258,11 +1266,32 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
             }
             let transport = SnellUDPTransport(connection: connection)
             box.transport = transport
+            // 先绑定 box.transport 与 onFailure，再启动读循环，消除首帧到达竞态。
+            connection.startUDPReadLoop()
+            guard transport.waitReady(timeout: timeout) else {
+                transport.close()
+                return nil
+            }
             return transport
         } catch {
             SnellLog.log("snell UDP 会话失败：\(error)")
             return nil
         }
+    }
+
+    private func waitReady(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(max(timeout, 1))
+        lock.lock()
+        while !readyReceived && failure == nil && !closed {
+            if !lock.wait(until: deadline) {
+                lock.unlock()
+                SnellLog.log("snell UDP 等待 ResponseReady 超时")
+                return false
+            }
+        }
+        let ok = readyOK && failure == nil && !closed
+        lock.unlock()
+        return ok
     }
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
@@ -1309,8 +1338,40 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     private func handle(_ frame: Data) {
-        // 会话建立时服务端先回 ResponseReady（单字节 0）
-        if frame.count == 1 && frame.first == 0 { return }
+        lock.lock()
+        if !readyReceived {
+            readyReceived = true
+            guard let first = frame.first, first == 0x00 else {
+                let bytes = [UInt8](frame)
+                let error: Error
+                if bytes.count >= 3, bytes[0] == 2 {
+                    let code = bytes[1]
+                    let len = Int(bytes[2])
+                    let msg = bytes.count >= 3 + len
+                        ? String(decoding: bytes[3..<(3 + len)], as: UTF8.self)
+                        : ""
+                    error = SnellError.protocolError(
+                        "snell UDP 服务端返回错误 (code=\(code)\(msg.isEmpty ? "" : "，\(msg)"))")
+                } else {
+                    error = SnellError.protocolError(
+                        "snell UDP 首帧非 ResponseReady (code=\(bytes.first ?? 0xff))")
+                }
+                failure = error
+                lock.broadcast()
+                lock.unlock()
+                SnellLog.log("\(error)")
+                close()
+                return
+            }
+            readyOK = true
+            if frame.count > 1, let reply = SnellUDPFrame.decode(Data(frame.dropFirst())) {
+                replies.append(reply)
+            }
+            lock.broadcast()
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         guard let reply = SnellUDPFrame.decode(frame) else { return }
         lock.lock()
         replies.append(reply)
@@ -1400,10 +1461,12 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
                     + "（平铺 obfs 字段没有 host/password 等参数）")
             }
             if mode == "shadow-tls" {
-                // mihomo 的 snell 用 obfs-opts.mode=shadow-tls，本实现把
-                // shadow-tls 归到统一的 shadow-tls-opts（见 ShadowTLS.swift）。
-                return ("", nil, "snell obfs-opts.mode=shadow-tls 请改用 shadow-tls-opts"
-                    + "（host/password/version 同字段）")
+                // 兼容 mihomo 标准 `obfs-opts: { mode: shadow-tls, host, password, version }`；
+                // 若同时填写了 shadow-tls-opts 则视为冲突。
+                if !(maps["shadow-tls-opts"] ?? [:]).isEmpty {
+                    return ("", nil, "snell obfs-opts.mode=shadow-tls 与 shadow-tls-opts 不能同时配置")
+                }
+                return ("", nil, nil)
             }
             var obfs = flat.isEmpty ? mode : flat
             if obfs == "none" || obfs == "off" { obfs = "" }
@@ -1478,11 +1541,20 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
     ///
     /// `obfsTLS` 非 nil 表示配了 restls/jls（与 shadow-tls 互斥，parseObfs 已
     /// 拒绝叠加）；`obfs` 是 simple-obfs（http/tls）。
+    private static func effectiveShadowTLSOpts(maps: [String: [String: String]]) -> [String: String] {
+        let obfsOpts = maps["obfs-opts"] ?? [:]
+        if (obfsOpts["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased() == "shadow-tls" {
+            return obfsOpts
+        }
+        return maps["shadow-tls-opts"] ?? [:]
+    }
+
     private static func shadowTLSError(config: [String: String],
                                        maps: [String: [String: String]],
                                        obfs: String,
                                        obfsTLS: SnellObfsTLS?) -> String? {
-        guard let opts = maps["shadow-tls-opts"], !opts.isEmpty else { return nil }
+        let opts = effectiveShadowTLSOpts(maps: maps)
+        guard !opts.isEmpty else { return nil }
         if obfsTLS != nil {
             return "snell restls/jls 与 shadow-tls 互斥（都取代外层 TLS）"
         }
@@ -1505,7 +1577,7 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
         let psk = config["psk"] ?? config["password"] ?? ""
-        let version = Int(config["version"] ?? "") ?? 4
+        let version = Int(config["version"] ?? "") ?? 1
         let mode = (config["mode"] ?? "").trimmingCharacters(in: .whitespaces).lowercased()
         let obfsOptions = maps["obfs-opts"] ?? [:]
         let parsedObfs = Self.parseObfs(config: config, maps: maps)
@@ -1515,7 +1587,7 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
             .trimmingCharacters(in: .whitespaces)
         if obfsHost.isEmpty { obfsHost = "bing.com" }
 
-        let shadowOpts = maps["shadow-tls-opts"] ?? [:]
+        let shadowOpts = Self.effectiveShadowTLSOpts(maps: maps)
         let shadowError = Self.shadowTLSError(config: config, maps: maps,
                                               obfs: obfs, obfsTLS: obfsTLS)
         let shadow: ShadowTLSConfig? = {
@@ -1530,7 +1602,9 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         }()
 
         var error: String?
-        if server.isEmpty || port == 0 {
+        if let smuxErr = UnsupportedSmux.error(maps: maps, protocolName: "snell") {
+            error = smuxErr
+        } else if server.isEmpty || port == 0 {
             error = "snell 需要 server 与 port"
         } else if psk.isEmpty {
             error = "snell 需要 psk"
@@ -1565,12 +1639,13 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
 
     static func supports(config: [String: String],
                          maps: [String: [String: String]] = [:]) -> Bool {
+        if UnsupportedSmux.isEnabled(maps: maps) { return false }
         let server = (config["server"] ?? "").trimmingCharacters(in: .whitespaces)
         guard !server.isEmpty,
               let port = UInt16((config["port"] ?? "").trimmingCharacters(in: .whitespaces)),
               port > 0,
               !(config["psk"] ?? config["password"] ?? "").isEmpty else { return false }
-        let version = Int(config["version"] ?? "") ?? 4
+        let version = Int(config["version"] ?? "") ?? 1
         guard (1...6).contains(version) else { return false }
         let parsedObfs = Self.parseObfs(config: config, maps: maps)
         if parsedObfs.error != nil { return false }

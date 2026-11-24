@@ -423,9 +423,11 @@ final class MQCoreConnectionImpl: NSObject, MQCoreConnection,
         if let query = components.percentEncodedQuery, !query.isEmpty {
             path += "?" + query
         }
+        let formattedHost = uriHost.contains(":") ? "[\(uriHost)]" : uriHost
+        let h2Authority = "\(formattedHost):\(uriPort)"
         let uriValue = MASQUEIPRequestURI(
             scheme: scheme,
-            authority: masqueAuthority(uriHost, uriPort),
+            authority: network == "h2" ? h2Authority : masqueAuthority(uriHost, uriPort),
             path: path)
         open(kind: .ip, host: uriHost, port: uriPort, uri: uriValue) { result in
             switch result {
@@ -990,6 +992,8 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
 
     func start() {
         queue.async {
+            // H2 CONNECT-IP（Cloudflare cf-connect-ip）不发送 ROUTE_ADVERTISEMENT capsule。
+            guard self.request.transportKind != .h2 else { return }
             // mihomo 在 CONNECT-IP 建立后 AdvertiseRoute(0.0.0.0/0, ::/0)。
             let routes = MASQUEIPConfiguration.clientRouteAdvertisement()
             self.request.sendBody(masqueCapsuleFrame(
@@ -1046,10 +1050,49 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                     + " \(self.request.maxDatagramPayload)"))
                 return
             }
-            self.request.sendPayload(packet) { error in
+            guard let forwarded = Self.decrementHopLimit(packet) else {
+                completion(nil)
+                return
+            }
+            self.request.sendPayload(forwarded) { error in
                 self.queue.async { completion(error) }
             }
         }
+    }
+
+    /// RFC 9484 CONNECT-IP 转发：递减 IPv4 TTL / IPv6 HopLimit（<= 1 丢弃，IPv4 重算头校验和）。
+    private static func decrementHopLimit(_ packet: Data) -> Data? {
+        guard !packet.isEmpty else { return nil }
+        let version = packet[packet.startIndex] >> 4
+        if version == 4 && packet.count >= 20 {
+            let ihl = Int(packet[packet.startIndex] & 0x0f) * 4
+            guard ihl >= 20, ihl <= packet.count else { return packet }
+            let ttl = packet[packet.startIndex + 8]
+            guard ttl > 1 else { return nil }
+            var out = packet
+            out[out.startIndex + 8] = ttl - 1
+            out[out.startIndex + 10] = 0
+            out[out.startIndex + 11] = 0
+            var sum: UInt32 = 0
+            for i in stride(from: 0, to: ihl, by: 2) {
+                let word = UInt32(out[out.startIndex + i]) << 8 | UInt32(out[out.startIndex + i + 1])
+                sum &+= word
+            }
+            while (sum >> 16) != 0 {
+                sum = (sum & 0xffff) + (sum >> 16)
+            }
+            let csum = ~UInt16(sum & 0xffff)
+            out[out.startIndex + 10] = UInt8(csum >> 8)
+            out[out.startIndex + 11] = UInt8(csum & 0xff)
+            return out
+        } else if version == 6 && packet.count >= 40 {
+            let hop = packet[packet.startIndex + 7]
+            guard hop > 1 else { return nil }
+            var out = packet
+            out[out.startIndex + 7] = hop - 1
+            return out
+        }
+        return packet
     }
 
     func setPacketHandler(_ handler: ((Data) -> Void)?) {

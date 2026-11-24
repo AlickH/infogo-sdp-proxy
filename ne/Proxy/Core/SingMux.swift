@@ -602,14 +602,8 @@ final class SmuxStream: ProxyStream, @unchecked Sendable {
     }
 
     func finishSend() {
-        lock.lock()
-        if localFIN || cancelled || failed != nil {
-            lock.unlock()
-            return
-        }
-        localFIN = true
-        lock.unlock()
-        session.enqueue(SmuxSession.finFrame(id: id))
+        // smux v1 线协议不支持单向半关闭（收到 cmdFIN 会直接令对端 Write 返回 io.EOF，
+        // 与上游 sing-mux 不实现 CloseWrite 一致）；真正关闭由 cancel() 发 cmdFIN。
     }
 
     func cancel() {
@@ -797,30 +791,39 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
         }
         let (data, completion) = writeQueueItems.removeFirst()
         var payload = data
+        var pieceCompletion: ((Error?) -> Void)? = completion
         if writeFrames < Self.paddedFrameCount {
             writeFrames += 1
-            var framed = Data(capacity: 4 + data.count + 1024)
+            let chunk: Data
+            if data.count > 65535 {
+                chunk = Data(data.prefix(65535))
+                writeQueueItems.insert((Data(data.dropFirst(65535)), completion), at: 0)
+                pieceCompletion = nil
+            } else {
+                chunk = data
+            }
+            var framed = Data(capacity: 4 + chunk.count + 1024)
             let paddingLength = 256 + Int.random(in: 0..<512)
-            framed.append(UInt8((data.count >> 8) & 0xff))
-            framed.append(UInt8(data.count & 0xff))
+            framed.append(UInt8((chunk.count >> 8) & 0xff))
+            framed.append(UInt8(chunk.count & 0xff))
             framed.append(UInt8((paddingLength >> 8) & 0xff))
             framed.append(UInt8(paddingLength & 0xff))
-            framed.append(data)
+            framed.append(chunk)
             framed.append(Data(count: paddingLength))
             payload = framed
         }
         lock.unlock()
         inner.send(payload) { [weak self] error in
             guard let self else {
-                completion(error)
+                pieceCompletion?(error)
                 return
             }
             if let error {
-                completion(error)
+                pieceCompletion?(error)
                 self.fail(error)
                 return
             }
-            completion(nil)
+            pieceCompletion?(nil)
             self.writeQueue.async { self.pumpWrite() }
         }
     }
@@ -1004,6 +1007,23 @@ final class SingMuxPaddingStream: ProxyStream, @unchecked Sendable {
     }
 
     func cancel() {
+        lock.lock()
+        if failed != nil {
+            lock.unlock()
+            inner.cancel()
+            return
+        }
+        let error = DialerError.transport("sing-mux padding 流已取消")
+        failed = error
+        let pending = pendingRead
+        pendingRead = nil
+        reading = false
+        let items = writeQueueItems
+        writeQueueItems.removeAll()
+        writing = false
+        lock.unlock()
+        pending?.1(nil, true, error)
+        for (_, completion) in items { completion(error) }
         inner.cancel()
     }
 }
@@ -1201,27 +1221,21 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
         }
         pendingReceive = (maximumLength, completion)
         let needRequest = !requestWritten
-        if needRequest { requestWritten = true }
+        var startSend = false
+        if needRequest {
+            // 服务端必须先收到目标地址才会 dial；统一走 sendQueue 串行发首包，
+            // 避免与并发 send() 竞态导致 StreamRequest 不在首字节。
+            sendQueue.append((Data(), { [weak self] error in
+                if error == nil { self?.readResponseStatus() }
+            }))
+            if !sending {
+                sending = true
+                startSend = true
+            }
+        }
         lock.unlock()
         if needRequest {
-            // 服务端必须先收到目标地址才会 dial；read-before-write 的调用方
-            // 也要保证请求头在响应状态之前发出去。
-            guard let address = SOCKS5Address.encode(host: host, port: port) else {
-                let error = DialerError.badConfig("sing-mux 目标地址编码失败：\(host):\(port)")
-                fail(error)
-                return
-            }
-            var request = Data(capacity: 2 + address.count)
-            request.append(0)
-            request.append(0)
-            request.append(contentsOf: address)
-            inner.send(request) { [weak self] error in
-                if let error {
-                    self?.fail(error)
-                    return
-                }
-                self?.readResponseStatus()
-            }
+            if startSend { writeQueueAsync { self.pumpSend() } }
         } else {
             readResponseStatus()
         }
@@ -1301,10 +1315,27 @@ final class SingMuxStream: ProxyStream, @unchecked Sendable {
     // MARK: ProxyStream
 
     func finishSend() {
+        // smux v1 不支持单向半关闭，不发 cmdFIN。
         inner.finishSend()
     }
 
     func cancel() {
+        lock.lock()
+        if failed != nil {
+            lock.unlock()
+            inner.cancel()
+            return
+        }
+        let error = DialerError.transport("sing-mux 流已取消")
+        failed = error
+        let pending = pendingReceive
+        pendingReceive = nil
+        let items = sendQueue
+        sendQueue.removeAll()
+        sending = false
+        lock.unlock()
+        pending?.1(nil, true, error)
+        for (_, completion) in items { completion(error) }
         inner.cancel()
     }
 }

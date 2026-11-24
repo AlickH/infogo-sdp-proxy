@@ -53,6 +53,8 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         }
         let flatKeys = ["jls", "tlsmirror", "ech", "mux"]
         for key in flatKeys where config.bool(key) { return key }
+        if let ssOpts = maps["ss-opts"], ssOpts.bool("enabled") { return "ss-opts" }
+        if UnsupportedSmux.isEnabled(maps: maps) { return "smux" }
         return nil
     }
 
@@ -281,6 +283,12 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
             return false
         }
         if unsupportedModifier(config: config, maps: maps) != nil { return false }
+        if network == "ws" {
+            let wsOpts = WebSocketOptions.make(config: config, maps: maps,
+                                               server: config["server"] ?? "",
+                                               sni: config["sni"] ?? "")
+            if wsOpts.validationError != nil { return false }
+        }
         // gRPC gun 连接池：参数非法明确拒绝；合法配置走 TransportLayer 的池化
         // 路径（连接复用 + max-connections/min-streams/max-streams 限流）。
         if network == "grpc" {
@@ -446,7 +454,7 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         } else if realityValue != nil && grpcPooled {
             self.configError = "trojan REALITY + gRPC 连接池未实现（池的建连工厂"
                 + "走 ProxyTransport，REALITY 是自写 TLS 路径）"
-        } else if (config["reality"] == nil && config.bool("reality"))
+        } else if (config.bool("reality") && realityValue == nil)
                     || (maps["reality-opts"] != nil && realityValue == nil) {
             self.configError = "trojan reality-opts 参数不合法"
         } else if let fingerprintError {
@@ -844,7 +852,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
         }
 
         var tlsValue = tls
-        if network == "grpc" || network == "h2" { tlsValue.alpn = ["h2"] }
+        if network == "grpc" || network == "h2" {
+            tlsValue.alpn = ["h2"]
+        } else if network == "ws" || network == "httpupgrade" {
+            if tlsValue.alpn.isEmpty { tlsValue.alpn = ["http/1.1"] }
+        } else if network == "tcp" || network.isEmpty {
+            if tlsValue.alpn.isEmpty { tlsValue.alpn = ["h2", "http/1.1"] }
+        }
         let tlsOptions = tlsValue
         if network == "grpc",
            TransportLayer.grpcPoolingEnabled(config: config, maps: maps) {
@@ -1034,7 +1048,13 @@ final class TrojanDialer: ProxyDialer, @unchecked Sendable {
                                (Result<ProxyStream, Error>) -> Void) {
         // 与 AnyTLS / Restls 接线一致：sni 缺省（IP 节点）时用 server。
         var handshakeTLS = tls
-        if network == "grpc" || network == "h2" { handshakeTLS.alpn = ["h2"] }
+        if network == "grpc" || network == "h2" {
+            handshakeTLS.alpn = ["h2"]
+        } else if network == "ws" || network == "httpupgrade" {
+            if handshakeTLS.alpn.isEmpty { handshakeTLS.alpn = ["http/1.1"] }
+        } else if network == "tcp" || network.isEmpty {
+            if handshakeTLS.alpn.isEmpty { handshakeTLS.alpn = ["h2", "http/1.1"] }
+        }
         let sni = handshakeTLS.serverName.isEmpty ? server : handshakeTLS.serverName
         JLSStream(host: server, port: port, sni: sni,
                   username: jls.username, password: jls.password,

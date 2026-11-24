@@ -110,9 +110,6 @@ struct Hysteria2RealmOptions {
         }
 
         guard !serverURL.isEmpty else { return (nil, "realm 需要 server-url") }
-        guard !token.isEmpty else {
-            return (nil, "realm 需要 token（realm server 要求 Bearer 令牌）")
-        }
         guard !realmID.isEmpty else { return (nil, "realm 需要 realm-id") }
         let stunServers = stunRaw
             .split(whereSeparator: { $0 == "," || $0 == " " || $0 == "\n" })
@@ -759,12 +756,11 @@ final class RealmControlClient: @unchecked Sendable {
               let rawAddresses = object["addresses"] as? [String],
               let nonceHex = object["nonce"] as? String,
               let obfsHex = object["obfs"] as? String,
-              let nonce = dataFromHex(nonceHex), let key = dataFromHex(obfsHex) else {
+              let nonce = dataFromHex(nonceHex), let key = dataFromHex(obfsHex),
+              !nonce.isEmpty, !key.isEmpty else {
             return .failure(DialerError.transport("realm connect 响应格式无效"))
         }
-        guard nonce == metadata.nonce, key == metadata.key else {
-            return .failure(DialerError.transport("realm connect 响应的 nonce/obfs 与请求不一致"))
-        }
+        let serverMetadata = RealmPunchMetadata(nonce: nonce, key: key)
         var addresses: [RealmAddress] = []
         for text in rawAddresses {
             if let address = RealmAddress(text: text) { addresses.append(address) }
@@ -772,7 +768,7 @@ final class RealmControlClient: @unchecked Sendable {
         guard !addresses.isEmpty else {
             return .failure(DialerError.transport("realm connect 响应没有可用的 IPv4 地址"))
         }
-        return .success(RealmConnectResponse(addresses: addresses, metadata: metadata))
+        return .success(RealmConnectResponse(addresses: addresses, metadata: serverMetadata))
     }
 
     // MARK: - 请求发送 / 响应解析

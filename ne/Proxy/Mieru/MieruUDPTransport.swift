@@ -31,7 +31,12 @@ final class MieruUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
         if isClosed { return nil }
-        let address = MieruClient.socks5Address(host: host, port: port)
+        let address: Data
+        do {
+            address = try MieruClient.socks5Address(host: host, port: port)
+        } catch {
+            return error
+        }
         let bodyLen = 3 + address.count + payload.count
         guard bodyLen <= 65535 else {
             return DialerError.badConfig("mieru UDP 载荷过大（\(payload.count)B）")
@@ -107,7 +112,8 @@ final class MieruUDPTransport: UDPFlowTransport, @unchecked Sendable {
             guard bytes.count >= offset + 2 else { throw MieruError.message("UDP 端口截断") }
             let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
             offset += 2
-            return (Data(bytes[offset...]), "\(host):\(port)")
+            let addrText = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
+            return (Data(bytes[offset...]), addrText)
         } catch MieruError.eof {
             close()
             return nil
@@ -147,8 +153,12 @@ final class MieruUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     private func fail(_ error: Error) {
         state.lock()
+        let already = closed
         closed = true
         state.unlock()
+        if !already {
+            session.cancel()
+        }
         SDPDialerLog.log("mieru udp 失败：\(error)")
     }
 }

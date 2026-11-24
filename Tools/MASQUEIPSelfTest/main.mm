@@ -156,12 +156,45 @@ int main(int argc, char **argv) {
         [gLock lock];
         NSData *echoed = gEchoedPacket;
         [gLock unlock];
-        if (![echoed isEqualToData:packet]) {
+        // RFC 9484 CONNECT-IP 转发递减 TTL (64 -> 63) 并重算 IPv4 头校验和。
+        BOOL v4Valid = (echoed.length == packet.length && echoed.length >= 20);
+        if (v4Valid) {
+            const uint8_t *eb = (const uint8_t *)echoed.bytes;
+            const uint8_t *ob = (const uint8_t *)packet.bytes;
+            uint32_t sum = 0;
+            for (int i = 0; i < 20; i += 2) {
+                sum += ((uint32_t)eb[i] << 8) | (uint32_t)eb[i + 1];
+            }
+            while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+            BOOL csumOK = ((uint16_t)(~sum) == 0);
+            BOOL ttlOK = (eb[8] == 63);
+            BOOL restOK = (memcmp(eb, ob, 8) == 0 && eb[9] == ob[9] &&
+                           memcmp(eb + 12, ob + 12, echoed.length - 12) == 0);
+            v4Valid = csumOK && ttlOK && restOK;
+        }
+        if (!v4Valid) {
             fprintf(stderr, "FAIL IP echo mismatch (%lu bytes)\n",
                     (unsigned long)echoed.length);
             return 2;
         }
-        printf("PASS connect-ip config + IP datagram echo 34B\n");
+        printf("PASS connect-ip config + IP datagram echo 34B (TTL=63, checksum valid)\n");
+
+        // 校验 TTL == 1 的 IPv4 包被丢弃不转发。
+        dispatch_semaphore_t dropDone = dispatch_semaphore_create(0);
+        __block BOOL dropReceived = NO;
+        [ipFlow setPacketHandler:^(NSData *pkt) {
+            dropReceived = YES;
+            dispatch_semaphore_signal(dropDone);
+        }];
+        NSMutableData *ttl1 = [packet mutableCopy];
+        ((uint8_t *)ttl1.mutableBytes)[8] = 1;
+        [ipFlow sendPacket:ttl1 completion:^(NSError *error) {}];
+        if (dispatch_semaphore_wait(dropDone, dispatch_time(DISPATCH_TIME_NOW,
+                                                            300ull * NSEC_PER_MSEC)) == 0 || dropReceived) {
+            fprintf(stderr, "FAIL TTL=1 packet should be dropped\n");
+            return 2;
+        }
+        printf("PASS connect-ip drops TTL=1 IPv4 packet\n");
 
         dispatch_semaphore_t v6Done = dispatch_semaphore_create(0);
         __block NSData *v6Echo = nil;
@@ -203,12 +236,14 @@ int main(int argc, char **argv) {
         [gLock lock];
         NSData *v6Back = v6Echo;
         [gLock unlock];
-        if (![v6Back isEqualToData:v6]) {
+        NSMutableData *expectedV6 = [v6 mutableCopy];
+        ((uint8_t *)expectedV6.mutableBytes)[7] = 63;
+        if (![v6Back isEqualToData:expectedV6]) {
             fprintf(stderr, "FAIL IPv6 echo mismatch (%lu bytes)\n",
                     (unsigned long)v6Back.length);
             return 2;
         }
-        printf("PASS connect-ip IPv6 datagram echo 58B\n");
+        printf("PASS connect-ip IPv6 datagram echo 58B (HopLimit=63)\n");
 
         __block double rtt = 0;
         dispatch_semaphore_t rttDone = dispatch_semaphore_create(0);

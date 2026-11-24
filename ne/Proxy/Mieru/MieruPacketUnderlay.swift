@@ -166,18 +166,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
     }
 
     func finishSend() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !closed else { return }
-        var header = MieruPacketHeader(protocolType: MieruProtocol.closeSessionRequest,
-                                       sessionID: sessionID, seq: nextSend)
-        header.status = 0
-        nextSend &+= 1
-        let pending = Pending(header: header, payload: Data(), txCount: 1,
-                              txTime: MieruPacketSession.now(),
-                              timeout: MieruPacketSession.initialRTO)
-        // closeSessionRequest 与上游一致：发一次，不重传。
-        try sendPendingLocked(pending)
+        // 半关闭不发双向销毁会话的 closeSessionRequest（遵循 C-2；cancel() 才发关闭）。
     }
 
     func cancel() {
@@ -322,8 +311,8 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
     /// 把 sendQueue 里能塞进窗口的 segment 发出并移入 sendBuf。
     private func flushLocked() throws {
         while !closed && !sendQueue.isEmpty {
-            let window = min(max(remoteWindow, 1), MieruPacketSession.maxSendWindow)
-            if sendBuf.count >= window { return }
+            let window = min(remoteWindow, MieruPacketSession.maxSendWindow)
+            if window <= 0 || sendBuf.count >= window { return }
             var pending = sendQueue.removeFirst()
             pending.txCount = 1
             pending.txTime = MieruPacketSession.now()
@@ -442,7 +431,12 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
                                                seq: header.seq, payload: decoded.payload)
                 drainLocked()
             }
-            do { try sendAckLocked() } catch { failure = error }
+            do {
+                try handleAckLocked(header)
+                try sendAckLocked()
+            } catch {
+                failure = error
+            }
         case MieruProtocol.dataServerToClientLowEntropy:
             // 本客户端在配置阶段拒绝 UDP + lowEntropy；服务端因此不会发低熵下行。
             failure = MieruError.message("不支持的 low-entropy 下行数据段")
@@ -469,6 +463,9 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
         while let incoming = recvBuf.removeValue(forKey: nextRecv) {
             if incoming.protocolType == MieruProtocol.openSessionResponse {
                 established = true
+                if !incoming.payload.isEmpty {
+                    appBuffer.append(incoming.payload)
+                }
                 lock.broadcast()
             } else if incoming.protocolType == MieruProtocol.dataServerToClient {
                 if !incoming.payload.isEmpty {
@@ -485,9 +482,7 @@ final class MieruPacketSession: MieruAppSession, @unchecked Sendable {
         if !sendBuf.isEmpty {
             sendBuf = sendBuf.filter { $0.key >= unAckSeq }
         }
-        if header.windowSize > 0 {
-            remoteWindow = Int(header.windowSize)
-        }
+        remoteWindow = Int(header.windowSize)
         lock.broadcast()
         try flushLocked()
     }
@@ -764,7 +759,7 @@ enum MieruPacketClient {
         session.start()
 
         var request = Data([5, command, 0])
-        request.append(MieruClient.socks5Address(host: targetHost, port: targetPort))
+        request.append(try MieruClient.socks5Address(host: targetHost, port: targetPort))
         do {
             try session.sendOpenRequest(request, timeout: timeout)
             var response = Data()

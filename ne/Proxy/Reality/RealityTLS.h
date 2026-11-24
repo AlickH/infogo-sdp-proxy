@@ -201,6 +201,14 @@ typedef void (^RTLReadCompletion)(NSData * _Nullable data, BOOL eof,
 /// ShadowTLS v1/v2 的 plain 握手期间从 socket 读到的全部原始字节。
 /// v2 用它算第一段 payload 的 8 字节 HMAC-SHA1 前缀（服务端用同样的哈希）。
 @property (nonatomic, readonly, copy, nullable) NSData *plainHandshakeReceivedBytes;
+
+/// ShadowTLS v3 握手期间喂给 readHMAC 的全部 0x17 密文载荷，供上层初始化 ignoreCtx。
+@property (nonatomic, readonly, copy, nullable) NSData *shadowHandshakeHMACInput;
+
+/// 用握手期导出的 TLS 1.3 serverApp 密钥解密一条外部 0x17 记录（供 Restls 校验外源记录）。
+/// 成功时递增 serverApp.seq，将内部记录类型写入 innerType 并返回剥离填充后的明文；
+/// 密钥未就绪或 AEAD MAC 不匹配返回 nil。
+- (nullable NSData *)decryptServerAppRecord:(NSData *)record innerType:(uint8_t *)innerType;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// 发送明文字节（内部按 TLS 记录分片）。completion 在真正写入 socket 后执行。

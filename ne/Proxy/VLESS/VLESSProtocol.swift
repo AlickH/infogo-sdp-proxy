@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -107,20 +108,35 @@ enum V2RayAddress {
 }
 
 enum VLESSUUID {
-    /// 接受带 `-` 的 36 字符写法与 32 位十六进制。
+    /// 接受带 `-` 的 36 字符写法与 32 位十六进制；非标准非空字符串按 RFC 4122 UUIDv5
+    /// （`SHA-1(zeroNamespace + utf8)`，置 version=5、variant=RFC4122）推导，
+    /// 与 Go `uuid.NewV5(uuid.Nil, text)` / mihomo / sing-vmess 一致。
     static func bytes(_ text: String) -> [UInt8]? {
-        let hex = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "-", with: "")
-            .lowercased()
-        guard hex.count == 32 else { return nil }
-        var out: [UInt8] = []
-        var i = hex.startIndex
-        while i < hex.endIndex {
-            let j = hex.index(i, offsetBy: 2)
-            guard let byte = UInt8(hex[i..<j], radix: 16) else { return nil }
-            out.append(byte)
-            i = j
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let hex = trimmed.replacingOccurrences(of: "-", with: "").lowercased()
+        if hex.count == 32 {
+            var out: [UInt8] = []
+            out.reserveCapacity(16)
+            var ok = true
+            var i = hex.startIndex
+            while i < hex.endIndex {
+                let j = hex.index(i, offsetBy: 2)
+                if let byte = UInt8(hex[i..<j], radix: 16) {
+                    out.append(byte)
+                } else {
+                    ok = false
+                    break
+                }
+                i = j
+            }
+            if ok { return out }
         }
+        var material = Data(repeating: 0, count: 16)
+        material.append(contentsOf: trimmed.utf8)
+        var out = Array(Insecure.SHA1.hash(data: material).prefix(16))
+        out[6] = (out[6] & 0x0f) | 0x50
+        out[8] = (out[8] & 0x3f) | 0x80
         return out
     }
 }

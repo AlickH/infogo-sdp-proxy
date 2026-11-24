@@ -177,13 +177,13 @@ struct OVPNClientConfiguration {
         default: throw OVPNError.config("不支持的 proto「\(proto)」，只有 udp / tcp")
         }
 
-        let cipherName = str("cipher") ?? "AES-256-GCM"
+        let cipherName = str("cipher") ?? "AES-128-GCM"
         guard let cipher = OVPNCipher.named(cipherName) else {
             throw OVPNError.config("不支持的 cipher「\(cipherName)」")
         }
         var dataCiphers: [OVPNCipher] = []
         let dataCipherText = str("data-ciphers") ?? str("dataCiphers") ?? ""
-        for raw in list("dataCiphers") + (dataCipherText.isEmpty ? [] : [dataCipherText]) {
+        for raw in list("data-ciphers") + list("dataCiphers") + (dataCipherText.isEmpty ? [] : [dataCipherText]) {
             for part in raw.split(separator: ":") {
                 let name = part.trimmingCharacters(in: .whitespaces)
                 guard let c = OVPNCipher.named(name) else {
@@ -204,7 +204,7 @@ struct OVPNClientConfiguration {
             throw OVPNError.config("不支持的 auth「\(authName)」")
         }
         var compression: OVPNCompression = .none
-        if let comp = str("comp-lzo") {
+        if let comp = str("comp-lzo") ?? str("compLZO") {
             guard let parsed = OVPNCompression.named("comp-lzo \(comp)") else {
                 throw OVPNError.config("不支持的 comp-lzo「\(comp)」（只支持 yes / no / adaptive）")
             }
@@ -791,10 +791,12 @@ final class OVPNControlChannel: @unchecked Sendable {
     private var replayTime: UInt32 = 0
     private var replayHigh: UInt32 = 0
     private var replaySlots = [Bool](repeating: false, count: OVPN.controlReplayWindow)
+    private let isTCP: Bool
 
-    init(transport: OVPNTransport, cryptor: OVPNControlCryptor?) {
+    init(transport: OVPNTransport, cryptor: OVPNControlCryptor?, isTCP: Bool = false) {
         self.transport = transport
         self.cryptor = cryptor
+        self.isTCP = isTCP
         self.localSession = (try? ovpnRandomBytes(OVPN.sessionIDSize)) ?? [UInt8](repeating: 0, count: 8)
     }
 
@@ -885,7 +887,9 @@ final class OVPNControlChannel: @unchecked Sendable {
 
     private func flushAcks() throws {
         guard !ackPending.isEmpty, !remoteSession.isEmpty else { return }
-        let acks = takeAcks(max: OVPN.reliableAckSize)
+        // 无 tls-auth/tls-crypt 时最多发 4 个 ACK（SoftEther 兼容）。
+        let ackLimit = cryptor == nil ? min(4, OVPN.reliableAckSize) : OVPN.reliableAckSize
+        let acks = takeAcks(max: ackLimit)
         var packet = OVPNControlPacket(opcode: .ackV1, keyID: keyID, localSession: localSession)
         packet.ackIDs = acks
         packet.ackRemoteSession = remoteSession
@@ -893,7 +897,7 @@ final class OVPNControlChannel: @unchecked Sendable {
     }
 
     private func retransmitIfNeeded() throws {
-        guard !pending.isEmpty, Date().timeIntervalSince(lastRetransmit) >= 1.0 else { return }
+        guard !isTCP, !pending.isEmpty, Date().timeIntervalSince(lastRetransmit) >= 1.0 else { return }
         lastRetransmit = Date()
         let acks = takeAcks(max: OVPN.controlSendAckMax)
         for packet in pending.values.sorted(by: { $0.messageID < $1.messageID }) {
@@ -950,11 +954,11 @@ final class OVPNControlChannel: @unchecked Sendable {
         }
         let packet = decoded.packet
 
-        if cryptor != nil {
-            guard checkReplay(packetID: decoded.packetID, unixTime: decoded.unixTime) else { return }
-        }
+        // 先校验 localSession 非零、remoteSession 与 keyID，再执行抗重放窗口更新，
+        // 避免伪造/跨会话/错 epoch 包污染 replaySlots。
+        guard packet.localSession.contains(where: { $0 != 0 }) else { return }
 
-        // 首个服务端 reset 决定 remote session id
+        let isSoftReset = packet.opcode == .controlSoftResetV1
         if remoteSession.isEmpty {
             let initial = (packet.opcode == .controlHardResetServerV2 || packet.opcode == .controlHardResetServerV1)
                 && packet.keyID == keyID && packet.messageID == 0
@@ -963,14 +967,29 @@ final class OVPNControlChannel: @unchecked Sendable {
                 terminalError = OVPNError.protocolViolation("服务端使用 key method 1（不支持），需要 OpenVPN 2.4+ 的 key method 2")
                 return
             }
+        } else {
+            guard packet.localSession == remoteSession else { return }
+            if isSoftReset {
+                guard packet.keyID == OVPN.nextKeyID(keyID) else { return }
+            } else {
+                guard packet.keyID == keyID else { return }
+            }
+        }
+
+        if cryptor != nil {
+            guard checkReplay(packetID: decoded.packetID, unixTime: decoded.unixTime) else { return }
+        }
+
+        if remoteSession.isEmpty {
             remoteSession = packet.localSession
         }
-        guard packet.localSession == remoteSession else { return }
 
-        for ack in packet.ackIDs { pending.removeValue(forKey: ack) }
+        if !packet.ackIDs.isEmpty && packet.ackRemoteSession == localSession {
+            for ack in packet.ackIDs { pending.removeValue(forKey: ack) }
+        }
         lastReceive = Date()
 
-        if packet.opcode == .controlSoftResetV1 {
+        if isSoftReset {
             let expected = OVPN.nextKeyID(keyID)
             if packet.keyID == expected && packet.messageID == 0 && pendingSoftReset == nil {
                 var reset = packet
@@ -979,8 +998,6 @@ final class OVPNControlChannel: @unchecked Sendable {
             }
             return
         }
-        // 旧 epoch 的控制包不能喂给新 TLS 会话
-        guard packet.keyID == keyID else { return }
 
         if packet.opcode == .ackV1 {
             return
@@ -1649,7 +1666,8 @@ final class OVPNClient: @unchecked Sendable {
                                       proto: config.proto, net: config.netOptions)
         self.transport = transport
         let cryptor = try config.controlCryptor()
-        let control = OVPNControlChannel(transport: transport, cryptor: cryptor)
+        let control = OVPNControlChannel(transport: transport, cryptor: cryptor,
+                                         isTCP: config.proto == "tcp")
         self.control = control
         transport.onPacket = { [weak self, weak control] raw in
             guard let self, let control else { return }
@@ -1798,7 +1816,8 @@ final class OVPNClient: @unchecked Sendable {
     private func doKeyExchange(tls: OVPNTLSConnection, control: OVPNControlChannel,
                                isRekey: Bool) throws -> OVPNKeyMaterial {
         let tunMTU = max(576, config.mtu ?? 1500)
-        let options = ovpnInstallScriptOptionsString(proto: config.proto, cipher: config.cipher,
+        let occCipher = config.dataCiphers.first ?? config.cipher
+        let options = ovpnInstallScriptOptionsString(proto: config.proto, cipher: occCipher,
                                                      auth: config.auth,
                                                      compression: config.compression,
                                                      tunMTU: tunMTU)

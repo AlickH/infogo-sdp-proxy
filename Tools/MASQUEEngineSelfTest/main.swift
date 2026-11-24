@@ -183,11 +183,26 @@ if packetDone.wait(timeout: .now() + 20) == .timedOut {
 packetLock.lock()
 let echoed = echoedPacket
 packetLock.unlock()
-guard echoed == packet else {
+func ipv4HeaderChecksumValid(_ data: Data) -> Bool {
+    guard data.count >= 20 else { return false }
+    var sum: UInt32 = 0
+    for i in stride(from: 0, to: 20, by: 2) {
+        sum &+= (UInt32(data[i]) << 8) | UInt32(data[i + 1])
+    }
+    while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+    return UInt16(sum & 0xffff) == 0xffff
+}
+guard let echoed,
+      echoed.count == packet.count,
+      echoed[8] == 63,
+      ipv4HeaderChecksumValid(echoed),
+      echoed.prefix(8) == packet.prefix(8),
+      echoed[9] == packet[9],
+      echoed.dropFirst(12) == packet.dropFirst(12) else {
     print("FAIL IP echo mismatch")
     exit(2)
 }
-print("PASS MASQUEEngine deliver → CONNECT-IP → onOutbound 34B")
+print("PASS MASQUEEngine deliver → CONNECT-IP → onOutbound 34B (TTL=63, checksum valid)")
 
 // ── IPv6：同一个 CONNECT-IP 流上承载 IPv6 包（Context ID 0 不变，
 //    载荷就是完整 IPv6 包）。
@@ -226,11 +241,13 @@ if v6Done.wait(timeout: .now() + 20) == .timedOut {
 packetLock.lock()
 let v6Echo = v6Packet
 packetLock.unlock()
-guard v6Echo == v6 else {
+var expectedV6 = v6
+expectedV6[7] = 63
+guard v6Echo == expectedV6 else {
     print("FAIL IPv6 echo mismatch")
     exit(2)
 }
-print("PASS MASQUEEngine IPv6 deliver → CONNECT-IP → onOutbound 58B")
+print("PASS MASQUEEngine IPv6 deliver → CONNECT-IP → onOutbound 58B (HopLimit=63)")
 
 // ── IPv4 分片：合并隧道 utun MTU=1500 时，1280 的 CONNECT-IP 内层 MTU
 //    要求大包在引擎里分片。发一个 3000B 的包，服务端逐片回显，重组校验。

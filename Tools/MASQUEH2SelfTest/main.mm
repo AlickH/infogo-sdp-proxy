@@ -175,12 +175,25 @@ int main(int argc, char **argv) {
         [lock lock];
         NSData *echoed = echoedPacket;
         [lock unlock];
-        if (![echoed isEqualToData:packet]) {
+        BOOL h2V4Valid = (echoed.length == packet.length && echoed.length >= 20);
+        if (h2V4Valid) {
+            const uint8_t *eb = (const uint8_t *)echoed.bytes;
+            const uint8_t *ob = (const uint8_t *)packet.bytes;
+            uint32_t sum = 0;
+            for (int i = 0; i < 20; i += 2) {
+                sum += ((uint32_t)eb[i] << 8) | (uint32_t)eb[i + 1];
+            }
+            while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+            h2V4Valid = ((uint16_t)(~sum) == 0) && (eb[8] == 63) &&
+                        (memcmp(eb, ob, 8) == 0 && eb[9] == ob[9] &&
+                         memcmp(eb + 12, ob + 12, echoed.length - 12) == 0);
+        }
+        if (!h2V4Valid) {
             fprintf(stderr, "FAIL h2 IP echo 不一致 (%lu 字节)\n",
                     (unsigned long)echoed.length);
             return 2;
         }
-        printf("PASS h2 CONNECT-IP 配置 + IP capsule 回显 %luB\n",
+        printf("PASS h2 CONNECT-IP 配置 + IP capsule 回显 %luB (TTL=63, checksum valid)\n",
                (unsigned long)echoed.length);
 
         // 一个最小 IPv6 包（ICMPv6 echo），验证 IPv6 也能走 DATAGRAM capsule。
@@ -224,12 +237,14 @@ int main(int argc, char **argv) {
         [lock lock];
         NSData *v6Back = v6Echo;
         [lock unlock];
-        if (![v6Back isEqualToData:v6]) {
+        NSMutableData *expectedV6 = [v6 mutableCopy];
+        ((uint8_t *)expectedV6.mutableBytes)[7] = 63;
+        if (![v6Back isEqualToData:expectedV6]) {
             fprintf(stderr, "FAIL h2 IPv6 echo 不一致 (%lu 字节)\n",
                     (unsigned long)v6Back.length);
             return 2;
         }
-        printf("PASS h2 CONNECT-IP IPv6 包回显 58B\n");
+        printf("PASS h2 CONNECT-IP IPv6 包回显 58B (HopLimit=63)\n");
 
         __block double rtt = 0;
         dispatch_semaphore_t rttDone = dispatch_semaphore_create(0);

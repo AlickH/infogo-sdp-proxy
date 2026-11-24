@@ -430,7 +430,8 @@ final class MekyaConnection: @unchecked Sendable {
 
     // MARK: 建立
 
-    /// 启动传输层，等第一个 HTTP 200（或传输层失败/超时）后回调。
+    /// 启动传输层并立刻就绪，让首条 mKCP 包马上发出（不再发空 POST 死等 HTTP 200，
+    /// 避免对接 max-write-duration-ms >= 6000 的 mihomo 服务端必超时）。
     func start(completion: @escaping (Error?) -> Void) {
         queue.async { [self] in
             guard !started else { return }
@@ -449,17 +450,7 @@ final class MekyaConnection: @unchecked Sendable {
                 self.queue.async { self.transportDidBecomeReady() }
             }
             transport.start()
-
-            let timeout = DispatchSource.makeTimerSource(queue: queue)
-            timeout.schedule(deadline: .now() + Self.startTimeout)
-            timeout.setEventHandler { [weak self] in
-                guard let self, !self.transportReady, !self.finished else { return }
-                self.fail(MekyaError.transport(
-                    "mekya 服务端在 \(Int(Self.startTimeout)) 秒内没有返回 HTTP 200"
-                        + "（\(self.address)，检查 TLS/servername/skip-cert-verify 与 url）"))
-            }
-            timeout.resume()
-            startTimer = timeout
+            transportDidBecomeReady()
         }
     }
 
@@ -994,8 +985,7 @@ final class MekyaConnection: @unchecked Sendable {
     }
 
     var readFinished: Bool {
-        state == .readyToClose || state == .terminating
-            || state == .terminated || state == .peerTerminating
+        state == .readyToClose || state == .terminating || state == .terminated
     }
 }
 
@@ -1098,9 +1088,8 @@ final class MekyaHTTPSession: @unchecked Sendable {
                                          urlHost: url.host ?? "")
         session = URLSession(configuration: configuration, delegate: delegate,
                              delegateQueue: delegateQueue)
-        // 立刻发一个空 POST：既是连接探针（就绪判定），也让服务端马上有一个
-        // 可以写回下行的响应。
-        post(body: Data())
+        // 不再在启动时先发空 POST 死等 200；首包 mKCP 数据会通过 send() 立即发出，
+        // 空闲轮询负责在无上行数据时拉取下行。
         scheduleIdle()
     }
 
@@ -1190,6 +1179,7 @@ final class MekyaHTTPSession: @unchecked Sendable {
                                  timeoutInterval: requestTimeout)
         request.httpMethod = "POST"
         request.setValue(sessionIDText, forHTTPHeaderField: "X-Session-ID")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.httpBody = body
         let task = session.dataTask(with: request)
         let id = task.taskIdentifier
@@ -1265,8 +1255,13 @@ final class MekyaHTTPSession: @unchecked Sendable {
                     "mekya HTTP 请求被取消：\(error.localizedDescription)（\(urlText)）"))
                 return
             }
-            fail(MekyaError.transport(
-                "mekya HTTP 请求失败：\(error.localizedDescription)（\(urlText)）"))
+            if !ready {
+                fail(MekyaError.transport(
+                    "mekya HTTP 请求失败：\(error.localizedDescription)（\(urlText)）"))
+                return
+            }
+            // 会话已建立后的单次 POST 瞬态网络错误：丢弃该次轮询，让 mKCP 重传与
+            // 后续空闲轮询自愈，不直接杀死整条会话。
             return
         }
         // 正常结束：服务端写回到 max-write-duration / max-write-size 后关闭响应。
@@ -1429,6 +1424,13 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
 
     fileprivate func pumpWrites() {
         guard failure == nil, !closed else { return }
+        if connection.isClosed {
+            let error = MekyaError.closed("mekya 连接已关闭")
+            let writes = pendingWrites
+            pendingWrites = []
+            for write in writes { write.completion(error) }
+            return
+        }
         while var write = pendingWrites.first {
             let available = write.data.count - write.offset
             let count = min(kcp.mss, available)
@@ -1445,8 +1447,6 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
         if finishRequested, pendingWrites.isEmpty {
             finishRequested = false
             sendClosed = true
-            connection.closeWrite()
-            deliverReceive()
         }
     }
 
@@ -1462,7 +1462,7 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
                 completion(failure)
                 return
             }
-            if closed || sendClosed {
+            if closed || sendClosed || connection.isClosed {
                 completion(MekyaError.closed("mekya 流已关闭"))
                 return
             }
@@ -1486,7 +1486,7 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
                 completion(chunk, false, nil)
                 return
             }
-            if closed || sendClosed || connection.readFinished {
+            if closed || connection.readFinished {
                 completion(nil, true, nil)
                 return
             }
@@ -1496,15 +1496,13 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    /// 关闭写侧：mKCP 的 Close 选项会让服务端停止回写，所以后续 `receive`
-    /// 在取完已缓存字节后返回 EOF（与上游 net.Conn.Close 语义一致）。
+    /// 半关闭写侧：mKCP 无独立半关闭帧（Close 会拆除整条双向连接），因此不发
+    /// closeWrite 也不提前让 receive 返回 EOF，只停止接受后续 send。
     func finishSend() {
         queue.async { [self] in
             guard !sendClosed, !closed else { return }
             if pendingWrites.isEmpty {
                 sendClosed = true
-                connection.closeWrite()
-                deliverReceive()
             } else {
                 finishRequested = true
                 pumpWrites()
@@ -1539,7 +1537,7 @@ final class MekyaStream: ProxyStream, @unchecked Sendable {
             completion(chunk, false, nil)
             return
         }
-        if failure != nil || closed || sendClosed || connection.readFinished {
+        if failure != nil || closed || connection.readFinished {
             pendingReceive = nil
             pendingMaximum = 0
             completion(nil, true, failure)

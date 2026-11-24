@@ -308,6 +308,7 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     private let maxEndPaddingLen: Int
     /// 供自检断言最近一次写出的填充长度。
     private(set) var lastWrittenPadding: (prefix: Int, suffix: Int) = (0, 0)
+    private let sendLock = NSLock()
     private var sendSeq: UInt32
     private var closed = false
     private var recvStarted = false
@@ -326,6 +327,8 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     }
 
     func writeApp(_ data: Data) throws {
+        sendLock.lock()
+        defer { sendLock.unlock() }
         var offset = 0
         // low-entropy 会放大载荷（mode 32 翻倍），chunk 取 16KB 保证编码后 < 65535。
         let maxChunk = lowEntropy == nil ? 32 * 1024 : 16 * 1024
@@ -421,15 +424,12 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     }
 
     func finishSend() throws {
-        guard !closed else { return }
-        let meta = MieruMetadata.session(protocol: MieruProtocol.closeSessionRequest,
-                                         sessionID: sessionID, seq: sendSeq,
-                                         payloadLen: 0, suffixLen: 0)
-        sendSeq &+= 1
-        try tcp.send(sendCipher.encrypt(Data(meta.data)))
+        // 半关闭不发双向销毁会话的 closeSessionRequest（遵循 C-2；cancel() 才发关闭）。
     }
 
     private func sendCloseResponse(seq: UInt32) throws {
+        sendLock.lock()
+        defer { sendLock.unlock() }
         let meta = MieruMetadata.session(protocol: MieruProtocol.closeSessionResponse,
                                          sessionID: sessionID, seq: sendSeq,
                                          payloadLen: 0, suffixLen: 0)
@@ -499,6 +499,8 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     }
 
     func sendOpenSession(request: Data) throws {
+        sendLock.lock()
+        defer { sendLock.unlock() }
         let meta = MieruMetadata.session(protocol: MieruProtocol.openSessionRequest,
                                          sessionID: sessionID, seq: 0,
                                          payloadLen: UInt16(request.count), suffixLen: 0)
@@ -508,6 +510,16 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     }
 
     func cancel() {
+        sendLock.lock()
+        if !closed {
+            closed = true
+            let meta = MieruMetadata.session(protocol: MieruProtocol.closeSessionRequest,
+                                             sessionID: sessionID, seq: sendSeq,
+                                             payloadLen: 0, suffixLen: 0)
+            sendSeq &+= 1
+            try? tcp.send(sendCipher.encrypt(Data(meta.data)))
+        }
+        sendLock.unlock()
         tcp.cancel()
     }
 
@@ -569,7 +581,7 @@ enum MieruClient {
                                    sessionID: sessionID, trafficPattern: cfg.trafficPattern)
 
         var request = Data([5, command, 0])
-        request.append(socks5Address(host: targetHost, port: targetPort))
+        request.append(try socks5Address(host: targetHost, port: targetPort))
 
         try session.sendOpenSession(request: request)
 
@@ -583,7 +595,7 @@ enum MieruClient {
                     throw MieruError.message("server rejected session (status \(seg.status))")
                 }
                 if !seg.payload.isEmpty { response.append(seg.payload) }
-            case MieruProtocol.dataServerToClient:
+            case MieruProtocol.dataServerToClient, MieruProtocol.dataServerToClientLowEntropy:
                 response.append(seg.payload)
             case MieruProtocol.closeSessionRequest, MieruProtocol.closeSessionResponse:
                 throw MieruError.message("server closed the session during handshake")
@@ -618,7 +630,7 @@ enum MieruClient {
                                         iterations: 64, keyLen: 32)
     }
 
-    static func socks5Address(host: String, port: UInt16) -> Data {
+    static func socks5Address(host: String, port: UInt16) throws -> Data {
         var out = Data()
         if let v4 = mieruIPv4(host) {
             out.append(1); out.append(contentsOf: v4)
@@ -626,6 +638,9 @@ enum MieruClient {
             out.append(4); out.append(contentsOf: v6)
         } else {
             let bytes = Array(host.utf8)
+            guard bytes.count <= 255 else {
+                throw MieruError.message("mieru 域名长度超过 255 字节：\(bytes.count)")
+            }
             out.append(3); out.append(UInt8(bytes.count)); out.append(contentsOf: bytes)
         }
         out.append(UInt8(port >> 8)); out.append(UInt8(port & 0xff))

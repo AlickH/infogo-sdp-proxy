@@ -18,6 +18,8 @@ final class WGProbe: @unchecked Sendable {
 
     private struct Pending {
         let engine: String
+        let target: String
+        let source: String
         let sent: Date
     }
 
@@ -37,7 +39,7 @@ final class WGProbe: @unchecked Sendable {
         lock.lock()
         nextPort = nextPort >= 42000 ? 41000 : nextPort + 1
         let srcPort = nextPort
-        pending[srcPort] = Pending(engine: engine, sent: Date())
+        pending[srcPort] = Pending(engine: engine, target: target, source: source, sent: Date())
         // 表满时清掉最旧的，避免长时间无响应时无限增长
         if pending.count > 64 {
             let oldest = pending.min { $0.value.sent < $1.value.sent }
@@ -50,12 +52,29 @@ final class WGProbe: @unchecked Sendable {
 
     /// 在解密循环里调用。命中探测回包则记录 RTT 并返回 true（该包不写回应用）。
     func handleReply(_ packet: Data, engine: String) -> Bool {
-        // 回包的目的端口 == 我们探测时用的源端口
-        guard let dstPort = IPPrefix.destinationPort(of: packet) else { return false }
+        // 严格校验 IPv4 TCP 4 元组（源 IP == target、目的 IP == source、源端口 == 9、
+        // 目的端口 == 探测源端口）以及引擎名，避免误吞无关的真实 TCP 包。
+        guard packet.count >= 20 else { return false }
+        let base = packet.startIndex
+        let ver = packet[base] >> 4
+        let ihl = Int(packet[base] & 0x0F) * 4
+        guard ver == 4, ihl >= 20, packet.count >= ihl + 4, packet[base + 9] == 6 else {
+            return false
+        }
+        let srcPort = (UInt16(packet[base + ihl]) << 8) | UInt16(packet[base + ihl + 1])
+        let dstPort = (UInt16(packet[base + ihl + 2]) << 8) | UInt16(packet[base + ihl + 3])
+        guard srcPort == 9 else { return false }
+        let srcIP = "\(packet[base + 12]).\(packet[base + 13]).\(packet[base + 14]).\(packet[base + 15])"
+        let dstIP = "\(packet[base + 16]).\(packet[base + 17]).\(packet[base + 18]).\(packet[base + 19])"
+
         lock.lock()
-        guard let entry = pending.removeValue(forKey: dstPort) else {
+        guard let existing = pending[dstPort],
+              existing.engine == engine,
+              existing.target == srcIP,
+              existing.source == dstIP else {
             lock.unlock(); return false
         }
+        let entry = pending.removeValue(forKey: dstPort)!
         lock.unlock()
 
         let rtt = Date().timeIntervalSince(entry.sent)

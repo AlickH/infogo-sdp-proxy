@@ -24,6 +24,9 @@ enum Mode: String {
     case pendingAlert = "pending-alert"
     case pendingCancel = "pending-cancel"
     case echo
+    case echoProfile = "echo-profile"
+    case multiRecordEOF = "multi-record-eof"
+    case earlyFinishSend = "early-finish-send"
 }
 
 /// RealityTLS.h 里 RTLErrorCode 的 rawValue。头文件由 C 侧提供，Swift 侧
@@ -348,6 +351,166 @@ private func split(_ data: Data, into count: Int) -> [Data] {
     return result
 }
 
+/// 通用 profile + sni 的 TLS 1.3 回显（用于 ChaCha20 / P-384 / PQ 回退 / 空 SNI）。
+private func runEchoProfile(port: UInt16, profile: String, sni: String, size: Int) {
+    startWatchdog(5.0, label: "echo-profile(\(profile))")
+    let actualSNI: String? = (sni == "-") ? "" : sni
+    let stream = RealityTLSStream(host: "127.0.0.1", port: port, sni: actualSNI,
+                                  alpn: ["h2", "http/1.1"], skipVerify: true,
+                                  profile: profile)
+    let body = Data((0..<size).map { UInt8(($0 * 17 + 3) & 0xff) })
+    let sendSem = DispatchSemaphore(value: 0)
+    let sendErr = Box<NSError>()
+    stream.sendBytes(body) { error in
+        sendErr.value = error as NSError?
+        sendSem.signal()
+    }
+    guard sendSem.wait(timeout: .now() + 4.5) == .success else {
+        fail("echo-profile(\(profile))：send 超时")
+    }
+    if let err = sendErr.value {
+        fail("echo-profile(\(profile))：send 失败：\(err.localizedDescription)")
+    }
+    let echoed = Box<Data>()
+    echoed.value = Data()
+    let readErr = Box<NSError>()
+    let readSem = DispatchSemaphore(value: 0)
+    func recv() {
+        stream.receiveMaximumLength(65536) { data, eof, error in
+            if let error {
+                readErr.value = error as NSError?
+                readSem.signal()
+                return
+            }
+            if let data, !data.isEmpty {
+                var cur = echoed.value ?? Data()
+                cur.append(data)
+                echoed.value = cur
+            }
+            if eof || (echoed.value?.count ?? 0) >= body.count {
+                readSem.signal()
+                return
+            }
+            recv()
+        }
+    }
+    recv()
+    _ = readSem.wait(timeout: .now() + 4.5)
+    if let err = readErr.value {
+        fail("echo-profile(\(profile))：读取失败：\(err.localizedDescription)")
+    }
+    guard echoed.value == body else {
+        fail("echo-profile(\(profile))：回显不一致（收到 \(echoed.value?.count ?? 0)B != \(body.count)B）")
+    }
+    stream.cancel()
+    print("PASS echo-profile(\(profile), sni=\(sni))：\(body.count)B 回显一致")
+}
+
+/// 连续多条 TLS 记录后服务端立即 FIN：断言在 eof==true 前读完所有字节。
+private func runMultiRecordEOF(port: UInt16, expectedTotal: Int) {
+    startWatchdog(5.0, label: "multi-record-eof")
+    let stream = makePlainStream(port: port)
+    let sendSem = DispatchSemaphore(value: 0)
+    let sendErr = Box<NSError>()
+    stream.sendBytes(Data("GO".utf8)) { error in
+        sendErr.value = error as NSError?
+        sendSem.signal()
+    }
+    guard sendSem.wait(timeout: .now() + 4.5) == .success, sendErr.value == nil else {
+        fail("multi-record-eof：发送触发字节失败：\(sendErr.value?.localizedDescription ?? "超时")")
+    }
+    // 给服务端一点时间把两条记录 + FIN 一起推进内核接收缓冲，稳定触发单次 recv 收到多条记录 + EOF。
+    Thread.sleep(forTimeInterval: 0.15)
+    let received = Box<Data>()
+    received.value = Data()
+    let readErr = Box<NSError>()
+    let readSem = DispatchSemaphore(value: 0)
+    func recv() {
+        stream.receiveMaximumLength(65536) { data, eof, error in
+            if let error {
+                readErr.value = error as NSError?
+                readSem.signal()
+                return
+            }
+            if let data, !data.isEmpty {
+                var cur = received.value ?? Data()
+                cur.append(data)
+                received.value = cur
+            }
+            if eof {
+                readSem.signal()
+                return
+            }
+            recv()
+        }
+    }
+    recv()
+    _ = readSem.wait(timeout: .now() + 4.5)
+    if let err = readErr.value {
+        fail("multi-record-eof：读取失败：\(err.localizedDescription)")
+    }
+    let got = received.value?.count ?? 0
+    guard got == expectedTotal else {
+        fail("multi-record-eof：收到 \(got)B != 期望 \(expectedTotal)B（提前报 EOF 丢尾包）")
+    }
+    stream.cancel()
+    print("PASS multi-record-eof：连续多记录+FIN 完整读到 \(got)B")
+}
+
+/// 握手完成前调用 sendBytes + finishSend()：断言服务端完整收到数据并回显。
+private func runEarlyFinishSend(port: UInt16) {
+    startWatchdog(5.0, label: "early-finish-send")
+    let stream = makePlainStream(port: port)
+    let body = Data("HELLO_BEFORE_READY_FINISH_SEND".utf8)
+    let sendSem = DispatchSemaphore(value: 0)
+    let sendErr = Box<NSError>()
+    stream.sendBytes(body) { error in
+        sendErr.value = error as NSError?
+        sendSem.signal()
+    }
+    stream.finishSend()
+
+    guard sendSem.wait(timeout: .now() + 4.5) == .success else {
+        fail("early-finish-send：send 超时")
+    }
+    if let err = sendErr.value {
+        fail("early-finish-send：send 失败：\(err.localizedDescription)")
+    }
+    let received = Box<Data>()
+    received.value = Data()
+    let readErr = Box<NSError>()
+    let readSem = DispatchSemaphore(value: 0)
+    func recv() {
+        stream.receiveMaximumLength(65536) { data, eof, error in
+            if let error {
+                readErr.value = error as NSError?
+                readSem.signal()
+                return
+            }
+            if let data, !data.isEmpty {
+                var cur = received.value ?? Data()
+                cur.append(data)
+                received.value = cur
+            }
+            if eof || (received.value?.count ?? 0) >= body.count {
+                readSem.signal()
+                return
+            }
+            recv()
+        }
+    }
+    recv()
+    _ = readSem.wait(timeout: .now() + 4.5)
+    if let err = readErr.value {
+        fail("early-finish-send：读取失败：\(err.localizedDescription)")
+    }
+    guard received.value == body else {
+        fail("early-finish-send：回显不一致（收到 \(received.value?.count ?? 0)B != \(body.count)B）")
+    }
+    stream.cancel()
+    print("PASS early-finish-send：握手前 finishSend 延迟到写排空后执行，完整回显 \(body.count)B")
+}
+
 // ── 入口 ────────────────────────────────────────────────────────────────
 @main
 struct RealityPendingPayloadSelfTest {
@@ -355,7 +518,7 @@ struct RealityPendingPayloadSelfTest {
         setvbuf(stdout, nil, _IONBF, 0)
         let args = CommandLine.arguments
         guard args.count >= 3, let mode = Mode(rawValue: args[1]), let port = UInt16(args[2]) else {
-            print("usage: probe <pending-close|pending-alert|pending-cancel|echo> <port> [size]")
+            print("usage: probe <pending-close|pending-alert|pending-cancel|echo|echo-profile|multi-record-eof|early-finish-send> <port> ...")
             exit(2)
         }
         switch mode {
@@ -373,6 +536,16 @@ struct RealityPendingPayloadSelfTest {
                 fail("echo：size 必须在 1...\(payloadCount * payloadSize) 之间")
             }
             runEcho(port: port, size: size)
+        case .echoProfile:
+            guard args.count >= 6, let size = Int(args[5]) else {
+                fail("usage: probe echo-profile <port> <profile> <sni|-> <size>")
+            }
+            runEchoProfile(port: port, profile: args[3], sni: args[4], size: size)
+        case .multiRecordEOF:
+            let expected = args.count >= 4 ? (Int(args[3]) ?? 1024) : 1024
+            runMultiRecordEOF(port: port, expectedTotal: expected)
+        case .earlyFinishSend:
+            runEarlyFinishSend(port: port)
         }
     }
 }

@@ -25,7 +25,7 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
     static func supports(config: [String: String],
                          maps: [String: [String: String]]) -> Bool {
         guard !(config["server"] ?? "").isEmpty,
-              UInt16(config["port"] ?? "") != nil else { return false }
+              let port = UInt16(config["port"] ?? ""), port > 0 else { return false }
         guard config.bool("tls") else { return true }
         let tls = ProxyTLS.from(config: config, server: config["server"] ?? "",
                                 maps: maps)
@@ -303,7 +303,7 @@ final class GostRelayDialer: ProxyDialer, @unchecked Sendable {
             return
         }
         let session = GostRelayMuxSession(stream: stream, queue: queue)
-        session.openStream(queue: queue) { result in
+        session.openStream(queue: queue, ownsSession: true) { result in
             switch result {
             case .failure(let error):
                 session.close()
@@ -591,9 +591,12 @@ private final class UncheckedBox<T>: @unchecked Sendable {
 final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     private let base: ProxyStream
     private let lock = NSLock()
+    private let writeQueue = DispatchQueue(label: "gost.relay.connect.write")
     private var pendingRequest: Data?
     private var responseChecked = false
     private var failure: Error?
+    private var pendingWrites: [(Data?, ((Error?) -> Void)?)] = []
+    private var writing = false
 
     var onFailure: ((Error) -> Void)?
 
@@ -606,54 +609,94 @@ final class GostRelayConnectStream: ProxyStream, @unchecked Sendable {
     }
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failure = currentFailure() {
-            completion(failure)
-            return
-        }
-        if let request = takeRequest() {
-            var combined = request
-            combined.append(data)
-            base.send(combined, completion: completion)
-        } else {
-            base.send(data, completion: completion)
+        writeQueue.async { [weak self] in
+            guard let self else {
+                completion(DialerError.transport("gost-relay 流已释放"))
+                return
+            }
+            if let failure = self.currentFailure() {
+                completion(failure)
+                return
+            }
+            if let request = self.takeRequest() {
+                var combined = request
+                combined.append(data)
+                self.enqueueWrite(combined, completion: completion)
+            } else {
+                self.enqueueWrite(data, completion: completion)
+            }
         }
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failure = currentFailure() {
-            completion(nil, true, failure)
-            return
-        }
-        if let request = takeRequest() {
-            // 目标先说话（FTP/VNC/MySQL 这类）：请求头必须先单独写出，
-            // 否则服务端永远等不到请求、也就不会回响应头。
-            base.send(request) { [weak self] error in
-                guard let self else {
-                    completion(nil, true, DialerError.transport("gost-relay 流已释放"))
-                    return
+        writeQueue.async { [weak self] in
+            guard let self else {
+                completion(nil, true, DialerError.transport("gost-relay 流已释放"))
+                return
+            }
+            if let failure = self.currentFailure() {
+                completion(nil, true, failure)
+                return
+            }
+            if let request = self.takeRequest() {
+                // 目标先说话（FTP/VNC/MySQL 这类）：请求头必须先单独写出，
+                // 否则服务端永远等不到请求、也就不会回响应头。
+                self.enqueueWrite(request) { [weak self] error in
+                    guard let self else {
+                        completion(nil, true, DialerError.transport("gost-relay 流已释放"))
+                        return
+                    }
+                    if let error {
+                        self.fail(error)
+                        completion(nil, true, error)
+                        return
+                    }
+                    self.readResponseIfNeeded(maximumLength: maximumLength,
+                                              completion: completion)
                 }
-                if let error {
-                    self.fail(error)
-                    completion(nil, true, error)
-                    return
-                }
+            } else {
                 self.readResponseIfNeeded(maximumLength: maximumLength,
                                           completion: completion)
             }
-        } else {
-            readResponseIfNeeded(maximumLength: maximumLength, completion: completion)
         }
     }
 
     func finishSend() {
-        if let request = takeRequest() {
-            base.send(request) { [weak self] error in
-                if let error { self?.fail(error) }
-                self?.base.finishSend()
+        writeQueue.async { [weak self] in
+            guard let self else { return }
+            if let request = self.takeRequest() {
+                self.enqueueWrite(request) { [weak self] error in
+                    if let error { self?.fail(error) }
+                }
+            }
+            self.enqueueWrite(nil, completion: nil)
+        }
+    }
+
+    private func enqueueWrite(_ data: Data?, completion: ((Error?) -> Void)?) {
+        pendingWrites.append((data, completion))
+        if !writing {
+            drainWrites()
+        }
+    }
+
+    private func drainWrites() {
+        guard !pendingWrites.isEmpty else {
+            writing = false
+            return
+        }
+        writing = true
+        let (data, completion) = pendingWrites.removeFirst()
+        if let data {
+            base.send(data) { [weak self] error in
+                completion?(error)
+                self?.writeQueue.async { self?.drainWrites() }
             }
         } else {
             base.finishSend()
+            completion?(nil)
+            drainWrites()
         }
     }
 

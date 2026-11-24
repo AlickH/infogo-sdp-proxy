@@ -83,6 +83,30 @@ struct CUBICSelfTest {
         check("初始窗口不低于 2×MSS", tiny.congestionWindow == 2400,
               "\(tiny.congestionWindow)")
 
+        // 凹区间（elapsed < k）：丢包后首个 ACK 的目标窗口必须严格低于 loss 前的 windowMax，
+        // 不能因为 pow(max(0, elapsed - k), 3) 把凹区间压平而直接冲向 windowMax。
+        let concave = QUICCubicCongestionControl(initialCongestionWindow: 120_000)
+        concave.onRTTUpdate(smoothedRTT: 0.05)
+        concave.onPacketsLost(bytes: 1200, packets: 1, now: 1.0)
+        // loss 后 window = 84_000, windowMax = 120_000, k ≈ 4.22s
+        let afterFirstLoss = concave.congestionWindow
+        concave.onPacketsAcked(ackedBytes: 1200, packets: 1, now: 1.05)
+        // 若凹区间被压平，cubicTarget = 120_000，单次 ACK 增窗 ≈ (120000-84000)*1200/84000 = 514B；
+        // 正确凹区间 elapsed = 0.1s << k = 4.22s，cubicTarget < 87_000，增窗 < 100B。
+        let firstInc = concave.congestionWindow - afterFirstLoss
+        check("凹区间 elapsed < k 增窗平滑（非跳向 windowMax）",
+              firstInc > 0 && firstInc < 200,
+              "inc=\(firstInc) window=\(concave.congestionWindow)")
+
+        // 连续丢包 fast convergence：未恢复到旧 windowMax 时再次丢包，windowMax 应下调而非卡在高位。
+        concave.onPacketsLost(bytes: 1200, packets: 1, now: 2.0)
+        let afterSecondLoss = concave.congestionWindow
+        concave.onPacketsAcked(ackedBytes: 1200, packets: 1, now: 2.05)
+        let secondInc = concave.congestionWindow - afterSecondLoss
+        check("连续丢包 fast convergence 生效",
+              secondInc > 0 && secondInc < 200,
+              "inc=\(secondInc) window=\(concave.congestionWindow)")
+
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }
     }

@@ -252,7 +252,7 @@ func makePayload(_ count: Int) -> Data {
 
 // ── 配置构造 / ECH 证据 ──────────────────────────────────────────────
 
-func dialerConfig(_ options: Options) -> [String: String] {
+func dialerConfig(_ options: Options, udp: Bool = false) -> [String: String] {
     var config: [String: String] = [
         "type": "anytls",
         "server": options.server,
@@ -260,6 +260,7 @@ func dialerConfig(_ options: Options) -> [String: String] {
         "password": options.password,
         "skip-cert-verify": options.skipCertVerify ? "true" : "false",
     ]
+    if udp { config["udp"] = "true" }
     if let sni = options.sni { config["sni"] = sni }
     if !options.clientFingerprint.isEmpty {
         config["client-fingerprint"] = options.clientFingerprint
@@ -330,8 +331,8 @@ func assertEvidence(_ options: Options, label: String) {
 
 // ── 子命令：tcp / udp ────────────────────────────────────────────────
 
-func makeDialer(_ options: Options) -> AnyTLSDialer {
-    let config = dialerConfig(options)
+func makeDialer(_ options: Options, udp: Bool = false) -> AnyTLSDialer {
+    let config = dialerConfig(options, udp: udp)
     let maps = dialerMaps(options)
     guard AnyTLSDialer.supports(config: config, maps: maps) else {
         failTest("supports() 拒绝了该节点配置（config=\(config) maps=\(maps)）")
@@ -392,7 +393,7 @@ func receiveUDP(_ udp: UDPFlowTransport, timeout: TimeInterval)
 }
 
 func runUDP(_ options: Options) -> Never {
-    let dialer = makeDialer(options)
+    let dialer = makeDialer(options, udp: true)
     let queue = DispatchQueue(label: "anytls.ech.udp.\(UUID().uuidString)")
     guard let udp = dialer.udpTransport(host: options.targetHost,
                                         port: options.targetPort,
