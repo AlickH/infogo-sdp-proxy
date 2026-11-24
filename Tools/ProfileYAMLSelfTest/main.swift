@@ -439,14 +439,83 @@ if let mekyaNode = node(mekya, "M") {
     out("FAIL 解析不出 mekya 节点 M"); failures += 1
 }
 
-// MARK: - 结果
+// MARK: - 审计回归：缺失块级嵌套 map / 子 map 不写空父键 / flow 数组 / 0 缩进 / block peers / group interval
 
-if failures > 0 {
-    out("\n\(failures) 项失败")
-    exit(1)
+let auditYaml = """
+proxies:
+- name: ZeroIndentSmux
+  type: vless
+  server: 1.1.1.1
+  port: 443
+  smux:
+    enabled: true
+    protocol: smux
+    brutal-opts:
+      enabled: false
+    max-connections: 4
+  xhttp-opts:
+    headers:
+      Host: cdn.example.com
+    path: /xhttp
+    alpn: [h2, http/1.1]
+- name: BlockWG
+  type: wireguard
+  private-key: PK
+  peers:
+    - server: 1.2.3.4
+      port: 51820
+      public-key: PUB1
+      allowed-ips:
+        - 0.0.0.0/0
+        - ::/0
+      reserved: [1, 2, 3]
+    - server: 5.6.7.8
+      port: 51820
+      public-key: PUB2
+  amnezia-wg-option:
+    header-protection-key: HPK
+- { name: FlowArrays, type: vmess, server: 1.1.1.1, port: 443, h2-opts: { host: [a.com, b.com], path: /h2 }, http-opts: { path: [/p1, /p2], headers: { Host: [h1.com, h2.com] } }, peers: [{ server: 9.9.9.9, allowed-ips: [10.0.0.0/8], reserved: [4, 5, 6] }] }
+proxy-groups:
+- name: AutoG
+  type: url-test
+  interval: 120
+  timeout: 3
+  proxies:
+    - ZeroIndentSmux
+rules:
+- IP-CIDR6,2001:db8::/32,DIRECT
+- MATCH,AutoG
+"""
+let auditProfile = ProfileYAML.parse(auditYaml)
+if let z = auditProfile.proxies.first(where: { $0.name == "ZeroIndentSmux" }) {
+    check("0 缩进 + 块式 smux 解析", z.maps["smux"]?["enabled"] == "true" && z.maps["smux"]?["max-connections"] == "4", "\(z.maps["smux"] ?? [:])")
+    check("smux 子 map 不生成空父键", z.maps["smux"]?["brutal-opts"] == nil && z.maps["smux"]?["brutal-opts.enabled"] == "false", "\(z.maps["smux"] ?? [:])")
+    check("xhttp-opts 子 map 后接同级字段不生成空父键", z.maps["xhttp-opts"]?["headers"] == nil && z.maps["xhttp-opts"]?["headers.Host"] == "cdn.example.com" && z.maps["xhttp-opts"]?["path"] == "/xhttp", "\(z.maps["xhttp-opts"] ?? [:])")
+    check("块级嵌套 map 内行内列表剥离方括号", z.maps["xhttp-opts"]?["alpn"] == "h2,http/1.1", "\(z.maps["xhttp-opts"] ?? [:])")
+} else {
+    out("FAIL 0 缩进代理 ZeroIndentSmux 被丢弃"); failures += 1
 }
-out("\n全部通过")
-
+if let wg = auditProfile.proxies.first(where: { $0.name == "BlockWG" }) {
+    let list = wg.mapLists["peers"] ?? []
+    check("块式 peers 解析出两项", list.count == 2, "\(list)")
+    check("块式 peer 子列表 allowed-ips/reserved 保留", list.first?["allowed-ips"] == "0.0.0.0/0,::/0" && list.first?["reserved"] == "1,2,3", "\(list.first ?? [:])")
+    check("块式 amnezia-wg-option 进 maps", wg.maps["amnezia-wg-option"]?["header-protection-key"] == "HPK", "\(wg.maps)")
+} else {
+    out("FAIL 解析不出 BlockWG"); failures += 1
+}
+if let fa = auditProfile.proxies.first(where: { $0.name == "FlowArrays" }) {
+    check("flow h2-opts.host 数组保留", fa.maps["h2-opts"]?["host"] == "a.com,b.com", "\(fa.maps["h2-opts"] ?? [:])")
+    check("flow http-opts.path/headers.Host 数组保留", fa.maps["http-opts"]?["path"] == "/p1,/p2" && fa.maps["http-opts"]?["headers.Host"] == "h1.com,h2.com", "\(fa.maps["http-opts"] ?? [:])")
+    check("flow 代理 peers mapList 及子数组保留", fa.mapLists["peers"]?.first?["allowed-ips"] == "10.0.0.0/8" && fa.mapLists["peers"]?.first?["reserved"] == "4,5,6", "\(fa.mapLists)")
+} else {
+    out("FAIL 解析不出 FlowArrays"); failures += 1
+}
+if let ag = auditProfile.proxyGroups.first(where: { $0.name == "AutoG" }) {
+    check("0 缩进 proxy-group interval/timeout 生效", ag.interval == 120 && ag.timeout == 3, "interval=\(ag.interval) timeout=\(ag.timeout)")
+} else {
+    out("FAIL 0 缩进策略组 AutoG 被丢弃"); failures += 1
+}
+check("0 缩进 IPv6 规则不截断 rules 段", auditProfile.rules.count == 2 && auditProfile.rules[0] == "IP-CIDR6,2001:db8::/32,DIRECT", "\(auditProfile.rules)")
 
 // MARK: - 重复名：解析保留两项，但 Profile 显式报告
 let dupText = """
@@ -466,3 +535,11 @@ proxy-groups:
 let dup = ProfileYAML.parse(dupText)
 check("重复代理名被识别", dup.duplicateProxyNames == ["A"], "\(dup.duplicateProxyNames)")
 check("重复策略组名被识别", dup.duplicateGroupNames == ["G"], "\(dup.duplicateGroupNames)")
+
+// MARK: - 结果
+
+if failures > 0 {
+    out("\n\(failures) 项失败")
+    exit(1)
+}
+out("\n全部通过")

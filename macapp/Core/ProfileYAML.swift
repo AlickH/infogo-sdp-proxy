@@ -17,6 +17,13 @@ enum ProfileYAML {
         "http-opts", "xhttp-opts", "h2-opts", "httpupgrade-opts", "plugin-opts",
         "ech-opts", "realm-opts", "mkcp-opts", "kcp-opts", "mekya-opts",
         "restls-opts", "shadow-tls-opts", "jls-opts", "tlsmirror-opts", "obfs-opts",
+        "smux", "httpmask", "headers", "ip-stack", "amnezia-wg-option",
+        "ss-opts", "ws-headers", "peer-info", "mux",
+    ]
+
+    /// 块式 map 列表的键（`peers:` / `orbit:`），每项本身是一个子映射。
+    private static let mapListKeys: Set<String> = [
+        "peers", "orbit",
     ]
 
     // MARK: - 读
@@ -33,16 +40,24 @@ enum ProfileYAML {
         var nestedKey: String?
         var nestedIndent = 0
         var nestedMap: [String: String] = [:]
-        /// 嵌套 map 里**再一层** map 的键，如 ws-opts 里的 headers。
+        /// 嵌套 map 里**再一层或多层** map 的键栈，如 ws-opts.headers 或
+        /// xhttp-opts.download-settings.reality-opts。
         ///
         /// 值是扁平 key（`headers.Host`），因为 `Profile.Proxy.maps` 只有两层；
-        /// 这个编码由 `flattenNestedMap` / `serialize` 负责还原。
-        var nestedSubKey: String?
-        var nestedSubIndent = 0
+        /// 这个编码由 `FlowMap` 负责还原。
+        var nestedSubStack: [(key: String, indent: Int)] = []
         /// 嵌套 map 里的块列表（如 realm-opts.stun-servers 写成 `- a`）。
         /// 取值压成逗号串存进 maps（maps 只有两层、值为字符串）。
         var nestedListKey: String?
         var nestedListValues: [String] = []
+        /// 块式 map 列表（如 wireguard `peers:`、zerotier `orbit:`）。
+        var mapListKey: String?
+        var mapListIndent = 0
+        var mapListItemIndent: Int?
+        var mapListItems: [[String: Any]] = []
+        var mapListCurrent: [String: Any] = [:]
+        var mapListSubKey: String?
+        var mapListSubValues: [String] = []
         var providerName = ""
         /// provider 直接子层级的缩进，用于排除 health-check 等嵌套子块里的同名字段
         var providerFieldIndent: Int? = nil
@@ -53,33 +68,69 @@ enum ProfileYAML {
         var subRuleName = ""
         var subRuleNames = Set<String>()
 
+        func currentNestedPrefix() -> String {
+            nestedSubStack.map(\.key).joined(separator: ".")
+        }
+
         func flushNestedList() {
             if let listKey = nestedListKey, !nestedListValues.isEmpty {
                 nestedMap[listKey] = nestedListValues.joined(separator: ",")
-                // 列表已经消费完这个子键，后续空值补写不能再把它覆盖成 ""。
-                if nestedSubKey == listKey { nestedSubKey = nil }
             }
             nestedListKey = nil
             nestedListValues = []
         }
 
+        /// 退出缩进 >= indent 的所有子 map 层级；仅在该键下没有任何子键/列表值时
+        /// 才保留空串（例如 `short-id:` 后无值），避免为已有子键的父 map（如
+        /// `headers:`、`kcp:`）写入多余的 `""` 键。
+        func popNestedSub(to indent: Int) {
+            while let top = nestedSubStack.last, indent <= top.indent {
+                let popped = nestedSubStack.removeLast()
+                let parentPrefix = currentNestedPrefix()
+                let fullKey = parentPrefix.isEmpty ? popped.key : "\(parentPrefix).\(popped.key)"
+                if !nestedMap.keys.contains(where: { $0 == fullKey || $0.hasPrefix(fullKey + ".") }) {
+                    nestedMap[fullKey] = ""
+                }
+            }
+        }
+
         func flushNested() {
             flushNestedList()
-            // 块末尾的空值（`short-id:` 后面没有值）也要保留成空串，
-            // 不能因为它是「可能的下一层 map 开头」就丢掉；但如果它下面
-            // 确实有子键（`headers.Host`），就不再补一个空 key。
-            if let sub = nestedSubKey,
-               !nestedMap.keys.contains(where: { $0.hasPrefix(sub + ".") }) {
-                nestedMap[sub] = ""
-            }
+            popNestedSub(to: Int.min)
             if let key = nestedKey, !nestedMap.isEmpty {
                 current[key] = nestedMap
             }
             nestedKey = nil
             nestedMap = [:]
-            nestedSubKey = nil
+            nestedSubStack = []
             nestedListKey = nil
             nestedListValues = []
+        }
+
+        func flushMapListSub() {
+            if let sub = mapListSubKey, !mapListSubValues.isEmpty {
+                mapListCurrent[sub] = mapListSubValues
+            }
+            mapListSubKey = nil
+            mapListSubValues = []
+        }
+
+        func flushMapList() {
+            flushMapListSub()
+            if !mapListCurrent.isEmpty {
+                mapListItems.append(mapListCurrent)
+                mapListCurrent = [:]
+            }
+            if let key = mapListKey, !mapListItems.isEmpty {
+                current[key] = mapListItems
+            }
+            mapListKey = nil
+            mapListIndent = 0
+            mapListItemIndent = nil
+            mapListItems = []
+            mapListCurrent = [:]
+            mapListSubKey = nil
+            mapListSubValues = []
         }
 
         /// 把正在收集的列表挂到当前条目上。
@@ -99,6 +150,7 @@ enum ProfileYAML {
 
         func flush() {
             flushNested()
+            flushMapList()
             flushList()
             if !current.isEmpty {
                 append(item: current, to: &profile, section: section)
@@ -120,15 +172,16 @@ enum ProfileYAML {
 
             let indent = line.prefix { $0 == " " }.count
 
-            // 顶层键
-            if indent == 0, trimmed.hasSuffix(":") {
+            // 顶层键（0 缩进的 `- ` 列表项属于当前段，不能清空 section）
+            let isSeqItem = trimmed.hasPrefix("- ") || trimmed == "-"
+            if indent == 0, !isSeqItem, trimmed.hasSuffix(":") {
                 flush()
                 section = String(trimmed.dropLast()).lowercased()
                 // 每个顶层段的条目缩进可能不同，进入新段时重新探测
                 itemIndent = nil
                 continue
             }
-            if indent == 0, let colon = trimmed.firstIndex(of: ":") {
+            if indent == 0, !isSeqItem, let colon = trimmed.firstIndex(of: ":") {
                 // 顶层的其他标量键（port / mode 等）忽略，但不算错误
                 flush()
                 section = ""
@@ -288,6 +341,54 @@ enum ProfileYAML {
                 // 于是 6 个组被解析成 18 个，而且 use 字段永远为空。
                 let isNewItem = trimmed.hasPrefix("- ")
                     && (itemIndent == nil || indent <= itemIndent!)
+                if mapListKey != nil {
+                    if isNewItem || indent <= mapListIndent {
+                        flushMapList()
+                    } else if trimmed.hasPrefix("- ") {
+                        let rest = String(trimmed.dropFirst(2))
+                        if mapListItemIndent == nil || indent <= mapListItemIndent! {
+                            flushMapListSub()
+                            if !mapListCurrent.isEmpty {
+                                mapListItems.append(mapListCurrent)
+                                mapListCurrent = [:]
+                            }
+                            if mapListItemIndent == nil { mapListItemIndent = indent }
+                            if rest.hasPrefix("{") {
+                                mapListCurrent = parseFlowMap(rest)
+                            } else if let colon = rest.firstIndex(of: ":") {
+                                let k = String(rest[..<colon]).trimmingCharacters(in: .whitespaces)
+                                let v = String(rest[rest.index(after: colon)...])
+                                    .trimmingCharacters(in: .whitespaces)
+                                if v.isEmpty {
+                                    mapListSubKey = k
+                                    mapListSubValues = []
+                                } else if v.hasPrefix("[") {
+                                    mapListCurrent[k] = parseFlowList(v)
+                                } else {
+                                    mapListCurrent[k] = unquote(v)
+                                }
+                            }
+                        } else {
+                            // 子列表（如 peer 内的 allowed-ips / reserved）
+                            mapListSubValues.append(unquote(rest))
+                        }
+                        continue
+                    } else if let colon = trimmed.firstIndex(of: ":") {
+                        flushMapListSub()
+                        let k = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
+                        let v = String(trimmed[trimmed.index(after: colon)...])
+                            .trimmingCharacters(in: .whitespaces)
+                        if v.isEmpty {
+                            mapListSubKey = k
+                            mapListSubValues = []
+                        } else if v.hasPrefix("[") {
+                            mapListCurrent[k] = parseFlowList(v)
+                        } else {
+                            mapListCurrent[k] = unquote(v)
+                        }
+                        continue
+                    }
+                }
                 if nestedKey != nil {
                     // 嵌套 map 里的块列表：
                     //   realm-opts:
@@ -297,12 +398,13 @@ enum ProfileYAML {
                     if trimmed.hasPrefix("- "), indent > nestedIndent {
                         let value = unquote(String(trimmed.dropFirst(2)))
                         let listKey: String
-                        if let sub = nestedSubKey, indent > nestedSubIndent {
-                            listKey = sub
+                        if let top = nestedSubStack.last, indent > top.indent {
+                            listKey = currentNestedPrefix()
                         } else {
                             listKey = nestedKey ?? ""
                         }
                         if nestedListKey != listKey {
+                            flushNestedList()
                             nestedListKey = listKey
                             nestedListValues = []
                         }
@@ -313,39 +415,31 @@ enum ProfileYAML {
                         flushNested()
                     } else if indent > nestedIndent,
                               let colon = trimmed.firstIndex(of: ":") {
-                        if indent <= nestedSubIndent { flushNestedList() }
+                        if let top = nestedSubStack.last, indent <= top.indent {
+                            flushNestedList()
+                            popNestedSub(to: indent)
+                        }
                         let k = String(trimmed[..<colon]).trimmingCharacters(in: .whitespaces)
                         let v = String(trimmed[trimmed.index(after: colon)...])
                             .trimmingCharacters(in: .whitespaces)
-                        // 多层缩进：ws-opts 下面还有 headers 这样的 map。
-                        // 值落成扁平 key `headers.Host`（maps 只有两层）。
+                        let prefix = currentNestedPrefix()
+                        let fullKey = prefix.isEmpty ? k : "\(prefix).\(k)"
+                        // 多层缩进：ws-opts.headers / xhttp-opts.download-settings.reality-opts
+                        // 值落成扁平 key（`headers.Host`）。
                         if v.isEmpty {
-                            // 可能是更深的 map 开头（headers:），也可能是空值
-                            // （short-id:）；先记下来，下一次缩进判断。
-                            if let sub = nestedSubKey, indent <= nestedSubIndent {
-                                nestedMap[sub] = ""
-                                nestedSubKey = nil
-                            }
-                            nestedSubKey = k
-                            nestedSubIndent = indent
+                            nestedSubStack.append((key: k, indent: indent))
                         } else if v.hasPrefix("{") {
-                            // `headers: { Host: a, X-Foo: b }`
-                            if let sub = nestedSubKey, indent <= nestedSubIndent {
-                                nestedMap[sub] = ""
-                                nestedSubKey = nil
-                            }
                             let flattened = FlowMap.flatten(parseFlowMap(v))
                             for (sub, value) in flattened {
-                                nestedMap["\(k).\(sub)"] = value
+                                nestedMap["\(fullKey).\(sub)"] = value
                             }
-                        } else if let sub = nestedSubKey, indent > nestedSubIndent {
-                            nestedMap["\(sub).\(k)"] = unquote(v)
+                        } else if v.hasPrefix("[") {
+                            let items = parseFlowList(v)
+                            if !items.isEmpty {
+                                nestedMap[fullKey] = items.joined(separator: ",")
+                            }
                         } else {
-                            if let sub = nestedSubKey, indent <= nestedSubIndent {
-                                nestedMap[sub] = ""
-                                nestedSubKey = nil
-                            }
-                            nestedMap[k] = unquote(v)
+                            nestedMap[fullKey] = unquote(v)
                         }
                         continue
                     }
@@ -358,6 +452,7 @@ enum ProfileYAML {
                           itemIndent == nil || indent <= itemIndent! {
                     if itemIndent == nil { itemIndent = indent }
                     flushNested()
+                    flushMapList()
                     flush()
                     let rest = String(trimmed.dropFirst(2))
                     if rest.hasPrefix("{") {
@@ -379,14 +474,20 @@ enum ProfileYAML {
                     let v = String(trimmed[trimmed.index(after: colon)...])
                         .trimmingCharacters(in: .whitespaces)
                     if v.isEmpty {
-                        // 后面跟的是块列表（如 proxies: / use:）或块式
-                        // opts map（reality-opts: 换行 public-key: ...）。
+                        // 后面跟的是块列表（如 proxies: / use:）、块式 map 列表（peers: / orbit:）
+                        // 或块式 opts map（reality-opts: 换行 public-key: ...）。
                         // 只记录 key，条目继续收集，等真正换条目时再提交。
                         flushList()
                         if Self.nestedMapKeys.contains(k) {
                             nestedKey = k
                             nestedIndent = indent
                             nestedMap = [:]
+                        } else if section == "proxies", Self.mapListKeys.contains(k) {
+                            mapListKey = k
+                            mapListIndent = indent
+                            mapListItemIndent = nil
+                            mapListItems = []
+                            mapListCurrent = [:]
                         } else {
                             currentKey = k
                         }
@@ -397,16 +498,12 @@ enum ProfileYAML {
                         current[k] = parseFlowMapList(v)
                     } else if v.hasPrefix("{") {
                         // 行内 map：`reality-opts: { public-key: x, short-id: y }`。
-                        // 序列化就是这么写的（见 serialize 的 maps 段），不认
-                        // 这种写法的话「序列化 → 解析」一次就把 map 降级成
-                        // 一个字符串字段，REALITY 节点的 public-key 会全丢。
                         flushList()
                         current[k] = parseFlowMap(v)
                     } else if v.hasPrefix("[") {
                         // 行内列表 [a, b]
-                        let inner = v.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-                        current[k] = inner.split(separator: ",")
-                            .map { unquote($0.trimmingCharacters(in: .whitespaces)) }
+                        flushList()
+                        current[k] = parseFlowList(v)
                     } else {
                         flushList()
                         current[k] = unquote(v)
@@ -450,10 +547,17 @@ enum ProfileYAML {
                     let sub = FlowMap.flatten(nested)
                     if !sub.isEmpty { maps[k] = sub }
                 } else if let list = v as? [[String: Any]] {
-                    // map 列表（如 wireguard 的多个 peers）
+                    // map 列表（如 wireguard 的多个 peers、zerotier 的 orbit）
                     let sub = list.map { m -> [String: String] in
                         var out: [String: String] = [:]
-                        for (nk, nv) in m { if let ns = nv as? String { out[nk] = ns } }
+                        for (nk, nv) in m {
+                            if let ns = nv as? String {
+                                out[nk] = ns
+                            } else if let nl = nv as? [String] {
+                                let joined = nl.joined(separator: ",")
+                                if !joined.isEmpty { out[nk] = joined }
+                            }
+                        }
                         return out
                     }.filter { !$0.isEmpty }
                     if !sub.isEmpty { mapLists[k] = sub }
@@ -470,8 +574,12 @@ enum ProfileYAML {
             let filter = (item["filter"] as? String) ?? ""
             let exclude = (item["exclude-filter"] as? String) ?? ""
             let testURL = (item["url"] as? String) ?? (item["test-url"] as? String) ?? ""
-            let interval = (item["interval"] as? Int) ?? 300
-            let timeout = (item["timeout"] as? Int) ?? 5
+            let interval = (item["interval"] as? Int)
+                ?? (item["interval"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                ?? 300
+            let timeout = (item["timeout"] as? Int)
+                ?? (item["timeout"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                ?? 5
             let underlying = (item["underlying-proxy"] as? String) ?? ""
             let dialer = (item["dialer-proxy"] as? String) ?? ""
             profile.proxyGroups.append(.init(name: name, type: type,
@@ -549,12 +657,13 @@ enum ProfileYAML {
                 // 嵌套 map：reality-opts / ws-opts / grpc-opts 长这样
                 out[k] = parseFlowMap(v, depth: depth + 1)
             } else if v.hasPrefix("[") {
-                // 行内列表：`alpn: [h2, http/1.1]`
-                //
-                // 必须还原成数组。当成标量存进去的话，下游按逗号切分得到的是
-                // `"[h2"` 与 `"http/1.1]"`——两个不存在的 ALPN 标识，握手时
-                // 协商不出任何协议。
-                out[k] = parseFlowList(v)
+                // 行内列表：`alpn: [h2, http/1.1]` 或 map 列表 `peers: [{...}]`
+                let inner = v.dropFirst().trimmingCharacters(in: .whitespaces)
+                if inner.hasPrefix("{") {
+                    out[k] = parseFlowMapList(v)
+                } else {
+                    out[k] = parseFlowList(v)
+                }
             } else {
                 out[k] = unquote(v)
             }
@@ -658,6 +767,9 @@ enum ProfileYAML {
                 let name = prefix.isEmpty ? key : "\(prefix).\(key)"
                 if let scalar = value as? String {
                     out[name] = scalar
+                } else if let list = value as? [String] {
+                    let joined = list.joined(separator: ",")
+                    if !joined.isEmpty { out[name] = joined }
                 } else if let sub = value as? [String: Any] {
                     for (k, v) in flatten(sub, prefix: name, depth: depth + 1) {
                         out[k] = v

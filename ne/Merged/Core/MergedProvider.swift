@@ -1874,9 +1874,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // snell / hysteria / hysteria2 / tuic / ssh / anytls / masque /
         // trusttunnel 等。`https` / `socks5-tls` 由各自 dialer 处理。
         // 不在这里放没有原生实现的类型——那样注册会明确失败。
-        case "http", "https", "socks5", "socks5-tls", "shadowsocks",
-             "trojan", "vmess", "vless", "ss", "ssr",
-             "snell", "hysteria", "hysteria2", "tuic", "ssh", "anytls",
+        case "http", "https", "socks5", "socks5-tls", "socks", "shadowsocks",
+             "trojan", "vmess", "vless", "ss", "ssr", "shadowsocksr",
+             "snell", "hysteria", "hysteria2", "hy2", "tuic", "ssh", "anytls",
              "masque", "trusttunnel", "shadowquic", "mieru", "sudoku",
              "gost-relay":
             return type.lowercased()

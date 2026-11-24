@@ -185,8 +185,8 @@ final class DialerRegistry: @unchecked Sendable {
 
     private let lock = NSLock()
     private var dialers: [String: ProxyDialer] = [:]
-    /// 策略 → 节点服务器地址与类型，供测速直接握手用。
-    private var servers: [String: (host: String, port: UInt16, type: String)] = [:]
+    /// 策略 → 节点服务器地址、类型与是否纯 UDP 传输，供测速直接握手用。
+    private var servers: [String: (host: String, port: UInt16, type: String, udpOnly: Bool)] = [:]
     /// 策略名（含策略组名）→ 具体节点的解析器，由 MergedProvider 注入。
     ///
     /// 组的选择随延迟/用户手动选择变化，只能在连接时解析；注册阶段展开会用
@@ -309,11 +309,31 @@ final class DialerRegistry: @unchecked Sendable {
             d = ChainedProxyDialer(inner: base, target: chainTarget,
                                    name: policy, source: chainSource)
         }
+        let lowerType = type.lowercased()
+        let isUDPOnly: Bool = {
+            if ["hysteria", "hysteria2", "hy2", "tuic", "shadowquic", "masque"].contains(lowerType) {
+                return true
+            }
+            if lowerType == "trusttunnel", cfg.bool("quic") { return true }
+            if lowerType == "mieru", (cfg["transport"] ?? "").lowercased() == "udp" { return true }
+            let net = (cfg["network"] ?? "").lowercased()
+            if net == "mkcp" || net == "kcp" { return true }
+            if (cfg["plugin"] ?? "").lowercased() == "kcptun" { return true }
+            return false
+        }()
+        let serverInfo: (host: String, port: UInt16, type: String, udpOnly: Bool)?
         if let host = cfg["server"] ?? cfg["endpoint"] ?? cfg["host"], !host.isEmpty,
            let port = UInt16(cfg["port"] ?? "") {
-            servers[policy] = (host, port, type.lowercased())
+            serverInfo = (host, port, lowerType, isUDPOnly)
+        } else {
+            serverInfo = nil
         }
         lock.lock()
+        if let serverInfo {
+            servers[policy] = serverInfo
+        } else {
+            servers.removeValue(forKey: policy)
+        }
         dialers[policy] = d
         rejections.removeValue(forKey: policy)
         chainRejections.removeValue(forKey: policy)
@@ -447,6 +467,7 @@ final class DialerRegistry: @unchecked Sendable {
     func unregister(policy: String) {
         lock.lock()
         dialers.removeValue(forKey: policy)
+        servers.removeValue(forKey: policy)
         rejections.removeValue(forKey: policy)
         chainRejections.removeValue(forKey: policy)
         lock.unlock()
@@ -471,8 +492,10 @@ final class DialerRegistry: @unchecked Sendable {
         // 美国节点连国内解析出的 IP 要跨太平洋，数值直接翻倍；订阅自带的
         // test-host 又把目标指到苹果 CDN，测出来和实际体验完全对不上。
         // QUIC 系（hy2/tuic）没有 TCP 端口，仍走代理拨号。
-        let udpOnly: Set<String> = ["hysteria2", "hy2", "tuic"]
-        if let s = servers[policy], !udpOnly.contains(s.type) {
+        lock.lock()
+        let serverInfo = servers[policy]
+        lock.unlock()
+        if let s = serverInfo, !s.udpOnly {
             return tcpProbe(host: s.host, port: s.port,
                             timeout: timeout, completion: completion)
         }
