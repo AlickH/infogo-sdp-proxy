@@ -145,6 +145,11 @@ static BOOL BTLVerifyChain(STACK_OF(X509) *certs, X509 *rootOverride,
             if (errorOut) { *errorOut = @"X509_STORE_CTX_init 失败"; }
             break;
         }
+        if (rootOverride != NULL) {
+            // 允许 pin 非自签名的中间 CA 作为信任锚（与 Go crypto/x509 Roots 语义一致）
+            X509_VERIFY_PARAM_set_flags(X509_STORE_CTX_get0_param(ctx),
+                                        X509_V_FLAG_PARTIAL_CHAIN);
+        }
         if (!BTLSetVerifyName(X509_STORE_CTX_get0_param(ctx), name)) {
             if (errorOut) { *errorOut = @"设置证书名字校验参数失败"; }
             break;
@@ -610,9 +615,11 @@ static int BTLAcceptAllVerifyCallback(int preverifyOK, X509_STORE_CTX *ctx) {
             return NO;
         }
         if (matched == 0) { return YES; }
-        // 命中中间/根证书：以它为信任根再验一次链（mihomo 同语义）。
+        // 命中中间/根证书：以它为信任根再验一次链（mihomo 同语义：未设 name-cert-verify 时回退 _serverName）。
         NSString *reason = nil;
-        NSString *name = _nameCertVerify.length > 0 ? _nameCertVerify : nil;
+        NSString *name = _nameCertVerify.length > 0
+            ? _nameCertVerify
+            : (_serverName.length > 0 ? _serverName : nil);
         if (!BTLVerifyChain(certs, sk_X509_value(certs, matched), name, &reason)) {
             if (error) {
                 *error = BTLError(BoringTLSErrorCertificate,

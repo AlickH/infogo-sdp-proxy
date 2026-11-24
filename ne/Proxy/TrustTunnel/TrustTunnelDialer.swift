@@ -203,6 +203,17 @@ final class TrustTunnelDialer: ProxyDialer, @unchecked Sendable {
             }
             return (ech, true, nil, nil)
         }
+        // TrustTunnel 默认 H2/H3 路径尚未接入 mTLS / fingerprint pinning / name-cert-verify，
+        // 遵循 C-6 明确拒绝，避免静默忽略安全修饰器。
+        let unsupportedTLSKeys = ["certificate", "private-key", "fingerprint",
+                                  "name-cert-verify"]
+        if let key = unsupportedTLSKeys.first(where: {
+            !(config[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+        }) {
+            return (ech, false, nil,
+                    "trusttunnel 尚未接入 \(key) TLS 修饰器（拒绝静默忽略）")
+        }
         guard !quic, let list = ech.configList else {
             return (ech, false, nil, nil)
         }

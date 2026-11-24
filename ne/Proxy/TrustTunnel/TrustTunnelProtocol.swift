@@ -28,13 +28,11 @@ enum TrustTunnelProtocol {
     /// 这里不能出现任何以 `:` 开头的字段（RFC 9113 只允许一个伪头）。
     static func extraConnectHeaders(username: String, password: String,
                                     userAgent: String) -> [(String, String)] {
-        var headers: [(String, String)] = [("user-agent", userAgent)]
-        if !username.isEmpty || !password.isEmpty {
-            headers.append(("proxy-authorization",
-                            basicAuthorization(username: username,
-                                               password: password)))
-        }
-        return headers
+        return [
+            ("user-agent", userAgent),
+            ("proxy-authorization",
+             basicAuthorization(username: username, password: password)),
+        ]
     }
 
     /// 完整 CONNECT 头，仅用于自检验证「伪头恰好各一次」。

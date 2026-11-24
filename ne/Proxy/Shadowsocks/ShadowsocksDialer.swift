@@ -162,8 +162,10 @@ final class ShadowsocksDialer: ProxyDialer, @unchecked Sendable {
             let host = (opts["host"] ?? opts["sni"] ?? "")
                 .trimmingCharacters(in: .whitespaces)
             let password = opts["password"] ?? ""
-            guard !host.isEmpty, !password.isEmpty else {
-                return .unsupported("shadow-tls 需要 host 与 password")
+            guard !host.isEmpty, (version == 1 || !password.isEmpty) else {
+                return .unsupported(version == 1
+                    ? "shadow-tls 需要 host"
+                    : "shadow-tls v\(version) 需要 host 与 password")
             }
             // skip=false 时由 ShadowTLS 的 plain TLS 握手校验证书链 + SNI 主机名
             // （链用系统信任链、签名用证书公钥，见 RealityTLS.mm plain 模式）。

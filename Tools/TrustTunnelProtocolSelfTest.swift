@@ -53,6 +53,10 @@ struct TrustTunnelProtocolSelfTest {
         check("extra auth",
               extra.first { $0.0 == "proxy-authorization" }?.1
               == TrustTunnelProtocol.basicAuthorization(username: "u", password: "p"))
+        let emptyAuth = TrustTunnelProtocol.extraConnectHeaders(
+            username: "", password: "", userAgent: "macOS SDP")
+        check("empty auth sends Basic Og==",
+              emptyAuth.first { $0.0 == "proxy-authorization" }?.1 == "Basic Og==")
 
         // 最终 CONNECT 头：伪头各恰好一次，且没有 :scheme/:path。
         let final = TrustTunnelProtocol.finalConnectHeaders(

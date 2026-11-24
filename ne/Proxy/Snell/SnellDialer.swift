@@ -1565,8 +1565,10 @@ final class SnellDialer: ProxyDialer, @unchecked Sendable {
         }
         let host = (opts["host"] ?? opts["sni"] ?? "").trimmingCharacters(in: .whitespaces)
         let password = opts["password"] ?? ""
-        guard !host.isEmpty, !password.isEmpty else {
-            return "snell shadow-tls 需要 host 与 password"
+        guard !host.isEmpty, (version == 1 || !password.isEmpty) else {
+            return version == 1
+                ? "snell shadow-tls 需要 host"
+                : "snell shadow-tls v\(version) 需要 host 与 password"
         }
         // skip=false 时 ShadowTLS plain TLS 会校验证书链 + SNI 主机名。
         return nil

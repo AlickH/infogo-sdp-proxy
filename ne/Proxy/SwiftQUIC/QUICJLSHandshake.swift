@@ -453,17 +453,22 @@ final class QUICJLSHandshakeProvider: QUICHandshakeProvider {
             var reader = TLSReader(Array(raw.dropFirst(4)))
             let algorithm = try reader.u16()
             let signature = try reader.bytes(Int(try reader.u16()))
-            let hash = SHA256.hash(data: transcript)
-            var content = Data(repeating: 0x20, count: 64)
-            content.append(Data("TLS 1.3, server CertificateVerify".utf8))
-            content.append(0)
-            content.append(Data(hash))
-            var error: NSError?
-            guard QUICVerifyCertificateSignature(
-                peerCertificateChain[0], Data(signature), content,
-                algorithm, &error) else {
-                throw QUICJLSError.authentication(
-                    error?.localizedDescription ?? "CertificateVerify 签名校验失败")
+            // JLS 协议语义（jls-tls handshake_client_tls13.go:663-668）：
+            // 仅当 ServerHello 32B AES-256-GCM JLS MAC 已验证通过（jlsAuthenticated == true）
+            // 时跳过 CertificateVerify 验签（伪装证书无服务端私钥），后续仍强制校验 Finished MAC。
+            if !jlsAuthenticated {
+                let hash = SHA256.hash(data: transcript)
+                var content = Data(repeating: 0x20, count: 64)
+                content.append(Data("TLS 1.3, server CertificateVerify".utf8))
+                content.append(0)
+                content.append(Data(hash))
+                var error: NSError?
+                guard QUICVerifyCertificateSignature(
+                    peerCertificateChain[0], Data(signature), content,
+                    algorithm, &error) else {
+                    throw QUICJLSError.authentication(
+                        error?.localizedDescription ?? "CertificateVerify 签名校验失败")
+                }
             }
             transcript.append(raw)
         case 20:  // Finished

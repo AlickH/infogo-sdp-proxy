@@ -226,7 +226,7 @@ final class EasyTierEngine: TunnelEngine, @unchecked Sendable {
     private func makeConfiguration(_ config: [String: Any]) -> MeshEngineConfiguration? {
         let networkName = Self.string(config, "networkName", "network-name") ?? ""
         let networkSecret = Self.string(config, "networkSecret", "network-secret") ?? ""
-        guard !networkName.isEmpty, !networkSecret.isEmpty else { return nil }
+        guard !networkName.isEmpty else { return nil }
 
         var virtualIPv4 = Self.string(config, "virtualIPv4", "virtual-ipv4", "ipv4")
         if virtualIPv4 == nil {

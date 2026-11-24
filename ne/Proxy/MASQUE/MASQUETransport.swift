@@ -290,7 +290,7 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
             configuration.clientCertificateChainDER = [certificateDER]
             configuration.clientPrivateKeyDER = privateKeyDER
         }
-        configuration.pinnedServerPublicKeyDER = pinnedKeyDER
+        configuration.pinnedServerPublicKeyDER = skipVerify ? nil : pinnedKeyDER
         configuration.idleTimeout = 60
         configuration.handshakeTimeout = 15
         // 与旧 ngtcp2 栈的 keep_alive_timeout=20s 一致：CONNECT-IP 隧道可能

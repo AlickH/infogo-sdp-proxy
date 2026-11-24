@@ -47,8 +47,6 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         var created: (any TUICCoreHandle)?
         if server.isEmpty || port == 0 {
             error = "tuic 需要 server 与 port"
-        } else if password.isEmpty {
-            error = "tuic 需要 password"
         } else if let uuid = TUICAddress.parseUUID(config["uuid"] ?? "") {
             let alpn = (config["alpn"] ?? "h3")
                 .split(separator: ",")
@@ -56,7 +54,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                 .filter { !$0.isEmpty }
             let alpnList = alpn.isEmpty ? ["h3"] : alpn
             let skipVerify = config.bool("skip-cert-verify")
-            let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
+            let disableSNI = config.bool("disable-sni")
+            let sni = disableSNI ? "" : (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
             let connectIP = (config["ip"] ?? "").trimmingCharacters(in: .whitespaces)
             let connectHost = connectIP.isEmpty ? server : connectIP
             let udpRelayMode = (config["udp-relay-mode"] ?? "native")
@@ -105,7 +104,7 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                                               heartbeatInterval: heartbeatInterval)
                 } else if stack == "swift" {
                     created = TUICSwiftCore(host: connectHost, port: port,
-                                            sniHost: server, sni: sni,
+                                            sniHost: disableSNI ? "" : server, sni: sni,
                                             uuid: uuid, password: password,
                                             alpn: alpnList,
                                             skipVerify: skipVerify,
@@ -119,10 +118,10 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                     error = "tuic 不支持的 quic-stack=\(stack)"
                 }
             }
-            // Network.framework 的 QUIC 没有独立 SNI 配置，显式拒绝而不是
+            // Network.framework 的 QUIC 没有独立 SNI / 禁 SNI 配置，显式拒绝而不是
             // 悄悄用 server 当 SNI。
-            if error == nil, stack == "network", !sni.isEmpty, sni != server {
-                error = "tuic quic-stack=network 不支持独立 SNI；请用 swift"
+            if error == nil, stack == "network", (disableSNI || (!sni.isEmpty && sni != server)) {
+                error = "tuic quic-stack=network 不支持 disable-sni 或独立 SNI；请用 swift"
             }
         } else {
             error = "tuic 需要合法的 uuid"
@@ -205,7 +204,6 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         let server = config["server"] ?? ""
         guard !server.isEmpty,
               let port = UInt16(config["port"] ?? ""), port > 0,
-              !(config["password"] ?? "").isEmpty,
               TUICAddress.parseUUID(config["uuid"] ?? "") != nil else {
             return false
         }
@@ -214,8 +212,9 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
         // 未知的 quic-stack 值不在这里静默退回 Go，交给 init 报明确错误。
         let stack = (config["quic-stack"] ?? "swift").lowercased()
         if stack == "network" {
+            let disableSNI = config.bool("disable-sni")
             let sni = (config["sni"] ?? "").trimmingCharacters(in: .whitespaces)
-            if !sni.isEmpty, sni != server { return false }
+            if disableSNI || (!sni.isEmpty && sni != server) { return false }
         }
         for key in ["fingerprint", "client-fingerprint"] {
             if let value = config[key], !value.trimmingCharacters(in: .whitespaces).isEmpty {

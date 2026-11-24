@@ -9,8 +9,10 @@ import Security
 /// （fingerprint）与显式名字校验（name-cert-verify）。这些选项在
 /// `BoringTLSStream` 上生效；一个都没配时仍走原来的系统 TLS，行为不变。
 struct ProxyTLS {
-    /// SNI。留空时用服务器地址（域名），IP 地址时置空。
+    /// SNI。留空时用服务器地址（域名），IP 地址时置空（不写入 ClientHello SNI）。
     var serverName: String
+    /// 证书主机名/IP 校验目标（保留 IP 字面量，供 BoringTLS 启用 IP SAN 校验）。
+    var verifyHost: String = ""
     var skipVerify: Bool
     var alpn: [String]
 
@@ -42,14 +44,15 @@ struct ProxyTLS {
                      maps: [String: [String: String]] = [:]) -> ProxyTLS {
         var name = config["sni"] ?? config["servername"] ?? ""
         if name.isEmpty { name = server }
-        // 对 IP 不设 SNI：既能匹配自签证书，也避免把 IP 写进 ClientHello
+        let rawHost = name
+        // 对 IP 不设 ClientHello SNI（RFC 6066 §3），但保留在 verifyHost 中供 BoringTLS 做 IP SAN 校验
         if IPv4Address(name) != nil || IPv6Address(name) != nil { name = "" }
         let skip = config.bool("skip-cert-verify")
         let alpn = (config["alpn"] ?? "")
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        var tls = ProxyTLS(serverName: name, skipVerify: skip, alpn: alpn)
+        var tls = ProxyTLS(serverName: name, verifyHost: rawHost, skipVerify: skip, alpn: alpn)
         tls.applyModifiers(config: config, maps: maps)
         return tls
     }
@@ -155,7 +158,7 @@ struct ProxyTLS {
     /// 转成 BoringSSL 路径的参数。
     func boringOptions() -> BoringTLSOptions {
         let options = BoringTLSOptions()
-        options.serverName = serverName
+        options.serverName = serverName.isEmpty ? verifyHost : serverName
         options.skipVerify = skipVerify
         options.alpn = alpn
         options.clientCertificatePEM = clientCertificatePEM.isEmpty
