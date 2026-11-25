@@ -289,11 +289,13 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         lock.unlock()
         guard active, let flow else { return }
 
-        // 合并隧道的 utun MTU 取所有引擎的最大值（常见是 1500），而
-        // CONNECT-IP 的内层 MTU 是 1280。内核按 1500 产生的 IPv4 包必须
-        // 在进隧道前分片，否则会超过 QUIC DATAGRAM 上限被丢掉。
-        if (packet.first ?? 0) >> 4 == 4 && packet.count > innerMTU {
-            let fragments = Self.ipv4Fragments(packet, mtu: innerMTU)
+        // 双端 TCP MSS Clamping：让内核和远端在 SYN/SYN-ACK 阶段直接把 MSS
+        // 协商到 innerMTU 以内，避免 utun MTU=1500/4064 触发 IPv4 逐包分片或 IPv6 丢包。
+        let outgoing = Self.clampTCPMSS(packet, mtu: innerMTU)
+        // 合并隧道的 utun MTU 可能大于 CONNECT-IP 内层 MTU（1280）：对非 TCP
+        // 或未遵守 MSS 的大 IPv4 包保留分片兜底。
+        if (outgoing.first ?? 0) >> 4 == 4 && outgoing.count > innerMTU {
+            let fragments = Self.ipv4Fragments(outgoing, mtu: innerMTU)
             if fragments.count > 1 {
                 for fragment in fragments {
                     flow.sendPacket(fragment) { [weak self] error in
@@ -303,11 +305,11 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
                 }
                 return
             }
-        } else if (packet.first ?? 0) >> 4 == 6 && packet.count > innerMTU {
-            logOversizeIPv6(packet.count)
+        } else if (outgoing.first ?? 0) >> 4 == 6 && outgoing.count > innerMTU {
+            logOversizeIPv6(outgoing.count)
             return
         }
-        flow.sendPacket(packet) { [weak self] error in
+        flow.sendPacket(outgoing) { [weak self] error in
             guard let self, let error else { return }
             // 单个包发不出去通常是 MTU/队列问题；限流写日志，避免刷屏。
             self.logSendError(error)
@@ -357,6 +359,88 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         return fragments.isEmpty ? [packet] : fragments
     }
 
+    /// TCP MSS Clamping（RFC 1624 增量校验和）：仅在 TCP SYN / SYN-ACK 包上
+    /// 把 MSS 选项钳制到 `mtu - 40`（IPv4）或 `mtu - 60`（IPv6），其余数据包
+    /// 零拷贝快速返回。
+    static func clampTCPMSS(_ packet: Data, mtu: Int) -> Data {
+        guard packet.count >= 40 else { return packet }
+        let base = packet.startIndex
+        let version = packet[base] >> 4
+        let tcpOff: Int
+        let maxMSS: UInt16
+        if version == 4 {
+            let ihl = Int(packet[base] & 0x0f) * 4
+            guard ihl >= 20, packet[base + 9] == 6 else { return packet }
+            let fragOff = (UInt16(packet[base + 6] & 0x1f) << 8) | UInt16(packet[base + 7])
+            guard fragOff == 0, ihl + 20 <= packet.count else { return packet }
+            tcpOff = ihl
+            maxMSS = UInt16(max(536, mtu - 40))
+        } else if version == 6 {
+            guard packet[base + 6] == 6, 40 + 20 <= packet.count else { return packet }
+            tcpOff = 40
+            maxMSS = UInt16(max(1220, mtu - 60))
+        } else {
+            return packet
+        }
+        // 仅处理带 SYN 标志（SYN / SYN-ACK）的 TCP 包
+        guard (packet[base + tcpOff + 13] & 0x02) != 0 else { return packet }
+        let tcpHdrLen = Int(packet[base + tcpOff + 12] >> 4) * 4
+        guard tcpHdrLen > 20, tcpOff + tcpHdrLen <= packet.count else { return packet }
+
+        var opt = tcpOff + 20
+        let optEnd = tcpOff + tcpHdrLen
+        while opt < optEnd {
+            let kind = packet[base + opt]
+            if kind == 0 { break }
+            if kind == 1 { opt += 1; continue }
+            guard opt + 1 < optEnd else { break }
+            let len = Int(packet[base + opt + 1])
+            guard len >= 2, opt + len <= optEnd else { break }
+            if kind == 2 && len == 4 {
+                let mssOff = opt + 2
+                let oldMSS = (UInt16(packet[base + mssOff]) << 8)
+                    | UInt16(packet[base + mssOff + 1])
+                guard oldMSS > maxMSS else { return packet }
+                var out = packet
+                let outBase = out.startIndex
+                let oldCsum = (UInt16(out[outBase + tcpOff + 16]) << 8)
+                    | UInt16(out[outBase + tcpOff + 17])
+                let newCsum: UInt16
+                if (mssOff - tcpOff) % 2 == 0 {
+                    out[outBase + mssOff] = UInt8(maxMSS >> 8)
+                    out[outBase + mssOff + 1] = UInt8(maxMSS & 0xff)
+                    newCsum = rfc1624Update(checksum: oldCsum, oldWord: oldMSS, newWord: maxMSS)
+                } else {
+                    let w1Off = mssOff - 1
+                    let w2Off = mssOff + 1
+                    let oldW1 = (UInt16(out[outBase + w1Off]) << 8) | UInt16(out[outBase + w1Off + 1])
+                    let oldW2 = (UInt16(out[outBase + w2Off]) << 8) | UInt16(out[outBase + w2Off + 1])
+                    out[outBase + mssOff] = UInt8(maxMSS >> 8)
+                    out[outBase + mssOff + 1] = UInt8(maxMSS & 0xff)
+                    let newW1 = (UInt16(out[outBase + w1Off]) << 8) | UInt16(out[outBase + w1Off + 1])
+                    let newW2 = (UInt16(out[outBase + w2Off]) << 8) | UInt16(out[outBase + w2Off + 1])
+                    let mid = rfc1624Update(checksum: oldCsum, oldWord: oldW1, newWord: newW1)
+                    newCsum = rfc1624Update(checksum: mid, oldWord: oldW2, newWord: newW2)
+                }
+                out[outBase + tcpOff + 16] = UInt8(newCsum >> 8)
+                out[outBase + tcpOff + 17] = UInt8(newCsum & 0xff)
+                return out
+            }
+            opt += len
+        }
+        return packet
+    }
+
+    /// RFC 1624 增量校验和更新：hc' = ~(~hc + ~m + m')。
+    @inline(__always)
+    private static func rfc1624Update(checksum: UInt16, oldWord: UInt16, newWord: UInt16) -> UInt16 {
+        var sum = UInt32(~checksum) + UInt32(~oldWord) + UInt32(newWord)
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16)
+        }
+        return ~UInt16(sum & 0xffff)
+    }
+
     private var oversizeIPv6Logged = false
     private func logOversizeIPv6(_ size: Int) {
         lock.lock()
@@ -383,8 +467,11 @@ final class MASQUEEngine: TunnelEngine, @unchecked Sendable {
         rxBytes += UInt64(packet.count)
         lastPacketAt = Date()
         let handler = outbound
+        let mtu = self.mtu
+        let pathLimit = flow.map { Int($0.maxPacketSize) } ?? 1200
+        let innerMTU = max(576, min(mtu, pathLimit))
         lock.unlock()
-        handler?(packet)
+        handler?(Self.clampTCPMSS(packet, mtu: innerMTU))
     }
 
     private func handleConfiguration(addresses: [String], routes: [String],

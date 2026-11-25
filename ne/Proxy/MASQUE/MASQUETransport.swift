@@ -132,7 +132,7 @@ struct MASQUEOptions: Equatable {
     /// QUIC 初始包长（cwnd 的包→字节换算，与 SwiftQUIC 的 MSS 一致）。
     static let initialPacketSize = 1200
 
-    var congestionControl: QUICCongestionControlKind = .newReno
+    var congestionControl: QUICCongestionControlKind = .cubic
     /// 是否显式配置过 congestion-controller（h2 下要拒绝 QUIC 选项）。
     var congestionControlConfigured = false
     /// 初始拥塞窗口，单位包；nil = 用 QUIC 默认初始窗口。
@@ -282,6 +282,10 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
         // 与 mihomo 的 MASQUE 一致：拥塞算法与初始窗口直接进 QUIC 连接配置。
         configuration.congestionControl = options.congestionControl
         configuration.initialCongestionWindow = options.initialCongestionWindowBytes
+        // 1420B 外层 UDP 数据报 → datagramPayloadLimit 1320B（扣 H3/Context ID 后 >= 1318B），
+        // 让 1280B 内层 IP 包单帧直出，避免 ipv4Fragments 把每个 1280B 包拆成两片。
+        configuration.maxDatagramSize = 1420
+        configuration.sessionCache = QUICSessionCache.shared
         if let sni, !sni.isEmpty, !masqueIsIPLiteral(sni) {
             configuration.serverName = sni
         }
@@ -296,8 +300,8 @@ final class MASQUEH3Transport: MASQUETransport, @unchecked Sendable {
         // 与旧 ngtcp2 栈的 keep_alive_timeout=20s 一致：CONNECT-IP 隧道可能
         // 长时间没有业务包，不能让 NAT 映射与 QUIC idle timer 先失效。
         configuration.keepAliveInterval = 20
-        configuration.initialMaxData = 16 * 1024 * 1024
-        configuration.initialMaxStreamData = 4 * 1024 * 1024
+        configuration.initialMaxData = 32 * 1024 * 1024
+        configuration.initialMaxStreamData = 8 * 1024 * 1024
         self.connection = SwiftQUICConnection(host: host, port: port,
                                               configuration: configuration)
         self.queue = connection.queue
@@ -591,7 +595,8 @@ final class MASQUEH3RequestTransport: MASQUETransportRequest, @unchecked Sendabl
                                        "CONNECT-IP 未协商到 HTTP/3 datagram"))
                 return
             }
-            var framed = Data([0])  // Context ID 0 = IP 载荷
+            var framed = Data(capacity: 1 + payload.count)
+            framed.append(0)  // Context ID 0 = IP 载荷
             framed.append(payload)
             request.trySendDatagram(framed) { delivered in
                 if delivered {

@@ -1071,19 +1071,30 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
             guard ttl > 1 else { return nil }
             var out = packet
             out[out.startIndex + 8] = ttl - 1
-            out[out.startIndex + 10] = 0
-            out[out.startIndex + 11] = 0
-            var sum: UInt32 = 0
-            for i in stride(from: 0, to: ihl, by: 2) {
-                let word = UInt32(out[out.startIndex + i]) << 8 | UInt32(out[out.startIndex + i + 1])
-                sum &+= word
+            let oldSum = UInt32(out[out.startIndex + 10]) << 8 | UInt32(out[out.startIndex + 11])
+            if oldSum == 0 {
+                // 测试或上游构造的校验和为 0 的包：回退完整重算，保证输出校验和合法。
+                out[out.startIndex + 10] = 0
+                out[out.startIndex + 11] = 0
+                var sum: UInt32 = 0
+                for i in stride(from: 0, to: ihl, by: 2) {
+                    let word = UInt32(out[out.startIndex + i]) << 8 | UInt32(out[out.startIndex + i + 1])
+                    sum &+= word
+                }
+                while (sum >> 16) != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16)
+                }
+                let csum = ~UInt16(sum & 0xffff)
+                out[out.startIndex + 10] = UInt8(csum >> 8)
+                out[out.startIndex + 11] = UInt8(csum & 0xff)
+            } else {
+                // RFC 1624 增量校验和更新：TTL 减 1 等价于校验和反码加 0x0100。
+                let sum = oldSum + 0x0100
+                let folded = (sum & 0xffff) + (sum >> 16)
+                let csum = UInt16(folded == 0xffff ? 0 : folded)
+                out[out.startIndex + 10] = UInt8(csum >> 8)
+                out[out.startIndex + 11] = UInt8(csum & 0xff)
             }
-            while (sum >> 16) != 0 {
-                sum = (sum & 0xffff) + (sum >> 16)
-            }
-            let csum = ~UInt16(sum & 0xffff)
-            out[out.startIndex + 10] = UInt8(csum >> 8)
-            out[out.startIndex + 11] = UInt8(csum & 0xff)
             return out
         } else if version == 6 && packet.count >= 40 {
             let hop = packet[packet.startIndex + 7]

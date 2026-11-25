@@ -1954,6 +1954,22 @@ final class SwiftQUICConnection: @unchecked Sendable {
                     stream.maxStreamData = maximum
                     stream.streamDataBlockedSentAt = nil
                 }
+            case 0x30, 0x31:
+                // RFC 9221 DATAGRAM 零拷贝快路径（MASQUE CONNECT-IP / TUIC UDP / Hysteria2 UDP）
+                ackEliciting = true
+                let dataLen: Int
+                if frameType == 0x31 {
+                    guard let rawLen = Self.readVarintRaw(rxPlaintextBuf, &off, plainLen),
+                          rawLen <= UInt64(plainLen - off) else {
+                        fail(.protocolViolation("DATAGRAM 帧长度越界"), code: .frameEncodingError)
+                        return true
+                    }
+                    dataLen = Int(rawLen)
+                } else {
+                    dataLen = plainLen - off
+                }
+                deliverDatagramRaw(base: rxPlaintextBuf.advanced(by: off), count: dataLen)
+                off += dataLen
             default:
                 // 低频控制帧回退通用解析器
                 let slice = Array(UnsafeBufferPointer(start: rxPlaintextBuf.advanced(by: frameStart),
@@ -3039,9 +3055,22 @@ final class SwiftQUICConnection: @unchecked Sendable {
     }
 
     private func deliverDatagram(_ data: [UInt8]) {
+        data.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                deliverDatagramRaw(base: base, count: buf.count)
+            } else {
+                deliverDatagramPayload(Data())
+            }
+        }
+    }
+
+    private func deliverDatagramRaw(base: UnsafePointer<UInt8>, count: Int) {
+        deliverDatagramPayload(Data(bytes: base, count: count))
+    }
+
+    private func deliverDatagramPayload(_ payload: Data) {
         stats.datagramsReceived += 1
-        qlog?.event("transport:datagram_received", ["size": data.count])
-        let payload = Data(data)
+        qlog?.event("transport:datagram_received", ["size": payload.count])
         for state in datagramStates where !state.closed {
             if let pending = state.pendingReceive {
                 state.pendingReceive = nil
@@ -3049,10 +3078,10 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 return
             }
         }
-        // 没有等待者时缓存最近的数据报；旧数据在拥塞时先丢弃。
+        // 没有等待者时缓存最近的数据报；512 槽位可吸收 L3 突发，超限时丢旧保新。
         for state in datagramStates where !state.closed {
             state.queued.append(payload)
-            if state.queued.count > 64 {
+            if state.queued.count > 512 {
                 state.queued.removeFirst()
                 stats.datagramsDropped += 1
             }
