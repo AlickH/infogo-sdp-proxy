@@ -229,17 +229,19 @@ private final class SnellObfs {
         case .http:
             try writeRaw(data)
         case .tls:
+            let chunks = (data.count + 16 * 1024 - 1) / (16 * 1024)
+            var out = Data()
+            out.reserveCapacity(data.count + chunks * 5)
             var offset = 0
             while offset < data.count {
                 let end = min(data.count, offset + 16 * 1024)
-                var record = Data([0x17, 0x03, 0x03])
                 let length = UInt16(end - offset)
-                record.append(UInt8(length >> 8))
-                record.append(UInt8(length & 0xff))
-                record.append(data.subdata(in: offset..<end))
-                try writeRaw(record)
+                out.append(contentsOf: [0x17, 0x03, 0x03, UInt8(length >> 8), UInt8(length & 0xff)])
+                let start = data.startIndex + offset
+                out.append(data[start..<(start + (end - offset))])
                 offset = end
             }
+            try writeRaw(out)
         }
     }
 
@@ -403,8 +405,10 @@ private final class SnellObfs {
         }
         semaphore.wait()
         let (data, complete, error) = box.value
-        if let error { throw SnellError.transport(error.localizedDescription) }
+        // macOS NWConnection 可能在最后一次回调同时返回末尾数据与 ECONNRESET/complete；
+        // 先交付已读到的字节，避免尾部数据被错误覆盖丢弃。
         if let data, !data.isEmpty { return data }
+        if let error { throw SnellError.transport(error.localizedDescription) }
         if complete { throw SnellError.eof }
         return Data()
     }
@@ -923,7 +927,6 @@ final class SnellConnection: @unchecked Sendable {
             }
             semaphore.wait()
             let (data, complete, error) = box.value
-            if let error { throw SnellError.transport(error.localizedDescription) }
             if let data, !data.isEmpty {
                 if rawRxOffset == rawRx.count {
                     rawRx.removeAll(keepingCapacity: true)
@@ -933,7 +936,13 @@ final class SnellConnection: @unchecked Sendable {
             }
             if complete {
                 rawRxEOF = true
-                if rawRx.count - rawRxOffset < count { throw SnellError.eof }
+            }
+            if let error {
+                if rawRx.count - rawRxOffset >= count { break }
+                throw SnellError.transport(error.localizedDescription)
+            }
+            if rawRxEOF && rawRx.count - rawRxOffset < count {
+                throw SnellError.eof
             }
         }
         let start = rawRx.startIndex + rawRxOffset

@@ -24,6 +24,12 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     private let inner: ProxyStream
     private let queue: DispatchQueue
+    /// 内部串行状态机队列：send/receive/finishSend/cancel 可能来自调用方队列
+    /// （例如 VMessStream.work），而 inner.receive/send 回调在底层传输队列上。
+    /// 所有内部状态统一串行化到 work，避免并发读写 sendQueue/inbound/raw 触发崩溃。
+    private let work = DispatchQueue(label: "com.sdp.http2.stream")
+    private let failureHandlerLock = NSLock()
+    private var _onFailure: ((Error) -> Void)?
     private let framing: Framing
     private let streamID: UInt32 = 1
 
@@ -65,7 +71,10 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     private static let connectionWindowIncrement = 8 * 1024 * 1024
     private static let readChunk = 64 * 1024
 
-    var onFailure: ((Error) -> Void)?
+    var onFailure: ((Error) -> Void)? {
+        get { failureHandlerLock.lock(); defer { failureHandlerLock.unlock() }; return _onFailure }
+        set { failureHandlerLock.lock(); _onFailure = newValue; failureHandlerLock.unlock() }
+    }
 
     init(inner: ProxyStream, queue: DispatchQueue, framing: Framing,
          pingInterval: Int) {
@@ -73,8 +82,13 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         self.queue = queue
         self.framing = framing
         self.pingInterval = TimeInterval(max(0, pingInterval))
-        inner.onFailure = { [weak self] error in self?.fail(error) }
-        if pingInterval > 0 { startPingTimer() }
+        inner.onFailure = { [weak self] error in
+            guard let self else { return }
+            self.work.async { self.fail(error) }
+        }
+        if pingInterval > 0 {
+            work.async { [weak self] in self?.startPingTimer() }
+        }
     }
 
     // MARK: - 握手
@@ -98,7 +112,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
                 return
             }
             completion(.success(stream))
-            queue.async { stream.pump() }
+            stream.work.async { stream.pump() }
         }
     }
 
@@ -154,31 +168,37 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     // MARK: - ProxyStream 发送
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
-        if let failed { completion(failed); return }
-        if closed || sendEof { completion(DialerError.transport("gRPC 流已关闭")); return }
-        guard !data.isEmpty else { completion(nil); return }
-        sendQueue.append(PendingSend(data: data, completion: completion))
-        flushSend()
+        work.async {
+            if let failed = self.failed { completion(failed); return }
+            if self.closed || self.sendEof { completion(DialerError.transport("gRPC 流已关闭")); return }
+            guard !data.isEmpty else { completion(nil); return }
+            self.sendQueue.append(PendingSend(data: data, completion: completion))
+            self.flushSend()
+        }
     }
 
     func finishSend() {
-        guard !closed else { return }
-        sendEof = true
-        flushSend()
+        work.async {
+            guard !self.closed else { return }
+            self.sendEof = true
+            self.flushSend()
+        }
     }
 
     func cancel() {
-        stopPingTimer()
-        guard !closed else { return }
-        closed = true
-        let error = DialerError.transport("gRPC 流已取消")
-        let queued = sendQueue
-        sendQueue.removeAll()
-        let receive = pendingReceive
-        pendingReceive = nil
-        inner.cancel()
-        for item in queued { item.completion(error) }
-        receive?(nil, false, error)
+        work.async {
+            self.stopPingTimer()
+            guard !self.closed else { return }
+            self.closed = true
+            let error = DialerError.transport("gRPC 流已取消")
+            let queued = self.sendQueue
+            self.sendQueue.removeAll()
+            let receive = self.pendingReceive
+            self.pendingReceive = nil
+            self.inner.cancel()
+            for item in queued { item.completion(error) }
+            receive?(nil, false, error)
+        }
     }
 
     private func flushSend() {
@@ -221,7 +241,8 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
             connWindow -= body.count
             streamWindow -= body.count
             inner.send(frame) { [weak self] err in
-                if let err { self?.fail(DialerError.transport("gRPC 发送失败：\(err)")) }
+                guard let self, let err else { return }
+                self.work.async { self.fail(DialerError.transport("gRPC 发送失败：\(err)")) }
             }
             head.data.removeFirst(n)
             if head.data.isEmpty {
@@ -243,22 +264,24 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if let failed { completion(nil, false, failed); return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, maximumLength)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
-            completion(chunk, false, nil)
-            pump()
-            return
+        work.async {
+            if let failed = self.failed { completion(nil, false, failed); return }
+            if !self.inbound.isEmpty {
+                let n = min(self.inbound.count, max(1, maximumLength))
+                let chunk = Data(self.inbound.prefix(n))
+                self.inbound.removeFirst(n)
+                completion(chunk, false, nil)
+                self.pump()
+                return
+            }
+            if self.eof {
+                completion(nil, true, nil)
+                return
+            }
+            self.pendingReceive = completion
+            self.pendingMaximum = max(1, maximumLength)
+            self.pump()
         }
-        if eof {
-            completion(nil, true, nil)
-            return
-        }
-        pendingReceive = completion
-        pendingMaximum = maximumLength
-        pump()
     }
 
     private func pump() {
@@ -274,21 +297,24 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
         guard reading, !closed, failed == nil, !eof else { return }
         inner.receive(maximumLength: Self.readChunk) { [weak self] data, isDone, err in
             guard let self else { return }
-            if let err {
-                self.fail(DialerError.transport("\(err)"))
-                return
-            }
-            if let data, !data.isEmpty {
-                self.raw.append(data)
-                self.readMoreIfNeeded()
-                return
-            }
-            if isDone {
-                self.eof = true
-                self.reading = false
-                self.finishReceive()
-            } else {
-                self.readMoreIfNeeded()
+            self.work.async {
+                guard !self.closed, self.failed == nil else { return }
+                if let err {
+                    self.fail(DialerError.transport("\(err)"))
+                    return
+                }
+                if let data, !data.isEmpty {
+                    self.raw.append(data)
+                    self.readMoreIfNeeded()
+                    return
+                }
+                if isDone {
+                    self.eof = true
+                    self.reading = false
+                    self.finishReceive()
+                } else {
+                    self.readMoreIfNeeded()
+                }
             }
         }
     }
@@ -643,7 +669,7 @@ final class HTTP2Stream: ProxyStream, @unchecked Sendable {
     /// 发一次 PING；收到 PING ACK 前不再重复发；15 秒内没有 ACK 就断开。
     private func startPingTimer() {
         guard pingTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let timer = DispatchSource.makeTimerSource(queue: work)
         // 检查粒度：间隔本身较长时也不必每秒唤醒，最多 1 秒一次。
         let tick = min(max(pingInterval, 0.2), 1.0)
         timer.schedule(deadline: .now() + tick, repeating: tick)
