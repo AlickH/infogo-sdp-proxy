@@ -242,6 +242,34 @@ enum QUICPacketProtectionKind {
     case plaintext
 }
 
+/// 持有 BoringSSL 预初始化的 `QUICProtectionCtx`（复用 EVP_AEAD_CTX + AES_KEY + IV）。
+private final class QUICProtectionHandle: @unchecked Sendable {
+    let raw: OpaquePointer
+
+    init?(suite: QUICCipherSuite, key: [UInt8], iv: [UInt8], headerKey: [UInt8]) {
+        let ptr: OpaquePointer? = key.withUnsafeBufferPointer { kBuf in
+            iv.withUnsafeBufferPointer { ivBuf in
+                headerKey.withUnsafeBufferPointer { hpBuf in
+                    guard let kBase = kBuf.baseAddress,
+                          let ivBase = ivBuf.baseAddress,
+                          let hpBase = hpBuf.baseAddress else { return nil }
+                    return QUICProtectionCreate(
+                        suite.bridge,
+                        kBase, kBuf.count,
+                        ivBase, ivBuf.count,
+                        hpBase, hpBuf.count)
+                }
+            }
+        }
+        guard let ptr else { return nil }
+        self.raw = ptr
+    }
+
+    deinit {
+        QUICProtectionDestroy(raw)
+    }
+}
+
 /// 一个方向（读或写）的包保护状态。
 ///
 /// `.tls` 时 key/iv/hp 都从 traffic secret 用 HKDF-Expand-Label 派生；
@@ -255,6 +283,7 @@ struct QUICPacketProtection {
     let key: [UInt8]
     let iv: [UInt8]
     let headerKey: [UInt8]
+    private let handle: QUICProtectionHandle?
 
     /// EasyTier `quic://` 的 plaintext 模式。
     static func plaintext() -> QUICPacketProtection {
@@ -279,14 +308,19 @@ struct QUICPacketProtection {
         self.secret = secret
         self.headerKey = headerKey
         if kind == .tls {
-            self.key = QUICHKDF.expandLabel(secret: secret, label: "quic key",
-                                            context: [], length: suite.keyLength,
-                                            hash: suite.hash)
-            self.iv = QUICHKDF.expandLabel(secret: secret, label: "quic iv",
-                                           context: [], length: 12, hash: suite.hash)
+            let derivedKey = QUICHKDF.expandLabel(secret: secret, label: "quic key",
+                                                  context: [], length: suite.keyLength,
+                                                  hash: suite.hash)
+            let derivedIV = QUICHKDF.expandLabel(secret: secret, label: "quic iv",
+                                                 context: [], length: 12, hash: suite.hash)
+            self.key = derivedKey
+            self.iv = derivedIV
+            self.handle = QUICProtectionHandle(suite: suite, key: derivedKey,
+                                               iv: derivedIV, headerKey: headerKey)
         } else {
             self.key = []
             self.iv = []
+            self.handle = nil
         }
     }
 
@@ -322,12 +356,51 @@ struct QUICPacketProtection {
             }
             return result
         }
-        guard let result = QUICAeadSeal(suite.bridge, Data(key),
-                                        Data(nonce(for: packetNumber)),
-                                        Data(header), Data(payload)) else {
-            return nil
+        guard let handle else { return nil }
+        let cap = payload.count + 16
+        var ok: Int32 = 0
+        let out = [UInt8](unsafeUninitializedCapacity: cap) { dst, initializedCount in
+            var written: Int = 0
+            header.withUnsafeBufferPointer { aadBuf in
+                payload.withUnsafeBufferPointer { ptBuf in
+                    ok = QUICProtectionSeal(
+                        handle.raw, packetNumber,
+                        aadBuf.baseAddress, aadBuf.count,
+                        ptBuf.baseAddress, ptBuf.count,
+                        dst.baseAddress!, &written)
+                }
+            }
+            initializedCount = (ok == 1) ? written : 0
         }
-        return [UInt8](result)
+        return ok == 1 ? out : nil
+    }
+
+    /// 零拷贝切片解密：直接从原报文 `bytes` 的 `ciphertextOffset` 起解密，省去整包密文拷贝与 NSData 桥接。
+    func open(packetNumber: UInt64, aad: [UInt8], bytes: [UInt8], ciphertextOffset: Int) -> [UInt8]? {
+        let ctLen = bytes.count - ciphertextOffset
+        guard ctLen >= tagLength else { return nil }
+        if isPlaintext {
+            return open(packetNumber: packetNumber, header: aad,
+                        ciphertext: Array(bytes[ciphertextOffset...]))
+        }
+        guard let handle else { return nil }
+        let cap = ctLen - 16
+        var ok: Int32 = 0
+        let out = [UInt8](unsafeUninitializedCapacity: cap) { dst, initializedCount in
+            var written: Int = 0
+            aad.withUnsafeBufferPointer { aadBuf in
+                bytes.withUnsafeBufferPointer { pktBuf in
+                    guard let pktBase = pktBuf.baseAddress else { return }
+                    ok = QUICProtectionOpen(
+                        handle.raw, packetNumber,
+                        aadBuf.baseAddress, aadBuf.count,
+                        pktBase.advanced(by: ciphertextOffset), ctLen,
+                        dst.baseAddress!, &written)
+                }
+            }
+            initializedCount = (ok == 1) ? written : 0
+        }
+        return ok == 1 ? out : nil
     }
 
     /// 输入「载荷 + tag」，校验后返回明文载荷。plaintext 校验 SeaHash tag。
@@ -344,36 +417,75 @@ struct QUICPacketProtection {
             }
             return payload
         }
-        guard let result = QUICAeadOpen(suite.bridge, Data(key),
-                                        Data(nonce(for: packetNumber)),
-                                        Data(header), Data(ciphertext)) else {
-            return nil
+        return open(packetNumber: packetNumber, aad: header, bytes: ciphertext, ciphertextOffset: 0)
+    }
+
+    /// 原始指针零分配头保护掩码（栈上 5 字节元组）。
+    func headerMaskRaw(sample: UnsafePointer<UInt8>) -> (UInt8, UInt8, UInt8, UInt8, UInt8)? {
+        guard let handle else { return nil }
+        var mask: (UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0)
+        let ok: Int32 = withUnsafeMutableBytes(of: &mask) { maskBuf in
+            QUICProtectionHeaderMask(
+                handle.raw,
+                sample,
+                maskBuf.baseAddress!.assumingMemoryBound(to: UInt8.self))
         }
-        return [UInt8](result)
+        return ok == 1 ? mask : nil
+    }
+
+    /// 原始指针零分配 AEAD 解密（直接写入调用方预分配缓冲区）。
+    func openRaw(packetNumber: UInt64,
+                 aad: UnsafePointer<UInt8>, aadLen: Int,
+                 ciphertext: UnsafePointer<UInt8>, ciphertextLen: Int,
+                 outPlaintext: UnsafeMutablePointer<UInt8>) -> Int? {
+        guard let handle, ciphertextLen >= 16 else { return nil }
+        var written: Int = 0
+        let ok = QUICProtectionOpen(
+            handle.raw, packetNumber,
+            aad, aadLen,
+            ciphertext, ciphertextLen,
+            outPlaintext, &written)
+        return ok == 1 ? written : nil
+    }
+
+    /// 原始指针零分配 AEAD 加密（直接写入调用方预分配缓冲区）。
+    func sealRaw(packetNumber: UInt64,
+                 aad: UnsafePointer<UInt8>, aadLen: Int,
+                 plaintext: UnsafePointer<UInt8>?, plaintextLen: Int,
+                 outCiphertext: UnsafeMutablePointer<UInt8>) -> Int? {
+        guard let handle else { return nil }
+        var written: Int = 0
+        let ok = QUICProtectionSeal(
+            handle.raw, packetNumber,
+            aad, aadLen,
+            plaintext, plaintextLen,
+            outCiphertext, &written)
+        return ok == 1 ? written : nil
+    }
+
+    /// 零堆分配头保护掩码（栈上 5 字节元组）。
+    func headerMaskTuple(bytes: [UInt8], sampleOffset: Int) -> (UInt8, UInt8, UInt8, UInt8, UInt8) {
+        precondition(!isPlaintext, "plaintext 模式没有头保护")
+        precondition(sampleOffset + 16 <= bytes.count, "头保护 sample 必须 16 字节")
+        guard let handle else { fatalError("头保护上下文缺失") }
+        var mask: (UInt8, UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0, 0)
+        let ok: Int32 = bytes.withUnsafeBufferPointer { pktBuf in
+            guard let base = pktBuf.baseAddress else { return 0 }
+            return withUnsafeMutableBytes(of: &mask) { maskBuf in
+                QUICProtectionHeaderMask(
+                    handle.raw,
+                    base.advanced(by: sampleOffset),
+                    maskBuf.baseAddress!.assumingMemoryBound(to: UInt8.self))
+            }
+        }
+        guard ok == 1 else { fatalError("QUIC 头保护失败") }
+        return mask
     }
 
     /// 头保护掩码（5 字节）。sample 是 pnOffset+4 起的 16 字节密文。
     func headerMask(sample: [UInt8]) -> [UInt8] {
-        precondition(!isPlaintext, "plaintext 模式没有头保护")
-        precondition(sample.count >= 16, "头保护 sample 必须 16 字节")
-        let block = Array(sample.prefix(16))
-        switch suite {
-        case .aes128GCM, .aes256GCM:
-            guard let mask = QUICAESECBEncrypt(Data(headerKey), Data(block)) else {
-                fatalError("AES-ECB 头保护失败")
-            }
-            return Array([UInt8](mask).prefix(5))
-        case .chaCha20Poly1305:
-            let counter = UInt32(block[0]) | UInt32(block[1]) << 8 |
-                UInt32(block[2]) << 16 | UInt32(block[3]) << 24
-            let nonce = Array(block[4..<16])
-            let zeros = [UInt8](repeating: 0, count: 5)
-            guard let mask = QUICChaCha20XOR(Data(headerKey), Data(nonce),
-                                             counter, Data(zeros)) else {
-                fatalError("ChaCha20 头保护失败")
-            }
-            return [UInt8](mask)
-        }
+        let m = headerMaskTuple(bytes: sample, sampleOffset: 0)
+        return [m.0, m.1, m.2, m.3, m.4]
     }
 }
 

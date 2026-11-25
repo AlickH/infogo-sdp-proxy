@@ -13,6 +13,7 @@
 #import "QUICTLSBridge.h"
 
 #include <openssl/aead.h>
+#include <openssl/aes.h>
 #include <openssl/chacha.h>
 #include <openssl/cipher.h>
 #include <openssl/err.h>
@@ -281,6 +282,120 @@ NSData *QUICAeadOpen(QUICCipher cipher, NSData *key, NSData *nonce, NSData *aad,
     if (ok != 1) { return nil; }
     [out setLength:outLen];
     return out;
+}
+
+struct QUICProtectionCtx {
+    QUICCipher cipher;
+    EVP_AEAD_CTX aeadCtx;
+    AES_KEY hpAesKey;
+    uint8_t hpKey[32];
+    uint8_t iv[12];
+};
+
+QUICProtectionCtx *QUICProtectionCreate(
+    QUICCipher cipher,
+    const uint8_t *key, size_t keyLen,
+    const uint8_t *iv, size_t ivLen,
+    const uint8_t *hpKey, size_t hpKeyLen) {
+    const EVP_AEAD *aead = QUICAead(cipher);
+    if (aead == NULL || ivLen != 12) { return NULL; }
+    QUICProtectionCtx *ctx = (QUICProtectionCtx *)calloc(1, sizeof(QUICProtectionCtx));
+    if (ctx == NULL) { return NULL; }
+    ctx->cipher = cipher;
+    if (EVP_AEAD_CTX_init(&ctx->aeadCtx, aead, key, keyLen, 16, NULL) != 1) {
+        free(ctx);
+        return NULL;
+    }
+    memcpy(ctx->iv, iv, 12);
+    if (cipher == QUICCipherChaCha20Poly1305) {
+        if (hpKeyLen != 32) {
+            EVP_AEAD_CTX_cleanup(&ctx->aeadCtx);
+            free(ctx);
+            return NULL;
+        }
+        memcpy(ctx->hpKey, hpKey, 32);
+    } else {
+        if ((hpKeyLen != 16 && hpKeyLen != 32) ||
+            AES_set_encrypt_key(hpKey, (unsigned)(hpKeyLen * 8), &ctx->hpAesKey) != 0) {
+            EVP_AEAD_CTX_cleanup(&ctx->aeadCtx);
+            free(ctx);
+            return NULL;
+        }
+    }
+    return ctx;
+}
+
+void QUICProtectionDestroy(QUICProtectionCtx *ctx) {
+    if (ctx == NULL) { return; }
+    EVP_AEAD_CTX_cleanup(&ctx->aeadCtx);
+    OPENSSL_cleanse(ctx, sizeof(QUICProtectionCtx));
+    free(ctx);
+}
+
+static inline void QUICBuildNonce(const uint8_t iv[12], uint64_t pn, uint8_t out[12]) {
+    memcpy(out, iv, 12);
+    for (int i = 11; i >= 4; --i) {
+        out[i] ^= (uint8_t)(pn & 0xff);
+        pn >>= 8;
+    }
+}
+
+int QUICProtectionOpen(
+    const QUICProtectionCtx *ctx,
+    uint64_t packetNumber,
+    const uint8_t *aad, size_t aadLen,
+    const uint8_t *ciphertext, size_t ciphertextLen,
+    uint8_t *outPlaintext, size_t *outLen) {
+    if (ctx == NULL || ciphertextLen < 16) { return 0; }
+    uint8_t nonce[12];
+    QUICBuildNonce(ctx->iv, packetNumber, nonce);
+    size_t written = 0;
+    int ok = EVP_AEAD_CTX_open(&ctx->aeadCtx,
+                               outPlaintext, &written, ciphertextLen - 16,
+                               nonce, 12,
+                               ciphertext, ciphertextLen,
+                               aadLen == 0 ? NULL : aad, aadLen);
+    if (ok == 1 && outLen != NULL) { *outLen = written; }
+    return ok == 1 ? 1 : 0;
+}
+
+int QUICProtectionSeal(
+    const QUICProtectionCtx *ctx,
+    uint64_t packetNumber,
+    const uint8_t *aad, size_t aadLen,
+    const uint8_t *plaintext, size_t plaintextLen,
+    uint8_t *outCiphertext, size_t *outLen) {
+    if (ctx == NULL) { return 0; }
+    uint8_t nonce[12];
+    QUICBuildNonce(ctx->iv, packetNumber, nonce);
+    size_t written = 0;
+    int ok = EVP_AEAD_CTX_seal(&ctx->aeadCtx,
+                               outCiphertext, &written, plaintextLen + 16,
+                               nonce, 12,
+                               plaintextLen == 0 ? NULL : plaintext, plaintextLen,
+                               aadLen == 0 ? NULL : aad, aadLen);
+    if (ok == 1 && outLen != NULL) { *outLen = written; }
+    return ok == 1 ? 1 : 0;
+}
+
+int QUICProtectionHeaderMask(
+    const QUICProtectionCtx *ctx,
+    const uint8_t *sample16,
+    uint8_t *outMask5) {
+    if (ctx == NULL || sample16 == NULL || outMask5 == NULL) { return 0; }
+    if (ctx->cipher == QUICCipherChaCha20Poly1305) {
+        uint32_t counter = (uint32_t)sample16[0] |
+                           ((uint32_t)sample16[1] << 8) |
+                           ((uint32_t)sample16[2] << 16) |
+                           ((uint32_t)sample16[3] << 24);
+        static const uint8_t zeros[5] = {0, 0, 0, 0, 0};
+        CRYPTO_chacha_20(outMask5, zeros, 5, ctx->hpKey, sample16 + 4, counter);
+        return 1;
+    }
+    uint8_t blockOut[16];
+    AES_encrypt(sample16, blockOut, &ctx->hpAesKey);
+    memcpy(outMask5, blockOut, 5);
+    return 1;
 }
 
 NSData *QUICGCMSeal(NSData *key, NSData *nonce, NSData *plaintext) {

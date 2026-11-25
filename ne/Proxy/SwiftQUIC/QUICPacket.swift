@@ -218,10 +218,9 @@ enum QUICPacketCodec {
         guard sampleOffset + 16 <= bytes.count else {
             throw QUICError.protocolViolation("数据包太短，无法取头保护 sample")
         }
-        let sample = Array(bytes[sampleOffset..<sampleOffset + 16])
-        let mask = keys.headerMask(sample: sample)
+        let mask = keys.headerMaskTuple(bytes: bytes, sampleOffset: sampleOffset)
         let firstMask: UInt8 = header.isLong ? 0x0f : 0x1f
-        let first = bytes[0] ^ (mask[0] & firstMask)
+        let first = bytes[0] ^ (mask.0 & firstMask)
         let keyPhase: UInt8? = header.isLong ? nil : (first >> 2) & 1
         if !header.isLong, let expectedKeyPhase, keyPhase != expectedKeyPhase {
             return nil
@@ -230,22 +229,31 @@ enum QUICPacketCodec {
         guard pnOffset + pnLength <= bytes.count else {
             return nil
         }
+        var aad = [UInt8]()
+        aad.reserveCapacity(pnOffset + pnLength)
+        aad.append(first)
+        if pnOffset > 1 {
+            aad.append(contentsOf: bytes[1..<pnOffset])
+        }
         var truncated: UInt64 = 0
-        var plainPacketNumber: [UInt8] = []
         for index in 0..<pnLength {
-            let plain = bytes[pnOffset + index] ^ mask[1 + index]
-            plainPacketNumber.append(plain)
+            let maskByte: UInt8
+            switch index {
+            case 0: maskByte = mask.1
+            case 1: maskByte = mask.2
+            case 2: maskByte = mask.3
+            default: maskByte = mask.4
+            }
+            let plain = bytes[pnOffset + index] ^ maskByte
+            aad.append(plain)
             truncated = truncated << 8 | UInt64(plain)
         }
         let packetNumber = decodePacketNumber(truncated: truncated, length: pnLength,
                                               largestReceived: largestReceived)
 
-        var aad = Array(bytes[0..<pnOffset])
-        aad[0] = first
-        aad.append(contentsOf: plainPacketNumber)
-        let ciphertext = Array(bytes[(pnOffset + pnLength)...])
-        guard let plaintext = keys.open(packetNumber: packetNumber, header: aad,
-                                        ciphertext: ciphertext) else {
+        guard let plaintext = keys.open(packetNumber: packetNumber, aad: aad,
+                                        bytes: bytes,
+                                        ciphertextOffset: pnOffset + pnLength) else {
             return nil
         }
         // RFC 9001 §5.4.1：保留位必须在 AEAD 解密认证成功后才校验，避免损坏包误杀连接。
@@ -343,21 +351,56 @@ enum QUICPacketCodec {
                            frames: [UInt8], keys: QUICPacketProtection,
                            keyPhase: UInt8 = 0) -> [UInt8] {
         let packetNumberLength = 4
-        var header: [UInt8] = [0x40 | (keyPhase << 2) | 0x03]
-        header.append(contentsOf: destinationConnectionID)
-        let pnOffset = header.count
-        appendUInt32(UInt32(truncatingIfNeeded: packetNumber), to: &header)
-        let aad = header
-        guard let ciphertext = keys.seal(packetNumber: packetNumber, header: aad,
-                                         payload: frames) else {
-            fatalError("QUIC AEAD 加密失败")
+        let pnOffset = 1 + destinationConnectionID.count
+        let headerLen = pnOffset + packetNumberLength
+        if keys.isPlaintext {
+            var header: [UInt8] = [0x40 | (keyPhase << 2) | 0x03]
+            header.append(contentsOf: destinationConnectionID)
+            appendUInt32(UInt32(truncatingIfNeeded: packetNumber), to: &header)
+            guard let ciphertext = keys.seal(packetNumber: packetNumber, header: header,
+                                             payload: frames) else {
+                fatalError("QUIC AEAD 加密失败")
+            }
+            var packet = header
+            packet.append(contentsOf: ciphertext)
+            return packet
         }
-        var packet = header
-        packet.append(contentsOf: ciphertext)
-        applyHeaderProtection(packet: &packet, pnOffset: pnOffset,
-                              pnLength: packetNumberLength, keys: keys,
-                              longHeader: false)
-        return packet
+        let totalCap = headerLen + frames.count + 16
+        return [UInt8](unsafeUninitializedCapacity: totalCap) { dst, initializedCount in
+            guard let base = dst.baseAddress else { fatalError("QUIC 缓冲区分配失败") }
+            base[0] = 0x40 | (keyPhase << 2) | 0x03
+            if !destinationConnectionID.isEmpty {
+                destinationConnectionID.withUnsafeBufferPointer { dcidBuf in
+                    if let dcidBase = dcidBuf.baseAddress {
+                        base.advanced(by: 1).initialize(from: dcidBase, count: dcidBuf.count)
+                    }
+                }
+            }
+            let pn32 = UInt32(truncatingIfNeeded: packetNumber)
+            base[pnOffset] = UInt8(pn32 >> 24)
+            base[pnOffset + 1] = UInt8((pn32 >> 16) & 0xff)
+            base[pnOffset + 2] = UInt8((pn32 >> 8) & 0xff)
+            base[pnOffset + 3] = UInt8(pn32 & 0xff)
+            let sealedLen: Int? = frames.withUnsafeBufferPointer { ptBuf in
+                keys.sealRaw(packetNumber: packetNumber,
+                             aad: base, aadLen: headerLen,
+                             plaintext: ptBuf.baseAddress, plaintextLen: ptBuf.count,
+                             outCiphertext: base.advanced(by: headerLen))
+            }
+            guard let sealedLen else { fatalError("QUIC AEAD 加密失败") }
+            let total = headerLen + sealedLen
+            let sampleOffset = pnOffset + 4
+            guard sampleOffset + 16 <= total,
+                  let mask = keys.headerMaskRaw(sample: base.advanced(by: sampleOffset)) else {
+                fatalError("QUIC 数据包太短，无法做头保护")
+            }
+            base[0] ^= mask.0 & 0x1f
+            base[pnOffset] ^= mask.1
+            base[pnOffset + 1] ^= mask.2
+            base[pnOffset + 2] ^= mask.3
+            base[pnOffset + 3] ^= mask.4
+            initializedCount = total
+        }
     }
 
     private static func applyHeaderProtection(packet: inout [UInt8], pnOffset: Int,
@@ -369,11 +412,12 @@ enum QUICPacketCodec {
         guard sampleOffset + 16 <= packet.count else {
             fatalError("QUIC 数据包太短，无法做头保护")
         }
-        let mask = keys.headerMask(sample: Array(packet[sampleOffset..<sampleOffset + 16]))
-        packet[0] ^= mask[0] & (longHeader ? 0x0f : 0x1f)
-        for index in 0..<pnLength {
-            packet[pnOffset + index] ^= mask[1 + index]
-        }
+        let mask = keys.headerMaskTuple(bytes: packet, sampleOffset: sampleOffset)
+        packet[0] ^= mask.0 & (longHeader ? 0x0f : 0x1f)
+        if pnLength >= 1 { packet[pnOffset] ^= mask.1 }
+        if pnLength >= 2 { packet[pnOffset + 1] ^= mask.2 }
+        if pnLength >= 3 { packet[pnOffset + 2] ^= mask.3 }
+        if pnLength >= 4 { packet[pnOffset + 3] ^= mask.4 }
     }
 
     static func appendUInt32(_ value: UInt32, to bytes: inout [UInt8]) {

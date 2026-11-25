@@ -55,6 +55,31 @@ FOUNDATION_EXPORT NSData * _Nullable QUICAeadOpen(QUICCipher cipher, NSData *key
                                                   NSData *nonce, NSData *aad,
                                                   NSData *ciphertext);
 
+/// 预初始化的 QUIC 包保护上下文（复用 EVP_AEAD_CTX + AES_KEY + IV，零每包密钥展开与 NSData 桥接）。
+typedef struct QUICProtectionCtx QUICProtectionCtx;
+FOUNDATION_EXPORT QUICProtectionCtx * _Nullable QUICProtectionCreate(
+    QUICCipher cipher,
+    const uint8_t * _Nonnull key, size_t keyLen,
+    const uint8_t * _Nonnull iv, size_t ivLen,
+    const uint8_t * _Nonnull hpKey, size_t hpKeyLen);
+FOUNDATION_EXPORT void QUICProtectionDestroy(QUICProtectionCtx * _Nullable ctx);
+FOUNDATION_EXPORT int QUICProtectionOpen(
+    const QUICProtectionCtx * _Nonnull ctx,
+    uint64_t packetNumber,
+    const uint8_t * _Nullable aad, size_t aadLen,
+    const uint8_t * _Nonnull ciphertext, size_t ciphertextLen,
+    uint8_t * _Nonnull outPlaintext, size_t * _Nonnull outLen);
+FOUNDATION_EXPORT int QUICProtectionSeal(
+    const QUICProtectionCtx * _Nonnull ctx,
+    uint64_t packetNumber,
+    const uint8_t * _Nullable aad, size_t aadLen,
+    const uint8_t * _Nullable plaintext, size_t plaintextLen,
+    uint8_t * _Nonnull outCiphertext, size_t * _Nonnull outLen);
+FOUNDATION_EXPORT int QUICProtectionHeaderMask(
+    const QUICProtectionCtx * _Nonnull ctx,
+    const uint8_t * _Nonnull sample16,
+    uint8_t * _Nonnull outMask5);
+
 /// AES-256-GCM，nonce 长度任意（ShadowQUIC JLS 直接拿 32 字节 SHA-256 当 nonce）。
 /// 返回 ciphertext||tag；认证失败返回 nil。
 FOUNDATION_EXPORT NSData * _Nullable QUICGCMSeal(NSData *key, NSData *nonce,

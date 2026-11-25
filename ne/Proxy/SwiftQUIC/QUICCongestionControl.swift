@@ -417,7 +417,8 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
         guard pacingRate > 0 else { return 0 }
         if lastBudgetTime < 0 { lastBudgetTime = now }
         let elapsed = max(0, now - lastBudgetTime)
-        pacingBudget = min(pacingBudget + elapsed * pacingRate, 2 * Double(mss))
+        let maxBurst = max(4 * 0.001 * pacingRate, Double(10 * mss))
+        pacingBudget = min(pacingBudget + elapsed * pacingRate, maxBurst)
         lastBudgetTime = now
         guard pacingBudget < Double(mss) else { return 0 }
         return now + (Double(mss) - pacingBudget) / pacingRate
@@ -469,10 +470,25 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
     func onRTTUpdate(smoothedRTT: Double) {
         guard smoothedRTT > 0, smoothedRTT.isFinite else { return }
         if nowRef > 0 {
-            minRTTSamples.append((nowRef, smoothedRTT))
-            let cutoff = nowRef - Self.window10s
-            minRTTSamples.removeAll { $0.time < cutoff }
-            minRTT = minRTTSamples.map(\.value).min() ?? smoothedRTT
+            // 按 500ms 桶聚合（10s 最多 20 个桶），避免每包 ACK 触发 O(N) 扫描。
+            let bucketTime = floor(nowRef * 2.0) / 2.0
+            if let lastIdx = minRTTSamples.indices.last,
+               minRTTSamples[lastIdx].time == bucketTime {
+                if smoothedRTT < minRTTSamples[lastIdx].value {
+                    minRTTSamples[lastIdx].value = smoothedRTT
+                    if smoothedRTT < minRTT { minRTT = smoothedRTT }
+                }
+                return
+            }
+            minRTTSamples.append((bucketTime, smoothedRTT))
+            let cutoff = bucketTime - Self.window10s
+            if let firstValid = minRTTSamples.firstIndex(where: { $0.time >= cutoff }),
+               firstValid > 0 {
+                minRTTSamples.removeFirst(firstValid)
+            }
+            var best = smoothedRTT
+            for s in minRTTSamples where s.value < best { best = s.value }
+            minRTT = best
         } else {
             minRTT = min(minRTT, smoothedRTT)
         }
