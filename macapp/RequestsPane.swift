@@ -18,11 +18,11 @@ extension Notification.Name {
 
 struct RequestsPane: View {
     @ObservedObject var model: AppModel
+    @ObservedObject private var stateStore = NEStateStore.shared
 
-    /// NE 上报的请求记录
-    @State private var requests: [[String: Any]] = []
+    /// NE 上报的请求记录（直接共享 NEStateStore 后台解码快照）
+    private var requests: [[String: Any]] { stateStore.requests }
     @State private var search = ""
-    @State private var refreshTimer: Timer?
     /// 进行中 / 已完成。默认看进行中——排查「现在为什么连不上」时，
     /// 已完成的历史记录噪音太大。
     @State private var scope: Scope = .active
@@ -62,7 +62,7 @@ struct RequestsPane: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    reload(force: true)
+                    stateStore.refresh(force: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -70,18 +70,13 @@ struct RequestsPane: View {
             }
         }
         .onAppear {
-            reload()
-            // 与状态文件同频：NE 每 2 秒写一次，跟着读即可。
-            refreshTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-                reload()
-            }
+            stateStore.addObserver()
         }
         .onDisappear {
-            refreshTimer?.invalidate()
-            refreshTimer = nil
+            stateStore.removeObserver()
         }
         .onReceive(NotificationCenter.default.publisher(for: .reloadRequests)) { _ in
-            reload(force: true)
+            stateStore.refresh(force: true)
         }
     }
 
@@ -222,28 +217,6 @@ struct RequestsPane: View {
         }
     }
 
-    // MARK: - 刷新
-
-    private func reload(force: Bool = false) {
-        guard let state = SharedStore.readState(),
-              let list = state["requests"] as? [[String: Any]] else { return }
-        // 条数与首尾时间戳都相同才算「没变」。
-        //
-        // 只看首条不够：新连接追加在最前面，而同一秒内多条连接的首条时间戳
-        // 可能完全相同，此时会误判成「没变化」，界面停在旧内容上。
-        if !force, listSignature(list) == listSignature(requests) { return }
-        requests = list
-    }
-
-    private func listSignature(_ list: [[String: Any]]) -> String {
-        guard let first = list.first, let last = list.last else { return "empty" }
-        let f = first["startedAt"] as? Double ?? 0
-        let l = last["startedAt"] as? Double ?? 0
-        // 流量也要参与：长连接的流量在变、条数不变，只看条数会一直不刷新。
-        let traffic = first["bytesIn"] as? Int ?? 0
-        return "\(list.count)|\(f)|\(l)|\(traffic)"
-    }
-
     // MARK: - 格式化
 
     private func remoteText(remote: String?, country: String?) -> String {
@@ -357,11 +330,11 @@ struct RequestsPane: View {
 
 /// 数据面诊断面板：直接读 NE 写的 state.json，不经过主 App 猜测。
 struct DiagnosticsPane: View {
-    @State private var state: [String: Any] = [:]
+    @ObservedObject private var stateStore = NEStateStore.shared
+    private var state: [String: Any] { stateStore.state }
     @State private var cacheRows: [CacheRow] = []
     @State private var pendingDelete: CacheRow?
     @State private var cacheMessage = ""
-    @State private var timer: Timer?
 
     private var metrics: [String: Any] { state["metrics"] as? [String: Any] ?? [:] }
     private var dns: [String: Any] { state["dns"] as? [String: Any] ?? [:] }
@@ -444,10 +417,12 @@ struct DiagnosticsPane: View {
         .formStyle(.grouped)
         .navigationTitle("诊断")
         .onAppear {
-            reload()
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in reload() }
+            stateStore.addObserver()
+            reloadCacheRows()
         }
-        .onDisappear { timer?.invalidate() }
+        .onDisappear {
+            stateStore.removeObserver()
+        }
         .confirmationDialog("删除缓存？", isPresented: Binding(
             get: { pendingDelete != nil },
             set: { if !$0 { pendingDelete = nil } })) {
@@ -497,9 +472,16 @@ struct DiagnosticsPane: View {
     }
 
     private func reload() {
-        DispatchQueue.main.async {
-            state = SharedStore.readState() ?? [:]
-            cacheRows = Self.loadCacheRows()
+        stateStore.refresh(force: true)
+        reloadCacheRows()
+    }
+
+    private func reloadCacheRows() {
+        DispatchQueue.global(qos: .utility).async {
+            let rows = Self.loadCacheRows()
+            DispatchQueue.main.async {
+                cacheRows = rows
+            }
         }
     }
 

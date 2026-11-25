@@ -337,7 +337,7 @@ final class LocalProxyServer: @unchecked Sendable {
                         try await upstream.send(earlyBody)
                     }
                     Diag.log("proxy", "[HTTP] \(method) \(req.authority)\(req.path) UA=\(ua ?? "-")")
-                    await relay(client, upstream)
+                    await relayStreams(client, upstream)
                     return
                 }
 
@@ -416,7 +416,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
                 }
-                await relay(client, upstream)
+                await relayStreams(client, upstream)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
@@ -567,7 +567,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 // 握手完成，后面的 relay 不再受 10 秒头超时约束。
                 timeout.cancel()
                 Diag.log("proxy", "[SOCKS5] \(host):\(port)")
-                await relay(client, upstream)
+                await relayStreams(client, upstream)
             } catch {
                 let rejected = (error as? LocalProxyError) == .rejected
                 let needsTunnel = (error as? LocalProxyError) == .needsTunnel
@@ -1452,11 +1452,27 @@ enum LocalProxyError: Error {
     case noDialer
 }
 
+/// 握手完成后的统一数据面转发：优先解包成原生 `ProxyStream` 走回调驱动的
+/// `ProxyStreamRelay`（零每块 Task/Continuation 分配），其他流类型回退到 `relay`。
+private func relayStreams(_ client: ByteStream, _ upstream: ByteStream) async {
+    func unwrap(_ s: ByteStream) -> ProxyStream? {
+        if let bridge = s as? ProxyStreamBridge { return bridge.rawStream }
+        if let sock = s as? SocketStream { return NWConnectionStream(sock.conn) }
+        return nil
+    }
+    if let a = unwrap(client), let b = unwrap(upstream) {
+        await ProxyStreamRelay.run(a, b)
+    } else {
+        await relay(client, upstream)
+    }
+}
+
 /// 把回调式的 `ProxyStream` 适配成 async 的 `ByteStream`。
 ///
 /// 两者语义一致（发送 / 接收 / 取消），只是调用风格不同。
 final class ProxyStreamBridge: ByteStream, @unchecked Sendable {
     private let stream: ProxyStream
+    var rawStream: ProxyStream { stream }
 
     init(stream: ProxyStream) {
         self.stream = stream
