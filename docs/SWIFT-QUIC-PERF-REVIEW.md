@@ -12,9 +12,10 @@
 **当前实现不是「偏低」：**
 
 1. 在同一台 VM、同一条桥接、同一服务端、同一 HTTP bench 的 apples-to-apples 对照下，**FlameNE 全面快于 mihomo 1.10，且 CPU 少用 1/3～2/3**（上行达 mihomo 的 ~2×）。
-2. 全链路吞吐 ~1 Gbps（Hysteria2/TUIC × 上下行 四方向均 ≈ 950–1100 Mbps），相比旧基线 24–38 MB/s / CPU 230%，**吞吐提升 3–5 倍、CPU 下降约 40%**。
-3. 「mihomo/Surge 宣传的几 Gbps」是 **TUN+TCP+大 MTU+GRO/GSO + 宿主机回环** 的数字，与 QUIC 逐 UDP 数据报路径不可比。
-4. 我们在**宿主机回环**实测到 QUIC **发送 1.5–1.7 GB/s（12–13 Gbps）**、**接收 ~149 MB/s（1.19 Gbps）**。**接收侧逐包处理（recv syscall 为主）才是真正的天花板**——不是协议栈实现弱、不是链路弱。
+2. 在同一**宿主机**、同一服务端、同一目标下与 **Surge iOS 6.0.1** 对照，两者同档（0.8–1.2 Gbps）：下行我们 +4%/+11%，tuic 上行 Surge +26%（CC/参数差异）——**互有高低，无一方明显偏低**。
+3. 全链路吞吐 ~1 Gbps（Hysteria2/TUIC × 上下行 四方向均 ≈ 950–1100 Mbps），相比旧基线 24–38 MB/s / CPU 230%，**吞吐提升 3–5 倍、CPU 下降约 40%**。
+4. 「mihomo/Surge 宣传的几 Gbps」是 **TUN+TCP+大 MTU+GRO/GSO + 宿主机回环** 的数字（Surge 的 TCP 引擎回环实测 1–2 GB/s），与 QUIC 逐 UDP 数据报路径不可比。
+5. 我们在**宿主机回环**实测到 QUIC **发送 1.5–1.7 GB/s（12–13 Gbps）**、**接收 ~149 MB/s（1.19 Gbps）**。**接收侧逐包处理（recv syscall 为主）才是真正的天花板**——不是协议栈实现弱、不是链路弱。
 
 ---
 
@@ -60,6 +61,33 @@
 | tuic 上行 | 125 MB/s @126% | 62 MB/s @187% | **+102%（2×）** | 我们省 67% |
 
 **结论：同场景下我们全面优于 mihomo，尤其上行 2 倍吞吐、CPU 低 2/3。**
+
+---
+
+## 3b. 与 Surge（iOS 6.0.1）的 apples-to-apples 对照（同一宿主机 / 服务端 / 目标）
+
+> 方法：在 Surge 的 iCloud 配置目录临时放一份把 `hy2.bench.test` / `tuic.bench.test`
+> 分别绑定到本机 hysteria2(127.0.0.1:19504) / sing-box TUCI(127.0.0.1:19505) 的测试
+> profile，由用户在 Surge UI 切换后，经其本地 SOCKS(6153) 跑与「我们」完全相同的
+> HTTP bench（回环目标 127.0.0.1:19777）。「我们」一侧用宿主机直连的 Hysteria2Dialer /
+> TUICDialer（同一 SwiftQUIC 实现，不经 NE、不经 VM）跑同一 bench。测完已切回原 profile 并
+> 删除测试配置。
+
+Surge 实测（128 MiB，3 次中位）：
+
+| 协议 | 方向 | Surge（宿主机） | 我们（宿主机裸栈） | 差异 |
+|---|---|---|---|---|
+| hysteria2 | 下行 | 98.8 MB/s | 102.5 MB/s | 我们 **+4%** |
+| hysteria2 | 上行 | 132.9 MB/s | 122.9 MB/s | Surge +8% |
+| TUIC v5 | 下行 | 112.6 MB/s | 124.6 MB/s | 我们 **+11%** |
+| TUIC v5 | 上行 | 151.8 MB/s | 112.7 MB/s | Surge +26% |
+
+- 两侧同一档（0.8–1.2 Gbps），**互有高低，无一方明显偏低**；下行我们略快（+4%/+11%），
+  tuic 上行 Surge 更激进（疑似 CC/窗口参数不同；我们 tuic 默认 newReno 偏保守，属可调策略差异）。
+- Surge 的 `Surge-iOS-NE` 进程 CPU：hy2 下载 ~158%、上传 ~153%，tuic 下载 ~155%（与我们 NE 同档）。
+- **边界说明**：Surge 跑在**宿主机**，本档「我们」也跑在宿主机（同环境）；而 §2 的 FlameNE
+  是跑在 **4-vCPU 的 VM** 里，VM 环境更受限。§2 我们下行（122/136 MB/s）仍高于 Surge 下行，
+  说明实现效率不输。
 
 ---
 
