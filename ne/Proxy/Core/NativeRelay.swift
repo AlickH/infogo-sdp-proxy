@@ -201,10 +201,14 @@ final class NativeRelay: @unchecked Sendable {
         while !toFD.isEmpty {
             let n = toFD.withUnsafeBytes { ptr -> Int in
                 guard let base = ptr.baseAddress else { return -1 }
-                return write(fd, base, min(toFD.count, Self.chunk))
+                return write(fd, base, toFD.count)
             }
             if n > 0 {
-                toFD.removeFirst(n)
+                if n == toFD.count {
+                    toFD.removeAll(keepingCapacity: true)
+                } else {
+                    toFD.removeFirst(n)
+                }
             } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                 enableWriteSource()
                 return

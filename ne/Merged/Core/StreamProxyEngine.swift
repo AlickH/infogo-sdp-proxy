@@ -26,7 +26,11 @@ final class StreamProxyEngine: TunnelEngine {
     private(set) var addresses: [String] = ["198.19.0.1/24"]
     private(set) var dnsServers: [String] = []
     let dnsMatchDomain = ""
-    private(set) var mtu = 1500
+    /// 终结型引擎在用户态（hev/lwIP）终结 TCP，不直接向物理网卡发裸 IP 包；
+    /// macOS utun + hev-socks5-tunnel 默认支持 8500B MTU，相比 1500B 可把包数、
+    /// NEPacketTunnelFlow 桥接与 lwIP 分段开销降低 ~5.8 倍。
+    /// 若同时存在 WG/OpenVPN 等 L3 引擎，PacketDispatcher 会自动按 L3 MTU 封顶。
+    private(set) var mtu = 8500
     private(set) var outboundTargets: [String] = []
 
     /// 终结型：不需要分类器改写源地址
@@ -371,22 +375,60 @@ final class StreamProxyEngine: TunnelEngine {
             deliverUDP(packet, udp, domain: domain, policy: policy, realIP: realIP)
             return
         }
-        ensureHevStarted()
+        if !running { ensureHevStarted() }
         guard running, bridgeFD >= 0 else { return }
-        noteHint(packet: packet, domain: domain, policy: policy,
-                 rule: rule, realIP: realIP)
-        var out = Data()
+        // 仅在 TCP SYN（建连首包）或非 TCP 包时更新 domainHints，避免每个稳态 ACK/数据包
+        // 都抢 hintLock + 构造 "ip:port" 字符串 + 分配 Date()。
+        if Self.needsHintUpdate(packet) {
+            noteHint(packet: packet, domain: domain, policy: policy,
+                     rule: rule, realIP: realIP)
+        }
         var type: UInt32 = (packet.first ?? 0) >> 4 == 6 ? UInt32(AF_INET6) : UInt32(AF_INET)
         type = type.bigEndian
-        withUnsafeBytes(of: &type) { out.append(contentsOf: $0) }
-        out.append(packet)
-        // **必须发到 bridgeFD**：socketpair 是双向的，数据发到一端、从另一端
-        // 可读。hev 拿的是 hevFD，所以它读得到的是我们发到 bridgeFD 的数据。
-        // 发到 hevFD 只会被我们自己那一端收到，hev 永远收不到——表现为
-        // 流量进了引擎却毫无反应。
-        out.withUnsafeBytes { buf in
-            _ = send(bridgeFD, buf.baseAddress, buf.count, MSG_DONTWAIT)
+        // 零拷贝 sendmsg（2 段 iovec：[4B AF 头, packet]），省去每包 Data 分配与整包拷贝。
+        // **必须发到 bridgeFD**：socketpair 是双向的，hev 读 hevFD，我们写 bridgeFD。
+        let fd = bridgeFD
+        withUnsafeMutablePointer(to: &type) { typePtr in
+            packet.withUnsafeBytes { pktBuf in
+                guard let pktBase = pktBuf.baseAddress else { return }
+                var iov = (
+                    iovec(iov_base: UnsafeMutableRawPointer(typePtr), iov_len: 4),
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: pktBase), iov_len: pktBuf.count)
+                )
+                withUnsafeMutablePointer(to: &iov) { iovTuple in
+                    iovTuple.withMemoryRebound(to: iovec.self, capacity: 2) { iovPtr in
+                        var msg = msghdr()
+                        msg.msg_iov = iovPtr
+                        msg.msg_iovlen = 2
+                        _ = sendmsg(fd, &msg, MSG_DONTWAIT)
+                    }
+                }
+            }
         }
+    }
+
+    /// TCP 稳态数据包/ACK 不需要重复刷新 domainHints（SOCKS5 交接只在 SYN 建连后查一次）。
+    /// SYN（flags & 0x02 != 0）或非 TCP 包返回 true。
+    private static func needsHintUpdate(_ packet: Data) -> Bool {
+        guard let first = packet.first else { return true }
+        let version = first >> 4
+        if version == 4 {
+            guard packet.count >= 20 else { return true }
+            let proto = packet[packet.startIndex + 9]
+            guard proto == 6 else { return true } // 非 TCP
+            let ihl = Int(first & 0x0F) * 4
+            guard ihl >= 20, packet.count >= ihl + 14 else { return true }
+            let flags = packet[packet.startIndex + ihl + 13]
+            return (flags & 0x02) != 0
+        } else if version == 6 {
+            guard packet.count >= 40 else { return true }
+            let nextHdr = packet[packet.startIndex + 6]
+            guard nextHdr == 6 else { return true }
+            guard packet.count >= 54 else { return true }
+            let flags = packet[packet.startIndex + 40 + 13]
+            return (flags & 0x02) != 0
+        }
+        return true
     }
 
     /// 本地地址文本（ip:port），查不到时返回 nil。
@@ -610,17 +652,25 @@ final class StreamProxyEngine: TunnelEngine {
         thread.name = "hev-\(name)"
         thread.start()
 
-        // hev → OS：把解密后的包交回分派器
-        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: .global())
+        // hev → OS：把解密后的包交回分派器。
+        // 使用专用串行队列 + 复用 64KiB 缓冲区：原先在 while 循环里每包 new 一个 64KiB
+        // Array（repeating: 0），64 MiB 下载要白白分配并清零 ~3 GB 堆内存！
+        let bridgeQueue = DispatchQueue(label: "com.alick.flame.hev.bridge", qos: .userInitiated)
+        let recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: 65536)
+        let source = DispatchSource.makeReadSource(fileDescriptor: bridgeFD, queue: bridgeQueue)
         source.setEventHandler { [weak self] in
             guard let self, self.running else { return }
+            let fd = self.bridgeFD
+            guard fd >= 0 else { return }
             while true {
-                var buf = [UInt8](repeating: 0, count: 65536)
-                let n = recv(self.bridgeFD, &buf, buf.count, MSG_DONTWAIT)
+                let n = recv(fd, recvBuf, 65536, MSG_DONTWAIT)
                 guard n > 4 else { break }
-                let pkt = Data(buf[4..<n])
+                let pkt = Data(bytes: recvBuf.advanced(by: 4), count: n - 4)
                 self.outbound?(pkt)
             }
+        }
+        source.setCancelHandler {
+            recvBuf.deallocate()
         }
         source.resume()
         bridgeSource = source

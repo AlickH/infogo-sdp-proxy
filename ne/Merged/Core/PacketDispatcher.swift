@@ -295,7 +295,9 @@ final class PacketDispatcher {
         parts.append("x:" + merged.sorted().joined(separator: ","))
         parts.append("d:" + list.flatMap(\.dnsServers).joined(separator: ","))
         parts.append("m:" + list.map(\.dnsMatchDomain).filter { !$0.isEmpty }.joined(separator: ","))
-        parts.append("t:" + String(list.map(\.mtu).max() ?? 1280))
+        let l3MTUs = list.filter { !$0.terminatesFlows }.map(\.mtu)
+        let chosenMTU = l3MTUs.min() ?? (list.map(\.mtu).max() ?? 1280)
+        parts.append("t:" + String(chosenMTU))
         return parts.joined(separator: "|")
     }
 
@@ -510,7 +512,9 @@ final class PacketDispatcher {
             settings.dnsSettings = d
         }
 
-        settings.mtu = NSNumber(value: list.map(\.mtu).max() ?? 1280)
+        let l3MTUs = list.filter { !$0.terminatesFlows }.map(\.mtu)
+        let chosenMTU = l3MTUs.min() ?? (list.map(\.mtu).max() ?? 1280)
+        settings.mtu = NSNumber(value: chosenMTU)
         return settings
     }
 
@@ -743,12 +747,17 @@ final class PacketDispatcher {
         let name = engine.name
         // 流键里用对象标识而不是引擎名：避免每包对 String 做哈希。
         let engineID = ObjectIdentifier(engine)
+        let terminates = engine.terminatesFlows
         engine.onOutbound { [weak self] packet in
             guard let self = self else { return }
-            // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
             let version = (packet.first ?? 0) >> 4
             var restored: Data
-            if version == 6 {
+            if terminates {
+                // 终结型引擎（StreamProxyEngine / hev）不经过源地址 NAT 也不经过 fake-IP 改写：
+                // hev 直接用内核地址和假 IP 作为回程源/目的，零锁直通写回。
+                restored = packet
+            } else if version == 6 {
+                // 引擎 → OS：把 NAT 过的目的地址还原成内核认得的隧道地址
                 if let kernelSrc = self.kernelSource6(for: name) {
                     restored = SourceRewriter.rewriteIPv6(packet, destination: kernelSrc)
                         ?? packet
