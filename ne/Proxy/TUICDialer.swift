@@ -72,10 +72,11 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
             let ccKind: QUICCongestionControlKind = {
                 switch ccRaw {
                 case "bbr": return .bbr
-                case "cubic": return .cubic
-                default: return .newReno
+                case "newreno", "new_reno", "new-reno": return .newReno
+                default: return .cubic
                 }
             }()
+            let reduceRTT = config.bool("reduce-rtt")
             let cwndPackets = Int((config["cwnd"] ?? "").trimmingCharacters(in: .whitespaces)) ?? 0
             let heartbeatMs = Double((config["heartbeat-interval"] ?? "").trimmingCharacters(in: .whitespaces))
             let heartbeatInterval = max(1.0, (heartbeatMs ?? 10_000.0) / 1000.0)
@@ -113,7 +114,8 @@ final class TUICDialer: ProxyDialer, @unchecked Sendable {
                                             udpRelayMode: relayMode,
                                             congestionControl: ccKind,
                                             cwndPackets: cwndPackets,
-                                            heartbeatInterval: heartbeatInterval)
+                                            heartbeatInterval: heartbeatInterval,
+                                            reduceRTT: reduceRTT)
                 } else {
                     error = "tuic 不支持的 quic-stack=\(stack)"
                 }
@@ -365,6 +367,7 @@ actor TUICSwiftCore: TUICCoreHandle {
     private let congestionControl: QUICCongestionControlKind
     private let cwndPackets: Int
     private let heartbeatInterval: TimeInterval
+    private let reduceRTT: Bool
     private var connection: SwiftQUICConnection?
     private var authenticated = false
     /// 并发 connect 只允许一个在建立连接，其他人等它的结果
@@ -381,9 +384,10 @@ actor TUICSwiftCore: TUICCoreHandle {
          alpn: [String], skipVerify: Bool, echConfigList: Data?,
          clientCertificate: QUICClientCertificate,
          udpRelayMode: TUICUDPRelayMode = .native,
-         congestionControl: QUICCongestionControlKind = .newReno,
+         congestionControl: QUICCongestionControlKind = .cubic,
          cwndPackets: Int = 0,
-         heartbeatInterval: TimeInterval = 10) {
+         heartbeatInterval: TimeInterval = 10,
+         reduceRTT: Bool = false) {
         self.host = host
         self.port = port
         self.serverName = TUICSwiftCore.serverName(server: sniHost, sni: sni)
@@ -397,6 +401,7 @@ actor TUICSwiftCore: TUICCoreHandle {
         self.congestionControl = congestionControl
         self.cwndPackets = cwndPackets
         self.heartbeatInterval = heartbeatInterval
+        self.reduceRTT = reduceRTT
     }
 
     /// TUIC 的 SNI 独立于 server：显式 sni 优先；没配时域名用 server、
@@ -616,14 +621,17 @@ actor TUICSwiftCore: TUICCoreHandle {
             config.clientCertificatePEM = clientCertificate.certificatePEM
             config.clientPrivateKeyPEM = clientCertificate.privateKeyPEM
         }
+        config.maxDatagramSize = 1400
         config.initialMaxData = 64 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
         config.idleTimeout = 60
         config.congestionControl = congestionControl
         if cwndPackets > 0 {
-            config.initialCongestionWindow = cwndPackets * 1200
+            config.initialCongestionWindow = cwndPackets * config.maxDatagramSize
         }
         config.keepAliveInterval = heartbeatInterval
+        config.sessionCache = QUICSessionCache.shared
+        config.enableEarlyData = reduceRTT
         if let qlog = ProcessInfo.processInfo.environment["SDP_SWIFT_QUIC_QLOG"],
            !qlog.isEmpty {
             config.qlogPath = qlog
