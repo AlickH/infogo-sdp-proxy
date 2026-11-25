@@ -145,7 +145,7 @@ final class Hysteria1SwiftClient: @unchecked Sendable {
         config.insecure = insecure
         config.initialMaxData = 32 * 1024 * 1024
         config.initialMaxStreamData = 16 * 1024 * 1024
-        config.maxDatagramSize = 1200
+        config.maxDatagramSize = 1400
         config.idleTimeout = 30
         config.keepAliveInterval = 10
         // v1 的速率协商：客户端把 up/down 写进 clientHello，服务端在

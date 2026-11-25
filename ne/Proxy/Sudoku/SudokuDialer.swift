@@ -331,11 +331,18 @@ final class SudokuTable {
     }
 
     func pickPuzzle(_ b: UInt8, draw: UInt64) -> [UInt8] {
+        let (a, c, d, e) = pickPuzzle4(b, draw: draw)
+        return [a, c, d, e]
+    }
+
+    /// 零堆分配版本：直接返回 4 字节元组，消除编码热路径上每字节一次 `[UInt8]` 分配。
+    @inline(__always)
+    func pickPuzzle4(_ b: UInt8, draw: UInt64) -> (UInt8, UInt8, UInt8, UInt8) {
         let puzzles = encodeTable[Int(b)]
         let puzzle = puzzles[Int((draw >> 32) * UInt64(puzzles.count) >> 32)]
         let perm = sudokuPermShifts[Int((draw & 0xffff_ffff) * 24 >> 32)]
-        return [puzzle[Int(perm[0])], puzzle[Int(perm[1])],
-                puzzle[Int(perm[2])], puzzle[Int(perm[3])]]
+        return (puzzle[Int(perm[0])], puzzle[Int(perm[1])],
+                puzzle[Int(perm[2])], puzzle[Int(perm[3])])
     }
 
     private static func resolveLayout(preference: String, customPattern: String) throws -> SudokuLayout {
@@ -648,31 +655,65 @@ struct SudokuPureEncoder {
         return chunks
     }
 
+    /// 一次编码整批数据到连续缓冲，供单次 transport.send 合并发送，避免每 3.6KB 阻塞等一次发送完成。
+    mutating func encodeAll(_ p: [UInt8]) -> Data {
+        guard !p.isEmpty else { return Data() }
+        let expansion = threshold == 0 ? 4 : 9
+        var out: [UInt8] = []
+        out.reserveCapacity(p.count * expansion + 16)
+        appendPayload(&out, p[...])
+        if threshold != 0 {
+            let draw = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: draw)) < threshold {
+                let pool = table.paddingPool
+                out.append(pool[Int((draw >> 32) * UInt64(pool.count) >> 32)])
+            }
+        }
+        return Data(out)
+    }
+
     private mutating func appendPayload(_ out: inout [UInt8], _ p: ArraySlice<UInt8>) {
         let pool = table.paddingPool
+        let poolCount = UInt64(pool.count)
+        let thresh = threshold
+        if thresh == 0 {
+            for b in p {
+                let draw = rng.next()
+                let (p0, p1, p2, p3) = table.pickPuzzle4(b, draw: draw)
+                out.append(p0)
+                out.append(p1)
+                out.append(p2)
+                out.append(p3)
+            }
+            return
+        }
         for b in p {
             let draw = rng.next()
-            let puzzle = table.pickPuzzle(b, draw: draw)
-            if threshold != 0 {
-                for _ in 0..<2 {
-                    let d = rng.next()
-                    if UInt64(UInt32(truncatingIfNeeded: d)) < threshold {
-                        out.append(pool[Int((d >> 32) * UInt64(pool.count) >> 32)])
-                    }
-                }
+            let (p0, p1, p2, p3) = table.pickPuzzle4(b, draw: draw)
+            let d0 = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: d0)) < thresh {
+                out.append(pool[Int((d0 >> 32) * poolCount >> 32)])
             }
-            out.append(puzzle[0])
-            if threshold == 0 {
-                out.append(contentsOf: puzzle[1...])
-                continue
+            let d1 = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: d1)) < thresh {
+                out.append(pool[Int((d1 >> 32) * poolCount >> 32)])
             }
-            for i in 1..<4 {
-                let d = rng.next()
-                if UInt64(UInt32(truncatingIfNeeded: d)) < threshold {
-                    out.append(pool[Int((d >> 32) * UInt64(pool.count) >> 32)])
-                }
-                out.append(puzzle[i])
+            out.append(p0)
+            let d2 = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: d2)) < thresh {
+                out.append(pool[Int((d2 >> 32) * poolCount >> 32)])
             }
+            out.append(p1)
+            let d3 = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: d3)) < thresh {
+                out.append(pool[Int((d3 >> 32) * poolCount >> 32)])
+            }
+            out.append(p2)
+            let d4 = rng.next()
+            if UInt64(UInt32(truncatingIfNeeded: d4)) < thresh {
+                out.append(pool[Int((d4 >> 32) * poolCount >> 32)])
+            }
+            out.append(p3)
         }
     }
 }
@@ -1225,18 +1266,26 @@ final class ByteTCP: SudokuByteStream, @unchecked Sendable {
     func readExactly(_ n: Int) throws -> Data {
         guard n > 0 else { return Data() }
         while buffer.count - bufferOffset < n {
-            let (data, complete) = try receiveOnce(max: max(n - (buffer.count - bufferOffset), 1))
-            if !data.isEmpty { buffer.append(data); continue }
+            let need = n - (buffer.count - bufferOffset)
+            let (data, complete) = try receiveOnce(max: max(need, 256 * 1024))
+            if !data.isEmpty {
+                if bufferOffset == buffer.count {
+                    buffer.removeAll(keepingCapacity: true)
+                    bufferOffset = 0
+                }
+                buffer.append(data)
+                continue
+            }
             if complete { throw SudokuCoreError.eof }
         }
         let start = buffer.startIndex + bufferOffset
         let end = start + n
-        let out = buffer.subdata(in: start..<end)
+        let out = Data(buffer[start..<end])
         bufferOffset += n
         if bufferOffset == buffer.count {
-            buffer = Data()
+            buffer.removeAll(keepingCapacity: true)
             bufferOffset = 0
-        } else if bufferOffset > 8192 {
+        } else if bufferOffset >= 65536 && bufferOffset * 2 >= buffer.count {
             buffer.removeFirst(bufferOffset)
             bufferOffset = 0
         }
@@ -1306,12 +1355,13 @@ final class SudokuSession: @unchecked Sendable {
         self.decoder = decoder
     }
 
-    /// 应用数据 → record 分帧 → obfs 编码 → TCP
+    /// 应用数据 → record 分帧 → obfs 编码 → 单次 TCP 发送
     func writeApp(_ data: [UInt8]) throws {
         guard !data.isEmpty else { return }
         let framed = try record.frame(Data(data))
-        for chunk in encoder.encodeChunks([UInt8](framed)) {
-            try transport.send(Data(chunk))
+        let encoded = encoder.encodeAll([UInt8](framed))
+        if !encoded.isEmpty {
+            try transport.send(encoded)
         }
     }
 
@@ -1320,13 +1370,13 @@ final class SudokuSession: @unchecked Sendable {
         guard max > 0 else { return [] }
         while decoded.count - decodedOffset == 0 {
             if raw.count - rawOffset == 0 {
-                guard let chunk = try transport.readSome(max: 32 * 1024), !chunk.isEmpty else {
+                guard let chunk = try transport.readSome(max: 256 * 1024), !chunk.isEmpty else {
                     throw SudokuCoreError.eof
                 }
                 raw = [UInt8](chunk)
                 rawOffset = 0
             }
-            let (plain, consumed) = try decoder.decode(raw[rawOffset...], max: max)
+            let (plain, consumed) = try decoder.decode(raw[rawOffset...], max: Swift.max(max, 65536))
             rawOffset += consumed
             if rawOffset == raw.count { raw = []; rawOffset = 0 }
             if !plain.isEmpty { decoded.append(contentsOf: plain) }

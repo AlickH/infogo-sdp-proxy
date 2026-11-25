@@ -120,7 +120,7 @@ final class ShadowQUICDialer: ProxyDialer, @unchecked Sendable {
             error = udpError
         }
 
-        var congestionControl = cc ?? .newReno
+        var congestionControl = cc ?? .cubic
         if up > 0 || down > 0 || cc == .brutal {
             congestionControl = .brutal
         }

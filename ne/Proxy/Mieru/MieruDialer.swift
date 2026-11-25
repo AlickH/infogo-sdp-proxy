@@ -313,6 +313,7 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     private var closed = false
     private var recvStarted = false
     fileprivate(set) var readBuffer = Data()
+    private var readBufferOffset = 0
 
     init(tcp: ByteTCP, key: Data, username: String, sessionID: UInt32,
          trafficPattern: MieruTrafficPattern? = nil) {
@@ -327,14 +328,19 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
     }
 
     func writeApp(_ data: Data) throws {
+        guard !data.isEmpty else { return }
         sendLock.lock()
         defer { sendLock.unlock() }
         var offset = 0
         // low-entropy 会放大载荷（mode 32 翻倍），chunk 取 16KB 保证编码后 < 65535。
         let maxChunk = lowEntropy == nil ? 32 * 1024 : 16 * 1024
+        let segs = (data.count + maxChunk - 1) / maxChunk
+        var batch = Data()
+        batch.reserveCapacity(data.count + segs * 80)
         while offset < data.count {
             let n = min(maxChunk, data.count - offset)
-            let chunk = data.subdata(in: offset..<(offset + n))
+            let start = data.startIndex + offset
+            let chunk = Data(data[start..<(start + n)])
             offset += n
             // prefix/suffix 填充由 traffic-pattern 的 padding 上限决定；不加密，
             // 对端按 metadata 的长度字段跳过。
@@ -354,17 +360,16 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
                     lowEntropyMode: lowEntropy.mode.rawValue, lowEntropyMask: mask,
                     extractedPayloadLen: UInt16(n), lowEntropyRotation: lowEntropy.rotation)
                 sendSeq &+= 1
-                var out = sendCipher.encrypt(Data(meta.data))
-                out.append(contentsOf: prefix)
+                batch.append(sendCipher.encrypt(Data(meta.data)))
+                batch.append(contentsOf: prefix)
                 let sealed = sendCipher.encrypt(chunk)
                 let body = sealed.prefix(n)
                 let tag = sealed.suffix(16)
                 let encoded = MieruLowEntropy.encode([UInt8](body), mode: lowEntropy.mode,
                                                      halfMask: mask, rotation: lowEntropy.rotation)
-                out.append(contentsOf: encoded)
-                out.append(tag)
-                out.append(contentsOf: suffix)
-                try tcp.send(out)
+                batch.append(contentsOf: encoded)
+                batch.append(tag)
+                batch.append(contentsOf: suffix)
             } else {
                 let meta = MieruMetadata.data(protocol: MieruProtocol.dataClientToServer,
                                               sessionID: sessionID, seq: sendSeq,
@@ -373,32 +378,46 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
                                               payloadLen: UInt16(n),
                                               suffixLen: UInt8(suffix.count))
                 sendSeq &+= 1
-                var out = sendCipher.encrypt(Data(meta.data))
-                out.append(contentsOf: prefix)
-                out.append(sendCipher.encrypt(chunk))
-                out.append(contentsOf: suffix)
-                try tcp.send(out)
+                batch.append(sendCipher.encrypt(Data(meta.data)))
+                batch.append(contentsOf: prefix)
+                batch.append(sendCipher.encrypt(chunk))
+                batch.append(contentsOf: suffix)
             }
         }
+        try tcp.send(batch)
+    }
+
+    private func consumeReadBuffer(max: Int) -> Data {
+        let avail = readBuffer.count - readBufferOffset
+        let n = min(max, avail)
+        let start = readBuffer.startIndex + readBufferOffset
+        let out = Data(readBuffer[start..<(start + n)])
+        readBufferOffset += n
+        if readBufferOffset == readBuffer.count {
+            readBuffer.removeAll(keepingCapacity: true)
+            readBufferOffset = 0
+        } else if readBufferOffset >= 65536 && readBufferOffset * 2 >= readBuffer.count {
+            readBuffer.removeFirst(readBufferOffset)
+            readBufferOffset = 0
+        }
+        return out
     }
 
     func readApp(max: Int) throws -> Data? {
-        if !readBuffer.isEmpty {
-            let n = min(max, readBuffer.count)
-            let out = readBuffer.prefix(n)
-            readBuffer.removeFirst(n)
-            return out
+        if readBuffer.count > readBufferOffset {
+            return consumeReadBuffer(max: max)
         }
         while true {
             let seg = try readSegment()
             switch seg.protocolType {
-            case MieruProtocol.dataServerToClient:
+            case MieruProtocol.dataServerToClient, MieruProtocol.dataServerToClientLowEntropy:
                 if !seg.payload.isEmpty {
+                    if readBufferOffset == readBuffer.count {
+                        readBuffer.removeAll(keepingCapacity: true)
+                        readBufferOffset = 0
+                    }
                     readBuffer.append(seg.payload)
-                    let n = min(max, readBuffer.count)
-                    let out = readBuffer.prefix(n)
-                    readBuffer.removeFirst(n)
-                    return out
+                    return consumeReadBuffer(max: max)
                 }
             case MieruProtocol.closeSessionRequest:
                 try sendCloseResponse(seq: seg.seq)
@@ -409,14 +428,6 @@ final class MieruSession: MieruAppSession, @unchecked Sendable {
                 return nil
             case MieruProtocol.ackServerToClient:
                 continue
-            case MieruProtocol.dataServerToClientLowEntropy:
-                if !seg.payload.isEmpty {
-                    readBuffer.append(seg.payload)
-                    let n = min(max, readBuffer.count)
-                    let out = readBuffer.prefix(n)
-                    readBuffer.removeFirst(n)
-                    return out
-                }
             default:
                 continue
             }

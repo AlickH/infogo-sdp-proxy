@@ -846,7 +846,7 @@ final class SnellConnection: @unchecked Sendable {
                     try sendRaw(legacySealed(payload))
                 } else {
                     var offset = 0
-                    let chunkLimit = config.unshaped ? 0xffff : 1200
+                    let chunkLimit = config.unshaped ? 0xffff : 0x3fff
                     let frames = (payload.count + chunkLimit - 1) / chunkLimit
                     var out = Data()
                     out.reserveCapacity(payload.count + frames * 40)
