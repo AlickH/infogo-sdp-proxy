@@ -139,7 +139,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Core/LatencyStore.swift ne/Merged/Core/EngineProtocol.swift \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
-  macapp/Core/Streams.swift ne/MITM/NWBridge.swift \
+  Shared/Streams.swift ne/MITM/NWBridge.swift \
   Tools/MITMRuntimeTestStub.swift \
   ne/Merged/Net/LocalProxyServer.swift \
   Tools/LocalSocksUDPSelfTest.swift \
@@ -169,7 +169,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Core/LatencyStore.swift ne/Merged/Core/EngineProtocol.swift \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
-  macapp/Core/Streams.swift ne/MITM/NWBridge.swift \
+  Shared/Streams.swift ne/MITM/NWBridge.swift \
   Tools/MITMRuntimeTestStub.swift \
   Tools/LocalProxyTestSupport.swift \
   ne/Merged/Net/LocalProxyServer.swift \

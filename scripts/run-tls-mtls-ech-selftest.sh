@@ -231,7 +231,7 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -Xfrontend -strict-concurrency=minimal -D BORING_TLS \
     -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
     -import-objc-header Tools/TLSCoreSelfTest/bridge.h \
-    macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \
+    Shared/Profile.swift Shared/ProfileYAML.swift \
     ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/BoringTLSStream.swift \
     "$D/profile-check/main.swift" "$D/obj/BoringTLS.o" \

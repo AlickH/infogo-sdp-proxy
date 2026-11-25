@@ -35,7 +35,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   -import-objc-header Tools/IPv6DirectBridge.h \
   -I"$FW/Headers" -Ine -IVendor/QuickJS -F"$FWDIR" \
   ne/Merged/Core/EngineProtocol.swift ne/Merged/Net/SourceRewriter.swift \
-  macapp/Core/TakeoverMode.swift \
+  Shared/TakeoverMode.swift \
   ne/Merged/Net/RequestLog.swift \
   ne/Merged/Rule/ProtocolSniffer.swift \
   ne/Merged/Rule/RuleHitStore.swift \

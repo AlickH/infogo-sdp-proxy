@@ -76,7 +76,7 @@ swiftc -swift-version 6 -O -strict-concurrency=minimal -suppress-warnings \
     ne/Proxy/Core/Mekya.swift \
     ne/Proxy/VMess/VMessUDPTransport.swift \
     ne/Merged/Net/UDPFlow.swift \
-    macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \
+    Shared/Profile.swift Shared/ProfileYAML.swift \
     Tools/RealityShadowSelfTestSupport.swift \
     Tools/TransportOptsSelfTest/Support.swift Tools/TransportOptsSelfTest/main.swift \
     "$WORK/QUICTLSBridge.o" -F "$FW" -framework SDPTransport -framework Network -framework Foundation -framework Security \

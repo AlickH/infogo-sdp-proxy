@@ -62,21 +62,21 @@ SELFTEST_NE_SOURCES=(
     # SpotierCore 整个模块（NE target 也是整目录纳入）：EasyTier 引擎
     # 依赖 ETWireEngine / MeshEngineConfiguration，只给 ETKCP.swift 不够。
     Vendor/SpotierCore/*/*.swift
-    macapp/Core/NativeProxyTypes.swift
+    Shared/NativeProxyTypes.swift
     # PacketDispatcher 的 buildSettings 用 TakeoverMode（App/NE 共用定义）。
-    macapp/Core/TakeoverMode.swift
-    macapp/Core/Profile.swift
-    macapp/Core/ProfileYAML.swift
-    macapp/Core/RuleSet.swift
-    macapp/Core/ProxyProviderLoader.swift
-    macapp/Core/RuleText.swift
-    macapp/Core/Streams.swift
-    macapp/Core/SharedToken.swift
-    macapp/Core/SharedStore.swift
-    macapp/Core/DNS.swift
-    macapp/Core/Config.swift
+    Shared/TakeoverMode.swift
+    Shared/Profile.swift
+    Shared/ProfileYAML.swift
+    Shared/RuleSet.swift
+    Shared/ProxyProviderLoader.swift
+    Shared/RuleText.swift
+    Shared/Streams.swift
+    Shared/SharedToken.swift
+    Shared/SharedStore.swift
+    Shared/DNS.swift
+    Shared/Config.swift
     macapp/Core/RSA.swift
-    macapp/Core/ApiClient.swift
-    macapp/Core/SessionNum.swift
-    macapp/Core/TLSHTTP.swift
+    Shared/ApiClient.swift
+    Shared/SessionNum.swift
+    Shared/TLSHTTP.swift
 )

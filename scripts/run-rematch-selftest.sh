@@ -95,13 +95,13 @@ echo "  echo: TCP=127.0.0.1:$TCP_PORT UDP=127.0.0.1:$UDP_PORT"
 
 echo "==> 编译探针（生产 Profile/ProfileYAML/RuleEngine/LocalProxyServer/DirectEgress）"
 swiftc -O -swift-version 5 -parse-as-library \
-  macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \
+  Shared/Profile.swift Shared/ProfileYAML.swift \
   ne/Proxy/Core/ProxyStream.swift ne/Proxy/Core/ProxyTransport.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Core/LatencyStore.swift \
   ne/Merged/Core/EngineProtocol.swift \
   ne/Merged/Rule/RuleEngine.swift ne/Merged/Rule/GeoSite.swift ne/Merged/Rule/UserAgentRules.swift \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
-  macapp/Core/Streams.swift ne/Merged/Net/LocalProxyServer.swift \
+  Shared/Streams.swift ne/Merged/Net/LocalProxyServer.swift \
   Tools/RematchSelfTest/main.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
   -framework Security \

@@ -321,7 +321,7 @@ build_probe() {
         Tools/RealityChainSelfTest/KCPTunStub.swift \
         ne/Merged/Net/UDPFlow.swift \
         ne/Merged/Core/Diag.swift \
-        macapp/Core/NativeProxyTypes.swift \
+        Shared/NativeProxyTypes.swift \
         Tools/RealityChainSelfTest/RegistryStubs.swift \
         "${PROBE_OBJS[@]}" \
         Tools/RealityChainSelfTest/main.swift \

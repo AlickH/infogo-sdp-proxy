@@ -116,8 +116,8 @@ retry_build swiftc -O -swift-version 6 -suppress-warnings \
     -I ne -I "$FW/SDPTransport.framework/Headers" "${SELFTEST_INCLUDES[@]}" \
     -import-objc-header "$D/bridge.h" \
     Tools/TLSMirrorSelfTest/main.swift \
-    macapp/Core/Profile.swift \
-    macapp/Core/ProfileYAML.swift \
+    Shared/Profile.swift \
+    Shared/ProfileYAML.swift \
     ne/Proxy/Core/ProxyStream.swift \
     ne/Proxy/Core/ProxyTransport.swift \
     ne/Proxy/Core/BoringTLSStream.swift \

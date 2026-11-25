@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 
 swiftc -O -swift-version 5 \
-    macapp/Core/Profile.swift macapp/Core/ProfileYAML.swift \
+    Shared/Profile.swift Shared/ProfileYAML.swift \
     Tools/ProfileYAMLSelfTest/main.swift \
     -o build/profile-yaml-selftest
 
