@@ -52,15 +52,19 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 
 rm -rf "$OUT"
 echo "编译 Tsbridge: target=$TARGET deployment=$MACOSX_DEPLOYMENT_TARGET"
-# 构建标签：唯一允许值是 nomihomo。mihomo（GPLv3）已从本项目移除，
-# 不再有 no_tailscale/full 组合。
+# 构建标签：唯一允许基础值是 nomihomo（mihomo GPLv3 已移除），
+# 附加 Tailscale 官方 ts_omit_* 裁剪标签，去掉客户端与本桥接层不使用的
+# 网页后台、Tailscale SSH、Taildrop、Taildrive、K8s/AWS/Linux 守护进程等模块
+# （保留核心组网、DERP/DISCO、MagicDNS、双向访问、Exit Node、子网路由与 tsnet 必需的 serve/acme）。
 TAGS="${TSBRIDGE_TAGS:-nomihomo}"
 if [ "$TAGS" != "nomihomo" ]; then
     echo "错误：唯一允许的构建标签是 nomihomo（当前 TSBRIDGE_TAGS=${TAGS}）" >&2
     exit 1
 fi
-echo "构建标签: $TAGS"
-gomobile bind -target="$TARGET" -tags="$TAGS" -o "$OUT" tsbridge
+TS_OMIT_TAGS="ts_omit_webclient,ts_omit_ssh,ts_omit_taildrop,ts_omit_drive,ts_omit_kube,ts_omit_aws,ts_omit_cloud,ts_omit_bird,ts_omit_tap,ts_omit_iptables,ts_omit_dbus,ts_omit_networkmanager,ts_omit_resolved,ts_omit_sdnotify,ts_omit_linuxdnsfight,ts_omit_synology,ts_omit_androidbin,ts_omit_androiddns,ts_omit_flashappliance,ts_omit_relayserver,ts_omit_capture,ts_omit_appconnectors,ts_omit_c2n,ts_omit_clientupdate,ts_omit_completion,ts_omit_completion_scripts,ts_omit_doctor,ts_omit_cliconndiag,ts_omit_debug,ts_omit_debugeventbus,ts_omit_debugportmapper,ts_omit_desktop_sessions,ts_omit_logtail,ts_omit_netlog,ts_omit_syslog,ts_omit_posture,ts_omit_qrcodes,ts_omit_remoteconfig,ts_omit_runtimemetrics,ts_omit_clientmetrics,ts_omit_usermetrics,ts_omit_syspolicy,ts_omit_systray,ts_omit_tailnetlock,ts_omit_tpm,ts_omit_wakeonlan,ts_omit_webbrowser,ts_omit_ace,ts_omit_identityfederation,ts_omit_outboundproxy,ts_omit_portlist,ts_omit_unixsocketidentity"
+FULL_TAGS="${TAGS},${TS_OMIT_TAGS}"
+echo "构建标签: $FULL_TAGS"
+gomobile bind -target="$TARGET" -tags="$FULL_TAGS" -ldflags="-s -w" -o "$OUT" tsbridge
 
 echo "已生成: $OUT"
 du -sh "$OUT"
