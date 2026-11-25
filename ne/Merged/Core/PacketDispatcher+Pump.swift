@@ -1,0 +1,581 @@
+import Foundation
+import NetworkExtension
+
+extension PacketDispatcher {
+    // MARK: - 搬运
+
+    /// 每个包最多记一条采样日志（每 N 个包），避免热路径上频繁写盘。
+    ///
+    /// 原来 `engine?.name != "sdp"` 会让**所有 WG/TS 的包**逐条落盘：
+    /// 每条都要新建 ISO8601 格式化器、开/关一次文件句柄，大流量下这块
+    /// 开销比转发本身还高。诊断改用「首次若干条 + 千分之一采样」。
+    /// DNS 接管开关。默认关闭。
+    ///
+    /// 打开后系统全部 DNS 查询都会经过本进程（matchDomains 含空字符串），
+    /// 我们据此建立「域名 ↔ 假 IP」映射，域名规则才能生效。但这条链路
+    /// 上任何一环出错（上游不可达、假 IP 还原失败、回程 NAT 缺失）都会
+    /// 让整机解析失败。因此它不是默认行为，而是需要显式启用的能力。
+    static let takeoverDNS = true
+
+    static let logSampleFirst: UInt64 = 12
+    static let logSampleEvery: UInt64 = 2000
+
+    func shouldLogPacket(_ seq: UInt64) -> Bool {
+        seq <= Self.logSampleFirst || seq % Self.logSampleEvery == 0
+    }
+
+    func pump() {
+        guard running else { return }
+        flow.readPackets { [weak self] packets, _ in
+            guard let self = self, self.running else { return }
+            if !packets.isEmpty {
+                self.counters.async(flags: .barrier) {
+                    self.inboundCount += UInt64(packets.count)
+                }
+            }
+            // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
+            // 整批包共用——原来每个包都要加锁并复制一次数组。
+            let table = self.lock.withLock { self.table }
+            let table6 = self.lock.withLock { self.table6 }
+            let rules = self.lock.withLock { self.ruleEngine }
+            let defaultOut = self.lock.withLock { self.defaultOutbound }
+            let directEngine = self.lock.withLock { self.directEngine }
+            // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
+            // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
+            // 引擎支持（WG 的内存 TUN 一次 cgo 送多包）；流式引擎按连接处理，
+            // 必须逐包，domain/policy/rule 也只在逐包路径上有意义。
+            // 回程 NAT 的映射也攒到批次末尾一次加锁提交：原先每个包都要拿
+            // flowSourceLock / 主锁。这里把「投递」也推迟到批次末尾（见下面
+            // deliverTo 的 flush），所以提交发生在任何包交给引擎之前，
+            // 不存在「先投递、后登记」的可见性空窗。
+            var pendingFlowOps: [FlowOp] = []
+            var pendingKernelSources: [(String, UInt32)] = []
+            var pendingKernelSources6: [(String, String)] = []
+            var batchEngines: [TunnelEngine] = []
+            var batchPackets: [[Data]] = []
+            var batchIndex: [ObjectIdentifier: Int] = [:]
+            func deliverTo(_ engine: TunnelEngine, _ packet: Data,
+                           domain: String?, policy: String?,
+                           rule: String?, realIP: String?) {
+                guard engine.supportsBatchedDeliver else {
+                    engine.deliver(packet, domain: domain, policy: policy,
+                                   rule: rule, realIP: realIP)
+                    return
+                }
+                let id = ObjectIdentifier(engine)
+                if let idx = batchIndex[id] {
+                    batchPackets[idx].append(packet)
+                } else {
+                    batchIndex[id] = batchEngines.count
+                    batchEngines.append(engine)
+                    batchPackets.append([packet])
+                }
+            }
+            // 序号在本地累加，整批只写回一次锁：
+            // 原来每包一次 lock/unlock，小包高 PPS 时是很实在的开销。
+            var seq = self.inboundSeq
+            for packet in packets {
+                self.pcapSink?.append(packet, outbound: false)
+                // ── IPv6 ───────────────────────────────────────────────
+                // IPv6 不参与域名/假 IP（那套是 IPv4-only），但 IP-CIDR6 /
+                // PROTOCOL 这类与地址族无关的规则照常匹配；分流顺序与
+                // IPv4 的「规则 → 引擎路由 → FINAL」一致。
+                if (packet.first ?? 0) >> 4 == 6 {
+                    guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
+                    seq &+= 1
+                    let outbound6: Outbound?
+                    let connKey6 = self.flowKey6(packet)
+                    if let connKey6, let pinned = self.pinnedOutbound(connKey6) {
+                        outbound6 = pinned
+                    } else {
+                    // IPv6 也走用户规则：IP-CIDR6 / PROTOCOL 这类与地址族
+                    // 无关的规则必须能命中，否则它们等于永远不生效。
+                    //
+                    // 域名类规则在这里不可能命中——IPv6 没有假 IP 反查，
+                    // ctx.domain 始终为 nil。
+                    let ctx6 = MatchContext(
+                        destination: 0,
+                        destination6: dst6,
+                        port: IPv6Prefix.destinationPort(of: packet),
+                        domain: nil,
+                        ipProtocol: IPv6Prefix.ipProtocol(of: packet),
+                        source6: IPv6Prefix.source(of: packet),
+                        inType: "TUN"
+                    )
+                    if let matched = rules?.matchedRule(for: ctx6), let engine = rules {
+                        outbound6 = engine.outbound(for: matched)
+                    } else if let engine = table6?.match(dst6)?.engine {
+                        outbound6 = .tunnel(engine)
+                    } else if let final = rules?.finalOutbound {
+                        outbound6 = final
+                    } else if let d = defaultOut {
+                        outbound6 = d
+                    } else {
+                        outbound6 = .direct
+                    }
+                    }
+                    if let connKey6, let outbound6 { self.rememberFlow(connKey6, outbound6) }
+                    if self.shouldLogPacket(seq) {
+                        let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
+                        Diag.log("pump", "#\(seq) \(src) -> "
+                            + "\(IPv6Prefix.string(dst6)) \(packet.count)B -> "
+                            + "\(outbound6?.displayName ?? "无出站,丢弃")")
+                    }
+                    guard let outbound6 else { continue }
+                    // 与 IPv4 同一条策略：代理域的 QUIC（UDP 443）回 ICMPv6
+                    // unreachable，让客户端立刻回退 TCP，别等 QUIC 超时。
+                    if case .stream = outbound6,
+                       IPv6Prefix.ipProtocol(of: packet) == 17,
+                       IPv6Prefix.destinationPort(of: packet) == 443 {
+                        if let reply = RejectResponder.response(for: packet) {
+                            self.writeToFlow(reply)
+                        }
+                        Diag.log("quic", "阻断代理域 QUICv6 "
+                                 + "\(IPv6Prefix.string(dst6)):443")
+                        continue
+                    }
+                    switch outbound6 {
+                    case .reject:
+                        // IPv4/IPv6 都回 RST / ICMP，客户端立刻断开，
+                        // 不会一直重试到自己的超时。
+                        if let reply = RejectResponder.response(for: packet) {
+                            self.writeToFlow(reply)
+                        }
+                    case .direct:
+                        // 与 IPv4 同理：写回 flow 不是出口。IPv6 直连交给
+                        // 共享流式引擎终结后再从物理网卡拨号（DirectEgress）。
+                        guard let directEngine else {
+                            Diag.log("direct", "无直连出口，丢弃 #\(seq) -> "
+                                     + IPv6Prefix.string(dst6))
+                            continue
+                        }
+                        directEngine.deliver(packet, domain: nil,
+                                             policy: StreamProxyEngine.directPolicy)
+                    case .tunnel(let engine), .stream(let engine, _):
+                        let policyName = outbound6.policyName
+                        if let tunnelAddr = engine.tunnelSourceAddress6 {
+                            if let kernelSrc = IPv6Prefix.source(of: packet)
+                                .map(IPv6Prefix.string) {
+                                pendingKernelSources6.append((engine.name, kernelSrc))
+                            }
+                            if let fixed = SourceRewriter.rewriteIPv6(packet,
+                                                                      source: tunnelAddr) {
+                                deliverTo(engine, fixed, domain: nil, policy: policyName,
+                                          rule: nil, realIP: nil)
+                            } else {
+                                deliverTo(engine, packet, domain: nil, policy: policyName,
+                                          rule: nil, realIP: nil)
+                            }
+                        } else {
+                            deliverTo(engine, packet, domain: nil, policy: policyName,
+                                      rule: nil, realIP: nil)
+                        }
+                    }
+                    continue
+                }
+                guard let dst = IPPrefix.destination(of: packet) else { continue }
+                seq &+= 1
+
+                // DNS 查询拦截。系统 DNS 指向 198.18.0.2，发往它的包会
+                // 随 utun 进到这里。必须在规则之前处理：这些包不该被
+                // 当成普通流量分给某个引擎（会绕一圈回到自己）。
+                if self.interceptDNS(packet, dst: dst) { continue }
+
+                // 出站解析顺序：用户规则 → 引擎自带路由 → 默认出站。
+                // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
+                // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
+                // 把其中一段改成直连）。
+                let connKey = self.flowKey4(packet, dst: dst)
+                let outbound: Outbound?
+                var matchedRuleSource: String?
+                var hit: (domain: String, realIPs: [String])?
+                var domain: String?
+                // 假 IP 反查必须在 pinned 分支之外做：连接钉住的是出站，
+                // 但每个包仍然需要把假 IP 还原成真实 IP，否则流式引擎会
+                // 收到 198.18.x.x，请求记录也显示假地址。
+                hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
+                domain = hit?.domain
+                // 规则匹配和流式交接都要真实 IP；钉住的流也不能省——
+                // 引擎的 SOCKS/DIRECT 分支仍靠它决定实际拨号地址。
+                let realIPString = hit?.realIPs.first
+                let realIP = realIPString.flatMap { IPPrefix.parseIP($0) }
+                if let connKey, let pinned = self.pinnedOutbound(connKey) {
+                    outbound = pinned
+                } else {
+                    let sniff = self.protocolHint(packet: packet, dst: dst)
+                    // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
+                    // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
+                    domain = hit?.domain ?? sniff.host
+                    let ctx = MatchContext(
+                        destination: dst,
+                        port: IPPrefix.destinationPort(of: packet),
+                        domain: domain,
+                        ipProtocol: IPPrefix.ipProtocol(of: packet),
+                        source: IPPrefix.source(of: packet) ?? 0,
+                        inType: "TUN",
+                        sniffedProtocol: sniff.proto,
+                        realIP: realIP
+                    )
+                    let matched = rules?.matchedRule(for: ctx)
+                    if let matched, let engine = rules {
+                        outbound = engine.outbound(for: matched)
+                        matchedRuleSource = matched.source
+                    } else if let finalSource = rules?.finalRuleSource,
+                              let final = rules?.finalOutbound {
+                        outbound = final
+                        matchedRuleSource = finalSource
+                    } else if let engine = table?.match(dst)?.engine {
+                        outbound = .tunnel(engine)
+                    } else if let d = defaultOut {
+                        outbound = d
+                    } else {
+                        if !self.warnedMissingFinal {
+                            self.warnedMissingFinal = true
+                            Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
+                                    + "请在「规则」页设置「其余流量」的出栈策略。")
+                        }
+                        outbound = .direct
+                    }
+                }
+                if let connKey, let outbound { self.rememberFlow(connKey, outbound) }
+
+                if self.shouldLogPacket(seq) {
+                    let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
+                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
+                }
+
+                guard let outbound else { continue }
+
+                // 假 IP 的还原只属于三层隧道：它们要拿真实目的地址去选路。
+                // 流式/DIRECT 出口**故意保留假 IP**，让 hev 的 SOCKS 交接能
+                // 按假地址 1:1 反查域名和真实 IP；回程由 hev 直接以假 IP
+                // 作为源地址，不再需要 realIP→fakeIP 的反向表。
+                // REJECT 也用原包（假地址）构造 RST/ICMP，客户端才认。
+                var outgoing = packet
+                if case .tunnel = outbound, let hit {
+                    guard let firstReal = hit.realIPs.first,
+                          let restored = SourceRewriter.rewrite(packet, destination: firstReal) else {
+                        // DNS 响应还没解析完（或该域名上游无 A 记录）就来
+                        // 了连接：没有真实地址可用。丢弃比死循环好。
+                        Diag.log("fake", "假IP \(IPPrefix.string(dst)) 无真实地址，丢弃（域名=\(hit.domain)）")
+                        continue
+                    }
+                    outgoing = restored
+                    // 记住「真实IP → 假IP」，回程把源地址改回去。
+                    guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst)) else {
+                        // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
+                        continue
+                    }
+                    // 同一真实 IP 可能被多个域名共享，单靠 realIP→fakeIP
+                    // 的首次映射不足以区分连接。这里按「客户端 + 真实服务端」
+                    // 登记回程键：回程包（源为真实 IP）能算出同一个键。
+                    if let flowKey = self.fakeFlowKey(outgoing, outbound: false) {
+                        self.noteFakeFlow(flowKey, fakeIP: IPPrefix.string(dst))
+                    }
+                }
+
+                // 记规则命中：L3 用还原后的真实地址；流式/DIRECT 保留假地址
+                // （域名/真实 IP 由引擎的 hint 携带，不依赖这个 key）。
+                if let ruleSource = matchedRuleSource {
+                    self.noteRuleConnection(
+                        packet: outgoing,
+                        dst: IPPrefix.destination(of: outgoing) ?? dst,
+                        rule: ruleSource)
+                }
+
+                // 代理域的 QUIC（UDP 443）直接回 ICMP unreachable。
+                //
+                // 浏览器拿到 A/AAAA + alt-svc 后会先试 HTTP/3；QUIC 走 UDP，
+                // 经代理的 UDP 转发一旦慢/不可用，页面就要等 QUIC 超时才
+                // 回退 TCP，表现就是预览图、元素卡几秒。Surge 默认 block
+                // QUIC，让客户端立刻走 TCP。这里对 stream 出口做同样的事；
+                // DIRECT 的 QUIC 不受影响。
+                if case .stream = outbound,
+                   IPPrefix.ipProtocol(of: outgoing) == 17,
+                   IPPrefix.destinationPort(of: outgoing) == 443 {
+                    if let reply = RejectResponder.response(for: outgoing) {
+                        self.writeToFlow(reply)
+                    }
+                    Diag.log("quic", "阻断代理域 QUIC \(IPPrefix.string(dst)):443")
+                    continue
+                }
+
+                // DIRECT / REJECT 不走引擎：它们直接决定这个包的归宿。
+                switch outbound {
+                case .reject:
+                    // 回 RST / ICMP 而不是静默丢弃。
+                    //
+                    // 只丢包时客户端会一直重试到自己超时（十几秒），
+                    // 界面卡着不动、用户以为死机。明确的拒绝能立刻断开，
+                    // 与「目标不可达」的行为一致。
+                    if let reply = RejectResponder.response(for: outgoing) {
+                        self.writeToFlow(reply)
+                    }
+                    continue
+                case .direct:
+                    // DIRECT = 终结连接后从物理网卡拨号。
+                    //
+                    // 不能写回 flow：写回的是「隧道入站包」，内核不转发；
+                    // 而且目的地址在 includedRoutes 里，选路只会再回到 utun。
+                    // 交给引擎后，hev 会重建 TCP/UDP 流，DirectEgress 用
+                    // requiredInterface 绑物理网卡拨出去。
+                    guard let directEngine else {
+                        Diag.log("direct", "无直连出口，丢弃 #\(seq) -> \(IPPrefix.string(dst))")
+                        continue
+                    }
+                    directEngine.deliver(outgoing, domain: domain,
+                                         policy: StreamProxyEngine.directPolicy,
+                                         rule: matchedRuleSource,
+                                         realIP: realIPString)
+                    continue
+                case .tunnel(let engine), .stream(let engine, _):
+                    // 三层隧道（WG）做双向地址转换，详见 SourceRewriter 的说明：
+                    //   OS → 引擎：源 198.19.0.1 → 10.0.0.3（对端才认）
+                    //   引擎 → OS：目的 10.0.0.3 → 198.19.0.1（内核才认，否则回 RST）
+                    // 终结型引擎（SDP/TS/流式代理）不改，它们在用户态重建连接，
+                    // 源地址不参与对端回包决策。
+                    //
+                    // policy 随包一起下发：流式代理引擎内部承载着很多上游配置，
+                    // 需要知道这一条连接该用哪个。
+                    let policyName = outbound.policyName
+                    let tunnelAddrText = engine.tunnelSourceAddress
+                    let tunnelAddrV4 = engine.tunnelSourceV4
+                    if tunnelAddrV4 != nil || tunnelAddrText != nil {
+                        if let kernelSrc = IPPrefix.source(of: packet) {
+                            pendingKernelSources.append((engine.name, kernelSrc))
+                            if let key = flowKey(packet: outgoing,
+                                                 engineID: ObjectIdentifier(engine),
+                                                 outbound: true) {
+                                if IPPrefix.isConnectionEnd(of: packet) {
+                                    pendingFlowOps.append(.remove(key))
+                                } else {
+                                    pendingFlowOps.append(.set(key, kernelSrc))
+                                }
+                            }
+                        }
+                        let rewritten: Data?
+                        if let v4 = tunnelAddrV4 {
+                            rewritten = SourceRewriter.rewrite(outgoing, sourceAddress: v4)
+                        } else if let text = tunnelAddrText {
+                            rewritten = SourceRewriter.rewrite(outgoing, source: text)
+                        } else {
+                            rewritten = nil
+                        }
+                        if let fixed = rewritten {
+                            deliverTo(engine, fixed, domain: domain, policy: policyName,
+                                      rule: matchedRuleSource, realIP: realIPString)
+                        } else {
+                            deliverTo(engine, outgoing, domain: domain, policy: policyName,
+                                      rule: matchedRuleSource, realIP: realIPString)
+                        }
+                    } else {
+                        deliverTo(engine, outgoing, domain: domain, policy: policyName,
+                                  rule: matchedRuleSource, realIP: realIPString)
+                    }
+                }
+            }
+            if !pendingKernelSources.isEmpty {
+                self.lock.lock()
+                for (name, src) in pendingKernelSources { kernelSources[name] = src }
+                self.lock.unlock()
+            }
+            if !pendingKernelSources6.isEmpty {
+                self.lock.lock()
+                for (name, src) in pendingKernelSources6 { kernelSources6[name] = src }
+                self.lock.unlock()
+            }
+            if !pendingFlowOps.isEmpty {
+                flowSourceLock.lock()
+                for op in pendingFlowOps {
+                    switch op {
+                    case .set(let key, let src): flowKernelSources[key] = src
+                    case .remove(let key): flowKernelSources.removeValue(forKey: key)
+                    }
+                }
+                flowSourceLock.unlock()
+            }
+            for idx in batchEngines.indices where !batchPackets[idx].isEmpty {
+                batchEngines[idx].deliverBatch(batchPackets[idx])
+            }
+            self.lock.lock()
+            if seq > self.inboundSeq { self.inboundSeq = seq }
+            self.lock.unlock()
+            self.pump()
+        }
+    }
+
+    /// 把一个包原样写回 packetFlow。
+    ///
+    /// 只用于 REJECT 的回应（RST/ICMP）：那本来就是「从隧道回到应用」的包。
+    /// DIRECT 不能走这里——写回的包内核不会转发（见 setDirectEngine）。
+    // MARK: - 假 IP 回程 NAT
+
+    /// 真实IP → 假IP 的反向映射。
+    ///
+    /// 去程把假 IP 换成真实 IP 才能连出去，回程就必须再换回来：
+    /// 应用只认识它 DNS 拿到的那个假地址。表按真实 IP 索引，
+    /// 因为回程包里只有真实 IP。
+    ///
+    /// **用独立锁**：这张表在热路径上（每个假 IP 包的去程与回程都要访问），
+    /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
+    struct FlowNAT {
+        let fakeIP: String
+        var lastSeen: Date
+    }
+
+    /// 按连接记录内核为 L3 引擎选择的源地址。
+    /// 只按引擎记一个槽时，WG 内网 10.0.0.3 与公网 198.19.0.1 并发会互相覆盖。
+    /// L3 隧道回程 NAT 的流键。
+    ///
+    /// 原先每包拼 `"engine|proto|localPort|remoteIP|remotePort"` 再查表：
+    /// 每包 2–3 个 String 分配 + 哈希。改成定长结构后零分配，哈希只算小整数。
+    /// `engine` 用 `ObjectIdentifier`：引擎对象在隧道生命周期内稳定，且不必给
+    /// 每个引擎类型加字段（TunnelEngine 有很多实现）——只用于区分引擎，
+    /// 不参与生命周期管理。
+    /// 批次内累积的 flow 映射操作（末尾一次加锁提交）。
+    enum FlowOp {
+        case set(FlowKey, UInt32)
+        case remove(FlowKey)
+    }
+
+    struct FlowKey: Hashable {
+        let engine: ObjectIdentifier
+        let proto: UInt8
+        let localPort: UInt16
+        let remoteIP: UInt32
+        let remotePort: UInt16
+    }
+
+    /// 表容量上限。CDN 一个域名常返回十几个真实 IP，几百个域名就能
+    /// 顶到几千条；不设上限会一直增长到进程结束。
+    static let fakeNATLimit = 8192
+
+    func noteFakeNAT(realIPs: [String], fakeIP: String) -> Bool {
+        guard !realIPs.isEmpty else { return true }
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        let additions = realIPs.filter { fakeNAT[$0] == nil }.count
+        guard fakeNAT.count + additions <= Self.fakeNATLimit else {
+            if !warnedFakeNATFull {
+                warnedFakeNATFull = true
+                Diag.log("fake", "回程 NAT 表已满，拒绝新连接（保留已有映射）")
+            }
+            return false
+        }
+        for real in realIPs {
+            // 同一个真实 IP 被多个域名共享时保留**先建立**的映射：
+            // 覆盖会让已有连接的回程源地址被改成另一个假 IP，直接 RST。
+            if fakeNAT[real] == nil { fakeNAT[real] = fakeIP }
+        }
+        return true
+    }
+
+    func fakeNATLookup(realIP: String) -> String? {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        return fakeNAT[realIP]
+    }
+
+    /// 连接五元组归一化：客户端 IP/端口 + 服务器 IP/端口 + 协议。
+    /// 去程（app→fakeIP）和回程（realIP→app）都能算出同一个键，
+    /// 用来解决多个域名共享真实 IP 时按 realIP 索引会互相覆盖的问题。
+    func fakeFlowKey(_ packet: Data, outbound: Bool) -> String? {
+        guard let src = IPPrefix.source(of: packet),
+              let dst = IPPrefix.destination(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+        let clientIP = outbound ? IPPrefix.string(dst) : IPPrefix.string(src)
+        let serverIP = outbound ? IPPrefix.string(src) : IPPrefix.string(dst)
+        let clientPort = outbound ? dstPort : srcPort
+        let serverPort = outbound ? srcPort : dstPort
+        return "\(proto)|\(clientIP)|\(clientPort)|\(serverIP)|\(serverPort)"
+    }
+
+    func noteFakeFlow(_ key: String, fakeIP: String) {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        if fakeFlowNAT[key] == nil, fakeFlowNAT.count >= Self.fakeNATLimit { return }
+        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeen: Date())
+    }
+
+    func fakeFlowLookup(_ key: String) -> String? {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        guard var entry = fakeFlowNAT[key] else { return nil }
+        entry.lastSeen = Date()
+        fakeFlowNAT[key] = entry
+        return entry.fakeIP
+    }
+
+    /// 清理 10 分钟没有回程的 flow 映射。活跃连接每个回程包都会刷新
+    /// lastSeen，不会被误删；fakeNAT 的 realIP 表仍按原规则保留。
+    func sweepFakeFlows() {
+        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
+        let cutoff = Date().addingTimeInterval(-600)
+        let before = fakeFlowNAT.count
+        fakeFlowNAT = fakeFlowNAT.filter { $0.value.lastSeen >= cutoff }
+        let removed = before - fakeFlowNAT.count
+        if removed > 0 { Diag.log("fake", "flow NAT 回收 \(removed) 条，剩 \(fakeFlowNAT.count)") }
+    }
+
+    func flowKey(packet: Data, engineID: ObjectIdentifier,
+                         outbound: Bool) -> FlowKey? {
+        guard let src = IPPrefix.source(of: packet),
+              let srcPort = IPPrefix.sourcePort(of: packet),
+              let dstPort = IPPrefix.destinationPort(of: packet),
+              let proto = IPPrefix.ipProtocol(of: packet),
+              let dst = IPPrefix.destination(of: packet) else { return nil }
+        return FlowKey(engine: engineID, proto: proto,
+                       localPort: outbound ? srcPort : dstPort,
+                       remoteIP: outbound ? dst : src,
+                       remotePort: outbound ? dstPort : srcPort)
+    }
+
+    func setFlowKernelSource(_ key: FlowKey, _ src: UInt32) {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        flowKernelSources[key] = src
+    }
+
+    func flowKernelSource(_ key: FlowKey) -> UInt32? {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        return flowKernelSources[key]
+    }
+
+    func removeFlowKernelSource(_ key: FlowKey) {
+        flowSourceLock.lock(); defer { flowSourceLock.unlock() }
+        flowKernelSources.removeValue(forKey: key)
+    }
+
+    func writeToFlow(_ packet: Data) {
+        pcapSink?.append(packet, outbound: true)
+        let version = (packet.first ?? 0) >> 4
+        let af: NSNumber = version == 6 ? 30 : 2
+        let ok = flow.writePackets([packet], withProtocols: [af])
+        if !ok {
+            Diag.log("direct", "写回被拒 \(packet.count)B")
+        }
+    }
+
+    // MARK: - 工具
+
+    func cidrHost(_ cidr: String) -> String {
+        cidr.split(separator: "/").first.map(String.init) ?? cidr
+    }
+
+    func cidrMask(_ cidr: String) -> String {
+        let parts = cidr.split(separator: "/")
+        let prefix = parts.count > 1 ? (Int(parts[1]) ?? 32) : 32
+        let p = max(0, min(prefix, 32))
+        let bits: UInt32 = p == 0 ? 0 : UInt32.max << (32 - p)
+        return "\((bits >> 24) & 255).\((bits >> 16) & 255).\((bits >> 8) & 255).\(bits & 255)"
+    }
+
+    enum MergedError: LocalizedError {
+        case noEngine
+        var errorDescription: String? { "没有启用任何隧道功能" }
+    }
+}
+
+private extension NSLock {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock(); defer { unlock() }
+        return body()
+    }
+}

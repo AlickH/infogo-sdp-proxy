@@ -141,7 +141,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
   Shared/Streams.swift ne/MITM/NWBridge.swift \
   Tools/MITMRuntimeTestStub.swift \
-  ne/Merged/Net/LocalProxyServer.swift \
+  ne/Merged/Net/LocalProxyServer.swift ne/Merged/Net/LocalProxyServer+SOCKS5.swift ne/Merged/Net/LocalProxyServer+Routing.swift ne/Proxy/Core/ProxyStreamRelay.swift \
   Tools/LocalSocksUDPSelfTest.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration -framework Security \
   -o "$BUILD_DIR/local-socks-udp-selftest"
@@ -172,7 +172,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   Shared/Streams.swift ne/MITM/NWBridge.swift \
   Tools/MITMRuntimeTestStub.swift \
   Tools/LocalProxyTestSupport.swift \
-  ne/Merged/Net/LocalProxyServer.swift \
+  ne/Merged/Net/LocalProxyServer.swift ne/Merged/Net/LocalProxyServer+SOCKS5.swift ne/Merged/Net/LocalProxyServer+Routing.swift ne/Proxy/Core/ProxyStreamRelay.swift \
   Tools/LocalProxyAuthSelfTest.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration -framework Security \
   -o "$BUILD_DIR/local-proxy-auth-selftest"

@@ -101,7 +101,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Core/EngineProtocol.swift \
   ne/Merged/Rule/RuleEngine.swift ne/Merged/Rule/GeoSite.swift ne/Merged/Rule/UserAgentRules.swift \
   ne/Merged/Net/DirectEgress.swift ne/Merged/Net/UDPFlow.swift \
-  Shared/Streams.swift ne/Merged/Net/LocalProxyServer.swift \
+  Shared/Streams.swift ne/Merged/Net/LocalProxyServer.swift ne/Merged/Net/LocalProxyServer+SOCKS5.swift ne/Merged/Net/LocalProxyServer+Routing.swift ne/Proxy/Core/ProxyStreamRelay.swift \
   Tools/RematchSelfTest/main.swift \
   -framework Network -framework NetworkExtension -framework SystemConfiguration \
   -framework Security \

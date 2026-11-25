@@ -1,0 +1,346 @@
+import Foundation
+import Network
+
+extension LocalProxyServer {
+    /// 只接受 http；https 必须先 CONNECT。
+    static func parseHTTPProxyTarget(_ target: String)
+        -> (host: String, port: UInt16, path: String, authority: String)? {
+        guard let comps = URLComponents(string: target),
+              comps.scheme?.lowercased() == "http",
+              let host = comps.host, !host.isEmpty else { return nil }
+        let port = comps.port ?? 80
+        guard let p = UInt16(exactly: port) else { return nil }
+        var path = comps.percentEncodedPath
+        if path.isEmpty { path = "/" }
+        if let q = comps.percentEncodedQuery { path += "?" + q }
+        let authority = comps.port == nil ? host : "\(host):\(port)"
+        return (host, p, path, authority)
+    }
+
+    /// 把 absolute-form 请求头改成 origin-form；去掉只对代理有意义的头。
+    static func rewriteHTTPHead(lines: [String], path: String,
+                                       authority: String) -> String {
+        guard let first = lines.first else { return "" }
+        let parts = first.split(separator: " ", maxSplits: 2,
+                                omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return "" }
+        var out = ["\(parts[0]) \(path) \(parts[2])"]
+        var hasHost = false
+        for line in lines.dropFirst() {
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+            if lower.hasPrefix("proxy-connection:") || lower.hasPrefix("proxy-authorization:") {
+                continue
+            }
+            if lower.hasPrefix("host:") { hasHost = true }
+            out.append(line)
+        }
+        if !hasHost { out.append("Host: \(authority)") }
+        return out.joined(separator: "\r\n") + "\r\n\r\n"
+    }
+
+    /// CONNECT 的 authority-form 必须带端口；这里严格按 RFC 9110 解析，
+    /// 不做“缺端口就当 443”的兜底。
+    static func parseAuthority(_ text: String) -> (host: String, port: UInt16)? {
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else { return nil }
+            let host = String(text[text.index(after: text.startIndex)..<close])
+            guard !host.isEmpty else { return nil }
+            let rest = text[text.index(after: close)...]
+            guard rest.hasPrefix(":"),
+                  let port = UInt16(rest.dropFirst()) else { return nil }
+            return (host, port)
+        }
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty,
+              let port = UInt16(parts[1]) else { return nil }
+        return (String(parts[0]), port)
+    }
+
+    /// skipProxy/directRoutes 匹配：CIDR 按 IP 字面量匹配；域名单按
+    /// 精确或后缀（.example.com / *.example.com）匹配。
+    static func isSkipped(_ host: String, skipProxy: [String], directRoutes: [String]) -> Bool {
+        let lower = host.lowercased()
+        let ip = IPPrefix.parseIP(lower)
+        for entry in skipProxy + directRoutes {
+            let e = entry.lowercased().trimmingCharacters(in: .whitespaces)
+            guard !e.isEmpty else { continue }
+            if e.contains("/") {
+                if let ip, let prefix = IPPrefix(cidr: e), prefix.contains(ip) { return true }
+                continue
+            }
+            if ip != nil {
+                if lower == e { return true }
+                continue
+            }
+            if lower == e { return true }
+            let suffix = e.hasPrefix("*.") ? String(e.dropFirst(1)) : (e.hasPrefix(".") ? e : "." + e)
+            if lower.hasSuffix(suffix) { return true }
+        }
+        return false
+    }
+
+    static func userAgent(from lines: [String]) -> String? {
+        lines.first { $0.lowercased().hasPrefix("user-agent:") }
+            .map { String($0.dropFirst("user-agent:".count))
+                .trimmingCharacters(in: .whitespaces) }
+    }
+
+    // MARK: - 出站
+
+    /// 域名 → 真实 IPv4。只在规则含 IP-CIDR/GEOIP 时调用；60 秒短缓存，
+    /// 避免本地代理每个连接都打一次上游 DNS。
+    func resolvedIP(for host: String) async -> UInt32? {
+        let key = host.lowercased()
+        if cachedMiss(key) { return nil }
+        if let cached = cachedIP(key) { return cached }
+        guard let resolver = currentResolver() else { return nil }
+        let ip: UInt32? = await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .utility).async {
+                cont.resume(returning: resolver(key))
+            }
+        }
+        if let ip { cacheIP(ip, for: key) } else { cacheMiss(key) }
+        return ip
+    }
+
+    /// 同步小锁：async 上下文里不能直接调用 NSLock.lock()。
+    func cachedIP(_ key: String) -> UInt32? {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        guard let cached = resolvedIPs[key],
+              Date().timeIntervalSince(cached.at) < 60 else { return nil }
+        return cached.ip
+    }
+
+    func currentResolver() -> ((String) -> UInt32?)? {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        return resolveDirect
+    }
+
+    func cacheIP(_ ip: UInt32, for key: String) {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        if resolvedIPs.count > 1024 { resolvedIPs.removeAll() }
+        resolvedIPs[key] = ResolvedIP(ip: ip, at: Date())
+        resolvedMisses.removeValue(forKey: key)
+    }
+
+    /// 解析失败也缓存 30 秒：IPv6-only 域名不该每个连接都等一次上游超时。
+    func cachedMiss(_ key: String) -> Bool {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        guard let at = resolvedMisses[key],
+              Date().timeIntervalSince(at) < 30 else { return false }
+        return true
+    }
+
+    func cacheMiss(_ key: String) {
+        resolveLock.lock(); defer { resolveLock.unlock() }
+        if resolvedMisses.count > 1024 { resolvedMisses.removeAll() }
+        resolvedMisses[key] = Date()
+    }
+
+    func mitmRuntimeSnapshot() -> MITMRuntime? {
+        lock.lock(); defer { lock.unlock() }
+        return mitmRuntime
+    }
+
+    /// 出口规划：只决定「走哪条出口」，不做拨号。
+    ///
+    /// 本地代理转发（ByteStream）与 MITM 上游（ProxyStream）共用这一份判定——
+    /// 两套各写一遍的话，规则一改就会出现「TUN 解密走 A 出口、系统代理走 B 出口」。
+    enum UpstreamPlan {
+        case direct
+        case stream(policy: String)
+    }
+
+    func plan(host: String, port: UInt16, userAgent: String?,
+                      inType: String? = nil,
+                      inPort: UInt16? = nil) async throws -> UpstreamPlan {
+        // 1) UA 规则优先：它只有这条路径能判定。
+        let (uaRules, engine, skip, directRoutes): ([UserAgentRules.Rule]?, RuleEngine?, [String], [String]) = {
+            lock.lock(); defer { lock.unlock() }
+            return (userAgentRules, ruleEngine, skipProxy, self.directRoutes)
+        }()
+
+        // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡。
+        // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
+        if Self.isSkipped(host, skipProxy: skip, directRoutes: directRoutes) {
+            Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
+            return .direct
+        }
+
+        if let uaRules,
+           let action = UserAgentRules.decision(uaRules, userAgent: userAgent) {
+            switch action {
+            case .reject:
+                Diag.log("proxy", "[UA规则] \(host):\(port) UA=\(userAgent ?? "-") → 拒绝")
+                throw LocalProxyError.rejected
+            case .direct:
+                Diag.log("proxy", "[UA规则] \(host):\(port) → 直连")
+                return .direct
+            case .tunnel:
+                Diag.log("proxy", "[UA规则] \(host):\(port) → 按规则选出口")
+            }
+        }
+
+        // 2) 交给规则引擎：与 TUN 路径共用同一套规则。IP 字面量直接填；
+        // 域名只在规则里确实有 IP-CIDR/GEOIP 时才按需解析一次真实 IP。
+        var ip = IPPrefix.parseIP(host)
+        if ip == nil, engine?.needsResolvedIP == true {
+            ip = await resolvedIP(for: host)
+        }
+        let ctx = MatchContext(destination: ip ?? 0,
+                               port: port, domain: host, ipProtocol: 6,
+                               source: 0x7F00_0001,
+                               source6: [UInt8](repeating: 0, count: 15) + [1],
+                               inType: inType, inPort: inPort,
+                               realIP: ip)
+        guard let engine else { return .direct }
+        guard let matched = engine.matchedRule(for: ctx) else {
+            // 未命中任何规则 → FINAL
+            guard let final = engine.finalOutbound else { return .direct }
+            return try Self.plan(for: final)
+        }
+        return try Self.plan(for: engine.outbound(for: matched))
+    }
+
+    static func plan(for outbound: Outbound) throws -> UpstreamPlan {
+        switch outbound {
+        case .direct:
+            return .direct
+        case .reject:
+            throw LocalProxyError.rejected
+        case .stream(_, let policy):
+            return .stream(policy: policy)
+        case .tunnel(let engine):
+            // 有的隧道引擎（WireGuard）在自己的 device 上挂了 netstack，
+            // 注册了同名流式拨号器。此时可以像普通代理一样从这条路径拨；
+            // 没有拨号器的（TS/ZT/OpenVPN/...）保持原语义交给 TUN。
+            if DialerRegistry.shared.dialer(for: engine.name) != nil {
+                return .stream(policy: engine.name)
+            }
+            Diag.log("proxy", "归属隧道「\(engine.name)」，请由 TUN 处理")
+            throw LocalProxyError.needsTunnel
+        }
+    }
+
+    func openUpstream(host: String, port: UInt16,
+                              userAgent: String? = nil,
+                              inType: String? = nil,
+                              inPort: UInt16? = nil) async throws -> ByteStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent,
+                              inType: inType, inPort: inPort) {
+        case .direct:
+            return try await direct(host: host, port: port)
+        case .stream(let policy):
+            return try await dialStream(policy: policy, host: host, port: port)
+        }
+    }
+
+    /// 与 `openUpstream` 同一判定，但直接返回 `ProxyStream`。
+    ///
+    /// MITM 的上游 TLS 只接受 ProxyStream；走 ByteStream 再包回去会多两层适配，
+    /// 真实环境里出现过「上游 TLS 握手 12s 超时」——数据被卡在适配层。
+    func openUpstreamStream(host: String, port: UInt16,
+                                    userAgent: String? = nil,
+                                    inType: String? = nil,
+                                    inPort: UInt16? = nil) async throws -> ProxyStream {
+        switch try await plan(host: host, port: port, userAgent: userAgent,
+                              inType: inType, inPort: inPort) {
+        case .direct:
+            return try await directStream(host: host, port: port)
+        case .stream(let policy):
+            return try await dialStreamProxy(policy: policy, host: host, port: port)
+        }
+    }
+
+    func directStream(host: String, port: UInt16) async throws -> ProxyStream {
+        try await withCheckedThrowingContinuation { cont in
+            DirectEgress.dial(host: host, port: port, queue: .global()) { result in
+                cont.resume(with: result)
+            }
+        }
+    }
+
+    func dialStreamProxy(policy: String, host: String, port: UInt16) async throws -> ProxyStream {
+        guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
+            Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
+            throw LocalProxyError.noDialer
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            dialer.connect(host: host, port: port, queue: .global()) { result in
+                switch result {
+                case .success(let stream):
+                    LatencyStore.shared.recordSuccess(policy)
+                    cont.resume(returning: stream)
+                case .failure(let error):
+                    LatencyStore.shared.recordFailure(policy)
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func dialStream(policy: String, host: String, port: UInt16) async throws -> ByteStream {
+        if let dialer = DialerRegistry.shared.dialer(for: policy) {
+            return try await withCheckedThrowingContinuation { cont in
+                dialer.connect(host: host, port: port, queue: .global()) { result in
+                    switch result {
+                    case .success(let stream):
+                        LatencyStore.shared.recordSuccess(policy)
+                        cont.resume(returning: ProxyStreamBridge(stream: stream))
+                    case .failure(let e):
+                        LatencyStore.shared.recordFailure(policy)
+                        cont.resume(throwing: e)
+                    }
+                }
+            }
+        }
+        Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
+        throw LocalProxyError.noDialer
+    }
+
+    /// 直连物理网卡。
+    ///
+    /// 必须走 `DirectEgress`：它显式 `requiredInterface = 物理网卡`。
+    /// 这里直接用 `NWConnection(.tcp)` 在 full/proxyFirst 模式会按普通
+    /// 路由表走，可能被自己的 utun 吸回来，与 TUN 路径的直连语义不同。
+    func direct(host: String, port: UInt16) async throws -> ByteStream {
+        try await withCheckedThrowingContinuation { cont in
+            DirectEgress.dial(host: host, port: port, queue: .global()) { result in
+                switch result {
+                case .success(let stream):
+                    cont.resume(returning: ProxyStreamBridge(stream: stream))
+                case .failure(let error):
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 失败到客户端状态码的映射（product decision，见 ARCHITECTURE「proxyFirst + L3」）
+
+extension LocalProxyServer {
+    /// HTTP(S) 本地代理的响应行。
+    ///
+    /// - `.rejected`（规则 REJECT）与 `.needsTunnel`（目标归属 wg/ts/zt/et/
+    ///   openvpn/masque-L3 等隧道引擎，流式路径无法接管）都回 **403**：
+    ///   这是「明确告诉客户端不接管」，不是上游故障；502 会让客户端当成
+    ///   瞬时错误反复重试，反而更糟。
+    /// - 其它失败（`badRequest` / `noDialer` / 拨号失败）回 **502**。
+    static func httpStatus(for error: Error) -> String {
+        switch error as? LocalProxyError {
+        case .rejected, .needsTunnel: return "403 Forbidden"
+        default: return "502 Bad Gateway"
+        }
+    }
+
+    /// SOCKS5 的 REP 字段：0x02 = connection not allowed by ruleset（同 403 语义），
+    /// 0x04 = host unreachable（其它失败）。
+    static func socks5Reply(for error: Error) -> UInt8 {
+        switch error as? LocalProxyError {
+        case .rejected, .needsTunnel: return 0x02
+        default: return 0x04
+        }
+    }
+}

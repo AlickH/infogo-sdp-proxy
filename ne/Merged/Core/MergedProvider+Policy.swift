@@ -1,0 +1,789 @@
+import Foundation
+import Network
+import NetworkExtension
+
+extension MergedProvider {
+    /// 构建用户规则。
+    ///
+    /// 规则按顺序生效、首条命中即决定出站，因此能表达「某段直连、
+    /// 其余走隧道」这类顺序语义——前缀树做不到（它按最长前缀匹配）。
+    ///
+    /// 来源有两处：
+    /// - `directRoutes`：简化的直连网段列表（界面上的「直连网段」区块）
+    /// - `rules`：完整规则数组（type / value / outbound），优先级更高
+    ///
+    /// 两者都没有时返回 nil，dispatcher 退回引擎路由。
+    /// 唯一的「策略名 → 出站」解析实现。
+    ///
+    /// 冷启动和每 2 秒的规则表重建必须用同一份。原先各写一套，重建那份
+    /// 不认识流式上游，结果启动时正确的规则表在 2 秒后被覆盖成
+    /// 「PROXY 组解析不出来、相关规则全丢弃」——日志里表现为规则数骤减
+    /// 加上大量「未知策略 PROXY」。
+    static func makeResolver(profile: Profile,
+                             engines: [TunnelEngine],
+                             selections: [String: String],
+                             stream: StreamProxyEngine?) -> (String) -> Outbound? {
+        var byName: [String: TunnelEngine] = [:]
+        for e in engines { byName[e.name.lowercased()] = e }
+
+        var groups: [String: Profile.ProxyGroup] = [:]
+        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+
+        // 流式上游的名字集合：它们不各自成引擎，统一由 stream 承载
+        let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
+        let lbLock = NSLock()
+        var lbCursor = 0
+        /// Smart 组上一次选中的成员：用于防抖，避免延迟抖动导致来回切。
+        var smartSelection: [String: String] = [:]
+
+        // 策略解析只有一条规则：从被引用的策略一路递归到最终出站。
+        // 组可以选择另一个组，组也可以选择具体节点；不再在解析失败时
+        // 悄悄回退到“组里第一个成员”——那会让用户强制选择的节点被忽略。
+        func resolveMember(_ rawPolicy: String,
+                           _ visited: inout Set<String>) -> Outbound? {
+            let raw = rawPolicy.trimmingCharacters(in: .whitespaces)
+            guard !raw.isEmpty else { return nil }
+            let key = raw.lowercased()
+            if key == "direct" { return .direct }
+            if key == "reject" { return .reject }
+            if let e = byName[key] { return .tunnel(e) }
+            if streamNames.contains(raw), let st = stream {
+                return .stream(st, policy: raw)
+            }
+            guard let group = groups[key] else { return nil }
+            return resolveGroup(group, &visited)
+        }
+
+        func policyName(of out: Outbound) -> String? {
+            switch out {
+            case .tunnel(let e): return e.name
+            case .stream(_, let policy): return policy
+            case .direct, .reject: return nil
+            }
+        }
+
+        func isHealthy(_ out: Outbound) -> Bool {
+            switch out {
+            case .tunnel(let e): return e.health() != false
+            case .stream(_, let policy):
+                return LatencyStore.shared.latency(for: policy) != nil
+                    && !LatencyStore.shared.isFailing(policy)
+            case .direct, .reject: return true
+            }
+        }
+
+        func resolveGroup(_ group: Profile.ProxyGroup,
+                          _ visited: inout Set<String>) -> Outbound? {
+            let key = group.name.lowercased()
+            guard !visited.contains(key) else {
+                Diag.log("rule", "策略组循环引用：\(group.name)")
+                return nil
+            }
+            var path = visited
+            path.insert(key)
+
+            // 用户强制选择优先于任何组类型；强制成员解析失败就明确失败，
+            // 不回退到组内其它成员，否则用户看到的选择和实际出口不一致。
+            if let picked = selections[key]?.trimmingCharacters(in: .whitespaces),
+               !picked.isEmpty {
+                if let out = resolveMember(picked, &path) {
+                    Diag.log("rule", "组「\(group.name)」强制 →「\(picked)」")
+                    return out
+                }
+                Diag.log("rule", "组「\(group.name)」强制成员「\(picked)」无法解析")
+                return nil
+            }
+
+            let members = group.proxies.filter { !Profile.isInfoNode($0) }
+
+            switch group.type.lowercased() {
+            case "persistent":
+                let persistedKey = "sdp.merged.persistent." + key
+                let defaults = UserDefaults(suiteName: "KLU8GF65GP.com.alick.flame")
+                if let saved = defaults?.string(forKey: persistedKey),
+                   let out = resolveMember(saved, &path) {
+                    return out
+                }
+                for member in members {
+                    if let out = resolveMember(member, &path) {
+                        defaults?.set(member, forKey: persistedKey)
+                        Diag.log("rule", "persistent「\(group.name)」→「\(member)」")
+                        return out
+                    }
+                }
+                Diag.log("rule", "persistent「\(group.name)」没有可用成员")
+                return nil
+
+            case "load-balance":
+                var candidates: [(String, Outbound)] = []
+                for member in members {
+                    if let out = resolveMember(member, &path), isHealthy(out) {
+                        candidates.append((member, out))
+                    }
+                }
+                if candidates.isEmpty {
+                    for member in members {
+                        if let out = resolveMember(member, &path) {
+                            candidates.append((member, out))
+                        }
+                    }
+                }
+                guard !candidates.isEmpty else {
+                    Diag.log("rule", "load-balance「\(group.name)」没有可用成员")
+                    return nil
+                }
+                lbLock.lock()
+                let pick = candidates[lbCursor % candidates.count]
+                lbCursor &+= 1
+                lbLock.unlock()
+                Diag.log("rule", "load-balance「\(group.name)」→「\(pick.0)」")
+                return pick.1
+
+            case "fallback":
+                for member in members {
+                    if let out = resolveMember(member, &path), isHealthy(out) {
+                        return out
+                    }
+                }
+                Diag.log("rule", "fallback「\(group.name)」没有健康成员")
+                return nil
+
+            case "smart":
+                var ranked: [(member: String, out: Outbound, score: Double)] = []
+                var fallback: (String, Outbound)?
+                for member in members {
+                    guard let out = resolveMember(member, &path) else { continue }
+                    if fallback == nil { fallback = (member, out) }
+                    // Smart 组只允许代理成员（与服务端语义一致）：DIRECT/
+                    // REJECT 没有可比较的延迟与失败状态。
+                    guard let name = policyName(of: out) else { continue }
+                    guard !LatencyStore.shared.isFailing(name) else { continue }
+                    let score = SmartGroupRanking.score(
+                        latency: LatencyStore.shared.latency(for: name),
+                        lastSuccess: LatencyStore.shared.lastSuccess(for: name),
+                        now: Date())
+                    ranked.append((member, out, score))
+                }
+                guard let best = ranked.min(by: { $0.score < $1.score }) else {
+                    if let fallback {
+                        Diag.log("rule", "smart「\(group.name)」没有健康成员，回退「\(fallback.0)」")
+                        return fallback.1
+                    }
+                    Diag.log("rule", "smart「\(group.name)」没有可用成员")
+                    return nil
+                }
+                lbLock.lock()
+                let previous = smartSelection[key]
+                lbLock.unlock()
+                var chosen = best
+                if let previous,
+                   let current = ranked.first(where: { $0.member == previous }),
+                   !SmartGroupRanking.shouldSwitch(current: current.score,
+                                                   candidate: best.score) {
+                    chosen = current
+                }
+                lbLock.lock(); smartSelection[key] = chosen.member; lbLock.unlock()
+                Diag.log("rule", "smart「\(group.name)」→「\(chosen.member)」"
+                         + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                return chosen.out
+
+            case "url-test":
+                var best: (String, Outbound, Double)?
+                var first: (String, Outbound)?
+                for member in members {
+                    guard let out = resolveMember(member, &path) else { continue }
+                    if first == nil { first = (member, out) }
+                    guard let name = policyName(of: out),
+                          let rtt = LatencyStore.shared.latency(for: name) else { continue }
+                    if best == nil || rtt < best!.2 { best = (member, out, rtt) }
+                }
+                if let best {
+                    Diag.log("rule", "url-test「\(group.name)」→「\(best.0)」RTT \(Int(best.2 * 1000))ms")
+                    return best.1
+                }
+                if let first { return first.1 }
+                Diag.log("rule", "url-test「\(group.name)」没有可用成员")
+                return nil
+
+            default: // select
+                for member in members {
+                    if let out = resolveMember(member, &path) { return out }
+                }
+                Diag.log("rule", "select「\(group.name)」没有可用成员")
+                return nil
+            }
+        }
+
+        return { policy in
+            var visited = Set<String>()
+            if let out = resolveMember(policy, &visited) { return out }
+            return nil
+        }
+    }
+
+    static func buildRuleEngine(cfg: [String: Any],
+                                        engines: [TunnelEngine],
+                                        stream: StreamProxyEngine? = nil) -> RuleEngine? {
+        // **规则只有一个来源：profile.yaml**。
+        //
+        // 规则是用户数据，写在配置文件里、用户可读可改。原先还有
+        // cfg["rules"] 字典数组和 directRoutes 两个旁路，三者合并的
+        // 优先级藏在代码里，用户既看不到实际生效的规则，也无法预测
+        // 改一处会影响什么。
+        let profile = loadProfile()
+        // 初始化 GEOIP 数据：只装 MaxMind 库。文件由 GeoIPRefresher 在 NE 内
+        // 定时更新；缺失时 GEOIP 规则不命中（规则表继续走 FINAL），不猜结果。
+        if let configured = (cfg["geositePath"] as? String),
+           !configured.trimmingCharacters(in: .whitespaces).isEmpty {
+            GeoSiteStore.shared.load(path: configured)
+        } else if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
+            GeoSiteStore.shared.load(path: dir.appendingPathComponent("geosite.dat").path)
+        }
+        if let dir = SharedStore.dataDirectory?.appendingPathComponent("geoip") {
+            let country = dir.appendingPathComponent("GeoLite2-Country.mmdb").path
+            let asn = dir.appendingPathComponent("GeoLite2-ASN.mmdb").path
+            let hasCountry = FileManager.default.fileExists(atPath: country)
+            let hasASN = FileManager.default.fileExists(atPath: asn)
+            GeoIPStore.shared.loadMaxMind(countryPath: hasCountry ? country : nil,
+                                          asnPath: hasASN ? asn : nil)
+        }
+
+        // 策略名 → 出站。DIRECT / REJECT 是保留名，其余按引擎名查。
+        // 这一段把「规则只写名字」和「实际投递给谁」解耦：以后加新的
+        // 代理类型或多节点，只要名字能查到引擎，规则格式不用变。
+        // 名字匹配**不区分大小写**：配置文件里写 SDP / WG / TS 更自然，
+        // 而引擎内部名是小写的。这个差异曾让规则被静默跳过——日志里
+        // 只剩 MATCH，用户以为规则写对了却没生效。
+        var byName: [String: TunnelEngine] = [:]
+        for e in engines { byName[e.name.lowercased()] = e }
+        // 策略组：规则可以引用组名，由组决定实际走哪个成员。
+        var groups: [String: Profile.ProxyGroup] = [:]
+        for g in profile.proxyGroups { groups[g.name.lowercased()] = g }
+
+        // 用户为 select 组选定的成员。键为小写组名。
+        //
+        // 用本次传入的 cfg，不要再回读磁盘：同一份规则表里「规则用哪份
+        // 配置、组选择用哪份配置」必须是同一个来源。两处各读一份时，
+        // 传入的 cfg 与磁盘内容一旦不同，规则表就会混用新旧配置。
+        // 组名统一小写：App 存的是配置里的原始大小写（PROXY / AI-Select），
+        // 而查找用的是 g.name.lowercased()。不归一化就永远查不到，
+        // 用户「强制」了也会被当成没选。
+        let rawSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        var selections: [String: String] = [:]
+        for (key, value) in rawSelections { selections[key.lowercased()] = value }
+
+        let resolve = Self.makeResolver(profile: profile, engines: engines,
+                                        selections: selections, stream: stream)
+
+        // 流式节点自带的网段也要成为规则：SDP 的企业内网由 SDP 节点访问，
+        // 但流式引擎没有「按网段转发」的 L3 路由表。生成
+        // `IP-CIDR,<网段>,<节点名>` 并排在 MATCH 之前（用户规则之后），
+        // 与 L3 引擎路由原有的优先级一致。
+        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        guard !lines.isEmpty else { return nil }
+        if !profile.proxies.isEmpty {
+            let names = profile.proxies.map { "\($0.name)(\($0.type))" }.joined(separator: " ")
+            Diag.log("rule", "配置里的代理: \(names)")
+        }
+        let dynamicPolicies = Set(profile.proxyGroups
+            .filter { $0.type.lowercased() == "load-balance" }
+            .map { $0.name.lowercased() })
+        return RuleEngine.build(ruleLines: lines, engines: engines,
+                                providers: profile.ruleProviders,
+                                subRules: profile.subRules,
+                                rematchProxies: RematchTarget.table(from: profile.proxies),
+                                resolvePolicy: resolve,
+                                dynamicPolicies: dynamicPolicies)
+    }
+
+    /// 配置文件里的规则 + 流式节点自带的网段规则。冷启动与每 2 秒的
+    /// 规则表重建必须用同一份，否则后一次会把前一次补上的规则覆盖掉。
+    /// 解密名单同时决定 DNS 层是否剥 ECH：不剥的话客户端会用 ECH 加密 SNI，
+    /// MITM 解不开只能透传。未启用 MITM 时清掉判定，避免误伤正常 ECH。
+    static func installECHStrip(runtime: MITMRuntime,
+                                        dispatcher: PacketDispatcher) {
+        guard runtime.mitm.enabled else {
+            dispatcher.setECHStripPredicate(nil)
+            return
+        }
+        let hosts = runtime.mitm.hostList
+        dispatcher.setECHStripPredicate { host in
+            hosts.shouldIntercept(host: host, port: 443)
+        }
+    }
+
+    /// ne-config 的 fallback DNS + fallback-filter。
+    static func applyDNSFallback(_ d: PacketDispatcher,
+                                         cfg: [String: Any]) {
+        let servers = (cfg["dnsFallback"] as? [String]) ?? []
+        let raw = (cfg["fallbackFilter"] as? [String: Any]) ?? [:]
+        let geoip = (raw["geoip"] as? Bool) ?? false
+        let cidrs = (raw["ipcidr"] as? [String]) ?? []
+        let domains = (raw["domain"] as? [String]) ?? []
+        d.setDNSFallback(servers: servers, geoip: geoip,
+                         cidrs: cidrs, domains: domains)
+    }
+
+    /// 把有 netstack 的隧道引擎注册成流式拨号器；移除的引擎同步注销。
+    func syncTunnelStreamDialers(_ engines: [TunnelEngine]) {
+        var current: Set<String> = []
+        for engine in engines {
+            guard let wg = engine as? WGEngine, let dialer = wg.makeStreamDialer()
+            else { continue }
+            current.insert(wg.name)
+            DialerRegistry.shared.registerCustom(policy: wg.name, dialer: dialer)
+        }
+        for name in tunnelDialerNames.subtracting(current) {
+            DialerRegistry.shared.unregisterCustom(policy: name)
+        }
+        tunnelDialerNames = current
+    }
+
+    /// 供 state.json 的 MITM 状态。界面据此显示「MITM 未生效」及原因。
+    static func mitmState(_ runtime: MITMRuntime?) -> [String: Any] {
+        guard let runtime else { return ["active": false] }
+        var state: [String: Any] = [
+            "active": runtime.isActive,
+            "transactions": runtime.transactions.totalCount,
+            "issues": runtime.issues.map(\.description),
+        ]
+        if runtime.isActive {
+            state["hosts"] = runtime.mitm.hostname.count
+        }
+        // App 需要证书路径来引导用户安装信任。
+        if let caPath = runtime.caCertificatePath {
+            state["caCertificatePath"] = caPath
+        }
+        return state
+    }
+
+    static func ruleLines(profile: Profile, cfg: [String: Any]) -> [String] {
+        var lines = profile.rules
+        let streamRules = Self.streamRouteRules(profile: profile, cfg: cfg)
+        guard !streamRules.isEmpty else { return lines }
+        let matchIndex = lines.firstIndex {
+            ProfileRule.parse($0)?.kind == .match
+        } ?? lines.count
+        lines.insert(contentsOf: streamRules, at: matchIndex)
+        return lines
+    }
+
+    /// 把流式节点声明的 routes 变成指向该节点的规则。
+    /// 同一网段被多个节点声明时按节点顺序保留第一条（与规则首条命中一致）。
+    static func streamRouteRules(profile: Profile,
+                                         cfg: [String: Any]) -> [String] {
+        var seen = Set<String>()
+        var lines: [String] = []
+        for proxy in profile.proxies where isStreamProxy(proxy) {
+            let runtime = runtimeConfig(for: proxy, cfg: cfg) ?? [:]
+            let routes = streamNodeRoutes(for: proxy, runtime: runtime).routes
+            for cidr in routes where seen.insert(cidr).inserted {
+                lines.append("IP-CIDR,\(cidr),\(proxy.name)")
+            }
+            // SDP 的资源表按**域名**配置（resid 也按域名查）。只把网段当
+            // 路由不够：企业站点是域名，必须生成 DOMAIN-SUFFIX 规则，
+            // 否则这些流量走到 MATCH/DIRECT，SDP 根本收不到。
+            if proxy.type.lowercased() == "sdp" {
+                let rules = (cfg["sdp"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+                for item in rules {
+                    guard let pattern = item["pattern"] as? String, !pattern.isEmpty,
+                          !pattern.hasPrefix(".") || pattern.count > 1 else { continue }
+                    // IP / 区间 / CIDR 已经在 routes 里覆盖，这里只处理域名
+                    if pattern.first?.isNumber == true { continue }
+                    let key = "D:\(pattern)"
+                    guard seen.insert(key).inserted else { continue }
+                    lines.append("DOMAIN-SUFFIX,\(pattern),\(proxy.name)")
+                }
+            }
+        }
+        return lines
+    }
+
+    /// 读 App Group 容器里的 profile.yaml。
+    /// 读不到时返回空档案（调用方据此退回引擎路由）。
+    /// 最近一次解析结果，按 profile.yaml 的修改时间缓存。
+    ///
+    /// 规则表每 2 秒重建一次，每次都会读配置。展开订阅后一次解析要读
+    /// 4 个缓存文件（合计 660KB）再展开 163 个节点——不缓存的话每秒
+    /// 几十 MB 的解析工作。
+    ///
+    /// `profile.yaml` 里**不含敏感值**（password / privateKey / token 等）：
+    /// App 把它们拆到了同目录的 secrets.json（0600）。这里解析后按代理名+
+    /// 字段合并回来，之后的引擎构建 / 规则解析拿到的都是完整节点。
+    nonisolated(unsafe) static var profileCache: (mtime: Date, profile: Profile)?
+    static let profileCacheLock = NSLock()
+
+    /// 收集所有**自动选择组**引用的节点名。
+    ///
+    /// 只看 `url-test` / `fallback` / `smart`：这三类的出口由延迟决定，
+    /// 测速才有意义。`select` 是手动选择，加载延迟不改变行为。
+    ///
+    /// 组的 `use:`（订阅源）在这里无法展开成具体节点名——那些名字在
+    /// `profile.proxies` 里不存在（订阅节点由 proxy-providers 运行时展开）。
+    /// 所以对 `use:` 只能退化为「按订阅源整体放行」，由调用方再判断。
+    static func collectAutoGroupMembers(profile: Profile) -> Set<String> {
+        var members = Set<String>()
+        for group in profile.proxyGroups where group.isAutoSelect {
+            for name in group.proxies { members.insert(name) }
+        }
+        return members
+    }
+
+    static func loadProfile() -> Profile {
+        guard let base = FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: SharedStore.groupID) else {
+            return Profile()
+        }
+        let url = base.appendingPathComponent("data/profile.yaml")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else {
+            return Profile()
+        }
+        profileCacheLock.lock()
+        if let hit = profileCache, hit.mtime == mtime {
+            profileCacheLock.unlock()
+            return hit.profile
+        }
+        profileCacheLock.unlock()
+
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            Diag.log("merged", "读取 profile.yaml 失败: \(url.path)")
+            return Profile()
+        }
+        // profile.yaml 只存普通配置：敏感值在同目录 secrets.json，按代理名+
+        // 字段合并回来。不合并的话引擎会拿着空 password / token 去拨号。
+        let raw = ProfileYAML.parse(text).mergingSecrets(ProfileSecrets.load())
+        // 统一在这里展开 proxy-providers。所有消费方（引擎构建、规则解析、
+        // 策略组）都必须看到展开后的节点，否则组会是空的、指向它的规则全部
+        // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。
+        let p = raw.expanded { _, url in ProxyProviderLoader.cached(url: url) }
+        Self.warnMissingPolicyRefs(p)
+        let withUse = raw.proxyGroups.filter { !$0.use.isEmpty }.count
+        // 组展开结果只在配置变化时打一次，便于核对「订阅 + 本地追加」
+        for g in p.proxyGroups {
+            let fromProviders = g.use.compactMap { p.proxyProviders[$0]?.append }.flatMap { $0 }
+            Diag.log("merged", "组「\(g.name)」成员 \(g.proxies.count) 个"
+                     + (fromProviders.isEmpty ? "" : "，本机追加：\(fromProviders.joined(separator: ","))"))
+        }
+        profileCacheLock.lock()
+        profileCache = (mtime, p)
+        profileCacheLock.unlock()
+        Diag.log("merged", "配置解析: 代理 \(raw.proxies.count)→\(p.proxies.count)"
+                 + " / 订阅源 \(raw.proxyProviders.count)"
+                 + " / 组 \(p.proxyGroups.count)（\(withUse) 个引用订阅源）"
+                 + " / 规则 \(p.rules.count)")
+        return p
+    }
+
+    /// 重建规则表，让策略组的选择跟随引擎健康状态变化。
+    ///
+    /// 规则表原本是启动时构建的静态快照：fallback 组在那一刻选定成员，
+    /// 之后某个成员挂了也不会切换——「故障切换」名不副实。
+    ///
+    /// 重建代价很低（规则百来条，RULE-SET 有缓存不会重复下载），
+    /// 2 秒一次对 CPU 毫无压力。只在结论**确实变了**时才替换，
+    /// 避免无谓的锁竞争。
+    /// 上次规则表构建用的输入指纹。
+    ///
+    /// `refreshRuleTable` 每 2 秒调用一次，而一次 `RuleEngine.build` 要展开
+    /// 三万条规则（含通配符正则编译）——无条件重建会把 CPU 打满，表现就是
+    /// VPN 卡死。这里先比输入指纹，没变就完全跳过构建。
+    func ruleInputFingerprint(profile: Profile, cfg: [String: Any]) -> String {
+        // 只取影响规则表内容的输入：规则原文、策略组定义、组的手动选择、
+        // 引擎名称（引擎路由会变成规则）、子规则表与 rematch 出站
+        // （两者都直接改变规则命中结果）。
+        //
+        // **不包含**策略组当前选中的节点：出站在每次命中时重新解析，
+        // 组切换不需要重建规则表。
+        let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        let selPart = selections.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: ",")
+        let groupPart = profile.proxyGroups
+            .map { "\($0.name):\($0.type):\($0.proxies.joined(separator: "+")):\($0.use.joined(separator: "+"))" }
+            .joined(separator: ";")
+        let enginePart = engines.map(\.name).sorted().joined(separator: ",")
+        let subRulePart = profile.subRules.keys.sorted()
+            .map { "\($0)=\((profile.subRules[$0] ?? []).joined(separator: "/"))" }
+            .joined(separator: ";")
+        let rematchPart = RematchTarget.table(from: profile.proxies)
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key):\($0.value.rematchName ?? "-")/\($0.value.subRule ?? "-")" }
+            .joined(separator: ",")
+        return "\(profile.rules.count)|\(profile.rules.hashValue)|"
+             + "\(subRulePart.hashValue)|\(rematchPart)|"
+             + "\(groupPart.hashValue)|\(selPart)|\(enginePart)"
+    }
+
+    func refreshRuleTable() {
+        guard let d = dispatcher else { return }
+        let profile = Self.loadProfile()
+        let engineList = engines
+        guard !engineList.isEmpty else { return }
+        let cfg = SharedStore.readConfig() ?? [:]
+
+        // rematch / sub-rules 写错时保留当前规则表（不要把全表换空），
+        // 日志只在错误变化时打一次。
+        if let error = Self.rematchConfigError(profile: profile) {
+            if lastRematchError != error {
+                lastRematchError = error
+                Diag.log("rule", "规则表重建跳过：rematch 配置无效：\(error)")
+            }
+            return
+        }
+        lastRematchError = nil
+
+        // 输入没变就跳过：省掉三万条规则的重建与日志
+        let fingerprint = ruleInputFingerprint(profile: profile, cfg: cfg)
+        guard fingerprint != lastRuleInputs else { return }
+        lastRuleInputs = fingerprint
+
+        // 组选择随配置下发（ne-config.json 的 selections 字段）
+        let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        let resolve = Self.makeResolver(profile: profile, engines: engineList,
+                                        selections: selections, stream: streamEngine)
+        let lines = Self.ruleLines(profile: profile, cfg: cfg)
+        let dynamicPolicies = Set(Self.loadProfile().proxyGroups
+            .filter { $0.type.lowercased() == "load-balance" }
+            .map { $0.name.lowercased() })
+        guard let rebuilt = RuleEngine.build(ruleLines: lines, engines: engineList,
+                                             providers: profile.ruleProviders,
+                                             subRules: profile.subRules,
+                                             rematchProxies: RematchTarget.table(
+                                                 from: profile.proxies),
+                                             resolvePolicy: resolve) else { return }
+        // 与当前生效的规则表比较，变了才替换
+        let signature = rebuilt.signature()
+        if signature != d.currentRuleSignature() {
+            Diag.log("rule", "规则表更新（组选择变化）")
+            d.setRuleEngine(rebuilt)
+        }
+    }
+
+    /// 把「代理接管优先」作为**运行时** tunnel network settings 下发。
+    ///
+    /// 不走 `NETunnelProviderProtocol.proxySettings` + saveToPreferences：
+    /// 那会重建会话，还会在 macOS 上留下每服务代理残留。provider 在
+    /// `setTunnelNetworkSettings` 里带 `proxySettings`，系统按当前会话应用，
+    /// 关闭时同一路径传 nil 撤销。
+    /// 从共享配置解析接管模式。
+    ///
+    /// 兼容旧键：老版本只有布尔 `proxyTakeover`。`true` 对应 `proxyFirst`
+    /// （当时唯一的含义），缺省一律 `standard`——**不能让老配置在升级后
+    /// 突然变成全接管**，那会直接改变所有用户的路由行为。
+    static func takeoverMode(_ cfg: [String: Any]) -> TakeoverMode {
+        if let raw = cfg["takeoverMode"] as? String {
+            return TakeoverMode.parse(raw)
+        }
+        return (cfg["proxyTakeover"] as? Bool) == true ? .proxyFirst : .standard
+    }
+
+    func applyRuntimeProxy(to settings: NEPacketTunnelNetworkSettings,
+                                   cfg: [String: Any]) {
+        let enabled = Self.takeoverMode(cfg).appliesSystemProxy
+        let proxy = NEProxySettings()
+        if enabled {
+            // 本地 listener 同时绑 127.0.0.1 和 ::1；优先写 IPv4，兼容只认
+            // IPv4 的客户端。地址必须与 LocalProxyServer 的实际监听一致。
+            let server = NEProxyServer(address: "127.0.0.1",
+                                       port: Int(LocalProxyServer.shared.httpPort))
+            proxy.httpEnabled = true
+            proxy.httpServer = server
+            proxy.httpsEnabled = true
+            proxy.httpsServer = server
+            proxy.excludeSimpleHostnames = true
+            // exceptionList 是**域名后缀**，不能放 CIDR；IP 段排除属于 TUN
+            // 的 excludedRoutes，见 PacketDispatcher.buildSettings。
+            var bypass = ["localhost", "*.local", "*.ts.net"]
+            for entry in ((cfg["skipProxy"] as? [String]) ?? []) {
+                // skipProxy 同时允许 CIDR；CIDR 不进代理例外，只进 TUN
+                // excludedRoutes。这里只取域名字面量。
+                if entry.contains("/") || entry.isEmpty { continue }
+                // IP 字面量不是域名后缀；它属于 TUN excludedRoutes，
+                // 不能伪装成 NEProxySettings.exceptionList。
+                if IPPrefix.parseIP(entry) != nil || entry.contains(":") { continue }
+                let host = entry.hasPrefix("*.") ? String(entry.dropFirst(2))
+                    : (entry.hasPrefix(".") ? String(entry.dropFirst()) : entry)
+                if !bypass.contains(host) { bypass.append(host) }
+            }
+            proxy.exceptionList = bypass
+        } else {
+            // 不能只传 nil：系统会保留上一次已经生效的代理设置。
+            // 必须显式下发一个「HTTP/HTTPS 都关闭」的对象。
+            proxy.httpEnabled = false
+            proxy.httpsEnabled = false
+        }
+        settings.proxySettings = proxy
+    }
+
+    /// 网络设置指纹：在 DNS/路由/地址之外，把接管模式也算进去，
+    /// 否则切换模式不会触发一次重下发。
+    ///
+    /// 必须用**模式本身**而不是「是否下发系统代理」：`standard` 与 `full`
+    /// 都不下发系统代理，但路由完全不同，只比对布尔会把两者当成没变化。
+    func networkFingerprint(_ d: PacketDispatcher, cfg: [String: Any]) -> String {
+        let takeover = Self.takeoverMode(cfg)
+        return d.settingsFingerprint() + "|mode:\(takeover.configValue)"
+    }
+
+    /// 重新计算并下发网络设置（用于 DNS 熔断后恢复系统 DNS）。
+    ///
+    /// 必须清掉 appliedFingerprint，否则 setTunnelNetworkSettings 的
+    /// 跳过逻辑会认为「设置没变」而不执行。
+    func reapplySettings() {
+        guard let d = dispatcher else { return }
+        appliedFingerprint = nil
+        let cfg = SharedStore.readConfig() ?? [:]
+        let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
+        applyRuntimeProxy(to: settings, cfg: cfg)
+        let fingerprint = networkFingerprint(d, cfg: cfg)
+        setTunnelNetworkSettings(settings) { [weak self] error in
+            guard let self else { return }
+            if let error {
+                Diag.log("merged", "重下发失败: \(error.localizedDescription)")
+                return
+            }
+            self.appliedFingerprint = fingerprint
+            self.runtimeProxyApplied = Self.takeoverMode(cfg).appliesSystemProxy
+            self.networkGeneration += 1
+            Diag.log("merged", "重下发完成，DNS 已恢复系统设置")
+        }
+    }
+
+    /// 把运行状态写进共享文件，UI 只读这个来渲染界面。
+    /// 网络路径变化（Wi-Fi/有线/多网卡）后重新解析外联目标并重下发排除路由。
+    func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        nonisolated(unsafe) let provider = self
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { path in
+            // 只把**物理接口**算进路径 key。NWPathMonitor 也会看到本 NE
+            // 自己创建的 utun；把 utun 算进去会让路径在“网络设置已下发”
+            // 后立刻变化，触发 refreshExcludesForPath -> reapplySettings
+            // -> 路径再变的自激循环，表现为 WG 反复“断线”、请求变慢。
+            let physical = path.availableInterfaces.filter {
+                $0.type == .wifi || $0.type == .wiredEthernet || $0.type == .cellular
+            }.map(\.name).sorted()
+            let key = path.status == .satisfied
+                ? "up:" + physical.joined(separator: ",")
+                : "down"
+            guard key != provider.lastPathKey else { return }
+            let first = provider.lastPathKey.isEmpty
+            provider.lastPathKey = key
+            guard !first, path.status == .satisfied else { return }
+            DispatchQueue.main.async { provider.refreshExcludesForPath() }
+        }
+        monitor.start(queue: DispatchQueue(label: "com.alick.sdp.path"))
+        pathMonitor = monitor
+    }
+
+    func refreshExcludesForPath() {
+        guard let d = dispatcher, !engines.isEmpty else { return }
+        EndpointResolver.invalidateCache()
+        let cfg = SharedStore.readConfig() ?? [:]
+        var excludes = Self.resolveExcludes(for: engines)
+        let skip = (cfg["skipProxy"] as? [String]) ?? []
+        let direct = (cfg["directRoutes"] as? [String]) ?? []
+        for cidr in skip + direct where !excludes.contains(cidr) {
+            excludes.append(cidr)
+        }
+        d.setExtraExcludes(excludes)
+        d.resetDNSUpstreamHealth()
+        Diag.log("merged", "网络路径变化，重新解析外联排除")
+        reapplySettings()
+    }
+
+    func publishState() {
+        var enginesInfo: [[String: Any]] = []
+        for e in engines {
+            enginesInfo.append([
+                "name": e.name,
+                "kind": engineKinds[e.name] ?? "unknown",
+                "routes": e.routes.count,
+            ])
+        }
+        let payload: [String: Any] = [
+            "running": true,
+            "updatedAt": Date().timeIntervalSince1970,
+            "engines": enginesInfo,
+            // 资源表由 NE 拉取，主 App 只读这里展示，不再自己发请求
+            "resourceCount": PolicyRefresher.shared.ruleCount,
+            "resourceRoutes": PolicyRefresher.shared.routeCount,
+            // 最近请求：结构化数据，界面按 form 展示。
+            // 与日志分开——日志是给人读的排查材料，这里每条都带齐
+            // 目标/规则/策略/节点/流量，不需要界面再去解析文本。
+            "requests": RequestLog.shared.snapshot(),
+            "mitm": Self.mitmState(mitmRuntime),
+            // 数据面指标：连接/fake-IP/NAT/上游状态，供诊断页和日志对账。
+            "metrics": dispatcher?.metrics() ?? [:],
+            "dns": dispatcher?.dnsMetrics() ?? [:],
+            "stream": streamEngine?.metrics() ?? [:],
+            "networkGeneration": networkGeneration,
+            "proxyTakeoverApplied": runtimeProxyApplied,
+            "providers": ProviderRefresher.shared.metrics(),
+            "geoIP": GeoIPRefresher.shared.metrics(),
+        ]
+        SharedStore.writeState(payload)
+    }
+
+    /// 节点/策略组删除后，规则或组里可能还引用旧名字。RuleEngine 会丢弃
+    /// 这些规则，但只在数据面临时打日志；这里在加载时汇总一次，便于发现
+    /// “删了节点但配置没清干净”。
+    static func warnMissingPolicyRefs(_ p: Profile) {
+        let proxyNames = Set(p.proxies.map(\.name))
+        let groupNames = Set(p.proxyGroups.map(\.name))
+        let known = proxyNames.union(groupNames)
+        guard !known.isEmpty else { return }
+        var missingRules: [String: Int] = [:]
+        for raw in p.rules {
+            guard let r = ProfileRule.parse(raw) else { continue }
+            let policy = r.policy
+            if policy.uppercased() == "DIRECT" || policy.uppercased() == "REJECT" { continue }
+            if !known.contains(policy) { missingRules[policy, default: 0] += 1 }
+        }
+        var missingGroupMembers: [String: Int] = [:]
+        for g in p.proxyGroups {
+            for member in g.proxies where !known.contains(member) {
+                missingGroupMembers[member, default: 0] += 1
+            }
+        }
+        if !missingRules.isEmpty {
+            Diag.log("merged", "规则引用缺失策略: " + missingRules
+                .map { "\($0.key)×\($0.value)" }
+                .sorted().joined(separator: " "))
+        }
+        if !missingGroupMembers.isEmpty {
+            Diag.log("merged", "策略组引用缺失节点: " + missingGroupMembers
+                .map { "\($0.key)×\($0.value)" }
+                .sorted().joined(separator: " "))
+        }
+    }
+
+    /// 订阅缓存被刷新后调用：清掉 profile 缓存并重建规则表。
+    ///
+    /// 订阅换节点会改变策略组成员，规则集内容变化会改变展开出的具体规则，
+    /// 两者都要重算。走 `refreshRuleTable` 而不是重建隧道——重建会话的
+    /// 代价远大于收益，而规则表本身支持热替换。
+    static func notifyProvidersRefreshed() {
+        profileCacheLock.lock()
+        profileCache = nil
+        profileCacheLock.unlock()
+        NotificationCenter.default.post(name: .neProvidersRefreshed, object: nil)
+    }
+
+    /// 检查 UI 是否改过 config.json；变了就在运行中应用，不重建隧道。
+    func consumeConfigIfChanged() {
+        guard let url = SharedStore.configURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let stamp = attrs[.modificationDate] as? Date else { return }
+        if let last = lastConfigStamp, stamp <= last { return }
+        lastConfigStamp = stamp
+        guard let cfg = SharedStore.readConfig() else { return }
+        guard let json = try? JSONSerialization.data(withJSONObject: cfg),
+              let text = String(data: json, encoding: .utf8) else { return }
+        Diag.log("merged", "检测到 config.json 变更，热应用")
+        applyConfiguration(text) { result in
+            Diag.log("merged", "热应用结果 \(result)")
+        }
+    }
+
+}

@@ -41,7 +41,7 @@ swiftc -O -swift-version 5 -parse-as-library \
   ne/Merged/Rule/RuleHitStore.swift \
   ne/Merged/Net/UDPFlow.swift ne/Merged/Net/DirectEgress.swift \
   ne/Capture/PcapRecorder.swift \
-  ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/PacketDispatcher.swift \
+  ne/Merged/Core/StreamProxyEngine.swift ne/Merged/Core/StreamProxyEngine+HevBridge.swift ne/Merged/Core/StreamProxyEngine+UDP.swift ne/Merged/Core/PacketDispatcher.swift ne/Merged/Core/PacketDispatcher+Pump.swift ne/Merged/Core/FlowWriteback.swift \
   ne/Merged/Core/Diag.swift ne/Merged/Net/DnsProxy.swift \
   ne/Merged/Net/DnsDoTConnection.swift ne/Merged/Net/DnsMessage.swift \
   ne/Merged/Net/SystemDNS.swift ne/Merged/Net/RejectResponder.swift \
