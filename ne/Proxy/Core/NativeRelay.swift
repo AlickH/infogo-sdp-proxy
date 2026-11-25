@@ -16,6 +16,7 @@ final class NativeRelay: @unchecked Sendable {
 
     private var readSource: DispatchSourceRead?
     private var writeSource: DispatchSourceWrite?
+    private var writeSourceActive = false
 
     /// fd → conn 待发送（已读进用户态、还没交给 Network.framework）
     private var toConn = Data()
@@ -230,20 +231,30 @@ final class NativeRelay: @unchecked Sendable {
     }
 
     private func enableWriteSource() {
-        guard writeSource == nil, !closed else { return }
+        guard !closed else { return }
+        if let ws = writeSource {
+            if !writeSourceActive {
+                writeSourceActive = true
+                ws.resume()
+            }
+            return
+        }
+        // 复用同一个 DispatchSourceWrite（suspend/resume），不能每次 EAGAIN 都 cancel+重建：
+        // Darwin libdispatch 的 cancel 是异步 EV_DELETE，立刻对同一 fd 重建新 source 会被旧
+        // EV_DELETE 误删 kqueue EVFILT_WRITE 注册，导致高速下载写满缓冲区后永久卡死。
         let ws = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
         ws.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.disableWriteSource()
-            self.pumpConnToFD()
+            self?.pumpConnToFD()
         }
         writeSource = ws
+        writeSourceActive = true
         ws.resume()
     }
 
     private func disableWriteSource() {
-        writeSource?.cancel()
-        writeSource = nil
+        guard let ws = writeSource, writeSourceActive else { return }
+        writeSourceActive = false
+        ws.suspend()
     }
 
     // MARK: - 收尾
@@ -294,7 +305,14 @@ final class NativeRelay: @unchecked Sendable {
         Self.release(self)
         readSource?.cancel()
         readSource = nil
-        disableWriteSource()
+        if let ws = writeSource {
+            writeSource = nil
+            if !writeSourceActive {
+                writeSourceActive = true
+                ws.resume()
+            }
+            ws.cancel()
+        }
         stream.cancel()
         // 事件处理一律早退（closed 已置位），这里延后到队列尾部关闭 fd，
         // 避免把已经排队的事件处理器正在用的 fd 号提前回收。

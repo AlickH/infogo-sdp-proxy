@@ -114,28 +114,138 @@ func relay(_ a: ByteStream, _ b: ByteStream) async {
     a.cancel(); b.cancel()
 }
 
+/// 无丢弃有界背压队列：用于 `pipe` 的读写流水线。
+/// 不能用 `AsyncStream(.bufferingNewest)`——后者满队时会静默丢弃 TCP 字节导致数据损坏和下载卡死。
+private final class BoundedDataChannel: @unchecked Sendable {
+    private let lock = NSLock()
+    private let capacity: Int
+    private var buffer: [Data] = []
+    private var head = 0
+    private var finished = false
+    private var producerWaiter: CheckedContinuation<Void, Never>?
+    private var consumerWaiter: CheckedContinuation<Data?, Never>?
+
+    init(capacity: Int = 16) {
+        self.capacity = capacity
+    }
+
+    func send(_ data: Data) async {
+        while true {
+            var directConsumer: CheckedContinuation<Data?, Never>?
+            let needWait: Bool = lock.withLock {
+                if finished { return false }
+                if let consumer = consumerWaiter {
+                    consumerWaiter = nil
+                    directConsumer = consumer
+                    return false
+                }
+                if buffer.count - head < capacity {
+                    buffer.append(data)
+                    return false
+                }
+                return true
+            }
+            if let directConsumer {
+                directConsumer.resume(returning: data)
+                return
+            }
+            if !needWait { return }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if finished || consumerWaiter != nil || buffer.count - head < capacity {
+                    lock.unlock()
+                    cont.resume()
+                } else {
+                    producerWaiter = cont
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    func next() async -> Data? {
+        var wakeProducer: CheckedContinuation<Void, Never>?
+        let immediate: (Bool, Data?) = lock.withLock {
+            if head < buffer.count {
+                let item = buffer[head]
+                head += 1
+                if head >= 32 && head * 2 >= buffer.count {
+                    buffer.removeFirst(head)
+                    head = 0
+                }
+                if let p = producerWaiter, buffer.count - head < capacity {
+                    producerWaiter = nil
+                    wakeProducer = p
+                }
+                return (true, item)
+            }
+            if finished { return (true, nil) }
+            return (false, nil)
+        }
+        wakeProducer?.resume()
+        if immediate.0 { return immediate.1 }
+        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            var wake: CheckedContinuation<Void, Never>?
+            lock.lock()
+            if head < buffer.count {
+                let item = buffer[head]
+                head += 1
+                if head >= 32 && head * 2 >= buffer.count {
+                    buffer.removeFirst(head)
+                    head = 0
+                }
+                if let p = producerWaiter, buffer.count - head < capacity {
+                    producerWaiter = nil
+                    wake = p
+                }
+                lock.unlock()
+                wake?.resume()
+                cont.resume(returning: item)
+            } else if finished {
+                lock.unlock()
+                cont.resume(returning: nil)
+            } else {
+                consumerWaiter = cont
+                lock.unlock()
+            }
+        }
+    }
+
+    func finish() {
+        var c: CheckedContinuation<Data?, Never>?
+        var p: CheckedContinuation<Void, Never>?
+        lock.lock()
+        finished = true
+        c = consumerWaiter; consumerWaiter = nil
+        p = producerWaiter; producerWaiter = nil
+        lock.unlock()
+        c?.resume(returning: nil)
+        p?.resume()
+    }
+}
+
 private func pipe(_ from: ByteStream, _ to: ByteStream) async {
-    // 接收和发送分开：接收循环不等待上一次 send 完成，允许在途多个
-    // chunk。之前「收一块、等 send 完成、再收下一块」在 100-300ms RTT
-    // 的链路上吞吐被压到 chunk/RTT（约几百 KB/s），本地 HTTP 代理路径
-    // 比 Surge 慢很多。
-    let (stream, continuation) = AsyncStream<Data>.makeStream(
-        bufferingPolicy: .bufferingNewest(64))
+    // 接收和发送分开：接收循环在有界缓冲内不等待上一次 send 完成，允许在途多个
+    // chunk（避免高 RTT 链路吞吐退化成 chunk/RTT），满队时施加背压绝不丢字节。
+    let channel = BoundedDataChannel(capacity: 16)
     nonisolated(unsafe) let target = to
     let writer = Task { @Sendable in
         do {
-            for await chunk in stream {
+            while let chunk = await channel.next() {
                 try await target.send(chunk)
             }
-        } catch {}
+        } catch {
+            channel.finish()
+        }
     }
     do {
         while let chunk = try await from.receive() {
-            continuation.yield(chunk)
+            await channel.send(chunk)
         }
     } catch {}
-    continuation.finish()
+    channel.finish()
     await writer.value
+    await target.closeWrite()
 }
 
 /// 从字节流读取恰好 n 字节
