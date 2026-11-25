@@ -806,6 +806,10 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
     private var recvNonce = SSNonce()
 
     private var inbound = Data()
+    private var inboundOffset = 0
+    private var rawRx = Data()
+    private var rawRxOffset = 0
+    private var rawRxEOF = false
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -815,7 +819,11 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
     private var closed = false
     private var started = false
 
-    private static let highWatermark = 256 * 1024
+    private static let highWatermark = 1024 * 1024
+    private static let readChunkSize = 256 * 1024
+
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
+    private var rawRxAvailable: Int { rawRx.count - rawRxOffset }
     /// 单帧最多 0x3FFF 字节（SIP004）
     private static let maxPayload = 0x3FFF
 
@@ -889,13 +897,16 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
+            let chunks = (data.count + Self.maxPayload - 1) / Self.maxPayload
             var out = Data()
-            var rest = data
+            out.reserveCapacity(data.count + chunks * (2 + 2 * self.method.cipher.tagLength))
+            var offset = 0
             do {
-                while !rest.isEmpty {
-                    let n = min(rest.count, Self.maxPayload)
-                    let payload = Data(rest.prefix(n))
-                    rest.removeFirst(n)
+                while offset < data.count {
+                    let n = min(data.count - offset, Self.maxPayload)
+                    let start = data.startIndex + offset
+                    let payload = Data(data[start..<(start + n)])
+                    offset += n
                     let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
                     out.append(try self.method.cipher.seal(key: self.sendKey,
                                                            nonce: self.sendNonce.next(),
@@ -918,10 +929,8 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         work.async {
             if let failure = self.failure { completion(nil, false, failure); return }
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, maximumLength)
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundAvailable > 0 {
+                let chunk = self.consumeInbound(maximumLength: max(1, maximumLength))
                 completion(chunk, false, nil)
                 self.pump()
                 return
@@ -959,107 +968,143 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
     }
     private var state: State = .salt
 
+    private func takeRaw(_ count: Int) -> Data? {
+        guard rawRxAvailable >= count else { return nil }
+        let start = rawRx.startIndex + rawRxOffset
+        let out = Data(rawRx[start..<(start + count)])
+        rawRxOffset += count
+        return out
+    }
+
+    private func compactRawIfNeeded() {
+        if rawRxOffset == rawRx.count {
+            rawRx.removeAll(keepingCapacity: true)
+            rawRxOffset = 0
+        } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
+            rawRx.removeFirst(rawRxOffset)
+            rawRxOffset = 0
+        }
+    }
+
+    private func consumeInbound(maximumLength: Int) -> Data {
+        let n = min(inboundAvailable, maximumLength)
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func pump() {
-        guard !reading, !closed, failure == nil, !eof else { return }
-        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        guard !closed, failure == nil, !eof else { return }
+        drainRaw()
+        guard !closed, failure == nil, !eof, !reading else { return }
+        if pendingReceive == nil && inboundAvailable >= Self.highWatermark { return }
         reading = true
-        switch state {
-        case .salt:
-            readExact(method.keyLength) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let e):
-                    self.fail(e)
-                case .success(.none):
-                    self.fail(DialerError.transport("ss 服务器没有发送 salt"))
-                case .success(.some(let salt)):
-                    self.recvKey = Self.subkey(master: self.masterKey, salt: salt,
-                                               length: self.method.keyLength)
-                    self.recvNonce = SSNonce()
-                    self.state = .length
-                    self.pump()
+        transport.receive(maximumLength: Self.readChunkSize) { [weak self] data, isDone, error in
+            guard let self else { return }
+            self.work.async {
+                self.reading = false
+                guard !self.closed, self.failure == nil else { return }
+                if let error {
+                    self.fail(error)
+                    return
                 }
-            }
-        case .length:
-            readExact(2 + method.cipher.tagLength) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let e):
-                    self.fail(e)
-                case .success(.none):
-                    self.eof = true
-                    self.deliver()
-                case .success(.some(let sealed)):
-                    do {
-                        guard let key = self.recvKey else {
-                            throw DialerError.transport("ss 缺少接收密钥")
-                        }
-                        let plain = try self.method.cipher.open(key: key,
-                                                         nonce: self.recvNonce.next(),
-                                                         sealed: sealed)
-                        guard plain.count == 2 else {
-                            throw DialerError.transport("ss 长度字段长度错误")
-                        }
-                        let length = Int(plain[plain.startIndex]) << 8
-                            | Int(plain[plain.startIndex + 1])
-                        guard length > 0, length <= Self.maxPayload else {
-                            throw DialerError.transport("ss 帧长度非法：\(length)")
-                        }
-                        self.state = .payload(length)
-                        self.pump()
-                    } catch {
-                        self.fail(error)
+                if let data, !data.isEmpty {
+                    if self.rawRxOffset == self.rawRx.count {
+                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRxOffset = 0
                     }
+                    self.rawRx.append(data)
                 }
-            }
-        case .payload(let n):
-            readExact(n + method.cipher.tagLength) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let e):
-                    self.fail(e)
-                case .success(.none):
-                    self.eof = true
-                    self.deliver()
-                case .success(.some(let sealed)):
-                    do {
-                        guard let key = self.recvKey else {
-                            throw DialerError.transport("ss 缺少接收密钥")
-                        }
-                        let plain = try self.method.cipher.open(key: key,
-                                                         nonce: self.recvNonce.next(),
-                                                         sealed: sealed)
-                        self.inbound.append(plain)
-                        self.state = .length
-                        self.deliver()
-                        self.pump()
-                    } catch {
-                        self.fail(error)
-                    }
-                }
+                if isDone { self.rawRxEOF = true }
+                self.pump()
             }
         }
     }
 
-    /// 在 work 队列上发起一次精确读；完成回调也回到 work 队列。
-    /// 保证任意时刻只有一个 transport.receive 在途（状态机与回调串行）。
-    private func readExact(_ n: Int,
-                           _ handle: @escaping @Sendable (Result<Data?, Error>) -> Void) {
-        StreamRead.exactly(stream: transport, n) { [weak self] result in
-            guard let self else { return }
-            self.work.async {
-                self.reading = false
-                handle(result)
+    private func drainRaw() {
+        var produced = false
+        loop: while !closed && failure == nil && !eof {
+            switch state {
+            case .salt:
+                guard let salt = takeRaw(method.keyLength) else {
+                    if rawRxEOF {
+                        fail(DialerError.transport("ss 服务器没有发送 salt"))
+                    }
+                    break loop
+                }
+                recvKey = Self.subkey(master: masterKey, salt: salt, length: method.keyLength)
+                recvNonce = SSNonce()
+                state = .length
+            case .length:
+                guard let sealed = takeRaw(2 + method.cipher.tagLength) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                do {
+                    guard let key = recvKey else {
+                        throw DialerError.transport("ss 缺少接收密钥")
+                    }
+                    let plain = try method.cipher.open(key: key,
+                                                       nonce: recvNonce.next(),
+                                                       sealed: sealed)
+                    guard plain.count == 2 else {
+                        throw DialerError.transport("ss 长度字段长度错误")
+                    }
+                    let length = Int(plain[plain.startIndex]) << 8
+                        | Int(plain[plain.startIndex + 1])
+                    guard length > 0, length <= Self.maxPayload else {
+                        throw DialerError.transport("ss 帧长度非法：\(length)")
+                    }
+                    state = .payload(length)
+                } catch {
+                    fail(error)
+                    break loop
+                }
+            case .payload(let n):
+                guard let sealed = takeRaw(n + method.cipher.tagLength) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                do {
+                    guard let key = recvKey else {
+                        throw DialerError.transport("ss 缺少接收密钥")
+                    }
+                    let plain = try method.cipher.open(key: key,
+                                                       nonce: recvNonce.next(),
+                                                       sealed: sealed)
+                    if !plain.isEmpty {
+                        if inboundOffset == inbound.count {
+                            inbound.removeAll(keepingCapacity: true)
+                            inboundOffset = 0
+                        }
+                        inbound.append(plain)
+                        produced = true
+                    }
+                    state = .length
+                } catch {
+                    fail(error)
+                    break loop
+                }
             }
+        }
+        compactRawIfNeeded()
+        if produced || eof {
+            deliver()
         }
     }
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = consumeInbound(maximumLength: max(1, pendingMaximum))
             pendingReceive = nil
             completion(chunk, false, nil)
         } else if eof {

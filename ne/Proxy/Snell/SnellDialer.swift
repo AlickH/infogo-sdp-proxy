@@ -433,6 +433,10 @@ final class SnellConnection: @unchecked Sendable {
 
     private let lock = NSLock()
     private var rx = Data()
+    private var rxOffset = 0
+    private var rawRx = Data()
+    private var rawRxOffset = 0
+    private var rawRxEOF = false
     private var eof = false
     private var failure: Error?
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
@@ -839,12 +843,16 @@ final class SnellConnection: @unchecked Sendable {
                 } else {
                     var offset = 0
                     let chunkLimit = config.unshaped ? 0xffff : 1200
+                    let frames = (payload.count + chunkLimit - 1) / chunkLimit
+                    var out = Data()
+                    out.reserveCapacity(payload.count + frames * 40)
                     while offset < payload.count {
                         let take = min(payload.count - offset, chunkLimit)
-                        let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
-                        try sendRaw(v4Frame(payload: slice, padding: 0, includeSalt: false))
+                        let slice = payload[(payload.startIndex + offset)..<(payload.startIndex + offset + take)]
+                        out.append(try v4Frame(payload: Data(slice), padding: 0, includeSalt: false))
                         offset += take
                     }
+                    try sendRaw(out)
                 }
                 completion(nil)
             } catch {
@@ -895,8 +903,8 @@ final class SnellConnection: @unchecked Sendable {
     }
 
     private func receiveExactly(_ count: Int) throws -> Data {
-        var out = Data()
         if let obfs {
+            var out = Data()
             while out.count < count {
                 let chunk = try obfs.read(max: count - out.count)
                 if chunk.isEmpty { throw SnellError.eof }
@@ -904,10 +912,12 @@ final class SnellConnection: @unchecked Sendable {
             }
             return out
         }
-        while out.count < count {
+        while rawRx.count - rawRxOffset < count {
+            if rawRxEOF { throw SnellError.eof }
+            let need = count - (rawRx.count - rawRxOffset)
             let semaphore = DispatchSemaphore(value: 0)
             let box = SnellBox<(Data?, Bool, Error?)>((nil, false, nil))
-            conn.receive(maximumLength: count - out.count) { data, complete, error in
+            conn.receive(maximumLength: max(256 * 1024, need)) { data, complete, error in
                 box.value = (data, complete, error)
                 semaphore.signal()
             }
@@ -915,12 +925,29 @@ final class SnellConnection: @unchecked Sendable {
             let (data, complete, error) = box.value
             if let error { throw SnellError.transport(error.localizedDescription) }
             if let data, !data.isEmpty {
-                out.append(data)
-                continue
+                if rawRxOffset == rawRx.count {
+                    rawRx.removeAll(keepingCapacity: true)
+                    rawRxOffset = 0
+                }
+                rawRx.append(data)
             }
-            if complete { throw SnellError.eof }
+            if complete {
+                rawRxEOF = true
+                if rawRx.count - rawRxOffset < count { throw SnellError.eof }
+            }
         }
-        return out
+        let start = rawRx.startIndex + rawRxOffset
+        let end = start + count
+        let result = Data(rawRx[start..<end])
+        rawRxOffset += count
+        if rawRxOffset == rawRx.count {
+            rawRx.removeAll(keepingCapacity: true)
+            rawRxOffset = 0
+        } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
+            rawRx.removeFirst(rawRxOffset)
+            rawRxOffset = 0
+        }
+        return result
     }
 
     private func readV4Loop() throws {
@@ -1030,6 +1057,10 @@ final class SnellConnection: @unchecked Sendable {
         }
         if body.isEmpty { return }
         lock.lock()
+        if rxOffset == rx.count {
+            rx.removeAll(keepingCapacity: true)
+            rxOffset = 0
+        }
         rx.append(body)
         takePendingReadLocked()
         lock.unlock()
@@ -1037,12 +1068,28 @@ final class SnellConnection: @unchecked Sendable {
 
     // MARK: 读缓冲 / 失败
 
+    private func consumeRxLocked(maximumLength: Int) -> (Data, Bool) {
+        let avail = rx.count - rxOffset
+        let take = min(maximumLength, avail)
+        let start = rx.startIndex + rxOffset
+        let data = Data(rx[start..<(start + take)])
+        rxOffset += take
+        if rxOffset == rx.count {
+            rx.removeAll(keepingCapacity: true)
+            rxOffset = 0
+        } else if rxOffset >= 65536 && rxOffset * 2 >= rx.count {
+            rx.removeFirst(rxOffset)
+            rxOffset = 0
+        }
+        return (data, rx.count == rxOffset && eof)
+    }
+
     private func takePendingReadLocked() {
         guard let completion = pendingRead else { return }
         let maximum = pendingMax
         pendingRead = nil
         pendingMax = 0
-        if rx.isEmpty {
+        if rx.count == rxOffset {
             let done = eof
             let err = failure
             lock.unlock()
@@ -1050,23 +1097,17 @@ final class SnellConnection: @unchecked Sendable {
             lock.lock()
             return
         }
-        let take = min(maximum, rx.count)
-        let data = rx.prefix(take)
-        rx.removeFirst(take)
-        let finished = rx.isEmpty && eof
+        let (data, finished) = consumeRxLocked(maximumLength: maximum)
         lock.unlock()
-        completion(Data(data), finished, nil)
+        completion(data, finished, nil)
         lock.lock()
     }
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !rx.isEmpty {
-            let take = min(maximumLength, rx.count)
-            let data = Data(rx.prefix(take))
-            rx.removeFirst(take)
-            let finished = rx.isEmpty && eof
+        if rx.count > rxOffset {
+            let (data, finished) = consumeRxLocked(maximumLength: maximumLength)
             lock.unlock()
             completion(data, finished, nil)
             return

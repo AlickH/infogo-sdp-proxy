@@ -1867,6 +1867,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     private var readCounter: UInt16 = 0
 
     private var inbound = Data()
+    private var inboundOffset = 0
+    private var rawRx = Data()
+    private var rawRxOffset = 0
+    private var rawRxEOF = false
+    private var pendingChunkLength: Int? = nil
     private var eof = false
     private var closed = false
     private var failure: Error?
@@ -1877,7 +1882,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     private var responseHeaderRead = false
     private var started = false
 
-    private static let highWatermark = 256 * 1024
+    private static let highWatermark = 1024 * 1024
+    private static let readChunkSize = 256 * 1024
+
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
+    private var rawRxAvailable: Int { rawRx.count - rawRxOffset }
     private static let maxChunk = 15000
 
     var onFailure: ((Error) -> Void)? {
@@ -1926,13 +1935,16 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                 self.inner.send(data, completion: completion)
                 return
             }
+            let chunks = (data.count + Self.maxChunk - 1) / Self.maxChunk
             var out = Data()
-            var rest = data
+            out.reserveCapacity(data.count + chunks * 18)
+            var offset = 0
             do {
-                while !rest.isEmpty {
-                    let n = min(rest.count, Self.maxChunk)
-                    let chunk = Data(rest.prefix(n))
-                    rest.removeFirst(n)
+                while offset < data.count {
+                    let n = min(data.count - offset, Self.maxChunk)
+                    let start = data.startIndex + offset
+                    let chunk = Data(data[start..<(start + n)])
+                    offset += n
                     let nonce = VMessCrypto.recordNonce(self.requestNonce, counter: self.writeCounter)
                     self.writeCounter &+= 1
                     let sealed = try VMessCrypto.seal(self.security.dataCipher!, key: self.requestKey,
@@ -1953,10 +1965,8 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         work.async {
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, max(1, maximumLength))
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundAvailable > 0 {
+                let chunk = self.consumeInbound(maximumLength: max(1, maximumLength))
                 completion(chunk, false, nil)
                 self.pump()
                 return
@@ -1993,9 +2003,46 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 收
 
+    private func takeRaw(_ count: Int) -> Data? {
+        guard rawRxAvailable >= count else { return nil }
+        let start = rawRx.startIndex + rawRxOffset
+        let out = Data(rawRx[start..<(start + count)])
+        rawRxOffset += count
+        return out
+    }
+
+    private func compactRawIfNeeded() {
+        if rawRxOffset == rawRx.count {
+            rawRx.removeAll(keepingCapacity: true)
+            rawRxOffset = 0
+        } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
+            rawRx.removeFirst(rawRxOffset)
+            rawRxOffset = 0
+        }
+    }
+
+    private func consumeInbound(maximumLength: Int) -> Data {
+        let n = min(inboundAvailable, maximumLength)
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func pump() {
-        guard !reading, !closed, failure == nil, !eof else { return }
-        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        guard !closed, failure == nil, !eof else { return }
+        if responseHeaderRead && security != .none {
+            drainRaw()
+        }
+        guard !closed, failure == nil, !eof, !reading else { return }
+        if pendingReceive == nil && inboundAvailable >= Self.highWatermark { return }
         if responseHeaderRead && security == .none && pendingMaximum <= 0 { return }
         reading = true
         if !responseHeaderRead {
@@ -2028,6 +2075,57 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private func drainRaw() {
+        var produced = false
+        loop: while !closed && failure == nil && !eof {
+            if let length = pendingChunkLength {
+                guard let sealed = takeRaw(length) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                pendingChunkLength = nil
+                do {
+                    let nonce = VMessCrypto.recordNonce(responseNonce, counter: readCounter)
+                    readCounter &+= 1
+                    let plain = try VMessCrypto.open(security.dataCipher!,
+                                                     key: responseKey,
+                                                     nonce: nonce, sealed: sealed)
+                    if !plain.isEmpty {
+                        if inboundOffset == inbound.count {
+                            inbound.removeAll(keepingCapacity: true)
+                            inboundOffset = 0
+                        }
+                        inbound.append(plain)
+                        produced = true
+                    }
+                } catch {
+                    fail(error)
+                    break loop
+                }
+            } else {
+                guard let lengthBytes = takeRaw(2) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
+                    | Int(lengthBytes[lengthBytes.startIndex + 1])
+                if length == 0 {
+                    eof = true
+                    break loop
+                }
+                guard length >= 16, length <= 65535 else {
+                    fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
+                    break loop
+                }
+                pendingChunkLength = length
+            }
+        }
+        compactRawIfNeeded()
+        if produced || eof {
+            deliver()
+        }
+    }
+
     private func readData() {
         if security == .none {
             let maxLen = pendingMaximum
@@ -2039,7 +2137,13 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                         self.fail(err)
                         return
                     }
-                    if let data, !data.isEmpty { self.inbound.append(data) }
+                    if let data, !data.isEmpty {
+                        if self.inboundOffset == self.inbound.count {
+                            self.inbound.removeAll(keepingCapacity: true)
+                            self.inboundOffset = 0
+                        }
+                        self.inbound.append(data)
+                    }
                     if isDone { self.eof = true }
                     self.deliver()
                     if !self.eof { self.pump() }
@@ -2047,74 +2151,32 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             }
             return
         }
-        StreamRead.exactly(stream: inner, 2) { [weak self] result in
+        inner.receive(maximumLength: Self.readChunkSize) { [weak self] data, isDone, err in
             guard let self else { return }
             self.work.async {
-                switch result {
-                case .failure(let e):
-                    self.reading = false
-                    self.fail(e)
-                case .success(.none):
-                    self.reading = false
-                    self.eof = true
-                    self.deliver()
-                case .success(.some(let lengthBytes)):
-                    let length = Int(lengthBytes[lengthBytes.startIndex]) << 8
-                        | Int(lengthBytes[lengthBytes.startIndex + 1])
-                    if length == 0 {
-                        self.reading = false
-                        self.eof = true
-                        self.deliver()
-                        return
-                    }
-                    guard length >= 16, length <= 65535 else {
-                        self.reading = false
-                        self.fail(DialerError.transport("vmess 数据块长度非法：\(length)"))
-                        return
-                    }
-                    StreamRead.exactly(stream: self.inner, length) { [weak self] second in
-                        guard let self else { return }
-                        self.work.async {
-                            switch second {
-                            case .failure(let e):
-                                self.reading = false
-                                self.fail(e)
-                            case .success(.none):
-                                self.reading = false
-                                self.eof = true
-                                self.deliver()
-                            case .success(.some(let sealed)):
-                                do {
-                                    let nonce = VMessCrypto.recordNonce(self.responseNonce,
-                                                                        counter: self.readCounter)
-                                    self.readCounter &+= 1
-                                    let plain = try VMessCrypto.open(self.security.dataCipher!,
-                                                                     key: self.responseKey,
-                                                                     nonce: nonce, sealed: sealed)
-                                    if !plain.isEmpty {
-                                        self.inbound.append(plain)
-                                    }
-                                    self.reading = false
-                                    self.deliver()
-                                    self.pump()
-                                } catch {
-                                    self.reading = false
-                                    self.fail(error)
-                                }
-                            }
-                        }
-                    }
+                self.reading = false
+                guard !self.closed, self.failure == nil else { return }
+                if let err {
+                    self.fail(err)
+                    return
                 }
+                if let data, !data.isEmpty {
+                    if self.rawRxOffset == self.rawRx.count {
+                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRxOffset = 0
+                    }
+                    self.rawRx.append(data)
+                }
+                if isDone { self.rawRxEOF = true }
+                self.pump()
             }
         }
     }
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = consumeInbound(maximumLength: max(1, pendingMaximum))
             pendingReceive = nil
             pendingMaximum = 0
             completion(chunk, false, nil)

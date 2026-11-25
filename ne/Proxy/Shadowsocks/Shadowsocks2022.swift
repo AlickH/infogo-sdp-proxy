@@ -53,6 +53,10 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private var recvNonce = SSNonce()
 
     private var inbound = Data()
+    private var inboundOffset = 0
+    private var rawRx = Data()
+    private var rawRxOffset = 0
+    private var rawRxEOF = false
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -62,7 +66,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     private var closed = false
     private var started = false
 
-    private static let highWatermark = 256 * 1024
+    private static let highWatermark = 1024 * 1024
+    private static let readChunkSize = 256 * 1024
+
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
+    private var rawRxAvailable: Int { rawRx.count - rawRxOffset }
 
     var onFailure: ((Error) -> Void)?
 
@@ -174,15 +182,17 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
+            let chunks = (data.count + Self.maxPayload - 1) / Self.maxPayload
             var out = Data()
-            var rest = data
+            out.reserveCapacity(data.count + chunks * (2 + 2 * self.method.cipher.tagLength))
+            var offset = 0
             do {
-                while !rest.isEmpty {
-                    let n = min(rest.count, Self.maxPayload)
-                    let payload = Data(rest.prefix(n))
-                    rest.removeFirst(n)
-                    var length = Data()
-                    appendUInt16(&length, UInt16(n))
+                while offset < data.count {
+                    let n = min(data.count - offset, Self.maxPayload)
+                    let start = data.startIndex + offset
+                    let payload = Data(data[start..<(start + n)])
+                    offset += n
+                    let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
                     out.append(try self.method.cipher.seal(key: self.sendKey,
                                                            nonce: self.sendNonce.next(),
                                                            plaintext: length))
@@ -204,10 +214,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         work.async {
             if let failure = self.failure { completion(nil, false, failure); return }
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, maximumLength)
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundAvailable > 0 {
+                let chunk = self.consumeInbound(maximumLength: max(1, maximumLength))
                 completion(chunk, false, nil)
                 self.pump()
                 return
@@ -239,127 +247,159 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     // MARK: - 收帧
 
     private enum State {
-        case responseHeader
+        case responseSalt
+        case responseFixedHeader
         case length
         case payload(Int)
     }
-    private var state: State = .responseHeader
+    private var state: State = .responseSalt
 
-    private func pump() {
-        guard !reading, !closed, failure == nil, !eof else { return }
-        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
-        reading = true
-        switch state {
-        case .responseHeader:
-            readResponseHeader()
-        case .length:
-            beginRead(2 + method.cipher.tagLength) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let e):
-                    self.fail(e)
-                case .success(.none):
-                    self.eof = true
-                    self.deliver()
-                case .success(.some(let sealed)):
-                    do {
-                        let plain = try self.open(sealed)
-                        guard plain.count == 2 else {
-                            throw DialerError.transport("ss2022 长度字段长度错误")
-                        }
-                        let length = Int(plain[plain.startIndex]) << 8
-                            | Int(plain[plain.startIndex + 1])
-                        self.state = .payload(length)
-                        self.pump()
-                    } catch {
-                        self.fail(error)
-                    }
-                }
-            }
-        case .payload(let n):
-            // SIP022：即使 n == 0 也必须读取 16 字节 AEAD tag 并调用 open 递增 recvNonce，
-            // 否则后续块 nonce 与流边界永久失步。
-            beginRead(n + method.cipher.tagLength) { [weak self] result in
-                guard let self else { return }
-                switch result {
-                case .failure(let e):
-                    self.fail(e)
-                case .success(.none):
-                    self.eof = true
-                    self.deliver()
-                case .success(.some(let sealed)):
-                    do {
-                        let plain = try self.open(sealed)
-                        if !plain.isEmpty {
-                            self.inbound.append(plain)
-                        }
-                        self.state = .length
-                        self.deliver()
-                        self.pump()
-                    } catch {
-                        self.fail(error)
-                    }
-                }
-            }
+    private func takeRaw(_ count: Int) -> Data? {
+        guard rawRxAvailable >= count else { return nil }
+        let start = rawRx.startIndex + rawRxOffset
+        let out = Data(rawRx[start..<(start + count)])
+        rawRxOffset += count
+        return out
+    }
+
+    private func compactRawIfNeeded() {
+        if rawRxOffset == rawRx.count {
+            rawRx.removeAll(keepingCapacity: true)
+            rawRxOffset = 0
+        } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
+            rawRx.removeFirst(rawRxOffset)
+            rawRxOffset = 0
         }
     }
 
-    /// 在 work 队列上发起一次精确读；完成回调也回到 work 队列。
-    /// 保证任意时刻只有一个 transport.receive 在途（状态机与回调串行）。
-    private func beginRead(_ n: Int,
-                           _ handle: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+    private func consumeInbound(maximumLength: Int) -> Data {
+        let n = min(inboundAvailable, maximumLength)
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
+    private func pump() {
+        guard !closed, failure == nil, !eof else { return }
+        drainRaw()
+        guard !closed, failure == nil, !eof, !reading else { return }
+        if pendingReceive == nil && inboundAvailable >= Self.highWatermark { return }
         reading = true
-        StreamRead.exactly(stream: transport, n) { [weak self] result in
+        transport.receive(maximumLength: Self.readChunkSize) { [weak self] data, isDone, error in
             guard let self else { return }
             self.work.async {
                 self.reading = false
-                handle(result)
+                guard !self.closed, self.failure == nil else { return }
+                if let error {
+                    self.fail(error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    if self.rawRxOffset == self.rawRx.count {
+                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRxOffset = 0
+                    }
+                    self.rawRx.append(data)
+                }
+                if isDone { self.rawRxEOF = true }
+                self.pump()
             }
         }
     }
 
-    /// 响应流：salt + 固定头（同时是第一个长度块）。
-    private func readResponseHeader() {
-        let saltLength = method.keyLength
-        beginRead(saltLength) { [weak self] saltResult in
-            guard let self else { return }
-            switch saltResult {
-            case .failure(let e):
-                self.fail(e)
-            case .success(.none):
-                self.fail(DialerError.transport("ss2022 服务器在响应前关闭（PSK / 身份头不匹配）"))
-            case .success(.some(let salt)):
-                guard let userPSK = self.psks.last else {
-                    self.fail(DialerError.badConfig("ss2022 缺少 PSK"))
-                    return
-                }
-                self.recvKey = Self.deriveSubkey(psk: userPSK, salt: salt,
-                                                 length: self.method.keyLength)
-                self.recvNonce = SSNonce()
-                let plainLength = 1 + 8 + saltLength + 2
-                self.beginRead(plainLength + self.method.cipher.tagLength) { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .failure(let e):
-                        self.fail(e)
-                    case .success(.none):
-                        self.fail(DialerError.transport("ss2022 响应头不完整"))
-                    case .success(.some(let sealed)):
-                        do {
-                            let plain = try self.open(sealed)
-                            try self.validateResponseHeader(plain)
-                            let idx = plain.startIndex
-                            let lengthOffset = idx + 1 + 8 + saltLength
-                            let length = Int(plain[lengthOffset]) << 8
-                                | Int(plain[lengthOffset + 1])
-                            self.state = .payload(length)
-                            self.pump()
-                        } catch {
-                            self.fail(error)
-                        }
+    private func drainRaw() {
+        var produced = false
+        loop: while !closed && failure == nil && !eof {
+            switch state {
+            case .responseSalt:
+                let saltLength = method.keyLength
+                guard let salt = takeRaw(saltLength) else {
+                    if rawRxEOF {
+                        fail(DialerError.transport("ss2022 服务器在响应前关闭（PSK / 身份头不匹配）"))
                     }
+                    break loop
+                }
+                guard let userPSK = psks.last else {
+                    fail(DialerError.badConfig("ss2022 缺少 PSK"))
+                    break loop
+                }
+                recvKey = Self.deriveSubkey(psk: userPSK, salt: salt, length: saltLength)
+                recvNonce = SSNonce()
+                state = .responseFixedHeader
+            case .responseFixedHeader:
+                let saltLength = method.keyLength
+                let need = 1 + 8 + saltLength + 2 + method.cipher.tagLength
+                guard let sealed = takeRaw(need) else {
+                    if rawRxEOF {
+                        fail(DialerError.transport("ss2022 响应头不完整"))
+                    }
+                    break loop
+                }
+                do {
+                    let plain = try open(sealed)
+                    try validateResponseHeader(plain)
+                    let idx = plain.startIndex
+                    let lengthOffset = idx + 1 + 8 + saltLength
+                    let length = Int(plain[lengthOffset]) << 8 | Int(plain[lengthOffset + 1])
+                    state = .payload(length)
+                } catch {
+                    fail(error)
+                    break loop
+                }
+            case .length:
+                let need = 2 + method.cipher.tagLength
+                guard let sealed = takeRaw(need) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                do {
+                    let plain = try open(sealed)
+                    guard plain.count == 2 else {
+                        throw DialerError.transport("ss2022 长度字段长度错误")
+                    }
+                    let length = Int(plain[plain.startIndex]) << 8
+                        | Int(plain[plain.startIndex + 1])
+                    state = .payload(length)
+                } catch {
+                    fail(error)
+                    break loop
+                }
+            case .payload(let n):
+                // SIP022：即使 n == 0 也必须读取 16 字节 AEAD tag 并调用 open 递增 recvNonce，
+                // 否则后续块 nonce 与流边界永久失步。
+                let need = n + method.cipher.tagLength
+                guard let sealed = takeRaw(need) else {
+                    if rawRxEOF { eof = true }
+                    break loop
+                }
+                do {
+                    let plain = try open(sealed)
+                    if !plain.isEmpty {
+                        if inboundOffset == inbound.count {
+                            inbound.removeAll(keepingCapacity: true)
+                            inboundOffset = 0
+                        }
+                        inbound.append(plain)
+                        produced = true
+                    }
+                    state = .length
+                } catch {
+                    fail(error)
+                    break loop
                 }
             }
+        }
+        compactRawIfNeeded()
+        if produced || eof {
+            deliver()
         }
     }
 
@@ -395,10 +435,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = consumeInbound(maximumLength: max(1, pendingMaximum))
             pendingReceive = nil
             completion(chunk, false, nil)
         } else if eof {
