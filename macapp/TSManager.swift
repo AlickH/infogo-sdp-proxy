@@ -497,7 +497,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             statusText = "登录失败"
             return
         }
-        guard let session = manager?.connection as? NETunnelProviderSession else {
+        guard manager?.connection is NETunnelProviderSession else {
             presentStartTunnelRequiredAlert()
             return
         }
@@ -512,6 +512,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self else { return }
                 if self.backendState == "Running" { self.statusText = "已登录"; return }
+                guard let session = self.manager?.connection as? NETunnelProviderSession else { return }
                 self.requestLogin(session)
             }
         }
@@ -549,7 +550,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
 
     /// 交给扩展里的 TS 引擎登录（它已经在用 stateDir）。
     private func loginThroughEngine(tsName: String) {
-        guard let session = manager?.connection as? NETunnelProviderSession else {
+        guard manager?.connection is NETunnelProviderSession else {
             presentStartTunnelRequiredAlert()
             return
         }
@@ -566,6 +567,7 @@ final class TSManager: NSObject, ObservableObject, @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + (needsStart ? 1.5 : 0.2)) { [weak self] in
             guard let self else { return }
             if self.backendState == "Running" { self.statusText = "已登录"; return }
+            guard let session = self.manager?.connection as? NETunnelProviderSession else { return }
             self.requestLogin(session)
         }
     }
