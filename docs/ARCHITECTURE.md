@@ -6,7 +6,7 @@
 
 > **一切持续运行的东西属于 NE；主 App 只是可随时退出的配置界面。**
 
-NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭、崩溃、被系统回收——**它退出后，隧道必须仍然完整工作**。
+NE（`FlameNE.appex`，Bundle ID `com.alick.flame.tunnel`，App Group `KLU8GF65GP.com.alick.flame`）是唯一常驻进程。主 App（`Flame.app`，`com.alick.flame`）可以被用户随时关闭、崩溃、被系统回收——**它退出后，隧道必须仍然完整工作**。
 
 ## 数据面拓扑
 
@@ -17,13 +17,13 @@ NE（`SDPNE.appex`）是唯一常驻进程。主 App 可以被用户随时关闭
 读图要点：
 
 - **配色**：蓝底是 App，黄底是 NE，绿底是引擎，紫底是协议/传输；橙色是流式代理特有的 socketpair / SOCKS 交接，虚线是控制、回程或外部节点。
-- **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，所以两条入口的分流结果一致。
+- **一条 utun，两个入口**：TUN 路径（`PacketDispatcher`）和 NE 内的 `LocalProxyServer`（11095 / 11096）。后者复用同一套 `RuleEngine`，握手完成后直接解包为原生 `ProxyStream` 走回调驱动的 `ProxyStreamRelay`（零每块 Task/Continuation 分配），与 TUN 侧 `NativeRelay` 共享一致的有界背压与半关闭语义。
 - **多引擎而不是单栈**：`TunnelEngine` 让 WG / TS / ZeroTier / EasyTier / OpenVPN / MASQUE 与共享流式引擎并存于同一条 utun；SDP 等流式协议由共享引擎承载。`RouteTable` 按引擎声明的网段做最长前缀兜底。
-- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair 和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。并发流有全局上限 256（hev 每条连接 256KB 缓冲 + 一个 fd + 一个私有队列，不设限会线性吃内存）；超限直接关闭内部 SOCKS 连接，由 hev 把应用侧连接重置，并计入 `rejectedTcpConnections`。UDP 5-tuple 会话另有 256 上限（HY2 每个流一条 QUIC 会话），只拦新流，超限回 ICMP unreachable 并计入 `rejectedUDPFlows`。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；没有原生实现就没有回退，未支持的类型/变体在注册阶段明确失败。
+- **流式代理多一跳**：TCP 由 hev/lwIP 终结后，经 socketpair（`deliver` 用零拷贝 `sendmsg`，回程复用 64 KiB 缓冲）和本地 SOCKS5 回到 `StreamProxyEngine` 的拨号器。纯代理模式下 `utun` MTU 默认 `4064`（macOS `nesessionmanager` 上限，含 L3 隧道时自动按 L3 MTU 封顶）。并发流有全局上限 256（hev 每条连接 256KB 缓冲 + 一个 fd + 一个私有队列，不设限会线性吃内存）；超限直接关闭内部 SOCKS 连接，由 hev 把应用侧连接重置，并计入 `rejectedTcpConnections`。UDP 5-tuple 会话另有 256 上限（HY2 每个流一条 QUIC 会话），只拦新流，超限回 ICMP unreachable 并计入 `rejectedUDPFlows`。UDP 在有原生 `udpTransport` 时按 5-tuple 直接分路，不经过 hev；没有原生实现就没有回退，未支持的类型/变体在注册阶段明确失败。
 - **假 IP 的去向**：流式 / DIRECT 出口**保留假 IP** 进入 hev，SOCKS 交接按假 IP 反查域名、策略和真实 IP；回程由 hev 直接以假 IP 作源地址，不需要反向 NAT。只有 L3 隧道在投递前还原真实 IP，并保留 `SourceRewriter` 与回程映射。
 - **决策输入**：假 IP 流量会把反查到的真实 IP 放进 `MatchContext.realIP`；`IP-CIDR` / `GEOIP` 用真实 IP 匹配，避免拿 198.18/16 去查。
-- **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置、读状态。
-- **回程**：引擎的 `onOutbound` 回到 `PacketDispatcher.installOutboundHandler`，再 `flow.writePackets` 写回 utun；RST / ICMP 也走这条回程。
+- **NE 自持**：token 续期、订阅刷新、企业资源表、GeoIP 更新都在 NE；主 App 只写配置，并通过统一后台观察器 `NEStateStore`（`stat()` 指纹 + `DispatchSourceFileSystemObject` 目录事件监听，按可见性引用计数启停）读取 `state.json`。
+- **回程**：L3 引擎经 `onOutbound` 回到 `PacketDispatcher.installOutboundHandler`；共享流式引擎走零锁直通的 `onOutboundBatch` → `FlowWriteback.enqueueBatch`（每批最多 64 包一次加锁）再批量 `flow.writePackets` 写回 utun；RST / ICMP 也走这条回程。
 
 ## 边界
 
@@ -129,7 +129,7 @@ NE 进程**在隧道之外**——它自己发出的连接天然绕过自己的 
 
 | 组件 | 位置 | 说明 |
 |---|---|---|
-| 本地 HTTP 代理 | `ne/Merged/LocalProxyServer.swift` | 主 App 的 `ProxyServer` 已删除；11096 由 NE 提供 |
+| 本地 HTTP/SOCKS5 代理 | `ne/Merged/Net/LocalProxyServer*.swift` | 主 App 的 `ProxyServer` 已删除；11095 / 11096 由 NE 提供 |
 | SDP 协议实现 | `ne/Proxy/SDP/` | `Gateway`、`RuleStore` 一并迁入 |
 | 各协议实现 | `ne/Proxy/<协议>/` | 13 个模块目录 |
 
@@ -322,19 +322,18 @@ ne/Proxy/SudokuMieruDialers.swift  2650 行   Sudoku + Mieru（待继续拆）
 
 ### ne/Merged/ 按职责分三组
 
-隧道协议抽走后，`Merged/` 只剩 NE 运行时骨架，按职责分子目录：
+隧道协议抽走后，`Merged/` 只剩 NE 运行时骨架，按职责分子目录（4 个原大文件均已按职责拆分）：
 
 | 目录 | 内容 |
 |---|---|
-| `Core/` | MergedProvider（入口）/ PacketDispatcher（发包）/ EngineProtocol（接口）/ StreamProxyEngine（流式调度）/ Diag / LatencyStore |
+| `Core/` | MergedProvider（+Policy / +Nodes）/ PacketDispatcher（+Pump）/ FlowWriteback / EngineProtocol / StreamProxyEngine（+HevBridge / +UDP）/ Diag / LatencyStore / RefresherScheduler |
 | `Rule/` | RuleEngine（分流判定）/ RuleHitStore（命中计数）/ UserAgentRules / GeoIP / ProtocolSniffer |
-| `Net/` | DnsProxy / DnsMessage / SystemDNS / EndpointResolver / DirectEgress / SourceRewriter / RejectResponder / UDPFlow / LocalProxyServer |
+| `Net/` | DnsProxy / DnsDoTConnection / DnsMessage / SystemDNS / EndpointResolver / DirectEgress / SourceRewriter / RejectResponder / UDPFlow / LocalProxyServer（+SOCKS5 / +Routing） |
 
-### 共用组件不属于任何协议
+### App / NE 共享层（`Shared/`）与协议共用层（`ne/Proxy/Core/`）
 
-这些应该放 `ne/Proxy/Core/`（待建立），不能塞进某个协议目录：
-
-`Blake3.swift`、`AESECB.swift`、`HTTP2Client.swift`、`GRPCTransport.swift`、`ProxyTransport.swift`、`ProxyStream.swift`、`Dialer.swift`、`SOCKS5Address.swift`
+- **`Shared/`**（15 个文件）：主 App（`SDP`）与 `FlameNE` 共用的配置模型、YAML/规则解析、App Group 存储与基础流定义（`Profile`、`ProfileYAML`、`RuleSet`、`RuleText`、`ProxyProviderLoader`、`SharedStore`、`SharedToken`、`TakeoverMode`、`NativeProxyTypes`、`Config`、`DNS`、`ApiClient`、`TLSHTTP`、`SessionNum`、`Streams`）。`project.yml` 两个 target 均通过 `- path: "Shared"` 整目录引用。
+- **`ne/Proxy/Core/`**：不归属单一协议的传输与转发基建，含 `ProxyStream`、`ProxyStreamRelay`（LocalProxyServer 回调中继）、`NativeRelay`（TUN/hev fd 回调中继）、`Dialer`、`ProxyTransport`、`Blake3`、`AESECB`、`HTTP2Client`、`GRPCTransport`、`SOCKS5Address` 等。
 
 ### 整理顺序
 
@@ -363,19 +362,19 @@ build/DerivedData/Build/Intermediates.noindex/XCBuildData/PIFCache/
 才能取到成员关系。文件的 `sourceTree` 为 `SOURCE_ROOT` 时 `path` 已是仓库相对路径，
 **不要按 group 层级再累积**（会得出 `ne/Proxy/ne/Proxy/...` 这种重复前缀）。
 
-重建后必须核对：两个 target 的成员清单与实际磁盘文件一一对应、且 `SDP` 与 `SDPNE`
+重建后必须核对：两个 target 的成员清单与实际磁盘文件一一对应、且 `SDP` 与 `FlameNE`
 都能编译。**只改 `project.yml` 不验证等于没做**——它曾漏掉 `ApiClient`/`TLSHTTP`/
 `SessionNum`（NE 内 `TokenRefresher` 依赖）、`Gateway`/`RuleStore`（`Streams` 依赖）、
 以及 `assets/AppIcon.icon`（漏掉会没有 App 图标）和两个 NE 资源文件。
 
-> 生成工程后请立刻检查产物里有 `Assets.car`、`SDPNE.appex` 以及资源文件，
+> 生成工程后请立刻检查产物里有 `Assets.car`、`FlameNE.appex` 以及资源文件，
 > 而不是只看 `BUILD SUCCEEDED`——资源漏登记不会报错，只会静默缺失。
 
 
 
 ## 接管模式（与 Surge 三选一同义）
 
-`TakeoverMode`（`macapp/Core/TakeoverMode.swift`，App 与 NE 共用）定义了三种模式。
+`TakeoverMode`（`Shared/TakeoverMode.swift`，App 与 NE 共用）定义了三种模式。
 设置页「接管模式」是下拉菜单，选中项的下方逐行显示该模式的说明与代价。
 
 | 模式 | 路由范围 | 系统代理 | 说明 |

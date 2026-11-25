@@ -152,11 +152,11 @@ origin=Developer ID Application: Ning Huang (KLU8GF65GP)
 
 ### 重新构建 / 公证（两步）
 
-合并后只有 **一个** 系统扩展（`com.alick.sdp-proxy.ne`），App 与扩展都由 `xcodebuild`
+合并后只有 **一个** 系统扩展（`com.alick.flame.tunnel`，`FlameNE.appex`），App（`com.alick.flame`）与扩展都由 `xcodebuild`
 用同一张 Developer ID 证书签好，不再需要手工组装目录、也不再需要二次签名：
 
 ```bash
-# 1. 编译 + 签名 → dist/SDP.app（未公证）
+# 1. 编译 + 签名 → dist/Flame.app（未公证）
 ./scripts/build-xcode.sh
 
 # 2. 打包 ZIP → asc 公证（--wait）→ staple → Gatekeeper 校验
@@ -196,7 +196,7 @@ GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/sdp-proxy-
 
 当前 macOS App 与旧 Go CLI 的接管方式不同。数据面拓扑（多引擎、流式代理的 socketpair / SOCKS 交接）见 [ARCHITECTURE.md 的「数据面拓扑」](docs/ARCHITECTURE.md#数据面拓扑)。
 
-- 使用 **NetworkExtension Packet Tunnel**（`SDPNE`）创建一条合并 utun，WG / Tailscale / 各类流式代理（含 SDP）都在这条隧道里。
+- 使用 **NetworkExtension Packet Tunnel**（`FlameNE`）创建一条合并 utun（纯代理模式默认 `mtu 4064`，含 L3 隧道时按 L3 MTU 封顶），WG / Tailscale / 各类流式代理（含 SDP）都在这条隧道里。
 - 随隧道启动**仅回环**的本地入口（用途见下节）：
   - HTTP：`127.0.0.1:11096`、`[::1]:11096`
   - SOCKS5：`127.0.0.1:11095`（无认证，仅本机）
@@ -238,7 +238,7 @@ App 自己完成分流，**这两个端口不是用来把分流交给外部软�
 
 ### 退出行为
 
-- 关闭主窗口或退出菜单栏界面**不会断开 VPN**：`SDPNE` 是独立扩展进程，隧道继续运行。
+- 关闭主窗口或退出菜单栏界面**不会断开 VPN**：`FlameNE` 是独立扩展进程，隧道继续运行。
 - 只有菜单/界面里的“断开 VPN”才会停止隧道。
 - 关闭“代理接管优先”后，为撤销已生效的系统代理，App 会重启一次隧道；这是 macOS 运行时不会热撤销代理的限制。
 
@@ -352,12 +352,17 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 
 三段互不重叠，三个隧道可以同时开启而不会互相劫持。
 
-### 系统扩展（三个功能合并为一个 SDPNE）
+### 系统扩展（合并为单个 FlameNE）
 
 | 文件 | 作用 |
 |---|---|
-| `ne/Merged/MergedProvider.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 按配置档案的节点建引擎 |
-| `ne/Merged/PacketDispatcher.swift` | 按目的 IP 最长前缀分流数据包、按 `name:` 前缀分发控制消息、`onOutbound` 回写 flow |
+| `Shared/` | 主 App 与 `FlameNE` 共用的 15 个核心文件（`Profile`、`ProfileYAML`、`RuleSet`、`SharedStore`、`TakeoverMode`、`Streams` 等），`project.yml` 整目录引用 |
+| `ne/Merged/Core/MergedProvider{,+Policy,+Nodes}.swift` | 唯一的 `NEPacketTunnelProvider`：一条 packet flow + 配置热应用 + 策略组解析 + 节点/引擎同步 |
+| `ne/Merged/Core/PacketDispatcher{,+Pump}.swift`、`FlowWriteback.swift` | 按目的 IP 最长前缀分流数据包、假 IP 回程 NAT、`onOutbound` / `onOutboundBatch` 批量写回 flow |
+| `ne/Merged/Core/StreamProxyEngine{,+HevBridge,+UDP}.swift` | 共享流式代理引擎：hev/lwIP 桥接（零拷贝 `sendmsg` + 复用 64 KiB 缓冲 + 批量写回）、UDP 5-tuple 会话、并发限流与延迟探测 |
+| `ne/Merged/Net/LocalProxyServer{,+SOCKS5,+Routing}.swift` | NE 内本地 HTTP/SOCKS5 代理（11095/11096），共用 `RuleEngine`，握手后直走 `ProxyStreamRelay` |
+| `ne/Proxy/Core/ProxyStreamRelay.swift`、`NativeRelay.swift` | 回调驱动双流转发内核（`ProxyStreamRelay` 服务 LocalProxyServer，`NativeRelay` 服务 hev fd ↔ 上游流） |
+| `macapp/Core/NEStateStore.swift` | 主 App 统一的 `state.json` 后台观察器（`stat()` 指纹 + 目录事件监听 + 按可见性引用计数启停） |
 | `ne/Proxy/SDP/SDPDialer.swift` | SDP 拨号器：TLS + SOCKS5 + auth + CONNECT；由共享流式引擎调度 |
 | `ne/Proxy/TrustTunnel/TrustTunnelDialer.swift` | TrustTunnel 原生客户端：HTTP/2 或 HTTP/3 CONNECT + Basic auth + TCP；`udp: true` 才启用 UDP `_udp2`；`quic: true` 走 ALPN h3 |
 | `ne/Merged/WGEngine.swift` | WireGuard 引擎：内存隧道（`TsbridgeWg*`，实现在 tsbridge） |
@@ -380,11 +385,11 @@ swiftc -parse-as-library -O -target arm64-apple-macosx13.0 \
 | `tsbridge/zerotier.go`、`ne/ZeroTierRuntime.swift`、`ne/Merged/ZeroTierEngine.swift` | ZeroTier 引擎：MPL-2.0 的 `metacubex/zerotier-go` + `iplink`（虚拟以太网 ↔ 三层 IP 包）；ZeroTier 的 managed routes 在启动后到达，引擎会重新 prepare 并让 dispatcher 重建路由表 |
 | `Vendor/SpotierCore`、`ne/Merged/EasyTierEngine.swift` | EasyTier 客户端引擎：从 `AlickH/Swiftier` 的 `network-extension` 分支 vendored 的纯 Swift mesh 内核（MIT），接进单 utun；NAT 类型探测/打洞/多跳中继/宣告路由/MagicDNS 均为原生实现，不链接 LGPL 的 Rust/Go EasyTier |
 | `ne/TailscaleRuntime.swift` | `TailscaleRuntime` 桥接协议、`TSTunnelSettings`、`TSMessageRouter` |
-| `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = SDPNE.MergedProvider` |
-| `ne/SDPNE.entitlements` | packet-tunnel-provider-systemextension + App Group |
+| `ne/Info.plist` | 唯一扩展的 plist：`NEProviderClasses = FlameNE.MergedProvider` |
+| `ne/FlameNE.entitlements` | packet-tunnel-provider-systemextension + App Group（`KLU8GF65GP.com.alick.flame`） |
 | `macapp/MergedTunnel.swift` | 合并隧道门面：运行时节点配置、规则、`providerConfiguration` 下发 |
 | `macapp/{NEManager,WGManager,TSManager}.swift` | SDP / WG / TS 节点的配置 / 状态 / 日志 |
-| `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/SDP.app`（App + SDPNE 一起签名） |
+| `scripts/build-xcode.sh` | xcodegen → Release 构建 → `dist/Flame.app`（App + FlameNE 一起签名） |
 | `scripts/notarize.sh` | ZIP → `asc` 公证 → staple → Gatekeeper 校验 |
 | `scripts/build-tsbridge.sh` | 用 gomobile 编译 `Tsbridge.xcframework`（只允许 `nomihomo`） |
 | `scripts/build-libssh2.sh` | 从源码静态编译 libssh2 1.11.1 到 `Vendor/libssh2`（BoringSSL 后端复用 `SDPTransport`），供 SSH 出站使用 |
@@ -432,7 +437,7 @@ App 侧只通过 `sendProviderMessage` 与扩展通信，不走 HTTP；所有节
 Views.swift (SDP / WireGuard / Tailscale 三个 tab)
   → AppModel → NEManager / WGManager / TSManager
   → MergedTunnel.shared.setNodeConfig(节点名, config)  ← 单条 NETunnelProviderManager
-  → SDPNE.MergedProvider（按 profile.proxies 建引擎）
+  → FlameNE.MergedProvider（按 profile.proxies 建引擎）
   → PacketDispatcher → StreamProxyEngine（SDP 等流式代理）/ WGEngine / TSEngine / …
        "ts:status"   → TSRuntimeStatus JSON（backendState / selfIPs / authURL / tailnet / peers / rxBytes / txBytes）
        "ts:logout"   → 清除登录态
