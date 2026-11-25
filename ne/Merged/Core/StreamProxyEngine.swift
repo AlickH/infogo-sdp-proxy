@@ -27,10 +27,11 @@ final class StreamProxyEngine: TunnelEngine {
     private(set) var dnsServers: [String] = []
     let dnsMatchDomain = ""
     /// 终结型引擎在用户态（hev/lwIP）终结 TCP，不直接向物理网卡发裸 IP 包；
-    /// macOS utun + hev-socks5-tunnel 默认支持 8500B MTU，相比 1500B 可把包数、
-    /// NEPacketTunnelFlow 桥接与 lwIP 分段开销降低 ~5.8 倍。
+    /// macOS NEPacketTunnelNetworkSettings 的 MTU 超过 4096 会被 nesessionmanager
+    /// 回退为 1500，取 4064（与 Surge Enhanced Mode 一致）可把包数、NEPacketTunnelFlow
+    /// 桥接与 lwIP 分段开销降低 ~2.7 倍。
     /// 若同时存在 WG/OpenVPN 等 L3 引擎，PacketDispatcher 会自动按 L3 MTU 封顶。
-    private(set) var mtu = 8500
+    private(set) var mtu = 4064
     private(set) var outboundTargets: [String] = []
 
     /// 终结型：不需要分类器改写源地址
