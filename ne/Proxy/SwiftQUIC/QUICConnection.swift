@@ -1719,8 +1719,13 @@ final class SwiftQUICConnection: @unchecked Sendable {
             return
         }
         let ackEliciting = frames.contains { $0.isAckEliciting }
+        let now = SwiftQUICConnection.now()
+        // RFC 9000 §13.2.2：Initial/Handshake 立即回 ACK；1-RTT 顺序包每 4 个合并回 ACK，
+        // 乱序/重包立即回 ACK，不足 4 个时最迟 10ms（< max_ack_delay 25ms）由定时器刷出。
+        let ackDelay: Double? = (space == .application && connectedOnce) ? 0.010 : nil
         if !isDuplicate {
-            ackStates[space]?.record(packet.packetNumber, ackEliciting: ackEliciting)
+            ackStates[space]?.record(packet.packetNumber, ackEliciting: ackEliciting,
+                                     now: now, delay: ackDelay)
         } else if ackEliciting {
             ackStates[space]?.pending = true
         }
@@ -2786,22 +2791,31 @@ final class SwiftQUICConnection: @unchecked Sendable {
             var writer = QUICWriter()
             var sentFrames: [QUICSentFrame] = []
             var ackEliciting = false
-            if let ack = ackStates[space]?.frameForSending() {
+            // 仅当 ACK 已达阈值/到期，或者本次有业务帧可顺带捎带时才写 ACK。
+            let hasOutgoingWork = !pendingReliableControls.isEmpty
+                || !pendingControlFrames.isEmpty
+                || flowControlDirty
+                || !pendingDatagrams.isEmpty
+                || streams.values.contains { $0.canSend && (!$0.retransmit.isEmpty || $0.sentOffset < $0.sendEndOffset || ($0.finQueued && !$0.finSent)) }
+            if let ack = ackStates[space]?.frameForSending(
+                now: now, forceIfAny: hasOutgoingWork) {
                 QUICFrame.ack(ack).append(to: &writer)
             }
-            // Brutal 的 pacing 还没到预算时只允许把 ACK 发出去；
+            // 流控与可靠控制帧（MAX_DATA / MAX_STREAM_DATA 等）绝不能被拥塞 pacing 饿死，
+            // 否则纯下载场景下极小的出向速率样本会导致控制帧发不出、整条连接死锁。
+            while writer.count < payloadLimit, let control = takePendingControlFrame() {
+                control.frame.append(to: &writer)
+                sentFrames.append(control.reliable
+                    ? .reliableControl(control.frame) : .control)
+                ackEliciting = true
+            }
+            // Brutal/BBR 的 pacing 还没到预算时只允许把 ACK 与控制帧发出去；
             // 不能提前消费流数据，否则 nextStreamChunk 已推进 offset 却发不出去。
             let pacingGate = congestionControl.nextSendTime(now: now)
             let paced = pacingGate > now
             sendBlockedByPacing = paced
             let window = congestionControl.congestionWindow
             if !paced {
-                while let control = takePendingControlFrame() {
-                    control.frame.append(to: &writer)
-                    sentFrames.append(control.reliable
-                        ? .reliableControl(control.frame) : .control)
-                    ackEliciting = true
-                }
                 while let datagram = pendingDatagrams.first {
                     let frameSize = 1 + QUICVarint.length(UInt64(datagram.count))
                         + datagram.count
@@ -2836,7 +2850,7 @@ final class SwiftQUICConnection: @unchecked Sendable {
                 }
             }
             if writer.count == 0 {
-                if paced { scheduleTimer() }
+                if paced || ackStates[space]?.ackDeadline != nil { scheduleTimer() }
                 break
             }
             let number = nextPacketNumber[space] ?? 0
@@ -3127,24 +3141,36 @@ final class SwiftQUICConnection: @unchecked Sendable {
         if let rebind = pendingRebind {
             deadline = min(deadline, rebind.deadline)
         }
+        if let ackDeadline = ackStates[.application]?.ackDeadline {
+            deadline = min(deadline, ackDeadline)
+        }
         guard deadline.isFinite else {
             timer?.cancel()
             timer = nil
             return
         }
         let delay = max(deadline - now, 0.001)
-        timer?.cancel()
-        let newTimer = DispatchSource.makeTimerSource(queue: queue)
-        newTimer.schedule(deadline: .now() + delay)
-        newTimer.setEventHandler { [weak self] in
-            self?.handleTimer()
+        if let existing = timer {
+            existing.schedule(deadline: .now() + delay)
+        } else {
+            let newTimer = DispatchSource.makeTimerSource(queue: queue)
+            newTimer.schedule(deadline: .now() + delay)
+            newTimer.setEventHandler { [weak self] in
+                self?.handleTimer()
+            }
+            newTimer.resume()
+            timer = newTimer
         }
-        newTimer.resume()
-        timer = newTimer
     }
 
     private func handleTimer() {
         let now = SwiftQUICConnection.now()
+        if debug {
+            let sinfo = streams.values.map { s in
+                "\(s.id):r=\(s.receiveBuffer.readOffset)/m=\(s.maxReceivedOffset)/l=\(s.recvLimit)/seg=\(s.receiveBuffer.segmentCount)"
+            }.joined(separator: ",")
+            log("timer rxPkt=\(stats.packetsReceived) txPkt=\(stats.packetsSent) rxData=\(receivedDataTotal) cons=\(consumedDataTotal) maxData=\(localMaxData) inFlight=\(bytesInFlight) pendCtrl=\(pendingReliableControls.count) s=[\(sinfo)]")
+        }
         if now >= idleDeadline {
             let error = connectedOnce ? QUICError.closed("空闲超时") : QUICError.timeout
             closeWithError(error, code: .noError, application: connectedOnce)
@@ -3662,18 +3688,35 @@ final class QUICAckState {
     var ranges = QUICRangeSet()
     var largestReceived: UInt64?
     var pending = false
+    var ackElicitingCount = 0
+    var ackDeadline: Double?
 
-    func record(_ packetNumber: UInt64, ackEliciting: Bool) {
+    func record(_ packetNumber: UInt64, ackEliciting: Bool,
+                now: Double = 0, delay: Double? = nil) {
+        let outOfOrder = largestReceived.map { packetNumber != $0 + 1 } ?? false
         ranges.insert(packetNumber..<(packetNumber + 1))
+        ranges.trimToHighest(256)
         largestReceived = max(largestReceived ?? 0, packetNumber)
-        if ackEliciting { pending = true }
+        if ackEliciting {
+            ackElicitingCount += 1
+            if delay == nil || ackElicitingCount >= 4 || outOfOrder {
+                pending = true
+            } else if ackDeadline == nil, let delay {
+                ackDeadline = now + delay
+            }
+        }
     }
 
-    func frameForSending() -> QUICAckFrame? {
-        guard pending, let largest = largestReceived else { return nil }
+    func frameForSending(now: Double = .infinity, forceIfAny: Bool = false) -> QUICAckFrame? {
+        guard let largest = largestReceived else { return nil }
+        let deadlineReached = ackDeadline.map { now >= $0 } ?? false
+        let shouldSend = pending || (ackElicitingCount > 0 && (forceIfAny || deadlineReached))
+        guard shouldSend else { return nil }
         pending = false
+        ackElicitingCount = 0
+        ackDeadline = nil
         return QUICAckFrame(largestAcknowledged: largest, ackDelay: 0,
-                            ranges: ranges.descendingInclusive)
+                            ranges: ranges.descendingInclusive(limit: 64))
     }
 }
 
@@ -3723,6 +3766,7 @@ struct QUICReceiveBuffer {
     }
 
     var isFinished: Bool { finOffset == readOffset }
+    var segmentCount: Int { segments.count }
 
     mutating func insert(offset: UInt64, bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
@@ -3733,6 +3777,18 @@ struct QUICReceiveBuffer {
             if skip >= payload.count { return }
             payload = Array(payload.dropFirst(skip))
             start = readOffset
+        }
+        // 高频顺序路径 O(1) 均摊追加，避免每包 O(N) 整段重分配拷贝。
+        if let last = segments.last {
+            let lastEnd = last.offset + UInt64(last.bytes.count)
+            if start == lastEnd {
+                segments[segments.count - 1].bytes.append(contentsOf: payload)
+                return
+            }
+            if start > lastEnd {
+                segments.append((start, payload))
+                return
+            }
         }
         var result: [(offset: UInt64, bytes: [UInt8])] = []
         var placed = false

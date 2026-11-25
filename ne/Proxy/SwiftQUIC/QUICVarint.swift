@@ -205,8 +205,23 @@ struct QUICRangeSet {
 
     mutating func insert(_ range: Range<UInt64>) {
         guard !range.isEmpty else { return }
+        // 高频顺序路径 O(1) 零分配：新区间紧接在最高区间之后或被其包含。
+        if let last = ranges.last {
+            if range.lowerBound == last.upperBound {
+                ranges[ranges.count - 1] = last.lowerBound..<range.upperBound
+                return
+            }
+            if range.lowerBound > last.upperBound {
+                ranges.append(range)
+                return
+            }
+            if range.lowerBound >= last.lowerBound && range.upperBound <= last.upperBound {
+                return
+            }
+        }
         var merged = range
         var result: [Range<UInt64>] = []
+        result.reserveCapacity(ranges.count + 1)
         var placed = false
         for existing in ranges {
             if existing.upperBound < merged.lowerBound {
@@ -224,7 +239,16 @@ struct QUICRangeSet {
         ranges = result
     }
 
+    /// 仅保留最高的 `maxCount` 个区间，防止丢包后 ACK 范围集无限增长。
+    mutating func trimToHighest(_ maxCount: Int) {
+        guard ranges.count > maxCount else { return }
+        ranges.removeFirst(ranges.count - maxCount)
+    }
+
     func contains(_ value: UInt64) -> Bool {
+        if let last = ranges.last, value >= last.lowerBound {
+            return value < last.upperBound
+        }
         for range in ranges {
             if value < range.lowerBound { return false }
             if value < range.upperBound { return true }
@@ -251,8 +275,20 @@ struct QUICRangeSet {
         return cursor
     }
 
-    /// 降序区间（含首尾），用于 ACK 帧。
+    /// 降序区间（含首尾），用于 ACK 帧。`limit` 限制最多输出多少段，避免 ACK 帧超 MTU。
     var descendingInclusive: [(UInt64, UInt64)] {
-        ranges.reversed().map { ($0.lowerBound, $0.upperBound - 1) }
+        descendingInclusive(limit: 64)
+    }
+
+    func descendingInclusive(limit: Int) -> [(UInt64, UInt64)] {
+        let count = min(ranges.count, limit)
+        guard count > 0 else { return [] }
+        var out: [(UInt64, UInt64)] = []
+        out.reserveCapacity(count)
+        for idx in stride(from: ranges.count - 1, through: ranges.count - count, by: -1) {
+            let r = ranges[idx]
+            out.append((r.lowerBound, r.upperBound - 1))
+        }
+        return out
     }
 }

@@ -575,7 +575,11 @@ final class QUICBBRCongestionControl: QUICCongestionControl {
             // ProbeRTT 期间窗口固定压到 4×MSS，用来量到真实最小 RTT。
             window = 4 * mss
         }
-        pacingRate = maxBandwidth * pacingGain
+        // 纯下载等 application-limited 场景下，极小的控制包 ACK 样本不应把
+        // pacingRate 拉低到近乎 0（否则会阻塞后续流控帧与发包）。
+        let rtt = (minRTT.isFinite && minRTT > 0) ? minRTT : 0.1
+        let floorRate = Double(4 * mss) / rtt
+        pacingRate = max(maxBandwidth * pacingGain, floorRate)
         _ = now
     }
 }
