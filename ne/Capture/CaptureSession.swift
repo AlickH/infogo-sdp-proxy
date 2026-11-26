@@ -253,12 +253,36 @@ final class CaptureRecorder: @unchecked Sendable {
             ? .timeLimit : nil
     }
 
-    /// 会话目录名：`yyyy-MM-dd-HHmmss`，按名字排序即按时间排序。
+    /// 会话目录名：`yyyy-MM-dd-HHmmss`（本机时区），按名字排序即按时间排序。
     static func sessionName(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        return formatter.string(from: date)
+        var sec = time_t(floor(date.timeIntervalSince1970))
+        var local = tm()
+        localtime_r(&sec, &local)
+        let y = Int(local.tm_year) + 1900
+        let m = Int(local.tm_mon) + 1
+        let d = Int(local.tm_mday)
+        let H = Int(local.tm_hour)
+        let M = Int(local.tm_min)
+        let S = Int(local.tm_sec)
+        var buf = [UInt8](repeating: 0, count: 17)
+        buf[0] = UInt8(48 + (y / 1000) % 10)
+        buf[1] = UInt8(48 + (y / 100) % 10)
+        buf[2] = UInt8(48 + (y / 10) % 10)
+        buf[3] = UInt8(48 + y % 10)
+        buf[4] = 45
+        buf[5] = UInt8(48 + m / 10)
+        buf[6] = UInt8(48 + m % 10)
+        buf[7] = 45
+        buf[8] = UInt8(48 + d / 10)
+        buf[9] = UInt8(48 + d % 10)
+        buf[10] = 45
+        buf[11] = UInt8(48 + H / 10)
+        buf[12] = UInt8(48 + H % 10)
+        buf[13] = UInt8(48 + M / 10)
+        buf[14] = UInt8(48 + M % 10)
+        buf[15] = UInt8(48 + S / 10)
+        buf[16] = UInt8(48 + S % 10)
+        return String(decoding: buf, as: UTF8.self)
     }
 
     private static func encodeMeta(_ meta: CaptureSessionMeta) throws -> Data {
@@ -419,14 +443,49 @@ extension CaptureRecorder {
 
     /// 从会话名解析开始时间；不是合法会话名返回 nil（不碰用户其它目录）。
     static func sessionDate(from name: String) -> Date? {
-        // 基本名是 `yyyy-MM-dd-HHmmss`（17 字符），可能带 `-2` 后缀
-        // （同秒内多次开始）；只取时间前缀。
-        guard name.count >= 17 else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd-HHmmss"
-        // 会话目录名不带时区，按本机时区解析——与创建时用的是同一套。
-        formatter.timeZone = TimeZone.current
-        return formatter.date(from: String(name.prefix(17)))
+        // 基本名是 `yyyy-MM-dd-HHmmss`（17 字节 ASCII），可能带 `-2` 后缀。
+        let u = name.utf8
+        guard u.count >= 17 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 17)
+        var idx = u.startIndex
+        for i in 0..<17 {
+            bytes[i] = u[idx]
+            idx = u.index(after: idx)
+        }
+        guard bytes[4] == 45 && bytes[7] == 45 && bytes[10] == 45 else { return nil }
+        @inline(__always)
+        func digit(_ b: UInt8) -> Int? {
+            (b >= 48 && b <= 57) ? Int(b - 48) : nil
+        }
+        guard let y0 = digit(bytes[0]), let y1 = digit(bytes[1]),
+              let y2 = digit(bytes[2]), let y3 = digit(bytes[3]),
+              let m0 = digit(bytes[5]), let m1 = digit(bytes[6]),
+              let d0 = digit(bytes[8]), let d1 = digit(bytes[9]),
+              let h0 = digit(bytes[11]), let h1 = digit(bytes[12]),
+              let min0 = digit(bytes[13]), let min1 = digit(bytes[14]),
+              let s0 = digit(bytes[15]), let s1 = digit(bytes[16]) else { return nil }
+        let year = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let month = m0 * 10 + m1
+        let day = d0 * 10 + d1
+        let hour = h0 * 10 + h1
+        let minute = min0 * 10 + min1
+        let second = s0 * 10 + s1
+        guard (1...12).contains(month), (1...31).contains(day),
+              (0...23).contains(hour), (0...59).contains(minute),
+              (0...60).contains(second) else { return nil }
+        var t = tm()
+        t.tm_year = Int32(year - 1900)
+        t.tm_mon = Int32(month - 1)
+        t.tm_mday = Int32(day)
+        t.tm_hour = Int32(hour)
+        t.tm_min = Int32(minute)
+        t.tm_sec = Int32(second)
+        t.tm_isdst = -1
+        let epoch = mktime(&t)
+        guard epoch != -1,
+              Int(t.tm_year) + 1900 == year,
+              Int(t.tm_mon) + 1 == month,
+              Int(t.tm_mday) == day else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(epoch))
     }
 }

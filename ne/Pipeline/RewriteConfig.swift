@@ -121,20 +121,41 @@ struct RewriteRuleSet {
     struct Compiled {
         let rule: RewriteRule
         let regex: NSRegularExpression?
+        let exactHosts: Set<String>
+        let suffixHosts: [String] // 带前导 '.'，例如 ".example.com"
+        let hasHostFilter: Bool
     }
 
     private let items: [Compiled]
     private let regexes: [String: NSRegularExpression]
 
     init(rules: [RewriteRule]) {
-        self.regexes = Dictionary(uniqueKeysWithValues: rules.compactMap { rule in
-            (try? NSRegularExpression(pattern: rule.match)).map { (rule.id, $0) }
-        })
-        self.items = rules.map { rule in
-            // 解析阶段已经保证能编译；这里再失败说明有人绕过 parse 构造了
-            // 非法规则，按不命中处理而不是崩溃。
-            Compiled(rule: rule, regex: try? NSRegularExpression(pattern: rule.match))
+        var regexMap: [String: NSRegularExpression] = [:]
+        regexMap.reserveCapacity(rules.count)
+        var compiledItems: [Compiled] = []
+        compiledItems.reserveCapacity(rules.count)
+        for rule in rules {
+            // 每条规则只编译一次正则，避免同时给 regexes 和 items 重复编译。
+            let regex = try? NSRegularExpression(pattern: rule.match)
+            if let regex { regexMap[rule.id] = regex }
+            var exact: Set<String> = []
+            var suffixes: [String] = []
+            for pattern in rule.hosts {
+                if pattern.hasPrefix("*.") {
+                    suffixes.append(String(pattern.dropFirst(1)))
+                } else {
+                    exact.insert(pattern)
+                }
+            }
+            compiledItems.append(Compiled(
+                rule: rule,
+                regex: regex,
+                exactHosts: exact,
+                suffixHosts: suffixes,
+                hasHostFilter: !rule.hosts.isEmpty))
         }
+        self.regexes = regexMap
+        self.items = compiledItems
     }
 
     var isEmpty: Bool { items.isEmpty }
@@ -145,7 +166,7 @@ struct RewriteRuleSet {
     /// `NSRegularExpression`，和用户从其它工具迁移过来的写法一致。
     func replacing(_ rule: RewriteRule, in url: String) -> String? {
         guard let regex = regexes[rule.id] else { return nil }
-        let range = NSRange(url.startIndex..<url.endIndex, in: url)
+        let range = NSRange(location: 0, length: url.utf16.count)
         guard regex.firstMatch(in: url, options: [], range: range) != nil else {
             return nil
         }
@@ -158,25 +179,30 @@ struct RewriteRuleSet {
     /// 返回多条而不是一条：URL 重写与 header 改写可以同时命中，顺序由调用方
     /// 按 `RewriteRule.Kind` 的固定阶段执行（见 docs/MITM.md 的改写顺序）。
     func matched(url: String, host: String) -> [RewriteRule] {
-        let lowerHost = host.lowercased()
-        return items.compactMap { item in
-            guard item.rule.enabled else { return nil }
-            if !item.rule.hosts.isEmpty {
-                // 支持前缀通配 `*.example.com`，与 host list 的语义保持一致。
-                let allowed = item.rule.hosts.contains { pattern in
-                    if pattern.hasPrefix("*.") {
-                        return lowerHost.hasSuffix(String(pattern.dropFirst(1)))
-                    }
-                    return lowerHost == pattern
-                }
-                guard allowed else { return nil }
-            }
-            guard let regex = item.regex else { return nil }
-            let range = NSRange(url.startIndex..<url.endIndex, in: url)
-            guard regex.firstMatch(in: url, options: [], range: range) != nil else {
-                return nil
-            }
-            return item.rule
+        guard !items.isEmpty else { return [] }
+        var needsLower = false
+        for b in host.utf8 {
+            if (b >= 65 && b <= 90) || b >= 0x80 { needsLower = true; break }
         }
+        let lowerHost = needsLower ? host.lowercased() : host
+        let urlRange = NSRange(location: 0, length: url.utf16.count)
+        var out: [RewriteRule] = []
+        for item in items {
+            guard item.rule.enabled else { continue }
+            if item.hasHostFilter {
+                var allowed = item.exactHosts.contains(lowerHost)
+                if !allowed {
+                    for suffix in item.suffixHosts {
+                        if lowerHost.hasSuffix(suffix) { allowed = true; break }
+                    }
+                }
+                guard allowed else { continue }
+            }
+            guard let regex = item.regex else { continue }
+            if regex.firstMatch(in: url, options: [], range: urlRange) != nil {
+                out.append(item.rule)
+            }
+        }
+        return out
     }
 }

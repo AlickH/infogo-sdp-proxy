@@ -18,6 +18,7 @@
 #include <cerrno>
 
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <vector>
 #include <mutex>
@@ -342,36 +343,54 @@ struct MITMServer {
     /// 预计算 CA 的 AuthorityKeyIdentifier DER，避免每次签叶子证书重算 SHA-1。
     std::vector<unsigned char> caAKIDER;
 
+    static constexpr size_t kMaxLeafCacheEntries = 2048;
     std::mutex lock;
     std::unordered_map<std::string, X509 *> leafCache;
+    std::deque<std::string> leafOrder;
 
     ~MITMServer() {
         for (auto &entry : leafCache) { X509_free(entry.second); }
         leafCache.clear();
+        leafOrder.clear();
         if (leafKey) { EVP_PKEY_free(leafKey); }
         if (caKey) { EVP_PKEY_free(caKey); }
         if (caCert) { X509_free(caCert); }
         if (ctx) { SSL_CTX_free(ctx); }
     }
 
-    /// 取（或签发）某个域名的叶子证书。缓存命中不重新签。
-    X509 *leaf(const std::string &host) {
+    /// 取（或签发）某个域名的叶子证书，返回带 +1 引用计数的 X509*（调用方负责 X509_free）。
+    /// 缓存上限 2048 条 FIFO 淘汰，避免长期全量 MITM 内存无限增长。
+    X509 *leafRetained(const std::string &host) {
         {
             std::lock_guard<std::mutex> guard(lock);
             auto it = leafCache.find(host);
-            if (it != leafCache.end()) { return it->second; }
+            if (it != leafCache.end()) {
+                X509_up_ref(it->second);
+                return it->second;
+            }
         }
         X509 *cert = nullptr;
         if (!issueLeaf(host, &cert)) { return nullptr; }
         std::lock_guard<std::mutex> guard(lock);
-        // 并发下可能已经有人签过同一 host；丢掉自己这份，用缓存里的，
-        // 避免同名证书在两处存在、生命周期不一致。
+        // 并发下可能已经有人签过同一 host；丢掉自己这份，用缓存里的。
         auto it = leafCache.find(host);
         if (it != leafCache.end()) {
             X509_free(cert);
+            X509_up_ref(it->second);
             return it->second;
         }
+        while (leafCache.size() >= kMaxLeafCacheEntries && !leafOrder.empty()) {
+            const std::string &oldest = leafOrder.front();
+            auto oldIt = leafCache.find(oldest);
+            if (oldIt != leafCache.end()) {
+                X509_free(oldIt->second);
+                leafCache.erase(oldIt);
+            }
+            leafOrder.pop_front();
+        }
         leafCache.emplace(host, cert);
+        leafOrder.push_back(host);
+        X509_up_ref(cert);
         return cert;
     }
 
@@ -430,10 +449,11 @@ static int MITMServerNameCallback(SSL *ssl, int *alert, void *arg) {
     for (auto &c : host) { c = (char)tolower((unsigned char)c); }
     if (host.size() > 253) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
 
-    X509 *cert = server->leaf(host);
+    X509 *cert = server->leafRetained(host);
     if (cert == nullptr) { return SSL_TLSEXT_ERR_ALERT_FATAL; }
-    if (SSL_use_certificate(ssl, cert) != 1 ||
-        SSL_use_PrivateKey(ssl, server->leafKey) != 1) {
+    int ok = (SSL_use_certificate(ssl, cert) == 1 && SSL_use_PrivateKey(ssl, server->leafKey) == 1);
+    X509_free(cert);
+    if (!ok) {
         NSLog(@"MITM: 安装 %s 的证书失败：%@", host.c_str(), MITMLastSSLError());
         return SSL_TLSEXT_ERR_ALERT_FATAL;
     }

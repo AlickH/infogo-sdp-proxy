@@ -440,9 +440,9 @@ extension NetOptions {
             return false
         }
         return withUnsafeBytes(of: v6) { raw in
-            let bytes = [UInt8](raw)
-            return bytes.allSatisfy { $0 == 0 }
-                || (bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1)
+            guard raw.count == 16 else { return false }
+            for i in 0..<15 where raw[i] != 0 { return false }
+            return raw[15] == 0 || raw[15] == 1
         }
     }
 }
@@ -456,7 +456,7 @@ extension NetOptions {
 final class NetInterfaceResolver: @unchecked Sendable {
     static let shared = NetInterfaceResolver()
 
-    private let lock = NSLock()
+    private let cond = NSCondition()
     private let monitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "sdp.net.interface")
     private var interfaces: [String: NWInterface] = [:]
@@ -469,37 +469,39 @@ final class NetInterfaceResolver: @unchecked Sendable {
     func interface(named name: String) -> NWInterface? {
         startIfNeeded()
         // 最多等 3 秒拿到第一份 path（与 PhysicalPath.start 的等待一致）；
-        // path 到手后配置的网卡不在其中就是明确失败，不再反复等。
+        // 使用 NSCondition 阻塞等待并由 pathUpdateHandler 立即唤醒，消除 20ms usleep 轮询。
         let deadline = Date().addingTimeInterval(3)
+        cond.lock()
+        defer { cond.unlock() }
         while true {
-            lock.lock()
-            let found = interfaces[name]
-            let ready = firstPathArrived
-            lock.unlock()
-            if let found { return found }
-            if ready || Date() >= deadline { return nil }
-            usleep(20_000)
+            if let found = interfaces[name] { return found }
+            if firstPathArrived || Date() >= deadline { return nil }
+            if !cond.wait(until: deadline) {
+                return interfaces[name]
+            }
         }
     }
 
     private func startIfNeeded() {
-        lock.lock()
+        cond.lock()
         if started {
-            lock.unlock()
+            cond.unlock()
             return
         }
         started = true
-        lock.unlock()
+        cond.unlock()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             var map: [String: NWInterface] = [:]
+            map.reserveCapacity(path.availableInterfaces.count)
             for interface in path.availableInterfaces {
                 map[interface.name] = interface
             }
-            self.lock.lock()
+            self.cond.lock()
             self.interfaces = map
             self.firstPathArrived = true
-            self.lock.unlock()
+            self.cond.broadcast()
+            self.cond.unlock()
         }
         monitor.start(queue: monitorQueue)
     }
