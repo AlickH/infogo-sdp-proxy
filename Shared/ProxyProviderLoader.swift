@@ -105,7 +105,7 @@ enum ProxyProviderLoader {
     /// - Clash：顶层有 `proxies:` 列表
     /// - 纯节点列表：每行就是 `- name: ...`（少见）
     static func parse(name: String, text: String, quiet: Bool = false) -> [Profile.Proxy] {
-        let parsed = ProfileYAML.parse(text)
+        let parsed = ProfileCodec.parse(text)
         if !quiet {
             NSLog("[provider] %@", "\(name) 展开 \(parsed.proxies.count) 个节点")
         }

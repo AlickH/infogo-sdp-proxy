@@ -141,10 +141,25 @@ struct YAMLEditor: NSViewRepresentable {
             while cursor < nsLine.length,
                   nsLine.character(at: cursor) == 0x20 { cursor += 1 }
 
-            // 2. 整行注释
-            if cursor < nsLine.length, nsLine.character(at: cursor) == 0x23 { // '#'
-                paint(NSRange(location: cursor, length: nsLine.length - cursor),
-                      .secondaryLabelColor)
+            // 2. 整行注释（YAML `#` 或 Surge `;` / `//`）
+            if cursor < nsLine.length {
+                let c = nsLine.character(at: cursor)
+                let isSlashSlash = (c == 0x2F && cursor + 1 < nsLine.length && nsLine.character(at: cursor + 1) == 0x2F)
+                if c == 0x23 || c == 0x3B || isSlashSlash {
+                    paint(NSRange(location: cursor, length: nsLine.length - cursor),
+                          .secondaryLabelColor)
+                    return
+                }
+            }
+
+            // 2.5 Surge 段落头 `[General]` / `[Proxy]` / `[Proxy Group]` / `[Rule]` / `[MITM]` 等
+            let trimmedLine = nsLine.substring(from: cursor).trimmingCharacters(in: .whitespaces)
+            if trimmedLine.hasPrefix("["), trimmedLine.hasSuffix("]"), trimmedLine.count >= 3 {
+                let range = NSRange(location: base + cursor, length: nsLine.length - cursor)
+                if range.location + range.length <= ns.length {
+                    storage.addAttribute(.foregroundColor, value: NSColor.systemPurple, range: range)
+                    storage.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold), range: range)
+                }
                 return
             }
 
@@ -158,9 +173,18 @@ struct YAMLEditor: NSViewRepresentable {
 
             let rest = nsLine.substring(from: cursor)
 
-            // 4. 键：匹配 `key:`（键不含空格，值可以紧跟）
-            var keyLength = 0
-            if let colon = rest.firstIndex(of: ":") {
+            // 4. 键：兼容 Surge `key = value` 与 YAML `key: value`
+            if let eq = rest.firstIndex(of: "=") {
+                let key = String(rest[rest.startIndex..<eq])
+                if !key.isEmpty, !key.contains(","), !key.contains("{"), !key.contains("[") {
+                    let keyLen = (key as NSString).length
+                    paint(NSRange(location: cursor, length: keyLen), .systemBlue)
+                    paint(NSRange(location: cursor + keyLen, length: 1), .secondaryLabelColor)
+                    cursor += keyLen + 1
+                    while cursor < nsLine.length,
+                          nsLine.character(at: cursor) == 0x20 { cursor += 1 }
+                }
+            } else if let colon = rest.firstIndex(of: ":") {
                 let key = String(rest[rest.startIndex..<colon])
                 let after = rest.index(after: colon)
                 let tail = String(rest[after...])
@@ -168,14 +192,13 @@ struct YAMLEditor: NSViewRepresentable {
                 // 否则那是值里的冒号（例如 `endpoint: host:444`）
                 if !key.isEmpty, !key.contains(","), !key.contains("{"),
                    !key.contains("["), tail.isEmpty || tail.hasPrefix(" ") {
-                    keyLength = key.count
+                    let keyLength = (key as NSString).length
                     paint(NSRange(location: cursor, length: keyLength + 1), .systemBlue)
                     cursor += keyLength + 1
                     while cursor < nsLine.length,
                           nsLine.character(at: cursor) == 0x20 { cursor += 1 }
                 }
             }
-            _ = keyLength
 
             guard cursor < nsLine.length else { return }
 

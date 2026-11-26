@@ -271,7 +271,7 @@ struct ProxyEditSheet: View {
             profile.proxies.append(.init(name: final, type: type, fields: cleaned))
         }
 
-        _ = store.replace(text: ProfileYAML.serialize(profile))
+        _ = store.replace(text: ProfileCodec.serialize(profile, matching: store.text))
         dismiss()
     }
 }

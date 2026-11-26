@@ -569,7 +569,7 @@ extension MergedProvider {
         }
         // profile.yaml 只存普通配置：敏感值在同目录 secrets.json，按代理名+
         // 字段合并回来。不合并的话引擎会拿着空 password / token 去拨号。
-        let raw = ProfileYAML.parse(text).mergingSecrets(ProfileSecrets.load())
+        let raw = ProfileCodec.parse(text).mergingSecrets(ProfileSecrets.load())
         // 统一在这里展开 proxy-providers。所有消费方（引擎构建、规则解析、
         // 策略组）都必须看到展开后的节点，否则组会是空的、指向它的规则全部
         // 失效——实测表现就是「节点都建起来了，但所有代理规则被丢弃」。

@@ -103,7 +103,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             // 首次运行：写入默认档案。默认内容只是「能跑通」的最小集，
             // 不预置任何企业内网规则——那些属于用户数据。
             let defaults = Self.defaultProfile()
-            let s = ProfileYAML.serialize(defaults)
+            let s = ProfileCodec.serialize(defaults, format: .surge)
             text = s
             profile = defaults
             mergeLocalProxies()
@@ -153,7 +153,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     ///   会把另一份档案的敏感值串进来。
     private func apply(raw: String, mergeSecrets: Bool = false) {
         text = raw
-        var parsedProfile = ProfileYAML.parse(raw)
+        var parsedProfile = ProfileCodec.parse(raw)
         let recorded = subscribedNamesByProfile[activeID] ?? []
         subscribedProxyNames = recorded.isEmpty
             ? Set(parsedProfile.proxies.map(\.name))
@@ -161,12 +161,72 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if mergeSecrets {
             parsedProfile = parsedProfile.mergingSecrets(ProfileSecrets.load())
             // 编辑器展示完整内容，否则用户保存一次就把补回来的敏感字段写丢。
-            text = ProfileYAML.serialize(parsedProfile)
+            text = ProfileCodec.serialize(parsedProfile, matching: raw)
         }
         profile = parsedProfile
+        syncSurgeSettingsIfPresent(parsedProfile)
         mergeLocalProxies()
         rebuildEffective()
         persistMerged()
+    }
+
+    /// 当配置（如 Surge `.conf`）显式声明了 `[General]`、`[MITM]`、`[URL Rewrite]` 时，
+    /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落保持本机原设置不变。
+    private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
+        if parsed.general.hasGeneralSection {
+            if !parsed.general.skipProxy.isEmpty {
+                MergedTunnel.shared.setSkipProxy(parsed.general.skipProxy)
+            }
+            if !parsed.general.dnsServers.isEmpty || !parsed.general.encryptedDNSServers.isEmpty {
+                let mode = (parsed.general.dnsServers.isEmpty && parsed.general.encryptedDNSServers.isEmpty)
+                    ? MergedTunnel.shared.dnsMode : "custom"
+                MergedTunnel.shared.setDNSConfig(
+                    mode: mode,
+                    servers: parsed.general.dnsServers,
+                    encrypted: parsed.general.encryptedDNSServers)
+            }
+        }
+        let hasMITM = parsed.mitm.hasMITMSection
+        let hasRewrites = !parsed.urlRewrites.isEmpty
+        if hasMITM || hasRewrites {
+            let enabled = parsed.mitm.enabled ?? MITMSettings.isEnabled
+            let h2 = parsed.mitm.h2 ?? MITMSettings.isH2Enabled
+            let skipVerify = parsed.mitm.skipServerCertVerify ?? MITMSettings.skipServerCertVerify
+            let autoQUIC = parsed.mitm.autoQUICBlock ?? MITMSettings.isAutoQUICBlockEnabled
+            let hostText = parsed.mitm.hostnames.map { $0.joined(separator: "\n") }
+                ?? MITMSettings.hostnameText
+            var rewriteText = MITMSettings.rewriteText
+            if hasRewrites {
+                let items: [[String: Any]] = parsed.urlRewrites.enumerated().map { idx, rw in
+                    var obj: [String: Any] = [
+                        "id": "surge-rw-\(idx + 1)",
+                        "type": rw.mode == "reject" ? "reject" : "url",
+                        "match": rw.pattern,
+                    ]
+                    if !rw.replacement.isEmpty {
+                        obj["replace"] = rw.replacement
+                    }
+                    return obj
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: items, options: [.prettyPrinted]),
+                   let json = String(data: data, encoding: .utf8) {
+                    rewriteText = json
+                }
+            }
+            MITMSettings.save(
+                enabled: enabled,
+                hostnameText: hostText,
+                capture: MITMSettings.isCaptureEnabled,
+                rewriteText: rewriteText,
+                upstreamCAPath: MITMSettings.upstreamCAPath,
+                scriptRequest: MITMSettings.scriptRequestText,
+                scriptResponse: MITMSettings.scriptResponseText,
+                skipServerCertVerify: skipVerify,
+                h2: h2,
+                autoQUICBlock: autoQUIC,
+                serverCertificates: MITMSettings.serverCertificates)
+            MergedTunnel.shared.refreshMITMConfig()
+        }
     }
 
     /// 重算展开视图。配置变更或订阅刷新后调用。
@@ -257,24 +317,25 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         load()
     }
 
-    /// 用一段新的 YAML 文本替换当前档案。
+    /// 用一段新的配置文本（Surge `.conf` 或 YAML）替换当前档案。
     /// 返回解析结果是否包含有效规则（供界面提示）。
     @discardableResult
     func replace(text newText: String) -> Bool {
-        let parsed = ProfileYAML.parse(newText)
+        let parsed = ProfileCodec.parse(newText)
         lock.lock()
         text = newText
         profile = parsed
+        syncSurgeSettingsIfPresent(parsed)
         rebuildEffective()
         persist(newText)
         lock.unlock()
         return !parsed.rules.isEmpty
     }
 
-    /// 校验一段 YAML，返回问题描述（空数组表示没问题）
+    /// 校验一段配置（Surge `.conf` 或 YAML），返回问题描述（空数组表示没问题）
     func validate(_ candidate: String) -> [String] {
         var problems: [String] = []
-        let parsed = ProfileYAML.parse(candidate)
+        let parsed = ProfileCodec.parse(candidate)
 
         // 重复名字会让规则引用/策略选择变得不可预测：解析器按逐项赋值
         // 保留最后一项，但用户看到的和规则命中的可能不是同一个。
@@ -534,7 +595,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
     /// 写入指定配置。若它就是当前生效的，同时更新生效文件与内存状态。
     @discardableResult
     func replace(text newText: String, profileID id: String) -> Bool {
-        let parsed = ProfileYAML.parse(newText)
+        let parsed = ProfileCodec.parse(newText)
         lock.lock(); defer { lock.unlock() }
         // 档案原文保留完整字段（用户编辑的就是它）；扩展读的 profile.yaml
         // 由 persistMerged 统一脱敏后写，不能再直接写 newText。
@@ -543,6 +604,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         guard id == activeID else { return !parsed.rules.isEmpty }
         text = newText
         profile = parsed
+        syncSurgeSettingsIfPresent(parsed)
         rebuildEffective()
         persistMerged()
         return !parsed.rules.isEmpty
@@ -589,7 +651,7 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
                 if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }
                 return
             }
-            let parsed = ProfileYAML.parse(raw)
+            let parsed = ProfileCodec.parse(raw)
             guard !parsed.proxies.isEmpty || !parsed.rules.isEmpty else {
                 NSLog("[profile] %@", "订阅 \(id) 内容不是有效配置（无 proxies / rules）")
                 if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(false) } } }

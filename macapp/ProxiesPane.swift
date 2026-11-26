@@ -433,7 +433,7 @@ struct ProviderNodesSheet: View {
         // 保持显式顺序：按本机节点在配置里的先后，而不是 Set 的随机序
         p.append = localProxies.map(\.name).filter { appended.contains($0) }
         profile.proxyProviders[name] = p
-        _ = ProfileStore.shared.replace(text: ProfileYAML.serialize(profile))
+        _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
     }
 }
 
@@ -500,7 +500,7 @@ struct ProviderEditSheet: View {
         p.excludeFilter = excludeFilter
         p.interval = max(60, intervalMinutes * 60)
         profile.proxyProviders[name] = p
-        _ = ProfileStore.shared.replace(text: ProfileYAML.serialize(profile))
+        _ = ProfileStore.shared.replace(text: ProfileCodec.serialize(profile, matching: ProfileStore.shared.text))
         saved = true
     }
 }

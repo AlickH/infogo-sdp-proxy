@@ -264,9 +264,9 @@ struct ProfileListView: View {
 
     private func importFile() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.yaml, .plainText, .data]
+        panel.allowedContentTypes = [.plainText, .yaml, .data]
         panel.allowsMultipleSelection = false
-        panel.message = "选择要导入的配置（YAML）"
+        panel.message = "选择要导入的配置（Surge .conf 或 Clash YAML）"
         guard panel.runModal() == .OK, let url = panel.url,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
         let name = url.deletingPathExtension().lastPathComponent
@@ -279,9 +279,10 @@ struct ProfileListView: View {
 
     private func export(_ e: ProfileEntry) {
         guard let text = store.exportText(e.id) else { return }
+        let isSurge = ProfileCodec.detectFormat(text) == .surge
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "\(e.name).yaml"
-        panel.allowedContentTypes = [.yaml]
+        panel.nameFieldStringValue = "\(e.name).\(isSurge ? "conf" : "yaml")"
+        panel.allowedContentTypes = []
         guard panel.runModal() == .OK, let url = panel.url else { return }
         try? text.write(to: url, atomically: true, encoding: .utf8)
     }
@@ -323,6 +324,16 @@ struct ProfileEditorPage: View {
         }
         .navigationTitle(entry?.name ?? "配置")
         .toolbar {
+            if editable, ProfileCodec.detectFormat(text) == .yaml {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("转为 Surge 格式") {
+                        let parsed = ProfileCodec.parse(text)
+                        text = ProfileCodec.serialize(parsed, format: .surge)
+                        problems = store.validate(text)
+                    }
+                    .help("将当前 YAML 配置转换为简洁的 Surge .conf 格式")
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 // 工具栏用图标而不是文字：和系统工具栏里其它按钮一致
                 Button {

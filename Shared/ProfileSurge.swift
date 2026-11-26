@@ -1,0 +1,861 @@
+import Foundation
+
+/// 配置文件格式：默认 Surge `.conf`（扁平分段），同时完整兼容 Clash/mihomo YAML。
+enum ProfileFormat: Equatable {
+    case surge
+    case yaml
+}
+
+/// 统一配置编解码入口：自动探测 Surge `.conf` 或 Clash/mihomo YAML。
+enum ProfileCodec {
+    private static let surgeSectionHeaders: Set<String> = [
+        "[general]", "[proxy]", "[proxy group]", "[rule]",
+        "[mitm]", "[url rewrite]", "[header rewrite]", "[host]",
+    ]
+
+    /// 自动探测文本是否为 Surge `.conf` 格式。
+    static func detectFormat(_ text: String) -> ProfileFormat {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") {
+                continue
+            }
+            let lower = line.lowercased()
+            if surgeSectionHeaders.contains(lower)
+                || (lower.hasPrefix("[wireguard ") && lower.hasSuffix("]"))
+                || (lower.hasPrefix("[sub-rule ") && lower.hasSuffix("]")) {
+                return .surge
+            }
+            // 首条有效内容是 YAML 顶层块（如 `proxies:` / `rules:`）时直接判为 YAML。
+            if lower.hasPrefix("proxies:") || lower.hasPrefix("proxy-groups:")
+                || lower.hasPrefix("rules:") || lower.hasPrefix("port:")
+                || lower.hasPrefix("mixed-port:") || lower.hasPrefix("dns:") {
+                return .yaml
+            }
+        }
+        return .yaml
+    }
+
+    /// 自动识别并解析配置文本（Surge `.conf` 或 Clash/mihomo YAML）。
+    static func parse(_ text: String) -> Profile {
+        switch detectFormat(text) {
+        case .surge:
+            return ProfileSurge.parse(text)
+        case .yaml:
+            return ProfileYAML.parse(text)
+        }
+    }
+
+    /// 按指定格式序列化配置（默认 Surge `.conf`）。
+    static func serialize(_ profile: Profile, format: ProfileFormat = .surge) -> String {
+        switch format {
+        case .surge:
+            return ProfileSurge.serialize(profile)
+        case .yaml:
+            return ProfileYAML.serialize(profile)
+        }
+    }
+
+    /// 保持与参考文本一致的格式进行序列化（编辑已有配置时避免无端切换用户格式）。
+    static func serialize(_ profile: Profile, matching referenceText: String) -> String {
+        let trimmed = referenceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let format: ProfileFormat = trimmed.isEmpty ? .surge : detectFormat(trimmed)
+        return serialize(profile, format: format)
+    }
+}
+
+/// Surge `.conf` 格式解析与序列化器。
+///
+/// 支持标准 Surge 段落：
+/// - `[General]`：`dns-server`、`encrypted-dns-server`、`skip-proxy`
+/// - `[Proxy]`：`Name = protocol, host, port, key=value, ...`（含 WireGuard `section-name` 关联）
+/// - `[WireGuard <SectionName>]`：私钥、本地 IP、DNS、MTU、多 `peer = (...)`
+/// - `[Proxy Group]`：`select` / `url-test` / `fallback` / `smart` / `load-balance` / `persistent`，
+///   支持 `policy-path`、`policy-regex-filter`、`include-all-proxies`、`policy-priority`、`prefer-asn`、`tolerance`
+/// - `[Rule]`：规则行（兼容 `FINAL` / `MATCH`、`DEST-PORT`、`RULE-SET`、`AND/OR/NOT`）
+/// - `[Sub-Rule <Name>]`：rematch 子规则表（无损往返）
+/// - `[MITM]`：`enable`、`h2`、`skip-server-cert-verify`、`auto-quic-block`、`hostname`
+/// - `[URL Rewrite]`：`<regex> <replacement> <302|307|header|reject>`
+enum ProfileSurge {
+    private struct WireGuardSection {
+        var privateKey: String = ""
+        var selfIP: String = ""
+        var selfIPv6: String = ""
+        var dnsServers: String = ""
+        var mtu: String = ""
+        var peers: [[String: String]] = []
+    }
+
+    // MARK: - 解析
+
+    static func parse(_ text: String) -> Profile {
+        var profile = Profile()
+        var currentSection = ""
+        var wgSections: [String: WireGuardSection] = [:]
+        var deferredWGProxies: [(index: Int, sectionName: String)] = []
+        var includeAllGroups: Set<Int> = []
+        var seenSubRules: Set<String> = []
+
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") || trimmed.hasPrefix("//") {
+                continue
+            }
+
+            if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+                let inner = String(trimmed.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                currentSection = inner
+                let lower = inner.lowercased()
+                if lower == "general" {
+                    profile.general.hasGeneralSection = true
+                } else if lower == "mitm" {
+                    profile.mitm.hasMITMSection = true
+                } else if lower.hasPrefix("sub-rule ") {
+                    let subName = String(inner.dropFirst("sub-rule ".count))
+                        .trimmingCharacters(in: .whitespaces)
+                    if !subName.isEmpty {
+                        if !seenSubRules.insert(subName).inserted {
+                            profile.parseIssues.append("重复的 sub-rules 名称：\(subName)")
+                        } else if profile.subRules[subName] == nil {
+                            profile.subRules[subName] = []
+                        }
+                    }
+                }
+                continue
+            }
+
+            let sectionLower = currentSection.lowercased()
+            if sectionLower == "general" {
+                parseGeneralLine(trimmed, into: &profile.general)
+            } else if sectionLower == "proxy" {
+                if let parsed = parseProxyLine(trimmed) {
+                    let idx = profile.proxies.count
+                    profile.proxies.append(parsed.proxy)
+                    if let wgSec = parsed.wgSectionName {
+                        deferredWGProxies.append((idx, wgSec))
+                    }
+                }
+            } else if sectionLower.hasPrefix("wireguard ") {
+                let secName = String(currentSection.dropFirst("wireguard ".count))
+                    .trimmingCharacters(in: .whitespaces)
+                if !secName.isEmpty {
+                    var sec = wgSections[secName.lowercased()] ?? WireGuardSection()
+                    parseWireGuardSectionLine(trimmed, into: &sec)
+                    wgSections[secName.lowercased()] = sec
+                }
+            } else if sectionLower == "proxy group" {
+                if let parsed = parseProxyGroupLine(trimmed, providers: &profile.proxyProviders) {
+                    let idx = profile.proxyGroups.count
+                    profile.proxyGroups.append(parsed.group)
+                    if parsed.includeAllProxies {
+                        includeAllGroups.insert(idx)
+                    }
+                }
+            } else if sectionLower == "rule" {
+                let cleaned = stripInlineComment(trimmed)
+                if !cleaned.isEmpty {
+                    profile.rules.append(normalizeRuleLine(cleaned))
+                }
+            } else if sectionLower.hasPrefix("sub-rule ") {
+                let subName = String(currentSection.dropFirst("sub-rule ".count))
+                    .trimmingCharacters(in: .whitespaces)
+                let cleaned = stripInlineComment(trimmed)
+                if !subName.isEmpty, !cleaned.isEmpty {
+                    profile.subRules[subName, default: []].append(normalizeRuleLine(cleaned))
+                }
+            } else if sectionLower == "mitm" {
+                parseMITMLine(trimmed, into: &profile.mitm)
+            } else if sectionLower == "url rewrite" {
+                if let rule = parseURLRewriteLine(trimmed) {
+                    profile.urlRewrites.append(rule)
+                }
+            }
+        }
+
+        // 将 `[WireGuard <SectionName>]` 段落合并进对应的 `[Proxy]` 节点
+        for (idx, secName) in deferredWGProxies {
+            guard let sec = wgSections[secName.lowercased()], idx < profile.proxies.count else { continue }
+            var p = profile.proxies[idx]
+            if !sec.privateKey.isEmpty { p.fields["privateKey"] = sec.privateKey }
+            if !sec.selfIP.isEmpty { p.fields["address"] = sec.selfIP }
+            if !sec.dnsServers.isEmpty { p.fields["dns"] = sec.dnsServers }
+            if !sec.mtu.isEmpty { p.fields["mtu"] = sec.mtu }
+            if let firstPeer = sec.peers.first {
+                if let pk = firstPeer["public-key"], !pk.isEmpty { p.fields["peerPublicKey"] = pk }
+                if let ep = firstPeer["endpoint"], !ep.isEmpty { p.fields["endpoint"] = ep }
+                if let ips = firstPeer["allowed-ips"], !ips.isEmpty { p.fields["allowedIPs"] = ips }
+                if let ka = firstPeer["keepalive"], !ka.isEmpty { p.fields["keepalive"] = ka }
+                if let psk = firstPeer["preshared-key"], !psk.isEmpty { p.fields["presharedKey"] = psk }
+            }
+            if sec.peers.count > 1 {
+                p.mapLists["peers"] = sec.peers
+            }
+            profile.proxies[idx] = p
+        }
+
+        // 处理 `include-all-proxies = true`
+        if !includeAllGroups.isEmpty {
+            let allNames = profile.proxies.map(\.name)
+            for idx in includeAllGroups where idx < profile.proxyGroups.count {
+                var group = profile.proxyGroups[idx]
+                let existing = Set(group.proxies)
+                for name in allNames where !existing.contains(name) {
+                    group.proxies.append(name)
+                }
+                profile.proxyGroups[idx] = group
+            }
+        }
+
+        return profile
+    }
+
+    // MARK: - 序列化
+
+    static func serialize(_ profile: Profile) -> String {
+        var sections: [String] = []
+
+        // 1. [General]
+        if profile.general.hasGeneralSection
+            || !profile.general.dnsServers.isEmpty
+            || !profile.general.encryptedDNSServers.isEmpty
+            || !profile.general.skipProxy.isEmpty {
+            var lines = ["[General]"]
+            if !profile.general.dnsServers.isEmpty {
+                lines.append("dns-server = \(profile.general.dnsServers.joined(separator: ", "))")
+            }
+            if !profile.general.encryptedDNSServers.isEmpty {
+                lines.append("encrypted-dns-server = \(profile.general.encryptedDNSServers.joined(separator: ", "))")
+            }
+            if !profile.general.skipProxy.isEmpty {
+                lines.append("skip-proxy = \(profile.general.skipProxy.joined(separator: ", "))")
+            }
+            sections.append(lines.joined(separator: "\n"))
+        }
+
+        // 2. [Proxy] & [WireGuard ...]
+        var proxyLines = ["[Proxy]"]
+        var wgBlocks: [String] = []
+        for p in profile.proxies {
+            let typeLower = p.type.lowercased()
+            if typeLower == "wireguard" || typeLower == "wg" {
+                let secName = p.name
+                proxyLines.append("\(p.name) = wireguard, section-name = \(secName)")
+                wgBlocks.append(serializeWireGuardSection(name: secName, proxy: p))
+            } else {
+                proxyLines.append(serializeProxyLine(p))
+            }
+        }
+        sections.append(proxyLines.joined(separator: "\n"))
+        sections.append(contentsOf: wgBlocks)
+
+        // 3. [Proxy Group]
+        if !profile.proxyGroups.isEmpty {
+            var groupLines = ["[Proxy Group]"]
+            for g in profile.proxyGroups {
+                groupLines.append(serializeProxyGroupLine(g, providers: profile.proxyProviders))
+            }
+            sections.append(groupLines.joined(separator: "\n"))
+        }
+
+        // 4. [Rule]
+        var ruleLines = ["[Rule]"]
+        for raw in profile.rules {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.uppercased().hasPrefix("MATCH,") {
+                ruleLines.append("FINAL," + trimmed.dropFirst("MATCH,".count))
+            } else {
+                ruleLines.append(trimmed)
+            }
+        }
+        sections.append(ruleLines.joined(separator: "\n"))
+
+        // 5. [Sub-Rule <name>]
+        for name in profile.subRules.keys.sorted() {
+            var subLines = ["[Sub-Rule \(name)]"]
+            for r in profile.subRules[name] ?? [] {
+                subLines.append(r)
+            }
+            sections.append(subLines.joined(separator: "\n"))
+        }
+
+        // 6. [MITM]
+        if profile.mitm.hasMITMSection {
+            var mitmLines = ["[MITM]"]
+            if let enabled = profile.mitm.enabled {
+                mitmLines.append("enable = \(enabled ? "true" : "false")")
+            }
+            if let h2 = profile.mitm.h2 {
+                mitmLines.append("h2 = \(h2 ? "true" : "false")")
+            }
+            if let skip = profile.mitm.skipServerCertVerify {
+                mitmLines.append("skip-server-cert-verify = \(skip ? "true" : "false")")
+            }
+            if let quic = profile.mitm.autoQUICBlock {
+                mitmLines.append("auto-quic-block = \(quic ? "true" : "false")")
+            }
+            if let hosts = profile.mitm.hostnames, !hosts.isEmpty {
+                mitmLines.append("hostname = \(hosts.joined(separator: ", "))")
+            }
+            sections.append(mitmLines.joined(separator: "\n"))
+        }
+
+        // 7. [URL Rewrite]
+        if !profile.urlRewrites.isEmpty {
+            var rwLines = ["[URL Rewrite]"]
+            for rw in profile.urlRewrites {
+                rwLines.append("\(rw.pattern) \(rw.replacement) \(rw.mode)")
+            }
+            sections.append(rwLines.joined(separator: "\n"))
+        }
+
+        return sections.joined(separator: "\n\n") + "\n"
+    }
+
+    // MARK: - 各段解析实现
+
+    private static func parseGeneralLine(_ line: String, into general: inout Profile.GeneralSettings) {
+        guard let (key, rawValue) = splitKeyValue(line) else { return }
+        let value = stripInlineComment(rawValue)
+        switch key.lowercased() {
+        case "dns-server":
+            let items = splitCommaRespectingQuotes(value)
+                .map { stripSurgeListPrefix($0) }
+                .filter { !$0.isEmpty && $0.lowercased() != "system" }
+            for item in items {
+                let lower = item.lowercased()
+                if lower.hasPrefix("tls://") || lower.hasPrefix("https://") || lower.hasPrefix("quic://") {
+                    if !general.encryptedDNSServers.contains(item) {
+                        general.encryptedDNSServers.append(item)
+                    }
+                } else if !general.dnsServers.contains(item) {
+                    general.dnsServers.append(item)
+                }
+            }
+        case "encrypted-dns-server":
+            let items = splitCommaRespectingQuotes(value)
+                .map { stripSurgeListPrefix($0) }
+                .filter { !$0.isEmpty && $0.lowercased() != "off" }
+            for item in items where !general.encryptedDNSServers.contains(item) {
+                general.encryptedDNSServers.append(item)
+            }
+        case "skip-proxy":
+            let items = splitCommaRespectingQuotes(value)
+                .map { stripSurgeListPrefix($0) }
+                .filter { !$0.isEmpty }
+            for item in items where !general.skipProxy.contains(item) {
+                general.skipProxy.append(item)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func parseProxyLine(_ line: String) -> (proxy: Profile.Proxy, wgSectionName: String?)? {
+        guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let rhs = stripInlineComment(rawRHS)
+        let tokens = splitCommaRespectingQuotes(rhs)
+        guard let first = tokens.first, !first.isEmpty else { return nil }
+
+        let rawType = unquote(first).lowercased()
+        // Surge 内置策略别名不作为节点对象
+        if rawType == "direct" || rawType == "reject" || rawType == "reject-tinygif"
+            || rawType == "reject-drop" || rawType == "reject-no-drop" {
+            return nil
+        }
+
+        let normalizedType: String
+        switch rawType {
+        case "shadowsocks", "custom": normalizedType = "ss"
+        case "wg": normalizedType = "wireguard"
+        case "ts": normalizedType = "tailscale"
+        default: normalizedType = rawType
+        }
+
+        var fields: [String: String] = [:]
+        var maps: [String: [String: String]] = [:]
+        var positional: [String] = []
+        var wgSectionName: String?
+
+        for token in tokens.dropFirst() {
+            if let (k, v) = splitKeyValue(token) {
+                let key = k.lowercased()
+                let val = unquote(v)
+                switch key {
+                case "section-name":
+                    wgSectionName = val
+                case "encrypt-method":
+                    fields["cipher"] = val
+                case "udp-relay":
+                    fields["udp"] = val
+                case "ws":
+                    if isTrue(val) { fields["network"] = "ws" }
+                case "ws-headers":
+                    // Surge 写法: `ws-headers=Host:a.com|X-Foo:bar`
+                    for pair in val.split(separator: "|") {
+                        if let colon = pair.firstIndex(of: ":") {
+                            let hk = pair[..<colon].trimmingCharacters(in: .whitespaces)
+                            let hv = pair[pair.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                            if !hk.isEmpty {
+                                maps["ws-opts", default: [:]]["headers.\(hk)"] = hv
+                            }
+                        }
+                    }
+                case "ws-path":
+                    fields["ws-path"] = val
+                    maps["ws-opts", default: [:]]["path"] = val
+                case "vmess-aead":
+                    if isTrue(val) { fields["alterId"] = "0" }
+                default:
+                    // 支持 `map.subkey = val`（例如 `reality-opts.public-key = xxx`）
+                    if let dot = key.firstIndex(of: ".") {
+                        let mapName = String(key[..<dot])
+                        let subKey = String(key[key.index(after: dot)...])
+                        if mapName.hasSuffix("-opts") || mapName == "ws-opts"
+                            || mapName == "grpc-opts" || mapName == "reality-opts" {
+                            maps[mapName, default: [:]][subKey] = val
+                            continue
+                        }
+                    }
+                    fields[k] = val
+                }
+            } else {
+                positional.append(unquote(token))
+            }
+        }
+
+        // 位置参数映射：大多数协议为 `type, server, port`；http/https/socks5 支持 `type, server, port, user, pass`
+        if normalizedType != "wireguard" && normalizedType != "tailscale"
+            && normalizedType != "sdp" && normalizedType != "zerotier"
+            && normalizedType != "easytier" && normalizedType != "rematch" {
+            if positional.count >= 1, fields["server"] == nil {
+                fields["server"] = positional[0]
+            }
+            if positional.count >= 2, fields["port"] == nil {
+                fields["port"] = positional[1]
+            }
+            if ["http", "https", "socks5", "socks5-tls"].contains(normalizedType) {
+                if positional.count >= 3, fields["username"] == nil {
+                    fields["username"] = positional[2]
+                }
+                if positional.count >= 4, fields["password"] == nil {
+                    fields["password"] = positional[3]
+                }
+            }
+        }
+
+        // Surge 的 VMess / VLESS 把 UUID 写在 `username = <uuid>`
+        if (normalizedType == "vmess" || normalizedType == "vless"),
+           fields["uuid"] == nil,
+           let u = fields.removeValue(forKey: "username") {
+            fields["uuid"] = u
+        }
+
+        return (Profile.Proxy(name: name, type: normalizedType, fields: fields, maps: maps), wgSectionName)
+    }
+
+    private static func parseWireGuardSectionLine(_ line: String, into sec: inout WireGuardSection) {
+        guard let (k, rawV) = splitKeyValue(line) else { return }
+        let key = k.lowercased()
+        let val = unquote(stripInlineComment(rawV))
+        switch key {
+        case "private-key":
+            sec.privateKey = val
+        case "self-ip":
+            sec.selfIP = val
+        case "self-ip-v6":
+            sec.selfIPv6 = val
+        case "dns-server":
+            sec.dnsServers = val
+        case "mtu":
+            sec.mtu = val
+        case "peer":
+            var inner = val.trimmingCharacters(in: .whitespaces)
+            if inner.hasPrefix("("), inner.hasSuffix(")") {
+                inner = String(inner.dropFirst().dropLast())
+            }
+            var peer: [String: String] = [:]
+            for item in splitCommaRespectingQuotes(inner) {
+                if let (pk, pv) = splitKeyValue(item) {
+                    peer[pk.lowercased()] = unquote(pv)
+                }
+            }
+            if !peer.isEmpty {
+                sec.peers.append(peer)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func parseProxyGroupLine(
+        _ line: String,
+        providers: inout [String: Profile.ProxyProvider]
+    ) -> (group: Profile.ProxyGroup, includeAllProxies: Bool)? {
+        guard let (rawName, rawRHS) = splitKeyValue(line) else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        let rhs = stripInlineComment(rawRHS)
+        let tokens = splitCommaRespectingQuotes(rhs)
+        guard let first = tokens.first, !first.isEmpty else { return nil }
+
+        let rawType = unquote(first).lowercased()
+        let groupType: String
+        switch rawType {
+        case "select", "url-test", "fallback", "smart", "load-balance", "persistent":
+            groupType = rawType
+        default:
+            groupType = "select"
+        }
+
+        var group = Profile.ProxyGroup(name: name, type: groupType)
+        var policyPath = ""
+        var updateInterval = 3600
+        var includeAll = false
+
+        for token in tokens.dropFirst() {
+            if let (k, v) = splitKeyValue(token) {
+                let key = k.lowercased()
+                let val = unquote(v)
+                switch key {
+                case "url":
+                    group.testURL = val
+                case "interval":
+                    if let n = Int(val), n > 0 { group.interval = n }
+                case "timeout":
+                    if let n = Int(val), n > 0 { group.timeout = n }
+                case "tolerance":
+                    if let n = Int(val), n >= 0 { group.tolerance = n }
+                case "policy-path":
+                    policyPath = val
+                case "update-interval":
+                    if let n = Int(val), n > 0 { updateInterval = n }
+                case "policy-regex-filter", "filter":
+                    group.filter = val
+                case "exclude-filter":
+                    group.excludeFilter = val
+                case "policy-priority":
+                    group.policyPriority = val
+                case "prefer-asn":
+                    group.preferASN = isTrue(val)
+                case "underlying-proxy":
+                    group.underlyingProxy = val
+                case "dialer-proxy":
+                    group.dialerProxy = val
+                case "include-all-proxies":
+                    includeAll = isTrue(val)
+                case "use":
+                    for p in val.split(separator: "|").map({ $0.trimmingCharacters(in: .whitespaces) }) where !p.isEmpty {
+                        group.use.append(p)
+                    }
+                default:
+                    break
+                }
+            } else {
+                let member = unquote(token)
+                if !member.isEmpty {
+                    group.proxies.append(member)
+                }
+            }
+        }
+
+        if !policyPath.isEmpty {
+            let providerKey = "surge-\(name)"
+            providers[providerKey] = Profile.ProxyProvider(
+                name: providerKey,
+                url: policyPath,
+                filter: group.filter,
+                excludeFilter: group.excludeFilter,
+                interval: updateInterval)
+            if !group.use.contains(providerKey) {
+                group.use.append(providerKey)
+            }
+        }
+
+        return (group, includeAll)
+    }
+
+    private static func parseMITMLine(_ line: String, into mitm: inout Profile.MITMProfileSettings) {
+        guard let (k, rawV) = splitKeyValue(line) else { return }
+        let val = stripInlineComment(rawV)
+        switch k.lowercased() {
+        case "enable", "enabled":
+            mitm.enabled = isTrue(val)
+        case "h2":
+            mitm.h2 = isTrue(val)
+        case "skip-server-cert-verify":
+            mitm.skipServerCertVerify = isTrue(val)
+        case "auto-quic-block":
+            mitm.autoQUICBlock = isTrue(val)
+        case "hostname":
+            let items = splitCommaRespectingQuotes(val)
+                .map { stripSurgeListPrefix($0) }
+                .filter { !$0.isEmpty }
+            if mitm.hostnames == nil {
+                mitm.hostnames = items
+            } else {
+                for item in items where !(mitm.hostnames?.contains(item) ?? false) {
+                    mitm.hostnames?.append(item)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private static func parseURLRewriteLine(_ line: String) -> Profile.URLRewriteRule? {
+        let cleaned = stripInlineComment(line)
+        let parts = cleaned.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard parts.count >= 2 else { return nil }
+        if parts.count == 2 && parts[1].lowercased() == "reject" {
+            return Profile.URLRewriteRule(pattern: parts[0], replacement: "", mode: "reject")
+        }
+        guard parts.count >= 3 else { return nil }
+        return Profile.URLRewriteRule(pattern: parts[0], replacement: parts[1], mode: parts[2].lowercased())
+    }
+
+    // MARK: - 各段序列化实现
+
+    private static func serializeProxyLine(_ p: Profile.Proxy) -> String {
+        var parts: [String] = [p.type]
+        var remaining = p.fields
+        let typeLower = p.type.lowercased()
+
+        if let server = remaining.removeValue(forKey: "server"), !server.isEmpty {
+            parts.append(server)
+            if let port = remaining.removeValue(forKey: "port"), !port.isEmpty {
+                parts.append(port)
+            }
+        }
+        if typeLower == "ss", let cipher = remaining.removeValue(forKey: "cipher"), !cipher.isEmpty {
+            parts.append("encrypt-method=\(quoteIfNeeded(cipher))")
+        }
+        if (typeLower == "vmess" || typeLower == "vless"),
+           let uuid = remaining.removeValue(forKey: "uuid"), !uuid.isEmpty {
+            parts.append("username=\(quoteIfNeeded(uuid))")
+        }
+        for key in remaining.keys.sorted() {
+            guard let val = remaining[key], !val.isEmpty else { continue }
+            if key == "udp" {
+                parts.append("udp-relay=\(val)")
+            } else if key == "network", val.lowercased() == "ws" {
+                parts.append("ws=true")
+            } else {
+                parts.append("\(key)=\(quoteIfNeeded(val))")
+            }
+        }
+        for mapName in p.maps.keys.sorted() {
+            guard let map = p.maps[mapName] else { continue }
+            if mapName == "ws-opts" {
+                if let path = map["path"], !path.isEmpty, p.fields["ws-path"] == nil {
+                    parts.append("ws-path=\(quoteIfNeeded(path))")
+                }
+                let headers = map.keys.sorted().filter { $0.hasPrefix("headers.") }
+                    .compactMap { k -> String? in
+                        guard let v = map[k], !v.isEmpty else { return nil }
+                        return "\(k.dropFirst("headers.".count)):\(v)"
+                    }
+                if !headers.isEmpty {
+                    parts.append("ws-headers=\(quoteIfNeeded(headers.joined(separator: "|")))")
+                }
+            } else {
+                for subKey in map.keys.sorted() {
+                    guard let v = map[subKey], !v.isEmpty else { continue }
+                    parts.append("\(mapName).\(subKey)=\(quoteIfNeeded(v))")
+                }
+            }
+        }
+        return "\(p.name) = \(parts.joined(separator: ", "))"
+    }
+
+    private static func serializeWireGuardSection(name: String, proxy p: Profile.Proxy) -> String {
+        var lines = ["[WireGuard \(name)]"]
+        if let pk = p.fields["privateKey"], !pk.isEmpty {
+            lines.append("private-key = \(pk)")
+        }
+        if let addr = p.fields["address"], !addr.isEmpty {
+            lines.append("self-ip = \(addr)")
+        }
+        if let dns = p.fields["dns"], !dns.isEmpty {
+            lines.append("dns-server = \(dns)")
+        }
+        if let mtu = p.fields["mtu"], !mtu.isEmpty {
+            lines.append("mtu = \(mtu)")
+        }
+        if let peers = p.mapLists["peers"], !peers.isEmpty {
+            for peer in peers {
+                var items: [String] = []
+                for k in peer.keys.sorted() {
+                    guard let v = peer[k], !v.isEmpty else { continue }
+                    items.append("\(k) = \(quoteIfNeeded(v))")
+                }
+                if !items.isEmpty {
+                    lines.append("peer = (\(items.joined(separator: ", ")))")
+                }
+            }
+        } else if let pub = p.fields["peerPublicKey"], !pub.isEmpty {
+            var items = ["public-key = \(pub)"]
+            if let ips = p.fields["allowedIPs"], !ips.isEmpty {
+                items.append("allowed-ips = \(quoteIfNeeded(ips))")
+            }
+            if let ep = p.fields["endpoint"], !ep.isEmpty {
+                items.append("endpoint = \(ep)")
+            }
+            if let ka = p.fields["keepalive"], !ka.isEmpty {
+                items.append("keepalive = \(ka)")
+            }
+            if let psk = p.fields["presharedKey"], !psk.isEmpty {
+                items.append("preshared-key = \(psk)")
+            }
+            lines.append("peer = (\(items.joined(separator: ", ")))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func serializeProxyGroupLine(
+        _ g: Profile.ProxyGroup,
+        providers: [String: Profile.ProxyProvider]
+    ) -> String {
+        var parts: [String] = [g.type]
+        parts.append(contentsOf: g.proxies)
+        if g.use.count == 1, let provider = providers[g.use[0]] {
+            parts.append("policy-path=\(quoteIfNeeded(provider.url))")
+            if provider.interval != 3600 {
+                parts.append("update-interval=\(provider.interval)")
+            }
+        } else if !g.use.isEmpty {
+            parts.append("use=\(g.use.joined(separator: "|"))")
+        }
+        if !g.testURL.isEmpty { parts.append("url=\(quoteIfNeeded(g.testURL))") }
+        if g.interval != 300 { parts.append("interval=\(g.interval)") }
+        if g.timeout != 5 { parts.append("timeout=\(g.timeout)") }
+        if g.tolerance > 0 { parts.append("tolerance=\(g.tolerance)") }
+        if !g.filter.isEmpty { parts.append("policy-regex-filter=\(quoteIfNeeded(g.filter))") }
+        if !g.excludeFilter.isEmpty { parts.append("exclude-filter=\(quoteIfNeeded(g.excludeFilter))") }
+        if !g.policyPriority.isEmpty { parts.append("policy-priority=\(quoteIfNeeded(g.policyPriority))") }
+        if g.preferASN { parts.append("prefer-asn=true") }
+        if !g.underlyingProxy.isEmpty { parts.append("underlying-proxy=\(quoteIfNeeded(g.underlyingProxy))") }
+        if !g.dialerProxy.isEmpty { parts.append("dialer-proxy=\(quoteIfNeeded(g.dialerProxy))") }
+        return "\(g.name) = \(parts.joined(separator: ", "))"
+    }
+
+    // MARK: - 词法辅助
+
+    private static func normalizeRuleLine(_ line: String) -> String {
+        let upper = line.uppercased()
+        if upper.hasPrefix("FINAL,") {
+            let parts = line.split(separator: ",", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count >= 2, !parts[1].isEmpty {
+                return "MATCH,\(parts[1])"
+            }
+        }
+        return line
+    }
+
+    private static func splitKeyValue(_ s: String) -> (String, String)? {
+        var inQuote: Character?
+        for idx in s.indices {
+            let ch = s[idx]
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+            } else if ch == "=" {
+                let k = s[..<idx].trimmingCharacters(in: .whitespaces)
+                let v = s[s.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { return nil }
+                return (k, v)
+            }
+        }
+        return nil
+    }
+
+    private static func splitCommaRespectingQuotes(_ s: String) -> [String] {
+        var out: [String] = []
+        var buf = ""
+        var inQuote: Character?
+        var parenDepth = 0
+        for ch in s {
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+                buf.append(ch)
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+                buf.append(ch)
+            } else if ch == "(" {
+                parenDepth += 1
+                buf.append(ch)
+            } else if ch == ")" {
+                parenDepth = max(0, parenDepth - 1)
+                buf.append(ch)
+            } else if ch == "," && parenDepth == 0 {
+                out.append(buf.trimmingCharacters(in: .whitespaces))
+                buf = ""
+            } else {
+                buf.append(ch)
+            }
+        }
+        let tail = buf.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty { out.append(tail) }
+        return out
+    }
+
+    private static func stripInlineComment(_ s: String) -> String {
+        var inQuote: Character?
+        var prevWasSpace = false
+        var idx = s.startIndex
+        while idx < s.endIndex {
+            let ch = s[idx]
+            if let q = inQuote {
+                if ch == q { inQuote = nil }
+            } else if ch == "\"" || ch == "'" {
+                inQuote = ch
+            } else if prevWasSpace && (ch == "#" || ch == ";") {
+                return s[..<idx].trimmingCharacters(in: .whitespaces)
+            } else if prevWasSpace && ch == "/" {
+                let next = s.index(after: idx)
+                if next < s.endIndex && s[next] == "/" {
+                    return s[..<idx].trimmingCharacters(in: .whitespaces)
+                }
+            }
+            prevWasSpace = (ch == " " || ch == "\t")
+            idx = s.index(after: idx)
+        }
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func stripSurgeListPrefix(_ item: String) -> String {
+        var v = unquote(item).trimmingCharacters(in: .whitespaces)
+        for prefix in ["%APPEND%", "%INSERT%"] {
+            if v.uppercased().hasPrefix(prefix) {
+                v = String(v.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return v
+    }
+
+    private static func unquote(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        guard t.count >= 2 else { return t }
+        if (t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'")) {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
+    }
+
+    private static func quoteIfNeeded(_ s: String) -> String {
+        if s.contains(",") || s.contains(";") || s.contains("=") || s.contains(" ") {
+            let escaped = s.replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        return s
+    }
+
+    private static func isTrue(_ s: String) -> Bool {
+        let lower = s.trimmingCharacters(in: .whitespaces).lowercased()
+        return lower == "true" || lower == "yes" || lower == "1" || lower == "on"
+    }
+}

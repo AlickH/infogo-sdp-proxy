@@ -121,11 +121,17 @@ enum ProfileCatalog {
         return idx
     }
 
-    /// 没有配置时的默认内容：一条直连规则，保证「能开机」
+    /// 没有配置时的默认内容：Surge 风格分段模板，一条直连规则保证「能开机」
     static let blankTemplate = """
-    proxies:
-    rules:
-      - MATCH,DIRECT
+    [General]
+    skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local
+
+    [Proxy]
+
+    [Proxy Group]
+
+    [Rule]
+    FINAL,DIRECT
     """
 
     /// 生成一个不与现有条目冲突的 id

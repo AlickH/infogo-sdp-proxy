@@ -28,6 +28,34 @@ struct RuleProvider: Equatable {
 }
 
 struct Profile: Equatable {
+    /// Surge `[General]` 段落中与本机网络行为直接对应的配置项。
+    struct GeneralSettings: Equatable {
+        var dnsServers: [String] = []
+        var encryptedDNSServers: [String] = []
+        var skipProxy: [String] = []
+        var hasGeneralSection: Bool = false
+    }
+
+    /// Surge `[MITM]` 段落配置。
+    struct MITMProfileSettings: Equatable {
+        var enabled: Bool? = nil
+        var h2: Bool? = nil
+        var skipServerCertVerify: Bool? = nil
+        var autoQUICBlock: Bool? = nil
+        var hostnames: [String]? = nil
+        var hasMITMSection: Bool = false
+    }
+
+    /// Surge `[URL Rewrite]` 单条规则（`<pattern> <replacement> <mode>`）。
+    struct URLRewriteRule: Equatable {
+        var pattern: String
+        var replacement: String
+        var mode: String
+    }
+
+    var general = GeneralSettings()
+    var mitm = MITMProfileSettings()
+    var urlRewrites: [URLRewriteRule] = []
     var proxies: [Proxy] = []
     var proxyGroups: [ProxyGroup] = []
     /// Clash 的 rule-providers 声明：名称 → 来源。
@@ -868,13 +896,20 @@ struct ProfileRule: Equatable {
                   let kind = Kind(rawValue: upper) else { return nil }
             return parseLogical(kind: kind, payload: parts[1], policy: parts[2])
         }
-        // DST-PORT 与 PORT 同义，两种写法都出现在真实配置里，统一成 PORT。
+        // DEST-PORT / DST-PORT 与 PORT 同义；FINAL 与 MATCH 同义（Surge 用 FINAL 与 DEST-PORT）。
         // 归一化放在解析入口，避免在匹配侧为了等价类型多写一套分支。
-        let rawKind = (upper == "DST-PORT" || upper == "PORT") ? "PORT" : upper
+        let rawKind: String
+        if upper == "DST-PORT" || upper == "DEST-PORT" || upper == "PORT" {
+            rawKind = "PORT"
+        } else if upper == "FINAL" {
+            rawKind = "MATCH"
+        } else {
+            rawKind = upper
+        }
         guard let kind = Kind(rawValue: rawKind) else { return nil }
 
         if kind == .match {
-            guard parts.count >= 2 else { return nil }
+            guard parts.count >= 2, !parts[1].isEmpty else { return nil }
             return ProfileRule(kind: .match, value: "", policy: parts[1], noResolve: false)
         }
         // REMATCH-NAME 的名字不能为空；`/` 分隔多个名字（mihomo 语义）。
@@ -948,7 +983,7 @@ struct ProfileRule: Equatable {
             guard parts.count == 2, let kind = Kind(rawValue: upper) else { return nil }
             return parseLogical(kind: kind, payload: parts[1], policy: "")
         }
-        let rawKind = (upper == "DST-PORT" || upper == "PORT") ? "PORT" : upper
+        let rawKind = (upper == "DST-PORT" || upper == "DEST-PORT" || upper == "PORT") ? "PORT" : upper
         guard let kind = Kind(rawValue: rawKind),
               kind != .match, kind != .ruleSet else { return nil }
         guard parts.count >= 2, !parts[1].isEmpty else { return nil }
