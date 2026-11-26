@@ -57,27 +57,40 @@ final class RequestLog: @unchecked Sendable {
     }
 
     private let lock = NSLock()
-    private var entries: [Entry] = []
+    /// 定长环形缓冲 + `UUID → 槽位下标` 索引：
+    /// 消除满载后每次 `begin` 的 O(N) 数组前移，以及 `updateTraffic`/`finish` 的 O(N) 线性扫描。
+    private var ring: [Entry?] = Array(repeating: nil, count: RequestLog.capacity)
+    private var ringHead = 0      // 下一个写入槽位（满载时即最旧槽位）
+    private var ringCount = 0
+    private var indexByID: [UUID: Int] = [:]
 
-    private init() {}
+    private init() {
+        indexByID.reserveCapacity(Self.capacity)
+    }
 
     // MARK: - 写入
 
-    /// 记录一条新连接，返回它在数组中的句柄（用于后续更新流量）。
+    /// 记录一条新连接，返回它的稳定句柄（用于后续 O(1) 更新流量）。
     func begin(host: String, port: UInt16, rule: String?,
                group: String?, policy: String?, kind: String,
                localAddress: String? = nil, remoteAddress: String? = nil,
                country: String? = nil) -> UUID {
         let id = UUID()
+        let entry = Entry(id: id, host: host, port: port,
+                          localAddress: localAddress,
+                          remoteAddress: remoteAddress, country: country,
+                          rule: rule, group: group,
+                          policy: policy, kind: kind, startedAt: Date(),
+                          connectMs: nil, firstByteMs: nil, proxyMs: nil,
+                          bytes: (0, 0), endedAt: nil, error: nil)
         lock.lock(); defer { lock.unlock() }
-        entries.append(Entry(id: id, host: host, port: port,
-                             localAddress: localAddress,
-                             remoteAddress: remoteAddress, country: country,
-                             rule: rule, group: group,
-                             policy: policy, kind: kind, startedAt: Date(),
-                             connectMs: nil, firstByteMs: nil, proxyMs: nil,
-                             bytes: (0, 0), endedAt: nil, error: nil))
-        if entries.count > Self.capacity { entries.removeFirst(entries.count - Self.capacity) }
+        if let evicted = ring[ringHead] {
+            indexByID.removeValue(forKey: evicted.id)
+        }
+        ring[ringHead] = entry
+        indexByID[id] = ringHead
+        ringHead = (ringHead + 1) % Self.capacity
+        if ringCount < Self.capacity { ringCount += 1 }
         return id
     }
 
@@ -87,29 +100,29 @@ final class RequestLog: @unchecked Sendable {
     /// 只等 `finish` 会让界面一直是 0。这里单独提供「更新但不算结束」的入口。
     func updateTraffic(_ id: UUID, bytesIn: UInt64, bytesOut: UInt64) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[i].bytes = (bytesIn, bytesOut)
+        guard let i = indexByID[id] else { return }
+        ring[i]?.bytes = (bytesIn, bytesOut)
     }
 
     /// 代理/直连拨号完成。
     func markConnected(_ id: UUID, milliseconds: Int) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[i].connectMs = milliseconds
+        guard let i = indexByID[id] else { return }
+        ring[i]?.connectMs = milliseconds
     }
 
     /// 代理连接 + 协议头发送完成。
     func markProxyReady(_ id: UUID, milliseconds: Int) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[i].proxyMs = milliseconds
+        guard let i = indexByID[id] else { return }
+        ring[i]?.proxyMs = milliseconds
     }
 
     /// 首字节到达。
     func markFirstByte(_ id: UUID, milliseconds: Int) {
         lock.lock(); defer { lock.unlock() }
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[i].firstByteMs = milliseconds
+        guard let i = indexByID[id] else { return }
+        ring[i]?.firstByteMs = milliseconds
     }
 
     /// 更新流量与结束状态。
@@ -117,10 +130,10 @@ final class RequestLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         // 记录可能已被容量挤掉，找不到就直接返回——请求记录是诊断用的，
         // 不该为了它给转发路径增加失败分支。
-        guard let i = entries.firstIndex(where: { $0.id == id }) else { return }
-        entries[i].bytes = (bytesIn, bytesOut)
-        entries[i].endedAt = Date()
-        entries[i].error = error
+        guard let i = indexByID[id] else { return }
+        ring[i]?.bytes = (bytesIn, bytesOut)
+        ring[i]?.endedAt = Date()
+        ring[i]?.error = error
     }
 
     // MARK: - 读取
@@ -128,32 +141,42 @@ final class RequestLog: @unchecked Sendable {
     /// 最近的记录，最新的在前。
     func snapshot() -> [[String: Any]] {
         lock.lock(); defer { lock.unlock() }
-        return entries.reversed().map { e in
-            var d: [String: Any] = [
-                "host": e.host,
-                "port": Int(e.port),
-                "kind": e.kind,
-                "startedAt": e.startedAt.timeIntervalSince1970,
-                "bytesIn": e.bytes.in,
-                "bytesOut": e.bytes.out,
-            ]
-            if let v = e.localAddress { d["localAddress"] = v }
-            if let v = e.remoteAddress { d["remoteAddress"] = v }
-            if let v = e.country { d["country"] = v }
-            if let rule = e.rule { d["rule"] = rule }
-            if let group = e.group { d["group"] = group }
-            if let policy = e.policy { d["policy"] = policy }
-            if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
-            if let v = e.connectMs { d["connectMs"] = v }
-            if let v = e.firstByteMs { d["firstByteMs"] = v }
-            if let v = e.proxyMs { d["proxyMs"] = v }
-            if let error = e.error { d["error"] = error }
-            return d
+        var out: [[String: Any]] = []
+        out.reserveCapacity(ringCount)
+        var idx = (ringHead + Self.capacity - 1) % Self.capacity
+        for _ in 0..<ringCount {
+            if let e = ring[idx] {
+                var d: [String: Any] = [
+                    "host": e.host,
+                    "port": Int(e.port),
+                    "kind": e.kind,
+                    "startedAt": e.startedAt.timeIntervalSince1970,
+                    "bytesIn": e.bytes.in,
+                    "bytesOut": e.bytes.out,
+                ]
+                if let v = e.localAddress { d["localAddress"] = v }
+                if let v = e.remoteAddress { d["remoteAddress"] = v }
+                if let v = e.country { d["country"] = v }
+                if let rule = e.rule { d["rule"] = rule }
+                if let group = e.group { d["group"] = group }
+                if let policy = e.policy { d["policy"] = policy }
+                if let end = e.endedAt { d["endedAt"] = end.timeIntervalSince1970 }
+                if let v = e.connectMs { d["connectMs"] = v }
+                if let v = e.firstByteMs { d["firstByteMs"] = v }
+                if let v = e.proxyMs { d["proxyMs"] = v }
+                if let error = e.error { d["error"] = error }
+                out.append(d)
+            }
+            idx = (idx + Self.capacity - 1) % Self.capacity
         }
+        return out
     }
 
     func clear() {
         lock.lock(); defer { lock.unlock() }
-        entries.removeAll()
+        for i in 0..<Self.capacity { ring[i] = nil }
+        ringHead = 0
+        ringCount = 0
+        indexByID.removeAll(keepingCapacity: true)
     }
 }

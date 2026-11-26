@@ -764,6 +764,9 @@ final class OVPNDataChannel: @unchecked Sendable {
     private let aead: OVPNAEADBox?
     private let cbcSendKey: [UInt8]
     private let cbcRecvKey: [UInt8]
+    private var cbcEncRef: CCCryptorRef?
+    private var cbcDecRef: CCCryptorRef?
+    private let cbcDecLock = NSLock()
     private let sendHMACKey: [UInt8]
     private let recvHMACKey: [UInt8]
     private let sendImplicitIV: [UInt8]
@@ -800,6 +803,8 @@ final class OVPNDataChannel: @unchecked Sendable {
             self.aead = OVPNAEADBox(cipher: cipher, sendKey: sendCipher, recvKey: recvCipher)
             self.cbcSendKey = []
             self.cbcRecvKey = []
+            self.cbcEncRef = nil
+            self.cbcDecRef = nil
             self.sendHMACKey = []
             self.recvHMACKey = []
         } else {
@@ -808,10 +813,32 @@ final class OVPNDataChannel: @unchecked Sendable {
             self.cbcRecvKey = recvCipher
             self.sendHMACKey = Array(keys.sendHMACKey.prefix(auth.tagSize))
             self.recvHMACKey = Array(keys.recvHMACKey.prefix(auth.tagSize))
+            var eRef: CCCryptorRef?
+            var dRef: CCCryptorRef?
+            let eSt = sendCipher.withUnsafeBytes { kPtr in
+                CCCryptorCreate(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(0), kPtr.baseAddress, sendCipher.count, nil, &eRef)
+            }
+            let dSt = recvCipher.withUnsafeBytes { kPtr in
+                CCCryptorCreate(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(0), kPtr.baseAddress, recvCipher.count, nil, &dRef)
+            }
+            guard eSt == kCCSuccess, dSt == kCCSuccess, eRef != nil, dRef != nil else {
+                if let e = eRef { CCCryptorRelease(e) }
+                if let d = dRef { CCCryptorRelease(d) }
+                throw OVPNError.crypto("AES-CBC CCCryptor 初始化失败")
+            }
+            self.cbcEncRef = eRef
+            self.cbcDecRef = dRef
         }
 
         self.sendImplicitIV = [UInt8](repeating: 0, count: 4) + Array(keys.sendHMACKey.prefix(8))
         self.recvImplicitIV = [UInt8](repeating: 0, count: 4) + Array(keys.recvHMACKey.prefix(8))
+    }
+
+    deinit {
+        if let e = cbcEncRef { CCCryptorRelease(e) }
+        if let d = cbcDecRef { CCCryptorRelease(d) }
     }
 
     func markPeerActive() {
@@ -840,8 +867,8 @@ final class OVPNDataChannel: @unchecked Sendable {
         return try encryptCBC(packet: payload, packetID: packetID)
     }
 
-    /// 零中间拷贝 Data 加密快路径：AEAD 路径单次预分配输出缓冲 + 栈上 nonce/AAD，
-    /// 消除 [UInt8](packet)、Data(nonce)/Data(aad) 与多层数组拼接。
+    /// 零中间拷贝 Data 加密快路径：AEAD 与 CBC 均单次预分配输出缓冲，
+    /// 复用持久化 CBC CCCryptorRef，消除 [UInt8](packet) 与每包重建 key schedule。
     func encryptData(_ packet: Data) throws -> Data {
         sendLock.lock()
         defer { sendLock.unlock() }
@@ -857,8 +884,11 @@ final class OVPNDataChannel: @unchecked Sendable {
             let framed = frameForSend([UInt8](packet))
             return try encryptAEADData(aead, plaintext: framed, packetID: packetID)
         }
+        if !compression.framing {
+            return try encryptCBCData(plaintext: packet, packetID: packetID)
+        }
         let payload = frameForSend([UInt8](packet))
-        return Data(try encryptCBC(packet: payload, packetID: packetID))
+        return try encryptCBCData(plaintext: Data(payload), packetID: packetID)
     }
 
     /// 明文包 → 压缩帧。keepalive ping 也走这条路径（与 OpenVPN 一致：
@@ -919,15 +949,61 @@ final class OVPNDataChannel: @unchecked Sendable {
     }
 
     private func encryptCBC(packet: [UInt8], packetID: UInt32) throws -> [UInt8] {
-        var plain = ovpnBigEndian(packetID)
-        plain.append(contentsOf: packet)
-        let pad = OVPN.cbcIVSize - (plain.count % OVPN.cbcIVSize)
+        return [UInt8](try encryptCBCData(plaintext: Data(packet), packetID: packetID))
+    }
+
+    /// 单次分配 + 持久化 `cbcEncRef` 的 CBC 加密路径：`[header][HMAC(iv||ct)][iv(16)][ct]`。
+    private func encryptCBCData(plaintext: Data, packetID: UInt32) throws -> Data {
+        guard let ref = cbcEncRef else { throw OVPNError.crypto("AES-CBC 句柄未初始化") }
+        let plainCoreLen = 4 + plaintext.count
+        let pad = OVPN.cbcIVSize - (plainCoreLen % OVPN.cbcIVSize)
         let padding = pad == 0 ? OVPN.cbcIVSize : pad
-        plain.append(contentsOf: [UInt8](repeating: UInt8(padding), count: padding))
-        let iv = try ovpnRandomBytes(OVPN.cbcIVSize)
-        let ciphertext = try ovpnAESCBC(key: cbcSendKey, iv: iv, data: plain, encrypt: true)
-        let tag = ovpnHMAC(auth, key: sendHMACKey, chunks: [iv, ciphertext])
-        return header + tag + iv + ciphertext
+        let paddedLen = plainCoreLen + padding
+        let hdrLen = header.count
+        let tagLen = auth.tagSize
+        let ivOffset = hdrLen + tagLen
+        let ctOffset = ivOffset + OVPN.cbcIVSize
+        let totalLen = ctOffset + paddedLen
+
+        var out = Data(count: totalLen)
+        try out.withUnsafeMutableBytes { outRaw in
+            let dst = outRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for i in 0..<hdrLen { dst[i] = header[i] }
+            let ivPtr = dst.advanced(by: ivOffset)
+            arc4random_buf(ivPtr, OVPN.cbcIVSize)
+
+            // 直接在输出密文区构造 [pid(4) || plaintext || pkcs7]，再原地 AES-CBC 加密。
+            let ctPtr = dst.advanced(by: ctOffset)
+            ctPtr[0] = UInt8((packetID >> 24) & 0xFF)
+            ctPtr[1] = UInt8((packetID >> 16) & 0xFF)
+            ctPtr[2] = UInt8((packetID >> 8) & 0xFF)
+            ctPtr[3] = UInt8(packetID & 0xFF)
+            if !plaintext.isEmpty {
+                plaintext.withUnsafeBytes { pRaw in
+                    if let pBase = pRaw.baseAddress {
+                        _ = memcpy(ctPtr.advanced(by: 4), pBase, plaintext.count)
+                    }
+                }
+            }
+            _ = memset(ctPtr.advanced(by: plainCoreLen), Int32(padding), padding)
+
+            let rst = CCCryptorReset(ref, ivPtr)
+            guard rst == kCCSuccess else { throw OVPNError.crypto("AES-CBC reset 失败 \(rst)") }
+            var moved = 0
+            let rc = CCCryptorUpdate(ref, ctPtr, paddedLen, ctPtr, paddedLen, &moved)
+            guard rc == kCCSuccess && moved == paddedLen else {
+                throw OVPNError.crypto("AES-CBC 加密失败 \(rc)")
+            }
+
+            // HMAC(iv || ciphertext) 直接写入 dst[hdrLen..<(hdrLen + tagLen)]
+            var ctx = CCHmacContext()
+            sendHMACKey.withUnsafeBytes { kRaw in
+                CCHmacInit(&ctx, auth.hmacAlgorithm, kRaw.baseAddress, sendHMACKey.count)
+            }
+            CCHmacUpdate(&ctx, ivPtr, OVPN.cbcIVSize + paddedLen)
+            CCHmacFinal(&ctx, dst.advanced(by: hdrLen))
+        }
+        return out
     }
 
     /// 返回明文 IP 包；失败时抛错。
@@ -958,32 +1034,10 @@ final class OVPNDataChannel: @unchecked Sendable {
             try acceptPacketID(packetID)
             return try unframe(plain)
         }
-
-        guard packet.count >= headerSize + auth.tagSize + OVPN.cbcIVSize + OVPN.cbcIVSize else {
-            throw OVPNError.protocolViolation("CBC 数据包太短")
-        }
-        let body = Array(packet[headerSize...])
-        let tag = Array(body[0..<auth.tagSize])
-        let authenticated = Array(body[auth.tagSize...])
-        let expect = ovpnHMAC(auth, key: recvHMACKey, chunks: [authenticated])
-        guard ovpnConstantTimeEqual(tag, expect) else {
-            throw OVPNError.crypto("CBC 数据包 HMAC 校验失败")
-        }
-        let iv = Array(authenticated[0..<OVPN.cbcIVSize])
-        let ciphertext = Array(authenticated[OVPN.cbcIVSize...])
-        guard !ciphertext.isEmpty, ciphertext.count % OVPN.cbcIVSize == 0 else {
-            throw OVPNError.protocolViolation("CBC 密文长度不合法")
-        }
-        let padded = try ovpnAESCBC(key: cbcRecvKey, iv: iv, data: ciphertext, encrypt: false)
-        let plain = try ovpnStripPKCS7(padded)
-        guard plain.count >= 4 else { throw OVPNError.protocolViolation("CBC 明文缺少 packet id") }
-        let packetID = ovpnReadUInt32(plain, 0)
-        try acceptPacketID(packetID)
-        return try unframe(Array(plain[4...]))
+        return [UInt8](try decryptCBCData(Data(packet), headerSize: headerSize))
     }
 
-    /// 零中间拷贝 Data 解密快路径：直接对 Data 切片执行 AEAD open 并返回 Data，
-    /// 消除 [UInt8](raw) 与每包 6 次中间 Array/Data 复制。
+    /// 零中间拷贝 Data 解密快路径：AEAD 与 CBC 均直接对 Data 切片原地验签并解密。
     func decryptData(_ packet: Data) throws -> Data {
         guard !packet.isEmpty else { throw OVPNError.protocolViolation("空的数据包") }
         let base = packet.startIndex
@@ -998,7 +1052,7 @@ final class OVPNDataChannel: @unchecked Sendable {
             throw OVPNError.protocolViolation("不是数据包：\(opcode?.name ?? "?")")
         }
         guard let aead else {
-            return Data(try decrypt([UInt8](packet)))
+            return try decryptCBCData(packet, headerSize: headerSize)
         }
         let minLen = headerSize + 4 + OVPN.dataTagSize + 1
         guard packet.count >= minLen else {
@@ -1022,6 +1076,79 @@ final class OVPNDataChannel: @unchecked Sendable {
         try acceptPacketID(packetID)
         if !compression.framing { return plain }
         return Data(try unframe([UInt8](plain)))
+    }
+
+    private func decryptCBCData(_ packet: Data, headerSize: Int) throws -> Data {
+        let tagLen = auth.tagSize
+        let minLen = headerSize + tagLen + OVPN.cbcIVSize + OVPN.cbcIVSize
+        guard packet.count >= minLen else {
+            throw OVPNError.protocolViolation("CBC 数据包太短")
+        }
+        let authLen = packet.count - headerSize - tagLen
+        let ctLen = authLen - OVPN.cbcIVSize
+        guard ctLen > 0, ctLen % OVPN.cbcIVSize == 0 else {
+            throw OVPNError.protocolViolation("CBC 密文长度不合法")
+        }
+
+        // 1. 栈上计算 HMAC 并常量时间校验，避免复制 authenticated 数组。
+        var hmacOK = false
+        packet.withUnsafeBytes { pRaw in
+            let base = pRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let tagPtr = base.advanced(by: headerSize)
+            let ivPtr = tagPtr.advanced(by: tagLen)
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: tagLen) { expectBuf in
+                var ctx = CCHmacContext()
+                recvHMACKey.withUnsafeBytes { kRaw in
+                    CCHmacInit(&ctx, auth.hmacAlgorithm, kRaw.baseAddress, recvHMACKey.count)
+                }
+                CCHmacUpdate(&ctx, ivPtr, authLen)
+                CCHmacFinal(&ctx, expectBuf.baseAddress!)
+                var diff: UInt8 = 0
+                let ePtr = expectBuf.baseAddress!
+                for i in 0..<tagLen { diff |= tagPtr[i] ^ ePtr[i] }
+                hmacOK = (diff == 0)
+            }
+        }
+        guard hmacOK else {
+            throw OVPNError.crypto("CBC 数据包 HMAC 校验失败")
+        }
+
+        // 2. 持久化 cbcDecRef 解密到单次分配缓冲并原地校验剥离 PKCS#7。
+        var decrypted = Data(count: ctLen)
+        try packet.withUnsafeBytes { pRaw in
+            let base = pRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let ivPtr = base.advanced(by: headerSize + tagLen)
+            let ctPtr = ivPtr.advanced(by: OVPN.cbcIVSize)
+            try decrypted.withUnsafeMutableBytes { outRaw in
+                cbcDecLock.lock()
+                defer { cbcDecLock.unlock() }
+                guard let ref = cbcDecRef else { throw OVPNError.crypto("AES-CBC 解密句柄未初始化") }
+                let rst = CCCryptorReset(ref, ivPtr)
+                guard rst == kCCSuccess else { throw OVPNError.crypto("AES-CBC reset 失败 \(rst)") }
+                var moved = 0
+                let rc = CCCryptorUpdate(ref, ctPtr, ctLen, outRaw.baseAddress!, ctLen, &moved)
+                guard rc == kCCSuccess && moved == ctLen else {
+                    throw OVPNError.crypto("AES-CBC 解密失败 \(rc)")
+                }
+            }
+        }
+        let padding = Int(decrypted[ctLen - 1])
+        guard padding > 0, padding <= OVPN.cbcIVSize, padding <= ctLen else {
+            throw OVPNError.protocolViolation("CBC padding 长度不合法")
+        }
+        for i in (ctLen - padding)..<ctLen where Int(decrypted[i]) != padding {
+            throw OVPNError.protocolViolation("CBC padding 内容不合法")
+        }
+        let plainLen = ctLen - padding
+        guard plainLen >= 4 else { throw OVPNError.protocolViolation("CBC 明文缺少 packet id") }
+        let packetID = (UInt32(decrypted[0]) << 24) | (UInt32(decrypted[1]) << 16)
+            | (UInt32(decrypted[2]) << 8) | UInt32(decrypted[3])
+        try acceptPacketID(packetID)
+        let payloadSlice = decrypted[4..<plainLen]
+        if !compression.framing {
+            return Data(payloadSlice)
+        }
+        return Data(try unframe([UInt8](payloadSlice)))
     }
 
     private func acceptPacketID(_ packetID: UInt32) throws {
