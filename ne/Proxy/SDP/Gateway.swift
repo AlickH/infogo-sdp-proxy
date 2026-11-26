@@ -23,6 +23,7 @@ final class Tunnel: @unchecked Sendable {
     let conn: NWConnection
     private let queue = DispatchQueue(label: "sdp.tunnel")
     private var pending: Data = Data()
+    private var pendingOffset = 0
     private var closed = false
 
     init(conn: NWConnection) {
@@ -38,12 +39,30 @@ final class Tunnel: @unchecked Sendable {
         }
     }
 
+    private func compactPendingIfNeeded() {
+        if pendingOffset == pending.count {
+            pending.removeAll(keepingCapacity: true)
+            pendingOffset = 0
+        } else if pendingOffset >= 65536 && pendingOffset * 2 >= pending.count {
+            pending.removeFirst(pendingOffset)
+            pendingOffset = 0
+        }
+    }
+
     /// 读取最多 max 字节；返回 nil 表示对端关闭
-    func receive(max: Int = 65536) async throws -> Data? {
-        if !pending.isEmpty {
-            let n = min(pending.count, max)
-            let out = pending.prefix(n)
-            pending.removeFirst(n)
+    func receive(max: Int = 262_144) async throws -> Data? {
+        let avail = pending.count - pendingOffset
+        if avail > 0 {
+            if pendingOffset == 0 && avail <= max {
+                let out = pending
+                pending = Data()
+                return out
+            }
+            let n = min(avail, max)
+            let start = pending.startIndex + pendingOffset
+            let out = Data(pending[start..<(start + n)])
+            pendingOffset += n
+            compactPendingIfNeeded()
             return out
         }
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
@@ -63,24 +82,39 @@ final class Tunnel: @unchecked Sendable {
     }
 
     func receiveExactly(_ n: Int) async throws -> Data {
-        var out = Data()
+        guard n > 0 else { return Data() }
+        if pending.count - pendingOffset >= n {
+            let start = pending.startIndex + pendingOffset
+            let out = Data(pending[start..<(start + n)])
+            pendingOffset += n
+            compactPendingIfNeeded()
+            return out
+        }
+        var out = Data(capacity: n)
         while out.count < n {
-            if !pending.isEmpty {
-                let need = n - out.count
-                let take = min(pending.count, need)
-                out.append(pending.prefix(take))
-                pending.removeFirst(take)
+            let avail = pending.count - pendingOffset
+            if avail > 0 {
+                let take = min(avail, n - out.count)
+                let start = pending.startIndex + pendingOffset
+                out.append(pending[start..<(start + take)])
+                pendingOffset += take
+                compactPendingIfNeeded()
                 continue
             }
             guard let chunk = try await receiveRaw() else { throw GatewayError.closed }
-            pending.append(chunk)
+            if pendingOffset == pending.count {
+                pending = chunk
+                pendingOffset = 0
+            } else {
+                pending.append(chunk)
+            }
         }
         return out
     }
 
     private func receiveRaw() async throws -> Data? {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data?, Error>) in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { data, _, isComplete, err in
                 if let err = err { cont.resume(throwing: GatewayError.connect(err.localizedDescription)); return }
                 if let data = data, !data.isEmpty { cont.resume(returning: data); return }
                 cont.resume(returning: isComplete ? nil : nil)

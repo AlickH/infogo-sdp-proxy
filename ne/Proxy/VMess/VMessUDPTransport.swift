@@ -24,6 +24,8 @@ import Foundation
 /// inbound 在单包约 9.2KB 以上时不回程（服务端日志显示已收到并匹配 DIRECT），
 /// 所以自检只承诺验收要求的 32/1200/8192B，更大的包要按实际服务端能力验证。
 final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let maxQueuedReplies = 1024
+
     private let stream: ProxyStream
     private let requestKey: Data
     private let requestNonce: Data
@@ -33,16 +35,21 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let targetHost: String
     private let targetPort: UInt16
     private let targetAddress: String
-    private let responseKey: Data
-    private let responseNonce: Data
+    private let requestSymKey: SymmetricKey?
+    private let responseSymKey: SymmetricKey?
     private let readQueue: DispatchQueue
+
+    private let sendLock = NSLock()
+    private var writeNonce: VMessNonce
 
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [Data] = []
+    private var repliesHead = 0
     private var closed = false
-    private var writeCounter: UInt16 = 0
-    private var readCounter: UInt16 = 0
+    private var readNonce: VMessNonce
+    private var rxBuffer = Data()
+    private var rxOffset = 0
     private var responseHeaderRead = false
 
     init(tunnel: VMessDialer.Tunnel, targetHost: String, targetPort: UInt16) {
@@ -56,13 +63,24 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.targetPort = targetPort
         self.targetAddress = targetHost.contains(":")
             ? "[\(targetHost)]:\(targetPort)" : "\(targetHost):\(targetPort)"
+        let respKey: Data
+        let respNonce: Data
         if tunnel.legacyHeader {
-            self.responseKey = Data(Insecure.MD5.hash(data: tunnel.requestKey))
-            self.responseNonce = Data(Insecure.MD5.hash(data: tunnel.requestNonce))
+            respKey = Data(Insecure.MD5.hash(data: tunnel.requestKey))
+            respNonce = Data(Insecure.MD5.hash(data: tunnel.requestNonce))
         } else {
-            self.responseKey = Data(SHA256.hash(data: tunnel.requestKey)).prefix(16)
-            self.responseNonce = Data(SHA256.hash(data: tunnel.requestNonce)).prefix(16)
+            respKey = Data(SHA256.hash(data: tunnel.requestKey)).prefix(16)
+            respNonce = Data(SHA256.hash(data: tunnel.requestNonce)).prefix(16)
         }
+        if let cipher = tunnel.security.dataCipher {
+            self.requestSymKey = VMessCrypto.dataSymmetricKey(cipher, key: tunnel.requestKey)
+            self.responseSymKey = VMessCrypto.dataSymmetricKey(cipher, key: respKey)
+        } else {
+            self.requestSymKey = nil
+            self.responseSymKey = nil
+        }
+        self.writeNonce = VMessNonce(tunnel.requestNonce)
+        self.readNonce = VMessNonce(respNonce)
         self.readQueue = DispatchQueue(label: "vmess.udp.read")
         stream.onFailure = { [weak self] _ in self?.close() }
         readNextRecord()
@@ -78,34 +96,38 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
             return DialerError.badConfig(
                 "vmess CommandUDP 的目标固定为 \(targetAddress)，不接受 \(host):\(port)")
         }
-        var wire = Data()
-        if let cipher = security.dataCipher {
+        let wire: Data
+        if let cipher = security.dataCipher, let symKey = requestSymKey {
             guard payload.count <= 65535 - 16 else {
                 return DialerError.badConfig(
                     "vmess UDP 单包 \(payload.count)B 超过记录长度上限 65519B")
             }
-            lock.lock()
-            let counter = writeCounter
-            writeCounter &+= 1
-            lock.unlock()
+            let sealedLen = payload.count + 16
+            var buf = Data(capacity: 2 + sealedLen)
+            appendUInt16BE(&buf, UInt16(sealedLen))
+            sendLock.lock()
             do {
-                let sealed = try VMessCrypto.seal(
-                    cipher, key: requestKey,
-                    nonce: VMessCrypto.recordNonce(requestNonce, counter: counter),
-                    plaintext: payload)
-                appendUInt16BE(&wire, UInt16(sealed.count))
-                wire.append(sealed)
+                try VMessCrypto.seal(
+                    cipher, key: symKey,
+                    nonce: &writeNonce,
+                    plaintext: payload,
+                    into: &buf)
+                sendLock.unlock()
             } catch {
+                sendLock.unlock()
                 return DialerError.transport("vmess UDP 加密失败：\(error)")
             }
+            wire = buf
         } else {
             // sing-vmess 的 chunk reader 把 0 长度当 EOF，空数据报会把连接读死。
             guard !payload.isEmpty, payload.count <= 65535 else {
                 return DialerError.badConfig(
                     "vmess UDP（cipher=none）不能承载空数据报，单包最多 65535B")
             }
-            appendUInt16BE(&wire, UInt16(payload.count))
-            wire.append(payload)
+            var buf = Data(capacity: 2 + payload.count)
+            appendUInt16BE(&buf, UInt16(payload.count))
+            buf.append(payload)
+            wire = buf
         }
         stream.send(wire) { [weak self] error in
             if error != nil { self?.close() }
@@ -117,8 +139,17 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
         semaphore.wait()
         lock.lock()
         defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return (replies.removeFirst(), targetAddress)
+        guard repliesHead < replies.count else { return nil }
+        let payload = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return (payload, targetAddress)
     }
 
     func close() {
@@ -140,7 +171,7 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private func readNextRecord() {
         if isClosed { return }
         if responseHeaderRead {
-            readLength()
+            readChunk()
             return
         }
         VMessResponseHeader.read(stream: stream, requestKey: requestKey,
@@ -155,72 +186,97 @@ final class VMessCommandUDPTransport: UDPFlowTransport, @unchecked Sendable {
                     self.close()
                 case .success(.ok):
                     self.responseHeaderRead = true
-                    self.readLength()
+                    self.readChunk()
                 }
             }
         }
     }
 
-    private func readLength() {
+    private func readChunk() {
         if isClosed { return }
-        StreamRead.exactly(stream: stream, 2) { [weak self] result in
+        stream.receive(maximumLength: 262_144) { [weak self] data, eof, error in
             guard let self else { return }
             self.readQueue.async {
                 guard !self.isClosed else { return }
-                switch result {
-                case .failure, .success(.none):
-                    self.close()
-                case .success(.some(let bytes)):
-                    let length = Int(bytes[bytes.startIndex]) << 8
-                        | Int(bytes[bytes.startIndex + 1])
-                    if length == 0 {
-                        self.close()
-                        return
-                    }
-                    if self.security.dataCipher == nil {
-                        // none：长度就是明文长度。
-                        self.readPayload(length: length)
+                if let data, !data.isEmpty {
+                    if self.rxOffset == self.rxBuffer.count {
+                        self.rxBuffer = data
+                        self.rxOffset = 0
                     } else {
-                        // AEAD：长度 = 明文长度 + 16 字节 tag（允许 length == 16 的 0B 明文块）。
-                        guard length >= 16, length <= 65535 else {
-                            self.close(); return
-                        }
-                        self.readPayload(length: length)
+                        self.rxBuffer.append(data)
                     }
                 }
-            }
-        }
-    }
 
-    private func readPayload(length: Int) {
-        if isClosed { return }
-        StreamRead.exactly(stream: stream, length) { [weak self] result in
-            guard let self else { return }
-            self.readQueue.async {
-                guard !self.isClosed else { return }
-                switch result {
-                case .failure, .success(.none):
-                    self.close()
-                case .success(.some(let sealed)):
-                    var payload = sealed
-                    if let cipher = self.security.dataCipher {
+                var batch: [Data] = []
+                var shouldClose = false
+                let cipher = self.security.dataCipher
+
+                while self.rxBuffer.count - self.rxOffset >= 2 {
+                    let b = self.rxBuffer.startIndex + self.rxOffset
+                    let length = Int(self.rxBuffer[b]) << 8 | Int(self.rxBuffer[b + 1])
+                    if length == 0 {
+                        shouldClose = true
+                        break
+                    }
+                    if cipher != nil, (length < 16 || length > 65535) {
+                        shouldClose = true
+                        break
+                    }
+                    guard self.rxBuffer.count - self.rxOffset >= 2 + length else { break }
+                    let recordStart = b + 2
+                    let record = self.rxBuffer[recordStart..<(recordStart + length)]
+                    self.rxOffset += 2 + length
+                    if let cipher, let symKey = self.responseSymKey {
                         do {
-                            let nonce = VMessCrypto.recordNonce(
-                                self.responseNonce, counter: self.readCounter)
-                            self.readCounter &+= 1
-                            payload = try VMessCrypto.open(
-                                cipher, key: self.responseKey,
-                                nonce: nonce, sealed: sealed)
+                            let plain = try VMessCrypto.open(
+                                cipher, key: symKey,
+                                nonce: &self.readNonce, sealed: record)
+                            batch.append(plain)
                         } catch {
-                            self.close(); return
+                            shouldClose = true
+                            break
+                        }
+                    } else {
+                        batch.append(Data(record))
+                    }
+                }
+
+                if self.rxOffset == self.rxBuffer.count {
+                    self.rxBuffer.removeAll(keepingCapacity: true)
+                    self.rxOffset = 0
+                } else if self.rxOffset >= 65536 && self.rxOffset * 2 >= self.rxBuffer.count {
+                    self.rxBuffer.removeFirst(self.rxOffset)
+                    self.rxOffset = 0
+                }
+
+                if !batch.isEmpty {
+                    var signals = 0
+                    self.lock.lock()
+                    if !self.closed {
+                        for payload in batch {
+                            if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                                self.repliesHead += 1
+                            } else {
+                                signals += 1
+                            }
+                            self.replies.append(payload)
+                        }
+                        if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                            self.replies.removeFirst(self.repliesHead)
+                            self.repliesHead = 0
                         }
                     }
-                    self.lock.lock()
-                    self.replies.append(payload)
                     self.lock.unlock()
-                    self.semaphore.signal()
-                    self.readLength()
+                    for _ in 0..<signals {
+                        self.semaphore.signal()
+                    }
                 }
+
+                if shouldClose || error != nil || eof {
+                    self.close()
+                    return
+                }
+                self.readChunk()
             }
         }
     }

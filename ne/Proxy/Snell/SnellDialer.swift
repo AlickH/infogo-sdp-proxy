@@ -95,12 +95,18 @@ private enum SnellAEAD {
         switch self {
         case .aes(let key):
             let box = try AES.GCM.seal(plaintext, using: key,
-                                       nonce: try AES.GCM.Nonce(data: Data(nonce)))
-            return Data(box.ciphertext) + Data(box.tag)
+                                       nonce: try AES.GCM.Nonce(data: nonce))
+            var out = Data(capacity: box.ciphertext.count + box.tag.count)
+            out.append(box.ciphertext)
+            out.append(box.tag)
+            return out
         case .chacha(let key):
             let box = try ChaChaPoly.seal(plaintext, using: key,
-                                          nonce: try ChaChaPoly.Nonce(data: Data(nonce)))
-            return Data(box.ciphertext) + Data(box.tag)
+                                          nonce: try ChaChaPoly.Nonce(data: nonce))
+            var out = Data(capacity: box.ciphertext.count + box.tag.count)
+            out.append(box.ciphertext)
+            out.append(box.tag)
+            return out
         }
     }
 
@@ -108,18 +114,19 @@ private enum SnellAEAD {
         guard ciphertext.count >= 16 else {
             throw SnellError.protocolError("AEAD 块过短")
         }
-        let body = ciphertext.prefix(ciphertext.count - 16)
-        let tag = ciphertext.suffix(16)
+        let split = ciphertext.endIndex - 16
+        let body = ciphertext[ciphertext.startIndex..<split]
+        let tag = ciphertext[split..<ciphertext.endIndex]
         switch self {
         case .aes(let key):
             let box = try AES.GCM.SealedBox(
-                nonce: try AES.GCM.Nonce(data: Data(nonce)),
-                ciphertext: Data(body), tag: Data(tag))
+                nonce: try AES.GCM.Nonce(data: nonce),
+                ciphertext: body, tag: tag)
             return try AES.GCM.open(box, using: key)
         case .chacha(let key):
             let box = try ChaChaPoly.SealedBox(
-                nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
-                ciphertext: Data(body), tag: Data(tag))
+                nonce: try ChaChaPoly.Nonce(data: nonce),
+                ciphertext: body, tag: tag)
             return try ChaChaPoly.open(box, using: key)
         }
     }
@@ -207,6 +214,7 @@ private final class SnellObfs {
     private var firstWrite = true
     private var firstRead = true
     private var inbound = Data()
+    private var inboundOffset = 0
     private var firstResponseHeader = Data()
 
     init(mode: Mode, host: String, port: UInt16, conn: SnellTransport) {
@@ -246,7 +254,7 @@ private final class SnellObfs {
     }
 
     func read(max: Int) throws -> Data {
-        while inbound.isEmpty {
+        while inboundOffset == inbound.count {
             if firstRead {
                 firstRead = false
                 try readFirstResponse()
@@ -254,10 +262,34 @@ private final class SnellObfs {
                 try readNextRecord()
             }
         }
-        let take = min(max, inbound.count)
-        let out = Data(inbound.prefix(take))
-        inbound.removeFirst(take)
+        let avail = inbound.count - inboundOffset
+        if inboundOffset == 0 && avail <= max {
+            let out = inbound
+            inbound = Data()
+            return out
+        }
+        let take = min(max, avail)
+        let start = inbound.startIndex + inboundOffset
+        let out = Data(inbound[start..<(start + take)])
+        inboundOffset += take
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
         return out
+    }
+
+    private func appendInbound(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        if inboundOffset == inbound.count {
+            inbound = chunk
+            inboundOffset = 0
+        } else {
+            inbound.append(chunk)
+        }
     }
 
     private func readFirstResponse() throws {
@@ -267,7 +299,9 @@ private final class SnellObfs {
                 let chunk = try readRaw(max: 4096)
                 firstResponseHeader.append(chunk)
                 if let range = firstResponseHeader.range(of: Data("\r\n\r\n".utf8)) {
-                    inbound.append(firstResponseHeader.suffix(from: range.upperBound))
+                    let tail = Data(firstResponseHeader.suffix(from: range.upperBound))
+                    firstResponseHeader.removeAll(keepingCapacity: false)
+                    appendInbound(tail)
                     return
                 }
                 if firstResponseHeader.count > 64 * 1024 {
@@ -277,14 +311,14 @@ private final class SnellObfs {
         case .tls:
             _ = try readExactlyRaw(105)          // 假 ServerHello
             let length = try readLengthPrefix()
-            inbound.append(try readExactlyRaw(length))
+            appendInbound(try readExactlyRaw(length))
         }
     }
 
     private func readNextRecord() throws {
         switch mode {
         case .http:
-            inbound.append(try readRaw(max: 64 * 1024))
+            appendInbound(try readRaw(max: 256 * 1024))
         case .tls:
             let header = try readExactlyRaw(3)
             guard header.count == 3, header[header.startIndex] == 0x17,
@@ -292,7 +326,7 @@ private final class SnellObfs {
                 throw SnellError.protocolError("obfs tls 记录头无效")
             }
             let length = try readLengthPrefix()
-            inbound.append(try readExactlyRaw(length))
+            appendInbound(try readExactlyRaw(length))
         }
     }
 
@@ -804,7 +838,7 @@ final class SnellConnection: @unchecked Sendable {
             snellIncrementNonce(&sendNonce)
         }
 
-        var body = Data()
+        var body = Data(capacity: (includeSalt ? sendSalt.count : 0) + headerCipher.count + padding + payloadCipher.count)
         if includeSalt {
             body.append(sendSalt)
         }
@@ -821,14 +855,16 @@ final class SnellConnection: @unchecked Sendable {
     private func legacySealed(_ payload: Data) throws -> Data {
         guard !payload.isEmpty else { return Data() }
         guard let aead = sendAEAD else { throw SnellError.transport("尚未初始化发送密钥") }
-        var out = Data()
+        let chunks = (payload.count + 0x3fff - 1) / 0x3fff
+        var out = Data(capacity: payload.count + chunks * 34)
         var offset = 0
         while offset < payload.count {
             let take = min(payload.count - offset, 0x3fff)
-            let length = [UInt8((take >> 8) & 0xff), UInt8(take & 0xff)]
-            out.append(try aead.seal(Data(length), nonce: sendNonce))
+            let length = Data([UInt8((take >> 8) & 0xff), UInt8(take & 0xff)])
+            out.append(try aead.seal(length, nonce: sendNonce))
             snellIncrementNonce(&sendNonce)
-            let slice = payload.subdata(in: (payload.startIndex + offset)..<(payload.startIndex + offset + take))
+            let start = payload.startIndex + offset
+            let slice = payload[start..<(start + take)]
             out.append(try aead.seal(slice, nonce: sendNonce))
             snellIncrementNonce(&sendNonce)
             offset += take
@@ -852,8 +888,9 @@ final class SnellConnection: @unchecked Sendable {
                     out.reserveCapacity(payload.count + frames * 40)
                     while offset < payload.count {
                         let take = min(payload.count - offset, chunkLimit)
-                        let slice = payload[(payload.startIndex + offset)..<(payload.startIndex + offset + take)]
-                        out.append(try v4Frame(payload: Data(slice), padding: 0, includeSalt: false))
+                        let start = payload.startIndex + offset
+                        let slice = payload[start..<(start + take)]
+                        out.append(try v4Frame(payload: slice, padding: 0, includeSalt: false))
                         offset += take
                     }
                     try sendRaw(out)
@@ -1207,75 +1244,86 @@ final class SnellBox<T>: @unchecked Sendable {
 /// 地址格式是 Snell 自己的一套，不是 SOCKS5。
 enum SnellUDPFrame {
     static func encode(host: String, port: UInt16, payload: Data) -> Data? {
-        var out = Data([0x01])
         var v4 = in_addr()
         var v6 = in6_addr()
+        var out: Data
         if inet_pton(AF_INET, host, &v4) == 1 {
-            out.append(contentsOf: [0x00, 0x04])
+            let total = 9 + payload.count
+            guard total <= 0x3fff else { return nil }
+            out = Data(capacity: total)
+            out.append(0x01)
+            out.append(0x00)
+            out.append(0x04)
             withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
         } else if inet_pton(AF_INET6, host, &v6) == 1 {
-            out.append(contentsOf: [0x00, 0x06])
+            let total = 21 + payload.count
+            guard total <= 0x3fff else { return nil }
+            out = Data(capacity: total)
+            out.append(0x01)
+            out.append(0x00)
+            out.append(0x06)
             withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
         } else {
-            let bytes = Array(host.utf8)
-            guard !bytes.isEmpty, bytes.count <= 255 else { return nil }
-            out.append(UInt8(bytes.count))
-            out.append(contentsOf: bytes)
+            let hostUTF8 = host.utf8
+            let hostLen = hostUTF8.count
+            guard hostLen > 0, hostLen <= 255 else { return nil }
+            let total = 4 + hostLen + payload.count
+            guard total <= 0x3fff else { return nil }
+            out = Data(capacity: total)
+            out.append(0x01)
+            out.append(UInt8(hostLen))
+            out.append(contentsOf: hostUTF8)
         }
         out.append(UInt8(port >> 8))
         out.append(UInt8(port & 0xff))
         out.append(payload)
-        // Snell 单帧上限 0x3fff（UDP 数据报不能跨帧）
-        guard out.count <= 0x3fff else { return nil }
         return out
     }
 
     static func decode(_ frame: Data) -> (payload: Data, address: String)? {
-        guard let first = frame.first, frame.count >= 3 else { return nil }
-        var offset: Int
-        var host: String
+        guard frame.count >= 3 else { return nil }
+        let b = frame.startIndex
+        let first = frame[b]
+        let offset: Int
+        let address: String
         switch first {
         case 4:
             guard frame.count >= 1 + 4 + 2 else { return nil }
-            var addr = in_addr()
-            let bytes = [UInt8](frame[1..<5])
-            withUnsafeMutableBytes(of: &addr) { raw in
-                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
-            }
-            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
-                return nil
-            }
-            host = String(cString: buf)
-            offset = 5
+            let port = UInt16(frame[b + 5]) << 8 | UInt16(frame[b + 6])
+            address = "\(frame[b + 1]).\(frame[b + 2]).\(frame[b + 3]).\(frame[b + 4]):\(port)"
+            offset = 7
         case 6:
             guard frame.count >= 1 + 16 + 2 else { return nil }
             var addr = in6_addr()
-            let bytes = [UInt8](frame[1..<17])
-            withUnsafeMutableBytes(of: &addr) { raw in
-                bytes.withUnsafeBytes { raw.copyMemory(from: $0) }
+            frame.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = withUnsafeMutableBytes(of: &addr) { dst in
+                    memcpy(dst.baseAddress!, base.advanced(by: 1), 16)
+                }
             }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             guard inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil else {
                 return nil
             }
-            host = String(cString: buf)
-            offset = 17
+            let host = String(cString: buf)
+            let port = UInt16(frame[b + 17]) << 8 | UInt16(frame[b + 18])
+            address = "[\(host)]:\(port)"
+            offset = 19
         default:
             return nil
         }
-        let port = UInt16(frame[offset]) << 8 | UInt16(frame[offset + 1])
-        offset += 2
-        let address = host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)"
-        return (Data(frame[offset...]), address)
+        return (Data(frame[(b + offset)...]), address)
     }
 }
 
 /// 把一条 Snell UDP-over-TCP（CommandUDP）会话包装成 UDPFlowTransport。
 final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let maxQueuedReplies = 1024
+
     private let connection: SnellConnection
     private let lock = NSCondition()
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private var readyReceived = false
     private var readyOK = false
     private var failure: Error?
@@ -1363,14 +1411,22 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     func receive() -> (payload: Data, address: String)? {
         lock.lock()
-        while replies.isEmpty && failure == nil && !closed {
+        while repliesHead == replies.count && failure == nil && !closed {
             lock.wait()
         }
-        if replies.isEmpty {
+        if repliesHead == replies.count {
             lock.unlock()
             return nil
         }
-        let reply = replies.removeFirst()
+        let reply = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
         lock.unlock()
         return reply
     }
@@ -1385,6 +1441,17 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
         lock.broadcast()
         lock.unlock()
         connection.cancel()
+    }
+
+    private func enqueueReplyLocked(_ reply: (payload: Data, address: String)) {
+        if replies.count - repliesHead >= Self.maxQueuedReplies {
+            repliesHead += 1
+        }
+        replies.append(reply)
+        if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
     }
 
     private func handle(_ frame: Data) {
@@ -1414,8 +1481,8 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 return
             }
             readyOK = true
-            if frame.count > 1, let reply = SnellUDPFrame.decode(Data(frame.dropFirst())) {
-                replies.append(reply)
+            if frame.count > 1, let reply = SnellUDPFrame.decode(frame.dropFirst()) {
+                enqueueReplyLocked(reply)
             }
             lock.broadcast()
             lock.unlock()
@@ -1424,8 +1491,8 @@ final class SnellUDPTransport: UDPFlowTransport, @unchecked Sendable {
         lock.unlock()
         guard let reply = SnellUDPFrame.decode(frame) else { return }
         lock.lock()
-        replies.append(reply)
-        lock.broadcast()
+        enqueueReplyLocked(reply)
+        lock.signal()
         lock.unlock()
     }
 
