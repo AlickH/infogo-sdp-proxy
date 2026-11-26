@@ -19,6 +19,8 @@ import Darwin
 /// `poll` 跑在 Swift 的协作线程池之外（`queue.async`），不会占住 actor。
 final class MITMTLSStream: @unchecked Sendable {
     private let connection: UnsafeMutableRawPointer
+    /// 强引用 MITMServer 的宿主（MITMRuntime），保证在途 TLS 连接关闭前不会调用 MITMTLSFreeServer。
+    private let serverOwner: AnyObject?
     private let fd: Int32
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "mitm.tls.stream", attributes: .concurrent)
@@ -26,8 +28,10 @@ final class MITMTLSStream: @unchecked Sendable {
     private let cancelled = MITMOnceFlag()
     private let closedWrite = MITMOnceFlag()
 
-    init(connection: UnsafeMutableRawPointer, fd: Int32, timeout: TimeInterval = 30) {
+    init(connection: UnsafeMutableRawPointer, fd: Int32, timeout: TimeInterval = 30,
+         serverOwner: AnyObject? = nil) {
         self.connection = connection
+        self.serverOwner = serverOwner
         self.fd = fd
         self.timeout = timeout
     }

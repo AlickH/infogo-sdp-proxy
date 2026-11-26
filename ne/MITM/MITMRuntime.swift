@@ -386,6 +386,7 @@ final class MITMRuntime: @unchecked Sendable {
             host: host,
             port: port,
             tlsServer: tlsServer,
+            tlsServerOwner: self,
             store: transactions,
             bodyStore: capture.1,
             headerStore: capture.2,

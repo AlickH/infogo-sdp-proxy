@@ -23,6 +23,10 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// 上次应用的每节点配置，用于识别需要重建的 WG 节点。
     var lastEngineConfigs: [String: [String: Any]] = [:]
     var heartbeatTimer: DispatchSourceTimer?
+    /// 保护定时器、停止标志与通知观察者的生命周期锁，防止 stopTunnel 与异步回调竞态。
+    let lifecycleLock = NSLock()
+    var isStopped = false
+    var providerRefreshObserver: NSObjectProtocol?
     var pathMonitor: NWPathMonitor?
     var lastPathKey = ""
     var diagTimer: DispatchSourceTimer?
@@ -111,6 +115,9 @@ final class MergedProvider: NEPacketTunnelProvider {
     override func startTunnel(options: [String: NSObject]? = nil,
                               completionHandler: @escaping (Error?) -> Void) {
         Self.installExitDiagnostics()
+        lifecycleLock.lock()
+        isStopped = false
+        lifecycleLock.unlock()
         // 直连出口/DNS 上游要绑物理网卡。必须在建隧道之前解析：
         // 隧道一起来，全局 IPv4 主接口可能就变成 utun 了。
         PhysicalPath.shared.start()
@@ -315,24 +322,25 @@ final class MergedProvider: NEPacketTunnelProvider {
            let stamp = attrs[.modificationDate] as? Date {
             lastConfigStamp = stamp
         }
-        heartbeatTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        heartbeatTimer?.schedule(deadline: .now(), repeating: 1)
-        heartbeatTimer?.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.consumeConfigIfChanged()
-        }
-        // 注意：不在这里 resume。必须等首次 setTunnelNetworkSettings 和
-        // 引擎启动完成后再开心跳，否则首轮热应用会和初始设置并发下发。
+        // 注意：heartbeatTimer 推迟到首次 setTunnelNetworkSettings 和引擎启动完成后
+        // 再创建并立刻 resume，避免启动失败或提前 stopTunnel 时释放仍处于挂起态的
+        // DispatchSourceTimer 触发 libdispatch SIGTRAP 崩溃。
 
         diagTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         diagTimer?.schedule(deadline: .now() + 2, repeating: 2)
-        NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: .neProvidersRefreshed, object: nil, queue: nil) { [weak self] _ in
                 guard let self else { return }
                 // 清掉输入指纹，强制下一轮重建规则表
                 self.lastRuleInputs = ""
                 self.refreshRuleTable()
             }
+        lifecycleLock.lock()
+        if let oldObs = providerRefreshObserver {
+            NotificationCenter.default.removeObserver(oldObs)
+        }
+        providerRefreshObserver = observer
+        lifecycleLock.unlock()
         diagTimer?.setEventHandler { [weak self] in
             guard let self else { return }
             self.publishState()
@@ -373,6 +381,13 @@ final class MergedProvider: NEPacketTunnelProvider {
         let fingerprint = networkFingerprint(d, cfg: cfg)
         setTunnelNetworkSettings(settings) { [weak self] error in
             guard let self = self else { return }
+            self.lifecycleLock.lock()
+            let alreadyStopped = self.isStopped
+            self.lifecycleLock.unlock()
+            if alreadyStopped {
+                completionHandler(error)
+                return
+            }
             if let error = error {
                 Diag.log("merged", "应用网络设置失败: \(error.localizedDescription)")
                 completionHandler(error)
@@ -395,7 +410,7 @@ final class MergedProvider: NEPacketTunnelProvider {
                              engineList.map { "\($0.name)=\($0.routes.count)路由" }
                                  .joined(separator: " "))
                 }
-                self.heartbeatTimer?.resume()
+                self.startHeartbeatTimerIfActive()
                 completionHandler(startError)
             }
         }
@@ -653,6 +668,10 @@ final class MergedProvider: NEPacketTunnelProvider {
 
         group.notify(queue: .global(qos: .userInitiated)) { [weak self] in
             guard let self else { completion("error:released"); return }
+            self.lifecycleLock.lock()
+            let alreadyStopped = self.isStopped
+            self.lifecycleLock.unlock()
+            guard !alreadyStopped else { completion("error:stopped"); return }
             let settings = d.buildSettings(takeover: Self.takeoverMode(cfg))
             self.applyRuntimeProxy(to: settings, cfg: cfg)
             let fingerprint = self.networkFingerprint(d, cfg: cfg)
@@ -666,6 +685,10 @@ final class MergedProvider: NEPacketTunnelProvider {
                 return
             }
             self.setTunnelNetworkSettings(settings) { error in
+                self.lifecycleLock.lock()
+                let stoppedNow = self.isStopped
+                self.lifecycleLock.unlock()
+                guard !stoppedNow else { completion("error:stopped"); return }
                 if let error {
                     Diag.log("merged", "热更新：应用网络设置失败 \(error.localizedDescription)")
                     completion("error:settings")
@@ -681,19 +704,42 @@ final class MergedProvider: NEPacketTunnelProvider {
         }
     }
 
-
+    /// 仅在隧道仍处于活动态时创建并立即启动配置监控定时器，杜绝挂起态取消崩溃。
+    private func startHeartbeatTimerIfActive() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
+        guard !isStopped, heartbeatTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.consumeConfigIfChanged()
+        }
+        heartbeatTimer = timer
+        timer.resume()
+    }
 
     override func stopTunnel(with reason: NEProviderStopReason,
                              completionHandler: @escaping () -> Void) {
+        lifecycleLock.lock()
+        isStopped = true
+        let hb = heartbeatTimer
+        heartbeatTimer = nil
+        let diag = diagTimer
+        diagTimer = nil
+        let obs = providerRefreshObserver
+        providerRefreshObserver = nil
+        lifecycleLock.unlock()
+
+        hb?.cancel()
+        diag?.cancel()
+        if let obs { NotificationCenter.default.removeObserver(obs) }
+
         dispatcher?.stopDNS()
         Diag.log("merged", "停止 reason=\(String(describing: reason))")
         Diag.flush()
-        heartbeatTimer?.cancel()
-        heartbeatTimer = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-        diagTimer?.cancel()
-        diagTimer = nil
         dispatcher?.stop()
         dispatcher = nil
         drainLock.lock()
@@ -701,7 +747,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         drainingEngines = []
         drainLock.unlock()
         for engine in draining { engine.stop() }
+        LocalProxyServer.shared.setMITMRuntime(nil)
         LocalProxyServer.shared.stop()
+        streamEngine?.setMITMRuntime(nil)
+        mitmRuntime = nil
+        _ = pcapSink.stop()
         // 一个入口统一取消四个刷新器的 timer。
         refresherScheduler.stop()
         // 解析器持有 profile 与引擎；隧道停止后不应再被拨号路径使用。

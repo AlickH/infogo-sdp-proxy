@@ -28,9 +28,10 @@ enum MITMInterceptor {
         /// 连接目标（fake-IP 反查出的域名，或 SOCKS 请求里的域名）。
         let host: String
         let port: UInt16
-        /// `MITMTLSCreateServer` 创建的服务端句柄；生命周期由调用方持有，
-        /// 本函数不释放。
+        /// `MITMTLSCreateServer` 创建的服务端句柄；由 `tlsServerOwner` 强引用保活，
+        /// 避免热更新替换 MITMRuntime 时在途握手/连接发生野指针崩溃。
         let tlsServer: UnsafeMutableRawPointer
+        var tlsServerOwner: AnyObject? = nil
         /// 事务记录；nil 表示不记录。
         let store: TransactionStore?
         /// body/头抓取；nil 表示不抓。
@@ -91,8 +92,9 @@ enum MITMInterceptor {
         let alpn = MITMTLSConnectionALPN(connection) ?? "-"
         context.log("MITM \(sni):\(context.port) alpn=\(alpn)")
 
-        // 2. 客户端流：TLS 明文 → 引擎的闭包流。它持有 connection 的生命周期。
-        let clientStream = MITMTLSStream(connection: connection, fd: clientFD)
+        // 2. 客户端流：TLS 明文 → 引擎的闭包流。同时保活 connection 与 tlsServerOwner。
+        let clientStream = MITMTLSStream(connection: connection, fd: clientFD,
+                                         serverOwner: context.tlsServerOwner)
         let engineClient = clientStream.asEngineStream()
 
         // 3. 上游：拨号 → 在其上跑 TLS 客户端 → 转成引擎的闭包流。
