@@ -602,12 +602,15 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
 
     private var nextStreamID: UInt32 = 0
     private var streams: [UInt32: AnyTLSMuxStream] = [:]
+    private var rawRx = Data()
+    private var rawRxOffset = 0
     private var reading = false
     private var started = false
     private var lastActiveAt = DispatchTime.now().uptimeNanoseconds
 
     private static let maxStreams = 8
     private static let streamHighWatermark = 256 * 1024
+    private static let readChunkSize = 256 * 1024
 
     var alive: Bool {
         stateLock.lock(); defer { stateLock.unlock() }
@@ -670,7 +673,7 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
                     return
                 }
                 self.callbackQueue.async { completion(nil) }
-                self.work.async { self.readFrame() }
+                self.work.async { self.pumpRead() }
             }
         }
     }
@@ -721,14 +724,28 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
                 completion(DialerError.transport("anytls 流已关闭"))
                 return
             }
+            guard !data.isEmpty else { completion(nil); return }
+            let maxChunk = 32 * 1024
+            let chunks = (data.count + maxChunk - 1) / maxChunk
             var batch = Data()
-            var rest = data
-            while !rest.isEmpty {
-                let n = min(rest.count, 32 * 1024)
-                batch.append(Self.frame(cmd: 2, sid: sid, payload: Data(rest.prefix(n))))
-                rest.removeFirst(n)
+            batch.reserveCapacity(data.count + chunks * 7)
+            let s0 = UInt8((sid >> 24) & 0xff)
+            let s1 = UInt8((sid >> 16) & 0xff)
+            let s2 = UInt8((sid >> 8) & 0xff)
+            let s3 = UInt8(sid & 0xff)
+            var offset = 0
+            while offset < data.count {
+                let n = min(data.count - offset, maxChunk)
+                let start = data.startIndex + offset
+                offset += n
+                var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                    2, s0, s1, s2, s3,
+                    UInt8((n >> 8) & 0xff),
+                    UInt8(n & 0xff)
+                )
+                withUnsafeBytes(of: &hdr) { batch.append(contentsOf: $0) }
+                batch.append(data[start..<(start + n)])
             }
-            guard !batch.isEmpty else { completion(nil); return }
             self.conn.send(self.padding.shape(batch)) { err in
                 completion(err.map { DialerError.transport("anytls 发送失败：\($0)") })
             }
@@ -753,48 +770,77 @@ final class AnyTLSMultiplexSession: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    // MARK: - 收帧
+    // MARK: - 收帧（批量读取 + O(1) 游标解帧）
 
-    private func readFrame() {
+    private func pumpRead() {
         guard alive, !reading else { return }
         reading = true
-        StreamRead.exactly(stream: conn, 7) { [weak self] result in
+        conn.receive(maximumLength: Self.readChunkSize) { [weak self] data, isDone, error in
             guard let self else { return }
             self.work.async {
-                switch result {
-                case .failure(let e):
-                    self.reading = false
-                    self.failAll(e)
-                case .success(.none):
-                    self.reading = false
-                    self.failAll(DialerError.transport("anytls 连接已关闭"))
-                case .success(.some(let header)):
-                    let cmd = header[header.startIndex]
-                    let sid = UInt32(header[header.startIndex + 1]) << 24
-                        | UInt32(header[header.startIndex + 2]) << 16
-                        | UInt32(header[header.startIndex + 3]) << 8
-                        | UInt32(header[header.startIndex + 4])
-                    let length = Int(header[header.startIndex + 5]) << 8
-                        | Int(header[header.startIndex + 6])
-                    StreamRead.exactly(stream: self.conn, length) { [weak self] payloadResult in
-                        guard let self else { return }
-                        self.work.async {
-                            switch payloadResult {
-                            case .failure(let e):
-                                self.reading = false
-                                self.failAll(e)
-                            case .success(.none):
-                                self.reading = false
-                                self.failAll(DialerError.transport("anytls 帧被截断"))
-                            case .success(.some(let payload)):
-                                self.reading = false
-                                self.handle(cmd: cmd, sid: sid, payload: payload)
-                                self.readFrame()
-                            }
-                        }
+                self.reading = false
+                guard self.alive else { return }
+                if let error {
+                    self.failAll(error)
+                    return
+                }
+                if let data, !data.isEmpty {
+                    if self.rawRxOffset == self.rawRx.count {
+                        self.rawRx = data
+                        self.rawRxOffset = 0
+                    } else {
+                        self.rawRx.append(data)
                     }
                 }
+                self.drainFrames()
+                guard self.alive else { return }
+                if isDone {
+                    if self.rawRxOffset < self.rawRx.count {
+                        self.failAll(DialerError.transport("anytls 帧被截断"))
+                    } else {
+                        self.failAll(DialerError.transport("anytls 连接已关闭"))
+                    }
+                    return
+                }
+                self.pumpRead()
             }
+        }
+    }
+
+    private func drainFrames() {
+        while alive {
+            let available = rawRx.count - rawRxOffset
+            guard available >= 7 else { break }
+            let base = rawRx.startIndex + rawRxOffset
+            let cmd = rawRx[base]
+            let sid = UInt32(rawRx[base + 1]) << 24
+                | UInt32(rawRx[base + 2]) << 16
+                | UInt32(rawRx[base + 3]) << 8
+                | UInt32(rawRx[base + 4])
+            let length = Int(rawRx[base + 5]) << 8
+                | Int(rawRx[base + 6])
+            let frameSize = 7 + length
+            guard available >= frameSize else { break }
+            let payloadStart = base + 7
+            let payloadEnd = payloadStart + length
+            rawRxOffset += frameSize
+            if cmd == 2 {
+                if length > 0 {
+                    streams[sid]?.appendSlice(rawRx[payloadStart..<payloadEnd])
+                }
+            } else {
+                let payload = length > 0 ? Data(rawRx[payloadStart..<payloadEnd]) : Data()
+                handle(cmd: cmd, sid: sid, payload: payload)
+            }
+        }
+        if rawRxOffset == rawRx.count {
+            if !rawRx.isEmpty {
+                rawRx = Data()
+                rawRxOffset = 0
+            }
+        } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
+            rawRx.removeFirst(rawRxOffset)
+            rawRxOffset = 0
         }
     }
 
@@ -872,6 +918,7 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
     private let lock = NSLock()
 
     private var inbound = Data()
+    private var inboundOffset = 0
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -879,6 +926,8 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
     private var sendClosed = false
     private var closed = false
     private var onFailureStorage: ((Error) -> Void)?
+
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
 
     var onFailure: ((Error) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return onFailureStorage }
@@ -907,10 +956,8 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, maximumLength))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = consumeInboundLocked(maximumLength: max(1, maximumLength))
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -956,9 +1003,44 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
     }
 
     fileprivate func append(_ data: Data) {
+        guard !data.isEmpty else { return }
         lock.lock()
         guard !closed, failure == nil else { lock.unlock(); return }
-        inbound.append(data)
+        if inboundAvailable == 0, let completion = pendingReceive, data.count <= max(1, pendingMaximum) {
+            pendingReceive = nil
+            pendingMaximum = 0
+            lock.unlock()
+            completion(data, false, nil)
+            return
+        }
+        if inboundOffset == inbound.count {
+            inbound = data
+            inboundOffset = 0
+        } else {
+            inbound.append(data)
+        }
+        let delivered = takeDeliveryLocked()
+        lock.unlock()
+        if let delivered { delivered.completion(delivered.data, delivered.done, nil) }
+    }
+
+    fileprivate func appendSlice(_ slice: Data.SubSequence) {
+        guard !slice.isEmpty else { return }
+        lock.lock()
+        guard !closed, failure == nil else { lock.unlock(); return }
+        if inboundAvailable == 0, let completion = pendingReceive, slice.count <= max(1, pendingMaximum) {
+            pendingReceive = nil
+            pendingMaximum = 0
+            lock.unlock()
+            completion(Data(slice), false, nil)
+            return
+        }
+        if inboundOffset == inbound.count {
+            inbound = Data(slice)
+            inboundOffset = 0
+        } else {
+            inbound.append(contentsOf: slice)
+        }
         let delivered = takeDeliveryLocked()
         lock.unlock()
         if let delivered { delivered.completion(delivered.data, delivered.done, nil) }
@@ -985,12 +1067,30 @@ final class AnyTLSMuxStream: ProxyStream, @unchecked Sendable {
         handler?(error)
     }
 
+    private func consumeInboundLocked(maximumLength: Int) -> Data {
+        let n = min(inboundAvailable, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func takeDeliveryLocked() -> (completion: (Data?, Bool, Error?) -> Void, data: Data?, done: Bool)? {
         guard let completion = pendingReceive else { return nil }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundAvailable > 0 {
+            let chunk = consumeInboundLocked(maximumLength: max(1, pendingMaximum))
             pendingReceive = nil
             pendingMaximum = 0
             return (completion, chunk, false)
@@ -1101,6 +1201,7 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
     private var buffer = Data()
     private var requestSent = false
     private var closed = false
@@ -1158,8 +1259,17 @@ private final class AnyTLSUDPTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let item = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return item
     }
 
     func close() {
