@@ -105,26 +105,33 @@ final class MITMTLSStream: @unchecked Sendable {
     // MARK: - 内部
 
     private func writeAll(_ data: Data) throws {
-        var offset = 0
+        guard !data.isEmpty else { return }
         let deadline = Date().addingTimeInterval(timeout)
-        while offset < data.count {
-            lock.lock()
-            var written: UInt = 0
-            var error: NSError?
-            let chunk = data.subdata(in: offset..<data.count)
-            let status = MITMTLSWriteTry(connection, chunk, &written, &error)
-            lock.unlock()
-            switch status {
-            case .OK:
-                offset += Int(written)
-            case .wantRead:
-                try waitFD(wantWrite: false, deadline: deadline)
-            case .wantWrite:
-                try waitFD(wantWrite: true, deadline: deadline)
-            case .closed:
-                throw MITMStreamError.closed
-            default:
-                throw MITMStreamError.tls(error?.localizedDescription ?? "写失败")
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            let total = raw.count
+            var offset = 0
+            while offset < total {
+                // 单次写入上限 64 KiB，兼顾吞吐与读方向锁公平性。
+                let chunkLen = min(total - offset, 64 * 1024)
+                lock.lock()
+                var written: UInt = 0
+                var error: NSError?
+                let status = MITMTLSWriteBytesTry(
+                    connection, base.advanced(by: offset), UInt(chunkLen), &written, &error)
+                lock.unlock()
+                switch status {
+                case .OK:
+                    offset += Int(written)
+                case .wantRead:
+                    try waitFD(wantWrite: false, deadline: deadline)
+                case .wantWrite:
+                    try waitFD(wantWrite: true, deadline: deadline)
+                case .closed:
+                    throw MITMStreamError.closed
+                default:
+                    throw MITMStreamError.tls(error?.localizedDescription ?? "写失败")
+                }
             }
         }
     }

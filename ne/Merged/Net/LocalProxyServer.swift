@@ -95,9 +95,13 @@ final class LocalProxyServer: @unchecked Sendable {
 
     /// 更新设置；监听中且端口/绑定/认证变化时自动重启监听。
     func setLocalProxySettings(_ new: LocalProxySettings) {
+        let authHeader: String? = new.requiresAuth
+            ? "Basic " + Data("\(new.username):\(new.password)".utf8).base64EncodedString()
+            : nil
         lock.lock()
         let changed = new != settings
         settings = new
+        cachedBasicAuth = authHeader
         let wasRunning = running
         lock.unlock()
         guard changed else { return }
@@ -125,14 +129,18 @@ final class LocalProxyServer: @unchecked Sendable {
     var userAgentRules: [UserAgentRules.Rule]?
     /// 按需把域名解析成真实 IPv4，供 IP-CIDR/GEOIP 规则使用。
     var resolveDirect: ((String) -> UInt32?)?
-    struct ResolvedIP { let ip: UInt32; let at: Date }
+    struct ResolvedIP { let ip: UInt32; let atNs: UInt64 }
     var resolvedIPs: [String: ResolvedIP] = [:]
-    var resolvedMisses: [String: Date] = [:]
+    var resolvedMisses: [String: UInt64] = [:]
     let resolveLock = NSLock()
     /// 与 TUN 共用的 skip-proxy / 直连路由。命中后这条本地代理请求
     /// 直接走物理网卡，不交给隧道/代理规则。
     var skipProxy: [String] = []
     var directRoutes: [String] = []
+    /// 预编译 skip-proxy + directRoutes 索引，避免每条连接重解析 CIDR 与字符串。
+    var skipMatcher = SkipMatcher.empty
+    /// 缓存 Basic 认证期望值，避免每个 HTTP 请求重复做 Base64 编码。
+    var cachedBasicAuth: String?
 
     /// 注入当前生效的规则与 UA 规则。隧道重建时重新注入。
     /// MITM 运行时（与 TUN 入口共用同一个实例，见 MergedProvider）。
@@ -147,11 +155,13 @@ final class LocalProxyServer: @unchecked Sendable {
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
                    resolveDirect: ((String) -> UInt32?)? = nil) {
+        let compiledSkip = SkipMatcher(skipProxy: skipProxy, directRoutes: directRoutes)
         lock.lock()
         self.ruleEngine = ruleEngine
         self.userAgentRules = uaRules
         self.skipProxy = skipProxy
         self.directRoutes = directRoutes
+        self.skipMatcher = compiledSkip
         self.resolveDirect = resolveDirect
         lock.unlock()
     }
@@ -163,19 +173,30 @@ final class LocalProxyServer: @unchecked Sendable {
         ("HTTP/1.1 407 Proxy Authentication Required\r\n"
          + "Proxy-Authenticate: Basic realm=\"SDP\"\r\n"
          + "Content-Length: 0\r\nConnection: close\r\n\r\n").utf8)
+    static let httpHeaderSeparator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+    static let http200Established = Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
+    static let http400BadRequest = Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8)
 
     /// 配置了凭据就校验 `Proxy-Authorization: Basic ...`。
     func authorizedHTTP(_ lines: [String]) -> Bool {
-        let box = settingsSnapshot()
-        guard box.requiresAuth else { return true }
-        let expected = "Basic " + Data("\(box.username):\(box.password)".utf8)
-            .base64EncodedString()
+        let expected: String?
+        lock.lock()
+        if !settings.requiresAuth {
+            lock.unlock()
+            return true
+        }
+        if let cached = cachedBasicAuth {
+            expected = cached
+        } else {
+            let computed = "Basic " + Data("\(settings.username):\(settings.password)".utf8)
+                .base64EncodedString()
+            cachedBasicAuth = computed
+            expected = computed
+        }
+        lock.unlock()
+        guard let expected else { return true }
         for line in lines {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            guard name == "proxy-authorization" else { continue }
-            let value = line[line.index(after: colon)...]
-                .trimmingCharacters(in: .whitespaces)
+            guard let value = Self.asciiHeaderValue(line, lowerName: "proxy-authorization") else { continue }
             return value == expected
         }
         return false
@@ -285,10 +306,9 @@ final class LocalProxyServer: @unchecked Sendable {
                 // readHTTPHeaders 可能把紧跟头部的请求体也读进来（POST
                 // 常见：headers + body 在同一个 TCP 段）。必须先把它
                 // 原样转给上游，否则上游只收到头、body 永久丢失。
-                let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
                 let headerData: Data
                 let earlyBody: Data
-                if let range = head.range(of: separator) {
+                if let range = head.range(of: Self.httpHeaderSeparator) {
                     headerData = head[..<range.upperBound]
                     earlyBody = head[range.upperBound...]
                 } else {
@@ -318,7 +338,7 @@ final class LocalProxyServer: @unchecked Sendable {
                     // 明文 HTTP：客户端发 absolute-form（GET http://host/path）。
                     // 转成 origin-form 后直接转发，响应也原样回给客户端。
                     guard let req = Self.parseHTTPProxyTarget(target) else {
-                        try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                        try? await client.send(Self.http400BadRequest)
                         conn.cancel(); return
                     }
                     let ua = Self.userAgent(from: lines)
@@ -329,7 +349,7 @@ final class LocalProxyServer: @unchecked Sendable {
                     let head = Self.rewriteHTTPHead(lines: lines, path: req.path,
                                                     authority: req.authority)
                     guard !head.isEmpty else {
-                        try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                        try? await client.send(Self.http400BadRequest)
                         conn.cancel(); return
                     }
                     try await upstream.send(Data(head.utf8))
@@ -342,7 +362,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 }
 
                 guard let authority = Self.parseAuthority(target) else {
-                    try? await client.send(Data("HTTP/1.1 400 Bad Request\r\n\r\n".utf8))
+                    try? await client.send(Self.http400BadRequest)
                     conn.cancel(); return
                 }
                 let host = authority.host
@@ -356,7 +376,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 // 桥到 fd 上做裁决；判为透传时 fd 上字节一个不少，继续走普通隧道。
                 if let mitm = mitmRuntimeSnapshot(),
                    mitm.shouldIntercept(host: host, port: port) {
-                    try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                    try await client.send(Self.http200Established)
                     guard let bridge = NWConnectionFD(conn) else {
                         conn.cancel(); return
                     }
@@ -412,7 +432,7 @@ final class LocalProxyServer: @unchecked Sendable {
                 let upstream = try await openUpstream(host: host, port: port, userAgent: ua,
                                                       inType: "HTTP",
                                                       inPort: inbound.httpPort)
-                try await client.send(Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8))
+                try await client.send(Self.http200Established)
                 if !earlyBody.isEmpty {
                     try await upstream.send(earlyBody)
                 }

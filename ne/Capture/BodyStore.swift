@@ -49,6 +49,7 @@ final class BodyStore: @unchecked Sendable {
     private let limits: BodyLimits
     private let lock = NSLock()
     private var used: UInt64 = 0
+    private var dirReady = false
 
     /// 存储根目录，通常是 `<会话目录>/bodies`。
     init(root: URL, limits: BodyLimits) {
@@ -56,6 +57,16 @@ final class BodyStore: @unchecked Sendable {
         self.limits = limits
         // 恢复已用量：会话可能在进程重启后被重新打开，不能从 0 起算。
         self.used = Self.scanUsedBytes(root: root)
+    }
+
+    private func ensureDirectory() throws {
+        lock.lock()
+        if dirReady { lock.unlock(); return }
+        lock.unlock()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        lock.lock()
+        dirReady = true
+        lock.unlock()
     }
 
     /// 当前会话已落盘 body 总字节。
@@ -101,9 +112,13 @@ final class BodyStore: @unchecked Sendable {
                                 contentEncoding: contentEncoding)
 
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try Data(payload).write(to: root.appendingPathComponent("\(stored.key).bin"),
-                                    options: .atomic)
+            try ensureDirectory()
+            let binURL = root.appendingPathComponent("\(stored.key).bin")
+            if truncated {
+                try Data(payload).write(to: binURL, options: .atomic)
+            } else {
+                try data.write(to: binURL, options: .atomic)
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(stored)
@@ -150,11 +165,51 @@ final class BodyStore: @unchecked Sendable {
         return total
     }
 
+    private static let textualTokens = [
+        "json", "xml", "javascript", "x-www-form-urlencoded", "graphql",
+    ]
+
     /// 文本判定：只用于 UI 选预览方式，判错不影响数据正确性。
     static func looksTextual(contentType: String?) -> Bool {
-        guard let type = contentType?.lowercased() else { return false }
-        if type.hasPrefix("text/") { return true }
-        return ["json", "xml", "javascript", "x-www-form-urlencoded", "graphql"]
-            .contains { type.contains($0) }
+        guard let contentType, !contentType.isEmpty else { return false }
+        let u = contentType.utf8
+        if u.count >= 5 {
+            var i = u.startIndex
+            let t: [UInt8] = [116, 101, 120, 116, 47] // "text/"
+            var isText = true
+            for expected in t {
+                let b = u[i]
+                let lower = (b >= 65 && b <= 90) ? (b &+ 32) : b
+                if lower != expected { isText = false; break }
+                i = u.index(after: i)
+            }
+            if isText { return true }
+        }
+        for token in textualTokens {
+            let tb = token.utf8
+            let n = tb.count
+            guard u.count >= n else { continue }
+            let first = tb[tb.startIndex]
+            let limit = u.index(u.endIndex, offsetBy: -n)
+            var start = u.startIndex
+            while start <= limit {
+                let sb = u[start]
+                if ((sb >= 65 && sb <= 90) ? (sb &+ 32) : sb) == first {
+                    var ia = u.index(after: start)
+                    var ib = tb.index(after: tb.startIndex)
+                    var ok = true
+                    while ib < tb.endIndex {
+                        let cb = u[ia]
+                        if ((cb >= 65 && cb <= 90) ? (cb &+ 32) : cb) != tb[ib] { ok = false; break }
+                        ia = u.index(after: ia)
+                        ib = tb.index(after: ib)
+                    }
+                    if ok { return true }
+                }
+                if start == limit { break }
+                start = u.index(after: start)
+            }
+        }
+        return false
     }
 }

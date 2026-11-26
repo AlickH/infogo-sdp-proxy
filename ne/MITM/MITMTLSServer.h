@@ -103,6 +103,13 @@ FOUNDATION_EXPORT MITMTLSIOStatus MITMTLSWriteTry(void *connection,
                                                   NSUInteger *written,
                                                   NSError **error);
 
+/// 零拷贝非阻塞写：直接从调用方原始指针写入，避免分片重试时的 subdata 拷贝。
+FOUNDATION_EXPORT MITMTLSIOStatus MITMTLSWriteBytesTry(void *connection,
+                                                       const void *bytes,
+                                                       NSUInteger length,
+                                                       NSUInteger *written,
+                                                       NSError **error);
+
 /// 阻塞读：内部 poll 驱动，超时返回 nil 并置 error；对端关闭返回空 Data。
 FOUNDATION_EXPORT NSData * _Nullable MITMTLSRead(void *connection,
                                                  NSUInteger maxLength,

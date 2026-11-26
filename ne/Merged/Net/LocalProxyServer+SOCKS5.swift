@@ -648,11 +648,11 @@ extension LocalProxyServer {
     /// `dialHost` 是本地解析后的 IP 字面量（出口只能拿 IP 建连）。
     func udpTransport(routeHost: String, dialHost: String,
                               port: UInt16) -> UDPFlowTransport? {
-        let (engine, skip, direct): (RuleEngine?, [String], [String]) = {
+        let (engine, matcher): (RuleEngine?, SkipMatcher) = {
             lock.lock(); defer { lock.unlock() }
-            return (ruleEngine, skipProxy, directRoutes)
+            return (ruleEngine, skipMatcher)
         }()
-        if Self.isSkipped(routeHost, skipProxy: skip, directRoutes: direct) {
+        if matcher.matches(routeHost) {
             return DirectUDPTransport(host: dialHost, port: port)
         }
         guard let engine else { return DirectUDPTransport(host: dialHost, port: port) }

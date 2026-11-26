@@ -74,10 +74,22 @@ struct StoredHeaders: Codable, Equatable {
 final class HeaderStore: @unchecked Sendable {
     private let root: URL
     private let policy: HeaderPolicy
+    private let dirLock = NSLock()
+    private var dirReady = false
 
     init(root: URL, policy: HeaderPolicy) {
         self.root = root
         self.policy = policy
+    }
+
+    private func ensureDirectory() throws {
+        dirLock.lock()
+        if dirReady { dirLock.unlock(); return }
+        dirLock.unlock()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        dirLock.lock()
+        dirReady = true
+        dirLock.unlock()
     }
 
     var isEnabled: Bool { policy.isEnabled }
@@ -101,7 +113,7 @@ final class HeaderStore: @unchecked Sendable {
                                      redactedNames: Array(Set(redacted)).sorted())
         let key = UUID().uuidString
         do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try ensureDirectory()
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(snapshot)
@@ -139,13 +151,15 @@ final class HeaderStore: @unchecked Sendable {
         for field in fields {
             total += field.name.utf8.count + field.value.utf8.count + 4
             if total > policy.maxBytes { return nil }
-            let sensitive = policy.sensitiveNames.contains(field.name.lowercased())
-            if sensitive, policy.maskSensitive {
-                out.append(HeaderField(name: field.name, value: "***"))
-                redacted.append(field.name.lowercased())
-            } else {
-                out.append(HeaderField(name: field.name, value: field.value))
+            if policy.maskSensitive {
+                let lowerName = field.name.lowercased()
+                if policy.sensitiveNames.contains(lowerName) {
+                    out.append(HeaderField(name: field.name, value: "***"))
+                    redacted.append(lowerName)
+                    continue
+                }
             }
+            out.append(HeaderField(name: field.name, value: field.value))
         }
         return out
     }

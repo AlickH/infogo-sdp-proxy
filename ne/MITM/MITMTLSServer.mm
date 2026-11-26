@@ -339,6 +339,8 @@ struct MITMServer {
     /// CPU；代价是这一把 key 泄露后可以伪造所有站点的证书。CA 私钥泄露本来
     /// 也一样致命，所以安全边界实际上由 CA 决定。
     EVP_PKEY *leafKey = nullptr;
+    /// 预计算 CA 的 AuthorityKeyIdentifier DER，避免每次签叶子证书重算 SHA-1。
+    std::vector<unsigned char> caAKIDER;
 
     std::mutex lock;
     std::unordered_map<std::string, X509 *> leafCache;
@@ -394,7 +396,11 @@ struct MITMServer {
             // digitalSignature = bit0，无未用位
             if (!MITMAddKeyUsage(cert, 0x80, 0)) { break; }
             if (!MITMAddServerAuthEKU(cert)) { break; }
-            if (!MITMAddAuthorityKeyIdentifier(cert, caCert)) { break; }
+            if (!caAKIDER.empty()) {
+                if (!MITMAddRawExtension(cert, NID_authority_key_identifier, caAKIDER, false)) { break; }
+            } else if (!MITMAddAuthorityKeyIdentifier(cert, caCert)) {
+                break;
+            }
             if (X509_sign(cert, caKey, EVP_sha256()) <= 0) { break; }
             ok = true;
         } while (false);
@@ -498,6 +504,7 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
         return nullptr;
     }
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     // MITM 不得要求客户端证书：我们只是中间人，不参与双向认证。
     SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, nullptr);
 
@@ -506,6 +513,14 @@ void * MITMTLSCreateServer(NSData *caCertDER, NSData *caKeyDER, NSError **error)
     server->caCert = caCert;
     server->caKey = caKey;
     server->leafKey = leafKey;
+    {
+        std::vector<unsigned char> keyid;
+        if (MITMKeyIdentifier(caCert, keyid)) {
+            std::vector<unsigned char> inner = {0x80, (unsigned char)keyid.size()};
+            inner.insert(inner.end(), keyid.begin(), keyid.end());
+            MITMPushTLV(server->caAKIDER, 0x30, inner);
+        }
+    }
 
     SSL_CTX_set_tlsext_servername_callback(ctx, MITMServerNameCallback);
     SSL_CTX_set_tlsext_servername_arg(ctx, server);
@@ -604,6 +619,8 @@ struct MITMConnection {
     SSL *ssl = nullptr;
     int fd = -1;
     bool handshakeDone = false;
+    /// 复用读缓冲：避免 WANT_READ 轮询时反复分配/清零 64 KiB NSMutableData。
+    std::vector<unsigned char> readBuf;
     ~MITMConnection() {
         if (ssl) { SSL_free(ssl); }
     }
@@ -771,12 +788,22 @@ MITMTLSIOStatus MITMTLSReadTry(void *raw, NSUInteger maxLength,
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
         return MITMTLSIOStatusError;
     }
+    if (conn->readBuf.size() < maxLength) {
+        conn->readBuf.resize(maxLength);
+    }
     ERR_clear_error();
-    NSMutableData *buffer = [NSMutableData dataWithLength:maxLength];
-    int rc = SSL_read(conn->ssl, buffer.mutableBytes, (int)maxLength);
+    int rc = SSL_read(conn->ssl, conn->readBuf.data(), (int)maxLength);
     if (rc > 0) {
-        buffer.length = (NSUInteger)rc;
-        if (outData) { *outData = buffer; }
+        NSUInteger total = (NSUInteger)rc;
+        // 若同一 TLS 记录或 SSL 内部缓冲还有就绪明文，合并到同一次返回，减少锁与桥接次数。
+        while (total < maxLength && SSL_pending(conn->ssl) > 0) {
+            int more = SSL_read(conn->ssl, conn->readBuf.data() + total, (int)(maxLength - total));
+            if (more <= 0) { break; }
+            total += (NSUInteger)more;
+        }
+        if (outData) {
+            *outData = [NSData dataWithBytes:conn->readBuf.data() length:total];
+        }
         return MITMTLSIOStatusOK;
     }
     int reason = SSL_get_error(conn->ssl, rc);
@@ -801,16 +828,17 @@ MITMTLSIOStatus MITMTLSReadTry(void *raw, NSUInteger maxLength,
     return MITMTLSIOStatusError;
 }
 
-MITMTLSIOStatus MITMTLSWriteTry(void *raw, NSData *data,
-                                NSUInteger *written, NSError **error) {
+MITMTLSIOStatus MITMTLSWriteBytesTry(void *raw, const void *bytes,
+                                     NSUInteger length,
+                                     NSUInteger *written, NSError **error) {
     auto *conn = static_cast<MITMConnection *>(raw);
     if (written) { *written = 0; }
-    if (conn == nullptr || data.length == 0) {
+    if (conn == nullptr || bytes == nullptr || length == 0) {
         if (error) { *error = MITMError(MITMTLSErrorConfig, @"参数无效"); }
         return MITMTLSIOStatusError;
     }
     ERR_clear_error();
-    int rc = SSL_write(conn->ssl, data.bytes, (int)data.length);
+    int rc = SSL_write(conn->ssl, bytes, (int)length);
     if (rc > 0) {
         if (written) { *written = (NSUInteger)rc; }
         return MITMTLSIOStatusOK;
@@ -834,6 +862,11 @@ MITMTLSIOStatus MITMTLSWriteTry(void *raw, NSData *data,
                                                       MITMLastSSLError()]);
     }
     return MITMTLSIOStatusError;
+}
+
+MITMTLSIOStatus MITMTLSWriteTry(void *raw, NSData *data,
+                                NSUInteger *written, NSError **error) {
+    return MITMTLSWriteBytesTry(raw, data.bytes, data.length, written, error);
 }
 
 NSData * MITMTLSRead(void *conn, NSUInteger maxLength,
@@ -881,14 +914,14 @@ BOOL MITMTLSWrite(void *conn, NSData *data,
                   + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(timeout));
     NSUInteger offset = 0;
+    const uint8_t *baseBytes = (const uint8_t *)data.bytes;
     while (offset < data.length) {
         // 单次 SSL_write 限制在 16 KiB：一次塞几十 MB 会让 WANT_WRITE 之后
         // 的重试语义更难处理，也没有性能收益。剩余部分由循环继续写。
         NSUInteger chunkLength = MIN(data.length - offset, (NSUInteger)(16 * 1024));
-        NSData *chunk = [data subdataWithRange:NSMakeRange(offset, chunkLength)];
         NSUInteger written = 0;
         NSError *stepError = nil;
-        MITMTLSIOStatus status = MITMTLSWriteTry(conn, chunk, &written, &stepError);
+        MITMTLSIOStatus status = MITMTLSWriteBytesTry(conn, baseBytes + offset, chunkLength, &written, &stepError);
         if (status == MITMTLSIOStatusOK) {
             offset += written;
             continue;

@@ -17,6 +17,150 @@ extension LocalProxyServer {
         return (host, p, path, authority)
     }
 
+    /// 预编译的 skip-proxy / directRoutes 匹配器：
+    /// 配置下发时编译一次，热路径 O(labels) 哈希查域名 + 直接比对 IP/CIDR。
+    struct SkipMatcher: Sendable {
+        static let empty = SkipMatcher()
+
+        private let exactDomains: Set<String>
+        private let suffixDomains: Set<String>
+        private let exactIPs: Set<UInt32>
+        private let cidrs: [IPPrefix]
+        private let isEmpty: Bool
+
+        private init() {
+            self.exactDomains = []
+            self.suffixDomains = []
+            self.exactIPs = []
+            self.cidrs = []
+            self.isEmpty = true
+        }
+
+        init(skipProxy: [String], directRoutes: [String]) {
+            var exactDomains: Set<String> = []
+            var suffixDomains: Set<String> = []
+            var exactIPs: Set<UInt32> = []
+            var cidrs: [IPPrefix] = []
+
+            func ingest(_ entry: String) {
+                let e = entry.trimmingCharacters(in: .whitespaces).lowercased()
+                guard !e.isEmpty else { return }
+                if e.contains("/") {
+                    if let prefix = IPPrefix(cidr: e) { cidrs.append(prefix) }
+                    return
+                }
+                if let ip = IPPrefix.parseIP(e) {
+                    exactIPs.insert(ip)
+                    return
+                }
+                if e.hasPrefix("*.") {
+                    let tail = String(e.dropFirst(2))
+                    if !tail.isEmpty { suffixDomains.insert(tail) }
+                } else if e.hasPrefix(".") {
+                    let tail = String(e.dropFirst(1))
+                    if !tail.isEmpty { suffixDomains.insert(tail) }
+                } else {
+                    exactDomains.insert(e)
+                    suffixDomains.insert(e)
+                }
+            }
+            for entry in skipProxy { ingest(entry) }
+            for entry in directRoutes { ingest(entry) }
+
+            self.exactDomains = exactDomains
+            self.suffixDomains = suffixDomains
+            self.exactIPs = exactIPs
+            self.cidrs = cidrs
+            self.isEmpty = exactDomains.isEmpty && suffixDomains.isEmpty
+                && exactIPs.isEmpty && cidrs.isEmpty
+        }
+
+        func matches(_ host: String) -> Bool {
+            guard !isEmpty else { return false }
+            if let ip = IPPrefix.parseIP(host) {
+                if exactIPs.contains(ip) { return true }
+                for prefix in cidrs where prefix.contains(ip) { return true }
+                return false
+            }
+            let lower = LocalProxyServer.asciiLowerIfNeeded(host)
+            if exactDomains.contains(lower) { return true }
+            if suffixDomains.isEmpty { return false }
+            // 按标签逐级截断：a.b.c -> b.c -> c，匹配 ".example.com" / "*.example.com" / "example.com"
+            var cursor = lower.startIndex
+            let end = lower.endIndex
+            while let dot = lower[cursor..<end].firstIndex(of: ".") {
+                let next = lower.index(after: dot)
+                if next >= end { break }
+                if suffixDomains.contains(String(lower[next..<end])) { return true }
+                cursor = next
+            }
+            return false
+        }
+    }
+
+    @inline(__always)
+    static func asciiLower(_ b: UInt8) -> UInt8 {
+        (b >= 65 && b <= 90) ? (b &+ 32) : b
+    }
+
+    @inline(__always)
+    static func asciiLowerIfNeeded(_ s: String) -> String {
+        var needsLower = false
+        for b in s.utf8 {
+            if (b >= 65 && b <= 90) || b >= 0x80 { needsLower = true; break }
+        }
+        return needsLower ? s.lowercased() : s
+    }
+
+    @inline(__always)
+    static func asciiHasPrefixLower(_ line: String, _ lowerPrefix: String) -> Bool {
+        let a = line.utf8
+        let b = lowerPrefix.utf8
+        guard a.count >= b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ib < b.endIndex {
+            if asciiLower(a[ia]) != b[ib] { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        return true
+    }
+
+    /// 零分配提取 `Name: value` 头（忽略大小写和前后空白）。
+    static func asciiHeaderValue(_ line: String, lowerName: String) -> Substring? {
+        guard let colon = line.firstIndex(of: ":") else { return nil }
+        var nameStart = line.startIndex
+        var nameEnd = colon
+        while nameStart < nameEnd && (line[nameStart] == " " || line[nameStart] == "\t") {
+            nameStart = line.index(after: nameStart)
+        }
+        while nameEnd > nameStart {
+            let prev = line.index(before: nameEnd)
+            if line[prev] == " " || line[prev] == "\t" { nameEnd = prev } else { break }
+        }
+        let a = line[nameStart..<nameEnd].utf8
+        let b = lowerName.utf8
+        guard a.count == b.count else { return nil }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ib < b.endIndex {
+            if asciiLower(a[ia]) != b[ib] { return nil }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        var valStart = line.index(after: colon)
+        var valEnd = line.endIndex
+        while valStart < valEnd && (line[valStart] == " " || line[valStart] == "\t") {
+            valStart = line.index(after: valStart)
+        }
+        while valEnd > valStart {
+            let prev = line.index(before: valEnd)
+            if line[prev] == " " || line[prev] == "\t" { valEnd = prev } else { break }
+        }
+        return line[valStart..<valEnd]
+    }
+
     /// 把 absolute-form 请求头改成 origin-form；去掉只对代理有意义的头。
     static func rewriteHTTPHead(lines: [String], path: String,
                                        authority: String) -> String {
@@ -24,15 +168,17 @@ extension LocalProxyServer {
         let parts = first.split(separator: " ", maxSplits: 2,
                                 omittingEmptySubsequences: false)
         guard parts.count == 3 else { return "" }
-        var out = ["\(parts[0]) \(path) \(parts[2])"]
+        var out: [String] = []
+        out.reserveCapacity(lines.count + 1)
+        out.append("\(parts[0]) \(path) \(parts[2])")
         var hasHost = false
         for line in lines.dropFirst() {
             guard !line.isEmpty else { continue }
-            let lower = line.lowercased()
-            if lower.hasPrefix("proxy-connection:") || lower.hasPrefix("proxy-authorization:") {
+            if asciiHasPrefixLower(line, "proxy-connection:")
+                || asciiHasPrefixLower(line, "proxy-authorization:") {
                 continue
             }
-            if lower.hasPrefix("host:") { hasHost = true }
+            if !hasHost && asciiHasPrefixLower(line, "host:") { hasHost = true }
             out.append(line)
         }
         if !hasHost { out.append("Host: \(authority)") }
@@ -60,40 +206,36 @@ extension LocalProxyServer {
     /// skipProxy/directRoutes 匹配：CIDR 按 IP 字面量匹配；域名单按
     /// 精确或后缀（.example.com / *.example.com）匹配。
     static func isSkipped(_ host: String, skipProxy: [String], directRoutes: [String]) -> Bool {
-        let lower = host.lowercased()
-        let ip = IPPrefix.parseIP(lower)
-        for entry in skipProxy + directRoutes {
-            let e = entry.lowercased().trimmingCharacters(in: .whitespaces)
-            guard !e.isEmpty else { continue }
-            if e.contains("/") {
-                if let ip, let prefix = IPPrefix(cidr: e), prefix.contains(ip) { return true }
-                continue
-            }
-            if ip != nil {
-                if lower == e { return true }
-                continue
-            }
-            if lower == e { return true }
-            let suffix = e.hasPrefix("*.") ? String(e.dropFirst(1)) : (e.hasPrefix(".") ? e : "." + e)
-            if lower.hasSuffix(suffix) { return true }
-        }
-        return false
+        if skipProxy.isEmpty && directRoutes.isEmpty { return false }
+        return SkipMatcher(skipProxy: skipProxy, directRoutes: directRoutes).matches(host)
     }
 
     static func userAgent(from lines: [String]) -> String? {
-        lines.first { $0.lowercased().hasPrefix("user-agent:") }
-            .map { String($0.dropFirst("user-agent:".count))
-                .trimmingCharacters(in: .whitespaces) }
+        for line in lines {
+            if let value = asciiHeaderValue(line, lowerName: "user-agent") {
+                return String(value)
+            }
+        }
+        return nil
     }
 
     // MARK: - 出站
 
+    private enum ResolvedCacheLookup {
+        case hit(UInt32)
+        case miss
+        case absent
+    }
+
     /// 域名 → 真实 IPv4。只在规则含 IP-CIDR/GEOIP 时调用；60 秒短缓存，
     /// 避免本地代理每个连接都打一次上游 DNS。
     func resolvedIP(for host: String) async -> UInt32? {
-        let key = host.lowercased()
-        if cachedMiss(key) { return nil }
-        if let cached = cachedIP(key) { return cached }
+        let key = Self.asciiLowerIfNeeded(host)
+        switch lookupResolvedCache(key) {
+        case .hit(let ip): return ip
+        case .miss: return nil
+        case .absent: break
+        }
         guard let resolver = currentResolver() else { return nil }
         let ip: UInt32? = await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .utility).async {
@@ -104,12 +246,17 @@ extension LocalProxyServer {
         return ip
     }
 
-    /// 同步小锁：async 上下文里不能直接调用 NSLock.lock()。
-    func cachedIP(_ key: String) -> UInt32? {
+    /// 单锁单调时钟查缓存（一次加锁同时判断负缓存与正缓存）。
+    private func lookupResolvedCache(_ key: String) -> ResolvedCacheLookup {
+        let now = DispatchTime.now().uptimeNanoseconds
         resolveLock.lock(); defer { resolveLock.unlock() }
-        guard let cached = resolvedIPs[key],
-              Date().timeIntervalSince(cached.at) < 60 else { return nil }
-        return cached.ip
+        if let at = resolvedMisses[key], now &- at < 30_000_000_000 {
+            return .miss
+        }
+        if let cached = resolvedIPs[key], now &- cached.atNs < 60_000_000_000 {
+            return .hit(cached.ip)
+        }
+        return .absent
     }
 
     func currentResolver() -> ((String) -> UInt32?)? {
@@ -118,24 +265,19 @@ extension LocalProxyServer {
     }
 
     func cacheIP(_ ip: UInt32, for key: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
         resolveLock.lock(); defer { resolveLock.unlock() }
-        if resolvedIPs.count > 1024 { resolvedIPs.removeAll() }
-        resolvedIPs[key] = ResolvedIP(ip: ip, at: Date())
+        if resolvedIPs.count > 1024 { resolvedIPs.removeAll(keepingCapacity: true) }
+        resolvedIPs[key] = ResolvedIP(ip: ip, atNs: now)
         resolvedMisses.removeValue(forKey: key)
     }
 
     /// 解析失败也缓存 30 秒：IPv6-only 域名不该每个连接都等一次上游超时。
-    func cachedMiss(_ key: String) -> Bool {
-        resolveLock.lock(); defer { resolveLock.unlock() }
-        guard let at = resolvedMisses[key],
-              Date().timeIntervalSince(at) < 30 else { return false }
-        return true
-    }
-
     func cacheMiss(_ key: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
         resolveLock.lock(); defer { resolveLock.unlock() }
-        if resolvedMisses.count > 1024 { resolvedMisses.removeAll() }
-        resolvedMisses[key] = Date()
+        if resolvedMisses.count > 1024 { resolvedMisses.removeAll(keepingCapacity: true) }
+        resolvedMisses[key] = now
     }
 
     func mitmRuntimeSnapshot() -> MITMRuntime? {
@@ -156,14 +298,14 @@ extension LocalProxyServer {
                       inType: String? = nil,
                       inPort: UInt16? = nil) async throws -> UpstreamPlan {
         // 1) UA 规则优先：它只有这条路径能判定。
-        let (uaRules, engine, skip, directRoutes): ([UserAgentRules.Rule]?, RuleEngine?, [String], [String]) = {
+        let (uaRules, engine, matcher): ([UserAgentRules.Rule]?, RuleEngine?, SkipMatcher) = {
             lock.lock(); defer { lock.unlock() }
-            return (userAgentRules, ruleEngine, skipProxy, self.directRoutes)
+            return (userAgentRules, ruleEngine, skipMatcher)
         }()
 
         // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡。
         // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
-        if Self.isSkipped(host, skipProxy: skip, directRoutes: directRoutes) {
+        if matcher.matches(host) {
             Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
             return .direct
         }
