@@ -42,7 +42,9 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
     private var failure: Error?
 
     private var frameBuffer: [UInt8] = []
+    private var frameBufferOffset = 0
     private var inbound = Data()
+    private var inboundOffset = 0
     private var eof = false
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
@@ -54,6 +56,7 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
         var completion: ((Error?) -> Void)?
     }
     private var outgoing: [Outgoing] = []
+    private var outgoingHead = 0
     private var pumping = false
     private var numWritten: UInt32 = 0
     private var peerConsumed: UInt32 = 0
@@ -121,7 +124,7 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
                 completion(nil, false, DialerError.transport("流已取消"))
                 return
             }
-            if !self.inbound.isEmpty {
+            if self.inboundOffset < self.inbound.count {
                 self.pendingReceive = completion
                 self.pendingMaximum = maximumLength
                 self.deliver()
@@ -169,73 +172,108 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
     }
 
     private func parseFrames(_ bytes: [UInt8]) throws {
-        frameBuffer.append(contentsOf: bytes)
-        var cursor = 0
-        while frameBuffer.count - cursor >= 8 {
+        if frameBufferOffset == frameBuffer.count {
+            frameBuffer = bytes
+            frameBufferOffset = 0
+        } else {
+            frameBuffer.append(contentsOf: bytes)
+        }
+        var needsDeliver = false
+        var needsPumpWrites = false
+        while frameBuffer.count - frameBufferOffset >= 8 {
+            let cursor = frameBufferOffset
             let version = frameBuffer[cursor]
             guard version == Self.smuxVersion else {
                 throw KCPTunProtocolError(message: "smux 版本 \(version) != \(Self.smuxVersion)")
             }
-            let command = Command(rawValue: frameBuffer[cursor + 1])
             let rawCommand = frameBuffer[cursor + 1]
+            let command = Command(rawValue: rawCommand)
             let length = Int(frameBuffer[cursor + 2]) | (Int(frameBuffer[cursor + 3]) << 8)
             let sid = readUInt32(frameBuffer, cursor + 4)
             guard frameBuffer.count - cursor - 8 >= length else { break }
             let start = cursor + 8
-            let payload = Array(frameBuffer[start..<(start + length)])
-            cursor = start + length
+            let end = start + length
+            frameBufferOffset = end
             guard let command else {
                 throw KCPTunProtocolError(message: "未知 smux 命令 \(rawCommand)")
             }
-            try handle(command, sid: sid, payload: payload)
+            switch command {
+            case .nop:
+                guard length == 0 else {
+                    throw KCPTunProtocolError(message: "NOP 带载荷")
+                }
+            case .syn:
+                // 服务端不会反向开流；忽略。
+                break
+            case .fin:
+                guard length == 0 else {
+                    throw KCPTunProtocolError(message: "FIN 带载荷")
+                }
+                guard sid == Self.streamID else { break }
+                eof = true
+                needsDeliver = true
+            case .psh:
+                guard sid == Self.streamID else { break }
+                if length > 0 {
+                    if inboundOffset == inbound.count {
+                        inbound.removeAll(keepingCapacity: true)
+                        inboundOffset = 0
+                    }
+                    inbound.append(contentsOf: frameBuffer[start..<end])
+                    needsDeliver = true
+                }
+            case .upd:
+                guard sid == Self.streamID else { break }
+                guard length == 8 else {
+                    throw KCPTunProtocolError(message: "UPD 载荷长度 \(length)")
+                }
+                let consumedByPeer = readUInt32(frameBuffer, start)
+                let window = Int64(readUInt32(frameBuffer, start + 4))
+                let inflight = Int32(bitPattern: numWritten &- consumedByPeer)
+                guard inflight >= 0 else {
+                    throw KCPTunProtocolError(
+                        message: "对端报告已消费 \(consumedByPeer) 超前已发送 \(numWritten)")
+                }
+                peerConsumed = consumedByPeer
+                peerWindow = max(0, window)
+                needsPumpWrites = true
+            }
         }
-        if cursor > 0 { frameBuffer.removeFirst(cursor) }
-    }
-
-    private func handle(_ command: Command, sid: UInt32, payload: [UInt8]) throws {
-        switch command {
-        case .nop:
-            guard payload.isEmpty else {
-                throw KCPTunProtocolError(message: "NOP 带载荷")
-            }
-        case .syn:
-            // 服务端不会反向开流；忽略。
-            break
-        case .fin:
-            guard payload.isEmpty else {
-                throw KCPTunProtocolError(message: "FIN 带载荷")
-            }
-            guard sid == Self.streamID else { break }
-            eof = true
-            deliver()
-        case .psh:
-            guard sid == Self.streamID else { break }
-            inbound.append(contentsOf: payload)
-            deliver()
-        case .upd:
-            guard sid == Self.streamID else { break }
-            guard payload.count == 8 else {
-                throw KCPTunProtocolError(message: "UPD 载荷长度 \(payload.count)")
-            }
-            let consumedByPeer = readUInt32(payload, 0)
-            let window = Int64(readUInt32(payload, 4))
-            let inflight = Int32(bitPattern: numWritten &- consumedByPeer)
-            guard inflight >= 0 else {
-                throw KCPTunProtocolError(
-                    message: "对端报告已消费 \(consumedByPeer) 超前已发送 \(numWritten)")
-            }
-            peerConsumed = consumedByPeer
-            peerWindow = max(0, window)
-            pumpWrites()
+        if frameBufferOffset == frameBuffer.count {
+            frameBuffer.removeAll(keepingCapacity: true)
+            frameBufferOffset = 0
+        } else if frameBufferOffset >= 65536 && frameBufferOffset * 2 >= frameBuffer.count {
+            frameBuffer.removeFirst(frameBufferOffset)
+            frameBufferOffset = 0
         }
+        if needsDeliver { deliver() }
+        if needsPumpWrites { pumpWrites() }
     }
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let count = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(count))
-            inbound.removeFirst(count)
+        let avail = inbound.count - inboundOffset
+        if avail > 0 {
+            let maxWant = max(1, pendingMaximum)
+            let chunk: Data
+            let count: Int
+            if inboundOffset == 0 && avail <= maxWant {
+                chunk = inbound
+                inbound = Data()
+                count = avail
+            } else {
+                count = min(avail, maxWant)
+                let start = inbound.startIndex + inboundOffset
+                chunk = Data(inbound[start..<(start + count)])
+                inboundOffset += count
+                if inboundOffset == inbound.count {
+                    inbound.removeAll(keepingCapacity: true)
+                    inboundOffset = 0
+                } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+                    inbound.removeFirst(inboundOffset)
+                    inboundOffset = 0
+                }
+            }
             pendingReceive = nil
             consumed += Int64(count)
             if reportedConsumed == 0 || consumed - reportedConsumed >= Self.windowUpdateThreshold {
@@ -258,38 +296,67 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 发
 
+    private func appendFrame(_ command: Command, _ payload: ArraySlice<UInt8>, sid: UInt32, into raw: inout [UInt8]) {
+        let length = payload.count
+        raw.append(Self.smuxVersion)
+        raw.append(command.rawValue)
+        raw.append(UInt8(length & 0xff))
+        raw.append(UInt8((length >> 8) & 0xff))
+        raw.append(UInt8(sid & 0xff))
+        raw.append(UInt8((sid >> 8) & 0xff))
+        raw.append(UInt8((sid >> 16) & 0xff))
+        raw.append(UInt8((sid >> 24) & 0xff))
+        if length > 0 {
+            raw.append(contentsOf: payload)
+        }
+    }
+
     private func pumpWrites() {
         guard !pumping, !closed, failure == nil else { return }
         pumping = true
         var finished: [(Error?) -> Void] = []
+        var batch: [UInt8] = []
 
-        while let first = outgoing.first {
-            if first.isFin {
-                outgoing.removeFirst()
-                writeFrames([frame(.fin, [], sid: Self.streamID)])
+        while outgoingHead < outgoing.count {
+            if outgoing[outgoingHead].isFin {
+                outgoingHead += 1
+                appendFrame(.fin, [][...], sid: Self.streamID, into: &batch)
                 continue
             }
-            guard let bytes = first.bytes else {
-                outgoing.removeFirst()
+            guard let bytes = outgoing[outgoingHead].bytes else {
+                outgoingHead += 1
                 continue
             }
             let inflight = Int64(Int32(bitPattern: numWritten &- peerConsumed))
             let available = peerWindow - inflight
             if available <= 0 { break }
 
-            var item = first
-            let remaining = bytes.count - item.offset
+            let offset = outgoing[outgoingHead].offset
+            let remaining = bytes.count - offset
             let count = min(remaining, Int(available), options.frameSize)
-            let chunk = Array(bytes[item.offset..<(item.offset + count)])
-            writeFrames([frame(.psh, chunk, sid: Self.streamID)])
-            item.offset += count
+            appendFrame(.psh, bytes[offset..<(offset + count)], sid: Self.streamID, into: &batch)
+            let newOffset = offset + count
             numWritten &+= UInt32(count)
-            if item.offset == bytes.count {
-                outgoing.removeFirst()
-                if let completion = item.completion { finished.append(completion) }
+            if newOffset == bytes.count {
+                if let completion = outgoing[outgoingHead].completion { finished.append(completion) }
+                outgoing[outgoingHead].bytes = nil
+                outgoing[outgoingHead].completion = nil
+                outgoingHead += 1
             } else {
-                outgoing[0] = item
+                outgoing[outgoingHead].offset = newOffset
             }
+        }
+
+        if outgoingHead == outgoing.count {
+            outgoing.removeAll(keepingCapacity: true)
+            outgoingHead = 0
+        } else if outgoingHead >= 64 && outgoingHead * 2 >= outgoing.count {
+            outgoing.removeFirst(outgoingHead)
+            outgoingHead = 0
+        }
+
+        if !batch.isEmpty {
+            writeRawFrames(batch)
         }
 
         pumping = false
@@ -297,23 +364,27 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
     }
 
     private func frame(_ command: Command, _ payload: [UInt8], sid: UInt32) -> [UInt8] {
-        var out = [UInt8](repeating: 0, count: 8)
-        out[0] = Self.smuxVersion
-        out[1] = command.rawValue
-        out[2] = UInt8(payload.count & 0xff)
-        out[3] = UInt8((payload.count >> 8) & 0xff)
-        putUInt32(sid, into: &out, at: 4)
-        out.append(contentsOf: payload)
+        var out: [UInt8] = []
+        out.reserveCapacity(8 + payload.count)
+        appendFrame(command, payload[...], sid: sid, into: &out)
         return out
+    }
+
+    private func writeRawFrames(_ raw: [UInt8]) {
+        guard failure == nil, !closed else { return }
+        let bytes = options.compression ? snappyWriter.write(raw) : raw
+        session.sendRaw(bytes)
     }
 
     /// smux 帧 → snappy → KCP。
     private func writeFrames(_ frames: [[UInt8]]) {
         guard failure == nil, !closed else { return }
+        var total = 0
+        for f in frames { total += f.count }
         var raw: [UInt8] = []
+        raw.reserveCapacity(total)
         for frame in frames { raw.append(contentsOf: frame) }
-        let bytes = options.compression ? snappyWriter.write(raw) : raw
-        session.sendRaw(bytes)
+        writeRawFrames(raw)
     }
 
     private func startKeepalive() {
@@ -355,8 +426,11 @@ final class KCPTunStream: ProxyStream, @unchecked Sendable {
             pendingReceive = nil
             completion(nil, false, error)
         }
-        let pending = outgoing.compactMap(\.completion)
+        let pending = outgoingHead < outgoing.count
+            ? outgoing[outgoingHead...].compactMap(\.completion)
+            : []
         outgoing.removeAll()
+        outgoingHead = 0
         for completion in pending { queue.async { completion(error) } }
     }
 }

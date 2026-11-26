@@ -5,6 +5,9 @@ import Network
 /// Shadowsocks 经典 AEAD 的 UDP（SIP004）：
 /// 每个包 = [salt][AEAD(ATYP+ADDR+PORT+payload)]，nonce 固定 12 字节 0。
 final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let zeroNonce = Data(repeating: 0, count: 12)
+    private static let maxQueuedReplies = 1024
+
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let method: ShadowsocksMethod
@@ -12,6 +15,7 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
     private var closed = false
 
     init(server: String, port: UInt16, password: String,
@@ -36,12 +40,13 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
         let salt = SSRandom.bytes(method.keyLength)
         let subkey = ShadowsocksStream.subkey(master: masterKey, salt: salt,
                                               length: method.keyLength)
-        let nonce = Data(repeating: 0, count: 12)
-        var plain = Data(address)
+        var plain = Data(capacity: address.count + payload.count)
+        plain.append(address)
         plain.append(payload)
         do {
-            let sealed = try method.cipher.seal(key: subkey, nonce: nonce, plaintext: plain)
-            var packet = salt
+            let sealed = try method.cipher.seal(key: subkey, nonce: Self.zeroNonce, plaintext: plain)
+            var packet = Data(capacity: salt.count + sealed.count)
+            packet.append(salt)
             packet.append(sealed)
             connection.send(content: packet, completion: .contentProcessed { [weak self] error in
                 if error != nil { self?.close() }
@@ -55,8 +60,17 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let reply = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return reply
     }
 
     func close() {
@@ -82,10 +96,24 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
                 return
             }
             if let data, let reply = self.decrypt(data) {
+                var shouldSignal = false
                 self.lock.lock()
-                self.replies.append((reply.payload, reply.address))
+                if !self.closed {
+                    if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                        self.repliesHead += 1
+                    } else {
+                        shouldSignal = true
+                    }
+                    self.replies.append((reply.payload, reply.address))
+                    if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                        self.replies.removeFirst(self.repliesHead)
+                        self.repliesHead = 0
+                    }
+                }
                 self.lock.unlock()
-                self.semaphore.signal()
+                if shouldSignal {
+                    self.semaphore.signal()
+                }
             }
             self.readNext()
         }
@@ -94,13 +122,13 @@ final class ShadowsocksUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private func decrypt(_ packet: Data) -> (payload: Data, address: String)? {
         let saltLength = method.keyLength
         guard packet.count > saltLength else { return nil }
-        let salt = packet.prefix(saltLength)
-        let sealed = packet.dropFirst(saltLength)
-        let subkey = ShadowsocksStream.subkey(master: masterKey, salt: Data(salt),
+        let b = packet.startIndex
+        let salt = Data(packet[b..<(b + saltLength)])
+        let sealed = Data(packet[(b + saltLength)..<packet.endIndex])
+        let subkey = ShadowsocksStream.subkey(master: masterKey, salt: salt,
                                               length: method.keyLength)
-        let nonce = Data(repeating: 0, count: 12)
-        guard let plain = try? method.cipher.open(key: subkey, nonce: nonce,
-                                                  sealed: Data(sealed)),
+        guard let plain = try? method.cipher.open(key: subkey, nonce: Self.zeroNonce,
+                                                  sealed: sealed),
               let parsed = SOCKS5Address.decode(plain) else { return nil }
         let address = parsed.host.contains(":") ? "[\(parsed.host)]:\(parsed.port)"
                                                 : "\(parsed.host):\(parsed.port)"
@@ -136,25 +164,32 @@ enum ShadowsocksUOT {
         guard let address = SOCKS5Address.encode(host: host, port: port) else {
             return nil
         }
-        var out = Data([0])
+        var out = Data(capacity: 1 + address.count)
+        out.append(0)
         out.append(contentsOf: address)
         return out
     }
 
     /// 数据帧的目标地址：0x00 IPv4 / 0x01 IPv6 / 0x02 FQDN + u16 端口。
     static func encodeAddress(host: String, port: UInt16) -> Data? {
-        var out = Data()
-        if let v4 = IPv4Address(host) {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        var out: Data
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            out = Data(capacity: 7)
             out.append(0x00)
-            out.append(contentsOf: v4.rawValue)
-        } else if let v6 = IPv6Address(host) {
+            withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
+        } else if inet_pton(AF_INET6, host, &v6) == 1 {
+            out = Data(capacity: 19)
             out.append(0x01)
-            out.append(contentsOf: v6.rawValue)
+            withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
         } else {
-            let name = Array(host.utf8)
-            guard !name.isEmpty, name.count <= 255 else { return nil }
+            let name = host.utf8
+            let count = name.count
+            guard count > 0, count <= 255 else { return nil }
+            out = Data(capacity: 4 + count)
             out.append(0x02)
-            out.append(UInt8(name.count))
+            out.append(UInt8(count))
             out.append(contentsOf: name)
         }
         out.append(UInt8((port >> 8) & 0xff))
@@ -162,56 +197,77 @@ enum ShadowsocksUOT {
         return out
     }
 
-    /// 从读缓冲里解一个回包帧。返回 nil 表示数据还不够（等下一次读）；
-    /// 帧结构非法时抛错，不能把错误数据当边界继续解析。
-    static func decodePacket(_ buffer: inout Data) throws -> (payload: Data, address: String)? {
-        let bytes = [UInt8](buffer)
-        guard !bytes.isEmpty else { return nil }
-        var offset = 0
-        let family = bytes[offset]; offset += 1
+    /// 零拷贝游标解包：从 `buffer` 的 `offset` 位置解一个回包帧，成功时推进 `offset`。
+    static func decodePacket(_ buffer: Data, offset: inout Int) throws -> (payload: Data, address: String)? {
+        let total = buffer.count
+        guard offset < total else { return nil }
+        let base = buffer.startIndex
+        var pos = offset
+        let family = buffer[base + pos]
+        pos += 1
         let host: String
         switch family {
         case 0x00:
-            guard offset + 4 <= bytes.count else { return nil }
-            host = "\(bytes[offset]).\(bytes[offset + 1]).\(bytes[offset + 2]).\(bytes[offset + 3])"
-            offset += 4
+            guard pos + 4 <= total else { return nil }
+            let b = base + pos
+            host = "\(buffer[b]).\(buffer[b + 1]).\(buffer[b + 2]).\(buffer[b + 3])"
+            pos += 4
         case 0x01:
-            guard offset + 16 <= bytes.count else { return nil }
+            guard pos + 16 <= total else { return nil }
             var addr = in6_addr()
-            withUnsafeMutableBytes(of: &addr) { dst in
-                for i in 0..<16 { dst[i] = bytes[offset + i] }
+            let bytePos = pos
+            buffer.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress else { return }
+                _ = withUnsafeMutableBytes(of: &addr) { dst in
+                    memcpy(dst.baseAddress!, ptr.advanced(by: bytePos), 16)
+                }
             }
             var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
             host = String(cString: buf)
-            offset += 16
+            pos += 16
         case 0x02:
-            guard offset < bytes.count else { return nil }
-            let length = Int(bytes[offset]); offset += 1
-            guard offset + length <= bytes.count else { return nil }
-            host = String(decoding: bytes[offset..<(offset + length)], as: UTF8.self)
-            offset += length
+            guard pos < total else { return nil }
+            let length = Int(buffer[base + pos])
+            pos += 1
+            guard pos + length <= total else { return nil }
+            host = String(decoding: buffer[(base + pos)..<(base + pos + length)], as: UTF8.self)
+            pos += length
         default:
             throw DialerError.transport("ss UOT 回包地址类型非法：\(family)")
         }
-        guard offset + 2 <= bytes.count else { return nil }
-        let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
-        offset += 2
-        guard offset + 2 <= bytes.count else { return nil }
-        let length = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
-        offset += 2
-        guard offset + length <= bytes.count else { return nil }
-        let payload = Data(bytes[offset..<(offset + length)])
-        buffer = Data(bytes[(offset + length)...])
+        guard pos + 4 <= total else { return nil }
+        let port = UInt16(buffer[base + pos]) << 8 | UInt16(buffer[base + pos + 1])
+        pos += 2
+        let length = Int(buffer[base + pos]) << 8 | Int(buffer[base + pos + 1])
+        pos += 2
+        guard pos + length <= total else { return nil }
+        let payload = Data(buffer[(base + pos)..<(base + pos + length)])
+        offset = pos + length
         let address = host.contains(":") && !host.hasPrefix("[")
             ? "[\(host)]:\(port)" : "\(host):\(port)"
         return (payload, address)
+    }
+
+    /// 从读缓冲里解一个回包帧。返回 nil 表示数据还不够（等下一次读）；
+    /// 帧结构非法时抛错，不能把错误数据当边界继续解析。
+    static func decodePacket(_ buffer: inout Data) throws -> (payload: Data, address: String)? {
+        var offset = 0
+        guard let pkt = try decodePacket(buffer, offset: &offset) else { return nil }
+        if offset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+        } else {
+            buffer.removeFirst(offset)
+        }
+        return pkt
     }
 }
 
 /// 一条 UOT 关联：SS 加密的 TCP 流承载 UDP 数据报，按 `UDPFlowTransport`
 /// 的阻塞收发接口暴露。每个 UDP 5-tuple 由上层建一条，生命周期跟着 flow。
 final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let maxQueuedReplies = 1024
+
     private let stream: ProxyStream
     private let version: Int
     private let initialHost: String
@@ -222,7 +278,9 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
     private let sendLock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private var buffer = Data()
+    private var bufferOffset = 0
     private var requestSent = false
     private var closed = false
     private var failure: Error?
@@ -255,15 +313,17 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
 
         sendLock.lock()
         defer { sendLock.unlock() }
-        var frame = Data()
+        var reqPrefix: Data?
         if version >= 2 && !requestSent {
             guard let request = ShadowsocksUOT.encodeRequest(host: initialHost,
                                                              port: initialPort) else {
                 return DialerError.badConfig("ss UOT 初始目标地址无效")
             }
             requestSent = true
-            frame.append(request)
+            reqPrefix = request
         }
+        var frame = Data(capacity: (reqPrefix?.count ?? 0) + address.count + 2 + payload.count)
+        if let reqPrefix { frame.append(reqPrefix) }
         frame.append(address)
         frame.append(UInt8((payload.count >> 8) & 0xff))
         frame.append(UInt8(payload.count & 0xff))
@@ -278,8 +338,17 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let reply = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return reply
     }
 
     func close() {
@@ -300,22 +369,48 @@ final class ShadowsocksUOTTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     private func readNext() {
-        stream.receive(maximumLength: 65535) { [weak self] data, done, error in
+        stream.receive(maximumLength: 262_144) { [weak self] data, done, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                var signals = 0
                 self.lock.lock()
-                self.buffer.append(data)
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer = data
+                    self.bufferOffset = 0
+                } else {
+                    self.buffer.append(data)
+                }
                 do {
-                    while let packet = try ShadowsocksUOT.decodePacket(&self.buffer) {
-                        self.replies.append(packet)
-                        self.semaphore.signal()
+                    while let packet = try ShadowsocksUOT.decodePacket(self.buffer, offset: &self.bufferOffset) {
+                        if !self.closed {
+                            if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                                self.repliesHead += 1
+                            } else {
+                                signals += 1
+                            }
+                            self.replies.append(packet)
+                        }
+                    }
+                    if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                        self.replies.removeFirst(self.repliesHead)
+                        self.repliesHead = 0
                     }
                 } catch {
                     self.lock.unlock()
                     self.fail(error)
                     return
                 }
+                if self.bufferOffset == self.buffer.count {
+                    self.buffer.removeAll(keepingCapacity: true)
+                    self.bufferOffset = 0
+                } else if self.bufferOffset >= 65536 && self.bufferOffset * 2 >= self.buffer.count {
+                    self.buffer.removeFirst(self.bufferOffset)
+                    self.bufferOffset = 0
+                }
                 self.lock.unlock()
+                for _ in 0..<signals {
+                    self.semaphore.signal()
+                }
             }
             if let error {
                 self.fail(DialerError.transport(

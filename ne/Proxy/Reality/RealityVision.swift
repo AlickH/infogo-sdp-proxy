@@ -71,8 +71,10 @@ final class RealityVision: @unchecked Sendable {
     private var readRaw = false
     private var readFramingEnded = false
     private var uuidChecked = false
-    private var frame: [UInt8] = []
-    private var ready: [UInt8] = []
+    private var frame = Data()
+    private var frameOffset = 0
+    private var ready = Data()
+    private var readyOffset = 0
     private var innerEOF = false
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
     private var pendingMax = 0
@@ -251,15 +253,51 @@ final class RealityVision: @unchecked Sendable {
         }
     }
 
+    private func appendReady(_ data: Data) {
+        guard !data.isEmpty else { return }
+        if readyOffset == ready.count {
+            ready = data
+            readyOffset = 0
+        } else {
+            ready.append(data)
+        }
+    }
+
+    private func compactFrameIfNeeded() {
+        if frameOffset == frame.count {
+            frame.removeAll(keepingCapacity: true)
+            frameOffset = 0
+        } else if frameOffset >= 65536 && frameOffset * 2 >= frame.count {
+            frame.removeFirst(frameOffset)
+            frameOffset = 0
+        }
+    }
+
     private func pumpRead() {
         guard let completion = pendingRead else { return }
-        if !ready.isEmpty {
-            let take = min(ready.count, pendingMax)
-            let chunk = Array(ready.prefix(take))
-            ready.removeFirst(take)
+        let readyAvail = ready.count - readyOffset
+        if readyAvail > 0 {
+            let chunk: Data
+            if readyOffset == 0 && readyAvail <= pendingMax {
+                chunk = ready
+                ready = Data()
+            } else {
+                let take = min(readyAvail, pendingMax)
+                let start = ready.startIndex + readyOffset
+                chunk = Data(ready[start..<(start + take)])
+                readyOffset += take
+                if readyOffset == ready.count {
+                    ready.removeAll(keepingCapacity: true)
+                    readyOffset = 0
+                } else if readyOffset >= 65536 && readyOffset * 2 >= ready.count {
+                    ready.removeFirst(readyOffset)
+                    readyOffset = 0
+                }
+            }
+            let finished = (readyOffset == ready.count) && innerEOF
             pendingRead = nil
             pendingMax = 0
-            completion(Data(chunk), ready.isEmpty && innerEOF, nil)
+            completion(chunk, finished, nil)
             return
         }
         if let error = readFailure {
@@ -276,7 +314,7 @@ final class RealityVision: @unchecked Sendable {
         }
         if reading { return }
         reading = true
-        let want = max(pendingMax, 65536)
+        let want = max(pendingMax, 262_144)
         inner.receive(maximumLength: want) { [weak self] data, eof, error in
             guard let self else { return }
             self.queue.async {
@@ -285,8 +323,31 @@ final class RealityVision: @unchecked Sendable {
                     self.failRead(error)
                     return
                 }
-                if let data, !data.isEmpty { self.frame += [UInt8](data) }
                 if eof { self.innerEOF = true }
+                if self.readRaw || self.readFramingEnded {
+                    if let data, !data.isEmpty {
+                        // 稳态零拷贝直通：无残余 ready 且不超 pendingMax 时直接交付。
+                        if self.readyOffset == self.ready.count,
+                           let comp = self.pendingRead,
+                           data.count <= self.pendingMax {
+                            self.pendingRead = nil
+                            self.pendingMax = 0
+                            comp(data, self.innerEOF, nil)
+                            return
+                        }
+                        self.appendReady(data)
+                    }
+                    self.pumpRead()
+                    return
+                }
+                if let data, !data.isEmpty {
+                    if self.frameOffset == self.frame.count {
+                        self.frame = data
+                        self.frameOffset = 0
+                    } else {
+                        self.frame.append(data)
+                    }
+                }
                 self.parseInbound()
                 self.pumpRead()
             }
@@ -309,72 +370,109 @@ final class RealityVision: @unchecked Sendable {
 
     private func parseInbound() {
         if readRaw || readFramingEnded {
-            if !frame.isEmpty {
-                ready += frame
-                frame = []
+            let avail = frame.count - frameOffset
+            if avail > 0 {
+                if frameOffset == 0 {
+                    appendReady(frame)
+                    frame = Data()
+                } else {
+                    let s = frame.startIndex + frameOffset
+                    appendReady(Data(frame[s..<frame.endIndex]))
+                    frame.removeAll(keepingCapacity: true)
+                    frameOffset = 0
+                }
             }
             return
         }
         if !uuidChecked {
-            guard frame.count >= 16 else {
-                if innerEOF && !frame.isEmpty {
-                    failRead(DialerError.transport("reality vision UUID 截断（剩余 \(frame.count)B）"))
+            let avail = frame.count - frameOffset
+            guard avail >= 16 else {
+                if innerEOF && avail > 0 {
+                    failRead(DialerError.transport("reality vision UUID 截断（剩余 \(avail)B）"))
                 }
                 return
             }
-            if Array(frame.prefix(16)) != Array(userUUID.prefix(16)) {
-                let got = frame.prefix(32).map { String(format: "%02x", $0) }.joined()
+            let base = frame.startIndex + frameOffset
+            var uuidMatched = userUUID.count >= 16
+            if uuidMatched {
+                for i in 0..<16 {
+                    if frame[base + i] != userUUID[i] {
+                        uuidMatched = false
+                        break
+                    }
+                }
+            }
+            if !uuidMatched {
+                let gotEnd = min(frame.endIndex, base + 32)
+                let got = frame[base..<gotEnd].map { String(format: "%02x", $0) }.joined()
                 let want = userUUID.map { String(format: "%02x", $0) }.joined()
                 failRead(DialerError.transport("reality vision 下行 UUID 不匹配 got=\(got) want=\(want)"))
                 return
             }
-            frame.removeFirst(16)
+            frameOffset += 16
             uuidChecked = true
         }
-        while frame.count >= 5 {
-            let command = frame[0]
+        while frame.count - frameOffset >= 5 {
+            let avail = frame.count - frameOffset
+            let base = frame.startIndex + frameOffset
+            let command = frame[base]
             guard command == 0x00 || command == 0x01 || command == 0x02 else {
                 failRead(DialerError.transport("reality vision 未知命令：\(command)"))
                 return
             }
-            let contentLen = Int(frame[1]) << 8 | Int(frame[2])
-            let paddingLen = Int(frame[3]) << 8 | Int(frame[4])
+            let contentLen = Int(frame[base + 1]) << 8 | Int(frame[base + 2])
+            let paddingLen = Int(frame[base + 3]) << 8 | Int(frame[base + 4])
             let total = 5 + contentLen + paddingLen
-            guard frame.count >= total else {
+            guard avail >= total else {
                 if innerEOF {
-                    failRead(DialerError.transport("reality vision 帧载荷截断（需要 \(total)B，剩余 \(frame.count)B）"))
+                    failRead(DialerError.transport("reality vision 帧载荷截断（需要 \(total)B，剩余 \(avail)B）"))
                 }
                 return
             }
-            let content = Array(frame[5..<(5 + contentLen)])
+            let contentStart = base + 5
+            let contentEnd = contentStart + contentLen
             if Self.debug {
                 print("[vision] rx block cmd=\(command) content=\(contentLen) padding=\(paddingLen)")
             }
-            frame.removeFirst(total)
-            filterTLS(content)
-            if !content.isEmpty { ready += content }
+            if numberOfPacketToFilter > 0 {
+                filterTLS(Array(frame[contentStart..<contentEnd]))
+            }
+            if contentLen > 0 {
+                appendReady(Data(frame[contentStart..<contentEnd]))
+            }
+            frameOffset += total
             if command == 0x01 || command == 0x02 {
                 if Self.debug {
                     print("[vision] downlink framing ends cmd=\(command)（\(command == 2 ? "切到裸 TCP" : "仍在外层 TLS")）")
                 }
                 readFramingEnded = true
+                let tailAvail = frame.count - frameOffset
                 if command == 0x02 {
                     readRaw = true
                     // 先接上已经收到的裸字节，再接外层 TLS 里剩余的字节
-                    if !frame.isEmpty {
-                        ready += frame
-                        frame = []
+                    if tailAvail > 0 {
+                        let s = frame.startIndex + frameOffset
+                        appendReady(Data(frame[s..<frame.endIndex]))
                     }
-                    ready += [UInt8](switcher.switchToRawReadAndTakeLeftover())
-                } else if !frame.isEmpty {
-                    ready += frame
-                    frame = []
+                    frame = Data()
+                    frameOffset = 0
+                    let leftover = switcher.switchToRawReadAndTakeLeftover()
+                    if !leftover.isEmpty { appendReady(leftover) }
+                } else {
+                    if tailAvail > 0 {
+                        let s = frame.startIndex + frameOffset
+                        appendReady(Data(frame[s..<frame.endIndex]))
+                    }
+                    frame = Data()
+                    frameOffset = 0
                 }
                 return
             }
         }
-        if innerEOF && !frame.isEmpty {
-            failRead(DialerError.transport("reality vision 帧头截断（剩余 \(frame.count)B）"))
+        compactFrameIfNeeded()
+        let rem = frame.count - frameOffset
+        if innerEOF && rem > 0 {
+            failRead(DialerError.transport("reality vision 帧头截断（剩余 \(rem)B）"))
         }
     }
 
@@ -750,9 +848,9 @@ final class RealityOverStream: ProxyStream, @unchecked Sendable {
 ///   - fd → 前置：一次只挂一个 `send`，在途时挂起读事件源（前置写不动时
 ///     背压经 socketpair 传回引擎）。
 private final class SocketPairBridge: @unchecked Sendable {
-    private static let chunk = 64 * 1024
+    private static let chunk = 256 * 1024
     /// 前置方向最多攒这么多还没写进 fd 的字节（避免前置狂读时内存无界）。
-    private static let maxOutbox = 512 * 1024
+    private static let maxOutbox = 1024 * 1024
 
     private let fd: Int32
     private let base: ProxyStream
@@ -763,6 +861,7 @@ private final class SocketPairBridge: @unchecked Sendable {
     private var writeSuspended = true
     private var outbox = Data()
     private var outboxOffset = 0
+    private var readBuf = [UInt8](repeating: 0, count: SocketPairBridge.chunk)
     private var baseReceiveInFlight = false
     private var baseSendInFlight = false
     private var baseEOF = false
@@ -857,7 +956,12 @@ private final class SocketPairBridge: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.outbox.append(data)
+                    if self.outboxOffset == self.outbox.count {
+                        self.outbox = data
+                        self.outboxOffset = 0
+                    } else {
+                        self.outbox.append(data)
+                    }
                 }
                 if eof {
                     self.baseEOF = true
@@ -915,15 +1019,18 @@ private final class SocketPairBridge: @unchecked Sendable {
 
     private func onFDReadable() {
         guard !finished, !fdEOF else { return }
-        var buffer = [UInt8](repeating: 0, count: Self.chunk)
-        let n = buffer.withUnsafeMutableBytes { raw -> Int in
+        let n = readBuf.withUnsafeMutableBytes { raw -> Int in
             guard let pointer = raw.baseAddress else { return 0 }
             return read(fd, pointer, raw.count)
         }
         if n > 0 {
-            let data = Data(buffer.prefix(n))
+            let data = readBuf.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: n) }
             if baseSendInFlight {
-                pendingBaseData = pendingBaseData.map { $0 + data } ?? data
+                if pendingBaseData != nil {
+                    pendingBaseData!.append(data)
+                } else {
+                    pendingBaseData = data
+                }
                 return
             }
             sendToBase(data)
