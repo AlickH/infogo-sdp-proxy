@@ -24,8 +24,18 @@ final class PacketDispatcher {
     var table6: RouteTable6?
     var running = false
 
+    /// IPv4 热路径定长连接键（零 String 分配）。
+    struct PinnedKey4: Hashable {
+        let src: UInt32
+        let dst: UInt32
+        let srcPort: UInt16
+        let dstPort: UInt16
+        let proto: UInt8
+    }
+
     /// Surge/mihomo 语义：已建立连接保持创建时的出口；删除节点只影响新连接。
     var pinnedFlows: [RuleHitStore.ConnKey: (outbound: Outbound, expires: Date)] = [:]
+    var pinnedFlows4: [PinnedKey4: (outbound: Outbound, expires: Date)] = [:]
     let pinnedLock = NSLock()
 
     /// 未按任何前缀命中时的兜底引擎（目前是 SDP 的规则兜底）
@@ -123,9 +133,9 @@ final class PacketDispatcher {
     var reportedWriteFailed = 0
     var reportedWriteFailedByEngine: [String: Int] = [:]
 
-    // 假 IP 回程 NAT 与 L3 流源地址表（由 PacketDispatcher+Pump 访问）
-    var fakeNAT: [String: String] = [:]
-    var fakeFlowNAT: [String: FlowNAT] = [:]
+    // 假 IP 回程 NAT 与 L3 流源地址表（由 PacketDispatcher+Pump 访问，全部采用定长整型键零 String 分配）
+    var fakeNAT: [UInt32: UInt32] = [:]
+    var fakeFlowNAT: [FakeFlowKey: FlowNAT] = [:]
     let fakeNATLock = NSLock()
     var flowKernelSources: [FlowKey: UInt32] = [:]
     let flowSourceLock = NSLock()
@@ -162,6 +172,11 @@ final class PacketDispatcher {
             for (key, flow) in pinnedFlows {
                 if let name = flow.outbound.engine?.name, removedNames.contains(name) {
                     pinnedFlows[key] = (flow.outbound, until)
+                }
+            }
+            for (key, flow) in pinnedFlows4 {
+                if let name = flow.outbound.engine?.name, removedNames.contains(name) {
+                    pinnedFlows4[key] = (flow.outbound, until)
                 }
             }
             pinnedLock.unlock()
@@ -805,13 +820,11 @@ final class PacketDispatcher {
                 // 假 IP 回程：源地址是真实 IP，但应用只认识它当初拿到的
                 // 假 IP。不改回去，内核会认为这是个陌生来源并回 RST。
                 // 假 IP 池是 IPv4-only，所以这段只在 v4 分支。
-                if let src = IPPrefix.source(of: restored).map(IPPrefix.string) {
-                    let flowFake = self.fakeFlowKey(restored, outbound: true)
-                        .flatMap { self.fakeFlowLookup($0) }
-                    if let fake = flowFake ?? self.fakeNATLookup(realIP: src),
-                       let fixed = SourceRewriter.rewrite(restored, source: fake) {
-                        restored = fixed
-                    }
+                // 单锁 + 零 String 分配：无假 IP 映射时立刻早退，命中时直接用预解析 UInt32 改写。
+                if let srcU32 = IPPrefix.source(of: restored),
+                   let fakeU32 = self.lookupFakeReturnIP(restored, src: srcU32),
+                   let fixed = SourceRewriter.rewrite(restored, sourceAddress: fakeU32) {
+                    restored = fixed
                 }
             }
             let af: NSNumber = version == 6 ? 30 : 2
@@ -1046,13 +1059,12 @@ final class PacketDispatcher {
         return (name, ProtocolSniffer.shared.cachedHost(key) ?? nil)
     }
 
-    func flowKey4(_ packet: Data, dst: UInt32) -> RuleHitStore.ConnKey? {
+    func pinnedKey4(_ packet: Data, dst: UInt32) -> PinnedKey4? {
         guard let src = IPPrefix.source(of: packet),
               let srcPort = IPPrefix.sourcePort(of: packet),
               let dstPort = IPPrefix.destinationPort(of: packet),
               let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
-        return RuleHitStore.ConnKey(src: IPPrefix.string(src), srcPort: srcPort,
-                                    dst: IPPrefix.string(dst), dstPort: dstPort, proto: proto)
+        return PinnedKey4(src: src, dst: dst, srcPort: srcPort, dstPort: dstPort, proto: proto)
     }
 
     func flowKey6(_ packet: Data) -> RuleHitStore.ConnKey? {
@@ -1066,20 +1078,37 @@ final class PacketDispatcher {
                                     dst: IPv6Prefix.string(dst), dstPort: dstPort, proto: proto)
     }
 
-    func pinnedOutbound(_ key: RuleHitStore.ConnKey) -> Outbound? {
+    func pinnedOutbound4(_ key: PinnedKey4, now: Date) -> Outbound? {
         pinnedLock.lock(); defer { pinnedLock.unlock() }
-        guard let flow = pinnedFlows[key] else { return nil }
-        if flow.expires < Date() { pinnedFlows.removeValue(forKey: key); return nil }
+        guard let flow = pinnedFlows4[key] else { return nil }
+        if flow.expires < now { pinnedFlows4.removeValue(forKey: key); return nil }
         return flow.outbound
     }
 
-    func rememberFlow(_ key: RuleHitStore.ConnKey, _ outbound: Outbound) {
+    func rememberFlow4(_ key: PinnedKey4, _ outbound: Outbound, now: Date) {
+        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        if pinnedFlows4[key] == nil {
+            pinnedFlows4[key] = (outbound, now.addingTimeInterval(300))
+        }
+        if pinnedFlows4.count > 20_000 {
+            pinnedFlows4 = pinnedFlows4.filter { $0.value.expires > now }
+        }
+    }
+
+    func pinnedOutbound(_ key: RuleHitStore.ConnKey, now: Date = Date()) -> Outbound? {
+        pinnedLock.lock(); defer { pinnedLock.unlock() }
+        guard let flow = pinnedFlows[key] else { return nil }
+        if flow.expires < now { pinnedFlows.removeValue(forKey: key); return nil }
+        return flow.outbound
+    }
+
+    func rememberFlow(_ key: RuleHitStore.ConnKey, _ outbound: Outbound, now: Date = Date()) {
         pinnedLock.lock(); defer { pinnedLock.unlock() }
         if pinnedFlows[key] == nil {
-            pinnedFlows[key] = (outbound, Date().addingTimeInterval(300))
+            pinnedFlows[key] = (outbound, now.addingTimeInterval(300))
         }
         if pinnedFlows.count > 20_000 {
-            let now = Date(); pinnedFlows = pinnedFlows.filter { $0.value.expires > now }
+            pinnedFlows = pinnedFlows.filter { $0.value.expires > now }
         }
     }
 

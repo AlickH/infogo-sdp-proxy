@@ -25,6 +25,8 @@ final class FakeIPPool: @unchecked Sendable {
     private var byDomain: [String: String] = [:]
     /// 假 IP → (域名, 真实 IP)。真实 IP 可能为空（还没拿到上游响应）
     private var byFakeIP: [String: (domain: String, realIPs: [String], expires: Date)] = [:]
+    /// 网络字节序 IPv4 → (域名, 真实 IP 列表, 首个预解析真实 IPv4)：供 TUN 热路径零字符串分配反查。
+    private var byFakeIPv4: [UInt32: (domain: String, realIPs: [String], firstRealU32: UInt32?)] = [:]
 
     /// 分配游标。用「下一个未占用」而非自增计数：扩容与回收后
     /// 不会因为归零而把仍在用的地址分给别人。
@@ -84,6 +86,9 @@ final class FakeIPPool: @unchecked Sendable {
 
         byDomain[key] = assigned
         byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
+        if let u32 = IPPrefix.parseIP(assigned) {
+            byFakeIPv4[u32] = (key, [], nil)
+        }
         // 80% 时提前告警：池满后新域名只能 SERVFAIL，用户会看到「部分站点
         // 打不开」，日志里必须有一条可追溯的记录。
         if !warnedUsage, byFakeIP.count * 5 >= Int(Self.capacity) * 4 {
@@ -103,6 +108,10 @@ final class FakeIPPool: @unchecked Sendable {
         guard let fake = byDomain[key], var entry = byFakeIP[fake] else { return }
         entry.realIPs = ips
         byFakeIP[fake] = entry
+        if let u32 = IPPrefix.parseIP(fake) {
+            let firstRealU32 = ips.first.flatMap { IPPrefix.parseIP($0) }
+            byFakeIPv4[u32] = (entry.domain, ips, firstRealU32)
+        }
         markDirtyLocked()
     }
 
@@ -125,6 +134,18 @@ final class FakeIPPool: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard let entry = byFakeIP[fakeIP] else { return nil }
         return (entry.domain, entry.realIPs)
+    }
+
+    /// 热路径零分配反查：输入网络字节序 IPv4；非 198.18.0.0/16 直接返回 nil（不加锁、不分配 String）。
+    @inline(__always)
+    static func isFakeIPv4(_ netOrder: UInt32) -> Bool {
+        (UInt32(bigEndian: netOrder) >> 16) == 0xC612
+    }
+
+    func lookup(fakeIPv4 netOrder: UInt32) -> (domain: String, realIPs: [String], firstRealU32: UInt32?)? {
+        guard Self.isFakeIPv4(netOrder) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return byFakeIPv4[netOrder]
     }
 
     /// 是否为假 IP 段
@@ -205,6 +226,10 @@ final class FakeIPPool: @unchecked Sendable {
                 ?? Date().addingTimeInterval(ttl)
             byDomain[domain] = fake
             byFakeIP[fake] = (domain, realIPs, expires)
+            if let u32 = IPPrefix.parseIP(fake) {
+                let firstRealU32 = realIPs.first.flatMap { IPPrefix.parseIP($0) }
+                byFakeIPv4[u32] = (domain, realIPs, firstRealU32)
+            }
             loaded += 1
         }
         if loaded > 0 {

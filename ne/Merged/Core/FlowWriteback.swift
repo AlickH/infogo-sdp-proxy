@@ -96,23 +96,43 @@ final class FlowWriteback {
             pendingEngine.removeAll(keepingCapacity: true)
             lock.unlock()
 
-            // 分块写：单次调用上限 64。写线程若被调度延迟，pending 可能积到
-            // 几百个；分块能把单次桥接参数数组的大小与写回失败的影响面都限住。
-            var offset = 0
-            while offset < packets.count {
-                let end = min(offset + Self.maxChunk, packets.count)
-                let slice = Array(packets[offset..<end])
-                let afSlice = Array(afs[offset..<end])
-                lock.lock(); counters.totalCalls += 1; lock.unlock()
-                if !write(slice, afSlice) {
+            // 分块写：单次调用上限 64。常见情况（<= 64 包）直接零拷贝透传，
+            // 避免每批多构造两个 Array；totalCalls 累加合并到批次末尾单次加锁。
+            var calls = 0
+            if packets.count <= Self.maxChunk {
+                calls = 1
+                if !write(packets, afs) {
                     lock.lock()
-                    counters.failedPackets += slice.count
-                    for i in offset..<end {
-                        counters.failedByEngine[engines[i], default: 0] += 1
+                    counters.totalCalls += 1
+                    counters.failedPackets += packets.count
+                    for eng in engines {
+                        counters.failedByEngine[eng, default: 0] += 1
                     }
                     lock.unlock()
+                    calls = 0
                 }
-                offset = end
+            } else {
+                var offset = 0
+                while offset < packets.count {
+                    let end = min(offset + Self.maxChunk, packets.count)
+                    let slice = Array(packets[offset..<end])
+                    let afSlice = Array(afs[offset..<end])
+                    calls += 1
+                    if !write(slice, afSlice) {
+                        lock.lock()
+                        counters.failedPackets += slice.count
+                        for i in offset..<end {
+                            counters.failedByEngine[engines[i], default: 0] += 1
+                        }
+                        lock.unlock()
+                    }
+                    offset = end
+                }
+            }
+            if calls > 0 {
+                lock.lock()
+                counters.totalCalls += calls
+                lock.unlock()
             }
         }
     }

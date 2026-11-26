@@ -28,11 +28,9 @@ extension PacketDispatcher {
         guard running else { return }
         flow.readPackets { [weak self] packets, _ in
             guard let self = self, self.running else { return }
-            if !packets.isEmpty {
-                self.counters.async(flags: .barrier) {
-                    self.inboundCount += UInt64(packets.count)
-                }
-            }
+            let batchNow = Date()
+            var lastPinnedKey4: PinnedKey4?
+            var lastPinnedOut4: Outbound?
             // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
             // 整批包共用——原来每个包都要加锁并复制一次数组。
             let table = self.lock.withLock { self.table }
@@ -84,9 +82,11 @@ extension PacketDispatcher {
                     guard let dst6 = IPv6Prefix.destination(of: packet) else { continue }
                     seq &+= 1
                     let outbound6: Outbound?
+                    var wasPinned6 = false
                     let connKey6 = self.flowKey6(packet)
-                    if let connKey6, let pinned = self.pinnedOutbound(connKey6) {
+                    if let connKey6, let pinned = self.pinnedOutbound(connKey6, now: batchNow) {
                         outbound6 = pinned
+                        wasPinned6 = true
                     } else {
                     // IPv6 也走用户规则：IP-CIDR6 / PROTOCOL 这类与地址族
                     // 无关的规则必须能命中，否则它们等于永远不生效。
@@ -114,7 +114,9 @@ extension PacketDispatcher {
                         outbound6 = .direct
                     }
                     }
-                    if let connKey6, let outbound6 { self.rememberFlow(connKey6, outbound6) }
+                    if !wasPinned6, let connKey6, let outbound6 {
+                        self.rememberFlow(connKey6, outbound6, now: batchNow)
+                    }
                     if self.shouldLogPacket(seq) {
                         let src = IPv6Prefix.source(of: packet).map(IPv6Prefix.string) ?? "?"
                         Diag.log("pump", "#\(seq) \(src) -> "
@@ -185,22 +187,36 @@ extension PacketDispatcher {
                 // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
                 // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
                 // 把其中一段改成直连）。
-                let connKey = self.flowKey4(packet, dst: dst)
+                let connKey = self.pinnedKey4(packet, dst: dst)
                 let outbound: Outbound?
+                var wasPinned = false
                 var matchedRuleSource: String?
-                var hit: (domain: String, realIPs: [String])?
-                var domain: String?
                 // 假 IP 反查必须在 pinned 分支之外做：连接钉住的是出站，
                 // 但每个包仍然需要把假 IP 还原成真实 IP，否则流式引擎会
                 // 收到 198.18.x.x，请求记录也显示假地址。
-                hit = self.fakeIPPool.lookup(fakeIP: IPPrefix.string(dst))
-                domain = hit?.domain
-                // 规则匹配和流式交接都要真实 IP；钉住的流也不能省——
-                // 引擎的 SOCKS/DIRECT 分支仍靠它决定实际拨号地址。
+                // 使用网络序 UInt32 热路径反查：非 198.18.0.0/16 零分配零加锁。
+                let hit = self.fakeIPPool.lookup(fakeIPv4: dst)
+                var domain: String? = hit?.domain
                 let realIPString = hit?.realIPs.first
-                let realIP = realIPString.flatMap { IPPrefix.parseIP($0) }
-                if let connKey, let pinned = self.pinnedOutbound(connKey) {
-                    outbound = pinned
+                let realIP = hit?.firstRealU32
+                if let connKey {
+                    if connKey == lastPinnedKey4, let cached = lastPinnedOut4 {
+                        outbound = cached
+                        wasPinned = true
+                    } else if let pinned = self.pinnedOutbound4(connKey, now: batchNow) {
+                        outbound = pinned
+                        wasPinned = true
+                        lastPinnedKey4 = connKey
+                        lastPinnedOut4 = pinned
+                    } else {
+                        outbound = nil
+                    }
+                } else {
+                    outbound = nil
+                }
+                let resolvedOutbound: Outbound?
+                if let outbound {
+                    resolvedOutbound = outbound
                 } else {
                     let sniff = self.protocolHint(packet: packet, dst: dst)
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
@@ -218,33 +234,37 @@ extension PacketDispatcher {
                     )
                     let matched = rules?.matchedRule(for: ctx)
                     if let matched, let engine = rules {
-                        outbound = engine.outbound(for: matched)
+                        resolvedOutbound = engine.outbound(for: matched)
                         matchedRuleSource = matched.source
                     } else if let finalSource = rules?.finalRuleSource,
                               let final = rules?.finalOutbound {
-                        outbound = final
+                        resolvedOutbound = final
                         matchedRuleSource = finalSource
                     } else if let engine = table?.match(dst)?.engine {
-                        outbound = .tunnel(engine)
+                        resolvedOutbound = .tunnel(engine)
                     } else if let d = defaultOut {
-                        outbound = d
+                        resolvedOutbound = d
                     } else {
                         if !self.warnedMissingFinal {
                             self.warnedMissingFinal = true
                             Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
                                     + "请在「规则」页设置「其余流量」的出栈策略。")
                         }
-                        outbound = .direct
+                        resolvedOutbound = .direct
                     }
                 }
-                if let connKey, let outbound { self.rememberFlow(connKey, outbound) }
+                if !wasPinned, let connKey, let resolvedOutbound {
+                    self.rememberFlow4(connKey, resolvedOutbound, now: batchNow)
+                    lastPinnedKey4 = connKey
+                    lastPinnedOut4 = resolvedOutbound
+                }
 
                 if self.shouldLogPacket(seq) {
                     let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
-                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(outbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
+                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(resolvedOutbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
                 }
 
-                guard let outbound else { continue }
+                guard let outbound = resolvedOutbound else { continue }
 
                 // 假 IP 的还原只属于三层隧道：它们要拿真实目的地址去选路。
                 // 流式/DIRECT 出口**故意保留假 IP**，让 hev 的 SOCKS 交接能
@@ -253,8 +273,15 @@ extension PacketDispatcher {
                 // REJECT 也用原包（假地址）构造 RST/ICMP，客户端才认。
                 var outgoing = packet
                 if case .tunnel = outbound, let hit {
-                    guard let firstReal = hit.realIPs.first,
-                          let restored = SourceRewriter.rewrite(packet, destination: firstReal) else {
+                    let restored: Data?
+                    if let firstRealU32 = hit.firstRealU32 {
+                        restored = SourceRewriter.rewrite(packet, destinationAddress: firstRealU32)
+                    } else if let firstReal = hit.realIPs.first {
+                        restored = SourceRewriter.rewrite(packet, destination: firstReal)
+                    } else {
+                        restored = nil
+                    }
+                    guard let restored else {
                         // DNS 响应还没解析完（或该域名上游无 A 记录）就来
                         // 了连接：没有真实地址可用。丢弃比死循环好。
                         Diag.log("fake", "假IP \(IPPrefix.string(dst)) 无真实地址，丢弃（域名=\(hit.domain)）")
@@ -262,7 +289,7 @@ extension PacketDispatcher {
                     }
                     outgoing = restored
                     // 记住「真实IP → 假IP」，回程把源地址改回去。
-                    guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: IPPrefix.string(dst)) else {
+                    guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: dst) else {
                         // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
                         continue
                     }
@@ -270,7 +297,7 @@ extension PacketDispatcher {
                     // 的首次映射不足以区分连接。这里按「客户端 + 真实服务端」
                     // 登记回程键：回程包（源为真实 IP）能算出同一个键。
                     if let flowKey = self.fakeFlowKey(outgoing, outbound: false) {
-                        self.noteFakeFlow(flowKey, fakeIP: IPPrefix.string(dst))
+                        self.noteFakeFlow(flowKey, fakeIP: dst, now: batchNow)
                     }
                 }
 
@@ -399,6 +426,7 @@ extension PacketDispatcher {
             }
             self.lock.lock()
             if seq > self.inboundSeq { self.inboundSeq = seq }
+            self.inboundCount &+= UInt64(packets.count)
             self.lock.unlock()
             self.pump()
         }
@@ -419,8 +447,17 @@ extension PacketDispatcher {
     /// **用独立锁**：这张表在热路径上（每个假 IP 包的去程与回程都要访问），
     /// 与主锁共用会让它与路由表、引擎列表的更新互相阻塞。
     struct FlowNAT {
-        let fakeIP: String
+        let fakeIP: UInt32
         var lastSeen: Date
+    }
+
+    /// 假 IP 回程连接五元组键（零 String 分配）。
+    struct FakeFlowKey: Hashable {
+        let clientIP: UInt32
+        let serverIP: UInt32
+        let clientPort: UInt16
+        let serverPort: UInt16
+        let proto: UInt8
     }
 
     /// 按连接记录内核为 L3 引擎选择的源地址。
@@ -450,10 +487,14 @@ extension PacketDispatcher {
     /// 顶到几千条；不设上限会一直增长到进程结束。
     static let fakeNATLimit = 8192
 
-    func noteFakeNAT(realIPs: [String], fakeIP: String) -> Bool {
+    func noteFakeNAT(realIPs: [String], fakeIP: UInt32) -> Bool {
         guard !realIPs.isEmpty else { return true }
+        var parsed: [UInt32] = []
+        parsed.reserveCapacity(realIPs.count)
+        for s in realIPs { if let u = IPPrefix.parseIP(s) { parsed.append(u) } }
+        guard !parsed.isEmpty else { return true }
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        let additions = realIPs.filter { fakeNAT[$0] == nil }.count
+        let additions = parsed.filter { fakeNAT[$0] == nil }.count
         guard fakeNAT.count + additions <= Self.fakeNATLimit else {
             if !warnedFakeNATFull {
                 warnedFakeNATFull = true
@@ -461,7 +502,7 @@ extension PacketDispatcher {
             }
             return false
         }
-        for real in realIPs {
+        for real in parsed {
             // 同一个真实 IP 被多个域名共享时保留**先建立**的映射：
             // 覆盖会让已有连接的回程源地址被改成另一个假 IP，直接 RST。
             if fakeNAT[real] == nil { fakeNAT[real] = fakeIP }
@@ -469,39 +510,41 @@ extension PacketDispatcher {
         return true
     }
 
-    func fakeNATLookup(realIP: String) -> String? {
-        fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        return fakeNAT[realIP]
-    }
-
-    /// 连接五元组归一化：客户端 IP/端口 + 服务器 IP/端口 + 协议。
+    /// 连接五元组归一化：客户端 IP/端口 + 服务器 IP/端口 + 协议（零 String 分配）。
     /// 去程（app→fakeIP）和回程（realIP→app）都能算出同一个键，
     /// 用来解决多个域名共享真实 IP 时按 realIP 索引会互相覆盖的问题。
-    func fakeFlowKey(_ packet: Data, outbound: Bool) -> String? {
+    func fakeFlowKey(_ packet: Data, outbound: Bool) -> FakeFlowKey? {
         guard let src = IPPrefix.source(of: packet),
               let dst = IPPrefix.destination(of: packet),
               let srcPort = IPPrefix.sourcePort(of: packet),
               let dstPort = IPPrefix.destinationPort(of: packet),
               let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
-        let clientIP = outbound ? IPPrefix.string(dst) : IPPrefix.string(src)
-        let serverIP = outbound ? IPPrefix.string(src) : IPPrefix.string(dst)
-        let clientPort = outbound ? dstPort : srcPort
-        let serverPort = outbound ? srcPort : dstPort
-        return "\(proto)|\(clientIP)|\(clientPort)|\(serverIP)|\(serverPort)"
+        return FakeFlowKey(
+            clientIP: outbound ? dst : src,
+            serverIP: outbound ? src : dst,
+            clientPort: outbound ? dstPort : srcPort,
+            serverPort: outbound ? srcPort : dstPort,
+            proto: proto
+        )
     }
 
-    func noteFakeFlow(_ key: String, fakeIP: String) {
+    func noteFakeFlow(_ key: FakeFlowKey, fakeIP: UInt32, now: Date = Date()) {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
         if fakeFlowNAT[key] == nil, fakeFlowNAT.count >= Self.fakeNATLimit { return }
-        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeen: Date())
+        fakeFlowNAT[key] = FlowNAT(fakeIP: fakeIP, lastSeen: now)
     }
 
-    func fakeFlowLookup(_ key: String) -> String? {
+    /// 单锁回程假 IP 查询：空表立刻早退；命中时返回网络序 UInt32（零 String 分配）。
+    func lookupFakeReturnIP(_ packet: Data, src: UInt32) -> UInt32? {
         fakeNATLock.lock(); defer { fakeNATLock.unlock() }
-        guard var entry = fakeFlowNAT[key] else { return nil }
-        entry.lastSeen = Date()
-        fakeFlowNAT[key] = entry
-        return entry.fakeIP
+        if fakeNAT.isEmpty && fakeFlowNAT.isEmpty { return nil }
+        if !fakeFlowNAT.isEmpty, let key = fakeFlowKey(packet, outbound: true),
+           var entry = fakeFlowNAT[key] {
+            entry.lastSeen = Date()
+            fakeFlowNAT[key] = entry
+            return entry.fakeIP
+        }
+        return fakeNAT[src]
     }
 
     /// 清理 10 分钟没有回程的 flow 映射。活跃连接每个回程包都会刷新
