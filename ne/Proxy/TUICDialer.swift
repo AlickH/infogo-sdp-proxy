@@ -565,11 +565,17 @@ actor TUICSwiftCore: TUICCoreHandle {
             var buf = Data()
             while buf.count < 65536 {
                 let chunk: (Data?, Bool, Error?) = await withCheckedContinuation { cont in
-                    stream.receive(maximumLength: 16384) { data, eof, error in
+                    stream.receive(maximumLength: 65536) { data, eof, error in
                         cont.resume(returning: (data, eof, error))
                     }
                 }
-                if let d = chunk.0, !d.isEmpty { buf.append(d) }
+                if let d = chunk.0, !d.isEmpty {
+                    if buf.isEmpty {
+                        buf = d
+                    } else {
+                        buf.append(d)
+                    }
+                }
                 if chunk.1 || chunk.2 != nil { break }
             }
             guard let self, !buf.isEmpty else { return }
@@ -1262,22 +1268,33 @@ private enum TUICUOT {
     }
 
     static func encodePacketAddress(host: String, port: UInt16) -> Data? {
-        var out = Data()
-        if let v4 = IPv4Address(host) {
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            var out = Data(capacity: 7)
             out.append(0x00)
-            out.append(contentsOf: v4.rawValue)
-        } else if let v6 = IPv6Address(host) {
-            out.append(0x01)
-            out.append(contentsOf: v6.rawValue)
-        } else {
-            let name = Array(host.utf8)
-            guard !name.isEmpty, name.count <= 255 else { return nil }
-            out.append(0x02)
-            out.append(UInt8(name.count))
-            out.append(contentsOf: name)
+            withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
+            var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+            withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
+            return out
         }
-        out.append(UInt8(port >> 8))
-        out.append(UInt8(port & 0xff))
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            var out = Data(capacity: 19)
+            out.append(0x01)
+            withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
+            var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+            withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
+            return out
+        }
+        let utf8 = host.utf8
+        let count = utf8.count
+        guard count > 0, count <= 255 else { return nil }
+        var out = Data(capacity: 4 + count)
+        out.append(0x02)
+        out.append(UInt8(count))
+        out.append(contentsOf: utf8)
+        var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+        withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
         return out
     }
 
@@ -1528,24 +1545,33 @@ enum TUICAddress {
 
     /// 0x00 域名 / 0x01 IPv4 / 0x02 IPv6，然后端口 u16。
     static func encode(host: String, port: UInt16) -> Data? {
-        var out = Data()
         var v4 = in_addr()
-        var v6 = in6_addr()
         if inet_pton(AF_INET, host, &v4) == 1 {
+            var out = Data(capacity: 7)
             out.append(0x01)
             withUnsafeBytes(of: &v4) { out.append(contentsOf: $0) }
-        } else if inet_pton(AF_INET6, host, &v6) == 1 {
+            var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+            withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
+            return out
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            var out = Data(capacity: 19)
             out.append(0x02)
             withUnsafeBytes(of: &v6) { out.append(contentsOf: $0) }
-        } else {
-            let bytes = Array(host.utf8)
-            guard !bytes.isEmpty, bytes.count <= 255 else { return nil }
-            out.append(0x00)
-            out.append(UInt8(bytes.count))
-            out.append(contentsOf: bytes)
+            var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+            withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
+            return out
         }
-        out.append(UInt8(port >> 8))
-        out.append(UInt8(port & 0xff))
+        let utf8 = host.utf8
+        let count = utf8.count
+        guard count > 0, count <= 255 else { return nil }
+        var out = Data(capacity: 4 + count)
+        out.append(0x00)
+        out.append(UInt8(count))
+        out.append(contentsOf: utf8)
+        var p: (UInt8, UInt8) = (UInt8(port >> 8), UInt8(port & 0xff))
+        withUnsafeBytes(of: &p) { out.append(contentsOf: $0) }
         return out
     }
 }

@@ -196,6 +196,7 @@ final class RealmDatagramSocket: @unchecked Sendable {
     private let fd: Int32
     private let lock = NSLock()
     private var datagramHandler: ((Data, RealmAddress) -> Void)?
+    private var rawDatagramHandler: ((UnsafeRawBufferPointer, sockaddr_in) -> Void)?
     private var closed = false
     private let exited = DispatchSemaphore(value: 0)
 
@@ -206,6 +207,11 @@ final class RealmDatagramSocket: @unchecked Sendable {
         }
         var reuse: Int32 = 1
         setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                   socklen_t(MemoryLayout<Int32>.size))
+        var bufSize: Int32 = 2 * 1024 * 1024
+        setsockopt(descriptor, SOL_SOCKET, SO_RCVBUF, &bufSize,
+                   socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(descriptor, SOL_SOCKET, SO_SNDBUF, &bufSize,
                    socklen_t(MemoryLayout<Int32>.size))
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
@@ -257,22 +263,34 @@ final class RealmDatagramSocket: @unchecked Sendable {
     func setDatagramHandler(_ handler: ((Data, RealmAddress) -> Void)?) {
         lock.lock()
         datagramHandler = handler
+        if handler != nil { rawDatagramHandler = nil }
         lock.unlock()
+    }
+
+    /// 零拷贝原始数据报回调：直接传递接收缓冲切片与 sockaddr_in，避免每包 Data 复制和 inet_ntop。
+    func setRawDatagramHandler(_ handler: ((UnsafeRawBufferPointer, sockaddr_in) -> Void)?) {
+        lock.lock()
+        rawDatagramHandler = handler
+        if handler != nil { datagramHandler = nil }
+        lock.unlock()
+    }
+
+    @discardableResult
+    func sendRaw(_ bytes: UnsafeRawBufferPointer, to target: sockaddr_in) -> Bool {
+        var targetAddress = target
+        let sent = withUnsafePointer(to: &targetAddress) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                sendto(fd, bytes.baseAddress, bytes.count, 0, $0,
+                       socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return sent == bytes.count
     }
 
     @discardableResult
     func send(_ data: Data, to address: RealmAddress) -> Bool {
         guard let target = address.sockaddr else { return false }
-        var targetAddress = target
-        let sent = data.withUnsafeBytes { raw -> Int in
-            withUnsafePointer(to: &targetAddress) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(fd, raw.baseAddress, raw.count, 0, $0,
-                           socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
-        return sent == data.count
+        return data.withUnsafeBytes { sendRaw($0, to: target) }
     }
 
     func close() {
@@ -283,6 +301,7 @@ final class RealmDatagramSocket: @unchecked Sendable {
         }
         closed = true
         datagramHandler = nil
+        rawDatagramHandler = nil
         lock.unlock()
         _ = exited.wait(timeout: .now() + 2)
         Darwin.close(fd)
@@ -307,9 +326,14 @@ final class RealmDatagramSocket: @unchecked Sendable {
             }
             if count > 0 {
                 lock.lock()
-                let handler = datagramHandler
+                let rawHandler = rawDatagramHandler
+                let handler = rawHandler == nil ? datagramHandler : nil
                 lock.unlock()
-                if let handler, let source = RealmAddress(from) {
+                if let rawHandler {
+                    buffer.withUnsafeBytes { raw in
+                        rawHandler(UnsafeRawBufferPointer(rebasing: raw[0..<count]), from)
+                    }
+                } else if let handler, let source = RealmAddress(from) {
                     handler(Data(buffer[0..<count]), source)
                 }
                 continue
@@ -930,13 +954,18 @@ final class RealmControlClient: @unchecked Sendable {
 /// socket 原样发给对端，反向亦然。这样就保留了打洞时的源端口/NAT 映射。
 private final class RealmRelayState: @unchecked Sendable {
     private let lock = NSLock()
-    private var client: RealmAddress?
+    private var client: sockaddr_in?
 
-    func update(client: RealmAddress) {
-        lock.lock(); self.client = client; lock.unlock()
+    func update(client: sockaddr_in) {
+        lock.lock()
+        if self.client?.sin_port != client.sin_port
+            || self.client?.sin_addr.s_addr != client.sin_addr.s_addr {
+            self.client = client
+        }
+        lock.unlock()
     }
 
-    func current() -> RealmAddress? {
+    func current() -> sockaddr_in? {
         lock.lock(); defer { lock.unlock() }
         return client
     }
@@ -952,19 +981,24 @@ final class Hysteria2RealmTunnel: @unchecked Sendable {
     private var closed = false
 
     init(punchSocket: RealmDatagramSocket, peer: RealmAddress) throws {
+        guard let peerAddr = peer.sockaddr else {
+            throw DialerError.transport("realm: 对端地址无效 \(peer)")
+        }
+        let peerIP = peerAddr.sin_addr.s_addr
+        let peerPort = peerAddr.sin_port
         let relay = try RealmDatagramSocket(bindHost: "127.0.0.1")
         self.punchSocket = punchSocket
         self.relaySocket = relay
         self.relayPort = relay.localAddress.port
         let state = RealmRelayState()
-        relay.setDatagramHandler { data, from in
+        relay.setRawDatagramHandler { bytes, from in
             state.update(client: from)
-            _ = punchSocket.send(data, to: peer)
+            _ = punchSocket.sendRaw(bytes, to: peerAddr)
         }
-        punchSocket.setDatagramHandler { data, from in
-            guard from == peer else { return }
+        punchSocket.setRawDatagramHandler { bytes, from in
+            guard from.sin_addr.s_addr == peerIP && from.sin_port == peerPort else { return }
             guard let client = state.current() else { return }
-            _ = relay.send(data, to: client)
+            _ = relay.sendRaw(bytes, to: client)
         }
         Hysteria2RealmLog.log("中继就绪 127.0.0.1:\(relayPort) ↔ \(peer)")
     }
@@ -979,7 +1013,9 @@ final class Hysteria2RealmTunnel: @unchecked Sendable {
         }
         closed = true
         lock.unlock()
+        punchSocket.setRawDatagramHandler(nil)
         punchSocket.setDatagramHandler(nil)
+        relaySocket.setRawDatagramHandler(nil)
         relaySocket.setDatagramHandler(nil)
         punchSocket.close()
         relaySocket.close()

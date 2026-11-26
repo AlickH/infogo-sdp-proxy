@@ -69,6 +69,7 @@ final class PrefixedProxyStream: ProxyStream, @unchecked Sendable {
     private let base: ProxyStream
     private let lock = NSLock()
     private var prefix: Data
+    private var prefixOffset = 0
 
     init(base: ProxyStream, prefix: Data) {
         self.base = base
@@ -88,10 +89,23 @@ final class PrefixedProxyStream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !prefix.isEmpty {
-            let n = min(maximumLength, prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        let avail = prefix.count - prefixOffset
+        if avail > 0 {
+            let maxLen = max(1, maximumLength)
+            let chunk: Data
+            if prefixOffset == 0 && avail <= maxLen {
+                chunk = prefix
+                prefix = Data()
+            } else {
+                let n = min(maxLen, avail)
+                let start = prefix.startIndex + prefixOffset
+                chunk = Data(prefix[start..<(start + n)])
+                prefixOffset += n
+                if prefixOffset == prefix.count {
+                    prefix = Data()
+                    prefixOffset = 0
+                }
+            }
             lock.unlock()
             completion(chunk, false, nil)
             return
