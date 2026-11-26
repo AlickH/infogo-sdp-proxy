@@ -113,12 +113,17 @@ struct PolicyPane: View {
         if let forced = MergedTunnel.shared.selection(for: group.name), !forced.isEmpty {
             return "强制：\(forced)"
         }
-        if group.type.lowercased() == "select" {
+        switch group.type.lowercased() {
+        case "select":
             let picked = group.proxies.first ?? ""
             return picked.isEmpty ? "没有成员" : picked
+        case "fallback":
+            return group.proxies.isEmpty ? "没有成员" : "按顺序取第一个健康"
+        case "smart":
+            return group.proxies.isEmpty ? "没有成员" : "按智能评分自动选"
+        default:
+            return group.proxies.isEmpty ? "没有成员" : "按延迟自动选"
         }
-        if group.proxies.isEmpty { return "没有成员" }
-        return group.type.lowercased() == "fallback" ? "按顺序取第一个健康" : "按延迟自动选"
     }
 }
 
@@ -132,6 +137,8 @@ struct PolicyGroupSheet: View {
     var onClose: () -> Void
 
     @State private var latency: [String: Int] = [:]
+    @State private var smartStats: [String: MergedTunnel.SmartNodeStat] = [:]
+    @State private var resettingSmart = false
     @State private var probing = false
     @State private var probed = false
     @State private var pollTimer: Timer?
@@ -143,11 +150,19 @@ struct PolicyGroupSheet: View {
     @State private var contentWidth: CGFloat = 0
 
     private var isSelect: Bool { group.type.lowercased() == "select" }
+    private var isSmart: Bool { group.type.lowercased() == "smart" }
 
-    /// 自动组（url-test / fallback）实际会选谁：有测速结果时取最快的一个。
+    /// 自动组（url-test / fallback / smart）实际会选谁。
     private var autoBest: String? {
         guard !isSelect else { return nil }
         if group.type.lowercased() == "fallback" { return group.proxies.first }
+        if isSmart, !smartStats.isEmpty {
+            let healthy = group.proxies.compactMap { m -> (String, Int)? in
+                guard let st = smartStats[m], st.cooldownSec == 0 else { return nil }
+                return (m, st.scoreMs)
+            }
+            if let best = healthy.min(by: { $0.1 < $1.1 })?.0 { return best }
+        }
         return group.proxies
             .compactMap { m in latency[m].map { (m, $0) } }
             .min { $0.1 < $1.1 }?.0
@@ -172,6 +187,7 @@ struct PolicyGroupSheet: View {
             pollTimer?.invalidate()
             pollTimer = nil
             if !result.isEmpty { latency = result }
+            if isSmart { loadSmartStats() }
             probing = false
         }
     }
@@ -183,6 +199,21 @@ struct PolicyGroupSheet: View {
     private func loadCached() {
         MergedTunnel.probeLatencies(measure: false) { result in
             if !result.isEmpty { latency = result }
+        }
+        if isSmart { loadSmartStats() }
+    }
+
+    private func loadSmartStats() {
+        MergedTunnel.fetchSmartStats { stats in
+            smartStats = stats
+        }
+    }
+
+    private func resetSmartStats() {
+        resettingSmart = true
+        MergedTunnel.resetSmartStats { _ in
+            resettingSmart = false
+            loadSmartStats()
         }
     }
 
@@ -221,6 +252,9 @@ struct PolicyGroupSheet: View {
                 if let type = types[member] {
                     ProxyMetadataTag(text: type.uppercased(),
                                      backgroundColor: GlassCardTintPalette.networkActivityBlue)
+                }
+                if isSmart, let st = smartStats[member] {
+                    smartTags(st)
                 }
                 Spacer(minLength: 0)
                 latencyTag(member)
@@ -277,6 +311,25 @@ struct PolicyGroupSheet: View {
         return GlassCardTintPalette.red
     }
 
+    @ViewBuilder
+    private func smartTags(_ st: MergedTunnel.SmartNodeStat) -> some View {
+        if st.cooldownSec > 0 {
+            ProxyMetadataTag(text: "冷却 \(st.cooldownSec)s",
+                             backgroundColor: GlassCardTintPalette.red,
+                             monospacedDigits: true)
+        } else if st.samples > 0 {
+            let rateTint: Color = st.successRate >= 90
+                ? GlassCardTintPalette.connectionGreen
+                : (st.successRate >= 70 ? GlassCardTintPalette.orange : GlassCardTintPalette.red)
+            ProxyMetadataTag(text: "\(st.successRate)%",
+                             backgroundColor: rateTint,
+                             monospacedDigits: true)
+            ProxyMetadataTag(text: "评分 \(st.scoreMs)",
+                             backgroundColor: latencyTint(st.scoreMs),
+                             monospacedDigits: true)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // 不要在这里套 GeometryReader：它会撑满可用空间且不按内容定高，
@@ -284,9 +337,20 @@ struct PolicyGroupSheet: View {
             // 宽度改用 onGeometryChange 读取，布局仍由 VStack 正常撑开。
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(subtitle)
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
+                    HStack(spacing: 8) {
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        Spacer(minLength: 0)
+                        if isSmart {
+                            Button(resettingSmart ? "重置中…" : "重置智能统计") {
+                                resetSmartStats()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(resettingSmart)
+                        }
+                    }
 
                     ProxyCardGrid(
                         availableWidth: max(0, contentWidth - 32),

@@ -495,63 +495,225 @@ extension StreamProxyEngine {
                 remoteAddress: h?.realIP ?? dialHost,
                 country: Self.countryText(for: h?.realIP ?? dialHost))
 
-            let policyName = h?.policy ?? ""
-            let targetASN: UInt64? = (h?.realIP ?? dialHost)
-                .flatMap { IPPrefix.parseIP($0) }
+            let initialPolicy = h?.policy ?? ""
+            let groupName = Self.groupName(fromRule: h?.rule)
+            let realIPU32 = IPPrefix.parseIP(h?.realIP ?? dialHost)
+            let targetASN: UInt64? = realIPU32
                 .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+            let canFailover = !alreadyReplied && groupName != nil
+            let failoverFn = snapshotSmartFailoverResolver()
 
-            native.connectTimed(host: dialHost, port: port, queue: connQueue,
-                                timing: { ms in
-                RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
-                Diag.log("timing", "\(target):\(port) 代理就绪=\(ms)ms")
-            }) { result in
-                switch result {
-                case .success(let stream):
-                    let connectMs = Int(Date().timeIntervalSince(requestStart) * 1000)
-                    RequestLog.shared.markConnected(reqID, milliseconds: connectMs)
-                    LatencyStore.shared.recordSuccess(
-                        policyName, connectMs: connectMs, host: target, asn: targetASN)
-                    Diag.log("timing", "\(target):\(port) 节点=\(h?.policy ?? "?") connect=\(connectMs)ms")
-                    if !alreadyReplied {
-                        _ = send(relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+            /// 协调一次连接的透明故障转移与慢握手切换（最多重试 2 次），确保仅一条胜出流接管 relayFD。
+            final class SmartDialCoordinator: @unchecked Sendable {
+                private let lock = NSLock()
+                private var settled = false
+                private var inFlight = 0
+                private var tried: Set<String> = []
+                private var retriesUsed = 0
+                private var slowTimer: DispatchWorkItem?
+                private let maxRetries = 2
+
+                let reqID: UUID
+                let requestStart: Date
+                let relayFD: Int32
+                let connQueue: DispatchQueue
+                let target: String
+                let dialHost: String
+                let port: UInt16
+                let domainHint: String?
+                let realIPU32: UInt32?
+                let targetASN: UInt64?
+                let groupName: String?
+                let canFailover: Bool
+                let alreadyReplied: Bool
+                let initialBytes: Data
+                let engineName: String
+                let failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+
+                init(reqID: UUID, requestStart: Date, relayFD: Int32,
+                     connQueue: DispatchQueue, target: String, dialHost: String, port: UInt16,
+                     domainHint: String?, realIPU32: UInt32?, targetASN: UInt64?,
+                     groupName: String?, canFailover: Bool, alreadyReplied: Bool,
+                     initialBytes: Data, engineName: String,
+                     failover: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?) {
+                    self.reqID = reqID
+                    self.requestStart = requestStart
+                    self.relayFD = relayFD
+                    self.connQueue = connQueue
+                    self.target = target
+                    self.dialHost = dialHost
+                    self.port = port
+                    self.domainHint = domainHint
+                    self.realIPU32 = realIPU32
+                    self.targetASN = targetASN
+                    self.groupName = groupName
+                    self.canFailover = canFailover
+                    self.alreadyReplied = alreadyReplied
+                    self.initialBytes = initialBytes
+                    self.engineName = engineName
+                    self.failover = failover
+                }
+
+                private func cancelSlowTimer() {
+                    lock.lock()
+                    let t = slowTimer
+                    slowTimer = nil
+                    lock.unlock()
+                    t?.cancel()
+                }
+
+                func launch(policyName: String, dialer: any ProxyDialer, isPrimary: Bool) {
+                    let attemptStart = Date()
+                    lock.lock()
+                    tried.insert(policyName)
+                    inFlight += 1
+                    lock.unlock()
+
+                    // 慢握手保护：仅对主尝试启用（4 秒内未连上且存在健康备选节点时，并行拉起次优节点）。
+                    if isPrimary, canFailover, let groupName, let failover {
+                        let timer = DispatchWorkItem { [weak self] in
+                            guard let self else { return }
+                            let excluding: Set<String>? = {
+                                self.lock.lock(); defer { self.lock.unlock() }
+                                guard !self.settled, self.retriesUsed < self.maxRetries else { return nil }
+                                self.retriesUsed += 1
+                                return self.tried
+                            }()
+                            guard let excluding,
+                                  let nextPolicy = failover(groupName, self.domainHint ?? self.target,
+                                                            self.realIPU32, excluding),
+                                  let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) else {
+                                return
+                            }
+                            Diag.log("proxy", "\(self.engineName) smart 慢握手切换 \(self.target):\(self.port) \(policyName) → \(nextPolicy)")
+                            self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
+                        }
+                        lock.lock()
+                        slowTimer = timer
+                        lock.unlock()
+                        connQueue.asyncAfter(deadline: .now() + 4.0, execute: timer)
                     }
-                    let relay = NativeRelay(fd: relayFD, stream: stream,
-                                            queue: connQueue)
-                    relay.onFirstByte = {
-                        let ms = Int(Date().timeIntervalSince(requestStart) * 1000)
-                        RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
-                        LatencyStore.shared.recordFirstByte(
-                            policyName, firstByteMs: ms, host: target, asn: targetASN)
-                        Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+
+                    dialer.connectTimed(host: dialHost, port: port, queue: connQueue,
+                                        timing: { [reqID, target, port] ms in
+                        RequestLog.shared.markProxyReady(reqID, milliseconds: ms)
+                        Diag.log("timing", "\(target):\(port) 代理就绪=\(ms)ms")
+                    }) { [self] result in
+                        if isPrimary { self.cancelSlowTimer() }
+                        switch result {
+                        case .success(let stream):
+                            let connectMs = Int(Date().timeIntervalSince(attemptStart) * 1000)
+                            LatencyStore.shared.recordSuccess(
+                                policyName, connectMs: connectMs, host: self.target, asn: self.targetASN)
+                            let won: Bool = {
+                                self.lock.lock(); defer { self.lock.unlock() }
+                                self.inFlight = max(0, self.inFlight - 1)
+                                if self.settled { return false }
+                                self.settled = true
+                                return true
+                            }()
+                            guard won else {
+                                stream.cancel()
+                                return
+                            }
+                            self.cancelSlowTimer()
+                            let totalConnectMs = Int(Date().timeIntervalSince(self.requestStart) * 1000)
+                            RequestLog.shared.markConnected(self.reqID, milliseconds: totalConnectMs)
+                            Diag.log("timing", "\(self.target):\(self.port) 节点=\(policyName) connect=\(connectMs)ms")
+                            if !self.alreadyReplied {
+                                _ = send(self.relayFD, [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                            }
+                            let relay = NativeRelay(fd: self.relayFD, stream: stream,
+                                                    queue: self.connQueue)
+                            let target = self.target
+                            let port = self.port
+                            let reqID = self.reqID
+                            let targetASN = self.targetASN
+                            relay.onFirstByte = {
+                                let ms = Int(Date().timeIntervalSince(attemptStart) * 1000)
+                                RequestLog.shared.markFirstByte(reqID, milliseconds: ms)
+                                LatencyStore.shared.recordFirstByte(
+                                    policyName, firstByteMs: ms, host: target, asn: targetASN)
+                                Diag.log("timing", "\(target):\(port) 首字节=\(ms)ms")
+                            }
+                            relay.onFinish = { down, up in
+                                RequestLog.shared.finish(reqID, bytesIn: down,
+                                                         bytesOut: up, error: nil)
+                                LatencyStore.shared.recordTransfer(
+                                    policyName, bytesIn: down, bytesOut: up,
+                                    durationSec: Date().timeIntervalSince(attemptStart),
+                                    host: target, asn: targetASN)
+                            }
+                            relay.onTraffic = { down, up in
+                                RequestLog.shared.updateTraffic(reqID, bytesIn: down,
+                                                                bytesOut: up)
+                            }
+                            NativeRelay.retain(relay)
+                            relay.start()
+                            if !self.initialBytes.isEmpty {
+                                stream.send(self.initialBytes) { _ in }
+                            }
+                        case .failure(let e):
+                            LatencyStore.shared.recordFailure(policyName, host: self.target, asn: self.targetASN)
+                            enum Action { case ignore, retry(Set<String>), waitOthers, giveUp }
+                            let action: Action = {
+                                self.lock.lock(); defer { self.lock.unlock() }
+                                self.inFlight = max(0, self.inFlight - 1)
+                                if self.settled { return .ignore }
+                                if self.canFailover, self.retriesUsed < self.maxRetries {
+                                    self.retriesUsed += 1
+                                    return .retry(self.tried)
+                                }
+                                if self.inFlight > 0 { return .waitOthers }
+                                self.settled = true
+                                return .giveUp
+                            }()
+                            switch action {
+                            case .retry(let excluding):
+                                if let groupName = self.groupName,
+                                   let failover = self.failover,
+                                   let nextPolicy = failover(groupName, self.domainHint ?? self.target,
+                                                             self.realIPU32, excluding),
+                                   let nextDialer = DialerRegistry.shared.dialer(for: nextPolicy) {
+                                    Diag.log("proxy", "\(self.engineName) smart 透明故障转移 \(self.target):\(self.port) \(policyName) → \(nextPolicy)（\(e.localizedDescription)）")
+                                    self.launch(policyName: nextPolicy, dialer: nextDialer, isPrimary: false)
+                                    return
+                                }
+                                let shouldClose: Bool = {
+                                    self.lock.lock(); defer { self.lock.unlock() }
+                                    if self.settled || self.inFlight > 0 { return false }
+                                    self.settled = true
+                                    return true
+                                }()
+                                if shouldClose {
+                                    RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
+                                                             error: e.localizedDescription)
+                                    Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
+                                    _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                    close(self.relayFD)
+                                }
+                            case .giveUp:
+                                RequestLog.shared.finish(self.reqID, bytesIn: 0, bytesOut: 0,
+                                                         error: e.localizedDescription)
+                                Diag.log("proxy", "\(self.engineName) 原生拨号失败 \(self.target):\(self.port) \(e.localizedDescription)")
+                                _ = send(self.relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
+                                close(self.relayFD)
+                            case .waitOthers, .ignore:
+                                break
+                            }
+                        }
                     }
-                    // 连接结束时补流量并标记完成；存活期间周期性上报进度，
-                    // 长连接（IMAP / WebSocket）也能实时看到占用。
-                    relay.onFinish = { down, up in
-                        RequestLog.shared.finish(reqID, bytesIn: down,
-                                                 bytesOut: up, error: nil)
-                        LatencyStore.shared.recordTransfer(
-                            policyName, bytesIn: down, bytesOut: up,
-                            durationSec: Date().timeIntervalSince(requestStart),
-                            host: target, asn: targetASN)
-                    }
-                    relay.onTraffic = { down, up in
-                        RequestLog.shared.updateTraffic(reqID, bytesIn: down,
-                                                        bytesOut: up)
-                    }
-                    NativeRelay.retain(relay)
-                    relay.start()
-                    if !initialBytes.isEmpty {
-                        stream.send(initialBytes) { _ in }
-                    }
-                case .failure(let e):
-                    RequestLog.shared.finish(reqID, bytesIn: 0, bytesOut: 0,
-                                             error: e.localizedDescription)
-                    LatencyStore.shared.recordFailure(policyName, host: target, asn: targetASN)
-                    log("原生拨号失败 \(target):\(port) \(e.localizedDescription)")
-                    _ = send(relayFD, [0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0] as [UInt8], 10, 0)
-                    close(relayFD)
                 }
             }
+
+            let coordinator = SmartDialCoordinator(
+                reqID: reqID, requestStart: requestStart, relayFD: relayFD,
+                connQueue: connQueue, target: target, dialHost: dialHost, port: port,
+                domainHint: h?.domain, realIPU32: realIPU32, targetASN: targetASN,
+                groupName: groupName, canFailover: canFailover,
+                alreadyReplied: alreadyReplied, initialBytes: initialBytes,
+                engineName: engineName, failover: failoverFn)
+            coordinator.launch(policyName: initialPolicy, dialer: native, isPrimary: true)
             return
     }
 }

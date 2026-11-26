@@ -166,12 +166,13 @@ extension MergedProvider {
                 return nil
 
             case "smart":
+                let isUDP = (ctx?.ipProtocol == 17)
                 let site = SmartGroupRanking.siteKey(for: ctx?.domain)
                 let targetIP = ctx?.realIP ?? (ctx.flatMap { $0.destination != 0 ? $0.destination : nil })
                 let asn = targetIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
                 let priority = smartPriorities[key]
                 let now = Date()
-                var ranked: [(member: String, out: Outbound, score: Double)] = []
+                var ranked: [(member: String, name: String, out: Outbound, score: Double)] = []
                 var fallback: (String, Outbound)?
                 for member in members {
                     guard let out = resolveMember(member, &path, ctx) else { continue }
@@ -179,7 +180,7 @@ extension MergedProvider {
                     // Smart 组只允许代理成员（与服务端语义一致）：DIRECT/
                     // REJECT 没有可比较的延迟与失败状态。
                     guard let name = policyName(of: out) else { continue }
-                    guard !LatencyStore.shared.isFailing(name) else { continue }
+                    guard !LatencyStore.shared.isFailing(name, isUDP: isUDP) else { continue }
                     let factor = priority?.multiplier(for: member) ?? 1.0
                     let score = LatencyStore.shared.smartScore(
                         for: name,
@@ -187,8 +188,9 @@ extension MergedProvider {
                         asn: asn,
                         preferASN: group.preferASN,
                         priorityFactor: factor,
+                        isUDP: isUDP,
                         now: now)
-                    ranked.append((member, out, score))
+                    ranked.append((member, name, out, score))
                 }
                 guard let best = ranked.min(by: { $0.score < $1.score }) else {
                     if let fallback {
@@ -198,22 +200,41 @@ extension MergedProvider {
                     Diag.log("rule", "smart「\(group.name)」没有可用成员")
                     return nil
                 }
+                let protoTag = isUDP ? "udp" : "tcp"
                 let scopeKey = site ?? (asn.map { "as\($0)" } ?? "*")
-                let stickyKey = "\(key)|\(scopeKey)"
-                let previous = LatencyStore.shared.smartSelectedMember(for: stickyKey)
+                let stickyKey = "\(key)|\(protoTag)|\(scopeKey)"
+                let sticky = LatencyStore.shared.smartStickySelection(for: stickyKey)
                 let toleranceSec = group.tolerance > 0 ? Double(group.tolerance) / 1000.0 : 0.01
                 var chosen = best
-                if let previous,
-                   let current = ranked.first(where: { $0.member == previous }),
+                if let sticky,
+                   let current = ranked.first(where: { $0.member == sticky.member }),
+                   !SmartGroupRanking.isSharpDegradation(previousScore: sticky.score,
+                                                         currentScore: current.score),
                    !SmartGroupRanking.shouldSwitch(current: current.score,
                                                    candidate: best.score,
                                                    toleranceSec: toleranceSec) {
                     chosen = current
                 }
-                if previous != chosen.member {
-                    LatencyStore.shared.setSmartSelectedMember(chosen.member, for: stickyKey)
-                    Diag.log("rule", "smart「\(group.name)」[\(scopeKey)]→「\(chosen.member)」"
+                if sticky?.member != chosen.member {
+                    LatencyStore.shared.setSmartSelectedMember(
+                        chosen.member, score: chosen.score, for: stickyKey)
+                    Diag.log("rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)]→「\(chosen.member)」"
                              + " 分数 \(String(format: "%.0f", chosen.score * 1000))ms")
+                }
+                // 低比例探索（5%）：对闲置 >30 分钟的健康候选节点做一次真实探测，不覆盖粘性缓存。
+                if ranked.count > 1 {
+                    let candidates = ranked.map {
+                        (member: $0.member,
+                         score: $0.score,
+                         lastActivity: LatencyStore.shared.lastActivityTimestamp(
+                             for: $0.name, isUDP: isUDP))
+                    }
+                    if let exploreMember = SmartGroupRanking.pickExplorationCandidate(
+                        candidates: candidates, excluding: chosen.member, now: now),
+                       let explored = ranked.first(where: { $0.member == exploreMember }) {
+                        Diag.log("rule", "smart「\(group.name)」[\(protoTag)/\(scopeKey)] 探索「\(explored.member)」")
+                        return explored.out
+                    }
                 }
                 return chosen.out
 
@@ -248,6 +269,62 @@ extension MergedProvider {
             var visited = Set<String>()
             if let out = resolveMember(policy, &visited, ctx) { return out }
             return nil
+        }
+    }
+
+    /// Smart 策略组透明故障转移解析器：当某个候选节点建连失败或慢握手时，
+    /// 排除已尝试节点，返回同组内下一个综合评分最优的健康流式节点名。
+    /// 若该组不是 smart 类型或已被用户强制锁定，则返回 nil。
+    static func makeSmartFailoverResolver(
+        profile: Profile,
+        selections: [String: String]
+    ) -> @Sendable (_ group: String, _ domain: String?, _ realIP: UInt32?, _ excluding: Set<String>) -> String? {
+        var groups: [String: Profile.ProxyGroup] = [:]
+        var priorities: [String: SmartPriority] = [:]
+        for g in profile.proxyGroups where g.type.lowercased() == "smart" {
+            let k = g.name.lowercased()
+            groups[k] = g
+            if !g.policyPriority.isEmpty {
+                priorities[k] = SmartPriority(g.policyPriority)
+            }
+        }
+        var normalizedSelections: [String: String] = [:]
+        for (k, v) in selections {
+            let trimmed = v.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { normalizedSelections[k.lowercased()] = trimmed }
+        }
+        let streamNames = Set(profile.proxies.filter { isStreamProxy($0) }.map(\.name))
+        let smartGroups = groups
+        let smartPriorities = priorities
+        let forcedMap = normalizedSelections
+        return { groupName, domain, realIP, excluding in
+            let key = groupName.trimmingCharacters(in: .whitespaces).lowercased()
+            guard let group = smartGroups[key], forcedMap[key] == nil else { return nil }
+            let site = SmartGroupRanking.siteKey(for: domain)
+            let asn = realIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+            let priority = smartPriorities[key]
+            let now = Date()
+            var best: (member: String, score: Double)?
+            for member in group.proxies where !Profile.isInfoNode(member) {
+                guard !excluding.contains(member) else { continue }
+                guard streamNames.contains(member) || DialerRegistry.shared.dialer(for: member) != nil else {
+                    continue
+                }
+                guard !LatencyStore.shared.isFailing(member, isUDP: false) else { continue }
+                let factor = priority?.multiplier(for: member) ?? 1.0
+                let score = LatencyStore.shared.smartScore(
+                    for: member,
+                    site: site,
+                    asn: asn,
+                    preferASN: group.preferASN,
+                    priorityFactor: factor,
+                    isUDP: false,
+                    now: now)
+                if best == nil || score < best!.score {
+                    best = (member, score)
+                }
+            }
+            return best?.member
         }
     }
 
@@ -579,6 +656,9 @@ extension MergedProvider {
 
         // 组选择随配置下发（ne-config.json 的 selections 字段）
         let selections = (cfg["selections"] as? [String: String]) ?? [:]
+        let failover = Self.makeSmartFailoverResolver(profile: profile, selections: selections)
+        streamEngine?.setSmartFailoverResolver(failover)
+        LocalProxyServer.shared.setSmartFailoverResolver(failover)
         let resolveCtx = Self.makeContextResolver(profile: profile, engines: engineList,
                                                   selections: selections, stream: streamEngine)
         let resolve: (String) -> Outbound? = { resolveCtx($0, nil) }
@@ -764,6 +844,7 @@ extension MergedProvider {
             "proxyTakeoverApplied": runtimeProxyApplied,
             "providers": ProviderRefresher.shared.metrics(),
             "geoIP": GeoIPRefresher.shared.metrics(),
+            "smart": LatencyStore.shared.smartSnapshot(),
         ]
         SharedStore.writeState(payload)
     }

@@ -265,6 +265,11 @@ final class MergedProvider: NEPacketTunnelProvider {
             Diag.log("rule", "无用户规则，按引擎路由 + 兜底引擎分发")
         }
         d.setRuleEngine(ruleEngine)
+        let initialSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        let failoverResolver = Self.makeSmartFailoverResolver(
+            profile: profile, selections: initialSelections)
+        streamEngine?.setSmartFailoverResolver(failoverResolver)
+        LocalProxyServer.shared.setSmartFailoverResolver(failoverResolver)
         // 本地代理与 TUN 共用同一份规则引擎：两条路径判定必须一致。
         // 它在 NE 里，主 App 退出不影响；自身出站在隧道之外，不会回环。
         let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
@@ -477,6 +482,17 @@ final class MergedProvider: NEPacketTunnelProvider {
             case "pcap-status":
                 completionHandler?(Self.jsonReply(["file": pcapSink.currentFile ?? ""]))
                 return
+            case "smart-stats":
+                completionHandler?(Self.jsonReply(LatencyStore.shared.smartSnapshot()))
+                return
+            case "smart-reset":
+                LatencyStore.shared.resetSmartStats()
+                if let smartURL = SharedStore.dataDirectory?.appendingPathComponent("smart-stats.json") {
+                    try? FileManager.default.removeItem(at: smartURL)
+                }
+                publishState()
+                completionHandler?(Self.jsonReply(["ok": true]))
+                return
             default:
                 if text.hasPrefix("mitm-export-p12:") {
                     let password = String(text.dropFirst("mitm-export-p12:".count))
@@ -635,6 +651,11 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 表现就是改了规则不生效、必须重启隧道。
         let newRuleEngine = Self.buildRuleEngine(cfg: cfg, engines: next, stream: stream)
         d.setRuleEngine(newRuleEngine)
+        let newSelections = (cfg["selections"] as? [String: String]) ?? [:]
+        let newFailover = Self.makeSmartFailoverResolver(
+            profile: profile, selections: newSelections)
+        stream?.setSmartFailoverResolver(newFailover)
+        LocalProxyServer.shared.setSmartFailoverResolver(newFailover)
         let newSkipProxy = (cfg["skipProxy"] as? [String]) ?? []
         let newDirectRoutes = (cfg["directRoutes"] as? [String]) ?? []
         let newRuleLines = Self.ruleLines(profile: profile, cfg: cfg)
@@ -780,8 +801,10 @@ final class MergedProvider: NEPacketTunnelProvider {
         drainLock.unlock()
         for engine in draining { engine.stop() }
         LocalProxyServer.shared.setMITMRuntime(nil)
+        LocalProxyServer.shared.setSmartFailoverResolver(nil)
         LocalProxyServer.shared.stop()
         streamEngine?.setMITMRuntime(nil)
+        streamEngine?.setSmartFailoverResolver(nil)
         mitmRuntime = nil
         _ = pcapSink.stop()
         // 一个入口统一取消四个刷新器的 timer。

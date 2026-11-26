@@ -152,6 +152,24 @@ final class LocalProxyServer: @unchecked Sendable {
         mitmRuntime = runtime
     }
 
+    /// Smart 策略组透明故障转移解析器。
+    var smartFailoverResolver: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+
+    func setSmartFailoverResolver(
+        _ resolver: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        smartFailoverResolver = resolver
+    }
+
+    func nextSmartFailover(group: String, domain: String?, realIP: UInt32?,
+                           excluding: Set<String>) -> String? {
+        lock.lock()
+        let fn = smartFailoverResolver
+        lock.unlock()
+        return fn?(group, domain, realIP, excluding)
+    }
+
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
                    resolveDirect: ((String) -> UInt32?)? = nil) {

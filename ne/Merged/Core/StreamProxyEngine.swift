@@ -181,6 +181,28 @@ final class StreamProxyEngine: TunnelEngine {
         mitmRuntime = runtime
     }
 
+    /// Smart 策略组透明故障转移解析器：当某个候选节点建连失败或慢握手时，
+    /// 返回同组内下一个综合评分最优的健康流式节点名。
+    private var _smartFailoverResolver: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+
+    func setSmartFailoverResolver(
+        _ resolver: (@Sendable (String, String?, UInt32?, Set<String>) -> String?)?
+    ) {
+        lock.lock(); defer { lock.unlock() }
+        _smartFailoverResolver = resolver
+    }
+
+    func nextSmartFailover(group: String, domain: String?, realIP: UInt32?,
+                           excluding: Set<String>) -> String? {
+        snapshotSmartFailoverResolver()?(group, domain, realIP, excluding)
+    }
+
+    func snapshotSmartFailoverResolver()
+        -> (@Sendable (String, String?, UInt32?, Set<String>) -> String?)? {
+        lock.lock(); defer { lock.unlock() }
+        return _smartFailoverResolver
+    }
+
     var hevFD: Int32 = -1
     var bridgeFD: Int32 = -1
     var bridgeSource: DispatchSourceRead?

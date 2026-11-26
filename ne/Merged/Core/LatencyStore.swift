@@ -63,6 +63,7 @@ final class LatencyStore: @unchecked Sendable {
 
     private struct StickySelection {
         let member: String
+        let score: Double
         let updatedAt: TimeInterval
     }
 
@@ -72,6 +73,7 @@ final class LatencyStore: @unchecked Sendable {
         let nodeStats: [String: SmartMetric]
         let siteStats: [PersistedSiteEntry]
         let asnStats: [PersistedASNEntry]
+        let udpNodeStats: [String: SmartMetric]?
 
         struct PersistedSiteEntry: Codable {
             let site: String
@@ -87,16 +89,21 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     private var samples: [String: Sample] = [:]
-    /// 最近一次拨号失败的节点与分阶段退避状态（单调时钟纳秒）。
+    /// 最近一次拨号失败的节点与分阶段退避状态（单调时钟纳秒），TCP/UDP 独立记录。
     private var failures: [String: FailureState] = [:]
+    private var udpFailures: [String: FailureState] = [:]
     /// 最近一次真实拨号成功的时间。Smart 组用它区分「样本旧了但一直能用」
     /// 和「从未成功过」的节点。
     private var lastSuccess: [String: Date] = [:]
-    /// 真实流量多维 EWMA 统计：全局节点 / 站点(eTLD+1) / 目标 ASN。
+    private var udpLastSuccess: [String: Date] = [:]
+    /// 真实流量多维 EWMA 统计：全局节点 / 站点(eTLD+1) / 目标 ASN（TCP 与 UDP 独立）。
     private var nodeStats: [String: SmartMetric] = [:]
     private var siteStats: [SiteNodeKey: SmartMetric] = [:]
     private var asnStats: [ASNNodeKey: SmartMetric] = [:]
-    /// 跨规则表重建保留的 Smart 粘性选中记录（key = group|site/asn）。
+    private var udpNodeStats: [String: SmartMetric] = [:]
+    private var udpSiteStats: [SiteNodeKey: SmartMetric] = [:]
+    private var udpASNStats: [ASNNodeKey: SmartMetric] = [:]
+    /// 跨规则表重建保留的 Smart 粘性选中记录（key = group|proto|site/asn）。
     private var stickySelections: [String: StickySelection] = [:]
     private var dirty = false
     private let lock = NSLock()
@@ -148,35 +155,71 @@ final class LatencyStore: @unchecked Sendable {
         failures.removeValue(forKey: engine)
     }
 
-    /// 拨号失败时记一笔，连续失败按分阶段指数拉长冷却期，同时拉低节点与站点/ASN 成功率。
-    func recordFailure(_ engine: String, host: String? = nil, asn: UInt64? = nil) {
+    /// 拨号失败时记一笔，连续失败按分阶段指数拉长冷却期，同时拉低节点与站点/ASN 成功率，
+    /// 并立即清除该节点对应的粘性选中缓存，确保下一条连接立刻重新选优。
+    func recordFailure(_ engine: String,
+                       host: String? = nil,
+                       asn: UInt64? = nil,
+                       isUDP: Bool = false) {
         guard !engine.isEmpty else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let nowTs = Date().timeIntervalSince1970
         let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
-        let prevCount: Int
-        if let prev = failures[engine], nowNs &- prev.atNs < prev.cooldownNs &* 2 {
-            prevCount = prev.consecutive
+        if isUDP {
+            let prevCount: Int
+            if let prev = udpFailures[engine], nowNs &- prev.atNs < prev.cooldownNs &* 2 {
+                prevCount = prev.consecutive
+            } else {
+                prevCount = 0
+            }
+            let nextCount = prevCount + 1
+            let stageIdx = min(nextCount - 1, Self.failureStagesNs.count - 1)
+            udpFailures[engine] = FailureState(
+                consecutive: nextCount,
+                atNs: nowNs,
+                cooldownNs: Self.failureStagesNs[stageIdx])
+            Self.applyFailureLocked(to: &udpNodeStats[engine], nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.applyFailureLocked(to: &udpSiteStats[key], nowTs: nowTs)
+                Self.trimIfNeeded(&udpSiteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.applyFailureLocked(to: &udpASNStats[key], nowTs: nowTs)
+                Self.trimIfNeeded(&udpASNStats, limit: Self.maxASNEntries)
+            }
+            stickySelections = stickySelections.filter {
+                !($0.value.member == engine && $0.key.contains("|udp|"))
+            }
         } else {
-            prevCount = 0
-        }
-        let nextCount = prevCount + 1
-        let stageIdx = min(nextCount - 1, Self.failureStagesNs.count - 1)
-        failures[engine] = FailureState(
-            consecutive: nextCount,
-            atNs: nowNs,
-            cooldownNs: Self.failureStagesNs[stageIdx])
-        Self.applyFailureLocked(to: &nodeStats[engine], nowTs: nowTs)
-        if let site {
-            let key = SiteNodeKey(site: site, node: engine)
-            Self.applyFailureLocked(to: &siteStats[key], nowTs: nowTs)
-            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
-        }
-        if let asn, asn > 0 {
-            let key = ASNNodeKey(asn: asn, node: engine)
-            Self.applyFailureLocked(to: &asnStats[key], nowTs: nowTs)
-            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+            let prevCount: Int
+            if let prev = failures[engine], nowNs &- prev.atNs < prev.cooldownNs &* 2 {
+                prevCount = prev.consecutive
+            } else {
+                prevCount = 0
+            }
+            let nextCount = prevCount + 1
+            let stageIdx = min(nextCount - 1, Self.failureStagesNs.count - 1)
+            failures[engine] = FailureState(
+                consecutive: nextCount,
+                atNs: nowNs,
+                cooldownNs: Self.failureStagesNs[stageIdx])
+            Self.applyFailureLocked(to: &nodeStats[engine], nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.applyFailureLocked(to: &siteStats[key], nowTs: nowTs)
+                Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.applyFailureLocked(to: &asnStats[key], nowTs: nowTs)
+                Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+            }
+            stickySelections = stickySelections.filter {
+                !($0.value.member == engine && !$0.key.contains("|udp|"))
+            }
         }
         dirty = true
     }
@@ -186,7 +229,8 @@ final class LatencyStore: @unchecked Sendable {
                        connectMs: Int? = nil,
                        firstByteMs: Int? = nil,
                        host: String? = nil,
-                       asn: UInt64? = nil) {
+                       asn: UInt64? = nil,
+                       isUDP: Bool = false) {
         guard !engine.isEmpty else { return }
         let now = Date()
         let nowTs = now.timeIntervalSince1970
@@ -197,39 +241,73 @@ final class LatencyStore: @unchecked Sendable {
         }()
         let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
-        failures.removeValue(forKey: engine)
-        lastSuccess[engine] = now
-        Self.applySuccessLocked(to: &nodeStats[engine], latencySec: observedSec, nowTs: nowTs)
-        if let site {
-            let key = SiteNodeKey(site: site, node: engine)
-            Self.applySuccessLocked(to: &siteStats[key], latencySec: observedSec, nowTs: nowTs)
-            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
-        }
-        if let asn, asn > 0 {
-            let key = ASNNodeKey(asn: asn, node: engine)
-            Self.applySuccessLocked(to: &asnStats[key], latencySec: observedSec, nowTs: nowTs)
-            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+        if isUDP {
+            udpFailures.removeValue(forKey: engine)
+            udpLastSuccess[engine] = now
+            Self.applySuccessLocked(to: &udpNodeStats[engine], latencySec: observedSec, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.applySuccessLocked(to: &udpSiteStats[key], latencySec: observedSec, nowTs: nowTs)
+                Self.trimIfNeeded(&udpSiteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.applySuccessLocked(to: &udpASNStats[key], latencySec: observedSec, nowTs: nowTs)
+                Self.trimIfNeeded(&udpASNStats, limit: Self.maxASNEntries)
+            }
+        } else {
+            failures.removeValue(forKey: engine)
+            lastSuccess[engine] = now
+            Self.applySuccessLocked(to: &nodeStats[engine], latencySec: observedSec, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.applySuccessLocked(to: &siteStats[key], latencySec: observedSec, nowTs: nowTs)
+                Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.applySuccessLocked(to: &asnStats[key], latencySec: observedSec, nowTs: nowTs)
+                Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+            }
         }
         dirty = true
     }
 
     /// 收到首字节时补充更贴近实际体验的 TTFB 延迟信号。
-    func recordFirstByte(_ engine: String, firstByteMs: Int, host: String? = nil, asn: UInt64? = nil) {
+    func recordFirstByte(_ engine: String,
+                         firstByteMs: Int,
+                         host: String? = nil,
+                         asn: UInt64? = nil,
+                         isUDP: Bool = false) {
         guard !engine.isEmpty, firstByteMs > 0 else { return }
         let sec = min(Double(firstByteMs) / 1000.0, 10.0)
         let nowTs = Date().timeIntervalSince1970
         let site = SmartGroupRanking.siteKey(for: host)
         lock.lock(); defer { lock.unlock() }
-        Self.blendLatencyLocked(to: &nodeStats[engine], latencySec: sec, nowTs: nowTs)
-        if let site {
-            let key = SiteNodeKey(site: site, node: engine)
-            Self.blendLatencyLocked(to: &siteStats[key], latencySec: sec, nowTs: nowTs)
-            Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
-        }
-        if let asn, asn > 0 {
-            let key = ASNNodeKey(asn: asn, node: engine)
-            Self.blendLatencyLocked(to: &asnStats[key], latencySec: sec, nowTs: nowTs)
-            Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+        if isUDP {
+            Self.blendLatencyLocked(to: &udpNodeStats[engine], latencySec: sec, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.blendLatencyLocked(to: &udpSiteStats[key], latencySec: sec, nowTs: nowTs)
+                Self.trimIfNeeded(&udpSiteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.blendLatencyLocked(to: &udpASNStats[key], latencySec: sec, nowTs: nowTs)
+                Self.trimIfNeeded(&udpASNStats, limit: Self.maxASNEntries)
+            }
+        } else {
+            Self.blendLatencyLocked(to: &nodeStats[engine], latencySec: sec, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.blendLatencyLocked(to: &siteStats[key], latencySec: sec, nowTs: nowTs)
+                Self.trimIfNeeded(&siteStats, limit: Self.maxSiteEntries)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.blendLatencyLocked(to: &asnStats[key], latencySec: sec, nowTs: nowTs)
+                Self.trimIfNeeded(&asnStats, limit: Self.maxASNEntries)
+            }
         }
         dirty = true
     }
@@ -240,7 +318,8 @@ final class LatencyStore: @unchecked Sendable {
                         bytesOut: UInt64,
                         durationSec: Double,
                         host: String? = nil,
-                        asn: UInt64? = nil) {
+                        asn: UInt64? = nil,
+                        isUDP: Bool = false) {
         guard !engine.isEmpty else { return }
         let total = bytesIn &+ bytesOut
         let nowTs = Date().timeIntervalSince1970
@@ -256,22 +335,42 @@ final class LatencyStore: @unchecked Sendable {
             return
         }
         lock.lock(); defer { lock.unlock() }
-        Self.blendThroughputLocked(to: &nodeStats[engine], bonus: bonus, nowTs: nowTs)
-        if let site {
-            let key = SiteNodeKey(site: site, node: engine)
-            Self.blendThroughputLocked(to: &siteStats[key], bonus: bonus, nowTs: nowTs)
-        }
-        if let asn, asn > 0 {
-            let key = ASNNodeKey(asn: asn, node: engine)
-            Self.blendThroughputLocked(to: &asnStats[key], bonus: bonus, nowTs: nowTs)
+        if isUDP {
+            Self.blendThroughputLocked(to: &udpNodeStats[engine], bonus: bonus, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.blendThroughputLocked(to: &udpSiteStats[key], bonus: bonus, nowTs: nowTs)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.blendThroughputLocked(to: &udpASNStats[key], bonus: bonus, nowTs: nowTs)
+            }
+        } else {
+            Self.blendThroughputLocked(to: &nodeStats[engine], bonus: bonus, nowTs: nowTs)
+            if let site {
+                let key = SiteNodeKey(site: site, node: engine)
+                Self.blendThroughputLocked(to: &siteStats[key], bonus: bonus, nowTs: nowTs)
+            }
+            if let asn, asn > 0 {
+                let key = ASNNodeKey(asn: asn, node: engine)
+                Self.blendThroughputLocked(to: &asnStats[key], bonus: bonus, nowTs: nowTs)
+            }
         }
         dirty = true
     }
 
     /// 最近一次真实拨号成功的时间；nil 表示从未成功过。
-    func lastSuccess(for engine: String) -> Date? {
+    func lastSuccess(for engine: String, isUDP: Bool = false) -> Date? {
         lock.lock(); defer { lock.unlock() }
-        return lastSuccess[engine]
+        return isUDP ? udpLastSuccess[engine] : lastSuccess[engine]
+    }
+
+    /// 最近一次活跃时间戳（秒，0 表示尚无记录），用于探索策略判定闲置时长。
+    func lastActivityTimestamp(for engine: String, isUDP: Bool = false) -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        let okTs = (isUDP ? udpLastSuccess[engine] : lastSuccess[engine])?.timeIntervalSince1970 ?? 0
+        let statTs = (isUDP ? udpNodeStats[engine] : nodeStats[engine])?.updatedAt ?? 0
+        return max(okTs, statTs)
     }
 
     /// 当前所有未过期样本的快照（策略名 → 秒）。
@@ -287,27 +386,39 @@ final class LatencyStore: @unchecked Sendable {
     }
 
     /// 该节点是否在失败冷却期内。
-    func isFailing(_ engine: String) -> Bool {
+    func isFailing(_ engine: String, isUDP: Bool = false) -> Bool {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        guard let st = failures[engine] else { return false }
+        guard let st = (isUDP ? udpFailures[engine] : failures[engine]) else { return false }
         return now &- st.atNs < st.cooldownNs
     }
 
-    /// 当前连续失败次数（未处于失败状态返回 0）。
-    func consecutiveFailures(for engine: String) -> Int {
+    /// 当前失败冷却剩余秒数（未冷却返回 0）。
+    func failureCooldownRemaining(for engine: String, isUDP: Bool = false) -> Int {
         let now = DispatchTime.now().uptimeNanoseconds
         lock.lock(); defer { lock.unlock() }
-        guard let st = failures[engine], now &- st.atNs < st.cooldownNs else { return 0 }
+        guard let st = (isUDP ? udpFailures[engine] : failures[engine]) else { return 0 }
+        let elapsed = now &- st.atNs
+        guard elapsed < st.cooldownNs else { return 0 }
+        return Int((st.cooldownNs - elapsed) / 1_000_000_000) + 1
+    }
+
+    /// 当前连续失败次数（未处于失败状态返回 0）。
+    func consecutiveFailures(for engine: String, isUDP: Bool = false) -> Int {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock(); defer { lock.unlock() }
+        guard let st = (isUDP ? udpFailures[engine] : failures[engine]),
+              now &- st.atNs < st.cooldownNs else { return 0 }
         return st.consecutive
     }
 
-    /// 计算 Smart 组中某节点针对特定（站点、ASN）的综合评分（越小越好）。
+    /// 计算 Smart 组中某节点针对特定（站点、ASN、协议）的综合评分（越小越好）。
     func smartScore(for engine: String,
                     site: String?,
                     asn: UInt64?,
                     preferASN: Bool,
                     priorityFactor: Double = 1.0,
+                    isUDP: Bool = false,
                     now: Date = Date()) -> Double {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
@@ -317,10 +428,21 @@ final class LatencyStore: @unchecked Sendable {
         } else {
             probe = nil
         }
-        let lastOk = lastSuccess[engine]
-        let globalM = nodeStats[engine]
-        let siteM = site.flatMap { siteStats[SiteNodeKey(site: $0, node: engine)] }
-        let asnM = (asn ?? 0) > 0 ? asnStats[ASNNodeKey(asn: asn!, node: engine)] : nil
+        let lastOk: Date?
+        let globalM: SmartMetric?
+        let siteM: SmartMetric?
+        let asnM: SmartMetric?
+        if isUDP {
+            lastOk = udpLastSuccess[engine] ?? lastSuccess[engine]
+            globalM = udpNodeStats[engine] ?? nodeStats[engine]
+            siteM = site.flatMap { udpSiteStats[SiteNodeKey(site: $0, node: engine)] }
+            asnM = (asn ?? 0) > 0 ? udpASNStats[ASNNodeKey(asn: asn!, node: engine)] : nil
+        } else {
+            lastOk = lastSuccess[engine]
+            globalM = nodeStats[engine]
+            siteM = site.flatMap { siteStats[SiteNodeKey(site: $0, node: engine)] }
+            asnM = (asn ?? 0) > 0 ? asnStats[ASNNodeKey(asn: asn!, node: engine)] : nil
+        }
         lock.unlock()
         return SmartGroupRanking.compositeScore(
             probeLatency: probe,
@@ -333,17 +455,24 @@ final class LatencyStore: @unchecked Sendable {
             now: now)
     }
 
-    /// 读取跨规则表重建保留的 Smart 粘性选中节点。
+    /// 读取跨规则表重建保留的 Smart 粘性选中节点（兼容旧接口）。
     func smartSelectedMember(for key: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         return stickySelections[key]?.member
     }
 
-    /// 记录 Smart 粘性选中节点（带容量上限）。
-    func setSmartSelectedMember(_ member: String, for key: String) {
+    /// 读取粘性选中节点及其上次选中时的综合评分（用于检测 >30% 权重骤降）。
+    func smartStickySelection(for key: String) -> (member: String, score: Double)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = stickySelections[key] else { return nil }
+        return (entry.member, entry.score)
+    }
+
+    /// 记录 Smart 粘性选中节点与当时评分（带容量上限）。
+    func setSmartSelectedMember(_ member: String, score: Double = 0, for key: String) {
         let nowTs = Date().timeIntervalSince1970
         lock.lock(); defer { lock.unlock() }
-        stickySelections[key] = StickySelection(member: member, updatedAt: nowTs)
+        stickySelections[key] = StickySelection(member: member, score: score, updatedAt: nowTs)
         if stickySelections.count > Self.maxStickyEntries {
             let cutoff = nowTs - 1800
             stickySelections = stickySelections.filter { $0.value.updatedAt >= cutoff }
@@ -355,11 +484,87 @@ final class LatencyStore: @unchecked Sendable {
         }
     }
 
+    /// 供 state.json 与 UI 面板读取的 Smart 节点可观测性快照。
+    func smartSnapshot(now: Date = Date()) -> [String: [String: Any]] {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        var names = Set<String>()
+        names.formUnion(samples.keys)
+        names.formUnion(nodeStats.keys)
+        names.formUnion(udpNodeStats.keys)
+        names.formUnion(failures.keys)
+        names.formUnion(udpFailures.keys)
+        let samplesCopy = samples
+        let nodeCopy = nodeStats
+        let udpNodeCopy = udpNodeStats
+        let lastOkCopy = lastSuccess
+        let failCopy = failures
+        lock.unlock()
+
+        var out: [String: [String: Any]] = [:]
+        out.reserveCapacity(names.count)
+        for name in names {
+            let probe: Double? = samplesCopy[name].flatMap {
+                nowNs &- $0.atNs <= Self.staleIntervalNs ? $0.rtt : nil
+            }
+            let metric = nodeCopy[name]
+            let udpMetric = udpNodeCopy[name]
+            let scoreSec = SmartGroupRanking.compositeScore(
+                probeLatency: probe,
+                lastSuccess: lastOkCopy[name],
+                nodeMetric: metric,
+                siteMetric: nil,
+                asnMetric: nil,
+                preferASN: false,
+                priorityFactor: 1.0,
+                now: now)
+            var cooldownSec = 0
+            var consecutive = 0
+            if let st = failCopy[name], nowNs &- st.atNs < st.cooldownNs {
+                cooldownSec = Int((st.cooldownNs - (nowNs &- st.atNs)) / 1_000_000_000) + 1
+                consecutive = st.consecutive
+            }
+            var entry: [String: Any] = [
+                "scoreMs": Int((scoreSec * 1000).rounded()),
+                "successRate": Int(((metric?.successRate ?? 1.0) * 100).rounded()),
+                "samples": metric?.samples ?? 0,
+                "cooldownSec": cooldownSec,
+                "consecutiveFailures": consecutive,
+            ]
+            if let ewma = metric?.ewmaLatency {
+                entry["ewmaMs"] = Int((ewma * 1000).rounded())
+            }
+            if let udpM = udpMetric, udpM.samples > 0 {
+                entry["udpSuccessRate"] = Int((udpM.successRate * 100).rounded())
+                entry["udpSamples"] = udpM.samples
+            }
+            out[name] = entry
+        }
+        return out
+    }
+
+    /// 清空全部 Smart 统计、冷却状态与粘性缓存（不清除基础测速探针）。
+    func resetSmartStats() {
+        lock.lock(); defer { lock.unlock() }
+        failures.removeAll()
+        udpFailures.removeAll()
+        lastSuccess.removeAll()
+        udpLastSuccess.removeAll()
+        nodeStats.removeAll()
+        siteStats.removeAll()
+        asnStats.removeAll()
+        udpNodeStats.removeAll()
+        udpSiteStats.removeAll()
+        udpASNStats.removeAll()
+        stickySelections.removeAll()
+        dirty = true
+    }
+
     /// 从 App Group 持久化文件加载历史 Smart 统计（丢弃超过 14 天的过期条目）。
     func loadSmartSnapshot(from url: URL) {
         guard let data = try? Data(contentsOf: url),
               let snap = try? JSONDecoder().decode(PersistedSnapshot.self, from: data),
-              snap.version == 1 else { return }
+              snap.version == 1 || snap.version == 2 else { return }
         let cutoff = Date().timeIntervalSince1970 - Self.retentionInterval
         lock.lock(); defer { lock.unlock() }
         for (node, metric) in snap.nodeStats where metric.updatedAt >= cutoff {
@@ -372,6 +577,11 @@ final class LatencyStore: @unchecked Sendable {
         for entry in snap.asnStats where entry.metric.updatedAt >= cutoff {
             let key = ASNNodeKey(asn: entry.asn, node: entry.node)
             if asnStats[key] == nil { asnStats[key] = entry.metric }
+        }
+        if let udpNodes = snap.udpNodeStats {
+            for (node, metric) in udpNodes where metric.updatedAt >= cutoff {
+                if udpNodeStats[node] == nil { udpNodeStats[node] = metric }
+            }
         }
         dirty = false
     }
@@ -387,6 +597,7 @@ final class LatencyStore: @unchecked Sendable {
             return false
         }
         let nodes = nodeStats.filter { $0.value.updatedAt >= cutoff }
+        let udpNodes = udpNodeStats.filter { $0.value.updatedAt >= cutoff }
         let sites = siteStats
             .filter { $0.value.updatedAt >= cutoff }
             .sorted { $0.value.updatedAt > $1.value.updatedAt }
@@ -401,11 +612,12 @@ final class LatencyStore: @unchecked Sendable {
         lock.unlock()
 
         let snap = PersistedSnapshot(
-            version: 1,
+            version: 2,
             savedAt: nowTs,
             nodeStats: nodes,
             siteStats: Array(sites),
-            asnStats: Array(asns))
+            asnStats: Array(asns),
+            udpNodeStats: udpNodes.isEmpty ? nil : udpNodes)
         guard let data = try? JSONEncoder().encode(snap) else { return false }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -418,10 +630,15 @@ final class LatencyStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         samples.removeValue(forKey: engine)
         failures.removeValue(forKey: engine)
+        udpFailures.removeValue(forKey: engine)
         lastSuccess.removeValue(forKey: engine)
+        udpLastSuccess.removeValue(forKey: engine)
         nodeStats.removeValue(forKey: engine)
         siteStats = siteStats.filter { $0.key.node != engine }
         asnStats = asnStats.filter { $0.key.node != engine }
+        udpNodeStats.removeValue(forKey: engine)
+        udpSiteStats = udpSiteStats.filter { $0.key.node != engine }
+        udpASNStats = udpASNStats.filter { $0.key.node != engine }
         stickySelections = stickySelections.filter { $0.value.member != engine }
         dirty = true
     }
@@ -652,5 +869,30 @@ enum SmartGroupRanking {
                              toleranceSec: Double = 0.01) -> Bool {
         let minDelta = max(0.01, toleranceSec)
         return candidate < current * 0.85 && candidate < current - minDelta
+    }
+
+    /// 权重骤降判定（对齐 vernesong/mihomo）：当前评分较上次选中时恶化超过 30%，
+    /// 立即失效粘性缓存并允许直接切换。
+    static func isSharpDegradation(previousScore: Double, currentScore: Double) -> Bool {
+        previousScore > 0 && currentScore > previousScore * 1.30
+    }
+
+    /// 探索闲置阈值（30 分钟）：长时间未活跃的健康候选节点有机会被低频探索。
+    static let explorationIdleInterval: TimeInterval = 1800
+
+    /// 低比例探索（默认 5%）：从非当前选中且闲置超过 30 分钟的健康候选中选最久未活跃的一个。
+    /// `roll` 仅用于单元测试确定性注入（0 表示命中探索）。
+    static func pickExplorationCandidate(
+        candidates: [(member: String, score: Double, lastActivity: TimeInterval)],
+        excluding current: String,
+        now: Date = Date(),
+        roll: Int? = nil
+    ) -> String? {
+        let cutoff = now.timeIntervalSince1970 - explorationIdleInterval
+        let idle = candidates.filter { $0.member != current && $0.lastActivity < cutoff }
+        guard !idle.isEmpty else { return nil }
+        let dice = roll ?? Int.random(in: 0..<20) // 1/20 = 5%
+        guard dice == 0 else { return nil }
+        return idle.min(by: { $0.lastActivity < $1.lastActivity })?.member
     }
 }

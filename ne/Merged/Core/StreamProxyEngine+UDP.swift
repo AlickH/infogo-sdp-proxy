@@ -52,6 +52,12 @@ extension StreamProxyEngine {
             udpLock.unlock()
         }
 
+        let isProxyPolicy = (policy != Self.directPolicy)
+        let targetASN: UInt64? = (realIP ?? destination)
+            .flatMap { IPPrefix.parseIP($0) }
+            .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+        let flowStart = Date()
+
         let transport: UDPFlowTransport?
         if policy == Self.directPolicy {
             transport = DirectUDPTransport(host: targetHost, port: udp.destinationPort)
@@ -63,6 +69,9 @@ extension StreamProxyEngine {
             transport = nil
         }
         guard let transport else {
+            if isProxyPolicy {
+                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+            }
             Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(udp.destinationPort)")
             return
         }
@@ -73,7 +82,18 @@ extension StreamProxyEngine {
             outbound: { [weak self] reply in self?.outbound?(reply) }
         ) else {
             transport.close()
+            if isProxyPolicy {
+                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+            }
             return
+        }
+
+        if isProxyPolicy {
+            created.onFirstReply = {
+                let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
+                LatencyStore.shared.recordSuccess(
+                    policy, firstByteMs: rttMs, host: targetHost, asn: targetASN, isUDP: true)
+            }
         }
 
         udpLock.lock()
@@ -93,6 +113,9 @@ extension StreamProxyEngine {
         created.start()
 
         if let error = created.send(udp.payload) {
+            if isProxyPolicy {
+                LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
+            }
             Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")
             created.close()
         }

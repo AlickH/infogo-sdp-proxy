@@ -261,6 +261,8 @@ enum UDPPacket {
 final class UDPFlow: @unchecked Sendable {
     let key: String
     var onClose: (() -> Void)?
+    /// 收到首个上游回包时触发一次（用于 Smart 组记录真实 UDP 首包 RTT）。
+    var onFirstReply: (() -> Void)?
 
     private let transport: UDPFlowTransport
     private let targetHost: String
@@ -272,6 +274,7 @@ final class UDPFlow: @unchecked Sendable {
     private let readQueue = DispatchQueue(label: "hy2.udp.read")
     private let lock = NSLock()
     private var closed = false
+    private var repliedOnce = false
     private var _lastActivity = Date()
 
     var lastActivity: Date {
@@ -317,6 +320,14 @@ final class UDPFlow: @unchecked Sendable {
         while !isClosed {
             guard let reply = transport.receive() else { break }
             touch()
+            var fireFirst: (() -> Void)?
+            lock.lock()
+            if !repliedOnce {
+                repliedOnce = true
+                fireFirst = onFirstReply
+            }
+            lock.unlock()
+            fireFirst?()
             guard let packet = UDPPacket.build(
                 source: targetIP, sourcePort: targetPort,
                 destination: clientIP, destinationPort: clientPort,

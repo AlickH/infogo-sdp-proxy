@@ -291,7 +291,7 @@ extension LocalProxyServer {
     /// 两套各写一遍的话，规则一改就会出现「TUN 解密走 A 出口、系统代理走 B 出口」。
     enum UpstreamPlan {
         case direct
-        case stream(policy: String)
+        case stream(policy: String, group: String?, ip: UInt32?)
     }
 
     func plan(host: String, port: UInt16, userAgent: String?,
@@ -338,27 +338,29 @@ extension LocalProxyServer {
                                realIP: ip)
         guard let engine else { return .direct }
         guard let matched = engine.matchedRule(for: ctx) else {
-            // 未命中任何规则 → FINAL
-            guard let final = engine.finalOutbound else { return .direct }
-            return try Self.plan(for: final)
+            // 未命中任何规则 → FINAL（带上下文以支持 smart 组）
+            guard let final = engine.finalOutbound(for: ctx) else { return .direct }
+            let group = StreamProxyEngine.groupName(fromRule: engine.finalRuleSource)
+            return try Self.plan(for: final, group: group, ip: ip)
         }
-        return try Self.plan(for: engine.outbound(for: matched))
+        let group = matched.policy ?? StreamProxyEngine.groupName(fromRule: matched.source)
+        return try Self.plan(for: engine.outbound(for: matched, context: ctx), group: group, ip: ip)
     }
 
-    static func plan(for outbound: Outbound) throws -> UpstreamPlan {
+    static func plan(for outbound: Outbound, group: String? = nil, ip: UInt32? = nil) throws -> UpstreamPlan {
         switch outbound {
         case .direct:
             return .direct
         case .reject:
             throw LocalProxyError.rejected
         case .stream(_, let policy):
-            return .stream(policy: policy)
+            return .stream(policy: policy, group: group, ip: ip)
         case .tunnel(let engine):
             // 有的隧道引擎（WireGuard）在自己的 device 上挂了 netstack，
             // 注册了同名流式拨号器。此时可以像普通代理一样从这条路径拨；
             // 没有拨号器的（TS/ZT/OpenVPN/...）保持原语义交给 TUN。
             if DialerRegistry.shared.dialer(for: engine.name) != nil {
-                return .stream(policy: engine.name)
+                return .stream(policy: engine.name, group: group, ip: ip)
             }
             Diag.log("proxy", "归属隧道「\(engine.name)」，请由 TUN 处理")
             throw LocalProxyError.needsTunnel
@@ -373,8 +375,9 @@ extension LocalProxyServer {
                               inType: inType, inPort: inPort) {
         case .direct:
             return try await direct(host: host, port: port)
-        case .stream(let policy):
-            return try await dialStream(policy: policy, host: host, port: port)
+        case .stream(let policy, let group, let ip):
+            return try await dialStream(policy: policy, host: host, port: port,
+                                        group: group, realIP: ip)
         }
     }
 
@@ -390,8 +393,9 @@ extension LocalProxyServer {
                               inType: inType, inPort: inPort) {
         case .direct:
             return try await directStream(host: host, port: port)
-        case .stream(let policy):
-            return try await dialStreamProxy(policy: policy, host: host, port: port)
+        case .stream(let policy, let group, let ip):
+            return try await dialStreamProxy(policy: policy, host: host, port: port,
+                                             group: group, realIP: ip)
         }
     }
 
@@ -403,42 +407,51 @@ extension LocalProxyServer {
         }
     }
 
-    func dialStreamProxy(policy: String, host: String, port: UInt16) async throws -> ProxyStream {
-        guard let dialer = DialerRegistry.shared.dialer(for: policy) else {
-            Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
-            throw LocalProxyError.noDialer
-        }
-        return try await withCheckedThrowingContinuation { cont in
-            dialer.connect(host: host, port: port, queue: .global()) { result in
-                switch result {
-                case .success(let stream):
-                    LatencyStore.shared.recordSuccess(policy)
-                    cont.resume(returning: stream)
-                case .failure(let error):
-                    LatencyStore.shared.recordFailure(policy)
-                    cont.resume(throwing: error)
-                }
-            }
-        }
-    }
+    func dialStreamProxy(policy: String, host: String, port: UInt16,
+                         group: String? = nil, realIP: UInt32? = nil) async throws -> ProxyStream {
+        let asn = realIP.flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
+        var currentPolicy = policy
+        var tried: Set<String> = []
+        var lastError: Error = LocalProxyError.noDialer
 
-    func dialStream(policy: String, host: String, port: UInt16) async throws -> ByteStream {
-        if let dialer = DialerRegistry.shared.dialer(for: policy) {
-            return try await withCheckedThrowingContinuation { cont in
-                dialer.connect(host: host, port: port, queue: .global()) { result in
-                    switch result {
-                    case .success(let stream):
-                        LatencyStore.shared.recordSuccess(policy)
-                        cont.resume(returning: ProxyStreamBridge(stream: stream))
-                    case .failure(let e):
-                        LatencyStore.shared.recordFailure(policy)
-                        cont.resume(throwing: e)
+        for attempt in 0...2 {
+            tried.insert(currentPolicy)
+            guard let dialer = DialerRegistry.shared.dialer(for: currentPolicy) else {
+                Diag.log("proxy", "策略「\(currentPolicy)」没有原生实现；该应用请走 TUN")
+                throw LocalProxyError.noDialer
+            }
+            let start = Date()
+            do {
+                let stream: ProxyStream = try await withCheckedThrowingContinuation { cont in
+                    dialer.connect(host: host, port: port, queue: .global()) { result in
+                        cont.resume(with: result)
                     }
                 }
+                let connectMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
+                LatencyStore.shared.recordSuccess(
+                    currentPolicy, connectMs: connectMs, host: host, asn: asn)
+                return stream
+            } catch {
+                lastError = error
+                LatencyStore.shared.recordFailure(currentPolicy, host: host, asn: asn)
+                if attempt < 2, let group,
+                   let next = nextSmartFailover(group: group, domain: host,
+                                                realIP: realIP, excluding: tried) {
+                    Diag.log("proxy", "[本地代理] smart 透明故障转移 \(host):\(port) \(currentPolicy) → \(next)")
+                    currentPolicy = next
+                    continue
+                }
+                throw lastError
             }
         }
-        Diag.log("proxy", "策略「\(policy)」没有原生实现；该应用请走 TUN")
-        throw LocalProxyError.noDialer
+        throw lastError
+    }
+
+    func dialStream(policy: String, host: String, port: UInt16,
+                    group: String? = nil, realIP: UInt32? = nil) async throws -> ByteStream {
+        let stream = try await dialStreamProxy(
+            policy: policy, host: host, port: port, group: group, realIP: realIP)
+        return ProxyStreamBridge(stream: stream)
     }
 
     /// 直连物理网卡。

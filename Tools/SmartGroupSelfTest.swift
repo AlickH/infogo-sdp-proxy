@@ -89,7 +89,47 @@ struct SmartGroupSelfTest {
         let scoreB = store.smartScore(for: "node-b", site: "youtube.com", asn: 15169, preferASN: false)
         check("站点级真实延迟优先于全局探针", scoreA < scoreB, "\(scoreA) vs \(scoreB)")
 
-        // 快照落盘与加载往返
+        // 快照落盘与加载往返（含 UDP 统计）
+        store.recordSuccess("node-a", connectMs: 35, host: "dns.google", asn: 15169, isUDP: true)
+        store.recordFailure("node-b", host: "dns.google", asn: 15169, isUDP: true)
+        check("UDP 失败进入独立冷却且不影响 TCP",
+              store.isFailing("node-b", isUDP: true) && !store.isFailing("node-b", isUDP: false))
+        let udpScoreA = store.smartScore(for: "node-a", site: "google", asn: 15169, preferASN: false, isUDP: true)
+        let udpScoreB = store.smartScore(for: "node-b", site: "google", asn: 15169, preferASN: false, isUDP: true)
+        check("UDP 独立评分反映 UDP 质量", udpScoreA < udpScoreB, "\(udpScoreA) vs \(udpScoreB)")
+
+        // 粘性缓存：失败即时失效 + >30% 权重骤降判定
+        store.setSmartSelectedMember("node-a", score: 0.10, for: "proxy|tcp|youtube.com")
+        check("粘性记录保存成员与评分",
+              store.smartStickySelection(for: "proxy|tcp|youtube.com")?.member == "node-a")
+        check("评分骤降 >30% 触发即时失效",
+              SmartGroupRanking.isSharpDegradation(previousScore: 0.10, currentScore: 0.135))
+        check("小幅波动不触发骤降失效",
+              !SmartGroupRanking.isSharpDegradation(previousScore: 0.10, currentScore: 0.12))
+        store.recordFailure("node-a", host: "www.youtube.com", asn: 15169)
+        check("节点失败即时清除其 TCP 粘性缓存",
+              store.smartStickySelection(for: "proxy|tcp|youtube.com") == nil)
+        // 恢复 node-a 成功状态以便后续快照验证
+        store.recordSuccess("node-a", connectMs: 40, firstByteMs: 50, host: "www.youtube.com", asn: 15169)
+
+        // 低比例探索：闲置 >30 分钟的健康候选在命中 roll=0 时被选中，roll=1 不探索
+        let idleCandidates: [(member: String, score: Double, lastActivity: TimeInterval)] = [
+            ("node-a", 0.05, now.timeIntervalSince1970 - 10),
+            ("node-b", 0.12, now.timeIntervalSince1970 - 3600),
+            ("node-c", 0.15, now.timeIntervalSince1970 - 7200),
+        ]
+        check("探索命中时挑选最久未活跃候选",
+              SmartGroupRanking.pickExplorationCandidate(
+                  candidates: idleCandidates, excluding: "node-a", now: now, roll: 0) == "node-c")
+        check("未命中探索概率返回 nil",
+              SmartGroupRanking.pickExplorationCandidate(
+                  candidates: idleCandidates, excluding: "node-a", now: now, roll: 1) == nil)
+
+        // 可观测性快照 & 落盘加载往返
+        let snapView = store.smartSnapshot(now: now)
+        check("smartSnapshot 包含综合评分与成功率",
+              snapView["node-a"]?["scoreMs"] != nil && snapView["node-a"]?["successRate"] != nil)
+
         let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("smart-selftest-\(UUID().uuidString).json")
         let saved = store.saveSmartSnapshot(to: tmp, force: true)
@@ -100,11 +140,17 @@ struct SmartGroupSelfTest {
         check("重启加载快照后保留站点优势", restoredA < scoreB, "\(restoredA) vs \(scoreB)")
         try? FileManager.default.removeItem(at: tmp)
 
+        // 一键重置清空所有统计与冷却
+        store.recordFailure("node-reset")
+        store.resetSmartStats()
+        check("resetSmartStats 清空失败冷却", !store.isFailing("node-reset"))
+
         // 清理，避免污染同进程的其它用例
         store.forget(engine: "node-fail")
         store.forget(engine: "node-backoff")
         store.forget(engine: "node-a")
         store.forget(engine: "node-b")
+        store.forget(engine: "node-reset")
 
         print("  \(passed) passed, \(failed) failed")
         if failed > 0 { exit(1) }

@@ -646,6 +646,70 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// Smart 策略组节点运行时观测指标（由 NE `smart-stats` 或 `state.json["smart"]` 提供）。
+    struct SmartNodeStat: Equatable, Sendable {
+        let scoreMs: Int
+        let successRate: Int
+        let ewmaMs: Int?
+        let samples: Int
+        let cooldownSec: Int
+        let consecutiveFailures: Int
+        let udpSuccessRate: Int?
+    }
+
+    /// 读取 NE 当前的 Smart 节点统计快照；隧道未连接时尝试回退读取 `state.json`。
+    static func fetchSmartStats(completion: @escaping ([String: SmartNodeStat]) -> Void) {
+        captureCommand("smart-stats") { text in
+            if let text, let data = text.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
+                completion(parseSmartStats(obj))
+                return
+            }
+            if let state = SharedStore.readState(),
+               let obj = state["smart"] as? [String: [String: Any]] {
+                completion(parseSmartStats(obj))
+                return
+            }
+            completion([:])
+        }
+    }
+
+    /// 清空 NE 内存中的 Smart 统计与持久化文件 `smart-stats.json`。
+    static func resetSmartStats(completion: @escaping (Bool) -> Void) {
+        captureCommand("smart-reset") { text in
+            guard let text, let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true else {
+                completion(false)
+                return
+            }
+            completion(true)
+        }
+    }
+
+    private static func parseSmartStats(_ raw: [String: [String: Any]]) -> [String: SmartNodeStat] {
+        var out: [String: SmartNodeStat] = [:]
+        out.reserveCapacity(raw.count)
+        for (name, dict) in raw {
+            let scoreMs = (dict["scoreMs"] as? NSNumber)?.intValue ?? 0
+            let successRate = (dict["successRate"] as? NSNumber)?.intValue ?? 100
+            let ewmaMs = (dict["ewmaMs"] as? NSNumber)?.intValue
+            let samples = (dict["samples"] as? NSNumber)?.intValue ?? 0
+            let cooldownSec = (dict["cooldownSec"] as? NSNumber)?.intValue ?? 0
+            let consecutiveFailures = (dict["consecutiveFailures"] as? NSNumber)?.intValue ?? 0
+            let udpSuccessRate = (dict["udpSuccessRate"] as? NSNumber)?.intValue
+            out[name] = SmartNodeStat(
+                scoreMs: scoreMs,
+                successRate: successRate,
+                ewmaMs: ewmaMs,
+                samples: samples,
+                cooldownSec: cooldownSec,
+                consecutiveFailures: consecutiveFailures,
+                udpSuccessRate: udpSuccessRate)
+        }
+        return out
+    }
+
     /// 查询规则命中次数（规则原文 → 次数）。隧道没连时回调空字典。
     ///
     /// 计数存在 NE 进程里，一直累计；只有 `resetRuleHits()` 才清零，
