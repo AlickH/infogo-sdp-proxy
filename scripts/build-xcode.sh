@@ -21,12 +21,18 @@ echo "==> 生成 SDP.xcodeproj"
 xcodegen generate
 
 echo "==> 构建 Release（2 个 target：SDP + FlameNE）"
-xcodebuild build \
+mkdir -p "$DD"
+BUILD_LOG="$DD/xcodebuild.log"
+if ! xcodebuild build \
   -project SDP.xcodeproj \
   -scheme SDP \
   -configuration Release \
   -derivedDataPath "$DD" \
-  | tail -5
+  2>&1 | tee "$BUILD_LOG" | tail -5; then
+    echo "构建失败，完整日志见: $BUILD_LOG（以下为末尾 40 行）" >&2
+    tail -40 "$BUILD_LOG" >&2
+    exit 1
+fi
 
 APP="$DD/Build/Products/Release/Flame.app"
 [ -d "$APP" ] || { echo "构建产物不存在: $APP" >&2; exit 1; }

@@ -24,7 +24,7 @@ FOUNDATION_EXPORT NSErrorDomain const MITMTLSErrorDomain;
 
 /// 生成一张 MITM 用的 CA（EC P-256，自签，basicConstraints=CA:TRUE）。
 ///
-/// 返回字典键：`certDER` / `keyDER`（PKCS#8）/ `certPEM`（供用户安装信任）。
+/// 返回字典键：`certDER` / `keyDER`（EC SEC1 DER）/ `certPEM`（供用户安装信任）。
 /// 私钥只应有这一份，调用方负责放进 Keychain；本函数不落盘。
 FOUNDATION_EXPORT NSDictionary * _Nullable MITMTLSGenerateCA(NSError **error);
 
@@ -83,9 +83,9 @@ typedef NS_ENUM(NSInteger, MITMTLSIOStatus) {
 
 /// 开始握手：把 fd 设为非阻塞并创建 SSL 会话，立即返回。
 ///
-/// 握手期间按 ClientHello 的 SNI 现场签发叶子证书；ALPN 只接受
-/// `http/1.1`，客户端只提供 `h2` 时握手失败——调用方应把它当作
-/// 「这条连接不能 MITM」，回落到透传，而不是降级成 h1 蒙混过去。
+/// 握手期间按 ClientHello 的 SNI 匹配自定义服务器证书或现场签发叶子证书；
+/// 默认允许协商 `h2` 与 `http/1.1`（可通过 `MITMTLSSetEnableH2` 关闭 `h2`）。
+/// 若关闭 `h2` 且客户端仅提供 `h2`，握手失败，调用方应回落到透传。
 FOUNDATION_EXPORT void * _Nullable MITMTLSAcceptStart(void *server,
                                                       int fd,
                                                       NSError **error);

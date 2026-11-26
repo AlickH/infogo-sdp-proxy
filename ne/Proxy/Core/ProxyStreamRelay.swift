@@ -82,24 +82,7 @@ final class ProxyStreamRelay: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    let len = data.count
-                    dir.inFlight += len
-                    dir.to.send(data) { [weak relay] sendErr in
-                        guard let relay else { return }
-                        relay.queue.async {
-                            guard !relay.closed else { return }
-                            dir.inFlight -= len
-                            if sendErr != nil {
-                                relay.close()
-                                return
-                            }
-                            if dir.receivePaused && !dir.eof && dir.inFlight < Self.maxInFlight / 2 {
-                                dir.receivePaused = false
-                                relay.pumpReceive(dir)
-                            }
-                            relay.maybeFinishDirection(dir)
-                        }
-                    }
+                    relay.sendChunk(data, on: dir)
                 }
                 if isDone {
                     dir.eof = true
@@ -109,6 +92,27 @@ final class ProxyStreamRelay: @unchecked Sendable {
                 } else {
                     relay.pumpReceive(dir)
                 }
+            }
+        }
+    }
+
+    private func sendChunk(_ data: Data, on dir: Direction) {
+        let len = data.count
+        dir.inFlight += len
+        dir.to.send(data) { [weak self] sendErr in
+            guard let relay = self else { return }
+            relay.queue.async {
+                guard !relay.closed else { return }
+                dir.inFlight -= len
+                if sendErr != nil {
+                    relay.close()
+                    return
+                }
+                if dir.receivePaused && !dir.eof && dir.inFlight < Self.maxInFlight / 2 {
+                    dir.receivePaused = false
+                    relay.pumpReceive(dir)
+                }
+                relay.maybeFinishDirection(dir)
             }
         }
     }

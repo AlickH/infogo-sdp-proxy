@@ -27,10 +27,9 @@
 	<true/>
 	<key>com.apple.security.network.server</key>
 	<true/>
-	<!-- 沙箱下访问用户通过 NSOpenPanel 选中的文件必须声明此项，
-	     否则面板能弹出、也能选中，但读取会失败——表现为「导入按钮没反应」。
-	     WireGuard 的 .conf 导入走的就是这条路径。 -->
-	<key>com.apple.security.files.user-selected.read-only</key>
+	<!-- 沙箱下访问用户通过 NSOpenPanel / NSSavePanel 选中的文件必须声明读写权限，
+	     否则导入只读可用，但导出 .crt / .p12 / HAR / YAML 会被沙箱拒绝写入。 -->
+	<key>com.apple.security.files.user-selected.read-write</key>
 	<true/>
 </dict>
 </plist>

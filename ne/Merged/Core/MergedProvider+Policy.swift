@@ -896,6 +896,10 @@ extension MergedProvider {
 
     /// 检查 UI 是否改过 config.json；变了就在运行中应用，不重建隧道。
     func consumeConfigIfChanged() {
+        lifecycleLock.lock()
+        let stopped = isStopped
+        lifecycleLock.unlock()
+        guard !stopped else { return }
         guard let url = SharedStore.configURL,
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let stamp = attrs[.modificationDate] as? Date else { return }

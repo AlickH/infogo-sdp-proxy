@@ -583,24 +583,29 @@ struct MITMSettingsPage: View {
         showP12Export = false
         caError = nil
         caNotice = nil
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "Flame-MITM-CA.p12"
-        panel.allowedContentTypes = []
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        p12Busy = true
-        MergedTunnel.exportMITMPKCS12(password: password) { result in
-            p12Busy = false
-            switch result {
-            case .success(let data):
-                do {
-                    try data.write(to: url, options: .atomic)
-                    caNotice = "已导出 .p12：\(url.lastPathComponent)"
-                } catch {
-                    caError = "写入 .p12 失败：\(error.localizedDescription)"
+        // 等密码输入 sheet 收起后再打开保存面板，避免同步 runModal 与关闭中的 sheet 争抢焦点层级。
+        DispatchQueue.main.async {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "Flame-MITM-CA.p12"
+            panel.allowedContentTypes = []
+            panel.canCreateDirectories = true
+            panel.begin { response in
+                guard response == .OK, let url = panel.url else { return }
+                p12Busy = true
+                MergedTunnel.exportMITMPKCS12(password: password) { result in
+                    p12Busy = false
+                    switch result {
+                    case .success(let data):
+                        do {
+                            try data.write(to: url, options: .atomic)
+                            caNotice = "已导出 .p12：\(url.lastPathComponent)"
+                        } catch {
+                            caError = "写入 .p12 失败：\(error.localizedDescription)"
+                        }
+                    case .failure(let error):
+                        caError = "导出 .p12 失败：\(error.localizedDescription)"
+                    }
                 }
-            case .failure(let error):
-                caError = "导出 .p12 失败：\(error.localizedDescription)"
             }
         }
     }

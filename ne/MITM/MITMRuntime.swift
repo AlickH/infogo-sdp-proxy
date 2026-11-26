@@ -294,12 +294,6 @@ final class MITMRuntime: @unchecked Sendable {
         return mitm.shouldIntercept(host: host, port: port)
     }
 
-    /// 命中解密名单且开启自动屏蔽 QUIC 时，阻断 UDP/QUIC 迫使客户端回退 HTTP/2 或 HTTP/1.1。
-    func shouldBlockQUIC(host: String, port: UInt16 = 443) -> Bool {
-        guard isActive, mitm.autoQUICBlock else { return false }
-        return mitm.shouldIntercept(host: host, port: port)
-    }
-
     /// 接管前的最终裁决。
     ///
     /// `shouldIntercept` 只看目标域名（来自 fake-IP 反查）。真正的 TLS 能力

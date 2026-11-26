@@ -549,6 +549,13 @@ final class MergedProvider: NEPacketTunnelProvider {
     /// packetFlow 与隧道接口保持不动，所以界面上的 VPN 连接不会闪断。
     func applyConfiguration(_ json: String,
                                     completion: @escaping (String) -> Void) {
+        lifecycleLock.lock()
+        let alreadyStopped = isStopped
+        lifecycleLock.unlock()
+        guard !alreadyStopped else {
+            completion("error:stopped")
+            return
+        }
         guard let data = json.data(using: .utf8),
               let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             completion("error:bad-json")
