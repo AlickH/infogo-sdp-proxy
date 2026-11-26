@@ -18,10 +18,12 @@ final class NativeRelay: @unchecked Sendable {
     private var writeSource: DispatchSourceWrite?
     private var writeSourceActive = false
 
-    /// fd → conn 待发送（已读进用户态、还没交给 Network.framework）
+    /// fd → conn 待发送与 O(1) 读游标（避免每次分片 removeFirst 触发 O(N) memmove）
     private var toConn = Data()
-    /// conn → fd 待写入（已经从 Network.framework 收到、还没写进 fd）
+    private var toConnOffset = 0
+    /// conn → fd 待写入与 O(1) 读游标
     private var toFD = Data()
+    private var toFDOffset = 0
 
     /// 已经交给 Network.framework、还没收到完成回调的字节数。
     ///
@@ -92,17 +94,32 @@ final class NativeRelay: @unchecked Sendable {
         receive()
     }
 
+    private var toConnAvailable: Int { toConn.count - toConnOffset }
+    private var toFDAvailable: Int { toFD.count - toFDOffset }
+
     // MARK: - fd → conn
 
     private func pumpFDToConn() {
         guard !closed else { return }
         if !fdEOF {
-            while toConn.count < Self.highWatermark {
+            while toConnAvailable < Self.highWatermark {
                 let n = readBuf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if n > 0 {
-                    toConn.append(contentsOf: readBuf[0..<n])
                     bytesUp &+= UInt64(n)
                     reportTraffic()
+                    if toConnAvailable == 0 && inFlightBytes < Self.maxInFlight {
+                        // 直通快路径：当前无积压且在途预算充足，直接单次构造 Data 发送，省掉 toConn 中转拷贝。
+                        let payload = readBuf.withUnsafeBytes { raw in
+                            Data(bytes: raw.baseAddress!, count: n)
+                        }
+                        sendPayloadToConn(payload)
+                    } else {
+                        if toConnAvailable == 0 {
+                            toConn = Data()
+                            toConnOffset = 0
+                        }
+                        toConn.append(contentsOf: readBuf[0..<n])
+                    }
                     if n < readBuf.count { break }   // 读空了
                 } else if n == 0 {
                     fdEOF = true
@@ -121,38 +138,58 @@ final class NativeRelay: @unchecked Sendable {
         flushToConn()
     }
 
+    private func sendPayloadToConn(_ payload: Data) {
+        let n = payload.count
+        inFlightBytes += n
+        stream.send(payload) { [weak self] err in
+            guard let self else { return }
+            self.queue.async {
+                self.inFlightBytes -= n
+                if err != nil {
+                    self.close()
+                    return
+                }
+                // **必须重新泵 fd**：DispatchSourceRead 只在「有新数据到达」时
+                // 回调，已经缓冲在 socket 里的数据（以及 FIN）不会自己唤醒它。
+                // 只调 flushToConn 的话，读到高水位停下后就再也没人读了——
+                // 表现为传输周期性卡顿、半关闭永远发不出去。
+                self.pumpFDToConn()
+                self.maybeFinishSendSide()
+            }
+        }
+    }
+
     /// 把积压交给上游。允许多个 send 同时在途，总量受 `maxInFlight` 约束。
     /// fd 已读到 EOF 且积压发完后，对上游发 FIN（半关闭），并不立刻拆整条连接——
     /// 上游还要把响应发回来。
     private func flushToConn() {
         guard !closed else { return }
-        while !toConn.isEmpty, inFlightBytes < Self.maxInFlight {
-            let n = min(toConn.count, Self.chunk)
-            let payload = Data(toConn.prefix(n))
-            toConn.removeFirst(n)
-            inFlightBytes += n
-            stream.send(payload) { [weak self] err in
-                guard let self else { return }
-                self.queue.async {
-                    self.inFlightBytes -= n
-                    if err != nil {
-                        self.close()
-                        return
-                    }
-                    // **必须重新泵 fd**：DispatchSourceRead 只在「有新数据到达」时
-                    // 回调，已经缓冲在 socket 里的数据（以及 FIN）不会自己唤醒它。
-                    // 只调 flushToConn 的话，读到高水位停下后就再也没人读了——
-                    // 表现为传输周期性卡顿、半关闭永远发不出去。
-                    self.pumpFDToConn()
-                    self.maybeFinishSendSide()
+        while toConnAvailable > 0, inFlightBytes < Self.maxInFlight {
+            let avail = toConnAvailable
+            let n = min(avail, Self.chunk)
+            let payload: Data
+            if toConnOffset == 0 && n == toConn.count {
+                payload = toConn
+                toConn = Data()
+            } else {
+                let base = toConn.startIndex + toConnOffset
+                payload = Data(toConn[base..<(base + n)])
+                toConnOffset += n
+                if toConnOffset >= toConn.count {
+                    toConn = Data()
+                    toConnOffset = 0
+                } else if toConnOffset >= 64 * 1024 && toConnOffset * 2 >= toConn.count {
+                    toConn = Data(toConn[(toConn.startIndex + toConnOffset)...])
+                    toConnOffset = 0
                 }
             }
+            sendPayloadToConn(payload)
         }
         maybeFinishSendSide()
     }
 
     private func maybeFinishSendSide() {
-        guard fdEOF, toConn.isEmpty, inFlightBytes == 0,
+        guard fdEOF, toConnAvailable == 0, inFlightBytes == 0,
               !sendSideFinished, !closed else { return }
         sendSideFinished = true
         stream.finishSend()
@@ -172,22 +209,44 @@ final class NativeRelay: @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.toFD.append(data)
                     self.bytesDown &+= UInt64(data.count)
                     if !self.firstByteReported {
                         self.firstByteReported = true
                         self.onFirstByte?()
                     }
                     self.reportTraffic()
+                    if self.toFDAvailable == 0 {
+                        // 直通快路径：无积压时直接 write(fd)，只有未写完的尾部才落入 toFD，省掉 95%+ 的下行拷贝。
+                        let written = data.withUnsafeBytes { ptr -> Int in
+                            guard let base = ptr.baseAddress else { return -1 }
+                            return write(self.fd, base, data.count)
+                        }
+                        if written == data.count {
+                            // 全部一次写完，零拷贝
+                        } else if written > 0 {
+                            self.toFD = data
+                            self.toFDOffset = written
+                            self.enableWriteSource()
+                        } else if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                            self.toFD = data
+                            self.toFDOffset = 0
+                            self.enableWriteSource()
+                        } else {
+                            self.close()
+                            return
+                        }
+                    } else {
+                        self.toFD.append(data)
+                    }
                 }
                 if isDone { self.connEOF = true }
-                self.pumpConnToFD()
+                if self.toFDAvailable > 0 { self.pumpConnToFD() }
                 if self.connEOF {
                     // 上游不再发了：积压写完再对 fd 关写侧，让 hev 收到 EOF。
                     // 反方向（客户端还在上传）继续跑。
                     self.finishFDWriteIfDrained()
                     self.maybeClose()
-                } else if self.toFD.count >= Self.highWatermark {
+                } else if self.toFDAvailable >= Self.highWatermark {
                     self.receivePaused = true
                 } else {
                     self.receive()
@@ -198,16 +257,21 @@ final class NativeRelay: @unchecked Sendable {
 
     private func pumpConnToFD() {
         guard !closed else { return }
-        while !toFD.isEmpty {
+        while toFDAvailable > 0 {
+            let avail = toFDAvailable
+            let offset = toFDOffset
             let n = toFD.withUnsafeBytes { ptr -> Int in
                 guard let base = ptr.baseAddress else { return -1 }
-                return write(fd, base, toFD.count)
+                return write(fd, base.advanced(by: offset), avail)
             }
             if n > 0 {
-                if n == toFD.count {
-                    toFD.removeAll(keepingCapacity: true)
-                } else {
-                    toFD.removeFirst(n)
+                toFDOffset += n
+                if toFDOffset >= toFD.count {
+                    toFD = Data()
+                    toFDOffset = 0
+                } else if toFDOffset >= 64 * 1024 && toFDOffset * 2 >= toFD.count {
+                    toFD = Data(toFD[(toFD.startIndex + toFDOffset)...])
+                    toFDOffset = 0
                 }
             } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                 enableWriteSource()
@@ -217,11 +281,11 @@ final class NativeRelay: @unchecked Sendable {
                 return
             }
         }
-        if receivePaused && !connEOF && toFD.count < Self.highWatermark / 2 {
+        if receivePaused && !connEOF && toFDAvailable < Self.highWatermark / 2 {
             receivePaused = false
             receive()
         }
-        if toFD.isEmpty {
+        if toFDAvailable == 0 {
             disableWriteSource()
             finishFDWriteIfDrained()
             maybeClose()
@@ -229,7 +293,7 @@ final class NativeRelay: @unchecked Sendable {
     }
 
     private func finishFDWriteIfDrained() {
-        guard connEOF, toFD.isEmpty, !fdWriteShutdown, !closed else { return }
+        guard connEOF, toFDAvailable == 0, !fdWriteShutdown, !closed else { return }
         fdWriteShutdown = true
         shutdown(fd, SHUT_WR)
     }
@@ -281,7 +345,7 @@ final class NativeRelay: @unchecked Sendable {
 
     /// 两个方向都已收尾且缓冲清空才真正拆除。
     private func maybeClose() {
-        guard fdEOF, connEOF, toFD.isEmpty, toConn.isEmpty, inFlightBytes == 0 else {
+        guard fdEOF, connEOF, toFDAvailable == 0, toConnAvailable == 0, inFlightBytes == 0 else {
             return
         }
         close()

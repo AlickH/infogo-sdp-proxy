@@ -605,10 +605,12 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private let queue: DispatchQueue
     private let work = DispatchQueue(label: "sdp.ws.stream")
 
-    /// 未解析的帧字节（握手后可能已经有第一批）
+    /// 未解析的帧字节与 O(1) 读游标（避免每帧 `removeFirst` 触发 O(N) memmove）
     private var raw: Data
-    /// 已解析、待交付的数据帧载荷
+    private var rawOffset = 0
+    /// 已解析、待交付的数据帧载荷与 O(1) 读游标
     private var inflow = Data()
+    private var inflowOffset = 0
 
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
@@ -619,6 +621,7 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     private static let highWatermark = 256 * 1024
     private static let readChunk = 64 * 1024
+    private static let maxFrameChunk = 32 * 1024
 
     var onFailure: ((Error) -> Void)?
 
@@ -632,6 +635,42 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
         }
     }
 
+    private var rawAvailable: Int { raw.count - rawOffset }
+    private var inflowAvailable: Int { inflow.count - inflowOffset }
+
+    private func consumeRaw(_ count: Int) {
+        rawOffset += count
+        if rawOffset >= raw.count {
+            raw = Data()
+            rawOffset = 0
+        } else if rawOffset >= 64 * 1024 && rawOffset * 2 >= raw.count {
+            raw = Data(raw[(raw.startIndex + rawOffset)...])
+            rawOffset = 0
+        }
+    }
+
+    private func takeInflow(maxLength: Int) -> Data {
+        let avail = inflowAvailable
+        let n = min(avail, max(1, maxLength))
+        if inflowOffset == 0 && n == inflow.count {
+            // 整块零拷贝移交所有权
+            let out = inflow
+            inflow = Data()
+            return out
+        }
+        let base = inflow.startIndex + inflowOffset
+        let out = Data(inflow[base..<(base + n)])
+        inflowOffset += n
+        if inflowOffset >= inflow.count {
+            inflow = Data()
+            inflowOffset = 0
+        } else if inflowOffset >= 64 * 1024 && inflowOffset * 2 >= inflow.count {
+            inflow = Data(inflow[(inflow.startIndex + inflowOffset)...])
+            inflowOffset = 0
+        }
+        return out
+    }
+
     // MARK: - ProxyStream
 
     func send(_ data: Data, completion: @escaping (Error?) -> Void) {
@@ -641,14 +680,9 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
                 completion(DialerError.transport("websocket 已关闭")); return
             }
             guard !data.isEmpty else { completion(nil); return }
-            var out = Data()
-            var rest = data
-            while !rest.isEmpty {
-                let n = min(rest.count, 32 * 1024)
-                out.append(Self.frame(rest.prefix(n)))
-                rest.removeFirst(n)
-            }
-            self.inner.send(out) { err in
+            // 单次精确分配整批帧缓冲 + 64-bit 字宽 XOR 掩码，零中间数组拷贝。
+            let framed = Self.frameBatched(data)
+            self.inner.send(framed) { err in
                 completion(err.map { DialerError.transport("websocket 发送失败：\($0)") })
             }
         }
@@ -659,10 +693,8 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
         work.async {
             if let failure = self.failure { completion(nil, false, failure); return }
             if self.closed { completion(nil, false, DialerError.transport("websocket 已取消")); return }
-            if !self.inflow.isEmpty {
-                let n = min(self.inflow.count, max(1, maximumLength))
-                let chunk = Data(self.inflow.prefix(n))
-                self.inflow.removeFirst(n)
+            if self.inflowAvailable > 0 {
+                let chunk = self.takeInflow(maxLength: maximumLength)
                 completion(chunk, false, nil)
                 self.pump()
                 return
@@ -702,7 +734,7 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     private func pump() {
         guard !closed, failure == nil, !eof else { return }
-        if pendingReceive == nil && inflow.count >= Self.highWatermark { return }
+        if pendingReceive == nil && inflowAvailable >= Self.highWatermark { return }
         if reading { return }
         reading = true
         parseLoop()
@@ -711,8 +743,9 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
     private func parseLoop() {
         while true {
             guard !closed, failure == nil else { return }
-            let start = raw.startIndex
-            guard raw.count >= 2 else { return readMore() }
+            let avail = rawAvailable
+            guard avail >= 2 else { return readMore() }
+            let start = raw.startIndex + rawOffset
             let b0 = raw[start]
             let b1 = raw[start + 1]
             let opcode = b0 & 0x0f
@@ -720,11 +753,11 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
             var length = Int(b1 & 0x7f)
             var headerLength = 2
             if length == 126 {
-                guard raw.count >= headerLength + 2 else { return readMore() }
+                guard avail >= headerLength + 2 else { return readMore() }
                 length = Int(raw[start + 2]) << 8 | Int(raw[start + 3])
                 headerLength += 2
             } else if length == 127 {
-                guard raw.count >= headerLength + 8 else { return readMore() }
+                guard avail >= headerLength + 8 else { return readMore() }
                 var value: UInt64 = 0
                 for i in 0..<8 {
                     value = value << 8 | UInt64(raw[start + 2 + i])
@@ -736,31 +769,56 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
                 length = Int(value)
                 headerLength += 8
             }
-            var maskKey: [UInt8] = []
+            var maskWord: UInt32 = 0
             if masked {
-                guard raw.count >= headerLength + 4 else { return readMore() }
-                maskKey = (0..<4).map { raw[start + headerLength + $0] }
+                guard avail >= headerLength + 4 else { return readMore() }
+                let m0 = UInt32(raw[start + headerLength])
+                let m1 = UInt32(raw[start + headerLength + 1])
+                let m2 = UInt32(raw[start + headerLength + 2])
+                let m3 = UInt32(raw[start + headerLength + 3])
+                maskWord = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
                 headerLength += 4
             }
-            guard raw.count >= headerLength + length else { return readMore() }
-            var payload = Data(raw[(start + headerLength)..<(start + headerLength + length)])
-            raw.removeFirst(headerLength + length)
-            if masked { payload = Self.unmask(payload, key: maskKey) }
+            guard avail >= headerLength + length else { return readMore() }
+            let payloadStart = start + headerLength
+            let payloadEnd = payloadStart + length
 
             switch opcode {
             case 0x8:                       // close
+                consumeRaw(headerLength + length)
                 eof = true
                 reading = false
                 deliver()
                 return
             case 0x9:                       // ping → pong
+                var payload = Data(raw[payloadStart..<payloadEnd])
+                consumeRaw(headerLength + length)
+                if masked { Self.xorInPlace(&payload, maskLE: maskWord) }
                 sendControl(opcode: 0xA, payload: payload)
             case 0xA:                       // pong
-                break
+                consumeRaw(headerLength + length)
             default:                        // text/binary/continuation
-                inflow.append(payload)
-                deliver()
-                if pendingReceive == nil && inflow.count >= Self.highWatermark {
+                if !masked && inflowAvailable == 0,
+                   let completion = pendingReceive,
+                   length > 0 && length <= max(1, pendingMaximum) {
+                    // 常见路径（服务端下发无掩码帧 + 已有等待读取方）：直通交付，省掉 inflow 中转拷贝。
+                    let chunk = Data(raw[payloadStart..<payloadEnd])
+                    consumeRaw(headerLength + length)
+                    pendingReceive = nil
+                    completion(chunk, false, nil)
+                } else {
+                    var payload = Data(raw[payloadStart..<payloadEnd])
+                    consumeRaw(headerLength + length)
+                    if masked { Self.xorInPlace(&payload, maskLE: maskWord) }
+                    if inflowAvailable == 0 {
+                        inflow = payload
+                        inflowOffset = 0
+                    } else {
+                        inflow.append(payload)
+                    }
+                    deliver()
+                }
+                if pendingReceive == nil && inflowAvailable >= Self.highWatermark {
                     reading = false
                     return
                 }
@@ -778,7 +836,12 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.raw.append(data)
+                    if self.rawAvailable == 0 {
+                        self.raw = data
+                        self.rawOffset = 0
+                    } else {
+                        self.raw.append(data)
+                    }
                     self.parseLoop()
                     return
                 }
@@ -795,10 +858,8 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inflow.isEmpty {
-            let n = min(inflow.count, max(1, pendingMaximum))
-            let chunk = Data(inflow.prefix(n))
-            inflow.removeFirst(n)
+        if inflowAvailable > 0 {
+            let chunk = takeInflow(maxLength: pendingMaximum)
             pendingReceive = nil
             completion(chunk, false, nil)
         } else if eof {
@@ -819,36 +880,123 @@ final class WebSocketStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 帧编解码
 
-    private static func frame(_ data: Data, opcode: UInt8 = 0x2) -> Data {
-        var out = Data()
-        out.append(0x80 | opcode)          // FIN + opcode
-        let n = data.count
-        if n <= 125 {
-            out.append(0x80 | UInt8(n))    // MASK + 长度
-        } else if n <= 65535 {
-            out.append(0x80 | 126)
-            out.append(UInt8(n >> 8))
-            out.append(UInt8(n & 0xff))
-        } else {
-            out.append(0x80 | 127)
-            for shift in stride(from: 56, through: 0, by: -8) {
-                out.append(UInt8((UInt64(n) >> UInt64(shift)) & 0xff))
+    private static func frameHeaderSize(for payloadLen: Int) -> Int {
+        if payloadLen <= 125 { return 6 }
+        if payloadLen <= 65535 { return 8 }
+        return 14
+    }
+
+    /// 把整块待发数据按 32 KiB 切片打成连续 WebSocket 二进制帧：单次内存分配 + 64-bit 字宽 XOR 掩码。
+    static func frameBatched(_ data: Data, opcode: UInt8 = 0x2) -> Data {
+        let total = data.count
+        guard total > 0 else { return frame(Data(), opcode: opcode) }
+        let fullChunks = total / maxFrameChunk
+        let tail = total % maxFrameChunk
+        var outSize = fullChunks * (frameHeaderSize(for: maxFrameChunk) + maxFrameChunk)
+        if tail > 0 { outSize += frameHeaderSize(for: tail) + tail }
+
+        var out = Data(count: outSize)
+        data.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var srcOff = 0
+                var dstOff = 0
+                while srcOff < total {
+                    let n = min(total - srcOff, maxFrameChunk)
+                    dstOff = writeFrame(src: srcBase.advanced(by: srcOff), length: n,
+                                        opcode: opcode, dst: dstBase, dstOffset: dstOff)
+                    srcOff += n
+                }
             }
         }
-        let mask = [UInt8](SSRandom.bytes(4))
-        out.append(contentsOf: mask)
-        var masked = [UInt8](repeating: 0, count: n)
-        let bytes = [UInt8](data)
-        for i in 0..<n { masked[i] = bytes[i] ^ mask[i & 3] }
-        out.append(contentsOf: masked)
         return out
     }
 
-    private static func unmask(_ data: Data, key: [UInt8]) -> Data {
-        var out = [UInt8](repeating: 0, count: data.count)
-        let bytes = [UInt8](data)
-        for i in 0..<bytes.count { out[i] = bytes[i] ^ key[i & 3] }
-        return Data(out)
+    private static func frame(_ data: Data, opcode: UInt8 = 0x2) -> Data {
+        let n = data.count
+        var out = Data(count: frameHeaderSize(for: n) + n)
+        data.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let srcBase = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                _ = writeFrame(src: srcBase, length: n, opcode: opcode, dst: dstBase, dstOffset: 0)
+            }
+        }
+        return out
+    }
+
+    @inline(__always)
+    private static func writeFrame(src: UnsafePointer<UInt8>?, length n: Int,
+                                   opcode: UInt8, dst: UnsafeMutablePointer<UInt8>,
+                                   dstOffset: Int) -> Int {
+        var off = dstOffset
+        dst[off] = 0x80 | opcode
+        off += 1
+        if n <= 125 {
+            dst[off] = 0x80 | UInt8(n)
+            off += 1
+        } else if n <= 65535 {
+            dst[off] = 0x80 | 126
+            dst[off + 1] = UInt8(n >> 8)
+            dst[off + 2] = UInt8(n & 0xff)
+            off += 3
+        } else {
+            dst[off] = 0x80 | 127
+            for i in 0..<8 {
+                dst[off + 1 + i] = UInt8((UInt64(n) >> UInt64((7 - i) * 8)) & 0xff)
+            }
+            off += 9
+        }
+        // 4 字节随机掩码（SystemRandomNumberGenerator，零堆分配）
+        let maskLE = UInt32.random(in: 0...UInt32.max)
+        let m0 = UInt8(maskLE & 0xff)
+        let m1 = UInt8((maskLE >> 8) & 0xff)
+        let m2 = UInt8((maskLE >> 16) & 0xff)
+        let m3 = UInt8((maskLE >> 24) & 0xff)
+        dst[off] = m0; dst[off + 1] = m1; dst[off + 2] = m2; dst[off + 3] = m3
+        off += 4
+
+        guard let src, n > 0 else { return off }
+        let mask64 = UInt64(maskLE) | (UInt64(maskLE) << 32)
+        let outPtr = dst.advanced(by: off)
+        var i = 0
+        while i + 8 <= n {
+            let word = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: UInt64.self)
+            UnsafeMutableRawPointer(outPtr.advanced(by: i)).storeBytes(of: word ^ mask64, as: UInt64.self)
+            i += 8
+        }
+        while i < n {
+            let k = (i & 3) == 0 ? m0 : ((i & 3) == 1 ? m1 : ((i & 3) == 2 ? m2 : m3))
+            outPtr[i] = src[i] ^ k
+            i += 1
+        }
+        return off + n
+    }
+
+    /// 64-bit 字宽就地 XOR 反掩码。
+    static func xorInPlace(_ data: inout Data, maskLE: UInt32) {
+        let n = data.count
+        guard n > 0 else { return }
+        let mask64 = UInt64(maskLE) | (UInt64(maskLE) << 32)
+        let m0 = UInt8(maskLE & 0xff)
+        let m1 = UInt8((maskLE >> 8) & 0xff)
+        let m2 = UInt8((maskLE >> 16) & 0xff)
+        let m3 = UInt8((maskLE >> 24) & 0xff)
+        data.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var i = 0
+            while i + 8 <= n {
+                let word = UnsafeRawPointer(p.advanced(by: i)).loadUnaligned(as: UInt64.self)
+                UnsafeMutableRawPointer(p.advanced(by: i)).storeBytes(of: word ^ mask64, as: UInt64.self)
+                i += 8
+            }
+            while i < n {
+                let k = (i & 3) == 0 ? m0 : ((i & 3) == 1 ? m1 : ((i & 3) == 2 ? m2 : m3))
+                p[i] ^= k
+                i += 1
+            }
+        }
     }
 
     private func sendControl(opcode: UInt8, payload: Data) {
