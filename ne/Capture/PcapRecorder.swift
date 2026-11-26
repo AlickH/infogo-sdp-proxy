@@ -42,10 +42,12 @@ final class PcapRecorder: @unchecked Sendable {
     }
 
     /// 追加一个包。`outbound` 表示 NE → utun（否则 utun → NE）。
+    /// 就地写入 `pending` 缓冲，消除每包 2–3 次中间 `Data` / `[UInt8]` 堆分配。
     func append(_ packet: Data, outbound: Bool) {
         guard packet.count >= 20 else { return }
-        let version = packet[0] >> 4
+        let version = packet[packet.startIndex] >> 4
         guard version == 4 || version == 6 else { return }
+        let micros = UInt64(Date().timeIntervalSince1970 * 1_000_000)
         lock.lock()
         guard active else { lock.unlock(); return }
         guard pending.count < Self.maxPendingBytes else {
@@ -53,7 +55,9 @@ final class PcapRecorder: @unchecked Sendable {
             lock.unlock()
             return
         }
-        pending.append(Self.enhancedPacketBlock(packet, interface: outbound ? 1 : 0))
+        Self.appendEnhancedPacketBlock(to: &pending, packet: packet,
+                                       interface: outbound ? 1 : 0,
+                                       micros: micros)
         var flush = Data()
         if pending.count >= Self.flushThreshold {
             flush = pending
@@ -165,21 +169,27 @@ final class PcapRecorder: @unchecked Sendable {
         return block(type: 1, body: body)
     }
 
-    private static func enhancedPacketBlock(_ packet: Data,
-                                            interface: UInt32) -> Data {
-        let micros = UInt64(Date().timeIntervalSince1970 * 1_000_000)
-        var body = Data(capacity: packet.count + 24)
-        body.appendLE32(interface)
-        body.appendLE32(UInt32(truncatingIfNeeded: micros >> 32))
-        body.appendLE32(UInt32(truncatingIfNeeded: micros))
-        body.appendLE32(UInt32(packet.count))
-        body.appendLE32(UInt32(packet.count))
-        body.append(packet)
-        if packet.count % 4 != 0 {
-            body.append(contentsOf: [UInt8](repeating: 0,
-                                            count: 4 - packet.count % 4))
+    private static let zeroPad3: [UInt8] = [0, 0, 0]
+
+    private static func appendEnhancedPacketBlock(to out: inout Data,
+                                                  packet: Data,
+                                                  interface: UInt32,
+                                                  micros: UInt64) {
+        let pktLen = packet.count
+        let padLen = (4 - (pktLen & 3)) & 3
+        let total = UInt32(32 + pktLen + padLen)
+        out.appendLE32(6)                                       // EPB block type
+        out.appendLE32(total)                                   // block total length
+        out.appendLE32(interface)                               // interface ID
+        out.appendLE32(UInt32(truncatingIfNeeded: micros >> 32))
+        out.appendLE32(UInt32(truncatingIfNeeded: micros))
+        out.appendLE32(UInt32(pktLen))                          // captured len
+        out.appendLE32(UInt32(pktLen))                          // original len
+        out.append(packet)
+        if padLen > 0 {
+            out.append(contentsOf: zeroPad3.prefix(padLen))
         }
-        return block(type: 6, body: body)
+        out.appendLE32(total)                                   // trailing block length
     }
 }
 

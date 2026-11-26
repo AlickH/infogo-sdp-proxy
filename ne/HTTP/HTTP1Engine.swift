@@ -333,14 +333,15 @@ enum HTTP1Engine {
 
         // 首期强制单事务：告诉上游请求完就关，避免 keep-alive 下第二个请求
         // 被我们当成「同一条连接的剩余字节」无脑转发。
-        let requestHeadBytes = UInt64(requestHead.serializedWithConnectionClose().count)
+        let serializedHead = requestHead.serializedWithConnectionClose()
+        let requestHeadBytes = UInt64(serializedHead.count)
         let earlyBodyBytes = UInt64(earlyBody.count)
         let requestBytesUp = requestHeadBytes
         if let requestBodyBuffer, !earlyBody.isEmpty {
             requestBodyBuffer.append(earlyBody)
         }
         do {
-            try await server.send(requestHead.serializedWithConnectionClose())
+            try await server.send(serializedHead)
             if !earlyBody.isEmpty {
                 try await server.send(earlyBody)
             }

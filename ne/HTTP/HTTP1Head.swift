@@ -36,17 +36,17 @@ enum HTTP1HeadParser {
     ///
     /// - Parameter input: 从连接开头（或上一个请求结束处）开始的字节。
     static func parseRequest(_ input: Data) -> Result {
-        let data = input.startIndex == 0 ? input : Data(input)
         // 上限只在「还没找到头结束」时才有意义：缓冲区里可能已经同时装了
         // 头和一段 body，按总长度拒绝会把合法的 POST 误判成畸形请求。
-        guard let headEnd = findHeadEnd(data) else {
-            return data.count > maxHeadBytes
+        guard let headEnd = findHeadEnd(input) else {
+            return input.count > maxHeadBytes
                 ? .malformed("请求头超过 \(maxHeadBytes) 字节")
                 : .needMore
         }
-        // headEnd 指向 \r\n\r\n 之后
-        let headBytes = data[data.startIndex..<(data.startIndex + headEnd - 4)]
-        guard let text = String(data: Data(headBytes), encoding: .utf8) else {
+        // headEnd 指向 \r\n\r\n 之后（零拷贝解码头部字节）
+        let headEndIdx = input.index(input.startIndex, offsetBy: headEnd - 4)
+        let headSlice = input[input.startIndex..<headEndIdx]
+        guard let text = String(bytes: headSlice, encoding: .utf8) else {
             return .malformed("请求头不是合法 UTF-8")
         }
         let lines = text.components(separatedBy: "\r\n")
@@ -58,7 +58,7 @@ enum HTTP1HeadParser {
         }
 
         var headers: [HTTP1Field] = []
-        headers.reserveCapacity(lines.count - 1)
+        headers.reserveCapacity(max(0, lines.count - 1))
         for line in lines.dropFirst() {
             if line.isEmpty { continue }
             guard let (name, value) = parseHeaderLine(line) else {
@@ -79,14 +79,14 @@ enum HTTP1HeadParser {
     /// 首期只用来拿状态码、Content-Type 和 Content-Length：转发仍然是原始字节，
     /// 但最近请求列表、body 处理策略（是否缓冲/是否改写）都要靠这几个字段。
     static func parseResponseHead(_ input: Data) -> ResponseResult {
-        let data = input.startIndex == 0 ? input : Data(input)
-        guard let headEnd = findHeadEnd(data) else {
-            return data.count > maxHeadBytes
+        guard let headEnd = findHeadEnd(input) else {
+            return input.count > maxHeadBytes
                 ? .malformed("响应头超过 \(maxHeadBytes) 字节")
                 : .needMore
         }
-        let headBytes = data[data.startIndex..<(data.startIndex + headEnd - 4)]
-        guard let text = String(data: Data(headBytes), encoding: .utf8) else {
+        let headEndIdx = input.index(input.startIndex, offsetBy: headEnd - 4)
+        let headSlice = input[input.startIndex..<headEndIdx]
+        guard let text = String(bytes: headSlice, encoding: .utf8) else {
             return .malformed("响应头不是合法 UTF-8")
         }
         let lines = text.components(separatedBy: "\r\n")
@@ -100,6 +100,7 @@ enum HTTP1HeadParser {
             return .malformed("状态行格式错误：\(statusLine)")
         }
         var headers: [HTTP1Field] = []
+        headers.reserveCapacity(max(0, lines.count - 1))
         for line in lines.dropFirst() where !line.isEmpty {
             guard let (name, value) = parseHeaderLine(line) else {
                 return .malformed("响应头格式错误：\(line)")
@@ -151,22 +152,24 @@ enum HTTP1HeadParser {
 
     // MARK: - 内部
 
-    /// 找到头结束位置：返回 `\r\n\r\n` 之后的偏移。
+    /// 找到头结束位置：返回 `\r\n\r\n` 之后的偏移（零拷贝指针扫描，支持非零 startIndex）。
     private static func findHeadEnd(_ data: Data) -> Int? {
-        let separator: [UInt8] = [0x0D, 0x0A, 0x0D, 0x0A]
-        guard data.count >= separator.count else { return nil }
-        var i = data.startIndex
-        let limit = data.endIndex - separator.count
-        while i <= limit {
-            if data[i] == separator[0],
-               data[i + 1] == separator[1],
-               data[i + 2] == separator[2],
-               data[i + 3] == separator[3] {
-                return i - data.startIndex + separator.count
+        data.withUnsafeBytes { raw in
+            let count = raw.count
+            guard count >= 4 else { return nil }
+            let limit = count - 4
+            var i = 0
+            while i <= limit {
+                if raw[i] == 0x0D,
+                   raw[i + 1] == 0x0A,
+                   raw[i + 2] == 0x0D,
+                   raw[i + 3] == 0x0A {
+                    return i + 4
+                }
+                i += 1
             }
-            i += 1
+            return nil
         }
-        return nil
     }
 
     private static func parseRequestLine(_ line: String) -> (String, String, String)? {
@@ -194,11 +197,43 @@ enum HTTP1HeadParser {
         return (name, value)
     }
 
-    /// RFC 7230 token 字符集。
+    /// RFC 7230 token 字符查找表（128B 静态表，替代每次调用构建 77 元素 Set<Character>）。
+    private static let tokenTable: [Bool] = {
+        var t = [Bool](repeating: false, count: 128)
+        for b in "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8 {
+            t[Int(b)] = true
+        }
+        return t
+    }()
+
+    /// RFC 7230 token 字符集（零堆分配 O(n) UTF-8 查表）。
     static func isToken(_ s: String) -> Bool {
-        guard !s.isEmpty else { return false }
-        let allowed = Set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        return s.allSatisfy { allowed.contains($0) }
+        let utf8 = s.utf8
+        guard !utf8.isEmpty else { return false }
+        for b in utf8 {
+            if b >= 128 || !tokenTable[Int(b)] { return false }
+        }
+        return true
+    }
+
+    /// 零分配 ASCII 大小写不敏感相等比较（用于 HTTP 头名查找）。
+    @inline(__always)
+    static func asciiCaseInsensitiveEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = lhs.utf8
+        let b = rhs.utf8
+        guard a.count == b.count else { return false }
+        var ia = a.startIndex
+        var ib = b.startIndex
+        while ia < a.endIndex {
+            var ca = a[ia]
+            var cb = b[ib]
+            if ca >= 0x41 && ca <= 0x5A { ca |= 0x20 }
+            if cb >= 0x41 && cb <= 0x5A { cb |= 0x20 }
+            if ca != cb { return false }
+            ia = a.index(after: ia)
+            ib = b.index(after: ib)
+        }
+        return true
     }
 }
 
@@ -219,16 +254,14 @@ struct HTTP1Request: Equatable {
     /// 头部总长度（含结尾 `\r\n\r\n`），调用方据此切出 body 起点。
     let headLength: Int
 
-    /// 头查找：字段名不区分大小写。
+    /// 头查找：字段名不区分大小写（零 String 分配）。
     func value(_ name: String) -> String? {
-        let lower = name.lowercased()
-        return headers.first { $0.name.lowercased() == lower }?.value
+        headers.first { HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name) }?.value
     }
 
     /// 所有同名头（如多个 Cookie，虽然实际很少）。
     func values(_ name: String) -> [String] {
-        let lower = name.lowercased()
-        return headers.filter { $0.name.lowercased() == lower }.map(\.value)
+        headers.filter { HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name) }.map(\.value)
     }
 
     var host: String? {
@@ -279,7 +312,7 @@ struct HTTP1Request: Equatable {
     /// 只允许 set/add，不提供删除：删掉 `Content-Length` / `Transfer-Encoding`
     /// 会让上游无法判断 body 边界，属于必须显式设计的能力。
     func settingHeader(_ name: String, _ value: String) -> HTTP1Request {
-        var updated = headers.filter { $0.name.lowercased() != name.lowercased() }
+        var updated = headers.filter { !HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name) }
         updated.append(HTTP1Field(name: name, value: value))
         return HTTP1Request(method: method, target: target, version: version,
                             headers: updated, headLength: headLength)
@@ -289,14 +322,16 @@ struct HTTP1Request: Equatable {
     func removingHeader(_ name: String) -> HTTP1Request {
         HTTP1Request(method: method, target: target, version: version,
                      headers: headers.filter {
-                         $0.name.lowercased() != name.lowercased()
+                         !HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name)
                      },
                      headLength: headLength)
     }
 
     /// 序列化回头部字节（不含 body）。改写后要按原样发出去。
     func serialized() -> Data {
-        var out = "\(method) \(target) \(version)\r\n"
+        var out = ""
+        out.reserveCapacity(64 + headers.count * 40)
+        out += "\(method) \(target) \(version)\r\n"
         for field in headers {
             out += "\(field.name): \(field.value)\r\n"
         }
@@ -314,8 +349,7 @@ struct HTTP1ResponseHead: Equatable {
     let headLength: Int
 
     func value(_ name: String) -> String? {
-        let lower = name.lowercased()
-        return headers.first { $0.name.lowercased() == lower }?.value
+        headers.first { HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name) }?.value
     }
 
     var contentType: String? { value("Content-Type") }
@@ -327,7 +361,7 @@ struct HTTP1ResponseHead: Equatable {
 
     /// 设置头：同名替换，不存在则追加。与请求侧同样的限制：不删除。
     func settingHeader(_ name: String, _ value: String) -> HTTP1ResponseHead {
-        var updated = headers.filter { $0.name.lowercased() != name.lowercased() }
+        var updated = headers.filter { !HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name) }
         updated.append(HTTP1Field(name: name, value: value))
         return HTTP1ResponseHead(status: status, version: version,
                                  headers: updated, headLength: headLength)
@@ -337,7 +371,7 @@ struct HTTP1ResponseHead: Equatable {
     func removingHeader(_ name: String) -> HTTP1ResponseHead {
         HTTP1ResponseHead(status: status, version: version,
                           headers: headers.filter {
-                              $0.name.lowercased() != name.lowercased()
+                              !HTTP1HeadParser.asciiCaseInsensitiveEquals($0.name, name)
                           },
                           headLength: headLength)
     }
@@ -345,7 +379,9 @@ struct HTTP1ResponseHead: Equatable {
     /// 序列化响应头（状态行 + 头 + 空行）。响应头改写后必须重新编码，
     /// 不能再转发原始字节。
     func serialized() -> Data {
-        var out = "\(version) \(status) \(HTTP1HeadParser.statusText(status))\r\n"
+        var out = ""
+        out.reserveCapacity(64 + headers.count * 40)
+        out += "\(version) \(status) \(HTTP1HeadParser.statusText(status))\r\n"
         for field in headers {
             out += "\(field.name): \(field.value)\r\n"
         }

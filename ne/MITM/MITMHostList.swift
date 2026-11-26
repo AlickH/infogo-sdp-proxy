@@ -128,17 +128,29 @@ struct MITMHostList {
         return (String(body[..<colon]), port)
     }
 
+    private static let allowedPatternChars = CharacterSet(charactersIn:
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_*?:")
+
     /// 通配符之外不允许出现正则元字符——写错时当作非法条目报出来，
     /// 而不是变成「永远不匹配」的静默黑洞。
     static func isValidPattern(_ pattern: String) -> Bool {
         guard !pattern.isEmpty, pattern.utf8.count <= 255 else { return false }
-        // 只允许字母、数字、点、连字符、下划线、星号、问号和冒号（v6）。
-        let allowed = CharacterSet(charactersIn:
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_*?:")
-        return pattern.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return pattern.unicodeScalars.allSatisfy { allowedPatternChars.contains($0) }
     }
 
     static func normalize(_ host: String) -> String {
+        let utf8 = host.utf8
+        guard let last = utf8.last else { return host }
+        if last != 0x2E { // '.'
+            var clean = true
+            for b in utf8 {
+                if b >= 0x80 || (b >= 0x41 && b <= 0x5A) {
+                    clean = false
+                    break
+                }
+            }
+            if clean { return host }
+        }
         var h = host.lowercased()
         if h.hasSuffix(".") { h.removeLast() }
         return h
