@@ -182,6 +182,7 @@ final class DoTChannel: @unchecked Sendable {
     /// 本连接已成功服务过的查询数；只有 >0 的连接失败才值得换连接重试。
     private var servedQueries = 0
     private var recvBuffer = Data()
+    private var recvOffset = 0
     private var idleTimer: DispatchWorkItem?
 
     init(endpoint: DoTEndpoint, idleTimeout: TimeInterval,
@@ -253,12 +254,16 @@ final class DoTChannel: @unchecked Sendable {
         lock.unlock()
 
         // DoT 帧 = 2 字节大端**报文长度** + DNS 报文；报文自身的事务 ID 换成
-        // 本地 ID（回包时再还原）。
-        var body = query.payload
-        body[0] = UInt8(id >> 8)
-        body[1] = UInt8(id & 0xFF)
-        var frame = Data([UInt8(body.count >> 8), UInt8(body.count & 0xFF)])
-        frame.append(body)
+        // 本地 ID（回包时再还原）。单次分配拼帧，避免触发 query.payload CoW 和二次扩容。
+        let bodyCount = query.payload.count
+        var frame = Data(capacity: 2 + bodyCount)
+        frame.append(UInt8(bodyCount >> 8))
+        frame.append(UInt8(bodyCount & 0xFF))
+        frame.append(UInt8(id >> 8))
+        frame.append(UInt8(id & 0xFF))
+        if bodyCount > 2 {
+            frame.append(query.payload.dropFirst(2))
+        }
         conn.send(content: frame, completion: .contentProcessed { [weak self] error in
             guard let self, let error else { return }
             self.failConnection(conn, reason: "发送失败: \(error.localizedDescription)")
@@ -286,7 +291,14 @@ final class DoTChannel: @unchecked Sendable {
             self.lock.lock()
             if self.connection === conn {
                 stillCurrent = true
-                if let data, !data.isEmpty { self.recvBuffer.append(data) }
+                if let data, !data.isEmpty {
+                    if self.recvOffset == self.recvBuffer.count {
+                        self.recvBuffer = data
+                        self.recvOffset = 0
+                    } else {
+                        self.recvBuffer.append(data)
+                    }
+                }
                 switch self.consumeFramesLocked() {
                 case .frames(let frames):
                     completed = frames
@@ -318,21 +330,23 @@ final class DoTChannel: @unchecked Sendable {
     }
 
     /// 按「2 字节长度 + DNS 报文」切帧。可能一次回调里到多帧、也可能一帧
-    /// 分多次到，所以始终从 recvBuffer 里循环取完整帧。
+    /// 分多次到，使用 O(1) 读游标 `recvOffset` 避免流水线多帧时的 O(N²) 前移。
     private func consumeFramesLocked() -> ConsumeOutcome {
         var completed: [(DoTQuery, Data?)] = []
-        while recvBuffer.count >= 2 {
-            let start = recvBuffer.startIndex
+        let base = recvBuffer.startIndex
+        while recvBuffer.count - recvOffset >= 2 {
+            let start = base + recvOffset
             let length = Int(recvBuffer[start]) << 8 | Int(recvBuffer[start + 1])
             guard length >= 12 else {
                 let detail = "非法帧长度 \(length)"
                 recvBuffer.removeAll()
+                recvOffset = 0
                 return .fatal(detail)
             }
-            guard recvBuffer.count >= 2 + length else { break }
+            guard recvBuffer.count - recvOffset >= 2 + length else { break }
             let bodyStart = start + 2
-            let body = Data(recvBuffer[bodyStart..<(bodyStart + length)])
-            recvBuffer.removeFirst(2 + length)
+            var body = Data(recvBuffer[bodyStart..<(bodyStart + length)])
+            recvOffset += 2 + length
 
             let localID = (UInt16(body[0]) << 8) | UInt16(body[1])
             guard let query = pending.removeValue(forKey: localID) else {
@@ -351,10 +365,16 @@ final class DoTChannel: @unchecked Sendable {
                 completed.append((query, nil))
                 continue
             }
-            var restored = body
-            restored[0] = UInt8(query.originalID >> 8)
-            restored[1] = UInt8(query.originalID & 0xFF)
-            completed.append((query, restored))
+            body[0] = UInt8(query.originalID >> 8)
+            body[1] = UInt8(query.originalID & 0xFF)
+            completed.append((query, body))
+        }
+        if recvOffset == recvBuffer.count {
+            recvBuffer.removeAll(keepingCapacity: true)
+            recvOffset = 0
+        } else if recvOffset >= 4096 && recvOffset * 2 >= recvBuffer.count {
+            recvBuffer.removeFirst(recvOffset)
+            recvOffset = 0
         }
         if pending.isEmpty, connection != nil {
             scheduleIdleLocked()
@@ -432,6 +452,7 @@ final class DoTChannel: @unchecked Sendable {
             connection = conn
             servedQueries = 0
             recvBuffer.removeAll()
+            recvOffset = 0
             let waiters = dialWaiters
             dialWaiters.removeAll()
             if waiters.isEmpty { scheduleIdleLocked() }
@@ -501,6 +522,7 @@ final class DoTChannel: @unchecked Sendable {
         pending.removeAll()
         inUseIDs.removeAll()
         recvBuffer.removeAll()
+        recvOffset = 0
         servedQueries = 0
         connection = nil
         cancelIdleLocked()
@@ -556,6 +578,7 @@ final class DoTChannel: @unchecked Sendable {
         }
         connection = nil
         recvBuffer.removeAll()
+        recvOffset = 0
         idleTimer = nil
         lock.unlock()
         Diag.log("dns", "DoT 空闲 \(Int(idleTimeout))s，关闭连接 \(endpoint.label)")

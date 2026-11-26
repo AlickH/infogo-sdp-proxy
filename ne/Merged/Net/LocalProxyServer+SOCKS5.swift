@@ -250,42 +250,51 @@ extension LocalProxyServer {
     ///
     /// 目标支持 IPv4 / 域名 / IPv6；`FRAG != 0`、未知 ATYP、长度不足都明确丢弃。
     static func parseSOCKS5UDPRequest(_ data: Data) -> SocksUDPRequest {
-        let bytes = [UInt8](data)
-        guard bytes.count >= 4 else {
-            return .drop(reason: "长度不足（\(bytes.count)B，连 4 字节头都不够）")
+        data.withUnsafeBytes { raw in
+            parseSOCKS5UDPRequest(raw)
+        }
+    }
+
+    /// 直接从原始字节缓冲解析 SOCKS5 UDP 请求头，消除 `[UInt8](data)` 整包拷贝。
+    static func parseSOCKS5UDPRequest(_ raw: UnsafeRawBufferPointer) -> SocksUDPRequest {
+        let count = raw.count
+        guard count >= 4, let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            return .drop(reason: "长度不足（\(count)B，连 4 字节头都不够）")
         }
         guard bytes[0] == 0, bytes[1] == 0 else { return .drop(reason: "RSV 非 0") }
         guard bytes[2] == 0 else { return .drop(reason: "FRAG=\(bytes[2])，不支持分片") }
         let host: String
-        var offset: Int
+        let offset: Int
         switch bytes[3] {
         case 0x01:
-            guard bytes.count >= 10 else {
-                return .drop(reason: "ATYP=IPv4 但长度不足（\(bytes.count)B < 10B）")
+            guard count >= 10 else {
+                return .drop(reason: "ATYP=IPv4 但长度不足（\(count)B < 10B）")
             }
             host = "\(bytes[4]).\(bytes[5]).\(bytes[6]).\(bytes[7])"
             offset = 8
         case 0x03:
-            guard bytes.count >= 5 else {
-                return .drop(reason: "ATYP=域名但缺少长度字节（\(bytes.count)B < 5B）")
+            guard count >= 5 else {
+                return .drop(reason: "ATYP=域名但缺少长度字节（\(count)B < 5B）")
             }
             let length = Int(bytes[4])
-            guard length > 0, bytes.count >= 5 + length + 2 else {
-                return .drop(reason: "ATYP=域名长度 \(length)B 与报文长度 \(bytes.count)B 不符")
+            guard length > 0, count >= 5 + length + 2 else {
+                return .drop(reason: "ATYP=域名长度 \(length)B 与报文长度 \(count)B 不符")
             }
-            guard let name = String(data: Data(bytes[5..<(5 + length)]),
-                                    encoding: .utf8), !name.isEmpty else {
+            let nameBuf = UnsafeBufferPointer(start: bytes.advanced(by: 5), count: length)
+            guard let name = String(bytes: nameBuf, encoding: .utf8), !name.isEmpty else {
                 return .drop(reason: "ATYP=域名的名字不是合法 UTF-8")
             }
             host = name
             offset = 5 + length
         case 0x04:
-            guard bytes.count >= 22 else {
-                return .drop(reason: "ATYP=IPv6 但长度不足（\(bytes.count)B < 22B）")
+            guard count >= 22 else {
+                return .drop(reason: "ATYP=IPv6 但长度不足（\(count)B < 22B）")
             }
             var addr6 = in6_addr()
             withUnsafeMutableBytes(of: &addr6) { dst in
-                dst.copyBytes(from: bytes[4..<20])
+                if let dBase = dst.baseAddress {
+                    memcpy(dBase, bytes.advanced(by: 4), 16)
+                }
             }
             var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             inet_ntop(AF_INET6, &addr6, &out, socklen_t(INET6_ADDRSTRLEN))
@@ -294,11 +303,15 @@ extension LocalProxyServer {
         default:
             return .drop(reason: "ATYP=0x\(String(format: "%02x", bytes[3])) 不支持")
         }
-        guard bytes.count >= offset + 2 else {
-            return .drop(reason: "缺少端口字段（\(bytes.count)B < \(offset + 2)B）")
+        guard count >= offset + 2 else {
+            return .drop(reason: "缺少端口字段（\(count)B < \(offset + 2)B）")
         }
         let port = UInt16(bytes[offset]) << 8 | UInt16(bytes[offset + 1])
-        return .forward(host: host, port: port, payload: Data(bytes[(offset + 2)...]))
+        let payloadLen = count - (offset + 2)
+        let payload = payloadLen > 0
+            ? Data(bytes: bytes.advanced(by: offset + 2), count: payloadLen)
+            : Data()
+        return .forward(host: host, port: port, payload: payload)
     }
 
     /// 把 SOCKS5 UDP 的目标解析成 IP 字面量。
@@ -379,6 +392,20 @@ extension LocalProxyServer {
             /// 4 字节 = IPv4，16 字节 = IPv6；回包 ATYP 由长度决定
             let address: [UInt8]
             let port: UInt16
+            /// 预构造的 SOCKS5 UDP 回包固定头（IPv4 10B / IPv6 22B），避免每包重复拼接。
+            let responseHeader: Data
+
+            init(host: String, address: [UInt8], port: UInt16) {
+                self.host = host
+                self.address = address
+                self.port = port
+                var hdr = Data(capacity: 4 + address.count + 2)
+                hdr.append(contentsOf: [0, 0, 0, address.count == 16 ? 0x04 : 0x01])
+                hdr.append(contentsOf: address)
+                hdr.append(UInt8(port >> 8))
+                hdr.append(UInt8(port & 0xff))
+                self.responseHeader = hdr
+            }
         }
 
         /// 一个目标的 UDP 出口与会话状态。
@@ -423,6 +450,11 @@ extension LocalProxyServer {
         init(fd: Int32, server: LocalProxyServer) {
             self.fd = fd
             self.server = server
+            var sockBuf: Int32 = 2 * 1024 * 1024
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockBuf,
+                           socklen_t(MemoryLayout<Int32>.size))
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockBuf,
+                           socklen_t(MemoryLayout<Int32>.size))
         }
 
         var isClosed: Bool {
@@ -432,7 +464,8 @@ extension LocalProxyServer {
 
         /// 接收线程主循环：从客户端收 SOCKS5 UDP 数据报，按目标分发。
         func run() {
-            var buffer = [UInt8](repeating: 0, count: 65535)
+            let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 65535)
+            defer { buffer.deallocate() }
             while !isClosed {
                 // recvfrom 没有超时；用 poll 限时，让 requestClose 能及时生效。
                 var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -446,7 +479,7 @@ extension LocalProxyServer {
                 var source = sockaddr_storage()
                 var sourceLength = socklen_t(MemoryLayout<sockaddr_storage>.size)
                 let n = withUnsafeMutablePointer(to: &source) { ptr in
-                    recvfrom(fd, &buffer, buffer.count, 0,
+                    recvfrom(fd, buffer, 65535, 0,
                              UnsafeMutableRawPointer(ptr).assumingMemoryBound(to: sockaddr.self),
                              &sourceLength)
                 }
@@ -458,14 +491,15 @@ extension LocalProxyServer {
                     Diag.log("proxy", "[SOCKS5-UDP] 中继读取失败 errno=\(errno)")
                     break
                 }
-                handle(Data(buffer[0..<n]), from: source, length: sourceLength)
+                handle(UnsafeRawBufferPointer(start: buffer, count: n),
+                       from: source, length: sourceLength)
             }
             shutdown()
         }
 
-        private func handle(_ datagram: Data, from source: sockaddr_storage,
+        private func handle(_ raw: UnsafeRawBufferPointer, from source: sockaddr_storage,
                             length: socklen_t) {
-            switch LocalProxyServer.parseSOCKS5UDPRequest(datagram) {
+            switch LocalProxyServer.parseSOCKS5UDPRequest(raw) {
             case .drop(let reason):
                 Diag.log("proxy", "[SOCKS5-UDP] 丢弃报文：\(reason)")
             case .forward(let host, let port, let payload):
@@ -516,6 +550,7 @@ extension LocalProxyServer {
 
         /// 回程线程：把目标回包封成 SOCKS5 UDP 响应发给客户端。
         private func readLoop(_ session: Session) {
+            let header = session.destination.responseHeader
             while !isClosed && !session.isClosed {
                 guard let reply = session.transport.receive() else {
                     if !isClosed {
@@ -523,11 +558,8 @@ extension LocalProxyServer {
                     }
                     break
                 }
-                var response = Data([0, 0, 0,
-                                     session.destination.address.count == 16 ? 0x04 : 0x01])
-                response.append(contentsOf: session.destination.address)
-                response.append(UInt8(session.destination.port >> 8))
-                response.append(UInt8(session.destination.port & 0xff))
+                var response = Data(capacity: header.count + reply.payload.count)
+                response.append(header)
                 response.append(reply.payload)
                 guard sendToClient(response) else {
                     Diag.log("proxy", "[SOCKS5-UDP] 回包发送客户端失败"

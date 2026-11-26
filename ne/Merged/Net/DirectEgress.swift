@@ -311,7 +311,9 @@ enum DirectEgress {
 /// 与 TCP 同一个道理：先绑物理网卡，再 `connect` 到目标。`UDPFlow` 会为
 /// 每个 5-tuple 建一个实例，读循环跑在独立队列上，这里用阻塞读 + 超时。
 final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let recvBufCapacity = 65535
     private let fd: Int32
+    private let recvBuf: UnsafeMutablePointer<UInt8>
     private let lock = NSLock()
     private var closed = false
 
@@ -361,6 +363,12 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
             Darwin.close(fd)
             return nil
         }
+        // 调大内核 UDP 收发缓冲（尽力而为），吸收突发 QUIC/流媒体包，避免默认小缓冲丢包。
+        var sockBuf: Int32 = 2 * 1024 * 1024
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sockBuf,
+                       socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sockBuf,
+                       socklen_t(MemoryLayout<Int32>.size))
         // 不能把 2 秒无下行当成连接死亡：QUIC/长寿命 UDP 会空闲。
         // 会话真正的空闲回收由 StreamProxyEngine 的 60 秒 sweep 负责；
         // 这里的读超时只是给 recv 一个上限，避免线程永久卡死。
@@ -368,6 +376,11 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv,
                    socklen_t(MemoryLayout<timeval>.size))
         self.fd = fd
+        self.recvBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.recvBufCapacity)
+    }
+
+    deinit {
+        recvBuf.deallocate()
     }
 
     func send(_ payload: Data, host: String, port: UInt16) -> Error? {
@@ -382,11 +395,11 @@ final class DirectUDPTransport: UDPFlowTransport, @unchecked Sendable {
     }
 
     /// 阻塞读一次；超时/失败返回 nil，`UDPFlow` 据此结束会话。
+    /// 复用 64KiB 读缓冲区（调用方在单读线程串行调用），避免每包分配并清零 64KiB 堆内存。
     func receive() -> (payload: Data, address: String)? {
-        var buf = [UInt8](repeating: 0, count: 65535)
-        let n = recv(fd, &buf, buf.count, 0)
+        let n = recv(fd, recvBuf, Self.recvBufCapacity, 0)
         guard n > 0 else { return nil }
-        return (Data(buf[0..<n]), "")
+        return (Data(bytes: recvBuf, count: n), "")
     }
 
     func close() {

@@ -30,7 +30,7 @@ enum UDPPacket {
     /// 的规范压缩形式，与 hev 交出 SOCKS5 请求时的写法一致）。
     static func string(_ address: [UInt8]) -> String {
         if address.count == 4 {
-            return address.map(String.init).joined(separator: ".")
+            return "\(address[0]).\(address[1]).\(address[2]).\(address[3])"
         }
         guard address.count == 16 else { return "?" }
         var addr = in6_addr()
@@ -49,41 +49,48 @@ enum UDPPacket {
     }
 
     private static func parseIPv4(_ packet: Data) -> Parsed? {
-        guard packet.count >= 28 else { return nil }
-        let ihl = Int(packet[0] & 0x0f) * 4
-        guard ihl >= 20, packet[9] == 17 else { return nil }
-        let fragment = UInt16(packet[6]) << 8 | UInt16(packet[7])
-        guard fragment & 0x3fff == 0 else { return nil }       // 分片不支持
-        let total = Int(packet[2]) << 8 | Int(packet[3])
-        let end = total == 0 ? packet.count : min(total, packet.count)
-        guard end >= ihl + 8 else { return nil }
-        let source = Array(packet[12..<16])
-        let destination = Array(packet[16..<20])
-        let sourcePort = UInt16(packet[ihl]) << 8 | UInt16(packet[ihl + 1])
-        let destinationPort = UInt16(packet[ihl + 2]) << 8 | UInt16(packet[ihl + 3])
-        let udpLength = Int(packet[ihl + 4]) << 8 | Int(packet[ihl + 5])
-        guard udpLength >= 8, ihl + udpLength <= end else { return nil }
-        let payload = Data(packet[(ihl + 8)..<(ihl + udpLength)])
-        return Parsed(source: source, destination: destination,
-                      sourcePort: sourcePort, destinationPort: destinationPort,
-                      payload: payload)
+        packet.withUnsafeBytes { raw -> Parsed? in
+            guard raw.count >= 28, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
+            let ihl = Int(base[0] & 0x0f) * 4
+            guard ihl >= 20, base[9] == 17 else { return nil }
+            let fragment = UInt16(base[6]) << 8 | UInt16(base[7])
+            guard fragment & 0x3fff == 0 else { return nil }       // 分片不支持
+            let total = Int(base[2]) << 8 | Int(base[3])
+            let end = total == 0 ? raw.count : min(total, raw.count)
+            guard end >= ihl + 8 else { return nil }
+            let source = [base[12], base[13], base[14], base[15]]
+            let destination = [base[16], base[17], base[18], base[19]]
+            let sourcePort = UInt16(base[ihl]) << 8 | UInt16(base[ihl + 1])
+            let destinationPort = UInt16(base[ihl + 2]) << 8 | UInt16(base[ihl + 3])
+            let udpLength = Int(base[ihl + 4]) << 8 | Int(base[ihl + 5])
+            guard udpLength >= 8, ihl + udpLength <= end else { return nil }
+            let payload = Data(bytes: base.advanced(by: ihl + 8), count: udpLength - 8)
+            return Parsed(source: source, destination: destination,
+                          sourcePort: sourcePort, destinationPort: destinationPort,
+                          payload: payload)
+        }
     }
 
     private static func parseIPv6(_ packet: Data) -> Parsed? {
-        guard packet.count >= 48, packet[6] == 17 else { return nil }  // 扩展头不支持
-        let payloadLength = Int(packet[4]) << 8 | Int(packet[5])
-        let end = 40 + payloadLength
-        guard payloadLength >= 8, end <= packet.count else { return nil }
-        let source = Array(packet[8..<24])
-        let destination = Array(packet[24..<40])
-        let sourcePort = UInt16(packet[40]) << 8 | UInt16(packet[41])
-        let destinationPort = UInt16(packet[42]) << 8 | UInt16(packet[43])
-        let udpLength = Int(packet[44]) << 8 | Int(packet[45])
-        guard udpLength >= 8, 40 + udpLength <= end else { return nil }
-        let payload = Data(packet[(40 + 8)..<(40 + udpLength)])
-        return Parsed(source: source, destination: destination,
-                      sourcePort: sourcePort, destinationPort: destinationPort,
-                      payload: payload)
+        packet.withUnsafeBytes { raw -> Parsed? in
+            guard raw.count >= 48, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                  base[6] == 17 else { return nil }  // 扩展头不支持
+            let payloadLength = Int(base[4]) << 8 | Int(base[5])
+            let end = 40 + payloadLength
+            guard payloadLength >= 8, end <= raw.count else { return nil }
+            let source = Array(UnsafeBufferPointer(start: base.advanced(by: 8), count: 16))
+            let destination = Array(UnsafeBufferPointer(start: base.advanced(by: 24), count: 16))
+            let sourcePort = UInt16(base[40]) << 8 | UInt16(base[41])
+            let destinationPort = UInt16(base[42]) << 8 | UInt16(base[43])
+            let udpLength = Int(base[44]) << 8 | Int(base[45])
+            guard udpLength >= 8, 40 + udpLength <= end else { return nil }
+            let payload = Data(bytes: base.advanced(by: 48), count: udpLength - 8)
+            return Parsed(source: source, destination: destination,
+                          sourcePort: sourcePort, destinationPort: destinationPort,
+                          payload: payload)
+        }
     }
 
     static func build(source: [UInt8], sourcePort: UInt16,
@@ -97,30 +104,54 @@ enum UDPPacket {
                              destination: destination,
                              destinationPort: destinationPort, payload: payload)
         }
-        var udp = Data()
-        udp.append(contentsOf: [UInt8(sourcePort >> 8), UInt8(sourcePort & 0xff)])
-        udp.append(contentsOf: [UInt8(destinationPort >> 8), UInt8(destinationPort & 0xff)])
-        let udpLength = UInt16(8 + payload.count)
-        udp.append(contentsOf: [UInt8(udpLength >> 8), UInt8(udpLength & 0xff)])
-        udp.append(contentsOf: [0, 0])                          // checksum 占位
-        udp.append(payload)
-        let pseudo = source + destination + [0, 17, UInt8(udpLength >> 8), UInt8(udpLength & 0xff)]
-        var checksum = onesComplement(pseudo + Array(udp))
-        if checksum == 0 { checksum = 0xffff }                  // UDP checksum 0 表示未计算
-        udp[6] = UInt8(checksum >> 8)
-        udp[7] = UInt8(checksum & 0xff)
+        let udpLength = 8 + payload.count
+        let totalLength = 20 + udpLength
+        var packet = Data(count: totalLength)
+        packet.withUnsafeMutableBytes { raw in
+            guard let out = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            // IPv4 首部 (20B)
+            out[0] = 0x45
+            out[1] = 0x00
+            out[2] = UInt8((totalLength >> 8) & 0xff)
+            out[3] = UInt8(totalLength & 0xff)
+            out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 0
+            out[8] = 64
+            out[9] = 17
+            out[10] = 0; out[11] = 0
+            out[12] = source[0]; out[13] = source[1]; out[14] = source[2]; out[15] = source[3]
+            out[16] = destination[0]; out[17] = destination[1]; out[18] = destination[2]; out[19] = destination[3]
 
-        var ip = Data([0x45, 0x00])
-        let total = UInt16(20 + udp.count)
-        ip.append(contentsOf: [UInt8(total >> 8), UInt8(total & 0xff)])
-        ip.append(contentsOf: [0, 0, 0, 0, 64, 17, 0, 0])
-        ip.append(contentsOf: source)
-        ip.append(contentsOf: destination)
-        let headerChecksum = onesComplement(Array(ip))
-        ip[10] = UInt8(headerChecksum >> 8)
-        ip[11] = UInt8(headerChecksum & 0xff)
-        ip.append(udp)
-        return ip
+            let ipSum = foldOnesComplement(accumulateOnesComplement(out, count: 20))
+            out[10] = UInt8(ipSum >> 8)
+            out[11] = UInt8(ipSum & 0xff)
+
+            // UDP 首部 (8B) + payload
+            out[20] = UInt8(sourcePort >> 8)
+            out[21] = UInt8(sourcePort & 0xff)
+            out[22] = UInt8(destinationPort >> 8)
+            out[23] = UInt8(destinationPort & 0xff)
+            out[24] = UInt8((udpLength >> 8) & 0xff)
+            out[25] = UInt8(udpLength & 0xff)
+            out[26] = 0; out[27] = 0
+            if !payload.isEmpty {
+                payload.withUnsafeBytes { pRaw in
+                    if let pBase = pRaw.baseAddress {
+                        memcpy(out.advanced(by: 28), pBase, pRaw.count)
+                    }
+                }
+            }
+
+            // IPv4 UDP 伪首部：src(4) + dst(4) + zero(1) + proto(17) + udpLen(2)
+            // 注意 src+dst 已连续位于 out[12..<20]，直接累加避免额外数组分配。
+            var udpAcc = accumulateOnesComplement(out.advanced(by: 12), count: 8)
+            udpAcc &+= 17 &+ UInt32(udpLength)
+            udpAcc &+= accumulateOnesComplement(out.advanced(by: 20), count: udpLength)
+            var udpSum = foldOnesComplement(udpAcc)
+            if udpSum == 0 { udpSum = 0xffff }                  // UDP checksum 0 表示未计算
+            out[26] = UInt8(udpSum >> 8)
+            out[27] = UInt8(udpSum & 0xff)
+        }
+        return packet
     }
 
     /// IPv6 版构造：UDP 校验和在这里是**必填**（与 IPv4 不同），
@@ -128,62 +159,100 @@ enum UDPPacket {
     private static func buildIPv6(source: [UInt8], sourcePort: UInt16,
                                   destination: [UInt8], destinationPort: UInt16,
                                   payload: Data) -> Data? {
-        let udpLength = UInt16(8 + payload.count)
-        var udp = Data()
-        udp.append(contentsOf: [UInt8(sourcePort >> 8), UInt8(sourcePort & 0xff)])
-        udp.append(contentsOf: [UInt8(destinationPort >> 8), UInt8(destinationPort & 0xff)])
-        udp.append(contentsOf: [UInt8(udpLength >> 8), UInt8(udpLength & 0xff)])
-        udp.append(contentsOf: [0, 0])                          // checksum 占位
-        udp.append(payload)
-        let pseudo = source + destination
-            + [0, 0, UInt8(udpLength >> 8), UInt8(udpLength & 0xff), 0, 0, 0, 17]
-        var checksum = onesComplement(pseudo + Array(udp))
-        if checksum == 0 { checksum = 0xffff }
-        udp[6] = UInt8(checksum >> 8)
-        udp[7] = UInt8(checksum & 0xff)
+        let udpLength = 8 + payload.count
+        let totalLength = 40 + udpLength
+        var packet = Data(count: totalLength)
+        packet.withUnsafeMutableBytes { raw in
+            guard let out = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            // IPv6 首部 (40B)
+            out[0] = 0x60; out[1] = 0x00; out[2] = 0x00; out[3] = 0x00
+            out[4] = UInt8((udpLength >> 8) & 0xff)
+            out[5] = UInt8(udpLength & 0xff)
+            out[6] = 17
+            out[7] = 64
+            source.withUnsafeBytes { sRaw in
+                if let sBase = sRaw.baseAddress { memcpy(out.advanced(by: 8), sBase, 16) }
+            }
+            destination.withUnsafeBytes { dRaw in
+                if let dBase = dRaw.baseAddress { memcpy(out.advanced(by: 24), dBase, 16) }
+            }
 
-        var ip = Data([0x60, 0x00, 0x00, 0x00])
-        ip.append(contentsOf: [UInt8(udpLength >> 8), UInt8(udpLength & 0xff)])
-        ip.append(contentsOf: [17, 64])
-        ip.append(contentsOf: source)
-        ip.append(contentsOf: destination)
-        ip.append(udp)
-        return ip
+            // UDP 首部 (8B) + payload
+            out[40] = UInt8(sourcePort >> 8)
+            out[41] = UInt8(sourcePort & 0xff)
+            out[42] = UInt8(destinationPort >> 8)
+            out[43] = UInt8(destinationPort & 0xff)
+            out[44] = UInt8((udpLength >> 8) & 0xff)
+            out[45] = UInt8(udpLength & 0xff)
+            out[46] = 0; out[47] = 0
+            if !payload.isEmpty {
+                payload.withUnsafeBytes { pRaw in
+                    if let pBase = pRaw.baseAddress {
+                        memcpy(out.advanced(by: 48), pBase, pRaw.count)
+                    }
+                }
+            }
+
+            // IPv6 UDP 伪首部：src(16) + dst(16) 已连续位于 out[8..<40]
+            var udpAcc = accumulateOnesComplement(out.advanced(by: 8), count: 32)
+            udpAcc &+= UInt32(udpLength) &+ 17
+            udpAcc &+= accumulateOnesComplement(out.advanced(by: 40), count: udpLength)
+            var udpSum = foldOnesComplement(udpAcc)
+            if udpSum == 0 { udpSum = 0xffff }
+            out[46] = UInt8(udpSum >> 8)
+            out[47] = UInt8(udpSum & 0xff)
+        }
+        return packet
     }
 
     static func verifyChecksums(_ packet: Data) -> Bool {
-        guard let version = packet.first.map({ $0 >> 4 }) else { return false }
-        if version == 6 {
-            guard packet.count >= 48, packet[6] == 17 else { return false }
-            let udpLength = Int(packet[44]) << 8 | Int(packet[45])
-            guard udpLength >= 8, 40 + udpLength <= packet.count else { return false }
-            let source = Array(packet[8..<24])
-            let destination = Array(packet[24..<40])
-            let pseudo = source + destination
-                + [0, 0, UInt8(udpLength >> 8), UInt8(udpLength & 0xff), 0, 0, 0, 17]
-            return onesComplement(pseudo + Array(packet[40..<(40 + udpLength)])) == 0
+        packet.withUnsafeBytes { raw -> Bool in
+            guard raw.count >= 1, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return false
+            }
+            let version = base[0] >> 4
+            if version == 6 {
+                guard raw.count >= 48, base[6] == 17 else { return false }
+                let udpLength = Int(base[44]) << 8 | Int(base[45])
+                guard udpLength >= 8, 40 + udpLength <= raw.count else { return false }
+                var acc = accumulateOnesComplement(base.advanced(by: 8), count: 32)
+                acc &+= UInt32(udpLength) &+ 17
+                acc &+= accumulateOnesComplement(base.advanced(by: 40), count: udpLength)
+                return foldOnesComplement(acc) == 0
+            }
+            guard version == 4, raw.count >= 28 else { return false }
+            let ihl = Int(base[0] & 0x0f) * 4
+            guard ihl >= 20, raw.count >= ihl + 8, base[9] == 17 else { return false }
+            if foldOnesComplement(accumulateOnesComplement(base, count: ihl)) != 0 { return false }
+            let udpLength = Int(base[ihl + 4]) << 8 | Int(base[ihl + 5])
+            guard udpLength >= 8, ihl + udpLength <= raw.count else { return false }
+            var acc = accumulateOnesComplement(base.advanced(by: 12), count: 8)
+            acc &+= 17 &+ UInt32(udpLength)
+            acc &+= accumulateOnesComplement(base.advanced(by: ihl), count: udpLength)
+            return foldOnesComplement(acc) == 0
         }
-        guard version == 4, packet.count >= 28 else { return false }
-        let ihl = Int(packet[0] & 0x0f) * 4
-        guard packet.count >= ihl + 8, packet[9] == 17 else { return false }
-        if onesComplement(Array(packet[0..<ihl])) != 0 { return false }
-        let udpLength = Int(packet[ihl + 4]) << 8 | Int(packet[ihl + 5])
-        guard udpLength >= 8, ihl + udpLength <= packet.count else { return false }
-        let source = Array(packet[12..<16])
-        let destination = Array(packet[16..<20])
-        let pseudo = source + destination + [0, 17, UInt8(udpLength >> 8), UInt8(udpLength & 0xff)]
-        return onesComplement(pseudo + Array(packet[ihl..<(ihl + udpLength)])) == 0
     }
 
-    private static func onesComplement(_ bytes: [UInt8]) -> UInt16 {
+    @inline(__always)
+    private static func accumulateOnesComplement(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
         var sum: UInt32 = 0
         var i = 0
-        while i + 1 < bytes.count {
-            sum += UInt32(bytes[i]) << 8 | UInt32(bytes[i + 1])
+        while i + 1 < count {
+            sum &+= (UInt32(ptr[i]) << 8) | UInt32(ptr[i + 1])
             i += 2
         }
-        if i < bytes.count { sum += UInt32(bytes[i]) << 8 }
-        while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+        if i < count {
+            sum &+= UInt32(ptr[i]) << 8
+        }
+        return sum
+    }
+
+    @inline(__always)
+    private static func foldOnesComplement(_ initial: UInt32) -> UInt16 {
+        var sum = initial
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) &+ (sum >> 16)
+        }
         return ~UInt16(sum & 0xffff)
     }
 }
