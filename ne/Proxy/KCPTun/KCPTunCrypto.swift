@@ -96,22 +96,37 @@ enum KCPTunHeader {
     static let size = 20
 
     static func build(_ payload: [UInt8]) -> [UInt8] {
-        var out = KCPTunRandom.bytes(16)
+        let total = size + payload.count
+        var out = [UInt8](repeating: 0, count: total)
         let crc = CRC32IEEE.checksum(payload)
-        out.append(UInt8(crc & 0xff))
-        out.append(UInt8((crc >> 8) & 0xff))
-        out.append(UInt8((crc >> 16) & 0xff))
-        out.append(UInt8((crc >> 24) & 0xff))
-        out.append(contentsOf: payload)
+        out.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            arc4random_buf(base, 16)
+            base[16] = UInt8(crc & 0xff)
+            base[17] = UInt8((crc >> 8) & 0xff)
+            base[18] = UInt8((crc >> 16) & 0xff)
+            base[19] = UInt8((crc >> 24) & 0xff)
+            if !payload.isEmpty {
+                payload.withUnsafeBufferPointer { src in
+                    if let sBase = src.baseAddress {
+                        memcpy(base.advanced(by: size), sBase, payload.count)
+                    }
+                }
+            }
+        }
         return out
     }
 
-    /// 校验明文包（nonce+crc+payload）里的 CRC。
+    /// 校验明文包（nonce+crc+payload）里的 CRC（零拷贝切片计算）。
     static func verify(_ plain: [UInt8]) -> Bool {
         guard plain.count >= size else { return false }
         let expected = UInt32(plain[16]) | (UInt32(plain[17]) << 8)
             | (UInt32(plain[18]) << 16) | (UInt32(plain[19]) << 24)
-        return expected == CRC32IEEE.checksum(Array(plain[size...]))
+        let actual = plain.withUnsafeBufferPointer { buf -> UInt32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return CRC32IEEE.checksum(base.advanced(by: size), count: buf.count - size)
+        }
+        return expected == actual
     }
 }
 
@@ -141,60 +156,136 @@ final class KCPTunPlainCrypt: KCPTunBlockCrypt {
 ///     tbl = AES(密文块)
 ///
 /// 固定 IV + 包首 16 字节随机 nonce，因此同一个 key 下每个包的密文都不同。
-final class KCPTunAESCFBCrypt: KCPTunBlockCrypt {
+/// 复用持久化 AES-ECB `CCCryptorRef` 并预计算 `AES(IV)`：
+/// - 加密：栈上 16B 缓冲直接调用 `CCCryptorUpdate`，消除每块重建 key schedule 与堆分配；
+/// - 解密：CFB 解密的各密文块密钥流彼此独立，整包除首块外用**单次**硬件流水线
+///   `CCCryptorUpdate` 批量生成密钥流后再原地异或。
+final class KCPTunAESCFBCrypt: KCPTunBlockCrypt, @unchecked Sendable {
     let headerSize = KCPTunHeader.size
 
-    private static let initialVector = Data([
+    private static let initialVector: [UInt8] = [
         167, 115, 79, 156, 18, 172, 27, 1,
         164, 21, 242, 193, 252, 120, 230, 107,
-    ])
-    private let key: Data
+    ]
+    private let lock = NSLock()
+    private var ecbRef: CCCryptorRef?
+    private let initialTable: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                               UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)
 
     init(key: Data) {
-        self.key = key
+        var ref: CCCryptorRef?
+        let status = key.withUnsafeBytes { kPtr in
+            CCCryptorCreate(
+                CCOperation(kCCEncrypt),
+                CCAlgorithm(kCCAlgorithmAES),
+                CCOptions(kCCOptionECBMode),
+                kPtr.baseAddress, key.count, nil,
+                &ref)
+        }
+        precondition(status == kCCSuccess && ref != nil,
+                     "AES-ECB CCCryptor 初始化失败（key 长度 \(key.count)）")
+        self.ecbRef = ref
+
+        var initTbl: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                      UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        var moved = 0
+        let ivStatus = Self.initialVector.withUnsafeBytes { ivPtr in
+            withUnsafeMutableBytes(of: &initTbl) { outPtr in
+                CCCryptorUpdate(ref, ivPtr.baseAddress, 16, outPtr.baseAddress, 16, &moved)
+            }
+        }
+        precondition(ivStatus == kCCSuccess && moved == 16, "AES-CFB IV 预计算失败")
+        self.initialTable = initTbl
+    }
+
+    deinit {
+        if let ref = ecbRef { CCCryptorRelease(ref) }
     }
 
     func seal(_ payload: [UInt8]) -> [UInt8] {
         var packet = KCPTunHeader.build(payload)
-        transform(&packet, encrypt: true)
+        transformEncrypt(&packet)
         return packet
     }
 
     func open(_ packet: [UInt8]) -> [UInt8]? {
         guard packet.count >= headerSize else { return nil }
         var plain = packet
-        transform(&plain, encrypt: false)
+        transformDecrypt(&plain)
         guard KCPTunHeader.verify(plain) else { return nil }
         return Array(plain[headerSize...])
     }
 
-    private func transform(_ buffer: inout [UInt8], encrypt: Bool) {
-        guard !buffer.isEmpty else { return }
-        var table = block(Self.initialVector)
-        var offset = 0
-        while offset < buffer.count {
-            let count = min(16, buffer.count - offset)
-            if encrypt {
-                for i in 0..<count { buffer[offset + i] ^= table[i] }
-                if count == 16 { table = block(Data(buffer[offset..<(offset + 16)])) }
-            } else {
-                let cipher = Array(buffer[offset..<(offset + count)])
-                for i in 0..<count { buffer[offset + i] = cipher[i] ^ table[i] }
-                if count == 16 {
-                    var fill = [UInt8](repeating: 0, count: 16)
-                    for i in 0..<16 { fill[i] = cipher[i] }
-                    table = block(Data(fill))
+    private func transformEncrypt(_ buffer: inout [UInt8]) {
+        let total = buffer.count
+        guard total > 0 else { return }
+        var table = initialTable
+        lock.lock()
+        defer { lock.unlock() }
+        guard let ref = ecbRef else { return }
+        buffer.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            withUnsafeMutableBytes(of: &table) { tRaw in
+                let tbl = tRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                var offset = 0
+                var moved = 0
+                while offset < total {
+                    let count = min(16, total - offset)
+                    let blockPtr = base.advanced(by: offset)
+                    for i in 0..<count {
+                        blockPtr[i] ^= tbl[i]
+                    }
+                    if count == 16 && offset + 16 < total {
+                        let st = CCCryptorUpdate(ref, blockPtr, 16, tbl, 16, &moved)
+                        precondition(st == kCCSuccess && moved == 16, "AES-CFB 加密失败")
+                    }
+                    offset += count
                 }
             }
-            offset += count
         }
     }
 
-    private func block(_ input: Data) -> [UInt8] {
-        guard let out = AESECB.encryptBlock(key: key, block: input) else {
-            preconditionFailure("AES 单块加密失败（key 长度 \(key.count)）")
+    private func transformDecrypt(_ buffer: inout [UInt8]) {
+        let total = buffer.count
+        guard total > 0 else { return }
+        var firstTable = initialTable
+        // 整包超过 16B 时，后续所有块的密钥流仅依赖前一块密文，可一次批量 ECB 生成。
+        let tailBlocksBytes = total > 16 ? ((total - 1) / 16) * 16 : 0
+        buffer.withUnsafeMutableBufferPointer { dst in
+            guard let base = dst.baseAddress else { return }
+            if tailBlocksBytes == 0 {
+                withUnsafeBytes(of: &firstTable) { tRaw in
+                    let tbl = tRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<total { base[i] ^= tbl[i] }
+                }
+                return
+            }
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: tailBlocksBytes) { ksBuf in
+                let ks = ksBuf.baseAddress!
+                var moved = 0
+                lock.lock()
+                let st: CCCryptorStatus
+                if let ref = ecbRef {
+                    st = CCCryptorUpdate(ref, base, tailBlocksBytes, ks, tailBlocksBytes, &moved)
+                } else {
+                    st = CCCryptorStatus(kCCParamError)
+                }
+                lock.unlock()
+                precondition(st == kCCSuccess && moved == tailBlocksBytes, "AES-CFB 批量解密失败")
+
+                withUnsafeBytes(of: &firstTable) { tRaw in
+                    let tbl = tRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<16 { base[i] ^= tbl[i] }
+                }
+                let rem = total - 16
+                let body = base.advanced(by: 16)
+                for i in 0..<rem {
+                    body[i] ^= ks[i]
+                }
+            }
         }
-        return [UInt8](out)
     }
 }
 
@@ -202,8 +293,13 @@ final class KCPTunAESCFBCrypt: KCPTunBlockCrypt {
 
 enum KCPTunRandom {
     static func bytes(_ count: Int) -> [UInt8] {
-        var rng = SystemRandomNumberGenerator()
-        return (0..<count).map { _ in UInt8.random(in: .min ... .max, using: &rng) }
+        var out = [UInt8](repeating: 0, count: count)
+        if count > 0 {
+            out.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { arc4random_buf(base, count) }
+            }
+        }
+        return out
     }
 }
 
@@ -218,10 +314,22 @@ enum CRC32IEEE {
     }
 
     static func checksum(_ bytes: [UInt8]) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for byte in bytes {
-            crc = table[Int((crc ^ UInt32(byte)) & 0xff)] ^ (crc >> 8)
+        bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            return checksum(base, count: buf.count)
         }
-        return crc ^ 0xFFFF_FFFF
+    }
+
+    static func checksum(_ ptr: UnsafePointer<UInt8>, count: Int) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        return table.withUnsafeBufferPointer { tbl in
+            let t = tbl.baseAddress!
+            var i = 0
+            while i < count {
+                crc = t[Int((crc ^ UInt32(ptr[i])) & 0xff)] ^ (crc >> 8)
+                i += 1
+            }
+            return crc ^ 0xFFFF_FFFF
+        }
     }
 }

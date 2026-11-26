@@ -12,6 +12,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let psk: Data
+    private let headerCipher: AESECBCipher?
     private let method: Shadowsocks2022Method
     private let sessionID: Data
     private let sendSubkey: Data
@@ -33,6 +34,7 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     init(server: String, port: UInt16, psk: Data,
          method: Shadowsocks2022Method, queue: DispatchQueue) {
         self.psk = psk
+        self.headerCipher = AESECBCipher(key: psk)
         self.method = method
         self.queue = queue
         let sid = SSRandom.bytes(8)
@@ -57,13 +59,36 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         packetID &+= 1
         lock.unlock()
 
-        var header = Data(capacity: 16)
-        header.append(sessionID)
-        ss2022UDPAppendUInt64(&header, counter)
-        guard let encryptedHeader = AESECB.encryptBlock(key: psk, block: header) else {
+        var plainHdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                       UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0, 0, 0, 0,
+            UInt8((counter >> 56) & 0xff), UInt8((counter >> 48) & 0xff),
+            UInt8((counter >> 40) & 0xff), UInt8((counter >> 32) & 0xff),
+            UInt8((counter >> 24) & 0xff), UInt8((counter >> 16) & 0xff),
+            UInt8((counter >> 8) & 0xff), UInt8(counter & 0xff)
+        )
+        sessionID.withUnsafeBytes { sRaw in
+            if let sBase = sRaw.baseAddress {
+                withUnsafeMutableBytes(of: &plainHdr) { hRaw in
+                    _ = memcpy(hRaw.baseAddress!, sBase, min(8, sRaw.count))
+                }
+            }
+        }
+        var encHdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                     UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        let encryptedOK: Bool = withUnsafeBytes(of: &plainHdr) { inRaw in
+            withUnsafeMutableBytes(of: &encHdr) { outRaw in
+                headerCipher?.encryptBlock(inRaw.baseAddress!, into: outRaw.baseAddress!) ?? false
+            }
+        }
+        guard encryptedOK else {
             return DialerError.transport("ss2022 UDP 头加密失败")
         }
-        let nonce = Data(header[(header.startIndex + 4)..<(header.startIndex + 16)])
+        let nonce: Data = withUnsafeBytes(of: &plainHdr) { raw in
+            Data(bytes: raw.baseAddress!.advanced(by: 4), count: 12)
+        }
 
         // SIP022：目的端口 53 且载荷 < 900B 时追加随机填充，防止 DNS 包长指纹。
         let paddingLength: Int
@@ -84,8 +109,8 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         body.append(payload)
         do {
             let sealed = try method.cipher.seal(key: sendSubkey, nonce: nonce, plaintext: body)
-            var packet = Data(capacity: encryptedHeader.count + sealed.count)
-            packet.append(encryptedHeader)
+            var packet = Data(capacity: 16 + sealed.count)
+            withUnsafeBytes(of: &encHdr) { packet.append(contentsOf: $0) }
             packet.append(sealed)
             connection.send(content: packet, completion: .contentProcessed { [weak self] error in
                 if error != nil { self?.close() }
@@ -173,19 +198,31 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
 
     internal func decrypt(_ packet: Data) -> (payload: Data, address: String)? {
         guard packet.count > 16 else { return nil }
-        let pb = packet.startIndex
-        let encryptedHeader = Data(packet[pb..<(pb + 16)])
-        let sealed = Data(packet[(pb + 16)..<packet.endIndex])
-        guard let header = AESECB.decryptBlock(key: psk, block: encryptedHeader),
-              header.count == 16 else { return nil }
-        let hb = header.startIndex
-        let serverSession = Data(header[hb..<(hb + 8)])
+        var plainHdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                       UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        )
+        let decryptedOK: Bool = packet.withUnsafeBytes { pRaw in
+            guard let pBase = pRaw.baseAddress else { return false }
+            return withUnsafeMutableBytes(of: &plainHdr) { hRaw in
+                headerCipher?.decryptBlock(pBase, into: hRaw.baseAddress!) ?? false
+            }
+        }
+        guard decryptedOK else { return nil }
+
+        let serverSession: Data
+        let nonce: Data
         var recvPacketID: UInt64 = 0
-        for i in 8..<16 {
-            recvPacketID = (recvPacketID << 8) | UInt64(header[hb + i])
+        (serverSession, nonce, recvPacketID) = withUnsafeBytes(of: &plainHdr) { raw in
+            let b = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            var pid: UInt64 = 0
+            for i in 8..<16 { pid = (pid << 8) | UInt64(b[i]) }
+            return (Data(bytes: b, count: 8),
+                    Data(bytes: b.advanced(by: 4), count: 12),
+                    pid)
         }
         let subkey = remoteSubkey(for: serverSession)
-        let nonce = Data(header[(hb + 4)..<(hb + 16)])
+        let sealed = packet[(packet.startIndex + 16)..<packet.endIndex]
         guard let body = try? method.cipher.open(key: subkey, nonce: nonce,
                                                  sealed: sealed),
               body.count >= 1 + 8 + 8 + 2 else { return nil }
