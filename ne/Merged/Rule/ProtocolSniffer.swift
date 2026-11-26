@@ -51,6 +51,30 @@ final class ProtocolSniffer: @unchecked Sendable {
         return .some(e.host)
     }
 
+    /// 单锁同时取已识别的协议名与主机名；未识别过返回 nil。
+    func cachedInfo(_ key: RuleHitStore.ConnKey) -> (proto: String?, host: String?)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let e = entries[key] else { return nil }
+        return (e.name, e.host)
+    }
+
+    /// 识别并缓存，单锁返回协议名与主机名。
+    func identifyInfo(key: RuleHitStore.ConnKey,
+                      payload: Data,
+                      isTCP: Bool,
+                      isSYN: Bool) -> (proto: String?, host: String?) {
+        if isTCP && (isSYN || payload.isEmpty) {
+            return (nil, nil)
+        }
+        let name = Self.sniff(payload: payload, isTCP: isTCP, port: key.dstPort)
+        let host = Self.sniffHost(payload: payload, isTCP: isTCP)
+        lock.lock()
+        entries[key] = Entry(name: name, host: host, at: Date())
+        sweepIfNeededLocked()
+        lock.unlock()
+        return (name, host)
+    }
+
     /// 识别并缓存。返回协议名，识别不出返回 nil。
     ///
     /// - Parameters:
@@ -60,20 +84,7 @@ final class ProtocolSniffer: @unchecked Sendable {
                   payload: Data,
                   isTCP: Bool,
                   isSYN: Bool) -> String? {
-        // 没有 payload 的包（SYN、纯 ACK）不能用于识别，也不能据此断言
-        // 「这条连接没协议」——真正的数据包还没到。
-        if isTCP && (isSYN || payload.isEmpty) {
-            return nil
-        }
-
-        let name = Self.sniff(payload: payload, isTCP: isTCP, port: key.dstPort)
-        let host = Self.sniffHost(payload: payload, isTCP: isTCP)
-
-        lock.lock()
-        entries[key] = Entry(name: name, host: host, at: Date())
-        sweepIfNeededLocked()
-        lock.unlock()
-        return name
+        identifyInfo(key: key, payload: payload, isTCP: isTCP, isSYN: isSYN).proto
     }
 
     /// 协议识别本体。只看 payload 前缀，不做深解析。

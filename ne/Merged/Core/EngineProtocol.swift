@@ -111,34 +111,87 @@ struct IPPrefix {
         return packet[9]
     }
 
+    /// 单遍解析 IPv4 首部与 L4 关键字段（纯值类型，零堆分配）。
+    /// 在 `PacketDispatcher.pump()` 热路径上替代每包 5–15 次重复解析。
+    struct HeaderInfo {
+        let src: UInt32
+        let dst: UInt32
+        let proto: UInt8
+        let ihl: UInt8
+        let srcPort: UInt16?
+        let dstPort: UInt16?
+        let tcpFlags: UInt8?
+
+        var isSYNOnly: Bool {
+            guard let f = tcpFlags else { return false }
+            return (f & 0x12) == 0x02 // SYN && !ACK
+        }
+
+        var isConnectionEnd: Bool {
+            guard let f = tcpFlags else { return false }
+            return (f & 0x05) != 0 // FIN || RST
+        }
+    }
+
+    /// 单次 `withUnsafeBytes` 读取 IPv4 源/目的地址、协议号、L4 端口与 TCP 标志位。
+    static func parseHeader(_ packet: Data) -> HeaderInfo? {
+        packet.withUnsafeBytes { raw in
+            guard raw.count >= 20 else { return nil }
+            let vihl = raw[0]
+            guard (vihl >> 4) == 4 else { return nil }
+            let ihl = Int(vihl & 0x0F) * 4
+            guard ihl >= 20, raw.count >= ihl else { return nil }
+            let proto = raw[9]
+            let src = raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)
+            let dst = raw.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
+            var srcPort: UInt16?
+            var dstPort: UInt16?
+            var tcpFlags: UInt8?
+            if (proto == 6 || proto == 17), raw.count >= ihl + 4 {
+                srcPort = (UInt16(raw[ihl]) << 8) | UInt16(raw[ihl + 1])
+                dstPort = (UInt16(raw[ihl + 2]) << 8) | UInt16(raw[ihl + 3])
+                if proto == 6, raw.count >= ihl + 14 {
+                    tcpFlags = raw[ihl + 13]
+                }
+            }
+            return HeaderInfo(
+                src: src, dst: dst, proto: proto, ihl: UInt8(ihl),
+                srcPort: srcPort, dstPort: dstPort, tcpFlags: tcpFlags
+            )
+        }
+    }
+
+    /// 零拷贝返回传输层 payload 切片（支持非零 `startIndex` 的调用方，如 `ProtocolSniffer`）。
+    static func payloadSlice(of packet: Data) -> Data? {
+        guard let startOffset = packet.withUnsafeBytes({ raw -> Int? in
+            guard raw.count >= 20, (raw[0] >> 4) == 4 else { return nil }
+            let proto = raw[9]
+            let ihl = Int(raw[0] & 0x0F) * 4
+            guard ihl >= 20, raw.count > ihl else { return nil }
+            switch proto {
+            case 17:
+                let start = ihl + 8
+                return raw.count > start ? start : nil
+            case 6:
+                guard raw.count > ihl + 12 else { return nil }
+                let dataOffset = Int(raw[ihl + 12] >> 4) * 4
+                guard dataOffset >= 20 else { return nil }
+                let start = ihl + dataOffset
+                return raw.count > start ? start : nil
+            default:
+                return nil
+            }
+        }) else { return nil }
+        let idx = packet.index(packet.startIndex, offsetBy: startOffset)
+        return packet[idx...]
+    }
+
     /// 取传输层 payload（TCP/UDP 数据部分）。
     ///
-    /// TCP 首部长度可变（data offset 在高 4 位），UDP 固定 8 字节；
-    /// 用错偏移会读到首部字段，协议识别就会误判。
-    ///
-    /// **返回零基 Data**，不能直接返回 `packet[start...]`：切片保留原集合
-    /// 的索引区间，调用方按 `payload[0]`、`payload[4]` 取字节时取的是原包
-    /// 对应偏移，越界就崩。协议识别按固定偏移读特征，必须拿零基数据。
+    /// 返回零基 `Data`，保留给假设 `startIndex == 0` 的旧调用方。
     static func payload(of packet: Data) -> Data? {
-        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return nil }
-        let proto = packet[9]
-        let ihl = Int(packet[0] & 0x0F) * 4
-        guard ihl >= 20, packet.count > ihl else { return nil }
-        switch proto {
-        case 17:   // UDP：8 字节首部
-            let start = ihl + 8
-            guard packet.count > start else { return nil }
-            return Data(packet[start...])
-        case 6:    // TCP：首部长度在 data offset
-            guard packet.count > ihl + 12 else { return nil }
-            let dataOffset = Int(packet[ihl + 12] >> 4) * 4
-            guard dataOffset >= 20 else { return nil }
-            let start = ihl + dataOffset
-            guard packet.count > start else { return nil }
-            return Data(packet[start...])
-        default:
-            return nil
-        }
+        guard let slice = payloadSlice(of: packet) else { return nil }
+        return Data(slice)
     }
 
     /// TCP 是否只带 SYN（不带 payload 的建连包）。
@@ -525,9 +578,16 @@ struct IPv6Prefix: Equatable {
 
     func contains(_ ip: [UInt8]) -> Bool {
         guard ip.count == 16 else { return false }
-        var masked = ip
-        Self.mask(&masked, prefix: prefixLength)
-        return masked == address
+        let fullBytes = prefixLength >> 3
+        for i in 0..<fullBytes {
+            if ip[i] != address[i] { return false }
+        }
+        let remBits = prefixLength & 7
+        if remBits > 0 {
+            let maskByte = UInt8(truncatingIfNeeded: 0xFF << (8 - remBits))
+            if (ip[fullBytes] & maskByte) != address[fullBytes] { return false }
+        }
+        return true
     }
 
     static func parseIP(_ s: String) -> [UInt8]? {
@@ -660,14 +720,14 @@ final class RouteTable {
     /// 往下取，两种都与掩码对不上，让 10.0.0.2 / 100.x 匹配不到各自网段，
     /// 所有包都落到旧的兜底 SDP 引擎上——表现为 WG 和 TS 同时"连不上"。
     func match(_ dst: UInt32) -> Outbound? {
+        // 转成大端位序（首八位组在最高位），循环内用移位代替除法和取模。
+        let key = UInt32(bigEndian: dst)
         var node: Node? = root
         var best: Outbound?
         var depth = 0
         while let n = node, depth < 32 {
             if let o = n.outbound { best = o }        // 记录沿途最深的命中
-            let byteIdx = depth / 8
-            let bitInByte = depth % 8
-            let bit = (dst >> (byteIdx * 8 + (7 - bitInByte))) & 1
+            let bit = (key >> (31 - depth)) & 1
             node = bit == 1 ? n.child1 : n.child0
             depth += 1
         }
@@ -677,11 +737,10 @@ final class RouteTable {
     }
 
     private func insert(prefix: IPPrefix, outbound: Outbound) {
+        let key = UInt32(bigEndian: prefix.address)
         var node = root
         for depth in 0..<prefix.prefixLength {
-            let byteIdx = depth / 8
-            let bitInByte = depth % 8
-            let bit = (prefix.address >> (byteIdx * 8 + (7 - bitInByte))) & 1
+            let bit = (key >> (31 - depth)) & 1
             if bit == 1 {
                 if node.child1 == nil { node.child1 = Node() }
                 node = node.child1!

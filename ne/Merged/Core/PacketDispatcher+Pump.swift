@@ -31,13 +31,14 @@ extension PacketDispatcher {
             let batchNow = Date()
             var lastPinnedKey4: PinnedKey4?
             var lastPinnedOut4: Outbound?
-            // 路由表与兜底引擎在两类回调之外只整体替换，这里取一次引用，
-            // 整批包共用——原来每个包都要加锁并复制一次数组。
-            let table = self.lock.withLock { self.table }
-            let table6 = self.lock.withLock { self.table6 }
-            let rules = self.lock.withLock { self.ruleEngine }
-            let defaultOut = self.lock.withLock { self.defaultOutbound }
-            let directEngine = self.lock.withLock { self.directEngine }
+            // 路由表与兜底引擎在两类回调之外只整体替换，这里单次加锁拍取整批快照。
+            self.lock.lock()
+            let table = self.table
+            let table6 = self.table6
+            let rules = self.ruleEngine
+            let defaultOut = self.defaultOutbound
+            let directEngine = self.directEngine
+            self.lock.unlock()
             // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
             // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
             // 引擎支持（WG 的内存 TUN 一次 cgo 送多包）；流式引擎按连接处理，
@@ -175,7 +176,8 @@ extension PacketDispatcher {
                     }
                     continue
                 }
-                guard let dst = IPPrefix.destination(of: packet) else { continue }
+                guard let hdr = IPPrefix.parseHeader(packet) else { continue }
+                let dst = hdr.dst
                 seq &+= 1
 
                 // DNS 查询拦截。系统 DNS 指向 198.18.0.2，发往它的包会
@@ -187,7 +189,12 @@ extension PacketDispatcher {
                 // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
                 // 自带的同名网段（例如 WG 声明了 10.0.0.0/24，用户仍可
                 // 把其中一段改成直连）。
-                let connKey = self.pinnedKey4(packet, dst: dst)
+                let connKey: PinnedKey4?
+                if let sp = hdr.srcPort, let dp = hdr.dstPort {
+                    connKey = PinnedKey4(src: hdr.src, dst: dst, srcPort: sp, dstPort: dp, proto: hdr.proto)
+                } else {
+                    connKey = nil
+                }
                 let outbound: Outbound?
                 var wasPinned = false
                 var matchedRuleSource: String?
@@ -218,16 +225,16 @@ extension PacketDispatcher {
                 if let outbound {
                     resolvedOutbound = outbound
                 } else {
-                    let sniff = self.protocolHint(packet: packet, dst: dst)
+                    let sniff = self.protocolHint(packet: packet, header: hdr)
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
                     // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
                     domain = hit?.domain ?? sniff.host
                     let ctx = MatchContext(
                         destination: dst,
-                        port: IPPrefix.destinationPort(of: packet),
+                        port: hdr.dstPort,
                         domain: domain,
-                        ipProtocol: IPPrefix.ipProtocol(of: packet),
-                        source: IPPrefix.source(of: packet) ?? 0,
+                        ipProtocol: hdr.proto,
+                        source: hdr.src,
                         inType: "TUN",
                         sniffedProtocol: sniff.proto,
                         realIP: realIP
@@ -260,8 +267,7 @@ extension PacketDispatcher {
                 }
 
                 if self.shouldLogPacket(seq) {
-                    let src = IPPrefix.source(of: packet).map(IPPrefix.string) ?? "?"
-                    Diag.log("pump", "#\(seq) \(src) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(resolvedOutbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
+                    Diag.log("pump", "#\(seq) \(IPPrefix.string(hdr.src)) -> \(IPPrefix.string(dst)) \(packet.count)B -> \(resolvedOutbound?.displayName ?? "无出站,丢弃") 域名=\(hit?.domain ?? "-")")
                 }
 
                 guard let outbound = resolvedOutbound else { continue }
@@ -272,14 +278,19 @@ extension PacketDispatcher {
                 // 作为源地址，不再需要 realIP→fakeIP 的反向表。
                 // REJECT 也用原包（假地址）构造 RST/ICMP，客户端才认。
                 var outgoing = packet
+                var outgoingDst = dst
                 if case .tunnel = outbound, let hit {
                     let restored: Data?
+                    let targetRealU32: UInt32?
                     if let firstRealU32 = hit.firstRealU32 {
                         restored = SourceRewriter.rewrite(packet, destinationAddress: firstRealU32)
+                        targetRealU32 = firstRealU32
                     } else if let firstReal = hit.realIPs.first {
                         restored = SourceRewriter.rewrite(packet, destination: firstReal)
+                        targetRealU32 = IPPrefix.parseIP(firstReal)
                     } else {
                         restored = nil
+                        targetRealU32 = nil
                     }
                     guard let restored else {
                         // DNS 响应还没解析完（或该域名上游无 A 记录）就来
@@ -288,6 +299,7 @@ extension PacketDispatcher {
                         continue
                     }
                     outgoing = restored
+                    if let u = targetRealU32 { outgoingDst = u }
                     // 记住「真实IP → 假IP」，回程把源地址改回去。
                     guard self.noteFakeNAT(realIPs: hit.realIPs, fakeIP: dst) else {
                         // 表满：明确拒绝新连接，不破坏已有连接的回程映射。
@@ -296,8 +308,15 @@ extension PacketDispatcher {
                     // 同一真实 IP 可能被多个域名共享，单靠 realIP→fakeIP
                     // 的首次映射不足以区分连接。这里按「客户端 + 真实服务端」
                     // 登记回程键：回程包（源为真实 IP）能算出同一个键。
-                    if let flowKey = self.fakeFlowKey(outgoing, outbound: false) {
-                        self.noteFakeFlow(flowKey, fakeIP: dst, now: batchNow)
+                    if let sp = hdr.srcPort, let dp = hdr.dstPort {
+                        let fk = FakeFlowKey(
+                            clientIP: hdr.src,
+                            serverIP: outgoingDst,
+                            clientPort: sp,
+                            serverPort: dp,
+                            proto: hdr.proto
+                        )
+                        self.noteFakeFlow(fk, fakeIP: dst, now: batchNow)
                     }
                 }
 
@@ -305,8 +324,8 @@ extension PacketDispatcher {
                 // （域名/真实 IP 由引擎的 hint 携带，不依赖这个 key）。
                 if let ruleSource = matchedRuleSource {
                     self.noteRuleConnection(
-                        packet: outgoing,
-                        dst: IPPrefix.destination(of: outgoing) ?? dst,
+                        header: hdr,
+                        dst: outgoingDst,
                         rule: ruleSource)
                 }
 
@@ -318,8 +337,8 @@ extension PacketDispatcher {
                 // QUIC，让客户端立刻走 TCP。这里对 stream 出口做同样的事；
                 // DIRECT 的 QUIC 不受影响。
                 if case .stream = outbound,
-                   IPPrefix.ipProtocol(of: outgoing) == 17,
-                   IPPrefix.destinationPort(of: outgoing) == 443 {
+                   hdr.proto == 17,
+                   hdr.dstPort == 443 {
                     if let reply = RejectResponder.response(for: outgoing) {
                         self.writeToFlow(reply)
                     }
@@ -368,16 +387,18 @@ extension PacketDispatcher {
                     let tunnelAddrText = engine.tunnelSourceAddress
                     let tunnelAddrV4 = engine.tunnelSourceV4
                     if tunnelAddrV4 != nil || tunnelAddrText != nil {
-                        if let kernelSrc = IPPrefix.source(of: packet) {
-                            pendingKernelSources.append((engine.name, kernelSrc))
-                            if let key = flowKey(packet: outgoing,
-                                                 engineID: ObjectIdentifier(engine),
-                                                 outbound: true) {
-                                if IPPrefix.isConnectionEnd(of: packet) {
-                                    pendingFlowOps.append(.remove(key))
-                                } else {
-                                    pendingFlowOps.append(.set(key, kernelSrc))
-                                }
+                        let kernelSrc = hdr.src
+                        pendingKernelSources.append((engine.name, kernelSrc))
+                        if let sp = hdr.srcPort, let dp = hdr.dstPort {
+                            let key = FlowKey(engine: ObjectIdentifier(engine),
+                                              proto: hdr.proto,
+                                              localPort: sp,
+                                              remoteIP: outgoingDst,
+                                              remotePort: dp)
+                            if hdr.isConnectionEnd {
+                                pendingFlowOps.append(.remove(key))
+                            } else {
+                                pendingFlowOps.append(.set(key, kernelSrc))
                             }
                         }
                         let rewritten: Data?
@@ -514,17 +535,15 @@ extension PacketDispatcher {
     /// 去程（app→fakeIP）和回程（realIP→app）都能算出同一个键，
     /// 用来解决多个域名共享真实 IP 时按 realIP 索引会互相覆盖的问题。
     func fakeFlowKey(_ packet: Data, outbound: Bool) -> FakeFlowKey? {
-        guard let src = IPPrefix.source(of: packet),
-              let dst = IPPrefix.destination(of: packet),
-              let srcPort = IPPrefix.sourcePort(of: packet),
-              let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
+        guard let hdr = IPPrefix.parseHeader(packet),
+              let srcPort = hdr.srcPort,
+              let dstPort = hdr.dstPort else { return nil }
         return FakeFlowKey(
-            clientIP: outbound ? dst : src,
-            serverIP: outbound ? src : dst,
+            clientIP: outbound ? hdr.dst : hdr.src,
+            serverIP: outbound ? hdr.src : hdr.dst,
             clientPort: outbound ? dstPort : srcPort,
             serverPort: outbound ? srcPort : dstPort,
-            proto: proto
+            proto: hdr.proto
         )
     }
 
@@ -560,14 +579,12 @@ extension PacketDispatcher {
 
     func flowKey(packet: Data, engineID: ObjectIdentifier,
                          outbound: Bool) -> FlowKey? {
-        guard let src = IPPrefix.source(of: packet),
-              let srcPort = IPPrefix.sourcePort(of: packet),
-              let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet),
-              let dst = IPPrefix.destination(of: packet) else { return nil }
-        return FlowKey(engine: engineID, proto: proto,
+        guard let hdr = IPPrefix.parseHeader(packet),
+              let srcPort = hdr.srcPort,
+              let dstPort = hdr.dstPort else { return nil }
+        return FlowKey(engine: engineID, proto: hdr.proto,
                        localPort: outbound ? srcPort : dstPort,
-                       remoteIP: outbound ? dst : src,
+                       remoteIP: outbound ? hdr.dst : hdr.src,
                        remotePort: outbound ? dstPort : srcPort)
     }
 

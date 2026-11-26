@@ -1033,38 +1033,39 @@ final class PacketDispatcher {
     ///
     /// 协议特征只在连接首个带数据的包里出现，所以按五元组缓存：后续包直接
     /// 复用，同一条连接不会前面算 HTTPS、后面算 TCP。
-    func protocolHint(packet: Data, dst: UInt32) -> (proto: String?, host: String?) {
-        guard let src = IPPrefix.source(of: packet),
-              let srcPort = IPPrefix.sourcePort(of: packet),
-              let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return (nil, nil) }
+    func protocolHint(packet: Data, header: IPPrefix.HeaderInfo) -> (proto: String?, host: String?) {
+        guard let srcPort = header.srcPort,
+              let dstPort = header.dstPort else { return (nil, nil) }
 
         let key = RuleHitStore.ConnKey(
-            src: IPPrefix.string(src),
+            src: IPPrefix.string(header.src),
             srcPort: srcPort,
-            dst: IPPrefix.string(dst),
+            dst: IPPrefix.string(header.dst),
             dstPort: dstPort,
-            proto: proto
+            proto: header.proto
         )
 
-        if let cached = ProtocolSniffer.shared.cached(key) {
-            return (cached, ProtocolSniffer.shared.cachedHost(key) ?? nil)
+        if let cached = ProtocolSniffer.shared.cachedInfo(key) {
+            return cached
         }
-        let name = ProtocolSniffer.shared.identify(
+        return ProtocolSniffer.shared.identifyInfo(
             key: key,
-            payload: IPPrefix.payload(of: packet) ?? Data(),
-            isTCP: proto == 6,
-            isSYN: IPPrefix.isSYNOnly(of: packet)
+            payload: IPPrefix.payloadSlice(of: packet) ?? Data(),
+            isTCP: header.proto == 6,
+            isSYN: header.isSYNOnly
         )
-        return (name, ProtocolSniffer.shared.cachedHost(key) ?? nil)
+    }
+
+    func protocolHint(packet: Data, dst: UInt32) -> (proto: String?, host: String?) {
+        guard let hdr = IPPrefix.parseHeader(packet) else { return (nil, nil) }
+        return protocolHint(packet: packet, header: hdr)
     }
 
     func pinnedKey4(_ packet: Data, dst: UInt32) -> PinnedKey4? {
-        guard let src = IPPrefix.source(of: packet),
-              let srcPort = IPPrefix.sourcePort(of: packet),
-              let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return nil }
-        return PinnedKey4(src: src, dst: dst, srcPort: srcPort, dstPort: dstPort, proto: proto)
+        guard let hdr = IPPrefix.parseHeader(packet),
+              let srcPort = hdr.srcPort,
+              let dstPort = hdr.dstPort else { return nil }
+        return PinnedKey4(src: hdr.src, dst: dst, srcPort: srcPort, dstPort: dstPort, proto: hdr.proto)
     }
 
     func flowKey6(_ packet: Data) -> RuleHitStore.ConnKey? {
@@ -1116,35 +1117,30 @@ final class PacketDispatcher {
         pinnedLock.lock(); pinnedFlows.removeValue(forKey: key); pinnedLock.unlock()
     }
 
-    /// 按连接记一次规则命中。
-    ///
-    /// 五元组 = 源 IP + 源端口 + 目的 IP + 目的端口 + 协议。同一连接的后续
-    /// 包反复调用不会重复计数；连接结束（FIN/RST）后摘表，之后同源端口
-    /// 再出现就是新连接，会重新计一次。
-    ///
-    /// 源端口是关键：同一目标发起新请求时系统会分配新的源端口，因此
-    /// 「同一链接发起新请求」自然表现为新的一条记录。
-    func noteRuleConnection(packet: Data, dst: UInt32, rule: String) {
-        guard let src = IPPrefix.source(of: packet),
-              let srcPort = IPPrefix.sourcePort(of: packet),
-              let dstPort = IPPrefix.destinationPort(of: packet),
-              let proto = IPPrefix.ipProtocol(of: packet) else { return }
+    /// 按连接记一次规则命中（复用已解析的 IPv4 首部，避免重复解析）。
+    func noteRuleConnection(header: IPPrefix.HeaderInfo, dst: UInt32, rule: String) {
+        guard let srcPort = header.srcPort,
+              let dstPort = header.dstPort else { return }
 
         let key = RuleHitStore.ConnKey(
-            src: IPPrefix.string(src),
+            src: IPPrefix.string(header.src),
             srcPort: srcPort,
             dst: IPPrefix.string(dst),
             dstPort: dstPort,
-            proto: proto
+            proto: header.proto
         )
 
         RuleHitStore.shared.noteConnection(key, rule: rule)
 
-        // TCP 的 FIN/RST 表示连接结束：立刻摘表，让下一次同端口复用
-        // 能算作新连接。
-        if IPPrefix.isConnectionEnd(of: packet) {
+        if header.isConnectionEnd {
             RuleHitStore.shared.closeConnection(key)
         }
+    }
+
+    /// 按连接记一次规则命中。
+    func noteRuleConnection(packet: Data, dst: UInt32, rule: String) {
+        guard let hdr = IPPrefix.parseHeader(packet) else { return }
+        noteRuleConnection(header: hdr, dst: dst, rule: rule)
     }
 
     /// 若这个包是发往我们 DNS 地址的查询，就地处理并返回 true。
@@ -1197,49 +1193,70 @@ final class PacketDispatcher {
     }
 
     /// 把 DNS 响应包成一个回程 UDP 包（交换源/目的地址与端口）。
+    /// 单次分配 `Data(count: totalLen)` + 原地写头与校验和，消除原先 6 次临时数组分配。
     static func buildUDPReply(query: Data, payload: Data) -> Data? {
-        guard query.count >= 28, query[9] == 17 else { return nil }
-        let ihl = Int(query[0] & 0x0F) * 4
-        guard query.count >= ihl + 8 else { return nil }
-
-        let srcIP = Array(query[12..<16])       // 原源地址 → 新目的地址
-        let dstIP = Array(query[16..<20])       // 原目的地址 → 新源地址
-        let srcPort = Array(query[ihl..<(ihl + 2)])
-        let dstPort = Array(query[(ihl + 2)..<(ihl + 4)])
-
+        guard query.count >= 28 else { return nil }
         let udpLen = 8 + payload.count
         let totalLen = 20 + udpLen
+        guard totalLen <= 65535 else { return nil }
 
-        var out = [UInt8]()
-        out.reserveCapacity(totalLen)
-        out.append(0x45)                        // IPv4, IHL=5
-        out.append(0x00)
-        out.append(contentsOf: [UInt8(totalLen >> 8), UInt8(totalLen & 0xFF)])
-        out.append(contentsOf: [0x00, 0x00])    // ID
-        out.append(0x00)                        // flags
-        out.append(0x00)
-        out.append(64)                          // TTL
-        out.append(17)                          // UDP
-        out.append(contentsOf: [0x00, 0x00])    // checksum 占位
-        out.append(contentsOf: dstIP)           // 源 = 原目的（我们的 DNS 地址）
-        out.append(contentsOf: srcIP)           // 目的 = 原源
-        // UDP 头
-        out.append(contentsOf: dstPort)
-        out.append(contentsOf: srcPort)
-        out.append(contentsOf: [UInt8(udpLen >> 8), UInt8(udpLen & 0xFF)])
-        out.append(contentsOf: [0x00, 0x00])    // UDP checksum = 0（v4 允许）
-        out.append(contentsOf: payload)
+        var out = Data(count: totalLen)
+        let ok = query.withUnsafeBytes { qRaw -> Bool in
+            guard qRaw.count >= 28, qRaw[9] == 17 else { return false }
+            let ihl = Int(qRaw[0] & 0x0F) * 4
+            guard ihl >= 20, qRaw.count >= ihl + 8 else { return false }
 
-        // IP 头校验和
-        var sum: UInt32 = 0
-        for i in stride(from: 0, to: 20, by: 2) {
-            sum += UInt32(out[i]) << 8 | UInt32(out[i + 1])
+            out.withUnsafeMutableBytes { oRaw in
+                guard let dst = oRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let src = qRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                // IPv4 首部 (20B)
+                dst[0] = 0x45
+                dst[1] = 0x00
+                dst[2] = UInt8(totalLen >> 8)
+                dst[3] = UInt8(totalLen & 0xFF)
+                dst[4] = 0x00
+                dst[5] = 0x00
+                dst[6] = 0x00
+                dst[7] = 0x00
+                dst[8] = 64
+                dst[9] = 17
+                dst[10] = 0x00
+                dst[11] = 0x00
+                // 源 = 原目的 (16..<20)，目的 = 原源 (12..<16)
+                dst[12] = src[16]; dst[13] = src[17]; dst[14] = src[18]; dst[15] = src[19]
+                dst[16] = src[12]; dst[17] = src[13]; dst[18] = src[14]; dst[19] = src[15]
+
+                // IP 头校验和
+                var sum: UInt32 = 0
+                var i = 0
+                while i < 20 {
+                    sum &+= (UInt32(dst[i]) << 8) | UInt32(dst[i + 1])
+                    i += 2
+                }
+                while (sum >> 16) != 0 { sum = (sum & 0xFFFF) &+ (sum >> 16) }
+                let cksum = UInt16(~sum & 0xFFFF)
+                dst[10] = UInt8(cksum >> 8)
+                dst[11] = UInt8(cksum & 0xFF)
+
+                // UDP 首部 (8B)：交换源/目的端口，checksum = 0（IPv4 允许）
+                dst[20] = src[ihl + 2]; dst[21] = src[ihl + 3]
+                dst[22] = src[ihl];     dst[23] = src[ihl + 1]
+                dst[24] = UInt8(udpLen >> 8)
+                dst[25] = UInt8(udpLen & 0xFF)
+                dst[26] = 0x00
+                dst[27] = 0x00
+
+                if !payload.isEmpty {
+                    payload.withUnsafeBytes { pRaw in
+                        if let pBase = pRaw.baseAddress {
+                            memcpy(dst.advanced(by: 28), pBase, payload.count)
+                        }
+                    }
+                }
+            }
+            return true
         }
-        while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16) }
-        let cksum = UInt16(~sum & 0xFFFF)
-        out[10] = UInt8(cksum >> 8)
-        out[11] = UInt8(cksum & 0xFF)
-        return Data(out)
+        return ok ? out : nil
     }
 
     /// 控制消息路由：约定首行是 `wg:` / `ts:` / `sdp:` 前缀

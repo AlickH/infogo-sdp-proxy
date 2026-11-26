@@ -222,7 +222,10 @@ extension StreamProxyEngine {
         let handshakeDeadline = requestStart.addingTimeInterval(15)
 
         func readExactly(_ n: Int) -> Data? {
+            if n == 0 { return Data() }
             var out = Data()
+            out.reserveCapacity(n)
+            var stackBuf = [UInt8](repeating: 0, count: min(n, 260))
             while out.count < n {
                 let remaining = handshakeDeadline.timeIntervalSinceNow
                 guard remaining > 0 else { return nil }
@@ -233,10 +236,10 @@ extension StreamProxyEngine {
                     if errno == EINTR { continue }
                     return nil
                 }
-                var buf = [UInt8](repeating: 0, count: n - out.count)
-                let got = recv(client, &buf, buf.count, 0)
+                let want = min(n - out.count, stackBuf.count)
+                let got = recv(client, &stackBuf, want, 0)
                 guard got > 0 else { return nil }
-                out.append(contentsOf: buf[0..<got])
+                out.append(contentsOf: stackBuf[0..<got])
             }
             return out
         }
@@ -547,11 +550,13 @@ private extension StreamProxyEngine {
     }
 
     /// 非阻塞读首段数据，最多等 timeoutMs，够解析 ClientHello 就行。
+    /// 用 poll 等待数据就绪替代 20ms usleep 忙等轮询，消除首包建连无谓延迟。
     static func peekFirstBytes(fd: Int32, max: Int, timeoutMs: Int) -> Data {
         var out = Data()
+        out.reserveCapacity(min(max, 1500))
         var buf = [UInt8](repeating: 0, count: max)
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000)
-        while out.count < max, Date() < deadline {
+        while out.count < max {
             let n = recv(fd, &buf, max - out.count, MSG_DONTWAIT)
             if n > 0 {
                 out.append(contentsOf: buf[0..<n])
@@ -562,7 +567,14 @@ private extension StreamProxyEngine {
             } else if errno != EAGAIN && errno != EWOULDBLOCK {
                 break
             } else {
-                usleep(20_000)
+                let remMs = Int32(deadline.timeIntervalSinceNow * 1000)
+                if remMs <= 0 { break }
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, remMs)
+                if ready <= 0 {
+                    if ready < 0 && errno == EINTR { continue }
+                    break
+                }
             }
         }
         return out
