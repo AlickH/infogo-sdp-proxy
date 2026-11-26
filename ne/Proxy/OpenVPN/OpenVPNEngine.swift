@@ -1345,6 +1345,26 @@ final class OVPNActiveChannels: @unchecked Sendable {
         }
     }
 
+    /// 零拷贝 Data 解密快路径：消除 [UInt8](raw) 与 Data(decoded.plain) 往返拷贝。
+    func decryptData(_ packet: Data) -> (plain: Data, channel: OVPNDataChannel)? {
+        guard !packet.isEmpty else { return nil }
+        let (opcode, keyID) = OVPN.parseOpcode(packet[packet.startIndex])
+        guard opcode == .dataV1 || opcode == .dataV2 else { return nil }
+        lock.lock()
+        pruneLocked()
+        let channel = byKey[keyID]
+        let isCurrent = channel != nil && channel === current
+        lock.unlock()
+        guard let channel else { return nil }
+        do {
+            let plain = try channel.decryptData(packet)
+            if isCurrent { channel.markPeerActive() }
+            return (plain, channel)
+        } catch {
+            return nil
+        }
+    }
+
     private func pruneLocked() {
         if let expiry = retiringExpiry, Date() > expiry, let id = retiringKeyID {
             byKey.removeValue(forKey: id)
@@ -1536,12 +1556,14 @@ final class OVPNClient: @unchecked Sendable {
         stopCondition.unlock()
     }
 
+    private static let pingPayloadData = Data(OVPN.pingPayload)
+
     func deliver(_ packet: Data) {
         guard !packet.isEmpty else { return }
         guard let channel = channels.outboundChannel() else { return }
         do {
-            let encrypted = try channel.encrypt([UInt8](packet))
-            transport?.send(Data(encrypted))
+            let encrypted = try channel.encryptData(packet)
+            transport?.send(encrypted)
             stateLock.lock()
             lastDataSend = Date()
             txPackets += 1
@@ -2032,15 +2054,16 @@ final class OVPNClient: @unchecked Sendable {
         guard !raw.isEmpty else { return }
         let (opcode, _) = OVPN.parseOpcode(raw[raw.startIndex])
         if opcode == .dataV1 || opcode == .dataV2 {
-            guard let decoded = channels.decrypt([UInt8](raw)) else { return }
+            guard let decoded = channels.decryptData(raw) else { return }
+            let plainData = decoded.plain
             stateLock.lock()
-            lastDataReceive = Date()
+            let now = Date()
+            lastDataReceive = now
             rxPackets += 1
-            rxBytes += decoded.plain.count
-            lastReceiveAt = Date()
+            rxBytes += plainData.count
+            lastReceiveAt = now
             stateLock.unlock()
-            if decoded.plain == OVPN.pingPayload { return }
-            let plainData = Data(decoded.plain)
+            if plainData.count == Self.pingPayloadData.count && plainData == Self.pingPayloadData { return }
             if OVPNProbe.shared.handleReply(plainData, engine: engineName) { return }
             onPacket?(plainData)
         } else {
@@ -2057,8 +2080,8 @@ final class OVPNClient: @unchecked Sendable {
         if pingInterval > 0, sinceSend >= Double(pingInterval) {
             if let channel = channels.outboundChannel() {
                 do {
-                    let encrypted = try channel.encrypt(OVPN.pingPayload)
-                    transport?.send(Data(encrypted))
+                    let encrypted = try channel.encryptData(Self.pingPayloadData)
+                    transport?.send(encrypted)
                     stateLock.lock()
                     lastDataSend = now
                     stateLock.unlock()

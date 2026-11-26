@@ -91,41 +91,50 @@ struct AnyTLSPadding {
         if pkt >= stop { sendPadding = false; return payload }
         guard let spec = rules[pkt] else { return payload }
 
-        var body = payload
-        var out = Data()
+        var offset = 0
+        let total = payload.count
+        var out = Data(capacity: total + 512)
         for item in spec {
             switch item {
             case .check:
-                if body.isEmpty { return out }
+                if offset >= total { return out }
             case .range(let lo, let hi):
                 let l = hi > lo ? Int.random(in: lo..<hi) : lo
-                if body.count > l {
-                    out.append(body.prefix(l))
-                    body.removeFirst(l)
-                } else if !body.isEmpty {
-                    let paddingLen = l - body.count - 7
+                let remaining = total - offset
+                if remaining > l {
+                    let s = payload.startIndex + offset
+                    out.append(payload[s..<(s + l)])
+                    offset += l
+                } else if remaining > 0 {
+                    let s = payload.startIndex + offset
+                    out.append(payload[s..<payload.endIndex])
+                    offset = total
+                    let paddingLen = l - remaining - 7
                     if paddingLen > 0 {
-                        body.append(Self.wasteFrame(paddingLen))
+                        Self.appendWasteFrame(paddingLen, to: &out)
                     }
-                    out.append(body)
-                    body = Data()
                 } else {
-                    out.append(Self.wasteFrame(l))
+                    Self.appendWasteFrame(l, to: &out)
                 }
             }
         }
-        if !body.isEmpty { out.append(body) }
+        if offset < total {
+            let s = payload.startIndex + offset
+            out.append(payload[s..<payload.endIndex])
+        }
         return out
     }
 
-    private static func wasteFrame(_ n: Int) -> Data {
-        var out = Data(capacity: 7 + n)
-        out.append(0)                        // cmdWaste
-        out.append(contentsOf: [0, 0, 0, 0]) // sid
-        out.append(UInt8((n >> 8) & 0xff))
-        out.append(UInt8(n & 0xff))
-        out.append(Data(repeating: 0, count: n))
-        return out
+    private static func appendWasteFrame(_ n: Int, to out: inout Data) {
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0, 0, 0, 0, 0,
+            UInt8((n >> 8) & 0xff),
+            UInt8(n & 0xff)
+        )
+        withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
+        if n > 0 {
+            out.append(contentsOf: repeatElement(UInt8(0), count: n))
+        }
     }
 
     private static func md5Hex(_ s: String) -> String {

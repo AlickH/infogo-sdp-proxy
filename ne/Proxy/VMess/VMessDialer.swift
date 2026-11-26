@@ -2245,6 +2245,7 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
     private var sentHead = false
     private var receivedHead = false
     private var inbound = Data()
+    private var inboundOffset = 0
     private var headerBuffer = Data()
     private var waiting: ((Data?, Bool, Error?) -> Void)?
     private var failure: Error?
@@ -2287,7 +2288,8 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
             head += "\(key): \(value)\r\n"
         }
         head += "Content-Length: \(data.count)\r\n\r\n"
-        var frame = Data(head.utf8)
+        var frame = Data(capacity: head.utf8.count + data.count)
+        frame.append(contentsOf: head.utf8)
         frame.append(data)
         inner.send(frame, completion: completion)
     }
@@ -2295,10 +2297,23 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !inbound.isEmpty {
-            let n = min(max(1, maximumLength), inbound.count)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        let avail = inbound.count - inboundOffset
+        if avail > 0 {
+            let maxLen = max(1, maximumLength)
+            let chunk: Data
+            if inboundOffset == 0 && avail <= maxLen {
+                chunk = inbound
+                inbound = Data()
+            } else {
+                let n = min(maxLen, avail)
+                let s = inbound.startIndex + inboundOffset
+                chunk = Data(inbound[s..<(s + n)])
+                inboundOffset += n
+                if inboundOffset == inbound.count {
+                    inbound = Data()
+                    inboundOffset = 0
+                }
+            }
             lock.unlock()
             completion(chunk, false, nil)
             return
@@ -2342,7 +2357,7 @@ private final class VMessHTTP11Stream: ProxyStream, @unchecked Sendable {
         if receivedHead || readingHead { lock.unlock(); return }
         readingHead = true
         lock.unlock()
-        inner.receive(maximumLength: 16 * 1024) { [weak self] data, done, error in
+        inner.receive(maximumLength: 65_536) { [weak self] data, done, error in
             guard let self else { return }
             self.lock.lock()
             if let error {
@@ -2532,6 +2547,7 @@ enum VMessHTTPUpgrade {
 final class VMessBufferedStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private var prefix: Data
+    private var prefixOffset = 0
 
     init(inner: ProxyStream, prefix: Data) {
         self.inner = inner
@@ -2549,10 +2565,23 @@ final class VMessBufferedStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if !prefix.isEmpty {
-            let n = min(max(1, maximumLength), prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        let avail = prefix.count - prefixOffset
+        if avail > 0 {
+            let maxLen = max(1, maximumLength)
+            let chunk: Data
+            if prefixOffset == 0 && avail <= maxLen {
+                chunk = prefix
+                prefix = Data()
+            } else {
+                let n = min(maxLen, avail)
+                let s = prefix.startIndex + prefixOffset
+                chunk = Data(prefix[s..<(s + n)])
+                prefixOffset += n
+                if prefixOffset == prefix.count {
+                    prefix = Data()
+                    prefixOffset = 0
+                }
+            }
             completion(chunk, false, nil)
             return
         }

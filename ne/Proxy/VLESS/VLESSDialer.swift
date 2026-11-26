@@ -3112,6 +3112,7 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
     private let callbackQueue = DispatchQueue(label: "vless.xhttp.packet.callback")
     private let lock = NSLock()
     private var jobs: [(Data, (Error?) -> Void)] = []
+    private var jobsHead = 0
     private var draining = false
     private var finished = false
     private var closed = false
@@ -3172,16 +3173,17 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
         lock.lock()
         if closed { lock.unlock(); return }
         closed = true
-        let jobs = self.jobs
-        self.jobs.removeAll()
+        let remaining = jobsHead < jobs.count ? Array(jobs[jobsHead...]) : []
+        jobs.removeAll()
+        jobsHead = 0
         lock.unlock()
-        for (_, c) in jobs { c(DialerError.transport("vless xhttp packet-up 已取消")) }
+        for (_, c) in remaining { c(DialerError.transport("vless xhttp packet-up 已取消")) }
         download.cancel()
     }
 
     private func drain() {
         lock.lock()
-        guard !draining, !jobs.isEmpty else { lock.unlock(); return }
+        guard !draining, jobsHead < jobs.count else { lock.unlock(); return }
         draining = true
         lock.unlock()
         uploadQueue.async { [weak self] in self?.processNext() }
@@ -3190,24 +3192,42 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
     private func processNext() {
         lock.lock()
         if let failedStorage {
-            let jobs = self.jobs; self.jobs.removeAll(); draining = false; lock.unlock()
-            for (_, c) in jobs { c(failedStorage) }
+            let remaining = jobsHead < jobs.count ? Array(jobs[jobsHead...]) : []
+            jobs.removeAll(); jobsHead = 0; draining = false; lock.unlock()
+            for (_, c) in remaining { c(failedStorage) }
             return
         }
-        guard !jobs.isEmpty else { draining = false; lock.unlock(); return }
-        let (data, completion) = jobs.removeFirst()
+        guard jobsHead < jobs.count else {
+            jobs.removeAll(keepingCapacity: true); jobsHead = 0; draining = false; lock.unlock(); return
+        }
+        let (data, completion) = jobs[jobsHead]
+        jobs[jobsHead] = (Data(), { _ in })
+        jobsHead += 1
+        if jobsHead == jobs.count {
+            jobs.removeAll(keepingCapacity: true)
+            jobsHead = 0
+        } else if jobsHead >= 64 && jobsHead * 2 >= jobs.count {
+            jobs.removeFirst(jobsHead)
+            jobsHead = 0
+        }
         lock.unlock()
 
         var error: Error?
         var offset = 0
         while offset < data.count {
             if isClosed || failedStorage != nil { break }
-            let end = min(offset + Self.chunkSize, data.count)
-            let chunk = Data(data[offset..<end])
+            let n = min(Self.chunkSize, data.count - offset)
+            let chunk: Data
+            if offset == 0 && n == data.count {
+                chunk = data
+            } else {
+                let s = data.startIndex + offset
+                chunk = Data(data[s..<(s + n)])
+            }
             let seq: Int
             lock.lock(); seq = self.seq; self.seq += 1; lock.unlock()
             if let e = post(chunk: chunk, seq: seq) { error = e; break }
-            offset = end
+            offset += n
         }
         completion(error)
         if let error {
@@ -3259,7 +3279,7 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
             }
             let eofSem = DispatchSemaphore(value: 0)
             let resultBox = VLESSResultBox<(Bool, Error?)>()
-            request.receive(maximumLength: 16 * 1024) { _, done, error in
+            request.receive(maximumLength: 65_536) { _, done, error in
                 resultBox.value = (done, error)
                 eofSem.signal()
             }
@@ -3292,12 +3312,13 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
         lock.lock()
         guard failedStorage == nil else { lock.unlock(); return }
         failedStorage = error
-        let jobs = self.jobs
-        self.jobs.removeAll()
+        let remaining = jobsHead < jobs.count ? Array(jobs[jobsHead...]) : []
+        jobs.removeAll()
+        jobsHead = 0
         let handler = onFailureStorage
         lock.unlock()
         download.cancel()
-        for (_, c) in jobs { c(error) }
+        for (_, c) in remaining { c(error) }
         handler?(error)
     }
 }
@@ -3306,6 +3327,7 @@ private final class VLESSXHTTPPacketStream: ProxyStream, @unchecked Sendable {
 final class VLESSBufferedStream: ProxyStream, @unchecked Sendable {
     private let inner: ProxyStream
     private var prefix: Data
+    private var prefixOffset = 0
 
     init(inner: ProxyStream, prefix: Data) {
         self.inner = inner
@@ -3323,10 +3345,23 @@ final class VLESSBufferedStream: ProxyStream, @unchecked Sendable {
 
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
-        if !prefix.isEmpty {
-            let n = min(max(1, maximumLength), prefix.count)
-            let chunk = Data(prefix.prefix(n))
-            prefix.removeFirst(n)
+        let avail = prefix.count - prefixOffset
+        if avail > 0 {
+            let maxLen = max(1, maximumLength)
+            let chunk: Data
+            if prefixOffset == 0 && avail <= maxLen {
+                chunk = prefix
+                prefix = Data()
+            } else {
+                let n = min(maxLen, avail)
+                let s = prefix.startIndex + prefixOffset
+                chunk = Data(prefix[s..<(s + n)])
+                prefixOffset += n
+                if prefixOffset == prefix.count {
+                    prefix = Data()
+                    prefixOffset = 0
+                }
+            }
             completion(chunk, false, nil)
             return
         }

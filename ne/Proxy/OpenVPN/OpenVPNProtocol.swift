@@ -840,6 +840,27 @@ final class OVPNDataChannel: @unchecked Sendable {
         return try encryptCBC(packet: payload, packetID: packetID)
     }
 
+    /// 零中间拷贝 Data 加密快路径：AEAD 路径单次预分配输出缓冲 + 栈上 nonce/AAD，
+    /// 消除 [UInt8](packet)、Data(nonce)/Data(aad) 与多层数组拼接。
+    func encryptData(_ packet: Data) throws -> Data {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let packetID = sendPacketID + 1
+        guard packetID < 0xFF00_0000 else {
+            throw OVPNError.crypto("数据通道 packet id 用尽，需要重新握手")
+        }
+        sendPacketID = packetID
+        if let aead {
+            if !compression.framing {
+                return try encryptAEADData(aead, plaintext: packet, packetID: packetID)
+            }
+            let framed = frameForSend([UInt8](packet))
+            return try encryptAEADData(aead, plaintext: framed, packetID: packetID)
+        }
+        let payload = frameForSend([UInt8](packet))
+        return Data(try encryptCBC(packet: payload, packetID: packetID))
+    }
+
     /// 明文包 → 压缩帧。keepalive ping 也走这条路径（与 OpenVPN 一致：
     /// ping 就是一条普通数据通道包），因此解压后仍然能比对 PING_STRING。
     private func frameForSend(_ packet: [UInt8]) -> [UInt8] {
@@ -868,6 +889,33 @@ final class OVPNDataChannel: @unchecked Sendable {
         let ad = header.count == 4 ? header + pidBytes : pidBytes
         let sealed = try box.seal(packet, nonce: nonce, aad: ad)
         return header + pidBytes + sealed.tag + sealed.ciphertext
+    }
+
+    private func encryptAEADData<P: DataProtocol>(_ box: OVPNAEADBox, plaintext: P, packetID: UInt32) throws -> Data {
+        let p0 = UInt8((packetID >> 24) & 0xFF)
+        let p1 = UInt8((packetID >> 16) & 0xFF)
+        let p2 = UInt8((packetID >> 8) & 0xFF)
+        let p3 = UInt8(packetID & 0xFF)
+        var out = Data(capacity: header.count + 4 + OVPN.dataTagSize + plaintext.count)
+        out.append(contentsOf: header)
+        var pidTuple: (UInt8, UInt8, UInt8, UInt8) = (p0, p1, p2, p3)
+        withUnsafeBytes(of: &pidTuple) { out.append(contentsOf: $0) }
+        try Self.withOVPNNonce(implicit: sendImplicitIV, packetID: packetID) { noncePtr in
+            if header.count == 4 {
+                var ad8: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+                    header[0], header[1], header[2], header[3], p0, p1, p2, p3
+                )
+                try withUnsafeBytes(of: &ad8) { adPtr in
+                    try box.seal(plaintext, nonce: noncePtr, aad: adPtr, into: &out)
+                }
+            } else {
+                var ad4: (UInt8, UInt8, UInt8, UInt8) = (p0, p1, p2, p3)
+                try withUnsafeBytes(of: &ad4) { adPtr in
+                    try box.seal(plaintext, nonce: noncePtr, aad: adPtr, into: &out)
+                }
+            }
+        }
+        return out
     }
 
     private func encryptCBC(packet: [UInt8], packetID: UInt32) throws -> [UInt8] {
@@ -934,6 +982,48 @@ final class OVPNDataChannel: @unchecked Sendable {
         return try unframe(Array(plain[4...]))
     }
 
+    /// 零中间拷贝 Data 解密快路径：直接对 Data 切片执行 AEAD open 并返回 Data，
+    /// 消除 [UInt8](raw) 与每包 6 次中间 Array/Data 复制。
+    func decryptData(_ packet: Data) throws -> Data {
+        guard !packet.isEmpty else { throw OVPNError.protocolViolation("空的数据包") }
+        let base = packet.startIndex
+        let (opcode, _) = OVPN.parseOpcode(packet[base])
+        let headerSize: Int
+        switch opcode {
+        case .dataV1: headerSize = 1
+        case .dataV2:
+            guard packet.count >= 4 else { throw OVPNError.protocolViolation("P_DATA_V2 缺少 peer id") }
+            headerSize = 4
+        default:
+            throw OVPNError.protocolViolation("不是数据包：\(opcode?.name ?? "?")")
+        }
+        guard let aead else {
+            return Data(try decrypt([UInt8](packet)))
+        }
+        let minLen = headerSize + 4 + OVPN.dataTagSize + 1
+        guard packet.count >= minLen else {
+            throw OVPNError.protocolViolation("数据包太短")
+        }
+        let pidStart = base + headerSize
+        let packetID = (UInt32(packet[pidStart]) << 24)
+            | (UInt32(packet[pidStart + 1]) << 16)
+            | (UInt32(packet[pidStart + 2]) << 8)
+            | UInt32(packet[pidStart + 3])
+        let adSlice = headerSize == 4
+            ? packet[base..<(base + 8)]
+            : packet[pidStart..<(pidStart + 4)]
+        let tagStart = pidStart + 4
+        let ctStart = tagStart + OVPN.dataTagSize
+        let tagSlice = packet[tagStart..<ctStart]
+        let ctSlice = packet[ctStart..<packet.endIndex]
+        let plain: Data = try Self.withOVPNNonce(implicit: recvImplicitIV, packetID: packetID) { noncePtr in
+            try aead.openData(ciphertext: ctSlice, tag: tagSlice, nonce: noncePtr, aad: adSlice)
+        }
+        try acceptPacketID(packetID)
+        if !compression.framing { return plain }
+        return Data(try unframe([UInt8](plain)))
+    }
+
     private func acceptPacketID(_ packetID: UInt32) throws {
         recvLock.lock(); defer { recvLock.unlock() }
         if !recvSeen {
@@ -969,6 +1059,20 @@ final class OVPNDataChannel: @unchecked Sendable {
         for i in 0..<4 { nonce[i] ^= pid[i] }
         return nonce
     }
+
+    @inline(__always)
+    private static func withOVPNNonce<R>(implicit: [UInt8], packetID: UInt32,
+                                         _ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        var nonce: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            implicit[0] ^ UInt8((packetID >> 24) & 0xFF),
+            implicit[1] ^ UInt8((packetID >> 16) & 0xFF),
+            implicit[2] ^ UInt8((packetID >> 8) & 0xFF),
+            implicit[3] ^ UInt8(packetID & 0xFF),
+            implicit[4], implicit[5], implicit[6], implicit[7],
+            implicit[8], implicit[9], implicit[10], implicit[11]
+        )
+        return try withUnsafeBytes(of: &nonce) { try body($0) }
+    }
 }
 
 /// CryptoKit 的 AEAD 封装（AES-GCM / ChaCha20-Poly1305）。
@@ -990,27 +1094,61 @@ private enum OVPNAEADBox {
         switch self {
         case .aesGCM(let send, _):
             let box = try AES.GCM.seal(plaintext, using: send,
-                                       nonce: try AES.GCM.Nonce(data: Data(nonce)),
-                                       authenticating: Data(aad))
+                                       nonce: try AES.GCM.Nonce(data: nonce),
+                                       authenticating: aad)
             return (Array(box.ciphertext), Array(box.tag))
         case .chacha(let send, _):
             let box = try ChaChaPoly.seal(plaintext, using: send,
-                                          nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
-                                          authenticating: Data(aad))
+                                          nonce: try ChaChaPoly.Nonce(data: nonce),
+                                          authenticating: aad)
             return (Array(box.ciphertext), Array(box.tag))
+        }
+    }
+
+    func seal<P: DataProtocol, N: DataProtocol, A: DataProtocol>(
+        _ plaintext: P, nonce: N, aad: A, into out: inout Data
+    ) throws {
+        switch self {
+        case .aesGCM(let send, _):
+            let box = try AES.GCM.seal(plaintext, using: send,
+                                       nonce: try AES.GCM.Nonce(data: nonce),
+                                       authenticating: aad)
+            out.append(box.tag)
+            out.append(box.ciphertext)
+        case .chacha(let send, _):
+            let box = try ChaChaPoly.seal(plaintext, using: send,
+                                          nonce: try ChaChaPoly.Nonce(data: nonce),
+                                          authenticating: aad)
+            out.append(box.tag)
+            out.append(box.ciphertext)
         }
     }
 
     func open(ciphertext: [UInt8], tag: [UInt8], nonce: [UInt8], aad: [UInt8]) throws -> [UInt8] {
         switch self {
         case .aesGCM(_, let recv):
-            let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: Data(nonce)),
-                                            ciphertext: Data(ciphertext), tag: Data(tag))
-            return Array(try AES.GCM.open(box, using: recv, authenticating: Data(aad)))
+            let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: nonce),
+                                            ciphertext: ciphertext, tag: tag)
+            return Array(try AES.GCM.open(box, using: recv, authenticating: aad))
         case .chacha(_, let recv):
-            let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: Data(nonce)),
-                                               ciphertext: Data(ciphertext), tag: Data(tag))
-            return Array(try ChaChaPoly.open(box, using: recv, authenticating: Data(aad)))
+            let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: nonce),
+                                               ciphertext: ciphertext, tag: tag)
+            return Array(try ChaChaPoly.open(box, using: recv, authenticating: aad))
+        }
+    }
+
+    func openData<C: DataProtocol, T: DataProtocol, N: DataProtocol, A: DataProtocol>(
+        ciphertext: C, tag: T, nonce: N, aad: A
+    ) throws -> Data {
+        switch self {
+        case .aesGCM(_, let recv):
+            let box = try AES.GCM.SealedBox(nonce: try AES.GCM.Nonce(data: nonce),
+                                            ciphertext: ciphertext, tag: tag)
+            return try AES.GCM.open(box, using: recv, authenticating: aad)
+        case .chacha(_, let recv):
+            let box = try ChaChaPoly.SealedBox(nonce: try ChaChaPoly.Nonce(data: nonce),
+                                               ciphertext: ciphertext, tag: tag)
+            return try ChaChaPoly.open(box, using: recv, authenticating: aad)
         }
     }
 }
