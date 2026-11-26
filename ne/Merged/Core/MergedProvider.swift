@@ -493,6 +493,46 @@ final class MergedProvider: NEPacketTunnelProvider {
                 publishState()
                 completionHandler?(Self.jsonReply(["ok": true]))
                 return
+            case "mitm-generate-ca":
+                guard let caDir = SharedStore.dataDirectory?
+                    .appendingPathComponent("mitm", isDirectory: true) else {
+                    completionHandler?(Self.jsonReply(["error": "共享容器目录不可用"]))
+                    return
+                }
+                let certURL = caDir.appendingPathComponent("ca-cert.pem")
+                let legacyKeyURL = caDir.appendingPathComponent("ca-key.pem")
+                switch MITMRuntime.regenerateCA(
+                    certURL: certURL,
+                    legacyKeyURL: legacyKeyURL,
+                    log: { message in Diag.log("mitm", message) }
+                ) {
+                case .success:
+                    // 热重建 MITMRuntime 让新 CA 立即生效（无需重连隧道）。
+                    if let d = dispatcher {
+                        let cfg = SharedStore.readConfig() ?? [:]
+                        let profile = Self.loadProfile()
+                        let ruleLines = Self.ruleLines(profile: profile, cfg: cfg)
+                        let newRuntime = MITMRuntime(
+                            cfg: cfg,
+                            ruleLines: ruleLines,
+                            sessionsRoot: SharedStore.dataDirectory?
+                                .appendingPathComponent("mitm-capture", isDirectory: true),
+                            caDirectory: caDir,
+                            log: { message in Diag.log("mitm", message) })
+                        mitmRuntime = newRuntime
+                        streamEngine?.setMITMRuntime(newRuntime)
+                        Self.installECHStrip(runtime: newRuntime, dispatcher: d)
+                        LocalProxyServer.shared.setMITMRuntime(newRuntime)
+                    }
+                    publishState()
+                    completionHandler?(Self.jsonReply([
+                        "ok": true,
+                        "caCertificatePath": certURL.path,
+                    ]))
+                case .failure(let error):
+                    completionHandler?(Self.jsonReply(["error": error.localizedDescription]))
+                }
+                return
             default:
                 if text.hasPrefix("mitm-export-p12:") {
                     let password = String(text.dropFirst("mitm-export-p12:".count))

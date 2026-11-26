@@ -646,6 +646,30 @@ final class MergedTunnel: @unchecked Sendable {
         }
     }
 
+    /// 请求 NE 立即生成（或覆盖重新生成）MITM CA 根证书并热加载。
+    static func generateMITMCA(completion: @escaping (Result<Void, Error>) -> Void) {
+        captureCommand("mitm-generate-ca") { text in
+            let makeError = { (msg: String) -> Error in
+                NSError(domain: "MITMGenerateCA", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+            guard let text, let data = text.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(.failure(makeError("无法联系隧道扩展，请先连接隧道后再生成 CA 证书")))
+                return
+            }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                completion(.failure(makeError(err)))
+                return
+            }
+            guard (obj["ok"] as? Bool) == true else {
+                completion(.failure(makeError("生成 CA 证书失败")))
+                return
+            }
+            completion(.success(()))
+        }
+    }
+
     /// Smart 策略组节点运行时观测指标（由 NE `smart-stats` 或 `state.json["smart"]` 提供）。
     struct SmartNodeStat: Equatable, Sendable {
         let scoreMs: Int

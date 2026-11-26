@@ -319,6 +319,7 @@ struct MITMSettingsPage: View {
     @State private var showP12Export = false
     @State private var p12Password = ""
     @State private var p12Busy = false
+    @State private var showRegenerateConfirm = false
     @State private var showAddServerCert = false
     @State private var newCertHost = ""
     @State private var newCertPEM = ""
@@ -349,6 +350,14 @@ struct MITMSettingsPage: View {
                             .disabled(caBusy || caStatus == .notGenerated)
                     }
                 }
+                Button(caBusy ? "正在生成…" : (caStatus == .notGenerated ? "生成新的 CA 证书" : "重新生成 CA 证书…")) {
+                    if caStatus == .notGenerated {
+                        generateNewCA()
+                    } else {
+                        showRegenerateConfirm = true
+                    }
+                }
+                .disabled(caBusy || p12Busy)
                 Button("将证书导出至 .crt 文件") { exportCRT() }
                     .disabled(caStatus == .notGenerated)
                 Button(p12Busy ? "正在导出 .p12…" : "将证书导出至 .p12 文件") {
@@ -525,6 +534,12 @@ struct MITMSettingsPage: View {
         .onAppear { reloadState() }
         .sheet(isPresented: $showP12Export) { p12ExportSheet }
         .sheet(isPresented: $showAddServerCert) { addServerCertSheet }
+        .alert("重新生成 CA 证书？", isPresented: $showRegenerateConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("重新生成", role: .destructive) { generateNewCA() }
+        } message: {
+            Text("重新生成将覆盖现有根证书和私钥，此前在本机或其他设备上信任的旧证书将失效，需要重新安装并信任。")
+        }
     }
 
     private func reloadState() {
@@ -708,6 +723,23 @@ struct MITMSettingsPage: View {
         mitmServerCerts.append(.init(hostname: host, certPEM: cert, keyPEM: key))
         showAddServerCert = false
         applyMITMSettings()
+    }
+
+    /// 请求 NE 生成（或覆盖重新生成）MITM 根证书。
+    private func generateNewCA() {
+        caBusy = true
+        caError = nil
+        caNotice = nil
+        MergedTunnel.generateMITMCA { result in
+            caBusy = false
+            caStatus = MITMCA.status()
+            switch result {
+            case .success:
+                caNotice = "已生成新的 CA 证书，请点击「安装证书」以在本机信任。"
+            case .failure(let error):
+                caError = error.localizedDescription
+            }
+        }
     }
 
     /// 安装/移除根证书都在后台跑：`security` 会弹系统确认，阻塞主线程会卡住界面。

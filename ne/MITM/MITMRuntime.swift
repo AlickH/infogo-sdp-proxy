@@ -480,6 +480,42 @@ final class MITMRuntime: @unchecked Sendable {
     /// 私钥放 Keychain。旧版本写在共享容器里的 `ca-key.pem` 会在首次启动时
     /// 迁进 Keychain 并删除文件，保证已安装的信任不失效。显式配置
     /// `ca-key-path` 时仍按文件读取（由用户自己管理）。
+    /// 强制重新生成一对 MITM CA 证书（覆盖旧证书与 Keychain 私钥）。
+    static func regenerateCA(certURL: URL,
+                             legacyKeyURL: URL,
+                             log: @Sendable (String) -> Void) -> Result<Void, Error> {
+        let fm = FileManager.default
+        let account = MITMRuntimeCAKeychain.account(forCertificate: certURL)
+        MITMRuntimeCAKeychain.delete(account: account)
+        try? fm.removeItem(at: certURL)
+        try? fm.removeItem(at: legacyKeyURL)
+
+        var error: NSError?
+        guard let generated = MITMTLSGenerateCA(&error) as? [String: Data],
+              let certPEM = generated["certPEM"],
+              let keyDER = generated["keyDER"] else {
+            return .failure(error ?? NSError(
+                domain: MITMTLSErrorDomain, code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "生成 CA 证书失败"]))
+        }
+        let base64 = keyDER.base64EncodedString(options: [.lineLength64Characters,
+                                                          .endLineWithLineFeed])
+        let keyPEM = Data("-----BEGIN EC PRIVATE KEY-----\n\(base64)\n-----END EC PRIVATE KEY-----\n".utf8)
+        do {
+            try fm.createDirectory(at: certURL.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            try certPEM.write(to: certURL, options: .atomic)
+            try MITMRuntimeCAKeychain.save(keyPEM, account: account)
+            log("已手动重新生成 MITM CA（私钥在 Keychain）：\(certURL.path)")
+            return .success(())
+        } catch {
+            try? fm.removeItem(at: certURL)
+            MITMRuntimeCAKeychain.delete(account: account)
+            return .failure(error)
+        }
+    }
+
     private static func ensureCA(certURL: URL, legacyKeyURL: URL,
                                  issues: inout [ConfigIssue],
                                  log: @Sendable (String) -> Void) -> Data? {
