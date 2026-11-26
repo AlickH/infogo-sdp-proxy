@@ -14,15 +14,17 @@ enum DnsMessage {
     /// 从查询报文里取出 (域名, 类型)。
     /// 解析失败返回 nil——调用方应原样转发，不做干预。
     static func parseQuestion(_ data: Data) -> (name: String, qtype: UInt16)? {
-        guard data.count >= 12 else { return nil }
-        // 问题数必须恰好 1：多问题在现实中不存在，遇到就放弃干预
-        guard be16(data, 4) == 1 else { return nil }
+        data.withUnsafeBytes { raw in
+            guard raw.count >= 12 else { return nil }
+            // 问题数必须恰好 1：多问题在现实中不存在，遇到就放弃干预
+            guard be16Raw(raw, 4) == 1 else { return nil }
 
-        var offset = 12
-        guard let name = readName(data, &offset) else { return nil }
-        guard offset + 4 <= data.count else { return nil }
-        let qtype = be16(data, offset)
-        return (name, qtype)
+            var offset = 12
+            guard let name = readNameRaw(raw, &offset) else { return nil }
+            guard offset + 4 <= raw.count else { return nil }
+            let qtype = be16Raw(raw, offset)
+            return (name, qtype)
+        }
     }
 
     // MARK: - 响应
@@ -42,45 +44,78 @@ enum DnsMessage {
     /// 不区分它属于哪个名字——对「记录 IP 与域名的关系」而言，
     /// 它们都是这次查询的有效结果。
     static func parseAnswers(_ data: Data) -> [Answer] {
-        guard data.count >= 12 else { return [] }
-        let qdcount = Int(be16(data, 4))
-        let ancount = Int(be16(data, 6))
-        guard ancount > 0 else { return [] }
+        data.withUnsafeBytes { raw in
+            guard raw.count >= 12 else { return [] }
+            let qdcount = Int(be16Raw(raw, 4))
+            let ancount = Int(be16Raw(raw, 6))
+            guard ancount > 0 else { return [] }
 
-        var offset = 12
-        // 跳过问题区
-        for _ in 0..<qdcount {
-            guard readName(data, &offset) != nil else { return [] }
-            offset += 4  // qtype + qclass
-            guard offset <= data.count else { return [] }
-        }
-
-        var out: [Answer] = []
-        for _ in 0..<ancount {
-            guard let name = readName(data, &offset) else { break }
-            guard offset + 10 <= data.count else { break }
-            let type = be16(data, offset)
-            let ttl = be32(data, offset + 4)
-            let rdlen = Int(be16(data, offset + 8))
-            offset += 10
-            guard offset + rdlen <= data.count else { break }
-
-            if type == 1, rdlen == 4 {  // A
-                let ip = "\(data[offset]).\(data[offset+1]).\(data[offset+2]).\(data[offset+3])"
-                out.append(Answer(name: name, ip: ip, ttl: ttl))
+            var offset = 12
+            // 跳过问题区（零 String 分配）
+            for _ in 0..<qdcount {
+                guard skipNameRaw(raw, &offset) else { return [] }
+                offset += 4  // qtype + qclass
+                guard offset <= raw.count else { return [] }
             }
-            offset += rdlen
+
+            var out: [Answer] = []
+            out.reserveCapacity(min(ancount, 16))
+            for _ in 0..<ancount {
+                guard let name = readNameRaw(raw, &offset) else { break }
+                guard offset + 10 <= raw.count else { break }
+                let type = be16Raw(raw, offset)
+                let ttl = be32Raw(raw, offset + 4)
+                let rdlen = Int(be16Raw(raw, offset + 8))
+                offset += 10
+                guard offset + rdlen <= raw.count else { break }
+
+                if type == 1, rdlen == 4 {  // A
+                    let ip = "\(raw[offset]).\(raw[offset + 1]).\(raw[offset + 2]).\(raw[offset + 3])"
+                    out.append(Answer(name: name, ip: ip, ttl: ttl))
+                }
+                offset += rdlen
+            }
+            return out
         }
-        return out
+    }
+
+    /// 零分配判断响应的 A 记录中是否包含 `198.18.0.0/16` 假 IP 段地址。
+    static func containsFakeIPv4Answer(_ data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard raw.count >= 12 else { return false }
+            let qdcount = Int(be16Raw(raw, 4))
+            let ancount = Int(be16Raw(raw, 6))
+            guard ancount > 0 else { return false }
+
+            var offset = 12
+            for _ in 0..<qdcount {
+                guard skipNameRaw(raw, &offset) else { return false }
+                offset += 4
+                guard offset <= raw.count else { return false }
+            }
+            for _ in 0..<ancount {
+                guard skipNameRaw(raw, &offset) else { break }
+                guard offset + 10 <= raw.count else { break }
+                let type = be16Raw(raw, offset)
+                let rdlen = Int(be16Raw(raw, offset + 8))
+                offset += 10
+                guard offset + rdlen <= raw.count else { break }
+                if type == 1, rdlen == 4, raw[offset] == 198, raw[offset + 1] == 18 {
+                    return true
+                }
+                offset += rdlen
+            }
+            return false
+        }
     }
 
     /// 响应里的返回码（RCODE）。0 = NOERROR，3 = NXDOMAIN。
     static func responseCode(_ data: Data) -> UInt8? {
         guard data.count >= 12 else { return nil }
-        return data[3] & 0x0F
+        return data[data.startIndex + 3] & 0x0F
     }
 
-    /// 把响应改写为「指定 IP 的 A 记录」。
+    /// 把响应改写为「指定 IP 的 A 记录」（单次 `Data(count:)` 分配，零中间数组）。
     ///
     /// 用于 fake-IP：把上游返回的任何 A 记录替换成我们分配的假地址。
     /// 做法是保留原报文前半部分（头 + 问题），然后重写答案区——
@@ -89,36 +124,39 @@ enum DnsMessage {
     /// - Parameter ttl: 假 IP 的 TTL。给短一些（如 60s），
     ///   让应用较快重新查询，映射表回收更及时。
     static func rewriteARecord(_ query: Data, ip: String, ttl: UInt32 = 60) -> Data? {
-        guard query.count >= 12, be16(query, 4) == 1 else { return nil }
         guard let octets = ipv4Octets(ip) else { return nil }
-
-        // 头：把 QR 置 1（响应）、ANCOUNT 置 1
-        var out = Array(query[0..<12])
-        out[2] |= 0x80          // QR = 1 (response)
-        out[2] &= 0xFB          // 保持 RD，清掉 TC
-        out[3] = (out[3] & 0xF0) | 0x00   // RCODE = 0 (NOERROR)
-        out[6] = 0x00; out[7] = 0x01      // ANCOUNT = 1
-        out[8] = 0; out[9] = 0            // NSCOUNT
-        out[10] = 0; out[11] = 0          // ARCOUNT
-
-        // 问题区原样复制
-        var offset = 12
-        guard readName(query, &offset) != nil, offset + 4 <= query.count else { return nil }
-        out.append(contentsOf: query[12..<(offset + 4)])
-        let questionEnd = out.count
-
-        // 答案：指向问题的名字指针（0xC00C），TYPE=A，CLASS=IN
-        out.append(contentsOf: [0xC0, 0x0C])
-        out.append(contentsOf: [0x00, 0x01])          // TYPE = A
-        out.append(contentsOf: [0x00, 0x01])          // CLASS = IN
-        let t = ttl
-        out.append(contentsOf: [UInt8(t >> 24), UInt8((t >> 16) & 0xFF),
-                                UInt8((t >> 8) & 0xFF), UInt8(t & 0xFF)])
-        out.append(contentsOf: [0x00, 0x04])          // RDLENGTH = 4
-        out.append(contentsOf: octets)
-
-        _ = questionEnd
-        return Data(out)
+        return query.withUnsafeBytes { raw -> Data? in
+            guard raw.count >= 12, be16Raw(raw, 4) == 1 else { return nil }
+            var offset = 12
+            guard skipNameRaw(raw, &offset), offset + 4 <= raw.count else { return nil }
+            let qEnd = offset + 4
+            let totalLen = qEnd + 16
+            var out = Data(count: totalLen)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                memcpy(dst, src, qEnd)
+                dst[2] = (dst[2] | 0x80) & 0xFB     // QR = 1, TC = 0
+                dst[3] = dst[3] & 0xF0              // RCODE = 0 (NOERROR)
+                dst[6] = 0x00; dst[7] = 0x01        // ANCOUNT = 1
+                dst[8] = 0; dst[9] = 0              // NSCOUNT = 0
+                dst[10] = 0; dst[11] = 0            // ARCOUNT = 0
+                // 答案：名字指针 0xC00C, TYPE=A, CLASS=IN, TTL, RDLENGTH=4, RDATA
+                dst[qEnd] = 0xC0; dst[qEnd + 1] = 0x0C
+                dst[qEnd + 2] = 0x00; dst[qEnd + 3] = 0x01
+                dst[qEnd + 4] = 0x00; dst[qEnd + 5] = 0x01
+                dst[qEnd + 6] = UInt8((ttl >> 24) & 0xFF)
+                dst[qEnd + 7] = UInt8((ttl >> 16) & 0xFF)
+                dst[qEnd + 8] = UInt8((ttl >> 8) & 0xFF)
+                dst[qEnd + 9] = UInt8(ttl & 0xFF)
+                dst[qEnd + 10] = 0x00; dst[qEnd + 11] = 0x04
+                dst[qEnd + 12] = octets[0]
+                dst[qEnd + 13] = octets[1]
+                dst[qEnd + 14] = octets[2]
+                dst[qEnd + 15] = octets[3]
+            }
+            return out
+        }
     }
 
     /// 构造一个 SERVFAIL 响应（上游查不到 / 超时时用）。
@@ -127,58 +165,91 @@ enum DnsMessage {
     /// 量级，期间所有依赖解析的连接都会卡住，观感就是「网断了」。
     /// SERVFAIL 让应用立刻知道这次失败、可以立即重试或走备用。
     static func servfail(query: Data) -> Data? {
-        guard query.count >= 12 else { return nil }
-        var out = Array(query[0..<12])
-        out[2] |= 0x80                        // QR = 1
-        out[3] = (out[3] & 0xF0) | 0x02       // RCODE = 2 (SERVFAIL)
-        out[6] = 0; out[7] = 0                // ANCOUNT
-        out[8] = 0; out[9] = 0                // NSCOUNT
-        out[10] = 0; out[11] = 0              // ARCOUNT
-
-        // 保留问题区
-        var offset = 12
-        guard readName(query, &offset) != nil, offset + 4 <= query.count else {
-            return Data(out)
+        query.withUnsafeBytes { raw -> Data? in
+            guard raw.count >= 12 else { return nil }
+            var offset = 12
+            let copyLen: Int
+            if skipNameRaw(raw, &offset), offset + 4 <= raw.count {
+                copyLen = offset + 4
+            } else {
+                copyLen = 12
+            }
+            var out = Data(count: copyLen)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let src = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                memcpy(dst, src, copyLen)
+                dst[2] |= 0x80
+                dst[3] = (dst[3] & 0xF0) | 0x02     // RCODE = 2 (SERVFAIL)
+                dst[6] = 0; dst[7] = 0
+                dst[8] = 0; dst[9] = 0
+                dst[10] = 0; dst[11] = 0
+            }
+            return out
         }
-        out.append(contentsOf: query[12..<(offset + 4)])
-        return Data(out)
     }
 
     /// 构造一个 A 查询报文
     static func buildQuery(_ domain: String) -> Data {
-        var d = Data([0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00])
+        var d = Data(capacity: 18 + domain.utf8.count)
+        d.append(contentsOf: [0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
         for label in domain.split(separator: ".") {
-            d.append(UInt8(label.count))
-            d.append(contentsOf: Array(label.utf8))
+            d.append(UInt8(label.utf8.count))
+            d.append(contentsOf: label.utf8)
         }
         d.append(0)
-        d.append(contentsOf: [0x00,0x01, 0x00,0x01])
+        d.append(contentsOf: [0x00, 0x01, 0x00, 0x01])
         return d
     }
 
     // MARK: - 工具
 
-    /// 读取（可能带压缩指针的）域名。
-    /// 指针实现见 RFC 1035 4.1.4：高两位为 11 时表示偏移。
-    static func readName(_ data: Data, _ offset: inout Int) -> String? {
-        var labels: [String] = []
+    /// 零分配跳过压缩/非压缩域名，仅推进 `offset`。
+    @inline(__always)
+    private static func skipNameRaw(_ raw: UnsafeRawBufferPointer, _ offset: inout Int) -> Bool {
+        var cursor = offset
+        var guardCount = 0
+        while cursor < raw.count {
+            guardCount += 1
+            if guardCount > 128 { return false }
+            let len = raw[cursor]
+            if len == 0 {
+                offset = cursor + 1
+                return true
+            }
+            if (len & 0xC0) == 0xC0 {
+                guard cursor + 1 < raw.count else { return false }
+                offset = cursor + 2
+                return true
+            }
+            let n = Int(len)
+            guard cursor + 1 + n <= raw.count else { return false }
+            cursor += 1 + n
+        }
+        return false
+    }
+
+    /// 单次构造结果 `String` 读取域名（支持压缩指针，避免多 label 中间 String 数组分配）。
+    private static func readNameRaw(_ raw: UnsafeRawBufferPointer, _ offset: inout Int) -> String? {
+        var buf: [UInt8] = []
+        buf.reserveCapacity(64)
         var jumped = false
         var cursor = offset
         var guardCount = 0
 
-        while cursor < data.count {
+        while cursor < raw.count {
             guardCount += 1
             if guardCount > 128 { return nil }   // 防环
 
-            let len = data[cursor]
+            let len = raw[cursor]
             if len == 0 {
                 cursor += 1
                 if !jumped { offset = cursor }
-                return labels.isEmpty ? "" : labels.joined(separator: ".")
+                return buf.isEmpty ? "" : String(decoding: buf, as: UTF8.self)
             }
             if len & 0xC0 == 0xC0 {
-                guard cursor + 1 < data.count else { return nil }
-                let ptr = (Int(len & 0x3F) << 8) | Int(data[cursor + 1])
+                guard cursor + 1 < raw.count else { return nil }
+                let ptr = (Int(len & 0x3F) << 8) | Int(raw[cursor + 1])
                 if !jumped {
                     offset = cursor + 2
                     jumped = true
@@ -187,23 +258,47 @@ enum DnsMessage {
                 continue
             }
             let n = Int(len)
-            guard cursor + 1 + n <= data.count else { return nil }
-            let label = String(decoding: data[(cursor + 1)..<(cursor + 1 + n)], as: UTF8.self)
-            labels.append(label)
-            cursor += 1 + n
+            guard cursor + 1 + n <= raw.count else { return nil }
+            if !buf.isEmpty { buf.append(0x2E) } // '.'
+            let start = cursor + 1
+            for i in 0..<n { buf.append(raw[start + i]) }
+            cursor = start + n
         }
         return nil
     }
 
+    @inline(__always)
+    private static func be16Raw(_ raw: UnsafeRawBufferPointer, _ i: Int) -> UInt16 {
+        guard i + 1 < raw.count else { return 0 }
+        return (UInt16(raw[i]) << 8) | UInt16(raw[i + 1])
+    }
+
+    @inline(__always)
+    private static func be32Raw(_ raw: UnsafeRawBufferPointer, _ i: Int) -> UInt32 {
+        guard i + 3 < raw.count else { return 0 }
+        return (UInt32(raw[i]) << 24) | (UInt32(raw[i + 1]) << 16)
+             | (UInt32(raw[i + 2]) << 8) | UInt32(raw[i + 3])
+    }
+
+    /// 读取（可能带压缩指针的）域名。
+    /// 指针实现见 RFC 1035 4.1.4：高两位为 11 时表示偏移。
+    static func readName(_ data: Data, _ offset: inout Int) -> String? {
+        data.withUnsafeBytes { raw in
+            readNameRaw(raw, &offset)
+        }
+    }
+
     static func be16(_ data: Data, _ i: Int) -> UInt16 {
         guard i + 1 < data.count else { return 0 }
-        return (UInt16(data[i]) << 8) | UInt16(data[i + 1])
+        let base = data.startIndex + i
+        return (UInt16(data[base]) << 8) | UInt16(data[base + 1])
     }
 
     static func be32(_ data: Data, _ i: Int) -> UInt32 {
         guard i + 3 < data.count else { return 0 }
-        return (UInt32(data[i]) << 24) | (UInt32(data[i+1]) << 16)
-             | (UInt32(data[i+2]) << 8) | UInt32(data[i+3])
+        let base = data.startIndex + i
+        return (UInt32(data[base]) << 24) | (UInt32(data[base + 1]) << 16)
+             | (UInt32(data[base + 2]) << 8) | UInt32(data[base + 3])
     }
 
     static func ipv4Octets(_ s: String) -> [UInt8]? {

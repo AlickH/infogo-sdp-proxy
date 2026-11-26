@@ -68,27 +68,27 @@ final class FakeIPPool: @unchecked Sendable {
 
         let base = Self.baseOffset
         let capacity = Self.capacity
+        var assignedU32: UInt32?
         var assigned: String?
         for i in 0..<capacity {
             let idx = (cursor &+ i) % capacity
-            let ipU32 = base &+ idx
-            let candidate = "198.18.\((ipU32 >> 8) & 0xFF).\(ipU32 & 0xFF)"
-            if byFakeIP[candidate] == nil {
+            let ipLow16 = base &+ idx
+            let netOrder = (0xC612_0000 | ipLow16).bigEndian
+            if byFakeIPv4[netOrder] == nil {
                 cursor = (idx &+ 1) % capacity
-                assigned = candidate
+                assignedU32 = netOrder
+                assigned = "198.18.\((ipLow16 >> 8) & 0xFF).\(ipLow16 & 0xFF)"
                 break
             }
         }
-        guard let assigned else {
+        guard let assigned, let assignedU32 else {
             Diag.log("dns", "假 IP 池已满，拒绝为 \(key) 分配（不回收活跃地址）")
             return nil
         }
 
         byDomain[key] = assigned
         byFakeIP[assigned] = (key, [], Date().addingTimeInterval(ttl))
-        if let u32 = IPPrefix.parseIP(assigned) {
-            byFakeIPv4[u32] = (key, [], nil)
-        }
+        byFakeIPv4[assignedU32] = (key, [], nil)
         // 80% 时提前告警：池满后新域名只能 SERVFAIL，用户会看到「部分站点
         // 打不开」，日志里必须有一条可追溯的记录。
         if !warnedUsage, byFakeIP.count * 5 >= Int(Self.capacity) * 4 {
@@ -253,8 +253,11 @@ final class FakeIPPool: @unchecked Sendable {
 ///     PacketDispatcher 注入 GeoIPStore；数据库不可用时该规则关闭）。
 struct DNSFallbackFilter: Sendable {
     var domains: [String] = []
+    private var domainSet: Set<String> = []
     var cidrs: [IPPrefix] = []
     var geoip: Bool = false
+
+    private static let dotSet = CharacterSet(charactersIn: ".")
 
     static func make(geoip: Bool, cidrs: [String], domains: [String])
         -> (filter: DNSFallbackFilter, issues: [String]) {
@@ -262,8 +265,9 @@ struct DNSFallbackFilter: Sendable {
         var issues: [String] = []
         filter.geoip = geoip
         filter.domains = domains.map {
-            $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            $0.lowercased().trimmingCharacters(in: dotSet)
         }.filter { !$0.isEmpty }
+        filter.domainSet = Set(filter.domains)
         for raw in cidrs {
             let text = raw.trimmingCharacters(in: .whitespaces)
             guard let prefix = IPPrefix(cidr: text) else {
@@ -276,14 +280,43 @@ struct DNSFallbackFilter: Sendable {
     }
 
     func matchesDomain(_ domain: String) -> Bool {
-        let name = domain.lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        return domains.contains { name == $0 || name.hasSuffix("." + $0) }
+        guard !domainSet.isEmpty else { return false }
+        let name = Self.normalizeDomain(domain)
+        if domainSet.contains(name) { return true }
+        let utf8 = name.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            if utf8[idx] == 0x2E { // '.'
+                let next = utf8.index(after: idx)
+                if next < end, domainSet.contains(String(name[next...])) {
+                    return true
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
     }
 
     func contains(ip: String) -> Bool {
         guard let value = IPPrefix.parseIP(ip) else { return false }
         return cidrs.contains { $0.contains(value) }
+    }
+
+    fileprivate static func normalizeDomain(_ domain: String) -> String {
+        let utf8 = domain.utf8
+        guard let first = utf8.first, let last = utf8.last else { return domain }
+        if first != 0x2E && last != 0x2E {
+            var clean = true
+            for b in utf8 {
+                if b >= 0x80 || (b >= 0x41 && b <= 0x5A) {
+                    clean = false
+                    break
+                }
+            }
+            if clean { return domain }
+        }
+        return domain.lowercased().trimmingCharacters(in: dotSet)
     }
 }
 
@@ -299,10 +332,12 @@ struct DNSPolicy: Sendable {
     }
 
     let rules: [Rule]
+    private let bySuffix: [String: [String]]
 
     static func parse(_ lines: [String]) -> (policy: DNSPolicy, issues: [String]) {
         var merged: [String: [String]] = [:]
         var issues: [String] = []
+        let dotSet = CharacterSet(charactersIn: ".")
         for raw in lines {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#") else { continue }
@@ -313,7 +348,7 @@ struct DNSPolicy: Sendable {
                 continue
             }
             let suffix = String(line[..<split]).lowercased()
-                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                .trimmingCharacters(in: dotSet)
             guard !suffix.isEmpty else {
                 issues.append("策略域名后缀为空：\(line)")
                 continue
@@ -331,17 +366,26 @@ struct DNSPolicy: Sendable {
         }
         let rules = merged.map { Rule(suffix: $0.key, servers: $0.value) }
             .sorted { $0.suffix.count > $1.suffix.count }
-        return (DNSPolicy(rules: rules), issues)
+        return (DNSPolicy(rules: rules, bySuffix: merged), issues)
     }
 
     /// 最长后缀命中；没有命中返回 nil（调用方用默认上游）。
+    /// 从完整域名起逐级剥离最左标签查哈希表，首次命中即为最长后缀（O(labels)）。
     func servers(for domain: String) -> [String]? {
-        let name = domain.lowercased()
-            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-        for rule in rules {
-            if name == rule.suffix || name.hasSuffix("." + rule.suffix) {
-                return rule.servers
+        guard !bySuffix.isEmpty else { return nil }
+        let name = DNSFallbackFilter.normalizeDomain(domain)
+        if let hit = bySuffix[name] { return hit }
+        let utf8 = name.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            if utf8[idx] == 0x2E { // '.'
+                let next = utf8.index(after: idx)
+                if next < end, let hit = bySuffix[String(name[next...])] {
+                    return hit
+                }
             }
+            idx = utf8.index(after: idx)
         }
         return nil
     }
@@ -865,11 +909,9 @@ final class DnsProxy {
         }
     }
 
-    /// 应答里是否含本机假 IP 池的地址（198.18.0.0/16）。
+    /// 应答里是否含本机假 IP 池的地址（198.18.0.0/16，零 String 分配）。
     private static func containsFakeAddress(_ response: Data) -> Bool {
-        DnsMessage.parseAnswers(response).contains {
-            $0.ip.hasPrefix(FakeIPPool.networkPrefix)
-        }
+        DnsMessage.containsFakeIPv4Answer(response)
     }
 
     private final class DoHState: @unchecked Sendable {

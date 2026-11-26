@@ -30,6 +30,7 @@ final class H2UpstreamStream: @unchecked Sendable {
     private var sendFinished = false
 
     private var responseBuffer = Data()
+    private var responseOffset = 0
     private var responseFinished = false
     private var responseError: Error?
     private var waiters: [CheckedContinuation<Data?, Error>] = []
@@ -268,15 +269,23 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
     }
 
-    /// 同步取缓冲区；wait 表示需要挂起。
+    /// 同步取缓冲区（O(1) 游标推进，消除大响应每块 `removeFirst` 的 O(N) 内存搬移）。
     private func take(_ max: Int) throws -> ReceiveStep {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { throw error }
-        if !responseBuffer.isEmpty {
-            let take = min(max, responseBuffer.count)
-            let out = Data(responseBuffer.prefix(take))
-            responseBuffer.removeFirst(take)
+        let unread = responseBuffer.count - responseOffset
+        if unread > 0 {
+            if max >= unread && responseOffset == 0 {
+                let out = responseBuffer
+                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+                return .data(out)
+            }
+            let take = min(max, unread)
+            let start = responseBuffer.startIndex + responseOffset
+            let out = Data(responseBuffer[start..<(start + take)])
+            responseOffset += take
+            compactResponseLocked()
             return .data(out)
         }
         return responseFinished ? .eof : .wait
@@ -287,14 +296,33 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let error = responseError { return .error(error) }
-        if !responseBuffer.isEmpty {
-            let out = responseBuffer
-            responseBuffer.removeAll()
+        let unread = responseBuffer.count - responseOffset
+        if unread > 0 {
+            let out: Data
+            if responseOffset == 0 {
+                out = responseBuffer
+            } else {
+                out = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+            }
+            responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+            responseOffset = 0
             return .data(out)
         }
         if responseFinished { return .eof }
         waiters.append(continuation)
         return .wait
+    }
+
+    @inline(__always)
+    private func compactResponseLocked() {
+        let unread = responseBuffer.count - responseOffset
+        if unread == 0 {
+            responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+            responseOffset = 0
+        } else if responseOffset >= 64 * 1024 && responseOffset * 2 >= responseBuffer.count {
+            responseBuffer = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+            responseOffset = 0
+        }
     }
 
     private func receiveHeaders(_ fields: [(String, String)]) {
@@ -338,6 +366,8 @@ final class H2UpstreamStream: @unchecked Sendable {
         if bodyForbidden { receiveFinish() }
     }
 
+    private static let crlfBytes: [UInt8] = [0x0D, 0x0A]
+
     private func receiveBody(_ data: Data) {
         lock.lock()
         var payload = data
@@ -355,9 +385,12 @@ final class H2UpstreamStream: @unchecked Sendable {
         }
         let framed: Data
         if responseChunked {
-            var out = Data("\(String(payload.count, radix: 16))\r\n".utf8)
+            let hex = String(payload.count, radix: 16)
+            var out = Data(capacity: hex.utf8.count + 4 + payload.count)
+            out.append(contentsOf: hex.utf8)
+            out.append(contentsOf: Self.crlfBytes)
             out.append(payload)
-            out.append(Data("\r\n".utf8))
+            out.append(contentsOf: Self.crlfBytes)
             framed = out
         } else {
             framed = payload
@@ -383,16 +416,30 @@ final class H2UpstreamStream: @unchecked Sendable {
         responseFinished = true
         let waiters = self.waiters
         self.waiters = []
-        if !tail.isEmpty { responseBuffer.append(tail) }
+        if !tail.isEmpty {
+            if responseBuffer.count == responseOffset {
+                responseBuffer = tail
+                responseOffset = 0
+            } else {
+                responseBuffer.append(tail)
+            }
+        }
         lock.unlock()
         // 先把手上的缓冲区发给等待者，剩下的按 EOF 结束。
         var index = 0
         while index < waiters.count {
             lock.lock()
-            if !responseBuffer.isEmpty {
+            let unread = responseBuffer.count - responseOffset
+            if unread > 0 {
                 let waiter = waiters[index]
-                let data = responseBuffer
-                responseBuffer.removeAll()
+                let data: Data
+                if responseOffset == 0 {
+                    data = responseBuffer
+                } else {
+                    data = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+                }
+                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+                responseOffset = 0
                 lock.unlock()
                 waiter.resume(returning: data)
             } else {
@@ -423,6 +470,9 @@ final class H2UpstreamStream: @unchecked Sendable {
         lock.lock()
         if !waiters.isEmpty {
             waiter = waiters.removeFirst()
+        } else if responseBuffer.count == responseOffset {
+            responseBuffer = data
+            responseOffset = 0
         } else {
             responseBuffer.append(data)
         }
@@ -431,33 +481,59 @@ final class H2UpstreamStream: @unchecked Sendable {
     }
 }
 
-/// h1 chunked 请求体解码（支持扩展，结束块后要求有 trailers 的终止空行）。
+/// h1 chunked 请求体解码（O(1) 游标推进，支持扩展，结束块后要求有 trailers 的终止空行）。
 private struct ChunkedBodyDecoder {
+    private static let crlf = Data([13, 10])
+    private static let crlf2 = Data([13, 10, 13, 10])
+
     private var buffer = Data()
+    private var offset = 0
     private(set) var done = false
 
     mutating func feed(_ data: Data) -> ([Data], String?) {
-        buffer.append(data)
+        if !data.isEmpty {
+            if buffer.count == offset {
+                buffer = data
+                offset = 0
+            } else {
+                buffer.append(data)
+            }
+        }
         var chunks: [Data] = []
         while !done {
-            guard let lineEnd = buffer.range(of: Data("\r\n".utf8)) else { break }
-            let line = String(data: buffer[..<lineEnd.lowerBound], encoding: .utf8) ?? ""
-            buffer.removeSubrange(..<lineEnd.upperBound)
+            let start = buffer.startIndex + offset
+            let slice = buffer[start..<buffer.endIndex]
+            guard let lineEnd = slice.range(of: Self.crlf) else { break }
+            let line = String(decoding: slice[..<lineEnd.lowerBound], as: UTF8.self)
             let sizePart = line.split(separator: ";").first ?? ""
             guard let size = Int(sizePart.trimmingCharacters(in: .whitespaces), radix: 16)
             else { return (chunks, "chunk size") }
+            let afterHeader = buffer.distance(from: buffer.startIndex, to: lineEnd.upperBound)
             if size == 0 {
-                if buffer.range(of: Data("\r\n\r\n".utf8)) != nil
-                    || buffer == Data([13, 10]) {
+                let tailSlice = buffer[(buffer.startIndex + afterHeader)..<buffer.endIndex]
+                if tailSlice.range(of: Self.crlf2) != nil || tailSlice == Self.crlf {
+                    offset = buffer.count
                     done = true
+                } else {
+                    offset = afterHeader
                 }
                 break
             }
-            guard buffer.count >= size + 2 else { break }
-            chunks.append(Data(buffer.prefix(size)))
-            buffer.removeFirst(size)
-            guard buffer.prefix(2) == Data([13, 10]) else { return (chunks, "chunk CRLF") }
-            buffer.removeFirst(2)
+            guard buffer.count - afterHeader >= size + 2 else { break }
+            let bodyStart = buffer.startIndex + afterHeader
+            let bodyEnd = bodyStart + size
+            guard buffer[bodyEnd] == 13 && buffer[bodyEnd + 1] == 10 else {
+                return (chunks, "chunk CRLF")
+            }
+            chunks.append(Data(buffer[bodyStart..<bodyEnd]))
+            offset = afterHeader + size + 2
+        }
+        if offset == buffer.count {
+            buffer.removeAll(keepingCapacity: buffer.count <= 64 * 1024)
+            offset = 0
+        } else if offset >= 64 * 1024 && offset * 2 >= buffer.count {
+            buffer = Data(buffer[(buffer.startIndex + offset)...])
+            offset = 0
         }
         return (chunks, nil)
     }

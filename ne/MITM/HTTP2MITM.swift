@@ -193,6 +193,7 @@ final class H2ServerConnection: @unchecked Sendable {
         ]))
 
         var buffer = Data()
+        var bufferOffset = 0
         var prefaceChecked = false
         var pendingHeaderBlock = Data()
         var pendingHeaderStream: UInt32 = 0
@@ -205,34 +206,61 @@ final class H2ServerConnection: @unchecked Sendable {
             for stream in active.values { stream.cancel() }
         }
 
+        @inline(__always)
+        func compactBufferIfNeeded() {
+            let unread = buffer.count - bufferOffset
+            if unread == 0 {
+                buffer.removeAll(keepingCapacity: buffer.count <= 64 * 1024)
+                bufferOffset = 0
+            } else if bufferOffset >= 64 * 1024 && bufferOffset * 2 >= buffer.count {
+                buffer = Data(buffer[(buffer.startIndex + bufferOffset)...])
+                bufferOffset = 0
+            }
+        }
+
         while true {
             if !prefaceChecked {
-                while buffer.count < Self.preface.count {
+                while buffer.count - bufferOffset < Self.preface.count {
                     guard let data = try? await client.receive(16 * 1024) else {
                         return true
                     }
-                    buffer.append(data)
+                    if buffer.count == bufferOffset {
+                        buffer = data
+                        bufferOffset = 0
+                    } else {
+                        buffer.append(data)
+                    }
                 }
-                guard buffer.prefix(Self.preface.count) == Self.preface else {
+                let pStart = buffer.startIndex + bufferOffset
+                guard buffer[pStart..<(pStart + Self.preface.count)] == Self.preface else {
                     log("h2 预置字符串不匹配")
                     return false
                 }
-                buffer.removeFirst(Self.preface.count)
+                bufferOffset += Self.preface.count
                 prefaceChecked = true
             }
-            // 至少要有 9 字节帧头才能继续解析
-            while buffer.count >= 9 {
-                let bytes = [UInt8](buffer.prefix(9))
-                let length = (Int(bytes[0]) << 16) | (Int(bytes[1]) << 8) | Int(bytes[2])
-                guard buffer.count >= 9 + length else { break }
-                let type = bytes[3]
-                let flags = bytes[4]
-                let streamID = (UInt32(bytes[5] & 0x7f) << 24)
-                    | (UInt32(bytes[6]) << 16) | (UInt32(bytes[7]) << 8)
-                    | UInt32(bytes[8])
-                let payloadStart = buffer.startIndex + 9
+            // 至少要有 9 字节帧头才能继续解析（O(1) 游标推进，零 `[UInt8]` 头分配与 O(N) removeFirst）
+            while buffer.count - bufferOffset >= 9 {
+                let header: (length: Int, type: UInt8, flags: UInt8, streamID: UInt32) = buffer.withUnsafeBytes { raw in
+                    let base = bufferOffset
+                    let len = (Int(raw[base]) << 16) | (Int(raw[base + 1]) << 8) | Int(raw[base + 2])
+                    let t = raw[base + 3]
+                    let f = raw[base + 4]
+                    let sid = (UInt32(raw[base + 5] & 0x7f) << 24)
+                        | (UInt32(raw[base + 6]) << 16)
+                        | (UInt32(raw[base + 7]) << 8)
+                        | UInt32(raw[base + 8])
+                    return (len, t, f, sid)
+                }
+                let length = header.length
+                guard buffer.count - bufferOffset >= 9 + length else { break }
+                let type = header.type
+                let flags = header.flags
+                let streamID = header.streamID
+                let payloadStart = buffer.startIndex + bufferOffset + 9
                 let payload = Data(buffer[payloadStart..<(payloadStart + length)])
-                buffer.removeFirst(9 + length)
+                bufferOffset += 9 + length
+                compactBufferIfNeeded()
 
                 switch type {
                 case H2FrameType.settings:
@@ -301,7 +329,12 @@ final class H2ServerConnection: @unchecked Sendable {
             guard let data = try? await client.receive(64 * 1024) else {
                 return true   // 客户端关闭
             }
-            buffer.append(data)
+            if buffer.count == bufferOffset {
+                buffer = data
+                bufferOffset = 0
+            } else {
+                buffer.append(data)
+            }
         }
     }
 
@@ -520,14 +553,18 @@ final class H2ServerStream: @unchecked Sendable {
     private(set) var authority: String?
     var sendWindow: Int
 
-    /// 响应编码状态
+    /// 响应编码状态（O(1) 读游标 + 阈值压缩，消除 chunked 解帧每块 removeFirst 的 O(N) 搬移）
     private var responseBuffer = Data()
+    private var responseOffset = 0
     private var responseEnded = false
     private var responseHeadSent = false
     private var responseChunked = false
     private var chunkState = 0        // 0=size 1=data 2=crlf 3=trailers
     private var chunkRemaining = 0
     private var waitingForWindow: CheckedContinuation<Void, Never>?
+
+    private static let crlf = Data([13, 10])
+    private static let endOfHeaders = Data([13, 10, 13, 10])
 
     init(id: UInt32, connection: H2ServerConnection) {
         self.id = id
@@ -626,8 +663,27 @@ final class H2ServerStream: @unchecked Sendable {
 
     // MARK: - 响应编码
 
+    @inline(__always)
+    private func compactResponseLocked() {
+        let unread = responseBuffer.count - responseOffset
+        if unread == 0 {
+            responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+            responseOffset = 0
+        } else if responseOffset >= 64 * 1024 && responseOffset * 2 >= responseBuffer.count {
+            responseBuffer = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+            responseOffset = 0
+        }
+    }
+
     private func consumeResponseBytes(_ data: Data) async throws {
-        lock.withH2Lock { responseBuffer.append(data) }
+        lock.withH2Lock {
+            if responseBuffer.count == responseOffset {
+                responseBuffer = data
+                responseOffset = 0
+            } else {
+                responseBuffer.append(data)
+            }
+        }
         await pumpResponse()
     }
 
@@ -645,8 +701,15 @@ final class H2ServerStream: @unchecked Sendable {
     /// 解析响应头（可能多轮），头解析完后把 body 推成 DATA。
     private func pumpResponse() async {
         while true {
-            let (snapshot, headSent) = lock.withH2Lock {
-                (responseBuffer, responseHeadSent)
+            let (snapshot, headSent) = lock.withH2Lock { () -> (Data, Bool) in
+                if responseHeadSent { return (Data(), true) }
+                let slice: Data
+                if responseOffset == 0 {
+                    slice = responseBuffer
+                } else {
+                    slice = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+                }
+                return (slice, false)
             }
             if headSent {
                 await flushBody(final: false)
@@ -662,14 +725,18 @@ final class H2ServerStream: @unchecked Sendable {
             case .response(let head):
                 // 1xx（含 100）：先发 informational HEADERS，继续等最终响应。
                 if head.status >= 100 && head.status < 200 && head.status != 101 {
-                    lock.withH2Lock { responseBuffer.removeFirst(head.headLength) }
+                    lock.withH2Lock {
+                        responseOffset += head.headLength
+                        compactResponseLocked()
+                    }
                     await connection?.sendResponseHead(streamID: id, headers: [
                         (":status", String(head.status)),
                     ])
                     continue
                 }
                 lock.withH2Lock {
-                    responseBuffer.removeFirst(head.headLength)
+                    responseOffset += head.headLength
+                    compactResponseLocked()
                     responseHeadSent = true
                     responseChunked = head.value("Transfer-Encoding")?
                         .lowercased().contains("chunked") == true
@@ -691,26 +758,28 @@ final class H2ServerStream: @unchecked Sendable {
         }
     }
 
-    /// 在持锁状态下从 responseBuffer 里解出 chunked body。
-    ///
-    /// 不用「带内部缓冲的解析器」：那样每次传快照会重复喂字节，导致
-    /// `removeFirst` 越界（实测 SIGTRAP）。这里直接就地消费缓冲区。
+    /// 在持锁状态下从 responseBuffer 里解出 chunked body（O(1) 游标推进，零头部移位）。
     private func takeChunkedBodyLocked() -> (Data, Bool) {
         var out = Data()
-        let crlf = Data([13, 10])
         loop: while true {
+            let unread = responseBuffer.count - responseOffset
+            let curStart = responseBuffer.startIndex + responseOffset
             switch chunkState {
             case 0:
-                guard let range = responseBuffer.firstRange(of: crlf) else { break loop }
-                let line = String(decoding: responseBuffer[..<range.lowerBound],
+                guard unread > 0,
+                      let range = responseBuffer[curStart..<responseBuffer.endIndex]
+                        .firstRange(of: Self.crlf) else { break loop }
+                let line = String(decoding: responseBuffer[curStart..<range.lowerBound],
                                   as: UTF8.self)
                 let sizeText = line.split(separator: ";").first.map(String.init) ?? line
                 guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces),
                                      radix: 16) else {
                     chunkState = 3
+                    compactResponseLocked()
                     return (out, true)
                 }
-                responseBuffer.removeSubrange(..<range.upperBound)
+                responseOffset = responseBuffer.distance(from: responseBuffer.startIndex,
+                                                         to: range.upperBound)
                 if size == 0 {
                     chunkState = 3
                 } else {
@@ -718,24 +787,27 @@ final class H2ServerStream: @unchecked Sendable {
                     chunkState = 1
                 }
             case 1:
-                if responseBuffer.isEmpty { break loop }
-                let take = min(chunkRemaining, responseBuffer.count)
-                out.append(responseBuffer.prefix(take))
-                responseBuffer.removeFirst(take)
+                if unread == 0 { break loop }
+                let take = min(chunkRemaining, unread)
+                out.append(responseBuffer[curStart..<(curStart + take)])
+                responseOffset += take
                 chunkRemaining -= take
                 if chunkRemaining == 0 { chunkState = 2 }
             case 2:
-                guard responseBuffer.count >= 2 else { break loop }
-                responseBuffer.removeFirst(2)
+                guard unread >= 2 else { break loop }
+                responseOffset += 2
                 chunkState = 0
             case 3:
-                let endOfHeaders = Data([13, 10, 13, 10])
-                if let range = responseBuffer.firstRange(of: endOfHeaders) {
-                    responseBuffer.removeSubrange(..<range.upperBound)
+                let slice = responseBuffer[curStart..<responseBuffer.endIndex]
+                if let range = slice.firstRange(of: Self.endOfHeaders) {
+                    responseOffset = responseBuffer.distance(from: responseBuffer.startIndex,
+                                                             to: range.upperBound)
+                    compactResponseLocked()
                     return (out, true)
                 }
-                if responseBuffer.count >= 2, responseBuffer.prefix(2) == crlf {
-                    responseBuffer.removeFirst(2)
+                if unread >= 2, responseBuffer[curStart] == 13, responseBuffer[curStart + 1] == 10 {
+                    responseOffset += 2
+                    compactResponseLocked()
                     return (out, true)
                 }
                 break loop
@@ -743,6 +815,7 @@ final class H2ServerStream: @unchecked Sendable {
                 break loop
             }
         }
+        compactResponseLocked()
         return (out, false)
     }
 
@@ -773,8 +846,16 @@ final class H2ServerStream: @unchecked Sendable {
             }
 
             let pending = lock.withH2Lock { () -> Data in
-                let value = responseBuffer
-                responseBuffer.removeAll()
+                let unread = responseBuffer.count - responseOffset
+                guard unread > 0 else { return Data() }
+                let value: Data
+                if responseOffset == 0 {
+                    value = responseBuffer
+                } else {
+                    value = Data(responseBuffer[(responseBuffer.startIndex + responseOffset)...])
+                }
+                responseBuffer.removeAll(keepingCapacity: responseBuffer.count <= 64 * 1024)
+                responseOffset = 0
                 return value
             }
             if !pending.isEmpty {
@@ -791,7 +872,7 @@ final class H2ServerStream: @unchecked Sendable {
                 return
             }
             // 非 final：如果期间又来了新字节，继续下一轮；否则返回等下一次调用。
-            let hasMore = lock.withH2Lock { !responseBuffer.isEmpty }
+            let hasMore = lock.withH2Lock { responseBuffer.count > responseOffset }
             if !hasMore { return }
         }
     }

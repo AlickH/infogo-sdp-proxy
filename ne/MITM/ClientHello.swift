@@ -43,39 +43,61 @@ enum ClientHelloParser {
     /// - Parameter input: 从连接起始位置开始、尚未被消费的字节。可以多于一条
     ///   ClientHello（后面跟着应用数据），多余部分忽略。
     static func parse(_ input: Data) -> Result {
-        // 外部可能传切片；统一归一到零基，避免按下标读时读到原包偏移。
+        guard !input.isEmpty else { return .needMore }
+
+        // TLS record 头固定 5 字节（用 withUnsafeBytes 直接支持非零 startIndex 切片）。
+        let fastCheck: (ver: UInt16, firstLen: Int, isTLS: Bool) = input.withUnsafeBytes { raw in
+            guard raw.count >= 5 else { return (0, -1, true) }
+            guard raw[0] == 0x16, raw[1] == 0x03 else { return (0, 0, false) }
+            let ver = (UInt16(raw[1]) << 8) | UInt16(raw[2])
+            let len = (Int(raw[3]) << 8) | Int(raw[4])
+            return (ver, len, true)
+        }
+        if !fastCheck.isTLS { return .notClientHello }
+        if fastCheck.firstLen < 0 { return .needMore }
+        guard fastCheck.firstLen > 0 else { return .malformed("握手 record 长度为 0") }
+        guard 5 + fastCheck.firstLen <= input.count else { return .needMore }
+
+        // 常见快路径（99.9% 的 ClientHello 落在单条 TLS record 内）：零拷贝直接切片解析。
+        let firstRecStart = input.index(input.startIndex, offsetBy: 5)
+        let firstRecEnd = input.index(firstRecStart, offsetBy: fastCheck.firstLen)
+        let firstRecord = input[firstRecStart..<firstRecEnd]
+        if fastCheck.firstLen >= 4 {
+            let hsType = firstRecord[firstRecord.startIndex]
+            let bodyLength = (Int(firstRecord[firstRecord.startIndex + 1]) << 16)
+                | (Int(firstRecord[firstRecord.startIndex + 2]) << 8)
+                | Int(firstRecord[firstRecord.startIndex + 3])
+            let need = 4 + bodyLength
+            guard need <= maxBuffer else {
+                return .malformed("握手消息过大（\(need) 字节）")
+            }
+            if fastCheck.firstLen >= need {
+                guard hsType == 0x01 else { return .notClientHello }
+                var cursor = BodyCursor(data: firstRecord,
+                                        index: 4,
+                                        end: 4 + bodyLength,
+                                        recordVersion: fastCheck.ver)
+                return parseBody(&cursor)
+            }
+        }
+
+        // 慢路径：ClientHello 跨多个 TLS handshake record，拼接后解析。
         let data = input.startIndex == 0 ? input : Data(input)
-        guard !data.isEmpty else { return .needMore }
-
-        // TLS record 头固定 5 字节。
-        guard data.count >= 5 else { return .needMore }
-        guard data[0] == 0x16 else { return .notClientHello }
-
-        // 版本字段：ClientHello 的第一个 record 通常是 0x03 0x01（TLS 1.0）
-        // 或 0x03 0x03；真实协商版本在 supported_versions 扩展里。
-        guard data[1] == 0x03 else { return .notClientHello }
-
-        // 一条 ClientHello 可能被拆进多个握手 record，先把它们拼起来。
         var handshake = Data()
+        handshake.reserveCapacity(min(maxBuffer, fastCheck.firstLen * 2))
         var offset = 0
         var recordVersion: UInt16 = 0
         while offset + 5 <= data.count {
-            guard data[offset] == 0x16 else {
-                // 后面已经不是握手 record：说明 ClientHello 已经收全，
-                // 继续拼会读到应用数据。
-                break
-            }
+            guard data[offset] == 0x16 else { break }
             guard data[offset + 1] == 0x03 else { break }
             recordVersion = UInt16(data[offset + 1]) << 8 | UInt16(data[offset + 2])
             let length = Int(data[offset + 3]) << 8 | Int(data[offset + 4])
-            // 单个 record 长度为 0 是异常；防止死循环。
             guard length > 0 else { return .malformed("握手 record 长度为 0") }
             let end = offset + 5 + length
             guard end <= data.count else { return .needMore }
             handshake.append(data[(offset + 5)..<end])
             offset = end
 
-            // 握手消息头 4 字节决定总长；够了就不必再拼下一条 record。
             if handshake.count >= 4 {
                 let need = 4 + (Int(handshake[1]) << 16 | Int(handshake[2]) << 8 | Int(handshake[3]))
                 guard need <= maxBuffer else {
@@ -86,8 +108,6 @@ enum ClientHelloParser {
         }
 
         guard handshake.count >= 4 else { return .needMore }
-        // handshake_type = 1 是 ClientHello。别的类型（如 HelloRequest）不是我们
-        // 要判断的对象，按「不是 ClientHello」交给调用方走透传。
         guard handshake[0] == 0x01 else { return .notClientHello }
         let bodyLength = Int(handshake[1]) << 16 | Int(handshake[2]) << 8 | Int(handshake[3])
         let bodyStart = 4
@@ -127,13 +147,15 @@ enum ClientHelloParser {
                 guard valueEnd <= extensionsEnd, valueEnd <= cursor.data.count else {
                     return .malformed("扩展长度越界")
                 }
+                let sliceStart = cursor.data.startIndex + cursor.index
+                let sliceEnd = cursor.data.startIndex + valueEnd
                 switch type {
                 case 0x0000:   // server_name
-                    serverName = parseServerName(cursor.data[cursor.index..<valueEnd])
+                    serverName = parseServerName(cursor.data[sliceStart..<sliceEnd])
                 case 0x0010:   // application_layer_protocol_negotiation
-                    alpn = parseALPN(cursor.data[cursor.index..<valueEnd])
+                    alpn = parseALPN(cursor.data[sliceStart..<sliceEnd])
                 case 0x002b:   // supported_versions
-                    supportedVersions = parseSupportedVersions(cursor.data[cursor.index..<valueEnd])
+                    supportedVersions = parseSupportedVersions(cursor.data[sliceStart..<sliceEnd])
                 case 0xfe0d:   // encrypted_client_hello (RFC 9180 / draft-ietf-tls-esni)
                     hasECH = true
                 default:
