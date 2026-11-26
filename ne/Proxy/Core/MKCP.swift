@@ -287,10 +287,10 @@ enum MKCPHeaderMode: String, Sendable, Equatable {
 /// 空 seed 的 `simpleAuthenticator` 是 6 字节头（u32 FNV-1a 校验 + u16 长度）
 /// 后接明文，再从第 4 字节起做前向 XOR 链；GCM 的 key 是 SHA256(seed) 前
 /// 16 字节，每个 UDP 包随机 12 字节 nonce 前置。
-struct MKCPSecurity: Sendable {
-    private enum Backend: Sendable {
+struct MKCPSecurity: @unchecked Sendable {
+    private enum Backend {
         case simple
-        case aesGCM(Data)
+        case aesGCM(SymmetricKey)
     }
 
     private let backend: Backend
@@ -304,7 +304,7 @@ struct MKCPSecurity: Sendable {
             backend = .simple
         } else {
             let digest = SHA256.hash(data: Data(seed.utf8))
-            backend = .aesGCM(Data(digest.prefix(16)))
+            backend = .aesGCM(SymmetricKey(data: Data(digest.prefix(16))))
         }
     }
 
@@ -320,14 +320,11 @@ struct MKCPSecurity: Sendable {
         case .simple:
             return MKCPSecurity.simpleSeal(plaintext)
         case .aesGCM(let key):
-            let nonceBytes = (0..<12).map { _ in UInt8.random(in: 0...255) }
-            var out = Data(nonceBytes)
-            let key = SymmetricKey(data: key)
-            let sealed = try AES.GCM.seal(plaintext, using: key,
-                                          nonce: try AES.GCM.Nonce(data: nonceBytes))
-            out.append(sealed.ciphertext)
-            out.append(sealed.tag)
-            return out
+            let sealed = try AES.GCM.seal(plaintext, using: key, nonce: AES.GCM.Nonce())
+            guard let combined = sealed.combined else {
+                throw MKCPError.security("AES-GCM combined 生成失败")
+            }
+            return combined
         }
     }
 
@@ -339,19 +336,12 @@ struct MKCPSecurity: Sendable {
             }
             return plain
         case .aesGCM(let key):
-            let nonceSize = 12
-            let tagSize = 16
-            guard ciphertext.count > nonceSize + tagSize else {
+            guard ciphertext.count >= 12 + 16 else {
                 throw MKCPError.security("seed 混淆包过短：\(ciphertext.count) 字节")
             }
-            let bytes = [UInt8](ciphertext)
-            let nonce = try AES.GCM.Nonce(data: Data(bytes[0..<nonceSize]))
-            let sealed = try AES.GCM.SealedBox(
-                nonce: nonce,
-                ciphertext: Data(bytes[nonceSize..<(bytes.count - tagSize)]),
-                tag: Data(bytes[(bytes.count - tagSize)...]))
             do {
-                return try AES.GCM.open(sealed, using: SymmetricKey(data: key))
+                let box = try AES.GCM.SealedBox(combined: ciphertext)
+                return try AES.GCM.open(box, using: key)
             } catch {
                 throw MKCPError.security("seed 混淆认证失败（seed 不匹配或包被篡改）")
             }
@@ -360,45 +350,82 @@ struct MKCPSecurity: Sendable {
 
     /// FNV-1a 32（Go `hash/fnv` 的 New32a）。
     static func fnv1a32(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return 0x811c_9dc5 }
+            return fnv1a32Raw(base, count: buf.count)
+        }
+    }
+
+    @inline(__always)
+    private static func fnv1a32Raw(_ base: UnsafePointer<UInt8>, count: Int) -> UInt32 {
         var hash: UInt32 = 0x811c_9dc5
-        for byte in bytes {
-            hash ^= UInt32(byte)
+        for i in 0..<count {
+            hash ^= UInt32(base[i])
             hash = hash &* 0x0100_0193
         }
         return hash
     }
 
     /// 空 seed 的封印：`u32 FNV1a(len|plain) | u16 len | plain`，然后把从第
-    /// 4 字节开始的内容整体做前向 XOR 链（`x[i] ^= x[i-4]`）。
+    /// 4 字节开始的内容整体做前向 XOR 链（`x[i] ^= x[i-4]`）。单次分配原地完成。
     static func simpleSeal(_ plaintext: Data) -> Data {
-        var body = Data()
-        mkcpAppendU16BE(&body, UInt16(plaintext.count))
-        body.append(plaintext)
-        var out = Data(count: 4)
-        mkcpPutU32BE(&out, at: 0, fnv1a32([UInt8](body)[...]))
-        out.append(body)
-        var bytes = [UInt8](out)
-        if bytes.count > 4 {
-            for index in 4..<bytes.count {
-                bytes[index] ^= bytes[index - 4]
+        let plainCount = plaintext.count
+        let total = 6 + plainCount
+        var out = Data(count: total)
+        out.withUnsafeMutableBytes { rawOut in
+            guard let dst = rawOut.bindMemory(to: UInt8.self).baseAddress else { return }
+            dst[4] = UInt8(truncatingIfNeeded: plainCount >> 8)
+            dst[5] = UInt8(truncatingIfNeeded: plainCount)
+            if plainCount > 0 {
+                plaintext.withUnsafeBytes { rawIn in
+                    if let src = rawIn.baseAddress {
+                        memcpy(dst.advanced(by: 6), src, plainCount)
+                    }
+                }
+            }
+            let hash = fnv1a32Raw(dst.advanced(by: 4), count: 2 + plainCount)
+            dst[0] = UInt8(truncatingIfNeeded: hash >> 24)
+            dst[1] = UInt8(truncatingIfNeeded: hash >> 16)
+            dst[2] = UInt8(truncatingIfNeeded: hash >> 8)
+            dst[3] = UInt8(truncatingIfNeeded: hash)
+            for i in 4..<total {
+                dst[i] ^= dst[i - 4]
             }
         }
-        return Data(bytes)
+        return out
     }
 
-    /// 空 seed 的解封：XOR 链反向还原后校验 FNV-1a 与长度。
+    /// 空 seed 的解封：利用 `plain[i] = ct[i] ^ ct[i-4]` 单趟前向解封并同步校验 FNV-1a 与长度。
     static func simpleOpen(_ ciphertext: Data) -> Data? {
-        var bytes = [UInt8](ciphertext)
-        guard bytes.count >= 6 else { return nil }
-        if bytes.count > 4 {
-            for index in stride(from: bytes.count - 1, through: 4, by: -1) {
-                bytes[index] ^= bytes[index - 4]
+        let total = ciphertext.count
+        guard total >= 6 else { return nil }
+        let plainLen = total - 6
+        var out = Data(count: plainLen)
+        let ok: Bool = ciphertext.withUnsafeBytes { rawIn in
+            guard let src = rawIn.bindMemory(to: UInt8.self).baseAddress else { return false }
+            let expectedHash = (UInt32(src[0]) << 24) | (UInt32(src[1]) << 16)
+                | (UInt32(src[2]) << 8) | UInt32(src[3])
+            let b4 = src[4] ^ src[0]
+            let b5 = src[5] ^ src[1]
+            let length = (Int(b4) << 8) | Int(b5)
+            guard length == plainLen else { return false }
+            var hash: UInt32 = 0x811c_9dc5
+            hash ^= UInt32(b4); hash = hash &* 0x0100_0193
+            hash ^= UInt32(b5); hash = hash &* 0x0100_0193
+            if plainLen > 0 {
+                out.withUnsafeMutableBytes { rawOut in
+                    guard let dst = rawOut.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for i in 0..<plainLen {
+                        let b = src[6 + i] ^ src[2 + i]
+                        dst[i] = b
+                        hash ^= UInt32(b)
+                        hash = hash &* 0x0100_0193
+                    }
+                }
             }
+            return hash == expectedHash
         }
-        guard fnv1a32(bytes[4...]) == mkcpReadU32BE(bytes, at: 0) else { return nil }
-        let length = Int(mkcpReadU16BE(bytes, at: 4))
-        guard bytes.count - 6 == length else { return nil }
-        return Data(bytes[6...])
+        return ok ? out : nil
     }
 }
 
@@ -429,15 +456,36 @@ struct MKCPDataSegment {
     var transmit: UInt32 = 0
 
     func serialize() -> Data {
-        var out = Data(capacity: Self.overhead + payload.count)
-        mkcpAppendU16BE(&out, conv)
-        out.append(MKCPCommand.data.rawValue)
-        out.append(option)
-        mkcpAppendU32BE(&out, timestamp)
-        mkcpAppendU32BE(&out, number)
-        mkcpAppendU32BE(&out, sendingNext)
-        mkcpAppendU16BE(&out, UInt16(payload.count))
-        out.append(payload)
+        let payloadCount = payload.count
+        var out = Data(count: Self.overhead + payloadCount)
+        out.withUnsafeMutableBytes { rawOut in
+            guard let dst = rawOut.bindMemory(to: UInt8.self).baseAddress else { return }
+            dst[0] = UInt8(truncatingIfNeeded: conv >> 8)
+            dst[1] = UInt8(truncatingIfNeeded: conv)
+            dst[2] = MKCPCommand.data.rawValue
+            dst[3] = option
+            dst[4] = UInt8(truncatingIfNeeded: timestamp >> 24)
+            dst[5] = UInt8(truncatingIfNeeded: timestamp >> 16)
+            dst[6] = UInt8(truncatingIfNeeded: timestamp >> 8)
+            dst[7] = UInt8(truncatingIfNeeded: timestamp)
+            dst[8] = UInt8(truncatingIfNeeded: number >> 24)
+            dst[9] = UInt8(truncatingIfNeeded: number >> 16)
+            dst[10] = UInt8(truncatingIfNeeded: number >> 8)
+            dst[11] = UInt8(truncatingIfNeeded: number)
+            dst[12] = UInt8(truncatingIfNeeded: sendingNext >> 24)
+            dst[13] = UInt8(truncatingIfNeeded: sendingNext >> 16)
+            dst[14] = UInt8(truncatingIfNeeded: sendingNext >> 8)
+            dst[15] = UInt8(truncatingIfNeeded: sendingNext)
+            dst[16] = UInt8(truncatingIfNeeded: payloadCount >> 8)
+            dst[17] = UInt8(truncatingIfNeeded: payloadCount)
+            if payloadCount > 0 {
+                payload.withUnsafeBytes { rawIn in
+                    if let src = rawIn.baseAddress {
+                        memcpy(dst.advanced(by: 18), src, payloadCount)
+                    }
+                }
+            }
+        }
         return out
     }
 }
@@ -494,56 +542,71 @@ enum MKCPSegmentCodec {
     /// 解析一个数据报里的全部段（Xray `KCPPacketReader.Read` 允许一次多个段，
     /// 上游客户端每包只发一个段；这里按同样方式循环解析）。
     static func parse(_ bytes: [UInt8]) -> [MKCPSegment] {
+        bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return [] }
+            return parseRaw(base, count: buf.count)
+        }
+    }
+
+    static func parse(_ data: Data) -> [MKCPSegment] {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return [] }
+            return parseRaw(base, count: raw.count)
+        }
+    }
+
+    private static func parseRaw(_ base: UnsafePointer<UInt8>, count total: Int) -> [MKCPSegment] {
         var segments: [MKCPSegment] = []
+        segments.reserveCapacity(1)
         var cursor = 0
-        while bytes.count - cursor >= 4 {
-            let conv = mkcpReadU16BE(bytes, at: cursor)
-            let rawCommand = bytes[cursor + 2]
-            let option = bytes[cursor + 3]
+        while total - cursor >= 4 {
+            let conv = (UInt16(base[cursor]) << 8) | UInt16(base[cursor + 1])
+            let rawCommand = base[cursor + 2]
+            let option = base[cursor + 3]
             let body = cursor + 4
             guard let command = MKCPCommand(rawValue: rawCommand) else {
                 return segments
             }
             switch command {
             case .data:
-                guard bytes.count - body >= 14 else { return segments }
-                let length = Int(mkcpReadU16BE(bytes, at: body + 12))
-                guard bytes.count - body >= 14 + length else { return segments }
+                guard total - body >= 14 else { return segments }
+                let length = (Int(base[body + 12]) << 8) | Int(base[body + 13])
+                guard total - body >= 14 + length else { return segments }
                 var segment = MKCPDataSegment()
                 segment.conv = conv
                 segment.option = option
-                segment.timestamp = mkcpReadU32BE(bytes, at: body)
-                segment.number = mkcpReadU32BE(bytes, at: body + 4)
-                segment.sendingNext = mkcpReadU32BE(bytes, at: body + 8)
-                segment.payload = Data(bytes[(body + 14)..<(body + 14 + length)])
+                segment.timestamp = mkcpReadU32Raw(base, at: body)
+                segment.number = mkcpReadU32Raw(base, at: body + 4)
+                segment.sendingNext = mkcpReadU32Raw(base, at: body + 8)
+                segment.payload = length > 0 ? Data(bytes: base.advanced(by: body + 14), count: length) : Data()
                 segments.append(.data(segment))
                 cursor = body + 14 + length
             case .ack:
-                guard bytes.count - body >= 13 else { return segments }
-                let count = Int(bytes[body + 12])
-                guard bytes.count - body >= 13 + count * 4 else { return segments }
+                guard total - body >= 13 else { return segments }
+                let count = Int(base[body + 12])
+                guard total - body >= 13 + count * 4 else { return segments }
                 var segment = MKCPAckSegment()
                 segment.conv = conv
                 segment.option = option
-                segment.receivingWindow = mkcpReadU32BE(bytes, at: body)
-                segment.receivingNext = mkcpReadU32BE(bytes, at: body + 4)
-                segment.timestamp = mkcpReadU32BE(bytes, at: body + 8)
+                segment.receivingWindow = mkcpReadU32Raw(base, at: body)
+                segment.receivingNext = mkcpReadU32Raw(base, at: body + 4)
+                segment.timestamp = mkcpReadU32Raw(base, at: body + 8)
                 segment.numberList.reserveCapacity(count)
                 for index in 0..<count {
                     segment.numberList.append(
-                        mkcpReadU32BE(bytes, at: body + 13 + index * 4))
+                        mkcpReadU32Raw(base, at: body + 13 + index * 4))
                 }
                 segments.append(.ack(segment))
                 cursor = body + 13 + count * 4
             case .terminate, .ping:
-                guard bytes.count - body >= 12 else { return segments }
+                guard total - body >= 12 else { return segments }
                 var segment = MKCPCmdSegment()
                 segment.conv = conv
-                segment.command = MKCPCommand(rawValue: rawCommand) ?? .ping
+                segment.command = command
                 segment.option = option
-                segment.sendingNext = mkcpReadU32BE(bytes, at: body)
-                segment.receivingNext = mkcpReadU32BE(bytes, at: body + 4)
-                segment.peerRTO = mkcpReadU32BE(bytes, at: body + 8)
+                segment.sendingNext = mkcpReadU32Raw(base, at: body)
+                segment.receivingNext = mkcpReadU32Raw(base, at: body + 4)
+                segment.peerRTO = mkcpReadU32Raw(base, at: body + 8)
                 segments.append(.cmd(segment))
                 cursor = body + 12
             }
@@ -791,12 +854,21 @@ final class MKCPConnection: @unchecked Sendable {
 
     private func sendDatagram(_ segmentBytes: Data) {
         guard !finished else { return }
-        var packet = headerWriter.serialize()
+        let sealed: Data
         do {
-            packet.append(try security.seal(segmentBytes))
+            sealed = try security.seal(segmentBytes)
         } catch {
             fail(MKCPError.security("mKCP 发包混淆失败：\(error.localizedDescription)"))
             return
+        }
+        let packet: Data
+        if headerWriter.mode == .none {
+            packet = sealed
+        } else {
+            var combined = Data(capacity: headerWriter.mode.size + sealed.count)
+            combined.append(headerWriter.serialize())
+            combined.append(sealed)
+            packet = combined
         }
         guard udpReady else {
             pendingDatagrams.append(packet)
@@ -817,12 +889,13 @@ final class MKCPConnection: @unchecked Sendable {
 
     private func handleDatagram(_ datagram: Data) {
         guard !finished else { return }
-        var bytes = [UInt8](datagram)
         let headerSize = options.header.size
-        guard bytes.count > headerSize else { return }
-        if headerSize > 0 { bytes.removeFirst(headerSize) }
-        guard let plain = try? security.open(Data(bytes)) else { return }
-        let segments = MKCPSegmentCodec.parse([UInt8](plain))
+        guard datagram.count > headerSize else { return }
+        let body = headerSize > 0
+            ? datagram[(datagram.startIndex + headerSize)...]
+            : datagram
+        guard let plain = try? security.open(body) else { return }
+        let segments = MKCPSegmentCodec.parse(plain)
         guard !segments.isEmpty else { return }
         input(segments)
     }
@@ -831,7 +904,7 @@ final class MKCPConnection: @unchecked Sendable {
 
     /// 把一段明文排进发送窗口。返回 false 表示窗口满（调用方稍后重试；
     /// `onWritable` 会在窗口腾出时回调）。数据必须按调用顺序发送。
-    func push(_ data: Data) -> Bool {
+    func push(_ data: Data, flushNow: Bool = true) -> Bool {
         guard state == .active else { return false }
         guard sendWindow.count <= options.sendingBufferSize else { return false }
         guard !data.isEmpty else { return true }
@@ -842,8 +915,12 @@ final class MKCPConnection: @unchecked Sendable {
         sendNext &+= 1
         sendWindow.append(segment)
         firstUnackedUpdated = true
-        flush()
+        if flushNow { flush() }
         return true
+    }
+
+    func flushNow() {
+        flush()
     }
 
     var isClosed: Bool {
@@ -1344,6 +1421,8 @@ final class MKCPConnection: @unchecked Sendable {
 /// mKCP 本身没有独立连接握手，所以 `start` 在 UDP socket ready 时就完成；
 /// VMess/VLESS 请求头随即写入。对端无响应由连接的 8 秒首包超时给出明确错误。
 final class MKCPStream: ProxyStream, @unchecked Sendable {
+    private static let compactThreshold = 65_536
+
     private struct PendingWrite {
         var data: Data
         var offset: Int
@@ -1355,9 +1434,11 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
     private let queue: DispatchQueue
 
     private var inbound = Data()
+    private var inboundOffset: Int = 0
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var pendingMaximum = 0
     private var pendingWrites: [PendingWrite] = []
+    private var pendingWritesHead: Int = 0
     private var failure: Error?
     private var closed = false
     private var sendClosed = false
@@ -1375,7 +1456,24 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
     // MARK: 连接回调（连接保证在 queue 上调用）
 
     fileprivate func ingest(_ payload: Data) {
-        if !payload.isEmpty { inbound.append(payload) }
+        guard !payload.isEmpty else {
+            deliverReceive()
+            return
+        }
+        if inboundOffset == inbound.count,
+           let completion = pendingReceive,
+           pendingMaximum >= payload.count {
+            pendingReceive = nil
+            pendingMaximum = 0
+            completion(payload, false, nil)
+            return
+        }
+        if inboundOffset == inbound.count {
+            inbound = payload
+            inboundOffset = 0
+        } else {
+            inbound.append(payload)
+        }
         deliverReceive()
     }
 
@@ -1389,8 +1487,9 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
         let pending = pendingReceive
         pendingReceive = nil
         pendingMaximum = 0
-        let writes = pendingWrites
-        pendingWrites = []
+        let writes = Array(pendingWrites[pendingWritesHead...])
+        pendingWrites.removeAll()
+        pendingWritesHead = 0
         for write in writes { write.completion(error) }
         pending?(nil, false, error)
         onFailure?(error)
@@ -1400,25 +1499,42 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
         guard failure == nil, !closed else { return }
         if connection.isClosed {
             let error = DialerError.transport("mKCP 连接已关闭")
-            let writes = pendingWrites
-            pendingWrites = []
+            let writes = Array(pendingWrites[pendingWritesHead...])
+            pendingWrites.removeAll()
+            pendingWritesHead = 0
             for write in writes { write.completion(error) }
             return
         }
-        while var write = pendingWrites.first {
+        var pushedAny = false
+        while pendingWritesHead < pendingWrites.count {
+            var write = pendingWrites[pendingWritesHead]
             let available = write.data.count - write.offset
             let count = min(options.mss, available)
-            let chunk = write.data.subdata(in: write.offset..<(write.offset + count))
-            guard connection.push(chunk) else { return }
+            let start = write.data.startIndex + write.offset
+            let chunk = (write.offset == 0 && count == write.data.count)
+                ? write.data
+                : write.data.subdata(in: start..<(start + count))
+            guard connection.push(chunk, flushNow: false) else { break }
+            pushedAny = true
             write.offset += count
             if write.offset == write.data.count {
-                pendingWrites.removeFirst()
+                pendingWritesHead += 1
+                if pendingWritesHead == pendingWrites.count {
+                    pendingWrites.removeAll(keepingCapacity: true)
+                    pendingWritesHead = 0
+                } else if pendingWritesHead >= 64 && pendingWritesHead * 2 >= pendingWrites.count {
+                    pendingWrites.removeFirst(pendingWritesHead)
+                    pendingWritesHead = 0
+                }
                 write.completion(nil)
             } else {
-                pendingWrites[0] = write
+                pendingWrites[pendingWritesHead] = write
             }
         }
-        if finishRequested, pendingWrites.isEmpty {
+        if pushedAny {
+            connection.flushNow()
+        }
+        if finishRequested, pendingWritesHead == pendingWrites.count {
             finishRequested = false
             sendClosed = true
         }
@@ -1453,10 +1569,10 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
                 completion(nil, false, failure)
                 return
             }
-            if !inbound.isEmpty {
-                let count = min(max(1, maximumLength), inbound.count)
-                let chunk = Data(inbound.prefix(count))
-                inbound.removeFirst(count)
+            let available = inbound.count - inboundOffset
+            if available > 0 {
+                let count = min(max(1, maximumLength), available)
+                let chunk = takeInbound(count: count, available: available)
                 completion(chunk, false, nil)
                 return
             }
@@ -1475,7 +1591,7 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
     func finishSend() {
         queue.async { [self] in
             guard !sendClosed, !closed else { return }
-            if pendingWrites.isEmpty {
+            if pendingWritesHead == pendingWrites.count {
                 sendClosed = true
             } else {
                 finishRequested = true
@@ -1492,20 +1608,41 @@ final class MKCPStream: ProxyStream, @unchecked Sendable {
             let pending = pendingReceive
             pendingReceive = nil
             pendingMaximum = 0
-            let writes = pendingWrites
-            pendingWrites = []
+            let writes = Array(pendingWrites[pendingWritesHead...])
+            pendingWrites.removeAll()
+            pendingWritesHead = 0
             connection.cancel()
             for write in writes { write.completion(error) }
             pending?(nil, false, error)
         }
     }
 
+    private func takeInbound(count: Int, available: Int) -> Data {
+        if inboundOffset == 0 && count == available {
+            let chunk = inbound
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+            return chunk
+        }
+        let start = inbound.startIndex + inboundOffset
+        let chunk = inbound.subdata(in: start..<(start + count))
+        inboundOffset += count
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= Self.compactThreshold && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func deliverReceive() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let count = min(max(1, pendingMaximum), inbound.count)
-            let chunk = Data(inbound.prefix(count))
-            inbound.removeFirst(count)
+        let available = inbound.count - inboundOffset
+        if available > 0 {
+            let count = min(max(1, pendingMaximum), available)
+            let chunk = takeInbound(count: count, available: available)
             pendingReceive = nil
             pendingMaximum = 0
             completion(chunk, false, nil)
@@ -1546,11 +1683,8 @@ func mkcpReadU32BE(_ bytes: [UInt8], at index: Int) -> UInt32 {
         | (UInt32(bytes[index + 2]) << 8) | UInt32(bytes[index + 3])
 }
 
-/// 写入大端 u32（只在组装混淆包头时用；`appendUInt32BE` 是追加）。
 @inline(__always)
-private func mkcpPutU32BE(_ data: inout Data, at index: Int, _ value: UInt32) {
-    data[index] = UInt8(truncatingIfNeeded: value >> 24)
-    data[index + 1] = UInt8(truncatingIfNeeded: value >> 16)
-    data[index + 2] = UInt8(truncatingIfNeeded: value >> 8)
-    data[index + 3] = UInt8(truncatingIfNeeded: value)
+private func mkcpReadU32Raw(_ base: UnsafePointer<UInt8>, at index: Int) -> UInt32 {
+    (UInt32(base[index]) << 24) | (UInt32(base[index + 1]) << 16)
+        | (UInt32(base[index + 2]) << 8) | UInt32(base[index + 3])
 }

@@ -298,6 +298,7 @@ final class MASQUEUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private var flow: MASQUEUDPFlow?
     private var pendingSends: [Data] = []
     private var replies: [Data] = []
+    private var repliesHead: Int = 0
     private var closed = false
     private var failed = false
 
@@ -337,8 +338,16 @@ final class MASQUEUDPTransport: UDPFlowTransport, @unchecked Sendable {
         semaphore.wait()
         lock.lock()
         defer { lock.unlock() }
-        guard !closed, !replies.isEmpty else { return nil }
-        let payload = replies.removeFirst()
+        guard !closed, repliesHead < replies.count else { return nil }
+        let payload = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
         return (payload, address)
     }
 
@@ -375,13 +384,12 @@ final class MASQUEUDPTransport: UDPFlowTransport, @unchecked Sendable {
             return
         }
         self.flow = flow
+        // handlePayload / handleFailure 均由 self.lock 保护，直接同步入队省去每包 queue.async 跳转。
         flow.receiveHandler = { [weak self] payload in
-            guard let self else { return }
-            self.queue.async { self.handlePayload(payload) }
+            self?.handlePayload(payload)
         }
         flow.failureHandler = { [weak self] error in
-            guard let self else { return }
-            self.queue.async { self.handleFailure(error) }
+            self?.handleFailure(error)
         }
         let pending = pendingSends
         pendingSends.removeAll()

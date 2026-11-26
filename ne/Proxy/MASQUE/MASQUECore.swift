@@ -20,10 +20,34 @@ enum MASQUEVarint {
         return (value, position + length)
     }
 
+    static func encodedLength(_ value: UInt64) -> Int {
+        if value < (1 << 6) { return 1 }
+        if value < (1 << 14) { return 2 }
+        if value < (1 << 30) { return 4 }
+        return 8
+    }
+
     static func append(_ value: UInt64, to data: inout Data) {
-        var bytes: [UInt8] = []
-        QUICVarint.append(value, to: &bytes)
-        data.append(contentsOf: bytes)
+        if value < (1 << 6) {
+            data.append(UInt8(value))
+        } else if value < (1 << 14) {
+            data.append(UInt8(0x40 | (value >> 8)))
+            data.append(UInt8(value & 0xff))
+        } else if value < (1 << 30) {
+            data.append(UInt8(0x80 | ((value >> 24) & 0x3f)))
+            data.append(UInt8((value >> 16) & 0xff))
+            data.append(UInt8((value >> 8) & 0xff))
+            data.append(UInt8(value & 0xff))
+        } else {
+            data.append(UInt8(0xc0 | ((value >> 56) & 0x3f)))
+            data.append(UInt8((value >> 48) & 0xff))
+            data.append(UInt8((value >> 40) & 0xff))
+            data.append(UInt8((value >> 32) & 0xff))
+            data.append(UInt8((value >> 24) & 0xff))
+            data.append(UInt8((value >> 16) & 0xff))
+            data.append(UInt8((value >> 8) & 0xff))
+            data.append(UInt8(value & 0xff))
+        }
     }
 }
 
@@ -35,7 +59,9 @@ enum MASQUECapsuleType: UInt64 {
 }
 
 func masqueCapsuleFrame(type: UInt64, payload: Data) -> Data {
-    var frame = Data()
+    var frame = Data(capacity: MASQUEVarint.encodedLength(type)
+        + MASQUEVarint.encodedLength(UInt64(payload.count))
+        + payload.count)
     MASQUEVarint.append(type, to: &frame)
     MASQUEVarint.append(UInt64(payload.count), to: &frame)
     frame.append(payload)
@@ -689,10 +715,13 @@ class MASQUEFlowBase: MASQUEFlow, @unchecked Sendable {
 @objc(MQCoreStreamImpl)
 final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
                              @unchecked Sendable {
+    private static let compactThreshold = 65_536
+
     private let base: MASQUEFlowBase
     private let queue: DispatchQueue
     private let request: MASQUETransportRequest
     private var rx = Data()
+    private var rxOffset: Int = 0
     private var eof = false
     private var pending: ((Data?, Bool, (any Error)?) -> Void)?
     private var pendingMax = 0
@@ -711,7 +740,21 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
     func receiveBody(_ data: Data) {
         queue.async {
             masqueLog("CONNECT 收到 \(data.count)B")
-            self.rx.append(data)
+            guard !data.isEmpty else { return }
+            // 零拷贝快路径：缓冲为空且有等待中的 receive 且单块不超限时直接交付。
+            if self.rxOffset == self.rx.count,
+               let completion = self.pending,
+               self.pendingMax >= data.count {
+                self.pending = nil
+                completion(data, self.eof, nil)
+                return
+            }
+            if self.rxOffset == self.rx.count {
+                self.rx = data
+                self.rxOffset = 0
+            } else {
+                self.rx.append(data)
+            }
             self.drain()
         }
     }
@@ -809,13 +852,29 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
 
     private func drain() {
         guard let completion = pending, pendingMax > 0 else { return }
-        if !rx.isEmpty {
-            let take = min(rx.count, pendingMax)
-            let chunk = rx.prefix(take)
-            rx.removeFirst(take)
+        let available = rx.count - rxOffset
+        if available > 0 {
+            let take = min(available, pendingMax)
+            let chunk: Data
+            if rxOffset == 0 && take == available {
+                chunk = rx
+                rx.removeAll(keepingCapacity: true)
+                rxOffset = 0
+            } else {
+                let start = rx.startIndex + rxOffset
+                chunk = rx.subdata(in: start..<(start + take))
+                rxOffset += take
+                if rxOffset == rx.count {
+                    rx.removeAll(keepingCapacity: true)
+                    rxOffset = 0
+                } else if rxOffset >= Self.compactThreshold && rxOffset * 2 >= rx.count {
+                    rx.removeFirst(rxOffset)
+                    rxOffset = 0
+                }
+            }
             pending = nil
-            let eofNow = rx.isEmpty && eof
-            completion(Data(chunk), eofNow, nil)
+            let eofNow = (rxOffset == rx.count) && eof
+            completion(chunk, eofNow, nil)
             return
         }
         if base.failed {
@@ -836,10 +895,13 @@ final class MQCoreStreamImpl: NSObject, MQCoreStream, MASQUEFlow,
 @objc(MQCoreUDPFlowImpl)
 final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
                               @unchecked Sendable {
+    private static let compactThreshold = 65_536
+
     private let queue: DispatchQueue
     private let request: MASQUETransportRequest
     private let base: MASQUEFlowBase
     private var capsuleBuffer = Data()
+    private var capsuleOffset: Int = 0
     private var pendingInbound: [Data] = []
     private var receiveHandler: ((Data) -> Void)?
 
@@ -854,7 +916,13 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
 
     func receiveBody(_ data: Data) {
         queue.async {
-            self.capsuleBuffer.append(data)
+            guard !data.isEmpty else { return }
+            if self.capsuleOffset == self.capsuleBuffer.count {
+                self.capsuleBuffer = data
+                self.capsuleOffset = 0
+            } else {
+                self.capsuleBuffer.append(data)
+            }
             self.processCapsules()
         }
     }
@@ -926,7 +994,7 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
     }
 
     private func processCapsules() {
-        var position = 0
+        var position = capsuleOffset
         while position < capsuleBuffer.count {
             guard let (type, afterType) =
                     MASQUEVarint.read(capsuleBuffer, at: position),
@@ -937,19 +1005,25 @@ final class MQCoreUDPFlowImpl: NSObject, MQCoreUDPFlow, MASQUEFlow,
             guard length <= 1 << 20 else {
                 base.fail(masqueError(.protocol, "capsule 长度非法"))
                 capsuleBuffer.removeAll()
+                capsuleOffset = 0
                 return
             }
             guard capsuleBuffer.count - header >= Int(length) else { break }
             let start = capsuleBuffer.startIndex + header
-            let payload = Data(capsuleBuffer[start..<(start + Int(length))])
+            let payload = capsuleBuffer.subdata(in: start..<(start + Int(length)))
             position = header + Int(length)
             if type == MASQUECapsuleType.datagram.rawValue {
                 deliver(payload)
             }
             // 其它 capsule 类型按 RFC 9297 忽略。
         }
-        if position > 0 {
-            capsuleBuffer.removeFirst(position)
+        capsuleOffset = position
+        if capsuleOffset == capsuleBuffer.count {
+            capsuleBuffer.removeAll(keepingCapacity: true)
+            capsuleOffset = 0
+        } else if capsuleOffset >= Self.compactThreshold && capsuleOffset * 2 >= capsuleBuffer.count {
+            capsuleBuffer.removeFirst(capsuleOffset)
+            capsuleOffset = 0
         }
     }
 }
@@ -963,9 +1037,11 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     private let request: MASQUETransportRequest
     private let base: MASQUEFlowBase
     private let packetLock = NSLock()
+    private static let compactThreshold = 65_536
     private var fastClosedError: Error?
     private var fastPacketHandler: ((Data) -> Void)?
     private var capsuleBuffer = Data()
+    private var capsuleOffset: Int = 0
     private var pendingPackets: [Data] = []
     private var packetHandler: ((Data) -> Void)?
     private var configurationHandler:
@@ -1007,7 +1083,13 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
 
     func receiveBody(_ data: Data) {
         queue.async {
-            self.capsuleBuffer.append(data)
+            guard !data.isEmpty else { return }
+            if self.capsuleOffset == self.capsuleBuffer.count {
+                self.capsuleBuffer = data
+                self.capsuleOffset = 0
+            } else {
+                self.capsuleBuffer.append(data)
+            }
             self.processCapsules()
         }
     }
@@ -1209,7 +1291,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
     }
 
     private func processCapsules() {
-        var position = 0
+        var position = capsuleOffset
         while position < capsuleBuffer.count {
             guard let (type, afterType) =
                     MASQUEVarint.read(capsuleBuffer, at: position),
@@ -1220,11 +1302,12 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
             guard length <= 1 << 20 else {
                 base.fail(masqueError(.protocol, "capsule 长度非法"))
                 capsuleBuffer.removeAll()
+                capsuleOffset = 0
                 return
             }
             guard capsuleBuffer.count - header >= Int(length) else { break }
             let start = capsuleBuffer.startIndex + header
-            let payload = Data(capsuleBuffer[start..<(start + Int(length))])
+            let payload = capsuleBuffer.subdata(in: start..<(start + Int(length)))
             position = header + Int(length)
             switch type {
             case MASQUECapsuleType.datagram.rawValue:
@@ -1240,6 +1323,7 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                 } catch {
                     base.fail(error)
                     capsuleBuffer.removeAll()
+                    capsuleOffset = 0
                     return
                 }
             case MASQUECapsuleType.routeAdvertisement.rawValue:
@@ -1252,14 +1336,20 @@ final class MQCoreIPFlowImpl: NSObject, MQCoreIPFlow, MASQUEFlow,
                 } catch {
                     base.fail(error)
                     capsuleBuffer.removeAll()
+                    capsuleOffset = 0
                     return
                 }
             default:
                 break
             }
         }
-        if position > 0 {
-            capsuleBuffer.removeFirst(position)
+        capsuleOffset = position
+        if capsuleOffset == capsuleBuffer.count {
+            capsuleBuffer.removeAll(keepingCapacity: true)
+            capsuleOffset = 0
+        } else if capsuleOffset >= Self.compactThreshold && capsuleOffset * 2 >= capsuleBuffer.count {
+            capsuleBuffer.removeFirst(capsuleOffset)
+            capsuleOffset = 0
         }
     }
 }
