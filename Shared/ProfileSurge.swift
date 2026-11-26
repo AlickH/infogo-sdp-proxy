@@ -165,6 +165,16 @@ enum ProfileSurge {
                 }
             } else if sectionLower == "mitm" {
                 parseMITMLine(trimmed, into: &profile.mitm)
+            } else if sectionLower == "host" {
+                if let entry = parseHostLine(trimmed) {
+                    if let idx = profile.hosts.firstIndex(where: {
+                        $0.host.caseInsensitiveCompare(entry.host) == .orderedSame
+                    }) {
+                        profile.hosts[idx] = entry
+                    } else {
+                        profile.hosts.append(entry)
+                    }
+                }
             } else if sectionLower == "url rewrite" {
                 if let rule = parseURLRewriteLine(trimmed) {
                     profile.urlRewrites.append(rule)
@@ -215,21 +225,67 @@ enum ProfileSurge {
         var sections: [String] = []
 
         // 1. [General]
-        if profile.general.hasGeneralSection
-            || !profile.general.dnsServers.isEmpty
-            || !profile.general.encryptedDNSServers.isEmpty
-            || !profile.general.skipProxy.isEmpty {
+        if profile.general.hasAnyValue {
             var lines = ["[General]"]
-            if !profile.general.dnsServers.isEmpty {
-                lines.append("dns-server = \(profile.general.dnsServers.joined(separator: ", "))")
+            let g = profile.general
+            if let logLevel = g.logLevel, !logLevel.isEmpty {
+                lines.append("loglevel = \(logLevel)")
             }
-            if !profile.general.encryptedDNSServers.isEmpty {
-                lines.append("encrypted-dns-server = \(profile.general.encryptedDNSServers.joined(separator: ", "))")
+            if !g.dnsServers.isEmpty {
+                lines.append("dns-server = \(g.dnsServers.joined(separator: ", "))")
             }
-            if !profile.general.skipProxy.isEmpty {
-                lines.append("skip-proxy = \(profile.general.skipProxy.joined(separator: ", "))")
+            if !g.encryptedDNSServers.isEmpty {
+                lines.append("encrypted-dns-server = \(g.encryptedDNSServers.joined(separator: ", "))")
+            }
+            if !g.skipProxy.isEmpty {
+                lines.append("skip-proxy = \(g.skipProxy.joined(separator: ", "))")
+            }
+            if let httpListen = g.httpListen, !httpListen.isEmpty {
+                lines.append("http-listen = \(httpListen)")
+            }
+            if let socks5Listen = g.socks5Listen, !socks5Listen.isEmpty {
+                lines.append("socks5-listen = \(socks5Listen)")
+            }
+            if let allowWiFi = g.allowWiFiAccess {
+                lines.append("allow-wifi-access = \(allowWiFi ? "true" : "false")")
+            }
+            if !g.tunExcludedRoutes.isEmpty {
+                lines.append("tun-excluded-routes = \(g.tunExcludedRoutes.joined(separator: ", "))")
+            }
+            if let proxyTestURL = g.proxyTestURL, !proxyTestURL.isEmpty {
+                lines.append("proxy-test-url = \(proxyTestURL)")
+            }
+            if let internetTestURL = g.internetTestURL, !internetTestURL.isEmpty {
+                lines.append("internet-test-url = \(internetTestURL)")
+            }
+            if let testTimeout = g.testTimeout {
+                lines.append("test-timeout = \(testTimeout)")
+            }
+            if let geoipURL = g.geoipMaxmindURL, !geoipURL.isEmpty {
+                lines.append("geoip-maxmind-url = \(geoipURL)")
+            }
+            if let readEtcHosts = g.readEtcHosts {
+                lines.append("read-etc-hosts = \(readEtcHosts ? "true" : "false")")
+            }
+            if let excludeSimple = g.excludeSimpleHostnames {
+                lines.append("exclude-simple-hostnames = \(excludeSimple ? "true" : "false")")
+            }
+            if let udpBehaviour = g.udpPolicyNotSupportedBehaviour, !udpBehaviour.isEmpty {
+                lines.append("udp-policy-not-supported-behaviour = \(udpBehaviour)")
+            }
+            if !g.hijackDNS.isEmpty {
+                lines.append("hijack-dns = \(g.hijackDNS.joined(separator: ", "))")
             }
             sections.append(lines.joined(separator: "\n"))
+        }
+
+        // 1.5 [Host]
+        if !profile.hosts.isEmpty {
+            var hostLines = ["[Host]"]
+            for entry in profile.hosts {
+                hostLines.append("\(entry.host) = \(entry.value)")
+            }
+            sections.append(hostLines.joined(separator: "\n"))
         }
 
         // 2. [Proxy] & [WireGuard ...]
@@ -317,37 +373,127 @@ enum ProfileSurge {
     private static func parseGeneralLine(_ line: String, into general: inout Profile.GeneralSettings) {
         guard let (key, rawValue) = splitKeyValue(line) else { return }
         let value = stripInlineComment(rawValue)
+        let trimmedUpper = value.trimmingCharacters(in: .whitespaces).uppercased()
+        let isInsert = trimmedUpper.hasPrefix("%INSERT%")
+
         switch key.lowercased() {
         case "dns-server":
             let items = splitCommaRespectingQuotes(value)
                 .map { stripSurgeListPrefix($0) }
                 .filter { !$0.isEmpty && $0.lowercased() != "system" }
+            var plainItems: [String] = []
+            var encItems: [String] = []
             for item in items {
                 let lower = item.lowercased()
                 if lower.hasPrefix("tls://") || lower.hasPrefix("https://") || lower.hasPrefix("quic://") {
-                    if !general.encryptedDNSServers.contains(item) {
-                        general.encryptedDNSServers.append(item)
-                    }
-                } else if !general.dnsServers.contains(item) {
-                    general.dnsServers.append(item)
+                    encItems.append(item)
+                } else {
+                    plainItems.append(item)
                 }
             }
+            mergeUnique(plainItems, into: &general.dnsServers, insertAtFront: isInsert)
+            mergeUnique(encItems, into: &general.encryptedDNSServers, insertAtFront: isInsert)
         case "encrypted-dns-server":
             let items = splitCommaRespectingQuotes(value)
                 .map { stripSurgeListPrefix($0) }
                 .filter { !$0.isEmpty && $0.lowercased() != "off" }
-            for item in items where !general.encryptedDNSServers.contains(item) {
-                general.encryptedDNSServers.append(item)
-            }
+            mergeUnique(items, into: &general.encryptedDNSServers, insertAtFront: isInsert)
         case "skip-proxy":
             let items = splitCommaRespectingQuotes(value)
                 .map { stripSurgeListPrefix($0) }
                 .filter { !$0.isEmpty }
-            for item in items where !general.skipProxy.contains(item) {
-                general.skipProxy.append(item)
+            mergeUnique(items, into: &general.skipProxy, insertAtFront: isInsert)
+        case "http-listen":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.parseListenAddress(v) != nil {
+                general.httpListen = v
+            }
+        case "socks5-listen":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.parseListenAddress(v) != nil {
+                general.socks5Listen = v
+            }
+        case "allow-wifi-access":
+            if let b = parseBool(unquote(value)) {
+                general.allowWiFiAccess = b
+            }
+        case "tun-excluded-routes":
+            mergeSurgeList(value, into: &general.tunExcludedRoutes,
+                           filter: Profile.GeneralSettings.isValidIPv4CIDR)
+        case "proxy-test-url":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.isValidHTTPURL(v) {
+                general.proxyTestURL = v
+            }
+        case "internet-test-url":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.isValidHTTPURL(v) {
+                general.internetTestURL = v
+            }
+        case "test-timeout":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if let n = Int(v), n > 0 {
+                general.testTimeout = n
+            }
+        case "geoip-maxmind-url":
+            let v = unquote(value).trimmingCharacters(in: .whitespaces)
+            if Profile.GeneralSettings.isValidHTTPURL(v) {
+                general.geoipMaxmindURL = v
+            }
+        case "read-etc-hosts":
+            if let b = parseBool(unquote(value)) {
+                general.readEtcHosts = b
+            }
+        case "exclude-simple-hostnames":
+            if let b = parseBool(unquote(value)) {
+                general.excludeSimpleHostnames = b
+            }
+        case "udp-policy-not-supported-behaviour":
+            if let norm = Profile.GeneralSettings.normalizeUDPNotSupportedBehaviour(unquote(value)) {
+                general.udpPolicyNotSupportedBehaviour = norm
+            }
+        case "hijack-dns":
+            mergeSurgeList(value, into: &general.hijackDNS,
+                           filter: Profile.GeneralSettings.isValidHijackDNSEntry)
+        case "loglevel":
+            if let norm = Profile.GeneralSettings.normalizeLogLevel(unquote(value)) {
+                general.logLevel = norm
             }
         default:
             break
+        }
+    }
+
+    private static func parseHostLine(_ line: String) -> Profile.HostEntry? {
+        guard let (rawHost, rawVal) = splitKeyValue(line) else { return nil }
+        let host = unquote(rawHost).trimmingCharacters(in: .whitespaces)
+        let val = unquote(stripInlineComment(rawVal)).trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, !val.isEmpty else { return nil }
+        return Profile.HostEntry(host: host, value: val)
+    }
+
+    private static func mergeSurgeList(_ rawValue: String, into list: inout [String],
+                                       filter: (String) -> Bool = { _ in true }) {
+        let isInsert = rawValue.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("%INSERT%")
+        let items = splitCommaRespectingQuotes(rawValue)
+            .map { stripSurgeListPrefix($0) }
+            .filter { !$0.isEmpty && filter($0) }
+        mergeUnique(items, into: &list, insertAtFront: isInsert)
+    }
+
+    private static func mergeUnique(_ items: [String], into list: inout [String], insertAtFront: Bool) {
+        if insertAtFront {
+            var inserted: [String] = []
+            for item in items where !list.contains(item) && !inserted.contains(item) {
+                inserted.append(item)
+            }
+            if !inserted.isEmpty {
+                list.insert(contentsOf: inserted, at: 0)
+            }
+        } else {
+            for item in items where !list.contains(item) {
+                list.append(item)
+            }
         }
     }
 
@@ -525,7 +671,10 @@ enum ProfileSurge {
                 case "interval":
                     if let n = Int(val), n > 0 { group.interval = n }
                 case "timeout":
-                    if let n = Int(val), n > 0 { group.timeout = n }
+                    if let n = Int(val), n > 0 {
+                        group.timeout = n
+                        group.hasExplicitTimeout = true
+                    }
                 case "tolerance":
                     if let n = Int(val), n >= 0 { group.tolerance = n }
                 case "policy-path":
@@ -730,7 +879,7 @@ enum ProfileSurge {
         }
         if !g.testURL.isEmpty { parts.append("url=\(quoteIfNeeded(g.testURL))") }
         if g.interval != 300 { parts.append("interval=\(g.interval)") }
-        if g.timeout != 5 { parts.append("timeout=\(g.timeout)") }
+        if g.hasExplicitTimeout || g.timeout != 5 { parts.append("timeout=\(g.timeout)") }
         if g.tolerance > 0 { parts.append("tolerance=\(g.tolerance)") }
         if !g.filter.isEmpty { parts.append("policy-regex-filter=\(quoteIfNeeded(g.filter))") }
         if !g.excludeFilter.isEmpty { parts.append("exclude-filter=\(quoteIfNeeded(g.excludeFilter))") }
@@ -855,7 +1004,15 @@ enum ProfileSurge {
     }
 
     private static func isTrue(_ s: String) -> Bool {
+        parseBool(s) == true
+    }
+
+    private static func parseBool(_ s: String) -> Bool? {
         let lower = s.trimmingCharacters(in: .whitespaces).lowercased()
-        return lower == "true" || lower == "yes" || lower == "1" || lower == "on"
+        switch lower {
+        case "true", "yes", "1", "on": return true
+        case "false", "no", "0", "off": return false
+        default: return nil
+        }
     }
 }

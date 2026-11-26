@@ -298,15 +298,19 @@ extension LocalProxyServer {
                       inType: String? = nil,
                       inPort: UInt16? = nil) async throws -> UpstreamPlan {
         // 1) UA 规则优先：它只有这条路径能判定。
-        let (uaRules, engine, matcher): ([UserAgentRules.Rule]?, RuleEngine?, SkipMatcher) = {
+        let (uaRules, engine, matcher, excludeSimple): ([UserAgentRules.Rule]?, RuleEngine?, SkipMatcher, Bool) = {
             lock.lock(); defer { lock.unlock() }
-            return (userAgentRules, ruleEngine, skipMatcher)
+            return (userAgentRules, ruleEngine, skipMatcher, excludeSimpleHostnames)
         }()
 
         // skip-proxy / directRoutes 与 TUN 路径同一语义：命中后走物理网卡。
         // 必须放在规则引擎之前，否则本地代理会先把请求交给代理规则。
         if matcher.matches(host) {
             Diag.log("proxy", "[skip] \(host):\(port) 命中 skip-proxy/直连路由")
+            return .direct
+        }
+        if excludeSimple && Profile.GeneralSettings.isSimpleHostname(host) {
+            Diag.log("proxy", "[simple-host] \(host):\(port) 命中 exclude-simple-hostnames → DIRECT")
             return .direct
         }
 

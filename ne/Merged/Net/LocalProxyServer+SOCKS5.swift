@@ -648,11 +648,14 @@ extension LocalProxyServer {
     /// `dialHost` 是本地解析后的 IP 字面量（出口只能拿 IP 建连）。
     func udpTransport(routeHost: String, dialHost: String,
                               port: UInt16) -> UDPFlowTransport? {
-        let (engine, matcher): (RuleEngine?, SkipMatcher) = {
+        let (engine, matcher, excludeSimple, udpBehaviour): (RuleEngine?, SkipMatcher, Bool, UDPNotSupportedBehaviour) = {
             lock.lock(); defer { lock.unlock() }
-            return (ruleEngine, skipMatcher)
+            return (ruleEngine, skipMatcher, excludeSimpleHostnames, udpNotSupportedBehaviour)
         }()
         if matcher.matches(routeHost) {
+            return DirectUDPTransport(host: dialHost, port: port)
+        }
+        if excludeSimple && Profile.GeneralSettings.isSimpleHostname(routeHost) {
             return DirectUDPTransport(host: dialHost, port: port)
         }
         guard let engine else { return DirectUDPTransport(host: dialHost, port: port) }
@@ -687,6 +690,10 @@ extension LocalProxyServer {
                 return nil
             }
             guard let t = dialer.udpTransport(host: dialHost, port: port, queue: .global()) else {
+                if udpBehaviour == .direct {
+                    Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 不支持 UDP，按配置 DIRECT 直连 \(dialHost):\(port)")
+                    return DirectUDPTransport(host: dialHost, port: port)
+                }
                 Diag.log("proxy", "[SOCKS5-UDP] 策略 \(policy) 不支持 UDP")
                 return nil
             }

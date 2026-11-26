@@ -80,6 +80,137 @@ struct ProfileSurgeSelfTest {
               && p.general.encryptedDNSServers.contains("tls://1.1.1.1"))
         check("解析 skip-proxy", p.general.skipProxy == ["127.0.0.1", "192.168.0.0/16", "*.local"])
 
+        // 2.1 全量新增 [General] 键、%APPEND%/%INSERT%、[Host] 解析与往返
+        let fullGeneralAndHost = """
+        [General]
+        loglevel = WARNING
+        dns-server = %APPEND% 114.114.114.114
+        dns-server = %INSERT% 9.9.9.9, 223.5.5.5
+        skip-proxy = %APPEND% 10.0.0.0/8
+        skip-proxy = %INSERT% localhost, *.internal
+        http-listen = 0.0.0.0:6152
+        socks5-listen = 127.0.0.1:6153
+        allow-wifi-access = true
+        tun-excluded-routes = %APPEND% 192.168.0.0/16, 10.0.0.0/8
+        tun-excluded-routes = %INSERT% 172.16.0.0/12
+        proxy-test-url = http://cp.cloudflare.com/generate_204
+        internet-test-url = http://connectivitycheck.platform.hicloud.com/generate_204
+        test-timeout = 3
+        geoip-maxmind-url = https://geoip.example.com/Country.mmdb
+        read-etc-hosts = true
+        exclude-simple-hostnames = false
+        udp-policy-not-supported-behaviour = direct
+        hijack-dns = *:53, 8.8.8.8:53
+        wifi-assist = true
+        all-hybrid = false
+        compatibility-mode = 1
+        hide-vpn-icon = true
+        allow-hotspot-access = true
+        dhcp-server = false
+        ipv6 = true
+        ipv6-vif = auto
+
+        [Host]
+        example.com = 1.2.3.4
+        multi.test = 1.1.1.1, 2.2.2.2
+        *.local.test = 10.0.0.2
+        alias.com = server:223.5.5.5
+        v6.example.com = 2001:db8::1
+
+        [Proxy]
+        HK = ss, 1.2.3.4, 8388, encrypt-method=aes-256-gcm, password=secret
+
+        [Proxy Group]
+        Auto = url-test, HK
+        CustomTimeout = url-test, HK, timeout=8
+
+        [Rule]
+        FINAL,Auto
+        """
+        let full = ProfileCodec.parse(fullGeneralAndHost)
+        check("loglevel 归一化为 warning", full.general.logLevel == "warning")
+        check("dns-server %INSERT% 插入到列表头部",
+              full.general.dnsServers == ["9.9.9.9", "223.5.5.5", "114.114.114.114"],
+              "\(full.general.dnsServers)")
+        check("skip-proxy %INSERT% 插入到列表头部",
+              full.general.skipProxy == ["localhost", "*.internal", "10.0.0.0/8"],
+              "\(full.general.skipProxy)")
+        check("http-listen 与 socks5-listen 解析正确",
+              full.general.httpListen == "0.0.0.0:6152" && full.general.socks5Listen == "127.0.0.1:6153")
+        check("allow-wifi-access 解析正确", full.general.allowWiFiAccess == true)
+        check("tun-excluded-routes 支持 %INSERT%/%APPEND%",
+              full.general.tunExcludedRoutes == ["172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"],
+              "\(full.general.tunExcludedRoutes)")
+        check("测速与 GeoIP URL 解析正确",
+              full.general.proxyTestURL == "http://cp.cloudflare.com/generate_204"
+              && full.general.internetTestURL == "http://connectivitycheck.platform.hicloud.com/generate_204"
+              && full.general.testTimeout == 3
+              && full.general.geoipMaxmindURL == "https://geoip.example.com/Country.mmdb")
+        check("DNS/Hosts/分流选项解析正确",
+              full.general.readEtcHosts == true
+              && full.general.excludeSimpleHostnames == false
+              && full.general.udpPolicyNotSupportedBehaviour == "DIRECT"
+              && full.general.hijackDNS == ["*:53", "8.8.8.8:53"])
+        check("[Host] 解析全部 5 条并保留顺序",
+              full.hosts == [
+                  Profile.HostEntry(host: "example.com", value: "1.2.3.4"),
+                  Profile.HostEntry(host: "multi.test", value: "1.1.1.1, 2.2.2.2"),
+                  Profile.HostEntry(host: "*.local.test", value: "10.0.0.2"),
+                  Profile.HostEntry(host: "alias.com", value: "server:223.5.5.5"),
+                  Profile.HostEntry(host: "v6.example.com", value: "2001:db8::1"),
+              ], "\(full.hosts)")
+        check("策略组显式 timeout 与缺省 timeout 区分正确",
+              full.proxyGroups.first { $0.name == "Auto" }?.hasExplicitTimeout == false
+              && full.proxyGroups.first { $0.name == "CustomTimeout" }?.hasExplicitTimeout == true
+              && full.proxyGroups.first { $0.name == "CustomTimeout" }?.timeout == 8)
+
+        let fullRoundTrip = ProfileCodec.parse(ProfileCodec.serialize(full, format: .surge))
+        check("全量 [General] 与 [Host] 往返序列化无损",
+              fullRoundTrip.general == full.general && fullRoundTrip.hosts == full.hosts)
+
+        // 2.2 边界值：未声明键保持 nil/空，非法端口/CIDR/URL/枚举被安全过滤
+        let boundaryConf = """
+        [General]
+        http-listen = 127.0.0.1:0
+        socks5-listen = 127.0.0.1:70000
+        allow-wifi-access = maybe
+        tun-excluded-routes = 10.0.0.0/33, 999.1.1.1/24, not-a-cidr, fc00::/7, 10.10.0.0/16
+        proxy-test-url = ftp://invalid.example.com
+        internet-test-url = not_a_url
+        test-timeout = 0
+        geoip-maxmind-url = /local/path.mmdb
+        udp-policy-not-supported-behaviour = DROP
+        hijack-dns = bad:53, *:0, *:70000, 1.1.1.1:53
+        loglevel = trace
+
+        [Proxy]
+        HK = ss, 1.2.3.4, 8388, encrypt-method=aes-256-gcm, password=secret
+
+        [Rule]
+        FINAL,DIRECT
+        """
+        let boundary = ProfileCodec.parse(boundaryConf)
+        check("非法 http-listen / socks5-listen 保持 nil",
+              boundary.general.httpListen == nil && boundary.general.socks5Listen == nil)
+        check("非法 allow-wifi-access 保持 nil", boundary.general.allowWiFiAccess == nil)
+        check("tun-excluded-routes 过滤非法 CIDR 仅留合法 IPv4 CIDR",
+              boundary.general.tunExcludedRoutes == ["10.10.0.0/16"],
+              "\(boundary.general.tunExcludedRoutes)")
+        check("非法 URL 与非正 test-timeout 保持 nil",
+              boundary.general.proxyTestURL == nil
+              && boundary.general.internetTestURL == nil
+              && boundary.general.testTimeout == nil
+              && boundary.general.geoipMaxmindURL == nil)
+        check("非法 udp-behaviour / loglevel 保持 nil 且过滤非法 hijack-dns",
+              boundary.general.udpPolicyNotSupportedBehaviour == nil
+              && boundary.general.logLevel == nil
+              && boundary.general.hijackDNS == ["1.1.1.1:53"],
+              "\(boundary.general.hijackDNS)")
+        check("未声明的可选键不会覆盖成默认值",
+              boundary.general.readEtcHosts == nil
+              && boundary.general.excludeSimpleHostnames == nil
+              && boundary.hosts.isEmpty)
+
         // 3. [Proxy] & [WireGuard]
         check("跳过 direct 内置别名，保留 4 个真实节点", p.proxies.count == 4, "\(p.proxies.map(\.name))")
         let ss = p.proxies.first { $0.name == "HK-SS" }

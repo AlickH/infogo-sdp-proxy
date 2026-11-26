@@ -164,28 +164,93 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
             text = ProfileCodec.serialize(parsedProfile, matching: raw)
         }
         profile = parsedProfile
-        syncSurgeSettingsIfPresent(parsedProfile)
         mergeLocalProxies()
         rebuildEffective()
         persistMerged()
+        syncSurgeSettingsIfPresent(parsedProfile)
     }
 
     /// 当配置（如 Surge `.conf`）显式声明了 `[General]`、`[MITM]`、`[URL Rewrite]` 时，
     /// 将其非空项同步到本机运行设置并刷新 `ne-config.json`；未声明的段落保持本机原设置不变。
     private func syncSurgeSettingsIfPresent(_ parsed: Profile) {
-        if parsed.general.hasGeneralSection {
-            if !parsed.general.skipProxy.isEmpty {
-                MergedTunnel.shared.setSkipProxy(parsed.general.skipProxy)
+        let g = parsed.general
+        if g.hasGeneralSection {
+            if !g.skipProxy.isEmpty {
+                MergedTunnel.shared.setSkipProxy(g.skipProxy)
             }
-            if !parsed.general.dnsServers.isEmpty || !parsed.general.encryptedDNSServers.isEmpty {
-                let mode = (parsed.general.dnsServers.isEmpty && parsed.general.encryptedDNSServers.isEmpty)
+            if !g.dnsServers.isEmpty || !g.encryptedDNSServers.isEmpty {
+                let mode = (g.dnsServers.isEmpty && g.encryptedDNSServers.isEmpty)
                     ? MergedTunnel.shared.dnsMode : "custom"
                 MergedTunnel.shared.setDNSConfig(
                     mode: mode,
-                    servers: parsed.general.dnsServers,
-                    encrypted: parsed.general.encryptedDNSServers)
+                    servers: g.dnsServers,
+                    encrypted: g.encryptedDNSServers)
+            }
+            if g.httpListen != nil || g.socks5Listen != nil || g.allowWiFiAccess != nil {
+                let prev = MergedTunnel.shared.localProxyConfig
+                var local = prev
+                var wildcardListen = false
+
+                if let rawHTTP = g.httpListen,
+                   let parsedHTTP = Profile.GeneralSettings.parseListenAddress(rawHTTP),
+                   (1024...65535).contains(parsedHTTP.port) {
+                    local.httpPort = parsedHTTP.port
+                    if parsedHTTP.isWildcard { wildcardListen = true }
+                }
+                if let rawSOCKS = g.socks5Listen,
+                   let parsedSOCKS = Profile.GeneralSettings.parseListenAddress(rawSOCKS),
+                   (1024...65535).contains(parsedSOCKS.port) {
+                    local.socksPort = parsedSOCKS.port
+                    if parsedSOCKS.isWildcard { wildcardListen = true }
+                }
+                if local.httpPort == local.socksPort {
+                    if g.httpListen == nil {
+                        local.socksPort = prev.socksPort
+                    } else if g.socks5Listen == nil {
+                        local.httpPort = prev.httpPort
+                    } else {
+                        local.socksPort = prev.socksPort
+                    }
+                }
+                let desiredAllowLAN: Bool
+                if let explicit = g.allowWiFiAccess {
+                    desiredAllowLAN = explicit
+                } else if wildcardListen {
+                    desiredAllowLAN = true
+                } else {
+                    desiredAllowLAN = prev.allowLAN
+                }
+                if desiredAllowLAN && local.username.trimmingCharacters(in: .whitespaces).isEmpty {
+                    NSLog("[profile] %@", "Surge 配置开启了局域网代理监听，但本机未配置用户名/密码；保持仅回环监听")
+                    local.allowLAN = false
+                } else {
+                    local.allowLAN = desiredAllowLAN
+                }
+                MergedTunnel.shared.setLocalProxyConfig(local)
+            }
+            let validRoutes = g.tunExcludedRoutes.filter(Profile.GeneralSettings.isValidIPv4CIDR)
+            if !validRoutes.isEmpty {
+                MergedTunnel.shared.setDirectRoutes(validRoutes)
+            }
+            if let geoURL = g.geoipMaxmindURL?.trimmingCharacters(in: .whitespaces),
+               Profile.GeneralSettings.isValidHTTPURL(geoURL),
+               GeoIPSource.customURL != geoURL {
+                GeoIPSource.customURL = geoURL
+                MergedTunnel.shared.syncGeoIPSettings()
             }
         }
+        let runtime = MergedTunnel.SurgeRuntimeOptions(
+            proxyTestURL: g.proxyTestURL ?? "",
+            internetTestURL: g.internetTestURL ?? "",
+            testTimeout: g.testTimeout ?? 0,
+            readEtcHosts: g.readEtcHosts ?? false,
+            excludeSimpleHostnames: g.excludeSimpleHostnames,
+            udpPolicyNotSupportedBehaviour: g.udpPolicyNotSupportedBehaviour ?? "",
+            hijackDNS: g.hijackDNS,
+            logLevel: g.logLevel ?? "",
+            hosts: parsed.hosts.map { ["host": $0.host, "value": $0.value] }
+        )
+        MergedTunnel.shared.setSurgeRuntimeOptions(runtime)
         let hasMITM = parsed.mitm.hasMITMSection
         let hasRewrites = !parsed.urlRewrites.isEmpty
         if hasMITM || hasRewrites {
@@ -325,9 +390,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         lock.lock()
         text = newText
         profile = parsed
-        syncSurgeSettingsIfPresent(parsed)
         rebuildEffective()
         persist(newText)
+        syncSurgeSettingsIfPresent(parsed)
         let syncedEntry = entries.first { $0.id == activeID }
         lock.unlock()
         if let syncedEntry {
@@ -635,9 +700,9 @@ final class ProfileStore: ObservableObject, @unchecked Sendable {
         if id == activeID {
             text = newText
             profile = parsed
-            syncSurgeSettingsIfPresent(parsed)
             rebuildEffective()
             persistMerged()
+            syncSurgeSettingsIfPresent(parsed)
         }
         lock.unlock()
         if let syncedEntry {

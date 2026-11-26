@@ -130,6 +130,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             ?? (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration
             ?? [:]
         let profile = Self.loadProfile()
+        let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
+        Diag.setLogLevel(surge.logLevel)
         // rematch / sub-rules 配置写错必须在启动阶段失败：静默丢掉一条规则
         // 会让流量落到下一条（通常是 MATCH/DIRECT），用户看不出没生效。
         if let rematchError = Self.rematchConfigError(profile: profile) {
@@ -251,6 +253,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 内网场景成立。接管全部 DNS 后，互联网流量都会「未命中」，
         // 全塞给只能访问内网的引擎，结果就是整机断网。
         d.setSkipProxy(skipProxy)
+        d.setHosts(surge.hosts.map { ($0.host, $0.value) }, readEtcHosts: surge.readEtcHosts)
+        d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
+        d.setHijackDNS(surge.hijackDNS)
         d.setOutboundDomains(Self.outboundServerDomains(profile: profile))
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
@@ -292,6 +297,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: ruleLines),
             skipProxy: skipProxy,
             directRoutes: directRoutes,
+            excludeSimpleHostnames: surge.excludeSimpleHostnames,
+            udpNotSupportedBehaviour: surge.udpPolicyNotSupportedBehaviour,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
         startPathMonitor()
         let localProxy = LocalProxySettings.parse(cfg["localProxy"] as? [String: Any])
@@ -610,6 +617,8 @@ final class MergedProvider: NEPacketTunnelProvider {
         // 之前这里遍历固定的 ["sdp","wg","ts"]，改成多节点后必须同步，
         // 否则热更新会漏掉第二个同类型节点。
         let profile = Self.loadProfile()
+        let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
+        Diag.setLogLevel(surge.logLevel)
         // 热更新同样先校验：配置写错时保留当前规则表并明确报错，不要把
         // 全表替换成空。
         if let rematchError = Self.rematchConfigError(profile: profile) {
@@ -683,6 +692,9 @@ final class MergedProvider: NEPacketTunnelProvider {
         for spec in nodeSpecs { lastEngineConfigs[spec.id] = spec.config }
 
         d.setSkipProxy((cfg["skipProxy"] as? [String]) ?? [])
+        d.setHosts(surge.hosts.map { ($0.host, $0.value) }, readEtcHosts: surge.readEtcHosts)
+        d.setExcludeSimpleHostnames(surge.excludeSimpleHostnames)
+        d.setHijackDNS(surge.hijackDNS)
         d.setCustomDNSUpstreams((cfg["dnsUpstreams"] as? [String]) ?? [])
         d.setDNSPolicy((cfg["dnsPolicy"] as? [String]) ?? [])
         Self.applyDNSFallback(d, cfg: cfg)
@@ -728,6 +740,8 @@ final class MergedProvider: NEPacketTunnelProvider {
             uaRules: UserAgentRules.compile(from: Self.ruleLines(profile: profile, cfg: cfg)),
             skipProxy: newSkipProxy,
             directRoutes: newDirectRoutes,
+            excludeSimpleHostnames: surge.excludeSimpleHostnames,
+            udpNotSupportedBehaviour: surge.udpPolicyNotSupportedBehaviour,
             resolveDirect: { [weak d] host in d?.resolveDirectIPv4(host) })
 
         // 移除的引擎不立刻 stop：它可能还在承载已建立的连接。

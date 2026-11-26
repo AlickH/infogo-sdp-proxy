@@ -1,0 +1,202 @@
+import Foundation
+
+/// Surge `[General]` 与 `[Host]` 运行时行为独立自检（`HostsResolver` / `read-etc-hosts` /
+/// `exclude-simple-hostnames` / `udp-policy-not-supported-behaviour` / `hijack-dns` / `Diag.Level`）。
+@main
+struct SurgeRuntimeSelfTest {
+    nonisolated(unsafe) private static var passed = 0
+    nonisolated(unsafe) private static var failed = 0
+
+    private static func check(_ name: String, _ ok: Bool,
+                              _ detail: @autoclosure () -> String = "") {
+        if ok {
+            passed += 1
+            print("  PASS  \(name)")
+        } else {
+            failed += 1
+            let extra = detail()
+            print("  FAIL  \(name)\(extra.isEmpty ? "" : "：\(extra)")")
+        }
+    }
+
+    static func main() {
+        print("SurgeRuntimeSelfTest")
+
+        // 1. [Host] + read-etc-hosts (mtime 缓存)
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("surge-runtime-selftest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let hostsURL = tmpDir.appendingPathComponent("hosts")
+        let initialHosts = """
+        # test hosts file
+        127.0.0.1 localhost
+        10.20.30.40 intranet.corp nas # inline comment
+        10.20.30.41 example.com
+        ::1 ip6-localhost
+        """
+        try? initialHosts.write(to: hostsURL, atomically: true, encoding: .utf8)
+
+        let resolver = HostsResolver(etcHostsPath: hostsURL.path)
+        resolver.configure(entries: [
+            ("example.com", "1.2.3.4"),
+            ("multi.test", "1.1.1.1, 2.2.2.2"),
+            ("*.local.test", "10.0.0.2"),
+            ("alias.com", "server:223.5.5.5"),
+            ("sys.com", "server:system"),
+            ("v6.example.com", "2001:db8::1"),
+        ], readEtcHosts: false)
+
+        check("[Host] 精确匹配优先于 /etc/hosts",
+              resolver.lookup("EXAMPLE.COM") == .ipv4(["1.2.3.4"]))
+        check("[Host] 多 IP 映射",
+              resolver.lookup("multi.test") == .ipv4(["1.1.1.1", "2.2.2.2"]))
+        check("[Host] 通配符匹配",
+              resolver.lookup("printer.local.test") == .ipv4(["10.0.0.2"]))
+        check("[Host] server: 指定上游",
+              resolver.lookup("alias.com") == .upstream("223.5.5.5"))
+        check("[Host] server:system 与 IPv6 安全忽略",
+              resolver.lookup("sys.com") == .none && resolver.lookup("v6.example.com") == .none)
+        check("read-etc-hosts=false 时不读取 /etc/hosts",
+              resolver.lookup("intranet.corp") == .none && resolver.etcHostsReloadCount == 0)
+
+        resolver.configure(entries: [
+            ("example.com", "1.2.3.4"),
+        ], readEtcHosts: true)
+        check("read-etc-hosts=true 时命中 /etc/hosts 并去掉行内注释",
+              resolver.lookup("intranet.corp") == .ipv4(["10.20.30.40"])
+              && resolver.lookup("nas") == .ipv4(["10.20.30.40"])
+              && resolver.etcHostsReloadCount == 1)
+        check("[Host] 仍优先于 /etc/hosts",
+              resolver.lookup("example.com") == .ipv4(["1.2.3.4"]))
+        _ = resolver.lookup("nas")
+        _ = resolver.lookup("localhost")
+        check("重复查询命中 mtime 缓存（不重读磁盘）",
+              resolver.etcHostsReloadCount == 1, "reloads=\(resolver.etcHostsReloadCount)")
+
+        // 更新文件并推进 mtime 触发重读
+        let updatedHosts = """
+        10.20.30.99 intranet.corp
+        """
+        try? updatedHosts.write(to: hostsURL, atomically: true, encoding: .utf8)
+        let futureDate = Date().addingTimeInterval(2)
+        try? FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: hostsURL.path)
+        check("/etc/hosts 变更后自动失效缓存并重读",
+              resolver.lookup("intranet.corp") == .ipv4(["10.20.30.99"])
+              && resolver.etcHostsReloadCount == 2,
+              "reloads=\(resolver.etcHostsReloadCount)")
+
+        // 2. exclude-simple-hostnames
+        check("单标签主机名识别为 simple hostname",
+              Profile.GeneralSettings.isSimpleHostname("localhost")
+              && Profile.GeneralSettings.isSimpleHostname("nas01")
+              && Profile.GeneralSettings.isSimpleHostname("my-mac")
+              && Profile.GeneralSettings.isSimpleHostname("printer."))
+        check("含点域名、IP、空串不误判为 simple hostname",
+              !Profile.GeneralSettings.isSimpleHostname("example.com")
+              && !Profile.GeneralSettings.isSimpleHostname("a.local")
+              && !Profile.GeneralSettings.isSimpleHostname("127.0.0.1")
+              && !Profile.GeneralSettings.isSimpleHostname("::1")
+              && !Profile.GeneralSettings.isSimpleHostname("[::1]")
+              && !Profile.GeneralSettings.isSimpleHostname("")
+              && !Profile.GeneralSettings.isSimpleHostname("."))
+
+        // 3. udp-policy-not-supported-behaviour
+        check("UDPNotSupportedBehaviour 解析",
+              UDPNotSupportedBehaviour.parse("DIRECT") == .direct
+              && UDPNotSupportedBehaviour.parse("reject") == .reject
+              && UDPNotSupportedBehaviour.parse("unknown") == nil)
+
+        // 4. hijack-dns
+        let hijackSpecific = HijackDNSFilter(entries: ["8.8.8.8:53", "1.1.1.1"])
+        var addr8888 = in_addr()
+        var addr9999 = in_addr()
+        _ = inet_pton(AF_INET, "8.8.8.8", &addr8888)
+        _ = inet_pton(AF_INET, "9.9.9.9", &addr9999)
+        check("hijack-dns 精确匹配目标 IP:53",
+              hijackSpecific.shouldHijack(dst: addr8888.s_addr, port: 53)
+              && !hijackSpecific.shouldHijack(dst: addr8888.s_addr, port: 5353)
+              && !hijackSpecific.shouldHijack(dst: addr9999.s_addr, port: 53))
+        let hijackWildcard = HijackDNSFilter(entries: ["*:53"])
+        check("hijack-dns *:53 通配端口匹配",
+              hijackWildcard.shouldHijack(dst: addr9999.s_addr, port: 53)
+              && !hijackWildcard.shouldHijack(dst: addr9999.s_addr, port: 443))
+
+        // 5. Diag loglevel 过滤
+        final class LogCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            var items: [(String, String)] = []
+            func append(_ tag: String, _ msg: String) {
+                lock.lock(); items.append((tag, msg)); lock.unlock()
+            }
+            func snapshot() -> [(String, String)] {
+                lock.lock(); defer { lock.unlock() }
+                return items
+            }
+        }
+        let collector = LogCollector()
+        Diag.sink = { tag, msg in collector.append(tag, msg) }
+        Diag.setLogLevel("warning")
+        Diag.log("pump", "调试采样包")
+        Diag.log("dns", "常规解析")
+        Diag.log("dns", "警告：超时")
+        Diag.log("proxy", "连接失败")
+        Diag.sink = nil
+        Diag.setLogLevel(nil)
+        let captured = collector.snapshot()
+        check("loglevel=warning 过滤 verbose/info 并保留 warning/error",
+              captured.count == 2
+              && captured[0].1 == "警告：超时"
+              && captured[1].1 == "连接失败",
+              "\(captured)")
+        check("loglevel 重置为 nil 时恢复 verbose", Diag.currentLogLevel == .verbose)
+
+        // 6. SurgeRuntimeConfig.resolve
+        var p = Profile()
+        p.general.proxyTestURL = "http://cp.cloudflare.com/generate_204"
+        p.general.testTimeout = 4
+        p.general.readEtcHosts = true
+        p.general.excludeSimpleHostnames = true
+        p.general.udpPolicyNotSupportedBehaviour = "DIRECT"
+        p.general.hijackDNS = ["*:53"]
+        p.general.logLevel = "notify"
+        p.hosts = [Profile.HostEntry(host: "a.test", value: "1.2.3.4")]
+
+        let fromProfile = SurgeRuntimeConfig.resolve(cfg: [:], profile: p)
+        check("SurgeRuntimeConfig 无 cfg 时从 profile 回退",
+              fromProfile.proxyTestURL == "http://cp.cloudflare.com/generate_204"
+              && fromProfile.testTimeout == 4
+              && fromProfile.readEtcHosts == true
+              && fromProfile.excludeSimpleHostnames == true
+              && fromProfile.udpPolicyNotSupportedBehaviour == .direct
+              && fromProfile.hijackDNS == ["*:53"]
+              && fromProfile.logLevel == "notify"
+              && fromProfile.hosts == p.hosts)
+
+        let fromCfg = SurgeRuntimeConfig.resolve(cfg: [
+            "surgeRuntime": [
+                "proxyTestURL": "http://example.com/204",
+                "testTimeout": 7,
+                "readEtcHosts": false,
+                "excludeSimpleHostnames": false,
+                "udpPolicyNotSupportedBehaviour": "REJECT",
+                "hijackDNS": ["8.8.8.8:53"],
+                "logLevel": "error",
+                "hosts": [["host": "b.test", "value": "5.6.7.8"]],
+            ] as [String: Any],
+        ], profile: p)
+        check("SurgeRuntimeConfig 优先读取 ne-config.json surgeRuntime",
+              fromCfg.proxyTestURL == "http://example.com/204"
+              && fromCfg.testTimeout == 7
+              && fromCfg.readEtcHosts == false
+              && fromCfg.excludeSimpleHostnames == false
+              && fromCfg.udpPolicyNotSupportedBehaviour == .reject
+              && fromCfg.hijackDNS == ["8.8.8.8:53"]
+              && fromCfg.logLevel == "error"
+              && fromCfg.hosts == [Profile.HostEntry(host: "b.test", value: "5.6.7.8")])
+
+        print("  \(passed) passed, \(failed) failed")
+        if failed > 0 { exit(1) }
+    }
+}

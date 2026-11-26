@@ -68,6 +68,13 @@ final class PacketDispatcher {
     var dnsMode = "system"
     /// 跳过代理的域名/网段（来自通用设置）。域名项用于 DNS 阶段判定。
     var skipProxy: [String] = []
+    /// Surge `[Host]` 与 `read-etc-hosts`。
+    var hostsEntries: [(host: String, value: String)] = []
+    var readEtcHosts: Bool = false
+    /// Surge `exclude-simple-hostnames`。
+    var excludeSimpleHostnames: Bool = false
+    /// Surge `hijack-dns`。
+    var hijackDNSFilter = HijackDNSFilter.empty
     /// 代理服务器自身域名：必须解析成真实 IP，绝不能分配 fake-IP。
     /// 否则 NWConnection 按系统 DNS 连到 198.18.x.x，被自己的 TUN 吞掉。
     var outboundDomains: Set<String> = []
@@ -300,6 +307,26 @@ final class PacketDispatcher {
     func setSkipProxy(_ list: [String]) {
         lock.lock(); defer { lock.unlock() }
         skipProxy = list
+    }
+
+    func setHosts(_ entries: [(host: String, value: String)], readEtcHosts: Bool) {
+        lock.lock()
+        self.hostsEntries = entries
+        self.readEtcHosts = readEtcHosts
+        let proxy = dnsProxy
+        lock.unlock()
+        proxy?.setHosts(entries, readEtcHosts: readEtcHosts)
+    }
+
+    func setExcludeSimpleHostnames(_ enabled: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        excludeSimpleHostnames = enabled
+    }
+
+    func setHijackDNS(_ entries: [String]) {
+        let compiled = HijackDNSFilter(entries: entries)
+        lock.lock(); defer { lock.unlock() }
+        hijackDNSFilter = compiled
     }
 
     func setExtraExcludes(_ cidrs: [String]) {
@@ -581,9 +608,12 @@ final class PacketDispatcher {
             lock.lock()
             let strip = echStripPredicate
             let policy = dnsPolicy
+            let hosts = hostsEntries
+            let readEtc = readEtcHosts
             lock.unlock()
             proxy.setECHStripPredicate(strip)
             proxy.setPolicy(policy)
+            proxy.setHosts(hosts, readEtcHosts: readEtc)
             lock.lock()
             let fbServers = dnsFallbackServers
             let fbFilter = dnsFallbackFilter
@@ -990,6 +1020,11 @@ final class PacketDispatcher {
             Diag.log("dns", "判定 \(domain)：默认 fake-IP 过滤 → 直连")
             return .pass
         }
+        if lock.withLock({ excludeSimpleHostnames }),
+           Profile.GeneralSettings.isSimpleHostname(domain) {
+            Diag.log("dns", "判定 \(domain)：单标签主机名（exclude-simple-hostnames）→ 直连")
+            return .pass
+        }
         guard let rules = lock.withLock({ ruleEngine }) else {
             Diag.log("dns", "判定 \(domain)：无规则引擎 → 直连")
             return .pass
@@ -1158,25 +1193,30 @@ final class PacketDispatcher {
     /// 注意扩展**不能**自己 bind 53：沙箱进程绑特权端口会 EACCES。
     /// 正确路径是把 utun 上的 DNS 包接住、解析、再把响应包写回 flow——
     /// 对应用来说与真实 DNS 服务器无异。
-    func interceptDNS(_ packet: Data, dst: UInt32) -> Bool {
-        // 凡是发往 DNS 地址的包，**一律**在这里处理掉，绝不返回 false
-        // 让它们继续流转。
-        //
-        // 原因：198.18.0.2 在 includedRoutes 里，任何被放行后走 DIRECT
-        // 的包都会被写回 flow、又被内核送回 utun，形成无限循环（CPU
-        // 打满、隧道卡死）。TCP DNS、非 53 端口、畸形包都属此列——
-        // 它们不该有第二种归宿，直接丢弃最安全（应用会自己重试）。
-        guard dst == dnsAddrU32 else { return false }
-
-        guard packet.count > 28, packet[9] == 17 else { return true }
+    func interceptDNS(_ packet: Data, dst: UInt32, hijackFilter: HijackDNSFilter? = nil) -> Bool {
+        let isLocalDNS = (dst == dnsAddrU32)
+        if isLocalDNS {
+            guard packet.count > 28, packet[9] == 17 else { return true }
+            let ihl = Int(packet[0] & 0x0F) * 4
+            guard ihl >= 20, packet.count > ihl + 8 else { return true }
+            let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+            guard dstPort == 53 else { return true }
+        } else {
+            let filter = hijackFilter ?? lock.withLock { hijackDNSFilter }
+            guard !filter.isEmpty else { return false }
+            guard packet.count > 28, packet[9] == 17 else { return false }
+            let ihl = Int(packet[0] & 0x0F) * 4
+            guard ihl >= 20, packet.count > ihl + 8 else { return false }
+            let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
+            guard filter.shouldHijack(dst: dst, port: dstPort) else { return false }
+        }
 
         let ihl = Int(packet[0] & 0x0F) * 4
-        guard packet.count > ihl + 8 else { return true }
-        let dstPort = (UInt16(packet[ihl + 2]) << 8) | UInt16(packet[ihl + 3])
-        guard dstPort == 53 else { return true }
-
         let payload = packet[(ihl + 8)...]
-        guard !payload.isEmpty else { return true }
+        guard !payload.isEmpty else { return isLocalDNS }
+        if !isLocalDNS, DnsMessage.parseQuestion(Data(payload)) == nil {
+            return false
+        }
 
         guard let proxy = lock.withLock({ dnsProxy }) else {
             // 没有代理时不能静默丢包：回 SERVFAIL，应用可以立即重试，

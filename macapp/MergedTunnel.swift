@@ -58,6 +58,7 @@ final class MergedTunnel: @unchecked Sendable {
     private static let localAllowLANKey = "sdp.merged.localProxy.allowLAN"
     private static let localUserKey = "sdp.merged.localProxy.username"
     private static let localPassKey = "sdp.merged.localProxy.password"
+    private static let surgeRuntimeKey = "sdp.merged.surgeRuntime"
 
     private let lock = NSLock()
     private var _configs: [String: [String: Any]]
@@ -82,6 +83,7 @@ final class MergedTunnel: @unchecked Sendable {
     private var _localAllowLAN: Bool
     private var _localUser: String
     private var _localPass: String
+    private var _surgeRuntime: SurgeRuntimeOptions
 
     private init() {
         let d = UserDefaults.standard
@@ -116,6 +118,7 @@ final class MergedTunnel: @unchecked Sendable {
         _localAllowLAN = d.bool(forKey: Self.localAllowLANKey)
         _localUser = d.string(forKey: Self.localUserKey) ?? ""
         _localPass = d.string(forKey: Self.localPassKey) ?? ""
+        _surgeRuntime = SurgeRuntimeOptions.fromDictionary(d.dictionary(forKey: Self.surgeRuntimeKey))
     }
 
     private func persistLocked() {
@@ -142,6 +145,7 @@ final class MergedTunnel: @unchecked Sendable {
         d.set(_localAllowLAN, forKey: Self.localAllowLANKey)
         d.set(_localUser, forKey: Self.localUserKey)
         d.set(_localPass, forKey: Self.localPassKey)
+        d.set(_surgeRuntime.toDictionary(), forKey: Self.surgeRuntimeKey)
         // 同时写共享文件：扩展读它来应用配置。
         // 扩展是沙箱进程，读不到本进程的 UserDefaults。
         SharedStore.writeConfigIfChanged(providerConfigurationLocked())
@@ -194,6 +198,7 @@ final class MergedTunnel: @unchecked Sendable {
         // 执行（NE 在隧道之外，且主 App 退出后仍要更新），所以必须写进共享配置。
         out["geoipAutoUpdate"] = GeoIPSource.autoUpdate
         out["geoipCustomURL"] = GeoIPSource.customURL
+        out["surgeRuntime"] = _surgeRuntime.toDictionary()
         // MITM / 抓包：本机能力开关，不随配置档案走（见 MITMSettings）。
         // 证书路径不在这里写：由 NE 在共享容器里生成并回报到 state.json。
         var mitmPayload: [String: Any] = [
@@ -435,6 +440,68 @@ final class MergedTunnel: @unchecked Sendable {
         _localAllowLAN = config.allowLAN
         _localUser = config.username
         _localPass = config.password
+        persistLocked()
+        lock.unlock()
+    }
+
+    struct SurgeRuntimeOptions: Equatable, Sendable {
+        var proxyTestURL: String = ""
+        var internetTestURL: String = ""
+        var testTimeout: Int = 0
+        var readEtcHosts: Bool = false
+        var excludeSimpleHostnames: Bool? = nil
+        var udpPolicyNotSupportedBehaviour: String = ""
+        var hijackDNS: [String] = []
+        var logLevel: String = ""
+        var hosts: [[String: String]] = []
+
+        func toDictionary() -> [String: Any] {
+            var out: [String: Any] = [
+                "proxyTestURL": proxyTestURL,
+                "internetTestURL": internetTestURL,
+                "testTimeout": testTimeout,
+                "readEtcHosts": readEtcHosts,
+                "udpPolicyNotSupportedBehaviour": udpPolicyNotSupportedBehaviour,
+                "hijackDNS": hijackDNS,
+                "logLevel": logLevel,
+                "hosts": hosts,
+            ]
+            if let excludeSimpleHostnames {
+                out["excludeSimpleHostnames"] = excludeSimpleHostnames
+            }
+            return out
+        }
+
+        static func fromDictionary(_ dict: [String: Any]?) -> SurgeRuntimeOptions {
+            guard let dict else { return SurgeRuntimeOptions() }
+            var opts = SurgeRuntimeOptions()
+            opts.proxyTestURL = dict["proxyTestURL"] as? String ?? ""
+            opts.internetTestURL = dict["internetTestURL"] as? String ?? ""
+            opts.testTimeout = (dict["testTimeout"] as? NSNumber)?.intValue ?? 0
+            opts.readEtcHosts = dict["readEtcHosts"] as? Bool ?? false
+            if let b = dict["excludeSimpleHostnames"] as? Bool {
+                opts.excludeSimpleHostnames = b
+            }
+            opts.udpPolicyNotSupportedBehaviour = dict["udpPolicyNotSupportedBehaviour"] as? String ?? ""
+            opts.hijackDNS = dict["hijackDNS"] as? [String] ?? []
+            opts.logLevel = dict["logLevel"] as? String ?? ""
+            opts.hosts = dict["hosts"] as? [[String: String]] ?? []
+            return opts
+        }
+    }
+
+    var surgeRuntimeOptions: SurgeRuntimeOptions {
+        lock.lock(); defer { lock.unlock() }
+        return _surgeRuntime
+    }
+
+    func setSurgeRuntimeOptions(_ options: SurgeRuntimeOptions) {
+        lock.lock()
+        guard _surgeRuntime != options else {
+            lock.unlock()
+            return
+        }
+        _surgeRuntime = options
         persistLocked()
         lock.unlock()
     }

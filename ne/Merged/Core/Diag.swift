@@ -14,11 +14,75 @@ import os
 /// 日志调用线程只做 `os_log` + `queue.async`，**不格式化、不拿锁、不碰文件**；
 /// 所有格式化与批量写盘都在串行 utility 队列上完成。
 enum Diag {
+    enum Level: Int, Comparable, Sendable {
+        case verbose = 0
+        case info = 1
+        case notify = 2
+        case warning = 3
+        case error = 4
+
+        static func < (lhs: Level, rhs: Level) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+
+        static func parse(_ raw: String?) -> Level? {
+            guard let raw else { return nil }
+            switch raw.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "verbose": return .verbose
+            case "info": return .info
+            case "notify": return .notify
+            case "warning", "warn": return .warning
+            case "error": return .error
+            default: return nil
+            }
+        }
+    }
+
     /// 只由 `queue` 访问。
     nonisolated(unsafe) private static let formatter = ISO8601DateFormatter()
     nonisolated(unsafe) private static var buffer: [String] = []
     nonisolated(unsafe) private static var flushScheduled = false
     nonisolated(unsafe) private static var wroteSinceSizeCheck = 0
+    private static let levelLock = NSLock()
+    nonisolated(unsafe) private static var _minLevel: Level = .verbose
+
+    static var currentLogLevel: Level {
+        levelLock.lock(); defer { levelLock.unlock() }
+        return _minLevel
+    }
+
+    static func setLogLevel(_ level: Level) {
+        levelLock.lock()
+        _minLevel = level
+        levelLock.unlock()
+    }
+
+    static func setLogLevel(_ raw: String?) {
+        setLogLevel(Level.parse(raw) ?? .verbose)
+    }
+
+    static func inferredLevel(tag: String, message: String) -> Level {
+        let lower = message.lowercased()
+        if lower.contains("失败") || lower.contains("错误") || lower.contains("崩溃")
+            || lower.contains("异常") || lower.contains("无效") || lower.contains("拒绝")
+            || lower.contains("error") || lower.contains("failed") {
+            return .error
+        }
+        if lower.contains("警告") || lower.contains("超时") || lower.contains("熔断")
+            || lower.contains("已满") || lower.contains("冷却") || lower.contains("丢失")
+            || lower.contains("丢弃") || lower.contains("阻断") || lower.contains("warn")
+            || lower.contains("timeout") {
+            return .warning
+        }
+        switch tag.lowercased() {
+        case "pump", "outbound", "timing", "flow", "latency", "fake":
+            return .verbose
+        case "lifecycle", "merged", "rule":
+            return .notify
+        default:
+            return .info
+        }
+    }
 
     private static let queue = DispatchQueue(label: "com.alick.sdp.diag.write",
                                              qos: .utility)
@@ -42,9 +106,20 @@ enum Diag {
     }
 
     static func log(_ tag: String, _ message: String) {
+        log(inferredLevel(tag: tag, message: message), tag, message)
+    }
+
+    static func log(_ level: Level, _ tag: String, _ message: String) {
+        guard level >= currentLogLevel else { return }
+        let osType: OSLogType
+        switch level {
+        case .error: osType = .error
+        case .verbose: osType = .debug
+        default: osType = .default
+        }
         // 统一日志是异步排队的，先写；它不依赖文件队列。
         os_log("%{public}@", log: OSLog(subsystem: "com.alick.flame.tunnel", category: tag),
-               type: .default, message)
+               type: osType, message)
         // 自检探针：同步投递一份原文（生产为 nil）。
         if let sink { sink(tag, message) }
 

@@ -89,8 +89,12 @@ enum GeoIPUpdater {
                 } else {
                     c = try fetchCustom(base: custom, edition: "GeoLite2-Country",
                                         destination: countryPath())
-                    a = try fetchCustom(base: custom, edition: "GeoLite2-ASN",
-                                        destination: asnPath())
+                    if candidateURLs(base: custom, edition: "GeoLite2-ASN").isEmpty {
+                        a = nil
+                    } else {
+                        a = try fetchCustom(base: custom, edition: "GeoLite2-ASN",
+                                            destination: asnPath())
+                    }
                 }
                 completion(.success(UpdateOutcome(countryDate: c, asnDate: a)))
             } catch {
@@ -160,8 +164,11 @@ enum GeoIPUpdater {
               let host = comps.host, !host.isEmpty else { return [] }
         let path = comps.path
         if path.hasSuffix(".mmdb.gz") || path.hasSuffix(".mmdb") {
+            let file = (path as NSString).lastPathComponent.lowercased()
+            let matchesShortName = (edition == "GeoLite2-Country" && (file == "country.mmdb" || file == "country.mmdb.gz"))
+                || (edition == "GeoLite2-ASN" && (file == "asn.mmdb" || file == "asn.mmdb.gz"))
             // 直链：文件名必须与 edition 对得上，否则会把 Country 写进 ASN 文件。
-            guard path.contains(edition) else { return [] }
+            guard path.contains(edition) || matchesShortName else { return [] }
             guard let url = comps.url else { return [] }
             return [url]
         }

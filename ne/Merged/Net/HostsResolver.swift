@@ -1,0 +1,264 @@
+import Foundation
+import Darwin
+
+/// Surge `[Host]` 与 `read-etc-hosts` 解析器（带 `/etc/hosts` mtime 缓存）。
+///
+/// 保持无 NetworkExtension/Tsbridge 依赖，便于纯 Swift 6 独立自检编译。
+final class HostsResolver: @unchecked Sendable {
+    enum LookupResult: Equatable, Sendable {
+        case ipv4([String])
+        case upstream(String)
+        case none
+    }
+
+    private let lock = NSLock()
+    private var exactEntries: [String: LookupResult] = [:]
+    private var wildcardEntries: [(pattern: String, result: LookupResult)] = []
+    private var readEtcHosts: Bool = false
+    private let etcHostsPath: String
+    private var etcHostsMtime: Date?
+    private var etcHostsSize: Int64 = -1
+    private var etcHostsTable: [String: [String]] = [:]
+    private var _etcHostsReloadCount: Int = 0
+
+    init(etcHostsPath: String = "/etc/hosts") {
+        self.etcHostsPath = etcHostsPath
+    }
+
+    var etcHostsReloadCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return _etcHostsReloadCount
+    }
+
+    func configure(entries: [(host: String, value: String)], readEtcHosts: Bool) {
+        var nextExact: [String: LookupResult] = [:]
+        var nextWildcard: [(pattern: String, result: LookupResult)] = []
+
+        for item in entries {
+            let rawHost = item.host.trimmingCharacters(in: .whitespaces).lowercased()
+            let host = rawHost.hasSuffix(".") ? String(rawHost.dropLast()) : rawHost
+            guard !host.isEmpty else { continue }
+            guard let parsed = Self.parseValue(item.value) else { continue }
+            if host.contains("*") || host.contains("?") {
+                nextWildcard.append((host, parsed))
+            } else {
+                nextExact[host] = parsed
+            }
+        }
+
+        lock.lock()
+        exactEntries = nextExact
+        wildcardEntries = nextWildcard
+        self.readEtcHosts = readEtcHosts
+        lock.unlock()
+    }
+
+    func lookup(_ domain: String) -> LookupResult {
+        var normalized = domain.trimmingCharacters(in: .whitespaces).lowercased()
+        if normalized.hasSuffix(".") { normalized.removeLast() }
+        guard !normalized.isEmpty else { return .none }
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let hit = exactEntries[normalized] {
+            return hit
+        }
+        for entry in wildcardEntries {
+            if WildcardMatch.matches(entry.pattern, normalized, caseSensitive: false) {
+                return entry.result
+            }
+        }
+        if readEtcHosts {
+            reloadEtcHostsIfNeededLocked()
+            if let ips = etcHostsTable[normalized], !ips.isEmpty {
+                return .ipv4(ips)
+            }
+        }
+        return .none
+    }
+
+    private static func parseValue(_ rawValue: String) -> LookupResult? {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("server:") {
+            let server = String(trimmed.dropFirst("server:".count))
+                .trimmingCharacters(in: .whitespaces)
+            let lower = server.lowercased()
+            guard !server.isEmpty, lower != "system", lower != "syslib" else {
+                return nil
+            }
+            return .upstream(server)
+        }
+        let ips = trimmed.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { Profile.GeneralSettings.isValidIPv4($0) }
+        guard !ips.isEmpty else { return nil }
+        return .ipv4(ips)
+    }
+
+    private func reloadEtcHostsIfNeededLocked() {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: etcHostsPath),
+              let mtime = attrs[.modificationDate] as? Date else {
+            if !etcHostsTable.isEmpty {
+                etcHostsTable = [:]
+            }
+            etcHostsMtime = nil
+            etcHostsSize = -1
+            return
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+        if etcHostsMtime == mtime && etcHostsSize == size {
+            return
+        }
+
+        guard let content = try? String(contentsOfFile: etcHostsPath, encoding: .utf8) else {
+            return
+        }
+        var table: [String: [String]] = [:]
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let noComment: Substring
+            if let hash = rawLine.firstIndex(of: "#") {
+                noComment = rawLine[..<hash]
+            } else {
+                noComment = rawLine
+            }
+            let tokens = noComment.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map(String.init)
+            guard tokens.count >= 2 else { continue }
+            let ip = tokens[0]
+            guard Profile.GeneralSettings.isValidIPv4(ip) else { continue }
+            for alias in tokens.dropFirst() {
+                var host = alias.trimmingCharacters(in: .whitespaces).lowercased()
+                if host.hasSuffix(".") { host.removeLast() }
+                guard !host.isEmpty else { continue }
+                var list = table[host] ?? []
+                if !list.contains(ip) {
+                    list.append(ip)
+                    table[host] = list
+                }
+            }
+        }
+        etcHostsTable = table
+        etcHostsMtime = mtime
+        etcHostsSize = size
+        _etcHostsReloadCount += 1
+    }
+}
+
+/// Surge `hijack-dns` 目标过滤器：支持 `*:53`、`*`、`<ipv4>:port`、`<ipv4>`。
+struct HijackDNSFilter: Sendable {
+    static let empty = HijackDNSFilter()
+
+    private let wildcardPorts: Set<UInt16>
+    private let exactTargets: Set<UInt64>
+
+    var isEmpty: Bool { wildcardPorts.isEmpty && exactTargets.isEmpty }
+
+    init(entries: [String] = []) {
+        var ports: Set<UInt16> = []
+        var targets: Set<UInt64> = []
+
+        for raw in entries {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            let host: String
+            let port: UInt16
+            if let colon = trimmed.lastIndex(of: ":") {
+                host = String(trimmed[..<colon])
+                let portStr = String(trimmed[trimmed.index(after: colon)...])
+                guard let p = UInt16(portStr), p > 0 else { continue }
+                port = p
+            } else {
+                host = trimmed
+                port = 53
+            }
+            if host == "*" {
+                ports.insert(port)
+            } else if Profile.GeneralSettings.isValidIPv4(host) {
+                var addr = in_addr()
+                if host.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 {
+                    let key = (UInt64(addr.s_addr) << 16) | UInt64(port)
+                    targets.insert(key)
+                }
+            }
+        }
+
+        self.wildcardPorts = ports
+        self.exactTargets = targets
+    }
+
+    @inline(__always)
+    func shouldHijack(dst: UInt32, port: UInt16) -> Bool {
+        if isEmpty { return false }
+        if wildcardPorts.contains(port) { return true }
+        return exactTargets.contains((UInt64(dst) << 16) | UInt64(port))
+    }
+}
+
+/// NE 侧消费的 Surge `[General]` + `[Host]` 统一运行时视图。
+///
+/// 优先读取 `ne-config.json["surgeRuntime"]`（由宿主 App 在保存/切换档案时同步），
+/// 未提供时回退到 `profile.general` / `profile.hosts`（兼容独立启动或纯 `profile.yaml`）。
+struct SurgeRuntimeConfig: Equatable, Sendable {
+    var proxyTestURL: String? = nil
+    var internetTestURL: String? = nil
+    var testTimeout: Int? = nil
+    var readEtcHosts: Bool = false
+    var excludeSimpleHostnames: Bool = false
+    var excludeSimpleHostnamesExplicit: Bool? = nil
+    var udpPolicyNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject
+    var hijackDNS: [String] = []
+    var logLevel: String? = nil
+    var hosts: [Profile.HostEntry] = []
+
+    static func resolve(cfg: [String: Any], profile: Profile) -> SurgeRuntimeConfig {
+        if let raw = cfg["surgeRuntime"] as? [String: Any] {
+            var out = SurgeRuntimeConfig()
+            if let s = raw["proxyTestURL"] as? String, !s.isEmpty {
+                out.proxyTestURL = s
+            }
+            if let s = raw["internetTestURL"] as? String, !s.isEmpty {
+                out.internetTestURL = s
+            }
+            if let n = (raw["testTimeout"] as? NSNumber)?.intValue, n > 0 {
+                out.testTimeout = n
+            }
+            out.readEtcHosts = (raw["readEtcHosts"] as? Bool) ?? false
+            if let b = raw["excludeSimpleHostnames"] as? Bool {
+                out.excludeSimpleHostnames = b
+                out.excludeSimpleHostnamesExplicit = b
+            }
+            if let s = raw["udpPolicyNotSupportedBehaviour"] as? String,
+               let parsed = UDPNotSupportedBehaviour.parse(s) {
+                out.udpPolicyNotSupportedBehaviour = parsed
+            }
+            out.hijackDNS = (raw["hijackDNS"] as? [String]) ?? []
+            if let s = raw["logLevel"] as? String, !s.isEmpty {
+                out.logLevel = s
+            }
+            if let rawHosts = raw["hosts"] as? [[String: String]] {
+                out.hosts = rawHosts.compactMap { item in
+                    guard let h = item["host"], !h.isEmpty,
+                          let v = item["value"], !v.isEmpty else { return nil }
+                    return Profile.HostEntry(host: h, value: v)
+                }
+            }
+            return out
+        }
+
+        var out = SurgeRuntimeConfig()
+        let g = profile.general
+        out.proxyTestURL = g.proxyTestURL
+        out.internetTestURL = g.internetTestURL
+        out.testTimeout = g.testTimeout
+        out.readEtcHosts = g.readEtcHosts ?? false
+        out.excludeSimpleHostnames = g.excludeSimpleHostnames ?? false
+        out.excludeSimpleHostnamesExplicit = g.excludeSimpleHostnames
+        out.udpPolicyNotSupportedBehaviour = UDPNotSupportedBehaviour.parse(g.udpPolicyNotSupportedBehaviour) ?? .reject
+        out.hijackDNS = g.hijackDNS
+        out.logLevel = g.logLevel
+        out.hosts = profile.hosts
+        return out
+    }
+}

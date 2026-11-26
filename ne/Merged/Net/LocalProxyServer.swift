@@ -139,6 +139,10 @@ final class LocalProxyServer: @unchecked Sendable {
     var directRoutes: [String] = []
     /// 预编译 skip-proxy + directRoutes 索引，避免每条连接重解析 CIDR 与字符串。
     var skipMatcher = SkipMatcher.empty
+    /// Surge `exclude-simple-hostnames`：单标签主机名直接走 DIRECT。
+    var excludeSimpleHostnames: Bool = false
+    /// Surge `udp-policy-not-supported-behaviour`：节点不支持 UDP 时的兜底行为。
+    var udpNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject
     /// 缓存 Basic 认证期望值，避免每个 HTTP 请求重复做 Base64 编码。
     var cachedBasicAuth: String?
 
@@ -172,6 +176,8 @@ final class LocalProxyServer: @unchecked Sendable {
 
     func configure(ruleEngine: RuleEngine?, uaRules: [UserAgentRules.Rule]?,
                    skipProxy: [String] = [], directRoutes: [String] = [],
+                   excludeSimpleHostnames: Bool = false,
+                   udpNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject,
                    resolveDirect: ((String) -> UInt32?)? = nil) {
         let compiledSkip = SkipMatcher(skipProxy: skipProxy, directRoutes: directRoutes)
         lock.lock()
@@ -180,6 +186,8 @@ final class LocalProxyServer: @unchecked Sendable {
         self.skipProxy = skipProxy
         self.directRoutes = directRoutes
         self.skipMatcher = compiledSkip
+        self.excludeSimpleHostnames = excludeSimpleHostnames
+        self.udpNotSupportedBehaviour = udpNotSupportedBehaviour
         self.resolveDirect = resolveDirect
         lock.unlock()
     }

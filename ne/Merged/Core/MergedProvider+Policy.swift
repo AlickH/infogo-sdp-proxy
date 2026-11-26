@@ -713,7 +713,8 @@ extension MergedProvider {
             proxy.httpServer = server
             proxy.httpsEnabled = true
             proxy.httpsServer = server
-            proxy.excludeSimpleHostnames = true
+            let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: Self.loadProfile())
+            proxy.excludeSimpleHostnames = surge.excludeSimpleHostnamesExplicit ?? true
             // exceptionList 是**域名后缀**，不能放 CIDR；IP 段排除属于 TUN
             // 的 excludedRoutes，见 PacketDispatcher.buildSettings。
             var bypass = ["localhost", "*.local", "*.ts.net"]

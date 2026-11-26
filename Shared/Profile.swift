@@ -27,13 +27,181 @@ struct RuleProvider: Equatable {
     var interval: Int = 86400
 }
 
+enum UDPNotSupportedBehaviour: String, Equatable, Sendable {
+    case reject = "REJECT"
+    case direct = "DIRECT"
+
+    static func parse(_ raw: String?) -> UDPNotSupportedBehaviour? {
+        guard let raw else { return nil }
+        switch raw.trimmingCharacters(in: .whitespaces).uppercased() {
+        case "DIRECT": return .direct
+        case "REJECT": return .reject
+        default: return nil
+        }
+    }
+}
+
 struct Profile: Equatable {
     /// Surge `[General]` 段落中与本机网络行为直接对应的配置项。
     struct GeneralSettings: Equatable {
         var dnsServers: [String] = []
         var encryptedDNSServers: [String] = []
         var skipProxy: [String] = []
+        var httpListen: String? = nil
+        var socks5Listen: String? = nil
+        var allowWiFiAccess: Bool? = nil
+        var tunExcludedRoutes: [String] = []
+        var proxyTestURL: String? = nil
+        var internetTestURL: String? = nil
+        var testTimeout: Int? = nil
+        var geoipMaxmindURL: String? = nil
+        var readEtcHosts: Bool? = nil
+        var excludeSimpleHostnames: Bool? = nil
+        var udpPolicyNotSupportedBehaviour: String? = nil
+        var hijackDNS: [String] = []
+        var logLevel: String? = nil
         var hasGeneralSection: Bool = false
+
+        var hasAnyValue: Bool {
+            hasGeneralSection
+                || !dnsServers.isEmpty
+                || !encryptedDNSServers.isEmpty
+                || !skipProxy.isEmpty
+                || httpListen != nil
+                || socks5Listen != nil
+                || allowWiFiAccess != nil
+                || !tunExcludedRoutes.isEmpty
+                || proxyTestURL != nil
+                || internetTestURL != nil
+                || testTimeout != nil
+                || geoipMaxmindURL != nil
+                || readEtcHosts != nil
+                || excludeSimpleHostnames != nil
+                || udpPolicyNotSupportedBehaviour != nil
+                || !hijackDNS.isEmpty
+                || logLevel != nil
+        }
+
+        static func isValidIPv4(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4 else { return false }
+            for part in parts {
+                guard !part.isEmpty, part.count <= 3,
+                      part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let val = Int(part), (0...255).contains(val) else {
+                    return false
+                }
+            }
+            return true
+        }
+
+        static func isValidIPv4CIDR(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  isValidIPv4(String(parts[0])),
+                  !parts[1].isEmpty,
+                  parts[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let prefix = Int(parts[1]), (0...32).contains(prefix) else {
+                return false
+            }
+            return true
+        }
+
+        static func parseListenAddress(_ raw: String) -> (host: String, port: Int, isWildcard: Bool)? {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            let host: String
+            let portStr: String
+            if trimmed.hasPrefix("[") {
+                guard let close = trimmed.firstIndex(of: "]") else { return nil }
+                host = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+                let rest = trimmed[trimmed.index(after: close)...]
+                guard rest.hasPrefix(":") else { return nil }
+                portStr = String(rest.dropFirst())
+                guard host.contains(":") else { return nil }
+            } else {
+                guard let colon = trimmed.lastIndex(of: ":") else { return nil }
+                host = String(trimmed[..<colon])
+                portStr = String(trimmed[trimmed.index(after: colon)...])
+                guard !host.isEmpty, !host.contains(":") else { return nil }
+                guard isValidIPv4(host) || host.lowercased() == "localhost" || host == "*" else {
+                    return nil
+                }
+            }
+            guard !portStr.isEmpty,
+                  portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let port = Int(portStr), (1...65535).contains(port) else {
+                return nil
+            }
+            let isWildcard = (host == "0.0.0.0" || host == "::" || host == "*")
+            return (host, port, isWildcard)
+        }
+
+        static func isValidHTTPURL(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard let comps = URLComponents(string: trimmed),
+                  let scheme = comps.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = comps.host, !host.isEmpty else {
+                return false
+            }
+            return true
+        }
+
+        static func isValidHijackDNSEntry(_ raw: String) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return false }
+            if trimmed == "*" || isValidIPv4(trimmed) {
+                return true
+            }
+            guard let colon = trimmed.lastIndex(of: ":") else { return false }
+            let host = String(trimmed[..<colon])
+            let portStr = String(trimmed[trimmed.index(after: colon)...])
+            guard !portStr.isEmpty,
+                  portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let port = Int(portStr), (1...65535).contains(port) else {
+                return false
+            }
+            return host == "*" || isValidIPv4(host)
+        }
+
+        static func normalizeLogLevel(_ raw: String) -> String? {
+            let lower = raw.trimmingCharacters(in: .whitespaces).lowercased()
+            switch lower {
+            case "verbose", "info", "notify", "warning", "error":
+                return lower
+            case "warn":
+                return "warning"
+            default:
+                return nil
+            }
+        }
+
+        static func normalizeUDPNotSupportedBehaviour(_ raw: String) -> String? {
+            UDPNotSupportedBehaviour.parse(raw)?.rawValue
+        }
+
+        static func isSimpleHostname(_ raw: String) -> Bool {
+            var s = raw.trimmingCharacters(in: .whitespaces)
+            if s.hasSuffix(".") {
+                s.removeLast()
+            }
+            guard !s.isEmpty else { return false }
+            for ch in s {
+                if ch == "." || ch == ":" || ch == "[" || ch == "]" || ch == "/" || ch.isWhitespace {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    /// Surge `[Host]` 单条映射。
+    struct HostEntry: Equatable, Sendable {
+        var host: String
+        var value: String
     }
 
     /// Surge `[MITM]` 段落配置。
@@ -54,6 +222,7 @@ struct Profile: Equatable {
     }
 
     var general = GeneralSettings()
+    var hosts: [HostEntry] = []
     var mitm = MITMProfileSettings()
     var urlRewrites: [URLRewriteRule] = []
     var proxies: [Proxy] = []
@@ -789,6 +958,7 @@ struct Profile: Equatable {
         var testURL: String = ""
         var interval: Int = 300
         var timeout: Int = 5
+        var hasExplicitTimeout: Bool = false
         /// Surge 式组级 underlying-proxy：组内每个成员都通过这个前置代理。
         var underlyingProxy: String = ""
         /// mihomo 式组级 dialer-proxy：组内每个成员都通过这个前置代理。

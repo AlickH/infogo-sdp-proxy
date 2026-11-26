@@ -577,9 +577,10 @@ enum ProfileYAML {
             let interval = (item["interval"] as? Int)
                 ?? (item["interval"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 ?? 300
-            let timeout = (item["timeout"] as? Int)
+            let explicitTimeout = (item["timeout"] as? Int)
                 ?? (item["timeout"] as? String).flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-                ?? 5
+            let timeout = explicitTimeout ?? 5
+            let hasExplicitTimeout = (explicitTimeout != nil)
             let underlying = (item["underlying-proxy"] as? String) ?? ""
             let dialer = (item["dialer-proxy"] as? String) ?? ""
             let policyPriority = (item["policy-priority"] as? String) ?? ""
@@ -598,6 +599,7 @@ enum ProfileYAML {
                                              filter: filter, excludeFilter: exclude,
                                              testURL: testURL,
                                              interval: interval, timeout: timeout,
+                                             hasExplicitTimeout: hasExplicitTimeout,
                                              underlyingProxy: underlying,
                                              dialerProxy: dialer,
                                              policyPriority: policyPriority,
@@ -908,7 +910,9 @@ enum ProfileYAML {
                 out.append("    tolerance: \(g.tolerance)")
             }
             out.append("    interval: \(g.interval)")
-            out.append("    timeout: \(g.timeout)")
+            if g.hasExplicitTimeout || g.timeout != 5 {
+                out.append("    timeout: \(g.timeout)")
+            }
         }
 
         // 两个 providers 段都必须输出。

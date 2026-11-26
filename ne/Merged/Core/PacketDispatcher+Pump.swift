@@ -39,6 +39,8 @@ extension PacketDispatcher {
             let defaultOut = self.defaultOutbound
             let directEngine = self.directEngine
             let quicBlock = self.quicBlockPredicate
+            let excludeSimple = self.excludeSimpleHostnames
+            let hijackDNS = self.hijackDNSFilter
             self.lock.unlock()
             // 同引擎批量投递：一次 readPackets 回调里的包按引擎攒起来，
             // 回调结束前每个引擎投一次，把逐包跨语言调用摊薄。只有 L3 透传
@@ -184,7 +186,7 @@ extension PacketDispatcher {
                 // DNS 查询拦截。系统 DNS 指向 198.18.0.2，发往它的包会
                 // 随 utun 进到这里。必须在规则之前处理：这些包不该被
                 // 当成普通流量分给某个引擎（会绕一圈回到自己）。
-                if self.interceptDNS(packet, dst: dst) { continue }
+                if self.interceptDNS(packet, dst: dst, hijackFilter: hijackDNS) { continue }
 
                 // 出站解析顺序：用户规则 → 引擎自带路由 → 默认出站。
                 // 规则优先，这样「IP-CIDR,...,DIRECT」能盖过某条隧道
@@ -230,35 +232,40 @@ extension PacketDispatcher {
                     // 没有 fake-IP 的直连 IP 也尽量用 TLS SNI / HTTP Host 恢复域名，
                     // 这样 DOMAIN 规则对“应用自带 DNS / 直接 IP”仍然生效。
                     domain = hit?.domain ?? sniff.host
-                    let ctx = MatchContext(
-                        destination: dst,
-                        port: hdr.dstPort,
-                        domain: domain,
-                        ipProtocol: hdr.proto,
-                        source: hdr.src,
-                        inType: "TUN",
-                        sniffedProtocol: sniff.proto,
-                        realIP: realIP
-                    )
-                    let matched = rules?.matchedRule(for: ctx)
-                    if let matched, let engine = rules {
-                        resolvedOutbound = engine.outbound(for: matched, context: ctx)
-                        matchedRuleSource = matched.source
-                    } else if let finalSource = rules?.finalRuleSource,
-                              let final = rules?.finalOutbound(for: ctx) {
-                        resolvedOutbound = final
-                        matchedRuleSource = finalSource
-                    } else if let engine = table?.match(dst)?.engine {
-                        resolvedOutbound = .tunnel(engine)
-                    } else if let d = defaultOut {
-                        resolvedOutbound = d
-                    } else {
-                        if !self.warnedMissingFinal {
-                            self.warnedMissingFinal = true
-                            Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
-                                    + "请在「规则」页设置「其余流量」的出栈策略。")
-                        }
+                    if excludeSimple, let d = domain,
+                       Profile.GeneralSettings.isSimpleHostname(d) {
                         resolvedOutbound = .direct
+                    } else {
+                        let ctx = MatchContext(
+                            destination: dst,
+                            port: hdr.dstPort,
+                            domain: domain,
+                            ipProtocol: hdr.proto,
+                            source: hdr.src,
+                            inType: "TUN",
+                            sniffedProtocol: sniff.proto,
+                            realIP: realIP
+                        )
+                        let matched = rules?.matchedRule(for: ctx)
+                        if let matched, let engine = rules {
+                            resolvedOutbound = engine.outbound(for: matched, context: ctx)
+                            matchedRuleSource = matched.source
+                        } else if let finalSource = rules?.finalRuleSource,
+                                  let final = rules?.finalOutbound(for: ctx) {
+                            resolvedOutbound = final
+                            matchedRuleSource = finalSource
+                        } else if let engine = table?.match(dst)?.engine {
+                            resolvedOutbound = .tunnel(engine)
+                        } else if let d = defaultOut {
+                            resolvedOutbound = d
+                        } else {
+                            if !self.warnedMissingFinal {
+                                self.warnedMissingFinal = true
+                                Diag.log("rule", "警告：规则中没有 FINAL，未命中的流量一律直连。"
+                                        + "请在「规则」页设置「其余流量」的出栈策略。")
+                            }
+                            resolvedOutbound = .direct
+                        }
                     }
                 }
                 if !wasPinned, let connKey, let resolvedOutbound {

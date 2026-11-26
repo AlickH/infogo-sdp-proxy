@@ -180,6 +180,7 @@ targets:
       - path: "ne/Proxy/Core/GostRelayUDPTransport.swift"
       - path: "ne/Merged/Net/DirectEgress.swift"
       - path: "ne/Merged/Net/DnsMessage.swift"
+      - path: "ne/Merged/Net/HostsResolver.swift"
       - path: "ne/Merged/Net/DnsProxy.swift"
       - path: "ne/Merged/Net/DnsDoTConnection.swift"
       - path: "Vendor/SpotierCore/EasyTierWire/ETDirectConnector.swift"

@@ -401,6 +401,7 @@ struct DNSPolicy: Sendable {
 /// 包写回 flow。这是 packet tunnel 里接管 DNS 的唯一正确路径。
 final class DnsProxy {
     private let pool: FakeIPPool
+    private let hostsResolver = HostsResolver()
     /// 上游 DNS 地址（配置里的，或系统快照）
     /// MagicDNS：由隧道引擎自己回答的 zone。返回 nil 表示不属于任何引擎。
     /// 命中时返回真实虚拟地址，**不分配假 IP**——否则应用连到假 IP，
@@ -578,6 +579,10 @@ final class DnsProxy {
         Diag.log("dns", "网络路径变化，清空上游冷却")
     }
 
+    func setHosts(_ entries: [(host: String, value: String)], readEtcHosts: Bool) {
+        hostsResolver.configure(entries: entries, readEtcHosts: readEtcHosts)
+    }
+
     func setUpstreams(_ list: [String]) {
         guard !list.isEmpty else { return }
         upstreamsLock.lock()
@@ -611,6 +616,39 @@ final class DnsProxy {
             return true
         }
 
+        // 静态 [Host] 与 /etc/hosts 优先于上游查询。
+        let hostHit = hostsResolver.lookup(domain)
+        let decision = decide?(domain, nil) ?? .pass
+
+        if case .ipv4(let ips) = hostHit, let firstIP = ips.first {
+            if qtype == 28, let nodata = DnsMessage.noDataResponse(query) {
+                Diag.log("dns", "\(domain) AAAA → NODATA（Hosts 仅 IPv4）")
+                completion(nodata)
+                return true
+            }
+            if qtype == 1 {
+                if decision == .reject,
+                   let null = DnsMessage.rewriteARecord(query, ip: "0.0.0.0", ttl: 10) {
+                    Diag.log("dns", "\(domain) ⇒ 已拦截（0.0.0.0）")
+                    completion(null)
+                    return true
+                }
+                if decision == .proxy, let fake = pool.allocate(domain: domain) {
+                    pool.setRealIPs(domain: domain, ips: ips)
+                    if let fakeResp = DnsMessage.rewriteARecord(query, ip: fake) {
+                        Diag.log("dns", "Hosts 命中 \(domain) ⇒ 假IP \(fake) (真实 \(firstIP))")
+                        completion(fakeResp)
+                        return true
+                    }
+                }
+                if let resp = DnsMessage.rewriteARecord(query, ip: firstIP, ttl: 60) {
+                    Diag.log("dns", "Hosts 命中 \(domain) → \(ips.joined(separator: ","))")
+                    completion(resp)
+                    return true
+                }
+            }
+        }
+
         // 只伪造 A 记录。AAAA 原样转发：伪造 IPv6 会让应用优先走 v6，
         // 而假 IP 池只有 v4，等于绕过规则。
         //
@@ -622,7 +660,6 @@ final class DnsProxy {
         // 拦截必须在 DNS 层做：如果把真实 IP 交给应用，数据面再按 IP 拦
         // 就已经晚了一步——连接会先建立起来，回 RST 只能算补救。直接给
         // 0.0.0.0 让应用连不上，是最干脆的拒绝。
-        let decision = decide?(domain, nil) ?? .pass
         // 代理域只有 IPv4 fake-IP。AAAA 若返回真实 IPv6，应用会优先走 v6，
         // 既绕过 fake-IP 规则，又可能在 TUN 里干等超时才回退 IPv4。
         // 直接返回 NODATA，让应用使用 A 记录。
@@ -638,6 +675,13 @@ final class DnsProxy {
         // 发出去（这正是「直连超时」的根因）。上游若返回假 IP 段地址
         // （典型：上游本身是另一套 fake-IP DNS），这条应答不能用。
         let rejectFakeAnswers = (decision == .pass)
+
+        let overrideServers: [String]?
+        if case .upstream(let customServer) = hostHit {
+            overrideServers = [customServer]
+        } else {
+            overrideServers = nil
+        }
 
         // 单次查询的硬超时。
         //
@@ -656,7 +700,8 @@ final class DnsProxy {
         }
         workQueue.asyncAfter(deadline: .now() + queryDeadline, execute: timer)
 
-        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers) { [weak self] response in
+        queryUpstream(query, domain: domain, rejectFakeAnswers: rejectFakeAnswers,
+                      overrideServers: overrideServers) { [weak self] response in
             guard let self else { return }
             guard once.claim() else { return }
             timer.cancel()
@@ -707,7 +752,20 @@ final class DnsProxy {
     /// requiredInterface，避免规则解析被自己的 utun 吸回。
     func resolveDirectIPv4(_ host: String, timeout: Int = 1) -> UInt32? {
         guard !host.isEmpty else { return nil }
-        let servers = policyServers(for: host) ?? activeUpstreams()
+        let hostHit = hostsResolver.lookup(host)
+        let overrideServers: [String]?
+        switch hostHit {
+        case .ipv4(let ips):
+            if let first = ips.first, let ip = IPPrefix.parseIP(first) {
+                return ip
+            }
+            overrideServers = nil
+        case .upstream(let srv):
+            overrideServers = [srv]
+        case .none:
+            overrideServers = nil
+        }
+        let servers = overrideServers ?? policyServers(for: host) ?? activeUpstreams()
         guard !servers.isEmpty else { return nil }
         let query = DnsMessage.buildQuery(host)
         let deadline = Date().addingTimeInterval(1.5)
@@ -851,9 +909,10 @@ final class DnsProxy {
 
     private func queryUpstream(_ query: Data, domain: String,
                                rejectFakeAnswers: Bool,
+                               overrideServers: [String]? = nil,
                                completion: @escaping (Data?) -> Void) {
-        // 域名分流：命中策略就只问策略里的上游，不再混用默认列表。
-        let policyTargets = policyServers(for: domain)
+        // 域名分流：[Host] server: 优先，其次 nameserver-policy，最后默认上游。
+        let policyTargets = overrideServers ?? policyServers(for: domain)
         let policyMatched = policyTargets != nil
         let all = policyTargets ?? activeUpstreams()
         let cooled = all.filter { upstreamAllowed($0) }

@@ -2,6 +2,30 @@ import Foundation
 import Network
 
 extension StreamProxyEngine {
+    enum UnsupportedUDPAction: Equatable, Sendable {
+        case reject
+        case direct(host: String)
+    }
+
+    static func resolveUnsupportedUDPAction(
+        behaviour: UDPNotSupportedBehaviour,
+        realIP: String?,
+        destination: String
+    ) -> UnsupportedUDPAction {
+        switch behaviour {
+        case .reject:
+            return .reject
+        case .direct:
+            if let realIP, !realIP.isEmpty, !realIP.hasPrefix(FakeIPPool.networkPrefix) {
+                return .direct(host: realIP)
+            }
+            if !destination.isEmpty, !destination.hasPrefix(FakeIPPool.networkPrefix) {
+                return .direct(host: destination)
+            }
+            return .reject
+        }
+    }
+
     /// 处理一条 SOCKS5 连接：握手 → 拿目标 → 用代理拨号 → 双向转发
     func deliverUDP(_ packet: Data, _ udp: UDPPacket.Parsed,
                             domain: String?,
@@ -52,7 +76,7 @@ extension StreamProxyEngine {
             udpLock.unlock()
         }
 
-        let isProxyPolicy = (policy != Self.directPolicy)
+        var effectiveIsProxy = (policy != Self.directPolicy)
         let asnHost = realIP ?? destination
         let targetASN: UInt64? = IPPrefix.parseIP(asnHost)
             .flatMap { GeoIPStore.shared.autonomousSystem(of: $0)?.number }
@@ -62,14 +86,29 @@ extension StreamProxyEngine {
         if policy == Self.directPolicy {
             transport = DirectUDPTransport(host: targetHost, port: udp.destinationPort)
         } else if let dialer = DialerRegistry.shared.dialer(for: policy) {
-            transport = dialer.udpTransport(host: targetHost,
-                                            port: udp.destinationPort,
-                                            queue: Self.udpTransportQueue)
+            if let udpT = dialer.udpTransport(host: targetHost,
+                                              port: udp.destinationPort,
+                                              queue: Self.udpTransportQueue) {
+                transport = udpT
+            } else {
+                switch Self.resolveUnsupportedUDPAction(
+                    behaviour: udpNotSupportedBehaviour,
+                    realIP: realIP,
+                    destination: destination
+                ) {
+                case .direct(let directHost):
+                    transport = DirectUDPTransport(host: directHost, port: udp.destinationPort)
+                    effectiveIsProxy = false
+                    Diag.log("proxy", "UDP 策略 \(policy) 不支持 UDP，按配置 DIRECT 直连 \(directHost):\(udp.destinationPort)")
+                case .reject:
+                    transport = nil
+                }
+            }
         } else {
             transport = nil
         }
         guard let transport else {
-            if isProxyPolicy {
+            if effectiveIsProxy {
                 LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
             }
             Diag.log("proxy", "UDP 无可用 transport \(targetHost):\(udp.destinationPort)")
@@ -82,13 +121,13 @@ extension StreamProxyEngine {
             outbound: { [weak self] reply in self?.outbound?(reply) }
         ) else {
             transport.close()
-            if isProxyPolicy {
+            if effectiveIsProxy {
                 LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
             }
             return
         }
 
-        if isProxyPolicy {
+        if effectiveIsProxy {
             created.onFirstReply = {
                 let rttMs = max(1, Int(Date().timeIntervalSince(flowStart) * 1000))
                 LatencyStore.shared.recordSuccess(
@@ -117,7 +156,7 @@ extension StreamProxyEngine {
         created.start()
 
         if let error = created.send(udp.payload) {
-            if isProxyPolicy {
+            if effectiveIsProxy {
                 LatencyStore.shared.recordFailure(policy, host: targetHost, asn: targetASN, isUDP: true)
             }
             Diag.log("proxy", "UDP 发送失败 \(key): \(error.localizedDescription)")

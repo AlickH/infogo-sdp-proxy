@@ -545,7 +545,9 @@ final class StreamProxyEngine: TunnelEngine {
             completion?(); return
         }
 
-        let target = probeTarget()
+        let (defaultTarget, defaultTimeout, targetsSnap, timeoutsSnap) = handleLock.withLock {
+            (defaultProbeTarget, defaultProbeTimeout, probeTargets, probeTimeouts)
+        }
         // 所有成员并发测速，不要串行等 5 秒超时。
         let group = DispatchGroup()
         let limit = DispatchSemaphore(value: 16)
@@ -554,9 +556,11 @@ final class StreamProxyEngine: TunnelEngine {
             DispatchQueue.global(qos: .utility).async {
                 limit.wait()
                 defer { limit.signal(); group.leave() }
-                let t = self.probeTargets[policy] ?? target
+                let t = targetsSnap[policy] ?? defaultTarget
+                let to = timeoutsSnap[policy] ?? defaultTimeout
                 let started = DialerRegistry.shared.probe(
-                    policy: policy, host: t.host, port: UInt16(t.port)
+                    policy: policy, host: t.host, port: UInt16(t.port),
+                    timeout: to
                 ) { ms in
                     LatencyStore.shared.report(engine: policy,
                                                rtt: ms.map { $0 / 1000.0 })
@@ -575,26 +579,68 @@ final class StreamProxyEngine: TunnelEngine {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    /// 探测目标：优先用配置里的 test-host，否则用公网 443。
+    /// 探测目标：优先用配置里的 test-host / proxy-test-url，否则用公网 anycast。
     /// 流式代理是「按 host:port 建连」，可以直接访问公网目标。
     func probeTarget() -> (host: String, port: Int) {
+        handleLock.lock(); defer { handleLock.unlock() }
         for policy in registeredPolicies {
             if let h = probeTargets[policy] { return h }
         }
-        // 用 anycast 地址固定测「客户端 ↔ 节点」的往返。
-        // 之前用 www.apple.com 解析出的 IP，往往是就近的中国/Akamai 节点，
-        // 美国出口再连回来要跨一次太平洋，RTT 直接翻倍（实测 465ms，
-        // Surge 同期 230ms）。anycast（1.1.1.1）从任何地区出发都近。
-        // gstatic 的 generate_204 是 mihomo 的默认测速目标，全球 anycast。
-        return ("www.gstatic.com", 80)
+        return defaultProbeTarget
     }
 
-    /// 每个上游自己的探测目标（来自其配置的 test-host / test-port）
+    /// 默认探测目标与超时（来自 Surge `[General]` `proxy-test-url` / `test-timeout`）。
+    var defaultProbeTarget: (host: String, port: Int) = ("www.gstatic.com", 80)
+    var defaultProbeTimeout: TimeInterval = 5
+    /// 每个上游自己的探测目标（来自其配置的 test-host / test-port 或所属组 url）
     var probeTargets: [String: (host: String, port: Int)] = [:]
+    /// 每个上游自己的探测超时（来自所属组显式 `timeout`）
+    var probeTimeouts: [String: TimeInterval] = [:]
+
+    func setDefaultProbeConfig(url: String?, timeout: Int?) {
+        handleLock.lock(); defer { handleLock.unlock() }
+        if let url, let parsed = URL(string: url), let host = parsed.host, !host.isEmpty {
+            let port = parsed.port ?? (parsed.scheme?.lowercased() == "http" ? 80 : 443)
+            defaultProbeTarget = (host, port)
+        } else {
+            defaultProbeTarget = ("www.gstatic.com", 80)
+        }
+        if let timeout, timeout > 0 {
+            defaultProbeTimeout = TimeInterval(timeout)
+        } else {
+            defaultProbeTimeout = 5
+        }
+    }
 
     func setProbeTarget(policy: String, host: String, port: Int) {
         handleLock.lock(); defer { handleLock.unlock() }
         probeTargets[policy] = (host, port)
+    }
+
+    func setProbeTimeout(policy: String, timeout: TimeInterval) {
+        guard timeout > 0 else { return }
+        handleLock.lock(); defer { handleLock.unlock() }
+        probeTimeouts[policy] = timeout
+    }
+
+    func clearProbeOverrides() {
+        handleLock.lock(); defer { handleLock.unlock() }
+        probeTargets.removeAll()
+        probeTimeouts.removeAll()
+    }
+
+    /// 节点不支持 UDP 转发时的兜底行为（REJECT / DIRECT）。
+    private var _udpNotSupportedBehaviour: UDPNotSupportedBehaviour = .reject
+
+    var udpNotSupportedBehaviour: UDPNotSupportedBehaviour {
+        lock.lock(); defer { lock.unlock() }
+        return _udpNotSupportedBehaviour
+    }
+
+    func setUDPNotSupportedBehaviour(_ behaviour: UDPNotSupportedBehaviour) {
+        lock.lock()
+        _udpNotSupportedBehaviour = behaviour
+        lock.unlock()
     }
 
     /// 首次投递时才建立 hev（lwIP 栈 + SOCKS 监听）。

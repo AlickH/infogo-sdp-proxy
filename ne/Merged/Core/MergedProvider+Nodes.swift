@@ -60,6 +60,10 @@ extension MergedProvider {
         // 组被解析成了这个引擎本身，组逻辑全被绕过。
         let engine = streamEngine ?? StreamProxyEngine(name: "__stream__")
         streamEngine = engine
+        let surge = SurgeRuntimeConfig.resolve(cfg: cfg, profile: profile)
+        engine.setUDPNotSupportedBehaviour(surge.udpPolicyNotSupportedBehaviour)
+        engine.clearProbeOverrides()
+        engine.setDefaultProbeConfig(url: surge.proxyTestURL, timeout: surge.testTimeout)
         // 组级前置代理：组内所有流式成员都通过同一个前置代理。
         // 节点自己的配置优先；dialer-proxy（mihomo）与 underlying-proxy（Surge）
         // 在节点上同时出现时由 DialerRegistry 按 mihomo 语义取 dialer-proxy。
@@ -108,13 +112,21 @@ extension MergedProvider {
             DialerRegistry.shared.setPolicyResolver(nil)
             return nil
         }
-        // 策略组自己的 test-url 优先于节点 test-host：把成员目标写进
-        // StreamProxyEngine，测速时按节点使用（与 mihomo 的 group url 一致）。
-        for g in profile.proxyGroups where !g.testURL.isEmpty {
-            guard let url = URL(string: g.testURL), let host = url.host else { continue }
-            let port = UInt16(url.port ?? (url.scheme == "http" ? 80 : 443))
-            for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
-                engine.setProbeTarget(policy: member, host: host, port: Int(port))
+        // 策略组自己的 test-url / timeout 优先于全局与节点默认值：把成员目标写进
+        // StreamProxyEngine，测速时按节点使用（与 mihomo / Surge 语义一致）。
+        for g in profile.proxyGroups {
+            if !g.testURL.isEmpty,
+               let url = URL(string: g.testURL),
+               let host = url.host, !host.isEmpty {
+                let port = UInt16(url.port ?? (url.scheme == "http" ? 80 : 443))
+                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                    engine.setProbeTarget(policy: member, host: host, port: Int(port))
+                }
+            }
+            if g.hasExplicitTimeout, g.timeout > 0 {
+                for member in g.proxies where streamNodes.contains(where: { $0.name == member }) {
+                    engine.setProbeTimeout(policy: member, timeout: TimeInterval(g.timeout))
+                }
             }
         }
         return engine

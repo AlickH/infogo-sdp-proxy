@@ -101,12 +101,17 @@ final class GeoIPRefresher: @unchecked Sendable {
 
         do {
             let country = try Self.download(base: base, edition: "GeoLite2-Country")
-            let asn = try Self.download(base: base, edition: "GeoLite2-ASN")
+            let hasASNURL = !Self.candidateURLs(base: base, edition: "GeoLite2-ASN").isEmpty
+            let asnData: Data? = hasASNURL
+                ? try Self.download(base: base, edition: "GeoLite2-ASN")
+                : nil
             // 两个都成功才落盘：避免出现「Country 换了、ASN 还是旧的」半更新态。
             try country.write(to: URL(fileURLWithPath: countryPath), options: .atomic)
-            try asn.write(to: URL(fileURLWithPath: asnPath), options: .atomic)
+            if let asnData {
+                try asnData.write(to: URL(fileURLWithPath: asnPath), options: .atomic)
+            }
             lock.lock(); lastSuccess = Date(); lastError = nil; lock.unlock()
-            Diag.log("geoip", "更新完成 country=\(country.count)B asn=\(asn.count)B")
+            Diag.log("geoip", "更新完成 country=\(country.count)B asn=\(asnData?.count ?? 0)B")
             Self.reload()
         } catch {
             lock.lock(); lastError = error.localizedDescription; lock.unlock()
@@ -156,7 +161,10 @@ final class GeoIPRefresher: @unchecked Sendable {
               let host = comps.host, !host.isEmpty else { return [] }
         let path = comps.path
         if path.hasSuffix(".mmdb.gz") || path.hasSuffix(".mmdb") {
-            guard path.contains(edition), let url = comps.url else { return [] }
+            let file = (path as NSString).lastPathComponent.lowercased()
+            let matchesShortName = (edition == "GeoLite2-Country" && (file == "country.mmdb" || file == "country.mmdb.gz"))
+                || (edition == "GeoLite2-ASN" && (file == "asn.mmdb" || file == "asn.mmdb.gz"))
+            guard path.contains(edition) || matchesShortName, let url = comps.url else { return [] }
             return [url]
         }
         let prefix = path.hasSuffix("/") ? String(path.dropLast()) : path
