@@ -105,9 +105,13 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
     private var firstWritePending = true
     private var firstWriteHMAC = Data()
 
+    private static let rxReadSize: UInt = 262_144
+
     private var prefix = Data()
     private var rawBuffer = Data()
+    private var rawOffset = 0
     private var pendingOutput = Data()
+    private var pendingOutputOffset = 0
     private var pendingMaximum = 1
     private var closed = false
     private var failure: Error?
@@ -229,78 +233,104 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
             case 1:
                 self.tls.sendBytes(data) { error in completion(error) }
             case 2:
-                completion(self.sendV2(data))
+                let packed = self.packV2Records(data)
+                guard !packed.isEmpty else { completion(nil); return }
+                self.tls.sendBytes(packed) { [weak self] error in
+                    if let error { self?.workQueue.async { self?.fail(error) } }
+                    completion(error)
+                }
             default:
-                self.appendPayloadV3(data, completion: completion)
+                let packed = self.packV3Records(data)
+                guard !packed.isEmpty else { completion(nil); return }
+                self.tls.sendBytes(packed) { [weak self] error in
+                    if let error { self?.workQueue.async { self?.fail(error) } }
+                    completion(error)
+                }
             }
         }
     }
 
-    /// v1 是裸 TCP 透传，不需要记录层；直接交给 RealityTLS 的 raw 写。
-    private func sendV2(_ data: Data) -> Error? {
-        var bytes = [UInt8](data)
+    /// v2：所有 <=16384B 记录单次分配打包，一次异步发送（消除逐记录阻塞信号量）。
+    private func packV2Records(_ data: Data) -> Data {
+        let payload: Data
         if firstWritePending {
             firstWritePending = false
-            bytes = [UInt8](firstWriteHMAC) + bytes
+            var combined = Data(capacity: firstWriteHMAC.count + data.count)
+            combined.append(firstWriteHMAC)
+            combined.append(data)
+            payload = combined
+        } else {
+            payload = data
         }
-        var remaining = bytes[...]
-        var firstError: Error?
-        while !remaining.isEmpty {
-            let chunk = Array(remaining.prefix(16384))
-            remaining = remaining.dropFirst(chunk.count)
-            var record = Data()
-            record.append(0x17); record.append(0x03); record.append(0x03)
-            record.append(UInt8((chunk.count >> 8) & 0xff))
-            record.append(UInt8(chunk.count & 0xff))
-            record.append(contentsOf: chunk)
-            if let error = sendBlocking(record) { firstError = error; break }
+        let total = payload.count
+        guard total > 0 else { return Data() }
+        let recordCount = (total + 16_383) / 16_384
+        var out = Data(count: total + recordCount * 5)
+        payload.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress,
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return
+                }
+                var srcOff = 0
+                var dstOff = 0
+                while srcOff < total {
+                    let len = min(16_384, total - srcOff)
+                    dst[dstOff] = 0x17
+                    dst[dstOff + 1] = 0x03
+                    dst[dstOff + 2] = 0x03
+                    dst[dstOff + 3] = UInt8((len >> 8) & 0xff)
+                    dst[dstOff + 4] = UInt8(len & 0xff)
+                    memcpy(dst + dstOff + 5, src + srcOff, len)
+                    srcOff += len
+                    dstOff += 5 + len
+                }
+            }
         }
-        if let firstError { fail(firstError) }
-        return firstError
+        return out
     }
 
-    private func appendPayloadV3(_ data: Data,
-                                 completion: @escaping (Error?) -> Void) {
-        let bytes = [UInt8](data)
-        var remaining = bytes[...]
-        var firstError: Error?
-        while !remaining.isEmpty {
-            let chunk = Array(remaining.prefix(16384))
-            remaining = remaining.dropFirst(chunk.count)
+    /// v3：按 16384B 切分并单次分配打包所有 TLS 0x17 + 4B HMAC 记录，消除逐记录阻塞信号量与拷贝。
+    private func packV3Records(_ data: Data) -> Data {
+        let total = data.count
+        guard total > 0 else { return Data() }
+        let recordCount = (total + 16_383) / 16_384
+        var out = Data(count: total + recordCount * 9)
+        var mac = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        data.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let src = srcRaw.baseAddress,
+                      let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return
+                }
+                var srcOff = 0
+                var dstOff = 0
+                while srcOff < total {
+                    let len = min(16_384, total - srcOff)
+                    let chunkPtr = src + srcOff
+                    var macCtx = addCtx
+                    CCHmacUpdate(&macCtx, chunkPtr, len)
+                    CCHmacFinal(&macCtx, &mac)
+                    CCHmacUpdate(&addCtx, chunkPtr, len)
+                    CCHmacUpdate(&addCtx, mac, 4)
 
-            var macCtx = addCtx
-            CCHmacUpdate(&macCtx, chunk, chunk.count)
-            var mac = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
-            CCHmacFinal(&macCtx, &mac)
-            CCHmacUpdate(&addCtx, chunk, chunk.count)
-            CCHmacUpdate(&addCtx, mac, 4)
-
-            var record = Data()
-            record.append(0x17); record.append(0x03); record.append(0x03)
-            let length = chunk.count + 4
-            record.append(UInt8((length >> 8) & 0xff))
-            record.append(UInt8(length & 0xff))
-            record.append(contentsOf: mac[0..<4])
-            record.append(contentsOf: chunk)
-
-            if firstError != nil { continue }
-            if let error = sendBlocking(record) { firstError = error }
+                    let recLen = len + 4
+                    dst[dstOff] = 0x17
+                    dst[dstOff + 1] = 0x03
+                    dst[dstOff + 2] = 0x03
+                    dst[dstOff + 3] = UInt8((recLen >> 8) & 0xff)
+                    dst[dstOff + 4] = UInt8(recLen & 0xff)
+                    dst[dstOff + 5] = mac[0]
+                    dst[dstOff + 6] = mac[1]
+                    dst[dstOff + 7] = mac[2]
+                    dst[dstOff + 8] = mac[3]
+                    memcpy(dst + dstOff + 9, chunkPtr, len)
+                    srcOff += len
+                    dstOff += 9 + len
+                }
+            }
         }
-        if let firstError { fail(firstError) }
-        completion(firstError)
-    }
-
-    private func sendBlocking(_ record: Data) -> Error? {
-        let sem = DispatchSemaphore(value: 0)
-        var sendError: Error?
-        tls.sendBytes(record) { error in
-            sendError = error
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + 10) == .timedOut {
-            sendError = DialerError.transport("ShadowTLS 写超时")
-        }
-        return sendError
+        return out
     }
 
     // MARK: - 读
@@ -328,26 +358,45 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
 
     private func deliverIfPossible() {
         if pendingReceive == nil { return }
-        if pendingOutput.isEmpty {
+        if pendingOutput.count == pendingOutputOffset {
             if !prefix.isEmpty {
-                rawBuffer.append(prefix)
+                if rawOffset == rawBuffer.count {
+                    rawBuffer = prefix
+                    rawOffset = 0
+                } else {
+                    rawBuffer.append(prefix)
+                }
                 prefix.removeAll(keepingCapacity: true)
             }
-            while pendingOutput.isEmpty {
+            while pendingOutput.count - pendingOutputOffset < pendingMaximum {
                 if version == 1 {
-                    if !rawBuffer.isEmpty {
-                        pendingOutput.append(rawBuffer)
-                        rawBuffer.removeAll(keepingCapacity: true)
-                        break
+                    let avail = rawBuffer.count - rawOffset
+                    if avail > 0 {
+                        if rawOffset == 0 && pendingOutput.count == pendingOutputOffset {
+                            pendingOutput = rawBuffer
+                            pendingOutputOffset = 0
+                        } else {
+                            let s = rawBuffer.startIndex + rawOffset
+                            pendingOutput.append(rawBuffer[s..<rawBuffer.endIndex])
+                        }
+                        rawBuffer = Data()
+                        rawOffset = 0
                     }
+                    break
                 } else {
                     switch nextPayload() {
                     case .consumed(let payload):
                         if let payload, !payload.isEmpty {
-                            pendingOutput.append(payload)
+                            if pendingOutput.count == pendingOutputOffset {
+                                pendingOutput = payload
+                                pendingOutputOffset = 0
+                            } else {
+                                pendingOutput.append(payload)
+                            }
                         }
                         continue
                     case .failed:
+                        compactRawBufferIfNeeded()
                         if let error = failure {
                             deliver(data: nil, done: true, error: error)
                         }
@@ -355,7 +404,11 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
                     case .needMore:
                         break
                     }
+                    break
                 }
+            }
+            compactRawBufferIfNeeded()
+            if pendingOutput.count == pendingOutputOffset {
                 if let error = failure {
                     deliver(data: nil, done: true, error: error); return
                 }
@@ -366,61 +419,102 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
                 return
             }
         }
-        let n = min(pendingOutput.count, pendingMaximum)
-        let chunk = pendingOutput.prefix(n)
-        pendingOutput.removeFirst(n)
-        deliver(data: Data(chunk), done: false)
+        let avail = pendingOutput.count - pendingOutputOffset
+        let chunk: Data
+        if avail <= pendingMaximum && pendingOutputOffset == 0 {
+            chunk = pendingOutput
+            pendingOutput = Data()
+        } else {
+            let n = min(avail, pendingMaximum)
+            let s = pendingOutput.startIndex + pendingOutputOffset
+            chunk = Data(pendingOutput[s..<(s + n)])
+            pendingOutputOffset += n
+            if pendingOutputOffset == pendingOutput.count {
+                pendingOutput = Data()
+                pendingOutputOffset = 0
+            } else if pendingOutputOffset >= 65_536 && pendingOutputOffset * 2 >= pendingOutput.count {
+                pendingOutput.removeFirst(pendingOutputOffset)
+                pendingOutputOffset = 0
+            }
+        }
+        deliver(data: chunk, done: false)
     }
 
-    /// v2/v3 的记录解析；v2 没有记录 MAC（body 即 payload），v3 有 4 字节 HMAC。
+    private func compactRawBufferIfNeeded() {
+        if rawOffset == rawBuffer.count {
+            rawBuffer = Data()
+            rawOffset = 0
+        } else if rawOffset >= 65_536 && rawOffset * 2 >= rawBuffer.count {
+            rawBuffer.removeFirst(rawOffset)
+            rawOffset = 0
+        }
+    }
+
+    /// v2/v3 的记录解析；直接从 `rawBuffer` 原地校验 HMAC，零整块 `[UInt8]` 拷贝。
     private func nextPayload() -> NextPayloadResult {
-        guard rawBuffer.count >= 5 else { return .needMore }
-        let bytes = [UInt8](rawBuffer)
-        let type = bytes[0]
-        let verHi = bytes[1]
-        let verLo = bytes[2]
-        let length = (Int(bytes[3]) << 8) | Int(bytes[4])
-        guard bytes.count >= 5 + length else { return .needMore }
-        rawBuffer.removeFirst(5 + length)
+        let avail = rawBuffer.count - rawOffset
+        guard avail >= 5 else { return .needMore }
+        let base = rawBuffer.startIndex + rawOffset
+        let type = rawBuffer[base]
+        let verHi = rawBuffer[base + 1]
+        let verLo = rawBuffer[base + 2]
+        let length = (Int(rawBuffer[base + 3]) << 8) | Int(rawBuffer[base + 4])
+        let recLen = 5 + length
+        guard avail >= recLen else { return .needMore }
+        let recOffset = rawOffset
+        rawOffset += recLen
         guard verHi == 0x03 && verLo == 0x03 else {
             fail(DialerError.transport(
                 String(format: "ShadowTLS 记录版本非法 0x%02x%02x", verHi, verLo)))
             return .failed
         }
-        let body = Data(bytes[5..<(5 + length)])
         switch type {
         case 0x17:
             if version == 2 {
+                let body = length > 0 ? Data(rawBuffer[(base + 5)..<(base + recLen)]) : Data()
                 return .consumed(body)
             }
-            guard body.count >= 4 else {
+            guard length >= 4 else {
                 fail(DialerError.transport("ShadowTLS 记录过短")); return .failed
             }
-            let mac = [UInt8](body[0..<4])
-            let payload: [UInt8] = body.count > 4 ? [UInt8](body[4...]) : []
-            if ignorePending {
-                var ctx = ignoreCtx
-                if !payload.isEmpty { CCHmacUpdate(&ctx, payload, payload.count) }
+            let payloadLen = length - 4
+            var hmacOK = false
+            var ignored = false
+            rawBuffer.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let macPtr = ptr + recOffset + 5
+                let payloadPtr = macPtr + 4
                 var expected = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
-                CCHmacFinal(&ctx, &expected)
-                if expected[0..<4].elementsEqual(mac) {
-                    // 匹配伪装站后续记录（如 NewSessionTicket）：更新 ignoreCtx 并保持
-                    // ignorePending = true，直到首条不匹配的记录才切到 verifyCtx。
-                    if !payload.isEmpty { CCHmacUpdate(&ignoreCtx, payload, payload.count) }
-                    return .consumed(nil)
+                if ignorePending {
+                    var ctx = ignoreCtx
+                    if payloadLen > 0 { CCHmacUpdate(&ctx, payloadPtr, payloadLen) }
+                    CCHmacFinal(&ctx, &expected)
+                    if expected[0] == macPtr[0] && expected[1] == macPtr[1]
+                        && expected[2] == macPtr[2] && expected[3] == macPtr[3] {
+                        if payloadLen > 0 { CCHmacUpdate(&ignoreCtx, payloadPtr, payloadLen) }
+                        ignored = true
+                        hmacOK = true
+                        return
+                    }
+                    ignorePending = false
                 }
-                ignorePending = false
+                var ctx = verifyCtx
+                if payloadLen > 0 { CCHmacUpdate(&ctx, payloadPtr, payloadLen) }
+                CCHmacFinal(&ctx, &expected)
+                guard expected[0] == macPtr[0] && expected[1] == macPtr[1]
+                    && expected[2] == macPtr[2] && expected[3] == macPtr[3] else {
+                    return
+                }
+                if payloadLen > 0 { CCHmacUpdate(&verifyCtx, payloadPtr, payloadLen) }
+                CCHmacUpdate(&verifyCtx, macPtr, 4)
+                hmacOK = true
             }
-            var ctx = verifyCtx
-            if !payload.isEmpty { CCHmacUpdate(&ctx, payload, payload.count) }
-            var expected = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
-            CCHmacFinal(&ctx, &expected)
-            guard expected[0..<4].elementsEqual(mac) else {
+            if !hmacOK {
                 fail(DialerError.transport("ShadowTLS HMAC 校验失败")); return .failed
             }
-            if !payload.isEmpty { CCHmacUpdate(&verifyCtx, payload, payload.count) }
-            CCHmacUpdate(&verifyCtx, mac, 4)
-            return .consumed(Data(payload))
+            if ignored { return .consumed(nil) }
+            if payloadLen == 0 { return .consumed(Data()) }
+            return .consumed(Data(rawBuffer[(base + 9)..<(base + recLen)]))
         case 0x15:
             fail(DialerError.transport("ShadowTLS 收到 alert")); return .failed
         default:
@@ -430,14 +524,21 @@ final class ShadowTLSStream: ProxyStream, @unchecked Sendable {
 
     private func fillBuffer() {
         guard pendingReceive != nil, !closed, failure == nil else { return }
-        tls.receiveMaximumLength(65536) { [weak self] data, done, error in
+        tls.receiveMaximumLength(Self.rxReadSize) { [weak self] data, done, error in
             guard let self else { return }
             self.workQueue.async { [weak self] in
                 guard let self else { return }
                 if let error {
                     self.fail(error); return
                 }
-                if let data, !data.isEmpty { self.rawBuffer.append(data) }
+                if let data, !data.isEmpty {
+                    if self.rawOffset == self.rawBuffer.count {
+                        self.rawBuffer = data
+                        self.rawOffset = 0
+                    } else {
+                        self.rawBuffer.append(data)
+                    }
+                }
                 if done { self.closed = true }
                 self.deliverIfPossible()
             }
@@ -529,9 +630,11 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
     private var outbox = Data()
     private var outboxCompletions: [() -> Void] = []
     private var inbound = Data()
+    private var inboundOffset = 0
     private var pendingRead: ((Data?, Bool, Error?) -> Void)?
     private var pendingReadMax = 1
     private var writeQueue: [(data: Data, completion: (Error?) -> Void)] = []
+    private var writeQueueHead = 0
     private var writing = false
 
     private init(base: ProxyStream, client: BoringTLSClient, queue: DispatchQueue) {
@@ -733,9 +836,22 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
     }
 
     private func flushWrites() {
-        guard !writing, !writeQueue.isEmpty, !finished else { return }
+        guard !writing, !finished else { return }
+        guard writeQueueHead < writeQueue.count else {
+            writeQueue.removeAll(keepingCapacity: true)
+            writeQueueHead = 0
+            return
+        }
         writing = true
-        let (data, completion) = writeQueue.removeFirst()
+        let (data, completion) = writeQueue[writeQueueHead]
+        writeQueueHead += 1
+        if writeQueueHead == writeQueue.count {
+            writeQueue.removeAll(keepingCapacity: true)
+            writeQueueHead = 0
+        } else if writeQueueHead >= 64 && writeQueueHead * 2 >= writeQueue.count {
+            writeQueue.removeFirst(writeQueueHead)
+            writeQueueHead = 0
+        }
         base.send(data) { [weak self] error in
             guard let self else { return }
             self.work.async {
@@ -751,10 +867,25 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
     private func processRead() {
         guard handshakeDone, let completion = pendingRead, !finished,
               failure == nil else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, pendingReadMax)
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        let avail = inbound.count - inboundOffset
+        if avail > 0 {
+            let chunk: Data
+            if avail <= pendingReadMax && inboundOffset == 0 {
+                chunk = inbound
+                inbound = Data()
+            } else {
+                let n = min(avail, pendingReadMax)
+                let s = inbound.startIndex + inboundOffset
+                chunk = Data(inbound[s..<(s + n)])
+                inboundOffset += n
+                if inboundOffset == inbound.count {
+                    inbound = Data()
+                    inboundOffset = 0
+                } else if inboundOffset >= 65_536 && inboundOffset * 2 >= inbound.count {
+                    inbound.removeFirst(inboundOffset)
+                    inboundOffset = 0
+                }
+            }
             pendingRead = nil
             completion(chunk, false, nil)
             return
@@ -765,7 +896,7 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
             return
         }
         guard !reading else { return }
-        let maxLength = max(pendingReadMax, 16384)
+        let maxLength = max(pendingReadMax, 65_536)
         reading = true
         base.receive(maximumLength: maxLength) { [weak self] data, done, error in
             guard let self else { return }
@@ -776,7 +907,12 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
                     return
                 }
                 if let data, !data.isEmpty {
-                    self.inbound.append(data)
+                    if self.inboundOffset == self.inbound.count {
+                        self.inbound = data
+                        self.inboundOffset = 0
+                    } else {
+                        self.inbound.append(data)
+                    }
                 }
                 if done { self.baseEOF = true }
                 self.processRead()
@@ -797,8 +933,11 @@ final class ShadowTLSV1Stream: ProxyStream, @unchecked Sendable {
             pendingRead = nil
             pending(nil, true, error)
         }
-        let queued = writeQueue
+        let queued = writeQueueHead < writeQueue.count
+            ? Array(writeQueue[writeQueueHead...])
+            : []
         writeQueue.removeAll()
+        writeQueueHead = 0
         for (_, queuedCompletion) in queued { queuedCompletion(error) }
         onFailure?(error)
     }

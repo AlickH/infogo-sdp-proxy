@@ -278,6 +278,10 @@ final class RestlsRecordLayer {
     let secret: [UInt8]
     let script: [RestlsScriptLine]
     let serverRandom: [UInt8]
+    private let secretWords: Blake3.CV8
+    /// 复用的认证前缀缓冲：`serverRandom(32) || direction(16) || counterBE(8)` = 56 字节。
+    private var c2sPrefix: [UInt8]
+    private var s2cPrefix: [UInt8]
 
     /// 上/下行记录计数器（8 字节大端参与 BLAKE3 key 派生）。
     private(set) var toServerCounter: UInt64 = 0
@@ -291,9 +295,21 @@ final class RestlsRecordLayer {
     init(options: RestlsClientOptions, serverRandom: Data,
          clientFinished: Data?) {
         self.secret = options.secret
+        self.secretWords = Blake3.keyWords(from: options.secret)
         self.script = options.script
-        self.serverRandom = [UInt8](serverRandom)
+        let sr = [UInt8](serverRandom)
+        self.serverRandom = sr
         self.clientFinished = clientFinished
+
+        var c2s = sr
+        c2s.append(contentsOf: "client-to-server".utf8)
+        c2s.append(contentsOf: repeatElement(0 as UInt8, count: 8))
+        self.c2sPrefix = c2s
+
+        var s2c = sr
+        s2c.append(contentsOf: "server-to-client".utf8)
+        s2c.append(contentsOf: repeatElement(0 as UInt8, count: 8))
+        self.s2cPrefix = s2c
     }
 
     /// 非 Restls 记录（目标站点的会话票据、CCS、加密 alert 等）也要占一个
@@ -305,13 +321,11 @@ final class RestlsRecordLayer {
 
     // MARK: 写
 
-    /// 把应用数据编码成 Restls 记录（可能 0 条：写侧挂起时只缓冲）。
-    /// 语义照 Go `writeRestlsApplicationRecord`：调用方看到的是「数据已被接收」。
+    /// 把应用数据编码成 Restls 记录数组（保留给外部自测调用）。
     func encode(_ input: Data) -> [Data] {
         var dataNew = input
         var fakeResponse = false
         if input == Self.randomResponseMagic {
-            // Go 用 magic 内容表示「这是一条给对端的假响应」，载荷为空。
             fakeResponse = true
             dataNew = Data()
             writePending = false
@@ -320,7 +334,7 @@ final class RestlsRecordLayer {
             sendBuffer.append(dataNew)
             return []
         }
-        var data: Data
+        let data: Data
         if !sendBuffer.isEmpty {
             sendBuffer.append(dataNew)
             data = sendBuffer
@@ -329,23 +343,73 @@ final class RestlsRecordLayer {
             data = dataNew
         }
         var records: [Data] = []
-        while !data.isEmpty || fakeResponse {
-            guard let plan = planRecord(dataCount: data.count) else { return records }
+        var offset = 0
+        let total = data.count
+        while offset < total || fakeResponse {
+            guard let plan = planRecord(dataCount: total - offset) else { return records }
             guard plan.payloadLength > 0 else { return records }
-            let body = data.prefix(plan.dataLength)
-            let padding = randomBytes(plan.paddingLength)
-            records.append(buildRecord(body: Data(body), padding: padding,
-                                       command: plan.command))
+            var rec = Data()
+            appendRecord(to: &rec, source: data, bodyOffset: offset,
+                         bodyLength: plan.dataLength, paddingLength: plan.paddingLength,
+                         command: plan.command)
+            records.append(rec)
             if plan.command.needsInterrupt && !fakeResponse {
                 writePending = true
             }
             toServerCounter += 1
-            data = data.dropFirst(plan.dataLength)
+            offset += plan.dataLength
             if plan.command.needsInterrupt && !fakeResponse { break }
             fakeResponse = false
         }
-        sendBuffer = data
+        if offset < total {
+            sendBuffer = Data(data[(data.startIndex + offset)..<data.endIndex])
+        }
         return records
+    }
+
+    /// 把应用数据直接打包进单个 `Data`（零中间记录数组与合并拷贝），供流式写热路径使用。
+    func encodePacked(_ input: Data) -> Data {
+        var dataNew = input
+        var fakeResponse = false
+        if input == Self.randomResponseMagic {
+            fakeResponse = true
+            dataNew = Data()
+            writePending = false
+        }
+        if writePending {
+            sendBuffer.append(dataNew)
+            return Data()
+        }
+        let data: Data
+        if !sendBuffer.isEmpty {
+            sendBuffer.append(dataNew)
+            data = sendBuffer
+            sendBuffer = Data()
+        } else {
+            data = dataNew
+        }
+        let total = data.count
+        let estRecords = max(1, (total + 16_371) / 16_372)
+        var packed = Data(capacity: total + estRecords * (5 + Self.authHeaderLength) + 512)
+        var offset = 0
+        while offset < total || fakeResponse {
+            guard let plan = planRecord(dataCount: total - offset) else { break }
+            guard plan.payloadLength > 0 else { break }
+            appendRecord(to: &packed, source: data, bodyOffset: offset,
+                         bodyLength: plan.dataLength, paddingLength: plan.paddingLength,
+                         command: plan.command)
+            if plan.command.needsInterrupt && !fakeResponse {
+                writePending = true
+            }
+            toServerCounter += 1
+            offset += plan.dataLength
+            if plan.command.needsInterrupt && !fakeResponse { break }
+            fakeResponse = false
+        }
+        if offset < total {
+            sendBuffer = Data(data[(data.startIndex + offset)..<data.endIndex])
+        }
+        return packed
     }
 
     /// 清掉写侧挂起并把缓冲的数据编码出来（对应 Go 读路径里的
@@ -354,6 +418,12 @@ final class RestlsRecordLayer {
         guard writePending else { return [] }
         writePending = false
         return encode(Data())
+    }
+
+    func clearPendingAndFlushPacked() -> Data {
+        guard writePending else { return Data() }
+        writePending = false
+        return encodePacked(Data())
     }
 
     private struct RecordPlan {
@@ -388,54 +458,97 @@ final class RestlsRecordLayer {
                           paddingLength: paddingLength, command: command)
     }
 
-    /// Go `write0x17AuthHeader` + 记录头：把明文数据封成 Restls 记录。
-    ///
-    /// 记录 payload 布局（12 字节认证头 + 数据 + 填充）：
-    ///   [0..8)   BLAKE3 MAC（本字段不参与 MAC 计算）
-    ///   [8..10)  数据长度（BE16，被 mask 覆盖）
-    ///   [10..12) 命令（被 mask 覆盖）
-    ///   [12..)   数据 + 随机填充
-    private func buildRecord(body: Data, padding: Data,
-                             command: RestlsCommand) -> Data {
-        var payloadBytes = [UInt8](repeating: 0, count: Self.authHeaderLength)
-        payloadBytes.append(contentsOf: body)
-        payloadBytes.append(contentsOf: padding)
-        let header: [UInt8] = [0x17, 0x03, 0x03,
-                               UInt8((payloadBytes.count >> 8) & 0xff),
-                               UInt8(payloadBytes.count & 0xff)]
+    @inline(__always)
+    private static func writeCounterBE(_ counter: UInt64, into prefix: inout [UInt8]) {
+        let base = prefix.count - 8
+        prefix[base] = UInt8(truncatingIfNeeded: counter >> 56)
+        prefix[base + 1] = UInt8(truncatingIfNeeded: counter >> 48)
+        prefix[base + 2] = UInt8(truncatingIfNeeded: counter >> 40)
+        prefix[base + 3] = UInt8(truncatingIfNeeded: counter >> 32)
+        prefix[base + 4] = UInt8(truncatingIfNeeded: counter >> 24)
+        prefix[base + 5] = UInt8(truncatingIfNeeded: counter >> 16)
+        prefix[base + 6] = UInt8(truncatingIfNeeded: counter >> 8)
+        prefix[base + 7] = UInt8(truncatingIfNeeded: counter)
+    }
 
-        // mask：BLAKE3(密钥, serverRandom || "client-to-server" || counter || 采样)，
-        // 采样是 payload[12...] 的前 32 字节（即数据 + 填充）。
-        let sampleCount = min(Self.authSampleLength,
-                              payloadBytes.count - Self.authHeaderLength)
-        let sampleStart = Self.authHeaderLength
-        let sample = Array(payloadBytes[sampleStart..<(sampleStart + sampleCount)])
-        let maskPrefix = authPrefix(toClient: false)
-        let mask = Blake3.keyed(key: secret, data: maskPrefix + sample)
-        // 明文长度与命令写进 payload[8..12)，再整体 XOR mask 的前 4 字节。
-        payloadBytes[Self.macLength] = UInt8((body.count >> 8) & 0xff)
-        payloadBytes[Self.macLength + 1] = UInt8(body.count & 0xff)
+    /// 原地向 `out` 追加一条 Restls 记录（零中间 `[UInt8]` / `macInput` 拷贝）。
+    private func appendRecord(to out: inout Data, source: Data,
+                              bodyOffset: Int, bodyLength: Int,
+                              paddingLength: Int, command: RestlsCommand) {
+        let payloadLen = Self.authHeaderLength + bodyLength + paddingLength
+        let recLen = 5 + payloadLen
+        let recStart = out.count
+        out.count = recStart + recLen
+
+        Self.writeCounterBE(toServerCounter, into: &c2sPrefix)
+        let finished = clientFinished
+        if finished != nil { clientFinished = nil }
+
         let commandBytes = command.bytes
-        payloadBytes[Self.macLength + 2] = commandBytes[0]
-        payloadBytes[Self.macLength + 3] = commandBytes[1]
-        for i in 0..<Self.maskLength {
-            payloadBytes[Self.macLength + i] ^= mask[i]
-        }
+        let keyWords = secretWords
 
-        // MAC：BLAKE3(密钥, serverRandom || "client-to-server" || counter
-        //          [|| clientFinished 原文] || 记录头 || payload[8...])
-        var macInput = maskPrefix
-        if let finished = clientFinished {
-            macInput.append(contentsOf: finished)
-            clientFinished = nil
+        source.withUnsafeBytes { srcRaw in
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let rec = dstBase + recStart
+                let payload = rec + 5
+
+                // TLS 0x17 记录头
+                rec[0] = 0x17
+                rec[1] = 0x03
+                rec[2] = 0x03
+                rec[3] = UInt8((payloadLen >> 8) & 0xff)
+                rec[4] = UInt8(payloadLen & 0xff)
+
+                // 数据 + 随机填充
+                if bodyLength > 0, let srcBase = srcRaw.baseAddress {
+                    memcpy(payload + Self.authHeaderLength, srcBase + bodyOffset, bodyLength)
+                }
+                if paddingLength > 0 {
+                    let padPtr = payload + Self.authHeaderLength + bodyLength
+                    if SecRandomCopyBytes(kSecRandomDefault, paddingLength, padPtr) != errSecSuccess {
+                        var gen = SystemRandomNumberGenerator()
+                        for i in 0..<paddingLength {
+                            padPtr[i] = UInt8.random(in: .min ... .max, using: &gen)
+                        }
+                    }
+                }
+
+                // mask = BLAKE3(secret, c2sPrefix || payload[12..<12+sampleCount])[0..<4]
+                let sampleCount = min(Self.authSampleLength, payloadLen - Self.authHeaderLength)
+                var maskHasher = Blake3.Hasher(keyed: keyWords)
+                maskHasher.update(c2sPrefix)
+                if sampleCount > 0 {
+                    maskHasher.update(payload + Self.authHeaderLength, count: sampleCount)
+                }
+                let maskWord = maskHasher.finalizeCV8().0
+
+                payload[Self.macLength] = UInt8((bodyLength >> 8) & 0xff) ^ UInt8(truncatingIfNeeded: maskWord)
+                payload[Self.macLength + 1] = UInt8(bodyLength & 0xff) ^ UInt8(truncatingIfNeeded: maskWord >> 8)
+                payload[Self.macLength + 2] = commandBytes[0] ^ UInt8(truncatingIfNeeded: maskWord >> 16)
+                payload[Self.macLength + 3] = commandBytes[1] ^ UInt8(truncatingIfNeeded: maskWord >> 24)
+
+                // MAC = BLAKE3(secret, c2sPrefix [|| clientFinished] || header || payload[8...])[0..<8]
+                var macHasher = Blake3.Hasher(keyed: keyWords)
+                macHasher.update(c2sPrefix)
+                if let finished {
+                    macHasher.update(finished)
+                }
+                macHasher.update(rec, count: 5)
+                macHasher.update(payload + Self.macLength, count: payloadLen - Self.macLength)
+                let macCV = macHasher.finalizeCV8()
+                let w0 = macCV.0
+                let w1 = macCV.1
+                payload[0] = UInt8(truncatingIfNeeded: w0)
+                payload[1] = UInt8(truncatingIfNeeded: w0 >> 8)
+                payload[2] = UInt8(truncatingIfNeeded: w0 >> 16)
+                payload[3] = UInt8(truncatingIfNeeded: w0 >> 24)
+                payload[4] = UInt8(truncatingIfNeeded: w1)
+                payload[5] = UInt8(truncatingIfNeeded: w1 >> 8)
+                payload[6] = UInt8(truncatingIfNeeded: w1 >> 16)
+                payload[7] = UInt8(truncatingIfNeeded: w1 >> 24)
+            }
         }
-        macInput.append(contentsOf: header)
-        macInput.append(contentsOf: payloadBytes[Self.macLength...])
-        let mac = Blake3.keyed(key: secret, data: macInput)
-        for i in 0..<Self.macLength {
-            payloadBytes[i] = mac[i]
-        }
-        return Data(header) + Data(payloadBytes)
     }
 
     // MARK: 读
@@ -443,43 +556,70 @@ final class RestlsRecordLayer {
     /// 校验并解出一行服务端 Restls 记录。返回 nil = 不是（合法的）Restls 记录，
     /// 调用方按「目标站点记录」处理（只计数、不交付）。
     func decode(_ record: Data) -> (data: Data, command: RestlsCommand)? {
-        let bytes = [UInt8](record)
-        guard bytes.count >= 5 + Self.authHeaderLength,
-              bytes[0] == 0x17, bytes[1] == 0x03, bytes[2] == 0x03 else {
-            return nil
+        decodeSlice(record, offset: 0, length: record.count)
+    }
+
+    /// 直接从 `buffer[offset..<(offset + length)]` 原地校验与解包（零 `[UInt8]` 拷贝）。
+    func decodeSlice(_ buffer: Data, offset: Int, length: Int) -> (data: Data, command: RestlsCommand)? {
+        guard length >= 5 + Self.authHeaderLength else { return nil }
+        Self.writeCounterBE(toClientCounter, into: &s2cPrefix)
+        let keyWords = secretWords
+
+        let parsed: (dataLength: Int, command: RestlsCommand)? = buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            let rec = base + offset
+            guard rec[0] == 0x17, rec[1] == 0x03, rec[2] == 0x03 else { return nil }
+            let payload = rec + 5
+            let payloadLen = length - 5
+
+            var macHasher = Blake3.Hasher(keyed: keyWords)
+            macHasher.update(s2cPrefix)
+            macHasher.update(rec, count: 5)
+            macHasher.update(payload + Self.macLength, count: payloadLen - Self.macLength)
+            let macCV = macHasher.finalizeCV8()
+
+            let recvW0 = UInt32(payload[0])
+                | (UInt32(payload[1]) << 8)
+                | (UInt32(payload[2]) << 16)
+                | (UInt32(payload[3]) << 24)
+            let recvW1 = UInt32(payload[4])
+                | (UInt32(payload[5]) << 8)
+                | (UInt32(payload[6]) << 16)
+                | (UInt32(payload[7]) << 24)
+            guard recvW0 == macCV.0 && recvW1 == macCV.1 else {
+                RestlsLog.write("非 Restls 记录或 MAC 不匹配：len=\(length)B "
+                    + "toClient=\(toClientCounter)")
+                return nil
+            }
+
+            let sampleCount = min(Self.authSampleLength, payloadLen - Self.authHeaderLength)
+            var maskHasher = Blake3.Hasher(keyed: keyWords)
+            maskHasher.update(s2cPrefix)
+            if sampleCount > 0 {
+                maskHasher.update(payload + Self.authHeaderLength, count: sampleCount)
+            }
+            let maskWord = maskHasher.finalizeCV8().0
+
+            let b0 = payload[Self.macLength] ^ UInt8(truncatingIfNeeded: maskWord)
+            let b1 = payload[Self.macLength + 1] ^ UInt8(truncatingIfNeeded: maskWord >> 8)
+            let b2 = payload[Self.macLength + 2] ^ UInt8(truncatingIfNeeded: maskWord >> 16)
+            let b3 = payload[Self.macLength + 3] ^ UInt8(truncatingIfNeeded: maskWord >> 24)
+
+            let dataLength = (Int(b0) << 8) | Int(b1)
+            guard let command = Self.parseCommand(b2, b3),
+                  dataLength <= payloadLen - Self.authHeaderLength else {
+                return nil
+            }
+            return (dataLength, command)
         }
-        let header = Array(bytes[0..<5])
-        // 注意：ArraySlice 保留原数组下标，这里统一转 Array 再按下标访问。
-        let payload = Array(bytes[5...])
-        var macInput = authPrefix(toClient: true)
-        macInput.append(contentsOf: header)
-        macInput.append(contentsOf: payload[Self.macLength...])
-        let expected = Blake3.keyed(key: secret, data: macInput)
-        for i in 0..<Self.macLength where expected[i] != payload[i] {
-            RestlsLog.write("非 Restls 记录或 MAC 不匹配：len=\(bytes.count)B "
-                + "toClient=\(toClientCounter)")
-            return nil
-        }
-        let sampleCount = min(Self.authSampleLength,
-                              payload.count - Self.authHeaderLength)
-        let sampleStart = Self.authHeaderLength
-        let sample = Array(payload[sampleStart..<(sampleStart + sampleCount)])
-        let mask = Blake3.keyed(key: secret, data: authPrefix(toClient: true) + sample)
-        var lengthBytes = Array(payload[Self.macLength..<(Self.macLength + Self.maskLength)])
-        for i in 0..<Self.maskLength {
-            lengthBytes[i] ^= mask[i]
-        }
-        let dataLength = (Int(lengthBytes[0]) << 8) | Int(lengthBytes[1])
-        guard let command = Self.parseCommand(lengthBytes[2], lengthBytes[3]) else {
-            return nil
-        }
-        guard dataLength <= payload.count - Self.authHeaderLength else {
-            return nil
-        }
+
+        guard let parsed else { return nil }
         toClientCounter += 1
-        let start = Self.authHeaderLength
-        let data = Data(payload[start..<(start + dataLength)])
-        return (data, command)
+        if parsed.dataLength == 0 {
+            return (Data(), parsed.command)
+        }
+        let start = buffer.startIndex + offset + 5 + Self.authHeaderLength
+        return (Data(buffer[start..<(start + parsed.dataLength)]), parsed.command)
     }
 
     private static func parseCommand(_ first: UInt8, _ second: UInt8) -> RestlsCommand? {
@@ -488,29 +628,6 @@ final class RestlsRecordLayer {
         case 1: return .respond(Int(second))
         default: return nil
         }
-    }
-
-    /// Go `restlsAuthHeaderHash` 的前缀部分：
-    /// `serverRandom || 方向标签 || 8 字节大端 counter`。
-    private func authPrefix(toClient: Bool) -> [UInt8] {
-        var prefix = serverRandom
-        prefix.append(contentsOf: (toClient ? "server-to-client" : "client-to-server").utf8)
-        var counter = toClient ? toClientCounter : toServerCounter
-        var counterBytes = [UInt8](repeating: 0, count: 8)
-        for i in (0..<8).reversed() {
-            counterBytes[i] = UInt8(counter & 0xff)
-            counter >>= 8
-        }
-        prefix.append(contentsOf: counterBytes)
-        return prefix
-    }
-
-    private func randomBytes(_ count: Int) -> Data {
-        guard count > 0 else { return Data() }
-        var generator = SystemRandomNumberGenerator()
-        var data = Data(capacity: count)
-        for _ in 0..<count { data.append(UInt8.random(in: .min ... .max, using: &generator)) }
-        return data
     }
 }
 
@@ -551,9 +668,13 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
     private var ready = false
     private var closed = false
     private var failure: Error?
+    private static let rxReadSize: UInt = 262_144
+
     private var rawBuffer = Data()
+    private var rawOffset = 0
     private var prefix = Data()
     private var pendingOutput = Data()
+    private var pendingOutputOffset = 0
     private var pendingMaximum = 1
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
     private var startupRetain: RestlsStream?
@@ -680,7 +801,7 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
                 completion(DialerError.transport("Restls 连接尚未就绪或已关闭"))
                 return
             }
-            self.sendRecords(layer.encode(data), completion: completion)
+            self.sendPacked(layer.encodePacked(data), completion: completion)
         }
     }
 
@@ -726,16 +847,14 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 写
 
-    private func sendRecords(_ records: [Data], completion: @escaping (Error?) -> Void) {
-        if records.isEmpty {
+    private func sendPacked(_ payload: Data, completion: @escaping (Error?) -> Void) {
+        if payload.isEmpty {
             completion(nil)
             return
         }
-        var payload = Data()
-        for record in records { payload.append(record) }
-        RestlsLog.write("send \(records.count) record(s) "
-            + records.map { "\($0.count)B" }.joined(separator: ",")
-            + " toServer=\(layer?.toServerCounter ?? 0)")
+        if RestlsLog.handle != nil {
+            RestlsLog.write("send \(payload.count)B toServer=\(layer?.toServerCounter ?? 0)")
+        }
         tls.sendBytes(payload) { error in
             completion(error.map {
                 DialerError.transport("Restls 写入失败：\($0.localizedDescription)")
@@ -755,76 +874,110 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
 
     private func deliverIfPossible() {
         guard pendingReceive != nil else { return }
-        if pendingOutput.isEmpty {
+        if pendingOutput.count == pendingOutputOffset {
             if !prefix.isEmpty {
-                rawBuffer.append(prefix)
+                if rawOffset == rawBuffer.count {
+                    rawBuffer = prefix
+                    rawOffset = 0
+                } else {
+                    rawBuffer.append(prefix)
+                }
                 prefix = Data()
             }
-            while pendingOutput.isEmpty {
-                var needMore = false
+            while pendingOutput.count - pendingOutputOffset < pendingMaximum {
                 switch nextPayload() {
                 case .payload(let payload):
-                    pendingOutput.append(payload)
-                case .consumed:
-                    if failure != nil || closed {
-                        needMore = true
+                    if pendingOutput.count == pendingOutputOffset {
+                        pendingOutput = payload
+                        pendingOutputOffset = 0
                     } else {
-                        continue
+                        pendingOutput.append(payload)
                     }
+                    continue
+                case .consumed:
+                    if failure != nil || closed { break }
+                    continue
                 case .needMore:
-                    needMore = true
+                    break
                 }
-                if needMore {
-                    if let failure {
-                        deliver(data: nil, done: true, error: failure)
-                        return
-                    }
-                    if closed {
-                        deliver(data: nil, done: true, error: nil)
-                        return
-                    }
-                    fillBuffer()
+                break
+            }
+            compactRawBufferIfNeeded()
+            if pendingOutput.count == pendingOutputOffset {
+                if let failure {
+                    deliver(data: nil, done: true, error: failure)
                     return
                 }
+                if closed {
+                    deliver(data: nil, done: true, error: nil)
+                    return
+                }
+                fillBuffer()
+                return
             }
         }
-        let count = min(pendingOutput.count, pendingMaximum)
-        let chunk = Data(pendingOutput.prefix(count))
-        pendingOutput.removeFirst(count)
+        let avail = pendingOutput.count - pendingOutputOffset
+        let chunk: Data
+        if avail <= pendingMaximum && pendingOutputOffset == 0 {
+            chunk = pendingOutput
+            pendingOutput = Data()
+        } else {
+            let count = min(avail, pendingMaximum)
+            let start = pendingOutput.startIndex + pendingOutputOffset
+            chunk = Data(pendingOutput[start..<(start + count)])
+            pendingOutputOffset += count
+            if pendingOutputOffset == pendingOutput.count {
+                pendingOutput = Data()
+                pendingOutputOffset = 0
+            } else if pendingOutputOffset >= 65_536 && pendingOutputOffset * 2 >= pendingOutput.count {
+                pendingOutput.removeFirst(pendingOutputOffset)
+                pendingOutputOffset = 0
+            }
+        }
         deliver(data: chunk, done: false)
+    }
+
+    private func compactRawBufferIfNeeded() {
+        if rawOffset == rawBuffer.count {
+            rawBuffer = Data()
+            rawOffset = 0
+        } else if rawOffset >= 65_536 && rawOffset * 2 >= rawBuffer.count {
+            rawBuffer.removeFirst(rawOffset)
+            rawOffset = 0
+        }
     }
 
     /// 解析缓冲里的下一条记录。
     private func nextPayload() -> ParseStep {
-        guard rawBuffer.count >= 5 else { return .needMore }
-        let headerBytes = [UInt8](rawBuffer.prefix(5))
-        let type = headerBytes[0]
-        let length = (Int(headerBytes[3]) << 8) | Int(headerBytes[4])
-        guard rawBuffer.count >= 5 + length else { return .needMore }
-        let record = Data(rawBuffer.prefix(5 + length))
-        rawBuffer.removeFirst(5 + length)
+        let avail = rawBuffer.count - rawOffset
+        guard avail >= 5 else { return .needMore }
+        let base = rawBuffer.startIndex + rawOffset
+        let type = rawBuffer[base]
+        let length = (Int(rawBuffer[base + 3]) << 8) | Int(rawBuffer[base + 4])
+        let recLen = 5 + length
+        guard avail >= recLen else { return .needMore }
+        let recOffset = rawOffset
+        rawOffset += recLen
 
         switch type {
         case 0x17:
             guard let layer else { return .needMore }
-            if let decoded = layer.decode(record) {
-                RestlsLog.write("recv restls data=\(decoded.data.count)B "
-                    + "command=\(decoded.command) toClient=\(layer.toClientCounter)")
+            if let decoded = layer.decodeSlice(rawBuffer, offset: recOffset, length: recLen) {
+                if RestlsLog.handle != nil {
+                    RestlsLog.write("recv restls data=\(decoded.data.count)B "
+                        + "command=\(decoded.command) toClient=\(layer.toClientCounter)")
+                }
                 if layer.writePending {
-                    let flushed = layer.clearPendingAndFlush()
-                    if !flushed.isEmpty { sendRecords(flushed, completion: { _ in }) }
+                    let flushed = layer.clearPendingAndFlushPacked()
+                    if !flushed.isEmpty { sendPacked(flushed, completion: { _ in }) }
                 }
                 for _ in 0..<decoded.command.responseCount {
-                    let records = layer.encode(RestlsRecordLayer.randomResponseMagic)
-                    if !records.isEmpty { sendRecords(records, completion: { _ in }) }
+                    let resp = layer.encodePacked(RestlsRecordLayer.randomResponseMagic)
+                    if !resp.isEmpty { sendPacked(resp, completion: { _ in }) }
                 }
                 return decoded.data.isEmpty ? .consumed : .payload(decoded.data)
             }
-            // 不是 Restls 记录：mihomo listener 会把目标站点的握手后记录
-            // （NewSessionTicket / 加密 alert 等）原样转发过来。用握手期导出的
-            // TLS 1.3 serverApp 密钥做 AEAD 解密验真：MAC 不匹配必须报错断连
-            // （alertBadRecordMAC），加密 close_notify 触发 EOF，其余真实外源记录
-            // 才推进下行计数器并忽略。
+            let record = Data(rawBuffer[base..<(base + recLen)])
             var innerType: UInt8 = 0
             guard let plain = tls.decryptServerAppRecord(record, innerType: &innerType) else {
                 fail(DialerError.transport("Restls: 外源 TLS 记录解密失败 (alertBadRecordMAC)"))
@@ -847,9 +1000,8 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
             layer.noteForeignRecord()
             return .consumed
         case 0x15:
-            // 明文 alert：只可能是 listener 缓存的 close_notify。
-            if length >= 2, headerBytes.count == 5 {
-                let desc = [UInt8](record)[6]
+            if length >= 2 {
+                let desc = rawBuffer[base + 6]
                 if desc != 0 {
                     fail(DialerError.transport("Restls: 服务端发送 alert desc=\(desc)"))
                 } else {
@@ -860,7 +1012,6 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
             }
             return .consumed
         case 0x14:
-            // 握手已经结束；迟到的兼容 CCS 不参与 Restls 记录，但仍占记录计数。
             layer?.noteForeignRecord()
             return .consumed
         default:
@@ -871,14 +1022,21 @@ final class RestlsStream: ProxyStream, @unchecked Sendable {
 
     private func fillBuffer() {
         guard pendingReceive != nil, !closed, failure == nil else { return }
-        tls.receiveMaximumLength(65536) { [weak self] data, done, error in
+        tls.receiveMaximumLength(Self.rxReadSize) { [weak self] data, done, error in
             guard let self else { return }
             self.workQueue.async {
                 if let error {
                     self.fail(RestlsStream.wrap(error, phase: "Restls 读取"))
                     return
                 }
-                if let data, !data.isEmpty { self.rawBuffer.append(data) }
+                if let data, !data.isEmpty {
+                    if self.rawOffset == self.rawBuffer.count {
+                        self.rawBuffer = data
+                        self.rawOffset = 0
+                    } else {
+                        self.rawBuffer.append(data)
+                    }
+                }
                 if done { self.closed = true }
                 self.deliverIfPossible()
             }
