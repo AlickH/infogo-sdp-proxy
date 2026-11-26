@@ -1509,6 +1509,7 @@ final class SSRTLS12TicketAuthObfs: SSRObfsClient {
     private var status = 0            // 0 未发 hello，1 已发 hello，8 握手完成
     private var sendBuffer = Data()
     private var recvBuffer = Data()
+    private var recvOffset = 0
     private var pending = Data()
 
     init(key: Data, param: String, host: String) {
@@ -1534,7 +1535,12 @@ final class SSRTLS12TicketAuthObfs: SSRObfsClient {
 
     func decode(_ data: Data) throws -> Data {
         if status == 8 {
+            if recvOffset == recvBuffer.count {
+                recvBuffer = data
+                recvOffset = 0
+            } else {
                 recvBuffer.append(data)
+            }
             return try takeAppData()
         }
         recvBuffer.append(data)
@@ -1687,16 +1693,24 @@ final class SSRTLS12TicketAuthObfs: SSRObfsClient {
 
     private func takeAppData() throws -> Data {
         var out = Data()
-        while recvBuffer.count >= 5 {
-            guard recvBuffer[recvBuffer.startIndex] == 0x17 else {
+        while recvBuffer.count - recvOffset >= 5 {
+            let b = recvBuffer.startIndex + recvOffset
+            guard recvBuffer[b] == 0x17 else {
                 throw SSRObfsError.malformed("期望 0x17 应用数据记录")
             }
-            let length = Int(SSRWire.be16(recvBuffer, recvBuffer.startIndex + 3))
+            let length = Int(SSRWire.be16(recvBuffer, b + 3))
             guard length > 0 else { throw SSRObfsError.malformed("空记录") }
-            if recvBuffer.count < 5 + length { break }
-            let start = recvBuffer.startIndex + 5
+            guard recvBuffer.count - recvOffset >= 5 + length else { break }
+            let start = b + 5
             out.append(contentsOf: recvBuffer[start..<(start + length)])
-            recvBuffer = Data(recvBuffer.dropFirst(5 + length))
+            recvOffset += 5 + length
+        }
+        if recvOffset == recvBuffer.count {
+            recvBuffer.removeAll(keepingCapacity: true)
+            recvOffset = 0
+        } else if recvOffset >= 65536 && recvOffset * 2 >= recvBuffer.count {
+            recvBuffer.removeFirst(recvOffset)
+            recvOffset = 0
         }
         return out
     }
@@ -1785,6 +1799,7 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
     private var cipherBuffer = Data()
 
     private var inbound = Data()
+    private var inboundOffset = 0
     private var eof = false
     private var failure: Error?
     private var pendingReceive: ((Data?, Bool, Error?) -> Void)?
@@ -1873,10 +1888,8 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
                 self.queue.async { completion(nil, false, failure) }
                 return
             }
-            if !self.inbound.isEmpty {
-                let n = min(self.inbound.count, max(1, maximumLength))
-                let chunk = Data(self.inbound.prefix(n))
-                self.inbound.removeFirst(n)
+            if self.inboundOffset < self.inbound.count {
+                let chunk = self.takeInboundChunk(maxLen: max(1, maximumLength))
                 self.queue.async { completion(chunk, false, nil) }
                 return
             }
@@ -1948,11 +1961,32 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
 
     // MARK: 接收
 
+    private func takeInboundChunk(maxLen: Int) -> Data {
+        let avail = inbound.count - inboundOffset
+        if inboundOffset == 0 && avail <= maxLen {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
+        let n = min(avail, maxLen)
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound.removeAll(keepingCapacity: true)
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     private func pump() {
         guard !closed, failure == nil, !eof, !reading else { return }
-        if pendingReceive == nil && inbound.count >= Self.highWatermark { return }
+        if pendingReceive == nil && (inbound.count - inboundOffset) >= Self.highWatermark { return }
         reading = true
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262_144) {
             [weak self] data, _, isDone, error in
             guard let self else { return }
             self.work.async {
@@ -2013,7 +2047,12 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
         do {
             let plain = try protocolLayer.postDecrypt(decryptor.process(data))
             if !plain.isEmpty {
-                inbound.append(plain)
+                if inboundOffset == inbound.count {
+                    inbound = plain
+                    inboundOffset = 0
+                } else {
+                    inbound.append(plain)
+                }
             }
         } catch {
             fail(error)
@@ -2022,10 +2061,8 @@ final class SSRStream: ProxyStream, @unchecked Sendable {
 
     private func deliver() {
         guard let completion = pendingReceive else { return }
-        if !inbound.isEmpty {
-            let n = min(inbound.count, max(1, pendingMaximum))
-            let chunk = Data(inbound.prefix(n))
-            inbound.removeFirst(n)
+        if inboundOffset < inbound.count {
+            let chunk = takeInboundChunk(maxLen: max(1, pendingMaximum))
             pendingReceive = nil
             queue.async { completion(chunk, false, nil) }
         } else if eof {
@@ -2199,6 +2236,8 @@ struct SSRUDPCodec {
 /// SSR UDP 通道：一条 UDP socket 对应一个出口节点，每个 send 的数据报独立
 /// 加密，回包按 protocol 层校验/剥离后交回 (payload, 目标地址)。
 final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
+    private static let maxQueuedReplies = 1024
+
     private let connection: NWConnection
     private let key: Data
     private let codec: SSRUDPCodec
@@ -2206,6 +2245,7 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(payload: Data, address: String)] = []
+    private var repliesHead = 0
     private var closed = false
     private var failure: Error?
 
@@ -2228,7 +2268,8 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         guard let address = SOCKS5Address.encode(host: host, port: port) else {
             return DialerError.badConfig("ssr UDP 目标地址过长")
         }
-        var plain = Data(address)
+        var plain = Data(capacity: address.count + payload.count)
+        plain.append(address)
         plain.append(payload)
         do {
             let framed = try codec.encode(plain)
@@ -2236,8 +2277,10 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
             guard let encryptor = SSRCFB(key: key, iv: iv, encrypt: true) else {
                 return DialerError.transport("ssr UDP 初始化加密失败")
             }
-            var packet = iv
-            packet.append(encryptor.process(framed))
+            let encrypted = encryptor.process(framed)
+            var packet = Data(capacity: iv.count + encrypted.count)
+            packet.append(iv)
+            packet.append(encrypted)
             if packet.count > 65507 {
                 return DialerError.badConfig(
                     "ssr UDP 数据报 \(packet.count)B 超过 UDP 上限 65507B")
@@ -2257,8 +2300,17 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
         semaphore.wait()
         lock.lock()
         defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let reply = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return reply
     }
 
     func close() {
@@ -2293,10 +2345,24 @@ final class SSRUDPTransport: UDPFlowTransport, @unchecked Sendable {
             }
             if let data, !data.isEmpty {
                 if let reply = self.decode(data) {
+                    var shouldSignal = false
                     self.lock.lock()
-                    self.replies.append(reply)
+                    if !self.closed {
+                        if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                            self.repliesHead += 1
+                        } else {
+                            shouldSignal = true
+                        }
+                        self.replies.append(reply)
+                        if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                            self.replies.removeFirst(self.repliesHead)
+                            self.repliesHead = 0
+                        }
+                    }
                     self.lock.unlock()
-                    self.semaphore.signal()
+                    if shouldSignal {
+                        self.semaphore.signal()
+                    }
                 }
             }
             self.readNext()

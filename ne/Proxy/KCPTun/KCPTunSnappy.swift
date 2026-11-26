@@ -14,6 +14,11 @@ enum KCPTunSnappy {
     static let streamIdentifier: [UInt8] = [0xff, 0x06, 0x00, 0x00, 0x73, 0x4e, 0x61, 0x50, 0x70, 0x59]
 
     static func maskedCRC32C(_ bytes: [UInt8]) -> UInt32 {
+        maskedCRC32C(bytes[...])
+    }
+
+    @inline(__always)
+    static func maskedCRC32C(_ bytes: ArraySlice<UInt8>) -> UInt32 {
         let crc = CRC32C.checksum(bytes)
         return ((crc >> 15) | (crc << 17)) &+ 0xa282_ead8
     }
@@ -30,7 +35,9 @@ final class KCPTunSnappyWriter {
 
     /// 返回应当喂给 KCP 的字节（每个写调用都会 flush，与 `CompStream.Write` 一致）。
     func write(_ bytes: [UInt8]) -> [UInt8] {
+        let blocks = bytes.isEmpty ? 0 : (bytes.count + KCPTunSnappy.blockSize - 1) / KCPTunSnappy.blockSize
         var out: [UInt8] = []
+        out.reserveCapacity((headerSent ? 0 : KCPTunSnappy.streamIdentifier.count) + bytes.count + blocks * 8)
         if !headerSent {
             out.append(contentsOf: KCPTunSnappy.streamIdentifier)
             headerSent = true
@@ -38,18 +45,18 @@ final class KCPTunSnappyWriter {
         var offset = 0
         while offset < bytes.count {
             let count = min(KCPTunSnappy.blockSize, bytes.count - offset)
-            let chunk = Array(bytes[offset..<(offset + count)])
+            let slice = bytes[offset..<(offset + count)]
             out.append(0x01)
             let length = count + 4
             out.append(UInt8(length & 0xff))
             out.append(UInt8((length >> 8) & 0xff))
             out.append(UInt8((length >> 16) & 0xff))
-            let crc = KCPTunSnappy.maskedCRC32C(chunk)
+            let crc = KCPTunSnappy.maskedCRC32C(slice)
             out.append(UInt8(crc & 0xff))
             out.append(UInt8((crc >> 8) & 0xff))
             out.append(UInt8((crc >> 16) & 0xff))
             out.append(UInt8((crc >> 24) & 0xff))
-            out.append(contentsOf: chunk)
+            out.append(contentsOf: slice)
             offset += count
         }
         return out
@@ -58,14 +65,22 @@ final class KCPTunSnappyWriter {
 
 /// 读方向：解 framed 流（0x00 压缩块与 0x01 未压缩块都要支持）。
 final class KCPTunSnappyReader {
+    private static let identifierPayload: [UInt8] = Array("sNaPpY".utf8)
+
     private var buffer: [UInt8] = []
+    private var bufferOffset = 0
     private var sawIdentifier = false
 
     func feed(_ bytes: [UInt8]) throws -> [UInt8] {
-        buffer.append(contentsOf: bytes)
+        if bufferOffset == buffer.count {
+            buffer = bytes
+            bufferOffset = 0
+        } else {
+            buffer.append(contentsOf: bytes)
+        }
         var output: [UInt8] = []
-        var cursor = 0
-        while buffer.count - cursor >= 4 {
+        while buffer.count - bufferOffset >= 4 {
+            let cursor = bufferOffset
             let type = buffer[cursor]
             let length = Int(buffer[cursor + 1])
                 | (Int(buffer[cursor + 2]) << 8)
@@ -79,7 +94,7 @@ final class KCPTunSnappyReader {
 
             switch type {
             case 0xff:
-                guard length == 6, Array(buffer[start..<end]) == Array("sNaPpY".utf8) else {
+                guard length == 6, buffer[start..<end].elementsEqual(Self.identifierPayload) else {
                     throw KCPTunProtocolError(message: "snappy 流标识不匹配")
                 }
                 sawIdentifier = true
@@ -95,18 +110,31 @@ final class KCPTunSnappyReader {
                 }
                 let crc = UInt32(buffer[start]) | (UInt32(buffer[start + 1]) << 8)
                     | (UInt32(buffer[start + 2]) << 16) | (UInt32(buffer[start + 3]) << 24)
-                let body = Array(buffer[(start + 4)..<end])
-                let plain = type == 0x00 ? try SnappyBlock.decompress(body) : body
-                guard KCPTunSnappy.maskedCRC32C(plain) == crc else {
-                    throw KCPTunProtocolError(message: "snappy 块 CRC 不匹配")
+                let body = buffer[(start + 4)..<end]
+                if type == 0x01 {
+                    guard KCPTunSnappy.maskedCRC32C(body) == crc else {
+                        throw KCPTunProtocolError(message: "snappy 块 CRC 不匹配")
+                    }
+                    output.append(contentsOf: body)
+                } else {
+                    let plain = try SnappyBlock.decompress(body)
+                    guard KCPTunSnappy.maskedCRC32C(plain) == crc else {
+                        throw KCPTunProtocolError(message: "snappy 块 CRC 不匹配")
+                    }
+                    output.append(contentsOf: plain)
                 }
-                output.append(contentsOf: plain)
             default:
                 throw KCPTunProtocolError(message: "未知 snappy 块类型 \(type)")
             }
-            cursor = end
+            bufferOffset = end
         }
-        if cursor > 0 { buffer.removeFirst(cursor) }
+        if bufferOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            bufferOffset = 0
+        } else if bufferOffset >= 65536 && bufferOffset * 2 >= buffer.count {
+            buffer.removeFirst(bufferOffset)
+            bufferOffset = 0
+        }
         return output
     }
 }
@@ -114,13 +142,18 @@ final class KCPTunSnappyReader {
 /// snappy 块格式解压（`github.com/golang/snappy` 的 block 编码）。
 enum SnappyBlock {
     static func decompress(_ input: [UInt8]) throws -> [UInt8] {
-        var cursor = 0
+        try decompress(input[...])
+    }
+
+    static func decompress(_ input: ArraySlice<UInt8>) throws -> [UInt8] {
+        var cursor = input.startIndex
+        let endIdx = input.endIndex
         let declared = try readVarint(input, &cursor)
         guard declared >= 0 else { throw KCPTunProtocolError(message: "snappy 长度非法") }
         var output: [UInt8] = []
         output.reserveCapacity(declared)
 
-        while cursor < input.count {
+        while cursor < endIdx {
             let tag = input[cursor]
             cursor += 1
             switch tag & 0x03 {
@@ -130,7 +163,7 @@ enum SnappyBlock {
                     length += 1
                 } else {
                     let count = length - 59
-                    guard count <= 4, input.count - cursor >= count else {
+                    guard count <= 4, endIdx - cursor >= count else {
                         throw KCPTunProtocolError(message: "snappy 字面量长度截断")
                     }
                     length = 0
@@ -140,14 +173,14 @@ enum SnappyBlock {
                     length += 1
                     cursor += count
                 }
-                guard input.count - cursor >= length else {
+                guard endIdx - cursor >= length else {
                     throw KCPTunProtocolError(message: "snappy 字面量截断")
                 }
                 output.append(contentsOf: input[cursor..<(cursor + length)])
                 cursor += length
             case 1:
                 let length = 4 + Int((tag >> 2) & 0x07)
-                guard cursor < input.count else {
+                guard cursor < endIdx else {
                     throw KCPTunProtocolError(message: "snappy 复制偏移截断")
                 }
                 let offset = (Int(tag >> 5) << 8) | Int(input[cursor])
@@ -155,7 +188,7 @@ enum SnappyBlock {
                 try copyBack(&output, offset: offset, length: length)
             case 2:
                 let length = Int(tag >> 2) + 1
-                guard input.count - cursor >= 2 else {
+                guard endIdx - cursor >= 2 else {
                     throw KCPTunProtocolError(message: "snappy 复制偏移截断")
                 }
                 let offset = Int(input[cursor]) | (Int(input[cursor + 1]) << 8)
@@ -163,7 +196,7 @@ enum SnappyBlock {
                 try copyBack(&output, offset: offset, length: length)
             default:
                 let length = Int(tag >> 2) + 1
-                guard input.count - cursor >= 4 else {
+                guard endIdx - cursor >= 4 else {
                     throw KCPTunProtocolError(message: "snappy 复制偏移截断")
                 }
                 let offset = Int(input[cursor]) | (Int(input[cursor + 1]) << 8)
@@ -181,23 +214,29 @@ enum SnappyBlock {
         return output
     }
 
-    /// snappy 的复制允许 offset < length（同一段重复），必须逐字节复制。
+    /// snappy 的复制允许 offset < length（同一段重复），非重叠时走块切片拷贝。
     private static func copyBack(_ output: inout [UInt8], offset: Int, length: Int) throws {
         guard offset > 0, offset <= output.count else {
             throw KCPTunProtocolError(message: "snappy 复制偏移非法：\(offset)")
         }
+        let start = output.count - offset
+        if offset >= length {
+            output.append(contentsOf: output[start..<(start + length)])
+            return
+        }
         output.reserveCapacity(output.count + length)
-        var index = output.count - offset
+        var index = start
         for _ in 0..<length {
             output.append(output[index])
             index += 1
         }
     }
 
-    private static func readVarint(_ input: [UInt8], _ cursor: inout Int) throws -> Int {
+    private static func readVarint(_ input: ArraySlice<UInt8>, _ cursor: inout Int) throws -> Int {
         var value = 0
         var shift = 0
-        while cursor < input.count {
+        let endIdx = input.endIndex
+        while cursor < endIdx {
             let byte = input[cursor]
             cursor += 1
             value |= Int(byte & 0x7f) << shift
@@ -220,10 +259,23 @@ enum CRC32C {
     }
 
     static func checksum(_ bytes: [UInt8]) -> UInt32 {
-        var crc: UInt32 = 0xFFFF_FFFF
-        for byte in bytes {
-            crc = table[Int((crc ^ UInt32(byte)) & 0xff)] ^ (crc >> 8)
+        checksum(bytes[...])
+    }
+
+    static func checksum(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return 0 }
+            let count = buf.count
+            var crc: UInt32 = 0xFFFF_FFFF
+            return table.withUnsafeBufferPointer { tbl in
+                let t = tbl.baseAddress!
+                var i = 0
+                while i < count {
+                    crc = t[Int((crc ^ UInt32(base[i])) & 0xff)] ^ (crc >> 8)
+                    i += 1
+                }
+                return crc ^ 0xFFFF_FFFF
+            }
         }
-        return crc ^ 0xFFFF_FFFF
     }
 }

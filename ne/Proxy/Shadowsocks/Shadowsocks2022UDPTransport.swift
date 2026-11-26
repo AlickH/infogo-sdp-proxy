@@ -7,19 +7,24 @@ import Network
 /// 会话子密钥 = BLAKE3 derive_key(PSK + sessionID)，nonce = 明文 separate header[4..16]。
 final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     private static let context = "shadowsocks 2022 session subkey"
+    private static let maxQueuedReplies = 1024
 
     private let connection: NWConnection
     private let queue: DispatchQueue
     private let psk: Data
     private let method: Shadowsocks2022Method
+    private let sessionID: Data
+    private let sendSubkey: Data
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var replies: [(Data, String)] = []
+    private var repliesHead = 0
     private var closed = false
-    private var sessionID = SSRandom.bytes(8)
     private var packetID: UInt64 = 0
     private var remoteSession: Data?
     private var lastRemoteSession: Data?
+    private var cachedRemoteSession: Data?
+    private var cachedRemoteSubkey: Data?
     private var remoteMaxPacketID: UInt64 = 0
     private var remoteReplayWindow: UInt64 = 0
     private static let timestampTolerance: Int64 = 30
@@ -30,6 +35,10 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         self.psk = psk
         self.method = method
         self.queue = queue
+        let sid = SSRandom.bytes(8)
+        self.sessionID = sid
+        self.sendSubkey = Shadowsocks2022Stream.deriveSubkey(
+            psk: psk, salt: sid, length: method.keyLength)
         self.connection = NWConnection(
             host: NWEndpoint.Host(server),
             port: NWEndpoint.Port(rawValue: port)!,
@@ -44,23 +53,18 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
             return DialerError.badConfig("ss2022 UDP 目标地址过长")
         }
         lock.lock()
-        let session = sessionID
-        var header = session
-        var counter = packetID
+        let counter = packetID
         packetID &+= 1
         lock.unlock()
-        for shift in stride(from: 56, through: 0, by: -8) {
-            header.append(UInt8((counter >> UInt64(shift)) & 0xff))
-        }
+
+        var header = Data(capacity: 16)
+        header.append(sessionID)
+        ss2022UDPAppendUInt64(&header, counter)
         guard let encryptedHeader = AESECB.encryptBlock(key: psk, block: header) else {
             return DialerError.transport("ss2022 UDP 头加密失败")
         }
-        let subkey = Shadowsocks2022Stream.deriveSubkey(psk: psk, salt: session,
-                                                        length: method.keyLength)
-        let nonce = header.subdata(in: 4..<16)
+        let nonce = Data(header[(header.startIndex + 4)..<(header.startIndex + 16)])
 
-        var body = Data([0x00])
-        ss2022UDPAppendUInt64(&body, UInt64(Date().timeIntervalSince1970))
         // SIP022：目的端口 53 且载荷 < 900B 时追加随机填充，防止 DNS 包长指纹。
         let paddingLength: Int
         if port == 53 && payload.count < Self.maxPaddingLength {
@@ -68,6 +72,9 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         } else {
             paddingLength = 0
         }
+        var body = Data(capacity: 1 + 8 + 2 + paddingLength + address.count + payload.count)
+        body.append(0x00)
+        ss2022UDPAppendUInt64(&body, UInt64(Date().timeIntervalSince1970))
         body.append(UInt8((paddingLength >> 8) & 0xff))
         body.append(UInt8(paddingLength & 0xff))
         if paddingLength > 0 {
@@ -76,8 +83,9 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
         body.append(contentsOf: address)
         body.append(payload)
         do {
-            let sealed = try method.cipher.seal(key: subkey, nonce: nonce, plaintext: body)
-            var packet = encryptedHeader
+            let sealed = try method.cipher.seal(key: sendSubkey, nonce: nonce, plaintext: body)
+            var packet = Data(capacity: encryptedHeader.count + sealed.count)
+            packet.append(encryptedHeader)
             packet.append(sealed)
             connection.send(content: packet, completion: .contentProcessed { [weak self] error in
                 if error != nil { self?.close() }
@@ -91,8 +99,17 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
     func receive() -> (payload: Data, address: String)? {
         semaphore.wait()
         lock.lock(); defer { lock.unlock() }
-        guard !replies.isEmpty else { return nil }
-        return replies.removeFirst()
+        guard repliesHead < replies.count else { return nil }
+        let reply = replies[repliesHead]
+        repliesHead += 1
+        if repliesHead == replies.count {
+            replies.removeAll(keepingCapacity: true)
+            repliesHead = 0
+        } else if repliesHead >= 64 && repliesHead * 2 >= replies.count {
+            replies.removeFirst(repliesHead)
+            repliesHead = 0
+        }
+        return reply
     }
 
     func close() {
@@ -115,52 +132,83 @@ final class Shadowsocks2022UDPTransport: UDPFlowTransport, @unchecked Sendable {
             guard let self else { return }
             if error != nil { self.close(); return }
             if let data, let reply = self.decrypt(data) {
+                var shouldSignal = false
                 self.lock.lock()
-                self.replies.append((reply.payload, reply.address))
+                if !self.closed {
+                    if self.replies.count - self.repliesHead >= Self.maxQueuedReplies {
+                        self.repliesHead += 1
+                    } else {
+                        shouldSignal = true
+                    }
+                    self.replies.append((reply.payload, reply.address))
+                    if self.repliesHead >= 64 && self.repliesHead * 2 >= self.replies.count {
+                        self.replies.removeFirst(self.repliesHead)
+                        self.repliesHead = 0
+                    }
+                }
                 self.lock.unlock()
-                self.semaphore.signal()
+                if shouldSignal {
+                    self.semaphore.signal()
+                }
             }
             self.readNext()
         }
     }
 
+    private func remoteSubkey(for serverSession: Data) -> Data {
+        lock.lock()
+        if cachedRemoteSession == serverSession, let cached = cachedRemoteSubkey {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let derived = Shadowsocks2022Stream.deriveSubkey(
+            psk: psk, salt: serverSession, length: method.keyLength)
+        lock.lock()
+        cachedRemoteSession = serverSession
+        cachedRemoteSubkey = derived
+        lock.unlock()
+        return derived
+    }
+
     internal func decrypt(_ packet: Data) -> (payload: Data, address: String)? {
         guard packet.count > 16 else { return nil }
-        let encryptedHeader = packet.prefix(16)
-        let sealed = packet.dropFirst(16)
-        guard let header = AESECB.decryptBlock(key: psk, block: Data(encryptedHeader)),
+        let pb = packet.startIndex
+        let encryptedHeader = Data(packet[pb..<(pb + 16)])
+        let sealed = Data(packet[(pb + 16)..<packet.endIndex])
+        guard let header = AESECB.decryptBlock(key: psk, block: encryptedHeader),
               header.count == 16 else { return nil }
-        let serverSession = Data(header.prefix(8))
+        let hb = header.startIndex
+        let serverSession = Data(header[hb..<(hb + 8)])
         var recvPacketID: UInt64 = 0
         for i in 8..<16 {
-            recvPacketID = (recvPacketID << 8) | UInt64(header[header.startIndex + i])
+            recvPacketID = (recvPacketID << 8) | UInt64(header[hb + i])
         }
-        let subkey = Shadowsocks2022Stream.deriveSubkey(psk: psk, salt: serverSession,
-                                                        length: method.keyLength)
-        let nonce = header.subdata(in: 4..<16)
+        let subkey = remoteSubkey(for: serverSession)
+        let nonce = Data(header[(hb + 4)..<(hb + 16)])
         guard let body = try? method.cipher.open(key: subkey, nonce: nonce,
-                                                 sealed: Data(sealed)),
+                                                 sealed: sealed),
               body.count >= 1 + 8 + 8 + 2 else { return nil }
-        let bytes = [UInt8](body)
-        guard bytes[0] == 0x01 else { return nil }  // server packet
+        let bb = body.startIndex
+        guard body[bb] == 0x01 else { return nil }  // server packet
         var timestamp: UInt64 = 0
         for i in 1..<9 {
-            timestamp = (timestamp << 8) | UInt64(bytes[i])
+            timestamp = (timestamp << 8) | UInt64(body[bb + i])
         }
         let now = Int64(Date().timeIntervalSince1970)
         guard abs(now - Int64(bitPattern: timestamp)) <= Self.timestampTolerance else {
             return nil
         }
         var offset = 1 + 8                    // type + timestamp
-        let clientSession = Data(bytes[offset..<(offset + 8)])
-        guard clientSession == sessionID else { return nil }
+        guard body[(bb + offset)..<(bb + offset + 8)] == sessionID else { return nil }
         guard acceptPacket(session: serverSession, packetID: recvPacketID) else {
             return nil
         }
         offset += 8
-        let paddingLength = Int(bytes[offset]) << 8 | Int(bytes[offset + 1])
+        let paddingLength = Int(body[bb + offset]) << 8 | Int(body[bb + offset + 1])
         offset += 2 + paddingLength
-        guard bytes.count >= offset, let parsed = SOCKS5Address.decode(Data(bytes[offset...])) else {
+        guard body.count >= offset,
+              let parsed = SOCKS5Address.decode(Data(body[(bb + offset)..<body.endIndex])) else {
             return nil
         }
         let address = parsed.host.contains(":") ? "[\(parsed.host)]:\(parsed.port)"
