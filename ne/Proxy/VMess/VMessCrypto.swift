@@ -120,6 +120,16 @@ enum VMessCrypto {
         return first + second
     }
 
+    /// 预计算流级 SymmetricKey（避免每帧重复构造 SymmetricKey 及 ChaCha MD5 派生）。
+    static func dataSymmetricKey(_ cipher: VMessDataCipher, key: Data) -> SymmetricKey {
+        switch cipher {
+        case .aes128gcm:
+            return SymmetricKey(data: key)
+        case .chacha20poly1305:
+            return SymmetricKey(data: chachaDataKey(key))
+        }
+    }
+
     static func seal(_ cipher: VMessDataCipher, key: Data, nonce: Data,
                      plaintext: Data) throws -> Data {
         switch cipher {
@@ -133,6 +143,25 @@ enum VMessCrypto {
                                           using: SymmetricKey(data: chachaDataKey(key)),
                                           nonce: ChaChaPoly.Nonce(data: nonce))
             return box.ciphertext + box.tag
+        }
+    }
+
+    /// 零拷贝切片加密并直接追加到输出缓冲区（使用预计算 SymmetricKey 与栈上 VMessNonce）。
+    @inline(__always)
+    static func seal<P: DataProtocol>(_ cipher: VMessDataCipher, key: SymmetricKey,
+                                      nonce: inout VMessNonce, plaintext: P,
+                                      into out: inout Data) throws {
+        switch cipher {
+        case .aes128gcm:
+            let box = try AES.GCM.seal(plaintext, using: key,
+                                       nonce: try nonce.nextAESGCMNonce())
+            out.append(box.ciphertext)
+            out.append(box.tag)
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.seal(plaintext, using: key,
+                                          nonce: try nonce.nextChaChaNonce())
+            out.append(box.ciphertext)
+            out.append(box.tag)
         }
     }
 
@@ -153,6 +182,29 @@ enum VMessCrypto {
             let box = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: nonce),
                                                ciphertext: body, tag: tag)
             return try ChaChaPoly.open(box, using: SymmetricKey(data: chachaDataKey(key)))
+        }
+    }
+
+    /// 零拷贝切片解密（使用预计算 SymmetricKey 与栈上 VMessNonce）。
+    @inline(__always)
+    static func open(_ cipher: VMessDataCipher, key: SymmetricKey,
+                     nonce: inout VMessNonce, sealed: Data.SubSequence) throws -> Data {
+        let tagLength = 16
+        guard sealed.count >= tagLength else {
+            throw DialerError.transport("vmess 密文长度不足")
+        }
+        let tagStart = sealed.endIndex - tagLength
+        let body = sealed[sealed.startIndex..<tagStart]
+        let tag = sealed[tagStart..<sealed.endIndex]
+        switch cipher {
+        case .aes128gcm:
+            let box = try AES.GCM.SealedBox(nonce: try nonce.nextAESGCMNonce(),
+                                            ciphertext: body, tag: tag)
+            return try AES.GCM.open(box, using: key)
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.SealedBox(nonce: try nonce.nextChaChaNonce(),
+                                               ciphertext: body, tag: tag)
+            return try ChaChaPoly.open(box, using: key)
         }
     }
 
@@ -210,6 +262,41 @@ enum VMessCrypto {
 enum VMessDataCipher {
     case aes128gcm
     case chacha20poly1305
+}
+
+/// 12 字节栈上 VMess 记录 nonce（前 2 字节为大端 u16 计数器，后 10 字节固定取 nonce[2..<12]）。
+struct VMessNonce {
+    private var bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                        UInt8, UInt8, UInt8, UInt8, UInt8, UInt8)
+    private var counter: UInt16 = 0
+
+    init(_ nonce: Data) {
+        let s = nonce.startIndex
+        let c = nonce.count
+        @inline(__always) func b(_ i: Int) -> UInt8 {
+            i < c ? nonce[s + i] : 0
+        }
+        self.bytes = (b(0), b(1), b(2), b(3), b(4), b(5),
+                      b(6), b(7), b(8), b(9), b(10), b(11))
+    }
+
+    @inline(__always)
+    mutating func nextAESGCMNonce() throws -> AES.GCM.Nonce {
+        let c = counter
+        counter &+= 1
+        bytes.0 = UInt8(c >> 8)
+        bytes.1 = UInt8(c & 0xff)
+        return try withUnsafeBytes(of: &bytes) { try AES.GCM.Nonce(data: $0) }
+    }
+
+    @inline(__always)
+    mutating func nextChaChaNonce() throws -> ChaChaPoly.Nonce {
+        let c = counter
+        counter &+= 1
+        bytes.0 = UInt8(c >> 8)
+        bytes.1 = UInt8(c & 0xff)
+        return try withUnsafeBytes(of: &bytes) { try ChaChaPoly.Nonce(data: $0) }
+    }
 }
 
 enum VMessSecurity: UInt8 {

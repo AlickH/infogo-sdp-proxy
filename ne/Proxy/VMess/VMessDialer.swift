@@ -1861,10 +1861,10 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     private let legacyHeader: Bool
     private let responseHeader: UInt8
 
-    private var responseKey: Data
-    private var responseNonce: Data
-    private var writeCounter: UInt16 = 0
-    private var readCounter: UInt16 = 0
+    private let sendSymmetricKey: SymmetricKey?
+    private let recvSymmetricKey: SymmetricKey?
+    private var sendNonce: VMessNonce
+    private var recvNonce: VMessNonce
 
     private var inbound = Data()
     private var inboundOffset = 0
@@ -1902,14 +1902,25 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
         self.security = security
         self.legacyHeader = legacyHeader
         self.responseHeader = responseHeader
+        let respKey: Data
+        let respNonce: Data
         if legacyHeader {
             // 旧认证的响应密钥是 MD5（AEAD 版是 SHA256 前 16 字节）。
-            self.responseKey = Data(Insecure.MD5.hash(data: requestKey))
-            self.responseNonce = Data(Insecure.MD5.hash(data: requestNonce))
+            respKey = Data(Insecure.MD5.hash(data: requestKey))
+            respNonce = Data(Insecure.MD5.hash(data: requestNonce))
         } else {
-            self.responseKey = Data(SHA256.hash(data: requestKey)).prefix(16)
-            self.responseNonce = Data(SHA256.hash(data: requestNonce)).prefix(16)
+            respKey = Data(SHA256.hash(data: requestKey)).prefix(16)
+            respNonce = Data(SHA256.hash(data: requestNonce)).prefix(16)
         }
+        if let cipher = security.dataCipher {
+            self.sendSymmetricKey = VMessCrypto.dataSymmetricKey(cipher, key: requestKey)
+            self.recvSymmetricKey = VMessCrypto.dataSymmetricKey(cipher, key: respKey)
+        } else {
+            self.sendSymmetricKey = nil
+            self.recvSymmetricKey = nil
+        }
+        self.sendNonce = VMessNonce(requestNonce)
+        self.recvNonce = VMessNonce(respNonce)
     }
 
     // MARK: - 建链
@@ -1931,7 +1942,8 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
-            if self.security == .none {
+            guard let cipher = self.security.dataCipher,
+                  let sendKey = self.sendSymmetricKey else {
                 self.inner.send(data, completion: completion)
                 return
             }
@@ -1943,14 +1955,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                 while offset < data.count {
                     let n = min(data.count - offset, Self.maxChunk)
                     let start = data.startIndex + offset
-                    let chunk = Data(data[start..<(start + n)])
                     offset += n
-                    let nonce = VMessCrypto.recordNonce(self.requestNonce, counter: self.writeCounter)
-                    self.writeCounter &+= 1
-                    let sealed = try VMessCrypto.seal(self.security.dataCipher!, key: self.requestKey,
-                                                      nonce: nonce, plaintext: chunk)
-                    appendUInt16BE(&out, UInt16(sealed.count))
-                    out.append(sealed)
+                    // AES-128-GCM / ChaCha20-Poly1305 密文+tag 长度恒等于 n + 16
+                    appendUInt16BE(&out, UInt16(n + 16))
+                    try VMessCrypto.seal(cipher, key: sendKey, nonce: &self.sendNonce,
+                                         plaintext: data[start..<(start + n)], into: &out)
                 }
             } catch {
                 completion(DialerError.transport("vmess 加密失败：\(error)"))
@@ -2003,18 +2012,20 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     // MARK: - 收
 
-    private func takeRaw(_ count: Int) -> Data? {
+    @inline(__always)
+    private func takeRawSlice(_ count: Int) -> Data.SubSequence? {
         guard rawRxAvailable >= count else { return nil }
         let start = rawRx.startIndex + rawRxOffset
-        let out = Data(rawRx[start..<(start + count)])
         rawRxOffset += count
-        return out
+        return rawRx[start..<(start + count)]
     }
 
     private func compactRawIfNeeded() {
         if rawRxOffset == rawRx.count {
-            rawRx.removeAll(keepingCapacity: true)
-            rawRxOffset = 0
+            if !rawRx.isEmpty {
+                rawRx = Data()
+                rawRxOffset = 0
+            }
         } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
             rawRx.removeFirst(rawRxOffset)
             rawRxOffset = 0
@@ -2023,11 +2034,16 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
 
     private func consumeInbound(maximumLength: Int) -> Data {
         let n = min(inboundAvailable, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
         let start = inbound.startIndex + inboundOffset
         let chunk = Data(inbound[start..<(start + n)])
         inboundOffset += n
         if inboundOffset == inbound.count {
-            inbound.removeAll(keepingCapacity: true)
+            inbound = Data()
             inboundOffset = 0
         } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
             inbound.removeFirst(inboundOffset)
@@ -2076,26 +2092,25 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
     }
 
     private func drainRaw() {
+        guard let cipher = security.dataCipher, let recvKey = recvSymmetricKey else { return }
         var produced = false
         loop: while !closed && failure == nil && !eof {
             if let length = pendingChunkLength {
-                guard let sealed = takeRaw(length) else {
+                guard let sealed = takeRawSlice(length) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
                 pendingChunkLength = nil
                 do {
-                    let nonce = VMessCrypto.recordNonce(responseNonce, counter: readCounter)
-                    readCounter &+= 1
-                    let plain = try VMessCrypto.open(security.dataCipher!,
-                                                     key: responseKey,
-                                                     nonce: nonce, sealed: sealed)
+                    let plain = try VMessCrypto.open(cipher, key: recvKey,
+                                                     nonce: &recvNonce, sealed: sealed)
                     if !plain.isEmpty {
                         if inboundOffset == inbound.count {
-                            inbound.removeAll(keepingCapacity: true)
+                            inbound = plain
                             inboundOffset = 0
+                        } else {
+                            inbound.append(plain)
                         }
-                        inbound.append(plain)
                         produced = true
                     }
                 } catch {
@@ -2103,7 +2118,7 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     break loop
                 }
             } else {
-                guard let lengthBytes = takeRaw(2) else {
+                guard let lengthBytes = takeRawSlice(2) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
@@ -2139,10 +2154,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                     }
                     if let data, !data.isEmpty {
                         if self.inboundOffset == self.inbound.count {
-                            self.inbound.removeAll(keepingCapacity: true)
+                            self.inbound = data
                             self.inboundOffset = 0
+                        } else {
+                            self.inbound.append(data)
                         }
-                        self.inbound.append(data)
                     }
                     if isDone { self.eof = true }
                     self.deliver()
@@ -2162,10 +2178,11 @@ final class VMessStream: ProxyStream, @unchecked Sendable {
                 }
                 if let data, !data.isEmpty {
                     if self.rawRxOffset == self.rawRx.count {
-                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRx = data
                         self.rawRxOffset = 0
+                    } else {
+                        self.rawRx.append(data)
                     }
-                    self.rawRx.append(data)
                 }
                 if isDone { self.rawRxEOF = true }
                 self.pump()

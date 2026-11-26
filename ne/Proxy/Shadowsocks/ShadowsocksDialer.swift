@@ -713,6 +713,34 @@ enum SSAeadCipher {
         }
     }
 
+    /// 零拷贝切片加密并直接追加到输出缓冲区（省掉中间切片、nonce Data 和 ciphertext+tag 拼接分配）。
+    @inline(__always)
+    func seal<P: DataProtocol>(key: SymmetricKey, nonce: inout SSNonce,
+                               plaintext: P, into out: inout Data) throws {
+        switch self {
+        case .aesGCM:
+            let box = try AES.GCM.seal(plaintext, using: key,
+                                       nonce: try nonce.nextAESGCMNonce())
+            out.append(box.ciphertext)
+            out.append(box.tag)
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.seal(plaintext, using: key,
+                                          nonce: try nonce.nextChaChaNonce())
+            out.append(box.ciphertext)
+            out.append(box.tag)
+        }
+    }
+
+    /// 栈上编码 2 字节大端长度并直接加密追加到输出缓冲区。
+    @inline(__always)
+    func sealLength(_ length: Int, key: SymmetricKey, nonce: inout SSNonce,
+                    into out: inout Data) throws {
+        var lenBytes: (UInt8, UInt8) = (UInt8((length >> 8) & 0xff), UInt8(length & 0xff))
+        try withUnsafeBytes(of: &lenBytes) { buf in
+            try seal(key: key, nonce: &nonce, plaintext: buf, into: &out)
+        }
+    }
+
     func open(key: SymmetricKey, nonce: Data, sealed: Data) throws -> Data {
         guard sealed.count >= tagLength else {
             throw DialerError.transport("ss 密文长度不足")
@@ -726,6 +754,28 @@ enum SSAeadCipher {
             return try AES.GCM.open(box, using: key)
         case .chacha20poly1305:
             let box = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: nonce),
+                                               ciphertext: body, tag: tag)
+            return try ChaChaPoly.open(box, using: key)
+        }
+    }
+
+    /// 直接对密文切片解密（零拷贝 + 栈上 nonce）。
+    @inline(__always)
+    func open(key: SymmetricKey, nonce: inout SSNonce,
+              sealed: Data.SubSequence) throws -> Data {
+        guard sealed.count >= tagLength else {
+            throw DialerError.transport("ss 密文长度不足")
+        }
+        let tagStart = sealed.endIndex - tagLength
+        let body = sealed[sealed.startIndex..<tagStart]
+        let tag = sealed[tagStart..<sealed.endIndex]
+        switch self {
+        case .aesGCM:
+            let box = try AES.GCM.SealedBox(nonce: try nonce.nextAESGCMNonce(),
+                                            ciphertext: body, tag: tag)
+            return try AES.GCM.open(box, using: key)
+        case .chacha20poly1305:
+            let box = try ChaChaPoly.SealedBox(nonce: try nonce.nextChaChaNonce(),
                                                ciphertext: body, tag: tag)
             return try ChaChaPoly.open(box, using: key)
         }
@@ -897,23 +947,20 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
+            let cipher = self.method.cipher
             let chunks = (data.count + Self.maxPayload - 1) / Self.maxPayload
             var out = Data()
-            out.reserveCapacity(data.count + chunks * (2 + 2 * self.method.cipher.tagLength))
+            out.reserveCapacity(data.count + chunks * (2 + 2 * cipher.tagLength))
             var offset = 0
             do {
                 while offset < data.count {
                     let n = min(data.count - offset, Self.maxPayload)
                     let start = data.startIndex + offset
-                    let payload = Data(data[start..<(start + n)])
                     offset += n
-                    let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
-                    out.append(try self.method.cipher.seal(key: self.sendKey,
-                                                           nonce: self.sendNonce.next(),
-                                                           plaintext: length))
-                    out.append(try self.method.cipher.seal(key: self.sendKey,
-                                                           nonce: self.sendNonce.next(),
-                                                           plaintext: payload))
+                    try cipher.sealLength(n, key: self.sendKey,
+                                          nonce: &self.sendNonce, into: &out)
+                    try cipher.seal(key: self.sendKey, nonce: &self.sendNonce,
+                                    plaintext: data[start..<(start + n)], into: &out)
                 }
             } catch {
                 completion(DialerError.transport("ss 加密失败：\(error)"))
@@ -968,18 +1015,20 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
     }
     private var state: State = .salt
 
-    private func takeRaw(_ count: Int) -> Data? {
+    @inline(__always)
+    private func takeRawSlice(_ count: Int) -> Data.SubSequence? {
         guard rawRxAvailable >= count else { return nil }
         let start = rawRx.startIndex + rawRxOffset
-        let out = Data(rawRx[start..<(start + count)])
         rawRxOffset += count
-        return out
+        return rawRx[start..<(start + count)]
     }
 
     private func compactRawIfNeeded() {
         if rawRxOffset == rawRx.count {
-            rawRx.removeAll(keepingCapacity: true)
-            rawRxOffset = 0
+            if !rawRx.isEmpty {
+                rawRx = Data()
+                rawRxOffset = 0
+            }
         } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
             rawRx.removeFirst(rawRxOffset)
             rawRxOffset = 0
@@ -988,11 +1037,16 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
 
     private func consumeInbound(maximumLength: Int) -> Data {
         let n = min(inboundAvailable, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
         let start = inbound.startIndex + inboundOffset
         let chunk = Data(inbound[start..<(start + n)])
         inboundOffset += n
         if inboundOffset == inbound.count {
-            inbound.removeAll(keepingCapacity: true)
+            inbound = Data()
             inboundOffset = 0
         } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
             inbound.removeFirst(inboundOffset)
@@ -1018,10 +1072,11 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                 }
                 if let data, !data.isEmpty {
                     if self.rawRxOffset == self.rawRx.count {
-                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRx = data
                         self.rawRxOffset = 0
+                    } else {
+                        self.rawRx.append(data)
                     }
-                    self.rawRx.append(data)
                 }
                 if isDone { self.rawRxEOF = true }
                 self.pump()
@@ -1031,20 +1086,21 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
 
     private func drainRaw() {
         var produced = false
+        let cipher = method.cipher
         loop: while !closed && failure == nil && !eof {
             switch state {
             case .salt:
-                guard let salt = takeRaw(method.keyLength) else {
+                guard let saltSlice = takeRawSlice(method.keyLength) else {
                     if rawRxEOF {
                         fail(DialerError.transport("ss 服务器没有发送 salt"))
                     }
                     break loop
                 }
-                recvKey = Self.subkey(master: masterKey, salt: salt, length: method.keyLength)
+                recvKey = Self.subkey(master: masterKey, salt: Data(saltSlice), length: method.keyLength)
                 recvNonce = SSNonce()
                 state = .length
             case .length:
-                guard let sealed = takeRaw(2 + method.cipher.tagLength) else {
+                guard let sealed = takeRawSlice(2 + cipher.tagLength) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
@@ -1052,9 +1108,9 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                     guard let key = recvKey else {
                         throw DialerError.transport("ss 缺少接收密钥")
                     }
-                    let plain = try method.cipher.open(key: key,
-                                                       nonce: recvNonce.next(),
-                                                       sealed: sealed)
+                    let plain = try cipher.open(key: key,
+                                                nonce: &recvNonce,
+                                                sealed: sealed)
                     guard plain.count == 2 else {
                         throw DialerError.transport("ss 长度字段长度错误")
                     }
@@ -1069,7 +1125,7 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                     break loop
                 }
             case .payload(let n):
-                guard let sealed = takeRaw(n + method.cipher.tagLength) else {
+                guard let sealed = takeRawSlice(n + cipher.tagLength) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
@@ -1077,15 +1133,16 @@ final class ShadowsocksStream: ProxyStream, @unchecked Sendable {
                     guard let key = recvKey else {
                         throw DialerError.transport("ss 缺少接收密钥")
                     }
-                    let plain = try method.cipher.open(key: key,
-                                                       nonce: recvNonce.next(),
-                                                       sealed: sealed)
+                    let plain = try cipher.open(key: key,
+                                                nonce: &recvNonce,
+                                                sealed: sealed)
                     if !plain.isEmpty {
                         if inboundOffset == inbound.count {
-                            inbound.removeAll(keepingCapacity: true)
+                            inbound = plain
                             inboundOffset = 0
+                        } else {
+                            inbound.append(plain)
                         }
-                        inbound.append(plain)
                         produced = true
                     }
                     state = .length
@@ -1162,6 +1219,44 @@ struct SSNonce {
         }
         counter &+= 1
         return out
+    }
+
+    @inline(__always)
+    mutating func nextAESGCMNonce() throws -> AES.GCM.Nonce {
+        let c = counter
+        counter &+= 1
+        var raw: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8(truncatingIfNeeded: c),
+            UInt8(truncatingIfNeeded: c >> 8),
+            UInt8(truncatingIfNeeded: c >> 16),
+            UInt8(truncatingIfNeeded: c >> 24),
+            UInt8(truncatingIfNeeded: c >> 32),
+            UInt8(truncatingIfNeeded: c >> 40),
+            UInt8(truncatingIfNeeded: c >> 48),
+            UInt8(truncatingIfNeeded: c >> 56),
+            0, 0, 0, 0
+        )
+        return try withUnsafeBytes(of: &raw) { try AES.GCM.Nonce(data: $0) }
+    }
+
+    @inline(__always)
+    mutating func nextChaChaNonce() throws -> ChaChaPoly.Nonce {
+        let c = counter
+        counter &+= 1
+        var raw: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8,
+                  UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8(truncatingIfNeeded: c),
+            UInt8(truncatingIfNeeded: c >> 8),
+            UInt8(truncatingIfNeeded: c >> 16),
+            UInt8(truncatingIfNeeded: c >> 24),
+            UInt8(truncatingIfNeeded: c >> 32),
+            UInt8(truncatingIfNeeded: c >> 40),
+            UInt8(truncatingIfNeeded: c >> 48),
+            UInt8(truncatingIfNeeded: c >> 56),
+            0, 0, 0, 0
+        )
+        return try withUnsafeBytes(of: &raw) { try ChaChaPoly.Nonce(data: $0) }
     }
 }
 

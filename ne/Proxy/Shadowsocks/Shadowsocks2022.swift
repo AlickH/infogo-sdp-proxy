@@ -182,23 +182,20 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             if self.closed { completion(DialerError.transport("流已关闭")); return }
             guard !data.isEmpty else { completion(nil); return }
 
+            let cipher = self.method.cipher
             let chunks = (data.count + Self.maxPayload - 1) / Self.maxPayload
             var out = Data()
-            out.reserveCapacity(data.count + chunks * (2 + 2 * self.method.cipher.tagLength))
+            out.reserveCapacity(data.count + chunks * (2 + 2 * cipher.tagLength))
             var offset = 0
             do {
                 while offset < data.count {
                     let n = min(data.count - offset, Self.maxPayload)
                     let start = data.startIndex + offset
-                    let payload = Data(data[start..<(start + n)])
                     offset += n
-                    let length = Data([UInt8(n >> 8), UInt8(n & 0xff)])
-                    out.append(try self.method.cipher.seal(key: self.sendKey,
-                                                           nonce: self.sendNonce.next(),
-                                                           plaintext: length))
-                    out.append(try self.method.cipher.seal(key: self.sendKey,
-                                                           nonce: self.sendNonce.next(),
-                                                           plaintext: payload))
+                    try cipher.sealLength(n, key: self.sendKey,
+                                          nonce: &self.sendNonce, into: &out)
+                    try cipher.seal(key: self.sendKey, nonce: &self.sendNonce,
+                                    plaintext: data[start..<(start + n)], into: &out)
                 }
             } catch {
                 completion(DialerError.transport("ss2022 加密失败：\(error)"))
@@ -254,18 +251,20 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
     }
     private var state: State = .responseSalt
 
-    private func takeRaw(_ count: Int) -> Data? {
+    @inline(__always)
+    private func takeRawSlice(_ count: Int) -> Data.SubSequence? {
         guard rawRxAvailable >= count else { return nil }
         let start = rawRx.startIndex + rawRxOffset
-        let out = Data(rawRx[start..<(start + count)])
         rawRxOffset += count
-        return out
+        return rawRx[start..<(start + count)]
     }
 
     private func compactRawIfNeeded() {
         if rawRxOffset == rawRx.count {
-            rawRx.removeAll(keepingCapacity: true)
-            rawRxOffset = 0
+            if !rawRx.isEmpty {
+                rawRx = Data()
+                rawRxOffset = 0
+            }
         } else if rawRxOffset >= 65536 && rawRxOffset * 2 >= rawRx.count {
             rawRx.removeFirst(rawRxOffset)
             rawRxOffset = 0
@@ -274,11 +273,16 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     private func consumeInbound(maximumLength: Int) -> Data {
         let n = min(inboundAvailable, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
         let start = inbound.startIndex + inboundOffset
         let chunk = Data(inbound[start..<(start + n)])
         inboundOffset += n
         if inboundOffset == inbound.count {
-            inbound.removeAll(keepingCapacity: true)
+            inbound = Data()
             inboundOffset = 0
         } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
             inbound.removeFirst(inboundOffset)
@@ -304,10 +308,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                 }
                 if let data, !data.isEmpty {
                     if self.rawRxOffset == self.rawRx.count {
-                        self.rawRx.removeAll(keepingCapacity: true)
+                        self.rawRx = data
                         self.rawRxOffset = 0
+                    } else {
+                        self.rawRx.append(data)
                     }
-                    self.rawRx.append(data)
                 }
                 if isDone { self.rawRxEOF = true }
                 self.pump()
@@ -317,11 +322,12 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
 
     private func drainRaw() {
         var produced = false
+        let cipher = method.cipher
         loop: while !closed && failure == nil && !eof {
             switch state {
             case .responseSalt:
                 let saltLength = method.keyLength
-                guard let salt = takeRaw(saltLength) else {
+                guard let saltSlice = takeRawSlice(saltLength) else {
                     if rawRxEOF {
                         fail(DialerError.transport("ss2022 服务器在响应前关闭（PSK / 身份头不匹配）"))
                     }
@@ -331,13 +337,13 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                     fail(DialerError.badConfig("ss2022 缺少 PSK"))
                     break loop
                 }
-                recvKey = Self.deriveSubkey(psk: userPSK, salt: salt, length: saltLength)
+                recvKey = Self.deriveSubkey(psk: userPSK, salt: Data(saltSlice), length: saltLength)
                 recvNonce = SSNonce()
                 state = .responseFixedHeader
             case .responseFixedHeader:
                 let saltLength = method.keyLength
-                let need = 1 + 8 + saltLength + 2 + method.cipher.tagLength
-                guard let sealed = takeRaw(need) else {
+                let need = 1 + 8 + saltLength + 2 + cipher.tagLength
+                guard let sealed = takeRawSlice(need) else {
                     if rawRxEOF {
                         fail(DialerError.transport("ss2022 响应头不完整"))
                     }
@@ -355,8 +361,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                     break loop
                 }
             case .length:
-                let need = 2 + method.cipher.tagLength
-                guard let sealed = takeRaw(need) else {
+                let need = 2 + cipher.tagLength
+                guard let sealed = takeRawSlice(need) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
@@ -375,8 +381,8 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
             case .payload(let n):
                 // SIP022：即使 n == 0 也必须读取 16 字节 AEAD tag 并调用 open 递增 recvNonce，
                 // 否则后续块 nonce 与流边界永久失步。
-                let need = n + method.cipher.tagLength
-                guard let sealed = takeRaw(need) else {
+                let need = n + cipher.tagLength
+                guard let sealed = takeRawSlice(need) else {
                     if rawRxEOF { eof = true }
                     break loop
                 }
@@ -384,10 +390,11 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
                     let plain = try open(sealed)
                     if !plain.isEmpty {
                         if inboundOffset == inbound.count {
-                            inbound.removeAll(keepingCapacity: true)
+                            inbound = plain
                             inboundOffset = 0
+                        } else {
+                            inbound.append(plain)
                         }
-                        inbound.append(plain)
                         produced = true
                     }
                     state = .length
@@ -426,11 +433,12 @@ final class Shadowsocks2022Stream: ProxyStream, @unchecked Sendable {
         }
     }
 
-    private func open(_ sealed: Data) throws -> Data {
+    @inline(__always)
+    private func open(_ sealed: Data.SubSequence) throws -> Data {
         guard let key = recvKey else {
             throw DialerError.transport("ss2022 缺少接收密钥")
         }
-        return try method.cipher.open(key: key, nonce: recvNonce.next(), sealed: sealed)
+        return try method.cipher.open(key: key, nonce: &recvNonce, sealed: sealed)
     }
 
     private func deliver() {
