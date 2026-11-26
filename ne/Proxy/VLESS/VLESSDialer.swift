@@ -2548,19 +2548,30 @@ enum VLESSHTTPUpgrade {
 /// preface/SETTINGS、HEADERS、DATA、WINDOW_UPDATE、RST/GOAWAY。
 /// HPACK 只发 literal（不压缩），但正确处理 >127 字节的字符串长度。
 private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
+    private static let streamInitialWindow = 4 * 1024 * 1024
+    private static let connInitialWindowBoost = 8 * 1024 * 1024
+    private static let windowUpdateThreshold = 512 * 1024
+    private static let highWatermark = 2 * 1024 * 1024
+    private static let readChunkSize = 256 * 1024
+
     private let inner: ProxyStream
     private let queue: DispatchQueue
     private let requestLabel: String
     private let lock = NSLock()
     private var sendQueue: [(Data, (Error?) -> Void)] = []
+    private var sendQueueHead = 0
+    private var sendQueueOffset = 0
     private var connWindow = 65535
     private var streamWindow = 65535
     private var peerWindow = 65535
     private var maxFrame = 16384
+    private var rxWindowPending = 0
     private var sendEof = false
     private var endSent = false
     private var inbound = Data()
+    private var inboundOffset = 0
     private var raw = Data()
+    private var rawOffset = 0
     private var pending: ((Data?, Bool, Error?) -> Void)?
     private var pendingMax = 0
     private var reading = false
@@ -2568,6 +2579,9 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     private var failed: Error?
     private var closed = false
     private var onFailureStorage: ((Error) -> Void)?
+
+    private var inboundAvailable: Int { inbound.count - inboundOffset }
+    private var rawAvailable: Int { raw.count - rawOffset }
 
     var onFailure: ((Error) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return onFailureStorage }
@@ -2595,9 +2609,12 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
                                         requestLabel: "\(method) \(path)")
         stats?.requestIssued()
         var initial = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
-        initial.append(Self.frame(type: 0x4, flags: 0, stream: 0, payload: Data()))
+        var settingsPayload = Data(capacity: 6)
+        settingsPayload.append(contentsOf: [0x00, 0x04]) // SETTINGS_INITIAL_WINDOW_SIZE
+        settingsPayload.append(Self.uint32(Self.streamInitialWindow))
+        initial.append(Self.frame(type: 0x4, flags: 0, stream: 0, payload: settingsPayload))
         initial.append(Self.frame(type: 0x8, flags: 0, stream: 0,
-                             payload: Self.uint32(8 * 1024 * 1024)))
+                             payload: Self.uint32(Self.connInitialWindowBoost)))
         // HTTP/2 要求 header name 全小写（Go net/http 会以 PROTOCOL_ERROR
         // 拒绝大写名），配置里写成 User-Agent / X-Foo 也要先归一化。
         let fields: [(String, String)] = [
@@ -2629,16 +2646,34 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         flushSend()
     }
 
+    private func consumeInboundLocked(maximumLength: Int) -> Data {
+        let n = min(inboundAvailable, maximumLength)
+        if inboundOffset == 0 && n == inbound.count {
+            let chunk = inbound
+            inbound = Data()
+            return chunk
+        }
+        let start = inbound.startIndex + inboundOffset
+        let chunk = Data(inbound[start..<(start + n)])
+        inboundOffset += n
+        if inboundOffset == inbound.count {
+            inbound = Data()
+            inboundOffset = 0
+        } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+            inbound.removeFirst(inboundOffset)
+            inboundOffset = 0
+        }
+        return chunk
+    }
+
     func receive(maximumLength: Int,
                  completion: @escaping (Data?, Bool, Error?) -> Void) {
         lock.lock()
-        if !inbound.isEmpty {
-            let n = min(max(1, maximumLength), inbound.count)
-            let chunk = Data(inbound.prefix(n)); inbound.removeFirst(n)
-            // 关键：上次 pump 可能因为「inbound 达到 1MB 背压」停止读底层。
-            // 消费掉一段后必须重新拉起读取，否则 1MB 级传输会停在缓冲区
-            // 水位上再也收不到 EOF（flaky 根因）。
-            let needResume = inbound.count < 1024 * 1024
+        if inboundAvailable > 0 {
+            let chunk = consumeInboundLocked(maximumLength: max(1, maximumLength))
+            // 关键：上次 pump 可能因为「inbound 达到背压水位」停止读底层。
+            // 消费掉一段后必须重新拉起读取，否则大传输会停在水位上收不到 EOF。
+            let needResume = inboundAvailable < Self.highWatermark
             lock.unlock(); completion(chunk, false, nil)
             if needResume { pump() }
             return
@@ -2657,42 +2692,62 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
 
     func cancel() {
         lock.lock(); if closed { lock.unlock(); return }; closed = true
-        let q = sendQueue; sendQueue.removeAll(); lock.unlock()
+        let q = sendQueueHead < sendQueue.count ? Array(sendQueue[sendQueueHead...]) : []
+        sendQueue.removeAll(); sendQueueHead = 0; sendQueueOffset = 0; lock.unlock()
         for (_, c) in q { c(DialerError.transport("vless xhttp H2 已取消")) }
         inner.send(Self.frame(type: 0x3, flags: 0, stream: 1, payload: Self.uint32(8)), completion: { _ in })
         inner.cancel()
     }
 
     private func flushSend() {
+        var batch = Data()
+        var finishedCompletions: [(Error?) -> Void] = []
         lock.lock()
         guard failed == nil, !closed, !endSent else { lock.unlock(); return }
-        while !sendQueue.isEmpty {
-            let (data, completion) = sendQueue[0]
+        while sendQueueHead < sendQueue.count {
             let allowance = min(connWindow, streamWindow)
-            let n = min(data.count, min(maxFrame, allowance))
-            if n <= 0 { lock.unlock(); return }
-            let chunk = Data(data.prefix(n))
-            let last = n == data.count && sendEof
+            if allowance <= 0 { break }
+            let (data, completion) = sendQueue[sendQueueHead]
+            let remaining = data.count - sendQueueOffset
+            let n = min(remaining, min(maxFrame, allowance))
+            if n <= 0 { break }
+            let start = data.startIndex + sendQueueOffset
+            sendQueueOffset += n
+            let itemDone = sendQueueOffset >= data.count
+            let last = itemDone && (sendQueueHead + 1 == sendQueue.count) && sendEof
             connWindow -= n; streamWindow -= n
-            if n == data.count { sendQueue.removeFirst() }
-            else { sendQueue[0] = (Data(data.dropFirst(n)), completion) }
             let flags: UInt8 = last ? 0x1 : 0
-            let f = Self.frame(type: 0x0, flags: flags, stream: 1, payload: chunk)
-            if last { endSent = true }
-            lock.unlock()
-            inner.send(f) { [weak self] error in
-                if let error { self?.fail(error); return }
-                if n == data.count { completion(nil) }
+            Self.appendFrameHeader(type: 0x0, flags: flags, stream: 1, length: n, to: &batch)
+            batch.append(data[start..<(start + n)])
+            if itemDone {
+                sendQueueHead += 1
+                sendQueueOffset = 0
+                finishedCompletions.append(completion)
+                if last { endSent = true }
             }
-            lock.lock()
         }
-        if sendEof && sendQueue.isEmpty && !endSent {
+        if sendQueueHead == sendQueue.count {
+            sendQueue.removeAll(keepingCapacity: true)
+            sendQueueHead = 0
+            sendQueueOffset = 0
+        } else if sendQueueHead >= 64 && sendQueueHead * 2 >= sendQueue.count {
+            sendQueue.removeFirst(sendQueueHead)
+            sendQueueHead = 0
+        }
+        if sendEof && sendQueueHead == sendQueue.count && !endSent {
             endSent = true
-            lock.unlock()
-            inner.send(Self.frame(type: 0x0, flags: 0x1, stream: 1, payload: Data()), completion: { _ in })
-            return
+            Self.appendFrameHeader(type: 0x0, flags: 0x1, stream: 1, length: 0, to: &batch)
         }
         lock.unlock()
+        guard !batch.isEmpty else { return }
+        inner.send(batch) { [weak self] error in
+            if let error {
+                for c in finishedCompletions { c(error) }
+                self?.fail(error)
+                return
+            }
+            for c in finishedCompletions { c(nil) }
+        }
     }
 
     private func pump() {
@@ -2701,7 +2756,7 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         if eof {
             // 对端已经关闭：不要再 read，否则底层可能立刻重复返回 done，
             // parseFrames → pump 形成忙循环。有 pending 且无缓冲时直接 EOF。
-            let p = (pending != nil && inbound.isEmpty) ? pending : nil
+            let p = (pending != nil && inboundAvailable == 0) ? pending : nil
             if p != nil { pending = nil }
             lock.unlock()
             p?(nil, true, nil)
@@ -2709,15 +2764,22 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         }
         // 必须一直读控制帧（WINDOW_UPDATE/SETTINGS），不能只在 receive
         // 挂起时才读；否则 64KB 上传会在 65535 窗口处等不到窗口更新。
-        if pending == nil && inbound.count >= 1024 * 1024 { lock.unlock(); return }
+        if pending == nil && inboundAvailable >= Self.highWatermark { lock.unlock(); return }
         reading = true
         lock.unlock()
-        inner.receive(maximumLength: 64 * 1024) { [weak self] data, done, error in
+        inner.receive(maximumLength: Self.readChunkSize) { [weak self] data, done, error in
             guard let self else { return }
             self.queue.async {
                 self.lock.lock(); self.reading = false
                 if let error { self.lock.unlock(); self.fail(error); return }
-                if let data, !data.isEmpty { self.raw.append(data) }
+                if let data, !data.isEmpty {
+                    if self.rawOffset == self.raw.count {
+                        self.raw = data
+                        self.rawOffset = 0
+                    } else {
+                        self.raw.append(data)
+                    }
+                }
                 if done { self.eof = true }
                 self.lock.unlock()
                 self.parseFrames()
@@ -2726,143 +2788,169 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
     }
 
     private func parseFrames() {
+        var wuBatch = Data()
+        var needFlushSend = false
+        var pendingToDeliver: ((Data?, Bool, Error?) -> Void)?
+        var chunkToDeliver: Data?
+        var deliverEOFNow = false
+        var controlFramesToSend = Data()
+
         lock.lock()
         guard failed == nil, !closed else { lock.unlock(); return }
-        var frames: [(type: UInt8, flags: UInt8, stream: UInt32, payload: Data)] = []
-        while raw.count >= 9 {
-            let length = Int(raw[raw.startIndex]) << 16
-                | Int(raw[raw.startIndex + 1]) << 8 | Int(raw[raw.startIndex + 2])
-            guard length <= 16 * 1024 * 1024, raw.count >= 9 + length else { break }
-            let type = raw[raw.startIndex + 3]
-            let flags = raw[raw.startIndex + 4]
-            let streamID = (UInt32(raw[raw.startIndex + 5]) << 24
-                | UInt32(raw[raw.startIndex + 6]) << 16
-                | UInt32(raw[raw.startIndex + 7]) << 8
-                | UInt32(raw[raw.startIndex + 8])) & 0x7FFF_FFFF
-            let payload = Data(raw[(raw.startIndex + 9)..<(raw.startIndex + 9 + length)])
-            raw.removeFirst(9 + length)
-            frames.append((type, flags, streamID, payload))
-        }
-        if eof && raw.isEmpty && inbound.isEmpty && pending != nil {
-            let p = pending; pending = nil; lock.unlock(); p?(nil, true, nil); return
-        }
-        lock.unlock()
-        for (type, flags, stream, payload) in frames {
+        while rawAvailable >= 9 {
+            let base = raw.startIndex + rawOffset
+            let length = Int(raw[base]) << 16
+                | Int(raw[base + 1]) << 8 | Int(raw[base + 2])
+            guard length <= 16 * 1024 * 1024, rawAvailable >= 9 + length else { break }
+            let type = raw[base + 3]
+            let flags = raw[base + 4]
+            let streamID = (UInt32(raw[base + 5]) << 24
+                | UInt32(raw[base + 6]) << 16
+                | UInt32(raw[base + 7]) << 8
+                | UInt32(raw[base + 8])) & 0x7FFF_FFFF
+            let payloadStart = base + 9
+            let payloadEnd = payloadStart + length
+            rawOffset += 9 + length
             switch type {
             case 0x0: // DATA
-                var body = payload
+                var bodyStart = payloadStart
+                var bodyEnd = payloadEnd
                 if flags & 0x8 != 0 {
-                    guard !body.isEmpty else {
+                    guard length >= 1 else {
+                        lock.unlock()
                         fail(DialerError.transport("vless xhttp H2 PADDED DATA 帧为空"))
                         return
                     }
-                    let pad = Int(body[body.startIndex])
-                    guard body.count >= 1 + pad else {
+                    let pad = Int(raw[payloadStart])
+                    guard length >= 1 + pad else {
+                        lock.unlock()
                         fail(DialerError.transport("vless xhttp H2 PADDED DATA 填充越界"))
                         return
                     }
-                    body = Data(body.dropFirst(1).dropLast(pad))
+                    bodyStart = payloadStart + 1
+                    bodyEnd = payloadEnd - pad
                 }
-                lock.lock()
-                if !payload.isEmpty {
-                    sendWindow(stream: 0, n: payload.count)
-                    sendWindow(stream: 1, n: payload.count)
+                if length > 0 {
+                    rxWindowPending += length
                 }
-                if !body.isEmpty {
-                    inbound.append(body)
+                if bodyEnd > bodyStart {
+                    let slice = raw[bodyStart..<bodyEnd]
+                    if inboundOffset == inbound.count {
+                        inbound = Data(slice)
+                        inboundOffset = 0
+                    } else {
+                        inbound.append(contentsOf: slice)
+                    }
                 }
-                let end = flags & 0x1 != 0
-                if end { eof = true }
-                if let p = pending, !inbound.isEmpty {
-                    let max = max(1, pendingMax)
-                    let n = min(max, inbound.count)
-                    let chunk = Data(inbound.prefix(n)); inbound.removeFirst(n)
-                    pending = nil; lock.unlock()
-                    p(chunk, false, nil)
-                } else {
-                    lock.unlock()
-                    if end { deliverEOF() }
-                }
+                if flags & 0x1 != 0 { eof = true }
             case 0x1: // HEADERS
+                let payload = Data(raw[payloadStart..<payloadEnd])
                 if let status = XHTTPH2Wire.extractStatus(flags: flags, payload: payload),
                    status != "200" {
+                    lock.unlock()
                     fail(DialerError.transport("vless xhttp 响应状态码非 200：\(status)"))
                     return
                 }
-                if flags & 0x1 != 0 { lock.lock(); eof = true; lock.unlock(); deliverEOF() }
+                if flags & 0x1 != 0 { eof = true }
             case 0x4: // SETTINGS
-                lock.lock()
-                var i = payload.startIndex
-                while i + 6 <= payload.endIndex {
-                    let id = UInt16(payload[i]) << 8 | UInt16(payload[i + 1])
-                    let v = Int(UInt32(payload[i+2]) << 24 | UInt32(payload[i+3]) << 16
-                        | UInt32(payload[i+4]) << 8 | UInt32(payload[i+5]))
-                    if id == 4 { streamWindow += v - peerWindow; peerWindow = v }
+                var i = payloadStart
+                while i + 6 <= payloadEnd {
+                    let id = UInt16(raw[i]) << 8 | UInt16(raw[i + 1])
+                    let v = Int(UInt32(raw[i+2]) << 24 | UInt32(raw[i+3]) << 16
+                        | UInt32(raw[i+4]) << 8 | UInt32(raw[i+5]))
+                    if id == 4 { streamWindow += v - peerWindow; peerWindow = v; needFlushSend = true }
                     if id == 5 { maxFrame = max(16384, v) }
                     i += 6
                 }
-                lock.unlock()
-                if flags & 0x1 == 0 { inner.send(Self.frame(type: 0x4, flags: 0x1, stream: 0, payload: Data()), completion: { _ in }) }
+                if flags & 0x1 == 0 {
+                    Self.appendFrameHeader(type: 0x4, flags: 0x1, stream: 0, length: 0, to: &controlFramesToSend)
+                }
             case 0x6: // PING：必须回 ACK，否则服务端会在几秒后关闭连接
                 if flags & 0x1 == 0 {
-                    inner.send(Self.frame(type: 0x6, flags: 0x1, stream: 0,
-                                          payload: payload), completion: { _ in })
+                    Self.appendFrameHeader(type: 0x6, flags: 0x1, stream: 0, length: length, to: &controlFramesToSend)
+                    controlFramesToSend.append(raw[payloadStart..<payloadEnd])
                 }
             case 0x8: // WINDOW_UPDATE
-                lock.lock()
-                if payload.count >= 4 {
-                    let inc = Int(UInt32(payload[payload.startIndex] & 0x7f) << 24
-                        | UInt32(payload[payload.startIndex+1]) << 16
-                        | UInt32(payload[payload.startIndex+2]) << 8
-                        | UInt32(payload[payload.startIndex+3]))
-                    // WINDOW_UPDATE 必须按 stream ID 更新对应窗口：
-                    // stream 0 是连接级，stream 1 是本请求流。把两者都加
-                    // 会让发送量超过服务端真实窗口，1MB 传输时被 RST/EOF。
+                if length >= 4 {
+                    let inc = Int(UInt32(raw[payloadStart] & 0x7f) << 24
+                        | UInt32(raw[payloadStart + 1]) << 16
+                        | UInt32(raw[payloadStart + 2]) << 8
+                        | UInt32(raw[payloadStart + 3]))
                     if inc > 0 {
-                        if stream == 0 { connWindow += inc }
-                        else if stream == 1 { streamWindow += inc }
+                        if streamID == 0 { connWindow += inc; needFlushSend = true }
+                        else if streamID == 1 { streamWindow += inc; needFlushSend = true }
                     }
                 }
-                lock.unlock()
-                flushSend()
             case 0x3:
-                // 服务端在响应已经完整结束（END_STREAM）后还可能补一个
-                // RST_STREAM(NO_ERROR) 做流清理（Go HTTP/2 handler 返回时
-                // 常见）。这不是错误：packet-up 并发压测里它会随机打在
-                // 刚完成的上传请求上，把它当失败会让连接随机断开。
-                lock.lock()
-                let responseFinished = eof || closed
-                lock.unlock()
-                if responseFinished { return }
-                let code = payload.count >= 4
-                    ? (Int(payload[payload.startIndex]) << 24
-                        | Int(payload[payload.startIndex + 1]) << 16
-                        | Int(payload[payload.startIndex + 2]) << 8
-                        | Int(payload[payload.startIndex + 3]))
-                    : -1
-                let label = self.requestLabel
-                fail(DialerError.transport(
-                    "vless xhttp H2 RST_STREAM code=\(code) on \(label)"))
+                if !(eof || closed) {
+                    let code = length >= 4
+                        ? (Int(raw[payloadStart]) << 24
+                            | Int(raw[payloadStart + 1]) << 16
+                            | Int(raw[payloadStart + 2]) << 8
+                            | Int(raw[payloadStart + 3]))
+                        : -1
+                    let label = self.requestLabel
+                    lock.unlock()
+                    fail(DialerError.transport(
+                        "vless xhttp H2 RST_STREAM code=\(code) on \(label)"))
+                    return
+                }
             case 0x7:
+                lock.unlock()
                 fail(DialerError.transport("vless xhttp H2 GOAWAY"))
+                return
             default: break
             }
         }
-        // 一次底层 read 只拿到 SETTINGS/少量帧时，必须继续读；否则
-        // 后续 HEADERS/DATA 永远到不了（表现为 receive 超时）。
-        pump()
-    }
+        if rawOffset == raw.count {
+            if !raw.isEmpty { raw = Data(); rawOffset = 0 }
+        } else if rawOffset >= 65536 && rawOffset * 2 >= raw.count {
+            raw.removeFirst(rawOffset)
+            rawOffset = 0
+        }
+        if rxWindowPending >= Self.windowUpdateThreshold && !eof {
+            let inc = rxWindowPending
+            rxWindowPending = 0
+            Self.appendWindowUpdate(stream: 0, increment: inc, to: &wuBatch)
+            Self.appendWindowUpdate(stream: 1, increment: inc, to: &wuBatch)
+        }
+        if let p = pending {
+            if inboundAvailable > 0 {
+                chunkToDeliver = consumeInboundLocked(maximumLength: max(1, pendingMax))
+                pendingToDeliver = p
+                pending = nil
+            } else if eof && rawAvailable == 0 {
+                pendingToDeliver = p
+                deliverEOFNow = true
+                pending = nil
+            }
+        }
+        lock.unlock()
 
-    private func deliverEOF() {
-        lock.lock(); let p = pending; pending = nil; lock.unlock()
-        p?(nil, true, nil)
+        if !controlFramesToSend.isEmpty || !wuBatch.isEmpty {
+            if controlFramesToSend.isEmpty {
+                inner.send(wuBatch, completion: { _ in })
+            } else if wuBatch.isEmpty {
+                inner.send(controlFramesToSend, completion: { _ in })
+            } else {
+                controlFramesToSend.append(wuBatch)
+                inner.send(controlFramesToSend, completion: { _ in })
+            }
+        }
+        if needFlushSend { flushSend() }
+        if let p = pendingToDeliver {
+            if let chunk = chunkToDeliver { p(chunk, false, nil) }
+            else if deliverEOFNow { p(nil, true, nil) }
+        }
+        pump()
     }
 
     private func fail(_ error: Error) {
         lock.lock()
         guard failed == nil else { lock.unlock(); return }
         failed = error; let p = pending; pending = nil; let handler = onFailureStorage
-        let q = sendQueue; sendQueue.removeAll()
+        let q = sendQueueHead < sendQueue.count ? Array(sendQueue[sendQueueHead...]) : []
+        sendQueue.removeAll(); sendQueueHead = 0; sendQueueOffset = 0
         lock.unlock()
         p?(nil, false, error)
         for (_, c) in q { c(error) }
@@ -2870,19 +2958,40 @@ private final class VLESSXHTTPH2Stream: ProxyStream, @unchecked Sendable {
         inner.cancel()
     }
 
-    private func sendWindow(stream: UInt32, n: Int) {
-        guard n > 0 else { return }
-        inner.send(Self.frame(type: 0x8, flags: 0, stream: stream, payload: Self.uint32(n)), completion: { _ in })
+    @inline(__always)
+    private static func appendFrameHeader(type: UInt8, flags: UInt8, stream: UInt32,
+                                          length: Int, to out: inout Data) {
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff),
+            UInt8(length & 0xff),
+            type,
+            flags,
+            UInt8((stream >> 24) & 0xff),
+            UInt8((stream >> 16) & 0xff),
+            UInt8((stream >> 8) & 0xff),
+            UInt8(stream & 0xff)
+        )
+        withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendWindowUpdate(stream: UInt32, increment: Int, to out: inout Data) {
+        appendFrameHeader(type: 0x8, flags: 0, stream: stream, length: 4, to: &out)
+        let v = UInt32(increment)
+        var val: (UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((v >> 24) & 0x7f),
+            UInt8((v >> 16) & 0xff),
+            UInt8((v >> 8) & 0xff),
+            UInt8(v & 0xff)
+        )
+        withUnsafeBytes(of: &val) { out.append(contentsOf: $0) }
     }
 
     private static func frame(type: UInt8, flags: UInt8, stream: UInt32,
                               payload: Data) -> Data {
-        var out = Data()
-        let n = payload.count
-        out.append(UInt8((n >> 16) & 0xff)); out.append(UInt8((n >> 8) & 0xff))
-        out.append(UInt8(n & 0xff)); out.append(type); out.append(flags)
-        var s = stream.bigEndian
-        withUnsafeBytes(of: &s) { out.append(contentsOf: $0) }
+        var out = Data(capacity: 9 + payload.count)
+        appendFrameHeader(type: type, flags: flags, stream: stream, length: payload.count, to: &out)
         out.append(payload)
         return out
     }
@@ -3350,6 +3459,11 @@ enum XHTTPH2Wire {
 
 /// 一条多路复用的 HTTP/2 连接：xhttp 的三种 mode 都把请求跑到这条连接上。
 final class VLESSXHTTPH2Connection: @unchecked Sendable {
+    private static let streamInitialWindow = 4 * 1024 * 1024
+    private static let connInitialWindowBoost = 8 * 1024 * 1024
+    private static let windowUpdateThreshold = 512 * 1024
+    private static let readChunkSize = 256 * 1024
+
     struct Options: Sendable {
         let keepAlivePeriod: Int
         let maxConcurrency: Int
@@ -3359,21 +3473,47 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         let sessionQueue: DispatchQueue
         let label: String
         var inbound = Data()
+        var inboundOffset = 0
         var pending: ((Data?, Bool, Error?) -> Void)?
         var pendingMax = 0
         var eof = false
         var failure: Error?
         var sendWindow: Int
         var sendQueue: [(Data, (Error?) -> Void)] = []
+        var sendQueueHead = 0
+        var sendQueueOffset = 0
+        var rxWindowPending = 0
         var sendEof = false
         var endSent = false
         var closed = false
         var onFailure: ((Error) -> Void)?
 
+        var inboundAvailable: Int { inbound.count - inboundOffset }
+
         init(sessionQueue: DispatchQueue, label: String, sendWindow: Int = 65535) {
             self.sessionQueue = sessionQueue
             self.label = label
             self.sendWindow = sendWindow
+        }
+
+        func consumeInbound(maximumLength: Int) -> Data {
+            let n = min(inboundAvailable, maximumLength)
+            if inboundOffset == 0 && n == inbound.count {
+                let chunk = inbound
+                inbound = Data()
+                return chunk
+            }
+            let start = inbound.startIndex + inboundOffset
+            let chunk = Data(inbound[start..<(start + n)])
+            inboundOffset += n
+            if inboundOffset == inbound.count {
+                inbound = Data()
+                inboundOffset = 0
+            } else if inboundOffset >= 65536 && inboundOffset * 2 >= inbound.count {
+                inbound.removeFirst(inboundOffset)
+                inboundOffset = 0
+            }
+            return chunk
         }
     }
 
@@ -3385,7 +3525,9 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
     private var streams: [UInt32: StreamState] = [:]
     private var nextStreamID: UInt32 = 1
     private var raw = Data()
+    private var rawOffset = 0
     private var connSendWindow = 65535
+    private var connRxWindowPending = 0
     private var peerMaxFrame = 16384
     private var peerInitialWindow = 65535
     private var reading = false
@@ -3418,10 +3560,13 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
 
     private func bootstrap() {
         var preface = Data("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".utf8)
+        var settingsPayload = Data(capacity: 6)
+        settingsPayload.append(contentsOf: [0x00, 0x04]) // SETTINGS_INITIAL_WINDOW_SIZE
+        settingsPayload.append(XHTTPH2Wire.uint32(UInt32(Self.streamInitialWindow)))
         preface.append(XHTTPH2Wire.frame(type: 0x4, flags: 0, stream: 0,
-                                         payload: Data()))
+                                         payload: settingsPayload))
         preface.append(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: 0,
-                                         payload: XHTTPH2Wire.uint32(8 * 1024 * 1024)))
+                                         payload: XHTTPH2Wire.uint32(UInt32(Self.connInitialWindowBoost))))
         inner.send(preface) { [weak self] error in
             guard let self else { return }
             if let error { self.failConnection(error); return }
@@ -3499,10 +3644,8 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         if let error = state.failure {
             lock.unlock(); q.async { completion(nil, false, error) }; return
         }
-        if !state.inbound.isEmpty {
-            let n = min(max(1, maximumLength), state.inbound.count)
-            let chunk = Data(state.inbound.prefix(n))
-            state.inbound.removeFirst(n)
+        if state.inboundAvailable > 0 {
+            let chunk = state.consumeInbound(maximumLength: max(1, maximumLength))
             lock.unlock(); q.async { completion(chunk, false, nil) }; return
         }
         if state.eof {
@@ -3532,9 +3675,12 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         lock.lock()
         if let removed = streams.removeValue(forKey: stream) {
             activeRequests = max(0, activeRequests - 1)
-            for (_, c) in removed.sendQueue {
-                let q = removed.sessionQueue
-                q.async { c(DialerError.transport("vless xhttp H2 请求已取消")) }
+            if removed.sendQueueHead < removed.sendQueue.count {
+                for i in removed.sendQueueHead..<removed.sendQueue.count {
+                    let c = removed.sendQueue[i].1
+                    let q = removed.sessionQueue
+                    q.async { c(DialerError.transport("vless xhttp H2 请求已取消")) }
+                }
             }
         }
         lock.unlock()
@@ -3548,56 +3694,92 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
 
     // MARK: 发送与流控
 
+    @inline(__always)
+    private static func appendFrameHeader(type: UInt8, flags: UInt8, stream: UInt32,
+                                          length: Int, to out: inout Data) {
+        var hdr: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((length >> 16) & 0xff),
+            UInt8((length >> 8) & 0xff),
+            UInt8(length & 0xff),
+            type,
+            flags,
+            UInt8((stream >> 24) & 0xff),
+            UInt8((stream >> 16) & 0xff),
+            UInt8((stream >> 8) & 0xff),
+            UInt8(stream & 0xff)
+        )
+        withUnsafeBytes(of: &hdr) { out.append(contentsOf: $0) }
+    }
+
+    @inline(__always)
+    private static func appendWindowUpdate(stream: UInt32, increment: Int, to out: inout Data) {
+        appendFrameHeader(type: 0x8, flags: 0, stream: stream, length: 4, to: &out)
+        let v = UInt32(increment)
+        var val: (UInt8, UInt8, UInt8, UInt8) = (
+            UInt8((v >> 24) & 0x7f),
+            UInt8((v >> 16) & 0xff),
+            UInt8((v >> 8) & 0xff),
+            UInt8(v & 0xff)
+        )
+        withUnsafeBytes(of: &val) { out.append(contentsOf: $0) }
+    }
+
     private func flush(stream: UInt32) {
-        var frames: [Data] = []
+        var batch = Data()
         var completions: [(DispatchQueue, (Error?) -> Void)] = []
         lock.lock()
         guard let state = streams[stream], !state.closed,
               state.failure == nil else { lock.unlock(); return }
-        while !state.sendQueue.isEmpty {
+        while state.sendQueueHead < state.sendQueue.count {
             let allowance = min(connSendWindow, state.sendWindow, peerMaxFrame)
             if allowance <= 0 { break }
-            let (data, completion) = state.sendQueue[0]
-            let n = min(data.count, allowance)
-            let chunk = Data(data.prefix(n))
-            let rest = Data(data.dropFirst(n))
-            let willEnd = rest.isEmpty && state.sendEof
-            var flags: UInt8 = 0
-            if willEnd { flags |= 0x1 }
-            frames.append(XHTTPH2Wire.frame(type: 0x0, flags: flags,
-                                            stream: stream, payload: chunk))
+            let (data, completion) = state.sendQueue[state.sendQueueHead]
+            let remaining = data.count - state.sendQueueOffset
+            let n = min(remaining, allowance)
+            let start = data.startIndex + state.sendQueueOffset
+            state.sendQueueOffset += n
+            let itemDone = state.sendQueueOffset >= data.count
+            let willEnd = itemDone && (state.sendQueueHead + 1 == state.sendQueue.count) && state.sendEof
+            let flags: UInt8 = willEnd ? 0x1 : 0
+            Self.appendFrameHeader(type: 0x0, flags: flags, stream: stream, length: n, to: &batch)
+            batch.append(data[start..<(start + n)])
             connSendWindow -= n
             state.sendWindow -= n
-            if rest.isEmpty {
-                state.sendQueue.removeFirst()
+            if itemDone {
+                state.sendQueueHead += 1
+                state.sendQueueOffset = 0
                 if willEnd { state.endSent = true }
                 completions.append((state.sessionQueue, completion))
-            } else {
-                state.sendQueue[0] = (rest, completion)
             }
         }
-        if state.sendQueue.isEmpty && state.sendEof && !state.endSent {
-            state.endSent = true
-            frames.append(XHTTPH2Wire.frame(type: 0x0, flags: 0x1, stream: stream,
-                                            payload: Data()))
+        if state.sendQueueHead == state.sendQueue.count {
+            state.sendQueue.removeAll(keepingCapacity: true)
+            state.sendQueueHead = 0
+            state.sendQueueOffset = 0
+        } else if state.sendQueueHead >= 64 && state.sendQueueHead * 2 >= state.sendQueue.count {
+            state.sendQueue.removeFirst(state.sendQueueHead)
+            state.sendQueueHead = 0
         }
-        lastSent = Date()
+        if state.sendQueueHead == state.sendQueue.count && state.sendEof && !state.endSent {
+            state.endSent = true
+            Self.appendFrameHeader(type: 0x0, flags: 0x1, stream: stream, length: 0, to: &batch)
+        }
+        if !batch.isEmpty { lastSent = Date() }
         lock.unlock()
-        for frame in frames { inner.send(frame) { _ in } }
-        for (q, completion) in completions { q.async { completion(nil) } }
+        guard !batch.isEmpty else { return }
+        inner.send(batch) { [weak self] error in
+            if let error {
+                for (q, completion) in completions { q.async { completion(error) } }
+                self?.failStream(stream, error)
+                return
+            }
+            for (q, completion) in completions { q.async { completion(nil) } }
+        }
     }
 
     private func flushAll() {
         lock.lock(); let ids = Array(streams.keys); lock.unlock()
         for id in ids { flush(stream: id) }
-    }
-
-    private func sendWindowUpdates(stream: UInt32, increment: Int) {
-        inner.send(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: 0,
-                                     payload: XHTTPH2Wire.uint32(UInt32(increment)))) { _ in }
-        guard stream != 0 else { return }
-        inner.send(XHTTPH2Wire.frame(type: 0x8, flags: 0, stream: stream,
-                                     payload: XHTTPH2Wire.uint32(UInt32(increment)))) { _ in }
     }
 
     // MARK: 接收
@@ -3607,7 +3789,7 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         if reading || closed { lock.unlock(); return }
         reading = true
         lock.unlock()
-        inner.receive(maximumLength: 64 * 1024) { [weak self] chunk, isDone, error in
+        inner.receive(maximumLength: Self.readChunkSize) { [weak self] chunk, isDone, error in
             guard let self else { return }
             self.queue.async {
                 self.handleRead(chunk: chunk, isDone: isDone, error: error)
@@ -3619,28 +3801,109 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         if let error { failConnection(error); return }
         lock.lock()
         reading = false
-        if let chunk, !chunk.isEmpty { raw.append(chunk) }
+        if let chunk, !chunk.isEmpty {
+            if rawOffset == raw.count {
+                raw = chunk
+                rawOffset = 0
+            } else {
+                raw.append(chunk)
+            }
+        }
         lock.unlock()
         processFrames()
         if isDone { connectionEnded() } else { pump() }
     }
 
     private func processFrames() {
+        var wuBatch = Data()
+        var streamsToDeliver = Set<UInt32>()
         while true {
             lock.lock()
-            guard let header = XHTTPH2Wire.frameHeader(raw) else {
-                lock.unlock(); return
+            let available = raw.count - rawOffset
+            guard available >= 9 else {
+                if rawOffset == raw.count {
+                    if !raw.isEmpty { raw = Data(); rawOffset = 0 }
+                } else if rawOffset >= 65536 && rawOffset * 2 >= raw.count {
+                    raw.removeFirst(rawOffset)
+                    rawOffset = 0
+                }
+                lock.unlock()
+                break
             }
-            let total = header.length
-            let base = raw.startIndex
-            let payload = Data(raw[(base + 9)..<(base + total)])
-            raw.removeFirst(total)
-            let stream = header.stream
-            let flags = header.flags
-            let type = header.type
+            let base = raw.startIndex + rawOffset
+            let payloadLen = Int(raw[base]) << 16 | Int(raw[base + 1]) << 8 | Int(raw[base + 2])
+            let total = 9 + payloadLen
+            guard available >= total else {
+                if rawOffset >= 65536 && rawOffset * 2 >= raw.count {
+                    raw.removeFirst(rawOffset)
+                    rawOffset = 0
+                }
+                lock.unlock()
+                break
+            }
+            let type = raw[base + 3]
+            let flags = raw[base + 4]
+            let stream = (UInt32(raw[base + 5]) << 24 | UInt32(raw[base + 6]) << 16
+                | UInt32(raw[base + 7]) << 8 | UInt32(raw[base + 8])) & 0x7FFF_FFFF
+            let payloadStart = base + 9
+            let payloadEnd = payloadStart + payloadLen
+            rawOffset += total
+
+            if type == 0x0 {
+                // DATA 热路径：持锁内直接切片入队并合并 WINDOW_UPDATE，省掉每帧中间 Data 分配与重复加锁
+                var bodyStart = payloadStart
+                var bodyEnd = payloadEnd
+                if flags & 0x8 != 0 {
+                    guard payloadLen >= 1 else {
+                        lock.unlock()
+                        failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 帧为空"))
+                        return
+                    }
+                    let pad = Int(raw[payloadStart])
+                    guard payloadLen >= 1 + pad else {
+                        lock.unlock()
+                        failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 填充越界"))
+                        return
+                    }
+                    bodyStart = payloadStart + 1
+                    bodyEnd = payloadEnd - pad
+                }
+                if payloadLen > 0 {
+                    connRxWindowPending += payloadLen
+                    if connRxWindowPending >= Self.windowUpdateThreshold {
+                        Self.appendWindowUpdate(stream: 0, increment: connRxWindowPending, to: &wuBatch)
+                        connRxWindowPending = 0
+                    }
+                }
+                if let state = streams[stream] {
+                    if payloadLen > 0 {
+                        state.rxWindowPending += payloadLen
+                        if state.rxWindowPending >= Self.windowUpdateThreshold && (flags & 0x1 == 0) {
+                            Self.appendWindowUpdate(stream: stream, increment: state.rxWindowPending, to: &wuBatch)
+                            state.rxWindowPending = 0
+                        }
+                    }
+                    if bodyEnd > bodyStart {
+                        let slice = raw[bodyStart..<bodyEnd]
+                        if state.inboundOffset == state.inbound.count {
+                            state.inbound = Data(slice)
+                            state.inboundOffset = 0
+                        } else {
+                            state.inbound.append(contentsOf: slice)
+                        }
+                        streamsToDeliver.insert(stream)
+                    }
+                    if flags & 0x1 != 0 {
+                        state.eof = true
+                        streamsToDeliver.insert(stream)
+                    }
+                }
+                lock.unlock()
+                continue
+            }
+            let payload = payloadLen > 0 ? Data(raw[payloadStart..<payloadEnd]) : Data()
             lock.unlock()
             switch type {
-            case 0x0: handleData(stream: stream, flags: flags, payload: payload)
             case 0x1: handleHeaders(stream: stream, flags: flags, payload: payload)
             case 0x3: handleReset(stream: stream, payload: payload)
             case 0x4: handleSettings(flags: flags, payload: payload)
@@ -3649,6 +3912,12 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
             case 0x8: handleWindowUpdate(stream: stream, payload: payload)
             default: break
             }
+        }
+        if !wuBatch.isEmpty {
+            inner.send(wuBatch) { _ in }
+        }
+        for sid in streamsToDeliver {
+            deliverData(stream: sid)
         }
     }
 
@@ -3659,10 +3928,8 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         var done = false
         lock.lock()
         if let state = streams[stream], let p = state.pending {
-            if !state.inbound.isEmpty {
-                let n = min(max(1, state.pendingMax), state.inbound.count)
-                chunk = Data(state.inbound.prefix(n))
-                state.inbound.removeFirst(n)
+            if state.inboundAvailable > 0 {
+                chunk = state.consumeInbound(maximumLength: max(1, state.pendingMax))
                 state.pending = nil
                 pending = p
                 q = state.sessionQueue
@@ -3677,32 +3944,6 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         guard let pending, let q else { return }
         if let chunk { q.async { pending(chunk, false, nil) } }
         else { q.async { pending(nil, done, nil) } }
-    }
-
-    private func handleData(stream: UInt32, flags: UInt8, payload: Data) {
-        var body = payload
-        if flags & 0x8 != 0 {
-            guard !body.isEmpty else {
-                failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 帧为空"))
-                return
-            }
-            let pad = Int(body[body.startIndex])
-            guard body.count >= 1 + pad else {
-                failConnection(DialerError.transport("vless xhttp H2 PADDED DATA 填充越界"))
-                return
-            }
-            body = Data(body.dropFirst(1).dropLast(pad))
-        }
-        // RFC 9113 §6.9.1：流控窗口按完整 DATA 载荷长度（含 pad length 与 padding）返还。
-        if !payload.isEmpty { sendWindowUpdates(stream: stream, increment: payload.count) }
-        let n = body.count
-        lock.lock()
-        if let state = streams[stream] {
-            if n > 0 { state.inbound.append(body) }
-            if flags & 0x1 != 0 { state.eof = true }
-        }
-        lock.unlock()
-        if n > 0 || flags & 0x1 != 0 { deliverData(stream: stream) }
     }
 
     private func handleHeaders(stream: UInt32, flags: UInt8, payload: Data) {
@@ -3747,10 +3988,14 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
                 state.pending = nil
                 q = state.sessionQueue
                 handler = state.onFailure
-                for (_, c) in state.sendQueue {
-                    completions.append((state.sessionQueue, c))
+                if state.sendQueueHead < state.sendQueue.count {
+                    for i in state.sendQueueHead..<state.sendQueue.count {
+                        completions.append((state.sessionQueue, state.sendQueue[i].1))
+                    }
                 }
                 state.sendQueue.removeAll()
+                state.sendQueueHead = 0
+                state.sendQueueOffset = 0
             }
         }
         lock.unlock()
@@ -3864,6 +4109,7 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
         var pending: ((Data?, Bool, Error?) -> Void)?
         var q: DispatchQueue?
         var handler: ((Error) -> Void)?
+        var completions: [(DispatchQueue, (Error?) -> Void)] = []
         lock.lock()
         if let state = streams[stream], state.failure == nil {
             state.failure = error
@@ -3871,14 +4117,18 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
             state.pending = nil
             q = state.sessionQueue
             handler = state.onFailure
-            for (_, c) in state.sendQueue {
-                let cq = state.sessionQueue
-                cq.async { c(error) }
+            if state.sendQueueHead < state.sendQueue.count {
+                for i in state.sendQueueHead..<state.sendQueue.count {
+                    completions.append((state.sessionQueue, state.sendQueue[i].1))
+                }
             }
             state.sendQueue.removeAll()
+            state.sendQueueHead = 0
+            state.sendQueueOffset = 0
         }
         lock.unlock()
         if let q, let pending { q.async { pending(nil, false, error) } }
+        for (cq, c) in completions { cq.async { c(error) } }
         handler?(error)
     }
 
@@ -3902,9 +4152,12 @@ final class VLESSXHTTPH2Connection: @unchecked Sendable {
                 let q = state.sessionQueue
                 q.async { pending(nil, false, error) }
             }
-            for (_, completion) in state.sendQueue {
-                let q = state.sessionQueue
-                q.async { completion(error) }
+            if state.sendQueueHead < state.sendQueue.count {
+                for i in state.sendQueueHead..<state.sendQueue.count {
+                    let completion = state.sendQueue[i].1
+                    let q = state.sessionQueue
+                    q.async { completion(error) }
+                }
             }
             state.onFailure?(error)
         }
